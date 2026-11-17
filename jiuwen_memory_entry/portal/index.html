@@ -59,6 +59,8 @@
     .sr-only { position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
     .app-shell { display:grid; grid-template-columns:clamp(208px,15.4vw,316px) minmax(0,1fr); min-height:100dvh; }
     .module-sidebar { position:sticky; top:0; height:100dvh; padding:24px 16px 16px; background:var(--color-sidebar-surface); display:flex; flex-direction:column; border-right:1px solid #ededed; }
+    #open-passkey { margin-top:auto; align-self:flex-start; }
+    #passkey-form .dialog-body { display:grid; gap:10px; }
     .brand { padding:0 8px 20px; }
     .brand strong { display:block; font-size:16px; font-weight:600; }
     nav { display:grid; gap:6px; }
@@ -584,12 +586,14 @@ ul.portrait-object-list li::before {
       .agent-card > .agent-actions { grid-column:1/-1; grid-row:2; justify-self:start; max-width:calc(100% - 38px); margin:8px 0 0 38px; }
     }
 </style><link rel="stylesheet" href="/portal/video.css"><link rel="stylesheet" href="/portal/task_memory.css"></head>
-<body><main id="session-expired" class="notice error" role="alert" hidden data-i18n="sessionExpired">访问会话已失效，请从应用重新打开记忆管理。</main><div id="portal-shell" class="app-shell"><aside class="module-sidebar"><div class="brand"><strong data-i18n="brand">记忆管理</strong></div><nav role="tablist" aria-label="页面导航" aria-orientation="vertical" data-i18n-label="pageNavigation"><button id="tab-overview" class="active" data-tab="overview" role="tab" aria-selected="true" aria-controls="overview" tabindex="0"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span data-i18n="overview">记忆概览</span></button>
+<body data-privacy="off"><main id="session-expired" class="notice error" role="alert" hidden data-i18n="sessionExpired">访问会话已失效，请从应用重新打开记忆管理。</main><div id="portal-shell" class="app-shell"><aside class="module-sidebar"><div class="brand"><strong data-i18n="brand">记忆管理</strong></div><nav role="tablist" aria-label="页面导航" aria-orientation="vertical" data-i18n-label="pageNavigation"><button id="tab-overview" class="active" data-tab="overview" role="tab" aria-selected="true" aria-controls="overview" tabindex="0"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span data-i18n="overview">记忆概览</span></button>
 <button id="tab-memories" class="" data-tab="memories" role="tab" aria-selected="false" aria-controls="memories" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M3 7h4M3 12h4M3 17h4M10 8h5M10 12h5"/></svg><span data-i18n="memoryLibrary">记忆仓库</span></button>
 <button id="tab-tasks" data-tab="tasks" role="tab" aria-selected="false" aria-controls="tasks" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="18" cy="19" r="2"/><path d="M7 12h4m0 0V5h5m-5 7v7h5"/></svg><span data-i18n="taskMemory">任务记忆</span></button>
 <button id="tab-agents" data-tab="agents" role="tab" aria-selected="false" aria-controls="agents" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-10 0zM12 16v5"/></svg><span data-i18n="agentConnections">Agent 接入</span></button>
 <button id="tab-settings" class="" data-tab="settings" role="tab" aria-selected="false" aria-controls="settings" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h6M14 6h6M4 12h10M18 12h2M4 18h2M10 18h10M10 3v6M14 9v6M6 15v6"/></svg><span data-i18n="configuration">配置</span></button>
-</nav></aside><div class="app-main"><header class="topbar"><button id="language-toggle" type="button" class="language-toggle" lang="en" aria-label="Switch to English">English</button></header><main class="portal-content"><div id="notice" class="notice" role="status" aria-live="polite"></div><section id="overview" role="tabpanel" aria-labelledby="tab-overview">
+</nav>
+<button id="open-passkey" class="quiet" type="button" hidden data-i18n="enrollPasskey">登记 Passkey</button>
+</aside><div class="app-main"><header class="topbar"><button id="language-toggle" type="button" class="language-toggle" lang="en" aria-label="Switch to English">English</button></header><main class="portal-content"><div id="notice" class="notice" role="status" aria-live="polite"></div><section id="overview" role="tabpanel" aria-labelledby="tab-overview">
 <div class="page-heading">
   <div><h1 data-i18n="overview">记忆概览</h1><p class="muted" data-i18n="overviewIntro">了解当前实例的记忆情况，让每一条记忆都有迹可循。</p></div>
   <button id="refresh-overview" class="quiet toolbar-action" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13a9 9 0 1 0-6 7m6-12v5h-5"/></svg><span data-i18n="refreshOverview">刷新</span></button>
@@ -916,7 +920,20 @@ ul.portrait-object-list li::before {
 <aside id="task-memory-drawer" class="detail-drawer task-drawer" role="dialog" aria-labelledby="task-drawer-title" hidden>
   <div class="dialog-header"><div id="task-drawer-heading" class="row"><h2 id="task-drawer-title"></h2></div><button id="close-task-drawer" type="button" class="quiet" aria-label="关闭记忆详情" data-i18n-label="closeMemoryDetail">&#215;</button></div>
   <div id="task-drawer-body" class="detail-pane" aria-live="polite"></div>
-</aside><script>
+</aside>
+
+<dialog id="passkey-dialog" aria-labelledby="passkey-title">
+  <div class="dialog-header"><h2 id="passkey-title" data-i18n="enrollPasskey">登记 Passkey</h2><button id="close-passkey" class="quiet" type="button" aria-label="关闭登记窗口" data-i18n-label="closePasskeyDialog">×</button></div>
+  <form id="passkey-form">
+    <div class="dialog-body">
+      <p class="muted" data-i18n="enrollPasskeyHelp">使用管理员发给你的一次性登记码。登记后可以通过设备验证查看记忆原文。</p>
+      <label for="passkey-invite" data-i18n="passkeyInvite">一次性登记码</label>
+      <input id="passkey-invite" type="password" autocomplete="off" required>
+      <p id="passkey-status" class="muted small" role="status"></p>
+    </div>
+    <div class="dialog-footer"><button id="cancel-passkey" type="button" data-i18n="cancel">取消</button><button id="submit-passkey" class="primary" type="submit" data-i18n="enroll">登记</button></div>
+  </form>
+</dialog><script>
 'use strict';
 
 const messages = {
@@ -1145,6 +1162,20 @@ const messages = {
   overviewIntro: ["了解当前实例的记忆情况，让每一条记忆都有迹可循。", "Review the memories and sources in this instance."],
   refreshOverview: ["刷新", "Refresh"],
   dataOverview: ["数据概览", "Summary"],
+  enrollPasskey: ["登记 Passkey", "Register a Passkey"],
+  closePasskeyDialog: ["关闭登记窗口", "Close registration"],
+  enrollPasskeyHelp: ["使用管理员发给你的一次性登记码。登记后可以通过设备验证查看记忆原文。", "Enter the one-time code from your administrator to register a passkey and view original memories."],
+  passkeyInvite: ["一次性登记码", "One-time registration code"],
+  enroll: ["登记", "Register"],
+  passkeyWaiting: ["请在设备上完成验证…", "Complete verification on your device…"],
+  passkeyEnrolled: ["Passkey 已登记，可以在记忆详情里验证并查看原文。", "Passkey registered. You can now verify and view the original from the memory details."],
+  passkeyCancelled: ["验证已取消或超时，请重试。", "Verification was canceled or timed out. Try again."],
+  passkeyEnrollFailed: ["登记未完成，请确认登记码属于当前账号且仍有效。", "Registration failed. Check that the code is valid and belongs to your account."],
+  viewOriginal: ["查看原文", "View Original"],
+  hideOriginal: ["隐藏原文", "Hide Original"],
+  originalVisible: ["原文仅在当前详情中显示。", "The original is visible only in this detail panel."],
+  viewOriginalFailed: ["无法查看原文，请确认 Passkey、访问权限或刷新记忆。", "Unable to view the original. Check your passkey and access, or refresh the memory."],
+  redactedContent: ["【已脱敏】", "[Redacted]"],
   allRecords: ["全部记录", "All Records"],
   activeMemories: ["有效记忆", "Active Memories"],
   correctionHistory: ["纠正历史", "Correction History"],
@@ -1719,10 +1750,15 @@ const contentLabels=new Map([
 const directoryDestinations={projects:'project',teams:'team',groups:'group',agents:'agent'};
 let experienceBound=false;
 let portalSession, sessionExpired=false;
+let privacyAvailable=false;
+let clearPrivateDetail=()=>{}, enrollment=null;
 const sessionExpiredMessage=msg('sessionExpired');
 function expireSession(){
   sessionExpired=true;
+  privacyAvailable=false;
   window.dispatchEvent(new Event('portal-session-expired'));
+  clearPrivateDetail();
+  cancelEnrollment();
   portalSession=undefined;
   if(history.state?.portalPageSession)history.replaceState(null,'');
   $('portal-shell').hidden=true;
@@ -1751,6 +1787,10 @@ const browserReady=(async()=>{
   experienceBound=session?.experience_bound===true;
   portalSession=session?.session_token;
   sharedPortal=session?.shared===true;
+  // A page-bound tab must never fall back to another tab's Portal cookie.
+  privacyAvailable=!portalSession && !sharedPortal && document.body?.dataset?.privacy==='on'
+    && window.self===window.top && window.isSecureContext && !!window.PublicKeyCredential;
+  if(privacyAvailable)$('open-passkey').hidden=false;
   if(sharedPortal){
     $('configuration-instance').hidden=false;
     $('configuration-instance-source').hidden=false;
@@ -1777,6 +1817,63 @@ async function request(action,payload={}) {
     throw portalError(message,response.status,data.error);
   }
   return data;
+}
+async function requestPrivacy(action,payload,signal){
+  await browserReady;
+  if(sessionExpired)throw portalError(sessionExpiredMessage);
+  if(!privacyAvailable)throw portalError(msg('viewOriginalFailed'));
+  const response=await fetch('/security/privacy/'+action,{
+    method:'POST',credentials:'same-origin',cache:'no-store',signal,
+    headers:{'Content-Type':'application/json','X-Memory-Portal-Browser':'1'},
+    body:JSON.stringify(payload),
+  });
+  if(response.status===401)expireSession();
+  if(!response.ok){
+    throw portalError(msg('viewOriginalFailed'),response.status);
+  }
+  return response.json();
+}
+async function portalPasskey(target,invite,signal){
+  const {verifyPasskey}=await import('/security/privacy/passkey.js');
+  return verifyPasskey((action,payload)=>requestPrivacy(action,payload,signal),target,invite,signal);
+}
+function cancelEnrollment(){
+  enrollment?.abort();
+  enrollment=null;
+  $('passkey-invite').value='';
+  $('submit-passkey').disabled=false;
+}
+if(document.body?.dataset?.privacy==='on'){
+  $('open-passkey').onclick=()=>{
+    if(!privacyAvailable || sessionExpired)return;
+    setText($('passkey-status'),'');
+    showDialog('passkey-dialog');
+  };
+  for(const id of ['close-passkey','cancel-passkey'])$(id).onclick=()=>$('passkey-dialog').close();
+  $('passkey-dialog').addEventListener('close',cancelEnrollment);
+  $('passkey-form').onsubmit=async event=>{
+    event.preventDefault();
+    if(enrollment)return;
+    const invite=$('passkey-invite').value.trim();
+    if(!invite)return;
+    const controller=new AbortController();
+    enrollment=controller;
+    $('passkey-invite').value='';
+    $('submit-passkey').disabled=true;
+    setText($('passkey-status'),msg('passkeyWaiting'));
+    try{
+      await portalPasskey({},invite,controller.signal);
+      if(enrollment!==controller)return;
+      $('passkey-dialog').close();
+      notice(msg('passkeyEnrolled'));
+    }catch(error){
+      if(enrollment!==controller || controller.signal.aborted)return;
+      setText($('passkey-status'),msg(error.name==='NotAllowedError'?'passkeyCancelled':'passkeyEnrollFailed'));
+    }finally{
+      if(enrollment===controller)cancelEnrollment();
+    }
+  };
+  window.addEventListener('pagehide',()=>{clearPrivateDetail();cancelEnrollment();});
 }
 // The record address is stable across list, search and detail. Authorization stays on the server.
 function recordKey(scope,unit_id){return JSON.stringify({scope,unit_id});}
@@ -1817,10 +1914,13 @@ async function listMemories({offset=0,limit=50,...personal}={}){
   const data=await request('list',{offset,limit,extensions:{personal}});
   return {...data,items:data.items.map(memoryViewOf)};
 }
-async function fetchRecord(ref){
+async function fetchRecord(ref,{forDetail=false}={}){
   const target=JSON.parse(ref);
   if(target.experience)return experienceRow(await request('experience_get',{unit_id:target.experience}));
-  return memoryViewOf(await request('get',target));
+  const unit=await request('get',target);
+  const record=memoryViewOf(unit);
+  if(forDetail)record.privacyRevision=unit.system_metadata?.privacy_revision;
+  return record;
 }
 function forgetRecord(ref){
   const {scope,unit_id}=JSON.parse(ref);
@@ -1828,7 +1928,9 @@ function forgetRecord(ref){
 }
 function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)setText(el,text);if(cls)el.className=cls;return el;}
 function button(text,handler,cls=''){const el=node('button',text,cls);el.type='button';el.onclick=handler;return el;}
-function titleOf(item){if(item.title)return item.title;let first=(item.content||'').trim().split(/\n/).find(line=>line.trim());if(!first)return msg('emptyMemoryTitle');const space=first.indexOf(' ');if(space>3&&space<32&&/[\u3400-\u9fff]/.test(first.slice(0,space)))first=first.slice(0,space);return first.length>32?first.slice(0,32)+'…':first;}
+const privatePlaceholder=/\[JW-PRIVATE:[a-f0-9]{48}\]/;
+function maskedText(value){return (value||'').replace(/\[JW-PRIVATE:[a-f0-9]{48}\]/g,()=>textOf(msg('redactedContent')));}
+function titleOf(item){if(item.title)return maskedText(item.title);let first=maskedText(item.content).trim().split(/\n/).find(line=>line.trim());if(!first)return msg('emptyMemoryTitle');const space=first.indexOf(' ');if(space>3&&space<32&&/[\u3400-\u9fff]/.test(first.slice(0,space)))first=first.slice(0,space);return first.length>32?first.slice(0,32)+'…':first;}
 function relativeRunTime(value) {
   const age = Math.max(0, (Date.now() - Date.parse(value)) / 1000);
   if (!Number.isFinite(age)) return '';
@@ -1866,7 +1968,7 @@ async function openDreamingRecord(value, kind, follow=false) {
     notice(errorText(error), true);
   }
 }
-function summaryOf(item){const text=(item.content||'').trim();if(!text)return '';const title=titleOf(item);return text.startsWith(title+' ')||text.startsWith(title+'\n')?text.slice(title.length).trim():text;}
+function summaryOf(item){const text=maskedText(item.content).trim();if(!text)return '';const title=titleOf(item);return text.startsWith(title+' ')||text.startsWith(title+'\n')?text.slice(title.length).trim():text;}
 const dateFormats=Object.fromEntries(['zh-CN','en'].map(locale=>[
   locale,new Intl.DateTimeFormat(locale,{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}),
 ]));
@@ -2129,13 +2231,13 @@ function cards(target,items){
     return;
   }
   for(const item of items){
-    const row=node('article',undefined,'memory-row'),title=titleOf(item);row.dataset.ref=item.ref;
+    const row=node('article',undefined,'memory-row'),title=()=>textOf(titleOf(item));row.dataset.ref=item.ref;
     if(kind==='memories'){row.classList.add('selectable');const label=node('label',undefined,'row-select'),check=batchControl(node('input'));check.type='checkbox';check.checked=checked.has(item.ref);setText(check,msg('selectRecord',title),'aria-label');check.onchange=()=>{if(check.checked)checked.add(item.ref);else checked.delete(item.ref);updateSelection();};label.append(check);row.append(label);}
     const open=button('',()=>item.boundExperience?showExperienceDetail(item.id):selectMemory(item,kind),'card-open');setText(open,msg('viewRecord',title),'aria-label');
     const heading=node('span',undefined,'row');heading.append(node('span',title,'memory-title'),memoryStatusBadge(item,'memory',true));
     if(item.category)heading.append(node('span',item.category,'badge'));
     if(item.has_skills)heading.append(node('span',msg('hasSkills'),'badge blue'));
-    open.append(heading,node('span',summaryOf(item),'memory-preview'));
+    open.append(heading,node('span',()=>summaryOf(item),'memory-preview'));
     const meta=node('div',undefined,'memory-meta');
     appendCollectiveBadges(meta,item);
     if(item.source||!item.destination)meta.append(node('span',msg('memoryMetadata',msg('app'),item.source||msg('sourceUnknown'))));
@@ -2175,6 +2277,48 @@ function cards(target,items){
     root.append(row);
   }
 }
+function appendPrivateView(item,body,actions,root){
+  if(!privacyAvailable || item.experience || item.lifecycle!=='active' || !item.privacyRevision
+    || !privatePlaceholder.test(item.content))return;
+  const status=node('p','','muted small');
+  status.setAttribute('role','status');
+  let pending=null, revealed=false;
+  const toggle=button(msg('viewOriginal'),async()=>{
+    if(revealed){reset();return;}
+    if(pending)return;
+    const controller=new AbortController();
+    pending=controller;
+    toggle.disabled=true;
+    setText(status,msg('passkeyWaiting'));
+    try{
+      const result=await portalPasskey(
+        {...JSON.parse(item.ref),revision:item.privacyRevision},'',controller.signal,
+      );
+      if(pending!==controller || !body.isConnected || !$('detail-dialog').open)return;
+      setText(body,result.content);
+      revealed=true;
+      setText(toggle,msg('hideOriginal'));
+      setText(status,msg('originalVisible'));
+    }catch(error){
+      if(pending!==controller || controller.signal.aborted)return;
+      setText(status,msg(error.name==='NotAllowedError'?'passkeyCancelled':'viewOriginalFailed'));
+    }finally{
+      if(pending===controller){pending=null;toggle.disabled=false;}
+    }
+  });
+  function reset(){
+    pending?.abort();
+    pending=null;
+    revealed=false;
+    setText(body,()=>maskedText(item.content));
+    setText(status,'');
+    toggle.disabled=false;
+    setText(toggle,msg('viewOriginal'));
+  }
+  clearPrivateDetail=reset;
+  actions.append(toggle);
+  root.append(status);
+}
 function renderDetail(item,kind){
   const root=$(kind==='search'?'search-detail':'memory-detail');root.replaceChildren();
   const badges=node('div',undefined,'row detail-badges');
@@ -2184,9 +2328,11 @@ function renderDetail(item,kind){
     memoryStatusBadge(item,'statusUnknown'),
   );
   appendCollectiveBadges(badges,item);
-  root.append(node('h3',titleOf(item),'detail-heading'),badges,node('p',item.content||'','detail-body'),
-    node('hr',undefined,'detail-divider'),node('h3',msg('sourceAndRecord')));
+  const body=node('p',()=>maskedText(item.content),'detail-body');
+  root.append(node('h3',()=>textOf(titleOf(item)),'detail-heading'),badges,body);
   const actions=node('div',undefined,'row');
+  appendPrivateView(item,body,actions,root);
+  root.append(node('hr',undefined,'detail-divider'),node('h3',msg('sourceAndRecord')));
   actions.append(button(msg('copyContent'),async()=>{try{await navigator.clipboard.writeText(item.content||'');notice(msg('copiedMemory'));}catch(e){notice(msg('copyMemoryFailed'),true);}},'quiet small'));
   if(item.lifecycle==='active'&&!item.experience)actions.append(button(msg('forgetRecord'),()=>openForget(item),'pill-button'),button(msg('correctRecord'),()=>openCorrection(item),'emphasis pill-button'));
   const meta=node('dl',undefined,'detail-source');addPair(meta,msg('app'),item.source||msg('sourceUnknown'));addPair(meta,'Agent',item.agent_label||item.agent||msg('noAgent'));
@@ -2226,7 +2372,7 @@ async function selectMemory(item,kind){
   const list=$(kind==='search'?'search-list':'memory-list');
   for(const row of list.children){row.classList.toggle('selected',row.dataset.ref===item.ref);row.setAttribute('aria-pressed',String(row.dataset.ref===item.ref));}
   const root=$(kind==='search'?'search-detail':'memory-detail');root.replaceChildren(node('p',msg('readingDetail'),'detail-empty'));
-  try{const record=await fetchRecord(item.ref);if(sequence!==detailRequest[kind])return;renderDetail(record,kind);}
+  try{const record=await fetchRecord(item.ref,{forDetail:true});if(sequence!==detailRequest[kind])return;renderDetail(record,kind);}
   catch(e){
     if(sequence!==detailRequest[kind])return;
     const retry=e.status===404?button(msg('refreshList'),()=>{
@@ -2338,12 +2484,13 @@ async function openFreshMemoryAction(item,open,errorLabel=errorText){
   }
 }
 function openCorrection(item){
+  clearPrivateDetail();
   return openFreshMemoryAction(item,fresh=>{
     editorItem=fresh;editorPreview=false;$('new-memory').value=fresh.content;
     prepareEditor();showDialog('memory-dialog');$('new-memory').focus();
   },error=>msg('correctionLoadError',errorText(error)));
 }
-function openForget(item){++memoryActionRequest;setText($('forget-title'),msg('forgetMemoryQuestion'));forgetItems=[item];setText($('forget-content'),item.content);$('forget-error').textContent='';showDialog('forget-dialog');$('cancel-forget').focus();}
+function openForget(item){clearPrivateDetail();++memoryActionRequest;setText($('forget-title'),msg('forgetMemoryQuestion'));forgetItems=[item];setText($('forget-content'),item.content);$('forget-error').textContent='';showDialog('forget-dialog');$('cancel-forget').focus();}
 async function refreshAfterMutation(){
   await loadMemories(true);
   ++searchRequest;++detailRequest.search;$('search-submit').disabled=false;
@@ -3685,7 +3832,7 @@ $('close-memory-guide').onclick=()=>$('memory-guide').close();
 for(const id of ['close-memory-dialog','cancel-memory-dialog'])$(id).onclick=()=>{if(!mutationBusy)$('memory-dialog').close();};
 for(const id of ['close-forget-dialog','cancel-forget'])$(id).onclick=()=>{if(!mutationBusy)$('forget-dialog').close();};
 for(const id of ['memory-dialog','forget-dialog'])$(id).addEventListener('cancel',event=>{if(mutationBusy)event.preventDefault();});
-for(const id of ['memory-dialog','forget-dialog','sources-dialog','detail-dialog','experience-dialog','memory-guide','dreaming-change-dialog'])$(id).addEventListener('keydown',event=>{if(event.key!=='Tab')return;const controls=[...$(id).querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),summary,a[href]')].filter(el=>el.getClientRects().length);const first=controls[0],last=controls.at(-1);if(!first){event.preventDefault();return;}if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}});
+for(const id of ['memory-dialog','forget-dialog','sources-dialog','detail-dialog','experience-dialog','memory-guide','dreaming-change-dialog','passkey-dialog'])$(id).addEventListener('keydown',event=>{if(event.key!=='Tab')return;const controls=[...$(id).querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),summary,a[href]')].filter(el=>el.getClientRects().length);const first=controls[0],last=controls.at(-1);if(!first){event.preventDefault();return;}if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}});
 function updateMemoryCounter(){const input=$('new-memory');setText($('memory-counter'),msg('characterCount',input.value.length,input.maxLength));}
 $('new-memory').oninput=updateMemoryCounter;
 $('memory-back').onclick=()=>{editorPreview=false;prepareEditor();$('new-memory').focus();};
@@ -3809,7 +3956,12 @@ $('apply-settings').onclick=async()=>{
     notice(errorText(e),true);
   }finally{setSettingsBusy(false);}
 };
-function closeDetail(){++memoryActionRequest;++detailRequest.memories;++detailRequest.search;if($('detail-dialog').open)$('detail-dialog').close();}
+function closeDetail(){
+  clearPrivateDetail();
+  clearPrivateDetail=()=>{};
+  ++memoryActionRequest;++detailRequest.memories;++detailRequest.search;
+  if($('detail-dialog').open)$('detail-dialog').close();
+}
 $('close-detail').onclick=closeDetail;
 $('detail-dialog').addEventListener('cancel',closeDetail);
 $('page-size').onchange=()=>{pageSize=Number($('page-size').value);loadMemories(true);};

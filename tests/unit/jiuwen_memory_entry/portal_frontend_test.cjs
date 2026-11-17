@@ -37,6 +37,7 @@ assert.ok(html.includes('.activity-tick.month-tick:last-child > span { position:
 class Element {
   constructor(tag = 'div') {
     this.tag = tag; this.children = []; this.value = ''; this.hidden = false;
+    this.isConnected = true;
     this.disabled = false; this.events = {}; this.dataset = {}; this.style = {
       setProperty(name, value) { this[name] = value; },
     };
@@ -116,15 +117,17 @@ function setup(handler, listHandler, {
   profileHandler=async () => response({available:false}),
   dreamingHandler=async () => response({jobs: [], changes: []}),
   storage=memoryStorage(), timers={setTimeout,clearTimeout},
+  privacy=false, privacyHandler,
 } = {}) {
   const copied=[];
   const windowEvents = {};
   let reloads = 0;
-  const window = {addEventListener(name, handler) { windowEvents[name] = handler; },
+  const window = {isSecureContext:true, PublicKeyCredential:class {}, addEventListener(name, handler) { windowEvents[name] = handler; },
     dispatchEvent(event) { windowEvents[event.type]?.(event); }};
   window.self = window.top = window;
   const nodes = new Map();
   const get = id => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); };
+  get('open-passkey').hidden = true;
   for (const id of ['source', 'search-source', 'agent', 'project', 'tier', 'memory-class']) get(id).value = '*';
   get('lifecycle').value = 'active';
   for (const [tag, id] of html.matchAll(/<[^>]+ id="([^"]+)"[^>]*>/g)) {
@@ -133,6 +136,7 @@ function setup(handler, listHandler, {
     }
   }
   const document = {
+    body:{dataset:{privacy:privacy?'on':'off'}},
     documentElement: new Element('html'),
     getElementById: get, createElement: tag => new Element(tag),
     querySelector: () => null, addEventListener() {},
@@ -149,7 +153,7 @@ function setup(handler, listHandler, {
     },
   };
   const context = vm.createContext({
-    window, Event, CustomEvent: class extends Event {constructor(type,options){super(type);this.detail=options?.detail;}},
+    window, AbortController, Event, CustomEvent: class extends Event {constructor(type,options){super(type);this.detail=options?.detail;}},
     location: {hash,pathname:"/portal/",search:"",reload() { reloads++; }},
     Blob,URL,URLSearchParams,history,
     document, localStorage: storage,
@@ -160,6 +164,9 @@ function setup(handler, listHandler, {
       if (url === '/portal/api/bootstrap' && bootstrap) {
         assert.deepEqual(JSON.parse(args.body), {token:'grant', embedded:false});
         return response(bootstrap, bootstrapStatus===200, bootstrapStatus);
+      }
+      if (url.startsWith('/security/privacy/') && privacyHandler) {
+        return privacyHandler(url, args);
       }
       assert.match(url, /^\/v1\//);
       onHeaders?.(args.headers);
@@ -3529,6 +3536,148 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
     ? /导入未全部完成/ : /导入完成/);
 }
 
+
+async function pageBoundTabsNeverUsePrivacyCookies(){
+  for(const session of [{session_token:'task'}, {session_token:'experience',experience_bound:true},
+                       {session_token:'sdk',shared:true}]){
+    let attempts=0;
+    const page=setup(async()=>response({}),null,{
+      privacy:true,bootstrap:session,
+      privacyHandler:async()=>{attempts++;return response({});},
+    });
+    await page.run('browserReady');
+    assert.equal(page.get('open-passkey').hidden,true);
+    await assert.rejects(page.run("requestPrivacy('begin',{})"));
+    assert.equal(attempts,0);
+  }
+}
+
+async function privacyRequestsUseBrowserCookiesAndAbortSignal(){
+  const calls=[];
+  const page=setup(async()=>response({}),null,{
+    privacy:true,
+    privacyHandler:async(url,args)=>{
+      calls.push({url,args});
+      return response({operation:'enroll'});
+    },
+  });
+  page.run('globalThis.controller=new AbortController()');
+  await page.run("requestPrivacy('begin',{invite:'one-use-invitation'},controller.signal)");
+  await page.run("requestPrivacy('finish',{challenge_id:'challenge'},controller.signal)");
+  assert.equal(page.get('open-passkey').hidden,false);
+  assert.deepEqual(calls.map(call=>call.url),[
+    '/security/privacy/begin','/security/privacy/finish',
+  ]);
+  for(const {args} of calls){
+    assert.equal(args.method,'POST');
+    assert.equal(args.credentials,'same-origin');
+    assert.equal(args.cache,'no-store');
+    assert.equal(args.headers['Content-Type'],'application/json');
+    assert.equal(args.headers['X-Memory-Portal-Browser'],'1');
+    assert.equal(args.headers['X-Memory-Portal-Session'],undefined);
+    assert.equal(args.signal,page.run('controller.signal'));
+  }
+  assert.deepEqual(JSON.parse(calls[0].args.body),{invite:'one-use-invitation'});
+  assert.deepEqual(JSON.parse(calls[1].args.body),{challenge_id:'challenge'});
+  page.run('controller.abort()');
+  assert.equal(calls[0].args.signal.aborted,true);
+}
+
+async function closingEnrollmentClearsTheInviteAndCancelsVerification(){
+  const page=setup(async()=>response({}),null,{privacy:true});
+  await page.run('browserReady');
+  page.run("portalPasskey=(_target,invite,signal)=>new Promise(resolve=>{globalThis.finish=resolve;globalThis.signal=signal;})");
+  page.get('open-passkey').onclick();
+  const dialog=page.get('passkey-dialog');
+  assert.equal(dialog.open,true);
+  page.get('passkey-invite').value='single-use';
+  const pending=page.get('passkey-form').onsubmit({preventDefault(){}});
+  assert.equal(page.get('passkey-invite').value,'');
+  assert.equal(page.get('submit-passkey').disabled,true);
+  page.get('cancel-passkey').onclick();
+  dialog.dispatchEvent({type:'close'});
+  assert.equal(page.run('signal.aborted'),true);
+  assert.equal(page.get('submit-passkey').disabled,false);
+  page.get('open-passkey').onclick();
+  page.run('finish({enrolled:true})');
+  await pending;
+  assert.equal(dialog.open,true,'a late response must not close a new registration dialog');
+  assert.equal(page.get('passkey-status').textContent,'');
+}
+
+async function privateDetailKeepsPlaintextOutOfCopyAndDropsLateReply(){
+  const masked = '联系 [JW-PRIVATE:' + 'a'.repeat(48) + ']';
+  const record = {...unit(masked), lifecycle:'active', tags:[]};
+  record.system_metadata.privacy_revision='current-revision';
+  record.system_metadata.md_title='联系人 '+masked;
+  const page=setup(async action=>{
+    if(action==='get')return response(record);
+    throw Error(action);
+  },null,{privacy:true});
+  const open=()=>page.run("selectMemory({ref:recordKey({agent:'agent'},'r')},'memories')");
+  const detail=page.get('memory-detail');
+  page.run("cards('memory-list', [memoryViewOf("+JSON.stringify(record)+")])");
+  const list=page.get('memory-list');
+  assert.match(list.textContent,/已脱敏/);
+  const buttons=()=>page.get('detail-footer').children[1].children;
+  const action=text=>buttons().find(el=>el.textContent===text);
+  page.run("portalPasskey=(target)=>{globalThis.target=target;return Promise.resolve({content:'合成的完整正文'});}");
+  await open();
+  assert.match(detail.children[0].textContent,/联系人.*已脱敏/);
+  assert.doesNotMatch(detail.textContent,/JW-PRIVATE/);
+  assert.match(detail.children[2].textContent,/已脱敏/);
+  const actions=buttons().map(el=>el.textContent);
+  assert.equal(actions[actions.indexOf('复制内容')-1],'查看原文');
+  page.get('language-toggle').onclick();
+  assert.ok(action('View Original'));
+  assert.match(detail.children[0].textContent,/Redacted/);
+  assert.match(list.textContent,/Redacted/);
+  assert.doesNotMatch(list.textContent,/已脱敏|JW-PRIVATE/);
+  page.get('language-toggle').onclick();
+  await action('查看原文').onclick();
+  assert.equal(page.run('target.revision'),'current-revision');
+  assert.equal(detail.children[2].textContent,'合成的完整正文');
+  await action('复制内容').onclick();
+  assert.deepEqual(page.copied,[masked]);
+  await action('隐藏原文').onclick();
+  assert.match(detail.children[2].textContent,/已脱敏/);
+  page.run("portalPasskey=(_target,_invite,signal)=>new Promise(resolve=>{globalThis.complete=resolve;globalThis.signal=signal;});");
+  const previous=action('查看原文').onclick();
+  await page.run("selectMemory({ref:recordKey({agent:'agent'},'r')},'search')");
+  assert.equal(page.run('signal.aborted'),true);
+  page.run("complete({content:'上一条原文'})");
+  await previous;
+  assert.doesNotMatch(detail.textContent,/上一条原文/);
+  assert.doesNotMatch(page.get('search-detail').textContent,/上一条原文/);
+  assert.ok(action('查看原文'));
+  const pending=action('查看原文').onclick();
+  page.run('closeDetail()');
+  assert.equal(page.run('signal.aborted'),true);
+  page.run("complete({content:'过期的原文响应'})");
+  await pending;
+  assert.doesNotMatch(page.get('search-detail').textContent,/过期的原文响应|合成的完整正文/);
+  await open();
+  page.run("portalPasskey=async()=>({content:'仅限当前详情'})");
+  await action('查看原文').onclick();
+  assert.match(detail.textContent,/仅限当前详情/);
+  page.dispatchWindow('pagehide');
+  assert.doesNotMatch(detail.textContent,/仅限当前详情/);
+  await action('查看原文').onclick();
+  await action('纠正').onclick();
+  assert.equal(page.get('new-memory').value,masked);
+  assert.doesNotMatch(detail.textContent,/仅限当前详情/);
+  record.lifecycle='forgotten';
+  await open();
+  assert.equal(action('查看原文'),undefined);
+  record.lifecycle='active';
+  await open();
+  await action('查看原文').onclick();
+  assert.match(detail.textContent,/仅限当前详情/);
+  page.run('expireSession()');
+  assert.doesNotMatch(detail.textContent,/仅限当前详情/);
+  assert.match(detail.textContent,/已脱敏/);
+  await assert.rejects(page.run("requestPrivacy('begin',{})"));
+}
 (async () => {
   await memoryPagesFollowVisibleEdgesDuringImports();
   await memoryPagerShowsPageNumbers();
@@ -3613,5 +3762,9 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await modalDuplicateSubmission();
   assert.match(html, /agentCleanupIncomplete:/);
   assert.match(html, /cleanup_incomplete:'agentCleanupIncomplete'/);
+  await pageBoundTabsNeverUsePrivacyCookies();
+  await privacyRequestsUseBrowserCookiesAndAbortSignal();
+  await closingEnrollmentClearsTheInviteAndCancelsVerification();
+  await privateDetailKeepsPlaintextOutOfCopyAndDropsLateReply();
   console.log('portal frontend fixed-behavior checks passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
