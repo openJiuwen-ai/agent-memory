@@ -50,7 +50,7 @@ class RegexTextInspector:
         levels = sorted((name, level.rank) for name, level in classifier.taxonomy.levels.items())
         self._version = hashlib.sha256(
             json.dumps(
-                ["mindvault-sdk-regex-pr406-v1", catalogue, levels, timeout, capacity],
+                ["memoryvault-regex-pr406-v1", catalogue, levels, timeout, capacity],
                 ensure_ascii=False,
             ).encode()
         ).hexdigest()
@@ -71,7 +71,7 @@ class RegexTextInspector:
             import regex
         except ImportError:
             raise ValidationError(
-                "text inspection requires MindVaultSDK regex dependency"
+                "text inspection requires memoryVault regex dependency"
             ) from None
         try:
             classifier = StaticPrivacyClassifier(

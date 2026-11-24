@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "MindVault SDK egress policy v1",
+  "title": "memoryVault egress policy v1",
   "type": "object",
   "additionalProperties": false,
   "required": [
