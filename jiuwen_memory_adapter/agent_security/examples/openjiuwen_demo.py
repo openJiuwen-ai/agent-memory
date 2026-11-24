@@ -94,7 +94,7 @@ async def review(plugin, owner, wake):
 async def run(args):
     from openjiuwen.core.runner import Runner
 
-    key = os.environ["MINDVAULT_DEMO_API_KEY"]
+    key = os.environ["MEMORYVAULT_DEMO_API_KEY"]
     scope = Scope(org="local", user="developer")
     authenticator = build_dev_authenticator()  # 固定开发身份，仅限本地隔离示例。
     loop, wake = asyncio.get_running_loop(), asyncio.Event()
@@ -233,8 +233,8 @@ def main():
         ),
     )
     args = parser.parse_args()
-    if not os.environ.get("MINDVAULT_DEMO_API_KEY"):
-        parser.error("请设置 MINDVAULT_DEMO_API_KEY；不要把凭据放在聊天或命令行参数里")
+    if not os.environ.get("MEMORYVAULT_DEMO_API_KEY"):
+        parser.error("请设置 MEMORYVAULT_DEMO_API_KEY；不要把凭据放在聊天或命令行参数里")
     asyncio.run(run(args))
 
 

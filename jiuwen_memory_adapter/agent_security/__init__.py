@@ -1,4 +1,4 @@
-"""MindVault SDK：受控 agent 装配、宿主审批与可插拔扩展的公开门面。"""
+"""memoryVault：受控 agent 装配、宿主审批与可插拔扩展的公开门面。"""
 
 from .backends import (
     BackendContext,

@@ -135,7 +135,7 @@ exclude = [
     # 旧的 HTTP/CLI 与 MCP 入口不随根 wheel 分发（本地服务使用 jiuwen_memory_entry.local）。
     "jiuwen_memory_entry.cli*",
     "jiuwen_memory_entry.mcp_server*",
-    # MindVault SDK 通过其目录内的 pyproject 独立分发，避免两个 wheel 拥有相同文件。
+    # memoryVault 通过其目录内的 pyproject 独立分发，避免两个 wheel 拥有相同文件。
     "jiuwen_memory_adapter.agent_security*",
 ]
 
@@ -145,6 +145,7 @@ exclude = [
     "assets/overview-emblem.png", "assets/memory-empty.svg",
 ]
 "jiuwen_memory_entry.local" = ["service_template.yaml"]
+"jiuwen_memory_adapter.jiuwenswarm" = ["extension.yaml", "frontend/*.html", "frontend/*.css", "frontend/*.js"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
