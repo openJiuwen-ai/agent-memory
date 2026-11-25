@@ -1,8 +1,6 @@
 "use strict";
 
 const toggle = document.querySelector("#protection-switch");
-const credentialWrite = document.querySelector("#credential-write-switch");
-const credentialWriteFeedback = document.querySelector("#credential-write-feedback");
 const refresh = document.querySelector("#refresh");
 const status = document.querySelector("#status");
 const error = document.querySelector("#error");
@@ -24,16 +22,13 @@ let draft = null;
 let dirty = false;
 let policyFailure = "";
 let savedRevision = null;
-let savedCredentialWriteRevision = null;
-const credentialWriteMethod = "plugin.memoryvault.credential_write_compatibility.set";
-
 const states = {
   enabled: "新会话保护已生效",
   disabled: "新会话保护已关闭",
   unavailable: "AgentServer 未回报保护状态",
 };
 const writeRedactionStates = {
-  true: "已配置开启，尚未确认生效",
+  true: "已配置开启，写入端生效状态未确认",
   false: "未配置开启",
 };
 const settings = {
@@ -80,11 +75,6 @@ function render() {
     : states[state];
   toggle.setAttribute("aria-checked", String(snapshot?.effective === true));
   toggle.disabled = busy || !snapshot || state === "unavailable" || state === "pending";
-  const compatibility = snapshot?.credential_write_compatibility;
-  credentialWrite.setAttribute("aria-checked", String(compatibility?.enabled === true));
-  credentialWrite.disabled = busy || !compatibility;
-  credentialWriteFeedback.hidden = compatibility?.revision !== savedCredentialWriteRevision;
-  credentialWriteFeedback.textContent = "已保存，请重启 Swarm。";
   refresh.disabled = busy;
   const redaction = snapshot?.memory_write_redaction;
   let redactionText = writeRedactionStates[String(redaction?.configured)] ?? "无法确认";
@@ -145,18 +135,59 @@ function level(label, selected, update, observe = false) {
 }
 
 function buildOutbound() {
+  const reads = document.querySelector("#read-settings");
+  const credentials = document.querySelector("#credential-settings");
+  reads.replaceChildren();
+  credentials.replaceChildren();
   outbound.replaceChildren();
-  for (const [key, title, description] of [
-    ["model", "模型", "关闭后，新会话不会召回九问记忆。"],
-    ["tools", "工具", "关闭后，已使用九问记忆的上下文不能向外部工具发送内容。"],
-    ["agents", "子 Agent", "关闭后，已使用九问记忆的上下文不能在父子 Agent 间发送。"],
+  for (const [key, title, description, group] of [
+    ["read_enabled", "允许 Agent 读取敏感原文", "获准的原文可能进入模型上下文。关闭会清除两项授权，再次开启时需重新选择。", reads],
+    ["read_s2", "S2 个人隐私", "允许主 Agent 读取手机号、邮箱等原文。", reads],
+    ["read_s3", "S3 高敏信息", "允许主 Agent 读取其他 S3 原文。受保护的凭据始终仅以引用使用。", reads],
+    ["credential_use", "凭据使用", "每次使用凭据均需审批。须开启对应出口，凭据只在可信执行端还原。", credentials],
   ]) {
     const row = element("div", "", "setting-row policy-row");
     const info = element("div");
     info.append(element("h3", title), element("p", description));
-    row.append(info, checkbox("允许" + title + "使用记忆", draft[key], (enabled) => {
+    const control = checkbox("允许", draft[key], (enabled) => {
       draft[key] = enabled;
-    }));
+      if (key === "read_enabled") {
+        if (!enabled) draft.read_s2 = draft.read_s3 = false;
+        buildOutbound();
+      }
+    });
+    const input = control.querySelector("input");
+    input.setAttribute("aria-label", title);
+    input.disabled = group === reads && key !== "read_enabled" && !draft.read_enabled;
+    row.append(info, control);
+    group.append(row);
+  }
+  for (const [key, title] of [
+    ["model", "模型请求"], ["tools", "工具调用"],
+    ["responses", "回复用户"], ["agents", "子 Agent 通信"],
+  ]) {
+    const row = element("div", "", "outlet-row");
+    const allowed = checkbox("允许使用", draft[key], (value) => {
+      draft[key] = value;
+      row.querySelectorAll("select").forEach((select) => { select.disabled = !value; });
+    });
+    allowed.querySelector("input").setAttribute("aria-label", title + "允许使用");
+    row.append(element("h3", title), allowed);
+    for (const grade of ["S2", "S3"]) {
+      const name = key + "_" + grade.toLowerCase();
+      const label = element("label", "", "policy-control");
+      const select = element("select");
+      select.setAttribute("aria-label", title + " " + grade + " 处理策略");
+      for (const [value, text] of [
+        ["continue", "自动继续"], ["ask", "每次询问"],
+        ["redact", "自动脱敏"], ["abort", "自动中止"],
+      ]) select.append(new Option(text, value));
+      select.disabled = !draft[key];
+      select.value = draft[name];
+      select.addEventListener("change", () => { draft[name] = select.value; editPolicy(); });
+      label.append(element("span", grade, "policy-muted"), select);
+      row.append(label);
+    }
     outbound.append(row);
   }
 }
@@ -234,7 +265,6 @@ async function request(method, params) {
   clearTimeout(pendingPoll);
   busy = true;
   toggle.disabled = true;
-  credentialWrite.disabled = true;
   refresh.disabled = true;
   error.hidden = true;
   const updatingPolicy = method === "plugin.memoryvault.policy.set";
@@ -242,9 +272,6 @@ async function request(method, params) {
   renderPolicy();
   try {
     snapshot = await rpc(method, params);
-    if (method === credentialWriteMethod) {
-      savedCredentialWriteRevision = snapshot.credential_write_compatibility.revision;
-    }
     if (updatingPolicy) {
       dirty = false;
       savedRevision = snapshot.revision;
@@ -290,14 +317,6 @@ toggle.addEventListener("click", () => {
   void request("plugin.memoryvault.set", {
     enabled: !snapshot.effective,
     revision: snapshot.revision,
-  });
-});
-credentialWrite.addEventListener("click", () => {
-  const compatibility = snapshot?.credential_write_compatibility;
-  if (credentialWrite.disabled || !compatibility) return;
-  void request(credentialWriteMethod, {
-    enabled: !compatibility.enabled,
-    revision: compatibility.revision,
   });
 });
 void load();

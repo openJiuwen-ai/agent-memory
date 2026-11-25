@@ -99,6 +99,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 
 
 - 画像读写与增量输入都经过 DomainStore 统一授权。影子索引声明增量能力后才装配画像；新增记忆和正文更正进入后续窗口，来源按用户范围归集，不按项目名或共享标记预筛项目和团队记忆，排除明确属于其他作者的条目。长期摘要正文与来源校验信息分别保存在 Markdown 和影子库，读取时复核条目。
+- 隐私保护文档模式下，Dreaming 整文档的正文单独保护，保留游标和来源证明，巩固改写受保护正文时通过脱敏提交路径。
 - 默认本地用户的 Dreaming 画像存放于文档根下的 `memory/dreaming/user_profile.md`。其他用户范围通过摘要使用各自的子目录。看门狗跳过当前和旧版画像路径，画像正文及其游标由画像流程共同维护。
 
 - **显式维护能力**：内置 KV 通过公开 migration_identity、原子 compare_exchange 和声明过的有界 migration_records 迭代支持受控维护，不回退全量 scan。内存 KV 的读写、枚举和 CAS 在实例方法内持有同一把锁，过期清理也在锁内；SQLite 的 insert/CAS 在取得实例锁和数据库写锁后检查状态与到期时间，冲突插入不覆盖。EncryptedKV 的扫描/迁移能力不用于正常读取，保留到期语义且不复活扫描后消失的记录。缺少可靠枚举/CAS 时明确不支持。
@@ -149,8 +150,8 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 
    EncryptedPrivacyStore 同样通过 CryptographyProvider 加密，不自行实现算法。
    PrivacyStore 的 stage_fragment 产生未落盘的不透明受保护引用，reference 和路由
-   搬运不解密；get/search 只解密关联清单，get_fragment 仅供已完成二次认证和判权的
-   用户访问控制读取原值。insert/update 原子更新清单及引用，checkpoint/reconcile/confirm
+   搬运不解密；get/search 只解密关联清单，get_fragment 仅供人类认证查看、
+   受信任的 Agent 授权读取及执行器按已验证的片段授权读取原值。insert/update 原子更新清单及引用，checkpoint/reconcile/confirm
    维护外部真源提交期间的密文恢复状态；事务只覆盖私有后端。SQLite 表及原加密上下文
    保持兼容，显式未保护的 PrivacyStore 不允许接入隐私能力。KVPrivacyStore 使用
    `/privacy/state/v1` 单键 CAS，原子发布完整 Scope 的片段、清单和恢复引用；嵌套
@@ -326,6 +327,14 @@ Milvus 向量后端的 `load_timeout`（默认 30s，须为有限正数）用于
 - 文档更新同步写回显式提供的 `md_title`（含仅标题变化和空标题）；缺失时保留文件原标题，daily 文件更新保留原块标题（新建 daily 块优先取 `coords["team"]`，缺失时回落 `md_title`）。标题和正文在同次文件写入及失败补偿中处理。
 - 文件编辑工具仅改 USER.md/MEMORY.md 正文时，同步替换标题中对应的旧事实片段并更新影子索引标题；显式改过的标题与 daily 团队标题不自动改写。
 - 标题漂移时仅在正文唯一的情况下回退匹配；跨块编辑不按位置推断事实标题。文件编辑的标题同步使用块位置与旧标题区分重复正文，解析标题仅去掉一个 Markdown 标题前缀。
+- 文件监听仅在单一活动文本块且全部历史具有相同可验证用户范围时，自动升级外部编辑
+  的旧文本文件。未知归属不签发还原引用。
+- 受保护文档由 `domain_store_impl/protected_documents.py` 在内存检查完整写入块并协调
+  片段、Markdown 和 shadow。批量新增文本时先准备所有块的私有状态，再统一发布。
+  启用隐私保护后，文本块与经验、视频等专用记录须分批新增。混合批次在任何写入前拒绝。
+  文件偏离已提交快照时拒绝文档访问；监听在更新受保护文件和影子索引前重新脱敏。团队和个人
+  读取沿用既有 Scope 和成员校验，普通召回仍以已提交的 shadow 为准。硬删除在确认真源
+  提交后回收私有片段引用。
 
 1. 所有 Store 必须实现 `store_type()` 和 `health()`（继承自 `BaseStore`）。
 2. 实现通过 `@XxxProducer.register("name")` 自注册。

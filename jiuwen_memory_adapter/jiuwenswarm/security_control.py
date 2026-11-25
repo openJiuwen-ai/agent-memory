@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from ..agent_security._validation import has_exact_type
 from ..agent_security.runtime import SecurityDenied
-from .security_policy import SwarmPolicySettings, category_catalog
+from .security_policy import STRATEGIES, SwarmPolicySettings, category_catalog
 
 PROTOCOL_VERSION = 1
 _HEARTBEAT_SECONDS = 2
@@ -37,17 +37,10 @@ class SwarmProtectionStore:
                     enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
                     revision INTEGER NOT NULL
                 );
-                INSERT OR IGNORE INTO desired VALUES (1, 0, 0);
                 CREATE TABLE IF NOT EXISTS policy_settings (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     value TEXT NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS credential_write_compatibility (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-                    revision INTEGER NOT NULL
-                );
-                INSERT OR IGNORE INTO credential_write_compatibility VALUES (1, 1, 0);
                 CREATE TABLE IF NOT EXISTS runtime (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     worker TEXT NOT NULL, updated REAL NOT NULL,
@@ -55,6 +48,14 @@ class SwarmProtectionStore:
                     revision INTEGER NOT NULL
                 );
             """)
+            # Only a genuinely new installation opts in. An older database without a
+            # saved policy used masked reads and interactive approval.
+            fresh = conn.execute("INSERT OR IGNORE INTO desired VALUES (1, 1, 0)").rowcount
+            if fresh:
+                conn.execute(
+                    "INSERT OR IGNORE INTO policy_settings VALUES (1, ?)",
+                    (json.dumps(SwarmPolicySettings.defaults().mapping()),),
+                )
 
     def _connect(self):
         return sqlite3.connect(self._path, timeout=2)
@@ -66,34 +67,22 @@ class SwarmProtectionStore:
             ).fetchone()
         return bool(enabled), revision
 
-    def credential_write_compatibility(self):
-        with closing(self._connect()) as conn:
-            enabled, revision = conn.execute(
-                "SELECT enabled, revision FROM credential_write_compatibility WHERE id=1"
-            ).fetchone()
-        return {"enabled": bool(enabled), "revision": revision}
-
-    def set_credential_write_compatibility(self, enabled, revision):
-        if not has_exact_type(enabled, bool) or not has_exact_type(revision, int) or revision < 0:
-            raise ValueError("invalid credential write compatibility update")
-        with closing(self._connect()) as conn, conn:
-            updated = conn.execute(
-                "UPDATE credential_write_compatibility SET enabled=?, revision=revision+1 "
-                "WHERE id=1 AND revision=?",
-                (enabled, revision),
-            )
-            if updated.rowcount != 1:
-                raise StateConflict("credential write compatibility setting changed")
-        return self.public()
-
     @staticmethod
     def _policy(value):
         if value is None:
-            return SwarmPolicySettings.defaults()
-        settings = json.loads(value)
+            settings = SwarmPolicySettings.defaults().mapping()
+            settings.update(read_enabled=False, read_s2=False, credential_use=False)
+            settings.update(dict.fromkeys(STRATEGIES, "ask"))
+        else:
+            settings = json.loads(value)
         # Earlier local settings supported two outlets and per-outlet approval options.
         if has_exact_type(settings, dict):
             settings.setdefault("agents", True)
+            settings.setdefault("responses", True)
+            if not settings.keys() & set(STRATEGIES):
+                settings.update(dict.fromkeys(STRATEGIES, "ask"))
+            for key in ("read_enabled", "read_s2", "read_s3", "credential_use"):
+                settings.setdefault(key, False)
             for key in ("model", "tools"):
                 setting = settings.get(key)
                 if has_exact_type(setting, dict) and "enabled" in setting:
@@ -119,6 +108,14 @@ class SwarmProtectionStore:
             )
             if updated.rowcount != 1:
                 raise StateConflict("protection setting changed")
+            if not enabled:
+                row = conn.execute("SELECT value FROM policy_settings WHERE id=1").fetchone()
+                if row:
+                    policy = self._policy(row[0]).mapping()
+                    policy.update(read_enabled=False, read_s2=False, read_s3=False)
+                    conn.execute(
+                        "UPDATE policy_settings SET value=? WHERE id=1", (json.dumps(policy),),
+                    )
         return self.public()
 
     def set_policy(self, value, revision):
@@ -157,12 +154,11 @@ class SwarmProtectionStore:
 
     def public(self):
         with closing(self._connect()) as conn:
-            desired, revision, enabled, applied, updated, policy, compat, compat_rev = conn.execute(
-                "SELECT d.enabled, d.revision, r.enabled, r.revision, r.updated, p.value, "
-                "c.enabled, c.revision "
+            desired, revision, enabled, applied, updated, policy = conn.execute(
+                "SELECT d.enabled, d.revision, r.enabled, r.revision, r.updated, p.value "
                 "FROM desired d LEFT JOIN runtime r ON r.id=d.id "
                 "LEFT JOIN policy_settings p ON p.id=d.id "
-                "JOIN credential_write_compatibility c ON c.id=d.id WHERE d.id=1"
+                "WHERE d.id=1"
             ).fetchone()
         live = updated is not None and 0 <= time() - updated <= _STALE_SECONDS
         return {
@@ -170,7 +166,6 @@ class SwarmProtectionStore:
             "desired": bool(desired),
             "revision": revision,
             "policy": self._policy(policy).mapping(),
-            "credential_write_compatibility": {"enabled": bool(compat), "revision": compat_rev},
             "categories": category_catalog(),
             "effective": bool(enabled) if live else None,
             "status": (

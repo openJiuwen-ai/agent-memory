@@ -23,6 +23,7 @@ from jiuwen_memory.common.type_def import (
     MemoryUnit,
     PredicateCandidate,
     Scope,
+    Segment,
 )
 from jiuwen_memory.common.type_def.memory_filter import (
     IS_CREDENTIAL_FILTER_FIELD,
@@ -259,6 +260,17 @@ def read_summary(path: Path, load_headers: Callable[[], dict[str, str]]) -> str 
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     header = load_headers().get(digest) or _legacy_summary_headers(path).get(digest)
     return header + body if isinstance(header, str) and _SUMMARY_HEADER.fullmatch(header) else body
+
+
+def split_summary(text: str) -> tuple[str, str]:
+    """Protect only the body. Cursor and revision evidence are not model text."""
+    match = _CURSOR.match(text) or _SUMMARY_HEADER.match(text)
+    return (match[0], text[match.end():]) if match else ("", text)
+
+
+def summary_unit(scope: Scope, relative: str, body: str) -> MemoryUnit:
+    identifier = "dreaming-" + hashlib.sha256(relative.encode()).hexdigest()
+    return MemoryUnit(id=identifier, scope=scope, segments=[Segment(content=body)])
 
 
 def replace_summary(

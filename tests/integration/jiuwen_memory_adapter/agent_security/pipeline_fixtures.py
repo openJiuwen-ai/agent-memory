@@ -96,6 +96,7 @@ def bundle(
     redact_only=False,
     notify_callback=None,
     register_memory_tools=True,
+    policy_factory=None,
 ):
     from jiuwen_memory_adapter.agent_security import (
         ApprovalChoice,
@@ -134,7 +135,7 @@ def bundle(
 
     inspector = create_text_inspector()
     target_ids = ("model", "current-user", "local-collector", "agent:main", "agent:worker")
-    policy = EgressPolicy(
+    policy = (policy_factory or EgressPolicy)(
         [TargetRule(target, allow_original=not redact_only) for target in target_ids]
     )
     plugin = SecurityPlugin(

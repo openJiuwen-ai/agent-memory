@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
@@ -42,6 +43,7 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.log import get_logger, scope_for_log
 from jiuwen_memory.common.plaintext import PlaintextDataError
+from jiuwen_memory.common.security.privacy.base import optional_privacy
 from jiuwen_memory.common.type_def import (
     MD_FILENAME_KEY,
     MD_TITLE_KEY,
@@ -119,6 +121,7 @@ from jiuwen_memory.storage.types import (
     ShardedGetResult,
 )
 
+from .protected_documents import ProtectedDocuments, is_protected_text_unit
 from .recaller import RecallerProducer
 
 
@@ -200,6 +203,11 @@ class CompositeDomainStore(DomainStore):
         self._consolidation_state: ContextVar[_KVConsolidationState] = ContextVar(
             "kv_consolidation_state",
         )
+        self._protected_documents: ProtectedDocuments | None = None
+
+    @property
+    def protects_document_writes(self) -> bool:
+        return self._protected_documents is not None
 
     @classmethod
     def for_manager(cls, manager: StoreManager, config: Any = None) -> CompositeDomainStore:
@@ -226,6 +234,12 @@ class CompositeDomainStore(DomainStore):
             write_document=should_write_document(config.get(WRITE_DOCUMENT_KEY, False)),
             experience_partition=config.get("experience_partition", ""),
         )
+        if domain_store.should_write_document():
+            privacy = optional_privacy(config)
+            if privacy is not None:
+                domain_store._protected_documents = ProtectedDocuments(
+                    manager.markdown(), manager.shadow_index(), privacy,
+                )
         domain_store.bind_recallers(_assemble_recallers(config, storage=manager))
         return domain_store
 
@@ -363,88 +377,121 @@ class CompositeDomainStore(DomainStore):
             logger.info(
                 "doc add: n=%d scope=%s", len(units), scope_for_log(scope)
             )
-            self._sanitize_document_content(units)
             md = self._raw_markdown()
             shadow = self._raw_shadow_index()
             with document_operation(md.root, shadow.write_lock_key, writing=True):
-                diary_snapshots = {}
-                for unit in units:
-                    metadata = unit.system_metadata
-                    if metadata.get("memory_class") != "daily_memory":
-                        continue
-                    previous_path = metadata.get(MD_FILENAME_KEY, "") if unit.supersedes else ""
-                    if (
-                        metadata.get("collective_destination") != "project"
-                        and not is_collective_diary_path(previous_path)
-                    ):
-                        continue
-                    original = None
-                    if unit.supersedes:
-                        previous = shadow.get_units(scope, [unit.supersedes])
-                        if not previous:
-                            raise NotFoundError("memory_unit", unit.supersedes)
-                        original = previous[0]
-                        previous_path = original.system_metadata.get(MD_FILENAME_KEY, "")
-                        if is_collective_diary_path(previous_path):
-                            metadata.update(
-                                collective_destination="project",
-                                project=project_from_md_path(previous_path),
-                                md_filename=previous_path,
-                            )
-                    if metadata.get("collective_destination") != "project":
-                        continue
-                    project = metadata.get("project")
-                    if not isinstance(project, str) or not project:
-                        raise ValidationError("collective document requires a destination key")
-                    path = collective_diary_path(project, previous_path)
-                    if path not in diary_snapshots:
-                        name = path.rsplit("/", 1)[-1]
-                        diary_snapshots[path] = md.read_content(scope, name, collective_path=path)
-                    if original is None:
-                        continue
-                    self._require_diary_block(
-                        md, shadow, original, text=diary_snapshots[path], new_content=unit.content,
-                    )
-                    title = original.system_metadata.get(MD_TITLE_KEY)
-                    if unit.content == original.content and metadata.get(MD_TITLE_KEY) != title:
-                        raise ValidationError("A same-text diary revision must retain its title")
-                written = False
-                try:
-                    md.write(scope, units)
-                    written = True
-                    shadow.insert_units(scope, units)
-                except Exception as exc:
-                    logger.error("doc add failed: %s", exc)
-                    for path, original in diary_snapshots.items():
-                        try:
-                            name = path.rsplit("/", 1)[-1]
-                            if md.read_content(scope, name, collective_path=path) != original:
-                                md.restore_content(scope, name, original, collective_path=path)
-                        except Exception:
-                            logger.exception("Collective diary write rollback failed")
-                    for u in units:
-                        fn = (u.system_metadata or {}).get(MD_FILENAME_KEY, "")
-                        if fn in diary_snapshots:
-                            continue
-                        c = u.segments[0].content if u.segments else ""
-                        is_experience = u.system_metadata.get("memory_type") == "experience"
-                        if fn and (written if is_experience else bool(c)):
-                            try:
-                                if is_experience:
-                                    md.change_experience(scope, u, None)
-                                else:
-                                    md.remove_content(scope, fn, c)
-                            except Exception as comp_exc:
-                                logger.warning(
-                                    "add 补偿失败 unit=%s: %s", u.id[:8], comp_exc
-                                )
-                    raise
+                if not units:
+                    return
+                if self._protected_documents is not None:
+                    # The two writers have independent commit and rollback boundaries.
+                    text_batch = is_protected_text_unit(units[0])
+                    if any(is_protected_text_unit(unit) != text_batch for unit in units):
+                        raise ValidationError(
+                            "Protected text and special records require separate batches"
+                        )
+                    if text_batch:
+                        self._protected_documents.add(units)
+                        return
+                    for unit in units:
+                        path = self._protected_documents.destination(unit)
+                        if self._protected_documents.protects(path):
+                            raise ValidationError("Special records require a separate document")
+
+                def commit():
+                    self._add_documents(scope, units, md, shadow)
+
+                if self._protected_documents is None:
+                    commit()
+                else:
+                    self._protected_documents.write_special(units, commit)
 
         else:
             # 非文档路径：KV 真源（原样）。
             kv = self._kv()
             for unit in units:
                 kv.insert(scope, memory_key(unit.id), dumps(unit))
+
+    def publish_skill(self, unit: MemoryUnit, publish: Callable) -> None:
+        """Reuse the skill library’s create-only writer with this domain’s privacy provider."""
+        if self._protected_documents is None:
+            publish(unit)
+        else:
+            publish(unit, privacy=self._protected_documents.privacy)
+
+    def _add_documents(self, scope, units, md, shadow):
+        self._sanitize_document_content(units)
+        diary_snapshots = {}
+        for unit in units:
+            metadata = unit.system_metadata
+            if metadata.get("memory_class") != "daily_memory":
+                continue
+            previous_path = metadata.get(MD_FILENAME_KEY, "") if unit.supersedes else ""
+            if (
+                metadata.get("collective_destination") != "project"
+                and not is_collective_diary_path(previous_path)
+            ):
+                continue
+            original = None
+            if unit.supersedes:
+                previous = shadow.get_units(scope, [unit.supersedes])
+                if not previous:
+                    raise NotFoundError("memory_unit", unit.supersedes)
+                original = previous[0]
+                previous_path = original.system_metadata.get(MD_FILENAME_KEY, "")
+                if is_collective_diary_path(previous_path):
+                    metadata.update(
+                        collective_destination="project",
+                        project=project_from_md_path(previous_path),
+                        md_filename=previous_path,
+                    )
+            if metadata.get("collective_destination") != "project":
+                continue
+            project = metadata.get("project")
+            if not isinstance(project, str) or not project:
+                raise ValidationError("collective document requires a destination key")
+            path = collective_diary_path(project, previous_path)
+            if path not in diary_snapshots:
+                name = path.rsplit("/", 1)[-1]
+                diary_snapshots[path] = md.read_content(scope, name, collective_path=path)
+            if original is None:
+                continue
+            self._require_diary_block(
+                md, shadow, original, text=diary_snapshots[path], new_content=unit.content,
+            )
+            title = original.system_metadata.get(MD_TITLE_KEY)
+            if unit.content == original.content and metadata.get(MD_TITLE_KEY) != title:
+                raise ValidationError("A same-text diary revision must retain its title")
+        written = False
+        try:
+            md.write(scope, units)
+            written = True
+            shadow.insert_units(scope, units)
+        except Exception as exc:
+            logger.error("doc add failed: %s", exc)
+            for path, original in diary_snapshots.items():
+                try:
+                    name = path.rsplit("/", 1)[-1]
+                    if md.read_content(scope, name, collective_path=path) != original:
+                        md.restore_content(scope, name, original, collective_path=path)
+                except Exception:
+                    logger.exception("Collective diary write rollback failed")
+            for u in units:
+                fn = (u.system_metadata or {}).get(MD_FILENAME_KEY, "")
+                if fn in diary_snapshots:
+                    continue
+                c = u.segments[0].content if u.segments else ""
+                is_experience = u.system_metadata.get("memory_type") == "experience"
+                if fn and (written if is_experience else bool(c)):
+                    try:
+                        if is_experience:
+                            md.change_experience(scope, u, None)
+                        else:
+                            md.remove_content(scope, fn, c)
+                    except Exception as comp_exc:
+                        logger.warning(
+                            "add 补偿失败 unit=%s: %s", u.id[:8], comp_exc
+                        )
+            raise
 
     def update(
         self,
@@ -472,151 +519,161 @@ class CompositeDomainStore(DomainStore):
             logger.info(
                 "doc update: n=%d scope=%s", len(units), scope_for_log(scope)
             )
-            self._sanitize_document_content(units)
             shadow = self._raw_shadow_index()
             md = self._raw_markdown()
             with document_operation(md.root, shadow.write_lock_key, writing=True):
-                for unit in units:
-                    # 先取旧 unit 拿 old content + md_filename（replace_content 的定位锚与路径）。
-                    olds = shadow.get_units(scope, [unit.id])
-                    old = olds[0] if olds else None
-                    if old is None and unit.system_metadata.get("memory_type") == "experience":
-                        raise NotFoundError("memory_unit", unit.id)
-                    if MD_TITLE_KEY in unit.system_metadata:
-                        # 与文件标题使用同一单行值，后续更新才能用旧标题准确定位。
-                        unit.system_metadata[MD_TITLE_KEY] = " ".join(
-                            str(unit.system_metadata[MD_TITLE_KEY] or "").split()
+                if self._protected_documents is not None:
+                    previous_units = shadow.get_units(scope, [unit.id for unit in units])
+                    existing = {unit.id: unit for unit in previous_units}
+                    protected, ordinary = [], []
+                    for unit in units:
+                        old = existing.get(unit.id)
+                        path = old.system_metadata.get(MD_FILENAME_KEY, "") if old else ""
+                        if (
+                            path and is_protected_text_unit(old)
+                            and not self._protected_documents.protects(path)
+                        ):
+                            self._protected_documents.add([], adopt=path)
+                        if self._protected_documents.protects(path):
+                            unit.system_metadata[MD_FILENAME_KEY] = path
+                            if class_from_md_path(path) == "daily_memory":
+                                unit.system_metadata[MD_TITLE_KEY] = old.system_metadata.get(
+                                    MD_TITLE_KEY, "",
+                                )
+                            protected.append(unit)
+                        else:
+                            if self._protected_documents.protects(
+                                unit.system_metadata.get(MD_FILENAME_KEY, ""),
+                            ):
+                                raise ValidationError("An update cannot change document protection")
+                            ordinary.append(unit)
+                    if protected:
+                        self._protected_documents.mutate(
+                            updated=protected, retire_archived=require_document_match,
                         )
-                    has_block = True
-                    if old is not None and is_collective_diary_path(
-                        old.system_metadata.get(MD_FILENAME_KEY, "")
-                    ):
-                        hides_old = old.lifecycle in (
-                            LifecycleState.ACTIVE, LifecycleState.ARCHIVED,
-                        ) and unit.lifecycle in (
-                            LifecycleState.SUPERSEDED, LifecycleState.FORGOTTEN,
-                        )
-                        changes_content = unit.content != old.content
-                        if hides_old or changes_content:
-                            has_block = self._require_diary_block(
-                                md, shadow, old, allow_version_pair=hides_old,
-                                new_content=unit.content if changes_content else None,
-                                allow_missing=(
-                                    not changes_content
-                                    and unit.lifecycle is LifecycleState.FORGOTTEN
-                                ),
-                            )
-                    # 影子索引覆写（id 不存在内部报 NotFoundError，对齐 KVStore.update）。
-                    shadow.update_units(scope, [unit])
-                    # md 侧按 content 是否变化分两路：OVERWRITE（content 变）走
-                    # replace_content 改块（§5.2.1）；SUPERSEDE（content 不变、仅
-                    # lifecycle ACTIVE→SUPERSEDED）走 remove_content 删旧块——md 真源
-                    # 不能留"幽灵块"让用户看到新旧两条都在，必须物理删旧块与影子索引
-                    # lifecycle 投影列更新同口径（下方 line 见 remove_content 分支）。
-                    # 对比使用 segments[0].content，与 md/影子索引 _content_of 同源。
-                    if old is None or not has_block:
-                        continue
-                    if old.system_metadata.get("memory_type") == "experience":
-                        try:
-                            md.change_experience(scope, old, unit)
-                        except Exception:
-                            shadow.update_units(scope, [old])
-                            raise
-                        continue
-                    old_content = old.segments[0].content if old.segments else ""
-                    new_content = unit.segments[0].content if unit.segments else ""
-                    md_filename = (old.system_metadata or {}).get(MD_FILENAME_KEY, "")
-                    # daily 文件的标题标识团队；只有非 daily 块使用 md_title。
-                    metadata = unit.system_metadata or {}
-                    new_title = None
-                    if (
-                        class_from_md_path(md_filename) != "daily_memory"
-                        and MD_TITLE_KEY in metadata
-                    ):
-                        new_title = str(metadata.get(MD_TITLE_KEY) or "").strip()
-                    if old.lifecycle is LifecycleState.ARCHIVED:
-                        continue
-                    hides_memory = unit.lifecycle in {
-                        LifecycleState.SUPERSEDED, LifecycleState.FORGOTTEN,
-                    }
-                    archives_duplicate = (
-                        require_document_match and unit.lifecycle is LifecycleState.ARCHIVED
+                    units = ordinary
+                if not units:
+                    return
+
+                def commit():
+                    self._update_documents(scope, units, md, shadow, require_document_match)
+
+                if self._protected_documents is None:
+                    commit()
+                else:
+                    self._protected_documents.write_special(units, commit)
+
+        else:
+            # 非文档路径：KV 真源（原样）。
+            kv = self._kv()
+            for unit in units:
+                kv.update(scope, memory_key(unit.id), dumps(unit))
+
+    def _update_documents(self, scope, units, md, shadow, require_document_match):
+        self._sanitize_document_content(units)
+        for unit in units:
+            # 先取旧 unit 拿 old content + md_filename（replace_content 的定位锚与路径）。
+            olds = shadow.get_units(scope, [unit.id])
+            old = olds[0] if olds else None
+            if old is None and unit.system_metadata.get("memory_type") == "experience":
+                raise NotFoundError("memory_unit", unit.id)
+            if MD_TITLE_KEY in unit.system_metadata:
+                # 与文件标题使用同一单行值，后续更新才能用旧标题准确定位。
+                unit.system_metadata[MD_TITLE_KEY] = " ".join(
+                    str(unit.system_metadata[MD_TITLE_KEY] or "").split()
+                )
+            has_block = True
+            if old is not None and is_collective_diary_path(
+                old.system_metadata.get(MD_FILENAME_KEY, "")
+            ):
+                hides_old = old.lifecycle in (
+                    LifecycleState.ACTIVE, LifecycleState.ARCHIVED,
+                ) and unit.lifecycle in (
+                    LifecycleState.SUPERSEDED, LifecycleState.FORGOTTEN,
+                )
+                changes_content = unit.content != old.content
+                if hides_old or changes_content:
+                    has_block = self._require_diary_block(
+                        md, shadow, old, allow_version_pair=hides_old,
+                        new_content=unit.content if changes_content else None,
+                        allow_missing=(
+                            not changes_content
+                            and unit.lifecycle is LifecycleState.FORGOTTEN
+                        ),
                     )
-                    removes_block = old.lifecycle is LifecycleState.ACTIVE and (
-                        hides_memory or archives_duplicate
-                    )
-                    title_changed = (
-                        new_title is not None
-                        and new_title != str(
-                            (old.system_metadata or {}).get(MD_TITLE_KEY) or ""
-                        ).strip()
-                        and old.lifecycle is LifecycleState.ACTIVE
-                        and unit.lifecycle is LifecycleState.ACTIVE
-                    )
-                    if old_content == new_content or removes_block:
-                        # Retired units remain in the index for history, with no visible MD block.
-                        if removes_block:
-                            if md_filename:
-                                # remove_content 未命中（md 与索引漂移）返 False 不抛错，
-                                # 普通文档漂移交看门狗对账；共享日记未命中时回滚索引。
-                                try:
-                                    options = {}
-                                    if require_document_match:
-                                        options["title"] = memory_block_title(
-                                            old,
-                                            daily=class_from_md_path(md_filename) == "daily_memory",
-                                        )
-                                    removed = md.remove_content(
-                                        scope, md_filename, old_content, **options,
-                                    )
-                                    if require_document_match and not removed:
-                                        raise ConflictError("document block", unit.id)
-                                    if not removed and is_collective_diary_path(md_filename):
-                                        raise ValidationError(
-                                            "Collective diary block was not found"
-                                        )
-                                except Exception as exc:
-                                    logger.error(
-                                        "doc update failed unit=%s: %s",
-                                        unit.id[:8], exc,
-                                    )
-                                    try:
-                                        shadow.update_units(scope, [old])
-                                    except Exception as comp_exc:
-                                        logger.warning(
-                                            "update 补偿失败 unit=%s: %s",
-                                            unit.id[:8], comp_exc,
-                                        )
-                                    raise
-                                if not removed:
-                                    logger.warning(
-                                        "doc update: md block not found, drift "
-                                        "suspected unit=%s md_filename=%s",
-                                        unit.id[:8], md_filename,
-                                    )
-                        if removes_block or not title_changed:
-                            continue
+            # 影子索引覆写（id 不存在内部报 NotFoundError，对齐 KVStore.update）。
+            shadow.update_units(scope, [unit])
+            # md 侧按 content 是否变化分两路：OVERWRITE（content 变）走
+            # replace_content 改块（§5.2.1）；SUPERSEDE（content 不变、仅
+            # lifecycle ACTIVE→SUPERSEDED）走 remove_content 删旧块——md 真源
+            # 不能留"幽灵块"让用户看到新旧两条都在，必须物理删旧块与影子索引
+            # lifecycle 投影列更新同口径（下方 line 见 remove_content 分支）。
+            # 对比使用 segments[0].content，与 md/影子索引 _content_of 同源。
+            if old is None or not has_block:
+                continue
+            if old.system_metadata.get("memory_type") == "experience":
+                try:
+                    md.change_experience(scope, old, unit)
+                except Exception:
+                    shadow.update_units(scope, [old])
+                    raise
+                continue
+            old_content = old.segments[0].content if old.segments else ""
+            new_content = unit.segments[0].content if unit.segments else ""
+            md_filename = (old.system_metadata or {}).get(MD_FILENAME_KEY, "")
+            # daily 文件的标题标识团队；只有非 daily 块使用 md_title。
+            metadata = unit.system_metadata or {}
+            new_title = None
+            if (
+                class_from_md_path(md_filename) != "daily_memory"
+                and MD_TITLE_KEY in metadata
+            ):
+                new_title = str(metadata.get(MD_TITLE_KEY) or "").strip()
+            if old.lifecycle is LifecycleState.ARCHIVED:
+                continue
+            hides_memory = unit.lifecycle in {
+                LifecycleState.SUPERSEDED, LifecycleState.FORGOTTEN,
+            }
+            archives_duplicate = (
+                require_document_match and unit.lifecycle is LifecycleState.ARCHIVED
+            )
+            removes_block = old.lifecycle is LifecycleState.ACTIVE and (
+                hides_memory or archives_duplicate
+            )
+            title_changed = (
+                new_title is not None
+                and new_title != str(
+                    (old.system_metadata or {}).get(MD_TITLE_KEY) or ""
+                ).strip()
+                and old.lifecycle is LifecycleState.ACTIVE
+                and unit.lifecycle is LifecycleState.ACTIVE
+            )
+            if old_content == new_content or removes_block:
+                # Retired units remain in the index for history, with no visible MD block.
+                if removes_block:
                     if md_filename:
-                        # 普通文档未命中（如手改 md）返 False，漂移交看门狗（§12.3）对账。
-                        # 补偿（F08 决策四「写失败补偿」）：md 抛异常时 shadow 已改成 new，
-                        # 回滚 shadow.update_units([old]) 还原旧值和投影。共享日记未命中也回滚。
+                        # remove_content 未命中（md 与索引漂移）返 False 不抛错，
+                        # 普通文档漂移交看门狗对账；共享日记未命中时回滚索引。
                         try:
-                            replaced = md.replace_content(
-                                scope, md_filename, old_content, new_content,
-                                new_title=new_title,
-                                old_title=(
-                                    str(old.system_metadata[MD_TITLE_KEY] or "").strip()
-                                    if new_title is not None and MD_TITLE_KEY in old.system_metadata
-                                    else None
-                                ),
+                            options = {}
+                            if require_document_match:
+                                options["title"] = memory_block_title(
+                                    old,
+                                    daily=class_from_md_path(md_filename) == "daily_memory",
+                                )
+                            removed = md.remove_content(
+                                scope, md_filename, old_content, **options,
                             )
-                            if require_document_match and not replaced:
+                            if require_document_match and not removed:
                                 raise ConflictError("document block", unit.id)
-                            if not replaced and is_collective_diary_path(md_filename):
-                                raise ValidationError("Collective diary block was not found")
+                            if not removed and is_collective_diary_path(md_filename):
+                                raise ValidationError(
+                                    "Collective diary block was not found"
+                                )
                         except Exception as exc:
                             logger.error(
-                                "doc update failed unit=%s: %s", unit.id[:8], exc
+                                "doc update failed unit=%s: %s",
+                                unit.id[:8], exc,
                             )
                             try:
                                 shadow.update_units(scope, [old])
@@ -626,16 +683,49 @@ class CompositeDomainStore(DomainStore):
                                     unit.id[:8], comp_exc,
                                 )
                             raise
-                        if not replaced:
+                        if not removed:
                             logger.warning(
-                                "doc update: md block not found, drift suspected "
-                                "unit=%s md_filename=%s", unit.id[:8], md_filename
+                                "doc update: md block not found, drift "
+                                "suspected unit=%s md_filename=%s",
+                                unit.id[:8], md_filename,
                             )
-        else:
-            # 非文档路径：KV 真源（原样）。
-            kv = self._kv()
-            for unit in units:
-                kv.update(scope, memory_key(unit.id), dumps(unit))
+                if removes_block or not title_changed:
+                    continue
+            if md_filename:
+                # 普通文档未命中（如手改 md）返 False，漂移交看门狗（§12.3）对账。
+                # 补偿（F08 决策四「写失败补偿」）：md 抛异常时 shadow 已改成 new，
+                # 回滚 shadow.update_units([old]) 还原旧值和投影。共享日记未命中也回滚。
+                try:
+                    replaced = md.replace_content(
+                        scope, md_filename, old_content, new_content,
+                        new_title=new_title,
+                        old_title=(
+                            str(old.system_metadata[MD_TITLE_KEY] or "").strip()
+                            if new_title is not None and MD_TITLE_KEY in old.system_metadata
+                            else None
+                        ),
+                    )
+                    if require_document_match and not replaced:
+                        raise ConflictError("document block", unit.id)
+                    if not replaced and is_collective_diary_path(md_filename):
+                        raise ValidationError("Collective diary block was not found")
+                except Exception as exc:
+                    logger.error(
+                        "doc update failed unit=%s: %s", unit.id[:8], exc
+                    )
+                    try:
+                        shadow.update_units(scope, [old])
+                    except Exception as comp_exc:
+                        logger.warning(
+                            "update 补偿失败 unit=%s: %s",
+                            unit.id[:8], comp_exc,
+                        )
+                    raise
+                if not replaced:
+                    logger.warning(
+                        "doc update: md block not found, drift suspected "
+                        "unit=%s md_filename=%s", unit.id[:8], md_filename
+                    )
 
     def delete(
         self,
@@ -669,6 +759,19 @@ class CompositeDomainStore(DomainStore):
             md = self._raw_markdown()
             with document_operation(md.root, shadow.write_lock_key, writing=True):
                 olds = shadow.get_units(scope, unit_ids)
+                if self._protected_documents is not None:
+                    protected = []
+                    for old in olds:
+                        path = old.system_metadata.get(MD_FILENAME_KEY, "")
+                        if self._protected_documents.protects(path):
+                            protected.append(old)
+                    if protected:
+                        self._protected_documents.mutate(deleted=protected)
+                        protected_ids = {unit.id for unit in protected}
+                        olds = [unit for unit in olds if unit.id not in protected_ids]
+                        unit_ids = [uid for uid in unit_ids if uid not in protected_ids]
+                if not unit_ids:
+                    return
                 document_units = []
                 for old in olds:
                     if is_collective_diary_path(old.system_metadata.get(MD_FILENAME_KEY, "")):
@@ -738,6 +841,8 @@ class CompositeDomainStore(DomainStore):
                                 len(removed), md_comp_exc,
                             )
                     raise
+                if self._protected_documents:
+                    self._protected_documents.privacy.discard(scope, [u.id for u in olds])
         else:
             # 非文档路径：KV 真源（原样）。
             kv = self._kv()
@@ -1101,6 +1206,24 @@ class CompositeDomainStore(DomainStore):
         shadow = self._raw_shadow_index()
         md = self._raw_markdown()
         with document_operation(md.root, shadow.write_lock_key, writing=True):
+            protected = self._protected_documents
+            if protected is not None and all(
+                protected.protects(unit.system_metadata.get(MD_FILENAME_KEY, ""))
+                for unit in before
+            ):
+                for expected in before:
+                    current = self.get(expected.scope, [expected.id], access=access)
+                    if not current or dumps(current[0]) != dumps(expected):
+                        return False
+                    replacement = replacements[scoped_unit_key(expected.scope, expected.id)]
+                    if replacement.system_metadata.get(MD_FILENAME_KEY) != (
+                        expected.system_metadata.get(MD_FILENAME_KEY)
+                    ):
+                        raise ValidationError("Consolidation must preserve the Markdown document")
+                protected.mutate(updated=list(after), retire_archived=True)
+                if on_commit is not None:
+                    on_commit()
+                return True
             kept, retired = after
             kept_before = originals[scoped_unit_key(kept.scope, kept.id)]
             for expected in before:
@@ -1355,7 +1478,7 @@ class CompositeDomainStore(DomainStore):
     def publish_profile(
         self, scope: Scope, text: str, previous_text: str | None, *,
         document: str | None = None, access: StorageAccessContext | None = None,
-        verify_inputs: Callable[[], None] | None = None,
+        verify_inputs: Callable[[], list[MemoryUnit] | None] | None = None,
     ) -> bool:
         """Atomically publish Markdown and its cursor if the user's file has not changed."""
         self._authorize(access, scope, StorageAction.UPDATE, "memory_unit")
@@ -1384,17 +1507,45 @@ class CompositeDomainStore(DomainStore):
             )
             if current != previous_text:
                 return False
-            if verify_inputs is not None:
-                verify_inputs()
-            if document is None:
-                profile_document.replace_text(path, text)
+            verified = verify_inputs() if verify_inputs is not None else None
+
+            def publish(value):
+                if document is None:
+                    profile_document.replace_text(path, value)
+                else:
+                    profile_document.replace_summary(
+                        path, value, current,
+                        lambda headers: shadow.save_summary_headers(
+                            scope, str(path), headers, access=access,
+                        ),
+                    )
+
+            if self._protected_documents is None:
+                publish(text)
             else:
-                profile_document.replace_summary(
-                    path, text, current,
-                    lambda headers: shadow.save_summary_headers(
-                        scope, str(path), headers, access=access,
-                    ),
-                )
+                privacy = self._protected_documents.privacy
+                header, body = profile_document.split_summary(text)
+                # A generated summary may only inherit references from revalidated rows.
+                sources = [item for item in verified or [] if item.scope == scope]
+                tokens = re.compile(r"\[JW-PRIVATE:[0-9a-f]{48}\]")
+                allowed = {token for item in sources for token in tokens.findall(item.content)}
+                if document is None and current:
+                    allowed.update(tokens.findall(current))
+                body = tokens.sub(lambda hit: hit[0] if hit[0] in allowed else "[PRIVATE]", body)
+                unit = profile_document.summary_unit(scope, relative, body)
+                unit.provenance = [item.id for item in sources]
+
+                def read_back():
+                    snapshot = profile_document.read(path)
+                    if snapshot is None:
+                        return None
+                    _, saved = profile_document.split_summary(snapshot)
+                    result = profile_document.summary_unit(scope, relative, saved)
+                    privacy.refresh_revision(result)
+                    return result
+
+                with privacy.staging_scope():
+                    privacy.write(unit, lambda item: publish(header + item.content), read_back)
         return True
 
     def _require_profile_documents(self) -> None:
@@ -1431,6 +1582,9 @@ class CompositeDomainStore(DomainStore):
             raise ValidationError(
                 "read_md_file requires document mode (write_document=true)"
             )
+        path = collective_path or MarkdownStore.resolve_md_path(md_basename, project, team=team)
+        if self._protected_documents is not None and self._protected_documents.protects(path):
+            return self._protected_documents.read(scope, path, line_range)
         md = self._raw_markdown()
         shadow = self._raw_shadow_index()
         text = md.read_content(
@@ -1512,8 +1666,6 @@ class CompositeDomainStore(DomainStore):
             raise ValidationError(
                 "edit_md_file requires document mode (write_document=true)"
             )
-        md = self._raw_markdown()
-        shadow = self._raw_shadow_index()
         rel_path = collective_path or MarkdownStore.resolve_md_path(md_basename, project, team=team)
         if profile_scopes is not None:
             if rel_path != "USER.md" or scope not in profile_scopes:
@@ -1527,6 +1679,8 @@ class CompositeDomainStore(DomainStore):
                         "Shared profile edit cannot cross user identity or session"
                     )
                 self._authorize(access, related, StorageAction.ADD, "memory_unit")
+        md = self._raw_markdown()
+        shadow = self._raw_shadow_index()
         document_options = {"project": project, **({"team": team} if team else {})}
         if collective_path:
             document_options["collective_path"] = collective_path
@@ -1538,6 +1692,12 @@ class CompositeDomainStore(DomainStore):
                 shadow, scope, rel_path, edited_block_hashes(raw_old, old_text),
                 profile_scopes=profile_scopes,
             )
+            if self._protected_documents is not None:
+                rows = shadow.document_units(rel_path)
+                if self._protected_documents.protects(rel_path) or (
+                    any(is_protected_text_unit(unit) for unit in rows)
+                ):
+                    return self._protected_documents.edit(scope, rel_path, old_text, new_text)
             # edit 前后全文块（含跨 scope），用于精确 diff：truly_inserted = new - old
             # 只含 edit 真正新增的块（不含跨 scope 已有块——其 hash 在 old_full 里），
             # 避免 list_units_by_md 跨 scope 导致当前 scope edit 误标/误插他 scope unit。

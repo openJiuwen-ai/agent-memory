@@ -73,7 +73,7 @@ class UserProfileSummary:
         )
         if not self._store.publish_profile(scope, text, previous, access=access):
             raise ConflictError("user profile", profile_document.profile_id(scope))
-        return profile_document.unpack(text)[0], _revision(text)
+        return self.read(scope, access)
 
     def summary(
         self,

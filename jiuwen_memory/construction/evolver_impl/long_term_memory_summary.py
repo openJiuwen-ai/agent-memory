@@ -141,27 +141,30 @@ class LongTermMemorySummary(LongTermSummaryOperator):
             return {"body": "", "revision": ""}
         try:
             sources, body = _unpack_summary(text)
-            if not self._sources_current(sources, authorize_read, access):
+            if self._verified_sources(sources, authorize_read, access) is None:
                 return {"body": "", "revision": ""}
         except (AttributeError, TypeError, ValueError, KeyError):
             return {"body": "", "revision": ""}
         return {"body": body, "revision": _revision(text)}
 
-    def _sources_current(
+    def _verified_sources(
         self, sources: dict[str, dict[str, str]], authorize_read: Callable[[MemoryUnit], bool],
         access: StorageAccessContext,
-    ) -> bool:
+    ) -> list[MemoryUnit] | None:
+        # A summary with no retained inputs is valid. Only None means validation failed.
+        verified = []
         for coords, revisions in sources.items():
             bucket = Scope(**json.loads(coords))
             current = self._store.get(bucket, list(revisions), access=access)
             by_id = {unit.id: unit for unit in current if unit.scope == bucket}
             for uid, revision in revisions.items():
                 unit = by_id.get(uid)
-                if unit is None or not eligible(unit) or not authorize_read(unit):
-                    return False
+                if unit is None or not eligible(unit, for_summary=True) or not authorize_read(unit):
+                    return None
                 if _summary_input_revision(unit) != revision:
-                    return False
-        return True
+                    return None
+                verified.append(unit)
+        return verified
 
     def summarize_documents(
         self, scope: Scope, buckets: list[Scope], document: str | None,
@@ -189,7 +192,7 @@ class LongTermMemorySummary(LongTermSummaryOperator):
                 if index and index % 512 == 0:
                     check_cancelled()
                 source = unit.system_metadata.get(MD_FILENAME_KEY)
-                if not eligible(unit):
+                if not eligible(unit, for_summary=True):
                     continue
                 if not matches(unit):
                     continue
@@ -341,9 +344,11 @@ class LongTermMemorySummary(LongTermSummaryOperator):
         sources = b64encode(json.dumps(by_scope).encode()).decode("ascii")
         text = f"{header}<!-- long-term-sources:{sources} -->\n\n" + "\n".join(lines) + "\n"
 
-        def verify_inputs() -> None:
-            if not self._sources_current(by_scope, authorize_read, access):
+        def verify_inputs() -> list[MemoryUnit]:
+            verified = self._verified_sources(by_scope, authorize_read, access)
+            if verified is None:
                 raise ConflictError("long-term memory inputs", target)
+            return verified
 
         if not self._store.publish_profile(
             scope, text, previous, document=source, access=access, verify_inputs=verify_inputs,

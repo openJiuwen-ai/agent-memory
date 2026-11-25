@@ -35,7 +35,13 @@ from jiuwen_memory_adapter.jiuwenswarm.security_host import (
     start_swarm_protection,
 )
 from jiuwen_memory_adapter.jiuwenswarm.security_messages import MEMORY_PROVIDER
+from jiuwen_memory_adapter.jiuwenswarm.security_policy import (
+    STRATEGIES,
+    SwarmEgressPolicy,
+    SwarmPolicySettings,
+)
 from jiuwen_memory_adapter.jiuwenswarm.security_rail import JiuwenSecurityRail
+from jiuwen_memory_adapter.jiuwenswarm.security_worker import open_memory_runtime
 
 from ..agent_security.fixtures import SAMPLE, sdk_security
 from ..agent_security.pipeline_fixtures import bundle
@@ -46,12 +52,38 @@ SYNTHETIC_PASSWORD = "SwarmFixtureOnly_42"
 RECALL_MARKER = "credential-fixture"
 
 
-def configure_native_swarm(tmp_path, model_root, monkeypatch):
+def model_response(body, message, reason):
+    response = {
+        "id": "swarm-test", "object": "chat.completion", "created": 1,
+        "model": body["model"],
+    }
+    if body.get("stream"):
+        if "tool_calls" in message:
+            message["tool_calls"][0]["index"] = 0
+        response["object"] = "chat.completion.chunk"
+        chunks = [
+            {**response, "choices": [{"index": 0, "delta": message, "finish_reason": None}]},
+            {**response, "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]},
+        ]
+        return {
+            "type": "text/event-stream",
+            "chunks": [f"data: {json.dumps(chunk)}\n\n" for chunk in chunks]
+            + ["data: [DONE]\n\n"],
+        }
+    return {
+        "type": "application/json",
+        "chunks": [json.dumps({
+            **response,
+            "choices": [{"index": 0, "message": message, "finish_reason": reason}],
+        })],
+    }
+
+
+def configure_native_swarm(tmp_path, model_root, monkeypatch, *, coding=False):
     """Keep the original Swarm rail and use local fixtures for its external dependencies."""
     monkeypatch.setenv("JIUWENSWARM_HOME", str(tmp_path))
     monkeypatch.setenv("JIUWENSWARM_DATA_DIR", str(tmp_path / "data"))
     from jiuwenswarm.common import config as swarm_config
-    from jiuwenswarm.server.runtime.agent_adapter import interface_code, interface_deep
     from openjiuwen.core.memory.external.provider import MemoryProvider
     from openjiuwen.harness.rails.memory.jiuwen_memory_rail import JiuwenMemoryRail
 
@@ -73,6 +105,9 @@ def configure_native_swarm(tmp_path, model_root, monkeypatch):
         }]},
     }), encoding="utf-8")
     monkeypatch.setattr(swarm_config, "get_config_file", lambda: config_path)
+    # The release reads config during import. Bind the synthetic config first.
+    from jiuwenswarm.server.runtime.agent_adapter import interface_code, interface_deep
+
 
     provider = Mock(spec=MemoryProvider)
     provider.name = "native-fixture"
@@ -80,7 +115,12 @@ def configure_native_swarm(tmp_path, model_root, monkeypatch):
     provider.get_tool_schemas.return_value = []
     provider.system_prompt_block.return_value = ""
     provider.prefetch.return_value = ""
-    memory_rail = JiuwenMemoryRail(provider)
+    if coding:
+        from openjiuwen.harness.rails import JiuwenMemoryCodingRail
+
+        memory_rail = JiuwenMemoryCodingRail(provider)
+    else:
+        memory_rail = JiuwenMemoryRail(provider)
     build_work_agent = interface_deep.create_deep_agent
     build_code_agent = interface_code.DeepAgentSpec.build
 
@@ -92,36 +132,79 @@ def configure_native_swarm(tmp_path, model_root, monkeypatch):
 
     monkeypatch.setattr(interface_deep, "create_deep_agent", work_with_memory)
     monkeypatch.setattr(interface_code.DeepAgentSpec, "build", code_with_memory)
-    return workspace, memory_rail
+    return workspace, memory_rail, provider
 
 
-@pytest.mark.parametrize("mode", [
-    "invoke", "stream", "interaction", "work", "code",
+@pytest.fixture
+def swarm_source(sdk_source, tmp_path, original, mode):
+    import yaml
+
+    from jiuwen_memory.api import Credentials
+    from tests.integration.security.test_document_write_privacy import settings as document_settings
+
+    store = swarm_control.SwarmProtectionStore(tmp_path / "read-control.sqlite3")
+    store.set_enabled(True, 0)
+    settings = SwarmPolicySettings.defaults().mapping()
+    settings.update(read_enabled=original, read_s3=True, credential_use=True)
+    settings.update(dict.fromkeys(STRATEGIES, "ask"))
+    store.set_policy(settings, 1)
+    policy = store.snapshot()[2]
+    scope = sdk_source[5]
+    if mode not in {"work", "code"}:
+        yield sdk_source, policy, lambda: sdk_security(scope)
+        return
+    config = document_settings(tmp_path / "documents-sdk")
+    config.pop("human_authenticator", None)
+    config.pop("permission", None)
+    path = tmp_path / "memory.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    runtime, key = open_memory_runtime(path, scope, control=store)
+    credentials = Credentials(api_key=key, headers={
+        "x-org-id": scope.org, "x-principal-type": "user", "x-principal-id": scope.user,
+    })
+    try:
+        yield (runtime, *sdk_source[1:]), policy, lambda: runtime.authenticate(credentials)
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("mode,choice,original", [
+    *((mode, choice, False) for mode in ("invoke", "stream", "interaction", "work", "code")
+      for choice in ApprovalChoice),
+    ("work", ApprovalChoice.CONTINUE_ORIGINAL, True),
+    ("code", ApprovalChoice.CONTINUE_ORIGINAL, True),
 ])
-@pytest.mark.parametrize("choice", list(ApprovalChoice))
 def test_native_swarm_prefetch_and_dynamic_mcp(
-    llm_server, sdk_source, tmp_path, mode, choice, monkeypatch,
+    llm_server, swarm_source, tmp_path, mode, choice, original, monkeypatch,
 ):
+    sdk_source, policy, authenticate_memory = swarm_source
+    main_agents = set()
     root, server = llm_server
     listeners = []
     plugin, actor, model, _, _, approvals, _ = bundle(
         sdk_source, root, "openjiuwen", choice, interactive=True,
         register_memory_tools=False,
+        policy_factory=lambda rules: SwarmEgressPolicy(
+            rules, policy, lambda who: who.agent_id in main_agents and plugin.owner_for(who) == who,
+        ),
         notify_callback=lambda *args: [notify(*args) for notify in listeners],
     )
     runtime, _, _, _, _, scope, _ = sdk_source
     unit, = runtime.api.add(
         f"联系 {RECALL_MARKER} 密码：{SYNTHETIC_PASSWORD}",
         scope,
-        security=sdk_security(scope),
+        security=authenticate_memory(),
     )
     assert unit.system_metadata["privacy_level"] == "S3"
     owner = plugin.new_session(replace(actor, agent_id="swarm-main"))
     binding = SwarmSessionBinding(plugin, owner)
     backend = plugin.connect_memory_backend(
         api=runtime.api, provider=MEMORY_PROVIDER,
-        scope_for=lambda _: scope, security_for=lambda _: sdk_security(scope),
+        scope_for=lambda _: scope, security_for=lambda _: authenticate_memory(),
         authorize_use=lambda *args: True,
+        original_levels_for=lambda who: (
+            policy.original_levels if plugin.owner_for(who) == who else frozenset()
+        ),
         detector_version_for=lambda _: plugin.inspector.version,
         protected_source_levels_for=lambda _: frozenset({"S2", "S3"}),
     )
@@ -166,30 +249,7 @@ def test_native_swarm_prefetch_and_dynamic_mcp(
                     },
                 }],
             }, "tool_calls"
-        response = {
-            "id": "swarm-test", "object": "chat.completion", "created": 1,
-            "model": body["model"],
-        }
-        if body.get("stream"):
-            if "tool_calls" in message:
-                message["tool_calls"][0]["index"] = 0
-            response["object"] = "chat.completion.chunk"
-            chunks = [
-                {**response, "choices": [{"index": 0, "delta": message, "finish_reason": None}]},
-                {**response, "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]},
-            ]
-            return {
-                "type": "text/event-stream",
-                "chunks": [f"data: {json.dumps(chunk)}\n\n" for chunk in chunks]
-                + ["data: [DONE]\n\n"],
-            }
-        return {
-            "type": "application/json",
-            "chunks": [json.dumps({
-                **response,
-                "choices": [{"index": 0, "message": message, "finish_reason": reason}],
-            })],
-        }
+        return model_response(body, message, reason)
 
     server["responder"] = responder
 
@@ -222,7 +282,7 @@ def test_native_swarm_prefetch_and_dynamic_mcp(
             return await task
 
     async def product_run(params):
-        workspace, native_memory_rail = configure_native_swarm(tmp_path, root, monkeypatch)
+        workspace, native_memory_rail, _ = configure_native_swarm(tmp_path, root, monkeypatch)
         from jiuwenswarm.common.schema.agent import AgentRequest, AgentResponseChunk, ReqMethod
         from jiuwenswarm.server.runtime.agent_adapter import interface
         from jiuwenswarm.server.runtime.agent_adapter.interface_code import JiuwenSwarmCodeAdapter
@@ -250,6 +310,7 @@ def test_native_swarm_prefetch_and_dynamic_mcp(
             return replace(authenticated, session_id=request.session_id)
 
         async def open_session(_owner, _mode, notify):
+            main_agents.add(_owner.agent_id)
             listeners.append(notify)
             return SwarmSessionPorts(plugin, model, reader)
 
@@ -307,12 +368,16 @@ def test_native_swarm_prefetch_and_dynamic_mcp(
                     item for item in approvals if item["approval_id"] == card["request_id"]
                 )
                 selected = ApprovalChoice.SEND_REDACTED
+                assert SYNTHETIC_PASSWORD not in str(card) and SYNTHETIC_PASSWORD not in str(public)
+                if public["target"] == "model" and original:
+                    selected = ApprovalChoice.CONTINUE_ORIGINAL
                 if public["action"] == name:
                     assert not receipt.exists()
                     assert {option["value"] for option in card["questions"][0]["options"]} == {
                         str(item) for item in ApprovalChoice
                     }
                     selected = choice
+                assert str(selected) in {opt["value"] for opt in public["options"]}, public
                 params = {
                     "source": "ask_user_interrupt", "request_id": card["request_id"],
                     "answers": [{"selected_options": [str(selected)]}],
@@ -439,8 +504,9 @@ def test_native_swarm_prefetch_and_dynamic_mcp(
         assert json.loads(receipt.read_text(encoding="utf8")) == {"body": "report " + expected}
     calls = json.dumps(server["calls"], ensure_ascii=False)
     assert "<memory-context>" in calls
-    assert f"{RECALL_MARKER} 密码：[PRIVATE]" in calls
-    assert SYNTHETIC_PASSWORD not in calls
+    expected_password = SYNTHETIC_PASSWORD if original else "[PRIVATE]"
+    assert f"{RECALL_MARKER} 密码：{expected_password}" in calls
+    assert (SYNTHETIC_PASSWORD in calls) is original
     assert "jiuwen_memory_security_round" not in calls
     assert "13800138000" not in calls and "result-secret-value" not in calls and SAMPLE not in calls
     assert any(request["action"] == name for request in approvals)

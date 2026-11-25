@@ -46,8 +46,18 @@
         </div>
         <p id="policy-feedback" role="status" hidden></p>
         <fieldset class="configuration-panel">
-          <legend>记忆使用权限</legend>
+          <legend>原文读取</legend>
+          <p class="panel-description">仅主 Agent 可从记忆中读取原文。子 Agent 可按通信策略接收主 Agent 转发的内容，不继承原文读取权限。</p>
+          <div id="read-settings"></div>
+        </fieldset>
+        <fieldset class="configuration-panel">
+          <legend>外发控制</legend>
+          <p class="panel-description">仅控制使用了九问记忆的请求。自动继续不会额外还原原文。无法原样发送时，改发复检通过的脱敏内容。两者都不可用时中止。子 Agent 通信包括派发和回传。</p>
           <div id="outbound-settings"></div>
+        </fieldset>
+        <fieldset class="configuration-panel">
+          <legend>凭据使用</legend>
+          <div id="credential-settings"></div>
         </fieldset>
         <fieldset class="configuration-panel category-panel">
           <legend>敏感记忆扫描</legend>
@@ -66,18 +76,6 @@
             <dd id="write-redaction" role="status">正在读取</dd>
           </div>
         </dl>
-        <div class="setting-row">
-          <div>
-            <h3 id="credential-write-title">凭据写入兼容模式</h3>
-            <p id="credential-write-help">临时选项。开启时保留新写入的凭据原值。关闭前请迁移库中已有的明文凭据。保存后重启 Swarm 生效。</p>
-            <p id="credential-write-feedback" role="status" hidden></p>
-          </div>
-          <button id="credential-write-switch" class="setting-switch" type="button" role="switch"
-                  aria-checked="false" aria-labelledby="credential-write-title"
-                  aria-describedby="credential-write-help" disabled>
-            <span class="thumb"></span>
-          </button>
-        </div>
         <p id="config-empty">等待 AgentServer 回报配置。</p>
         <dl id="config" hidden></dl>
       </div>

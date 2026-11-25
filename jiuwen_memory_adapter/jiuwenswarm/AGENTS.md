@@ -2,6 +2,14 @@
 
 ## 模块地图
 
+- `extension.py` 和 `security_install.py` 安装个人版 WorkSwarm 应用扩展。
+  `security_control.py` 与 `security_policy.py` 维护所有者设置、版本及 Worker 回执。
+  `security_host.py`、`security_worker.py` 和 `security_binding.py` 装配原生 Work 与 Code 会话。
+  security_credentials.py 复核实际 MCP 接收方和模型认证目标，调用通用凭据服务。
+  `security_memory_tools.py` 管理原生读写、团队、视频工具的权限边界和安全回执。
+  `ReadToolProjection` 在单轮内按主体和调用 ID 关联脱敏回执与授权内容，仅在模型请求副本中替换。
+  `security_rail.py`、`security_messages.py` 与 `security_delivery.py` 负责调用、消息和回复边界。
+
 | 文件 | 职责 |
 |---|---|
 | agent_memory_provider.py | Provider、HTTP/普通 SDK 客户端、共享 SDK continuity 客户端、本机服务客户端 `_LocalClient`；continuity_request 校验 DTO 并注入可信上下文 |
@@ -14,14 +22,30 @@
 | memory_tools.py | 共用工具定义与文档读取、编辑操作 |
 | sdk_runtime.py | 同进程共享 runtime、lease、统一有界执行池和真实在途操作计数、关闭状态机 |
 
-| `security_*.py` | Work／Code 文本会话装配、回执、原会话审批及安全交付 |
-| `security_rail.py` | `JiuwenSecurityRail`，将模型与工具的前后置边界映射到 Swarm 原生回调 |
-| `security_policy.py` | 记忆使用权限、检测类别和分级的校验及检测器装配 |
-| `security_write.py` | 在个人版 Swarm Worker 装配原生 SDK 时应用临时凭据写入兼容模式 |
-| `security_messages.py` | 通过原生工具、子 Agent 工厂与文本流绑定父子身份，守护派发和回传 |
-| `extension.py`、`extension.yaml`、`frontend/` | Swarm 发现的扩展入口及设置页 |
-
 ## 行为铁律
+
+- Swarm 侧栏显示 mV，设置页显示 memoryVault。写入脱敏状态只读展示记忆配置，Worker 回执只证明使用保护状态。会话使用保护开关只更新本地期望状态。
+- 新安装开启保护、原文读取、S2 和专用凭据使用，关闭 S3 原文读取。四个出口按 S2、S3
+  独立配置，默认自动继续。原样发送未获准时仅可改发允许且复检通过的脱敏候选。
+  升级不扩大已有授权，缺失策略的旧配置保留逐次审批。
+- 策略和使用保护开关共用修订号。新会话取 Worker 已应用的策略快照，已有会话保留原快照，原文读取、外发和凭据使用还要检查当前权限。
+- memoryVault 使用 WorkSwarm 0.2.10 的 Gateway 解析配置和扩展目录。管理页和 Worker 共用实例的 `infra/memoryvault`。
+- Gateway 拒绝损坏安装清单和无有效所有者会话的管理请求。Worker 保留记忆后端既有安全配置，遇到装配冲突时拒绝启动受保护路径。
+- 控制库初始化校验检测类别的展示标签、分组和默认分级。
+- 0.2.10 原生 JiuwenMemoryRail 和 JiuwenMemoryCodingRail 仅在受保护会话内代理预取。
+  版本相关的 Provider 绑定、缓存清理与工具归属核验集中在 `_NativeProvider`。
+  Code 主子 Agent 共享 Provider，分别核验工具注册和缓存，保留原生写入和
+  生命周期，退出时恢复。原生记忆读取需验证注册卡和实时策略，不能绕过 SDK 来源登记。
+  个人画像、长期摘要和显式选择的技能均复用文档版本校验。
+  主动读取的授权正文只能在本轮模型请求副本中匹配工具名、调用 ID、主体及脱敏结果后使用。
+  写入与视频工具须固定路由，复核原生 Provider 和真实参数。团队工具还要求成员与 SDK 范围匹配。
+- 短期凭据引用只在已签发的召回批次提示一次，不修改全局提示词。原生 MCP 普通调用沿用原通道。
+  只写密码字段和推理认证头在最终发送处逐次复核并注入，未核验的浏览器、脚本等路径拒绝还原。
+- 读取开关关闭时清除 S2、S3 授权，重开不得恢复。凭据使用和工具权限不授予原文读取权。
+- 工具和模型鉴权各自核验真实目标，单次审批。不得将秘密写入普通工具参数或模型消息。
+  主 Agent 才能请求显式原文授权。子 Agent 可接收获准转发的正文，来源继承不授予原文读取权限。
+  来源登记与最终发送都要重新核验，审批卡只展示脱敏预览。
+  配置页不改变九问记忆写入策略，原生 Provider 与受保护会话的只读接线分开维护。
 
 - 内置 SDK 的经验文档模式直接输出 `skills_dir/distilled/<skill_name>/SKILL.md`，保留现有同名技能，不启动发布清单同步。HTTP 与其余仍使用技能清单的模式同步时，仅更新或清理带当前空间来源标记且正文摘要未变的文件。
 
@@ -64,14 +88,6 @@
 - 进程内 Portal 启动授权在签发时固定 Provider key；省略时只允许唯一已注册来源，多来源必须显式选择。请求拒绝空 key，来源注销后不能转用其他 Provider；未知或已注销 key 不得签发新链接。
 - SDK 的 `portal.task_space` 绑定只读任务页，独立于个人写入范围；HTTP 的任务空间由服务端配置。
 - continuity 调试日志使用 `[continuity.*]` 标记，记录操作、Session/task/binding/event 身份、条数、缺口和耗时；不记录正文、查询描述或凭证。Provider 沿用宿主 logger 名，sdk_runtime 使用本模块 logger，由宿主按需转发。
-- Swarm 侧栏显示 mV，设置页显示 memoryVault。写入脱敏状态通过已安装的记忆配置和 Worker 回执只读展示。会话使用保护开关只更新本地期望状态。
-- 策略和使用保护开关共用修订号。新会话取 Worker 已应用的策略快照，已有会话继续使用原快照。
-- memoryVault 使用 WorkSwarm 0.2.10 的 Gateway 解析配置和扩展目录。管理页和 Worker 共用实例的 `infra/memoryvault`。
-- Gateway 拒绝损坏安装清单和无有效所有者会话的管理请求。Worker 保留记忆后端既有安全配置，遇到装配冲突时拒绝启动受保护路径。
-- 控制库初始化校验检测类别的展示标签、分组和默认分级。
-- 默认分级为 S3 的类别初始不扫描，已保存的类别启用状态优先。
-- 凭据写入兼容模式独立保存，重启 Swarm Worker 后才参与原生内置 SDK 的写入装配。
-  装配只复制并覆盖凭据类正则规则，保留其余写入配置和使用阶段策略。
 
 ## 与其他子目录的边界
 

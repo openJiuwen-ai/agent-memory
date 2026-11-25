@@ -33,6 +33,7 @@ from tests.support.scoped_authenticator import ScopedAuthenticator
         "batch",
         "shared",
         "document",
+        "protected_document",
         "archive_error",
         "http",
         "http_fallback",
@@ -77,7 +78,7 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
     config["engine"] = {"default": {"target": "agent"}}
     config["llm"]["video_text"]["target"] = "echo"
     config["llm"]["video_vision"]["target"] = "echo"
-    if mode == "document":
+    if mode in {"document", "protected_document"}:
         from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import _agent_default_config
 
         base_config = _agent_default_config()
@@ -94,6 +95,13 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
             "default": {"target": "local", "params": {"root": str(documents)}}
         }
         config["shadow_index"]["default"]["params"]["db_path"] = str(documents / "shadow.db")
+    if mode == "protected_document":
+        from tests.integration.security.test_document_write_privacy import settings
+
+        secure = settings(tmp_path)
+        config["globals"]["privacy_enabled"] = True
+        for namespace in ("privacy", "privacy_store", "cryptography", "key_provider"):
+            config[namespace] = secure[namespace]
     calls = []
 
     def perception(self, video, work):
@@ -105,8 +113,11 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
                     "id": "clip",
                     "time_range": [0, 2],
                     "visual_summary": "Red screen",
-                    "detailed_caption": "The screen remains red.",
-                    "ASR": "",
+                    "detailed_caption": (
+                        "Red caption 13800138002" if mode == "protected_document"
+                        else "The screen remains red."
+                    ),
+                    "ASR": "电话 13900139002" if mode == "protected_document" else "",
                     "environment": "Red",
                 }
             ],
@@ -115,7 +126,10 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
                     "task_id": "event",
                     "topic": "Red",
                     "time_span": [0, 2],
-                    "narrative_summary": "A red screen.",
+                    "narrative_summary": (
+                        "A red screen 13800138003" if mode == "protected_document"
+                        else "A red screen."
+                    ),
                     "semantic_inference": "",
                     "child_clip_ids": ["clip"],
                 }
@@ -131,12 +145,23 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
             "jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime.embedding_configured",
             lambda ctx: False
         )
-    kernel = _build_kernel(config=Config.from_dict(config))
+    if mode == "protected_document":
+        from jiuwen_memory.api import assemble_server_runtime
+
+        kernel = assemble_server_runtime(
+            config=Config.from_dict(config), agent_read_policy=lambda *_: frozenset({"S2"}),
+        )
+    else:
+        kernel = _build_kernel(config=Config.from_dict(config))
     security = internal_context(ScopedAuthenticator(scope))
     handle = None
     ipc_directory = None
     try:
         metadata = {"infer": True, "pipeline": "video", "payload_id": "native-test"}
+        if mode == "protected_document":
+            text, = kernel.api.add("联系电话 13800138000", scope, security=security)
+            assert "13800138000" not in text.content
+            assert "[JW-PRIVATE:" in text.content
         if mode == "missing_embedding":
             from jiuwen_memory.api import ValidationError
 
@@ -199,6 +224,24 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
             assert status.status.value == "succeeded"
             units = status.detail["unit_ids"].split(",")
         assert len(units) == 2, result if mode == "batch" else units
+        if mode == "protected_document":
+            persisted = [kernel.api.get(uid, scope, security=security) for uid in units]
+            paths = {item.system_metadata["md_filename"] for item in persisted}
+            assert paths == {"memory/VIDEO.md"}
+            video_doc = documents / "memory" / "VIDEO.md"
+            published = video_doc.read_text(encoding="utf-8")
+            assert "Red screen" in published and "13900139002" not in published
+            assert "[JW-PRIVATE:" in published
+            restored = [
+                kernel.api.read_agent_original(
+                    item.id, scope, revision=item.system_metadata["privacy_revision"],
+                    levels=frozenset({"S2"}), security=security,
+                )
+                for item in persisted
+            ]
+            for phone in ("13900139002", "13800138002", "13800138003"):
+                assert phone not in published and phone not in str(persisted)
+                assert any(phone in value for value in restored)
         if mode == "archive_error":
             replay = kernel.api.add(
                 source.as_uri(),
@@ -242,7 +285,7 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
             from jiuwen_memory_entry.portal import shared
 
             ipc_directory = tempfile.TemporaryDirectory(prefix="mip-")
-            monkeypatch.setattr(shared._ipc, "state_root", lambda: Path(ipc_directory.name))
+            monkeypatch.setattr(shared._ipc, "state_root", lambda: Path(ipc_directory.name) / "ipc")
             location = shared.SharedPortalLocation((str(tmp_path), str(tmp_path / "index.db")))
             handle = shared.SharedPortalHandle(kernel, lambda: security, location, "test", port=0)
             link = handle.launch_url(scope)
@@ -288,8 +331,18 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
         if handle:
             handle.close()
         if ipc_directory:
-            ipc_directory.cleanup()
-        kernel.ingest_jobs.close()
+            # The child may briefly hold start.lock while releasing the last registration.
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    ipc_directory.cleanup()
+                    break
+                except PermissionError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.05)
+        if mode != "protected_document":
+            kernel.ingest_jobs.close()
         kernel.close()
 
 

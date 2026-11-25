@@ -55,6 +55,7 @@ from jiuwen_memory.control.space import SpaceManager
 from jiuwen_memory.control.types import AddReceipt
 
 from .admin_ops import AdminOpsMixin
+from .agent_view_ops import AgentViewOpsMixin, AgentViewPorts
 from .collective_ops import CollectiveOpsMixin
 from .continuity_ops import ContinuityOpsMixin
 from .dreaming import DreamingCoordinator
@@ -80,6 +81,7 @@ __all__ = ["LocalMemoryAPI", "_first_family_predicate", "_resolve_space_owner"]
 class LocalMemoryAPI(
     CollectiveOpsMixin,
     ContinuityOpsMixin,
+    AgentViewOpsMixin,
     HumanViewOpsMixin,
     WriteOpsMixin,
     QueryOpsMixin,
@@ -132,6 +134,8 @@ class LocalMemoryAPI(
         collective_dedup=None,
         collective_extractor=None,
         dreaming_registry_kv=None,
+        agent_view_ports: AgentViewPorts = AgentViewPorts(),
+        agent_skills=None,
     ) -> None:
         if audit_integrity_provider is not None and audit_verify_guard is None:
             raise ValidationError(
@@ -148,6 +152,8 @@ class LocalMemoryAPI(
         self._video_resources = None
         self._engine = engine
         self._privacy = privacy
+        self._agent_view_ports = agent_view_ports
+        self._agent_skills = agent_skills
         self._init_human_view()
         self._runtime_close: Callable[[], None] | None = None
         self._add_receipts: dict[tuple[str, str, str, str, str], AddReceipt] = {}
