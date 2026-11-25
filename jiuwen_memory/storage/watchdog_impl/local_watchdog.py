@@ -482,6 +482,8 @@ class LocalWatchdog(Watchdog):
         (superseded/archived/forgotten) do not count as drift by themselves.
         Existing collective diaries only have new blocks to recover.
         """
+        if self._protected_path(md_filename):
+            return False
         resolved_path = _resolve_in_root(self._markdown_root, md_filename)
         if resolved_path is None:
             logger.warning(
@@ -539,6 +541,12 @@ class LocalWatchdog(Watchdog):
             experience_blocks.refresh_metadata(Path(absolute), source, units.values())
         return True
 
+    def _protected_path(self, path: str) -> bool:
+        return (
+            getattr(self._shadow, "supports_protected_documents", False) is True
+            and self._shadow.protected_document(path) is not None
+        )
+
     def _sync_one(self, md_filename: str, deleted: bool) -> bool:
         """单文件 unit 粒度增量同步（F07 §12.3 流程）。
 
@@ -557,6 +565,8 @@ class LocalWatchdog(Watchdog):
         insert 侧用全集 hash 扣除——旧版本遗留或用户重新写入的历史块仍可由历史行识别，
         避免同步将其重新插为 active 单元。
         """
+        if self._protected_path(md_filename):
+            return False
         if md_filename == experience_blocks.DOCUMENT_PATH:
             return self._sync_experience(md_filename, deleted)
         if profile_document.is_derived_document(md_filename):

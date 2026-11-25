@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-11-05 |
+| 日期 | 2026-11-25 |
 | 影响范围 | `jiuwen_memory/storage/`（markdown / shadow / watchdog / sync_gate / domain_store / store_manager）、`jiuwen_memory/config/document_flag.py`、`jiuwen_memory/construction/`（document_index_builder / llm_extractor / llm_router / 两个 evolver）、`jiuwen_memory/retrieval/`（pipeline_retriever / shadow_recaller）、`jiuwen_memory/api/memory_api_impl/`（assembly / write_ops / local_support）、`jiuwen_memory_entry/`（server / http_server / mcp_server）、`pyproject.toml`（deploy extras） |
 | 测试基线 | `tests/unit/storage/`（test_local_markdown_store / test_sqlite_shadow_index / test_local_watchdog / test_sync_gate / test_composite_storage / test_storage_base）、`tests/unit/config/test_document_flag.py`、`tests/unit/construction/`（test_document_index_builder / test_extractor_title / test_llm_router）、`tests/unit/retrieval/`（test_shadow_recaller / test_pipeline_retriever_doc_mode）、`tests/unit/api/test_memory_runtime_lifecycle.py`、`tests/unit/api/test_collective_routing.py`、`tests/unit/config/test_storage_routing.py` |
 | Refs | 仓根设计文档 `F07-document-memory-redesign.md`、`F08-document-memory-impl.md`（本文以已落地代码为准）；代码注释中简称「文档记忆根设计」 |
@@ -217,6 +217,10 @@ content 重复类三者的共同后果：md 与影子索引漂移，但看门狗
 只需要影子索引时可设置 `globals.watch_document: false`。按文件名对账使用空 `Scope()`
 调用跨范围诊断接口。
 JiuwenSwarm 的内置文档配置将 `root` 显式设为 `.`，保留其原有的当前工作目录存储位置。
+
+隐私保护模式采用受控写入和 shadow 快照，固定 Markdown 和 shadow 的装配位置。
+文件监听同步普通 Markdown，跳过已有保护快照的路径。保护时机和故障处理见
+[F04](../common/F04-security-interfaces-and-encryption.md#94-支持边界与部署前提)。
 
 ### 八、端口与生命周期
 

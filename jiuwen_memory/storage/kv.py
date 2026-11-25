@@ -67,10 +67,17 @@ class KvProducer(Factory):
             return store
         from jiuwen_memory.common.security.privacy.base import optional_privacy
         from jiuwen_memory.config.context import ComponentConfig
+        from jiuwen_memory.config.document_flag import should_write_document
         from jiuwen_memory.storage._privacy_kv import PrivacyKVStore
 
-        privacy = optional_privacy(ComponentConfig(dict(params or {}), ctx, target, name))
-        return PrivacyKVStore(store, privacy) if privacy is not None else store
+        config = ComponentConfig(dict(params or {}), ctx, target, name)
+        privacy = optional_privacy(config)
+        if privacy is None:
+            return store
+        return PrivacyKVStore(
+            store, privacy,
+            allow_video_messages=should_write_document(config.get("write_document")),
+        )
 
     @classmethod
     def build_named(cls, name, ctx):

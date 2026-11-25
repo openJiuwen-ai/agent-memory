@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/ingest/ |
-| 最近一次修订日期 | 2026-11-23 |
+| 最近一次修订日期 | 2026-12-11 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联资产流程特性 | docs/features/ingest/F02-assets-ingestor-boundary.md |
 
@@ -16,6 +16,9 @@
 Ingestor 必须分别复制两个 dict，不得合并或在两者之间 fallback。系统侧的四个层级叶提示会被消费为 `HierarchyRef`，其余字段复制透传；用户侧同名提示保持业务数据。
 
 ## 范围 / 边界
+
+文档模式允许视频沿现有规约路径产出视频记忆。内联文本摄入在文档提交前执行分级脱敏，
+视频原始消息及衍生视频条目使用普通存储。
 
 **管什么**：
 - 多模态信息源连接（对话/文档/代码/工具轨迹/图像/音视频/外部导入）

@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-09 |
+| 最近一次修订日期 | 2026-12-11 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
@@ -673,8 +673,11 @@ normalizer:
 
 总开关只接受真正布尔值。启用时 `privacy` 仅允许一个共享 `default` 实例，禁止
 `new_instance=true`。没有人机认证器仍可脱敏写入及召回，但不能查看原文。开启前检查
-已装配逻辑 KV 中的 `/memory/`、`/messages/`；未迁移语料、文档模式和文件监听组合拒绝
-启动，不在普通读请求里改写旧数据。
+已装配逻辑 KV 中的 `/memory/`、`/messages/` 及已受保护的文档记录。文档模式允许
+视频原始消息和既有普通 shadow 文档按原流程使用。同时启用 `globals.write_document`
+时使用 local Markdown 和 SQLite shadow，根目录和数据库位置固定于装配配置。
+`watch_document=true` 启动普通文档监听并跳过已受保护路径。常驻宿主继续按
+既有配置调度 Dreaming，正文更新按目标快照决定是否走受保护提交。
 
 ### `privacy.default.target=regex`
 

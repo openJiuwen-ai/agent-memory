@@ -124,6 +124,7 @@ class CollectiveOpsMixin:
         self, sources, scope, *, security, system_metadata, user_metadata, tags,
         occurred_at, event_time,
     ) -> list[MemoryUnit]:
+        preview = self._privacy.preview if self._privacy and not self._document_mode else None
         bound = self._require_collective_subject(scope, security, Action.WRITE, "add")
         options = dict(system_metadata or {})
         coordinates = select_collective_coordinates(bound, options.pop("coords", None))
@@ -173,14 +174,14 @@ class CollectiveOpsMixin:
                     raise ValidationError("invalid collective user selection")
                 total_length += sum(map(len, selection.values()))
                 metadata["source_selection"] = {
-                    key: self._privacy.preview(part) if self._privacy is not None and part else part
+                    key: preview(part) if preview is not None and part else part
                     for key, part in selection.items()
                 }
             total_length += len(text)
             if source_id in seen_ids or total_length > 96000:
                 raise ValidationError("collective sources exceed extraction limits or repeat an id")
             seen_ids.add(source_id)
-            text = self._privacy.preview(text) if self._privacy is not None else text
+            text = preview(text) if preview is not None else text
             if text.strip():
                 segments.append(MemoryUnit(
                     id=source_id, scope=scope, segments=[Segment(content=text)],
