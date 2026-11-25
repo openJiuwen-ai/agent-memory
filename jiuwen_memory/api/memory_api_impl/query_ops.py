@@ -1153,6 +1153,8 @@ class QueryOpsMixin:
         *,
         security: RequestSecurityContext,
     ) -> MemoryUnit:
+        if self._privacy is not None and self._document_mode:
+            raise ValidationError("Protected document updates require edit_md_file")
         identity = security.auth.actor
         _reject_kernel_system_metadata(patch.system_metadata)
         _reject_message_role_in_patch(patch.system_metadata)
@@ -1259,6 +1261,8 @@ class QueryOpsMixin:
         limit: int | None = None,
         continue_on_error: bool = True,
     ) -> BatchUpdateResult:
+        if self._privacy is not None and self._document_mode:
+            raise ValidationError("Protected document updates require edit_md_file")
         identity = security.auth.actor
         selector_is_empty = (
             not selector.unit_ids
@@ -1464,6 +1468,8 @@ class QueryOpsMixin:
         return BatchUpdateResult(outcomes=outcomes)
 
     def delete(self, selector: DeleteSelector, *, security: RequestSecurityContext) -> list[str]:
+        if self._privacy is not None and self._document_mode:
+            raise ValidationError("Deletion is unavailable for protected document memories")
         if selector.expected_digests and not self.supports_conditional_delete():
             raise UnsupportedCapabilityError(
                 "conditional_delete",
@@ -1627,6 +1633,8 @@ class QueryOpsMixin:
         hierarchy_options: HierarchyComposeOptions | None = None,
         reuse_existing: bool = False,
     ) -> str | None:
+        if self._privacy is not None and self._document_mode:
+            raise ValidationError("Evolution is unavailable for protected document memories")
         if mode is EvolveMode.HIERARCHY:
             return self._evolve_hierarchy(
                 scope, EvolveTaskOptions(
