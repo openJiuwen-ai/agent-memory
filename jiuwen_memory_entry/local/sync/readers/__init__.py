@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
+from jiuwen_memory_entry.local.capture_filter import strip_closed_context_blocks
 from jiuwen_memory_entry.local.sync.model import (
     ImportItem,
     ItemId,
@@ -91,7 +92,10 @@ def _item_root(access, path) -> str:
 def scan_markdown(
     access, path, *, host: str, kind: str, collection: str, whole_file: bool = False,
 ) -> list[ImportItem]:
-    text = access.open_text(path, kind=kind)
+    # 先在整段文本上去掉成对的召回注入块，避免标记与召回条目被拆到不同 chunk，
+    # 使逐条 strip_context_blocks 失效；只删成对块，未闭合标记不吞掉其后条目。
+    # engine 中的逐条 strip_context_blocks 保留作双保险。
+    text = strip_closed_context_blocks(access.open_text(path, kind=kind))
     if whole_file:
         return [
             ImportItem(
@@ -125,6 +129,9 @@ def markdown_items(
     claimed_author: str | None = None,
 ) -> list[ImportItem]:
     text, _truncated = read_text(path)
+    # 拆分前先剔除成对召回注入块，保证标记与召回条目不会被当成独立记忆导入；
+    # 未闭合标记原样保留，其后的条目不会被当成源端已删除。
+    text = strip_closed_context_blocks(text)
     relative = path.relative_to(root).as_posix()
     chunks: list[str] = []
     current: list[str] = []

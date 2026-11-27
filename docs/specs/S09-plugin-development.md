@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/` |
-| 最近一次修订日期 | 2026-11-27 |
+| 最近一次修订日期 | 2026-11-30 |
 | 关联规约 | S02-memory-api.md、S03-control.md、S04-retrieval.md、S05-construction.md、S06-storage.md、S07-common.md、S08-config.md |
 
 ## 范围 / 边界
@@ -248,6 +248,16 @@ Agent 宿主接入不是内核插件，但同样遵守「能力声明必须真�
 同一宿主存在多个 profile、edition、scope 或项目时，安装选择使用 `InstanceRef` 消歧；只给宿主名
 命中多个实例必须报错，不能取第一条。写入宿主配置必须保留既有条目，回滚只移除本工具写入且未被
 用户改写的条目。
+
+宿主可在注册表中声明本机扫描探测 `HostSpec.probe(view) -> list[ProbeResult]`（F17 D16）。探测只能
+经扫描框架提供的受限遍历接口 `PathView` 查看路径是否存在、列目录，**不得**打开文件读取内容，
+不得跟随跳出扫描授权位置的符号链接；遍历深度与条目数由框架限制。`ProbeResult.importable` 只能
+包含能力矩阵中为 `supported` 的类型；只有目录、不满足宿主特征时必须报告为 `suspected`，不得自动
+接入。各实例的记忆来源根不得互相重叠，同一份宿主数据只归一个实例导入。
+
+宿主可声明 `HostSpec.takeover` 写入器以支持"由 agent memory 接管"自带记忆。只有能力矩阵中
+`takeover` 为 `supported` 时才可提供；接管必须记录被修改配置项的原值，断开、关闭 hook 或取消
+接管时恢复，用户在接管期间改过的值保留。后台自动接入不得触发接管。
 
 宿主记忆读取器不得自行打开文件或 SQLite；只接受 `SourceAccess` 提供的受限访问，授权范围外的
 文件在打开前拒绝，读取失败/截断的范围不得参与判删。

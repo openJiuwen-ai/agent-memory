@@ -20,9 +20,14 @@ def hermes_home() -> Path:
     return Path(os.environ.get("JIUWEN_HERMES_HOME", Path.home() / ".hermes"))
 
 
+def _is_root_profile(profile: str) -> bool:
+    """The root Hermes instance is addressed as ``""`` or ``"default"``."""
+    return not profile or profile == "default"
+
+
 def _config_path(install: HostInstall) -> Path:
     base = hermes_home()
-    if install.profile:
+    if not _is_root_profile(install.profile):
         return base / "profiles" / install.profile / "config.yaml"
     return base / "config.yaml"
 
@@ -301,13 +306,17 @@ def _config_uses_provider(path: Path) -> bool:
 
 def _other_profile_uses_provider(current: HostInstall) -> bool:
     base = hermes_home()
-    if current.profile and _config_uses_provider(base / "config.yaml"):
+    current_is_root = _is_root_profile(current.profile)
+    if not current_is_root and _config_uses_provider(base / "config.yaml"):
         return True
     profiles = base / "profiles"
     if not profiles.is_dir():
         return False
     for config in profiles.glob("*/config.yaml"):
-        if current.profile and config.parent.name == current.profile:
+        name = config.parent.name
+        if current_is_root and _is_root_profile(name):
+            continue
+        if not current_is_root and name == current.profile:
             continue
         if _config_uses_provider(config):
             return True
