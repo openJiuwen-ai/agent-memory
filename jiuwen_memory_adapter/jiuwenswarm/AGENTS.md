@@ -9,6 +9,7 @@
 | memory_scene.py / memory_scenes.py | 场景协议、请求级上下文与独立实例工厂注册表 |
 | base_document_scene.py | Code/Team/Work 共用的项目绑定、文档写入配置、`tail_within_budget(20, 2000)` 预算裁剪、预取超时保护 |
 | work_memory.py / coding_memory.py / team_memory.py | Work/Coding/Team 工具、预取、项目归属、提示词及普通 SDK 配置要求 |
+| memory_background.py | 按文档目录共享画像后台运行时，登记用户任务；同一目录按用户共享进行中的记忆操作计数，运行时装配时绑定就绪判断 |
 | pipeline_profiles.py | 普通文档的具名写入配置与 Team 抽取器装配 |
 | memory_tools.py | 共用工具定义与文档读取、编辑操作 |
 | sdk_runtime.py | 同进程共享 runtime、lease、统一有界执行池和真实在途操作计数、关闭状态机 |
@@ -25,6 +26,7 @@
 - 群体请求用可信宿主绑定坐标；Swarm 个人版内置 HTTP 服务以路由用户注册认证身份，未指定时使用 `developer`；普通工具与 Portal 都使用配置的 `session_id`，默认空串。HTTP 成员管理使用 Memory 预登记的专用身份，数据请求使用普通身份。
 
 - 普通 Work/Coding 按场景策略执行；接续预取与回写保持优先，SDK 接续只注册任务/恢复工具，不将文档工具交给接续客户端。
+- 普通进程内 SDK 前台预读经本人授权读取 Dreaming 画像，将非空正文作为独立小节追加到原有预读。画像读取失败或不可用时保留原结果。USER.md 与相关记忆召回继续沿用各场景策略。
 - Code/Team 分别继承 BaseDocumentScene，仅复用项目绑定、文档配置与超时保护；工具、Pipeline 和召回策略各自定义，Team 不继承 Code。
 - 普通 Coding/Team 在配置来源解析后覆盖 write_document=true；SDK 接续保留独立配置基准，不应用场景覆盖，HTTP 不应用本地 SDK 配置。
 - 内置文档 SDK 配置显式声明 `markdown_store.default.params.root: "."`，供文档存储和看门狗共用。配置片段可以覆盖该目录。

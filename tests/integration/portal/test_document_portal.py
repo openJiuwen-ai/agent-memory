@@ -10,14 +10,14 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from http.cookiejar import CookieJar
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 import pytest
@@ -82,6 +82,139 @@ def document_config(root, *, watch=False, registry=None):
             "mode": "continuity", "single_writer": True, "registry_store": "registry",
         }}}
     return config
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_standalone_document_profile_registration(tmp_path, mapped):
+    from jiuwen_memory.control.engine_impl.dreaming_registry import DreamingRegistry
+    from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
+    from jiuwen_memory_entry.core.dev_security import with_local_dev_security
+    from jiuwen_memory_entry.core.profiles import Config
+    from jiuwen_memory_entry.http_server.__main__ import HttpServer
+
+    memory = document_config(tmp_path)
+    memory.pop("security", None)
+    config = Config(settings={"memory_api": memory})
+    identities = {"key": {"actor": {"org": "local", "user": "alice"}}} if mapped else None
+    config = HttpServer.resident_config(with_local_dev_security(config, identities=identities))
+    owner = Scope(org="local", user="alice" if mapped else "developer")
+    memory_config = config.settings["memory_api"]
+    store_name = memory_config["globals"]["dreaming_registry_store"]
+    db_path = memory_config["kv_store"][store_name]["params"]["db_path"]
+    with closing(SQLiteKVStore(db_path)) as store:
+        registry = DreamingRegistry(store)
+        for restart in (False, True):
+            server = HttpServer.build(config)
+            try:
+                server.restore_dreaming()
+                mode = "memory_consolidate"
+                at_start = registry.find(owner, mode)
+                if not mapped or restart:
+                    assert at_start is not None
+                else:
+                    assert at_start is None
+                credentials = Credentials(api_key="key" if mapped else "")
+                security = new_request_context(
+                    server.authenticator.authenticate(credentials), surface=Surface.HTTP,
+                )
+                server.register_profile_owner(security)
+                entry = registry.find(owner, mode)
+                assert entry is not None
+                assert entry.interval == 4 * 60 * 60
+                server.register_profile_owner(security)
+                assert registry.find(owner, mode).generation == entry.generation
+            finally:
+                server.close()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_embedded_personal_http_registers_profile_on_first_authenticated_request(
+    tmp_path, enabled, monkeypatch, built_component,
+):
+    from http.server import ThreadingHTTPServer
+
+    from jiuwen_memory.api import build_configured_security_runtime, register_trusted_principal
+    from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
+    from jiuwen_memory.common.type_def import MemoryUnit, Segment
+    from jiuwen_memory.control.engine import MemoryEngine
+    from jiuwen_memory.control.engine_impl.dreaming_registry import DreamingRegistry
+    from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
+    from jiuwen_memory.storage.markdown_impl import profile_document
+    from jiuwen_memory_entry.http_server.__main__ import HttpServer, load_config
+
+    owner = Scope(org="local", user="alice")
+    credentials = Credentials(api_key="test-gateway", headers={
+        "x-org-id": owner.org, "x-principal-id": owner.user, "x-principal-type": "user",
+    })
+    security = build_configured_security_runtime({
+        "security": {"default": {"target": "standard", "params": {"authenticator": {
+            "target": "trusted", "params": {"gateway_key": credentials.api_key,
+                                          "key_store": {"target": "memory"}},
+        }}}},
+    })
+    register_trusted_principal(security.authenticator, owner)
+    memory = document_config(tmp_path)
+    db_path = str(tmp_path / "registry.db")
+    memory["kv_store"]["registry"] = {
+        "target": "sqlite", "params": {"db_path": db_path, "fixed_path": True},
+    }
+    memory["globals"]["dreaming_registry_store"] = "registry"
+    memory["globals"]["memory_consolidation"] = {"enabled": enabled, "interval_seconds": 1}
+    server = HttpServer.build_personal(
+        load_config([{"memory_api": memory}]), llm_instances=["default"],
+        authorize=lambda *_: False, security_runtime=security,
+    )
+    store = SQLiteKVStore(db_path)
+    try:
+        registry = DreamingRegistry(store)
+        assert registry.find(owner, "memory_consolidate") is None
+        source = replace(owner, agent="work", session="previous")
+        built_component(MemoryEngine).document_store.add(source, [
+            MemoryUnit(id="preexisting", scope=source,
+                       segments=[Segment(content="works in Beijing")]),
+        ])
+        monkeypatch.setattr(EchoLLM, "chat", lambda *_a, **_kw: "Works in Beijing.")
+        server.start()
+        assert registry.find(owner, "memory_consolidate") is None
+        with ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls()) as listener:
+            base = f"http://127.0.0.1:{listener.server_port}"
+            thread = Thread(target=listener.serve_forever, daemon=True)
+            thread.start()
+            try:
+                request = Request(
+                    urljoin(base, "/portal/api/launch"), data=b"{}", headers={
+                        **credentials.headers, "Authorization": "Bearer invalid", "Origin": base,
+                        "Content-Type": "application/json",
+                    },
+                )
+                opener = build_opener(ProxyHandler({}))
+                with pytest.raises(HTTPError) as denied:
+                    opener.open(request, timeout=5)
+                assert denied.value.code == 401
+                assert registry.find(owner, "memory_consolidate") is None
+                request.add_header("Authorization", "Bearer " + credentials.api_key)
+                with opener.open(request, timeout=5) as response:
+                    assert response.status == 200
+            finally:
+                listener.shutdown()
+                thread.join()
+        entry = registry.find(owner, "memory_consolidate")
+        if not enabled:
+            assert entry is None
+            return
+        assert entry.interval == 1
+        path = tmp_path / profile_document.relative_path(owner)
+        deadline = time.monotonic() + 10
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert profile_document.unpack(path.read_text(encoding="utf-8"))[0].strip() == (
+            "Works in Beijing."
+        )
+    finally:
+        try:
+            server.close()
+        finally:
+            store.close()
 
 
 def personal_list(**filters):
@@ -721,10 +854,10 @@ def test_shared_instance_id_stays_claimed_during_shutdown(tmp_path, close_fails)
         ]
         await old.initialize()
         close_runtime = old.runtime.close
-        closing, finish = Event(), Event()
+        close_started, finish = Event(), Event()
 
         def wait_to_close():
-            closing.set()
+            close_started.set()
             assert finish.wait(10)
             if close_fails:
                 raise RuntimeError("watchdog did not stop")
@@ -734,7 +867,7 @@ def test_shared_instance_id_stays_claimed_during_shutdown(tmp_path, close_fails)
             with patch.object(old.runtime, "close", wait_to_close):
                 shutdown = asyncio.create_task(old.shutdown())
                 try:
-                    assert await asyncio.to_thread(closing.wait, 5)
+                    assert await asyncio.to_thread(close_started.wait, 5)
                     for _ in range(2):
                         shutdown.cancel()
                         await asyncio.sleep(0)
@@ -1077,6 +1210,143 @@ def test_two_browser_sessions_keep_versions_monotonic(tmp_path):
             await provider.shutdown()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine", ["agent", "cloud"])
+def test_profile_storage_policy_is_enforced_on_owner_operations(
+    tmp_path, monkeypatch, engine, built_component,
+):
+    from jiuwen_memory.api import PermissionDeniedError, assemble_runtime
+    from jiuwen_memory.control.engine import MemoryEngine
+    from jiuwen_memory.storage.security import StorageAccessContext, StorageAction
+
+    security = new_request_context(
+        build_dev_authenticator().authenticate(Credentials()),
+        surface=Surface.INTERNAL, attributes={"policy": "profile-test"},
+    )
+    owner = security.auth.actor
+    access = StorageAccessContext(actor=owner, attributes={"policy": "profile-test"})
+    config = document_config(tmp_path)
+    config["engine"]["default"]["target"] = engine
+    with closing(assemble_runtime(config=config)) as runtime, monkeypatch.context() as policy:
+        api = runtime.api
+        store = built_component(MemoryEngine).document_store
+        denied = []
+
+        def authorize(context, scope, action, resource):
+            if resource in {"memory_unit", "document_shadow"}:
+                assert context == access
+                if (scope, action) in denied:
+                    raise PermissionDeniedError("storage policy")
+
+        policy.setattr(store.security, "authorize", authorize)
+        body, revision = api.read_profile_summary(owner, security=security)
+        assert (body, revision) == ("", "")
+        denied.append((owner, StorageAction.UPDATE))
+        with pytest.raises(PermissionDeniedError, match="storage policy"):
+            api.edit_profile_summary(owner, "new", revision, security=security)
+        assert api.read_profile_summary(owner, security=security) == ("", "")
+        upper, _ = store.profile_input_window(owner, 0, access=access)
+        bucket = replace(owner, session="session")
+        denied.append((bucket, StorageAction.GET))
+        with pytest.raises(PermissionDeniedError, match="storage policy"):
+            store.profile_inputs(owner, [bucket], 0, upper, access=access)
+        denied.append((owner, StorageAction.GET))
+        with pytest.raises(PermissionDeniedError, match="storage policy"):
+            api.read_profile_summary(owner, security=security)
+        with pytest.raises(PermissionDeniedError, match="storage policy"):
+            store.profile_input_window(owner, 0, access=access)
+
+
+def test_profile_scheduler_preserves_custom_store_and_retries_registration(tmp_path, monkeypatch):
+    from jiuwen_memory.api import DocumentMemoryHost
+    from jiuwen_memory_entry.core.dev_security import with_local_dev_security
+    from jiuwen_memory_entry.core.profiles import Config
+    from jiuwen_memory_entry.http_server.__main__ import HttpServer
+
+    memory = document_config(tmp_path)
+    memory.pop("security", None)
+    custom = {"target": "memory"}
+    memory.setdefault("kv_store", {})["memory_background"] = custom
+    prepared = DocumentMemoryHost(memory).scheduler_config()
+    name = prepared["globals"]["dreaming_registry_store"]
+    assert name != "memory_background"
+    assert prepared["kv_store"]["memory_background"] == custom
+    assert DocumentMemoryHost(prepared).scheduler_config() == prepared
+    server = HttpServer.build(with_local_dev_security(Config(settings={"memory_api": prepared})))
+    try:
+        security = internal_context(build_dev_authenticator())
+        attempts = []
+
+        def register(scope, **kwargs):
+            attempts.append(scope)
+            if len(attempts) == 1:
+                raise RuntimeError("scheduler offline")
+
+        monkeypatch.setattr(server.api, "ensure_memory_consolidation", register)
+        server.start()
+        for _ in range(2):
+            server.register_profile_owner(security)
+        assert attempts == [security.auth.actor, security.auth.actor]
+    finally:
+        server.close()
+
+
+def test_profile_skips_document_store_without_summary_support(tmp_path, monkeypatch):
+    from jiuwen_memory.api import UnsupportedCapabilityError, assemble_runtime
+    from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
+
+    monkeypatch.setattr(SqliteDocumentShadowIndex, "supports_profile_inputs", False)
+    security = internal_context(build_dev_authenticator())
+    owner = security.auth.actor
+    runtime = assemble_runtime(config=document_config(tmp_path))
+    try:
+        with pytest.raises(UnsupportedCapabilityError, match="incremental profile inputs"):
+            runtime.api.read_profile_summary(owner, security=security)
+        with pytest.raises(UnsupportedCapabilityError, match="incremental profile inputs"):
+            runtime.api.edit_profile_summary(owner, "body", "revision", security=security)
+    finally:
+        runtime.close()
+
+
+def test_portal_profile_summary_reads_and_edits_existing_dreaming_document(tmp_path):
+    from jiuwen_memory.api import PermissionDeniedError, assemble_runtime
+    from jiuwen_memory.storage.markdown_impl import profile_document
+    from jiuwen_memory_entry.portal.hosting import start_portal
+
+    security = internal_context(build_dev_authenticator())
+    owner = security.auth.actor
+    path = tmp_path / profile_document.relative_path(owner)
+    path.parent.mkdir(parents=True)
+    path.write_text(profile_document.pack("## 用户偏好\n- 先给结论。\n", 7), encoding="utf-8")
+    runtime = assemble_runtime(config=document_config(tmp_path))
+    try:
+        portal = start_portal(runtime, security_provider=lambda: security)
+        try:
+            browser = Browser(portal.launch_url())
+            with browser.opener.open(urljoin(browser.origin, "/portal/"), timeout=5) as page:
+                html = page.read().decode()
+            assert 'class="overview-emblem"' in html
+            assert html.index('id="overview-sources"') < html.index('id="profile-summary"')
+            assert html.index('id="profile-summary"') < html.index('id="memories"')
+            status, initial = browser.call("profile-summary", {})
+            assert status == 200 and initial["body"] == "## 用户偏好\n- 先给结论。\n"
+            assert browser.call("profile-summary", {"scope": {"user": "other"}})[0] == 400
+            with pytest.raises(PermissionDeniedError):
+                runtime.api.read_profile_summary(replace(owner, user="other"), security=security)
+            status, saved = browser.call("profile-summary-edit", {
+                "body": "## 用户偏好\n- 回答用中文。\n", "revision": initial["revision"],
+            })
+            assert status == 200
+            assert profile_document.unpack(path.read_text(encoding="utf-8")) == (saved["body"], 7)
+            assert browser.call("profile-summary-edit", {
+                "body": "stale", "revision": initial["revision"],
+            })[0] == 409
+            assert browser.call("profile-summary", {}) == (200, saved)
+        finally:
+            portal.close()
+    finally:
+        runtime.close()
 
 
 def test_correction_waits_for_watcher_and_preserves_history(

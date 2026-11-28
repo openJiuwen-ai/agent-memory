@@ -633,6 +633,7 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 **EvolveMode**：
 - `EXTRACT` — 信息提取
 - `ASSOCIATE` — 关联分析
+- `MEMORY_CONSOLIDATE` — 按用户执行一次整合。请求携带已绑定用户身份和来源鉴权的画像生成函数时，调用一次并返回画像路径。未装配时跳过生成。
 - `CONSOLIDATE` — 冲突消解（近重复融合/矛盾标记失效）
 - `EXPERIENCE_CONSOLIDATE` — 专用经验整理与技能归纳，仅接受经验条目且要求 Curator
 - `CONFLICT_CONSOLIDATE` — Schema 属性记忆的簇内冲突巩固（需注入 `ConflictConsolidator`，未注入空跑）
@@ -647,6 +648,7 @@ class EvolveRequest:
     metadata: dict[str, str] = field(default_factory=dict)
     hierarchy_options: HierarchyComposeOptions | None = None
     hierarchy_incremental: HierarchyIncrementalContext | None = None
+    summarize_profile: Callable[[], str | None] | None = None
 ```
 
 `metadata` 承载 correlation id、触发来源等请求级透传信息，不写回 unit 核心字段。
@@ -666,6 +668,7 @@ class EvolveResult:
     forgotten_ids: list[str] = field(default_factory=list)
     created_units: list[MemoryUnit] = field(default_factory=list)
     hierarchy_result: HierarchyComposeResult | None = None
+    profile_path: str | None = None
 ```
 
 `hierarchy_result` 只在 HIERARCHY 模式返回结构结果与修复报告，其他 mode 为 `None`。

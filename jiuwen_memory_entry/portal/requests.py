@@ -21,8 +21,9 @@ from jiuwen_memory_entry.core.api_contract import (
     to_jsonable,
 )
 
+PROFILE_SUMMARY_VERBS = frozenset({"profile-summary", "profile-summary-edit"})
 EXPERIENCE_VERBS = {"experience_list", "experience_get", "experience_rate"}
-BROWSER_VERBS = CONFIG_VERBS | EXPERIENCE_VERBS | {
+BROWSER_VERBS = CONFIG_VERBS | EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | {
     "list", "search", "add", "get", "update", "delete",
 }
 _MAX_EXPERIENCES = 10000
@@ -246,6 +247,24 @@ def invoke_browser_api(
         return invoke_configuration(configuration, verb, payload, security)
     if verb in EXPERIENCE_VERBS:
         return _read_experience(api, verb, payload, security, experience_space)
+
+    if verb in PROFILE_SUMMARY_VERBS:
+        actor = security.auth.actor
+        if not actor.org or not actor.user:
+            raise PermissionDeniedError(message="Profile summary requires a user identity")
+        scope = replace(actor, agent="", session="")
+        fields = {"body", "revision"} if verb == "profile-summary-edit" else set()
+        if not isinstance(payload, dict) or payload.keys() != fields:
+            raise ValidationError("invalid profile summary fields")
+        if verb == "profile-summary-edit":
+            result = api.edit_profile_summary(scope, **payload, security=security)
+        else:
+            try:
+                result = api.read_profile_summary(scope, security=security)
+            except UnsupportedCapabilityError as exc:
+                return {"available": False, "reason": str(exc)}
+        body, revision = result
+        return {"available": True, "body": body, "revision": revision}
 
     if verb == "list":
         if (

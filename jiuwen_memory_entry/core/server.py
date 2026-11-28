@@ -24,20 +24,28 @@ With the offline defaults, the runtime uses in-memory storage.
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
+from dataclasses import replace
+from threading import Lock
 from typing import Any
 
 from profiles import Config
 
 from jiuwen_memory.api import (
     AUTO_SECURITY_RUNTIME,
+    COLLECTIVE_MANAGER_ID,
     CloseableSecurityCapability,
+    Credentials,
+    DocumentMemoryHost,
     HumanViewRuntime,
     MemoryRuntime,
     RequestSecurityContext,
+    Scope,
     ServerRuntime,
     assemble_server_runtime,
+    fixed_personal_owner,
 )
 from jiuwen_memory_entry.core.dispatch_request import DispatchRequest
 from jiuwen_memory_entry.core.legacy_request_adapter import build_legacy_dispatch_request
@@ -60,6 +68,44 @@ class Server:
         self.config = config
         self._runtime = runtime
         self.security_runtime = security_runtime
+        self._uses_configured_security = True
+        self._profile_interval: int | None = None
+        self._profile_owners: set[tuple[str, str, str]] = set()
+        self._profile_lock = Lock()
+
+    @staticmethod
+    def resident_config(config: Config) -> Config:
+        """Select the document scheduler only for long-lived standalone hosts."""
+        memory = config.settings.get("memory_api")
+        if not memory:
+            return config
+        prepared = DocumentMemoryHost(memory).scheduler_config()
+        if prepared is memory:
+            return config
+        return replace(config, settings={**config.settings, "memory_api": prepared})
+
+    def register_profile_owner(self, security: RequestSecurityContext) -> None:
+        if self._profile_interval is None:
+            return
+        actor = security.auth.actor
+        if not actor.org or not actor.user or actor.user == COLLECTIVE_MANAGER_ID:
+            return
+        owner = Scope(org=actor.org, space=actor.space, user=actor.user)
+        key = (owner.org, owner.space, owner.user)
+        with self._profile_lock:
+            if key in self._profile_owners:
+                return
+            self._profile_owners.add(key)
+        try:
+            self.api.ensure_memory_consolidation(
+                owner, security=security, interval=self._profile_interval,
+            )
+        except Exception as exc:
+            with self._profile_lock:
+                self._profile_owners.discard(key)
+            logging.getLogger(__name__).warning(
+                "Profile schedule registration failed; will retry: %s", type(exc).__name__,
+            )
 
     @property
     def api(self):
@@ -129,7 +175,9 @@ class Server:
             log_kv_backend=log_kv_backend,
         )
         try:
-            return cls(config, runtime, runtime.security_runtime)
+            server = cls(config, runtime, runtime.security_runtime)
+            server._uses_configured_security = security_runtime is _AUTO_SECURITY
+            return server
         except BaseException as assembly_error:
             try:
                 runtime.close(wait=True)
@@ -190,6 +238,14 @@ class Server:
         restore = getattr(self.api, "restore_dreaming", None)
         if callable(restore):
             restore()
+        memory = self.config.settings.get("memory_api") or {}
+        self._profile_interval = DocumentMemoryHost(memory).interval
+        if self._profile_interval is not None and self._uses_configured_security:
+            owner = fixed_personal_owner(memory)
+            if owner is not None:
+                security = self._runtime.authenticate(Credentials())
+                if security.auth.actor == owner:
+                    self.register_profile_owner(security)
 
 
 def default_spaces() -> dict[str, Any]:

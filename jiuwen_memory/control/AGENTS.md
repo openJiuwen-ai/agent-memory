@@ -6,6 +6,8 @@
 
 编排层（管理面）：不直接生产/检索记忆,而是管理它们的生命周期与使用规则。`MemoryEngine` 是接口层各语义的编排中枢，驱动接入层、构建层、检索层、存储层完成实际工作；其余算子（Pipeline/Lifecycle/Governance/Permission/Scheduler/IngestJob/Policy/Space）各自管一个治理切面。
 
+AgentEngine 与 CloudEngine 通过 `document_store` 暴露各自绑定的领域数据面，供装配层检查画像能力。
+
 所有算子继承 `ControlOperator`（`base.py`），由外部装配注入到引擎，引擎本身不实现具体能力。
 
 Engine 摄入后补入调用方标签，原文及标签交给可信分类、抽取、分层和去重流程，不在此

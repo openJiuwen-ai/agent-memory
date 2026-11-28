@@ -468,6 +468,24 @@ class MemoryAPI(ABC):
         （命中 (scope, mode) 注册则取消并删除，返回 None）。
         """
 
+    def ensure_memory_consolidation(
+        self, scope: Scope, *, security: RequestSecurityContext, interval: int,
+    ) -> str:
+        """Register one periodic profile task per owner and reuse a matching interval."""
+        raise UnsupportedCapabilityError("profile_summary", "register", type(self).__name__)
+
+    def read_profile_summary(
+        self, scope: Scope, *, security: RequestSecurityContext,
+    ) -> tuple[str, str]:
+        """Return the owner's Markdown body and revision; both are empty before creation."""
+        raise UnsupportedCapabilityError("profile_summary", "read", type(self).__name__)
+
+    def edit_profile_summary(
+        self, scope: Scope, body: str, revision: str, *, security: RequestSecurityContext,
+    ) -> tuple[str, str]:
+        """Replace the owner's Markdown body if its revision still matches."""
+        raise UnsupportedCapabilityError("profile_summary", "edit", type(self).__name__)
+
     @abstractmethod
     def read_md_file(
         self,

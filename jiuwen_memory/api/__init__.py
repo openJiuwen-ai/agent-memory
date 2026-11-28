@@ -176,6 +176,7 @@ from .collective import (
     bind_collective_context,
     dimensions_of,
 )
+from .document_host import DocumentMemoryHost
 from .managed_configuration import ManagedConfiguration
 from .memory_api import MemoryAPI
 from .memory_api_impl import (
@@ -237,6 +238,7 @@ __all__ = [
     "HierarchyComposeOptions",
     "HierarchyKind",
     "HierarchyRole",
+    "DocumentMemoryHost",
     "MemoryAPI",
     "assemble",
     "MaintenancePorts",

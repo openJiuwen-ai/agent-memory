@@ -11,9 +11,7 @@
 | `F01` | [F01-system-spec-design](F01-system-spec-design.md) | 系统各层接口规约设计 |
 | `F02` | [F02-packaging-unique-toplevel](F02-packaging-unique-toplevel.md) | whl 唯一顶层包名（src → jiuwen_memory） |
 | `F03` | [F03-mcp-surface](F03-mcp-surface.md) | MCP surface：MemoryAPI 的 Model Context Protocol 接入面 |
-| `F05` | [F05-personal-memory-portal](F05-personal-memory-portal.md) | 个人记忆管理 Portal 设计方案 |
 | `F06` | [F06-coding-document-memory](F06-coding-document-memory.md) | Coding 场景接入文档记忆 |
-| `F13` | [F13-swarmflow-experience-integration](F13-swarmflow-experience-integration.md) | SwarmFlow 经验记忆接入 |
 
 ## API / 接入面（`docs/features/api/`）
 
@@ -29,6 +27,7 @@
 | `F08` | [F08-md-file-api](api/F08-md-file-api.md) | md 文件级接口（read_md_file / edit_md_file） |
 | `F09` | [F09-sdk-runtime-logging](api/F09-sdk-runtime-logging.md) | SDK 运行日志业务接管 |
 | `F10` | [F10-batch-update-api](api/F10-batch-update-api.md) | batch_update 批量更新接口设计 |
+| `F11` | [F11-personal-memory-portal](api/F11-personal-memory-portal.md) | 个人记忆管理 Portal 设计方案 |
 
 ## common 横切能力（`docs/features/common/`）
 

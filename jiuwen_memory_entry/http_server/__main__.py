@@ -46,6 +46,7 @@ from jiuwen_memory_entry.http_server.human_view import handle_human_request
 from jiuwen_memory_entry.portal.requests import (
     BROWSER_VERBS,
     EXPERIENCE_VERBS,
+    PROFILE_SUMMARY_VERBS,
     invoke_browser_api,
     portal_experience_space,
 )
@@ -177,6 +178,10 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         )
 
 
+class DreamingRestoreError(RuntimeError):
+    """The HTTP runtime started but its recurring tasks could not be restored."""
+
+
 class HttpServer(Server):
     """The HTTP/socket surface over same-named ``MemoryAPI`` calls."""
 
@@ -195,6 +200,14 @@ class HttpServer(Server):
     @property
     def configuration(self):
         return getattr(self._runtime, "configuration", None)
+
+    def start(self) -> None:
+        """Start an embedded HTTP runtime and restore its durable tasks before serving."""
+        super().start()
+        try:
+            self.restore_dreaming()
+        except RuntimeError as exc:
+            raise DreamingRestoreError(str(exc)) from exc
 
     def close(self, *, wait=True):
         self.portal_sessions.close()
@@ -232,6 +245,7 @@ class HttpServer(Server):
                 authorize=authorize,
             )
             return server
+        config = cls.resident_config(config)
         if security_runtime is None:
             server = super().build(config, spaces)
         else:
@@ -257,6 +271,7 @@ class HttpServer(Server):
             open_config_overlay,
         )
 
+        config = cls.resident_config(config)
         kwargs = {} if security_runtime is None else {"security_runtime": security_runtime}
         if store is None:
             store = open_config_overlay(config.settings.get("memory_api"), config.config_paths)
@@ -276,6 +291,7 @@ class HttpServer(Server):
         )
         try:
             server = cls(config, runtime, runtime.security_runtime)
+            server._uses_configured_security = security_runtime is None
             server.portal_enabled = True
             return server
         except BaseException as error:
@@ -349,8 +365,9 @@ class HttpServer(Server):
                     if browser_request and verb not in BROWSER_VERBS:
                         self._send_error("NotFound", request_id=request_id)
                         return
-                    portal_experience = browser_request and verb in EXPERIENCE_VERBS
-                    if not (is_known_verb(verb) or verb in CONFIG_VERBS or portal_experience):
+                    browser_only = EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS
+                    portal_verb = browser_request and verb in browser_only
+                    if not (is_known_verb(verb) or verb in CONFIG_VERBS or portal_verb):
                         self._send_error("UnknownVerb", verb, request_id=request_id)
                         return
                 else:
@@ -493,6 +510,7 @@ class HttpServer(Server):
                                     raise ValidationError("invalid collective context") from exc
                                 security = bind_collective_context(security, coordinates)
                             body = invoke_api(srv.api, verb, payload, security)
+                        srv.register_profile_owner(security)
                         self.send(200, body, request_id=security.request_id)
                 except AuthenticationError:
                     self._send_error("AuthenticationError", request_id=request_id)
@@ -629,9 +647,8 @@ class HttpServer(Server):
         httpd = None
         try:
             # 同步宿主无事件循环：起 daemon 线程自持 loop 跑看门狗
-            self._runtime.start()
             self._check_binding(host)
-            self.restore_dreaming()
+            self.start()
             # 上游嵌入测试会替换标准 server factory；正常运行始终使用有界实现。
             server_cls = (
                 ThreadingHTTPServer

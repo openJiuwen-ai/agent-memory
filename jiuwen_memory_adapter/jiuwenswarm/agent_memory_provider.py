@@ -81,6 +81,7 @@ from jiuwen_memory.api import (
     ConflictError,
     Context,
     DisclosureLevel,
+    DocumentMemoryHost,
     EvolveMode,
     LLMServiceError,
     LLMTimeoutError,
@@ -106,10 +107,18 @@ from jiuwen_memory.api import (
 )
 from jiuwen_memory.api import Scope as ApiScope
 from jiuwen_memory_adapter.jiuwenswarm.base_document_scene import (
+    RECALL_TIMEOUT,
     BaseDocumentScene,
     is_credential_item,
 )
 from jiuwen_memory_adapter.jiuwenswarm.experience_author_key import configure_experience_author_key
+from jiuwen_memory_adapter.jiuwenswarm.memory_background import (
+    MemoryBackground,
+    activity_for,
+    background_for,
+    start_memory_background,
+    track_memory_operation,
+)
 from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
 from jiuwen_memory_adapter.jiuwenswarm.memory_scenes import create_memory_scene
 from jiuwen_memory_adapter.jiuwenswarm.memory_tools import MAX_TOP_K as _MAX_TOP_K
@@ -142,6 +151,7 @@ def _is_credential_metadata(metadata: object) -> bool:
 # HTTP 客户端：分操作超时（秒）。infer=true 的 add 触发真实 LLM 抽取 + dedup，
 # 写路径超时须长于读路径（§6.2-C，对齐 mem2_provider）。
 _READ_TIMEOUT = 30.0
+_DREAMING_PROFILE_MAX_CHARS = 2000
 _WRITE_TIMEOUT = 300.0
 _WRITE_LOCK_TIMEOUT_MESSAGE = "Timed out waiting for the memory write lock."
 
@@ -1285,6 +1295,9 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         self._initialized = True
         if self._connection == "local":
             await asyncio.to_thread(self._client.lease)
+        consolidation_registration = getattr(self._client, "register_memory_consolidation", None)
+        if consolidation_registration is not None:
+            await consolidation_registration(self.bound_scope())
         logger.info(
             "[AgentMemoryMemoryProvider] initialized (mode=%s, config=%s, scope=%s)",
             "http" if self._base_url else "in-process",
@@ -1363,6 +1376,30 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         return _Scope(org=self._scope_id, space=self._experience_space)
 
     # -- MemoryProvider: 工具声明 + 调度 -------------------------------------- #
+
+    @staticmethod
+    async def start_background_memory(
+        *,
+        config_dict: dict[str, Any] | None,
+        security_provider: Callable[[], RequestSecurityContext],
+        document_runtime_holder: Any = None,
+    ) -> MemoryBackground | None:
+        """Start SDK background memory for the service lifetime."""
+        config = _merge_config_over_default(config_dict or {})
+        config, _ = _resolve_sdk_config(None, config, {})
+
+        def build_client(options: dict[str, Any]):
+            def create_client():
+                return _InProcessClient(
+                    None, config_dict=options, security_provider=security_provider,
+                    manage_configuration=document_runtime_holder is not None, strict_close=True,
+                )
+
+            if document_runtime_holder is not None:
+                return document_runtime_holder.acquire(options, security_provider, create_client)
+            return create_client()
+
+        return await start_memory_background(config, build_client)
 
     def _ensure_client(self) -> _AgentMemoryClient:
         if self._client is None and self._connection == "local":
@@ -1673,9 +1710,23 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             self._last_skill_sync = time.monotonic()
             asyncio.create_task(self._sync_skills_background())
         context = self._scene_context()
-        ordinary_recall = self._scene.prefetch(context, query, **kwargs)
         if kwargs.get("background") or not isinstance(query, str) or not query.strip():
+            return await self._scene.prefetch(context, query, **kwargs)
+        ordinary_recall = self._prefetch_memories(context, query, **kwargs)
+        if not isinstance(context.client, _InProcessClient):
             return await ordinary_recall
+        ordinary, profile = await asyncio.gather(
+            ordinary_recall, context.client.prefetch_dreaming_profile(context.scope),
+        )
+        if not profile:
+            return ordinary
+        section = "## Dreaming user profile\n" + profile
+        return f"{ordinary}\n\n{section}" if ordinary else section
+
+    async def _prefetch_memories(
+        self, context: MemorySceneContext, query: str, **kwargs: Any,
+    ) -> str:
+        ordinary_recall = self._scene.prefetch(context, query, **kwargs)
         supplement = BaseDocumentScene.project_recall(
             context,
             query,
@@ -1743,7 +1794,9 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             try:
                 result = await self._client.add(
                     "", self.bound_scope(),
-                    system_metadata={"infer": True, "sources": sources, "source_app": "jiuwenswarm"},
+                    system_metadata={
+                        "infer": True, "sources": sources, "source_app": "jiuwenswarm",
+                    },
                 )
             except Exception as exc:
                 logger.warning(
@@ -2448,10 +2501,12 @@ def _build_client(
             if config_dict or not config_path else None
         )
         config, _ = _resolve_sdk_config(config_path, config, config_overrides)
+        config = DocumentMemoryHost(config).scheduler_config()
         return document_runtime_holder.acquire(config, security_provider, lambda: _InProcessClient(
             None, config_dict=config, security_provider=security_provider,
             manage_configuration=manage_configuration, portal_instance_id=portal_instance_id,
             strict_close=True,
+            schedule_document_memory=True,
         ))
     if config_dict or not config_path:
         # [本地修改 2026-10-20] 上层 config_dict 深合并到内置 agent 默认装配之上，
@@ -3315,9 +3370,9 @@ def _prepare_document_portal(
     return None
 
 
-def _assemble_sdk_runtime(config, store, owner, current_security=None):
+def _assemble_sdk_runtime(config, store, owner, current_security=None, *, consolidation_ready=None):
     if store is None:
-        return assemble_runtime(config=config)
+        return assemble_runtime(config=config, consolidation_ready=consolidation_ready)
 
     def authorize(security, operation):
         if security.auth.actor != owner:
@@ -3331,7 +3386,7 @@ def _assemble_sdk_runtime(config, store, owner, current_security=None):
 
     runtime = assemble_managed_runtime(
         config=config, store=store, llm_instances=document_llm_instances(config),
-        authorize=authorize,
+        authorize=authorize, consolidation_ready=consolidation_ready,
     )
     return runtime
 
@@ -3590,6 +3645,7 @@ class _InProcessClient(_AgentMemoryClient):
         config_overrides: dict[str, Any] | None = None,
         strict_close: bool = False,
         provision_author_key: bool = False,
+        schedule_document_memory: bool = False,
     ) -> None:
         if security_provider is None:
             # P1-2 fail-closed：进程内直连不再从业务 scope 自述身份。缺少可信身份
@@ -3612,6 +3668,9 @@ class _InProcessClient(_AgentMemoryClient):
             isinstance(experience_builder, dict)
             and "skill_files" in experience_builder.get("params", {})
         )
+        host = DocumentMemoryHost(config)
+        self._document_root = host.root
+        self._profile_activity = activity_for(host.root) if host.interval is not None else None
         # assemble_runtime 而非 assemble：保留 start/close 生命周期句柄——文档模式
         # （watch_document=true）下 start_background 起看门狗（监听 md 手改同步影子
         # 索引），close 释放 shadow sqlite。
@@ -3631,11 +3690,18 @@ class _InProcessClient(_AgentMemoryClient):
                     self.portal_location = setup.document.location
                 store = setup.open_overlay()
             owner = deepcopy(security_provider().auth.actor) if store is not None else None
-            self._runtime = _assemble_sdk_runtime(config, store, owner, security_provider)
+            ready = self._profile_activity.ready if self._profile_activity is not None else None
+            self._runtime = _assemble_sdk_runtime(
+                config, store, owner, security_provider, consolidation_ready=ready,
+            )
         except BaseException:
             self._portal_claim.close()
             raise
         self._api = self._runtime.api
+        interval = host.interval if schedule_document_memory else None
+        self._memory_background = (
+            MemoryBackground(self._document_root, self, interval) if interval is not None else None
+        )
 
     @property
     def runtime(self) -> Any:
@@ -3770,6 +3836,7 @@ class _InProcessClient(_AgentMemoryClient):
             session=getattr(scope, "session", ""),
         )
 
+    @track_memory_operation
     async def add(
         self, content, scope, *, tags=None, system_metadata=None, user_metadata=None,
     ) -> _AddResult | None:
@@ -3795,6 +3862,7 @@ class _InProcessClient(_AgentMemoryClient):
                 type(exc).__name__,
             )
             return None
+        await self.register_memory_consolidation(api_scope)
         if not units:
             return _AddResult(item_id=None)
         unit = units[0]
@@ -3874,6 +3942,7 @@ class _InProcessClient(_AgentMemoryClient):
             tier=getattr(getattr(first_unit, "tier", None), "value", ""),
         )
 
+    @track_memory_operation
     async def search(self, query, scope, *, top_k=10, filters=None) -> list[dict[str, Any]]:
         api_scope = self._to_api_scope(scope)
         try:
@@ -3910,6 +3979,7 @@ class _InProcessClient(_AgentMemoryClient):
             for it in result.items
         ]
 
+    @track_memory_operation
     async def list_semantic(self, scope) -> list[dict[str, Any]]:
         """列出 scope 下已建索引的记忆单元（MemoryAPI.list，同步方法须 to_thread）。
 
@@ -3946,6 +4016,27 @@ class _InProcessClient(_AgentMemoryClient):
             extensions.setdefault("coords", {})["team"] = team
         return Context(scope=api_scope, extensions=extensions)
 
+    async def prefetch_dreaming_profile(self, scope: _Scope) -> str:
+        try:
+            body = await asyncio.wait_for(
+                self._read_dreaming_profile(scope), timeout=RECALL_TIMEOUT,
+            )
+        except (UnsupportedCapabilityError, PermissionDeniedError):
+            return ""
+        except Exception as exc:
+            logger.warning("Dreaming profile prefetch failed: %s", type(exc).__name__)
+            return ""
+        return body.strip()[:_DREAMING_PROFILE_MAX_CHARS].rstrip()
+
+    @track_memory_operation
+    async def _read_dreaming_profile(self, scope: _Scope) -> str:
+        owner = ApiScope(org=scope.org, space=scope.space, user=scope.user)
+        body, _ = await asyncio.to_thread(
+            self._api.read_profile_summary, owner, security=self._request_security(),
+        )
+        return body
+
+    @track_memory_operation
     async def read_md_file(  # pylint: disable=too-many-arguments
         self, md_filename, scope, *, project="", line_range=None, team="", target=None
     ) -> list[dict[str, Any]] | None:
@@ -3975,6 +4066,7 @@ class _InProcessClient(_AgentMemoryClient):
             for unit in units
         ]
 
+    @track_memory_operation
     async def edit_md_file(  # pylint: disable=too-many-arguments
         self, md_filename, scope, old_text, new_text, *, project="", team="", target=None
     ) -> list[dict[str, Any]] | None:
@@ -4127,6 +4219,17 @@ class _InProcessClient(_AgentMemoryClient):
             interval=interval,
             ready=ready,
         )
+
+    async def register_memory_consolidation(self, scope) -> None:
+        background = background_for(self._document_root) or self._memory_background
+        if background is not None:
+            try:
+                await background.register(self._to_api_scope(scope), self._security())
+            except Exception as exc:
+                logger.warning("Memory consolidation registration failed: %s", type(exc).__name__)
+
+    def ensure_memory_consolidation(self, scope, **kwargs) -> str:
+        return self._api.ensure_memory_consolidation(scope, **kwargs)
 
     async def close(self) -> None:
         # 停看门狗/释放 shadow sqlite（文档模式），幂等；runtime.close 是同步方法。

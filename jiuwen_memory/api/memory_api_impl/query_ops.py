@@ -1668,6 +1668,9 @@ class QueryOpsMixin:
                 },
             )
             return None
+        if mode is EvolveMode.MEMORY_CONSOLIDATE:
+            self._authorize_profile_owner(scope, security)
+            self._require_profile()
         if dreaming is True:
             job_id = self._dreaming.register(
                 scope=scope,
@@ -1692,13 +1695,14 @@ class QueryOpsMixin:
         # 立即执行：fan-out 候选源先逐桶裁决（获准桶 / 拒绝桶标签），再走纯执行链。
         buckets, denied = self._dreaming.authorize_fan_out(security, scope, candidate, mode)
         job_id = asyncio.run(
-            self._commands.evolve(
-                scope,
-                mode,
-                channel,
+            self._dreaming.submit_evolve(
+                scope=scope,
+                mode=mode,
+                channel=channel,
                 candidate=candidate,
                 buckets=buckets,
                 denied_scopes=denied,
+                security=security,
             )
         )
         detail = {

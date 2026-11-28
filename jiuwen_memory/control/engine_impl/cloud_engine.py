@@ -242,6 +242,10 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
     """云侧读写编排：以 message_type 选择构建/查询 profile。"""
 
     @property
+    def document_store(self) -> DomainStore:
+        return self._domain_store
+
+    @property
     def supports_exact_metadata_lookup(self) -> bool:
         """Whether list metadata equality reads committed truth without index lag."""
         return self._domain_store.supports_exact_metadata_lookup

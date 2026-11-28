@@ -43,6 +43,7 @@ from jiuwen_memory.control.types import (
     BatchWriteOutcome,
 )
 from jiuwen_memory.retrieval import RetrievalQuery, RetrievalResult
+from jiuwen_memory.storage.domain_store import DomainStore
 from jiuwen_memory.storage.kv import KVStore
 
 from .base import ControlOperator
@@ -73,6 +74,10 @@ class EngineProducer(Factory):
 
 class MemoryEngine(ControlOperator):
     """编排接口层各语义；本身不实现具体能力，驱动各层算子完成。"""
+
+    @property
+    def document_store(self) -> DomainStore | None:
+        return None
 
     def configure_retention(self, guard) -> None:
         from jiuwen_memory.common.errors import UnsupportedCapabilityError
