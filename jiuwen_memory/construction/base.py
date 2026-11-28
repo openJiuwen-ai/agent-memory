@@ -44,6 +44,7 @@ class OperatorType(str, Enum):
     APPRAISER = "appraiser"
     CURATOR = "curator"
     HIERARCHY_COMPOSER = "hierarchy_composer"
+    PROFILE_MERGE = "profile_merge"
 
 
 class ConstructionOperator(ABC):

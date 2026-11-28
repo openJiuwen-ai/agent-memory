@@ -12,7 +12,6 @@
 | `F02` | [F02-packaging-unique-toplevel](F02-packaging-unique-toplevel.md) | whl 唯一顶层包名（src → jiuwen_memory） |
 | `F03` | [F03-mcp-surface](F03-mcp-surface.md) | MCP surface：MemoryAPI 的 Model Context Protocol 接入面 |
 | `F06` | [F06-coding-document-memory](F06-coding-document-memory.md) | Coding 场景接入文档记忆 |
-| `F13` | [F13-swarmflow-experience-integration](F13-swarmflow-experience-integration.md) | SwarmFlow 经验记忆接入 |
 
 ## API / 接入面（`docs/features/api/`）
 

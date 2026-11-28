@@ -24,6 +24,10 @@ jiuwen-memory 对接 jiuwenswarm 时只暴露 `add` + `search`，而 jiuwenswarm
 
 代码调研后，设计文档（`jiuwen-memory-md文件接口设计.md` §2.1）的实现路径有 4 处理想化假设与真实代码不符，本文决策已校正（见「决策 D2 / D3 / 拒绝的方案 R4 / R5」）。
 
+Dreaming 的 `user_profile.md` 也使用这两个公开入口。读取传 `whole_document=True`，
+返回全文和修订版本。保存传 `revision` 和空的 `old_text`，按版本替换全文。
+画像读写经本人鉴权，继续走 Dreaming 的文档存储，详见 [F13](../construction/F13-dreaming.md)。
+
 ## 决策
 
 ### D1 透传链路：经 Engine 窄端口 6 层穿透，不改装配

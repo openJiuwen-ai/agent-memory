@@ -27,6 +27,7 @@ from typing import Any, cast
 
 from jiuwen_memory.common.errors import (
     NotFoundError,
+    PermissionDeniedError,
     StorageRetrievalError,
     UnsupportedStorageCapabilityError,
     ValidationError,
@@ -66,6 +67,7 @@ from jiuwen_memory.storage.domain_store import DomainStore, DomainStoreProducer
 from jiuwen_memory.storage.kv import load_memory_unit
 from jiuwen_memory.storage.kv_impl.memory_list import list_memory_entries
 from jiuwen_memory.storage.markdown import MarkdownStore
+from jiuwen_memory.storage.markdown_impl import profile_document
 from jiuwen_memory.storage.markdown_impl._md_blocks import (
     collect_blocks_from_text,
     content_hash,
@@ -671,6 +673,104 @@ class CompositeDomainStore(DomainStore):
         return RankedStorageResult(candidates=ranked, errors=materialized.errors)
 
     # -- md 文件级接口（read_md_file / edit_md_file，F08 §D1/§D4）----------------- #
+
+    @property
+    def profile_unavailable_reason(self) -> str:
+        if not self.should_write_document() or not self._manager.has_markdown():
+            return "Profile summary requires document memory"
+        if not (
+            self._manager.has_shadow_index() and self._raw_shadow_index().supports_profile_inputs
+        ):
+            return "Shadow index does not support incremental profile inputs"
+        return ""
+
+    def profile_input_window(
+        self, scope: Scope, start: int, *, access: StorageAccessContext | None = None,
+    ) -> tuple[int, list[Scope]]:
+        """Capture a committed input window before authorizing its scopes."""
+        self._authorize(access, scope, StorageAction.GET, "memory_unit")
+        self._require_profile_documents()
+        shadow = self._raw_shadow_index()
+        upper = shadow.profile_input_high_watermark(scope, access=access)
+        buckets = shadow.profile_input_owner_scopes(scope, start, upper, access=access)
+        readable = []
+        for bucket in buckets:
+            try:
+                self._authorize(access, bucket, StorageAction.GET, "memory_unit")
+            except PermissionDeniedError:
+                continue
+            readable.append(bucket)
+        return upper, readable
+
+    def profile_inputs(
+        self, scope: Scope, buckets: list[Scope], start: int, upper: int, *,
+        access: StorageAccessContext | None = None,
+    ) -> list[MemoryUnit]:
+        self._authorize(access, scope, StorageAction.GET, "memory_unit")
+        self._require_profile_documents()
+        shadow = self._raw_shadow_index()
+        filters = profile_document.candidates(scope).child.filters
+        owner = (scope.org, scope.space, scope.user)
+        selected: list[tuple[int, MemoryUnit]] = []
+        for bucket in buckets:
+            if (bucket.org, bucket.space, bucket.user) != owner:
+                raise ValidationError("Profile input bucket crosses the owner scope")
+            self._authorize(access, bucket, StorageAction.GET, "memory_unit")
+            selected.extend(self._profile_candidates_in_bucket(
+                shadow, bucket, start, upper, filters, access,
+            ))
+        return [unit for _, unit in sorted(selected, key=lambda entry: entry[0])]
+
+    @staticmethod
+    def _profile_candidates_in_bucket(shadow, bucket, start, upper, filters, access):
+        cursor = start
+        while cursor < upper:
+            page = shadow.profile_input_page(bucket, cursor, upper, 256, access=access)
+            if not page:
+                break
+            for sequence, identifier, raw in page:
+                unit = load_memory_unit(raw, scope=bucket, key=identifier)
+                if unit is None:
+                    raise ValidationError("Could not read a profile input")
+                if profile_document.eligible(unit, filters):
+                    yield sequence, unit
+            cursor = page[-1][0]
+
+    def profile_snapshot(
+        self, scope: Scope, *, access: StorageAccessContext | None = None,
+    ) -> str | None:
+        self._authorize(access, scope, StorageAction.GET, "memory_unit")
+        self._require_profile_documents()
+        md = self._raw_markdown()
+        shadow = self._raw_shadow_index()
+        with document_operation(md.root, shadow.write_lock_key, writing=True):
+            return profile_document.read_or_move_legacy(
+                md.root, scope,
+                before_move=lambda: self._authorize(
+                    access, scope, StorageAction.UPDATE, "memory_unit",
+                ),
+            )
+
+    def publish_profile(
+        self, scope: Scope, text: str, previous_text: str | None, *,
+        access: StorageAccessContext | None = None,
+    ) -> bool:
+        """Atomically publish Markdown and its cursor if the user's file has not changed."""
+        self._authorize(access, scope, StorageAction.UPDATE, "memory_unit")
+        self._require_profile_documents()
+        md = self._raw_markdown()
+        shadow = self._raw_shadow_index()
+        path = profile_document.absolute_path(md.root, profile_document.relative_path(scope))
+        with document_operation(md.root, shadow.write_lock_key, writing=True):
+            if profile_document.read(path) != previous_text:
+                return False
+            profile_document.replace_text(path, text)
+        return True
+
+    def _require_profile_documents(self) -> None:
+        reason = self.profile_unavailable_reason
+        if reason:
+            raise UnsupportedStorageCapabilityError(reason)
 
     def read_md_file(
         self,

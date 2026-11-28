@@ -30,6 +30,7 @@ from jiuwen_memory_entry.core.api_contract import CONFIG_VERBS
 from jiuwen_memory_entry.portal.hosting import _PortalServer, request_error, runtime_request
 from jiuwen_memory_entry.portal.requests import (
     EXPERIENCE_VERBS,
+    PROFILE_SUMMARY_VERBS,
     portal_experience_space,
 )
 
@@ -430,7 +431,8 @@ class _Registry:
             self.register(info, info["instance_id"], endpoint)
 
     def dispatch(self, verb, payload, access: _BrowserAccess, _peer):
-        provider_bound = access.provider_bound or (
+        profile_request = verb in PROFILE_SUMMARY_VERBS
+        provider_bound = access.provider_bound or profile_request or (
             access.experience_space is not None and verb in EXPERIENCE_VERBS
         )
         with self.lock:

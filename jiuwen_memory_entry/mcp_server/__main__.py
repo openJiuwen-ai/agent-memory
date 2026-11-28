@@ -86,7 +86,7 @@ def _build_server():
     if mode == "dev":
         config = with_local_dev_security(config)
         logger.warning("development authentication is enabled; do not use in production")
-    return Server.build(config)
+    return Server.build(Server.resident_config(config))
 
 
 # 认证、绑定策略、资源保护始终从同一个 Runtime 取得。
@@ -158,7 +158,9 @@ def _invoke_blocking(verb: str, payload: dict, *, context: Any = None):
             surface=Surface.MCP,
             request_id=request_id,
         ) as security:
-            return invoke_api(_SRV.api, verb, payload, security)
+            result = invoke_api(_SRV.api, verb, payload, security)
+            _SRV.register_profile_owner(security)
+            return result
     except AgentMemoryError as api_error:
         raise RuntimeError(f"{type(api_error).__name__}: {api_error}") from api_error
 
@@ -1063,19 +1065,26 @@ async def memory_read_md_file(
     context: dict,
     md_filename: str,
     line_range: list[int] | None = None,
+    whole_document: bool = False,
     ctx: Context = None,
-) -> list[dict]:
+) -> list[dict] | dict[str, str]:
     """读取 markdown 文件，返回命中的记忆单元列表。仅文档模式支持。
 
     context: {"scope": {...}, "extensions": {"coords": {"project": "..."}}}。
     md_filename: 文件 basename，如 USER.md、MEMORY.md 或 YYYY-MM-DD.md。
     line_range: 可选 [start, end]，恰好 2 个整数，1-based 闭区间；
         省略时读取整文件，越界自动 clamp。
+    whole_document 为 true 时读取本人的 user_profile.md，返回全文和修订版本。
     """
     # 保留 JSON 数组，由共享契约解码为 tuple；提前转换会被 _decode 拒绝。
     return await _invoke(
         "read_md_file",
-        {"context": context, "md_filename": md_filename, "line_range": line_range},
+        {
+            "context": context,
+            "md_filename": md_filename,
+            "line_range": line_range,
+            "whole_document": whole_document,
+        },
         context=ctx,
     )
 
@@ -1086,8 +1095,9 @@ async def memory_edit_md_file(
     md_filename: str,
     old_text: str,
     new_text: str,
+    revision: str | None = None,
     ctx: Context = None,
-) -> list[dict]:
+) -> list[dict] | dict[str, str]:
     """替换 markdown 文件内唯一匹配的文本，返回受影响的新记忆单元列表。
 
     仅文档模式支持，需具备 WRITE 权限。
@@ -1096,6 +1106,7 @@ async def memory_edit_md_file(
     md_filename: 文件 basename，如 USER.md、MEMORY.md 或 YYYY-MM-DD.md。
     old_text: 必须在文件内唯一；不存在或多次匹配时返回错误。
     new_text: 替换后的文本。
+    传 revision 时按版本更新本人的 user_profile.md 全文，old_text 传空字符串。
     """
     return await _invoke(
         "edit_md_file",
@@ -1104,6 +1115,7 @@ async def memory_edit_md_file(
             "md_filename": md_filename,
             "old_text": old_text,
             "new_text": new_text,
+            "revision": revision,
         },
         context=ctx,
     )

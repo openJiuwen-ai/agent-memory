@@ -5,8 +5,8 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-01 |
-| 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/F05-personal-memory-portal.md |
+| 最近一次修订日期 | 2026-12-02 |
+| 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/entry/F05-personal-memory-portal.md |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
 ## SDK 接续共享配置检查
@@ -167,6 +167,8 @@ SDK 和 HTTP 共用定位顺序，优先使用文档根目录，其次使用实�
 | 页面操作 | HTTP 路径 | 请求内容 | 主要响应字段 |
 |---|---|---|---|
 | 列表、筛选和概览 | `/v1/list` | `offset`、`limit`；筛选、分页快照和概览计数选项放在 `extensions.personal` | 个人列表原始结果；浏览器会话额外取得 `add_context`，包含 `agent` 和 `agent_locked` |
+| 读取记忆摘要 | `/v1/profile-summary` | 空 JSON 对象 | `available`，可用时返回 Markdown `body` 与 `revision` |
+| 保存记忆摘要 | `/v1/profile-summary-edit` | Markdown `body` 与读取时取得的 `revision` | 保存后的 `body` 与新 `revision`；版本冲突返回 409 |
 | 语义检索 | `/v1/search` | `query`、`top_k`；来源放在 `context.extensions.personal.source` | `items`、`scores_comparable`；每个命中携带 `scope` 和 `item` |
 | 读取详情 | `/v1/get` | `scope`、`unit_id` | 一条 `MemoryUnit` |
 | 新增记忆 | `/v1/add` | `content`、`scope`（只允许选填 `agent`）、可选 `system_metadata.project` | 新增的 `MemoryUnit` 数组 |
@@ -189,6 +191,14 @@ SDK 和 HTTP 共用定位顺序，优先使用文档根目录，其次使用实�
 浏览器纠正使用 SUPERSEDE，遗忘使用 FORGET。两种操作都要求目标仍有效，否则返回 409。
 文档写入和索引仍使用原链路。
 启用文件监听时，普通文件同步会保留纠正历史和遗忘状态。
+
+记忆摘要的页面读取和编辑接口只接受 Portal 会话，目标由认证身份的组织、空间和用户决定。共享 Portal 中的摘要绑定打开页面的实例。读取和保存分别经 `read_md_file` 的整文档选项和 `edit_md_file` 的版本化替换，由内核重新检查本人权限。保存沿用 Dreaming 的并发检查，保留增量游标。
+
+Portal 的「更新摘要」复用 `/v1/evolve` 和 `/v1/job_status`。浏览器发起时传空对象，
+由页面会话的认证身份确定目标，只提交一次本人画像巩固。查询只接收 `job_id`，并仅返回
+本人在原实例的画像任务状态。
+
+HTTP Provider 通过只读的 `POST /v1/profile-summary-prefetch` 预取摘要。它使用普通 HTTP 认证，接收空 JSON 对象，按认证主体的组织、空间和用户读取本人正文，返回 `{"body": "..."}` 并禁用响应缓存。该请求不启动画像生成或登记；缺少摘要时正文为空。页面编辑仍走原有 Portal 入口。
 
 SDK 插件默认启动本地页面服务，`portal.enabled` 可关闭它。`portal.port=0` 时自动分配
 端口。重复初始化会复用原实例和监听。端口冲突时，记忆实例继续运行，`portal_status`
@@ -265,8 +275,11 @@ def assemble_runtime(
     config: Config | Mapping[str, Any] | None = None,
     *,
     log_handler: logging.Handler | None = None,
+    consolidation_ready: Callable[[Scope], Awaitable[bool]] | None = None,
 ) -> MemoryRuntime: ...
 ```
+
+`assemble_runtime` 和 `assemble_managed_runtime` 在创建时接受可选的画像就绪回调 `consolidation_ready`。周期任务按用户查询该回调，未提供时默认就绪。装配内部统一解析文档根、画像周期和常驻调度器的默认配置。
 
 `log_handler` 接收业务提供的标准日志处理器（`logging.Handler`）。处理器由业务创建和关闭，
 SDK 负责把脱敏后的日志记录交给它。业务先等待使用该处理器的 Runtime 全部关闭，再关闭处理器
@@ -1119,12 +1132,12 @@ def evolve(
 参数袋；该类型继续用于内部类型化提交。原 candidate/dreaming/interval 语义不变。
 
 开启树功能后，HIERARCHY 要求有界时间、TIME/Snapshot 和合法父层前缀，scope 必须
-精确等于 hierarchy_options.tree_home_scope。普通模式不得携带建树选项。
+精确等于 hierarchy_options.tree_home_scope。普通模式不得携带建树选项；默认画像后台周期登记可传 reuse_existing。
 HIERARCHY 只做单次任务，不接受 candidate/dreaming/interval；入口保留可信上下文、
 WRITE+UPDATE 授权及空间可写检查。启用逐记忆权限路由时不支持实际建树；父 metadata
 不能覆盖内核保留键或路由标签。构建参数详见 S05。
 
-关闭或缺失 hierarchy.enabled 时，忽略 hierarchy_options/reuse_existing；HIERARCHY
+关闭或缺失 hierarchy.enabled 时，忽略显式建树的 hierarchy_options/reuse_existing；HIERARCHY
 返回成功跳过的 job_id，即使未提供选项或时间不完整也不做树语义校验，不读候选、不调用
 建树模型。基础 mode/channel/Scope、普通参数组合和权限检查仍执行；HTTP/CLI/MCP
 仍执行原有报文与字段类型解码。普通模式继续原有演进。
@@ -1139,7 +1152,8 @@ def read_md_file(
     *,
     security: RequestSecurityContext,
     line_range: tuple[int, int] | None = None,
-) -> list[MemoryUnit]: ...
+    whole_document: bool = False,
+) -> list[MemoryUnit] | dict[str, str]: ...
 ```
 
 按 `md_filename`（basename：`USER.md` / `MEMORY.md` / `YYYY-MM-DD.md`）+ 行范围读 md 文件原文，返回命中的 MemoryUnit 列表。入参形态与 `search` 一致（`context: Context`）：`context.scope` 携带归属五维，`context.extensions["coords"]["project"]` 决定从哪个 project 子目录读（project 解析在 Engine 层 `project_from_context`，API 层不拆 Context）。`line_range` 为 `(start, end)` 1-based 闭区间，`None` 表示整文件，越界自动 clamp。
@@ -1148,7 +1162,11 @@ def read_md_file(
 
 路由装配下（`_routing_enabled()`），API 层把反查 scope 折算为空间级 `Scope(org, space)`（`md_filename → memory_class` 的 space_template 经 `principal.kernel_coords(coords, identity)` 渲染），与写入侧 `RouteDecision` 落盘形态（org+space、主体维空）对齐，避免 5 段等值反查因 space/user 两段错位静默返空。**折算出的空间级 scope 同时是鉴权（READ）与审计（`target_scope`）的 target**——与写入侧「先定落点、对落盘空间判权 + 审计」对称：调用方须对该空间有读权，空 `scope.space` 不再绕过空间轴判权，审计记录实际访问的空间而非 raw scope。路由未启用、坐标缺失或模板渲染不出时退回 raw scope，判权/审计/反查三者同轴（F08 D5.1）。
 
-`read_md_file` 只返回 ACTIVE / ARCHIVED 块，不因正文再次出现而回显历史失效版本。
+普通读取只返回 ACTIVE / ARCHIVED 块，不因正文再次出现而回显历史失效版本。
+
+`whole_document=True` 读取 Dreaming 的 `user_profile.md`。Context 使用明确的本人
+`Scope(org, space, user)`，行范围和 Context 扩展须留空。返回 `{"body": ..., "revision": ...}`，
+未生成时两个字段均为空。该路径不经块索引。
 
 #### edit_md_file
 
@@ -1171,10 +1189,14 @@ def edit_md_file(
     new_text: str,
     *,
     security: RequestSecurityContext,
-) -> list[MemoryUnit]: ...
+    revision: str | None = None,
+) -> list[MemoryUnit] | dict[str, str]: ...
 ```
 
 按 `md_filename` + `old_text` 在文件内做唯一替换，返回受影响的新 MemoryUnit 列表。语义对齐 agent-core `edit_memory`：`old_text` 在文件内必须唯一（`count > 1` 抛 `ValidationError`），不存在抛 `NotFoundError`，`replace(old, new, 1)` 精确替换一处后原子写回。`old_text` 任意文本（块内片段 / 跨多块均可），不强制对齐块边界。
+
+传入 `revision` 时按版本替换本人的 Dreaming `user_profile.md` 全文，`old_text` 传空字符串。
+返回新正文和修订版本，保留后台增量游标。版本过期时返回冲突。
 
 与 `update` 的差别：`update` 按 `unit_id` 做 SUPERSEDE/OVERWRITE（替换整个 unit.content）；本方法按文件内 `old_text` 做局部文本替换，保留文件其他部分。edit 走「继承式 SUPERSEDE」——新 unit 继承旧 unit 的元数据 + 新 id + `supersedes` 指向旧 id + 旧版标记 SUPERSEDED（F08 D4）。返回新 unit（旧版已失效，返回它会让调用方误用失效 id）。
 
@@ -1684,6 +1706,9 @@ detail 为 `{"reason":"max_nodes","dropped":"N"}`，N 为本次检索捕获区�
 ### Channel / EvolveMode / JobInfo（evolve / 任务，`control/types.py`）
 
 - `Channel`：`HOT`（在线低时延）/ `BACKGROUND`（离线异步，默认）。
+- 独立常驻服务与 Swarm 共用文档摘要的周期配置和登记契约。固定个人身份在服务启动认证后登记，按请求认证的用户在首次成功使用后登记。相同组织、空间、用户和周期复用已有的摘要任务。
+- 画像生成复用 `evolve(MEMORY_CONSOLIDATE)`。默认后台周期登记传 `dreaming=True, reuse_existing=True`，复用同一用户、相同周期的已有任务。生成、读取与手动编辑均绑定认证用户，生成对来源范围逐一鉴权。缺少画像存储能力时，生成、登记、读取和编辑统一抛 `UnsupportedCapabilityError`。支持画像但尚无文件时，读取返回空正文和空版本号。Portal 读取响应在不可用时返回 `available: false` 与原因。
+- `MEMORY_CONSOLIDATE` 显式传入 `candidate` 时只合并同一用户已获准且符合画像条件的候选，保留默认增量游标。省略 `candidate` 时按用户增量窗口整合并在成功写入后推进游标。
 - `EvolveMode`：`EXTRACT`（抽取低抽象事实）/ `ASSOCIATE`（关联分析）/ `CONSOLIDATE`（升华画像）/ `EXPERIENCE_CONSOLIDATE`（有新增才整理经验）/ `CONFLICT_CONSOLIDATE`（属性冲突巩固）/ `FORGET`（遗忘/清理）。`HIERARCHY`（显式建树/区间替换，经 evolve(mode=HIERARCHY)）。
 - `JobInfo`（`job_status` 返回）：`id` / `channel` / `mode` / `scope` / `status`（`JobStatus`：PENDING/RUNNING/SUCCEEDED/FAILED/CANCELLED）/ `detail`。
 

@@ -30,4 +30,5 @@ def register_constructors() -> None:
     import_optional("jiuwen_memory.construction.hierarchy_composer_impl")
     import_optional("jiuwen_memory.construction.layer_annotator_impl")
     import_optional("jiuwen_memory.construction.router_impl")
+    import_optional("jiuwen_memory.construction.profile_merge_impl")
     _REGISTERED = True

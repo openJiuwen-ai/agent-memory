@@ -13,11 +13,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel
+from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel, _build_profile_merge
+from jiuwen_memory.common.errors import UnsupportedCapabilityError
+from jiuwen_memory.common.llm.base import LlmProducer
+from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.type_def import CandidateGroup, CandidateOutcome, FanOutCandidate, Scope
 from jiuwen_memory.config import Config
+from jiuwen_memory.config.context import AssemblyContext
 from jiuwen_memory.construction import EvolveMode, EvolveResult
+from jiuwen_memory.construction.bootstrap import register_constructors
+from jiuwen_memory.construction.evolver import EvolveRequest
 from jiuwen_memory.control.jobs import Job
 from jiuwen_memory.control.jobs_impl.evolve_job import EvolveJob
 from jiuwen_memory.control.types import Channel, JobInfo, JobStatus
@@ -25,6 +31,33 @@ from tests.support.scoped_authenticator import ScopedAuthenticator
 
 pytestmark = pytest.mark.unit
 SCOPE = Scope(org="dreaming-test", user="owner")
+
+
+@pytest.mark.parametrize("settings", [{}, {"llm": "profile"}, {"llm": {"target": "echo"}}])
+def test_profile_model_selection(settings, monkeypatch):
+    register_constructors()
+    models = []
+
+    def track_chat(model, _messages):
+        models.append(model)
+        return "Lead with the conclusion."
+
+    monkeypatch.setattr(EchoLLM, "chat", track_chat)
+    ctx = AssemblyContext.from_dict({
+        "globals": {"memory_consolidation": settings},
+        "llm": {"default": "echo", "profile": "echo"},
+    })
+    merger = _build_profile_merge(ctx)
+    assert merger.merge("", ["first"]) == "Lead with the conclusion."
+    assert merger.merge("", ["second"]) == "Lead with the conclusion."
+    model = models[0]
+    reference = settings.get("llm", "default")
+    assert isinstance(model, EchoLLM)
+    assert models[1] is model
+    if isinstance(reference, str):
+        assert model is LlmProducer.build_named(reference, ctx)
+    else:
+        assert model is not LlmProducer.build_named("default", ctx)
 
 
 def _wait_for(predicate):
@@ -97,6 +130,30 @@ def _pending_driver(scheduler, parent_id):
     return asyncio.run_coroutine_threadsafe(snapshot(), scheduler._runner.ensure_loop()).result(
         timeout=5
     )
+
+
+def test_memory_consolidation_without_document_memory_reports_missing_capability(runtime):
+    security = internal_context(ScopedAuthenticator(SCOPE))
+    with pytest.raises(UnsupportedCapabilityError, match="document"):
+        runtime.api.evolve(SCOPE, EvolveMode.MEMORY_CONSOLIDATE, security=security)
+
+
+def test_direct_memory_consolidation_dispatches_once_for_the_owner(runtime, monkeypatch):
+    evolver = runtime.api._engine._evolver
+    calls = []
+    monkeypatch.setattr(evolver, "_consolidate_memory", lambda units: calls.append("consolidate"))
+
+    def summarize():
+        calls.append(SCOPE)
+        return "memory/dreaming/user_profile.md"
+
+    mode = EvolveMode.MEMORY_CONSOLIDATE
+    result = evolver.evolve(EvolveRequest(units=[], mode=mode, summarize_profile=summarize))
+    assert result.profile_path == "memory/dreaming/user_profile.md"
+    assert calls == ["consolidate", SCOPE]
+    calls.clear()
+    assert evolver.evolve([], mode).profile_path is None
+    assert calls == ["consolidate"]
 
 
 def test_real_tick_executes_evolver_and_returns_string_job_id(runtime):
