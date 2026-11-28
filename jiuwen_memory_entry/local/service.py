@@ -52,6 +52,7 @@ from jiuwen_memory_entry.core.auth_middleware import (  # noqa: E402
 from jiuwen_memory_entry.core.config_loader import load_layer  # noqa: E402
 from jiuwen_memory_entry.core.profiles import load_config  # noqa: E402
 from jiuwen_memory_entry.http_server.__main__ import (  # noqa: E402
+    DreamingRestoreError,
     HttpServer,
     _BoundedThreadingHTTPServer,
     _parse_content_length,
@@ -243,12 +244,13 @@ class _LocalHttpServer(HttpServer):
     def _request_id(self) -> str:
         return uuid.uuid4().hex
 
+    @contextmanager
     def _security(self, handler, request_id: str):
         runtime = self.security_runtime
         if runtime is None:
             raise AuthenticationError("authentication unavailable")
         peer = handler.client_address[0] if handler.client_address else ""
-        return authenticated(
+        with authenticated(
             runtime.authenticator,
             credentials_from_headers(handler.headers, peer_address=peer),
             audit=getattr(runtime, "audit", None) or self.audit,
@@ -256,7 +258,9 @@ class _LocalHttpServer(HttpServer):
             workload_guard=getattr(runtime, "workload_guard", None),
             surface=Surface.HTTP,
             request_id=request_id,
-        )
+        ) as security:
+            yield security
+            self.register_profile_owner(security)
 
     def _json_body(self, handler) -> dict | None:
         request_id = self._request_id()
@@ -1494,7 +1498,7 @@ class LocalService:
             )
         settings = load_layer(str(self.home.service_config))
         self._settings = settings
-        config = load_config([settings])
+        config = HttpServer.resident_config(load_config([settings]))
         from jiuwen_memory.api import assemble_server_runtime
 
         runtime = assemble_server_runtime(config=config.settings.get("memory_api"))
@@ -1598,16 +1602,14 @@ class LocalService:
                 self._publish()
                 try:
                     server.start()
-                except BaseException:
-                    self._close_cycle(httpd, server)
-                    raise
-                try:
-                    server.restore_dreaming()
-                except RuntimeError:
+                except DreamingRestoreError:
                     # A crashed instance's dream KV TTL lease may still hold the lock.
                     logger.warning("dreaming lock is held by a previous instance; retrying")
                     self._close_cycle(httpd, server)
                     return discovery.RETRYABLE_EXIT
+                except BaseException:
+                    self._close_cycle(httpd, server)
+                    raise
                 self._reloading = False
                 # 新 runtime 已启动并可服务：把已完成代数推进到当前请求值，
                 # 覆盖窗口内合并的多次 reload 请求。

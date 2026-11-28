@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-02 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
 | 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
@@ -633,6 +633,15 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 **EvolveMode**：
 - `EXTRACT` — 信息提取
 - `ASSOCIATE` — 关联分析
+- `MEMORY_CONSOLIDATE` — 按用户执行一次整合。请求携带已绑定用户身份和来源鉴权的画像生成函数时，调用一次并返回画像路径。未装配时跳过生成。
+
+画像文档编排负责选取已授权的增量输入、分批、校验输出和原子发布。合并策略通过
+`ProfileMerge.merge(current_profile, new_memories)` 返回完整 Markdown 正文。策略接收的
+材料已经过授权，无须访问存储、任务游标或请求身份。使用
+`globals.memory_consolidation.profile_merge` 引用顶层 `profile_merge` 具名组件，或提供
+`{target, params}` 内联配置。未配置时通过同一 Producer 选择 `llm` 实现，继续使用
+`globals.memory_consolidation.llm`。显式选择 `llm` 策略时可在该组件的 `params.llm`
+指定模型，默认引用 `llm.default`。
 - `CONSOLIDATE` — 冲突消解（近重复融合/矛盾标记失效）
 - `EXPERIENCE_CONSOLIDATE` — 专用经验整理与技能归纳，仅接受经验条目且要求 Curator
 - `CONFLICT_CONSOLIDATE` — Schema 属性记忆的簇内冲突巩固（需注入 `ConflictConsolidator`，未注入空跑）
@@ -647,6 +656,7 @@ class EvolveRequest:
     metadata: dict[str, str] = field(default_factory=dict)
     hierarchy_options: HierarchyComposeOptions | None = None
     hierarchy_incremental: HierarchyIncrementalContext | None = None
+    summarize_profile: Callable[[], str | None] | None = None
 ```
 
 `metadata` 承载 correlation id、触发来源等请求级透传信息，不写回 unit 核心字段。
@@ -666,6 +676,7 @@ class EvolveResult:
     forgotten_ids: list[str] = field(default_factory=list)
     created_units: list[MemoryUnit] = field(default_factory=list)
     hierarchy_result: HierarchyComposeResult | None = None
+    profile_path: str | None = None
 ```
 
 `hierarchy_result` 只在 HIERARCHY 模式返回结构结果与修复报告，其他 mode 为 `None`。
