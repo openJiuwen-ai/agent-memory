@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-11-26 |
+| 最近一次修订日期 | 2026-11-29 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；Portal 设计见 `docs/features/F05-personal-memory-portal.md`；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## 范围 / 边界
@@ -452,6 +452,7 @@ ConfigSource
 | 索引/文件型 SQLite 的 params.at_rest | method=volume/backend、非空 reference、bindings 映射；绑定受保护实际位置 |
 
 bindings 覆盖 ES hosts（ENTITY 兼容 endpoint）、Milvus uri、pgvector dsn、openGauss 向量/全文 dsn、
+MariaDB kv/向量 dsn（F10/F11）、
 nano_graphrag working_dir、milvus_graph uri+working_dir、audit/permission/shadow_index/grant_store/delegation_store SQLite db_path、markdown_store root。
 统一加密开启时 Markdown 必须显式配置 root，影子 SQLite 必须显式配置 db_path
 （`:memory:` 仅豁免部署证明）；默认当前目录或跨命名空间派生路径不满足位置绑定契约。
@@ -621,7 +622,7 @@ normalizer:
 `privacy_store.<name>.target=encrypted` 的 params 包含 `cryptography` 和
 `raw_privacy_store`；推荐后者选择 `target=kv`，其 params 包含内联 `kv_store` 定义及
 `max_state_bytes`（默认 67108864，正整数，每个完整 Scope 的编码状态大小上限）。
-内联 KV 支持既有 `memory`、`sqlite`、`redis`、`postgres` target；分别填写对应后端
+内联 KV 支持既有 `memory`、`sqlite`、`redis`、`postgres`、`mariadb`（F10）target；分别填写对应后端
 的 `db_path`、`url`、`dsn` 等参数，业务代码不变。后端必须声明原子条件写能力，
 第三方不具备该能力时拒绝装配。私有 KV 的递归 KV 依赖也必须内联，不能引用
 `kv_store.<name>` 普通端口；密码学依赖仍可具名共享。
@@ -629,7 +630,8 @@ normalizer:
 `privacy_store` 的显式选择优先于旧 `vault_path/cryptography` 配置；旧配置和既有
 SQLite 密文保持兼容，使用旧专用表时显式保留 `raw_privacy_store.target=sqlite` 及
 `params.db_path`，或继续使用旧配置。新 KV 状态格式不读取、迁移或覆盖旧专用表，
-示例使用独立文件；切换后端前由部署方完成数据迁移，不包含 MySQL 等新驱动。
+示例使用独立文件；切换后端前由部署方完成数据迁移（含切换到 MariaDB 后端，见
+`docs/features/storage/F10-mariadb-kv-backend.md`）。
 私有后端连接参数在装配时固定，不通过业务 KV ConfigSource 热切换。
 片段值及清单主体加密，定位元数据和备份仍须部署侧保护；不声明整个 SQLite 文件加密。
 
@@ -705,6 +707,15 @@ injection.prompt 默认只产生分类依据，不改变等级或正文；显式
 定位能力经具名 KV 注入并共享对象身份，**由装配器在端口构建完成后绑定**（未绑定即运行期报不支持，不在运行期重新解析拓扑）。根统一登记自有和借用资源、按身份去重，先关闭使用者，启动失败仅清理本次资源。能力/版本、分片覆盖、物理身份冲突、前置过滤、向量评分兼容及连接预算均启动校验；不按具体 target 判断。split 各 shard 物理身份必须不同（KV / 向量 / 全文 / 实体 / 图统一校验），shared 明确共享。持久资源身份登记不含凭据，改变数据集必须经迁移，不得以晚绑定绕过。
 
 **openGauss 连接池参数**：向量/全文的 `params.pool_min_size`（1）控制首次预建连接，`pool_max_size`（8）限制单池连接总数并保留健康空闲连接；`pool_timeout`（30秒，可为0）只限制容量排队，0为立即失败，超时抛BackendError。`connect_timeout`（10秒）独立限制建连，查询超时不由pool_timeout承诺。池参数在构造期固定，仅dsn晚绑定；换池等待旧lease排空，不强断在途事务。
+
+**MariaDB 连接参数（F10/F11）**：KV/向量 `target: mariadb` 的 `params.dsn` 为
+`mariadb://user:pass@host:3306/database`（`mysql://` 同为协议 scheme，不构成 MySQL
+产品兼容承诺；连接串 `ssl_*` 查询参数一律拒绝，TLS 只认 `ssl_verify`/`ssl_ca_cert`）。
+连接池参数与 openGauss 同名同义（`pool_min_size`/`pool_max_size`/`pool_timeout`/
+`connect_timeout`），另有 `pool_ping_idle_seconds`（30秒，0=每次借出都 ping）做空闲
+探活；`auto_create_schema=true` 时表（及目标库不存在时的库）自动创建，预存表缺预期
+列即拒绝装配。KV 基线 MariaDB 10.11 LTS+，向量要求 ≥11.7 且必须为 MariaDB 服务器
+（详见 F10/F11 行为对照表）。
 
 **连接预算**：`globals.storage_connection_budget`（正整数，可选）是部署级总连接上限。装配期从端口表出发、按对象身份去重并沿 `BaseStore.connection_dependencies()` 递归（分片表 / 归属存储多为包装层内联实例，端口表看不到），累加各实例 `connection_budget()` 自报的上限；分片表各持一个池，这是分片数放大连接数的直接来源。超过预算即拒绝启动，未配置时只汇总并记日志。不暴露上限的后端（ES / Milvus / Redis 客户端池）不参与累加，不能按 0 估算成"安全"。
 

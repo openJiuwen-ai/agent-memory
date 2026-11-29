@@ -32,3 +32,19 @@ CREATE INDEX IF NOT EXISTS agent_memory_kv_expires_idx
 -- DELETE FROM agent_memory.agent_memory_kv
 -- WHERE expires_at IS NOT NULL
 --   AND expires_at <= UNIX_TIMESTAMP(NOW(6));
+-- ---- F11: MariaDB VectorStore（精确扫描；要求 MariaDB >= 11.7）----
+-- embedding 维度按 embedder 实际输出调整；metadata 为 JSON 列（过滤经 JSON_EXTRACT
+-- 下推、无索引，代价 ∝ scope 行数）。仅精确扫描，不建 VECTOR INDEX——检索代价
+-- ∝ 单 scope 行数（包络与依据见 docs/features/storage/F11-mariadb-vector-backend.md）。
+
+CREATE TABLE IF NOT EXISTS agent_memory.agent_memory_vectors (
+    id VARCHAR(165) NOT NULL,
+    embedding VECTOR(1024) NOT NULL,
+    metadata JSON NOT NULL,
+    scope_org VARCHAR(120) NOT NULL DEFAULT '',
+    scope_space VARCHAR(120) NOT NULL DEFAULT '',
+    scope_user VARCHAR(120) NOT NULL DEFAULT '',
+    scope_agent VARCHAR(120) NOT NULL DEFAULT '',
+    scope_session VARCHAR(120) NOT NULL DEFAULT '',
+    PRIMARY KEY (scope_org, scope_space, scope_user, scope_agent, scope_session, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
