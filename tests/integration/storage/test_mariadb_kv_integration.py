@@ -20,7 +20,7 @@ import time
 
 import pytest
 
-from jiuwen_memory.common.errors import ConflictError, NotFoundError
+from jiuwen_memory.common.errors import ConflictError, NotFoundError, ValidationError
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.kv_impl.mariadb_kv import MariaDBKVStore
 from tests.integration.storage.mariadb_it_common import (
@@ -197,6 +197,45 @@ class TestServerFacts:
         try:
             store.insert(SCOPE, "probe", b"1")
             assert store.get(SCOPE, "probe") == b"1"
+        finally:
+            store.close()
+
+    def test_preexisting_table_without_primary_key_is_rejected(self):
+        """列齐但无主键的运维建表：唯一性会静默失效，必须在装配期拒绝。"""
+        import pymysql
+
+        kwargs = MariaDBKVStore(dsn=DSN, table=KV_IT_TABLE)._connect_kwargs(DSN)
+        conn = pymysql.connect(**kwargs)
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("DROP TABLE IF EXISTS agent_memory_nopk")
+                cursor.execute(
+                    "CREATE TABLE agent_memory_nopk ("
+                    "`key` VARCHAR(165) NOT NULL, value MEDIUMBLOB NOT NULL, "
+                    "expires_at DOUBLE NULL, "
+                    "scope_org VARCHAR(120) NOT NULL DEFAULT '', "
+                    "scope_space VARCHAR(120) NOT NULL DEFAULT '', "
+                    "scope_user VARCHAR(120) NOT NULL DEFAULT '', "
+                    "scope_agent VARCHAR(120) NOT NULL DEFAULT '', "
+                    "scope_session VARCHAR(120) NOT NULL DEFAULT ''"
+                    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        with pytest.raises(ValidationError, match="主键"):
+            MariaDBKVStore(dsn=DSN, table="agent_memory_nopk").health()
+
+    def test_dsn_database_rotation_is_rejected(self, monkeypatch):
+        """晚绑定换库会让语句目标与物理位置不符，必须拒绝而非静默跨库写。"""
+        store = MariaDBKVStore(dsn=DSN, table=KV_IT_TABLE)
+        try:
+            monkeypatch.setattr(
+                "jiuwen_memory.config.binding.resolve_connection_url",
+                lambda *a, **k: DSN.rsplit("/", 1)[0] + "/agent_memory_other",
+            )
+            with pytest.raises(ValidationError, match="database"):
+                store.get(SCOPE, "any")
         finally:
             store.close()
 

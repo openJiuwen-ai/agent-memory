@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 # pylint: disable=protected-access  # White-box assertions cover gates and write batching.
-import json
 import struct
 
 import pytest
@@ -24,7 +23,7 @@ from jiuwen_memory.storage.capability import StoreCapability
 from jiuwen_memory.storage.types import VectorQuery, VectorRecord
 from jiuwen_memory.storage.vector import VectorProducer
 from jiuwen_memory.storage.vector_impl.mariadb_vector import MariaDBVectorStore
-from tests.unit.storage.mariadb_fixtures import RecordingCursor, bind_cursor
+from tests.unit.storage.mariadb_fixtures import RecordingCursor, RoutedCursor, bind_cursor
 
 pytestmark = pytest.mark.unit
 SCOPE = Scope(org="org", space="space", user="user", agent="agent", session="session")
@@ -133,62 +132,37 @@ def test_schema_ddl_is_exact_scan_only():
 
 
 def test_preexisting_table_dimension_is_validated_with_show_create():
+    """预存表维度校验：解析失败与维度不符都拒绝放行，维度一致则通过。"""
     store = make_store()
 
-    mismatch = RecordingCursor(
-        one=[
-            ("11.7.2-MariaDB",),
-            ("agent_memory_vectors",),
-            ("agent_memory_vectors", "CREATE TABLE `t` (embedding vector(7) NOT NULL)"),
-        ],
-        batches=[
-            [
+    def cursor_with(show_create: str) -> RoutedCursor:
+        return RoutedCursor({
+            "select version()": ("11.7.2-MariaDB",),
+            "select table_name from information_schema.tables": [("agent_memory_vectors",)],
+            "information_schema.columns": [
                 ("id",), ("embedding",), ("metadata",), ("scope_org",), ("scope_space",),
                 ("scope_user",), ("scope_agent",), ("scope_session",),
-            ]
-        ],
-    )
-    with pytest.raises(ValidationError, match="维度"):
-        store._require_existing_table(mismatch)
+            ],
+            "index_name = 'primary'": [
+                (name,) for name in
+                ("scope_org", "scope_space", "scope_user", "scope_agent", "scope_session", "id")
+            ],
+            "select table_collation": [("utf8mb4_bin",)],
+            "show create table": [("agent_memory_vectors", show_create)],
+        })
 
-    unparseable = RecordingCursor(
-        one=[
-            ("11.7.2-MariaDB",),
-            ("agent_memory_vectors",),
-            ("agent_memory_vectors", "CREATE TABLE `t` (v blob NOT NULL)"),
-        ],
-        batches=[
-            [
-                ("id",), ("embedding",), ("metadata",), ("scope_org",), ("scope_space",),
-                ("scope_user",), ("scope_agent",), ("scope_session",),
-            ]
-        ],
-    )
+    with pytest.raises(ValidationError, match="维度"):
+        vector7 = "CREATE TABLE `t` (embedding vector(7) NOT NULL)"
+        store._require_existing_table(cursor_with(vector7))
     # 解析失败不放行（防静默错配），与维度不一致是两条不同报错。
     with pytest.raises(ValidationError, match="无法从表定义解析"):
-        store._require_existing_table(unparseable)
+        store._require_existing_table(cursor_with("CREATE TABLE `t` (v blob NOT NULL)"))
+    store._require_existing_table(cursor_with("CREATE TABLE `t` (`embedding` vector(3) NOT NULL)"))
 
-    missing = RecordingCursor(one=[("11.7.2-MariaDB",)])
     with pytest.raises(ValidationError, match="不存在"):
-        store._require_existing_table(missing)
-
-    matched = RecordingCursor(
-        one=[
-            ("11.7.2-MariaDB",),
-            ("agent_memory_vectors",),
-            ("agent_memory_vectors", "CREATE TABLE `t` (`embedding` vector(3) NOT NULL)"),
-        ],
-        batches=[
-            [
-                ("id",), ("embedding",), ("metadata",), ("scope_org",), ("scope_space",),
-                ("scope_user",), ("scope_agent",), ("scope_session",),
-            ]
-        ],
-    )
-    store._require_existing_table(matched)  # 维度一致，不抛
-
-
-# -- 写入路径（float32 字节绑定 / 预检 + 多行原子 INSERT） ------------------------------ #
+        store._require_existing_table(RoutedCursor({
+            "select version()": ("11.7.2-MariaDB",),
+        }))
 
 
 def test_insert_binds_float32_bytes_and_metadata_json():
@@ -243,19 +217,22 @@ def test_insert_validates_namespace_lengths_before_any_sql():
 def test_ensure_validates_dimension_on_preexisting_table():
     """auto_create_schema=true 且表已存在时，同样要做维度校验（防静默错配）。"""
     store = make_store()
-    cursor = RecordingCursor(
-        one=[
-            ("agent_memory_vectors",),
-            ("agent_memory_vectors", "CREATE TABLE `t` (embedding vector(7) NOT NULL)"),
-            ("11.7.2-MariaDB",),
+    cursor = RoutedCursor({
+        "select version()": ("11.7.2-MariaDB",),
+        "select table_name from information_schema.tables": [("agent_memory_vectors",)],
+        "information_schema.columns": [
+            ("id",), ("embedding",), ("metadata",), ("scope_org",), ("scope_space",),
+            ("scope_user",), ("scope_agent",), ("scope_session",),
         ],
-        batches=[
-            [
-                ("id",), ("embedding",), ("metadata",), ("scope_org",), ("scope_space",),
-                ("scope_user",), ("scope_agent",), ("scope_session",),
-            ]
+        "index_name = 'primary'": [
+            (name,) for name in
+            ("scope_org", "scope_space", "scope_user", "scope_agent", "scope_session", "id")
         ],
-    )
+        "select table_collation": [("utf8mb4_bin",)],
+        "show create table": [
+            ("agent_memory_vectors", "CREATE TABLE `t` (embedding vector(7) NOT NULL)")
+        ],
+    })
     with pytest.raises(ValidationError, match="维度"):
         store._create_schema_idempotent(cursor)
 
@@ -351,16 +328,31 @@ def test_recall_returns_metadata_in_same_query():
 # -- 点查 / 删除 / unit 反查 ---------------------------------------------------------- #
 
 
-def test_get_reads_vectors_via_vec_totext():
+def test_get_reads_vectors_from_raw_bytes():
     store = make_store()
-    embedding = json.dumps([1.0, 2.0, 3.0])
-    cursor = RecordingCursor(batches=[[("u1", embedding, '{"unit_id":"mem1"}')]])
+    raw = packed([1.0, 2.0, 3.0])
+    cursor = RecordingCursor(batches=[[("u1", raw, '{"unit_id":"mem1"}')]])
     bind_cursor(store, cursor)
     records = store.get(SCOPE, ["u1"])
     assert records[0].id == "u1"
     assert records[0].vector == [1.0, 2.0, 3.0]
     assert records[0].metadata == {"unit_id": "mem1"}
-    assert "vec_totext(embedding)" in calls(cursor, "select id")[0][0]
+    assert "vec_totext" not in calls(cursor, "select id")[0][0]
+
+
+def test_get_reads_raw_float32_bytes_for_exact_roundtrip():
+    """get 必须按原始 float32 字节读回：VEC_ToText 的文本格式化只有 ~6 位有效
+    数字，会让 VectorRecord 与写入前不相等，破坏搬迁的幂等复制比较。"""
+    store = make_store()
+    original = [0.123456789, -0.987654321, 0.000123456789]
+    raw = packed(original)
+    cursor = RecordingCursor(batches=[[("u1", raw, '{"unit_id":"mem1"}')]])
+    bind_cursor(store, cursor)
+    records = store.get(SCOPE, ["u1"])
+    assert records[0].vector == list(struct.unpack("<3f", raw))
+    assert records[0].vector != original  # float32 量化后本就与 float64 输入不同
+    assert packed(records[0].vector) == raw  # 但字节级完全往返
+    assert "vec_totext" not in calls(cursor, "select id")[0][0]
 
 
 def test_get_with_empty_ids_never_connects():

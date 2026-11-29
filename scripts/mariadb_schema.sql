@@ -2,8 +2,9 @@
 -- Default production schema for the MariaDB KVStore (F10) and MariaDB VectorStore (F11).
 -- Copy and adjust this file when database, table names, dimension, or metric differ.
 --
--- 部署前提：database 须已存在（Docker 部署由 MARIADB_DATABASE 预建），例如：
---   CREATE DATABASE IF NOT EXISTS agent_memory CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+-- 部署前提：脚本以**目标库为当前库**执行（docker-entrypoint-initdb.d 会选中
+-- MARIADB_DATABASE；手工执行请先 `USE <库名>;`）。因此 DDL 不写库名前缀——
+-- 写死库名会让 MARIADB_DB 覆盖失效，把表建到错误的库。
 --
 -- 列宽说明：utf8mb4 下 (5×scope 维 + id/key) 复合主键受 InnoDB 3072 字节索引上限
 -- 约束，scope 维 120 字符、id/key 165 字符（合计 3060 字节）；运行时写入超限
@@ -13,7 +14,7 @@
 -- 每张表附带 expires 索引提示：复合主键本身会出现在所有二级索引里，索引体积较大
 -- 属预期，勿用 3072 上限推算容量。
 
-CREATE TABLE IF NOT EXISTS agent_memory.agent_memory_kv (
+CREATE TABLE IF NOT EXISTS agent_memory_kv (
     `key` VARCHAR(165) NOT NULL,
     value MEDIUMBLOB NOT NULL,
     expires_at DOUBLE NULL,
@@ -26,10 +27,10 @@ CREATE TABLE IF NOT EXISTS agent_memory.agent_memory_kv (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE INDEX IF NOT EXISTS agent_memory_kv_expires_idx
-    ON agent_memory.agent_memory_kv (expires_at);
+    ON agent_memory_kv (expires_at);
 
 -- Optional maintenance statement; schedule externally if expired-row cleanup is desired.
--- DELETE FROM agent_memory.agent_memory_kv
+-- DELETE FROM agent_memory_kv
 -- WHERE expires_at IS NOT NULL
 --   AND expires_at <= UNIX_TIMESTAMP(NOW(6));
 -- ---- F11: MariaDB VectorStore（精确扫描；要求 MariaDB >= 11.7）----
@@ -37,7 +38,7 @@ CREATE INDEX IF NOT EXISTS agent_memory_kv_expires_idx
 -- 下推、无索引，代价 ∝ scope 行数）。仅精确扫描，不建 VECTOR INDEX——检索代价
 -- ∝ 单 scope 行数（包络与依据见 docs/features/storage/F11-mariadb-vector-backend.md）。
 
-CREATE TABLE IF NOT EXISTS agent_memory.agent_memory_vectors (
+CREATE TABLE IF NOT EXISTS agent_memory_vectors (
     id VARCHAR(165) NOT NULL,
     embedding VECTOR(1024) NOT NULL,
     metadata JSON NOT NULL,

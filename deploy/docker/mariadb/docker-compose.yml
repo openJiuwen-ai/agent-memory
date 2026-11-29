@@ -1,7 +1,7 @@
 # agent-memory backend stack using MariaDB (KV, F10) and remote model APIs.
 #
 # Use with:
-#   cp ../../docker/postgres/.env.example .env   # 变量名一致，可复用 postgres 栈的样例
+#   cp .env.example .env
 #   docker compose up -d --build
 name: agent-memory-mariadb
 

@@ -108,3 +108,34 @@ def bind_cursor(store, cursor) -> None:
         yield cursor
 
     store.transaction = transaction
+
+
+class RoutedCursor(RecordingCursor):
+    """按 SQL 关键字路由返回值的 cursor：拒绝按调用次序编排的脆弱队列。
+
+    ``routes`` 是「归一化 SQL 片段 → 单行 / 多行」映射；未匹配的查询返回 None / []。
+    形状校验、版本门禁这类多查询路径用它，测试只表达"这条查询返回什么"，
+    与实现里查询的先后顺序解耦。
+    """
+
+    def __init__(self, routes=None) -> None:
+        super().__init__()
+        self.routes: list[tuple[str, object]] = list((routes or {}).items())
+
+    def _match(self, normalized: str):
+        for fragment, payload in self.routes:
+            if fragment in normalized:
+                return payload
+        return None
+
+    def fetchone(self):
+        matched = self._match(" ".join(self.calls[-1][0].split()).lower())
+        if isinstance(matched, list):
+            return matched[0] if matched else None
+        return matched
+
+    def fetchall(self):
+        matched = self._match(" ".join(self.calls[-1][0].split()).lower())
+        if isinstance(matched, list):
+            return matched
+        return []

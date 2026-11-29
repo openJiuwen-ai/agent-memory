@@ -56,6 +56,9 @@ class MariaDBKVStore(MariaDBStoreBase, KVStore, ConditionalKV):
     """
 
     EXPECTED_SHAPE_COLUMNS = ("key", "value", "expires_at", *_SCOPE_COLUMNS)
+    EXPECTED_PRIMARY_KEY = (*_SCOPE_COLUMNS, "key")
+    #: value 列（MEDIUMBLOB）上限 16 MiB；超过时由驱动/服务端报错，不在本层静默截断。
+    MAX_VALUE_BYTES = 16 * 1024 * 1024
 
     def __init__(
         self,
@@ -102,11 +105,24 @@ class MariaDBKVStore(MariaDBStoreBase, KVStore, ConditionalKV):
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
         )
         # 摘要短索引名：表名上限 64 字符，拼接后缀会撞标识符上限（openGauss 同型）。
+        # 预建脚本可能已用别的名字建了同义索引——先探测，避免热写路径上双份索引。
+        if self._has_expires_index(cursor):
+            return
         digest = sha1(self._table.encode()).hexdigest()[:12]
         cursor.execute(
             f"CREATE INDEX IF NOT EXISTS {quote_identifier(f'am_{digest}_expires')} "
             f"ON {self._table_ref} (expires_at)"
         )
+
+    def _has_expires_index(self, cursor) -> bool:
+        """表上是否已存在以 ``expires_at`` 为唯一首列的索引（任一名字）。"""
+        cursor.execute(
+            "SELECT INDEX_NAME, COLUMN_NAME, SEQ_IN_INDEX FROM information_schema.STATISTICS "
+            "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND SEQ_IN_INDEX = 1 "
+            "ORDER BY INDEX_NAME",
+            (self._database, self._table),
+        )
+        return any(str(row[1]) == "expires_at" for row in cursor.fetchall())
 
     @staticmethod
     def _expiry_sql() -> str:

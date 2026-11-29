@@ -10,7 +10,8 @@
 
 方言要点：
 - 向量经 **float32 原始字节绑定**（little-endian packed，官方口径比
-  ``VEC_FromText`` 快约 5 倍）；读取用 ``VEC_ToText`` 反序列化；
+  ``VEC_FromText`` 快约 5 倍）；读取同样按原始字节解包（``VEC_ToText`` 的文本
+  格式化只有 ~6 位有效数字，会让向量与写入前不相等，破坏搬迁的幂等复制比较）；
 - 度量仅 COSINE / L2（MariaDB 无内积距离，IP 装配期拒绝）；分数映射
   ``1 - distance`` / ``1/(1 + distance)``，与 openGauss 后端同口径（高分更相关）；
 - 服务器门禁：``VERSION()`` 必须是 MariaDB 且 ≥ 11.7（MySQL 服务器的向量语法
@@ -26,6 +27,7 @@ import json
 import math
 import re
 import struct
+from typing import Any
 
 from jiuwen_memory.common.errors import ConflictError, NotFoundError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
@@ -113,7 +115,7 @@ class MariaDBVectorStore(MariaDBStoreBase, VectorStore):
         单次 ``SELECT VERSION()`` 同时完成「是否 MariaDB」与版本解析。
         """
         raw = self._raw_version(cursor)
-        if "mariadb" not in raw.lower():
+        if "mariadb" not in raw.lower():  # MySQL 版本串不含该字样
             raise ValidationError(
                 "MariaDB 向量后端要求 MariaDB 服务器（VECTOR 类型 11.7 GA）；"
                 f"检测到非 MariaDB 版本串 {raw!r}，MySQL 的向量语法与本后端不兼容"
@@ -142,6 +144,7 @@ class MariaDBVectorStore(MariaDBStoreBase, VectorStore):
         )
 
     EXPECTED_SHAPE_COLUMNS = ("id", "embedding", "metadata", *_SCOPE_COLUMNS)
+    EXPECTED_PRIMARY_KEY = (*_SCOPE_COLUMNS, "id")
 
     def _require_existing_table(self, cursor) -> None:
         # super() 内的形状校验（含本类覆写）已覆盖维度检查，这里不重复调用。
@@ -189,6 +192,15 @@ class MariaDBVectorStore(MariaDBStoreBase, VectorStore):
         if self._metric == "COSINE" and not any(values):
             raise ValidationError("cosine search cannot index or query a zero vector")
         return struct.pack(f"<{self._dim}f", *values)
+
+    def _unpack_vector(self, raw: Any) -> list[float]:
+        """``VECTOR`` 列原始字节 → float 列表（与 :meth:`_vector_bytes` 互逆）。"""
+        data = bytes(raw)
+        if len(data) != self._dim * 4:
+            raise ValidationError(
+                f"存储的向量字节长度异常：{len(data)} != dim({self._dim}) × 4"
+            )
+        return list(struct.unpack(f"<{self._dim}f", data))
 
     def insert(self, scope: Scope, records: list[VectorRecord]) -> None:
         self._write_vectors(scope, records, update=False)
@@ -271,8 +283,11 @@ class MariaDBVectorStore(MariaDBStoreBase, VectorStore):
             return []
         scope_sql, scope_params = scope_clause(scope, exact=True)
         placeholders = ", ".join("%s" for _ in ids)
+        # 读原始字节而非 VEC_ToText：文本格式化只有 ~6 位有效数字，会让
+        # VectorRecord 与写入前不相等（搬迁的幂等复制比较依赖精确往返），
+        # 且省掉每行一次 json.loads。
         statement = (
-            f"SELECT id, VEC_ToText(embedding), metadata FROM {self._table_ref} "
+            f"SELECT id, embedding, metadata FROM {self._table_ref} "
             f"WHERE {scope_sql} AND id IN ({placeholders})"
         )
 
@@ -283,7 +298,7 @@ class MariaDBVectorStore(MariaDBStoreBase, VectorStore):
             return [
                 VectorRecord(
                     id=str(row[0]),
-                    vector=json.loads(str(row[1])),
+                    vector=self._unpack_vector(row[1]),
                     metadata=json.loads(str(row[2])),
                 )
                 for row in rows

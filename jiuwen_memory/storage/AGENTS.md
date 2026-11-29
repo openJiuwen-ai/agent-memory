@@ -207,7 +207,7 @@
 - **能力声明**：`StoreCapability` 由 `BaseStore.capabilities()` 返回，装配期固定；缺失
   `CONDITIONAL_KV` 的归属存储、缺 `ATOMIC_UNLINK`（+ shared 的 `GROUPED_LINKS`）的实体内层
   均在启动期拒绝。
-- **归属存储只能是声明 `CONDITIONAL_KV` 的后端**：PG / Redis / 内存（含各自被
+- **归属存储只能是声明 `CONDITIONAL_KV` 的后端**：PG / Redis / MariaDB / 内存（含各自被
   `encrypted` 包装后的实例）。SQLite 等没有条件 KV 的后端只能用于单机测试，配成
   `placement_store` 时装配期直接拒绝并说明支持范围，不拖到运行期。
 - **连接预算**：每个物理 Store 各持一个池，分片数直接放大总连接数。`BaseStore`

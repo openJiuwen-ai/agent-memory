@@ -121,6 +121,23 @@ def test_dsn_parses_and_pins_defaults():
     assert kwargs["charset"] == "utf8mb4"
 
 
+def test_late_bound_dsn_database_change_is_rejected(monkeypatch):
+    """晚绑定 dsn 换库：语句目标 ``_table_ref`` 仍钉在构造期库名，会静默写错地方。
+    必须在换池时显式拒绝（要求重新装配），不得静默跨库。"""
+    store = make_store()
+
+    def rotated(namespace=None, field=None, fallback=None):
+        return "mariadb://user:secret@example.invalid:3306/other_db"
+
+    monkeypatch.setattr(
+        "jiuwen_memory.config.binding.resolve_connection_url",
+        lambda *args, **kwargs: rotated(),
+    )
+    with pytest.raises(ValidationError, match="database"):
+        store._acquire_lease()
+    assert store._lease is None
+
+
 # -- schema DDL ------------------------------------------------------------------- #
 
 
@@ -129,7 +146,7 @@ def test_index_name_fits_identifier_limit_for_long_tables():
     store = make_store(table="a" * 60)
     cursor = RecordingCursor()
     store._create_schema_objects(cursor)
-    index_sql = cursor.calls[1][0]
+    index_sql = calls(cursor, "create index")[0][0]
     backtick_name = index_sql.split("if not exists ", 1)[1].split(" on", 1)[0]
     assert len(backtick_name) - 2 <= 64
 
@@ -147,9 +164,11 @@ def test_schema_ddl_is_idempotent_and_bin_collated():
         "primary key (scope_org, scope_space, scope_user, scope_agent, scope_session, `key`)"
         in table_sql
     )
-    index_sql, _ = cursor.calls[1]
-    assert index_sql.startswith("create index if not exists")
+    index_sql = calls(cursor, "create index")[0][0]
+    assert "am_" in index_sql and "_expires" in index_sql
     assert "(expires_at)" in index_sql
+    # 建索引前先探测同义索引（预建脚本可能已建）。
+    assert calls(cursor, "select index_name")
 
 
 # -- CRUD 与 TTL 语义 --------------------------------------------------------------- #
@@ -539,9 +558,14 @@ def test_ensure_rejects_preexisting_table_with_wrong_shape():
 def test_ensure_accepts_preexisting_table_with_expected_shape():
     store = make_store()
     cursor = RecordingCursor(
-        one=[("agent_memory_kv",)],
-        batches=[[("key",), ("value",), ("expires_at",), ("scope_org",),
-                  ("scope_space",), ("scope_user",), ("scope_agent",), ("scope_session",)]],
+        # 取数序：TABLES(存在) → COLUMNS(fetchall) → STATISTICS(主键,fetchall) → TABLES(collation)
+        one=[("agent_memory_kv",), ("utf8mb4_bin",)],
+        batches=[
+            [("key",), ("value",), ("expires_at",), ("scope_org",),
+             ("scope_space",), ("scope_user",), ("scope_agent",), ("scope_session",)],
+            [(name,) for name in
+             ("scope_org", "scope_space", "scope_user", "scope_agent", "scope_session", "key")],
+        ],
     )
     store._create_schema_idempotent(cursor)  # 形状一致：建索引收尾，不抛
     assert calls(cursor, "create index")
@@ -608,6 +632,38 @@ def test_new_pool_closes_pool_on_keyboard_interrupt(monkeypatch):
     assert closed == [1]
 
 
+def test_connect_kwargs_pin_utc_timezone_and_found_rows():
+    """连接级两个承重设置：UTC 时区（TTL 语义不随部署漂移）与 FOUND_ROWS
+    （rowcount=匹配行数，ConditionalKV 三个条件写的正确性依赖它）。"""
+    store = make_store()
+    kwargs = store._connect_kwargs(DSN)
+    assert kwargs["init_command"] == "SET time_zone = '+00:00'"
+    assert kwargs["autocommit"] is False
+    assert kwargs["charset"] == "utf8mb4"
+
+    captured: dict[str, object] = {}
+
+    class FakePymysql:
+        @staticmethod
+        def connect(**kw):
+            captured.update(kw)
+            return RecordingConnection()
+
+    from pymysql.constants import CLIENT
+
+    store._connect(FakePymysql, CLIENT, {**kwargs, "client_flag": CLIENT.FOUND_ROWS})
+    assert captured["client_flag"] & CLIENT.FOUND_ROWS
+
+
+def test_tls_kwargs_reach_the_driver():
+    """ssl_verify 必须真的把 CA 与双校验开关交给驱动（正向路径，不只测拒绝）。"""
+    store = make_store(ssl_verify=True, ssl_ca_cert="/tmp/ca.pem")
+    kwargs = store._connect_kwargs(DSN)
+    assert kwargs["ssl_ca"] == "/tmp/ca.pem"
+    assert kwargs["ssl_verify_cert"] is True
+    assert kwargs["ssl_verify_identity"] is True
+
+
 def test_pool_putconn_rejects_foreign_connection():
     pool = _ConnectionPool(1, 1, connect=RecordingConnection, timeout=1)
     with pytest.raises(BackendError, match="borrowed"):
@@ -621,6 +677,41 @@ def test_filter_keys_with_quotes_are_parameterized_not_inlined():
     assert "'$." not in sql
     assert "JSON_EXTRACT(metadata, %s)" in sql
     assert params[0] == '$."user_metadata.o\'brien"'  # normalize 命名空间后仍走绑定参数
+
+
+def test_ensure_rejects_table_without_matching_primary_key():
+    """预存表列齐但无主键：唯一性静默失效（同 key 可插两行、create_if_absent 假成功）。
+    S06 铁律 2 要求 (scope, id) 唯一由后端强制，故必须拒绝。"""
+    store = make_store()
+    cursor = RecordingCursor(
+        one=[("agent_memory_kv",)],
+        batches=[
+            [(name,) for name in
+             ("key", "value", "expires_at", "scope_org", "scope_space",
+              "scope_user", "scope_agent", "scope_session")],
+            [],  # information_schema.STATISTICS：无 PRIMARY
+        ],
+    )
+    with pytest.raises(ValidationError, match="主键"):
+        store._create_schema_idempotent(cursor)
+
+
+def test_ensure_accepts_matching_primary_key():
+    store = make_store()
+    pkey = [(name, idx) for idx, name in enumerate(
+        ("scope_org", "scope_space", "scope_user", "scope_agent", "scope_session", "key"), 1
+    )]
+    cursor = RecordingCursor(
+        one=[("agent_memory_kv",)],
+        batches=[
+            [(name,) for name in
+             ("key", "value", "expires_at", "scope_org", "scope_space",
+              "scope_user", "scope_agent", "scope_session")],
+            pkey,
+        ],
+    )
+    store._create_schema_idempotent(cursor)  # 主键一致：建索引收尾，不抛
+    assert calls(cursor, "create index")
 
 
 # -- metadata 过滤编译（共享编译器，向量检索同源） ------------------------------------- #

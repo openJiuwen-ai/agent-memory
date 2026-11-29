@@ -156,9 +156,13 @@ def parse_mariadb_dsn(dsn: str) -> dict[str, Any]:
     database = parts.path.lstrip("/")
     if not database:
         raise ValidationError("MariaDB dsn requires a database name in the path")
+    try:
+        port = parts.port
+    except ValueError as exc:  # 非法端口（如 :notaport）由 urlsplit 抛 ValueError
+        raise ValidationError(f"MariaDB dsn has an invalid port: {exc}") from exc
     kwargs: dict[str, Any] = {
         "host": parts.hostname,
-        "port": parts.port or 3306,
+        "port": port or 3306,
         "user": unquote(parts.username) if parts.username else "root",
         "password": unquote(parts.password) if parts.password else "",
         "database": unquote(database),
@@ -486,6 +490,8 @@ class MariaDBStoreBase:
 
     #: 预存表形状校验的预期列名（information_schema 口径，无反引号）；空 = 不校验。
     EXPECTED_SHAPE_COLUMNS: tuple[str, ...] = ()
+    #: 预存表主键的预期列序（有序）；空 = 不校验。唯一性由该主键强制（S06 铁律 2）。
+    EXPECTED_PRIMARY_KEY: tuple[str, ...] = ()
 
     def __init__(
         self,
@@ -553,17 +559,30 @@ class MariaDBStoreBase:
         return math.ceil(seconds)
 
     def _resolved_dsn(self) -> str:
+        """解析当前生效 dsn；database 必须与构造期一致。
+
+        ``_table_ref`` 在构造期由 fallback dsn 的 library 拼定，语句一律限定
+        ``<database>.<table>``；若晚绑定把 dsn 换到**另一个库**，新池连库 B 而
+        语句仍指向库 A，写入会静默落到与 ``resource_descriptor`` 描述不符的位置，
+        且形状校验核对的是旧库。库名变化属于「改变物理位置」，须重新装配
+        （S08：受保护位置变更需重新校验与重装配），故此处显式拒绝。
+        """
         from jiuwen_memory.config.binding import resolve_connection_url
 
-        return (
-            resolve_connection_url(
-                self._config_source,
-                namespace=self._config_namespace,
-                field="dsn",
-                fallback=self._dsn,
+        live = resolve_connection_url(
+            self._config_source,
+            namespace=self._config_namespace,
+            field="dsn",
+            fallback=self._dsn,
+        ) or self._dsn
+        live_database = parse_mariadb_dsn(live)["database"]
+        if live_database != self._database:
+            raise ValidationError(
+                f"MariaDB dsn 的 database 在运行期发生变化（{self._database!r} → "
+                f"{live_database!r}）：语句目标与去重身份已绑定构造期库名，换库必须"
+                "重新装配实例（不支持靠 dsn 晚绑定跨库迁移）"
             )
-            or self._dsn
-        )
+        return live
 
     def _connect_kwargs(self, dsn: str, *, with_database: bool = True) -> dict[str, Any]:
         kwargs = parse_mariadb_dsn(dsn)
@@ -729,6 +748,53 @@ class MariaDBStoreBase:
                 f"MariaDB 表 {self._database}.{self._table} 已存在但缺少预期列 {missing}；"
                 "拒绝写入以防数据损坏——请更换 table 名或人工处理该表"
             )
+        self._validate_primary_key(cursor)
+        self._validate_collation(cursor)
+
+    def _validate_primary_key(self, cursor) -> None:
+        """预存表主键必须与预期完全一致。
+
+        仅查列名不够：一张「列齐但无主键」的表会让 (scope, id) 唯一性静默失效——
+        同一 key 可插多行、``create_if_absent`` 假成功，直接违反 S06 铁律 2；
+        含自增代理主键的运维建表是常见错误形态。因此按 ``STATISTICS`` 的
+        ``SEQ_IN_INDEX`` 取主键列序逐位比对，缺主键或列序不符一律拒绝。
+        """
+        if not self.EXPECTED_PRIMARY_KEY:
+            return
+        cursor.execute(
+            "SELECT COLUMN_NAME FROM information_schema.STATISTICS "
+            "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND INDEX_NAME = 'PRIMARY' "
+            "ORDER BY SEQ_IN_INDEX",
+            (self._database, self._table),
+        )
+        actual = tuple(str(row[0]) for row in cursor.fetchall())
+        if actual != self.EXPECTED_PRIMARY_KEY:
+            raise ValidationError(
+                f"MariaDB 表 {self._database}.{self._table} 的主键 {list(actual)} "
+                f"与预期 {list(self.EXPECTED_PRIMARY_KEY)} 不一致；"
+                "无主键或代理主键会让 (scope, id) 唯一性静默失效，拒绝写入——"
+                "请更换 table 名或人工修正该表"
+            )
+
+    def _validate_collation(self, cursor) -> None:
+        """表 collation 必须大小写敏感（utf8mb4_bin）。
+
+        默认 ``utf8mb4_general_ci`` 大小写不敏感，会让 ``key``/scope 等值在同表内
+        把 ``K`` 与 ``k`` 视作同一个键，破坏跨后端一致的键语义。
+        """
+        cursor.execute(
+            "SELECT TABLE_COLLATION FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s",
+            (self._database, self._table),
+        )
+        row = cursor.fetchone()
+        collation = str(row[0]) if row and row[0] is not None else ""
+        if collation and not collation.lower().endswith("_bin"):
+            raise ValidationError(
+                f"MariaDB 表 {self._database}.{self._table} 的 collation {collation!r} "
+                "不是大小写敏感（_bin）；会让键等值把大小写视为相同，拒绝写入——"
+                "请改用 utf8mb4_bin 重建该表或更换 table 名"
+            )
 
     def _acquire_lease(self) -> _PoolLease:
         with self._pool_lock:
@@ -833,9 +899,5 @@ class MariaDBStoreBase:
 
     @classmethod
     def server_version(cls, cursor) -> tuple[int, int, int]:
+        """``VERSION()`` 的数值三元组（非 MariaDB 服务器同样可解析）。"""
         return cls.parse_version(cls._raw_version(cursor))
-
-    @classmethod
-    def is_mariadb_server(cls, cursor) -> bool:
-        """MySQL 服务器 ``VERSION()`` 不含 ``MariaDB`` 字样，据此区分两家。"""
-        return "mariadb" in cls._raw_version(cursor).lower()

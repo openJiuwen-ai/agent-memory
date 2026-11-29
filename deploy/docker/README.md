@@ -2,13 +2,14 @@
 
 使用 docker compose 将 agent-memory 接入真实后端，作为常驻 HTTP 服务运行。
 
-本目录维护三套相互独立的部署文件：
+本目录维护四套相互独立的部署文件：
 
 | 模式 | Compose | 镜像 | 配置 | 环境变量示例 |
 |---|---|---|---|---|
 | 在线模型 | `online/docker-compose.yml` | `online/Dockerfile` | `online/config.yml` | `online/.env.example` |
 | 本地模型 | `local/docker-compose.yml` | `local/Dockerfile` | `local/config.yml` | `local/.env.example` |
 | PostgreSQL | `postgres/docker-compose.yml` | `postgres/Dockerfile` | `postgres/config.yml` | `postgres/.env.example` |
+| MariaDB | `mariadb/docker-compose.yml` | `mariadb/Dockerfile` | `mariadb/config.yml` | `mariadb/.env.example` |
 
 ## 选型
 

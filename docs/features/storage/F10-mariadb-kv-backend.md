@@ -77,7 +77,7 @@ Milvus / Elasticsearch 的场景。本特性让 KV 主存储可落 MariaDB，接
 | 1062 事务内行为 | 语句级回滚、事务继续可用——单事务复活的地基成立 |
 | TTL | 到期后 get/scan/remaining_ttl 全部按缺失处理 |
 | 并发 | 8 线程抢 2 键 `create_if_absent`：恰好 2 胜 6 冲突，无异常泄漏 |
-| 测试 | 单测 44+35 全绿；全量 `pytest -m unit` 8592 passed / 0 failed；集成 20/20 |
+| 测试 | 单测 56(KV)+37(向量) 全绿；全量 `pytest -m unit` 8605 passed / 0 failed；真库集成 22/22 |
 
 ## 已知限制与遗留
 
@@ -85,6 +85,14 @@ Milvus / Elasticsearch 的场景。本特性让 KV 主存储可落 MariaDB，接
   调宽需在 3072 字节预算内重分配。
 - **expires 索引为普通索引**（MariaDB 无部分索引），且二级索引内嵌完整复合主键，
   索引体积较大属预期。
+- **重试语义的已知分歧**：陈旧连接（2006/2013/4031）后重试一次；若失败发生在
+  commit 已成功但响应丢失的窗口，重放会看到行已存在并报 `ConflictError`——即
+  「写入其实成功，调用方看到冲突」。方向安全（绝不重复写），但把 `ConflictError`
+  解读为「他人先写」的调用方需要知道这一可能。
+- **value 列上限 16 MiB**（`MEDIUMBLOB`），且服务端 `max_allowed_packet` 默认
+  16 MiB 时有效上限更低（实测 7 MiB 通过、8 MiB 报 1153）。S08 中
+  `privacy_store.max_state_bytes` 默认 64 MiB，若用 MariaDB 作 `raw_privacy_store`
+  必须同时抬高 `max_allowed_packet` 并确认单个 Scope 状态不超 16 MiB。
 - **过期行物理清理**与 PG 后端一致：`scripts/mariadb_schema.sql` 提供运维 SQL 注释，
   由外部调度执行。
 - **MySQL 8.x 未验证**；向量能力要求 MariaDB ≥ 11.7（见 F11）。
