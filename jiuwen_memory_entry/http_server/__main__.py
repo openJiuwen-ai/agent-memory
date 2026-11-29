@@ -47,6 +47,7 @@ from jiuwen_memory_entry.core.api_contract import (
 from jiuwen_memory_entry.core.dev_security import with_local_dev_security
 from jiuwen_memory_entry.core.error_response import error_response
 from jiuwen_memory_entry.core.import_support import import_required, import_required_attr
+from jiuwen_memory_entry.core.openapi_contract import build_document
 from jiuwen_memory_entry.http_server.human_view import handle_human_request
 from jiuwen_memory_entry.portal.requests import BROWSER_VERBS, invoke_browser_api
 from jiuwen_memory_entry.portal.sessions import (
@@ -270,6 +271,7 @@ class HttpServer(Server):
         self.portal_sessions = BrowserSessions()
         # 晚绑定 provider：宿主/测试可在探针首跑前替换 _readyz_checks。
         self._readiness_probe = _ReadinessProbe(lambda: self._readyz_checks())
+        self._openapi_doc: dict[str, Any] | None = None
 
     def _readyz_checks(self) -> list[tuple[str, Callable[[], None]]]:
         """聚合就绪检查项：认证器与存储端口各自已有的 ``health()``（F11）。
@@ -287,6 +289,12 @@ class HttpServer(Server):
         if storage is not None and callable(getattr(storage, "health", None)):
             checks.append(("storage", storage.health))
         return checks
+
+    def openapi_document(self) -> dict[str, Any]:
+        """OpenAPI 3.1 契约文档；进程内构建一次后缓存（F12）。"""
+        if self._openapi_doc is None:
+            self._openapi_doc = build_document()
+        return self._openapi_doc
 
     def _drain_after_accept_stop(
         self, httpd, *, join_deadline: float = _DRAIN_JOIN_SECONDS
@@ -658,6 +666,9 @@ class HttpServer(Server):
                         request_id=request_id,
                         content_length=0,
                     )
+                elif self.path.rstrip("/") == "/openapi.json":
+                    # 机器可读契约（F12）：无认证只读，由签名机械派生，进程内缓存。
+                    self.send(200, srv.openapi_document(), request_id=request_id)
                 else:
                     self._send_error("NotFound", self.path, request_id=request_id)
 
