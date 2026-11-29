@@ -627,6 +627,9 @@ def test_new_pool_closes_pool_on_keyboard_interrupt(monkeypatch):
         "_create_schema_idempotent",
         lambda cursor: (_ for _ in ()).throw(KeyboardInterrupt()),
     )
+    # CI 只装 [dev] extra（不含 PyMySQL）：缺失时 _new_pool 先把 ImportError 归一为
+    # BackendError，测不到中断路径——此时跳过；装了驱动才验证。
+    pytest.importorskip("pymysql", reason="PyMySQL 未安装，跳过建池中断回收路径")
     with pytest.raises(KeyboardInterrupt):
         store._new_pool(DSN)
     assert closed == [1]
@@ -649,10 +652,10 @@ def test_connect_kwargs_pin_utc_timezone_and_found_rows():
             captured.update(kw)
             return RecordingConnection()
 
-    from pymysql.constants import CLIENT
-
-    store._connect(FakePymysql, CLIENT, {**kwargs, "client_flag": CLIENT.FOUND_ROWS})
-    assert captured["client_flag"] & CLIENT.FOUND_ROWS
+    # 不依赖驱动已安装：FOUND_ROWS 位常量由本测试固定（driver 侧只是 bit 1<<1）。
+    found_rows_flag = 1 << 1
+    store._connect(FakePymysql, None, {**kwargs, "client_flag": found_rows_flag})
+    assert captured["client_flag"] & found_rows_flag
 
 
 def test_tls_kwargs_reach_the_driver():
