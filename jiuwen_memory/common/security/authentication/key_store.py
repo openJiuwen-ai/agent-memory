@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 from abc import ABC, abstractmethod
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
@@ -139,6 +139,19 @@ class PrincipalRegistrationCapability(Protocol):
 
     def register_principal(self, actor: Scope, role: Role) -> None:
         """在受信初始化阶段登记主体；失败不留下新的有效角色。"""
+        ...
+
+
+@runtime_checkable
+class PrincipalKeyListing(Protocol):
+    """管理面枚举能力（C4a）：列出登记的凭据，不回明文与哈希。
+
+    只回指纹、主体、角色与撤销状态；明文仅在 issue 时返回一次，哈希永不离开
+    存储。管理端点据此探测能力——未实现本协议的认证器（如 dev）不提供 key 管理。
+    """
+
+    def list_credentials(self) -> list[dict[str, Any]]:
+        """返回 ``{key_fp, actor, role, revoked, created_at}`` 条目列表。"""
         ...
 
 

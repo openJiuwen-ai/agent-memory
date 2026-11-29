@@ -1,6 +1,6 @@
 # Security 安全功能使用指南
 
-最近一次修订日期：2026-11-12
+最近一次修订日期：2026-11-29
 
 适用版本：面向 0.2.2 的安全能力，当前以包含 PR #406 的 `mem2.0` 代码为准。
 
@@ -259,8 +259,11 @@ python -m jiuwen_memory_entry.http_server examples/security/api-key.yml --host 1
 同一 KeyStore** 中调用 `issue(Scope(...), Role.USER)`，将一次返回的明文 Key
 通过受保护渠道交给用户。Key 是随机生成的，不由 Root Key 计算得到。
 
-目前没有 `/v1/issue_key`、CLI `issue_key` 或 MCP 签发工具；`issue` 本身也不检查
-管理员身份，Root 检查必须由管理集成执行。普通用户不需要执行签发代码。
+HTTP 提供内置管理端点（C4a）：`POST /v1/admin/keys`（签发，明文一次性返回）、
+`GET /v1/admin/keys`（枚举，只回指纹/主体/角色/撤销状态）、`POST /v1/admin/keys/revoke`
+（按指纹吊销，幂等）。三者仅 ROOT 可达，动作入审计；KeyStore 用 `sqlite` target 时
+凭据重启后仍有效（`memory` target 重启失效）。CLI 与 MCP 仍无签发入口；进程内
+`issue` 不检查管理员身份，Root 检查由调用方负责——管理集成直接用 HTTP 端点即可。
 
 直接运行随附完整示例，不需要在两个终端之间复制随机密钥：
 
@@ -595,7 +598,7 @@ python examples/security/grant_sdk.py
 
 | 存储对象 | 保存内容 | 当前默认与生命周期 |
 |---|---|---|
-| KeyStore | 主体身份、角色、Key 的验证材料与撤销状态 | 内置仅 `memory`；各进程独立，重启后原主体 Key 失效 |
+| KeyStore | 主体身份、角色、Key 的验证材料与撤销状态 | 内置 `memory`（重启失效）与 `sqlite`（落盘 0600，重启有效；单写方）；C4a 提供 HTTP 管理端点 |
 | GrantStore | 授权 ID、资源范围、获权主体、动作、有效期与撤销状态 | 默认 `memory`；退出后记录丢失，可选择文件型 SQLite |
 | DelegationStore | 委托、动作、期限、凭据/session 绑定与撤销状态 | 默认 `memory`；退出后记录丢失，可选择文件型 SQLite |
 

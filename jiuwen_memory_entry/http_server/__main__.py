@@ -35,6 +35,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from openai import RateLimitError
 
+from jiuwen_memory.common.security.authentication.key_store import fingerprint
+from jiuwen_memory.common.security.types import Role
 from jiuwen_memory_entry.core.api_contract import (
     CONFIG_VERBS,
     error_trace,
@@ -76,8 +78,11 @@ _api_module = import_required("jiuwen_memory.api")
 Surface = _api_module.Surface
 AgentMemoryError = _api_module.AgentMemoryError
 AuthenticationError = _api_module.AuthenticationError
+PermissionDeniedError = _api_module.PermissionDeniedError
 RateLimitedError = _api_module.RateLimitedError
 ValidationError = _api_module.ValidationError
+AuditEvent = _api_module.AuditEvent
+Scope = _api_module.Scope
 
 _StdThreadingHTTPServer = ThreadingHTTPServer
 
@@ -314,6 +319,158 @@ class HttpServer(Server):
         except Exception:
             logger.exception("kernel close during drain failed")
 
+    def _handle_admin_keys(
+        self, handler, runtime, credentials, request_id, *, content_length: int
+    ) -> None:
+        """C4a：/v1/admin/keys 管理面（POST 签发/吊销，GET 枚举）。**仅 ROOT**。
+
+        不属于 MemoryAPI 方法集（公开 API 面不变，S02 不动）。凭据签发是部署级
+        系统根资源操作：走认证边界 + ROOT 角色门槛（F04「系统根资源…要求 ROOT」），
+        签发/吊销/枚举全量入审计；ADMIN 分权待 MANAGE_PRINCIPAL 网络入口专项评审，
+        本期不开放。ROOT 角色自带 api_key 认证器的根 key；trusted 模式下注册为
+        ROOT 的主体同样可达（角色来自服务端注册表，不从 header 读）。
+        """
+        key_store = getattr(runtime.authenticator, "key_store", None)
+        try:
+            auth_started = time.perf_counter()
+            with authenticated(
+                runtime.authenticator,
+                credentials,
+                audit=getattr(runtime, "audit", None) or self.audit,
+                limiter=getattr(runtime, "rate_limiter", None),
+                workload_guard=getattr(runtime, "workload_guard", None),
+                surface=Surface.HTTP,
+                request_id=request_id,
+            ) as security:
+                handler._auth_ms = int((time.perf_counter() - auth_started) * 1000)
+                actor = security.auth.actor
+                handler._access_actor = "{}/{}".format(
+                    actor.org, actor.user or actor.agent or "-",
+                )
+                if security.auth.role is not Role.ROOT:
+                    raise PermissionDeniedError("key management requires ROOT")
+                if key_store is None or not callable(getattr(key_store, "issue", None)):
+                    raise ValidationError(
+                        "key management is not configured for this authenticator"
+                    )
+                if handler.command == "GET":
+                    listing = [
+                        {
+                            "key_fp": entry["key_fp"],
+                            "actor": entry["actor"],
+                            "role": entry["role"].value,
+                            "revoked": entry["revoked"],
+                            "created_at": entry.get("created_at"),
+                        }
+                        for entry in key_store.list_credentials()
+                    ]
+                    self._audit_key_op(runtime, security, "list_keys", {})
+                    handler.send(200, {"keys": listing}, request_id=security.request_id)
+                    return
+                # POST：认证通过后才读体（与业务路径同一纪律）。
+                raw = _read_body(handler.rfile, content_length)
+                try:
+                    payload = json.loads(raw) if raw else {}
+                except (TypeError, ValueError) as json_error:
+                    handler._send_error(
+                        "BadRequest",
+                        f"invalid JSON: {json_error}",
+                        request_id=security.request_id,
+                    )
+                    return
+                if not isinstance(payload, dict):
+                    raise ValidationError("request body must be a JSON object")
+                if handler.path.rstrip("/") == "/v1/admin/keys/revoke":
+                    key_fp = payload.get("key_fp")
+                    if not isinstance(key_fp, str) or not key_fp:
+                        raise ValidationError("key_fp is required")
+                    key_store.revoke(key_fp)
+                    self._audit_key_op(runtime, security, "revoke_key", {"target_fp": key_fp})
+                    handler.send(
+                        200,
+                        {"key_fp": key_fp, "revoked": True},
+                        request_id=security.request_id,
+                    )
+                    return
+                actor_payload = payload.get("actor")
+                role_value = payload.get("role")
+                if not isinstance(actor_payload, dict) or not isinstance(role_value, str):
+                    raise ValidationError("actor object and role string are required")
+                try:
+                    role = Role(role_value)
+                except ValueError:
+                    allowed = ", ".join(item.value for item in Role if item is not Role.ROOT)
+                    raise ValidationError(f"role must be one of: {allowed}") from None
+                target = Scope(
+                    org=str(actor_payload.get("org", "")),
+                    user=str(actor_payload.get("user", "")),
+                    agent=str(actor_payload.get("agent", "")),
+                )
+                key = key_store.issue(target, role)
+                key_fp = fingerprint(key)
+                self._audit_key_op(
+                    runtime,
+                    security,
+                    "issue_key",
+                    {
+                        "target_fp": key_fp,
+                        "target_actor": {
+                            "org": target.org, "user": target.user, "agent": target.agent,
+                        },
+                        "role": role.value,
+                    },
+                )
+                handler.send(
+                    200,
+                    {
+                        "key": key,
+                        "key_fp": key_fp,
+                        "actor": {
+                            "org": target.org, "user": target.user, "agent": target.agent,
+                        },
+                        "role": role.value,
+                    },
+                    request_id=security.request_id,
+                )
+        except AuthenticationError:
+            handler._send_error("AuthenticationError", request_id=request_id)
+        except RateLimitedError:
+            handler._send_error("RateLimitedError", request_id=request_id)
+        except (AgentMemoryError, RateLimitError) as api_error:
+            handler._send_error(
+                type(api_error),
+                api_error,
+                request_id=request_id,
+                trace=error_trace(api_error),
+            )
+        except Exception as request_error:
+            logger.error(
+                "admin key request failed request_id=%s error_type=%s",
+                request_id,
+                type(request_error).__name__,
+            )
+            handler._send_error("InternalError", request_id=request_id)
+
+    def _audit_key_op(self, runtime, security, action: str, detail: dict[str, Any]) -> None:
+        """管理动作入审计；受保护审计 fail-closed，普通审计尽力而为（同认证事件契约）。"""
+        audit = getattr(runtime, "audit", None) or self.audit
+        if audit is None:
+            return
+        protected = getattr(audit, "integrity_protected", False)
+        try:
+            audit.record(
+                AuditEvent(
+                    actor=security.auth.actor,
+                    action=action,
+                    decision="allow",
+                    layer="security",
+                    detail={"request_id": security.request_id, **detail},
+                )
+            )
+        except Exception:
+            if protected:
+                raise
+
     @property
     def configuration(self):
         return getattr(self._runtime, "configuration", None)
@@ -486,6 +643,21 @@ class HttpServer(Server):
                         self.send(200, {"status": "ready"}, request_id=request_id)
                     else:
                         self.send(503, {"status": "unavailable"}, request_id=request_id)
+                elif self.path.rstrip("/") == "/v1/admin/keys":
+                    # C4a key 管理面（GET 枚举）：不在 MemoryAPI 方法集，认证边界 + ROOT。
+                    runtime = srv.security_runtime
+                    if runtime is None:
+                        self._send_error("SecurityUnavailable", request_id=request_id)
+                        return
+                    peer = self.client_address[0] if self.client_address else ""
+                    credentials = credentials_from_headers(self.headers, peer_address=peer)
+                    srv._handle_admin_keys(
+                        handler=self,
+                        runtime=runtime,
+                        credentials=credentials,
+                        request_id=request_id,
+                        content_length=0,
+                    )
                 else:
                     self._send_error("NotFound", self.path, request_id=request_id)
 
@@ -497,11 +669,14 @@ class HttpServer(Server):
                 request_id = uuid.uuid4().hex
                 is_portal = self.path.startswith("/portal/api/")
                 browser_request = self._uses_portal_session()
+                admin_request = self.path.startswith("/v1/admin/keys")
                 if is_portal:
                     verb = self.path.removeprefix("/portal/api/").strip("/")
                     if verb != "bootstrap" and (verb != "launch" or browser_request):
                         self._send_error("NotFound", request_id=request_id)
                         return
+                elif admin_request:
+                    verb = None  # 路由细分（issue/revoke/list）在认证之后进行（C4a）
                 elif self.path.startswith("/v1/"):
                     verb = self.path.removeprefix("/v1/").strip("/")
                     if browser_request and verb not in BROWSER_VERBS:
@@ -519,7 +694,11 @@ class HttpServer(Server):
                 ):
                     self._send_error("NotFound", request_id=request_id)
                     return
-                if portal_request or verb in CONFIG_VERBS:
+                if admin_request and browser_request:
+                    # 管理面不接受浏览器会话——凭据只能来自认证头（C4a）。
+                    self._send_error("NotFound", request_id=request_id)
+                    return
+                if portal_request or admin_request or verb in CONFIG_VERBS:
                     if self.headers.get_content_type() != "application/json":
                         self._send_error("BadRequest", "JSON required", request_id=request_id)
                         return
@@ -554,6 +733,15 @@ class HttpServer(Server):
                         self.send(200, body, request_id=request_id, cookie=cookie)
                     return
                 credentials = credentials_from_headers(self.headers, peer_address=peer)
+                if admin_request:
+                    srv._handle_admin_keys(
+                        handler=self,
+                        runtime=runtime,
+                        credentials=credentials,
+                        request_id=request_id,
+                        content_length=length,
+                    )
+                    return
                 write_scope = None
                 if browser_request:
                     valid, access = srv.portal_sessions.lookup(
