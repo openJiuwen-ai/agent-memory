@@ -53,7 +53,7 @@ def test_postgres_profile_compose_starts_required_backends() -> None:
     compose = yaml.safe_load((_PROFILE / "docker-compose.yml").read_text(encoding="utf-8"))
 
     assert set(compose["services"]) == {"agent-memory", "elasticsearch", "postgres"}
-    assert set(compose["volumes"]) == {"es-data", "postgres-data"}
+    assert set(compose["volumes"]) == {"es-data", "postgres-data", "governance-data"}
 
     postgres = compose["services"]["postgres"]
     assert postgres["image"] == "pgvector/pgvector:0.8.3-pg16"

@@ -145,6 +145,10 @@ def build_plan(
             if len(parts) < 2:
                 raise ValueError("anonymous volumes are not permitted in encrypted profiles")
             source, target = parts[:2]
+            if service == "agent-memory" and target == _DATA_TARGET:
+                # 普通部署把治理数据卷挂在数据根目标上（F14）：加密模式由下方
+                # application bind 统一持久化同一目标，跳过转换以免同目标双 bind。
+                continue
             if source in declared_volumes:
                 path = root / source
                 directories[path] = (

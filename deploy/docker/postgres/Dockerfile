@@ -15,9 +15,10 @@ COPY pyproject.toml ./
 COPY jiuwen_memory ./jiuwen_memory
 COPY jiuwen_memory_entry ./jiuwen_memory_entry
 
+# [security] provides argon2-cffi for the api_key authenticator (C4a/C1a).
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --upgrade pip \
-    && pip install -e ".[deploy]"
+    && pip install -e ".[deploy,security]"
 
 COPY scripts ./scripts
 

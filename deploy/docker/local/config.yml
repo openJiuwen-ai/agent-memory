@@ -15,6 +15,66 @@
 profile: docker
 
 memory_api:
+  # ---- 安全装配（C1a/F14）：api_key 认证 + sqlite 主体 key 库（重启后凭据有效）。
+  # AGENT_MEMORY_ROOT_API_KEY 由 .env 提供——必填无默认值，缺失或为空时装配
+  # fail-closed 拒绝启动（S10）。签发/吊销/枚举走 HTTP /v1/admin/keys（仅 ROOT）。
+  security:
+    default:
+      target: standard
+      params:
+        authenticator: issuer
+        authorizer: default
+        rate_limiter: ingress
+        workload_guard: auth_budget
+        binding_policy: default
+  authenticator:
+    issuer:
+      target: api_key
+      params:
+        key_store: principals
+        root_api_key: "${AGENT_MEMORY_ROOT_API_KEY}"
+  key_store:
+    principals:
+      target: sqlite
+      params:
+        path: /var/lib/agent-memory/key_store/principals.db
+  authorizer:
+    default:
+      target: standard
+      params: { grant_store: default, delegation_store: default }
+  # 治理 SQLite 全部落启动器数据根 /var/lib/agent-memory（F14）：加密启动器
+  # deploy/encryption/compose.py 只接受该根下的路径（否则要求显式离线迁移），
+  # 非加密部署经 at_rest 卷声明承接 F04 落盘纪律。
+  grant_store:
+    default:
+      target: sqlite
+      params:
+        db_path: /var/lib/agent-memory/grant_store-default.db
+        at_rest:
+          method: volume
+          reference: compose-named-volume governance-data（部署方核查卷挂载后填写）
+          bindings:
+            db_path: /var/lib/agent-memory/grant_store-default.db
+  delegation_store:
+    default:
+      target: sqlite
+      params:
+        db_path: /var/lib/agent-memory/delegation_store-default.db
+        at_rest:
+          method: volume
+          reference: compose-named-volume governance-data（部署方核查卷挂载后填写）
+          bindings:
+            db_path: /var/lib/agent-memory/delegation_store-default.db
+  # 反代后所有调用方共享同一 peer IP：容量按聚合流量配置（F04 §限流），勿按单用户调优。
+  rate_limiter:
+    ingress:
+      target: token_bucket
+      params: { capacity: 300, refill_per_sec: 50, max_tracked: 10000 }
+  workload_guard:
+    auth_budget: { target: semaphore, params: { max_concurrent: 4 } }
+  binding_policy:
+    default: { target: loopback }
+
   # ---- 跨切面参数（写一处，各组件经 globals 读到；具名实例 params 可覆盖）----
   globals:
     # PR1-1: start via deploy/encryption/compose.py when enabling encryption.

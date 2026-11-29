@@ -70,7 +70,8 @@ def test_all_persistent_base_volumes_are_replaced_with_encrypted_binds(profile, 
 
 def test_milvus_dependencies_and_entity_index_share_protected_storage(tmp_path):
     _, _, (overlay, config, _) = _plan("online", tmp_path)
-    assert {"milvus", "etcd", "minio", "elasticsearch", "redis"} <= set(overlay["services"])
+    # F14：online profile 以 Milvus 本地存储替代 MinIO，服务集合不再含 minio。
+    assert {"milvus", "etcd", "elasticsearch", "redis"} <= set(overlay["services"])
     declaration = config["memory_api"]["entity_store"]["default"]["params"]["at_rest"]
     assert declaration["method"] == "volume"
     assert declaration["bindings"]["hosts"] == "http://elasticsearch:9200"

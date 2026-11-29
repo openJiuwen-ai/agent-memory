@@ -35,8 +35,6 @@ from urllib.parse import urlsplit, urlunsplit
 
 from openai import RateLimitError
 
-from jiuwen_memory.common.security.authentication.key_store import fingerprint
-from jiuwen_memory.common.security.types import Role
 from jiuwen_memory_entry.core.api_contract import (
     CONFIG_VERBS,
     error_trace,
@@ -84,6 +82,8 @@ RateLimitedError = _api_module.RateLimitedError
 ValidationError = _api_module.ValidationError
 AuditEvent = _api_module.AuditEvent
 Scope = _api_module.Scope
+Role = _api_module.Role
+fingerprint = _api_module.fingerprint
 
 _StdThreadingHTTPServer = ThreadingHTTPServer
 

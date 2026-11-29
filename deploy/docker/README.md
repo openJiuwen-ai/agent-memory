@@ -124,8 +124,10 @@ docker compose logs -f agent-memory
 
 ## 验证
 
-默认 `JIUWEN_MEMORY_HTTP_AUTH_MODE=required`，在生产认证 runtime 尚未装配时业务接口返回 503。
-仅在本机功能测试时，把当前 profile 的 `.env` 改为：
+三套 profile 的 `config.yml` 已内置安全装配（C1a/F14）：api_key 认证器 + sqlite 主体
+key 库（`governance-data` 卷，重启后凭据有效）。`AGENT_MEMORY_ROOT_API_KEY` 必填、无默认
+值——缺失或为空时服务拒绝启动（fail-closed）。本机功能测试时，把当前 profile 的
+`.env` 改为：
 
 ```dotenv
 JIUWEN_MEMORY_HTTP_AUTH_MODE=dev
@@ -140,18 +142,25 @@ HTTP_BIND_ADDRESS=127.0.0.1
 两种模式都不得暴露到共享网络或生产环境，映射不替代空间授权和成员配置。
 
 ```bash
-# 健康检查
+# 健康检查（存活 / 就绪）
 curl http://localhost:8137/healthz
+curl http://localhost:8137/readyz
+
+# 认证闭环：错 key 401
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8137/v1/list \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer wrong-key' \
+  -d '{"scope":{"org":"local","space":"","user":"developer","agent":"","session":""}}'
+
+# 根 key 签发主体 key（明文只返回一次；此后用主体 key 访问本人范围）
+ROOT_KEY="$AGENT_MEMORY_ROOT_API_KEY"
+curl -X POST http://localhost:8137/v1/admin/keys \
+  -H 'Content-Type: application/json' -H "Authorization: Bearer $ROOT_KEY" \
+  -d '{"actor":{"org":"local","user":"developer"},"role":"user"}'
 
 # 写入一条记忆（首次请求会触发模型载入内存，需等待数秒）
 curl -X POST http://localhost:8137/v1/add \
-  -H 'Content-Type: application/json' \
+  -H 'Content-Type: application/json' -H "Authorization: Bearer $ROOT_KEY" \
   -d '{"content":"用户偏好用 Python 写代码","scope":{"org":"local","space":"","user":"developer","agent":"","session":""}}'
-
-# 召回
-curl -X POST http://localhost:8137/v1/search \
-  -H 'Content-Type: application/json' \
-  -d '{"query":"用什么语言","context":{"scope":{"org":"local","space":"","user":"developer","agent":"","session":""},"extensions":{}},"top_k":5}'
 ```
 
 其他接口参见 [S02 MemoryAPI 规约](../../docs/specs/S02-memory-api.md)；HTTP 参数名、嵌套结构、默认值和
