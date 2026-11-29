@@ -382,7 +382,15 @@ def test_access_log_records_request_fields(caplog) -> None:
                 body=json.dumps({"scope": {"org": "local", "user": "developer"}}).encode(),
             )
         assert response.status == 200
-        records = [r for r in caplog.records if r.name == "agent-memory.server.access"]
+        # 日志写在响应帧之后（_log_access 于 wfile.write 后执行）：客户端读到响应
+        # 即断言会与满载下的服务端线程竞争，故有界轮询等待记录出现，断言内容不放松。
+        records: list[logging.LogRecord] = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            records = [r for r in caplog.records if r.name == "agent-memory.server.access"]
+            if records:
+                break
+            time.sleep(0.05)
         assert records, "访问日志必须有一条记录"
         line = records[-1].getMessage()
         assert "status=200" in line
