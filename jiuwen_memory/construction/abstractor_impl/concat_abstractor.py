@@ -28,6 +28,7 @@ from jiuwen_memory.construction.common import (
     importance_category_map_from_config,
     inferred_attribution,
 )
+from jiuwen_memory.construction.dedup import is_credential_unit
 
 logger = get_logger(__name__)
 
@@ -45,7 +46,9 @@ class ConcatAbstractor(Abstractor):
         return None
 
     def abstract(self, units: list[MemoryUnit]) -> list[MemoryUnit]:
-        sources = [u for u in units if u.lifecycle.value == "active"]
+        sources = [
+            u for u in units if u.lifecycle.value == "active" and not is_credential_unit(u)
+        ]
         logger.info(
             "ConcatAbstractor: received %d units, %d active sources", len(units), len(sources)
         )

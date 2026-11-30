@@ -59,6 +59,7 @@ from jiuwen_memory.common.type_def import (
 )
 from jiuwen_memory.common.type_def.filter import FilterClause, FilterOp, and_merge
 from jiuwen_memory.common.type_def.memory_codec import dumps
+from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_value
 from jiuwen_memory.config.document_flag import WRITE_DOCUMENT_KEY, should_write_document
 from jiuwen_memory.storage.capability import StoreCapability, capabilities_of
 from jiuwen_memory.storage.domain_store import DomainStore, DomainStoreProducer
@@ -756,15 +757,22 @@ class CompositeDomainStore(DomainStore):
                 old_hash, old_body, old_index = matching[0]
                 prospective = old_body.replace(old_text, new_text, 1).strip()
                 if not prospective or "\n\n" in prospective or prospective.startswith("# "):
-                    raise ValidationError("Collective edit must preserve one non-empty memory block")
+                    raise ValidationError(
+                        "Collective edit must preserve one non-empty memory block"
+                    )
                 rows = shadow.list_units_by_md(scope, rel_path)
                 units = shadow.get_units(scope, [uid for uid, _ in rows])
-                owners = [
-                    unit for unit in units
-                    if unit.lifecycle == LifecycleState.ACTIVE and content_hash(unit.content) == old_hash
-                ]
+                owners = []
+                for unit in units:
+                    if (
+                        unit.lifecycle == LifecycleState.ACTIVE
+                        and content_hash(unit.content) == old_hash
+                    ):
+                        owners.append(unit)
                 if len(owners) != 1:
-                    raise ValidationError("Collective edit could not identify the original active unit")
+                    raise ValidationError(
+                        "Collective edit could not identify the original active unit"
+                    )
                 if any(body == prospective and idx != old_index for _, body, idx in old_full):
                     raise ValidationError("Collective edit cannot duplicate another block")
             try:
@@ -776,7 +784,9 @@ class CompositeDomainStore(DomainStore):
                     before = {h for h, _, _ in old_full}
                     after = {h for h, _, _ in new_full}
                     if before - after != {old_hash} or len(after - before) != 1:
-                        raise ValidationError("Collective edit must supersede exactly one memory block")
+                        raise ValidationError(
+                            "Collective edit must supersede exactly one memory block"
+                        )
                 new_titles = {}
                 old_titles = {}
                 if class_from_md_path(rel_path) != "daily_memory":
@@ -888,6 +898,13 @@ class CompositeDomainStore(DomainStore):
             # 不保留 supersedes（无明确继承源）。
             fb_project = project_from_md_path(rel_path)
             fb_class = class_from_md_path(rel_path)
+            # 若任一被替换旧块标记为凭据，降级兜底新建块保守继承 is_credential="true"，
+            # 防止跨块编辑导致凭据失去预取隔离标记。
+            inherit_credential = any(
+                normalize_is_credential_value((u.system_metadata or {}).get("is_credential"))
+                == "true"
+                for u in superseded_units
+            )
             for _, new_c, _ in inserted_blocks:
                 new = MemoryUnit(
                     id=str(uuid.uuid4()),
@@ -899,6 +916,7 @@ class CompositeDomainStore(DomainStore):
                         "project": fb_project,
                         **({"team": team_from_md_path(rel_path)}
                            if fb_class == "team_memory" else {}),
+                        **({"is_credential": "true"} if inherit_credential else {}),
                         MEMORY_CLASS_KEY: fb_class,
                         MD_FILENAME_KEY: rel_path,
                     },

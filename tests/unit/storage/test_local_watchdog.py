@@ -30,8 +30,15 @@ from jiuwen_memory.common.type_def import (
     COORDS_KEY,
     MD_FILENAME_KEY,
     MEMORY_CLASS_KEY,
+    FilterClause,
+    FilterGroup,
+    FilterLogic,
+    FilterOp,
     LifecycleState,
+    MemoryUnit,
     Scope,
+    Segment,
+    Temporal,
 )
 from jiuwen_memory.storage.markdown_impl._md_blocks import (
     collect_blocks_from_text,
@@ -40,6 +47,7 @@ from jiuwen_memory.storage.markdown_impl._md_blocks import (
 )
 from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
 from jiuwen_memory.storage.sync_gate import document_operation
+from jiuwen_memory.storage.types import TextQuery
 from jiuwen_memory.storage.watchdog_impl import local_watchdog
 from jiuwen_memory.storage.watchdog_impl.local_watchdog import (
     LocalWatchdog,
@@ -227,6 +235,38 @@ def test_to_rel_path_rejects_escape(tmp_path) -> None:
     assert wd._to_rel_path(outside) is None
 
 
+def test_to_rel_path_normalizes_symlinked_root_and_rejects_symlink_escape(tmp_path) -> None:
+    """根路径经软链传入（如 macOS /tmp → /private/tmp）时，与真实路径回调同口径归一。"""
+    real_root = tmp_path / "real_root"
+    (real_root / "memory" / "p1").mkdir(parents=True)
+    md_file = real_root / "memory" / "p1" / "MEMORY.md"
+    md_file.write_text("# t\nhello\n", encoding="utf-8")
+
+    link_root = tmp_path / "link_root"
+    os.symlink(real_root, link_root)
+
+    wd = LocalWatchdog(
+        shadow=SqliteDocumentShadowIndex(
+            db_path=str(tmp_path / "shadow.db"), tokenizer=WhitespaceTokenizer()
+        ),
+        markdown_root=str(link_root),
+        scope=SCOPE,
+    )
+    # 回调传入 realpath（模拟 macOS FSEvents 返回 /private/tmp/...）
+    assert wd._to_rel_path(str(md_file.resolve())) == "memory/p1/MEMORY.md"
+    # 删除事件叶文件已不存在时，父目录软链仍正确归一
+    deleted_path = str((real_root / "USER.md").resolve())
+    assert wd._to_rel_path(deleted_path) == "USER.md"
+    # 根目录自身不是文件，应忽略
+    assert wd._to_rel_path(str(real_root.resolve())) is None
+    # 目录内指向外部文件的软链应被拒绝
+    outside = tmp_path / "outside.md"
+    outside.write_text("# t\nsecret\n", encoding="utf-8")
+    escape_link = real_root / "USER.md"
+    os.symlink(outside, escape_link)
+    assert wd._to_rel_path(str(escape_link)) is None
+
+
 # -- _sync_one 增量同步 ------------------------------------------------------ #
 
 
@@ -266,8 +306,6 @@ def test_sync_one_indexes_hash_leading_content(tmp_path) -> None:
 def test_sync_one_deletes_removed_lines(tmp_path) -> None:
     """md 删除影子索引登记的行 → 删对应 unit（纯删除）。"""
     wd = _watchdog(tmp_path)
-    from jiuwen_memory.common.type_def import MemoryUnit, Segment
-
     md_filename = "memory/p1/MEMORY.md"
     old = MemoryUnit(
         id="u1",
@@ -289,8 +327,6 @@ def test_sync_one_deletes_removed_lines(tmp_path) -> None:
 def test_sync_one_replaces_changed_line_with_new_id(tmp_path) -> None:
     """改一行 → 旧 hash 消失 + 新 hash 出现 → 删旧 unit + 建新 unit（新 id）。"""
     wd = _watchdog(tmp_path)
-    from jiuwen_memory.common.type_def import MemoryUnit, Segment
-
     md_filename = "memory/p1/MEMORY.md"
     old = MemoryUnit(
         id="u-old",
@@ -325,8 +361,6 @@ def test_sync_one_does_not_reinsert_retired_block(tmp_path, retired_lifecycle) -
     只用 active 集合作「已知块」扣除，会把残留块重插为 active 重复行（遗忘语义失效 +
     内容重复）——全集扣除命中历史行、跳过 insert。
     """
-    from jiuwen_memory.common.type_def import MemoryUnit, Segment
-
     wd = _watchdog(tmp_path)
     md_filename = "memory/p1/MEMORY.md"
     content = "retired content"
@@ -363,8 +397,6 @@ def test_sync_one_does_not_physically_delete_superseded_row(tmp_path) -> None:
     「用户手删」删除信号。delete 侧只认 active 行 → SUPERSEDED 行不进 to_delete，
     版本链/as_of 不因看门狗对账断裂。
     """
-    from jiuwen_memory.common.type_def import MemoryUnit, Segment
-
     wd = _watchdog(tmp_path)
     md_filename = "memory/p1/MEMORY.md"
     wd._shadow.insert_units(
@@ -410,8 +442,6 @@ def test_sync_one_noop_when_in_sync(tmp_path) -> None:
 def test_sync_one_deleted_flag_drops_all_units(tmp_path) -> None:
     """文件删除（deleted=True）→ 该文件所有 unit 全删。"""
     wd = _watchdog(tmp_path)
-    from jiuwen_memory.common.type_def import MemoryUnit, Segment
-
     md_filename = "memory/p1/MEMORY.md"
     wd._shadow.insert_units(
         SCOPE,
@@ -470,8 +500,6 @@ def test_sync_one_inherits_scope_from_latest(tmp_path, replace_all) -> None:
     历史 unit 落 scope_a，手动改 md 加新行 → 看门狗补登的新 unit 应继承 scope_a
     （非看门狗的空 Scope），scope_a 的召回能拉到补登 unit。
     """
-    from jiuwen_memory.common.type_def import MemoryUnit, Segment
-
     wd = _watchdog(tmp_path)
     md_filename = "memory/p1/MEMORY.md"
     # 历史 unit 落 scope_a（wd.scope 是 SCOPE=Scope(org="acme")，这里另造一个区分）
@@ -582,3 +610,276 @@ def test_team_manual_edit_preserves_partition(tmp_path):
         assert units[0].system_metadata[MEMORY_CLASS_KEY] == "team_memory"
     finally:
         watcher._shadow.close()
+
+
+def test_sync_one_rejects_out_of_root_symlink_and_path_traversal(tmp_path):
+    """_sync_one 读取前复核 realpath，拒绝根外软链与越界 md_filename。"""
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("# secret\noutside line\n", encoding="utf-8")
+    escape_link = root / "USER.md"
+    escape_link.symlink_to(outside)
+
+    watcher = _watchdog(root)
+    # pylint: disable=protected-access
+    try:
+        assert watcher._sync_one("USER.md", False) is False
+        assert watcher._sync_one("../outside.md", False) is False
+        assert watcher._shadow.list_units(SCOPE) == []
+    finally:
+        watcher._shadow.close()
+    # pylint: enable=protected-access
+
+
+def test_manual_edit_preserves_credential_and_blocks_ordinary_prefetch(tmp_path):
+    """修改→同步→预取回归：手改凭据块补说明后保留 is_credential，普通预取仍隔离、显式检索可查。"""
+    md_filename = "memory/proj-a/MEMORY.md"
+    md_path = tmp_path / md_filename
+    md_path.parent.mkdir(parents=True)
+    cred_old = "smtp auth password secret-9988"
+    normal_text = "default release note owner team"
+    md_path.write_text(f"# cred\n{cred_old}\n\n# note\n{normal_text}\n", encoding="utf-8")
+
+    user_scope_s1 = Scope(org="acme", user="alice", agent="work", session="s1")
+    user_scope_s2 = Scope(org="acme", user="alice", agent="work", session="s2")
+    shadow = SqliteDocumentShadowIndex(
+        db_path=str(tmp_path / "shadow.db"), tokenizer=WhitespaceTokenizer()
+    )
+    watcher = LocalWatchdog(shadow=shadow, markdown_root=str(tmp_path), scope=Scope())
+    # pylint: disable=protected-access
+    try:
+        shadow.insert_units(
+            user_scope_s1,
+            [
+                MemoryUnit(
+                    id="u-cred",
+                    scope=user_scope_s1,
+                    segments=[Segment(content=cred_old)],
+                    temporal=Temporal(),
+                    system_metadata={
+                        COORDS_KEY: {"project": "proj-a"},
+                        "project": "proj-a",
+                        MEMORY_CLASS_KEY: "long_term_memory",
+                        MD_FILENAME_KEY: md_filename,
+                        "is_credential": "true",
+                    },
+                )
+            ],
+        )
+        shadow.insert_units(
+            user_scope_s2,
+            [
+                MemoryUnit(
+                    id="u-normal",
+                    scope=user_scope_s2,
+                    segments=[Segment(content=normal_text)],
+                    temporal=Temporal(),
+                    system_metadata={
+                        COORDS_KEY: {"project": "proj-a"},
+                        "project": "proj-a",
+                        MEMORY_CLASS_KEY: "long_term_memory",
+                        MD_FILENAME_KEY: md_filename,
+                    },
+                )
+            ],
+        )
+
+        # 手工给凭据块补用途说明，原密码仍在；普通块不变
+        cred_edited = "smtp auth password secret-9988 for alert mail"
+        md_path.write_text(f"# cred\n{cred_edited}\n\n# note\n{normal_text}\n", encoding="utf-8")
+        assert watcher._sync_one(md_filename, False) is True
+
+        # 普通预取（项目过滤 + 排除 is_credential="true"）不得召回手改后的凭据块
+        proj_clause = FilterClause("system_metadata.project", FilterOp.EQ, "proj-a")
+        prefetch_filter = FilterGroup(
+            logic=FilterLogic.AND,
+            children=[
+                proj_clause,
+                FilterClause("system_metadata.is_credential", FilterOp.NE, "true"),
+            ],
+        )
+        prefetch_hits = shadow.search_fulltext(
+            user_scope_s2,
+            TextQuery(
+                text="smtp auth password alert",
+                top_k=10,
+                filters=prefetch_filter,
+            ),
+        )
+        assert prefetch_hits == [], "手改同步后的凭据块不应穿过普通预取过滤"
+
+        # 显式检索（仅项目过滤、不排除凭据）应召回手改新正文，并保留 is_credential 与原 scope
+        explicit_hits = shadow.search_fulltext(
+            user_scope_s2,
+            TextQuery(text="smtp auth password alert", top_k=10, filters=proj_clause),
+        )
+        assert len(explicit_hits) == 1
+        recalled = shadow.get_units(
+            user_scope_s2, [explicit_hits[0].id], relax_session=True
+        )
+        assert len(recalled) == 1
+        assert recalled[0].content == cred_edited
+        assert recalled[0].system_metadata.get("is_credential") == "true"
+        assert recalled[0].scope == user_scope_s1
+
+        # 未修改的普通块仍可被普通预取召回
+        normal_hits = shadow.search_fulltext(
+            user_scope_s2,
+            TextQuery(
+                text="release note owner",
+                top_k=10,
+                filters=prefetch_filter,
+            ),
+        )
+        assert [h.id for h in normal_hits] == ["u-normal"]
+    finally:
+        shadow.close()
+    # pylint: enable=protected-access
+
+
+def test_manual_edit_multi_block_and_append_credential_semantics(tmp_path):
+    """纯追加不误标凭据；多块同改涉及凭据时保守全标 is_credential=true。"""
+    md_filename = "memory/proj-b/MEMORY.md"
+    md_path = tmp_path / md_filename
+    md_path.parent.mkdir(parents=True)
+    cred_text = "token value tok-abc-123"
+    normal_text = "weekly standup tuesday"
+    md_path.write_text(f"# c\n{cred_text}\n\n# n\n{normal_text}\n", encoding="utf-8")
+
+    shadow = SqliteDocumentShadowIndex(
+        db_path=str(tmp_path / "shadow.db"), tokenizer=WhitespaceTokenizer()
+    )
+    watcher = LocalWatchdog(shadow=shadow, markdown_root=str(tmp_path), scope=SCOPE)
+    # pylint: disable=protected-access
+    try:
+        shadow.insert_units(
+            SCOPE,
+            [
+                MemoryUnit(
+                    id="u-cred",
+                    scope=SCOPE,
+                    segments=[Segment(content=cred_text)],
+                    temporal=Temporal(),
+                    system_metadata={
+                        COORDS_KEY: {"project": "proj-b"},
+                        "project": "proj-b",
+                        MEMORY_CLASS_KEY: "long_term_memory",
+                        MD_FILENAME_KEY: md_filename,
+                        "is_credential": "true",
+                    },
+                ),
+                MemoryUnit(
+                    id="u-norm",
+                    scope=SCOPE,
+                    segments=[Segment(content=normal_text)],
+                    temporal=Temporal(),
+                    system_metadata={
+                        COORDS_KEY: {"project": "proj-b"},
+                        "project": "proj-b",
+                        MEMORY_CLASS_KEY: "long_term_memory",
+                        MD_FILENAME_KEY: md_filename,
+                    },
+                ),
+            ],
+        )
+
+        # 1) 纯追加新普通块：未修改凭据块，新普通块不误标凭据
+        proj_clause = FilterClause("system_metadata.project", FilterOp.EQ, "proj-b")
+        prefetch_filter = FilterGroup(
+            logic=FilterLogic.AND,
+            children=[
+                proj_clause,
+                FilterClause("system_metadata.is_credential", FilterOp.NE, "true"),
+            ],
+        )
+        appended = "new architecture checklist"
+        md_path.write_text(
+            f"# c\n{cred_text}\n\n# n\n{normal_text}\n\n# a\n{appended}\n",
+            encoding="utf-8",
+        )
+        assert watcher._sync_one(md_filename, False) is True
+        appended_hits = shadow.search_fulltext(
+            SCOPE,
+            TextQuery(
+                text="architecture checklist",
+                top_k=5,
+                filters=prefetch_filter,
+            ),
+        )
+        assert len(appended_hits) == 1
+
+        # 2) 多块同时修改（含凭据块，无法一一对应）：保守对本批全部新块标 is_credential="true"
+        md_path.write_text(
+            f"# c\n{cred_text} updated\n\n# n\n{normal_text} updated\n\n# a\n{appended}\n",
+            encoding="utf-8",
+        )
+        assert watcher._sync_one(md_filename, False) is True
+        updated_prefetch = shadow.search_fulltext(
+            SCOPE,
+            TextQuery(
+                text="updated",
+                top_k=10,
+                filters=prefetch_filter,
+            ),
+        )
+        assert updated_prefetch == [], "多块混合编辑含凭据时，新增块应保守隔离"
+        updated_explicit = shadow.search_fulltext(
+            SCOPE, TextQuery(text="updated", top_k=10, filters=proj_clause)
+        )
+        assert len(updated_explicit) == 2
+        updated_units = shadow.get_units(SCOPE, [h.id for h in updated_explicit])
+        assert all(u.system_metadata.get("is_credential") == "true" for u in updated_units)
+    finally:
+        shadow.close()
+    # pylint: enable=protected-access
+
+
+def test_manual_edit_unmaterializable_old_unit_marks_conservatively(tmp_path, monkeypatch):
+    """无法查回被替换旧块确认分类时，保守为新块标记 is_credential=true。"""
+    md_filename = "memory/proj-c/MEMORY.md"
+    md_path = tmp_path / md_filename
+    md_path.parent.mkdir(parents=True)
+    old_text = "opaque legacy entry"
+    md_path.write_text(f"# legacy\n{old_text}\n", encoding="utf-8")
+
+    hidden_scope = Scope(org="other", user="bob")
+    shadow = SqliteDocumentShadowIndex(
+        db_path=str(tmp_path / "shadow.db"), tokenizer=WhitespaceTokenizer()
+    )
+    watcher = LocalWatchdog(shadow=shadow, markdown_root=str(tmp_path), scope=SCOPE)
+    # pylint: disable=protected-access
+    try:
+        shadow.insert_units(
+            hidden_scope,
+            [
+                MemoryUnit(
+                    id="u-hidden",
+                    scope=hidden_scope,
+                    segments=[Segment(content=old_text)],
+                    temporal=Temporal(),
+                    system_metadata={
+                        COORDS_KEY: {"project": "proj-c"},
+                        "project": "proj-c",
+                        MEMORY_CLASS_KEY: "long_term_memory",
+                        MD_FILENAME_KEY: md_filename,
+                    },
+                )
+            ],
+        )
+        # 模拟自定义 shadow 未覆盖 scopes() 且 latest_scope_by_md 返回 None，导致旧块无法物化
+        monkeypatch.setattr(shadow, "latest_scope_by_md", lambda *_args, **_kw: None)
+        monkeypatch.setattr(shadow, "scopes", lambda *_args, **_kw: [])
+
+        md_path.write_text("# legacy\nopaque legacy entry edited\n", encoding="utf-8")
+        assert watcher._sync_one(md_filename, False) is True
+        all_rows = shadow.list_units_by_md(
+            SCOPE, md_filename, lifecycle=LifecycleState.ACTIVE.value
+        )
+        assert len(all_rows) == 1
+        units = shadow.get_units(SCOPE, [all_rows[0][0]])
+        assert len(units) == 1
+        assert units[0].system_metadata.get("is_credential") == "true"
+    finally:
+        shadow.close()
+    # pylint: enable=protected-access

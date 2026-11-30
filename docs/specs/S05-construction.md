@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-11-26 |
+| 最近一次修订日期 | 2026-11-30 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
 | 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
@@ -46,8 +46,9 @@
 ## Metadata 派生与索引契约
 
 单源派生复制 `user_metadata`；多源派生只保留所有来源都存在且值相等的字段。
-`system_metadata` 只保留相等的必要上下文，`infer` / `procedural` / `middle` 不传播。
-IndexBuilder 以带命名空的逻辑路径投影两类字段。
+`system_metadata` 只保留相等的必要上下文，`infer` / `procedural` / `middle` / `is_credential` 不经 `inherited_system_metadata` 自动传播。
+凭据隔离契约（#313）：标记 `is_credential="true"` 的凭据在所有去重实现（`Dedup`）与演进编排（`Evolver`）中必须与普通记忆及 `user_profile` / `daily_memory` 隔离，仅允许凭据与凭据合并（`UPDATE` 时必须保留 `is_credential="true"`）；不做逐条凭据重判的派生抽取路径在任一源带凭据时必须显式保留 `is_credential="true"`，执行逐条重判的抽取路径按每条候选重新判定且不得盲目沿用源标记；`Evolver` 在整合抽象的公共编排边界必须统一排除凭据输入并在出口校验产物溯源，确保替换任意 `Abstractor` 插件均满足 S09 §7/§11 安全不退化；层次建树入口（含定时与增量建树）必须过滤未挂父凭据叶节点，且父节点构建在任一直接子节点带凭据时必须保守回写 `is_credential="true"`，防止经高层父节点绕过预取隔离。具体实现清单见 `jiuwen_memory/construction/AGENTS.md`。
+IndexBuilder 以带命名空间的逻辑路径投影两类字段。
 
 ## 范围 / 边界
 
@@ -300,7 +301,7 @@ Schema Evolver 对非 procedural 写入采用 Source-first，并将属性候选�
 1. **extract**：`_extract_step` 只调用 `Extractor.extract` 产出派生候选；来源约束与
    consolidation/reflect prompt key 由候选准备阶段补全。主方法随后显式调用归属路由与
    分层标注，二者不再隐藏在抽取阶段内。
-2. **consolidate（只判定不落盘）**：对每个候选调 `Dedup.recall` 召回已有记忆，按相似度阈值 + LLM 判定产出 `ConsolidateDecision`（候选 + `DedupDecision` + 已有记忆 + 相似度）。无命中 → ADD；高相似度且 `should_direct_noop` 为真（`score ≥ dedup_high_similarity` 且候选相对已有记忆无 `has_meaningful_delta`）→ NOOP；高相似但有实质差异 → 走 LLM；中段（`dedup_medium_similarity` ~ high）→ 查 `PromptRegistry` 取 consolidate prompt 调 LLM 判定；无 prompt 或 LLM 失败 → 回退规则（高相似且无实质差异才 NOOP，否则 ADD）。
+2. **consolidate（只判定不落盘）**：对每个候选调 `Dedup.recall` 召回已有记忆，按相似度阈值 + LLM 判定产出 `ConsolidateDecision`（候选 + `DedupDecision` + 已有记忆 + 相似度）。无命中 → ADD；低相似（`< dedup_medium_similarity`）且与已召回命中不共享精确标识（邮箱/URL）→ 直接 ADD，共享精确标识时仍送 LLM 判定；高相似度且 `should_direct_noop` 为真（`score ≥ dedup_high_similarity` 且候选相对已有记忆无 `has_meaningful_delta`）→ NOOP；高相似但有实质差异 → 走 LLM；中段（`dedup_medium_similarity` ~ high）→ 查 `PromptRegistry` 取 consolidate prompt 调 LLM 判定；无 prompt 或 LLM 失败 → 回退规则（高相似且无实质差异才 NOOP，否则 ADD）。
 3. **reflect（默认 no-op）**：基类 `_reflect_step` 直接返回候选；子类可覆盖
    `_reflect_step` 在落盘前原地修正候选。当前持久化仍读取
    `ConsolidateDecision.candidate`，替换候选对象不会生效。

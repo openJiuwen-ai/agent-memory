@@ -49,6 +49,7 @@ from jiuwen_memory.common.type_def import (
     Segment,
     Temporal,
 )
+from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_value
 from jiuwen_memory.storage.markdown_impl import experience_blocks
 from jiuwen_memory.storage.markdown_impl._md_blocks import collect_md_blocks
 from jiuwen_memory.storage.markdown_impl._md_path import (
@@ -102,6 +103,28 @@ def _is_watched_md(path: str) -> bool:
     if base == experience_blocks.FILE_NAME or base in _FILE_NAME_TO_CLASS:
         return True
     return _DAILY_NAME_RE.match(base) is not None
+
+
+def _realpath_in_root(markdown_root: str, abs_path: str) -> tuple[str, str] | None:
+    """统一 ``realpath`` + ``normcase`` + ``commonpath`` 边界校验；越界或等于 root 返回 None。"""
+    real_root = os.path.realpath(markdown_root)
+    real_path = os.path.realpath(abs_path)
+    norm_root = os.path.normcase(real_root)
+    norm_path = os.path.normcase(real_path)
+    try:
+        if os.path.commonpath([norm_root, norm_path]) != norm_root:
+            return None
+    except ValueError:
+        return None
+    if norm_path == norm_root:
+        return None
+    return real_root, real_path
+
+
+def _resolve_in_root(markdown_root: str, md_filename: str) -> str | None:
+    """将相对 ``md_filename`` 解析为受限于 ``markdown_root`` 内的真实路径；越界返回 None。"""
+    pair = _realpath_in_root(markdown_root, os.path.join(markdown_root, md_filename))
+    return pair[1] if pair is not None else None
 
 
 class LocalWatchdog(Watchdog):
@@ -223,6 +246,8 @@ class LocalWatchdog(Watchdog):
         watch_dir = self._markdown_root
         if not os.path.isdir(watch_dir):
             os.makedirs(watch_dir, exist_ok=True)
+        # 归一符号链接（如 macOS /tmp → /private/tmp），使监听路径与 FSEvents 回调同口径。
+        watch_dir = os.path.realpath(watch_dir)
 
         self._observer = Observer()
         handler = _MdFileHandler(self)
@@ -402,32 +427,27 @@ class LocalWatchdog(Watchdog):
     def _to_rel_path(self, abs_path: str) -> str | None:
         """绝对路径 → 相对 markdown_root 的路径（与 shadow 的 md_filename 列同口径）。
 
-        不在 root 下的路径返回 None（忽略）。用 ``os.path.relpath`` 归一，
-        返回值含 ``memory/...`` 前缀，与 ``LocalMarkdownStore._md_path`` 产出一致。
+        先对 ``markdown_root`` 与 ``abs_path`` 统一做 ``os.path.realpath`` 归一
+        （消除 macOS ``/tmp`` → ``/private/tmp`` 等目录软链差异，并防止目录内软链逃逸），
+        再用 ``os.path.commonpath`` 校验边界；不在 root 下或等于 root 本身返回 None。
         """
-        try:
-            rel = os.path.relpath(abs_path, self._markdown_root)
-        except ValueError:
-            # Windows 跨盘符 relpath 报错
-            logger.warning(
-                "LocalWatchdog: path outside markdown_root ignored: %s",
-                abs_path,
-            )
+        pair = _realpath_in_root(self._markdown_root, abs_path)
+        if pair is None:
+            if os.path.normcase(os.path.realpath(abs_path)) != os.path.normcase(
+                os.path.realpath(self._markdown_root)
+            ):
+                logger.warning(
+                    "LocalWatchdog: path outside markdown_root ignored: %s",
+                    abs_path,
+                )
             return None
-        # 越界（含 ..）忽略
-        if rel.startswith(".."):
-            logger.warning(
-                "LocalWatchdog: path outside markdown_root ignored: %s",
-                abs_path,
-            )
-            return None
-        return rel.replace("\\", "/")
+        real_root, real_path = pair
+        return os.path.relpath(real_path, real_root).replace("\\", "/")
 
     def _sync_experience(self, path: str, deleted: bool) -> bool:
         source = ""
-        absolute = os.path.realpath(os.path.join(self._markdown_root, path))
-        root = os.path.realpath(self._markdown_root)
-        if os.path.commonpath([root, absolute]) != root:
+        absolute = _resolve_in_root(self._markdown_root, path)
+        if absolute is None:
             raise ValueError("Experience document is outside the Markdown root")
         if not deleted:
             with open(absolute, encoding="utf-8") as handle:
@@ -487,9 +507,15 @@ class LocalWatchdog(Watchdog):
         new_pairs: list[tuple[str, str]] = []  # (hash, content) 保序、去重
         new_hash_set: set[str] = set()
         if not deleted:
-            abs_path = os.path.join(self._markdown_root, md_filename)
-            if os.path.isfile(abs_path):
-                new_pairs = [(h, c) for h, c, _ in collect_md_blocks(abs_path)]
+            resolved_path = _resolve_in_root(self._markdown_root, md_filename)
+            if resolved_path is None:
+                logger.warning(
+                    "LocalWatchdog: skip out-of-root path during sync: %s",
+                    md_filename,
+                )
+                return False
+            if os.path.isfile(resolved_path):
+                new_pairs = [(h, c) for h, c, _ in collect_md_blocks(resolved_path)]
                 new_hash_set = {h for h, _ in new_pairs}
 
         # ④ diff
@@ -507,10 +533,28 @@ class LocalWatchdog(Watchdog):
             len(to_insert_pairs),
         )
 
-        # Capture ownership before deleting the last old block from this file.
+        # Capture ownership and replaced-block classification before deleting old rows.
         inherited_scope = self._scope
         if to_insert_pairs:
             inherited_scope = self._shadow.latest_scope_by_md(scope, md_filename) or self._scope
+
+        inherit_credential = False
+        insert_scope = inherited_scope
+        if to_delete and to_insert_pairs:
+            replaced_ids = [uid for uid, ch in old_pairs if ch in to_delete]
+            replaced_units, all_loaded = self._load_units_for_sync(
+                replaced_ids, inherited_scope
+            )
+            inherit_credential = (not all_loaded) or any(
+                normalize_is_credential_value(
+                    (unit.system_metadata or {}).get("is_credential")
+                )
+                == "true"
+                for unit in replaced_units
+            )
+            single_replacement = len(to_delete) == 1 and len(to_insert_pairs) == 1
+            if all_loaded and single_replacement and len(replaced_units) == 1:
+                insert_scope = replaced_units[0].scope
 
         # delete 分支
         if to_delete:
@@ -524,14 +568,16 @@ class LocalWatchdog(Watchdog):
 
         # insert 分支：建新 unit（content 原文来自 new_pairs）
         if to_insert_pairs:
-            # scope 继承：按 md_filename 查该文件最新一条 unit 的 scope（md 不编码 scope，
-            # 按同文件最新归属近似）；无历史返 None 落 self._scope（空 Scope，保持现行为）。
-            # 一次查询供本批次所有新 unit 复用，避免每条 unit 重复查。
-            # inherited_scope 已在删除旧记录之前读取。
+            # scope 继承：1 对 1 替换时直接沿用被替换旧块的 scope；其余按 md_filename
+            # 查该文件最新一条 unit 的 scope（无历史落 self._scope）。分类元数据按替换块
+            # 继承，多块替换或无法查回旧块时保守保留 is_credential="true"。
             units = [
-                self._build_unit(md_filename, content, inherited_scope)
+                self._build_unit(md_filename, content, insert_scope)
                 for _, content in to_insert_pairs
             ]
+            if inherit_credential:
+                for unit in units:
+                    unit.system_metadata["is_credential"] = "true"
             self._shadow.insert_units(scope, units)
             logger.info(
                 "LocalWatchdog: inserted %d unit(s) into %s (md new content)",
@@ -539,6 +585,43 @@ class LocalWatchdog(Watchdog):
                 md_filename,
             )
         return True
+
+    def _load_units_for_sync(
+        self,
+        unit_ids: list[str],
+        inherited_scope: Scope,
+    ) -> tuple[list[MemoryUnit], bool]:
+        """删除前跨 scope 物化被替换旧 unit，供保留凭据分类（不新增跨 scope 契约）。"""
+        target_ids = list(dict.fromkeys(unit_ids))
+        if not target_ids:
+            return [], True
+        found: dict[str, MemoryUnit] = {}
+        seen_scopes: set[tuple[str, str, str, str, str]] = set()
+
+        def _query_scope(cand_scope: Scope) -> None:
+            scope_key = (
+                cand_scope.org,
+                cand_scope.space,
+                cand_scope.user,
+                cand_scope.agent,
+                cand_scope.session,
+            )
+            if scope_key in seen_scopes or len(found) == len(target_ids):
+                return
+            seen_scopes.add(scope_key)
+            missing = [uid for uid in target_ids if uid not in found]
+            for unit in self._shadow.get_units(cand_scope, missing):
+                found[unit.id] = unit
+
+        _query_scope(inherited_scope)
+        _query_scope(self._scope)
+        if len(found) < len(target_ids):
+            for cand_scope in self._shadow.scopes():
+                _query_scope(cand_scope)
+                if len(found) == len(target_ids):
+                    break
+        loaded = [found[uid] for uid in target_ids if uid in found]
+        return loaded, len(found) == len(target_ids)
 
     def _build_unit(self, md_filename: str, content: str, scope: Scope) -> MemoryUnit:
         """建新 MemoryUnit（文档记忆根设计 §12.6 缺省元数据）。
