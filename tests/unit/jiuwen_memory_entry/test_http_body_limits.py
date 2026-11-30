@@ -173,10 +173,11 @@ def test_http_accepts_normal_request() -> None:
 
 
 def test_http_concurrency_limit_rejects_excess() -> None:
-    """审计验收 P1-HTTP：占满全局连接额度后，多余连接快速被拒（503）。
+    """审计验收 P1-HTTP（F11 修订语义）：在飞请求超过请求层额度后，多余请求快速 503。
 
-    用一个故意阻塞的 handler 钉住连接槽，开满 _MAX_CONCURRENT_REQUESTS + N 个，
-    断言多余的被 503 拒而非无限创建线程。
+    F11 把额度边界从「连接」改为「在飞请求」：阻塞点在 handle_post（经由
+    _admit 包装获得槽位），5 个并发在飞请求、额度 2，断言恰 2 个被处理、
+    3 个被 503 拒而非无限排队。
     """
     profiles = importlib.import_module("profiles")
     http_mod = importlib.import_module("jiuwen_memory_entry.http_server.__main__")
@@ -184,27 +185,25 @@ def test_http_concurrency_limit_rejects_excess() -> None:
     srv = http_mod.HttpServer.build(config)
     handler = srv._handler_cls()
 
+    gate = threading.Event()
+
+    # 阻塞点必须在 handle_post（_admit 已持有槽位），而不是替换 do_POST 绕过额度。
+    class _Block(handler):
+        def handle_post(self):
+            gate.wait(timeout=5)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
     # 用小额度 server 避免开几百连接
     class _TinyServer(http_mod._BoundedThreadingHTTPServer):
         def __init__(self, *a, **kw):
             super().__init__(*a, **kw)
             self._slots = threading.BoundedSemaphore(2)
 
-    httpd = _TinyServer(("127.0.0.1", 0), handler)
+    httpd = _TinyServer(("127.0.0.1", 0), _Block)
     httpd.daemon_threads = True
     port = httpd.server_address[1]
-    gate = threading.Event()
-
-    # 用阻塞的 do_POST 占住槽
-    class _Block(handler):
-        def handle_blocked_post(self):
-            gate.wait(timeout=3)
-            self.send_response(200)
-            self.end_headers()
-
-    # 替换 handler 为阻塞版
-    setattr(_Block, "do_POST", _Block.handle_blocked_post)
-    setattr(httpd, "RequestHandlerClass", _Block)
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
 
@@ -220,7 +219,7 @@ def test_http_concurrency_limit_rejects_excess() -> None:
         except OSError:
             results.append(-1)
 
-    # 开 5 个连接，额度 2，预期 2 个 200、3 个 503（或被拒）
+    # 开 5 个并发在飞请求，额度 2，预期 2 个 200、3 个 503
     threads = [threading.Thread(target=fire) for _ in range(5)]
     for th in threads:
         th.start()
@@ -228,11 +227,10 @@ def test_http_concurrency_limit_rejects_excess() -> None:
     time.sleep(0.5)
     gate.set()  # 放行阻塞的
     for th in threads:
-        th.join(timeout=3)
+        th.join(timeout=5)
 
     httpd.shutdown()
     accepted = results.count(200)
     rejected = sum(1 for r in results if r in (503, -1))
-    # 最多 2 个被处理，其余被拒
-    assert accepted <= 2
-    assert accepted + rejected == 5
+    assert accepted == 2, f"results={results}"
+    assert rejected == 3, f"results={results}"

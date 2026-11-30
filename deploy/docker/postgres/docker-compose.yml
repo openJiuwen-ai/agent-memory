@@ -64,6 +64,7 @@ services:
       - ./config.yml:/config/config.yml:ro
       - ../../../jiuwen_memory:/app/jiuwen_memory:ro
       - ../../../jiuwen_memory_entry:/app/jiuwen_memory_entry:ro
+      - governance-data:/var/lib/agent-memory
     ports:
       - "${HTTP_BIND_ADDRESS:-127.0.0.1}:8137:8137"
     depends_on:
@@ -71,6 +72,8 @@ services:
         condition: service_healthy
       elasticsearch:
         condition: service_healthy
+    # SIGTERM 受限期排空（F11）：35s 宽限期覆盖 20s join deadline + close 收尾。
+    stop_grace_period: 35s
     healthcheck:
       test:
         - CMD
@@ -78,7 +81,7 @@ services:
         - -c
         - >-
           import urllib.request,sys;
-          sys.exit(0 if urllib.request.urlopen('http://localhost:8137/healthz').status==200 else 1)
+          sys.exit(0 if urllib.request.urlopen('http://localhost:8137/readyz').status==200 else 1)
       interval: 30s
       timeout: 10s
       retries: 5
@@ -88,3 +91,4 @@ services:
 volumes:
   postgres-data:
   es-data:
+  governance-data:

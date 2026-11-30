@@ -124,6 +124,10 @@ class InMemoryKeyStore(PrincipalKeyStore):
             self._roles[key] = role
 
     def issue(self, actor: Scope, role: Role) -> str:
+        if not isinstance(role, Role):
+            # C4a 加固：坏输入必须在签发期失败——否则签出 AuthContext.role 为裸字符串
+            # 的坏 key，首个请求在读 role.value 时 500。
+            raise ValidationError(f"issue requires a Role, got {type(role).__name__}")
         if role is Role.ROOT:
             # §3.2「明确禁止」：ROOT 只能来自配置声明的 Root API Key。
             raise PermissionDeniedError("issue", message="cannot issue a ROOT key")
@@ -242,6 +246,25 @@ class InMemoryKeyStore(PrincipalKeyStore):
     def get_role(self, actor: Scope) -> Role | None:
         with self._lock:
             return self._roles.get(self._role_key(actor))
+
+    def list_credentials(self) -> list[dict[str, Any]]:
+        # C4a 管理面枚举：只回指纹/主体/角色/撤销状态，不回明文与哈希。
+        # memory 实现无落盘时间，created_at 恒为 None。
+        with self._lock:
+            return [
+                {
+                    "key_fp": record.key_fp,
+                    "actor": {
+                        "org": record.actor.org,
+                        "user": record.actor.user,
+                        "agent": record.actor.agent,
+                    },
+                    "role": record.role,
+                    "revoked": record.revoked,
+                    "created_at": None,
+                }
+                for record in self._records.values()
+            ]
 
     def health(self) -> None:
         return None

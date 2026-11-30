@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-11-28 |
+| 最近一次修订日期 | 2026-11-29 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## 显式明文记忆维护
@@ -162,6 +162,18 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
   id 形状猜测撤销语义。声明需要复核却缺少 id 或注册 issuer 时 fail-closed。
   `AuthContext` 仍是纯数据值对象，不携带 Callable 或 Store 引用。唯一 PEP 必须通过与
   Authenticator 共用真源的 Registry 逐请求复核，使撤销前缓存的上下文立即失效。
+
+- **主体 KeyStore 持久化与管理端点（C4a）**：内置 KeyStore target 为 `memory`（进程内，
+  重启失效）与 `sqlite`（落盘 0600，重启后凭据有效；单写方约定——同一 db 文件同一时刻
+  只由一个服务进程写入，跨副本共享 key 面属 HA 配方的 redis target，另行立项）。
+  `issue` 在签发期校验 `Role` 类型与 actor 形状，拒绝签发 ROOT；坏输入在签发期失败，
+  不得签出运行期 500 的坏凭据。枚举能力经 `PrincipalKeyListing` 协议暴露
+  （`list_credentials` 只回指纹/主体/角色/撤销状态，永不回明文与哈希）。HTTP 管理端点
+  `POST /v1/admin/keys`（签发，明文一次性返回）、`GET /v1/admin/keys`（枚举）、
+  `POST /v1/admin/keys/revoke`（按指纹吊销，幂等）：不属于 `MemoryAPI` 方法集、不进
+  MCP/CLI；经统一认证边界后仅 `Role.ROOT` 可达（凭据签发是部署级系统根资源），动作
+  全量入审计，受保护审计 fail-closed。实现不满足角色门槛或未装配 KeyStore 时分别
+  返回 403/400，不降级、不隐式创建认证器。
 
 - **PR2 显式上下文**：`MemoryAPI`、dispatch、HTTP、MCP、CLI、插件和进程内调用都必须显式
   传递受控构造的 `RequestSecurityContext`。Handler 不得保留 `identity` / `acting_user` 或

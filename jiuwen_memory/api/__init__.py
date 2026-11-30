@@ -34,6 +34,7 @@ from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.authentication.authentication_impl import (
     local_token_authenticator,
 )
+from jiuwen_memory.common.security.authentication.key_store import fingerprint
 from jiuwen_memory.common.security.capabilities import (
     CloseableSecurityCapability,
     share_security_lifecycle,
@@ -209,6 +210,7 @@ __all__ = [
     "Member",
     "bind_collective_context",
     "dimensions_of",
+    "fingerprint",
     "sdk_continuity_runtime_identity",
     "LocalTokenStore",
     "issue_token",

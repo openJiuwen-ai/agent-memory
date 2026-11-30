@@ -30,7 +30,7 @@ COPY jiuwen_memory_entry ./jiuwen_memory_entry
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --upgrade pip \
     && pip install torch==2.12.1+cpu --extra-index-url https://download.pytorch.org/whl/cpu \
-    && pip install -e ".[embed,deploy]"
+    && pip install -e ".[embed,deploy,security]"
 
 ENV HF_HOME=/models \
     HF_ENDPOINT=https://huggingface.co

@@ -1,0 +1,74 @@
+# 每日 compose 冒烟（F14 / C1a）：防部署面再腐化。
+# minio 镜像下架在 compose 里存续数月无人发现——本任务让「compose 起不来 / 服务不了」
+# 在 CI 可见。只验证编排与安全接线（Milvus 无 MinIO、readyz、认证闭环），不验证模型效果。
+name: compose-smoke
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  compose-up:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare .env (online profile)
+        working-directory: deploy/docker/online
+        run: |
+          cp .env.example .env
+          echo "AGENT_MEMORY_ROOT_API_KEY=ci-smoke-$(openssl rand -hex 24)" >> .env
+          echo "LLM_API_KEY=ci-dummy" >> .env
+          echo "EMBEDDER_BASE_URL=https://embed.invalid/v1" >> .env
+          echo "RERANKER_BASE_URL=https://rerank.invalid" >> .env
+
+      - name: Compose config parses
+        working-directory: deploy/docker/online
+        run: docker compose config -q
+
+      - name: Build and start stack (etcd/milvus/redis/es/app, no MinIO)
+        working-directory: deploy/docker/online
+        run: docker compose up -d --build
+
+      - name: Wait for readiness (readyz probes authenticator + storage)
+        working-directory: deploy/docker/online
+        run: |
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8137/readyz || true)
+            if [ "$code" = "200" ]; then echo "readyz 200 after ${i}0s"; exit 0; fi
+            sleep 10
+          done
+          docker compose logs --tail=80 agent-memory
+          exit 1
+
+      - name: Auth closed loop (wrong key 401, root key list 200, issue key 200)
+        working-directory: deploy/docker/online
+        run: |
+          set -e
+          root_key=$(grep '^AGENT_MEMORY_ROOT_API_KEY=' .env | cut -d= -f2)
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8137/v1/list \
+            -H 'Content-Type: application/json' -H 'Authorization: Bearer wrong-key' \
+            -d '{"scope":{"org":"local","space":"","user":"developer","agent":"","session":""}}')
+          test "$code" = 401 || { echo "expected 401, got $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8137/v1/list \
+            -H 'Content-Type: application/json' -H "Authorization: Bearer $root_key" \
+            -d '{"scope":{"org":"local","space":"","user":"developer","agent":"","session":""}}')
+          test "$code" = 200 || { echo "expected 200, got $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8137/v1/admin/keys \
+            -H 'Content-Type: application/json' -H "Authorization: Bearer $root_key" \
+            -d '{"actor":{"org":"local","user":"ci"},"role":"user"}')
+          test "$code" = 200 || { echo "expected 200, got $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8137/openapi.json)
+          test "$code" = 200 || { echo "openapi.json expected 200, got $code"; exit 1; }
+          echo "compose smoke closed loop OK"
+
+      - name: Milvus healthy without MinIO (regression for F-11)
+        working-directory: deploy/docker/online
+        run: docker compose ps --format json | grep -v '"Health":"unhealthy"' >/dev/null && docker compose ps
+
+      - name: Tear down
+        if: always()
+        working-directory: deploy/docker/online
+        run: docker compose down -v

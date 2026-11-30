@@ -34,7 +34,7 @@
 
 | 能力域 | 当前状态 | 边界 |
 |---|---|---|
-| 认证与凭据（PR1） | 已合入上游；dev / api_key / trusted、memory KeyStore 与凭据状态 Registry | OAuth 资源服务器、持久化 PrincipalKeyStore 未实装 |
+| 认证与凭据（PR1）+ C4a | 已合入上游；dev / api_key / trusted、memory/sqlite KeyStore 与凭据状态 Registry；HTTP ROOT 管理端点 /v1/admin/keys（签发/吊销/枚举） | OAuth 资源服务器、跨副本共享 KeyStore（redis target）未实装 |
 | 资源保护（PR1） | loopback BindingPolicy、令牌桶/不限流、信号量 WorkloadGuard、有界 HTTP | 令牌桶与并发预算是进程内状态，不提供跨副本总配额 |
 | 静态加密（PR1 / PR1-1） | local KeyProvider、ENC1 KV/FS 装饰器、统一装配开关及索引部署保护契约 | 索引依赖加密卷或后端加密；远端依赖部署方核查；KMS/Vault/HSM 未实装 |
 | 授权与隔离（PR2） | 唯一 PEP/PDP、Grant/Delegation 真源、角色和空间两轴、代理代写 | 私有委托配置不等于动态管理公开接口 |
@@ -131,6 +131,16 @@ parallelism=2、hash_len=32、salt_len=16；这是当前实现参数，不在本
 缺 argon2-cffi 在装配期拒绝，不降级到明文或单轮 SHA-256。未命中路径补 dummy verify，
 避免明显的存在性时差；已经 verify 过候选时不再重复补一次。测试取中位数检测量级差异，
 不是对网络端到端恒定时间的承诺。
+
+**SQLite 实现（C4a）**：`key_store.<name>: {target: sqlite, params: {path: <db 文件>}}` 与
+memory 实现共享同一契约语义（一次性明文、Argon2id 同参数、撤销即时、registered 角色
+优先、ROOT 不可签发），差异仅持久层——重启后凭据有效。文件按 F04 §5.2 落盘不变量
+加固：0600 创建、拒绝软链与非私有权限、父目录必须存在。单写方约定：同一 db 文件
+同一时刻只由一个服务进程写入；跨副本共享 key 面（redis target）不在本页承诺范围。
+管理端点：`POST /v1/admin/keys`（签发，明文一次性返回）、`GET /v1/admin/keys`（枚举）、
+`POST /v1/admin/keys/revoke`（按指纹吊销，幂等）。仅 `Role.ROOT` 可达（凭据签发是
+部署级系统根资源，ADMIN 分权待 MANAGE_PRINCIPAL 网络入口专项评审）；动作全量入审计；
+`issue` 在签发期校验 `Role` 类型——坏输入签发期失败，不得产出运行期 500 的坏凭据。
 
 ### 2.2 来源、时效与在线撤销
 
@@ -981,9 +991,11 @@ memory、其他模型协议、持久化/分布式审批和外部历史导入；�
   Windows/macOS 尚无自动卷加密部署检查，远端保护仍依赖运营方核查。
 - 真实数据库/缓存、ML 模型、LLM 服务与部署环境未全覆盖；按对应 CI/部署补跑，不能
   把跳过解释为功能已验收。healthz 的配置名称暴露与认证失败细分审计仍需独立评估。
-- memory PrincipalKeyStore 重启丢状态；memory 授权 Store 亦如此。选择 SQLite
-  Grant/DelegationStore 不会自动让 PrincipalKeyStore 持久化。第三方 GrantStore 若支持
-  公共 grant/revoke，须声明原子管理能力；旧逗号空间编码需人工明确迁移。
+- memory PrincipalKeyStore 重启丢状态；memory 授权 Store 亦如此。C4a 交付 `sqlite`
+  KeyStore（持久化主体 key，含管理端点）；SQLite Grant/DelegationStore 与 KeyStore
+  各自独立，选择前者不会自动持久化后者。跨副本共享 KeyStore（redis target）未实装。
+  第三方 GrantStore 若支持公共 grant/revoke，须声明原子管理能力；旧逗号空间编码需
+  人工明确迁移。
 - 私有委托装配是过渡，动态委托管理公开接口不在当前冻结接口内；若有新产品需求须
   先评审契约，设计/取舍仍维护本页，不再新建安全 feature。
 - 外部审计锚点尚未实装；KMS/Vault/HSM、跨重启轮换、OAuth
