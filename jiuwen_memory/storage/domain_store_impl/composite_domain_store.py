@@ -711,8 +711,28 @@ class CompositeDomainStore(DomainStore):
         for ch, _, _ in blocks:
             unit_ids.extend(shadow.find_unit_ids_by_content_hash(scope, ch))
         rel_path = collective_path or MarkdownStore.resolve_md_path(md_basename, project, team=team)
-        return [unit for unit in shadow.get_units(scope, unit_ids)
-                if unit.system_metadata.get(MD_FILENAME_KEY) == rel_path]
+        visible_units = []
+        for unit in shadow.get_units(scope, unit_ids):
+            if unit.system_metadata.get(MD_FILENAME_KEY) != rel_path:
+                continue
+            if unit.lifecycle in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED):
+                visible_units.append(unit)
+        return visible_units
+
+    def edit_shared_profile(
+        self,
+        scope: Scope,
+        old_text: str,
+        new_text: str,
+        *,
+        profile_scopes: list[Scope],
+        access: StorageAccessContext | None = None,
+    ) -> list[MemoryUnit]:
+        """Edit the shared profile using the API-authorized scope collection."""
+        return self.edit_md_file(
+            scope, "USER.md", old_text, new_text, access=access,
+            collective_path="USER.md", profile_scopes=profile_scopes,
+        )
 
     def edit_md_file(
         self,
@@ -725,6 +745,7 @@ class CompositeDomainStore(DomainStore):
         access: StorageAccessContext | None = None,
         team: str = "",
         collective_path: str = "",
+        profile_scopes: list[Scope] | None = None,
     ) -> list[MemoryUnit]:
         """md 文件级唯一替换 + 继承式 SUPERSEDE 同步 shadow，返回新 unit（F08 §D4/§D5）。
 
@@ -740,6 +761,18 @@ class CompositeDomainStore(DomainStore):
         md = self._raw_markdown()
         shadow = self._raw_shadow_index()
         rel_path = collective_path or MarkdownStore.resolve_md_path(md_basename, project, team=team)
+        if profile_scopes is not None:
+            if rel_path != "USER.md" or scope not in profile_scopes:
+                raise ValidationError(
+                    "Shared profile edit requires USER.md and its original scope"
+                )
+            home = (scope.org, scope.space, scope.user, scope.session)
+            for related in profile_scopes:
+                if (related.org, related.space, related.user, related.session) != home:
+                    raise ValidationError(
+                        "Shared profile edit cannot cross user identity or session"
+                    )
+                self._authorize(access, related, StorageAction.ADD, "memory_unit")
         document_options = {"project": project, **({"team": team} if team else {})}
         if collective_path:
             document_options["collective_path"] = collective_path
@@ -770,7 +803,7 @@ class CompositeDomainStore(DomainStore):
                         and content_hash(unit.content) == old_hash
                     ):
                         owners.append(unit)
-                if len(owners) != 1:
+                if len(owners) != 1 and not (profile_scopes and owners):
                     raise ValidationError(
                         "Collective edit could not identify the original active unit"
                     )
@@ -799,6 +832,7 @@ class CompositeDomainStore(DomainStore):
                 new_unit_ids = self._supersede_shadow_for_md(
                     scope, rel_path, old_full, new_full, shadow,
                     new_titles=new_titles, old_titles=old_titles,
+                    profile_scopes=profile_scopes,
                 )
             except Exception:
                 # md 侧补偿：md 已改成 new 态、shadow 同步失败时，回写旧全文让 md 回到
@@ -824,6 +858,7 @@ class CompositeDomainStore(DomainStore):
         *,
         new_titles: dict[tuple[str, int], str] | None = None,
         old_titles: dict[tuple[str, int], str] | None = None,
+        profile_scopes: list[Scope] | None = None,
     ) -> list[str]:
         """继承式 SUPERSEDE 同步 shadow（F08 §D4）：md 已改好，只动 shadow 表。
 
@@ -847,8 +882,15 @@ class CompositeDomainStore(DomainStore):
         #    scope 命中——跨 scope 的 uid 因 scope WHERE 不匹配被省略，实现 scope 隔离）。
         old_pairs = shadow.list_units_by_md(scope, rel_path)
         old_units = shadow.get_units(scope, [uid for uid, _ in old_pairs])
+        for related in profile_scopes or []:
+            if related != scope:
+                old_units.extend(shadow.get_units(related, [uid for uid, _ in old_pairs]))
         old_by_hash: dict[str, MemoryUnit] = {}
         for u in old_units:
+            if u.scope != scope:
+                continue
+            if u.lifecycle not in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED):
+                continue
             ch = content_hash(u.segments[0].content if u.segments else "")
             old_by_hash[ch] = u
 
@@ -858,7 +900,13 @@ class CompositeDomainStore(DomainStore):
         truly_inserted_hashes = new_full_hashes - old_full_hashes
         truly_superseded_full_hashes = old_full_hashes - new_full_hashes
         # 当前 scope 旧 unit 中块消失的（superseded），与 edit 新增的块（inserted）。
-        superseded_units = [
+        superseded_units = []
+        for old_unit in old_units:
+            if old_unit.lifecycle not in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED):
+                continue
+            if content_hash(old_unit.content) in truly_superseded_full_hashes:
+                superseded_units.append(old_unit)
+        superseded_representatives = [
             u for h, u in old_by_hash.items() if h in truly_superseded_full_hashes
         ]
         inserted_blocks = [
@@ -872,11 +920,11 @@ class CompositeDomainStore(DomainStore):
         #    统一先算齐整批，再一次性落库——把原「逐条 insert + 逐条 update」的 N+M 个
         #    独立事务收进 2 个事务，失败中间态从「插一半/标一半」降到「要么全插/全标、
         #    要么全没插/全没标」（见下方自回滚）。
-        if inserted_blocks and len(superseded_units) == len(inserted_blocks):
+        if inserted_blocks and len(superseded_representatives) == len(inserted_blocks):
             # D4.1 对齐：块数一致，按 block_index 一一继承对应旧 unit 全部元数据。
             old_block_idx = {h: idx for h, _, idx in old_full}
             superseded_sorted = sorted(
-                superseded_units,
+                superseded_representatives,
                 key=lambda u: old_block_idx.get(
                     content_hash(u.segments[0].content if u.segments else ""), 0
                 ),
@@ -966,6 +1014,8 @@ class CompositeDomainStore(DomainStore):
         for old in superseded_units:
             old.lifecycle = LifecycleState.SUPERSEDED
             old.temporal.t_invalid = now
+            if rel_path == "USER.md":
+                old.system_metadata["md_edit_superseded"] = True
         try:
             shadow_updates = [*superseded_units, *title_changed_units]
             if shadow_updates:

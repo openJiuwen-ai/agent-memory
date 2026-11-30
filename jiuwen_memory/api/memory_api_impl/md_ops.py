@@ -160,10 +160,16 @@ class MdOpsMixin:
             matches.extend((path, unit) for unit in units if old_text in unit.content)
         if not matches:
             raise NotFoundError(message="No matching visible document memory")
-        if len(matches) != 1:
+        shared_profile = filename == "USER.md" and all(path == "USER.md" for path, _ in matches)
+        distinct_blocks = {(path, unit.content) for path, unit in matches}
+        if len(matches) != 1 and (not shared_profile or len(distinct_blocks) != 1):
             raise ValidationError("Shared document edit requires one visible original memory")
         path, original = matches[0]
         target = Context(scope=original.scope, extensions={"_authorized_collective_document": path})
+        if shared_profile:
+            for scope in scopes:
+                self._authorize(security, scope, Action.WRITE, "edit_md_file")
+            target.extensions["_authorized_profile_scopes"] = scopes
         units = asyncio.run(self._commands.edit_md_file(target, filename, old_text, new_text))
         self._log(security.auth.actor, "edit_md_file", target_scope=target.scope,
                   detail={"previous_unit": original.id, "document": path})
@@ -172,6 +178,8 @@ class MdOpsMixin:
     @staticmethod
     def _reject_internal_document_options(context):
         if "_authorized_collective_document" in context.extensions:
+            raise ValidationError("Invalid document options")
+        if "_authorized_profile_scopes" in context.extensions:
             raise ValidationError("Invalid document options")
 
     def _collective_document_scope(self, context, filename, security, action):

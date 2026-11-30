@@ -1093,3 +1093,11 @@ Swarm 内置 SDK 的经验文档模式将可用技能直接写入宿主技能库
 经验文档数据面按完整作用域读写，普通文档列表不合并经验条目。
 经验 Markdown 写正文列表；同目录隐藏元数据文件记录条目顺序、ID、作用域和重建索引所需字段。
 读取和重建时配对校验；可唯一匹配剩余条目的 Markdown 删除会同步移除索引。
+
+### 共享画像编辑的可选数据面契约
+
+`DomainStore.edit_shared_profile(scope, old_text, new_text, *, profile_scopes, access=None)`
+仅用于 API 逐个鉴权后的 USER.md 共享编辑。实现须校验同 org/space/user/session 边界、
+失效授权集合内的全部旧副本，并保证失败时不留下部分更新。默认实现抛
+`UnsupportedStorageCapabilityError`，不降级为单 Scope 编辑。RoutingDomainStore 委托
+活动数据面的同名契约。普通 `edit_md_file` 的原参数保持不变，Engine 不额外传实现私有参数。

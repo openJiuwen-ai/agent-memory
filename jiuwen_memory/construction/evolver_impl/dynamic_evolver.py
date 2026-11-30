@@ -324,7 +324,11 @@ class DynamicEvolver(OrchestratingEvolver):
     ) -> EvolveResult:
         result = EvolveResult()
         successors: dict[tuple[str, str, str, str, str, str], MemoryUnit] = {}
+        accepted = self._filter_edited_profiles([decision.candidate for decision in decisions])
+        accepted_ids = {candidate.id for candidate in accepted}
         for decision in decisions:
+            if decision.candidate.id not in accepted_ids:
+                continue
             self._apply_decision(
                 decision.candidate,
                 decision.decision,

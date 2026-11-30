@@ -34,6 +34,9 @@ HTTP 和 SDK 使用 `open_config_overlay` 定位配置库。文件路径由可�
 私有 `_should_write_document` 重导出现有配置归一函数，供内置适配器判断文档流程装配，
 不新增 MemoryAPI 方法，也不公开底层配置对象。
 
+USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐个 WRITE 鉴权后
+注入内部 `_authorized_profile_scopes`；外部传入该键时拒绝，边界以 S02 为准。
+
 ## 模块地图
 
 `runtime_configuration.py` 提供公开的 `sdk_continuity_runtime_identity` 配置检查辅助，
