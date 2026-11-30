@@ -92,6 +92,7 @@ class ManagedConfigService:
                     raise
                 self._credential_reason = "受保护凭据存储不可用"
         self._active_llms = None
+        self._inherited_instances: set[str] = set()
 
     def bind_runtime(self, source):
         self._source = source
@@ -345,6 +346,66 @@ class ManagedConfigService:
             if value < 0 or exceeds_openai_limit or exceeds_dashscope_limit:
                 raise ValidationError("model numeric value is invalid")
 
+    def update_defaults(self, changes: Mapping[str, Any]):
+        """更新宿主提供的完整模型连接；用户覆盖保留，默认凭据不另行落库。"""
+        with self._lock:
+            self._fields.validate(changes)
+            instances = {self._fields.fields[key].instance for key in changes}
+            for name in instances:
+                if not self._endpoint_keys(name) <= changes.keys():
+                    raise ValidationError("host model defaults require a complete endpoint")
+            if set(changes) & self._locked_keys:
+                raise ValidationError("host model defaults contain locked fields")
+            previous = self._base
+            candidate = apply_assembly_overrides(previous, changes, self._fields.fields)
+            self._validate_context(candidate)
+            snapshot = self._store.read()
+            self._base = candidate
+            try:
+                context = self.assembly_context(snapshot)
+                temperatures = {}
+                for name in instances:
+                    spec = context.lookup("llm", name)
+                    temperatures[f"llm.{name}.params.llm_temperature"] = spec.params.get(
+                        "llm_temperature", context.globals.get("llm_temperature")
+                    )
+                self._validate_temperature_changes(context, temperatures, changes)
+                self._validate_context(context)
+                if candidate != previous:
+                    # Invalidate stale Portal previews while retaining only user overrides.
+                    snapshot = self._store.commit(snapshot.version, snapshot.values)
+            except Exception:
+                self._base = previous
+                raise
+            self._inherited_instances.update(instances)
+            return self._apply(snapshot)
+
+    @staticmethod
+    def _endpoint_keys(name):
+        return {f"llm.{name}.target", *(f"llm.{name}.params.{p}" for p in _ENDPOINT_FIELDS)}
+
+    def _pin_inherited_endpoints(self, changes, snapshot):
+        """显式改选后固定整个连接，后续宿主默认值变动不能混用凭据。"""
+        changes = dict(changes)
+        for name in self._inherited_instances:
+            keys = self._endpoint_keys(name)
+            if not keys.intersection(changes):
+                continue
+            context = self.assembly_context(snapshot)
+            spec = context.lookup("llm", name)
+            for key in keys:
+                field = self._fields.fields[key].parameter
+                value = spec.target if field == "target" else spec.params.get(
+                    field, context.globals.get(field)
+                )
+                if value is not None:
+                    changes.setdefault(key, reveal_secret(value))
+        for key in changes:
+            reason = self._reason(key)
+            if reason:
+                raise ValidationError(f"无法保存完整模型连接：{reason}。")
+        return changes
+
     def save(self, expected_version, changes: Mapping[str, Any], *, restore: Sequence[str] = ()):
         with self._lock:
             if type(expected_version) is not int or expected_version < 0:
@@ -365,6 +426,10 @@ class ManagedConfigService:
             snapshot = self._store.read()
             if snapshot.version != expected_version:
                 raise ConflictError(message="configuration overlay version changed")
+            requested_changes = changes
+            changes = self._pin_inherited_endpoints(changes, snapshot)
+            if set(changes) & set(restore):
+                raise ValidationError("restore the complete endpoint separately from editing it")
             values = dict(snapshot.values)
             prepared = []
             try:
@@ -404,7 +469,7 @@ class ManagedConfigService:
                     if self._fields.fields[key].parameter in endpoint_params
                 }
                 context, _ = self._resolve_overlay(values, strict_instances=strict_instances)
-                self._validate_endpoint_changes(context, snapshot, changes, restore)
+                self._validate_endpoint_changes(context, snapshot, requested_changes, restore)
                 self._validate_temperature_changes(context, self._active_values(values), keys)
                 self._validate_context(context)
                 committed = self._store.commit(expected_version, values)

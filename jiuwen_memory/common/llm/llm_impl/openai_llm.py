@@ -30,7 +30,7 @@ from jiuwen_memory.common._support import (
     require_https,
 )
 from jiuwen_memory.common.base import PluginType
-from jiuwen_memory.common.errors import HealthCheckError, LLMTimeoutError
+from jiuwen_memory.common.errors import HealthCheckError, LLMServiceError, LLMTimeoutError
 from jiuwen_memory.common.llm.base import LlmProducer
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import ChatMessage
@@ -195,11 +195,17 @@ class OpenAILLM(LLM):
                 f"OpenAILLM chat timed out: model={model} timeout={self._timeout}s"
             ) from exc
         except openai.APIConnectionError as exc:
-            logger.error("OpenAILLM: connection error — %s", exc)
-            raise
+            logger.error("OpenAILLM: model service connection failed")
+            raise LLMServiceError() from exc
+        except openai.APIStatusError as exc:
+            logger.error("OpenAILLM: upstream HTTP %s", exc.status_code)
+            raise LLMServiceError(exc.status_code) from exc
         except openai.APIError as exc:
-            logger.error("OpenAILLM: API error — %s", exc)
-            raise
+            logger.error("OpenAILLM: invalid model service response")
+            raise LLMServiceError(response_error=True) from exc
+
+        if not response.choices:
+            raise LLMServiceError(response_error=True)
 
         content = response.choices[0].message.content
         return content or ""

@@ -249,6 +249,16 @@ DashScope Adapter 的 `params.enable_thinking` 由 Adapter 转换为
 `extra_body.enable_thinking`，缺省为 `false`；通用 OpenAI Adapter 不按 base URL
 猜测厂商，也不自动注入该字段。
 
+OpenAI 兼容模型的连接失败和上游 HTTP 失败转换为 `LLMServiceError`，HTTP 入口
+返回 502 并提供安全原因（连接失败、鉴权失败、限流或上游状态码）；不返回响应正文、
+请求内容、密钥或服务地址。SDK 响应校验及其余 API 异常同样转换为服务错误，
+使用固定的响应异常提示，原始异常只保留在异常链中。`LLMTimeoutError` 在 HTTP 入口返回 504。
+
+`LLMServiceError.retryable` 统一描述重试分类：连接故障、408、409、429 和 5xx 为 true；
+其他状态及响应校验异常为 false。构建层按该属性决定是否继续原有有限重试，HTTP
+错误包的 `retryable` 读取同一属性。仅有错误名称而无原异常信息时保守返回 false；
+超时保持不可重试。此标记不增加重试次数，也不要求调用方自动重放写入。
+
 **超时契约**：Adapter 必须把自家 SDK 的超时异常转换为 `common.errors.LLMTimeoutError`
 （或内建 `TimeoutError` 子类）后抛出，原始异常挂 `__cause__` 保留定位信息。消费方据此
 统一「超时不重试」——超时是确定性失败，重试只会把单次超时放大为 N×timeout；消费侧不得
