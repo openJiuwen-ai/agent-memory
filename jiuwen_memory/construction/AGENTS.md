@@ -83,7 +83,7 @@ trace 均使用 common/log 的敏感参数标记，不能因调试文档路径�
 infer=true 由 Engine 等待抽取；显式 evolve/dreaming 经 Scheduler 执行：
 Evolver.evolve(units, mode):
   EXTRACT     → [orchestrating] _evolve_extract: (可选)appraise→proceed=False短路 |
-                context→extract→prepare→route→annotate→按配置直写/去重写→(可选)finalize
+                context→extract→prepare→route→显式画像编辑复核（非procedural）→annotate→按配置直写/去重写→(可选)finalize
               → [dynamic]     _evolve_extract: (可选)appraise→短路 |
                 context→extract→prepare→route→annotate→consolidate(判定)→reflect→落盘→(可选)finalize
               → [schema]      _evolve_extract: Source-first→属性抽取→属性落盘→Source entities 写回
@@ -115,6 +115,11 @@ prompt_guard 对受保护 unit 的内容分批保留原子引用，过小的正�
 截断把跨界占位符完整省略，原有限长和完整分批策略保持。
 
 ## 行为铁律
+
+普通抽取的 `_commit_candidates` 在路由后、去重及落盘前调用 `_filter_edited_profiles`，
+通过写入方绑定的 DomainStore 在同一共享画像范围（org/space/user/session）查询
+`md_edit_superseded` 标记并复核各 agent 当前可见正文。
+精确匹配、恢复及作用域边界以 S02 的 `edit_md_file` 规约为准。
 
 0. **派生 metadata 按来源合并**：单源复制 `user_metadata`，多源只保留相等交集；
    `infer` / `procedural` / `middle` / `message_role` 不传播。IndexBuilder 分别投影

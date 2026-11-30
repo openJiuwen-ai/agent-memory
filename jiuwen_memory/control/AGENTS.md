@@ -12,6 +12,9 @@ Engine 摄入后补入调用方标签，原文及标签交给可信分类、抽�
 提前替换。MemoryUnit 在 IndexBuilder 生成持久化索引前统一保护，直接 KV 原文消息
 写保护副本；真源私有关联提交和删除由 KV 边界负责，preview 不覆盖待处理业务输入。
 
+AgentEngine / CloudEngine 的文档编辑只透传 API 注入的内部授权画像 Scope 集合，
+不自行枚举或扩大共享范围，具体边界见 S02。
+
 ## 模块地图
 
 个人聚合辅助 `application/personal_memory.py` 在授权回调返回的完整条目集合上筛选来源、

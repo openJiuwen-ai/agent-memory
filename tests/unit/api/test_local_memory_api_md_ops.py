@@ -46,6 +46,54 @@ pytestmark = pytest.mark.unit
 SCOPE = Scope(org="acme", user="u1")
 
 
+@pytest.mark.parametrize("deny_sibling", [False, True])
+def test_shared_profile_edit_authorizes_and_forwards_all_agent_scopes(deny_sibling):
+    from dataclasses import replace
+
+    scopes = [SCOPE, replace(SCOPE, agent="another")]
+    originals = [MemoryUnit(id=str(index), scope=scope, segments=[Segment(content="old fact")])
+                 for index, scope in enumerate(scopes)]
+    authorized = []
+    forwarded = []
+
+    async def edit(context, *_args):
+        forwarded.append(context)
+        return []
+
+    def authorize(_security, scope, *_args):
+        authorized.append(scope)
+        if deny_sibling and scope == scopes[1]:
+            raise PermissionDeniedError("sibling denied")
+
+    api = SimpleNamespace(
+        _collective_document_units=lambda *_args: originals,
+        _authorize=authorize,
+        _commands=SimpleNamespace(edit_md_file=edit),
+        _log=lambda *_args, **_kwargs: None,
+    )
+    security = SimpleNamespace(auth=SimpleNamespace(actor="user"))
+    if deny_sibling:
+        with pytest.raises(PermissionDeniedError, match="sibling denied"):
+            MdOpsMixin._edit_shared_document(
+                api, ["USER.md"], scopes, "USER.md", "old fact", "new fact", security,
+            )
+        assert not forwarded
+        return
+    MdOpsMixin._edit_shared_document(
+        api, ["USER.md"], scopes, "USER.md", "old fact", "new fact", security,
+    )
+    assert authorized == scopes
+    assert forwarded[0].extensions["_authorized_profile_scopes"] == scopes
+
+
+def test_profile_scope_injection_is_rejected():
+    from jiuwen_memory.common.errors import ValidationError
+
+    context = Context(scope=SCOPE, extensions={"_authorized_profile_scopes": [SCOPE]})
+    with pytest.raises(ValidationError, match="Invalid document options"):
+        MdOpsMixin._reject_internal_document_options(context)
+
+
 class _FakeEngine:
     """记录调用；返回带瞬态键的 unit 以验证出口剥离。"""
 

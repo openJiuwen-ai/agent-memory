@@ -161,6 +161,75 @@ def _evolver(
     )
 
 
+@pytest.mark.parametrize("dedup_enabled", [True, False])
+def test_extract_cannot_reintroduce_explicitly_edited_profile(tmp_path, dedup_enabled) -> None:
+    from jiuwen_memory.construction.evolver import EvolveMode
+    from jiuwen_memory.construction.index_builder_impl.document_index_builder import (
+        DocumentIndexBuilder,
+    )
+    from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+    from tests.unit.storage.test_composite_domain_store import _build_doc_store, _write_unit
+
+    domain = _build_doc_store(tmp_path)
+    old = "用户的居住城市是呼伦贝尔。"
+    new = "用户的居住城市是克拉玛依。"
+    profile = {"memory_class": "user_profile"}
+    _write_unit(domain, "old", old, scope=_SCOPE, metadata=profile)
+    domain.edit_md_file(_SCOPE, "USER.md", old, new)
+    replay = _unit("replay", old, provenance=["src"])
+    replay.system_metadata.update(profile)
+    fresh = _unit("fresh", "用户喜欢游泳。", provenance=["src"])
+    fresh.system_metadata.update(profile)
+    evolver = _evolver(InMemoryKVStore(), derived=[replay, fresh], hits={},
+                       builder=DocumentIndexBuilder(domain))
+    evolver._dedup_extract = dedup_enabled
+
+    result = evolver.evolve([_unit("src", f"将{old}改为{new}")], EvolveMode.EXTRACT)
+
+    assert "replay" not in result.created_ids
+    assert "fresh" in result.created_ids
+    assert {unit.content for unit in domain.read_md_file(_SCOPE, "USER.md")} == {
+        new, "用户喜欢游泳。",
+    }
+    # Explicit restoration is still allowed, and is not a historical duplicate.
+    _write_unit(domain, "restored", old, scope=_SCOPE, metadata=profile)
+    assert "restored" in {unit.id for unit in domain.read_md_file(_SCOPE, "USER.md")}
+    assert evolver._filter_edited_profiles([replay]) == [replay]
+
+
+@pytest.mark.parametrize("axis", ["org", "space", "user", "agent", "session"])
+def test_edited_profile_does_not_block_another_scope(tmp_path, axis) -> None:
+    from dataclasses import replace
+
+    from jiuwen_memory.construction.evolver import EvolveMode
+    from jiuwen_memory.construction.index_builder_impl.document_index_builder import (
+        DocumentIndexBuilder,
+    )
+    from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+    from tests.unit.storage.test_composite_domain_store import _build_doc_store, _write_unit
+
+    domain = _build_doc_store(tmp_path)
+    profile = {"memory_class": "user_profile"}
+    _write_unit(domain, "old", "用户居住呼伦贝尔。", scope=_SCOPE, metadata=profile)
+    domain.edit_md_file(_SCOPE, "USER.md", "呼伦贝尔", "克拉玛依")
+    other = replace(_SCOPE, **{axis: "another"})
+    candidate = _unit("other", "用户居住呼伦贝尔。", provenance=["source"])
+    candidate.scope = other
+    candidate.system_metadata.update(profile)
+    source = _unit("source", candidate.content)
+    source.scope = other
+    evolver = _evolver(InMemoryKVStore(), derived=[candidate], hits={},
+                       builder=DocumentIndexBuilder(domain))
+
+    result = evolver.evolve([source], EvolveMode.EXTRACT)
+
+    if axis == "agent":
+        assert "other" not in result.created_ids
+    else:
+        assert "other" in result.created_ids
+    assert domain.get(_SCOPE, ["old"])[0].lifecycle.value == "superseded"
+
+
 def test_sources_cover_add_and_update() -> None:
     from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 

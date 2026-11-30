@@ -1014,6 +1014,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             md_filename,
             old_text,
             new_text,
+            profile_scopes=context.extensions.get("_authorized_profile_scopes"),
             **document_options(context),
         )
 
