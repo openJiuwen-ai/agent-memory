@@ -75,6 +75,7 @@ from jiuwen_memory.control.base import ControlOperatorType
 from jiuwen_memory.control.engine import EngineProducer, MemoryEngine
 from jiuwen_memory.control.engine_impl.doc_mode_support import (
     document_options,
+    edit_document,
     restore_coords_from_md_filename,
 )
 from jiuwen_memory.control.engine_impl.evolve_dispatch import (
@@ -1009,13 +1010,12 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         scope 由 API 层鉴权后传入，Engine 信任）。
         """
         return await asyncio.to_thread(
-            self._domain_store.edit_md_file,
-            context.scope,
+            edit_document,
+            self._domain_store,
+            context,
             md_filename,
             old_text,
             new_text,
-            profile_scopes=context.extensions.get("_authorized_profile_scopes"),
-            **document_options(context),
         )
 
     def _write_binding(self, units: list[MemoryUnit]) -> PipelineBinding | None:

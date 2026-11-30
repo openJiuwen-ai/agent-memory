@@ -718,6 +718,21 @@ class CompositeDomainStore(DomainStore):
                 visible_units.append(unit)
         return visible_units
 
+    def edit_shared_profile(
+        self,
+        scope: Scope,
+        old_text: str,
+        new_text: str,
+        *,
+        profile_scopes: list[Scope],
+        access: StorageAccessContext | None = None,
+    ) -> list[MemoryUnit]:
+        """Edit the shared profile using the API-authorized scope collection."""
+        return self.edit_md_file(
+            scope, "USER.md", old_text, new_text, access=access,
+            collective_path="USER.md", profile_scopes=profile_scopes,
+        )
+
     def edit_md_file(
         self,
         scope: Scope,

@@ -281,6 +281,22 @@ class DomainStore(ABC):
         新 unit_id 返回。非文档模式抛 ``ValidationError``。
         """
 
+    def edit_shared_profile(
+        self,
+        scope: Scope,
+        old_text: str,
+        new_text: str,
+        *,
+        profile_scopes: list[Scope],
+        access: StorageAccessContext | None = None,
+    ) -> list[MemoryUnit]:
+        """Optionally edit USER.md across explicitly authorized agent scopes.
+
+        Implementations must validate the shared user boundary and update all
+        old copies atomically. Ordinary edit_md_file plugins remain compatible.
+        """
+        raise UnsupportedStorageCapabilityError("Shared profile editing is not supported")
+
     @abstractmethod
     def health(self) -> None:
         ...

@@ -76,6 +76,10 @@
 
 ## 行为铁律
 
+`DomainStore.edit_shared_profile` 是独立可选契约，默认抛能力不支持错误；
+CompositeDomainStore 将其委托到 USER.md 的授权集合编辑，普通插件的
+`edit_md_file` 签名保持不变。
+
 `_supersede_shadow_for_md` 按正文哈希选有效代表继承元数据，并逐条更新待失效副本；
 USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `profile_scopes` 时，
 才收集同 org/space/user/session 的其他 agent 副本，由影子索引单事务统一失效。`read_md_file` 在组装结果时检查生命周期。

@@ -144,10 +144,11 @@ def _evolver(
     llm: LLM | None = None,
     extractor_fails: bool = False,
     builder=None,
+    evolver_type=OrchestratingEvolver,
 ) -> OrchestratingEvolver:
     manager = make_storage(kv=kv)
     index = builder or ForwardIndexBuilder(manager)
-    return OrchestratingEvolver(
+    return evolver_type(
         extractor=_Extractor(derived, fail=extractor_fails),
         abstractor=_NoopAbstractor(),
         associator=_NoopAssociator(),
@@ -162,8 +163,12 @@ def _evolver(
 
 
 @pytest.mark.parametrize("dedup_enabled", [True, False])
-def test_extract_cannot_reintroduce_explicitly_edited_profile(tmp_path, dedup_enabled) -> None:
+@pytest.mark.parametrize("evolver_kind", ["orchestrating", "dynamic"])
+def test_extract_cannot_reintroduce_explicitly_edited_profile(
+    tmp_path, dedup_enabled, evolver_kind,
+) -> None:
     from jiuwen_memory.construction.evolver import EvolveMode
+    from jiuwen_memory.construction.evolver_impl.dynamic_evolver import DynamicEvolver
     from jiuwen_memory.construction.index_builder_impl.document_index_builder import (
         DocumentIndexBuilder,
     )
@@ -181,7 +186,9 @@ def test_extract_cannot_reintroduce_explicitly_edited_profile(tmp_path, dedup_en
     fresh = _unit("fresh", "用户喜欢游泳。", provenance=["src"])
     fresh.system_metadata.update(profile)
     evolver = _evolver(InMemoryKVStore(), derived=[replay, fresh], hits={},
-                       builder=DocumentIndexBuilder(domain))
+                       builder=DocumentIndexBuilder(domain),
+                       evolver_type=DynamicEvolver if evolver_kind == "dynamic"
+                       else OrchestratingEvolver)
     evolver._dedup_extract = dedup_enabled
 
     result = evolver.evolve([_unit("src", f"将{old}改为{new}")], EvolveMode.EXTRACT)

@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-11-26 |
+| 最近一次修订日期 | 2026-11-30 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md |
 ## Markdown 块更新契约
@@ -1093,3 +1093,11 @@ Swarm 内置 SDK 的经验文档模式将可用技能直接写入宿主技能库
 经验文档数据面按完整作用域读写，普通文档列表不合并经验条目。
 经验 Markdown 写正文列表；同目录隐藏元数据文件记录条目顺序、ID、作用域和重建索引所需字段。
 读取和重建时配对校验；可唯一匹配剩余条目的 Markdown 删除会同步移除索引。
+
+### 共享画像编辑的可选数据面契约
+
+`DomainStore.edit_shared_profile(scope, old_text, new_text, *, profile_scopes, access=None)`
+仅用于 API 逐个鉴权后的 USER.md 共享编辑。实现须校验同 org/space/user/session 边界、
+失效授权集合内的全部旧副本，并保证失败时不留下部分更新。默认实现抛
+`UnsupportedStorageCapabilityError`，不降级为单 Scope 编辑。RoutingDomainStore 委托
+活动数据面的同名契约。普通 `edit_md_file` 的原参数保持不变，Engine 不额外传实现私有参数。
