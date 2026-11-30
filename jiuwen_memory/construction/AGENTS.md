@@ -407,7 +407,7 @@ forward、hybrid、unified 不再提供条件更新（原仅服务角色记忆�
 内置日志 sink 使用隐私标记；明细构造使用惰性 callable。
 
 文档场景按配置装配 DocumentFactExtractor 和 TeamLlmExtractor。Team 使用共同的 Extractor
-契约，从已授权的来源单元及落点上下文提炼候选。通用 AgentLlmExtractor 与 ShadowDedup
+契约，从已授权的来源单元及落点上下文提炼候选；`TeamLlmExtractor` 区分长期写作/协作规则（`user_fact` 严格原文字面）与确认共识/角色分工（`experience`），兼容 `kind`/`label` 归一化及 `[ID: ...]` 剥壳；来源 ID 必须存在，证据必须是连续原文。模型响应无法解析或顶层不是数组时，按请求标识记录错误类别并报告抽取失败；合法空数组表示零候选。正常解析后记录请求标识、候选总数、接受数和丢弃原因计数（含超过上限的候选），无需记录正文和标题。通用 AgentLlmExtractor 与 ShadowDedup
 继续使用各自策略，Team 落点默认值由文档落点规则统一提供，详见 S05 和 F10。
 
 经验整理按实际经验输入分组，有新增有效经验或新增有害归因时运行；待处理作者清除也可触发。不以 curated_spaces 作白名单；新增空间的 repro_unit 在运行时解析。skill 默认关闭，旧逐空间配置仅兼容策略覆盖。

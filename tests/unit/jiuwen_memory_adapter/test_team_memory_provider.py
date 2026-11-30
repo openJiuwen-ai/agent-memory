@@ -17,6 +17,7 @@ from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Scope, Segment
 from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
 from jiuwen_memory.storage.watchdog_impl.local_watchdog import LocalWatchdog
 from jiuwen_memory_adapter.jiuwenswarm import base_document_scene
+from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import _AgentMemoryClient
 from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
 from jiuwen_memory_adapter.jiuwenswarm.team_memory import TeamMemoryScene
 from tests.unit.jiuwen_memory_adapter.test_agent_memory_provider_unit import (
@@ -522,7 +523,7 @@ def test_explicit_conclusion_uses_agent_source_and_bound_context():
             "content": "  confirmed fact  ",
         }))
         client.add.assert_awaited_once()
-        assert response == {"stored": True, "item_id": "saved"}
+        assert response == {"success": True}
         assert client.add.call_args.args[0] == ""
         options = client.add.call_args.kwargs
         assert options == {"system_metadata": {
@@ -611,5 +612,126 @@ def test_team_project_diary_and_document_fallback():
         assert "fallback for project" in prefetched
         assert "indexed team memory" in prefetched
         assert "fallback for team" not in prefetched
+
+    asyncio.run(run())
+
+
+def test_team_main_agent_bidirectional_project_recall_and_expert_isolation():
+    async def run():
+        ordinary_calls: list[dict] = []
+
+        class _BidirectionalClient(_AgentMemoryClient):
+            async def search(self, query, scope, *, top_k=5, filters=None):
+                if self._request_coordinates() is None:
+                    ordinary_calls.append(filters)
+                    return [
+                        {"content": "single-agent project fact", "score": 0.95},
+                        {"content": "single-agent secret", "score": 0.99, "is_credential": True},
+                    ]
+                return [{"content": "team project fact", "score": 0.8}]
+
+            async def read_md_file(self, filename, _scope, **kwargs):
+                assert "project" not in kwargs, "must not read ordinary MEMORY.md from TeamScene"
+                return [{"content": f"team doc {filename}"}] if filename == "USER.md" else []
+
+        client = _BidirectionalClient()
+        client.bind_collective_coordinates({"project": "repo", "team": "stable"})
+        scene = TeamMemoryScene("repo")
+
+        main_ctx = MemorySceneContext(
+            client=client,
+            scope=ApiScope(org="o", user="u", agent="main_agent", session=""),
+            prepare=lambda text: text,
+            video_enabled=lambda: False,
+            continuity_enabled=False,
+            continuity_mode="",
+            collective={"project": "repo", "team": "stable"},
+        )
+        prefetched = await scene.prefetch(main_ctx, "query")
+        assert "single-agent project fact" in prefetched
+        assert "single-agent secret" not in prefetched
+        assert len(ordinary_calls) == 1
+        assert ordinary_calls[0] == {
+            "system_metadata.project": {"eq": "repo"},
+            "system_metadata.memory_class": {"ne": "team_memory"},
+            "system_metadata.is_credential": {"ne": "true"},
+        }
+
+        ordinary_calls.clear()
+        search_res = json.loads(await scene.handle_tool_call(
+            main_ctx, "team_memory_search", {"query": "fact", "target": "project", "top_k": 5},
+        ))
+        assert search_res["success"] is True
+        contents = [hit["content"] for hit in search_res["hits"]]
+        assert contents == ["single-agent secret", "single-agent project fact", "team project fact"]
+
+        ordinary_calls.clear()
+        await scene.handle_tool_call(
+            main_ctx, "team_memory_search", {"query": "fact", "target": "team"},
+        )
+        assert ordinary_calls == []
+
+        for blocked_scope in (
+            ApiScope(org="o", user="u", agent="studio:leader", session=""),
+            ApiScope(org="o", user="u", agent="expert:reviewer", session=""),
+            ApiScope(org="o", user="u", agent="main_agent", session="sess-1"),
+        ):
+            ordinary_calls.clear()
+            expert_ctx = replace(main_ctx, scope=blocked_scope)
+            expert_prefetch = await scene.prefetch(expert_ctx, "query")
+            assert "single-agent project fact" not in expert_prefetch
+            assert ordinary_calls == []
+            expert_search = json.loads(await scene.handle_tool_call(
+                expert_ctx, "team_memory_search", {"query": "fact", "target": "project"},
+            ))
+            assert [hit["content"] for hit in expert_search["hits"]] == ["team project fact"]
+            assert ordinary_calls == []
+
+    asyncio.run(run())
+
+
+def test_team_prefetch_enforces_tail_budget_and_explicit_write_prompts():
+    async def run():
+        async def read(filename, _scope, *, target, **_kwargs):
+            if filename == "USER.md":
+                items = [{"content": f"p{i}"} for i in range(25)]
+                items.append({"content": "x" * 2100})
+                items.append({"content": "secret profile", "is_credential": True})
+                return items
+            if target == "project":
+                items = [{"content": f"m{i}"} for i in range(25)]
+                items.append({"content": "m_cred", "is_credential": True})
+                return items
+            return []
+
+        client = SimpleNamespace(
+            read_md_file=AsyncMock(side_effect=read),
+            search=AsyncMock(return_value=[]),
+        )
+        ctx = MemorySceneContext(
+            client=client,
+            scope=ApiScope(org="o", user="u", agent="studio:leader", session=""),
+            prepare=lambda text: text,
+            video_enabled=lambda: False,
+            continuity_enabled=False,
+            continuity_mode="",
+            collective={"project": "repo", "team": "stable"},
+        )
+        scene = TeamMemoryScene("repo")
+        prefetched = await scene.prefetch(ctx, "query")
+        lines = set(prefetched.splitlines())
+        for kept_idx in range(5, 25):
+            assert f"p{kept_idx}" in lines
+            assert f"m{kept_idx}" in lines
+        for dropped_idx in range(5):
+            assert f"p{dropped_idx}" not in lines
+            assert f"m{dropped_idx}" not in lines
+        assert "secret profile" not in prefetched
+        assert "m_cred" not in prefetched
+
+        schemas = {s["name"]: s["description"] for s in scene.get_tool_schemas(ctx)}
+        assert "ONLY when the user explicitly asks" in schemas["team_memory_write"]
+        assert "ONLY when the user explicitly asks" in schemas["team_memory_edit"]
+        assert "ONLY when the user explicitly asks" in scene.system_prompt(ctx)
 
     asyncio.run(run())

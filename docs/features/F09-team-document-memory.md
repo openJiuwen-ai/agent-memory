@@ -14,10 +14,10 @@
 
 ## 决策
 
-- 宿主创建 Team Provider，绑定稳定身份和项目、Team、Group 坐标。SDK 和 HTTP 共用对外工具行为。SDK 按文档根复用 Runtime、Watchdog 和 Shadow，每个 Provider 使用自己的请求绑定。HTTP 由服务端配置模型、文档根、索引和看门狗。
-- Team 共用四个工具：`team_memory_search`、`team_memory_write`、`team_memory_read` 和 `team_memory_edit`。显式提炼交给群体抽取。工具请求携带文档目标、文件名和正文范围，可信坐标由宿主提供。
-- `USER.md` 按用户归属读取和定位修订块。同一 org、space、user 和 session 内共享画像，修订沿用 SUPERSEDE 保留原归属。普通 Work/Code 的显式搜索和自动预取补充宿主绑定项目下已授权的项目条目。项目支持群体长期文档 `MEMORY.md` 和沿用的项目日期文档 `YYYY-MM-DD.md`。Team、Group 和个人经验支持各自的 `MEMORY.md`。项目日记复用日期文件和 Shadow 索引。Team 的日期入口读取群体项目日记和已有的普通项目日记。
-- 预取并行读取用户画像、项目与团队兜底文档及语义召回。项目与团队分别取语义命中，各自的搜索为空或失败时使用对应的已授权文档。某一维度已有语义命中时该维度采用命中内容。Group 和个人经验使用语义召回。后台回合只预取用户画像。
+- 宿主创建 Team Provider，绑定稳定身份和项目、Team、Group 坐标。SDK 和 HTTP 共用对外工具行为，面向 LLM 的显式读写工具统一返回 `{"success": true, ...}` 或 `{"success": false, "error": ...}`（去除写工具的 `stored`/`item_id`，显式检索透出客户端错误）；6 个写/改工具描述及系统提示词约定“仅在用户明确要求保存或修改/删除时调用”。Swarm 个人版内置 HTTP 服务以路由用户注册认证身份，未指定时使用 `developer`；普通工具与 Portal 使用配置的 `session_id`，默认空串。SDK 按文档根复用 Runtime、Watchdog 和 Shadow，每个 Provider 使用自己的请求绑定。HTTP 由服务端配置模型、文档根、索引和看门狗。
+- Team 共用四个工具：`team_memory_search`、`team_memory_write`、`team_memory_read` 和 `team_memory_edit`。显式提炼交给群体抽取；`TeamLlmExtractor` 区分长期写作/协作规则（`user_fact`）与团队共识/职责分工（`experience`）并增加不记忆豁免、`kind`/`label` 归一化、真实来源和连续原文证据校验。显式提炼遇到模型返回非法 JSON 或顶层非数组时返回失败，合法空数组和去重按零新增处理。抽取、落库日志按同一请求标识关联候选数、丢弃原因、去重数与写入数。工具请求携带文档目标、文件名和正文范围，可信坐标由宿主提供。
+- `USER.md` 按用户归属读取和定位修订块。同一 org、space、user 和 session 内共享画像，修订沿用 SUPERSEDE 保留原归属。普通 Work/Code 的显式搜索和自动预取补充宿主绑定项目下已授权的项目条目（按对应场景格式注入）；当 `scope.agent == "main_agent"` 且 `not scope.session` 且项目非空时，`TeamMemoryScene` 亦可在 `prefetch`（排除凭据，不做跨模式 `MEMORY.md` 全读兜底）和 `team_memory_search`（`target` 为空或 `"project"`）双向检索同项目单 Agent 记忆，同时保持固定专家身份严格隔离。项目支持群体长期文档 `MEMORY.md` 和沿用的项目日期文档 `YYYY-MM-DD.md`。Team、Group 和个人经验支持各自的 `MEMORY.md`。项目日记复用日期文件和 Shadow 索引。Team 的日期入口读取群体项目日记和已有的普通项目日记。
+- 预取并行读取用户画像、项目与团队兜底文档及语义召回；Work/Coding/Team 统一采用 `tail_within_budget(20, 2000)` 裁剪 `USER.md` 与 0 命中 `MEMORY.md` 兜底（Work 仅在 `project` 非空时兜底，跳过超长单条且排除凭据），Work 外层预算对齐 6s、内层预取默认 5s。某一维度已有语义命中时该维度采用命中内容。Group 和个人经验使用语义召回。Work 和 Team 后台回合只预取用户画像；单人 Coding 后台同时读取项目文档。
 - 文档读改按可信坐标和文档授权定位条目。编辑唯一匹配的正文段，使用 `SUPERSEDE` 记录版本关系，保留原作者、Scope、维度及分享状态。实际发起编辑的人记录在审计里。底层持锁重新校验原块和版本一致性。
 - Watchdog 沿用原有文件事件和增量对账。群体文档的目录规则可反查落点，并与 API 写入共用归属字段默认值。直接编辑磁盘时，Watchdog 按路径和同文件的既有 Scope 恢复能确定的字段。
 

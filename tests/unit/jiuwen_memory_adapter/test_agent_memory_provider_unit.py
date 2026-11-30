@@ -509,7 +509,7 @@ async def _assert_text_only_memory_works(provider: AgentMemoryMemoryProvider) ->
         result = json.loads(await provider.handle_tool_call(
             "agent_memory_conclude", {"conclusion": "Still stores text."},
         ))
-        assert result["item_id"]
+        assert result == {"success": True}
     finally:
         await provider.shutdown()
 
@@ -744,7 +744,7 @@ class TestSdkMode:
             assert ("agent_memory_video_submit" in schemas) is enabled
             assert ("agent_memory_video_status" in schemas) is enabled
             early = await provider.handle_tool_call("agent_memory_video_submit", {"uri": uri})
-            assert json.loads(early) == {"error": "provider not initialized"}
+            assert json.loads(early) == {"success": False, "error": "provider not initialized"}
             await provider.initialize(user_id="user", scope_id="tenant", session_id="")
             try:
                 assert provider.runtime is runtime
@@ -758,7 +758,7 @@ class TestSdkMode:
                     denied = json.loads(await provider.handle_tool_call(
                         "agent_memory_video_submit", {"uri": uri},
                     ))
-                    assert denied == {"error": "Video memory tools are disabled"}
+                    assert denied == {"success": False, "error": "Video memory tools are disabled"}
                     assert not list(tmp_path.rglob("MEMORY.md"))
                     return
                 for invalid_uri, reason in (
@@ -816,6 +816,7 @@ class TestSdkMode:
                 blocked = json.loads(await provider.handle_tool_call(
                     "agent_memory_video_submit", submit_args,
                 ))
+                assert blocked["success"] is False
                 assert blocked["code"] == "video_ingest_conflict"
                 assert job_id in blocked["error"] and "reconcile" in blocked["error"]
                 assert "agent_memory_video_status" in blocked["error"]
@@ -839,8 +840,7 @@ class TestSdkMode:
                         "agent_memory_conclude", {"conclusion": "用户偏好深色主题"}
                     )
                 )
-                assert result["result"] == "Fact stored."
-                assert result["item_id"]
+                assert result == {"success": True}
 
                 client = provider._client
                 assert provider.runtime is client._runtime
@@ -945,21 +945,28 @@ class TestSdkMode:
                         {"query": "部署经验", "category": "other"},
                     )
                 )
-                assert result["result"] == "No relevant experience found.", result
+                assert result == {"success": True, "results": [], "count": 0}, result
             finally:
                 await provider.shutdown()
 
         asyncio.run(_run())
 
 
-    def test_prefetch_forwards_project_to_search_filters(self):
+    def test_prefetch_forwards_project_to_search_filters(self, tmp_path):
+        config = tmp_path / "memory.json"
+        config.write_text('{"globals": {"write_document": false}}', encoding="utf-8")
+
         async def _run() -> None:
             provider = AgentMemoryMemoryProvider(
+                config_path=str(config),
+                collective_coordinates={"project": "proj-a"},
                 security_provider=_security_provider(
                     ApiScope(org="tenant-sdk", user="sdk-prefetch-user"), role=Role.ROOT
                 ),
             )
-            await provider.initialize(user_id="sdk-prefetch-user", scope_id="tenant-sdk")
+            await provider.initialize(
+                user_id="sdk-prefetch-user", scope_id="tenant-sdk", session_id="",
+            )
             try:
                 seen: list[dict | None] = []
                 original = provider._client.search
@@ -975,6 +982,10 @@ class TestSdkMode:
                 assert seen[0]["system_metadata.project"] == {"eq": "proj-a"}, seen[0]
                 assert "system_metadata.project" not in seen[1], seen[1]
                 assert "system_metadata.project" not in seen[2], seen[2]
+                result = json.loads(await provider.handle_tool_call(
+                    "agent_memory_search", {"query": "部署区域", "project": "proj-a"},
+                ))
+                assert result["success"] is True and result["count"] == 0, result
             finally:
                 await provider.shutdown()
 
@@ -999,7 +1010,7 @@ class TestSdkMode:
                     stored = json.loads(
                         await provider.handle_tool_call("agent_memory_conclude", args)
                     )
-                    assert stored.get("result") == "Fact stored.", stored
+                    assert stored == {"success": True}, stored
 
                 same = await provider.prefetch("部署区域", project="proj-a")
                 assert "杭州" in same, f"同项目会话应召回项目内记忆: {same!r}"
@@ -1074,7 +1085,7 @@ class TestSdkMode:
                     stored = json.loads(await provider.handle_tool_call(
                         "agent_memory_conclude", {"conclusion": path_fact, "project": "KVCache"},
                     ))
-                    assert stored.get("result") == "Fact stored.", stored
+                    assert stored == {"success": True}, stored
                 else:
                     await provider.sync_turn(path_fact, "记下了。", project="KVCache")
                 assert path_fact in await provider.prefetch(path_fact, project="KVCache")
@@ -1326,7 +1337,7 @@ def test_sdk_write_error_reaches_tool_without_breaking_sync(
             tool = "team_memory_write" if scene == "team" else "agent_memory_conclude"
             field = "content" if scene == "team" else "conclusion"
             result = json.loads(await provider.handle_tool_call(tool, {field: "A durable fact"}))
-            assert result == {"error": expected}
+            assert result == {"success": False, "error": expected}
             caplog.clear()
             assert await provider.sync_turn("A durable fact", "Understood", sources=[{
                 "id": "user", "role": "user", "text": "A durable fact",
@@ -1349,7 +1360,8 @@ def test_sdk_write_error_reaches_tool_without_breaking_sync(
     ("model", "Memory model request failed (upstream HTTP 405).", 0),
     ("model_timeout", "Memory model request timed out.", 0),
     ("html_error", "Memory write failed: HTTP 502.", 1),
-    ("invalid_json", "Memory write failed; write outcome is unknown.", 1),
+    ("invalid_json", "Memory add returned invalid JSON; write outcome is unknown.", 1),
+    ("malformed", "Memory add returned invalid memory units.", 0),
     ("empty", "", 0),
 ])
 @pytest.mark.parametrize("scene", ["agent", "team"])
@@ -1383,6 +1395,8 @@ def test_http_write_error_reaches_tool_and_preserves_breaker(
             return httpx.Response(503, json={"error": "BackendError"})
         if case == "html_error":
             return httpx.Response(502, text="private proxy details")
+        if case == "malformed":
+            return httpx.Response(200, json={"unexpected": "result"})
         if case == "invalid_json":
             return httpx.Response(200, text="invalid JSON")
         return httpx.Response(200, json=[])
@@ -1404,16 +1418,25 @@ def test_http_write_error_reaches_tool_and_preserves_breaker(
             field = "content" if scene == "team" else "conclusion"
             result = json.loads(await provider.handle_tool_call(tool, {field: "A durable fact"}))
             if expected:
-                assert result == {"error": expected}
-            elif scene == "team":
-                assert result == {"stored": False, "item_id": None}
+                assert result == {"success": False, "error": expected}
             else:
-                assert result == {"result": "Fact stored (deduped, no new unit)."}
+                assert result == {"success": True}
             assert client._consecutive_failures == failures
             assert timeouts == [("/v1/add", 300.0)]
             if case in {"timeout", "connect", "http_error", "html_error", "invalid_json"}:
                 assert await client._post_verb("search", {}) is None
                 assert timeouts[-1] == ("/v1/search", 30.0)
+            if case in {"timeout", "malformed", "invalid_json"}:
+                for verb in ("read_md_file", "edit_md_file"):
+                    args = ("old", "new") if verb == "edit_md_file" else ()
+                    message = {
+                        "malformed": "invalid memory units", "invalid_json": "invalid JSON",
+                        "timeout": "write outcome is unknown" if args else "request timed out",
+                    }[case]
+                    with pytest.raises(AgentMemoryClientError, match=message):
+                        await getattr(client, verb)("MEMORY.md", provider.bound_scope(), *args)
+                if case == "malformed":
+                    return
             if expected:
                 caplog.clear()
                 assert await provider.sync_turn("A durable fact", "Understood", sources=[{
@@ -2707,10 +2730,11 @@ class TestCredentialIsolationAndProfileOverflow:
             SEARCH_SCHEMA,
         )
 
-        search_desc = SEARCH_SCHEMA["description"]
-        assert "搜索长期记忆" in search_desc and "凭据与授权码" in search_desc
-        assert "读取记忆文档" in READ_MD_SCHEMA["description"]
-        assert "修改或更正已有记忆" in EDIT_MD_SCHEMA["description"]
+        for schema in (SEARCH_SCHEMA, READ_MD_SCHEMA, CONCLUDE_SCHEMA, EDIT_MD_SCHEMA):
+            assert not any("\u4e00" <= char <= "\u9fff" for char in schema["description"])
+        assert "credentials" in SEARCH_SCHEMA["description"]
+        assert "USER.md" in READ_MD_SCHEMA["description"]
+        assert "old_text" in EDIT_MD_SCHEMA["description"]
 
         project_desc = SEARCH_SCHEMA["parameters"]["properties"]["project"]["description"]
         assert "plus cross-project memories" not in project_desc
@@ -2720,7 +2744,6 @@ class TestCredentialIsolationAndProfileOverflow:
         conclude_desc = CONCLUDE_SCHEMA["description"]
         assert "directly stated or explicitly confirmed by the user" in conclude_desc
         assert "historical session logs" in conclude_desc
-        assert "记录新的长期记忆" in conclude_desc
 
         provider = AgentMemoryMemoryProvider()
         prompt = provider.system_prompt_block()
@@ -2785,14 +2808,14 @@ class TestCredentialIsolationAndProfileOverflow:
         assert "授权码 abcd1234" not in block
         assert "泄露的凭据" not in block
         assert len(search_calls) == 2
-        assert search_calls[0]["filters"]["system_metadata.project"] == {"eq": "proj-a"}
-        assert search_calls[0]["filters"]["system_metadata.is_credential"] == {"ne": "true"}
-        assert search_calls[1]["filters"] == {
+        filters = [call["filters"] for call in search_calls]
+        assert _recall_filters("proj-a") in filters
+        assert {
             "tier": {"in": ["semantic", "core", "procedural"]},
             "system_metadata.memory_class": {"eq": "user_profile"},
             "system_metadata.is_credential": {"ne": "true"},
             "unit_id": {"not_in": [f"p{i}" for i in range(5, 25)]},
-        }
+        } in filters
 
     @staticmethod
     def test_work_prefetch_skips_overflow_search_when_profile_within_budget():
@@ -3818,6 +3841,150 @@ class TestCredentialIsolationAndProfileOverflow:
         ]
         assert len(project_filters) == 1
         assert project_filters[0].get("system_metadata.is_credential") == {"ne": "true"}
+        assert "\n- 项目共享架构约定" in rendered
+
+    @staticmethod
+    def test_work_prefetch_project_fallback_and_explicit_write_prompts():
+        provider = AgentMemoryMemoryProvider()
+        provider._initialized = True
+        read_calls: list[dict] = []
+
+        async def recall():
+            started = asyncio.Barrier(2)
+
+            class _FallbackClient:
+                @staticmethod
+                async def search(_query, _scope, *, top_k=10, filters=None):
+                    await started.wait()
+                    return []
+
+                @staticmethod
+                async def read_md_file(md_filename, _scope, *, project="", **_kwargs):
+                    if md_filename == "USER.md":
+                        await started.wait()
+                    read_calls.append({"filename": md_filename, "project": project})
+                    if md_filename == "MEMORY.md" and project == "proj-x":
+                        items = [{"content": f"proj-item-{i}"} for i in range(25)]
+                        items.append({"content": "proj-secret", "is_credential": True})
+                        return items
+                    return [{"content": "user pref"}]
+
+            provider._client = _FallbackClient()
+            async with asyncio.timeout(15):
+                with_project = await provider.prefetch("question", project="proj-x")
+                read_calls.clear()
+                without_project = await provider.prefetch("question")
+            return with_project, without_project
+
+        out_with_proj, out_no_proj = asyncio.run(recall())
+        lines = set(out_with_proj.splitlines())
+        assert "- user pref" in lines
+        assert "- proj-item-24" in lines
+        assert "- proj-item-5" in lines
+        assert "- proj-item-0" not in lines
+        assert "proj-secret" not in out_with_proj
+
+        assert out_no_proj == "## AgentMemory Memory\n- user pref"
+        assert all(c["filename"] != "MEMORY.md" for c in read_calls)
+
+        schemas = {s["name"]: s["description"] for s in provider.get_tool_schemas()}
+        assert "ONLY call this tool when the user explicitly asks" in schemas[
+            "agent_memory_conclude"
+        ]
+        assert "ONLY call this tool when the user explicitly asks" in schemas[
+            "agent_memory_edit_md_file"
+        ]
+        assert "ONLY when the user explicitly asks" in provider.system_prompt_block()
+
+    @staticmethod
+    def test_explicit_search_errors_and_collective_document_http_scope():
+        from agent_memory_provider import _AgentMemoryClient
+
+        httpx = pytest.importorskip("httpx")
+
+        async def _run() -> None:
+            provider = AgentMemoryMemoryProvider(base_url="http://memory.test", managed_http=True)
+            client = provider._ensure_client()
+            default_scope = ApiScope(org="o", user="__default__", agent="main_agent", session="")
+            assert client._scope_payload(default_scope)["session"] == ""
+            alice_scope = ApiScope(org="o", user="alice", agent="main_agent", session="")
+            assert client._scope_payload(alice_scope)["session"] == ""
+            custom_scope = ApiScope(org="o", user="alice", agent="main_agent", session="custom")
+            assert client._scope_payload(custom_scope)["session"] == "custom"
+            external = _HttpClient("http://memory.test")
+            assert external._scope_payload(default_scope)["session"] == "__default__"
+            external.collective_document = True
+            assert external._scope_payload(custom_scope)["session"] == "alice"
+
+            def _boom(request):
+                raise httpx.ConnectError("down", request=request)
+
+            provider = AgentMemoryMemoryProvider(base_url="http://memory.test")
+            async with httpx.AsyncClient(
+                base_url="http://memory.test", transport=httpx.MockTransport(_boom),
+            ) as http:
+                client._http = http
+                client._is_initialized = True
+                provider._client = client
+                provider._initialized = True
+
+                err = json.loads(await provider.handle_tool_call(
+                    "agent_memory_search", {"query": "anything"},
+                ))
+                assert err == {
+                    "success": False,
+                    "error": "Unable to connect to the memory service.",
+                }
+                assert await provider.prefetch("anything") == ""
+
+            inproc = _InProcessClient(
+                None,
+                security_provider=_security_provider(ApiScope(org="o", user="u")),
+                manage_configuration=False,
+            )
+            try:
+                inproc._api = SimpleNamespace(
+                    search=Mock(side_effect=RuntimeError("internal secret traceback")),
+                )
+                with pytest.raises(AgentMemoryClientError, match="Memory search failed"):
+                    await inproc.search("q", default_scope)
+            finally:
+                await inproc.close()
+
+            code_provider = AgentMemoryMemoryProvider(
+                scene="code", project="alpha", collective_coordinates={"project": "alpha"},
+            )
+            code_provider._session_id = ""
+            code_provider._initialized = True
+
+            class _CodeSuppClient(_AgentMemoryClient):
+                @staticmethod
+                async def search(_query, _scope, *, top_k=10, filters=None):
+                    _ = top_k
+                    if (filters or {}).get("system_metadata.collective_destination") == {
+                        "eq": "project",
+                    }:
+                        if _query == "failed":
+                            raise AgentMemoryClientError("Shared search unavailable")
+                        return [{"content": "shared project guideline"}]
+                    return [{"content": "ordinary coding guideline"}]
+
+                @staticmethod
+                async def read_md_file(_filename, _scope, **_kwargs):
+                    return []
+
+            code_provider._client = _CodeSuppClient()
+            explicit_error = json.loads(await code_provider.handle_tool_call(
+                "agent_memory_coding_memory_search", {"query": "failed"},
+            ))
+            assert explicit_error == {"success": False, "error": "Shared search unavailable"}
+            assert "ordinary coding guideline" in await code_provider.prefetch("failed")
+            code_rendered = await code_provider.prefetch("guideline")
+            assert "## Project memory\nordinary coding guideline\nshared project guideline" in (
+                code_rendered
+            )
+
+        asyncio.run(_run())
 
 
 @pytest.mark.parametrize("explicit", [False, True])
@@ -3850,7 +4017,7 @@ def test_http_model_failures_do_not_block_reads(explicit, failure, caplog):
             for _ in range(5):
                 if explicit:
                     with pytest.raises(AgentMemoryClientError, match="Memory model"):
-                        await client._post_verb("add", {}, raise_on_write_error=True)
+                        await client._post_verb("add", {}, write=True, raise_on_error=True)
                 else:
                     assert await client._post_verb("add", {}) is None
                 assert client._consecutive_failures == 0
