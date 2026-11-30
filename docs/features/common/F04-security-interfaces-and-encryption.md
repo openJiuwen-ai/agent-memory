@@ -900,6 +900,18 @@ memory、其他模型协议、持久化/分布式审批和外部历史导入；�
 安装、配置、示例和可复现验收入口见
 [插件 README](../../../jiuwen_memory_adapter/agent_security/README.md)。
 
+### 11.1 文档记忆凭据预取隔离（`is_credential`）
+
+针对文档语义记忆中授权码、口令、密码、密钥、令牌、带密码连接串与预签名链接被默认预取带入无关会话上下文的风险（#313 / #363），系统建立内核级 `system_metadata.is_credential` 预取隔离边界：
+
+- **内核保留与防盲继承**：`is_credential` 纳入 `KERNEL_SYSTEM_METADATA_KEYS` 与 `_NON_PROPAGATED_SYSTEM_METADATA_KEYS`——外部写入/更新入参禁止伪造或改写撤标，通用 `inherited_system_metadata` 不盲目传播该键；过滤与索引投影统一将布尔 `True` 与大小写/空白不敏感 `"true"` 归一为 `"true"`，其余与缺失视为非凭据。
+- **全链路隔离边界**：
+  - 抽取与落盘：`AgentLlmExtractor`（含文档模式子类）将凭据统一标 `is_credential="true"` 并收口至 `long_term_memory`（绝不写入 `USER.md`）；不做逐条凭据重判的派生抽取路径在任一源带凭据时显式保留该标记。
+  - 去重、演进、抽象与建树：所有去重/演进实现隔离凭据与非凭据及 `user_profile`/`daily_memory`；`Evolver` 在公共整合编排边界统一排除凭据输入并做出口溯源兜底，保证替换任意 `Abstractor` 插件均满足 S09 §7/§11 安全不退化；层次建树入口过滤未挂父凭据叶节点并在父节点构建时保守回写。
+  - 编辑与手工同步：`edit_md_file` 对齐编辑及跨块兜底、以及 `LocalWatchdog` 手工编辑同步均在替换含凭据旧块（或看门狗无法查回旧块确认分类）时保留/保守标记 `is_credential="true"`（纯追加不误标）。
+  - 预取与显式检索：Work / Coding / Team 及 `AgentMemoryMemoryProvider` 通用预取统一排除 `is_credential="true"` 并附客户端真值归一兜底过滤；显式按需检索（如 `agent_memory_search`）保留可查能力。
+- **与 F04 其他安全能力的分工**：`is_credential` 仅负责文档记忆流水线内的默认预取隔离，不替代本页 §5 静态加密、§9 隐私分级与可逆脱敏，也不替代 §11 MindVault SDK 的运行时外发审批；具体抽取提示词与三层分流决策见 [F09-agent-llm-extractor.md](../construction/F09-agent-llm-extractor.md)。
+
 ## 验证要求
 
 安全能力验收以行为契约为准，不以测试总数作为全部问题闭环的证明。至少覆盖：
@@ -962,6 +974,7 @@ memory、其他模型协议、持久化/分布式审批和外部历史导入；�
   先评审契约，设计/取舍仍维护本页，不再新建安全 feature。
 - 外部审计锚点尚未实装；KMS/Vault/HSM、跨重启轮换、OAuth
   资源服务器和分布式限流/公平配额都不能作为本分支已完成能力。
+- 文档记忆凭据自动打标（`is_credential`）当前仅覆盖 `AgentLlmExtractor` 及其子类抽取链；`DynamicLLMExtractor`、`ExperienceExtractor`、`VideoMemoryExtractor` 与 `TeamLlmExtractor` 暂不含凭据判定逻辑，装配这些抽取器时不会自动打标隔离。`is_credential` 属文档语义记忆内的过渡预取隔离标记，长期更彻底方案是将明文凭据移出语义记忆，交由独立凭据库或结合本页 §5/§9 能力管理。
 
 接续写入身份保护：公开写入和更新拒绝 continuity_* 系统元数据前缀，调用方不能借此伪造连接来源或控制隐藏/演进行为。仅已授权接续入口通过私有写路径生成这些字段，仍执行统一 WRITE、空间可写、作者归属及审计；显式 event_time 是业务时间声明，不作为可信来源证明。
 

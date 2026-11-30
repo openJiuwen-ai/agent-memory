@@ -16,7 +16,9 @@ from .hierarchy import HierarchyRef
 from .scope import Scope
 
 MetadataValueType = str | int | float | bool | None | list[str]
-_NON_PROPAGATED_SYSTEM_METADATA_KEYS = frozenset({"infer", "procedural", "middle"})
+_NON_PROPAGATED_SYSTEM_METADATA_KEYS = frozenset(
+    {"infer", "procedural", "middle", "is_credential"}
+)
 
 # 来源标识（重要度 F12）：``system_metadata[ORIGIN_KEY]`` 二态。原文由接入层默认写 original，
 # 派生记忆由产出算子自己写 inferred——不靠继承，故不进上面的不传播键清单。
@@ -357,6 +359,8 @@ KERNEL_SYSTEM_METADATA_KEYS = frozenset(
         # 未启用判定的写入路径不写该键。它是落点断言的唯一稳定判据——派生记忆的
         # content 是模型产物、措辞不保证逐次一致，按内容等值匹配不成立
         "memory_class",
+        # 凭据隔离标记（#313）：仅由内核抽取/合并路径写入 "true"，禁止外部通过入参伪造或改写撤销隔离
+        "is_credential",
         # -- 冲突巩固（F10）：settled 判据与巩固轮次对账依据，由内核写入 ---------
         CONSOLIDATION_RUN_ID_KEY,
         CONSOLIDATION_DONE_AT_KEY,
