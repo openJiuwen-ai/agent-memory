@@ -15,7 +15,7 @@ import json
 import pytest
 
 from jiuwen_memory.common.llm.base import LlmProducer
-from jiuwen_memory.common.type_def import MEMORY_CLASS_KEY, MemoryTier
+from jiuwen_memory.common.type_def import MD_TITLE_KEY, MEMORY_CLASS_KEY, MemoryTier
 from jiuwen_memory.config import AssemblyContext
 from jiuwen_memory.construction.base import ExtractContext
 from jiuwen_memory.construction.common import importance_category_prompt
@@ -637,7 +637,7 @@ def test_generic_extractor_does_not_select_policy_from_app_metadata():
 def test_team_extractor_uses_authorized_destinations_in_one_model_request():
     team_responsibility = "Ada is responsible for reviewing this team's schema changes."
     user_preference = "I prefer written handoffs."
-    agent_method = "Validate column defaults before applying a migration."
+    agent_method = "迁移前核对列默认值。"
     source = create_test_unit("source", f"{team_responsibility} {user_preference}")
     source.system_metadata["source_role"] = "user"
     assistant_guess = "The user prefers voice handoffs."
@@ -650,8 +650,8 @@ def test_team_extractor_uses_authorized_destinations_in_one_model_request():
          "kind": "user_fact", "destination": "user_profile"},
         {"content": assistant_guess, "source_id": "assistant", "evidence": assistant_guess,
          "kind": "user_fact", "destination": "user_profile"},
-        {"content": agent_method, "source_id": "assistant", "evidence": agent_method,
-         "kind": "experience", "destination": "agent", "label": "lesson"},
+        {"content": agent_method, "title": "迁移检查", "source_id": "assistant",
+         "evidence": agent_method, "kind": "experience", "destination": "agent", "label": "lesson"},
         {"content": agent_method, "source_id": "assistant", "evidence": agent_method,
          "kind": "experience", "destination": "personal", "label": "lesson"},
     ]
@@ -670,6 +670,9 @@ def test_team_extractor_uses_authorized_destinations_in_one_model_request():
     ]
     assert len(model.calls) == 1
     instructions = model.calls[0][0].content
+    assert units[-1].system_metadata[MD_TITLE_KEY] == "迁移检查"
+    assert "content and title in the same language as" in instructions
+    assert "Never translate" in instructions
     assert "one candidate per independent item" in instructions
     assert "exclude unrelated claims from the quote" in instructions
     assert "Select at most one label" in instructions

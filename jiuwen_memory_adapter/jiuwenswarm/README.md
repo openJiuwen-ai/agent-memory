@@ -7,7 +7,7 @@
 
 SDK 必须注入可信 `security_provider`，文档目录由 `markdown_store.default.params.root` 指定。HTTP 必须使用已启用文档记忆、可正常认证的服务。两种方式都复用原 MemoryAPI，不新增 search/evolve 平行接口。
 
-Swarm 宿主的 Jiuwen 路线中，Work/Code/Team 统一使用配置 memory.builtin.jiuwen.agent_id，缺省 main_agent，运行名称不覆盖它。SDK 中，相同 org/user/space 和配置身份可跨模式共享 USER.md，自定义助手名称不同也共享；不同配置身份仍按 Scope 查询隔离，项目记忆按 project 筛选。session 沿用配置（默认空字符串），不强制覆盖；共用文档根不会合并身份。独立使用 Provider 时，agent_id 仍由调用方传入，内核不固定其值。默认 main_agent 兼容原默认身份；已有显式 agent_id 仍优先，不自动覆盖或合并旧身份数据。
+Swarm 的 Work/Code 使用配置的 `memory.builtin.jiuwen.agent_id`，默认 `main_agent`，记忆会话沿用 `session_id`。Team 使用宿主绑定的成员身份和空记忆会话。SDK 中同一作用域可跨 Work/Code 共享 `USER.md`，项目记忆按 project 筛选。独立使用 Provider 时，调用方传入 `agent_id`。
 
 
 ## 写入等待与错误处理
@@ -53,8 +53,8 @@ Code 工具统一使用前缀 `agent_memory_coding_memory_`，不接受旧 Work 
 | `read` | `md_filename`；`offset`、`limit` | 读取 USER.md、MEMORY.md 或 YYYY-MM-DD.md；行号从 1 开始 |
 | `edit` | `md_filename`、`old_text`、`new_text` | 唯一文本替换；零次或多次匹配报错 |
 
-USER.md 固定使用空 project，其他文件使用当前项目。write 失败返回 error，
-抽取为空或去重返回 `stored=false`，有新单元才返回 `stored=true`。
+USER.md 固定使用空 project，其他文件使用当前项目。write 调用成功返回 `success: true`，
+包括正常抽取为空或去重的情况。调用失败返回 `success: false` 和 `error`。
 
 `prefetch` 并行读取 USER.md 与项目 MEMORY.md；普通请求同时搜索项目，默认 `top_k=5`。
 项目搜索为空、失败或超过 5 秒时，使用已读取的 MEMORY.md；背景请求只读文档。
@@ -129,8 +129,9 @@ memory:
 Work 和 Code 共用这组服务配置。四个 Coding 工具分别调用 `/v1/read_md_file`、
 `/v1/add`、`/v1/edit_md_file`、`/v1/search`；回合后同步同样调用 `/v1/add`。
 
-HTTP 沿用现有身份映射：org/user 取 identity_org/identity_user，agent 取配置 agent_id（默认 main_agent），
-session 取 user_id，space 为空；scope_id 和原 session_id 不原样传输。
+Swarm 个人版内置 HTTP 服务从路由配置 `user_id` 确定认证用户，未配置、空值或 `__default__` 使用 `developer`。
+普通 Work/Code 工具和 Portal 原样使用记忆 `session_id`，默认空串。独立 HTTP 服务沿用 `identity_org` 和
+`identity_user` 认证及原有逻辑用户到 session 的映射。
 同一认证身份、user_id 和配置 agent_id 下画像跨 Work/Code/Team 共享，项目事实仍按 project 隔离。
 不能把更换 user_id 当作完整的多用户查询隔离：影子搜索跨 session，用户边界应由认证身份区分。
 切换 SDK/HTTP 不自动迁移数据或上传本地 Markdown。

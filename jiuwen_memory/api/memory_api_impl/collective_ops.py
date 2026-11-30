@@ -18,6 +18,7 @@ from jiuwen_memory.common.errors import (
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.security.authorization.collective_read import COLLECTIVE_MEMBER_LIMIT
 from jiuwen_memory.common.security.authorization.scope_rules import PrincipalPath, scope_covers
+from jiuwen_memory.common.security.request_context import reset_request_id, set_request_id
 from jiuwen_memory.common.security.space_decision import ATTR_PRINCIPAL_PATH
 from jiuwen_memory.common.security.types import (
     Action,
@@ -140,18 +141,28 @@ class CollectiveOpsMixin:
             if scope.user and any(s.system_metadata["source_role"] == "user" for s in segments):
                 destinations["user_profile"] = scope.user
         if not destinations or not segments:
+            _logger.info(
+                "Collective add request_id=%s sources=%d destinations=%d accepted=0 written=0",
+                security.request_id, len(segments), len(destinations),
+            )
             return []
-        candidates = await self._run_blocking(
-            ExecutorLane.LLM, self._collective_extractor, segments, destinations,
-        )
+        token = set_request_id(security.request_id)
+        try:
+            candidates = await self._run_blocking(
+                ExecutorLane.LLM, self._collective_extractor, segments, destinations,
+            )
+        finally:
+            reset_request_id(token)
         author = (
             self._resource_principal(security, Action.WRITE, scope)
             if security.auth.delegation_id else scope
         )
         written = []
+        deduplicated = skipped_member = skipped_destination = 0
         for candidate in candidates:
             destination = candidate.system_metadata.get("collective_destination")
             if destination not in destinations:
+                skipped_destination += 1
                 continue
             key = destinations[destination]
             target = scope
@@ -161,6 +172,7 @@ class CollectiveOpsMixin:
             elif destination in coordinates:
                 dimension = Dimension(scope.org, scope.space, destination, key)
                 if dimension not in members.active_dimensions(scope):
+                    skipped_member += 1
                     continue
             if destination == "project" and candidate.system_metadata.get("memory_class") == "daily_memory":
                 metadata["memory_class"] = "daily_memory"
@@ -172,6 +184,7 @@ class CollectiveOpsMixin:
                 unit = MemoryUnit(scope=target, segments=[Segment(content=candidate.content)],
                                   system_metadata=metadata)
                 if await self._run_blocking(ExecutorLane.IO, self._collective_dedup, unit):
+                    deduplicated += 1
                     continue
             written.extend(await self._commands.write(
                 candidate.content, target, Modality.TEXT, tags=tags,
@@ -179,6 +192,12 @@ class CollectiveOpsMixin:
                 occurred_at=occurred_at, event_time=event_time,
             ))
         self._log(security.auth.actor, "add", target_scope=scope, detail=auth)
+        _logger.info(
+            "Collective add request_id=%s accepted=%d written=%d deduplicated=%d "
+            "skipped_member=%d skipped_destination=%d",
+            security.request_id, len(candidates), len(written), deduplicated,
+            skipped_member, skipped_destination,
+        )
         return written
 
     def _require_collective_subject(

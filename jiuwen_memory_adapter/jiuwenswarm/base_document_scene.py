@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
 
 logger = logging.getLogger(__name__)
 RECALL_TIMEOUT = 5.0
+DEFAULT_INJECT_MAX_ITEMS = 20
+DEFAULT_INJECT_MAX_CHARS = 2000
 _IS_CREDENTIAL_FILTER_FIELD = "system_metadata.is_credential"
 
 
@@ -74,6 +76,32 @@ def _excludes_credentials(filters: Mapping[str, Any] | None) -> bool:
     return False
 
 
+def tail_within_budget(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    max_items: int = DEFAULT_INJECT_MAX_ITEMS,
+    max_chars: int = DEFAULT_INJECT_MAX_CHARS,
+) -> list[dict[str, Any]]:
+    """Keep the newest non-credential items within item and character budgets."""
+    safe_items = [
+        dict(item)
+        for item in items or ()
+        if isinstance(item, Mapping) and item.get("content") and not is_credential_item(item)
+    ]
+    kept: list[dict[str, Any]] = []
+    used = 0
+    for item in reversed(safe_items):
+        size = len(str(item.get("content", "")))
+        if len(kept) >= max_items:
+            break
+        if used + size > max_chars:
+            continue
+        kept.append(item)
+        used += size
+    kept.reverse()
+    return kept
+
+
 class BaseDocumentScene:
     """Reuse document mechanics without inheriting another scene's tools or policy."""
 
@@ -92,7 +120,15 @@ class BaseDocumentScene:
         return self.project
 
     @classmethod
-    async def search_project_memory(cls, context, query, *, top_k, filters, project):
+    async def search_project_memory(
+        cls,
+        context,
+        query,
+        *,
+        top_k,
+        filters,
+        project,
+    ):
         """Keep ordinary search semantics while adding an authenticated project recall."""
         exclude_credentials = _excludes_credentials(filters)
         supplement = cls.project_recall(
@@ -102,7 +138,12 @@ class BaseDocumentScene:
             top_k=top_k,
             exclude_credentials=exclude_credentials,
         )
-        ordinary = context.client.search(query, context.scope, top_k=top_k, filters=filters)
+        ordinary = context.client.search(
+            query,
+            context.scope,
+            top_k=top_k,
+            filters=filters,
+        )
         if supplement is None:
             hits = await ordinary
             if exclude_credentials:
@@ -158,23 +199,23 @@ class BaseDocumentScene:
         if exclude_credentials:
             filters[_IS_CREDENTIAL_FILTER_FIELD] = {"ne": "true"}
         with context.client.collective_request({"project": project}):
-            hits = await cls._bounded(
-                context.client.search(query, context.scope, top_k=top_k, filters=filters),
-                operation="project search",
-            )
+            hits = await context.client.search(query, context.scope, top_k=top_k, filters=filters)
         if exclude_credentials:
             return [hit for hit in hits if not is_credential_item(hit)]
         return hits
 
     @classmethod
     async def prefetch_with_profile(cls, client: Any, scope: Any, *recalls: Any) -> list:
-        profile = cls._bounded(client.read_md_file("USER.md", scope, target="profile"))
+        profile = cls.bounded_recall(client.read_md_file("USER.md", scope, target="profile"))
         return await asyncio.gather(profile, *recalls)
 
     @staticmethod
-    async def _bounded(awaitable: Any, *, operation: str = "") -> list:
+    async def bounded_recall(
+        awaitable: Any, *, operation: str = "", timeout: float | None = None,
+    ) -> list:
         try:
-            return await asyncio.wait_for(awaitable, timeout=RECALL_TIMEOUT) or []
+            budget = RECALL_TIMEOUT if timeout is None else timeout
+            return await asyncio.wait_for(awaitable, timeout=budget) or []
         except Exception as exc:
             location = f" ({operation})" if operation else ""
             logger.warning("Document memory prefetch failed%s: %s", location, type(exc).__name__)

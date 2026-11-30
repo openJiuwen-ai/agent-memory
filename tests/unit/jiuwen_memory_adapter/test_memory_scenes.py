@@ -40,7 +40,7 @@ def test_sdk_work_code_coexist_and_close_independently(tmp_path, close_first):
                 user_id="user", scope_id="org", agent_id="same-agent", session_id="",
             ) for provider in providers.values()))
             results = await asyncio.gather(write("agent", "Work fact"), write("code", "Code fact"))
-            assert all(result.get("item_id") for result in results)
+            assert all(result == {"success": True} for result in results)
             assert "Work fact" in (tmp_path / "memory/work-project/MEMORY.md").read_text()
             assert "Code fact" in (tmp_path / "memory/code-project/MEMORY.md").read_text()
             work = await providers["agent"].prefetch("fact", project="work-project")
@@ -50,7 +50,7 @@ def test_sdk_work_code_coexist_and_close_independently(tmp_path, close_first):
 
             await providers[close_first].shutdown()
             survivor = "code" if close_first == "agent" else "agent"
-            assert (await write(survivor, "survivor fact")).get("item_id")
+            assert await write(survivor, "survivor fact") == {"success": True}
             assert "survivor fact" in await providers[survivor].prefetch(
                 "survivor", project="work-project",
             )
@@ -79,7 +79,7 @@ def test_registered_scene_uses_existing_provider_pipeline(tmp_path, monkeypatch)
             result = json.loads(await provider.handle_tool_call(
                 TOOL_PREFIX + "write", {"content": "review fact"},
             ))
-            assert result["stored"] is True
+            assert result == {"success": True}
             assert "review fact" in await provider.prefetch("review")
             await provider.sync_turn("review request", "review completed", project="ignored")
             assert "review completed" in (tmp_path / "memory/review-repo/MEMORY.md").read_text()
