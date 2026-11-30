@@ -11,7 +11,25 @@ MemoryUnit。Engine 读取经 ``DomainStore`` 分流到影子索引，lifecycle 
 
 from __future__ import annotations
 
+from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.type_def import COORDS_KEY, MD_FILENAME_KEY, Context, MemoryUnit
+from jiuwen_memory.storage.domain_store import DomainStore
+
+
+def edit_document(
+    domain: DomainStore, context: Context, filename: str, old_text: str, new_text: str,
+) -> list[MemoryUnit]:
+    """Dispatch shared edits through their optional contract, preserving legacy edits."""
+    scopes = context.extensions.get("_authorized_profile_scopes")
+    if scopes is not None:
+        if filename != "USER.md":
+            raise ValidationError("Shared profile editing requires USER.md")
+        return domain.edit_shared_profile(
+            context.scope, old_text, new_text, profile_scopes=scopes,
+        )
+    return domain.edit_md_file(
+        context.scope, filename, old_text, new_text, **document_options(context),
+    )
 
 
 def project_from_context(context: Context) -> str:
@@ -71,8 +89,6 @@ def document_options(context: Context) -> dict[str, str]:
     options = {"project": project_from_context(context)}
     coords = context.extensions.get(COORDS_KEY)
     if isinstance(coords, dict) and coords.get("team"):
-        from jiuwen_memory.common.errors import ValidationError
-
         if not isinstance(coords["team"], str):
             raise ValidationError("Team coordinate must be a string")
         options["team"] = coords["team"]
