@@ -82,6 +82,8 @@ from jiuwen_memory.api import (
     Context,
     DisclosureLevel,
     EvolveMode,
+    LLMServiceError,
+    LLMTimeoutError,
     LocalMediaImports,
     LockTimeoutError,
     Modality,
@@ -99,6 +101,7 @@ from jiuwen_memory.api import (
     install_privacy_filter,
     metadata_for_log,
     redact_for_log,
+    safe_error_message,
     scope_for_log,
 )
 from jiuwen_memory.api import Scope as ApiScope
@@ -2620,16 +2623,28 @@ class _HttpClient(_AgentMemoryClient):
                 timeout=self._write_timeout if write else self._read_timeout,
             )
             if resp.is_error:
-                if raise_on_write_error:
-                    try:
-                        error_body = resp.json()
-                    except ValueError:
-                        error_body = None
-                    if (
-                        isinstance(error_body, dict)
-                        and error_body.get("error") == "LockTimeoutError"
-                    ):
-                        raise AgentMemoryClientError(_WRITE_LOCK_TIMEOUT_MESSAGE)
+                try:
+                    error_body = resp.json()
+                except ValueError:
+                    error_body = None
+                if isinstance(error_body, dict) and error_body.get("error") in {
+                    "LLMServiceError", "LLMTimeoutError",
+                } and isinstance(error_body.get("message"), str):
+                    self._record_success()
+                    message = safe_error_message(Exception(error_body["message"]))
+                    if raise_on_write_error or raise_on_client_error:
+                        raise AgentMemoryClientError(message)
+                    logger.warning(
+                        "[AgentMemoryMemoryProvider/http] /v1/%s model failure: "
+                        "HTTP %s error_type=%s message=%s",
+                        verb, resp.status_code, error_body["error"], message,
+                    )
+                    return None
+                if (
+                    raise_on_write_error and isinstance(error_body, dict)
+                    and error_body.get("error") == "LockTimeoutError"
+                ):
+                    raise AgentMemoryClientError(_WRITE_LOCK_TIMEOUT_MESSAGE)
                 if raise_on_client_error and 400 <= resp.status_code < 500:
                     raise AgentMemoryClientError(
                         f"/v1/{verb} rejected: HTTP {resp.status_code}: {resp.text[:300]}"
@@ -3692,6 +3707,8 @@ class _InProcessClient(_AgentMemoryClient):
                 system_metadata=system_metadata,
                 user_metadata=user_metadata,
             )
+        except (LLMServiceError, LLMTimeoutError) as exc:
+            raise AgentMemoryClientError(safe_error_message(exc)) from exc
         except LockTimeoutError as exc:
             logger.warning("[AgentMemoryMemoryProvider/in-process] add: write lock timed out")
             raise AgentMemoryClientError(_WRITE_LOCK_TIMEOUT_MESSAGE) from exc

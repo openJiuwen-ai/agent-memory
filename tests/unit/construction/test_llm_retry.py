@@ -2,14 +2,15 @@
 """构建层 LLM 统一重试入口单测：超时是确定性失败，不重试（BUG2026092802777）。
 
 3x300s=900s 无响应的根因之一就是超时叠加重试；重试分叉只认 LLM 契约的
-LLMTimeoutError（由各适配器转换）与内建 TimeoutError，不感知具体 SDK。
+LLMTimeoutError（由各适配器转换）、内建 TimeoutError 与 LLMServiceError.retryable，
+不感知具体 SDK。
 """
 
 import logging
 
 import pytest
 
-from jiuwen_memory.common.errors import LLMTimeoutError
+from jiuwen_memory.common.errors import LLMServiceError, LLMTimeoutError
 from jiuwen_memory.construction.llm_retry import call_llm_with_retry, is_timeout_error
 
 pytestmark = pytest.mark.unit
@@ -95,3 +96,23 @@ def test_is_timeout_error_contract() -> None:
     assert is_timeout_error(LLMTimeoutError("x"))
     assert is_timeout_error(TimeoutError("x"))
     assert not is_timeout_error(ValueError("x"))
+
+
+@pytest.mark.parametrize("status, attempts", [
+    (400, 1), (401, 1), (403, 1), (404, 1), (422, 1),
+    (408, 3), (409, 3), (429, 3), (503, 3), (None, 3),
+])
+def test_model_service_retry_policy(status, attempts):
+    chat = _ScriptedChat([LLMServiceError(status)])
+    with pytest.raises(LLMServiceError):
+        call_llm_with_retry(chat, [], max_attempts=3, backoff_ms=0,
+                            logger=_logger(), label="T")
+    assert chat.calls == attempts
+
+
+def test_invalid_model_response_is_not_retried():
+    chat = _ScriptedChat([LLMServiceError(response_error=True)])
+    with pytest.raises(LLMServiceError):
+        call_llm_with_retry(chat, [], max_attempts=3, backoff_ms=0,
+                            logger=_logger(), label="T")
+    assert chat.calls == 1

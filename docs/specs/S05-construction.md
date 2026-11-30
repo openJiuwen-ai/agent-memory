@@ -678,6 +678,8 @@ Construction 层的 LLM 实现统一使用 `max_attempts` 与 `retry_backoff_ms`
   类型（`common.errors.LLMTimeoutError` 或内建 `TimeoutError` 子类），由各 LLM Adapter
   把自家 SDK 超时异常转换后抛出（见 S07「LLM」小节）；构建层不得依赖具体 SDK 异常类名
   （S09 §9 抽象边界）——超时叠加重试会把单次超时放大为 N×timeout。
+  `LLMServiceError.retryable=False` 同样直接抛出；可重试的服务错误仍受原尝试次数与
+  退避预算约束，分类规则见 S07。
 
 这与 common 层的 `llm_max_retries` 不同：后者表示 SDK 在一次出站请求中的自动重试次数，
 因此 `N` 次 SDK 重试最多产生 `N + 1` 次底层请求。Construction 层不再读取
@@ -966,7 +968,8 @@ memory_scene 选择业务策略，调用方通过 profile 选择实例。通用 
 `GroupedExtractResult` 携带 `EvolveResult` 与 `sources: dict[str, list[str]]`
 （派生 unit id → 来源 unit id）。来源缺失的派生 unit 由编排层整批共享并记
 `shared_attribution` 降级信号；抽取在落盘前失败抛 `ExtractNotCommittedError`
-（可安全重放），落盘后失败不包装（重放可能重复，按未知处理）。
+（可安全重放），落盘后失败不包装（重放可能重复，按未知处理）。单条输入的原因若为
+`LLMTimeoutError` 或 `LLMServiceError`，直接返回原错误，不额外执行逐条抽取。
 
 `UnitCommitState` 三态：`COMMITTED` / `FAILED` / `UNKNOWN`。`UNKNOWN` 表示
 「写入已发出但结果未知」，调用方不得假定未提交；后续条目在首个失败后为 `FAILED`。

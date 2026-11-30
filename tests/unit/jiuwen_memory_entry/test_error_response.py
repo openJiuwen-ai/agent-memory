@@ -3,7 +3,7 @@
 
 import pytest
 
-from jiuwen_memory.api import RateLimitedError
+from jiuwen_memory.api import LLMServiceError, LLMTimeoutError, RateLimitedError
 from jiuwen_memory_entry.core.error_response import error_response
 from tests.unit.jiuwen_memory_entry.fixtures import upstream_api_error
 
@@ -50,3 +50,23 @@ def test_write_incomplete_maps_to_409_with_recovery_fields() -> None:
     assert body["status"] == "unknown"
     assert body["retry_action"] == "recover_then_retry"
     assert body["refs"] == ()
+
+
+@pytest.mark.parametrize("form", ["instance", "class", "name"])
+@pytest.mark.parametrize("upstream, retryable", [
+    (401, False), (403, False), (404, False), (408, True), (409, True),
+    (429, True), (503, True), (None, True),
+])
+def test_model_error_retryability_matches_domain(upstream, retryable, form):
+    error = LLMServiceError(upstream)
+    value = {"instance": error, "class": type(error), "name": type(error).__name__}[form]
+    status, body, _ = error_response(value, error)
+    assert status == 502
+    assert body["retryable"] is retryable
+    assert body["retryable"] is error.retryable
+
+
+def test_model_timeout_remains_non_retryable():
+    status, body, _ = error_response(LLMTimeoutError, LLMTimeoutError("private timeout"))
+    assert status == 504 and not body["retryable"]
+    assert body["message"] == "Memory model request timed out."

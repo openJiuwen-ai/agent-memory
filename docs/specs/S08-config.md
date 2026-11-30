@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-11-26 |
+| 最近一次修订日期 | 2026-11-30 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；Portal 设计见 `docs/features/F05-personal-memory-portal.md`；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## 范围 / 边界
@@ -75,6 +75,20 @@ HTTP 只在安全配置声明固定个人身份，或宿主显式启用配置管
 记忆服务继续运行，页面无法编辑设置。如果已有的配置库无法读取，启动会报错，
 避免悄悄回退到启动值。启用统一静态加密时，内置配置管理不可用。
 
+### 宿主默认模型热更新
+
+可信宿主可调用 `runtime.configuration.update_defaults(changes, security=...)`，更新
+受管模型的完整连接（target、名称、地址、API Key）。此能力仅在进程内开放，沿用配置
+写权限校验，不新增 HTTP 接口。默认凭据由宿主配置提供，不作为用户覆盖另行落库。
+默认值变化时递增配置版本并替换后续调用使用的客户端，正在执行的调用继续使用原客户端。
+更新先合并用户覆盖，再按实际模型提供方校验参数。校验、读取或版本提交失败不改变
+原基础配置和继承状态；提交成功但应用失败时保留新状态，允许重试应用。
+
+用户覆盖的优先级高于宿主默认值。处于继承模式时，用户显式修改模型连接字段会保存
+完整连接，防止后续宿主切换默认服务时混用地址与凭据；更换服务地址仍要求用户同次
+提交完整名称、地址和 Key。恢复整组连接后使用最新宿主默认值。重启时，宿主重新提供
+当前默认值，配置库恢复用户覆盖。未注册宿主默认值的实例保持原有配置行为。
+
 ### 允许编辑的字段
 
 支持的模型实现为 echo、openai、dashscope。只对宿主确认且实际创建的具名模型开放
@@ -143,7 +157,8 @@ save 和 retry_publication 返回 version、applied；应用失败时不返回�
 
 API Key 在受保护凭据存储中保存，普通覆盖只保留引用；空输入保持原值。新凭据准备
 完成后，与非密配置按同一版本提交。失败不改变旧引用，清理不影响在途调用。没有可靠
-凭据保存能力时仅将该字段设为只读，并提供原因。
+凭据保存能力时将 API Key 设为只读，并提供原因。继承实例显式修改连接需要保存完整
+连接，因此也会拒绝并明确说明凭据不可用；温度等非连接参数仍可编辑。
 
 读取、预览、错误与日志不出现 Key 原文。不借用入站单向认证库，不落明文旁路；内置
 加密、密钥文件和部署保护边界见 S10 与既有 common/F04。
