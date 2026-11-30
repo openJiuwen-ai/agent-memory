@@ -5,6 +5,54 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from pathlib import Path
+
+CONTEXT_OPEN = "<agent-memory-context>"
+CONTEXT_CLOSE = "</agent-memory-context>"
+NEUTRAL_OPEN = "‹agent-memory-context›"
+NEUTRAL_CLOSE = "‹/agent-memory-context›"
+
+
+def _neutralize_markers(text: str) -> str:
+    """Keep recalled text from closing the wrapper or forging a new block."""
+    return text.replace(CONTEXT_OPEN, NEUTRAL_OPEN).replace(
+        CONTEXT_CLOSE, NEUTRAL_CLOSE
+    )
+
+
+def _install_record(directory: Path) -> dict | None:
+    """The install record of ``directory``, or ``None`` when it is missing or unreadable."""
+    record: object = None
+    try:
+        record = json.loads((directory / "install.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        record = None
+    return record if isinstance(record, dict) else None
+
+
+def _select_install(home, profile: str) -> str | None:
+    """The only connected ``hermes-*`` install matching ``profile``, else ``None``.
+
+    ``default`` (or no profile at all) means the install that is not bound to a named
+    profile; any other value means exactly that profile. Other profiles and
+    disconnected installs never match, and zero or several matches are ambiguous and
+    therefore select nothing.
+    """
+    candidates = []
+    for directory in home.installs_dir.glob("hermes-*"):
+        if not directory.is_dir():
+            continue
+        record = _install_record(directory)
+        if record is None or str(record.get("state", "")) != "connected":
+            continue
+        installed = str(record.get("profile", ""))
+        if profile and profile != "default":
+            if installed != profile:
+                continue
+        elif installed not in {"", "default"}:
+            continue
+        candidates.append(directory.name)
+    return candidates[0] if len(candidates) == 1 else None
 
 
 class JiuwenMemoryProvider:
@@ -31,26 +79,12 @@ class JiuwenMemoryProvider:
         from jiuwen_memory_entry.local.client import ServiceClient
         from jiuwen_memory_entry.local.home import MemoryHome, resolve_home
 
-        home = MemoryHome(self._home) if self._home else resolve_home()
+        home = MemoryHome(Path(self._home)) if self._home else resolve_home()
         install = self._install_id
         if not install:
-            candidates = []
-            for directory in home.installs_dir.glob("hermes-*"):
-                if not directory.is_dir():
-                    continue
-                if self._profile:
-                    try:
-                        record = json.loads(
-                            (directory / "install.json").read_text(encoding="utf-8")
-                        )
-                    except (OSError, ValueError):
-                        continue
-                    if str(record.get("profile", "")) != self._profile:
-                        continue
-                candidates.append(directory.name)
-            if len(candidates) != 1:
+            install = _select_install(home, self._profile)
+            if not install:
                 return None
-            install = candidates[0]
             self._install_id = install
         token_path = home.installs_dir / install / "token"
         try:
@@ -88,9 +122,14 @@ class JiuwenMemoryProvider:
                 return ""
             view = body.get("view") or {}
             items = view.get("items") or []
-            return "\n".join(
-                str(item.get("content", "")) for item in items if item.get("content")
+            text = "\n".join(
+                _neutralize_markers(str(item.get("content", "")))
+                for item in items
+                if item.get("content")
             )
+            if not text:
+                return ""
+            return f"{CONTEXT_OPEN}\n{text}\n{CONTEXT_CLOSE}"
         except Exception:  # noqa: BLE001 - host turn must not fail
             return ""
 
@@ -104,7 +143,7 @@ class JiuwenMemoryProvider:
             client.post(
                 "/local/sync/mirror",
                 {
-                    "profile": str(kwargs.get("profile") or "default"),
+                    "profile": str(kwargs.get("profile") or self._profile or "default"),
                     "target": str(target),
                     "content": str(content or ""),
                     "action": str(action),

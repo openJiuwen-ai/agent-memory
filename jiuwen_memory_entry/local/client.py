@@ -56,10 +56,11 @@ class ServiceClient:
         if status not in (200, 204, 404):
             raise ServiceUnavailable(f"lease release failed: HTTP {status}")
 
-    def reload(self) -> None:
+    def reload(self) -> dict:
         status, body = self._call("POST", "/local/reload", {})
         if status not in (200, 202):
             raise ServiceUnavailable(f"reload failed: HTTP {status} {body.get('error', '')}")
+        return body
 
     def _call(
         self,

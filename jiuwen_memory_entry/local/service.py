@@ -18,11 +18,12 @@ import logging
 import os
 import secrets
 import signal
+import subprocess
 import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -65,6 +66,7 @@ from jiuwen_memory_entry.local.hooks import (  # noqa: E402
     RecallRequest,
 )
 from jiuwen_memory_entry.local.install import _install_dir, _read_record  # noqa: E402
+from jiuwen_memory_entry.local.scan import load_scan_grant  # noqa: E402
 from jiuwen_memory_entry.local.turns import TurnStore  # noqa: E402
 
 logger = logging.getLogger("agent-memory.local")
@@ -72,6 +74,38 @@ logger = logging.getLogger("agent-memory.local")
 LEASE_SECONDS = 60.0
 IDLE_EXIT_SECONDS = 600.0
 MAX_LOCAL_BODY_BYTES = 1024 * 1024
+SCAN_FIRST_DELAY = 5.0
+SCAN_CHECK_EVERY = 60.0
+SCAN_INTERVAL = 86400.0
+SCAN_LAST_FILE = "scan.last"
+SCAN_LOG_FILE = "scan.log"
+
+
+def _mirror_profile_root(roots: Sequence[str], profile: str) -> str:
+    """The granted root that owns ``profile``'s memory files.
+
+    A root may be a host home (``.../.hermes``) or the memories directory itself
+    (``.../.hermes/memories``); a named profile is matched by its ``profiles/<name>``
+    position rather than by blindly taking the first root.
+    """
+    normalized = profile or "default"
+    fallback = ""
+    for raw in roots:
+        base = Path(raw)
+        if base.name == "memories":
+            owner = base.parent.name if base.parent.parent.name == "profiles" else "default"
+            if owner != normalized:
+                continue
+            candidate = base
+        elif normalized == "default":
+            candidate = base / "memories"
+        else:
+            candidate = base / "profiles" / normalized / "memories"
+        if candidate.is_dir():
+            return str(base)
+        if not fallback:
+            fallback = str(base)
+    return fallback
 
 
 class _LocalHttpServer(HttpServer):
@@ -273,6 +307,7 @@ class _LocalHttpServer(HttpServer):
                         "protocol": discovery.PROTOCOL_VERSION,
                         "detached": self._service.detached,
                         "reloading": self._service.reloading,
+                        "reload_generation": self._service.reload_generation,
                     },
                     request_id=security.request_id or request_id,
                 )
@@ -314,8 +349,12 @@ class _LocalHttpServer(HttpServer):
         request_id = self._request_id()
         try:
             with self._security(handler, request_id) as security:
-                self._service.request_reload()
-                handler.send(202, {"reloading": True}, request_id=security.request_id)
+                target = self._service.request_reload()
+                handler.send(
+                    202,
+                    {"reloading": True, "target_generation": target},
+                    request_id=security.request_id,
+                )
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
 
@@ -890,6 +929,9 @@ class _LocalHttpServer(HttpServer):
                     return
                 from types import SimpleNamespace
 
+                from jiuwen_memory_entry.local.capture_filter import (
+                    strip_context_blocks,
+                )
                 from jiuwen_memory_entry.local.install import _load_install
                 from jiuwen_memory_entry.local.locks import file_lock
                 from jiuwen_memory_entry.local.sync.engine import SyncEngine
@@ -944,17 +986,20 @@ class _LocalHttpServer(HttpServer):
                 if not grant.roots:
                     handler.send(403, {"error": "SyncNotAllowed"}, request_id=request_id)
                     return
+                cleaned = strip_context_blocks(content)
+                if not cleaned:
+                    # A host may mirror text that is only the injected recall block;
+                    # writing it back would amplify the same memory every turn.
+                    handler.send(
+                        200,
+                        {"ignored": True, "reason": "injected context"},
+                        request_id=request_id,
+                    )
+                    return
+                content = cleaned
 
                 def profile_root() -> str:
-                    for raw in grant.roots:
-                        directory = (
-                            Path(raw) / "memories"
-                            if profile == "default"
-                            else Path(raw) / "profiles" / profile / "memories"
-                        )
-                        if directory.is_dir():
-                            return str(Path(raw))
-                    return grant.roots[0]
+                    return _mirror_profile_root(grant.roots, profile)
 
                 root = profile_root()
                 if target == "memory":
@@ -1193,6 +1238,15 @@ def _restrict(path: Path, mode: int) -> None:
         logger.warning("cannot restrict %s: %s", path, exc)
 
 
+def scan_due(last: float | None, now: float, interval: float = SCAN_INTERVAL) -> bool:
+    """Whether the periodic host scan is due at ``now``.
+
+    ``last`` is when the previous scan was started; ``None`` means no scan is
+    known to have run, so one is due.
+    """
+    return last is None or now - last >= interval
+
+
 class LocalService:
     """One resident service process for a data directory."""
 
@@ -1209,6 +1263,11 @@ class LocalService:
         self._in_flight = 0
         self._idle_since = clock()
         self._reloading = False
+        # reload 请求代数：请求时递增；服务完成一次 reload、新 runtime 可服务后
+        # 把 generation 推进到当前请求值，使 step_reload 不会在 reloading 翻转的
+        # 窗口里提前返回。
+        self._reload_requested = 0
+        self._reload_generation = 0
         self._stop = threading.Event()
         self._reload = threading.Event()
         self._recovery_stop: threading.Event | None = None
@@ -1217,6 +1276,9 @@ class LocalService:
         self._sync_stop: threading.Event | None = None
         self._sync_thread: threading.Thread | None = None
         self._sync_last: dict[str, float] = {}
+        self._scan_stop: threading.Event | None = None
+        self._scan_thread: threading.Thread | None = None
+        self._scan_proc: subprocess.Popen | None = None
         self._httpd: object | None = None
         self._turns: TurnStore | None = None
 
@@ -1271,6 +1333,10 @@ class LocalService:
     def reloading(self) -> bool:
         return self._reloading
 
+    @property
+    def reload_generation(self) -> int:
+        return self._reload_generation
+
     def touch(self) -> None:
         with self._lock:
             self._idle_since = self._clock()
@@ -1302,8 +1368,12 @@ class LocalService:
                 del self._leases[key]
             return len(self._leases)
 
-    def request_reload(self) -> None:
+    def request_reload(self) -> int:
+        with self._lock:
+            self._reload_requested += 1
+            target = self._reload_requested
         self._reload.set()
+        return target
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -1539,9 +1609,13 @@ class LocalService:
                     self._close_cycle(httpd, server)
                     return discovery.RETRYABLE_EXIT
                 self._reloading = False
+                # 新 runtime 已启动并可服务：把已完成代数推进到当前请求值，
+                # 覆盖窗口内合并的多次 reload 请求。
+                self._reload_generation = self._reload_requested
                 self._recall_executor = RecallExecutor()
                 self._start_recovery()
                 self._start_sync_scheduler()
+                self._start_scan_scheduler()
                 try:
                     self._serve_cycle(httpd)
                 finally:
@@ -1622,6 +1696,124 @@ class LocalService:
         if thread is not None:
             thread.join(timeout=5.0)
 
+    def _start_scan_scheduler(self) -> None:
+        """Start the periodic host scan (F17 D16).
+
+        The first check waits :data:`SCAN_FIRST_DELAY` after the service cycle
+        began; from then on one check runs every :data:`SCAN_CHECK_EVERY`.
+        """
+        self._scan_stop = threading.Event()
+        stop = self._scan_stop
+
+        def run() -> None:
+            delay = SCAN_FIRST_DELAY
+            while not stop.wait(delay):
+                delay = SCAN_CHECK_EVERY
+                try:
+                    self._scan_tick(time.time())
+                except Exception:  # noqa: BLE001 - reported; the next check tries again
+                    logger.exception("periodic scan failed")
+
+        self._scan_thread = threading.Thread(target=run, daemon=True)
+        self._scan_thread.start()
+
+    def _stop_scan_scheduler(self) -> None:
+        stop, thread = self._scan_stop, self._scan_thread
+        self._scan_stop = None
+        self._scan_thread = None
+        if stop is not None:
+            stop.set()
+        if thread is not None:
+            thread.join(timeout=5.0)
+            if thread.is_alive():
+                logger.warning("scan thread did not stop within 5s")
+        proc, self._scan_proc = self._scan_proc, None
+        if proc is not None:
+            # 子进程在新会话里，服务停止不打断它：只回收已结束的句柄，不 kill。
+            proc.poll()
+
+    def _scan_tick(self, now: float) -> bool:
+        """Run one periodic check; ``True`` when a scan was started.
+
+        A scan is due when the last one was started at least
+        :data:`SCAN_INTERVAL` before ``now``, or none is known. It only runs
+        while the user allows scanning and auto-connect is on, and always as a
+        separate process: ``connect`` asks this service to reload, and a reload
+        stops and joins the thread the check runs on — each would wait for the
+        other.
+        """
+        # 上一个扫描还在跑就不再启动；已结束则丢弃句柄完成回收。
+        proc = self._scan_proc
+        if proc is not None:
+            if proc.poll() is None:
+                return False
+            self._scan_proc = None
+        if not scan_due(self._scan_last(), now):
+            return False
+        grant = load_scan_grant(self.home)
+        if not grant.allowed or not grant.auto_connect:
+            return False
+        self.home.data_dir.mkdir(parents=True, exist_ok=True)
+        log_path = self.home.data_dir / SCAN_LOG_FILE
+        log = open(log_path, "ab")
+        try:
+            spawned = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "jiuwen_memory_entry.local.cli",
+                    "scan",
+                    "run",
+                    "--background",
+                    "--home",
+                    str(self.home.root),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                start_new_session=True,
+                env=os.environ.copy(),
+            )
+        finally:
+            # Popen 已复制文件描述符，父进程即可关闭自己的句柄。
+            log.close()
+        self._scan_proc = spawned
+        target = self.home.data_dir / SCAN_LAST_FILE
+        tmp = self.home.data_dir / f"{SCAN_LAST_FILE}.tmp"
+        tmp.write_text(f"{now!r}\n", encoding="utf-8")
+        os.replace(tmp, target)
+        return True
+
+    # -- public seam for the scan scheduler (G.CLS.11) -------------------------- #
+    # The scheduler is driven from outside this class body (tests), which may only
+    # call public methods; each entry delegates to the private implementation
+    # unchanged, same as the route facade above.
+
+    def start_scan_scheduler(self) -> None:
+        self._start_scan_scheduler()
+
+    def stop_scan_scheduler(self) -> None:
+        self._stop_scan_scheduler()
+
+    def scan_tick(self, now: float) -> bool:
+        return self._scan_tick(now)
+
+    def _scan_last(self) -> float | None:
+        """When the last scan was started, or ``None`` when that is not known.
+
+        The time lives in the data directory, so it outlives reloads and
+        restarts. A marker that cannot be read or understood is no proof of a
+        recent scan.
+        """
+        last: float | None = None
+        try:
+            last = float(
+                (self.home.data_dir / SCAN_LAST_FILE).read_text(encoding="utf-8").strip()
+            )
+        except (OSError, ValueError):
+            last = None
+        return last
+
     def stop_recovery(self) -> None:
         self._stop_recovery()
 
@@ -1641,6 +1833,7 @@ class LocalService:
         # Stop the runtime's background workers before its API/TurnStore are closed.
         self._stop_recovery()
         self._stop_sync_scheduler()
+        self._stop_scan_scheduler()
         if self._recall_executor is not None:
             self._recall_executor.close()
             self._recall_executor = None

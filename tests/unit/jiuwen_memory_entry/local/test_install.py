@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 import yaml
 
-from jiuwen_memory.api import LocalTokenStore, token_digest
+from jiuwen_memory.api import LocalTokenStore, Scope, token_digest
 from jiuwen_memory_entry.local import discovery as discovery_module
 from jiuwen_memory_entry.local import install as install_module
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
@@ -348,3 +348,25 @@ def test_reconnect_applies_an_explicit_capture_off(home, tmp_path):
     assert settings["memory_api"]["globals"]["continuity_connectors"][
         install.connector_id
     ]["projects"] == ["other"]
+
+
+def test_is_member_ignores_normalized_space():
+    members = {
+        "members": [
+            {
+                "scope": {
+                    "org": "local",
+                    "space": "default",
+                    "user": "u1",
+                    "agent": "",
+                    "session": "",
+                }
+            }
+        ]
+    }
+    assert install_module._is_member(members, Scope(user="u1", space="")) is True, (
+        "成员 scope 的 org/space 被服务端规范化，不应参与身份比较"
+    )
+    assert install_module._is_member(members, Scope(user="u2", space="")) is False, (
+        "user 不同即不是成员"
+    )

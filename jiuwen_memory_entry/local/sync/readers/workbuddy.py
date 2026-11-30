@@ -14,6 +14,17 @@ from jiuwen_memory_entry.local.sync.readers import _source, markdown_items
 EXCLUDED = {"SOUL.md", "IDENTITY.md", "AGENTS.md", "models.json", "mcp.json"}
 
 
+def _memory_dirs(root: Path) -> tuple[Path, ...]:
+    """Memory directories under a source root.
+
+    A project source root is already ``<project>/.workbuddy/memory``; scanning it
+    directly keeps the project's own ``USER.md`` out while still reading its logs.
+    """
+    if root.name == "memory" and root.parent.name == ".workbuddy":
+        return (root,)
+    return (root / ".workbuddy" / "memory", root / "memory", root / "memories")
+
+
 class WorkBuddyReader:
     host = "workbuddy"
 
@@ -28,11 +39,7 @@ class WorkBuddyReader:
         user = root / "USER.md"
         if user.is_file() and user.name not in EXCLUDED and user.stat().st_size:
             files.append(_source(user, "profile"))
-        for directory in (
-            root / ".workbuddy" / "memory",
-            root / "memory",
-            root / "memories",
-        ):
+        for directory in _memory_dirs(root):
             if not directory.is_dir():
                 continue
             for path in sorted(directory.rglob("*.md")):
@@ -93,11 +100,7 @@ def _scan_workbuddy(self, access, *, types, since, limit):
                     )
                 )
                 count += 1
-        for directory in (
-            root / ".workbuddy" / "memory",
-            root / "memory",
-            root / "memories",
-        ):
+        for directory in _memory_dirs(root):
             if not directory.is_dir():
                 continue
             for path in sorted(directory.rglob("*.md")):
