@@ -1421,6 +1421,16 @@ function selectionValue(id) {
 }
 function showDialog(id){if(!$(id).open)$(id).showModal();}
 function sourceHelp(){showDialog('sources-dialog');}
+function setBatchBusy(busy){
+  batchBusy=busy;
+  for(const control of $('memory-list').querySelectorAll('[data-batch-control]'))control.disabled=busy;
+  updateSelection();
+}
+function batchControl(control){
+  control.setAttribute('data-batch-control','');
+  control.disabled=batchBusy;
+  return control;
+}
 function updateSelection(){
   const count=checked.size;$('batch-bar').hidden=!count;setText($('batch-count'),msg('selectedCount',count));
   $('select-page').checked=!!rows.memories.length&&rows.memories.every(item=>checked.has(item.ref));
@@ -1465,7 +1475,7 @@ function cards(target,items){
   }
   for(const item of items){
     const row=node('article',undefined,'memory-row'),title=titleOf(item);row.dataset.ref=item.ref;
-    if(kind==='memories'){row.classList.add('selectable');const label=node('label',undefined,'row-select'),check=node('input');check.type='checkbox';check.checked=checked.has(item.ref);check.disabled=batchBusy;setText(check,msg('selectRecord',title),'aria-label');check.onchange=()=>{if(check.checked)checked.add(item.ref);else checked.delete(item.ref);updateSelection();};label.append(check);row.append(label);}
+    if(kind==='memories'){row.classList.add('selectable');const label=node('label',undefined,'row-select'),check=batchControl(node('input'));check.type='checkbox';check.checked=checked.has(item.ref);setText(check,msg('selectRecord',title),'aria-label');check.onchange=()=>{if(check.checked)checked.add(item.ref);else checked.delete(item.ref);updateSelection();};label.append(check);row.append(label);}
     const open=button('',()=>item.boundExperience?showExperienceDetail(item.id):selectMemory(item,kind),'card-open');setText(open,msg('viewRecord',title),'aria-label');
     const heading=node('span',undefined,'row');heading.append(node('span',title,'memory-title'),memoryStatusBadge(item,'memory',true));
     if(item.category)heading.append(node('span',item.category,'badge'));
@@ -1497,8 +1507,7 @@ function cards(target,items){
       const actions=node('div',undefined,'memory-row-actions');
       const correct=button(msg('correctRecord'),()=>openCorrection(item),'pill-button');
       const forget=button(msg('forgetRecord'),()=>openFreshMemoryAction(item,openForget),'pill-button');
-      correct.disabled=forget.disabled=batchBusy;
-      actions.append(correct,forget);
+      actions.append(batchControl(correct),batchControl(forget));
       row.append(actions);
     }
     row.append(meta);root.append(row);
@@ -1993,7 +2002,7 @@ $('add-form').onsubmit=async event=>{
 };
 $('confirm-forget').onclick=async()=>{
   if(mutationBusy||!forgetItems.length)return;
-  mutationControls(true);batchBusy=true;updateSelection();const pending=[...forgetItems],failures=[];let done=0;
+  mutationControls(true);setBatchBusy(true);const pending=[...forgetItems],failures=[];let done=0;
   try{
     for(const item of pending){
       setText($('confirm-forget'),msg('forgetProgress',done+failures.length+1,pending.length));
@@ -2005,7 +2014,7 @@ $('confirm-forget').onclick=async()=>{
     if(failures.length)summary.push(msg('forgetFailures',failures.length),'\n',joinText(failures,'\n'));
     else summary.push(msg('forgetDoneHint'));
     notice(joinText(summary),!!failures.length);
-  }finally{mutationControls(false);batchBusy=false;updateSelection();setText($('confirm-forget'),msg('confirmForget'));}
+  }finally{mutationControls(false);setBatchBusy(false);setText($('confirm-forget'),msg('confirmForget'));}
 };
 $('search-form').onsubmit=async event=>{
   event.preventDefault();
@@ -2112,14 +2121,14 @@ $('forget-selected').onclick=()=>{
 };
 async function exportSelected(format){
   if(batchBusy)return;const items=rows.memories.filter(item=>checked.has(item.ref));if(!items.length)return;
-  batchBusy=true;updateSelection();cards('memory-list',rows.memories);
+  setBatchBusy(true);
   try{const fresh=[];for(const item of items)fresh.push(await fetchRecord(item.ref));
     const text=format==='json'?JSON.stringify(fresh.map(({ref,...item})=>item),null,2):fresh.map(item=>item.content||'').join('\n\n---\n\n');
     const count=msg('memoryCount',fresh.length);
     if(format==='copy'){await navigator.clipboard.writeText(text);notice(msg('memoriesCopied',count));}
     else{const url=URL.createObjectURL(new Blob([text],{type:format==='json'?'application/json;charset=utf-8':'text/markdown;charset=utf-8'}));const link=node('a');link.href=url;link.download='memories-'+new Date().toISOString().slice(0,10)+(format==='json'?'.json':'.md');document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);notice(msg('memoriesExported',count));}
   }catch(e){notice(msg('copyExportError',errorText(e)),true);}
-  finally{batchBusy=false;cards('memory-list',rows.memories);updateSelection();}
+  finally{setBatchBusy(false);}
 }
 $('copy-selected').onclick=()=>exportSelected('copy');$('export-selected').onclick=()=>exportSelected('markdown');$('export-json').onclick=()=>exportSelected('json');
 const overviewFormats = Object.fromEntries(['zh-CN', 'en'].map(locale => [
