@@ -22,7 +22,7 @@ class Result:
         self.stdout = stdout
 
 
-def test_dsh_merge_installs_into_both_profiles_and_verifies(tmp_path, monkeypatch):
+def test_dsh_merge_installs_into_all_supported_profiles_and_verifies(tmp_path, monkeypatch):
     monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path / "dsh"))
     commands = []
 
@@ -37,6 +37,7 @@ def test_dsh_merge_installs_into_both_profiles_and_verifies(tmp_path, monkeypatc
     assert entries and DshWriter.verify(INSTALL)
     assert any("desktop" in " ".join(args) for args in commands)
     assert any("dsh-tui" in " ".join(args) for args in commands)
+    assert any("web" in " ".join(args) for args in commands)
 
 
 def test_dsh_verify_fails_when_the_host_does_not_list_the_plugin(tmp_path, monkeypatch):
@@ -113,7 +114,7 @@ def test_swarm_rollback_keeps_a_user_edited_block(tmp_path, monkeypatch):
     ]["install_id"] == "user-edited"
 
 
-def test_dsh_rollback_removes_the_plugin_from_both_profiles(tmp_path, monkeypatch):
+def test_dsh_rollback_removes_the_plugin_from_all_supported_profiles(tmp_path, monkeypatch):
     monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path / "dsh"))
     path = tmp_path / "dsh" / "jiuwen-memory.json"
     path.parent.mkdir(parents=True)
@@ -129,7 +130,7 @@ def test_dsh_rollback_removes_the_plugin_from_both_profiles(tmp_path, monkeypatc
         INSTALL, [EntryRef(path=path, section="plugin", value={"install_id": "dsh-1"})]
     )
     assert kept == [] and not path.exists()
-    assert sum("remove" in args for args in calls) == len(("desktop", "dsh-tui"))
+    assert sum("remove" in args for args in calls) == len(("desktop", "dsh-tui", "web"))
 
 
 def test_dsh_rollback_keeps_the_marker_when_removal_fails(tmp_path, monkeypatch):

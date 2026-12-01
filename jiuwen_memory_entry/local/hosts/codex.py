@@ -16,7 +16,8 @@ EVENTS = ("UserPromptSubmit", "Stop")
 
 
 def codex_home() -> Path:
-    return Path(os.environ.get("JIUWEN_CODEX_HOME", Path.home() / ".codex"))
+    configured = os.environ.get("JIUWEN_CODEX_HOME") or os.environ.get("CODEX_HOME")
+    return Path(configured).expanduser() if configured else Path.home() / ".codex"
 
 
 MCP_SECTION = "mcp_servers.jiuwen-memory"
@@ -52,15 +53,15 @@ def _mcp_block(install: HostInstall) -> str:
     )
 
 
-def _split_mcp(text: str) -> tuple[str, str] | None:
-    """Return (before, section) for our MCP section, or ``None`` when absent."""
+def _split_mcp(text: str) -> tuple[str, str, str] | None:
+    """Return (before, section, after) for our MCP section, or ``None``."""
     pattern = re.compile(
         r"(?ms)^\[" + re.escape(MCP_SECTION) + r"\]\r?\n.*?(?=^\[|\Z)"
     )
     match = pattern.search(text)
     if match is None:
         return None
-    return text[: match.start()], match.group(0)
+    return text[: match.start()], match.group(0), text[match.end():]
 
 
 def _atomic_text(path: Path, text: str) -> None:
@@ -155,7 +156,7 @@ class CodexWriter:
             if split is None:
                 body = text.rstrip("\r\n") + "\n\n" + _mcp_block(install)
             else:
-                body = split[0] + _mcp_block(install) + text[len(split[0]) + len(split[1]):]
+                body = split[0] + _mcp_block(install) + split[2]
             _atomic_text(path, body)
         return EntryRef(
             path=path, section=MCP_SECTION, value={"install_id": install.install_id},
@@ -266,7 +267,10 @@ class CodexWriter:
             split = _split_mcp(text)
             if split is None:
                 return list(ours)
-            body = split[0].rstrip("\r\n") + "\n" if split[0].strip() else ""
+            before, _section, after = split
+            body = before + after
+            if not before.strip() and after.strip():
+                body = after
             if ours[0].created_file and not body.strip():
                 path.unlink(missing_ok=True)
             else:

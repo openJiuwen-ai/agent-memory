@@ -209,12 +209,13 @@ class HookWriter(HostWriter, Protocol):
 
 
 def __getattr__(name: str):
-    if name in {"MCP_WRITERS", "HOOK_WRITERS", "HOOK_DEFAULTS"}:
+    if name in {"MCP_WRITERS", "HOOK_WRITERS", "SKILL_WRITERS", "HOOK_DEFAULTS"}:
         from jiuwen_memory_entry.local.hosts import registry
 
         maps = {
             "MCP_WRITERS": registry.MCP_WRITERS,
             "HOOK_WRITERS": registry.HOOK_WRITERS,
+            "SKILL_WRITERS": registry.SKILL_WRITERS,
             "HOOK_DEFAULTS": registry.HOOK_DEFAULTS,
         }
         value = maps.get(name)

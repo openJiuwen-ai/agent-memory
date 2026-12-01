@@ -305,8 +305,6 @@ def _connect_parser(parser: argparse.ArgumentParser) -> None:
 
 
 def _run_connect(args) -> int:
-    from jiuwen_memory_entry.local.install import select_install
-
     home = _home(args)
     if not home.service_config.exists():
         return _not_initialized(home)
@@ -320,19 +318,10 @@ def _run_connect(args) -> int:
                 "MCP works without --hooks"
             )
             return 3
-    capture = args.capture
-    if capture is None:
-        existing = select_install(
-            home, args.host,
-            profile=args.profile or None,
-            edition=args.edition or None,
-        )
-        capture = existing.capture if existing is not None else "task"
-    args.capture = capture
     result = connect(
         home,
         args.host,
-        capture=capture,
+        capture=args.capture,
         project=args.project,
         org=args.org,
         hooks=args.hooks,

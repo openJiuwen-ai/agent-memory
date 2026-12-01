@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from pathlib import Path
 
 import yaml
@@ -17,7 +18,14 @@ SERVER = "jiuwen-memory"
 
 
 def hermes_home() -> Path:
-    return Path(os.environ.get("JIUWEN_HERMES_HOME", Path.home() / ".hermes"))
+    configured = os.environ.get("JIUWEN_HERMES_HOME") or os.environ.get("HERMES_HOME")
+    if configured:
+        return Path(configured).expanduser()
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA", "").strip()
+        if local:
+            return Path(local).expanduser() / "hermes"
+    return Path.home() / ".hermes"
 
 
 def _is_root_profile(profile: str) -> bool:

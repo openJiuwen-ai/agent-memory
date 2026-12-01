@@ -137,6 +137,49 @@ def test_connect_confirm_allows_non_interactive_capture_off(monkeypatch):
     assert forced("anything") is True
 
 
+def test_connect_does_not_preflight_ambiguous_live_records(tmp_path, monkeypatch):
+    home = _initialized(tmp_path)
+    instance = InstanceRef("hermes", config_root=str(tmp_path / "hermes"))
+    for install_id, created_at in (("hermes-old", 1.0), ("hermes-new", 2.0)):
+        install_module._write_record(
+            home,
+            Installation(
+                install_id=install_id,
+                host="hermes",
+                connector_id=install_id,
+                actor=Scope(org="local", agent=install_id),
+                project="default",
+                state=install_module.STATE_INSTALLING,
+                created_at=created_at,
+                instance=instance,
+            ),
+        )
+    seen: list[str | None] = []
+
+    def fake_connect(_home, host, *, capture, **_kwargs):
+        assert host == "hermes"
+        seen.append(capture)
+        return install_module.ConnectResult("hermes-new", "complete")
+
+    monkeypatch.setattr(cli, "connect", fake_connect)
+    args = argparse.Namespace(
+        host="hermes",
+        home=str(home.root),
+        capture=None,
+        project=None,
+        org=None,
+        hooks=None,
+        profile="",
+        edition="",
+        scope="",
+        project_root="",
+        yes=True,
+    )
+
+    assert cli._run_connect(args) == 0
+    assert seen == [None], "connect owns instance selection and policy inheritance"
+
+
 def test_op_show_uses_the_authenticated_service(tmp_path, monkeypatch, capsys):
     home = MemoryHome(tmp_path / "home")
     (home.installs_dir / "other").mkdir(parents=True)

@@ -136,7 +136,10 @@ def test_default_locations_are_listed_without_looking(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "stat", refuse)
     monkeypatch.setattr(os, "lstat", refuse)
 
-    expected = [tmp_path / name for name in ("codex", "dsh", "hermes", "workbuddy", "codebuddy")]
+    expected = [
+        tmp_path / name
+        for name in ("codex", "dsh", "hermes", "workbuddy", "codebuddy")
+    ]
     assert default_locations() == expected, (
         "every default location, in host order, existing or not"
     )
@@ -233,21 +236,38 @@ def test_other_instance_of_the_same_host_is_still_a_candidate(home, connect, tmp
     assert connect_results(home, report.results)[0].state == "complete"
 
 
-def test_other_edition_of_the_same_host_is_still_a_candidate(home, connect, tmp_path):
-    community = {"config_root": str(tmp_path / "workbuddy"), "edition": "community"}
-    _record(home, "workbuddy", community, STATE_DISCONNECTED)
-    enterprise = _found(
-        "workbuddy", {"config_root": str(tmp_path / "codebuddy"), "edition": "enterprise"}
+def test_default_dsh_record_does_not_hide_profile_instances(home, connect, tmp_path):
+    home_dir = str(tmp_path / "dsh")
+    install_id = _record(
+        home,
+        "dsh",
+        {"config_root": home_dir, "profile": "default"},
+        STATE_CONNECTED,
     )
-    grant = ScanGrant(allowed=True)
-    report = _report(enterprise)
+    report = _report(
+        _found("dsh", {"config_root": home_dir, "profile": "desktop"}),
+        _found("dsh", {"config_root": home_dir, "profile": "dsh-tui"}),
+    )
 
-    assert candidates(home, report, grant) == [enterprise], (
-        "disconnecting one edition must not ignore the other"
-    )
-    assert load_scan_grant(home) == ScanGrant(allowed=True), (
-        "nothing new was ignored, nothing was written"
-    )
+    assert candidates(home, report, ScanGrant(allowed=True)) == report.results
+    outcomes = connect_results(home, report.results)
+
+    assert [outcome.state for outcome in outcomes] == ["complete", "complete"]
+    assert [call[1]["profile"] for call in connect.calls] == ["desktop", "dsh-tui"]
+    assert install_id not in [outcome.install_id for outcome in outcomes]
+
+
+def test_disconnected_workbuddy_combined_instance_is_not_reconnected(home, tmp_path):
+    instance = {
+        "config_root": str(tmp_path / "combined"),
+        "edition": "",
+        "scope": "user",
+    }
+    _record(home, "workbuddy", instance, STATE_DISCONNECTED)
+    report = _report(_found("workbuddy", instance))
+
+    assert candidates(home, report, ScanGrant(allowed=True)) == []
+    assert instance_key("workbuddy", instance) in load_scan_grant(home).dismissed
 
 
 def test_only_found_instances_are_connected(home, connect, tmp_path):
@@ -548,8 +568,8 @@ def test_include_of_an_instance_that_is_not_ignored_is_a_noop(home):
 
 def test_connect_uses_default_hooks(home, connect, tmp_path):
     instance = {
-        "config_root": str(tmp_path / "workbuddy"),
-        "edition": "community",
+        "config_root": str(tmp_path / "combined"),
+        "edition": "",
         "scope": "user",
         "project_root": "",
     }
@@ -561,7 +581,7 @@ def test_connect_uses_default_hooks(home, connect, tmp_path):
     assert kwargs["hooks"] is None, "hooks follow the host default; the scan never turns them on"
     assert kwargs["capture"] is None, "capture is left to connect's own default"
     assert (kwargs["edition"], kwargs["scope"], kwargs["project_root"]) == (
-        "community",
+        "",
         "user",
         "",
     ), "the instance found by the probe is the instance connected"

@@ -190,7 +190,9 @@ class HttpServer(Server):
 
     max_body_bytes = _MAX_BODY_BYTES
 
-    def __init__(self, config, runtime, security_runtime=None) -> None:
+    def __init__(
+        self, config, runtime, security_runtime=None, *, portal_sessions=None
+    ) -> None:
         super().__init__(config, runtime, security_runtime)
         self.portal_enabled = False
         http_settings = config.settings.get("http", {})
@@ -198,7 +200,8 @@ class HttpServer(Server):
             raise ValidationError("http configuration must be an object")
         if "portal_frame_origins" in http_settings:
             logger.warning("HTTP option http.portal_frame_origins is obsolete and ignored")
-        self.portal_sessions = BrowserSessions()
+        self._owns_portal_sessions = portal_sessions is None
+        self.portal_sessions = portal_sessions or BrowserSessions()
 
     @property
     def configuration(self):
@@ -213,7 +216,8 @@ class HttpServer(Server):
             raise DreamingRestoreError(str(exc)) from exc
 
     def close(self, *, wait=True):
-        self.portal_sessions.close()
+        if self._owns_portal_sessions:
+            self.portal_sessions.close()
         super().close(wait=wait)
 
     @classmethod

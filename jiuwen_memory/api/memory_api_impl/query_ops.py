@@ -217,7 +217,10 @@ class QueryOpsMixin:
         """将原有平铺参数装成选项，委托统一查询入口。"""
         if "personal" in context.extensions:
             selection = context.extensions["personal"]
-            valid_selection = isinstance(selection, dict) and selection.keys() <= {"source"}
+            valid_selection = (
+                isinstance(selection, dict)
+                and selection.keys() <= {"source", "space"}
+            )
             personal_only = (
                 context.scope == Scope() and set(context.extensions) == {"personal"}
                 and valid_selection
@@ -232,11 +235,14 @@ class QueryOpsMixin:
                 None, None, 1, True, "", None, None, None,
             )
             if not personal_only or has_recall_options or options != defaults:
-                raise ValidationError("personal search only accepts a query, source and top_k")
+                raise ValidationError(
+                    "personal search only accepts a query, source, space and top_k"
+                )
             if not isinstance(query, str) or not query.strip():
                 raise ValidationError("query must be a non-empty string")
+            shared_space = self._personal_space(selection.get("space"))
             hits = search_personal_records(
-                self, self._personal_candidates(security), query,
+                self, self._personal_bindings(security, shared_space), query,
                 security=security, top_k=top_k, source=selection.get("source"),
                 read_scope=partial(self._list_scope, skip_unavailable_scope=True),
                 skip_candidate=lambda unit: self._requires_continuity_point_read(
@@ -785,6 +791,34 @@ class QueryOpsMixin:
                 eligible.append(deepcopy(binding))
         return eligible
 
+    @staticmethod
+    def _personal_space(value) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValidationError("personal space must be a non-empty label")
+        space = value.strip()
+        if not space:
+            raise ValidationError("personal space must be a non-empty label")
+        if len(space) > 128:
+            raise ValidationError("personal space must be a non-empty label")
+        if any(ord(char) < 32 for char in space):
+            raise ValidationError("personal space must be a non-empty label")
+        return space
+
+    def _personal_bindings(
+        self, security: RequestSecurityContext, space: str | None = None,
+    ) -> list[PersonalScopeBinding]:
+        candidates = self._personal_candidates(security)
+        if space is None:
+            return candidates
+        shared = security.auth.actor.space == space
+        return [
+            PersonalScopeBinding(binding.scope) if shared else binding
+            for binding in candidates
+            if binding.scope.space == space
+        ]
+
     def list(
         self,
         scope: Scope | None = None,
@@ -806,17 +840,19 @@ class QueryOpsMixin:
                 "lifecycle",
                 "snapshot", "include_lifecycle_counts", "overview_timezone",
                 "collective_destination", "team_label",
+                "space",
             }
             if not personal_only or has_scoped_filters or not valid_selection:
                 raise ValidationError("invalid personal list options; omit scope")
             selection = dict(selection)
+            shared_space = self._personal_space(selection.pop("space", None))
             memory_type = selection.pop("memory_type", None)
             if memory_type is not None and (
                 not isinstance(memory_type, str) or not memory_type.strip()
             ):
                 raise ValidationError("memory_type must be a non-empty string")
             selected_types = [memory_type] if memory_type is not None else None
-            candidates = self._personal_candidates(security)
+            candidates = self._personal_bindings(security, shared_space)
             bindings = {scope_key(binding.scope): binding for binding in candidates}
 
             def read_scope(target, start, size):

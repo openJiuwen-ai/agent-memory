@@ -121,11 +121,14 @@ def test_mcp_config_rollback_removes_only_our_section(tmp_path, monkeypatch):
     config.write_text('[mcp_servers.other]\ncommand = "other"\n', encoding="utf-8")
     writer = CodexWriter()
     entries = writer.merge(INSTALL)
+    with config.open("a", encoding="utf-8") as handle:
+        handle.write('\n[mcp_servers.later]\ncommand = "keep"\n')
     kept = writer.rollback(INSTALL, entries)
     assert kept == []
     data = tomllib.loads(config.read_text(encoding="utf-8"))
     assert "jiuwen-memory" not in data.get("mcp_servers", {})
     assert data["mcp_servers"]["other"]["command"] == "other"
+    assert data["mcp_servers"]["later"]["command"] == "keep"
     assert not writer.verify(INSTALL)
 
 

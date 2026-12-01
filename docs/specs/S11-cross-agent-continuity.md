@@ -4,9 +4,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
+| 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-03 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
@@ -498,7 +498,9 @@ Registry 修改的读改写仍由同一实例锁保护，不允许通过调大�
 调用方需要读到某次写入时须先等待该写入完成，不能依赖读写入队顺序。
 最后使用者释放且已提交操作实际结束后才关闭 runtime；关闭期间新申请等待，关闭失败的实例禁止复用。
 符合 S02 条件的 SDK 文档 Runtime 按 Markdown 目录和 SQLite 索引共用 Portal。
-共用 Runtime 的 Provider 在配置页对应同一个 `instance_id`。其他接续 SDK 的本地 Portal
+共用 Runtime 的 Provider 在配置页对应同一个 `instance_id`。服务内可重载的 Runtime 重建
+HTTP 表面时，必须复用同一个浏览器会话注册表和 cookie 身份；只有服务进程真正退出时才清空会
+话。其他接续 SDK 的本地 Portal
 跟随 Runtime 的共享生命周期。每个 Provider 签发的浏览器授权
 绑定该 Provider 自己的可信安全上下文来源。签发链接和处理请求时，来源的认证主体须与
 Provider 取得 Runtime 时相同。每次请求还要复核角色、凭据及委托权限。Provider 退出时撤销
@@ -594,6 +596,8 @@ general 使用同一关系集合的有界通用展开。所有策略对返回判
 工具命名：内核 MCP 沿用 `memory_<方法名>`（`memory_add`、`memory_search`、`memory_continuity_task`、`memory_continuity_recover`，角色模式另有 `memory_continuity_relation`）；JiuwenSwarm 适配器为 `agent_memory_<方法名>`。服务端无法报告 `continuity_mode` 时适配器按接续模式注册（少注册优于误注册）。
 
 Provider/MCP Adapter 只负责注册、可信上下文、参数转换及结构化回写，不执行图算法。已固定职责可经连接配置提供默认值；多职责 Agent 可显式选择。宿主不能表达所需 schema 时由适配器显式转换并测试，不静默丢弃职责或路径。Agent 不需掌握全部边类型，关系策略由服务端维护。
+
+本机 MCP 适配器绑定一个安装，Scope 固定为该安装的 `org + project`，与 hook 使用同一解析来源。工具 schema 不暴露 `scope` 或 search 的 `context`，桥在调用服务前自动注入；调用方绕过 schema 携带这些字段时必须拒绝。显式远程 MCP 不绑定本机安装，仍由调用方按要求传 Scope；两种模式不得互相回退。
 
 ## 结构化职责视图（role-view/2）
 

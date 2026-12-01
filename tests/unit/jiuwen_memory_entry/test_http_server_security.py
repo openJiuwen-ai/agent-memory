@@ -262,6 +262,31 @@ def dev_http_endpoint():
         server.close(wait=True)
 
 
+def test_borrowed_portal_sessions_survive_http_runtime_close():
+    from jiuwen_memory_entry.portal.sessions import BrowserSessions
+
+    runtime = SimpleNamespace(
+        authenticator=_Authenticator(),
+        rate_limiter=None,
+        workload_guard=None,
+        audit=None,
+        close=lambda **_: None,
+    )
+    sessions = BrowserSessions()
+    grant = sessions.issue({"identity": "persisted"}, page_bound=True)
+    token = sessions.redeem(grant, embedded=True)
+    server = HttpServer(
+        load_config([OFFLINE]), runtime, runtime, portal_sessions=sessions
+    )
+
+    server.close(wait=True)
+
+    assert sessions.lookup(None, token=token) == (True, {"identity": "persisted"}), (
+        "a reloaded HTTP runtime must not close the service-owned browser sessions"
+    )
+    sessions.close()
+
+
 def test_explicit_security_runtime_authorizer_is_the_pep_authorizer() -> None:
     # 白盒回归需验证私有装配真源/故障注入；不为测试扩充公共接口。
     # pylint: disable=protected-access
@@ -2126,6 +2151,64 @@ def test_portal_add_uses_authenticated_scope_and_rejects_other_users_write_targe
     with pytest.raises(PermissionDeniedError):
         invoke_browser_api(api, "add", payload, security=security, write_scope=write_scope)
     assert api.add.call_count == 1
+
+
+def test_project_bound_portal_uses_the_shared_space(monkeypatch):
+    from jiuwen_memory.api import MemoryUnit
+    from jiuwen_memory_entry.portal import requests as portal_requests
+
+    actor = Scope(org="local", agent="dsh")
+    project = Scope(org="local", space="default")
+    auth = AuthContext(actor=actor, role=Role.USER, auth_method="dev")
+    security = new_request_context(auth, surface=Surface.HTTP)
+    api = Mock()
+    captured = {}
+
+    def invoke(api_arg, verb, payload, security):
+        captured.update({"api": api_arg, "verb": verb, "payload": payload, "security": security})
+        return {"items": [], "count": 0}
+
+    monkeypatch.setattr(portal_requests, "invoke_api", invoke)
+    result = invoke_browser_api(
+        api,
+        "list",
+        {"extensions": {"personal": {}}},
+        security=security,
+        write_scope=project,
+    )
+
+    assert captured["verb"] == "list"
+    assert captured["payload"]["extensions"]["personal"]["space"] == "default"
+    assert result["add_context"] == {"agent": "", "agent_locked": True}
+
+    api.add.return_value = []
+    invoke_browser_api(
+        api,
+        "add",
+        {"content": "shared note", "scope": {}},
+        security=security,
+        write_scope=project,
+    )
+    api.add.assert_called_once_with(
+        "shared note",
+        project,
+        security=security,
+        system_metadata={"source_app": "portal"},
+    )
+
+    api.get.return_value = MemoryUnit(
+        id="experience",
+        scope=project,
+        system_metadata={"memory_type": "experience"},
+    )
+    with pytest.raises(PermissionDeniedError):
+        invoke_browser_api(
+            api,
+            "update",
+            {"scope": vars(project), "unit_id": "experience", "patch": {"content": "changed"}},
+            security=security,
+            write_scope=project,
+        )
 
 
 @pytest.mark.parametrize("operation", ["get", "update", "delete"])

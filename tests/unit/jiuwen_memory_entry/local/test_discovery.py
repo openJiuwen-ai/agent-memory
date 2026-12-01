@@ -166,3 +166,56 @@ def test_failed_start_leaves_a_diagnosable_service_log(tmp_path, monkeypatch):
     if os.name != "nt":
         assert log.stat().st_mode & 0o777 == 0o600
     assert str(log) in str(error.value)
+
+
+def test_windows_service_prefers_pythonw(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local import discovery as discovery_module
+
+    home = MemoryHome(tmp_path / "home")
+    home.run_dir.mkdir(parents=True)
+    python = tmp_path / "python.exe"
+    pythonw = tmp_path / "pythonw.exe"
+    python.write_text("", encoding="utf-8")
+    pythonw.write_text("", encoding="utf-8")
+    home.interpreter_file.write_text(str(python), encoding="utf-8")
+    monkeypatch.setattr(discovery_module, "_windows", lambda: True)
+
+    assert getattr(discovery_module, "_service_interpreter")(home) == str(pythonw)
+
+
+def test_windows_service_spawn_hides_console_on_normal_and_degraded_paths(
+    tmp_path, monkeypatch
+):
+    from jiuwen_memory_entry.local import discovery as discovery_module
+
+    home = MemoryHome(tmp_path / "home")
+    seen: list[int] = []
+
+    class _Process:
+        pass
+
+    def popen(_command, *, creationflags, **_kwargs):
+        seen.append(creationflags)
+        if len(seen) == 1:
+            raise OSError("breakaway denied")
+        return _Process()
+
+    monkeypatch.setattr(discovery_module, "_windows", lambda: True)
+    monkeypatch.setattr(discovery_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(
+        discovery_module.subprocess, "DETACHED_PROCESS", 0x8, raising=False
+    )
+    monkeypatch.setattr(
+        discovery_module.subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x100, raising=False
+    )
+    monkeypatch.setattr(
+        discovery_module.subprocess, "CREATE_NO_WINDOW", 0x200, raising=False
+    )
+
+    process, state = getattr(discovery_module, "_spawn")(
+        home, ["pythonw.exe", "-m", "service"], {"env": {}}, "session", True
+    )
+
+    assert isinstance(process, _Process)
+    assert state == "degraded"
+    assert seen == [0x308, 0x208]
