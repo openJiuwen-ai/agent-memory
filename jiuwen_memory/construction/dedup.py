@@ -168,6 +168,14 @@ def credential_filter_clause(candidate: MemoryUnit) -> FilterClause:
 _SINGLE_AGENT_DEDUP_CLASSES = frozenset({"user_profile", "long_term_memory", "daily_memory"})
 
 
+def is_dedup_isolated(candidate: MemoryUnit, existing: MemoryUnit) -> bool:
+    """Return whether credentials or memory classes prevent deduplication."""
+    return (
+        is_credential_dedup_isolated(candidate, existing)
+        or is_memory_class_dedup_isolated(candidate, existing)
+    )
+
+
 def is_credential_dedup_isolated(candidate: MemoryUnit, existing: MemoryUnit) -> bool:
     """凭据与非凭据、或凭据与 user_profile/daily_memory 之间禁止合并/互替/NOOP 吞并。"""
     cand_cred = is_credential_unit(candidate)
