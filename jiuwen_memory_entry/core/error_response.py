@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Shared status mapping and redacted errors for HTTP and CLI."""
 
-from jiuwen_memory.api import AgentMemoryError, safe_error_message
+from jiuwen_memory.api import AgentMemoryError, LLMServiceError, safe_error_message
 
 _RETRY_AFTER_SECONDS = 1
 _HTTP_ERROR_POLICIES = {
@@ -20,6 +20,8 @@ _HTTP_ERROR_POLICIES = {
     "WriteIncompleteError": (409, False, None),
     "RateLimitedError": (429, True, "too many requests"),
     "RateLimitError": (429, True, "too many requests"),
+    "LLMServiceError": (502, False, None),
+    "LLMTimeoutError": (504, False, "Memory model request timed out."),
     "BackendError": (503, True, "service temporarily unavailable"),
     "HealthCheckError": (503, True, "service temporarily unavailable"),
     "SecurityUnavailable": (503, False, "HTTP authentication is not configured"),
@@ -55,6 +57,8 @@ def error_response(error: object, detail: object = "") -> tuple[int, dict[str, o
             status, retryable, fixed_message = _HTTP_ERROR_POLICIES[name]
     else:
         status, retryable, fixed_message = policy
+    model_error = detail if isinstance(detail, LLMServiceError) else error
+    retryable = model_error.retryable if isinstance(model_error, LLMServiceError) else retryable
     if fixed_message is None:
         message = safe_error_message(Exception(str(detail)))
     else:

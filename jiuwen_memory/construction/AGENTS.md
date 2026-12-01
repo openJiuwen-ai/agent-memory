@@ -122,6 +122,9 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
 `md_edit_superseded` 标记并复核各 agent 当前可见正文。
 精确匹配、恢复及作用域边界以 S02 的 `edit_md_file` 规约为准。
 
+- `llm_retry.call_llm_with_retry` 对超时和 `LLMServiceError.retryable=False` 直接抛出，
+  其余异常仍受原有总尝试次数及退避预算约束，不按 SDK 异常类型分流。
+
 0. **派生 metadata 按来源合并**：单源复制 `user_metadata`，多源只保留相等交集；
    `infer` / `procedural` / `middle` / `message_role` 不传播。IndexBuilder 分别投影
    `system_metadata.<key>` 和 `user_metadata.<key>`。

@@ -42,6 +42,14 @@ class ManagedConfiguration:
         result = self._service.save(expected_version, changes, restore=restore)
         return {"version": result.snapshot.version, "applied": result.applied}
 
+    def update_defaults(
+        self, changes: Mapping[str, Any], *, security: RequestSecurityContext,
+    ) -> dict[str, Any]:
+        """可信宿主热更新默认模型；不暴露为 HTTP/Portal 的用户配置入口。"""
+        self._check(security, "write")
+        result = self._service.update_defaults(changes)
+        return {"version": result.snapshot.version, "applied": result.applied}
+
     def retry_publication(self, *, security: RequestSecurityContext) -> dict[str, Any]:
         self._check(security, "write")
         result = self._service.retry_publication()

@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from jiuwen_memory.api import assemble
-from jiuwen_memory.common.errors import LLMTimeoutError
+from jiuwen_memory.common.errors import LLMServiceError, LLMTimeoutError
 from jiuwen_memory.common.security.request_context import internal_context
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.control.executor import ExecutorLane
@@ -145,14 +145,18 @@ def test_two_runtimes_do_not_share_degrade_counters() -> None:
         second.close()
 
 
-def test_single_infer_timeout_releases_lock_without_repeating_extract(monkeypatch) -> None:
+@pytest.mark.parametrize("timeout", [
+    LLMTimeoutError("model timed out"), LLMServiceError(401), LLMServiceError(503),
+])
+def test_single_infer_model_error_releases_lock_without_repeating_extract(
+    monkeypatch, timeout,
+) -> None:
     api = assemble()
-    timeout = LLMTimeoutError("model timed out")
     extract = Mock(side_effect=[timeout, []])
     try:
         monkeypatch.setattr(api._engine._evolver._extractor, "extract", extract)
         options = {"security": _security(), "system_metadata": {"infer": "true"}}
-        with pytest.raises(LLMTimeoutError) as caught:
+        with pytest.raises(type(timeout)) as caught:
             api.add("第一轮", _SCOPE, **options)
         assert caught.value is timeout
         assert extract.call_count == 1

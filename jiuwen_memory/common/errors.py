@@ -145,6 +145,28 @@ class LLMTimeoutError(AgentMemoryError):
     """
 
 
+class LLMServiceError(AgentMemoryError):
+    """模型服务调用失败；只携带可公开的原因和上游状态，不携带响应正文。"""
+
+    def __init__(self, status_code: int | None = None, *, response_error: bool = False):
+        self.upstream_status = status_code
+        self.retryable = False
+        if response_error:
+            message = "Memory model service returned an invalid response."
+        elif status_code is None:
+            message = "Unable to connect to the memory model service."
+            self.retryable = True
+        else:
+            self.retryable = status_code in (408, 409, 429) or 500 <= status_code < 600
+            if status_code in (401, 403):
+                message = f"Memory model authentication failed (upstream HTTP {status_code})."
+            elif status_code == 429:
+                message = "Memory model service rate limit exceeded (upstream HTTP 429)."
+            else:
+                message = f"Memory model request failed (upstream HTTP {status_code})."
+        super().__init__(message)
+
+
 class BackendError(AgentMemoryError):
     """
     底层存储/插件后端的非预期失败（网络、IO、远端报错等），区别于上述

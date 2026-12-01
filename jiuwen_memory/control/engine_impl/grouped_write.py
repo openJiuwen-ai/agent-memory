@@ -19,7 +19,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from jiuwen_memory.common.errors import AgentMemoryError, LLMTimeoutError, WriteIncompleteError
+from jiuwen_memory.common.errors import (
+    AgentMemoryError,
+    LLMServiceError,
+    LLMTimeoutError,
+    WriteIncompleteError,
+)
 from jiuwen_memory.common.ingest_cancellation import IngestCancelled
 from jiuwen_memory.common.log import get_logger, metadata_for_log
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
@@ -377,7 +382,7 @@ class GroupedWriteMixin:
                 grouped = await self._evolve_units(segment, units, grouped=True, guard=guard)
             except ExtractNotCommittedError as exc:
                 cause = exc.__cause__
-                if len(segment) == 1 and isinstance(cause, LLMTimeoutError):
+                if len(segment) == 1 and isinstance(cause, (LLMTimeoutError, LLMServiceError)):
                     _set_failure(outcomes[indices[0]], cause)
                     return
                 self.write_signals.record(

@@ -282,3 +282,132 @@ def test_provider_switch_checks_saved_temperature_against_new_provider(tmp_path)
         assert config.save(1, {**changes, temperature: 1}, security=object())["applied"]
     finally:
         runtime.close()
+
+
+@pytest.fixture
+def host_config(tmp_path):
+    params = {
+        "llm_model": "old", "llm_base_url": "https://old.invalid/v1",
+        "llm_api_key": "synthetic-key",
+    }
+    base = AssemblyContext.from_dict({"llm": {"default": {"target": "openai", "params": params}}})
+    store = SQLiteOverlayStore(tmp_path / "settings.db")
+    service = ManagedConfigService(base, ManagedFields(base, ["default"]), store)
+    defaults = {f"llm.default.params.{key}": value for key, value in params.items()}
+    defaults["llm.default.target"] = "openai"
+    return service, store, defaults
+
+
+@pytest.mark.parametrize("operation", ["read", "commit"])
+@pytest.mark.parametrize("registered", [False, True])
+def test_failed_host_update_preserves_inheritance(host_config, monkeypatch, operation, registered):
+    service, store, defaults = host_config
+    if registered:
+        service.update_defaults(defaults)
+    model = "llm.default.params.llm_model"
+    with monkeypatch.context() as patch:
+        patch.setattr(store, operation, Mock(side_effect=OSError("unavailable")))
+        with pytest.raises(OSError, match="unavailable"):
+            service.update_defaults({**defaults, model: "new"})
+    assert store.read().version == 0
+    assert service.assembly_context().lookup("llm", "default").params["llm_model"] == "old"
+    service.save(0, {model: "explicit"})
+    expected = set(defaults) if registered else {model}
+    assert set(store.read().values) == expected
+
+
+def test_unchanged_host_defaults_register_without_advancing_version(host_config):
+    service, store, defaults = host_config
+    service.update_defaults(defaults)
+    assert store.read().version == 0
+    service.save(0, {"llm.default.params.llm_model": "explicit"})
+    assert set(store.read().values) == set(defaults)
+
+
+def test_host_update_keeps_committed_defaults_for_publication_retry(host_config):
+    service, store, defaults = host_config
+    source = Mock()
+    source.apply.side_effect = RuntimeError("apply failed")
+    service.bind_runtime(source)
+    model = "llm.default.params.llm_model"
+    result = service.update_defaults({**defaults, model: "new"})
+    assert result.snapshot.version == 1 and not result.applied
+    assert not store.read().values
+    source.apply.side_effect = None
+    source.apply.return_value = True
+    assert service.retry_publication().applied
+    context, version = source.apply.call_args.args
+    assert context.lookup("llm", "default").params["llm_model"] == "new"
+    assert version == 1
+    service.save(1, {model: "explicit"})
+    assert set(store.read().values) == set(defaults)
+
+
+@pytest.mark.parametrize("temperature_source", ["host", "saved"])
+def test_host_update_checks_effective_provider_temperature(host_config, temperature_source):
+    service, store, defaults = host_config
+    temperature = "llm.default.params.llm_temperature"
+    changes = {**defaults, "llm.default.target": "dashscope"}
+    if temperature_source == "saved":
+        service.save(0, {temperature: 2})
+    else:
+        changes[temperature] = 2
+    before = store.read()
+    with pytest.raises(ValidationError, match="model numeric value"):
+        service.update_defaults(changes)
+    assert store.read() == before
+    assert service.assembly_context().lookup("llm", "default").target == "openai"
+    model = "llm.default.params.llm_model"
+    service.save(before.version, {model: "explicit"})
+    assert set(store.read().values) == set(before.values) | {model}
+
+
+def test_saved_temperature_overrides_host_default_before_validation(host_config):
+    service, store, defaults = host_config
+    temperature = "llm.default.params.llm_temperature"
+    service.save(0, {temperature: 0.5})
+    service.update_defaults({**defaults, "llm.default.target": "dashscope", temperature: 2})
+    context = service.assembly_context()
+    assert context.lookup("llm", "default").params["llm_temperature"] == 0.5
+    assert store.read().version == 2
+
+
+def test_pinning_without_credentials_explains_failure_and_allows_parameters(
+    host_config, monkeypatch,
+):
+    service, store, defaults = host_config
+    monkeypatch.setattr(service, "credentials", None)
+    service.update_defaults(defaults)
+    with pytest.raises(ValidationError, match="无法保存完整模型连接.*凭据"):
+        service.save(0, {"llm.default.params.llm_model": "explicit"})
+    assert store.read().version == 0
+    assert not store.read().values
+    temperature = "llm.default.params.llm_temperature"
+    service.save(0, {temperature: 0.5})
+    assert store.read().values == {temperature: 0.5}
+
+
+@pytest.mark.parametrize("case", ["partial", "locked"])
+def test_host_update_rejects_incomplete_or_locked_endpoint(host_config, case):
+    service, store, defaults = host_config
+    model = "llm.default.params.llm_model"
+    if case == "partial":
+        defaults.pop("llm.default.params.llm_api_key")
+    else:
+        base = service.assembly_context()
+        service = ManagedConfigService(
+            base, ManagedFields(base, ["default"]), store, locked_keys=frozenset({model}),
+        )
+    with pytest.raises(ValidationError, match="complete endpoint|locked fields"):
+        service.update_defaults({**defaults, model: "new"})
+    assert store.read().version == 0 and not store.read().values
+    assert service.assembly_context().lookup("llm", "default").params["llm_model"] == "old"
+
+
+def test_edit_and_restore_same_inherited_endpoint_is_rejected(host_config):
+    service, store, defaults = host_config
+    service.update_defaults(defaults)
+    with pytest.raises(ValidationError, match="restore the complete endpoint separately"):
+        service.save(0, {"llm.default.params.llm_model": "new"},
+                     restore=["llm.default.params.llm_base_url"])
+    assert store.read().version == 0 and not store.read().values

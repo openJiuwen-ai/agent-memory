@@ -36,6 +36,9 @@ class LLM(Plugin):
         超时契约：实现必须把自家 SDK 的超时异常转换为
         common.errors.LLMTimeoutError（或内建 TimeoutError 子类）后抛出——
         调用方据此统一做"超时不重试"，不感知具体 SDK 异常。
+        服务错误契约：连接、HTTP 状态及 SDK 响应校验异常转换为
+        common.errors.LLMServiceError，原异常保留为 __cause__，不向调用方暴露正文。
+        retryable 由领域异常统一分类，消费方不得重新按具体 SDK 异常判定。
         """
 
     def generate(self, prompt: str, **options: object) -> str:

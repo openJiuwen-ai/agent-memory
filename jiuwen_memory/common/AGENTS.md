@@ -187,6 +187,10 @@ privacy_rule_ids / privacy_categories 诊断摘要，客户端不可赋值。私
 
 ## 本地约束
 
+- **LLM 错误契约**：OpenAI/DashScope 把 SDK 服务异常转换为 `LLMServiceError`，
+  保留原始异常链，公开文案不含上游正文；`retryable` 由该领域类型统一分类，
+  超时仍用 `LLMTimeoutError`。
+
 - 内置 video ASR 分片、上传/查询重试、轮询和视频 LLM/VLM 应用层重试共享摄入信号；
   检查点取消须原样传播，不能被通用异常包装或重试吞掉。common 不反向导入 control，
   信号由控制器绑定和 reset；未绑定信号的直接插件调用保持原行为。

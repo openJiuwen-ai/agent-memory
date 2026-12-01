@@ -1299,6 +1299,8 @@ def test_document_cancel_during_commit_keeps_lock_and_records_ids(
     ("agent", "lock", "Timed out waiting for the memory write lock."),
     ("agent", "other", "Memory write failed; check the service logs for details."),
     ("team", "lock", "Timed out waiting for the memory write lock."),
+    ("agent", "model", "Memory model request failed (upstream HTTP 405)."),
+    ("team", "model", "Memory model request failed (upstream HTTP 405)."),
 ])
 def test_sdk_write_error_reaches_tool_without_breaking_sync(
     monkeypatch, caplog, scene, kind, expected,
@@ -1313,9 +1315,12 @@ def test_sdk_write_error_reaches_tool_without_breaking_sync(
         )
         await provider.initialize(user_id="developer", scope_id="local")
         try:
+            from jiuwen_memory.api import LLMServiceError
+
             error = LockTimeoutError if kind == "lock" else RuntimeError
-            write = AsyncMock(side_effect=error("private backend details"))
-            batch_write = AsyncMock(side_effect=error("private backend details"))
+            failure = LLMServiceError(405) if kind == "model" else error("private backend details")
+            write = AsyncMock(side_effect=failure)
+            batch_write = AsyncMock(side_effect=failure)
             monkeypatch.setattr(provider._client._api, "add_async", write)
             monkeypatch.setattr(provider._client._api, "batch_add_async", batch_write)
             tool = "team_memory_write" if scene == "team" else "agent_memory_conclude"
@@ -1341,6 +1346,8 @@ def test_sdk_write_error_reaches_tool_without_breaking_sync(
     ("timeout", "Memory service request timed out; write outcome is unknown.", 1),
     ("connect", "Unable to connect to the memory service.", 1),
     ("http_error", "Memory write failed: HTTP 503.", 1),
+    ("model", "Memory model request failed (upstream HTTP 405).", 0),
+    ("model_timeout", "Memory model request timed out.", 0),
     ("html_error", "Memory write failed: HTTP 502.", 1),
     ("invalid_json", "Memory write failed; write outcome is unknown.", 1),
     ("empty", "", 0),
@@ -1363,6 +1370,15 @@ def test_http_write_error_reaches_tool_and_preserves_breaker(
         if case == "lock":
             status, body, _ = error_response(LockTimeoutError, "private lock key")
             return httpx.Response(status, json=body)
+        if case == "model":
+            return httpx.Response(502, json={
+                "error": "LLMServiceError",
+                "message": "Memory model request failed (upstream HTTP 405).",
+            })
+        if case == "model_timeout":
+            return httpx.Response(504, json={
+                "error": "LLMTimeoutError", "message": "Memory model request timed out.",
+            })
         if case == "http_error":
             return httpx.Response(503, json={"error": "BackendError"})
         if case == "html_error":
@@ -3802,3 +3818,52 @@ class TestCredentialIsolationAndProfileOverflow:
         ]
         assert len(project_filters) == 1
         assert project_filters[0].get("system_metadata.is_credential") == {"ne": "true"}
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("failure", [
+    (502, "LLMServiceError", "Memory model authentication failed."),
+    (504, "LLMTimeoutError", "Memory model request timed out."),
+])
+def test_http_model_failures_do_not_block_reads(explicit, failure, caplog):
+    httpx = pytest.importorskip("httpx")
+    status, error_type, message = failure
+
+    requests = []
+
+    def respond(request):
+        requests.append(request.url.path)
+        if request.url.path == "/v1/list":
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(status, json={
+            "error": error_type, "message": message + " api_key=test-secret",
+            "details": "private upstream body",
+        })
+
+    async def run():
+        client = _HttpClient("http://memory.test")
+        async with httpx.AsyncClient(
+            base_url="http://memory.test", transport=httpx.MockTransport(respond),
+        ) as http:
+            client._http, client._is_initialized = http, True
+            client._consecutive_failures = 4
+            for _ in range(5):
+                if explicit:
+                    with pytest.raises(AgentMemoryClientError, match="Memory model"):
+                        await client._post_verb("add", {}, raise_on_write_error=True)
+                else:
+                    assert await client._post_verb("add", {}) is None
+                assert client._consecutive_failures == 0
+            assert not client.is_unavailable()
+            assert await client._post_verb("list", {}) == {"items": []}
+            assert requests == ["/v1/add"] * 5 + ["/v1/list"]
+
+    asyncio.run(run())
+    warnings = [text for text in caplog.messages if "/v1/add model failure:" in text]
+    assert len(warnings) == (0 if explicit else 5)
+    if not explicit:
+        assert f"HTTP {status} error_type={error_type}" in warnings[0]
+        assert message in warnings[0]
+        assert "api_key=<redacted>" in warnings[0]
+    assert "test-secret" not in caplog.text
+    assert "private upstream body" not in caplog.text

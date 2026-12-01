@@ -88,6 +88,8 @@ def test_managed_configuration_denied_actions_do_not_call_service(decision):
         gate.save(0, {"x": 1}, security=object())
     with pytest.raises(PermissionDeniedError):
         gate.retry_publication(security=object())
+    with pytest.raises(PermissionDeniedError):
+        gate.update_defaults({"llm.default.params.llm_model": "new"}, security=object())
     assert service.mock_calls == []
 
 

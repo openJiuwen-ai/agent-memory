@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from jiuwen_memory.api import assemble_managed_runtime
-from jiuwen_memory.common.errors import ConflictError
+from jiuwen_memory.common.errors import ConflictError, ValidationError
 from jiuwen_memory.common.llm.base import LlmProducer
 from jiuwen_memory.common.type_def import ChatMessage
 from jiuwen_memory.config.overlay_store import SQLiteOverlayStore
@@ -209,5 +209,62 @@ def test_shared_handle_switches_provider_and_restores_startup_model(
             2, {}, restore=["llm.default.target", *endpoint], security=object()
         )["applied"]
         assert handle.chat([ChatMessage(role="user", content="hello")]) == "old"
+    finally:
+        runtime.close()
+
+
+def test_host_default_updates_preserve_explicit_endpoint_and_restore(
+    tmp_path, clients, managed_models,
+):
+    path = tmp_path / "config.db"
+    runtime = runtime_at(path)
+
+    def defaults(model):
+        return {
+            "llm.default.target": "openai",
+            "llm.default.params.llm_model": model,
+            "llm.default.params.llm_base_url": f"https://{model}.invalid/v1",
+            "llm.default.params.llm_api_key": f"{model}-synthetic-key",
+        }
+
+    def publish(model):
+        result = runtime.configuration.update_defaults(defaults(model), security=object())
+        assert result["applied"]
+        return result["version"]
+
+    def reply():
+        return managed_models[-1].chat([ChatMessage(role="user", content="hello")])
+
+    try:
+        version = publish("first")
+        assert reply() == "first"
+        assert not SQLiteOverlayStore(path).read().values
+        version = publish("second")
+        assert reply() == "second"
+        with pytest.raises(ValidationError, match="API Key"):
+            runtime.configuration.save(version, {
+                "llm.default.params.llm_base_url": "https://different.invalid/v1",
+            }, security=object())
+        result = runtime.configuration.save(version, {
+            "llm.default.params.llm_model": "explicit",
+        }, security=object())
+        assert result["applied"]
+        version = publish("third")
+        assert reply() == "explicit"
+        assert clients[0][-1].settings["base_url"] == "https://second.invalid/v1"
+        assert clients[0][-1].settings["api_key"] == "second-synthetic-key"
+        assert b"second-synthetic-key" not in path.read_bytes()
+    finally:
+        runtime.close()
+    runtime = runtime_at(path)
+    try:
+        version = publish("fourth")
+        assert reply() == "explicit", "Saved explicit configuration survives restart"
+        assert clients[0][-1].settings["base_url"] == "https://second.invalid/v1"
+        assert clients[0][-1].settings["api_key"] == "second-synthetic-key"
+        assert runtime.configuration.save(
+            version, {}, restore=list(defaults("fourth")), security=object(),
+        )["applied"]
+        assert reply() == "fourth"
     finally:
         runtime.close()
