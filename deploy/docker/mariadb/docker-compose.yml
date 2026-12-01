@@ -1,0 +1,95 @@
+# agent-memory backend stack using MariaDB (KV, F10) and remote model APIs.
+#
+# Use with:
+#   cp .env.example .env
+#   docker compose up -d --build
+name: agent-memory-mariadb
+
+services:
+  mariadb:
+    image: mariadb:11.8
+    environment:
+      MARIADB_DATABASE: "${MARIADB_DB:-agent_memory}"
+      MARIADB_USER: "${MARIADB_USER:-agent_memory}"
+      MARIADB_PASSWORD: "${MARIADB_PASSWORD:?Set MARIADB_PASSWORD}"
+      MARIADB_ROOT_PASSWORD: "${MARIADB_ROOT_PASSWORD:?Set MARIADB_ROOT_PASSWORD}"
+    # 显式 utf8mb4 + 大小写敏感 collation（表级已再钉死）；不得启用 ORACLE sql_mode。
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_nopad_bin
+    volumes:
+      - mariadb-data:/var/lib/mysql
+      - ../../../scripts/mariadb_schema.sql:/docker-entrypoint-initdb.d/10-agent-memory.sql:ro
+    healthcheck:
+      test:
+        - CMD
+        - healthcheck.sh
+        - --connect
+        - --innodb_initialized
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.13.4
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+      - bootstrap.memory_lock=true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -sf 'http://localhost:9200/_cluster/health?wait_for_status=yellow' >/dev/null || exit 1
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  agent-memory:
+    environment:
+      # The application only needs its own DSN.
+      MARIADB_ROOT_PASSWORD: ""
+      MARIADB_PASSWORD: ""
+      MARIADB_DSN: "${MARIADB_DSN:?Set MARIADB_DSN with URL-encoded credentials}"
+      STORAGE_ENCRYPTION_ENABLED: "${STORAGE_ENCRYPTION_ENABLED:-false}"
+    build:
+      context: ../../..
+      dockerfile: deploy/docker/postgres/Dockerfile
+    env_file:
+      - .env
+    volumes:
+      - ./config.yml:/config/config.yml:ro
+    ports:
+      - "${HTTP_BIND_ADDRESS:-127.0.0.1}:8137:8137"
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request,sys;
+          sys.exit(0 if urllib.request.urlopen('http://localhost:8137/healthz').status==200 else 1)
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    restart: unless-stopped
+
+volumes:
+  mariadb-data:
+  es-data:

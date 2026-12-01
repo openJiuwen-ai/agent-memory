@@ -22,6 +22,10 @@ globals:
 # ---- 换存储后端：覆盖各命名空间下的 default 实例（三方后端必填参数在 build 期即校验）----
 # kv_store:
 #   default: { target: redis, params: { url: "redis://localhost:6379/0", db: 0 } }
+#   # MariaDB（F10）：dsn 必含 database；TLS 只认 ssl_verify/ssl_ca_cert 参数
+#   # default: { target: mariadb, params: { dsn: "mariadb://user:pass@localhost:3306/agent_memory" } }
+#   # MySQL Community 8.4（F10）：只选为 KV，向量端口独立配置（如下方 Milvus）
+#   # default: { target: mysql, params: { dsn: "mysql://user:pass@localhost:3306/agent_memory" } }
 # vector_store:
 #   default: { target: milvus, params: { uri: "http://localhost:19530" } }
 

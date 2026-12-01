@@ -50,12 +50,15 @@ multimodal = [
     # video_asr 归一化经 HTTP 拉取转写结果（函数级惰性 import）。
     "requests>=2.31",
 ]
-# 接真后端部署所需的客户端库（Milvus / Elasticsearch / Redis / PostgreSQL）+ YAML 配置解析。
+# 接真后端部署所需的客户端库（Milvus / Elasticsearch / Redis / PostgreSQL / MariaDB / MySQL）+ YAML 配置解析。
 deploy = [
     "pymilvus>=2.4",
     "elasticsearch>=8,<9",
     "redis>=5",
     "asyncpg>=0.30",
+    # MariaDB 与 MySQL 存储后端。PyMySQL 为 MIT 纯 Python 客户端；rsa extra 供
+    # caching_sha2_password / sha256_password 认证（MariaDB 原生密码认证无需它）。
+    "PyMySQL[rsa]>=1.2.4",
     "pyyaml>=6",
     # 角色记忆证据图的持久图后端（F10 §3.4）。代码惰性导入：未安装时注册仍成功，
     # 装配该后端时报明确错误。
