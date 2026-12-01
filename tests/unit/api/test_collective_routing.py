@@ -510,10 +510,11 @@ def test_batch_items_without_a_scope_are_routed_per_item(api) -> None:
 def test_routing_probes_carry_unique_ids(api) -> None:
     """一批多条时探针 id 逐条唯一。
 
-    ``LLMRouter`` 按 id 把模型给的结论对回条目。``MemoryUnit.id`` 缺省是空串，探针不显式
-    赋值时一批内各条的 id 全相同，比对表被逐条覆盖，整批取到最后一条的结论——失效方向是
-    静默错落点，可扩权（个人内容进协作空间）也可失权，而落点仍在候选集内，
-    ``route_batch`` 的候选集校验兜不住。
+    判定按批内序号对位（``route_batch`` 返回与输入等长的结果），``LLMRouter`` 不再读
+    id 匹配；探针不落盘、id 不进条目 metadata。入口仍给每条合成唯一 id：探针只活在
+    路由日志/trace（按 ``unit.id[:8]`` 摘要）里，缺省空串会让同批探针在这些按 id
+    记账的面上不可区分，第三方判定实现按 id 记账时拿到的值也不确定。本用例钉住
+    入口的这条约定。
     """
     api.batch_add(
         [BatchWriteItem(content="项目部署在集群 A"), BatchWriteItem(content="偏好深色主题")],

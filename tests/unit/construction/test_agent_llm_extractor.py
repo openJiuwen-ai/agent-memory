@@ -393,7 +393,7 @@ def test_non_reclassifying_extractors_preserve_source_is_credential():
     assert kw_proc[0].system_metadata.get("is_credential") == "true"
 
     base_item = json.loads(_candidate_json())[0]
-    base_item["source_id"] = "u-cred"
+    base_item["source_id"] = 1
     base_ext = ExtractorImpl(llm=RecordingLLM(responses=[json.dumps([base_item])]))
     base_derived = base_ext.extract([cred_source])
     assert len(base_derived) == 1
