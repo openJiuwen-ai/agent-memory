@@ -1203,7 +1203,7 @@ function memoryViewOf(unit){
     project,session:scope.session,tier:unit.tier,lifecycle:unit.lifecycle,tags:unit.tags,
     source_ref:unit.source_ref,supersedes:unit.supersedes,memory_class:metadata.memory_class||'',
     destination,dimension,team_label:metadata.team_label||'',shareable:metadata.shareable===true,
-    title:destination&&typeof metadata.md_title==='string'?metadata.md_title.trim():'',
+    title:typeof metadata.md_title==='string'?metadata.md_title.trim():'',
     created_at:unit.temporal.t_ingest,
   };
 }
@@ -1461,8 +1461,10 @@ function memoryStatusBadge(item,fallback,compact=false){
 }
 function appendCollectiveBadges(root,item){
   if(!item.destination)return;
-  const destination=destinationLabels.get(item.destination)||item.destination;
-  root.append(node('span',item.dimension?joinText([destination,item.dimension],' · '):destination,'badge'));
+  if(item.destination!=='project'||!item.project){
+    const destination=destinationLabels.get(item.destination)||item.destination;
+    root.append(node('span',item.dimension?joinText([destination,item.dimension],' · '):destination,'badge'));
+  }
   if(item.team_label)root.append(node('span',contentLabels.get(item.team_label)||item.team_label,'badge blue'));
 }
 function cards(target,items){
@@ -1485,7 +1487,7 @@ function cards(target,items){
     appendCollectiveBadges(meta,item);
     if(item.source||!item.destination)meta.append(node('span',msg('memoryMetadata',msg('app'),item.source||msg('sourceUnknown'))));
     if((item.agent_label||item.agent)&&item.destination!=='agent')meta.append(node('span',msg('memoryMetadata','Agent',item.agent_label||item.agent)));
-    if(item.project&&item.destination!=='project')meta.append(node('span',msg('memoryMetadata',msg('project'),item.project)));
+    if(item.project)meta.append(node('span',msg('memoryMetadata',msg('project'),item.project)));
     if(item.tier)meta.append(node('span',msg('tierBadge',tierLabels.get(item.tier)||item.tier)));
     if(item.memory_class)meta.append(node('span',msg('classBadge',classLabels.get(item.memory_class)||item.memory_class)));
     if(item.experience){

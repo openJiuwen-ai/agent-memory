@@ -10,6 +10,7 @@ from jiuwen_memory.api.collective import (
     dimensions_of,
     select_collective_coordinates,
 )
+from jiuwen_memory.api.personal_memory import portal_owns_collective_scope
 from jiuwen_memory.common.errors import (
     PermissionDeniedError,
     UnsupportedCapabilityError,
@@ -58,7 +59,7 @@ class CollectiveOpsMixin:
     def _guard_collective_unit(self, unit: MemoryUnit, security: RequestSecurityContext) -> None:
         if not is_collective_metadata(unit.system_metadata):
             return
-        if unit.system_metadata.get("shareable") is True:
+        if unit.system_metadata.get("shareable") is True or portal_owns_collective_scope(unit.scope, security):
             return
         coordinates = self._require_collective_subject(
             unit.scope, security, Action.READ, "read unit",

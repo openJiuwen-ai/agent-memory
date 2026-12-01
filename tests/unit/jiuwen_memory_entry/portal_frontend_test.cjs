@@ -224,13 +224,20 @@ async function teamTopicShowsLandingAndLabelWithoutExtraFilters() {
   const recovered = {...unit('记录发布前检查结果'), id:'recovered', lifecycle:'active', system_metadata:{
     md_filename:'memory/team_memory/agents/agent/MEMORY.md', memory_class:'agent_memory',
   }};
+  const soloProject = {...unit('单 Agent 项目正文'), id:'solo-project', system_metadata:{
+    project:'default', memory_class:'long_term_memory', md_title:'单 Agent 项目标题',
+  }};
+  const collectiveProject = {...unit('群体项目正文'), id:'collective-project', system_metadata:{
+    collective_destination:'project', project:'default', memory_class:'project_memory',
+    md_title:'群体项目标题',
+  }};
   const calls = [];
   const page = setup(async action => {
     assert.equal(action, 'get');
     return response(team);
   }, async body => {
     calls.push(body);
-    const items = body.memory_class==='team_memory' ? [team] : [agent, recovered];
+    const items = body.memory_class==='team_memory' ? [team] : [agent, recovered, soloProject, collectiveProject];
     return response({items, count:items.length, snapshot:'s'});
   });
   await page.run("switchTab('team')");
@@ -252,6 +259,15 @@ async function teamTopicShowsLandingAndLabelWithoutExtraFilters() {
   const agentRows = page.get('memory-list').children;
   assert.match(agentRows[0].textContent, /Agent · 发布专家/);
   assert.match(agentRows[1].textContent, /Agent · agent/);
+  assert.match(agentRows[2].textContent, /单 Agent 项目标题/);
+  assert.match(agentRows[3].textContent, /群体项目标题/);
+  const collectiveMeta = agentRows[3].children.find(child => child.className === 'memory-meta');
+  assert.ok(collectiveMeta);
+  assert.ok(!collectiveMeta.children.some(child => child.className === 'badge' && child.textContent === 'Project'));
+  for (const row of agentRows.slice(2)) {
+    assert.equal((row.textContent.match(/default/g) || []).length, 1);
+    assert.match(row.textContent, /Project: default/);
+  }
 }
 
 async function languageSwitchKeepsDraftAndPreference() {

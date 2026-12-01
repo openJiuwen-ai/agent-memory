@@ -35,10 +35,12 @@ from jiuwen_memory.common.security.authentication.base import Authenticator
 from jiuwen_memory.common.security.authorization.authorization_impl.allow_all_authorizer import (
     AllowAllAuthorizer,
 )
+from jiuwen_memory.common.security.request_context import new_request_context
 from jiuwen_memory.common.security.types import (
     Action,
     AuthContext,
     Role,
+    Surface,
     get_current,
 )
 from jiuwen_memory.common.type_def import Scope
@@ -2151,9 +2153,10 @@ def test_portal_add_uses_authenticated_scope_and_rejects_other_users_write_targe
 def test_portal_record_operations_recheck_binding_and_read_permission(operation):
     api = Mock()
     scope = Scope(org="local", user="alice")
-    security = SimpleNamespace(auth=SimpleNamespace(actor=scope))
+    auth = AuthContext(actor=scope, role=Role.USER, auth_method="dev")
+    security = new_request_context(auth, surface=Surface.HTTP)
 
-    def call(target):
+    def call(target, *, context=security):
         payload = {"scope": vars(target), "unit_id": "one"}
         if operation == "update":
             payload["patch"] = {"content": "changed"}
@@ -2161,7 +2164,12 @@ def test_portal_record_operations_recheck_binding_and_read_permission(operation)
             payload = {"selector": {
                 "scope": vars(target), "unit_ids": ["one"], "mode": "forget",
             }}
-        return invoke_browser_api(api, operation, payload, security=security)
+        return invoke_browser_api(api, operation, payload, security=context)
+
+    sdk_context = new_request_context(auth, surface=Surface.SDK)
+    with pytest.raises(PermissionDeniedError):
+        call(scope, context=sdk_context)
+    api.get.assert_not_called()
 
     with pytest.raises(PermissionDeniedError):
         call(Scope(org="other"))
@@ -2169,6 +2177,7 @@ def test_portal_record_operations_recheck_binding_and_read_permission(operation)
     api.get.side_effect = PermissionDeniedError()
     with pytest.raises(PermissionDeniedError):
         call(scope)
+    api.get.assert_called_once()
     api.update.assert_not_called()
     api.delete.assert_not_called()
 
