@@ -91,9 +91,8 @@ from jiuwen_memory.construction.curator import Curator, CuratorProducer
 from jiuwen_memory.construction.dedup import (
     Dedup,
     DedupProducer,
-    is_credential_dedup_isolated,
     is_credential_unit,
-    is_memory_class_dedup_isolated,
+    is_dedup_isolated,
     prioritize_exact_identifier_hits,
     same_scope,
     shares_exact_identifier,
@@ -697,8 +696,7 @@ class OrchestratingEvolver(Evolver):
             hit_units = [
                 (unit, score)
                 for unit, score in hit_units
-                if not is_credential_dedup_isolated(candidate, unit)
-                and not is_memory_class_dedup_isolated(candidate, unit)
+                if not is_dedup_isolated(candidate, unit)
             ]
             if not hit_units:
                 direct_add.append((candidate, None, 0.0))
@@ -823,10 +821,7 @@ class OrchestratingEvolver(Evolver):
         if (
             decision == DedupDecision.NOOP
             and existing_unit is not None
-            and (
-                is_credential_dedup_isolated(candidate, existing_unit)
-                or is_memory_class_dedup_isolated(candidate, existing_unit)
-            )
+            and is_dedup_isolated(candidate, existing_unit)
         ):
             decision = DedupDecision.ADD
             existing_unit = None
@@ -870,8 +865,7 @@ class OrchestratingEvolver(Evolver):
             )
             if (
                 not target_active
-                or is_credential_dedup_isolated(candidate, existing_unit)
-                or is_memory_class_dedup_isolated(candidate, existing_unit)
+                or is_dedup_isolated(candidate, existing_unit)
             ):
                 decision = DedupDecision.ADD
                 existing_unit = None
@@ -1148,8 +1142,7 @@ class OrchestratingEvolver(Evolver):
         hit_units: list[tuple[MemoryUnit, float]] = [
             (unit, score)
             for unit, score in self._dedup.recall(candidate)
-            if not is_credential_dedup_isolated(candidate, unit)
-            and not is_memory_class_dedup_isolated(candidate, unit)
+            if not is_dedup_isolated(candidate, unit)
         ]
         if not hit_units:
             logger.debug("Evolver._dedup_single: no hits for candidate %s → ADD", candidate.id[:8])
