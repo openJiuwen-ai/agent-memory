@@ -1742,7 +1742,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 return None
             try:
                 result = await self._client.add(
-                    "", self.bound_scope(), system_metadata={"infer": True, "sources": sources},
+                    "", self.bound_scope(),
+                    system_metadata={"infer": True, "sources": sources, "source_app": "jiuwenswarm"},
                 )
             except Exception as exc:
                 logger.warning(

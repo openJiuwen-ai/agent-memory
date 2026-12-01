@@ -75,8 +75,11 @@ class CollectiveOpsMixin:
         coordinates = self._require_collective_subject(scope, security, Action.WRITE, "add")
         options = dict(system_metadata or {})
         coordinates = select_collective_coordinates(coordinates, options.pop("coords", None))
-        if options.keys() - {"infer", "shareable", "pipeline"}:
-            raise ValidationError("collective add accepts only infer and shareable system metadata")
+        if options.keys() - {"infer", "shareable", "pipeline", "source_app"}:
+            raise ValidationError("unsupported collective add system metadata")
+        source_app = options.get("source_app", "")
+        if not isinstance(source_app, str):
+            raise ValidationError("source_app must be a string")
         if options.get("pipeline", "collective_turn") != "collective_turn":
             raise ValidationError("collective add requires the collective_turn pipeline")
         if str(options.get("infer", True)).lower() != "true":
@@ -167,6 +170,8 @@ class CollectiveOpsMixin:
             key = destinations[destination]
             target = scope
             metadata = collective_landing_metadata(destination, key, shareable=shareable)
+            if source_app.strip():
+                metadata["source_app"] = source_app.strip()
             if destination == "user_profile":
                 target = Scope(org=scope.org, space=scope.space, user=scope.user)
             elif destination in coordinates:
