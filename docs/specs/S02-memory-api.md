@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-01 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/F05-personal-memory-portal.md |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -476,6 +476,7 @@ HTTP edge 将成功或失败响应统一写入 JSON；错误响应固定包含�
 | `ValidationError` / 字段非法 | 400 | `false` | 脱敏后的字段级原因 |
 | `UnsupportedCapabilityError` | 400 | `false` | 脱敏后的能力不支持原因 |
 | `PolicyError` | 400 | `false` | 脱敏后的策略错误信息 |
+| `LockTimeoutError` | 400 | `true` | `Timed out waiting for the memory write lock.` |
 | 缺失或非法凭据 | 401 | `false` | `authentication failed` |
 | `PermissionDeniedError` | 403 | `false` | `permission denied` |
 | `NotFoundError` / 未知路径或 verb | 404 | `false` | `resource not found` |
@@ -1746,6 +1747,12 @@ detail 为 `{"reason":"max_nodes","dropped":"N"}`，N 为本次检索捕获区�
 
 `LockTimeoutError` 由 `jiuwen_memory.api` 重导出，复用内核原异常类型，
 供 SDK 和 Adapter 捕获；调用方不需要依赖内部锁模块。
+HTTP/CLI 的共享错误映射保留 HTTP 400 以兼容既有调用方，但显式标记 `retryable: true`，只返回固定安全提示，
+不暴露锁键或租户坐标。此标志不自动重放写入：批量部分完成及结果未知仍按原有恢复契约处理，
+`WriteIncompleteError` 保持不可直接重试。
+上述固定提示和重试标记仅适用于 HTTP/CLI 共享错误映射；MCP 与 legacy 的旧错误输出路径不属于本次修复范围。
+记忆写入不保证幂等，调用方不得仅根据 `retryable: true` 盲目重放写入；应先确认实际写入状态，
+并遵循相应操作的去重或恢复契约。
 
 JiuwenSwarm 普通记忆写入工具沿用 `{"error": ...}` 返回失败，区分写锁等待超时、
 HTTP 请求超时和连接失败。HTTP 超时仅表示结果未确认，不能据此断言未落库；

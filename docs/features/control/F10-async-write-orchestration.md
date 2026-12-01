@@ -458,6 +458,18 @@ JiuwenSwarm 适配器的内置 SDK 装配将写锁等待单独设为 130 秒，�
 130 秒只约束获取锁，不能保证整个写入或宿主测试在外层预算内完成；持续积压仍可能超时。
 外部完整配置文件和 HTTP 服务端不自动采用该适配器默认值。
 
+Issue [jiuwenswarm #7320](https://gitcode.com/openJiuwen/jiuwenswarm/issues/7320) 的锁等待失败
+需要与服务不可用区分。共享接入错误映射对 `LockTimeoutError` 保留 HTTP 400，补充
+`retryable: true` 和固定提示 `Timed out waiting for the memory write lock.`，不输出锁键。
+保留状态码是为了兼容已有客户端；不增加自动重试，也不改变部分写入或未知回执的恢复规则。
+写入不保证幂等，调用方不能只根据 `retryable` 标志自动重放；应先确认实际结果并遵循操作的恢复契约。
+130 秒 SDK 锁等待及 300 秒 HTTP 写入超时由前序提交
+[`8140673d`](https://gitcode.com/openJiuwen/agent-memory/commit/8140673df39a4d982eb9a1858535c6248585813a)
+引入，本次只补齐错误分类和安全提示，不消除锁竞争。移植到旧发布线时必须同时确认预算修复及
+实际服务端配置；外部 HTTP 服务不会自动采用适配器的 SDK 默认值。
+回归覆盖锁超时响应、SDK/HTTP 工具提示、后台同步降级及既有预算配置，不新增写入编排行为测试。
+测试使用独立 Portal 和临时目录，没有连接真实模型、Redis 或原 CI 的记忆服务，不能作为部署验收证据。
+
 SDK 写锁超时通过 `jiuwen_memory.api` 导出的原 `LockTimeoutError` 类型识别，
 使适配器遵守仅依赖公开 API 的边界；内核抛错和工具提示语义保持一致。
 适配器将写锁等待超时与 HTTP 请求超时、连接失败分别反馈给工具调用方，
