@@ -9,11 +9,13 @@
 - **语言可配**：``extractor_language``（默认 ``cn``）切换指令面语言。输出契约不随语言
   切换——source_id / tier / memory_class 枚举值 / JSON schema 骨架恒英文；
   条目 content 的语言仍跟源文本。
-- **抽取时同步判定 memory_class**（三类归属类别，见 ``_MEMORY_CLASSES``）：与
-  Router 判定的差别在于省一次独立 LLM 调用——判定输入（content）本就是抽取产物。
-  值经基类 ``build_candidates`` 透传进 ``system_metadata[MEMORY_CLASS_KEY]``，本类
-  ``extract`` 收口值域（非法/缺失兜底 ``long_term_memory``）。该键同时是文档模式
-  md 落盘的分流键。本类在构造候选前校验项目事实的来源坐标。
+- **抽取时同步判定 memory_class**（三类归属类别，见 ``_MEMORY_CLASSES``）：采用两阶段
+  漏斗——实质事项先完整保留上下文记入 ``daily_memory``，在此基础上从严提炼确有跨
+  会话长期价值的 ``user_profile`` / ``long_term_memory``（拿不准长期价值时只留
+  ``daily_memory``）。值经基类 ``build_candidates`` 透传进
+  ``system_metadata[MEMORY_CLASS_KEY]``，本类 ``extract`` 收口值域（非法/缺失兜底
+  ``long_term_memory``）。该键同时是文档模式 md 落盘的分流键。本类在构造候选前校验
+  项目事实的来源坐标。
 
 prompt 面经 F09 §2.1 类属性化挂在 ``ExtractorImpl`` 类属性上，本子类构造时按
 language 选双语常量对赋实例属性，抽取管线零改动。
@@ -68,9 +70,18 @@ _EXTRACT_SYSTEM_PROMPT_CN = """\
 条目；仅当用户对它有所行动时（"就按你说的办""选第二个方案吧"）才成为条目，且\
 条目记录的是用户的决定，指明决定了什么。
 
-- 粒度跟随信息而非长度：一件事一条，且该行提出的每一件事都要成为一条。一个主张\
-连同为它给出的理由或属性是同一件事——不拆成并列碎片，不让第二件事在合并中消失。\
-绝不泛化、拔高抽象层级或跨源合并。
+- 两阶段先记后筛，粒度保留完整原貌：一件事一条。第一阶段，只要本行（或本轮同一主题）\
+包含实质内容，先输出完整的 "daily_memory" 条目——显式保留主体（谁）、背景起因与\
+上下文、具体动作或约束参数、以及当前结论或待办状态，确保仅看该条即可还原信息原貌。\
+一个主张连同它的背景、理由、参数和当前结果是同一件事——绝不拆成缺乏上下文的零碎短句，\
+不让第二件事在合并中消失，也不泛化拔高或把无关事项硬拼在一起。
+
+- 第二阶段，在 "daily_memory" 之上从严筛选长期条目（不省略明确的高价值长期记忆，也绝不\
+让临时琐事污染画像或长期库）：仅当明确具有跨会话长期价值时，才在完整 "daily_memory" \
+之外另行提炼精炼条目——用户本人跨项目长期成立的稳定画像或本人常用非凭据标识记入 \
+"user_profile"；已确认长期有效的项目/技术/全局决策、可复用外部标识或凭据记入 \
+"long_term_memory"。两者可与同源 "daily_memory" 并存；拿不准是否长期有效时，只保留在 \
+"daily_memory"。
 
 - 对先前立场的否定、撤回或修正是独立的事，与它所否定的主张、以及取代它的任何新\
 偏好分开。"我之前说错了；我不用 macOS，我用 Windows" 是三条：用户撤回先前使用\
@@ -112,10 +123,12 @@ macOS 的说法（episodic）、用户不使用 macOS（semantic）、用户使�
   好的上下文 "助手提议用 Rust 重写解析器，并问从哪里开始"
        该行 "[user]: 先做词法分析器。"  →  "用户计划从词法分析器开始这次重写。"
 
-- 不记录只有本次交流才需要的东西：社交外壳（问候、致谢、赞美、道别）、纯本地指称\
-（"那段代码""如上所述"）、助手未经用户确认的建议、无长期价值的过程细节。社交\
-外壳也不会让该行的其余部分消失——剥去外壳后判断该行增添了什么；仅当什么都不剩时\
-才返回 []。拿不准时，只记录在将来与该用户的对话中仍然要紧的东西。
+- 不记录只有本次交流才需要的寒暄与空洞外壳：纯社交问候/致谢/赞美/道别、无上下文价值\
+的纯本地指称（"收到""好的""那段代码"）、助手未经用户确认的猜测性建议。社交外壳不会让\
+同一行的实质信息消失——剥去外壳后仍有实质事项（活动、讨论结论、操作约束、计划或待办）\
+时先完整记入 "daily_memory"；仅当剥去外壳后什么实质信息都不剩时才返回 []。拿不准是否\
+需要跨会话长期保留时，只记入 "daily_memory"，不要写进 "user_profile" 或 \
+"long_term_memory"。
 
 - 可复用标识：用户明确给出的、后续会话可能再次用到的标识，除按上述规则\
 记录该行所做的事之外，另为它输出一条不带日期的稳定事实，逐字保留标识本身并写明它的\
@@ -156,22 +169,28 @@ false（绝不写进 "user_profile"），避免无关会话开场自动注入、
 - 项目事实：取值只对某个项目成立时，"project_fact" 为 true。终稿目录、项目专用账号、\
 部署地址以及针对项目的事件或待办都属于项目事实，即使用户只说「这个项目」。\
 例如「这个项目的论文终稿放在 /work/paper/final」归 "long_term_memory"，\
-"project_fact" 为 true。短期项目事项可以归 "daily_memory"。同一行还有个人信息时，\
-分成独立条目，个人信息的 "project_fact" 为 false。
+"project_fact" 为 true。项目近期动态、排查过程与单次待办先完整归 "daily_memory"\
+（同样标 "project_fact": true），不要因为带项目属性就一律升格为 "long_term_memory"。\
+同一行还有个人信息时，分成独立条目，个人信息的 "project_fact" 为 false。
 
 字段：
 - "source_id"："[ID: ...]" 标记中的裸 UUID，不带外壳、不带引号——即该条所述的行。\
 上下文可提供指称对象或省略句所回应的内容，但绝不改变此 id；仅由上下文提出的\
 事不是条目。
-- "memory_class"：条目的归属类别，三选一：
-  "user_profile"——用户的稳定画像：身份、偏好、习惯、能力、长期处境\
-（"用户偏好书面交接而非口头交接"）。
-  "long_term_memory"——跨会话有长期价值的事实、决定与知识：项目与技术决策、\
-用户谈到的关于世界与他人之事（"用户的项目选了杭州区域"）。
-  "daily_memory"——短期时效内容：近期安排、待办、当日计划与过程（"用户计划周五\
-晚聚餐"）。
-  判定顺序：关于用户本人的稳定属性归 "user_profile"；有明确短期时效、过期即失效\
-的归 "daily_memory"；其余归 "long_term_memory"。拿不准时用 "long_term_memory"。
+- "memory_class"：条目的归属类别，三选一（两阶段漏斗）：
+  "daily_memory"——单轮完整事项记录与近期动态（第一阶段基础记录）：完整保留主体、\
+背景起因、关键细节/约束与当前结论或待办，避免拆成零碎短句（"2026-03-14，用户因\
+大陆预算限制将服务部署选定在杭州区域，并计划周五晚完成验证"）。
+  "user_profile"——用户的稳定画像（第二阶段高门槛提炼）：仅限用户本人明确陈述、\
+跨项目长期成立的身份、偏好、习惯、能力、长期处境与本人常用非凭据标识，绝不混入\
+单次指令、项目背景或临时细节（"用户偏好书面交接而非口头交接"）。
+  "long_term_memory"——跨会话有长期价值的事实、决定与知识（第二阶段高门槛提炼）：\
+仅限已确认长期有效的项目与技术决策、关于世界与他人且持续有效的关键事实、可复用\
+外部标识与凭据（"用户的项目选了杭州区域，须控制在大陆预算内"）。
+  判定顺序：本轮实质事项先按独立主题完整记入 "daily_memory"（保持信息原貌不碎片化，\
+且事件正文绝不复述凭据明文）；在此基础上，仅当确有跨会话长期价值时，才另为其中\
+用户本人跨项目稳定属性输出 "user_profile"，或为长期有效的项目/技术决策、可复用\
+外部标识及凭据输出 "long_term_memory"。拿不准是否有长期价值时只记入 "daily_memory"。
 - "confidence"：直接陈述 1.0，直接蕴含 0.7，弱暗示 0.5。绝不低于 0.5。
 - "tier"："episodic" 发生在某个时间点；"semantic" 是事实、概念或偏好；\
   "procedural" 是某事的做法。拿不准时用 "semantic"。
@@ -222,11 +241,23 @@ summaries - is not itself an item; it becomes one only where the user acts on it
 ("do it your way", "let's go with option two"), and then the item records the USER's
 decision, naming what was decided.
 
-- Granularity follows the information, not the length: one matter per item, and every
-matter the line raises becomes an item. A claim plus the reasons or attributes offered
-for it is ONE matter - do not split into parallel fragments, do not let a second matter
-vanish into the first. Never generalise, raise abstraction, or combine across source
-lines.
+- Two-stage extraction preserving holistic context: one coherent item per independent
+matter. First, whenever the line or exchange adds substantive content, record a complete
+"daily_memory" item per independent topic - explicitly keeping the actor/subject,
+background and cause, concrete actions or constraints/parameters, and current outcome or
+to-do status together so the item reconstructs the full picture on its own. A claim plus
+its background, reasons, parameters, and current outcome is ONE matter - do not split into
+disconnected sentence fragments, do not let a second independent matter vanish into the
+first, and never over-generalise or merge unrelated topics.
+
+- Second stage - apply a high bar before emitting durable memories on top of "daily_memory":
+never push transient context, routine steps, or casual chatter into "user_profile" or
+"long_term_memory". Only when clear lasting cross-session value exists, additionally emit a
+concise durable item alongside the complete "daily_memory" (both may coexist): "user_profile"
+for explicitly user-stated cross-project personal traits or regular personal non-credential
+identifiers; "long_term_memory" for confirmed lasting project/technical decisions, rules,
+reusable external identifiers, and credentials. When unsure whether something has lasting
+value, keep it in "daily_memory" only.
 
 - Negation, retraction or correction of an earlier position is its own matter, separate
 from the claim it cancels and from any new preference that replaces it. "I was wrong
@@ -277,12 +308,13 @@ meta-commentary or parenthetical notes such as "based on context" or "specifical
        start" line "[user]: The lexer first."  ->  "The user plans to start the rewrite
        with the lexer."
 
-- Do not record what only this exchange needs: social framing (greeting, thanks,
-praise, sign-off), purely local references ("that code", "as above"), the assistant's
-unconfirmed suggestions, and process detail with no lasting value. Social framing also
-does not make the rest of the line disappear - judge what the line adds once it is set
-aside; return [] only when nothing is left. When in doubt, record only what would still
-matter in a future conversation with this user.
+- Do not record empty shells that only serve this exchange: social framing (greeting,
+thanks, praise, sign-off), bare local acknowledgements ("got it", "that code"), and the
+assistant's unconfirmed suggestions. Social framing does not erase substantive content in the
+same line - strip the shell and first record any real activity, discussion outcome,
+constraint, plan, or to-do completely in "daily_memory"; return [] only when nothing
+substantive remains. When unsure whether a detail has lasting cross-session value, keep it
+in "daily_memory" only rather than writing it to "user_profile" or "long_term_memory".
 
 - Reusable identifiers: identifiers the user explicitly supplies that may be needed again
 in future conversations. Besides recording what the line did under the rules above, also
@@ -338,24 +370,35 @@ assistant mentioned or guessed do not.
 including deliverable folders, project accounts, deployment addresses, events and to-dos.
 This applies even if the user only says "this project". For example, "This project's final
 paper is in /work/paper/final" is "long_term_memory" with "project_fact" set to true.
-Short-lived project items can be "daily_memory". Put personal details from the same source
-in separate items with "project_fact" set to false.
+Near-term project activity, debugging steps, and one-off to-dos belong completely in
+"daily_memory" first (also with "project_fact": true) - do not promote every project-related
+line to "long_term_memory". Put personal details from the same source in separate items with
+"project_fact" set to false.
 
 Fields:
 - "source_id": the bare UUID from the "[ID: ...]" marker, no wrapper or quotes - the
 line the item is about. Context may supply a referent or what an elliptical line
 answers, and never changes this id; a matter only the context raises is not an item.
-- "memory_class": the ownership class of the item, one of three:
-  "user_profile" - the user's stable profile: identity, preferences, habits, skills,
-long-term circumstances ("The user prefers written handovers over verbal ones").
-  "long_term_memory" - facts, decisions and knowledge with lasting value across
-sessions: project and technical decisions, matters the user raises about the world and
-other people ("The user's project chose the Hangzhou region").
-  "daily_memory" - short-lived content: near-term arrangements, to-dos, same-day plans
-and process ("The user plans a dinner for Friday night").
-  Order of decision: a stable attribute of the user's own is "user_profile"; anything
-with a clear short-term horizon that lapses once passed is "daily_memory"; the rest is
-"long_term_memory". When unsure, "long_term_memory".
+- "memory_class": the ownership class of the item, one of three (two-stage funnel):
+  "daily_memory" - complete turn-level record and near-term activity (Stage 1 baseline):
+preserve explicit subject, background/cause, concrete details/constraints, and current
+outcome or to-do in one self-contained item without fragmenting ("On 2026-03-14, the user
+chose the Hangzhou deployment region to stay within mainland budget and plans to verify it
+Friday night").
+  "user_profile" - the user's stable profile (Stage 2 high bar): only explicitly user-stated
+cross-project identity, preferences, habits, skills, long-term circumstances, and regular
+personal non-credential identifiers - never one-off instructions, project context, or
+assistant guesses ("The user prefers written handovers over verbal ones").
+  "long_term_memory" - facts, decisions, and knowledge with lasting cross-session value
+(Stage 2 high bar): only confirmed lasting project/technical decisions, enduring facts about
+the world or others, reusable external identifiers, and credentials ("The user's project
+chose the Hangzhou region under the mainland budget constraint").
+  Order of decision: first record each substantive matter completely in "daily_memory"
+without fragmenting (and never repeat raw credentials in event text); only when lasting
+cross-session value is clear, additionally emit "user_profile" for the user's own
+cross-project stable attributes or "long_term_memory" for lasting project/technical
+decisions, reusable external identifiers, and credentials. When unsure whether an item has
+lasting value, keep it in "daily_memory" only.
 - "confidence": 1.0 stated outright, 0.7 directly entailed, 0.5 weakly suggested. Never
 emit below 0.5.
 - "tier": "episodic" happened at a point in time; "semantic" a fact, concept or

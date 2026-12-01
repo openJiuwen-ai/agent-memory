@@ -182,7 +182,7 @@ SDK 接续使用独立配置和共享 Runtime，只注册任务/恢复工具，�
 | `team_memory_write` | 将选定素材交给内核抽取 |
 | `team_memory_edit` | 唯一定位原块并修订正文，保留归属和版本链 |
 
-Team 并行预取共享画像、授权召回与项目、团队兜底文档。对应维度语义召回为空或失败时采用已授权文档。SDK 共享宿主提供的 `document_runtime_holder`，按文档根领取和释放 Runtime。HTTP 复用原有网关凭据，服务端注册专用成员管理身份。配置和验证见 [Team 文档记忆](../../docs/features/F09-team-document-memory.md)。
+Team 并行预取共享画像、授权召回与项目、团队兜底文档。对应维度语义召回为空或失败时采用已授权文档。SDK 共享宿主提供的 `document_runtime_holder`，按文档根领取和释放 Runtime。HTTP 复用原有网关凭据，服务端注册专用成员管理身份。配置和验证见 [Team 文档记忆](../../docs/features/control/F11-team-document-memory.md)。
 
 ## 写入流程配置
 

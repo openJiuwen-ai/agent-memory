@@ -165,6 +165,9 @@ def credential_filter_clause(candidate: MemoryUnit) -> FilterClause:
     )
 
 
+_SINGLE_AGENT_DEDUP_CLASSES = frozenset({"user_profile", "long_term_memory", "daily_memory"})
+
+
 def is_credential_dedup_isolated(candidate: MemoryUnit, existing: MemoryUnit) -> bool:
     """凭据与非凭据、或凭据与 user_profile/daily_memory 之间禁止合并/互替/NOOP 吞并。"""
     cand_cred = is_credential_unit(candidate)
@@ -179,6 +182,33 @@ def is_credential_dedup_isolated(candidate: MemoryUnit, existing: MemoryUnit) ->
         cand_class in {"user_profile", "daily_memory"}
         or existing_class in {"user_profile", "daily_memory"}
     )
+
+
+def is_memory_class_dedup_isolated(candidate: MemoryUnit, existing: MemoryUnit) -> bool:
+    """单 Agent 三类记忆（user_profile / long_term_memory / daily_memory）互不跨类去重。
+
+    两侧均未声明 ``memory_class`` 时返回 False（兼容非文档与通用单测）；任一侧属于单 Agent
+    三类时，仅在非集体条目下把缺省空值对齐到 ``long_term_memory``，隔离跨类吞并与污染。
+    """
+    cand_meta = candidate.system_metadata or {}
+    existing_meta = existing.system_metadata or {}
+    cand_dest = str(cand_meta.get("collective_destination", "")).strip()
+    existing_dest = str(existing_meta.get("collective_destination", "")).strip()
+    cand_class = str(cand_meta.get(MEMORY_CLASS_KEY, "")).strip()
+    existing_class = str(existing_meta.get(MEMORY_CLASS_KEY, "")).strip()
+    if not cand_class and not existing_class:
+        return False
+    cand_norm = cand_class or ("" if cand_dest else "long_term_memory")
+    existing_norm = existing_class or ("" if existing_dest else "long_term_memory")
+    if cand_norm == "daily_memory" and existing_norm == "daily_memory":
+        return cand_dest != existing_dest
+    if cand_norm in _SINGLE_AGENT_DEDUP_CLASSES and existing_norm in _SINGLE_AGENT_DEDUP_CLASSES:
+        return cand_norm != existing_norm
+    if cand_norm in _SINGLE_AGENT_DEDUP_CLASSES or existing_norm in _SINGLE_AGENT_DEDUP_CLASSES:
+        other_class = existing_norm if cand_norm in _SINGLE_AGENT_DEDUP_CLASSES else cand_norm
+        other_dest = existing_dest if cand_norm in _SINGLE_AGENT_DEDUP_CLASSES else cand_dest
+        return bool(other_class or other_dest)
+    return False
 
 
 _EXACT_EMAIL_RE = re.compile(

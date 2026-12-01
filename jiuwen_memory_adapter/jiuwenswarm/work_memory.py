@@ -55,17 +55,16 @@ _RECALL_TIERS = ("semantic", "core", "procedural")
 def _recall_filters(project: str = "") -> dict[str, Any]:
     """prefetch 召回过滤（dict DSL，HTTP/进程内两模式共用）。
 
-    实测确认（design doc §8.2.1）：``{"tier": {"in": [...]}}`` 被服务端真实执行，
-    episodic 原文被正确排除。进程内路径经 ``RetrievalQuery`` 边界的 ``normalize``
-    接收同一份 dict DSL。
-
-    ``project`` 非空时追加 ``system_metadata.project = project``（顶层多键
-    默认 AND），与 ``agent_memory_search`` 同口径：仅召回本项目，画像单独读取 USER.md。
-    不带该谓词时影子索引兜底 ``project = ''``，项目内写入的记忆在同项目会话的
-    prefetch 里取不到（F08 D2）。
+    召回提炼层级（semantic/core/procedural）及显式标记为 ``daily_memory`` 的条目
+    （含 ``tier="episodic"`` 的完整单轮日记），同时继续排除 ``infer=False`` 写入的无类别
+    episodic 原始对话、``team_memory`` 与凭据条目。``project`` 非空时追加项目等值过滤
+    （与 ``agent_memory_search`` 同口径：仅召回本项目，画像单独读取 USER.md）。
     """
     filters: dict[str, Any] = {
-        "tier": {"in": list(_RECALL_TIERS)},
+        "OR": [
+            {"tier": {"in": list(_RECALL_TIERS)}},
+            {"system_metadata.memory_class": {"eq": "daily_memory"}},
+        ],
         "system_metadata.memory_class": {"ne": "team_memory"},
         "system_metadata.is_credential": {"ne": "true"},
     }
