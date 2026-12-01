@@ -1,0 +1,37 @@
+# Standalone HTTP governance profile. Business storage uses kernel defaults.
+profile: mariadb-governance
+memory_api:
+  security:
+    default:
+      target: standard
+      params: {authenticator: issuer, authorizer: default}
+  authenticator:
+    issuer:
+      target: api_key
+      params:
+        root_api_key: "${AGENT_MEMORY_ROOT_API_KEY}"
+        key_store: principals
+        enable_key_management: true
+  authorizer:
+    default:
+      target: standard
+      params: {grant_store: default, delegation_store: default}
+  key_store:
+    principals: &governance
+      target: mariadb
+      params:
+        dsn: "${MARIADB_GOVERNANCE_DSN}"
+        ssl_verify: "${MARIADB_SSL_VERIFY:-false}"
+        ssl_ca_cert: "${MARIADB_SSL_CA:-}"
+        at_rest:
+          method: backend
+          reference: "${MARIADB_GOVERNANCE_AT_REST_REFERENCE}"
+          bindings: {dsn: "${MARIADB_GOVERNANCE_DSN}"}
+  permission:
+    default: *governance
+  audit:
+    default: *governance
+  grant_store:
+    default: *governance
+  delegation_store:
+    default: *governance

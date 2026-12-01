@@ -97,6 +97,11 @@ def test_switch_rejects_invalid_values_instead_of_silent_plaintext(enabled):
         ("permission", "space_aware", {"db_path": "/encrypted/permission.db"}),
         ("grant_store", "sqlite", {"db_path": "/encrypted/grants.db"}),
         ("delegation_store", "sqlite", {"db_path": "/encrypted/delegations.db"}),
+        ("key_store", "mariadb", {"dsn": "mariadb://svc@db/governance"}),
+        ("grant_store", "mariadb", {"dsn": "mariadb://svc@db/governance"}),
+        ("delegation_store", "mariadb", {"dsn": "mariadb://svc@db/governance"}),
+        ("permission", "mariadb", {"dsn": "mariadb://svc@db/governance"}),
+        ("audit", "mariadb", {"dsn": "mariadb://svc@db/governance"}),
     ],
 )
 def test_deployment_contract_covers_all_persistent_index_and_governance_backends(

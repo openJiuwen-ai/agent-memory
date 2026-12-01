@@ -9,6 +9,7 @@ from jiuwen_memory.common._import_support import import_optional
 from jiuwen_memory.control.permission import PermissionProducer
 
 import_optional(".allow_all_permission_manager", __name__)
+import_optional(".mariadb_permission_manager", __name__)
 import_optional(".routing_permission_manager", __name__)
 import_optional(".sqlite_permission_manager", __name__)
 import_optional(".space_aware_permission_manager", __name__)

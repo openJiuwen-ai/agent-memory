@@ -302,6 +302,9 @@ background_trace。任务策略在装配时绑定，不读取提交请求覆盖�
 
 AgentEngine 的批量更新候选解析逐条验证 DomainStore 返回记录的完整 Scope；不调用未定义的 CloudEngine 私有辅助方法，错域候选在变更前拒绝。
 
+历史 PermissionManager 的 MariaDB 配置通过相同的权限工厂选择，复用 Scope 覆盖规则。
+生产请求的授权真源继续由安全域 Authorizer 选择。
+
 ### 原生视频资源与归档
 
 新资源创建、上传及原生受管副本准备均复核运行时 Embedding 配置，缺失时拒绝；不限制已有资源读取。

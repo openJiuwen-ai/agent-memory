@@ -33,7 +33,7 @@ def test_all_modes_registered() -> None:
     register_plugins()
     # P1-2：scoped 已删除——身份自述形态不再注册（tests/ 内保留测试辅助类，不入工厂）。
     assert AuthProducer.known() == ["api_key", "dev", "local_token", "trusted"]
-    assert KeyStoreProducer.known() == ["memory"]
+    assert KeyStoreProducer.known() == ["mariadb", "memory"]
 
 
 def test_top_names_enter_config_validation() -> None:
