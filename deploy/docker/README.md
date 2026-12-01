@@ -2,13 +2,14 @@
 
 使用 docker compose 将 agent-memory 接入真实后端，作为常驻 HTTP 服务运行。
 
-本目录维护三套相互独立的部署文件：
+本目录维护四套相互独立的部署文件：
 
 | 模式 | Compose | 镜像 | 配置 | 环境变量示例 |
 |---|---|---|---|---|
 | 在线模型 | `online/docker-compose.yml` | `online/Dockerfile` | `online/config.yml` | `online/.env.example` |
 | 本地模型 | `local/docker-compose.yml` | `local/Dockerfile` | `local/config.yml` | `local/.env.example` |
 | PostgreSQL | `postgres/docker-compose.yml` | `postgres/Dockerfile` | `postgres/config.yml` | `postgres/.env.example` |
+| MariaDB | `mariadb/docker-compose.yml` | `postgres/Dockerfile` | `mariadb/config.yml` | `mariadb/.env.example` |
 
 ## 选型
 
@@ -81,6 +82,22 @@ docker compose up -d --build
 LLM 默认使用 `target: dashscope`。`LLM_ENABLE_THINKING=false` 会通过 DashScope
 Adapter 发送 `extra_body.enable_thinking=false`；设为 `true` 可开启思考，设为
 `null` 则完全不发送该厂商字段。
+
+### MariaDB 模式
+
+此示例使用 MariaDB 持久化 KV，关键词索引使用 Elasticsearch。两个数据库仅在 Compose 内部网络提供服务。
+
+```bash
+cd deploy/docker/mariadb
+cp .env.example .env
+# 填写模型端点和凭据、数据库密码，以及使用业务账号的 MARIADB_DSN
+docker compose config --quiet
+docker compose up -d --build
+```
+
+容器内 DSN 形如 `mariadb://agent_memory:<已编码密码>@mariadb:3306/agent_memory`。
+数据库密码按原值填入 `MARIADB_PASSWORD`，DSN 中的用户名和密码分别做 URL 百分号编码。
+已有数据库可直接使用 `kv_store.default.target: mariadb` 和对应 DSN，无需运行示例栈。
 
 ### PostgreSQL 模式
 
