@@ -29,9 +29,12 @@ class Element {
   add(child) { this.append(child); }
   replaceChildren(...children) { this._text = ''; this.children = children; }
   querySelectorAll(selector) {
-    assert.equal(selector, 'details[open]');
+    assert.ok(['details[open]', '[data-batch-control]'].includes(selector), selector);
+    const matches = selector === '[data-batch-control]'
+      ? child => child.getAttribute('data-batch-control') !== null
+      : child => child.tag === 'details' && child.open;
     return this.children.flatMap(child => [
-      ...(child.tag === 'details' && child.open ? [child] : []),
+      ...(matches(child) ? [child] : []),
       ...child.querySelectorAll(selector),
     ]);
   }
@@ -528,6 +531,48 @@ async function modalDuplicateSubmission() {
   assert.match(page.get('notice').textContent, /已保存 1 条记忆/);
 }
 
+function rowControls(row) {
+  const checkbox = row.children.find(el => el.className === 'row-select').children[0];
+  const actions = row.children.find(el => el.className === 'memory-row-actions');
+  return [checkbox, ...(actions?.children ?? [])];
+}
+
+async function singleForgetUnlocksRemainingMemory() {
+  const records = ['A', 'B'].map(id => ({...unit(id), id, lifecycle:'active'}));
+  const page = setup(async (action, body) => {
+    if (action === 'get') return response(records.find(record => record.id === body.unit_id));
+    assert.equal(action, 'delete');
+    assert.deepEqual(body.selector.unit_ids, ['A']);
+    records[0].lifecycle = 'forgotten';
+    return response(['A']);
+  }, async () => response({items:records, count:2, snapshot:'s', sources:[]}));
+  await page.run("openMemoryFilter('*')");
+  const list = page.get('memory-list');
+  const [, , forgetA] = rowControls(list.children[0]);
+  await forgetA.onclick();
+  const pending = page.get('confirm-forget').onclick();
+  const disabledDuringForget = rowControls(list.children[1]).map(el => el.disabled);
+  await pending;
+
+  const [forgotten, remaining] = list.children;
+  assert.match(forgotten.textContent, /已遗忘/);
+  assert.equal(rowControls(forgotten).length, 1, 'forgotten rows have no mutation buttons');
+  const controls = rowControls(remaining);
+  assert.deepEqual(controls.map(el => el.disabled), [false, false, false]);
+  assert.deepEqual(disabledDuringForget, [true, true, true]);
+  const [checkbox, correctB, forgetB] = controls;
+  checkbox.checked = true;
+  checkbox.onchange();
+  assert.equal(page.get('batch-bar').hidden, false);
+  await correctB.onclick();
+  assert.equal(page.get('memory-dialog').open, true);
+  assert.equal(page.get('new-memory').value, 'B');
+  page.get('cancel-memory-dialog').onclick();
+  await forgetB.onclick();
+  assert.equal(page.get('forget-dialog').open, true);
+  assert.equal(page.get('forget-content').textContent, 'B');
+}
+
 async function partialBatchForget() {
   const writes=[];
   const page=setup(async(action,body)=>{
@@ -538,7 +583,8 @@ async function partialBatchForget() {
       return id==='bad'?response({message:'permission denied'},false,403):response(['ok']);
     }
     throw Error(action);
-  });
+  }, async () => response({items:[{...unit('failure'), id:'bad', lifecycle:'active'}],
+    count:1, snapshot:'s', sources:[]}));
   await new Promise(resolve=>setImmediate(resolve));
   page.run("cards('memory-list',[{ref:recordKey({},'ok'),content:'success',lifecycle:'active'},{ref:recordKey({},'bad'),content:'failure',lifecycle:'active'}]);checked.add(recordKey({},'ok'));checked.add(recordKey({},'bad'));$('forget-selected').onclick()");
   assert.equal(writes.length,0,'batch action needs confirmation');
@@ -547,6 +593,9 @@ async function partialBatchForget() {
   assert.match(page.get('notice').textContent,/已遗忘 1 条/);
   assert.match(page.get('notice').textContent,/1 条未完成/);
   assert.match(page.get('notice').textContent,/permission denied/);
+  const [remaining] = page.get('memory-list').children;
+  assert.match(remaining.textContent, /failure/);
+  assert.deepEqual(rowControls(remaining).map(el => el.disabled), [false, false, false]);
 }
 async function exportAuthorizationFailure(){
   const page=setup(async action=>{if(action==='get')return response({message:'access revoked'},false,403);throw Error(action);});
@@ -900,6 +949,7 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   await topicShortcutsUseExistingFilters();
   await overviewCountsAndFailure();
   await freshCopy();
+  await singleForgetUnlocksRemainingMemory();
   await partialBatchForget();
   await exportAuthorizationFailure();
   await selectionClearsOnRefresh();
