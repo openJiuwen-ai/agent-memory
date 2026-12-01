@@ -4,7 +4,7 @@ profile: docker-mariadb
 memory_api:
   globals:
     storage_encryption_enabled: "${STORAGE_ENCRYPTION_ENABLED:-false}"
-    vector_enabled: false
+    vector_enabled: true
     graph_enabled: false
     rerank_enabled: true
     embedder_dim: 1024
@@ -84,6 +84,27 @@ memory_api:
         text_analyzer: "${ES_TEXT_ANALYZER:-english}"
         ssl_verify: "${ES_SSL_VERIFY:-false}"
         ssl_ca_cert: "${ES_SSL_CA:-}"
+
+  vector_store:
+    default:
+      target: mariadb
+      params: &vector_params
+        dsn: "${MARIADB_DSN}"
+        table: agent_memory_vectors
+        dim: 1024
+        metric_type: COSINE
+        auto_create_schema: true
+        ssl_verify: "${MARIADB_SSL_VERIFY:-false}"
+        ssl_ca_cert: "${MARIADB_SSL_CA:-}"
+    layers_l0:
+      target: mariadb
+      params: { <<: *vector_params, table: agent_memory_vectors_l0 }
+    layers_l1:
+      target: mariadb
+      params: { <<: *vector_params, table: agent_memory_vectors_l1 }
+    schema_entities:
+      target: mariadb
+      params: { <<: *vector_params, table: agent_memory_schema_vectors }
 
   query_parser:
     default:

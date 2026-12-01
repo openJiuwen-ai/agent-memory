@@ -26,6 +26,8 @@ globals:
 #   # default: { target: mariadb, params: { dsn: "mariadb://user:pass@localhost:3306/agent_memory" } }
 # vector_store:
 #   default: { target: milvus, params: { uri: "http://localhost:19530" } }
+#   # MariaDB 精确扫描向量（F11）：需 MariaDB >= 11.7；metric 仅 COSINE/L2
+#   # default: { target: mariadb, params: { dsn: "mariadb://user:pass@localhost:3306/agent_memory", dim: 1024 } }
 
 # ---- 覆盖算子参数 ----
 # fuser:

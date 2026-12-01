@@ -85,7 +85,7 @@ Adapter 发送 `extra_body.enable_thinking=false`；设为 `true` 可开启思�
 
 ### MariaDB 模式
 
-此示例使用 MariaDB 持久化 KV，关键词索引使用 Elasticsearch。两个数据库仅在 Compose 内部网络提供服务。
+此示例使用 MariaDB 11.8 持久化 KV 和四个具名向量端口（默认、L0、L1、schema entities），默认、L0 和 L1 关键词索引使用 Elasticsearch。两个数据库仅在 Compose 内部网络提供服务。
 
 ```bash
 cd deploy/docker/mariadb
@@ -97,7 +97,8 @@ docker compose up -d --build
 
 容器内 DSN 形如 `mariadb://agent_memory:<已编码密码>@mariadb:3306/agent_memory`。
 数据库密码按原值填入 `MARIADB_PASSWORD`，DSN 中的用户名和密码分别做 URL 百分号编码。
-已有数据库可直接使用 `kv_store.default.target: mariadb` 和对应 DSN，无需运行示例栈。
+已有数据库可直接配置 `kv_store` 或 `vector_store` 的 `target: mariadb`。向量要求 MariaDB ≥11.7，
+度量支持 COSINE 和 L2，每次检索对选定范围执行精确扫描。
 
 ### PostgreSQL 模式
 

@@ -466,7 +466,7 @@ ConfigSource
 | globals.storage_encryption_max_plaintext_bytes / storage_encryption_max_ciphertext_bytes | 自动 FS 包装的大小上限；默认 64 MiB / 0（明文上限+4 KiB），与显式 FS 参数同语义 |
 | 索引/文件型 SQLite 的 params.at_rest | method=volume/backend、非空 reference、bindings 映射；绑定受保护实际位置 |
 
-bindings 覆盖 ES hosts（ENTITY 兼容 endpoint）、Milvus uri、pgvector dsn、openGauss 向量/全文 dsn、
+bindings 覆盖 MariaDB 向量 dsn、ES hosts（ENTITY 兼容 endpoint）、Milvus uri、pgvector dsn、openGauss 向量/全文 dsn、
 nano_graphrag working_dir、milvus_graph uri+working_dir、audit/permission/shadow_index/grant_store/delegation_store SQLite db_path、markdown_store root。
 统一加密开启时 Markdown 必须显式配置 root，影子 SQLite 必须显式配置 db_path
 （`:memory:` 仅豁免部署证明）；默认当前目录或跨命名空间派生路径不满足位置绑定契约。
@@ -722,14 +722,15 @@ injection.prompt 默认只产生分类依据，不改变等级或正文；显式
 
 **openGauss 连接池参数**：向量/全文的 `params.pool_min_size`（1）控制首次预建连接，`pool_max_size`（8）限制单池连接总数并保留健康空闲连接；`pool_timeout`（30秒，可为0）只限制容量排队，0为立即失败，超时抛BackendError。`connect_timeout`（10秒）独立限制建连，查询超时不由pool_timeout承诺。池参数在构造期固定，仅dsn晚绑定；换池等待旧lease排空，不强断在途事务。
 
-**MariaDB 连接参数（F10）**：KV `target: mariadb` 的 `params.dsn` 为
+**MariaDB 连接参数（F10/F11）**：KV/向量 `target: mariadb` 的 `params.dsn` 为
 `mariadb://user:pass@host:3306/database`（`mysql://` 同为协议 scheme，不构成 MySQL
 产品兼容承诺；连接串 `ssl_*` 查询参数一律拒绝，TLS 只认 `ssl_verify`/`ssl_ca_cert`）。
 连接池参数与 openGauss 同名同义（`pool_min_size`/`pool_max_size`/`pool_timeout`/
 `connect_timeout`），另有 `pool_ping_idle_seconds`（30秒，0=每次借出都 ping）做空闲
 探活。DSN 查询参数支持 `charset=utf8mb4`、正整数 `read_timeout` / `write_timeout`（各默认 60 秒）。
 `auto_create_schema=true` 时表（及目标库不存在时的库）自动创建，预存表缺预期
-列、主键或列排序规则不符合 F10 的表会在首次连接时报错。KV 的最低验证系列为 MariaDB 10.11 LTS。
+列、主键或列排序规则不符合 F10 的表会在首次连接时报错。KV 的最低验证系列为 MariaDB 10.11 LTS。向量要求 MariaDB ≥11.7，需配置 `dim`，
+`metric_type` 支持 COSINE（默认）和 L2。分层与实体向量端口需各自使用独立的表。
 
 **连接预算**：`globals.storage_connection_budget`（正整数，可选）是部署级总连接上限。装配期从端口表出发、按对象身份去重并沿 `BaseStore.connection_dependencies()` 递归（分片表 / 归属存储多为包装层内联实例，端口表看不到），累加各实例 `connection_budget()` 自报的上限；分片表各持一个池，这是分片数放大连接数的直接来源。超过预算即拒绝启动，未配置时只汇总并记日志。不暴露上限的后端（ES / Milvus / Redis 客户端池）不参与累加，不能按 0 估算成"安全"。
 
