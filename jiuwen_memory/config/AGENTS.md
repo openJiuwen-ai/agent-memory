@@ -31,6 +31,11 @@ RoutingDomainStore 的共享画像编辑通过 `edit_shared_profile` 委托当�
 | `binding.py` | 调用路径晚绑定：`resolve_endpoint` / `resolve_connection_url` |
 | `routing.py` | `ActiveRouter` + `RoutingEmbedder`/`RoutingLLM`/`RoutingReranker` + `RoutingKVStore`/`RoutingVectorStore`/`RoutingFulltextStore`/`RoutingGraphStore`/`RoutingFusionStore`/`RoutingFSStore`（F01 Store 级，向量/全文可选 `recall` 原样委托，不支持时透传 `NotImplementedError`）+ `RoutingStoreManager`/`RoutingDomainStore`（F02/F07：StoreManager 实例动态配置，`store_manager.active`；方案 A 手工注入） |
 
+宿主默认模型通过 `ManagedConfiguration.update_defaults` 更新基础配置；用户覆盖
+单独保存且优先，禁止把宿主同步写成用户覆盖。合并用户覆盖后按实际模型提供方校验
+参数；校验或版本提交失败时，基础配置与继承登记保持原状。应用失败仍保留已提交状态
+供重试。契约见 S08。
+
 ## 行为铁律
 
 1. **默认可运行**  
@@ -126,6 +131,7 @@ RoutingDomainStore 的共享画像编辑通过 `edit_shared_profile` 委托当�
     旧客户端租约，结束后才能释放。修改或恢复 target 时按最终提供方清理不适用的
     DashScope enable_thinking 覆盖，不能只处理显式 changes。凭据原文只经受保护存储写入，普通覆盖、读取响应、
     预览和日志只出现引用或已配置状态；凭据能力不可用时该字段只读并说明原因。
+    继承实例无法保存完整连接时明确返回只读原因，不省略 Key 保存残缺连接；非连接参数仍可编辑。
     延迟创建和 `new_instance=true` 也必须由当前已应用快照构造，不能将原装配参数与
     新端点拼接；具名句柄构造与登记和 apply 共用锁，不改变通用工厂或原 Prompt 行为。
     持久化后的应用异常只记录版本与异常类型，诊断日志不得携带异常正文。

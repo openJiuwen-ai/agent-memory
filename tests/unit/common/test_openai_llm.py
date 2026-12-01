@@ -13,6 +13,7 @@ import pytest
 from jiuwen_memory.common.base import PluginType
 from jiuwen_memory.common.errors import HealthCheckError, LLMTimeoutError
 from jiuwen_memory.common.llm.llm_impl import LlmProducer
+from jiuwen_memory.common.llm.llm_impl.dashscope_llm import DashScopeLLM
 from jiuwen_memory.common.llm.llm_impl.openai_llm import OpenAILLM
 from jiuwen_memory.common.type_def import ChatMessage
 
@@ -47,10 +48,12 @@ class MockLLMConfig:
     default_max_tokens: int = 4096
 
 
-def _make_mock_llm(config: MockLLMConfig | None = None) -> OpenAILLM:
+def _make_mock_llm(
+    config: MockLLMConfig | None = None, *, llm_class=OpenAILLM,
+) -> OpenAILLM:
     """创建使用 Mock client 的 OpenAILLM。"""
     config = config or MockLLMConfig()
-    llm = OpenAILLM(
+    llm = llm_class(
         model_name=config.model_name,
         base_url=config.base_url,
         api_key="mock-key",
@@ -180,3 +183,74 @@ def test_chat_converts_openai_timeout_to_contract_error():
         llm.chat([ChatMessage(role="user", content="hi")])
 
     assert isinstance(error.value.__cause__, openai.APITimeoutError)
+
+
+@pytest.mark.parametrize("llm_class", [OpenAILLM, DashScopeLLM])
+@pytest.mark.parametrize("status", [401, 405, 429, 503, None])
+def test_model_service_error_is_safe_and_has_http_status(status, llm_class):
+    from jiuwen_memory.common.errors import LLMServiceError
+    from jiuwen_memory_entry.core.error_response import error_response
+
+    llm = _make_mock_llm(llm_class=llm_class)
+    request = httpx.Request("POST", "https://private.invalid/v1")
+    error = openai.APIConnectionError(request=request) if status is None else openai.APIStatusError(
+        "private response body", response=httpx.Response(status, request=request), body=None,
+    )
+    llm.client.chat.completions.create.side_effect = error
+    with pytest.raises(LLMServiceError) as captured:
+        llm.chat([ChatMessage(role="user", content="hello")])
+    http_status, body, _ = error_response(type(captured.value), str(captured.value))
+    assert http_status == 502
+    assert "private" not in body["message"]
+    assert "model" in body["message"]
+    if status is not None:
+        assert str(status) in body["message"]
+
+
+@pytest.mark.parametrize("llm_class", [OpenAILLM, DashScopeLLM])
+@pytest.mark.parametrize("validation_error", [False, True])
+def test_response_validation_error_becomes_service_error(llm_class, validation_error):
+    from jiuwen_memory.common.errors import LLMServiceError
+    from jiuwen_memory_entry.core.error_response import error_response
+
+    llm = _make_mock_llm(llm_class=llm_class)
+    request = httpx.Request("POST", "https://private.invalid/v1")
+    if validation_error:
+        error = openai.APIResponseValidationError(
+            response=httpx.Response(200, request=request), body={"private": "content"},
+        )
+    else:
+        error = openai.APIError("private response", request=request, body=None)
+    llm.client.chat.completions.create.side_effect = error
+    try:
+        with pytest.raises(LLMServiceError) as caught:
+            llm.chat([ChatMessage(role="user", content="hello")])
+        assert caught.value.__cause__ is error
+        status, body, _ = error_response(type(caught.value), caught.value)
+        assert status == 502 and not body["retryable"]
+        assert body["message"] == "Memory model service returned an invalid response."
+    finally:
+        llm.close()
+
+
+@pytest.mark.parametrize("llm_class", [OpenAILLM, DashScopeLLM])
+def test_empty_choices_becomes_non_retryable_service_error(llm_class):
+    from jiuwen_memory.common.errors import LLMServiceError
+    from jiuwen_memory.construction.llm_retry import call_llm_with_retry
+    from jiuwen_memory_entry.core.error_response import error_response
+
+    llm = _make_mock_llm(llm_class=llm_class)
+    create = llm.client.chat.completions.create
+    create.return_value.choices = []
+    try:
+        with pytest.raises(LLMServiceError) as caught:
+            call_llm_with_retry(
+                llm.chat, [ChatMessage(role="user", content="hello")],
+                max_attempts=3, backoff_ms=0, logger=MagicMock(), label="test",
+            )
+        create.assert_called_once()
+        status, body, _ = error_response(type(caught.value), caught.value)
+        assert status == 502 and not body["retryable"]
+        assert body["message"] == "Memory model service returned an invalid response."
+    finally:
+        llm.close()
