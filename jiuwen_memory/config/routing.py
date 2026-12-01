@@ -804,6 +804,20 @@ class RoutingDomainStore(DomainStore):
             scope, md_basename, old_text, new_text, project=project, access=access
         )
 
+    def edit_shared_profile(
+        self,
+        scope: Scope,
+        old_text: str,
+        new_text: str,
+        *,
+        profile_scopes: list[Scope],
+        access: StorageAccessContext | None = None,
+    ) -> list[MemoryUnit]:
+        """Forward the optional shared-profile contract to the active domain."""
+        return self._active_domain().edit_shared_profile(
+            scope, old_text, new_text, profile_scopes=profile_scopes, access=access,
+        )
+
     def health(self) -> None:
         self._active_domain().health()
 

@@ -51,6 +51,7 @@ from jiuwen_memory.control.base import ControlOperatorType
 from jiuwen_memory.control.engine import EngineProducer, MemoryEngine
 from jiuwen_memory.control.engine_impl.doc_mode_support import (
     document_options,
+    edit_document,
     restore_coords_from_md_filename,
 )
 from jiuwen_memory.control.engine_impl.evolve_dispatch import (
@@ -1089,12 +1090,12 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         内部完成写窗保护 + edit_content 原子替换 + 继承式 SUPERSEDE 同步 shadow。
         """
         return await asyncio.to_thread(
-            self._domain_store.edit_md_file,
-            context.scope,
+            edit_document,
+            self._domain_store,
+            context,
             md_filename,
             old_text,
             new_text,
-            **document_options(context),
         )
 
     def _load(self, scope: Scope, unit_id: str) -> MemoryUnit:

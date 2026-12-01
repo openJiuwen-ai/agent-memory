@@ -72,6 +72,7 @@ from jiuwen_memory.common.type_def import (
     messages_key,
 )
 from jiuwen_memory.common.type_def.chat import ChatMessage
+from jiuwen_memory.common.type_def.filter import FilterClause, FilterOp
 from jiuwen_memory.common.type_def.memory import ROUTE_CTX_KEY, Segment
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.config.document_flag import resolve_index_builder_default
@@ -1829,6 +1830,8 @@ class OrchestratingEvolver(Evolver):
         if state.candidates:
             self._prepare_extract_candidates(state)
             state.candidates = self._route(state.sources, state.candidates)
+        if not state.procedural:
+            state.candidates = self._filter_edited_profiles(state.candidates)
         if not state.candidates:
             return EvolveResult()
         self._annotate_layers(state.candidates)
@@ -1836,6 +1839,56 @@ class OrchestratingEvolver(Evolver):
             created = self._persist(state.candidates)
             return EvolveResult(created_ids=created, created_units=list(state.candidates))
         return self._dedup_batch(state.candidates)
+
+    def _filter_edited_profiles(self, candidates: list[MemoryUnit]) -> list[MemoryUnit]:
+        """Automatic extraction must not undo an explicit USER.md correction.
+
+        Match exact normalized bodies within the user's shared profile. Explicit writes and
+        edits still allow the user to restore a previous fact deliberately.
+        """
+        if self._read_domain is None:
+            return candidates
+
+        def profile_key(scope: Scope) -> tuple[str, str, str, str]:
+            return scope.org, scope.space, scope.user, scope.session
+
+        blocked_by_scope: dict[tuple[str, str, str, str], set[str]] = {}
+        known_scopes = None
+        accepted = []
+        for candidate in candidates:
+            if candidate.system_metadata.get("memory_class") != "user_profile":
+                accepted.append(candidate)
+                continue
+            scope = candidate.scope
+            key = profile_key(scope)
+            if key not in blocked_by_scope:
+                if known_scopes is None:
+                    known_scopes = self._read_domain.scopes()
+                related_scopes = [item for item in known_scopes if profile_key(item) == key]
+                if scope not in related_scopes:
+                    related_scopes.append(scope)
+                blocked = set()
+                for related in related_scopes:
+                    edited = self._read_domain.list(
+                        related, limit=1_000_000, filters=FilterClause(
+                            "system_metadata.md_edit_superseded", FilterOp.EQ, True,
+                        ),
+                    ).items
+                    for unit in edited:
+                        if unit.lifecycle is not LifecycleState.SUPERSEDED:
+                            continue
+                        if unit.system_metadata.get("md_filename") == "USER.md":
+                            blocked.add(" ".join(unit.content.split()))
+                if blocked:
+                    for related in related_scopes:
+                        visible = self._read_domain.read_md_file(related, "USER.md")
+                        blocked.difference_update(
+                            " ".join(unit.content.split()) for unit in visible
+                        )
+                blocked_by_scope[key] = blocked
+            if " ".join(candidate.content.split()) not in blocked_by_scope[key]:
+                accepted.append(candidate)
+        return accepted
 
     def _appraise(self, units: list[MemoryUnit]) -> Appraisal | None:
         """抽取前准入评价；未配置评价算子返回 ``None``（appraise 自身的异常照常冒泡）。"""

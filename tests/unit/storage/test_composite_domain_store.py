@@ -184,6 +184,117 @@ def test_read_md_file_rejects_non_document_mode(tmp_path) -> None:
 # -- edit_md_file：继承式 SUPERSEDE（F08 §D4）------------------------------- #
 
 
+def test_profile_read_excludes_superseded_version_when_body_is_restored(tmp_path) -> None:
+    ds = _build_doc_store(tmp_path)
+    metadata = {MEMORY_CLASS_KEY: "user_profile"}
+    _write_unit(ds, "old", "用户的居住城市是呼伦贝尔。", metadata=metadata)
+    ds.edit_md_file(SCOPE, "USER.md", "呼伦贝尔", "克拉玛依")
+    _write_unit(ds, "restored", "用户的居住城市是呼伦贝尔。", metadata=metadata)
+
+    units = ds.read_md_file(SCOPE, "USER.md")
+    assert {unit.content for unit in units} == {
+        "用户的居住城市是呼伦贝尔。", "用户的居住城市是克拉玛依。",
+    }
+    assert "old" not in {unit.id for unit in units}
+
+
+def test_profile_edit_supersedes_all_duplicate_versions_in_own_scope(tmp_path) -> None:
+    ds = _build_doc_store(tmp_path)
+    metadata = {MEMORY_CLASS_KEY: "user_profile", MD_TITLE_KEY: "居住城市"}
+    _write_unit(ds, "old1", "用户的居住城市是呼伦贝尔。", metadata=metadata)
+    duplicate = MemoryUnit(
+        id="old2", scope=SCOPE, segments=[Segment(content="用户的居住城市是呼伦贝尔。")],
+        system_metadata={**metadata, "md_filename": "USER.md"},
+    )
+    ds._raw_shadow_index().insert_units(SCOPE, [duplicate])
+    other = Scope(org="acme", user="u2")
+    other_unit = MemoryUnit(id="other", scope=other, segments=[Segment(content=duplicate.content)],
+                            system_metadata={**metadata, "md_filename": "USER.md"})
+    ds._raw_shadow_index().insert_units(other, [other_unit])
+
+    (updated,) = ds.edit_md_file(SCOPE, "USER.md", "呼伦贝尔", "克拉玛依")
+
+    assert updated.supersedes in {"old1", "old2"}
+    assert updated.system_metadata[MD_TITLE_KEY] == "居住城市"
+    assert all(unit.lifecycle is LifecycleState.SUPERSEDED
+               for unit in ds.get(SCOPE, ["old1", "old2"]))
+    assert all(unit.temporal.t_invalid is not None
+               for unit in ds.get(SCOPE, ["old1", "old2"]))
+    assert ds.get(other, ["other"])[0].lifecycle is LifecycleState.ACTIVE
+
+
+def test_profile_edit_inherits_active_metadata_instead_of_later_history(tmp_path) -> None:
+    from datetime import UTC, datetime
+
+    ds = _build_doc_store(tmp_path)
+    metadata = {MEMORY_CLASS_KEY: "user_profile", MD_TITLE_KEY: "current"}
+    _write_unit(ds, "active", "用户住在上海。", metadata=metadata)
+    historical = MemoryUnit(
+        id="historical", scope=SCOPE, segments=[Segment(content="用户住在上海。")],
+        lifecycle=LifecycleState.SUPERSEDED,
+        system_metadata={**metadata, MD_TITLE_KEY: "stale", "md_filename": "USER.md"},
+    )
+    historical.temporal.t_invalid = datetime.now(UTC)
+    ds._raw_shadow_index().insert_units(SCOPE, [historical])
+
+    (updated,) = ds.edit_md_file(SCOPE, "USER.md", "上海", "杭州")
+
+    assert updated.supersedes == "active"
+    assert updated.system_metadata[MD_TITLE_KEY] == "current"
+
+
+@pytest.mark.parametrize("fail_update", [False, True])
+def test_authorized_profile_edit_updates_all_agents_atomically(tmp_path, monkeypatch, fail_update):
+    from dataclasses import replace
+
+    ds = _build_doc_store(tmp_path)
+    sibling = replace(SCOPE, agent="a2")
+    metadata = {MEMORY_CLASS_KEY: "user_profile", "md_filename": "USER.md"}
+    _write_unit(ds, "a1", "用户住在上海。", metadata=metadata)
+    shadow = ds._raw_shadow_index()
+    shadow.insert_units(sibling, [MemoryUnit(
+        id="a2", scope=sibling, segments=[Segment(content="用户住在上海。")],
+        system_metadata=metadata,
+    )])
+    if fail_update:
+        original = shadow._store._update_one
+
+        def fail_second(conn, unit):
+            if unit.id == "a2":
+                raise RuntimeError("second agent update failed")
+            return original(conn, unit)
+
+        monkeypatch.setattr(shadow._store, "_update_one", fail_second)
+        with pytest.raises(RuntimeError, match="second agent"):
+            ds.edit_md_file(SCOPE, "USER.md", "上海", "杭州",
+                            collective_path="USER.md", profile_scopes=[SCOPE, sibling])
+        assert shadow.get_units(SCOPE, ["a1"])[0].lifecycle is LifecycleState.ACTIVE
+        assert shadow.get_units(sibling, ["a2"])[0].lifecycle is LifecycleState.ACTIVE
+        assert "上海" in ds._raw_markdown().read_content(SCOPE, "USER.md")
+        assert len(shadow.list_units_by_md(SCOPE, "USER.md")) == 2
+        return
+
+    ds.edit_md_file(SCOPE, "USER.md", "上海", "杭州",
+                    collective_path="USER.md", profile_scopes=[SCOPE, sibling])
+    for scope, uid in ((SCOPE, "a1"), (sibling, "a2")):
+        old = shadow.get_units(scope, [uid])[0]
+        assert old.lifecycle is LifecycleState.SUPERSEDED
+        assert old.system_metadata["md_edit_superseded"] is True
+
+
+@pytest.mark.parametrize("axis", ["org", "space", "user", "session"])
+def test_shared_profile_edit_rejects_unrelated_scope(tmp_path, axis):
+    from dataclasses import replace
+
+    ds = _build_doc_store(tmp_path)
+    _write_unit(ds, "old", "用户住在上海。", metadata={MEMORY_CLASS_KEY: "user_profile"})
+    unrelated = replace(SCOPE, **{axis: "another"})
+    with pytest.raises(ValidationError, match="cannot cross"):
+        ds.edit_md_file(SCOPE, "USER.md", "上海", "杭州",
+                        profile_scopes=[SCOPE, unrelated])
+    assert ds.get(SCOPE, ["old"])[0].lifecycle is LifecycleState.ACTIVE
+
+
 @pytest.mark.parametrize("memory_class,filename", [
     ("user_profile", "USER.md"), ("long_term_memory", "MEMORY.md"),
 ])

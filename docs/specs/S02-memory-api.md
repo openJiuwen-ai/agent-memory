@@ -1147,7 +1147,18 @@ def read_md_file(
 
 路由装配下（`_routing_enabled()`），API 层把反查 scope 折算为空间级 `Scope(org, space)`（`md_filename → memory_class` 的 space_template 经 `principal.kernel_coords(coords, identity)` 渲染），与写入侧 `RouteDecision` 落盘形态（org+space、主体维空）对齐，避免 5 段等值反查因 space/user 两段错位静默返空。**折算出的空间级 scope 同时是鉴权（READ）与审计（`target_scope`）的 target**——与写入侧「先定落点、对落盘空间判权 + 审计」对称：调用方须对该空间有读权，空 `scope.space` 不再绕过空间轴判权，审计记录实际访问的空间而非 raw scope。路由未启用、坐标缺失或模板渲染不出时退回 raw scope，判权/审计/反查三者同轴（F08 D5.1）。
 
+`read_md_file` 只返回 ACTIVE / ARCHIVED 块，不因正文再次出现而回显历史失效版本。
+
 #### edit_md_file
+
+编辑取代的旧块全部标记失效，包括同正文的重复索引记录。USER.md 共享画像编辑由 API
+对同一 `(org, space, user, session)` 的各 agent Scope 逐个鉴权后，显式传递授权集合；
+存储层仅在该集合内同步旧副本，普通编辑仍限定原 Scope。相同正文的多个索引记录
+视为一个物理块，不同正文或路径仍要求唯一命中。
+对 USER.md 的显式纠错优先于自动抽取：被编辑取代的精确正文不得由轮末抽取重新写回。
+自动抽取按同一 `(org, space, user, session)` 共享画像范围汇总失效标记和可见恢复正文，
+包括此前尚无记录的新 agent；不作模糊语义匹配，不跨组织、空间、用户或 session，
+不限制任一合法 agent 的显式写入或再次编辑恢复原值。
 
 **状态：已实现**（F08，仅文档模式可用——非文档模式 `InMemoryEngine` 抛 `ValidationError`）。
 
