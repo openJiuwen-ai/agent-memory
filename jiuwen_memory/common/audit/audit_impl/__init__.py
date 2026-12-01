@@ -10,5 +10,6 @@ from jiuwen_memory.common.audit.base import AuditProducer
 
 import_optional(".in_memory_audit_logger", __name__)
 import_optional(".sqlite_audit_logger", __name__)
+import_optional(".mariadb_audit_logger", __name__)
 
 __all__ = ["AuditProducer"]

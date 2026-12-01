@@ -239,3 +239,54 @@ docker compose down -v        # 停止服务并删除当前 profile 声明的本
 
 在 `postgres` profile 中执行 `down -v` 会同时删除 Elasticsearch 与 PostgreSQL 数据卷，
 包括所有 KV 和向量数据；仅停止服务请使用不带 `-v` 的命令。
+
+### 将五项治理状态存入 MariaDB
+
+`mariadb/governance.yml` 是可单独启动的 HTTP 配置。它在已有数据库中创建
+InnoDB 治理表，服务端进程无需挂载治理目录。业务记忆沿用内核默认配置。
+安装 `.[deploy,security]`，注入 `MARIADB_GOVERNANCE_DSN`（形如
+`mariadb://user:password@host:3306/database`，用户名、密码中的保留字符需百分号编码）
+和 `AGENT_MEMORY_ROOT_API_KEY`，从仓库根运行：
+
+```sh
+scripts/run-server.sh deploy/docker/mariadb/governance.yml
+```
+
+将这份配置应用到已有 MariaDB 业务部署时，可用以下命令生成完整服务配置。
+它保留原部署的模型、业务存储、安全运行时和 HTTP 选项，将五个具名治理实例
+替换为 MariaDB。示例的第一个文件参数指向完整的 HTTP + MariaDB 业务配方。示例使用主体库 `principals` 和其余四项的 `default` 实例。
+若使用其他实例名，请按实际引用调整。HTTP 配置参数按顶层合并，
+直接叠加两份带 `memory_api` 的文件会覆盖前一份的业务配置。
+
+```sh
+python - /path/to/service-base.yml deploy/docker/mariadb/governance.yml <<'PY'
+import os
+import sys
+import tempfile
+import yaml
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    service = yaml.safe_load(stream)
+with open(sys.argv[2], encoding="utf-8") as stream:
+    governance = yaml.safe_load(stream)["memory_api"]
+kernel = service.get("memory_api")
+if not isinstance(kernel, dict):
+    raise ValueError("base profile must contain a memory_api mapping")
+for section in ("security", "authenticator", "authorizer"):
+    kernel.setdefault(section, governance[section])
+for section in ("key_store", "audit", "permission", "grant_store", "delegation_store"):
+    for name, backend in governance[section].items():
+        kernel.setdefault(section, {})[name] = backend
+with tempfile.NamedTemporaryFile("w", dir=".", delete=False, encoding="utf-8") as out:
+    yaml.safe_dump(service, out, allow_unicode=True, sort_keys=False)
+os.replace(out.name, "service.yml")
+PY
+```
+
+在应用容器中挂入生成的配置，传入上述环境变量，移除该服务用于 SQLite 治理的
+卷挂载。管理端点需要提供主体凭据管理的 HTTP 版本。启用 TLS 校验时设置
+`MARIADB_SSL_VERIFY=true` 与容器内可读的 `MARIADB_SSL_CA`。统一静态加密
+开启时，`MARIADB_GOVERNANCE_AT_REST_REFERENCE` 应指向部署方已验证的数据库
+静态保护证据。已有 SQLite 状态需要单独迁移或重新引导；切换配置会选择另一份真源，
+不会自动复制历史授权、已签发凭据或审计链。启用签名审计请按
+`examples/security/audit.yml` 配置同一 audit 实例与跨进程可用的签名密钥。
