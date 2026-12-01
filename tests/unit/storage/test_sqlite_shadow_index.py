@@ -1114,7 +1114,10 @@ def test_vector_visibility_keeps_knn_for_unrestricted_scope(tmp_path, private):
         store.close()
 
 
-@pytest.mark.parametrize("kind", ["long_term_memory", "user_profile", "team_memory", "collective_diary"])
+@pytest.mark.parametrize(
+    "kind",
+    ["long_term_memory", "user_profile", "daily_memory", "team_memory", "collective_diary"],
+)
 def test_team_conclusions_do_not_suppress_ordinary_dedup(tmp_path, kind):
     from jiuwen_memory.construction.dedup_impl.project_team_dedup import ProjectTeamDedup
 
@@ -1131,11 +1134,17 @@ def test_team_conclusions_do_not_suppress_ordinary_dedup(tmp_path, kind):
     diary.system_metadata.update(project="repo", memory_class="daily_memory")
     collective_diary = _unit("collective-diary", "ocean")
     collective_diary.system_metadata.update(
-        project="repo", memory_class="daily_memory", collective_destination="project", shareable=True,
+        project="repo",
+        memory_class="daily_memory",
+        collective_destination="project",
+        shareable=True,
     )
     candidate = {
-        "long_term_memory": ordinary, "user_profile": profile,
-        "team_memory": team, "collective_diary": collective_diary,
+        "long_term_memory": ordinary,
+        "user_profile": profile,
+        "daily_memory": diary,
+        "team_memory": team,
+        "collective_diary": collective_diary,
     }[kind]
     try:
         store.insert_units(SCOPE, [ordinary, profile, team, other, diary, collective_diary])
@@ -1150,8 +1159,10 @@ def test_team_conclusions_do_not_suppress_ordinary_dedup(tmp_path, kind):
             store.insert_units(SCOPE, [stored])
             assert ProjectTeamDedup.contains_exact(store, multiline)
         expected = {
-            "long_term_memory": {"ordinary", "profile", "diary"},
-            "user_profile": {"profile"}, "team_memory": {"team"},
+            "long_term_memory": {"ordinary"},
+            "user_profile": {"profile"},
+            "daily_memory": {"diary"},
+            "team_memory": {"team"},
             "collective_diary": {"collective-diary"},
         }[kind]
         assert {hit.id for hit in hits} == expected

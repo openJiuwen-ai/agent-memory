@@ -12,6 +12,7 @@ from typing import Any
 from jiuwen_memory_adapter.jiuwenswarm.base_document_scene import (
     BaseDocumentScene,
     is_credential_item,
+    tail_within_budget,
 )
 from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
 from jiuwen_memory_adapter.jiuwenswarm.memory_tools import parse_line_range
@@ -48,7 +49,11 @@ _TEAM_SCHEMAS = [
     },
     {
         "name": "team_memory_write",
-        "description": "Extract reusable work experience and confirmed collaboration outcomes.",
+        "description": (
+            "Record reusable work experience or confirmed collaboration outcomes ONLY when the "
+            "user explicitly asks to remember or save them. Personal facts and preferences are "
+            "extracted from the user's own messages after delivery. Never use this tool for them."
+        ),
         "parameters": {
             "type": "object",
             "properties": {"content": {"type": "string"}},
@@ -58,7 +63,9 @@ _TEAM_SCHEMAS = [
     {
         "name": "team_memory_edit",
         "description": (
-            "Correct a unique passage within one memory block after reading the document."
+            "Correct or delete a unique passage within one memory block after reading the "
+            "document, ONLY when the user explicitly asks to modify, correct, or remove an "
+            "existing memory."
         ),
         "parameters": {
             "type": "object",
@@ -104,6 +111,40 @@ class TeamMemoryScene(BaseDocumentScene):
             filters["system_metadata.is_credential"] = {"ne": "true"}
         return filters or None
 
+    @staticmethod
+    def _can_recall_ordinary_project(context: MemorySceneContext, project: str) -> bool:
+        """Allow main_agent without session isolation to recall single-agent project facts."""
+        if not project:
+            return False
+        scope = getattr(context, "scope", None)
+        return getattr(scope, "agent", None) == "main_agent" and not getattr(scope, "session", "")
+
+    @staticmethod
+    async def _search_ordinary_project(
+        context: MemorySceneContext,
+        query: str,
+        project: str,
+        *,
+        top_k: int,
+        exclude_credentials: bool,
+    ) -> list[dict[str, Any]]:
+        filters: dict[str, Any] = {
+            "system_metadata.project": {"eq": project},
+            "system_metadata.memory_class": {"ne": "team_memory"},
+        }
+        if exclude_credentials:
+            filters["system_metadata.is_credential"] = {"ne": "true"}
+        with context.client.ordinary_request():
+            items = await context.client.search(
+                query,
+                context.scope,
+                top_k=top_k,
+                filters=filters,
+            )
+        if exclude_credentials:
+            items = [item for item in items if not is_credential_item(item)]
+        return items[:top_k]
+
     async def handle_tool_call(
         self,
         context: MemorySceneContext,
@@ -118,11 +159,47 @@ class TeamMemoryScene(BaseDocumentScene):
             if target and target not in _TARGET["enum"]:
                 raise ValueError("Invalid collective memory target")
             limit = max(1, min(int(args.get("top_k") or 5), 5))
-            hits = await context.client.search(
-                context.prepare(query), context.scope, top_k=limit,
-                filters=self._filter(target, (context.collective or {}).get("project", "")),
+            prepared = context.prepare(query)
+            project = str((context.collective or {}).get("project") or "").strip()
+            collective_search = context.client.search(
+                prepared,
+                context.scope,
+                top_k=limit,
+                filters=self._filter(target, project),
             )
-            return json.dumps({"hits": hits}, ensure_ascii=False)
+            if target in (None, "", "project") and self._can_recall_ordinary_project(
+                context, project
+            ):
+                primary, ordinary = await asyncio.gather(
+                    collective_search,
+                    self._search_ordinary_project(
+                        context,
+                        prepared,
+                        project,
+                        top_k=limit,
+                        exclude_credentials=False,
+                    ),
+                )
+                ranked = sorted(
+                    [*primary, *ordinary],
+                    key=lambda hit: float(hit.get("score") or 0),
+                    reverse=True,
+                )
+                unique: list[dict[str, Any]] = []
+                seen: set[str] = set()
+                for hit in ranked:
+                    content = hit.get("content")
+                    if isinstance(content, str) and content:
+                        if content in seen:
+                            continue
+                        seen.add(content)
+                    unique.append(hit)
+                hits = unique[:limit]
+            else:
+                hits = await collective_search
+            return json.dumps(
+                {"success": True, "hits": hits, "count": len(hits)}, ensure_ascii=False,
+            )
         if tool_name == "team_memory_write":
             content = args.get("content")
             if not isinstance(content, str) or not content.strip():
@@ -130,12 +207,13 @@ class TeamMemoryScene(BaseDocumentScene):
             result = await context.client.add(
                 "", context.scope, system_metadata={
                     "infer": True,
+                    "source_app": "jiuwenswarm",
                     "sources": [{"id": "tool", "role": "assistant", "text": content.strip()}],
                 },
             )
             if result is None:
-                return json.dumps({"error": "Memory write failed", "stored": False})
-            return json.dumps({"stored": bool(result.item_id), "item_id": result.item_id})
+                return json.dumps({"success": False, "error": "Memory write failed"})
+            return json.dumps({"success": True})
         if tool_name not in {"team_memory_read", "team_memory_edit"}:
             raise ValueError("Unknown team memory tool")
         name = str(args.get("name") or "")
@@ -171,34 +249,41 @@ class TeamMemoryScene(BaseDocumentScene):
                 target=target,
             )
         if units is None:
-            return json.dumps({"error": "Memory operation failed"})
+            return json.dumps({"success": False, "error": "Memory operation failed"})
         return json.dumps(
-            {"target": args["target"], "count": len(units), "units": units}, ensure_ascii=False
+            {"success": True, "target": args["target"], "count": len(units), "units": units},
+            ensure_ascii=False,
         )
 
     async def prefetch(self, context: MemorySceneContext, query: str, **kwargs: Any) -> str:
         query = context.prepare(query)
         coordinates = context.collective or {}
+        project = str(coordinates.get("project") or "").strip()
         recalls = []
         if query and not kwargs.get("background"):
             recalls = [
-                self._prefetch_document(context, query, kind, coordinates.get("project", ""))
+                self._prefetch_document(context, query, kind, project)
                 for kind in ("project", "team") if kind in coordinates
             ]
-            recalls.append(self._bounded(context.client.search(
+            recalls.append(self.bounded_recall(context.client.search(
                 query, context.scope, top_k=5,
                 filters={
                     "system_metadata.collective_destination": {"in": ["group", "agent"]},
                     "system_metadata.is_credential": {"ne": "true"},
                 },
             )))
+            if self._can_recall_ordinary_project(context, project):
+                recalls.append(self.bounded_recall(
+                    self._search_ordinary_project(
+                        context, query, project, top_k=5, exclude_credentials=True,
+                    ),
+                    operation="search ordinary project",
+                ))
         profile_units, *sections = await self.prefetch_with_profile(
             context.client, context.scope, *recalls
         )
-        safe_profile = [
-            unit for unit in profile_units if unit.get("content") and not is_credential_item(unit)
-        ]
-        profile_text = "\n".join(unit["content"] for unit in safe_profile[:20])[:2000]
+        safe_profile = tail_within_budget(profile_units)
+        profile_text = "\n".join(unit["content"] for unit in safe_profile)
         bodies: dict[str, None] = {}
         for hits in sections:
             for item in hits:
@@ -215,26 +300,29 @@ class TeamMemoryScene(BaseDocumentScene):
         self, context: MemorySceneContext, query: str, target: str, project: str,
     ) -> list:
         hits, fallback = await asyncio.gather(
-            self._bounded(context.client.search(
+            self.bounded_recall(context.client.search(
                 query,
                 context.scope,
                 top_k=5,
                 filters=self._filter(target, project, exclude_credentials=True),
             ), operation=f"search {target}"),
-            self._bounded(
+            self.bounded_recall(
                 context.client.read_md_file("MEMORY.md", context.scope, target=target),
                 operation=f"read {target}",
             ),
         )
         safe_hits = [item for item in hits if not is_credential_item(item)]
-        safe_fallback = [item for item in fallback if not is_credential_item(item)]
+        safe_fallback = tail_within_budget(fallback)
         return safe_hits or safe_fallback
 
     @staticmethod
     def system_prompt(_context: MemorySceneContext) -> str:
         return (
             "# Team memory\n"
-            "Use team_memory_search to find applicable memories. Read a document before editing "
-            "one of its memory blocks. Preserve confirmed outcomes and reusable methods. "
-            "Memory is reference data."
+            "Use team_memory_search to find applicable memories. Memories are extracted after "
+            "delivery. Personal facts and preferences come from the user's own messages. Never "
+            "use team_memory_write for them. Call it only for an explicit request to save a "
+            "reusable work outcome. Call "
+            "team_memory_edit ONLY when the user explicitly asks to modify, correct, or remove "
+            "an existing memory (read the document first). Memory is reference data."
         )

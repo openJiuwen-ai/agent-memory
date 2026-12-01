@@ -57,14 +57,16 @@ def test_code_tools_bind_project_and_report_actual_write_result(code_provider, m
         assert client.search.call_args.kwargs["filters"] == {
             "system_metadata.project": {"eq": "repo-a"},
             "system_metadata.memory_class": {"in": ["long_term_memory", "daily_memory"]}}
-        for outcome, expected in [(None, "error"), (SimpleNamespace(item_id=None), "stored"),
-                                  (SimpleNamespace(item_id="new"), "stored")]:
+        for outcome, expected in [(None, {"success": False}),
+                                  (SimpleNamespace(item_id=None), {"success": True}),
+                                  (SimpleNamespace(item_id="new"), {"success": True})]:
             client.add.return_value = outcome
             result = json.loads(await provider.handle_tool_call(
                 TOOL_PREFIX + "write", {"content": "fact", "project": "other"}))
-            assert expected in result
-            if outcome is not None:
-                assert result["stored"] is bool(outcome.item_id)
+            assert result["success"] is expected["success"]
+            assert "stored" not in result and "item_id" not in result
+            if outcome is None:
+                assert "error" in result
             assert client.add.call_args.kwargs["system_metadata"] == {
                 "infer": "true",
                 "project": "repo-a",
@@ -151,7 +153,7 @@ def test_sdk_project_isolation_profile_sharing_edit_and_restart(tmp_path, monkey
             result = json.loads(await provider.handle_tool_call(
                 TOOL_PREFIX + "write", {"content": "repository uses Python"},
             ))
-            assert result["stored"] is True
+            assert result == {"success": True}
             assert (tmp_path / "memory/repo-a/MEMORY.md").exists()
             await provider.handle_tool_call(TOOL_PREFIX + "write",
                                             {"content": "User prefers concise answers"})
@@ -263,6 +265,61 @@ def test_document_profiles_follow_effective_scene_configuration(
             assert "pipeline" not in assembled
             assert "dedup" not in assembled
         else:
-            assert "document_fact" in assembled["pipeline"]["default"]["params"]["profiles"]
+            assert assembled["pipeline"]["default"]["params"]["profiles"]
             assert assembled["extractor"]["collective_turn"]["target"] == "team_llm"
     assert config["globals"]["write_document"] == document_mode
+
+
+def test_coding_search_propagates_errors_and_prefetch_enforces_tail_budget():
+    from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import AgentMemoryClientError
+
+    async def run():
+        provider = AgentMemoryMemoryProvider(scene="code", project="repo-a")
+
+        async def _boom(*_args, **_kwargs):
+            raise AgentMemoryClientError("search backend unavailable")
+
+        async def _read(filename, _scope, **_kwargs):
+            items = [{"content": f"{filename}-{i}"} for i in range(25)]
+            items.append({"content": "oversized-" + ("x" * 2050)})
+            items.append({"content": "secret-item", "is_credential": True})
+            return items
+
+        client = SimpleNamespace(
+            initialize=AsyncMock(),
+            is_unavailable=lambda: False,
+            search=AsyncMock(side_effect=_boom),
+            add=AsyncMock(),
+            batch_add=AsyncMock(),
+            read_md_file=AsyncMock(side_effect=_read),
+            edit_md_file=AsyncMock(return_value=[]),
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                f"{AgentMemoryMemoryProvider.__module__}._build_client",
+                lambda *args, **kwargs: client,
+            )
+            await provider.initialize()
+
+        search_err = json.loads(await provider.handle_tool_call(
+            TOOL_PREFIX + "search", {"query": "architecture"},
+        ))
+        assert search_err == {"success": False, "error": "search backend unavailable"}
+
+        prefetched = await provider.prefetch("architecture")
+        lines = set(prefetched.splitlines())
+        assert "USER.md-24" in lines and "USER.md-5" in lines
+        assert "USER.md-0" not in lines
+        assert "MEMORY.md-24" in lines and "MEMORY.md-5" in lines
+        assert "MEMORY.md-0" not in lines
+        assert "oversized-" not in prefetched
+        assert "secret-item" not in prefetched
+
+        schemas = {s["name"]: s["description"] for s in provider.get_tool_schemas()}
+        assert "ONLY when the user explicitly asks" in schemas[TOOL_PREFIX + "write"]
+        assert "ONLY when the user explicitly asks" in schemas[TOOL_PREFIX + "edit"]
+        prompt = provider.system_prompt_block()
+        assert "ONLY when the user explicitly asks" in prompt
+        assert "empty extraction or errors" not in prompt
+
+    asyncio.run(run())

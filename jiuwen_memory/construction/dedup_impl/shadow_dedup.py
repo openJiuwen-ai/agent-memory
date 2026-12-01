@@ -46,6 +46,7 @@ from jiuwen_memory.construction.dedup import (
     credential_filter_clause,
     is_credential_dedup_isolated,
     is_credential_unit,
+    is_memory_class_dedup_isolated,
     same_scope,
 )
 from jiuwen_memory.storage.shadow import DocumentShadowIndex
@@ -94,9 +95,11 @@ def candidate_project(candidate: MemoryUnit) -> str:
 
 
 def _dedup_recall_filter(candidate: MemoryUnit) -> FilterExpr | None:
-    """Compare active experience with experience, and isolate credentials from ordinary facts."""
-    experience = candidate.system_metadata.get("memory_type") == "experience"
+    """Compare active experience with experience, isolate credentials and agent classes."""
+    metadata = candidate.system_metadata or {}
+    experience = metadata.get("memory_type") == "experience"
     is_credential = is_credential_unit(candidate)
+    memory_class = str(metadata.get(MEMORY_CLASS_KEY, "")).strip()
     clauses = [
         FilterClause(
             "system_metadata.memory_type", FilterOp.EQ if experience else FilterOp.NE, "experience",
@@ -111,6 +114,17 @@ def _dedup_recall_filter(candidate: MemoryUnit) -> FilterExpr | None:
                 ["user_profile", "daily_memory"],
             )
         )
+    elif not experience:
+        if memory_class in {"user_profile", "daily_memory"}:
+            clauses.append(FilterClause("system_metadata.memory_class", FilterOp.EQ, memory_class))
+        else:
+            clauses.append(
+                FilterClause(
+                    "system_metadata.memory_class",
+                    FilterOp.NOT_IN,
+                    ["user_profile", "daily_memory"],
+                )
+            )
     filters = and_merge(_active_lifecycle_filter(), clauses)
     project = "" if experience else candidate_project(candidate)
     if project:
@@ -302,6 +316,8 @@ class ShadowDedup(Dedup):
             ):
                 continue
             if is_credential_dedup_isolated(candidate, unit):
+                continue
+            if is_memory_class_dedup_isolated(candidate, unit):
                 continue
             if unit.id == candidate.id:
                 continue

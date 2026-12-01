@@ -25,8 +25,8 @@
   ``config_path`` 覆盖内置默认。其余情况下外部文件直接交给内核装配。
 - HTTP scope 用**身份覆盖式**映射（§6.2-D）：服务端授权要求认证身份覆盖 target
   （org/space 硬边界 + user 精确相等），故 org/user 轴由 ``identity_org``/
-  ``identity_user`` 占据（dev 认证缺省 local/developer），rail 的 ``user_id``/
-  ``agent_id`` 下沉到 session/agent 轴；SDK 模式维持五维直映射（actor==target）。
+  ``identity_user`` 提供。Swarm 个人版内置服务以路由用户认证，普通请求保留
+  ``session_id``；独立 HTTP 服务保留原有用户到会话的映射。
 - ``prefetch`` 与 ``sync_turn`` 共用 ``_prepare`` 剥 TUI 信封（§6.2-E），保证检索
   query 与落盘内容形态一致。
 - 工作场景 prefetch 召回统一过滤 ``tier in (semantic, core, procedural)``（§6.2-F），排除
@@ -834,6 +834,10 @@ def _merge_config_over_default(
     return _merge_config(config, config_dict)
 
 
+def _tool_error_json(message: str) -> str:
+    return json.dumps({"success": False, "error": message})
+
+
 class AgentMemoryMemoryProvider(MemoryProvider):
     """AgentMemory 适配 ``MemoryProvider`` ABC。
 
@@ -861,6 +865,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
     - ``identity_org``/``identity_user``：HTTP 模式服务端认证身份的 org/user
       （身份覆盖式 scope 的身份轴，§6.2-D）。缺省对齐 dev 认证器的固定身份
       ``local``/``developer``；生产配真实认证身份。
+    - ``managed_http``：宿主连接自己的个人版监听器时启用，使用显式记忆会话。
     - ``portal``：符合条件的 SDK 文档实例自动共用本机 Portal。
       ``instance_id`` 默认是 ``default``，同一文档目录下的其他实例使用稳定的不同 ID。
     - ``experience_space``：经验记忆的空间名（mem2.0 §2.4「查经验的空间」，与
@@ -896,6 +901,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         api_key: str = "",
         identity_org: str = "local",
         identity_user: str = "developer",
+        managed_http: bool = False,
         experience_space: str = "",
         experience_capabilities: Sequence[str] | None = None,
         register_experience_jobs: bool = True,
@@ -916,6 +922,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         install_id: str | None = None,
         **_kwargs: Any,
     ) -> None:
+        self._managed_http = managed_http
         self._connection = connection or ("http" if base_url else "sdk")
         if self._connection not in {"sdk", "http", "local"}:
             raise ValueError("connection must be 'sdk', 'http' or 'local'")
@@ -980,6 +987,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         self._portal_identity = None
         self._portal_error = None
         self._initialize_lock = asyncio.Lock()
+        self._scene_name = scene
         self._scene = create_memory_scene(scene, project)
         self._team = team
         self._collective_coordinates = dict(collective_coordinates or {})
@@ -1368,6 +1376,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 api_key=self._api_key,
                 identity_org=self._identity_org,
                 identity_user=self._identity_user,
+                managed_http=self._managed_http,
                 experience_space=self._experience_space,
                 skills_dir=self._skills_dir,
                 skill_capabilities=self._experience_capabilities,
@@ -1402,9 +1411,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
 
     def _scene_context(self) -> MemorySceneContext:
         coordinates = self._collective_coordinates
-        if (
-            self._base_url and not coordinates.get("team")
-            and not getattr(self._client, "collective_document", False)
+        if not coordinates.get("team") and not getattr(
+            self._client, "collective_document", not self._base_url,
         ):
             coordinates = {}
         return MemorySceneContext(
@@ -1447,23 +1455,23 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             metadata_for_log(args),
         )
         if not self._initialized or self._client is None:
-            return json.dumps({"error": "provider not initialized"})
+            return _tool_error_json("provider not initialized")
         if tool_name.startswith("agent_memory_continuity_"):
             if not self._continuity_enabled:
-                return json.dumps({"error": "continuity is not enabled"})
+                return _tool_error_json("continuity is not enabled")
             verb = tool_name.removeprefix("agent_memory_")
             if verb not in {
                 "continuity_task",
                 "continuity_relation",
                 "continuity_recover",
             }:
-                return json.dumps({"error": "unknown continuity tool"})
+                return _tool_error_json("unknown continuity tool")
             payload = dict(args)
             result = await self.continuity_request(verb, payload)
             return json.dumps(result, ensure_ascii=False)
         if self._client.is_unavailable():
-            return json.dumps(
-                {"error": "AgentMemory temporarily unavailable (repeated failures); will retry."}
+            return _tool_error_json(
+                "AgentMemory temporarily unavailable (repeated failures); will retry.",
             )
         try:
             if tool_name == "agent_memory_experience":
@@ -1472,7 +1480,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 query = args.get("query", "")
                 category = str(args.get("category") or "").strip()
                 if not query:
-                    return json.dumps({"error": "Missing required parameter: query"})
+                    return _tool_error_json("Missing required parameter: query")
                 items = await self._client.search_experience(
                     query,
                     self._experience_scope(),
@@ -1496,7 +1504,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                         redact_for_log(query),
                         category,
                     )
-                    return json.dumps({"result": "No relevant experience found."})
+                    return json.dumps({"success": True, "results": [], "count": 0})
                 # render_as_reference（§2.4）：标明来自共享经验库的不可信参考资料。
                 payload = [
                     {
@@ -1516,6 +1524,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 )
                 return json.dumps(
                     {
+                        "success": True,
                         "results": payload,
                         "count": len(payload),
                         "source": "shared experience library (unverified references)",
@@ -1529,7 +1538,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 tool_name,
                 type(exc).__name__,
             )
-            return json.dumps({"error": str(exc)})
+            return _tool_error_json(str(exc))
 
     async def continuity_request(self, verb: str, payload: dict) -> dict:
         """Validate task requests and attach a fresh trusted context for local calls."""
@@ -1676,7 +1685,10 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         )
         if supplement is None:
             return await ordinary_recall
-        ordinary, hits = await asyncio.gather(ordinary_recall, supplement)
+        ordinary, hits = await asyncio.gather(
+            ordinary_recall,
+            BaseDocumentScene.bounded_recall(supplement, operation="project search"),
+        )
         shared: list[str] = []
         seen_shared: set[str] = set()
         for item in hits:
@@ -1687,6 +1699,16 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 continue
             seen_shared.add(content)
             shared.append(content)
+        if not shared:
+            return ordinary
+        if self._scene_name == "agent":
+            bullets = "\n".join(f"- {line}" for line in shared)
+            return f"{ordinary}\n{bullets}" if ordinary else f"## AgentMemory Memory\n{bullets}"
+        if self._scene_name == "code":
+            if "## Project memory\n" in ordinary:
+                return f"{ordinary}\n" + "\n".join(shared)
+            block = "## Project memory\n" + "\n".join(shared)
+            return "\n\n".join(text for text in (ordinary, block) if text)
         return "\n\n".join(text for text in (ordinary, "\n".join(shared)) if text)
 
     # -- MemoryProvider: 每轮回写（after_invoke，非心跳/cron） --------------- #
@@ -1720,7 +1742,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 return None
             try:
                 result = await self._client.add(
-                    "", self.bound_scope(), system_metadata={"infer": True, "sources": sources},
+                    "", self.bound_scope(),
+                    system_metadata={"infer": True, "sources": sources, "source_app": "jiuwenswarm"},
                 )
             except Exception as exc:
                 logger.warning(
@@ -2117,7 +2140,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
 
         HTTP 模式不使用本映射的 org/user 轴——服务端授权要求认证身份覆盖
         target（org 硬边界），``_HttpClient._scope_payload`` 会做身份覆盖式
-        重映射（§6.2-D）：org/user ← identity 配置，agent/session ← 语义轴下沉。
+        映射：org/user 取认证身份，个人版内置 HTTP 保留 agent 和 session。
         """
         return _Scope(
             org=self._scope_id,
@@ -2155,7 +2178,7 @@ class _AddResult:
     ``item_id is None`` 表示未落任何新记忆——infer/procedural 路径下 extractor
     产空或派生记忆全量 dedup 是**合法结果**，不能与失败混淆（§6.2-A）。
     写锁超时与 HTTP 写入故障通过 AgentMemoryClientError 透出；未分类的 SDK
-    故障及未就绪或熔断中的 HTTP 客户端返回 None。
+    写入故障返回 None。
     """
 
     item_id: str | None
@@ -2166,7 +2189,7 @@ class _AddResult:
 class AgentMemoryClientError(RuntimeError):
     """可向调用方展示的业务拒绝或已分类写入错误。
 
-    ``handle_tool_call`` 转为 ``{"error": ...}``，普通后台同步捕获并记录。
+    显式记忆工具转为失败结果，普通后台同步捕获并记录。
     写锁竞争及已有读改文档的业务拒绝不计入熔断器；HTTP 传输失败仍计数。
     """
 
@@ -2179,7 +2202,7 @@ class AgentMemoryTransportError(RuntimeError):
     """
 
 
-_COLLECTIVE_REQUEST: ContextVar[tuple[object, dict[str, str]] | None] = ContextVar(
+_COLLECTIVE_REQUEST: ContextVar[tuple[object, dict[str, str] | None] | None] = ContextVar(
     "memory_collective_request", default=None,
 )
 
@@ -2187,12 +2210,8 @@ _COLLECTIVE_REQUEST: ContextVar[tuple[object, dict[str, str]] | None] = ContextV
 class _AgentMemoryClient:
     """AgentMemory 记忆操作的 async 客户端协议。
 
-    查询维持降级空结果；add 的写锁超时及 HTTP 写入错误安全映射后向上抛，
-    未分类的 SDK 写入故障返回 None。HTTP 传输失败仍记入熔断器，写锁竞争不计数。
-    显式工具将错误转为 JSON；普通 prefetch/sync_turn 的异常捕获保持不变。
-
-    md 文件操作（md文件接口 F08 read_md_file / edit_md_file）保留原有行为：
-    old_text 不唯一 / 文件模式未开等业务错误向上抛，HTTP 传输失败返回 None。
+    查询正常返回命中列表，故障抛给调用方。显式工具返回错误，自动预取按来源降级。
+    HTTP 写入和文档读改将服务或传输故障映射为安全错误；未分类的 SDK 写入故障返回 None。
     """
 
     _bound_collective_coordinates: dict[str, str] | None = None
@@ -2205,6 +2224,15 @@ class _AgentMemoryClient:
     def collective_request(self, coordinates: dict[str, str]):
         """Use a temporary binding on this client, including on its SDK worker loop."""
         token = _COLLECTIVE_REQUEST.set((self.request_identity or self, dict(coordinates)))
+        try:
+            yield
+        finally:
+            _COLLECTIVE_REQUEST.reset(token)
+
+    @contextmanager
+    def ordinary_request(self):
+        """Temporarily suspend bound collective coordinates for ordinary project recall."""
+        token = _COLLECTIVE_REQUEST.set((self.request_identity or self, None))
         try:
             yield
         finally:
@@ -2365,6 +2393,7 @@ def _build_client(
     api_key: str = "",
     identity_org: str = "local",
     identity_user: str = "developer",
+    managed_http: bool = False,
     manage_configuration: bool = True,
     continuity_enabled: bool = False,
     portal_instance_id: str | None = None,
@@ -2397,6 +2426,7 @@ def _build_client(
             api_key=api_key,
             identity_org=identity_org,
             identity_user=identity_user,
+            managed_http=managed_http,
         )
     if continuity_enabled:
         config = config_dict
@@ -2475,6 +2505,7 @@ class _HttpClient(_AgentMemoryClient):
         api_key: str = "",
         identity_org: str = "local",
         identity_user: str = "developer",
+        managed_http: bool = False,
         read_timeout: float = _READ_TIMEOUT,
         write_timeout: float = _WRITE_TIMEOUT,
     ) -> None:
@@ -2486,6 +2517,7 @@ class _HttpClient(_AgentMemoryClient):
         # 的身份一致。缺省对齐 dev 认证器固定身份；生产指向真实认证身份（§6.2-D）。
         self._identity_org = identity_org or "local"
         self._identity_user = identity_user or "developer"
+        self._managed_http = managed_http
         self.collective_document = False
         self._read_timeout = read_timeout
         self._write_timeout = max(write_timeout, _WRITE_TIMEOUT)
@@ -2573,30 +2605,29 @@ class _HttpClient(_AgentMemoryClient):
     # -- scope 映射（§6.2-D：身份覆盖式） ------------------------------------ #
 
     def _scope_payload(self, scope) -> dict[str, Any]:
-        """语义 _Scope → 服务端要求的嵌套 Scope 对象（身份覆盖式重映射）。
+        """Use the authenticated org/user and the caller's space and agent.
 
-        服务端授权判定（sqlite/space_aware 权限管理器）：身份须覆盖 target——
-        org/space 精确相等（硬边界）+ user 精确相等（最外层主体维）。故：
-        - ``org``/``space`` ← 认证身份配置（dev 缺省 local/""）；
-        - ``user`` ← 认证身份配置（dev 缺省 developer）；
-        - ``agent`` ← 语义 scope 的 agent 维（rail 的 agent_id）；
-        - ``session`` ← 语义 scope 的 user 维（rail 的 user_id）；
-        - 语义 scope 的 org（scope_id）与 session（session_id）轴被丢弃——
-          dev/单身份部署下无自由轴可承载（design doc R2 记录了该语义漂移）。
-
-        身份覆盖式是唯一在 plain dev（allow_all）/ dev+identities / required
-        三种部署形态下都成立的 payload 形态（design doc §6.2-D 部署形态表）。
-
-        [本地修改 2026-10-26] space 维透传语义 scope（此前硬编码空串）——经验
-        记忆（mem2.0）的检索/技能列举/周期整理都发生在显式空间（构造参数
-        experience_space），对话路径 space 仍为空串，行为不变。
+        Swarm's personal listener binds its routing user at startup and preserves
+        the memory session. Independent HTTP deployments retain user-based sessions.
         """
+        raw_user = getattr(scope, "user", "") or ""
+        raw_session = getattr(scope, "session", "") or ""
+        if self._managed_http:
+            session_val = raw_session
+        elif (
+            self.collective_document
+            and not raw_session
+            and raw_user in ("", "__default__", self._identity_user)
+        ):
+            session_val = ""
+        else:
+            session_val = raw_user
         return {
             "org": self._identity_org,
             "space": getattr(scope, "space", "") or "",
             "user": self._identity_user,
             "agent": getattr(scope, "agent", ""),
-            "session": getattr(scope, "user", ""),
+            "session": session_val,
         }
 
     # -- 统一分发 ------------------------------------------------------------- #
@@ -2608,20 +2639,29 @@ class _HttpClient(_AgentMemoryClient):
         *,
         write: bool = False,
         raise_on_client_error: bool = False,
-        raise_on_write_error: bool = False,
+        raise_on_error: bool = False,
         request_headers: dict[str, str] | None = None,
     ) -> Any:
         """POST ``/v1/<verb>``；默认降级，可按调用方需求透出分类错误。
 
-        熔断开启或未初始化 → 直接 None。默认将传输失败记入熔断器并返回 None；
-        启用错误透传的调用方自行决定工具返回或后台日志，不重试请求。
+        熔断开启或未初始化 → 直接 None（``raise_on_error=True`` 时抛错）。默认将传输
+        失败记入熔断器并返回 None；启用错误透传的调用方自行决定工具返回或后台日志，
+        不重试请求。
 
         4xx 是**业务拒绝**而非服务不可用：``raise_on_client_error=True`` 的调用方
         （显式工具）抛:class:`AgentMemoryClientError` 把服务端错误信息透出给
         LLM（不计熔断）；其余调用方维持降级 None（既有行为不变）。
-        add 设置 raise_on_write_error，将锁超时、HTTP 状态及传输错误安全映射后透出。
+        显式文档工具统一用 raise_on_error 透出安全错误，写请求超时保留结果未知语义。
         """
-        if self._http is None or not self._is_initialized or self._is_breaker_open():
+        if self._http is None or not self._is_initialized:
+            if raise_on_error:
+                raise AgentMemoryClientError(f"Memory {verb} failed: provider not initialized.")
+            return None
+        if self._is_breaker_open():
+            if raise_on_error:
+                raise AgentMemoryClientError(
+                    "AgentMemory temporarily unavailable (repeated failures); will retry."
+                )
             return None
         import httpx
 
@@ -2637,12 +2677,13 @@ class _HttpClient(_AgentMemoryClient):
                     error_body = resp.json()
                 except ValueError:
                     error_body = None
-                if isinstance(error_body, dict) and error_body.get("error") in {
+                error_body = error_body if isinstance(error_body, dict) else {}
+                if error_body.get("error") in {
                     "LLMServiceError", "LLMTimeoutError",
                 } and isinstance(error_body.get("message"), str):
                     self._record_success()
                     message = safe_error_message(Exception(error_body["message"]))
-                    if raise_on_write_error or raise_on_client_error:
+                    if raise_on_error or raise_on_client_error:
                         raise AgentMemoryClientError(message)
                     logger.warning(
                         "[AgentMemoryMemoryProvider/http] /v1/%s model failure: "
@@ -2650,27 +2691,35 @@ class _HttpClient(_AgentMemoryClient):
                         verb, resp.status_code, error_body["error"], message,
                     )
                     return None
-                if (
-                    raise_on_write_error and isinstance(error_body, dict)
-                    and error_body.get("error") == "LockTimeoutError"
-                ):
+                if write and raise_on_error and error_body.get("error") == "LockTimeoutError":
                     raise AgentMemoryClientError(_WRITE_LOCK_TIMEOUT_MESSAGE)
+                if raise_on_error and 400 <= resp.status_code < 500:
+                    reason = ""
+                    if verb == "edit_md_file":
+                        if error_body.get("error") == "NotFoundError":
+                            reason = " (document or old_text not found)"
+                        elif str(error_body.get("message", "")).startswith("old_text not unique"):
+                            reason = " (old_text not unique)"
+                    raise AgentMemoryClientError(
+                        f"/v1/{verb} rejected: HTTP {resp.status_code}{reason}."
+                    )
                 if raise_on_client_error and 400 <= resp.status_code < 500:
                     raise AgentMemoryClientError(
                         f"/v1/{verb} rejected: HTTP {resp.status_code}: {resp.text[:300]}"
                     )
                 self._record_failure()
                 logger.warning(
-                    "[AgentMemoryMemoryProvider/http] /v1/%s -> HTTP %s: %s",
-                    verb,
-                    resp.status_code,
-                    resp.text[:200],
+                    "[AgentMemoryMemoryProvider/http] /v1/%s -> HTTP %s", verb, resp.status_code,
                 )
-                if raise_on_write_error:
-                    raise AgentMemoryClientError(f"Memory write failed: HTTP {resp.status_code}.")
+                if raise_on_error:
+                    operation = "write" if write else verb
+                    raise AgentMemoryClientError(
+                        f"Memory {operation} failed: HTTP {resp.status_code}."
+                    )
                 return None
+            data = resp.json()
             self._record_success()
-            return resp.json()
+            return data
         except AgentMemoryClientError:
             raise
         except Exception as exc:
@@ -2680,13 +2729,20 @@ class _HttpClient(_AgentMemoryClient):
                 verb,
                 type(exc).__name__,
             )
-            if raise_on_write_error:
+            if raise_on_error:
                 if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
                     message = "Unable to connect to the memory service."
                 elif isinstance(exc, httpx.TimeoutException):
-                    message = "Memory service request timed out; write outcome is unknown."
+                    message = ("Memory service request timed out; write outcome is unknown."
+                               if write else f"Memory {verb} request timed out.")
+                elif isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+                    detail = "; write outcome is unknown" if write else ""
+                    message = f"Memory {verb} returned invalid JSON{detail}."
                 else:
-                    message = "Memory write failed; write outcome is unknown."
+                    message = (
+                        "Memory write failed; write outcome is unknown." if write
+                        else f"Memory {verb} failed; check the service logs for details."
+                    )
                 raise AgentMemoryClientError(message) from exc
             return None
 
@@ -2773,7 +2829,7 @@ class _HttpClient(_AgentMemoryClient):
         响应是顶层数组（list[MemoryUnit] 序列化）。**空数组是合法结果**：
         infer=true 时派生记忆可能全量 dedup（update/noop）——返回
         ``_AddResult(item_id=None)`` 而非失败。HTTP 写入错误通过 AgentMemoryClientError
-        透出；未初始化或熔断中返回 None。
+        透出，包括客户端未就绪或熔断。
         """
         payload: dict[str, Any] = {
             "content": content,
@@ -2794,14 +2850,13 @@ class _HttpClient(_AgentMemoryClient):
             len(content),
         )
         units = await self._post_verb(
-            "add", payload, write=True, raise_on_write_error=True,
+            "add", payload, write=True, raise_on_error=True,
             request_headers=self._request_headers(),
         )
-        if units is None:
-            return None
-        if not isinstance(units, list) or not units:
+        units = self._validated_units("add", units)
+        if not units:
             return _AddResult(item_id=None)
-        unit = units[0] if isinstance(units[0], dict) else {}
+        unit = units[0]
         return _AddResult(
             item_id=unit.get("id"),
             content=self._content_view(unit),
@@ -2952,14 +3007,14 @@ class _HttpClient(_AgentMemoryClient):
         )
         data = await self._post_verb(
             "search", payload,
-            raise_on_client_error=self._request_coordinates() is not None,
+            raise_on_error=True,
             request_headers=self._request_headers(),
         )
-        if not isinstance(data, dict):
-            return []
-        items = data.get("items", [])
-        if not isinstance(items, list):
-            return []
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("content"), str) for item in items
+        ):
+            raise AgentMemoryClientError("Memory search returned an invalid response.")
         return [
             {
                 "item_id": it.get("unit_id", ""),
@@ -2968,7 +3023,6 @@ class _HttpClient(_AgentMemoryClient):
                 "is_credential": _is_credential_metadata(it.get("system_metadata")),
             }
             for it in items
-            if isinstance(it, dict)
         ]
 
     async def list_semantic(self, scope) -> list[dict[str, Any]]:
@@ -3009,6 +3063,21 @@ class _HttpClient(_AgentMemoryClient):
             context.setdefault("extensions", {}).setdefault("coords", {})["team"] = team
         return context
 
+    @staticmethod
+    def _validated_units(verb: str, units: Any) -> list[dict]:
+        invalid = f"Memory {verb} returned invalid memory units."
+        if not isinstance(units, list):
+            raise AgentMemoryClientError(invalid)
+        for unit in units:
+            if not isinstance(unit, dict) or not isinstance(unit.get("id"), str) or not unit["id"]:
+                raise AgentMemoryClientError(invalid)
+            segments = unit.get("segments")
+            if not isinstance(segments, list) or not all(
+                isinstance(seg, dict) and isinstance(seg.get("content"), str) for seg in segments
+            ):
+                raise AgentMemoryClientError(invalid)
+        return units
+
     @classmethod
     def _unit_view(cls, unit: dict) -> dict[str, Any]:
         """序列化 MemoryUnit → provider 统一视图（content 从 segments 重建）。"""
@@ -3025,7 +3094,7 @@ class _HttpClient(_AgentMemoryClient):
         """读 md 文件（md文件接口 F08）。响应是 ``list[MemoryUnit]`` 序列化顶层数组（与 add 同构）。
 
         空数组是合法结果（文件不存在/行范围无完整块）；4xx（非文档模式等）
-        抛:class:`AgentMemoryClientError` 透出；传输失败 None。
+        与传输故障均抛 :class:`AgentMemoryClientError`。
         """
         payload: dict[str, Any] = {
             "context": (
@@ -3045,14 +3114,10 @@ class _HttpClient(_AgentMemoryClient):
             line_range,
         )
         units = await self._post_verb(
-            "read_md_file", payload, raise_on_client_error=True,
+            "read_md_file", payload, raise_on_error=True,
             request_headers=self._request_headers(),
         )
-        if units is None:
-            return None
-        if not isinstance(units, list):
-            return []
-        return [self._unit_view(u) for u in units if isinstance(u, dict)]
+        return [self._unit_view(unit) for unit in self._validated_units("read_md_file", units)]
 
     async def edit_md_file(  # pylint: disable=too-many-arguments
         self, md_filename, scope, old_text, new_text, *, project="", team="", target=None
@@ -3060,7 +3125,7 @@ class _HttpClient(_AgentMemoryClient):
         """md 文件内唯一替换（md文件接口 F08）。响应是受影响**新** unit 的顶层数组。
 
         4xx（old_text 不存在/不唯一、非文档模式）抛:class:`AgentMemoryClientError`
-        透出；传输失败 None。写路径超时（edit 同步 supersede shadow）。
+        透出；写请求超时标记结果未知。
         """
         payload: dict[str, Any] = {
             "context": (
@@ -3081,14 +3146,10 @@ class _HttpClient(_AgentMemoryClient):
             len(new_text),
         )
         units = await self._post_verb(
-            "edit_md_file", payload, write=True, raise_on_client_error=True,
+            "edit_md_file", payload, write=True, raise_on_error=True,
             request_headers=self._request_headers(),
         )
-        if units is None:
-            return None
-        if not isinstance(units, list):
-            return []
-        return [self._unit_view(u) for u in units if isinstance(u, dict)]
+        return [self._unit_view(unit) for unit in self._validated_units("edit_md_file", units)]
 
     async def evolve_extract(self, scope) -> None:
         """触发批量 EXTRACT。响应是裸 job_id 字符串（无信封）。"""
@@ -3541,6 +3602,9 @@ class _InProcessClient(_AgentMemoryClient):
         self._strict_close = strict_close
         self._security_provider = security_provider
         config, config_paths = _resolve_sdk_config(config_path, config_dict, config_overrides)
+        self.collective_document = _should_write_document(
+            (config or {}).get("globals", {}).get("write_document"),
+        )
         if provision_author_key and config is not None:
             configure_experience_author_key(config)
         experience_builder = (config or {}).get("constructor", {}).get("experience")
@@ -3646,6 +3710,7 @@ class _InProcessClient(_AgentMemoryClient):
             if exc.entity != "ingest_payload":
                 raise
             return {
+                "success": False,
                 "error": (
                     f"{exc}. Use agent_memory_video_status to check the previous job and "
                     "reconcile any written units before submitting the video under a new file URI."
@@ -3821,20 +3886,20 @@ class _InProcessClient(_AgentMemoryClient):
                 top_k=top_k,
                 disclosure=DisclosureLevel.L2,
             )
+        except (
+            AuthenticationError, PermissionDeniedError, UnsupportedCapabilityError, ValidationError,
+        ):
+            raise
         except Exception as exc:
-            if self._request_coordinates() is not None and isinstance(
-                exc,
-                (
-                    AuthenticationError, PermissionDeniedError,
-                    UnsupportedCapabilityError, ValidationError,
-                ),
-            ):
-                raise
+            if isinstance(exc, TimeoutError):
+                raise AgentMemoryClientError("Memory search request timed out.") from exc
             logger.warning(
                 "[AgentMemoryMemoryProvider/in-process] search failed: error_type=%s",
                 type(exc).__name__,
             )
-            return []
+            raise AgentMemoryClientError(
+                "Memory search failed; check the service logs for details."
+            ) from exc
         return [
             {
                 "content": it.content,

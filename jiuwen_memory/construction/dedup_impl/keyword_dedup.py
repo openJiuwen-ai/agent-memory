@@ -18,6 +18,7 @@ from jiuwen_memory.construction.dedup import (
     Dedup,
     DedupProducer,
     is_credential_dedup_isolated,
+    is_memory_class_dedup_isolated,
     memory_type_matches,
     same_scope,
 )
@@ -95,6 +96,8 @@ class KeywordDedup(Dedup):
             if not memory_type_matches(candidate, unit):
                 continue
             if is_credential_dedup_isolated(candidate, unit):
+                continue
+            if is_memory_class_dedup_isolated(candidate, unit):
                 continue
             # scope_filter: 只保留与候选同 scope 的 unit
             if self._scope_filter and not same_scope(unit.scope, candidate.scope):
