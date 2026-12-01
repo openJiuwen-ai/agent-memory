@@ -14,7 +14,7 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.security import principal
-from jiuwen_memory.common.security.types import RequestSecurityContext
+from jiuwen_memory.common.security.types import RequestSecurityContext, Surface
 from jiuwen_memory.common.type_def import Context, MemoryUnit, Scope
 from jiuwen_memory.common.type_def.filter import (
     FilterClause,
@@ -34,6 +34,29 @@ from jiuwen_memory.control.types import MemoryListResult
 from jiuwen_memory.retrieval.types import DisclosureLevel, RetrievalResult
 
 from .memory_api import MemoryAPI
+
+
+_PERSONAL_PORTAL = "personal.portal"
+
+
+def portal_owns_collective_scope(scope: Scope, security: RequestSecurityContext) -> bool:
+    """Allow the personal Portal to manage collective contributions owned by its user."""
+    if (
+        security.surface is not Surface.HTTP
+        or security.attributes.get(_PERSONAL_PORTAL) != "true"
+        or not security.has_valid_origin()
+    ):
+        return False
+    actor = security.auth.actor
+    if security.auth.delegation_id or not actor.org or not actor.user:
+        return False
+    if (scope.org, scope.user) != (actor.org, actor.user):
+        return False
+    return (
+        actor.space in ("", scope.space)
+        and actor.agent in ("", scope.agent)
+        and actor.session in ("", scope.session)
+    )
 
 
 @dataclass(frozen=True)
