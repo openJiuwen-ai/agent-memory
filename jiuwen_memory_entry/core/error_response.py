@@ -15,6 +15,7 @@ _HTTP_ERROR_POLICIES = {
     "UnknownVerb": (404, False, "resource not found"),
     "MethodNotAllowed": (405, False, "method not allowed"),
     "ConflictError": (409, False, "resource conflict"),
+    "LockTimeoutError": (400, True, "Timed out waiting for the memory write lock."),
     "RelocationInProgressError": (409, True, "memory relocation in progress"),
     "PartialFailureError": (409, False, None),
     "WriteIncompleteError": (409, False, None),
