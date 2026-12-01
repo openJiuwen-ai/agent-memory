@@ -528,6 +528,7 @@ def test_explicit_conclusion_uses_agent_source_and_bound_context():
         options = client.add.call_args.kwargs
         assert options == {"system_metadata": {
             "infer": True,
+            "source_app": "jiuwenswarm",
             "sources": [{"id": "tool", "role": "assistant", "text": "confirmed fact"}],
         }}
 

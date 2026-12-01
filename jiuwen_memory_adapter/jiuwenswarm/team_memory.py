@@ -207,6 +207,7 @@ class TeamMemoryScene(BaseDocumentScene):
             result = await context.client.add(
                 "", context.scope, system_metadata={
                     "infer": True,
+                    "source_app": "jiuwenswarm",
                     "sources": [{"id": "tool", "role": "assistant", "text": content.strip()}],
                 },
             )

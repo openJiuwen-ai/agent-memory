@@ -522,7 +522,8 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
             return messages[-1].content
         return json.dumps([
             {
-                "source_id": segment["id"], "kind": "experience", "destination": segment["id"],
+                "source_id": segment["id"], "kind": "experience",
+                "destination": "team" if segment["id"] == "tool" else segment["id"],
                 "evidence": segment["text"], "content": segment["text"],
             }
             for segment in json.loads(messages[1].content)["source_segments"]
@@ -616,6 +617,21 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
                 await other.handle_tool_call("team_memory_search", {"query": "ocean"})
             )
             assert "HTTP 403" in rejected["error"]
+            explicit = json.loads(await leader.handle_tool_call(
+                "team_memory_write", {"content": "Verify the deployment checklist"},
+            ))
+            assert explicit["success"]
+            client = leader._client
+            units = await client._post_verb("read_md_file", {
+                "context": {
+                    "scope": client._request_scope(leader.bound_scope()),
+                    "extensions": {"collective_target": "team"},
+                },
+                "md_filename": "MEMORY.md",
+            }, raise_on_error=True, request_headers=client._request_headers())
+            sources = {client._content_view(unit): unit["system_metadata"].get("source_app") for unit in units}
+            assert sources["river architecture"] == "jiuwenswarm"
+            assert sources["Verify the deployment checklist"] == "jiuwenswarm"
             for model_reply, expected in (("[]", True), ("invalid model output", False)):
                 monkeypatch.setattr(
                     EchoLLM, "chat", lambda *args, reply=model_reply, **kwargs: reply,
