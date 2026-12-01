@@ -225,7 +225,9 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 - **Redis 部署形态**：后端用 `redis.Redis` 单节点客户端，**只支持单机 / 主从，不支持
   Redis Cluster**（Cluster 需要 `redis.RedisCluster` 客户端 + 真实集群集成测试，未实现）。
   `read_many` 逐 key `GET`（pipeline）而不是 `MGET`，只是命令层面不引入跨 slot 约束，
-  不代表集群可用；条件替换的 Lua 用 `PTTL` + `PX` 保留原 TTL，不抬高最低 Redis 版本。
+  不代表集群可用；条件替换在 Redis 6 及以上使用 `KEEPTTL` 保留原到期点。旧版 Lua 后端沿用 `PTTL` + `PX`，其相对期限存在毫秒级计时误差。
+- **Redis 无 Lua 模式**：Redis KV 的条件写及有界迁移读取遵循 [S06](../../docs/specs/S06-storage.md)。
+  每次操作固定使用同一客户端，涵盖脚本尝试、回退与重试。显式关闭脚本时使用 WATCH 事务，保留条件判断和绝对有效期。比较不匹配、后端故障和重试耗尽须按各自契约处理。
 - **共享索引的分片标签**：`STORAGE_SHARD_FIELD` 是 `system_metadata.storage_shard`
   （走既有 metadata 命名空间与各后端的 metadata 过滤路径），因此 common 层不需要
   为 storage 增加内置字段。

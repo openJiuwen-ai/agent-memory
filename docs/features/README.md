@@ -16,6 +16,7 @@
 | `F09` | [F09-team-document-memory](F09-team-document-memory.md) | Team 文档读写、日记、预取兜底与 Swarm 接线 |
 | `F10` | [F10-collective-memory](F10-collective-memory.md) | 群体记忆抽取、成员治理、落点与授权召回 |
 | `F13` | [F13-swarmflow-experience-integration](F13-swarmflow-experience-integration.md) | SwarmFlow 经验记忆接入 |
+| `F14` | [F14-redis-no-lua-compat](F14-redis-no-lua-compat.md) | Redis 禁用脚本时的条件写、迁移读取与分布式锁 |
 
 ## API / 接入面（`docs/features/api/`）
 

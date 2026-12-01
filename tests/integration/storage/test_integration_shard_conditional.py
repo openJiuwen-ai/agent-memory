@@ -1,10 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """F09：``ConditionalKV`` 契约的真后端集成测试（PG / Redis）。
 
-默认跳过；需要环境：
+集成测试环境：
 
 - PostgreSQL：``AGENT_MEMORY_TEST_PG_DSN``（如 ``postgresql://user:pass@host:5432/db``）
-- Redis：``AGENT_MEMORY_TEST_REDIS_PORT``（默认 6300）
+- Redis：``AGENT_MEMORY_TEST_REDIS_URL`` 或 HOST/PORT；默认 localhost:6300 不可用时跳过。
 
 两个后端必须各自满足 F09 D6 的原子条件操作与存储侧时间语义。
 """
@@ -22,12 +22,11 @@ from jiuwen_memory.common.errors import ConflictError
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.kv_impl.postgres_kv import PostgresKVStore
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
+from tests.integration.storage.fixtures import redis_test_client
 
 pytestmark = pytest.mark.integration
 
 PG_DSN = os.getenv("AGENT_MEMORY_TEST_PG_DSN", "")
-REDIS_HOST = os.getenv("AGENT_MEMORY_TEST_REDIS_HOST", "localhost")
-REDIS_PORT = int(os.getenv("AGENT_MEMORY_TEST_REDIS_PORT", "6300"))
 
 
 def _require_postgres() -> None:
@@ -62,22 +61,15 @@ def pg_store():
     store.close()
 
 
-@pytest.fixture(scope="module")
-def redis_store():
-    pytest.importorskip("redis")
-    store = RedisKVStore(host=REDIS_HOST, port=REDIS_PORT)
-    try:
-        store.health()
-    except Exception as exc:  # pragma: no cover - 环境相关
-        pytest.skip(f"redis unavailable on {REDIS_HOST}:{REDIS_PORT}: {exc}")
-    yield store
-
-
-@pytest.fixture(params=["postgres", "redis"])
+@pytest.fixture(params=["postgres", "redis", "redis-no-lua"])
 def store(request):
     if request.param == "postgres":
         return request.getfixturevalue("pg_store")
-    return request.getfixturevalue("redis_store")
+    with redis_test_client() as service:
+        kv = RedisKVStore(url=service.url, redis_lua=request.param == "redis")
+        request.addfinalizer(kv.close)
+        kv.health()
+    return kv
 
 
 def test_conditional_create_replace_delete(store) -> None:

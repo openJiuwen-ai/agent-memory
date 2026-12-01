@@ -20,8 +20,12 @@ globals:
     hierarchy.auto_derive: "false"  # 自动任务的独立开关，开启后仍须调用 Runtime 注册
 
 # ---- 换存储后端：覆盖各命名空间下的 default 实例（三方后端必填参数在 build 期即校验）----
+# 禁用 EVAL/EVALSHA 的 Redis 可在每个选用 Redis 的具名实例上设置 redis_lua: false。
+# 以下示例配置 KV 与后台选主锁。若 lock.default 也选 Redis，需在其 params 中同样设置。
 # kv_store:
-#   default: { target: redis, params: { url: "redis://localhost:6379/0", db: 0 } }
+#   default: { target: redis, params: { url: "redis://localhost:6379/0", redis_lua: false } }
+# lock:
+#   dreaming: { target: redis, params: { url: "redis://localhost:6379/0", redis_lua: false } }
 # vector_store:
 #   default: { target: milvus, params: { uri: "http://localhost:19530" } }
 
