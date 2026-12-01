@@ -15,7 +15,7 @@ import json
 import pytest
 
 from jiuwen_memory.common.llm.base import LlmProducer
-from jiuwen_memory.common.type_def import MEMORY_CLASS_KEY, MemoryTier
+from jiuwen_memory.common.type_def import MD_TITLE_KEY, MEMORY_CLASS_KEY, MemoryTier
 from jiuwen_memory.config import AssemblyContext
 from jiuwen_memory.construction.base import ExtractContext
 from jiuwen_memory.construction.common import importance_category_prompt
@@ -151,13 +151,33 @@ def test_output_contract_fields_english_in_both():
 
 
 def test_memory_class_described_in_prompts():
-    """两版 prompt 都对 memory_class 有判定描述：字段说明 + 判定顺序 + 兜底值。"""
+    """两版 prompt 都体现先完整记 daily_memory、拿不准长期价值只留 daily_memory 的漏斗。"""
     assert '"memory_class"' in _EXTRACT_SYSTEM_PROMPT_CN, "CN 版应含字段说明"
     assert "判定顺序" in _EXTRACT_SYSTEM_PROMPT_CN, "CN 版应含判定顺序"
-    assert '拿不准时用 "long_term_memory"' in _EXTRACT_SYSTEM_PROMPT_CN, "CN 版应含兜底值"
+    assert (
+        '先按独立主题完整记入 "daily_memory"' in _EXTRACT_SYSTEM_PROMPT_CN
+    ), "CN 版应要求先完整记入 daily_memory"
+    assert (
+        '拿不准是否有长期价值时只记入 "daily_memory"' in _EXTRACT_SYSTEM_PROMPT_CN
+    ), "CN 版应约束拿不准时只记入 daily_memory"
+    assert '拿不准时用 "long_term_memory"' not in _EXTRACT_SYSTEM_PROMPT_CN
+    assert "背景起因与" in _EXTRACT_SYSTEM_PROMPT_CN and "不拆成缺乏上下文的零碎短句" in (
+        _EXTRACT_SYSTEM_PROMPT_CN
+    )
+
     assert '"memory_class"' in _EXTRACT_SYSTEM_PROMPT_EN, "EN 版应含字段说明"
     assert "Order of decision" in _EXTRACT_SYSTEM_PROMPT_EN, "EN 版应含判定顺序"
-    assert 'When unsure, "long_term_memory"' in _EXTRACT_SYSTEM_PROMPT_EN, "EN 版应含兜底值"
+    assert (
+        'first record each substantive matter completely in "daily_memory"'
+        in _EXTRACT_SYSTEM_PROMPT_EN
+    ), "EN 版应要求先完整记入 daily_memory"
+    assert (
+        'keep it in "daily_memory" only' in _EXTRACT_SYSTEM_PROMPT_EN
+    ), "EN 版应约束拿不准时只留 daily_memory"
+    assert 'When unsure, "long_term_memory"' not in _EXTRACT_SYSTEM_PROMPT_EN
+    assert "do not split into" in _EXTRACT_SYSTEM_PROMPT_EN and (
+        "actor/subject" in _EXTRACT_SYSTEM_PROMPT_EN
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -637,7 +657,7 @@ def test_generic_extractor_does_not_select_policy_from_app_metadata():
 def test_team_extractor_uses_authorized_destinations_in_one_model_request():
     team_responsibility = "Ada is responsible for reviewing this team's schema changes."
     user_preference = "I prefer written handoffs."
-    agent_method = "Validate column defaults before applying a migration."
+    agent_method = "迁移前核对列默认值。"
     source = create_test_unit("source", f"{team_responsibility} {user_preference}")
     source.system_metadata["source_role"] = "user"
     assistant_guess = "The user prefers voice handoffs."
@@ -650,8 +670,8 @@ def test_team_extractor_uses_authorized_destinations_in_one_model_request():
          "kind": "user_fact", "destination": "user_profile"},
         {"content": assistant_guess, "source_id": "assistant", "evidence": assistant_guess,
          "kind": "user_fact", "destination": "user_profile"},
-        {"content": agent_method, "source_id": "assistant", "evidence": agent_method,
-         "kind": "experience", "destination": "agent", "label": "lesson"},
+        {"content": agent_method, "title": "迁移检查", "source_id": "assistant",
+         "evidence": agent_method, "kind": "experience", "destination": "agent", "label": "lesson"},
         {"content": agent_method, "source_id": "assistant", "evidence": agent_method,
          "kind": "experience", "destination": "personal", "label": "lesson"},
     ]
@@ -670,6 +690,9 @@ def test_team_extractor_uses_authorized_destinations_in_one_model_request():
     ]
     assert len(model.calls) == 1
     instructions = model.calls[0][0].content
+    assert units[-1].system_metadata[MD_TITLE_KEY] == "迁移检查"
+    assert "content and title in the same language as" in instructions
+    assert "Never translate" in instructions
     assert "one candidate per independent item" in instructions
     assert "exclude unrelated claims from the quote" in instructions
     assert "Select at most one label" in instructions
@@ -694,3 +717,14 @@ def test_team_extractor_rejects_agent_destination_without_agent_landing():
 
     assert extractor.extract([source], context=context) == []
     assert json.loads(model.calls[0][-1].content)["destinations"] == ["team"]
+
+
+@pytest.mark.unit
+def test_team_instructions_describe_two_stage_daily_then_durable_funnel():
+    from jiuwen_memory.construction.extractor_impl.team_llm_extractor import _TEAM_INSTRUCTIONS
+
+    assert "Stage 1 (holistic daily record first)" in _TEAM_INSTRUCTIONS
+    assert "kind daily and destination project" in _TEAM_INSTRUCTIONS
+    assert "Stage 2 (high-bar durable memory selection)" in _TEAM_INSTRUCTIONS
+    assert "stop at Stage 1 daily" in _TEAM_INSTRUCTIONS
+    assert "exclusively from that single source segment as evidence" in _TEAM_INSTRUCTIONS

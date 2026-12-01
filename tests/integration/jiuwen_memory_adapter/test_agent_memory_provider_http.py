@@ -52,7 +52,7 @@ for _dir in (_ADAPTER_DIR, _ENTRY_CORE_DIR):
         sys.path.append(str(_dir))
 
 # ruff: noqa: E402
-from agent_memory_provider import AgentMemoryMemoryProvider
+from agent_memory_provider import AgentMemoryClientError, AgentMemoryMemoryProvider
 
 from jiuwen_memory_entry.core.dev_security import with_local_dev_security
 from jiuwen_memory_entry.core.profiles import OFFLINE, load_config
@@ -174,8 +174,7 @@ def test_conclude_then_search_tool_roundtrip(memory_http_url):
                     "agent_memory_conclude", {"conclusion": "用户偏好深色主题"}
                 )
             )
-            assert result["result"] == "Fact stored."
-            assert result["item_id"]
+            assert result == {"success": True}
 
             result = json.loads(
                 await provider.handle_tool_call("agent_memory_search", {"query": "深色主题"})
@@ -358,8 +357,8 @@ def test_breaker_opens_after_consecutive_failures(memory_http_url):
             )
             assert "unavailable" in result["error"]
 
-            # 读路径同样短路降级（不抛错）
-            assert await client.search("x", provider.bound_scope()) == []
+            with pytest.raises(AgentMemoryClientError, match="temporarily unavailable"):
+                await client.search("x", provider.bound_scope())
 
     asyncio.run(_run())
 
@@ -376,7 +375,7 @@ def test_code_tools_document_roundtrip_and_project_boundary(memory_http_url):
         try:
             result = json.loads(await provider.handle_tool_call(prefix + "write", {
                 "content": "repository uses Python", "project": "forged-other"}))
-            assert result["stored"] is True
+            assert result == {"success": True}
             read = await provider.handle_tool_call(prefix + "read", {"md_filename": "MEMORY.md"})
             assert "Python" in read
             edited = await provider.handle_tool_call(prefix + "edit", {
@@ -469,7 +468,7 @@ def test_http_denied_scope_does_not_claim_write_and_recovers(memory_http_url):
         try:
             result = json.loads(await provider.handle_tool_call(prefix + "write", {
                 "content": "Denied writes must not become memories."}))
-            assert "error" in result and result.get("stored") is not True
+            assert result["success"] is False and "error" in result and "stored" not in result
             denied = json.loads(await provider.handle_tool_call(prefix + "read", {
                 "md_filename": "MEMORY.md"}))
             assert "403" in denied["error"]
@@ -479,7 +478,7 @@ def test_http_denied_scope_does_not_claim_write_and_recovers(memory_http_url):
             assert not before.get("blocks")
             accepted = json.loads(await provider.handle_tool_call(prefix + "write", {
                 "content": "Authorized repository fact."}))
-            assert accepted["stored"] is True
+            assert accepted == {"success": True}
         finally:
             await provider.shutdown()
 
@@ -502,7 +501,7 @@ def test_http_unreachable_never_constructs_sdk_or_claims_success(monkeypatch):
             await provider.initialize(user_id="offline", scope_id="tenant", session_id="")
             result = json.loads(await provider.handle_tool_call(
                 "agent_memory_coding_memory_write", {"content": "unreachable fact"}))
-            assert "error" in result and result.get("stored") is not True
+            assert result["success"] is False and "error" in result and "stored" not in result
             assert type(provider._client).__name__ == "_HttpClient"
         finally:
             await provider.shutdown()
@@ -523,7 +522,8 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
             return messages[-1].content
         return json.dumps([
             {
-                "source_id": segment["id"], "kind": "experience", "destination": segment["id"],
+                "source_id": segment["id"], "kind": "experience",
+                "destination": "team" if segment["id"] == "tool" else segment["id"],
                 "evidence": segment["text"], "content": segment["text"],
             }
             for segment in json.loads(messages[1].content)["source_segments"]
@@ -617,6 +617,31 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
                 await other.handle_tool_call("team_memory_search", {"query": "ocean"})
             )
             assert "HTTP 403" in rejected["error"]
+            explicit = json.loads(await leader.handle_tool_call(
+                "team_memory_write", {"content": "Verify the deployment checklist"},
+            ))
+            assert explicit["success"]
+            client = leader._client
+            units = await client._post_verb("read_md_file", {
+                "context": {
+                    "scope": client._request_scope(leader.bound_scope()),
+                    "extensions": {"collective_target": "team"},
+                },
+                "md_filename": "MEMORY.md",
+            }, raise_on_error=True, request_headers=client._request_headers())
+            sources = {client._content_view(unit): unit["system_metadata"].get("source_app") for unit in units}
+            assert sources["river architecture"] == "jiuwenswarm"
+            assert sources["Verify the deployment checklist"] == "jiuwenswarm"
+            for model_reply, expected in (("[]", True), ("invalid model output", False)):
+                monkeypatch.setattr(
+                    EchoLLM, "chat", lambda *args, reply=model_reply, **kwargs: reply,
+                )
+                outcome = json.loads(await leader.handle_tool_call(
+                    "team_memory_write", {"content": "Remember this team decision"},
+                ))
+                assert outcome["success"] is expected, outcome
+                if not expected:
+                    assert "HTTP 503" in outcome["error"] and model_reply not in outcome["error"]
             assert leader.runtime is None
         finally:
             await asyncio.gather(*(provider.shutdown() for provider in providers))
