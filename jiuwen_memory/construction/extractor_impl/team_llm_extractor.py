@@ -11,13 +11,11 @@ from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.security.request_context import get_request_id
 from jiuwen_memory.common.type_def import MD_TITLE_KEY, ChatMessage, MemoryUnit, Segment
 from jiuwen_memory.construction.base import ExtractContext
+from jiuwen_memory.construction.common import strip_batch_reference_shell
 from jiuwen_memory.construction.extractor import ExtractorProducer
 from jiuwen_memory.construction.extractor_impl.agent_llm_extractor import build_agent_extractor
 from jiuwen_memory.construction.extractor_impl.document_fact_extractor import DocumentFactExtractor
-from jiuwen_memory.construction.extractor_impl.llm_extractor import (
-    _parse_title,
-    _strip_source_id_shell,
-)
+from jiuwen_memory.construction.extractor_impl.llm_extractor import _parse_title
 
 logger = get_logger(__name__)
 
@@ -142,7 +140,7 @@ def parse_candidates(
         ):
             dropped["missing_fields"] += 1
             continue
-        source = originals.get(_strip_source_id_shell(reference))
+        source = originals.get(strip_batch_reference_shell(reference))
         if source is None:
             dropped["bad_source_id"] += 1
             continue

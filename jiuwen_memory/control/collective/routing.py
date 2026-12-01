@@ -46,9 +46,10 @@ def route_many(
     """
     if not contents:
         return []
-    # 探针 id 逐条给唯一值：模型实现按 id 把结论对回条目，缺省的空串在多条一批时会让
-    # 各条互相覆盖、整批取到同一个结论。探针只用于判定，id 不进条目 metadata
-    # （见 ``collective.decision_metadata``），也不落盘。
+    # 探针 id 逐条给唯一值：判定按批内序号对位，id 不参与内置实现的匹配，也不进
+    # 条目 metadata（见 ``collective.decision_metadata``）、不落盘。合成唯一 id 让
+    # 探针在路由日志/trace（按 ``unit.id[:8]`` 摘要）里互不相同、不与真实存储单元
+    # 冲突；第三方判定实现按 id 记账时拿到的也是确定值。
     probes = [
         MemoryUnit(id=str(uuid.uuid4()), segments=[Segment(content=content)])
         for content in contents
