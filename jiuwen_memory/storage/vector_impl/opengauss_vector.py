@@ -72,6 +72,9 @@ class OpenGaussVectorStore(OpenGaussStoreBase, VectorStore):
         self._max_scan_tuples = positive_int(max_scan_tuples, "max_scan_tuples", maximum=2147483647)
         super().__init__(dsn=dsn, schema=schema, table=table, **options)
 
+    def distance_metric(self) -> str:
+        return self._metric
+
     def store_type(self) -> StoreType:
         return StoreType.VECTOR
 

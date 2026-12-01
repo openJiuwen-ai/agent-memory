@@ -72,7 +72,7 @@ from jiuwen_memory.storage.types import (
     VectorQuery,
     VectorRecord,
 )
-from jiuwen_memory.storage.vector import VectorStore
+from jiuwen_memory.storage.vector import VectorStore, effective_distance_metric
 
 T = TypeVar("T")
 
@@ -310,6 +310,9 @@ class RoutingVectorStore(VectorStore):
         output_fields: list[str] | None = None,
     ) -> list[ScoredHit]:
         return self._router.get().recall(scope, query, output_fields=output_fields)
+
+    def distance_metric(self) -> str | None:
+        return effective_distance_metric(self._router.get())
 
     def score_higher_is_better(self) -> bool:
         return self._router.get().score_higher_is_better()

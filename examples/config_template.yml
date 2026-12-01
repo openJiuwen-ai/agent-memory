@@ -28,6 +28,8 @@ globals:
 #   # default: { target: mysql, params: { dsn: "mysql://user:pass@localhost:3306/agent_memory" } }
 # vector_store:
 #   default: { target: milvus, params: { uri: "http://localhost:19530" } }
+#   # MariaDB 精确扫描向量（F11）：COSINE 需 MariaDB >= 11.7；L2 另需通过原生距离范围检测（11.8.10 已验证）
+#   # default: { target: mariadb, params: { dsn: "mariadb://user:pass@localhost:3306/agent_memory", dim: 1024 } }
 
 # ---- 覆盖算子参数 ----
 # fuser:

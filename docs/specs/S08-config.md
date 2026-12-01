@@ -466,7 +466,7 @@ ConfigSource
 | globals.storage_encryption_max_plaintext_bytes / storage_encryption_max_ciphertext_bytes | 自动 FS 包装的大小上限；默认 64 MiB / 0（明文上限+4 KiB），与显式 FS 参数同语义 |
 | 索引/文件型 SQLite 的 params.at_rest | method=volume/backend、非空 reference、bindings 映射；绑定受保护实际位置 |
 
-bindings 覆盖 ES hosts（ENTITY 兼容 endpoint）、Milvus uri、pgvector dsn、openGauss 向量/全文 dsn、
+bindings 覆盖 MariaDB 向量 dsn、ES hosts（ENTITY 兼容 endpoint）、Milvus uri、pgvector dsn、openGauss 向量/全文 dsn、
 nano_graphrag working_dir、milvus_graph uri+working_dir、audit/permission/shadow_index/grant_store/delegation_store SQLite db_path、markdown_store root。
 统一加密开启时 Markdown 必须显式配置 root，影子 SQLite 必须显式配置 db_path
 （`:memory:` 仅豁免部署证明）；默认当前目录或跨命名空间派生路径不满足位置绑定契约。
@@ -725,7 +725,7 @@ injection.prompt 默认只产生分类依据，不改变等级或正文；显式
 **MariaDB 与 MySQL KV 连接参数（F10）**：两个注册名共用同一 KV 实现，按实际服务器选择。
 `target: mysql` 的 `params.dsn` 为 `mysql://user:pass@host:3306/database`；
 `target: mariadb` 支持 `mariadb://user:pass@host:3306/database` 及既有 `mysql://` 协议别名。
-TLS 通过 `ssl_verify`/`ssl_ca_cert` 设置，DSN 中的 `ssl_*` 查询参数会被拒绝。
+MariaDB 向量（F11）使用相同的 MariaDB 连接配置。TLS 通过 `ssl_verify`/`ssl_ca_cert` 设置，DSN 中的 `ssl_*` 查询参数会被拒绝。
 连接池参数与 openGauss 同名同义（`pool_min_size`/`pool_max_size`/`pool_timeout`/
 `connect_timeout`），另有 `pool_ping_idle_seconds`（30秒，0=每次借出都 ping）做空闲
 探活。DSN 查询参数支持 `charset=utf8mb4`、正整数 `read_timeout` / `write_timeout`（各默认 60 秒）。
@@ -733,6 +733,8 @@ TLS 通过 `ssl_verify`/`ssl_ca_cert` 设置，DSN 中的 `ssl_*` 查询参数�
 列、主键或列排序规则不符合 F10 的表会在首次连接时报错。元数据校验遵循服务器的
 `lower_case_table_names`，附加唯一索引必须完整包含五维 scope 和 key。
 自定义表名中的百分号按字面值处理；DSN 路径中的百分号使用 `%25`。KV 支持 MariaDB 10.11、11.8 和 MySQL Community 8.4（实测 8.4.13）。
+向量要求 MariaDB ≥11.7，需配置 `dim`，
+`metric_type` 默认 COSINE。L2 需通过首次建池时的数值范围检测，11.7.2 会拒绝，11.8.10 通过。分层与实体向量端口需各自使用独立的表。
 
 **连接预算**：`globals.storage_connection_budget`（正整数，可选）是部署级总连接上限。装配期从端口表出发、按对象身份去重并沿 `BaseStore.connection_dependencies()` 递归（分片表 / 归属存储多为包装层内联实例，端口表看不到），累加各实例 `connection_budget()` 自报的上限；分片表各持一个池，这是分片数放大连接数的直接来源。超过预算即拒绝启动，未配置时只汇总并记日志。不暴露上限的后端（ES / Milvus / Redis 客户端池）不参与累加，不能按 0 估算成"安全"。
 

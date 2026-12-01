@@ -894,8 +894,8 @@ Redis Cluster**（需要 `redis.RedisCluster` 客户端与真实集群集成测�
 | ShardResolver | 创建时 MemoryUnit → 合法 shard；公开只读 shards/default_shard；纯函数，不访问存储 |
 | ShardLocator | Scope + unit_ids → active 的 id→shard 映射及未定位 id；批量部分结果，故障不得冒充未定位 |
 | ConditionalKV | Scope + key/value → 原子 create、按完整期望值 replace/delete；多 key 部分读取返回已存在映射；存储侧当前时间；比较失败与后端故障区分 |
-| ResourceDescriptor | 无凭据的规范化持久资源身份、端口类型、索引兼容描述；代理不改变身份；内存资源身份限定装配上下文。当前 PG / pgvector / openGauss 向量与全文（`dsn/schema/table`）/ MariaDB、MySQL KV（`dsn/database/table`）/ Redis / ES / SQLite / Milvus（`uri/collection`）/ nano-graphrag（工作目录）/ Neo4j（`uri/database`）/ KV 图声明；split 包装层要求各分片的非空描述互不相同 |
-| ShardPrefilter | Scope + 查询 + shard 集合 → 截断前过滤的候选；系统/授权/用户谓词均 AND；标签由存储写入，不信任用户输入。当前由 pgvector / openGauss 向量与全文 / Milvus / Elasticsearch，以及图后端内存 / nano-graphrag / Neo4j 声明（图：遍历可经过任意节点，只在收集结果时按标签过滤） |
+| ResourceDescriptor | 无凭据的规范化持久资源身份、端口类型、索引兼容描述；代理不改变身份；内存资源身份限定装配上下文。当前 PG / pgvector / openGauss 向量与全文（`dsn/schema/table`）/ MySQL KV、MariaDB KV 与向量（`dsn/database/table`）/ Redis / ES / SQLite / Milvus（`uri/collection`）/ nano-graphrag（工作目录）/ Neo4j（`uri/database`）/ KV 图声明；split 包装层要求各分片的非空描述互不相同 |
+| ShardPrefilter | Scope + 查询 + shard 集合 → 截断前过滤的候选；系统/授权/用户谓词均 AND；标签由存储写入，不信任用户输入。当前由 pgvector / MariaDB 向量 / openGauss 向量与全文 / Milvus / Elasticsearch，以及图后端内存 / nano-graphrag / Neo4j 声明（图：遍历可经过任意节点，只在收集结果时按标签过滤） |
 | GroupedMemoryLinks | Scope + 记录身份 + 按 shard 分组引用 + 增量操作 → 逐项结果；原子 UNLINK、DELETE_IF_EMPTY；查询仅投影选中引用 |
 
 
@@ -918,6 +918,10 @@ DomainStore 新增 `get_in_shards(scope, unit_ids, shards)`，返回 found/missi
 共享索引（向量 / 全文）由包装层写入的分片标签是 `system_metadata.storage_shard`：它落在既有
 metadata 命名空间内，各后端沿用既有 metadata 索引与过滤路径，公共层不需要为 storage 增加内置字段。
 该字段由 storage 覆盖调用方同名输入，用户 filters 只能与它取 AND。
+
+向量 split 在装配时同时校验分数方向和后端声明的有效度量。`VectorStore.distance_metric()`
+返回大写度量名（如 `COSINE`、`L2`），包含默认配置与具名引用实际选择的值。
+第三方后端可以返回默认值 `None` 表示未知，已声明的不同度量不能参与同一组结果归并。
 
 ### 图分片协议（已实现）
 

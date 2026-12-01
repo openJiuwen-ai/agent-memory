@@ -1,4 +1,4 @@
-# agent-memory backend stack using MariaDB (KV, F10) and remote model APIs.
+# agent-memory backend stack using MariaDB (KV and vectors) and remote model APIs.
 #
 # Use with:
 #   cp .env.example .env
@@ -20,6 +20,7 @@ services:
     volumes:
       - mariadb-data:/var/lib/mysql
       - ../../../scripts/mariadb_schema.sql:/docker-entrypoint-initdb.d/10-agent-memory.sql:ro
+      - ../../../scripts/mariadb_vector_schema.sql:/docker-entrypoint-initdb.d/20-vectors.sql:ro
     healthcheck:
       test:
         - CMD
@@ -56,6 +57,8 @@ services:
     restart: unless-stopped
 
   agent-memory:
+    # The HTTP entry point handles SIGINT and releases its persisted dreaming lease.
+    stop_signal: SIGINT
     environment:
       # The application only needs its own DSN.
       MARIADB_ROOT_PASSWORD: ""

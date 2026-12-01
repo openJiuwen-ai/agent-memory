@@ -138,7 +138,8 @@
 | `F08` | [F08-document-memory](storage/F08-document-memory.md) | 文档记忆（markdown 视图 + 影子索引 + 看门狗） |
 | `F09` | [F09-logical-sharding](storage/F09-logical-sharding.md) | 逻辑分片（shard）——分片逻辑由 storage 统一管理，写入透明、读取可按分片收窄 |
 | `F10` | [F10-mariadb-kv-backend](storage/F10-mariadb-kv-backend.md) | MariaDB 与 MySQL KV 主存储、条件写和建表要求 |
+| `F11` | [F11-mariadb-vector-backend](storage/F11-mariadb-vector-backend.md) | MariaDB 原生向量、精确扫描与容量验证 |
 
 ---
 
-共 85 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。
+共 86 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。

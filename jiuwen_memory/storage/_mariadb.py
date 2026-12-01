@@ -380,6 +380,8 @@ class MariaDBStoreBase:
         self._database = self._dsn_kwargs["database"]
         self._table = table
         self._table_ref = f"{quote_identifier(self._database)}.{quote_identifier(table)}"
+        # PyMySQL performs percent interpolation only when execute receives bound arguments.
+        self._bound_table_ref = self._table_ref.replace("%", "%%")
         self._pool_min = positive_int(pool_min_size, "pool_min_size")
         self._pool_max = positive_int(pool_max_size, "pool_max_size")
         if self._pool_min > self._pool_max:
@@ -724,6 +726,24 @@ class MariaDBStoreBase:
                 raise ValidationError(
                     f"MariaDB 主键列 {name!r} 必须完整索引 VARCHAR({expected_width}) "
                     f"COLLATE {self._collation}，以保持 scope 与 id 的精确匹配"
+                )
+
+    def _validate_unique_indexes(self, cursor) -> None:
+        table, names = self._metadata_table()
+        # An additional unique key may forbid another namespace from storing the same key.
+        cursor.execute(
+            "SELECT INDEX_NAME, COLUMN_NAME, SUB_PART FROM information_schema.STATISTICS "
+            f"WHERE {table} AND NON_UNIQUE = 0 AND INDEX_NAME <> 'PRIMARY'", names,
+        )
+        indexes: dict[str, set[str]] = {}
+        for index, column, prefix in cursor.fetchall():
+            complete_columns = indexes.setdefault(index, set())
+            if prefix is None:
+                complete_columns.add(column)
+        for index, complete_columns in indexes.items():
+            if not complete_columns.issuperset(self.EXPECTED_PRIMARY_KEY):
+                raise ValidationError(
+                    f"MariaDB unique index {index!r} must include the full scope and record key"
                 )
 
     def _acquire_lease(self) -> _PoolLease:

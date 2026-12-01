@@ -82,6 +82,10 @@ class VectorStore(BaseStore):
             "falling back to search + get"
         )
 
+    def distance_metric(self) -> str | None:
+        """返回当前生效的向量度量，供 split 分片校验；第三方后端可省略声明。"""
+        return None
+
     def score_higher_is_better(self) -> bool:
         """``search`` 返回分数的方向语义：True=分越大越相关（cosine/IP 类）。
 
@@ -90,3 +94,9 @@ class VectorStore(BaseStore):
         ``VectorRecaller`` 会在装配期拒绝该后端，避免静默反转相关性。默认 True。
         """
         return True
+
+
+def effective_distance_metric(store: VectorStore) -> str | None:
+    """兼容仅按行为实现旧 VectorStore 协议的第三方后端。"""
+    metric = getattr(store, "distance_metric", None)
+    return metric() if callable(metric) else None

@@ -155,6 +155,9 @@ class PgVectorStore(PgStoreBase, VectorStore):
             out.setdefault(str(row[1]), []).append(str(row[0]))
         return out
 
+    def distance_metric(self) -> str:
+        return self._metric
+
     def store_type(self) -> StoreType:
         return StoreType.VECTOR
 

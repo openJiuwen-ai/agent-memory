@@ -12,6 +12,7 @@ import_optional(".in_memory_vector_store", __name__)
 import_optional(".milvus_vector", __name__)
 import_optional(".pgvector_vector", __name__)
 import_optional(".opengauss_vector", __name__)
+import_optional(".mariadb_vector", __name__)
 
 import_optional(".shard_routed_vector", __name__)
 

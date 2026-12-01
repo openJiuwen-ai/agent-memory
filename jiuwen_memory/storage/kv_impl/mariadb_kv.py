@@ -91,9 +91,6 @@ class MariaDBKVStore(MariaDBStoreBase, KVStore, ConditionalKV):
             dialect=dialect,
         )
 
-        # PyMySQL performs percent interpolation only when execute receives bound arguments.
-        self._bound_table_ref = self._table_ref.replace("%", "%%")
-
     # -- schema ------------------------------------------------------------------- #
 
     def _create_schema_objects(self, cursor) -> None:
@@ -131,21 +128,7 @@ class MariaDBKVStore(MariaDBStoreBase, KVStore, ConditionalKV):
         ):
             raise ValidationError("SQL KV requires a binary value and nullable DOUBLE expiry")
 
-        # An additional unique key may forbid another namespace from storing the same key.
-        cursor.execute(
-            "SELECT INDEX_NAME, COLUMN_NAME, SUB_PART FROM information_schema.STATISTICS "
-            f"WHERE {table} AND NON_UNIQUE = 0 AND INDEX_NAME <> 'PRIMARY'", names,
-        )
-        indexes: dict[str, set[str]] = {}
-        for index, column, prefix in cursor.fetchall():
-            complete_columns = indexes.setdefault(index, set())
-            if prefix is None:
-                complete_columns.add(column)
-        for index, complete_columns in indexes.items():
-            if not complete_columns.issuperset(self.EXPECTED_PRIMARY_KEY):
-                raise ValidationError(
-                    f"MySQL/MariaDB KV unique index {index!r} must include the full scope and key"
-                )
+        self._validate_unique_indexes(cursor)
 
     @classmethod
     def _validate_value(cls, value: bytes) -> None:
