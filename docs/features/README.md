@@ -11,7 +11,6 @@
 | `F01` | [F01-system-spec-design](F01-system-spec-design.md) | 系统各层接口规约设计 |
 | `F02` | [F02-packaging-unique-toplevel](F02-packaging-unique-toplevel.md) | whl 唯一顶层包名（src → jiuwen_memory） |
 | `F03` | [F03-mcp-surface](F03-mcp-surface.md) | MCP surface：MemoryAPI 的 Model Context Protocol 接入面 |
-| `F05` | [F05-personal-memory-portal](F05-personal-memory-portal.md) | 个人记忆管理 Portal 设计方案 |
 | `F06` | [F06-coding-document-memory](F06-coding-document-memory.md) | Coding 场景接入文档记忆 |
 | `F13` | [F13-swarmflow-experience-integration](F13-swarmflow-experience-integration.md) | SwarmFlow 经验记忆接入 |
 
@@ -92,6 +91,12 @@
 | `F10` | [F10-async-write-orchestration](control/F10-async-write-orchestration.md) | 写入真异步与批量编排 |
 | `F11` | [F11-team-document-memory](control/F11-team-document-memory.md) | Team 文档读写、日记、预取兜底与 Swarm 接线 |
 | `F12` | [F12-collective-memory](control/F12-collective-memory.md) | 群体记忆抽取、成员治理、落点与授权召回 |
+
+## entry 应用接入层（`docs/features/entry/`）
+
+| 编号 | 文档 | 主题 |
+|---|---|---|
+| `F05` | [F05-personal-memory-portal](entry/F05-personal-memory-portal.md) | 个人记忆管理 Portal 设计方案 |
 
 ## ingest 接入层（`docs/features/ingest/`）
 
