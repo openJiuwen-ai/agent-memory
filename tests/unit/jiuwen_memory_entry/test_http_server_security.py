@@ -203,6 +203,10 @@ def binding_httpd_fixture(monkeypatch):
         def serve_forever(self) -> None:
             self.served = True
 
+        def handle_request(self) -> None:
+            self.served = True
+            raise KeyboardInterrupt
+
         def server_close(self) -> None:
             self.closed = True
 
@@ -230,6 +234,13 @@ def fixture_http_endpoint(request):
         httpd.server_close()
         thread.join(timeout=2)
         server.close(wait=True)
+
+
+def test_openapi_for_embedded_authenticator_without_description(http_endpoint):
+    base_url, _server = http_endpoint
+    with _NO_PROXY_OPENER.open(f"{base_url}/openapi.json", timeout=10) as response:
+        assert response.status == 200
+        assert json.load(response)["x-credential-requirements-declared"] is False
 
 
 @pytest.fixture
@@ -851,8 +862,9 @@ def test_required_mode_does_not_activate_configured_dev_identities(monkeypatch) 
     )
     observed = []
 
-    def capture_serve(server, host, port, *, allow_dev_non_loopback=False):
-        del host, port, allow_dev_non_loopback
+    def capture_serve(server, host, port, *, stop_requested):
+        del host, port
+        assert not stop_requested()
         observed.append(server.security_runtime)
         server.close()
 

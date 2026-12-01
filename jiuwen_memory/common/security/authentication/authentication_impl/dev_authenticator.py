@@ -9,7 +9,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from jiuwen_memory.common.errors import AuthenticationError, ValidationError
-from jiuwen_memory.common.security.authentication.base import Authenticator, AuthProducer
+from jiuwen_memory.common.security.authentication.base import (
+    Authenticator,
+    AuthProducer,
+    CredentialRequirements,
+)
 from jiuwen_memory.common.security.types import AuthContext, Credentials, Role, validate_actor_form
 from jiuwen_memory.common.type_def.scope import Scope
 
@@ -81,6 +85,9 @@ class DevAuthenticator(Authenticator):
         self._default_auth = AuthContext(
             actor=replace(source), role=fixed_role, credential_type="dev", auth_method="dev"
         )
+
+    def credential_requirements(self) -> CredentialRequirements:
+        return CredentialRequirements(api_key=self._identities is not None)
 
     def authenticate(self, credentials: Credentials) -> AuthContext:
         """返回请求独享的身份副本；映射模式下未知或缺失标识一律拒绝。"""

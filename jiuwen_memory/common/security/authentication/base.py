@@ -9,9 +9,24 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.security.types import AuthContext, Credentials
+
+
+@dataclass(frozen=True)
+class CredentialRequirements:
+    """请求需提供的凭据材料，仅含要求和头名，供接入层描述。"""
+
+    api_key: bool = False
+    headers: tuple[str, ...] = ()
+
+    @staticmethod
+    def for_authenticator(authenticator: object) -> CredentialRequirements | None:
+        """结构式插件可以省略凭据描述。"""
+        describe = getattr(authenticator, "credential_requirements", None)
+        return describe() if callable(describe) else None
 
 
 class AuthProducer(Factory):
@@ -47,6 +62,10 @@ class Authenticator(ABC):
         返回开放字符串而不是封闭枚举：第三方实现无需修改核心即可声明自己的模式名。
         核心不得按此值分支——需要分支的行为差异由 capability 方法显式声明。
         """
+
+    def credential_requirements(self) -> CredentialRequirements | None:
+        """未声明时由部署方说明认证方式。"""
+        return None
 
     def requires_loopback_binding(self) -> bool:
         """是否必须只监听 loopback。

@@ -18,7 +18,11 @@ from jiuwen_memory.common.errors import (
     UnsupportedCapabilityError,
     ValidationError,
 )
-from jiuwen_memory.common.security.authentication.base import Authenticator, AuthProducer
+from jiuwen_memory.common.security.authentication.base import (
+    Authenticator,
+    AuthProducer,
+    CredentialRequirements,
+)
 from jiuwen_memory.common.security.authentication.key_store import (
     KeyStoreProducer,
     PrincipalKeyStore,
@@ -82,6 +86,11 @@ class TrustedAuthenticator(Authenticator):
                 message="KeyStore does not support principal registration",
             )
         self._key_store.register_principal(actor, role)
+
+    def credential_requirements(self) -> CredentialRequirements:
+        return CredentialRequirements(
+            api_key=bool(self._gateway_key), headers=(_H_ORG, _H_TYPE, _H_ID),
+        )
 
     def authenticate(self, credentials: Credentials) -> AuthContext:
         headers = credentials.headers

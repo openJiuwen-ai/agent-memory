@@ -21,12 +21,15 @@ COPY jiuwen_memory ./jiuwen_memory
 COPY jiuwen_memory_entry ./jiuwen_memory_entry
 
 # [deploy] provides Milvus / Elasticsearch / Redis / YAML clients (incl. httpx
-# for the outbound api_reranker calls).
+# for the outbound api_reranker calls); [security] provides argon2-cffi for the
+# api_key authenticator + sqlite key store.
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --upgrade pip \
-    && pip install -e ".[deploy]"
+    && pip install -e ".[deploy,security]"
 
 COPY scripts ./scripts
+
+RUN install -d -m 0700 /var/lib/agent-memory
 
 EXPOSE 8137
 

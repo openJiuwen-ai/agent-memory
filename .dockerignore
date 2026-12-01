@@ -25,3 +25,7 @@ results.json
 .DS_Store
 .idea/
 .vscode/
+
+# Local model weights are bound at runtime and packaged separately.
+deploy/docker/models/
+deploy/docker/local/.venv-modelscope/

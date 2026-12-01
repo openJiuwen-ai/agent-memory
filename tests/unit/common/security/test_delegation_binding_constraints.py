@@ -122,16 +122,17 @@ def test_binding_assembly_rejects_missing_or_ambiguous_authorizer_sources(count)
         _bind_delegations(Mock(spec=Authenticator), authorizer, config)
 
 
-def test_binding_assembly_deduplicates_shared_sources_by_identity():
+def test_binding_assembly_preserves_legacy_authenticator_with_shared_store():
     store = InMemoryDelegationStore()
     authorizer = SimpleNamespace(delegation_stores=lambda: (store, store))
-    authenticator = Mock(spec=Authenticator)
+    authenticator = Mock(spec=["authenticate", "mode", "health"])
     config = ComponentConfig(
         params={"delegation_bindings": {"fingerprint": "task"}},
         ctx=AssemblyContext.from_dict({}),
     )
     bound = _bind_delegations(authenticator, authorizer, config)
     assert bound.security_dependencies() == (authenticator, store)
+    assert bound.credential_requirements() is None
 
 
 @pytest.mark.parametrize("count", [0, 2])

@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import socket
+import stat
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -46,6 +47,8 @@ _FIELDS = {
     "pgvector": "dsn",
     "milvus_graph": "uri",
 }
+# Keep the identities that created existing application files in these shipped profiles.
+_APPLICATION_UID = {"local": 0, "online": 0, "postgres": 10001}
 _KEY_TARGET = "/run/secrets/agent-memory-master.key"
 _DATA_TARGET = "/var/lib/agent-memory"
 
@@ -127,13 +130,14 @@ def build_plan(
     reference: str,
 ) -> tuple[dict, dict, dict[Path, int]]:
     """Pure planner. Persistent named volumes become encrypted-root binds, by target."""
-    if location.profile not in {"local", "online", "postgres"}:
+    if location.profile not in _APPLICATION_UID:
         raise ValueError("unknown deployment profile")
     profile = location.profile
     root = location.data_root.resolve() / profile
     control = root / ".control"
     application = root / "application"
-    directories = {control: 0, application: 10001}
+    app_uid = _APPLICATION_UID[profile]
+    directories = {control: 0, application: app_uid}
     overlay: dict = {"services": {}}
     declared_volumes = set(compose.get("volumes", {}))
     for service, spec in compose["services"].items():
@@ -145,10 +149,14 @@ def build_plan(
             if len(parts) < 2:
                 raise ValueError("anonymous volumes are not permitted in encrypted profiles")
             source, target = parts[:2]
+            if service == "agent-memory" and target == _DATA_TARGET:
+                # 普通部署把治理数据卷挂在数据根目标上（F14）：加密模式由下方
+                # application bind 统一持久化同一目标，跳过转换以免同目标双 bind。
+                continue
             if source in declared_volumes:
                 path = root / source
                 directories[path] = (
-                    10001
+                    app_uid
                     if service == "agent-memory"
                     else 1000
                     if service == "elasticsearch"
@@ -165,6 +173,8 @@ def build_plan(
             )
         if overrides:
             overlay["services"][service] = {"volumes": overrides}
+            if service == "agent-memory":
+                overlay["services"][service]["user"] = f"{app_uid}:{app_uid}"
 
     generated = copy.deepcopy(config)
     memory = generated["memory_api"]
@@ -182,9 +192,9 @@ def build_plan(
         "params": {"key_file": _KEY_TARGET, "key_env": "", "create_key_file": False},
     }
     # Protect independent SQLite governance data in the same verified application bind.
-    for namespace in ("audit", "permission", "grant_store", "delegation_store"):
+    for namespace in ("audit", "permission", "grant_store", "delegation_store", "key_store"):
         entries = memory.setdefault(namespace, {})
-        if "default" not in entries:
+        if namespace != "key_store" and "default" not in entries:
             entries["default"] = {
                 "target": "memory" if namespace in {"grant_store", "delegation_store"} else "sqlite"
             }
@@ -196,13 +206,14 @@ def build_plan(
                 continue
             path = f"{_DATA_TARGET}/{namespace}-{name}.db"
             params = spec.setdefault("params", {})
-            old = params.get("db_path", ":memory:")
+            field = "path" if namespace == "key_store" else "db_path"
+            old = params.get(field, ":memory:")
             if old not in {":memory:", path}:
                 raise ValueError(
                     "SQLite data needs an explicit offline migration into the data root"
                 )
-            params["db_path"] = path
-            params["at_rest"] = _declaration({"db_path": path}, reference)
+            params[field] = path
+            params["at_rest"] = _declaration({field: path}, reference)
 
     # Provide an FS endpoint for callers; this does not add asset handling to MemoryAPI.
     memory.setdefault("fs_store", {}).setdefault(
@@ -370,10 +381,10 @@ def apply_image_owners(
     base: dict, overlay: dict, directories: dict[Path, int], environment: dict
 ) -> None:
     for service, spec in overlay["services"].items():
-        image = base["services"][service].get("image")
-        if not image:
-            continue  # Repository application Dockerfiles declare UID 10001 explicitly.
-        uid = image_user_id(image, environment)
+        if service == "agent-memory":
+            continue  # The encrypted overlay sets its numeric user explicitly.
+        image = base["services"][service]["image"]
+        uid = image_user_id(str(_expanded(image, environment)), environment)
         for mount in spec["volumes"]:
             path = Path(mount["source"])
             if path in directories:
@@ -397,12 +408,16 @@ def prepare_files(
         os.chmod(path, 0o700)
         os.chown(path, owner, owner)
     control = root.resolve() / profile / ".control"
+    app_uid = directories[root.resolve() / profile / "application"]
     destination = control / "master.key"
     _contained(root, destination)
     if destination.is_symlink():
         raise RuntimeError("deployment key must not be a symlink")
     if destination.exists():
         verify_mount(destination, require_directory=False)
+        info = destination.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise ValueError("existing deployment key must be a private, single-link regular file")
     if key_file is not None:
         if os.name == "posix" and key_file.stat().st_mode & 0o077:
             raise ValueError("application key file must be private (chmod 600)")
@@ -416,10 +431,12 @@ def prepare_files(
             _contained(root, destination)
             with private_text_file(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY) as stream:
                 stream.write(data + "\n")
-            os.chown(destination, 10001, 10001)
     elif not destination.is_file():
         raise ValueError("first encrypted startup requires --application-key-file")
-    for filename, payload in (("config.yml", config), ("compose.yml", overlay)):
+    # Earlier releases installed master.key as 10001 for every profile. Preserve its bytes.
+    os.chown(destination, app_uid, app_uid)
+    os.chmod(destination, 0o600)
+    for filename, payload, owner in (("config.yml", config, app_uid), ("compose.yml", overlay, 0)):
         path = control / filename
         _contained(root, path)
         if path.exists():
@@ -428,7 +445,7 @@ def prepare_files(
         with private_text_file(path, flags) as stream:
             yaml.safe_dump(payload, stream, allow_unicode=True, sort_keys=False)
         os.chmod(path, 0o600)
-        os.chown(path, 10001, 10001)
+        os.chown(path, owner, owner)
         verify_mount(path, require_directory=False)
     return control / "compose.yml"
 
@@ -436,11 +453,16 @@ def prepare_files(
 def verify_effective_mounts(effective: dict, overlay: dict, root: Path) -> None:
     """Check Compose's actual merged model before starting any service."""
     for service, spec in overlay["services"].items():
-        actual = {mount["target"]: mount for mount in effective["services"][service]["volumes"]}
+        merged = effective["services"][service]
+        if "user" in spec and merged.get("user") != spec["user"]:
+            raise RuntimeError("Compose did not apply the encrypted application user")
+        actual = {mount["target"]: mount for mount in merged["volumes"]}
         for expected in spec["volumes"]:
             mount = actual.get(expected["target"], {})
             if mount.get("type") != "bind" or mount.get("source") != expected["source"]:
                 raise RuntimeError("Compose did not apply an encrypted bind mount")
+            if bool(mount.get("read_only")) != expected["read_only"]:
+                raise RuntimeError("Compose did not apply the encrypted bind permissions")
             _contained(root, Path(mount["source"]))
 
 

@@ -26,6 +26,7 @@ import hmac
 import json
 import os
 import secrets
+import stat
 import struct
 import subprocess
 import threading
@@ -733,7 +734,12 @@ def _restrict_file_mode(path: Path) -> None:
         _restrict_windows_acl(path)
         return
     try:
-        os.chmod(path, 0o600)
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise BackendError("local security key must be a regular file owned by the service")
+        # An already-private key can be mounted read-only by the deployment.
+        if stat.S_IMODE(info.st_mode) not in (0o400, 0o600):
+            os.chmod(path, 0o600)
     except OSError as exc:
         raise BackendError(f"failed to set key file permissions: {path}") from exc
 

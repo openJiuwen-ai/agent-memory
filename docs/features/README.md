@@ -13,6 +13,7 @@
 | `F03` | [F03-mcp-surface](F03-mcp-surface.md) | MCP surface：MemoryAPI 的 Model Context Protocol 接入面 |
 | `F06` | [F06-coding-document-memory](F06-coding-document-memory.md) | Coding 场景接入文档记忆 |
 | `F13` | [F13-swarmflow-experience-integration](F13-swarmflow-experience-integration.md) | SwarmFlow 经验记忆接入 |
+| `F14` | [HTTP 容器部署与离线交付](F14-deploy-wiring-and-delivery.md) | 部署配置、镜像与验证 |
 
 ## API / 接入面（`docs/features/api/`）
 
@@ -28,6 +29,8 @@
 | `F08` | [F08-md-file-api](api/F08-md-file-api.md) | md 文件级接口（read_md_file / edit_md_file） |
 | `F09` | [F09-sdk-runtime-logging](api/F09-sdk-runtime-logging.md) | SDK 运行日志业务接管 |
 | `F10` | [F10-batch-update-api](api/F10-batch-update-api.md) | batch_update 批量更新接口设计 |
+| `F11` | [HTTP 服务生命周期](api/F11-http-serving-hardening.md) | 就绪检查与停机 |
+| `F12` | [HTTP OpenAPI 契约](api/F12-http-openapi-contract.md) | 服务公开接口的机器可读描述 |
 
 ## common 横切能力（`docs/features/common/`）
 

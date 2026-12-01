@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-11-28 |
+| 最近一次修订日期 | 2026-12-02 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## 显式明文记忆维护
@@ -166,6 +166,26 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
   `AuthContext` 仍是纯数据值对象，不携带 Callable 或 Store 引用。唯一 PEP 必须通过与
   Authenticator 共用真源的 Registry 逐请求复核，使撤销前缓存的上下文立即失效。
 
+- **主体 KeyStore 持久化与管理端点（C4a）**：内置 KeyStore target 为 `memory`（进程内，
+  重启失效）与 `sqlite`（落盘 0600，重启后凭据有效；单写方约定——同一 db 文件同一时刻
+  只由一个服务进程写入，跨副本共享 key 面属 HA 配方的 redis target，另行立项）。
+  `issue` 在签发期校验 `Role` 类型与 actor 形状，拒绝签发 ROOT；坏输入在签发期失败，
+  不得签出运行期 500 的坏凭据。枚举能力经 `PrincipalKeyListing` 协议暴露
+  （`list_credentials` 只回指纹/主体/角色/撤销状态，永不回明文与哈希）。HTTP 管理端点
+  `POST /v1/admin/keys`（签发，明文一次性返回）、`GET /v1/admin/keys`（枚举）、
+  `POST /v1/admin/keys/revoke`（按指纹吊销，幂等）：不属于 `MemoryAPI` 方法集、不进
+  MCP/CLI；经统一认证边界后仅 `Role.ROOT` 可达（凭据签发是部署级系统根资源），动作
+  的授权决定在操作前入审计。受保护审计降级或写入失败时不变更凭据；授权事件用于跟踪尝试，
+  成功和吊销状态以 KeyStore 为准。认证器通过 `key_management_store()` 显式提供其注册表，
+  服务端委托绑定沿用被包装认证器显式提供的管理注册表，管理请求仍经委托绑定认证。
+  内置 api_key 认证器默认关闭管理端点。只有该实例显式配置布尔值
+  `params.enable_key_management: true` 且配置非空 `root_api_key` 时才启用；无效类型或启用时缺少
+  ROOT 密钥在装配期拒绝。缺省或关闭时，应用在校验凭据和请求体之前对三个管理操作返回 404。
+  启用管理但注册表未提供枚举能力时，GET 也返回 404，OpenAPI 仅发布签发和吊销。
+  普通业务认证照常。管理响应发送 `Cache-Control: no-store`。仅 API Key
+  认证器的 ROOT 可调用，签发请求只接受规范 org 和 user/agent 身份，吊销接受 64 位小写
+  十六进制指纹。签发遵守昂贵操作预算。管理面启用后，已认证调用方未达到 ROOT 门槛时返回 403。
+
 - **PR2 显式上下文**：`MemoryAPI`、dispatch、HTTP、MCP、CLI、插件和进程内调用都必须显式
   传递受控构造的 `RequestSecurityContext`。Handler 不得保留 `identity` / `acting_user` 或
   payload actor 兼容旁路；ContextVar 只用于日志与 trace。
@@ -223,6 +243,8 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
     安全快照时跳过恢复；损坏快照隔离，不得降为不复核的上下文。
 
 ### 依据 capability 做安全决策
+
+`Authenticator.credential_requirements()` 描述实例所需的 API key 与附加请求头名；默认返回 `None` 表示未声明。委托绑定包装器透传此描述，字段值和密钥不会进入描述。
 
 7. `Authenticator.requires_loopback_binding()` 默认返回 `True`。只有实现显式声明可远程
    暴露，surface 才能绑定非 loopback 地址。

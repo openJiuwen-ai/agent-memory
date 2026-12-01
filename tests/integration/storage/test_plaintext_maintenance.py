@@ -566,18 +566,33 @@ def test_maintenance_does_not_construct_business_runtime_and_closes_stores(tmp_p
     assert len(closed) == 1, "the owned KV store must be closed once"
 
 
-@pytest.mark.parametrize("operation", ["migrate", "clear"])
-@pytest.mark.parametrize("role,expected", [("user", 1), ("admin", 2), ("root", 3)])
-def test_real_api_key_maintenance_enforces_role_scope(tmp_path, operation, role, expected):
+@pytest.fixture
+def maintenance_keys():
     from jiuwen_memory.common.bootstrap import register_plugins
     from jiuwen_memory.common.security.authentication.key_store import KeyStoreProducer
-    from jiuwen_memory.common.security.types import Role
 
     register_plugins()
     keys = KeyStoreProducer.build("memory", {}, AssemblyContext())
+    with KeyStoreProducer.registration_scope():
+        @KeyStoreProducer.register(
+            "maintenance_test_keys", config_inspectors={"at_rest_locations": lambda config: {}}
+        )
+        def shared_keys(config):
+            return keys
+
+        yield keys
+
+
+@pytest.mark.parametrize("operation", ["migrate", "clear"])
+@pytest.mark.parametrize("role,expected", [("user", 1), ("admin", 2), ("root", 3)])
+def test_real_api_key_maintenance_enforces_role_scope(
+    tmp_path, maintenance_keys, operation, role, expected
+):
+    from jiuwen_memory.common.security.types import Role
+
     token = "maintenance-root-test-key"
     if role != "root":
-        token = keys.issue(ALICE, Role(role))
+        token = maintenance_keys.issue(ALICE, Role(role))
     data = configuration(tmp_path)
     data["authenticator"] = {
         "default": {
@@ -588,14 +603,9 @@ def test_real_api_key_maintenance_enforces_role_scope(tmp_path, operation, role,
     data["key_store"] = {"default": {"target": "maintenance_test_keys"}}
     for scope in (ALICE, BOB, OTHER):
         seed(tmp_path, scope)
-    with KeyStoreProducer.registration_scope():
-        @KeyStoreProducer.register("maintenance_test_keys")
-        def shared_keys(config):
-            return keys
-
-        result = migrate_plaintext_memories(
-            config=data, credentials=Credentials(api_key=token), operation=operation
-        )
+    result = migrate_plaintext_memories(
+        config=data, credentials=Credentials(api_key=token), operation=operation
+    )
     assert result.status == "complete" and len(result.items) == expected, result
     assert all(item.committed for item in result.items)
     store = SQLiteKVStore(str(tmp_path / "memory.db"))
@@ -611,14 +621,11 @@ def test_real_api_key_maintenance_enforces_role_scope(tmp_path, operation, role,
         store.close()
 
 
-def test_revoked_api_key_cannot_commit_after_authentication(tmp_path):
-    from jiuwen_memory.common.bootstrap import register_plugins
-    from jiuwen_memory.common.security.authentication.key_store import KeyStoreProducer, fingerprint
+def test_revoked_api_key_cannot_commit_after_authentication(tmp_path, maintenance_keys):
+    from jiuwen_memory.common.security.authentication.key_store import fingerprint
     from jiuwen_memory.common.security.types import Role
 
-    register_plugins()
-    keys = KeyStoreProducer.build("memory", {}, AssemblyContext())
-    token = keys.issue(ALICE, Role.USER)
+    token = maintenance_keys.issue(ALICE, Role.USER)
     data = configuration(tmp_path)
     data["authenticator"] = {
         "default": {"target": "api_key", "params": {"key_store": "default"}}
@@ -627,20 +634,15 @@ def test_revoked_api_key_cannot_commit_after_authentication(tmp_path):
     raw = seed(tmp_path)
 
     def revoked_records():
-        keys.revoke(fingerprint(token))
+        maintenance_keys.revoke(fingerprint(token))
         yield raw
 
-    with KeyStoreProducer.registration_scope():
-        @KeyStoreProducer.register("maintenance_test_keys")
-        def shared_keys(config):
-            return keys
-
-        result = migrate_plaintext_memories(
-            revoked_records(),
-            config=data,
-            credentials=Credentials(api_key=token),
-            operation="migrate",
-        )
+    result = migrate_plaintext_memories(
+        revoked_records(),
+        config=data,
+        credentials=Credentials(api_key=token),
+        operation="migrate",
+    )
     assert result.status == "failed" and result.items[0].error == "authentication_failed", result
     assert not result.items[0].committed
     assert value(tmp_path) == raw
