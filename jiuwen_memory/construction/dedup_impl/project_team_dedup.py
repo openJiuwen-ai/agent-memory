@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from jiuwen_memory.common.type_def import (
     FilterClause,
-    FilterGroup,
-    FilterLogic,
     FilterOp,
     LifecycleState,
     MemoryUnit,
@@ -17,6 +15,7 @@ from jiuwen_memory.construction.dedup import (
     credential_filter_clause,
     is_credential_dedup_isolated,
     is_credential_unit,
+    is_memory_class_dedup_isolated,
 )
 from jiuwen_memory.construction.dedup_impl.shadow_dedup import (
     ShadowDedup,
@@ -39,6 +38,7 @@ class ProjectTeamDedup(ShadowDedup):
             old.content == content
             and matches_memory_unit(old, filters)
             and not is_credential_dedup_isolated(candidate, old)
+            and not is_memory_class_dedup_isolated(candidate, old)
             for old in shadow.get_units(candidate.scope, ids)
         )
 
@@ -79,17 +79,22 @@ class ProjectTeamDedup(ShadowDedup):
                 FilterClause("system_metadata.memory_class", FilterOp.EQ, "team_memory"),
             ])
         else:
-            clauses.extend([
-                FilterClause(class_field, FilterOp.NE, "team_memory"),
-                FilterGroup(FilterLogic.OR, [
-                    FilterClause(class_field, FilterOp.NE, "daily_memory"),
+            if not is_credential and memory_class == "user_profile":
+                clauses.append(FilterClause(class_field, FilterOp.EQ, "user_profile"))
+            elif not is_credential and memory_class == "daily_memory":
+                clauses.extend([
+                    FilterClause(class_field, FilterOp.EQ, "daily_memory"),
                     FilterClause(destination_field, FilterOp.EQ, ""),
-                ]),
-            ])
-            if is_credential:
-                clauses.append(
-                    FilterClause(class_field, FilterOp.NOT_IN, ["user_profile", "daily_memory"])
-                )
+                ])
+            else:
+                clauses.extend([
+                    FilterClause(
+                        class_field,
+                        FilterOp.NOT_IN,
+                        ["user_profile", "daily_memory", "team_memory"],
+                    ),
+                    FilterClause(destination_field, FilterOp.EQ, ""),
+                ])
             if project:
                 clauses.append(FilterClause("system_metadata.project", FilterOp.IN, ["", project]))
         return and_merge(None, clauses)

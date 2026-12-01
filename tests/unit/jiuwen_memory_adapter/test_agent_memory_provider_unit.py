@@ -254,15 +254,18 @@ class TestPrepareEnvelope:
 
 
 class TestRecallFilters:
-    def test_filters_include_distilled_tiers_only(self):
+    def test_filters_include_distilled_tiers_or_daily_memory(self):
         assert _recall_filters() == {
-            "tier": {"in": ["semantic", "core", "procedural"]},
+            "OR": [
+                {"tier": {"in": ["semantic", "core", "procedural"]}},
+                {"system_metadata.memory_class": {"eq": "daily_memory"}},
+            ],
             "system_metadata.memory_class": {"ne": "team_memory"},
             "system_metadata.is_credential": {"ne": "true"},
         }
 
-    def test_filters_exclude_episodic_and_working(self):
-        flattened = _recall_filters()["tier"]["in"]
+    def test_filters_exclude_unclassed_episodic_and_working(self):
+        flattened = _recall_filters()["OR"][0]["tier"]["in"]
         assert "episodic" not in flattened
         assert "working" not in flattened
         assert "archival" not in flattened
@@ -271,22 +274,67 @@ class TestRecallFilters:
         filters = _recall_filters("proj-a")
         assert filters["system_metadata.project"] == {"eq": "proj-a"}, filters
         assert filters["system_metadata.is_credential"] == {"ne": "true"}, filters
-        assert filters["tier"] == {"in": ["semantic", "core", "procedural"]}, filters
+        assert filters["OR"] == [
+            {"tier": {"in": ["semantic", "core", "procedural"]}},
+            {"system_metadata.memory_class": {"eq": "daily_memory"}},
+        ], filters
 
     def test_filters_without_project_carry_no_project_predicate(self):
         assert "system_metadata.project" not in _recall_filters(""), "空 project 不应带项目谓词"
 
     def test_filters_with_project_normalize_to_and_clauses(self):
-        # 层级、项目、排除团队类别与排除凭据由 API 边界统一解析为 AND。
+        # 顶层 OR（提炼层或 daily_memory）与项目、排除团队类别及排除凭据由 API 边界解析为 AND。
+        from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
+        from jiuwen_memory.common.type_def.filter import FilterGroup
+        from jiuwen_memory.common.type_def.memory_filter import matches_memory_unit
+
         expr = normalize_filters(_recall_filters("proj-a"))
         assert expr.logic is FilterLogic.AND, expr
-        clauses = {(c.field, c.op.value): c.value for c in expr.children}
+        clauses = {
+            (c.field, c.op.value): c.value
+            for c in expr.children
+            if not isinstance(c, FilterGroup)
+        }
+        or_groups = [c for c in expr.children if isinstance(c, FilterGroup)]
+        assert len(or_groups) == 1 and or_groups[0].logic is FilterLogic.OR
         assert clauses == {
-            ("tier", "in"): ["semantic", "core", "procedural"],
             ("system_metadata.project", "eq"): "proj-a",
             ("system_metadata.memory_class", "ne"): "team_memory",
             ("system_metadata.is_credential", "ne"): "true",
         }, clauses
+
+        daily_unit = MemoryUnit(
+            id="u-daily",
+            tier=MemoryTier.EPISODIC,
+            segments=[Segment(content="今日完成部署脚本修复")],
+            system_metadata={"memory_class": "daily_memory", "project": "proj-a"},
+        )
+        raw_episodic = MemoryUnit(
+            id="u-raw",
+            tier=MemoryTier.EPISODIC,
+            segments=[Segment(content="谢谢收到")],
+            system_metadata={"project": "proj-a"},
+        )
+        team_unit = MemoryUnit(
+            id="u-team",
+            tier=MemoryTier.SEMANTIC,
+            segments=[Segment(content="团队规则")],
+            system_metadata={"memory_class": "team_memory", "project": "proj-a"},
+        )
+        cred_unit = MemoryUnit(
+            id="u-cred",
+            tier=MemoryTier.EPISODIC,
+            segments=[Segment(content="口令 secret")],
+            system_metadata={
+                "memory_class": "daily_memory",
+                "is_credential": "true",
+                "project": "proj-a",
+            },
+        )
+        assert matches_memory_unit(daily_unit, expr)
+        assert not matches_memory_unit(raw_episodic, expr)
+        assert not matches_memory_unit(team_unit, expr)
+        assert not matches_memory_unit(cred_unit, expr)
 
 
 # --------------------------------------------------------------------------- #
@@ -2849,6 +2897,86 @@ class TestCredentialIsolationAndProfileOverflow:
         assert "用户偏好中文回复" in block
         assert "项目事实" in block
         assert len(search_calls) == 1, "画像未超预算时不应触发额外的画像补召回"
+
+    @staticmethod
+    def test_work_prefetch_recalls_daily_memory_while_excluding_raw_episodic_and_team():
+        from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
+        from jiuwen_memory.common.type_def.memory_filter import matches_memory_unit
+        from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
+        from jiuwen_memory_adapter.jiuwenswarm.work_memory import WorkMemoryScene
+
+        stored_units = [
+            MemoryUnit(
+                id="d1",
+                tier=MemoryTier.EPISODIC,
+                segments=[Segment(content="2026-12-01 用户修复杭州部署脚本权限并安排回归")],
+                system_metadata={"memory_class": "daily_memory", "project": "proj-a"},
+            ),
+            MemoryUnit(
+                id="raw1",
+                tier=MemoryTier.EPISODIC,
+                segments=[Segment(content="原始对话：谢谢收到")],
+                system_metadata={"project": "proj-a"},
+            ),
+            MemoryUnit(
+                id="s1",
+                tier=MemoryTier.SEMANTIC,
+                segments=[Segment(content="杭州节点遵循单区成本约束")],
+                system_metadata={"memory_class": "long_term_memory", "project": "proj-a"},
+            ),
+            MemoryUnit(
+                id="t1",
+                tier=MemoryTier.SEMANTIC,
+                segments=[Segment(content="团队共享保密规则")],
+                system_metadata={"memory_class": "team_memory", "project": "proj-a"},
+            ),
+            MemoryUnit(
+                id="c1",
+                tier=MemoryTier.EPISODIC,
+                segments=[Segment(content="部署秘钥 secret-999")],
+                system_metadata={
+                    "memory_class": "daily_memory",
+                    "project": "proj-a",
+                    "is_credential": "true",
+                },
+            ),
+        ]
+
+        class _FilterStubClient:
+            @staticmethod
+            async def search(query, scope, *, top_k=10, filters=None):
+                _ = (query, scope, top_k)
+                expr = normalize_filters(filters)
+                return [
+                    {
+                        "item_id": unit.id,
+                        "content": unit.content,
+                        "is_credential": unit.system_metadata.get("is_credential"),
+                    }
+                    for unit in stored_units
+                    if matches_memory_unit(unit, expr)
+                ]
+
+            @staticmethod
+            async def read_md_file(md_filename, scope, **_kwargs):
+                _ = (md_filename, scope)
+                return []
+
+        ctx = MemorySceneContext(
+            client=_FilterStubClient(),
+            scope=object(),
+            prepare=lambda text: text,
+            video_enabled=lambda: False,
+            continuity_enabled=False,
+            continuity_mode="",
+        )
+        block = asyncio.run(WorkMemoryScene().prefetch(ctx, "杭州部署进展", project="proj-a"))
+
+        assert "2026-12-01 用户修复杭州部署脚本权限并安排回归" in block
+        assert "杭州节点遵循单区成本约束" in block
+        assert "原始对话：谢谢收到" not in block
+        assert "团队共享保密规则" not in block
+        assert "secret-999" not in block
 
     @staticmethod
     def test_coding_and_team_prefetch_exclude_credentials_while_explicit_search_keeps_them():

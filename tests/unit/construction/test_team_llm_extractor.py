@@ -89,3 +89,44 @@ def test_parse_candidates_logs_sanitized_counts_without_plaintext(caplog):
             parse_candidates(response, [source], {"team"})
         assert reason in caplog.text
         assert response not in caplog.text and response not in str(error.value)
+
+
+def test_parse_candidates_allows_holistic_daily_and_durable_experience_from_same_source():
+    source_text = (
+        "Due to cross-AZ egress cost constraints, the team agreed to enforce "
+        "single-region deployment in Hangzhou; today's migration dry run passed."
+    )
+    source = _source("s1", "assistant", source_text)
+    rows = [
+        {
+            "kind": "daily",
+            "content": (
+                "Team completed the migration dry run under cross-AZ egress cost constraints "
+                "and kept single-region deployment in Hangzhou."
+            ),
+            "title": "Migration dry run",
+            "source_id": "s1",
+            "evidence": "today's migration dry run passed.",
+            "destination": "project",
+        },
+        {
+            "kind": "experience",
+            "content": (
+                "Enforce single-region deployment in Hangzhou to stay within cross-AZ "
+                "egress cost constraints."
+            ),
+            "title": "Single-region rule",
+            "source_id": "s1",
+            "evidence": "the team agreed to enforce single-region deployment in Hangzhou",
+            "destination": "team",
+            "label": "decision",
+        },
+    ]
+
+    parsed = parse_candidates(json.dumps(rows), [source], {"project", "team"})
+    assert len(parsed) == 2
+    assert parsed[0].system_metadata["memory_class"] == "daily_memory"
+    assert parsed[0].system_metadata["collective_destination"] == "project"
+    assert parsed[1].system_metadata["collective_destination"] == "team"
+    assert parsed[1].system_metadata["team_label"] == "decision"
+    assert "memory_class" not in parsed[1].system_metadata
