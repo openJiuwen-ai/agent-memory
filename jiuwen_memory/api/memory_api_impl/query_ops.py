@@ -18,6 +18,7 @@ from jiuwen_memory.api.collective import collective_coordinates, dimensions_of
 from jiuwen_memory.api.personal_memory import (
     PersonalScopeBinding,
     personal_scope_binding,
+    portal_owns_collective_scope,
     search_personal_records,
 )
 from jiuwen_memory.api.search_options import SearchOptions
@@ -330,7 +331,7 @@ class QueryOpsMixin:
             if view_requested:
                 raise ValidationError("collective recall cannot be combined with continuity views")
             return self._search_collective(context, rq, security=security)
-        if self._document_mode:
+        if self._document_mode and not portal_owns_collective_scope(context.scope, security):
             rq.filters = and_merge(rq.filters, [ORDINARY_VISIBILITY])
         if view_requested:
             if spaces is not None:
@@ -894,7 +895,7 @@ class QueryOpsMixin:
                     )
                 ],
             )
-        if self._document_mode:
+        if self._document_mode and not portal_owns_collective_scope(scope, security):
             coordinates = collective_coordinates(security)
             visibility = ORDINARY_VISIBILITY
             if coordinates is not None:

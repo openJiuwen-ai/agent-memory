@@ -1084,7 +1084,7 @@ def test_correction_waits_for_watcher_and_preserves_history(
 ):
     from jiuwen_memory.api import assemble_runtime
     from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
-    from jiuwen_memory_entry.portal.requests import invoke_browser_api
+    from jiuwen_memory_entry.portal.hosting import runtime_request
 
     runtime = assemble_runtime(config=document_config(tmp_path, watch=True))
     security = internal_context(build_dev_authenticator())
@@ -1109,10 +1109,10 @@ def test_correction_waits_for_watcher_and_preserves_history(
         assert snapshot_read.wait(5), "watchdog did not start reconciliation"
         with ThreadPoolExecutor(1) as pool:
             correction = pool.submit(
-                invoke_browser_api,
-                runtime.api, "update",
+                runtime_request,
+                runtime, security.auth, "update",
                 {"scope": vars(scope), "unit_id": old.id, "patch": {"content": "new content"}},
-                security=security,
+                scope,
             )
             try:
                 with pytest.raises(TimeoutError):

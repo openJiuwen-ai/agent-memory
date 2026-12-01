@@ -111,6 +111,7 @@ def memory_http_url_fixture(request, tmp_path_factory):
         from jiuwen_memory.common.security.types import Role
 
         register_trusted_principal(server.authenticator, Scope(org="local", user="developer"))
+        register_trusted_principal(server.authenticator, Scope(org="local", user="alice"))
         register_trusted_principal(
             server.authenticator, Scope(org="local", user=COLLECTIVE_MANAGER_ID), role=Role.ADMIN,
         )
@@ -642,6 +643,46 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
                 assert outcome["success"] is expected, outcome
                 if not expected:
                     assert "HTTP 503" in outcome["error"] and model_reply not in outcome["error"]
+
+            from tests.integration.portal.test_document_portal import (
+                Browser,
+                personal_list,
+                personal_search,
+                record_target,
+            )
+
+            async def open_browser(user):
+                launch = await leader._client._http.post("/portal/api/launch", json={}, headers={
+                    "Origin": memory_http_url, "X-Org-Id": "local",
+                    "X-Principal-Type": "user", "X-Principal-Id": user,
+                })
+                launch.raise_for_status()
+                return await asyncio.to_thread(Browser, launch.json()["portal_url"])
+
+            browser = await open_browser("developer")
+            team_filter = personal_list(memory_class="team_memory")
+            status, page = browser.call("list", team_filter)
+            assert status == 200 and page["count"] == 2, page
+            unit = next(unit for unit in page["items"] if client._content_view(unit) == "river architecture")
+            assert unit["system_metadata"]["source_app"] == "jiuwenswarm"
+            target = record_target(unit)
+            status, hits = browser.call("search", personal_search("river architecture"))
+            assert status == 200 and any(hit["item"]["unit_id"] == target["unit_id"] for hit in hits["items"])
+            ordinary = await leader._client._http.post("/v1/get", json=target, headers={
+                "X-Org-Id": "local", "X-Principal-Type": "user", "X-Principal-Id": "developer",
+            })
+            assert ordinary.status_code == 403
+            other_browser = await open_browser("alice")
+            assert other_browser.call("list", team_filter)[1]["count"] == 0
+            assert other_browser.call("get", target)[0] == 403
+            status, current = browser.call("get", target)
+            assert status == 200 and current["system_metadata"]["shareable"] is False
+            status, corrected = browser.call("update", {**target, "patch": {"content": "lake architecture"}})
+            assert status == 200 and corrected["system_metadata"]["shareable"] is False, corrected
+            assert browser.call("delete", {"selector": {
+                "scope": corrected["scope"], "unit_ids": [corrected["id"]], "mode": "forget",
+            }})[0] == 200
+            assert browser.call("list", team_filter)[1]["count"] == 1
             assert leader.runtime is None
         finally:
             await asyncio.gather(*(provider.shutdown() for provider in providers))
