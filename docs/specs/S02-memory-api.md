@@ -121,6 +121,10 @@ MemoryAPI 方法及 HTTP/CLI/MCP 请求契约不变。
 
 SDK 和 HTTP Portal 共用这两个入口。API 在当前记忆实例内按认证身份发现候选范围，
 并逐范围执行原接口鉴权。宿主可为新增绑定写入位置，列表与检索仍按个人可读范围查询。
+Portal 可以用 project-only Scope 打开共享视图：入口校验通过后，服务端在
+`RequestSecurityContext` 写入 `personal.project_space`，个人列表/检索再把同一空间的
+其他作者记录纳入结果。浏览器 payload 中伪造 `personal.space` 不能放宽作者过滤；
+未绑定或绑定完整个人 Scope 的 Portal 保持原个人视图。
 
 发现前先校验可信请求身份，随后逐范围判权。个人范围有用户标识时只选择本人；已有
 共享范围中的记录还须具有可验证的作者归属。不能确认属于当前用户的记录不自动纳入。

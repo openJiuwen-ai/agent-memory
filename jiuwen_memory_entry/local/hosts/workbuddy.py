@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from jiuwen_memory.api import ValidationError
 from jiuwen_memory_entry.local.hosts import (
     EntryRef,
     HostConfigConflict,
@@ -15,6 +16,11 @@ from jiuwen_memory_entry.local.hosts import (
     atomic_host_text,
     configured_host_home,
     windows_desktop,
+)
+from jiuwen_memory_entry.local.hosts.transaction import (
+    FileSnapshot,
+    read_text,
+    restore_snapshots,
 )
 from jiuwen_memory_entry.local.locks import file_lock
 
@@ -40,19 +46,26 @@ _EDITION_HOMES = {
 def detect_workbuddy(
     project_root: str | Path | None = None, edition: str = ""
 ) -> WorkBuddyDetection:
-    """Detect the requested edition; community comes before enterprise when unnamed."""
+    """Detect one edition; an unnamed request is ambiguous when both exist."""
     if edition and edition not in _EDITION_HOMES:
         return WorkBuddyDetection("absent", "", None, {})
-    for candidate in (edition,) if edition else _EDITION_HOMES:
-        detection = _detect_edition(candidate, project_root)
-        if detection.state != "absent":
-            return detection
-    if edition in ("", "community"):
+    if edition:
+        return _detect_edition(edition, project_root)
+    found = [name for name, home in workbuddy_homes() if home.is_dir()]
+    if len(found) > 1:
+        raise ValidationError(
+            "multiple WorkBuddy editions found; pass --edition community or --edition enterprise"
+        )
+    if not found:
         home = workbuddy_home("community")
         if windows_desktop.first_launch_executable("workbuddy", home):
             return WorkBuddyDetection(
                 "no_config", "community", home.resolve(), {"user": home / "mcp.json"}
             )
+        return WorkBuddyDetection("absent", "", None, {})
+    detection = _detect_edition(found[0], project_root)
+    if detection.state != "absent":
+        return detection
     return WorkBuddyDetection("absent", "", None, {})
 
 
@@ -60,33 +73,19 @@ def _detect_edition(
     edition: str, project_root: str | Path | None
 ) -> WorkBuddyDetection:
     home = workbuddy_home(edition)
-    if not home.exists() or (edition == "community" and not home.is_dir()):
+    if not home.is_dir():
         return WorkBuddyDetection("absent", "", None, {})
-    if edition == "community":
-        paths = {"user": home / "mcp.json"}
-        state = "configured" if _configured(home, paths["user"]) else "no_config"
-        return WorkBuddyDetection(state, "community", home.resolve(), paths)
-    if home.is_file():
-        user_config = home
-    else:
-        user_config = _existing_enterprise_config(home) or home / ".mcp.json"
-    paths = {"user": user_config}
+    paths = {"user": home / "mcp.json"}
     root = Path(project_root).expanduser().resolve() if project_root else None
     if root is not None:
         paths["project"] = root / ".mcp.json"
-    project_override = Path.home() / ".codebuddy.json"
-    if home.is_file() and project_override.resolve() == home.resolve():
-        project_override = None
-    elif not project_override.is_file():
-        project_override = None
     state = "configured" if _configured(home, *paths.values()) else "no_config"
     return WorkBuddyDetection(
         state,
-        "enterprise",
+        edition,
         home.resolve(),
         paths,
         project_root=root,
-        project_override=project_override,
     )
 
 
@@ -99,17 +98,90 @@ def _existing_enterprise_config(directory: Path) -> Path | None:
 
 
 def workbuddy_home(edition: str) -> Path:
-    """User-level root of one edition, or the legacy single-file enterprise config."""
+    """User-level root of one edition."""
     variable, fallback = _EDITION_HOMES[edition]
     configured = configured_host_home(variable)
     if configured:
         return Path(configured).expanduser()
-    directory = Path.home() / fallback
-    if edition == "enterprise":
-        legacy = Path.home() / ".codebuddy.json"
-        if legacy.is_file() and _existing_enterprise_config(directory) is None:
-            return legacy
-    return directory
+    return Path.home() / fallback
+
+
+def workbuddy_homes() -> tuple[tuple[str, Path], ...]:
+    """Configured user-level WorkBuddy directories: community then enterprise."""
+    return tuple(
+        (edition, workbuddy_home(edition)) for edition in ("community", "enterprise")
+    )
+
+
+def workbuddy_user_home(edition: str = "") -> tuple[str, Path]:
+    """Resolve one user-level edition without silently merging both products."""
+    if edition:
+        if edition not in _EDITION_HOMES:
+            raise ValidationError(f"unknown WorkBuddy edition: {edition}")
+        home = workbuddy_home(edition).expanduser()
+        if not home.is_dir() and not (
+            edition == "community"
+            and windows_desktop.first_launch_executable("workbuddy", home)
+        ):
+            raise ValidationError(f"WorkBuddy {edition} user directory not found")
+        return edition, home.resolve()
+    found = [(name, home) for name, home in workbuddy_homes() if home.is_dir()]
+    if len(found) == 1:
+        name, home = found[0]
+        return name, home.expanduser().resolve()
+    if len(found) > 1:
+        raise ValidationError(
+            "multiple WorkBuddy editions found; pass --edition community or --edition enterprise"
+        )
+    home = workbuddy_home("community").expanduser()
+    if windows_desktop.first_launch_executable("workbuddy", home):
+        return "community", home.resolve()
+    raise ValidationError("no WorkBuddy user directory found")
+
+
+def workbuddy_instance(
+    edition: str = "", scope: str = "", project_root: str = "", **_kwargs
+) -> dict:
+    """Instance identity for one user- or project-level WorkBuddy edition."""
+    scope = scope or "user"
+    selected, home = workbuddy_user_home(edition)
+    if scope not in {"user", "project"}:
+        raise ValidationError(f"unknown WorkBuddy scope: {scope}")
+    if scope == "project":
+        if not project_root:
+            raise ValidationError("project scope requires --project-root")
+        root = Path(project_root).expanduser()
+        if not root.is_dir():
+            raise ValidationError("WorkBuddy project root does not exist")
+        project_root = str(root.resolve())
+    elif project_root:
+        raise ValidationError("--project-root requires --scope project")
+    else:
+        project_root = ""
+    return {
+        "config_root": str(home),
+        "edition": selected,
+        "scope": scope,
+        "project_root": project_root,
+    }
+
+
+def workbuddy_mcp_path(install: HostInstall) -> tuple[str, str, Path]:
+    """Resolve one MCP target from the explicit user/project scope."""
+    edition, home = workbuddy_user_home(install.edition)
+    scope = install.scope or "user"
+    if scope == "user":
+        if install.project_root:
+            raise ValueError("--project-root requires --scope project")
+        return edition, scope, home / "mcp.json"
+    if scope != "project":
+        raise ValueError(f"unknown WorkBuddy scope: {scope}")
+    if not install.project_root:
+        raise ValueError("project scope requires --project-root")
+    root = Path(install.project_root).expanduser()
+    if not root.is_dir():
+        raise ValueError("WorkBuddy project root does not exist")
+    return edition, scope, root.resolve() / ".mcp.json"
 
 
 _CONFIG_MARKERS = ("USER.md", "SOUL.md", "workbuddy.db", "settings.json", "models.json")
@@ -188,77 +260,85 @@ class WorkBuddyMcpWriter:
     requires_plugin = False
 
     @staticmethod
-    def _detection(install: HostInstall) -> WorkBuddyDetection:
-        detection = detect_workbuddy(install.project_root or None, install.edition)
-        if detection.state == "absent":
-            raise ValueError("WorkBuddy not detected; refusing to guess a config path")
-        return detection
-
-    @staticmethod
     def _server_name(install: HostInstall) -> str:
         suffix = hashlib.sha256(install.install_id.encode("utf-8")).hexdigest()[:8]
         return SERVER_PREFIX + suffix
 
     @staticmethod
-    def _path(detection: WorkBuddyDetection, install: HostInstall) -> tuple[str, Path]:
-        scope = install.scope or "user"
-        if scope == "project" and "project" not in detection.mcp_paths:
-            raise ValueError("project scope requires --project-root inside the project")
-        return scope, detection.mcp_paths[scope]
+    def _lock_path(path: Path) -> Path:
+        return path.parent.parent / f".{path.parent.name}.{path.name}.lock"
 
     def merge(self, install: HostInstall) -> list[EntryRef]:
         from jiuwen_memory_entry.local.hosts.jsonc import edit_server
 
-        detection = self._detection(install)
-        scope, path = self._path(detection, install)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        edition, scope, path = workbuddy_mcp_path(install)
         name = self._server_name(install)
-        with file_lock(
-            path.with_name(path.name + ".lock"),
-            timeout=10.0,
-            conflict_message="another process is modifying the WorkBuddy MCP config",
-        ):
-            created = not path.exists()
-            text = "{}" if created else path.read_bytes().decode("utf-8")
-            data = _parse_jsonc(path, text)
-            servers = data.get("mcpServers", {})
-            if not isinstance(servers, dict):
-                raise ValueError(f"{path}: 'mcpServers' is not an object")
-            launch = install.mcp_server()
-            if name in servers and not install.owned_mcp_server(servers[name]):
-                raise HostConfigConflict(f"{path}: the existing {name} server was modified")
-            if servers.get(name) != launch:
-                atomic_host_text(path, edit_server(text, data, name, launch))
-        return [
-            EntryRef(
-                path=path,
-                section=f"mcpServers.{name}",
-                value={
-                    "install_id": install.install_id,
-                    "scope": scope,
-                    "name": name,
-                    "edition": detection.edition,
-                    "entry": launch,
-                    "new_parent": "mcpServers" not in data,
-                },
-                raw=name,
-                layer="mcp",
-                created_file=created,
-            )
-        ]
+        launch = install.mcp_server()
+        lock_path = self._lock_path(path)
+        snapshot = None
+        try:
+            with file_lock(
+                lock_path,
+                timeout=10.0,
+                conflict_message="another process is modifying the WorkBuddy MCP config",
+            ):
+                before = read_text(path)
+                text = before or "{}"
+                data = _parse_jsonc(path, text)
+                servers = data.get("mcpServers", {})
+                if not isinstance(servers, dict):
+                    raise ValueError(f"{path}: 'mcpServers' is not an object")
+                if name in servers and not install.owned_mcp_server(servers[name]):
+                    raise HostConfigConflict(
+                        f"{path}: the existing {name} server was modified"
+                    )
+                if servers.get(name) == launch:
+                    after = text
+                else:
+                    after = edit_server(text, data, name, launch)
+                    atomic_host_text(path, after)
+            snapshot = FileSnapshot(path, before, after, lock_path)
+            return [
+                EntryRef(
+                    path=path,
+                    section=f"mcpServers.{name}",
+                    value={
+                        "install_id": install.install_id,
+                        "scope": scope,
+                        "name": name,
+                        "edition": edition,
+                        "project_root": install.project_root,
+                        "entry": launch,
+                        "new_parent": "mcpServers" not in data,
+                    },
+                    raw=name,
+                    layer="mcp",
+                    created_file=before is None,
+                    snapshots=(snapshot,),
+                )
+            ]
+        except BaseException as exc:
+            try:
+                skipped = restore_snapshots([snapshot] if snapshot is not None else [])
+                if skipped:
+                    exc.add_note(
+                        "WorkBuddy MCP files changed after merge; kept: "
+                        + ", ".join(str(path) for path in skipped)
+                    )
+            except BaseException as cleanup_error:
+                exc.add_note(f"WorkBuddy MCP merge cleanup failed: {cleanup_error!r}")
+            raise
 
     def verify(self, install: HostInstall) -> bool:
         try:
-            detection = self._detection(install)
-            name = self._server_name(install)
-            effective = effective_server(detection, name)
+            _edition, _scope, path = workbuddy_mcp_path(install)
+        except (OSError, ValueError, ValidationError):
+            return False
+        name = self._server_name(install)
+        try:
+            return install.matches_mcp_server(_servers(path).get(name))
         except (OSError, ValueError):
             return False
-        if effective is None:
-            return False
-        _scope, entry = effective
-        expected_scope, _path = self._path(detection, install)
-        return _scope == expected_scope and install.matches_mcp_server(entry)
 
     def rollback(self, install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         from jiuwen_memory_entry.local.hosts.jsonc import edit_server
@@ -269,7 +349,7 @@ class WorkBuddyMcpWriter:
             if not path.exists():
                 continue
             with file_lock(
-                path.with_name(path.name + ".lock"),
+                self._lock_path(path),
                 timeout=10.0,
                 conflict_message="another process is modifying the WorkBuddy MCP config",
             ):

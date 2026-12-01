@@ -13,7 +13,6 @@ import json
 import logging
 import secrets
 import time
-import uuid
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -22,6 +21,7 @@ from pathlib import Path
 from jiuwen_memory.api import (
     ConflictError,
     LocalTokenStore,
+    PermissionDeniedError,
     Role,
     Scope,
     ValidationError,
@@ -29,7 +29,7 @@ from jiuwen_memory.api import (
     token_digest,
 )
 from jiuwen_memory_entry.local import discovery as discovery_module
-from jiuwen_memory_entry.local.client import ServiceClient
+from jiuwen_memory_entry.local.client import ServiceClient, ServiceUnavailable
 from jiuwen_memory_entry.local.home import MemoryHome, _write_private, resolve_home
 from jiuwen_memory_entry.local.hosts import (
     CAPABILITIES,
@@ -37,9 +37,12 @@ from jiuwen_memory_entry.local.hosts import (
     HostConfigConflict,
     HostInstall,
     PartialHostWriteError,
+    SkillConfigConflict,
 )
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
+from jiuwen_memory_entry.local.hosts.transaction import restore_snapshots
 from jiuwen_memory_entry.local.locks import file_lock
+from jiuwen_memory_entry.local.maintenance import ensure_membership
 from jiuwen_memory_entry.local.mcp_check import VERIFIED, BridgeCheckError, check_bridge
 
 logger = logging.getLogger(__name__)
@@ -265,6 +268,16 @@ def _load_install(home: MemoryHome, install_id: str) -> Installation | None:
     )
 
 
+def install_default_scope(home: MemoryHome, install_id: str) -> Scope | None:
+    """Resolve the project scope shared by local hook and MCP access."""
+    install = _load_install(home, install_id)
+    if install is None:
+        return None
+    settings = _settings(home)
+    org = str((settings.get("local") or {}).get("org", "local"))
+    return Scope(org=org, space=install.project)
+
+
 def select_install(
     home: MemoryHome,
     host: str,
@@ -369,6 +382,14 @@ def step_install_id(
     if capture is not None and capture not in CAPTURES:
         raise ValidationError(f"unknown capture mode: {capture}")
     initial_hooks = HOSTS[host].default_hooks if hooks is None else hooks
+
+    def is_disconnected_instance(previous: Installation | None) -> bool:
+        if previous is None or previous.host != host:
+            return False
+        if previous.state != STATE_DISCONNECTED or previous.actor.org != org:
+            return False
+        return covered_instances(previous) == (instance,)
+
     with _settings_lock(home):
         existing = select_installation(home, host, instance=instance)
         if existing is not None:
@@ -376,6 +397,14 @@ def step_install_id(
             # service reads this record per request, so changing capture here would
             # take effect while the user is still deciding.
             return existing
+        if not reconnect_id and instance is not None and home.installs_dir.is_dir():
+            previous_matches = []
+            for record in sorted(home.installs_dir.glob("*/install.json")):
+                previous = _load_install(home, record.parent.name)
+                if is_disconnected_instance(previous):
+                    previous_matches.append(previous)
+            if previous_matches:
+                reconnect_id = max(previous_matches, key=lambda item: item.created_at).install_id
         if reconnect_id:
             previous = _load_install(home, reconnect_id)
             if (
@@ -517,35 +546,25 @@ def _write_settings(home: MemoryHome, settings: dict) -> None:
     )
 
 
-def _space_payload(org: str, space: str, actor: Scope) -> dict:
-    return {"org": org, "space": space, "member": {"scope": asdict(actor)}}
-
-
-@contextmanager
-def _throwaway_admin(home: MemoryHome, install: Installation, discovery):
-    """Register a one-off ADMIN credential for one space call, then revoke it.
-
-    Creating a space needs organization ADMIN, but the install token must never hold
-    it (other concurrent requests would inherit the role). A throwaway credential is
-    revoked and purged as soon as the context exits.
-    """
-    settings = _settings(home)
-    store = LocalTokenStore(_token_db(home, settings))
-    admin_id = f"space-admin-{uuid.uuid4().hex[:12]}"
-    admin_token = issue_token()
-    try:
-        store.register(admin_id, token_digest(admin_token), install.actor, Role.ADMIN)
-        try:
-            yield ServiceClient(discovery, admin_token)
-        finally:
-            store.revoke(admin_id)
-            store.purge(admin_id)
-    finally:
-        store.close()
-
-
 class ProjectSpaceDenied(ValidationError):
     code = "project_space_denied"
+
+
+def _post_when_ready(client: ServiceClient, path: str, payload: dict) -> tuple[int, dict]:
+    """Retry the short window where a requested reload is rebinding the loopback port."""
+    deadline = time.monotonic() + 10.0
+    while True:
+        try:
+            status, body = client.post(path, payload)
+        except ServiceUnavailable:
+            if time.monotonic() >= deadline:
+                raise
+        else:
+            if status != 503:
+                return status, body
+            if time.monotonic() >= deadline:
+                return status, body
+        time.sleep(0.2)
 
 
 def _ensure_space(
@@ -557,43 +576,25 @@ def _ensure_space(
     """Step 3: ensure the project space exists and this install is a member."""
     org, project = install.actor.org, install.project
     client = ServiceClient(discovery, token)
-    status, body = client.post("/v1/get_space", {"org": org, "space": project})
+    status, body = _post_when_ready(
+        client, "/v1/get_space", {"org": org, "space": project}
+    )
     if status == 200:
         return
     if status not in {403, 404}:
         raise ValidationError(f"cannot read project space: HTTP {status} {body.get('error')}")
-    with _throwaway_admin(home, install, discovery) as admin:
-        status, body = admin.post(
-            "/v1/create_space",
-            {"spec": {"org": org, "space": project, "owner": asdict(install.actor)}},
+    try:
+        ensure_membership(home, install.actor, project, discovery)
+    except PermissionDeniedError as exc:
+        raise ProjectSpaceDenied(str(exc)) from exc
+    status, body = _post_when_ready(
+        client, "/v1/get_space", {"org": org, "space": project}
+    )
+    if status != 200:
+        raise ValidationError(
+            "local membership provisioning did not grant space access: "
+            f"HTTP {status} {body.get('error')}"
         )
-        if status not in {200, 409}:
-            error = ProjectSpaceDenied if status == 403 else ValidationError
-            raise error(
-                f"cannot create project space: HTTP {status} {body.get('error')}"
-            )
-        if status == 409:
-            status, body = admin.post(
-                "/v1/add_space_member",
-                _space_payload(org, project, install.actor),
-            )
-            if status != 200:
-                for other, other_token in _library(home):
-                    if other.install_id == install.install_id:
-                        continue
-                    added, _ = ServiceClient(
-                        discovery, other_token
-                    ).post(
-                        "/v1/add_space_member",
-                        _space_payload(org, project, install.actor),
-                    )
-                    if added == 200:
-                        return
-                error = ProjectSpaceDenied if status == 403 else ValidationError
-                raise error(
-                    f"cannot add this host to the project space: "
-                    f"HTTP {status} {body.get('error')}"
-                )
 
 
 def _library(home: MemoryHome) -> list[tuple[Installation, str]]:
@@ -667,7 +668,15 @@ def _egress_text(rows: list[dict]) -> str:
 
 def step_status(home: MemoryHome, install: Installation, token: str, discovery) -> dict:
     """Step 5: confirm the service recognizes this install."""
-    status = ServiceClient(discovery, token).status()
+    deadline = time.monotonic() + 10.0
+    while True:
+        try:
+            status = ServiceClient(discovery, token).status()
+            break
+        except ServiceUnavailable:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
     if status.get("instance_nonce") != discovery.instance_nonce:
         raise ValidationError("service instance changed during connect")
     return status
@@ -687,11 +696,34 @@ def _merge_entries(previous: list[EntryRef], updates: list[EntryRef]) -> list[En
             if isinstance(value, dict) and isinstance(old.value, dict):
                 value = dict(value)
                 for name in old.value:
-                    if name.startswith("previous") or name in {"new_parent", "created_profile"}:
+                    if name.startswith("previous") or name == "new_parent":
                         value[name] = old.value[name]
             entry = replace(entry, created_file=old.created_file, value=value)
         merged[_entry_key(entry)] = entry
     return list(merged.values())
+
+
+def _undo_pending_layer(
+    host: str, host_install: HostInstall, entries: list[EntryRef]
+) -> list[EntryRef]:
+    """Undo one merge-verify attempt without disturbing an earlier checkpoint."""
+    snapshots = {}
+    for entry in entries:
+        for snapshot in entry.snapshots:
+            snapshots[
+                (snapshot.path, snapshot.before, snapshot.after, snapshot.lock_path)
+            ] = snapshot
+    skipped = set(restore_snapshots(list(snapshots.values())))
+    rollback_entries = [
+        entry for entry in entries if not entry.snapshots or entry.restore_side_effects
+    ]
+    kept = _rollback_layers(host, host_install, rollback_entries) if rollback_entries else []
+    kept_keys = {_entry_key(entry) for entry in kept}
+    for entry in entries:
+        if entry.path in skipped and _entry_key(entry) not in kept_keys:
+            kept.append(entry)
+            kept_keys.add(_entry_key(entry))
+    return kept
 
 
 def step_hosts(
@@ -704,9 +736,9 @@ def step_hosts(
         check_bridge(host_install, home.run_dir)
     previous = [_entry_from_record(item) for item in install.entries]
     recorded = list(previous)
-    added = []
+    pending: list[EntryRef] = []
 
-    def checkpoint(updates):
+    def checkpoint(updates: list[EntryRef]) -> None:
         nonlocal recorded
         recorded = _merge_entries(recorded, updates)
         with _settings_lock(home):
@@ -715,29 +747,38 @@ def step_hosts(
 
     try:
         mcp = spec.mcp_writer()
-        mcp_entries = mcp.merge(host_install)
-        added.extend(mcp_entries)
-        checkpoint(mcp_entries)
+        pending = list(mcp.merge(host_install))
         if not mcp.verify(host_install):
-            if spec.manual_ok and all(entry.section == "manual" for entry in mcp_entries):
+            if spec.manual_ok and all(entry.section == "manual" for entry in pending):
                 snippet = _install_dir(home, install.install_id) / "jiuwenswarm.json"
-                for entry in mcp_entries:
+                for entry in pending:
                     snippet.write_text(json.dumps(entry.value, indent=2) + "\n", encoding="utf-8")
             elif spec.probe:
                 raise BridgeCheckError("mcp_config_changed")
             else:
                 raise ValidationError(f"{install.host} MCP configuration did not verify")
+        checkpoint(pending)
+        pending = []
+        if spec.skill_writer is not None:
+            skill = spec.skill_writer()
+            pending = list(skill.merge(host_install))
+            if not skill.verify(host_install):
+                raise SkillConfigConflict(
+                    f"{install.host} skill installation did not verify"
+                )
+            checkpoint(pending)
+            pending = []
         if install.hooks and not spec.native_hooks:
             if spec.hook_writer is None:
                 raise ValidationError(f"{install.host} has no hook layer")
             hook = spec.hook_writer()
             if not hook.available():
                 raise ValidationError(f"{install.host} hook is not available")
-            hooks = [replace(e, layer="hook") for e in hook.merge(host_install)]
-            added.extend(hooks)
-            checkpoint(hooks)
+            pending = [replace(e, layer="hook") for e in hook.merge(host_install)]
             if not hook.verify(host_install):
                 raise ValidationError(f"{install.host} hook configuration did not verify")
+            checkpoint(pending)
+            pending = []
         elif not spec.native_hooks:
             old_hooks = [e for e in recorded if _is_hook_entry(e)]
             if old_hooks and spec.hook_writer is not None:
@@ -746,14 +787,29 @@ def step_hosts(
                 checkpoint(kept)
     except Exception as exc:
         if isinstance(exc, PartialHostWriteError):
-            added.extend(exc.entries)
             checkpoint(exc.entries)
-        # A failed retry must not remove entries belonging to a previous successful connect.
-        old_keys = {_entry_key(e) for e in previous}
-        new = [e for e in added if _entry_key(e) not in old_keys]
-        kept = _rollback_layers(install.host, host_install, new)
-        recorded = [e for e in recorded if _entry_key(e) in old_keys]
-        checkpoint(kept)
+            raise
+        if pending:
+            try:
+                kept = _undo_pending_layer(install.host, host_install, pending)
+            except Exception as cleanup_error:
+                exc.add_note(f"host layer restoration failed: {cleanup_error!r}")
+                kept = pending
+            checkpoint(kept)
+        elif http_url and not previous and recorded:
+            try:
+                recorded = _undo_pending_layer(install.host, host_install, recorded)
+                with _settings_lock(home):
+                    current = _load_install(home, install.install_id) or install
+                    _write_record(
+                        home,
+                        replace(
+                            current,
+                            entries=[_entry_record(entry) for entry in recorded],
+                        ),
+                    )
+            except Exception as cleanup_error:
+                exc.add_note(f"host checkpoint restoration failed: {cleanup_error!r}")
         raise
     return recorded
 
@@ -788,6 +844,7 @@ def connect(
             profile=profile, edition=edition, scope=scope, project_root=project_root
         )
         instance = InstanceRef(host, **detected)
+        resolved_edition = instance.edition or edition
         targets = (instance,)
         if host == "dsh" and instance.profile == "default":
             targets = tuple(replace(instance, profile=name) for name in host_spec.variants)
@@ -802,7 +859,7 @@ def connect(
             org=org_name,
             hooks=hooks,
             profile=profile,
-            edition=edition,
+            edition=resolved_edition,
             instance=instance,
             reconnect_id=reconnect_id,
         )
@@ -811,7 +868,7 @@ def connect(
         candidate_project = project or install.project
         candidate_hooks = install.hooks if hooks is None else hooks
         candidate_profile = profile or install.profile
-        candidate_edition = edition or install.edition
+        candidate_edition = resolved_edition or install.edition
         token = step_token(home, install)
         discovery = discovery_module.ensure_service(home)
         # Confirm before any space ownership/membership is created: a "no" must leave
@@ -893,7 +950,9 @@ def connect(
         )
     except Exception as exc:  # noqa: BLE001 - reported as "incomplete, retry"
         issue = exc.code if isinstance(exc, (BridgeCheckError, ProjectSpaceDenied)) else ""
-        if isinstance(exc, HostConfigConflict):
+        if isinstance(exc, SkillConfigConflict):
+            issue = "skill_config_conflict"
+        elif isinstance(exc, HostConfigConflict):
             issue = "host_config_conflict"
         if install is not None and (confirmed or not was_connected):
             # A pre-confirmation failure on a live reconnect changed nothing; rewriting
@@ -946,6 +1005,7 @@ def _entry_record(entry: EntryRef) -> dict:
         "section": entry.section,
         "layer": entry.layer,
         "created_file": entry.created_file,
+        "created_dirs": [str(path) for path in entry.created_dirs],
         "raw": entry.raw,
         "value": entry.value,
     }
@@ -959,6 +1019,9 @@ def _entry_from_record(record: dict) -> EntryRef:
         raw=str(record.get("raw", "")),
         layer=str(record.get("layer", "mcp")),
         created_file=bool(record.get("created_file", False)),
+        created_dirs=tuple(
+            Path(path) for path in record.get("created_dirs", []) if isinstance(path, str)
+        ),
     )
 
 
@@ -1043,20 +1106,29 @@ def finish_disconnect(
 
 
 def _is_hook_entry(entry: EntryRef) -> bool:
-    return (
-        entry.layer == "hook"
-        or entry.section.startswith("hooks.")
-        or entry.section in {"memory.provider", "plugin"}
-    )
+    return entry.layer == "hook"
+
+
+def _is_skill_entry(entry: EntryRef) -> bool:
+    return entry.layer == "skill"
 
 
 def _rollback_layers(
     host: str, host_install: HostInstall, entries: list[EntryRef]
 ) -> list[EntryRef]:
     kept: list[EntryRef] = []
-    mcp_entries = [entry for entry in entries if not _is_hook_entry(entry)]
+    skill_entries = [entry for entry in entries if _is_skill_entry(entry)]
+    mcp_entries = [
+        entry
+        for entry in entries
+        if not _is_hook_entry(entry) and not _is_skill_entry(entry)
+    ]
     hook_entries = [entry for entry in entries if _is_hook_entry(entry)]
     host_spec = HOSTS[host]
+    if skill_entries and host_spec.skill_writer is not None:
+        kept.extend(host_spec.skill_writer().rollback(host_install, skill_entries))
+    elif skill_entries:
+        kept.extend(skill_entries)
     if hook_entries and host_spec.hook_writer is not None:
         kept.extend(host_spec.hook_writer().rollback(host_install, hook_entries))
     elif hook_entries:
@@ -1064,6 +1136,20 @@ def _rollback_layers(
     if mcp_entries:
         kept.extend(host_spec.mcp_writer().rollback(host_install, mcp_entries))
     return kept
+
+
+def rollback_incomplete_host_write(
+    home: MemoryHome, install: Installation, *, http_url: str = ""
+) -> Installation:
+    """Remove entries recorded before a failed first connection."""
+    current = _load_install(home, install.install_id) or install
+    entries = [_entry_from_record(item) for item in current.entries]
+    kept = _rollback_layers(
+        current.host, _host_install(home, current, http_url=http_url), entries
+    )
+    return _update_record(
+        home, current, entries=[_entry_record(entry) for entry in kept]
+    )
 
 
 def set_hooks(

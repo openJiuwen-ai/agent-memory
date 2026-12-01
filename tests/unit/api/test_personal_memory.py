@@ -1,6 +1,7 @@
 """个人查询绑定不会跳过 MemoryAPI 授权。"""
 
 from datetime import UTC, date, datetime, time, timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
@@ -14,7 +15,11 @@ from jiuwen_memory.api import (
     ViewBudget,
     read_personal_record,
 )
-from jiuwen_memory.api.personal_memory import PersonalScopeBinding, search_personal_records
+from jiuwen_memory.api.personal_memory import (
+    PERSONAL_PROJECT_SPACE,
+    PersonalScopeBinding,
+    search_personal_records,
+)
 from jiuwen_memory.common.errors import (
     BackendError,
     ConflictError,
@@ -210,6 +215,101 @@ def test_agent_personal_view_checks_author_in_a_scope_without_user():
         assert sum(page.overview.daily_counts) == sum(page.overview.source_counts.values()) == 1
         with pytest.raises(PermissionDeniedError):
             read_personal_record(runtime.api, scope, other.id, security=agent)
+    finally:
+        runtime.close()
+
+
+def test_personal_bindings_select_all_authors_in_one_shared_space():
+    from jiuwen_memory.api.memory_api_impl.query_ops import QueryOpsMixin
+
+    project = Scope(org="local", space="project")
+    other = Scope(org="local", space="other")
+    candidates = [
+        PersonalScopeBinding(project, "agent:one"),
+        PersonalScopeBinding(other, "agent:two"),
+    ]
+    query_ops = Mock()
+    getattr(query_ops, "_personal_candidates").return_value = candidates
+    security = SimpleNamespace(
+        auth=SimpleNamespace(actor=Scope(org="local", agent="caller")),
+        attributes={PERSONAL_PROJECT_SPACE: "project"},
+    )
+
+    selected = getattr(QueryOpsMixin, "_personal_bindings")(query_ops, security, "project")
+
+    assert selected == [PersonalScopeBinding(project)]
+
+
+def test_personal_space_does_not_drop_author_filter_for_unbound_identity():
+    from jiuwen_memory.api.memory_api_impl.query_ops import QueryOpsMixin
+
+    project = Scope(org="local", space="project")
+    query_ops = Mock()
+    getattr(query_ops, "_personal_candidates").return_value = [
+        PersonalScopeBinding(project, "agent:one")
+    ]
+    security = SimpleNamespace(
+        auth=SimpleNamespace(actor=Scope(org="local", space="project", agent="caller")),
+        attributes={},
+    )
+
+    selected = getattr(QueryOpsMixin, "_personal_bindings")(query_ops, security, "project")
+
+    assert selected == [PersonalScopeBinding(project, "agent:one")]
+
+
+def test_project_bound_portal_reads_records_from_multiple_authors():
+    from jiuwen_memory.api import (
+        SpaceSpec,
+        assemble_runtime,
+        internal_context,
+        new_request_context,
+    )
+    from jiuwen_memory.common.security.types import Role, Surface
+    from jiuwen_memory.config import Config
+    from tests.support.scoped_authenticator import ScopedAuthenticator
+
+    components = (
+        "ingestor", "retriever", "evolver", "index_builder", "classifier", "scheduler", "policy",
+    )
+    config = Config.from_dict({
+        "engine": {
+            "default": {
+                "target": "cloud",
+                "params": dict.fromkeys(components, "default"),
+            },
+        },
+    })
+    runtime = assemble_runtime(config=config)
+    try:
+        project = Scope(org="local", space="project")
+        first = internal_context(
+            ScopedAuthenticator(Scope(org="local", agent="first"), role=Role.ROOT)
+        )
+        second = internal_context(
+            ScopedAuthenticator(Scope(org="local", agent="second"), role=Role.ROOT)
+        )
+        runtime.api.create_space(
+            SpaceSpec(
+                org=project.org,
+                space=project.space,
+                owner=Scope(org=project.org, agent="first"),
+            ),
+            security=first,
+        )
+        runtime.api.add("first note", project, security=first)
+        runtime.api.add("second note", project, security=second)
+        portal = new_request_context(
+            second.auth,
+            surface=Surface.INTERNAL,
+            attributes={PERSONAL_PROJECT_SPACE: "project"},
+        )
+
+        page = runtime.api.list(
+            security=portal, extensions={"personal": {"space": "project"}}
+        )
+
+        assert {unit.content for unit in page.items} == {"first note", "second note"}
     finally:
         runtime.close()
 

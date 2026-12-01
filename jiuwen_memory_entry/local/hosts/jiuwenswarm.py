@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 
 from jiuwen_memory_entry.local.hosts import EntryRef, HostInstall, atomic_host_text
+from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text
 
 
 def swarm_config() -> Path | None:
@@ -73,6 +74,7 @@ class JiuwenSwarmWriter:
                 )
             ]
         data = _read_config(config)
+        before = read_text(config)
         previous = copy.deepcopy(
             ((data.get("memory") or {}).get("builtin") or {}).get("jiuwen")
         )
@@ -80,6 +82,10 @@ class JiuwenSwarmWriter:
         written = dict(snippet["memory"]["builtin"]["jiuwen"])
         data = _deep_merge(data, snippet)
         _write_config(config, data)
+        snapshot = FileSnapshot(
+            config.absolute(), before, read_text(config) or "",
+            config.with_name(config.name + ".lock"),
+        )
         return [
             EntryRef(
                 path=config.absolute(),
@@ -87,6 +93,7 @@ class JiuwenSwarmWriter:
                 value={"previous": previous, "written": written,
                        "install_id": install.install_id},
                 raw=install.install_id,
+                snapshots=(snapshot,),
             )
         ]
 

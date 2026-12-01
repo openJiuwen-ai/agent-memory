@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import shutil
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 from jiuwen_memory_entry.local.hosts import (
@@ -50,6 +50,7 @@ class HostSpec:
     capabilities: HostCapabilities
     mcp_writer: Callable[[], HostWriter]
     hook_writer: Callable[[], HookWriter] | None = None
+    skill_writer: Callable[[], HostWriter] | None = None
     default_hooks: bool = False
     native_hooks: bool = False
     manual_ok: bool = False
@@ -88,17 +89,11 @@ def _hermes_instance(profile: str = "", **_kwargs) -> dict:
 def _workbuddy_instance(
     edition: str = "", scope: str = "", project_root: str = "", **_kwargs
 ) -> dict:
-    from jiuwen_memory_entry.local.hosts.workbuddy import detect_workbuddy
+    from jiuwen_memory_entry.local.hosts.workbuddy import workbuddy_instance
 
-    layout = detect_workbuddy(project_root or None, edition)
-    return {
-        "config_root": str((layout.home or Path.home()).resolve()),
-        "edition": edition or layout.edition,
-        "scope": scope or "user",
-        "project_root": str(Path(project_root).expanduser().resolve())
-        if project_root
-        else "",
-    }
+    return workbuddy_instance(
+        edition=edition, scope=scope, project_root=project_root,
+    )
 
 
 def _swarm_instance(**_kwargs) -> dict:
@@ -235,11 +230,18 @@ def _probe_dsh(view: PathView) -> list[ProbeResult]:
         )
     desktop = home / "profiles" / "desktop"
     if desktop not in directories and _config_target(view, desktop / "cordis.patch.yml"):
-        exe = desktop_first_launch(home)
-        if exe:
-            results.append(_recognized(
-                "dsh", _dsh_instance(profile="desktop"), home, (), (exe,), memory_roots=()
-            ))
+        executable = desktop_first_launch(home)
+        if executable:
+            results.append(
+                _recognized(
+                    "dsh",
+                    _dsh_instance(profile="desktop"),
+                    home,
+                    (),
+                    (executable,),
+                    memory_roots=(),
+                )
+            )
     if not results and root:
         return [_recognized("dsh", _dsh_instance(), root, importable)]
     return results
@@ -285,88 +287,78 @@ def _probe_hermes(view: PathView) -> list[ProbeResult]:
 
 def workbuddy_homes() -> tuple[tuple[str, Path], ...]:
     """User-level home of each WorkBuddy edition."""
-    from jiuwen_memory_entry.local.hosts.workbuddy import workbuddy_home
-
-    return (
-        ("community", workbuddy_home("community")),
-        ("enterprise", workbuddy_home("enterprise")),
+    from jiuwen_memory_entry.local.hosts.workbuddy import (
+        workbuddy_homes as configured_workbuddy_homes,
     )
+
+    return configured_workbuddy_homes()
 
 
 def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
     from jiuwen_memory_entry.local.hosts import windows_desktop
 
     importable = _importable("workbuddy")
-    results: list[ProbeResult] = []
-    for edition, home in workbuddy_homes():
-        if not view.within_roots(home):
-            continue
-        if edition == "community" and not _config_target(view, home / "mcp.json"):
-            continue
-        user_types = importable
-        if edition == "enterprise" and view.is_file(home):
-            root = home.resolve()
-            found = (root,)
-            memory_roots: tuple[str, ...] = ()
-        else:
-            root = _visible_dir(view, home)
-            found = _present(view, home, _WORKBUDDY_MARKERS) if root else ()
-            memory_roots = (str(root),) if root else ()
-            if edition == "community" and not found:
-                exe = windows_desktop.first_launch_executable("workbuddy", home)
-                if exe:
-                    found = (exe,)
-                    root = home.resolve()
-                    memory_roots = ()
-                    user_types = ()
-            if not root:
-                continue
-        instance = {
-            "config_root": str(root),
-            "edition": edition,
-            "scope": "user",
-            "project_root": "",
-        }
-        results.append(
-            _recognized(
-                "workbuddy",
-                instance,
-                root,
-                user_types,
-                found,
-                memory_roots,
-            )
-        )
-    projects: list[Path] = []
+    editions = workbuddy_homes()
+    projects: dict[str, list[str]] = {edition: [] for edition, _home in editions}
+    project_markers = {"community": ".workbuddy", "enterprise": ".codebuddy"}
     for extra in view.extra_roots:
-        for directory in view.walk_for(extra, ".workbuddy"):
-            memory = directory / ".workbuddy" / "memory"
-            if view.is_dir(memory):
-                projects.append(memory)
-    if not projects:
-        return results
-    roots = tuple(str(directory) for directory in projects)
-    if not results:
-        return [
+        for edition, marker in project_markers.items():
+            for directory in view.walk_for(extra, marker):
+                memory = directory / marker / "memory"
+                if view.is_dir(memory):
+                    projects[edition].append(str(memory))
+
+    results: list[ProbeResult] = []
+    for edition, home in editions:
+        root = _visible_dir(view, home)
+        evidence = []
+        if root is not None:
+            for name in _WORKBUDDY_MARKERS:
+                path = home / name
+                visible = (
+                    view.is_file(path)
+                    if name in {"mcp.json", ".mcp.json"}
+                    else view.is_file(path) or view.is_dir(path)
+                )
+                if visible:
+                    evidence.append(str(path))
+        elif edition == "community":
+            executable = windows_desktop.first_launch_executable("workbuddy", home)
+            if executable:
+                evidence.append(str(executable))
+        if root is None and not evidence and not projects[edition]:
+            continue
+        first_launch = root is None and bool(evidence)
+        memory_roots = (
+            ((str(root),) if root is not None else ()) + tuple(projects[edition])
+        )
+        results.append(
             ProbeResult(
                 host="workbuddy",
-                instance=dict(_NO_USER_INSTANCE),
-                evidence=roots,
-                memory_roots=roots,
-                importable=importable,
-                state="suspected",
-                reason="project memory found but no user-level WorkBuddy",
+                instance={
+                    "config_root": str(
+                        (root or home).expanduser().resolve()
+                    ),
+                    "edition": edition,
+                    "scope": "user",
+                    "project_root": "",
+                },
+                evidence=tuple(evidence) or memory_roots,
+                memory_roots=memory_roots,
+                importable=importable if root is not None else (),
+                state="found" if evidence else "suspected",
+                reason=(
+                    "first-launch configuration will be created on connect"
+                    if first_launch
+                    else (
+                        "project memory found but no user-level WorkBuddy"
+                        if projects[edition] and not evidence
+                        else ""
+                    )
+                ),
             )
-        ]
-    found = [result for result in results if result.state == "found"]
-    if len(found) != 1:
-        return results
-    owner = found[0]
-    return [
-        replace(result, memory_roots=(*result.memory_roots, *roots), importable=importable)
-        if result is owner else result
-        for result in results
-    ]
+        )
+    return results
 
 
 def _build_specs() -> dict[str, HostSpec]:
@@ -380,6 +372,7 @@ def _build_specs() -> dict[str, HostSpec]:
         HermesMcpWriter,
     )
     from jiuwen_memory_entry.local.hosts.jiuwenswarm import JiuwenSwarmWriter
+    from jiuwen_memory_entry.local.hosts.skill import MemorySkillWriter
     from jiuwen_memory_entry.local.hosts.workbuddy import (
         WorkBuddyHookWriter,
         WorkBuddyMcpWriter,
@@ -388,21 +381,23 @@ def _build_specs() -> dict[str, HostSpec]:
     specs = {
         "codex": HostSpec(
             "codex", CAPABILITIES["codex"], CodexMcpWriter, CodexHookWriter,
-            default_hooks=True, instance=_codex_instance, probe=_probe_codex,
+            skill_writer=MemorySkillWriter, default_hooks=True,
+            instance=_codex_instance, probe=_probe_codex,
         ),
         "dsh": HostSpec(
             "dsh", CAPABILITIES["dsh"], DshMcpWriter, DshHookWriter,
-            instance=_dsh_instance, upgrade_instance=_dsh_upgrade, probe=_probe_dsh,
-            variants=PROFILES,
+            skill_writer=MemorySkillWriter, instance=_dsh_instance,
+            upgrade_instance=_dsh_upgrade, probe=_probe_dsh, variants=PROFILES,
         ),
         "hermes": HostSpec(
             "hermes", CAPABILITIES["hermes"], HermesMcpWriter, HermesHookWriter,
-            instance=_hermes_instance, probe=_probe_hermes,
+            skill_writer=MemorySkillWriter, instance=_hermes_instance, probe=_probe_hermes,
             variants=("default",),
         ),
         "workbuddy": HostSpec(
             "workbuddy", CAPABILITIES["workbuddy"], WorkBuddyMcpWriter,
-            WorkBuddyHookWriter, instance=_workbuddy_instance, probe=_probe_workbuddy,
+            WorkBuddyHookWriter, skill_writer=MemorySkillWriter,
+            instance=_workbuddy_instance, probe=_probe_workbuddy,
             variants=("community", "enterprise"),
         ),
         "jiuwenswarm": HostSpec(

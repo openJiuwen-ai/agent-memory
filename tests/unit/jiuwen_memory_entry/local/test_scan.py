@@ -266,25 +266,21 @@ def test_dsh_shared_sessions_note_keeps_missing_cli_reason(homes, monkeypatch):
     ), "the sharing note must not hide the hook limitation"
 
 
-def test_workbuddy_editions_are_separate_instances(homes):
+def test_workbuddy_directories_are_independent_instances(homes):
     _touch(homes.workbuddy / "USER.md")
     _touch(homes.codebuddy / ".mcp.json")
-    results = _host(probe_all(_ALLOWED), "workbuddy")
-    assert [result.instance["edition"] for result in results] == ["community", "enterprise"]
-    assert {result.state for result in results} == {"found"}, "homes with markers must be found"
-    community, enterprise = results
-    assert community.instance["config_root"] == str(homes.workbuddy.resolve())
-    assert enterprise.instance["config_root"] == str(homes.codebuddy.resolve())
-    assert {result.instance["scope"] for result in results} == {"user"}, (
-        "editions default to user scope"
-    )
+    community, enterprise = _host(probe_all(_ALLOWED), "workbuddy")
+    assert {community.state, enterprise.state} == {"found"}
+    assert {
+        community.instance["edition"]: community.instance["config_root"],
+        enterprise.instance["edition"]: enterprise.instance["config_root"],
+    } == {
+        "community": str(homes.workbuddy.resolve()),
+        "enterprise": str(homes.codebuddy.resolve()),
+    }
+    assert community.instance["scope"] == enterprise.instance["scope"] == "user"
     assert community.evidence == (str((homes.workbuddy / "USER.md").resolve()),)
     assert enterprise.evidence == (str((homes.codebuddy / ".mcp.json").resolve()),)
-    assert community.memory_roots == (str(homes.workbuddy.resolve()),)
-    assert enterprise.memory_roots == (str(homes.codebuddy.resolve()),)
-    assert len({instance_key(result.host, result.instance) for result in results}) == 2, (
-        "editions must map to distinct instance keys"
-    )
 
 
 def test_directory_without_markers_is_suspected(homes):
@@ -316,6 +312,24 @@ def test_dsh_without_command_still_supports_mcp_probe(homes, monkeypatch):
     assert result.state == "found"
     assert result.reason == "dsh command not found; hook installation is unavailable"
     assert result.instance["profile"] == "desktop"
+
+
+def test_dsh_first_launch_is_connectable_without_creating_the_profile(homes, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+
+    executable = homes.root / "Program Files" / "DSH" / "DSH.exe"
+    monkeypatch.setattr(
+        windows_desktop,
+        "first_launch_executable",
+        lambda host, directory: executable,
+    )
+
+    (result,) = _host(probe_all(_ALLOWED), "dsh")
+
+    assert result.state == "found"
+    assert result.instance["profile"] == "desktop"
+    assert result.evidence == (str(executable),)
+    assert not (homes.dsh / "profiles" / "desktop").exists()
 
 
 def test_symlink_escaping_root_is_not_followed(homes, link_directory):
@@ -383,41 +397,36 @@ def test_workbuddy_project_memory_joins_user_instance(homes):
     ), "project memory must join the user-level instance as a candidate source root"
 
 
-def test_workbuddy_project_memory_is_not_guessed_when_two_editions_are_found(homes):
+def test_workbuddy_project_memory_joins_only_its_edition(homes):
     _touch(homes.workbuddy / "USER.md")
     _touch(homes.codebuddy / ".mcp.json")
     project = homes.projects / "svc"
     _project_memory(project)
     grant = ScanGrant(allowed=True, extra_dirs=(str(homes.projects),))
     community, enterprise = _host(probe_all(grant), "workbuddy")
-    assert [result.instance["edition"] for result in (community, enterprise)] == [
-        "community",
-        "enterprise",
-    ], "two user-level editions stay two instances"
     project_root = str((project / ".workbuddy" / "memory").resolve())
-    assert community.memory_roots == (str(homes.workbuddy.resolve()),)
-    assert enterprise.memory_roots == (str(homes.codebuddy.resolve()),)
-    assert project_root not in (*community.memory_roots, *enterprise.memory_roots), (
-        "two found editions make project ownership ambiguous"
+    assert community.memory_roots == (
+        str(homes.workbuddy.resolve()),
+        project_root,
     )
+    assert enterprise.memory_roots == (str(homes.codebuddy.resolve()),)
 
 
-def test_workbuddy_project_memory_joins_the_only_found_edition(homes):
-    home = homes.workbuddy
-    home.mkdir()
+def test_workbuddy_project_memory_does_not_create_an_enterprise_instance(homes):
+    homes.workbuddy.mkdir()
     _touch(homes.codebuddy / "mcp.json")
     project = homes.projects / "svc"
     _project_memory(project)
     grant = ScanGrant(allowed=True, extra_dirs=(str(homes.projects),))
 
     community, enterprise = _host(probe_all(grant), "workbuddy")
-
     assert community.state == "suspected"
     assert enterprise.state == "found"
-    assert enterprise.memory_roots == (
-        str(homes.codebuddy.resolve()),
+    assert community.memory_roots == (
+        str(homes.workbuddy.resolve()),
         str((project / ".workbuddy" / "memory").resolve()),
-    ), "the project source belongs to the only unambiguous found instance"
+    )
+    assert enterprise.memory_roots == (str(homes.codebuddy.resolve()),)
 
 
 def test_codex_auth_json_is_valid_installation_evidence(homes):
@@ -438,6 +447,25 @@ def test_workbuddy_new_install_files_are_valid_evidence(homes):
     (result,) = _host(probe_all(_ALLOWED), "workbuddy")
 
     assert result.state == "found"
+
+
+def test_workbuddy_first_launch_is_connectable_without_creating_files(homes, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+
+    executable = homes.root / "Program Files" / "WorkBuddy" / "WorkBuddy.exe"
+    monkeypatch.setattr(
+        windows_desktop,
+        "first_launch_executable",
+        lambda host, home: executable,
+    )
+
+    (result,) = _host(probe_all(_ALLOWED), "workbuddy")
+
+    assert result.state == "found"
+    assert result.instance["edition"] == "community"
+    assert result.instance["config_root"] == str(homes.workbuddy.resolve())
+    assert result.evidence == (str(executable),)
+    assert not homes.workbuddy.exists(), "scan must not create the first-launch directory"
 
 
 def test_host_specific_environment_variables_resolve_the_same_config_root(
@@ -477,10 +505,7 @@ def test_hermes_home_uses_windows_local_appdata(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("custom", [False, True])
-def test_workbuddy_enterprise_single_file_is_scanned(homes, monkeypatch, custom):
-    from jiuwen_memory_entry.local.hosts import HostInstall
-    from jiuwen_memory_entry.local.hosts.workbuddy import WorkBuddyMcpWriter
-
+def test_workbuddy_legacy_single_file_is_not_supported(homes, monkeypatch, custom):
     monkeypatch.delenv("JIUWEN_CODEBUDDY_HOME")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: homes.root))
     config = homes.root / ("my-client.json" if custom else ".codebuddy.json")
@@ -489,18 +514,8 @@ def test_workbuddy_enterprise_single_file_is_scanned(homes, monkeypatch, custom)
     original = '{"mcpServers": {"other": {"command": "other"}}}'
     config.write_text(original, encoding="utf-8")
 
-    (enterprise,) = _host(probe_all(_ALLOWED), "workbuddy")
-    assert enterprise.instance["edition"] == "enterprise"
-    assert enterprise.state == "found"
-    assert enterprise.instance["config_root"] == str(config.resolve())
-    assert enterprise.memory_roots == ()
+    assert not _host(probe_all(_ALLOWED), "workbuddy")
     assert config.read_text(encoding="utf-8") == original
-
-    install = HostInstall("enterprise", "workbuddy", "client", "p", edition="enterprise")
-    writer = WorkBuddyMcpWriter()
-    (entry,) = writer.merge(install)
-    assert entry.path == config and writer.verify(install)
-    assert writer.rollback(install, [entry]) == []
 
 
 def test_workbuddy_project_root_excludes_project_user_md(homes):

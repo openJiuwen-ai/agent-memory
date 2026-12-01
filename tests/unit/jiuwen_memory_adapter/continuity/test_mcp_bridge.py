@@ -12,11 +12,16 @@ import pytest
 
 from jiuwen_memory_adapter.continuity import tool_schemas
 from jiuwen_memory_adapter.continuity.client import ContinuityClient
-from jiuwen_memory_adapter.continuity.mcp import _check_task_operation, schemas_for
+from jiuwen_memory_adapter.continuity.mcp import (
+    _apply_local_scope,
+    _check_task_operation,
+    schemas_for,
+)
 
 pytestmark = pytest.mark.unit
 
 LOCAL = SimpleNamespace(connector_id="mine")
+LOCAL_SCOPE = {"org": "local", "space": "hook-project"}
 
 
 class FakeClient:
@@ -77,6 +82,68 @@ def test_tool_schemas_include_add_and_search():
     assert "agent_memory_add" not in base
 
 
+def test_local_schemas_hide_scope_and_describe_the_installation():
+    schemas = {
+        schema["name"]: schema
+        for schema in schemas_for("local", local_scope=LOCAL_SCOPE)
+    }
+    assert "scope" not in schemas["agent_memory_add"]["parameters"]["properties"]
+    assert "scope" not in schemas["agent_memory_continuity_task"]["parameters"]["properties"]
+    assert "scope" not in schemas["agent_memory_continuity_relation"]["parameters"][
+        "properties"
+    ]
+    assert "scope" not in schemas["agent_memory_continuity_recover"]["parameters"]["properties"]
+    assert "context" not in schemas["agent_memory_search"]["parameters"]["properties"]
+    assert schemas["agent_memory_add"]["parameters"]["required"] == ["content"]
+    assert schemas["agent_memory_search"]["parameters"]["required"] == ["query"]
+    for name in ("agent_memory_add", "agent_memory_search"):
+        assert (
+            "org=local, space=hook-project" in schemas[name]["description"]
+        ), schemas[name]["description"]
+        assert "managed automatically" in schemas[name]["description"]
+
+
+def test_local_scope_is_injected_without_mutating_arguments():
+    add_arguments = {"content": "remember this"}
+    assert _apply_local_scope(
+        "agent_memory_add", add_arguments, LOCAL_SCOPE
+    ) == {"content": "remember this", "scope": LOCAL_SCOPE}
+    assert add_arguments == {"content": "remember this"}
+
+    search_arguments = {"query": "remember"}
+    assert _apply_local_scope(
+        "agent_memory_search", search_arguments, LOCAL_SCOPE
+    ) == {"query": "remember", "context": {"scope": LOCAL_SCOPE}}
+    assert search_arguments == {"query": "remember"}
+
+
+def test_local_scope_rejects_caller_supplied_scope_and_search_context():
+    with pytest.raises(ValueError, match="scope is managed automatically"):
+        _apply_local_scope(
+            "agent_memory_add",
+            {"content": "x", "scope": {"org": "other", "space": "project"}},
+            LOCAL_SCOPE,
+        )
+    with pytest.raises(ValueError, match="context is managed automatically"):
+        _apply_local_scope(
+            "agent_memory_search",
+            {"query": "x", "context": {"scope": {"org": "other", "space": "project"}}},
+            LOCAL_SCOPE,
+        )
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "agent_memory_continuity_task",
+        "agent_memory_continuity_relation",
+        "agent_memory_continuity_recover",
+    ),
+)
+def test_local_scope_is_injected_for_every_scope_tool(name):
+    assert _apply_local_scope(name, {}, LOCAL_SCOPE) == {"scope": LOCAL_SCOPE}
+
+
 def _client(handler):
     return ContinuityClient(
         "http://127.0.0.1:1", "token", transport=httpx.MockTransport(handler)
@@ -111,10 +178,20 @@ def test_add_accepts_a_top_level_array_response():
 
 def test_remote_mode_tool_list_is_unchanged():
     remote = {schema["name"] for schema in schemas_for("remote")}
-    local = {schema["name"] for schema in schemas_for("local")}
+    local = {schema["name"] for schema in schemas_for("local", local_scope=LOCAL_SCOPE)}
     assert "agent_memory_add" not in remote and "agent_memory_search" not in remote
     assert {"agent_memory_add", "agent_memory_search"} <= local
     assert remote == {schema["name"] for schema in tool_schemas()}
+
+
+def test_remote_schemas_still_require_scope():
+    schemas = {schema["name"]: schema for schema in schemas_for("remote")}
+    assert "agent_memory_add" not in schemas
+    assert schemas["agent_memory_continuity_task"]["parameters"]["required"] == [
+        "scope",
+        "request",
+    ]
+    assert schemas["agent_memory_continuity_recover"]["parameters"]["required"] == ["scope"]
 
 
 def test_unbind_lookup_failure_says_lookup_failed():

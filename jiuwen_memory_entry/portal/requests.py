@@ -4,6 +4,7 @@
 from dataclasses import replace
 
 from jiuwen_memory.api import (
+    PERSONAL_PROJECT_SPACE,
     ConflictError,
     Context,
     EvolveMode,
@@ -258,14 +259,50 @@ def _require_active_record(api, scope, unit_id, security):
         raise ConflictError(message="memory is no longer active")
 
 
-def _bind_personal_portal_context(security: RequestSecurityContext) -> RequestSecurityContext:
+def _bind_personal_portal_context(
+    security: RequestSecurityContext, write_scope
+) -> RequestSecurityContext:
     """Mark an HTTP request after the Portal entry point validates its browser session."""
     if security.surface is not Surface.HTTP or not security.has_valid_origin():
         raise PermissionDeniedError(message="invalid personal Portal request context")
+    attributes = {**security.attributes, "personal.portal": "true"}
+    if write_scope is not None and write_scope.space:
+        attributes[PERSONAL_PROJECT_SPACE] = write_scope.space
     return new_request_context(
         security.auth, surface=security.surface, peer=security.peer, request_id=security.request_id,
-        attributes={**security.attributes, "personal.portal": "true"},
+        attributes=attributes,
     )
+
+
+def _with_personal_space(payload, write_scope):
+    """Use only the verified Portal binding to select the shared personal view."""
+    if write_scope is None or not write_scope.space or not isinstance(payload, dict):
+        return payload
+    updated = dict(payload)
+    extensions = payload.get("extensions")
+    if isinstance(extensions, dict) and isinstance(extensions.get("personal"), dict):
+        updated["extensions"] = {
+            **extensions,
+            "personal": {**extensions["personal"], "space": write_scope.space},
+        }
+    context = payload.get("context")
+    if isinstance(context, dict):
+        context_extensions = context.get("extensions")
+        if (
+            isinstance(context_extensions, dict)
+            and isinstance(context_extensions.get("personal"), dict)
+        ):
+            updated["context"] = {
+                **context,
+                "extensions": {
+                    **context_extensions,
+                    "personal": {
+                        **context_extensions["personal"],
+                        "space": write_scope.space,
+                    },
+                },
+            }
+    return updated
 
 
 def invoke_agent_mcp(api, verb, payload, security, *, source_app: str):
@@ -351,7 +388,9 @@ def invoke_browser_api(
         return {"available": True, **result}
 
     if verb in {"list", "search", "get", "update", "batch_update", "delete"}:
-        security = _bind_personal_portal_context(security)
+        security = _bind_personal_portal_context(security, write_scope)
+    if verb in {"list", "search"}:
+        payload = _with_personal_space(payload, write_scope)
 
     if verb == "list":
         if (

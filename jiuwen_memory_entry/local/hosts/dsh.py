@@ -28,9 +28,10 @@ from jiuwen_memory_entry.local.hosts import (
     configured_host_home,
     windows_desktop,
 )
+from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text
 from jiuwen_memory_entry.local.locks import file_lock
 
-PROFILES = ("desktop", "dsh-tui")
+PROFILES = ("desktop", "dsh-tui", "web")
 PACKAGE = "@jiuwen/dsh-memory"
 MCP_PLUGIN = "@deepseek-ai/dsh-mcp-client"
 
@@ -55,9 +56,7 @@ def _path() -> Path:
 
 
 def _run(args: list[str], root: Path, *, timeout: int = 30) -> subprocess.CompletedProcess | None:
-    executable = shutil.which("dsh")
-    if executable is None:
-        return None
+    executable = shutil.which("dsh") or "dsh"
     try:
         return subprocess.run(
             [executable, *args], capture_output=True, text=True, timeout=timeout, check=False,
@@ -103,7 +102,16 @@ def _plugin_listed(profile: str, root: Path) -> bool | None:
 
 
 def _profiles(install: HostInstall) -> tuple[str, ...]:
-    return PROFILES if install.profile in {"", "default"} else (install.profile,)
+    return _profile_dirs(install.profile)
+
+
+def _profile_dirs(profile: str = "") -> tuple[str, ...]:
+    names = PROFILES if profile in {"", "default"} else (profile,)
+    base = dsh_home() / "profiles"
+    found = tuple(name for name in names if (base / name).is_dir())
+    if not found:
+        raise ValueError(f"no DSH profiles found under {base}")
+    return found
 
 
 def _plugin_records(path: Path) -> dict[str, dict]:
@@ -111,23 +119,25 @@ def _plugin_records(path: Path) -> dict[str, dict]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    if isinstance(data, dict):
-        if isinstance(data.get("install_id"), str):
-            return {data["install_id"]: data}
-        records = data.get("installations")
-        if isinstance(records, dict) and all(
-            isinstance(v, dict) and v.get("install_id") == k for k, v in records.items()
-        ):
-            return records
-    raise ValueError(f"{path}: invalid DSH plugin installation record")
+    if not isinstance(data, dict) or set(data) != {"installations"}:
+        raise ValueError(f"{path}: invalid DSH plugin installation record")
+    records = data["installations"]
+    if not isinstance(records, dict) or any(
+        not isinstance(value, dict)
+        or value.get("install_id") != install_id
+        or not isinstance(value.get("profiles"), list)
+        or not isinstance(value.get("added_profiles"), list)
+        for install_id, value in records.items()
+    ):
+        raise ValueError(f"{path}: invalid DSH plugin installation record")
+    return records
 
 
 def _save_plugins(path: Path, records: dict[str, dict]) -> None:
     if not records:
         path.unlink(missing_ok=True)
         return
-    data = next(iter(records.values())) if len(records) == 1 else {"installations": records}
-    atomic_host_text(path, json.dumps(data, indent=2) + "\n")
+    atomic_host_text(path, json.dumps({"installations": records}, indent=2) + "\n")
 
 
 def _dsh_lock(path: Path):
@@ -142,9 +152,10 @@ class DshWriter:
     @staticmethod
     def merge(install: HostInstall) -> list[EntryRef]:
         path = _path()
-        path.parent.mkdir(parents=True, exist_ok=True)
         profiles = _profiles(install)
+        path.parent.mkdir(parents=True, exist_ok=True)
         with _dsh_lock(path):
+            before = read_text(path)
             records = _plugin_records(path)
             for owner, record in records.items():
                 if owner != install.install_id and set(record.get("profiles", PROFILES)) & set(
@@ -167,7 +178,14 @@ class DshWriter:
                 records[install.install_id] = record
                 _save_plugins(path, records)
                 return EntryRef(
-                    path=path, section="plugin", value=record, raw=PACKAGE, layer="hook"
+                    path=path, section="plugin", value=record, raw=PACKAGE, layer="hook",
+                    snapshots=(
+                        FileSnapshot(
+                            path, before, read_text(path) or "",
+                            path.with_name(path.name + ".lock"),
+                        ),
+                    ),
+                    restore_side_effects=True,
                 )
 
             newly_added = []
@@ -208,32 +226,34 @@ class DshWriter:
         if not entries:
             return []
         path = entries[0].path
-        if not path.exists():
-            # A missing receipt does not establish that DSH removed the plugin.
+        saved = entries[0].value
+        # Older markers predate added_profiles; their plugin ownership is unknown.
+        if not isinstance(saved, dict):
             return list(entries)
         with _dsh_lock(path):
-            try:
-                records = _plugin_records(path)
-            except (OSError, ValueError):
-                return list(entries)
-            saved = entries[0].value
-            if records.get(install.install_id) != saved:
-                return list(entries)
-            # Older markers predate added_profiles and cover the original installation.
-            profiles = saved.get("added_profiles", saved.get("profiles", _profiles(install)))
+            profiles = saved.get("added_profiles", [])
             remaining = []
             for name in profiles:
                 if _plugin_removed(name, path.parent):
                     continue
                 if _plugin_listed(name, path.parent) is not False:
                     remaining.append(name)
-            if remaining:
-                record = {**saved, "added_profiles": remaining}
-                records[install.install_id] = record
+            records = {}
+            if path.exists():
+                try:
+                    records = _plugin_records(path)
+                except (OSError, ValueError):
+                    return list(entries)
+            if records.get(install.install_id) == saved:
+                if remaining:
+                    record = {**saved, "added_profiles": remaining}
+                    records[install.install_id] = record
+                    _save_plugins(path, records)
+                    return [replace(entries[0], value=record)]
+                del records[install.install_id]
                 _save_plugins(path, records)
-                return [replace(entries[0], value=record)]
-            del records[install.install_id]
-            _save_plugins(path, records)
+            elif remaining:
+                return [replace(entries[0], value={**saved, "added_profiles": remaining})]
         return []
 
 
@@ -308,9 +328,10 @@ class DshMcpWriter:
             for name in names
             if (base / name).is_dir()
         ]
-        if not found and profile in ("", "default", "desktop"):
-            if desktop_first_launch(base.parent):
-                return [("desktop", base / "desktop" / "cordis.patch.yml")]
+        if not found and profile in {"", "default", "desktop"} and desktop_first_launch(
+            dsh_home()
+        ):
+            return [("desktop", base / "desktop" / "cordis.patch.yml")]
         if not found:
             raise ValueError(f"no DSH profiles found under {base}")
         return found
@@ -337,7 +358,10 @@ class DshMcpWriter:
             try:
                 for profile, path in files:
                     original = path.read_bytes() if path.exists() else None
-                    entry = self._merge_profile(install, profile, path, original)
+                    entry = self._merge_profile(
+                        install, profile, path, original,
+                        lock_path.with_name(lock_path.name + ".lock"),
+                    )
                     entries.append(entry)
                     originals.append(original)
             except Exception:
@@ -346,13 +370,13 @@ class DshMcpWriter:
                         atomic_host_bytes(entry.path, original)
                     else:
                         entry.path.unlink(missing_ok=True)
-                        if entry.value["created_profile"]:
+                        if (entry.value or {}).get("created_profile"):
                             with suppress(OSError):
                                 entry.path.parent.rmdir()
                 raise
         return entries
 
-    def _merge_profile(self, install, profile, path, original) -> EntryRef:
+    def _merge_profile(self, install, profile, path, original, lock_path) -> EntryRef:
         created = original is None
         try:
             data = yaml.safe_load(original) if original is not None else []
@@ -367,16 +391,10 @@ class DshMcpWriter:
         patches = _without_plugin(data, install, merging=True)
         # A top-level id only overrides an existing entry. DSH mounts new plugins via insert.
         patches.append({"insert": [plugin]})
-        try:
-            path.parent.mkdir(parents=True)
-            created_profile = True
-        except FileExistsError:
-            if not path.parent.is_dir():
-                raise
-            created_profile = False
+        created_profile = not path.parent.exists()
         try:
             _write_patches(path, patches)
-        except OSError:
+        except Exception:
             if created_profile:
                 with suppress(OSError):
                     path.parent.rmdir()
@@ -394,6 +412,15 @@ class DshMcpWriter:
             raw=install.install_id,
             layer="mcp",
             created_file=created,
+            snapshots=(
+                FileSnapshot(
+                    path,
+                    original.decode("utf-8") if original is not None else None,
+                    read_text(path) or "",
+                    lock_path,
+                ),
+            ),
+            restore_side_effects=created_profile,
         )
 
     def verify(self, install: HostInstall) -> bool:
@@ -436,9 +463,17 @@ class DshMcpWriter:
             return []
         # Each path was recorded as <DSH_HOME>/profiles/<name>/cordis.patch.yml.
         if not any(entry.path.exists() for entry in entries):
+            for entry in entries:
+                DshMcpWriter._remove_created_profile(entry)
             return []
         with _dsh_lock(entries[0].path.parents[2] / "jiuwen-memory-mcp"):
             return DshMcpWriter._rollback_entries(install, entries)
+
+    @staticmethod
+    def _remove_created_profile(entry: EntryRef) -> None:
+        if (entry.value or {}).get("created_profile"):
+            with suppress(OSError):
+                entry.path.parent.rmdir()
 
     @staticmethod
     def _rollback_entries(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
@@ -448,6 +483,7 @@ class DshMcpWriter:
             try:
                 data = yaml.safe_load(path.read_text(encoding="utf-8")) or []
             except FileNotFoundError:
+                DshMcpWriter._remove_created_profile(entry)
                 continue
             except (OSError, yaml.YAMLError):
                 kept.append(entry)
@@ -461,10 +497,7 @@ class DshMcpWriter:
                 continue
             if entry.created_file and not kept_data:
                 path.unlink(missing_ok=True)
-                if (entry.value or {}).get("created_profile"):
-                    # The first client launch adds its own files to the profile.
-                    with suppress(OSError):
-                        path.parent.rmdir()
+                DshMcpWriter._remove_created_profile(entry)
                 continue
             _write_patches(path, kept_data)
         return kept

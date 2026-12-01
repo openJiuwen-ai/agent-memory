@@ -6,10 +6,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import yaml
@@ -17,6 +17,7 @@ import yaml
 from jiuwen_memory.api import LocalTokenStore, Scope, token_digest
 from jiuwen_memory_entry.local import discovery as discovery_module
 from jiuwen_memory_entry.local import install as install_module
+from jiuwen_memory_entry.local import maintenance as maintenance_module
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexMcpWriter
 from jiuwen_memory_entry.local.install import connect, disconnect
@@ -51,6 +52,13 @@ class FakeClient:
         if path == "/v1/get_space":
             key = (payload["org"], payload["space"])
             return (200, {}) if key in self.spaces else (404, {"error": "NotFoundError"})
+        if path == "/local/ensure-membership":
+            key = (payload["org"], payload["space"])
+            member = payload["member"]
+            bucket = self.spaces.setdefault(key, [])
+            if member not in bucket:
+                bucket.append(member)
+            return 200, {"state": "complete", "space": payload["space"]}
         if path == "/v1/create_space":
             spec = payload["spec"]
             key = (spec["org"], spec["space"])
@@ -95,6 +103,7 @@ def home(tmp_path, monkeypatch) -> MemoryHome:
     memory_home = MemoryHome(tmp_path / "home")
     init_home(memory_home, document_root=tmp_path / "docs", model=MODEL)
     monkeypatch.setattr(install_module, "ServiceClient", FakeClient)
+    monkeypatch.setattr(maintenance_module, "ServiceClient", FakeClient)
     monkeypatch.setattr(install_module, "check_bridge", lambda *_: None)
     monkeypatch.setattr(
         install_module.discovery_module, "ensure_service", lambda *a, **k: DISCOVERY
@@ -212,32 +221,18 @@ def test_repeated_hook_enable_keeps_entries_and_disable_removes_them(home, tmp_p
     assert (tmp_path / "codex" / "config.toml").exists()
 
 
-def test_first_connect_creates_space_as_admin_then_demotes(home):
+def test_first_connect_uses_the_local_maintenance_grant(home):
     result = connect(home, "codex", confirm=lambda _text: True)
     assert result.state == "complete", result.message
     assert ("local", "default") in FakeClient.spaces
-    create_calls = [payload for path, payload in FakeClient.calls if path == "/v1/create_space"]
-    assert create_calls, "space was not created"
+    maintenance_calls = [
+        payload for path, payload in FakeClient.calls if path == "/local/ensure-membership"
+    ]
+    assert maintenance_calls, "local space provisioning was not used"
     store = LocalTokenStore(str(home.data_dir / "tokens.db"))
     principal = store.principal_for_install(result.install_id)
     store.close()
     assert principal is not None and principal.role.value == "user"
-    conn = sqlite3.connect(str(home.data_dir / "tokens.db"))
-    try:
-        admins = conn.execute(
-            "SELECT install_id FROM install_tokens WHERE revoked = 0 AND role = 'admin'"
-        ).fetchall()
-    finally:
-        conn.close()
-    assert admins == [], "an active ADMIN token was left behind"
-    conn = sqlite3.connect(str(home.data_dir / "tokens.db"))
-    try:
-        one_off = conn.execute(
-            "SELECT install_id FROM install_tokens WHERE install_id LIKE 'space-admin-%'"
-        ).fetchall()
-    finally:
-        conn.close()
-    assert one_off == [], "the one-off space admin credential was not purged"
 
 
 def test_host_config_not_written_before_status_confirmation(home, tmp_path):
@@ -292,7 +287,9 @@ def test_connect_and_disconnect_preserve_latest_sync_policy(home, monkeypatch):
 def test_concurrent_connects_keep_both_connections(home, tmp_path, monkeypatch):
     from jiuwen_memory_entry.local.hosts.dsh import DshHookWriter, DshMcpWriter
 
-    monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path / "dsh"))
+    dsh_home = tmp_path / "dsh"
+    (dsh_home / "profiles" / "desktop").mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(dsh_home))
     monkeypatch.setattr(DshHookWriter, "merge", lambda self, install: [])
     monkeypatch.setattr(DshHookWriter, "verify", lambda self, install: True)
     monkeypatch.setattr(DshMcpWriter, "merge", lambda self, install: [])
@@ -402,7 +399,7 @@ def test_actor_is_stable_per_install_and_distinct_between_installs():
     assert first.agent.startswith("jiuwenswarm-") and len(first.agent) > len("jiuwenswarm-")
 
 
-def test_host_verify_failure_rolls_back_the_written_entries(home, monkeypatch):
+def test_hook_verify_failure_keeps_the_verified_mcp_layer(home, monkeypatch):
     install = install_module.step_install_id(
         home, "codex", capture="task", project="p", org="local"
     )
@@ -412,8 +409,81 @@ def test_host_verify_failure_rolls_back_the_written_entries(home, monkeypatch):
     from jiuwen_memory_entry.local.hosts.codex import codex_home
 
     assert not (codex_home() / "hooks.json").exists()
-    assert not (codex_home() / "config.toml").exists()
-    assert install_module._load_install(home, install.install_id).entries == []
+    assert (codex_home() / "config.toml").exists()
+    entries = install_module._load_install(home, install.install_id).entries
+    assert [entry["layer"] for entry in entries] == ["mcp", "skill"]
+
+
+def test_mcp_verify_failure_restores_the_pre_merge_config(home, tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts.workbuddy import WorkBuddyMcpWriter
+
+    workbuddy = tmp_path / "workbuddy"
+    workbuddy.mkdir()
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_HOME", str(workbuddy))
+    monkeypatch.setenv("JIUWEN_CODEBUDDY_HOME", str(tmp_path / "codebuddy"))
+    install = install_module.step_install_id(
+        home, "workbuddy", capture="task", project="p", org="local"
+    )
+    install_module.step_hosts(home, install)
+    stored = install_module._load_install(home, install.install_id)
+    assert stored is not None
+    mcp_entry = next(entry for entry in stored.entries if entry["layer"] == "mcp")
+    path = Path(mcp_entry["path"])
+    name = mcp_entry["value"]["name"]
+    launch = mcp_entry["value"]["entry"]
+    legacy = {
+        **launch,
+        "env": {"JIUWEN_MEMORY_INSTALL": install.install_id},
+    }
+    before = json.dumps({"mcpServers": {name: legacy}}, indent=2) + "\n"
+    path.write_text(before, encoding="utf-8")
+    monkeypatch.setattr(WorkBuddyMcpWriter, "verify", lambda *_: False)
+
+    with pytest.raises(Exception, match="configuration"):
+        install_module.step_hosts(home, stored)
+
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_status_retries_a_transient_reload_disconnect(home, monkeypatch):
+    install = install_module.step_install_id(
+        home, "codex", capture="task", project="p", org="local"
+    )
+    calls = []
+
+    def status(_self):
+        calls.append("status")
+        if len(calls) == 1:
+            raise install_module.ServiceUnavailable("connection reset")
+        return {"instance_nonce": DISCOVERY.instance_nonce, "reloading": False}
+
+    monkeypatch.setattr(FakeClient, "status", status)
+
+    result = install_module.step_status(home, install, "token", DISCOVERY)
+
+    assert result["instance_nonce"] == DISCOVERY.instance_nonce
+    assert calls == ["status", "status"]
+
+
+def test_space_probe_waits_for_reload_to_rebind():
+    calls = []
+
+    class Client:
+        @staticmethod
+        def post(path, payload):
+            calls.append((path, payload))
+            if len(calls) == 1:
+                raise install_module.ServiceUnavailable("connection reset")
+            if len(calls) == 2:
+                return 503, {"error": "Reloading"}
+            return 200, {"space": "project"}
+
+    status, body = install_module._post_when_ready(
+        Client(), "/v1/get_space", {"org": "local", "space": "project"}
+    )
+
+    assert (status, body) == (200, {"space": "project"})
+    assert len(calls) == 3
 
 
 def test_failed_hook_merge_preserves_existing_mcp_on_retry(home, tmp_path, monkeypatch):
@@ -435,7 +505,7 @@ def test_create_space_permission_error_has_stable_issue(home, monkeypatch):
     original = FakeClient.post
 
     def post(client, path, payload, **kwargs):
-        if path == "/v1/create_space":
+        if path == "/local/ensure-membership":
             return 403, {"error": "PermissionDeniedError"}
         return original(client, path, payload, **kwargs)
 

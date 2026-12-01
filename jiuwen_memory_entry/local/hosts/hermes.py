@@ -20,6 +20,7 @@ from jiuwen_memory_entry.local.hosts import (
     atomic_host_text,
     configured_host_home,
 )
+from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text
 from jiuwen_memory_entry.local.locks import file_lock
 
 PROVIDER = "jiuwen_memory"
@@ -69,6 +70,7 @@ class HermesMcpWriter:
             timeout=10.0,
             conflict_message="another process is modifying the Hermes config",
         ):
+            before = read_text(path)
             created = not path.exists()
             try:
                 data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -92,11 +94,14 @@ class HermesMcpWriter:
             if servers.get(SERVER) != launch:
                 servers[SERVER] = launch
                 atomic_host_text(path, yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+            after = read_text(path) or ""
+        snapshot = FileSnapshot(path, before, after, path.with_name("config.yaml.lock"))
         return [
             EntryRef(
                 path=path, section=f"{key}.jiuwen-memory",
                 value={"install_id": install.install_id, "entry": launch}, raw=install.install_id,
                 layer="mcp", created_file=created,
+                snapshots=(snapshot,),
             )
         ]
 
@@ -198,6 +203,7 @@ class HermesHookWriter:
             timeout=10.0,
             conflict_message="another process is modifying the Hermes config",
         ):
+            before = read_text(path)
             created_file = False
             try:
                 data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -219,6 +225,8 @@ class HermesHookWriter:
             memory["install_id"] = install.install_id
             memory["profile"] = install.profile
             atomic_host_text(path, yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+            after = read_text(path) or ""
+        snapshot = FileSnapshot(path, before, after, path.with_name("config.yaml.lock"))
         return EntryRef(
             path=path,
             section="memory.provider",
@@ -232,6 +240,7 @@ class HermesHookWriter:
             raw=PROVIDER,
             layer="hook",
             created_file=created_file,
+            snapshots=(snapshot,),
         )
 
     def verify(self, install: HostInstall) -> bool:

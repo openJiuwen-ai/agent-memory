@@ -14,10 +14,11 @@ from jiuwen_memory.api import (
     token_digest,
 )
 from jiuwen_memory_entry.local.home import MemoryHome, _write_private
-from jiuwen_memory_entry.local.hosts import HostConfigConflict
+from jiuwen_memory_entry.local.hosts import HostConfigConflict, SkillConfigConflict
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
     STATE_DISCONNECTED,
+    STATE_INSTALLING,
     ConnectResult,
     InstanceRef,
     _entry_record,
@@ -27,6 +28,7 @@ from jiuwen_memory_entry.local.install import (
     covered_instances,
     finish_disconnect,
     host_directory_matches,
+    rollback_incomplete_host_write,
     step_hosts,
     step_install_id,
 )
@@ -110,17 +112,38 @@ class HttpAgentTarget:
         connected = False
         try:
             tokens.register(install.install_id, token_digest(token), self.owner, Role.USER)
-            try:
-                entries = step_hosts(home, install, http_url=self.url)
-            except (BridgeCheckError, HostConfigConflict) as exc:
-                issue = exc.code if isinstance(exc, BridgeCheckError) else "host_config_conflict"
-                _update_record(home, install, mcp_check=issue)
-                return ConnectResult(install.install_id, "incomplete", issue=issue)
+            entries = step_hosts(home, install, http_url=self.url)
             _update_record(
                 home, install, state=STATE_CONNECTED, mcp_check=VERIFIED,
                 entries=[_entry_record(entry) for entry in entries],
             )
             connected = True
+        except Exception as exc:
+            if isinstance(exc, BridgeCheckError):
+                issue = exc.code
+            elif isinstance(exc, SkillConfigConflict):
+                issue = "skill_config_conflict"
+            elif isinstance(exc, HostConfigConflict):
+                issue = "host_config_conflict"
+            else:
+                issue = "connect_failed"
+            try:
+                current = (
+                    rollback_incomplete_host_write(home, install, http_url=self.url)
+                    if previous is None
+                    else (_load_install(home, install.install_id) or install)
+                )
+                _update_record(
+                    home,
+                    current,
+                    state=STATE_INSTALLING,
+                    mcp_check=issue,
+                )
+            except Exception as cleanup_error:
+                exc.add_note(f"incomplete host write cleanup failed: {cleanup_error!r}")
+            return ConnectResult(
+                install.install_id, "incomplete", issue=issue, message=str(exc)
+            )
         finally:
             try:
                 if not connected:

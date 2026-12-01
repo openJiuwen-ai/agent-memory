@@ -172,6 +172,7 @@ def test_server_build_consumes_only_public_assembly_result(monkeypatch) -> None:
         api = object()
         audit = object()
         security_runtime = entry_security
+        space_maintenance = object()
 
         def __init__(self) -> None:
             self.events = events

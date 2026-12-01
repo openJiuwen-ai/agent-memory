@@ -135,6 +135,7 @@ from jiuwen_memory.storage.watchdog import Watchdog, WatchdogProducer
 from ..access_security import _build_security_runtime
 from ..memory_api import MemoryAPI
 from .local_memory_api import LocalMemoryAPI
+from .space_maintenance import SpaceMaintenancePort
 
 logger = get_logger(__name__)
 
@@ -365,6 +366,11 @@ class ServerRuntime(MemoryRuntime, Protocol):
         """返回与 API 业务审计同源的入口审计器。"""
         ...
 
+    @property
+    def space_maintenance(self) -> SpaceMaintenancePort:
+        """返回只在 Server 装配根创建的窄空间维护能力。"""
+        ...
+
 
 class ManagedServerRuntime(ServerRuntime, ManagedMemoryRuntime, Protocol):
     """同时公开 Server 安全组合和同实例配置管理。"""
@@ -376,10 +382,18 @@ class _ServerRuntime:
     security_runtime: Any
     audit: AuditLogger | None
     human_view: Any = None
+    _space_maintenance: SpaceMaintenancePort | None = field(default=None, repr=False)
 
     @property
     def api(self) -> MemoryAPI:
         return self._runtime.api
+
+    @property
+    def space_maintenance(self) -> SpaceMaintenancePort:
+        maintenance = self._space_maintenance
+        if maintenance is None:
+            raise ValidationError("space maintenance capability is not assembled")
+        return maintenance
 
     @property
     def configuration(self) -> Any:
@@ -1601,7 +1615,13 @@ def _server_runtime_from_kernel(
         auto_security = security_runtime is AUTO_SECURITY_RUNTIME
         selected = kernel.security_runtime if auto_security else security_runtime
         _bind_server_security(kernel, selected, auto_security=auto_security)
-        facade = _ServerRuntime(runtime, selected, kernel.audit, kernel.human_view)
+        facade = _ServerRuntime(
+            runtime,
+            selected,
+            kernel.audit,
+            kernel.human_view,
+            kernel.api.space_maintenance_capability(),
+        )
         share_security_lifecycle(runtime, selected)
         if isinstance(selected, CloseableSecurityCapability) and not isinstance(
             selected, SecurityLifecycleCapability
