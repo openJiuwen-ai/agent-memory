@@ -295,7 +295,9 @@ def test_agent_extractor_cn_suffix_and_truncation_preserves_role_header():
         [dirty_legacy], "---\n[ID: {unit_id}]\n{unit_content}\n---\n"
     )
     ext.extract([_unit("u2", "测试", role="assistant")])
-    assert llm.calls[0][0].content.startswith("【高优先级规则：权威发言人角色")
+    system_prompt = llm.calls[0][0].content
+    assert system_prompt.startswith("【高优先级规则：权威发言人角色")
+    assert "日记可引用 [ROLE: assistant] 块中的实际交付结果" in system_prompt
 
 
 def test_agent_and_document_fact_extractors_block_profile_and_preference_from_assistant_tool():

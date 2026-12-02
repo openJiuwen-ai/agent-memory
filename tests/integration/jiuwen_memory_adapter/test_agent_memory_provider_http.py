@@ -33,6 +33,7 @@ import contextlib
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
@@ -518,16 +519,20 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
     from jiuwen_memory.api.collective import COLLECTIVE_MANAGER_ID, Dimension, Member
     from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
 
+    observation_dates = []
+
     def chat(_self, messages, **_kwargs):
         if len(messages) != 2 or "source_segments" not in messages[1].content:
             return messages[-1].content
+        payload = json.loads(messages[1].content)
+        observation_dates.append(payload["observation_date"])
         return json.dumps([
             {
                 "source_id": segment["id"], "kind": "experience",
                 "destination": "team" if segment["id"] == "tool" else segment["id"],
                 "evidence": segment["text"], "content": segment["text"],
             }
-            for segment in json.loads(messages[1].content)["source_segments"]
+            for segment in payload["source_segments"]
         ])
 
     monkeypatch.setattr(EchoLLM, "chat", chat)
@@ -633,6 +638,21 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
             sources = {client._content_view(unit): unit["system_metadata"].get("source_app") for unit in units}
             assert sources["river architecture"] == "jiuwenswarm"
             assert sources["Verify the deployment checklist"] == "jiuwenswarm"
+
+            event_time = "2020-01-02T00:00:00+00:00"
+            observed_before = datetime.now(UTC).date().isoformat()
+            dated = await client._post_verb("add", {
+                "content": "",
+                "scope": client._request_scope(leader.bound_scope()),
+                "event_time": event_time,
+                "system_metadata": {
+                    "infer": True,
+                    "sources": [{"id": "agent", "role": "assistant", "text": "Verify dated backups"}],
+                },
+            }, write=True, raise_on_error=True, request_headers=client._request_headers())
+            assert dated[0]["temporal"]["t_event"] == event_time
+            assert observation_dates[-1] in {observed_before, datetime.now(UTC).date().isoformat()}
+
             for model_reply, expected in (("[]", True), ("invalid model output", False)):
                 monkeypatch.setattr(
                     EchoLLM, "chat", lambda *args, reply=model_reply, **kwargs: reply,
