@@ -1331,18 +1331,10 @@ privacy_revision、privacy_rule_ids 和 privacy_categories 由服务生成，不
 凭据接入 HTTP Bearer 或可信同源代理；演示页面没有生产登录流程，也不应嵌入
 Root Key 或共享服务 Key。正式持久化和网关接入分别见第 6.2.4、4.3 节。
 
-随附自动验收直接加载这份完整配置，使用临时状态库和真实 HTTP 请求。执行：
-
-```bash
-python -m pytest tests/integration/security/test_privacy_api_key_example.py -q
-```
-
-预期 3 项通过：Alice、Bob 各自登记 Passkey 后可以查看自己的完整记忆；Bob 的
-有效 Passkey 即使用于 Alice 已发起的查看挑战，finish 仍返回 403，Bob 的主凭据
-直接 begin/get Alice 的记忆也被拒绝。各自普通 get/search 始终返回脱敏内容。
-测试使用执行真实 ES256 签名的虚拟认证器，覆盖最终查看者授权；不能代替真实
-设备和浏览器组合的部署验收。完整管理初始化及请求代码见
-[测试文件](../../../tests/integration/security/test_privacy_api_key_example.py)。
+加载完整配置后，分别以 Alice、Bob 的 USER Key 在浏览器登记 Passkey 并查看记忆。
+验证两人各自可以查看自己的完整记忆，普通 get/search 始终返回脱敏内容。
+Bob 使用有效 Passkey 提交 Alice 已发起的查看挑战时，finish 返回 403。
+Bob 使用自己的 USER Key 对 Alice 的记忆直接发起 begin 或 get 时，请求也会被拒绝。
 
 ### 13.6 HTTP 接口与请求字段
 

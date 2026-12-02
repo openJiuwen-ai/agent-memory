@@ -10,6 +10,20 @@ from jiuwen_memory.storage.kv_impl.redis_space_cache import RedisSpaceCache
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
 
 
+def make_redis_test_store(host: str, port: int) -> RedisKVStore:
+    """Bound waits for optional real Redis services in integration tests."""
+    from redis.backoff import NoBackoff
+    from redis.retry import Retry
+
+    return RedisKVStore(
+        host=host,
+        port=port,
+        socket_connect_timeout=1.0,
+        socket_timeout=1.0,
+        retry=Retry(NoBackoff(), 0),
+    )
+
+
 def seed_plaintext_memories(
     tmp_path, count: int, scope: Scope, content: str = "secret memory"
 ) -> int:

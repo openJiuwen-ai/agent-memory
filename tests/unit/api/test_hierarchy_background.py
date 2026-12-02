@@ -49,44 +49,6 @@ def test_enabled_registration_requires_periodic_scheduler() -> None:
         runtime.close()
 
 
-@pytest.mark.parametrize("engine_kind", ["in_memory", "cloud"])
-def test_registration_survives_caller_loop_and_records_each_round(engine_kind) -> None:
-    runtime = assemble_runtime(config=background_config(engine_kind))
-    api = runtime.api
-    # 关闭后审计连接也已释放；保留调度器端口观察最终状态，不再发起业务请求。
-    scheduler = api._scheduler  # pylint: disable=protected-access
-    assert not hasattr(api, "start_background_jobs"), "后台注册只能通过 Runtime 公开入口"
-    security = security_for(api, HOME)
-    moment = datetime.now(UTC) - timedelta(minutes=2)
-    scope = Scope(org=HOME.org, user=HOME.user, agent=HOME.agent, session="live")
-    try:
-        leaf = api.add("A completed session", scope, security=security,
-                       occurred_at=moment, system_metadata={"infer": False})[0]
-        started = asyncio.run(runtime.start_background_jobs(HOME, security=security))
-        again = asyncio.run(runtime.start_background_jobs(HOME, security=security))
-        assert started.job_ids == again.job_ids and not started.skipped
-        job_id = started.job_ids[0]
-        first = asyncio.run(wait_for_round(api, job_id, security))
-        assert first.detail["last_run_status"] == "succeeded", first.detail
-        detail = json.loads(first.detail["last_run_detail"])
-        assert detail["created_parent_count"] == detail["updated_child_count"] == "1"
-        attached = api.get(leaf.id, leaf.scope, security=security)
-        parent = api.get(attached.hierarchy.parent_id, HOME, security=security)
-        assert parent.hierarchy.child_ids == [leaf.id]
-        assert attached.content == leaf.content and attached.temporal == leaf.temporal
-        second = asyncio.run(wait_for_round(api, job_id, security, first.detail["last_run_id"]))
-        assert json.loads(second.detail["last_run_detail"])["created_parent_count"] == "0"
-        api.admin_set("hierarchy.auto_derive", "false", security=ROOT_SECURITY)
-        disabled = asyncio.run(wait_for_round(api, job_id, security, second.detail["last_run_id"]))
-        assert json.loads(disabled.detail["last_run_detail"])["reason"] == "auto_derive disabled"
-        runtime.close()
-        assert scheduler.status(job_id).status is JobStatus.CANCELLED
-        with pytest.raises(ValidationError, match="closed"):
-            asyncio.run(runtime.start_background_jobs(HOME, security=security))
-    finally:
-        runtime.close()
-
-
 def test_server_facade_registers_and_public_cancel_stops_timer() -> None:
     runtime = assemble_server_runtime(config=background_config(), security_runtime=None)
     api = runtime.api

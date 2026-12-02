@@ -529,12 +529,12 @@ Prompt 管理、多个独立实例的合并、多用户共享管理或远程 Por
   在 Chromium 的 375px 视口验证实例切换、草稿保留及分别保存。
 - 启动使用同一文档库的普通 SDK 和接续 SDK 实例，验证只启动一个页面服务、配置按
   Runtime 区分。关闭一个接续 Provider 后，仅该 Provider 签发的会话失效。
-- 在 Windows 本机安装开发依赖后，运行以下用例验证命名管道、并发启动、设定的端口、
-  实例配置隔离和恢复。普通 SDK 与接续 SDK 的多进程场景使用同一组测试。
+- 在 Windows 本机安装开发依赖后，运行以下用例验证命名管道、接续 SDK 使用运行中的
+  Portal，以及普通 SDK 的写入范围。
 
   ```powershell
   python -m pip install -e ".[dev]"
-  python -m pytest tests/integration/portal/test_document_portal.py -k "windows_pipe or sdk_processes_share_portal or document_continuity_uses or fixed_port_conflict"
+  python -m pytest tests/integration/portal/test_document_portal.py -k "windows_pipe or continuity_portal_joins_running_runtime or sdk_embedded_portal"
   python -m pytest tests/unit/config/test_auto_overlay.py tests/unit/config/test_overlay_store.py
   ```
 
