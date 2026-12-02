@@ -407,6 +407,9 @@ class MilvusVectorStore(VectorStore):
         # 必须靠 collection 名区分，不能把整个实例误判成同一物理资源。
         return f"milvus://{sanitize_resource_id(uri).rstrip('/')}/{self._collection}"
 
+    def distance_metric(self) -> str:
+        return str(self._metric_type).upper()
+
     def store_type(self) -> StoreType:
         return StoreType.VECTOR
 

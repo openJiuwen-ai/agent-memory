@@ -41,7 +41,7 @@ from jiuwen_memory.storage.shard_search import (
     with_shard_filter,
 )
 from jiuwen_memory.storage.types import ScoredHit, ScoredID, VectorQuery, VectorRecord
-from jiuwen_memory.storage.vector import VectorProducer, VectorStore
+from jiuwen_memory.storage.vector import VectorProducer, VectorStore, effective_distance_metric
 
 logger = get_logger(__name__)
 
@@ -86,6 +86,11 @@ class ShardRoutedVectorStore(VectorStore):
             if unknown:
                 raise ValidationError(f"vector split mode has unconfigured shards: {unknown}")
             require_distinct_shard_resources(stores, kind="vector")
+            metrics = {effective_distance_metric(store) for store in stores.values()} - {None}
+            if len(metrics) > 1:
+                raise ValidationError(
+                    f"vector split mode requires a consistent distance metric: {sorted(metrics)}"
+                )
             directions = {store.score_higher_is_better() for store in stores.values()}
             if len(directions) != 1:
                 raise ValidationError(
@@ -176,6 +181,12 @@ class ShardRoutedVectorStore(VectorStore):
             if callable(close):
                 close()
         self._owned = ()
+
+    def distance_metric(self) -> str | None:
+        if self._inner is not None:
+            return effective_distance_metric(self._inner)
+        metrics = {effective_distance_metric(store) for store in self._stores.values()}
+        return metrics.pop() if len(metrics) == 1 else None
 
     def score_higher_is_better(self) -> bool:
         if self._inner is not None:

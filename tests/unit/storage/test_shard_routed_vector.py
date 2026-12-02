@@ -431,6 +431,43 @@ def test_inconsistent_embedding_config_rejected() -> None:
         )
 
 
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize(
+    ("configured", "succeeds"), [("COSINE", True), ("cosine", True), ("L2", False)]
+)
+def test_mariadb_split_checks_effective_metric(named, configured, succeeds):
+    from jiuwen_memory.config.context import AssemblyContext
+    from jiuwen_memory.storage.vector import VectorProducer
+
+    common = {"dsn": "mariadb://user@localhost/memory", "dim": 8}
+    default = {"target": "mariadb", "params": {**common, "table": "v_default"}}
+    other = {
+        "target": "mariadb",
+        "params": {**common, "table": "v_other", "metric_type": configured},
+    }
+    ctx = AssemblyContext.from_dict({
+        "shard_resolver": {
+            "default": {
+                "target": "rule_based",
+                "params": {
+                    "shards": ["working", "profile"], "default_shard": "working", "rules": [],
+                },
+            },
+        },
+        "vector_store": {"other": other},
+    })
+    params = {
+        "resolver": "default",
+        "table_template": default,
+        "tables": {"working": "other" if named else other},
+    }
+    if succeeds:
+        assert VectorProducer.build("shard_routed", params, ctx).distance_metric() == "COSINE"
+    else:
+        with pytest.raises(ValidationError, match="distance metric"):
+            VectorProducer.build("shard_routed", params, ctx)
+
+
 def test_duplicate_insert_conflict_propagates() -> None:
     routed, _ = split_vector()
     routed.insert(SCOPE, [vector_record("u1-chunk", "u1")])

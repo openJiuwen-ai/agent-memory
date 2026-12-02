@@ -55,6 +55,9 @@ class InMemoryVectorStore(VectorStore):
         with self._lock:
             return list(self._data.get(_skey(scope), {}).values())
 
+    def distance_metric(self) -> str:
+        return "COSINE"
+
     def store_type(self) -> StoreType:
         return StoreType.VECTOR
 

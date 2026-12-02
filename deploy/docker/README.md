@@ -2,13 +2,14 @@
 
 使用 docker compose 将 agent-memory 接入真实后端，作为常驻 HTTP 服务运行。
 
-本目录维护三套相互独立的部署文件：
+本目录维护四套相互独立的部署文件：
 
 | 模式 | Compose | 镜像 | 配置 | 环境变量示例 |
 |---|---|---|---|---|
 | 在线模型 | `online/docker-compose.yml` | `online/Dockerfile` | `online/config.yml` | `online/.env.example` |
 | 本地模型 | `local/docker-compose.yml` | `local/Dockerfile` | `local/config.yml` | `local/.env.example` |
 | PostgreSQL | `postgres/docker-compose.yml` | `postgres/Dockerfile` | `postgres/config.yml` | `postgres/.env.example` |
+| MariaDB | `mariadb/docker-compose.yml` | `postgres/Dockerfile` | `mariadb/config.yml` | `mariadb/.env.example` |
 
 ## 选型
 
@@ -19,7 +20,7 @@
 | 精排 | `bge-reranker-v2-m3` | 在线模型：HTTP `/rerank`；本地模型：进程内 FlagEmbedding |
 | 向量召回 | Milvus；PostgreSQL profile 改用 pgvector | 容器 |
 | 关键词召回 | Elasticsearch（BM25） | 容器 |
-| 真源 | Redis；PostgreSQL profile 改用 PostgreSQL KVStore | 容器 |
+| 真源 | Redis；PostgreSQL 和 MariaDB profile 分别使用对应的 KVStore；已有 MySQL 8.4 可接入 KV 端口 | 容器或已有数据库 |
 
 召回采用「向量 + 关键词」双通道，图召回关闭。HTTP 以
 `POST /v1/<MemoryAPI method>` 一一暴露全部公开方法，单个内核实例随进程生命周期常驻，跨请求
@@ -81,6 +82,53 @@ docker compose up -d --build
 LLM 默认使用 `target: dashscope`。`LLM_ENABLE_THINKING=false` 会通过 DashScope
 Adapter 发送 `extra_body.enable_thinking=false`；设为 `true` 可开启思考，设为
 `null` 则完全不发送该厂商字段。
+
+### MariaDB 模式
+
+此示例使用 MariaDB 11.8 持久化 KV 和四个具名向量端口（默认、L0、L1、schema entities），默认、L0 和 L1 关键词索引使用 Elasticsearch。两个数据库仅在 Compose 内部网络提供服务。
+
+```bash
+cd deploy/docker/mariadb
+cp .env.example .env
+# 填写模型端点和凭据、数据库密码，以及使用业务账号的 MARIADB_DSN
+docker compose config --quiet
+docker compose up -d --build
+```
+
+容器内 DSN 形如 `mariadb://agent_memory:<已编码密码>@mariadb:3306/agent_memory`。
+数据库密码按原值填入 `MARIADB_PASSWORD`，DSN 中的用户名和密码分别做 URL 百分号编码。
+已有数据库可直接配置 `kv_store` 或 `vector_store` 的 `target: mariadb`。向量要求 MariaDB ≥11.7，
+默认使用 COSINE 对选定范围执行精确扫描。L2 需通过建池时的数值范围检测，已验证 MariaDB 11.8.10。
+
+### MySQL KV 混合部署
+
+已有 MySQL Community Server 8.4 的部署可将其用于 KV 真源；向量和关键词仍由各自的后端提供。
+例如沿用 `postgres/config.yml` 中的 pgvector、Elasticsearch 和模型配置。在该文件现有的
+`memory_api` 下，仅将 `kv_store` 替换为以下内容（这里包含父节点以便定位）：
+
+```yaml
+memory_api:
+  kv_store:
+    default:
+      target: mysql
+      params:
+        dsn: "${MYSQL_DSN}"
+        table: agent_memory_kv
+        auto_create_schema: false
+```
+
+在仓库根目录先用 DBA 账号向已创建的目标库执行建表脚本（`-p` 会提示输入密码）：
+
+```bash
+mysql -h mysql.example.com -u db_admin -p agent_memory < scripts/mysql_kv_schema.sql
+```
+
+在 `deploy/docker/postgres/.env` 中设置应用可达的 `MYSQL_DSN`，例如
+`mysql://agent_memory:<已编码密码>@mysql.example.com:3306/agent_memory`。
+业务账号需对 KV 表拥有 `SELECT`、`INSERT`、`UPDATE`、`DELETE` 权限。
+需要校验服务器证书时，在应用容器挂载 CA 文件，并在上述 `params` 中配置
+`ssl_verify: true` 和 `ssl_ca_cert`。本配置使用 MySQL KV，与 MariaDB KV 共用事务实现。
+MariaDB 的 `target: mariadb` 仍接受 `mariadb://` 及原有的 `mysql://` 协议写法。
 
 ### PostgreSQL 模式
 
