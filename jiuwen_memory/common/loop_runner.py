@@ -12,10 +12,11 @@ loop（daemon 线程 ``run_forever``），生命周期由持有者显式关闭�
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import threading
 from collections.abc import Coroutine
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from typing import Any, TypeVar
 
 _T = TypeVar("_T")
@@ -162,52 +163,41 @@ def run_coro_sync(
         return asyncio.run(coro)
 
     ctx = contextvars.copy_context()
-    result_box: list[_T] = []
-    error_box: list[BaseException] = []
     loop_holder: list[asyncio.AbstractEventLoop] = []
     task_holder: list[asyncio.Task[_T]] = []
 
-    def _worker() -> None:
+    def _worker() -> _T:
         loop = asyncio.new_event_loop()
         loop_holder.append(loop)
         asyncio.set_event_loop(loop)
         try:
             task = loop.create_task(coro, context=ctx)
             task_holder.append(task)
-            result_box.append(loop.run_until_complete(task))
-        except BaseException as exc:  # noqa: BLE001
-            error_box.append(exc)
+            return loop.run_until_complete(task)
         finally:
-            try:
+            with contextlib.suppress(RuntimeError):
                 loop.run_until_complete(loop.shutdown_asyncgens())
-            except Exception:  # noqa: BLE001
-                pass
             asyncio.set_event_loop(None)
             loop.close()
 
-    thread = threading.Thread(
-        target=_worker,
-        name="agent-memory-sync-bridge",
-        daemon=True,
-    )
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-memory-sync-bridge")
     try:
-        thread.start()
-    except BaseException:
+        future = executor.submit(_worker)
+    except RuntimeError:
         coro.close()
+        executor.shutdown(wait=False)
         raise
-    thread.join(timeout=timeout)
-    if thread.is_alive():
+
+    timed_out = False
+    try:
+        return future.result(timeout=timeout)
+    except FutureTimeoutError:
+        timed_out = True
         if loop_holder and task_holder:
-            worker_loop = loop_holder[0]
-            worker_task = task_holder[0]
-            try:
-                worker_loop.call_soon_threadsafe(worker_task.cancel)
-            except RuntimeError:
-                pass
-        thread.join(timeout=1.0)
+            with contextlib.suppress(RuntimeError):
+                loop_holder[0].call_soon_threadsafe(task_holder[0].cancel)
         raise TimeoutError(
             f"run_coro_sync timed out after {timeout}s while running inside an active event loop"
-        )
-    if error_box:
-        raise error_box[0]
-    return result_box[0]
+        ) from None
+    finally:
+        executor.shutdown(wait=not timed_out, cancel_futures=timed_out)

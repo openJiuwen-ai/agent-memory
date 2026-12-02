@@ -1077,7 +1077,9 @@ class QueryOpsMixin:
             unit_id,
             context=_unit_lookup_permission_context(unit_id, scope),
         )
-        permission_context = run_coro_sync(self._queries.permission_context_for_unit(unit_id, scope))
+        permission_context = run_coro_sync(
+            self._queries.permission_context_for_unit(unit_id, scope)
+        )
         # 第二段的目标取条目真源 scope，不沿用入参（群体记忆 F07「条目级入口分两段鉴权」）：
         # 它是「判定第 8 步不会命中」的两个前置条件之一，与「回填后条目 scope 只有两维」
         # 各兜一重，两条的失效方向相反。沿用入参即把两重约束落在同一个取值上。
@@ -1171,7 +1173,9 @@ class QueryOpsMixin:
             unit_id,
             context=_unit_lookup_permission_context(unit_id, scope),
         )
-        permission_context = run_coro_sync(self._queries.permission_context_for_unit(unit_id, scope))
+        permission_context = run_coro_sync(
+            self._queries.permission_context_for_unit(unit_id, scope)
+        )
         # 第二段的目标取条目真源 scope，理由同 get。随后的 _ensure_space_writable 仍取
         # 入参 scope——它校验的是本次写入落点所在空间，与鉴权目标是两件事。
         auth = self._authorize(

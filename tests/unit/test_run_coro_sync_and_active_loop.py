@@ -7,6 +7,7 @@ import asyncio
 import contextvars
 import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -21,7 +22,7 @@ _TRACE_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("trace_var", de
 
 
 class _CustomBoomError(Exception):
-    pass
+    """Sentinel exception for propagation tests."""
 
 
 class TestRunCoroSync:
@@ -72,11 +73,7 @@ class TestRunCoroSync:
         assert not [w for w in caught if "was never awaited" in str(w.message)]
 
     def test_concurrent_calls_inside_active_loops(self) -> None:
-        results: list[int] = []
-        errors: list[BaseException] = []
-        lock = threading.Lock()
-
-        def _thread_main(idx: int) -> None:
+        def _thread_main(idx: int) -> int:
             async def _coro() -> int:
                 await asyncio.sleep(0.005)
                 return idx * 10
@@ -84,21 +81,11 @@ class TestRunCoroSync:
             async def _outer() -> int:
                 return run_coro_sync(_coro())
 
-            try:
-                val = asyncio.run(_outer())
-                with lock:
-                    results.append(val)
-            except BaseException as exc:  # noqa: BLE001
-                with lock:
-                    errors.append(exc)
+            return asyncio.run(_outer())
 
-        threads = [threading.Thread(target=_thread_main, args=(i,)) for i in range(6)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(_thread_main, range(6)))
 
-        assert errors == []
         assert sorted(results) == [0, 10, 20, 30, 40, 50]
 
     def test_timeout_cancels_hanging_coro_inside_active_loop(self) -> None:
