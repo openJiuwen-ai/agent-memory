@@ -13,6 +13,7 @@ from jiuwen_memory.api import assemble
 from jiuwen_memory.common.errors import LLMServiceError, LLMTimeoutError
 from jiuwen_memory.common.security.request_context import internal_context
 from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.construction.extractor_impl.agent_llm_extractor import AgentLlmExtractor
 from jiuwen_memory.control.executor import ExecutorLane
 from tests.support.scoped_authenticator import ScopedAuthenticator
 
@@ -297,3 +298,23 @@ def test_route_uses_llm_lane_and_auth_and_audit_use_io_lane(monkeypatch) -> None
     assert ExecutorLane.LLM.value in executor.lanes, "路由应走 LLM 泳道"
     io_calls = [lane for lane in executor.lanes if lane == ExecutorLane.IO.value]
     assert len(io_calls) >= 3, f"鉴权、摄入、审计应走 IO 泳道，实际 {executor.lanes}"
+
+
+def test_empty_model_response_does_not_repeat_extract_or_block_next_write(monkeypatch) -> None:
+    api = assemble()
+    chat = Mock(side_effect=[
+        LLMServiceError(empty_response=True), LLMServiceError(empty_response=True), "[]",
+    ])
+    extractor = AgentLlmExtractor(llm=Mock(chat=chat), retry_backoff_ms=0)
+    try:
+        monkeypatch.setattr(api._engine._evolver, "_extractor", extractor)
+        options = {"security": _security(), "system_metadata": {"infer": "true"}}
+        with pytest.raises(LLMServiceError) as caught:
+            api.add("用户喜欢园艺", _SCOPE, **options)
+        assert not caught.value.retryable
+        assert chat.call_count == 2
+        assert "merge_fallback" not in api._engine.write_signals.counters()
+        assert api.add("下一轮", _SCOPE, **options) == []
+        assert chat.call_count == 3
+    finally:
+        api.close()

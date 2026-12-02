@@ -569,6 +569,10 @@ agent-memory 是统一记忆底座。外部内容如果只存原文、不进入�
 | RecencyResolver | 仅对 temporal 冲突、同一来源、存在显式纠正时按时间选后者；不同来源 ESCALATE | 同一 Agent 自我纠正 |
 | LLMResolver | 只允许输出 BOTH_VALID 或 ESCALATE，结果标为模型候选，不自动生效 | 复杂场景的辅助判断 |
 
+模型返回空正文时，保留“判断不可用”的待复核候选，避免因辅助裁决无结论阻止
+冲突关系登记；不增加模型调用。缺失 choices 或其他服务故障仍报错，不将所有
+模型异常都转为成功结果。
+
 策略链按配置顺序执行，第一个非 DEFER 的结果生效；默认链为 verification → recency。触发时机：写入或登记 contradicts 关系时；生成视图遇到 contradicts 边时按消解状态呈现；人工复核提交裁决时，人工裁决优先于所有自动策略。
 
 消解结果的记录：PREFER_A/B 保留反证边和两份原记忆，只在当前条件下的视图把失败方标为 refuted，并保存所依据的正向支持关系引用，依据失效后裁决降级；BOTH_VALID 保留反证边并补充条件差异；ESCALATE 进入视图缺口 `conflict_escalated`（阻塞）；DEFER 进入风险区，不阻塞但显式标注。

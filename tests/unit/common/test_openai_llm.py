@@ -25,7 +25,7 @@ from jiuwen_memory.common.type_def import ChatMessage
 class MockCompletionChoice:
     """Mock chat.completions.create 返回中的 choice。"""
 
-    def __init__(self, content: str) -> None:
+    def __init__(self, content: str | None) -> None:
         self.message = MagicMock()
         self.message.content = content
 
@@ -33,7 +33,7 @@ class MockCompletionChoice:
 class MockCompletionResponse:
     """Mock chat.completions.create 返回对象。"""
 
-    def __init__(self, content: str) -> None:
+    def __init__(self, content: str | None) -> None:
         self.choices = [MockCompletionChoice(content)]
 
 
@@ -234,23 +234,48 @@ def test_response_validation_error_becomes_service_error(llm_class, validation_e
 
 
 @pytest.mark.parametrize("llm_class", [OpenAILLM, DashScopeLLM])
-def test_empty_choices_becomes_non_retryable_service_error(llm_class):
+@pytest.mark.parametrize("empty_choices, content", [(True, None), (False, None),
+                                                   (False, ""), (False, " \n\t")])
+def test_empty_response_retries_once_then_returns_service_error(llm_class, empty_choices, content):
     from jiuwen_memory.common.errors import LLMServiceError
     from jiuwen_memory.construction.llm_retry import call_llm_with_retry
     from jiuwen_memory_entry.core.error_response import error_response
 
     llm = _make_mock_llm(llm_class=llm_class)
     create = llm.client.chat.completions.create
-    create.return_value.choices = []
+    create.return_value = MockCompletionResponse(content)
+    if empty_choices:
+        create.return_value.choices = []
     try:
         with pytest.raises(LLMServiceError) as caught:
             call_llm_with_retry(
                 llm.chat, [ChatMessage(role="user", content="hello")],
                 max_attempts=3, backoff_ms=0, logger=MagicMock(), label="test",
             )
-        create.assert_called_once()
+        assert create.call_count == 2
+        assert caught.value.empty_content is (not empty_choices)
         status, body, _ = error_response(type(caught.value), caught.value)
         assert status == 502 and not body["retryable"]
-        assert body["message"] == "Memory model service returned an invalid response."
+        assert body["message"] == (
+            "Memory model service returned an empty response; automatic retries have ended."
+        )
+    finally:
+        llm.close()
+
+
+@pytest.mark.parametrize("llm_class", [OpenAILLM, DashScopeLLM])
+@pytest.mark.parametrize("first_content, calls", [(" ", 2), ("[]", 1)])
+def test_empty_response_can_recover_with_valid_empty_json(llm_class, first_content, calls):
+    from jiuwen_memory.construction.llm_retry import call_llm_with_retry
+
+    llm = _make_mock_llm(llm_class=llm_class)
+    create = llm.client.chat.completions.create
+    create.side_effect = [MockCompletionResponse(first_content), MockCompletionResponse("[]")]
+    try:
+        assert call_llm_with_retry(
+            llm.chat, [ChatMessage(role="user", content="hello")],
+            max_attempts=3, backoff_ms=0, logger=MagicMock(), label="test",
+        ) == "[]"
+        assert create.call_count == calls
     finally:
         llm.close()
