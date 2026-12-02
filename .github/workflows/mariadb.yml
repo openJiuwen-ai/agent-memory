@@ -1,0 +1,44 @@
+name: MariaDB storage contracts
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/mariadb.yml"
+      - "jiuwen_memory/storage/**"
+      - "jiuwen_memory/common/type_def/**"
+      - "tests/**/storage/**"
+      - "pyproject.toml"
+      - "scripts/mariadb*"
+      - "deploy/docker/mariadb/**"
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - { version: "10.11", suite: kv }
+          - { version: "11.7", suite: vector }
+          - { version: "11.8", suite: vector }
+    services:
+      mariadb:
+        image: mariadb:${{ matrix.version }}
+        env:
+          MARIADB_DATABASE: memory_it
+          MARIADB_USER: it_user
+          MARIADB_PASSWORD: it_pw
+          MARIADB_ROOT_PASSWORD: root_it
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -e ".[dev]" "PyMySQL[rsa]>=1.2.4"
+      - run: python -m pytest tests/integration/storage/test_mariadb_${{ matrix.suite }}_integration.py
+        env:
+          MARIADB_TEST_DSN: mariadb://it_user:it_pw@127.0.0.1:3306/memory_it
+          MARIADB_TEST_ADMIN_DSN: mariadb://root:root_it@127.0.0.1:3306/memory_it
