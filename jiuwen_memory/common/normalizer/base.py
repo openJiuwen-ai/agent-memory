@@ -34,6 +34,10 @@ class NormalizerProducer(Factory):
 
 
 class Normalizer(Plugin):
+    def video_targets(self):
+        """Video normalizers owned by this routing tree, for trusted model updates."""
+        return ()
+
     @abstractmethod
     def modalities(self) -> list[Modality]:
         """返回本规约器支持的模态。"""

@@ -96,7 +96,7 @@
 
 | 编号 | 文档 | 主题 |
 |---|---|---|
-| `F05` | [F05-personal-memory-portal](entry/F05-personal-memory-portal.md) | 个人记忆管理 Portal 设计方案 |
+| `F05` | [F05-personal-memory-portal](entry/F05-personal-memory-portal.md) | 个人记忆管理 Portal 与视频记忆 |
 
 ## ingest 接入层（`docs/features/ingest/`）
 

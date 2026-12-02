@@ -413,3 +413,6 @@ forward、hybrid、unified 不再提供条件更新（原仅服务角色记忆�
 经验整理按实际经验输入分组，有新增有效经验或新增有害归因时运行；待处理作者清除也可触发。不以 curated_spaces 作白名单；新增空间的 repro_unit 在运行时解析。skill 默认关闭，旧逐空间配置仅兼容策略覆盖。
 
 EXPERIENCE_CONSOLIDATE 的新增门控在 Evolver 内，不能只在 API/宿主做。experience_consolidation.py 按完整 Scope 记录成功输入 ID 快照；CurateOutcome 区分成功空结果与失败。进度在全部阶段正常完成后保存，合并产物纳入快照，并发新增不纳入，作者清除标记不能被门控阻断。普通 CONSOLIDATE 不应用该门控。
+
+video_memory 合并来源手动标签与视频包络的模型标签，去重且手动优先，复制给 CLM/ELM；不修改输入来源对象。
+视频包络的初始 category 经共享固定枚举校验后写入 CLM/ELM 的 system_metadata.video_category，缺失或无效归为 other。

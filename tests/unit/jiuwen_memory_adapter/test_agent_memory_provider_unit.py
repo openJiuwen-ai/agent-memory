@@ -697,6 +697,9 @@ class TestSdkMode:
             })
 
         monkeypatch.setattr(VideoNormalizer, "normalize", normalize)
+        monkeypatch.setattr(
+            "jiuwen_memory.control.video_archive.native.archive_settings", lambda config: None
+        )
         config = {
             "normalizer": {"default": {"target": "routing", "params": {
                 "routes": {"video": {"target": "video", "params": {

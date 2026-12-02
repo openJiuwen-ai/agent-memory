@@ -1,3 +1,5 @@
+# White-box tests deliberately exercise internal video label generation.
+# pylint: disable=protected-access
 from __future__ import annotations
 
 import json
@@ -307,3 +309,71 @@ def test_derived_clm_and_elm_write_origin_inferred_and_table_importance() -> Non
     for unit in units:
         assert unit.system_metadata["origin"] == "inferred"
         assert unit.system_metadata["importance"] == "0.35"
+
+
+@pytest.mark.parametrize("response, expected", [
+    ('["猫", "动物", "猫", "  雪地  "]', ["猫", "动物", "雪地"]),
+    ('["猫", 42, ""]', []),
+    ('```json\n["猫"]\n```', ["猫"]),
+    ('{"tags": ["猫"]}', ["猫"]),
+    ('not json', []),
+])
+def test_video_model_tags_are_validated(response, expected):
+    from unittest.mock import Mock
+
+    model = Mock()
+    model.generate.return_value = response
+    normalizer = VideoNormalizer(llm_port=model, backend=lambda _: ([{
+        "id": "clip", "time_range": [0, 1], "visual_summary": "A cat in snow",
+    }], []))
+    payload = RawPayload(id="video", scope=Scope(user="u"), modality=Modality.VIDEO)
+    envelope = json.loads(normalizer.normalize(payload))
+    assert envelope["tags"] == expected, "only bounded, unique model tags are accepted"
+    source = MemoryUnit(
+        id="source", scope=payload.scope, tags=["手动", "猫"], source_ref="video",
+        segments=[Segment(content=json.dumps(envelope), source=Modality.VIDEO)],
+    )
+    derived = VideoMemoryExtractor().extract([source])
+    assert derived[0].tags == list(dict.fromkeys(["手动", "猫", *expected])), (
+        "manual and generated tags must survive native extraction"
+    )
+    assert source.tags == ["手动", "猫"], "extractor must not mutate source"
+
+
+@pytest.mark.parametrize("category, expected", [
+    ("knowledge", "knowledge"), ("life", "life"),
+    ("entertainment", "entertainment"), ("other", "other"),
+    ("unrecognized", "other"), (["life"], "other"),
+])
+def test_video_category_is_generated_with_tags_and_copied_to_memories(category, expected):
+    from unittest.mock import Mock
+
+    model = Mock()
+    model.generate.return_value = json.dumps({"tags": ["猫"], "category": category})
+    normalizer = VideoNormalizer(llm_port=model, backend=lambda _: ([{
+        "id": "clip", "time_range": [0, 1], "visual_summary": "A cat in snow",
+    }], [{"task_id": "event", "time_span": [0, 1], "topic": "A cat",
+          "child_clip_ids": ["clip"]}]))
+    payload = RawPayload(id="video", scope=Scope(user="u"), modality=Modality.VIDEO)
+    envelope = json.loads(normalizer.normalize(payload))
+    assert envelope["category"] == expected
+    assert envelope["tags"] == ["猫"]
+    assert model.generate.call_count == 1, "classification must not add a model request"
+    source = MemoryUnit(id="source", scope=payload.scope, source_ref="video", segments=[
+        Segment(content=json.dumps(envelope), source=Modality.VIDEO),
+    ])
+    derived = VideoMemoryExtractor().extract([source])
+    assert len(derived) == 2
+    assert all(unit.system_metadata["video_category"] == expected for unit in derived)
+    assert "video_category" not in source.system_metadata
+
+
+def test_video_tag_model_failure_does_not_fail_video():
+    from unittest.mock import Mock
+
+    model = Mock()
+    model.generate.side_effect = RuntimeError("unavailable")
+    normalizer = VideoNormalizer(llm_port=model)
+    assert normalizer._video_tags([{"visual_summary": "cat"}], []) == [], (
+        "optional tag failure must preserve successful video descriptions"
+    )

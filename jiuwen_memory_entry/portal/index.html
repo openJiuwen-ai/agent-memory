@@ -375,7 +375,7 @@
 .experience-review { margin-top:22px; padding-top:14px; border-top:1px solid var(--line); }
 .experience-review h3 { margin:0 0 6px; }
 .experience-review [role=status]:empty { display:none; }
-</style></head>
+</style><link rel="stylesheet" href="/portal/video.css"></head>
 <body><main id="session-expired" class="notice error" role="alert" hidden data-i18n="sessionExpired">访问会话已失效，请从应用重新打开记忆管理。</main><div id="portal-shell" class="app-shell"><aside class="module-sidebar"><div class="brand"><strong data-i18n="brand">记忆管理</strong></div><nav role="tablist" aria-label="页面导航" aria-orientation="vertical" data-i18n-label="pageNavigation"><button id="tab-overview" class="active" data-tab="overview" role="tab" aria-selected="true" aria-controls="overview" tabindex="0"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span data-i18n="overview">记忆概览</span></button>
 <button id="tab-memories" class="" data-tab="memories" role="tab" aria-selected="false" aria-controls="memories" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M3 7h4M3 12h4M3 17h4M10 8h5M10 12h5"/></svg><span data-i18n="memoryLibrary">记忆仓库</span></button>
 <button id="tab-settings" class="" data-tab="settings" role="tab" aria-selected="false" aria-controls="settings" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h6M14 6h6M4 12h10M18 12h2M4 18h2M10 18h10M10 3v6M14 9v6M6 15v6"/></svg><span data-i18n="configuration">配置</span></button>
@@ -1090,6 +1090,7 @@ let offset=0,total=0,snapshot=null,version=null,fields=[],drafts=new Map(),resto
 let preview=null,saving=false,settingsLoaded=false,settingControls=[],configAvailable=false,settingsRequest=0;
 let sharedPortal=false,settingsInstance=null,settingsLoading=false,settingsNeedApply=false;
 const instanceDrafts=new Map();
+let videoModelSettingsAvailable=false;
 let memoryRequest=0,detailRequest={memories:0,search:0},rows={memories:[],search:[]};
 let memoryActionRequest=0;
 let filterTimer,searchRequest=0,hasSearched=false,activeTab='overview',editorMode='add',editorItem=null,editorPreview=false,mutationBusy=false;
@@ -1132,12 +1133,16 @@ let portalSession, addContext, sessionExpired=false, addContextReady=false, addA
 const sessionExpiredMessage=msg('sessionExpired');
 function expireSession(){
   sessionExpired=true;
+  window.dispatchEvent(new Event('portal-session-expired'));
   portalSession=undefined;
   if(history.state?.sharedPortalToken||history.state?.experiencePortalToken)history.replaceState(null,'');
   $('portal-shell').hidden=true;
   $('session-expired').hidden=false;
   for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();
 }
+window.addEventListener('hashchange',()=>{
+  if(new URLSearchParams(location.hash.slice(1)).has('access'))location.reload();
+});
 const browserReady=(async()=>{
   const grant=new URLSearchParams(location.hash.slice(1)).get('access');
   let session;
@@ -1384,6 +1389,12 @@ $('experience-category').onchange=()=>loadMemories(true);
 $('close-experience-detail').onclick = closeExperienceDetail;
 $('experience-dialog').addEventListener('cancel',closeExperienceDetail);
 
+function memoryViewContext(){
+  return {view:activeTab,mode:searchMode,filters:{text:$('memory-filter').value.trim(),
+    source:selectionValue('source'),agent:selectionValue('agent'),project:selectionValue('project'),
+    tier:selectionValue('tier'),memory_class:selectionValue('memory-class'),lifecycle:selectionValue('lifecycle')}};
+}
+function notifyMemoryView(){window.dispatchEvent(new CustomEvent('portal-memory-view',{detail:memoryViewContext()}));}
 const memoryTopics={memories:'all',team:'team',profile:'profile',knowledge:'knowledge',experience:'experience'};
 function isMemoryView(name){return Object.hasOwn(memoryTopics,name);}
 function renderNavigation(name){
@@ -1402,6 +1413,7 @@ function renderNavigation(name){
   $('mode-semantic').hidden=name!=='memories';
   if(name!=='memories')setSearchMode('text',false);
   setMemoryFiltersOpen(false);
+  notifyMemoryView();
 }
 function syncTopicShortcut(){
   const fixed=memoryView!=='memories',preset=topicPresets[memoryTopics[memoryView]];
@@ -1562,7 +1574,7 @@ async function selectMemory(item,kind){
 async function loadMemories(reset=false){
   const sequence=++memoryRequest;memoryLoading=true;$('memory-list').inert=true;$('memory-list').setAttribute('aria-busy','true');checked.clear();updateSelection();closeDetail();
   for(const b of document.querySelectorAll('[data-status]')){const active=b.dataset.status===$('lifecycle').value;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));}
-  syncTopicShortcut();if(reset){offset=0;snapshot=null;}
+  syncTopicShortcut();if(reset){offset=0;snapshot=null;}notifyMemoryView();
   setText($('memory-count'),msg('loadingMemories'));$('previous').disabled=true;$('next').disabled=true;
   try{
     const {memoryClasses,memoryType}=topicPresets[memoryTopics[memoryView]];
@@ -1816,6 +1828,7 @@ function renderSettings(){
   }
   const advancedParameters=new Set(['llm_temperature',...numericSteppers.keys(),'enable_thinking']);
   for(const [name,modelFields] of groups){
+    if(videoModelSettingsAvailable&&name==='video_vision'&&modelFields.every(field=>!field.writable))continue;
     const group=node('section',undefined,'settings-group');
     const heading=node('div',undefined,'row settings-group-heading');
     heading.append(node('h2',name==='default'?msg('defaultModel'):name),node('span',name==='default'?'default':msg('namedModel'),'badge'));
@@ -1963,6 +1976,7 @@ function setSearchMode(mode,reload=true){
   if(mode==='semantic')setMemoryFiltersOpen(false);
   setText($('memory-filter'),msg(mode==='semantic'?'semanticSearchPlaceholder':'textSearchPlaceholder'),'placeholder');$('memory-filter').required=mode==='semantic';$('top-k').disabled=mode!=='semantic';$('search-source').disabled=mode!=='semantic';
   if(changed){++searchRequest;$('search-submit').disabled=false;closeDetail();setText($('search-count'),msg('runSearch'));$('search-list').replaceChildren();if(mode==='text'&&reload)loadMemories(true);}
+  notifyMemoryView();
 }
 $('mode-text').onclick=()=>setSearchMode('text');$('mode-semantic').onclick=()=>setSearchMode('semantic');
 $('refresh').onclick=()=>{notice('');return loadMemories(true);};for(const id of ['source','agent','project','tier','memory-class','lifecycle'])$(id).onchange=()=>{clearTimeout(filterTimer);notice('');loadMemories(true);};
@@ -2308,4 +2322,4 @@ bindStaticText();
 applyLanguage();
 setSearchMode('text',false);
 loadOverview();
-</script></body></html>
+</script><script src="/portal/video-preview.js"></script><script src="/portal/video.js"></script></body></html>

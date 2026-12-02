@@ -122,6 +122,18 @@ Request a new link each time you mount the iframe.
 Select **English** or **中文** in the top bar to switch the interface language. Current filters
 and search results stay in place.
 
+## Video memories submitted through the SDK
+
+Video cards offer five filters: All, Knowledge and tutorials, Life and observations, Film and entertainment, and Other. New videos receive one category during tag generation; older videos default to Other. Open a card and change Video category below the pictures to save it immediately. Tags and memory text are preserved. Category filtering combines with existing filters; an empty category still allows switching back to All.
+
+Once the host configures native video understanding, ASR, Embedding, local video import roots and FFmpeg, keep using the existing SDK video tool or native video API. A Portal upload is not required. After memory commits, the kernel registers the resource and asynchronously generates clip pictures, a cover and a sprite preview. Open the Portal for the same memory instance and Scope, then use **Memory warehouse → All memories** in text browsing mode. Pending pictures show a preparation status; completed cards link pictures to the corresponding clip text and saved tags.
+
+Both ordinary SDK and cross-process shared Portals support authenticated pictures. Browser video upload is not available in the SDK Portal; the host manages video models. Only a managed copy is released after verified archiving. The caller's original video, including files in the Swarm workspace, is retained.
+
+New video ingestion requires an Embedding configuration loaded by the running service. Save Embedding settings and restart before submitting videos; existing cards remain accessible. Embedding changes do not rebuild old vector indexes automatically. An HTTP host bound to one shared video normalizer can apply video-understanding and ASR settings to new videos immediately; running videos keep their original clients. Hosts without this binding still require a restart. A successful save does not confirm remote model health.
+
+By default, effective local_media_roots produce a private sibling `.memory-video-<configuration fingerprint>` directory. Hosts can configure globals.video_archive with an explicit root and Scope bindings, or set it to False to retain parsing without automatic pictures. Managed directories must be writable and outside another user's admitted import root. Memory commits and picture archives have separate status. Retrying pictures does not rerun perception. Uncertain interrupted writes require reconciliation; persisted completion receipts can resume archiving. Historical videos without registered resources are not automatically reparsed.
+
 ## Change model settings
 
 1. Open **Configuration**. If you see a **Configuration Instance** dropdown, select the
@@ -148,7 +160,7 @@ read-only fields and shows a message when configuration is unavailable.
 | An existing memory is missing from the list | Open **All Memories** in **Memory Library**, clear the search text and filters, and select the **All** status. Confirm that the record was written to the current memory instance and that the signed-in user has permission to view it. |
 | Memories are visible and model settings are read-only | Have the host check that configuration management is enabled, the configuration store is writable, and the identity has permission to edit settings. HTTP enables configuration management automatically only for a declared fixed personal identity. A host can also configure its own storage and authorization. |
 
-For more integration options, see the [Portal design](../../features/F05-personal-memory-portal.md#6-启动与打开页面).
+For more integration options, see the [Portal design](../../features/entry/F05-personal-memory-portal.md#6-启动与打开页面).
 
 ## Browse experience memory
 

@@ -74,6 +74,11 @@ def runtime_request(
     runtime, auth, verb, payload, write_scope, *, peer="127.0.0.1", experience_space=None,
 ):
     security = new_request_context(auth, surface=Surface.HTTP, peer=peer)
+    if verb == "video_resources":
+        from .video_sdk import dispatch_video
+
+        scope = write_scope or auth.actor
+        return dispatch_video(runtime.api, payload, scope, security)
     return invoke_browser_api(
         runtime.api, verb, payload, security=security, write_scope=write_scope,
         configuration=getattr(runtime, "configuration", None), experience_space=experience_space,
@@ -138,12 +143,69 @@ class _PortalServer:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def handle_video(self):
+                if not self.path.startswith("/v1/portal-videos/"):
+                    return False
+                try:
+                    writing = self.command == "POST"
+                    if not self.allowed(origin=writing):
+                        self.respond(404, {"error": "NotFound"})
+                        return True
+                    valid, binding = handle.sessions.lookup(
+                        self.headers.get("Cookie"),
+                        token=self.headers.get(SESSION_HEADER),
+                    )
+                    if not valid:
+                        self.respond(401, {"error": "AuthenticationError"})
+                        return True
+                    body = None
+                    if writing:
+                        if (
+                            self.headers.get("Transfer-Encoding")
+                            or self.headers.get_content_type() != "application/json"
+                        ):
+                            raise ValidationError("JSON required")
+                        length = self.headers.get("Content-Length", "")
+                        if not length.isdecimal() or not 0 < int(length) <= 1024:
+                            raise ValidationError("invalid video request length")
+                        body = json.loads(self.rfile.read(int(length)))
+                    status, result = dispatch(
+                        "video_resources",
+                        {
+                            "path": self.path,
+                            "method": self.command,
+                            "body": body,
+                        },
+                        binding,
+                        self.client_address[0],
+                    )
+                    if status == 200 and isinstance(result, dict) and "media_base64" in result:
+                        import base64
+
+                        data = base64.b64decode(result["media_base64"], validate=True)
+                        self.send_response(200)
+                        self.send_header("Content-Type", result["mime"])
+                        self.send_header("Content-Length", str(len(data)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.end_headers()
+                        self.wfile.write(data)
+                    else:
+                        self.respond(status, result)
+                except Exception as error:
+                    self.respond(*request_error(error))
+                return True
+
             def handle_get(self):
+                if self.handle_video():
+                    return
                 path = self.path.partition("?")[0] if shared else self.path
                 if not self.allowed() or not serve_portal_file(self, path):
                     self.respond(404, {"error": "NotFound"})
 
             def handle_post(self):
+                if self.handle_video():
+                    return
                 try:
                     is_bootstrap = self.path.rstrip("/") == "/portal/api/bootstrap"
                     verb = self.path.removeprefix("/v1/").strip("/")
@@ -170,7 +232,8 @@ class _PortalServer:
                             self.respond(200, body, cookie=cookie)
                         return
                     valid, binding = handle.sessions.lookup(
-                        self.headers.get("Cookie"), token=self.headers.get(SESSION_HEADER),
+                        self.headers.get("Cookie"),
+                        token=self.headers.get(SESSION_HEADER),
                     )
                     if not valid:
                         self.respond(
@@ -217,7 +280,12 @@ class PortalHandle(_PortalServer):
     """Owns only web resources. Closing never closes the borrowed memory Runtime."""
 
     def __init__(
-        self, runtime, security_provider, *, identity=None, port=0,
+        self,
+        runtime,
+        security_provider,
+        *,
+        identity=None,
+        port=0,
         configuration_conflict=False,
     ):
         self.runtime = runtime
@@ -225,7 +293,8 @@ class PortalHandle(_PortalServer):
         self._providers_lock = Lock()
         self._providers = {
             identity or new_provider_key(): {
-                "provider": security_provider, "owner": self.owner,
+                "provider": security_provider,
+                "owner": self.owner,
                 "configuration_conflict": configuration_conflict,
             },
         }
@@ -248,7 +317,8 @@ class PortalHandle(_PortalServer):
             if actor != self.owner:
                 raise PermissionDeniedError(message="Runtime is already bound to another identity")
             self._providers[identity] = {
-                "provider": security_provider, "owner": actor,
+                "provider": security_provider,
+                "owner": actor,
                 "configuration_conflict": configuration_conflict,
             }
 
@@ -312,7 +382,11 @@ _handles = {}
 
 
 def start_portal(
-    runtime, *, security_provider, identity=None, port=0,
+    runtime,
+    *,
+    security_provider,
+    identity=None,
+    port=0,
     configuration_conflict=False,
 ):
     """Attach to an existing instance; the host must call once and own the handle."""
@@ -323,11 +397,16 @@ def start_portal(
             if port and port != existing.server.server_port:
                 raise ValidationError("Runtime already has a Portal on another port")
             existing.register_provider(
-                identity, security_provider, configuration_conflict=configuration_conflict,
+                identity,
+                security_provider,
+                configuration_conflict=configuration_conflict,
             )
             return existing
         handle = PortalHandle(
-            runtime, security_provider, identity=identity, port=port,
+            runtime,
+            security_provider,
+            identity=identity,
+            port=port,
             configuration_conflict=configuration_conflict,
         )
         _handles[id(runtime)] = ref(handle)

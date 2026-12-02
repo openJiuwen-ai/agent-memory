@@ -209,6 +209,22 @@ class OpenAILLM(LLM):
             raise LLMServiceError(response_error=True)
 
         content = response.choices[0].message.content
+        finish_reason = getattr(response.choices[0], "finish_reason", None)
+        if finish_reason not in ("stop", "length", "tool_calls", "content_filter", None):
+            finish_reason = "other"
+        usage = getattr(response, "usage", None)
+        completion_tokens = getattr(usage, "completion_tokens", None)
+        reasoning_tokens = getattr(
+            getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None
+        )
+        logger.info(
+            "OpenAILLM chat completed: model=%s elapsed=%.3fs finish_reason=%s "
+            "max_tokens=%d completion_tokens=%s reasoning_tokens=%s content_chars=%d",
+            model, time.monotonic() - started_at, finish_reason, int(max_tokens),
+            completion_tokens if type(completion_tokens) is int else None,
+            reasoning_tokens if type(reasoning_tokens) is int else None,
+            len(content or ""),
+        )
         return content or ""
 
     def _endpoint(self):

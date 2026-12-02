@@ -2335,3 +2335,61 @@ def test_portal_rejects_invalid_experience_space(value):
 
     with pytest.raises(ValidationError):
         portal_experience_space(value)
+
+
+def test_portal_batch_tags_uses_existing_reflected_api(dev_http_endpoint):
+    from tests.integration.portal.test_document_portal import Browser
+
+    base_url, _ = dev_http_endpoint
+    status, launch, _ = _request(
+        base_url,
+        "/portal/api/launch",
+        b"{}",
+        key=None,
+        headers={"Origin": base_url, "Content-Type": "application/json"},
+    )
+    assert status == 200, "launch must succeed"
+    call = Browser(launch["portal_url"]).call
+    units = [call("add", {"content": f"tag test {index}", "scope": {}})[1][0] for index in range(2)]
+    scope = units[0]["scope"]
+    payload = {
+        "selector": {"scope": scope, "unit_ids": [unit["id"] for unit in units]},
+        "patches": [{"tags": ["猫", "动物"], "mode": "overwrite"}],
+    }
+    status, result = call("batch_update", payload)
+    assert status == 200, result
+    assert len(result["outcomes"]) == 2, "one call must update both explicit records"
+    assert all(
+        outcome["updated_unit"]["tags"] == ["猫", "动物"] for outcome in result["outcomes"]
+    ), result
+    for unit in units:
+        assert call("get", {"scope": scope, "unit_id": unit["id"]})[1]["tags"] == ["猫", "动物"], (
+            "tags must persist"
+        )
+    payload["patches"] = [{"tags": [], "mode": "overwrite"}]
+    assert call("batch_update", payload)[0] == 200, "empty tags must clear"
+    payload["patches"] = [{"content": "forged", "mode": "overwrite"}]
+    assert call("batch_update", payload)[0] == 400, "batch browser permission must stay tags-only"
+    payload["patches"] = [{"tags": ["猫"]}]
+    assert call("batch_update", payload)[0] == 400, "tag changes must retain IDs"
+    payload["patches"] = [{"tags": ["x"] * 21, "mode": "overwrite"}]
+    assert call("batch_update", payload)[0] == 400, "tag count must be bounded"
+    payload["selector"] = {"scope": scope, "tags": ["猫"]}
+    assert call("batch_update", payload)[0] == 400, "browser cannot use broad selectors"
+    payload["selector"] = {"scope": {**scope, "user": "other"}, "unit_ids": [units[0]["id"]]}
+    payload["patches"] = [{"tags": ["猫"], "mode": "overwrite"}]
+    assert call("batch_update", payload)[0] == 403, "foreign personal targets must be rejected"
+
+
+def test_portal_video_scripts_and_styles_use_static_allowlist(dev_http_endpoint):
+    base_url, _ = dev_http_endpoint
+    for name, mime in (
+        ("video.js", "text/javascript"),
+        ("video-preview.js", "text/javascript"),
+        ("video.css", "text/css"),
+    ):
+        with _NO_PROXY_OPENER.open(f"{base_url}/portal/{name}", timeout=3) as response:
+            assert response.status == 200, "video assets must remain reachable after rebase"
+            assert response.headers.get_content_type() == mime, "asset MIME must match"
+            assert response.headers.get("Cache-Control") == "no-store", "no stale assets"
+            assert response.read(), "video assets must not be empty"

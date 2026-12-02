@@ -682,6 +682,10 @@ def _transcription_payload(response: Any) -> dict[str, Any]:
 
 @VideoAsrProducer.register("openai_transcription")
 def _build_openai_transcription(config: Mapping[str, Any]) -> VideoAsrService:
+    return _build_remote_asr(config, OpenAITranscriptionVideoAsr)
+
+
+def _build_remote_asr(config, service_class):
     base_url = Factory.require_param(config, "asr_base_url", backend="remote ASR")
     ssl = read_outbound_ssl(config, "asr")
     call_policy = read_outbound_call_policy(config, "asr")
@@ -690,7 +694,7 @@ def _build_openai_transcription(config: Mapping[str, Any]) -> VideoAsrService:
         require_ca_file(ssl.ca_cert, component="remote ASR", param="asr")
     from jiuwen_memory.config.config_source import ConfigSourceProducer
 
-    return OpenAITranscriptionVideoAsr(
+    return service_class(
         model_name=Factory.require_param(config, "asr_model", backend="remote ASR"),
         base_url=base_url,
         api_key=str(config.get("asr_api_key", "")),

@@ -535,6 +535,16 @@ class MemoryAPI(ABC):
         避免 DoS（队列被无权限请求占满）。后台实际写入仍保留一次鉴权作防御层。
         """
 
+    @property
+    def video_resources(self):
+        """Optional scope-authorized native video resource service for trusted hosts."""
+        return None
+
+    @property
+    def video_embedding_configured(self):
+        """Whether this runtime has an embedding configuration for new video ingestion."""
+        return getattr(self, "_video_embedding_configured", False)
+
     def supports_video_ingest(self) -> bool:
         """Whether the explicit local-video ingest route is fully assembled."""
         return False

@@ -40,6 +40,10 @@ class RoutingNormalizer(Normalizer):
         supported.update(self._routes)
         return sorted(supported, key=lambda item: item.value)
 
+    def video_targets(self):
+        return tuple(target for child in (self._fallback, *self._routes.values())
+                     for target in child.video_targets())
+
     def structured_modalities(self) -> frozenset[Modality]:
         # 与 normalize() 的分派一致：显式 route 的模态看该 delegate 的声明，
         # 其余模态看 fallback 的声明。

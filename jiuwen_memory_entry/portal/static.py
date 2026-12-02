@@ -11,6 +11,10 @@ def serve_portal_file(handler: BaseHTTPRequestHandler, path: str) -> bool:
     if path.rstrip("/") == "/portal":
         resource = package.joinpath("index.html")
         content_type = "text/html; charset=utf-8"
+    elif path in {"/portal/video.js", "/portal/video.css", "/portal/video-preview.js"}:
+        name = path.rsplit("/", 1)[1]
+        resource = package.joinpath(name)
+        content_type = "text/css" if name.endswith(".css") else "text/javascript"
     else:
         match = re.fullmatch(
             r"/portal/assets/(agent-[a-z0-9_-]{1,128}\.png|overview-emblem\.png|memory-empty\.svg)",

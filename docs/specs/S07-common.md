@@ -5,12 +5,18 @@
 | 项 | 值           |
 |---|-------------|
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-03 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
 
 ## 摄入协作取消
+
+视频 ASR 的 `token_plan` 实现复用 `transcribe(audio_path, language, chunk_seconds)` 契约，
+将本地音轨按最多 290 秒分段，使用 DashScope JSON Base64 请求，单段 WAV 上限 10 MiB。
+句子 begin_time/end_time 毫秒转换后加分段偏移，再输出统一视频相对时间；缺失结果结构、
+有文字无有效时间戳必须报错，显式空语音结果可返回空列表。每次请求前后检查摄入取消；
+POST 不做隐式重试，超时和 TLS 沿用 ASR 配置。提供方选择及 URL 契约见 S08。
 
 摄入控制器绑定任务局部的取消信号，common 只提供检查与可唤醒等待，不依赖 control。
 内置视频规约、ASR 共享同一信号；在分片、模型请求及应用层重试之前检查，调用返回后
@@ -206,6 +212,7 @@ class Plugin(ABC):
 | `normalize` | `(payload: RawPayload) -> str` | 从原始负载提取/翻译为可治理文本 |
 | `modalities` | `() -> list[Modality]` | 返回本 normalizer 支持的模态类型 |
 | `structured_modalities` | `() -> frozenset[Modality]` | 返回规约结果为**结构化中间产物**（给下游程序整体解析的包络）的模态子集；缺省实现返回空集，非抽象，既有实现无需改动 |
+| `video_targets` | `() -> tuple[Normalizer, ...]` | 宿主配置装配用的共享视频目标枚举；缺省为空，video 返回自身，routing 汇总子目标。仅查已有实例，不为热更新创建新规约实例 |
 | `ensure_normalizer_supports` | `(normalizer, modality) -> None` | 公共能力门禁；支持时返回 `None`，否则抛含 capability/value/component 的 `UnsupportedCapabilityError` |
 | `ensure_structured_modalities_declared` | `(normalizer) -> frozenset[Modality]` | 装配期门禁：`structured_modalities()` 必须是 `modalities()` 的子集，否则抛 `ValidationError`；消费方（如 `SimpleIngestor`）构造时调用并缓存返回值 |
 
@@ -219,6 +226,10 @@ route 的模态取 delegate 的声明，其余取 fallback 的声明。
 装配错误抛 `ValidationError`；运行时真实 payload 不受支持时抛
 `UnsupportedCapabilityError`。HTTP 视频入口缺少视频 Normalizer 时使用同一能力错误，
 缺少 video Evolver 仍按装配错误处理。
+
+装配后缺少有效 Embedding 配置时，内置视频规约在处理媒体之前拒绝新输入并抛 `ValidationError`；
+TEXT 等其他模态维持原有行为。视频的 VLM/ASR 客户端按单次 normalize 固定快照，
+运行时更新只影响后续处理；Embedding 配置仍由启动装配决定，不随视频客户端热替换。
 
 `PassthroughNormalizer` 只支持已经是 UTF-8 文本表示的 `TEXT` / `CODE`。CODE 表示调用方
 已经提供源码文本，不读取源码文件；只有 TEXT 允许在无 data 时把 uri 字符串作为兼容文本
@@ -811,3 +822,16 @@ PrivacyProtection 和 HumanAuthenticator 是独立安全横切契约，不加入
 共享段落切分允许可选 boundary(text, limit) 回调，仅调整单段硬切位置，返回值必须在
 (0, limit] 内；默认切分行为不变。隐私能力据此保留完整引用，不承载认证或授权状态。
 完整契约、控制总开关、保留配置及故障语义统一见 S10/S08；实现地图维护在对应模块 AGENTS.md。
+
+## 视频语义标签
+
+视频规约包络增加单值 `category`：knowledge/life/entertainment/other。文本模型在同一次标签请求中返回 `{"tags":[...],"category":"life"}`，不额外发送媒体或新增推理请求。旧字符串数组响应仍兼容；缺失、非法分类或生成失败归入 other。构建侧将初始分类复制到每条 CLM/ELM 的 `system_metadata.video_category`，不修改来源对象；资源级人工分类由视频资源服务独立维护，见 S02。
+
+视频结构化规约包络可包含 `tags: list[str]`，由文本模型依据已有描述和事件总结归纳；缺失或生成失败视为空数组，不使已成功的视频感知失败。最多 10 个模型标签，每个最多 20 字。构建侧将其与来源标签按手动优先合并、去重，仅补足到 20 个（已有来源超过 20 个时不截断来源标签）；CLM 和 ELM 均写入顶层 `MemoryUnit.tags`，不是元数据字段。
+
+## 受控媒体复制与图片原语
+
+本地视频归档复用按完整 Scope 绑定的安全文件句柄准入。可选复制上限在读取前检查文件大小、空间余量，并在复制过程中累计检查，阻止增长文件超过上限；不带上限的现有调用保持原行为。图片生成有界执行 FFmpeg，发布前检查清单、版本、字节哈希和预算，不通过图片处理额外调用理解模型。
+
+视频规约模型租约在进入时复核运行时启停标记，停用后新的 normalize 拒绝，旧租约不重新读取开关。
+启停发布与客户端发布复用关闭屏障；仅切换标记不创建客户端，宿主恢复禁用标记时不得绑定到不存在的共享目标。

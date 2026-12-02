@@ -66,6 +66,7 @@ from jiuwen_memory.control.types import (
     DeleteSelector,
     MemoryPatch,
     UpdateMode,
+    UpdateSelector,
 )
 from jiuwen_memory.ingest.base import IngestOperatorType
 from jiuwen_memory.ingest.ingestor import Ingestor
@@ -662,3 +663,29 @@ def test_kv_mode_write_then_list_get_hit() -> None:
     got = asyncio.run(engine.get(unit_id, SCOPE))
     assert got.id == unit_id
     assert got.segments[0].content == "kv mode content"
+
+
+@pytest.mark.parametrize("document", [False, True])
+def test_update_candidates_resolve_active_units_in_exact_scope(tmp_path, document):
+    engine, parts = _doc_engine(tmp_path) if document else _kv_engine()
+    units = asyncio.run(engine.write("tag candidate", SCOPE))
+    selector = UpdateSelector(scope=SCOPE, unit_ids=[units[0].id])
+    contexts = asyncio.run(engine.permission_contexts_for_update(selector))
+    assert [context.unit_id for context in contexts] == [units[0].id], (
+        "AgentEngine must resolve candidates without calling an absent scope helper"
+    )
+    assert all(context.scope == SCOPE for context in contexts), "scope must remain exact"
+
+
+def test_update_candidates_reject_foreign_domain_record(monkeypatch):
+    from jiuwen_memory.control.types import MemoryListResult
+
+    engine, parts = _kv_engine()
+    foreign = MemoryUnit(id="foreign", scope=Scope(org="other", user="u1"))
+    monkeypatch.setattr(parts["domain_store"], "list", lambda *a, **kw: MemoryListResult(
+        items=[foreign], count=1,
+    ))
+    with pytest.raises(ValidationError, match="scope mismatch"):
+        asyncio.run(engine.permission_contexts_for_update(UpdateSelector(
+            scope=SCOPE, unit_ids=[foreign.id],
+        )))
