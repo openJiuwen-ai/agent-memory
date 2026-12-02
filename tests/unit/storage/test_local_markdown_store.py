@@ -177,11 +177,12 @@ def test_render_block_uses_team_coord_for_daily_files() -> None:
     assert block == "# infra\nhello\n\n"
 
 
-def test_render_block_falls_back_to_empty_title_when_no_team() -> None:
-    # daily_memory 无 team 坐标 → 标题空串（不用 unit_id 兜底）
+def test_render_block_falls_back_to_md_title_when_no_team() -> None:
     unit = _unit("u1", "hello", {})
-    block = LocalMarkdownStore._render_block(unit, "hello", "daily_memory")
-    assert block == "# \nhello\n\n"
+    assert LocalMarkdownStore._render_block(unit, "hello", "daily_memory") == "# \nhello\n\n"
+
+    unit.system_metadata[MD_TITLE_KEY] = "Frontend\nframework"
+    assert LocalMarkdownStore._render_block(unit, "hello", "daily_memory") == "# Frontend framework\nhello\n\n"
 
 
 # -- write 落盘与回填 -------------------------------------------------------- #

@@ -28,7 +28,9 @@ from jiuwen_memory.common.security.types import (
     ResourceDescriptor,
     Role,
 )
-from jiuwen_memory.common.type_def import MD_TITLE_KEY, Context, MemoryUnit, Modality, Scope, Segment
+from jiuwen_memory.common.type_def import (
+    MD_TITLE_KEY, Context, MemoryUnit, Modality, Scope, Segment, Temporal,
+)
 from jiuwen_memory.common.type_def.filter import and_merge
 from jiuwen_memory.common.type_def.memory_filter import is_collective_metadata
 from jiuwen_memory.control.collective.cross_space_recall import SpaceRecallTarget
@@ -90,6 +92,9 @@ class CollectiveOpsMixin:
             raise ValidationError("shareable must be a boolean")
         if not isinstance(sources, (list, tuple)) or not 0 < len(sources) <= 64:
             raise ValidationError("collective sources must contain between 1 and 64 segments")
+        source_time = occurred_at if isinstance(occurred_at, datetime) else None
+        if isinstance(source_time, datetime) and source_time.utcoffset() is None:
+            source_time = source_time.replace(tzinfo=UTC)
         segments = []
         seen_ids = set()
         total_length = 0
@@ -127,6 +132,7 @@ class CollectiveOpsMixin:
             if text.strip():
                 segments.append(MemoryUnit(
                     id=source_id, scope=scope, segments=[Segment(content=text)],
+                    temporal=Temporal(t_message=source_time),
                     system_metadata=metadata,
                 ))
 
@@ -192,10 +198,13 @@ class CollectiveOpsMixin:
                 if await self._run_blocking(ExecutorLane.IO, self._collective_dedup, unit):
                     deduplicated += 1
                     continue
+            candidate_event_time = (
+                event_time if event_time is not None else candidate.temporal.t_event
+            )
             written.extend(await self._commands.write(
                 candidate.content, target, Modality.TEXT, tags=tags,
                 system_metadata=metadata, user_metadata=user_metadata,
-                occurred_at=occurred_at, event_time=event_time,
+                occurred_at=occurred_at, event_time=candidate_event_time,
             ))
         self._log(security.auth.actor, "add", target_scope=scope, detail=auth)
         _logger.info(
