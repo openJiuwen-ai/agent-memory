@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from jiuwen_memory.common.loop_runner import run_coro_sync
 import copy
 import hashlib
 from collections.abc import Mapping, Sequence
@@ -291,7 +292,7 @@ class WriteOpsMixin:
         continuity: ContinuityWrite | None = None,
         operation_id: str | None = None,
     ) -> list[MemoryUnit]:
-        return asyncio.run(
+        return run_coro_sync(
             self.add_async(
                 content,
                 scope,
@@ -1186,7 +1187,7 @@ class WriteOpsMixin:
         event_time: datetime | None = None,
         operation_id: str | None = None,
     ) -> BatchWriteResult:
-        return asyncio.run(
+        return run_coro_sync(
             self.batch_add_async(
                 items,
                 scope,

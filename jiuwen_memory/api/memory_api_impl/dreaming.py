@@ -21,6 +21,7 @@ Engine.evolve → 一次性 EvolveJob（唯一执行链条，dreaming F13 红线
 from __future__ import annotations
 
 import asyncio
+from jiuwen_memory.common.loop_runner import run_coro_sync
 import threading
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
@@ -679,7 +680,7 @@ class DreamingCoordinator:
             scheduler.validate(job)
             job_id = None
             try:
-                job_id = asyncio.run(scheduler.submit(job, channel))
+                job_id = run_coro_sync(scheduler.submit(job, channel))
                 self.check_leadership()
                 with self._mutation_lock:
                     self._save_registration(replace(entry, job_id=job_id), old_entry)
@@ -713,7 +714,7 @@ class DreamingCoordinator:
                                 generation=old_entry.generation,
                                 first_delay=_first_delay_from(old_entry),
                             )
-                            asyncio.run(scheduler.submit(old_job, Channel(old_entry.channel)))
+                            run_coro_sync(scheduler.submit(old_job, Channel(old_entry.channel)))
                         except Exception:
                             logger.exception(
                                 "dreaming register rollback could not restore previous timer"
@@ -1026,7 +1027,7 @@ class DreamingCoordinator:
                     registration_ready=ready,
                 )
                 scheduler.validate(job)
-                job_id = asyncio.run(scheduler.submit(job, channel))
+                job_id = run_coro_sync(scheduler.submit(job, channel))
                 if not job_id:
                     raise RuntimeError("scheduler returned an empty recurring job id")
                 self.check_leadership()
