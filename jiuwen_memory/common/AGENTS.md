@@ -73,6 +73,8 @@ privacy_rule_ids / privacy_categories 诊断摘要，客户端不可赋值。私
 `security/human_authentication/` 定义独立 HumanAuthenticator，passkey 实现在选中时才加载
 可选依赖。两者统一由 security/bootstrap 注册，未配置时不装配。私有 SQLite 状态的
 构造失败清理由 `security/_sqlite_state.py` 统一处理，不加入 StoreManager 检索端口。
+MariaDB 治理状态由 `security/_mariadb_state.py` 提供短连接事务、TLS 与建表检查；
+凭据、审计、授权和委托的 SQL 及领域规则留在各自插件。
 
 ## 行为铁律
 

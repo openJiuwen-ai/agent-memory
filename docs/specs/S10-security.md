@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-11-28 |
+| 最近一次修订日期 | 2026-12-02 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## 显式明文记忆维护
@@ -121,10 +121,13 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
 | `capabilities.py` | 兼容增量能力协议、装配声明校验与安全资源所有者；不改变旧 ABC 抽象方法集合 |
 
 `authorization/` 的契约随接口分支固定，PR2 提供 `StandardAuthorizer`、
-`RoutingAuthorizer`、`SpaceAwareAuthorizer`、memory / SQLite Store 与 PEP 接线，当前实现已
+`RoutingAuthorizer`、`SpaceAwareAuthorizer`、memory / SQLite / MariaDB Store 与 PEP 接线，当前实现已
 完成核心接线；SDK 凭据源与受控代理代写的设计决策见 F04。
-`audit_integrity/`（PR3）提供 `chained_hmac` 实现、内存 / SQLite 链式后端和
+`audit_integrity/`（PR3）提供 `chained_hmac` 实现、内存 / SQLite / MariaDB 链式后端和
 `ProtectedAuditLogger` 接线；必须显式启用，不改变未装配时的 unsupported 契约。
+多进程共享持久化链时，比较预期链头、写入事件及发布新链头必须同事务提交；
+冲突不得遗留事件。读取范围和锚定链头在同一快照内观察。
+
 外部 `AuditAnchor` 没有产品实现，`anchor_policy=required` 无锚点时拒绝。
 
 > 历史状态：这些能力此前平铺在 `common/authentication/`、`credential_store/`、

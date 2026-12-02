@@ -14,6 +14,7 @@ from jiuwen_memory.common.security.authentication.base import AuthProducer
 from jiuwen_memory.common.security.authentication.key_store import KeyStoreProducer
 
 import_required(".memory_key_store", __name__)
+import_required(".mariadb_key_store", __name__)
 import_required(".api_key_authenticator", __name__)
 import_required(".dev_authenticator", __name__)
 import_required(".trusted_authenticator", __name__)

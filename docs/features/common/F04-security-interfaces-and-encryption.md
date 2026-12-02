@@ -39,7 +39,7 @@
 | 静态加密（PR1 / PR1-1） | local KeyProvider、ENC1 KV/FS 装饰器、统一装配开关及索引部署保护契约 | 索引依赖加密卷或后端加密；远端依赖部署方核查；KMS/Vault/HSM 未实装 |
 | 授权与隔离（PR2） | 唯一 PEP/PDP、Grant/Delegation 真源、角色和空间两轴、代理代写 | 私有委托配置不等于动态管理公开接口 |
 | 审计记录 | 普通 AuditLogger、认证/业务判定留痕、真实 actor 和请求关联 | 普通日志没有链式防篡改保证，保留期由部署方管理 |
-| 审计完整性（PR3） | 可选 chained_hmac、内存 / SQLite 链式 Store、LocalKeyProvider MAC 与受保护审计 | 外部锚点无产品实现；未装配返回 unsupported，本地密钥轮换状态不跨重启保存 |
+| 审计完整性（PR3） | 可选 chained_hmac、内存 / SQLite / MariaDB 链式 Store、LocalKeyProvider MAC 与受保护审计 | 外部锚点无产品实现；未装配返回 unsupported，本地密钥轮换状态不跨重启保存 |
 | 隐私分级与用户访问控制 | 可选正则分级、持久化前脱敏、隔离片段密文和独立 Passkey 查看 | 处理环境可信且可使用原文；仅 inline TEXT/CODE；旧库须迁移；文档模式、LLM 分类及分级 TTL/cloud/share 执行未实装 |
 
 身份和目标资源必须分开。`AuthContext.actor` 恒为 org 非空、user/agent 恰一的已认证
@@ -238,7 +238,7 @@ create_grant 在单真源内原子创建：相同 ID/记录重投幂等，冲突
 不得留下此次创建的有效权限；内存先复制后发布，SQLite 在同一事务提交或回滚。
 这是 Store 级按 ID 幂等，不承诺丢失网络响应后的新 grant 请求自动去重。
 
-memory/SQLite GrantStore、DelegationStore 对同 ID 活动记录执行全字段更新；撤销单调，
+memory/SQLite/MariaDB GrantStore、DelegationStore 对同 ID 活动记录执行全字段更新；撤销单调，
 不接受重放复活。内存读写复制可变 Scope，防止对象别名绕过锁内检查。SQLite 委托
 allowed_spaces 使用带 encoding 标记的 JSON，不据内容外观猜编码：旧空串/单值兼容，
 旧含逗号行有歧义时拒绝，由可信运维依据原集合重新写入；坏 JSON/未知版本不变成无限制。
@@ -400,6 +400,13 @@ provider 和格式，自动包装按 Producer/config 选择实现并按对象身
 资源所有权机制关闭本次新建依赖，外部注入的借用后端不转为隐式所有。
 
 ### 5.2 索引及治理数据库的部署保护
+
+采用共享关系数据库的部署可以把主体凭据、审计、兼容权限、授权、委托五项状态
+放在同一个 MariaDB 库。插件各自通过既有工厂选型，部署方预建库和账号，初始化
+时在库内创建独立的 InnoDB 表。表及其文本列显式使用 utf8mb4_nopad_bin，
+使主体和作用域的比较保留大小写与尾随空格差异。每次治理操作拥有独立连接和事务，
+进程退出后已提交状态仍在，提交答复丢失时应用报告错误，不重放未知结果的写入。
+后端静态保护由部署方核查，HMAC 审计链的密钥按原提供方契约管理。
 
 全文、向量、图、融合、实体索引、Markdown 真源、SQLite 文档影子索引以及审计、
 权限、Grant/Delegation SQLite 库采用部署侧磁盘、卷或后端静态加密。直接把索引字段
@@ -609,7 +616,9 @@ ProtectedAuditLogger，内联 provider 配置也按实际实例接线，不能�
 
 chained_hmac 对事件、Scope、UTC 时间、detail 和链上下文做版本化规范化，以用途隔离的
 HMAC 签名，常时间比较摘要，按 proof 自带 KeyRef 验证历史密钥。内存后端只用于显式
-测试选择，SQLite 通过锁内事务与 CAS 原子追加。空库可初始化，旧无签名记录须离线迁移，
+测试选择，SQLite 通过锁内事务与 CAS 原子追加。MariaDB 用 InnoDB 锁定持久链头，
+写者在同一事务内比较链头、写入事件并更新链头。首次签名追加成功时，该事务同时启用签名模式；
+读取空库链头、获取快照或健康检查都保留原模式。已有无签名记录的库须先离线迁移。
 已启用库缺表、缺列、head 不一致或未知 schema 版本均拒绝，不自动修补证据。
 
 增量验证先验证精确 checkpoint，并在同一稳定快照的固定链头内分页；缺 checkpoint、

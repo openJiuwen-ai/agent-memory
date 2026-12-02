@@ -56,6 +56,8 @@ deploy = [
     "elasticsearch>=8,<9",
     "redis>=5",
     "asyncpg>=0.30",
+    # MariaDB storage and governance (verified TLS support).
+    "PyMySQL[rsa]>=1.2.4",
     "pyyaml>=6",
     # 角色记忆证据图的持久图后端（F10 §3.4）。代码惰性导入：未安装时注册仍成功，
     # 装配该后端时报明确错误。

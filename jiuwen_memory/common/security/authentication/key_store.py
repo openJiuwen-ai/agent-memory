@@ -142,6 +142,21 @@ class PrincipalRegistrationCapability(Protocol):
         ...
 
 
+def validate_key_issuance(actor: Scope, role: Role) -> None:
+    """Validate the entire credential scope while preserving its space and session bindings."""
+    if not isinstance(role, Role):
+        raise ValidationError("issue requires a Role")
+    if role is Role.ROOT:
+        raise PermissionDeniedError("issue", message="cannot issue a ROOT key")
+    if not isinstance(actor, Scope):
+        raise ValidationError("issue requires a Scope")
+    values = (actor.org, actor.space, actor.user, actor.agent, actor.session)
+    if any(not isinstance(value, str) or value != value.strip() for value in values):
+        raise ValidationError("issue requires canonical string scope fields")
+    if not actor.org or bool(actor.user) == bool(actor.agent):
+        raise ValidationError("issue requires org and exactly one user or agent")
+
+
 def validate_principal_registration(actor: Scope, role: Role) -> None:
     """初始化只接受组织内单主体，不能用资源范围或会话声明角色。"""
     if not isinstance(actor, Scope):

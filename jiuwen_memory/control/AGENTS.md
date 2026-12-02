@@ -283,3 +283,6 @@ background_trace。任务策略在装配时绑定，不读取提交请求覆盖�
 类型（默认 default，内置 evolve/middle_to_long/dreaming），取消路径也成对结束作用域。
 
 文档团队直写的标签/坐标校验由 engine_impl/doc_mode_support.py 统一完成；Agent/Cloud 两引擎共用，API 保留键校验不放宽。
+
+历史 PermissionManager 的 MariaDB 配置通过相同的权限工厂选择，复用 Scope 覆盖规则。
+生产请求的授权真源继续由安全域 Authorizer 选择。

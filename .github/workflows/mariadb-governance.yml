@@ -1,0 +1,41 @@
+name: MariaDB governance
+on:
+  pull_request:
+  push:
+    branches: [mem2.0]
+jobs:
+  governance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -e ".[dev,security]" "PyMySQL[rsa]>=1.2.4"
+      - name: Start isolated MariaDB and check the effective SQL mode
+        env:
+          TEST_SQL_MODE: ORACLE,STRICT_TRANS_TABLES
+        run: |
+          export MARIADB_ROOT_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$MARIADB_ROOT_PASSWORD"
+          docker run -d --name governance-db -p 127.0.0.1:3307:3306 \
+            -e MARIADB_ROOT_PASSWORD -e MARIADB_ROOT_HOST=% -e MARIADB_DATABASE=gov \
+            mariadb:11.8 --sql-mode="$TEST_SQL_MODE"
+          for delay in {1..60}; do
+            docker exec governance-db healthcheck.sh --connect --innodb_initialized && break
+            sleep 1
+          done
+          mode=$(docker exec -e MYSQL_PWD="$MARIADB_ROOT_PASSWORD" governance-db \
+            mariadb -uroot -Nse "SELECT @@SESSION.sql_mode")
+          for required in ORACLE STRICT_TRANS_TABLES; do
+            case ",$mode," in
+              *",$required,"*) ;;
+              *) echo "Missing requested mode $required"; exit 1 ;;
+            esac
+          done
+          echo "MARIADB_GOVERNANCE_TEST_DSN=mariadb://root:$MARIADB_ROOT_PASSWORD@127.0.0.1:3307/gov" >> "$GITHUB_ENV"
+      - name: Exercise governance stores, concurrent audit and HTTP process reconstruction
+        run: |
+          python -m pytest -q tests/integration/security/test_mariadb*.py \
+            tests/integration/audit_integrity/test_mariadb_audit.py
