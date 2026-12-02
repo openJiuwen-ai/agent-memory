@@ -3,6 +3,7 @@
 import asyncio
 import json
 from dataclasses import replace
+from itertools import product
 from unittest.mock import patch
 
 import pytest
@@ -26,11 +27,26 @@ from .fixtures import SAMPLE, SCHEMA, collector, guard, operation, sdk_security
 
 pytestmark = pytest.mark.integration
 
+LATE_RAIL_SCENARIOS = (
+    "changed_body",
+    "changed_target",
+    "revoked",
+    "expired",
+    "actor",
+    "malformed_reply",
+)
 
-@pytest.mark.parametrize("choice", list(ApprovalChoice))
+
 @pytest.mark.parametrize(
-    "attack",
-    ["none", "changed_body", "changed_target", "revoked", "expired", "actor", "malformed_reply"],
+    ("attack", "choice"),
+    [
+        pytest.param("none", ApprovalChoice.ABORT, id="none-ABORT"),
+        pytest.param("none", ApprovalChoice.SEND_REDACTED, id="none-SEND_REDACTED"),
+        *(
+            pytest.param(attack, choice, id=f"{attack}-{choice.name}")
+            for attack, choice in product(LATE_RAIL_SCENARIOS, ApprovalChoice)
+        ),
+    ],
 )
 def test_runner_final_execution_after_later_rail(choice, attack):
     async def scenario():

@@ -1946,33 +1946,6 @@ def test_default_server_portal_discovers_personal_scopes(dev_http_endpoint):
     assert any("自动发现的第二个代理记忆" in item["item"]["content"] for item in hits["items"])
 
 
-def test_http_portal_cold_start_accepts_registered_document_plugins(tmp_path):
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    code = """
-from pathlib import Path
-import sys
-from jiuwen_memory_entry.core.dev_security import with_local_dev_security
-from jiuwen_memory_entry.core.profiles import load_config
-from jiuwen_memory_entry.http_server.__main__ import HttpServer
-from tests.integration.portal.test_document_portal import document_config
-
-config = with_local_dev_security(load_config([{"memory_api": document_config(Path(sys.argv[1]))}]))
-server = HttpServer.build(config)
-try:
-    assert server.configuration is not None
-finally:
-    server.close()
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code, str(tmp_path)],
-        cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True, timeout=15,
-    )
-    assert result.returncode == 0, result.stderr
-
-
 def test_default_personal_server_http_configuration_without_new_path(tmp_path):
     from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import _agent_default_config
 

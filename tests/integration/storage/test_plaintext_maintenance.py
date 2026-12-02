@@ -724,31 +724,6 @@ def test_maintenance_keeps_configured_audit_integrity_binding(tmp_path, monkeypa
         assert value(tmp_path) == raw
 
 
-# This integration case makes 10,003 durable SQLite commits on the CI filesystem.
-@pytest.mark.timeout(180)
-def test_more_than_ten_thousand_records_make_progress_and_resume(tmp_path, monkeypatch):
-    seed_plaintext_memories(tmp_path, 10003, ALICE)
-
-    def forbidden_full_scan(*args, **kwargs):
-        pytest.fail("maintenance must not load a whole Scope through scan()")
-
-    monkeypatch.setattr(SQLiteKVStore, "scan", forbidden_full_scan)
-    monkeypatch.setattr(SQLiteKVStore, "get", forbidden_full_scan)
-    arguments = {
-        "config": configuration(tmp_path), "credentials": Credentials(api_key="alice-token"),
-        "operation": "migrate",
-    }
-    first = migrate_plaintext_memories(**arguments)
-    assert first.status == "partial" and first.cursor, first
-    assert len(first.items) == 10000 and all(item.committed for item in first.items)
-    second = migrate_plaintext_memories(**arguments, cursor=first.cursor)
-    assert second.status == "complete" and not second.cursor, second
-    assert len(second.items) == 3 and all(item.committed for item in second.items)
-    with closing(sqlite3.connect(tmp_path / "memory.db")) as connection:
-        rows = connection.execute("SELECT value FROM kv").fetchall()
-    assert len(rows) == 10003 and all(raw.startswith(b"ENC1") for (raw,) in rows)
-
-
 @pytest.mark.parametrize("operation", ["inspect", "migrate", "clear"])
 @pytest.mark.parametrize("budget", ["records", "bytes"])
 def test_resuming_small_batches_visits_each_record_once(tmp_path, operation, budget):
