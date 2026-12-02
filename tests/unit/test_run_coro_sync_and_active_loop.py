@@ -101,33 +101,47 @@ class TestRunCoroSync:
         assert errors == []
         assert sorted(results) == [0, 10, 20, 30, 40, 50]
 
+    def test_timeout_cancels_hanging_coro_inside_active_loop(self) -> None:
+        async def _hang() -> None:
+            await asyncio.sleep(10.0)
+
+        async def _outer() -> None:
+            with pytest.raises(TimeoutError, match="timed out"):
+                run_coro_sync(_hang(), timeout=0.05)
+
+        asyncio.run(_outer())
+
 
 class TestLocalMemoryAPIInsideActiveEventLoop:
     def test_sync_add_and_search_succeed_inside_asyncio_run(self) -> None:
         api = assemble()
         scope = Scope(org="test-active-loop", agent="worker")
         security = new_request_context(AuthContext(actor=scope), surface=Surface.INTERNAL)
+        try:
+            async def _inside_workflow() -> tuple[int, int]:
+                units = api.add(
+                    "Use parameterized SQL queries to prevent CWE-89 SQL injection.",
+                    scope,
+                    security=security,
+                    tags=["sqli", "remediation"],
+                )
+                res = api.search(
+                    "parameterized SQL injection",
+                    Context(scope=scope),
+                    security=security,
+                    top_k=3,
+                    disclosure=DisclosureLevel.L2,
+                )
+                return len(units or []), len(getattr(res, "items", []) or [])
 
-        async def _inside_workflow() -> tuple[int, int]:
-            units = api.add(
-                "Use parameterized SQL queries to prevent CWE-89 SQL injection.",
-                scope,
-                security=security,
-                tags=["sqli", "remediation"],
-            )
-            res = api.search(
-                "parameterized SQL injection",
-                Context(scope=scope),
-                security=security,
-                top_k=3,
-                disclosure=DisclosureLevel.L2,
-            )
-            return len(units or []), len(getattr(res, "items", []) or [])
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                added_count, hit_count = asyncio.run(_inside_workflow())
 
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", RuntimeWarning)
-            added_count, hit_count = asyncio.run(_inside_workflow())
-
-        assert added_count >= 1
-        assert hit_count >= 1
-        assert not [w for w in caught if "was never awaited" in str(w.message)]
+            assert added_count >= 1
+            assert hit_count >= 1
+            assert not [w for w in caught if "was never awaited" in str(w.message)]
+        finally:
+            close_fn = getattr(api, "close", None)
+            if callable(close_fn):
+                close_fn()

@@ -133,17 +133,28 @@ class LoopRunner:
         return future.result(timeout)
 
 
-def run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
+def run_coro_sync(
+    coro: Coroutine[Any, Any, _T],
+    *,
+    timeout: float | None = 300.0,
+) -> _T:
     """Execute ``coro`` synchronously, safely handling active event loops.
 
     - Outside a running ``asyncio`` event loop: delegates directly to
       ``asyncio.run(coro)`` with zero extra threads or overhead.
     - Inside an active event loop (e.g. ``openjiuwen.core.workflow``
       ``WorkflowComponent.invoke()``, FastAPI async endpoints, Jupyter):
-      copies the caller's ``contextvars`` context and runs ``asyncio.run(coro)``
-      on a short-lived dedicated daemon thread, propagating return values and
-      exceptions cleanly without raising
-      ``RuntimeError: asyncio.run() cannot be called from a running event loop``.
+      copies the caller's ``contextvars`` context and runs ``coro`` on a
+      short-lived dedicated daemon thread with a bounded ``timeout`` (default
+      ``300.0`` seconds). If the timeout expires, the inner task is cancelled
+      via ``loop.call_soon_threadsafe`` and ``TimeoutError`` is raised so a
+      misbehaving or loop-reentrant coroutine cannot hang the caller forever.
+
+    Note:
+        Calling synchronous APIs directly on an active event-loop thread
+        blocks that loop thread until the coroutine completes or times out.
+        Async callers should prefer native async methods (e.g. ``add_async``)
+        or ``await asyncio.to_thread(...)`` whenever possible.
     """
     try:
         asyncio.get_running_loop()
@@ -153,12 +164,26 @@ def run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
     ctx = contextvars.copy_context()
     result_box: list[_T] = []
     error_box: list[BaseException] = []
+    loop_holder: list[asyncio.AbstractEventLoop] = []
+    task_holder: list[asyncio.Task[_T]] = []
 
     def _worker() -> None:
+        loop = asyncio.new_event_loop()
+        loop_holder.append(loop)
+        asyncio.set_event_loop(loop)
         try:
-            result_box.append(ctx.run(asyncio.run, coro))
+            task = loop.create_task(coro, context=ctx)
+            task_holder.append(task)
+            result_box.append(loop.run_until_complete(task))
         except BaseException as exc:  # noqa: BLE001
             error_box.append(exc)
+        finally:
+            try:
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:  # noqa: BLE001
+                pass
+            asyncio.set_event_loop(None)
+            loop.close()
 
     thread = threading.Thread(
         target=_worker,
@@ -170,7 +195,19 @@ def run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
     except BaseException:
         coro.close()
         raise
-    thread.join()
+    thread.join(timeout=timeout)
+    if thread.is_alive():
+        if loop_holder and task_holder:
+            worker_loop = loop_holder[0]
+            worker_task = task_holder[0]
+            try:
+                worker_loop.call_soon_threadsafe(worker_task.cancel)
+            except RuntimeError:
+                pass
+        thread.join(timeout=1.0)
+        raise TimeoutError(
+            f"run_coro_sync timed out after {timeout}s while running inside an active event loop"
+        )
     if error_box:
         raise error_box[0]
     return result_box[0]

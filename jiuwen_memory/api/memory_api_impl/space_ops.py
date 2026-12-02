@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from jiuwen_memory.common.loop_runner import run_coro_sync
 import json
 from datetime import UTC, datetime
