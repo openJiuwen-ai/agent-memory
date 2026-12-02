@@ -71,6 +71,12 @@ agent-core 侧（openjiwen 仓库）的轨迹传出不在本仓库。
 
 ### 决策
 
+经验抽取允许模型用空正文表示无可提炼经验，按空候选正常结束；此兼容仅适用于
+存在 choice 的空正文，缺失 choices 仍是服务故障。评价、整理不使用该兜底。
+三类算子的模型调用与 JSON 解析共用统一重试预算，避免嵌套重试放大调用次数；
+不采用“所有空响应均成功”的方案，以免掩盖评价或整理失败。回归覆盖真实适配器
+的空正文与空 choices、空响应次数上限以及 JSON 解析失败后恢复。
+
 #### 一、评价算子是独立可选算子（`construction/appraiser.py`）
 
 形式与 `router.py` / `layer_annotator.py` 相同：契约（`Appraiser` + `Appraisal` +

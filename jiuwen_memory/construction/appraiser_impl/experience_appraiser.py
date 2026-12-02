@@ -47,7 +47,7 @@ from jiuwen_memory.common.experience import (
     parse_usage_ref,
 )
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
-from jiuwen_memory.common.log import get_logger, redact_for_log
+from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.security.principal import same_dims
 from jiuwen_memory.common.security.types import reveal_secret
 from jiuwen_memory.common.type_def import (
@@ -85,13 +85,13 @@ from jiuwen_memory.construction.experience import (
     VerdictStore,
     author_digest,
     author_principal,
+    call_experience_llm,
     compress_trace,
     first_user_message,
     has_error_mark,
     last_assistant_reply,
     last_post_result_user_message,
     last_user_message,
-    parse_experience_response,
     scrub_messages,
     tool_call_digest,
     trajectory_expires_at,
@@ -1069,27 +1069,10 @@ class ExperienceAppraiser(Appraiser):
             ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=user_text),
         ]
-        last_exc: Exception | None = None
-        response = ""
-        for attempt in range(self._max_attempts):
-            try:
-                response = self._llm.chat(messages, temperature=0, max_tokens=2048)
-                return parse_experience_response(response, "appraise")
-            except Exception as exc:
-                last_exc = exc
-                if attempt < self._max_attempts - 1:
-                    wait = self._retry_backoff_ms * (2**attempt) / 1000.0
-                    logger.warning(
-                        "ExperienceAppraiser: LLM call failed (attempt %d), retry in %.1fs",
-                        attempt + 1, wait,
-                    )
-                    time.sleep(wait)
-        logger.warning(
-            "ExperienceAppraiser: LLM response unparsable after %d attempts: %s",
-            self._max_attempts,
-            redact_for_log(response[:400]),
+        return call_experience_llm(
+            self._llm, messages, "appraise",
+            max_attempts=self._max_attempts, backoff_ms=self._retry_backoff_ms,
         )
-        raise last_exc if last_exc else RuntimeError("LLM call did not execute")
 
 
 # ====================================================================== #

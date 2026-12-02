@@ -116,3 +116,37 @@ def test_invalid_model_response_is_not_retried():
         call_llm_with_retry(chat, [], max_attempts=3, backoff_ms=0,
                             logger=_logger(), label="T")
     assert chat.calls == 1
+
+
+@pytest.mark.parametrize("kinds, max_attempts, expected_calls", [
+    (["empty"], 3, 2),
+    (["empty"], 1, 1),
+    (["empty", "network", "empty"], 5, 3),
+    (["network", "network", "empty"], 3, 3),
+])
+def test_empty_response_budget_is_shared_and_capped(kinds, max_attempts, expected_calls):
+    outcomes = [LLMServiceError(empty_response=kind == "empty") for kind in kinds]
+    cause = RuntimeError("private response details")
+    outcomes[-1].__cause__ = cause
+    chat = _ScriptedChat(outcomes)
+    with pytest.raises(LLMServiceError) as caught:
+        call_llm_with_retry(chat, [], max_attempts=max_attempts, backoff_ms=0,
+                            logger=_logger(), label="T")
+    assert chat.calls == expected_calls
+    assert caught.value is outcomes[-1] and caught.value.__cause__ is cause
+    assert not caught.value.retryable
+    assert "automatic retries have ended" in str(caught.value)
+    assert "private" not in str(caught.value)
+
+
+@pytest.mark.parametrize("kinds", [["empty"], ["network", "empty"], ["empty", "network"]])
+def test_mixed_transient_errors_can_recover_with_original_backoff(monkeypatch, kinds):
+    waits = []
+    monkeypatch.setattr("jiuwen_memory.construction.llm_retry.time.sleep", waits.append)
+    chat = _ScriptedChat([
+        *(LLMServiceError(empty_response=kind == "empty") for kind in kinds), "ok",
+    ])
+    assert call_llm_with_retry(chat, [], max_attempts=3, backoff_ms=1000,
+                               logger=_logger(), label="T") == "ok"
+    assert chat.calls == len(kinds) + 1
+    assert waits == [1, 2][:len(kinds)]
