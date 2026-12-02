@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from jiuwen_memory.common.loop_runner import run_coro_sync
 import inspect
 import json
 from collections.abc import Callable
@@ -363,7 +364,7 @@ class ContinuityOpsMixin:
             # 只有**原始事件**继承事件时间；派生输出（metadata 带 continuity_output）是
             # 按构建时刻生成的新记忆，不能继承来源的发生时间（角色记忆 F11 4.2）。
             merged = {**(system_metadata or {}), "infer": "false", "middle": "false"}
-            return asyncio.run(
+            return run_coro_sync(
                 self._add_impl(
                     content,
                     scope,
@@ -638,7 +639,7 @@ class ContinuityOpsMixin:
             failed = False
 
             def write_batch(writes, _run=run, _scope=scope):
-                return asyncio.run(
+                return run_coro_sync(
                     self._add_many_impl(writes, _scope, _run, security=security)
                 )
 

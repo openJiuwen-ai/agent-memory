@@ -12,10 +12,13 @@ loop（daemon 线程 ``run_forever``），生命周期由持有者显式关闭�
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 from collections.abc import Coroutine
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
 
 
 class LoopRunner:
@@ -128,3 +131,46 @@ class LoopRunner:
             coro.close()
             raise
         return future.result(timeout)
+
+
+def run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
+    """Execute ``coro`` synchronously, safely handling active event loops.
+
+    - Outside a running ``asyncio`` event loop: delegates directly to
+      ``asyncio.run(coro)`` with zero extra threads or overhead.
+    - Inside an active event loop (e.g. ``openjiuwen.core.workflow``
+      ``WorkflowComponent.invoke()``, FastAPI async endpoints, Jupyter):
+      copies the caller's ``contextvars`` context and runs ``asyncio.run(coro)``
+      on a short-lived dedicated daemon thread, propagating return values and
+      exceptions cleanly without raising
+      ``RuntimeError: asyncio.run() cannot be called from a running event loop``.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    ctx = contextvars.copy_context()
+    result_box: list[_T] = []
+    error_box: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            result_box.append(ctx.run(asyncio.run, coro))
+        except BaseException as exc:  # noqa: BLE001
+            error_box.append(exc)
+
+    thread = threading.Thread(
+        target=_worker,
+        name="agent-memory-sync-bridge",
+        daemon=True,
+    )
+    try:
+        thread.start()
+    except BaseException:
+        coro.close()
+        raise
+    thread.join()
+    if error_box:
+        raise error_box[0]
+    return result_box[0]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from jiuwen_memory.common.loop_runner import run_coro_sync
 import json
 import threading
 import time
@@ -201,7 +202,7 @@ class HumanDisclosure:
                 raise ValidationError("memory changed; request a new human verification")
             # Audit failure must prevent release of plaintext.
             self._record("human_disclosure", "allow", unit.scope, unit.id, auth)
-            result = asyncio.run(self._render(pending.operation, unit))
+            result = run_coro_sync(self._render(pending.operation, unit))
             return {"unit_id": result.unit_id, "content": result.content}
         except Exception:
             self._record("human_disclosure", "deny", scope, uid, auth)
