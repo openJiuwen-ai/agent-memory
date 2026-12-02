@@ -442,7 +442,7 @@ PolicyManager 是少量已知键的策略表，不适合 prompt 长文本、连�
 
 实现基线：
 
-- CLI 验证顶层存储配置错误和 SQLite 跨进程读写（`test_cli.py`、`test_cli_persistence.py`）。
+- CLI 验证顶层存储配置错误（`test_cli.py`）。
 - GitCode #299 回归覆盖引擎简写、部分参数、显式空参数、具名依赖回退告警、文档模式共享索引、
   关闭向量的索引与去重，以及纯数据合并保持整体替换（`test_build_kernel_config.py`、
   `test_document_security_lifecycle.py`）。

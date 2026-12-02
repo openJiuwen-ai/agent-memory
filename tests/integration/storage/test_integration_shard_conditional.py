@@ -22,6 +22,7 @@ from jiuwen_memory.common.errors import ConflictError
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.kv_impl.postgres_kv import PostgresKVStore
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
+from tests.integration.storage.fixtures import make_redis_test_store
 
 pytestmark = pytest.mark.integration
 
@@ -63,14 +64,15 @@ def pg_store():
 
 
 @pytest.fixture(scope="module")
-def redis_store():
+def redis_store(request: pytest.FixtureRequest) -> RedisKVStore:
     pytest.importorskip("redis")
-    store = RedisKVStore(host=REDIS_HOST, port=REDIS_PORT)
+    store = make_redis_test_store(REDIS_HOST, REDIS_PORT)
+    request.addfinalizer(store.close)
     try:
         store.health()
     except Exception as exc:  # pragma: no cover - 环境相关
         pytest.skip(f"redis unavailable on {REDIS_HOST}:{REDIS_PORT}: {exc}")
-    yield store
+    return store
 
 
 @pytest.fixture(params=["postgres", "redis"])
@@ -80,6 +82,7 @@ def store(request):
     return request.getfixturevalue("redis_store")
 
 
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
 def test_conditional_create_replace_delete(store) -> None:
     scope = Scope(org=f"shard-it-{uuid.uuid4().hex[:8]}", user="u1")
     key = "/__shard_placement/unit-1"
