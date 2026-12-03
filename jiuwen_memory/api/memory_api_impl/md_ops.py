@@ -20,12 +20,18 @@ from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import COORDS_KEY, Context, MemoryUnit, Scope
 from jiuwen_memory.storage.markdown import MarkdownStore
 from jiuwen_memory.storage.markdown_impl._md_path import collective_document_path, is_diary_filename
+from jiuwen_memory.storage.markdown_impl.profile_document import BASENAME as PROFILE_BASENAME
 
 from .local_support import _strip_transient_metadata, space_scope_for_md_read
 
 
 def _unique_scopes(scopes):
     return list({(s.org, s.space, s.user, s.agent, s.session): s for s in scopes}.values())
+
+
+def _require_profile_document(context: Context, md_filename: str) -> None:
+    if md_filename != PROFILE_BASENAME or context.extensions:
+        raise ValidationError("Whole-document mode requires user_profile.md and an owner scope")
 
 
 class MdOpsMixin:
@@ -38,7 +44,8 @@ class MdOpsMixin:
         *,
         security: RequestSecurityContext,
         line_range: tuple[int, int] | None = None,
-    ) -> list[MemoryUnit]:
+        whole_document: bool = False,
+    ) -> list[MemoryUnit] | dict[str, str]:
         """按 ``md_filename`` + 行范围读 md 文件原文，返回命中的 MemoryUnit 列表（F08）。
 
         鉴权 ``READ`` 单段（与 ``get`` / ``list`` 同口径，D5），target 是折算后的反查
@@ -49,8 +56,15 @@ class MdOpsMixin:
         解析在 Engine 层，本层不拆 Context。返回前剥瞬态键（coords 等是判定输入 /
         路径解析依据，不是条目属性），与 ``add`` 出口同处置。
         """
+        if whole_document:
+            _require_profile_document(context, md_filename)
+            if line_range is not None:
+                raise ValidationError("Whole-document reads do not accept line_range")
+            return self._read_profile_summary(context.scope, security=security)
         if "collective_target" in context.extensions:
-            paths, scopes = self._collective_document_scope(context, md_filename, security, Action.READ)
+            paths, scopes = self._collective_document_scope(
+                context, md_filename, security, Action.READ,
+            )
             units = []
             for path in paths:
                 units.extend(self._collective_document_units(path, scopes, md_filename, line_range))
@@ -107,7 +121,8 @@ class MdOpsMixin:
         new_text: str,
         *,
         security: RequestSecurityContext,
-    ) -> list[MemoryUnit]:
+        revision: str | None = None,
+    ) -> list[MemoryUnit] | dict[str, str]:
         """按 ``md_filename`` + ``old_text`` 在文件内做唯一替换，返回受影响的新 unit 列表（F08）。
 
         鉴权 ``WRITE`` 对 ``context.scope`` 单段（与 ``add`` 同口径，D5）——edit 走继承式
@@ -116,10 +131,19 @@ class MdOpsMixin:
         ``ENTRY_RULES`` 登记 ``edit_md_file`` 触发 ``_ensure_space_state_allows``）。返回
         新 unit（旧版已标 SUPERSEDED）并剥瞬态键。
         """
+        if revision is not None:
+            _require_profile_document(context, md_filename)
+            if old_text != "":
+                raise ValidationError("Whole-document edits require empty old_text")
+            return self._edit_profile_summary(context.scope, new_text, revision, security=security)
         if "collective_target" in context.extensions:
             if not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
-                raise ValidationError("Collective edit requires a non-empty old_text and a string new_text")
-            paths, scopes = self._collective_document_scope(context, md_filename, security, Action.WRITE)
+                raise ValidationError(
+                    "Collective edit requires a non-empty old_text and a string new_text"
+                )
+            paths, scopes = self._collective_document_scope(
+                context, md_filename, security, Action.WRITE,
+            )
             self._ensure_space_writable(context.scope)
             self._ensure_audit_integrity_healthy()
             return self._edit_shared_document(
@@ -132,7 +156,8 @@ class MdOpsMixin:
         self._ensure_audit_integrity_healthy()
         if self._shared_profile(context.scope, md_filename):
             return self._edit_shared_document(
-                ("USER.md",), self._profile_scopes(context.scope), md_filename, old_text, new_text, security,
+                ("USER.md",), self._profile_scopes(context.scope),
+                md_filename, old_text, new_text, security,
             )
         units = asyncio.run(
             self._commands.edit_md_file(context, md_filename, old_text, new_text)
@@ -141,7 +166,10 @@ class MdOpsMixin:
         return [_strip_transient_metadata(unit) for unit in units]
 
     def _shared_profile(self, scope: Scope, filename: str) -> bool:
-        return self._document_mode and not self._routing_enabled() and filename == "USER.md" and bool(scope.user)
+        return (
+            self._document_mode and not self._routing_enabled()
+            and filename == "USER.md" and bool(scope.user)
+        )
 
     def _profile_scopes(self, scope: Scope) -> list[Scope]:
         home = (scope.org, scope.space, scope.user, scope.session)
@@ -153,7 +181,9 @@ class MdOpsMixin:
 
     def _edit_shared_document(self, paths, scopes, filename, old_text, new_text, security):
         if not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
-            raise ValidationError("Shared document edit requires a non-empty old_text and a string new_text")
+            raise ValidationError(
+                "Shared document edit requires a non-empty old_text and a string new_text"
+            )
         matches = []
         for path in paths:
             units = self._collective_document_units(path, scopes, filename, None)
@@ -200,7 +230,9 @@ class MdOpsMixin:
         elif target in ("project", "team", "group"):
             if filename != "MEMORY.md" and (target != "project" or not is_diary_filename(filename)):
                 raise ValidationError("Invalid collective document target or filename")
-            dimension = next((d for d in dimensions_of(scope, coordinates) if d.kind == target), None)
+            dimension = next(
+                (d for d in dimensions_of(scope, coordinates) if d.kind == target), None,
+            )
             if dimension is None or dimension not in self._member_store().active_dimensions(scope):
                 raise PermissionDeniedError("Collective document requires active membership")
             scopes = [

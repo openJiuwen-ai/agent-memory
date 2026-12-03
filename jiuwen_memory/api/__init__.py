@@ -104,7 +104,7 @@ from jiuwen_memory.common.type_def.continuity import (
     ViewBudget,
 )
 
-# Private assembly dependency of the bundled SDK adapter.
+# Private assembly dependencies of the bundled hosts.
 from jiuwen_memory.config.auto_overlay import (
     _config_overlay_candidates as _config_overlay_candidates,
 )
@@ -192,6 +192,9 @@ from .memory_api_impl import (
     assemble_managed_server_runtime,
     assemble_runtime,
     assemble_server_runtime,
+)
+from .memory_api_impl.assembly import (
+    _prepare_document_dreaming as _prepare_document_dreaming,
 )
 from .personal_memory import read_personal_record
 from .runtime_configuration import sdk_continuity_runtime_identity

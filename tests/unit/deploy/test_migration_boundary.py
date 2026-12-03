@@ -29,7 +29,8 @@ def test_memory_api_has_no_migration_or_error_result_exports():
         ("search", "RetrievalResult | PersonalSearchResult"),
         ("inspect", "list[MemoryUnit]"),
         ("trace", "list[MemoryUnit]"),
-        ("read_md_file", "list[MemoryUnit]"),
+        # The dictionary result is available only in explicit whole-document mode.
+        ("read_md_file", "list[MemoryUnit] | dict[str, str]"),
         ("export_space", "str"),
     ],
 )

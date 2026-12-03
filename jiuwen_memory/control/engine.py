@@ -35,6 +35,7 @@ from jiuwen_memory.common.type_def import (
     Scope,
 )
 from jiuwen_memory.construction import EvolveMode
+from jiuwen_memory.construction.evolver import ProfileSummaryOperation
 from jiuwen_memory.construction.source_update import SourceUpdatePlan
 from jiuwen_memory.control.policy import PolicyManager
 from jiuwen_memory.control.types import (
@@ -43,6 +44,7 @@ from jiuwen_memory.control.types import (
     BatchWriteOutcome,
 )
 from jiuwen_memory.retrieval import RetrievalQuery, RetrievalResult
+from jiuwen_memory.storage.domain_store import DomainStore
 from jiuwen_memory.storage.kv import KVStore
 
 from .base import ControlOperator
@@ -73,6 +75,10 @@ class EngineProducer(Factory):
 
 class MemoryEngine(ControlOperator):
     """编排接口层各语义；本身不实现具体能力，驱动各层算子完成。"""
+
+    @property
+    def document_store(self) -> DomainStore | None:
+        return None
 
     def configure_retention(self, guard) -> None:
         from jiuwen_memory.common.errors import UnsupportedCapabilityError
@@ -367,6 +373,7 @@ class MemoryEngine(ControlOperator):
         candidate: CandidateSource | dict | None = None,
         buckets: list[Scope] | None = None,
         denied_scopes: list[str] | None = None,
+        summarize_profile: ProfileSummaryOperation | None = None,
     ) -> str | None:
         """触发一次演进执行：委托 Scheduler 提交一次性 EvolveJob，返回任务 id。
 
@@ -375,7 +382,8 @@ class MemoryEngine(ControlOperator):
         None=谓词全量源。``buckets`` / ``denied_scopes`` 仅供 fan-out 候选源：
         API 层逐桶鉴权后传入获准桶列表（None = 内核直调路径，resolver 自行
         枚举全部命中桶）；``denied_scopes`` 为 API 层鉴权拒绝的桶标签，随
-        JobInfo 回显。dreaming 的注册/注销/恢复编排不在此层（API 层
+        JobInfo 回显。``summarize_profile`` 是画像巩固任务的请求绑定回调，由上层
+        完成身份与来源鉴权后注入。dreaming 的注册/注销/恢复编排不在此层（API 层
         DreamingCoordinator）。
         """
 

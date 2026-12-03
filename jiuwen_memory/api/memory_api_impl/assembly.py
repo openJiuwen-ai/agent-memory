@@ -23,9 +23,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -95,12 +98,14 @@ from jiuwen_memory.config.encryption import (
 )
 from jiuwen_memory.construction.bootstrap import register_constructors
 from jiuwen_memory.construction.common import resolve_message_store
+from jiuwen_memory.construction.evolver_impl.user_profile_summary import UserProfileSummary
 from jiuwen_memory.construction.experience import (
     DEFAULT_SPACE_OWN,
     ExperienceConfig,
     make_erasure_callback,
     parse_experience_config,
 )
+from jiuwen_memory.construction.profile_merge import ProfileMerge, ProfileMergeProducer
 from jiuwen_memory.construction.router import optional_router
 from jiuwen_memory.control.application import SpaceLifecycleService
 from jiuwen_memory.control.bootstrap import register_controllers
@@ -133,6 +138,57 @@ from .local_memory_api import LocalMemoryAPI
 logger = get_logger(__name__)
 
 AUTO_SECURITY_RUNTIME = object()
+
+
+def _prepare_document_dreaming(
+    config: dict | None, *, resident: bool = False,
+) -> tuple[dict, str, int | None]:
+    """Resolve profile scheduling and apply defaults for resident document hosts."""
+    config = config if config is not None else {}
+    store = config.get("markdown_store", {}).get("default")
+    store_root = store.get("params", {}).get("root") if isinstance(store, dict) else None
+    root = os.path.normcase(str(Path(store_root).expanduser().resolve())) if store_root else ""
+    globals_config = config.get("globals", {})
+    settings = globals_config.get("memory_consolidation", {})
+    if not isinstance(settings, dict):
+        raise ValidationError("globals.memory_consolidation must be a mapping")
+    if (
+        not root or settings.get("enabled", True) is not True
+        or not should_write_document(globals_config.get("write_document"))
+    ):
+        return config, root, None
+    interval = settings.get("interval_seconds", 4 * 60 * 60)
+    if type(interval) is not int or interval <= 0:
+        raise ValidationError("Memory consolidation interval_seconds must be positive")
+    if not resident:
+        return config, root, interval
+
+    config = deepcopy(config)
+    globals_config = config.setdefault("globals", {})
+    if not globals_config.get("dreaming_registry_store"):
+        stores = config.setdefault("kv_store", {})
+        name = "memory_background"
+        suffix = 1
+        while name in stores:
+            name = f"memory_background_{suffix}"
+            suffix += 1
+        stores[name] = {
+            "target": "sqlite",
+            "params": {
+                "db_path": str(Path(root) / "memory/.shadow/memory-dreaming.db"),
+                "fixed_path": True,
+            },
+        }
+        globals_config["dreaming_registry_store"] = name
+    schedulers = config.setdefault("scheduler", {})
+    scheduler = schedulers.get("default", "in_process")
+    target = scheduler.get("target") if isinstance(scheduler, dict) else scheduler
+    if target == "in_process":
+        logger.info("Profile scheduling selects async_timer for scheduler.default")
+        schedulers["default"] = {
+            "target": "async_timer", "params": {"tick_interval": min(10, interval)},
+        }
+    return config, root, interval
 
 _SCHEMA_TARGETS = frozenset(
     {
@@ -778,6 +834,7 @@ def _build_kernel(
     kv: KVStore | None = None,
     config: Config | Mapping[str, Any] | None = None,
     *,
+    consolidation_ready: Callable[[Scope], Awaitable[bool]] | None = None,
     managed_plan: Any = None,
     log_handler: logging.Handler | None = None,
 ) -> _Kernel:
@@ -802,7 +859,8 @@ def _build_kernel(
         if managed_plan is not None:
             lifecycle.failure_cleanup.append(managed_plan.close)
         kernel = _assemble_kernel(
-            policies, kv, ctx, config, managed_plan=managed_plan, log_handler=log_handler
+            policies, kv, ctx, config, managed_plan=managed_plan, log_handler=log_handler,
+            consolidation_ready=consolidation_ready,
         )
         if managed_plan is not None:
             managed_plan.validate_version()
@@ -833,6 +891,16 @@ def _build_kernel(
         return kernel
 
 
+def _build_profile_merge(ctx: AssemblyContext) -> ProfileMerge:
+    settings = ctx.globals.get("memory_consolidation", {})
+    if not isinstance(settings, dict):
+        raise ValidationError("globals.memory_consolidation must be a mapping")
+    selector = settings.get("profile_merge", {
+        "target": "llm", "params": {"llm": settings.get("llm", "default")},
+    })
+    return ProfileMergeProducer.dep(ComponentConfig(params={"profile_merge": selector}, ctx=ctx))
+
+
 def _bind_collective_extractor(ctx: AssemblyContext):
     """Assemble a lazy extractor behind the collective write operation."""
     from functools import lru_cache
@@ -860,6 +928,7 @@ def _assemble_kernel(
     ctx: AssemblyContext,
     config: Config | None,
     *,
+    consolidation_ready: Callable[[Scope], Awaitable[bool]] | None = None,
     managed_plan: Any = None,
     log_handler: logging.Handler | None = None,
 ) -> _Kernel:
@@ -1020,7 +1089,6 @@ def _assemble_kernel(
     collective_extractor = None
     if document_mode:
         from functools import partial
-        from pathlib import Path
 
         from jiuwen_memory.construction.dedup_impl.project_team_dedup import ProjectTeamDedup
         from jiuwen_memory.storage.collective_members import KVBackedMemberStore
@@ -1032,12 +1100,26 @@ def _assemble_kernel(
         if storage.has_shadow_index():
             shadow_for_collective = storage.shadow_index()
             collective_dedup = partial(ProjectTeamDedup.contains_exact, shadow_for_collective)
+    dreaming_registry_store = root.get("dreaming_registry_store", "")
+    if not isinstance(dreaming_registry_store, str):
+        raise ValidationError("globals.dreaming_registry_store must name a KV store")
+    document_store = engine.document_store
+    profile_reason = "Profile summary requires a document-enabled engine"
+    if document_mode and document_store is not None:
+        profile_reason = document_store.profile_unavailable_reason
+    profile_summary = (
+        UserProfileSummary(_build_profile_merge(ctx), document_store)
+        if document_store is not None and not profile_reason else None
+    )
     api = LocalMemoryAPI(
         engine=engine,
         permission=permission,
         scheduler=scheduler,
         dreaming_lock=dreaming_lock,
         dreaming_standby=dreaming_standby,
+        dreaming_registry_kv=(
+            storage.kv(dreaming_registry_store) if dreaming_registry_store else None
+        ),
         policy=PolicyProducer.dep(root, default="dict"),
         governor=GovernorProducer.dep(root, default="in_memory"),
         audit_logger=audit_logger,
@@ -1081,6 +1163,9 @@ def _assemble_kernel(
             if erasure_callback is not None
             else None
         ),
+        profile_summary=profile_summary,
+        consolidation_ready=consolidation_ready,
+        profile_unavailable_reason=profile_reason,
         authorizer=authorizer,
         credential_registry=credential_registry,
         continuity=continuity,
@@ -1323,9 +1408,12 @@ def assemble_runtime(
     config: Config | Mapping[str, Any] | None = None,
     *,
     log_handler: logging.Handler | None = None,
+    consolidation_ready: Callable[[Scope], Awaitable[bool]] | None = None,
 ) -> MemoryRuntime:
     """一次装配 SDK 认证、业务 API 与启动/关闭句柄，不暴露存储或任务控制器端口。"""
-    kernel = _build_kernel(policies, kv, config, log_handler=log_handler)
+    kernel = _build_kernel(
+        policies, kv, config, log_handler=log_handler, consolidation_ready=consolidation_ready,
+    )
     return _runtime_from_kernel(kernel)
 
 
@@ -1389,12 +1477,15 @@ def assemble_managed_runtime(
     locked_keys: frozenset[str] = frozenset(),
     policies: dict[str, str] | None = None,
     kv: KVStore | None = None,
+    consolidation_ready: Callable[[Scope], Awaitable[bool]] | None = None,
 ) -> ManagedMemoryRuntime:
     """可信宿主提供配置能力与授权，覆盖层在同一次 Runtime 装配前恢复。"""
     from .managed_assembly import ManagedAssemblyPlan
 
     plan = ManagedAssemblyPlan(store, llm_instances, authorize, url_allowed, locked_keys)
-    kernel = _build_kernel(policies, kv, config, managed_plan=plan)
+    kernel = _build_kernel(
+        policies, kv, config, managed_plan=plan, consolidation_ready=consolidation_ready,
+    )
     return _runtime_from_kernel(kernel)
 
 

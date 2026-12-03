@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import struct
+from contextlib import closing
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -389,6 +390,29 @@ def test_insert_duplicate_id_conflicts(tmp_path) -> None:
     store.insert_units(SCOPE, [_unit("u1", "a")])
     with pytest.raises(ConflictError):
         store.insert_units(SCOPE, [_unit("u1", "b")])
+
+
+def test_existing_profile_index_tracks_edit_before_first_summary_after_restart(tmp_path):
+    store = _store(tmp_path)
+    unit = _unit("u1", "old content")
+    store.insert_units(SCOPE, [unit])
+    consumed = store.profile_input_high_watermark(SCOPE)
+    # Recreate the previous schema, which only recorded inserts and deletes.
+    store.close()
+    with closing(sqlite3.connect(tmp_path / "shadow.db")) as connection:
+        connection.execute("DROP TRIGGER profile_input_update")
+        connection.commit()
+
+    store = _store(tmp_path)
+    try:
+        unit.segments[0].content = "corrected content"
+        store.update_units(SCOPE, [unit])
+        upper = store.profile_input_high_watermark(SCOPE)
+        assert upper > consumed
+        page = store.profile_input_page(SCOPE, consumed, upper, 8)
+        assert [(seq, uid) for seq, uid, _ in page] == [(upper, "u1")]
+    finally:
+        store.close()
 
 
 def test_update_overwrites_content_and_preserves_project_guard(tmp_path) -> None:
@@ -1080,7 +1104,9 @@ def test_vector_visibility_keeps_knn_for_unrestricted_scope(tmp_path, private):
 
     tokenizer = WhitespaceTokenizer()
     embedder = HashingEmbedder(tokenizer, dim=64)
-    store = SqliteDocumentShadowIndex(str(tmp_path / "visibility.db"), tokenizer=tokenizer, embedder=embedder)
+    store = SqliteDocumentShadowIndex(
+        str(tmp_path / "visibility.db"), tokenizer=tokenizer, embedder=embedder,
+    )
     try:
         shareable = "true" if private else True
         rows = [_unit("visible", "ocean " + "filler " * 20, {

@@ -71,12 +71,14 @@ function memoryStorage() {
 function setup(handler, listHandler, {
   bootstrap, bootstrapStatus=200, hash=bootstrap?'#access=grant':'', onHeaders,
   history={state:null,replaceState(state){this.state=state;}},
+  profileHandler=async () => response({available:false}),
   storage=memoryStorage(),
 } = {}) {
   const copied=[];
   const nodes = new Map();
   const get = id => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); };
   for (const id of ['source', 'search-source', 'agent', 'project', 'tier', 'memory-class']) get(id).value = '*';
+  get('profile-summary-form').hidden = true;
   get('lifecycle').value = 'active';
   for (const [tag, id] of html.matchAll(/<[^>]+ id="([^"]+)"[^>]*>/g)) {
     for (const [, marker, key] of tag.matchAll(/ (data-i18n(?:-label|-placeholder)?)="(\w+)"/g)) {
@@ -113,6 +115,9 @@ function setup(handler, listHandler, {
       assert.match(url, /^\/v1\//);
       onHeaders?.(args.headers);
       const action = url.split('/').pop();
+      if (action.startsWith('profile-summary')) {
+        return profileHandler(action, JSON.parse(args.body));
+      }
       if (action === 'list' && listHandler) {
         const {offset,limit,extensions}=JSON.parse(args.body);
         return listHandler({offset,limit,...extensions.personal});
@@ -952,6 +957,74 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   assert.equal(reloaded.run('sharedPortal'),false);
 }
 
+async function profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft() {
+  let body = '## 用户偏好\n- **先给结论**\n<img src=x onerror=alert(1)>';
+  let revision = 'original';
+  const page = setup(() => assert.fail('unexpected API'), undefined, {
+    profileHandler: async (action, payload) => {
+      if (action === 'profile-summary-edit') {
+        if (payload.revision !== revision) return response({error:'ConflictError'}, false, 409);
+        body = payload.body;
+        revision = 'saved';
+      }
+      return response({available:true, body, revision});
+    },
+  });
+  await page.run('loadOverview()');
+  assert.match(page.get('profile-summary-body').textContent, /用户偏好.*先给结论.*<img/);
+  assert.deepEqual(page.get('profile-summary-body').children.map(child => child.tag),
+    ['h4', 'ul', 'div']);
+  page.get('edit-profile-summary').onclick();
+  assert.equal(page.get('profile-summary-input').value, body);
+  page.get('profile-summary-input').value = '## 用户偏好\n- 回答用中文';
+  await page.get('profile-summary-form').onsubmit({preventDefault() {}});
+  assert.match(page.get('profile-summary-body').textContent, /回答用中文/);
+  assert.equal(page.get('profile-summary-form').hidden, true);
+  page.get('edit-profile-summary').onclick();
+  page.get('profile-summary-input').value = '我的未保存修改';
+  body = 'Dreaming 的更新';
+  revision = 'dreaming';
+  await page.get('profile-summary-form').onsubmit({preventDefault() {}});
+  assert.match(page.get('profile-summary-status').textContent, /草稿仍在编辑框中/);
+  assert.equal(page.get('profile-summary-input').value, '我的未保存修改');
+  await page.get('cancel-profile-summary').onclick();
+  assert.match(page.get('profile-summary-body').textContent, /Dreaming 的更新/);
+}
+
+async function profileSummaryUpdateUsesExistingJobs() {
+  let body = '';
+  let nextStatus = 'succeeded';
+  const actions = [];
+  const page = setup(async (action, payload) => {
+    actions.push(action);
+    if (action === 'evolve') {
+      assert.deepEqual(payload, {});
+      return response({job_id:'summary-job'});
+    }
+    assert.equal(action, 'job_status');
+    assert.deepEqual(payload, {job_id:'summary-job'});
+    if (nextStatus === 'succeeded') body = '先给结论。';
+    return response({status:nextStatus});
+  }, undefined, {
+    profileHandler: async () => response({available:true, body, revision:'summary'}),
+  });
+  await page.run('loadProfileSummary()');
+  const button = page.get('update-profile-summary');
+  assert.equal(button.hidden, false);
+  const update = button.onclick();
+  assert.equal(button.disabled, true);
+  await button.onclick();
+  await update;
+  assert.deepEqual(actions, ['evolve', 'job_status']);
+  assert.equal(page.get('profile-summary-body').textContent, '先给结论。');
+  assert.match(page.get('profile-summary-status').textContent, /已更新/);
+  nextStatus = 'failed';
+  await button.onclick();
+  assert.equal(page.get('profile-summary-body').textContent, '先给结论。');
+  assert.match(page.get('profile-summary-status').textContent, /请重试/);
+  assert.equal(button.disabled, false);
+}
+
 (async () => {
   await experienceTabHandlesBootstrapFailure();
   await experiencesUseReadOnlyDetailAndBoundSession();
@@ -963,6 +1036,8 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   await filterBadgeCountsAdditionalPanelConditions();
   await unifiedSearchKeepsScopesSeparate();
   await topicShortcutsUseExistingFilters();
+  await profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft();
+  await profileSummaryUpdateUsesExistingJobs();
   await overviewCountsAndFailure();
   await freshCopy();
   await singleForgetUnlocksRemainingMemory();

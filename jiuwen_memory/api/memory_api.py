@@ -466,6 +466,7 @@ class MemoryAPI(ABC):
         可选四类候选源，缺省谓词全量源）；``dreaming=True`` 注册定时
         （``interval>0``，KV 持久化，重启恢复）；``dreaming=False`` 注销
         （命中 (scope, mode) 注册则取消并删除，返回 None）。
+        MEMORY_CONSOLIDATE 的默认后台周期任务可用 reuse_existing=True 复用相同周期的注册。
         """
 
     @abstractmethod
@@ -476,7 +477,8 @@ class MemoryAPI(ABC):
         *,
         security: RequestSecurityContext,
         line_range: tuple[int, int] | None = None,
-    ) -> list[MemoryUnit]:
+        whole_document: bool = False,
+    ) -> list[MemoryUnit] | dict[str, str]:
         """按 ``md_filename`` + 行范围读 md 文件原文，返回命中的 MemoryUnit 列表（F08）。
 
         入参形态与 :meth:`search` 一致（用 ``context: Context``）：``context.scope``
@@ -491,6 +493,9 @@ class MemoryAPI(ABC):
         本层据 ``context.scope`` 鉴权 ``READ``（单段，与 :meth:`get` / :meth:`list`
         同口径，F08 D5）。文档模式真源是 md + 影子索引，非文档模式无 md 文件——
         ``InMemoryEngine`` 抛 :class:`~common.errors.ValidationError`。
+
+        ``whole_document=True`` 读取本人的 Dreaming ``user_profile.md``，不接受行范围或
+        Context 扩展。返回 ``{"body": ..., "revision": ...}``，未生成时两个字段均为空。
         """
 
     @abstractmethod
@@ -502,7 +507,8 @@ class MemoryAPI(ABC):
         new_text: str,
         *,
         security: RequestSecurityContext,
-    ) -> list[MemoryUnit]:
+        revision: str | None = None,
+    ) -> list[MemoryUnit] | dict[str, str]:
         """按 ``md_filename`` + ``old_text`` 在文件内做唯一替换，返回受影响的新
         MemoryUnit 列表（F08）。
 
@@ -519,6 +525,9 @@ class MemoryAPI(ABC):
 
         本层据 ``context.scope`` 鉴权 ``WRITE``（单段，与 :meth:`add` 同口径——edit 本质
         是写入新记忆，语义对齐 ``add`` 而非 ``update``，F08 D5 / R6）。
+
+        传入 ``revision`` 则按版本替换本人的 Dreaming ``user_profile.md`` 全文。
+        ``old_text`` 传空字符串，``new_text`` 为新正文；返回正文和新版本。
         """
 
     @abstractmethod

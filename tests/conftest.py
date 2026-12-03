@@ -100,6 +100,20 @@ def _serialize_source_parsing() -> Any:
 
 
 @pytest.fixture
+def built_component():
+    """Look up a component assembled through the factory during this test."""
+    from jiuwen_memory.common.factory.factory import Factory
+
+    components = []
+
+    def lookup(kind):
+        return next(instance for instance in reversed(components) if isinstance(instance, kind))
+
+    with Factory.observe_builds(components.append):
+        yield lookup
+
+
+@pytest.fixture
 def managed_models():
     from jiuwen_memory.common.factory.factory import Factory
     from jiuwen_memory.config.model_runtime import ManagedLLM

@@ -16,10 +16,12 @@ from __future__ import annotations
 
 from abc import abstractmethod
 
+from jiuwen_memory.common.errors import UnsupportedStorageCapabilityError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import MemoryUnit, Scope
 
 from .base import BaseStore, StoreType
+from .security import StorageAccessContext
 from .types import ScoredID, TextQuery, VectorQuery
 
 
@@ -36,6 +38,24 @@ class ShadowIndexProducer(Factory):
 
 class DocumentShadowIndex(BaseStore):
     """文档场景影子索引契约。"""
+
+    supports_profile_inputs = False
+
+    def profile_input_high_watermark(
+        self, scope: Scope, *, access: StorageAccessContext | None = None,
+    ) -> int:
+        raise UnsupportedStorageCapabilityError("profile input window unavailable")
+
+    def profile_input_owner_scopes(
+        self, scope: Scope, after: int, through: int, *, access: StorageAccessContext | None = None,
+    ) -> list[Scope]:
+        raise UnsupportedStorageCapabilityError("profile input scopes unavailable")
+
+    def profile_input_page(
+        self, scope: Scope, after: int, through: int, limit: int, *,
+        access: StorageAccessContext | None = None,
+    ) -> list[tuple[int, str, bytes]]:
+        raise UnsupportedStorageCapabilityError("profile input page unavailable")
 
     @property
     def write_lock_key(self) -> str:
