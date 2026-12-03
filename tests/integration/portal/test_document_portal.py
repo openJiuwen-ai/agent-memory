@@ -358,6 +358,43 @@ def memory_content(unit):
     return "\n".join(segment["content"] for segment in unit["segments"])
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_personal_sdk_portal_cannot_manage_a_separate_service(
+    tmp_path, monkeypatch, shared,
+):
+    from jiuwen_memory_entry.core.dev_security import with_local_dev_security
+    from jiuwen_memory_entry.core.profiles import load_config
+
+    home = tmp_path / "local-service"
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(home))
+    memory = document_config(tmp_path) if shared else {}
+    config = with_local_dev_security(load_config([{"memory_api": memory}]))
+    auth = build_dev_authenticator()
+
+    async def open_as(credential_id):
+        def security():
+            principal = replace(auth.authenticate(Credentials()), credential_id=credential_id)
+            return new_request_context(principal, surface=Surface.SDK)
+
+        provider = AgentMemoryMemoryProvider(
+            config_dict=config.settings["memory_api"], security_provider=security,
+        )
+        try:
+            await provider.initialize(scope_id="local", user_id="developer", agent_id="rail")
+            browser = Browser(await provider.open_portal())
+            assert browser.shared == shared
+            status, data = browser.call("agent_connections", {"action": "status"})
+            assert status == 200 and data["availability"] == "unsupported"
+            assert "service_home" not in data and len(data["clients"]) == 6
+            assert browser.call("agent_connections", {"action": "scan"})[0] == 403
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(open_as(""))
+    asyncio.run(open_as("another-credential"))
+    assert not home.exists()
+
+
 class Browser:
     def __init__(self, url, *, opener=None):
         parts = urlsplit(url)

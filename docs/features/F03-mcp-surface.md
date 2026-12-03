@@ -144,7 +144,7 @@ space_usage、get/set_space_policy、list/add/remove_space_member）、群体记
 
 ### 启动方式
 
-需要 `pip install ".[mcp]"`（mcp SDK，**必须 <2**——2.x 已将 FastMCP 改名）。
+在仓库根目录执行 `pip install -e .` 即可安装 MCP SDK，当前适配器使用 v1 API。
 
 ```bash
 # stdio（默认）：供 Claude Desktop / Claude Code 等宿主作为子进程拉起
@@ -173,7 +173,7 @@ JIUWEN_MEMORY_MCP_AUTH_MODE=dev npx @modelcontextprotocol/inspector \
 
 ### 端到端示例：写入并召回一条记忆
 
-前置：`pip install ".[mcp]"`；环境变量 `JIUWEN_MEMORY_MCP_AUTH_MODE=dev`
+前置：`pip install -e .`；环境变量 `JIUWEN_MEMORY_MCP_AUTH_MODE=dev`
 （固定 local/developer 测试身份，免凭据）。
 
 **第 1 步——启动 MCP Server**（详见「启动方式」，Inspector 可视化推荐入门）：

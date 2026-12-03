@@ -4,7 +4,8 @@ https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d
 JiuwenSwarm favicon (Apache-2.0)
 https://github.com/openJiuwen-ai/jiuwenswarm/blob/6a211621a4dd98eb532cfd3199cc68ce9cb79d82/jiuwenswarm/channels/web/frontend/public/favicon.png
 
-Brand vectors rasterized from @lobehub/icons-static-svg 1.106.0, MIT License.
+The Portal uses rasterized icons from @lobehub/icons-static-svg 1.106.0 and the WorkBuddy PNG from @lobehub/icons-static-png 2.13.0, both published by LobeHub under the MIT License.
+https://github.com/lobehub/lobe-icons/blob/141ca93e765a089fe445164614751e507d9b27b2/packages/static-png/light/workbuddy-color.png
 Copyright (c) 2023 LobeHub
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

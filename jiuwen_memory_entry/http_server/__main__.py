@@ -18,6 +18,7 @@ requests. Authentication supplies the sole non-JSON API argument, ``security``.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -28,6 +29,8 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -44,10 +47,12 @@ from jiuwen_memory_entry.core.dev_security import with_local_dev_security
 from jiuwen_memory_entry.core.error_response import error_response
 from jiuwen_memory_entry.core.import_support import import_required, import_required_attr
 from jiuwen_memory_entry.http_server.human_view import handle_human_request
+from jiuwen_memory_entry.local.http_agents import MCP_ROUTE
 from jiuwen_memory_entry.portal.requests import (
     BROWSER_VERBS,
     EXPERIENCE_VERBS,
     PROFILE_SUMMARY_VERBS,
+    invoke_agent_mcp,
     invoke_browser_api,
     portal_experience_space,
 )
@@ -60,6 +65,11 @@ from jiuwen_memory_entry.portal.sessions import (
 from jiuwen_memory_entry.portal.static import serve_portal_file
 
 _PROFILE_PREFETCH_VERB = "profile-summary-prefetch"
+
+
+def _supports_http_agents(owner) -> bool:
+    return owner is not None and not (owner.space or owner.session)
+
 
 # 共享应用核（server / profiles / handler / config_loader）住在 jiuwen_memory_entry/core；
 # 加入 sys.path 后 flat-import 复用——本 surface 只做 HTTP 传输。
@@ -91,6 +101,13 @@ _READ_TIMEOUT = 30
 _MAX_CONCURRENT_REQUESTS = 256
 _AUTH_MODE_ENV = "JIUWEN_MEMORY_HTTP_AUTH_MODE"
 _AUTH_MODES = frozenset({"required", "dev"})
+
+
+def _loopback_peer(address: str) -> bool:
+    try:
+        return ip_address(address).is_loopback
+    except ValueError:
+        return False
 
 
 def _portal_write_scope(value, actor):
@@ -190,7 +207,9 @@ class HttpServer(Server):
 
     max_body_bytes = _MAX_BODY_BYTES
 
-    def __init__(self, config, runtime, security_runtime=None) -> None:
+    def __init__(
+        self, config, runtime, security_runtime=None, *, portal_sessions=None
+    ) -> None:
         super().__init__(config, runtime, security_runtime)
         self.portal_enabled = False
         http_settings = config.settings.get("http", {})
@@ -198,7 +217,59 @@ class HttpServer(Server):
             raise ValidationError("http configuration must be an object")
         if "portal_frame_origins" in http_settings:
             logger.warning("HTTP option http.portal_frame_origins is obsolete and ignored")
-        self.portal_sessions = BrowserSessions()
+        self._owns_portal_sessions = portal_sessions is None
+        self.portal_sessions = portal_sessions or BrowserSessions()
+        self.agent_connections = None
+        self._http_agent_owner = None
+        self._agent_lock = threading.Lock()
+        self._agent_namespace = uuid.uuid4().hex
+
+    def agent_manager(self, address):
+        """Return the Agent manager for this server's listening address, if configured."""
+        owner = self._http_agent_owner
+        if owner is None:
+            return self.agent_connections
+        host, port = address[:2]
+        if host not in {"127.0.0.1", "0.0.0.0"}:
+            return None
+        with self._agent_lock:
+            if self.agent_connections is None:
+                from jiuwen_memory_entry.local.home import MemoryHome, resolve_home
+                from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
+                from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections
+
+                paths = self.config.config_paths
+                source = [str(Path(path).resolve()) for path in paths] or [self._agent_namespace]
+                identity = json.dumps([owner.org, owner.user, port, source])
+                namespace = hashlib.sha256(identity.encode()).hexdigest()[:24]
+                override = self.config.settings.get("http", {}).get("local_agent_home")
+                root = Path(override) if override else resolve_home().root
+                home = MemoryHome(root / "http-agents" / namespace)
+                self.agent_connections = PortalAgentConnections(
+                    home, self._authorize_http_agents, http=HttpAgentTarget(port, owner),
+                )
+                self.agent_connections.start_scan_schedule()
+            if self.agent_connections.http.port == port:
+                return self.agent_connections
+        return None
+
+    def enable_http_agents(self, owner, authorize):
+        """Bind Agent management to the fixed personal owner of this server."""
+        if not _supports_http_agents(owner):
+            return
+        from jiuwen_memory.api import PermissionDeniedError
+
+        self._http_agent_owner = owner
+
+        def authorize_agents(security, operation):
+            if security.auth.actor != owner or security.auth.delegation_id:
+                return False
+            try:
+                return authorize(security, operation)
+            except PermissionDeniedError:
+                return False
+
+        self._authorize_http_agents = authorize_agents
 
     @property
     def configuration(self):
@@ -213,7 +284,10 @@ class HttpServer(Server):
             raise DreamingRestoreError(str(exc)) from exc
 
     def close(self, *, wait=True):
-        self.portal_sessions.close()
+        if self._http_agent_owner is not None and self.agent_connections is not None:
+            self.agent_connections.stop_scan_schedule()
+        if self._owns_portal_sessions:
+            self.portal_sessions.close()
         super().close(wait=wait)
 
     @classmethod
@@ -222,17 +296,11 @@ class HttpServer(Server):
         from jiuwen_memory.api import (
             document_llm_instances,
             fixed_personal_owner,
-            open_config_overlay,
         )
 
         memory_config = config.settings.get("memory_api")
         owner = fixed_personal_owner(memory_config) if security_runtime is None else None
-        store = None
         if owner is not None:
-            store = open_config_overlay(memory_config, config.config_paths)
-        if store is not None:
-            names = document_llm_instances(memory_config)
-
             def authorize(security, operation):
                 if security.auth.actor != owner:
                     return False
@@ -243,11 +311,13 @@ class HttpServer(Server):
 
             server = cls.build_personal(
                 config,
-                store=store,
-                llm_instances=names,
+                llm_instances=document_llm_instances(memory_config),
                 authorize=authorize,
             )
             return server
+        http_settings = config.settings.get("http", {})
+        if isinstance(http_settings, dict) and http_settings.get("local_agent_home") is not None:
+            raise ValidationError("http.local_agent_home requires a fixed personal owner")
         config = cls.resident_config(config)
         if security_runtime is None:
             server = super().build(config, spaces)
@@ -271,19 +341,33 @@ class HttpServer(Server):
         """可信宿主在同一 Runtime 装配 Portal 和可选配置管理。"""
         from jiuwen_memory.api import (
             assemble_managed_server_runtime,
+            fixed_personal_owner,
             open_config_overlay,
         )
 
         config = cls.resident_config(config)
+        http_settings = config.settings.get("http", {})
+        if not isinstance(http_settings, dict):
+            raise ValidationError("http configuration must be an object")
+        memory_config = config.settings.get("memory_api")
+        owner = fixed_personal_owner(memory_config) if security_runtime is None else None
+        override = http_settings.get("local_agent_home")
+        if override is not None:
+            valid_home = isinstance(override, str) and Path(override).is_absolute()
+            if not (_supports_http_agents(owner) and valid_home):
+                raise ValidationError(
+                    "http.local_agent_home requires a fixed personal owner and an absolute path"
+                )
         kwargs = {} if security_runtime is None else {"security_runtime": security_runtime}
         if store is None:
-            store = open_config_overlay(config.settings.get("memory_api"), config.config_paths)
+            store = open_config_overlay(memory_config, config.config_paths)
         if store is None:
             server = super().build(config, **kwargs)
             server.portal_enabled = True
+            server.enable_http_agents(owner, authorize)
             return server
         runtime = assemble_managed_server_runtime(
-            config.settings.get("memory_api"),
+            memory_config,
             store=store,
             llm_instances=llm_instances,
             authorize=authorize,
@@ -296,6 +380,7 @@ class HttpServer(Server):
             server = cls(config, runtime, runtime.security_runtime)
             server._uses_configured_security = security_runtime is None
             server.portal_enabled = True
+            server.enable_http_agents(owner, authorize)
             return server
         except BaseException as error:
             try:
@@ -332,12 +417,14 @@ class HttpServer(Server):
                 ):
                     return
                 request_id = uuid.uuid4().hex
+                static_path = self.path.partition("?")[0]
                 if srv.portal_enabled and (
-                    self.path.rstrip("/") == "/portal" or self.path.startswith("/portal/assets/")
+                    static_path.rstrip("/") == "/portal"
+                    or static_path.startswith("/portal/assets/")
                 ):
                     if not (
                         self._portal_origin_allowed(require_origin=False)
-                        and serve_portal_file(self, self.path)
+                        and serve_portal_file(self, static_path)
                     ):
                         self._send_error("NotFound", request_id=request_id)
                 elif self.path.rstrip("/") == "/healthz":
@@ -357,8 +444,20 @@ class HttpServer(Server):
                     return
                 request_id = uuid.uuid4().hex
                 is_portal = self.path.startswith("/portal/api/")
+                agent_mcp = self.path.startswith(MCP_ROUTE)
                 browser_request = self._uses_portal_session()
-                if is_portal:
+                manager = None
+                peer = self.client_address[0] if self.client_address else ""
+                if agent_mcp:
+                    verb = self.path.removeprefix(MCP_ROUTE)
+                    if not browser_request and _loopback_peer(peer) and verb in {
+                        "status", "add", "search",
+                    }:
+                        manager = srv.agent_manager(self.server.server_address)
+                    if manager is None or manager.http is None:
+                        self._send_error("NotFound", request_id=request_id)
+                        return
+                elif is_portal:
                     verb = self.path.removeprefix("/portal/api/").strip("/")
                     if verb != "bootstrap" and (verb != "launch" or browser_request):
                         self._send_error("NotFound", request_id=request_id)
@@ -368,7 +467,7 @@ class HttpServer(Server):
                     if browser_request and verb not in BROWSER_VERBS:
                         self._send_error("NotFound", request_id=request_id)
                         return
-                    browser_only = EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS
+                    browser_only = EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | {"agent_connections"}
                     portal_verb = browser_request and verb in browser_only
                     standard_verb = is_known_verb(verb) or verb in CONFIG_VERBS
                     if not (standard_verb or portal_verb or verb == _PROFILE_PREFETCH_VERB):
@@ -383,7 +482,7 @@ class HttpServer(Server):
                 ):
                     self._send_error("NotFound", request_id=request_id)
                     return
-                if portal_request or verb in CONFIG_VERBS or verb == _PROFILE_PREFETCH_VERB:
+                if portal_request or agent_mcp or verb in CONFIG_VERBS | {_PROFILE_PREFETCH_VERB}:
                     if self.headers.get_content_type() != "application/json":
                         self._send_error("BadRequest", "JSON required", request_id=request_id)
                         return
@@ -401,7 +500,6 @@ class HttpServer(Server):
                     self._send_error("SecurityUnavailable", request_id=request_id)
                     return
 
-                peer = self.client_address[0] if self.client_address else ""
                 if is_portal and verb == "bootstrap":
                     if length > 512:
                         self._send_error("BadRequest", request_id=request_id)
@@ -427,10 +525,27 @@ class HttpServer(Server):
                         self._send_error("AuthenticationError", request_id=request_id)
                         return
                     credentials, owner, write_scope, experience_space = access
+                authenticator = runtime.authenticator
+                if agent_mcp:
+                    from types import SimpleNamespace
+
+                    source_app = ""
+
+                    def authenticate_agent(material):
+                        nonlocal source_app
+                        auth, source_app = manager.http.authenticate_installation(
+                            manager.home, material, check_only=verb == "status",
+                        )
+                        return auth
+
+                    authenticator = SimpleNamespace(
+                        mode=lambda: "local_token",
+                        authenticate=authenticate_agent,
+                    )
                 context_request_id = request_id
                 try:
                     with authenticated(
-                        runtime.authenticator,
+                        authenticator,
                         credentials,
                         audit=getattr(runtime, "audit", None) or srv.audit,
                         limiter=getattr(runtime, "rate_limiter", None),
@@ -492,11 +607,23 @@ class HttpServer(Server):
                                     "http", self.headers["Host"], "/portal/", "", f"access={token}",
                                 )),
                             }
+                        elif agent_mcp:
+                            body = invoke_agent_mcp(
+                                srv.api, verb, payload, security, source_app=source_app,
+                            )
                         elif browser_request:
+                            if verb == "agent_connections":
+                                if not (
+                                    _loopback_peer(peer)
+                                    and _loopback_peer(credentials.peer_address)
+                                ):
+                                    raise PermissionDeniedError(message="local browser required")
+                                manager = srv.agent_manager(self.server.server_address)
                             body = invoke_browser_api(
                                 srv.api, verb, payload, configuration=srv.configuration,
                                 security=security, write_scope=write_scope,
                                 experience_space=experience_space,
+                                agent_connections=manager,
                             )
                         elif verb == _PROFILE_PREFETCH_VERB:
                             if payload != {}:
@@ -675,6 +802,8 @@ class HttpServer(Server):
             )
             httpd = server_cls((host, port), self.handler_cls())
             httpd.daemon_threads = True
+            if self._http_agent_owner is not None:
+                self.agent_manager(httpd.server_address)
             logger.info(
                 "agent-memory server (profile=%s) on http://%s:%s",
                 self.config.profile,

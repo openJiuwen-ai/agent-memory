@@ -20,8 +20,7 @@ pytestmark = pytest.mark.unit
 class FakeService:
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
-        self.leased = 0
-        self.released = 0
+        self.leases = set()
         self.response = (200, {"view": {"items": [{"unit_id": "u1"}]}})
 
     def post(self, path, payload, **kwargs):
@@ -29,10 +28,10 @@ class FakeService:
         return self.response
 
     def lease(self, install_id):
-        self.leased += 1
+        self.leases.add(install_id)
 
     def release(self, install_id):
-        self.released += 1
+        self.leases.discard(install_id)
 
 
 def _client():
@@ -111,9 +110,16 @@ def test_service_error_degrades_to_an_empty_view():
 
 def test_lease_and_release_go_through_the_service():
     client = _client()
+    other = _client()
+    other._service = client._service
     client.lease()
+    client.lease()
+    other.lease()
+    assert len(client._service.leases) == 2
     client.release()
-    assert (client._service.leased, client._service.released) == (1, 1)
+    assert client._service.leases == {other._lease_id}
+    other.release()
+    assert not client._service.leases
 
 
 def test_local_connection_requires_install_id():

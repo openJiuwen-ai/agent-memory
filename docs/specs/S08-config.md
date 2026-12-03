@@ -5,8 +5,8 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-01 |
-| 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；Portal 设计见 `docs/features/entry/F05-personal-memory-portal.md`；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
+| 最近一次修订日期 | 2026-12-03 |
+| 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## 范围 / 边界
 
@@ -34,6 +34,8 @@
 `memory_api` 对象下。合并后出现其他顶层键，或 `memory_api` 既非对象也非 `null` 时，
 在装配前抛出 `ValidationError`。省略 `memory_api` 或设置为 `null` 时使用内核默认配置。
 SDK 的 `Config` 直接接收内核配置。
+
+固定个人 HTTP Portal 可用绝对路径 `http.local_agent_home` 指定 Agent 安装记录和凭据的存放根目录。默认在操作系统用户的本机数据目录下保存。HTTP 监听端口、启动配置文件路径和固定个人身份共同区分各实例的安装记录。MCP 访问当前 HTTP 监听地址，写入目标由该 HTTP Runtime 决定。
 
 ## Portal 配置保存与恢复
 
