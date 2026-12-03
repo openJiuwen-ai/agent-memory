@@ -5,7 +5,7 @@
 | 项 | 值           |
 |---|-------------|
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-02 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
@@ -264,6 +264,17 @@ OpenAI 兼容模型的连接失败和上游 HTTP 失败转换为 `LLMServiceErro
 其他状态及响应校验异常为 false。构建层按该属性决定是否继续原有有限重试，HTTP
 错误包的 `retryable` 读取同一属性。仅有错误名称而无原异常信息时保守返回 false；
 超时保持不可重试。此标记不增加重试次数，也不要求调用方自动重放写入。
+
+空 `choices` 或正文为 `None`、空串、纯空白时，使用 `LLMServiceError` 并标记
+`empty_response=True`、`retryable=True`，不交给业务层解析为参数错误。统一重试入口
+在总预算内最多额外重试一次。仅当本次失败为空响应，且空响应重试机会或总尝试次数
+已耗尽时，将同一异常的 `retryable` 置为 false，固定提示
+`Memory model service returned an empty response; automatic retries have ended.`，
+HTTP 返回 502。该限制不改变连接、限流、上游 5xx 的原重试分类，也不改变 SDK 的
+`llm_max_retries`。有效文本 `"[]"` 不是空响应，抽取无新增事实时正常成功。
+异常的 `empty_content=True` 仅表示存在 choice 但正文为空，缺失 choices 时为 false。
+经验抽取可据此保留“空正文表示无候选”的语义；该标记不改变普通调用的重试分类，
+也不扩展 HTTP 错误包字段。
 
 **超时契约**：Adapter 必须把自家 SDK 的超时异常转换为 `common.errors.LLMTimeoutError`
 （或内建 `TimeoutError` 子类）后抛出，原始异常挂 `__cause__` 保留定位信息。消费方据此

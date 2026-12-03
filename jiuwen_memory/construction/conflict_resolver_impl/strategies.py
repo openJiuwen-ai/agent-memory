@@ -2,6 +2,7 @@
 
 import json
 
+from jiuwen_memory.common.errors import LLMServiceError
 from jiuwen_memory.common.llm.base import LlmProducer
 from jiuwen_memory.construction.conflict_resolver import (
     ConflictResolution as D,
@@ -64,6 +65,10 @@ class LLMResolver(ConflictResolver):
             if decision not in {D.BOTH_VALID, D.ESCALATE}:
                 raise ValueError("invalid decision")
             return Resolution(decision, str(raw["reason"]), candidate=True)
+        except LLMServiceError as exc:
+            if exc.empty_content:
+                return Resolution(D.ESCALATE, "unusable model assessment", candidate=True)
+            raise exc
         except (ValueError, KeyError, TypeError):
             return Resolution(D.ESCALATE, "unusable model assessment", candidate=True)
 

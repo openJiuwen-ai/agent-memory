@@ -1735,6 +1735,10 @@ def test_document_cancel_during_commit_keeps_lock_and_records_ids(
     ("team", "lock", "Timed out waiting for the memory write lock."),
     ("agent", "model", "Memory model request failed (upstream HTTP 405)."),
     ("team", "model", "Memory model request failed (upstream HTTP 405)."),
+    ("agent", "empty_model",
+     "Memory model service returned an empty response; automatic retries have ended."),
+    ("team", "empty_model",
+     "Memory model service returned an empty response; automatic retries have ended."),
 ])
 def test_sdk_write_error_reaches_tool_without_breaking_sync(
     monkeypatch, caplog, scene, kind, expected,
@@ -1753,6 +1757,9 @@ def test_sdk_write_error_reaches_tool_without_breaking_sync(
 
             error = LockTimeoutError if kind == "lock" else RuntimeError
             failure = LLMServiceError(405) if kind == "model" else error("private backend details")
+            if kind == "empty_model":
+                failure = LLMServiceError(empty_response=True)
+                failure.exhaust_empty_response_retries()
             write = AsyncMock(side_effect=failure)
             batch_write = AsyncMock(side_effect=failure)
             monkeypatch.setattr(provider._client._api, "add_async", write)
@@ -1781,6 +1788,8 @@ def test_sdk_write_error_reaches_tool_without_breaking_sync(
     ("connect", "Unable to connect to the memory service.", 1),
     ("http_error", "Memory write failed: HTTP 503.", 1),
     ("model", "Memory model request failed (upstream HTTP 405).", 0),
+    ("empty_model",
+     "Memory model service returned an empty response; automatic retries have ended.", 0),
     ("model_timeout", "Memory model request timed out.", 0),
     ("html_error", "Memory write failed: HTTP 502.", 1),
     ("invalid_json", "Memory add returned invalid JSON; write outcome is unknown.", 1),
@@ -1805,10 +1814,9 @@ def test_http_write_error_reaches_tool_and_preserves_breaker(
         if case == "lock":
             status, body, _ = error_response(LockTimeoutError, "private lock key")
             return httpx.Response(status, json=body)
-        if case == "model":
+        if case in {"model", "empty_model"}:
             return httpx.Response(502, json={
-                "error": "LLMServiceError",
-                "message": "Memory model request failed (upstream HTTP 405).",
+                "error": "LLMServiceError", "message": expected, "retryable": False,
             })
         if case == "model_timeout":
             return httpx.Response(504, json={

@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import json
 import math
-import time
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -69,8 +68,8 @@ from jiuwen_memory.construction.curator import CurateOutcome, Curator, CuratorPr
 from jiuwen_memory.construction.experience import (
     MEMORY_TYPE_EXPERIENCE,
     ExperienceConfig,
+    call_experience_llm,
     desensitization_hit,
-    parse_experience_response,
 )
 from jiuwen_memory.construction.index_builder import IndexBuilder, IndexBuilderProducer
 from jiuwen_memory.construction.prompt_registry import PHASE_CONSOLIDATE, PromptRegistry
@@ -713,11 +712,7 @@ class ExperienceCurator(Curator):
         return self._call_llm(prompt, "\n".join(lines))
 
     def _call_llm(self, system_prompt: str, user_text: str) -> dict:
-        """一次模型调用（含指数退避重试），返回解析后的 JSON object。
-
-        与 ``ExperienceAppraiser._call_llm`` 同构（ChatMessage / temperature=0 /
-        花括号兜底解析）；两处出现同构先接受，第三处出现时再抽公共。
-        """
+        """模型调用与 JSON 解析共用统一重试预算。"""
         if self._llm is None:  # _merge_and_delete 已挡；这里为类型窄化
             raise RuntimeError("LLM is not configured")
         from jiuwen_memory.common.type_def.chat import ChatMessage
@@ -726,27 +721,10 @@ class ExperienceCurator(Curator):
             ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=user_text),
         ]
-        last_exc: Exception | None = None
-        response = ""
-        for attempt in range(self._max_attempts):
-            try:
-                response = self._llm.chat(messages, temperature=0, max_tokens=2048)
-                return parse_experience_response(response, "curate")
-            except Exception as exc:
-                last_exc = exc
-                if attempt < self._max_attempts - 1:
-                    wait = self._retry_backoff_ms * (2**attempt) / 1000.0
-                    logger.warning(
-                        "ExperienceCurator: LLM call failed (attempt %d), retry in %.1fs",
-                        attempt + 1, wait,
-                    )
-                    time.sleep(wait)
-        logger.warning(
-            "ExperienceCurator: LLM response unparsable after %d attempts: %s",
-            self._max_attempts,
-            (response or "")[:400],
+        return call_experience_llm(
+            self._llm, messages, "curate",
+            max_attempts=self._max_attempts, backoff_ms=self._retry_backoff_ms,
         )
-        raise last_exc if last_exc else RuntimeError("LLM call did not execute")
 
     # ------------------------------------------------------------------ #
     # 第 5 步 淘汰（竞争组内两两比较）

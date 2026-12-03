@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from jiuwen_memory.common.errors import NotFoundError, ValidationError
+from jiuwen_memory.common.errors import LLMServiceError, NotFoundError, ValidationError
 from jiuwen_memory.common.experience import (
     EVIDENCE_EXTERNAL,
     EVIDENCE_MODEL_ONLY,
@@ -40,9 +40,12 @@ from jiuwen_memory.common.experience import (
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.common.type_def.raw import trajectory_key
+from jiuwen_memory.construction.llm_retry import call_llm_with_retry
 from jiuwen_memory.storage.kv import KVStore
 
 if TYPE_CHECKING:
+    from jiuwen_memory.common.llm.base import LLM
+    from jiuwen_memory.common.type_def.chat import ChatMessage
     from jiuwen_memory.construction.router import SpaceNaming
 
 logger = get_logger(__name__)
@@ -930,6 +933,34 @@ def parse_experience_response(
     if not isinstance(payload, dict):
         raise ValueError(f"{operation} 响应必须是 JSON object")
     return payload
+
+
+def call_experience_llm(
+    llm: LLM,
+    messages: list[ChatMessage],
+    operation: str,
+    *,
+    max_attempts: int,
+    backoff_ms: int,
+) -> dict[str, Any]:
+    """模型调用和 JSON 解析共用重试预算，仅抽取允许空正文作为空结果。"""
+    allow_empty = operation == "extract"
+
+    def chat_and_parse(messages: list[ChatMessage]) -> dict[str, Any]:
+        try:
+            response = llm.chat(messages, temperature=0, max_tokens=2048)
+        except LLMServiceError as exc:
+            if allow_empty and exc.empty_content:
+                return {}
+            raise exc
+        if not allow_empty and not (response or "").strip():
+            raise LLMServiceError(empty_response=True, empty_content=True)
+        return parse_experience_response(response, operation, allow_empty=allow_empty)
+
+    return call_llm_with_retry(
+        chat_and_parse, messages, max_attempts=max_attempts, backoff_ms=backoff_ms,
+        logger=logger, label=f"Experience {operation}",
+    )
 
 
 def parse_experience_config(raw: Any) -> ExperienceConfig | None:

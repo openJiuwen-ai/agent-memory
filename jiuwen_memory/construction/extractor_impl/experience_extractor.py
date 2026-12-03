@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import re
-import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -51,10 +50,10 @@ from jiuwen_memory.construction.experience import (
     ExperienceAppraisal,
     ExperienceConfig,
     author_principal,
+    call_experience_llm,
     compress_trace,
     desensitization_hit,
     first_user_message,
-    parse_experience_response,
     subject_identifiers,
 )
 from jiuwen_memory.construction.extractor import Extractor, ExtractorProducer
@@ -572,21 +571,10 @@ class ExperienceExtractor(Extractor):
             ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=user_text),
         ]
-        last_exc: Exception | None = None
-        for attempt in range(self._max_attempts):
-            try:
-                response = self._llm.chat(messages, temperature=0, max_tokens=2048)
-                return parse_experience_response(response, "extract", allow_empty=True)
-            except Exception as exc:
-                last_exc = exc
-                if attempt < self._max_attempts - 1:
-                    wait = self._retry_backoff_ms * (2**attempt) / 1000.0
-                    logger.warning(
-                        "ExperienceExtractor: LLM call failed (attempt %d), retry in "
-                        "%.1fs", attempt + 1, wait,
-                    )
-                    time.sleep(wait)
-        raise last_exc if last_exc else RuntimeError("LLM call did not execute")
+        return call_experience_llm(
+            self._llm, messages, "extract",
+            max_attempts=self._max_attempts, backoff_ms=self._retry_backoff_ms,
+        )
 
 
 # ====================================================================== #
