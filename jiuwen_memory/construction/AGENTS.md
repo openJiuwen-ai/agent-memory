@@ -27,7 +27,7 @@ IndexBuilder、Router、Dedup、LayerAnnotator 与 Evolver（默认 `Orchestrati
 | `curator.py` | Curator 接口：周期整理（CONSOLIDATE 与 EXPERIENCE_CONSOLIDATE 归纳之前 `curate`，返回参与归纳的条目）+ CuratorProducer 工厂；可选装配，不配置即不接线（同 Appraiser 形态） |
 | `abstractor.py` | Abstractor 接口：抽象与精炼/升华（高抽象粒度）；类属性 `dedup_products`（缺省 True）声明产物是否过语义去重，技能实现置 False |
 | `associator.py` | Associator 接口：关联分析（实体共指/因果链/引用关系） |
-| `common.py` | 构建层共享工具：LLM 尝试策略、派生 metadata 继承，以及 F12 重要度（`parse_importance` / 类别查表 `importance_category_map_from_config` / `inferred_attribution` / `fill_missing_importance` / `merge_importance_max` / prompt 类别段） |
+| `common.py` | 构建层共享工具：LLM 尝试策略、派生 metadata 继承、F12 重要度（`parse_importance` / 类别查表 `importance_category_map_from_config` / `inferred_attribution` / `fill_missing_importance` / `merge_importance_max` / prompt 类别段），以及 F01 模型可见短引用协议的唯一实现（`batch_source_table` 批内序号表 / `is_ordinal_reference` 序号校验 `[1-9]\d*` / `strip_batch_reference_shell` `[ID: ...]` 去壳；分类、路由、普通抽取与去重 cN/eN 校验共用，不得在各算子内复刻） |
 | `message_role.py` | 对话消息角色公共辅助（F16）：`message_role_of`（优先 `MESSAGE_ROLE_KEY`，只读兼容旧 `"role"`）、`filter_effective_units`（普通跳 `system`/`developer`，过程记忆仅跳 `system`）、`format_role_line` 与 `(as_utc(t_ingest), unit.id)` 保序键 |
 | `classifier.py` | Classifier 接口：多维分类（认知角色/主题/重要度） |
 | `prompt_strategy.py` | 动态抽取/巩固/反思 prompt metadata 的解析与传递（key 透传） |
@@ -39,7 +39,7 @@ IndexBuilder、Router、Dedup、LayerAnnotator 与 Evolver（默认 `Orchestrati
 | `evolver.py` | Evolver 接口：抽取/关联/归纳/经验整理/属性冲突巩固/遗忘/显式建树；`EvolveMode` / `EvolveRequest` / `EvolveResult`；批量抽取能力由 `supports_grouped_extract()` / `evolve_grouped()` 声明，`GroupedExtractResult` 携带结果及来源，`ExtractNotCommittedError` 表示落盘前失败、可安全重放 |
 | `source_update.py` | 可选 Schema source 更新能力、完整抽取结果、请求内变更计划与严格实体写入上下文；不依赖 control |
 | `layer_annotator.py` | LayerAnnotator 接口：分层披露标注（L0/L1 写入 unit.layers）+ LayerAnnotatorProducer 工厂 |
-| `extractor_impl/` | Extractor 实现目录（keyword / llm / agent_llm / dynamic_llm / video_memory，以及显式启用的 entity_schema 与 experience）；entity_schema 为 Property 产出稳定实体分组 key、Source 时间上下文与事件精度/区间；video_memory 将视频规约结果转换为 CLM/ELM；`agent_llm` 是 `llm` 的 agent 方向版——继承管线与输出契约，prompt 指令面 user↔agent 场景重定向 + `extractor_language` cn/en 切换（输出契约恒英文），并抽取时同步判定 `memory_class` 三类（`user_profile`/`long_term_memory`/`daily_memory`，子类 `build_candidates` / `_candidate_metadata` 负责 `project_fact`、`is_credential` 与跨项目 `project` 坐标收口，子类 `extract` 收口 `memory_class` 值域及 `user_profile`/凭据的 `EPISODIC → SEMANTIC` 层级，非法/缺失兜底 `long_term_memory`；该键是文档模式 md 落盘分流键） |
+| `extractor_impl/` | Extractor 实现目录（keyword / llm / agent_llm / dynamic_llm / video_memory / team_llm，以及显式启用的 entity_schema 与 experience）；entity_schema 为 Property 产出稳定实体分组 key、Source 时间上下文与事件精度/区间；video_memory 将视频规约结果转换为 CLM/ELM；`agent_llm` 是 `llm` 的 agent 方向版——继承管线与响应解析，使用独立的 UUID 来源引用协议（F01 批内短引用只覆盖普通 llm 抽取），prompt 指令面 user↔agent 场景重定向 + `extractor_language` cn/en 切换（输出契约恒英文），采用无冲突两阶段漏斗（先按独立主题/主体将用户目标约束与助手最终交付具体参数合并记入 `daily_memory`，再高门槛提炼 `user_profile` / `long_term_memory`，拿不准长期价值只留 `daily_memory`；子类 `build_candidates` / `_candidate_metadata` 负责 `project_fact`、`is_credential` 与跨项目 `project` 坐标收口，子类 `extract` 收口 `memory_class` 值域及 `user_profile`/凭据的 `EPISODIC → SEMANTIC` 层级，非法/缺失兜底 `long_term_memory`）；`team_llm` 同采用三档分流与两阶段指令（先产含归属主体与核心交付正文、去过程审计噪音的 `kind="daily"` 项目日记，跳过纯分工播报，未决裁决与局部个例禁止升格或过度泛化为 `experience`，严格单源连续原文 `evidence` 校验，并透传 `observation_date` 解析绝对时间及支持可选 `event_date` 回填 `t_event`） |
 | `appraiser_impl/` | Appraiser 实现目录（experience：轨迹沉淀八步中的 1-5 与 8 步；轨迹请求的 `context` 背景块校验（预定义字段 turn/started_at/ended_at/end_state/project/model/framework/extra 与 extra 的键数/键名/值约束，v3 §2.1）；第 5 步归因含技能识别——轨迹 `skill_tool` 调用在经验落点空间找同名已发布技能（v3 §2.5 技能与经验同空间），与取用过的经验同一次模型调用归因，见 F10；补报与反馈回填更新判定后补做——补报须与轨迹同一生产者（三主体维比对）、反馈回填按会话核对（session 相同且 turn 递增，只 gate 回填不 gate Pair P），按 `derived_ids` 补写复现事件、结论翻转时复用第 5 步重新归因，事件键带新修订号、聚合取最新一轮，见 F10） |
 | `curator_impl/` | Curator 实现目录（experience：经验空间周期整理——第 0 步按作者清除、聚合（`trajectory_spaces` 内的空间按轨迹数复现、不按作者限计，v3 §3.2）、退闲置/有害、合并删除（模型可选+簇级容错）、竞争淘汰、控规模、第 7 步技能维护（同空间的聚合回写/有害退休/试用转正/旧版取代，v3 §2.5）、类别重数；运行摘要条目 `memory_type=experience`；失败隔离见 F10） |
 | `abstractor_impl/` | Abstractor 实现目录（concat / llm / skill：技能归纳——类别+相似度+capability 分组、可靠成功与效用等草稿条件；独立复现数量用于自动试用（repro_unit 按落点解析为 user/trajectory）、逐组一次模型、技能名/脱敏/命令覆盖三项校验，草稿与来源经验同空间且 `dedup_products=False`（v3 §2.5），见 F10） |
@@ -142,6 +142,11 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
 
 3. **provenance 回指来源**
    派生记忆单元（Extractor/Abstractor 产出）的 `provenance` 字段记录由哪些 unit 演进而来，保证可重建、可审计回溯。
+   普通分类、路由和 LLM 抽取只在本次批内用 `1..N` 标记来源，响应解析先恢复真实
+   `MemoryUnit.id`；普通去重 prompt 用 `cN`/`eN`，批量 prompt 的全部已有命中共用唯一
+   `eN` 表，每个候选只可解析本块编号。正文中的 UUID 原样保留，短号不进入存储、Scope、
+   `source_ref`、`provenance` 或公开 API。抽取子类若使用自有 prompt/响应协议，必须将
+   `BATCH_SOURCE_REFERENCES` 设为 `False`；不得靠具体类名判断运行路径。
 
 4. **构建与存储解耦**
    算子负责构建逻辑（生成索引投影：Chunk → VectorRecord/Document/Node，MemoryUnit → KV 记录），持久化由注入的 Store 承担。算子不依赖具体后端。正排与派生索引同此模式——`ForwardIndexBuilder` 写 `manager.kv()`，与 `FulltextIndexBuilder` 写 `manager.fulltext()` 同构；端口名可经 `params.<ns>_store` 具名选择。
@@ -175,7 +180,7 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
    `evolver_impl/dedup_direct_noop.should_direct_noop` 校验：仅当相对已有记忆无
    `has_meaningful_delta`（`t_event` 冲突、更正词、日期 span 集合差）时才允许跳过 LLM。
    `dedup_high_similarity` 默认 `1.0`；仅精确重复且无实质差异时才允许 direct_noop。
-   凭据隔离实现清单（对应 S05 凭据隔离契约）：去重侧 `VectorDedup`、`KeywordDedup`、`ShadowDedup`、`ProjectTeamDedup` 与演进侧 `OrchestratingEvolver`、`DynamicEvolver` 复用 `dedup.py` 的 `is_credential_unit` / `credential_filter_clause` / `is_credential_dedup_isolated` 隔离凭据与非凭据及 `user_profile`/`daily_memory`（同类合并回写 `is_credential="true"`）；不做逐条凭据重判的派生抽取路径 `KeywordExtractor`、`ExtractorImpl` 基类（含过程记忆汇总）与 `EntitySchemaExtractor` 在任一源带凭据时显式保留 `is_credential="true"`，逐条判定的 `AgentLlmExtractor`（含 `DocumentFactExtractor`）按候选重判不盲继承；整合抽象在公共编排边界 `OrchestratingEvolver._consolidate_curated` / `_abstract_step` 统一排除凭据输入并由 `_enforce_abstracted_credential_isolation` 出口兜底，内置 `ConcatAbstractor` 与 `LLMAbstractor` 同步保留本地入口过滤；层次建树在 `evolve(HIERARCHY)` 与定时/增量建树入口过滤未挂父凭据叶节点，且 `build_time_span_parent`、`build_scene_parent`、`build_event_parent` 在任一直接子节点带凭据时保守回写 `is_credential="true"`。
+   凭据隔离实现清单（对应 S05 凭据隔离契约）：去重侧 `VectorDedup`、`KeywordDedup`、`ShadowDedup`、`ProjectTeamDedup` 与演进侧 `OrchestratingEvolver`、`DynamicEvolver` 复用 `dedup.py` 的 `is_credential_unit` / `credential_filter_clause` / `is_credential_dedup_isolated` 隔离凭据与非凭据及 `user_profile`/`daily_memory`（同类合并回写 `is_credential="true"`），同时经 `is_memory_class_dedup_isolated` 与 `ShadowDedup` / `ProjectTeamDedup` 谓词下推分池隔离单 Agent 三类记忆（`user_profile` / `long_term_memory` / `daily_memory`，及普通与群体项目日记），防止完整的 `daily_memory` 与精炼的画像/长期记忆跨类 NOOP/UPDATE/SUPERSEDE；不做逐条凭据重判的派生抽取路径 `KeywordExtractor`、`ExtractorImpl` 基类（含过程记忆汇总）与 `EntitySchemaExtractor` 在任一源带凭据时显式保留 `is_credential="true"`，逐条判定的 `AgentLlmExtractor`（含 `DocumentFactExtractor`）按候选重判不盲继承；整合抽象在公共编排边界 `OrchestratingEvolver._consolidate_curated` / `_abstract_step` 统一排除凭据输入并由 `_enforce_abstracted_credential_isolation` 出口兜底，内置 `ConcatAbstractor` 与 `LLMAbstractor` 同步保留本地入口过滤；层次建树在 `evolve(HIERARCHY)` 与定时/增量建树入口过滤未挂父凭据叶节点，且 `build_time_span_parent`、`build_scene_parent`、`build_event_parent` 在任一直接子节点带凭据时保守回写 `is_credential="true"`。
 
 8. **构建层不依赖 control**
    SUPERSEDE/FORGET 标记由 `OrchestratingEvolver`/`DynamicEvolver` 经
@@ -402,8 +407,8 @@ forward、hybrid、unified 不再提供条件更新（原仅服务角色记忆�
 内置日志 sink 使用隐私标记；明细构造使用惰性 callable。
 
 文档场景按配置装配 DocumentFactExtractor 和 TeamLlmExtractor。Team 使用共同的 Extractor
-契约，从已授权的来源单元及落点上下文提炼候选。通用 AgentLlmExtractor 与 ShadowDedup
-继续使用各自策略，Team 落点默认值由文档落点规则统一提供，详见 S05 和 F10。
+契约，从已授权的来源单元及落点上下文提炼候选；`TeamLlmExtractor` 区分长期写作/协作规则（`user_fact` 严格原文字面）与确认共识/角色分工（`experience`），兼容 `kind`/`label` 归一化及 `[ID: ...]` 剥壳；来源 ID 必须存在，证据必须是连续原文。模型响应无法解析或顶层不是数组时，按请求标识记录错误类别并报告抽取失败；合法空数组表示零候选。正常解析后记录请求标识、候选总数、接受数和丢弃原因计数（含超过上限的候选），无需记录正文和标题。通用 AgentLlmExtractor 与 ShadowDedup
+继续使用各自策略，Team 落点默认值由文档落点规则统一提供，详见 S05 和 [群体记忆 F12](../../docs/features/control/F12-collective-memory.md)。
 
 经验整理按实际经验输入分组，有新增有效经验或新增有害归因时运行；待处理作者清除也可触发。不以 curated_spaces 作白名单；新增空间的 repro_unit 在运行时解析。skill 默认关闭，旧逐空间配置仅兼容策略覆盖。
 

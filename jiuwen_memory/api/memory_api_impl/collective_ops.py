@@ -10,6 +10,7 @@ from jiuwen_memory.api.collective import (
     dimensions_of,
     select_collective_coordinates,
 )
+from jiuwen_memory.api.personal_memory import portal_owns_collective_scope
 from jiuwen_memory.common.errors import (
     PermissionDeniedError,
     UnsupportedCapabilityError,
@@ -18,6 +19,7 @@ from jiuwen_memory.common.errors import (
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.security.authorization.collective_read import COLLECTIVE_MEMBER_LIMIT
 from jiuwen_memory.common.security.authorization.scope_rules import PrincipalPath, scope_covers
+from jiuwen_memory.common.security.request_context import reset_request_id, set_request_id
 from jiuwen_memory.common.security.space_decision import ATTR_PRINCIPAL_PATH
 from jiuwen_memory.common.security.types import (
     Action,
@@ -26,7 +28,9 @@ from jiuwen_memory.common.security.types import (
     ResourceDescriptor,
     Role,
 )
-from jiuwen_memory.common.type_def import MD_TITLE_KEY, Context, MemoryUnit, Modality, Scope, Segment
+from jiuwen_memory.common.type_def import (
+    MD_TITLE_KEY, Context, MemoryUnit, Modality, Scope, Segment, Temporal,
+)
 from jiuwen_memory.common.type_def.filter import and_merge
 from jiuwen_memory.common.type_def.memory_filter import is_collective_metadata
 from jiuwen_memory.control.collective.cross_space_recall import SpaceRecallTarget
@@ -57,7 +61,7 @@ class CollectiveOpsMixin:
     def _guard_collective_unit(self, unit: MemoryUnit, security: RequestSecurityContext) -> None:
         if not is_collective_metadata(unit.system_metadata):
             return
-        if unit.system_metadata.get("shareable") is True:
+        if unit.system_metadata.get("shareable") is True or portal_owns_collective_scope(unit.scope, security):
             return
         coordinates = self._require_collective_subject(
             unit.scope, security, Action.READ, "read unit",
@@ -74,8 +78,11 @@ class CollectiveOpsMixin:
         coordinates = self._require_collective_subject(scope, security, Action.WRITE, "add")
         options = dict(system_metadata or {})
         coordinates = select_collective_coordinates(coordinates, options.pop("coords", None))
-        if options.keys() - {"infer", "shareable", "pipeline"}:
-            raise ValidationError("collective add accepts only infer and shareable system metadata")
+        if options.keys() - {"infer", "shareable", "pipeline", "source_app"}:
+            raise ValidationError("unsupported collective add system metadata")
+        source_app = options.get("source_app", "")
+        if not isinstance(source_app, str):
+            raise ValidationError("source_app must be a string")
         if options.get("pipeline", "collective_turn") != "collective_turn":
             raise ValidationError("collective add requires the collective_turn pipeline")
         if str(options.get("infer", True)).lower() != "true":
@@ -85,6 +92,9 @@ class CollectiveOpsMixin:
             raise ValidationError("shareable must be a boolean")
         if not isinstance(sources, (list, tuple)) or not 0 < len(sources) <= 64:
             raise ValidationError("collective sources must contain between 1 and 64 segments")
+        source_time = occurred_at if isinstance(occurred_at, datetime) else None
+        if isinstance(source_time, datetime) and source_time.utcoffset() is None:
+            source_time = source_time.replace(tzinfo=UTC)
         segments = []
         seen_ids = set()
         total_length = 0
@@ -122,6 +132,7 @@ class CollectiveOpsMixin:
             if text.strip():
                 segments.append(MemoryUnit(
                     id=source_id, scope=scope, segments=[Segment(content=text)],
+                    temporal=Temporal(t_message=source_time),
                     system_metadata=metadata,
                 ))
 
@@ -140,27 +151,40 @@ class CollectiveOpsMixin:
             if scope.user and any(s.system_metadata["source_role"] == "user" for s in segments):
                 destinations["user_profile"] = scope.user
         if not destinations or not segments:
+            _logger.info(
+                "Collective add request_id=%s sources=%d destinations=%d accepted=0 written=0",
+                security.request_id, len(segments), len(destinations),
+            )
             return []
-        candidates = await self._run_blocking(
-            ExecutorLane.LLM, self._collective_extractor, segments, destinations,
-        )
+        token = set_request_id(security.request_id)
+        try:
+            candidates = await self._run_blocking(
+                ExecutorLane.LLM, self._collective_extractor, segments, destinations,
+            )
+        finally:
+            reset_request_id(token)
         author = (
             self._resource_principal(security, Action.WRITE, scope)
             if security.auth.delegation_id else scope
         )
         written = []
+        deduplicated = skipped_member = skipped_destination = 0
         for candidate in candidates:
             destination = candidate.system_metadata.get("collective_destination")
             if destination not in destinations:
+                skipped_destination += 1
                 continue
             key = destinations[destination]
             target = scope
             metadata = collective_landing_metadata(destination, key, shareable=shareable)
+            if source_app.strip():
+                metadata["source_app"] = source_app.strip()
             if destination == "user_profile":
                 target = Scope(org=scope.org, space=scope.space, user=scope.user)
             elif destination in coordinates:
                 dimension = Dimension(scope.org, scope.space, destination, key)
                 if dimension not in members.active_dimensions(scope):
+                    skipped_member += 1
                     continue
             if destination == "project" and candidate.system_metadata.get("memory_class") == "daily_memory":
                 metadata["memory_class"] = "daily_memory"
@@ -172,13 +196,23 @@ class CollectiveOpsMixin:
                 unit = MemoryUnit(scope=target, segments=[Segment(content=candidate.content)],
                                   system_metadata=metadata)
                 if await self._run_blocking(ExecutorLane.IO, self._collective_dedup, unit):
+                    deduplicated += 1
                     continue
+            candidate_event_time = (
+                event_time if event_time is not None else candidate.temporal.t_event
+            )
             written.extend(await self._commands.write(
                 candidate.content, target, Modality.TEXT, tags=tags,
                 system_metadata=metadata, user_metadata=user_metadata,
-                occurred_at=occurred_at, event_time=event_time,
+                occurred_at=occurred_at, event_time=candidate_event_time,
             ))
         self._log(security.auth.actor, "add", target_scope=scope, detail=auth)
+        _logger.info(
+            "Collective add request_id=%s accepted=%d written=%d deduplicated=%d "
+            "skipped_member=%d skipped_destination=%d",
+            security.request_id, len(candidates), len(written), deduplicated,
+            skipped_member, skipped_destination,
+        )
         return written
 
     def _require_collective_subject(

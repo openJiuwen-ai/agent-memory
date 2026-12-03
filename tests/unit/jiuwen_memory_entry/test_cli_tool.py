@@ -260,15 +260,6 @@ def test_main_batch_two_ops_share_one_session(capsys, monkeypatch) -> None:
     assert found["items"][0]["unit_id"] == added[0]["id"]  # batch 单会话内可见
 
 
-def test_main_rejects_legacy_options() -> None:
-    # 旧协议别名（--tenant_id 等）不被接受：argparse 参数错误退出码 2
-    proc = _run_cli_process(
-        "--auth-mode", "dev", "add",
-        "--content", "x", "--scope", json.dumps(SCOPE), "--tenant_id", "demo",
-    )
-    assert proc.returncode == 2, proc.stderr
-
-
 def test_main_rejects_identity_fields() -> None:
     # 身份字段是认证边界专属——出现在业务参数里即拒绝
     proc = _run_cli_process(

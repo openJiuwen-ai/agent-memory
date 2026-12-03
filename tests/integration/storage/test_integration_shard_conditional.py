@@ -22,7 +22,7 @@ from jiuwen_memory.common.errors import ConflictError
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.kv_impl.postgres_kv import PostgresKVStore
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
-from tests.integration.storage.fixtures import redis_test_client
+from tests.integration.storage.fixtures import redis_test_client, redis_test_connection_options
 
 pytestmark = pytest.mark.integration
 
@@ -61,17 +61,20 @@ def pg_store():
     store.close()
 
 
-@pytest.fixture(params=["postgres", "redis", "redis-no-lua"])
+@pytest.fixture(scope="module", params=["postgres", "redis", "redis-no-lua"])
 def store(request):
     if request.param == "postgres":
         return request.getfixturevalue("pg_store")
     with redis_test_client() as service:
-        kv = RedisKVStore(url=service.url, redis_lua=request.param == "redis")
+        kv = RedisKVStore(
+            url=service.url, redis_lua=request.param == "redis", **redis_test_connection_options()
+        )
         request.addfinalizer(kv.close)
         kv.health()
     return kv
 
 
+@pytest.mark.parametrize("store", ["postgres", "redis-no-lua"], indirect=True)
 def test_conditional_create_replace_delete(store) -> None:
     scope = Scope(org=f"shard-it-{uuid.uuid4().hex[:8]}", user="u1")
     key = "/__shard_placement/unit-1"

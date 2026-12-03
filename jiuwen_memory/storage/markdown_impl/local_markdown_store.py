@@ -684,8 +684,8 @@ class LocalMarkdownStore(MarkdownStore):
         标题分流（F08 §8.2）：
 
         - daily 文件（daily_memory，落 ``daily_memory/日期.md``）：
-          标题 = ``coords["team"]``——daily 按天聚合多人多来源的记忆，标题行用 team 名
-          标识本条记忆的来源团队；team 坐标缺失时标题留空。
+          标题优先取 ``coords["team"]``（标识来源团队），缺失时回落 ``system_metadata["md_title"]``，
+          两者皆空时留空。
         - 其余文件（USER.md / MEMORY.md）：标题 = ``system_metadata["md_title"]``
           （LLM 抽取时与 tier/tags 同 prompt 生成，见 extractor）；缺失时标题留空
           （infer=false 直写与看门狗重建路径无 LLM 标题，不再用 unit_id 占位）。
@@ -705,9 +705,10 @@ class LocalMarkdownStore(MarkdownStore):
             team = ""
             if isinstance(coords, dict):
                 team = str(coords.get("team") or "").strip()
-            title = team
+            md_title = " ".join(str(metadata.get(MD_TITLE_KEY) or "").split())
+            title = team or md_title
             if metadata.get("collective_destination") == "project":
-                title = str(metadata.get(MD_TITLE_KEY) or "").strip()
+                title = md_title
         else:
             title = str((unit.system_metadata or {}).get(MD_TITLE_KEY) or "").strip()
         logger.info(

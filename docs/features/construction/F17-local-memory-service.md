@@ -873,13 +873,13 @@ D16 已完成仓库内实现与自动化测试；四家宿主的特征文件、�
 | 层 | 落点 | 测试 |
 |---|---|---|
 | 内核前置 | `control/continuity.py`（`TaskPolicy`）、`continuity_ops.py`（两项策略、`continuity_receipt_status`）、`storage/watchdog_impl/local_watchdog.py`（启动对账）、`common/egress.py` | `tests/unit/api/test_continuity_task_policies.py`、`test_continuity_receipt_status.py`、`tests/unit/storage/watchdog_impl/test_startup_reconcile.py`、`tests/unit/common/test_egress.py` |
-| 服务地基 | `jiuwen_memory_entry/local/`（`home`、`locks`、`discovery`、`client`、`service`、`cli`、`service_template.yaml`）、`common/security/authentication/authentication_impl/local_token_authenticator.py` | `tests/unit/jiuwen_memory_entry/local`、`tests/integration/jiuwen_memory_entry/local/test_service_lifecycle.py` |
+| 服务地基 | `jiuwen_memory_entry/local/`（`home`、`locks`、`discovery`、`client`、`service`、`cli`、`service_template.yaml`）、`common/security/authentication/authentication_impl/local_token_authenticator.py` | `tests/unit/jiuwen_memory_entry/local` |
 | 自动接入 | `local/install.py`、`local/hosts/{codex,dsh,jiuwenswarm}.py`（Codex 同时写 `hooks.json` 与 `config.toml` 的 MCP 段） | `test_install.py`、`hosts/test_codex.py` |
 | 宿主分层（D14） | `local/hosts/registry.py`（单一 `HOSTS` 注册表派生 writer/defaults/sync 名单）、Hermes、WorkBuddy、按 profile / edition / scope 的 `InstanceRef`、`CAPABILITIES`、`local/install.py`（`select_install`、`upgrade_install`、`set_hooks`）、`jiuwen_memory_adapter/hermes/` | `test_install_instance`、`hosts/test_{hermes,workbuddy,dsh,rollback,capabilities}`、`test_host_layers_gate`、`test_mcp_bridge` |
 | 宿主同步（D15） | `local/sync/{grant,access,model,ledger,engine,plan,space,readers/*}.py`、`/local/sync`、`/local/sync/{status,recover,resolve,revoke}`、`sync run/status/grant/revoke/recheck/resolve` CLI | `sync/test_{grant_access,reader_scan,engine_roots,scan_engine,plan,space_recovery}`、`api/test_{conditional_delete,add_operation_receipt}`、`construction/test_sync_metadata_preserved`、`tests/integration/jiuwen_memory_entry/local/test_sync_endpoints.py` |
 | hook 核心 | `local/turns.py`（待写记录、操作记录、选择）、`local/hooks.py`（recall/capture/retry）、`local/capture_filter.py`、`local/recovery.py` | `test_turns.py`、`test_hooks_recall.py`、`test_capture.py`、`test_capture_filter.py`、`test_recovery.py` |
 | 宿主接入 | `jiuwen_memory_adapter/continuity/mcp.py`（本机发现与租约）、`jiuwen_memory_adapter/codex/hooks.py`、`jiuwenswarm/agent_memory_provider.py`（`connection="local"`、`export_actor`）、`jiuwen_memory_adapter/deepseek_harness/`（npm 插件） | 适配器单测、`deepseek_harness/test/hook.test.js` |
-| 迁移 | `local/migrate.py`（`plan_migration`/`apply_migration`/`recover_admin`）、CLI `migrate`、`space recover-admin` | `tests/integration/jiuwen_memory_entry/local/test_migrate_jiuwenswarm.py`、`test_migrate_real_service.py` |
+| 迁移 | `local/migrate.py`（`plan_migration`/`apply_migration`/`recover_admin`）、CLI `migrate`、`space recover-admin` | `tests/integration/jiuwen_memory_entry/local/test_migrate_jiuwenswarm.py` |
 
 D16（授权后扫描本机 Agent 并自动接入）当前实现：
 
@@ -902,9 +902,8 @@ D15 当前实现与设计核对结果：
 - 已有 `SyncGrant` / `SourceAccess`、稳定 `ItemId`、按“来源根 × 类型”的 `ScanResult` 和四家读取器的 `scan()`；`/local/sync` 只走 `run_scan`，旧 `discover/read` 与 `SyncEngine.run/_run` 已删除。读取器扫描路径经 `SourceAccess`，不直接 `open()` / `sqlite3.connect()`。
 - 写入已有 `sync_source` 的 `writing/retryable → ok/unconfirmed/cleanup_pending` 记录、`sync_output` 输出归属与 `operation_id` 回执探测；空间锁、`recover_source`/`recover_space`、`resolve adopt|abandon|discard`、`sync revoke --delete`、Hermes mirror delete、`sync status` 与 `sync/plan.py` 的冻结计划比较已落地。
 - `sync status` 以只读重扫给出 `missing_from_source` / `new_in_source`；替换写入产生的旧输出登记为待清理项；`/local/sync` 接受 dry-run 生成的 `plan_id`，执行前重新扫描并比对计划，计划与授权/空间不一致时拒绝。
-- `tests/integration/jiuwen_memory_entry/local/test_sync_endpoints.py` 已用真实本机服务覆盖预览、冻结计划执行、源变更冲突、增量重扫、状态差异、镜像删除、恢复、`resolve discard`、双未确认操作的依次 discard、未确认时撤权推迟和撤权清理。
+- `tests/integration/jiuwen_memory_entry/local/test_sync_endpoints.py` 用真实本机服务验证镜像同步忽略注入上下文，以及冻结计划拒绝已变化的来源。
 - `sync/test_space_recovery.py` 另外覆盖回执丢失恢复、部分写入置未确认、替换收尾待清理、索引不可见、删除失败、共享输出去重引用和账本重开后的待清理恢复。
-- `tests/integration/jiuwen_memory_entry/local/test_host_sync_gate.py` 在真实服务上用临时目录模拟 Hermes、WorkBuddy，各自同步两次且第二次全部跳过、状态无差异，并由另一获授权主体召回导入内容。
 - `add` 与账本仍非同事务，回执仍是进程内回执、尚未持久化；每次同步会加载当前授权单，但没有把来源记录里的 `grant_version` 与当前版本逐条比对。`run_scan` 已按完整范围判删并在发现未确认操作时推迟删除，`revoke` 也在清理前先恢复空间，但 `resolve`/恢复之间的统一锁外清理边界仍需补测，真机 Hermes / WorkBuddy 同步矩阵仍未执行。
 - 内核已补 `DeleteSelector.expected_digests`、`supports_conditional_delete()`、不支持后端的拒绝和本地匹配单测；普通 `add` 已接受 `operation_id` 并提供进程内回执/重放，但回执尚未持久化到写入事务；创建期 `sync_*` 字段在更新、batch_update 和去重合并中已保护。
 
@@ -915,7 +914,7 @@ D15 当前实现与设计核对结果：
 - 启动对账在每次 `LocalWatchdog.start()` 触发；一个既有 Portal 白盒测试改为只覆盖事件路径。
 - `continuity_receipt_status` 是 `LocalMemoryAPI` 的可信进程内探针（不在 `/v1`、不进 Agent 工具列表），不做 PEP、不返回正文；调用方（本机服务）自行完成授权。
 - `local_token` 主体规则允许 user 与 agent 同时非空（安装主体既可能是用户也可能是 agent），F04 记录了理由与「同账号不防冒充」边界。
-- `test_migrate_real_service.py` 用真实旧本地服务生成的 Registry/权限库验证原位映射、采样 ID 读取与原绑定写入；尚未接旧 SDK Runtime 进程本身（其配置由 `plan_migration` 的 legacy 结构模拟）。
+- 迁移测试覆盖旧配置解析、存储映射、连接与安装记录、验证失败回滚和管理权恢复。
 - `owned_tasks` 尚未从旧权限库枚举；管理权核对以任务 owner 指纹为准，不执行破坏性的 owner close 演练。`space recover-admin` 走运行中服务的空间组件维护接口（一次性本机口令，双重确认 + 本机 audit.log，不提权任何令牌），不是内核审计库；真实服务用例用"恢复后能添加成员"验证治理权。
 - DSH 写入改为调用 `dsh plugin --profile … add/list` 并以宿主列表判定连接完成；CI 无 DSH 宿主，真机两个 profile 的载荷实测仍未执行。
 
@@ -1097,6 +1096,8 @@ D15 当前实现与设计核对结果：
 - macOS arm64、Windows 11 x64 原生 PowerShell 真机通过上述用例；含空格与中文的用户目录和工作区。
 
 ### 交付门槛（本机自动化，2026-11-23 通过）
+
+以下是当时的验收记录。这里列出的三份集成测试文件已于 2026-12-01 移除。
 
 `tests/integration/jiuwen_memory_entry/local/test_delivery_gate.py` 在真实服务进程上覆盖门槛主链路
 （远端 LLM/Embedder 用 echo/hashing/overlap 替换以离线运行）：

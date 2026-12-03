@@ -26,6 +26,14 @@ class RedisTestService:
     client: "Redis"
 
 
+def redis_test_connection_options():
+    """Bound waits for optional real Redis services in integration tests."""
+    from redis.backoff import NoBackoff
+    from redis.retry import Retry
+
+    return {"socket_connect_timeout": 1.0, "socket_timeout": 1.0, "retry": Retry(NoBackoff(), 0)}
+
+
 @contextmanager
 def redis_test_client(*, no_lua=False, admin_url=None):
     """Skip unavailable default services, fail explicitly configured targets."""
@@ -49,7 +57,9 @@ def redis_test_client(*, no_lua=False, admin_url=None):
         url = f"redis://{host}:{port}/0"
     with ExitStack() as resources:
         try:
-            client = resources.enter_context(redis.Redis.from_url(url, socket_connect_timeout=1))
+            client = resources.enter_context(
+                redis.Redis.from_url(url, **redis_test_connection_options())
+            )
             client.ping()
         except (redis.RedisError, ValueError) as exc:
             error_type = type(exc)
@@ -61,6 +71,10 @@ def redis_test_client(*, no_lua=False, admin_url=None):
         if not required and error_type in (redis.ConnectionError, redis.TimeoutError):
             pytest.skip("Default Redis test service is unavailable")
         pytest.fail(f"Redis test connection failed ({error_type.__name__})", pytrace=False)
+
+
+def make_redis_test_store(host: str, port: int) -> RedisKVStore:
+    return RedisKVStore(host=host, port=port, **redis_test_connection_options())
 
 
 def seed_plaintext_memories(

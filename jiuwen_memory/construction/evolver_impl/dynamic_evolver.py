@@ -34,8 +34,8 @@ from jiuwen_memory.construction.abstractor import AbstractorProducer
 from jiuwen_memory.construction.associator import AssociatorProducer
 from jiuwen_memory.construction.dedup import (
     DedupProducer,
-    is_credential_dedup_isolated,
     is_credential_unit,
+    is_dedup_isolated,
     prioritize_exact_identifier_hits,
     shares_exact_identifier,
 )
@@ -170,7 +170,7 @@ class DynamicEvolver(OrchestratingEvolver):
                 hits = [
                     (unit, score)
                     for unit, score in raw_hits
-                    if not is_credential_dedup_isolated(candidate, unit)
+                    if not is_dedup_isolated(candidate, unit)
                 ]
             except Exception as exc:
                 logger.warning(
@@ -346,7 +346,7 @@ class DynamicEvolver(OrchestratingEvolver):
             hits = [
                 (unit, score)
                 for unit, score in self._dedup.recall(candidate)
-                if not is_credential_dedup_isolated(candidate, unit)
+                if not is_dedup_isolated(candidate, unit)
             ]
             return self._judge(candidate, hits)
         except Exception as exc:

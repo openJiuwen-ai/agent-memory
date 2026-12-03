@@ -8,9 +8,12 @@ from jiuwen_memory.api import (
     LifecycleState,
     NotFoundError,
     PermissionDeniedError,
+    RequestSecurityContext,
     Scope,
+    Surface,
     UnsupportedCapabilityError,
     ValidationError,
+    new_request_context,
     read_personal_record,
 )
 from jiuwen_memory_entry.core.api_contract import (
@@ -236,6 +239,16 @@ def _require_active_record(api, scope, unit_id, security):
         raise ConflictError(message="memory is no longer active")
 
 
+def _bind_personal_portal_context(security: RequestSecurityContext) -> RequestSecurityContext:
+    """Mark an HTTP request after the Portal entry point validates its browser session."""
+    if security.surface is not Surface.HTTP or not security.has_valid_origin():
+        raise PermissionDeniedError(message="invalid personal Portal request context")
+    return new_request_context(
+        security.auth, surface=security.surface, peer=security.peer, request_id=security.request_id,
+        attributes={**security.attributes, "personal.portal": "true"},
+    )
+
+
 def invoke_browser_api(
     api, verb, payload, *, security, write_scope=None, experience_space=None, configuration=None,
 ):
@@ -246,6 +259,9 @@ def invoke_browser_api(
         return invoke_configuration(configuration, verb, payload, security)
     if verb in EXPERIENCE_VERBS:
         return _read_experience(api, verb, payload, security, experience_space)
+
+    if verb in {"list", "search", "get", "update", "delete"}:
+        security = _bind_personal_portal_context(security)
 
     if verb == "list":
         if (

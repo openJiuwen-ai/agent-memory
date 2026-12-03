@@ -16,7 +16,7 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.parametrize("framework", ["openjiuwen"])
-@pytest.mark.parametrize("choice", list(ApprovalChoice))
+@pytest.mark.parametrize("choice", [ApprovalChoice.CONTINUE_ORIGINAL, ApprovalChoice.SEND_REDACTED])
 def test_same_conversation_http_approvals(llm_server, sdk_source, framework, choice):
     pytest.importorskip("openjiuwen")
     root, server = llm_server

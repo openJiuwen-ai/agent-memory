@@ -158,4 +158,3 @@ memory_api:
 `tests/unit/jiuwen_memory_entry/test_cli.py` 覆盖全部方法/参数集合、默认值省略、
 旧字段拒绝、原 JSON 返回、安全身份与目标分离、资源关闭，以及本地/真实 HTTP
 模式的增删改查和异步写入。`examples/demo_cli.py` 提供同进程调用示例。
-`tests/integration/jiuwen_memory_entry/test_cli_persistence.py` 通过独立进程验证 SQLite 持久化。

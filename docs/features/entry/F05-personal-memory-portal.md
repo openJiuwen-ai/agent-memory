@@ -7,8 +7,8 @@
 | 日期 | 2026-11-24 |
 | 影响范围 | Portal 页面、个人记忆查询与管理、模型配置、SDK 与 HTTP 接入 |
 | 测试基线 | 2,055 项相关回归通过，覆盖 API、配置、检索、存储、HTTP、SDK 和前端。此前使用 Chromium 验证了主要操作和 375px 窄屏布局 |
-| 接口规约 | [S02 记忆接口](../specs/S02-memory-api.md)、[S08 配置](../specs/S08-config.md) |
-| 安全设计 | [S10 安全接口](../specs/S10-security.md)、[F04 安全能力与加密](common/F04-security-interfaces-and-encryption.md) |
+| 接口规约 | [S02 记忆接口](../../specs/S02-memory-api.md)、[S08 配置](../../specs/S08-config.md) |
+| 安全设计 | [S10 安全接口](../../specs/S10-security.md)、[F04 安全能力与加密](../common/F04-security-interfaces-and-encryption.md) |
 
 ## 背景
 
@@ -176,7 +176,7 @@ Agent、会话等划分，来源应用则是单独的筛选条件。点开结果
 只查应用 A 时，应用 B 的高分记录不会挤掉 A 的结果。点开结果时，页面会到这条记忆
 所属的会话读取最新详情。候选总数超过 10000 条或有任一范围查询失败时，页面显示错误。
 文档模式使用当前 SQLite 数据库的查询参数上限。上限较低时，候选未到 10000 条也可能超限报错。
-全文和向量检索如何应用这些条件，见 [S06 存储规约](../specs/S06-storage.md)。
+全文和向量检索如何应用这些条件，见 [S06 存储规约](../../specs/S06-storage.md)。
 
 #### 配置
 
@@ -473,7 +473,7 @@ Portal 的 SDK 实例，并从启动配置中移除旧的 iframe 来源设置。
 
 宿主提供已认证的身份，后端据此找出可能属于该用户的记忆范围并逐个判权。缺少用户
 标识的范围还要核对每条记录的作者。浏览器提交的 Scope 和 ID 用于定位已有记录。
-详情、纠正和遗忘每次都重新检查个人归属和访问权限。
+详情、纠正和遗忘每次都重新检查个人归属和访问权限。个人 Portal 可列举、检索和管理当前认证用户自己贡献的未分享群体条目；`shareable` 继续约束普通 Agent 的召回和访问。
 一次性链接换成浏览器会话后，每次数据请求仍走原权限检查。HTTP 服务会重新认证，若原凭据
 现在对应另一个身份，旧页面不能继续使用。会话失效后，页面提示从应用重新打开记忆管理。
 
@@ -529,12 +529,12 @@ Prompt 管理、多个独立实例的合并、多用户共享管理或远程 Por
   在 Chromium 的 375px 视口验证实例切换、草稿保留及分别保存。
 - 启动使用同一文档库的普通 SDK 和接续 SDK 实例，验证只启动一个页面服务、配置按
   Runtime 区分。关闭一个接续 Provider 后，仅该 Provider 签发的会话失效。
-- 在 Windows 本机安装开发依赖后，运行以下用例验证命名管道、并发启动、设定的端口、
-  实例配置隔离和恢复。普通 SDK 与接续 SDK 的多进程场景使用同一组测试。
+- 在 Windows 本机安装开发依赖后，运行以下用例验证命名管道、接续 SDK 使用运行中的
+  Portal，以及普通 SDK 的写入范围。
 
   ```powershell
   python -m pip install -e ".[dev]"
-  python -m pytest tests/integration/portal/test_document_portal.py -k "windows_pipe or sdk_processes_share_portal or document_continuity_uses or fixed_port_conflict"
+  python -m pytest tests/integration/portal/test_document_portal.py -k "windows_pipe or continuity_portal_joins_running_runtime or sdk_embedded_portal"
   python -m pytest tests/unit/config/test_auto_overlay.py tests/unit/config/test_overlay_store.py
   ```
 

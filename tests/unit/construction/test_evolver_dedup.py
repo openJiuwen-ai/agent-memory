@@ -234,6 +234,7 @@ class _MockLLM(LLM):
     def __init__(self, responses=None) -> None:
         self._responses = responses or []
         self._call_count = 0
+        self._messages: list[list[object]] = []
 
     def plugin_type(self):
         return PluginType.LLM
@@ -244,7 +245,12 @@ class _MockLLM(LLM):
     def chat(self, messages, **options):
         r = self._responses[self._call_count % len(self._responses)] if self._responses else ""
         self._call_count += 1
+        self._messages.append(list(messages))
         return r
+
+    @property
+    def messages(self) -> list[list[object]]:
+        return self._messages
 
 
 # ---------------------------------------------------------------------------
@@ -904,9 +910,9 @@ class TestDedupDirectNoopDelta:
             plugins["llm"],
             dedup_high_similarity=0.9,
         )
-        existing_unit = _make_unit("e1", "会议定于3月举行")
+        existing_unit = _make_unit("existing-real-1", "会议定于3月举行")
         _index_unit(existing_unit, stores["kv"], stores["vector"], plugins["embedder"])
-        candidate = _make_unit("c1", "会议定于5月举行")
+        candidate = _make_unit("candidate-real-1", "会议定于5月举行")
 
         def fake_recall(unit: MemoryUnit):
             return [(existing_unit, 0.95)]
@@ -917,7 +923,7 @@ class TestDedupDirectNoopDelta:
 
         assert private(llm, "_call_count") == 1, "有实质差异时应走 LLM 而非 direct_noop"
         assert decision == DedupDecision.SUPERSEDE
-        assert existing.id == "e1"
+        assert existing.id == "existing-real-1"
         assert similarity == pytest.approx(0.95)
 
     @staticmethod
@@ -935,9 +941,9 @@ class TestDedupDirectNoopDelta:
             plugins["llm"],
             dedup_high_similarity=0.9,
         )
-        existing_unit = _make_unit("e1", "会议定于3月举行")
+        existing_unit = _make_unit("existing-real-1", "会议定于3月举行")
         _index_unit(existing_unit, stores["kv"], stores["vector"], plugins["embedder"])
-        candidate = _make_unit("c1", "会议定于5月举行")
+        candidate = _make_unit("candidate-real-1", "会议定于5月举行")
 
         def fake_recall(unit: MemoryUnit):
             return [(existing_unit, 0.95)]
@@ -947,8 +953,8 @@ class TestDedupDirectNoopDelta:
         result = private(evolver, "_dedup_batch")([candidate])
 
         assert private(llm, "_call_count") == 1, "有实质差异时 batch 应走 LLM"
-        assert result.superseded_ids == ["e1"]
-        assert result.created_ids == ["c1"]
+        assert result.superseded_ids == ["existing-real-1"]
+        assert result.created_ids == ["candidate-real-1"]
         assert result.updated_ids == []
 
 
@@ -980,9 +986,9 @@ class TestDedupLLMTargetSelection:
             plugins["embedder"],
             plugins["llm"],
         )
-        existing = _make_unit("e1", "中午吃了麦当劳")
+        existing = _make_unit("existing-real-1", "中午吃了麦当劳")
         _index_unit(existing, stores["kv"], stores["vector"], plugins["embedder"])
-        candidate = _make_unit("c1", "中午实际吃了汉堡王")
+        candidate = _make_unit("candidate-real-1", "中午实际吃了汉堡王")
 
         setattr(
             private(evolver, "_dedup"),
@@ -992,16 +998,55 @@ class TestDedupLLMTargetSelection:
 
         result = private(evolver, "_dedup_batch")([candidate])
 
-        assert result.created_ids == ["c1"]
+        assert result.created_ids == ["candidate-real-1"]
         if existing_id is None:
-            assert result.superseded_ids == ["e1"]
+            assert result.superseded_ids == ["existing-real-1"]
             expected_lifecycle = LifecycleState.SUPERSEDED
         else:
             assert result.superseded_ids == []
             expected_lifecycle = LifecycleState.ACTIVE
         assert loads(
-            stores["kv"].get(_DEFAULT_SCOPE, memory_key("e1"))
+            stores["kv"].get(_DEFAULT_SCOPE, memory_key("existing-real-1"))
         ).lifecycle == expected_lifecycle
+
+    @staticmethod
+    def test_batch_uses_unique_existing_references_and_rejects_cross_candidate_target():
+        stores = _create_stores()
+        llm = _MockLLM(responses=[
+            json.dumps([
+                {"candidate_id": "c1", "decision": "add", "existing_id": None},
+                {"candidate_id": "c2", "decision": "update", "existing_id": "e1"},
+            ])
+        ])
+        evolver = _make_evolver(
+            stores["kv"], stores["vector"], _HashEmbedder(), llm,
+        )
+        first = _make_unit("candidate-real-1", "用户喜欢咖啡")
+        second = _make_unit("candidate-real-2", "用户住在杭州")
+        first_hit = _make_unit("existing-real-1", "用户喝咖啡")
+        second_hit = _make_unit("existing-real-2", "用户住在上海")
+        targets: dict[str, MemoryUnit] = {}
+
+        result = evolver._llm_dedup_decide_batch(  # pylint: disable=protected-access
+            [
+                (first, [(first_hit, 0.8)]),
+                (second, [(second_hit, 0.8)]),
+            ],
+            targets=targets,
+        )
+
+        prompt = "\n".join(message.content for message in llm.messages[0])
+        assert prompt.count("e|e1|") == 1
+        assert prompt.count("e|e2|") == 1
+        assert first.id not in prompt
+        assert second.id not in prompt
+        assert first_hit.id not in prompt
+        assert second_hit.id not in prompt
+        assert result == {
+            first.id: DedupDecision.ADD,
+            second.id: DedupDecision.ADD,
+        }
+        assert targets == {}, "e1 只属于第一个候选，第二个候选不得跨块引用"
 
 
 class TestDedupSupersede:
@@ -1735,9 +1780,9 @@ class TestExactIdentifierLowSimilarityFallback:
                 json.dumps(
                     [
                         {
-                            "candidate_id": candidate.id,
+                            "candidate_id": "c1",
                             "decision": "update",
-                            "existing_id": existing.id,
+                            "existing_id": "e1",
                             "reason": "same recipient email with alias",
                         }
                     ]
@@ -1845,9 +1890,9 @@ class TestExactIdentifierLowSimilarityFallback:
                 json.dumps(
                     [
                         {
-                            "candidate_id": candidate.id,
+                            "candidate_id": "c1",
                             "decision": "update",
-                            "existing_id": target.id,
+                            "existing_id": "e1",
                             "reason": "matched fourth hit",
                         }
                     ]
@@ -1868,7 +1913,7 @@ class TestExactIdentifierLowSimilarityFallback:
                 json.dumps(
                     {
                         "decision": "update",
-                        "existing_id": target.id,
+                        "existing_id": "e1",
                         "reason": "matched in single path",
                     }
                 )
@@ -1965,9 +2010,9 @@ class TestExactIdentifierLowSimilarityFallback:
                 json.dumps(
                     [
                         {
-                            "candidate_id": candidate.id,
+                            "candidate_id": "c1",
                             "decision": "update",
-                            "existing_id": target.id,
+                            "existing_id": "e1",
                             "reason": "matched fourth hit above medium",
                         }
                     ]
@@ -1985,7 +2030,7 @@ class TestExactIdentifierLowSimilarityFallback:
                 json.dumps(
                     {
                         "decision": "update",
-                        "existing_id": target.id,
+                        "existing_id": "e1",
                         "reason": "matched in single above medium",
                     }
                 )
@@ -2095,3 +2140,147 @@ class TestExactIdentifierLowSimilarityFallback:
             leaked_product.system_metadata.get("is_credential"),
             prefetch_clause,
         )
+
+
+def test_single_agent_memory_classes_isolated_in_batch_dedup(tmp_path) -> None:
+    """单 Agent 三类 memory_class 同批与跨批均按池隔离，同文三类并存且仅池内去重。"""
+    from datetime import date
+
+    from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import (
+        WhitespaceTokenizer,
+    )
+    from jiuwen_memory.construction.dedup_impl.keyword_dedup import KeywordDedup
+    from jiuwen_memory.construction.dedup_impl.project_team_dedup import ProjectTeamDedup
+    from jiuwen_memory.construction.index_builder_impl.document_index_builder import (
+        DocumentIndexBuilder,
+    )
+    from jiuwen_memory.storage.domain_store_impl import CompositeDomainStore
+    from jiuwen_memory.storage.fulltext_impl.in_memory_fulltext_store import InMemoryFulltextStore
+    from jiuwen_memory.storage.markdown_impl.local_markdown_store import LocalMarkdownStore
+    from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
+    from jiuwen_memory.storage.store_manager_impl import CompositeStoreManager
+    from jiuwen_memory.storage.types import Document
+
+    class _ConstEmbedder(Embedder):
+        @staticmethod
+        def plugin_type():
+            return PluginType.EMBEDDER
+
+        @staticmethod
+        def health() -> None:
+            return None
+
+        @staticmethod
+        def embed(texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        @staticmethod
+        def dimension() -> int:
+            return 4
+
+    class _BatchExtractor(Extractor):
+        def __init__(self, batches: list[list[MemoryUnit]]) -> None:
+            self._batches = list(batches)
+
+        @staticmethod
+        def operator_type() -> OperatorType:
+            return OperatorType.EXTRACTOR
+
+        @staticmethod
+        def health() -> None:
+            return None
+
+        def extract(self, units: list[MemoryUnit], *, context=None) -> list[MemoryUnit]:
+            _ = (units, context)
+            return self._batches.pop(0) if self._batches else []
+
+    shared_text = "用户使用杭州节点部署核心服务。"
+
+    def _cand(uid: str, memory_class: str, source_id: str) -> MemoryUnit:
+        unit = MemoryUnit(
+            id=uid,
+            scope=_DEFAULT_SCOPE,
+            tier=MemoryTier.SEMANTIC,
+            segments=[Segment(content=shared_text, source=Modality.TEXT)],
+            provenance=[source_id],
+            source_ref=source_id,
+            system_metadata={MEMORY_CLASS_KEY: memory_class, MD_TITLE_KEY: f"标题-{uid}"},
+            temporal=Temporal(t_ingest=datetime.now(UTC)),
+        )
+        return unit
+
+    manager = CompositeStoreManager(
+        markdown=LocalMarkdownStore(root=str(tmp_path)),
+        shadow_index=SqliteDocumentShadowIndex(
+            db_path=str(tmp_path / "shadow.db"),
+            tokenizer=WhitespaceTokenizer(),
+        ),
+    )
+    domain = CompositeDomainStore(
+        manager=manager,
+        write_document=True,
+        preferred_pipeline=RetrievalPipeline.RECALL_GET_RANK,
+    )
+    batch1 = [
+        _cand("c-daily", "daily_memory", "src-1"),
+        _cand("c-ltm", "long_term_memory", "src-1"),
+        _cand("c-profile", "user_profile", "src-1"),
+    ]
+    batch2 = [
+        _cand("c-daily-dup", "daily_memory", "src-2"),
+        _cand("c-ltm-dup", "long_term_memory", "src-2"),
+    ]
+    extractor = _BatchExtractor([batch1, batch2])
+    llm = _MockLLM(responses=[])
+    evolver = OrchestratingEvolver(
+        extractor=extractor,
+        abstractor=NoopAbstractor(),
+        associator=NoopAssociator(),
+        index_builder=DocumentIndexBuilder(domain),
+        storage=manager,
+        message_store=_MemoryKVStore(),
+        dedup=ProjectTeamDedup(manager, _ConstEmbedder(), min_similarity=0.5, tier_filter=False),
+        llm=llm,
+    )
+
+    src1 = _make_unit("src-1", "我们把核心服务部署在杭州节点")
+    res1 = evolver.evolve([src1], EvolveMode.EXTRACT)
+    assert len(res1.created_ids) == 3, "同批三类记忆高相似下仍应各自 ADD 落盘"
+    daily_path = tmp_path / "memory" / "daily_memory" / f"{date.today().isoformat()}.md"
+    assert shared_text in daily_path.read_text(encoding="utf-8")
+    assert shared_text in (tmp_path / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+    assert shared_text in (tmp_path / "USER.md").read_text(encoding="utf-8")
+
+    # 池内重复仍正常 NOOP 拦截，且不影响其他类别
+    src2 = _make_unit("src-2", "重复确认：核心服务部署在杭州节点")
+    res2 = evolver.evolve([src2], EvolveMode.EXTRACT)
+    assert res2.created_ids == []
+    assert llm._call_count == 0  # pylint: disable=protected-access
+
+    # 内存 KeywordDedup 同样只召回同类单元
+    kv = _MemoryKVStore()
+    ft = InMemoryFulltextStore(WhitespaceTokenizer())
+    mem_storage = make_storage(kv=kv, fulltext=ft, graph=NoopGraphStore())
+    for uid, mcls in (
+        ("k-daily", "daily_memory"),
+        ("k-ltm", "long_term_memory"),
+        ("k-profile", "user_profile"),
+    ):
+        unit = MemoryUnit(
+            id=uid,
+            scope=_DEFAULT_SCOPE,
+            tier=MemoryTier.SEMANTIC,
+            segments=[Segment(content="hangzhou deploy service")],
+            system_metadata={MEMORY_CLASS_KEY: mcls},
+        )
+        kv.insert(_DEFAULT_SCOPE, memory_key(uid), dumps(unit))
+        ft.insert(_DEFAULT_SCOPE, [Document(id=uid, text="hangzhou deploy service")])
+    kdedup = KeywordDedup(mem_storage, min_similarity=0.5, tier_filter=False)
+    cand_daily = MemoryUnit(
+        id="k-cand",
+        scope=_DEFAULT_SCOPE,
+        tier=MemoryTier.SEMANTIC,
+        segments=[Segment(content="hangzhou deploy service")],
+        system_metadata={MEMORY_CLASS_KEY: "daily_memory"},
+    )
+    assert [u.id for u, _ in kdedup.recall(cand_daily)] == ["k-daily"]

@@ -54,7 +54,7 @@ IndexBuilder 以带命名空间的逻辑路径投影两类字段。
 
 - **统一公共模块与前置有效消息筛选**：构建层新增 `construction.message_role` 统一提供角色读取（`message_role_of`，优先读 `MESSAGE_ROLE_KEY`，只读兼容旧 `"role"`，原样透传任意开放角色）、有效消息筛选（`filter_effective_units`）与角色行渲染（`format_role_line`），全抽取路径（普通、Agent、动态、Schema、关键词）与中期连续性检测共同复用。按 `role.casefold()` 大小写不敏感匹配内置指令角色：普通抽取跳过 `system`/`developer`，过程记忆（`procedural=true`）跳过 `system`、保留 `developer`，其余所有标准及业务自定义角色均正常参与抽取。过滤前置到三大 Evolver（`OrchestratingEvolver` / `DynamicEvolver` / `SchemaOrchestratingEvolver`）`_evolve_extract` 入口（`_appraise` 与写 `/messages/` 之前）：整批被跳过时零 LLM 调用、不触发 `_appraise`、不写 `/messages/`（普通与动态路径返回空，Schema 路径仍先落 `source_evidence` 供原话检索并填充 `created_units`）；混合批次写 `/messages/` 前先剔除忽略角色。
 - **保留既有标记骨架、围栏前置规则与代码纵深护栏**：
-  - 普通 / Agent 路径沿用原有 `observation_date` + `[ID: ...]` 契约，仅对携带 `message_role` 的条目在 `[ID: ...]` 后追加 `[ROLE: ...]` 并用 `<message_content>...</message_content>` 围栏隔离不可信正文（转义闭合标签；无角色条目不写角色与围栏）；仅当本批 `units` 或 `context.recent_originals` 存在带角色条目时在 `_llm_extract_once` 将 `ROLE_ATTRIBUTION_SUFFIX` **前置插入 `system_prompt` 顶部**（显式覆盖基线「按行判断说话人」指令，不改 `extraction_system_prompt(units)` 签名），无角色批次的 User Prompt 与 System Prompt 字节级不变。`AgentLlmExtractor`（含 `DocumentFactExtractor`）在 `build_candidates` 纵深拦截 `source_id` 对应 `message_role` 为 `assistant`/`tool` 的 `user_profile` 与 `preference` 候选（保留合法助手事件）。`DynamicLLMExtractor` 自定义策略分支入口同步做 `filter_effective_units` 纵深兜底并在 `user_text` 透传 `[ROLE: ...]` 与围栏，但不改写用户自定义 yml system prompt（不自动追加 `ROLE_ATTRIBUTION_SUFFIX`）。`ExtractContext.recent_originals` 存在带角色条目时按 `(as_utc(t_ingest), unit.id)` 升序（旧→新）同步携带 `[ROLE: ...]` 并以 `<message_content>...</message_content>` 围栏隔离。
+  - 普通抽取与 Agent 路径均保留 `observation_date` + `[ID: ...]` 标记骨架；普通 `ExtractorImpl` 使用批内 `1..N`，Agent 路径使用真实 UUID。仅对携带 `message_role` 的条目在 `[ID: ...]` 后追加 `[ROLE: ...]` 并用 `<message_content>...</message_content>` 围栏隔离不可信正文（转义闭合标签；无角色条目不写角色与围栏）；仅当本批 `units` 或 `context.recent_originals` 存在带角色条目时在 `_llm_extract_once` 将 `ROLE_ATTRIBUTION_SUFFIX` **前置插入 `system_prompt` 顶部**（显式覆盖基线「按行判断说话人」指令，不改 `extraction_system_prompt(units)` 签名）。无角色普通批次的 User Prompt 与 System Prompt 已由 Issue #328 改为短引用协议，不再保持 F16 前基线的字节不变；Agent、Dynamic 与 Schema 路径继续按各自协议保持既有无角色行为。`AgentLlmExtractor`（含 `DocumentFactExtractor`）在 `build_candidates` 纵深拦截 `source_id` 对应 `message_role` 为 `assistant`/`tool` 的 `user_profile` 与 `preference` 候选（保留合法助手事件）。`DynamicLLMExtractor` 自定义策略分支入口同步做 `filter_effective_units` 纵深兜底并在 `user_text` 透传 `[ROLE: ...]` 与围栏，但不改写用户自定义 yml system prompt（不自动追加 `ROLE_ATTRIBUTION_SUFFIX`）。`ExtractContext.recent_originals` 存在带角色条目时按 `(as_utc(t_ingest), unit.id)` 升序（旧→新）同步携带 `[ROLE: ...]` 并以 `<message_content>...</message_content>` 围栏隔离。
   - 实体 Schema 抽取（`EntitySchemaExtractor`）沿用既有 `[unit_id=...][message_time=...][role=...][speaker=...]` 契约与 `schema_prompts.py`（无角色保持 `[role=unknown]`），统一复用 `message_role_of`、`filter_effective_units` 与 `fence_role_content`（带权威 `message_role` 时正文加 `<message_content>` 围栏并在 prompt 顶部条件追加权威覆盖说明，且无显式 `speaker` 元数据时禁止从正文正则反推 speaker），并同步 `_select_schema`（按条限长后再拼入总预算，避免长输出截断后续消息）；`SchemaOrchestratingEvolver.supports_grouped_extract()` 返回 `True`，执行属性合并写盘前补标 `_mark_persist_started()` 防部分落盘后误重放，并按源归属回传源证据与派生属性记忆（不因缺归属向被跳过角色项扩散），支持 `batch_add` 同批跨角色联合实体抽取；`VideoMemoryExtractor` 入口同步调 `filter_effective_units` 并经 `NON_PROPAGATED_SYSTEM_METADATA_KEYS` 禁止向 CLM/ELM 传播 `message_role`/`"role"`。
 - **巩固抽象（`CONSOLIDATE`）与层次树（`HIERARCHY`）角色隔离**：
   - `LLMAbstractor._preprocess` 与 `ConcatAbstractor.abstract` 入口均调用 `filter_effective_units(units, procedural=False)` 过滤 `system`/`developer` 指令消息；`LLMAbstractor._llm_abstract_once` 在输入组含角色时前置插入角色归因约束并对带角色条目加 `[ROLE: ...]` + `<message_content>` 围栏（全 `assistant`/`tool` 源硬拦截 `portrait` 产物；无角色组 prompt 字节级不变）；`ConcatAbstractor` 通过 `format_role_line` 保留说话人标记。
@@ -200,6 +200,18 @@ class ConstructionOperator(ABC):
 ```
 
 > `OperatorType` 枚举无独立 DEDUP 值——`Dedup` 实现复用 `OperatorType.EVOLVER`（去重召回服务于 evolver）。`DynamicEvolver` 返回 `OperatorType.EVOLVER`，通过覆盖 `_evolve_extract` 切换 EXTRACT 路径。Appraiser 与 Curator 分别返回独立的 `APPRAISER` / `CURATOR`。
+
+### 普通分类、路由、抽取与去重的模型可见引用
+
+普通 `LLMClassifier`、`LLMRouter` 和 `ExtractorImpl` 对当前批使用 `1..N` 来源编号。
+system prompt、来源标记和响应示例统一要求整数 `source_id`；解析器只从本批临时表恢复
+真实 `MemoryUnit.id`，非法、越界或直接写真实 UUID 的引用不得绑定来源。子批和超长来源
+分片分别从 `1` 重新编号。
+
+`OrchestratingEvolver` 的普通去重 prompt 使用 `cN` 区分候选、`eN` 区分已有记忆。
+UPDATE/SUPERSEDE 只能引用当前候选自己块内出现的 `eN`。一次批量 prompt 的 `eN` 表在
+全部候选间唯一；候选不得复用其他块的句柄。短句柄只在模型协议中存在，落盘身份、
+`provenance`、Scope 与公开 API 继续使用真实 ID。
 
 ### Appraiser（`appraiser.py`，mem2.0）
 

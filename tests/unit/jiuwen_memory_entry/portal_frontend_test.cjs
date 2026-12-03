@@ -29,9 +29,12 @@ class Element {
   add(child) { this.append(child); }
   replaceChildren(...children) { this._text = ''; this.children = children; }
   querySelectorAll(selector) {
-    assert.equal(selector, 'details[open]');
+    assert.ok(['details[open]', '[data-batch-control]'].includes(selector), selector);
+    const matches = selector === '[data-batch-control]'
+      ? child => child.getAttribute('data-batch-control') !== null
+      : child => child.tag === 'details' && child.open;
     return this.children.flatMap(child => [
-      ...(child.tag === 'details' && child.open ? [child] : []),
+      ...(matches(child) ? [child] : []),
       ...child.querySelectorAll(selector),
     ]);
   }
@@ -221,13 +224,20 @@ async function teamTopicShowsLandingAndLabelWithoutExtraFilters() {
   const recovered = {...unit('记录发布前检查结果'), id:'recovered', lifecycle:'active', system_metadata:{
     md_filename:'memory/team_memory/agents/agent/MEMORY.md', memory_class:'agent_memory',
   }};
+  const soloProject = {...unit('单 Agent 项目正文'), id:'solo-project', system_metadata:{
+    project:'default', memory_class:'long_term_memory', md_title:'单 Agent 项目标题',
+  }};
+  const collectiveProject = {...unit('群体项目正文'), id:'collective-project', system_metadata:{
+    collective_destination:'project', project:'default', memory_class:'project_memory',
+    md_title:'群体项目标题',
+  }};
   const calls = [];
   const page = setup(async action => {
     assert.equal(action, 'get');
     return response(team);
   }, async body => {
     calls.push(body);
-    const items = body.memory_class==='team_memory' ? [team] : [agent, recovered];
+    const items = body.memory_class==='team_memory' ? [team] : [agent, recovered, soloProject, collectiveProject];
     return response({items, count:items.length, snapshot:'s'});
   });
   await page.run("switchTab('team')");
@@ -249,6 +259,15 @@ async function teamTopicShowsLandingAndLabelWithoutExtraFilters() {
   const agentRows = page.get('memory-list').children;
   assert.match(agentRows[0].textContent, /Agent · 发布专家/);
   assert.match(agentRows[1].textContent, /Agent · agent/);
+  assert.match(agentRows[2].textContent, /单 Agent 项目标题/);
+  assert.match(agentRows[3].textContent, /群体项目标题/);
+  const collectiveMeta = agentRows[3].children.find(child => child.className === 'memory-meta');
+  assert.ok(collectiveMeta);
+  assert.ok(!collectiveMeta.children.some(child => child.className === 'badge' && child.textContent === 'Project'));
+  for (const row of agentRows.slice(2)) {
+    assert.equal((row.textContent.match(/default/g) || []).length, 1);
+    assert.match(row.textContent, /Project: default/);
+  }
 }
 
 async function languageSwitchKeepsDraftAndPreference() {
@@ -528,6 +547,48 @@ async function modalDuplicateSubmission() {
   assert.match(page.get('notice').textContent, /已保存 1 条记忆/);
 }
 
+function rowControls(row) {
+  const checkbox = row.children.find(el => el.className === 'row-select').children[0];
+  const actions = row.children.find(el => el.className === 'memory-row-actions');
+  return [checkbox, ...(actions?.children ?? [])];
+}
+
+async function singleForgetUnlocksRemainingMemory() {
+  const records = ['A', 'B'].map(id => ({...unit(id), id, lifecycle:'active'}));
+  const page = setup(async (action, body) => {
+    if (action === 'get') return response(records.find(record => record.id === body.unit_id));
+    assert.equal(action, 'delete');
+    assert.deepEqual(body.selector.unit_ids, ['A']);
+    records[0].lifecycle = 'forgotten';
+    return response(['A']);
+  }, async () => response({items:records, count:2, snapshot:'s', sources:[]}));
+  await page.run("openMemoryFilter('*')");
+  const list = page.get('memory-list');
+  const [, , forgetA] = rowControls(list.children[0]);
+  await forgetA.onclick();
+  const pending = page.get('confirm-forget').onclick();
+  const disabledDuringForget = rowControls(list.children[1]).map(el => el.disabled);
+  await pending;
+
+  const [forgotten, remaining] = list.children;
+  assert.match(forgotten.textContent, /已遗忘/);
+  assert.equal(rowControls(forgotten).length, 1, 'forgotten rows have no mutation buttons');
+  const controls = rowControls(remaining);
+  assert.deepEqual(controls.map(el => el.disabled), [false, false, false]);
+  assert.deepEqual(disabledDuringForget, [true, true, true]);
+  const [checkbox, correctB, forgetB] = controls;
+  checkbox.checked = true;
+  checkbox.onchange();
+  assert.equal(page.get('batch-bar').hidden, false);
+  await correctB.onclick();
+  assert.equal(page.get('memory-dialog').open, true);
+  assert.equal(page.get('new-memory').value, 'B');
+  page.get('cancel-memory-dialog').onclick();
+  await forgetB.onclick();
+  assert.equal(page.get('forget-dialog').open, true);
+  assert.equal(page.get('forget-content').textContent, 'B');
+}
+
 async function partialBatchForget() {
   const writes=[];
   const page=setup(async(action,body)=>{
@@ -538,7 +599,8 @@ async function partialBatchForget() {
       return id==='bad'?response({message:'permission denied'},false,403):response(['ok']);
     }
     throw Error(action);
-  });
+  }, async () => response({items:[{...unit('failure'), id:'bad', lifecycle:'active'}],
+    count:1, snapshot:'s', sources:[]}));
   await new Promise(resolve=>setImmediate(resolve));
   page.run("cards('memory-list',[{ref:recordKey({},'ok'),content:'success',lifecycle:'active'},{ref:recordKey({},'bad'),content:'failure',lifecycle:'active'}]);checked.add(recordKey({},'ok'));checked.add(recordKey({},'bad'));$('forget-selected').onclick()");
   assert.equal(writes.length,0,'batch action needs confirmation');
@@ -547,6 +609,9 @@ async function partialBatchForget() {
   assert.match(page.get('notice').textContent,/已遗忘 1 条/);
   assert.match(page.get('notice').textContent,/1 条未完成/);
   assert.match(page.get('notice').textContent,/permission denied/);
+  const [remaining] = page.get('memory-list').children;
+  assert.match(remaining.textContent, /failure/);
+  assert.deepEqual(rowControls(remaining).map(el => el.disabled), [false, false, false]);
 }
 async function exportAuthorizationFailure(){
   const page=setup(async action=>{if(action==='get')return response({message:'access revoked'},false,403);throw Error(action);});
@@ -900,6 +965,7 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   await topicShortcutsUseExistingFilters();
   await overviewCountsAndFailure();
   await freshCopy();
+  await singleForgetUnlocksRemainingMemory();
   await partialBatchForget();
   await exportAuthorizationFailure();
   await selectionClearsOnRefresh();

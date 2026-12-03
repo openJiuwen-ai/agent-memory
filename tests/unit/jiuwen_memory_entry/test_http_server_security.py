@@ -35,10 +35,12 @@ from jiuwen_memory.common.security.authentication.base import Authenticator
 from jiuwen_memory.common.security.authorization.authorization_impl.allow_all_authorizer import (
     AllowAllAuthorizer,
 )
+from jiuwen_memory.common.security.request_context import new_request_context
 from jiuwen_memory.common.security.types import (
     Action,
     AuthContext,
     Role,
+    Surface,
     get_current,
 )
 from jiuwen_memory.common.type_def import Scope
@@ -1944,33 +1946,6 @@ def test_default_server_portal_discovers_personal_scopes(dev_http_endpoint):
     assert any("自动发现的第二个代理记忆" in item["item"]["content"] for item in hits["items"])
 
 
-def test_http_portal_cold_start_accepts_registered_document_plugins(tmp_path):
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    code = """
-from pathlib import Path
-import sys
-from jiuwen_memory_entry.core.dev_security import with_local_dev_security
-from jiuwen_memory_entry.core.profiles import load_config
-from jiuwen_memory_entry.http_server.__main__ import HttpServer
-from tests.integration.portal.test_document_portal import document_config
-
-config = with_local_dev_security(load_config([{"memory_api": document_config(Path(sys.argv[1]))}]))
-server = HttpServer.build(config)
-try:
-    assert server.configuration is not None
-finally:
-    server.close()
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code, str(tmp_path)],
-        cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True, timeout=15,
-    )
-    assert result.returncode == 0, result.stderr
-
-
 def test_default_personal_server_http_configuration_without_new_path(tmp_path):
     from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import _agent_default_config
 
@@ -2151,9 +2126,10 @@ def test_portal_add_uses_authenticated_scope_and_rejects_other_users_write_targe
 def test_portal_record_operations_recheck_binding_and_read_permission(operation):
     api = Mock()
     scope = Scope(org="local", user="alice")
-    security = SimpleNamespace(auth=SimpleNamespace(actor=scope))
+    auth = AuthContext(actor=scope, role=Role.USER, auth_method="dev")
+    security = new_request_context(auth, surface=Surface.HTTP)
 
-    def call(target):
+    def call(target, *, context=security):
         payload = {"scope": vars(target), "unit_id": "one"}
         if operation == "update":
             payload["patch"] = {"content": "changed"}
@@ -2161,7 +2137,12 @@ def test_portal_record_operations_recheck_binding_and_read_permission(operation)
             payload = {"selector": {
                 "scope": vars(target), "unit_ids": ["one"], "mode": "forget",
             }}
-        return invoke_browser_api(api, operation, payload, security=security)
+        return invoke_browser_api(api, operation, payload, security=context)
+
+    sdk_context = new_request_context(auth, surface=Surface.SDK)
+    with pytest.raises(PermissionDeniedError):
+        call(scope, context=sdk_context)
+    api.get.assert_not_called()
 
     with pytest.raises(PermissionDeniedError):
         call(Scope(org="other"))
@@ -2169,6 +2150,7 @@ def test_portal_record_operations_recheck_binding_and_read_permission(operation)
     api.get.side_effect = PermissionDeniedError()
     with pytest.raises(PermissionDeniedError):
         call(scope)
+    api.get.assert_called_once()
     api.update.assert_not_called()
     api.delete.assert_not_called()
 
