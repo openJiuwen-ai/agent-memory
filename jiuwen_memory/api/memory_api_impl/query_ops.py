@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from jiuwen_memory.common.loop_runner import run_coro_sync
 import hashlib
 import json
 from collections.abc import Awaitable, Callable
@@ -33,6 +32,7 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.experience import UtilityStore
 from jiuwen_memory.common.log import get_logger, metadata_for_log, redact_for_log
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.plaintext import PlaintextDataError
 from jiuwen_memory.common.security import principal, space_predicates
 from jiuwen_memory.common.security.authorization.collective_read import (

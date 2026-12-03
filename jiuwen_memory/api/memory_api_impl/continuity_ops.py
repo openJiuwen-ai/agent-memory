@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from jiuwen_memory.common.loop_runner import run_coro_sync
 import inspect
 import json
 from collections.abc import Callable
@@ -21,6 +20,7 @@ from jiuwen_memory.common.errors import (
     WriteIncompleteError,
 )
 from jiuwen_memory.common.log import get_logger
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import MemoryUnit, Modality, Scope
 from jiuwen_memory.common.type_def.continuity import (

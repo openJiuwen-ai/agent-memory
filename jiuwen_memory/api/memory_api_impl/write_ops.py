@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-from jiuwen_memory.common.loop_runner import run_coro_sync
 import copy
 import hashlib
 from collections.abc import Mapping, Sequence
@@ -24,6 +23,7 @@ from jiuwen_memory.common.errors import (
     is_item_level_error,
 )
 from jiuwen_memory.common.log import get_logger
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security import principal
 from jiuwen_memory.common.security.privacy.base import privacy_operation
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext

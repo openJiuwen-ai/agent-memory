@@ -21,7 +21,6 @@ Engine.evolve → 一次性 EvolveJob（唯一执行链条，dreaming F13 红线
 from __future__ import annotations
 
 import asyncio
-from jiuwen_memory.common.loop_runner import run_coro_sync
 import threading
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
@@ -39,6 +38,7 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.log import get_logger
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import (
     CandidateGroup,
