@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from jiuwen_memory.common.media import resolve_executable
+from jiuwen_memory.common.media.media_impl.tools import resolve_executable
 
 VERSION = 1
 CELL_WIDTH = 160

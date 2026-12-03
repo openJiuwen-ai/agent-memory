@@ -1647,11 +1647,23 @@ class QueryOpsMixin:
             space_action=_evolve_space_action(mode),
         )
         self._ensure_space_writable(scope)
-        if (
-            (hierarchy_options is not None or reuse_existing is not False)
-            and self._hierarchy_enabled()
+        reuse_profile_schedule = (
+            reuse_existing is True
+            and mode is EvolveMode.MEMORY_CONSOLIDATE
+            and dreaming is True
+            and candidate is None
+            and channel is Channel.BACKGROUND
+        )
+        unused_hierarchy_options = hierarchy_options is not None or (
+            reuse_existing is not False and not reuse_profile_schedule
+        )
+        if unused_hierarchy_options and (
+            mode is EvolveMode.MEMORY_CONSOLIDATE or self._hierarchy_enabled()
         ):
-            raise ValidationError("仅 HIERARCHY 接受 hierarchy_options/reuse_existing")
+            raise ValidationError(
+                "hierarchy_options 仅用于 HIERARCHY；"
+                "reuse_existing 仅用于 HIERARCHY 或默认画像后台周期任务"
+            )
         self._ensure_audit_integrity_healthy()
         # 三态分发（dreaming F13 D2）：False=幂等注销（不命中不退化）；True=注册；
         # None=立即执行。持续授权（每 tick 复验）与 fan-out 逐桶裁决都在 API 层
@@ -1669,6 +1681,9 @@ class QueryOpsMixin:
                 },
             )
             return None
+        if mode is EvolveMode.MEMORY_CONSOLIDATE:
+            self._authorize_profile_owner(scope, security)
+            self._require_profile()
         if dreaming is True:
             job_id = self._dreaming.register(
                 scope=scope,
@@ -1677,6 +1692,7 @@ class QueryOpsMixin:
                 candidate=candidate,
                 interval=interval,
                 security=security,
+                keep_matching_interval=reuse_profile_schedule,
             )
             self._log(
                 identity,
@@ -1693,13 +1709,14 @@ class QueryOpsMixin:
         # 立即执行：fan-out 候选源先逐桶裁决（获准桶 / 拒绝桶标签），再走纯执行链。
         buckets, denied = self._dreaming.authorize_fan_out(security, scope, candidate, mode)
         job_id = asyncio.run(
-            self._commands.evolve(
-                scope,
-                mode,
-                channel,
+            self._dreaming.submit_evolve(
+                scope=scope,
+                mode=mode,
+                channel=channel,
                 candidate=candidate,
                 buckets=buckets,
                 denied_scopes=denied,
+                security=security,
             )
         )
         detail = {

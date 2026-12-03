@@ -61,7 +61,9 @@ class VideoNormalizer(Normalizer):
             raise ValidationError("vlm_max_inline_video_bytes must be greater than zero")
         self._chunk_seconds = chunk_seconds
         self._embedding_ready = embedding_ready
-        from jiuwen_memory.common.normalizer.video_models import VideoModelState
+        from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
+            VideoModelState,
+        )
 
         self.model_state = VideoModelState(vlm_port, asr_port)
         self._video_snapshot = ContextVar("video_models", default=None)

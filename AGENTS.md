@@ -146,16 +146,13 @@ footer 用 `Refs: #<issue>` 关联 issue；issue 号无法从上下文确认时�
 - `sessions.py`：一次性授权兑换、会话查找及 iframe 策略。
 - `requests.py`：浏览器可调用的公共 MemoryAPI 子集。
 - `hosting.py` / `shared.py` / `_windows_ipc.py` / `_posix_ipc.py`：SDK 页面宿主与本机共享传输。
-- `videos.py`：通过公开 api 包兼容导入内核视频资源服务；HTTP 宿主复用实例的 video_resources。
-- `video_http.py`：独立媒体传输路由，复用 HTTP 宿主提供的认证上下文。
-- `video_models.py`：宿主注入的视频及可选 Embedding 模型配置存储，使用现有凭据加密能力。
-- `embedding_settings.py`：Embedding 提供方、固定向量维度及容器模型目录校验。
-- `video_previews.py`：内核媒体预览原语的兼容导出。
+- `video_impl/video_http.py`：独立媒体传输路由，复用 HTTP 宿主提供的认证上下文。
+- `video_impl/video_models.py`：宿主注入的视频及可选 Embedding 模型配置存储，使用现有凭据加密能力。
+- `video_impl/embedding_settings.py`：Embedding 提供方、固定向量维度及容器模型目录校验。
 - `video-preview.js`：卡片悬停擦洗、时间定位、按需加载及页面内有界缓存。
 - `video.js` / `video.css`：HTTP Portal 视频卡片、上传、图文幻灯片及视频模型配置界面。
-- `video_storyboards.py`：内核图文归档编排的兼容导出。
-- `video_transport.py`：HTTP/SDK 共用的资源查询参数解析与校验。
-- `video_sdk.py`：SDK/共享 Portal 的视频资源传输，复用借用的 Runtime、Scope 和当前身份，图片通过有界 Base64 IPC 转交。
+- `video_impl/video_transport.py`：HTTP/SDK 共用的资源查询参数解析与校验。
+- `video_impl/video_sdk.py`：SDK/共享 Portal 的视频资源传输，复用借用的 Runtime、Scope 和当前身份，图片通过有界 Base64 IPC 转交。
 
 #### 行为铁律
 
@@ -224,3 +221,5 @@ SDK/shared 页面的视频 JSON、封面、片段图片与雪碧图均携带页�
 启停和配置使用同一 CAS；停用保留模型连接与加密凭据，阻止新视频准入及规约，不中断已获取模型快照的在途视频。
 启停状态在宿主装配设置服务时恢复；关闭任一项会暂停新视频解析，已有卡片和图片仍可访问。Embedding 只提供配置入口。
 弹窗保存冲突后保留当前输入用于核对，并禁止直接重试；关闭后重新打开读取最新配置，不自动把旧表单提交到新版本。
+
+视频列表轮询按资源 ID 复用卡片与封面节点，封面版本未变不重新请求；新图就绪后替换，离页或已移除资源的迟到图片不得回写。预览解绑清理其覆盖层，不移除封面。

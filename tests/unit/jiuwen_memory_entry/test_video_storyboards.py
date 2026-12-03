@@ -11,8 +11,8 @@ from unittest.mock import Mock
 import pytest
 
 from jiuwen_memory.api import LifecycleState, MemoryUnit, Modality, Scope, Segment
-from jiuwen_memory_entry.portal.video_storyboards import clip_recipe
-from jiuwen_memory_entry.portal.videos import VideoError, VideoLibrary
+from jiuwen_memory.common.media.media_impl.storyboards import clip_recipe
+from jiuwen_memory.control.video_archive_impl.library import VideoError, VideoLibrary
 
 pytestmark = pytest.mark.unit
 SCOPE = Scope(org="local", user="developer")
@@ -155,7 +155,7 @@ def test_archive_complete_before_original_release_and_survives_restart(archive):
 def test_failed_extraction_keeps_original_and_cleans_temporary_frames(archive, monkeypatch):
     library, api, item, source, _, _ = archive
     monkeypatch.setattr(
-        "jiuwen_memory.common.media.storyboards.run_media",
+        "jiuwen_memory.common.media.media_impl.storyboards.run_media",
         Mock(side_effect=RuntimeError("decoder failed")),
     )
     run_archive(library, api)
@@ -252,7 +252,7 @@ def test_missing_preview_blocks_release_and_rebuild_works_without_original(archi
     library.retry_storyboard(item["id"], SCOPE, api, SECURITY)
     run_archive(library, api)
     assert not source.exists(), "repaired archive may release the source"
-    from jiuwen_memory_entry.portal import video_storyboards
+    from jiuwen_memory.control.video_archive_impl import storyboards as video_storyboards
 
     real_builder = video_storyboards.build_archive_previews
     monkeypatch.setattr(

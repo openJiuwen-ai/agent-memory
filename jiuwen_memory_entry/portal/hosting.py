@@ -75,7 +75,7 @@ def runtime_request(
 ):
     security = new_request_context(auth, surface=Surface.HTTP, peer=peer)
     if verb == "video_resources":
-        from .video_sdk import dispatch_video
+        from .video_impl.video_sdk import dispatch_video
 
         scope = write_scope or auth.actor
         return dispatch_video(runtime.api, payload, scope, security)

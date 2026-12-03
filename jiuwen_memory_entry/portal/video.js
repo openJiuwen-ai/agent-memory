@@ -24,7 +24,7 @@
   const error = el('p', '', 'video-error'); error.setAttribute('role', 'status');
   const grid = el('div', undefined, 'video-grid');
   const pager = el('div', undefined, 'video-pager');
-  const categoryTabs = el('div',undefined,'video-category-tabs');
+  const categoryTabs = el('div',undefined,'status-tabs video-category-tabs');
   categoryTabs.setAttribute('role','group'); categoryTabs.setAttribute('aria-label','视频分类');
   const categoryButtons = Object.entries({'':'全部',...categories}).map(([code,label])=>{
     const button=el('button',label); button.type='button'; button.setAttribute('aria-pressed',String(code===categoryFilter));
@@ -74,7 +74,9 @@
       && !filters.tier && !filters.memory_class && [null, 'active'].includes(filters.lifecycle);
     if (!eligible || capabilities?.available === false) {
       viewMode = 'hidden'; ++loadSequence; ++contextSequence; section.hidden = true; allVideos.hidden = true; recordsHeading.hidden = true;
-      clearTimeout(poll); previews.clear(); return;
+      clearTimeout(poll); previews.clear();
+      for (const record of renderedCards.values()) record.active = false;
+      renderedCards.clear(); tagObservers.forEach(observer=>observer.disconnect());tagObservers=[];grid.replaceChildren();return;
     }
     const nextFilters = {};
     for (const key of ['text','source','agent','project']) if (filters[key] !== null && filters[key] !== undefined) nextFilters[key] = filters[key];
@@ -352,6 +354,22 @@
       if((item.storyboard_mode&&['not_requested','running'].includes(item.storyboard_state))||['pending','running'].includes(item.parse_state))detailPoll=setTimeout(refreshPictures,3000);
     }catch(e){if(sequence===detailSequence)error.textContent=e.message;}
   }
+  const renderedCards = new Map();
+  function updateCover(record, item) {
+    if (!item.poster_url) { record.posterKey = null; ++record.pictureRequest; return; }
+    const key = JSON.stringify([item.poster_url, item.slides?.[0]?.url || '']);
+    if (record.posterKey === key) return;
+    record.posterKey = key;
+    const request = ++record.pictureRequest, image = el('img'); image.alt = item.name;
+    image.addEventListener('load', () => {
+      if (!record.active || sessionExpired || request !== record.pictureRequest) return;
+      if (record.image) record.image.replaceWith(image);
+      else { record.placeholder.remove(); record.cover.prepend(image); }
+      record.image = image;
+    }, {once:true});
+    image.onerror = () => { if (request === record.pictureRequest) record.posterKey = null; };
+    void PortalVideoPreview.loadImage(image, item.poster_url);
+  }
   let tagObservers=[];
   function compactTags(values){
     const root=el('div',undefined,'video-tags video-card-tags');root.title=values.join('、');
@@ -396,22 +414,36 @@
       recordsHeading.hidden = allVideos.hidden;
       resourceCount.textContent = `${data.count} 个视频`;
       if (viewMode === 'all') hint.textContent = resourceFilters.text ? '按视频文件名和标签匹配，可悬停预览或打开图文。' : '悬停预览画面，点击浏览片段图片与记忆。';
-      count = data.count; previews.detach(); tagObservers.forEach(observer=>observer.disconnect());tagObservers=[];grid.replaceChildren();
+      count = data.count; previews.detach(); tagObservers.forEach(observer=>observer.disconnect());tagObservers=[];
+      const ids = new Set(data.items.map(item=>item.id));
+      for (const [id,record] of renderedCards) if (!ids.has(id)) {
+        record.active=false; record.card.remove(); renderedCards.delete(id);
+      }
+      if (!renderedCards.size) grid.replaceChildren();
       if (!data.items.length) grid.append(el('p',categoryFilter?'当前分类下没有匹配的视频记忆。':'还没有视频记忆。点击「＋ 添加视频」从电脑选择文件。','video-hint'));
-      for (const item of data.items) {
-        const card = el('article',undefined,'video-card');
-        const open = el('button'); const cover = el('div','▧','video-cover');
-        if (item.poster_url) { const image = el('img'); void PortalVideoPreview.loadImage(image,item.poster_url); image.alt=item.name; image.loading='lazy'; cover.replaceChildren(image); }
-        const caption=el('div',undefined,'video-caption');
+      for (const [index,item] of data.items.entries()) {
+        let record = renderedCards.get(item.id);
+        if (!record) {
+          const card=el('article',undefined,'video-card'),open=el('button');
+          const cover=el('div',undefined,'video-cover'),caption=el('div',undefined,'video-caption');
+          const buttons=el('div',undefined,'video-card-actions');
+          const placeholder=el('span','▧');cover.append(placeholder);
+          open.append(cover,caption);card.append(open,buttons);
+          record={card,open,cover,caption,buttons,placeholder,active:true,pictureRequest:0,posterKey:null,image:null};
+          renderedCards.set(item.id,record);
+        }
+        const {card,open,cover}=record;
+        updateCover(record,item);
+        const caption=record.caption;caption.replaceChildren();
         caption.append(el('strong',item.name));
         caption.append(el('span',categories[item.category]||categories.other,'video-category-badge'));
         if(Number.isFinite(item.duration)&&item.duration>0)caption.append(el('div',`总时长 ${seconds(item.duration)}`,'video-meta'));
         if(item.parse_state!=='succeeded' && item.original_state!=='released')caption.append(el('div',statusName(item.upload_state==='uploaded'?item.parse_state:item.upload_state),'video-meta'));
         const tags = compactTags(item.tags || []);
         caption.append(tags);
-        open.append(cover,caption); open.onclick=()=>void showDetail(item.id, previews.position(item.id));
+        open.onclick=()=>void showDetail(item.id, previews.position(item.id));
         previews.attach(open, cover, item);
-        const buttons=el('div',undefined,'video-card-actions'); const parse=el('button',item.parse_state==='failed'?'重试解析':'开始解析');
+        const buttons=record.buttons;buttons.replaceChildren(); const parse=el('button',item.parse_state==='failed'?'重试解析':'开始解析');
         parse.disabled=item.original_state==='released' || !capabilities.parse_enabled || item.upload_state!=='uploaded' || ['pending','running','succeeded'].includes(item.parse_state) || item.retry_requires_reconciliation;
         parse.onclick=async()=>{parse.disabled=true;try{await call(`/resources/${item.id}/ingest`,'POST',{});await load();}catch(e){error.textContent=e.message;parse.disabled=false;}};
         const forget=el('button','遗忘');forget.disabled=['pending','running'].includes(item.parse_state);
@@ -434,7 +466,7 @@
           retryPreview.onclick=async()=>{retryPreview.disabled=true;try{await call('/resources/'+item.id+'/sprite-preview','POST',{});await load();}catch(e){error.textContent=e.message;retryPreview.disabled=false;}};
           buttons.append(retryPreview);
         }
-        card.append(open,buttons);grid.append(card);
+        if(grid.children[index]!==card)grid.insertBefore(card,grid.children[index]||null);
       }
       pageLabel.textContent=`${Math.min(offset+1,count)}–${Math.min(offset+resourcePageSize(),count)} / ${count}`;
       prev.disabled=offset===0;next.disabled=offset+resourcePageSize()>=count;
@@ -532,10 +564,10 @@
     for(const name of ['embedding','vision','asr']){
       const item=modelData.models[name];modelRows[name].hidden=!item;if(!item)continue;
       const complete=configured(name),enabled=complete&&item.enabled!==false;
-      const state=!complete?'未配置':name==='embedding'?(modelData.embedding_requires_restart?'重启后生效':'已配置'):(enabled?(modelData.video_requires_restart?'已启用，配置待生效':'已启用'):'已停用，新视频暂停解析');
+      const state=!complete?'未配置':name==='embedding'?(modelData.embedding_requires_restart?'重启后生效':'已配置'):(enabled?(modelData.video_requires_restart?'已保存，重启后生效':'已启用'):'已停用，新视频暂停解析');
       modelSummaries[name].textContent=state+(complete?' · '+item.model:'');
       modelConfigButtons[name].disabled=modelBusy;
-      if(modelToggles[name]){modelToggles[name].hidden=!modelData.video_hot_update;modelToggles[name].disabled=modelBusy;modelToggles[name].setAttribute('aria-checked',String(enabled));}
+      if(modelToggles[name]){modelToggles[name].hidden=false;modelToggles[name].disabled=modelBusy||!modelData.video_hot_update;modelToggles[name].title=modelData.video_hot_update?'':'重启记忆服务后可启停';modelToggles[name].setAttribute('aria-checked',String(enabled));}
     }
   }
   function setModelBusy(busy){modelBusy=busy;saveModel.disabled=busy||modelConflict;closeModel.disabled=cancelModel.disabled=busy;for(const inputs of Object.values(modelInputs))for(const input of Object.values(inputs))input.disabled=busy;syncModelRows();}
@@ -560,7 +592,7 @@
   }
   async function refreshModelCapabilities(){capabilities=null;try{await getCapabilities();}catch{capabilities=null;}}
   async function toggleModel(name){
-    if(modelBusy)return;if(!configured(name)){await openModel(name,true);return;}
+    if(modelBusy||!modelData?.video_hot_update)return;if(!configured(name)){await openModel(name,true);return;}
     const enabled=modelData.models[name].enabled===false;setModelBusy(true);modelNotice.textContent='';
     try{++modelReadSequence;const data=await call('/settings','POST',{version:modelVersion,models:{[name]:{enabled}}});modelData=data;modelVersion=data.version;await refreshModelCapabilities();}
     catch(error){if(error.status===409)await loadModels();modelNotice.textContent='切换失败，请重试：'+error.message;}
@@ -571,7 +603,7 @@
     const value=Object.fromEntries(Object.entries(modelInputs[name]).map(([key,input])=>[key,key==='no_auth'?!!input.checked:key==='dimension'?Number(input.value):input.value]));
     if(name!=='embedding'&&modelData.video_hot_update)value.enabled=enableOnSave||modelData.models[name].enabled!==false;
     setModelBusy(true);modelStatus.textContent='正在保存…';
-    try{++modelReadSequence;const data=await call('/settings','POST',{version:modelVersion,models:{[name]:value}});modelData=data;modelVersion=data.version;modelInputs[name].api_key.value='';await refreshModelCapabilities();setModelBusy(false);closeModelDialog();}
+    try{++modelReadSequence;const data=await call('/settings','POST',{version:modelVersion,models:{[name]:value}});modelData=data;modelVersion=data.version;modelInputs[name].api_key.value='';await refreshModelCapabilities();setModelBusy(false);closeModelDialog();modelNotice.textContent=data.video_requires_restart?'配置已保存，请完成视频与音频配置后重启记忆服务生效。':name==='embedding'?'配置已保存，重启记忆服务生效。':'配置已保存并应用。';}
     catch(error){modelConflict=error.status===409;modelStatus.textContent=modelConflict?'配置已被其他页面修改。请记录当前更改，关闭后重新打开配置并核对。':'保存失败，草稿已保留：'+error.message;}
     finally{setModelBusy(false);}
   };

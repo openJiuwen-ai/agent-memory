@@ -226,8 +226,10 @@ class VideoModels:
                 if toggles_only or (not video_complete and switches_requested):
                     publication = self.model_updates.prepare_enabled(values)
                 elif video_complete:
-                    publication = self.model_updates.prepare(self._materialize(values))
-                    applying_models = True
+                    publication = self.model_updates.prepare(
+                        self._materialize(values), allow_deferred=True,
+                    )
+                    applying_models = publication is not None
             self.store.commit(body["version"], values)
             if publication is not None:
                 publication.publish()

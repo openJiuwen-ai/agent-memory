@@ -16,8 +16,8 @@ import pytest
 
 from jiuwen_memory.api import ConflictError, PermissionDeniedError, Scope, ValidationError
 from jiuwen_memory.common.security.protection.local_media import LocalMediaImports
-from jiuwen_memory.control.video_archive.library import VideoLibrary
-from jiuwen_memory.control.video_archive.native import prepare_archive_settings
+from jiuwen_memory.control.video_archive_impl.library import VideoLibrary
+from jiuwen_memory.control.video_archive_impl.native import prepare_archive_settings
 
 
 @pytest.mark.unit
@@ -72,12 +72,12 @@ def native_resource(tmp_path, monkeypatch):
     library = VideoLibrary(settings)
     library.native_imports = LocalMediaImports([*roots, *settings["bindings"]])
     monkeypatch.setattr(
-        "jiuwen_memory.control.video_archive.native.resolve_executable",
+        "jiuwen_memory.control.video_archive_impl.native.resolve_executable",
         lambda name: str(Path("/mock-tools") / name),
     )
     probe = {"format": {"duration": "2"}, "streams": [{"codec_type": "video"}]}
     monkeypatch.setattr(
-        "jiuwen_memory.control.video_archive.native.subprocess.run",
+        "jiuwen_memory.control.video_archive_impl.native.subprocess.run",
         Mock(return_value=SimpleNamespace(stdout=json.dumps(probe))),
     )
     api = SimpleNamespace(check_write=Mock())

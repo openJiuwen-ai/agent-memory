@@ -103,12 +103,19 @@ class VideoModelUpdates:
             for state in self.states:
                 state.close()
 
-    def prepare(self, values):
+    def prepare(self, values, *, allow_deferred=False):
         # Hold the shutdown barrier until the store commits and the caller publishes or aborts.
         self.lock.acquire()
         try:
             if self.closed:
                 raise ValidationError("video model runtime is closed")
+            if allow_deferred and not self._targets() and not any(
+                spec.new_instance
+                for spec in self.context.namespaces.get("normalizer", {}).values()
+            ):
+                # A fresh host can persist its first configuration before restart.
+                self.lock.release()
+                return None
             return self._prepare(values)
         except Exception:
             self.lock.release()

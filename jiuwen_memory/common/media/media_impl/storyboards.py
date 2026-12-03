@@ -12,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from jiuwen_memory.common.media import resolve_executable
+from jiuwen_memory.common.media.media_impl.tools import resolve_executable
 from jiuwen_memory.common.type_def import LifecycleState
 
 MAX_SLIDES = 200

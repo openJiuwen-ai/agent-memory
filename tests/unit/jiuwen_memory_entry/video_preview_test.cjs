@@ -9,7 +9,8 @@ const response = () => ({ok: true, headers: {get: () => '10'},
 class Element {
   constructor() { this.events={}; this.style={}; this.children=[]; this.hidden=false; }
   setAttribute() {}
-  append(...items) { this.children.push(...items); }
+  append(...items) { items.forEach(item=>item.parentElement=this);this.children.push(...items); }
+  remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(item=>item!==this);}
   addEventListener(type, fn) { this.events[type]=fn; }
   removeEventListener(type) { delete this.events[type]; }
   getBoundingClientRect() { return {left:10,top:10,bottom:178,width:300,height:168}; }
@@ -82,4 +83,5 @@ const manifest = id => ({frame_count:50,columns:10,rows:5,width:160,height:90,
   cover.events.pointerleave();assert.ok(cover.children[0].hidden,'leaving restores the original cover');
   assert.equal(scrubber.position('card'),0,'normal opening must start at the beginning');
   scrubber.clear();
+  assert.equal(cover.children.length,0,'refresh cleanup must remove old preview layers');
 })().catch(error=>{console.error(error);process.exitCode=1;});

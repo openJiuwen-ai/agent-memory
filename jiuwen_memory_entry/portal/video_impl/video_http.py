@@ -5,10 +5,11 @@ import os
 import uuid
 from urllib.parse import urlsplit
 
-from jiuwen_memory.api import AgentMemoryError, ValidationError
+from jiuwen_memory.api import VIDEO_RESOURCE_PREFIX, AgentMemoryError, ValidationError
 
-from .video_transport import resource_query
-from .videos import PREFIX, VideoError, parse_range
+from .video_transport import VideoError, parse_range, resource_query
+
+PREFIX = VIDEO_RESOURCE_PREFIX
 
 
 def _resume_archive(library, scope, api, security):

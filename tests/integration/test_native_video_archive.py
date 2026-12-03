@@ -128,7 +128,8 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
         return
     if mode == "missing_embedding":
         monkeypatch.setattr(
-            "jiuwen_memory.common.normalizer.video_models.embedding_configured", lambda ctx: False
+            "jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime.embedding_configured",
+            lambda ctx: False
         )
     kernel = _build_kernel(config=Config.from_dict(config))
     security = internal_context(ScopedAuthenticator(scope))

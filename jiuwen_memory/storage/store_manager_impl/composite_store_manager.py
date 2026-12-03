@@ -116,7 +116,10 @@ def _action_for_store_method(
         return StorageAction.DELETE
     if name in {"search", "recall", "seed_ids", "incident_edges", "locate"}:
         return StorageAction.SEARCH
-    if name in {"get", "mget", "exists", "scan", "list", "stat"}:
+    if name in {
+        "get", "mget", "exists", "scan", "list", "stat",
+        "profile_input_high_watermark", "profile_input_owner_scopes", "profile_input_page",
+    }:
         return StorageAction.GET
     return StorageAction.ADMIN
 

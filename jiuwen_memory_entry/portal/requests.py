@@ -5,6 +5,8 @@ from dataclasses import replace
 
 from jiuwen_memory.api import (
     ConflictError,
+    Context,
+    EvolveMode,
     LifecycleState,
     NotFoundError,
     PermissionDeniedError,
@@ -25,8 +27,11 @@ from jiuwen_memory_entry.core.api_contract import (
     to_jsonable,
 )
 
+PROFILE_SUMMARY_VERBS = frozenset({
+    "profile-summary", "profile-summary-edit", "evolve", "job_status",
+})
 EXPERIENCE_VERBS = {"experience_list", "experience_get", "experience_rate"}
-BROWSER_VERBS = CONFIG_VERBS | EXPERIENCE_VERBS | {
+BROWSER_VERBS = CONFIG_VERBS | EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | {
     "list", "search", "add", "get", "update", "batch_update", "delete",
 }
 _MAX_EXPERIENCES = 10000
@@ -280,6 +285,45 @@ def invoke_browser_api(
         return invoke_configuration(configuration, verb, payload, security)
     if verb in EXPERIENCE_VERBS:
         return _read_experience(api, verb, payload, security, experience_space)
+
+    if verb in PROFILE_SUMMARY_VERBS:
+        actor = security.auth.actor
+        if not actor.org or not actor.user:
+            raise PermissionDeniedError(message="Profile summary requires a user identity")
+        scope = replace(actor, agent="", session="")
+        fields = {
+            "profile-summary-edit": {"body", "revision"},
+            "job_status": {"job_id"},
+        }.get(verb, set())
+        if not isinstance(payload, dict) or payload.keys() != fields:
+            raise ValidationError("invalid profile summary fields")
+        if verb == "evolve":
+            job_id = api.evolve(scope, EvolveMode.MEMORY_CONSOLIDATE, security=security)
+            return {"job_id": job_id}
+        if verb == "job_status":
+            job_id = _label(payload["job_id"], "job id")
+            if not job_id:
+                raise ValidationError("job id is required")
+            job = api.job_status(job_id, scope=scope, security=security)
+            if job.scope != scope or job.mode != EvolveMode.MEMORY_CONSOLIDATE.value:
+                raise NotFoundError(message="Profile summary job not found")
+            return {"status": job.status.value}
+        context = Context(scope=scope)
+        if verb == "profile-summary-edit":
+            if not all(isinstance(payload[field], str) for field in fields):
+                raise ValidationError("Profile summary body and revision must be strings")
+            result = api.edit_md_file(
+                context, "user_profile.md", "", payload["body"],
+                revision=payload["revision"], security=security,
+            )
+        else:
+            try:
+                result = api.read_md_file(
+                    context, "user_profile.md", whole_document=True, security=security,
+                )
+            except UnsupportedCapabilityError as exc:
+                return {"available": False, "reason": str(exc)}
+        return {"available": True, **result}
 
     if verb in {"list", "search", "get", "update", "batch_update", "delete"}:
         security = _bind_personal_portal_context(security)

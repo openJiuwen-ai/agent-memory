@@ -7,7 +7,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from jiuwen_memory.common.normalizer.video_models import VideoModelState, embedding_configured
+from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
+    VideoModelState,
+    embedding_configured,
+)
 from jiuwen_memory.config.context import AssemblyContext, RawSpec
 
 pytestmark = pytest.mark.unit
@@ -67,7 +70,9 @@ def test_video_normalizer_rejects_missing_embedding_before_processing():
 def test_hot_update_does_not_construct_a_detached_normalizer(monkeypatch):
     from jiuwen_memory.common.errors import ValidationError
     from jiuwen_memory.common.normalizer.base import NormalizerProducer
-    from jiuwen_memory.common.normalizer.video_models import VideoModelUpdates
+    from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
+        VideoModelUpdates,
+    )
 
     context = AssemblyContext(
         namespaces={
@@ -79,7 +84,7 @@ def test_hot_update_does_not_construct_a_detached_normalizer(monkeypatch):
     build = Mock(side_effect=AssertionError("must not create a detached instance"))
     monkeypatch.setattr(NormalizerProducer, "build_named", build)
     with pytest.raises(ValidationError, match="shared video route"):
-        VideoModelUpdates(context).prepare({})
+        VideoModelUpdates(context).prepare({}, allow_deferred=True)
     build.assert_not_called()
 
 
@@ -125,7 +130,9 @@ def test_shutdown_waits_for_pending_model_publication(monkeypatch):
     from jiuwen_memory.common.llm.base import LlmProducer
     from jiuwen_memory.common.normalizer.base import NormalizerProducer
     from jiuwen_memory.common.normalizer.normalizer_impl.video_asr import VideoAsrProducer
-    from jiuwen_memory.common.normalizer.video_models import VideoModelUpdates
+    from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
+        VideoModelUpdates,
+    )
 
     state = VideoModelState(Mock(), Mock())
     target = Mock(model_state=state)
@@ -186,7 +193,9 @@ def test_disabling_models_blocks_new_leases_but_preserves_running_jobs():
 def test_runtime_restores_flags_and_toggles_without_building_clients(monkeypatch):
     from jiuwen_memory.common.errors import ValidationError
     from jiuwen_memory.common.normalizer.base import NormalizerProducer
-    from jiuwen_memory.common.normalizer.video_models import VideoModelUpdates
+    from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
+        VideoModelUpdates,
+    )
 
     state = VideoModelState(Mock(), Mock())
     target = Mock(model_state=state)

@@ -12,7 +12,7 @@
 ## 模块地图
 
 `media/categories.py` 定义固定视频分类及旧值兜底；视频规约复用标签模型请求生成初始单选分类，不另发媒体。
-`normalizer/video_models.py` 管理视频 VLM/ASR 的按次快照、热替换及退休客户端，绑定实际缓存的规约实例；
+`normalizer/normalizer_impl/video_model_runtime.py` 管理视频 VLM/ASR 的按次快照、热替换及退休客户端，绑定实际缓存的规约实例；
 发布与关闭共用屏障。Embedding 配置只在装配期判定，缺失时视频规约拒绝处理，其他模态不受影响。
 
 | 文件/目录 | 职责 |
@@ -327,3 +327,7 @@ RawPayload.event_time 是可选的 keyword-only 显式事件时间（含时区�
 
 视频模型状态同时持有 vision/ASR 启停标记；租约入口拒绝停用的新任务，已有租约继续执行。
 宿主绑定时恢复标记，单独启停只发布标记，不创建或退休客户端；配置尚未完整时也须独立发布标记，不能只持久化停用值。
+
+媒体抽帧、FFmpeg 工具定位和图片发布位于 `media/media_impl/`；`media/categories.py` 仅定义共享分类。视频模型生命周期及热更新装配位于 `normalizer/normalizer_impl/video_model_runtime.py`，不作为公共模型契约导出。
+
+首次配置尚无视频实例时，设置保存可显式延后到重启生效；不创建脱离实际摄入的规约实例。关闭、瞬时实例或多个视频目标仍拒绝热更新。

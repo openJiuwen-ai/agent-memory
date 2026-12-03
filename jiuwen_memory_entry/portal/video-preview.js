@@ -183,6 +183,7 @@
         cover.removeEventListener('pointerenter', move); cover.removeEventListener('pointermove', move);
         cover.removeEventListener('pointerleave', leave); button.removeEventListener('focus', focus);
         button.removeEventListener('blur', leave); button.removeEventListener('keydown', keydown);
+        layer.remove(); hint.remove();
       });
     }
   }

@@ -26,12 +26,15 @@ import threading
 import uuid
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from openai import RateLimitError
 
+from jiuwen_memory.api import VideoResourceError as VideoError
+from jiuwen_memory.api import create_video_resources
 from jiuwen_memory_entry.core.api_contract import (
     CONFIG_VERBS,
     error_trace,
@@ -46,6 +49,7 @@ from jiuwen_memory_entry.http_server.human_view import handle_human_request
 from jiuwen_memory_entry.portal.requests import (
     BROWSER_VERBS,
     EXPERIENCE_VERBS,
+    PROFILE_SUMMARY_VERBS,
     invoke_browser_api,
     portal_experience_space,
 )
@@ -56,8 +60,9 @@ from jiuwen_memory_entry.portal.sessions import (
     bootstrap,
 )
 from jiuwen_memory_entry.portal.static import serve_portal_file
-from jiuwen_memory_entry.portal.video_http import handle_video_request
-from jiuwen_memory_entry.portal.videos import VideoError, VideoLibrary
+from jiuwen_memory_entry.portal.video_impl.video_http import handle_video_request
+
+_PROFILE_PREFETCH_VERB = "profile-summary-prefetch"
 
 # 共享应用核（server / profiles / handler / config_loader）住在 jiuwen_memory_entry/core；
 # 加入 sys.path 后 flat-import 复用——本 surface 只做 HTTP 传输。
@@ -179,6 +184,10 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         )
 
 
+class DreamingRestoreError(RuntimeError):
+    """The HTTP runtime started but its recurring tasks could not be restored."""
+
+
 class HttpServer(Server):
     """The HTTP/socket surface over same-named ``MemoryAPI`` calls."""
 
@@ -196,11 +205,19 @@ class HttpServer(Server):
         video_settings = http_settings.get("portal_video")
         self.video_library = self.api.video_resources
         if self.video_library is None and video_settings:
-            self.video_library = VideoLibrary(video_settings)
+            self.video_library = create_video_resources(video_settings)
 
     @property
     def configuration(self):
         return getattr(self._runtime, "configuration", None)
+
+    def start(self) -> None:
+        """Start an embedded HTTP runtime and restore its durable tasks before serving."""
+        super().start()
+        try:
+            self.restore_dreaming()
+        except RuntimeError as exc:
+            raise DreamingRestoreError(str(exc)) from exc
 
     def close(self, *, wait=True):
         self.portal_sessions.close()
@@ -210,7 +227,7 @@ class HttpServer(Server):
 
     def configure_video_models(self, store, authorize, *, embedding_defaults=None):
         """Trusted host injection; browser requests never select credential storage."""
-        from jiuwen_memory_entry.portal.video_models import VideoModels
+        from jiuwen_memory_entry.portal.video_impl.video_models import VideoModels
 
         if self.video_library is None:
             raise ValidationError("video resources must be configured before model settings")
@@ -251,6 +268,7 @@ class HttpServer(Server):
                 authorize=authorize,
             )
             return server
+        config = cls.resident_config(config)
         if security_runtime is None:
             server = super().build(config, spaces)
         else:
@@ -276,6 +294,7 @@ class HttpServer(Server):
             open_config_overlay,
         )
 
+        config = cls.resident_config(config)
         kwargs = {} if security_runtime is None else {"security_runtime": security_runtime}
         if store is None:
             store = open_config_overlay(config.settings.get("memory_api"), config.config_paths)
@@ -295,6 +314,7 @@ class HttpServer(Server):
         )
         try:
             server = cls(config, runtime, runtime.security_runtime)
+            server._uses_configured_security = security_runtime is None
             server.portal_enabled = True
             return server
         except BaseException as error:
@@ -414,8 +434,10 @@ class HttpServer(Server):
                     if browser_request and verb not in BROWSER_VERBS:
                         self.send_api_error("NotFound", request_id=request_id)
                         return
-                    portal_experience = browser_request and verb in EXPERIENCE_VERBS
-                    if not (is_known_verb(verb) or verb in CONFIG_VERBS or portal_experience):
+                    browser_only = EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS
+                    portal_verb = browser_request and verb in browser_only
+                    standard_verb = is_known_verb(verb) or verb in CONFIG_VERBS
+                    if not (standard_verb or portal_verb or verb == _PROFILE_PREFETCH_VERB):
                         self.send_api_error("UnknownVerb", verb, request_id=request_id)
                         return
                 else:
@@ -427,7 +449,7 @@ class HttpServer(Server):
                 ):
                     self.send_api_error("NotFound", request_id=request_id)
                     return
-                if portal_request or verb in CONFIG_VERBS:
+                if portal_request or verb in CONFIG_VERBS or verb == _PROFILE_PREFETCH_VERB:
                     if self.headers.get_content_type() != "application/json":
                         self.send_api_error("BadRequest", "JSON required", request_id=request_id)
                         return
@@ -491,6 +513,7 @@ class HttpServer(Server):
                             COLLECTIVE_CONTEXT_HEADER,
                             COLLECTIVE_MANAGEMENT_OPERATIONS,
                             COLLECTIVE_MANAGER_ID,
+                            Context,
                             PermissionDeniedError,
                             bind_collective_context,
                         )
@@ -555,6 +578,15 @@ class HttpServer(Server):
                                 write_scope=write_scope,
                                 experience_space=experience_space,
                             )
+                        elif verb == _PROFILE_PREFETCH_VERB:
+                            if payload != {}:
+                                raise ValidationError("profile prefetch requires an empty object")
+                            scope = replace(security.auth.actor, agent="", session="")
+                            snapshot = srv.api.read_md_file(
+                                Context(scope=scope), "user_profile.md",
+                                whole_document=True, security=security,
+                            )
+                            body = {"body": snapshot["body"]}
                         elif verb in CONFIG_VERBS:
                             body = invoke_configuration(
                                 srv.configuration,
@@ -575,6 +607,8 @@ class HttpServer(Server):
                                     raise ValidationError("invalid collective context") from exc
                                 security = bind_collective_context(security, coordinates)
                             body = invoke_api(srv.api, verb, payload, security)
+                        if verb != _PROFILE_PREFETCH_VERB:
+                            srv.register_profile_owner(security)
                         self.send(200, body, request_id=security.request_id)
                 except AuthenticationError:
                     self.send_api_error("AuthenticationError", request_id=request_id)
@@ -677,8 +711,11 @@ class HttpServer(Server):
                 self.send_header("X-Request-ID", request_id)
                 path = self.path.rstrip("/")
                 portal_route = path == "/portal" or self.path.startswith("/portal/api/")
-                config_route = path.removeprefix("/v1/") in CONFIG_VERBS
-                if portal_route or self._uses_portal_session() or config_route:
+                verb = path.removeprefix("/v1/")
+                private_route = verb in CONFIG_VERBS or verb in {
+                    _PROFILE_PREFETCH_VERB, "read_md_file", "edit_md_file",
+                }
+                if portal_route or self._uses_portal_session() or private_route:
                     self.send_header("Cache-Control", "no-store")
                 if cookie is not None:
                     self.send_header("Set-Cookie", cookie)
@@ -713,9 +750,8 @@ class HttpServer(Server):
         httpd = None
         try:
             # 同步宿主无事件循环：起 daemon 线程自持 loop 跑看门狗
-            self._runtime.start()
             self._check_binding(host)
-            self.restore_dreaming()
+            self.start()
             # 上游嵌入测试会替换标准 server factory；正常运行始终使用有界实现。
             server_cls = (
                 ThreadingHTTPServer
@@ -764,8 +800,6 @@ def main(argv: list[str] | None = None) -> int:
         for path in args.config:
             layers.append(load_layer(path))
         config = load_config(layers)
-        from dataclasses import replace
-
         config = replace(config, config_paths=tuple(args.config))
         if args.auth_mode == "dev":
             http_settings = config.settings.get("http", {})

@@ -11,9 +11,9 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from jiuwen_memory.common.errors import ConflictError, PermissionDeniedError, ValidationError
-from jiuwen_memory.common.media import resolve_executable
+from jiuwen_memory.common.media.media_impl.tools import resolve_executable
 from jiuwen_memory.common.type_def import Scope
-from jiuwen_memory.storage.video_resources import resource_lease
+from jiuwen_memory.storage.video_impl.video_resources import resource_lease
 
 
 def prepare_archive_settings(globals_config, normalizers):

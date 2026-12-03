@@ -1007,25 +1007,35 @@ def test_plaintext_read_is_mcp_protocol_error(tmp_path, monkeypatch, tool_name, 
         store.close()
 
 
-@pytest.mark.parametrize("line_range", [None, [1, 2]])
-def test_read_md_file_call_tool_decodes_json_range(kernel, monkeypatch, line_range) -> None:
+@pytest.mark.parametrize(
+    ("line_range", "whole_document"), [(None, False), ([1, 2], False), (None, True)],
+)
+def test_read_md_file_call_tool_decodes_json_range(
+    kernel, monkeypatch, line_range, whole_document,
+) -> None:
     captured = {}
+    snapshot = {"body": "summary", "revision": "rev-1"}
 
-    def read_md_file(context, md_filename, *, security, line_range=None):
+    def read_md_file(context, md_filename, *, security, line_range=None, whole_document=False):
         captured.update(
-            context=context, md_filename=md_filename, security=security, line_range=line_range
+            context=context, md_filename=md_filename, security=security,
+            line_range=line_range, whole_document=whole_document,
         )
-        return []
+        return snapshot if whole_document else []
 
     monkeypatch.setattr(kernel.api, "read_md_file", read_md_file)
-    payload = {"context": {"scope": SCOPE}, "md_filename": "USER.md"}
+    filename = "user_profile.md" if whole_document else "USER.md"
+    payload = {"context": {"scope": SCOPE}, "md_filename": filename}
     if line_range is not None:
         payload["line_range"] = line_range
+    if whole_document:
+        payload["whole_document"] = True
     _, structured = asyncio.run(mcp_main.mcp.call_tool("memory_read_md_file", payload))
-    assert structured == {"result": []}
+    assert structured == {"result": snapshot if whole_document else []}
     assert captured["context"].scope == Scope(**SCOPE)
-    assert captured["md_filename"] == "USER.md"
+    assert captured["md_filename"] == filename
     assert captured["line_range"] == (tuple(line_range) if line_range else None)
+    assert captured["whole_document"] is whole_document
     assert captured["security"].surface is Surface.MCP
 
 
@@ -1044,26 +1054,32 @@ def test_read_md_file_call_tool_rejects_invalid_range(kernel, monkeypatch, line_
         )
 
 
-def test_edit_md_file_call_tool_forwards_text_and_errors(kernel, monkeypatch) -> None:
+@pytest.mark.parametrize("revision", [None, "rev-1"])
+def test_edit_md_file_call_tool_forwards_text_and_errors(kernel, monkeypatch, revision) -> None:
     captured = {}
+    snapshot = {"body": "new", "revision": "rev-2"}
 
-    def edit_md_file(context, md_filename, old_text, new_text, *, security):
+    def edit_md_file(context, md_filename, old_text, new_text, *, security, revision=None):
         captured.update(
             context=context,
             md_filename=md_filename,
             old_text=old_text,
             new_text=new_text,
             security=security,
+            revision=revision,
         )
-        return []
+        return snapshot if revision is not None else []
 
     monkeypatch.setattr(kernel.api, "edit_md_file", edit_md_file)
-    payload = TOOL_CASES["memory_edit_md_file"][1]
+    payload = dict(TOOL_CASES["memory_edit_md_file"][1])
+    if revision is not None:
+        payload.update(md_filename="user_profile.md", old_text="", revision=revision)
     _, structured = asyncio.run(mcp_main.mcp.call_tool("memory_edit_md_file", payload))
-    assert structured == {"result": []}
+    assert structured == {"result": snapshot if revision is not None else []}
     assert captured["context"].scope == Scope(**SCOPE)
-    assert captured["md_filename"] == "USER.md"
-    assert (captured["old_text"], captured["new_text"]) == ("old", "new")
+    assert captured["md_filename"] == payload["md_filename"]
+    assert (captured["old_text"], captured["new_text"]) == (payload["old_text"], "new")
+    assert captured["revision"] == revision
     assert captured["security"].surface is Surface.MCP
 
     def reject(*args, **kwargs):

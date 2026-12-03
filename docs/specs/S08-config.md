@@ -447,6 +447,7 @@ ConfigSource
   `default` 是主实例的保留名：`llm.default` 使用共享 `llm.*` 键族；其他名称（包括被当作
   主实例使用的自定义名称）使用自己的实例键族，不生成别名。
 - 具体后端连接字段名与装配 `params` 对齐，完整表与「已接线 / 待接线」见 F01 决策 2.1。
+- 文档画像通过 `globals.memory_consolidation.llm` 选择具名 LLM 或内联组件，缺省引用 `llm.default`。
 - 对某实现无意义的 key（如 hashing 的 `api_key`）消费方必须忽略，不得当作错误。
 - **消费约定**：OpenAI 兼容 Embedder/LLM、API Reranker 须在每次业务调用路径解析 `model`/`api_key`/`base_url`；连接型 Store 须在取客户端路径解析连接类 key；凭证或连接串变化时重建客户端。
 - PolicyManager 键（`scope.require_space`、lifecycle 目标等）**不是** ConfigSource key。
@@ -833,3 +834,5 @@ POST 支持 `{version, models: {vision: {enabled: false}}}`，asr 同理；完�
 已进入规约并持有客户端快照的任务继续使用原快照；既有卡片和图片读取不受影响。
 页面采用紧凑配置列表与弹窗内独立保存，不合并主模型保存。取消弹窗不修改已保存配置；
 保存冲突不提升旧表单的提交版本，需关闭后重新打开并核对最新配置。Key 不回填，保存失败保留当前输入。
+
+首次配置时若尚无活动视频目标且非瞬时装配，允许持久化视频和 ASR 连接，保留 video_requires_restart=true；不报告热应用成功。无目标时启停仍拒绝，前端保留禁用的开关并提示重启。

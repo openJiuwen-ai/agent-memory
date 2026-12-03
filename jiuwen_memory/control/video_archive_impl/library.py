@@ -16,12 +16,18 @@ from dataclasses import asdict
 from pathlib import Path
 
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
-from jiuwen_memory.common.media import resolve_executable
 from jiuwen_memory.common.media.categories import VIDEO_CATEGORIES, video_category
-from jiuwen_memory.common.media.previews import build_sprite, generation
+from jiuwen_memory.common.media.media_impl.previews import build_sprite, generation
+from jiuwen_memory.common.media.media_impl.tools import resolve_executable
 from jiuwen_memory.common.type_def import LifecycleState, Modality, Scope
 from jiuwen_memory.control.types import DeleteMode, DeleteSelector
-from jiuwen_memory.storage.video_resources import resource_database, resource_lease
+from jiuwen_memory.control.video_resources import (
+    VIDEO_RESOURCE_PREFIX as PREFIX,
+)
+from jiuwen_memory.control.video_resources import (
+    VideoResourceError as VideoError,
+)
+from jiuwen_memory.storage.video_impl.video_resources import resource_database, resource_lease
 
 from .native import NativeVideoMixin
 from .storyboards import StoryboardLibraryMixin
@@ -31,39 +37,8 @@ def read_personal_record(api, scope, unit_id, *, security):
     return api.get(unit_id, scope, security=security)
 
 
-PREFIX = "/v1/portal-videos"
-
-
-class VideoError(Exception):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
-
-
 def scope_key(scope):
     return json.dumps(asdict(scope), sort_keys=True, separators=(",", ":"))
-
-
-def parse_range(header, size):
-    if not header:
-        return 0, size - 1, False
-    try:
-        if not header.startswith("bytes=") or "," in header:
-            raise ValueError
-        left, right = header[6:].split("-", 1)
-        if not left:
-            length = int(right)
-            if length <= 0:
-                raise ValueError
-            start, end = max(0, size - length), size - 1
-        else:
-            start = int(left)
-            end = min(int(right), size - 1) if right else size - 1
-        if start < 0 or start >= size or end < start:
-            raise ValueError
-        return start, end, True
-    except ValueError:
-        raise VideoError(416, "invalid or unsupported video range") from None
 
 
 class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):

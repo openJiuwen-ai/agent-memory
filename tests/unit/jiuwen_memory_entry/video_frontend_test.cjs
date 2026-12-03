@@ -2,17 +2,23 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const source = fs.readFileSync(process.argv[2], 'utf8');
-const flush = async () => { for (let n = 0; n < 12; n++) await Promise.resolve(); };
+const flush = async () => { for (let n = 0; n < 40; n++) await Promise.resolve(); };
 
 async function cancelWhilePreparing(stage) {
-  const elements = [], calls = [];
+  const elements = [], calls = [], pictureLoads = [];
+  let cards = ['one','two'].map(id=>({id,name:id+'.mp4',poster_url:'/poster/'+id,
+    upload_state:'uploaded',parse_state:'running',preview_state:'ready',sprite_state:'ready',tags:[]}));
   let release, armed = false, uploads = 0;
   class Element {
     constructor(tag) {
       this.tag = tag; this.children = []; this.events = {}; this.value = '';
       this.classList = {add(){}, remove(){}}; elements.push(this);
     }
-    append(...items) { for(const item of items)item.parentElement=this;this.children.push(...items); }
+    append(...items) {for(const item of items){item.remove?.();item.parentElement=this;this.children.push(item);}}
+    prepend(item){this.insertBefore(item,this.children[0]||null);}
+    remove(){if(this.parentElement){const parent=this.parentElement;parent.children=parent.children.filter(item=>item!==this);this.parentElement=null;}}
+    replaceWith(item){const parent=this.parentElement;if(parent){parent.insertBefore(item,this);this.remove();}}
+    insertBefore(item,before){item.remove?.();const index=before?this.children.indexOf(before):this.children.length;assert.ok(index>=0);item.parentElement=this;this.children.splice(index,0,item);}
     replaceChildren(...items) { for(const item of items)item.parentElement=this;this.children = items; }
     setAttribute(name,value) {this[name]=value;}
     addEventListener(name, fn) { this.events[name] = fn; }
@@ -31,6 +37,7 @@ async function cancelWhilePreparing(stage) {
     asr:{provider:'openai_transcription',base_url:'https://asr.test/v1',model:'asr',no_auth:true,enabled:true},
     embedding:{provider:'bge_m3',local_path:'/models-local/bge-m3',dimension:1024,base_url:'',model:'bge-m3',no_auth:true},
   }};
+  if(stage==='models-cold')settings.video_hot_update=false;
   if(stage==='models-empty')settings.models.vision={provider:'openai',base_url:'',model:'',no_auth:true,enabled:false};
   const context = vm.createContext({
     document: {
@@ -42,12 +49,13 @@ async function cancelWhilePreparing(stage) {
       },
       querySelectorAll: () => [],
     },
-    window:{addEventListener(){}}, memoryViewContext:()=>({view:'overview',mode:'text',filters:{}}), URLSearchParams,
+    window:{addEventListener(){}}, memoryViewContext:()=>({view:stage==='cards-poll'?'memories':'overview',mode:'text',filters:{lifecycle:'active'}}), URLSearchParams,
     $: id => byId[id], language: 'zh', browserReady: Promise.resolve(), sessionExpired: false,
-    setTimeout, clearTimeout,
+    setTimeout:stage==='cards-poll'?()=>0:setTimeout, clearTimeout,
     fetch: async (url, request) => {
       calls.push([url, request.method]);
       let data = url.endsWith('/capabilities') ? caps : {id: 'resource'};
+      if(url.includes('/resources?'))data={count:cards.length,items:structuredClone(cards)};
       if(url.endsWith('/settings')){
         if(request.method==='POST'){
           if(failModelSave)return {ok:false,status:failModelSave==='conflict'?409:503,json:async()=>({message:'save unavailable'})};
@@ -66,15 +74,50 @@ async function cancelWhilePreparing(stage) {
     },
     XMLHttpRequest: class { constructor() { uploads++; throw new Error('Cancelled upload started'); } },
   });
-  context.PortalVideoPreview = {Scrubber: class {clear(){} detach(){} leave(){} isActive(){return false;} position(){return 0;} attach(){}}};
+  context.PortalVideoPreview = {loadImage:(image,path)=>{pictureLoads.push({image,path});},Scrubber: class {clear(){} detach(){} leave(){} isActive(){return false;} position(){return 0;} attach(){}}};
   vm.runInContext(source, context);
   await flush();
   assert.equal(elements.find(x => x.id === 'all-video-resources').children[0].id, 'videos', 'video view must mount inside the unified memory warehouse');
+  if(stage==='cards-poll'){
+    const grid=elements.find(x=>x.className==='video-grid');
+    const refresh=elements.find(x=>x.textContent==='刷新');
+    const reload=async()=>{refresh.onclick();await flush();};
+    assert.equal(grid.children.length,2,JSON.stringify({calls,error:elements.find(x=>x.className==='video-error').textContent}));assert.equal(pictureLoads.length,2);
+    pictureLoads.forEach(({image})=>image.events.load?.());
+    const first=grid.children[0],cover=first.children[0].children[0],photo=cover.children[0];
+    await reload();assert.equal(grid.children[0],first);assert.equal(cover.children[0],photo);
+    assert.equal(pictureLoads.length,2,'unchanged poll must not re-fetch covers');
+    assert.ok(first.children[0].children[1].children.some(x=>x.textContent==='正在解析'));
+    cards[0].parse_state='succeeded';await reload();
+    assert.ok(!first.children[0].children[1].children.some(x=>x.textContent==='正在解析'),'status text must still update');
+    assert.equal(grid.children[0],first);assert.equal(cover.children[0],photo);
+    assert.equal(pictureLoads.length,2,'status changes must preserve loaded covers');
+    cards.reverse();await reload();assert.equal(grid.children[1],first);
+    assert.equal(pictureLoads.length,2,'reordering must retain loaded covers');
+    cards[1].slides=[{url:'/frames/new-version'}];await reload();
+    assert.equal(pictureLoads.length,3);assert.equal(cover.children[0],photo,'keep old picture until replacement loads');
+    pictureLoads[2].image.events.load();assert.equal(cover.children[0],pictureLoads[2].image);
+    cards[1].slides=[{url:'/frames/pending-version'}];await reload();
+    cards=cards.filter(item=>item.id!=='one');await reload();
+    const oldPhoto=cover.children[0];pictureLoads[3].image.events.load();
+    assert.equal(cover.children[0],oldPhoto,'retired card must ignore late image completion');
+    assert.equal(grid.children.length,1);assert.notEqual(grid.children[0],first);
+    cards=[];await reload();assert.equal(grid.children[0].tag,'p');return;
+  }
   if(stage.startsWith('models')){
     byId['tab-settings'].events.click();await flush();
     const toggle=elements.find(x=>x['aria-label']==='启用视频理解');
     const dialog=elements.find(x=>x.className==='media-model-dialog');
     const before=calls.filter(([,method])=>method==='POST').length;
+    if(stage==='models-cold'){
+      assert.equal(toggle.hidden,false);assert.equal(toggle.disabled,true);
+      await toggle.onclick();assert.equal(calls.filter(([,method])=>method==='POST').length,before);
+      await elements.find(x=>x['aria-label']==='配置视频理解').onclick();
+      const save=elements.find(x=>x.textContent==='保存');
+      settings.video_requires_restart=true;await save.onclick();
+      assert.equal(dialog.open,false);assert.equal(toggle.disabled,true);
+      assert.ok(elements.some(x=>String(x.textContent||'').includes('重启记忆服务生效')));return;
+    }
     if(stage==='models-empty'){
       await toggle.onclick();assert.equal(dialog.open,true);
       assert.equal(calls.filter(([,method])=>method==='POST').length,before,'unconfigured toggle opens config without enabling');
@@ -121,6 +164,8 @@ async function cancelWhilePreparing(stage) {
 }
 
 (async () => {
+  await cancelWhilePreparing('cards-poll');
+  await cancelWhilePreparing('models-cold');
   await cancelWhilePreparing('models-configured');
   await cancelWhilePreparing('models-empty');
   await cancelWhilePreparing('/capabilities');

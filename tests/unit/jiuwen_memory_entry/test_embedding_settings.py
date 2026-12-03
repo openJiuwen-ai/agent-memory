@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from jiuwen_memory.api import PermissionDeniedError, ValidationError
+from jiuwen_memory.api import ConflictError, PermissionDeniedError, ValidationError
 from jiuwen_memory.config.overlay_store import SQLiteOverlayStore
-from jiuwen_memory_entry.portal.video_models import VideoModels
+from jiuwen_memory_entry.portal.video_impl.video_models import VideoModels
 
 pytestmark = pytest.mark.unit
 EMBEDDING_DEFAULTS = {
@@ -139,8 +139,6 @@ def test_failed_video_preparation_preserves_saved_and_running_configuration(tmp_
 def test_stale_video_save_disposes_unpublished_clients(tmp_path):
     from unittest.mock import Mock
 
-    from jiuwen_memory.api import ConflictError
-
     store, models = managed(tmp_path)
     models.model_updates = Mock()
     video = {name: {"base_url": "https://model.example/v1", "model": name,
@@ -234,3 +232,48 @@ def test_toggle_requires_a_host_runtime_binding(tmp_path):
     with pytest.raises(ValidationError, match="toggles"):
         models.save({"version": 0, "models": {"vision": item}}, None)
     assert store.read().version == 0
+
+
+@pytest.mark.parametrize("order", [("vision", "asr"), ("asr", "vision")])
+def test_first_video_setup_persists_before_runtime_route_exists(tmp_path, order):
+    from unittest.mock import Mock
+
+    from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
+        VideoModelUpdates,
+    )
+    from jiuwen_memory.config.context import AssemblyContext
+
+    store = SQLiteOverlayStore(tmp_path / "first-setup.db")
+    updates = VideoModelUpdates(AssemblyContext())
+    models = VideoModels(store, lambda *args: True, model_updates=updates)
+    for version, name in enumerate(order):
+        saved = models.save({"version": version, "models": {name: {
+            "base_url": "https://model.test/v1", "model": name,
+            "api_key": "private-test-key", "no_auth": False,
+        }}}, None)
+        assert saved["video_requires_restart"] and not saved["video_hot_update"]
+        assert saved["models"][name]["key_configured"]
+        assert "private-test-key" not in json.dumps(saved)
+    assert set(store.read().values) == {"vision", "asr"}
+    with pytest.raises(ValidationError, match="shared video route"):
+        models.save({"version": 2, "models": {"vision": {"enabled": False}}}, None)
+    assert store.read().version == 2
+    with pytest.raises(ConflictError):
+        models.save({"version": 0, "models": {order[0]: {
+            "base_url": "https://model.test/v1", "model": "stale",
+            "api_key": "", "no_auth": False,
+        }}}, None)
+    assert store.read().version == 2
+    # The restart host consumes these credentials, then supplies a bound runtime.
+    assert models.startup()["asr"]["api_key"] == "private-test-key"
+    active = Mock(available=True)
+    restarted = VideoModels(store, lambda *args: True, model_updates=active)
+    assert restarted.read(None)["video_hot_update"]
+    assert not restarted.read(None)["video_requires_restart"]
+    updates.close()
+    with pytest.raises(ValidationError, match="closed"):
+        models.save({"version": 2, "models": {"asr": {
+            "base_url": "https://model.test/v1", "model": "changed",
+            "api_key": "", "no_auth": False,
+        }}}, None)
+    assert store.read().version == 2

@@ -8,8 +8,8 @@ import time
 import uuid
 
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.media.previews import build_sprite, generation
-from jiuwen_memory.common.media.storyboards import (
+from jiuwen_memory.common.media.media_impl.previews import build_sprite, generation
+from jiuwen_memory.common.media.media_impl.storyboards import (
     MAX_SLIDES,
     build_archive,
     build_archive_previews,

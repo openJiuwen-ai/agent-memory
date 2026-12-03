@@ -33,7 +33,6 @@ from jiuwen_memory.common.log import (
     redact_for_log,
     scope_for_log,
 )
-from jiuwen_memory.common.media import previews as video_archive_previews
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.authentication.authentication_impl import (
     local_token_authenticator,
@@ -106,7 +105,7 @@ from jiuwen_memory.common.type_def.continuity import (
     ViewBudget,
 )
 
-# Private assembly dependency of the bundled SDK adapter.
+# Private assembly dependencies of the bundled hosts.
 from jiuwen_memory.config.auto_overlay import (
     _config_overlay_candidates as _config_overlay_candidates,
 )
@@ -155,8 +154,11 @@ from jiuwen_memory.control import (
     UpdateSelector,
 )
 from jiuwen_memory.control.types import EvolveTaskOptions
-from jiuwen_memory.control.video_archive import library as video_archive_library
-from jiuwen_memory.control.video_archive import storyboards as video_archive_storyboards
+from jiuwen_memory.control.video_resources import (
+    VIDEO_RESOURCE_PREFIX,
+    VideoResourceError,
+    VideoResourceService,
+)
 from jiuwen_memory.retrieval import (
     DisclosureLevel,
     RetrievalResult,
@@ -197,6 +199,10 @@ from .memory_api_impl import (
     assemble_runtime,
     assemble_server_runtime,
 )
+from .memory_api_impl.assembly import (
+    _prepare_document_dreaming as _prepare_document_dreaming,
+)
+from .memory_api_impl.assembly import create_video_resources
 from .personal_memory import read_personal_record
 from .runtime_configuration import sdk_continuity_runtime_identity
 from .search_options import SearchOptions
@@ -366,4 +372,5 @@ __all__ += [
     "RelationRecord", "RelationStatus", "RoleViewQuery", "TaskRequest", "ViewBudget",
 ]
 
-__all__ += ["video_archive_library", "video_archive_previews", "video_archive_storyboards"]
+__all__ += ["VideoResourceService", "VideoResourceError", "VIDEO_RESOURCE_PREFIX",
+            "create_video_resources"]

@@ -13,17 +13,18 @@ from unittest.mock import Mock
 import pytest
 
 from jiuwen_memory.api import Scope
-from jiuwen_memory_entry.portal import video_previews
-from jiuwen_memory_entry.portal.video_previews import build_sprite, frame_times, generation
-from jiuwen_memory_entry.portal.videos import VideoError, VideoLibrary
+from jiuwen_memory.common.media.media_impl import previews as video_previews
+from jiuwen_memory.common.media.media_impl.previews import build_sprite, frame_times, generation
+from jiuwen_memory.control.video_archive_impl.library import VideoError, VideoLibrary
 
 
 @pytest.fixture(autouse=True)
 def mock_media_executables(monkeypatch):
     """Media processes are simulated in this module, including binary discovery."""
-    for module in ("videos", "video_previews"):
+    for module in ("jiuwen_memory.control.video_archive_impl.library",
+                   "jiuwen_memory.common.media.media_impl.previews"):
         monkeypatch.setattr(
-            f"jiuwen_memory_entry.portal.{module}.resolve_executable",
+            f"{module}.resolve_executable",
             lambda name: f"/mock-tools/{name}",
         )
 
@@ -93,7 +94,7 @@ def uploaded(tmp_path, monkeypatch):
     monkeypatch.setattr(library.executor, "submit", lambda *args: None)
     monkeypatch.setattr(library.sprite_executor, "submit", lambda *args: None)
     monkeypatch.setattr(
-        "jiuwen_memory_entry.portal.videos.subprocess.run",
+        "jiuwen_memory.control.video_archive_impl.library.subprocess.run",
         lambda *a, **k: SimpleNamespace(
             stdout=b'{"format":{"duration":2,"format_name":"mp4"},'
             b'"streams":[{"codec_type":"video","codec_name":"h264","width":320,"height":180}]}'
@@ -115,7 +116,7 @@ def test_preview_failure_keeps_poster_and_does_not_resubmit_ingest(uploaded, mon
     library._path(item, SCOPE, "poster").write_bytes(b"poster")
     library._save(item)
     monkeypatch.setattr(
-        "jiuwen_memory_entry.portal.videos.build_sprite",
+        "jiuwen_memory.control.video_archive_impl.library.build_sprite",
         Mock(side_effect=subprocess.TimeoutExpired(shutil.which("ffmpeg"), 15)),
     )
     library._sprite(resource_id, SCOPE)
@@ -140,7 +141,7 @@ def test_generation_finishing_after_forget_cannot_restore_resource(uploaded, mon
         output.write_bytes(b"sprite")
         return {"frame_count": 1, "times": [0]}
 
-    monkeypatch.setattr("jiuwen_memory_entry.portal.videos.build_sprite", build)
+    monkeypatch.setattr("jiuwen_memory.control.video_archive_impl.library.build_sprite", build)
     thread = threading.Thread(target=library._sprite, args=(resource_id, SCOPE))
     thread.start()
     try:

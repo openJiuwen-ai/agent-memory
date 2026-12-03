@@ -22,19 +22,21 @@ import yaml
 
 from jiuwen_memory.api import LifecycleState, Scope, ValidationError
 from jiuwen_memory.config.overlay_store import SQLiteOverlayStore
+from jiuwen_memory.control.video_archive_impl.library import PREFIX, VideoError, VideoLibrary
 from jiuwen_memory_entry.core.dev_security import with_local_dev_security
 from jiuwen_memory_entry.core.profiles import OFFLINE, load_config
 from jiuwen_memory_entry.http_server.__main__ import HttpServer
-from jiuwen_memory_entry.portal.video_models import VideoModels
-from jiuwen_memory_entry.portal.videos import PREFIX, VideoError, VideoLibrary, parse_range
+from jiuwen_memory_entry.portal.video_impl.video_models import VideoModels
+from jiuwen_memory_entry.portal.video_impl.video_transport import parse_range
 
 
 @pytest.fixture(autouse=True)
 def mock_media_executables(monkeypatch):
     """Media processes are simulated in this module, including binary discovery."""
-    for module in ("videos", "video_previews"):
+    for module in ("jiuwen_memory.control.video_archive_impl.library",
+                   "jiuwen_memory.common.media.media_impl.previews"):
         monkeypatch.setattr(
-            f"jiuwen_memory_entry.portal.{module}.resolve_executable",
+            f"{module}.resolve_executable",
             lambda name: f"/mock-tools/{name}",
         )
 
@@ -83,9 +85,13 @@ def test_resource_roundtrip_through_native_ingest_and_memory(tmp_path, monkeypat
     }
     monkeypatch.setattr(VideoNormalizer, "_run_pipeline", lambda *a: ([clip], [event]))
     monkeypatch.setattr(
-        "jiuwen_memory_entry.portal.videos.subprocess.run", lambda *a, **k: probe_result()
+        "jiuwen_memory.control.video_archive_impl.library.subprocess.run",
+        lambda *a, **k: probe_result()
     )
-    monkeypatch.setattr("jiuwen_memory_entry.portal.videos.shutil.which", lambda _: "binary")
+    monkeypatch.setattr(
+        "jiuwen_memory.control.video_archive_impl.library.shutil.which",
+        lambda _: "binary",
+    )
     library = VideoLibrary(settings(tmp_path))
     monkeypatch.setattr(library.executor, "submit", lambda *a: None)
     kernel = _build_kernel(config=Config.from_dict(config))
@@ -126,7 +132,7 @@ def test_video_categories_filter_before_pagination_and_manual_override_survives_
     monkeypatch,
 ):
     from jiuwen_memory.api import PermissionDeniedError
-    from jiuwen_memory_entry.portal.video_sdk import dispatch_video
+    from jiuwen_memory_entry.portal.video_impl.video_sdk import dispatch_video
 
     library = VideoLibrary(settings(tmp_path))
     api = SimpleNamespace(check_write=Mock(), video_resources=library)
@@ -140,7 +146,7 @@ def test_video_categories_filter_before_pagination_and_manual_override_survives_
     )
     records = {}
     monkeypatch.setattr(
-        "jiuwen_memory_entry.portal.videos.read_personal_record",
+        "jiuwen_memory.control.video_archive_impl.library.read_personal_record",
         lambda api, scope, uid, **kw: records.get(uid),
     )
     ids = []
@@ -285,7 +291,8 @@ def test_resources_scope_isolation_upload_validation_and_restart(tmp_path, monke
         with pytest.raises(VideoError):
             library.create({"name": "second.mp4", "size": 4}, SCOPE, api, None)
         monkeypatch.setattr(
-            "jiuwen_memory_entry.portal.videos.subprocess.run", lambda *a, **k: probe_result()
+            "jiuwen_memory.control.video_archive_impl.library.subprocess.run",
+            lambda *a, **k: probe_result()
         )
         monkeypatch.setattr(library.executor, "submit", lambda *a: None)
         result = library.upload(
@@ -345,11 +352,12 @@ def test_native_submit_keeps_stable_payload_and_partial_write_guard(tmp_path, mo
     try:
         record = library.create({"name": "video.mp4", "size": 4, "tags": ["猫"]}, SCOPE, api, None)
         monkeypatch.setattr(
-            "jiuwen_memory_entry.portal.videos.subprocess.run", lambda *a, **k: probe_result()
+            "jiuwen_memory.control.video_archive_impl.library.subprocess.run",
+            lambda *a, **k: probe_result()
         )
         monkeypatch.setattr(library.executor, "submit", lambda *a: None)
         monkeypatch.setattr(
-            "jiuwen_memory_entry.portal.videos.shutil.which", lambda _: "executable"
+            "jiuwen_memory.control.video_archive_impl.library.shutil.which", lambda _: "executable"
         )
         library.upload(record["id"], SCOPE, api, None, io.BytesIO(b"data"), 4, lambda _: None)
         result = library.submit(record["id"], SCOPE, api, None)
@@ -539,7 +547,8 @@ def test_http_cookie_origin_upload_and_authenticated_range(tmp_path, monkeypatch
         assert status == 201, raw
         record = json.loads(raw)
         monkeypatch.setattr(
-            "jiuwen_memory_entry.portal.videos.subprocess.run", lambda *a, **k: probe_result()
+            "jiuwen_memory.control.video_archive_impl.library.subprocess.run",
+            lambda *a, **k: probe_result()
         )
         monkeypatch.setattr(server.video_library.executor, "submit", lambda *a: None)
         content_path = f"{PREFIX}/resources/{record['id']}/content"
@@ -597,7 +606,7 @@ def test_video_tags_follow_memory_truth_before_filter_and_pagination(tmp_path, m
     )
     state = {"clip": ["猫", "雪地"], "event": ["猫", "动物"]}
     monkeypatch.setattr(
-        "jiuwen_memory_entry.portal.videos.read_personal_record",
+        "jiuwen_memory.control.video_archive_impl.library.read_personal_record",
         lambda api, scope, uid, **kw: SimpleNamespace(
             id=uid,
             content="video description",
