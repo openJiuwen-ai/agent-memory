@@ -1,0 +1,9 @@
+{
+  "encryption": "authenticated encryption when sensitive content is exported",
+  "id": "example-portability",
+  "manifest_encoding": "UTF-8 JSON with SHA-256 hex digests",
+  "password_kdf": "memory-hard KDF with per-export salt",
+  "source_verification": "account-bound export attestation",
+  "url": "https://example.org/v1/portability",
+  "version": "1"
+}

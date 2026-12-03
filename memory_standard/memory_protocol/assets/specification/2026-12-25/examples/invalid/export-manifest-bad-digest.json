@@ -1,0 +1,10 @@
+{
+  "account": "account-example",
+  "exported_at": "2026-03-01T10:00:00Z",
+  "files": {
+    "memories.jsonl": "not-a-digest",
+    "tombstones.jsonl": "2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "memory_count": 1,
+  "protocol_version": "2026-12-25"
+}

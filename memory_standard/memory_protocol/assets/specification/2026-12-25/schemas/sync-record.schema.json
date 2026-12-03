@@ -1,0 +1,107 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/sync-record.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": true,
+  "properties": {
+    "base_changes": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "cascade_tombstones": {
+      "items": {
+        "$ref": "tombstone.schema.json"
+      },
+      "type": "array"
+    },
+    "completed": {
+      "type": "boolean"
+    },
+    "conditions": {
+      "type": "string"
+    },
+    "ended_at": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "interruption": {
+      "type": "object"
+    },
+    "monotonic_clock": {
+      "additionalProperties": true,
+      "properties": {
+        "source": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "start_ms": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "source",
+        "start_ms"
+      ],
+      "type": "object"
+    },
+    "participants": {
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "protocol_version": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "receipts": {
+      "items": {
+        "additionalProperties": true,
+        "properties": {
+          "applied_digest": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "completed_monotonic_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "device": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "device",
+          "applied_digest",
+          "completed_monotonic_ms"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "round_id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "started_at": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    }
+  },
+  "required": [
+    "protocol_version",
+    "round_id",
+    "participants",
+    "base_changes",
+    "receipts",
+    "started_at",
+    "ended_at",
+    "monotonic_clock",
+    "completed"
+  ],
+  "title": "BH-16/BH-17 synchronization round evidence",
+  "type": "object"
+}

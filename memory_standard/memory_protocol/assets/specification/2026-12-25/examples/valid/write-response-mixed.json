@@ -1,0 +1,14 @@
+{
+  "id": 2,
+  "jsonrpc": "2.0",
+  "result": {
+    "items": [
+      {
+        "id": "mem_01"
+      },
+      {
+        "error": "invalid_params"
+      }
+    ]
+  }
+}

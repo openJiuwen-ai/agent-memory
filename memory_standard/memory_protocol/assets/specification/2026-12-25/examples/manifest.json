@@ -1,0 +1,644 @@
+{
+  "examples": [
+    {
+      "capabilities": [],
+      "clauses": [
+        "DM-15"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/files/memories.jsonl"
+      ],
+      "id": "export-manifest-bad-digest",
+      "kind": "export-manifest",
+      "path": "examples/invalid/export-manifest-bad-digest.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "DM-08",
+        "DM-15"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "export-manifest-valid",
+      "kind": "export-manifest",
+      "path": "examples/valid/export-manifest-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-13"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "forget-request-valid",
+      "kind": "forget-request",
+      "path": "examples/valid/forget-request-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-13"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/result/forgotten"
+      ],
+      "id": "forget-response-bad-count",
+      "kind": "forget-response",
+      "path": "examples/invalid/forget-response-bad-count.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "BD-22",
+        "BD-23"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/exchange_configs/sync"
+      ],
+      "id": "implementation-declaration-sync-without-exchange",
+      "kind": "implementation-declaration",
+      "path": "examples/invalid/implementation-declaration-sync-without-exchange.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "BD-22"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "implementation-declaration-valid",
+      "kind": "implementation-declaration",
+      "path": "examples/valid/implementation-declaration-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "CV-01",
+        "CV-06"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/params/shared_extensions/0"
+      ],
+      "id": "initialize-request-bad-extension",
+      "kind": "initialize-request",
+      "path": "examples/invalid/initialize-request-bad-extension.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-15",
+        "PR-16",
+        "CV-06"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "initialize-request-valid",
+      "kind": "initialize-request",
+      "path": "examples/valid/initialize-request-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-17"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/result/limits/default_items"
+      ],
+      "id": "initialize-response-defaults-over-max",
+      "kind": "initialize-response",
+      "path": "examples/invalid/initialize-response-defaults-over-max.json",
+      "valid": false
+    },
+    {
+      "capabilities": [
+        "sync"
+      ],
+      "clauses": [
+        "PR-17",
+        "BH-17"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/result/sync_max_seconds"
+      ],
+      "id": "initialize-response-sync-missing",
+      "kind": "initialize-response",
+      "path": "examples/invalid/initialize-response-sync-missing.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-17"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/result/sync_max_seconds"
+      ],
+      "id": "initialize-response-sync-unexpected",
+      "kind": "initialize-response",
+      "path": "examples/invalid/initialize-response-sync-unexpected.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-17"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "initialize-response-valid",
+      "kind": "initialize-response",
+      "path": "examples/valid/initialize-response-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "DM-13"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/valid_until"
+      ],
+      "id": "memory-object-invalid-interval",
+      "kind": "memory-object",
+      "path": "examples/invalid/memory-object-invalid-interval.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "DM-02"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/content"
+      ],
+      "id": "memory-object-missing-content",
+      "kind": "memory-object",
+      "path": "examples/invalid/memory-object-missing-content.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "DM-03"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/bogus"
+      ],
+      "id": "memory-object-unknown-field",
+      "kind": "memory-object",
+      "path": "examples/invalid/memory-object-unknown-field.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "DM-01",
+        "DM-13"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "memory-object-valid",
+      "kind": "memory-object",
+      "path": "examples/valid/memory-object-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "BD-21"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/binding_spec"
+      ],
+      "id": "platform-profile-missing-binding-spec",
+      "kind": "platform-profile",
+      "path": "examples/invalid/platform-profile-missing-binding-spec.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "BD-21"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/binding_spec/version",
+        "/binding_spec/url"
+      ],
+      "id": "platform-profile-name-only",
+      "kind": "platform-profile",
+      "path": "examples/invalid/platform-profile-name-only.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "BD-21",
+        "BD-23"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/exchange_configs/sync"
+      ],
+      "id": "platform-profile-sync-without-exchange",
+      "kind": "platform-profile",
+      "path": "examples/invalid/platform-profile-sync-without-exchange.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "BD-21"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "platform-profile-valid",
+      "kind": "platform-profile",
+      "path": "examples/valid/platform-profile-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "BD-23"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/restore_steps"
+      ],
+      "id": "portability-exchange-config-missing-restore",
+      "kind": "portability-exchange-config",
+      "path": "examples/invalid/portability-exchange-config-missing-restore.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "BD-23"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "portability-exchange-config-valid",
+      "kind": "portability-exchange-config",
+      "path": "examples/valid/portability-exchange-config-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-15",
+        "PR-16"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/params"
+      ],
+      "id": "recall-request-query-and-ids",
+      "kind": "recall-request",
+      "path": "examples/invalid/recall-request-query-and-ids.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-08",
+        "PR-17"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "recall-request-valid",
+      "kind": "recall-request",
+      "path": "examples/valid/recall-request-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-17",
+        "PR-18"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/result/next_cursor"
+      ],
+      "id": "recall-response-bad-cursor",
+      "kind": "recall-response",
+      "path": "examples/invalid/recall-response-bad-cursor.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-08",
+        "PR-17"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "recall-response-valid",
+      "kind": "recall-response",
+      "path": "examples/valid/recall-response-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "CF-04"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/status"
+      ],
+      "id": "report-failure-cannot-pass",
+      "kind": "report",
+      "path": "examples/invalid/report-failure-cannot-pass.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "CF-04"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/status"
+      ],
+      "id": "report-partial-cannot-pass",
+      "kind": "report",
+      "path": "examples/invalid/report-partial-cannot-pass.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "CF-04"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "report-valid-partial",
+      "kind": "report",
+      "path": "examples/valid/report-valid-partial.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-09",
+        "PR-20"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/data/required_budget/max_items"
+      ],
+      "id": "rpc-error-bad-required-budget",
+      "kind": "rpc-error",
+      "path": "examples/invalid/rpc-error-bad-required-budget.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-02",
+        "PR-20"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "rpc-error-business-valid",
+      "kind": "rpc-error",
+      "path": "examples/valid/rpc-error-business-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-15",
+        "PR-20"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "rpc-error-standard-valid",
+      "kind": "rpc-error",
+      "path": "examples/valid/rpc-error-standard-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-15"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "rpc-request-valid",
+      "kind": "rpc-request",
+      "path": "examples/valid/rpc-request-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-15"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "rpc-response-valid",
+      "kind": "rpc-response",
+      "path": "examples/valid/rpc-response-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "BD-23"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/key_management"
+      ],
+      "id": "sync-exchange-config-missing-key-management",
+      "kind": "sync-exchange-config",
+      "path": "examples/invalid/sync-exchange-config-missing-key-management.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "BD-23"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "sync-exchange-config-valid",
+      "kind": "sync-exchange-config",
+      "path": "examples/valid/sync-exchange-config-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "BH-16"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/receipts/0/device"
+      ],
+      "id": "sync-record-missing-receipt-device",
+      "kind": "sync-record",
+      "path": "examples/invalid/sync-record-missing-receipt-device.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "BH-16"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "sync-record-valid",
+      "kind": "sync-record",
+      "path": "examples/valid/sync-record-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "DM-07"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "tombstone-valid",
+      "kind": "tombstone",
+      "path": "examples/valid/tombstone-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "DM-07"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/content"
+      ],
+      "id": "tombstone-with-content",
+      "kind": "tombstone",
+      "path": "examples/invalid/tombstone-with-content.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "CV-04"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/categories/15/category"
+      ],
+      "id": "vocabulary-duplicate-category",
+      "kind": "vocabulary",
+      "path": "examples/invalid/vocabulary-duplicate-category.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "CV-01",
+        "CV-04"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "vocabulary-valid",
+      "kind": "vocabulary",
+      "path": "examples/valid/vocabulary-valid.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-16"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/params/idempotency_key"
+      ],
+      "id": "write-request-missing-idempotency-key",
+      "kind": "write-request",
+      "path": "examples/invalid/write-request-missing-idempotency-key.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-04",
+        "PR-15",
+        "PR-16"
+      ],
+      "expected_item_error_pointers": [
+        "/params/items/1/content",
+        "/params/items/1/bogus"
+      ],
+      "expected_pointers": [],
+      "id": "write-request-mixed-batch",
+      "kind": "write-request",
+      "path": "examples/valid/write-request-mixed-batch.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-16"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "write-request-valid-item",
+      "kind": "write-item",
+      "path": "examples/valid/write-request-valid-item.json",
+      "valid": true
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-04"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [
+        "/result/items/0/error"
+      ],
+      "id": "write-response-both-outcomes",
+      "kind": "write-response",
+      "path": "examples/invalid/write-response-both-outcomes.json",
+      "valid": false
+    },
+    {
+      "capabilities": [],
+      "clauses": [
+        "PR-04"
+      ],
+      "expected_item_error_pointers": [],
+      "expected_pointers": [],
+      "id": "write-response-mixed",
+      "kind": "write-response",
+      "path": "examples/valid/write-response-mixed.json",
+      "valid": true
+    }
+  ],
+  "note": "每个样例关联条款与预期 JSON Pointer。合法 write-request 混合批次允许存在的逐项错误单独列在 expected_item_error_pointers。",
+  "protocol_version": "2026-12-25"
+}

@@ -1,0 +1,261 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/report.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": true,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "ecosystem"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "profile_id",
+          "profile_version",
+          "profile_digest",
+          "input_reports",
+          "peer"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "release"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "matrix",
+          "independence"
+        ]
+      }
+    }
+  ],
+  "properties": {
+    "digests": {
+      "additionalProperties": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "minProperties": 1,
+      "type": "object"
+    },
+    "environment": {
+      "additionalProperties": true,
+      "properties": {
+        "config_ref": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "config_ref"
+      ],
+      "type": "object"
+    },
+    "independence": {
+      "type": "object"
+    },
+    "input_reports": {
+      "type": "array"
+    },
+    "kind": {
+      "enum": [
+        "implementation",
+        "ecosystem",
+        "release"
+      ],
+      "type": "string"
+    },
+    "matrix": {
+      "type": "array"
+    },
+    "peer": {
+      "type": "object"
+    },
+    "profile_digest": {
+      "$ref": "common.schema.json#/$defs/sha256"
+    },
+    "profile_id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "profile_version": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "protocol_version": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "reason": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "report_version": {
+      "const": "1"
+    },
+    "results": {
+      "items": {
+        "additionalProperties": true,
+        "properties": {
+          "actual": {},
+          "case_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "clause": {
+            "pattern": "^[A-Z]{2}-\\d{2}$",
+            "type": "string"
+          },
+          "condition": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "evidence": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "expected": {},
+          "input_ref": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "obligation": {
+            "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+            "type": "string"
+          },
+          "reason": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pass",
+              "fail",
+              "unverified",
+              "not_applicable"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "case_id",
+          "clause",
+          "obligation",
+          "status",
+          "expected",
+          "actual",
+          "evidence",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "run_id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "selection": {
+      "enum": [
+        "full",
+        "partial"
+      ],
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "pass",
+        "fail",
+        "unverified",
+        "not_applicable"
+      ],
+      "type": "string"
+    },
+    "target": {
+      "additionalProperties": true,
+      "properties": {
+        "binding": {
+          "$ref": "common.schema.json#/$defs/binding"
+        },
+        "capabilities": {
+          "items": {
+            "$ref": "common.schema.json#/$defs/capability"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "implementation_id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "implementation_version": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "operations": {
+          "items": {
+            "$ref": "common.schema.json#/$defs/operation"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "profile_id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "profile_version": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "$ref": "common.schema.json#/$defs/role"
+        }
+      },
+      "required": [
+        "implementation_id",
+        "implementation_version",
+        "role",
+        "binding",
+        "operations",
+        "capabilities"
+      ],
+      "type": "object"
+    },
+    "tool_version": {
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "report_version",
+    "kind",
+    "run_id",
+    "protocol_version",
+    "tool_version",
+    "digests",
+    "target",
+    "environment",
+    "selection",
+    "results",
+    "status",
+    "reason"
+  ],
+  "title": "CF-04 standardized implementation, ecosystem, or release report",
+  "type": "object"
+}

@@ -1,0 +1,13 @@
+{
+  "category": "pref.food.diet",
+  "created_at": "2026-03-01T10:20:00Z",
+  "id": "mem_01",
+  "provenance": {
+    "origin": "stated",
+    "source": "com.example.takeout",
+    "user_confirmed": false
+  },
+  "sensitivity": "normal",
+  "use_constraints": [],
+  "valid_from": "2026-03-01T00:00:00Z"
+}

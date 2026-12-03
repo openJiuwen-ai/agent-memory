@@ -1,0 +1,68 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/recall-request.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "$ref": "common.schema.json#/$defs/rpcId"
+    },
+    "jsonrpc": {
+      "const": "2.0"
+    },
+    "method": {
+      "const": "memory/recall"
+    },
+    "params": {
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "query",
+          "ids"
+        ]
+      },
+      "properties": {
+        "budget": {
+          "additionalProperties": false,
+          "properties": {
+            "max_items": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_tokens": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "categories": {
+          "items": {
+            "$ref": "common.schema.json#/$defs/categoryMode"
+          },
+          "type": "array"
+        },
+        "cursor": {
+          "$ref": "common.schema.json#/$defs/nonEmptyString"
+        },
+        "ids": {
+          "$ref": "common.schema.json#/$defs/idArray"
+        },
+        "query": {
+          "type": "string"
+        },
+        "valid_at": {
+          "$ref": "common.schema.json#/$defs/timestamp"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "jsonrpc",
+    "id",
+    "method",
+    "params"
+  ],
+  "title": "memory/recall request",
+  "type": "object"
+}

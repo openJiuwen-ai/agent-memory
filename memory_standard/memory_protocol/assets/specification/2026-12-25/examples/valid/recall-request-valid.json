@@ -1,0 +1,14 @@
+{
+  "id": 4,
+  "jsonrpc": "2.0",
+  "method": "memory/recall",
+  "params": {
+    "budget": {
+      "max_tokens": 500
+    },
+    "categories": [
+      "pref.food.*"
+    ],
+    "query": "饮食偏好"
+  }
+}

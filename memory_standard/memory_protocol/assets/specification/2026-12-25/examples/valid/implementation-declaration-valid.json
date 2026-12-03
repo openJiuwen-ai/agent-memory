@@ -1,0 +1,22 @@
+{
+  "binding": "https",
+  "binding_spec": {
+    "id": "example-https",
+    "url": "https://example.org/v1/https",
+    "version": "1"
+  },
+  "capabilities": [],
+  "exchange_configs": {},
+  "implementation_id": "example-app",
+  "implementation_version": "1.0",
+  "operations": [
+    "memory/initialize",
+    "memory/recall"
+  ],
+  "profile_id": "example-reader",
+  "profile_version": "1",
+  "protocol_versions": [
+    "2026-12-25"
+  ],
+  "role": "client"
+}

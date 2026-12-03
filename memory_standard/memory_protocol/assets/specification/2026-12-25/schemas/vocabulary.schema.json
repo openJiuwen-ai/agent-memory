@@ -1,0 +1,86 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/vocabulary.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "categories": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "$ref": "common.schema.json#/$defs/category"
+          },
+          "default_sensitivity": {
+            "$ref": "common.schema.json#/$defs/sensitivity"
+          },
+          "deprecated": {
+            "default": false,
+            "type": "boolean"
+          },
+          "name": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "replaced_by": {
+            "$ref": "common.schema.json#/$defs/category"
+          }
+        },
+        "required": [
+          "category",
+          "name",
+          "default_sensitivity"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "protocol_version": {
+      "const": "2026-12-25"
+    },
+    "rules": {
+      "additionalProperties": false,
+      "properties": {
+        "category_pattern": {
+          "const": "^[a-z0-9_]+(?:\\.[a-z0-9_]+)*$"
+        },
+        "mode": {
+          "const": "exact-or-trailing-star"
+        },
+        "namespace": {
+          "additionalProperties": false,
+          "properties": {
+            "default_sensitivity": {
+              "const": "personal"
+            },
+            "prefix": {
+              "const": "x."
+            },
+            "sharing": {
+              "const": "owner-registry"
+            }
+          },
+          "required": [
+            "prefix",
+            "default_sensitivity",
+            "sharing"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "category_pattern",
+        "namespace",
+        "mode"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "protocol_version",
+    "categories",
+    "rules"
+  ],
+  "title": "CV category vocabulary",
+  "type": "object"
+}

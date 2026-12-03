@@ -1,0 +1,6 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/write-item.schema.json",
+  "$ref": "common.schema.json#/$defs/writeItem",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "One memory/write item"
+}

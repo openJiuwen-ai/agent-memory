@@ -1,0 +1,56 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/portability-exchange-config.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "encryption": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "manifest_encoding": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "password_kdf": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "restore_steps": {
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "source_verification": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "url": {
+      "format": "uri",
+      "pattern": "^https://",
+      "type": "string"
+    },
+    "version": {
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "id",
+    "version",
+    "url",
+    "manifest_encoding",
+    "encryption",
+    "password_kdf",
+    "source_verification",
+    "restore_steps"
+  ],
+  "title": "BD-23 portability exchange configuration",
+  "type": "object"
+}

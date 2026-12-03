@@ -1,0 +1,6 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/memory-object.schema.json",
+  "$ref": "common.schema.json#/$defs/memory",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Persisted memory object"
+}

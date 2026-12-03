@@ -1,0 +1,47 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/export-manifest.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "account": {
+      "$ref": "common.schema.json#/$defs/nonEmptyString"
+    },
+    "exported_at": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "files": {
+      "additionalProperties": {
+        "$ref": "common.schema.json#/$defs/sha256"
+      },
+      "properties": {
+        "memories.jsonl": {
+          "$ref": "common.schema.json#/$defs/sha256"
+        },
+        "tombstones.jsonl": {
+          "$ref": "common.schema.json#/$defs/sha256"
+        }
+      },
+      "required": [
+        "memories.jsonl",
+        "tombstones.jsonl"
+      ],
+      "type": "object"
+    },
+    "memory_count": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "protocol_version": {
+      "$ref": "common.schema.json#/$defs/nonEmptyString"
+    }
+  },
+  "required": [
+    "protocol_version",
+    "account",
+    "exported_at",
+    "memory_count",
+    "files"
+  ],
+  "title": "Portability export manifest",
+  "type": "object"
+}
