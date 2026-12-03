@@ -297,6 +297,7 @@ class _ServerRuntime:
     _runtime: MemoryRuntime
     security_runtime: Any
     audit: AuditLogger | None
+    check_storage_health: Callable[[], None]
     human_view: Any = None
 
     @property
@@ -1459,7 +1460,10 @@ def _server_runtime_from_kernel(
         auto_security = security_runtime is AUTO_SECURITY_RUNTIME
         selected = kernel.security_runtime if auto_security else security_runtime
         _bind_server_security(kernel, selected, auto_security=auto_security)
-        facade = _ServerRuntime(runtime, selected, kernel.audit, kernel.human_view)
+        facade = _ServerRuntime(
+            runtime, selected, kernel.audit,
+            check_storage_health=kernel.storage.health, human_view=kernel.human_view,
+        )
         share_security_lifecycle(runtime, selected)
         if isinstance(selected, CloseableSecurityCapability) and not isinstance(
             selected, SecurityLifecycleCapability

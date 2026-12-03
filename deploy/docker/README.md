@@ -71,7 +71,9 @@ PR1-1 的全后端静态加密默认关闭。若设置 `STORAGE_ENCRYPTION_ENABL
 ```bash
 cd deploy/docker/online
 cp .env.example .env
-# 编辑 .env，至少填入 LLM_API_KEY、MODEL_API_TOKEN、EMBEDDER_BASE_URL、RERANKER_BASE_URL
+# 编辑 .env，填写 AGENT_MEMORY_ROOT_API_KEY、GOVERNANCE_VOLUME_REFERENCE、LLM_API_KEY、MODEL_API_TOKEN、EMBEDDER_BASE_URL、RERANKER_BASE_URL
+# 填写 MINIO_ROOT_USER 和 MINIO_ROOT_PASSWORD。复用既有数据卷时填写原有凭据。
+docker compose config --quiet
 docker compose up -d --build
 ```
 
@@ -91,10 +93,12 @@ L1 Vector 替换为同一个 PostgreSQL 实例中的四张独立表。Compose �
 ```bash
 cd deploy/docker/postgres
 cp .env.example .env
-# 编辑 .env，至少填写模型凭据和模型端点；生产环境还应修改数据库密码
-docker compose config
+# 编辑 .env，填写根密钥、GOVERNANCE_VOLUME_REFERENCE、模型凭据、端点和数据库密码
+docker compose config --quiet
 docker compose up -d --build
 ```
+
+新安装须在 `.env` 设置实际的 `POSTGRES_PASSWORD`；用户名和密码经 `PGUSER`、`PGPASSWORD` 传给 asyncpg，无需 URL 编码。密码含字面 `$` 时用 dotenv 单引号保留原值。升级已有卷时，填写数据库已使用的密码；更改 Compose 配置不会重置库内用户密码。
 
 PostgreSQL 健康后应用才启动。扩展和四张表由 `/docker-entrypoint-initdb.d/10-agent-memory.sql`
 在空数据卷的第一次启动时创建，配置因此固定 `auto_create_schema: false` /
@@ -107,7 +111,9 @@ schema、表名或向量维度时，应在首次启动前同步修改 `.env`、`
 ```bash
 cd deploy/docker/local
 cp .env.example .env
-# 编辑 .env，至少填入 LLM_API_KEY
+# 编辑 .env，填写 AGENT_MEMORY_ROOT_API_KEY、GOVERNANCE_VOLUME_REFERENCE、LLM_API_KEY
+# 填写 MINIO_ROOT_USER 和 MINIO_ROOT_PASSWORD。复用既有数据卷时填写原有凭据。
+docker compose config --quiet
 docker compose up -d --build
 ```
 
@@ -124,38 +130,70 @@ docker compose logs -f agent-memory
 
 ## 验证
 
-默认 `JIUWEN_MEMORY_HTTP_AUTH_MODE=required`，在生产认证 runtime 尚未装配时业务接口返回 503。
-仅在本机功能测试时，把当前 profile 的 `.env` 改为：
-
-```dotenv
-JIUWEN_MEMORY_HTTP_AUTH_MODE=dev
-HTTP_BIND_ADDRESS=127.0.0.1
-```
-
-然后执行 `docker compose up -d --force-recreate agent-memory`。未配置身份映射时，dev 固定生成
-`local/developer` ROOT 身份、忽略认证头但仍执行 MemoryAPI 授权。
-多用户测试可在挂载配置中加入与 `memory_api` 同级的
-[`http.dev_identities`](../../docs/zh/API文档/config.md#33-http-开发测试配置多个身份)，重建应用容器后，
-用 Bearer 或 X-API-Key 选择预设身份；缺失或未知标识返回 401。下方无 Header 示例适用于未配置映射时。
-两种模式都不得暴露到共享网络或生产环境，映射不替代空间授权和成员配置。
+三套 profile 使用 api_key 认证，并显式启用 ROOT 密钥管理。生成独立随机根密钥填入
+`AGENT_MEMORY_ROOT_API_KEY`，通过安全渠道将同一值注入调用端环境。签发和撤销记录随
+`governance-data` 卷持久化。配置 `GOVERNANCE_VOLUME_REFERENCE` 时填写部署方已核查的卷保护证据标识，
+例如磁盘加密策略和卷标识；普通 Docker named volume 本身不提供加密。Linux 加密启动器自动生成证据。
 
 ```bash
-# 健康检查
+# 健康检查（存活 / 就绪）
 curl http://localhost:8137/healthz
+curl http://localhost:8137/readyz
+
+# 认证闭环：错 key 401
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8137/v1/list \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer wrong-key' \
+  -d '{"scope":{"org":"local","space":"","user":"developer","agent":"","session":""}}'
+
+# 根 key 签发主体 key（明文只返回一次；此后用主体 key 访问本人范围）
+USER_KEY="$(curl -fsS -X POST http://localhost:8137/v1/admin/keys \
+  -H 'Content-Type: application/json' -H "Authorization: Bearer $AGENT_MEMORY_ROOT_API_KEY" \
+  -d '{"actor":{"org":"local","user":"developer"},"role":"user"}' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["key"])')"
 
 # 写入一条记忆（首次请求会触发模型载入内存，需等待数秒）
 curl -X POST http://localhost:8137/v1/add \
-  -H 'Content-Type: application/json' \
+  -H 'Content-Type: application/json' -H "Authorization: Bearer $USER_KEY" \
   -d '{"content":"用户偏好用 Python 写代码","scope":{"org":"local","space":"","user":"developer","agent":"","session":""}}'
-
-# 召回
-curl -X POST http://localhost:8137/v1/search \
-  -H 'Content-Type: application/json' \
-  -d '{"query":"用什么语言","context":{"scope":{"org":"local","space":"","user":"developer","agent":"","session":""},"extensions":{}},"top_k":5}'
 ```
 
 其他接口参见 [S02 MemoryAPI 规约](../../docs/specs/S02-memory-api.md)；HTTP 参数名、嵌套结构、默认值和
 原返回值均与同名 `MemoryAPI` 方法一致。
+
+## 离线安装
+
+在与目标架构一致的联网机器上，从仓库根运行下列命令。打包端需要 Docker、Python 3.11+、
+PyYAML 及足够容纳全部镜像的磁盘空间。`local` 还需先运行模型下载步骤。
+`online/local` 沿用已有 Milvus、etcd 和 MinIO 数据卷，保留原 MinIO 镜像版本；
+公共仓库无法拉取时，设置 `MINIO_IMAGE` 指向已验证、同版本的内部镜像。
+`postgres` 使用 pgvector 和 Elasticsearch。
+
+```bash
+deploy/delivery/pack-images.sh --profile postgres --output /tmp/agent-memory-bundle
+```
+
+将完整目录传到目标机，按包内 `INSTALL.md` 校验、导入并启动。模型端点仍须在目标网络内可达。
+离线包携带应用镜像、依赖镜像、配置模板和对应初始化脚本；不会复制当前部署的密钥和数据卷。
+
+### 从固定源码构建 MinIO（online、local）
+
+现有 MinIO 数据卷沿用 `RELEASE.2023-03-20T20-16-18Z` 的对象存储拓扑。原镜像坐标不可用时，
+可以在目标架构相同的联网构建机运行以下命令。需要 Docker、Git、Python 3.11+ 及 Go 1.20.14
+或支持自动选择工具链的 Go 1.21+。复用内部 Git 镜像时可传 `--repository <镜像路径或 URL>`。
+
+```bash
+python3 deploy/delivery/build_minio_image.py --output /tmp/minio-source
+export MINIO_IMAGE="$(cat /tmp/minio-source/image.txt)"
+deploy/delivery/pack-images.sh --profile online --output /tmp/online-bundle
+# local 同样使用此 MINIO_IMAGE，先准备本地模型文件。
+```
+
+随包移交 `/tmp/minio-source/`。其中 `source.json` 记录官方 tag、源码 commit、工具链、
+本次二进制和镜像摘要；`minio-source.tar.gz`、`Dockerfile`、构建脚本、`LICENSE`、
+`CREDITS` 和校验清单供接收方核查。MinIO 源码按 AGPLv3 分发。脚本核实 tag 对象及提交
+`05444a0f6af8389b9bb85280fc31337c556d4300`，保留原版入口脚本，并在无网络容器中检查
+二进制报告的 release 和 commit。该镜像由交付方构建，摘要以实际构建记录为准。
+[MinIO 官方 release](https://github.com/minio/minio/releases/tag/RELEASE.2023-03-20T20-16-18Z)
 
 ## 端口
 
@@ -165,6 +203,8 @@ curl -X POST http://localhost:8137/v1/search \
 | elasticsearch | 9200 | ES REST |
 | milvus | 19530 / 9091 | SDK / healthz |
 | PostgreSQL（PostgreSQL profile） | `${POSTGRES_PORT:-5432}` | 数据库连接 / 排障 |
+
+后端端口默认发布到 `127.0.0.1`。确需远程排障时，通过 `BACKEND_BIND_ADDRESS` 指定受限接口。
 
 ## 常见调整
 

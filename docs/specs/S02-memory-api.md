@@ -1837,7 +1837,10 @@ log_kv_backend=False) -> ServerRuntime` 从同一公开 API 包导出。Access �
 宿主显式启动自有 loop，两者不暴露 Store 或任务控制器。默认无 watcher 时启动为 no-op，
 关闭后不得重启；启动故障必须传回调用方。`ServerRuntime` 在该协议上增量提供只读
 `security_runtime` 与 `audit`，转发同一启动/关闭路径。`assemble` 和 `assemble_runtime`
-继续兼容原有调用方式。`MemoryAPI` 遵守冻结的接口契约。自定义 Runtime 需实现公开认证与
+继续兼容原有调用方式。内置 Server 装配结果另提供可选的
+`check_storage_health() -> None`，供就绪探针检查同次装配的存储；存储不健康时抛出异常。
+自定义运行时可以实现该能力；缺失该能力时 HTTP 就绪探针返回 503。
+`MemoryAPI` 遵守冻结的接口契约。自定义 Runtime 需实现公开认证与
 生命周期协议，并适配下述周期注册端口。
 
 装配器在返回前完成 PDP 同源校验、显式 PDP 回绑、部署管理能力/空间路由约束复核和

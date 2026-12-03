@@ -11,12 +11,12 @@ services:
     environment:
       POSTGRES_DB: "${POSTGRES_DB:-agent_memory}"
       POSTGRES_USER: "${POSTGRES_USER:-agent_memory}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-agent_memory}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ../../../scripts/pg_schema.sql:/docker-entrypoint-initdb.d/10-agent-memory.sql:ro
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${BACKEND_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test:
         - CMD-SHELL
@@ -41,7 +41,7 @@ services:
     volumes:
       - es-data:/usr/share/elasticsearch/data
     ports:
-      - "9200:9200"
+      - "${BACKEND_BIND_ADDRESS:-127.0.0.1}:9200:9200"
     healthcheck:
       test:
         - CMD-SHELL
@@ -54,6 +54,8 @@ services:
 
   agent-memory:
     environment:
+      PGUSER: "${POSTGRES_USER:-agent_memory}"
+      PGPASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
       STORAGE_ENCRYPTION_ENABLED: "${STORAGE_ENCRYPTION_ENABLED:-false}"
     build:
       context: ../../..
@@ -64,6 +66,7 @@ services:
       - ./config.yml:/config/config.yml:ro
       - ../../../jiuwen_memory:/app/jiuwen_memory:ro
       - ../../../jiuwen_memory_entry:/app/jiuwen_memory_entry:ro
+      - governance-data:/var/lib/agent-memory
     ports:
       - "${HTTP_BIND_ADDRESS:-127.0.0.1}:8137:8137"
     depends_on:
@@ -71,6 +74,8 @@ services:
         condition: service_healthy
       elasticsearch:
         condition: service_healthy
+    # 容器在此宽限期内等待在途请求和内核资源关闭。
+    stop_grace_period: 35s
     healthcheck:
       test:
         - CMD
@@ -78,7 +83,7 @@ services:
         - -c
         - >-
           import urllib.request,sys;
-          sys.exit(0 if urllib.request.urlopen('http://localhost:8137/healthz').status==200 else 1)
+          sys.exit(0 if urllib.request.urlopen('http://localhost:8137/readyz').status==200 else 1)
       interval: 30s
       timeout: 10s
       retries: 5
@@ -88,3 +93,4 @@ services:
 volumes:
   postgres-data:
   es-data:
+  governance-data:

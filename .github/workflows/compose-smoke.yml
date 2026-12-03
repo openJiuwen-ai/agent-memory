@@ -1,0 +1,65 @@
+name: HTTP Compose smoke
+
+on:
+  pull_request:
+    paths:
+      - "deploy/docker/**"
+      - "deploy/delivery/**"
+      - "jiuwen_memory_entry/http_server/**"
+      - "jiuwen_memory_entry/core/*contract.py"
+      - "jiuwen_memory/common/security/authentication/**"
+      - "pyproject.toml"
+      - "scripts/pg_schema.sql"
+      - ".github/workflows/compose-smoke.yml"
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMPOSE_PROJECT_NAME: ci-http-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the PostgreSQL offline bundle
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pack-env"
+          "$RUNNER_TEMP/pack-env/bin/pip" install 'PyYAML>=6,<7'
+          "$RUNNER_TEMP/pack-env/bin/python" deploy/delivery/pack_images.py \
+            --profile postgres --output "$RUNNER_TEMP/offline"
+
+      - name: Configure isolated test stack
+        working-directory: ${{ runner.temp }}/offline
+        run: |
+          sha256sum -c SHA256SUMS
+          docker load -i images.tar
+          umask 077
+          cat > .env <<EOF
+          AGENT_MEMORY_ROOT_API_KEY=$(openssl rand -hex 32)
+          GOVERNANCE_VOLUME_REFERENCE=disposable-ci-fixture-${GITHUB_RUN_ID}
+          POSTGRES_PASSWORD='$(openssl rand -hex 24):@/?#%&=+'
+          LLM_API_KEY=unused
+          EMBEDDER_BASE_URL=https://embed.invalid/v1
+          RERANKER_BASE_URL=https://rerank.invalid
+          EOF
+      - name: Start the bundled services without pulling or building
+        working-directory: ${{ runner.temp }}/offline
+        run: docker compose up -d --no-build --pull never --wait --wait-timeout 360
+      - name: Verify HTTP authentication, restart and revocation
+        working-directory: ${{ runner.temp }}/offline
+        run: |
+          set -a
+          source .env
+          python3 "$GITHUB_WORKSPACE/deploy/delivery/smoke.py"
+      - name: Remove isolated stack
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/offline/.env" ]; then
+            cd "$RUNNER_TEMP/offline"
+            docker compose down -v
+          fi

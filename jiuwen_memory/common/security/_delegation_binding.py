@@ -8,8 +8,8 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 from jiuwen_memory.common.errors import AuthenticationError, PermissionDeniedError, ValidationError
-from jiuwen_memory.common.security.authentication.base import Authenticator
-from jiuwen_memory.common.security.authentication.key_store import fingerprint
+from jiuwen_memory.common.security.authentication.base import Authenticator, CredentialRequirements
+from jiuwen_memory.common.security.authentication.key_store import PrincipalKeyStore, fingerprint
 from jiuwen_memory.common.security.authorization.base import Authorizer
 from jiuwen_memory.common.security.authorization.scope_rules import scope_covers
 from jiuwen_memory.common.security.authorization.store import DelegationStore
@@ -124,6 +124,9 @@ class _DelegationBoundAuthenticator(Authenticator):
     def mode(self) -> str:
         return self._delegate.mode()
 
+    def credential_requirements(self) -> CredentialRequirements | None:
+        return CredentialRequirements.for_authenticator(self._delegate)
+
     def requires_loopback_binding(self) -> bool:
         return self._delegate.requires_loopback_binding()
 
@@ -132,6 +135,11 @@ class _DelegationBoundAuthenticator(Authenticator):
 
     def bind_instance_name(self, name: str) -> None:
         self._delegate.bind_instance_name(name)
+
+    def key_management_store(self) -> PrincipalKeyStore | None:
+        """保留被包装认证器显式开放的管理能力。"""
+        get_store = getattr(self._delegate, "key_management_store", None)
+        return get_store() if callable(get_store) else None
 
     def credential_sources(self):
         if isinstance(self._delegate, CredentialSourcesCapability):

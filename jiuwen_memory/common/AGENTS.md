@@ -48,8 +48,8 @@
 | `egress.py` | 出站数据去向声明与清单（F17 D9）：`declare(namespace, target, remote, sends, endpoint_param)` 登记组件；`EgressInventory.from_settings` 从 `memory_api` 生成报告，未声明组件一律显示 `unknown`，本地组件显示 `local`。实现位于各出站组件的注册模块末尾，S09 不变量 16 要求新增出站组件必须声明。内置构建/控制类组件由 `_BUILTIN_LOCAL`（命名空间 → 内置 target）集中登记为本地，只按 target 放行，同类别的第三方插件未声明时仍为 `unknown`；新增内置实现须同步补表。 |
 | `security/` | 安全能力的唯一归属地（设计维护页 F04，公开契约 S10）。PR1 已实装认证、保护与静态加密；`authentication/` 提供 Authenticator、PrincipalKeyStore 与 CredentialStatusRegistry，唯一实现目录是其内部的 `authentication/authentication_impl/`，包含 api_key / dev / trusted 三种认证器及凭据存储实现。进程内调用方经 `request_context.internal_context(authenticator)` 显式穿过认证边界，身份由传入的认证器产出、调用方不能自述身份（legacy 桥与公共 `ScopedAuthenticator` 均已删除，测试替身在 `tests/support/`）。PR2 在 `authorization/authorization_impl/` 提供 Standard/Routing/SpaceAware Authorizer 及 memory/SQLite GrantStore、DelegationStore；冻结约束是 MemoryAPI/Authorizer 唯一 PEP/PDP、凭据逐请求在线复核且旧 PermissionManager 不进入生产路径。`audit_integrity/` 注册可选 chained_hmac provider，提供版本化 HMAC、稳定快照增量验证及有界 CAS。`request_context.py` 提供受控上下文构造。安全注册入口统一使用 `import_required` 记录并重抛依赖导入错误。另含空间级授权事实与谓词纯函数（见 `docs/features/control/F07-collective-memory-design.md`）。 |
 | `lock/` | LockProvider 横切接口目录：互斥原语（接口 + `redis` / `memory` 实现）。`MutexScope` 声明实现的互斥范围（`PROCESS` / `CROSS_INSTANCE`），装配据此拒绝「声明多实例却用进程内锁」；内存实现用 `threading.Lock` 包住全部读改写，保证跨线程/跨事件循环 CAS 原子。**common 层唯一的异步契约**，只交付原语、不在业务路径加锁，见 [F06-distributed-lock.md](../../docs/features/common/F06-distributed-lock.md) |
-| `security/_delegation_binding.py` | 私有服务端装配适配：凭据指纹绑定现有委托 ID，认证 actor 不变；启用绑定时直接复用 Authorizer 公开能力暴露的唯一委托真源，不另建或按默认名查找 Store；供 PEP/PDP 共用绑定复核，不注册新认证 target、不扩展冻结接口。 |
-| `security/authentication/key_store.py` | PrincipalKeyStore 契约与可选 PrincipalRegistrationCapability；Trusted 无 Key 初始化采用增量能力，不扩充旧 ABC |
+| `security/_delegation_binding.py` | 私有服务端装配适配：凭据指纹绑定现有委托 ID，认证 actor 不变；启用绑定时直接复用 Authorizer 公开能力暴露的唯一委托真源，不另建或按默认名查找 Store；供 PEP/PDP 共用绑定复核，不注册新认证 target、不扩展冻结接口。包装器转发底层认证器显式开放的密钥管理能力，管理请求仍经过绑定检查。 |
+| `security/authentication/key_store.py` | PrincipalKeyStore 契约与可选 PrincipalRegistrationCapability / PrincipalKeyListing；Trusted 无 Key 初始化采用增量能力；API Key 认证器仅在本实例显式启用 enable_key_management 后提供 HTTP 管理能力 |
 | `security/capabilities.py` | 增量公开协议：原子 Grant 管理、委托/凭据真源、空间事实、入口路由和安全依赖/关闭；具名根按对象身份去重拥有资源，旧 ABC 抽象方法集合不变。 |
 | `security/_assembly_lifecycle.py` | 私有装配作用域：经 Factory 公开创建观察记录本次新建对象，启动失败回滚；成功将所有者显式绑定缓存纪元，保护借用依赖与较新装配。 |
 | `trace/runtime.py` | 具名 Factory 插件、API/执行器策略绑定、后台独立作用域；资源由 runtime 收尾，详情见 trace/AGENTS.md |
@@ -90,7 +90,7 @@ privacy_rule_ids / privacy_categories 诊断摘要，客户端不可赋值。私
 - **静态保护能力注册**：Factory 的 config_inspectors 随 target 注册或替换，
   registration_scope 同时恢复 builder 与检查器，不改变 AssemblyContext 的缓存所有权。
   audit/permission 与 Grant/Delegation 的 SQLite 插件声明 db_path；内存 SQLite 仅免
-  部署证明，其他持久化位置须匹配 at_rest。纯内存 Grant/Delegation 明确声明无持久化位置。
+  部署证明，其他持久化位置须匹配 at_rest。主体 SQLite KeyStore 声明并核对 path，凭据保留完整签发作用域。纯内存 Grant/Delegation 明确声明无持久化位置。
 
 - **意外退出后的关闭**：工作循环已关闭时，LoopRunner.close 仍须允许等待线程退出；只忽略检查与停止请求之间循环刚好关闭的 RuntimeError，其他停止错误必须透出。
 

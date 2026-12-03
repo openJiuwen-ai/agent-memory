@@ -91,7 +91,7 @@ RoutingDomainStore 的共享画像编辑通过 `edit_shared_profile` 委托当�
 
 10. **全后端静态加密是装配期开关**
     `globals.storage_encryption_enabled` 默认 false，严格接受 bool 或 true/false 字符串。
-    开启后全部持久化索引及文件型 SQLite audit/permission（含 space_aware）、Grant/Delegation 须逐实例声明
+    开启后全部持久化索引及文件型 SQLite audit/permission（含 space_aware）、Grant/Delegation 及主体 KeyStore 须逐实例声明
     at_rest 的 method/reference/bindings；豁免必须由该插件的 at_rest_locations 明确声明。
     无检查器、同名插件替换后未重声明或未知位置均拒绝，不维护配置层 target 白名单。
     自动 KV/FS 包装可通过 storage_encryption_kv / storage_encryption_fs 选择 Producer target。

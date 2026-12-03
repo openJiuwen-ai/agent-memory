@@ -92,6 +92,21 @@ def _check_declaration(
             raise ValidationError(f"{label}: protected {field} does not match configuration")
 
 
+def validate_at_rest_declaration(
+    namespace: str, config: ComponentConfig
+) -> dict[str, AtRestLocation]:
+    """Validate one named or inline plugin's protected locations before opening its storage."""
+    if not EncryptionPolicy.from_context(config.ctx).enabled:
+        return {}
+    label = f"{namespace}.{config.name or '<inline>'}"
+    declared = Factory.for_namespace(namespace).inspect_config(
+        config.target, "at_rest_locations", config
+    )
+    locations = _normalize_locations(label, declared)
+    _check_declaration(config, label, locations)
+    return locations
+
+
 def deployment_bindings(ctx: AssemblyContext) -> dict[str, str | None]:
     """核查部署声明并固定全部可切换位置，包括免部署声明的内存位置。
 
@@ -102,7 +117,8 @@ def deployment_bindings(ctx: AssemblyContext) -> dict[str, str | None]:
     if not policy.enabled:
         return {}
     guarded: dict[str, str | None] = {}
-    for namespace in (*_STORES, "audit", "permission", "grant_store", "delegation_store"):
+    governance = ("audit", "permission", "grant_store", "delegation_store", "key_store")
+    for namespace in (*_STORES, *governance):
         if namespace in {"kv_store", "fs_store"}:
             if any(spec.new_instance for spec in ctx.namespaces.get(namespace, {}).values()):
                 raise ValidationError(
@@ -112,12 +128,7 @@ def deployment_bindings(ctx: AssemblyContext) -> dict[str, str | None]:
             continue
         for name, spec in ctx.namespaces.get(namespace, {}).items():
             config = ComponentConfig(spec.params, ctx, spec.target, name)
-            declared_locations = Factory.for_namespace(namespace).inspect_config(
-                spec.target, "at_rest_locations", config
-            )
-            label = f"{namespace}.{name}"
-            locations = _normalize_locations(label, declared_locations)
-            _check_declaration(config, label, locations)
+            locations = validate_at_rest_declaration(namespace, config)
             for field, location in locations.items():
                 actual = str(location.value)
                 # Connection implementations currently fetch namespace.field; retain named keys

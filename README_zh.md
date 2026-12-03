@@ -142,11 +142,15 @@ for item in res.items:
 ### HTTP Server
 
 ```bash
-scripts/run-server.sh                       # 默认在 http://127.0.0.1:8080 启动
-scripts/run-cli.sh --server http://127.0.0.1:8080 search "coffee" -u alice
-curl -X POST http://127.0.0.1:8080/v1/add \
-  -H "Content-Type: application/json" \
-  -d '{"tenant_id": "default", "scope": "alice", "content": "Alice is a Python developer."}'
+# 终端一：启动回环开发服务
+scripts/run-server.sh --auth-mode dev --port "${MEMORY_PORT:-8137}"
+
+# 终端二：读写开发身份自己的记忆范围
+scripts/run-cli.sh --server "http://127.0.0.1:${MEMORY_PORT:-8137}" list --scope '{"org":"local","user":"developer"}'
+curl -fsS "http://127.0.0.1:${MEMORY_PORT:-8137}/v1/add" \
+  -H 'Content-Type: application/json' \
+  -d '{"content":"Alice uses Python.","scope":{"org":"local","user":"developer"}}'
+curl -fsS "http://127.0.0.1:${MEMORY_PORT:-8137}/readyz"
 ```
 
 ## 运行评测

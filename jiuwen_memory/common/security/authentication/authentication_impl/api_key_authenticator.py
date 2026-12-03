@@ -13,7 +13,11 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 from jiuwen_memory.common.errors import AuthenticationError, ValidationError
-from jiuwen_memory.common.security.authentication.base import Authenticator, AuthProducer
+from jiuwen_memory.common.security.authentication.base import (
+    Authenticator,
+    AuthProducer,
+    CredentialRequirements,
+)
 from jiuwen_memory.common.security.authentication.key_store import (
     KeyStoreProducer,
     PrincipalKeyStore,
@@ -39,9 +43,11 @@ class ApiKeyAuthenticator(Authenticator):
     """Root Key 常时间比对 + 主体注册表查询。"""
 
     def __init__(
-        self, key_store: PrincipalKeyStore, root_api_key: str = "", name: str = "default"
+        self, key_store: PrincipalKeyStore, root_api_key: str = "", name: str = "default",
+        *, enable_key_management: bool = False,
     ) -> None:
         self._key_store = key_store
+        self._enable_key_management = enable_key_management is True
         self._root_key = root_api_key
         # Root Key 指纹装配期算一次：认证路径上不再碰明文，也避免每请求做一次
         # sha256。指纹不可逆，进 AuthContext 与审计都是安全的。
@@ -52,6 +58,13 @@ class ApiKeyAuthenticator(Authenticator):
     def key_store(self) -> PrincipalKeyStore:
         """本认证器持有的主体注册表（供 PEP 的 CredentialStatusRegistry 注册共享）。"""
         return self._key_store
+
+    def key_management_store(self) -> PrincipalKeyStore | None:
+        """Return the issuer store only when this deployment enables HTTP key management."""
+        return self._key_store if self._enable_key_management else None
+
+    def credential_requirements(self) -> CredentialRequirements:
+        return CredentialRequirements(api_key=True)
 
     def authenticate(self, credentials: Credentials) -> AuthContext:
         api_key = credentials.api_key
@@ -128,6 +141,11 @@ class ApiKeyAuthenticator(Authenticator):
 @AuthProducer.register("api_key")
 def _build(config):
     root_key = reveal_secret(config.get("root_api_key", "")).strip()
+    enabled = config.params.get("enable_key_management", False)
+    if not isinstance(enabled, bool):
+        raise ValidationError("enable_key_management must be a boolean")
+    if enabled and not root_key:
+        raise ValidationError("enable_key_management requires a non-empty root_api_key")
     if not root_key:
         # 引导问题：没有 root key 就没人能签发第一把主体 key。
         # 只警告不阻断——root key 已轮换掉、只留主体 key 的部署是合法的。
@@ -136,4 +154,6 @@ def _build(config):
             "若这是有意的（root key 已轮换），可忽略本警告。"
         )
     key_store = KeyStoreProducer.dep(config, "key_store", default="memory")
-    return ApiKeyAuthenticator(key_store=key_store, root_api_key=root_key, name=config.name)
+    return ApiKeyAuthenticator(
+        key_store=key_store, root_api_key=root_key, name=config.name, enable_key_management=enabled
+    )

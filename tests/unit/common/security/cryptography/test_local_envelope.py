@@ -87,6 +87,35 @@ def test_encrypts_enc1_and_round_trips(tmp_path) -> None:
         assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mount permissions")
+@pytest.mark.parametrize("mode,should_load", [(0o400, True), (0o600, True), (0o644, False)])
+def test_read_only_key_mount_requires_private_mode(tmp_path, monkeypatch, mode, should_load):
+    key_file = tmp_path / "master.key"
+    key_file.write_text(_KEY_HEX)
+    key_file.chmod(mode)
+
+    def read_only(*args):
+        raise OSError("read-only filesystem")
+
+    monkeypatch.setattr(os, "chmod", read_only)
+    provider = LocalKeyProvider(key_file=str(key_file), key_env="")
+    if should_load:
+        provider.health()
+    else:
+        with pytest.raises(BackendError, match="permissions"):
+            provider.health()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ownership")
+def test_key_file_owned_by_another_user_is_rejected(tmp_path, monkeypatch):
+    key_file = tmp_path / "master.key"
+    key_file.write_text(_KEY_HEX)
+    key_file.chmod(0o600)
+    monkeypatch.setattr(os, "geteuid", lambda: key_file.stat().st_uid + 1)
+    with pytest.raises(BackendError, match="owned by the service"):
+        LocalKeyProvider(key_file=str(key_file), key_env="").health()
+
+
 def _assert_windows_private(key_file) -> None:
     """Windows 的 0600 语义是 DACL：继承关闭、仅剩当前账号一条显式授权（AUTH-ENC-04）。"""
     icacls = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "icacls.exe"

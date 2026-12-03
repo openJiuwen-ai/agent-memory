@@ -25,8 +25,9 @@ legacy handler 只注册部分 verb，导致 `MemoryAPI` 已有方法不能自�
 ### 1. 以 MemoryAPI 公开方法集作为路由注册表
 
 HTTP verb 集合直接取 `MemoryAPI.__abstractmethods__`。每个方法暴露为
-`POST /v1/<method_name>`，因此当前 38 个公开方法全部具备同名 URL。`GET /healthz` 是唯一
-不属于 `MemoryAPI` 的 HTTP 运维接口。
+`POST /v1/<method_name>`。HTTP 层另提供 `GET /healthz` 探活、`GET /readyz` 就绪检查和
+`GET /openapi.json` 契约文档。见 [HTTP 服务生命周期](F11-http-serving-hardening.md)
+及 [HTTP 契约](F12-http-openapi-contract.md)。
 
 ### 2. 请求契约从方法签名派生
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 from abc import ABC, abstractmethod
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
@@ -140,6 +140,34 @@ class PrincipalRegistrationCapability(Protocol):
     def register_principal(self, actor: Scope, role: Role) -> None:
         """在受信初始化阶段登记主体；失败不留下新的有效角色。"""
         ...
+
+
+@runtime_checkable
+class PrincipalKeyListing(Protocol):
+    """管理面枚举能力（C4a）：列出登记的凭据，不回明文与哈希。
+
+    只回指纹、主体、角色与撤销状态；明文仅在 issue 时返回一次，哈希永不离开
+    存储。已启用管理时，具有本能力的注册表可提供 GET 枚举，签发和撤销可单独使用。
+    """
+
+    def list_credentials(self) -> list[dict[str, Any]]:
+        """返回 ``{key_fp, actor, role, revoked, created_at}`` 条目列表。"""
+        ...
+
+
+def validate_key_issuance(actor: Scope, role: Role) -> None:
+    """Validate the entire credential scope while preserving its space and session bindings."""
+    if not isinstance(role, Role):
+        raise ValidationError("issue requires a Role")
+    if role is Role.ROOT:
+        raise PermissionDeniedError("issue", message="cannot issue a ROOT key")
+    if not isinstance(actor, Scope):
+        raise ValidationError("issue requires a Scope")
+    values = (actor.org, actor.space, actor.user, actor.agent, actor.session)
+    if any(not isinstance(value, str) or value != value.strip() for value in values):
+        raise ValidationError("issue requires canonical string scope fields")
+    if not actor.org or bool(actor.user) == bool(actor.agent):
+        raise ValidationError("issue requires org and exactly one user or agent")
 
 
 def validate_principal_registration(actor: Scope, role: Role) -> None:

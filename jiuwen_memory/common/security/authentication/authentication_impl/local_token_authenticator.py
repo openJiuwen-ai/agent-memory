@@ -24,7 +24,11 @@ from jiuwen_memory.common.errors import (
     PermissionDeniedError,
     ValidationError,
 )
-from jiuwen_memory.common.security.authentication.base import Authenticator, AuthProducer
+from jiuwen_memory.common.security.authentication.base import (
+    Authenticator,
+    AuthProducer,
+    CredentialRequirements,
+)
 from jiuwen_memory.common.security.types import AuthContext, Credentials, Role
 from jiuwen_memory.common.type_def.scope import Scope
 
@@ -244,6 +248,9 @@ class LocalTokenAuthenticator(Authenticator):
     @property
     def store(self) -> LocalTokenStore:
         return self._store
+
+    def credential_requirements(self) -> CredentialRequirements:
+        return CredentialRequirements(api_key=True)
 
     def authenticate(self, credentials: Credentials) -> AuthContext:
         context = self._store.resolve(credentials.api_key)

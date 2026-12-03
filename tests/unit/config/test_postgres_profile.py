@@ -39,9 +39,7 @@ def test_postgres_profile_replaces_only_kv_and_vectors() -> None:
     assert {
         spec.params["dsn"] for spec in [kv_spec, *vector_specs]
     } == {
-        "postgresql://${POSTGRES_USER:-agent_memory}:"
-        "${POSTGRES_PASSWORD:-agent_memory}@postgres:5432/"
-        "${POSTGRES_DB:-agent_memory}"
+        "postgresql://postgres:5432/${POSTGRES_DB:-agent_memory}"
     }
     assert {
         ctx.lookup("fulltext_store", name).target
@@ -53,9 +51,13 @@ def test_postgres_profile_compose_starts_required_backends() -> None:
     compose = yaml.safe_load((_PROFILE / "docker-compose.yml").read_text(encoding="utf-8"))
 
     assert set(compose["services"]) == {"agent-memory", "elasticsearch", "postgres"}
-    assert set(compose["volumes"]) == {"es-data", "postgres-data"}
+    assert set(compose["volumes"]) == {"es-data", "postgres-data", "governance-data"}
 
     postgres = compose["services"]["postgres"]
+    assert postgres["environment"]["POSTGRES_PASSWORD"].startswith("${POSTGRES_PASSWORD:?")
+    app_env = compose["services"]["agent-memory"]["environment"]
+    assert app_env["PGUSER"] == postgres["environment"]["POSTGRES_USER"]
+    assert app_env["PGPASSWORD"] == postgres["environment"]["POSTGRES_PASSWORD"]
     assert postgres["image"] == "pgvector/pgvector:0.8.3-pg16"
     assert any(
         str(mount).endswith(
