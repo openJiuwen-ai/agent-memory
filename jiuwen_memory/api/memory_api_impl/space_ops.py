@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from jiuwen_memory.common.loop_runner import run_coro_sync
 import json
 from datetime import UTC, datetime
 
@@ -11,6 +10,7 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.log import get_logger
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import (
     Scope,

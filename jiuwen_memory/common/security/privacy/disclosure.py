@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from jiuwen_memory.common.loop_runner import run_coro_sync
 import json
 import threading
 import time
@@ -14,6 +13,7 @@ from typing import Any
 
 from jiuwen_memory.common.audit.base import AuditLogger
 from jiuwen_memory.common.errors import AuthenticationError, RateLimitedError, ValidationError
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security.human_authentication.base import HumanAuthenticator
 from jiuwen_memory.common.security.privacy.base import HumanViewContent, PrivacyProtection
 from jiuwen_memory.common.security.protection.rate_limit import RateLimiter

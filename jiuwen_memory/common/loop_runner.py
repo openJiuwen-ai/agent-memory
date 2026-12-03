@@ -16,7 +16,7 @@ import contextlib
 import contextvars
 import threading
 from collections.abc import Coroutine
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
 _T = TypeVar("_T")
@@ -191,7 +191,7 @@ def run_coro_sync(
     timed_out = False
     try:
         return future.result(timeout=timeout)
-    except FutureTimeoutError:
+    except TimeoutError:
         timed_out = True
         if loop_holder and task_holder:
             with contextlib.suppress(RuntimeError):
