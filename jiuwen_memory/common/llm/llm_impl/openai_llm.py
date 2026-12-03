@@ -205,10 +205,12 @@ class OpenAILLM(LLM):
             raise LLMServiceError(response_error=True) from exc
 
         if not response.choices:
-            raise LLMServiceError(response_error=True)
+            raise LLMServiceError(empty_response=True)
 
         content = response.choices[0].message.content
-        return content or ""
+        if content is None or not content.strip():
+            raise LLMServiceError(empty_response=True, empty_content=True)
+        return content
 
     def _endpoint(self):
         """解析当前应生效的 model / api_key / base_url（ConfigSource 优先）。"""
