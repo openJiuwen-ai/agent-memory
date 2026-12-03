@@ -27,7 +27,7 @@ async function cancelWhilePreparing(stage) {
     close() { this.open = false; }
   }
   const byId = {};
-  for (const id of ['open-add', 'settings-list', 'tab-settings', 'tab-videos', 'browse-results']) byId[id] = new Element('div');
+  for (const id of ['open-add', 'settings-list', 'tab-settings', 'tab-videos', 'browse-results', 'topic-video']) byId[id] = new Element('div');
   byId['open-add'].parentElement = new Element('div');
   const main = new Element('main'), nav = new Element('nav'), body = new Element('body');
   const caps = {available: true, upload_enabled: true, parse_enabled: false, max_bytes: 1000};
@@ -39,6 +39,7 @@ async function cancelWhilePreparing(stage) {
   }};
   if(stage==='models-cold')settings.video_hot_update=false;
   if(stage==='models-empty')settings.models.vision={provider:'openai',base_url:'',model:'',no_auth:true,enabled:false};
+  const windowListeners = {};
   const context = vm.createContext({
     document: {
       createElement: tag => new Element(tag), body,
@@ -49,7 +50,7 @@ async function cancelWhilePreparing(stage) {
       },
       querySelectorAll: () => [],
     },
-    window:{addEventListener(){}}, memoryViewContext:()=>({view:stage==='cards-poll'?'memories':'overview',mode:'text',filters:{lifecycle:'active'}}), URLSearchParams,
+    window:{addEventListener(name,fn){windowListeners[name]=fn;}}, memoryViewContext:()=>({view:stage==='cards-poll'?'video':'memories',mode:'text',filters:{lifecycle:'active'}}), URLSearchParams,
     $: id => byId[id], language: 'zh', browserReady: Promise.resolve(), sessionExpired: false,
     setTimeout:stage==='cards-poll'?()=>0:setTimeout, clearTimeout,
     fetch: async (url, request) => {
@@ -78,6 +79,10 @@ async function cancelWhilePreparing(stage) {
   vm.runInContext(source, context);
   await flush();
   assert.equal(elements.find(x => x.id === 'all-video-resources').children[0].id, 'videos', 'video view must mount inside the unified memory warehouse');
+  if (stage !== 'cards-poll') {
+    assert.equal(elements.find(x => x.id === 'all-video-resources').hidden, true, 'all-memories view must not display video cards');
+    assert.equal(calls.some(([url]) => url.includes('/resources?')), false, 'all-memories view must not fetch video resources');
+  }
   if(stage==='cards-poll'){
     const grid=elements.find(x=>x.className==='video-grid');
     const refresh=elements.find(x=>x.textContent==='刷新');
@@ -102,7 +107,10 @@ async function cancelWhilePreparing(stage) {
     const oldPhoto=cover.children[0];pictureLoads[3].image.events.load();
     assert.equal(cover.children[0],oldPhoto,'retired card must ignore late image completion');
     assert.equal(grid.children.length,1);assert.notEqual(grid.children[0],first);
-    cards=[];await reload();assert.equal(grid.children[0].tag,'p');return;
+    cards=[];await reload();assert.equal(grid.children[0].tag,'p');
+    assert.equal(elements.find(x=>x.id==='all-video-resources').hidden,false,'empty video tab must stay visible with empty-state hint');
+    windowListeners['portal-memory-view']?.({detail:{view:'memories',mode:'text',filters:{lifecycle:'active'}}});await flush();
+    assert.equal(elements.find(x=>x.id==='all-video-resources').hidden,true,'switching back to all memories must hide video cards');return;
   }
   if(stage.startsWith('models')){
     byId['tab-settings'].events.click();await flush();

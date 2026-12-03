@@ -36,9 +36,7 @@
   pager.append(prev, pageLabel, next); section.append(heading, categoryTabs, hint, error, grid, pager);
   const allVideos = el('div'); allVideos.id = 'all-video-resources'; allVideos.hidden = true;
   allVideos.append(section);
-  $('browse-results').insertAdjacentElement('afterbegin', allVideos);
-  const recordsHeading = el('h2','记忆文段','video-records-heading'); recordsHeading.hidden = true;
-  allVideos.insertAdjacentElement('afterend',recordsHeading);
+  $('browse-results').insertAdjacentElement('afterend', allVideos);
   const fileInput = el('input'); fileInput.type = 'file'; fileInput.accept = '.mp4,.webm';
   fileInput.hidden = true; document.body.append(fileInput);
   const textAdd = el('button', '＋ 添加视频');
@@ -70,23 +68,22 @@
   const seconds = value => `${Math.floor((value || 0)/60)}:${String(Math.floor((value || 0)%60)).padStart(2,'0')}`;
   function syncMemoryContext(context) {
     const filters = context.filters || {};
-    const eligible = context.view === 'memories' && context.mode === 'text'
-      && !filters.tier && !filters.memory_class && [null, 'active'].includes(filters.lifecycle);
+    const eligible = context.view === 'video' && context.mode === 'text';
     if (!eligible || capabilities?.available === false) {
-      viewMode = 'hidden'; ++loadSequence; ++contextSequence; section.hidden = true; allVideos.hidden = true; recordsHeading.hidden = true;
+      viewMode = 'hidden'; ++loadSequence; ++contextSequence; section.hidden = true; allVideos.hidden = true;
       clearTimeout(poll); previews.clear();
       for (const record of renderedCards.values()) record.active = false;
       renderedCards.clear(); tagObservers.forEach(observer=>observer.disconnect());tagObservers=[];grid.replaceChildren();return;
     }
     const nextFilters = {};
-    for (const key of ['text','source','agent','project']) if (filters[key] !== null && filters[key] !== undefined) nextFilters[key] = filters[key];
+    if (filters.text) nextFilters.text = filters.text;
     const nextKey = JSON.stringify(nextFilters);
-    if (viewMode !== 'all' || nextKey !== filterKey) { offset = 0; previews.clear(); }
-    viewMode = 'all'; resourceFilters = nextFilters; filterKey = nextKey;
+    if (viewMode !== 'video' || nextKey !== filterKey) { offset = 0; previews.clear(); }
+    viewMode = 'video'; resourceFilters = nextFilters; filterKey = nextKey;
     allVideos.append(section); section.classList.add('video-embedded'); section.hidden = false;
     allVideos.hidden = false;
     const sequence = ++contextSequence;
-    Promise.resolve().then(() => { if (sequence === contextSequence && viewMode === 'all') void load(); });
+    Promise.resolve().then(() => { if (sequence === contextSequence && viewMode === 'video') void load(); });
   }
   window.addEventListener('portal-memory-view', event => syncMemoryContext(event.detail));
   refresh.onclick = () => void load();
@@ -388,7 +385,7 @@
     return root;
   }
   async function refreshCurrent() {
-    if (viewMode === 'all') await loadMemories(true); else await load();
+    await load();
   }
   async function load() {
     clearTimeout(poll);
@@ -410,10 +407,9 @@
       const query = new URLSearchParams({offset:String(offset),limit:String(resourcePageSize()),...resourceFilters,...(categoryFilter?{category:categoryFilter}:{})});
       const data = await call('/resources?' + query);
       if (sequence !== loadSequence) return;
-      allVideos.hidden = viewMode !== 'all' || (data.count === 0 && !categoryFilter);
-      recordsHeading.hidden = allVideos.hidden;
+      allVideos.hidden = viewMode !== 'video';
       resourceCount.textContent = `${data.count} 个视频`;
-      if (viewMode === 'all') hint.textContent = resourceFilters.text ? '按视频文件名和标签匹配，可悬停预览或打开图文。' : '悬停预览画面，点击浏览片段图片与记忆。';
+      if (viewMode === 'video' && enabled && capabilities.parse_enabled) hint.textContent = resourceFilters.text ? '按视频文件名和标签匹配，可悬停预览或打开图文。' : '悬停预览画面，点击浏览片段图片与记忆。';
       count = data.count; previews.detach(); tagObservers.forEach(observer=>observer.disconnect());tagObservers=[];
       const ids = new Set(data.items.map(item=>item.id));
       for (const [id,record] of renderedCards) if (!ids.has(id)) {
@@ -512,7 +508,7 @@
       });
       xhr=null;checkActive();cancel.disabled=true;
       if(capabilities.parse_enabled){uploadStatus.textContent='正在提交原生解析任务…';await call(`/resources/${resource.id}/ingest`,'POST',{});}
-      uploadDialog.close();offset=0;setSearchMode('text',false);await switchTab('memories',false);await $('reset-filters').onclick();
+      uploadDialog.close();offset=0;categoryFilter='';categoryButtons.forEach(([key,tab])=>tab.setAttribute('aria-pressed',String(key==='')));if($('memory-filter'))$('memory-filter').value='';setSearchMode('text',false);await switchTab('video',false);
     }catch(e){
       if(generation!==uploadGeneration){if(resource){try{await call('/resources/'+resource.id+'/forget','POST',{});}catch{}}return;}
       uploadStatus.textContent=e.message;submit.disabled=false;
@@ -608,5 +604,6 @@
     finally{setModelBusy(false);}
   };
   $('tab-settings').addEventListener('click',()=>{if(!modelBusy&&!modelDialog.open)void loadModels();});
-  void (async()=>{try{capabilities=await getCapabilities();textAdd.hidden=!capabilities.available;textAdd.disabled=!capabilities.upload_enabled;syncMemoryContext(memoryViewContext());}catch{textAdd.hidden=true;}})();
+  const videoTopic=$('topic-video');
+  void (async()=>{try{capabilities=await getCapabilities();if(videoTopic)videoTopic.hidden=!capabilities.available;textAdd.hidden=!capabilities.available;textAdd.disabled=!capabilities.upload_enabled;if(!capabilities.available&&typeof activeTab!=='undefined'&&activeTab==='video')await switchTab('memories');else syncMemoryContext(memoryViewContext());}catch{if(videoTopic)videoTopic.hidden=true;textAdd.hidden=true;}})();
 })();

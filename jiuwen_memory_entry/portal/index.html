@@ -464,6 +464,7 @@
     <button id="topic-profile" type="button" aria-pressed="false" data-i18n="userProfile">用户画像</button>
     <button id="topic-knowledge" type="button" aria-pressed="false" data-i18n="projectKnowledge">项目知识</button>
     <button id="topic-experience" type="button" aria-pressed="false" data-i18n="experienceMemory">经验记忆</button>
+    <button id="topic-video" type="button" aria-pressed="false" data-i18n="videoMemory">视频记忆</button>
   </div>
   <form id="search-form">
     <div class="memory-search-row">
@@ -657,6 +658,8 @@ const messages = {
   experienceTip: ["操作建议", "Suggested action"],
   experienceCount: [(first,last,total)=>`第 ${first}–${last} 条，共 ${total} 条`, (first,last,total)=>`${first}–${last} of ${total}`],
   experienceMemory: ["经验记忆", "Experience Memory"],
+  videoMemory: ["视频记忆", "Video Memory"],
+  videoDescription: ["查看与管理视频记忆，支持悬停预览、片段图文浏览与标签编辑。", "View and manage video memories with hover previews, clip storyboards, and tag editing."],
   configuration: ["配置", "Configuration"],
   overviewIntro: ["了解当前实例的记忆情况，让每一条记忆都有迹可循。", "Review the memories and sources in this instance."],
   refreshOverview: ["刷新", "Refresh"],
@@ -1155,6 +1158,7 @@ const topicPresets={
   profile:{memoryClass:'user_profile',tier:'*',description:msg('profileDescription')},
   knowledge:{memoryClass:'*',memoryClasses:['long_term_memory','project_memory'],tier:'semantic',description:msg('knowledgeDescription')},
   experience:{memoryClass:'*',memoryType:'experience',tier:'*',description:msg('experienceDescription')},
+  video:{memoryClass:'*',tier:'*',description:msg('videoDescription')},
 };
 const classLabels=new Map([
   ['user_profile',msg('userProfile')], ['long_term_memory',msg('longTermMemory')],
@@ -1438,7 +1442,7 @@ function memoryViewContext(){
     tier:selectionValue('tier'),memory_class:selectionValue('memory-class'),lifecycle:selectionValue('lifecycle')}};
 }
 function notifyMemoryView(){window.dispatchEvent(new CustomEvent('portal-memory-view',{detail:memoryViewContext()}));}
-const memoryTopics={memories:'all',team:'team',profile:'profile',knowledge:'knowledge',experience:'experience'};
+const memoryTopics={memories:'all',team:'team',profile:'profile',knowledge:'knowledge',experience:'experience',video:'video'};
 function isMemoryView(name){return Object.hasOwn(memoryTopics,name);}
 function renderNavigation(name){
   activeTab=name;
@@ -1460,7 +1464,7 @@ function renderNavigation(name){
 }
 function syncTopicShortcut(){
   const fixed=memoryView!=='memories',preset=topicPresets[memoryTopics[memoryView]];
-  $('open-add').hidden=memoryView==='team'||memoryView==='experience';
+  $('open-add').hidden=memoryView==='team'||memoryView==='experience'||memoryView==='video';
   if(fixed){setFilterValue('memory-class',preset.memoryClass,classLabels.get(preset.memoryClass));setFilterValue('tier',preset.tier,tierLabels.get(preset.tier));}
   for(const [id,wrapper]of [['tier','tier-filter'],['memory-class','class-filter']]){$(id).disabled=fixed;$(wrapper).hidden=fixed;}
   const filtered=$('memory-class').value!=='*'||$('tier').value!=='*';
@@ -1990,8 +1994,9 @@ async function switchTab(name,load=true){
     }
   }
   if(activeTab!==name)return;
-  $('browse-results').hidden=searchMode!=='text';
+  $('browse-results').hidden=searchMode!=='text'||name==='video';
   $('experience-category-field').hidden=!isBoundExperience();
+  if(name==='video'){++memoryRequest;syncTopicShortcut();notifyMemoryView();return;}
   if(isMemoryView(name)&&load){const preset=topicPresets[memoryTopics[name]];setFilterValue('memory-class',preset.memoryClass,classLabels.get(preset.memoryClass)||msg('allClasses'));setFilterValue('tier',preset.tier,tierLabels.get(preset.tier)||msg('allTiers'));return loadMemories(true);}
   if(name==='overview')return loadOverview();
   if(name==='settings'&&!saving)return loadSettings();
@@ -2015,16 +2020,16 @@ function setSearchMode(mode,reload=true){
   if(mode==='semantic'&&memoryView!=='memories')return;
   const changed=mode!==searchMode;searchMode=mode;clearTimeout(filterTimer);
   $('mode-text').setAttribute('aria-pressed',String(mode==='text'));$('mode-semantic').setAttribute('aria-pressed',String(mode==='semantic'));
-  $('semantic-options').hidden=mode!=='semantic';$('semantic-results').hidden=mode!=='semantic';$('browse-results').hidden=mode!=='text';$('refresh').hidden=mode!=='text';$('search-submit').hidden=mode!=='semantic';
+  $('semantic-options').hidden=mode!=='semantic';$('semantic-results').hidden=mode!=='semantic';$('browse-results').hidden=mode!=='text'||memoryView==='video';$('refresh').hidden=mode!=='text';$('search-submit').hidden=mode!=='semantic';
   if(mode==='semantic')setMemoryFiltersOpen(false);
   setText($('memory-filter'),msg(mode==='semantic'?'semanticSearchPlaceholder':'textSearchPlaceholder'),'placeholder');$('memory-filter').required=mode==='semantic';$('top-k').disabled=mode!=='semantic';$('search-source').disabled=mode!=='semantic';
   if(changed){++searchRequest;$('search-submit').disabled=false;closeDetail();setText($('search-count'),msg('runSearch'));$('search-list').replaceChildren();if(mode==='text'&&reload)loadMemories(true);}
   notifyMemoryView();
 }
 $('mode-text').onclick=()=>setSearchMode('text');$('mode-semantic').onclick=()=>setSearchMode('semantic');
-$('refresh').onclick=()=>{notice('');return loadMemories(true);};for(const id of ['source','agent','project','tier','memory-class','lifecycle'])$(id).onchange=()=>{clearTimeout(filterTimer);notice('');loadMemories(true);};
-$('memory-filter').oninput=()=>{clearTimeout(filterTimer);if(searchMode==='text')filterTimer=setTimeout(()=>loadMemories(true),250);else{++searchRequest;$('search-submit').disabled=false;setText($('search-count'),msg('queryChanged'));$('search-list').replaceChildren();closeDetail();}};
-$('reset-filters').onclick=async()=>{clearTimeout(filterTimer);for(const id of ['source','agent','project','tier','memory-class'])$(id).value='*';$('experience-category').value='*';$('lifecycle').value='active';$('memory-filter').value='';notice('');await loadMemories(true);};
+$('refresh').onclick=()=>{notice('');if(memoryView==='video'){notifyMemoryView();return;}return loadMemories(true);};for(const id of ['source','agent','project','tier','memory-class','lifecycle'])$(id).onchange=()=>{clearTimeout(filterTimer);notice('');loadMemories(true);};
+$('memory-filter').oninput=()=>{clearTimeout(filterTimer);if(memoryView==='video'){filterTimer=setTimeout(()=>notifyMemoryView(),250);return;}if(searchMode==='text')filterTimer=setTimeout(()=>loadMemories(true),250);else{++searchRequest;$('search-submit').disabled=false;setText($('search-count'),msg('queryChanged'));$('search-list').replaceChildren();closeDetail();}};
+$('reset-filters').onclick=async()=>{clearTimeout(filterTimer);for(const id of ['source','agent','project','tier','memory-class'])$(id).value='*';$('experience-category').value='*';$('lifecycle').value='active';$('memory-filter').value='';notice('');if(memoryView==='video'){notifyMemoryView();return;}await loadMemories(true);};
 $('previous').onclick=()=>{offset=Math.max(0,offset-pageSize);return loadMemories();};$('next').onclick=()=>{offset+=pageSize;return loadMemories();};
 $('open-add').onclick=openAdd;$('close-sources').onclick=()=>$('sources-dialog').close();
 $('close-memory-guide').onclick=()=>$('memory-guide').close();
@@ -2077,7 +2082,7 @@ $('confirm-forget').onclick=async()=>{
 };
 $('search-form').onsubmit=async event=>{
   event.preventDefault();
-  if(searchMode==='text'){clearTimeout(filterTimer);return loadMemories(true);}
+  if(searchMode==='text'){clearTimeout(filterTimer);if(memoryView==='video'){notifyMemoryView();return;}return loadMemories(true);}
   const sequence=++searchRequest;
   hasSearched=true;$('search-submit').disabled=true;setText($('search-count'),msg('searchInProgress'));notice('');
   try{
