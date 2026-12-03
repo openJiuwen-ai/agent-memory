@@ -12,7 +12,12 @@ from jiuwen_memory.common.embedder.base import Embedder
 from jiuwen_memory.common.llm.base import LLM
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.time_utils import as_utc
-from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit, Segment
+from jiuwen_memory.common.type_def import (
+    SYSTEM_T_VALID_KEY,
+    LifecycleState,
+    MemoryUnit,
+    Segment,
+)
 from jiuwen_memory.common.type_def.chat import ChatMessage
 from jiuwen_memory.common.type_def.memory_codec import loads
 from jiuwen_memory.construction.common import merge_unit_tags
@@ -362,6 +367,7 @@ def _replacement(operation: SchemaPropertyMergeUpdate) -> MemoryUnit:
     )
     replacement.temporal.t_valid = datetime.now(UTC)
     replacement.temporal.t_invalid = None
+    replacement.system_metadata[SYSTEM_T_VALID_KEY] = "true"
     replacement.temporal.t_message = _latest_message_time(operation.target, operation.sources)
     replacement.system_metadata["schema_property_operation"] = "update"
     replacement.system_metadata["property_merge_action"] = "supersede"

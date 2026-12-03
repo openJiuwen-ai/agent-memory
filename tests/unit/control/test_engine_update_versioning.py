@@ -9,8 +9,14 @@ import pytest
 from jiuwen_memory.api import DeleteMode, DeleteSelector, MemoryPatch, Scope, UpdateMode
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_kernel
 from jiuwen_memory.common.errors import BackendError, ConflictError, ValidationError
-from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit, Temporal
+from jiuwen_memory.common.type_def import (
+    SYSTEM_T_VALID_KEY,
+    LifecycleState,
+    MemoryUnit,
+    Temporal,
+)
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
+from jiuwen_memory.construction.evolver_impl.temporal_validity import time_context
 from jiuwen_memory.control.base import ControlOperatorType
 from jiuwen_memory.control.engine_impl.update_support import (
     finalize_supersede_or_rollback,
@@ -515,3 +521,29 @@ def test_finalize_supersede_unconditionally_rolls_back_on_conflict_error() -> No
 
     assert rolled_back == ["u-new"], "ConflictError 必须无条件回滚新版"
     assert not should_rollback_called, "ConflictError 不应再调用 should_rollback"
+
+
+def test_supersede_default_t_valid_omitted_from_time_context_while_explicit_kept() -> None:
+    scope = Scope(org="acme", user="u1", agent="a1", session="s1")
+    kernel = build_kernel()
+    sec = security_for(kernel.api, scope)
+
+    old = kernel.api.add("home is Shanghai", scope, security=sec)[0]
+    auto_new = kernel.api.update(
+        old.id,
+        scope,
+        MemoryPatch(content="home is Beijing"),
+        security=sec,
+    )
+    assert auto_new.system_metadata.get(SYSTEM_T_VALID_KEY) == "true"
+    assert "Validity interval: [None, None)" in time_context(auto_new)
+
+    explicit_start = datetime(2026, 6, 17, 11, 0, tzinfo=UTC)
+    explicit_new = kernel.api.update(
+        auto_new.id,
+        scope,
+        MemoryPatch(content="home is Shenzhen", t_valid=explicit_start),
+        security=sec,
+    )
+    assert SYSTEM_T_VALID_KEY not in explicit_new.system_metadata
+    assert f"Validity interval: [{explicit_start}, None)" in time_context(explicit_new)

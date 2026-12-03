@@ -9,6 +9,7 @@ from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.principal import AUTHOR_AGENT, AUTHOR_PRINCIPAL
 from jiuwen_memory.common.type_def import (
+    SYSTEM_T_VALID_KEY,
     FilterClause,
     FilterOp,
     MemoryUnit,
@@ -97,8 +98,10 @@ def test_update_merges_namespaces_independently() -> None:
 
     # 作者标记两个键由内核按调用方身份恒写入（F07「作者标记」），与本用例要断言的
     # 「两个命名空间各自独立 merge」正交，一并列出以保持相等断言的强度。
-    # origin/importance 由 construction 重要度 F12 默认写入：原文路径 origin=original；classifier 未判出
-    # 重要度类别（测试 LLM 为回显桩）时取 default 类别值 0.50。
+    # origin/importance 由 construction 重要度 F12 默认写入：原文路径 origin=original；
+    # classifier 未判出重要度类别（测试 LLM 为回显桩）时取 default 类别值 0.50。
+    # 默认 UpdateMode.SUPERSEDE 且 patch.t_valid is None 时内核以当前时钟填充 t_valid，
+    # 并写入 SYSTEM_T_VALID_KEY 标识该生效时间为系统默认时钟而非显式业务起点。
     assert updated.system_metadata == {
         "pipeline": "default",
         "dreaming": True,
@@ -106,6 +109,7 @@ def test_update_merges_namespaces_independently() -> None:
         AUTHOR_AGENT: "",
         "origin": "original",
         "importance": "0.50",
+        SYSTEM_T_VALID_KEY: "true",
     }
     assert updated.user_metadata == {"project": "beta", "owner": "alice"}
 

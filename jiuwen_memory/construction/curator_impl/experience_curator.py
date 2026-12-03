@@ -55,7 +55,12 @@ from jiuwen_memory.common.experience import (
     weighted_count,
 )
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.type_def import MEMORY_KEY_PREFIX, MemoryUnit, Scope
+from jiuwen_memory.common.type_def import (
+    MEMORY_KEY_PREFIX,
+    SYSTEM_T_VALID_KEY,
+    MemoryUnit,
+    Scope,
+)
 from jiuwen_memory.common.type_def.memory import LifecycleState, MemoryTier, Segment, Temporal
 from jiuwen_memory.common.type_def.memory_codec import loads
 from jiuwen_memory.config.document_flag import resolve_index_builder_default
@@ -612,7 +617,7 @@ class ExperienceCurator(Curator):
             temporal=Temporal(t_ingest=earliest, t_valid=now),
             provenance=[unit.id for unit in members],
             tags=tags,
-            system_metadata=dict(template.system_metadata),
+            system_metadata={**template.system_metadata, SYSTEM_T_VALID_KEY: "true"},
         )
         # 统计继承：计数相加、作者取并集、时间取 max（§2.5.2）；merged_into /
         # competition_group 不继承——新条目刚诞生无去向，合并即退出竞争。

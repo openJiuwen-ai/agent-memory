@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from jiuwen_memory.common.type_def import MemoryUnit
+from jiuwen_memory.common.type_def import SYSTEM_T_VALID_KEY, MemoryUnit
 
 
 def aware_utc(value: datetime | None) -> datetime | None:
@@ -89,9 +89,24 @@ def compare_validity(
 
 
 def time_context(unit: MemoryUnit) -> str:
-    """Label independent axes so the model does not mistake event time for recency."""
+    """Label independent axes so the model does not mistake event time for recency.
+
+    Omit system-generated wall-clock ``t_valid`` defaults (matching ``t_ingest`` or
+    marked with ``SYSTEM_T_VALID_KEY``) so dedup prompts stay deterministic across
+    runs and never present ingestion/update clocks as explicit business validity starts.
+    """
+    t_valid = unit.temporal.t_valid
+    t_invalid = unit.temporal.t_invalid
+    valid_utc = aware_utc(t_valid)
+    ingest_utc = aware_utc(unit.temporal.t_ingest)
+    is_default_valid_stamp = valid_utc is not None and (
+        (unit.system_metadata or {}).get(SYSTEM_T_VALID_KEY) == "true"
+        or (ingest_utc is not None and valid_utc == ingest_utc)
+    )
+    if is_default_valid_stamp:
+        t_valid = None
     return (
         f"Message time (statement order): {unit.temporal.t_message}\n"
         f"Event time (not statement order): {unit.temporal.t_event}\n"
-        f"Validity interval: [{unit.temporal.t_valid}, {unit.temporal.t_invalid})"
+        f"Validity interval: [{t_valid}, {t_invalid})"
     )

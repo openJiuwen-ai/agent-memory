@@ -482,7 +482,7 @@ class TestDedupDecisionScopes:
         existing = _unit("existing", "旧事实")
         llm = getattr(evolver, "_llm")
         llm.responses = [
-            json.dumps({"decision": "update", "existing_id": "existing", "reason": "x"})
+            json.dumps({"decision": "update", "existing_id": "e1", "reason": "x"})
         ]
 
         decision, hit, score = getattr(evolver, "_llm_judge")(
@@ -503,7 +503,7 @@ class TestDedupDecisionScopes:
         existing = _unit("existing", "旧事实")
         llm = getattr(evolver, "_llm")
         llm.responses = [
-            json.dumps({"decision": "noop", "existing_id": "existing", "reason": "x"})
+            json.dumps({"decision": "noop", "existing_id": "e1", "reason": "x"})
         ]
 
         decision, hit, score = getattr(evolver, "_llm_judge")(
@@ -543,7 +543,7 @@ class TestDedupDecisionScopes:
         """全流程：策略只允许新增/重复，模型判 supersede → 按新增落盘。"""
         existing = _unit("existing", "旧事实")
         llm = _ScriptedLLM([
-            json.dumps({"decision": "supersede", "existing_id": "existing", "reason": "x"})
+            json.dumps({"decision": "supersede", "existing_id": "e1", "reason": "x"})
         ])
         # extractor 产出的候选带策略名与巩固 prompt，才能走到 LLM 判定。
         candidate = _candidate()

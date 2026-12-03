@@ -40,6 +40,7 @@ from jiuwen_memory.common.type_def import (
     MD_TITLE_KEY,
     MEMORY_CLASS_KEY,
     MESSAGE_ROLE_KEY,
+    SYSTEM_T_VALID_KEY,
     CandidateFuser,
     ChannelError,
     FilterExpr,
@@ -1039,6 +1040,7 @@ class CompositeDomainStore(DomainStore):
                 new.segments = [Segment(content=new_c)]
                 new.lifecycle = LifecycleState.ACTIVE
                 new.temporal.t_valid = now
+                new.system_metadata[SYSTEM_T_VALID_KEY] = "true"
                 inserted_units.append(new)
         elif inserted_blocks:
             # D4.1 不对齐退化兜底：跨块合并/拆分，无法明确继承源。scope 取当前 scope
@@ -1062,7 +1064,7 @@ class CompositeDomainStore(DomainStore):
                     scope=scope,
                     segments=[Segment(content=new_c)],
                     lifecycle=LifecycleState.ACTIVE,
-                    temporal=Temporal(t_valid=now),
+                    temporal=Temporal(t_ingest=now, t_valid=now),
                     system_metadata={
                         "project": fb_project,
                         **({"team": team_from_md_path(rel_path)}
