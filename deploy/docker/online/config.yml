@@ -92,6 +92,8 @@ memory_api:
         # ssl_ca_cert 为云厂商控制台下载的 CA 证书路径（容器内可读），开启时必填。
         ssl_verify: "${REDIS_SSL_VERIFY:-false}"
         ssl_ca_cert: "${REDIS_SSL_CA:-}"
+        # 脚本命令受限时设 off，条件写直接使用 WATCH/MULTI/EXEC。
+        redis_lua: "${REDIS_LUA:-on}"
   lock:
     dreaming:
       target: redis
@@ -101,6 +103,7 @@ memory_api:
         wait_timeout_ms: 0
         ssl_verify: "${REDIS_SSL_VERIFY:-false}"
         ssl_ca_cert: "${REDIS_SSL_CA:-}"
+        redis_lua: "${REDIS_LUA:-on}"
   fulltext_store:
     default:
       target: elasticsearch

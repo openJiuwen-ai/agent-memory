@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-01 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md |
 ## Markdown 块更新契约
@@ -880,6 +880,10 @@ Store 提供稳定的能力描述和按能力标识取得的类型化端口；�
 
 归属存储的部署形态属于该能力的前提：Redis 后端使用单节点客户端，只支持单机 / 主从，**不支持
 Redis Cluster**（需要 `redis.RedisCluster` 客户端与真实集群集成测试，当前未实现）。
+
+配置 Redis KV 的 `params.redis_lua` 为 `off` 时，条件写及有界迁移读取使用 WATCH 事务，全程不发 EVAL、EVALSHA 或 SCRIPT 命令。默认 `on` 优先使用 Lua；只有服务端明确拒绝执行脚本命令时，该客户端才切换到事务路径。键权限不足、事务命令被拒、断连或提交结果不明均须对调用方报错。
+
+事务在 Redis 7.0 及以上的单节点客户端部署上受支持。比较失败按各接口原有约定返回；仅期望键缺失并删除时，缺失本身即满足 CAS。支持无脚本模式的版本中，保留有效期的替换必须保持原绝对到期点；剩余 0 毫秒时按条件冲突处理。一次操作内的脚本尝试、回退及重试使用同一 Redis 客户端；新的连接配置从下一次操作生效。客户端必须在同一连接收到 MULTI 成功回复后才发送事务内的命令。被监视的键发生变化时，重新读取并比较；有界重试耗尽抛出后端错误。迁移读取须在返回值之前检查大小，保持单键快照语义。详见[Redis 无 Lua 兼容](../features/F14-redis-no-lua-compat.md)。
 
 | 能力端口 | 输入 / 输出与约束 |
 |---|---|

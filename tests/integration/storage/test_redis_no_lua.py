@@ -1,0 +1,212 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""REDIS-003 的真 Redis 验证。使用独立测试实例。
+
+普通实例由 AGENT_MEMORY_TEST_REDIS_URL 或 HOST/PORT 指定（默认 localhost:6300）；
+禁脚本实例由 AGENT_MEMORY_TEST_REDIS_NO_LUA_URL 或 NO_LUA_PORT 指定（默认 6302）。
+如需验证真实 ACL，将 AGENT_MEMORY_TEST_REDIS_ACL_ADMIN_URL 指向允许创建临时用户的测试实例。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import secrets
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from urllib.parse import urlsplit, urlunsplit
+
+import pytest
+
+from jiuwen_memory.common.errors import BackendError, ConflictError
+from jiuwen_memory.common.lock.lock import LockHandle
+from jiuwen_memory.common.lock.lock_impl.redis_lock import RedisLockProvider
+from jiuwen_memory.common.redis_compat import is_eval_disabled
+from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.storage._support import scope_segments
+from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
+from tests.integration.storage.fixtures import redis_test_client
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(scope="module")
+def normal_redis():
+    with redis_test_client() as endpoint:
+        yield endpoint
+
+
+@pytest.fixture(scope="module")
+def banned_redis():
+    with redis_test_client(no_lua=True) as endpoint:
+        import redis
+
+        client = endpoint.client
+
+        for command, args in (("EVAL", ("return 1", 0)), ("EVALSHA", ("0" * 40, 0))):
+            try:
+                client.execute_command(command, *args)
+            except redis.exceptions.NoPermissionError:
+                continue
+            except redis.ResponseError as exc:
+                if "unknown command" in str(exc).lower() and command.lower() in str(exc).lower():
+                    continue
+                raise AssertionError(f"expected the test service to deny {command}") from exc
+            pytest.fail(f"expected the test service to deny {command}")
+        yield endpoint
+
+
+@pytest.fixture
+def scope():
+    return Scope(org="no-lua-it-" + secrets.token_hex(10), space="s", user="u")
+
+
+def redis_key(scope, key):
+    return ":".join((*scope_segments(scope), key))
+
+
+@contextmanager
+def _store(url, db, scope, keys, *, redis_lua=True):
+    store = RedisKVStore(url=url, redis_lua=redis_lua, space_query_index=False)
+    try:
+        yield store
+    finally:
+        try:
+            db.delete(*(redis_key(scope, key) for key in keys))
+        finally:
+            store.close()
+
+
+def test_watched_key_expiry_aborts_transaction(normal_redis, scope):
+    import redis
+
+    db = normal_redis.client
+    key = "am:it:expiry-watch:" + scope.org
+    try:
+        db.set(key, "v1", px=200)
+        with db.pipeline() as pipe:
+            pipe.watch(key)
+            assert pipe.get(key) == b"v1"
+            time.sleep(0.4)
+            pipe.multi()
+            pipe.set(key, "v2", px=5000)
+            with pytest.raises(redis.WatchError):
+                pipe.execute()
+        assert db.pttl(key) == -2
+    finally:
+        db.delete(key)
+
+
+@pytest.mark.parametrize(
+    ("db_fixture", "lua"),
+    [("normal_redis", False), ("banned_redis", True)],
+    ids=["explicit-off", "banned-auto-fallback"],
+)
+def test_lock_roundtrip(request, db_fixture, lua, scope):
+    service = request.getfixturevalue(db_fixture)
+    db = service.client
+    provider = RedisLockProvider(url=service.url, redis_lua=lua, wait_timeout_ms=1000)
+    key = provider.build_key(scope, "write")
+
+    async def scenario():
+        try:
+            handle = await provider.acquire(scope, "write")
+            assert await provider.renew(handle)
+            if lua:
+                assert is_eval_disabled(provider.client)
+            stranger = LockHandle(key=key, token="not-mine", lease_ms=30000)
+            await provider.release(stranger)
+            assert db.get(key) == handle.token.encode()
+            await provider.release(handle)
+            assert db.get(key) is None
+        finally:
+            await provider.close_connection()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        db.delete(key)
+
+
+def test_concurrent_replace_only_one_wins(normal_redis, scope):
+    key = "/__race/cas"
+    with _store(normal_redis.url, normal_redis.client, scope, [key], redis_lua=False) as store:
+        store.create_if_absent(scope, key, b"v0")
+        barrier = threading.Barrier(2)
+
+        def replace():
+            barrier.wait(timeout=5)
+            try:
+                store.replace_if_value(scope, key, b"v0", b"v1")
+                return "win"
+            except ConflictError:
+                return "conflict"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(replace) for _ in range(2)]
+            assert sorted(f.result() for f in futures) == ["conflict", "win"]
+        assert store.get(scope, key) == b"v1"
+
+
+@pytest.mark.parametrize("redis_lua", [True, False], ids=["auto-fallback", "explicit-off"])
+def test_banned_server_kv(banned_redis, scope, redis_lua):
+    keys = ["k1", "ttl", "k2", "mig", "big"]
+    db = banned_redis.client
+    with _store(banned_redis.url, db, scope, keys, redis_lua=redis_lua) as store:
+        assert store.compare_and_swap(scope, "k1", None, b"v1")
+        if redis_lua:
+            assert is_eval_disabled(store.client)
+        assert store.get(scope, "k1") == b"v1"
+        assert store.compare_and_swap(scope, "k1", b"v1", None)
+        assert store.compare_and_swap(scope, "k1", None, None)
+
+        store.insert(scope, "ttl", b"v1", ttl=60)
+        ttl_key = redis_key(scope, "ttl")
+        deadline = db.pexpiretime(ttl_key)
+        store.replace_if_value(scope, "ttl", b"v1", b"v2")
+        assert db.pexpiretime(ttl_key) == deadline
+        assert store.delete_if_value(scope, "ttl", b"v2")
+
+        store.insert(scope, "k2", b"v1", ttl=30)
+        exchange_key = redis_key(scope, "k2")
+        deadline = db.pexpiretime(exchange_key)
+        assert store.compare_exchange(scope, "k2", b"v1", b"v2")
+        assert db.pexpiretime(exchange_key) == deadline
+        assert store.compare_exchange(scope, "k2", b"v2", None)
+
+        store.insert(scope, "mig", b"payload")
+        assert store.migration_read(scope, "mig", max_value_bytes=64) == b"payload"
+        store.insert(scope, "big", b"x" * 128)
+        assert store.migration_read(scope, "big", max_value_bytes=64) is None
+
+
+def test_key_acl_rejection_keeps_lua_enabled(scope):
+    """同一账号：越权键应报错；合法键继续使用 Lua，撤掉脚本权限后才切换。"""
+    admin_url = os.getenv("AGENT_MEMORY_TEST_REDIS_ACL_ADMIN_URL")
+    if admin_url is None:
+        pytest.skip("requires AGENT_MEMORY_TEST_REDIS_ACL_ADMIN_URL")
+    name = "am-no-lua-test-" + secrets.token_hex(10)
+    password = secrets.token_urlsafe(24)
+    key = redis_key(scope, "allowed")
+    with redis_test_client(admin_url=admin_url) as service:
+        admin = service.client
+        parsed = urlsplit(admin_url)
+        netloc = f"{name}:{password}@" + parsed.netloc.rsplit("@", 1)[-1]
+        user_url = urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+        admin.execute_command(
+            "ACL", "SETUSER", name, "reset", "on", ">" + password, "~" + key,
+            "+eval", "+get", "+set", "+del", "+watch", "+unwatch", "+multi", "+exec", "+select",
+        )
+        try:
+            with _store(user_url, admin, scope, ["allowed", "denied"]) as store:
+                with pytest.raises(BackendError):
+                    store.compare_and_swap(scope, "denied", None, b"value")
+                assert not is_eval_disabled(store.client)
+                assert store.compare_and_swap(scope, "allowed", None, b"value")
+                assert not is_eval_disabled(store.client)
+                admin.execute_command("ACL", "SETUSER", name, "-eval", "-evalsha")
+                assert store.compare_and_swap(scope, "allowed", b"value", None)
+                assert is_eval_disabled(store.client)
+        finally:
+            admin.acl_deluser(name)
