@@ -1,0 +1,690 @@
+"""Use the real operator CLI, browser cookie, resident service and isolated host writers."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from dataclasses import asdict
+from http.cookiejar import CookieJar
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+# isort: split
+import tomllib
+
+import pytest
+import yaml
+
+from jiuwen_memory.api import LocalTokenStore, Role, Scope, issue_token, token_digest
+from jiuwen_memory_entry.local import cli
+from jiuwen_memory_entry.local.client import ServiceClient
+from jiuwen_memory_entry.local.discovery import live_discovery, service_env
+from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
+from jiuwen_memory_entry.local.install import InstanceRef, _load_install, step_install_id
+from jiuwen_memory_entry.local.portal_agents import operator_url
+from jiuwen_memory_entry.local.scan import (
+    HOST_HOME_VARIABLES,
+    SCAN_INTERVAL,
+    ScanGrant,
+    load_scan_grant,
+    probe_all,
+    record_scan_start,
+)
+from tests.integration.jiuwen_memory_entry.local.test_sync_endpoints import _local_only
+from tests.integration.portal.test_document_portal import (
+    document_config,
+    memory_content,
+    personal_list,
+    personal_search,
+)
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def service(tmp_path, monkeypatch):
+    home = MemoryHome(tmp_path / "memory")
+    for variable in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(variable, str(tmp_path / variable))
+    # Use the running Python by absolute path. No DSH CLI is installed in this fixture.
+    monkeypatch.setenv("PATH", str(tmp_path))
+    init_home(
+        home,
+        document_root=tmp_path / "documents",
+        model=ModelSettings(
+            llm_base_url="http://127.0.0.1:1/v1",
+            llm_model="offline",
+            embedder_base_url="http://127.0.0.1:1/v1",
+            embedder_model="offline",
+        ),
+    )
+    _local_only(home.service_config)
+    with running_service(home, tmp_path / "resident.log") as discovery:
+        yield home, discovery
+
+
+@contextmanager
+def running_service(home, log):
+    with log.open("wb") as output:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "jiuwen_memory_entry.local.service", str(home.root)],
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        try:
+            deadline = time.monotonic() + 60
+            discovery = live_discovery(home)
+            while discovery is None:
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    pytest.fail(log.read_text(encoding="utf-8", errors="replace")[-2000:])
+                time.sleep(0.1)
+                discovery = live_discovery(home)
+            yield discovery
+        finally:
+            _stop_process(process)
+
+
+def _stop_process(process):
+    process.terminate()
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+class Browser:
+    def __init__(self, base):
+        self.base = base
+        self.opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+
+    def post(self, route, body, **headers):
+        request = Request(
+            urljoin(self.base, route),
+            b"" if body is None else json.dumps(body).encode(),
+            {"Content-Type": "application/json", "Origin": self.base, **headers},
+        )
+        try:
+            with self.opener.open(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except HTTPError as response:
+            with response:
+                return response.status, json.load(response)
+
+    def bootstrap(self, url):
+        token = parse_qs(urlsplit(url).fragment)["access"][0]
+        assert self.post("/portal/api/bootstrap", {"token": token})[0] == 200
+        assert self.post("/portal/api/bootstrap", {"token": token})[0] == 401
+
+    def call(self, verb, payload):
+        return self.post(f"/v1/{verb}", payload, **{"X-Memory-Portal-Browser": "1"})
+
+    def agents(self, action="status", **kwargs):
+        code, data = self.call("agent_connections", {"action": action, **kwargs})
+        assert code == 200, data
+        return data
+
+    def perform(self, action, *, expected_issues=(), **kwargs):
+        result = self.agents(action, **kwargs)
+        deadline = time.monotonic() + 100
+        while result["busy"]:
+            assert time.monotonic() < deadline, f"{action} did not finish"
+            time.sleep(0.15)
+            try:
+                code, data = self.post("/v1/agent_connections", {"action": "status"},
+                                       **{"X-Memory-Portal-Browser": "1"})
+            except (OSError, URLError):  # resident rebinds the same port on reload
+                continue
+            if code == 503:
+                continue
+            assert code == 200, data
+            result = data
+        assert result["issues"] == list(expected_issues)
+        return {(c["host"], c["variant"]): c for c in result["clients"]}
+
+
+@contextmanager
+def running_http_portal(config, *, port=None):
+    if port is None:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+    browser = Browser(f"http://127.0.0.1:{port}")
+    with config.with_suffix(".log").open("wb") as log:
+        server = subprocess.Popen(
+            [sys.executable, "-m", "jiuwen_memory_entry.http_server", "--auth-mode", "dev",
+             "--port", str(port), str(config)],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        try:
+            deadline = time.monotonic() + 60
+            while True:
+                try:
+                    code, grant = browser.post("/portal/api/launch", {})
+                    break
+                except URLError:
+                    assert server.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.1)
+            assert code == 200, grant
+            browser.bootstrap(grant["portal_url"])
+            yield browser
+        finally:
+            _stop_process(server)
+
+
+def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    default_home = MemoryHome(tmp_path / "resident-default")
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(default_home.root))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    configs = []
+    for name in ("selected", "other"):
+        config = tmp_path / f"{name}.yml"
+        config.write_text(yaml.safe_dump({
+            "memory_api": document_config(tmp_path / name),
+        }), encoding="utf-8")
+        configs.append(config)
+    root = tmp_path / "JIUWEN_CODEX_HOME"
+    root.mkdir()
+    config = root / "config.toml"
+    original = 'model = "keep"\n'
+    config.write_text(original, encoding="utf-8")
+
+    marker = f"selected portal {uuid4()}"
+    control = f"other portal {uuid4()}"
+    with running_http_portal(configs[0]) as selected, running_http_portal(configs[1]) as other:
+        status = selected.agents()
+        assert status["availability"] == "ready" and status["service_url"] == selected.base
+        assert not status["auto_connect"] and len(status["clients"]) == 6
+        assert other.call("add", {"content": control, "scope": {}})[0] == 200
+        cards = selected.perform("scan")
+        codex = selected.perform("connect", target=cards["codex", ""]["target"])["codex", ""]
+        assert codex["status"] == "connected"
+        verified = selected.perform("verify", target=codex["verify_target"])["codex", ""]
+        assert verified["status"] == "connected"
+
+        launch = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]["jiuwen-memory"]
+        expected_endpoint = urljoin(selected.base, "/portal/agent-mcp")
+        assert launch["env"]["JIUWEN_MEMORY_HTTP_URL"] == expected_endpoint
+
+        async def mcp_write_and_search(stderr):
+            async with asyncio.timeout(30):
+                async with stdio_client(StdioServerParameters(**launch), errlog=stderr) as streams:
+                    async with ClientSession(*streams) as mcp:
+                        await mcp.initialize()
+                        written = await mcp.call_tool("agent_memory_add", {"content": marker})
+                        assert not written.isError and marker in written.content[0].text
+                        hits = await mcp.call_tool("agent_memory_search", {"query": marker})
+                        assert not hits.isError and marker in hits.content[0].text
+
+        with (tmp_path / "http-codex-mcp.log").open("w", encoding="utf-8") as stderr:
+            asyncio.run(mcp_write_and_search(stderr))
+
+        for browser, expected, absent in (
+            (selected, marker, control), (other, control, marker),
+        ):
+            code, result = browser.call("list", {"extensions": {"personal": {}}})
+            assert code == 200, result
+            items = json.dumps(result["items"])
+            assert expected in items and absent not in items, result
+
+        directory = Path(launch["env"]["JIUWEN_MEMORY_HTTP_STATE"])
+        token = (directory / "installs" / codex["target"] / "token").read_text().strip()
+        headers = {"Authorization": f"Bearer {token}"}
+        assert Browser(other.base).post("/portal/agent-mcp/status", {}, **headers)[0] == 401
+        assert Browser(selected.base).post("/portal/agent-mcp/list", {}, **headers)[0] == 404
+        selected.perform("disconnect", target=codex["target"])
+        assert Browser(selected.base).post("/portal/agent-mcp/status", {}, **headers)[0] == 401
+        assert tomllib.loads(config.read_text(encoding="utf-8")) == tomllib.loads(original)
+        assert live_discovery(default_home) is None
+        assert not default_home.service_config.exists()
+
+
+def test_http_portal_attributes_writes_to_the_authenticated_host(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    codex_config = tmp_path / "JIUWEN_CODEX_HOME" / "config.toml"
+    codex_config.parent.mkdir()
+    codex_config.write_text('model = "keep"\n', encoding="utf-8")
+    dsh_patch = tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop" / "cordis.patch.yml"
+    dsh_patch.parent.mkdir(parents=True)
+    config = tmp_path / "portal.yml"
+    config.write_text(yaml.safe_dump({
+        "memory_api": document_config(tmp_path / "documents"),
+    }), encoding="utf-8")
+    owner = Scope(org="local", user="developer")
+    markers = {app: f"{app} personal memory {uuid4()}" for app in ("mcp", "codex", "dsh")}
+
+    with running_http_portal(config) as browser:
+        client = Browser(browser.base)
+        # Seed the shape of a record written before host attribution was added.
+        status, body = client.post("/v1/add", {
+            "scope": asdict(owner), "content": markers["mcp"],
+            "system_metadata": {"source_app": "mcp"},
+        })
+        assert status == 200, body
+        cards = browser.perform("scan")
+        for key in (("codex", ""), ("dsh", "desktop")):
+            cards = browser.perform("connect", target=cards[key]["target"])
+            assert cards[key]["status"] == "connected", cards[key]
+
+        codex_launch = tomllib.loads(codex_config.read_text(encoding="utf-8"))
+        dsh_launch = yaml.safe_load(dsh_patch.read_text(encoding="utf-8"))[0]["insert"][0]
+        environments = {
+            "codex": codex_launch["mcp_servers"]["jiuwen-memory"]["env"],
+            "dsh": dsh_launch["config"]["env"],
+        }
+        for app, env in environments.items():
+            home = MemoryHome(Path(env["JIUWEN_MEMORY_HTTP_STATE"]))
+            install_id = env["JIUWEN_MEMORY_INSTALL"]
+            token = (home.installs_dir / install_id / "token").read_text(encoding="utf-8").strip()
+            headers = {"Authorization": f"Bearer {token}"}
+            status, body = client.post("/portal/agent-mcp/add", {
+                "content": "spoofed source", "system_metadata": {"source_app": "spoofed"},
+            }, **headers)
+            assert status == 400, body
+            status, body = client.post(
+                "/portal/agent-mcp/add", {"content": markers[app]}, **headers,
+            )
+            assert status == 200, body
+
+        status, page = browser.call("list", personal_list())
+        assert status == 200 and page["count"] == 3, page
+        assert set(page["sources"]) == markers.keys()
+        for app, marker in markers.items():
+            status, filtered = browser.call("list", personal_list(source=app))
+            assert status == 200 and filtered["count"] == 1, filtered
+            item = filtered["items"][0]
+            assert marker in memory_content(item)
+            assert item["system_metadata"]["source_app"] == app
+            assert item["scope"]["user"] == owner.user and item["scope"]["org"] == owner.org
+            assert not item["scope"].get("agent") and not item["system_metadata"].get("agent_label")
+        status, found = browser.call("search", personal_search(markers["codex"], source="codex"))
+        assert status == 200 and found["items"], found
+        assert {hit["item"]["unit_id"] for hit in found["items"]} == {
+            item["id"] for item in page["items"] if item["system_metadata"]["source_app"] == "codex"
+        }
+
+
+def test_http_portal_auto_connect_resumes_on_the_same_instance(tmp_path, monkeypatch):
+    default_home = MemoryHome(tmp_path / "resident-default")
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(default_home.root))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    # Keep installed desktop products out of this isolated test.
+    (tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop" / "cordis.patch.yml").mkdir(parents=True)
+    (tmp_path / "JIUWEN_WORKBUDDY_HOME" / "mcp.json").mkdir(parents=True)
+    config = tmp_path / "auto.yml"
+    memory = document_config(tmp_path / "memory")
+    # The fixture force-stops the server, so isolate the Agent schedule from Dreaming's lease.
+    memory["globals"]["memory_consolidation"] = {"enabled": False}
+    config.write_text(yaml.safe_dump({"memory_api": memory}), encoding="utf-8")
+    codex = tmp_path / "JIUWEN_CODEX_HOME" / "config.toml"
+    codex.parent.mkdir()
+    codex.write_text('model = "keep"\n', encoding="utf-8")
+
+    with running_http_portal(config) as browser:
+        assert not browser.agents()["auto_connect"]
+        selected = browser.perform("enable")["codex", ""]
+        assert browser.agents()["auto_connect"] and selected["status"] == "connected"
+        launch = tomllib.loads(codex.read_text(encoding="utf-8"))["mcp_servers"]["jiuwen-memory"]
+        assert launch["env"]["JIUWEN_MEMORY_HTTP_URL"] == urljoin(browser.base, "/portal/agent-mcp")
+        state = MemoryHome(Path(launch["env"]["JIUWEN_MEMORY_HTTP_STATE"]))
+        port = urlsplit(browser.base).port
+        browser.perform("disconnect", target=selected["target"])
+    hermes = tmp_path / "JIUWEN_HERMES_HOME" / "config.yaml"
+    hermes.parent.mkdir()
+    hermes.write_text("model: keep\n", encoding="utf-8")
+    record_scan_start(state, time.time() - SCAN_INTERVAL - 1)
+
+    with running_http_portal(config, port=port) as browser:
+        deadline = time.monotonic() + 35
+        while True:
+            cards = {(c["host"], c["variant"]): c for c in browser.agents()["clients"]}
+            if cards["hermes", "default"]["status"] == "connected":
+                break
+            assert time.monotonic() < deadline, cards
+            time.sleep(0.15)
+        assert cards["codex", ""]["status"] == "disconnected"
+        settings = yaml.safe_load(hermes.read_text(encoding="utf-8"))
+        launch = settings["mcp_servers"]["jiuwen-memory"]
+        assert launch["env"]["JIUWEN_MEMORY_HTTP_URL"] == urljoin(browser.base, "/portal/agent-mcp")
+        assert not browser.agents("disable")["auto_connect"]
+        assert not load_scan_grant(state).auto_connect
+    assert not default_home.service_config.exists() and live_discovery(default_home) is None
+
+
+def give_test_clients_membership(home, discovery, *, reader=None):
+    """An existing project with an owner and explicit members in the real local service."""
+    owner = Scope(org="local", user="fixture-owner")
+    token = issue_token()
+    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    try:
+        store.register("fixture-owner", token_digest(token), owner, Role.ADMIN)
+        client = ServiceClient(discovery, token)
+        project = {"org": "local", "space": "default"}
+        code, body = client.post("/v1/get_space", project)
+        if code != 200:
+            spec = {**project, "owner": asdict(owner)}
+            code, body = client.post("/v1/create_space", {"spec": spec})
+            assert code == 200, body
+        if reader is not None:
+            member = {"scope": asdict(reader), "content_role": "contributor"}
+            code, body = client.post("/v1/add_space_member", {**project, "member": member})
+            assert code == 200, body
+        for result in probe_all(ScanGrant(allowed=True)).results:
+            if result.state != "found":
+                continue
+            ref = InstanceRef(result.host, **result.instance)
+            install = step_install_id(
+                home, result.host, org="local", project="default", capture=None, instance=ref,
+                profile=ref.profile, edition=ref.edition,
+            )
+            member = {
+                "scope": asdict(install.actor), "content_role": "contributor",
+                "governance_role": "manager" if result.host == "codex" else "none",
+            }
+            code, body = client.post("/v1/add_space_member", {**project, "member": member})
+            assert code in {200, 409}, body
+    finally:
+        store.revoke("fixture-owner")
+        store.close()
+
+
+def test_codex_mcp_writes_only_to_the_portal_that_connected_it(service, tmp_path, monkeypatch):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    selected, discovery = service
+    other = MemoryHome(tmp_path / "other-memory")
+    init_home(other, document_root=tmp_path / "other-documents", model=ModelSettings())
+    _local_only(other.service_config)
+    # The default directory points to a different live instance.
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(other.root))
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    codex.mkdir()
+    config = codex / "config.toml"
+    config.write_text('model = "keep"\n', encoding="utf-8")
+
+    marker = f"portal routing test {uuid4()}"
+    scope = {"org": "local", "space": "default"}
+    with running_service(other, tmp_path / "other-resident.log") as other_discovery:
+        assert discovery.port != other_discovery.port
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(operator_url(selected))
+        other_browser = Browser(f"http://127.0.0.1:{other_discovery.port}")
+        give_test_clients_membership(selected, discovery)
+
+        cards = browser.perform("scan")
+        codex_card = browser.perform("connect", target=cards["codex", ""]["target"])["codex", ""]
+        assert codex_card["status"] == "connected"
+        verified = browser.perform("verify", target=codex_card["verify_target"])["codex", ""]
+        assert verified["status"] == "connected"
+
+        install_id = codex_card["target"]
+        writer = _load_install(selected, install_id).actor
+        give_test_clients_membership(other, other_discovery, reader=writer)
+        other_token = issue_token()
+        tokens = LocalTokenStore(str(other.data_dir / "tokens.db"))
+        try:
+            tokens.register("test-reader", token_digest(other_token), writer, Role.USER)
+        finally:
+            tokens.close()
+        other_client = ServiceClient(other_discovery, other_token)
+        other_browser.bootstrap(other_client.portal_url())
+        control = f"other instance control {uuid4()}"
+        code, result = other_client.post("/v1/add", {"content": control, "scope": scope})
+        assert code == 200, result
+
+        launch = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]["jiuwen-memory"]
+        assert launch["env"]["JIUWEN_MEMORY_HOME"] == str(selected.root.resolve())
+        launch["env"].update(
+            AGENT_MEMORY_URL=other_browser.base, AGENT_MEMORY_API_KEY=other_token,
+        )
+
+        async def write_memory(stderr):
+            async with asyncio.timeout(30):
+                async with stdio_client(StdioServerParameters(**launch), errlog=stderr) as streams:
+                    async with ClientSession(*streams) as mcp:
+                        await mcp.initialize()
+                        result = await mcp.call_tool(
+                            "agent_memory_add", {"content": marker, "scope": scope}
+                        )
+                        assert not result.isError, result.content
+                        payload = json.loads(result.content[0].text)
+                        assert isinstance(payload, list) and payload, payload
+
+        with (tmp_path / "codex-mcp.log").open("w", encoding="utf-8") as stderr:
+            asyncio.run(write_memory(stderr))
+
+        # A personal Portal session can query the installation's writes as their author.
+        token = (selected.installs_dir / install_id / "token").read_text().strip()
+        selected_reader = Browser(browser.base)
+        selected_reader.bootstrap(ServiceClient(discovery, token).portal_url())
+
+        for current, expected, absent in (
+            (selected_reader, marker, control), (other_browser, control, marker),
+        ):
+            status, result = current.call("list", {"extensions": {"personal": {}}})
+            assert status == 200, result
+            items = json.dumps(result["items"])
+            assert expected in items and absent not in items, result
+
+
+def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_path, capsys):
+    home, discovery = service
+    base = f"http://127.0.0.1:{discovery.port}"
+    browser = Browser(base)
+    assert cli.main(["portal", "--home", str(home.root)]) == 0
+    url = capsys.readouterr().out.strip()
+    assert urlsplit(url).query == "tab=agents"
+    with browser.opener.open(url.split("#", 1)[0], timeout=5) as page:
+        assert page.status == 200 and b'id="tab-agents"' in page.read()
+    browser.bootstrap(url)
+
+    start = browser.agents()
+    assert start["availability"] == "ready" and not start["scanned"]
+    assert len(start["clients"]) == 6
+    assert set(card["status"] for card in start["clients"]) == {"unscanned"}
+    route = "/v1/agent_connections"
+    # These route and credential checks reject requests before reading their body.
+    assert browser.post(route, None, Origin="http://other.invalid")[0] == 404
+    assert Browser(base).post(route, None, **{"X-Memory-Portal-Browser": "1"})[0] == 401
+
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    codex.mkdir()
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    hermes = tmp_path / "JIUWEN_HERMES_HOME" / "profiles" / "work"
+    hermes.mkdir(parents=True)
+    (hermes / "config.yaml").write_text("model: keep\n", encoding="utf-8")
+    cards = browser.perform("scan")
+    assert not load_scan_grant(home).allowed
+    assert not (home.run_dir / "agent-discovery.json").exists()
+    assert cards["hermes", "default"]["status"] == "missing"
+    assert cards["hermes", "work"]["status"] == "available"
+    assert not (tmp_path / "JIUWEN_DSH_HOME").exists()
+
+    give_test_clients_membership(home, discovery)
+    cards = browser.perform("connect", target=cards["codex", ""]["target"])
+    install_id = cards["codex", ""]["target"]
+    assert cards["codex", ""]["status"] == "connected"
+    assert cards["hermes", "work"]["status"] == "available"
+    assert not load_scan_grant(home).allowed
+    assert {"UserPromptSubmit", "Stop"} <= json.loads((codex / "hooks.json").read_bytes())[
+        "hooks"
+    ].keys()
+    assert "mcp_servers.jiuwen-memory" in (codex / "config.toml").read_text()
+    token = (home.installs_dir / install_id / "token").read_text().strip()
+    ordinary = Browser(base)
+    ordinary.bootstrap(ServiceClient(discovery, token).portal_url())
+    assert ordinary.agents()["availability"] == "unbound"
+    assert ordinary.post(route, {"action": "scan"})[0] == 403
+    assert Browser(base).post(route, None, Authorization=f"Bearer {token}")[0] == 404
+
+    cards = browser.perform("disconnect", target=install_id)
+    assert cards["codex", ""]["status"] == "disconnected"
+    assert (codex / "config.toml").read_text().strip() == 'model = "keep"'
+    cards = browser.perform("connect", target=cards["codex", ""]["target"])
+    assert cards["codex", ""]["target"] == install_id
+    assert (home.installs_dir / install_id / "token").read_text().strip() != token
+    assert Browser(base).post("/portal/api/launch", None, Authorization=f"Bearer {token}")[0] == 401
+    profiles = tmp_path / "JIUWEN_DSH_HOME" / "profiles"
+    dsh = tmp_path / ("dsh.cmd" if os.name == "nt" else "dsh")
+    dsh.touch(mode=0o755)
+    for profile in ("desktop", "dsh-tui"):
+        (profiles / profile).mkdir(parents=True)
+        (profiles / profile / "cordis.yml").write_text("[]\n", encoding="utf-8")
+    community = tmp_path / "JIUWEN_WORKBUDDY_HOME"
+    community.mkdir()
+    (community / "USER.md").touch()
+    enterprise = tmp_path / "JIUWEN_CODEBUDDY_HOME"
+    enterprise.mkdir()
+    enterprise_mcp = enterprise / ".mcp.json"
+    fallback_mcp = enterprise / "mcp.json"
+    fallback_config = b'{\n  "mcpServers": {"fallback": {"command": "keep"}}\n}\n'
+    fallback_mcp.write_bytes(fallback_config)
+    original = {"mcpServers": {"other": {"command": "keep"}}}
+    enterprise_mcp.write_text(json.dumps(original), encoding="utf-8")
+    (hermes.parent.parent / "memories").mkdir()
+    give_test_clients_membership(home, discovery)
+    cards = browser.perform("enable")
+    assert browser.agents()["auto_connect"]
+    assert cards["codex", ""]["status"] == "connected"
+    assert cards["hermes", "work"]["status"] == "connected"
+    assert len(cards) == 7 and all(c["status"] == "connected" for c in cards.values())
+    for profile in ("desktop", "dsh-tui"):
+        assert (
+            cards["dsh", profile]["target"] in (profiles / profile / "cordis.patch.yml").read_text()
+        )
+    assert (community / "mcp.json").is_file()
+    enterprise_id = cards["workbuddy", "enterprise"]["target"]
+    assert enterprise_id in enterprise_mcp.read_text()
+    assert fallback_mcp.read_bytes() == fallback_config
+    assert "jiuwen-memory" in yaml.safe_load((hermes / "config.yaml").read_text())["mcp_servers"]
+    root_config = hermes.parent.parent / "config.yaml"
+    assert cards["hermes", "default"]["target"] in root_config.read_text()
+    hermes_install = home.installs_dir / cards["hermes", "work"]["target"] / "install.json"
+    assert not json.loads(hermes_install.read_bytes())["sync"]
+    cards = browser.perform("disconnect", target=cards["hermes", "work"]["target"])
+    assert cards["hermes", "work"]["status"] == "disconnected"
+    assert cards["hermes", "default"]["target"] in root_config.read_text()
+    cards = browser.perform("enable")
+    assert cards["hermes", "work"]["status"] == "disconnected"
+    assert not browser.agents("disable")["auto_connect"]
+    cards = browser.perform("connect", target=cards["hermes", "work"]["target"])
+    assert cards["codex", ""]["status"] == cards["hermes", "work"]["status"] == "connected"
+    assert not load_scan_grant(home).dismissed
+    browser.perform("disconnect", target=enterprise_id)
+    assert json.loads(enterprise_mcp.read_bytes()) == original
+    assert fallback_mcp.read_bytes() == fallback_config
+
+
+def test_operator_connects_dsh_terminal_added_after_default_cli_install(service, tmp_path, capsys):
+    home, discovery = service
+    profiles = tmp_path / "JIUWEN_DSH_HOME" / "profiles"
+    desktop = profiles / "desktop"
+    desktop.mkdir(parents=True)
+    (desktop / "cordis.yml").write_text("[]\n", encoding="utf-8")
+    assert cli.main(["connect", "dsh", "--yes", "--home", str(home.root)]) == 0
+    capsys.readouterr()
+    desktop_patch = (desktop / "cordis.patch.yml").read_bytes()
+
+    terminal = profiles / "dsh-tui"
+    terminal.mkdir()
+    (terminal / "cordis.yml").write_text("[]\n", encoding="utf-8")
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    assert cli.main(["portal", "--home", str(home.root)]) == 0
+    browser.bootstrap(capsys.readouterr().out.strip())
+    # Upgrade a pre-verification installation without reinstalling or rotating its token.
+    record_path = next(home.installs_dir.glob("*/install.json"))
+    record = json.loads(record_path.read_bytes())
+    del record["mcp_check"]
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    token_path = record_path.with_name("token")
+    token = token_path.read_bytes()
+    cards = browser.perform("scan")
+    desktop_id = cards["dsh", "desktop"]["target"]
+    assert cards["dsh", "desktop"]["status"] == "unverified"
+    assert desktop_id.encode() in desktop_patch
+    patch_file = desktop / "cordis.patch.yml"
+    original = yaml.safe_load(desktop_patch)
+    original[0]["insert"][0]["config"]["args"] = ["-m", "other_module"]
+    patch_file.write_text(yaml.safe_dump(original), encoding="utf-8")
+    cards = browser.perform("verify", target=desktop_id,
+                            expected_issues=["connect_failed:dsh:mcp_config_changed"])
+    assert cards["dsh", "desktop"]["status"] == "failed"
+    assert cards["dsh", "desktop"]["issue"] == "mcp_config_changed"
+    patch_file.write_bytes(desktop_patch)
+    cards = browser.perform("verify", target=desktop_id)
+    assert cards["dsh", "desktop"]["status"] == "connected"
+    assert token_path.read_bytes() == token and patch_file.read_bytes() == desktop_patch
+    assert cards["dsh", "dsh-tui"]["status"] == "available"
+
+    cards = browser.perform("connect", target=cards["dsh", "dsh-tui"]["target"])
+    terminal_id = cards["dsh", "dsh-tui"]["target"]
+    assert cards["dsh", "dsh-tui"]["status"] == "connected"
+    assert terminal_id != desktop_id and terminal_id in (terminal / "cordis.patch.yml").read_text()
+    assert (desktop / "cordis.patch.yml").read_bytes() == desktop_patch
+
+
+def test_operator_and_background_scan_use_native_homes(service, tmp_path, monkeypatch, capsys):
+    home, discovery = service
+    codex, hermes = tmp_path / "native-codex", tmp_path / "native-hermes"
+    dsh, workbuddy = tmp_path / "native-dsh", tmp_path / "native-workbuddy"
+    for override, native, directory in (
+        ("JIUWEN_CODEX_HOME", "CODEX_HOME", codex),
+        ("JIUWEN_HERMES_HOME", "HERMES_HOME", hermes),
+        ("JIUWEN_DSH_HOME", "DSH_HOME", dsh),
+        ("JIUWEN_WORKBUDDY_HOME", "WORKBUDDY_CONFIG_DIR", workbuddy),
+    ):
+        directory.mkdir()
+        monkeypatch.delenv(override)
+        monkeypatch.setenv(native, str(directory))
+    (codex / "auth.json").write_text("{}", encoding="utf-8")
+    (hermes / "config.yaml").write_text("model: offline\n", encoding="utf-8")
+    (dsh / "profiles" / "desktop").mkdir(parents=True)
+    (workbuddy / "settings.json").write_text("{}", encoding="utf-8")
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    assert cli.main(["portal", "--home", str(home.root)]) == 0
+    browser.bootstrap(capsys.readouterr().out.strip())
+    cards = browser.perform("scan")
+    expected = {
+        ("codex", ""): codex / "config.toml",
+        ("hermes", "default"): hermes / "config.yaml",
+        ("dsh", "desktop"): dsh / "profiles" / "desktop" / "cordis.patch.yml",
+        ("workbuddy", "community"): workbuddy / "mcp.json",
+    }
+    assert all(cards[key]["status"] == "available" for key in expected)
+
+    cli_home = ["--home", str(home.root)]
+    assert cli.main(["scan", "auto-connect", "off", *cli_home]) == 0
+    assert cli.main(["scan", "run", "--yes", *cli_home]) == 0
+    assert cli.main(["scan", "auto-connect", "on", *cli_home]) == 0
+    result = subprocess.run(
+        [sys.executable, "-m", "jiuwen_memory_entry.local.cli", "scan", "run",
+         "--background", *cli_home],
+        env=service_env(home), stdin=subprocess.DEVNULL, capture_output=True, timeout=90,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    cards = browser.perform("scan")
+    for key, path in expected.items():
+        assert cards[key]["status"] == "connected", key
+        assert cards[key]["target"] in path.read_text(encoding="utf-8")

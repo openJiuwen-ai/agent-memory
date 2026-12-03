@@ -7,5 +7,5 @@
 和同一套已装配内核，自身不含业务逻辑，只做 MCP 协议（JSON-RPC over stdio /
 Streamable HTTP）与内核 verb 之间的翻译（A §15「一个内核，多形态接入」）。
 
-需要 mcp SDK：``pip install ".[mcp]"``。
+基础包包含 MCP SDK。
 """

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from jiuwen_memory_entry.local.turns import Selection, TurnKey, TurnStore
@@ -11,6 +13,7 @@ pytestmark = pytest.mark.unit
 KEY = TurnKey(connector="c1", project="p1", host_session_id="s1", turn_id="t1")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX owner/group mode bits")
 def test_turn_store_is_owner_only(tmp_path):
     path = tmp_path / "turns.db"
     TurnStore(path)

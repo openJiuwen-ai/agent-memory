@@ -6,7 +6,7 @@
 | --- | --- |
 | 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-03 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
@@ -375,6 +375,8 @@ supported_in_conditions 由已确认 `supports` 关系提升其语义 target 的
 
 ## 本机服务的接续策略与只读回执（本机记忆服务 F17）
 
+本机连接按客户端实例续租和释放服务。多个使用同一安装身份的 SDK 客户端各自持有租约，关闭其中一个时，其他实例可以继续使用服务。
+
 本机服务（本机记忆服务 F17）新增 `admin_manage_tasks`（默认关闭）与 `self_bind`（默认开启，与现行接续端口一致）两个开关；既有 SDK / HTTP 部署不配置时行为不变。
 
 - `TaskPolicy.self_bind`（模板 `memory_api.continuity.self_bind`）：连接可为**自己的连接名**
@@ -498,7 +500,9 @@ Registry 修改的读改写仍由同一实例锁保护，不允许通过调大�
 调用方需要读到某次写入时须先等待该写入完成，不能依赖读写入队顺序。
 最后使用者释放且已提交操作实际结束后才关闭 runtime；关闭期间新申请等待，关闭失败的实例禁止复用。
 符合 S02 条件的 SDK 文档 Runtime 按 Markdown 目录和 SQLite 索引共用 Portal。
-共用 Runtime 的 Provider 在配置页对应同一个 `instance_id`。其他接续 SDK 的本地 Portal
+共用 Runtime 的 Provider 在配置页对应同一个 `instance_id`。服务内可重载的 Runtime 重建
+HTTP 表面时，必须复用同一个浏览器会话注册表和 cookie 身份；只有服务进程真正退出时才清空会
+话。其他接续 SDK 的本地 Portal
 跟随 Runtime 的共享生命周期。每个 Provider 签发的浏览器授权
 绑定该 Provider 自己的可信安全上下文来源。签发链接和处理请求时，来源的认证主体须与
 Provider 取得 Runtime 时相同。每次请求还要复核角色、凭据及委托权限。Provider 退出时撤销

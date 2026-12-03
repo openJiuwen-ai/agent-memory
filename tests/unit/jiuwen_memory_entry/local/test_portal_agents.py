@@ -1,0 +1,481 @@
+"""The browser catalog, scan consent and per-instance selection."""
+
+import json
+import subprocess
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from jiuwen_memory.api import ConflictError, PermissionDeniedError, Scope, ValidationError
+from jiuwen_memory_entry.local import http_agents, install, portal_agents
+from jiuwen_memory_entry.local.home import MemoryHome, resolve_home
+from jiuwen_memory_entry.local.hosts.codex import CodexMcpWriter
+from jiuwen_memory_entry.local.hosts.dsh import DshMcpWriter
+from jiuwen_memory_entry.local.install import (
+    STATE_CONNECTED,
+    Installation,
+    InstanceRef,
+    _entry_record,
+    _host_install,
+    _load_install,
+    _write_record,
+    select_installation,
+)
+from jiuwen_memory_entry.local.portal_catalog import (
+    client_cards,
+    probe_target,
+    read_snapshot,
+    save_snapshot,
+)
+from jiuwen_memory_entry.local.scan import (
+    HOST_HOME_VARIABLES,
+    ScanGrant,
+    instance_key,
+    save_scan_grant,
+)
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    memory = MemoryHome(tmp_path / "service")
+    memory.run_dir.mkdir(parents=True)
+    memory.service_config.write_text("{}", encoding="utf-8")
+    return memory
+
+
+def test_catalog_before_and_after_scan(home, tmp_path, monkeypatch):
+    initial = portal_agents.public_status()
+    base = [(c["host"], c["variant"]) for c in initial["clients"]]
+    assert base == [
+        ("codex", ""),
+        ("dsh", "desktop"),
+        ("dsh", "dsh-tui"),
+        ("hermes", "default"),
+        ("workbuddy", "community"),
+        ("workbuddy", "enterprise"),
+    ]
+    assert all(c["status"] == "unscanned" and not c["target"] for c in initial["clients"])
+    (tmp_path / "JIUWEN_CODEX_HOME").mkdir()  # no markers
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    snapshot = portal_agents.run_action(home, "scan", "")["snapshot"]
+    assert len(client_cards(snapshot, [])) == len(base)
+    assert all(c["status"] == "missing" and not c["target"] for c in client_cards(snapshot, []))
+    (tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop").mkdir(parents=True)
+    snapshot = portal_agents.run_action(home, "scan", "")["snapshot"]
+    desktop, terminal = [c for c in client_cards(snapshot, []) if c["host"] == "dsh"]
+    assert desktop["status"] == "available" and desktop["target"] and not desktop["hooks"]
+    assert terminal["status"] == "missing" and not terminal["target"]
+    assert not read_snapshot(home) and not (home.root / "scan.json").exists()
+    assert not list(home.installs_dir.glob("*/install.json"))
+
+
+@pytest.mark.parametrize(
+    ("edition", "evidence"),
+    [
+        ("community", "USER.md"), ("community", "workbuddy.db"), ("enterprise", "SOUL.md"),
+    ],
+)
+def test_workbuddy_user_data_enables_only_its_edition(home, tmp_path, edition, evidence):
+    community = tmp_path / "JIUWEN_WORKBUDDY_HOME"
+    enterprise = tmp_path / "JIUWEN_CODEBUDDY_HOME"
+    # Community 5.11.3 also leaves these directories in the enterprise location.
+    (enterprise / "diagnostics").mkdir(parents=True)
+    (enterprise / "logs").mkdir()
+    (community / "memory").mkdir(parents=True)
+    marker = (community if edition == "community" else enterprise) / evidence
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    result = portal_agents.run_action(home, "scan", "")
+    cards = {
+        c["variant"]: c for c in client_cards(result["snapshot"], []) if c["host"] == "workbuddy"
+    }
+    assert cards[edition]["status"] == "available" and cards[edition]["target"]
+    other = "enterprise" if edition == "community" else "community"
+    assert cards[other]["status"] == "missing"
+    assert not (community / "mcp.json").exists() and not (enterprise / "mcp.json").exists()
+
+
+def test_disconnection_reconnects_only_the_selected_profile(home, monkeypatch, tmp_path):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    for name in ("one", "two"):
+        directory = root / "profiles" / name
+        directory.mkdir(parents=True)
+        (directory / "config.yaml").touch()
+    old = Installation(
+        "old-one",
+        "hermes",
+        "old-one",
+        Scope(org="local", agent="one"),
+        "default",
+        profile="one",
+        state="disconnected",
+        instance=InstanceRef("hermes", str(root), profile="one"),
+    )
+    _write_record(home, old)
+    snapshot = portal_agents.run_action(home, "scan", "")["snapshot"]
+    cards = {c["variant"]: c for c in client_cards(snapshot, [old]) if c["host"] == "hermes"}
+    assert cards["one"]["status"] == "disconnected" and cards["two"]["status"] == "available"
+    calls = []
+
+    def connect(_home, host, **options):
+        calls.append((host, options))
+        return install.ConnectResult("new-one", "complete", "connected")
+
+    monkeypatch.setattr(install, "connect", connect)
+    assert not portal_agents.run_action(home, "connect", cards["one"]["target"])["issues"]
+    ((host, options),) = calls
+    assert host == "hermes" and options["profile"] == "one" and options["hooks"] is None
+    assert not portal_agents.load_scan_grant(home).allowed
+    assert portal_agents.load_scan_grant(home).included == (
+        instance_key("hermes", {"config_root": str(root), "profile": "one"}),
+    )
+    (root / "profiles" / "two" / "config.yaml").unlink()
+    assert portal_agents.run_action(home, "connect", cards["two"]["target"])["issues"] == [
+        "target_changed"
+    ]
+    assert len(calls) == 1
+
+
+def test_install_in_another_root_cannot_capture_a_new_connection(home, tmp_path, monkeypatch):
+    a = str(tmp_path / "first")
+    second = tmp_path / "JIUWEN_CODEX_HOME"
+    second.mkdir()
+    (second / "config.toml").touch()
+    b = str(second)
+    old = Installation(
+        "old",
+        "codex",
+        "old",
+        Scope(org="local", agent="old"),
+        "default",
+        state=STATE_CONNECTED,
+        instance=InstanceRef("codex", a),
+    )
+    with monkeypatch.context() as original:
+        original.setenv("JIUWEN_CODEX_HOME", a)
+        entry, = CodexMcpWriter.merge(_host_install(home, old))
+    old = replace(old, entries=[_entry_record(entry)])
+    _write_record(home, old)
+    snapshot = {"at": 1, "instances": [{"host": "codex", "instance": {"config_root": b}}]}
+    cards = [c for c in client_cards(snapshot, [old]) if c["host"] == "codex"]
+    assert {(c["status"], c["target"], c["label"]) for c in cards} == {
+        ("unverified", "old", "first"),
+        ("available", probe_target("codex", {"config_root": b}), second.name),
+    }
+    assert a not in json.dumps(cards) and b not in json.dumps(cards)
+
+    def offline(_home):
+        raise RuntimeError("no service in this unit test")
+
+    monkeypatch.setattr(install.discovery_module, "ensure_service", offline)
+    result = portal_agents.run_action(home, "connect", probe_target("codex", {"config_root": b}))
+    assert result["issues"] == ["connect_failed:codex"]
+    assert not (home.installs_dir / "old" / "token").exists()
+    new_install = select_installation(home, "codex", instance=InstanceRef("codex", b))
+    assert new_install is not None and new_install.install_id != "old"
+
+    home.data_dir.mkdir(exist_ok=True)
+    selected = next(c for c in cards if c["label"] == "first")
+    assert not portal_agents.run_action(home, "disconnect", selected["target"])["issues"]
+    assert not entry.path.exists() and (second / "config.toml").read_bytes() == b""
+    stored = _load_install(home, "old")
+    assert stored.state == "disconnected" and stored.entries == []
+
+
+def test_snapshot_accepts_new_fields_and_skips_only_unusable_instances(home):
+    instances = [
+        {"host": "codex", "instance": {"config_root": "/a", "future": {"value": 1}}},
+        None, {"host": "hermes", "instance": {"config_root": []}},
+        {"host": "dsh", "instance": {"config_root": "/b", "profile": []}},
+    ]
+    snapshot = {"at": 1, "instances": instances}
+    save_snapshot(home, snapshot)
+    cards = client_cards(read_snapshot(home), [])
+    (available,) = [c for c in cards if c["status"] == "available"]
+    assert available["target"] == probe_target("codex", {"config_root": "/a"})
+    path = home.run_dir / "agent-discovery.json"
+    path.write_text(json.dumps({"at": True, "instances": []}), encoding="utf-8")
+    assert read_snapshot(home) == {}
+
+
+def test_failed_http_reconnect_persists_mcp_only_policy(tmp_path, monkeypatch):
+    home = MemoryHome(tmp_path / "http-state")
+    http = http_agents.HttpAgentTarget(8137, Scope(org="local", user="tester"))
+    http.prepare_home(home)
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(codex))
+    codex.mkdir()
+    (codex / "config.toml").touch()
+    ref = InstanceRef("codex", str(codex.resolve()))
+    previous = Installation(
+        "old-codex", "codex", "old-codex", Scope(org="local", agent="old-codex"),
+        "default", state="disconnected", instance=ref, hooks=True,
+    )
+    _write_record(home, previous)
+
+    def fail_bridge(*_args, **_kwargs):
+        raise install.BridgeCheckError("mcp_missing")
+
+    monkeypatch.setattr(http_agents, "step_hosts", fail_bridge)
+    target = probe_target("codex", {"config_root": ref.config_root})
+    assert portal_agents.run_action(home, "connect", target, http)["issues"] == [
+        "connect_failed:codex:mcp_missing",
+    ]
+    stored = _load_install(home, previous.install_id)
+    assert stored is not None and stored.mcp_check == "mcp_missing"
+    assert stored.hooks is False and stored.capture == "off"
+
+
+def test_catalog_selects_newest_failed_install(tmp_path):
+    root = str(tmp_path)
+    old = Installation(
+        "old", "codex", "old", Scope(org="local", agent="old"), "default",
+        instance=InstanceRef("codex", root), created_at=1, mcp_check="mcp_missing",
+    )
+    newer = replace(old, install_id="new", created_at=2, mcp_check="mcp_timeout")
+    snapshot = {"at": 1, "instances": [{"host": "codex", "instance": {"config_root": root}}]}
+    card = next(card for card in client_cards(snapshot, [old, newer]) if card["host"] == "codex")
+    assert (card["status"], card["issue"]) == ("failed", "mcp_timeout")
+
+
+def test_connect_reports_project_space_access_denied(home, tmp_path, monkeypatch):
+    root = tmp_path / "JIUWEN_CODEX_HOME"
+    root.mkdir()
+    (root / "config.toml").touch()
+    target = probe_target("codex", {"config_root": str(root.resolve())})
+    failure = install.ConnectResult(
+        "codex-test",
+        "incomplete",
+        message="Service refused membership", issue="project_space_denied",
+    )
+    monkeypatch.setattr(install, "connect", lambda *_args, **_kwargs: failure)
+
+    result = portal_agents.run_action(home, "connect", target)
+    assert result["issues"] == ["connect_failed:codex:project_space_denied"]
+
+
+def test_status_checks_access_before_reading_local_state(home, tmp_path):
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: False)
+    assert manager.request({}, None) == portal_agents.public_status()
+    with pytest.raises(PermissionDeniedError):
+        manager.request({"action": "enable"}, None)
+    with pytest.raises(PermissionDeniedError):
+        manager.request({"action": "verify", "target": "old"}, None)
+    assert not (home.root / "scan.json").exists()
+    manager = portal_agents.PortalAgentConnections(MemoryHome(tmp_path / "absent"), lambda *_: True)
+    status = manager.request({}, None)
+    assert status["availability"] == "uninitialized" and status["document_root"]
+    with pytest.raises(ConflictError):
+        manager.request({"action": "enable"}, None)
+    manager.request({"action": "disable"}, None)
+    assert not manager.home.root.exists()
+    invalid = ({"action": "scan", "initialize": True}, {"action": "enable", "initialize": "yes"})
+    for payload in invalid:
+        with pytest.raises(ValidationError):
+            manager.request(payload, None)
+    with pytest.raises(ValidationError):
+        portal_agents.portal_action({"action": "connect", "target": "anything", "path": "override"})
+
+
+def test_legacy_shared_dsh_install_cannot_disconnect_a_sibling():
+    both = Installation(
+        "old-dsh",
+        "dsh",
+        "old-dsh",
+        Scope(org="local", agent="dsh"),
+        "default",
+        state=STATE_CONNECTED,
+        instance=InstanceRef("dsh", "/dsh"),
+    )
+    cards = [c for c in client_cards({}, [both]) if c["host"] == "dsh"]
+    assert [(c["variant"], c["status"], c["target"], c["verify_target"]) for c in cards] == [
+        ("desktop", "unverified", None, "old-dsh"),
+        ("dsh-tui", "unverified", None, "old-dsh"),
+    ]
+
+
+@pytest.mark.parametrize("custom_home", [False, True])
+def test_old_desktop_retries_with_original_settings(tmp_path, monkeypatch, custom_home):
+    for key in ("HOME", "USERPROFILE", "LOCALAPPDATA"):
+        monkeypatch.setenv(key, str(tmp_path))
+    if custom_home:
+        monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "custom-home"))
+    else:
+        monkeypatch.delenv("JIUWEN_MEMORY_HOME", raising=False)
+    home = resolve_home()
+    home.run_dir.mkdir(parents=True)
+    home.service_config.write_text("{}", encoding="utf-8")
+    root = tmp_path / "dsh"
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    desktop = root / "profiles" / "desktop"
+    desktop.mkdir(parents=True)
+    record = Installation(
+        "dsh-old", "dsh", "dsh-old", Scope(org="local", agent="dsh-old"), "default",
+        profile="desktop", state=STATE_CONNECTED, hooks=False,
+        instance=InstanceRef("dsh", str(root), profile="desktop"),
+    )
+    _write_record(home, record)
+    original = replace(_host_install(home, record), memory_home="")
+    DshMcpWriter().merge(original)
+    config = desktop / "cordis.patch.yml"
+    before = config.read_bytes()
+    monkeypatch.setattr(install.discovery_module, "ensure_service", lambda _: None)
+    has_sdk = False
+
+    def check(launch, directory):
+        assert launch == original and directory == home.run_dir
+        if not has_sdk:
+            raise install.BridgeCheckError("mcp_missing")
+
+    monkeypatch.setattr(install, "check_bridge", check)
+
+    def card():
+        status = portal_agents.PortalAgentConnections(home, lambda *_: True).request({}, None)
+        return next(c for c in status["clients"] if c["variant"] == "desktop")
+
+    assert card()["status"] == "unverified"
+    assert portal_agents.run_action(home, "verify", record.install_id)["issues"] == [
+        "connect_failed:dsh:mcp_missing"
+    ]
+    assert (card()["status"], card()["issue"]) == ("failed", "mcp_missing")
+    has_sdk = True
+    assert not portal_agents.run_action(home, "verify", record.install_id)["issues"]
+    assert card()["status"] == "connected" and config.read_bytes() == before
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path / "moved"))
+    assert portal_agents.run_action(home, "verify", record.install_id)["issues"] == [
+        "connect_failed:dsh:mcp_config_changed"
+    ]
+    assert card()["status"] == "failed"
+
+
+def test_enable_on_empty_machine_starts_service_and_records_scan(home, monkeypatch):
+    starts = []
+    monkeypatch.setattr("jiuwen_memory_entry.local.discovery.ensure_service", starts.append)
+    save_scan_grant(home, ScanGrant(allowed=True, auto_connect=True))
+    result = portal_agents.run_action(home, "enable", "")
+    assert starts == [home] and result["snapshot"]["instances"] == []
+    assert read_snapshot(home) == result["snapshot"]
+
+
+def test_worker_failure_releases_busy_and_disable_wins(home, monkeypatch):
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+    workers = []
+    monkeypatch.setattr("threading.Thread.start", lambda worker: workers.append(worker))
+    assert manager.request({"action": "enable"}, None)["busy"]
+    assert manager.request({}, None)["auto_connect"]
+    with pytest.raises(ConflictError):
+        manager.request({"action": "scan"}, None)
+    assert not manager.request({"action": "disable"}, None)["auto_connect"]
+    assert not portal_agents.run_action(home, "enable", "")["issues"]
+    monkeypatch.setattr("subprocess.run", lambda *args, **kw: SimpleNamespace(stdout=b"{}"))
+    (worker,) = workers
+    worker.run()
+    result = manager.request({}, None)
+    assert result["issues"] == ["worker_failed"] and not result["busy"]
+    with pytest.raises(ConflictError):
+        manager.request({"action": "disconnect", "target": "../other"}, None)
+    assert manager.request({}, None)["issues"] == ["worker_failed"]
+
+
+@pytest.mark.parametrize("failure", ["exit", "json", "issue"])
+def test_worker_logs_bounded_stderr_without_returning_it(home, monkeypatch, caplog, failure):
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+
+    def run(args, *, stdout, stderr, **kwargs):
+        stderr.write(b"ValueError: prior error\n" + b"x" * 3000)
+        stderr.write(b"\nOSError: [WinError 5] private-path-or-token\n")
+        if failure == "exit":
+            raise subprocess.CalledProcessError(3, args)
+        stdout.write(b"?" if failure == "json" else b'{"issues":["connect_failed:codex"]}')
+
+    monkeypatch.setattr(portal_agents.subprocess, "run", run)
+    monkeypatch.setattr("threading.Thread.start", lambda worker: worker.run())
+    expected = "connect_failed:codex" if failure == "issue" else "worker_failed"
+    assert manager.request({"action": "scan"}, None)["issues"] == [expected]
+    assert "OSError [WinError 5]" in caplog.text
+    assert "prior error" not in caplog.text and "private-path-or-token" not in caplog.text
+
+
+def test_unavailable_worker_thread_returns_an_issue_and_releases_busy(home, monkeypatch):
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+
+    def exhausted(_thread):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr("threading.Thread.start", exhausted)
+    status = manager.request({"action": "scan"}, None)
+    assert status["issues"] == ["worker_failed"] and not status["busy"]
+
+
+def test_worker_deadline_releases_slot_for_a_real_rescan(home, monkeypatch):
+    import time
+
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+
+    def scan():
+        state = manager.request({"action": "scan"}, None)
+        deadline = time.monotonic() + 20
+        while state["busy"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+            state = manager.request({}, None)
+        assert not state["busy"]
+        return state
+
+    monkeypatch.setattr(portal_agents, "_WORKER_TIMEOUT", 0.001)
+    assert scan()["issues"] == ["worker_timeout"]
+    monkeypatch.setattr(portal_agents, "_WORKER_TIMEOUT", 15)
+    state = scan()
+    assert state["scanned"] and state["issues"] == []
+
+
+@pytest.mark.parametrize("contents", ["broken", '["other"]', '{"JIUWEN_CODEX_HOME": 42}'])
+def test_invalid_operator_directories_do_not_fall_back_to_process_home(home, contents):
+    path = home.run_dir / "portal-operator/host-homes.json"
+    path.parent.mkdir()
+    path.write_text(contents, encoding="utf-8")
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True, operator_homes=True)
+    result = manager.request({"action": "enable"}, None)
+    assert result["issues"] == ["operator_homes_unavailable"]
+    assert not result["busy"] and not result["auto_connect"]
+
+
+def test_legacy_record_uses_recorded_config_path_and_does_not_claim_other_roots(tmp_path):
+    roots = [str(tmp_path / "a"), str(tmp_path / "b")]
+    old = Installation(
+        "old",
+        "codex",
+        "old",
+        Scope(org="local"),
+        "default",
+        state="disconnected",
+        entries=[{"path": str(tmp_path / "a/config.toml")}],
+    )
+    snapshot = {
+        "instances": [{"host": "codex", "instance": {"config_root": root}} for root in roots]
+    }
+    cards = [c for c in client_cards(snapshot, [old]) if c["host"] == "codex"]
+    assert [c["status"] for c in cards] == ["disconnected", "available"]
+    unknown = replace(old, entries=[])
+    codex = [c for c in client_cards(snapshot, [unknown]) if c["host"] == "codex"]
+    assert [c["status"] for c in codex] == ["available", "available"]
+
+
+def test_legacy_dsh_single_profile_remains_independent_after_disconnect(tmp_path):
+    path = tmp_path / "profiles/desktop/cordis.patch.yml"
+    old = Installation("old", "dsh", "old", Scope(org="local"), "default",
+                       state=STATE_CONNECTED, entries=[{"path": str(path)}])
+    (desktop,) = install.covered_instances(old)
+    assert desktop == InstanceRef("dsh", str(tmp_path), profile="desktop")
+    removed = replace(old, state="disconnected", instance=InstanceRef("dsh", str(tmp_path)),
+                      entries=[], disconnected_profiles=("desktop",))
+    snapshot = {"instances": [
+        {"host": "dsh", "instance": {"profile": p, "config_root": str(tmp_path)}}
+        for p in ("desktop", "dsh-tui")
+    ]}
+    rows = [c for c in client_cards(snapshot, [removed]) if c["host"] == "dsh"]
+    assert [row["status"] for row in rows] == ["disconnected", "available"]

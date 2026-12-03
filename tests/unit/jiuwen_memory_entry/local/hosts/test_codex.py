@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
-import tomllib
+import os
+import stat
+from dataclasses import replace
+from tomllib import loads as load_toml
 
 import pytest
 
@@ -93,25 +96,33 @@ def test_mcp_server_is_written_to_config_toml(tmp_path, monkeypatch):
     writer = CodexWriter()
     writer.merge(INSTALL)
     config = tmp_path / "codex" / "config.toml"
-    data = tomllib.loads(config.read_text(encoding="utf-8"))
+    data = load_toml(config.read_text(encoding="utf-8"))
     server = data["mcp_servers"]["jiuwen-memory"]
     assert server["env"]["JIUWEN_MEMORY_INSTALL"] == INSTALL.install_id
     assert server["args"][:1] == ["-m"]
     assert writer.verify(INSTALL)
 
 
-def test_mcp_config_merge_is_idempotent_and_preserves_other_servers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_mcp_config_merge_is_idempotent_and_preserves_other_servers(
+    tmp_path, monkeypatch, encoding,
+):
     monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
     config = tmp_path / "codex" / "config.toml"
     config.parent.mkdir(parents=True)
-    config.write_text('[mcp_servers.other]\ncommand = "other"\n', encoding="utf-8")
+    config.write_text(
+        '# existing server\n[mcp_servers.other]\ncommand = "other"\n', encoding=encoding,
+    )
     writer = CodexWriter()
     writer.merge(INSTALL)
     writer.merge(INSTALL)
     text = config.read_text(encoding="utf-8")
+    assert "# existing server" in text
     assert text.count("[mcp_servers.jiuwen-memory]") == 1
-    data = tomllib.loads(text)
+    data = load_toml(text)
     assert data["mcp_servers"]["other"]["command"] == "other"
+    config.write_text(text, encoding=encoding)
+    assert writer.verify(INSTALL)
 
 
 def test_mcp_config_rollback_removes_only_our_section(tmp_path, monkeypatch):
@@ -121,12 +132,23 @@ def test_mcp_config_rollback_removes_only_our_section(tmp_path, monkeypatch):
     config.write_text('[mcp_servers.other]\ncommand = "other"\n', encoding="utf-8")
     writer = CodexWriter()
     entries = writer.merge(INSTALL)
+    with config.open("a", encoding="utf-8") as handle:
+        handle.write('\n[mcp_servers.later]\ncommand = "keep"\n')
     kept = writer.rollback(INSTALL, entries)
     assert kept == []
-    data = tomllib.loads(config.read_text(encoding="utf-8"))
+    data = load_toml(config.read_text(encoding="utf-8"))
     assert "jiuwen-memory" not in data.get("mcp_servers", {})
     assert data["mcp_servers"]["other"]["command"] == "other"
+    assert data["mcp_servers"]["later"]["command"] == "keep"
     assert not writer.verify(INSTALL)
+
+
+def test_removed_mcp_file_is_already_clean(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
+    entry = CodexWriter.merge_mcp(INSTALL)
+    entry.path.unlink()
+    assert CodexWriter.rollback_mcp(INSTALL, [entry]) == []
+    assert not entry.path.exists()
 
 
 def test_mcp_config_escapes_windows_paths_and_install_ids(tmp_path, monkeypatch):
@@ -139,7 +161,7 @@ def test_mcp_config_escapes_windows_paths_and_install_ids(tmp_path, monkeypatch)
         interpreter=r"C:\Users\a b\python.exe",
     )
     CodexWriter().merge(install)
-    data = tomllib.loads((tmp_path / "codex" / "config.toml").read_text(encoding="utf-8"))
+    data = load_toml((tmp_path / "codex" / "config.toml").read_text(encoding="utf-8"))
     server = data["mcp_servers"]["jiuwen-memory"]
     assert server["command"] == r"C:\Users\a b\python.exe"
     assert server["env"]["JIUWEN_MEMORY_INSTALL"] == 'swarm-"quoted"'
@@ -150,15 +172,22 @@ def test_crlf_config_is_not_duplicated(tmp_path, monkeypatch):
     monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
     config = tmp_path / "codex" / "config.toml"
     config.parent.mkdir(parents=True)
-    config.write_bytes(
-        b'[mcp_servers.jiuwen-memory]\r\ncommand = "old"\r\n'
-    )
     writer = CodexWriter()
-    writer.merge(INSTALL)
-    writer.merge(INSTALL)
+    legacy = writer.merge_mcp(INSTALL)
+    original = (
+        config.read_text(encoding="utf-8")
+        .replace("[mcp_servers.jiuwen-memory]", '[mcp_servers."jiuwen-memory"]   # client tools')
+        .replace("\n", "\r\n")
+    )
+    config.write_bytes(original.encode())
+    updated = replace(INSTALL, memory_home=str(tmp_path / "service"))
+    writer.merge_mcp(updated)
+    writer.merge_mcp(updated)
+    assert legacy.created_file
     text = config.read_text(encoding="utf-8")
-    assert text.count("[mcp_servers.jiuwen-memory]") == 1, text
-    data = tomllib.loads(text)
+    assert "# client tools" in text
+    assert load_toml(text)["mcp_servers"]["jiuwen-memory"] == updated.mcp_server()
+    data = load_toml(text)
     assert data["mcp_servers"]["jiuwen-memory"]["env"]["JIUWEN_MEMORY_INSTALL"] == (
         INSTALL.install_id
     )
@@ -186,3 +215,64 @@ def test_hook_writer_verify_reports_false_on_a_broken_file(tmp_path, monkeypatch
     path.parent.mkdir(parents=True)
     path.write_text('{"hooks":', encoding="utf-8")
     assert CodexHookWriter.verify(INSTALL) is False
+
+
+@pytest.mark.parametrize(
+    "config_text",
+    [
+        '[mcp_servers."jiuwen-memory"]   # custom\ncommand = "custom"\n',
+        'mcp_servers = {"jiuwen-memory" = {command = "my-tool"}}\n',
+    ],
+)
+def test_foreign_named_server_is_preserved(tmp_path, monkeypatch, config_text):
+    from jiuwen_memory_entry.local.hosts import HostConfigConflict
+
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
+    path = tmp_path / "config.toml"
+    path.write_bytes(config_text.encode())
+    with pytest.raises(HostConfigConflict):
+        CodexWriter.merge_mcp(INSTALL)
+    assert path.read_bytes() == config_text.encode()
+
+
+def test_inline_server_table_keeps_other_entries(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
+    path = tmp_path / "config.toml"
+    path.write_text('mcp_servers = {other = {command = "keep"}} # note\n', encoding="utf-8")
+    writer = CodexWriter()
+    entry = writer.merge_mcp(INSTALL)
+    assert writer.verify_mcp(INSTALL)
+    assert writer.rollback_mcp(INSTALL, [entry]) == []
+    assert load_toml(path.read_text()) == {"mcp_servers": {"other": {"command": "keep"}}}
+    assert "# note" in path.read_text()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file mode bits")
+def test_writes_keep_host_file_permissions(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
+    path = tmp_path / "config.toml"
+    path.write_text('model = "keep"\n', encoding="utf-8")
+    path.chmod(0o600)
+    writer = CodexWriter()
+    entries = writer.merge(INSTALL)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE((tmp_path / "hooks.json").stat().st_mode) == 0o600
+    writer.rollback(INSTALL, entries)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only file attribute")
+def test_merge_read_only_config_leaves_no_temporary_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
+    path = tmp_path / "config.toml"
+    original = b'model = "keep"\n'
+    path.write_bytes(original)
+    path.chmod(stat.S_IREAD)
+    try:
+        with pytest.raises(PermissionError) as denied:
+            CodexWriter().merge_mcp(INSTALL)
+        assert denied.value.filename2 == str(path)
+        assert path.read_bytes() == original
+        assert set(tmp_path.iterdir()) <= {path, path.with_name("config.toml.lock")}
+    finally:
+        path.chmod(stat.S_IREAD | stat.S_IWRITE)

@@ -4288,6 +4288,7 @@ class _LocalClient(_HttpClient):
         base_url = "http://127.0.0.1:0"  # 占位：真实端口在 initialize() 里由发现文件解析
         super().__init__(base_url)
         self._install_id = install_id
+        self._lease_id = f"{install_id}:{uuid.uuid4().hex}"
         self._service = None
         self._turn_id = ""
         self.portal_available = False
@@ -4375,11 +4376,11 @@ class _LocalClient(_HttpClient):
 
     def lease(self) -> None:
         if self._service is not None:
-            self._service.lease(self._install_id)
+            self._service.lease(self._lease_id)
 
     def release(self) -> None:
         if self._service is not None:
-            self._service.release(self._install_id)
+            self._service.release(self._lease_id)
 
     async def close(self) -> None:
         self._service = None

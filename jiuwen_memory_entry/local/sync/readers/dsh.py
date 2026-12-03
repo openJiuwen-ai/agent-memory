@@ -3,20 +3,16 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
+from jiuwen_memory_entry.local.hosts.dsh import dsh_home
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
 from jiuwen_memory_entry.local.sync.readers import _source
 
 _VERSION = re.compile(r"session\.v(\d+)\.jsonl\.zstd$")
-
-
-def dsh_home() -> Path:
-    return Path(os.environ.get("JIUWEN_DSH_HOME", Path.home() / ".dsh"))
 
 
 def _text(event: dict) -> str:
