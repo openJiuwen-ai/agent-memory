@@ -428,7 +428,7 @@ def test_dynamic_evolver_supersedes_existing_via_llm_judge():
     dedup = _Dedup([(existing, 0.8)])
     registry = PromptRegistry.from_dict({"consolidate": {"episodic": "事件变化时替换旧记忆"}})
     llm = _ScriptedLLM(
-        [json.dumps({"decision": "supersede", "existing_id": "existing", "reason": "new"})]
+        [json.dumps({"decision": "supersede", "existing_id": "e1", "reason": "new"})]
     )
     candidate = _unit(
         "candidate",
@@ -472,7 +472,7 @@ def test_dynamic_evolver_update_empty_merge_falls_back_to_concatenation():
     registry = PromptRegistry.from_dict({"consolidate": {"episodic": "巩固判定"}})
     llm = _ScriptedLLM(
         [
-            json.dumps({"decision": "update", "existing_id": "existing", "reason": "补充"}),
+            json.dumps({"decision": "update", "existing_id": "e1", "reason": "补充"}),
             "",  # _merge_content 调用：LLM 200 但返回空串
         ]
     )
@@ -556,7 +556,7 @@ def test_dynamic_evolver_judge_routes_high_similarity_delta_to_llm():
     )
     llm = getattr(evolver, "_llm")
     llm.responses = [
-        json.dumps({"decision": "supersede", "existing_id": "existing", "reason": "月份更新"})
+        json.dumps({"decision": "supersede", "existing_id": "e1", "reason": "月份更新"})
     ]
 
     decision, existing_hit, similarity = getattr(evolver, "_judge")(candidate, [(existing, 0.95)])
@@ -679,7 +679,7 @@ def _dynamic_dedup(decision: str, existing_importance: str, candidate_importance
     kv = InMemoryKVStore()
     kv.insert(existing.scope, memory_key(existing.id), dumps(existing))
     storage = make_storage(kv=kv, graph=InMemoryGraphStore())
-    responses = [json.dumps({"decision": decision, "existing_id": "existing", "reason": "t"})]
+    responses = [json.dumps({"decision": decision, "existing_id": "e1", "reason": "t"})]
     if decision == "update":
         responses.append("合并事实")
     candidate = _unit(
@@ -741,7 +741,7 @@ def test_dynamic_evolver_merge_origin(decision, existing_origin, candidate_origi
     kv = InMemoryKVStore()
     kv.insert(existing.scope, memory_key(existing.id), dumps(existing))
     storage = make_storage(kv=kv, graph=InMemoryGraphStore())
-    responses = [json.dumps({"decision": decision, "existing_id": "existing", "reason": "t"})]
+    responses = [json.dumps({"decision": decision, "existing_id": "e1", "reason": "t"})]
     if decision == "update":
         responses.append("合并事实")
     candidate = _unit(

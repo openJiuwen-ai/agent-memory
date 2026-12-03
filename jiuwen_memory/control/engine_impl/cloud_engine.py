@@ -25,6 +25,7 @@ from jiuwen_memory.common.log import (
 from jiuwen_memory.common.security.privacy.base import PrivacyProtection
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
 from jiuwen_memory.common.type_def import (
+    SYSTEM_T_VALID_KEY,
     CandidateSource,
     Context,
     FilterExpr,
@@ -788,6 +789,7 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
 
         if patch.t_valid is None:
             new.temporal.t_valid = _now()
+            new.system_metadata[SYSTEM_T_VALID_KEY] = "true"
         self._supersede_unit(scope, old, new, new_index, new_pipeline)
         return new
 

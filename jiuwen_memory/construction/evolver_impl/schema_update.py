@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 
 from jiuwen_memory.common.errors import ConflictError, PartialFailureError, ValidationError
 from jiuwen_memory.common.time_utils import as_utc
-from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit
+from jiuwen_memory.common.type_def import SYSTEM_T_VALID_KEY, LifecycleState, MemoryUnit
 from jiuwen_memory.common.type_def.memory import MEMORY_KEY_PREFIX
 from jiuwen_memory.common.type_def.memory_codec import loads
 from jiuwen_memory.construction.index_builder import IndexBuilder
@@ -128,6 +128,7 @@ class SchemaUpdateCoordinator:
         new.layers.l0 = new.layers.l1 = ""
         new.vectors = []
         plan = SourceUpdatePlan(str(uuid.uuid4()), copy.deepcopy(old), new, [])
+        is_system_boundary = new.system_metadata.get(SYSTEM_T_VALID_KEY) == "true"
         old_groups: dict[tuple, list[MemoryUnit]] = defaultdict(list)
         new_groups: dict[tuple, list[MemoryUnit]] = defaultdict(list)
         for unit in related:
@@ -164,21 +165,40 @@ class SchemaUpdateCoordinator:
                     after.provenance = [new.id, *[sid for sid in sources(before) if sid != old.id]]
                 after.user_metadata = {**before.user_metadata, **candidate.user_metadata}
                 after.system_metadata = {**before.system_metadata, **candidate.system_metadata}
-                self._replace(plan, before, after, supersede, boundary)
+                self._replace(
+                    plan,
+                    before,
+                    after,
+                    supersede,
+                    boundary,
+                    is_system_boundary=is_system_boundary,
+                )
             for before in previous:
                 remaining = [sid for sid in sources(before) if sid != old.id]
                 if remaining:
                     after = copy.deepcopy(before)
                     after.provenance = remaining
                     after.source_ref = remaining[0]
-                    self._replace(plan, before, after, supersede, boundary)
+                    self._replace(
+                        plan,
+                        before,
+                        after,
+                        supersede,
+                        boundary,
+                        is_system_boundary=is_system_boundary,
+                    )
                 elif supersede:
                     retired = self._retire(before, boundary, replaced=False)
                     plan.changes.append(UnitChange(before, retired))
                 else:
                     plan.changes.append(UnitChange(before, None))
             for candidate in incoming:
-                candidate.temporal.t_valid = boundary if supersede else candidate.temporal.t_valid
+                if supersede:
+                    candidate.temporal.t_valid = boundary
+                    if is_system_boundary:
+                        candidate.system_metadata[SYSTEM_T_VALID_KEY] = "true"
+                    else:
+                        candidate.system_metadata.pop(SYSTEM_T_VALID_KEY, None)
                 plan.changes.append(UnitChange(None, candidate))
         # New properties first, then the source, then old versions/deletions.
         active = []
@@ -246,6 +266,8 @@ class SchemaUpdateCoordinator:
         after: MemoryUnit,
         supersede: bool,
         boundary: datetime,
+        *,
+        is_system_boundary: bool = False,
     ) -> None:
         after.layers.l0 = after.layers.l1 = ""
         after.vectors = []
@@ -254,11 +276,16 @@ class SchemaUpdateCoordinator:
             after.supersedes = before.id
             after.temporal.t_valid = boundary
             after.temporal.t_invalid = before.temporal.t_invalid
+            if is_system_boundary:
+                after.system_metadata[SYSTEM_T_VALID_KEY] = "true"
+            else:
+                after.system_metadata.pop(SYSTEM_T_VALID_KEY, None)
             plan.changes.append(UnitChange(None, after))
             plan.changes.append(UnitChange(before, self._retire(before, boundary, replaced=True)))
         else:
             after.id = before.id
             after.supersedes = before.supersedes
+            after.temporal.t_ingest = before.temporal.t_ingest
             after.temporal.t_valid = before.temporal.t_valid
             after.temporal.t_invalid = before.temporal.t_invalid
             plan.changes.append(UnitChange(before, after))

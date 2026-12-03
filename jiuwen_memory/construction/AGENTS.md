@@ -181,7 +181,11 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
    LLM 返回 UPDATE/SUPERSEDE 时应给出 `existing_id`；执行时只能在该候选本次
    recall 命中中解析目标。`OrchestratingEvolver` 仅在一个可见命中且 ID 缺省时使用
    该唯一命中；多命中缺省或 ID 非法时降级 ADD，禁止改用最高相似项。
-   `DynamicEvolver` 的自定义 consolidate prompt 仍要求显式 ID。
+   `DynamicEvolver` 与 `OrchestratingEvolver` 均在去重 prompt 中使用确定性短引用（`c1` / `e1..eN`），
+   禁止将随机 `unit.id` 拼入 prompt，且 `DynamicEvolver` 的自定义 consolidate prompt 仍要求显式短引用 ID。
+   `time_context()` 省略系统自动填充的默认入库/更新 `t_valid`（与 `t_ingest` 相等或带内核保留键 `t_valid_is_system_default`），
+   仅保留显式业务有效期与 `t_invalid`；`VectorDedup`/`ShadowDedup`/`KeywordDedup` 同分命中按全部 prompt 渲染字段（内容/层/角色/消息时间/事件时间/显式有效期）稳定断平，
+   保证 `dedup.single`、`dedup.batch` 与动态巩固 prompt 跨次运行完全确定。
    `_evolve_consolidate` 的归纳产物按 `Abstractor.dedup_products` 决定是否过
    `_dedup_batch`——技能实现置 False 跳过语义去重直接落盘（F10：技能新旧版本
    内容天然相近，语义去重会误杀新版）。

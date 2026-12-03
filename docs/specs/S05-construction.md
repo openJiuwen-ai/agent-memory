@@ -14,8 +14,13 @@
 
 - UPDATE/SUPERSEDE 应返回并指向当前判定可见的 `existing_id`。`OrchestratingEvolver`
   保留单命中兼容：仅一个可见命中且 ID 缺省时使用该命中；多命中缺省或 ID 越界时转
-  ADD，不得默认修改最高相似记录。`DynamicEvolver` 自定义 prompt 仍要求显式 ID。
+  ADD，不得默认修改最高相似记录。`DynamicEvolver` 同样向模型呈现确定性短引用
+  （`c1` / `e1..eN`），自定义 prompt 仍要求显式短引用 ID。
   模型改选目标后，执行时使用该目标自身的召回分数。
+- 去重 prompt 确定性：`time_context` 省略系统自动填充的默认 `t_valid` 时钟（与 `t_ingest`
+  相同或带内核保留标记 `t_valid_is_system_default`，含后续补设 `t_invalid` 的场景），仅保留
+  显式业务生效起点与失效上界；`Dedup.recall` 在相似度同分时按全部 prompt 渲染字段（内容/层/角色/消息时间/事件时间/显式有效期）稳定断平，
+  避免微秒时钟与随机 UUID 破坏精确提示词缓存。
 - `t_message` 仅表示陈述先后，`t_event` 表示事件时间，`[t_valid, t_invalid)` 表示已有有效期；
   三者不得互相兜底。只有双方有时区且不在未来的消息时间才可排序；同刻或缺失时保守 ADD。
 - UPDATE 成功合并较新候选时，正文与 `t_message` 一并持久化，后者推进为该候选的消息时间
@@ -122,7 +127,7 @@ IndexBuilder 以带命名空间的逻辑路径投影两类字段。
    LLM 判定为 UPDATE/SUPERSEDE 时应返回 `existing_id`，且该 ID 必须来自同一候选
    本次 `Dedup.recall` 的命中集合；最高相似项只用于排序，不能代替模型选择的语义目标。
    `OrchestratingEvolver` 仅对单命中且 ID 缺省保留兼容，多命中缺省或 ID 非法时降级
-   为 ADD；`DynamicEvolver` 仍要求显式 ID。
+   为 ADD；`DynamicEvolver` 同样使用确定性短引用（`c1` / `e1..eN`），仍要求显式短引用 ID。
    `dedup_high_similarity` 默认值为 `1.0`；只有精确重复且 `should_direct_noop` 判断无实质差异时才允许跳过 LLM。
 9. **构建层不依赖 control**：`DynamicEvolver`/`OrchestratingEvolver` 的 SUPERSEDE 与 FORGET 经 `IndexBuilder` 完成，不经 `LifecycleManager`。
 10. **Dedup 与 IndexBuilder 共享底层 Store**：去重召回检索的是已索引内容，`Dedup` 实现取的 `VectorStore`/`FulltextStore` 必须与 IndexBuilder 写入的是同一实例（按字段名缓存命中）。
@@ -738,11 +743,11 @@ LLM 的修改型判定（UPDATE/SUPERSEDE）必须绑定具体已有单元：判
 `existing_id`，执行层按该 ID 在当前候选的召回命中中解析目标和对应相似度。
 `OrchestratingEvolver` 仅对单命中且 ID 缺省使用该唯一命中；多命中缺省、非法或不属于
 该候选命中集合的 ID 一律降级为 ADD，不得回退到最高相似项执行修改。
-`DynamicEvolver` 的修改型判定仍要求显式 ID。
+`DynamicEvolver` 同样使用确定性短引用（`c1` / `e1..eN`），修改型判定仍要求显式短引用 ID。
 
 | 方法 | 签名 | 语义 |
 |------|------|------|
-| `recall` | `(candidate: MemoryUnit) -> list[tuple[MemoryUnit, float]]` | 对候选召回已有相似记忆，返回 (unit, score) 列表（按 score 降序）；已完成过滤自身、过滤非 ACTIVE、按 unit 聚合取 max、按 min_similarity 过滤低分。空列表 → 调用方判 ADD |
+| `recall` | `(candidate: MemoryUnit) -> list[tuple[MemoryUnit, float]]` | 对候选召回已有相似记忆，返回 (unit, score) 列表（按 score 降序，同分按全部 prompt 渲染字段稳定断平）；已完成过滤自身、过滤非 ACTIVE、按 unit 聚合取 max、按 min_similarity 过滤低分。空列表 → 调用方判 ADD |
 
 **score 量纲 0~1**：向量路=cosine，倒排路=词重叠率，阈值统一复用。
 

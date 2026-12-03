@@ -23,6 +23,7 @@ from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.time_utils import as_utc
 from jiuwen_memory.common.type_def import (
     MESSAGE_ROLE_KEY,
+    SYSTEM_T_VALID_KEY,
     LifecycleState,
     MemoryUnit,
     Scope,
@@ -89,6 +90,7 @@ def apply_memory_patch(old: MemoryUnit, patch: MemoryPatch) -> MemoryUnit:
         new.user_metadata.update(patch.user_metadata)
     if patch.t_valid is not None:
         new.temporal.t_valid = patch.t_valid
+        new.system_metadata.pop(SYSTEM_T_VALID_KEY, None)
     if patch.t_invalid is not None:
         new.temporal.t_invalid = patch.t_invalid
     return new
