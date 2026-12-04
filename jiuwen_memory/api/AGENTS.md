@@ -364,3 +364,5 @@ trace 文件插件与其他 runtime 资源共同在后台屏障后释放，装�
 LocalMemoryAPI 的 add/add_async 与 batch_add 路径在鉴权后调用视频资源服务准备副本；submit_ingest 沿原有 add 任务体复用同一接线。写入成功回执先独立保存，再通知归档；失败或未知提交状态保留对账标记。MemoryAPI.video_resources 是受信宿主使用的可选能力，未装配返回 None。资源契约位于 control/video_resources.py；api 仅导出 VideoResourceService、VideoResourceError、VIDEO_RESOURCE_PREFIX 与可信宿主工厂 create_video_resources，不导出实现模块。入口不得导入 control/common 实现路径。
 
 视频支持查询和导入预检同时复核已装配视频资源服务的运行时启停状态；不从浏览器字段自述推断实际状态。
+
+视频资源宿主工厂与原生 Runtime 均经 VideoResourceProducer 配置装配；API 不直接构造 VideoLibrary。

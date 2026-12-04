@@ -50,6 +50,7 @@ from jiuwen_memory.common.normalizer.base import LocalMediaPreflight
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
 from jiuwen_memory.common.type_def import (
     ISOLATED_MEMORY_TYPES,
+    SYSTEM_T_VALID_KEY,
     CandidateSource,
     Context,
     FilterExpr,
@@ -695,6 +696,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         else:  # SUPERSEDE：新 id、记版本链，旧版标记 superseded
             if patch.t_valid is None:
                 new.temporal.t_valid = _now()
+                new.system_metadata[SYSTEM_T_VALID_KEY] = "true"
             self._supersede_unit(
                 scope,
                 old,

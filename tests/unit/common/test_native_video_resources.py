@@ -305,3 +305,49 @@ def test_invalid_automatic_archive_does_not_block_text_configuration(tmp_path, r
     config["video_archive"] = {"root": str(tmp_path / "explicit")}
     with pytest.raises(ValidationError):
         prepare_archive_settings(config, {})
+
+
+@pytest.mark.unit
+def test_video_resource_host_factory_uses_registered_selection(tmp_path, monkeypatch):
+    from jiuwen_memory.api import assemble_runtime, create_video_resources
+    from jiuwen_memory.api.memory_api_impl import assembly as assembly_module
+    from jiuwen_memory.control.video_resources import VideoResourceProducer
+
+    constructed = []
+
+    @VideoResourceProducer.register("test_resource_port")
+    def build(config):
+        service = Mock()
+        factory = Mock()
+        factory.build.return_value = service
+        constructed.append((factory, service))
+        return factory
+
+    settings = {"root": str(tmp_path)}
+    config = {"video_resources": {"default": {"target": "test_resource_port"}}}
+    first = create_video_resources(settings, config=config)
+    second = create_video_resources(settings, config=config)
+    assert first is constructed[0][1] and second is constructed[1][1]
+    assert first is not second, "separate hosts must not share owned workers"
+    constructed[0][0].build.assert_called_once_with(settings=settings)
+    kernel = assemble_runtime(config=config)
+    try:
+        assert kernel.api.video_resources is constructed[2][1]
+        constructed[2][0].prepare.assert_called_once_with()
+        constructed[2][0].build.assert_called_once()
+    finally:
+        kernel.close()
+    constructed[2][1].close.assert_called_once_with()
+
+    def fail_after_resource_build(_api):
+        raise ValidationError("post-resource assembly failure")
+
+    monkeypatch.setattr(assembly_module, "_reject_routing_without_space_authorization",
+                        fail_after_resource_build)
+    with pytest.raises(ValidationError, match="post-resource"):
+        assemble_runtime(config=config)
+    constructed[3][1].close.assert_called_once_with()
+    with pytest.raises(ValidationError):
+        create_video_resources(settings, config={
+            "video_resources": {"default": {"target": "missing_resource_plugin"}},
+        })

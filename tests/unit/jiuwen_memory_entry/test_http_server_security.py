@@ -2372,6 +2372,19 @@ def test_portal_batch_tags_uses_existing_reflected_api(dev_http_endpoint):
         assert call("get", {"scope": scope, "unit_id": unit["id"]})[1]["tags"] == ["猫", "动物"], (
             "tags must persist"
         )
+    target = {"scope": scope, "unit_id": units[0]["id"]}
+    for patch in ({"tags": ["tag"], "mode": "overwrite"},
+                  {"content": "forged", "tags": ["tag"]},
+                  {"system_metadata": {"project": "forged"}}):
+        assert call("update", {**target, "patch": patch})[0] == 400
+    assert call("update", {**target, "patch": {"content": "corrected"}})[0] == 200
+    payload["selector"]["unit_ids"] = [units[1]["id"]]
+    for ids in ([], [units[1]["id"]] * 2, [units[1]["id"]] * 201):
+        rejected = {**payload, "selector": {"scope": scope, "unit_ids": ids}}
+        assert call("batch_update", rejected)[0] == 400
+    for tags in ([""], ["a，b"], ["a,b"], ["a\nb"], ["a" * 81]):
+        rejected = {**payload, "patches": [{"tags": tags, "mode": "overwrite"}]}
+        assert call("batch_update", rejected)[0] == 400
     payload["patches"] = [{"tags": [], "mode": "overwrite"}]
     assert call("batch_update", payload)[0] == 200, "empty tags must clear"
     payload["patches"] = [{"content": "forged", "mode": "overwrite"}]

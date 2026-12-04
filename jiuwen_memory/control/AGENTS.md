@@ -304,3 +304,7 @@ AgentEngine 的批量更新候选解析逐条验证 DomainStore 返回记录的�
 视频能力查询报告运行时 vision/ASR 停用项，原生准备在复制源文件前复核启停；资源读取不依赖启停状态。
 
 视频资源服务契约位于 `video_resources.py`，只定义协议、错误和稳定路由前缀；资源登记、归档编排及恢复均在 `video_archive_impl/`。公共契约不导入具体实现。
+
+`VideoResourceProducer` 在 `video_resources` 配置段注册资源实现，内置 `local` 由 `video_archive_impl/__init__.py` 注册；配置通过 `globals.video_resources` 选择具名或内联服务，装配负责注入受管配置及共享依赖。模型设置、热更新和发布句柄分别使用协议，不暴露具体实现。
+
+资源插件提供独立装配端口：prepare 在规约装配前准备配置并声明是否启用，build 在依赖就绪后交付服务。默认本地目录推导与导入根处理只属于 local 插件；其他实现无需配置本地归档目录。

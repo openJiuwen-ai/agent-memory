@@ -2210,8 +2210,7 @@ API 返回终端。普通 HTTP `/v1`、CLI 与 MCP 机器工具不注册这些�
 
 ## Portal 通用标签更新与视频投影
 
-HTTP 继续由 MemoryAPI 反射暴露同名方法，无新增路由。Portal 浏览器子集允许 update 的
-`patch={tags,mode:"overwrite"}`，或已有正文专用补丁；不混用正文与标签。
+HTTP 继续由 MemoryAPI 反射暴露同名方法，无新增路由。Portal 浏览器子集的单条 update 仅接受 `patch={content}`；视频标签编辑只使用 batch_update。
 `batch_update` 浏览器请求必须包含 `selector={scope,unit_ids}`，1–200 个非空不重复 ID；
 只可附加 patches、continue_on_error，禁止广域选择器和 limit。patches 为一个统一补丁或
 与 IDs 对齐的逐条补丁，仅接受 tags 和显式 overwrite。tags 为最多 20 项字符串数组，
@@ -2250,7 +2249,7 @@ slides 每项包含 memory_id、start/end、采样 time、index、受控 url，�
 
 可选只读属性 `MemoryAPI.video_resources` 未装配时返回 None，装配时供受信宿主执行带显式 Scope、当前 security 与同一 API 的资源列表、详情、媒体读取和归档重试。该能力不是新增反射 HTTP 动词，浏览器不能自报身份、调用实现私有成员或提交任意本机路径。现有 Portal 资源传输路由继续兼容。直接调用内部 Engine 不属于公开接入契约。
 
-该属性类型为 `VideoResourceService | None`。受信宿主可调用 `create_video_resources(settings)` 建立独立资源服务，并负责关闭；settings 只接受宿主配置。公共 API 导出服务协议、`VideoResourceError` 和稳定路由前缀，不导出归档、预览或数据库实现模块。
+该属性类型为 `VideoResourceService | None`。受信宿主可调用 `create_video_resources(settings, config=None)` 建立独立资源服务，并负责关闭；settings 只接受宿主配置。公共 API 导出服务协议、`VideoResourceError` 和稳定路由前缀，不导出归档、预览或数据库实现模块。
 
 写入中断且提交结果未知时，资源必须保留已知记忆 ID 和需对账标记；禁止未经对账重新提交同资源，也不得自动清理其副本。原生图片不会自动为历史上没有资源登记的旧任务回填。
 

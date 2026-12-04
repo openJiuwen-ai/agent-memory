@@ -21,6 +21,7 @@ from jiuwen_memory.construction.dedup import (
     memory_type_filter_clauses,
     memory_type_matches,
     same_scope,
+    sort_dedup_hits,
 )
 from jiuwen_memory.storage.store_manager import (
     StoreManager,
@@ -154,7 +155,7 @@ class VectorDedup(Dedup):
             if unit.id not in aggregated or scored_id.score > aggregated[unit.id][1]:
                 aggregated[unit.id] = (unit, scored_id.score)
 
-        hit_units = sorted(aggregated.values(), key=lambda x: x[1], reverse=True)
+        hit_units = sort_dedup_hits(aggregated.values())
         return hit_units
 
 

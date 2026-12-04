@@ -414,15 +414,9 @@ def invoke_browser_api(
         if "as_of" in payload:
             raise ValidationError("browser get requires an exact record")
         return to_jsonable(read_personal_record(api, scope, unit_id, security=security))
-    fields = set(payload["patch"])
     patch = arguments["patch"]
-    if fields == {"content"}:
-        patch.content = _content(patch.content)
-    elif fields <= {"tags", "mode"} and "tags" in fields:
-        if patch.mode != UpdateMode.OVERWRITE:
-            raise ValidationError("browser tag updates must use overwrite")
-        patch.tags = _tags(patch.tags)
-    else:
-        raise ValidationError("browser update accepts content or tags only")
+    if set(payload["patch"]) != {"content"}:
+        raise ValidationError("browser update accepts content only")
+    patch.content = _content(patch.content)
     _require_active_record(api, scope, unit_id, security)
     return to_jsonable(api.update(unit_id, scope, patch, security=security))

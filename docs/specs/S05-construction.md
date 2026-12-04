@@ -14,8 +14,13 @@
 
 - UPDATE/SUPERSEDE 应返回并指向当前判定可见的 `existing_id`。`OrchestratingEvolver`
   保留单命中兼容：仅一个可见命中且 ID 缺省时使用该命中；多命中缺省或 ID 越界时转
-  ADD，不得默认修改最高相似记录。`DynamicEvolver` 自定义 prompt 仍要求显式 ID。
+  ADD，不得默认修改最高相似记录。`DynamicEvolver` 同样向模型呈现确定性短引用
+  （`c1` / `e1..eN`），自定义 prompt 仍要求显式短引用 ID。
   模型改选目标后，执行时使用该目标自身的召回分数。
+- 去重 prompt 确定性：`time_context` 省略系统自动填充的默认 `t_valid` 时钟（与 `t_ingest`
+  相同或带内核保留标记 `t_valid_is_system_default`，含后续补设 `t_invalid` 的场景），仅保留
+  显式业务生效起点与失效上界；`Dedup.recall` 在相似度同分时按全部 prompt 渲染字段（内容/层/角色/消息时间/事件时间/显式有效期）稳定断平，
+  避免微秒时钟与随机 UUID 破坏精确提示词缓存。
 - `t_message` 仅表示陈述先后，`t_event` 表示事件时间，`[t_valid, t_invalid)` 表示已有有效期；
   三者不得互相兜底。只有双方有时区且不在未来的消息时间才可排序；同刻或缺失时保守 ADD。
 - UPDATE 成功合并较新候选时，正文与 `t_message` 一并持久化，后者推进为该候选的消息时间
@@ -122,7 +127,7 @@ IndexBuilder 以带命名空间的逻辑路径投影两类字段。
    LLM 判定为 UPDATE/SUPERSEDE 时应返回 `existing_id`，且该 ID 必须来自同一候选
    本次 `Dedup.recall` 的命中集合；最高相似项只用于排序，不能代替模型选择的语义目标。
    `OrchestratingEvolver` 仅对单命中且 ID 缺省保留兼容，多命中缺省或 ID 非法时降级
-   为 ADD；`DynamicEvolver` 仍要求显式 ID。
+   为 ADD；`DynamicEvolver` 同样使用确定性短引用（`c1` / `e1..eN`），仍要求显式短引用 ID。
    `dedup_high_similarity` 默认值为 `1.0`；只有精确重复且 `should_direct_noop` 判断无实质差异时才允许跳过 LLM。
 9. **构建层不依赖 control**：`DynamicEvolver`/`OrchestratingEvolver` 的 SUPERSEDE 与 FORGET 经 `IndexBuilder` 完成，不经 `LifecycleManager`。
 10. **Dedup 与 IndexBuilder 共享底层 Store**：去重召回检索的是已索引内容，`Dedup` 实现取的 `VectorStore`/`FulltextStore` 必须与 IndexBuilder 写入的是同一实例（按字段名缓存命中）。
@@ -702,7 +707,13 @@ Construction 层的 LLM 实现统一使用 `max_attempts` 与 `retry_backoff_ms`
   把自家 SDK 超时异常转换后抛出（见 S07「LLM」小节）；构建层不得依赖具体 SDK 异常类名
   （S09 §9 抽象边界）——超时叠加重试会把单次超时放大为 N×timeout。
   `LLMServiceError.retryable=False` 同样直接抛出；可重试的服务错误仍受原尝试次数与
-  退避预算约束，分类规则见 S07。
+  退避预算约束，分类规则见 S07。空响应在一次调用内共用一次额外重试机会，
+  不因夹杂其他错误而重置，也不突破 `max_attempts`（含首次调用）：连续空响应最多
+  调用两次；总预算为三次时，连接失败、连接失败、空响应在第三次结束。空响应耗尽
+  后保留原异常及异常链，置 `retryable=False` 并返回明确的重试结束提示。
+  经验抽取、评价和整理的 JSON 解析失败与模型调用失败共用该预算。仅经验抽取
+  允许空正文作为无候选结果，不重试；空 choices 不属于此例外。评价和整理的
+  空正文仍按空响应服务错误处理。
 
 这与 common 层的 `llm_max_retries` 不同：后者表示 SDK 在一次出站请求中的自动重试次数，
 因此 `N` 次 SDK 重试最多产生 `N + 1` 次底层请求。Construction 层不再读取
@@ -732,11 +743,11 @@ LLM 的修改型判定（UPDATE/SUPERSEDE）必须绑定具体已有单元：判
 `existing_id`，执行层按该 ID 在当前候选的召回命中中解析目标和对应相似度。
 `OrchestratingEvolver` 仅对单命中且 ID 缺省使用该唯一命中；多命中缺省、非法或不属于
 该候选命中集合的 ID 一律降级为 ADD，不得回退到最高相似项执行修改。
-`DynamicEvolver` 的修改型判定仍要求显式 ID。
+`DynamicEvolver` 同样使用确定性短引用（`c1` / `e1..eN`），修改型判定仍要求显式短引用 ID。
 
 | 方法 | 签名 | 语义 |
 |------|------|------|
-| `recall` | `(candidate: MemoryUnit) -> list[tuple[MemoryUnit, float]]` | 对候选召回已有相似记忆，返回 (unit, score) 列表（按 score 降序）；已完成过滤自身、过滤非 ACTIVE、按 unit 聚合取 max、按 min_similarity 过滤低分。空列表 → 调用方判 ADD |
+| `recall` | `(candidate: MemoryUnit) -> list[tuple[MemoryUnit, float]]` | 对候选召回已有相似记忆，返回 (unit, score) 列表（按 score 降序，同分按全部 prompt 渲染字段稳定断平）；已完成过滤自身、过滤非 ACTIVE、按 unit 聚合取 max、按 min_similarity 过滤低分。空列表 → 调用方判 ADD |
 
 **score 量纲 0~1**：向量路=cosine，倒排路=词重叠率，阈值统一复用。
 
@@ -925,7 +936,11 @@ Evolver 的可选能力 `hierarchy_profile(kind) -> HierarchyComposeProfile | No
 
 `ConflictResolver` 继承 ConstructionOperator，类型 CONFLICT_RESOLVER，Producer 命名空间 conflict_resolver；resolve(memory_a, memory_b, edge, context) 返回 Resolution(decision, reason, candidate)，不直接修改正文。策略链对 advisory 保留差异，对证据不全和多方冲突升级复核；人工裁决优先于自动结果。
 
-关系真源仍是通过既有写入链落盘的 MemoryUnit。证据图 IndexBuilder 只接已提交记录的 RETRIEVAL_ONLY 投影，拒绝代写正文；按命名空间内确定 ID 幂等重建。修订/撤回先作用于真源，再更新图，查询必须回查，详见 [S11](S11-cross-agent-continuity.md)。
+模型裁决的有 choice 空正文按无法判断处理，单次调用后返回 `ESCALATE` 候选，
+允许关系保存为未决状态；缺失 choices、连接故障、鉴权失败、限流和超时等错误
+继续传播。该局部降级不改变普通记忆抽取的空响应重试策略。
+
+关系端点的记忆正文仍通过既有写入链落盘为 MemoryUnit；角色模式的关系记录真源位于 Registry KV。证据图 IndexBuilder 只接已提交记录的 RETRIEVAL_ONLY 投影，拒绝代写正文；按命名空间内确定 ID 幂等重建。修订/撤回先作用于真源，再更新图，查询必须回查，详见 [S11](S11-cross-agent-continuity.md)。
 
 ### 文档模式的技能文件输出
 

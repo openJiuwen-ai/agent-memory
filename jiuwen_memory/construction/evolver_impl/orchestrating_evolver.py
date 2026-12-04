@@ -59,6 +59,7 @@ from jiuwen_memory.common.type_def import (
     MD_TITLE_KEY,
     MEMORY_CLASS_KEY,
     MESSAGES_KEY_PREFIX,
+    SYSTEM_T_VALID_KEY,
     DedupDecision,
     HierarchyKind,
     HierarchyRef,
@@ -1005,8 +1006,13 @@ class OrchestratingEvolver(Evolver):
                 if key in {"sync_created_by", "sync_initial_digest"}
             }
             merged_credential = is_credential_unit(existing_unit) or is_credential_unit(candidate)
+            had_system_t_valid = (
+                existing_unit.system_metadata.get(SYSTEM_T_VALID_KEY) == "true"
+            )
             existing_unit.system_metadata = inherited_system_metadata([existing_unit, candidate])
             existing_unit.system_metadata.update(sync_attribution)
+            if had_system_t_valid:
+                existing_unit.system_metadata[SYSTEM_T_VALID_KEY] = "true"
             # 标题描述本次更新后的事实，不是新旧记忆共有的属性。
             # 新候选无标题时清空旧标题，避免继续展示已经过时的事实。
             if MD_TITLE_KEY in candidate.system_metadata or had_md_title:

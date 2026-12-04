@@ -119,7 +119,7 @@ from jiuwen_memory.control.policy import PolicyProducer
 from jiuwen_memory.control.scheduler import Scheduler, SchedulerProducer
 from jiuwen_memory.control.space import SpaceManager, SpaceProducer
 from jiuwen_memory.control.types import BackgroundJobStartResult
-from jiuwen_memory.control.video_resources import VideoResourceService
+from jiuwen_memory.control.video_resources import VideoResourceProducer, VideoResourceService
 from jiuwen_memory.control.write_orchestrator import WriteOrchestratorProducer
 from jiuwen_memory.ingest.bootstrap import register_ingestors
 from jiuwen_memory.retrieval.bootstrap import register_operators
@@ -968,12 +968,10 @@ def _assemble_kernel(
 
     if policies is not None:
         ctx.globals["policies"] = dict(policies)
-    from jiuwen_memory.control.video_archive_impl.native import prepare_archive_settings
-
-    video_settings, native_roots = prepare_archive_settings(
-        ctx.globals,
-        ctx.namespaces.get("normalizer", {}),
-    )
+    video_factory = VideoResourceProducer.dep(ComponentConfig(
+        params={"video_resources": ctx.globals.get("video_resources", "default")}, ctx=ctx,
+    ))
+    video_enabled = video_factory.prepare()
     protected_bindings = deployment_bindings(ctx)
     from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
         embedding_configured,
@@ -1217,19 +1215,16 @@ def _assemble_kernel(
         merge_extract_default=_merge_extract_default(ctx),
     )
     api._video_embedding_configured = ctx.globals["_video_embedding_configured"]  # pylint: disable=protected-access
-    if video_settings:
-        from jiuwen_memory.common.security.protection.local_media import LocalMediaImports
-        from jiuwen_memory.control.video_archive_impl.library import VideoLibrary
-
-        api._video_resources = VideoLibrary(video_settings)  # pylint: disable=protected-access
+    if video_enabled:
         from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
             VideoModelUpdates,
         )
 
-        api.video_resources.model_updates = VideoModelUpdates(ctx)
-        api.video_resources.native_imports = LocalMediaImports(
-            [*native_roots, *video_settings["bindings"]]
+        api._video_resources = video_factory.build(  # pylint: disable=protected-access
+            updates=VideoModelUpdates(ctx),
         )
+        with _assembly_lifecycle(ctx) as lifecycle:
+            lifecycle.failure_cleanup.append(api.video_resources.close)
     _reject_routing_without_space_authorization(api)
     watchdog: Watchdog | None = None
     has_shadow = storage.has_shadow_index()
@@ -1655,11 +1650,18 @@ def _bind_server_security(kernel: _Kernel, selected: Any, *, auto_security: bool
         kernel.api._bind_credential_sources(authenticator)  # pylint: disable=protected-access
 
 
-def create_video_resources(settings: dict) -> VideoResourceService:
+def create_video_resources(
+    settings: dict, *, config: dict | None = None,
+) -> VideoResourceService:
     """Build a host-owned video resource service; the host must close it.
 
     Settings are trusted host configuration, never browser-supplied filesystem paths.
     """
-    from jiuwen_memory.control.video_archive_impl.library import VideoLibrary
-
-    return VideoLibrary(settings)
+    ctx = default_context()
+    if config is not None:
+        ctx = _merge_kernel_config(ctx, Config.from_dict(config).context())
+    register_controllers()
+    factory = VideoResourceProducer.dep(ComponentConfig(
+        params={"video_resources": ctx.globals.get("video_resources", "default")}, ctx=ctx,
+    ))
+    return factory.build(settings=settings)

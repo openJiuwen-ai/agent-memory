@@ -5,8 +5,12 @@ Resource methods receive the same MemoryAPI and authenticated context as the hos
 The service owns its workers and media handles; callers close returned handles.
 """
 
+from __future__ import annotations
+
 from typing import Any, Protocol
 
+from jiuwen_memory.common.factory import Factory
+from jiuwen_memory.common.security.types import RequestSecurityContext
 from jiuwen_memory.common.type_def import Scope
 
 VIDEO_RESOURCE_PREFIX = "/v1/portal-videos"
@@ -20,11 +24,93 @@ class VideoResourceError(Exception):
         self.status = status
 
 
+class VideoModelPublication(Protocol):
+    """Prepared model replacement held until configuration CAS commits or aborts."""
+
+    def publish(self) -> None:
+        """Publish the prepared replacement and release the publication barrier."""
+        ...
+
+    def close(self) -> None:
+        """Abort unpublished clients and release the publication barrier."""
+        ...
+
+
+class VideoModelUpdates(Protocol):
+    """Host model-update port; implementations must retain in-flight snapshots."""
+
+    @property
+    def available(self) -> bool:
+        """Whether a single shared runtime can accept model updates."""
+        ...
+
+    @property
+    def enabled(self) -> dict[str, bool]:
+        """Current video and ASR admission flags."""
+        ...
+
+    def configure_enabled(self, values: dict) -> None:
+        """Restore stored flags while binding the host."""
+        ...
+
+    def check_enabled(self) -> None:
+        """Reject disabled admission without changing active model leases."""
+        ...
+
+    def prepare(self, values: dict, *, allow_deferred=False) -> VideoModelPublication | None:
+        """Prepare a replacement, optionally deferring first setup until restart."""
+        ...
+
+    def prepare_enabled(self, values: dict) -> VideoModelPublication:
+        """Prepare an admission change without constructing replacement clients."""
+        ...
+
+    def close(self) -> None:
+        """Stop publications and release owned clients after their leases end."""
+        ...
+
+
+class VideoModelSettings(Protocol):
+    """Authorized, credential-redacted host configuration port."""
+
+    def read(self, security: RequestSecurityContext) -> dict:
+        """Read settings without revealing model credentials."""
+        ...
+
+    def save(self, body: dict, security: RequestSecurityContext) -> dict:
+        """Validate and commit a versioned configuration change."""
+        ...
+
+
+class VideoResourceAssembly(Protocol):
+    """Two-phase resource composition, independent of a particular storage backend."""
+
+    def prepare(self) -> bool:
+        """Prepare trusted ingress settings before normalizers bind; report enablement."""
+        ...
+
+    def build(
+        self, *, settings: dict | None = None, updates: VideoModelUpdates | None = None,
+    ) -> VideoResourceService:
+        """Build an owned service from prepared settings or an explicit host override."""
+        ...
+
+
+class VideoResourceProducer(Factory):
+    """Select a VideoResourceAssembly through the video_resources namespace."""
+
+    TOP_NAME = "video_resources"
+
+
 class VideoResourceService(Protocol):
     """Optional resource port; it never replaces MemoryUnit as memory truth."""
 
-    models: Any
-    model_updates: Any
+    models: VideoModelSettings | None
+    model_updates: VideoModelUpdates | None
+
+    def bind_native(self, imports: Any, updates: VideoModelUpdates) -> None:
+        """Bind host-admitted source staging and the shared model-update port."""
+        ...
 
     def close(self) -> None:
         """Stop owned workers without closing the borrowed MemoryAPI."""

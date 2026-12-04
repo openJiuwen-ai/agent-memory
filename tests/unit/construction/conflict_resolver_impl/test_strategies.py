@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from jiuwen_memory.common.errors import LLMServiceError, LLMTimeoutError
 from jiuwen_memory.construction.conflict_resolver import ConflictResolution as D
 from jiuwen_memory.construction.conflict_resolver_impl.strategies import (
     LLMResolver,
@@ -61,3 +62,25 @@ def test_model_cannot_select_a_winner(response, expected):
     )
     assert result.decision == expected
     assert result.candidate is True
+
+
+@pytest.mark.parametrize("error", [
+    LLMServiceError(),
+    LLMServiceError(401),
+    LLMServiceError(429),
+    LLMServiceError(503),
+    LLMServiceError(response_error=True),
+    LLMServiceError(empty_response=True),
+    LLMTimeoutError("model timeout"),
+])
+def test_model_service_errors_still_propagate(error):
+    """仅兼容空正文，其他故障不伪装成成功的复核结果。"""
+    model = Mock()
+    model.generate.side_effect = error
+    with pytest.raises(type(error)) as caught:
+        LLMResolver(model).resolve(
+            SimpleNamespace(content="a"), SimpleNamespace(content="b"),
+            SimpleNamespace(conditions=["v1"]), {},
+        )
+    assert caught.value is error, "保持原异常及原因链"
+    model.generate.assert_called_once()

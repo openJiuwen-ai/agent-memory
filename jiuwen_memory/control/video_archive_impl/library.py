@@ -79,6 +79,7 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
         self.native_running_scopes = set()
         self.native_scope_versions = {}
         self.models = None
+        self.model_updates = None
         self.archive_closed = False
         self.native_leases = {}
         self.native_lease_scopes = {}
@@ -163,6 +164,11 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
     def _db(self):
         # Caller uses connection context for transaction plus closing via helper below.
         return resource_database(self.database)
+
+    def bind_native(self, imports, updates):
+        """Accept dependencies from the trusted runtime composition root."""
+        self.native_imports = imports
+        self.model_updates = updates
 
     def close(self):
         with self.lock:

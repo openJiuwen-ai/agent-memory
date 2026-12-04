@@ -22,6 +22,7 @@ from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.types import Action, Grant
 from jiuwen_memory.common.type_def import Context, EntityBatchResult, LifecycleState, Scope
 from jiuwen_memory.construction.evolver_impl import schema_update
+from jiuwen_memory.construction.evolver_impl.temporal_validity import time_context
 from jiuwen_memory.construction.extractor_impl.entity_schema_extractor import (
     InvalidSchemaExtractionError,
 )
@@ -335,3 +336,40 @@ def test_schema_update_rejects_non_active_source_with_conflict(world):
             continue
         active_sources.append(unit)
     assert [unit.id for unit in active_sources] == [second.id]
+
+
+@pytest.mark.parametrize("engine_kind", ["in_memory", "cloud"])
+def test_schema_overwrite_preserves_t_ingest_and_keeps_time_context_deterministic(
+    tmp_path, monkeypatch, engine_kind
+):
+    schema_world = SchemaWorld(tmp_path, monkeypatch, engine_kind)
+    try:
+        source, before_props = schema_world.add("陈静负责推荐算法迭代")
+        assert len(before_props) == 1
+        before = before_props[0]
+        # SchemaWorld.add 将 t_valid 固定为 T0；这里还原真实抽取产物 t_valid == t_ingest == T1。
+        before.temporal.t_valid = before.temporal.t_ingest
+        schema_world.index.update([before])
+        assert before.temporal.t_ingest == before.temporal.t_valid
+
+        schema_world.llm.facts = [("陈静", "occupation", "陈静负责检索算法迭代", "")]
+        schema_world.update(
+            source,
+            MemoryPatch(content="陈静负责检索算法迭代", mode=UpdateMode.OVERWRITE),
+        )
+
+        after_props = []
+        for unit in schema_world.units():
+            if unit.lifecycle is not LifecycleState.ACTIVE:
+                continue
+            if unit.system_metadata.get("extraction_mode") != "schema":
+                continue
+            after_props.append(unit)
+        assert len(after_props) == 1
+        after = after_props[0]
+        assert after.id == before.id
+        assert after.temporal.t_ingest == before.temporal.t_ingest
+        assert after.temporal.t_valid == before.temporal.t_valid
+        assert "Validity interval: [None, None)" in time_context(after)
+    finally:
+        schema_world.kernel.ingest_jobs.close(wait=True)

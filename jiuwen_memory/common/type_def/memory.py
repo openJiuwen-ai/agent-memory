@@ -20,11 +20,22 @@ MetadataValueType = str | int | float | bool | None | list[str]
 # 对话消息发言人角色（F16）：标量字符串（开放取值，如 user/assistant/system/developer/tool
 # 或自定义角色）；无角色时不写键，且禁止传播至派生记忆与 UPDATE 合并结果。
 MESSAGE_ROLE_KEY = "message_role"
+# 系统自动写入的默认 t_valid（如 SUPERSEDE / 巩固 / 合并 / 文档编辑的当前 UTC 时钟，
+# 与 t_ingest 不等时用于标识该 t_valid 非用户显式业务起点）；不向派生传播，禁止外部伪造。
+SYSTEM_T_VALID_KEY = "t_valid_is_system_default"
 _MAX_MESSAGE_ROLE_LEN = 64
 _MAX_MASKED_MESSAGE_ROLE_LEN = 256
 _PRIVACY_PLACEHOLDER_RE = re.compile(r"\[JW-PRIVATE:[0-9a-f]{48}\]")
 NON_PROPAGATED_SYSTEM_METADATA_KEYS = frozenset(
-    {"infer", "procedural", "middle", MESSAGE_ROLE_KEY, "role", "is_credential"}
+    {
+        "infer",
+        "procedural",
+        "middle",
+        MESSAGE_ROLE_KEY,
+        "role",
+        "is_credential",
+        SYSTEM_T_VALID_KEY,
+    }
 )
 _NON_PROPAGATED_SYSTEM_METADATA_KEYS = NON_PROPAGATED_SYSTEM_METADATA_KEYS
 
@@ -401,6 +412,8 @@ KERNEL_SYSTEM_METADATA_KEYS = frozenset(
         "memory_class",
         # 凭据隔离标记（#313）：仅由内核抽取/合并路径写入 "true"，禁止外部通过入参伪造或改写撤销隔离
         "is_credential",
+        # 默认系统 t_valid 标记：仅由内核自动填充 t_valid=now 的演化/更新路径写入，禁止外部伪造
+        SYSTEM_T_VALID_KEY,
         # -- 冲突巩固（F10）：settled 判据与巩固轮次对账依据，由内核写入 ---------
         CONSOLIDATION_RUN_ID_KEY,
         CONSOLIDATION_DONE_AT_KEY,

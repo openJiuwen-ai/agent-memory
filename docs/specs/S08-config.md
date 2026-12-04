@@ -836,3 +836,7 @@ POST 支持 `{version, models: {vision: {enabled: false}}}`，asr 同理；完�
 保存冲突不提升旧表单的提交版本，需关闭后重新打开并核对最新配置。Key 不回填，保存失败保留当前输入。
 
 首次配置时若尚无活动视频目标且非瞬时装配，允许持久化视频和 ASR 连接，保留 video_requires_restart=true；不报告热应用成功。无目标时启停仍拒绝，前端保留禁用的开关并提示重启。
+
+视频资源实现由 `video_resources` 命名空间声明（默认实例 target=local），以 `globals.video_resources` 选择具名实例（缺省 default）或内联 target/params。宿主工厂的可选 config 使用相同选择语义；目录、身份及准入配置只由可信宿主注入，不接收浏览器指定实现。未知实现拒绝装配，不降级为 local。
+
+资源插件提供独立装配端口：prepare 在规约装配前准备配置并声明是否启用，build 在依赖就绪后交付服务。默认本地目录推导与导入根处理只属于 local 插件；其他实现无需配置本地归档目录。

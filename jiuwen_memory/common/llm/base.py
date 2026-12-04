@@ -39,6 +39,9 @@ class LLM(Plugin):
         服务错误契约：连接、HTTP 状态及 SDK 响应校验异常转换为
         common.errors.LLMServiceError，原异常保留为 __cause__，不向调用方暴露正文。
         retryable 由领域异常统一分类，消费方不得重新按具体 SDK 异常判定。
+        空 choices 或空白正文标记 empty_response，构建层在总预算内仅重试一次，
+        耗尽后置 retryable=False；有效文本 "[]" 不属于空响应。
+        有 choice 的空正文另标记 empty_content，允许经验抽取保留空结果语义。
         """
 
     def generate(self, prompt: str, **options: object) -> str:

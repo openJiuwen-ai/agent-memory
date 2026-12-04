@@ -23,6 +23,7 @@ from jiuwen_memory.common.log import (
 from jiuwen_memory.common.security.privacy.base import PrivacyProtection
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
 from jiuwen_memory.common.type_def import (
+    SYSTEM_T_VALID_KEY,
     CandidateSource,
     Context,
     FilterExpr,
@@ -746,6 +747,7 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             new.lifecycle = LifecycleState.ACTIVE
             if patch.t_valid is None:
                 new.temporal.t_valid = _now()
+                new.system_metadata[SYSTEM_T_VALID_KEY] = "true"
             # 新版先落地再废旧版：构建中途失败回滚新版；废旧真源失败回滚新版；
             # 二级索引刷新放在真源废旧成功之后，不误删唯一现行新版。
             build_new_or_rollback(

@@ -125,7 +125,14 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
 精确匹配、恢复及作用域边界以 S02 的 `edit_md_file` 规约为准。
 
 - `llm_retry.call_llm_with_retry` 对超时和 `LLMServiceError.retryable=False` 直接抛出，
-  其余异常仍受原有总尝试次数及退避预算约束，不按 SDK 异常类型分流。
+  空响应在一次调用内共用一次重试机会，遇到其他错误不重置；耗尽后保留原异常，
+  置 `retryable=False` 并提示自动重试已结束。所有重试仍受原有总尝试次数及退避
+  预算约束，不按 SDK 异常类型分流。
+- 经验抽取、评价、整理通过 `experience.call_experience_llm` 将调用和 JSON 解析
+  纳入同一重试预算，不嵌套重试循环。仅抽取的 `allow_empty=True` 将有 choice 的
+  空正文视为无候选；缺失 choices、评价和整理的空正文仍是服务错误。
+- `LLMResolver` 对 `LLMServiceError.empty_content=True` 恢复待复核候选，
+  不重试、不自动选胜；缺失 choices 和其他服务异常继续传播。
 
 0. **派生 metadata 按来源合并**：单源复制 `user_metadata`，多源只保留相等交集；
    `infer` / `procedural` / `middle` / `message_role` 不传播。IndexBuilder 分别投影
@@ -174,7 +181,11 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
    LLM 返回 UPDATE/SUPERSEDE 时应给出 `existing_id`；执行时只能在该候选本次
    recall 命中中解析目标。`OrchestratingEvolver` 仅在一个可见命中且 ID 缺省时使用
    该唯一命中；多命中缺省或 ID 非法时降级 ADD，禁止改用最高相似项。
-   `DynamicEvolver` 的自定义 consolidate prompt 仍要求显式 ID。
+   `DynamicEvolver` 与 `OrchestratingEvolver` 均在去重 prompt 中使用确定性短引用（`c1` / `e1..eN`），
+   禁止将随机 `unit.id` 拼入 prompt，且 `DynamicEvolver` 的自定义 consolidate prompt 仍要求显式短引用 ID。
+   `time_context()` 省略系统自动填充的默认入库/更新 `t_valid`（与 `t_ingest` 相等或带内核保留键 `t_valid_is_system_default`），
+   仅保留显式业务有效期与 `t_invalid`；`VectorDedup`/`ShadowDedup`/`KeywordDedup` 同分命中按全部 prompt 渲染字段（内容/层/角色/消息时间/事件时间/显式有效期）稳定断平，
+   保证 `dedup.single`、`dedup.batch` 与动态巩固 prompt 跨次运行完全确定。
    `_evolve_consolidate` 的归纳产物按 `Abstractor.dedup_products` 决定是否过
    `_dedup_batch`——技能实现置 False 跳过语义去重直接落盘（F10：技能新旧版本
    内容天然相近，语义去重会误杀新版）。

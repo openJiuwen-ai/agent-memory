@@ -24,6 +24,7 @@ from jiuwen_memory.common.schema_property import (
 from jiuwen_memory.common.type_def import (
     CONSOLIDATION_DONE_AT_KEY,
     CONSOLIDATION_RUN_ID_KEY,
+    SYSTEM_T_VALID_KEY,
     LifecycleState,
     MemoryUnit,
     Scope,
@@ -500,6 +501,7 @@ def _make_property_unit(
     unit.lifecycle = LifecycleState.ACTIVE
     unit.temporal.t_valid = datetime.now(UTC)
     unit.temporal.t_invalid = None
+    unit.system_metadata[SYSTEM_T_VALID_KEY] = "true"
     unit.system_metadata["schema_property_operation"] = "set"
     unit.tags = merge_unit_tags(unit.tags, ["conflict_consolidate"])
     return unit
