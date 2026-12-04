@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from typing import Any
 
 
@@ -134,6 +135,35 @@ def collect_md_blocks(abs_path: str) -> list[tuple[str, str, int]]:
     with open(abs_path, encoding="utf-8") as fh:
         text = fh.read()
     return collect_blocks_from_text(text)
+
+
+_DIARY_MARKER = re.compile(r" <!-- memory-unit:([0-9a-f-]{36}) -->$")
+
+
+def diary_block_id(heading: str) -> str:
+    marker = _DIARY_MARKER.search(heading) if heading.startswith("#") else None
+    return marker[1] if marker else ""
+
+
+def diary_heading(heading: str, unit_id: str) -> str:
+    return f"{_DIARY_MARKER.sub('', heading).rstrip()} <!-- memory-unit:{unit_id} -->"
+
+
+def diary_lines(text: str):
+    """Yield body line numbers, headings and IDs for a shared group diary."""
+    heading = ""
+    has_heading = False
+    for line_no, line in enumerate(text.splitlines()):
+        if not line.strip():
+            heading = ""
+            has_heading = False
+        elif not has_heading and line.startswith("#"):
+            heading = line
+            has_heading = True
+        else:
+            yield line_no, line, heading, diary_block_id(heading)
+            heading = ""
+            has_heading = True
 
 
 def build_block_units(  # noqa: ARG001  — 保留 kwargs 供未来扩展，当前签名稳定即可

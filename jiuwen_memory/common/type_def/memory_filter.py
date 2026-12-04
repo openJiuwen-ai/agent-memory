@@ -71,6 +71,15 @@ def _epoch_ms(value: datetime | None) -> int | None:
 
 
 def _field_value(unit: MemoryUnit, field: str):
+    if field == "system_metadata.project" and unit.system_metadata.get(
+        "collective_destination"
+    ) in {
+        "team",
+        "group",
+        "agent",
+        "user_profile",
+    }:
+        return ""
     if field == "system_metadata.collective_destination":
         value = unit.system_metadata.get("collective_destination")
         return "" if value is None else value
@@ -81,6 +90,8 @@ def _field_value(unit: MemoryUnit, field: str):
         name = field.rsplit(".", 1)[1]
         metadata = unit.system_metadata
         if name == "shareable":
+            if metadata.get("memory_class") == "daily_memory" and is_collective_metadata(metadata):
+                return False
             value = metadata.get(name)
             if isinstance(value, bool):
                 return value

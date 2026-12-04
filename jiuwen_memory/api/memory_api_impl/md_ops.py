@@ -16,10 +16,24 @@ from dataclasses import replace
 from jiuwen_memory.api.collective import dimensions_of
 from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.security import principal
+from jiuwen_memory.common.security.authorization.collective_read import diary_visibility
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
-from jiuwen_memory.common.type_def import COORDS_KEY, Context, MemoryUnit, Scope
-from jiuwen_memory.storage.markdown import MarkdownStore
-from jiuwen_memory.storage.markdown_impl._md_path import collective_document_path, is_diary_filename
+from jiuwen_memory.common.type_def import (
+    COORDS_KEY,
+    Context,
+    FilterClause,
+    FilterOp,
+    MemoryUnit,
+    Scope,
+)
+from jiuwen_memory.common.type_def.filter import and_merge
+from jiuwen_memory.common.type_def.memory_filter import matches_memory_unit
+from jiuwen_memory.control.types import DeleteMode, DeleteSelector, MemoryPatch
+from jiuwen_memory.storage.markdown_impl._md_path import (
+    collective_document_path,
+    is_diary_filename,
+    is_shared_collective_diary,
+)
 from jiuwen_memory.storage.markdown_impl.profile_document import BASENAME as PROFILE_BASENAME
 
 from .local_support import _strip_transient_metadata, space_scope_for_md_read
@@ -62,12 +76,14 @@ class MdOpsMixin:
                 raise ValidationError("Whole-document reads do not accept line_range")
             return self._read_profile_summary(context.scope, security=security)
         if "collective_target" in context.extensions:
-            paths, scopes = self._collective_document_scope(
+            paths, scopes, visibility = self._collective_document_scope(
                 context, md_filename, security, Action.READ,
             )
             units = []
             for path in paths:
-                units.extend(self._collective_document_units(path, scopes, md_filename, line_range))
+                units.extend(unit for unit in self._collective_document_units(
+                    path, scopes, md_filename, line_range,
+                ) if matches_memory_unit(unit, visibility))
             return [_strip_transient_metadata(unit) for unit in units]
         self._reject_internal_document_options(context)
         identity = security.auth.actor
@@ -141,13 +157,13 @@ class MdOpsMixin:
                 raise ValidationError(
                     "Collective edit requires a non-empty old_text and a string new_text"
                 )
-            paths, scopes = self._collective_document_scope(
+            paths, scopes, visibility = self._collective_document_scope(
                 context, md_filename, security, Action.WRITE,
             )
             self._ensure_space_writable(context.scope)
             self._ensure_audit_integrity_healthy()
             return self._edit_shared_document(
-                paths, scopes, md_filename, old_text, new_text, security,
+                paths, scopes, md_filename, old_text, new_text, security, visibility=visibility,
             )
         self._reject_internal_document_options(context)
         identity = security.auth.actor
@@ -179,7 +195,9 @@ class MdOpsMixin:
         ]
         return _unique_scopes([scope, replace(scope, agent=""), *scopes])
 
-    def _edit_shared_document(self, paths, scopes, filename, old_text, new_text, security):
+    def _edit_shared_document(
+        self, paths, scopes, filename, old_text, new_text, security, *, visibility=None,
+    ):
         if not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
             raise ValidationError(
                 "Shared document edit requires a non-empty old_text and a string new_text"
@@ -187,7 +205,8 @@ class MdOpsMixin:
         matches = []
         for path in paths:
             units = self._collective_document_units(path, scopes, filename, None)
-            matches.extend((path, unit) for unit in units if old_text in unit.content)
+            matches.extend((path, unit) for unit in units
+                           if old_text in unit.content and matches_memory_unit(unit, visibility))
         if not matches:
             raise NotFoundError(message="No matching visible document memory")
         shared_profile = filename == "USER.md" and all(path == "USER.md" for path, _ in matches)
@@ -196,11 +215,32 @@ class MdOpsMixin:
             raise ValidationError("Shared document edit requires one visible original memory")
         path, original = matches[0]
         target = Context(scope=original.scope, extensions={"_authorized_collective_document": path})
-        if shared_profile:
-            for scope in scopes:
-                self._authorize(security, scope, Action.WRITE, "edit_md_file")
-            target.extensions["_authorized_profile_scopes"] = scopes
-        units = asyncio.run(self._commands.edit_md_file(target, filename, old_text, new_text))
+        if is_shared_collective_diary(path):
+            if original.content.count(old_text) != 1:
+                raise ValidationError("Collective edit must preserve one non-empty memory block")
+            content = original.content.replace(old_text, new_text, 1).strip()
+            if content == original.content:
+                raise ValidationError("Collective edit must preserve one non-empty memory block")
+            if not content:
+                asyncio.run(self._commands.delete(DeleteSelector(
+                    scope=original.scope, unit_ids=[original.id], mode=DeleteMode.FORGET,
+                )))
+                units = []
+            else:
+                if len(content.splitlines()) != 1 or content.startswith("# "):
+                    raise ValidationError(
+                        "Collective edit must preserve one non-empty memory block"
+                    )
+                updated = asyncio.run(self._commands.update(
+                    original.id, original.scope, MemoryPatch(content=content),
+                ))
+                units = [updated]
+        else:
+            if shared_profile:
+                for scope in scopes:
+                    self._authorize(security, scope, Action.WRITE, "edit_md_file")
+                target.extensions["_authorized_profile_scopes"] = scopes
+            units = asyncio.run(self._commands.edit_md_file(target, filename, old_text, new_text))
         self._log(security.auth.actor, "edit_md_file", target_scope=target.scope,
                   detail={"previous_unit": original.id, "document": path})
         return [_strip_transient_metadata(unit) for unit in units]
@@ -219,7 +259,7 @@ class MdOpsMixin:
         coordinates = self._require_collective_subject(scope, security, action, operation)
         auth = self._authorize(security, scope, action, operation)
         target = context.extensions["collective_target"]
-        ordinary_diary = ""
+        visibility = None
         has_stable_agent = scope.agent not in ("", "main_agent")
         if target == "profile" and filename == "USER.md" and scope.user:
             scopes = self._profile_scopes(scope)
@@ -233,20 +273,27 @@ class MdOpsMixin:
             dimension = next(
                 (d for d in dimensions_of(scope, coordinates) if d.kind == target), None,
             )
-            if dimension is None or dimension not in self._member_store().active_dimensions(scope):
+            active = self._member_store().active_dimensions(scope)
+            if dimension is None or dimension not in active:
                 raise PermissionDeniedError("Collective document requires active membership")
             scopes = [
                 member.scope for member in self._member_store().members(dimension)
                 if member.scope.user == scope.user
             ]
-            path = collective_document_path(target, dimension.id, filename)
             if filename != "MEMORY.md":
-                ordinary_diary = MarkdownStore.resolve_md_path(filename, dimension.id)
+                required = dimensions_of(scope, coordinates)
+                if not coordinates.get("team") or not set(required).issubset(active):
+                    raise PermissionDeniedError(
+                        "Team diary requires active membership in its full context"
+                    )
+                visibility = and_merge(diary_visibility(required, active), [
+                    FilterClause("system_metadata.memory_class", FilterOp.EQ, "daily_memory"),
+                ])
+            path = collective_document_path(target, dimension.id, filename)
         else:
             raise ValidationError("Invalid collective document target or filename")
         self._log(security.auth.actor, operation, target_scope=scope, detail=auth)
-        paths = (path, ordinary_diary) if ordinary_diary else (path,)
-        return paths, _unique_scopes(scopes)
+        return (path,), _unique_scopes(scopes), visibility
 
     def _collective_document_units(self, path, scopes, filename, line_range):
         async def read():

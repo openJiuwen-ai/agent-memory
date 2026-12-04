@@ -17,7 +17,11 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.security.authorization.collective_read import COLLECTIVE_MEMBER_LIMIT
+from jiuwen_memory.common.security.authorization.collective_read import (
+    COLLECTIVE_MEMBER_LIMIT,
+    ORDINARY_VISIBILITY,
+    diary_visibility,
+)
 from jiuwen_memory.common.security.authorization.scope_rules import PrincipalPath, scope_covers
 from jiuwen_memory.common.security.request_context import reset_request_id, set_request_id
 from jiuwen_memory.common.security.space_decision import ATTR_PRINCIPAL_PATH
@@ -29,10 +33,20 @@ from jiuwen_memory.common.security.types import (
     Role,
 )
 from jiuwen_memory.common.type_def import (
-    MD_TITLE_KEY, Context, MemoryUnit, Modality, Scope, Segment, Temporal,
+    MD_TITLE_KEY,
+    Context,
+    MemoryUnit,
+    Modality,
+    Scope,
+    Segment,
+    Temporal,
 )
 from jiuwen_memory.common.type_def.filter import and_merge
-from jiuwen_memory.common.type_def.memory_filter import is_collective_metadata
+from jiuwen_memory.common.type_def.memory_filter import (
+    collective_destination_of,
+    is_collective_metadata,
+    matches_memory_unit,
+)
 from jiuwen_memory.control.collective.cross_space_recall import SpaceRecallTarget
 from jiuwen_memory.control.executor import ExecutorLane
 from jiuwen_memory.control.pipeline import route_value_of
@@ -61,23 +75,32 @@ class CollectiveOpsMixin:
     def _guard_collective_unit(self, unit: MemoryUnit, security: RequestSecurityContext) -> None:
         if not is_collective_metadata(unit.system_metadata):
             return
-        if unit.system_metadata.get("shareable") is True or portal_owns_collective_scope(unit.scope, security):
+        daily = unit.system_metadata.get("memory_class") == "daily_memory"
+        if portal_owns_collective_scope(unit.scope, security) or matches_memory_unit(
+            unit, ORDINARY_VISIBILITY
+        ):
             return
         coordinates = self._require_collective_subject(
             unit.scope, security, Action.READ, "read unit",
         )
         current = set(dimensions_of(unit.scope, coordinates))
         active = set(self._member_store().active_dimensions(unit.scope))
-        if not any(unit.system_metadata.get(d.kind) == d.id for d in current & active):
+        if daily:
+            allowed = matches_memory_unit(unit, diary_visibility(current, active))
+        else:
+            destination = collective_destination_of(unit.system_metadata)
+            allowed = any(d.kind == destination and unit.system_metadata.get(destination) == d.id
+                          for d in current & active)
+        if not allowed:
             raise PermissionDeniedError("memory is limited to its current collective context")
 
     async def _add_collective(
         self, sources, scope, *, security, system_metadata, user_metadata, tags,
         occurred_at, event_time,
     ) -> list[MemoryUnit]:
-        coordinates = self._require_collective_subject(scope, security, Action.WRITE, "add")
+        bound = self._require_collective_subject(scope, security, Action.WRITE, "add")
         options = dict(system_metadata or {})
-        coordinates = select_collective_coordinates(coordinates, options.pop("coords", None))
+        coordinates = select_collective_coordinates(bound, options.pop("coords", None))
         if options.keys() - {"infer", "shareable", "pipeline", "source_app"}:
             raise ValidationError("unsupported collective add system metadata")
         source_app = options.get("source_app", "")
@@ -177,6 +200,7 @@ class CollectiveOpsMixin:
             key = destinations[destination]
             target = scope
             metadata = collective_landing_metadata(destination, key, shareable=shareable)
+            metadata.update(bound)
             if source_app.strip():
                 metadata["source_app"] = source_app.strip()
             if destination == "user_profile":
@@ -187,7 +211,12 @@ class CollectiveOpsMixin:
                     skipped_member += 1
                     continue
             if destination == "project" and candidate.system_metadata.get("memory_class") == "daily_memory":
-                metadata["memory_class"] = "daily_memory"
+                if not bound.get("team") or not set(dimensions_of(scope, bound)).issubset(
+                    members.active_dimensions(scope)
+                ):
+                    skipped_member += 1
+                    continue
+                metadata.update(memory_class="daily_memory", shareable=False)
             for field in ("team_label", MD_TITLE_KEY):
                 if candidate.system_metadata.get(field):
                     metadata[field] = candidate.system_metadata[field]
@@ -244,10 +273,10 @@ class CollectiveOpsMixin:
         *,
         security: RequestSecurityContext,
     ) -> RetrievalResult:
-        coordinates = self._require_collective_subject(
+        bound = self._require_collective_subject(
             context.scope, security, Action.READ, "search"
         )
-        coordinates = select_collective_coordinates(coordinates, context.extensions.get("coords"))
+        coordinates = select_collective_coordinates(bound, context.extensions.get("coords"))
         policy_context = _recall_permission_context(
             context, query.filters, self._authorizer.routing_fields(),
         )
@@ -256,14 +285,15 @@ class CollectiveOpsMixin:
             context=policy_context, require_space=bool(context.scope.space),
         )
         resource = self._resource_descriptor(context.scope, Action.READ, "", policy_context)
+        memberships = self._member_store().contributors(context.scope)
+        current = dimensions_of(context.scope, coordinates)
         plan = self._authorizer.authorize_collective_search(
             auth=security.auth,
             resource=ResourceDescriptor(
                 Action.READ, "collective_search", context.scope, attributes=resource.attributes,
             ),
             environment=AuthorizationEnvironment.from_request(security, now=datetime.now(UTC)),
-            memberships=self._member_store().contributors(context.scope),
-            current=dimensions_of(context.scope, coordinates),
+            memberships=memberships, current=current,
             limit=COLLECTIVE_MEMBER_LIMIT,
         )
         if plan is None:
@@ -275,6 +305,12 @@ class CollectiveOpsMixin:
             route = route_value_of(query.extensions, filters, self._route_key())
             policy_clauses.append(_type_isolation_clause(route))
 
+        active = {
+            dimension for dimension, contributor in memberships if contributor == context.scope
+        }
+        policy_clauses.append(
+            diary_visibility(dimensions_of(context.scope, bound), active.intersection(current))
+        )
         merged, failures = self._recall_authorized_targets(
             [
                 SpaceRecallTarget(target.scope, (target.filters, *policy_clauses))

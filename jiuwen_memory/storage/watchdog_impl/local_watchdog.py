@@ -30,6 +30,7 @@ import os
 import re
 import threading
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -51,11 +52,12 @@ from jiuwen_memory.common.type_def import (
 )
 from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_value
 from jiuwen_memory.storage.markdown_impl import experience_blocks, profile_document
-from jiuwen_memory.storage.markdown_impl._md_blocks import collect_md_blocks
+from jiuwen_memory.storage.markdown_impl._md_blocks import collect_md_blocks, diary_lines
 from jiuwen_memory.storage.markdown_impl._md_path import (
     _FILE_NAME_TO_CLASS,
     collective_document_target,
     collective_landing_metadata,
+    is_shared_collective_diary,
     team_from_md_path,
 )
 from jiuwen_memory.storage.markdown_impl._md_path import (
@@ -456,8 +458,8 @@ class LocalWatchdog(Watchdog):
                 with document_operation(self._markdown_root, self._shadow.write_lock_key):
                     if not self._has_drift(rel):
                         continue
-                    self._sync_one(rel, deleted=False)
-                synced += 1
+                    if self._sync_one(rel, deleted=False):
+                        synced += 1
         # Files the index still knows but the user deleted while the watchdog was down.
         for rel in self._shadow.list_md_filenames(self._scope):
             if rel in present or not _is_watched_md(rel):
@@ -465,8 +467,8 @@ class LocalWatchdog(Watchdog):
             with document_operation(self._markdown_root, self._shadow.write_lock_key):
                 if not self._has_drift(rel):
                     continue
-                self._sync_one(rel, deleted=True)
-            synced += 1
+                if self._sync_one(rel, deleted=True):
+                    synced += 1
         return synced
 
     def _has_drift(self, md_filename: str) -> bool:
@@ -483,6 +485,8 @@ class LocalWatchdog(Watchdog):
                 md_filename,
             )
             return False
+        if is_shared_collective_diary(md_filename):
+            return True
         all_pairs = self._shadow.list_units_by_md(self._scope, md_filename)
         known_hashes = {ch for _, ch in all_pairs}
         active_pairs = self._shadow.list_units_by_md(
@@ -550,6 +554,8 @@ class LocalWatchdog(Watchdog):
         ARCHIVE 只改 lifecycle + remove(SOFT)，md 不删块），若只用 active 集合扣会把这
         残留块重插为 active 重复行（遗忘语义失效 + 内容重复）；全集扣除命中历史行、跳过 insert。
         """
+        if is_shared_collective_diary(md_filename):
+            return self._sync_shared_diary(md_filename, deleted)
         if md_filename == experience_blocks.DOCUMENT_PATH:
             return self._sync_experience(md_filename, deleted)
         if profile_document.is_profile_path(md_filename):
@@ -660,6 +666,52 @@ class LocalWatchdog(Watchdog):
             )
         return True
 
+    def _sync_shared_diary(self, md_filename: str, deleted: bool) -> bool:
+        resolved = _resolve_in_root(self._markdown_root, md_filename)
+        if resolved is None:
+            return False
+        path = Path(resolved)
+        raw = path.read_text(encoding="utf-8") if not deleted and path.is_file() else ""
+        entries = list(diary_lines(raw))
+        identifiers = [identifier for _, _, _, identifier in entries if identifier]
+        if len(set(identifiers)) != len(identifiers):
+            logger.warning("Shared diary contains duplicate Markdown block IDs")
+            return False
+
+        scope = self._scope
+        rows = self._shadow.list_units_by_md(scope, md_filename)
+        latest = self._shadow.latest_scope_by_md(scope, md_filename)
+        records, complete = self._load_units_for_sync([uid for uid, _ in rows], latest or scope)
+        if not complete:
+            return False
+        indexed = {unit.id: unit for unit in records}
+        visible = [unit for unit in records if unit.lifecycle is LifecycleState.ACTIVE]
+        retained: set[str] = set()
+        changed: list[MemoryUnit] = []
+        for _, body, _, identifier in entries:
+            if identifier in indexed:
+                old = indexed[identifier]
+                retained.add(old.id)
+                if old.lifecycle is LifecycleState.ACTIVE and old.content != body:
+                    segments = (
+                        [replace(old.segments[0], content=body)]
+                        if old.segments
+                        else [Segment(body)]
+                    )
+                    changed.append(replace(old, segments=segments))
+            else:
+                logger.debug(
+                    "LocalWatchdog: ignore unmarked or unknown shared diary entry in %s",
+                    md_filename,
+                )
+
+        if changed:
+            self._shadow.update_units(scope, changed)
+        missing = [unit.id for unit in visible if unit.id not in retained]
+        if missing:
+            self._shadow.delete_units(scope, missing)
+        return bool(changed or missing)
+
     def _load_units_for_sync(
         self,
         unit_ids: list[str],
@@ -711,11 +763,8 @@ class LocalWatchdog(Watchdog):
         """
         project = _project_from_md_path(md_filename)
         memory_class = _class_from_md_path(md_filename)
-        collective = collective_document_target(md_filename)
-        collective_metadata = {}
-        if collective is not None:
-            destination, key = collective
-            collective_metadata = collective_landing_metadata(destination, key)
+        target = collective_document_target(md_filename)
+        collective_metadata = collective_landing_metadata(*target) if target else {}
         now = datetime.now(UTC)
         unit_id = str(uuid.uuid4())
         return MemoryUnit(
@@ -736,7 +785,7 @@ class LocalWatchdog(Watchdog):
                 COORDS_KEY: {"project": project},
                 "project": project,
                 **({"team": team_from_md_path(md_filename)}
-                   if memory_class == "team_memory" and collective is None else {}),
+                   if memory_class == "team_memory" and not collective_metadata else {}),
                 **collective_metadata,
                 MEMORY_CLASS_KEY: memory_class,
                 MD_FILENAME_KEY: md_filename,

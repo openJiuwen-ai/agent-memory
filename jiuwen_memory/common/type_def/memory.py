@@ -345,6 +345,7 @@ MEMORY_CLASS_KEY = "memory_class"
 # 它是普通字符串键，不进瞬态集合——落盘进 unit_json 与表列两处冗余但无害：
 # 表列用于召回查询，unit_json 内的用于反序列化兜底。
 MD_FILENAME_KEY = "md_filename"
+DIARY_BLOCK_ID_KEY = "diary_block_id"
 
 # md 块标题：LLM 抽取时与 tier/tags 同一 prompt 一并产出（F08 §8），构建派生 unit 时写入
 # ``unit.system_metadata[MD_TITLE_KEY]``，``MarkdownStore.write`` 渲染标题行时读取——
@@ -373,6 +374,7 @@ CONSOLIDATION_DONE_AT_KEY = "consolidation_done_at"
 # 按标签的批量删除范围。故在写入边界拒绝。
 KERNEL_SYSTEM_METADATA_KEYS = frozenset(
     {
+        DIARY_BLOCK_ID_KEY,
         # 调用级写入开关（F10）：由写入边界解释后剥离，绝不允许作为普通系统元数据落盘。
         "merge_extract",
         "privacy_level",

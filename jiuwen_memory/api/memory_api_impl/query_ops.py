@@ -37,6 +37,7 @@ from jiuwen_memory.common.plaintext import PlaintextDataError
 from jiuwen_memory.common.security import principal, space_predicates
 from jiuwen_memory.common.security.authorization.collective_read import (
     ORDINARY_VISIBILITY,
+    diary_visibility,
     own_visibility,
 )
 from jiuwen_memory.common.security.privacy.base import privacy_operation
@@ -903,7 +904,11 @@ class QueryOpsMixin:
             if coordinates is not None:
                 self._require_collective_subject(scope, security, Action.READ, "list")
                 active = set(self._member_store().active_dimensions(scope))
-                visibility = own_visibility(active.intersection(dimensions_of(scope, coordinates)))
+                current = dimensions_of(scope, coordinates)
+                visibility = and_merge(
+                    own_visibility(active.intersection(current)),
+                    [diary_visibility(current, active)],
+                )
             effective_filters = and_merge(effective_filters, [visibility])
         # list 必须注入第一族，否则个体空间的隔离只在 search 上成立：它是同样按空间返回
         # 条目的批量入口，不注入的后果与 search 同因同向。第二段逐条鉴权不能替代谓词——

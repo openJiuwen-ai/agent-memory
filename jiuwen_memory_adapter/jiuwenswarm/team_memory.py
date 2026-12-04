@@ -105,6 +105,7 @@ class TeamMemoryScene(BaseDocumentScene):
             filters["system_metadata.memory_class"] = {"eq": "user_profile"}
         elif target == "project" and project:
             filters["system_metadata.collective.project"] = {"eq": project}
+            filters["system_metadata.collective_destination"] = {"in": ["", "project"]}
         elif target:
             filters["system_metadata.collective_destination"] = {"eq": target}
         if exclude_credentials:
@@ -130,7 +131,8 @@ class TeamMemoryScene(BaseDocumentScene):
     ) -> list[dict[str, Any]]:
         filters: dict[str, Any] = {
             "system_metadata.project": {"eq": project},
-            "system_metadata.memory_class": {"ne": "team_memory"},
+            "system_metadata.memory_class": {"not_in": ["team_memory", "daily_memory"]},
+            "system_metadata.collective_destination": {"eq": ""},
         }
         if exclude_credentials:
             filters["system_metadata.is_credential"] = {"ne": "true"}
