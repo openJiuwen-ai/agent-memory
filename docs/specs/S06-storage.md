@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-01 |
+| 最近一次修订日期 | 2026-12-03 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md |
 ## Markdown 块更新契约
@@ -1107,3 +1107,9 @@ Swarm 内置 SDK 的经验文档模式将可用技能直接写入宿主技能库
 失效授权集合内的全部旧副本，并保证失败时不留下部分更新。默认实现抛
 `UnsupportedStorageCapabilityError`，不降级为单 Scope 编辑。RoutingDomainStore 委托
 活动数据面的同名契约。普通 `edit_md_file` 的原参数保持不变，Engine 不额外传实现私有参数。
+
+## 本机视频资源台账
+
+视频资源目录保存独立 SQLite 台账和图片文件，台账记录完整 Scope、资源 ID、关联 MemoryUnit ID、解析与归档状态、版本和哈希。正文与 tags 不另建权威副本，资源详情回读记忆真源。视频台账不是新的记忆 StoreManager 端口。
+
+媒体台账以事务更新，资源使用非阻塞跨进程租约。受管副本目录不得递归落入其他 Scope 的导入根；只能删除系统创建的受管副本，禁止删除调用方源文件。不确定提交须保守保留，不从“没有回执”推断“没有记忆”。

@@ -598,7 +598,8 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         contexts: list[PermissionContext] = []
         for scope in scopes:
             for unit in self._list_units(scope):
-                self._ensure_unit_scope(unit, scope)
+                if unit.scope != scope:
+                    raise ValidationError("batch update candidate scope mismatch")
                 # 仅匹配 ACTIVE 态：SUPERSEDED 历史版本不应参与批量更新（Issue #8）
                 if unit.lifecycle != LifecycleState.ACTIVE:
                     continue

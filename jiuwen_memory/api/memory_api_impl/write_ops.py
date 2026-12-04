@@ -238,6 +238,39 @@ def _with_producer_marks(
 class WriteOpsMixin:
     """Data-plane write: add/batch and write-target resolution."""
 
+    async def _finish_video_archive(
+        self, archive, resource_id, scope, security, units=None, failed=False
+    ):
+        # Core memory has its own commit receipt; archive scheduling cannot roll it back.
+        try:
+            await self._run_blocking(
+                _io_lane(),
+                archive.record_completion,
+                resource_id,
+                scope,
+                units,
+                failed,
+            )
+            await self._run_blocking(
+                _io_lane(),
+                archive.complete_native,
+                resource_id,
+                scope,
+                self,
+                security,
+                units,
+                failed,
+            )
+        except Exception as exc:
+            logger.warning("Video archive completion deferred error_type=%s", type(exc).__name__)
+            try:
+                await self._run_blocking(_io_lane(), archive.kick_native, scope, self, security)
+            except Exception as recovery_error:
+                logger.warning(
+                    "Video archive recovery deferred error_type=%s",
+                    type(recovery_error).__name__,
+                )
+
     def add(
         self,
         content: str,
@@ -273,9 +306,7 @@ class WriteOpsMixin:
 
     def _authorize_and_check(self, security, target, permission_context, coords, metadata):
         """鉴权 + 空间可写性检查：都是同步 I/O，放在同一工作线程里执行。"""
-        auth = self._authorize(
-            security, target, Action.WRITE, "add", context=permission_context
-        )
+        auth = self._authorize(security, target, Action.WRITE, "add", context=permission_context)
         self._authorize_experience_space(security, coords, metadata)
         self._ensure_space_writable(target)
         return auth
@@ -309,8 +340,13 @@ class WriteOpsMixin:
                     "collective sources cannot be combined with raw content, assets or continuity"
                 )
             return await self._add_collective(
-                sources, scope, security=security, system_metadata=metadata,
-                user_metadata=user_metadata, tags=tags, occurred_at=occurred_at,
+                sources,
+                scope,
+                security=security,
+                system_metadata=metadata,
+                user_metadata=user_metadata,
+                tags=tags,
+                occurred_at=occurred_at,
                 event_time=event_time,
             )
         _validate_message_role(system_metadata, continuity=continuity)
@@ -332,9 +368,16 @@ class WriteOpsMixin:
                 occurred_at=occurred_at,
             )
         return await self._add_impl(
-            content, scope, source, security=security, assets=assets, tags=tags,
-            system_metadata=system_metadata, user_metadata=user_metadata,
-            occurred_at=occurred_at, event_time=event_time,
+            content,
+            scope,
+            source,
+            security=security,
+            assets=assets,
+            tags=tags,
+            system_metadata=system_metadata,
+            user_metadata=user_metadata,
+            occurred_at=occurred_at,
+            event_time=event_time,
             operation_id=operation_id,
         )
 
@@ -394,9 +437,7 @@ class WriteOpsMixin:
         _reject_invalid_content(content)
         content_digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
         if operation_id:
-            existing = getattr(self, "_add_receipts", {}).get(
-                _receipt_key(identity, operation_id)
-            )
+            existing = getattr(self, "_add_receipts", {}).get(_receipt_key(identity, operation_id))
             if existing is not None:
                 self._check_receipt_replay_scope(security, identity, scope, existing)
                 if existing.batch_result is not None:
@@ -461,22 +502,39 @@ class WriteOpsMixin:
             system_metadata,
         )
         write_started = datetime.now(UTC)
-        units = await self._commands.write(
-            content,
-            target,
-            source,
-            assets=assets,
-            tags=tags,
-            system_metadata=_with_author_marks(
-                _with_producer_marks(system_metadata, security),
-                self._resource_principal(security, Action.WRITE, target),
-            ),
-            user_metadata=user_metadata,
-            occurred_at=occurred_at,
-            merge_extract=merge_extract,
-            **({"event_time": event_time} if event_time is not None else {}),
-            **({"source_ref": source_ref} if source_ref else {}),
-        )
+        archive = self.video_resources if source == Modality.VIDEO else None
+        archive_id = None
+        if archive is not None:
+            content, archive_id = await self._run_blocking(
+                _io_lane(),
+                archive.prepare_native,
+                content,
+                target,
+                self,
+                security,
+                system_metadata or {},
+            )
+        try:
+            units = await self._commands.write(
+                content,
+                target,
+                source,
+                assets=assets,
+                tags=tags,
+                system_metadata=_with_author_marks(
+                    _with_producer_marks(system_metadata, security),
+                    self._resource_principal(security, Action.WRITE, target),
+                ),
+                user_metadata=user_metadata,
+                occurred_at=occurred_at,
+                merge_extract=merge_extract,
+                **({"event_time": event_time} if event_time is not None else {}),
+                **({"source_ref": source_ref} if source_ref else {}),
+            )
+        except BaseException:
+            if archive_id is not None:
+                await self._finish_video_archive(archive, archive_id, target, security, failed=True)
+            raise
         outputs = tuple(
             {
                 "unit_id": unit.id,
@@ -503,6 +561,8 @@ class WriteOpsMixin:
         await self._run_blocking(
             _io_lane(), self._log, identity, "add", target_scope=target, detail=auth
         )
+        if archive_id is not None:
+            await self._finish_video_archive(archive, archive_id, target, security, units)
         return [_strip_transient_metadata(unit) for unit in units]
 
     # -- 写入回执：单条与批量共用 ---------------------------------------------------
@@ -852,8 +912,12 @@ class WriteOpsMixin:
             pending.append((key, content, merged))
         if pending:
             decisions = collective.route_many(
-                self._router, [self._privacy.preview(content) if self._privacy else content
-                               for _key, content, _meta in pending], ctx
+                self._router,
+                [
+                    self._privacy.preview(content) if self._privacy else content
+                    for _key, content, _meta in pending
+                ],
+                ctx,
             )
             for (key, _content, merged), decision in zip(pending, decisions):
                 merged.update(collective.decision_metadata(decision))
@@ -973,9 +1037,7 @@ class WriteOpsMixin:
             error_type=error_type or type(error).__name__,
             operation_id=operation_id,
             # 空串只表示「这一项没有带 continuity」；带接续的失败项落 rejected（S02/S11）。
-            continuity_status=(
-                "rejected" if getattr(item, "continuity", None) is not None else ""
-            ),
+            continuity_status=("rejected" if getattr(item, "continuity", None) is not None else ""),
         )
 
     def _normalize_batch_item(
@@ -1364,23 +1426,82 @@ class WriteOpsMixin:
                 nonlocal stopped_index
                 if not run:
                     return
-                write_started = datetime.now(UTC)
-                remapped = await self._commands.batch_write_aligned(
-                    [
-                        replace(
-                            item,
-                            system_metadata=_with_author_marks(
-                                _with_producer_marks(item.system_metadata, security),
-                                self._resource_principal(security, Action.WRITE, item.scope),
-                            ),
+                if (
+                    self.video_resources is not None
+                    and any(item.source == Modality.VIDEO for _, item, _ in run)
+                    and len(run) > 1
+                ):
+                    ordinary = []
+                    for entry in run:
+                        if stopped_index is not None:
+                            break
+                        if entry[1].source == Modality.VIDEO:
+                            await flush(ordinary)
+                            ordinary = []
+                            if stopped_index is None:
+                                await flush([entry])
+                        else:
+                            ordinary.append(entry)
+                    if stopped_index is None:
+                        await flush(ordinary)
+                    return
+                archive = self.video_resources if run[0][1].source == Modality.VIDEO else None
+                archive_id = None
+                if archive is not None:
+                    index, item, auth = run[0]
+                    try:
+                        content, archive_id = await self._run_blocking(
+                            _io_lane(),
+                            archive.prepare_native,
+                            item.content,
+                            item.scope,
+                            self,
+                            security,
+                            item.system_metadata or {},
                         )
-                        for _, item, _ in run
-                    ],
-                    [(index, item) for index, item, _ in run],
-                    continue_on_error=continue_on_error,
-                    merge_extract=merge_extract,
-                )
+                        run = [(index, replace(item, content=content), auth)]
+                    except Exception as exc:
+                        outcomes[index] = self._batch_outcome(index, item, exc)
+                        if not continue_on_error:
+                            stopped_index = index
+                        return
+                write_started = datetime.now(UTC)
+                try:
+                    remapped = await self._commands.batch_write_aligned(
+                        [
+                            replace(
+                                item,
+                                system_metadata=_with_author_marks(
+                                    _with_producer_marks(item.system_metadata, security),
+                                    self._resource_principal(security, Action.WRITE, item.scope),
+                                ),
+                            )
+                            for _, item, _ in run
+                        ],
+                        [(index, item) for index, item, _ in run],
+                        continue_on_error=continue_on_error,
+                        merge_extract=merge_extract,
+                    )
+                except BaseException:
+                    if archive_id is not None:
+                        await self._finish_video_archive(
+                            archive,
+                            archive_id,
+                            run[0][1].scope,
+                            security,
+                            failed=True,
+                        )
+                    raise
                 for engine_outcome, (index, item, auth) in zip(remapped, run):
+                    if archive_id is not None:
+                        await self._finish_video_archive(
+                            archive,
+                            archive_id,
+                            item.scope,
+                            security,
+                            engine_outcome.units,
+                            failed=bool(engine_outcome.error),
+                        )
                     outcomes[index] = engine_outcome
                     # 去重命中会返回既有单元，无条件记 ``True`` 会把复用误报成新建（同单条）。
                     receipt_outputs.extend(
@@ -1513,7 +1634,8 @@ class WriteOpsMixin:
                 for outcome in outcomes.values():
                     item = outcome.item
                     outcome.item = replace(
-                        item, content=self._privacy.preview_echo(item.content),
+                        item,
+                        content=self._privacy.preview_echo(item.content),
                         tags=self._privacy.preview_echo(item.tags),
                         system_metadata=self._privacy.preview_echo(item.system_metadata),
                         user_metadata=self._privacy.preview_echo(item.user_metadata),

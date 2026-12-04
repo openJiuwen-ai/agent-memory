@@ -5,8 +5,49 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-01 |
+| 最近一次修订日期 | 2026-12-03 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；Portal 设计见 `docs/features/entry/F05-personal-memory-portal.md`；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
+
+## Portal 视频与 Embedding 模型配置
+
+视频理解项可选 provider=openai/token_plan，旧配置默认 openai；GET 返回选择，POST 保存选择。
+两者均使用 OpenAI 兼容视频输入协议，启动装配使用同一视频 LLM 实现及各自保存的地址、模型、凭据。
+
+ASR 项可选 provider=openai_transcription/token_plan，省略沿用 OpenAI，GET 始终返回选择。
+Token Plan 的 base_url 必须以 /api/v1 或 /api/v1/services/aigc/multimodal-generation/generation
+结尾，须 API Key，不允许 no_auth；应用配置时装配相应原生 ASR 插件。OpenAI 继续默认按 600 秒
+分音轨；Token Plan 自动将分段上限收紧到 290 秒，输入为 16kHz 单声道 WAV、每段最多 10 MiB，
+以适应服务单次 5 分钟限制。用户不需要手工切分视频。
+
+HTTP 宿主可注入独立持久化配置，开放 `/v1/portal-videos/settings`。只允许宿主授权
+主体读写。GET 返回 available、version、requires_restart，以及 vision/asr 各自的
+base_url、model、no_auth、key_configured；不得返回 API Key 或凭据引用。
+POST 接收 `{version, models: {vision, asr}}`，也可单独提交 vision 或 asr；未提交项保留最新持久化值，不读取另一表单的草稿。每项必须包含 base_url、model、api_key、
+no_auth。地址仅 http(s)，禁止 URL 内凭据、query、fragment、控制字符。空 Key 仅在
+同地址且已有凭据时保留；否则须输入 Key 或显式 no_auth。CAS 版本冲突不覆盖其他保存。
+
+Key 复用现有凭据加密存储，快照只持有不透明引用。此设置与普通 LLM 配置独立。
+宿主绑定共享视频规约实例时，保存先构造完整 VLM/ASR 客户端，再以 CAS 提交快照并一起发布；
+构造或 CAS 失败不替换当前客户端。视频/ASR 尚未配齐时允许独立保存，补齐后再一起热应用。每个开始处理的视频固定一组客户端直到结束，后续视频使用新组；
+旧组在最后一个使用者结束后释放，宿主关闭等待在途配置发布，关闭后不允许再次发布。
+GET 增加 video_hot_update、video_requires_restart、embedding_requires_restart；
+requires_restart 为两个 restart 标记的并集。独立宿主未绑定热更新时保存后仍需重启。
+当前热更新只支持一个已缓存的共享视频规约目标；瞬时实例或多个独立目标拒绝保存并提示重启，
+不构造与实际处理无关的规约实例。保存成功不代表模型可连接或支持视频/时间戳 ASR。
+普通文本 LLM 继续使用原有配置及生效规则。
+
+宿主可选注入 embedding 默认配置；未启用时不开放此项。启用后 GET 的 models 增加
+embedding，含 provider、local_path、dimension 以及上述脱敏连接字段。
+POST 可独立提交 `{version, models: {embedding}}`，或与 vision/asr 一并保存；
+未提交的模型配置必须原样保留，仍共享 CAS version。embedding 必须含 provider、
+local_path、dimension、base_url、model、api_key、no_auth。
+provider 仅 bge_m3/openai：前者 local_path 限制在容器 /models-local 的子目录内，
+拒绝路径穿越，忽略远程连接字段且不保留远程 Key；后者沿用 http(s) 地址及凭据校验。
+dimension 必须等于宿主声明的已有向量库维度，本机为 1024，不允许此入口修改向量库结构。
+两种方式均在重启后装配；保存不调用模型、不证明路径或服务可用。更换模型需另外重建
+已有向量索引，即使维度相同，也不得将新旧模型生成的向量当作相同语义空间。
+新视频能力以运行时有效 Embedding 配置为前提，页面保存但尚未重启不解除门禁。
+配置判定不调用外部服务探活；不会将配置存在等同于模型推理成功。历史视频的读取和管理不受此门禁影响。
 
 ## 范围 / 边界
 
@@ -35,7 +76,7 @@
 在装配前抛出 `ValidationError`。省略 `memory_api` 或设置为 `null` 时使用内核默认配置。
 SDK 的 `Config` 直接接收内核配置。
 
-## Portal 配置保存与恢复
+## 普通 LLM 的 Portal 配置保存与恢复
 
 启动新的 SDK Runtime 时禁用 Portal，只使用启动配置，跳过 Portal 的配置库。旧库损坏时，
 也可以按启动配置继续运行。
@@ -759,3 +800,43 @@ SDK 接入层可通过 `jiuwen_memory.api.should_write_document(raw)` 归一文�
 布尔值原样返回，空值为假，数字按是否为零转换。
 字符串支持 `true/false`、`1/0`、`yes/no`、`on/off`，忽略首尾空白和大小写。
 无法识别的值抛出 `ValidationError`。
+
+## HTTP 视频临时源文件配置
+
+HTTP 宿主可配置 http.portal_video.storyboard_mode=true；该兼容配置缺省 false，
+不自动启用删除源文件。temporary_retention_seconds 默认 86400、最小 60，用于未提交/原生失败的
+临时视频；不覆盖运行中任务，也不删除原生成功但尚未完成图片归档的源文件。
+标准 HTTP/SDK 复用 Scope 队列推进单资源归档，HTTP 在认证后的资源操作中登记到期清理；不需要注入维护工厂，也不接受浏览器自报维护身份。配置重启生效，沿用已有持久卷。
+
+## 视频资源归档配置
+
+`globals.video_archive` 是可信宿主配置：False 禁用自动归档；对象包含绝对 `root`、按完整 Scope 指定的 `bindings`（每项 scope/root）、`storyboard_mode` 及可选 max_bytes、max_duration、reserve_bytes、temporary_retention_seconds。bindings 目录必须在 root 内且不能被另一个 Scope 的导入根覆盖。
+
+未显式配置时，从有效 local_media_roots 推导同级的私有 `.memory-video-<配置指纹>` 目录及各 Scope 子目录；同时识别 normalizer 显式 params 中的导入根，将受管根追加到实际准入配置。无本地导入根时不启用。推导目录若被其他导入根覆盖，必须显式配置独立目录，不能降低隔离。关闭不改变原视频解析语义。
+
+本机已有 Portal 部署将原 http.portal_video 配置作为 globals.video_archive 传入，复用原资源库与媒体卷，不迁移或删除旧视频记录。升级 SDK 包即可使用自动归档；Swarm 提交工具和参数不变。部署仍需 FFmpeg/ffprobe，并有可写目录。SDK Portal 负责展示，不作为归档任务的必要启动条件。
+
+自动推导归档前先校验导入根及完整 Scope；无效 JSON、非列表、非法绑定或不可写的推导目录只禁用可选归档，
+不让未成功启用的视频配置阻断文字能力。该降级不改变原生视频导入的权限和路径校验。
+显式提供 video_archive 对象时，非法导入配置及目录错误仍拒绝装配，不能静默忽略宿主指定的存储。
+
+### 视频理解与 ASR 启停
+
+GET 的 vision/asr 增加 enabled 布尔字段；旧配置默认 true，Embedding 不接受此字段。
+宿主存在单个已缓存共享视频目标时才报告 video_hot_update=true，并提供运行时开关；其余宿主仅提供配置入口。
+POST 支持 `{version, models: {vision: {enabled: false}}}`，asr 同理；完整视频配置也可携带 enabled。
+开关必须是真正的布尔值，启用前须已保存地址和模型名；未配置时页面先打开配置弹窗。
+启停沿用配置授权和 CAS，拒绝时不提交，不重建客户端；持久化后发布到实际视频目标，关闭期间不得重新发布。
+保存完整但尚未配齐的模型配置时，开关仍独立发布；未应用的客户端配置继续报告需重启/待生效，不能因开关成功而标为已应用。
+宿主初始化模型设置服务时恢复开关，禁用状态必须有可绑定的共享视频目标；无目标不得静默忽略禁用配置。
+
+停用保留连接与加密凭据，阻止新视频准入和规约。视频解析需要同时启用视频理解及 ASR，
+已进入规约并持有客户端快照的任务继续使用原快照；既有卡片和图片读取不受影响。
+页面采用紧凑配置列表与弹窗内独立保存，不合并主模型保存。取消弹窗不修改已保存配置；
+保存冲突不提升旧表单的提交版本，需关闭后重新打开并核对最新配置。Key 不回填，保存失败保留当前输入。
+
+首次配置时若尚无活动视频目标且非瞬时装配，允许持久化视频和 ASR 连接，保留 video_requires_restart=true；不报告热应用成功。无目标时启停仍拒绝，前端保留禁用的开关并提示重启。
+
+视频资源实现由 `video_resources` 命名空间声明（默认实例 target=local），以 `globals.video_resources` 选择具名实例（缺省 default）或内联 target/params。宿主工厂的可选 config 使用相同选择语义；目录、身份及准入配置只由可信宿主注入，不接收浏览器指定实现。未知实现拒绝装配，不降级为 local。
+
+资源插件提供独立装配端口：prepare 在规约装配前准备配置并声明是否启用，build 在依赖就绪后交付服务。默认本地目录推导与导入根处理只属于 local 插件；其他实现无需配置本地归档目录。

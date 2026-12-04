@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/control/ |
-| 最近一次修订日期 | 2026-12-02 |
+| 最近一次修订日期 | 2026-12-03 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F10-batch-update-api.md |
 | 规划中的变更 | 群体记忆与空间治理（含契约与决策）见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)；本文描述当前形态 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F03-control-pipeline-routing.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/control/F06-middle-term-memory.md，docs/features/control/F08-engine-job-builder-alignment.md，docs/features/construction/F13-dreaming.md，docs/features/common/F08-memory-tree.md，docs/features/common/F03-scope-space-isolation.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/storage/F07-storage-manager-domain-store-split.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
@@ -900,3 +900,19 @@ MemoryAPI 返回用户终端；不把原文附加到 MemoryUnit、普通 get/rec
   保护的数据不能进运行日志）；确需定位时用 `redact_for_log` / `scope_for_log` 标记。
 - 回执错误口径统一：领域异常保留类型与消息；非领域异常一律 `InternalError` +
   「unexpected write failure」，不把内部异常原文带回调用方。
+
+批量更新候选解析须验证 DomainStore 返回条目的完整 Scope 与目标 Scope 相等；错域候选在写入前抛 ValidationError，不进入授权后变更。
+
+## 原生视频图文归档
+
+视频资源使用固定单选分类，按 S02 的 category 契约保存和过滤。初始分类读取有效关联记忆的模型推断；人工覆盖持久化在资源登记中，先校验完整 Scope、当前写权限及解析完成状态。分类与文件名/标签筛选均在资源计数和分页前执行，不重新调模型或修改记忆本体。分类写入只原子更新资源的分类字段，其他资源快照保存必须保留最新人工分类，避免跨运行时覆盖。
+
+视频资源服务在已鉴权的原生写入之前取得受控副本，写入成功后异步按有效 CLM 时间范围归档。视频感知、事件整理及构建仍沿原流水线；图片失败只影响归档状态，不重复视频推理或写记忆。批量接入只在 VIDEO 边界切分，保留连续非视频项的原有合并规则。
+
+资源租约跨进程保护准备、解析和发布；新实例不能重置另一实例的活动任务。核心写入不确定时标需对账，图文归档中断可使用当前授权恢复；未取得有效权限不能恢复、交付媒体或释放副本。SDK 写入完成立即调度；成功资源的剩余归档可通过授权 Portal 资源读取重新调度。HTTP/SDK 归档按完整 Scope 排队并处理该 Scope 的待办；HTTP 在途解析等待时让出工作线程，不阻塞其他用户已完成的视频归档。标准 HTTP 提交和重试自动调度，授权列表可恢复待办；不要求独立启动器或维护线程。单资源处理统一承担就绪源的完整性复核及释放，不再提供全库维护线程入口。资源原文件释放须在完整归档与预览校验后完成。核心提交 ID 先写独立原子回执，资源数据库暂时失败后可重放完成通知，不能重跑视频推理。
+
+标准 HTTP 在已认证的资源操作后登记来源保留期，由服务内部单个线程唤醒到期处理，不要求浏览器持续在线。按 owner 读取并在资源租约及锁内重查当前权限、任务和对账状态；无权或不确定时保留文件。已遗忘源可释放，归档图片仍遵循既有访问关闭策略。关闭服务时停止等待并回收线程。
+
+视频资源服务经 VideoResourceProducer 注册和配置装配；资源端口定义模型设置、更新及发布协议，具体后台线程、图片与持久化实现不进入公共契约。构建归属装配上下文，不在不同宿主之间隐式共享。
+
+资源插件提供独立装配端口：prepare 在规约装配前准备配置并声明是否启用，build 在依赖就绪后交付服务。默认本地目录推导与导入根处理只属于 local 插件；其他实现无需配置本地归档目录。

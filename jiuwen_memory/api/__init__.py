@@ -5,6 +5,7 @@
 调用所需的全部类型，调用方无需 import 内核其他包。
 """
 
+# Trusted host compatibility adapters; normal clients use MemoryAPI.video_resources.
 from jiuwen_memory.api.human_view import HumanView, HumanViewRuntime
 from jiuwen_memory.common.egress import EgressInventory, EgressRow
 from jiuwen_memory.common.errors import (
@@ -153,6 +154,11 @@ from jiuwen_memory.control import (
     UpdateSelector,
 )
 from jiuwen_memory.control.types import EvolveTaskOptions
+from jiuwen_memory.control.video_resources import (
+    VIDEO_RESOURCE_PREFIX,
+    VideoResourceError,
+    VideoResourceService,
+)
 from jiuwen_memory.retrieval import (
     DisclosureLevel,
     RetrievalResult,
@@ -196,6 +202,7 @@ from .memory_api_impl import (
 from .memory_api_impl.assembly import (
     _prepare_document_dreaming as _prepare_document_dreaming,
 )
+from .memory_api_impl.assembly import create_video_resources
 from .personal_memory import read_personal_record
 from .runtime_configuration import sdk_continuity_runtime_identity
 from .search_options import SearchOptions
@@ -364,3 +371,6 @@ __all__ += [
     "ContinuityWrite", "ContinuityEvent", "Duty", "EvidenceRelation", "MemoryRef",
     "RelationRecord", "RelationStatus", "RoleViewQuery", "TaskRequest", "ViewBudget",
 ]
+
+__all__ += ["VideoResourceService", "VideoResourceError", "VIDEO_RESOURCE_PREFIX",
+            "create_video_resources"]

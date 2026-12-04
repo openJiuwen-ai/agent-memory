@@ -14,6 +14,7 @@ from jiuwen_memory.api import (
     Scope,
     Surface,
     UnsupportedCapabilityError,
+    UpdateMode,
     ValidationError,
     new_request_context,
     read_personal_record,
@@ -31,7 +32,7 @@ PROFILE_SUMMARY_VERBS = frozenset({
 })
 EXPERIENCE_VERBS = {"experience_list", "experience_get", "experience_rate"}
 BROWSER_VERBS = CONFIG_VERBS | EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | {
-    "list", "search", "add", "get", "update", "delete",
+    "list", "search", "add", "get", "update", "batch_update", "delete",
 }
 _MAX_EXPERIENCES = 10000
 
@@ -135,9 +136,9 @@ def _list_experiences(api, payload, scope: Scope, security):
         raise ValidationError("unsupported experience list fields")
     offset, limit = payload.get("offset", 0), payload.get("limit", 20)
     query, category = payload.get("query", ""), payload.get("category", "")
-    if type(offset) is not int or offset < 0:
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise ValidationError("invalid experience list options")
-    if type(limit) is not int or not 1 <= limit <= 100:
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
         raise ValidationError("invalid experience list options")
     if not isinstance(query, str) or not isinstance(category, str):
         raise ValidationError("invalid experience list options")
@@ -160,7 +161,8 @@ def _list_experiences(api, payload, scope: Scope, security):
             continue
         matches.append(item)
     matches.sort(key=lambda item: (item["updated_at"] or "", item["id"]), reverse=True)
-    visible = matches[offset:offset + limit]
+    end_offset = offset + limit
+    visible = matches[offset:end_offset]
     skills = _related_skills(api, scope, [item["id"] for item in visible], security)
     for item in visible:
         item["has_skills"] = bool(skills[item["id"]])
@@ -170,8 +172,10 @@ def _list_experiences(api, payload, scope: Scope, security):
             continue
         item["counts"] = counts
     return {
-        "available": True, "items": visible,
-        "count": len(matches), "categories": categories,
+        "available": True,
+        "items": visible,
+        "count": len(matches),
+        "categories": categories,
         "sources": sorted({item["source"] for item in items if item["source"]}),
         "agents": [[agent, agent] for agent in agents],
         "projects": sorted({item["project"] for item in items if item["project"]}),
@@ -225,6 +229,16 @@ def _content(value):
     return value.strip()
 
 
+def _tags(value):
+    if not isinstance(value, list) or len(value) > 20:
+        raise ValidationError("tags must be an array with at most 20 entries")
+    if any(not isinstance(tag, str) or not tag.strip() or len(tag.strip()) > 80
+           or any(ord(char) < 32 for char in tag) or "," in tag or "，" in tag
+           for tag in value):
+        raise ValidationError("invalid tag")
+    return list(dict.fromkeys(tag.strip() for tag in value))
+
+
 def _add_scope(actor, write_scope, agent):
     if not actor.org or not actor.user:
         raise PermissionDeniedError(message="personal writes require a user identity")
@@ -255,7 +269,14 @@ def _bind_personal_portal_context(security: RequestSecurityContext) -> RequestSe
 
 
 def invoke_browser_api(
-    api, verb, payload, *, security, write_scope=None, experience_space=None, configuration=None,
+    api,
+    verb,
+    payload,
+    *,
+    security,
+    write_scope=None,
+    experience_space=None,
+    configuration=None,
 ):
     """Apply browser request restrictions before calling the public memory API."""
     if verb not in BROWSER_VERBS:
@@ -304,7 +325,7 @@ def invoke_browser_api(
                 return {"available": False, "reason": str(exc)}
         return {"available": True, **result}
 
-    if verb in {"list", "search", "get", "update", "delete"}:
+    if verb in {"list", "search", "get", "update", "batch_update", "delete"}:
         security = _bind_personal_portal_context(security)
 
     if verb == "list":
@@ -325,6 +346,30 @@ def invoke_browser_api(
         return to_jsonable(api.search(**arguments, security=security))
 
     arguments = parse_request(verb, payload)
+    if verb == "batch_update":
+        selector = arguments["selector"]
+        ids = selector.unit_ids
+        patches = arguments["patches"]
+        if set(payload) - {"selector", "patches", "continue_on_error"} or set(
+            payload["selector"]
+        ) != {"scope", "unit_ids"}:
+            raise ValidationError("browser batch update requires up to 200 explicit targets")
+        if selector.scope is None or not ids:
+            raise ValidationError("browser batch update requires up to 200 explicit targets")
+        if len(ids) > 200 or len(set(ids)) != len(ids):
+            raise ValidationError("browser batch update requires up to 200 explicit targets")
+        if any(not value for value in ids) or len(patches) not in {1, len(ids)}:
+            raise ValidationError("browser batch update requires up to 200 explicit targets")
+        for raw, patch in zip(payload["patches"], patches, strict=True):
+            if set(raw) - {"tags", "mode"} or "tags" not in raw:
+                raise ValidationError("browser batch update only accepts tags")
+            if patch.mode != UpdateMode.OVERWRITE:
+                raise ValidationError("browser tag updates must use overwrite")
+            patch.tags = _tags(patch.tags)
+        # Preflight personal ownership/lifecycle for the complete explicit target set.
+        for unit_id in ids:
+            _require_active_record(api, selector.scope, unit_id, security)
+        return to_jsonable(api.batch_update(**arguments, security=security))
     if verb == "add":
         scope = payload["scope"]
         metadata = payload.get("system_metadata", {})
@@ -340,14 +385,19 @@ def invoke_browser_api(
         system_metadata = {"source_app": "portal"}
         if project:
             system_metadata["project"] = project
-        return to_jsonable(api.add(
-            _content(arguments["content"]), target,
-            security=security, system_metadata=system_metadata,
-        ))
+        return to_jsonable(
+            api.add(
+                _content(arguments["content"]),
+                target,
+                security=security,
+                system_metadata=system_metadata,
+            )
+        )
     if verb == "delete":
         selector = arguments["selector"]
         single_target = (
-            selector.scope is not None and len(selector.unit_ids) == 1
+            selector.scope is not None
+            and len(selector.unit_ids) == 1
             and bool(selector.unit_ids[0])
         )
         if (
@@ -364,9 +414,9 @@ def invoke_browser_api(
         if "as_of" in payload:
             raise ValidationError("browser get requires an exact record")
         return to_jsonable(read_personal_record(api, scope, unit_id, security=security))
-    if set(payload["patch"]) != {"content"}:
-        raise ValidationError("browser update only accepts content")
     patch = arguments["patch"]
+    if set(payload["patch"]) != {"content"}:
+        raise ValidationError("browser update accepts content only")
     patch.content = _content(patch.content)
     _require_active_record(api, scope, unit_id, security)
     return to_jsonable(api.update(unit_id, scope, patch, security=security))

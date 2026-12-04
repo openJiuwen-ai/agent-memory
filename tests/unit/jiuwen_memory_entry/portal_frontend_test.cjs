@@ -75,6 +75,11 @@ function setup(handler, listHandler, {
   storage=memoryStorage(),
 } = {}) {
   const copied=[];
+  const windowEvents = {};
+  let reloads = 0;
+  const window = {addEventListener(name, handler) { windowEvents[name] = handler; },
+    dispatchEvent(event) { windowEvents[event.type]?.(event); }};
+  window.self = window.top = window;
   const nodes = new Map();
   const get = id => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); };
   for (const id of ['source', 'search-source', 'agent', 'project', 'tier', 'memory-class']) get(id).value = '*';
@@ -102,8 +107,9 @@ function setup(handler, listHandler, {
     },
   };
   const context = vm.createContext({
-    location: {hash,pathname:"/portal/",search:""},
-    URLSearchParams,Event,history,
+    window, Event, CustomEvent: class extends Event {constructor(type,options){super(type);this.detail=options.detail;}},
+    location: {hash,pathname:"/portal/",search:"",reload() { reloads++; }},
+    URL,URLSearchParams,history,
     document, localStorage: storage,
     setTimeout, clearTimeout, navigator: {clipboard: {writeText: async text => {copied.push(text);}}},
     Option: function (text, value) { const el = new Element('option'); el.textContent = text; el.value = value; return el; },
@@ -129,8 +135,22 @@ function setup(handler, listHandler, {
     },
   });
   vm.runInContext(source, context);
-  return {nodes, get, copied, document, run: code => vm.runInContext(code, context)};
+  return {nodes, get, copied, document, run: code => vm.runInContext(code, context),
+    dispatchWindow: name => windowEvents[name]?.(), get reloads() { return reloads; }};
 }
+
+async function newLaunchReloadsExpiredDocument() {
+  const page = setup(async () => response({}));
+  await page.run('browserReady');
+  page.run("expireSession(); location.hash = '#access=fresh-grant'");
+  assert.equal(page.get('session-expired').hidden, false);
+  page.dispatchWindow('hashchange');
+  assert.equal(page.reloads, 1, 'a new launch grant must reload the expired document');
+  page.run("location.hash = '#section'");
+  page.dispatchWindow('hashchange');
+  assert.equal(page.reloads, 1, 'ordinary hash changes must not reload the page');
+}
+
 
 async function languageSwitchKeepsFiltersAndResults() {
   const content = '用户原文';
@@ -727,7 +747,7 @@ async function topicShortcutsUseExistingFilters(){
   const page=setup(async action=>{throw Error(action);},async body=>{if(body.limit===20)requests.push(body);return response({items:[],count:0,snapshot:'s',sources:[],agents:[],projects:[],tiers:[],memory_classes:[]});});
   await new Promise(resolve=>setImmediate(resolve));
   page.run("setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');$('lifecycle').value='forgotten';$('memory-filter').value='keyword';offset=40;snapshot='old'");
-  assert.match(html, /id="topic-experience"[^>]*>经验记忆<\/button>/);
+  assert.match(html, /id="topic-experience"[^>]*>经验记忆<\/button>\s*<button id="topic-video"[^>]*>视频记忆<\/button>/);
   const fixedTopics=[['team','team_memory',null,undefined],['profile','user_profile',null,undefined],
     ['knowledge',['long_term_memory','project_memory'],'semantic',undefined],['experience',null,null,'experience']];
   for(const [name,memoryClass,tier,memoryType]of [...fixedTopics,['all',null,null,undefined]]){
@@ -751,6 +771,17 @@ async function topicShortcutsUseExistingFilters(){
     assert.equal(page.run('activeTab'),name,'reset must keep the current category');assert.equal(page.get('topic-'+name)['aria-pressed'],'true');
   }
   await page.run("switchTab('memories')");assert.equal(page.get('tier-filter').hidden,false);assert.equal(page.get('class-filter').hidden,false);
+  const requestsBeforeVideo = requests.length;
+  await page.get('topic-video').onclick();
+  assert.equal(page.run('activeTab'),'video');assert.equal(page.get('topic-video')['aria-pressed'],'true');
+  assert.equal(page.get('tab-memories')['aria-selected'],'true','video topic keeps the memory library selected');
+  assert.equal(page.get('browse-results').hidden,true,'video topic hides document memory list');
+  assert.equal(page.get('open-add').hidden,true,'video topic hides text add-memory button');
+  assert.equal(page.get('search-modes').hidden,true,'video topic hides semantic search toggle');
+  assert.equal(requests.length,requestsBeforeVideo,'switching to video topic must not list document memories');
+  await page.get('topic-all').onclick();
+  assert.equal(page.get('browse-results').hidden,false,'all memories shows document memory list');
+  assert.equal(page.get('open-add').hidden,false);
   page.get('filter-toggle').onclick();
   assert.equal(page.get('more-filters').hidden,false);
   assert.equal(page.get('filter-toggle')['aria-expanded'],'true');
@@ -957,6 +988,17 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   assert.equal(reloaded.run('sharedPortal'),false);
 }
 
+async function dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard() {
+  const page=setup(async action=>response({available:true,version:1,apply_state:'applied',fields:[
+    field(0.7),{key:'llm.video_vision.target',base:'openai',writable:false,options:['openai']},
+  ]}));
+  await page.run('loadSettings()');assert.equal(page.get('settings-list').children.length,2);
+  page.run('videoModelSettingsAvailable=true;renderSettings()');
+  assert.equal(page.get('settings-list').children.length,1,'dedicated video editor replaces duplicate readonly card');
+  page.run("fields.find(item=>item.key==='llm.video_vision.target').writable=true;renderSettings()");
+  assert.equal(page.get('settings-list').children.length,2,'an independently writable model must stay visible');
+}
+
 async function profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft() {
   let body = '## 用户偏好\n- **先给结论**\n<img src=x onerror=alert(1)>';
   let revision = 'original';
@@ -1026,8 +1068,11 @@ async function profileSummaryUpdateUsesExistingJobs() {
 }
 
 (async () => {
+  await dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard();
   await experienceTabHandlesBootstrapFailure();
   await experiencesUseReadOnlyDetailAndBoundSession();
+
+  await newLaunchReloadsExpiredDocument();
   await languageSwitchKeepsFiltersAndResults();
   await collectiveClassLabelsUseRawFilterValues();
   await teamTopicShowsLandingAndLabelWithoutExtraFilters();

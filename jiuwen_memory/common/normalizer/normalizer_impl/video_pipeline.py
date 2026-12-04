@@ -117,6 +117,7 @@ def _call_openai_json_with_retry(
     temperature: float | None = None,
     validator: Any | None = None,
     call_name: str = "json_call",
+    grow_token_budget: bool = False,
 ) -> tuple[dict[str, Any] | None, str, str]:
     last_error = ""
     last_raw = ""
@@ -132,7 +133,8 @@ def _call_openai_json_with_retry(
                 "Do not include explanations, markdown fences, comments, or extra keys."
             )
 
-        options: dict[str, Any] = {"max_tokens": max_tokens}
+        budget = max_tokens * (2 ** (attempt - 1) if grow_token_budget else 1)
+        options: dict[str, Any] = {"max_tokens": budget}
         if temperature is not None:
             options["temperature"] = temperature
 
@@ -152,10 +154,11 @@ def _call_openai_json_with_retry(
         except Exception as e:
             last_error = str(e)
             logger.warning(
-                "VideoPipeline: %s failed (attempt %d/%d): %s; raw=%s",
+                "VideoPipeline: %s failed (attempt %d/%d max_tokens=%d): %s; raw=%s",
                 call_name,
                 attempt,
                 JSON_API_MAX_ATTEMPTS,
+                budget,
                 redact_for_log(last_error),
                 redact_for_log(last_raw or e),
             )
@@ -170,6 +173,10 @@ def _validate_summary_payload(data: dict[str, Any]) -> None:
     missing = [key for key in required if key not in data]
     if missing:
         raise ValueError(f"summary payload missing keys: {missing}")
+    if any(not isinstance(data[key], str) for key in required):
+        raise ValueError("summary fields must be strings")
+    if not data["full_narrative"].strip():
+        raise ValueError("summary narrative must not be empty")
 
 
 def _validate_event_link_payload(data: dict[str, Any]) -> None:
@@ -430,17 +437,18 @@ def _summarize_session(
     prompt = _fill_prompt_template(
         SESSION_SUMMARY_PROMPT_TEMPLATE, detail_list=detail_list
     )
-    data, raw, _ = _call_openai_json_with_retry(
+    data, _, _ = _call_openai_json_with_retry(
         llm_port=llm_port,
         prompt=prompt,
-        max_tokens=2048,
+        max_tokens=4096,
         validator=_validate_summary_payload,
         call_name="summarize_session",
+        grow_token_budget=True,
     )
     if data is None:
         return {
             "topic_label": "",
-            "full_narrative": raw,
+            "full_narrative": "\n".join(detail for detail in details if detail.strip()),
             "semantic_inference": "",
         }
     return {
@@ -611,9 +619,10 @@ def _judge_event_with_et(
     data, content, err = _call_openai_json_with_retry(
         llm_port=llm_port,
         prompt=prompt,
-        max_tokens=256,
+        max_tokens=1024,
         validator=_validate_event_link_payload,
         call_name="judge_event_with_et",
+        grow_token_budget=True,
     )
     if data is None:
         if log_path:
@@ -750,9 +759,10 @@ def _update_event_table(
     data, content, err = _call_openai_json_with_retry(
         llm_port=llm_port,
         prompt=prompt,
-        max_tokens=1024,
+        max_tokens=2048,
         validator=_validate_event_table_payload,
         call_name="update_event_table",
+        grow_token_budget=True,
     )
     if data is None:
         logger.warning(
@@ -1107,9 +1117,9 @@ def _offline_vu(
 ) -> dict[str, Any]:
     """Run vision-language inference through the configured LLM plugin."""
     video_url = _video_data_url(clip_path, max_inline_video_bytes)
-    max_retries = 4
+    budgets = (4096, 8192, 16384)
     generated_text = ""
-    for attempt in range(max_retries + 1):
+    for attempt, budget in enumerate(budgets):
         check_ingest_cancelled()
         try:
             retry_prompt = (
@@ -1132,22 +1142,29 @@ def _offline_vu(
                         ],
                     )
                 ],
-                max_tokens=512,
+                max_tokens=budget,
                 temperature=0.4,
             ).strip()
             check_ingest_cancelled()
-            return _parse_json_safe(generated_text)
+            data = _parse_json_safe(generated_text)
+            if not isinstance(data, dict) or any(
+                not isinstance(data.get(key), str) or not data[key].strip()
+                for key in ("visual_summary", "detailed_caption", "environment")
+            ):
+                raise ValueError("VLM response must contain non-empty description strings")
+            return data
         except IngestCancelled:
             raise
         except Exception as e:
             snippet = (generated_text or str(e)).replace("\n", " ")
             logger.warning(
-                "VideoPipeline: VLM inference failed (attempt %d/%d): %s",
+                "VideoPipeline: VLM inference failed (attempt %d/%d max_tokens=%d): %s",
                 attempt + 1,
-                max_retries + 1,
+                len(budgets),
+                budget,
                 redact_for_log(_raw_snippet(snippet)),
             )
-            if attempt < max_retries:
+            if attempt < len(budgets) - 1:
                 continue
             raise RuntimeError("VLM inference failed after retries") from e
 
@@ -1956,7 +1973,7 @@ def run_video_memory_pipeline_off(
     ) -> tuple[ShortTermMemory | None, list[float], str]:
         check_ingest_cancelled()
         out_clip = segments_dir / f"seg_{seg_tag}.mp4"
-        logger.debug(
+        logger.info(
             "VideoPipeline: extracting segment=%s start=%.3f end=%.3f",
             seg_tag,
             start_t,
@@ -1988,14 +2005,14 @@ def run_video_memory_pipeline_off(
             else json.dumps(current_event_table, ensure_ascii=False, indent=2)
         )
         prompt = CAPTION_PROMPT.replace("{event_table}", pre_et_text)
-        logger.debug("VideoPipeline: running VLM inference segment=%s", seg_tag)
+        logger.info("VideoPipeline: running VLM inference segment=%s", seg_tag)
         cap = _offline_vu(
             out_clip,
             prompt,
             llm_port=vlm_port,
             max_inline_video_bytes=config.vlm_max_inline_video_bytes,
         )
-        logger.debug("VideoPipeline: VLM inference completed segment=%s", seg_tag)
+        logger.info("VideoPipeline: VLM inference completed segment=%s", seg_tag)
 
         visual_summary = str(cap.get("visual_summary", "")).strip()
         detailed_caption = str(cap.get("detailed_caption", "")).strip()
