@@ -1,4 +1,4 @@
-# MindVault SDK：由宿主读取此段，传给 SecurityPlugin。
+# memoryVault：由宿主读取此段，传给 SecurityPlugin。
 # 使用说明见 README.md；宿主分别传入 agent_security 和 policy。
 # 仅解析配置不安装门禁；使用 plugin.model/tool/agent 等高层入口完成受控装配。
 # 自定义驱动由可信宿主显式注册；本地 SDK 后端与框架驱动独立配置。
