@@ -29,7 +29,13 @@ from jiuwen_memory.common.security.types import (
     Role,
 )
 from jiuwen_memory.common.type_def import (
-    MD_TITLE_KEY, Context, MemoryUnit, Modality, Scope, Segment, Temporal,
+    MD_TITLE_KEY,
+    Context,
+    MemoryUnit,
+    Modality,
+    Scope,
+    Segment,
+    Temporal,
 )
 from jiuwen_memory.common.type_def.filter import and_merge
 from jiuwen_memory.common.type_def.memory_filter import is_collective_metadata
@@ -75,6 +81,8 @@ class CollectiveOpsMixin:
         self, sources, scope, *, security, system_metadata, user_metadata, tags,
         occurred_at, event_time,
     ) -> list[MemoryUnit]:
+        if self._privacy is not None and self._document_mode:
+            raise ValidationError("Collective writes are unavailable for protected documents")
         coordinates = self._require_collective_subject(scope, security, Action.WRITE, "add")
         options = dict(system_metadata or {})
         coordinates = select_collective_coordinates(coordinates, options.pop("coords", None))
