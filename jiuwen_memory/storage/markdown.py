@@ -81,7 +81,7 @@ class MarkdownStore(BaseStore):
     @abstractmethod
     def replace_content(
         self, scope: Scope, md_filename: str, old_content: str, new_content: str,
-        *, new_title: str | None = None, old_title: str | None = None,
+        *, new_title: str | None = None, old_title: str | None = None, block_id: str = "",
     ) -> bool:
         """在 md 文件里定位含 ``old_content`` 的块，替换为 ``new_content``（F07 §5.2.3）。
 
@@ -93,6 +93,8 @@ class MarkdownStore(BaseStore):
         ``old_title`` 非 None 时同时匹配旧标题，避免正文相同、标题不同的块被误改。
         标题漂移未命中时，仅当可替换块的正文唯一才退化为正文匹配；无换行的裸正文块
         不参与候选统计或替换。未提供 ``old_title`` 时保留正文首个命中的行为。
+
+        共享群体日记提供 block_id 时还须精确匹配条目锚点。
 
         块定位：md 块结构 ``<标题>\\n<正文>\\n\\n``（见 :meth:`_render_block`），按
         ``\\n\\n`` 切块，逐块比对正文 == ``old_content`` 命中——正文单行（§12.4 已
@@ -106,7 +108,9 @@ class MarkdownStore(BaseStore):
         """
 
     @abstractmethod
-    def remove_content(self, scope: Scope, md_filename: str, content: str) -> bool:
+    def remove_content(
+        self, scope: Scope, md_filename: str, content: str, *, block_id: str = "",
+    ) -> bool:
         """在 md 文件里定位含 ``content`` 的块，删除该块（F07 §5.4）。
 
         delete 调用：影子索引 ``delete_units`` 删三表后，md 侧需同步删掉对应块，

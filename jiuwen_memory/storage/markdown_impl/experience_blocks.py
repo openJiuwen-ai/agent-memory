@@ -152,7 +152,7 @@ def read_document(path: str, absolute: Path, source: str) -> dict[str, MemoryUni
     return units
 
 
-def _replace_text(path: Path, text: str) -> None:
+def replace_text(path: Path, text: str) -> None:
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -174,7 +174,7 @@ def refresh_metadata(absolute: Path, source: str, units: Iterable[MemoryUnit]) -
     if "pending" not in sidecar and sidecar["current"]["source_sha256"] == _digest(source):
         return
     state = {"version": 1, "current": _snapshot(source, units)}
-    _replace_text(absolute.with_name(METADATA_NAME), json.dumps(state, ensure_ascii=False))
+    replace_text(absolute.with_name(METADATA_NAME), json.dumps(state, ensure_ascii=False))
 
 
 def write_document(
@@ -189,10 +189,10 @@ def write_document(
     updated = _snapshot(document, after)
     if document != source:
         pending = {"version": 1, "current": _snapshot(source, before), "pending": updated}
-        _replace_text(metadata, json.dumps(pending, ensure_ascii=False))
-        _replace_text(absolute, document)
+        replace_text(metadata, json.dumps(pending, ensure_ascii=False))
+        replace_text(absolute, document)
     try:
-        _replace_text(metadata, json.dumps({"version": 1, "current": updated}, ensure_ascii=False))
+        replace_text(metadata, json.dumps({"version": 1, "current": updated}, ensure_ascii=False))
     except OSError:
         if document == source:
             raise

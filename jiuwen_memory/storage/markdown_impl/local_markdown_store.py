@@ -36,10 +36,16 @@ from jiuwen_memory.common.type_def import (
     Scope,
 )
 from jiuwen_memory.config.binding import resolve_connection_url
+from jiuwen_memory.common.type_def.memory import DIARY_BLOCK_ID_KEY
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.markdown import MarkdownProducer, MarkdownStore
 from jiuwen_memory.storage.markdown_impl import experience_blocks
-from jiuwen_memory.storage.markdown_impl._md_path import collective_document_path
+from jiuwen_memory.storage.markdown_impl._md_blocks import diary_block_id, diary_heading
+from jiuwen_memory.storage.markdown_impl._md_path import (
+    collective_document_path,
+    is_diary_filename,
+    is_shared_collective_diary,
+)
 
 # memory_class → (子路径模板, 是否进 project 子目录)
 # user_profile 不进 project 子目录（跨项目用户画像，落 root 顶层）；
@@ -137,6 +143,8 @@ class LocalMarkdownStore(MarkdownStore):
                 unit.system_metadata = metadata
                 md_filename = self._md_path(unit)
                 metadata[MD_FILENAME_KEY] = md_filename
+                if is_shared_collective_diary(md_filename):
+                    metadata[DIARY_BLOCK_ID_KEY] = unit.id
                 unit.system_metadata = metadata  # 回填最终值
                 content = self._unit_content(unit)
                 block = "" if md_filename == experience_blocks.DOCUMENT_PATH else (
@@ -235,7 +243,7 @@ class LocalMarkdownStore(MarkdownStore):
 
     def replace_content(
         self, scope: Scope, md_filename: str, old_content: str, new_content: str,
-        *, new_title: str | None = None, old_title: str | None = None,
+        *, new_title: str | None = None, old_title: str | None = None, block_id: str = "",
     ) -> bool:
         """在 md 文件定位含 ``old_content`` 的块，替换为 ``new_content``（F07 §5.2.3）。
 
@@ -295,7 +303,10 @@ class LocalMarkdownStore(MarkdownStore):
                     continue
                 title, body = parts[0], parts[1]
                 matches_title = old_title is None or title.strip() == f"# {old_title}"
-                if body == old_content and matches_title and not replaced:
+                if (
+                    body == old_content and matches_title and not replaced
+                    and (not block_id or diary_block_id(title) == block_id)
+                ):
                     if new_title is not None:
                         title = f"# {' '.join(new_title.split())}"
                     # 替换首个命中（old_content 重复时只改第一处，§5.2.3 注：重复 content
@@ -329,7 +340,9 @@ class LocalMarkdownStore(MarkdownStore):
                 raise
             return True
 
-    def remove_content(self, scope: Scope, md_filename: str, content: str) -> bool:
+    def remove_content(
+        self, scope: Scope, md_filename: str, content: str, *, block_id: str = "",
+    ) -> bool:
         """在 md 文件里定位含 ``content`` 的块，删除该块（F07 §5.4）。
 
         与 :meth:`replace_content` 同口径切块/比对（``\\n\\n`` 切块，标题行后正文
@@ -369,7 +382,9 @@ class LocalMarkdownStore(MarkdownStore):
                     new_blocks.append(block)
                     continue
                 body = parts[1]
-                if body == content and not removed:
+                if body == content and not removed and (
+                    not block_id or diary_block_id(parts[0]) == block_id
+                ):
                     # 命中：删除该块（不加入新块序列）。删除首个命中，与 replace_content
                     # 首版「取首个」同款语义（content 重复时只删第一处）。
                     removed = True
@@ -608,7 +623,10 @@ class LocalMarkdownStore(MarkdownStore):
                 raise ValidationError("collective document requires a destination key")
             filename = "MEMORY.md"
             if metadata.get("memory_class") == "daily_memory":
-                filename = f"{datetime.date.today().isoformat()}.md"
+                prior = str(metadata.get(MD_FILENAME_KEY) or "").replace("\\", "/")
+                prior_date = prior.rsplit("/", 1)[-1]
+                filename = (prior_date if unit.supersedes and is_diary_filename(prior_date)
+                            else f"{datetime.date.today().isoformat()}.md")
             return collective_document_path(destination, key, filename)
         memory_class = self._resolved_memory_class(metadata)
         project = self._project_of(unit)
@@ -722,7 +740,10 @@ class LocalMarkdownStore(MarkdownStore):
             else None,
             unit.id[:8],
         )
-        return f"# {title}\n{content}\n\n"
+        heading = f"# {title}"
+        if block_id := unit.system_metadata.get(DIARY_BLOCK_ID_KEY):
+            heading = diary_heading(heading, block_id)
+        return f"{heading}\n{content}\n\n"
 
     # -- 内部 ---------------------------------------------------------------- #
 

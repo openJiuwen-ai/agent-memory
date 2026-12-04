@@ -68,11 +68,13 @@ from jiuwen_memory.storage.kv_impl.memory_list import list_memory_entries
 from jiuwen_memory.storage.markdown import MarkdownStore
 from jiuwen_memory.storage.markdown_impl._md_blocks import (
     collect_blocks_from_text,
+    diary_lines,
     content_hash,
     document_line,
 )
 from jiuwen_memory.storage.markdown_impl._md_path import (
     class_from_md_path,
+    is_shared_collective_diary,
     project_from_md_path,
     team_from_md_path,
 )
@@ -118,6 +120,12 @@ def _parse_pipeline(value: RetrievalPipeline | str | None) -> RetrievalPipeline:
 
 
 logger = get_logger(__name__)
+
+
+def _diary_block(unit: MemoryUnit) -> dict[str, str]:
+    if is_shared_collective_diary(unit.system_metadata.get(MD_FILENAME_KEY, "")):
+        return {"block_id": unit.id}
+    return {}
 
 
 class CompositeDomainStore(DomainStore):
@@ -290,7 +298,7 @@ class CompositeDomainStore(DomainStore):
                                 if is_experience:
                                     md.change_experience(scope, u, None)
                                 else:
-                                    md.remove_content(scope, fn, c)
+                                    md.remove_content(scope, fn, c, **_diary_block(u))
                             except Exception as comp_exc:
                                 logger.warning(
                                     "add 补偿失败 unit=%s: %s", u.id[:8], comp_exc
@@ -401,7 +409,7 @@ class CompositeDomainStore(DomainStore):
                                 # 与 replace_content 同款降级——索引侧已更新，漂移交看门狗对账。
                                 try:
                                     removed = md.remove_content(
-                                        scope, md_filename, old_content
+                                        scope, md_filename, old_content, **_diary_block(old)
                                     )
                                 except Exception as exc:
                                     logger.error(
@@ -434,6 +442,7 @@ class CompositeDomainStore(DomainStore):
                             replaced = md.replace_content(
                                 scope, md_filename, old_content, new_content,
                                 new_title=new_title,
+                                **_diary_block(old),
                                 old_title=(
                                     str(old.system_metadata[MD_TITLE_KEY] or "").strip()
                                     if new_title is not None and MD_TITLE_KEY in old.system_metadata
@@ -519,7 +528,7 @@ class CompositeDomainStore(DomainStore):
                                 md.change_experience(scope, old, None)
                                 removed.append(old)
                                 continue
-                            ok = md.remove_content(scope, md_filename, content)
+                            ok = md.remove_content(scope, md_filename, content, **_diary_block(old))
                             if not ok:
                                 logger.warning(
                                     "doc delete: md block not found, drift suspected "
@@ -700,6 +709,18 @@ class CompositeDomainStore(DomainStore):
             )
         md = self._raw_markdown()
         shadow = self._raw_shadow_index()
+        if collective_path and is_shared_collective_diary(collective_path):
+            text = md.read_content(scope, md_basename, collective_path=collective_path)
+            start, end = line_range if line_range else (1, len(text))
+            lower = max(0, start - 1)
+            blocks = {
+                identifier: body for index, body, _, identifier in diary_lines(text)
+                if identifier and lower <= index < end
+            }
+            return [unit for unit in shadow.get_units(scope, list(blocks))
+                    if unit.system_metadata.get(MD_FILENAME_KEY) == collective_path
+                    and unit.lifecycle in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED)
+                    and unit.content == blocks[unit.id]]
         text = md.read_content(
             scope, md_basename, project=project, line_range=line_range,
             **({"team": team} if team else {}),

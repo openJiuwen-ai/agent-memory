@@ -30,6 +30,7 @@ import os
 import re
 import threading
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -50,12 +51,18 @@ from jiuwen_memory.common.type_def import (
     Temporal,
 )
 from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_value
+from jiuwen_memory.common.type_def.memory import DIARY_BLOCK_ID_KEY
 from jiuwen_memory.storage.markdown_impl import experience_blocks
-from jiuwen_memory.storage.markdown_impl._md_blocks import collect_md_blocks
+from jiuwen_memory.storage.markdown_impl._md_blocks import (
+    collect_md_blocks,
+    diary_heading,
+    diary_lines,
+)
 from jiuwen_memory.storage.markdown_impl._md_path import (
     _FILE_NAME_TO_CLASS,
     collective_document_target,
     collective_landing_metadata,
+    is_shared_collective_diary,
     team_from_md_path,
 )
 from jiuwen_memory.storage.markdown_impl._md_path import (
@@ -144,12 +151,17 @@ class LocalWatchdog(Watchdog):
         *,
         loop: asyncio.AbstractEventLoop | None = None,
         debounce_ms: int = _DEFAULT_DEBOUNCE_MS,
+        manual_diary_scope: Scope | None = None,
+        manual_diary_team: str = "",
     ) -> None:
         self._shadow = shadow
         self._markdown_root = markdown_root
         self._scope = scope
         self._loop = loop
         self._debounce = debounce_ms / 1000.0
+        self._manual_diary_scope = manual_diary_scope
+        self._manual_diary_team = manual_diary_team
+        self._known_diaries: set[str] = set()
         # 观察者句柄与在途定时器（按 md_filename 分键：多文件并发改动互不吞——
         # 单一 timer 时 B 文件的事件会 cancel 掉 A 文件待执行的同步，A 的改动
         # 永久丢失（看门狗纯事件驱动，无新事件不会再补））
@@ -253,6 +265,12 @@ class LocalWatchdog(Watchdog):
         handler = _MdFileHandler(self)
         self._observer.schedule(handler, watch_dir, recursive=True)
         self._observer.start()
+
+        # Existing diaries found at startup cannot be treated as live manual appends.
+        try:
+            self.reconcile_all()
+        except Exception as exc:
+            logger.warning("LocalWatchdog: shared diary recovery failed: %s", exc)
 
         # 延迟置 initialized：避开初始扫描风暴（lite 用 call_later(1.0)）
         self._watcher_initialized = False
@@ -416,11 +434,28 @@ class LocalWatchdog(Watchdog):
                 with self._sync_condition:
                     if self._closed or generation != self._generation:
                         return
-                self._sync_one(md_filename, deleted)
+                if is_shared_collective_diary(md_filename):
+                    self._sync_shared_diary(md_filename, deleted, live_edit=True)
+                else:
+                    self._sync_one(md_filename, deleted)
         finally:
             with self._sync_condition:
                 self._active_syncs -= 1
                 self._sync_condition.notify_all()
+
+    def reconcile_all(self) -> int:
+        """Recover the shared diary index without attributing existing text to a team."""
+        self._known_diaries.clear()
+        synced = 0
+        for folder, _, filenames in os.walk(self._markdown_root):
+            for name in filenames:
+                path = self._to_rel_path(os.path.join(folder, name))
+                if path is None or not is_shared_collective_diary(path):
+                    continue
+                with document_operation(self._markdown_root, self._shadow.write_lock_key):
+                    if self._sync_shared_diary(path, False, live_edit=False):
+                        synced += 1
+        return synced
 
     # -- 内部：同步逻辑（在 to_thread 线程跑） ------------------------------- #
 
@@ -478,6 +513,8 @@ class LocalWatchdog(Watchdog):
         ARCHIVE 只改 lifecycle + remove(SOFT)，md 不删块），若只用 active 集合扣会把这
         残留块重插为 active 重复行（遗忘语义失效 + 内容重复）；全集扣除命中历史行、跳过 insert。
         """
+        if is_shared_collective_diary(md_filename):
+            return self._sync_shared_diary(md_filename, deleted, live_edit=False)
         if md_filename == experience_blocks.DOCUMENT_PATH:
             return self._sync_experience(md_filename, deleted)
         scope = self._scope
@@ -586,6 +623,119 @@ class LocalWatchdog(Watchdog):
             )
         return True
 
+    def _sync_shared_diary(self, md_filename: str, deleted: bool, *, live_edit: bool) -> bool:
+        resolved = _resolve_in_root(self._markdown_root, md_filename)
+        if resolved is None:
+            return False
+        path = Path(resolved)
+        raw = path.read_text(encoding="utf-8") if not deleted and path.is_file() else ""
+        entries = list(diary_lines(raw))
+        identifiers = [identifier for _, _, _, identifier in entries if identifier]
+        marked = set(identifiers)
+        if len(marked) != len(identifiers):
+            logger.warning("Shared diary contains duplicate Markdown block IDs")
+            return False
+
+        scope = self._scope
+        rows = self._shadow.list_units_by_md(scope, md_filename)
+        latest = self._shadow.latest_scope_by_md(scope, md_filename)
+        records, complete = self._load_units_for_sync([uid for uid, _ in rows], latest or scope)
+        if not complete:
+            return False
+        indexed = {unit.id: unit for unit in records}
+        visible = [unit for unit in records if unit.lifecycle is LifecycleState.ACTIVE]
+        manual_append = live_edit and (bool(rows) or md_filename not in self._known_diaries)
+        if deleted:
+            self._known_diaries.discard(md_filename)
+        else:
+            self._known_diaries.add(md_filename)
+
+        owner = self._manual_diary_scope or scope
+        if manual_append and self._manual_diary_scope is None and latest is not None:
+            homes = {(u.scope.org, u.scope.space, u.scope.user) for u in records}
+            if len(homes) == 1:
+                owner = latest
+        inherited = self._diary_append_owner(visible) if manual_append else None
+        retained = set()
+        changed = []
+        added = []
+        stamped = {}
+        stamped_ids = set()
+        migrated = []
+        legacy_by_body = {}
+        for unit in records:
+            if unit.id not in marked and not unit.system_metadata.get(DIARY_BLOCK_ID_KEY):
+                legacy_by_body.setdefault(unit.content, []).append(unit)
+
+        for index, body, heading, identifier in entries:
+            if identifier in indexed:
+                old = indexed[identifier]
+                retained.add(old.id)
+                if old.lifecycle is LifecycleState.ACTIVE and old.content != body:
+                    changed.append(replace(old, segments=[replace(old.segments[0], content=body)]))
+                continue
+            legacy = legacy_by_body.get(body, []) if not identifier else []
+            if legacy:
+                retained.update(unit.id for unit in legacy)
+                if len(legacy) == 1 and legacy[0].id not in stamped_ids:
+                    stamped[index] = (heading, legacy[0].id)
+                    stamped_ids.add(legacy[0].id)
+                    old = legacy[0]
+                    migrated.append(replace(
+                        old, system_metadata={**old.system_metadata, DIARY_BLOCK_ID_KEY: old.id},
+                    ))
+                continue
+            unit = self._build_unit(md_filename, body, owner)
+            # An unknown marker means an index entry was lost, not a bare manual append.
+            if manual_append and not identifier:
+                if inherited is not None:
+                    unit.scope = inherited.scope
+                    for kind in ("project", "team", "group"):
+                        unit.system_metadata[kind] = inherited.system_metadata.get(kind, "")
+                elif self._manual_diary_scope is not None:
+                    unit.system_metadata["team"] = self._manual_diary_team
+            unit.system_metadata[DIARY_BLOCK_ID_KEY] = unit.id
+            added.append(unit)
+            stamped[index] = (heading, unit.id)
+
+        if added:
+            self._shadow.insert_units(scope, added)
+        if stamped:
+            try:
+                lines = raw.splitlines(keepends=True)
+                for index, (heading, identifier) in sorted(stamped.items(), reverse=True):
+                    title = diary_heading(heading or "#", identifier)
+                    if heading and index and lines[index - 1].rstrip("\r\n") == heading:
+                        lines[index - 1] = f"{title}\n"
+                    else:
+                        body = lines[index].rstrip("\r\n")
+                        lines[index] = f"\n{title}\n{body}\n\n"
+                if path.read_text(encoding="utf-8") != raw:
+                    raise ValidationError("Shared diary changed during reconciliation")
+                experience_blocks.replace_text(path, "".join(lines))
+            except Exception:
+                self._shadow.delete_units(scope, [unit.id for unit in added])
+                raise
+        if changed or migrated:
+            self._shadow.update_units(scope, changed + migrated)
+        missing = [unit.id for unit in visible if unit.id not in retained]
+        if missing:
+            self._shadow.delete_units(scope, missing)
+        return bool(stamped or changed or missing)
+
+    @staticmethod
+    def _diary_append_owner(visible: list[MemoryUnit]) -> MemoryUnit | None:
+        ownership = {
+            (u.scope.org, u.scope.space, u.scope.user, *(
+                u.system_metadata.get(k, "") for k in ("project", "team", "group")
+            )) for u in visible
+        }
+        if len(ownership) == 1 and all(
+            visible[0].system_metadata.get(key) for key in ("project", "team")
+        ):
+            return visible[-1]
+        return None
+
     def _load_units_for_sync(
         self,
         unit_ids: list[str],
@@ -637,11 +787,8 @@ class LocalWatchdog(Watchdog):
         """
         project = _project_from_md_path(md_filename)
         memory_class = _class_from_md_path(md_filename)
-        collective = collective_document_target(md_filename)
-        collective_metadata = {}
-        if collective is not None:
-            destination, key = collective
-            collective_metadata = collective_landing_metadata(destination, key)
+        target = collective_document_target(md_filename)
+        collective_metadata = collective_landing_metadata(*target) if target else {}
         now = datetime.now(UTC)
         unit_id = str(uuid.uuid4())
         return MemoryUnit(
@@ -662,7 +809,7 @@ class LocalWatchdog(Watchdog):
                 COORDS_KEY: {"project": project},
                 "project": project,
                 **({"team": team_from_md_path(md_filename)}
-                   if memory_class == "team_memory" and collective is None else {}),
+                   if memory_class == "team_memory" and not collective_metadata else {}),
                 **collective_metadata,
                 MEMORY_CLASS_KEY: memory_class,
                 MD_FILENAME_KEY: md_filename,
@@ -696,9 +843,16 @@ def _build(config):
     # scope：看门狗跨 scope 诊断——list_units_by_md 不限 scope（见该方法注释），
     # 影子索引其余方法已加 scope 原生隔离；看门狗用空 Scope 占位走不限 scope 的诊断路径。
     scope = Scope()
+    owner = Factory.cfg_get(config, "manual_diary_owner", None)
+    manual_scope = (
+        Scope(org=owner["org"], user=owner["user"], agent="main_agent")
+        if owner else None
+    )
     return LocalWatchdog(
         shadow=shadow,
         markdown_root=markdown_root,
         scope=scope,
         debounce_ms=debounce_ms,
+        manual_diary_scope=manual_scope,
+        manual_diary_team=owner["team"] if owner else "",
     )

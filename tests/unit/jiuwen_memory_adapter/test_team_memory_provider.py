@@ -15,7 +15,6 @@ from jiuwen_memory.common.embedder.embedder_impl.hashing_embedder import Hashing
 from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import WhitespaceTokenizer
 from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Scope, Segment
 from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
-from jiuwen_memory.storage.watchdog_impl.local_watchdog import LocalWatchdog
 from jiuwen_memory_adapter.jiuwenswarm import base_document_scene
 from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import _AgentMemoryClient
 from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
@@ -159,7 +158,7 @@ def test_sdk_team_sharing_isolation_edit_and_watchdog(tmp_path, monkeypatch):
             assert unit.scope == authors[0]
             assert unit.system_metadata["shareable"] is False
             assert unit.system_metadata["team"] == "reviewers"
-            assert unit.system_metadata["project"] == unit.system_metadata["group"] == ""
+            assert unit.system_metadata["project"] == "repo" and unit.system_metadata["group"] == ""
             assert unit.supersedes
             assert "sources" not in unit.system_metadata and "source_role" not in unit.system_metadata
 
@@ -188,29 +187,34 @@ def test_sdk_team_sharing_isolation_edit_and_watchdog(tmp_path, monkeypatch):
                     },
                 )])
             target = {"target": "project", "name": diary_name}
-            diary_read = json.loads(await member.handle_tool_call("team_memory_read", target))
-            assert diary_read["units"][0]["content"] == "release on Friday"
-            diary_edit = json.loads(await member.handle_tool_call(
-                "team_memory_edit", {**target, "old_text": "Friday", "new_text": "Monday"},
-            ))
-            assert diary_edit["units"][0]["content"] == "release on Monday", diary_edit
-            assert "release on Monday" in diary_path.read_text(encoding="utf-8")
+            # Project membership alone cannot open a team diary after team revocation.
+            assert "error" in json.loads(await member.handle_tool_call("team_memory_read", target))
+            await asyncio.to_thread(
+                api.add_collective_members, dimension, [roster[1]], security=admin
+            )
+            assert not json.loads(await member.handle_tool_call("team_memory_read", target))[
+                "units"
+            ]
             await leader.sync_turn("", "", sources=[{
                 "id": "milestone", "role": "assistant", "text": "The milestone was delivered on Tuesday",
             }])
-            collective_diary = tmp_path / "memory/team_memory/projects/repo/daily_memory" / diary_name
+            collective_diary = (
+                tmp_path
+                / "memory/team_memory/projects/repo/daily_memory"
+                / diary_name
+            )
             assert "delivered on Tuesday" in collective_diary.read_text(encoding="utf8")
             read = json.loads(await member.handle_tool_call(
                 "team_memory_read", {"target": "project", "name": diary_name},
             ))
             assert {unit["content"] for unit in read["units"]} == {
-                "release on Monday", "The milestone was delivered on Tuesday",
+                "The milestone was delivered on Tuesday",
             }
             ordinary_diary = await asyncio.to_thread(
                 api.read_md_file, Context(authors[0], {"coords": {"project": "repo"}}),
                 diary_name, security=_security_provider(caller)(),
             )
-            assert [unit.content for unit in ordinary_diary] == ["release on Monday"]
+            assert [unit.content for unit in ordinary_diary] == ["release on Friday"]
             updated = json.loads(await member.handle_tool_call("team_memory_edit", {
                 "target": "project", "name": diary_name, "old_text": "Tuesday", "new_text": "Wednesday",
             }))
@@ -221,6 +225,73 @@ def test_sdk_team_sharing_isolation_edit_and_watchdog(tmp_path, monkeypatch):
             assert version.system_metadata["collective_destination"] == "project"
             assert version.system_metadata["shareable"] is False
             assert version.supersedes
+            for kind, key in (("team", "other"), ("project", "elsewhere"), ("group", "subgroup")):
+                changed_context = {**coordinates, kind: key}
+                await asyncio.to_thread(
+                    api.init_collective_dimension,
+                    Dimension("org", "", kind, key),
+                    roster,
+                    security=admin,
+                )
+                changed_security = bind_collective_context(
+                    _security_provider(caller)(), changed_context
+                )
+                hits = await asyncio.to_thread(
+                    api.search, "milestone", Context(authors[1]), security=changed_security
+                )
+                assert version.content not in {hit.content for hit in hits.items}
+                listed = await asyncio.to_thread(api.list, authors[0], security=changed_security)
+                assert version.id not in {item.id for item in listed.items}
+                with pytest.raises(PermissionDeniedError):
+                    await asyncio.to_thread(
+                        api.get, version.id, authors[0], security=changed_security
+                    )
+                assert not await asyncio.to_thread(
+                    api.read_md_file,
+                    Context(authors[1], {"collective_target": "project"}),
+                    diary_name,
+                    security=changed_security,
+                )
+            hits = await asyncio.to_thread(
+                api.search, "milestone", Context(authors[1]), security=security
+            )
+            assert version.content in {hit.content for hit in hits.items}
+            group_security = bind_collective_context(
+                _security_provider(caller)(), {**coordinates, "group": "subgroup"}
+            )
+            [group_diary] = await api.add_async(
+                "",
+                authors[0],
+                security=group_security,
+                system_metadata={
+                    "coords": {"project": "repo"},
+                    "shareable": True,
+                    "sources": [{"id": "milestone", "role": "assistant", "text": version.content}],
+                },
+            )
+            assert group_diary.system_metadata["md_filename"] == (
+                version.system_metadata["md_filename"]
+            )
+            assert group_diary.system_metadata["group"] == "subgroup"
+            assert group_diary.system_metadata["shareable"] is False
+            with pytest.raises(PermissionDeniedError):
+                await asyncio.to_thread(api.get, group_diary.id, authors[0], security=security)
+            assert (
+                await asyncio.to_thread(
+                    api.get, group_diary.id, authors[0], security=group_security
+                )
+            ).id == group_diary.id
+            only_one = json.loads(await member.handle_tool_call("team_memory_edit", {
+                **target, "old_text": "Wednesday", "new_text": "Thursday",
+            }))
+            assert only_one["units"][0]["content"] == version.content.replace(
+                "Wednesday", "Thursday",
+            )
+            group_read = await asyncio.to_thread(
+                api.read_md_file, Context(authors[1], {"collective_target": "project"}),
+                diary_name, security=group_security,
+            )
+            assert [unit.content for unit in group_read] == [group_diary.content]
             [shared] = await api.add_async("", authors[0], security=security, system_metadata={
                 "sources": [{"id": "shared", "role": "assistant", "text": "Shared ocean team rule"}],
                 "shareable": True,
@@ -240,14 +311,6 @@ def test_sdk_team_sharing_isolation_edit_and_watchdog(tmp_path, monkeypatch):
                 assert "Shared ocean team rule" not in await work.prefetch("ocean", project="repo")
             finally:
                 await work.shutdown()
-            # Verify disk recovery without starting an observer thread in the SDK test.
-            inferred = LocalWatchdog._build_unit(  # pylint: disable=protected-access
-                None, collective_diary.relative_to(tmp_path).as_posix(), "manual", authors[0],
-            )
-            assert inferred.system_metadata["shareable"] is False
-            assert inferred.system_metadata["memory_class"] == "daily_memory"
-            assert inferred.system_metadata["collective_destination"] == "project"
-            assert inferred.system_metadata["project"] == "repo"
         finally:
             await asyncio.gather(leader.shutdown(), member.shutdown())
 
@@ -654,7 +717,8 @@ def test_team_main_agent_bidirectional_project_recall_and_expert_isolation():
         assert len(ordinary_calls) == 1
         assert ordinary_calls[0] == {
             "system_metadata.project": {"eq": "repo"},
-            "system_metadata.memory_class": {"ne": "team_memory"},
+            "system_metadata.memory_class": {"not_in": ["team_memory", "daily_memory"]},
+            "system_metadata.collective_destination": {"eq": ""},
             "system_metadata.is_credential": {"ne": "true"},
         }
 

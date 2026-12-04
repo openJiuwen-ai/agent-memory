@@ -134,9 +134,11 @@ _COLLECTIVE_PATH_SQL = " OR ".join(
 )
 _COLLECTIVE_SHAREABLE_SQL = (
     "CASE json_type(CAST(unit_json AS TEXT), '$.system_metadata.shareable') "
-    "WHEN 'true' THEN 1 WHEN 'false' THEN 0 "
-    "ELSE CASE WHEN ("
-    "json_type(CAST(unit_json AS TEXT), '$.system_metadata.collective_destination') = 'text' "
+    "WHEN 'true' THEN CASE WHEN category = 'daily_memory' AND "
+    f"(COALESCE({_COLLECTIVE_DESTINATION_SQL}, '') != '' OR ({_COLLECTIVE_PATH_SQL})) "
+    "THEN 0 ELSE 1 END WHEN 'false' THEN 0 "
+    "ELSE CASE WHEN (json_type(CAST(unit_json AS TEXT), "
+    "'$.system_metadata.collective_destination') = 'text' "
     f"AND {_COLLECTIVE_DESTINATION_SQL} != '') OR ({_COLLECTIVE_PATH_SQL}) "
     "THEN 0 ELSE 1 END END"
 )
@@ -265,7 +267,9 @@ _SYSTEM_PREDICATE_COLUMNS = {
     "t_event": "t_event",
     "system_metadata.project": "project",
     "system_metadata.memory_class": "category",
-    "system_metadata.collective.project": "COALESCE(project, '')",
+    "system_metadata.collective.project": (
+        "COALESCE(json_extract(CAST(unit_json AS TEXT), '$.system_metadata.project'), project, '')"
+    ),
     "system_metadata.collective_destination": f"COALESCE({_COLLECTIVE_DESTINATION_SQL}, '')",
     "system_metadata.collective.team": (
         "COALESCE(json_extract(CAST(unit_json AS TEXT), '$.system_metadata.team'), '')"
@@ -652,6 +656,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         if (
             metadata.get("memory_type") == "experience"
             or metadata.get(MEMORY_CLASS_KEY) == "user_profile"
+            or metadata.get("collective_destination") in {"team", "group", "agent"}
         ):
             return _DEFAULT_PROJECT
         if "project" in metadata and isinstance(metadata["project"], str):
@@ -673,6 +678,9 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         传空串（跨项目可见），其余传具体项目值。
         """
         sm = unit.system_metadata or {}
+        # The project column routes recall; collective metadata records the writing context.
+        if sm.get("collective_destination") and "project" in sm:
+            return
         if sm.get("project") == project:
             return
         sm = dict(sm)

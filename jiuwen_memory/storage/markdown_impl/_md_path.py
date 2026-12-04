@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 from datetime import date
 from urllib.parse import quote, unquote
@@ -143,7 +144,7 @@ def collective_document_path(kind: str, key: str, filename: str = "MEMORY.md") -
     if filename != "MEMORY.md":
         if kind != "project" or not is_diary_filename(filename):
             raise ValidationError("Invalid collective diary filename")
-        filename = f"daily_memory/{filename}"
+        filename = posixpath.join("daily_memory", filename)
     segment = quote(key, safe="._-")
     if kind == "agent":
         # Reserve raw underscores for colons so the path reverses without aliasing agent IDs.
@@ -152,7 +153,7 @@ def collective_document_path(kind: str, key: str, filename: str = "MEMORY.md") -
         segment = f"%{ord(segment[0]):02X}" + segment[1:]
     if segment.endswith("."):
         segment = segment[:-1] + "%2E"
-    return f"{COLLECTIVE_DOCUMENT_ROOT}/{_COLLECTIVE_DIRS[kind]}/{segment}/{filename}"
+    return posixpath.join(COLLECTIVE_DOCUMENT_ROOT, _COLLECTIVE_DIRS[kind], segment, filename)
 
 
 def collective_document_target(md_filename: str) -> tuple[str, str] | None:
@@ -176,3 +177,9 @@ def collective_document_target(md_filename: str) -> tuple[str, str] | None:
         return (kind, key) if collective_document_path(kind, key, filename) == path else None
     except ValidationError:
         return None
+
+
+def is_shared_collective_diary(md_filename: str) -> bool:
+    target = collective_document_target(md_filename)
+    return bool(target and target[0] == "project"
+                and is_diary_filename(md_filename.replace("\\", "/").rsplit("/", 1)[-1]))
