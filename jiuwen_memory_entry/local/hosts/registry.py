@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -18,20 +17,22 @@ from jiuwen_memory_entry.local.hosts import (
 )
 from jiuwen_memory_entry.local.scan import PathView, ProbeResult
 
-_CODEX_MARKERS = ("config.toml", "sessions", "memories")
+_CODEX_MARKERS = ("config.toml", "auth.json", "sessions", "memories")
 _HERMES_MARKERS = ("memories", "config.yaml", "state.db")
 _HERMES_PROFILE_MARKERS = ("memories", "config.yaml")
-_WORKBUDDY_MARKERS = ("USER.md", "SOUL.md", "mcp.json", ".mcp.json")
+_WORKBUDDY_MARKERS = (
+    "USER.md",
+    "SOUL.md",
+    "mcp.json",
+    ".mcp.json",
+    "workbuddy.db",
+    "settings.json",
+    "models.json",
+)
 _LONG_TERM_TYPES = {
     "codex": ("fact",),
     "hermes": ("fact", "profile"),
     "workbuddy": ("profile", "fact", "daily_log"),
-}
-_NO_USER_INSTANCE = {
-    "config_root": "",
-    "edition": "",
-    "scope": "user",
-    "project_root": "",
 }
 
 
@@ -43,6 +44,7 @@ class HostSpec:
     capabilities: HostCapabilities
     mcp_writer: Callable[[], HostWriter]
     hook_writer: Callable[[], HookWriter] | None = None
+    skill_writer: Callable[[], HostWriter] | None = None
     default_hooks: bool = False
     native_hooks: bool = False
     manual_ok: bool = False
@@ -80,13 +82,12 @@ def _hermes_instance(profile: str = "", **_kwargs) -> dict:
 def _workbuddy_instance(
     edition: str = "", scope: str = "", project_root: str = "", **_kwargs
 ) -> dict:
-    from jiuwen_memory_entry.local.hosts.workbuddy import detect_workbuddy
+    from jiuwen_memory_entry.local.hosts.workbuddy import workbuddy_config_root
 
-    layout = detect_workbuddy(project_root or None, edition)
     return {
-        "config_root": str((layout.home or Path.home()).resolve()),
-        "edition": edition or (layout.edition if layout else ""),
-        "scope": scope or "user",
+        "config_root": workbuddy_config_root(),
+        "edition": "",
+        "scope": "user",
         "project_root": str(Path(project_root).expanduser().resolve())
         if project_root
         else "",
@@ -209,7 +210,7 @@ def _probe_dsh(view: PathView) -> list[ProbeResult]:
     results: list[ProbeResult] = []
     for index, directory in enumerate(directories):
         later = index > 0
-        reasons = ["dsh command not found"] if missing else []
+        reasons = ["dsh command not found; hook installation is unavailable"] if missing else []
         if later:
             reasons.append(f"sessions are shared with profile {owner}")
         results.append(
@@ -219,7 +220,7 @@ def _probe_dsh(view: PathView) -> list[ProbeResult]:
                 evidence=(str(directory.resolve()),),
                 memory_roots=() if later else (str(root),),
                 importable=() if later else importable,
-                state="unavailable" if missing else "found",
+                state="found",
                 reason="; ".join(reasons),
             )
         )
@@ -265,36 +266,44 @@ def _probe_hermes(view: PathView) -> list[ProbeResult]:
 
 
 def workbuddy_homes() -> tuple[tuple[str, Path], ...]:
-    """User-level home of each WorkBuddy edition, from the env or the user directory."""
-    community = Path(
-        os.environ.get("JIUWEN_WORKBUDDY_HOME", Path.home() / ".workbuddy")
-    ).expanduser()
-    enterprise = Path(
-        os.environ.get("JIUWEN_CODEBUDDY_HOME", Path.home() / ".codebuddy")
-    ).expanduser()
-    return (("community", community), ("enterprise", enterprise))
+    """User-level home of each WorkBuddy edition."""
+    from jiuwen_memory_entry.local.hosts.workbuddy import (
+        workbuddy_homes as configured_workbuddy_homes,
+    )
+
+    return configured_workbuddy_homes()
 
 
 def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
+    from jiuwen_memory_entry.local.hosts.workbuddy import workbuddy_config_root
+
     importable = _importable("workbuddy")
-    results: list[ProbeResult] = []
+    found: list[str] = []
+    memory_roots: list[str] = []
+    present = False
     for edition, home in workbuddy_homes():
         root = _visible_dir(view, home)
         if root is None:
             continue
-        instance = {
-            "config_root": str(root),
-            "edition": edition,
-            "scope": "user",
-            "project_root": "",
-        }
+        present = True
+        found.extend(str(path) for path in _present(view, home, _WORKBUDDY_MARKERS))
+        memory_roots.append(str(root))
+    instance = {
+        "config_root": workbuddy_config_root(),
+        "edition": "",
+        "scope": "user",
+        "project_root": "",
+    }
+    results = []
+    if present:
         results.append(
-            _recognized(
-                "workbuddy",
-                instance,
-                root,
-                importable,
-                _present(view, home, _WORKBUDDY_MARKERS),
+            ProbeResult(
+                host="workbuddy",
+                instance=instance,
+                evidence=tuple(found) or tuple(memory_roots),
+                memory_roots=tuple(memory_roots),
+                importable=importable,
+                state="found" if found else "suspected",
             )
         )
     projects: list[Path] = []
@@ -310,7 +319,12 @@ def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
         return [
             ProbeResult(
                 host="workbuddy",
-                instance=dict(_NO_USER_INSTANCE),
+                instance={
+                    "config_root": workbuddy_config_root(),
+                    "edition": "",
+                    "scope": "user",
+                    "project_root": "",
+                },
                 evidence=roots,
                 memory_roots=roots,
                 importable=importable,
@@ -318,8 +332,14 @@ def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
                 reason="project memory found but no user-level WorkBuddy",
             )
         ]
-    owner, *others = results
-    return [replace(owner, memory_roots=(*owner.memory_roots, *roots)), *others]
+    owner = results[0]
+    return [
+        replace(
+            result,
+            memory_roots=(*result.memory_roots, *roots) if result is owner else result.memory_roots,
+        )
+        for result in results
+    ]
 
 
 def _build_specs() -> dict[str, HostSpec]:
@@ -333,6 +353,7 @@ def _build_specs() -> dict[str, HostSpec]:
         HermesMcpWriter,
     )
     from jiuwen_memory_entry.local.hosts.jiuwenswarm import JiuwenSwarmWriter
+    from jiuwen_memory_entry.local.hosts.skill import MemorySkillWriter
     from jiuwen_memory_entry.local.hosts.workbuddy import (
         WorkBuddyHookWriter,
         WorkBuddyMcpWriter,
@@ -341,19 +362,23 @@ def _build_specs() -> dict[str, HostSpec]:
     specs = {
         "codex": HostSpec(
             "codex", CAPABILITIES["codex"], CodexMcpWriter, CodexHookWriter,
-            default_hooks=True, instance=_codex_instance, probe=_probe_codex,
+            skill_writer=MemorySkillWriter, default_hooks=True,
+            instance=_codex_instance, probe=_probe_codex,
         ),
         "dsh": HostSpec(
             "dsh", CAPABILITIES["dsh"], DshMcpWriter, DshHookWriter,
-            instance=_dsh_instance, upgrade_instance=_dsh_upgrade, probe=_probe_dsh,
+            skill_writer=MemorySkillWriter, instance=_dsh_instance,
+            upgrade_instance=_dsh_upgrade, probe=_probe_dsh,
         ),
         "hermes": HostSpec(
             "hermes", CAPABILITIES["hermes"], HermesMcpWriter, HermesHookWriter,
-            instance=_hermes_instance, probe=_probe_hermes,
+            skill_writer=MemorySkillWriter, instance=_hermes_instance,
+            probe=_probe_hermes,
         ),
         "workbuddy": HostSpec(
             "workbuddy", CAPABILITIES["workbuddy"], WorkBuddyMcpWriter,
-            WorkBuddyHookWriter, instance=_workbuddy_instance, probe=_probe_workbuddy,
+            WorkBuddyHookWriter, skill_writer=MemorySkillWriter,
+            instance=_workbuddy_instance, probe=_probe_workbuddy,
         ),
         "jiuwenswarm": HostSpec(
             "jiuwenswarm", CAPABILITIES["jiuwenswarm"], JiuwenSwarmWriter,
@@ -371,6 +396,9 @@ HOST_NAMES: tuple[str, ...] = tuple(HOSTS)
 MCP_WRITERS = {name: spec.mcp_writer for name, spec in HOSTS.items()}
 HOOK_WRITERS = {
     name: spec.hook_writer for name, spec in HOSTS.items() if spec.hook_writer is not None
+}
+SKILL_WRITERS = {
+    name: spec.skill_writer for name, spec in HOSTS.items() if spec.skill_writer is not None
 }
 HOOK_DEFAULTS = {
     name: spec.default_hooks

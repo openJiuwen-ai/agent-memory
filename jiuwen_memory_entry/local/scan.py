@@ -465,22 +465,22 @@ def default_locations() -> list[Path]:
 
 
 def default_roots() -> list[Path]:
-    """Default host locations (Codex, DSH, Hermes, both WorkBuddy editions) that exist."""
+    """Default host paths that exist."""
     roots: list[Path] = []
     for candidate in default_locations():
         root = _anchor(candidate)
-        if root in roots or not _is_directory(root):
+        if root in roots or not _is_scan_root(root):
             continue
         roots.append(root)
     return roots
 
 
-def _is_directory(path: Path) -> bool:
+def _is_scan_root(path: Path) -> bool:
     try:
-        is_directory = path.is_dir()
+        present = path.is_dir()
     except OSError:
-        is_directory = False
-    return is_directory
+        present = False
+    return present
 
 
 def probe_all(grant: ScanGrant) -> ScanReport:

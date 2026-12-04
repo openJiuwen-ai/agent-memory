@@ -1,6 +1,7 @@
 """个人查询绑定不会跳过 MemoryAPI 授权。"""
 
 from datetime import UTC, date, datetime, time, timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
@@ -212,6 +213,43 @@ def test_agent_personal_view_checks_author_in_a_scope_without_user():
             read_personal_record(runtime.api, scope, other.id, security=agent)
     finally:
         runtime.close()
+
+
+def test_personal_bindings_select_all_authors_in_one_shared_space():
+    from jiuwen_memory.api.memory_api_impl.query_ops import QueryOpsMixin
+
+    project = Scope(org="local", space="project")
+    other = Scope(org="local", space="other")
+    candidates = [
+        PersonalScopeBinding(project, "agent:one"),
+        PersonalScopeBinding(other, "agent:two"),
+    ]
+    query_ops = Mock()
+    getattr(query_ops, "_personal_candidates").return_value = candidates
+    security = SimpleNamespace(
+        auth=SimpleNamespace(actor=Scope(org="local", space="project"))
+    )
+
+    selected = getattr(QueryOpsMixin, "_personal_bindings")(query_ops, security, "project")
+
+    assert selected == [PersonalScopeBinding(project)]
+
+
+def test_personal_space_does_not_drop_author_filter_for_unbound_identity():
+    from jiuwen_memory.api.memory_api_impl.query_ops import QueryOpsMixin
+
+    project = Scope(org="local", space="project")
+    query_ops = Mock()
+    getattr(query_ops, "_personal_candidates").return_value = [
+        PersonalScopeBinding(project, "agent:one")
+    ]
+    security = SimpleNamespace(
+        auth=SimpleNamespace(actor=Scope(org="local", agent="caller"))
+    )
+
+    selected = getattr(QueryOpsMixin, "_personal_bindings")(query_ops, security, "project")
+
+    assert selected == [PersonalScopeBinding(project, "agent:one")]
 
 
 @pytest.mark.parametrize("count,items,error", [

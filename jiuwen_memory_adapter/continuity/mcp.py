@@ -20,6 +20,12 @@ logger = logging.getLogger(__name__)
 
 _ADMIN_OPERATIONS = frozenset({"close", "attach"})
 _LEASE_SECONDS = 20.0
+_SCOPE_TOOLS = frozenset({
+    "agent_memory_add",
+    "agent_memory_continuity_task",
+    "agent_memory_continuity_relation",
+    "agent_memory_continuity_recover",
+})
 
 
 class _Lease:
@@ -53,7 +59,7 @@ class _Lease:
 class _LocalConnection:
     def __init__(
         self, discovery, token: str, install_id: str, connector_id: str = "",
-        hooks: bool = False,
+        hooks: bool = False, default_scope: dict | None = None,
     ) -> None:
         from jiuwen_memory_entry.local.client import ServiceClient
 
@@ -63,6 +69,7 @@ class _LocalConnection:
         self.install_id = install_id
         self.connector_id = connector_id
         self.hooks = hooks
+        self.default_scope = default_scope
         self._client = ServiceClient(discovery, token)
         self.lease = _Lease(self._client, install_id)
 
@@ -94,6 +101,14 @@ def _connect():
     token_path = home.installs_dir / install / "token"
     if not token_path.exists():
         raise RuntimeError(f"unknown install {install!r}; run `jiuwen-memory connect` first")
+    from jiuwen_memory_entry.local.install import install_default_scope
+
+    default_scope = install_default_scope(home, install)
+    if default_scope is None or not default_scope.space:
+        raise RuntimeError(
+            f"install record for {install!r} has no project; run `jiuwen-memory connect` "
+            "again"
+        )
     discovery = ensure_service(home)
     token = token_path.read_text(encoding="utf-8").strip()
     connector_id = ""
@@ -109,13 +124,26 @@ def _connect():
     return (
         ContinuityClient(f"http://127.0.0.1:{discovery.port}", token),
         "local",
-        _LocalConnection(discovery, token, install, connector_id, hooks),
+        _LocalConnection(
+            discovery,
+            token,
+            install,
+            connector_id,
+            hooks,
+            {"org": default_scope.org, "space": default_scope.space},
+        ),
     )
 
 
-def schemas_for(mode: str, *, hooks: bool = False) -> list[dict]:
+def schemas_for(
+    mode: str, *, hooks: bool = False, local_scope: dict | None = None
+) -> list[dict]:
     """Remote deployments keep their existing tool list; only local adds add/search."""
-    return tool_schemas(include_io=(mode == "local"), hooks=hooks)
+    return tool_schemas(
+        include_io=(mode == "local"),
+        hooks=hooks,
+        local_default_scope=local_scope if mode == "local" else None,
+    )
 
 
 async def run():
@@ -127,7 +155,9 @@ async def run():
     if local is not None:
         local.start()
     schemas = schemas_for(
-        mode, hooks=bool(getattr(local, "hooks", False)) if local is not None else False
+        mode,
+        hooks=bool(getattr(local, "hooks", False)) if local is not None else False,
+        local_scope=getattr(local, "default_scope", None) if local is not None else None,
     )
     by_name = {schema["name"]: schema for schema in schemas}
 
@@ -149,9 +179,12 @@ async def run():
         if name not in by_name:
             raise ValueError(f"unknown tool: {name}")
         verb = name.removeprefix("agent_memory_")
+        arguments = arguments or {}
+        if mode == "local":
+            arguments = _apply_local_scope(name, arguments, local.default_scope)
         if mode == "local" and verb == "continuity_task":
-            await _check_task_operation(client, local, arguments or {})
-        result = await asyncio.to_thread(client.call, verb, arguments or {})
+            await _check_task_operation(client, local, arguments)
+        result = await asyncio.to_thread(client.call, verb, arguments)
         return [types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
 
     try:
@@ -161,6 +194,23 @@ async def run():
         if local is not None:
             local.close()
         client.close()
+
+
+def _apply_local_scope(name: str, arguments: dict, local_scope: dict | None) -> dict:
+    """Reject caller-supplied Scope and inject the fixed installation project."""
+    if not local_scope:
+        raise ValueError("local MCP mode has no installation scope")
+    payload = dict(arguments)
+    if name == "agent_memory_search":
+        if "context" in payload:
+            raise ValueError("context is managed automatically in local MCP mode")
+        payload["context"] = {"scope": dict(local_scope)}
+        return payload
+    if name in _SCOPE_TOOLS:
+        if "scope" in payload:
+            raise ValueError("scope is managed automatically in local MCP mode")
+        payload["scope"] = dict(local_scope)
+    return payload
 
 
 async def _check_task_operation(client, local, arguments: dict) -> None:

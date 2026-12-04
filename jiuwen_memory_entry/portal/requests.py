@@ -226,7 +226,8 @@ def _content(value):
 
 
 def _add_scope(actor, write_scope, agent):
-    if not actor.org or not actor.user:
+    project_bound = _project_scope(write_scope)
+    if not actor.org or (not actor.user and not project_bound):
         raise PermissionDeniedError(message="personal writes require a user identity")
     scope = write_scope if write_scope is not None else actor
     if (scope.org, scope.user) != (actor.org, actor.user):
@@ -236,8 +237,34 @@ def _add_scope(actor, write_scope, agent):
     return replace(scope, agent=scope.agent if agent is None else agent)
 
 
-def _require_active_record(api, scope, unit_id, security):
-    unit = read_personal_record(api, scope, unit_id, security=security)
+def _project_scope(scope):
+    """A project-bound Portal lists the shared space instead of one author's view."""
+    return (
+        scope is not None
+        and bool(scope.space)
+        and not scope.user
+        and not scope.agent
+        and not scope.session
+    )
+
+
+def _bound_record_scope(write_scope, scope):
+    return _project_scope(write_scope) and scope == write_scope
+
+
+def _personal_options(container):
+    if not isinstance(container, dict):
+        return None
+    extensions = container.get("extensions")
+    if not isinstance(extensions, dict):
+        return None
+    personal = extensions.get("personal")
+    if not isinstance(personal, dict):
+        return None
+    return extensions, personal
+
+
+def _require_active_unit(unit):
     if unit.system_metadata.get("memory_type") == "experience":
         raise PermissionDeniedError(message="Portal experience is read-only")
     if unit.lifecycle is not LifecycleState.ACTIVE:
@@ -252,6 +279,16 @@ def _bind_personal_portal_context(security: RequestSecurityContext) -> RequestSe
         security.auth, surface=security.surface, peer=security.peer, request_id=security.request_id,
         attributes={**security.attributes, "personal.portal": "true"},
     )
+
+
+def _require_active_record(api, scope, unit_id, security):
+    unit = read_personal_record(api, scope, unit_id, security=security)
+    _require_active_unit(unit)
+
+
+def _require_bound_active_record(api, scope, unit_id, security):
+    unit = api.get(unit_id, scope, security=security)
+    _require_active_unit(unit)
 
 
 def invoke_browser_api(
@@ -308,17 +345,39 @@ def invoke_browser_api(
         security = _bind_personal_portal_context(security)
 
     if verb == "list":
-        if (
-            not isinstance(payload, dict)
-            or not isinstance(payload.get("extensions"), dict)
-            or "personal" not in payload["extensions"]
-        ):
+        options = _personal_options(payload)
+        if options is None:
             raise ValidationError("browser list requires personal options")
+        if _project_scope(write_scope):
+            extensions, personal = options
+            payload = {
+                **payload,
+                "extensions": {
+                    **extensions,
+                    "personal": {**personal, "space": write_scope.space},
+                },
+            }
         result = invoke_api(api, verb, payload, security)
         scope = write_scope if write_scope is not None else security.auth.actor
         result["add_context"] = {"agent": scope.agent, "agent_locked": write_scope is not None}
         return result
     if verb == "search":
+        if _project_scope(write_scope):
+            context = payload.get("context") if isinstance(payload, dict) else None
+            options = _personal_options(context)
+            if options is None:
+                raise ValidationError("browser search requires personal options")
+            extensions, personal = options
+            payload = {
+                **payload,
+                "context": {
+                    **context,
+                    "extensions": {
+                        **extensions,
+                        "personal": {**personal, "space": write_scope.space},
+                    },
+                },
+            }
         arguments = parse_request(verb, payload)
         if "personal" not in arguments["context"].extensions:
             raise ValidationError("browser search requires personal options")
@@ -356,17 +415,25 @@ def invoke_browser_api(
             or selector.mode.value != "forget"
         ):
             raise ValidationError("browser delete requires one explicit forget target")
-        _require_active_record(api, selector.scope, selector.unit_ids[0], security)
+        if _bound_record_scope(write_scope, selector.scope):
+            _require_bound_active_record(api, selector.scope, selector.unit_ids[0], security)
+        else:
+            _require_active_record(api, selector.scope, selector.unit_ids[0], security)
         return to_jsonable(api.delete(selector, security=security))
 
     scope, unit_id = arguments["scope"], arguments["unit_id"]
     if verb == "get":
         if "as_of" in payload:
             raise ValidationError("browser get requires an exact record")
+        if _bound_record_scope(write_scope, scope):
+            return to_jsonable(api.get(unit_id, scope, security=security))
         return to_jsonable(read_personal_record(api, scope, unit_id, security=security))
     if set(payload["patch"]) != {"content"}:
         raise ValidationError("browser update only accepts content")
     patch = arguments["patch"]
     patch.content = _content(patch.content)
-    _require_active_record(api, scope, unit_id, security)
+    if _bound_record_scope(write_scope, scope):
+        _require_bound_active_record(api, scope, unit_id, security)
+    else:
+        _require_active_record(api, scope, unit_id, security)
     return to_jsonable(api.update(unit_id, scope, patch, security=security))

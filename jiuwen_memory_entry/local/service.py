@@ -37,11 +37,15 @@ if str(_src) not in sys.path:
 from jiuwen_memory.api import (  # noqa: E402
     AgentMemoryError,
     AuthenticationError,
+    ConflictError,
     LocalTokenStore,
+    NotFoundError,
     Scope,
     SpaceContentRole,
     SpaceGovernanceRole,
     SpaceMember,
+    SpaceSpec,
+    SpaceStatus,
     Surface,
     ValidationError,
 )
@@ -66,9 +70,15 @@ from jiuwen_memory_entry.local.hooks import (  # noqa: E402
     RecallExecutor,
     RecallRequest,
 )
-from jiuwen_memory_entry.local.install import _install_dir, _read_record  # noqa: E402
+from jiuwen_memory_entry.local.install import (  # noqa: E402
+    _install_dir,
+    _read_record,
+    install_default_scope,
+)
+from jiuwen_memory_entry.local.maintenance import secret_path  # noqa: E402
 from jiuwen_memory_entry.local.scan import load_scan_grant  # noqa: E402
 from jiuwen_memory_entry.local.turns import TurnStore  # noqa: E402
+from jiuwen_memory_entry.portal.sessions import BrowserSessions  # noqa: E402
 
 logger = logging.getLogger("agent-memory.local")
 
@@ -112,8 +122,18 @@ def _mirror_profile_root(roots: Sequence[str], profile: str) -> str:
 class _LocalHttpServer(HttpServer):
     """The shared HTTP surface plus ``/local/*`` management routes."""
 
-    def __init__(self, config, runtime, security_runtime, *, service: LocalService) -> None:
-        super().__init__(config, runtime, security_runtime)
+    def __init__(
+        self,
+        config,
+        runtime,
+        security_runtime,
+        *,
+        service: LocalService,
+        portal_sessions,
+    ) -> None:
+        super().__init__(
+            config, runtime, security_runtime, portal_sessions=portal_sessions
+        )
         self._service = service
 
     def handler_cls(self):
@@ -152,6 +172,8 @@ class _LocalHttpServer(HttpServer):
                     return srv.local_egress(self)
                 if path == "/local/recover-admin":
                     return srv.local_recover_admin(self)
+                if path == "/local/ensure-membership":
+                    return srv.local_ensure_membership(self)
                 if path == "/local/op":
                     return srv.local_op(self)
                 if path == "/local/sync":
@@ -211,6 +233,9 @@ class _LocalHttpServer(HttpServer):
 
     def local_recover_admin(self, handler) -> None:
         self._local_recover_admin(handler)
+
+    def local_ensure_membership(self, handler) -> None:
+        self._local_ensure_membership(handler)
 
     def local_op(self, handler) -> None:
         self._local_op(handler)
@@ -362,36 +387,67 @@ class _LocalHttpServer(HttpServer):
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
 
-    def _local_recover_admin(self, handler) -> None:
-        """Local break-glass maintenance: same space component, no token elevation.
-
-        The caller proves filesystem access with a one-time 0600 secret written by the
-        CLI; the service then calls the space manager's member maintenance operation and
-        invalidates its fact cache. Deliberately not authenticated with an install token:
-        the recovering install has no space governance right by definition.
-        """
-        request_id = self._request_id()
-        body = self._json_body(handler)
-        if body is None:
-            return
-        secret = str(body.get("secret", ""))
-        path = self._service.home.data_dir / "recovery.secret"
+    def _maintenance_secret_path(self, handler, body: dict, request_id: str):
+        """Validate and return a caller-issued one-time local maintenance secret."""
+        try:
+            path = secret_path(self._service.home, str(body.get("secret_id", "")))
+        except ValidationError as exc:
+            handler.send(400, {"error": str(exc)}, request_id=request_id)
+            return None
         try:
             expected = path.read_text(encoding="utf-8").strip()
         except OSError:
             expected = ""
-        if not expected or not hmac.compare_digest(secret, expected):
+        provided = str(body.get("secret", ""))
+        if not expected or not hmac.compare_digest(provided, expected):
             handler.send(403, {"error": "Forbidden"}, request_id=request_id)
+            return None
+        return path
+
+    @staticmethod
+    def _maintenance_member(body: dict, space: str) -> Scope:
+        scope_data = dict(body["member"]["scope"])
+        scope_data["space"] = space
+        scope_data["session"] = ""
+        return Scope(**scope_data)
+
+    def _local_ensure_membership(self, handler) -> None:
+        """Local provisioning: create the space owner or add one contributor."""
+        request_id = self._request_id()
+        body = self._json_body(handler)
+        if body is None:
+            return
+        path = self._maintenance_secret_path(handler, body, request_id)
+        if path is None:
             return
         try:
             org = str(body["org"])
             space = str(body["space"])
-            scope_data = dict(body["member"]["scope"])
-            # Space membership is a user/agent principal in the target space; session
-            # is a runtime dimension and is deliberately not stored in the member row.
-            scope_data["space"] = space
-            scope_data["session"] = ""
-            scope = Scope(**scope_data)
+            scope = self._maintenance_member(body, space)
+            result = self._service.ensure_space_membership(org, space, scope)
+            path.unlink(missing_ok=True)
+            handler.send(200, result, request_id=request_id)
+        except (KeyError, TypeError, ValidationError) as exc:
+            handler.send(400, {"error": str(exc)}, request_id=request_id)
+        except Exception as exc:  # noqa: BLE001 - report, never drop the connection
+            logger.exception("ensure-membership failed")
+            handler.send(
+                500, {"error": f"{type(exc).__name__}: {exc}"}, request_id=request_id
+            )
+
+    def _local_recover_admin(self, handler) -> None:
+        """Local break-glass maintenance: explicitly grant one space manager."""
+        request_id = self._request_id()
+        body = self._json_body(handler)
+        if body is None:
+            return
+        path = self._maintenance_secret_path(handler, body, request_id)
+        if path is None:
+            return
+        try:
+            org = str(body["org"])
+            space = str(body["space"])
+            scope = self._maintenance_member(body, space)
             member = SpaceMember(
                 scope=scope,
                 content_role=SpaceContentRole.CONTRIBUTOR,
@@ -1257,6 +1313,7 @@ class LocalService:
     def __init__(self, home: MemoryHome, *, clock=time.monotonic, port: int = 0) -> None:
         self.home = home
         self.nonce = secrets.token_hex(16)
+        self._portal_sessions = BrowserSessions()
         self.detached = os.environ.get("JIUWEN_MEMORY_DETACHED", "session")
         self._clock = clock
         self._port = port
@@ -1312,6 +1369,65 @@ class LocalService:
         invalidate = getattr(api, "_invalidate_space_facts", None)
         if callable(invalidate):
             invalidate(org, space)
+
+    def ensure_space_membership(self, org: str, space: str, actor: Scope) -> dict:
+        """Create the space owner or add the actor as a contributor."""
+        api = self.api
+        manager = getattr(api, "_space", None)
+        if manager is None:
+            raise ValidationError("space manager is not assembled")
+        try:
+            info = manager.get(org, space)
+        except NotFoundError:
+            try:
+                manager.create(SpaceSpec(org=org, space=space, owner=actor))
+            except ConflictError:
+                info = manager.get(org, space)
+            else:
+                invalidate = getattr(api, "_invalidate_space_facts", None)
+                if callable(invalidate):
+                    invalidate(org, space)
+                return {
+                    "state": "complete",
+                    "space": space,
+                    "created_space": True,
+                    "member": "owner",
+                }
+        if info.status in (SpaceStatus.DELETING, SpaceStatus.DELETED):
+            raise ValidationError(
+                f"space is being deleted: {org}/{space} status={info.status.value}"
+            )
+        if info.status != SpaceStatus.ACTIVE:
+            raise ValidationError(
+                f"space is not writable: {org}/{space} status={info.status.value}"
+            )
+        members = manager.list_members(org, space)
+        identity = (actor.user, actor.agent)
+        if any((item.scope.user, item.scope.agent) == identity for item in members):
+            return {
+                "state": "complete",
+                "space": space,
+                "created_space": False,
+                "member": "existing",
+            }
+        manager.add_member(
+            org,
+            space,
+            SpaceMember(
+                scope=actor,
+                content_role=SpaceContentRole.CONTRIBUTOR,
+                governance_role=SpaceGovernanceRole.NONE,
+            ),
+        )
+        invalidate = getattr(api, "_invalidate_space_facts", None)
+        if callable(invalidate):
+            invalidate(org, space)
+        return {
+            "state": "complete",
+            "space": space,
+            "created_space": False,
+            "member": "contributor",
+        }
 
     def sync_lock_path(self, install_id: str) -> Path:
         return self.home.installs_dir / install_id / "sync.lock"
@@ -1406,18 +1522,20 @@ class LocalService:
             store.close()
         if not install_id:
             raise ValidationError("the presented token is not registered to an install")
+        default_scope = install_default_scope(self.home, install_id)
+        if default_scope is None:
+            raise ValidationError("install record is missing")
         record = _read_record(_install_dir(self.home, install_id) / "install.json")
         if not record:
             raise ValidationError("install record is missing")
-        org = str((self._settings.get("local") or {}).get("org", "local"))
-        project = str(record.get("project") or "")
+        project = default_scope.space
         return InstallPolicy(
             install_id=install_id,
             connector_id=str(record.get("connector_id", install_id)),
             capture=str(record.get("capture", "task")),
             fixed_project=project or None,
             projects=(project,) if project else (),
-            org=org,
+            org=default_scope.org,
             actor=security.auth.actor,
         )
 
@@ -1504,7 +1622,11 @@ class LocalService:
         runtime = assemble_server_runtime(config=config.settings.get("memory_api"))
         try:
             server = _LocalHttpServer(
-                config, runtime, runtime.security_runtime, service=self
+                config,
+                runtime,
+                runtime.security_runtime,
+                service=self,
+                portal_sessions=self._portal_sessions,
             )
         except BaseException:
             runtime.close(wait=True)
@@ -1624,6 +1746,7 @@ class LocalService:
                     self._close_cycle(httpd, server)
         finally:
             discovery.clear_discovery(self.home, nonce=self.nonce)
+            self._portal_sessions.close()
         return exit_code
 
     def _start_recovery(self) -> None:

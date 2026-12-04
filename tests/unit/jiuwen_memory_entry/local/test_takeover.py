@@ -190,6 +190,7 @@ def _connected(
     sync: dict | None = None,
 ) -> str:
     """Write a connected install record, token included, the way ``connect`` leaves it."""
+    instance = InstanceRef(host, **registry.HOSTS[host].instance())
     install_module._write_record(
         home,
         Installation(
@@ -202,7 +203,7 @@ def _connected(
             hooks=hooks,
             sync=sync or {},
             profile=profile,
-            instance=InstanceRef(host, config_root=f"/homes/me/.{host}"),
+            instance=instance,
         ),
     )
     token = home.installs_dir / install_id / "token"

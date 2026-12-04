@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
+from jiuwen_memory_entry.local.hosts.hermes import hermes_home
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
 from jiuwen_memory_entry.local.sync.readers import _source, markdown_items
 
@@ -16,7 +16,7 @@ class HermesReader:
 
     @staticmethod
     def default_root() -> Path | None:
-        return Path(os.environ.get("JIUWEN_HERMES_HOME", Path.home() / ".hermes"))
+        return hermes_home()
 
     @staticmethod
     def discover(root: Path, *, sessions: bool) -> list[SourceFile]:

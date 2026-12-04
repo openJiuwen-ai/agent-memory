@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""DSH host writer: install the plugin into both profiles and verify via the host CLI.
+"""DSH host writer: install the plugin into supported profiles and verify via the host CLI.
 
 DSH owns its profile plugin list, so the writer asks ``dsh plugin`` to add the package
 and only reports success when the host lists it for every profile. The local JSON file
@@ -18,7 +18,7 @@ import yaml
 
 from jiuwen_memory_entry.local.hosts import EntryRef, HostInstall
 
-PROFILES = ("desktop", "dsh-tui")
+PROFILES = ("desktop", "dsh-tui", "web")
 PACKAGE = "@jiuwen/dsh-memory"
 
 
@@ -213,6 +213,46 @@ class DshMcpWriter:
             },
         }
 
+    @staticmethod
+    def _find_entry(data: list, entry_id: str) -> dict | None:
+        for item in data:
+            if not isinstance(item, dict) or set(item) != {"insert"}:
+                continue
+            inserted = item.get("insert")
+            if not isinstance(inserted, list):
+                continue
+            for entry in inserted:
+                if isinstance(entry, dict) and entry.get("id") == entry_id:
+                    return entry
+        return None
+
+    @staticmethod
+    def _remove_entry(data: list, entry_id: str) -> tuple[list, bool]:
+        kept: list = []
+        removed = False
+        for item in data:
+            if isinstance(item, dict) and item.get("id") == entry_id:
+                removed = True
+                continue
+            inserted = item.get("insert") if isinstance(item, dict) else None
+            if isinstance(inserted, list):
+                remaining = [
+                    entry
+                    for entry in inserted
+                    if not (isinstance(entry, dict) and entry.get("id") == entry_id)
+                ]
+                if len(remaining) != len(inserted):
+                    removed = True
+                    if not remaining:
+                        continue
+                    item = {**item, "insert": remaining}
+            kept.append(item)
+        return kept, removed
+
+    @staticmethod
+    def _append_entry(data: list, entry: dict) -> None:
+        data.append({"insert": [entry]})
+
     def merge(self, install: HostInstall) -> list[EntryRef]:
         entries: list[EntryRef] = []
         for profile, path in self._profile_files(install.profile):
@@ -227,11 +267,8 @@ class DshMcpWriter:
             if not isinstance(data, list):
                 raise ValueError(f"{path}: DSH patch must be a list of plugin entries")
             our_id = f"jiuwen-memory-{install.install_id[:8]}"
-            data = [
-                item for item in data
-                if not (isinstance(item, dict) and item.get("id") == our_id)
-            ]
-            data.append(self._entry(install))
+            data, _removed = self._remove_entry(data, our_id)
+            self._append_entry(data, self._entry(install))
             temporary = path.with_name(path.name + ".tmp")
             temporary.write_text(
                 yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
@@ -259,10 +296,7 @@ class DshMcpWriter:
                 return False
             if not isinstance(data, list):
                 return False
-            entry = next(
-                (item for item in data if isinstance(item, dict) and item.get("id") == our_id),
-                None,
-            )
+            entry = self._find_entry(data, our_id)
             if entry is None:
                 return False
             config = entry.get("config") if isinstance(entry, dict) else None
@@ -289,11 +323,8 @@ class DshMcpWriter:
                 kept.append(entry)
                 continue
             our_id = str((entry.value or {}).get("id", ""))
-            kept_data = [
-                item for item in data
-                if not (isinstance(item, dict) and item.get("id") == our_id)
-            ]
-            if len(kept_data) == len(data):
+            kept_data, removed = DshMcpWriter._remove_entry(data, our_id)
+            if not removed:
                 kept.append(entry)
                 continue
             if entry.created_file and not kept_data:

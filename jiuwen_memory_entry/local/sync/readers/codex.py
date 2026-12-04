@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
+from jiuwen_memory_entry.local.hosts.codex import codex_home
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
 from jiuwen_memory_entry.local.sync.readers import _source, markdown_items
-
-
-def codex_home() -> Path:
-    return Path(os.environ.get("JIUWEN_CODEX_HOME", Path.home() / ".codex"))
 
 
 class CodexReader:

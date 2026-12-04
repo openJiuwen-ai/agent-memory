@@ -11,6 +11,7 @@ dependencies = [
     "numpy>=1.24",
     "openai>=1.0",
     "jieba>=0.42",
+    "json5>=0.12",
     "pyyaml>=6.0",
     "tzdata",
     "pywin32>=306; sys_platform == 'win32'",
@@ -140,6 +141,7 @@ exclude = [
 ]
 
 [tool.setuptools.package-data]
+"jiuwen_memory_adapter.continuity" = ["skills/*/SKILL.md"]
 "jiuwen_memory_entry.portal" = [
     "index.html", "assets/agent-*.png", "assets/agent-logos-NOTICE.txt",
     "assets/overview-emblem.png", "assets/memory-empty.svg",

@@ -7,6 +7,7 @@ import hashlib
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
 
 import pytest
 import yaml
@@ -35,6 +36,7 @@ class FakeClient:
     """Minimal service double: space registry plus status/reload bookkeeping."""
 
     spaces: dict[tuple[str, str], list[dict]] = {}
+    provisions: list[tuple[str, str, str]] = []
     calls: list[tuple[str, dict]] = []
     status_nonce = "nonce"
     allow_list = True
@@ -92,6 +94,18 @@ def home(tmp_path, monkeypatch) -> MemoryHome:
     memory_home = MemoryHome(tmp_path / "home")
     init_home(memory_home, document_root=tmp_path / "docs", model=MODEL)
     monkeypatch.setattr(install_module, "ServiceClient", FakeClient)
+
+    def local_provision(_home, actor: Scope, space: str, _discovery):
+        key = (actor.org, space)
+        members = FakeClient.spaces.setdefault(key, [])
+        if not any(
+            (member.get("scope") or {}).get("agent") == actor.agent
+            for member in members
+        ):
+            members.append({"scope": asdict(actor)})
+        FakeClient.provisions.append((actor.org, space, actor.agent))
+
+    monkeypatch.setattr(install_module, "ensure_membership", local_provision)
     monkeypatch.setattr(
         install_module.discovery_module, "ensure_service", lambda *a, **k: DISCOVERY
     )
@@ -102,6 +116,7 @@ def home(tmp_path, monkeypatch) -> MemoryHome:
     monkeypatch.setattr(CodexMcpWriter, "verify", lambda self, install: True)
     monkeypatch.setattr(CodexHookWriter, "verify", lambda self, install: True)
     FakeClient.spaces = {}
+    FakeClient.provisions = []
     FakeClient.calls = []
     FakeClient.status_nonce = "nonce"
     FakeClient.allow_list = True
@@ -116,6 +131,8 @@ def _hooks(tmp_path) -> dict:
 def test_connect_merges_host_entries_and_registers_connector(home, tmp_path):
     result = connect(home, "codex", confirm=lambda _text: True)
     assert result.state == "complete", result.message
+    skill = tmp_path / "codex" / "skills" / "jiuwen-memory" / "SKILL.md"
+    assert skill.is_file()
     hooks = _hooks(tmp_path)
     commands = {
         item["command"] for item in hooks["hooks"]["UserPromptSubmit"]
@@ -125,10 +142,30 @@ def test_connect_merges_host_entries_and_registers_connector(home, tmp_path):
     connectors = settings["memory_api"]["globals"]["continuity_connectors"]
     assert result.install_id in connectors
     actor = connectors[result.install_id]["actor"]
-    # 主体名取 install id 的摘要而不是前缀：同宿主重装不能复用上一次的成员关系
+    # 主体名取 install id 的摘要而不是前缀：不同安装不能复用彼此的关系
     digest = hashlib.sha256(result.install_id.encode("utf-8")).hexdigest()[:16]
     assert actor["agent"] == f"codex-{digest}"
     assert connectors[result.install_id]["projects"] == ["default"]
+
+
+def test_connect_persists_mcp_before_skill_failure_and_disconnect_cleans_it(
+    home, tmp_path
+):
+    skill = tmp_path / "codex" / "skills" / "jiuwen-memory" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("user-owned skill\n", encoding="utf-8")
+
+    result = connect(home, "codex", confirm=lambda _text: True)
+
+    assert result.state == "incomplete"
+    install = install_module._load_install(home, result.install_id)
+    assert install is not None
+    assert [item["layer"] for item in install.entries] == ["mcp"]
+    assert (tmp_path / "codex" / "config.toml").exists()
+
+    assert disconnect(home, result.install_id) == []
+    assert not (tmp_path / "codex" / "config.toml").exists()
+    assert skill.read_text(encoding="utf-8") == "user-owned skill\n"
 
 
 def test_connect_is_resumable_and_idempotent(home, tmp_path):
@@ -147,12 +184,66 @@ def test_connect_is_resumable_and_idempotent(home, tmp_path):
     assert list(connectors) == [first.install_id]
 
 
-def test_first_connect_creates_space_as_admin_then_demotes(home):
+def test_connect_workbuddy_writes_both_user_directories(home, tmp_path, monkeypatch):
+    community = tmp_path / "workbuddy"
+    enterprise = tmp_path / "codebuddy"
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_HOME", str(community))
+    monkeypatch.setenv("JIUWEN_CODEBUDDY_HOME", str(enterprise))
+
+    result = connect(home, "workbuddy", hooks=False, confirm=lambda _text: True)
+
+    assert result.state == "complete", result.message
+    for target in (community, enterprise):
+        assert (target / "mcp.json").is_file()
+        assert (target / "skills" / "jiuwen-memory" / "SKILL.md").is_file()
+
+    assert disconnect(home, result.install_id) == []
+    for target in (community, enterprise):
+        assert not (target / "mcp.json").exists()
+        assert not (target / "skills" / "jiuwen-memory" / "SKILL.md").exists()
+
+
+def test_connect_uses_config_root_as_part_of_install_identity(home, tmp_path, monkeypatch):
+    first = connect(home, "codex", confirm=lambda _text: True)
+    first_hooks = tmp_path / "codex" / "hooks.json"
+    assert first_hooks.exists()
+
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex-b"))
+    second = connect(home, "codex", confirm=lambda _text: True)
+
+    assert second.install_id != first.install_id
+    assert (tmp_path / "codex-b" / "hooks.json").exists()
+    install_module.disconnect(home, second.install_id)
+    remaining = json.loads(first_hooks.read_text(encoding="utf-8"))
+    assert any(
+        first.install_id in item.get("command", "")
+        for item in remaining["hooks"]["UserPromptSubmit"]
+    ), "disconnecting the second config root must not touch the first"
+
+
+def test_repeated_hook_enable_keeps_entries_and_disable_removes_them(home, tmp_path):
+    connected = connect(home, "codex", confirm=lambda _text: True)
+
+    assert install_module.set_hooks(home, connected.install_id, True).state == "complete"
+    assert install_module.set_hooks(home, connected.install_id, True).state == "complete"
+    assert install_module.set_hooks(home, connected.install_id, False).state == "complete"
+
+    hooks = _hooks(tmp_path)
+    commands = [
+        item.get("command", "")
+        for bucket in hooks.get("hooks", {}).values()
+        for item in bucket
+    ]
+    assert not any(connected.install_id in command for command in commands)
+
+
+def test_first_connect_uses_local_provisioning_without_admin_token(home):
     result = connect(home, "codex", confirm=lambda _text: True)
     assert result.state == "complete", result.message
     assert ("local", "default") in FakeClient.spaces
-    create_calls = [payload for path, payload in FakeClient.calls if path == "/v1/create_space"]
-    assert create_calls, "space was not created"
+    actor = install_module._load_install(home, result.install_id).actor
+    assert FakeClient.provisions == [("local", "default", actor.agent)]
+    assert "/v1/create_space" not in [path for path, _payload in FakeClient.calls]
     store = LocalTokenStore(str(home.data_dir / "tokens.db"))
     principal = store.principal_for_install(result.install_id)
     store.close()
@@ -165,14 +256,6 @@ def test_first_connect_creates_space_as_admin_then_demotes(home):
     finally:
         conn.close()
     assert admins == [], "an active ADMIN token was left behind"
-    conn = sqlite3.connect(str(home.data_dir / "tokens.db"))
-    try:
-        one_off = conn.execute(
-            "SELECT install_id FROM install_tokens WHERE install_id LIKE 'space-admin-%'"
-        ).fetchall()
-    finally:
-        conn.close()
-    assert one_off == [], "the one-off space admin credential was not purged"
 
 
 def test_host_config_not_written_before_status_confirmation(home, tmp_path):
@@ -185,8 +268,11 @@ def test_host_config_not_written_before_status_confirmation(home, tmp_path):
 def test_disconnect_revokes_token_and_rolls_back_entries(home, tmp_path):
     result = connect(home, "codex", confirm=lambda _text: True)
     assert result.state == "complete", result.message
+    FakeClient.reloads = 0
     kept = disconnect(home, result.install_id)
     assert kept == []
+    assert FakeClient.reloads == 1, "disconnect must reload with its own still-valid token"
+    assert not (tmp_path / "codex" / "skills" / "jiuwen-memory" / "SKILL.md").exists()
     hooks = _hooks(tmp_path)
     assert hooks["hooks"]["UserPromptSubmit"] == [], "hook entry was not rolled back"
     store = LocalTokenStore(str(home.data_dir / "tokens.db"))
@@ -350,23 +436,97 @@ def test_reconnect_applies_an_explicit_capture_off(home, tmp_path):
     ]["projects"] == ["other"]
 
 
-def test_is_member_ignores_normalized_space():
-    members = {
-        "members": [
-            {
-                "scope": {
-                    "org": "local",
-                    "space": "default",
-                    "user": "u1",
-                    "agent": "",
-                    "session": "",
-                }
-            }
-        ]
+def test_manual_reconnect_reuses_instance_actor_and_rotates_token(home):
+    first = connect(home, "codex", confirm=lambda _text: True)
+    assert first.state == "complete", first.message
+    token_path = home.installs_dir / first.install_id / "token"
+    old_token = token_path.read_text(encoding="utf-8").strip()
+    old_actor = install_module._load_install(home, first.install_id).actor
+
+    disconnect(home, first.install_id)
+    second = connect(home, "codex", confirm=lambda _text: True)
+
+    assert second.state == "complete", second.message
+    assert second.install_id == first.install_id
+    new_token = token_path.read_text(encoding="utf-8").strip()
+    assert new_token != old_token, "manual reconnect must rotate the revoked token"
+    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    try:
+        assert store.resolve(old_token) is None
+        principal = store.principal_for_install(first.install_id)
+    finally:
+        store.close()
+    assert principal is not None and principal.revoked is False
+    assert principal.actor == old_actor
+
+
+def test_reconnect_selects_latest_installing_then_prefers_connected(home):
+    instance = install_module.InstanceRef("hermes", config_root="/tmp/hermes")
+    first = install_module.step_install_id(
+        home,
+        "hermes",
+        capture="task",
+        project="default",
+        org="local",
+        instance=instance,
+    )
+    second = replace(
+        first,
+        install_id="hermes-newer",
+        connector_id="hermes-newer",
+        actor=install_module._actor("hermes", "hermes-newer", "local"),
+        created_at=first.created_at + 1,
+    )
+    install_module._write_record(home, second)
+
+    selected = install_module.select_installation(
+        home, "hermes", instance=instance, allow_disconnected=True
+    )
+
+    assert selected is not None and selected.install_id == second.install_id
+    install_module._write_record(
+        home, replace(first, state=install_module.STATE_CONNECTED)
+    )
+
+    selected = install_module.select_installation(
+        home, "hermes", instance=instance, allow_disconnected=True
+    )
+
+    assert selected is not None and selected.install_id == first.install_id
+
+
+def test_legacy_install_without_config_root_is_reused_and_backfilled(home):
+    record_dir = home.installs_dir / "hermes-old"
+    record_dir.mkdir(parents=True)
+    actor = install_module._actor("hermes", "hermes-old", "local")
+    legacy = {
+        "install_id": "hermes-old",
+        "host": "hermes",
+        "connector_id": "hermes-old",
+        "actor": asdict(actor),
+        "project": "default",
+        "capture": "task",
+        "state": install_module.STATE_CONNECTED,
+        "entries": [],
+        "created_at": 1.0,
+        "hooks": False,
+        "sync": {},
+        "profile": "default",
+        "edition": "",
+        "takeover": {},
     }
-    assert install_module._is_member(members, Scope(user="u1", space="")) is True, (
-        "成员 scope 的 org/space 被服务端规范化，不应参与身份比较"
+    (record_dir / "install.json").write_text(json.dumps(legacy), encoding="utf-8")
+    instance = install_module.InstanceRef("hermes", config_root="/tmp/hermes")
+
+    selected = install_module.step_install_id(
+        home,
+        "hermes",
+        capture=None,
+        project=None,
+        org="local",
+        profile="default",
+        instance=instance,
     )
-    assert install_module._is_member(members, Scope(user="u2", space="")) is False, (
-        "user 不同即不是成员"
-    )
+
+    assert selected.install_id == "hermes-old"
+    assert install_module._load_install(home, "hermes-old").instance == instance
