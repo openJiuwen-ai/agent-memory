@@ -12,10 +12,14 @@ loop（daemon 线程 ``run_forever``），生命周期由持有者显式关闭�
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import threading
 from collections.abc import Coroutine
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
 
 
 class LoopRunner:
@@ -128,3 +132,72 @@ class LoopRunner:
             coro.close()
             raise
         return future.result(timeout)
+
+
+def run_coro_sync(
+    coro: Coroutine[Any, Any, _T],
+    *,
+    timeout: float | None = 300.0,
+) -> _T:
+    """Execute ``coro`` synchronously, safely handling active event loops.
+
+    - Outside a running ``asyncio`` event loop: delegates directly to
+      ``asyncio.run(coro)`` with zero extra threads or overhead.
+    - Inside an active event loop (e.g. ``openjiuwen.core.workflow``
+      ``WorkflowComponent.invoke()``, FastAPI async endpoints, Jupyter):
+      copies the caller's ``contextvars`` context and runs ``coro`` on a
+      short-lived dedicated daemon thread with a bounded ``timeout`` (default
+      ``300.0`` seconds). If the timeout expires, the inner task is cancelled
+      via ``loop.call_soon_threadsafe`` and ``TimeoutError`` is raised so a
+      misbehaving or loop-reentrant coroutine cannot hang the caller forever.
+
+    Note:
+        Calling synchronous APIs directly on an active event-loop thread
+        blocks that loop thread until the coroutine completes or times out.
+        Async callers should prefer native async methods (e.g. ``add_async``)
+        or ``await asyncio.to_thread(...)`` whenever possible.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    ctx = contextvars.copy_context()
+    loop_holder: list[asyncio.AbstractEventLoop] = []
+    task_holder: list[asyncio.Task[_T]] = []
+
+    def _worker() -> _T:
+        loop = asyncio.new_event_loop()
+        loop_holder.append(loop)
+        asyncio.set_event_loop(loop)
+        try:
+            task = loop.create_task(coro, context=ctx)
+            task_holder.append(task)
+            return loop.run_until_complete(task)
+        finally:
+            with contextlib.suppress(RuntimeError):
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            asyncio.set_event_loop(None)
+            loop.close()
+
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-memory-sync-bridge")
+    try:
+        future = executor.submit(_worker)
+    except RuntimeError:
+        coro.close()
+        executor.shutdown(wait=False)
+        raise
+
+    timed_out = False
+    try:
+        return future.result(timeout=timeout)
+    except TimeoutError:
+        timed_out = True
+        if loop_holder and task_holder:
+            with contextlib.suppress(RuntimeError):
+                loop_holder[0].call_soon_threadsafe(task_holder[0].cancel)
+        raise TimeoutError(
+            f"run_coro_sync timed out after {timeout}s while running inside an active event loop"
+        ) from None
+    finally:
+        executor.shutdown(wait=not timed_out, cancel_futures=timed_out)
