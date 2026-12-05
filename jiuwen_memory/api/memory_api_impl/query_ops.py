@@ -14,7 +14,11 @@ from functools import partial
 from pathlib import PurePosixPath
 from typing import Any
 
-from jiuwen_memory.api.collective import collective_coordinates, dimensions_of
+from jiuwen_memory.api.collective import (
+    collective_coordinates,
+    dimensions_of,
+    select_collective_coordinates,
+)
 from jiuwen_memory.api.personal_memory import (
     PersonalScopeBinding,
     personal_scope_binding,
@@ -37,6 +41,7 @@ from jiuwen_memory.common.plaintext import PlaintextDataError
 from jiuwen_memory.common.security import principal, space_predicates
 from jiuwen_memory.common.security.authorization.collective_read import (
     ORDINARY_VISIBILITY,
+    diary_visibility,
     own_visibility,
 )
 from jiuwen_memory.common.security.privacy.base import privacy_operation
@@ -46,6 +51,7 @@ from jiuwen_memory.common.trace import TraceLevel, traced
 from jiuwen_memory.common.type_def import (
     COORDS_KEY,
     EXT_MAX_TOKENS,
+    MD_FILENAME_KEY,
     CandidateSource,
     ChannelError,
     Context,
@@ -133,6 +139,15 @@ logger = get_logger("jiuwen_memory.api.memory_api_impl.local_memory_api")
 _CONSOLIDATION_FACT_KEYS = frozenset(
     {"schema_entity_id", "schema_property_name", "schema_property_operation"}
 )
+
+
+def _reject_collective_coordinate_change(unit: MemoryUnit, patch: MemoryPatch) -> None:
+    metadata = patch.system_metadata or {}
+    if is_collective_metadata(unit.system_metadata) and any(
+        key in metadata and metadata[key] != unit.system_metadata.get(key, "")
+        for key in ("project", "team", MD_FILENAME_KEY)
+    ):
+        raise ValidationError("Collective source coordinates and document path cannot be changed")
 
 
 def _clear_consolidation_marks(patch: MemoryPatch) -> MemoryPatch:
@@ -902,8 +917,14 @@ class QueryOpsMixin:
             visibility = ORDINARY_VISIBILITY
             if coordinates is not None:
                 self._require_collective_subject(scope, security, Action.READ, "list")
+                bound = dimensions_of(scope, coordinates)
+                selected = select_collective_coordinates(
+                    coordinates, normalized_extensions.get(COORDS_KEY),
+                )
                 active = set(self._member_store().active_dimensions(scope))
-                visibility = own_visibility(active.intersection(dimensions_of(scope, coordinates)))
+                allowed = active.intersection(dimensions_of(scope, selected))
+                visibility = own_visibility(allowed)
+                effective_filters = and_merge(effective_filters, [diary_visibility(bound, allowed)])
             effective_filters = and_merge(effective_filters, [visibility])
         # list 必须注入第一族，否则个体空间的隔离只在 search 上成立：它是同样按空间返回
         # 条目的批量入口，不注入的后果与 search 同因同向。第二段逐条鉴权不能替代谓词——
@@ -1126,6 +1147,7 @@ class QueryOpsMixin:
         patch = _clear_consolidation_marks(patch)
         self._ensure_space_writable(scope)
         before = asyncio.run(self._queries.get(unit_id, scope, None))
+        _reject_collective_coordinate_change(before, patch)
         plan = None
         if self._commands.requires_update_preparation(before, patch):
             plan = asyncio.run(self._commands.prepare_update(unit_id, scope, patch))
@@ -1187,6 +1209,7 @@ class QueryOpsMixin:
         self._ensure_audit_integrity_healthy()
         before = asyncio.run(self._queries.get(unit_id, scope, None))
         self._guard_collective_unit(before, security)
+        _reject_collective_coordinate_change(before, patch)
         _reject_memory_type_transition(before, patch.system_metadata)
         if self._privacy is not None:
             from dataclasses import replace as copy_patch

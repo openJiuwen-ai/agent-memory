@@ -41,15 +41,33 @@ def _any(children: list[FilterExpr]) -> FilterExpr:
 
 def _dimension_filter(dimension: Dimension) -> FilterExpr:
     clause = FilterClause(f"system_metadata.collective.{dimension.kind}", FilterOp.EQ, dimension.id)
-    if dimension.kind != "project":
-        return FilterGroup(FilterLogic.AND, [
-            clause,
-            FilterClause("system_metadata.collective_destination", FilterOp.EQ, dimension.kind),
-        ])
     return FilterGroup(FilterLogic.AND, [
         clause,
-        FilterClause("system_metadata.collective.team", FilterOp.EQ, ""),
-        FilterClause("system_metadata.collective.group", FilterOp.EQ, ""),
+        FilterClause("system_metadata.collective_destination", FilterOp.EQ, dimension.kind),
+    ])
+
+
+def diary_visibility(bound: Collection[Dimension], active: Collection[Dimension]) -> FilterExpr:
+    """Restrict diary recall before ranking, using the complete trusted binding."""
+    not_daily = FilterClause("system_metadata.memory_class", FilterOp.NE, "daily_memory")
+    allowed: list[FilterExpr] = [not_daily]
+    exact = diary_coordinates(bound, active)
+    if exact is not None:
+        allowed.append(exact)
+    return _any(allowed)
+
+
+def diary_coordinates(
+    bound: Collection[Dimension], active: Collection[Dimension],
+) -> FilterExpr | None:
+    coordinates = {d.kind: d.id for d in bound}
+    if not (coordinates.get("project") and coordinates.get("team") and set(bound) <= set(active)):
+        return None
+    return FilterGroup(FilterLogic.AND, [
+        FilterClause("system_metadata.memory_class", FilterOp.EQ, "daily_memory"),
+        FilterClause("system_metadata.collective_destination", FilterOp.EQ, "project"),
+        *(FilterClause(f"system_metadata.collective.{key}", FilterOp.EQ, coordinates.get(key, ""))
+          for key in ("project", "team", "group")),
     ])
 
 
@@ -79,7 +97,7 @@ def read_targets(
         dimensions_by_scope.setdefault(key, set()).add(dimension)
     active_current = dimensions_by_scope[caller_key].intersection(current)
     projects = ["", *(d.id for d in current if d.kind == "project")]
-    project_match = FilterClause("system_metadata.collective.project", FilterOp.IN, projects)
+    project_match = FilterClause("system_metadata.project", FilterOp.IN, projects)
     peers = sorted(
         ((key, dims) for key, dims in dimensions_by_scope.items() if key != caller_key),
         key=lambda pair: (not bool(pair[1] & active_current), pair[0]),
