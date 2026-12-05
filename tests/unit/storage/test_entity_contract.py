@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import sys
+from types import ModuleType
+
 import pytest
 
 from jiuwen_memory.common.errors import (
@@ -315,6 +318,99 @@ def test_es_bulk_404_tolerated_for_idempotent_ops() -> None:
     )
     assert result.successful_ids == ["e1@working", "e1@profile"]
     assert result.failed_ids == ["e2@main"]
+
+
+class _FakeElasticsearchIndices:
+    """ensure_index 的最小索引桩：索引视为不存在，由 store 走创建分支。"""
+
+    @staticmethod
+    def exists(**_kwargs: object) -> bool:
+        """索引视为不存在，让 store 走创建分支。"""
+        return False
+
+    @staticmethod
+    def create(**_kwargs: object) -> None:
+        """创建索引无需动作，请求体由 bulk 记录。"""
+        return None
+
+
+class _CapturingBulkClient:
+    """只记录 bulk 请求体的 ES client 桩，不发起网络调用。"""
+
+    def __init__(self) -> None:
+        """初始化索引桩与请求记录。"""
+        self.indices = _FakeElasticsearchIndices()
+        self.operations: list[dict] = []
+        self.routing: str = ""
+
+    def bulk(self, *, operations: list[dict], refresh: str, routing: str) -> dict:
+        """记录本次 bulk 请求体，并按一条成功 item 返回。"""
+        self.operations = list(operations)
+        self.routing = routing
+        doc_id = operations[0]["update"]["_id"] if operations else ""
+        return {"items": [{"update": {"_id": doc_id, "status": 200}}]}
+
+
+def _es_store_for_bulk(monkeypatch: pytest.MonkeyPatch):
+    """用假 elasticsearch 模块装配 store，不触碰被测对象的受保护成员。"""
+    from jiuwen_memory.storage.entity_impl.elasticsearch_entity_store import (
+        ElasticsearchEntityStore,
+    )
+
+    client = _CapturingBulkClient()
+
+    def create_client(*_args: object, **_kwargs: object) -> _CapturingBulkClient:
+        return client
+
+    elasticsearch = ModuleType("elasticsearch")
+    elasticsearch.Elasticsearch = create_client
+    monkeypatch.setitem(sys.modules, "elasticsearch", elasticsearch)
+
+    return ElasticsearchEntityStore(hosts="http://localhost:9200"), client
+
+
+def test_es_link_bulk_keeps_upsert_sibling_to_script(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1：#386 LINK 的 upsert 必须与 script 平级，嵌进 script 会被 ES 拒收整批。"""
+    store, client = _es_store_for_bulk(monkeypatch)
+    result = store.execute_operations(
+        SCOPE,
+        [
+            EntityOperation(
+                type=EntityOpType.LINK,
+                record_id="e1",
+                link_memory_ids=("u2",),
+                record=record(linked=("u1",)),
+            )
+        ],
+    )
+
+    action, body = client.operations
+    assert action == {
+        "update": {"_index": "memory_entities", "_id": "e1", "routing": "acme"}
+    }
+    assert "upsert" not in body["script"], "upsert 不得嵌在 script 内部"
+    assert body["upsert"]["linked_memory_ids"] == ["u1"]
+    assert body["script"]["params"]["memory_ids"] == ["u2"]
+    assert body["scripted_upsert"] is True, "缺失文档时也要执行脚本追加本次 ids"
+    assert result.successful_ids == ["e1"]
+
+
+def test_es_link_bulk_without_record_has_no_upsert_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1：LINK 不带模板时只追加已存在的物理文档，不得凭空给 upsert/scripted_upsert。"""
+    store, client = _es_store_for_bulk(monkeypatch)
+    store.execute_operations(
+        SCOPE,
+        [EntityOperation(type=EntityOpType.LINK, record_id="e1", link_memory_ids=("u2",))],
+    )
+
+    body = client.operations[1]
+    assert "upsert" not in body
+    assert "scripted_upsert" not in body
+    assert body["script"]["params"]["memory_ids"] == ["u2"]
 
 
 def test_legacy_adapter_is_configurable_from_yaml() -> None:
