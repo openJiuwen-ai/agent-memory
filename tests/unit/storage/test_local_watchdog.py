@@ -590,7 +590,7 @@ def test_stop_skips_sync_waiting_for_shared_resource(tmp_path, monkeypatch):
     assert watcher._active_syncs == 0
 
 
-def test_team_manual_edit_preserves_partition(tmp_path):
+def test_team_manual_edit_preserves_partition(tmp_path, monkeypatch):
     key = "repo--" + "a" * 24
     filename = f"memory/teams/{key}/MEMORY.md"
     path = tmp_path / filename
@@ -608,6 +608,42 @@ def test_team_manual_edit_preserves_partition(tmp_path):
         assert units[0].system_metadata["project"] == "repo"
         assert units[0].system_metadata["team"] == key
         assert units[0].system_metadata[MEMORY_CLASS_KEY] == "team_memory"
+
+        diary_name = "memory/team_memory/projects/repo/daily_memory/2026-12-05.md"
+        diary = tmp_path / diary_name
+        diary.parent.mkdir(parents=True)
+        diary.write_text("# Progress\nfirst entry\n\n", encoding="utf-8")
+        assert not watcher._sync_one(diary_name, False)
+
+        owner = Scope(org="acme", user="owner", agent="writer")
+        original = watcher._build_unit(diary_name, "first entry", owner)
+        original.system_metadata.update(
+            team="reviewers", group="group-one", is_credential="true",
+        )
+        watcher._shadow.insert_units(owner, [original])
+        diary.write_text("", encoding="utf-8")
+        assert watcher.reconcile_all() == 0
+        diary.write_text("# Unassigned\nnew entry\n\n", encoding="utf-8")
+
+        def fail_insert(*_args):
+            raise RuntimeError("injected insert failure")
+
+        with monkeypatch.context() as changes:
+            changes.setattr(watcher._shadow, "insert_units", fail_insert)
+            with pytest.raises(RuntimeError, match="injected insert failure"):
+                watcher._sync_one(diary_name, False)
+        assert watcher._shadow.get_units(owner, [original.id])
+
+        assert watcher.reconcile_all() == 1
+        assert not watcher._sync_one(diary_name, False)
+        assert watcher.reconcile_all() == 0
+        ids = [unit_id for unit_id, _ in watcher._shadow.list_units_by_md(owner, diary_name)]
+        assert original.id in ids and len(ids) == 2
+        [recovered] = watcher._shadow.get_units(owner, [uid for uid in ids if uid != original.id])
+        assert recovered.content == "new entry"
+        assert recovered.system_metadata["team"] == recovered.system_metadata["group"] == ""
+        assert recovered.system_metadata["shareable"] is False
+        assert recovered.system_metadata["is_credential"] == "true"
     finally:
         watcher._shadow.close()
 

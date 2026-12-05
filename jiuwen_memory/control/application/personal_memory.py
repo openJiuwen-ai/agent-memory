@@ -75,6 +75,8 @@ def _project(unit: MemoryUnit) -> str:
     router 路径回写 ``coords.project``；两路与存储侧 ``_project_of`` 同口径。
     """
     metadata = unit.system_metadata or {}
+    if collective_destination_of(metadata) not in ("", "project"):
+        return ""
     project = metadata.get("project")
     if isinstance(project, str) and project.strip():
         return project.strip()

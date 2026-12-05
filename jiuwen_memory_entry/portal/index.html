@@ -1231,12 +1231,14 @@ async function request(action,payload={}) {
 function recordKey(scope,unit_id){return JSON.stringify({scope,unit_id});}
 function memoryViewOf(unit){
   const metadata=unit.system_metadata||{},scope=unit.scope;
-  const project=typeof metadata.project==='string'&&metadata.project.trim()
-    ||(typeof metadata.coords?.project==='string'?metadata.coords.project:'');
   const documentPath=/^memory\/team_memory\/(projects|teams|groups|agents)\/([^/]+)\//
     .exec(String(metadata.md_filename||'').replaceAll('\\','/'));
   const destination=typeof metadata.collective_destination==='string'&&metadata.collective_destination
     ||directoryDestinations[documentPath?.[1]]||'';
+  const project=destination&&destination!=='project'?'':(
+    typeof metadata.project==='string'&&metadata.project.trim()
+    ||(typeof metadata.coords?.project==='string'?metadata.coords.project:'')
+  );
   const dimension=destination==='agent'?(metadata.agent_label||scope.agent)
     :destinationLabels.has(destination)&&destination!=='user_profile'?metadata[destination]||documentPath?.[2]:'';
   return {
@@ -1245,7 +1247,8 @@ function memoryViewOf(unit){
     source:metadata.source_app||'',agent_label:metadata.agent_label||'',agent:scope.agent,
     project,session:scope.session,tier:unit.tier,lifecycle:unit.lifecycle,tags:unit.tags,
     source_ref:unit.source_ref,supersedes:unit.supersedes,memory_class:metadata.memory_class||'',
-    destination,dimension,team_label:metadata.team_label||'',shareable:metadata.shareable===true,
+    destination,dimension,team_label:metadata.team_label||'',
+    shareable:metadata.shareable===true&&!(destination&&metadata.memory_class==='daily_memory'),
     title:typeof metadata.md_title==='string'?metadata.md_title.trim():'',
     created_at:unit.temporal.t_ingest,
   };

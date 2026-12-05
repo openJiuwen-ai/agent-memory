@@ -1097,8 +1097,8 @@ def test_vector_team_exclusion_query_path(tmp_path, team_count, extra_filter, ex
         store.close()
 
 
-@pytest.mark.parametrize("private", [False, True])
-def test_vector_visibility_keeps_knn_for_unrestricted_scope(tmp_path, private):
+@pytest.mark.parametrize("kind", ["shareable", "legacy_private", "legacy_diary"])
+def test_vector_visibility_keeps_knn_for_unrestricted_scope(tmp_path, kind):
     pytest.importorskip("sqlite_vec")
     from jiuwen_memory.common.security.authorization.collective_read import ORDINARY_VISIBILITY
 
@@ -1108,21 +1108,34 @@ def test_vector_visibility_keeps_knn_for_unrestricted_scope(tmp_path, private):
         str(tmp_path / "visibility.db"), tokenizer=tokenizer, embedder=embedder,
     )
     try:
-        shareable = "true" if private else True
+        private = kind != "shareable"
+        shareable = "true" if kind == "legacy_private" else True
+        daily = {"memory_class": "daily_memory"} if kind == "legacy_diary" else {}
         rows = [_unit("visible", "ocean " + "filler " * 20, {
             "md_filename": "memory/team_memory/daily_memory/2026-11-24.md",
         })]
         for index in range(3):
             rows.extend([
                 _unit(f"metadata-{index}", "ocean", {
-                    "collective_destination": "project", "shareable": shareable,
+                    "collective_destination": "project", "shareable": shareable, **daily,
                 }),
                 _unit(f"path-{index}", "ocean", {
                     "md_filename": "memory/team_memory/projects/repo/daily_memory/2026-11-24.md",
-                    "shareable": shareable,
+                    "shareable": shareable, **daily,
                 }),
             ])
         store.insert_units(SCOPE, rows)
+        if kind == "legacy_diary":
+            store._ensure_conn().executescript(
+                'DROP INDEX idx_private_scope; '
+                'CREATE INDEX idx_private_scope ON memory_unit(org, space, "user", agent) '
+                'WHERE 0'
+            )
+            store.close()
+            [index_sql] = store._ensure_conn().execute(
+                "SELECT sql FROM sqlite_master WHERE name='idx_private_scope'"
+            ).fetchone()
+            assert "category = 'daily_memory'" in index_sql
         queries: list[str] = []
         store._ensure_conn().set_trace_callback(queries.append)
         hits = store.search_vector(SCOPE, VectorQuery(

@@ -66,11 +66,20 @@ def is_collective_metadata(metadata: Mapping[str, object]) -> bool:
     return bool(collective_destination_of(metadata))
 
 
+def is_collective_diary(metadata: Mapping[str, object]) -> bool:
+    return metadata.get("memory_class") == "daily_memory" and is_collective_metadata(metadata)
+
+
 def _epoch_ms(value: datetime | None) -> int | None:
     return None if value is None else epoch_ms(value)
 
 
 def _field_value(unit: MemoryUnit, field: str):
+    if (
+        field == "system_metadata.project"
+        and collective_destination_of(unit.system_metadata) not in ("", "project")
+    ):
+        return ""
     if field == "system_metadata.collective_destination":
         value = unit.system_metadata.get("collective_destination")
         return "" if value is None else value
@@ -81,6 +90,8 @@ def _field_value(unit: MemoryUnit, field: str):
         name = field.rsplit(".", 1)[1]
         metadata = unit.system_metadata
         if name == "shareable":
+            if is_collective_diary(metadata):
+                return False
             value = metadata.get(name)
             if isinstance(value, bool):
                 return value

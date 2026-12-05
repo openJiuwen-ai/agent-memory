@@ -56,21 +56,23 @@ class ProjectTeamDedup(ShadowDedup):
         destination_field = "system_metadata.collective_destination"
         class_field = "system_metadata.memory_class"
         if destination:
+            dimensions = ("project", "team", "group")
+            if memory_class != "daily_memory":
+                dimensions = (destination,) if destination in dimensions else ()
             clauses.extend(
                 FilterClause(
                     f"system_metadata.collective.{dimension}",
                     FilterOp.EQ,
                     metadata.get(dimension, ""),
                 )
-                for dimension in ("project", "team", "group")
+                for dimension in dimensions
             )
             clauses.append(FilterClause(class_field, FilterOp.EQ, memory_class))
-            if memory_class == "daily_memory":
-                clauses.append(FilterClause(destination_field, FilterOp.EQ, destination))
+            clauses.append(FilterClause(destination_field, FilterOp.EQ, destination))
             clauses.append(FilterClause(
                 "system_metadata.collective.shareable",
                 FilterOp.EQ,
-                metadata.get("shareable", False),
+                memory_class != "daily_memory" and metadata.get("shareable") is True,
             ))
         elif metadata.get("memory_class") == "team_memory":
             clauses.extend([
