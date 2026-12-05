@@ -528,8 +528,11 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
         observation_dates.append(payload["observation_date"])
         return json.dumps([
             {
-                "source_id": segment["id"], "kind": "experience",
-                "destination": "team" if segment["id"] == "tool" else segment["id"],
+                "source_id": segment["id"],
+                "kind": "daily" if segment["id"] == "daily" else "experience",
+                "destination": {"daily": "project", "tool": "team"}.get(
+                    segment["id"], segment["id"],
+                ),
                 "evidence": segment["text"], "content": segment["text"],
             }
             for segment in payload["source_segments"]
@@ -579,6 +582,7 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
                 {"id": "team", "role": "assistant", "text": "ocean architecture"},
                 {"id": "project", "role": "assistant", "text": "ocean project uses sqlite"},
                 {"id": "agent", "role": "assistant", "text": lesson},
+                {"id": "daily", "role": "assistant", "text": "Rollback drill finished on Tuesday"},
             ])
             assert written and written["stored"]
             agent_target = {"target": "agent", "name": "MEMORY.md"}
@@ -680,6 +684,24 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
                 return await asyncio.to_thread(Browser, launch.json()["portal_url"])
 
             browser = await open_browser("developer")
+            diary_filter = personal_list(
+                memory_class="daily_memory", collective_destination="project",
+            )
+            status, page = browser.call("list", diary_filter)
+            assert status == 200 and page["count"] == 1, page
+            [diary_unit] = page["items"]
+            status, corrected = browser.call("update", {
+                **record_target(diary_unit),
+                "patch": {"content": "Rollback drill finished on Wednesday"},
+            })
+            assert status == 200, corrected
+            metadata = corrected["system_metadata"]
+            assert metadata["md_filename"] == diary_unit["system_metadata"]["md_filename"]
+            assert metadata["team"] == dimension.id
+            today = {"target": "project", "name": metadata["md_filename"].rsplit("/", 1)[-1]}
+            leader_diary = await leader.handle_tool_call("team_memory_read", today)
+            assert "Rollback drill finished on Wednesday" in leader_diary
+
             team_filter = personal_list(memory_class="team_memory")
             status, page = browser.call("list", team_filter)
             assert status == 200 and page["count"] == 2, page
