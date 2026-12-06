@@ -250,16 +250,28 @@ class ShardRoutedEntityStore(EntityStore):
             records = _find_linked(
                 self._inner, scope, unit_id, filters=filters, complete=True
             )
-            ops = [
-                EntityOperation(
-                    type=EntityOpType.LINK,
-                    record_id=record.id,
-                    link_memory_ids=(unit_id,),
-                    record=record,
-                    memory_shards={unit_id: target},
+            ops: list[EntityOperation] = []
+            for record in records:
+                ids = tuple(dict.fromkeys((*record.linked_memory_ids, unit_id)))
+                location = self._locator.locate(scope, list(ids))
+                # 模板是物理文档缺失时的重建底稿：历史关联的分组也要一并给出，
+                # 否则 linked_memory_ids 会包含没有分片桶的 id。定位不到的历史 id
+                # 没有分片可写，从模板中剔除以保持两个字段一致。
+                linked_ids = tuple(
+                    uid for uid in ids if uid == unit_id or uid in location.found
                 )
-                for record in records
-            ]
+                ops.append(
+                    EntityOperation(
+                        type=EntityOpType.LINK,
+                        record_id=record.id,
+                        link_memory_ids=(unit_id,),
+                        record=_with_links(record, record.id, linked_ids),
+                        memory_shards={
+                            uid: (target if uid == unit_id else location.found[uid])
+                            for uid in linked_ids
+                        },
+                    )
+                )
             if ops:
                 _require_all_succeeded(
                     self._inner.execute_operations(scope, ops), "relocate link"
@@ -518,18 +530,34 @@ class ShardRoutedEntityStore(EntityStore):
             if op.link_memory_ids:
                 ids = tuple(dict.fromkeys((*ids, *op.link_memory_ids)))
             missing = [uid for uid in ids if uid not in location.found]
-            moving = [uid for uid in ids if uid in location.moving]
+            # moving 判定与 split 对齐：LINK 只写本批新 id，历史 id 只进 upsert 模板，
+            # 不能因为历史 id 处于搬迁窗口就让整条 LINK 失败；INSERT 写全部关联，
+            # 仍按全部 id 判定。
+            if op.type is EntityOpType.LINK:
+                moving = [uid for uid in op.link_memory_ids if uid in location.moving]
+            else:
+                moving = [uid for uid in ids if uid in location.moving]
             if moving:
                 failed.append(op.record_id or (op.record.id if op.record else ""))
                 continue
             if op.type in (EntityOpType.INSERT, EntityOpType.LINK) and missing:
                 failed.append(op.record_id or (op.record.id if op.record else ""))
                 continue
-            mapping = {uid: location.found[uid] for uid in ids if uid in location.found}
+            # moving 中的历史 id 同时从模板与映射中剔除：它们正在搬迁，写进重建文档
+            # 会让桶与并集不一致（LINK 新 id 已在上面判失败）。
+            mapped_ids = ids
+            record = op.record
+            if op.type is EntityOpType.LINK:
+                mapped_ids = tuple(uid for uid in ids if uid not in location.moving)
+                if record is not None and mapped_ids != ids:
+                    record = _with_links(record, record.id, mapped_ids)
+            mapping = {
+                uid: location.found[uid] for uid in mapped_ids if uid in location.found
+            }
             prepared.append(
                 EntityOperation(
                     type=op.type,
-                    record=op.record,
+                    record=record,
                     record_id=op.record_id,
                     link_memory_ids=op.link_memory_ids,
                     unlink_memory_ids=op.unlink_memory_ids,
@@ -557,18 +585,25 @@ class ShardRoutedEntityStore(EntityStore):
                 locate_ids.extend(op.record.linked_memory_ids)
             elif op.type is EntityOpType.LINK:
                 locate_ids.extend(op.link_memory_ids)
+                if op.record is not None:
+                    # LINK 的 record 是 upsert 模板的底稿：目标分片物理文档缺失时，
+                    # 同分片的历史关联也要随模板重建，否则重建后的文档会丢掉它们。
+                    locate_ids.extend(op.record.linked_memory_ids)
         location = self._locator.locate(scope, list(dict.fromkeys(locate_ids)))
         prepared: dict[str, list[EntityOperation]] = {}
         failed: list[str] = []
         probes: dict[str, str] = {}
         for op in operations:
             failure_id = op.record_id or (op.record.id if op.record is not None else "")
-            affected: tuple[str, ...] = ()
-            if op.record is not None:
-                affected = op.record.linked_memory_ids
-            if op.link_memory_ids:
-                affected = tuple((*affected, *op.link_memory_ids))
-            if any(uid in location.moving for uid in affected):
+            # moving 判定只看真正写入的 id：LINK 只写本批新 id（历史 id 只进 upsert
+            # 模板）；INSERT 写 record 的全部关联。HEAD 的 location 不含历史 id，
+            # 历史 id 的 moving 本来就不会命中，这里保持同一行为。
+            written_ids: tuple[str, ...] = ()
+            if op.type is EntityOpType.LINK:
+                written_ids = op.link_memory_ids
+            elif op.record is not None:
+                written_ids = op.record.linked_memory_ids
+            if any(uid in location.moving for uid in written_ids):
                 failed.append(failure_id)
                 continue
             if op.type is EntityOpType.INSERT:
@@ -603,17 +638,33 @@ class ShardRoutedEntityStore(EntityStore):
                 template = op.record
                 for shard, ids in grouped.items():
                     physical = physical_id(logical, shard)
+                    # upsert 模板要带上「同分片的历史关联 + 本批新关联」：目标分片物理
+                    # 文档缺失时模板就是重建用的底稿，只带本批新 id 会丢掉历史关联；
+                    # 模板与 memory_shards 必须同时覆盖这些 id，桶与并集才一致。
+                    template_ids = ids
+                    if template is not None:
+                        template_ids = list(
+                            dict.fromkeys(
+                                [
+                                    uid
+                                    for uid in template.linked_memory_ids
+                                    if location.found.get(uid) == shard
+                                    and uid not in location.moving
+                                ]
+                                + list(ids)
+                            )
+                        )
                     prepared.setdefault(shard, []).append(
                         EntityOperation(
                             type=EntityOpType.LINK,
                             record_id=physical,
                             link_memory_ids=ids,
                             record=(
-                                _with_links(template, physical, ids)
+                                _with_links(template, physical, template_ids)
                                 if template is not None
                                 else None
                             ),
-                            memory_shards={uid: shard for uid in ids},
+                            memory_shards={uid: shard for uid in template_ids},
                         )
                     )
                 continue

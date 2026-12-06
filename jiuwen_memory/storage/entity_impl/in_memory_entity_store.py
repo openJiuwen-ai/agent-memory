@@ -244,7 +244,8 @@ class InMemoryEntityStore(EntityStore):
                 return
             if stored is None:
                 # UNLINK / DELETE_IF_EMPTY / DELETE 对不存在的记录幂等成功；
-                # LINK 是 upsert：带模板时按模板创建，否则（没有文本字段可继承）失败。
+                # LINK 是 upsert：带模板时以「模板关联 + 本批新 id」为底创建
+                # （与 ES 的 scripted_upsert 同语义），否则（没有文本字段可继承）失败。
                 if op.type in (
                     EntityOpType.UNLINK,
                     EntityOpType.DELETE,
@@ -252,17 +253,22 @@ class InMemoryEntityStore(EntityStore):
                 ):
                     return
                 if op.type is EntityOpType.LINK and op.record is not None:
+                    template = op.record
+                    linked_ids = tuple(
+                        dict.fromkeys(
+                            (*template.linked_memory_ids, *op.link_memory_ids)
+                        )
+                    )
                     grouped: dict[str, list[str]] = {}
-                    for memory_id in op.link_memory_ids:
+                    for memory_id in linked_ids:
                         shard = op.memory_shards.get(memory_id, _UNGROUPED)
                         grouped.setdefault(shard, []).append(memory_id)
-                    template = op.record
                     created = EntityRecord(
                         id=record_id,
                         space_id=template.space_id,
                         entity_text=template.entity_text,
                         entity_type=template.entity_type,
-                        linked_memory_ids=tuple(op.link_memory_ids),
+                        linked_memory_ids=linked_ids,
                         filters=template.filters,
                         entity_text_hash=template.entity_text_hash,
                         embedding=template.embedding,
