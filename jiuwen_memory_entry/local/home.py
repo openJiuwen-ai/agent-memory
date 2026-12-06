@@ -68,7 +68,7 @@ class MemoryHome:
 class ModelSettings:
     """Model endpoints written into ``service.yaml``.
 
-    ``*_api_key_ref`` values are references, never secrets: ``env:NAME`` (or a bare
+    ``*_api_key_ref`` values are references: ``env:NAME`` (or a bare
     variable name) renders as ``${NAME}`` and is resolved from the service process
     environment. Empty means "no key configured".
     """
@@ -79,6 +79,7 @@ class ModelSettings:
     embedder_base_url: str = ""
     embedder_model: str = ""
     embedder_api_key_ref: str = ""
+    use_hashing_embedder: bool = False
 
 
 DEFAULT_MODEL = ModelSettings(
@@ -196,6 +197,7 @@ def init_home(
         "embedder_base_url": _yaml_scalar(model.embedder_base_url),
         "embedder_model": _yaml_scalar(model.embedder_model),
         "embedder_api_key": _secret_ref(model.embedder_api_key_ref),
+        "embedder_target": "hashing" if model.use_hashing_embedder else "openai",
     }
     rendered = _TEMPLATE.read_text(encoding="utf-8")
     for name, replacement in values.items():

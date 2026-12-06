@@ -14,12 +14,14 @@ from pathlib import Path
 import pytest
 import yaml
 
-from jiuwen_memory.api import LocalTokenStore, Scope, token_digest
+from jiuwen_memory.api import LocalTokenStore, Scope, ValidationError, token_digest
+from jiuwen_memory_entry.local import cli
 from jiuwen_memory_entry.local import discovery as discovery_module
 from jiuwen_memory_entry.local import install as install_module
 from jiuwen_memory_entry.local import maintenance as maintenance_module
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexMcpWriter
+from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.install import connect, disconnect
 
 pytestmark = pytest.mark.unit
@@ -126,9 +128,56 @@ def _hooks(tmp_path) -> dict:
     return json.loads((tmp_path / "codex" / "hooks.json").read_text(encoding="utf-8"))
 
 
+def test_swarm_cli_defaults_to_plugin_controlled_capture(home, monkeypatch):
+    monkeypatch.delenv("JIUWEN_SWARM_CONFIG", raising=False)
+
+    assert cli.main(["connect", "jiuwenswarm", "--home", str(home.root), "--yes"]) == 0
+
+    install = install_module._find_install(home, "jiuwenswarm")
+    assert install.capture == "all"
+    record = home.installs_dir / install.install_id / "install.json"
+    assert "capture" not in json.loads(record.read_text(encoding="utf-8"))
+
+
+def test_new_host_selects_capture_and_install_identity_through_registry(home, monkeypatch):
+    host = "registered-host"
+    monkeypatch.setitem(HOSTS, host, replace(
+        HOSTS["codex"], name=host, fixed_capture="all", capture_switch="its memory switch",
+        install_actor_axis="user",
+    ))
+    result = connect(home, host, write_host_config=False)
+    assert result.state == "complete", result.message
+    record = json.loads((home.installs_dir / result.install_id / "install.json").read_text(
+        encoding="utf-8",
+    ))
+    assert "capture" not in record
+    assert record["actor"]["user"].startswith(f"{host}-")
+    assert not record["actor"]["agent"]
+    assert connect(
+        home, host, capture="task", write_host_config=False,
+    ).state == "incomplete"
+
+
+@pytest.mark.parametrize("capture", ["off", "task"])
+def test_swarm_rejects_unsupported_capture_before_changing_an_install(home, capture):
+    failed = connect(home, "jiuwenswarm", capture=capture, write_host_config=False)
+    assert failed.state == "incomplete"
+    assert "use the Swarm memory plugin switch" in failed.message
+    assert install_module._find_install(home, "jiuwenswarm") is None
+    assert FakeClient.calls == []
+
+    accepted = connect(home, "jiuwenswarm", capture="all", write_host_config=False)
+    assert accepted.state == "complete", accepted.message
+    install = install_module._find_install(home, "jiuwenswarm")
+    with pytest.raises(ValidationError, match="use the Swarm memory plugin switch"):
+        install_module.step_policy(home, install, capture=capture, project="other")
+    assert install_module._find_install(home, "jiuwenswarm") == install
+
+
 def test_connect_merges_host_entries_and_registers_connector(home, tmp_path):
     result = connect(home, "codex", confirm=lambda _text: True)
     assert result.state == "complete", result.message
+    assert install_module._find_install(home, "codex").capture == "task"
     hooks = _hooks(tmp_path)
     commands = {
         item["command"] for item in hooks["hooks"]["UserPromptSubmit"]
@@ -395,8 +444,10 @@ def test_actor_is_stable_per_install_and_distinct_between_installs():
     same = _actor("jiuwenswarm", "jiuwenswarm-aaaaaaaaaaaaaaaa", "local")
     other = _actor("jiuwenswarm", "jiuwenswarm-bbbbbbbbbbbbbbbb", "local")
     assert first == same
-    assert first.agent != other.agent
-    assert first.agent.startswith("jiuwenswarm-") and len(first.agent) > len("jiuwenswarm-")
+    assert first.user != other.user
+    assert first.user.startswith("jiuwenswarm-") and len(first.user) > len("jiuwenswarm-")
+    assert first.agent == other.agent == ""
+    assert _actor("codex", "codex-aaaaaaaaaaaaaaaa", "local").agent.startswith("codex-")
 
 
 def test_hook_verify_failure_keeps_the_verified_mcp_layer(home, monkeypatch):
@@ -533,6 +584,8 @@ def test_reconnect_applies_an_explicit_capture_off(home, tmp_path):
     assert settings["memory_api"]["globals"]["continuity_connectors"][
         install.connector_id
     ]["projects"] == ["other"]
+    assert connect(home, "codex", confirm=lambda _text: True).state == "complete"
+    assert install_module._find_install(home, "codex").capture == "off"
 
 
 def test_reconnect_with_hooks_off_removes_previous_hook_layer(home, tmp_path):

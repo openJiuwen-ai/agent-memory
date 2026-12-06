@@ -112,6 +112,12 @@ class BrowserSessions:
                     if matches(entry[1]):
                         del table[token]
 
+    def has_active_sessions(self) -> bool:
+        """Return whether any established browser session is still valid."""
+        with self.lock:
+            self._prune()
+            return bool(self.sessions)
+
     def close(self):
         with self.lock:
             self.grants.clear()

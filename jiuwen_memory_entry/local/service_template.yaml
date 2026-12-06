@@ -3,15 +3,13 @@
 # 由 `jiuwen-memory init` 生成，此后归服务进程独占：模型端点、文档目录与全部持久存储
 # 都在这里声明，不从拉起服务的宿主继承。占位符只在 init 时替换一次。
 #
-# 密钥只写引用：`${VAR}` 由服务进程自己的环境解析（服务启动时只继承本文件点名的变量），
+# CLI 将密钥写为引用：`${VAR}` 由服务进程自己的环境解析（服务启动时只继承本文件点名的变量），
 # 因此「谁先拉起服务」不能决定模型与行为。
 
 local:
   # 本机组织与默认项目空间。connect 新宿主时使用；迁移来的空间不因这项自动提权。
   org: {{org}}
   default_space: {{space}}
-  # 自动写入档位：off（只召回）/ task（只写已绑定任务）
-  capture: task
   # 待写正文与冻结原请求的最长保留天数。
   max_request_retention_days: 7
 
@@ -121,7 +119,7 @@ memory_api:
   tokenizer:
     default: {target: jieba}
   embedder:
-    default: {target: openai, params: {tokenizer: default}}
+    default: {target: {{embedder_target}}, params: {tokenizer: default}}
   chunker:
     default: fixed_window
   feature_extractor:

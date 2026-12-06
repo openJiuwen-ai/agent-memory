@@ -621,6 +621,7 @@ def _connect_one(
     *,
     selected: bool = False,
     http: HttpAgentTarget | None = None,
+    background: bool = False,
 ) -> ConnectOutcome:
     """Connect one instance unless the probe or the user's earlier decisions rule it out.
 
@@ -628,11 +629,13 @@ def _connect_one(
     fresh connection is undone again.
     """
     from jiuwen_memory_entry.local.install import (
+        DEFAULT_CAPTURE,
         STATE_DISCONNECTED,
         InstanceRef,
         connect,
         covered_instances,
     )
+    from jiuwen_memory_entry.local.hosts.registry import HOSTS
 
     key = instance_key(result.host, result.instance)
     if result.state != "found":
@@ -658,6 +661,7 @@ def _connect_one(
             )
             if previous:
                 options["reconnect_id"] = previous.install_id
+        resumable = any(_same_instance(install, result) for install in installs)
         connected = connect(
             home,
             result.host,
@@ -666,7 +670,12 @@ def _connect_one(
             scope=result.instance.get("scope", ""),
             project_root=result.instance.get("project_root", ""),
             hooks=None,
-            capture=None,
+            # New installs use the host default; resumed installs keep their policy.
+            capture=(
+                DEFAULT_CAPTURE
+                if background and not resumable and HOSTS[result.host].fixed_capture is None
+                else None
+            ),
             confirm=confirm,
             **options,
         )
@@ -769,7 +778,7 @@ def connect_results(
 ) -> list[ConnectOutcome]:
     """Connect scanned instances one by one; one failure never stops the rest.
 
-    Hooks and capture follow each host's defaults (``hooks=None``). The grant, the
+    Hooks follow each host's defaults (``hooks=None``). The grant, the
     ignored list and the install records are re-read before every instance, so a
     decision the user made while the scan was running wins: without the scan
     grant nothing more is connected, and an unattended run also stops once
@@ -801,7 +810,8 @@ def connect_results(
                         grant = load_scan_grant(home)
                 outcomes.append(
                     _connect_one(
-                        home, result, installs, grant, confirm, selected=selected, http=http,
+                        home, result, installs, grant, confirm,
+                        selected=selected, http=http, background=background,
                     )
                 )
         except Exception as exc:

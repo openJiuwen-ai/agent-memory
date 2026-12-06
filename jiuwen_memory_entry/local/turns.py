@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS pending_turn (
     binding_id       TEXT NOT NULL,
     user_text        TEXT NOT NULL,
     injected         TEXT NOT NULL DEFAULT '[]',
+    scene            TEXT NOT NULL DEFAULT '{}',
     expires_at       REAL NOT NULL,
     PRIMARY KEY (connector, project, host_session_id, turn_id)
 );
@@ -78,6 +79,7 @@ class PendingTurn:
     user_text: str
     expires_at: float
     injected: tuple[str, ...] = ()
+    scene: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +125,9 @@ class TurnStore:
         os.chmod(path, 0o600)
         with self._lock, self._conn:
             self._conn.executescript(_SCHEMA)
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(pending_turn)")}
+            if "scene" not in columns:
+                self._conn.execute("ALTER TABLE pending_turn ADD COLUMN scene TEXT DEFAULT '{}'")
 
     def put_pending(
         self,
@@ -132,6 +137,7 @@ class TurnStore:
         user_text: str,
         *,
         injected: Sequence[str] = (),
+        scene: dict | None = None,
         ttl: float = 24 * 60 * 60,
     ) -> bool:
         """Atomically create this turn's pending record; an existing live record wins."""
@@ -145,7 +151,7 @@ class TurnStore:
             cursor = self._conn.execute(
                 "INSERT OR IGNORE INTO pending_turn "
                 "(connector, project, host_session_id, turn_id, task_id, binding_id, "
-                "user_text, injected, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "user_text, injected, scene, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     key.connector,
                     key.project,
@@ -155,6 +161,7 @@ class TurnStore:
                     binding_id,
                     user_text,
                     json.dumps(list(injected), ensure_ascii=False),
+                    json.dumps(scene or {}, ensure_ascii=False),
                     now + ttl,
                 ),
             )
@@ -180,7 +187,8 @@ class TurnStore:
     def get_pending(self, key: TurnKey) -> PendingTurn | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT task_id, binding_id, user_text, expires_at, injected FROM pending_turn "
+                "SELECT task_id, binding_id, user_text, expires_at, injected, scene "
+                "FROM pending_turn "
                 "WHERE connector = ? AND project = ? AND host_session_id = ? AND turn_id = ? "
                 "AND expires_at > ?",
                 (
@@ -200,6 +208,7 @@ class TurnStore:
             user_text=row[2],
             expires_at=row[3],
             injected=tuple(json.loads(row[4] or "[]")),
+            scene=json.loads(row[5] or "{}") or None,
         )
 
     def set_selection(self, selection: Selection) -> None:

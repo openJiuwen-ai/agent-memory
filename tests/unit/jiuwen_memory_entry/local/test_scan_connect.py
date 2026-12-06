@@ -587,6 +587,32 @@ def test_include_of_an_instance_that_is_not_ignored_is_a_noop(home):
     assert load_scan_grant(home) == grant, "including an instance that is not ignored is a no-op"
 
 
+def test_background_scan_keeps_the_capture_of_an_install_it_resumes(home, connect, tmp_path):
+    codex = {"config_root": str(tmp_path / "codex")}
+    install_id = _record(home, "codex", codex, STATE_INSTALLING)
+    record = install_module._load_install(home, install_id)
+    install_module._write_record(home, replace(record, capture="off"))
+    report = _report(_found("codex", codex))
+
+    (outcome,) = connect_results(home, report.results, background=True)
+
+    assert outcome.state == "complete"
+    assert connect.calls[0][1]["capture"] is None, "a resumed install keeps its capture policy"
+
+
+@pytest.mark.parametrize(("host", "expected_capture"), [("codex", "task"), ("jiuwenswarm", None)])
+def test_background_scan_names_the_default_for_a_new_install(
+    home, connect, tmp_path, host, expected_capture,
+):
+    instance = {"config_root": str(tmp_path / host)}
+    report = _report(_found(host, instance))
+
+    (outcome,) = connect_results(home, report.results, background=True)
+
+    assert outcome.state == "complete"
+    assert connect.calls[0][1]["capture"] == expected_capture
+
+
 def test_connect_uses_default_hooks(home, connect, tmp_path):
     instance = {
         "config_root": str(tmp_path / "workbuddy"),

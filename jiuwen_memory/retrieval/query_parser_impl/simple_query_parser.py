@@ -221,8 +221,15 @@ class SimpleQueryParser(QueryParser):
         channels = [RecallChannel.KEYWORD, RecallChannel.GRAPH]
         vector: list[float] = []
         if self._embedder is not None:
-            vector = self._embedder.embed_query(rewritten)
-            channels.append(RecallChannel.VECTOR)
+            try:
+                vector = self._embedder.embed_query(rewritten)
+            except Exception as exc:  # noqa: BLE001 — lexical recall remains available.
+                logger.warning(
+                    "Query embedding failed; continuing with lexical retrieval: error_type=%s",
+                    type(exc).__name__,
+                )
+            else:
+                channels.append(RecallChannel.VECTOR)
 
         # 特征抽取：实体供图通道找种子，关键词并入 token 集（去重保序）。
         keywords = list(tokens)

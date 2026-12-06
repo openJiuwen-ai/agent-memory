@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from jiuwen_memory.api import MemoryUnit, Scope, Segment
+from jiuwen_memory.api import BatchWriteOutcome, BatchWriteResult, MemoryUnit, Scope, Segment
 from jiuwen_memory.common.errors import WriteIncompleteError
 from jiuwen_memory_entry.local.hooks import (
     CaptureRequest,
@@ -21,6 +21,10 @@ pytestmark = pytest.mark.unit
 
 SCOPE = Scope(org="local", space="p1")
 KEY = TurnKey("codex-1", "p1", "s1", "t1")
+
+
+def _identity_bind_collective(security, *_args):
+    return security
 
 
 class FakeApi:
@@ -67,18 +71,20 @@ class FakeApi:
         return [unit]
 
 
-def _service(tmp_path, api):
+def _service(tmp_path, api, *, capture="task", scene_backend=None, bind_collective=None):
     store = TurnStore(tmp_path / "turns.db")
     policy = InstallPolicy(
         install_id="codex-1",
         connector_id="codex-1",
-        capture="task",
+        capture=capture,
         fixed_project="p1",
         projects=("p1",),
         org="local",
         actor=Scope(org="local", agent="codex-1"),
     )
-    return HookService(api, store, policy), store
+    return HookService(
+        api, store, policy, scene_backend=scene_backend, bind_collective=bind_collective,
+    ), store
 
 
 def _pending(store, *, injected=("INJECTED",)):
@@ -121,6 +127,76 @@ def test_unbound_turn_is_not_written(tmp_path):
     result = _capture(service)
     assert result.status == "not_written"
     assert api.adds == []
+
+
+class OrdinaryApi(FakeApi):
+    def __init__(self):
+        super().__init__()
+        self.bound = False
+        self.batches = []
+
+    def continuity_task(self, scope, request, *, security):
+        if request.operation == "find":
+            return {"tasks": [{"task_id": "task-a"}] if self.bound else []}
+        return super().continuity_task(scope, request, security=security)
+
+    def batch_add(self, items, scope, **kwargs):
+        self.batches.append((items, scope, kwargs))
+        if self.fail is not None:
+            raise self.fail
+        return BatchWriteResult([BatchWriteOutcome(i, item) for i, item in enumerate(items)])
+
+    def supports_operation_receipt(self):
+        return False
+
+
+def test_capture_all_writes_unbound_turn_as_role_tagged_ordinary_memory(tmp_path):
+    api = OrdinaryApi()
+    service, store = _service(tmp_path, api, capture="all")
+    service._bind_collective = _identity_bind_collective
+    store.put_pending(KEY, "", "", "frozen question", injected=("INJECTED",))
+
+    first = _capture(service, answer="INJECTED\nthe answer")
+    assert first.status == "committed", first.reason
+    assert _capture(service, answer="INJECTED\nthe answer").status == "committed"
+    assert _capture(service, answer="changed").status == "conflict"
+    assert api.adds == []
+    [(items, scope, options)] = api.batches
+    assert scope == Scope(org="local", space="p1", agent="codex-1")
+    assert [item.content for item in items] == ["frozen question", "the answer"]
+    assert [item.system_metadata["message_role"] for item in items] == ["user", "assistant"]
+    assert options["system_metadata"] == {"infer": True}
+    assert options["operation_id"] == first.event_id
+
+
+def test_capture_all_rejects_after_unbound_session_joins_a_task(tmp_path):
+    api = OrdinaryApi()
+    service, store = _service(tmp_path, api, capture="all")
+    store.put_pending(KEY, "", "", "frozen question")
+    api.bound = True
+    assert _capture(service).status == "rejected"
+    assert api.batches == api.adds == []
+
+
+def test_capture_all_does_not_replay_ordinary_write_without_receipt(tmp_path):
+    api = OrdinaryApi()
+    service, store = _service(tmp_path, api, capture="all")
+    store.put_pending(KEY, "", "", "frozen question")
+    api.fail = TimeoutError()
+    first = _capture(service)
+    assert first.status == "unconfirmed"
+    restarted, _ = _service(tmp_path, api, capture="all")
+    assert restarted.retry(None, first.local_op_id).status == "unconfirmed"
+    assert len(api.batches) == 1
+
+
+def test_capture_all_still_writes_bound_turn_as_task_event(tmp_path):
+    api = OrdinaryApi()
+    service, store = _service(tmp_path, api, capture="all")
+    _pending(store)
+    assert _capture(service).status == "committed"
+    assert api.adds[0][1].task_id == "task-a"
+    assert api.batches == []
 
 
 def test_revoked_binding_is_rejected_before_writing(tmp_path):
@@ -512,3 +588,97 @@ def test_committed_retry_without_pending_still_matches_the_same_answer(tmp_path)
     assert retry.status == "committed", retry.reason
     different = service.capture(None, CaptureRequest("s1", "t1", "", "another answer"))
     assert different.status == "conflict"
+
+
+class _SceneApi(OrdinaryApi):
+    """OrdinaryApi plus the ``add`` form a Swarm team scene is written with."""
+
+    def __init__(self):
+        super().__init__()
+        self.scene_adds = []
+
+    def add(self, content, scope, *, security, operation_id, system_metadata):
+        self.scene_adds.append((content, system_metadata))
+        return [
+            MemoryUnit(
+                id=f"scene-u{len(self.scene_adds)}", scope=scope, segments=[Segment(content=content)]
+            )
+        ]
+
+
+class _UnknownCollectiveSceneApi(_SceneApi):
+    def __init__(self):
+        super().__init__()
+        self.receipt_calls = 0
+
+    def supports_operation_receipt(self):
+        return True
+
+    def operation_receipt(self, *_args, **_kwargs):
+        self.receipt_calls += 1
+        return None
+
+    def add(self, content, scope, *, security, operation_id, system_metadata):
+        self.scene_adds.append((content, system_metadata))
+        raise TimeoutError("response lost after dispatch")
+
+
+TEAM_SCENE = {
+    "name": "team", "project": "p1", "agent": "codex-1", "coordinates": {"team": "team-1"},
+}
+
+
+def test_scene_capture_after_store_reopen_and_retry_without_sources(tmp_path):
+    from jiuwen_memory_entry.local.hosts import swarm_hook_scene as hook_scene
+
+    api = _SceneApi()
+    store = TurnStore(tmp_path / "turns.db")
+    store.put_pending(KEY, "", "", "user question", injected=(), scene=TEAM_SCENE)
+    store.close()
+    service, _ = _service(
+        tmp_path, api, capture="all", scene_backend=hook_scene,
+        bind_collective=_identity_bind_collective,
+    )
+    sources = [
+        {"id": "user", "role": "user", "text": "user question"},
+        {"id": "assistant", "role": "assistant", "text": "the answer"},
+    ]
+
+    first = service.capture(
+        None, CaptureRequest("s1", "t1", "user question", "the answer", sources=sources)
+    )
+    assert first.status == "committed", first.reason
+    assert api.scene_adds[0][1]["sources"] == sources
+
+    replay = service.capture(None, CaptureRequest("s1", "t1", "user question", "the answer"))
+    assert replay.status == "committed", "a retry that no longer carries sources is the same turn"
+    assert len(api.scene_adds) == 1
+
+    changed = service.capture(None, CaptureRequest("s1", "t1", "user question", "another answer"))
+    assert changed.status == "conflict"
+    assert len(api.scene_adds) == 1
+
+
+def test_unknown_team_scene_write_skips_unavailable_kernel_receipt(tmp_path):
+    from jiuwen_memory_entry.local.hosts import swarm_hook_scene as hook_scene
+
+    api = _UnknownCollectiveSceneApi()
+    service, store = _service(
+        tmp_path, api, capture="all", scene_backend=hook_scene,
+        bind_collective=_identity_bind_collective,
+    )
+    store.put_pending(KEY, "", "", "user question", injected=(), scene=TEAM_SCENE)
+    sources = [
+        {"id": "user", "role": "user", "text": "user question"},
+        {"id": "assistant", "role": "assistant", "text": "the answer"},
+    ]
+
+    first = service.capture(
+        None, CaptureRequest("s1", "t1", "user question", "the answer", sources=sources)
+    )
+    retried = service.retry(None, first.local_op_id)
+
+    assert first.status == retried.status == "unconfirmed"
+    assert "collective team writes do not produce" in retried.reason
+    assert len(api.scene_adds) == 1, "an unknown team write must never be resent"
+    assert api.receipt_calls == 0, "collective add has no readable operation receipt"

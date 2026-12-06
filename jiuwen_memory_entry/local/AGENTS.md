@@ -21,7 +21,8 @@
 | turns.py | 每轮待写记录、任务选择、操作记录（冻结请求/回执/状态/保留期） |
 | capture_filter.py | 注入记忆剔除与答案截断；召回注入标记常量与 `strip_context_blocks`（同步入账前也调用） |
 | scan.py | 本机 Agent 扫描与自动接入（D16）：`ScanGrant`（`scan.json`，0600，`scan_grant_lock` 下读改写）、限定用户目录访问范围的 `PathView`、Windows 桌面产品探测 `hosts/windows_desktop.py`、`ProbeResult`、`probe_all`、`candidates`/`connect_results`、忽略与恢复、待授权同步 |
-| hooks.py | 项目解析、绑定选择、recall 预算、capture 冻结与回放、回显鉴权、retry |
+| hooks.py | 项目解析、绑定选择、recall 预算、按绑定分流任务和普通轮次、capture 冻结与回放、回显鉴权、retry |
+| hook_scene.py | 复用 Swarm 场景策略，在服务进程内调用现有数据接口 |
 | recovery.py | 后台推进非终态操作（经安装令牌走服务自身 `/local/hook/retry`） |
 | migrate.py | `plan_migration`/`apply_migration`/`recover_admin`（D12） |
 

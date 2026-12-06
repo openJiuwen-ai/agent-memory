@@ -77,12 +77,19 @@ def build_turn_content(
     max_answer_bytes: int = ANSWER_BYTE_LIMIT,
 ) -> str:
     """One turn as ``user: …\\nassistant: …``, with recalled text removed."""
+    cleaned = clean_answer(assistant_text, injected=injected, max_bytes=max_answer_bytes)
+    return f"user: {user_text.strip()}\nassistant: {cleaned or '(empty answer)'}"
+
+
+def clean_answer(
+    assistant_text: str,
+    *,
+    injected: Sequence[str] = (),
+    max_bytes: int = ANSWER_BYTE_LIMIT,
+) -> str:
+    """Remove injected recall and truncate before persisting a final answer."""
     cleaned = strip_context_blocks(assistant_text or "")
     for text in injected:
         if text:
             cleaned = cleaned.replace(text, "")
-    cleaned = cleaned.strip()
-    if not cleaned:
-        cleaned = "(empty answer)"
-    cleaned = _truncate_utf8(cleaned, max_answer_bytes)
-    return f"user: {user_text.strip()}\nassistant: {cleaned}"
+    return _truncate_utf8(cleaned.strip(), max_bytes)

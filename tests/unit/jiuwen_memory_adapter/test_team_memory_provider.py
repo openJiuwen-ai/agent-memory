@@ -377,7 +377,8 @@ def test_profile_and_project_facts_shared_across_modes(
         if source["role"] == "user":
             rows.append({
                 "source_id": source["id"], "kind": "user_fact", "destination": "user_profile",
-                "evidence": "user prefers violet", "content": "user prefers violet",
+                "evidence": "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u6df1\u5733",
+                "content": "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u6df1\u5733",
             })
         return json.dumps(rows)
 
@@ -394,7 +395,7 @@ def test_profile_and_project_facts_shared_across_modes(
                     "target": "fact",
                     "confidence": 1.0,
                     "tier": "semantic",
-                    "content": "user prefers violet",
+                    "content": "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u6df1\u5733",
                     "memory_class": "user_profile",
                     "project_fact": False,
                     "team_internal": False,
@@ -452,7 +453,7 @@ def test_profile_and_project_facts_shared_across_modes(
             if explicit and writer_scene == "team":
                 # An explicit agent-authored conclusion cannot generate a human profile.
                 await providers[0].sync_turn("", "", sources=[
-                    {"id": "initial", "role": "user", "text": "user prefers violet"},
+                    {"id": "initial", "role": "user", "text": "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u6df1\u5733"},
                 ])
             content = "confirmed preferences and architecture"
             if explicit:
@@ -465,12 +466,14 @@ def test_profile_and_project_facts_shared_across_modes(
                 assert "error" not in result, result
             elif writer_scene == "team":
                 await providers[0].sync_turn("", "", sources=[
-                    {"id": "initial", "role": "user", "text": "user prefers violet"},
+                    {"id": "initial", "role": "user", "text": "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u6df1\u5733"},
                     {"id": "result", "role": "assistant", "text": "ocean project uses sqlite"},
                 ])
             else:
                 await providers[0].sync_turn(content, "acknowledged", project="repo")
-            assert "user prefers violet" in (tmp_path / "USER.md").read_text(encoding="utf8")
+            profile_path = tmp_path / "USER.md"
+            profile_content = profile_path.read_text(encoding="utf8")
+            assert "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u6df1\u5733" in profile_content
             project_dir = "memory/team_memory/projects/repo" if writer_scene == "team" else "memory/repo"
             assert "ocean project uses sqlite" in (tmp_path / project_dir / "MEMORY.md").read_text(encoding="utf8")
             for provider, (scene, project) in zip(providers[1:], scenes[1:], strict=True):
@@ -479,18 +482,26 @@ def test_profile_and_project_facts_shared_across_modes(
                     is_code = provider is providers[2]
                     read_tool = "agent_memory_coding_memory_read" if is_code else "agent_memory_read_md_file"
                     read = await provider.handle_tool_call(read_tool, {"md_filename": "USER.md"})
-                    assert "user prefers violet" in read, read
+                    profile = json.loads(read)
+                    assert any(
+                        "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u6df1\u5733" in block["memory"]
+                        for block in profile["blocks"]
+                    ), read
                     search_tool = "agent_memory_coding_memory_search" if is_code else "agent_memory_search"
                     search = await provider.handle_tool_call(search_tool, {"query": "ocean", "project": project})
                     assert "ocean project uses sqlite" in search, search
-                    profile = json.loads(read)
                     recalled += "".join(block["memory"] for block in profile["blocks"])
-                assert "user prefers violet" in recalled
+                assert "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u6df1\u5733" in recalled
                 if provider is providers[-1]:
                     assert "ocean project uses sqlite" not in recalled
                 else:
                     assert "ocean project uses sqlite" in recalled
             if writer_scene == "team":
+                # Session 2 uses a fresh Team provider to retrieve Session 1's fact.
+                answer_context = await providers[3].prefetch(
+                    "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u54ea\u91cc\uff1f",
+                )
+                assert "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u6df1\u5733" in answer_context, answer_context
                 work = providers[1]
                 if not explicit:
                     for requested, background in (("elsewhere", False), ("repo", True)):
@@ -507,9 +518,9 @@ def test_profile_and_project_facts_shared_across_modes(
                 ))
                 old_id = read["blocks"][0]["item_id"]
                 edited = json.loads(await work.handle_tool_call("agent_memory_edit_md_file", {
-                    "md_filename": "USER.md", "old_text": "violet", "new_text": "indigo",
+                    "md_filename": "USER.md", "old_text": "\u6df1\u5733", "new_text": "\u5e7f\u5dde",
                 }))
-                assert edited["units"][0]["memory"] == "user prefers indigo", edited
+                assert edited["units"][0]["memory"] == "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u5e7f\u5dde", edited
                 new = await asyncio.to_thread(
                     api.get, edited["units"][0]["item_id"], Scope(org="org", user="user"),
                     security=security(),

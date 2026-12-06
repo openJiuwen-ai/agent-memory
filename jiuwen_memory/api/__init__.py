@@ -41,6 +41,7 @@ from jiuwen_memory.common.security.capabilities import (
     CloseableSecurityCapability,
     share_security_lifecycle,
 )
+from jiuwen_memory.common.security.principal import covers_owner
 from jiuwen_memory.common.security.protection.local_media import LocalMediaImports
 from jiuwen_memory.common.security.request_context import (
     get_request_id,
@@ -264,6 +265,7 @@ __all__ = [
     "AUTO_SECURITY_RUNTIME",
     "build_dev_authenticator",
     "register_trusted_principal",
+    "covers_owner",
     "build_configured_security_runtime",
     # 数据模型（common.type_def）
     "Scope",

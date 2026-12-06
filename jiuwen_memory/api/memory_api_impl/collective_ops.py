@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from jiuwen_memory.api.collective import (
     COLLECTIVE_MANAGER_ID,
     collective_coordinates,
+    collective_profile_scope,
     dimensions_of,
     select_collective_coordinates,
 )
@@ -169,11 +170,12 @@ class CollectiveOpsMixin:
         current = set(dimensions_of(scope, coordinates))
         active = current.intersection(members.active_dimensions(scope))
         destinations = {dimension.kind: dimension.id for dimension in active}
+        profile = collective_profile_scope(scope, security)
         if shareable is not False:
             if scope.agent and scope.agent != "main_agent":
                 destinations["agent"] = scope.agent
-            if scope.user and any(s.system_metadata["source_role"] == "user" for s in segments):
-                destinations["user_profile"] = scope.user
+            if profile is not None and any(s.system_metadata["source_role"] == "user" for s in segments):
+                destinations["user_profile"] = profile.user or profile.agent
         if not destinations or not segments:
             _logger.info(
                 "Collective add request_id=%s sources=%d destinations=%d accepted=0 written=0",
@@ -204,8 +206,8 @@ class CollectiveOpsMixin:
             metadata.update(bound)
             if source_app.strip():
                 metadata["source_app"] = source_app.strip()
-            if destination == "user_profile":
-                target = Scope(org=scope.org, space=scope.space, user=scope.user)
+            if destination == "user_profile" and profile is not None:
+                target = profile
             elif destination in coordinates:
                 dimension = Dimension(scope.org, scope.space, destination, key)
                 if dimension not in members.active_dimensions(scope):

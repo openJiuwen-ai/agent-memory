@@ -11,6 +11,7 @@ from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.collective_members import Dimension, Member
 
 _ATTR = "collective.context"
+_AGENT_PROFILE_ATTR = "collective.agent_profile"
 COLLECTIVE_CONTEXT_HEADER = "X-Jiuwen-Memory-Collective"
 COLLECTIVE_MANAGER_ID = "swarm-memory-admin"
 COLLECTIVE_MANAGEMENT_OPERATIONS = frozenset({
@@ -31,6 +32,8 @@ def normalize_collective_coordinates(raw: Mapping[str, str]) -> dict[str, str]:
 def bind_collective_context(
     security: RequestSecurityContext,
     coordinates: Mapping[str, str],
+    *,
+    agent_profile: bool = False,
 ) -> RequestSecurityContext:
     """Attach host-confirmed dimensions to an already authenticated request."""
     trusted = security.surface is Surface.INTERNAL or security.auth.auth_method == "trusted"
@@ -43,9 +46,26 @@ def bind_collective_context(
         attributes={
             **security.attributes,
             _ATTR: json.dumps(normalize_collective_coordinates(coordinates)),
+            _AGENT_PROFILE_ATTR: "true" if agent_profile else "false",
         },
         request_id=security.request_id,
     )
+
+
+def collective_profile_scope(scope: Scope, security: RequestSecurityContext) -> Scope | None:
+    """Resolve the user profile or the exact principal of a legacy Swarm install."""
+    if scope.user:
+        return Scope(org=scope.org, space=scope.space, user=scope.user)
+    actor = security.auth.actor
+    if security.surface is not Surface.INTERNAL:
+        return None
+    if security.auth.auth_method != "local_token" or security.auth.delegation_id:
+        return None
+    if security.attributes.get(_AGENT_PROFILE_ATTR) != "true":
+        return None
+    if actor != scope or not scope.agent:
+        return None
+    return scope
 
 
 def collective_coordinates(security: RequestSecurityContext) -> dict[str, str] | None:

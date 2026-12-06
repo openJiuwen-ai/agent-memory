@@ -8,7 +8,6 @@ record), so a crash between a side effect and its bookkeeping is repaired by re-
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import secrets
@@ -25,6 +24,7 @@ from jiuwen_memory.api import (
     Role,
     Scope,
     ValidationError,
+    covers_owner,
     issue_token,
     token_digest,
 )
@@ -47,8 +47,8 @@ from jiuwen_memory_entry.local.mcp_check import VERIFIED, BridgeCheckError, chec
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_HOSTS = set(HOSTS)
-CAPTURES = ("off", "task")
+CAPTURES = ("off", "task", "all")
+DEFAULT_CAPTURE = "task"
 STATE_INSTALLING = "installing"
 STATE_CONNECTED = "connected"
 STATE_DISCONNECTED = "disconnected"
@@ -87,7 +87,7 @@ class Installation:
     connector_id: str
     actor: Scope
     project: str
-    capture: str = "task"
+    capture: str = DEFAULT_CAPTURE
     state: str = STATE_INSTALLING
     entries: list[dict] = field(default_factory=list)
     created_at: float = 0.0
@@ -218,6 +218,9 @@ def _write_record(home: MemoryHome, install: Installation) -> None:
     path = _record_path(home, install.install_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = asdict(install)
+    spec = HOSTS.get(install.host)
+    if spec is not None and spec.fixed_capture is not None:
+        payload.pop("capture", None)
     _write_private(path, json.dumps(payload, indent=2) + "\n")
 
 
@@ -239,7 +242,7 @@ def _load_install(home: MemoryHome, install_id: str) -> Installation | None:
         connector_id=str(data.get("connector_id", "")),
         actor=Scope(**data.get("actor", {})),
         project=str(data.get("project", "")),
-        capture=str(data.get("capture", "task")),
+        capture=effective_capture(str(data.get("host", "")), data.get("capture")),
         state=str(data.get("state", STATE_INSTALLING)),
         entries=list(data.get("entries", [])),
         created_at=float(data.get("created_at", 0.0)),
@@ -349,16 +352,26 @@ def _find_install(home: MemoryHome, host: str) -> Installation | None:
 
 
 def _actor(host: str, install_id: str, org: str) -> Scope:
-    """Stable per-install principal; the digest keeps reconnects distinct.
+    return HOSTS[host].install_actor(install_id, org)
 
-    Using an install-id prefix would collide for every ``jiuwenswarm-*`` install,
-    making a reinstall inherit the previous install's memberships and task ownership.
-    """
-    suffix = hashlib.sha256(install_id.encode("utf-8")).hexdigest()[:16]
-    return Scope(org=org, agent=f"{host}-{suffix}")
+
+def effective_capture(host: str, capture: str | None) -> str:
+    spec = HOSTS.get(host)
+    return (spec.fixed_capture if spec else None) or capture or DEFAULT_CAPTURE
 
 
 # -- steps ------------------------------------------------------------------ #
+
+
+def _validate_capture(host: str, capture: str) -> None:
+    if capture not in CAPTURES:
+        raise ValidationError(f"unknown capture mode: {capture}")
+    spec = HOSTS[host]
+    if spec.fixed_capture is not None and capture != spec.fixed_capture:
+        message = f"{spec.name} does not support capture={capture}"
+        if spec.capture_switch:
+            message += f"; use {spec.capture_switch} to turn automatic memory on or off."
+        raise ValidationError(message)
 
 
 def step_install_id(
@@ -377,10 +390,10 @@ def step_install_id(
     reconnect_id: str = "",
 ) -> Installation:
     """Step 0: stable install id, persisted before any side effect."""
-    if host not in SUPPORTED_HOSTS:
+    if host not in HOSTS:
         raise ValidationError(f"unsupported host: {host}")
-    if capture is not None and capture not in CAPTURES:
-        raise ValidationError(f"unknown capture mode: {capture}")
+    if capture is not None:
+        _validate_capture(host, capture)
     initial_hooks = HOSTS[host].default_hooks if hooks is None else hooks
 
     def is_disconnected_instance(previous: Installation | None) -> bool:
@@ -426,7 +439,7 @@ def step_install_id(
                 sync={},
                 mcp_check="",
                 hooks=initial_hooks,
-                capture=capture or "task",
+                capture=effective_capture(host, capture),
                 instance=instance,
                 profile=profile,
                 edition=edition,
@@ -444,7 +457,7 @@ def step_install_id(
             connector_id=install_id,
             actor=_actor(host, install_id, org),
             project=project_name,
-            capture=capture or "task",
+            capture=effective_capture(host, capture),
             created_at=time.time(),
             hooks=initial_hooks,
             profile=profile,
@@ -466,8 +479,7 @@ def step_policy(
     edition: str | None = None,
 ) -> Installation:
     """Apply the candidate policy only after the user confirms."""
-    if capture not in CAPTURES:
-        raise ValidationError(f"unknown capture mode: {capture}")
+    _validate_capture(install.host, capture)
     with _settings_lock(home):
         current = _load_install(home, install.install_id) or install
         updated = replace(
@@ -829,6 +841,7 @@ def connect(
     reconnect_id: str = "",
     expected_root: str = "",
     confirm=None,
+    write_host_config: bool = True,
 ) -> ConnectResult:
     """Run D5 steps 0–6; every step is idempotent and re-runnable."""
     settings = _settings(home)
@@ -893,7 +906,17 @@ def connect(
                 messages = preflight(host_install)
                 if messages:
                     prompt += "\n" + "\n".join(messages)
-        if candidate_capture == "task":
+        if candidate_capture == "all" and host_spec.capture_switch:
+            prompt += (
+                f"\nWhen enabled via {host_spec.capture_switch}, task and ordinary turns "
+                f"are saved under {home.data_dir} (user prompt and final answer)."
+            )
+        elif candidate_capture == "all":
+            prompt += (
+                f"\ncapture=all will persist task turns and extract ordinary memory from "
+                f"unbound turns under {home.data_dir} (user prompt and final answer)."
+            )
+        elif candidate_capture == "task":
             prompt += (
                 f"\ncapture=task will persist this host's bound turns under {home.data_dir}"
                 " (the user prompt and final answer above are what gets stored)."
@@ -933,12 +956,12 @@ def connect(
         _ensure_space(home, install, token, discovery)
         step_reload(home, install, token, discovery)
         status = step_status(home, install, token, discovery)
-        entries = step_hosts(home, install)
+        entries = step_hosts(home, install) if write_host_config else ()
         install = _update_record(
             home, install,
             state=STATE_CONNECTED,
             mcp_check=VERIFIED if host_spec.probe else "",
-            entries=[_entry_record(entry) for entry in entries],
+            entries=[_entry_record(entry) for entry in entries] if write_host_config else install.entries,
         )
         message = f"connected {host}; service on port {status.get('port', discovery.port)}"
         if takeover_note:
