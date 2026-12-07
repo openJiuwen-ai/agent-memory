@@ -1,15 +1,17 @@
 <h1 align="center">agent-memory</h1>
 
 <p align="center">
-  <strong>框架无关 · 分层记忆 · 多形态接入 — 智能体的长期记忆底座</strong>
+  <strong>AI Agent 长期记忆系统 — 支持 MCP 一键接入、Web Portal 管理与 Python SDK</strong>
 </p>
 
 <p align="center">
-  <a href="README.md">英文</a>
+  <a href="README.md">English</a>
   ·
-  <a href="docs/design/vision.md">愿景(VISION)</a>
+  <a href="#架构概览">架构概览</a>
   ·
-  <a href="docs/design/architecture.md">架构(ARCHITECTURE)</a>
+  <a href="#快速上手">快速上手</a>
+  ·
+  <a href="docs/zh/">开发者文档</a>
   ·
   <a href="https://gitcode.com/openJiuwen/agent-memory">GitCode</a>
 </p>
@@ -26,196 +28,283 @@
 
 ## 简介
 
-openJiuwen **agent-memory** （又称Jiuwen Memory） 是九问社区开源的一款以用户为中心，高精准、高性能、原生安全、可配置的智能体记忆系统。它不只是向量检索，而是融合「多形式索引 + 记忆自演进 + 融合记忆检索 + 多集成方式」的通用记忆底座。无论上层是聊天助手、编码 Agent 还是自主 Agent，都能便捷接入（如通过SDK / HTTP API/ CLI）等方式接入同一套记忆能力。
+openJiuwen **agent-memory**（又称 Jiuwen Memory）是 openJiuwen 社区开源的通用智能体长期记忆系统，为各类 AI Agent 提供持久、可检索、可持续演进的跨会话记忆。
+### 核心能力
 
-**注**：后续openjiuwen记忆相关演进以此项目为主，agent-core中的记忆后续会逐步迁移至此。
+- **多形态开箱接入**：提供本机 CLI 与 Web Portal、标准 **MCP** 接入、**Python SDK** 及 **HTTP API**，所有入口共享同一套记忆接口（`MemoryAPI`）。
+- **混合检索与自动演进**：融合原文、关键词（BM25）、向量与 Markdown 文档记忆，支持混合召回与精排，并能在交互过程中持续抽取、更新与遗忘记忆。
+- **灵活可装配的处理流水线**：记忆构建与检索采用模块化 pipeline 设计，支持通过 YAML 配置自由组合和替换向量模型、LLM 抽取器、精排器以及存储后端（内置内存 / SQLite / Redis / Milvus / Elasticsearch / PostgreSQL / Neo4j），无需修改业务代码。
+- **隔离、可观测与安全管控**：通过 `org + space` 实现多租户与多 Agent 隔离，支持检索轨迹追踪与操作审计；配合 [MindVault](jiuwen_memory_adapter/agent_security/README.md) 可管控敏感记忆的调用与外发。
 
+---
 
-### 为什么选择 agent-memory？
+## 架构概览
 
-| 能力 | 价值 |
-| --- | --- |
-| 框架无关、多形态接入 | 记忆能力不再被某个框架/产品绑定：SDK 进程内嵌入 + HTTP API 进程外接入，全部收敛到同一个 `MemoryAPI` |
-| 灵活可配置 | 记忆系统采用分层设计，整体流程采用pipeline+预置算子形式，可横向扩展和按场景配置 |
-| 分层记忆结构 | 从原始数据**提取 → 抽象精炼 → 关联分析**，沉淀低（事实/片段）中（事件/关系/主题）高（画像/偏好/技能）多粒度记忆，支持细节与宏观双视角取用 |
-| 多形式索引 | 不止向量：关键词(BM25) / 向量 / 图索引（规划中） / 文档（规划中）按配置启用，检索时**混合召回 + 重排**，兼具语义与可解释性 |
-| 记忆自演进 | 记忆随交互自我生长：抽取 → 关联 → **冲突消解** → 升华 → **遗忘/降权** 体系化闭环，在线 hot / 离线 background 双通道 |
-| 端 / 云 / 端云协同（规划中） | 同一套抽象按场景选型：端侧隐私不出端、云侧弹性强检索、混合形态下热/私有留端 + 冷/共享上云（选择性同步 + 冲突合并） |
-| scope 原生隔离与共享 | `org + space` 硬隔离 + 多租户，单 Agent 独占、多 Agent 按需共享池，端云分级放置与同步粒度同源 |
-| 透明可治理 | 记忆可检视 / 编辑 / 审计 / 血缘回溯 / 遗忘，`as_of` 历史回溯与检索轨迹（trajectory）全程可观测 |
+![openJiuwen AgentMemory 架构图](docs/resources/openjiuwen_architecture_zh.svg)
 
-## 功能特性
+图示展示了记忆引擎的五层核心结构。所有接入方式（MCP、Portal、SDK、HTTP、CLI）统一汇入 `MemoryAPI`，经过记忆管理、融合检索与分层构建后落入可插拔的存储层。完整七层架构与数据模型详见 [架构设计文档](docs/design/architecture.md)。
 
-| 形态 | 说明 |
-| --- | --- |
-| **记忆接口层（MemoryAPI）** | `add / search / list / get / update / delete / evolve / admin` + 治理（inspect/trace/audit/grant）与 space 管理，所有接入形态最终映射到同一组语义 |
-| **记忆检索（Retrieval）** | 查询理解与去噪 → Storage 首选 pipeline（recall/get/Fuser）→ Reranker → 相关性阈值 → **渐进式披露 L0→L1→L2**，检索轨迹可观测、通道错误结构化返回 |
-| **记忆构建（Construction）** | 六类可组合算子：extractor / abstractor / associator / classifier / index_builder / evolver，覆盖从原始信息到记忆索引构建的全流程 |
-| **存储抽象（Storage）** | 统一 `Storage` 门面 + 六类标准端口：**KV / 向量 / 全文 / 图 / 融合 / 文件系统**，能力发现 + 两级安全边界，后端可插拔 |
-| **Agent 插件** | `jiuwen_memory_adapter/` 提供 JiuwenSwarm 接入；[MindVault SDK](jiuwen_memory_adapter/agent_security/README.md) 为显式受控的 openJiuwen 智能体提供敏感记忆使用和外发管控 |
-| **评测框架（Evaluation）** | 两层评测：组件级 IR（Recall@k/MRR/nDCG 等）与端到端 QA（LLM-as-judge），内置 LoCoMo / LongMemEval 适配器 + smoke test |
-
-## 架构总览
-
-```
-┌──────────────────────────────────────────────────────────────────────────┐
-│  A. 调用与数据接入层   CLI · Skill · SDK(Python) · HTTP/gRPC · MCP           │
-│      ＋ 多模态信息源(对话/文档/代码/工具轨迹/图像/音视频)接入                  │
-│  B. 记忆接口层        add · search · get · update · delete ·               │
-│  (Memory API)        evolve · admin（形态无关，PEP 鉴权/审计点）              │
-├──────────────────────────────────────────────────────────────────────────┤
-│  C. 记忆管理层       生命周期 · 治理(检视/编辑/审计/遗忘) · 权限 · 配置/策略    │
-├──────────────────────────────────────────────────────────────────────────┤
-│  D. 记忆检索层       查询解析 · Storage 检索内核 · 重排 · 渐进式披露           │
-├──────────────────────────────────────────────────────────────────────────┤
-│  E. 记忆构建层       分层记忆结构（皆可从原始数据重建）：                      │
-│     (Layered Memory) 从原始数据提取 → 抽象精炼/关联分析 → 多抽象粒度          │
-│                      记忆 ＋ 多形式索引(文档·关键词·向量·图)；                │
-│                      由记忆自演进持续构建与维护                                │
-├──────────────────────────────────────────────────────────────────────────┤
-│  F. 记忆存储层       统一 Storage 领域操作 · 能力发现 · 安全边界 · 检索适配    │
-│                      后端端口: KV · 向量 · 全文 · 图 · 融合 · 文件系统         │
-├──────────────────────────────────────────────────────────────────────────┤
-│  G. 数据层           用户记忆数据 · Agent 记忆数据（原始数据，唯一真源）        │
-└──────────────────────────────────────────────────────────────────────────┘
-   横切：端/云/端云协同部署 · 可观测(检索轨迹) · 多租户隔离 · 安全合规
-```
-
+---
 
 ## 快速上手
 
-### 环境要求
-
-- Python 3.11+
-- （可选）配置 LLM（用于自演进的抽取/抽象）与 embedding 模型
-
-### 安装
+环境要求：**Python 3.11+**。克隆仓库、激活虚拟环境并安装依赖：
 
 ```bash
-# 方式一：源码方式（当前推荐，仓库根即包根）
 git clone https://gitcode.com/openJiuwen/agent-memory.git
 cd agent-memory
-pip install -e .                 # 最小内核 + SDK
-pip install -e ".[dev]"          # 追加开发/测试依赖
-pip install -e ".[deploy]"       # 追加真实存储后端（Milvus / ES / Redis / PostgreSQL）
-pip install -e ".[embed]"        # 追加高级 embedding / 重排（torch、BGE 等）
+python -m venv .venv
 ```
 
-### 快速集成（SDK 进程内嵌入）
+- **Linux / macOS（Bash）**：`source .venv/bin/activate`
+- **Windows（PowerShell）**：`.\.venv\Scripts\Activate.ps1`
+
+```bash
+python -m pip install -e .           # 基础包（独立 MCP / Python SDK / HTTP 服务）
+python -m pip install -e ".[local]"  # 追加本机常驻服务与 Portal 管理界面
+```
+
+按实际需求选择对应的接入方式：
+
+- **给常用 Agent 接入记忆**：[本机一键接入 + Portal](#1-本机-agent-一键接入--portal-管理推荐) · [独立 MCP Server](#2-独立-mcp-server-接入cursor--claude-desktop--vs-code-等)
+- **集成到自研应用或部署服务**：[Python SDK](#1-python-sdk-进程内集成) · [HTTP 服务与 Docker Compose](#2-http-服务与-docker-compose-部署)
+
+---
+
+### 在现有 AI 客户端中使用
+
+#### 1. 本机 Agent 一键接入 + Portal 管理（推荐）
+
+适用于 **Codex、DSH、Hermes、WorkBuddy、JiuwenSwarm** 等本机客户端（需已安装 `.[local]`），可自动完成配置写入，并提供 Web 界面集中管理记忆。
+
+默认向量模型需要 `JIUWEN_MEMORY_EMBED_API_KEY` 才能为新增记忆建立索引。由于 `init` 扫描并接入客户端时会直接拉起后台服务，需先设置环境变量再执行初始化（若使用默认远程 LLM 做抽取或演进，可一并设置 `JIUWEN_MEMORY_LLM_API_KEY`；若服务已在运行，设置后执行 `jiuwen-memory service restart` 生效）：
+
+- **Linux / macOS（Bash）**：`export JIUWEN_MEMORY_EMBED_API_KEY="向量模型_API_Key"`
+- **Windows（PowerShell）**：`$env:JIUWEN_MEMORY_EMBED_API_KEY = "向量模型_API_Key"`
+
+```bash
+# 初始化本机配置、扫描并接入已安装的 Agent 客户端，然后打开 Web Portal
+jiuwen-memory init
+jiuwen-memory portal
+```
+
+- `init` 会创建本机配置目录，并按提示配置 MCP 工具及可选记忆钩子；后续可通过 `jiuwen-memory scan` 或 `jiuwen-memory connect <客户端名>` 管理接入。
+- `portal` 会启动（或复用）本机服务并打印一次性访问链接，在浏览器中打开即可查看、检索、新增、修改或遗忘记忆，管理客户端连接状态，并在线调整模型配置。完整操作说明见 [Portal 使用指南](<docs/zh/Agent接入指导/Portal使用指南.md>)。
+
+#### 2. 独立 MCP Server 接入（Cursor / Claude Desktop / VS Code 等）
+
+需已安装基础包。提供标准 MCP 服务，支持本地命令行拉起和独立 HTTP 服务两种接入方式，接入后 Agent 可在对话中调用以下常用工具：
+
+| MCP 工具 | 用途 |
+| --- | --- |
+| `memory_add` / `memory_batch_add` | 写入单条或批量记忆 |
+| `memory_search` | 检索相关记忆 |
+| `memory_list` / `memory_get` | 列举或按 ID 获取记忆 |
+| `memory_update` / `memory_delete` | 更新或删除指定记忆 |
+| `memory_evolve` | 触发记忆提炼、冲突消解与演进 |
+
+- **本地客户端接入（默认，适合本机单人使用）**
+
+在客户端的 MCP 配置文件中添加如下条目（将 `/path/to/agent-memory` 替换为本地仓库路径，示例中使用 `dev` 模式以便本地联调）：
+
+```json
+{
+  "mcpServers": {
+    "agent-memory": {
+      "command": "/path/to/agent-memory/.venv/bin/python",
+      "args": ["-m", "jiuwen_memory_entry.mcp_server"],
+      "env": {
+        "PYTHONPATH": "/path/to/agent-memory:/path/to/agent-memory/jiuwen_memory_entry/core",
+        "JIUWEN_MEMORY_MCP_AUTH_MODE": "dev"
+      }
+    }
+  }
+}
+```
+
+如需在终端单独验证本地启动，可执行 `JIUWEN_MEMORY_MCP_AUTH_MODE=dev scripts/run-mcp.sh`（Bash；Windows 环境可使用 `.venv\Scripts\python.exe`，并将 `PYTHONPATH` 分隔符改为 `;`）。
+
+- **独立 HTTP 服务接入（本机联调，Linux / macOS / Git Bash）**
+
+启动后默认监听 `http://127.0.0.1:8138/mcp`：
+
+```bash
+JIUWEN_MEMORY_MCP_AUTH_MODE=dev MCP_TRANSPORT=http MCP_PORT=8138 scripts/run-mcp.sh
+```
+
+> 生产环境使用默认的 `required` 鉴权模式，并在启动 `scripts/run-mcp.sh` 时传入服务端鉴权配置文件，例如 [api-key.yml](examples/security/api-key.yml)。客户端通过 `AGENT_MEMORY_API_KEY` 环境变量（本地进程）或 `Authorization` 请求头（HTTP）提交凭据。完整示例见 [mcp_stdio.py](examples/security/mcp_stdio.py)。
+
+---
+
+### 集成到应用或部署服务
+
+#### 1. Python SDK 进程内集成
+
+基础安装默认使用内置纯内存模式，无需配置外部数据库或模型服务即可运行完整写入与检索流程：
 
 ```python
-from datetime import UTC, datetime
-
-from jiuwen_memory.api import Surface, assemble
-from jiuwen_memory.common.security import new_request_context
-from jiuwen_memory.common.security.types import AuthContext, Role
-from jiuwen_memory.common.type_def import Context, Scope
-from jiuwen_memory.config import Config
-
-# 从 YAML 装配（无 YAML 则按内置默认, 纯内存离线栈）
-api = assemble(config=Config.from_yaml("examples/config.yml"))
-
-scope = Scope(org="acme", user="alice", agent="assistant", session="s1")
-
-# 开发模式下的安全上下文：进程内示例可显式声明自己的可信身份；
-# 生产部署的身份必须由认证边界（API Key / 可信网关）产出。
-security = new_request_context(
-    AuthContext(
-        actor=Scope(org="acme", user="alice"),
-        role=Role.USER,
-        credential_type="internal",
-        auth_method="internal",
-        authenticated_at=datetime.now(UTC),
-    ),
-    surface=Surface.INTERNAL,
+from jiuwen_memory.api import (
+    Context,
+    Scope,
+    assemble_runtime,
+    build_dev_authenticator,
+    internal_context,
 )
 
+# 1. 初始化运行时（默认使用内置纯内存模式）
+runtime = assemble_runtime()
+api = runtime.api
+
+# 2. 构造操作范围与本地开发身份
+scope = Scope(org="local", user="developer")
+security = internal_context(build_dev_authenticator())
+
+try:
+    # 3. 写入记忆
+    api.add("I prefer Americano without sugar.", scope, security=security, tags=["preference"])
+
+    # 4. 检索记忆
+    res = api.search("Americano", Context(scope), security=security, top_k=3)
+    for item in res.items:
+        print(item.content)
+finally:
+    runtime.close(wait=True)
+```
+
+更多鉴权方式、持久化后端配置与完整流程见 [examples/security/quickstart.py](examples/security/quickstart.py) 与 [SDK 部署指南](docs/zh/安装指导/SDK部署.md)。
+
+#### 2. HTTP 服务与 Docker Compose 部署
+
+- **本地 HTTP 服务（Linux / macOS / Git Bash）**：将全部 `MemoryAPI` 方法暴露为 `POST /v1/<方法名>`（健康检查为 `GET /healthz`）：
+
+```bash
+scripts/run-server.sh --auth-mode dev --port 8137
+```
+
+> `dev` 模式仅用于本机测试，运行下面的示例无需 API Key。正式部署时，请使用默认的 `required` 模式，参考 [API Key 示例](examples/security/api_key.py) 配置服务并发送带密钥的请求。
+
+启动后，可在另一终端验证写入、检索与 CLI 调用：
+
+```bash
 # 写入记忆
-units = api.add("Alice 喜欢在早上喝美式咖啡，不加糖。", scope, security=security, tags=["demo"])
-
-# 检索记忆（混合召回 + trajectory 可观测）
-res = api.search("咖啡 早上", Context(scope), security=security, top_k=3, with_trajectory=True)
-for item in res.items:
-    print(item.content)
-```
-
-### HTTP Server
-
-```bash
-scripts/run-server.sh                       # 默认在 http://127.0.0.1:8080 启动
-scripts/run-cli.sh --server http://127.0.0.1:8080 search "coffee" -u alice
-curl -X POST http://127.0.0.1:8080/v1/add \
+curl -X POST http://127.0.0.1:8137/v1/add \
   -H "Content-Type: application/json" \
-  -d '{"tenant_id": "default", "scope": "alice", "content": "Alice is a Python developer."}'
+  -d '{"content":"Alice prefers Python.","scope":{"org":"local","user":"developer"}}'
+
+# 检索记忆
+curl -X POST http://127.0.0.1:8137/v1/search \
+  -H "Content-Type: application/json" \
+  -d '{"query":"Python","context":{"scope":{"org":"local","user":"developer"}},"top_k":3}'
+
+# 通过 CLI 调用远程 HTTP 服务
+scripts/run-cli.sh --server http://127.0.0.1:8137 search --query "Python" --context '{"scope":{"org":"local","user":"developer"}}'
 ```
 
-## 运行评测
+- **Docker Compose 部署**：`deploy/docker/` 目录下提供三套预设配置：
+  - `online`：远程 LLM / 向量 / 精排服务 + Redis + Milvus + Elasticsearch
+  - `local`：容器内加载本地 BGE 向量与精排模型 + Redis + Milvus + Elasticsearch
+  - `postgres`：远程模型服务 + PostgreSQL（KV + pgvector）+ Elasticsearch
 
-请先按[评测环境配置指南](evaluation/README.md)配置模型和存储服务。在仓库根目录执行以下 Linux 命令，运行默认的 LongMemEval mini 评测：
+详见 [容器化部署指南](docs/zh/安装指导/容器化部署.md) 与 [deploy/docker/README.md](deploy/docker/README.md)。
 
-```bash
-sh evaluation/run.sh
-```
+---
 
-在 Windows 上运行：
+## 支持的集成与后端
 
-```powershell
-powershell -ExecutionPolicy Bypass -File evaluation/run.ps1
-```
+| 类别 | 支持项 | 说明 |
+| --- | --- | --- |
+| **本机 Agent 客户端** | Codex, DSH, Hermes, WorkBuddy, JiuwenSwarm | 支持 `jiuwen-memory` 自动扫描、MCP 接入与记忆钩子 |
+| **通用接入协议** | MCP（本地进程 / HTTP 服务）, HTTP REST, CLI, Python SDK | 全部映射至统一的 `MemoryAPI` |
+| **存储后端** | SQLite + Markdown, Redis, Milvus, Elasticsearch, PostgreSQL (pgvector), Neo4j | 切换后端只需修改 YAML 配置，无需改动应用代码 |
+| **可选安装扩展** | `.[local]` / `.[deploy]` / `.[embed]` / `.[security]` / `.[dev]` / `.[agent]` | 按需安装，详见 [pyproject.toml](pyproject.toml) |
 
-如需评测 LoCoMo，将 `evaluation/config.yml` 中的 `benchmark` 改成 `locomo`，再运行同一条命令。
-
-## 存储后端配置
-
-通过 `examples/config_template.yml`（两级命名空间：组件 → 具名实例）按需替换默认实现，改变实现/换后端只需改配置、各层不动：
+通过 YAML 配置即可切换存储后端（完整模板见 [examples/config_template.yml](examples/config_template.yml)）：
 
 ```yaml
 globals:
-  vector_enabled: true        # 向量索引 + 召回路
-  graph_enabled: true         # 图召回路
-  rerank_enabled: true        # 披露前精排
+  vector_enabled: true
+  graph_enabled: true
+  rerank_enabled: true
 
-# 换存储后端：覆盖命名空间下的 default 实例
 kv_store:
   default: { target: redis, params: { url: "redis://localhost:6379/0", db: 0 } }
 vector_store:
   default: { target: milvus, params: { uri: "http://localhost:19530" } }
 ```
 
+---
+
+## 运行评测
+
+仓库内置基于 **LoCoMo** 与 **LongMemEval** 的两层评测框架（检索 IR 指标 + 端到端 QA）。请先按 [评测指南](evaluation/README.md) 配置模型与存储，然后运行：
+
+```bash
+# Linux / macOS (Bash, runs LongMemEval mini by default)
+sh evaluation/run.sh
+```
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File evaluation/run.ps1
+```
+
+如需切换为 LoCoMo，将 `evaluation/config.yml` 中的 `benchmark` 改为 `locomo` 后重新运行同一命令即可。
+
+---
+
 ## 文档导航
 
-| 文档 | 内容 |
+| 文档 | 说明 |
 | --- | --- |
-| [愿景 VISION](docs/design/vision.md) | 设计原则、五大能力支柱、竞品对标与差异化、成功标准 |
-| [架构 ARCHITECTURE](docs/design/architecture.md) | 七层架构、数据模型（MemoryUnit/Scope）、检索/构建/存储/部署细节、开放问题 |
-| [竞品分析](docs/design/competitor_analysis.md) | 主流记忆系统调研 |
-| [Benchmark 调研](docs/design/memory_benchmarks.md) | LoCoMo / LongMemEval / BEAM 等基准选型 |
-| [评测说明](evaluation/README.md) | 两层评测用法与数据集指引 |
-| [特性设计](docs/features/) | 各模块设计取舍（storage / construction / retrieval / control / common） |
-| [技术规约](docs/specs/) | 各模块设计规约文档 |
-| [开发者指导文档](docs/zh/) | 主要包含Agent接入指导， API 文档，FAQ, 安装指导等|
-| [Portal 使用指南](docs/zh/Agent接入指导/Portal使用指南.md) | 接入记忆后打开 Portal、管理记忆与模型设置 |
+| [部署方式概览](docs/zh/安装指导/部署方式概览.md) | 根据场景选择本机服务、SDK 或容器化部署 |
+| [Portal 使用指南](<docs/zh/Agent接入指导/Portal使用指南.md>) | 本机 Agent 接入、记忆管理与模型设置 |
+| [SDK 部署指南](docs/zh/安装指导/SDK部署.md) | Python SDK 接入、鉴权与持久化后端配置 |
+| [容器化部署指南](docs/zh/安装指导/容器化部署.md) | Docker Compose 三套 Profile 详细步骤 |
+| [WorkSwarm 接入](docs/zh/Agent接入指导/WorkSwarm接入.md) | JiuwenSwarm 智能体框架接入说明 |
+| [API 文档](docs/zh/API文档/) | Config / Construction / Retrieval / Storage / Control / Security |
+| [架构与愿景](docs/design/architecture.md) | 七层架构细节、[愿景](docs/design/vision.md)、[竞品调研](docs/design/competitor_analysis.md) |
+| [技术规约与特性设计](docs/specs/) | 模块接口规约（`docs/specs/`）与设计取舍（`docs/features/`） |
 
+---
 
 ## 参与贡献
 
-欢迎开发者参与 agent-memory 的建设。你可以通过以下方式贡献：
+欢迎通过 Issue 或 Pull Request 参与 `agent-memory` 的建设：
 
-- 提交 Bug、功能建议或使用问题：[Issues](https://gitcode.com/openJiuwen/agent-memory/issues)
-- 提交代码、文档或示例：[Pull Requests](https://gitcode.com/openJiuwen/agent-memory/pulls)
+- 问题反馈与建议：[GitCode Issues](https://gitcode.com/openJiuwen/agent-memory/issues)
+- 提交代码或文档：在 [GitCode 仓库](https://gitcode.com/openJiuwen/agent-memory) 发起合并请求，**目标分支请选择 `mem2.0`**（首次提交请先签署 [CLA](https://gitcode.com/openJiuwen/community/blob/main/cla/cla%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md)）
+- 贡献规范：提交前请阅读 [项目开发规范](AGENTS.md) 与 [openJiuwen 贡献指南](https://www.openjiuwen.com/contribute)
 
-**重要**：合入 PR/MR 时，base 分支请选择 `mem2.0`（当前开发分支）而非默认的 `main`。
+---
 
-贡献前请阅读 [开发规范](AGENTS.md)，了解代码风格、分层与测试策略。项目遵循「算子 + 插件 + 存储」三类契约，新功能请先在 `docs/design/architecture.md` 对应层确定落点。
+## 社区交流与联系方式
+
+可通过以下官方渠道进行技术交流、反馈问题或探讨合作：
+
+- **社区主页**：[openJiuwen 社区](https://www.openjiuwen.com/community)
+- **代码仓库与 Issue**：[Jiuwen Memory GitCode（openJiuwen/agent-memory）](https://gitcode.com/openJiuwen/agent-memory)
+- **Discord**：[Jiuwen Memory Discord](https://discord.com/channels/1579440343026372749/1579440344536449096)
+- **X (Twitter)**：[Jiuwen Memory（@jiuwenmemory）](https://x.com/jiuwenmemory)
+- **Reddit**：[u/openJiuwen](https://www.reddit.com/user/openJiuwen/)
+- **DEV Community**：[dev.to/openjiuwen](https://dev.to/openjiuwen)
+- **官方邮箱**：[contact@openjiuwen.com](mailto:contact@openjiuwen.com)
+<!-- 后续可在此继续扩展其他平台官方账号 -->
+
+---
 
 ## 常见问题
 
-1. **为什么内核包名是 `jiuwen_memory` 而不是 `src`？** 内核已由 `src/` 迁移为发布用的一级包 `jiuwen_memory`，保证 wheel 的顶层包唯一（避免 `src` 布局干扰）。
-2. **没有 LLM / 向量库时能用吗？** 能。默认装配为纯内存离线栈（无任何外部依赖），keyword 检索即可工作；自演进/图/向量按配置启用。
-3. 更多相关文档，详见 [FAQ](docs/zh/FAQ/)
+1. **提交 PR 前需要签署 CLA 吗？**
+   是的。发起代码或文档合并请求前，需先完成 openJiuwen 社区 CLA（贡献者许可协议）签署，并确保签署邮箱与 Git 提交邮箱一致，否则 PR 合入校验将无法通过。具体流程见 [CLA 使用指南](https://gitcode.com/openJiuwen/community/blob/main/cla/cla%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md)。
+2. **没有外部数据库或 LLM 时能否运行？**
+   可以。默认 `assemble_runtime()` 使用纯内存模式，关键词检索即可正常工作；向量、图检索与自演进能力可在配置中按需启用。
+3. **为什么核心包名是 `jiuwen_memory` 而不是 `src`？**
+   仓库采用顶层包布局（`jiuwen_memory`、`jiuwen_memory_entry`、`jiuwen_memory_adapter`），以保证打包发布与源码安装的导入路径一致。更多问题见 [FAQ](docs/zh/FAQ/)。
+
+---
 
 ## License
 
 本项目基于 [Apache License 2.0](LICENSE) 开源。
 
-本产品为记忆基础设施，不内置 AI 模型能力；用户在连接 AI 模型用于特定业务场景时，需自行承担 GDPR、欧盟 AI 法案等相关合规义务。
+本产品为记忆基础设施，不内置 AI 模型能力；使用方在连接 AI 模型用于特定业务场景时，需自行承担 GDPR、欧盟 AI 法案等相关合规义务。
