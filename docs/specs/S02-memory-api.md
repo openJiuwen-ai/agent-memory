@@ -661,6 +661,8 @@ HTTP 与本地 CLI 保留 OpenAI SDK `RateLimitError` 类型，错误体的 `err
 
 契约细节、判定规则与决策取舍见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)。「已落地」指内核已实现；接入层改造另计。
 
+群体项目日记从可信绑定继承来源坐标。检索和日期文档读取只允许当前有效成员访问 project、team、group 完全匹配的日记。物理行切片在坐标过滤前应用。缺少 team 的日记由同一用户通过 Portal 管理，长期记忆仍按落点共享。
+
 | 入口 | 变更 | 兼容性 | 状态 |
 |---|---|---|---|
 | `add` / `add_async` | 签名不变。`scope` 仍必填、语义不变；`system_metadata["coords"]` 在参数袋里即表示落点交由判定 | 向后兼容，不带该键的调用方行为不变 | 已落地 |

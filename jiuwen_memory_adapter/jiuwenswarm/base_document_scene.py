@@ -195,7 +195,10 @@ class BaseDocumentScene:
         top_k: int,
         exclude_credentials: bool = False,
     ):
-        filters: dict[str, Any] = {"system_metadata.collective_destination": {"eq": "project"}}
+        filters: dict[str, Any] = {
+            "system_metadata.collective_destination": {"eq": "project"},
+            "system_metadata.memory_class": {"ne": "daily_memory"},
+        }
         if exclude_credentials:
             filters[_IS_CREDENTIAL_FILTER_FIELD] = {"ne": "true"}
         with context.client.collective_request({"project": project}):

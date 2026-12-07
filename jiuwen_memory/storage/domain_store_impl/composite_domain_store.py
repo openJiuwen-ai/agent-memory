@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import uuid
+from collections import Counter
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
@@ -77,6 +78,8 @@ from jiuwen_memory.storage.markdown_impl._md_blocks import (
 )
 from jiuwen_memory.storage.markdown_impl._md_path import (
     class_from_md_path,
+    collective_diary_path,
+    is_collective_diary_path,
     project_from_md_path,
     team_from_md_path,
 )
@@ -248,6 +251,48 @@ class CompositeDomainStore(DomainStore):
             return shadow.scopes()
         return self._kv().scopes()
 
+    @staticmethod
+    def _published_diary_rows(shadow, scope, path):
+        return [
+            row for state in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED)
+            for row in shadow.list_units_by_md(scope, path, lifecycle=state.value)
+        ]
+
+    def _require_diary_block(
+        self, md, shadow, unit, *, text=None, new_content=None,
+        allow_version_pair=False, allow_missing=False,
+    ) -> bool:
+        """Check a diary block and its replacement, returning False for index-only cleanup."""
+        path = unit.system_metadata.get(MD_FILENAME_KEY, "")
+        if not is_collective_diary_path(path):
+            return True
+        if text is None:
+            text = md.read_content(unit.scope, path.rsplit("/", 1)[-1], collective_path=path)
+        block_counts = Counter(ch for ch, _, _ in collect_blocks_from_text(text, deduplicate=False))
+        body_hash = content_hash(unit.content)
+        count = block_counts[body_hash]
+        if count == 0 and allow_missing:
+            return False
+        if new_content is not None:
+            new_hash = content_hash(new_content)
+            if new_hash != body_hash and block_counts[new_hash]:
+                raise ValidationError("Diary edit cannot duplicate another block")
+        owners = {
+            uid for uid, stored_hash in self._published_diary_rows(shadow, unit.scope, path)
+            if stored_hash == body_hash
+        }
+        if count == 1 and owners == {unit.id}:
+            return True
+        if allow_version_pair and count == len(owners) == 2 and unit.id in owners:
+            peers = shadow.get_units(unit.scope, list(owners - {unit.id}))
+            if peers and (peers[0].supersedes == unit.id or unit.supersedes == peers[0].id):
+                keys = ("project", "team", "group", MD_TITLE_KEY)
+                if all(
+                    unit.system_metadata.get(k) == peers[0].system_metadata.get(k) for k in keys
+                ):
+                    return True
+        raise ValidationError("Collective diary edit requires a uniquely identifiable block")
+
     def add(
         self,
         scope: Scope,
@@ -278,6 +323,47 @@ class CompositeDomainStore(DomainStore):
             md = self._raw_markdown()
             shadow = self._raw_shadow_index()
             with document_operation(md.root, shadow.write_lock_key, writing=True):
+                diary_snapshots = {}
+                for unit in units:
+                    metadata = unit.system_metadata
+                    if metadata.get("memory_class") != "daily_memory":
+                        continue
+                    previous_path = metadata.get(MD_FILENAME_KEY, "") if unit.supersedes else ""
+                    if (
+                        metadata.get("collective_destination") != "project"
+                        and not is_collective_diary_path(previous_path)
+                    ):
+                        continue
+                    original = None
+                    if unit.supersedes:
+                        previous = shadow.get_units(scope, [unit.supersedes])
+                        if not previous:
+                            raise NotFoundError("memory_unit", unit.supersedes)
+                        original = previous[0]
+                        previous_path = original.system_metadata.get(MD_FILENAME_KEY, "")
+                        if is_collective_diary_path(previous_path):
+                            metadata.update(
+                                collective_destination="project",
+                                project=project_from_md_path(previous_path),
+                                md_filename=previous_path,
+                            )
+                    if metadata.get("collective_destination") != "project":
+                        continue
+                    project = metadata.get("project")
+                    if not isinstance(project, str) or not project:
+                        raise ValidationError("collective document requires a destination key")
+                    path = collective_diary_path(project, previous_path)
+                    if path not in diary_snapshots:
+                        name = path.rsplit("/", 1)[-1]
+                        diary_snapshots[path] = md.read_content(scope, name, collective_path=path)
+                    if original is None:
+                        continue
+                    self._require_diary_block(
+                        md, shadow, original, text=diary_snapshots[path], new_content=unit.content,
+                    )
+                    title = original.system_metadata.get(MD_TITLE_KEY)
+                    if unit.content == original.content and metadata.get(MD_TITLE_KEY) != title:
+                        raise ValidationError("A same-text diary revision must retain its title")
                 written = False
                 try:
                     md.write(scope, units)
@@ -285,8 +371,17 @@ class CompositeDomainStore(DomainStore):
                     shadow.insert_units(scope, units)
                 except Exception as exc:
                     logger.error("doc add failed: %s", exc)
+                    for path, original in diary_snapshots.items():
+                        try:
+                            name = path.rsplit("/", 1)[-1]
+                            if md.read_content(scope, name, collective_path=path) != original:
+                                md.restore_content(scope, name, original, collective_path=path)
+                        except Exception:
+                            logger.exception("Collective diary write rollback failed")
                     for u in units:
                         fn = (u.system_metadata or {}).get(MD_FILENAME_KEY, "")
+                        if fn in diary_snapshots:
+                            continue
                         c = u.segments[0].content if u.segments else ""
                         is_experience = u.system_metadata.get("memory_type") == "experience"
                         if fn and (written if is_experience else bool(c)):
@@ -347,6 +442,25 @@ class CompositeDomainStore(DomainStore):
                         unit.system_metadata[MD_TITLE_KEY] = " ".join(
                             str(unit.system_metadata[MD_TITLE_KEY] or "").split()
                         )
+                    has_block = True
+                    if old is not None and is_collective_diary_path(
+                        old.system_metadata.get(MD_FILENAME_KEY, "")
+                    ):
+                        hides_old = old.lifecycle in (
+                            LifecycleState.ACTIVE, LifecycleState.ARCHIVED,
+                        ) and unit.lifecycle in (
+                            LifecycleState.SUPERSEDED, LifecycleState.FORGOTTEN,
+                        )
+                        changes_content = unit.content != old.content
+                        if hides_old or changes_content:
+                            has_block = self._require_diary_block(
+                                md, shadow, old, allow_version_pair=hides_old,
+                                new_content=unit.content if changes_content else None,
+                                allow_missing=(
+                                    not changes_content
+                                    and unit.lifecycle is LifecycleState.FORGOTTEN
+                                ),
+                            )
                     # 影子索引覆写（id 不存在内部报 NotFoundError，对齐 KVStore.update）。
                     shadow.update_units(scope, [unit])
                     # md 侧按 content 是否变化分两路：OVERWRITE（content 变）走
@@ -355,7 +469,7 @@ class CompositeDomainStore(DomainStore):
                     # 不能留"幽灵块"让用户看到新旧两条都在，必须物理删旧块与影子索引
                     # lifecycle 投影列更新同口径（下方 line 见 remove_content 分支）。
                     # 对比使用 segments[0].content，与 md/影子索引 _content_of 同源。
-                    if old is None:
+                    if old is None or not has_block:
                         continue
                     if old.system_metadata.get("memory_type") == "experience":
                         try:
@@ -402,11 +516,15 @@ class CompositeDomainStore(DomainStore):
                         ):
                             if md_filename:
                                 # remove_content 未命中（md 与索引漂移）返 False 不抛错，
-                                # 与 replace_content 同款降级——索引侧已更新，漂移交看门狗对账。
+                                # 普通文档漂移交看门狗对账；共享日记未命中时回滚索引。
                                 try:
                                     removed = md.remove_content(
                                         scope, md_filename, old_content
                                     )
+                                    if not removed and is_collective_diary_path(md_filename):
+                                        raise ValidationError(
+                                            "Collective diary block was not found"
+                                        )
                                 except Exception as exc:
                                     logger.error(
                                         "doc update failed unit=%s: %s",
@@ -429,11 +547,9 @@ class CompositeDomainStore(DomainStore):
                         if not title_changed:
                             continue
                     if md_filename:
-                        # 未命中（md 与索引漂移，如手改 md）返 False——不抛错，索引侧已更新，
-                        # 漂移交看门狗（§12.3）后续对账，避免 update 因 md 异常而整体失败。
-                        # 补偿（F08 决策四「写失败补偿」）：md 抛异常（IO 硬失败）时 shadow
-                        # 已改成 new，回滚 shadow.update_units([old]) 还原旧值（content_hash
-                        # 还原，投影按 hash 变化自动重建回旧态）。返 False 不触发补偿。
+                        # 普通文档未命中（如手改 md）返 False，漂移交看门狗（§12.3）对账。
+                        # 补偿（F08 决策四「写失败补偿」）：md 抛异常时 shadow 已改成 new，
+                        # 回滚 shadow.update_units([old]) 还原旧值和投影。共享日记未命中也回滚。
                         try:
                             replaced = md.replace_content(
                                 scope, md_filename, old_content, new_content,
@@ -444,6 +560,8 @@ class CompositeDomainStore(DomainStore):
                                     else None
                                 ),
                             )
+                            if not replaced and is_collective_diary_path(md_filename):
+                                raise ValidationError("Collective diary block was not found")
                         except Exception as exc:
                             logger.error(
                                 "doc update failed unit=%s: %s", unit.id[:8], exc
@@ -499,6 +617,16 @@ class CompositeDomainStore(DomainStore):
             md = self._raw_markdown()
             with document_operation(md.root, shadow.write_lock_key, writing=True):
                 olds = shadow.get_units(scope, unit_ids)
+                document_units = []
+                for old in olds:
+                    if is_collective_diary_path(old.system_metadata.get(MD_FILENAME_KEY, "")):
+                        if old.lifecycle not in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED):
+                            continue
+                        if not self._require_diary_block(
+                            md, shadow, old, allow_version_pair=True, allow_missing=True,
+                        ):
+                            continue
+                    document_units.append(old)
                 # 影子索引删三表（幂等，缺失静默跳过，§12.7 显式删三表不级联）。
                 shadow.delete_units(scope, unit_ids)
                 # md 侧：对每个存在的旧 unit 删对应块。get_units 缺失 id 省略 → 已不存在的
@@ -513,11 +641,11 @@ class CompositeDomainStore(DomainStore):
                 # 返 False 不触发补偿（软失败，未命中=md 本无该块，删无可删）。
                 removed: list[MemoryUnit] = []
                 try:
-                    for old in olds:
+                    for old in document_units:
                         content = old.segments[0].content if old.segments else ""
                         md_filename = (old.system_metadata or {}).get(MD_FILENAME_KEY, "")
                         if md_filename:
-                            # 未命中（md 与索引漂移，如手改 md / 看门狗先删）返 False——不抛错，
+                            # 普通文档未命中（md 与索引漂移，如手改 md / 看门狗先删）不抛错，
                             # 索引侧已删，漂移交看门狗对账，避免 delete 因 md 异常而整体失败。
                             if old.system_metadata.get("memory_type") == "experience":
                                 md.change_experience(scope, old, None)
@@ -525,6 +653,8 @@ class CompositeDomainStore(DomainStore):
                                 continue
                             ok = md.remove_content(scope, md_filename, content)
                             if not ok:
+                                if is_collective_diary_path(md_filename):
+                                    raise ValidationError("Collective diary block was not found")
                                 logger.warning(
                                     "doc delete: md block not found, drift suspected "
                                     "unit_id=%s md_filename=%s",
@@ -812,6 +942,12 @@ class CompositeDomainStore(DomainStore):
         for ch, _, _ in blocks:
             unit_ids.extend(shadow.find_unit_ids_by_content_hash(scope, ch))
         rel_path = collective_path or MarkdownStore.resolve_md_path(md_basename, project, team=team)
+        if line_range is not None and is_collective_diary_path(rel_path):
+            # A slice cannot attribute identical bodies to their separate owners.
+            rows = self._published_diary_rows(shadow, scope, rel_path)
+            counts = Counter(ch for _, ch in rows)
+            ambiguous_ids = {uid for uid, ch in rows if counts[ch] > 1}
+            unit_ids = [uid for uid in unit_ids if uid not in ambiguous_ids]
         visible_units = []
         for unit in shadow.get_units(scope, unit_ids):
             if unit.system_metadata.get(MD_FILENAME_KEY) != rel_path:
@@ -908,6 +1044,10 @@ class CompositeDomainStore(DomainStore):
                     raise ValidationError(
                         "Collective edit could not identify the original active unit"
                     )
+                if is_collective_diary_path(rel_path):
+                    if len(prospective.splitlines()) != 1:
+                        raise ValidationError("Collective diary edit requires one line of text")
+                    self._require_diary_block(md, shadow, owners[0], text=raw_old)
                 if any(body == prospective and idx != old_index for _, body, idx in old_full):
                     raise ValidationError("Collective edit cannot duplicate another block")
             try:
