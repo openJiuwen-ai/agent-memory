@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -18,10 +17,18 @@ from jiuwen_memory_entry.local.hosts import (
 )
 from jiuwen_memory_entry.local.scan import PathView, ProbeResult
 
-_CODEX_MARKERS = ("config.toml", "sessions", "memories")
+_CODEX_MARKERS = ("config.toml", "auth.json", "sessions", "memories")
 _HERMES_MARKERS = ("memories", "config.yaml", "state.db")
 _HERMES_PROFILE_MARKERS = ("memories", "config.yaml")
-_WORKBUDDY_MARKERS = ("USER.md", "SOUL.md", "mcp.json", ".mcp.json")
+_WORKBUDDY_MARKERS = (
+    "USER.md",
+    "SOUL.md",
+    "mcp.json",
+    ".mcp.json",
+    "workbuddy.db",
+    "settings.json",
+    "models.json",
+)
 _LONG_TERM_TYPES = {
     "codex": ("fact",),
     "hermes": ("fact", "profile"),
@@ -51,6 +58,7 @@ class HostSpec:
     upgrade_instance: Callable[..., dict | None] | None = None
     probe: Callable[[PathView], list[ProbeResult]] | None = None
     takeover: Callable[[], TakeoverWriter] | None = None
+    variants: tuple[str, ...] = ("",)
 
 
 def _codex_instance(**_kwargs) -> dict:
@@ -85,7 +93,7 @@ def _workbuddy_instance(
     layout = detect_workbuddy(project_root or None, edition)
     return {
         "config_root": str((layout.home or Path.home()).resolve()),
-        "edition": edition or (layout.edition if layout else ""),
+        "edition": edition or layout.edition,
         "scope": scope or "user",
         "project_root": str(Path(project_root).expanduser().resolve())
         if project_root
@@ -131,6 +139,11 @@ def _visible_dir(view: PathView, home: Path) -> Path | None:
     if not view.within_roots(home) or not view.is_dir(home):
         return None
     return home.expanduser().resolve()
+
+
+def _config_target(view: PathView, path: Path) -> bool:
+    """An existing config file or an authorized location for a new one."""
+    return view.within_roots(path) and not view.is_dir(path)
 
 
 def _present(view: PathView, base: Path, names: tuple[str, ...]) -> tuple[Path, ...]:
@@ -190,39 +203,45 @@ def _probe_codex(view: PathView) -> list[ProbeResult]:
 
 
 def _probe_dsh(view: PathView) -> list[ProbeResult]:
-    from jiuwen_memory_entry.local.hosts.dsh import PROFILES, dsh_home
+    from jiuwen_memory_entry.local.hosts.dsh import PROFILES, desktop_first_launch, dsh_home
 
     home = dsh_home()
-    root = _visible_dir(view, home)
-    if root is None:
+    if not view.within_roots(home):
         return []
+    root = _visible_dir(view, home)
     importable = _importable("dsh")
     directories = [
         directory
         for directory in (home / "profiles" / profile for profile in PROFILES)
-        if view.is_dir(directory)
+        if view.is_dir(directory) and _config_target(view, directory / "cordis.patch.yml")
     ]
-    if not directories:
-        return [_recognized("dsh", _dsh_instance(), root, importable)]
-    missing = shutil.which("dsh") is None
-    owner = directories[0].name
+    missing = bool(directories) and shutil.which("dsh") is None
     results: list[ProbeResult] = []
     for index, directory in enumerate(directories):
         later = index > 0
-        reasons = ["dsh command not found"] if missing else []
+        reasons = ["dsh command not found; hook installation is unavailable"] if missing else []
         if later:
-            reasons.append(f"sessions are shared with profile {owner}")
+            reasons.append(f"sessions are shared with profile {directories[0].name}")
         results.append(
             ProbeResult(
                 host="dsh",
                 instance=_dsh_instance(profile=directory.name),
                 evidence=(str(directory.resolve()),),
-                memory_roots=() if later else (str(root),),
+                memory_roots=() if later else (str(home.resolve()),),
                 importable=() if later else importable,
-                state="unavailable" if missing else "found",
+                state="found",
                 reason="; ".join(reasons),
             )
         )
+    desktop = home / "profiles" / "desktop"
+    if desktop not in directories and _config_target(view, desktop / "cordis.patch.yml"):
+        exe = desktop_first_launch(home)
+        if exe:
+            results.append(_recognized(
+                "dsh", _dsh_instance(profile="desktop"), home, (), (exe,), memory_roots=()
+            ))
+    if not results and root:
+        return [_recognized("dsh", _dsh_instance(), root, importable)]
     return results
 
 
@@ -265,23 +284,43 @@ def _probe_hermes(view: PathView) -> list[ProbeResult]:
 
 
 def workbuddy_homes() -> tuple[tuple[str, Path], ...]:
-    """User-level home of each WorkBuddy edition, from the env or the user directory."""
-    community = Path(
-        os.environ.get("JIUWEN_WORKBUDDY_HOME", Path.home() / ".workbuddy")
-    ).expanduser()
-    enterprise = Path(
-        os.environ.get("JIUWEN_CODEBUDDY_HOME", Path.home() / ".codebuddy")
-    ).expanduser()
-    return (("community", community), ("enterprise", enterprise))
+    """User-level home of each WorkBuddy edition."""
+    from jiuwen_memory_entry.local.hosts.workbuddy import workbuddy_home
+
+    return (
+        ("community", workbuddy_home("community")),
+        ("enterprise", workbuddy_home("enterprise")),
+    )
 
 
 def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+
     importable = _importable("workbuddy")
     results: list[ProbeResult] = []
     for edition, home in workbuddy_homes():
-        root = _visible_dir(view, home)
-        if root is None:
+        if not view.within_roots(home):
             continue
+        if edition == "community" and not _config_target(view, home / "mcp.json"):
+            continue
+        user_types = importable
+        if edition == "enterprise" and view.is_file(home):
+            root = home.resolve()
+            found = (root,)
+            memory_roots: tuple[str, ...] = ()
+        else:
+            root = _visible_dir(view, home)
+            found = _present(view, home, _WORKBUDDY_MARKERS) if root else ()
+            memory_roots = (str(root),) if root else ()
+            if edition == "community" and not found:
+                exe = windows_desktop.first_launch_executable("workbuddy", home)
+                if exe:
+                    found = (exe,)
+                    root = home.resolve()
+                    memory_roots = ()
+                    user_types = ()
+            if not root:
+                continue
         instance = {
             "config_root": str(root),
             "edition": edition,
@@ -293,8 +332,9 @@ def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
                 "workbuddy",
                 instance,
                 root,
-                importable,
-                _present(view, home, _WORKBUDDY_MARKERS),
+                user_types,
+                found,
+                memory_roots,
             )
         )
     projects: list[Path] = []
@@ -318,8 +358,15 @@ def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
                 reason="project memory found but no user-level WorkBuddy",
             )
         ]
-    owner, *others = results
-    return [replace(owner, memory_roots=(*owner.memory_roots, *roots)), *others]
+    found = [result for result in results if result.state == "found"]
+    if len(found) != 1:
+        return results
+    owner = found[0]
+    return [
+        replace(result, memory_roots=(*result.memory_roots, *roots), importable=importable)
+        if result is owner else result
+        for result in results
+    ]
 
 
 def _build_specs() -> dict[str, HostSpec]:
@@ -327,7 +374,7 @@ def _build_specs() -> dict[str, HostSpec]:
         CodexHookWriter,
         CodexMcpWriter,
     )
-    from jiuwen_memory_entry.local.hosts.dsh import DshHookWriter, DshMcpWriter
+    from jiuwen_memory_entry.local.hosts.dsh import PROFILES, DshHookWriter, DshMcpWriter
     from jiuwen_memory_entry.local.hosts.hermes import (
         HermesHookWriter,
         HermesMcpWriter,
@@ -346,14 +393,17 @@ def _build_specs() -> dict[str, HostSpec]:
         "dsh": HostSpec(
             "dsh", CAPABILITIES["dsh"], DshMcpWriter, DshHookWriter,
             instance=_dsh_instance, upgrade_instance=_dsh_upgrade, probe=_probe_dsh,
+            variants=PROFILES,
         ),
         "hermes": HostSpec(
             "hermes", CAPABILITIES["hermes"], HermesMcpWriter, HermesHookWriter,
             instance=_hermes_instance, probe=_probe_hermes,
+            variants=("default",),
         ),
         "workbuddy": HostSpec(
             "workbuddy", CAPABILITIES["workbuddy"], WorkBuddyMcpWriter,
             WorkBuddyHookWriter, instance=_workbuddy_instance, probe=_probe_workbuddy,
+            variants=("community", "enterprise"),
         ),
         "jiuwenswarm": HostSpec(
             "jiuwenswarm", CAPABILITIES["jiuwenswarm"], JiuwenSwarmWriter,

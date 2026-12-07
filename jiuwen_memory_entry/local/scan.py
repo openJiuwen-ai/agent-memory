@@ -1,10 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Host scan and auto-connect bookkeeping (F17 D16).
 
-The scan grant records where the user allowed looking; :class:`PathView` is the
-restricted traversal every host probe goes through — ``stat`` and directory
-listing only, with no way to open a file. Probes identify instances by feature
-paths; reading any content stays behind the sync grant (D15).
+The scan grant bounds user-directory traversal through :class:`PathView`, which
+only inspects paths. Supported Windows desktop clients can also be identified
+from their installation registrations and product manifests before first launch.
+Reading user memory stays behind the sync grant (D15).
 
 The orchestration below turns a scan report into connections: it reuses
 ``connect`` (D5) per instance, never overrides a user's ``disconnect`` and keeps
@@ -13,23 +13,32 @@ the runtime state of unattended runs in the same grant file.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from jiuwen_memory_entry.local.home import MemoryHome
+from jiuwen_memory.api import ConflictError
+from jiuwen_memory_entry.local.home import MemoryHome, _write_private
+from jiuwen_memory_entry.local.hosts import NATIVE_HOST_HOMES as NATIVE_HOST_HOMES
+from jiuwen_memory_entry.local.hosts import configured_host_home
 from jiuwen_memory_entry.local.locks import file_lock
 
 if TYPE_CHECKING:
+    from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
     from jiuwen_memory_entry.local.install import Installation
 
 GRANT_FILE = "scan.json"
-GRANT_MODE = 0o600
+SCAN_LAST_FILE = "scan.last"
+SCAN_FIRST_DELAY = 5.0
+SCAN_CHECK_EVERY = 60.0
+SCAN_INTERVAL = 86400.0
 GRANT_LOCK_TIMEOUT = 10.0
 MANUAL_AFTER_FAILURES = 3
 HOST_HOME_VARIABLES = (
@@ -43,7 +52,7 @@ FAILED_OUTCOMES = frozenset({"incomplete", "aborted"})
 EXCLUDED_DIRS = frozenset(
     {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target"}
 )
-_INSTANCE_FIELDS = ("config_root", "profile", "edition", "scope", "project_root")
+INSTANCE_FIELDS = ("config_root", "profile", "edition", "scope", "project_root")
 
 
 def _anchor(path: Path | str) -> Path:
@@ -123,21 +132,16 @@ def _host_homes(value: object) -> dict[str, str]:
     return homes
 
 
-def capture_host_homes() -> dict[str, str]:
-    """Host home variables set in this process, as their anchored paths."""
-    homes: dict[str, str] = {}
-    for name in HOST_HOME_VARIABLES:
-        text = os.environ.get(name, "").strip()
-        if text:
-            homes[name] = str(_anchor(text))
-    return homes
+def capture_host_homes(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Host home variables set in this environment, as their anchored paths."""
+    return _host_homes({name: configured_host_home(name, env) for name in HOST_HOME_VARIABLES})
 
 
 def apply_host_homes(grant: ScanGrant) -> None:
     """Fill unset host home variables from ``grant``; an explicit value always wins."""
     for name, value in grant.host_homes.items():
-        if value:
-            os.environ.setdefault(name, value)
+        if value and not configured_host_home(name):
+            os.environ[name] = value
 
 
 def _strings(value: object) -> tuple[str, ...]:
@@ -181,7 +185,7 @@ def _grant_from_dict(data: object) -> ScanGrant:
 
 def instance_key(host: str, instance: dict) -> str:
     """Stable key of one host instance: host plus the instance fields in fixed order."""
-    return "|".join((host, *(str(instance.get(name) or "") for name in _INSTANCE_FIELDS)))
+    return "|".join((host, *(str(instance.get(name) or "") for name in INSTANCE_FIELDS)))
 
 
 def _grant_path(home: MemoryHome) -> Path:
@@ -246,10 +250,27 @@ def save_scan_grant(home: MemoryHome, grant: ScanGrant) -> None:
     home.root.mkdir(parents=True, exist_ok=True)
     text = json.dumps(grant.as_dict(), indent=2) + "\n"
     with scan_grant_lock(home):
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_text(text, encoding="utf-8")
-        os.chmod(temporary, GRANT_MODE)
-        os.replace(temporary, path)
+        _write_private(path, text)
+
+
+def scan_due(last: float | None, now: float, interval: float = SCAN_INTERVAL) -> bool:
+    """Check the interval since the last authorized scan."""
+    return last is None or now - last >= interval
+
+
+def last_scan_start(home: MemoryHome) -> float | None:
+    """Read the persisted scan timestamp, if available."""
+    try:
+        return float((home.data_dir / SCAN_LAST_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def record_scan_start(home: MemoryHome, now: float | None = None) -> None:
+    """Both immediate auto-connect and scheduled scans restart the same daily interval."""
+    home.data_dir.mkdir(parents=True, exist_ok=True)
+    with scan_grant_lock(home):
+        _write_private(home.data_dir / SCAN_LAST_FILE, f"{time.time() if now is None else now!r}\n")
 
 
 def change_scan_grant(grant: ScanGrant, **changes) -> ScanGrant:
@@ -451,8 +472,7 @@ class ScanReport:
 def default_locations() -> list[Path]:
     """Default host locations as configured, whether or not they exist.
 
-    Only paths are built here, nothing is stat'ed: the consent prompt lists them
-    before the user has allowed looking at anything.
+    The consent prompt lists these locations without running host probes.
     """
     from jiuwen_memory_entry.local.hosts.codex import codex_home
     from jiuwen_memory_entry.local.hosts.dsh import dsh_home
@@ -464,25 +484,6 @@ def default_locations() -> list[Path]:
     return list(dict.fromkeys(path.expanduser() for path in roots))
 
 
-def default_roots() -> list[Path]:
-    """Default host locations (Codex, DSH, Hermes, both WorkBuddy editions) that exist."""
-    roots: list[Path] = []
-    for candidate in default_locations():
-        root = _anchor(candidate)
-        if root in roots or not _is_directory(root):
-            continue
-        roots.append(root)
-    return roots
-
-
-def _is_directory(path: Path) -> bool:
-    try:
-        is_directory = path.is_dir()
-    except OSError:
-        is_directory = False
-    return is_directory
-
-
 def probe_all(grant: ScanGrant) -> ScanReport:
     """Run every registered host probe inside one bounded view of the granted locations."""
     from jiuwen_memory_entry.local.hosts.registry import HOSTS
@@ -491,7 +492,7 @@ def probe_all(grant: ScanGrant) -> ScanReport:
         return ScanReport([], [], [])
     extra = [Path(item) for item in grant.extra_dirs]
     view = PathView(
-        list(dict.fromkeys((*default_roots(), *extra))),
+        default_locations(),
         extra_roots=extra,
         depth=grant.depth,
         max_entries=grant.max_entries,
@@ -518,6 +519,7 @@ class ConnectOutcome:
     install_id: str
     state: str
     message: str = ""
+    issue: str = ""
 
 
 @contextmanager
@@ -546,22 +548,15 @@ def _installs(home: MemoryHome) -> list[Installation]:
 
 
 def _same_instance(install: Installation, result: ProbeResult) -> bool:
-    """Whether an install record is the very instance the probe found.
-
-    Records written before instances were recorded compare by their top-level
-    profile and edition; an empty field on the record's side matches anything.
-    """
-    from jiuwen_memory_entry.local.install import InstanceRef
+    """Whether the install covers this particular probed instance."""
+    from jiuwen_memory_entry.local.install import InstanceRef, covered_instances
 
     if install.host != result.host:
         return False
-    known = install.instance or InstanceRef(
-        install.host, profile=install.profile, edition=install.edition
-    )
     found = InstanceRef(
-        result.host, **{name: result.instance.get(name, "") for name in _INSTANCE_FIELDS}
+        result.host, **{name: result.instance.get(name, "") for name in INSTANCE_FIELDS}
     )
-    return known.matches(found)
+    return any(ref.matches(found) for ref in covered_instances(install))
 
 
 def _blocking_reason(
@@ -623,13 +618,21 @@ def _connect_one(
     installs: Sequence[Installation],
     grant: ScanGrant,
     confirm: Callable[[str], bool] | None,
+    *,
+    selected: bool = False,
+    http: HttpAgentTarget | None = None,
 ) -> ConnectOutcome:
     """Connect one instance unless the probe or the user's earlier decisions rule it out.
 
     A disconnect that lands while the connection is being made still wins: the
     fresh connection is undone again.
     """
-    from jiuwen_memory_entry.local.install import connect
+    from jiuwen_memory_entry.local.install import (
+        STATE_DISCONNECTED,
+        InstanceRef,
+        connect,
+        covered_instances,
+    )
 
     key = instance_key(result.host, result.instance)
     if result.state != "found":
@@ -641,22 +644,37 @@ def _connect_one(
             key, result.host, install_id,
             "skipped" if reason == "connected" else "dismissed", message,
         )
-    connected = connect(
-        home,
-        result.host,
-        profile=result.instance.get("profile", ""),
-        edition=result.instance.get("edition", ""),
-        scope=result.instance.get("scope", ""),
-        project_root=result.instance.get("project_root", ""),
-        hooks=None,
-        capture=None,
-        confirm=confirm,
-    )
+    if http is not None:
+        connected = http.connect(home, result)
+    else:
+        options = {}
+        if selected and result.instance.get("config_root"):
+            ref = InstanceRef(result.host, **result.instance)
+            options["expected_root"] = ref.config_root
+            previous = max(
+                (i for i in installs
+                 if i.state == STATE_DISCONNECTED and covered_instances(i) == (ref,)),
+                key=lambda i: i.created_at, default=None,
+            )
+            if previous:
+                options["reconnect_id"] = previous.install_id
+        connected = connect(
+            home,
+            result.host,
+            profile=result.instance.get("profile", ""),
+            edition=result.instance.get("edition", ""),
+            scope=result.instance.get("scope", ""),
+            project_root=result.instance.get("project_root", ""),
+            hooks=None,
+            capture=None,
+            confirm=confirm,
+            **options,
+        )
     outcome = ConnectOutcome(
-        key, result.host, connected.install_id, connected.state, connected.message
+        key, result.host, connected.install_id, connected.state, connected.message, connected.issue
     )
     if connected.state == "complete" and key in _dismissed_keys(home):
-        return _disconnect_again(home, outcome)
+        return _disconnect_again(home, outcome, http=http)
     return outcome
 
 
@@ -665,14 +683,19 @@ def _dismissed_keys(home: MemoryHome) -> frozenset[str]:
         return frozenset(load_scan_grant(home).dismissed)
 
 
-def _disconnect_again(home: MemoryHome, outcome: ConnectOutcome) -> ConnectOutcome:
+def _disconnect_again(
+    home: MemoryHome, outcome: ConnectOutcome, *, http: HttpAgentTarget | None = None
+) -> ConnectOutcome:
     """Undo a connection the user dismissed while it was being made."""
     from jiuwen_memory_entry.local.install import disconnect
 
     undone = "the user disconnected this instance while it was being connected"
     failure = ""
     try:
-        disconnect(home, outcome.install_id)
+        if http is None:
+            disconnect(home, outcome.install_id)
+        else:
+            http.disconnect(home, outcome.install_id)
     except Exception as exc:  # noqa: BLE001 - reported in the outcome
         failure = f"{type(exc).__name__}: {exc}"
     if failure:
@@ -700,6 +723,7 @@ def _record_outcomes(
     outcomes: Sequence[ConnectOutcome],
     *,
     background: bool,
+    offer_sync: bool = True,
 ) -> None:
     """Fold the outcomes into the grant's runtime state; the version does not move.
 
@@ -716,11 +740,9 @@ def _record_outcomes(
         for outcome in outcomes:
             if outcome.state == "complete":
                 failures.pop(outcome.key, None)
-                result = offered.get(outcome.key)
-                if outcome.install_id and _waits_for_sync(result) and (
-                    outcome.install_id not in pending
-                ):
-                    pending.append(outcome.install_id)
+                if offer_sync and outcome.install_id and outcome.install_id not in pending:
+                    if _waits_for_sync(offered.get(outcome.key)):
+                        pending.append(outcome.install_id)
             elif background and outcome.state in FAILED_OUTCOMES:
                 count = failures.get(outcome.key, 0) + 1
                 if count >= MANUAL_AFTER_FAILURES:
@@ -742,6 +764,8 @@ def connect_results(
     *,
     confirm: Callable[[str], bool] | None = None,
     background: bool = False,
+    selected: bool = False,
+    http: HttpAgentTarget | None = None,
 ) -> list[ConnectOutcome]:
     """Connect scanned instances one by one; one failure never stops the rest.
 
@@ -751,30 +775,61 @@ def connect_results(
     grant nothing more is connected, and an unattended run also stops once
     auto-connect is turned off.
     """
+    if selected and (background or len(results) != 1):
+        raise ValueError("one-time connection requires a single explicitly selected instance")
     outcomes: list[ConnectOutcome] = []
     for result in results:
         key = instance_key(result.host, result.instance)
-        with _writable_grant_lock(home):
-            grant = load_scan_grant(home)
-        if not grant.allowed:
-            outcomes.append(
-                ConnectOutcome(key, result.host, "", "skipped", "scan is not allowed")
-            )
-            continue
-        if background and not grant.auto_connect:
-            outcomes.append(
-                ConnectOutcome(key, result.host, "", "skipped", "auto-connect is off")
-            )
-            continue
-        installs = _installs(home)
         try:
-            outcomes.append(_connect_one(home, result, installs, grant, confirm))
+            with ExitStack() as locks:
+                try:
+                    locks.enter_context(instance_lock(home, key))
+                except ConflictError as exc:
+                    state = "skipped" if background else "incomplete"
+                    outcomes.append(ConnectOutcome(key, result.host, "", state, str(exc)))
+                    continue
+                grant = load_scan_grant(home)
+                if not (grant.allowed or selected) or (background and not grant.auto_connect):
+                    reason = "scan is not allowed" if not grant.allowed else "auto-connect is off"
+                    outcomes.append(ConnectOutcome(key, result.host, "", "skipped", reason))
+                    continue
+                installs = _installs(home)
+                if selected and result.state == "found":
+                    previous = _blocking_reason(installs, result, grant)[0]
+                    if previous in {"ignored", "disconnected"}:
+                        include_instance(home, key, disconnected=previous == "disconnected")
+                        grant = load_scan_grant(home)
+                outcomes.append(
+                    _connect_one(
+                        home, result, installs, grant, confirm, selected=selected, http=http,
+                    )
+                )
         except Exception as exc:
             outcomes.append(
                 ConnectOutcome(key, result.host, "", "incomplete", f"{type(exc).__name__}: {exc}")
             )
-    _record_outcomes(home, results, outcomes, background=background)
+    _record_outcomes(home, results, outcomes, background=background, offer_sync=http is None)
     return outcomes
+
+
+@contextmanager
+def instance_lock(home: MemoryHome, key: str):
+    """Serialize a Portal operation with CLI and periodic scans of the same instance."""
+    home.run_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    path = home.run_dir / f"agent-{digest}.lock"
+    held = getattr(_held_locks, "instances", None)
+    if held is None:
+        held = _held_locks.instances = set()
+    if path in held:
+        yield
+        return
+    with file_lock(path, timeout=30, conflict_message="another operation is updating this client"):
+        held.add(path)
+        try:
+            yield
+        finally:
+            held.remove(path)
 
 
 def _dismiss(home: MemoryHome, keys: Iterable[str]) -> None:
@@ -798,7 +853,7 @@ def dismiss_instance(home: MemoryHome, host: str, instance: dict) -> None:
     _dismiss(home, (instance_key(host, instance),))
 
 
-def include_instance(home: MemoryHome, key: str) -> None:
+def include_instance(home: MemoryHome, key: str, *, disconnected: bool = False) -> None:
     """Make an ignored instance — dismissed or needing manual action — eligible again.
 
     The key is remembered as included, so an install the user disconnected
@@ -806,7 +861,7 @@ def include_instance(home: MemoryHome, key: str) -> None:
     """
     with _writable_grant_lock(home):
         grant = load_scan_grant(home)
-        if key not in grant.dismissed and key not in grant.manual:
+        if not disconnected and key not in grant.dismissed and key not in grant.manual:
             return
         included = grant.included if key in grant.included else (*grant.included, key)
         save_scan_grant(

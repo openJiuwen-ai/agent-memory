@@ -21,13 +21,21 @@ def test_grant_version_changes_but_identity_is_stable(tmp_path):
     assert changed.roots == (str(tmp_path / "other"),)
 
 
-def test_access_rejects_symlink_escape_and_records_it(tmp_path):
+def test_access_rejects_symlink_escape_and_records_it(tmp_path, link_directory):
     root = tmp_path / "root"
     root.mkdir()
-    outside = tmp_path / "outside.txt"
+    outside = tmp_path / "outside" / "secret.txt"
+    outside.parent.mkdir()
     outside.write_text("secret", encoding="utf-8")
     link = root / "link.txt"
-    os.symlink(outside, link)
+    try:
+        os.symlink(outside, link)
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+        alias = root / "external"
+        link_directory(outside.parent, alias)
+        link = alias / outside.name
     grant = new_grant([str(root)], types={"fact"}, target_space="init")
     access = SourceAccess(grant)
     with pytest.raises(AccessDenied):

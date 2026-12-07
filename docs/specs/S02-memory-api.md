@@ -5,8 +5,8 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-02 |
-| 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/entry/F05-personal-memory-portal.md |
+| 最近一次修订日期 | 2026-12-07 |
+| 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
 ## 对话消息角色
@@ -98,7 +98,7 @@ snapshot 检查成员和来源，不冻结正文，详情仍需重新读取。
 | 参数 | 匹配对象 | 空字符串的含义 |
 |---|---|---|
 | source | system_metadata.source_app | 未标注来源 |
-| agent | scope.agent，agent_label 仅作显示名 | 未关联 Agent |
+| agent | scope.agent，agent_label 仅作显示名 | 未指定 Agent |
 | project | system_metadata.project 优先，coords.project 兜底 | 跨项目／未标注 |
 | tier | MemoryTier.value | 不接受空串，须使用有效枚举或 None |
 | memory_class | system_metadata.memory_class，可传单个字符串或非空字符串数组，数组匹配任一分类 | 未分类 |
@@ -194,6 +194,23 @@ SDK 和 HTTP 共用定位顺序，优先使用文档根目录，其次使用实�
 | 个人评价 | `/v1/experience_rate` | `unit_id`、`choice`（`helpful`、`neutral`、`harmful`、`clear`） | 任务反馈汇总及当前用户的评价 |
 | HTTP 宿主取得页面链接 | `/portal/api/launch` | 使用原认证凭据，可带 `write_target`（`space`、`agent`、`session`）和 `experience_space` | `portal_url` |
 | 浏览器兑换会话 | `/portal/api/bootstrap` | `token`，可选 `embedded` | 普通独立页面建立 HttpOnly Cookie。iframe、跨进程共享页面和绑定经验空间的页面返回 `session_token`。共享页面另返回 `shared: true`，绑定经验空间的页面另返回 `experience_bound: true` |
+| 本机 Agent 接入 | `/v1/agent_connections` | 同源浏览器会话。`action` 可取 `status`、`scan`、`enable`、`disable`、`connect`、`disconnect` 或 `verify`。接入和断开携带卡片的 `target`，验证携带 `target: <verify_target>` | `availability`、`auto_connect`、`scanned`、`busy`、`clients` 和最近的操作结果 `issues` |
+
+接入接口属于 Portal。`availability` 为 `unsupported`（当前实例无法管理 Agent（如进程内 SDK））、`unbound`（本机服务会话未获管理授权）、`uninitialized`（可直接扫描）或 `ready`。本机管理会话返回服务目录 `service_home`。待初始化时还返回首次创建服务使用的 `document_root`。此时 `scan` 只产生本次发现结果，`connect` 和 `enable` 需要在用户确认目标目录后提交布尔值 `initialize: true`。本机常驻服务使用自己的数据目录。固定个人身份的 HTTP Portal 状态包含 `service_url`。支持单次扫描、逐个接入、验证和断开，也可通过 `enable`、`disable` 管理当前实例的定期扫描授权。开启时立即批量接入，此后服务运行期间约每 24 小时检查一次。HTTP 实例已经初始化，拒绝 `initialize: true`。其它会话按实例能力或授权返回支持清单。初始化发现服务配置已存在时返回 409，页面可重新读取状态。
+
+`scan` 对客户端配置只读，由获准管理 Agent 的用户主动发起，授权仅限本次操作。后端能够根据本机安装信息确定首次配置位置时，也可返回 `available`。创建客户端配置属于用户选择的单卡接入或已获授权的自动接入。
+
+每张卡有 `host`、`variant`、`status`、`found`、`hooks` 与服务端解析的 `target`。同名实例可带 `label` 区分。已接入且开启钩子的 Codex 还返回 `capture`。状态为 `unscanned`、`missing`、`available`、`unverified`、`connected`、`failed` 或 `disconnected`。`available` 表示已发现可配置的客户端。`connected` 表示上次接入或验证已完成握手并列出记忆读写工具。`unverified` 表示既有安装尚无验证记录。`failed` 卡片的 `issue` 说明失败原因。有 `verify_target` 的记录支持原位验证，共享安装可共用此值，单独断开的 `target` 仍为空。首次接入检查失败时，可使用扫描目标重试接入。扫描、接入和验证可以返回 `busy: true`，页面随后通过 `status` 读取结果。接入和验证核对客户端当前配置目录。断开核对安装记录并清理该记录指向的原目录。目标已失效时返回 `target_changed`。单次扫描、接入和验证均不授予定期扫描权限。
+
+接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。同名宿主配置已被占用或编辑时返回 `connect_failed:<host>:host_config_conflict`。
+
+管理操作超过总时限时，服务回收工作进程并解除 `busy`，返回 `worker_timeout`。客户端可重新扫描以确认批量操作中各项的状态。工作进程异常退出时返回 `worker_failed`。CLI 管理链接保存的客户端目录设置不可用时返回 `operator_homes_unavailable`，重新运行 `jiuwen-memory portal` 可刷新设置。
+
+HTTP 模式的 MCP 桥使用单独的回环入口 `POST /portal/agent-mcp/{status,add,search}`，目标地址是当前实例的 IPv4 或 IPv6 回环 IP 与监听端口。入口按当前 HTTP 实例核对安装令牌。`status` 验证令牌可用，`add` 接收 `content`，`search` 接收 `query`。读写使用该实例的固定个人主体，并经过已有 MemoryAPI 授权。浏览器管理凭据与安装令牌分别签发。
+
+`add` 由服务端将已认证安装记录的宿主标识（如 `codex`、`dsh`）写入 `system_metadata.source_app`。请求体只允许正文。个人记忆的 `scope.agent` 与 `system_metadata.agent_label` 保持各自语义，可留空。已有 `source_app=mcp` 的记录保留原值。
+
+桥接检查失败时采用 `connect_failed:<host>:<原因>`。原因包括目标 Python 环境缺少 SDK（`mcp_missing`）、验证方环境缺少 SDK（`mcp_verifier_missing`）、解释器无法启动（`mcp_start_failed`）、本机服务无法启动（`mcp_service_failed`）、超时（`mcp_timeout`）、握手或读写工具列表异常（`mcp_handshake_failed`）以及客户端配置与安装记录不匹配（`mcp_config_changed`）。
 
 经验接口只接受 Portal 浏览器会话。宿主签发链接时绑定经验空间，显式提供的空间名最多 128 个字符，校验后去除首尾空白。组织取自认证身份，浏览器请求不能指定 Scope。
 未绑定经验空间时，经验列表、详情和评价均返回 404。SDK 宿主可在 Portal 句柄的

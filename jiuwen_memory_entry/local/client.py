@@ -40,6 +40,12 @@ class ServiceClient:
             raise ServiceUnavailable(f"health failed: HTTP {status}")
         return body
 
+    def portal_url(self) -> str:
+        status, body = self.post("/portal/api/launch", {})
+        if status != 200 or not isinstance(body.get("portal_url"), str):
+            raise ServiceUnavailable(f"could not open Portal: HTTP {status}")
+        return body["portal_url"]
+
     def egress(self) -> list[dict]:
         status, body = self._call("GET", "/local/egress")
         if status != 200:
@@ -73,6 +79,8 @@ class ServiceClient:
     ) -> tuple[int, dict]:
         data = None
         headers = {"Accept": "application/json"}
+        if path == "/portal/api/launch":
+            headers["Origin"] = self._base
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"

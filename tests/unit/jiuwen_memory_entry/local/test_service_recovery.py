@@ -27,6 +27,7 @@ def test_stop_recovery_sets_the_runtime_event_and_joins(tmp_path):
     assert vars(service)["_recovery_thread"] is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX owner/group mode bits")
 def test_startup_repairs_modes_of_an_upgraded_data_tree(tmp_path):
     """Older installs predate the 0700 layout; the service must fix them at startup."""
     from jiuwen_memory_entry.local.service import harden_private_paths
