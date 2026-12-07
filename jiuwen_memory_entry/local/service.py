@@ -12,7 +12,6 @@ Run as ``python -m jiuwen_memory_entry.local.service <data-dir>`` (started by
 from __future__ import annotations
 
 import argparse
-import hmac
 import json
 import logging
 import os
@@ -39,9 +38,7 @@ from jiuwen_memory.api import (  # noqa: E402
     AuthenticationError,
     LocalTokenStore,
     Scope,
-    SpaceContentRole,
-    SpaceGovernanceRole,
-    SpaceMember,
+    SpaceMaintenancePort,
     Surface,
     ValidationError,
 )
@@ -67,6 +64,7 @@ from jiuwen_memory_entry.local.hooks import (  # noqa: E402
     RecallRequest,
 )
 from jiuwen_memory_entry.local.install import _install_dir, _read_record  # noqa: E402
+from jiuwen_memory_entry.local.maintenance import claim_secret  # noqa: E402
 from jiuwen_memory_entry.local.scan import (  # noqa: E402
     SCAN_CHECK_EVERY,
     SCAN_FIRST_DELAY,
@@ -167,6 +165,8 @@ class _LocalHttpServer(HttpServer):
                     return srv.local_egress(self)
                 if path == "/local/recover-admin":
                     return srv.local_recover_admin(self)
+                if path == "/local/ensure-membership":
+                    return srv.local_ensure_membership(self)
                 if path == "/local/op":
                     return srv.local_op(self)
                 if path == "/local/sync":
@@ -223,6 +223,9 @@ class _LocalHttpServer(HttpServer):
 
     def local_reload(self, handler) -> None:
         self._local_reload(handler)
+
+    def local_ensure_membership(self, handler) -> None:
+        self._local_ensure_membership(handler)
 
     def local_recover_admin(self, handler) -> None:
         self._local_recover_admin(handler)
@@ -377,43 +380,68 @@ class _LocalHttpServer(HttpServer):
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
 
-    def _local_recover_admin(self, handler) -> None:
-        """Local break-glass maintenance: same space component, no token elevation.
+    def _maintenance_secret_path(self, handler, body: dict, request_id: str):
+        """Atomically claim a local maintenance authorization file."""
+        try:
+            path = claim_secret(
+                self._service.home,
+                str(body.get("secret_id", "")),
+                str(body.get("secret", "")),
+            )
+        except ValidationError as exc:
+            handler.send(400, {"error": str(exc)}, request_id=request_id)
+            return None
+        if path is None:
+            handler.send(403, {"error": "Forbidden"}, request_id=request_id)
+            return None
+        return path
 
-        The caller proves filesystem access with a one-time 0600 secret written by the
-        CLI; the service then calls the space manager's member maintenance operation and
-        invalidates its fact cache. Deliberately not authenticated with an install token:
-        the recovering install has no space governance right by definition.
-        """
+    @staticmethod
+    def _maintenance_member(body: dict, space: str) -> Scope:
+        scope_data = dict(body["member"]["scope"])
+        scope_data["space"] = space
+        scope_data["session"] = ""
+        return Scope(**scope_data)
+
+    def _local_ensure_membership(self, handler) -> None:
+        """Local provisioning: create the space owner or add one contributor."""
         request_id = self._request_id()
         body = self._json_body(handler)
         if body is None:
             return
-        secret = str(body.get("secret", ""))
-        path = self._service.home.data_dir / "recovery.secret"
-        try:
-            expected = path.read_text(encoding="utf-8").strip()
-        except OSError:
-            expected = ""
-        if not expected or not hmac.compare_digest(secret, expected):
-            handler.send(403, {"error": "Forbidden"}, request_id=request_id)
+        path = self._maintenance_secret_path(handler, body, request_id)
+        if path is None:
             return
         try:
             org = str(body["org"])
             space = str(body["space"])
-            scope_data = dict(body["member"]["scope"])
-            # Space membership is a user/agent principal in the target space; session
-            # is a runtime dimension and is deliberately not stored in the member row.
-            scope_data["space"] = space
-            scope_data["session"] = ""
-            scope = Scope(**scope_data)
-            member = SpaceMember(
-                scope=scope,
-                content_role=SpaceContentRole.CONTRIBUTOR,
-                governance_role=SpaceGovernanceRole.MANAGER,
+            scope = self._maintenance_member(body, space)
+            result = self._service.ensure_space_membership(org, space, scope)
+            handler.send(200, result, request_id=request_id)
+        except (KeyError, TypeError, ValidationError) as exc:
+            handler.send(400, {"error": str(exc)}, request_id=request_id)
+        except Exception as exc:  # noqa: BLE001 - report, never drop the connection
+            logger.exception("ensure-membership failed")
+            handler.send(
+                500, {"error": f"{type(exc).__name__}: {exc}"}, request_id=request_id
             )
-            self._service.add_space_member(org, space, member)
+        finally:
             path.unlink(missing_ok=True)
+
+    def _local_recover_admin(self, handler) -> None:
+        """Local break-glass maintenance: explicitly grant one space manager."""
+        request_id = self._request_id()
+        body = self._json_body(handler)
+        if body is None:
+            return
+        path = self._maintenance_secret_path(handler, body, request_id)
+        if path is None:
+            return
+        try:
+            org = str(body["org"])
+            space = str(body["space"])
+            scope = self._maintenance_member(body, space)
+            self._service.recover_space_admin(org, space, scope)
             handler.send(
                 200, {"state": "complete", "space": space}, request_id=request_id
             )
@@ -424,6 +452,8 @@ class _LocalHttpServer(HttpServer):
             handler.send(
                 500, {"error": f"{type(exc).__name__}: {exc}"}, request_id=request_id
             )
+        finally:
+            path.unlink(missing_ok=True)
 
     def _local_op(self, handler) -> None:
         """Serve op show through the authenticated service so read permission applies."""
@@ -1260,7 +1290,14 @@ def _restrict(path: Path, mode: int) -> None:
 class LocalService:
     """One resident service process for a data directory."""
 
-    def __init__(self, home: MemoryHome, *, clock=time.monotonic, port: int = 0) -> None:
+    def __init__(
+        self,
+        home: MemoryHome,
+        *,
+        clock=time.monotonic,
+        port: int = 0,
+        space_maintenance: SpaceMaintenancePort | None = None,
+    ) -> None:
         from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, is_operator
 
         self.home = home
@@ -1274,6 +1311,7 @@ class LocalService:
         self._clock = clock
         self._port = port
         self._server: HttpServer | None = None
+        self._space_maintenance = space_maintenance
         self._settings: dict = {}
         self._leases: dict[str, float] = {}
         self._lock = threading.Lock()
@@ -1316,15 +1354,18 @@ class LocalService:
     def install_policy(self, security):
         return self._install_policy(security)
 
-    def add_space_member(self, org: str, space: str, member: SpaceMember) -> None:
-        api = self.api
-        manager = getattr(api, "_space", None)
-        if manager is None:
-            raise ValidationError("space manager is not assembled")
-        manager.add_member(org, space, member)
-        invalidate = getattr(api, "_invalidate_space_facts", None)
-        if callable(invalidate):
-            invalidate(org, space)
+    def recover_space_admin(self, org: str, space: str, actor: Scope) -> None:
+        maintenance = self._space_maintenance
+        if maintenance is None:
+            raise ValidationError("space maintenance capability is not assembled")
+        maintenance.recover_admin(org, space, actor)
+
+    def ensure_space_membership(self, org: str, space: str, actor: Scope) -> dict:
+        """Create the space owner or add the actor as a contributor."""
+        maintenance = self._space_maintenance
+        if maintenance is None:
+            raise ValidationError("space maintenance capability is not assembled")
+        return maintenance.ensure_membership(org, space, actor)
 
     def sync_lock_path(self, install_id: str) -> Path:
         return self.home.installs_dir / install_id / "sync.lock"
@@ -1526,6 +1567,7 @@ class LocalService:
         except BaseException:
             runtime.close(wait=True)
             raise
+        self._space_maintenance = runtime.space_maintenance
         server.portal_enabled = True
         return server
 
@@ -1850,6 +1892,7 @@ class LocalService:
             server.close(wait=True)
             self._httpd = None
             self._server = None
+            self._space_maintenance = None
 
     def _install_signals(self) -> None:
         for signum in (signal.SIGINT, signal.SIGTERM):

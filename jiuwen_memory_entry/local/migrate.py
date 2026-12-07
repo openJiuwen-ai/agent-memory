@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 import re
-import secrets
 import signal
 import time
 from dataclasses import asdict, dataclass, field
@@ -43,6 +42,7 @@ from jiuwen_memory_entry.local.install import (
     _write_record,
 )
 from jiuwen_memory_entry.local.locks import acquire_file_lock, release_file_lock
+from jiuwen_memory_entry.local.maintenance import issue_secret
 
 _LOCK_WAIT = 2.0
 
@@ -754,13 +754,6 @@ def apply_migration(
     )
 
 
-def _recovery_secret(home: MemoryHome, secret: str) -> Path:
-    path = home.data_dir / "recovery.secret"
-    path.write_text(secret + "\n", encoding="utf-8")
-    os.chmod(path, 0o600)
-    return path
-
-
 def recover_admin(home: MemoryHome, space: str, install_id: str, *, confirm) -> dict:
     """Re-grant space administration to one install after the original admin is lost."""
     record = _read_record(_install_dir(home, install_id) / "install.json")
@@ -772,23 +765,20 @@ def recover_admin(home: MemoryHome, space: str, install_id: str, *, confirm) -> 
         return {"state": "aborted"}
     actor = Scope(**record["actor"])
     discovery = discovery_module.ensure_service(home)
-    secret = secrets.token_urlsafe(32)
-    path = _recovery_secret(home, secret)
-    try:
+    with issue_secret(home) as maintenance:
         # The service calls the space component's add_member on the same KV store it
         # assembled; a direct SQLite edit could target a different store than
         # space.default resolved at runtime.
         status, body = ServiceClient(discovery, "").post(
             "/local/recover-admin",
             {
-                "secret": secret,
+                "secret_id": maintenance.secret_id,
+                "secret": maintenance.value,
                 "org": actor.org,
                 "space": space,
                 "member": {"scope": asdict(actor)},
             },
         )
-    finally:
-        path.unlink(missing_ok=True)
     if status != 200:
         raise MigrationError(
             f"recover-admin failed: HTTP {status} {body.get('error', '')}"

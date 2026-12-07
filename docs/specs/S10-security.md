@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-02 |
+| 最近一次修订日期 | 2026-12-07 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -275,6 +275,10 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
 - 边界：同一系统账号可读 `installs/*/token`，因此令牌不防同账号冒充；它解决的是
   「记忆不属于某个 Agent 进程」与按安装归属写入，而不是多用户隔离。`/local/health` 无认证
   （只回显 nonce 与数据目录，供发现/探活），`/local/status` 需要令牌。
+- `${data_dir}/maintenance/*.secret` 与令牌文件受同一系统账号文件权限保护，同样不防同账号
+  冒充。它是一次性本地管理授权，不是跨用户认证因子。服务只接受普通 0600 文件并在变更前
+  原子领取；`ensure-membership` 的已有空间路径不授予 manager，缺失空间可登记首个 owner；
+  `recover-admin` 是独立 break-glass 路径，可授予 manager 并写审计。
 - 兼容：不在模板中配置 `authenticator.default: local_token` 的部署不加载该认证器，既有
   API Key / dev / trusted 认证不受影响。
 

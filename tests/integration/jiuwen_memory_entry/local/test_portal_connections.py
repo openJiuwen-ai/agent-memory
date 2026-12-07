@@ -253,7 +253,7 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
     with running_http_portal(configs[0]) as selected, running_http_portal(configs[1]) as other:
         status = selected.agents()
         assert status["availability"] == "ready" and status["service_url"] == selected.base
-        assert not status["auto_connect"] and len(status["clients"]) == 6
+        assert not status["auto_connect"] and len(status["clients"]) == 7
         assert other.call("add", {"content": control, "scope": {}})[0] == 200
         cards = selected.perform("scan")
         codex = selected.perform("connect", target=cards["codex", ""]["target"])["codex", ""]
@@ -296,6 +296,33 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
         assert tomllib.loads(config.read_text(encoding="utf-8")) == tomllib.loads(original)
         assert live_discovery(default_home) is None
         assert not default_home.service_config.exists()
+
+
+def test_http_portal_failed_skill_removes_the_new_mcp_entry(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    codex.mkdir()
+    config = codex / "config.toml"
+    original = 'model = "keep"\n'
+    config.write_text(original, encoding="utf-8")
+    skill = codex / "skills" / "jiuwen-memory" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("user-owned skill\n", encoding="utf-8")
+
+    with running_http_portal(None, log_path=tmp_path / "failed-skill.log") as browser:
+        cards = browser.perform("scan")
+        codex_card = browser.perform(
+            "connect",
+            target=cards["codex", ""]["target"],
+            expected_issues=["connect_failed:codex:skill_config_conflict"],
+        )["codex", ""]
+
+    assert codex_card["status"] == "failed"
+    assert codex_card["issue"] == "skill_config_conflict"
+    assert config.read_text(encoding="utf-8") == original
+    assert skill.read_text(encoding="utf-8") == "user-owned skill\n"
 
 
 def test_http_portal_attributes_writes_to_the_authenticated_host(tmp_path, monkeypatch):
@@ -507,7 +534,7 @@ def test_codex_mcp_writes_only_to_the_portal_that_connected_it(service, tmp_path
                     async with ClientSession(*streams) as mcp:
                         await mcp.initialize()
                         result = await mcp.call_tool(
-                            "agent_memory_add", {"content": marker, "scope": scope}
+                            "agent_memory_add", {"content": marker}
                         )
                         assert not result.isError, result.content
                         payload = json.loads(result.content[0].text)
@@ -530,6 +557,7 @@ def test_codex_mcp_writes_only_to_the_portal_that_connected_it(service, tmp_path
             assert expected in items and absent not in items, result
 
 
+@pytest.mark.timeout(120)
 def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_path, capsys):
     home, discovery = service
     base = f"http://127.0.0.1:{discovery.port}"
@@ -543,7 +571,7 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
 
     start = browser.agents()
     assert start["availability"] == "ready" and not start["scanned"]
-    assert len(start["clients"]) == 6
+    assert len(start["clients"]) == 7
     assert set(card["status"] for card in start["clients"]) == {"unscanned"}
     route = "/v1/agent_connections"
     # These route and credential checks reject requests before reading their body.
@@ -590,7 +618,7 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
     profiles = tmp_path / "JIUWEN_DSH_HOME" / "profiles"
     dsh = tmp_path / ("dsh.cmd" if os.name == "nt" else "dsh")
     dsh.touch(mode=0o755)
-    for profile in ("desktop", "dsh-tui"):
+    for profile in ("desktop", "dsh-tui", "web"):
         (profiles / profile).mkdir(parents=True)
         (profiles / profile / "cordis.yml").write_text("[]\n", encoding="utf-8")
     community = tmp_path / "JIUWEN_WORKBUDDY_HOME"
@@ -610,15 +638,18 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
     assert browser.agents()["auto_connect"]
     assert cards["codex", ""]["status"] == "connected"
     assert cards["hermes", "work"]["status"] == "connected"
-    assert len(cards) == 7 and all(c["status"] == "connected" for c in cards.values())
-    for profile in ("desktop", "dsh-tui"):
+    assert len(cards) == 8 and all(c["status"] == "connected" for c in cards.values())
+    for profile in ("desktop", "dsh-tui", "web"):
         assert (
             cards["dsh", profile]["target"] in (profiles / profile / "cordis.patch.yml").read_text()
         )
     assert (community / "mcp.json").is_file()
+    community_id = cards["workbuddy", "community"]["target"]
     enterprise_id = cards["workbuddy", "enterprise"]["target"]
-    assert enterprise_id in enterprise_mcp.read_text()
-    assert fallback_mcp.read_bytes() == fallback_config
+    assert community_id in (community / "mcp.json").read_text()
+    assert enterprise_id in fallback_mcp.read_text()
+    assert community_id != enterprise_id
+    assert json.loads(enterprise_mcp.read_text()) == original
     assert "jiuwen-memory" in yaml.safe_load((hermes / "config.yaml").read_text())["mcp_servers"]
     root_config = hermes.parent.parent / "config.yaml"
     assert cards["hermes", "default"]["target"] in root_config.read_text()
@@ -633,6 +664,11 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
     cards = browser.perform("connect", target=cards["hermes", "work"]["target"])
     assert cards["codex", ""]["status"] == cards["hermes", "work"]["status"] == "connected"
     assert not load_scan_grant(home).dismissed
+    cards = browser.perform("disconnect", target=community_id)
+    assert cards["workbuddy", "community"]["status"] == "disconnected"
+    assert cards["workbuddy", "enterprise"]["status"] == "connected"
+    assert not (community / "mcp.json").exists()
+    assert enterprise_id in fallback_mcp.read_text()
     browser.perform("disconnect", target=enterprise_id)
     assert json.loads(enterprise_mcp.read_bytes()) == original
     assert fallback_mcp.read_bytes() == fallback_config

@@ -1587,7 +1587,7 @@ def test_portal_uses_existing_authentication_and_requires_same_origin(http_endpo
     assert status == 404
     status, clients = browser.call("agent_connections", {"action": "status"})
     assert status == 200 and clients["availability"] == "unsupported"
-    assert "service_home" not in clients and len(clients["clients"]) == 6
+    assert "service_home" not in clients and len(clients["clients"]) == 7
     assert browser.call("agent_connections", {"action": "enable", "initialize": True})[0] == 403
     assert browser.call("list", personal_list(), origin="http://evil.test")[0] == 404
     assert browser.call("admin_get", {})[0] == 404
@@ -1668,7 +1668,7 @@ def test_personal_http_portal_targets_its_bound_listener(tmp_path, monkeypatch, 
         code, catalog = browser.call("agent_connections", {"action": "status"})
         assert code == 200 and catalog["availability"] == "ready"
         assert catalog["service_url"] == base_url and not catalog["auto_connect"]
-        assert len(catalog["clients"]) == 6
+        assert len(catalog["clients"]) == 7
         assert not default_home.exists() and not memory_home.exists()
         denied, _ = browser.call("agent_connections", {"action": "scan"}, origin="http://elsewhere")
         assert denied == 404
@@ -1677,7 +1677,7 @@ def test_personal_http_portal_targets_its_bound_listener(tmp_path, monkeypatch, 
         )
         code, catalog = browser.call("agent_connections", {"action": "status"})
         assert code == 200 and catalog["availability"] == "unbound"
-        assert len(catalog["clients"]) == 6
+        assert len(catalog["clients"]) == 7
         assert browser.call("agent_connections", {"action": "scan"})[0] == 403
     finally:
         httpd.shutdown()

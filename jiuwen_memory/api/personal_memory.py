@@ -35,8 +35,8 @@ from jiuwen_memory.retrieval.types import DisclosureLevel, RetrievalResult
 
 from .memory_api import MemoryAPI
 
-
 _PERSONAL_PORTAL = "personal.portal"
+PERSONAL_PROJECT_SPACE = "personal.project_space"
 
 
 def portal_owns_collective_scope(scope: Scope, security: RequestSecurityContext) -> bool:

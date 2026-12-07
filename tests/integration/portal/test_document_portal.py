@@ -350,6 +350,62 @@ def personal_search(query, *, source=None, top_k=10):
     }
 
 
+@requires_shared_portal
+def test_project_bound_portal_reads_multiple_authors_through_real_entrypoint(tmp_path):
+    from jiuwen_memory.api import SpaceSpec
+
+    auth = build_dev_authenticator(identities={
+        "alice": {"actor": {"org": "local", "user": "alice"}, "role": "root"},
+        "first": {"actor": {"org": "local", "agent": "first"}, "role": "root"},
+        "second": {"actor": {"org": "local", "agent": "second"}, "role": "root"},
+    })
+
+    def security(credential):
+        return new_request_context(
+            auth.authenticate(Credentials(api_key=credential)), surface=Surface.SDK,
+        )
+
+    async def run():
+        provider = AgentMemoryMemoryProvider(
+            config_dict=document_config(tmp_path), security_provider=lambda: security("alice"),
+        )
+        try:
+            await provider.initialize(
+                user_id="alice", scope_id="local", space="project", agent_id="portal",
+            )
+            api = provider.runtime.api
+            project = Scope(org="local", space="project")
+            api.create_space(
+                SpaceSpec(
+                    org=project.org,
+                    space=project.space,
+                    owner=Scope(org=project.org, agent="first"),
+                ),
+                security=security("first"),
+            )
+            await asyncio.to_thread(
+                api.add, "first shared project memory", project, security=security("first"),
+                system_metadata={"project": "project"},
+            )
+            await asyncio.to_thread(
+                api.add, "second shared project memory", project, security=security("second"),
+                system_metadata={"project": "project"},
+            )
+
+            link = await provider.open_portal()
+            assert link, provider.portal_status
+            browser = await asyncio.to_thread(Browser, link)
+            status, page = await asyncio.to_thread(browser.call, "list", personal_list())
+            assert status == 200, page
+            assert {memory_content(item) for item in page["items"]} == {
+                "first shared project memory", "second shared project memory",
+            }
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(run())
+
+
 def record_target(unit):
     return {"scope": unit["scope"], "unit_id": unit["id"]}
 
@@ -385,7 +441,7 @@ def test_personal_sdk_portal_cannot_manage_a_separate_service(
             assert browser.shared == shared
             status, data = browser.call("agent_connections", {"action": "status"})
             assert status == 200 and data["availability"] == "unsupported"
-            assert "service_home" not in data and len(data["clients"]) == 6
+            assert "service_home" not in data and len(data["clients"]) == 7
             assert browser.call("agent_connections", {"action": "scan"})[0] == 403
         finally:
             await provider.shutdown()

@@ -55,6 +55,7 @@ def test_catalog_before_and_after_scan(home, tmp_path, monkeypatch):
         ("codex", ""),
         ("dsh", "desktop"),
         ("dsh", "dsh-tui"),
+        ("dsh", "web"),
         ("hermes", "default"),
         ("workbuddy", "community"),
         ("workbuddy", "enterprise"),
@@ -67,9 +68,10 @@ def test_catalog_before_and_after_scan(home, tmp_path, monkeypatch):
     assert all(c["status"] == "missing" and not c["target"] for c in client_cards(snapshot, []))
     (tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop").mkdir(parents=True)
     snapshot = portal_agents.run_action(home, "scan", "")["snapshot"]
-    desktop, terminal = [c for c in client_cards(snapshot, []) if c["host"] == "dsh"]
+    desktop, terminal, web = [c for c in client_cards(snapshot, []) if c["host"] == "dsh"]
     assert desktop["status"] == "available" and desktop["target"] and not desktop["hooks"]
     assert terminal["status"] == "missing" and not terminal["target"]
+    assert web["status"] == "missing" and not web["target"]
     assert not read_snapshot(home) and not (home.root / "scan.json").exists()
     assert not list(home.installs_dir.glob("*/install.json"))
 
@@ -92,11 +94,13 @@ def test_workbuddy_user_data_enables_only_its_edition(home, tmp_path, edition, e
     marker.touch()
     result = portal_agents.run_action(home, "scan", "")
     cards = {
-        c["variant"]: c for c in client_cards(result["snapshot"], []) if c["host"] == "workbuddy"
+        c["variant"]: c
+        for c in client_cards(result["snapshot"], [])
+        if c["host"] == "workbuddy"
     }
     assert cards[edition]["status"] == "available" and cards[edition]["target"]
     other = "enterprise" if edition == "community" else "community"
-    assert cards[other]["status"] == "missing"
+    assert cards[other]["status"] == "missing" and not cards[other]["target"]
     assert not (community / "mcp.json").exists() and not (enterprise / "mcp.json").exists()
 
 
@@ -296,6 +300,7 @@ def test_legacy_shared_dsh_install_cannot_disconnect_a_sibling():
     assert [(c["variant"], c["status"], c["target"], c["verify_target"]) for c in cards] == [
         ("desktop", "unverified", None, "old-dsh"),
         ("dsh-tui", "unverified", None, "old-dsh"),
+        ("web", "unverified", None, "old-dsh"),
     ]
 
 
@@ -478,4 +483,4 @@ def test_legacy_dsh_single_profile_remains_independent_after_disconnect(tmp_path
         for p in ("desktop", "dsh-tui")
     ]}
     rows = [c for c in client_cards(snapshot, [removed]) if c["host"] == "dsh"]
-    assert [row["status"] for row in rows] == ["disconnected", "available"]
+    assert [row["status"] for row in rows] == ["disconnected", "available", "missing"]

@@ -14,6 +14,7 @@ from jiuwen_memory_entry.local.hosts import (
     atomic_host_text,
     configured_host_home,
 )
+from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text
 from jiuwen_memory_entry.local.locks import file_lock
 
 EVENTS = ("UserPromptSubmit", "Stop")
@@ -108,6 +109,7 @@ class CodexWriter:
             path.with_name("config.toml.lock"), timeout=10.0,
             conflict_message="another process is modifying the Codex config",
         ):
+            before = read_text(path)
             created = not path.exists()
             doc = _config_document(path)
             new_parent = "mcp_servers" not in doc
@@ -140,6 +142,8 @@ class CodexWriter:
                     else:
                         server[name] = value
                 _save_config(path, doc)
+            after = read_text(path) or ""
+        snapshot = FileSnapshot(path, before, after, path.with_name("config.toml.lock"))
         entry = EntryRef(
             path=path,
             section=MCP_SECTION,
@@ -150,6 +154,7 @@ class CodexWriter:
                 "entry": launch,
                 "new_parent": new_parent,
             },
+            snapshots=(snapshot,),
         )
         return entry, current is None
 
@@ -245,6 +250,7 @@ class CodexHookWriter:
             timeout=10.0,
             conflict_message="another process is modifying the Codex hooks file",
         ):
+            before = read_text(path)
             created = not path.exists()
             data = _read(path)
             hooks = data.setdefault("hooks", {})
@@ -265,6 +271,12 @@ class CodexHookWriter:
                     EntryRef(
                         path=path, section=f"hooks.{event}", value=entry, raw=command,
                         layer="hook", created_file=created,
+                        snapshots=(
+                            FileSnapshot(
+                                path, before, json.dumps(data, indent=2) + "\n",
+                                path.with_name("hooks.json.lock"),
+                            ),
+                        ),
                     )
                 )
             _atomic(path, data)

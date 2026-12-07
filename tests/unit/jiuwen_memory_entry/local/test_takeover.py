@@ -342,6 +342,7 @@ def test_takeover_disable_and_restore_roundtrip(own_memory, home):
             "raw": "",
             "layer": "mcp",
             "created_file": False,
+            "created_dirs": [],
         }
     }, "the original value travels with the entry"
     assert len(prompts) == 1 and "not deleted" in prompts[0], (

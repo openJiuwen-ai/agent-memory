@@ -43,12 +43,20 @@ def tool_schemas(
     include_governance: bool = False,
     include_io: bool = False,
     hooks: bool = False,
+    local_default_scope: dict | None = None,
 ) -> list[dict]:
     """Agent-facing tool schemas for the continuity surface.
 
     ``continuity_relation`` only exists in role mode (D2); the source-governance tools are
     admin-only and stay out of the agent list unless ``include_governance`` is passed (D4).
     """
+    local_scope_notice = ""
+    if local_default_scope is not None:
+        local_scope_notice = (
+            f" This local installation is fixed to org={local_default_scope['org']}, "
+            f"space={local_default_scope['space']}. Scope is managed automatically and is "
+            "not a tool input."
+        )
     specs = [
         (
             "continuity_task",
@@ -65,7 +73,8 @@ def tool_schemas(
                 if hooks
                 else "Start a task by checking its background first; after reaching a "
                 "conclusion, save it with add."
-            ),
+            )
+            + local_scope_notice,
         ),
     ]
     if mode == "role":
@@ -75,7 +84,8 @@ def tool_schemas(
             RelationRecord,
             "Register or review a relation between committed MemoryRefs. Unknown model output "
             "stays candidate. Confirm with evidence; revoke with a new revision. To review "
-            "a contradiction supply conflict_kind, resolution and resolution_reason.",
+            "a contradiction supply conflict_kind, resolution and resolution_reason."
+            + local_scope_notice,
         ))
     if include_io:
         specs.append(
@@ -85,7 +95,8 @@ def tool_schemas(
                 str,
                 "Write one memory entry. With continuity {task_id, binding_id, event_id} the "
                 "write joins that task; a 409 receipt keeps operation_id/refs/status so an "
-                "unknown result can be recovered instead of rewritten.",
+                "unknown result can be recovered instead of rewritten."
+                + local_scope_notice,
             )
         )
         specs.append(
@@ -93,25 +104,33 @@ def tool_schemas(
                 "search",
                 "query",
                 str,
-                "Search memories. Pass context.scope and optionally task_id/duty/top_k for a "
-                "continuity-scoped view.",
+                (
+                    "Search memories in this local installation; optionally pass "
+                    "task_id/duty/top_k for a continuity-scoped view."
+                    + local_scope_notice
+                    if local_default_scope is not None
+                    else "Search memories. Pass context.scope and optionally task_id/duty/top_k "
+                    "for a continuity-scoped view."
+                ),
             )
         )
     out = []
     for verb, arg, dto, description in specs:
         if verb in {"add", "search"}:
-            out.append(_io_schema(verb, description))
+            out.append(_io_schema(verb, description, local=local_default_scope is not None))
             continue
-        properties = {
-            "scope": {
+        properties = {}
+        required = []
+        if local_default_scope is None:
+            properties["scope"] = {
                 "type": "object",
                 "properties": {"org": {"type": "string"}, "space": {"type": "string"}},
                 "required": ["org", "space"],
                 "additionalProperties": False,
-            },
-            arg: _schema(dto),
-        }
-        required = ["scope", arg]
+            }
+            required.append("scope")
+        properties[arg] = _schema(dto)
+        required.append(arg)
         if verb == "continuity_relation":
             properties["expected_revision"] = {"type": "integer", "minimum": 0}
             required.append("expected_revision")
@@ -129,6 +148,19 @@ def tool_schemas(
         )
     # continuity_recover has no required business payload: optional recovery reconciles an
     # unknown write acknowledgment; omitting it rebuilds graph projections.
+    recover_properties = {}
+    recover_required = []
+    if local_default_scope is None:
+        recover_properties["scope"] = {
+            "type": "object",
+            "properties": {"org": {"type": "string"}, "space": {"type": "string"}},
+            "required": ["org", "space"],
+            "additionalProperties": False,
+        }
+        recover_required.append("scope")
+    recover_properties["recovery"] = {
+        "anyOf": [{"type": "null"}, _schema(ContinuityRecovery)]
+    }
     out.append(
         {
             "name": "agent_memory_continuity_recover",
@@ -137,19 +169,12 @@ def tool_schemas(
                 "an unknown/partial write acknowledgment via a ContinuityRecovery payload. "
                 "Do not invent new IDs when a write is unknown; recover against the saved "
                 "references first."
+                + local_scope_notice
             ),
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "scope": {
-                        "type": "object",
-                        "properties": {"org": {"type": "string"}, "space": {"type": "string"}},
-                        "required": ["org", "space"],
-                        "additionalProperties": False,
-                    },
-                    "recovery": {"anyOf": [{"type": "null"}, _schema(ContinuityRecovery)]},
-                },
-                "required": ["scope"],
+                "properties": recover_properties,
+                "required": recover_required,
                 "additionalProperties": False,
             },
         }
@@ -196,7 +221,7 @@ def tool_schemas(
     return out
 
 
-def _io_schema(verb: str, description: str) -> dict:
+def _io_schema(verb: str, description: str, *, local: bool = False) -> dict:
     scope = {
         "type": "object",
         "properties": {"org": {"type": "string"}, "space": {"type": "string"}},
@@ -206,7 +231,6 @@ def _io_schema(verb: str, description: str) -> dict:
     if verb == "add":
         properties = {
             "content": {"type": "string"},
-            "scope": scope,
             "continuity": {
                 "type": "object",
                 "properties": {
@@ -218,22 +242,27 @@ def _io_schema(verb: str, description: str) -> dict:
                 "additionalProperties": False,
             },
         }
-        required = ["content", "scope"]
+        required = ["content"]
+        if not local:
+            properties["scope"] = scope
+            required.append("scope")
     else:
         properties = {
             "query": {"type": "string"},
-            "context": {
-                "type": "object",
-                "properties": {"scope": scope},
-                "required": ["scope"],
-                "additionalProperties": False,
-            },
             "task_id": {"type": "string"},
             "duty": {"anyOf": [{"type": "string"}, {"type": "array",
                                                      "items": {"type": "string"}}]},
             "top_k": {"type": "integer", "minimum": 1},
         }
-        required = ["query", "context"]
+        required = ["query"]
+        if not local:
+            properties["context"] = {
+                "type": "object",
+                "properties": {"scope": scope},
+                "required": ["scope"],
+                "additionalProperties": False,
+            }
+            required.append("context")
     return {
         "name": f"agent_memory_{verb}",
         "description": description,

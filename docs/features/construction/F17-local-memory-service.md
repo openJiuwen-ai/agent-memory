@@ -4,9 +4,9 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-11-25 |
-| 状态 | 实现中（本机服务、hook 核心、MCP/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次接入已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
-| 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥自动发现、补齐 add/search）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（新增 Hermes、WorkBuddy 写入器，MCP 与 hook 分层）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
+| 日期 | 2026-12-07 |
+| 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
+| 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
 | 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 9 项。完整真机矩阵见「验证」 |
 | Refs | 待定 |
 
@@ -45,7 +45,7 @@
 | Codex | 0.166.0 | `UserPromptSubmit`，返回 `hookSpecificOutput.additionalContext` | `Stop`（含 `last_assistant_message`、`turn_id`，可 async）；`PostToolUse` | 用户 `hooks.json` 或 `config.toml`，需用户确认信任；`plugin_hooks` 已移除，插件不能自带 hook |
 | DSH | 0.2.2-rc.1 | Cordis 事件 `system-prompt/assemble`（waterfall），备选 `agent/pre-step` | 会话事件 `turn/end` + 本轮 `user/message`（带 `source` 区分人发与系统注入） | `dsh plugin --profile <名> add`，每个 profile 单独安装；开发者预览版 |
 | Hermes | 未安装，待选定版本 | 外部记忆插件 `MemoryProvider` 的 `prefetch`（需装插件，同一时间只能启用一个外部记忆插件） | 同一插件的 `sync_turn` | MCP：`~/.hermes/config.yaml`；插件：`~/.hermes/plugins/<名>/`，`memory.provider` 选择 |
-| WorkBuddy | 未安装，待选定版本 | 未证实（公开资料只确认 `SessionStart`、`PreCompact`） | 未证实 | MCP：社区版 `~/.workbuddy/mcp.json`；企业版用户级 优先 `~/.codebuddy/.mcp.json`，兼容 `~/.codebuddy/mcp.json` 和 `~/.codebuddy.json`，项目级 `<项目根>/.mcp.json` |
+| WorkBuddy | 待选定版本 | 未证实（公开资料只确认 `SessionStart`、`PreCompact`） | 未证实 | MCP：社区版与企业版分别写各自的用户目录 `mcp.json`；不识别旧版 `~/.codebuddy.json` |
 
 来源：Codex 为本机二进制内嵌的配置结构与事件字段，DSH 为本机 `dsh-system-prompt`、`dsh-session` 的类型定义，均未在真实会话中运行；Hermes、WorkBuddy 为 2026-11-24 公开资料检索，本机未安装，**须在选定版本上实测后定稿**。外部记忆产品的接入方式参考仓根未归档的《第三方 Agent 接入调研》，其中最接近本方案的是 Hy-Memory MemHub（共享 Core 作为唯一数据权威，宿主薄桥接）。
 
@@ -139,11 +139,11 @@ JiuwenSwarm 的记忆本来就在 agent memory 中，不需要导入。
   3. 按安装 ID 查询项目空间：200 表示已有可读访问，直接复用；403/404 时用一次性管理员直接执行创建，返回 200 或 409 均继续，409 时直接补成员，避免首次接入被“先鉴权后判断空间存在”的 403 卡死；
   4. 让运行中的服务载入新连接（见下）；
   5. 经 `GET /local/status` 用该令牌确认：服务已识别该主体、连接已启用、空间授权已生效；
-  6. 对可扫描的客户端，用即将写入的解释器、参数和安装环境启动 stdio 桥，完成 MCP 握手并确认返回 `agent_memory_search` 与 `agent_memory_add`。随后合并写入宿主配置（MCP 与 hook），回读核对实际生效的启动设置。MCP SDK 随基础包安装。
+  6. 对可扫描的客户端，用即将写入的解释器、参数和安装环境启动 stdio 桥，完成 MCP 握手并确认返回 `agent_memory_search` 与 `agent_memory_add`。随后按 MCP、Skill、hook 三层依次合并写入宿主配置，每层回读成功就立即记录归属。MCP SDK 与共享 Skill 资产随基础包安装。
 - 安装记录只是进度缓存，**不是真相来源**：重跑时每一步都以实际状态为准，即使某步的副作用已经发生、进度还没记上，也能识别并接着做。`disconnect` 同样按安装 ID 查找并清理所有副作用，不依赖安装记录是否完整。
-- 只有第 6 步全部写入并回读成功，才报告"连接完成"。任一步失败都返回"未完成，可重试"；宿主配置放在最后写，保证 hook 装上时连接一定可用。
+- 只有第 6 步的 MCP 与 Skill 层全部写入并回读成功，才报告"连接完成"；可选的 hook 层失败时，已经验证成功的 MCP/Skill 仍保留归属记录，后续 `disconnect` 可以清理，连接结果返回"未完成，可重试"。
 - 合并写入是硬要求：例如用户 `~/.codex/hooks.json` 已有其他工具注册的 8 个事件，不得覆盖。
-- 写入 MCP 和 Hook 配置后分别保存条目归属。重试失败时撤回本次新增项。已有连接只在本次检查确认异常时更新验证结果。断开按安装记录中的原路径清理。配置文件已经删除视为清理完成，用户改过的条目予以保留。DSH 的插件卸载和查询也使用原安装目录。
+- 写入 MCP、Skill 和 Hook 配置后分别保存条目归属。每层以 `merge + verify` 为事务：验证失败先恢复该层写入前的文件快照，再只清理本次新增的 DSH profile 或 Hermes plugin 等进程内副作用；不能用条目回滚代替快照恢复，以免重连时删除原配置。MCP 验证成功立即 checkpoint，后续层失败时只撤回当前失败层。已有连接只在本次检查确认异常时更新验证结果。断开按 Skill/Hook 后 MCP 的顺序按原路径清理。配置文件已经删除视为清理完成，用户改过的条目予以保留。DSH 的插件卸载和查询也使用原安装目录。
 - 接入和断开写回安装记录时，在安装设置锁内重读记录并更新本次涉及的字段，保留期间修改的同步策略和授权。
 - Codex 按 TOML 键识别服务。WorkBuddy 对 JSONC 只改目标成员，保留相邻注释；旧记录缺少配置快照时，按原启动命令、参数与安装身份核对。写回已有配置文件时保留 POSIX 权限。
 - 并发保护：安装记录的创建与 `service.yaml` 的读改写共用同一文件锁，两个宿主（或同一宿主重复）同时 `connect` 不会丢连接或产生两个安装。安装记录、扫描快照与扫描授权使用各自唯一的临时文件原子发布。Windows 遇到短暂的文件共享冲突时限时重试。
@@ -272,7 +272,7 @@ JiuwenSwarm Provider 在本机模式下也调用这两个端点：Rail 传入的
   |---|---|---|---|
   | JiuwenSwarm | `prefetch` | `sync_turn` | Provider 本机连接模式，经两个端点读写 |
   | Codex | `UserPromptSubmit` → `additionalContext` | `Stop`（async）；首版不注册 `PostToolUse`（工具操作记录留待后续） | `jiuwen-memory hook codex <事件>`，只依赖标准库以压低启动耗时 |
-  | DSH | `system-prompt/assemble`，需实测是否每轮可拿到当前问题，备选 `agent/pre-step` | `turn/end` + `user/message`（只取人发的 `source`） | npm 插件，服务不在时调用 `jiuwen-memory service ensure`；锁定 DSH 版本，desktop 与 tui profile 都要安装 |
+  | DSH | `system-prompt/assemble`，需实测是否每轮可拿到当前问题，备选 `agent/pre-step` | `turn/end` + `user/message`（只取人发的 `source`） | npm 插件，服务不在时调用 `jiuwen-memory service ensure`；锁定 DSH 版本，对实际存在的受支持 profile 安装 |
 
 - hook 失败一律**不阻断对话**：召回超时返回空；写入失败记为"未确认"，不得显示为已保存。
 - Codex 自带 `memories` 功能，`connect codex` 时提示可关闭，避免两套记忆同时注入。
@@ -423,9 +423,9 @@ xwh 的 `codex/role-memory-mcp-dual-transport` 分支（`b9b2d1cd`、`4e39c533`�
 | 宿主 | MCP 写入位置 | hook 的实现 | hook 默认 | 原因 |
 |---|---|---|---|---|
 | Codex | `~/.codex/config.toml` 的 `[mcp_servers.jiuwen-memory]` | `hooks.json` 登记 `UserPromptSubmit` / `Stop` 命令（配置级） | **开** | 只改配置；0.166.0 已核实事件 |
-| DSH | profile 的 `cordis.patch.yml` 通过 `insert` 加载 `@deepseek-ai/dsh-mcp-client` | Cordis 插件（`jiuwen_memory_adapter/deepseek_harness/`） | 关 | 需安装代码插件；开发者预览版，插件接口随版本变，desktop 与 tui 两个 profile 分别安装 |
+| DSH | 已存在 profile 的 `cordis.patch.yml` 通过 `insert` 加载 `@deepseek-ai/dsh-mcp-client`；Windows 首次启动前 desktop 缺失但安装证据有效时，在确认接入后创建 desktop；Skill 写到 `~/.dsh/skills/jiuwen-memory/` | Cordis 插件（`jiuwen_memory_adapter/deepseek_harness/`） | 关 | 需安装代码插件；开发者预览版，插件接口随版本变，支持的 `dsh-tui`、`web` 按实际存在情况分别安装，缺失时不代为创建 |
 | Hermes | `~/.hermes/config.yaml` 的 MCP 段（每个 profile 一份） | `MemoryProvider` 插件 | 关 | 需安装代码插件；且 Hermes **同时只能启用一个外部记忆插件**，开启会替换用户现有的插件 |
-| WorkBuddy | 按版本探测：社区版 `~/.workbuddy/mcp.json`，企业版用户级 优先 `~/.codebuddy/.mcp.json`，兼容 `~/.codebuddy/mcp.json` 和旧版单文件 `~/.codebuddy.json`，项目级 `<项目根>/.mcp.json`；探测不到即报错，不猜 | 宿主自带 hook 配置（待实测） | 关 | 是否有"发言前""回答后"事件未证实；实测确认后可按配置级 hook 规则改为默认开 |
+| WorkBuddy | 社区版写 `~/.workbuddy/mcp.json` 与对应 Skill，企业版写 `~/.codebuddy/mcp.json` 与对应 Skill；每版独立安装，不共用令牌。不支持旧版 `~/.codebuddy.json` | 宿主自带 hook 配置（待实测） | 关 | 是否有"发言前""回答后"事件未证实；实测确认后可按配置级 hook 规则改为默认开 |
 | JiuwenSwarm | —（原生记忆插件） | 原生插件 `prefetch` / `sync_turn` | 始终开 | 现状不变 |
 
 - 用法：`connect <宿主>` 按上表默认；`--hooks` / `--no-hooks` 覆盖默认；已连接的安装用 `jiuwen-memory hooks enable|disable|status <宿主>` 切换。安装记录新增 `hooks` 字段，开关同样按安装 ID 幂等、可续做、可回滚（D5）。
@@ -436,19 +436,19 @@ xwh 的 `codex/role-memory-mcp-dual-transport` 分支（`b9b2d1cd`、`4e39c533`�
 
 **安装实例：宿主名不足以标识要接入的对象**
 
-同一宿主可能有多个实例：Hermes 的多个 profile、WorkBuddy 的社区版与企业版、企业版的用户作用域与项目作用域、DSH 的 desktop 与 tui profile。一个**安装**对应一个实例，各有自己的主体、令牌和配置条目。
+同一宿主可能有多个实例：Hermes 的多个 profile、DSH 的 `desktop` / `dsh-tui` / `web` profile，以及 WorkBuddy 的 `community` / `enterprise` 版别。一个**安装**对应一个实例，各有自己的主体、令牌和配置条目。
 
 - 安装记录新增 `instance`：`{kind, config_root, profile?, edition?, scope?, project_root?}`，其中 `config_root` 存**规范化后的真实路径**（解析符号链接），并参与安装选择。同一宿主的两个实例是两个安装，不共用凭据；旧记录缺少配置根时，从已写入的宿主配置路径恢复可唯一确定的实例，确认接入后补全记录。
 - 选择规则（`hooks`、`sync`、`disconnect` 等所有按宿主操作的命令一致）：
   - 该宿主只有一个有效安装时，可以只写宿主名；
   - 有多个时，必须用 `--install <ID>`，或用 `--profile` / `--edition` / `--scope` 唯一确定；否则报错并列出候选，不默认选第一条。
 - `connect` 按实例去重：同一实例重复 `connect` 续做原安装，不同实例新建安装。
-- Hermes 的外部记忆插件绑定**初始化它的 profile**，因此 hook 也按 profile 开关；同一 profile 内只替换该 profile 的 `memory.provider`。DSH 的两个 profile 分别是两个实例，hook 插件分别安装。 未指定 `--profile` 的 DSH 安装只覆盖当时写入的 profile，后装的另一个 profile 可单独接入。早期安装记录缺少逐项 profile 信息时，沿用共享安装的处理方式。
+- Hermes 的外部记忆插件绑定**初始化它的 profile**，因此 hook 也按 profile 开关；同一 profile 内只替换该 profile 的 `memory.provider`。DSH 未指定 profile 时覆盖当时已经存在的受支持 profile；Windows 首次启动候选明确对应缺失的 `desktop`，确认接入时才创建该 profile。`dsh-tui`、`web` 缺失时不会被代为创建。
 
 **已有安装的升级**：旧安装记录没有 `instance`，升级时按"优先保留原身份与绑定"映射，不能唯一映射时让用户选择。
 
 - Codex、JiuwenSwarm：只有默认实例，旧安装直接补上 `instance`（默认配置根），令牌、连接、任务绑定原样保留。
-- DSH：旧安装一次管理 desktop 与 tui 两个 profile。按宿主配置中实际存在本安装条目的 profile 判断：
+- DSH：旧安装按宿主配置中实际存在本安装条目的受支持 profile 判断：
   - 只有一个 profile 有条目：旧安装映射为该 profile 的实例，令牌、连接、任务绑定与该 profile 的插件条目都归它；
   - 两个都有：提示用户选择哪个 profile 继承原身份（任务绑定只能跟一个连接走），另一个 profile 新建安装，其条目改记到新安装名下；非交互环境下不升级，`status` 报告"待选择"，原安装继续按旧方式工作；
   - 都没有：同样进入"待选择"——由用户指定哪个 profile 继承原身份；非交互环境下保留旧安装不升级，显式选择后再迁移。不按顺序自动分配，因为继承关系一旦生效，令牌与任务绑定的归属无法事后纠正。
@@ -461,13 +461,15 @@ xwh 的 `codex/role-memory-mcp-dual-transport` 分支（`b9b2d1cd`、`4e39c533`�
 | 状态 | 判定 | `connect` 的行为 |
 |---|---|---|
 | 无法识别 | 找不到宿主的安装痕迹（应用目录、可执行文件、版本文件均不存在） | 报错"未检测到 WorkBuddy"，不创建任何文件 |
-| 已识别，配置文件尚未创建 | 有安装痕迹，但 MCP 配置文件还不存在（干净安装） | 按该版本的格式**新建**配置文件并写入本工具条目；回滚规则同上，文件仍只含本安装内容时才删除整个文件 |
+| 已识别，配置目录尚未创建 | Windows 安装登记等发现应用，但宿主用户目录或 profile 还不存在 | 按宿主能力处理：WorkBuddy Community 在用户确认后创建缺失用户目录；DSH 首次启动候选创建缺失的 `desktop` profile；其他缺失 profile 或无法安全创建的目标返回明确错误 |
 | 已识别，配置文件已存在 | — | 合并写入 |
 
-WorkBuddy 企业版的**用户作用域**按 `~/.codebuddy/.mcp.json`、`~/.codebuddy/mcp.json`、`~/.codebuddy.json` 的顺序选用首个已有文件。均不存在时，在已发现的企业版目录中新建 `.mcp.json`。**项目作用域**使用 `<项目根>/.mcp.json`。`~/.codebuddy.json` 的 `projects.<项目绝对路径>.mcpServers` 是最高优先级的项目覆盖；连接和校验按覆盖 > 项目 > 用户计算最终生效条目。`connect` 用 `--scope user|project`（项目作用域另需 `--project-root`）指定。WorkBuddy 配置按 JSONC 解析。
+WorkBuddy 的社区版与企业版按 edition 分开识别、接入和断开。未指定 scope 时默认用户级，写选中 edition 用户目录的 `mcp.json`；`--scope project --project-root <dir>` 写 `<dir>/.mcp.json`。Portal 不传项目路径，因此固定走用户级。未指定 edition 时，只有一版目录存在才自动选择，两版都存在时要求显式指定，不静默合并。配置按 JSONC 解析，写入只替换本安装的 server member，保留注释和其他设置。
 
 - server 名由安装 ID 的 SHA-256 摘要前八位派生，形式为 `jiuwen-memory-<摘要>`，每个安装单独登记。
-- 写入后校验**最终生效的条目**：按"`~/.codebuddy.json` 项目覆盖 > 项目 > 用户"计算，确认生效的 `jiuwen-memory-*` 条目正是本安装写入的那条。若更高优先级作用域里有同名条目，报告"已写入但被 `<作用域>` 覆盖，未生效"，`connect` 不报告完成，由用户选择改写更高优先级作用域或移除冲突条目。
+- 写入后逐个校验本次存在目标的 `mcp.json` member 和 Skill 摘要，并确认它们属于同一个安装。用户修改过同名 server、JSONC 无法解析或 Skill 内容不属于本工具时，保留现场并报告冲突，不静默覆盖。
+- Skill 的源文件、摘要、落盘内容和快照统一按原始字节处理，不经过文本换行转换；Windows 重连和回滚不得把本工具写入的 `LF` 误判为用户修改。
+- HTTP Portal 首次接入在 MCP 已 checkpoint、后续 Skill 层失败时，使用本进程 checkpoint 的快照恢复 MCP，并清除本次安装条目；客户端改用已撤销令牌的残留配置不得保留。CLI 分层重连仍保留已验证 MCP 的断开清理记录。
 
 **能力声明**：每家宿主的写入器和读取器声明自己支持哪些能力，命令按声明返回明确结果，不静默忽略。
 
@@ -718,16 +720,16 @@ jiuwen-memory scan revoke
 | 宿主 | 查看的位置 | 实例划分 | 可导入类型（按 D14 能力表） | 可接管自带记忆（见第 7 节） |
 |---|---|---|---|---|
 | Codex | `JIUWEN_CODEX_HOME` > `CODEX_HOME` > `~/.codex` | 单实例 | 长期记忆、会话 | 待实测（自带记忆默认关闭，开关位于 `config.toml`） |
-| DSH | `JIUWEN_DSH_HOME` > `DSH_HOME` > `~/.dsh`，以及 `desktop`、`dsh-tui` 两个 profile | 每个 profile 一个实例 | 会话（无内置长期记忆） | 不涉及 |
+| DSH | `JIUWEN_DSH_HOME` > `DSH_HOME` > `~/.dsh`，以及 `desktop`、`dsh-tui`、`web` 中实际存在的 profile；Windows 首次启动前 desktop 可由有效安装证据形成候选 | 每个 profile 一个实例；首次启动候选对应 desktop | 会话（无内置长期记忆） | 不涉及 |
 | Hermes | `JIUWEN_HERMES_HOME` > `HERMES_HOME` > Windows `%LOCALAPPDATA%\hermes` > `~/.hermes`，以及 `profiles/<名>/` | 每个 profile 一个实例 | `MEMORY.md`、`USER.md`；会话待实测，不可选 | 待实测（内置记忆配置项） |
-| WorkBuddy | 社区版 `JIUWEN_WORKBUDDY_HOME` > `WORKBUDDY_CONFIG_DIR` > `~/.workbuddy`。企业版可用 `JIUWEN_CODEBUDDY_HOME` 指定目录或现有配置文件，默认使用 `~/.codebuddy` 或 `~/.codebuddy.json`。项目日志位于用户追加目录下的 `.workbuddy/memory/` | 社区版和企业版各一个实例，企业版默认用户作用域 | `USER.md` 等长期记忆、项目每日日志；会话不支持 | 待实测（能否单独关闭未知） |
+| WorkBuddy | 社区版 `JIUWEN_WORKBUDDY_HOME` > `WORKBUDDY_CONFIG_DIR` > `~/.workbuddy`；企业版 `JIUWEN_CODEBUDDY_HOME` > `~/.codebuddy`。项目日志位于用户追加目录下的 `.workbuddy/memory/` 或 `.codebuddy/memory/` | 每个 edition 一个用户级实例；显式项目级接入按 edition + project root 独立识别 | `USER.md` 等长期记忆、项目每日日志；会话不支持 | 待实测（能否单独关闭未知） |
 
 - 每家的特征文件声明在宿主注册表中，以选定版本的实测结果定稿。只有目录且没有受支持的安装证据时标为"疑似"：列出供用户判断，不自动接入。
 - **Hermes 根实例**：探测到的 `profile=default` 是根实例，接入时写根 `config.yaml`（`profiles/default/config.yaml` 不是它的配置），避免默认实例与命名 profile 的配置目录混用。
 - DSH 的 `dsh` 命令只影响代码 hook 插件安装。命令缺失时，已发现的 MCP 配置仍可接入，并提示 hook 暂不可用。
-- Windows 首次启动前，DSH 桌面版和 WorkBuddy 社区版可按安装信息识别，无需匹配发行版本号。WorkBuddy 安装包的 `dataFolderName` 为 `.workbuddy` 时，才能将该安装归入社区版。DSH 终端版和 WorkBuddy 企业版各自按用户配置识别。
-- 确认接入后，WorkBuddy 社区版写入 `mcp.json`。DSH 桌面版写入 `profiles/desktop/cordis.patch.yml`，用 `insert` 新增一条由 DSH 内置 MCP 客户端加载的记忆连接。旧写法把连接的 `id` 放在补丁顶层，DSH 只会更新列表里已有的同 ID 连接，首次接入时会跳过这一条。
-- **WorkBuddy 项目日志并入用户级安装**：项目里的 `.workbuddy/memory/` 作为明确唯一 `found` 的 WorkBuddy 安装的额外来源根，进入其同步授权；多个安装均达到 `found` 时归属不唯一，不自动猜。不为每个项目新建项目作用域安装，也不往项目里写 `.workbuddy/memory`。
+- Windows 首次启动前，DSH 桌面版和 WorkBuddy 社区版可按安装信息产生扫描候选，无需匹配发行版本号。WorkBuddy 安装包的 `dataFolderName` 为 `.workbuddy` 时，才能将该安装归入社区版。扫描本身不创建配置；用户确认接入后，WorkBuddy Community 创建缺失的用户目录，DSH 创建缺失的 `desktop` profile。
+- 确认接入后，WorkBuddy 只写所选 edition 用户目录中的 `mcp.json` 和 Skill；DSH 写对应 profile 的 `cordis.patch.yml`，用 `insert` 新增一条由 DSH 内置 MCP 客户端加载的记忆连接，并写共享 Skill。首次创建 desktop 后，断开时只在该目录仍为空时清理它；宿主已生成其他文件则保留。`dsh-tui`、`web` 不会被自动创建，用户新建 profile 后可在下一次扫描中单独发现。
+- **WorkBuddy 项目日志并入对应 edition 的用户级安装**：项目里的 `.workbuddy/memory/` 加入社区版来源根，`.codebuddy/memory/` 加入企业版来源根。不为每个项目新建项目作用域安装，也不往项目里写 `.workbuddy/memory`。
 
 **5. 插件化**
 
@@ -922,7 +924,7 @@ D15 当前实现与设计核对结果：
 - `local_token` 主体规则允许 user 与 agent 同时非空（安装主体既可能是用户也可能是 agent），F04 记录了理由与「同账号不防冒充」边界。
 - 迁移测试覆盖旧配置解析、存储映射、连接与安装记录、验证失败回滚和管理权恢复。
 - `owned_tasks` 尚未从旧权限库枚举；管理权核对以任务 owner 指纹为准，不执行破坏性的 owner close 演练。`space recover-admin` 走运行中服务的空间组件维护接口（一次性本机口令，双重确认 + 本机 audit.log，不提权任何令牌），不是内核审计库；真实服务用例用"恢复后能添加成员"验证治理权。
-- DSH 写入改为调用 `dsh plugin --profile … add/list` 并以宿主列表判定连接完成；CI 无 DSH 宿主，真机两个 profile 的载荷实测仍未执行。
+- DSH Hook 写入调用 `dsh plugin --profile … add/list` 并以宿主列表判定连接完成；MCP 与 Skill 不依赖该命令。CI 无 DSH 宿主，固定 profile 集合的真机载荷实测仍未执行。
 
 ## 验证
 
@@ -1028,9 +1030,9 @@ D15 当前实现与设计核对结果：
 - 对"待实测"或"不支持"的能力（如 WorkBuddy `--hooks`、DSH 长期记忆导入）返回明确的能力结果与原因，退出码区别于失败，且不改动任何文件。
 - 安装实例：Hermes 两个 profile 分别 `connect` 得到两个安装与两份令牌；只写 `hermes` 时报错并列出候选；`--profile` 或 `--install` 能唯一选中；`hooks disable` 只影响选中的 profile。
 - Hermes 某 profile 已启用其他外部记忆插件时开启 hook：先提示将替换并要求确认；拒绝则不改动；关闭后恢复原插件设置。
-- WorkBuddy 三种识别状态：无法识别时报错且不创建文件；已识别但无配置文件时新建；已有配置时合并写入。企业版用户作用域与项目作用域分别写入正确文件；项目作用域有同名高优先级条目时，用户作用域写入后报告"未生效"，`connect` 不报告完成。
+- WorkBuddy：社区版和企业版分别扫描、接入和断开；每次只写选中 edition。未指定 scope 时写用户级 `mcp.json`；项目级写 `<project-root>/.mcp.json`。未指定 edition 时只有单版存在才自动选择，两版并存要求显式指定。用户改过同名 server 时保留现场并报告冲突。
 - 回滚：本工具新建的配置文件被用户追加了其他 server 后执行 `disconnect`，只删本安装条目、保留文件与其他 server；文件仍只含本安装内容时整文件删除。
-- 旧安装升级：无 `instance` 的 Codex 旧安装升级后令牌、连接名与任务绑定不变；DSH 旧安装只有一个 profile 有条目时映射到该 profile；两个都有或两个都没有时要求选择，非交互下不升级且原安装照常工作；未继承身份的 profile 新建安装后，其条目归属新安装。
+- 旧安装升级：无 `instance` 的 Codex 旧安装升级后令牌、连接名与任务绑定不变；DSH 旧安装只有一个 profile 有条目时映射到该 profile；多个都有或都没有时要求选择，非交互下不升级且原安装照常工作；未继承身份的 profile 新建安装后，其条目归属新安装。
 - 真实宿主验收：在选定版本上确认宿主实际列出并调用了 `jiuwen-memory` 的工具（开启 hook 的确认实际触发了召回与写入），留存版本号与脱敏样例；只验证配置文件内容不算通过。
 - MCP 工具说明随 hook 开关变化；hook 与 MCP 同时开启时，同一轮不会产生重复的任务事件。
 
@@ -1080,7 +1082,7 @@ D15 当前实现与设计核对结果：
 - 安装后询问：交互终端执行 `init`，完成后出现扫描授权询问，默认"是"；非交互环境执行 `init` 不扫描，只输出提示命令。
 - 扫描保持客户端配置原状。首次启动前的回归覆盖升级、缺少版本号、安装项标识变更和不同 Windows 注册表视图。安装程序已移除或 WorkBuddy 清单指向其他版别时，该安装不能作为对应桌面客户端的识别依据。
 - 2026-12-02 在 Windows 的空用户配置目录中，经 Portal 扫描并逐个接入。DSH 桌面版 0.2.2-rc.5 的 profile 初始化保留了预写补丁，随后桌面宿主请求并收到 `agent_memory_search` 与 `agent_memory_add`。WorkBuddy 社区版 5.11.3 的内置运行时使用桌面启动环境，从用户目录读取 `mcp.json` 并列出了相同的工具。两次验收均采用无窗口方式。
-- 识别与实例：Hermes 两个 profile、DSH 两个 profile、WorkBuddy 社区版与企业版分别识别为独立实例；Codex 的 `auth.json`、WorkBuddy 新装产生的 `workbuddy.db/settings.json/models.json` 均属于有效识别特征；只有目录、缺少特征与已验证安装证据的标为"疑似"且不自动接入；`dsh` 命令不可用时仍允许 MCP 接入，只提示 hook 不可用。
+- 识别与实例：Hermes 的每个有效 profile、DSH 的每个已存在支持 profile、WorkBuddy 的每个有效 edition 分别识别为实例；DSH 首次启动前由安装证据形成 desktop 候选，WorkBuddy 显式项目级接入再以 `project_root` 区分。Codex 的 `auth.json`、WorkBuddy 新装产生的 `workbuddy.db/settings.json/models.json` 均属于有效识别特征；只有目录、缺少特征与已验证安装证据的标为"疑似"且不自动接入；`dsh` 命令不可用时仍允许 MCP 接入，只提示 hook 不可用。
 - 批量接入：首次确认后四家全部接入，其中一个实例的配置文件不可写时，其余实例照常接入并在报告中列出失败项；重跑后续做失败项，不重复建安装。
 - hook 默认值：扫描接入后只有 Codex 的 hook 开启，DSH、Hermes 不安装代码插件。
 - 同步不自动开启：自动接入后各安装均为"待授权同步"，在用户确认前不读取任何记忆文件；确认后先 dry-run 再写入。
@@ -1091,7 +1093,7 @@ D15 当前实现与设计核对结果：
 - 自带记忆提示：未选择接管时，agent memory 不修改宿主的自带记忆设置。
 - 接管条件：hook 未开启、配置项待实测或后台自动接入时，确认页不出现接管选项。
 - 接管顺序与恢复：选择接管后先完成同步再关闭自带记忆，宿主原记忆文件不变；同步失败时不关闭。`disconnect` 后自带记忆配置恢复原值；用户在接管期间手动改过该配置项时保留用户的值并报告。
-- WorkBuddy 项目日志：追加一个含 `.workbuddy/memory/` 的项目目录后，该目录成为用户级 WorkBuddy 安装同步授权中的候选来源根，项目里不新增任何文件。
+- WorkBuddy 项目日志：追加一个含 `.workbuddy/memory/` 或 `.codebuddy/memory/` 的项目目录后，该目录成为对应 edition 用户级安装同步授权中的候选来源根，项目里不新增任何文件。
 
 **数据去向**
 

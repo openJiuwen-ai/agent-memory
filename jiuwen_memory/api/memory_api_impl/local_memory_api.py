@@ -11,6 +11,7 @@ import asyncio
 import secrets
 import threading
 from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 
 from jiuwen_memory.api.memory_api import MemoryAPI
 from jiuwen_memory.common.audit import AuditLogger
@@ -68,6 +69,9 @@ from .profile_ops import ProfileOpsMixin
 from .query_ops import QueryOpsMixin
 from .space_ops import SpaceOpsMixin
 from .write_ops import WriteOpsMixin
+
+if TYPE_CHECKING:
+    from .space_maintenance import SpaceMaintenancePort
 
 __all__ = ["LocalMemoryAPI", "_first_family_predicate", "_resolve_space_owner"]
 
@@ -217,6 +221,12 @@ class LocalMemoryAPI(
         # （见 WriteOpsMixin._authorize_experience_space）；own 时落点就是写入
         # 落点，已由现有逻辑校验，鉴权逻辑空过。
         self._experience_default_space = str(experience_default_space or "own").strip()
+
+    def space_maintenance_capability(self) -> SpaceMaintenancePort:
+        """Build the maintenance port without exposing internal space components."""
+        from .space_maintenance import LocalSpaceMaintenance
+
+        return LocalSpaceMaintenance(self._space, self._invalidate_space_facts)
 
     @property
     def receipt_epoch(self) -> str:

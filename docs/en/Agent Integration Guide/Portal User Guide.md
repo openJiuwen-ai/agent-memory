@@ -98,9 +98,9 @@ Request a new link each time you mount the iframe.
 
 Open **Agent connections** in the sidebar of your personal HTTP Portal. Scan for clients and select a client to connect. Its MCP tools read and write to the memory instance that currently serves the Portal. The page displays the target HTTP address.
 
-The list shows one row per client, including Codex, DSH Desktop, DSH Terminal, Hermes, WorkBuddy Community and WorkBuddy Enterprise. Each discovered named Hermes profile also gets its own row.
+The list shows one row per client instance, including Codex, DSH Desktop, DSH Terminal, DSH Web, Hermes, WorkBuddy Community and WorkBuddy Enterprise. WorkBuddy editions are installed and displayed separately. Each discovered named Hermes profile also gets its own row.
 
-On Windows, select **Scan again** after installing DSH Desktop or WorkBuddy Community, even before you first open the client. Portal identifies the installation without requiring a specific version number. Select **Connect** to write the configuration so the client can load the memory tools on first launch.
+On Windows, select **Scan again** after installing DSH Desktop or WorkBuddy Community, even before you first open the client. Portal identifies the installation without requiring a specific version number. Scanning does not create files. When you select **Connect**, a first-launch DSH Desktop candidate creates the missing desktop profile, and WorkBuddy Community creates its missing user directory before writing MCP and Skill configuration. Portal does not create missing DSH `dsh-tui` or `web` profiles, or a WorkBuddy Enterprise directory.
 
 HTTP Portal connections record the current HTTP address and the installation credential directory in the client configuration. Connections from the resident service record its service directory. If an older installation uses a custom directory, set `JIUWEN_MEMORY_HOME` to that directory in both the client and verification environments. Local Codex hooks also use this environment variable to locate a custom directory.
 

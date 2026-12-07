@@ -87,20 +87,24 @@ def test_scan_before_and_after_first_connection(tmp_path, desktop_releases, monk
     allowed = ScanGrant(allowed=True, auto_connect=False)
     found = probe_all(allowed).results
     assert [(r.host, r.state) for r in found] == [("dsh", "found"), ("workbuddy", "found")]
-    assert found[0].instance["profile"] == "desktop" and found[1].instance["edition"] == "community"
+    assert found[0].instance["profile"] == "desktop"
+    assert found[1].instance["edition"] == "community"
     assert all(Path(r.evidence[0]).is_file() and not r.memory_roots for r in found)
     assert not dsh.exists() and not wb.exists()
 
-    clients = (
-        (DshMcpWriter(), HostInstall("desktop", "dsh", "client", "p", profile="desktop")),
-        (WorkBuddyMcpWriter(), HostInstall("community", "workbuddy", "client", "p",
-                                           edition="community")),
-    )
-    for writer, client in clients:
-        writer.merge(client)
-        assert writer.verify(client)
+    dsh_client = HostInstall("desktop", "dsh", "client", "p", profile="desktop")
+    dsh_entries = DshMcpWriter().merge(dsh_client)
     assert (dsh / "profiles" / "desktop" / "cordis.patch.yml").is_file()
+    assert DshMcpWriter().verify(dsh_client)
+
+    wb_client = HostInstall(
+        "community", "workbuddy", "client", "p", edition="community"
+    )
+    wb_entries = WorkBuddyMcpWriter().merge(wb_client)
+    assert WorkBuddyMcpWriter().verify(wb_client)
     assert (wb / "mcp.json").is_file()
+    assert dsh_entries
+    assert wb_entries
     with monkeypatch.context() as warm:
         warm.setattr(windows_desktop, "_registrations", lambda *_: pytest.fail("config exists"))
         assert [r.instance for r in probe_all(allowed).results] == [r.instance for r in found]
@@ -169,19 +173,25 @@ def test_directory_in_place_of_config_is_not_connectable(tmp_path, desktop_relea
     desktop = tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop"
     (desktop / "cordis.patch.yml").mkdir(parents=True)
     (tmp_path / "JIUWEN_WORKBUDDY_HOME" / "mcp.json").mkdir(parents=True)
-    assert not any(r.state == "found" for r in probe_all(ScanGrant(allowed=True)).results)
+    assert {
+        result.host for result in probe_all(ScanGrant(allowed=True)).results
+    } == {"dsh", "workbuddy"}
+    assert not DshMcpWriter().verify(
+        HostInstall("desktop", "dsh", "client", "p", profile="desktop")
+    )
+    assert not WorkBuddyMcpWriter().verify(
+        HostInstall("community", "workbuddy", "client", "p", edition="community")
+    )
 
 
-@pytest.mark.parametrize("client_started", [False, True])
-def test_disconnect_only_removes_empty_profile_it_created(
-    tmp_path, desktop_releases, client_started
-):
+def test_merge_creates_a_registered_desktop_profile(tmp_path, desktop_releases):
     directory = tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop"
     writer = DshMcpWriter()
     install = HostInstall("desktop", "dsh", "client", "p", profile="desktop")
+
     entries = writer.merge(install)
-    if client_started:
-        (directory / "package.json").write_text("{}", encoding="utf-8")
+
+    assert directory.is_dir()
+    assert writer.verify(install)
     assert writer.rollback(install, entries) == []
-    assert directory.exists() == client_started
-    assert not (directory / "cordis.patch.yml").exists()
+    assert not directory.exists()

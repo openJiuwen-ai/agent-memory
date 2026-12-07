@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-11-30 |
+| 日期 | 2026-12-07 |
 | 影响范围 | `jiuwen_memory/common/security/`、API PEP、各接入形态、存储加密及相关模块规约 |
 | 验证范围 | 安全契约、第三方替换、故障、生命周期及各接入面业务回归；见「验证要求」 |
 | 规范契约 | [S10 安全横切契约](../../specs/S10-security.md)、[S02 记忆接口层](../../specs/S02-memory-api.md)、[S07 公共组件层](../../specs/S07-common.md)、[S06 存储层](../../specs/S06-storage.md) |
@@ -164,6 +164,9 @@ credential_id 猜测撤销能力。AuthContext 不携带 Callable、Store 或 `a
 - 边界：令牌文件与安装记录同属一个系统账号，**不防同账号冒充**；它解决归属与撤销，不是
   多用户隔离。首次拉起服务时还没有任何令牌，故发现探活端点为无认证的 `/local/health`
   （只回显 nonce 与数据目录），能力查询 `/local/status` 仍需令牌。
+- `data_dir/maintenance/*.secret` 属于同一信任边界。它是本地一次性管理授权，不是跨用户
+  凭据；服务拒绝符号链接、非普通文件和 POSIX 下组/其他用户可访问的文件，并在实际变更前
+  原子领取，避免并发重放。
 - 与既有认证器并存：只有模板显式选择 `authenticator.default: local_token` 的部署才加载，
   API Key / dev / trusted 路径不变。
 

@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
+from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot
+
 NATIVE_HOST_HOMES = {
     "JIUWEN_CODEX_HOME": "CODEX_HOME",
     "JIUWEN_DSH_HOME": "DSH_HOME",
@@ -90,6 +92,10 @@ class HostConfigConflict(ValueError):
     """A named host entry already belongs to the user or has been edited."""
 
 
+class SkillConfigConflict(HostConfigConflict):
+    """The shared Agent Skill is not owned by this installation."""
+
+
 def atomic_host_text(path: Path, text: str) -> None:
     """Publish complete UTF-8 host configuration."""
     atomic_host_bytes(path, text.encode("utf-8"))
@@ -126,6 +132,9 @@ class EntryRef:
     raw: str = field(default="")
     layer: str = "mcp"
     created_file: bool = False
+    created_dirs: tuple[Path, ...] = ()
+    snapshots: tuple[FileSnapshot, ...] = field(default=(), repr=False, compare=False)
+    restore_side_effects: bool = field(default=False, repr=False, compare=False)
 
 
 class PartialHostWriteError(ValueError):

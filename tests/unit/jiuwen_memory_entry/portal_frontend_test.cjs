@@ -1085,8 +1085,8 @@ async function profileSummaryUpdateUsesExistingJobs() {
 
 async function agentConnectionsUseConsentAndInstanceTargets() {
   const catalog = [
-    ['codex',''], ['dsh','desktop'], ['dsh','dsh-tui'], ['hermes','default'],
-    ['workbuddy','community'], ['workbuddy','enterprise'],
+    ['codex',''], ['dsh','desktop'], ['dsh','dsh-tui'], ['dsh','web'],
+    ['hermes','default'], ['workbuddy',''],
   ].map(([host,variant]) => ({host, variant, hooks:host === 'codex', status:'unscanned', found:false, target:null}));
   const state = {availability:'uninitialized', service_home:'/local/service', document_root:'/local/docs',
     clients:catalog, auto_connect:false, scanned:false, busy:false, issues:[]};
@@ -1132,10 +1132,8 @@ async function agentConnectionsUseConsentAndInstanceTargets() {
   assert.equal(grid.children.length, 6);
   assert.ok(grid.children.every(row => row.children.length === 1), 'unscanned rows contain just the heading');
   assert.doesNotMatch(grid.textContent, /MCP|Hook|自动召回|问答记录/i);
-  for (const row of grid.children.slice(-2)) {
-    const image = row.children[0].children[0];
-    assert.equal(image.src, '/portal/assets/agent-workbuddy.png');
-  }
+  const workbuddyImage = grid.children.at(-1).children[0].children[0];
+  assert.equal(workbuddyImage.src, '/portal/assets/agent-workbuddy.png');
   assert.equal(page.get('agent-policy-actions').hidden, false);
   assert.equal(page.get('agent-count').textContent, '支持 6 个客户端');
   page.get('agent-enable').onclick();
@@ -1148,7 +1146,7 @@ async function agentConnectionsUseConsentAndInstanceTargets() {
   assert.deepEqual(actions.map(action => action.action), ['status']);
   assert.match(grid.textContent, /DSH 终端版待扫描/);
   await page.get('agent-scan').onclick();
-  assert.match(grid.textContent, /WorkBuddy 企业版未发现/);
+  assert.match(grid.textContent, /WorkBuddy未发现/);
   assert.equal(grid.children[5].children.length, 1, 'missing clients show only the heading and status');
   assert.equal(page.get('agent-enable').textContent, '开启自动接入');
   await codexAction().onclick();
@@ -1221,7 +1219,7 @@ async function agentConnectionsUseConsentAndInstanceTargets() {
   assert.match(page.get('agent-message').textContent, /timed out/);
   assert.match(page.get('agent-message').textContent, /same name/);
   state.issues = [];
-  assert.match(grid.textContent, /WorkBuddy EnterpriseNot found/);
+  assert.match(grid.textContent, /WorkBuddyNot found/);
   assert.doesNotMatch(grid.textContent, /MCP|Hook|automatic recall/i);
   assert.equal(codexAction().textContent, 'Reconnect');
   Object.assign(state, {clients:catalog.map(c => ({...c,status:'unscanned',found:false,target:null})), availability:'unbound', scanned:false});

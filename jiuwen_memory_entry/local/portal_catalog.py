@@ -30,7 +30,13 @@ from jiuwen_memory_entry.local.scan import (
     scan_grant_lock,
 )
 
-_INSTALL_ERRORS = {*CHECK_ERRORS, "project_space_denied", "host_config_conflict"}
+_INSTALL_ERRORS = {
+    *CHECK_ERRORS,
+    "project_space_denied",
+    "host_config_conflict",
+    "skill_config_conflict",
+    "connect_failed",
+}
 _SNAPSHOT = "agent-discovery.json"
 
 
@@ -75,7 +81,7 @@ def probe_target(host: str, instance: dict) -> str:
 
 def _variant(host: str, instance: dict) -> str:
     if host == "workbuddy":
-        return instance.get("edition") or "default"
+        return instance.get("edition") or ""
     if host in {"hermes", "dsh"}:
         return instance.get("profile") or "default"
     return ""
