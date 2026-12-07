@@ -15,6 +15,7 @@ from dataclasses import replace
 
 from jiuwen_memory.api.collective import dimensions_of
 from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError, ValidationError
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security import principal
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import COORDS_KEY, Context, MemoryUnit, Scope
@@ -78,7 +79,7 @@ class MdOpsMixin:
                 "USER.md", self._profile_scopes(read_scope), md_filename, line_range,
             )
         else:
-            units = asyncio.run(
+            units = run_coro_sync(
                 self._queries.read_md_file(
                     replace(context, scope=read_scope), md_filename, line_range=line_range
                 )
@@ -159,7 +160,7 @@ class MdOpsMixin:
                 ("USER.md",), self._profile_scopes(context.scope),
                 md_filename, old_text, new_text, security,
             )
-        units = asyncio.run(
+        units = run_coro_sync(
             self._commands.edit_md_file(context, md_filename, old_text, new_text)
         )
         self._log(identity, "edit_md_file", target_scope=context.scope, detail=auth)
@@ -200,7 +201,7 @@ class MdOpsMixin:
             for scope in scopes:
                 self._authorize(security, scope, Action.WRITE, "edit_md_file")
             target.extensions["_authorized_profile_scopes"] = scopes
-        units = asyncio.run(self._commands.edit_md_file(target, filename, old_text, new_text))
+        units = run_coro_sync(self._commands.edit_md_file(target, filename, old_text, new_text))
         self._log(security.auth.actor, "edit_md_file", target_scope=target.scope,
                   detail={"previous_unit": original.id, "document": path})
         return [_strip_transient_metadata(unit) for unit in units]
@@ -259,4 +260,4 @@ class MdOpsMixin:
             ))
             return list({unit.id: unit for units in results for unit in units}.values())
 
-        return asyncio.run(read())
+        return run_coro_sync(read())

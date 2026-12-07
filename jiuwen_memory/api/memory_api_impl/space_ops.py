@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import UTC, datetime
 
@@ -11,6 +10,7 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.log import get_logger
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import (
     Scope,
@@ -257,7 +257,7 @@ class SpaceOpsMixin:
         )
         # mutation 前审计完整性预检与故障隔离（R3，计划 §9.3）。
         self._ensure_audit_integrity_healthy()
-        result, purged = asyncio.run(self._space_lifecycle.delete_space(org, space))
+        result, purged = run_coro_sync(self._space_lifecycle.delete_space(org, space))
         if self._privacy is not None:
             self._privacy.discard_scope(target)
         self._invalidate_space_facts(org, space)
