@@ -305,12 +305,26 @@ class ShardRoutedVectorStore(VectorStore):
     # -- 写入 ---------------------------------------------------------------- #
 
     def insert(self, scope: Scope, records: list[VectorRecord]) -> None:
-        self._write(scope, records, update=False)
+        self._write(scope, records, mode="insert")
 
     def update(self, scope: Scope, records: list[VectorRecord]) -> None:
-        self._write(scope, records, update=True)
+        self._write(scope, records, mode="update")
 
-    def _write(self, scope: Scope, records: list[VectorRecord], *, update: bool) -> None:
+    def upsert(self, scope: Scope, records: list[VectorRecord]) -> None:
+        self._write(scope, records, mode="upsert")
+
+    @staticmethod
+    def _fallback_upsert(store: VectorStore, scope: Scope, group: list[VectorRecord]) -> None:
+        deduped = list({rec.id: rec for rec in group}.values())
+        existing_ids = {rec.id for rec in store.get(scope, [rec.id for rec in deduped])}
+        updates = [rec for rec in deduped if rec.id in existing_ids]
+        inserts = [rec for rec in deduped if rec.id not in existing_ids]
+        if updates:
+            store.update(scope, updates)
+        if inserts:
+            store.insert(scope, inserts)
+
+    def _write(self, scope: Scope, records: list[VectorRecord], *, mode: str) -> None:
         if not records:
             return
         unit_ids: list[str] = []
@@ -345,15 +359,35 @@ class ShardRoutedVectorStore(VectorStore):
                 metadata[STORAGE_SHARD_FIELD] = shard
                 target = VectorRecord(id=record.id, vector=record.vector, metadata=metadata)
             grouped.setdefault(shard, []).append(target)
+        written_any = False
+        unsupported: list[tuple[VectorStore, list[VectorRecord]]] = []
+        first_not_implemented: NotImplementedError | None = None
         for shard, group in grouped.items():
             store = self._inner if self._mode == "shared" else self._stores[shard]
             try:
-                if update:
+                if mode == "upsert":
+                    try:
+                        store.upsert(scope, group)
+                    except NotImplementedError as exc:
+                        if first_not_implemented is None:
+                            first_not_implemented = exc
+                        unsupported.append((store, group))
+                        continue
+                elif mode == "update":
                     store.update(scope, group)
                 else:
                     store.insert(scope, group)
+                written_any = True
             except Exception as exc:  # noqa: BLE001 - 按条/按组收集后统一报告
                 failed.extend(_ShardWriteError(record.id, exc) for record in group)
+        if unsupported:
+            if not written_any and not failed and first_not_implemented is not None:
+                raise first_not_implemented
+            for store, group in unsupported:
+                try:
+                    self._fallback_upsert(store, scope, group)
+                except Exception as exc:  # noqa: BLE001 - 按条/按组收集后统一报告
+                    failed.extend(_ShardWriteError(record.id, exc) for record in group)
         if failed:
             first = failed[0].cause
             first.failed_ids = [item.record_id for item in failed]  # type: ignore[attr-defined]

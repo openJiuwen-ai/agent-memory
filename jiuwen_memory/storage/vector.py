@@ -36,6 +36,18 @@ class VectorStore(BaseStore):
     def update(self, scope: Scope, records: list[VectorRecord]) -> None:
         """替换已有向量行；id 不存在时报缺失。"""
 
+    def upsert(self, scope: Scope, records: list[VectorRecord]) -> None:
+        """在 ``scope`` 内按 id 幂等覆盖写入向量行（有则替换、无则新建）。
+
+        :raises NotImplementedError: 可选能力，基类默认抛出；调用方捕获后回退
+            ``insert`` / ``update``。原 ``insert``（冲突报 ``ConflictError``）与
+            ``update``（缺失报 ``NotFoundError``）语义不变。
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement upsert; "
+            "falling back to insert/update"
+        )
+
     @abstractmethod
     def delete(self, scope: Scope, ids: list[str]) -> None:
         """在 ``scope`` 内按 id 删除向量行（幂等）。"""

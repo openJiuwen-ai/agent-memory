@@ -586,37 +586,51 @@ class LLMAssociator(Associator):
 
         return verified
 
+    @staticmethod
+    def _build_unit_refs(
+        unit_map: dict[str, MemoryUnit],
+        candidates: list[RelationCandidate],
+    ) -> tuple[list[tuple[str, MemoryUnit]], dict[str, str], dict[str, str]]:
+        """按首次出现顺序分配稳定短编号（u1, u2, ...），避免随机 UUID 与字典序抖动进 prompt。"""
+        ordered: list[tuple[str, MemoryUnit]] = []
+        uid_to_ref: dict[str, str] = {}
+        ref_to_uid: dict[str, str] = {}
+        for candidate in candidates:
+            for uid in (candidate.source_id, candidate.target_id):
+                if uid in uid_to_ref:
+                    continue
+                unit = unit_map.get(uid)
+                if unit is None:
+                    continue
+                ref = f"u{len(ordered) + 1}"
+                uid_to_ref[uid] = ref
+                ref_to_uid[ref] = uid
+                ordered.append((ref, unit))
+        return ordered, uid_to_ref, ref_to_uid
+
     def _verify_one_batch(
         self,
         unit_map: dict[str, MemoryUnit],
         candidates: list[RelationCandidate],
     ) -> list[RelationCandidate]:
         """单批 LLM 验证。"""
+        ordered, uid_to_ref, ref_to_uid = self._build_unit_refs(unit_map, candidates)
 
-        # 构建 context：涉及的 unit 全文
-        involved_ids = set()
-        for c in candidates:
-            involved_ids.add(c.source_id)
-            involved_ids.add(c.target_id)
-
-        context_parts = []
-        for uid in sorted(involved_ids):
-            u = unit_map.get(uid)
-            if u:
-                context_parts.append(
-                    _PAIR_CONTEXT_TEMPLATE.format(
-                        unit_id=u.id, unit_content=truncate_unit_content(u.content)
-                    )
-                )
+        context_parts = [
+            _PAIR_CONTEXT_TEMPLATE.format(
+                unit_id=ref, unit_content=truncate_unit_content(u.content)
+            )
+            for ref, u in ordered
+        ]
         unit_context = "\n".join(context_parts)
 
         # 构建候选列表文本
-        candidate_lines = []
-        for c in candidates:
-            candidate_lines.append(
-                f"- source_id={c.source_id}, target_id={c.target_id}, "
-                f"relation={c.relation.value}, current_score={c.score:.2f}"
-            )
+        candidate_lines = [
+            f"- source_id={uid_to_ref.get(c.source_id, c.source_id)}, "
+            f"target_id={uid_to_ref.get(c.target_id, c.target_id)}, "
+            f"relation={c.relation.value}, current_score={c.score:.2f}"
+            for c in candidates
+        ]
         candidate_text = "\n".join(candidate_lines)
 
         user_text = (
@@ -636,9 +650,11 @@ class LLMAssociator(Associator):
         # 更新候选项
         verified: list[RelationCandidate] = []
         for item in items:
-            # 找到匹配的 candidate
-            source_id = item.get("source_id", "")
-            target_id = item.get("target_id", "")
+            # 找到匹配的 candidate（优先从短编号还原真实 unit_id）
+            raw_source = str(item.get("source_id") or "").strip()
+            raw_target = str(item.get("target_id") or "").strip()
+            source_id = ref_to_uid.get(raw_source, raw_source)
+            target_id = ref_to_uid.get(raw_target, raw_target)
             relation_str = item.get("relation", "")
 
             matched = None
@@ -716,31 +732,23 @@ class LLMAssociator(Associator):
         seed_pairs: list[RelationCandidate],
     ) -> list[RelationCandidate]:
         """单批 LLM 深度发现。"""
+        ordered, uid_to_ref, ref_to_uid = self._build_unit_refs(unit_map, seed_pairs)
 
-        # 构建 context：涉及的 unit 全文
-        involved_ids = set()
-        for c in seed_pairs:
-            involved_ids.add(c.source_id)
-            involved_ids.add(c.target_id)
-
-        context_parts = []
-        for uid in sorted(involved_ids):
-            u = unit_map.get(uid)
-            if u:
-                context_parts.append(
-                    _PAIR_CONTEXT_TEMPLATE.format(
-                        unit_id=u.id, unit_content=truncate_unit_content(u.content)
-                    )
-                )
+        context_parts = [
+            _PAIR_CONTEXT_TEMPLATE.format(
+                unit_id=ref, unit_content=truncate_unit_content(u.content)
+            )
+            for ref, u in ordered
+        ]
         unit_context = "\n".join(context_parts)
 
         # 构建 pair 列表
-        pair_lines = []
-        for c in seed_pairs:
-            pair_lines.append(
-                f"- Pair: ({c.source_id}, {c.target_id}), "
-                f"existing relation: {c.relation.value}, score: {c.final_score:.2f}"
-            )
+        pair_lines = [
+            f"- Pair: ({uid_to_ref.get(c.source_id, c.source_id)}, "
+            f"{uid_to_ref.get(c.target_id, c.target_id)}), "
+            f"existing relation: {c.relation.value}, score: {c.final_score:.2f}"
+            for c in seed_pairs
+        ]
         pair_text = "\n".join(pair_lines)
 
         user_text = f"Memory units:\n{unit_context}\n\nPairs with existing relations:\n{pair_text}"
@@ -758,8 +766,10 @@ class LLMAssociator(Associator):
         # 构建 RelationCandidate
         candidates: list[RelationCandidate] = []
         for item in items:
-            source_id = item.get("source_id", "")
-            target_id = item.get("target_id", "")
+            raw_source = str(item.get("source_id") or "").strip()
+            raw_target = str(item.get("target_id") or "").strip()
+            source_id = ref_to_uid.get(raw_source, raw_source)
+            target_id = ref_to_uid.get(raw_target, raw_target)
             relation_str = item.get("relation", "")
             confidence = float(item.get("confidence", 0.0))
             evidence = item.get("evidence", "")

@@ -451,6 +451,13 @@ class MilvusVectorStore(VectorStore):
         with wrap_backend("milvus update"):
             self.client.upsert(self._collection, data=[self._row(scope, r) for r in records])
 
+    def upsert(self, scope: Scope, records: list[VectorRecord]) -> None:
+        """幂等覆盖写入：直接走 Milvus 原生 ``upsert``，省去 ``_existing_ids`` 查重。"""
+        if not records:
+            return
+        with wrap_backend("milvus upsert"):
+            self.client.upsert(self._collection, data=[self._row(scope, r) for r in records])
+
     def delete(self, scope: Scope, ids: list[str]) -> None:
         if not ids:
             return
