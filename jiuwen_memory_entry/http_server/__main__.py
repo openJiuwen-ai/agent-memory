@@ -22,12 +22,13 @@ import hashlib
 import json
 import logging
 import os
+import socket
 import sys
 import threading
 import uuid
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path
@@ -198,6 +199,12 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         )
 
 
+class _IPv6ThreadingHTTPServer(_BoundedThreadingHTTPServer):
+    """Serve literal IPv6 listener addresses with the same concurrency bound."""
+
+    address_family = socket.AF_INET6
+
+
 class DreamingRestoreError(RuntimeError):
     """The HTTP runtime started but its recurring tasks could not be restored."""
 
@@ -222,7 +229,6 @@ class HttpServer(Server):
         self.agent_connections = None
         self._http_agent_owner = None
         self._agent_lock = threading.Lock()
-        self._agent_namespace = uuid.uuid4().hex
 
     def agent_manager(self, address):
         """Return the Agent manager for this server's listening address, if configured."""
@@ -230,7 +236,9 @@ class HttpServer(Server):
         if owner is None:
             return self.agent_connections
         host, port = address[:2]
-        if host not in {"127.0.0.1", "0.0.0.0"}:
+        if host == "0.0.0.0":
+            host = "127.0.0.1"
+        if not _loopback_peer(host):
             return None
         with self._agent_lock:
             if self.agent_connections is None:
@@ -238,18 +246,22 @@ class HttpServer(Server):
                 from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
                 from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections
 
-                paths = self.config.config_paths
-                source = [str(Path(path).resolve()) for path in paths] or [self._agent_namespace]
-                identity = json.dumps([owner.org, owner.user, port, source])
-                namespace = hashlib.sha256(identity.encode()).hexdigest()[:24]
+                source = [str(Path(path).resolve()) for path in self.config.config_paths]
+                if source and host == "127.0.0.1":
+                    # Keep the existing installation directory for file-backed IPv4 instances.
+                    identity = [owner.org, owner.user, port, source]
+                else:
+                    identity = [asdict(owner), host, port, source]
+                namespace = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
                 override = self.config.settings.get("http", {}).get("local_agent_home")
                 root = Path(override) if override else resolve_home().root
                 home = MemoryHome(root / "http-agents" / namespace)
                 self.agent_connections = PortalAgentConnections(
-                    home, self._authorize_http_agents, http=HttpAgentTarget(port, owner),
+                    home, self._authorize_http_agents, http=HttpAgentTarget(port, owner, host),
                 )
                 self.agent_connections.start_scan_schedule()
-            if self.agent_connections.http.port == port:
+            target = self.agent_connections.http
+            if (target.host, target.port) == (host, port):
                 return self.agent_connections
         return None
 
@@ -688,16 +700,9 @@ class HttpServer(Server):
                 raw_host = self.headers.get("Host", "")
                 try:
                     host = urlsplit("http://" + raw_host)
-                    if (
-                        host.username
-                        or host.password
-                        or host.hostname
-                        not in {
-                            "localhost",
-                            "127.0.0.1",
-                            "::1",
-                        }
-                    ):
+                    if host.username is not None or host.password is not None:
+                        return False
+                    if host.hostname != "localhost" and not _loopback_peer(host.hostname or ""):
                         return False
                     if host.port != self.server.server_address[1]:
                         return False
@@ -795,11 +800,12 @@ class HttpServer(Server):
             self._check_binding(host)
             self.start()
             # 上游嵌入测试会替换标准 server factory；正常运行始终使用有界实现。
-            server_cls = (
-                ThreadingHTTPServer
-                if ThreadingHTTPServer is not _StdThreadingHTTPServer
-                else _BoundedThreadingHTTPServer
-            )
+            if ThreadingHTTPServer is not _StdThreadingHTTPServer:
+                server_cls = ThreadingHTTPServer
+            elif ":" in host:
+                server_cls = _IPv6ThreadingHTTPServer
+            else:
+                server_cls = _BoundedThreadingHTTPServer
             httpd = server_cls((host, port), self.handler_cls())
             httpd.daemon_threads = True
             if self._http_agent_owner is not None:
@@ -807,7 +813,7 @@ class HttpServer(Server):
             logger.info(
                 "agent-memory server (profile=%s) on http://%s:%s",
                 self.config.profile,
-                host,
+                f"[{host}]" if ":" in host else host,
                 port,
             )
             httpd.serve_forever()

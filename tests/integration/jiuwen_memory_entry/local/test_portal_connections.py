@@ -155,16 +155,21 @@ class Browser:
 
 
 @contextmanager
-def running_http_portal(config, *, port=None):
+def running_http_portal(config, *, port=None, host="127.0.0.1", log_path=None):
+    ipv6 = ":" in host
     if port is None:
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
+        family = socket.AF_INET6 if ipv6 else socket.AF_INET
+        with socket.socket(family) as sock:
+            sock.bind((host, 0))
             port = sock.getsockname()[1]
-    browser = Browser(f"http://127.0.0.1:{port}")
-    with config.with_suffix(".log").open("wb") as log:
+    address = f"[{host}]" if ipv6 else host
+    browser = Browser(f"http://{address}:{port}")
+    config_args = [str(config)] if config is not None else []
+    log_path = log_path or config.with_suffix(".log")
+    with log_path.open("wb") as log:
         server = subprocess.Popen(
             [sys.executable, "-m", "jiuwen_memory_entry.http_server", "--auth-mode", "dev",
-             "--port", str(port), str(config)],
+             "--host", host, "--port", str(port), *config_args],
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
@@ -182,6 +187,44 @@ def running_http_portal(config, *, port=None):
             yield browser
         finally:
             _stop_process(server)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+def test_http_portal_without_config_keeps_connection_after_restart(tmp_path, monkeypatch, host):
+    if host == "::1":
+        try:
+            with socket.socket(socket.AF_INET6) as sock:
+                sock.bind((host, 0))
+        except OSError as exc:
+            pytest.skip(f"IPv6 loopback is unavailable: {exc}")
+
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "state"))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    (tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop" / "cordis.patch.yml").mkdir(parents=True)
+    (tmp_path / "JIUWEN_WORKBUDDY_HOME" / "mcp.json").mkdir(parents=True)
+    config = tmp_path / "JIUWEN_CODEX_HOME" / "config.toml"
+    config.parent.mkdir()
+    config.write_text('model = "keep"\n', encoding="utf-8")
+
+    with running_http_portal(None, host=host, log_path=tmp_path / "first.log") as browser:
+        connected = browser.perform("enable")["codex", ""]
+        assert connected["status"] == "connected"
+        original = config.read_text(encoding="utf-8")
+        launch = tomllib.loads(original)["mcp_servers"]["jiuwen-memory"]
+        assert launch["env"]["JIUWEN_MEMORY_HTTP_URL"] == urljoin(browser.base, "/portal/agent-mcp")
+        port = urlsplit(browser.base).port
+
+    with running_http_portal(
+        None, port=port, host=host, log_path=tmp_path / "second.log",
+    ) as browser:
+        status = browser.agents()
+        assert status["auto_connect"]
+        codex = next(row for row in status["clients"] if row["host"] == "codex")
+        assert (codex["target"], codex["status"]) == (connected["target"], "connected")
+        verified = browser.perform("verify", target=codex["verify_target"])["codex", ""]
+        assert verified["status"] == "connected"
+        assert config.read_text(encoding="utf-8") == original
 
 
 def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):

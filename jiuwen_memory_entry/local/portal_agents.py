@@ -327,7 +327,7 @@ class PortalAgentConnections:
     def _work(self, action, target, env):
         result = {"issues": ["worker_failed"]}
         transport = [] if self.http is None else [
-            str(self.http.port), json.dumps(asdict(self.http.owner)),
+            str(self.http.port), json.dumps(asdict(self.http.owner)), self.http.host,
         ]
         try:
             # A file avoids waiting on a hung child's inherited output pipe after timeout.
@@ -485,8 +485,8 @@ if __name__ == "__main__":
     directory, operation, selection, *transport = sys.argv[1:]
     http = None
     if transport:
-        port, owner = transport
-        http = HttpAgentTarget(int(port), Scope(**json.loads(owner)))
+        port, owner, host = transport
+        http = HttpAgentTarget(int(port), Scope(**json.loads(owner)), host)
     if operation not in _WORKER_ACTIONS:
         raise SystemExit(2)
     sys.stdout.buffer.write(

@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import threading
+from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -124,12 +125,18 @@ def _connect_portal(url: str):
     from jiuwen_memory_entry.local.home import MemoryHome
 
     target = urlsplit(url)
+    host = target.hostname or ""
+    try:
+        loopback = ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    authority = f"[{host}]" if ":" in host else host
     local_origin = (
         target.scheme == "http" and target.port is not None
-        and target.netloc == f"127.0.0.1:{target.port}"
+        and target.netloc == f"{authority}:{target.port}"
     )
     bridge_route = target.path == "/portal/agent-mcp" and not target.query and not target.fragment
-    if not local_origin or not bridge_route:
+    if not loopback or not local_origin or not bridge_route:
         raise ValueError("invalid HTTP Portal Agent endpoint")
     install = os.environ.get("JIUWEN_MEMORY_INSTALL", "")
     state = Path(os.environ.get("JIUWEN_MEMORY_HTTP_STATE", ""))
