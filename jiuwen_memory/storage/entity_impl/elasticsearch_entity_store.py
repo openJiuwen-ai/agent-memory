@@ -149,8 +149,10 @@ class ElasticsearchEntityStore(EntityStore):
 
         Shared by LINK bulk operations. painless is ES native — ES/OS 语法零差异,
         脚本可直接复用。``ctx._source.linked_memory_ids`` 幂等去重追加。
+        ``upsert_document`` 存在时额外给出与 ``script`` 平级的 ``upsert`` 与
+        ``scripted_upsert``：物理文档缺失时以模板为底执行脚本，本次 ids 不丢。
         """
-        return {
+        body: dict = {
             "script": {
                 "lang": "painless",
                 "source": (
@@ -181,9 +183,15 @@ class ElasticsearchEntityStore(EntityStore):
                     "}"
                 ),
                 "params": {"memory_ids": memory_ids, "shards": dict(memory_shards or {})},
-                **({"upsert": upsert_document} if upsert_document is not None else {}),
             }
         }
+        if upsert_document is not None:
+            # ES Bulk update 要求 upsert 与 script 平级；嵌在 script 内会整批 400
+            # （x_content_parse_exception: [script] unknown field [upsert]）。
+            body["upsert"] = upsert_document
+            # 物理文档缺失时以 upsert 文档为底执行脚本，本次 LINK 的新 id 才不丢。
+            body["scripted_upsert"] = True
+        return body
 
     @staticmethod
     def _unlink_script_body(
