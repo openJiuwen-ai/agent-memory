@@ -9,6 +9,7 @@ memory_api:
     vector_enabled: true
     graph_enabled: false
     rerank_enabled: true
+    content_pack_enabled: false
     embedder_dim: 1024
     chunk_size: 120
     store_manager: default
@@ -65,6 +66,21 @@ memory_api:
         sanitize_strip_code: false
   recaller:
     shadow: {target: shadow}
+  content_packer:
+    default:
+      target: default
+      params:
+        budget_ratio: 0.8
+        strategy: auto
+        role_compact_max_items: 10
+        telegraph_max_items: 20
+        w_rel: 0.45
+        w_question: 0.50
+        w_recency: 0.0
+        w_entity: 0.0
+        w_cost: 0.05
+        recency_tau_days: 30.0
+        dup_coverage: 0.8
   retriever:
     default:
       target: pipeline
@@ -73,6 +89,7 @@ memory_api:
         reranker: default
         fuser: default
         discloser: default
+        content_packer: default
         over_fetch_factor: 4
         over_fetch_floor: 60
         recall_max: 100

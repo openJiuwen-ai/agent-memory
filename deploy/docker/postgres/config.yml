@@ -8,6 +8,7 @@ memory_api:
     vector_enabled: true
     graph_enabled: false
     rerank_enabled: true
+    content_pack_enabled: false # Top-K 后置内容打包总开关（默认关闭；可插拔算子配置见下方 content_packer）
     embedder_dim: 1024
     chunk_size: 512
 
@@ -135,6 +136,24 @@ memory_api:
         tokenizer: default
         embedder: default
         llm: { target: echo }
+
+  # content_packer：可插拔 Top-K 后置内容打包算子（默认 AdaptiveContentPacker）。
+  # 可换为任意注册到 ContentPackerProducer 的自定义 target；启停由 globals.content_pack_enabled 控制。
+  content_packer:
+    default:
+      target: default
+      params:
+        budget_ratio: 0.8
+        strategy: auto
+        role_compact_max_items: 10
+        telegraph_max_items: 20
+        w_rel: 0.45
+        w_question: 0.50
+        w_recency: 0.0
+        w_entity: 0.0
+        w_cost: 0.05
+        recency_tau_days: 30.0
+        dup_coverage: 0.8
 
   # scheduler：生产档显式装配 async_timer（默认 in_process 不支持周期任务，
   # dreaming 注册会 fail fast 拒绝）。async_timer 自带私有后台事件循环——

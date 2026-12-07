@@ -12,6 +12,9 @@ memory_api:
     vector_enabled: true
     graph_enabled: false
     rerank_enabled: true
+    content_pack_enabled: false # Post-top-k content packing master switch (default off; pluggable
+                                # operator configured under content_packer below; keep_count is
+                                # per-request only via search Context.extensions).
     entity_enabled: false       # Entity-linked memory master switch: write side (HybridIndexBuilder)
                                 # builds the entity reverse index; recall side (KeywordRecaller) takes
                                 # the manager's ENTITY port for L2 entity expansion. Set true to enable;
@@ -231,6 +234,26 @@ memory_api:
         tokenizer: default
         embedder: default
         llm: { target: echo }
+
+  # content_packer: pluggable post-top-k content packing operator (after cut_to_top_k,
+  # before Discloser). Default target is "default" (AdaptiveContentPacker, alias "adaptive");
+  # swap target to any implementation registered on ContentPackerProducer.
+  # Governed by globals.content_pack_enabled (or per-query RetrievalQuery.content_pack).
+  content_packer:
+    default:
+      target: default
+      params:
+        budget_ratio: 0.8
+        strategy: auto
+        role_compact_max_items: 10
+        telegraph_max_items: 20
+        w_rel: 0.45
+        w_question: 0.50
+        w_recency: 0.0
+        w_entity: 0.0
+        w_cost: 0.05
+        recency_tau_days: 30.0
+        dup_coverage: 0.8
 
   # scheduler: production profile assembles async_timer explicitly (the default
   # in_process does not support recurring jobs — dreaming registration fails

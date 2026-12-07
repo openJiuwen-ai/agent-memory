@@ -105,3 +105,19 @@ def test_builtin_build_component_is_local_but_a_third_party_one_is_not():
     assert destinations["extractor.builtin"] == "local"
     assert destinations["lifecycle.default"] == "local"
     assert destinations["extractor.custom"] == "unknown"
+
+
+def test_builtin_content_packers_are_local_but_a_third_party_one_is_not():
+    rows = EgressInventory.from_settings(
+        {
+            "content_packer": {
+                "default": {"target": "default"},
+                "adaptive": {"target": "adaptive"},
+                "custom": {"target": "third_party_packer"},
+            },
+        }
+    ).as_list()
+    destinations = {row["component"]: row["destination"] for row in rows}
+    assert destinations["content_packer.default"] == "local"
+    assert destinations["content_packer.adaptive"] == "local"
+    assert destinations["content_packer.custom"] == "unknown"

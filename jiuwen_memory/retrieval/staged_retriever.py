@@ -206,6 +206,16 @@ class StagedRetriever(Retriever):
     def threshold(self, state: RetrieveState) -> None:
         """在最终 top_k 之前应用阈值。"""
 
+    def pack_content(self, state: RetrieveState) -> None:
+        """可选 Top-K 后置内容打包：对 final 筛选与压缩正文；启停由编排层判断，仅启用时调用。
+
+        可选能力，不强制子类实现：未覆写的分阶段实现保持 final 不变，并记录
+        ``skipped=not_supported`` 轨迹，使「未支持」与「已打包」可区分。
+        """
+        state.run.record(
+            "content_pack", 0.0, len(state.final), detail={"skipped": "not_supported"}
+        )
+
     @abstractmethod
     def disclose(self, state: RetrieveState) -> None:
         """对 final 纯内容塑形，写入 items。"""
