@@ -469,3 +469,9 @@ DSL。只记录查询/过滤与向量维数，不记录凭证或完整向量；�
 存储和看门狗使用同一固定路径和配对格式，修改正文或删除条目时按 ID 同步。
 经验和普通文档数据面通过 `DocumentShadowIndex.scopes()` 的类型条件枚举作用域。
 Swarm 内置 SDK 文档模式的技能文件由文档构建器直接交给宿主技能库。
+
+### 视频资源清单
+
+`video_impl/video_resources.py` 是私有实现，提供本机资源 SQLite 事务和资源级非阻塞 OS 租约。清单记录视频资源与记忆 ID、图片版本和生命周期；记忆正文、标签仍以既有 MemoryUnit 真源为准。该本机媒体台账不是新增 StoreManager 端口，不代替 KV/Markdown 或检索索引。
+
+本机视频台账连接启用 WAL 与15000毫秒 busy_timeout；写事务仍由 SQLite 串行化。WAL 不提供无限并发或消除所有写锁等待，不改变跨进程资源租约。

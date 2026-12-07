@@ -119,6 +119,7 @@ from jiuwen_memory.control.policy import PolicyProducer
 from jiuwen_memory.control.scheduler import Scheduler, SchedulerProducer
 from jiuwen_memory.control.space import SpaceManager, SpaceProducer
 from jiuwen_memory.control.types import BackgroundJobStartResult
+from jiuwen_memory.control.video_resources import VideoResourceProducer, VideoResourceService
 from jiuwen_memory.control.write_orchestrator import WriteOrchestratorProducer
 from jiuwen_memory.ingest.bootstrap import register_ingestors
 from jiuwen_memory.retrieval.bootstrap import register_operators
@@ -268,6 +269,23 @@ class _Kernel:
             self._close_owned()
 
     def _close_owned(self) -> None:
+        errors = []
+        videos = getattr(self.api, "video_resources", None)
+        if videos is not None:
+            try:
+                videos.close()
+            except Exception as error:
+                errors.append(error)
+        try:
+            self._close_non_video_owned()
+        except Exception as error:
+            errors.append(error)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("owned memory resource cleanup failed", errors)
+
+    def _close_non_video_owned(self) -> None:
         try:
             if self.continuity is not None:
                 self.continuity.close()
@@ -296,7 +314,10 @@ class MemoryRuntime(Protocol):
         ...
 
     async def start_background_jobs(
-        self, scope: Scope, *, security: RequestSecurityContext,
+        self,
+        scope: Scope,
+        *,
+        security: RequestSecurityContext,
     ) -> BackgroundJobStartResult:
         """注册固定 home 的自动建树；需开启树与自动开关及支持周期的调度器。"""
         ...
@@ -326,6 +347,7 @@ class ManagedMemoryRuntime(MemoryRuntime, Protocol):
 
     @property
     def configuration(self) -> ManagedConfiguration:
+        """返回本次装配的配置管理能力。"""
         ...
 
 
@@ -364,7 +386,10 @@ class _ServerRuntime:
         return getattr(self._runtime, "configuration", None)
 
     async def start_background_jobs(
-        self, scope: Scope, *, security: RequestSecurityContext,
+        self,
+        scope: Scope,
+        *,
+        security: RequestSecurityContext,
     ) -> BackgroundJobStartResult:
         return await self._runtime.start_background_jobs(scope, security=security)
 
@@ -395,7 +420,8 @@ class _MemoryRuntime:
     configuration: Any = None
     _resources: SecurityResourceOwner | None = field(default=None, repr=False)
     _register_background_jobs: Callable[..., Awaitable[BackgroundJobStartResult]] | None = field(
-        default=None, repr=False,
+        default=None,
+        repr=False,
     )
     _shutdown_lock: Any = field(default_factory=threading.RLock, init=False, repr=False)
     _drain_lock: Any = field(default_factory=threading.Lock, init=False, repr=False)
@@ -410,7 +436,10 @@ class _MemoryRuntime:
     _watchdog_stopped: bool = field(default=True, init=False, repr=False)
 
     async def start_background_jobs(
-        self, scope: Scope, *, security: RequestSecurityContext,
+        self,
+        scope: Scope,
+        *,
+        security: RequestSecurityContext,
     ) -> BackgroundJobStartResult:
         """注册工作委托现有 Scheduler，自有循环与关闭屏障保持统一。"""
         self._validate_resources()
@@ -575,7 +604,8 @@ class _MemoryRuntime:
                 )
             wait_election = getattr(self.api, "wait_for_dreaming_election", None)
             election_stopped = not callable(wait_election) or self._close_step(
-                "wait_for_dreaming_election", wait_election,
+                "wait_for_dreaming_election",
+                wait_election,
             )
             ingest_stopped = self._close_step(
                 "ingest_jobs.close(wait=True)", lambda: self._kernel.ingest_jobs.close(wait=True)
@@ -734,9 +764,7 @@ def _merge_kernel_config(defaults: AssemblyContext, overrides: AssemblyContext) 
         return ctx
 
     base = defaults.lookup("engine", "default")
-    ctx.namespaces["engine"]["default"] = replace(
-        engine, params={**base.params, **engine.params}
-    )
+    ctx.namespaces["engine"]["default"] = replace(engine, params={**base.params, **engine.params})
     if "default" not in overrides.namespaces.get("constructor", {}):
         target = resolve_index_builder_default(ctx.globals)
         # 关闭向量后仍需真源读写，纯倒排 builder 无法提供该能力。
@@ -782,9 +810,7 @@ def _experience_author_key(root: ComponentConfig) -> str:
     return next(iter(keys), reveal_secret(fallback).strip())
 
 
-def _validate_experience_store_affinity(
-    root: ComponentConfig, erasure_kv: KVStore
-) -> None:
+def _validate_experience_store_affinity(root: ComponentConfig, erasure_kv: KVStore) -> None:
     """经验算子的原文 store 须与清除标记同一后端实例（检视遗留 #1 的装配期防线）。
 
     curator / appraiser 实例 params 显式声明 ``message_store`` 引用时，解析出的
@@ -825,7 +851,8 @@ def _make_erasure_callback(root: ComponentConfig, experience: ExperienceConfig |
     _validate_experience_store_affinity(root, erasure_kv)
     utility = UtilityStore(erasure_kv)
     return make_erasure_callback(
-        utility, author_key=author_key,
+        utility,
+        author_key=author_key,
     )
 
 
@@ -874,11 +901,15 @@ def _build_kernel(
         # are not observed and must remain usable after this runtime closes.
         from jiuwen_memory.storage.base import BaseStore
 
-        trace_resources = tuple(resource for resource in reversed(lifecycle.created)
-                                if isinstance(resource, TraceCollector))
+        trace_resources = tuple(
+            resource
+            for resource in reversed(lifecycle.created)
+            if isinstance(resource, TraceCollector)
+        )
         owner.share_with(SecurityResourceOwner(trace_resources))
-        stores = tuple(resource for resource in reversed(lifecycle.created)
-                       if isinstance(resource, BaseStore))
+        stores = tuple(
+            resource for resource in reversed(lifecycle.created) if isinstance(resource, BaseStore)
+        )
         owner.share_with(SecurityResourceOwner(stores))
         for resource in lifecycle.created:
             if isinstance(resource, SpaceManager):
@@ -911,6 +942,7 @@ def _bind_collective_extractor(ctx: AssemblyContext):
     if "collective_turn" in ctx.namespaces.get("extractor", {}):
         producer = ExtractorProducer.bind_named("collective_turn", ctx)
     else:
+
         @lru_cache(maxsize=1)
         def producer():
             return ExtractorProducer.build("team_llm", {"llm": "default"}, ctx)
@@ -936,7 +968,16 @@ def _assemble_kernel(
 
     if policies is not None:
         ctx.globals["policies"] = dict(policies)
+    video_factory = VideoResourceProducer.dep(ComponentConfig(
+        params={"video_resources": ctx.globals.get("video_resources", "default")}, ctx=ctx,
+    ))
+    video_enabled = video_factory.prepare()
     protected_bindings = deployment_bindings(ctx)
+    from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
+        embedding_configured,
+    )
+
+    ctx.globals["_video_embedding_configured"] = embedding_configured(ctx)
     schema_enabled = as_bool(ctx.globals.get("schema_enabled"), default=False)
     configured_schema_targets = _configured_schema_targets(ctx)
     if configured_schema_targets and not schema_enabled:
@@ -974,13 +1015,13 @@ def _assemble_kernel(
         human.health()
         human_limiter = (
             RateLimitProducer.build_named("human", ctx)
-            if "human" in ctx.namespaces.get("rate_limiter", {}) else
-            RateLimitProducer.build("token_bucket", {"capacity": 10, "refill_per_sec": 1}, ctx)
+            if "human" in ctx.namespaces.get("rate_limiter", {})
+            else RateLimitProducer.build("token_bucket", {"capacity": 10, "refill_per_sec": 1}, ctx)
         )
         human_guard = (
             WorkloadGuardProducer.build_named("human", ctx)
-            if "human" in ctx.namespaces.get("workload_guard", {}) else
-            WorkloadGuardProducer.build("semaphore", {"max_concurrent": 4}, ctx)
+            if "human" in ctx.namespaces.get("workload_guard", {})
+            else WorkloadGuardProducer.build("semaphore", {"max_concurrent": 4}, ctx)
         )
         human_limiter.health()
         human_guard.health()
@@ -1152,9 +1193,7 @@ def _assemble_kernel(
         # 空间名的 experience 写入按它鉴权（own 时落点就是写入落点，已由现有
         # 逻辑校验）。未配置经验的部署传缺省 own，鉴权逻辑空过。
         experience_default_space=(
-            experience_config.default_space
-            if experience_config is not None
-            else DEFAULT_SPACE_OWN
+            experience_config.default_space if experience_config is not None else DEFAULT_SPACE_OWN
         ),
         # 按作者清除的登记回调注入删除事务（§2.5.2）：None 时 API 内部按
         # 缺省构造（现有行为），装配不因特性关闭而改 SpaceLifecycleService。
@@ -1175,6 +1214,17 @@ def _assemble_kernel(
         executor=executor,
         merge_extract_default=_merge_extract_default(ctx),
     )
+    api._video_embedding_configured = ctx.globals["_video_embedding_configured"]  # pylint: disable=protected-access
+    if video_enabled:
+        from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
+            VideoModelUpdates,
+        )
+
+        api._video_resources = video_factory.build(  # pylint: disable=protected-access
+            updates=VideoModelUpdates(ctx),
+        )
+        with _assembly_lifecycle(ctx) as lifecycle:
+            lifecycle.failure_cleanup.append(api.video_resources.close)
     _reject_routing_without_space_authorization(api)
     watchdog: Watchdog | None = None
     has_shadow = storage.has_shadow_index()
@@ -1204,8 +1254,9 @@ def _assemble_kernel(
     for name in sorted(shadow_names):
         if storage.has_shadow_index(name):
             shadows.append(storage.shadow_index(name))
-    privacy_resources = tuple(item for item in (privacy, human, human_limiter, human_guard)
-                              if item is not None)
+    privacy_resources = tuple(
+        item for item in (privacy, human, human_limiter, human_guard) if item is not None
+    )
     resources = SecurityResourceOwner((authorizer, *shadows, audit_logger, *privacy_resources))
     if collective_members is not None:
         resources.add_close_callback(collective_members.close)
@@ -1597,3 +1648,20 @@ def _bind_server_security(kernel: _Kernel, selected: Any, *, auto_security: bool
     authenticator = getattr(selected, "authenticator", None)
     if authenticator is not None:
         kernel.api._bind_credential_sources(authenticator)  # pylint: disable=protected-access
+
+
+def create_video_resources(
+    settings: dict, *, config: dict | None = None,
+) -> VideoResourceService:
+    """Build a host-owned video resource service; the host must close it.
+
+    Settings are trusted host configuration, never browser-supplied filesystem paths.
+    """
+    ctx = default_context()
+    if config is not None:
+        ctx = _merge_kernel_config(ctx, Config.from_dict(config).context())
+    register_controllers()
+    factory = VideoResourceProducer.dep(ComponentConfig(
+        params={"video_resources": ctx.globals.get("video_resources", "default")}, ctx=ctx,
+    ))
+    return factory.build(settings=settings)

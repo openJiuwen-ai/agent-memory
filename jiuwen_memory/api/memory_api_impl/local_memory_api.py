@@ -138,6 +138,7 @@ class LocalMemoryAPI(
         self._continuity_connectors = (
             continuity_connectors if continuity_connectors is not None else {}
         )
+        self._video_resources = None
         self._engine = engine
         self._privacy = privacy
         self._init_human_view()
@@ -261,6 +262,10 @@ class LocalMemoryAPI(
             raise ValidationError("显式 authorizer 不得关闭已配置 router 的空间治理")
         self._authorizer = authorizer
         self._require_grant_management = management_required
+
+    @property
+    def video_resources(self):
+        return self._video_resources
 
     def close(self) -> None:
         """增量 CloseableSecurityCapability：纯 API 句柄也委托其装配根释放资源。"""

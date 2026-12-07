@@ -184,6 +184,7 @@ def _offline_in_process_config(tmp_path, monkeypatch):
     - ``fulltext_store`` → memory（不连远端 ES；document 模式召回走 shadow FTS5）
     - ``markdown_store`` root → tmp_path（隔离写盘，不污染生产 md 目录）
     - ``watch_document`` → False（不起文件监听线程，避免测试后残留）
+    - ``video_archive`` → False（视频为模拟数据，不调用 FFmpeg；真实归档由集成测试覆盖）
 
     仅影响实际 ``initialize`` SDK client 的 TestSdkMode；TestPrepareEnvelope /
     TestRecallFilters / TestHttpScopePayload / TestAvailability 不装配 client，
@@ -204,6 +205,7 @@ def _offline_in_process_config(tmp_path, monkeypatch):
         cfg = _orig(experience_space=experience_space)
         cfg["globals"]["embedder_dim"] = 64
         cfg["globals"]["watch_document"] = False
+        cfg["globals"]["video_archive"] = False
         cfg["llm"]["default"] = "echo"
         cfg["extractor"].update(default="keyword", document_fact="keyword")
         cfg["tokenizer"] = {"default": {"target": "whitespace"}}

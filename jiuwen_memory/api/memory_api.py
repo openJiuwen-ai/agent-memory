@@ -74,6 +74,7 @@ from jiuwen_memory.control import (
     UpdateSelector,
 )
 from jiuwen_memory.control.application.personal_memory import PersonalPage, PersonalSearchResult
+from jiuwen_memory.control.video_resources import VideoResourceService
 from jiuwen_memory.retrieval import DisclosureLevel, RetrievalResult
 from jiuwen_memory.storage.collective_members import Dimension, Member, MemberStatus
 
@@ -543,6 +544,16 @@ class MemoryAPI(ABC):
         """Pre-flight WRITE 鉴权，不落盘。用于长耗时摄入任务入队前拒绝无权限请求，
         避免 DoS（队列被无权限请求占满）。后台实际写入仍保留一次鉴权作防御层。
         """
+
+    @property
+    def video_resources(self) -> VideoResourceService | None:
+        """Optional scope-authorized native video resource service for trusted hosts."""
+        return None
+
+    @property
+    def video_embedding_configured(self):
+        """Whether this runtime has an embedding configuration for new video ingestion."""
+        return getattr(self, "_video_embedding_configured", False)
 
     def supports_video_ingest(self) -> bool:
         """Whether the explicit local-video ingest route is fully assembled."""

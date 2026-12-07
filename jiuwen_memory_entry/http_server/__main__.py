@@ -37,6 +37,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from openai import RateLimitError
 
+from jiuwen_memory.api import VideoResourceError as VideoError
+from jiuwen_memory.api import create_video_resources
 from jiuwen_memory_entry.core.api_contract import (
     CONFIG_VERBS,
     error_trace,
@@ -64,6 +66,7 @@ from jiuwen_memory_entry.portal.sessions import (
     bootstrap,
 )
 from jiuwen_memory_entry.portal.static import serve_portal_file
+from jiuwen_memory_entry.portal.video_impl.video_http import handle_video_request
 
 _PROFILE_PREFETCH_VERB = "profile-summary-prefetch"
 
@@ -229,6 +232,10 @@ class HttpServer(Server):
         self.agent_connections = None
         self._http_agent_owner = None
         self._agent_lock = threading.Lock()
+        video_settings = http_settings.get("portal_video")
+        self.video_library = self.api.video_resources
+        if self.video_library is None and video_settings:
+            self.video_library = create_video_resources(video_settings)
 
     def agent_manager(self, address):
         """Return the Agent manager for this server's listening address, if configured."""
@@ -300,7 +307,20 @@ class HttpServer(Server):
             self.agent_connections.stop_scan_schedule()
         if self._owns_portal_sessions:
             self.portal_sessions.close()
+        if self.video_library is not None and self.video_library is not self.api.video_resources:
+            self.video_library.close()
         super().close(wait=wait)
+
+    def configure_video_models(self, store, authorize, *, embedding_defaults=None):
+        """Trusted host injection; browser requests never select credential storage."""
+        from jiuwen_memory_entry.portal.video_impl.video_models import VideoModels
+
+        if self.video_library is None:
+            raise ValidationError("video resources must be configured before model settings")
+        self.video_library.models = VideoModels(
+            store, authorize, embedding_defaults=embedding_defaults,
+            model_updates=getattr(self.video_library, "model_updates", None),
+        )
 
     @classmethod
     def build(cls, config, spaces=None, *, security_runtime=None):
@@ -408,6 +428,37 @@ class HttpServer(Server):
             timeout = _READ_TIMEOUT
 
             @contextmanager
+            def portal_video_context(self, request_id, *, writing):
+                if not srv.portal_enabled or not self._portal_origin_allowed(
+                    require_origin=writing,
+                ):
+                    raise VideoError(404, "video route not found")
+                valid, access = srv.portal_sessions.lookup(
+                    self.headers.get("Cookie"),
+                    token=self.headers.get(SESSION_HEADER),
+                )
+                if not valid or srv.security_runtime is None:
+                    raise AuthenticationError("Portal session unavailable")
+                credentials, owner, write_scope, _experience_space = access
+                runtime = srv.security_runtime
+                with authenticated(
+                    runtime.authenticator,
+                    credentials,
+                    audit=getattr(runtime, "audit", None) or srv.audit,
+                    limiter=getattr(runtime, "rate_limiter", None),
+                    workload_guard=getattr(runtime, "workload_guard", None),
+                    surface=Surface.HTTP,
+                    request_id=request_id,
+                ) as security:
+                    actor = security.auth.actor
+                    if actor != owner or not actor.org or not actor.user:
+                        raise AuthenticationError("Portal session identity changed")
+                    scope = write_scope or actor
+                    if (scope.org, scope.user) != (actor.org, actor.user):
+                        raise AuthenticationError("Portal video scope mismatch")
+                    yield security, scope
+
+            @contextmanager
             def human_primary_auth(self):
                 runtime = srv.security_runtime
                 if runtime is None:
@@ -424,32 +475,45 @@ class HttpServer(Server):
                     yield security
 
             def handle_get(self) -> None:
+                if handle_video_request(self, srv):
+                    return
                 if self.path.startswith("/security/privacy") and handle_human_request(
                     self, srv.human_view, post=False
                 ):
                     return
                 request_id = uuid.uuid4().hex
                 static_path = self.path.partition("?")[0]
-                if srv.portal_enabled and (
+                portal_path = (
                     static_path.rstrip("/") == "/portal"
                     or static_path.startswith("/portal/assets/")
-                ):
+                    or static_path in {
+                        "/portal/video.js",
+                        "/portal/video.css",
+                        "/portal/video-preview.js",
+                    }
+                )
+                if srv.portal_enabled and portal_path:
                     if not (
                         self._portal_origin_allowed(require_origin=False)
                         and serve_portal_file(self, static_path)
                     ):
-                        self._send_error("NotFound", request_id=request_id)
+                        self.send_api_error("NotFound", request_id=request_id)
                 elif self.path.rstrip("/") == "/healthz":
                     body = {"status": "ok", "profile": srv.config.profile}
                     authenticator = srv.authenticator
-                    if (authenticator is not None and authenticator.mode() == "trusted"
-                            and getattr(srv.api, "_document_mode", False)):
+                    if (
+                        authenticator is not None
+                        and authenticator.mode() == "trusted"
+                        and getattr(srv.api, "_document_mode", False)
+                    ):
                         body["collective_document"] = True
                     self.send(200, body, request_id=request_id)
                 else:
-                    self._send_error("NotFound", self.path, request_id=request_id)
+                    self.send_api_error("NotFound", self.path, request_id=request_id)
 
             def handle_post(self) -> None:
+                if handle_video_request(self, srv):
+                    return
                 if self.path.startswith("/security/privacy") and handle_human_request(
                     self, srv.human_view, post=True, primary_auth=self.human_primary_auth
                 ):
@@ -467,63 +531,66 @@ class HttpServer(Server):
                     }:
                         manager = srv.agent_manager(self.server.server_address)
                     if manager is None or manager.http is None:
-                        self._send_error("NotFound", request_id=request_id)
+                        self.send_api_error("NotFound", request_id=request_id)
                         return
                 elif is_portal:
                     verb = self.path.removeprefix("/portal/api/").strip("/")
                     if verb != "bootstrap" and (verb != "launch" or browser_request):
-                        self._send_error("NotFound", request_id=request_id)
+                        self.send_api_error("NotFound", request_id=request_id)
                         return
                 elif self.path.startswith("/v1/"):
                     verb = self.path.removeprefix("/v1/").strip("/")
                     if browser_request and verb not in BROWSER_VERBS:
-                        self._send_error("NotFound", request_id=request_id)
+                        self.send_api_error("NotFound", request_id=request_id)
                         return
                     browser_only = EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | {"agent_connections"}
                     portal_verb = browser_request and verb in browser_only
                     standard_verb = is_known_verb(verb) or verb in CONFIG_VERBS
                     if not (standard_verb or portal_verb or verb == _PROFILE_PREFETCH_VERB):
-                        self._send_error("UnknownVerb", verb, request_id=request_id)
+                        self.send_api_error("UnknownVerb", verb, request_id=request_id)
                         return
                 else:
-                    self._send_error("NotFound", self.path, request_id=request_id)
+                    self.send_api_error("NotFound", self.path, request_id=request_id)
                     return
                 portal_request = is_portal or browser_request
                 if portal_request and (
                     not srv.portal_enabled or not self._portal_origin_allowed(require_origin=True)
                 ):
-                    self._send_error("NotFound", request_id=request_id)
+                    self.send_api_error("NotFound", request_id=request_id)
                     return
                 if portal_request or agent_mcp or verb in CONFIG_VERBS | {_PROFILE_PREFETCH_VERB}:
                     if self.headers.get_content_type() != "application/json":
-                        self._send_error("BadRequest", "JSON required", request_id=request_id)
+                        self.send_api_error("BadRequest", "JSON required", request_id=request_id)
                         return
                 length_status, length = _parse_content_length(
                     self.headers, max_body_bytes=srv.max_body_bytes
                 )
                 if length_status == 400:
-                    self._send_error("BadRequest", "invalid Content-Length", request_id=request_id)
+                    self.send_api_error(
+                        "BadRequest", "invalid Content-Length", request_id=request_id
+                    )
                     return
                 if length_status == 413:
-                    self._send_error("PayloadTooLarge", request_id=request_id)
+                    self.send_api_error("PayloadTooLarge", request_id=request_id)
                     return
                 runtime = srv.security_runtime
                 if runtime is None:
-                    self._send_error("SecurityUnavailable", request_id=request_id)
+                    self.send_api_error("SecurityUnavailable", request_id=request_id)
                     return
 
                 if is_portal and verb == "bootstrap":
                     if length > 512:
-                        self._send_error("BadRequest", request_id=request_id)
+                        self.send_api_error("BadRequest", request_id=request_id)
                         return
                     try:
                         body, cookie = bootstrap(
-                            srv.portal_sessions, json.loads(_read_body(self.rfile, length)),
+                            srv.portal_sessions,
+                            json.loads(_read_body(self.rfile, length)),
                         )
                     except (ValueError, TypeError):
                         body, cookie = None, None
                     if body is None:
-                        self._send_error("AuthenticationError", request_id=request_id)
+                        self.send_api_error("AuthenticationError", request_id=request_id)
                     else:
                         self.send(200, body, request_id=request_id, cookie=cookie)
                     return
@@ -531,10 +598,11 @@ class HttpServer(Server):
                 write_scope = experience_space = None
                 if browser_request:
                     valid, access = srv.portal_sessions.lookup(
-                        self.headers.get("Cookie"), token=self.headers.get(SESSION_HEADER),
+                        self.headers.get("Cookie"),
+                        token=self.headers.get(SESSION_HEADER),
                     )
                     if not valid:
-                        self._send_error("AuthenticationError", request_id=request_id)
+                        self.send_api_error("AuthenticationError", request_id=request_id)
                         return
                     credentials, owner, write_scope, experience_space = access
                 authenticator = runtime.authenticator
@@ -591,17 +659,17 @@ class HttpServer(Server):
                         try:
                             payload = json.loads(raw) if raw else None
                         except (TypeError, ValueError) as json_error:
-                            self._send_error(
+                            self.send_api_error(
                                 "BadRequest",
                                 f"invalid JSON: {json_error}",
                                 request_id=security.request_id,
                             )
                             return
                         if is_portal:
-                            if (
-                                not isinstance(payload, dict)
-                                or payload.keys() - {"write_target", "experience_space"}
-                            ):
+                            if not isinstance(payload, dict) or payload.keys() - {
+                                "write_target",
+                                "experience_space",
+                            }:
                                 raise ValidationError("invalid Portal launch fields")
                             owner = deepcopy(security.auth.actor)
                             if "write_target" in payload:
@@ -615,9 +683,15 @@ class HttpServer(Server):
                                 page_bound=experience_space is not None,
                             )
                             body = {
-                                "portal_url": urlunsplit((
-                                    "http", self.headers["Host"], "/portal/", "", f"access={token}",
-                                )),
+                                "portal_url": urlunsplit(
+                                    (
+                                        "http",
+                                        self.headers["Host"],
+                                        "/portal/",
+                                        "",
+                                        f"access={token}",
+                                    )
+                                ),
                             }
                         elif agent_mcp:
                             body = invoke_agent_mcp(
@@ -632,8 +706,12 @@ class HttpServer(Server):
                                     raise PermissionDeniedError(message="local browser required")
                                 manager = srv.agent_manager(self.server.server_address)
                             body = invoke_browser_api(
-                                srv.api, verb, payload, configuration=srv.configuration,
-                                security=security, write_scope=write_scope,
+                                srv.api,
+                                verb,
+                                payload,
+                                configuration=srv.configuration,
+                                security=security,
+                                write_scope=write_scope,
                                 experience_space=experience_space,
                                 agent_connections=manager,
                             )
@@ -648,7 +726,10 @@ class HttpServer(Server):
                             body = {"body": snapshot["body"]}
                         elif verb in CONFIG_VERBS:
                             body = invoke_configuration(
-                                srv.configuration, verb, payload, security,
+                                srv.configuration,
+                                verb,
+                                payload,
+                                security,
                             )
                         else:
                             raw_collective = self.headers.get(COLLECTIVE_CONTEXT_HEADER)
@@ -667,11 +748,11 @@ class HttpServer(Server):
                             srv.register_profile_owner(security)
                         self.send(200, body, request_id=security.request_id)
                 except AuthenticationError:
-                    self._send_error("AuthenticationError", request_id=request_id)
+                    self.send_api_error("AuthenticationError", request_id=request_id)
                 except RateLimitedError:
-                    self._send_error("RateLimitedError", request_id=request_id)
+                    self.send_api_error("RateLimitedError", request_id=request_id)
                 except (AgentMemoryError, RateLimitError) as api_error:
-                    self._send_error(
+                    self.send_api_error(
                         type(api_error),
                         api_error,
                         request_id=context_request_id,
@@ -683,7 +764,7 @@ class HttpServer(Server):
                         context_request_id,
                         type(request_error).__name__,
                     )
-                    self._send_error("InternalError", request_id=context_request_id)
+                    self.send_api_error("InternalError", request_id=context_request_id)
 
             def _uses_portal_session(self) -> bool:
                 return (
@@ -714,8 +795,10 @@ class HttpServer(Server):
                     return False
 
             def handle_unsupported(self) -> None:
+                if handle_video_request(self, srv):
+                    return
                 request_id = uuid.uuid4().hex
-                self._send_error("MethodNotAllowed", self.command, request_id=request_id)
+                self.send_api_error("MethodNotAllowed", self.command, request_id=request_id)
 
             def send_error(self, code, message=None, explain=None):  # noqa: ANN001
                 if code == 501:
@@ -728,7 +811,7 @@ class HttpServer(Server):
             ) -> None:  # quiet by default
                 pass
 
-            def _send_error(
+            def send_api_error(
                 self,
                 error: object,
                 detail: object = "",

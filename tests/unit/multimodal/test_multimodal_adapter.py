@@ -382,10 +382,14 @@ def test_video_normalizer_uses_configured_temp_root(tmp_path, monkeypatch) -> No
         return [], []
 
     monkeypatch.setattr(VideoNormalizer, "_run_pipeline", fake_run_pipeline)
-    normalizer = VideoNormalizer.from_config({
-        "temp_root": str(temp_root),
-        "local_media_roots": [{"scope": {"org": "org-1", "user": "user-1"}, "root": str(tmp_path)}],
-    })
+    normalizer = VideoNormalizer.from_config(
+        {
+            "temp_root": str(temp_root),
+            "local_media_roots": [
+                {"scope": {"org": "org-1", "user": "user-1"}, "root": str(tmp_path)}
+            ],
+        }
+    )
     normalizer.normalize(
         RawPayload(
             id="video-1",
@@ -492,11 +496,18 @@ def test_video_caption_uses_base64_video_url(tmp_path, monkeypatch) -> None:
         @staticmethod
         def chat(messages, **options):
             calls.append((messages, options))
-            return '{"visual_summary":"demo"}'
+            return (
+                '{"visual_summary":"demo","detailed_caption":"A demo scene.",'
+                '"environment":"Studio"}'
+            )
 
     result = _offline_vu(clip_path, "describe", RecordingVLM())
 
-    assert result == {"visual_summary": "demo"}
+    assert result == {
+        "visual_summary": "demo",
+        "detailed_caption": "A demo scene.",
+        "environment": "Studio",
+    }
     content = calls[0][0][0].content
     assert isinstance(content, list)
     assert content[0] == {
@@ -504,7 +515,7 @@ def test_video_caption_uses_base64_video_url(tmp_path, monkeypatch) -> None:
         "video_url": {"url": "data:video/mp4;base64,dmlkZW8="},
     }
     assert content[1] == {"type": "text", "text": "describe"}
-    assert calls[0][1] == {"max_tokens": 512, "temperature": 0.4}
+    assert calls[0][1] == {"max_tokens": 4096, "temperature": 0.4}
 
 
 def test_video_caption_rejects_oversized_inline_video(tmp_path) -> None:
@@ -626,6 +637,8 @@ def test_multimodal_config_add_and_search_end_to_end(tmp_path, monkeypatch) -> N
     video_params["local_media_roots"] = [
         {"scope": {"org": "org-1", "user": "user-1"}, "root": str(tmp_path)}
     ]
+    # This fixture uses non-media bytes to test parsing only; real archiving has its own E2E.
+    settings["globals"]["video_archive"] = False
     # Pipeline 被 mock，两个模型端口只需用 echo 完成装配。
     settings["llm"]["video_text"]["target"] = "echo"
     settings["llm"]["video_vision"]["target"] = "echo"
@@ -680,6 +693,8 @@ def test_video_add_and_prefixed_job_status_share_handler_route(tmp_path, monkeyp
     video_params["local_media_roots"] = [
         {"scope": {"org": "org-1", "user": "user-1"}, "root": str(tmp_path)}
     ]
+    # This fixture uses non-media bytes to test parsing only; real archiving has its own E2E.
+    settings["globals"]["video_archive"] = False
     # Pipeline 被 mock，两个模型端口只需用 echo 完成装配。
     settings["llm"]["video_text"]["target"] = "echo"
     settings["llm"]["video_vision"]["target"] = "echo"

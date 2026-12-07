@@ -80,9 +80,24 @@ class LocalMediaImports:
         """Whether any local import roots are configured."""
         return bool(self._roots)
 
-    def stage(self, uri: str, scope: Scope, run_root: Path) -> Path:
+    def stage(
+        self,
+        uri: str,
+        scope: Scope,
+        run_root: Path,
+        *,
+        max_bytes: int | None = None,
+        reserve_bytes: int = 0,
+    ) -> Path:
         """Copy an admitted, safely opened file; downstream tools never reopen the input path."""
         with self._open_admitted(uri, scope) as (path, source):
+            if max_bytes is not None:
+                size = os.fstat(source.fileno()).st_size
+                if size > max_bytes:
+                    raise ValidationError("video exceeds the import size limit")
+                if shutil.disk_usage(run_root).free < reserve_bytes + size * 2:
+                    raise BackendError("insufficient video archive storage")
+                return _stage_copy(source, run_root, path.name, max_bytes=max_bytes)
             return _stage_copy(source, run_root, path.name)
 
     def preflight_video(self, uri: str, scope: Scope) -> str:
@@ -94,7 +109,11 @@ class LocalMediaImports:
 
     @contextmanager
     def _open_admitted(
-        self, uri: str, scope: Scope, *, reject_links: bool = False,
+        self,
+        uri: str,
+        scope: Scope,
+        *,
+        reject_links: bool = False,
     ) -> Iterator[tuple[Path, BinaryIO]]:
         roots = self._roots.get(tuple(getattr(scope, dim) for dim in _DIMS), ())
         if not roots:
@@ -116,18 +135,37 @@ class LocalMediaImports:
             raise PermissionDeniedError(_DENIED) from None
 
 
-def _stage_copy(source: BinaryIO, run_root: Path, name: str) -> Path:
+def _stage_copy(
+    source: BinaryIO,
+    run_root: Path,
+    name: str,
+    *,
+    max_bytes: int | None = None,
+) -> Path:
     # Each call owns a distinct snapshot, including repeated basenames in one task.
     input_root = None
     try:
         input_root = Path(tempfile.mkdtemp(prefix="input-", dir=run_root))
         staged = input_root / name
         with staged.open("xb") as target:
-            shutil.copyfileobj(source, target)
+            if max_bytes is None:
+                shutil.copyfileobj(source, target)
+            else:
+                written = 0
+                while True:
+                    chunk = source.read(min(1024 * 1024, max_bytes - written + 1))
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise ValidationError("video grew beyond the import size limit")
+                    target.write(chunk)
         return staged
-    except OSError:
+    except (OSError, ValidationError) as exc:
         if input_root is not None:
             shutil.rmtree(input_root, ignore_errors=True)
+        if isinstance(exc, ValidationError):
+            raise
         raise BackendError("cannot stage local media in the task directory") from None
 
 

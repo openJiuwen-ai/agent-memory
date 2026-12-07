@@ -21,6 +21,8 @@ AgentEngine / CloudEngine 共用 `doc_mode_support.edit_document`：普通编辑
 
 ## 模块地图
 
+视频资源分类由 video_archive_impl/library.py 读取有效记忆初始值，人工覆盖只保存资源登记；分类与文字组合筛选先于计数分页。保存分类必须校验完整 Scope、写权限和成功且可编辑的解析状态。
+
 个人聚合辅助 `application/personal_memory.py` 在授权回调返回的完整条目集合上筛选来源、
 Agent、文档项目、生命周期、认知层级、记忆分类及正文／标签，再计算 count、snapshot 和分页；
 来源／Agent／项目／记忆分类选项仍来自过滤前的授权集合。不接收或构造客户端身份。
@@ -286,3 +288,25 @@ background_trace。任务策略在装配时绑定，不读取提交请求覆盖�
 类型（默认 default，内置 evolve/middle_to_long/dreaming），取消路径也成对结束作用域。
 
 文档团队直写的标签/坐标校验由 engine_impl/doc_mode_support.py 统一完成；Agent/Cloud 两引擎共用，API 保留键校验不放宽。
+
+AgentEngine 的批量更新候选解析逐条验证 DomainStore 返回记录的完整 Scope；不调用未定义的 CloudEngine 私有辅助方法，错域候选在变更前拒绝。
+
+### 原生视频资源与归档
+
+新资源创建、上传及原生受管副本准备均复核运行时 Embedding 配置，缺失时拒绝；不限制已有资源读取。
+资源服务关闭先等待归档/预览工作，再关闭视频模型更新器，更新器等待在途配置提交并释放其拥有的客户端。
+
+`video_archive_impl/library.py` 管理视频资源、任务关联及图片交付数据；`native.py` 将已鉴权的视频写入接到受管副本与归档调度；`storyboards.py` 的 `process_archive` 统一推进单资源状态，负责归档发布、哈希复核及副本释放；HTTP 与 SDK 共用资源初始化。FFmpeg 实现在 common/media/media_impl，SQLite 事务在 storage/video_impl/video_resources.py。写入 PEP 在授权后准备受管副本，在核心提交后通知归档；批量路径保留相邻非视频项的合并抽取语义。归档失败不改变核心写入回执。资源 OS 租约跨 SDK 进程覆盖准备、解析与归档，活动资源不被另一实例初始化重置。中断且无法确认提交结果时保留副本和已知 ID，标记需对账，不自动重放、到期删除或再次解析。关闭等待归档线程并释放租约。
+
+自动归档初始化先验证导入绑定；可选配置无效或推导目录不可写时不阻断文本，显式配置仍严格报错。
+内核关闭视频资源失败后仍执行其他独立资源清理，保留原异常并在多个失败时聚合上报。
+
+视频能力查询报告运行时 vision/ASR 停用项，原生准备在复制源文件前复核启停；资源读取不依赖启停状态。
+
+视频资源服务契约位于 `video_resources.py`，只定义协议、错误和稳定路由前缀；资源登记、归档编排及恢复均在 `video_archive_impl/`。公共契约不导入具体实现。
+
+`VideoResourceProducer` 在 `video_resources` 配置段注册资源实现，内置 `local` 由 `video_archive_impl/__init__.py` 注册；配置通过 `globals.video_resources` 选择具名或内联服务，装配负责注入受管配置及共享依赖。模型设置、热更新和发布句柄分别使用协议，不暴露具体实现。
+
+资源插件提供独立装配端口：prepare 在规约装配前准备配置并声明是否启用，build 在依赖就绪后交付服务。默认本地目录推导与导入根处理只属于 local 插件；其他实现无需配置本地归档目录。
+
+原生视频准备在资源租约和同实例准备标记下执行；复制、探测和摘要不持全局锁，发布仅在短临界区重新校验服务状态和路径。关闭等待在途准备退出。已物理删除的关联记忆仅跳过 NotFoundError，不吞权限或后端故障；文字/分类筛选至多复核1000个候选，超过时明确拒绝并要求缩小项目或来源。

@@ -44,7 +44,8 @@ def default_config_dict() -> dict[str, Any]:
             # TemporalEntity 是 Schema Property 的只读检索视图；默认不装配，
             # 不影响普通召回。启用后仍需 query extension 或自动时间分支命中。
             "schema_temporal_enabled": False,
-            # construction 重要度 F12 重要度类别 → 数值（浮点字符串）。LLM 只判类别，classifier/extractor/
+            # construction 重要度 F12 重要度类别 → 数值（浮点字符串）。LLM 只判类别，
+            # classifier/extractor/
             # abstractor 装配期按此查表；YAML 覆盖时整张表替换，未命中类别取 "default"。
             # 与 construction.common.DEFAULT_IMPORTANCE_CATEGORY_MAP 保持一致。
             "importance_category_map": {
@@ -92,7 +93,8 @@ def default_config_dict() -> dict[str, Any]:
             "vector_enabled": True,
             "graph_enabled": True,
             "rerank_enabled": True,
-            # 次级排序（retrieval 次级排序 F11）总开关：threshold 之后、top_k 之前，仅精排（校准）路径
+            # 次级排序（retrieval 次级排序 F11）总开关：threshold 之后、top_k 之前，
+            # 仅精排（校准）路径
             # 生效；默认关闭，算子参数在 secondary_scorer 段。与 rerank_enabled 同放 globals：
             # 检索器经 config.get 读取（本实例 params 优先、回退 globals），写在任一处都生效。
             "secondary_rank_enabled": False,
@@ -379,6 +381,7 @@ def default_config_dict() -> dict[str, Any]:
         "scheduler": {_D: {"target": "in_process", "params": {}}},
         "ingest_job": {_D: {"target": "in_process", "params": {}}},
         # F10：阻塞执行器（llm / io 两个线程池），三个引擎与 API 层共享同一实例。
+        "video_resources": {_D: {"target": "local", "params": {}}},
         "executor": {_D: {"target": "thread_pool", "params": {}}},
         # F10：写入链路的 per-user 锁。基线是离线进程内栈，故显式声明 memory 锁
         # （不是代码兜底）；多实例部署必须覆盖为 redis，见部署文档。

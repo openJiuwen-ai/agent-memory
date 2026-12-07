@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-06 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -22,6 +22,56 @@
 ```json
 {"scope":{"org":"demo","space":"chat","user":"u1","session":"s1"},"items":[{"content":"周五提交可以吗？","system_metadata":{"message_role":"assistant"}},{"content":"我再想想","system_metadata":{"message_role":"user"}}],"system_metadata":{"infer":"true","middle":"true"}}
 ```
+
+## Portal 视频资源（HTTP 宿主）
+
+资源路由 `/v1/portal-videos` 与通用 MemoryAPI 分流，不增加 MemoryAPI 方法。
+已装配媒体库的 HTTP 宿主开放以下操作；SDK/shared 支持资源列表、详情、分类保存和已归档图片交付，不开放浏览器上传与模型设置。
+
+| 方法与路径（相对此前缀） | 契约 |
+|---|---|
+| GET `/capabilities` | 上传/解析开关、缺少组件、大小和时长限制；不代表模型推理健康 |
+| GET / POST `/settings` | 读取脱敏模型设置及应用状态；带 version 保存 vision/asr 并按宿主能力热应用，宿主启用时可独立保存重启生效的 embedding，见 S08 |
+| POST `/resources` | name、size、project、tags 创建服务端生成 ID 的上传预约，201 |
+| PUT `/resources/{id}/content` | 单一 Content-Length 原始字节流；拒绝 Transfer-Encoding，200 |
+| POST `/resources/{id}/ingest` | 空 JSON；预检并提交原生摄入，稳定幂等键，202 |
+| GET `/resources` | offset/limit 独立资源分页，items/count；limit 为 1～50；可选 text/project/source/agent/category |
+| GET `/resources/{id}` | 资源、任务状态及回读到的有效 CLM/ELM 文段与 tags |
+| POST `/resources/{id}/category` | `{"category":"life"}`；单个固定分类，成功返回更新后的详情；复用当前用户 Scope 与写权限 |
+| GET `/resources/{id}/media/original`、`/media/poster` | 受授权媒体流；单 Range 200/206，非法或多段范围 416 |
+| GET `/resources/{id}/media/sprite/{generation}` | 已授权同版本雪碧图，JPEG；过期版本 404 |
+| POST `/resources/{id}/sprite-preview` | 空 JSON；独立生成/重试雪碧图，202；同版本已就绪或运行中复用 |
+| POST `/resources/{id}/preview` | 空 JSON；只重建静态封面，不重复摄入，202 |
+| POST `/resources/{id}/forget` | 空 JSON；遗忘关联记忆并隐藏卡片，不物理删除文件 |
+
+上传默认 512 MiB、1800 秒，仅 H.264 MP4、VP8/VP9 WebM；真实容器校验后才完成。
+上传预约和总传输预算 900 秒，读空闲预算 60 秒，同一完整 Scope 同时一个上传。
+视频资源 text 最长 512 字符，按文件名及有效记忆标签做 Unicode casefold 子串匹配；project
+精确匹配，source 精确匹配资源来源（缺失时为 portal_video），agent 必须匹配宿主绑定 Scope 的 agent。各筛选在
+资源 count 和分页之前执行，不改普通记忆正文/语义检索或计数；非法/重复查询字段拒绝。
+
+category 仅接受 knowledge（知识与教程）、life（生活与见闻）、entertainment（影视与娱乐）、other（其他），不传表示全部。详情返回 category/category_editable；解析成功、有有效 CLM/ELM 且无需对账时才允许修改，否则 409。非法分类或额外请求字段返回 400，越域资源返回 404。初始分类来自有效关联记忆的 system_metadata.video_category；历史缺失时为 other。用户手动修改持久化为资源 category/category_manual，优先于模型分类，不改记忆正文、tags 或模型推断元数据。分类筛选与文字筛选共同作用，先过滤再计数分页。HTTP 与 SDK/shared 使用相同契约。
+资源所有权来自 Cookie 会话完整 Scope，路径、payload_id/source_ref 均由服务端生成。
+媒体 URL 不含凭据，GET 不触发摄入；写请求要求同源 Origin。媒体访问及关联记忆
+权限约束见 S10。资源 count 不替代或改变 MemoryAPI 记忆列表 count。
+
+解析使用 prepare_video_ingest / submit_ingest / job_status，显式 VIDEO、infer=true、
+pipeline=video。持久化任务关联及原生 partial_write/retry_requires_reconciliation，
+风险未核对时不允许盲目重试。原生任务重启后不自动续跑。上传、封面与解析状态独立，
+缺少运行时 Embedding 配置时，capabilities.missing 包含 embedding，禁用上传与解析；
+新资源预约、上传、prepare_video_ingest 与原生视频规约均拒绝，已有资源仍可查看与管理。
+仅缺少视频理解/ASR 模型时可暂存上传和预览，但明确禁止提交解析。
+
+资源摘要另含 sprite_state（pending/not_requested/running/ready/failed）与可空 sprite。
+就绪 sprite 含 version、generation、frame_count、columns、rows、width、height、times、url。
+times 为按序的实际成功抽帧请求时间（秒），不包含失败或空白格；不代表语义事件边界。
+默认最多 50 帧、短视频每秒至多约两帧、单格 160×90、最多十列；原图按比例旋转后
+缩放填边。后台雪碧图单工作者、最多三个在途任务，总生成预算 120 秒，图片上限 2 MiB。
+源文件摘要或预览配方改变产生新 generation；同版本已就绪重试为无副作用复用。
+旧资源启动时有界补生成前三个，其余保留 not_requested 供显式生成；中断生成标为
+failed，需要重试。此恢复不提交原生解析，图片 GET 也不触发生成；授权资源列表可恢复后台归档。
+页面封面、详情图片和雪碧图共用最多三个并发请求，响应体读取结束才释放槽位；
+429/503 最多重试三次，等待尊重 Retry-After 并限制在五秒内，会话失效立即停止后续重试。
 
 ## SDK 接续共享配置检查
 
@@ -2176,3 +2226,54 @@ API 返回终端。普通 HTTP `/v1`、CLI 与 MCP 机器工具不注册这些�
 `init_collective_dimension`、`add_collective_members`、`remove_collective_members`、`list_collective_members` 提供成员治理。MCP 以 `memory_<方法名>` 注册这四个工具，沿用 MemoryAPI 的授权规则，不接受调用方自行提交的 `security`。Swarm 专用管理身份可初始化全员为普通成员的名册。初始化幂等，显式添加可恢复成员权。移除保留贡献历史，同时撤销该维度的成员权限。
 
 管理员显式传入 `dimension=None` 时可在当前组织内按稳定专家身份撤回团队与 Group 成员权，用于专家模板退役。该入口仍要求组织管理身份。
+
+## Portal 通用标签更新与视频投影
+
+HTTP 继续由 MemoryAPI 反射暴露同名方法，无新增路由。Portal 浏览器子集的单条 update 仅接受 `patch={content}`；视频标签编辑只使用 batch_update。
+`batch_update` 浏览器请求必须包含 `selector={scope,unit_ids}`，1–200 个非空不重复 ID；
+只可附加 patches、continue_on_error，禁止广域选择器和 limit。patches 为一个统一补丁或
+与 IDs 对齐的逐条补丁，仅接受 tags 和显式 overwrite。tags 为最多 20 项字符串数组，
+每项去空白后非空且最多 80 字，无控制字符或中英文逗号，去重，空数组表示清空。
+全部目标须先经个人归属与 ACTIVE 复核，内核仍逐项鉴权；返回原 BatchUpdateResult.outcomes，
+HTTP 200 不等同于每一项都成功。
+
+视频资源详情/列表附加完整 scope、tags_editable，并继续返回关联有效 CLM/ELM memories。
+提交过解析的资源 tags 是关联有效记忆 tags 的去重并集（空集合也为真源），资源初始 tags
+只在尚未提交时展示；不向资源记录回写编辑副本。仅成功解析且存在有效记忆时可编辑。
+文字匹配使用文件名及当前标签，先匹配、计数再分页；无文字筛选只读取当前页记忆。
+
+## HTTP 视频图文归档模式
+
+当 http.portal_video.storyboard_mode=true 时，原生 API 不变，资源详情增加
+storyboard_mode、storyboard_state、original_state、temporary_until、can_rebuild_storyboard 和 slides。
+slides 每项包含 memory_id、start/end、采样 time、index、受控 url，只返回关联有效 CLM。
+同一 memory_id 可对应多项图片，默认每个 CLM 五张，极短区间及总计 200 张预算自适应减少；
+客户端按 memory_id 分组，不得假定 slides 与 CLM 一一对应。卡片 sprite 使用独立密集采样时间表。
+状态为 not_requested/running/ready/failed/source_expired；源状态 present/releasing/released。
+资源 original 媒体接口在此模式返回 410；未开启模式的其他宿主保持原视频交付兼容。
+
+新增 GET /v1/portal-videos/resources/{id}/media/frame/{version}-{index}，版本为 20 位十六进制、
+索引为四位十进制且须命中完整清单；拒绝任意文件名、旧版本及未授权资源，响应 JPEG/no-store。
+新增 POST /v1/portal-videos/resources/{id}/storyboard，空 JSON，仅显式授权用户可请求重建；
+返回 202 表示维护待处理，不代表生成成功。原生未完成或无源且无归档返回明确冲突/到期错误。
+图文模式下原有 poster/sprite 重试同样转入此维护链路，不启动并发原视频预览任务。
+
+归档由内核在视频写入成功后启动，HTTP 与 SDK 共用归档处理。图片 GET 不触发生成；HTTP/SDK 授权资源列表可唤醒已提交归档待办，不重复摄入。HTTP 提交及重试自动调度归档，包含独立 HTTP 资源库。已有登记的原生成功资源可迁移。
+清理前重读任务和权限并核对完整 CLM/图片/封面/雪碧图；原生成功归档失败不能走 TTL 删除。
+未提交或原生失败且无在途任务的源副本可按期限释放。源释放后记忆、图片、标签及语义检索保留。
+
+## 原生视频归档宿主能力
+
+已配置本地视频准入的 LocalMemoryAPI 在 VIDEO 写入后接续资源归档，覆盖 add/add_async、batch_add 及复用 add 的 submit_ingest；无需调用方额外登记 Portal 资源。核心写入回执与归档状态独立，归档异常不将已提交记忆报告为未写入。
+
+可选只读属性 `MemoryAPI.video_resources` 未装配时返回 None，装配时供受信宿主执行带显式 Scope、当前 security 与同一 API 的资源列表、详情、媒体读取和归档重试。该能力不是新增反射 HTTP 动词，浏览器不能自报身份、调用实现私有成员或提交任意本机路径。现有 Portal 资源传输路由继续兼容。直接调用内部 Engine 不属于公开接入契约。
+
+该属性类型为 `VideoResourceService | None`。受信宿主可调用 `create_video_resources(settings, config=None)` 建立独立资源服务，并负责关闭；settings 只接受宿主配置。公共 API 导出服务协议、`VideoResourceError` 和稳定路由前缀，不导出归档、预览或数据库实现模块。
+
+写入中断且提交结果未知时，资源必须保留已知记忆 ID 和需对账标记；禁止未经对账重新提交同资源，也不得自动清理其副本。原生图片不会自动为历史上没有资源登记的旧任务回填。
+
+视频理解或 ASR 被宿主运行时停用时，视频能力查询的 missing 含 vision_disabled 或 asr_disabled，parse_enabled=false。
+supports_video_ingest、prepare_video_ingest、原生受管准备和规约共同复核运行时开关；禁用不限制已有资源读取。
+模型开关及弹窗保存协议见 S08，不增加 MemoryAPI 业务方法或改变既有摄入参数。
+
+视频资源文字或分类筛选最多复核1000个候选资源，项目/来源过滤先于此上限；超过返回413并要求缩小范围，不返回截断计数。普通无文字/分类列表仍仅物化当前页。列表/详情遇到关联记忆缺失时忽略该项，卡片保留且可遗忘；媒体访问仍要求全部关联记忆存在且有效，不因缺失放行；权限拒绝和后端故障不按缺失吞掉。媒体流开始后异常关闭连接，不再追加错误响应。

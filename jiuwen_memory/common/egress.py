@@ -93,6 +93,7 @@ _BUILTIN_LOCAL: dict[str, frozenset[str]] = {
     "query_parser": frozenset({"simple"}),
     "retriever": frozenset({"multimodal", "pipeline"}),
     "scheduler": frozenset({"async_timer", "in_process"}),
+    "video_resources": frozenset({"local"}),
     "space": frozenset({"kv"}),
 }
 
