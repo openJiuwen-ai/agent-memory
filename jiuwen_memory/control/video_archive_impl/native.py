@@ -186,6 +186,8 @@ class NativeVideoMixin:
     def release_finished_leases(self):
         with self.lock:
             for rid in list(self.native_leases):
+                if rid in self.native_preparing:
+                    continue
                 with self._db() as db:
                     row = db.execute("SELECT data FROM resources WHERE id=?", (rid,)).fetchone()
                 item = json.loads(row[0]) if row else {"parse_state": "failed"}
@@ -225,6 +227,10 @@ class NativeVideoMixin:
         identity = [asdict(scope), metadata.get("payload_id") or uri]
         resource_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]
         with self.lock:
+            if self.archive_closed:
+                raise ValidationError("video resource service is closed")
+            if resource_id in self.native_preparing:
+                raise ConflictError("video source preparation is already active")
             acquired = resource_id not in self.native_leases
             if acquired:
                 lease = resource_lease(self.root, resource_id)
@@ -250,58 +256,68 @@ class NativeVideoMixin:
                         raise ConflictError(
                             "video resource is already committed; reuse the ingest job"
                         )
-                with tempfile.TemporaryDirectory(prefix=".native-", dir=parent) as work:
-                    staged = self.native_imports.stage(
-                        uri,
-                        scope,
-                        Path(work),
-                        max_bytes=self.max_bytes,
-                        reserve_bytes=self.reserve_bytes,
-                    )
-                    size = staged.stat().st_size
-                    if size > self.max_bytes:
-                        raise ValidationError("video exceeds the archive size limit")
-                    probe = subprocess.run(
-                        [
-                            resolve_executable("ffprobe"),
-                            "-v",
-                            "error",
-                            "-protocol_whitelist",
-                            "file,pipe",
-                            "-show_entries",
-                            "format=duration:stream=codec_type",
-                            "-of",
-                            "json",
-                            str(staged),
-                        ],
-                        check=True,
-                        capture_output=True,
-                        timeout=20,
-                    )
-                    facts = json.loads(probe.stdout)
-                    duration = float(facts["format"]["duration"])
-                    if not 0 < duration <= self.max_duration or not any(
-                        stream.get("codec_type") == "video" for stream in facts["streams"]
-                    ):
-                        raise ValidationError("invalid video duration or stream")
-                    with staged.open("rb") as stream:
-                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                    item = self._new_resource(
-                        filename,
-                        size,
-                        id=resource_id,
-                        suffix=staged.suffix.lower(),
-                        project=metadata.get("project", ""),
-                        upload_state="uploaded",
-                        parse_state="running",
-                        preview_state="not_requested",
-                        sprite_state="not_requested",
-                        storyboard_mode=True,
-                        duration=duration,
-                        sha256=digest,
-                        native_ingest=True,
-                        source_app=metadata.get("source_app", ""),
-                    )
+            except BaseException:
+                if acquired:
+                    self.native_leases.pop(resource_id).close()
+                    self.native_lease_scopes.pop(resource_id, None)
+                raise
+            self.native_preparing.add(resource_id)
+        try:
+            with tempfile.TemporaryDirectory(prefix=".native-", dir=parent) as work:
+                staged = self.native_imports.stage(
+                    uri,
+                    scope,
+                    Path(work),
+                    max_bytes=self.max_bytes,
+                    reserve_bytes=self.reserve_bytes,
+                )
+                size = staged.stat().st_size
+                if size > self.max_bytes:
+                    raise ValidationError("video exceeds the archive size limit")
+                probe = subprocess.run(
+                    [
+                        resolve_executable("ffprobe"),
+                        "-v",
+                        "error",
+                        "-protocol_whitelist",
+                        "file,pipe",
+                        "-show_entries",
+                        "format=duration:stream=codec_type",
+                        "-of",
+                        "json",
+                        str(staged),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=20,
+                )
+                facts = json.loads(probe.stdout)
+                duration = float(facts["format"]["duration"])
+                if not 0 < duration <= self.max_duration or not any(
+                    stream.get("codec_type") == "video" for stream in facts["streams"]
+                ):
+                    raise ValidationError("invalid video duration or stream")
+                with staged.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                item = self._new_resource(
+                    filename,
+                    size,
+                    id=resource_id,
+                    suffix=staged.suffix.lower(),
+                    project=metadata.get("project", ""),
+                    upload_state="uploaded",
+                    parse_state="running",
+                    preview_state="not_requested",
+                    sprite_state="not_requested",
+                    storyboard_mode=True,
+                    duration=duration,
+                    sha256=digest,
+                    native_ingest=True,
+                    source_app=metadata.get("source_app", ""),
+                )
+                with self.lock:
+                    if self.archive_closed:
+                        raise ValidationError("video resource service is closed")
                     destination = self._path(item, scope)
                     os.replace(staged, destination)
                     with self._db() as db:
@@ -315,11 +331,16 @@ class NativeVideoMixin:
                                 json.dumps(item),
                             ),
                         )
-            except BaseException:
+        except BaseException:
+            with self.lock:
                 if acquired:
                     self.native_leases.pop(resource_id).close()
                     self.native_lease_scopes.pop(resource_id, None)
-                raise
+            raise
+        finally:
+            with self.native_condition:
+                self.native_preparing.discard(resource_id)
+                self.native_condition.notify_all()
         return destination.as_uri(), resource_id
 
     def complete_native(self, resource_id, scope, api, security, units=None, failed=False):

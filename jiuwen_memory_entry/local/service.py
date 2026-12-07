@@ -67,18 +67,22 @@ from jiuwen_memory_entry.local.hooks import (  # noqa: E402
     RecallRequest,
 )
 from jiuwen_memory_entry.local.install import _install_dir, _read_record  # noqa: E402
-from jiuwen_memory_entry.local.scan import load_scan_grant  # noqa: E402
+from jiuwen_memory_entry.local.scan import (  # noqa: E402
+    SCAN_CHECK_EVERY,
+    SCAN_FIRST_DELAY,
+    last_scan_start,
+    load_scan_grant,
+    record_scan_start,
+    scan_due,
+)
 from jiuwen_memory_entry.local.turns import TurnStore  # noqa: E402
+from jiuwen_memory_entry.portal.sessions import BrowserSessions  # noqa: E402
 
 logger = logging.getLogger("agent-memory.local")
 
 LEASE_SECONDS = 60.0
 IDLE_EXIT_SECONDS = 600.0
 MAX_LOCAL_BODY_BYTES = 1024 * 1024
-SCAN_FIRST_DELAY = 5.0
-SCAN_CHECK_EVERY = 60.0
-SCAN_INTERVAL = 86400.0
-SCAN_LAST_FILE = "scan.last"
 SCAN_LOG_FILE = "scan.log"
 
 
@@ -112,8 +116,19 @@ def _mirror_profile_root(roots: Sequence[str], profile: str) -> str:
 class _LocalHttpServer(HttpServer):
     """The shared HTTP surface plus ``/local/*`` management routes."""
 
-    def __init__(self, config, runtime, security_runtime, *, service: LocalService) -> None:
-        super().__init__(config, runtime, security_runtime)
+    def __init__(
+        self,
+        config,
+        runtime,
+        security_runtime,
+        *,
+        service: LocalService,
+        portal_sessions,
+    ) -> None:
+        super().__init__(
+            config, runtime, security_runtime, portal_sessions=portal_sessions
+        )
+        self.agent_connections = service.agent_connections
         self._service = service
 
     def handler_cls(self):
@@ -1242,21 +1257,19 @@ def _restrict(path: Path, mode: int) -> None:
         logger.warning("cannot restrict %s: %s", path, exc)
 
 
-def scan_due(last: float | None, now: float, interval: float = SCAN_INTERVAL) -> bool:
-    """Whether the periodic host scan is due at ``now``.
-
-    ``last`` is when the previous scan was started; ``None`` means no scan is
-    known to have run, so one is due.
-    """
-    return last is None or now - last >= interval
-
-
 class LocalService:
     """One resident service process for a data directory."""
 
     def __init__(self, home: MemoryHome, *, clock=time.monotonic, port: int = 0) -> None:
+        from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, is_operator
+
         self.home = home
+        self.agent_connections = PortalAgentConnections(
+            home, lambda security, _operation: is_operator(security, self._token_db()),
+            operator_homes=True,
+        )
         self.nonce = secrets.token_hex(16)
+        self._portal_sessions = BrowserSessions()
         self.detached = os.environ.get("JIUWEN_MEMORY_DETACHED", "session")
         self._clock = clock
         self._port = port
@@ -1504,7 +1517,11 @@ class LocalService:
         runtime = assemble_server_runtime(config=config.settings.get("memory_api"))
         try:
             server = _LocalHttpServer(
-                config, runtime, runtime.security_runtime, service=self
+                config,
+                runtime,
+                runtime.security_runtime,
+                service=self,
+                portal_sessions=self._portal_sessions,
             )
         except BaseException:
             runtime.close(wait=True)
@@ -1542,7 +1559,11 @@ class LocalService:
             return True
         return bool(self._settings.get("dreaming"))
 
-    def _should_exit_idle(self) -> bool:
+    def should_exit_idle(self) -> bool:
+        """Return whether the service can stop after its idle timeout."""
+        scan_worker = self._scan_proc
+        if self.agent_connections.busy or (scan_worker is not None and scan_worker.poll() is None):
+            return False
         if self._resident():
             return False
         if self._live_leases():
@@ -1565,7 +1586,7 @@ class LocalService:
                     self._reloading = True
                     self._drain()
                     return
-                if self._should_exit_idle():
+                if self.should_exit_idle():
                     logger.info("local service idle for %.0fs, exiting", IDLE_EXIT_SECONDS)
                     self._stop.set()
                     return
@@ -1623,7 +1644,9 @@ class LocalService:
                 finally:
                     self._close_cycle(httpd, server)
         finally:
+            self._scan_proc = None
             discovery.clear_discovery(self.home, nonce=self.nonce)
+            self._portal_sessions.close()
         return exit_code
 
     def _start_recovery(self) -> None:
@@ -1729,10 +1752,7 @@ class LocalService:
             thread.join(timeout=5.0)
             if thread.is_alive():
                 logger.warning("scan thread did not stop within 5s")
-        proc, self._scan_proc = self._scan_proc, None
-        if proc is not None:
-            # 子进程在新会话里，服务停止不打断它：只回收已结束的句柄，不 kill。
-            proc.poll()
+        # The scan itself may have requested this reload. The next cycle keeps its handle.
 
     def _scan_tick(self, now: float) -> bool:
         """Run one periodic check; ``True`` when a scan was started.
@@ -1750,7 +1770,7 @@ class LocalService:
             if proc.poll() is None:
                 return False
             self._scan_proc = None
-        if not scan_due(self._scan_last(), now):
+        if not scan_due(last_scan_start(self.home), now):
             return False
         grant = load_scan_grant(self.home)
         if not grant.allowed or not grant.auto_connect:
@@ -1774,16 +1794,14 @@ class LocalService:
                 stdout=log,
                 stderr=log,
                 start_new_session=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 env=os.environ.copy(),
             )
         finally:
             # Popen 已复制文件描述符，父进程即可关闭自己的句柄。
             log.close()
         self._scan_proc = spawned
-        target = self.home.data_dir / SCAN_LAST_FILE
-        tmp = self.home.data_dir / f"{SCAN_LAST_FILE}.tmp"
-        tmp.write_text(f"{now!r}\n", encoding="utf-8")
-        os.replace(tmp, target)
+        record_scan_start(self.home, now)
         return True
 
     # -- public seam for the scan scheduler (G.CLS.11) -------------------------- #
@@ -1799,22 +1817,6 @@ class LocalService:
 
     def scan_tick(self, now: float) -> bool:
         return self._scan_tick(now)
-
-    def _scan_last(self) -> float | None:
-        """When the last scan was started, or ``None`` when that is not known.
-
-        The time lives in the data directory, so it outlives reloads and
-        restarts. A marker that cannot be read or understood is no proof of a
-        recent scan.
-        """
-        last: float | None = None
-        try:
-            last = float(
-                (self.home.data_dir / SCAN_LAST_FILE).read_text(encoding="utf-8").strip()
-            )
-        except (OSError, ValueError):
-            last = None
-        return last
 
     def stop_recovery(self) -> None:
         self._stop_recovery()

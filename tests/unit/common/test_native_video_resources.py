@@ -351,3 +351,117 @@ def test_video_resource_host_factory_uses_registered_selection(tmp_path, monkeyp
         create_video_resources(settings, config={
             "video_resources": {"default": {"target": "missing_resource_plugin"}},
         })
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("boundary", ["stage", "probe", "digest"])
+def test_native_preparation_does_not_hold_global_portal_lock(native_resource, monkeypatch, boundary):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from jiuwen_memory.control.video_archive_impl import native as module
+
+    library, settings, scope, api, security, source, _, _ = native_resource
+    entered, release = Event(), Event()
+    if boundary == "stage":
+        target, attribute = library.native_imports, "stage"
+    elif boundary == "probe":
+        target, attribute = module.subprocess, "run"
+    else:
+        target, attribute = module.hashlib, "file_digest"
+    original = getattr(target, attribute)
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(5), "test must release media work"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(target, attribute, blocked)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(library.prepare_native, source.as_uri(), scope, api, security,
+                              {"payload_id": "another"})
+        try:
+            assert entered.wait(3)
+            assert pool.submit(library.list, scope, api, security).result(timeout=2)["count"] == 1
+            with pytest.raises(ConflictError, match="preparation"):
+                library.prepare_native(source.as_uri(), scope, api, security,
+                                       {"payload_id": "another"})
+            library.release_finished_leases()
+            assert library.native_preparing <= library.native_leases.keys()
+        finally:
+            release.set()
+        assert pending.result(timeout=5)[1]
+        assert not library.native_preparing
+
+
+@pytest.mark.unit
+def test_video_database_enables_wal_and_busy_timeout(tmp_path):
+    from jiuwen_memory.storage.video_impl.video_resources import resource_database
+
+    with resource_database(tmp_path / "resources.db") as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 15000
+
+
+@pytest.mark.unit
+def test_video_database_readers_continue_while_writer_is_pending(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from jiuwen_memory.storage.video_impl.video_resources import resource_database
+
+    path = tmp_path / "concurrent.db"
+    with resource_database(path) as db:
+        db.execute("CREATE TABLE sample(value INTEGER)")
+    read_ready = Event()
+
+    def second_connection():
+        with resource_database(path) as db:
+            assert db.execute("SELECT count(*) FROM sample").fetchone()[0] == 0
+            read_ready.set()
+            db.execute("INSERT INTO sample VALUES (2)")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with resource_database(path) as db:
+            db.execute("INSERT INTO sample VALUES (1)")
+            pending = pool.submit(second_connection)
+            assert read_ready.wait(3), "WAL reader must not wait for the pending writer"
+        pending.result(timeout=3)
+    with resource_database(path) as db:
+        assert db.execute("SELECT count(*) FROM sample").fetchone()[0] == 2
+
+
+@pytest.mark.unit
+def test_close_waits_for_native_preparation_and_prevents_late_publication(native_resource, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    library, settings, scope, api, security, source, _, _ = native_resource
+    entered, release, closing = Event(), Event(), Event()
+    stage = library.native_imports.stage
+    wait_for = library.native_condition.wait_for
+
+    def blocked_stage(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return stage(*args, **kwargs)
+
+    def observe_close(predicate):
+        closing.set()
+        return wait_for(predicate)
+
+    monkeypatch.setattr(library.native_imports, "stage", blocked_stage)
+    monkeypatch.setattr(library.native_condition, "wait_for", observe_close)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(library.prepare_native, source.as_uri(), scope, api, security,
+                              {"payload_id": "closing-source"})
+        try:
+            assert entered.wait(3)
+            shutdown = pool.submit(library.close)
+            assert closing.wait(3)
+            assert not shutdown.done(), "shutdown must retain source leases until preparation exits"
+        finally:
+            release.set()
+        with pytest.raises(ValidationError, match="closed"):
+            pending.result(timeout=5)
+        shutdown.result(timeout=5)
+    assert not library.native_preparing and not library.native_leases
+    with library._db() as db:
+        assert db.execute("SELECT count(*) FROM resources").fetchone()[0] == 1

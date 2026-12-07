@@ -66,11 +66,7 @@ def accepts_input(unit: MemoryUnit) -> bool:
     """Only project-independent personal memory may be copied to the profile."""
     metadata = unit.system_metadata
     path = str(metadata.get("md_filename", "")).replace("\\", "/")
-    if (
-        path.startswith(("memory/team_memory/", "memory/teams/"))
-        or metadata.get("team")
-        or metadata.get("group")
-    ):
+    if path.startswith(("memory/team_memory/", "memory/teams/")):
         return False
     destination = metadata.get("collective_destination")
     if destination:
@@ -78,10 +74,11 @@ def accepts_input(unit: MemoryUnit) -> bool:
             destination == "user_profile"
             and metadata.get("memory_class") == "user_profile"
             and metadata.get("shareable") is True
-            and not metadata.get("project")
             and not unit.scope.agent
             and not unit.scope.session
         )
+    if metadata.get("team") or metadata.get("group"):
+        return False
     if metadata.get("memory_class") == "user_profile":
         return True
     return metadata.get("memory_scene") != "team" and metadata.get("project") in (

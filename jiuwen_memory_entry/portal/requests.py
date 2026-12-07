@@ -32,7 +32,7 @@ PROFILE_SUMMARY_VERBS = frozenset({
 })
 EXPERIENCE_VERBS = {"experience_list", "experience_get", "experience_rate"}
 BROWSER_VERBS = CONFIG_VERBS | EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | {
-    "list", "search", "add", "get", "update", "batch_update", "delete",
+    "list", "search", "add", "get", "update", "batch_update", "delete", "agent_connections",
 }
 _MAX_EXPERIENCES = 10000
 
@@ -268,6 +268,22 @@ def _bind_personal_portal_context(security: RequestSecurityContext) -> RequestSe
     )
 
 
+def invoke_agent_mcp(api, verb, payload, security, *, source_app: str):
+    """Limit installed HTTP clients to the owner's personal memory operations."""
+    if verb == "status" and payload == {}:
+        return {"status": "ok"}
+    if verb == "add" and isinstance(payload, dict) and payload.keys() == {"content"}:
+        return invoke_browser_api(
+            api, "add", {**payload, "scope": {}}, security=security, source_app=source_app,
+        )
+    if verb == "search" and isinstance(payload, dict) and payload.keys() == {"query"}:
+        return invoke_browser_api(
+            api, "search", {**payload, "context": {"extensions": {"personal": {}}}},
+            security=security,
+        )
+    raise ValidationError("invalid Portal Agent request")
+
+
 def invoke_browser_api(
     api,
     verb,
@@ -277,10 +293,19 @@ def invoke_browser_api(
     write_scope=None,
     experience_space=None,
     configuration=None,
+    agent_connections=None, source_app="portal",
 ):
     """Apply browser request restrictions before calling the public memory API."""
     if verb not in BROWSER_VERBS:
         raise ValidationError("unsupported browser API")
+    if verb == "agent_connections":
+        if agent_connections is not None:
+            return agent_connections.request(payload, security)
+        from jiuwen_memory_entry.local.portal_agents import portal_action, public_status
+
+        if portal_action(payload)[0] == "status":
+            return public_status("unsupported")
+        raise PermissionDeniedError(message="Agent management is unavailable in this instance")
     if verb in CONFIG_VERBS:
         return invoke_configuration(configuration, verb, payload, security)
     if verb in EXPERIENCE_VERBS:
@@ -382,7 +407,7 @@ def invoke_browser_api(
         if project in {".", ".."} or "/" in project or "\\" in project:
             raise ValidationError("project must be a single directory name")
         target = _add_scope(security.auth.actor, write_scope, agent)
-        system_metadata = {"source_app": "portal"}
+        system_metadata = {"source_app": source_app}
         if project:
             system_metadata["project"] = project
         return to_jsonable(

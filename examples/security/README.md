@@ -15,7 +15,7 @@
 | `python examples/security/gateway.py --self-test` | 纯 Trusted 配置、公开主体初始化、网关协议与业务授权 |
 | `python examples/security/encryption.py` | 统一开关下 API 写入、读取和检索，ENC1 底层密文及篡改拒绝 |
 | `python examples/security/audit.py` | 临时审计链和实际 HTTP/CLI 验证 |
-| `python examples/security/mcp_stdio.py` | 安装 MCP extra 后的真实 stdio 会话与 Root 引导 |
+| `python examples/security/mcp_stdio.py` | 真实 MCP stdio 会话与 Root 引导 |
 
 隐私分级、可逆脱敏与 Passkey 查看使用完整配置 [privacy.yml](privacy.yml)，按
 [安全使用指南第 13 节](../../docs/zh/API文档/security.md#13-隐私分级脱敏与用户访问控制)

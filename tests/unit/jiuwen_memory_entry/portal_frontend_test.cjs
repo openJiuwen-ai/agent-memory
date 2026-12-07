@@ -72,7 +72,7 @@ function setup(handler, listHandler, {
   bootstrap, bootstrapStatus=200, hash=bootstrap?'#access=grant':'', onHeaders,
   history={state:null,replaceState(state){this.state=state;}},
   profileHandler=async () => response({available:false}),
-  storage=memoryStorage(),
+  storage=memoryStorage(), timers={setTimeout,clearTimeout},
 } = {}) {
   const copied=[];
   const windowEvents = {};
@@ -111,7 +111,7 @@ function setup(handler, listHandler, {
     location: {hash,pathname:"/portal/",search:"",reload() { reloads++; }},
     URL,URLSearchParams,history,
     document, localStorage: storage,
-    setTimeout, clearTimeout, navigator: {clipboard: {writeText: async text => {copied.push(text);}}},
+    ...timers, navigator: {clipboard: {writeText: async text => {copied.push(text);}}},
     Option: function (text, value) { const el = new Element('option'); el.textContent = text; el.value = value; return el; },
     fetch: async (url, args) => {
       if (url === '/portal/api/bootstrap' && bootstrap) {
@@ -515,16 +515,32 @@ async function stalePreview() {
 }
 
 async function detailContent() {
+  let record = unit('fresh detail content');
   const page = setup(async action => {
-    if (action === 'get') return response(unit('fresh detail content'));
+    if (action === 'get') return response(record);
     throw Error(action);
   });
   await new Promise(resolve => setImmediate(resolve));
   page.run("cards('memory-list', [{content:'old list content', source:'app', ref:recordKey({},'r')}])");
   const card = page.get('memory-list').children[0];
-  await card.children.find(el => el.className === 'card-open').onclick();
-  assert.match(page.get('memory-detail').textContent, /fresh detail content/);
-  assert.doesNotMatch(page.get('memory-detail').textContent, /old list content/);
+  const open = () => card.children.find(el => el.className === 'card-open').onclick();
+  const detail = page.get('memory-detail');
+  record.system_metadata.agent_label = 'Research assistant';
+  await open();
+  assert.match(detail.textContent, /fresh detail content/);
+  assert.doesNotMatch(detail.textContent, /old list content/);
+  assert.match(detail.textContent, /AgentResearch assistantAgent IDagent/);
+
+  record.system_metadata = {source_app:'codex'};
+  await open();
+  assert.match(detail.textContent, /应用codexAgentagent/);
+
+  record.scope = {};
+  await open();
+  assert.match(detail.textContent, /应用codexAgent未指定 Agent/);
+  assert.doesNotMatch(detail.textContent, /未关联 Agent/);
+  page.get('language-toggle').onclick();
+  assert.match(detail.textContent, /AppcodexAgentNo agent specified/);
 }
 
 async function rowActionsUseFreshLifecycleAndContent() {
@@ -1067,12 +1083,292 @@ async function profileSummaryUpdateUsesExistingJobs() {
   assert.equal(button.disabled, false);
 }
 
+async function agentConnectionsUseConsentAndInstanceTargets() {
+  const catalog = [
+    ['codex',''], ['dsh','desktop'], ['dsh','dsh-tui'], ['hermes','default'],
+    ['workbuddy','community'], ['workbuddy','enterprise'],
+  ].map(([host,variant]) => ({host, variant, hooks:host === 'codex', status:'unscanned', found:false, target:null}));
+  const state = {availability:'uninitialized', service_home:'/local/service', document_root:'/local/docs',
+    clients:catalog, auto_connect:false, scanned:false, busy:false, issues:[]};
+  const actions = [];
+  let reloading = false;
+  let dshHasSdk = false;
+  const page = setup((verb, body) => {
+    assert.equal(verb, 'agent_connections');
+    actions.push(body);
+    if (body.action === 'status' && reloading) {
+      reloading = false;
+      return response({}, false, 503);
+    }
+    if (body.action === 'scan') {
+      state.scanned = true;
+      for (const client of catalog) client.status = 'missing';
+      Object.assign(catalog[0], {status:'available',found:true,target:'probe-a'});
+    } else if (body.action === 'connect') {
+      assert.equal(body.target, 'probe-a');
+      assert.equal(body.initialize, true);
+      state.availability = 'ready';
+      delete state.document_root;
+      Object.assign(catalog[0], {status:'connected',target:'install-a',verify_target:'install-a'});
+      reloading = true;
+      return response({...state, busy:true});
+    } else if (body.action === 'disconnect') {
+      assert.equal(body.target, 'install-a');
+      Object.assign(catalog[0], {status:'disconnected',target:'probe-a'});
+      delete catalog[0].verify_target;
+    } else if (body.action === 'verify') {
+      assert.equal(body.target, 'dsh-old');
+      catalog[1].status = dshHasSdk ? 'connected' : 'failed';
+      if (dshHasSdk) delete catalog[1].issue;
+      else catalog[1].issue = 'mcp_missing';
+    } else if (body.action === 'enable' || body.action === 'disable') {
+      state.auto_connect = body.action === 'enable';
+    }
+    return response(state);
+  });
+  await page.run("switchTab('agents')");
+  const grid = page.get('agent-cards');
+  const codexAction = () => grid.children[0].children[1];
+  assert.equal(grid.children.length, 6);
+  assert.ok(grid.children.every(row => row.children.length === 1), 'unscanned rows contain just the heading');
+  assert.doesNotMatch(grid.textContent, /MCP|Hook|自动召回|问答记录/i);
+  for (const row of grid.children.slice(-2)) {
+    const image = row.children[0].children[0];
+    assert.equal(image.src, '/portal/assets/agent-workbuddy.png');
+  }
+  assert.equal(page.get('agent-policy-actions').hidden, false);
+  assert.equal(page.get('agent-count').textContent, '支持 6 个客户端');
+  page.get('agent-enable').onclick();
+  assert.equal(page.get('agent-consent-dialog').open, true);
+  assert.match(page.get('agent-destination').textContent, /\/local\/docs/);
+  assert.match(page.get('agent-consent-copy').textContent, /记录已绑定任务的问答/);
+  assert.doesNotMatch(page.get('agent-consent-copy').textContent, /MCP|Hook/i);
+  page.get('agent-cancel-enable').onclick();
+  assert.equal(page.get('agent-consent-dialog').open, false);
+  assert.deepEqual(actions.map(action => action.action), ['status']);
+  assert.match(grid.textContent, /DSH 终端版待扫描/);
+  await page.get('agent-scan').onclick();
+  assert.match(grid.textContent, /WorkBuddy 企业版未发现/);
+  assert.equal(grid.children[5].children.length, 1, 'missing clients show only the heading and status');
+  assert.equal(page.get('agent-enable').textContent, '开启自动接入');
+  await codexAction().onclick();
+  assert.equal(page.get('agent-consent-dialog').open, true);
+  assert.match(page.get('agent-consent-title').textContent, /Codex/);
+  page.get('agent-cancel-enable').onclick();
+  assert.equal(page.get('agent-consent-dialog').open, false);
+  assert.equal(actions.some(a => a.action === 'connect'), false);
+  await codexAction().onclick();
+  await page.get('agent-confirm-enable').onclick();
+  assert.equal(page.get('agent-consent-dialog').open, false);
+  assert.ok(page.get('agent-scan').disabled);
+  assert.equal(page.get('agent-message').textContent, '', 'tracked connect keeps progress inline');
+  await page.run('loadAgents()'); // transient 503 during the host write
+  await page.run('loadAgents()');
+  assert.equal(actions.filter(action => action.action === 'connect').length, 1);
+  assert.doesNotMatch(grid.children[0].textContent, /MCP|Hook|自动召回|问答记录/i);
+  Object.assign(catalog[0], {found:false, label:'old-codex'});
+  await page.run('loadAgents()');
+  const codexActions = codexAction();
+  assert.equal(codexActions.className, 'agent-actions');
+  assert.equal(codexActions.children.length, 2);
+  codexActions.children[1].onclick();
+  assert.equal(page.get('agent-disconnect-dialog').open, true);
+  assert.match(page.get('agent-disconnect-title').textContent, /Codex · old-codex/);
+  assert.match(page.get('agent-disconnect-copy').textContent, /保留你修改过的条目/);
+  page.get('agent-cancel-disconnect').onclick();
+  assert.equal(page.get('agent-disconnect-dialog').open, false);
+  assert.equal(catalog[0].status, 'connected');
+  codexActions.children[1].onclick();
+  await page.get('agent-confirm-disconnect').onclick();
+  assert.equal(codexAction().textContent, '重新接入');
+  assert.equal(grid.children[0].children[0].children[2].className, 'badge');
+  page.get('agent-enable').onclick();
+  assert.equal(page.get('agent-consent-dialog').open, true);
+  page.get('agent-cancel-enable').onclick();
+  assert.equal(page.get('agent-consent-dialog').open, false);
+  assert.equal(actions.some(action => action.action === 'enable'), false);
+  page.get('agent-enable').onclick();
+  await page.get('agent-confirm-enable').onclick();
+  assert.equal(page.get('agent-enable').textContent, '关闭自动接入');
+  await page.get('agent-enable').onclick();
+  assert.equal(state.auto_connect, false);
+  Object.assign(catalog[1], {status:'unverified', found:true, target:'dsh-old', verify_target:'dsh-old'});
+  await page.run('loadAgents()');
+  const dshRow = () => grid.children[1];
+  assert.match(dshRow().textContent, /DSH 桌面版待验证/);
+  assert.equal(dshRow().children[0].children[2].className, 'badge amber');
+  assert.match(page.get('agent-count').textContent, /已接入 0 个/);
+  const verifyDsh = () => dshRow().children[1].children[0].onclick();
+  await verifyDsh();
+  assert.match(dshRow().textContent, /接入异常/);
+  assert.match(dshRow().textContent, /缺少 Python 包 mcp/);
+  assert.doesNotMatch(dshRow().textContent, /连接验证通过/);
+  assert.match(page.get('agent-count').textContent, /已接入 0 个/);
+  dshHasSdk = true;
+  await verifyDsh();
+  assert.match(dshRow().textContent, /DSH 桌面版已接入/);
+  assert.match(dshRow().textContent, /连接验证通过/);
+  assert.doesNotMatch(dshRow().textContent, /mcp/i);
+  assert.match(page.get('agent-count').textContent, /已接入 1 个/);
+  state.issues = ['connect_failed:codex:project_space_denied', 'connect_failed:hermes'];
+  await page.run('loadAgents()');
+  assert.equal(page.get('agent-message').textContent,
+    'Codex 接入未完成。本机记忆服务拒绝了项目空间的接入请求（HTTP 403）。\nHermes 接入未完成。');
+  page.get('language-toggle').onclick();
+  assert.match(page.get('agent-message').textContent, /denied access to the project space \(HTTP 403\)/);
+  state.issues = ['worker_timeout', 'connect_failed:codex:host_config_conflict'];
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-message').textContent, /timed out/);
+  assert.match(page.get('agent-message').textContent, /same name/);
+  state.issues = [];
+  assert.match(grid.textContent, /WorkBuddy EnterpriseNot found/);
+  assert.doesNotMatch(grid.textContent, /MCP|Hook|automatic recall/i);
+  assert.equal(codexAction().textContent, 'Reconnect');
+  Object.assign(state, {clients:catalog.map(c => ({...c,status:'unscanned',found:false,target:null})), availability:'unbound', scanned:false});
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-policy-copy').textContent, /local owner access/);
+  state.availability = 'unsupported';
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-policy-copy').textContent, /this memory instance does not support/i);
+  assert.ok(page.get('agent-policy-actions').hidden);
+  Object.assign(state, {availability:'ready', service_url:'http://127.0.0.1:8137'});
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-policy-copy').textContent, /127\.0\.0\.1:8137/);
+  assert.equal(page.get('agent-enable').textContent, 'Enable automatic connections');
+  assert.ok(!page.get('agent-enable').hidden);
+  page.get('agent-enable').onclick();
+  assert.match(page.get('agent-destination').textContent, /127\.0\.0\.1:8137/);
+  assert.match(page.get('agent-consent-copy').textContent, /24 hours/);
+  page.get('agent-cancel-enable').onclick();
+  assert.equal(page.get('agent-policy-actions').hidden, false);
+  assert.equal(page.get('agent-count').textContent, '6 supported clients');
+  assert.equal(grid.children.length, 6);
+}
+
+async function agentVerificationShowsTheResultInTheSelectedRow() {
+  const clients = ['desktop','dsh-tui'].map(variant => ({
+    host:'dsh', variant, status:'connected', found:true, target:null, verify_target:'shared-install',
+  }));
+  const state = {availability:'ready', clients, auto_connect:false, scanned:true, busy:false, issues:[]};
+  let loseVerifyReply = false;
+  let loseStatusReply = false;
+  let attempts = 0;
+  let scheduledPoll;
+  const timers = {
+    setTimeout(callback) { scheduledPoll = callback; return callback; },
+    clearTimeout(timer) { if (timer === scheduledPoll) scheduledPoll = null; },
+  };
+  const page = setup((verb, body) => {
+    assert.equal(verb, 'agent_connections');
+    if (body.action === 'status') {
+      if (!loseStatusReply) return response(state);
+      loseStatusReply = false;
+      return response({}, false, 503);
+    }
+    if (body.action === 'disable') {
+      state.auto_connect = false;
+      return response({...state, busy:true});
+    }
+    assert.deepEqual(body, {action:'verify',target:'shared-install'});
+    attempts++;
+    return loseVerifyReply ? response({}, false, 503) : response({...state, busy:true});
+  }, undefined, {timers});
+  await page.run("switchTab('agents')");
+  const rows = page.get('agent-cards');
+  const actions = index => rows.children[index].children[1];
+  const verify = () => actions(0).children[0];
+  const first = verify().onclick();
+  assert.equal(verify().textContent, '正在验证…');
+  assert.equal(verify().disabled, true);
+  assert.equal(page.get('agent-message').textContent, '', 'do not show top working banner for row verify');
+  await first;
+  assert.equal(verify().textContent, '正在验证…', 'keep progress visible while the worker is busy');
+  assert.equal(page.get('agent-message').textContent, '');
+  assert.doesNotMatch(rows.children[1].textContent, /正在验证|连接验证通过/);
+  await scheduledPoll();
+  assert.match(rows.children[0].textContent, /连接验证通过/);
+  assert.doesNotMatch(rows.children[1].textContent, /连接验证通过/);
+  assert.equal(verify().disabled, false);
+  page.get('language-toggle').onclick();
+  assert.match(rows.children[0].textContent, /Connection verified/);
+  page.get('language-toggle').onclick();
+
+  loseVerifyReply = true;
+  await verify().onclick();
+  await scheduledPoll();
+  assert.equal(attempts, 2, 'refresh status without replaying the verification');
+  assert.match(rows.children[0].textContent, /未能确认本次验证结果/);
+  assert.doesNotMatch(rows.children[0].textContent, /连接验证通过/);
+
+  loseVerifyReply = false;
+  await verify().onclick();
+  loseStatusReply = true;
+  await scheduledPoll();
+  await scheduledPoll();
+  assert.match(rows.children[0].textContent, /未能确认本次验证结果/);
+  assert.doesNotMatch(rows.children[0].textContent, /连接验证通过/);
+
+  await verify().onclick();
+  state.issues = ['worker_failed'];
+  await scheduledPoll();
+  assert.match(rows.children[0].textContent, /未能确认本次验证结果/);
+  assert.doesNotMatch(rows.children[0].textContent, /连接验证通过/);
+
+  state.issues = [];
+  state.auto_connect = true;
+  await page.run('loadAgents()');
+  await verify().onclick();
+  await page.get('agent-enable').onclick();
+  assert.equal(verify().textContent, '正在验证…');
+  await scheduledPoll();
+  assert.match(rows.children[0].textContent, /连接验证通过/);
+  assert.equal(verify().disabled, false);
+  await page.run("switchTab('agents')");
+  assert.doesNotMatch(rows.textContent, /未能确认本次验证结果|连接验证通过/);
+}
+
+async function agentRequestFailuresCanRetryWithoutLosingFeedback() {
+  const client = {host:'codex', variant:'', status:'available', found:true, target:'codex'};
+  const state = {availability:'ready', clients:[client], auto_connect:false, scanned:true,
+    busy:false, issues:[]};
+  let connectError = 403;
+  let statusError = 0;
+  const page = setup((verb, body) => {
+    assert.equal(verb, 'agent_connections');
+    if (body.action === 'status') return statusError ? response({}, false, statusError) : response(state);
+    assert.equal(body.action, 'connect');
+    return response({}, false, connectError);
+  });
+  await page.run("switchTab('agents')");
+  const connect = () => page.get('agent-cards').children[0].children[1];
+  const retry = page.get('agent-retry');
+  await connect().onclick();
+  assert.equal(connect().disabled, false);
+  assert.equal(connect().textContent, '接入');
+  assert.equal(retry.hidden, false);
+  await retry.onclick();
+  assert.equal(page.get('agent-policy-actions').hidden, false);
+  assert.equal(page.get('agent-scan').hidden, false);
+
+  connectError = 409;
+  statusError = 403;
+  await connect().onclick();
+  assert.equal(retry.hidden, false);
+  assert.equal(page.get('agent-message').textContent, page.run("textOf(msg('agentUnavailable'))"));
+  statusError = 0;
+  await retry.onclick();
+  assert.equal(page.get('agent-scan').hidden, false);
+}
+
 (async () => {
   await dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard();
   await experienceTabHandlesBootstrapFailure();
   await experiencesUseReadOnlyDetailAndBoundSession();
 
   await newLaunchReloadsExpiredDocument();
+  await agentConnectionsUseConsentAndInstanceTargets();
+  await agentVerificationShowsTheResultInTheSelectedRow();
+  await agentRequestFailuresCanRetryWithoutLosingFeedback();
   await languageSwitchKeepsFiltersAndResults();
   await collectiveClassLabelsUseRawFilterValues();
   await teamTopicShowsLandingAndLabelWithoutExtraFilters();

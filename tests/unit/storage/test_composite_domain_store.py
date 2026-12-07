@@ -20,6 +20,7 @@ from jiuwen_memory.common.bootstrap import register_plugins
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.type_def import (
     COORDS_KEY,
+    MD_FILENAME_KEY,
     MD_TITLE_KEY,
     MEMORY_CLASS_KEY,
     LifecycleState,
@@ -514,6 +515,8 @@ def test_edit_md_file_rolls_back_on_shadow_failure(tmp_path, monkeypatch) -> Non
     仍 ACTIVE）——应删除刚插的新 unit + md 回写旧全文，且同一 old_text 可重试
     （检视意见 P1：修复前 md 已改、shadow 残留、重试因 old_text 消失报 NotFoundError）。
     """
+    from dataclasses import replace
+
     ds = _build_doc_store(tmp_path)
     _write_unit(ds, "u1", "hello world")
     shadow = ds._raw_shadow_index()
@@ -540,5 +543,73 @@ def test_edit_md_file_rolls_back_on_shadow_failure(tmp_path, monkeypatch) -> Non
 
     # 撤销注入后重试可用：补偿后同一 old_text 再次唯一命中
     monkeypatch.undo()
+    metadata = {
+        "collective_destination": "project", "project": "repo",
+        "team": "original", MEMORY_CLASS_KEY: "daily_memory", MD_TITLE_KEY: "Original",
+    }
+    diary = _write_unit(ds, "diary", "shared wording", metadata=metadata)
+    diary_path = tmp_path / diary.system_metadata[MD_FILENAME_KEY]
+    before_diary = diary_path.read_text(encoding="utf8")
+    with monkeypatch.context() as changes:
+        changes.setattr(shadow, "insert_units", _boom)
+        with pytest.raises(RuntimeError, match="injected"):
+            _write_unit(ds, "duplicate", "shared wording", metadata={
+                **metadata, "team": "other", MD_TITLE_KEY: "Other",
+            })
+    assert diary_path.read_text(encoding="utf8") == before_diary
+    diary_path.write_text("shared wording\n", encoding="utf8")
+    revision = MemoryUnit(
+        id="revision", scope=SCOPE, supersedes=diary.id,
+        segments=[Segment("corrected wording")], system_metadata=dict(diary.system_metadata),
+    )
+    ds.add(SCOPE, [revision])
+    diary.lifecycle = LifecycleState.SUPERSEDED
+    ds.update(SCOPE, [diary])
+    active = shadow.list_units_by_md(
+        SCOPE, diary.system_metadata[MD_FILENAME_KEY], lifecycle=LifecycleState.ACTIVE.value,
+    )
+    assert [unit_id for unit_id, _ in active] == [revision.id]
+    assert diary_path.read_text(encoding="utf8") == "# Original\ncorrected wording\n\n"
+    forgotten = _write_unit(ds, "forgotten", "Missing note", metadata={
+        **metadata, "team": "other", MD_TITLE_KEY: "Other",
+    })
+    purged = _write_unit(ds, "purged", "Another missing note", metadata=metadata)
+    before_overwrite = diary_path.read_text(encoding="utf8")
+    overwrite = replace(revision, segments=[Segment(forgotten.content)])
+    with pytest.raises(ValidationError, match="cannot duplicate another block"):
+        ds.update(SCOPE, [overwrite])
+    assert diary_path.read_text(encoding="utf8") == before_overwrite
+    assert shadow.get_units(SCOPE, [revision.id])[0].content == revision.content
+
+    diary_path.write_text("corrected wording\n", encoding="utf8")
+    forgotten.lifecycle = LifecycleState.FORGOTTEN
+    ds.update(SCOPE, [forgotten])
+    ds.delete(SCOPE, [purged.id])
+    assert shadow.get_units(SCOPE, [forgotten.id])[0].lifecycle is LifecycleState.FORGOTTEN
+    assert not shadow.get_units(SCOPE, [purged.id])
+    assert diary_path.read_text(encoding="utf8") == "corrected wording\n"
+    ds.delete(SCOPE, [revision.id])
+    assert not diary_path.read_text(encoding="utf8")
+
+    legacy_file = diary_path.with_name("2020-01-02.md")
+    legacy_path = legacy_file.relative_to(tmp_path).as_posix()
+    legacy_file.write_text("# Original\nLegacy wording\n\n", encoding="utf8")
+    legacy_metadata = {MD_FILENAME_KEY: legacy_path, MEMORY_CLASS_KEY: "daily_memory"}
+    legacy = MemoryUnit(
+        id="legacy", scope=SCOPE, segments=[Segment("Legacy wording")],
+        system_metadata=dict(legacy_metadata),
+    )
+    shadow.insert_units(SCOPE, [legacy])
+    revised = MemoryUnit(
+        id="legacy-revision", supersedes=legacy.id, scope=SCOPE,
+        segments=[Segment("Revised legacy wording")], system_metadata=dict(legacy_metadata),
+    )
+    ds.add(SCOPE, [revised])
+    legacy.lifecycle = LifecycleState.SUPERSEDED
+    ds.update(SCOPE, [legacy])
+    assert revised.system_metadata[MD_FILENAME_KEY] == legacy_path
+    assert revised.system_metadata["collective_destination"] == "project"
+    assert revised.system_metadata["project"] == "repo"
+    assert "Revised legacy wording" in legacy_file.read_text(encoding="utf8")
     new_units = ds.edit_md_file(SCOPE, "MEMORY.md", "hello world", "hello NEW", project="")
     assert new_units[0].segments[0].content == "hello NEW"

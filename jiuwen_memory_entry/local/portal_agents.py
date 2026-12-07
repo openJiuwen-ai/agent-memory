@@ -1,0 +1,494 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Local operator's Portal adapter and isolated scanner/installer worker."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import nullcontext
+from dataclasses import asdict, replace
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+from jiuwen_memory.api import ConflictError, PermissionDeniedError, Scope, ValidationError
+from jiuwen_memory_entry.core.error_response import read_process_stderr
+from jiuwen_memory_entry.local.home import (
+    DEFAULT_MODEL,
+    MemoryHome,
+    _write_private,
+    default_document_root,
+    init_home,
+)
+from jiuwen_memory_entry.local.hosts.registry import HOSTS
+from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
+from jiuwen_memory_entry.local.install import (
+    STATE_CONNECTED,
+    _load_install,
+    covered_instances,
+    disconnect,
+    install_instance_ref,
+    lock_instances,
+    verify_connection,
+)
+from jiuwen_memory_entry.local.locks import private_directory
+from jiuwen_memory_entry.local.portal_catalog import (
+    client_cards,
+    probe_target,
+    read_snapshot,
+    save_snapshot,
+    scan_snapshot,
+)
+from jiuwen_memory_entry.local.scan import (
+    HOST_HOME_VARIABLES,
+    NATIVE_HOST_HOMES,
+    SCAN_CHECK_EVERY,
+    SCAN_FIRST_DELAY,
+    _installs,
+    apply_host_homes,
+    candidates,
+    capture_host_homes,
+    change_scan_grant,
+    connect_results,
+    last_scan_start,
+    load_scan_grant,
+    probe_all,
+    record_scan_start,
+    save_scan_grant,
+    scan_due,
+    scan_grant_lock,
+)
+
+logger = logging.getLogger(__name__)
+_WORKER_ACTIONS = {"scan", "enable", "connect", "verify", "disconnect"}
+_ACTIONS = _WORKER_ACTIONS | {"status", "disable"}
+_OWNER = "portal-operator"
+# A single connection can include a cold service start, reload and MCP handshake.
+_WORKER_TIMEOUT = 180
+_AUTO_TIMEOUT = 900
+
+
+class OperatorHomesError(ValueError):
+    pass
+
+
+def public_status(availability: str = "unbound") -> dict:
+    return dict(
+        availability=availability,
+        scanned=False,
+        auto_connect=False,
+        busy=False,
+        clients=client_cards({}, []),
+        issues=[],
+    )
+
+
+def portal_action(payload: dict) -> tuple[str, str]:
+    if not isinstance(payload, dict):
+        raise ValidationError("expected an Agent connections request")
+    action = payload.get("action", "status")
+    if not isinstance(action, str) or action not in _ACTIONS:
+        raise ValidationError("unknown Agent connections action")
+    keys = {"action", "target"} if action in {"connect", "verify", "disconnect"} else {"action"}
+    if action in {"connect", "enable"}:
+        keys.add("initialize")
+        if "initialize" in payload and not isinstance(payload["initialize"], bool):
+            raise ValidationError("initialize must be a boolean")
+    if payload.keys() - keys:
+        raise ValidationError("unexpected Agent connections fields")
+    target = payload.get("target", "")
+    if "target" in keys and (not isinstance(target, str) or not 0 < len(target) <= 256):
+        raise ValidationError("a client card target is required")
+    return action, target
+
+
+def operator_url(home: MemoryHome) -> str:
+    """Open a browser session for the local OS user, including before the first install."""
+    from jiuwen_memory.api import LocalTokenStore, Role, issue_token, token_digest
+    from jiuwen_memory_entry.local.client import ServiceClient
+    from jiuwen_memory_entry.local.discovery import ensure_service
+    from jiuwen_memory_entry.local.install import _settings, _token_db
+
+    service = ensure_service(home)
+    with scan_grant_lock(home):
+        settings = _settings(home)
+        directory = private_directory(home.run_dir / "portal-operator")
+        path = directory / "token"
+        if path.exists():
+            token = path.read_text(encoding="utf-8").strip()
+        else:
+            token = issue_token()
+            _write_private(path, token)
+        org = (settings.get("local") or {}).get("org", "local")
+        store = LocalTokenStore(_token_db(home, settings))
+        try:
+            store.register(_OWNER, token_digest(token), Scope(org=org, user=_OWNER), Role.USER)
+        finally:
+            store.close()
+        _write_private(directory / "host-homes.json", json.dumps(capture_host_homes()))
+    url = urlsplit(ServiceClient(service, token).portal_url())
+    return urlunsplit(url._replace(query="tab=agents"))
+
+
+def is_operator(security, token_db: str) -> bool:
+    from jiuwen_memory.api import LocalTokenStore
+
+    if security.auth.auth_method != "local_token" or security.auth.actor.user != _OWNER:
+        return False
+    store = LocalTokenStore(token_db)
+    try:
+        return store.install_for_digest(security.auth.credential_id) == _OWNER
+    finally:
+        store.close()
+
+
+def _set_auto_connect(home, enabled, env):
+    with scan_grant_lock(home):
+        grant = load_scan_grant(home)
+        changes = {"auto_connect": enabled}
+        if enabled:
+            homes = capture_host_homes(env)
+            changes.update(allowed=True, host_homes={**grant.host_homes, **homes})
+            record_scan_start(home)
+        save_scan_grant(home, change_scan_grant(grant, **changes))
+
+
+def _manage_install(home, action, target, http=None):
+    # Find the ID in the private registry before using it in a filesystem path.
+    for install in _installs(home):
+        if install.install_id != target or install.state != STATE_CONNECTED:
+            continue
+        spec = HOSTS.get(install.host)
+        if spec is None or spec.probe is None:
+            continue
+        covered = covered_instances(install)
+        with lock_instances(home, covered):
+            fresh = _load_install(home, target)
+            if not fresh or fresh.state != STATE_CONNECTED or covered_instances(fresh) != covered:
+                break
+            if action == "verify":
+                issue = verify_connection(home, fresh, http_url=http.url if http else "")
+                if issue and issue != "target_changed":
+                    issue = f"connect_failed:{fresh.host}:{issue}"
+                return {"issues": [issue] if issue else []}
+            if not install_instance_ref(fresh).config_root or len(covered) != 1:
+                return {"issues": ["target_changed"]}
+            kept = http.disconnect(home, target) if http else disconnect(home, target)
+            return {"issues": ["kept_changes"] if kept else []}
+    return {"issues": ["target_changed"]}
+
+
+def run_action(
+    home: MemoryHome, action: str, target: str, http: HttpAgentTarget | None = None
+) -> dict:
+    """Only the worker mutates host configuration or applies saved host environment variables."""
+    grant = load_scan_grant(home)
+    apply_host_homes(grant)
+    if action in {"disconnect", "verify"}:
+        return _manage_install(home, action, target, http)
+    if action == "enable":
+        # The request enabled the policy before the worker was launched. A subsequent
+        # disable or CLI revoke wins even if this process started late.
+        if not grant.allowed or not grant.auto_connect:
+            return {"issues": []}
+        if http is None:
+            from jiuwen_memory_entry.local.discovery import ensure_service
+
+            ensure_service(home)
+    report = probe_all(replace(grant, allowed=True))
+    snapshot = scan_snapshot(report)
+    if action == "scan":
+        return {"snapshot": snapshot, "issues": []}
+    if action == "enable":
+        save_snapshot(home, snapshot)
+        chosen = candidates(home, report, grant)
+    else:
+        chosen = [
+            r
+            for r in report.results
+            if r.state == "found" and probe_target(r.host, r.instance) == target
+        ]
+        if len(chosen) != 1:
+            return {"snapshot": snapshot, "issues": ["target_changed"]}
+    if http is not None and chosen:
+        http.prepare_home(home)
+    outcomes = connect_results(
+        home,
+        chosen,
+        confirm=lambda _: True,
+        background=action == "enable",
+        selected=action == "connect",
+        http=http,
+    )
+    issues = []
+    for outcome in outcomes:
+        if outcome.state not in {"incomplete", "aborted", "unavailable"}:
+            continue
+        if outcome.issue == "target_changed":
+            issues.append("target_changed")
+            continue
+        issue = f"connect_failed:{outcome.host}"
+        if outcome.issue:
+            issue += f":{outcome.issue}"
+        issues.append(issue)
+    return {"snapshot": snapshot, "issues": issues}
+
+
+class PortalAgentConnections:
+    def __init__(
+        self, home: MemoryHome, authorize, *,
+        operator_homes=False, http: HttpAgentTarget | None = None,
+    ):
+        self.home = home
+        self.authorize = authorize
+        self.operator_homes = operator_homes
+        self.http = http
+        self._lock = threading.Lock()
+        self._policy_lock = threading.Lock()
+        self._busy = False
+        self._snapshot: dict = {}
+        self._issues: list[str] = []
+        self._scan_stop = threading.Event()
+        self._scan_thread: threading.Thread | None = None
+
+    @property
+    def busy(self):
+        with self._lock:
+            return self._busy
+
+    def start_scan_schedule(self) -> None:
+        """Check this HTTP instance's saved grant for scheduled scans."""
+        def run():
+            delay = SCAN_FIRST_DELAY
+            while not self._scan_stop.wait(delay):
+                delay = SCAN_CHECK_EVERY
+                try:
+                    self.scan_tick(time.time())
+                except (OSError, ValidationError) as error:
+                    logger.warning("HTTP Portal periodic Agent scan could not start (%s)",
+                                   type(error).__name__)
+
+        self._scan_thread = threading.Thread(target=run, name="http-agent-scan", daemon=True)
+        self._scan_thread.start()
+
+    def stop_scan_schedule(self) -> None:
+        """Stop issuing periodic scans when the HTTP server closes."""
+        self._scan_stop.set()
+        if self._scan_thread is not None:
+            self._scan_thread.join(timeout=5)
+
+    def scan_tick(self, now: float) -> bool:
+        """Start a due scan through the same worker as a browser operation."""
+        with self._policy_lock:
+            if self._scan_stop.is_set():
+                return False
+            grant = load_scan_grant(self.home)
+            if not grant.allowed or not grant.auto_connect:
+                return False
+            if self.busy or not scan_due(last_scan_start(self.home), now):
+                return False
+            try:
+                self._start("enable", "", False, scheduled_at=now)
+            except ConflictError:
+                # A manual action acquired the slot after the check.
+                return False
+            return True
+
+    def _env(self):
+        env = os.environ.copy()
+        if self.operator_homes:
+            try:
+                homes = json.loads(
+                    (self.home.run_dir / "portal-operator" / "host-homes.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+            except (OSError, ValueError) as exc:
+                raise OperatorHomesError from exc
+            if not isinstance(homes, dict) or not all(
+                isinstance(homes[name], str) and Path(homes[name]).is_absolute()
+                for name in HOST_HOME_VARIABLES
+                if name in homes
+            ):
+                raise OperatorHomesError
+            for name in NATIVE_HOST_HOMES.values():
+                env.pop(name, None)
+            for name in HOST_HOME_VARIABLES:
+                env.pop(name, None)
+                if homes.get(name):
+                    env[name] = homes[name]
+        return env
+
+    def _work(self, action, target, env):
+        result = {"issues": ["worker_failed"]}
+        transport = [] if self.http is None else [
+            str(self.http.port), json.dumps(asdict(self.http.owner)), self.http.host,
+        ]
+        try:
+            # A file avoids waiting on a hung child's inherited output pipe after timeout.
+            with tempfile.TemporaryFile() as output_file, tempfile.TemporaryFile() as errors:
+                try:
+                    subprocess.run(
+                        [
+                            sys.executable, "-m", "jiuwen_memory_entry.local.portal_agents",
+                            str(self.home.root), action, target, *transport,
+                        ],
+                        stdin=subprocess.DEVNULL, stdout=output_file, stderr=errors, env=env,
+                        check=True,
+                        timeout=_AUTO_TIMEOUT if action == "enable" else _WORKER_TIMEOUT,
+                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    )
+                    output_file.seek(0)
+                    output = json.load(output_file)
+                    if (not isinstance(output, dict) or not isinstance(output.get("issues"), list)
+                            or not isinstance(output.get("snapshot", {}), dict)):
+                        raise ValueError("invalid Agent worker response")
+                except (subprocess.CalledProcessError, ValueError) as exc:
+                    reason = (
+                        f"exit {exc.returncode}" if isinstance(exc, subprocess.CalledProcessError)
+                        else type(exc).__name__
+                    )
+                    logger.warning(
+                        "Portal Agent %s failed (%s), stderr=%s",
+                        action, reason, read_process_stderr(errors) or "no safe error details",
+                    )
+                    return
+                if output["issues"]:
+                    # A handled MCP failure returns a normal worker exit with an issue code.
+                    detail = read_process_stderr(errors)
+                    if detail:
+                        logger.warning("Portal Agent %s reported issues, stderr=%s", action, detail)
+                result = output
+        except subprocess.TimeoutExpired:
+            result = {"issues": ["worker_timeout"]}
+            logger.warning("Portal Agent worker timed out during %s", action)
+        except OSError as exc:
+            logger.warning("Portal Agent worker failed during %s (%s)", action, type(exc).__name__)
+        finally:
+            with self._lock:
+                if "snapshot" in result:
+                    self._snapshot = result["snapshot"]
+                self._issues = result["issues"]
+                self._busy = False
+
+    def request(self, payload, security):
+        action, target = portal_action(payload)
+        if not self.authorize(security, "read" if action == "status" else "write"):
+            if action == "status":
+                return public_status()
+            raise PermissionDeniedError(message="local operator access required")
+        if action == "status":
+            return self._status()
+        if self.http and payload.get("initialize"):
+            raise ValidationError("this HTTP instance is already running")
+        # Keep policy changes ordered while allowing status polling during local I/O.
+        with self._policy_lock if action in {"enable", "disable"} else nullcontext():
+            if action == "disable":
+                if self.home.service_config.is_file() or (
+                    self.http and load_scan_grant(self.home).allowed
+                ):
+                    _set_auto_connect(self.home, False, {})
+            else:
+                self._start(action, target, payload.get("initialize", False))
+        return self._status()
+
+    def _start(self, action, target, initialize, *, scheduled_at=None):
+        with self._lock:
+            if self._busy:
+                raise ConflictError(message="another Agent connection operation is running")
+            self._busy = True
+        started = False
+        try:
+            current = self._status()
+            if target:
+                if action == "verify":
+                    targets = [c.get("verify_target") for c in current["clients"]]
+                elif action == "disconnect":
+                    targets = [c["target"] for c in current["clients"] if c.get("verify_target")]
+                else:
+                    unverified = (c for c in current["clients"] if not c.get("verify_target"))
+                    connectable = {"available", "disconnected", "failed"}
+                    targets = [c["target"] for c in unverified if c["status"] in connectable]
+                if target not in targets:
+                    raise ConflictError(message="client selection changed; refresh the list")
+            env = self._env()
+            if initialize:
+                init_home(self.home, document_root=default_document_root(), model=DEFAULT_MODEL)
+            elif action != "scan" and current["availability"] == "uninitialized":
+                raise ConflictError(message="confirm local service setup before connecting")
+            if scheduled_at is not None:
+                record_scan_start(self.home, scheduled_at)
+            elif action == "enable":
+                if self.http is not None:
+                    self.http.prepare_home(self.home)
+                _set_auto_connect(self.home, True, env)
+            with self._lock:
+                self._issues = []
+            worker = threading.Thread(
+                target=self._work,
+                args=(action, target, env),
+                name="portal-agent-connections",
+                daemon=True,
+            )
+            try:
+                worker.start()
+            except RuntimeError:
+                logger.exception("Could not start Portal Agent worker during %s", action)
+                with self._lock:
+                    self._issues = ["worker_failed"]
+            else:
+                started = True
+        except OperatorHomesError:
+            with self._lock:
+                self._issues = ["operator_homes_unavailable"]
+        finally:
+            if not started:
+                with self._lock:
+                    self._busy = False
+
+    def _status(self):
+        with self._lock:
+            snapshot, busy, issues = self._snapshot, self._busy, list(self._issues)
+        if self.http is None and not self.home.service_config.is_file():
+            return {
+                **public_status("uninitialized"),
+                "service_home": str(self.home.root.resolve()),
+                "document_root": str(default_document_root().resolve()),
+                "scanned": bool(snapshot),
+                "busy": busy,
+                "clients": client_cards(snapshot, []),
+                "issues": issues,
+            }
+        grant = load_scan_grant(self.home)
+        snapshot = max((snapshot, read_snapshot(self.home)), key=lambda s: s.get("at", 0))
+        location = (
+            {"service_home": str(self.home.root.resolve())} if self.http is None
+            else {"service_url": self.http.origin}
+        )
+        return dict(
+            availability="ready",
+            **location,
+            scanned=bool(snapshot),
+            auto_connect=grant.allowed and grant.auto_connect,
+            busy=busy,
+            clients=client_cards(snapshot, _installs(self.home), grant),
+            issues=issues,
+        )
+
+
+if __name__ == "__main__":
+    directory, operation, selection, *transport = sys.argv[1:]
+    http = None
+    if transport:
+        port, owner, host = transport
+        http = HttpAgentTarget(int(port), Scope(**json.loads(owner)), host)
+    if operation not in _WORKER_ACTIONS:
+        raise SystemExit(2)
+    sys.stdout.buffer.write(
+        json.dumps(run_action(MemoryHome(Path(directory)), operation, selection, http)).encode()
+    )

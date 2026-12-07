@@ -13,7 +13,7 @@
 
 启动::
 
-    pip install ".[mcp]"
+    pip install -e .
     scripts/run-mcp.sh [config.yml ...]                       # stdio（默认）
     MCP_TRANSPORT=http MCP_PORT=8138 scripts/run-mcp.sh       # Streamable HTTP
 """
@@ -69,7 +69,7 @@ try:
 except ImportError as exc:  # pragma: no cover
     logger.warning("required import failed: %s: %s", "mcp.server.fastmcp", exc)
     raise RuntimeError(
-        'MCP surface 需要 mcp SDK：pip install ".[mcp]"（或 pip install mcp）'
+        "当前 Python 环境缺少 MCP SDK，请在该环境中重新安装 JiuwenMemory"
     ) from exc
 
 _AUTH_MODE_ENV = "JIUWEN_MEMORY_MCP_AUTH_MODE"

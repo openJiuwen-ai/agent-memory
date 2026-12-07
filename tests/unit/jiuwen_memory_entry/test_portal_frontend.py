@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -20,8 +21,10 @@ def test_portal_frontend_keeps_drafts_and_uses_fresh_detail() -> None:
     result = subprocess.run(
         [node, str(SCRIPT), str(PAGE)],
         capture_output=True,
+        stdin=subprocess.DEVNULL,
         check=False,
         text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         timeout=60,
     )
 

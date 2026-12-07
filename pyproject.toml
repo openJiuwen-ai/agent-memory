@@ -11,6 +11,10 @@ dependencies = [
     "numpy>=1.24",
     "openai>=1.0",
     "jieba>=0.42",
+    "json5>=0.12",
+    "tomlkit>=0.13,<1",
+    # 本机客户端接入使用 v1 MCP SDK；1.27.2 修复了 Streamable HTTP 会话的认证绑定。
+    "mcp>=1.27.2,<2",
     "pyyaml>=6.0",
     "tzdata",
     "pywin32>=306; sys_platform == 'win32'",
@@ -77,17 +81,11 @@ eval = [
 local = [
     "watchdog>=4.0",
     "sqlite-vec>=0.1",
-    "mcp>=1.27.2,<2",
     "pyyaml>=6",
     "zstandard>=0.22",
 ]
-# MCP surface（jiuwen_memory_entry/mcp_server）：把记忆动词暴露为 Model Context Protocol 工具。
-mcp = [
-    # v1.27.2 修复 Streamable HTTP session 未绑定认证主体的高危漏洞；当前适配器使用
-    # v1 FastMCP API，显式挡住不兼容的 v2 大版本升级。
-    "mcp>=1.27.2,<2",
-    "pyyaml>=6",
-]
+# 兼容已有的 pip install ".[mcp]" 命令，SDK 和 YAML 已随基础包安装。
+mcp = []
 # 认证能力（jiuwen_memory/common/security/authentication/key_store）：API Key 的 Argon2id 哈希。标准库无 Argon2id；缺依赖时在
 # 装配期抛 ValidationError，绝不降级为明文比对。
 # 静态加密所需的 cryptography 已在主依赖里（common.security.cryptography 使用）。

@@ -1,0 +1,187 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""First-launch discovery uses installed product metadata and never creates a profile."""
+
+import json
+from contextlib import nullcontext
+from pathlib import Path, PureWindowsPath
+
+import pytest
+
+from jiuwen_memory_entry.local.hosts import HostInstall, windows_desktop
+from jiuwen_memory_entry.local.hosts.dsh import DshMcpWriter
+from jiuwen_memory_entry.local.hosts.windows_desktop import _local_path
+from jiuwen_memory_entry.local.hosts.workbuddy import WorkBuddyMcpWriter
+from jiuwen_memory_entry.local.scan import HOST_HOME_VARIABLES, ScanGrant, probe_all
+
+pytestmark = pytest.mark.unit
+
+WB_MANIFEST = "resources/app.asar.unpacked/cli/product.json"
+UNINSTALL_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+
+
+class InstalledApps:
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE = 1, 2
+    KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY = 4, 8, 16
+    REG_SZ, REG_EXPAND_SZ = 1, 2
+
+    def __init__(self, user, machine):
+        self.views = {
+            (self.HKEY_CURRENT_USER, self.KEY_READ | self.KEY_WOW64_64KEY): user,
+            (self.HKEY_LOCAL_MACHINE, self.KEY_READ | self.KEY_WOW64_32KEY): machine,
+        }
+
+    def open_key(self, parent, name, reserved=0, access=0):
+        try:
+            if name == UNINSTALL_KEY:
+                return nullcontext(self.views[parent, access])
+            assert any(v is parent and flags == access for (_, flags), v in self.views.items())
+            return nullcontext(parent[name])
+        except KeyError as exc:
+            raise FileNotFoundError(name) from exc
+
+    @staticmethod
+    def enum_key(parent, index):
+        try:
+            return list(parent)[index]
+        except IndexError as exc:
+            raise OSError("no more keys") from exc
+
+    def query_value(self, key, field):
+        if field not in key:
+            raise FileNotFoundError(field)
+        return key[field], self.REG_SZ
+
+    # Match the external winreg API consumed by the scanner.
+    OpenKey = open_key
+    EnumKey = enum_key
+    QueryValueEx = query_value
+
+
+@pytest.fixture(params=['"{exe}", 0', '"{exe},0"'])
+def desktop_releases(tmp_path, monkeypatch, request):
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    directory = tmp_path / "Program Files" / "DeepSeek Harness"
+    directory.mkdir(parents=True)
+    (directory / "DeepSeek Harness.exe").touch()
+    dsh = {"DisplayName": "DeepSeek Harness", "InstallLocation": str(directory)}
+    wb = tmp_path / "Program Files" / "WorkBuddy" / "WorkBuddy.exe"
+    metadata = wb.parent / WB_MANIFEST
+    metadata.parent.mkdir(parents=True)
+    metadata.write_text('{"dataFolderName":".workbuddy"}', encoding="utf-8")
+    wb.touch()
+    # Different installers, versions and registry views, including an icon-only registration.
+    workbuddy = {"DisplayName": "WorkBuddy 12.0", "DisplayIcon": request.param.format(exe=wb)}
+    user = {"new-dsh-installer": dsh}
+    machine = {"new-workbuddy-installer": workbuddy}
+    monkeypatch.setattr(windows_desktop, "winreg", InstalledApps(user, machine))
+    return user, machine
+
+
+def test_scan_before_and_after_first_connection(tmp_path, desktop_releases, monkeypatch):
+    with monkeypatch.context() as denied:
+        denied.setattr(windows_desktop, "_registrations", lambda *_: pytest.fail("scan denied"))
+        assert probe_all(ScanGrant()).results == []
+    dsh = tmp_path / "JIUWEN_DSH_HOME"
+    wb = tmp_path / "JIUWEN_WORKBUDDY_HOME"
+    allowed = ScanGrant(allowed=True, auto_connect=False)
+    found = probe_all(allowed).results
+    assert [(r.host, r.state) for r in found] == [("dsh", "found"), ("workbuddy", "found")]
+    assert found[0].instance["profile"] == "desktop" and found[1].instance["edition"] == "community"
+    assert all(Path(r.evidence[0]).is_file() and not r.memory_roots for r in found)
+    assert not dsh.exists() and not wb.exists()
+
+    clients = (
+        (DshMcpWriter(), HostInstall("desktop", "dsh", "client", "p", profile="desktop")),
+        (WorkBuddyMcpWriter(), HostInstall("community", "workbuddy", "client", "p",
+                                           edition="community")),
+    )
+    for writer, client in clients:
+        writer.merge(client)
+        assert writer.verify(client)
+    assert (dsh / "profiles" / "desktop" / "cordis.patch.yml").is_file()
+    assert (wb / "mcp.json").is_file()
+    with monkeypatch.context() as warm:
+        warm.setattr(windows_desktop, "_registrations", lambda *_: pytest.fail("config exists"))
+        assert [r.instance for r in probe_all(allowed).results] == [r.instance for r in found]
+
+
+@pytest.mark.parametrize(
+    "invalid", ["removed", "wrong_edition", "wrong_name", "other_app", "missing_manifest", "file"]
+)
+def test_unusable_registration_cannot_offer_workbuddy(tmp_path, desktop_releases, invalid):
+    wb = tmp_path / "JIUWEN_WORKBUDDY_HOME"
+    directory = tmp_path / "Program Files" / "WorkBuddy"
+    exe = directory / "WorkBuddy.exe"
+    _, machine = desktop_releases
+    record = machine["new-workbuddy-installer"]
+    if invalid == "removed":
+        exe.unlink()
+    elif invalid == "wrong_edition":
+        (directory / WB_MANIFEST).write_text(
+            '{"productName":"WorkBuddy","dataFolderName":".codebuddy"}', encoding="utf-8"
+        )
+    elif invalid == "wrong_name":
+        record["DisplayIcon"] = str(exe.rename(directory / "Other.exe"))
+    elif invalid == "other_app":
+        record["DisplayName"] = "WorkBuddyBackup"
+    elif invalid == "missing_manifest":
+        (directory / WB_MANIFEST).unlink()
+    else:
+        wb.touch()
+    assert not any(r.host == "workbuddy" for r in probe_all(ScanGrant(allowed=True)).results)
+
+
+def test_existing_terminal_and_registered_desktop_are_separate(tmp_path, desktop_releases):
+    root = tmp_path / "JIUWEN_DSH_HOME" / "profiles"
+    (root / "dsh-tui").mkdir(parents=True)
+    results = [r for r in probe_all(ScanGrant(allowed=True)).results if r.host == "dsh"]
+    assert {r.instance["profile"] for r in results} == {"desktop", "dsh-tui"}
+    assert not (root / "desktop").exists()
+    assert [r.instance["profile"] for r in results if r.memory_roots] == ["dsh-tui"]
+
+
+def test_upgrade_and_missing_version_do_not_hide_clients(tmp_path, desktop_releases):
+    user, machine = desktop_releases
+    manifest = tmp_path / "Program Files" / "WorkBuddy" / WB_MANIFEST
+    manifest.write_text(json.dumps({
+        "unrelatedProductData": "x" * (1024 * 1024), "dataFolderName": ".workbuddy",
+    }), encoding="utf-8")
+    for version in ("42.1.2", "next-preview", ""):
+        for record in (user["new-dsh-installer"], machine["new-workbuddy-installer"]):
+            record["DisplayVersion"] = version
+        assert {r.host for r in probe_all(ScanGrant(allowed=True)).results} == {"dsh", "workbuddy"}
+    # Older registrations can omit a display name. Known product keys still work.
+    user["1bf39983-50d0-5fe0-9ef4-cece76f67c5e"] = user.pop("new-dsh-installer")
+    del next(iter(user.values()))["DisplayName"]
+    assert any(r.host == "dsh" for r in probe_all(ScanGrant(allowed=True)).results)
+
+
+@pytest.mark.parametrize(("path", "local"), [
+    (r"C:\Apps\WorkBuddy.exe", True), (r"\\?\C:\Apps\WorkBuddy.exe", True),
+    (r"\\server\share\WorkBuddy.exe", False), (r"\\?\UNC\server\share\WorkBuddy.exe", False),
+])
+def test_registry_accepts_local_drive_path_spellings(path, local):
+    assert _local_path(PureWindowsPath(path)) is local
+
+
+def test_directory_in_place_of_config_is_not_connectable(tmp_path, desktop_releases):
+    desktop = tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop"
+    (desktop / "cordis.patch.yml").mkdir(parents=True)
+    (tmp_path / "JIUWEN_WORKBUDDY_HOME" / "mcp.json").mkdir(parents=True)
+    assert not any(r.state == "found" for r in probe_all(ScanGrant(allowed=True)).results)
+
+
+@pytest.mark.parametrize("client_started", [False, True])
+def test_disconnect_only_removes_empty_profile_it_created(
+    tmp_path, desktop_releases, client_started
+):
+    directory = tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop"
+    writer = DshMcpWriter()
+    install = HostInstall("desktop", "dsh", "client", "p", profile="desktop")
+    entries = writer.merge(install)
+    if client_started:
+        (directory / "package.json").write_text("{}", encoding="utf-8")
+    assert writer.rollback(install, entries) == []
+    assert directory.exists() == client_started
+    assert not (directory / "cordis.patch.yml").exists()

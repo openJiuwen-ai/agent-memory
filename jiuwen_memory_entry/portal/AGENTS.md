@@ -1,6 +1,6 @@
 # Portal 页面与宿主适配
 
-规约见 [S02](../../docs/specs/S02-memory-api.md)、[S08](../../docs/specs/S08-config.md)、[S10](../../docs/specs/S10-security.md)，特性设计见 [F05](../../docs/features/entry/F05-personal-memory-portal.md)。
+规约见 [S02](../../docs/specs/S02-memory-api.md)、[S08](../../docs/specs/S08-config.md)、[S10](../../docs/specs/S10-security.md)，特性设计见 [F01](../../docs/features/entry/F01-personal-memory-portal.md)。
 
 ## 模块地图
 
@@ -86,3 +86,5 @@ SDK/shared 页面的视频 JSON、封面、片段图片与雪碧图均携带页�
 弹窗保存冲突后保留当前输入用于核对，并禁止直接重试；关闭后重新打开读取最新配置，不自动把旧表单提交到新版本。
 
 视频列表轮询按资源 ID 复用卡片与封面节点，封面版本未变不重新请求；新图就绪后替换，离页或已移除资源的迟到图片不得回写。预览解绑清理其覆盖层，不移除封面。
+
+媒体响应开始后任何传输异常仅关闭连接，不追加错误状态行或JSON；响应开始前仍按原有错误契约处理，连接层 OSError 直接断开。

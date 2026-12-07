@@ -94,6 +94,26 @@ be able to reach the Portal at its loopback address. Hosting pages can embed the
 configuring an origin allowlist. Remove any previous iframe origin settings when upgrading.
 Request a new link each time you mount the iframe.
 
+## Connect local Agent clients
+
+Open **Agent connections** in the sidebar of your personal HTTP Portal. Scan for clients and select a client to connect. Its MCP tools read and write to the memory instance that currently serves the Portal. The page displays the target HTTP address.
+
+The list shows one row per client, including Codex, DSH Desktop, DSH Terminal, Hermes, WorkBuddy Community and WorkBuddy Enterprise. Each discovered named Hermes profile also gets its own row.
+
+On Windows, select **Scan again** after installing DSH Desktop or WorkBuddy Community, even before you first open the client. Portal identifies the installation without requiring a specific version number. Select **Connect** to write the configuration so the client can load the memory tools on first launch.
+
+HTTP Portal connections record the current HTTP address and the installation credential directory in the client configuration. Connections from the resident service record its service directory. If an older installation uses a custom directory, set `JIUWEN_MEMORY_HOME` to that directory in both the client and verification environments. Local Codex hooks also use this environment variable to locate a custom directory.
+
+- **Scan clients** to discover clients. Select **Connect** in an available client’s row to configure that instance. Clients that lack the requirements for connection show **Not found**.
+- **Enable automatic connections** scans and connects available clients to the current instance immediately after confirmation. The same memory service checks again about every 24 hours while it runs. **Turn off automatic connections** stops periodic checks.
+- All four client families get MCP memory tools. Connecting Codex to the resident service also enables automatic recall and capture of exchanges for bound tasks. Importing existing memories requires separate consent.
+- **Connected** means the last check started the client’s memory tools and listed its read and write tools. Select **Verify connection** in the client’s row to check the current settings again (also shown directly for older installations marked **Needs verification**). The button shows **Verifying…**, followed by **Connection verified** or the issue to address inline. If the `mcp` package is missing, update JiuwenMemory in the indicated Python environment and retry.
+- Select **Disconnect** in a connected client’s row and confirm. Future automatic scans skip that instance. Select **Reconnect** when it is discovered again to restore the connection.
+
+Disconnect removes entries that still match the installation record and identifies changes kept on disk. If an operation times out, scan again to see which clients connected. If a name conflicts with an existing entry, check that client’s configuration before retrying.
+
+The HTTP Portal supports both manual and scheduled connections for MCP memory reads and writes. The resident service management page, opened with `jiuwen-memory portal`, also supports local client hooks. In-process SDK Portals display the supported client catalog.
+
 ## View and manage memories
 
 1. **Memory Overview** shows all records, active memories, correction history, forgotten and archived
@@ -160,7 +180,7 @@ read-only fields and shows a message when configuration is unavailable.
 | An existing memory is missing from the list | Open **All Memories** in **Memory Library**, clear the search text and filters, and select the **All** status. Confirm that the record was written to the current memory instance and that the signed-in user has permission to view it. |
 | Memories are visible and model settings are read-only | Have the host check that configuration management is enabled, the configuration store is writable, and the identity has permission to edit settings. HTTP enables configuration management automatically only for a declared fixed personal identity. A host can also configure its own storage and authorization. |
 
-For more integration options, see the [Portal design](../../features/entry/F05-personal-memory-portal.md#6-启动与打开页面).
+For more integration options, see the [Portal design](../../features/entry/F01-personal-memory-portal.md#6-启动与打开页面).
 
 ## Browse experience memory
 

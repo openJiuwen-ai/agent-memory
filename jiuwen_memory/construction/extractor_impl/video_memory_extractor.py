@@ -227,11 +227,10 @@ def _memory_system_metadata(
     start: object,
     end: object,
 ) -> dict[str, MetadataValueType]:
-    metadata = {}
-    for k, v in source.system_metadata.items():
-        if not (k not in _CALL_LEVEL_METADATA_KEYS):
-            continue
-        metadata[k] = v
+    metadata = {
+        key: value for key, value in source.system_metadata.items()
+        if key not in _CALL_LEVEL_METADATA_KEYS
+    }
     metadata.update(
         {
             "modal_type": "multimodal",
@@ -246,11 +245,11 @@ def _memory_system_metadata(
 
 
 def _memory_content(*parts: tuple[str, object]) -> str:
-    lines = []
-    for label, value in parts:
-        if not (str(value or "").strip()):
-            continue
-        lines.append(f"{label}: {str(value).strip()}")
+    lines = [
+        f"{label}: {str(value).strip()}"
+        for label, value in parts
+        if str(value or "").strip()
+    ]
     if not lines:
         raise BackendError("video memory item has no textual content")
     return "\n".join(lines)

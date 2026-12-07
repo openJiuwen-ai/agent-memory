@@ -217,7 +217,7 @@ class OpenAILLM(LLM):
         reasoning_tokens = getattr(
             getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None
         )
-        logger.info(
+        logger.debug(
             "OpenAILLM chat completed: model=%s elapsed=%.3fs finish_reason=%s "
             "max_tokens=%d completion_tokens=%s reasoning_tokens=%s content_chars=%d",
             model, time.monotonic() - started_at, finish_reason, int(max_tokens),

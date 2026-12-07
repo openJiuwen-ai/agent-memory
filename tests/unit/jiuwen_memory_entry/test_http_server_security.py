@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import urllib.error
 import urllib.request
@@ -260,6 +261,32 @@ def dev_http_endpoint():
         httpd.server_close()
         thread.join(timeout=2)
         server.close(wait=True)
+
+
+def test_borrowed_portal_sessions_survive_http_runtime_close():
+    from jiuwen_memory_entry.portal.sessions import BrowserSessions
+
+    runtime = SimpleNamespace(
+        api=SimpleNamespace(video_resources=None),
+        authenticator=_Authenticator(),
+        rate_limiter=None,
+        workload_guard=None,
+        audit=None,
+        close=lambda **_: None,
+    )
+    sessions = BrowserSessions()
+    grant = sessions.issue({"identity": "persisted"})
+    token = sessions.redeem(grant, embedded=True)
+    server = HttpServer(
+        load_config([OFFLINE]), runtime, runtime, portal_sessions=sessions
+    )
+
+    server.close(wait=True)
+
+    assert sessions.lookup(None, token=token) == (True, {"identity": "persisted"}), (
+        "a reloaded HTTP runtime must not close the service-owned browser sessions"
+    )
+    sessions.close()
 
 
 def test_explicit_security_runtime_authorizer_is_the_pep_authorizer() -> None:
@@ -1558,6 +1585,10 @@ def test_portal_uses_existing_authentication_and_requires_same_origin(http_endpo
     assert browser.call("profile-summary", {}, origin="http://evil.test")[0] == 404
     status, _, _ = _request(base_url, "/v1/profile-summary", b"{}", key="test-key")
     assert status == 404
+    status, clients = browser.call("agent_connections", {"action": "status"})
+    assert status == 200 and clients["availability"] == "unsupported"
+    assert "service_home" not in clients and len(clients["clients"]) == 6
+    assert browser.call("agent_connections", {"action": "enable", "initialize": True})[0] == 403
     assert browser.call("list", personal_list(), origin="http://evil.test")[0] == 404
     assert browser.call("admin_get", {})[0] == 404
     status, _, _ = _request(base_url, "/portal/api/list", b"{}", key="test-key", headers=headers)
@@ -1565,6 +1596,43 @@ def test_portal_uses_existing_authentication_and_requires_same_origin(http_endpo
     for path, data, method in (("/healthz", None, "GET"), ("/v1/add", b"{}", "POST")):
         _, _, response_headers = _request_with_headers(base_url, path, data, method=method)
         assert "cache-control" not in response_headers
+
+
+@pytest.mark.parametrize(
+    "issue_peer,request_peer",
+    [
+        ("192.0.2.10", "127.0.0.1"),
+        ("127.0.0.1", "192.0.2.10"),
+        ("invalid", "127.0.0.1"),
+    ],
+)
+def test_agent_connections_checks_both_local_peers(
+    http_endpoint, monkeypatch, issue_peer, request_peer
+):
+    from http.server import HTTPServer
+
+    from tests.integration.portal.test_document_portal import Browser
+
+    base, _ = http_endpoint
+    peer = issue_peer
+    accept = HTTPServer.get_request
+
+    def get_request(server):
+        connection, address = accept(server)
+        return connection, (peer, address[1])
+
+    monkeypatch.setattr(HTTPServer, "get_request", get_request)
+    status, launch, _ = _request(
+        base,
+        "/portal/api/launch",
+        b"{}",
+        key="test-key",
+        headers={"Origin": base, "Content-Type": "application/json"},
+    )
+    assert status == 200
+    peer = request_peer
+    browser = Browser(launch["portal_url"])
+    assert browser.call("agent_connections", {"action": "status"})[0] == 403
 
 
 def test_portal_rejects_dns_rebinding_host(http_endpoint):
@@ -1575,6 +1643,58 @@ def test_portal_rejects_dns_rebinding_host(http_endpoint):
         key="test-key",
     )
     assert status == 404
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_personal_http_portal_targets_its_bound_listener(tmp_path, monkeypatch, override):
+    from tests.integration.portal.test_document_portal import Browser
+
+    default_home = tmp_path / "default"
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(default_home))
+    memory_home = tmp_path / "custom" if override else default_home
+    http = {"local_agent_home": str(memory_home)} if override else {}
+    config = with_local_dev_security(load_config([OFFLINE, {"http": http}]))
+    server = HttpServer.build(config)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls())
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{httpd.server_port}"
+    try:
+        code, grant, _ = _request(base_url, "/portal/api/launch", b"{}", headers={
+            "Origin": base_url, "Content-Type": "application/json",
+        })
+        assert code == 200
+        browser = Browser(grant["portal_url"])
+        code, catalog = browser.call("agent_connections", {"action": "status"})
+        assert code == 200 and catalog["availability"] == "ready"
+        assert catalog["service_url"] == base_url and not catalog["auto_connect"]
+        assert len(catalog["clients"]) == 6
+        assert not default_home.exists() and not memory_home.exists()
+        denied, _ = browser.call("agent_connections", {"action": "scan"}, origin="http://elsewhere")
+        assert denied == 404
+        monkeypatch.setattr(
+            server.api, "check_configuration_access", Mock(side_effect=PermissionDeniedError()),
+        )
+        code, catalog = browser.call("agent_connections", {"action": "status"})
+        assert code == 200 and catalog["availability"] == "unbound"
+        assert len(catalog["clients"]) == 6
+        assert browser.call("agent_connections", {"action": "scan"})[0] == 403
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join()
+        server.close()
+
+
+@pytest.mark.parametrize("scope_field", ["space", "session"])
+def test_http_agent_home_requires_unscoped_owner(tmp_path, monkeypatch, scope_field):
+    owner = Scope(org="local", user="developer", **{scope_field: "restricted"})
+    monkeypatch.setattr("jiuwen_memory.api.fixed_personal_owner", lambda _: owner)
+    config = with_local_dev_security(load_config([
+        OFFLINE, {"http": {"local_agent_home": str(tmp_path)}},
+    ]))
+    with pytest.raises(ValidationError, match="requires a fixed personal owner"):
+        HttpServer.build_personal(config, llm_instances={}, authorize=lambda *_: True)
 
 
 def test_portal_session_rejects_changed_authenticated_identity(http_endpoint):
@@ -1950,6 +2070,37 @@ def test_default_server_portal_discovers_personal_scopes(dev_http_endpoint):
     assert hits["scores_comparable"] is False
     assert any("自动发现的个人记忆" in item["item"]["content"] for item in hits["items"])
     assert any("自动发现的第二个代理记忆" in item["item"]["content"] for item in hits["items"])
+
+
+def test_http_portal_cold_start_accepts_registered_document_plugins(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = """
+from pathlib import Path
+import sys
+# Simulate a server environment that predates the WorkBuddy JSONC dependency.
+sys.modules["json5"] = None
+from jiuwen_memory_entry.core.dev_security import with_local_dev_security
+from jiuwen_memory_entry.core.profiles import load_config
+from jiuwen_memory_entry.http_server.__main__ import HttpServer
+from tests.integration.portal.test_document_portal import document_config
+
+config = with_local_dev_security(load_config([{"memory_api": document_config(Path(sys.argv[1]))}]))
+server = HttpServer.build(config)
+try:
+    assert server.configuration is not None
+finally:
+    server.close()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True, timeout=15,
+        stdin=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_default_personal_server_http_configuration_without_new_path(tmp_path):

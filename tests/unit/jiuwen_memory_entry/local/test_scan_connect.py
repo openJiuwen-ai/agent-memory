@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from jiuwen_memory.api import Scope
+from jiuwen_memory.api import ConflictError, Scope
 from jiuwen_memory_entry.local import cli
 from jiuwen_memory_entry.local import install as install_module
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
@@ -233,6 +233,27 @@ def test_other_instance_of_the_same_host_is_still_a_candidate(home, connect, tmp
     assert connect_results(home, report.results)[0].state == "complete"
 
 
+def test_default_dsh_install_covers_both_scanned_profiles(home, connect, tmp_path):
+    home_dir = str(tmp_path / "dsh")
+    install_id = _record(
+        home,
+        "dsh",
+        {"config_root": home_dir, "profile": "default"},
+        STATE_CONNECTED,
+    )
+    report = _report(
+        _found("dsh", {"config_root": home_dir, "profile": "desktop"}),
+        _found("dsh", {"config_root": home_dir, "profile": "dsh-tui"}),
+    )
+
+    assert candidates(home, report, ScanGrant(allowed=True)) == []
+    outcomes = connect_results(home, report.results)
+
+    assert [outcome.state for outcome in outcomes] == ["skipped", "skipped"]
+    assert [outcome.install_id for outcome in outcomes] == [install_id, install_id]
+    assert connect.calls == []
+
+
 def test_other_edition_of_the_same_host_is_still_a_candidate(home, connect, tmp_path):
     community = {"config_root": str(tmp_path / "workbuddy"), "edition": "community"}
     _record(home, "workbuddy", community, STATE_DISCONNECTED)
@@ -314,6 +335,26 @@ def test_background_failures_move_to_manual_after_three(home, connect, tmp_path)
     (outcome,) = connect_results(home, results, background=True)
     assert outcome.state == "dismissed", "an instance needing manual action is not retried"
     assert len(connect.calls) == 3, "the fourth run did not call connect"
+
+
+def test_background_instance_lock_contention_does_not_count_as_a_failure(
+    home, connect, tmp_path, monkeypatch,
+):
+    def busy(*_args):
+        raise ConflictError("client is already being updated")
+
+    monkeypatch.setattr("jiuwen_memory_entry.local.scan.instance_lock", busy)
+    result = _found("codex", {"config_root": str(tmp_path / "codex")})
+    for _ in range(MANUAL_AFTER_FAILURES):
+        (outcome,) = connect_results(home, [result], background=True)
+        assert outcome.state == "skipped"
+    assert connect.calls == []
+    grant = load_scan_grant(home)
+    assert grant.failures == {} and not grant.manual
+
+    (outcome,) = connect_results(home, [result], selected=True)
+    assert outcome.state == "incomplete"
+    assert connect.calls == []
 
 
 def test_interactive_failure_is_not_counted(home, connect, tmp_path):

@@ -636,3 +636,84 @@ def test_video_tags_follow_memory_truth_before_filter_and_pagination(tmp_path, m
         )
     finally:
         library.close()
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("slow client"), OSError("disk"),
+                                     RuntimeError("stream"), ValidationError("stream")])
+def test_media_stream_failure_never_writes_a_second_response(tmp_path, failure):
+    from jiuwen_memory_entry.portal.video_impl.video_http import handle_video_request
+
+    path = tmp_path / "poster.jpg"
+    path.write_bytes(b"jpeg")
+    handler = Mock(path=urljoin(f"{PREFIX}/", "resources/id/media/poster"), command="GET")
+    handler.headers = {}
+    handler.portal_video_context.return_value = contextmanager(lambda: iter([(None, SCOPE)]))()
+    handler.wfile.write.side_effect = failure
+    library = Mock()
+    library.media.return_value = (path.open("rb"), "image/jpeg")
+    assert handle_video_request(handler, SimpleNamespace(video_library=library, api=Mock()))
+    assert handler.close_connection is True
+    handler.send_response.assert_called_once_with(200)
+    handler.send.assert_not_called()
+    handler.send_api_error.assert_not_called()
+
+
+def test_media_failure_before_headers_preserves_error_response():
+    from jiuwen_memory_entry.portal.video_impl.video_http import handle_video_request
+
+    handler = Mock(path=urljoin(f"{PREFIX}/", "resources/id/media/poster"), command="GET")
+    handler.portal_video_context.return_value = contextmanager(lambda: iter([(None, SCOPE)]))()
+    library = Mock()
+    library.media.side_effect = ValidationError("invalid resource")
+    assert handle_video_request(handler, SimpleNamespace(video_library=library, api=Mock()))
+    handler.send_response.assert_not_called()
+    handler.send_api_error.assert_called_once()
+
+
+def test_purged_units_do_not_break_resource_page_or_forget(tmp_path):
+    from jiuwen_memory.api import NotFoundError, PermissionDeniedError
+
+    library = VideoLibrary(settings(tmp_path))
+    api = Mock()
+    api.get.side_effect = NotFoundError("purged")
+    try:
+        item = library._new_resource(
+            "gone.mp4", 1, native_ingest=True, parse_state="succeeded",
+            upload_state="uploaded", unit_ids=["gone"],
+        )
+        with library._db() as db:
+            db.execute("INSERT INTO resources VALUES (?,?,?,?,?)",
+                       (item["id"], library.owner_key(SCOPE), item["created"], 0, json.dumps(item)))
+        result = library.list(SCOPE, api, None, text="gone")
+        assert result["count"] == 1
+        assert result["items"][0]["memories"] == []
+        assert not result["items"][0]["tags_editable"]
+        with pytest.raises(PermissionDeniedError):
+            library.media(item["id"], "poster", SCOPE, api, None)
+        api.get.side_effect = PermissionDeniedError("denied")
+        with pytest.raises(PermissionDeniedError):
+            library.detail(item["id"], SCOPE, api, None)
+        api.get.side_effect = NotFoundError("purged")
+        library.forget(item["id"], SCOPE, api, None)
+        assert library.list(SCOPE, api, None)["count"] == 0
+        api.delete.assert_not_called()
+    finally:
+        library.close()
+
+
+def test_filtered_resources_are_bounded_before_memory_reads(tmp_path):
+    library = VideoLibrary(settings(tmp_path))
+    api = Mock()
+    try:
+        items = [library._new_resource("video.mp4", 1) for _ in range(1001)]
+        with library._db() as db:
+            db.executemany("INSERT INTO resources VALUES (?,?,?,?,?)", [
+                (item["id"], library.owner_key(SCOPE), item["created"], 0, json.dumps(item))
+                for item in items
+            ])
+        with pytest.raises(VideoError, match="narrow project or source"):
+            library.list(SCOPE, api, None, text="video")
+        api.get.assert_not_called()
+        assert library.list(SCOPE, api, None)["count"] == 1001
+    finally:
+        library.close()

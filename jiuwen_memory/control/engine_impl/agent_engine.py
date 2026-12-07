@@ -599,7 +599,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         for scope in scopes:
             for unit in self._list_units(scope):
                 if unit.scope != scope:
-                    raise ValidationError("batch update candidate scope mismatch")
+                    raise ValidationError("Batch update candidate scope mismatch")
                 # 仅匹配 ACTIVE 态：SUPERSEDED 历史版本不应参与批量更新（Issue #8）
                 if unit.lifecycle != LifecycleState.ACTIVE:
                     continue

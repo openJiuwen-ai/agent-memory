@@ -57,6 +57,7 @@ def handle_video_request(handler, server):
     if parts.path != PREFIX and not parts.path.startswith(PREFIX + "/"):
         return False
     request_id = uuid.uuid4().hex
+    response_started = False
     try:
         writing = handler.command in {"POST", "PUT"}
         if handler.command not in {"GET", "POST", "PUT"}:
@@ -66,6 +67,7 @@ def handle_video_request(handler, server):
             route = parts.path.removeprefix(PREFIX).split("/")[1:]
             if library is None:
                 if handler.command == "GET" and route == ["capabilities"]:
+                    response_started = True
                     handler.send(200, {"available": False}, request_id=request_id)
                     return True
                 raise VideoError(404, "video uploads are not configured")
@@ -148,12 +150,14 @@ def handle_video_request(handler, server):
                         try:
                             start, end, ranged = parse_range(handler.headers.get("Range"), size)
                         except VideoError:
+                            response_started = True
                             handler.send_response(416)
                             handler.send_header("Content-Range", f"bytes */{size}")
                             handler.send_header("Content-Length", "0")
                             handler.send_header("Cache-Control", "no-store")
                             handler.end_headers()
                             return True
+                        response_started = True
                         handler.send_response(206 if ranged else 200)
                         handler.send_header("Content-Type", mime)
                         handler.send_header("Content-Length", str(end - start + 1))
@@ -168,7 +172,8 @@ def handle_video_request(handler, server):
                         while remaining:
                             data = file.read(min(262144, remaining))
                             if not data:
-                                break
+                                handler.close_connection = True
+                                return True
                             handler.wfile.write(data)
                             remaining -= len(data)
                     return True
@@ -176,25 +181,34 @@ def handle_video_request(handler, server):
                     raise VideoError(404, "video route not found")
             else:
                 raise VideoError(404, "video route not found")
+            response_started = True
             handler.send(status, result, request_id=request_id)
     except VideoError as error:
         handler.close_connection = True
+        if response_started:
+            return True
         handler.send(
             error.status, {"error": "VideoError", "message": str(error)}, request_id=request_id
         )
     except ValidationError as error:
         handler.close_connection = True
+        if response_started:
+            return True
         handler.send_api_error(error, str(error), request_id=request_id)
     except AgentMemoryError as error:
         handler.close_connection = True
+        if response_started:
+            return True
         handler.send_api_error(
             error,
             "video request rejected; check permissions and configuration",
             request_id=request_id,
         )
-    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+    except OSError:
         handler.close_connection = True
     except Exception:
         handler.close_connection = True
+        if response_started:
+            return True
         handler.send_api_error("InternalError", request_id=request_id)
     return True

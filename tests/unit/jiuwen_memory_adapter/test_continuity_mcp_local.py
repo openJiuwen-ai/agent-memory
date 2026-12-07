@@ -42,3 +42,16 @@ def test_local_mode_requires_install(tmp_path, monkeypatch):
 
     with pytest.raises(RuntimeError):
         mcp._connect()
+
+
+@pytest.mark.parametrize("url", [
+    "http://[2001:db8::1]:8137/portal/agent-mcp",
+    "http://user@[::1]:8137/portal/agent-mcp",
+    "http://localhost:8137/portal/agent-mcp",
+])
+def test_portal_mode_requires_a_literal_loopback_endpoint(monkeypatch, url):
+    from jiuwen_memory_adapter.continuity.mcp import _connect
+
+    monkeypatch.setenv("JIUWEN_MEMORY_HTTP_URL", url)
+    with pytest.raises(ValueError, match="invalid HTTP Portal Agent endpoint"):
+        _connect()

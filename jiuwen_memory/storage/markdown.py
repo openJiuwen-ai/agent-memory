@@ -189,6 +189,7 @@ class MarkdownStore(BaseStore):
         *,
         project: str = "",
         team: str = "",
+        collective_path: str = "",
     ) -> None:
         """把 md 文件内容**精确回写**为给定全文（补偿用，不做存在性/唯一性/子串校验）。
 
@@ -201,7 +202,7 @@ class MarkdownStore(BaseStore):
 
         复用实现侧 ``_safe_restore``：回写本身失败只记 warning 不抛（避免掩盖原始
         异常），md 残缺漂移交看门狗对账（与 replace/edit 原子写补偿同款口径）。
-        仅补偿路径调用，正常路径不调用。
+        仅补偿路径调用，正常路径不调用。collective_path 可指定已解析的相对路径。
         """
 
     @staticmethod

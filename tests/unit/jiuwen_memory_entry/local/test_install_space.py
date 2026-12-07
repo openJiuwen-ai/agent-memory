@@ -106,15 +106,25 @@ def test_ensure_space_creates_when_install_token_gets_403(home):
     assert _one_off_rows(home) == [], "the one-off admin credential was not purged"
 
 
-def test_ensure_space_joins_existing_space_on_403(home):
+def test_ensure_space_accepts_existing_read_access(home):
     install = _install(home)
-    FakeClient.admin_get_status = 200
+    FakeClient.install_status = 200
 
     _ensure_space(home, install, INSTALL_TOKEN, discovery=None)
 
-    assert _create_calls() == [], "an existing space must never be recreated"
-    member_calls = [path for _token, path, _payload in FakeClient.calls]
-    assert "/v1/list_space_members" in member_calls, "membership must still be checked"
+    assert _create_calls() == [], "read access proves the existing space needs no repair"
+    assert _admin_tokens() == [], "an authorized install does not mint an admin credential"
+
+
+def test_ensure_space_adds_member_when_create_reports_existing(home):
+    install = _install(home)
+    FakeClient.admin_create_status = 409
+
+    _ensure_space(home, install, INSTALL_TOKEN, discovery=None)
+
+    assert [path for _token, path, _payload in FakeClient.calls].count(
+        "/v1/add_space_member"
+    ) == 1
 
 
 def test_ensure_space_other_status_raises(home):

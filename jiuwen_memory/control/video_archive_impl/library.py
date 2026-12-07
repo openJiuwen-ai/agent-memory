@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 
-from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
+from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.media.categories import VIDEO_CATEGORIES, video_category
 from jiuwen_memory.common.media.media_impl.previews import build_sprite, generation
 from jiuwen_memory.common.media.media_impl.tools import resolve_executable
@@ -67,6 +67,8 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
         self.parse_missing = settings.get("parse_missing", [])
         self.database = self.root / "resources.db"
         self.lock = threading.RLock()
+        self.native_condition = threading.Condition(self.lock)
+        self.native_preparing = set()
         self.uploading = set()
         self.upload_scopes = set()
         self.preview_slots = threading.BoundedSemaphore(3)
@@ -173,6 +175,7 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
     def close(self):
         with self.lock:
             self.archive_closed = True
+            self.native_condition.wait_for(lambda: not self.native_preparing)
         self.stop_archiving()
         self.archive_executor.shutdown(wait=True)
         self.executor.shutdown(wait=True)
@@ -594,10 +597,15 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
         return item
 
     def records(self, item, scope, api, security):
-        return [
-            read_personal_record(api, scope, unit_id, security=security)
-            for unit_id in item["unit_ids"]
-        ]
+        records = []
+        for unit_id in item["unit_ids"]:
+            try:
+                unit = read_personal_record(api, scope, unit_id, security=security)
+            except NotFoundError:
+                continue
+            if unit is not None:
+                records.append(unit)
+        return records
 
     def detail(self, resource_id, scope, api, security):
         with self.lock:
@@ -725,9 +733,11 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
                     ],
                 }
             rows = db.execute(
-                f"SELECT data FROM resources WHERE {where} ORDER BY created DESC,id DESC",
-                arguments,
+                f"SELECT data FROM resources WHERE {where} ORDER BY created DESC,id DESC LIMIT ?",
+                [*arguments, 1001],
             ).fetchall()
+        if len(rows) > 1000:
+            raise VideoError(413, "video filter exceeds 1000 resources; narrow project or source")
         # Resolve authorized memory tags before matching/counting/pagination. No second
         # persisted tag copy: manual updates and model tags become visible immediately.
         items = [self.detail(json.loads(row[0])["id"], scope, api, security) for row in rows]
@@ -814,9 +824,9 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
                 raise VideoError(404, "video media not found")
             if item["retry_requires_reconciliation"]:
                 raise PermissionDeniedError(message="video task requires reconciliation")
-            if any(
-                unit.lifecycle != LifecycleState.ACTIVE
-                for unit in self.records(item, scope, api, security)
+            records = self.records(item, scope, api, security)
+            if len(records) != len(item["unit_ids"]) or any(
+                unit.lifecycle != LifecycleState.ACTIVE for unit in records
             ):
                 raise PermissionDeniedError(message="video memory is not active")
             if kind == "original" and item.get("storyboard_mode"):
@@ -831,7 +841,7 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
                 valid = {f"{manifest['version']}-{frame['index']:04d}": frame for frame in frames}
                 frame = valid.get(version)
                 if frame is None or frame["memory_id"] not in {
-                    unit.id for unit in self.records(item, scope, api, security)
+                    unit.id for unit in records
                 }:
                     raise VideoError(404, "storyboard frame not found")
                 path = self.archive_directory(item, scope) / f"{frame['index']:04d}.jpg"

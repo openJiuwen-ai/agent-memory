@@ -12,9 +12,12 @@ import json
 import logging
 import os
 import threading
+from ipaddress import ip_address
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from jiuwen_memory_adapter.continuity import tool_schemas
-from jiuwen_memory_adapter.continuity.client import ContinuityClient
+from jiuwen_memory_adapter.continuity.client import ContinuityClient, PortalAgentClient
 
 logger = logging.getLogger(__name__)
 
@@ -25,27 +28,27 @@ _LEASE_SECONDS = 20.0
 class _Lease:
     """Renew the local service lease in the background until closed."""
 
-    def __init__(self, client, install_id: str) -> None:
+    def __init__(self, client, client_id: str) -> None:
         self._client = client
-        self._install_id = install_id
+        self._client_id = client_id
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
-        self._client.lease(self._install_id)
+        self._client.lease(self._client_id)
         self._thread.start()
 
     def _run(self) -> None:
         while not self._stop.wait(_LEASE_SECONDS):
             try:
-                self._client.lease(self._install_id)
+                self._client.lease(self._client_id)
             except Exception:
                 logger.warning("continuity lease renewal failed", exc_info=True)
 
     def close(self) -> None:
         self._stop.set()
         try:
-            self._client.release(self._install_id)
+            self._client.release(self._client_id)
         except Exception:
             logger.debug("continuity lease release failed", exc_info=True)
 
@@ -64,7 +67,8 @@ class _LocalConnection:
         self.connector_id = connector_id
         self.hooks = hooks
         self._client = ServiceClient(discovery, token)
-        self.lease = _Lease(self._client, install_id)
+        # A verification process can run alongside the host's bridge for this installation.
+        self.lease = _Lease(self._client, f"{install_id}:{os.getpid()}")
 
     def start(self) -> None:
         self.lease.start()
@@ -74,8 +78,13 @@ class _LocalConnection:
 
 
 def _connect():
+    http_url = os.environ.get("JIUWEN_MEMORY_HTTP_URL")
+    if http_url:
+        return _connect_portal(http_url)
     url = os.environ.get("AGENT_MEMORY_URL")
-    if url:
+    install = os.environ.get("JIUWEN_MEMORY_INSTALL", "").strip()
+    # The managed host config pins a local install; an inherited URL cannot redirect it.
+    if url and not (install and os.environ.get("JIUWEN_MEMORY_HOME", "").strip()):
         return (
             ContinuityClient(url, os.environ["AGENT_MEMORY_API_KEY"]),
             "remote",
@@ -85,7 +94,6 @@ def _connect():
     from jiuwen_memory_entry.local.home import resolve_home
 
     home = resolve_home()
-    install = os.environ.get("JIUWEN_MEMORY_INSTALL", "").strip()
     if not install:
         raise RuntimeError(
             "local MCP mode needs JIUWEN_MEMORY_INSTALL; run `jiuwen-memory connect` for "
@@ -107,14 +115,58 @@ def _connect():
     except (OSError, ValueError):
         connector_id = ""
     return (
-        ContinuityClient(f"http://127.0.0.1:{discovery.port}", token),
+        ContinuityClient(f"http://127.0.0.1:{discovery.port}", token, trust_env=False),
         "local",
         _LocalConnection(discovery, token, install, connector_id, hooks),
     )
 
 
+def _connect_portal(url: str):
+    from jiuwen_memory_entry.local.home import MemoryHome
+
+    target = urlsplit(url)
+    host = target.hostname or ""
+    try:
+        loopback = ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    authority = f"[{host}]" if ":" in host else host
+    local_origin = (
+        target.scheme == "http" and target.port is not None
+        and target.netloc == f"{authority}:{target.port}"
+    )
+    bridge_route = target.path == "/portal/agent-mcp" and not target.query and not target.fragment
+    if not loopback or not local_origin or not bridge_route:
+        raise ValueError("invalid HTTP Portal Agent endpoint")
+    install = os.environ.get("JIUWEN_MEMORY_INSTALL", "")
+    state = Path(os.environ.get("JIUWEN_MEMORY_HTTP_STATE", ""))
+    if not install or Path(install).name != install or install in {".", ".."}:
+        raise RuntimeError("the HTTP Portal installation is incomplete")
+    if not state.is_absolute():
+        raise RuntimeError("the HTTP Portal installation directory is missing")
+    token_path = MemoryHome(state).installs_dir / install / "token"
+    token = token_path.read_text(encoding="utf-8").strip()
+    client = PortalAgentClient(url, token, trust_env=False)
+    try:
+        client.verify()
+    except BaseException:
+        client.close()
+        raise
+    return client, "portal_http", None
+
+
 def schemas_for(mode: str, *, hooks: bool = False) -> list[dict]:
-    """Remote deployments keep their existing tool list; only local adds add/search."""
+    """Expose only personal memory I/O for managed HTTP Portal installations."""
+    if mode == "portal_http":
+        return [
+            {"name": "agent_memory_add", "description": "Write a memory to this Portal instance.",
+             "parameters": {"type": "object", "properties": {"content": {"type": "string"}},
+                            "required": ["content"], "additionalProperties": False}},
+            {"name": "agent_memory_search",
+             "description": "Search this Portal instance's memories.",
+             "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+                            "required": ["query"], "additionalProperties": False}},
+        ]
     return tool_schemas(include_io=(mode == "local"), hooks=hooks)
 
 

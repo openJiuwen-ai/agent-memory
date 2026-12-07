@@ -77,10 +77,10 @@ class TokenPlanVideoAsr(OpenAITranscriptionVideoAsr):
             chunk_seconds=min(290, max(1, chunk_seconds)),
         )
         segments = []
-        with httpx.Client(
-            timeout=self._timeout,
-            verify=outbound_verify(self._ssl_ca_cert) if self._ssl_verify else True,
-        ) as client:
+        client_options = {"timeout": self._timeout}
+        if self._ssl_verify:
+            client_options["verify"] = outbound_verify(self._ssl_ca_cert)
+        with httpx.Client(**client_options) as client:
             for path, offset in chunks:
                 check_ingest_cancelled()
                 if path.stat().st_size > 10 * 1024**2:

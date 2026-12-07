@@ -4,19 +4,24 @@
 from __future__ import annotations
 
 import json
-import os
-import re
-import sys
 from pathlib import Path
+from tomllib import loads as load_toml
 
-from jiuwen_memory_entry.local.hosts import EntryRef, HostInstall
+from jiuwen_memory_entry.local.hosts import (
+    EntryRef,
+    HostConfigConflict,
+    HostInstall,
+    atomic_host_text,
+    configured_host_home,
+)
 from jiuwen_memory_entry.local.locks import file_lock
 
 EVENTS = ("UserPromptSubmit", "Stop")
 
 
 def codex_home() -> Path:
-    return Path(os.environ.get("JIUWEN_CODEX_HOME", Path.home() / ".codex"))
+    configured = configured_host_home("JIUWEN_CODEX_HOME")
+    return Path(configured).expanduser() if configured else Path.home() / ".codex"
 
 
 MCP_SECTION = "mcp_servers.jiuwen-memory"
@@ -30,44 +35,21 @@ def _config_path() -> Path:
     return codex_home() / "config.toml"
 
 
-def _toml_string(value: str) -> str:
-    """TOML basic string: backslashes (Windows paths) and quotes must be escaped."""
-    escaped = (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
-    return f'"{escaped}"'
+def _config_document(path: Path):
+    import tomlkit
+
+    try:
+        text = path.read_bytes().decode("utf-8-sig")
+    except FileNotFoundError:
+        text = ""
+    load_toml(text)
+    return tomlkit.parse(text)
 
 
-def _mcp_block(install: HostInstall) -> str:
-    interpreter = install.interpreter or sys.executable
-    return (
-        f"[{MCP_SECTION}]\n"
-        f"command = {_toml_string(interpreter)}\n"
-        f'args = ["-m", "jiuwen_memory_adapter.continuity.mcp"]\n'
-        f"env = {{ JIUWEN_MEMORY_INSTALL = {_toml_string(install.install_id)} }}\n"
-    )
-
-
-def _split_mcp(text: str) -> tuple[str, str] | None:
-    """Return (before, section) for our MCP section, or ``None`` when absent."""
-    pattern = re.compile(
-        r"(?ms)^\[" + re.escape(MCP_SECTION) + r"\]\r?\n.*?(?=^\[|\Z)"
-    )
-    match = pattern.search(text)
-    if match is None:
-        return None
-    return text[: match.start()], match.group(0)
-
-
-def _atomic_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
+def _save_config(path: Path, document) -> None:
+    text = document.as_string()
+    load_toml(text)
+    atomic_host_text(path, text)
 
 
 def _command(install: HostInstall, event: str) -> str:
@@ -95,182 +77,130 @@ def _read(path: Path) -> dict:
 
 
 def _atomic(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    atomic_host_text(path, json.dumps(data, indent=2) + "\n")
 
 
 class CodexWriter:
-    """Merge-only writer: other tools' hook entries are kept byte-for-byte."""
+    """Compatibility facade for applying the two Codex configuration layers."""
 
     def merge(self, install: HostInstall) -> list[EntryRef]:
-        path = _hooks_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        created = not path.exists()
-        written: list[EntryRef] = []
-        with file_lock(
-            path.with_name("hooks.json.lock"),
-            timeout=10.0,
-            conflict_message="another process is modifying the Codex hooks file",
-        ):
-            data = _read(path)
-            hooks = data.setdefault("hooks", {})
-            if not isinstance(hooks, dict):
-                raise ValueError(f"{path}: 'hooks' is not an object")
-            for event in EVENTS:
-                bucket = hooks.setdefault(event, [])
-                if not isinstance(bucket, list):
-                    raise ValueError(f"{path}: hooks.{event} is not a list")
-                command = _command(install, event)
-                if any(
-                    isinstance(item, dict) and item.get("command") == command
-                    for item in bucket
-                ):
-                    continue
-                entry = {"type": "command", "command": command}
-                bucket.append(entry)
-                written.append(
-                    EntryRef(
-                        path=path, section=f"hooks.{event}", value=entry, raw=command,
-                        layer="hook", created_file=created,
-                    )
-                )
-            _atomic(path, data)
-        written.append(self.merge_mcp(install))
-        return written
+        mcp, added = self._merge_mcp(install)
+        try:
+            return [*CodexHookWriter.merge(install), mcp]
+        except Exception:
+            if added:
+                self.rollback_mcp(install, [mcp])
+            raise
 
     @staticmethod
     def merge_mcp(install: HostInstall) -> EntryRef:
+        entry, _ = CodexWriter._merge_mcp(install)
+        return entry
+
+    @staticmethod
+    def _merge_mcp(install: HostInstall) -> tuple[EntryRef, bool]:
+        import tomlkit
+        from tomlkit.items import InlineTable
+
         path = _config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        created = not path.exists()
         with file_lock(
-            path.with_name("config.toml.lock"),
-            timeout=10.0,
+            path.with_name("config.toml.lock"), timeout=10.0,
             conflict_message="another process is modifying the Codex config",
         ):
-            text = path.read_text(encoding="utf-8") if path.exists() else ""
-            split = _split_mcp(text)
-            if split is None:
-                body = text.rstrip("\r\n") + "\n\n" + _mcp_block(install)
-            else:
-                body = split[0] + _mcp_block(install) + text[len(split[0]) + len(split[1]):]
-            _atomic_text(path, body)
-        return EntryRef(
-            path=path, section=MCP_SECTION, value={"install_id": install.install_id},
-            raw=install.install_id, created_file=created,
+            created = not path.exists()
+            doc = _config_document(path)
+            new_parent = "mcp_servers" not in doc
+            if new_parent:
+                doc["mcp_servers"] = tomlkit.table(is_super_table=True)
+            servers = doc["mcp_servers"]
+            if not isinstance(servers, dict):
+                raise HostConfigConflict("Codex mcp_servers is not a table")
+            launch = install.mcp_server()
+            current = servers.get("jiuwen-memory")
+            if current is not None and not install.owned_mcp_server(current):
+                raise HostConfigConflict("Codex already has a different jiuwen-memory server")
+            if current != launch:
+                if current is None:
+                    servers["jiuwen-memory"] = (
+                        tomlkit.inline_table()
+                        if isinstance(servers, InlineTable)
+                        else tomlkit.table()
+                    )
+                server = servers["jiuwen-memory"]
+                for name, value in launch.items():
+                    if server.get(name) == value:
+                        continue
+                    if name == "env" and isinstance(server.get(name), dict):
+                        server[name].update(value)
+                    elif name == "env" and isinstance(server, InlineTable):
+                        env = tomlkit.inline_table()
+                        env.update(value)
+                        server[name] = env
+                    else:
+                        server[name] = value
+                _save_config(path, doc)
+        entry = EntryRef(
+            path=path,
+            section=MCP_SECTION,
+            raw=install.install_id,
+            created_file=created,
+            value={
+                "install_id": install.install_id,
+                "entry": launch,
+                "new_parent": new_parent,
+            },
         )
+        return entry, current is None
 
     def verify(self, install: HostInstall) -> bool:
-        try:
-            data = _read(_hooks_path())
-        except (OSError, ValueError):
-            return False
-        hooks = data.get("hooks")
-        if not isinstance(hooks, dict):
-            return False
-        for event in EVENTS:
-            bucket = hooks.get(event)
-            command = _command(install, event)
-            if not isinstance(bucket, list) or not any(
-                isinstance(item, dict) and item.get("command") == command for item in bucket
-            ):
-                return False
-        return self.verify_mcp(install)
+        return CodexHookWriter.verify(install) and self.verify_mcp(install)
 
     @staticmethod
     def verify_mcp(install: HostInstall) -> bool:
-        # CodeCheck's isort treats tomllib as third-party; import it locally so the
-        # module-level stdlib block stays ordered for both linters.
-        import tomllib
-
         try:
-            data = tomllib.loads(_config_path().read_text(encoding="utf-8"))
+            data = load_toml(_config_path().read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return False
-        server = (data.get("mcp_servers") or {}).get("jiuwen-memory")
-        if not isinstance(server, dict):
-            return False
-        env = server.get("env") or {}
-        return (
-            isinstance(env, dict)
-            and env.get("JIUWEN_MEMORY_INSTALL") == install.install_id
-            and "-m" in (server.get("args") or [])
+        servers = data.get("mcp_servers")
+        return isinstance(servers, dict) and install.matches_mcp_server(
+            servers.get("jiuwen-memory")
         )
 
     def rollback(self, install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
-        path = _hooks_path()
-        if not path.exists():
-            return list(entries)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        kept: list[EntryRef] = []
-        with file_lock(
-            path.with_name("hooks.json.lock"),
-            timeout=10.0,
-            conflict_message="another process is modifying the Codex hooks file",
-        ):
-            try:
-                data = _read(path)
-            except (OSError, ValueError):
-                return list(entries)
-            hooks = data.get("hooks")
-            if not isinstance(hooks, dict):
-                return list(entries)
-            for entry in entries:
-                if entry.section == MCP_SECTION:
-                    continue
-                event = entry.section.removeprefix("hooks.")
-                bucket = hooks.get(event)
-                if not isinstance(bucket, list):
-                    kept.append(entry)
-                    continue
-                command = entry.raw
-                if any(
-                    isinstance(item, dict) and item.get("command") == command for item in bucket
-                ):
-                    hooks[event] = [
-                        item
-                        for item in bucket
-                        if not (isinstance(item, dict) and item.get("command") == command)
-                    ]
-                else:
-                    # Already removed or edited by the user after connect: keep and report.
-                    kept.append(entry)
-            created_only = bool(entries) and entries[0].created_file
-            no_other_hooks = set(data) <= {"hooks"} and not any(
-                (data.get("hooks") or {}).values()
-            )
-            if created_only and no_other_hooks:
-                path.unlink(missing_ok=True)
-            else:
-                _atomic(path, data)
-        kept.extend(self.rollback_mcp(install, entries))
-        return kept
+        hooks = [e for e in entries if e.section != MCP_SECTION]
+        return CodexHookWriter.rollback(install, hooks) + self.rollback_mcp(install, entries)
 
     @staticmethod
     def rollback_mcp(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         ours = [entry for entry in entries if entry.section == MCP_SECTION]
-        path = _config_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
         if not ours:
             return []
+        path = ours[0].path
         if not path.exists():
-            return list(ours)
+            return []
         with file_lock(
             path.with_name("config.toml.lock"),
             timeout=10.0,
             conflict_message="another process is modifying the Codex config",
         ):
-            text = path.read_text(encoding="utf-8")
-            split = _split_mcp(text)
-            if split is None:
-                return list(ours)
-            body = split[0].rstrip("\r\n") + "\n" if split[0].strip() else ""
-            if ours[0].created_file and not body.strip():
+            try:
+                doc = _config_document(path)
+            except (ValueError, OSError):
+                return ours
+            servers = doc.get("mcp_servers")
+            if not isinstance(servers, dict) or "jiuwen-memory" not in servers:
+                return []
+            value = ours[0].value or {}
+            if not install.owned_mcp_server(servers["jiuwen-memory"], value.get("entry")):
+                return ours
+            del servers["jiuwen-memory"]
+            if not servers and value.get("new_parent"):
+                del doc["mcp_servers"]
+            if ours[0].created_file and not doc.as_string().strip():
                 path.unlink(missing_ok=True)
             else:
-                _atomic_text(path, body)
+                _save_config(path, doc)
         return []
 
 
@@ -309,13 +239,13 @@ class CodexHookWriter:
     def merge(install: HostInstall) -> list[EntryRef]:
         path = _hooks_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        created = not path.exists()
         written: list[EntryRef] = []
         with file_lock(
             path.with_name("hooks.json.lock"),
             timeout=10.0,
             conflict_message="another process is modifying the Codex hooks file",
         ):
+            created = not path.exists()
             data = _read(path)
             hooks = data.setdefault("hooks", {})
             if not isinstance(hooks, dict):
@@ -325,13 +255,12 @@ class CodexHookWriter:
                 if not isinstance(bucket, list):
                     raise ValueError(f"{path}: hooks.{event} is not a list")
                 command = _command(install, event)
-                if any(
-                    isinstance(item, dict) and item.get("command") == command
-                    for item in bucket
-                ):
-                    continue
                 entry = {"type": "command", "command": command}
-                bucket.append(entry)
+                if entry not in bucket:
+                    if any(isinstance(item, dict) and item.get("command") == command
+                           for item in bucket):
+                        raise HostConfigConflict(f"{path}: the {event} memory hook was edited")
+                    bucket.append(entry)
                 written.append(
                     EntryRef(
                         path=path, section=f"hooks.{event}", value=entry, raw=command,
@@ -361,9 +290,11 @@ class CodexHookWriter:
 
     @staticmethod
     def rollback(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
-        path = _hooks_path()
+        if not entries:
+            return []
+        path = entries[0].path
         if not path.exists():
-            return list(entries)
+            return []
         kept: list[EntryRef] = []
         with file_lock(
             path.with_name("hooks.json.lock"),
@@ -378,24 +309,20 @@ class CodexHookWriter:
             if not isinstance(hooks, dict):
                 return list(entries)
             for entry in entries:
-                if entry.section == MCP_SECTION:
-                    continue
                 event = entry.section.removeprefix("hooks.")
                 bucket = hooks.get(event)
                 if not isinstance(bucket, list):
                     kept.append(entry)
                     continue
-                command = entry.raw
-                if any(
-                    isinstance(item, dict) and item.get("command") == command
-                    for item in bucket
-                ):
-                    hooks[event] = [
-                        item
-                        for item in bucket
-                        if not (isinstance(item, dict) and item.get("command") == command)
-                    ]
+                if entry.value in bucket:
+                    bucket.remove(entry.value)
                 else:
                     kept.append(entry)
-            _atomic(path, data)
+            only_empty_managed_hooks = (
+                set(data) == {"hooks"} and set(hooks) <= set(EVENTS) and not any(hooks.values())
+            )
+            if entries[0].created_file and only_empty_managed_hooks:
+                path.unlink(missing_ok=True)
+            else:
+                _atomic(path, data)
         return kept

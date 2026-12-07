@@ -91,11 +91,11 @@
 | `F11` | [F11-team-document-memory](control/F11-team-document-memory.md) | Team 文档读写、日记、预取兜底与 Swarm 接线 |
 | `F12` | [F12-collective-memory](control/F12-collective-memory.md) | 群体记忆抽取、成员治理、落点与授权召回 |
 
-## entry 应用接入层（`docs/features/entry/`）
+## entry 用户界面与运行入口（`docs/features/entry/`）
 
 | 编号 | 文档 | 主题 |
 |---|---|---|
-| `F05` | [F05-personal-memory-portal](entry/F05-personal-memory-portal.md) | 个人记忆管理 Portal 与视频记忆 |
+| `F01` | [F01-personal-memory-portal](entry/F01-personal-memory-portal.md) | 个人记忆管理 Portal 设计方案（原顶层 F05 迁入 entry） |
 
 ## ingest 接入层（`docs/features/ingest/`）
 

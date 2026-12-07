@@ -10,16 +10,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
+import logging
 import secrets
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from jiuwen_memory.api import (
+    ConflictError,
     LocalTokenStore,
     Role,
     Scope,
@@ -29,10 +30,19 @@ from jiuwen_memory.api import (
 )
 from jiuwen_memory_entry.local import discovery as discovery_module
 from jiuwen_memory_entry.local.client import ServiceClient
-from jiuwen_memory_entry.local.home import MemoryHome
-from jiuwen_memory_entry.local.hosts import CAPABILITIES, EntryRef, HostInstall
+from jiuwen_memory_entry.local.home import MemoryHome, _write_private, resolve_home
+from jiuwen_memory_entry.local.hosts import (
+    CAPABILITIES,
+    EntryRef,
+    HostConfigConflict,
+    HostInstall,
+    PartialHostWriteError,
+)
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.locks import file_lock
+from jiuwen_memory_entry.local.mcp_check import VERIFIED, BridgeCheckError, check_bridge
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_HOSTS = set(HOSTS)
 CAPTURES = ("off", "task")
@@ -64,11 +74,7 @@ class InstanceRef:
     project_root: str = ""
 
     def matches(self, other: InstanceRef) -> bool:
-        return all(
-            not getattr(self, name) or not getattr(other, name)
-            or getattr(self, name) == getattr(other, name)
-            for name in ("kind", "config_root", "profile", "edition", "scope", "project_root")
-        )
+        return bool(self.config_root) and self == other
 
 
 @dataclass(frozen=True)
@@ -88,6 +94,80 @@ class Installation:
     edition: str = ""
     instance: InstanceRef | None = None
     takeover: dict = field(default_factory=dict)
+    mcp_check: str = ""
+    disconnected_profiles: tuple[str, ...] = ()
+
+
+def install_instance_ref(install: Installation) -> InstanceRef:
+    """Read the instance identity from current and older install records."""
+    ref = install.instance or InstanceRef(install.host, "")
+    profile = ref.profile or install.profile
+    edition = ref.edition or install.edition
+    root = ref.config_root
+    if not root:
+        # Early records stored only the files the writer actually touched.
+        roots = set()
+        hermes_profiles = set()
+        for entry in install.entries:
+            path = Path(str(entry.get("path", "")))
+            if not path.is_absolute():
+                continue
+            if install.host == "codex" and path.name in {"config.toml", "hooks.json"}:
+                roots.add(path.parent)
+            elif (
+                install.host == "dsh"
+                and path.name == "cordis.patch.yml"
+                and path.parent.parent.name == "profiles"
+            ):
+                roots.add(path.parents[2])
+            elif install.host == "hermes" and path.name == "config.yaml":
+                if path.parent.parent.name == "profiles":
+                    roots.add(path.parents[2])
+                    hermes_profiles.add(path.parent.name)
+                else:
+                    roots.add(path.parent)
+                    hermes_profiles.add("default")
+        if len(roots) == 1 and len(hermes_profiles) <= 1:
+            root = str(roots.pop())
+            profile = profile or next(iter(hermes_profiles), "")
+    if install.host == "hermes":
+        profile = profile or "default"
+    return replace(
+        ref,
+        kind=install.host,
+        profile=profile,
+        edition=edition,
+        config_root=root,
+        scope=ref.scope or ("user" if install.host == "workbuddy" else ""),
+    )
+
+
+def covered_instances(install: Installation) -> tuple[InstanceRef, ...]:
+    """Instances covered by the install, including early shared DSH records."""
+    ref = install_instance_ref(install)
+    if install.host == "dsh" and ref.profile in {"", "default"}:
+        profiles = HOSTS["dsh"].variants
+        recorded = set(install.disconnected_profiles)
+        for entry in install.entries:
+            value = entry.get("value")
+            if isinstance(value, dict) and value.get("profile") in profiles:
+                recorded.add(value["profile"])
+            path = Path(str(entry.get("path", "")))
+            if path.name == "cordis.patch.yml" and path.parent.name in profiles:
+                recorded.add(path.parent.name)
+        if not recorded and install.state == STATE_DISCONNECTED:
+            return ()
+        # Older live shared records lack per-profile entries.
+        covered = [name for name in profiles if name in recorded] or profiles
+        return tuple(replace(ref, profile=name) for name in covered)
+    return (ref,)
+
+
+def host_directory_matches(ref: InstanceRef) -> bool:
+    current = HOSTS[ref.kind].instance(
+        profile=ref.profile, edition=ref.edition, scope=ref.scope, project_root=ref.project_root,
+    )
+    return bool(ref.config_root) and Path(current["config_root"]) == Path(ref.config_root)
 
 
 @dataclass(frozen=True)
@@ -96,6 +176,7 @@ class ConnectResult:
     state: str
     failed_step: int | None = None
     message: str = ""
+    issue: str = ""
 
 
 def _settings(home: MemoryHome) -> dict:
@@ -134,10 +215,15 @@ def _write_record(home: MemoryHome, install: Installation) -> None:
     path = _record_path(home, install.install_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = asdict(install)
-    payload["actor"] = asdict(install.actor)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    _write_private(path, json.dumps(payload, indent=2) + "\n")
+
+
+def _update_record(home: MemoryHome, install: Installation, **changes) -> Installation:
+    with _settings_lock(home):
+        current = _load_install(home, install.install_id) or install
+        updated = replace(current, **changes)
+        _write_record(home, updated)
+        return updated
 
 
 def _load_install(home: MemoryHome, install_id: str) -> Installation | None:
@@ -174,6 +260,8 @@ def _load_install(home: MemoryHome, install_id: str) -> Installation | None:
             project_root=str((data.get("instance") or {}).get("project_root", "")),
         ),
         takeover=dict(data.get("takeover") or {}),
+        mcp_check=str(data.get("mcp_check", "")),
+        disconnected_profiles=tuple(data.get("disconnected_profiles") or ()),
     )
 
 
@@ -182,9 +270,11 @@ def select_install(
     host: str,
     *,
     install_id: str | None = None,
+    config_root: str | None = None,
     profile: str | None = None,
     edition: str | None = None,
     scope: str | None = None,
+    project_root: str | None = None,
 ) -> Installation | None:
     """Select one live install; ambiguous host-only selection is an error."""
     if install_id:
@@ -201,16 +291,16 @@ def select_install(
             install = _load_install(home, record.parent.name)
             if install is None:
                 continue
-            chosen = install
-            if profile is not None and chosen.profile != profile:
-                continue
-            if edition is not None and chosen.edition != edition:
-                continue
-            if scope is not None and (
-                chosen.instance is None or chosen.instance.scope != scope
-            ):
-                continue
-            candidates.append(chosen)
+            ref = install_instance_ref(install)
+            filters = {
+                "config_root": config_root,
+                "profile": profile,
+                "edition": edition,
+                "scope": scope,
+                "project_root": project_root,
+            }
+            if all(value is None or getattr(ref, key) == value for key, value in filters.items()):
+                candidates.append(install)
     if len(candidates) > 1:
         descriptions = ", ".join(
             f"{item.install_id}({item.instance})" if item.instance else item.install_id
@@ -227,11 +317,16 @@ def select_installation(
 ) -> Installation | None:
     if install_id:
         return select_install(home, host, install_id=install_id)
+    if instance is None:
+        return select_install(home, host)
     return select_install(
-        home, host,
-        profile=instance.profile or None if instance else None,
-        edition=instance.edition or None if instance else None,
-        scope=instance.scope or None if instance else None,
+        home,
+        host,
+        config_root=instance.config_root,
+        profile=instance.profile,
+        edition=instance.edition,
+        scope=instance.scope,
+        project_root=instance.project_root,
     )
 
 
@@ -266,12 +361,14 @@ def step_install_id(
     scope: str = "",
     project_root: str = "",
     instance: InstanceRef | None = None,
+    reconnect_id: str = "",
 ) -> Installation:
     """Step 0: stable install id, persisted before any side effect."""
     if host not in SUPPORTED_HOSTS:
         raise ValidationError(f"unsupported host: {host}")
     if capture is not None and capture not in CAPTURES:
         raise ValidationError(f"unknown capture mode: {capture}")
+    initial_hooks = HOSTS[host].default_hooks if hooks is None else hooks
     with _settings_lock(home):
         existing = select_installation(home, host, instance=instance)
         if existing is not None:
@@ -279,10 +376,38 @@ def step_install_id(
             # service reads this record per request, so changing capture here would
             # take effect while the user is still deciding.
             return existing
+        if reconnect_id:
+            previous = _load_install(home, reconnect_id)
+            if (
+                previous is None or previous.state != STATE_DISCONNECTED
+                or previous.actor.org != org
+            ):
+                raise ValidationError("the disconnected installation changed")
+            if (
+                not instance or not instance.config_root
+                or covered_instances(previous) != (instance,)
+            ):
+                raise ValidationError("the disconnected installation changed")
+            # Reuse only this confirmed instance's identity (and its existing membership).
+            # Replace the revoked secret before making the install eligible for retry.
+            _write_private(_install_dir(home, reconnect_id) / "token", issue_token() + "\n")
+            install = replace(
+                previous,
+                state=STATE_INSTALLING,
+                sync={},
+                mcp_check="",
+                hooks=initial_hooks,
+                capture=capture or "task",
+                instance=instance,
+                profile=profile,
+                edition=edition,
+                disconnected_profiles=(),
+            )
+            _write_record(home, install)
+            return install
         install_id = f"{host}-{secrets.token_hex(8)}"
-        settings = _settings(home)
         project_name = project or str(
-            (settings.get("local") or {}).get("default_space", "default")
+            (_settings(home).get("local") or {}).get("default_space", "default")
         )
         install = Installation(
             install_id=install_id,
@@ -292,7 +417,7 @@ def step_install_id(
             project=project_name,
             capture=capture or "task",
             created_at=time.time(),
-            hooks=HOSTS[host].default_hooks if hooks is None else hooks,
+            hooks=initial_hooks,
             profile=profile,
             edition=edition,
             instance=instance,
@@ -340,10 +465,7 @@ def step_token(home: MemoryHome, install: Installation) -> str:
             raise ValidationError(f"empty install token file: {token_path}")
     else:
         token = issue_token()
-        temporary = token_path.with_name("token.tmp")
-        temporary.write_text(token + "\n", encoding="utf-8")
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, token_path)
+        _write_private(token_path, token + "\n")
     digest = token_digest(token)
     store = LocalTokenStore(_token_db(home, settings))
     try:
@@ -390,12 +512,9 @@ def step_connector(home: MemoryHome, install: Installation) -> None:
 def _write_settings(home: MemoryHome, settings: dict) -> None:
     import yaml
 
-    temporary = home.service_config.with_name("service.yaml.tmp")
-    temporary.write_text(
-        yaml.safe_dump(settings, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    _write_private(
+        home.service_config, yaml.safe_dump(settings, sort_keys=False, allow_unicode=True)
     )
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, home.service_config)
 
 
 def _space_payload(org: str, space: str, actor: Scope) -> dict:
@@ -425,6 +544,10 @@ def _throwaway_admin(home: MemoryHome, install: Installation, discovery):
         store.close()
 
 
+class ProjectSpaceDenied(ValidationError):
+    code = "project_space_denied"
+
+
 def _ensure_space(
     home: MemoryHome,
     install: Installation,
@@ -436,39 +559,41 @@ def _ensure_space(
     client = ServiceClient(discovery, token)
     status, body = client.post("/v1/get_space", {"org": org, "space": project})
     if status == 200:
-        return _add_member_if_needed(home, install, discovery)
-    if status == 403:
-        # A non-member install is refused before it can see whether the space exists.
-        # Retry with a throwaway ADMIN: 200 means the space already exists, 404 means
-        # this is the first connect and the space still has to be created.
-        with _throwaway_admin(home, install, discovery) as admin:
-            status, body = admin.post("/v1/get_space", {"org": org, "space": project})
-            if status == 404:
-                status, body = admin.post(
-                    "/v1/create_space",
-                    {"spec": {"org": org, "space": project, "owner": asdict(install.actor)}},
-                )
-                if status not in {200, 409}:
-                    raise ValidationError(
-                        f"cannot create project space: HTTP {status} {body.get('error')}"
-                    )
-            elif status != 200:
-                raise ValidationError(
-                    f"cannot read project space: HTTP {status} {body.get('error')}"
-                )
-        return _add_member_if_needed(home, install, discovery)
-    if status != 404:
+        return
+    if status not in {403, 404}:
         raise ValidationError(f"cannot read project space: HTTP {status} {body.get('error')}")
     with _throwaway_admin(home, install, discovery) as admin:
         status, body = admin.post(
             "/v1/create_space",
             {"spec": {"org": org, "space": project, "owner": asdict(install.actor)}},
         )
-    if status == 200 or status == 409:
-        # A concurrent first connect may have won the space id; fall through to
-        # membership either way.
-        return _add_member_if_needed(home, install, discovery)
-    raise ValidationError(f"cannot create project space: HTTP {status} {body.get('error')}")
+        if status not in {200, 409}:
+            error = ProjectSpaceDenied if status == 403 else ValidationError
+            raise error(
+                f"cannot create project space: HTTP {status} {body.get('error')}"
+            )
+        if status == 409:
+            status, body = admin.post(
+                "/v1/add_space_member",
+                _space_payload(org, project, install.actor),
+            )
+            if status != 200:
+                for other, other_token in _library(home):
+                    if other.install_id == install.install_id:
+                        continue
+                    added, _ = ServiceClient(
+                        discovery, other_token
+                    ).post(
+                        "/v1/add_space_member",
+                        _space_payload(org, project, install.actor),
+                    )
+                    if added == 200:
+                        return
+                error = ProjectSpaceDenied if status == 403 else ValidationError
+                raise error(
+                    f"cannot add this host to the project space: "
+                    f"HTTP {status} {body.get('error')}"
+                )
 
 
 def _library(home: MemoryHome) -> list[tuple[Installation, str]]:
@@ -488,57 +613,6 @@ def _library(home: MemoryHome) -> list[tuple[Installation, str]]:
         if token:
             result.append((install, token))
     return result
-
-
-def _add_member_if_needed(home: MemoryHome, install: Installation, discovery) -> None:
-    org, project = install.actor.org, install.project
-    payload = {"org": org, "space": project}
-    own = ServiceClient(discovery, _token_for(home, install.install_id))
-    status, members = own.post("/v1/list_space_members", payload)
-    if status == 200 and _is_member(members, install.actor):
-        return
-    for other, token in _library(home):
-        if other.install_id == install.install_id:
-            continue
-        admin = ServiceClient(discovery, token)
-        probe, _body = admin.post("/v1/list_space_members", payload)
-        if probe != 200:
-            continue
-        added, body = admin.post(
-            "/v1/add_space_member", _space_payload(org, project, install.actor)
-        )
-        if added == 200 or (added == 409 and _is_member(body, install.actor)):
-            return
-    raise ValidationError(
-        "no administrator install can add this host to the project space; "
-        f"run `jiuwen-memory connect {install.host} --as <administrator-install>` or "
-        "grant membership with the CLI"
-    )
-
-
-def _is_member(body, actor: Scope) -> bool:
-    """Whether ``actor`` is already a member, comparing only its identity axes.
-
-    The service normalizes a member's ``org``/``space`` to the target space, so a
-    full ``asdict`` comparison would always fail; ``org``/``space`` are decided by
-    the space itself. Only the user/agent/session fields identify the member.
-    """
-    members = body.get("members") if isinstance(body, dict) else body
-    if not isinstance(members, list):
-        return False
-    fields = ("user", "agent", "session")
-    target = {key: str(getattr(actor, key, "") or "") for key in fields}
-    for entry in members:
-        scope = entry.get("scope") if isinstance(entry, dict) else None
-        if isinstance(scope, dict) and all(
-            str(scope.get(key, "")) == target[key] for key in fields
-        ):
-            return True
-    return False
-
-
-def _token_for(home: MemoryHome, install_id: str) -> str:
-    return (_install_dir(home, install_id) / "token").read_text(encoding="utf-8").strip()
 
 
 def step_reload(home: MemoryHome, install: Installation, token: str, discovery) -> None:
@@ -599,57 +673,89 @@ def step_status(home: MemoryHome, install: Installation, token: str, discovery) 
     return status
 
 
-def step_hosts(home: MemoryHome, install: Installation) -> list[EntryRef]:
-    """Step 6: MCP first, then the optional hook layer, verifying each independently."""
+def _entry_key(entry: EntryRef):
+    layer = "hook" if _is_hook_entry(entry) else entry.layer
+    return entry.path, layer, entry.section, entry.raw
 
-    interpreter = ""
+
+def _merge_entries(previous: list[EntryRef], updates: list[EntryRef]) -> list[EntryRef]:
+    merged = {_entry_key(e): e for e in previous}
+    for entry in updates:
+        old = merged.get(_entry_key(entry))
+        if old is not None:
+            value = entry.value
+            if isinstance(value, dict) and isinstance(old.value, dict):
+                value = dict(value)
+                for name in old.value:
+                    if name.startswith("previous") or name in {"new_parent", "created_profile"}:
+                        value[name] = old.value[name]
+            entry = replace(entry, created_file=old.created_file, value=value)
+        merged[_entry_key(entry)] = entry
+    return list(merged.values())
+
+
+def step_hosts(
+    home: MemoryHome, install: Installation, *, http_url: str = ""
+) -> list[EntryRef]:
+    """Checkpoint host ownership per layer so failure and retry can undo only our changes."""
+    host_install = _host_install(home, install, http_url=http_url)
+    spec = HOSTS[install.host]
+    if spec.probe:
+        check_bridge(host_install, home.run_dir)
+    previous = [_entry_from_record(item) for item in install.entries]
+    recorded = list(previous)
+    added = []
+
+    def checkpoint(updates):
+        nonlocal recorded
+        recorded = _merge_entries(recorded, updates)
+        with _settings_lock(home):
+            current = _load_install(home, install.install_id) or install
+            _write_record(home, replace(current, entries=[_entry_record(e) for e in recorded]))
+
     try:
-        interpreter = home.interpreter_file.read_text(encoding="utf-8").strip()
-    except OSError:
-        interpreter = ""
-    host_install = HostInstall(
-        install_id=install.install_id,
-        host=install.host,
-        connector_id=install.connector_id,
-        project=install.project,
-        interpreter=interpreter,
-        profile=install.profile,
-        edition=install.edition,
-        scope=install.instance.scope if install.instance else "",
-        project_root=install.instance.project_root if install.instance else "",
-    )
-    host_spec = HOSTS[install.host]
-    entries: list[EntryRef] = []
-    mcp = host_spec.mcp_writer()
-    mcp_entries = mcp.merge(host_install)
-    if not mcp.verify(host_install):
-        manual = host_spec.manual_ok and all(
-            entry.section == "manual" for entry in mcp_entries
-        )
-        if manual:
-            snippet_path = _install_dir(home, install.install_id) / "jiuwenswarm.json"
-            for entry in mcp_entries:
-                if entry.section == "manual":
-                    snippet_path.write_text(
-                        json.dumps(entry.value, indent=2) + "\n", encoding="utf-8"
-                    )
-        else:
-            mcp.rollback(host_install, mcp_entries)
-            raise ValidationError(f"{install.host} MCP configuration did not verify")
-    entries.extend(mcp_entries)
-    if install.hooks and not host_spec.native_hooks:
-        if host_spec.hook_writer is None:
-            raise ValidationError(f"{install.host} has no hook layer")
-        hook = host_spec.hook_writer()
-        available = getattr(hook, "available", None)
-        if callable(available) and not available():
-            raise ValidationError(f"{install.host} hook is not available")
-        hook_entries = hook.merge(host_install)
-        if not hook.verify(host_install):
-            hook.rollback(host_install, hook_entries)
-            raise ValidationError(f"{install.host} hook configuration did not verify")
-        entries.extend(hook_entries)
-    return entries
+        mcp = spec.mcp_writer()
+        mcp_entries = mcp.merge(host_install)
+        added.extend(mcp_entries)
+        checkpoint(mcp_entries)
+        if not mcp.verify(host_install):
+            if spec.manual_ok and all(entry.section == "manual" for entry in mcp_entries):
+                snippet = _install_dir(home, install.install_id) / "jiuwenswarm.json"
+                for entry in mcp_entries:
+                    snippet.write_text(json.dumps(entry.value, indent=2) + "\n", encoding="utf-8")
+            elif spec.probe:
+                raise BridgeCheckError("mcp_config_changed")
+            else:
+                raise ValidationError(f"{install.host} MCP configuration did not verify")
+        if install.hooks and not spec.native_hooks:
+            if spec.hook_writer is None:
+                raise ValidationError(f"{install.host} has no hook layer")
+            hook = spec.hook_writer()
+            if not hook.available():
+                raise ValidationError(f"{install.host} hook is not available")
+            hooks = [replace(e, layer="hook") for e in hook.merge(host_install)]
+            added.extend(hooks)
+            checkpoint(hooks)
+            if not hook.verify(host_install):
+                raise ValidationError(f"{install.host} hook configuration did not verify")
+        elif not spec.native_hooks:
+            old_hooks = [e for e in recorded if _is_hook_entry(e)]
+            if old_hooks and spec.hook_writer is not None:
+                kept = spec.hook_writer().rollback(host_install, old_hooks)
+                recorded = [e for e in recorded if not _is_hook_entry(e)]
+                checkpoint(kept)
+    except Exception as exc:
+        if isinstance(exc, PartialHostWriteError):
+            added.extend(exc.entries)
+            checkpoint(exc.entries)
+        # A failed retry must not remove entries belonging to a previous successful connect.
+        old_keys = {_entry_key(e) for e in previous}
+        new = [e for e in added if _entry_key(e) not in old_keys]
+        kept = _rollback_layers(install.host, host_install, new)
+        recorded = [e for e in recorded if _entry_key(e) in old_keys]
+        checkpoint(kept)
+        raise
+    return recorded
 
 
 def connect(
@@ -664,6 +770,8 @@ def connect(
     edition: str = "",
     scope: str = "",
     project_root: str = "",
+    reconnect_id: str = "",
+    expected_root: str = "",
     confirm=None,
 ) -> ConnectResult:
     """Run D5 steps 0–6; every step is idempotent and re-runnable."""
@@ -673,12 +781,19 @@ def connect(
     was_connected = False
     confirmed = False
     takeover_note = ""
+    locks = ExitStack()
     try:
         host_spec = HOSTS[host]
         detected = host_spec.instance(
             profile=profile, edition=edition, scope=scope, project_root=project_root
         )
         instance = InstanceRef(host, **detected)
+        targets = (instance,)
+        if host == "dsh" and instance.profile == "default":
+            targets = tuple(replace(instance, profile=name) for name in host_spec.variants)
+        locks.enter_context(lock_instances(home, targets))
+        if expected_root and Path(instance.config_root) != Path(expected_root):
+            raise ValidationError("host configuration directory changed. Scan again.")
         install = step_install_id(
             home,
             host,
@@ -689,6 +804,7 @@ def connect(
             profile=profile,
             edition=edition,
             instance=instance,
+            reconnect_id=reconnect_id,
         )
         was_connected = install.state == STATE_CONNECTED
         candidate_capture = capture or install.capture
@@ -738,14 +854,15 @@ def connect(
                 else "aborted on request; no host configuration was written",
             )
         confirmed = True
+        if not install.instance or not install.instance.config_root:
+            install = _update_record(home, install, instance=instance)
         if not candidate_hooks and install.takeover:
             # Reconnecting with hooks off puts the host's own memory back, exactly as
             # turning the hooks off does; a failed restore never blocks the connect.
             restored, _pending, takeover_note = _restore_takeover(
                 install, _host_install(home, install)
             )
-            install = replace(install, takeover=restored)
-            _write_record(home, install)
+            install = _update_record(home, install, takeover=restored)
         install = step_policy(
             home,
             install,
@@ -760,12 +877,12 @@ def connect(
         step_reload(home, install, token, discovery)
         status = step_status(home, install, token, discovery)
         entries = step_hosts(home, install)
-        install = replace(
-            install,
+        install = _update_record(
+            home, install,
             state=STATE_CONNECTED,
+            mcp_check=VERIFIED if host_spec.probe else "",
             entries=[_entry_record(entry) for entry in entries],
         )
-        _write_record(home, install)
         message = f"connected {host}; service on port {status.get('port', discovery.port)}"
         if takeover_note:
             message += f"; {takeover_note}"
@@ -775,16 +892,26 @@ def connect(
             message=message,
         )
     except Exception as exc:  # noqa: BLE001 - reported as "incomplete, retry"
+        issue = exc.code if isinstance(exc, (BridgeCheckError, ProjectSpaceDenied)) else ""
+        if isinstance(exc, HostConfigConflict):
+            issue = "host_config_conflict"
         if install is not None and (confirmed or not was_connected):
             # A pre-confirmation failure on a live reconnect changed nothing; rewriting
             # its state to installing would make a later cancel take the cleanup path
             # and revoke the still-valid connection.
-            _write_record(home, replace(install, state=STATE_INSTALLING))
+            with _settings_lock(home):
+                current = _load_install(home, install.install_id) or install
+                state = STATE_CONNECTED if was_connected else STATE_INSTALLING
+                check = issue or (current.mcp_check if was_connected else "")
+                _write_record(home, replace(current, state=state, mcp_check=check))
         return ConnectResult(
             install_id=install.install_id if install is not None else "",
             state="incomplete",
             message=str(exc),
+            issue=issue,
         )
+    finally:
+        locks.close()
 
 
 def _abort_connection(
@@ -835,7 +962,25 @@ def _entry_from_record(record: dict) -> EntryRef:
     )
 
 
+@contextmanager
+def lock_instances(home: MemoryHome, refs: tuple[InstanceRef, ...]):
+    from jiuwen_memory_entry.local.scan import instance_key, instance_lock
+
+    with ExitStack() as stack:
+        for key in sorted({instance_key(ref.kind, asdict(ref)) for ref in refs}):
+            stack.enter_context(instance_lock(home, key))
+        yield
+
+
 def disconnect(home: MemoryHome, install_id: str) -> list[EntryRef]:
+    install = _load_install(home, install_id)
+    if install is None:
+        raise ValidationError(f"unknown install: {install_id}")
+    with lock_instances(home, covered_instances(install)):
+        return _disconnect_locked(home, install_id)
+
+
+def _disconnect_locked(home: MemoryHome, install_id: str) -> list[EntryRef]:
     """Revoke the token, remove config entries, reload, then roll back host entries."""
     install = _load_install(home, install_id)
     if install is None:
@@ -863,31 +1008,36 @@ def disconnect(home: MemoryHome, install_id: str) -> list[EntryRef]:
                 ServiceClient(discovery, candidate).reload()
             except Exception:  # noqa: BLE001 - revocation already took effect
                 pass
+    return finish_disconnect(home, install)
+
+
+def finish_disconnect(
+    home: MemoryHome, install: Installation, *, http_url: str = ""
+) -> list[EntryRef]:
+    """Remove this installation's recorded host entries after revoking access."""
+    covered = covered_instances(install)
     entries = [_entry_from_record(item) for item in install.entries]
-    host_install = HostInstall(
-        install_id=install.install_id,
-        host=install.host,
-        connector_id=install.connector_id,
-        project=install.project,
-        profile=install.profile,
-        edition=install.edition,
-        scope=install.instance.scope if install.instance else "",
-        project_root=install.instance.project_root if install.instance else "",
-    )
+    host_install = _host_install(home, install, http_url=http_url)
     takeover, pending, _note = (
         _restore_takeover(install, host_install) if install.takeover else ({}, None, "")
     )
     kept = _rollback_layers(install.host, host_install, entries)
     if pending is not None:
         kept.append(pending)
-    _write_record(
-        home, replace(install, state=STATE_DISCONNECTED, entries=[], takeover=takeover)
+    _update_record(
+        home, install,
+        state=STATE_DISCONNECTED,
+        entries=[_entry_record(e) for e in kept],
+        instance=install_instance_ref(install),
+        disconnected_profiles=tuple(r.profile for r in covered if r.profile),
+        takeover=takeover,
+        mcp_check="",
     )
-    instance = asdict(install.instance) if install.instance is not None else {}
     from jiuwen_memory_entry.local.scan import dismiss_instance, resolve_pending_sync
 
-    if any(instance.values()):
-        dismiss_instance(home, install.host, instance)
+    for ref in covered:
+        if ref.config_root:
+            dismiss_instance(home, install.host, asdict(ref))
     resolve_pending_sync(home, install.install_id)
     return kept
 
@@ -907,12 +1057,12 @@ def _rollback_layers(
     mcp_entries = [entry for entry in entries if not _is_hook_entry(entry)]
     hook_entries = [entry for entry in entries if _is_hook_entry(entry)]
     host_spec = HOSTS[host]
-    if mcp_entries:
-        kept.extend(host_spec.mcp_writer().rollback(host_install, mcp_entries))
     if hook_entries and host_spec.hook_writer is not None:
         kept.extend(host_spec.hook_writer().rollback(host_install, hook_entries))
     elif hook_entries:
         kept.extend(hook_entries)
+    if mcp_entries:
+        kept.extend(host_spec.mcp_writer().rollback(host_install, mcp_entries))
     return kept
 
 
@@ -923,6 +1073,15 @@ def set_hooks(
     install = _load_install(home, install_id)
     if install is None:
         raise ValidationError(f"unknown install: {install_id}")
+    with lock_instances(home, covered_instances(install)):
+        current = _load_install(home, install_id)
+        if not current or current.state == STATE_DISCONNECTED:
+            raise ValidationError("the selected installation is disconnected")
+        return _set_hooks_locked(home, current, enabled, confirm)
+
+
+def _set_hooks_locked(home, install, enabled, confirm):
+    install_id = install.install_id
     if HOSTS[install.host].native_hooks:
         return ConnectResult(
             install_id=install_id, state="complete",
@@ -933,22 +1092,7 @@ def set_hooks(
             install_id=install_id, state="incomplete",
             message=f"{install.host} has no hook writer",
         )
-    interpreter = ""
-    try:
-        interpreter = home.interpreter_file.read_text(encoding="utf-8").strip()
-    except OSError:
-        interpreter = ""
-    host_install = HostInstall(
-        install_id=install.install_id,
-        host=install.host,
-        connector_id=install.connector_id,
-        project=install.project,
-        interpreter=interpreter,
-        profile=install.profile,
-        edition=install.edition,
-        scope=install.instance.scope if install.instance else "",
-        project_root=install.instance.project_root if install.instance else "",
-    )
+    host_install = _host_install(home, install)
     writer = HOSTS[install.host].hook_writer()
     note = ""
     try:
@@ -963,20 +1107,28 @@ def set_hooks(
             messages = preflight(host_install) if callable(preflight) else []
             if confirm is not None and messages and not confirm("\n".join(messages)):
                 return ConnectResult(
-                    install_id=install_id, state="aborted",
+                    install_id=install_id,
+                    state="aborted",
                     message="hook enable aborted; host configuration was not changed",
                 )
-            new_hook_entries = writer.merge(host_install)
-            if not writer.verify(host_install):
-                writer.rollback(host_install, new_hook_entries)
-                return ConnectResult(
-                    install_id=install_id, state="incomplete",
-                    message=f"{install.host} hook configuration did not verify",
+            old = [_entry_from_record(item) for item in install.entries]
+            updates = []
+            try:
+                updates = writer.merge(host_install)
+                if not writer.verify(host_install):
+                    raise ValidationError(f"{install.host} hook configuration did not verify")
+            except Exception as exc:
+                if isinstance(exc, PartialHostWriteError):
+                    updates = exc.entries
+                old_keys = {_entry_key(e) for e in old}
+                kept = writer.rollback(
+                    host_install, [e for e in updates if _entry_key(e) not in old_keys]
                 )
-            records = [
-                item for item in install.entries if str(item.get("layer", "mcp")) != "hook"
-            ]
-            records.extend(_entry_record(entry) for entry in new_hook_entries)
+                if kept:
+                    records = [_entry_record(e) for e in _merge_entries(old, kept)]
+                    _write_record(home, replace(install, entries=records))
+                raise
+            records = [_entry_record(e) for e in _merge_entries(old, updates)]
             install = replace(install, hooks=True, entries=records)
         else:
             takeover, _pending, note = (
@@ -988,7 +1140,7 @@ def set_hooks(
             hook_entries = [entry for entry in old if _is_hook_entry(entry)]
             kept = writer.rollback(host_install, hook_entries)
             records = [
-                item for item in install.entries if str(item.get("layer", "mcp")) != "hook"
+                _entry_record(entry) for entry in old if not _is_hook_entry(entry)
             ]
             records.extend(_entry_record(entry) for entry in kept)
             install = replace(install, hooks=False, entries=records, takeover=takeover)
@@ -1005,23 +1157,78 @@ def set_hooks(
 # -- takeover ----------------------------------------------------------------- #
 
 
-def _host_install(home: MemoryHome, install: Installation) -> HostInstall:
-    """What a takeover writer needs to know about ``install``."""
+def _host_install(home: MemoryHome, install: Installation, *, http_url: str = "") -> HostInstall:
+    """Build the launch settings for this installation's interpreter and data directory."""
     try:
         interpreter = home.interpreter_file.read_text(encoding="utf-8").strip()
     except OSError:
         interpreter = ""
+    ref = install_instance_ref(install)
     return HostInstall(
         install_id=install.install_id,
         host=install.host,
         connector_id=install.connector_id,
         project=install.project,
         interpreter=interpreter,
-        profile=install.profile,
-        edition=install.edition,
-        scope=install.instance.scope if install.instance else "",
-        project_root=install.instance.project_root if install.instance else "",
+        memory_home=str(home.root.resolve()),
+        http_url=http_url,
+        profile=install.profile or (ref.profile if ref.profile != "default" else ""),
+        edition=ref.edition,
+        scope=ref.scope,
+        project_root=ref.project_root,
     )
+
+
+def _configured_bridge(home: MemoryHome, install: Installation, *, http_url="") -> HostInstall:
+    if not host_directory_matches(install_instance_ref(install)):
+        raise BridgeCheckError("mcp_config_changed")
+    host_install = _host_install(home, install, http_url=http_url)
+    writer = HOSTS[install.host].mcp_writer()
+    profiles = covered_instances(install)
+
+    def matches(launch: HostInstall) -> bool:
+        return bool(profiles) and all(
+            writer.verify(replace(launch, profile=ref.profile)) for ref in profiles
+        )
+
+    if matches(host_install):
+        return host_install
+    # Older writers left the home implicit, including clients started with
+    # JIUWEN_MEMORY_HOME set. Check the launcher's actual directory selection.
+    legacy = replace(host_install, memory_home="")
+    if not http_url and matches(legacy) and resolve_home().canonical == home.canonical:
+        return legacy
+    raise BridgeCheckError("mcp_config_changed")
+
+
+def verify_connection(home: MemoryHome, install: Installation, *, http_url="") -> str:
+    """Recheck the existing host configuration and bridge without rewriting either."""
+    result = VERIFIED
+    try:
+        try:
+            host_install = _configured_bridge(home, install, http_url=http_url)
+        except (OSError, ValueError, ValidationError) as exc:
+            logger.warning("Could not read %s bridge configuration (%s)",
+                           install.host, type(exc).__name__)
+            raise BridgeCheckError("mcp_config_changed") from exc
+        if not http_url:
+            try:
+                discovery_module.ensure_service(home)
+            except (ConflictError, ValidationError, OSError, RuntimeError) as exc:
+                logger.warning("Could not start the service for %s verification (%s)",
+                               install.host, type(exc).__name__)
+                raise BridgeCheckError("mcp_service_failed") from exc
+        check_bridge(host_install, home.run_dir)
+    except BridgeCheckError as exc:
+        result = exc.code
+    with _settings_lock(home):
+        current = _load_install(home, install.install_id)
+        if (current is None or current.state != STATE_CONNECTED
+                or current.instance != install.instance):
+            return "target_changed"
+        if current.mcp_check != result:
+            _write_record(home, replace(current, mcp_check=result))
+    return "" if result == VERIFIED else result
 
 
 def takeover_blocker(install: Installation) -> str:

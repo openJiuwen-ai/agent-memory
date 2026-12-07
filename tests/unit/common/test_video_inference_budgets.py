@@ -81,8 +81,16 @@ def test_completion_diagnostics_report_truncation_without_content(caplog):
         ),
     )
     llm.client.chat.completions.create = MagicMock(return_value=response)
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.DEBUG):
         assert llm.chat([ChatMessage(role="user", content="PRIVATE_PROMPT")]) == "PRIVATE"
     assert "finish_reason=length" in caplog.text
     assert "reasoning_tokens=500" in caplog.text
     assert "PRIVATE" not in caplog.text and "private-key" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert llm.chat([ChatMessage(role="user", content="PRIVATE_PROMPT")]) == "PRIVATE"
+    assert "finish_reason=" not in caplog.text
+    assert "reasoning_tokens=" not in caplog.text
+    assert "PRIVATE" not in caplog.text and "private-key" not in caplog.text
+    llm.close()

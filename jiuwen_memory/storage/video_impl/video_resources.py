@@ -9,6 +9,8 @@ from contextlib import closing, contextmanager
 @contextmanager
 def resource_database(path):
     with closing(sqlite3.connect(path, timeout=15)) as connection, connection:
+        connection.execute("PRAGMA busy_timeout=15000")
+        connection.execute("PRAGMA journal_mode=WAL")
         yield connection
 
 
