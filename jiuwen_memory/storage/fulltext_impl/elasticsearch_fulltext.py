@@ -24,6 +24,7 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.factory.factory import Factory
+from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.trace import TraceLevel, trace_event
 from jiuwen_memory.common.type_def import (
     FilterClause,
@@ -47,8 +48,10 @@ from .._support import (
 from ..base import StoreType
 from ..capability import StoreCapability
 from ..fulltext import FulltextStore
-from ..types import Document, ScoredID, TextQuery
+from ..types import Document, ScoredHit, ScoredID, TextQuery
 from .retrieval_stopwords import RETRIEVAL_STOPWORDS
+
+logger = get_logger(__name__)
 
 _RANGE_OPS = {FilterOp.GT: "gt", FilterOp.GTE: "gte", FilterOp.LT: "lt", FilterOp.LTE: "lte"}
 _METADATA_ARRAY_FIELDS = "metadata_array_fields"
@@ -346,7 +349,14 @@ class ElasticsearchFulltextStore(FulltextStore):
                 out.append(self._to_document(d["_id"], src))
         return out
 
-    def search(self, scope: Scope, query: TextQuery) -> list[ScoredID]:
+    def _execute_search(
+        self,
+        scope: Scope,
+        query: TextQuery,
+        *,
+        source: list[str],
+        op_name: str,
+    ) -> list[dict[str, Any]]:
         tokens = self._analyze_query(query.text)
         if not tokens:
             return []
@@ -361,21 +371,75 @@ class ElasticsearchFulltextStore(FulltextStore):
             }
         }
         bool_query = {"must": [keyword_query], "filter": filters}
-        trace_event(type(self).__name__, "recall_syntax", lambda: {
-            "query": {"bool": bool_query}, "size": query.top_k, "index": self._index,
-        }, level=TraceLevel.DEBUG)
-        with wrap_backend("elasticsearch search"):
+        trace_event(
+            type(self).__name__,
+            "recall_syntax",
+            lambda: {
+                "query": {"bool": bool_query},
+                "size": query.top_k,
+                "index": self._index,
+            },
+            level=TraceLevel.DEBUG,
+        )
+        with wrap_backend(op_name):
             resp = self.client.search(
-                index=self._index, query={"bool": bool_query}, size=query.top_k
+                index=self._index,
+                query={"bool": bool_query},
+                size=query.top_k,
+                source=source,
             )
+        return resp["hits"]["hits"]
+
+    def search(self, scope: Scope, query: TextQuery) -> list[ScoredID]:
+        hits = self._execute_search(
+            scope,
+            query,
+            source=["logical_id"],
+            op_name="elasticsearch search",
+        )
         results: list[ScoredID] = []
-        for hit in resp["hits"]["hits"]:
-            source = hit.get("_source") or {}
-            logical_id = source.get("logical_id") or self._logical_id(hit["_id"])
+        for hit in hits:
+            src = hit.get("_source") or {}
+            logical_id = src.get("logical_id") or self._logical_id(hit["_id"])
             results.append(
                 ScoredID(
                     id=logical_id,
                     score=float(hit["_score"]),
+                )
+            )
+        return results
+
+    def recall(
+        self,
+        scope: Scope,
+        query: TextQuery,
+        output_fields: list[str] | None = None,
+    ) -> list[ScoredHit]:
+        fields = list(output_fields or ())
+        fetch_meta = "metadata" in fields
+        unknown = [field for field in fields if field != "metadata"]
+        if unknown:
+            logger.info(
+                "ElasticsearchFulltextStore.recall: output_fields only supports "
+                "'metadata', ignoring %s",
+                unknown,
+            )
+        source_fields = ["logical_id", "metadata"] if fetch_meta else ["logical_id"]
+        hits = self._execute_search(
+            scope,
+            query,
+            source=source_fields,
+            op_name="elasticsearch recall",
+        )
+        results: list[ScoredHit] = []
+        for hit in hits:
+            src = hit.get("_source") or {}
+            logical_id = src.get("logical_id") or self._logical_id(hit["_id"])
+            results.append(
+                ScoredHit(
+                    id=logical_id,
+                    score=float(hit["_score"]),
+                    metadata=self._extract_metadata(src) if fetch_meta else {},
                 )
             )
         return results
@@ -507,9 +571,13 @@ class ElasticsearchFulltextStore(FulltextStore):
             ],
         }
 
-    def _to_document(self, doc_id: str, src: dict[str, Any]) -> Document:
+    @staticmethod
+    def _extract_metadata(src: dict[str, Any]) -> dict[str, Any]:
         metadata: dict[str, Any] = {}
-        for key, value in (src.get("metadata") or {}).items():
+        raw = src.get("metadata")
+        if not isinstance(raw, dict):
+            return metadata
+        for key, value in raw.items():
             if key in {"system_metadata", "user_metadata"} and isinstance(value, dict):
                 metadata.update(
                     {
@@ -519,10 +587,13 @@ class ElasticsearchFulltextStore(FulltextStore):
                 )
             else:
                 metadata[key] = value
+        return metadata
+
+    def _to_document(self, doc_id: str, src: dict[str, Any]) -> Document:
         return Document(
             id=src.get("logical_id") or self._logical_id(doc_id),
             text=src.get(self._text_field, ""),
-            metadata=metadata,
+            metadata=self._extract_metadata(src),
         )
 
     def _scope_filters(self, scope: Scope) -> list[dict[str, Any]]:
@@ -531,7 +602,11 @@ class ElasticsearchFulltextStore(FulltextStore):
     def _missing_ids(self, scope: Scope, ids: list[str]) -> list[str]:
         physical_to_logical = {self._doc_id(scope, doc_id): doc_id for doc_id in ids}
         with wrap_backend("elasticsearch mget"):
-            resp = self.client.mget(index=self._index, ids=list(physical_to_logical))
+            resp = self.client.mget(
+                index=self._index,
+                ids=list(physical_to_logical),
+                source=False,
+            )
         return [physical_to_logical[d["_id"]] for d in resp["docs"] if not d.get("found")]
 
     def _analyze_query(self, text: str) -> list[str]:

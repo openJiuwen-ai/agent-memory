@@ -122,7 +122,7 @@ def _format_fact_for_summary(fact: TreeFact) -> str:
     return fact.text
 
 
-def _summary_material(child: MemoryUnit) -> str | dict:
+def _summary_material(child: MemoryUnit, index: int) -> str | dict:
     """叶正文完整输入；父材料按直接子节点组织，facts 不从摘要反推。"""
     if child.hierarchy.role is HierarchyRole.SNAPSHOT:
         role = message_role_of(child)
@@ -131,7 +131,7 @@ def _summary_material(child: MemoryUnit) -> str | dict:
         return child.content
     return {
         "node": {
-            "unit_id": child.id,
+            "unit_id": f"n{index}",
             "scope": asdict(child.scope),
             "hierarchy_role": child.hierarchy.role.value if child.hierarchy.role else None,
         },
@@ -181,7 +181,7 @@ def summarize_parent(
             "<message_content>), preserve who said what, and NEVER attribute statements from "
             "[ROLE: assistant] or [ROLE: tool] as user facts, preferences, or decisions."
         )
-    material = [_summary_material(child) for child in children]
+    material = [_summary_material(child, index) for index, child in enumerate(children, start=1)]
     try:
         response = llm.chat([
             ChatMessage(role="system", content=system),

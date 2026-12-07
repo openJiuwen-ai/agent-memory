@@ -93,11 +93,21 @@ class _AuthorizedStoreProxy:
         def authorized(*args: Any, **kwargs: Any) -> Any:
             access = kwargs.pop("access", None)
             scope = args[0] if args and isinstance(args[0], Scope) else Scope()
-            action = _action_for_store_method(name, args, kwargs)
-            self._security.authorize(access, scope, action, self._resource)
+            for action in _actions_for_store_method(name, args, kwargs):
+                self._security.authorize(access, scope, action, self._resource)
             return member(*args, **kwargs)
 
         return authorized
+
+
+def _actions_for_store_method(
+    name: str,
+    args: tuple[Any, ...] = (),
+    kwargs: dict[str, Any] | None = None,
+) -> tuple[Any, ...]:
+    if name == "upsert":
+        return (StorageAction.ADD, StorageAction.UPDATE)
+    return (_action_for_store_method(name, args, kwargs),)
 
 
 def _action_for_store_method(

@@ -34,14 +34,14 @@ ES_HOSTS = os.getenv("AGENT_MEMORY_TEST_ES_HOSTS", "http://localhost:9200")
 SCOPE = Scope(org="itest", user="u1")
 
 
-@pytest.fixture
-def ft_index():
+@pytest.fixture(name="ft_index")
+def _ft_index():
     """为每个测试生成唯一 Elasticsearch index 名称。"""
     return f"itest_{uuid.uuid4().hex[:12]}"
 
 
-@pytest.fixture
-def ft(ft_index):
+@pytest.fixture(name="ft")
+def _ft(ft_index):
     """连到真实 ES 的 fulltext store（唯一 index）+ scope；teardown 删 index。"""
     pytest.importorskip("elasticsearch")
     store = ElasticsearchFulltextStore(hosts=ES_HOSTS, index=ft_index, refresh="wait_for")
@@ -147,6 +147,33 @@ def test_ft_top_k_limits_results(ft):
     store.insert(scope, [Document(id=f"d{i}", text="common term") for i in range(10)])
     assert len(store.search(scope, TextQuery(text="common", top_k=3))) == 3
     assert len(store.search(scope, TextQuery(text="common", top_k=10))) == 10
+
+
+def test_ft_recall_returns_full_metadata_without_text_fallback(ft):
+    store, scope = ft
+    meta = {
+        "unit_id": "u1",
+        "entities": ["Alice"],
+        "system_metadata.message_role": "user",
+        "user_metadata.project": "alpha",
+        "custom": "v1",
+    }
+    store.insert(
+        scope,
+        [
+            Document(id="strong", text="python python guide", metadata=meta),
+            Document(id="weak", text="python note", metadata={"unit_id": "u2"}),
+        ],
+    )
+    searched = store.search(scope, TextQuery(text="python", top_k=5))
+    recalled = store.recall(scope, TextQuery(text="python", top_k=5), output_fields=["metadata"])
+    assert [(h.id, h.score) for h in recalled] == [(h.id, h.score) for h in searched]
+    assert recalled[0].metadata == meta
+    assert recalled[1].metadata == {"unit_id": "u2"}
+
+    bare = store.recall(scope, TextQuery(text="python", top_k=5))
+    assert [(h.id, h.score) for h in bare] == [(h.id, h.score) for h in searched]
+    assert all(h.metadata == {} for h in bare)
 
 
 # --------------------------------------------------------------- scope 隔离

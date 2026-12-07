@@ -540,15 +540,16 @@ class LLMAbstractor(Abstractor):
         if batch_has_role:
             system_prompt = _CONSOLIDATE_ROLE_ATTRIBUTION_PREFIX + "\n\n" + system_prompt
 
-        # 构建 user prompt
+        # 构建 user prompt（使用稳定短编号 u1..uN，避免随机 UUID 击穿精确 prompt 缓存）
         parts = []
-        for u in units:
+        for index, u in enumerate(units, start=1):
             truncated = truncate_unit_content(u.content, limit=CONTENT_MAX_UNIT_CHARS)
             role = message_role_of(u)
+            ref = f"u{index}"
             if role:
                 parts.append(
                     _ROLE_SOURCE_PREFIX.format(
-                        unit_id=u.id,
+                        unit_id=ref,
                         role=role,
                         fenced_content=fence_role_content(truncated),
                     )
@@ -556,7 +557,7 @@ class LLMAbstractor(Abstractor):
             else:
                 parts.append(
                     _SOURCE_PREFIX.format(
-                        unit_id=u.id,
+                        unit_id=ref,
                         unit_content=truncated,
                     )
                 )

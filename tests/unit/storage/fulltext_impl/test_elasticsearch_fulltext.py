@@ -8,9 +8,11 @@ from types import ModuleType
 import pytest
 
 from jiuwen_memory.common.errors import BackendError
-from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.common.type_def import ParsedQuery, RecallChannel, Scope
+from jiuwen_memory.storage.domain_store_impl.keyword_recaller import KeywordRecaller
 from jiuwen_memory.storage.fulltext_impl.elasticsearch_fulltext import ElasticsearchFulltextStore
-from jiuwen_memory.storage.types import Document, TextQuery
+from jiuwen_memory.storage.store_manager_impl.composite_store_manager import CompositeStoreManager
+from jiuwen_memory.storage.types import Document, ScoredHit, ScoredID, TextQuery
 
 pytestmark = pytest.mark.unit
 
@@ -45,6 +47,8 @@ class _FakeClient:
         self.indices = _FakeIndices(exists=index_exists)
         self.documents: dict[str, dict] = {}
         self.searches: list[dict] = []
+        self.search_hits: list[dict] = []
+        self.mget_calls: list[dict] = []
         self.bulk_calls: list[dict] = []
         self.delete_by_queries: list[dict] = []
         self.bulk_failures: list[dict] = []  # 每个 bulk item 强制返回的错误项
@@ -58,6 +62,10 @@ class _FakeClient:
             if "create" in action:
                 self.documents[action["create"]["_id"]] = operations[offset + 1]
                 items.append({"create": {"_id": action["create"]["_id"], "status": 201}})
+                offset += 2
+            elif "index" in action:
+                self.documents[action["index"]["_id"]] = operations[offset + 1]
+                items.append({"index": {"_id": action["index"]["_id"], "status": 200}})
                 offset += 2
             else:
                 doc_id = action["delete"]["_id"]
@@ -76,21 +84,34 @@ class _FakeClient:
         self.delete_by_queries.append(kwargs)
         return {"took": 0, "total": 0, "deleted": 0}
 
-    def mget(self, *, index: str, ids: list[str]) -> dict:
-        return {
-            "docs": [
-                (
-                    {"_id": doc_id, "found": True, "_source": self.documents[doc_id]}
-                    if doc_id in self.documents
-                    else {"_id": doc_id, "found": False}
-                )
-                for doc_id in ids
-            ]
-        }
+    def mget(self, *, index: str, ids: list[str], source: object = None) -> dict:
+        self.mget_calls.append({"index": index, "ids": ids, "source": source})
+        docs: list[dict] = []
+        for doc_id in ids:
+            if doc_id not in self.documents:
+                docs.append({"_id": doc_id, "found": False})
+                continue
+            item: dict = {"_id": doc_id, "found": True}
+            if source is not False:
+                item["_source"] = self.documents[doc_id]
+            docs.append(item)
+        return {"docs": docs}
 
     def search(self, **kwargs) -> dict:
         self.searches.append(kwargs)
-        return {"hits": {"hits": []}}
+        source_filter = kwargs.get("source")
+        hits: list[dict] = []
+        for hit in self.search_hits:
+            projected = dict(hit)
+            raw_source = hit.get("_source")
+            if isinstance(source_filter, list) and isinstance(raw_source, dict):
+                projected["_source"] = {
+                    key: value for key, value in raw_source.items() if key in source_filter
+                }
+            elif source_filter is False:
+                projected.pop("_source", None)
+            hits.append(projected)
+        return {"hits": {"hits": hits}}
 
 
 def test_text_analyzer_is_written_to_index_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -344,4 +365,164 @@ def test_debug_trace_records_the_executed_elasticsearch_syntax(monkeypatch):
     assert node["stage"] == "recall_syntax"
     assert node["data"]["size"] == client.searches[0]["size"] == 4
     assert node["data"]["query"]["bool"]["must"], "DSL 不能只记录长度或方法名"
+    assert node["data"]["index"] == client.searches[0]["index"]
+
+
+def test_search_prunes_source_to_logical_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _FakeClient()
+    client.indices.analyze_tokens = ["coffee"]
+    store = _store_with_fake_client(monkeypatch, client)
+    scope = Scope(org="acme", user="u1")
+    store.insert(scope, [Document(id="d1", text="long coffee text", metadata={"unit_id": "u1"})])
+    phys_id, stored = next(iter(client.documents.items()))
+    client.search_hits = [
+        {"_id": phys_id, "_score": 3.5, "_source": stored},
+        {"_id": "acme::u1:::fallback-id", "_score": 1.2, "_source": {}},
+    ]
+
+    hits = store.search(scope, TextQuery(text="coffee", top_k=5))
+
+    assert hits == [
+        ScoredID(id="d1", score=3.5),
+        ScoredID(id="fallback-id", score=1.2),
+    ]
+    assert client.searches[0]["source"] == ["logical_id"]
+    assert client.mget_calls == []
+
+
+def test_recall_with_metadata_prunes_source_and_flattens_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _FakeClient()
+    client.indices.analyze_tokens = ["coffee"]
+    store = _store_with_fake_client(monkeypatch, client)
+    scope = Scope(org="acme", user="u1")
+    metadata = {
+        "unit_id": "unit-1",
+        "entities": ["Alice", "Cafe"],
+        "system_metadata.message_role": "user",
+        "user_metadata.project": "alpha",
+        "custom_tag": "vip",
+    }
+    store.insert(scope, [Document(id="d1", text="x" * 5000, metadata=metadata)])
+    phys_id, stored = next(iter(client.documents.items()))
+    client.search_hits = [{"_id": phys_id, "_score": 4.2, "_source": stored}]
+
+    hits = store.recall(scope, TextQuery(text="coffee", top_k=5), output_fields=["metadata"])
+
+    assert hits == [ScoredHit(id="d1", score=4.2, metadata=metadata)]
+    assert client.searches[0]["source"] == ["logical_id", "metadata"]
+    assert client.mget_calls == []
+    assert store.get(scope, ["d1"])[0].metadata == hits[0].metadata
+
+
+@pytest.mark.parametrize("output_fields", [None, []])
+def test_recall_without_metadata_prunes_source_and_omits_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    output_fields: list[str] | None,
+) -> None:
+    client = _FakeClient()
+    client.indices.analyze_tokens = ["coffee"]
+    store = _store_with_fake_client(monkeypatch, client)
+    scope = Scope(org="acme")
+    store.insert(scope, [Document(id="d1", text="coffee", metadata={"unit_id": "u1"})])
+    phys_id, stored = next(iter(client.documents.items()))
+    client.search_hits = [{"_id": phys_id, "_score": 2.0, "_source": stored}]
+
+    hits = store.recall(scope, TextQuery(text="coffee", top_k=5), output_fields=output_fields)
+
+    assert hits == [ScoredHit(id="d1", score=2.0, metadata={})]
+    assert client.searches[0]["source"] == ["logical_id"]
+    assert client.mget_calls == []
+
+
+def test_recall_ignores_unknown_output_fields_and_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _FakeClient()
+    client.indices.analyze_tokens = ["coffee"]
+    store = _store_with_fake_client(monkeypatch, client)
+    scope = Scope(org="acme")
+    store.insert(scope, [Document(id="d1", text="coffee", metadata={"unit_id": "u1"})])
+    phys_id, stored = next(iter(client.documents.items()))
+    client.search_hits = [{"_id": phys_id, "_score": 2.5, "_source": stored}]
+
+    with caplog.at_level("INFO"):
+        with_meta = store.recall(
+            scope, TextQuery(text="coffee", top_k=5), output_fields=["metadata", "text"]
+        )
+        without_meta = store.recall(
+            scope, TextQuery(text="coffee", top_k=5), output_fields=["text"]
+        )
+
+    assert with_meta == [ScoredHit(id="d1", score=2.5, metadata={"unit_id": "u1"})]
+    assert without_meta == [ScoredHit(id="d1", score=2.5, metadata={})]
+    assert client.searches[0]["source"] == ["logical_id", "metadata"]
+    assert client.searches[1]["source"] == ["logical_id"]
+    assert "ignoring ['text']" in caplog.text
+
+
+def test_keyword_recaller_uses_es_recall_without_mget_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _FakeClient()
+    client.indices.analyze_tokens = ["coffee"]
+    store = _store_with_fake_client(monkeypatch, client)
+    scope = Scope(org="acme", user="u1")
+    store.insert(
+        scope,
+        [
+            Document(id="u1-c1", text="coffee " * 400, metadata={"unit_id": "u1"}),
+            Document(id="u1-c2", text="coffee " * 400, metadata={"unit_id": "u1"}),
+            Document(id="u2-c1", text="coffee " * 400, metadata={"unit_id": "u2"}),
+        ],
+    )
+    items = list(client.documents.items())
+    client.search_hits = [
+        {"_id": items[0][0], "_score": 1.5, "_source": items[0][1]},
+        {"_id": items[1][0], "_score": 4.0, "_source": items[1][1]},
+        {"_id": items[2][0], "_score": 2.5, "_source": items[2][1]},
+    ]
+    recaller = KeywordRecaller(CompositeStoreManager(fulltext=store))
+
+    units = recaller.recall(scope, ParsedQuery(raw="coffee"), top_k=5)
+
+    assert [(u.unit_id, u.score, u.channel) for u in units] == [
+        ("u1", 4.0, RecallChannel.KEYWORD),
+        ("u2", 2.5, RecallChannel.KEYWORD),
+    ]
+    assert len(client.searches) == 1
+    assert client.searches[0]["source"] == ["logical_id", "metadata"]
+    assert client.mget_calls == [], "ES recall 不得回退触发 mget 拉正文"
+
+
+def test_update_missing_id_check_disables_mget_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _FakeClient()
+    store = _store_with_fake_client(monkeypatch, client)
+    scope = Scope(org="acme")
+    store.insert(scope, [Document(id="d1", text="old", metadata={"unit_id": "d1"})])
+
+    store.update(scope, [Document(id="d1", text="new", metadata={"unit_id": "d1"})])
+
+    assert len(client.mget_calls) == 1
+    assert client.mget_calls[0]["source"] is False
+
+
+def test_debug_trace_records_syntax_on_recall(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jiuwen_memory.common.bootstrap import register_plugins
+    from jiuwen_memory.common.trace import begin_trace, end_trace
+
+    register_plugins()
+    client = _FakeClient()
+    client.indices.analyze_tokens = ["coffee"]
+    store = _store_with_fake_client(monkeypatch, client)
+    token = begin_trace("memory", level="debug")
+    try:
+        store.recall(Scope(org="o"), TextQuery(text="coffee", top_k=4), output_fields=["metadata"])
+    finally:
+        snapshot = end_trace(token)
+    (node,) = snapshot["spans"]
+    assert node["stage"] == "recall_syntax"
+    assert node["data"]["size"] == client.searches[0]["size"] == 4
     assert node["data"]["index"] == client.searches[0]["index"]

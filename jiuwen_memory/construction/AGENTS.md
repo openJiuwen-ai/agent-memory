@@ -183,6 +183,7 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
    该唯一命中；多命中缺省或 ID 非法时降级 ADD，禁止改用最高相似项。
    `DynamicEvolver` 与 `OrchestratingEvolver` 均在去重 prompt 中使用确定性短引用（`c1` / `e1..eN`），
    禁止将随机 `unit.id` 拼入 prompt，且 `DynamicEvolver` 的自定义 consolidate prompt 仍要求显式短引用 ID。
+   `LLMAbstractor`（`u1..uN`）、`LLMAssociator`（按首次出现顺序分配 `u1..uN`，替代按随机 UUID 排序）、`EntitySchemaExtractor`（`u1..uN`）、`SchemaEntityResolver`（`e1..eN` + 同分稳定断平）、`ConflictConsolidator`（按有效时间与内容排序分配 `mem1..memN`，有显式 `t_event`/`t_message` 时省略墙钟 `ingest_time`）与记忆树父摘要 `parent_enrichment`（`n1..nN`）同样使用确定性短编号并在解析端映射回真实 ID。
    `time_context()` 省略系统自动填充的默认入库/更新 `t_valid`（与 `t_ingest` 相等或带内核保留键 `t_valid_is_system_default`），
    仅保留显式业务有效期与 `t_invalid`；`VectorDedup`/`ShadowDedup`/`KeywordDedup` 同分命中按全部 prompt 渲染字段（内容/层/角色/消息时间/事件时间/显式有效期）稳定断平，
    保证 `dedup.single`、`dedup.batch` 与动态巩固 prompt 跨次运行完全确定。

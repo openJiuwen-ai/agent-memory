@@ -413,6 +413,7 @@ AAD 版本当前为 `1`，绑定 `scope(org/space/user/agent/session)`、KV `key
 |------|------|------|
 | `insert` | `(scope, records: list[VectorRecord]) -> None` | 在 scope 下新建向量行；id 已存在时报冲突 |
 | `update` | `(scope, records: list[VectorRecord]) -> None` | 替换已有向量行；id 不存在时报缺失 |
+| `upsert` | `(scope, records: list[VectorRecord]) -> None` | **可选能力**：在 scope 内按 id 幂等覆盖写入（有则替换、无则新建）；基类默认抛 `NotImplementedError`，调用方仅捕获此异常回退 `insert`/`update`，授权拒绝与真实后端错误原样传播。经 manager 代理调用须同时通过 `StorageAction.ADD` 与 `StorageAction.UPDATE` 授权；原 `insert`/`update` 契约不变 |
 | `delete` | `(scope, ids: list[str]) -> None` | 在 scope 内按 id 删除向量行（幂等） |
 | `get` | `(scope, ids: list[str]) -> list[VectorRecord]` | 在 scope 内按 id 点查向量行；缺失的 id 从结果中省略 |
 | `search` | `(scope, query: VectorQuery) -> list[ScoredID]` | 在 scope 内做 ANN 近邻检索，按相似度返回 top-k |

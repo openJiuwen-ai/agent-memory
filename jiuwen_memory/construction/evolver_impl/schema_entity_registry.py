@@ -190,13 +190,25 @@ class SchemaEntityRegistry:
         stale_ids = [record_id for record_id in previous_ids if record_id not in record_ids]
         if stale_ids:
             self._vector.delete(entity.scope, stale_ids)
-        existing_ids = {record.id for record in self._vector.get(entity.scope, record_ids)}
-        updates = [record for record in records if record.id in existing_ids]
-        inserts = [record for record in records if record.id not in existing_ids]
-        if updates:
-            self._vector.update(entity.scope, updates)
-        if inserts:
-            self._vector.insert(entity.scope, inserts)
+        if records:
+            upsert_fn = getattr(self._vector, "upsert", None)
+            used_upsert = False
+            if callable(upsert_fn):
+                try:
+                    upsert_fn(entity.scope, records)
+                    used_upsert = True
+                except NotImplementedError:
+                    pass
+            if not used_upsert:
+                existing_ids = {
+                    record.id for record in self._vector.get(entity.scope, record_ids)
+                }
+                updates = [record for record in records if record.id in existing_ids]
+                inserts = [record for record in records if record.id not in existing_ids]
+                if updates:
+                    self._vector.update(entity.scope, updates)
+                if inserts:
+                    self._vector.insert(entity.scope, inserts)
         self._upsert_raw(
             entity,
             _vector_manifest_key(entity.id),
