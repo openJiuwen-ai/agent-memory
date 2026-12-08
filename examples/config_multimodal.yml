@@ -11,6 +11,8 @@ memory_api:
           video:
             target: video
             params:
+              chunk_seconds: 30
+              vlm_concurrency: 2
               asr_port: video
               asr_chunk_seconds: 600
               llm_port: video_text
