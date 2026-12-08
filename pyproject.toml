@@ -55,7 +55,7 @@ multimodal = [
     # video_asr 归一化经 HTTP 拉取转写结果（函数级惰性 import）。
     "requests>=2.31",
 ]
-# 接真后端部署所需的客户端库（Milvus / Elasticsearch / Redis / PostgreSQL）+ YAML 配置解析。
+# 接真后端部署所需的客户端库（Milvus / Elasticsearch / Redis / PostgreSQL / MySQL / MariaDB）+ YAML 配置解析。
 deploy = [
     "pymilvus>=2.4",
     # ES 客户端放宽至 7.x：连接 7.10.x 存量集群时装 7.17.x（api_style 走 7 路径，
@@ -64,6 +64,7 @@ deploy = [
     "elasticsearch>=7.17,<9",
     "redis>=5",
     "asyncpg>=0.30",
+    "PyMySQL[rsa]>=1.2.4",
     "pyyaml>=6",
     # 角色记忆证据图的持久图后端（F11 §3.4）。代码惰性导入：未安装时注册仍成功，
     # 装配该后端时报明确错误。
