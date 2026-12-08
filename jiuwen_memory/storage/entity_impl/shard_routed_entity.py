@@ -20,6 +20,7 @@ from typing import Any
 
 from jiuwen_memory.common.errors import (
     BackendError,
+    UnsupportedCapabilityError,
     UnsupportedStorageCapabilityError,
     ValidationError,
 )
@@ -174,6 +175,13 @@ class ShardRoutedEntityStore(EntityStore):
     @property
     def shards(self) -> tuple[str, ...]:
         return self._resolver.shards
+
+    @property
+    def supports_semantic_search(self) -> bool:
+        return all(
+            bool(getattr(store, "supports_semantic_search", True))
+            for store in self._physical_stores()
+        )
 
     def shard_descriptors(self, kind: str = "entity") -> dict[str, dict[str, str]]:
         """每个分片的物理标识（shared 模式下每个分片共享同一实例身份）。
@@ -437,6 +445,13 @@ class ShardRoutedEntityStore(EntityStore):
         filters: EntityStoreFilters,
         shards: frozenset[str] | None = None,
     ) -> list[EntitySearchResult]:
+        if not self.supports_semantic_search:
+            raise UnsupportedCapabilityError(
+                capability="vector_search",
+                value=self._mode,
+                component="ShardRoutedEntityStore",
+                message="ShardRoutedEntityStore does not support semantic search across all shards",
+            )
         if self._inner is not None:
             return self._inner.search(
                 scope, query_vector, top_k=top_k, filters=filters, shards=shards

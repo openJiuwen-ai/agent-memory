@@ -296,17 +296,22 @@ class EntityLinkService:
     ) -> tuple[list[float] | None, EntityRecord | None, bool]:
         """向量语义归并阶段：返回 (embedding, 匹配记录 | None, 是否临时失败)。
 
-        - embedder 为 None 或文本空 → hash only 模式，返回 (None, None, False)。
+        - 后端声明 ``supports_semantic_search=False``、embedder 为 None 或文本空 →
+          hash-only 模式，直接短路返回 (None, None, False)（零次多余 embed 调用）。
         - 算 embedding 失败 → (None, None, False)，由调用方走 INSERT。
         - search 抛 UnsupportedCapabilityError → 稳定的后端能力缺失，降级走
-          INSERT，返回 (embedding, None, False)。
+          INSERT，返回 (None, None, False)。
         - search 抛其他异常 → 临时故障，返回 (embedding, None, True)，由调用方
           计 failed 不中断（不降级 INSERT，避免语义同实体被建成多条记录导致
           召回 boost 翻倍）。
         - score ≥ threshold → (embedding, match, False)，调用方走 LINK。
         - score < threshold → (embedding, None, False)，调用方走 INSERT。
         """
-        if self._embedder is None or not entity_text:
+        if (
+            not getattr(self._entity_store, "supports_semantic_search", True)
+            or self._embedder is None
+            or not entity_text
+        ):
             return None, None, False
         space_id = space_id_from_scope(scope)
 

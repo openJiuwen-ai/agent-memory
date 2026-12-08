@@ -85,6 +85,17 @@ class EntityStore(BaseStore):
         """
         return False
 
+    @property
+    def supports_semantic_search(self) -> bool:
+        """Whether :meth:`search` supports vector kNN semantic lookup.
+
+        Hash-only backends (such as ``ElasticsearchEntityStore``) override this to
+        ``False`` so callers skip redundant embedding calls before calling ``search``.
+        Default ``True`` preserves backward compatibility for existing and third-party
+        implementations.
+        """
+        return True
+
     @abstractmethod
     def find_by_linked_memory_id(
         self,
