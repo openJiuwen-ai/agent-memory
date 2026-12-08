@@ -331,7 +331,7 @@ def default_config_dict() -> dict[str, Any]:
         "dedup": {
             _D: {
                 "target": "vector",
-                "params": {"embedder": _D},
+                "params": {"embedder": _D, "chunker": _D},
             }
         },
         "evolver": {

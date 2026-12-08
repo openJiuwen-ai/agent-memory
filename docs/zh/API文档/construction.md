@@ -159,6 +159,7 @@ from jiuwen_memory.storage.types import IndexRemoveMode, IndexWriteMode
 | `update(units, *, mode=ALL)` | `None` | 增量更新记忆及其索引 |
 | `remove(units, *, mode=HARD)` | `None` | 按单元自带 Scope 幂等删除 |
 | `rebuild()` | `None` | 从真源全量重建派生索引；具体实现可暂时为空操作 |
+| `vector_projection()` | `VectorProjectionSpec \| None` | 返回写侧向量索引的公开投影依赖（`chunker`/`embedder`/`scheme`），默认与启用隐私保护（`PrivacyIndexBuilder`）时返回 `None` |
 
 `FORWARD_ONLY`、`RETRIEVAL_ONLY` 和 `SOFT` 是接口语义，最终是否能拆分执行取决于具体 `IndexBuilder` 和 Storage 实现。
 
@@ -182,6 +183,8 @@ from jiuwen_memory.storage.types import IndexRemoveMode, IndexWriteMode
 from jiuwen_memory.construction.dedup import Dedup
 
 similar = dedup.recall(candidate)
+batch_similar = dedup.recall_batch(candidates)
+batch_ctx = dedup.begin_batch(candidates)
 ```
 
 ### `recall(candidate: MemoryUnit) -> list[tuple[MemoryUnit, float]]`
@@ -193,6 +196,22 @@ similar = dedup.recall(candidate)
 3. 过滤候选自身和非 ACTIVE 单元；
 4. 按 unit 聚合取最大分；
 5. 应用 `min_similarity`。
+
+### `supports_batch_recall() -> bool`
+
+声明是否支持批量去重召回（`recall_batch` / `begin_batch`），基类默认返回 `False`；支持批量召回的实现（如 `VectorDedup`）在 `dedup_impl/` 中覆写声明。
+
+### `recall_batch(candidates: Sequence[MemoryUnit]) -> list[list[tuple[MemoryUnit, float]]]`
+
+批量召回与 `candidates` 等长同序的命中列表；未声明支持时基类抛 `UnsupportedCapabilityError`，`VectorDedup` 在 `dedup_impl/` 中合批执行 embed、在后端声明 `StoreCapability.BATCH_SEARCH` 时优先走 `BatchSearchableVectorStore.search_batch` 与按 Scope 合批 KV `mget`。
+
+### `begin_batch(candidates: Sequence[MemoryUnit]) -> DedupBatchContext`
+
+执行批量初次召回并返回抽象上下文 `DedupBatchContext`（具体实现在 `dedup_impl/`）；未声明支持时基类抛 `UnsupportedCapabilityError`。当后端支持 `COSINE`/`IP` 内存同批 peer 复核（`supports_peer_recheck=True`）且 `Dedup.vector_projection()` 与 `IndexBuilder.vector_projection()` 一致时，Evolver 可免除批内远端复查并缓冲全新无依赖纯 `ADD` 经 `IndexBuilder.build_grouped` 合批落盘（遇改写/重试前先刷出再走原单条路径）。
+
+### `vector_projection() -> VectorProjectionSpec | None`
+
+返回去重读侧内存 peer 复核使用的公开向量投影依赖（`chunker`/`embedder`/`scheme`），供 Evolver 与 `IndexBuilder.vector_projection()` 核对等价性；非向量路或未注入 `Chunker` 时默认返回 `None`。
 
 Dedup 只召回，不决定 `ADD/UPDATE/SUPERSEDE/NOOP`。判定与落盘由 Evolver 负责。去重是 best effort，内置实现遇到异常会返回空列表而不是阻断演进。
 
@@ -493,6 +512,9 @@ rebuild() -> None
 | API | 读写性 | 返回契约 | 失败语义 |
 |---|---|---|---|
 | `Dedup.recall(candidate)` | 只读召回 | 按分数降序的 `(MemoryUnit, float)`；过滤 candidate 自身和非 ACTIVE 单元 | 内置实现吞掉后端异常并返回空列表 |
+| `Dedup.supports_batch_recall()` | 只读能力声明 | `bool`（默认 `False`） | 无 |
+| `Dedup.recall_batch(candidates)` | 批量只读召回 | 与 `candidates` 等长同序的命中列表（`VectorDedup` 合批 embed / `search_batch` / KV `mget`） | 未支持时抛 `UnsupportedCapabilityError`；调用方降级逐条召回，单条异常返回空列表 |
+| `Dedup.begin_batch(candidates)` | 批量召回 + 批上下文 | 返回 `DedupBatchContext`；支持 `COSINE`/`IP` 内存复核时免去批内远端复查并配合 Evolver 合批落盘 | 未支持时抛 `UnsupportedCapabilityError`；不支持内存复核的实现自动回落逐条路径 |
 | `LayerAnnotator.annotate(units)` | 原地更新 `unit.layers` | 返回已处理单元；短文本可保持空 layers | 内置实现按单条/单批 best effort，标注失败不阻断主写入 |
 | `Evolver.evolve(units, mode)` | 可读原文、召回去重并通过 IndexBuilder 落盘 | 返回本次已完成的 ID 分类 | 非 best-effort 的抽取/写入失败向上抛出；已完成的多 Store 副作用不自动回滚 |
 

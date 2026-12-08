@@ -181,6 +181,7 @@ operation to its configured Storage/Store targets.
 | `update(units, *, mode=ALL)` | `None` | Incrementally updates memories and their indexes |
 | `remove(units, *, mode=HARD)` | `None` | Idempotently removes units using the Scope carried by each unit |
 | `rebuild()` | `None` | Rebuilds derived indexes from the source of truth; an implementation may currently be a no-op |
+| `vector_projection()` | `VectorProjectionSpec \| None` | Returns the public vector projection dependency (`chunker`/`embedder`/`scheme`); defaults to `None` (and explicitly `None` on `PrivacyIndexBuilder`) |
 
 `FORWARD_ONLY`, `RETRIEVAL_ONLY`, and `SOFT` are interface semantics. Whether they can actually be
 executed independently depends on the specific `IndexBuilder` and Storage implementations.
@@ -208,6 +209,8 @@ full-scan rebuild flow yet.
 from jiuwen_memory.construction.dedup import Dedup
 
 similar = dedup.recall(candidate)
+batch_similar = dedup.recall_batch(candidates)
+batch_ctx = dedup.begin_batch(candidates)
 ```
 
 ### `recall(candidate: MemoryUnit) -> list[tuple[MemoryUnit, float]]`
@@ -220,6 +223,33 @@ descending score order. Built-in implementations:
 3. remove the candidate itself and non-ACTIVE units;
 4. aggregate by unit using the maximum score; and
 5. apply `min_similarity`.
+
+### `supports_batch_recall() -> bool`
+
+Declares whether the implementation supports `recall_batch` / `begin_batch`; defaults to `False`
+and is overridden in `dedup_impl/` (e.g. `VectorDedup`).
+
+### `recall_batch(candidates: Sequence[MemoryUnit]) -> list[list[tuple[MemoryUnit, float]]]`
+
+Recalls hit lists matching `candidates` in length and order. The base interface raises
+`UnsupportedCapabilityError` unless declared via `supports_batch_recall()`; `VectorDedup` batches
+embedding, uses `BatchSearchableVectorStore.search_batch` when `StoreCapability.BATCH_SEARCH` is
+declared, and batches KV `mget` in `dedup_impl/`.
+
+### `begin_batch(candidates: Sequence[MemoryUnit]) -> DedupBatchContext`
+
+Runs the initial batch recall and returns an abstract `DedupBatchContext` (concrete contexts live in
+`dedup_impl/`). Raises `UnsupportedCapabilityError` unless declared via `supports_batch_recall()`.
+When `supports_peer_recheck` is `True` and `Dedup.vector_projection()` matches
+`IndexBuilder.vector_projection()`, the Evolver performs in-memory peer rechecks without extra
+remote searches and buffers fresh dependency-free pure `ADD` writes for `IndexBuilder.build_grouped`
+(flushing before any mutation or retry).
+
+### `vector_projection() -> VectorProjectionSpec | None`
+
+Returns the public vector projection specification (`chunker`/`embedder`/`scheme`) used by
+in-memory peer scoring so the Evolver can verify read/write projection equivalence against
+`IndexBuilder.vector_projection()` without inspecting private fields; returns `None` by default.
 
 Dedup only recalls candidates; it does not decide `ADD/UPDATE/SUPERSEDE/NOOP`. The Evolver makes
 that decision and persists it. Deduplication is best effort: built-in implementations return an
@@ -547,6 +577,9 @@ rebuildable memory record first, but does not wrap writes to multiple backends i
 | API | Read/write behavior | Return contract | Failure semantics |
 |---|---|---|---|
 | `Dedup.recall(candidate)` | Read-only recall | Descending `(MemoryUnit, float)` pairs after filtering the candidate itself and non-ACTIVE units | Built-in implementations swallow backend exceptions and return an empty list |
+| `Dedup.supports_batch_recall()` | Read-only capability check | `bool` (defaults to `False`) | None |
+| `Dedup.recall_batch(candidates)` | Batch read-only recall | Positional list of hit lists matching `candidates` (`VectorDedup` batches embed, `search_batch`, and KV `mget`) | Raises `UnsupportedCapabilityError` if undeclared; callers fall back per item and single-item errors return an empty list |
+| `Dedup.begin_batch(candidates)` | Batch recall + recheck context | Returns `DedupBatchContext`; enables in-memory peer recheck and batched builds for `COSINE`/`IP` vector backends | Raises `UnsupportedCapabilityError` if undeclared; backends without in-memory peer recheck fall back to per-item recheck and builds |
 | `LayerAnnotator.annotate(units)` | Mutates `unit.layers` in place | Returns processed units; short text may retain empty layers | Built-in implementations annotate per unit/batch on a best-effort basis and do not block the main write flow |
 | `Evolver.evolve(units, mode)` | May read originals, recall for deduplication, and persist through IndexBuilder | Returns ID categories for completed work | Non-best-effort extraction/write failures propagate; completed multi-Store side effects are not rolled back automatically |
 
