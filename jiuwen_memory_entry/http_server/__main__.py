@@ -52,6 +52,7 @@ from jiuwen_memory_entry.core.import_support import import_required, import_requ
 from jiuwen_memory_entry.http_server.human_view import handle_human_request
 from jiuwen_memory_entry.local.http_agents import MCP_ROUTE
 from jiuwen_memory_entry.portal.requests import (
+    AGENT_IMPORT_VERB,
     BROWSER_VERBS,
     EXPERIENCE_VERBS,
     PROFILE_SUMMARY_VERBS,
@@ -72,7 +73,9 @@ _PROFILE_PREFETCH_VERB = "profile-summary-prefetch"
 
 
 def _supports_http_agents(owner) -> bool:
-    return owner is not None and not (owner.space or owner.session)
+    return (
+        owner is not None and bool(owner.org and owner.user) and not (owner.space or owner.session)
+    )
 
 
 # 共享应用核（server / profiles / handler / config_loader）住在 jiuwen_memory_entry/core；
@@ -230,12 +233,18 @@ class HttpServer(Server):
         self._owns_portal_sessions = portal_sessions is None
         self.portal_sessions = portal_sessions or BrowserSessions()
         self.agent_connections = None
+        self.agent_imports = None
         self._http_agent_owner = None
+        self._http_agent_write_scope = None
         self._agent_lock = threading.Lock()
         video_settings = http_settings.get("portal_video")
         self.video_library = self.api.video_resources
         if self.video_library is None and video_settings:
             self.video_library = create_video_resources(video_settings)
+
+    def agent_portal_write_scope(self, owner):
+        """Return the configured Agent write scope for its bound Portal owner."""
+        return self._http_agent_write_scope if owner == self._http_agent_owner else None
 
     def agent_manager(self, address):
         """Return the Agent manager for this server's listening address, if configured."""
@@ -252,6 +261,7 @@ class HttpServer(Server):
                 from jiuwen_memory_entry.local.home import MemoryHome, resolve_home
                 from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
                 from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections
+                from jiuwen_memory_entry.local.portal_imports import PortalAgentImports
 
                 source = [str(Path(path).resolve()) for path in self.config.config_paths]
                 if source and host == "127.0.0.1":
@@ -263,10 +273,18 @@ class HttpServer(Server):
                 override = self.config.settings.get("http", {}).get("local_agent_home")
                 root = Path(override) if override else resolve_home().root
                 home = MemoryHome(root / "http-agents" / namespace)
-                self.agent_connections = PortalAgentConnections(
-                    home, self._authorize_http_agents, http=HttpAgentTarget(port, owner, host),
+                target = HttpAgentTarget(port, owner, host, self._http_agent_write_scope)
+                imports = PortalAgentImports(
+                    home, target, self.api, self._authorize_http_agents,
+                    memory_settings=self.config.settings.get("memory_api"),
+                    configuration=self.configuration,
                 )
-                self.agent_connections.start_scan_schedule()
+                connections = PortalAgentConnections(
+                    home, self._authorize_http_agents, http=target,
+                    check_disconnect=imports.check_disconnect,
+                )
+                self.agent_connections, self.agent_imports = connections, imports
+                connections.start_scan_schedule()
             target = self.agent_connections.http
             if (target.host, target.port) == (host, port):
                 return self.agent_connections
@@ -274,11 +292,17 @@ class HttpServer(Server):
 
     def enable_http_agents(self, owner, authorize):
         """Bind Agent management to the fixed personal owner of this server."""
+        write_target = self.config.settings.get("http", {}).get("agent_write_target")
         if not _supports_http_agents(owner):
+            if write_target is not None:
+                raise ValidationError("http.agent_write_target requires a fixed personal owner")
             return
         from jiuwen_memory.api import PermissionDeniedError
 
         self._http_agent_owner = owner
+        self._http_agent_write_scope = (
+            _portal_write_scope(write_target, owner) if write_target is not None else None
+        )
 
         def authorize_agents(security, operation):
             if security.auth.actor != owner or security.auth.delegation_id:
@@ -310,6 +334,8 @@ class HttpServer(Server):
         return bind_collective_context(security, coordinates)
 
     def close(self, *, wait=True):
+        if self.agent_imports is not None:
+            self.agent_imports.close()
         if self._http_agent_owner is not None and self.agent_connections is not None:
             self.agent_connections.stop_scan_schedule()
         if self._owns_portal_sessions:
@@ -355,8 +381,10 @@ class HttpServer(Server):
             )
             return server
         http_settings = config.settings.get("http", {})
-        if isinstance(http_settings, dict) and http_settings.get("local_agent_home") is not None:
-            raise ValidationError("http.local_agent_home requires a fixed personal owner")
+        if isinstance(http_settings, dict):
+            for key in ("local_agent_home", "agent_write_target"):
+                if http_settings.get(key) is not None:
+                    raise ValidationError(f"http.{key} requires a fixed personal owner")
         config = cls.resident_config(config)
         if security_runtime is None:
             server = super().build(config, spaces)
@@ -376,6 +404,7 @@ class HttpServer(Server):
         url_allowed=None,
         locked_keys=frozenset(),
         security_runtime=None,
+        agent_owner=None,
     ):
         """可信宿主在同一 Runtime 装配 Portal 和可选配置管理。"""
         from jiuwen_memory.api import (
@@ -389,7 +418,9 @@ class HttpServer(Server):
         if not isinstance(http_settings, dict):
             raise ValidationError("http configuration must be an object")
         memory_config = config.settings.get("memory_api")
-        owner = fixed_personal_owner(memory_config) if security_runtime is None else None
+        owner = agent_owner
+        if owner is None and security_runtime is None:
+            owner = fixed_personal_owner(memory_config)
         override = http_settings.get("local_agent_home")
         if override is not None:
             valid_home = isinstance(override, str) and Path(override).is_absolute()
@@ -397,6 +428,10 @@ class HttpServer(Server):
                 raise ValidationError(
                     "http.local_agent_home requires a fixed personal owner and an absolute path"
                 )
+        if http_settings.get("agent_write_target") is not None:
+            if not _supports_http_agents(owner):
+                raise ValidationError("http.agent_write_target requires a fixed personal owner")
+            _portal_write_scope(http_settings["agent_write_target"], owner)
         kwargs = {} if security_runtime is None else {"security_runtime": security_runtime}
         if store is None:
             store = open_config_overlay(memory_config, config.config_paths)
@@ -550,7 +585,9 @@ class HttpServer(Server):
                     if browser_request and verb not in BROWSER_VERBS:
                         self.send_api_error("NotFound", request_id=request_id)
                         return
-                    browser_only = EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | {"agent_connections"}
+                    browser_only = EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | {
+                        "agent_connections", AGENT_IMPORT_VERB,
+                    }
                     portal_verb = browser_request and verb in browser_only
                     standard_verb = is_known_verb(verb) or verb in CONFIG_VERBS
                     if not (standard_verb or portal_verb or verb == _PROFILE_PREFETCH_VERB):
@@ -680,6 +717,8 @@ class HttpServer(Server):
                             owner = deepcopy(security.auth.actor)
                             if "write_target" in payload:
                                 write_scope = _portal_write_scope(payload["write_target"], owner)
+                            else:
+                                write_scope = srv.agent_portal_write_scope(owner)
                             if "experience_space" in payload:
                                 experience_space = portal_experience_space(
                                     payload["experience_space"]
@@ -702,25 +741,45 @@ class HttpServer(Server):
                         elif agent_mcp:
                             body = invoke_agent_mcp(
                                 srv.api, verb, payload, security, source_app=source_app,
+                                write_scope=manager.http.write_scope,
                             )
                         elif browser_request:
-                            if verb == "agent_connections":
+                            if verb in {"agent_connections", AGENT_IMPORT_VERB}:
                                 if not (
                                     _loopback_peer(peer)
                                     and _loopback_peer(credentials.peer_address)
                                 ):
                                     raise PermissionDeniedError(message="local browser required")
                                 manager = srv.agent_manager(self.server.server_address)
-                            body = invoke_browser_api(
-                                srv.api,
-                                verb,
-                                payload,
-                                configuration=srv.configuration,
-                                security=security,
-                                write_scope=write_scope,
-                                experience_space=experience_space,
-                                agent_connections=manager,
-                            )
+                            if verb == AGENT_IMPORT_VERB:
+                                if manager is None or manager.http is None:
+                                    raise PermissionDeniedError(
+                                        message="Agent import is unavailable",
+                                    )
+                                body = srv.agent_imports.request(payload, security, write_scope)
+                            else:
+                                body = invoke_browser_api(
+                                    srv.api, verb, payload, configuration=srv.configuration,
+                                    security=security, write_scope=write_scope,
+                                    experience_space=experience_space,
+                                    agent_connections=manager,
+                                )
+                                if verb == "agent_connections" and manager and manager.http:
+                                    body["history_import"] = bool(
+                                        body["availability"] == "ready"
+                                        and srv.agent_imports.matches_scope(write_scope)
+                                    )
+                                    if body["history_import"]:
+                                        import_ids = []
+                                        for client in body["clients"]:
+                                            install_id = (
+                                                client.get("import_target") or client["target"]
+                                            )
+                                            if client["status"] == "connected" and install_id:
+                                                import_ids.append(install_id)
+                                        body["import_jobs"] = srv.agent_imports.latest_jobs(
+                                            import_ids
+                                        )
                         elif verb == _PROFILE_PREFETCH_VERB:
                             if payload != {}:
                                 raise ValidationError("profile prefetch requires an empty object")

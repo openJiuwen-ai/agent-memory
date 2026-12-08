@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Iterable
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
 from jiuwen_memory_entry.local.hosts.codex import codex_home
+from jiuwen_memory_entry.local.sync.access import AccessDenied
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
-from jiuwen_memory_entry.local.sync.readers import _source, markdown_items
+from jiuwen_memory_entry.local.sync.readers import _source, finish_scan, markdown_items
+
+
+def _memory_markdown(root: Path) -> list[Path]:
+    legacy = sorted((root / "memories").glob("*.md"))
+    consolidated = root / "memories_v2" / "memory_summary.md"
+    return [path for path in [*legacy, consolidated] if path.is_file()]
 
 
 class CodexReader:
@@ -25,8 +34,8 @@ class CodexReader:
         db = root / "memories_1.sqlite"
         if db.is_file():
             files.append(_source(db, "fact"))
-        for path in sorted((root / "memories").glob("*.md")):
-            if path.is_file() and path.stat().st_size:
+        for path in _memory_markdown(root):
+            if path.stat().st_size:
                 files.append(_source(path, "fact"))
         if sessions:
             for path in sorted((root / "sessions").rglob("rollout-*.jsonl")):
@@ -108,14 +117,14 @@ def _scan_codex(self, access, *, types, since, limit):
             key = RangeKey(str(root), "fact")
             result.complete.setdefault(key, True)
             try:
-                conn = access.open_sqlite(db, kind="fact")
-                try:
+                with closing(access.open_sqlite(db, kind="fact")) as conn:
                     rows = conn.execute(
                         "SELECT thread_id, source_updated_at, raw_memory FROM stage1_outputs"
                     ).fetchall()
-                finally:
-                    conn.close()
-            except Exception:
+            except AccessDenied:
+                result.complete[key] = False
+                rows = []
+            except (OSError, sqlite3.Error):
                 result.complete[key] = False
                 result.skipped.append((str(db), "sqlite busy or unsupported"))
                 rows = []
@@ -142,46 +151,56 @@ def _scan_codex(self, access, *, types, since, limit):
                     )
                 )
                 count += 1
-        for path in sorted((root / "memories").glob("*.md")):
-            key = RangeKey(str(root), "fact")
-            result.complete.setdefault(key, True)
-            if "fact" not in types:
-                continue
-            items = scan_markdown(
-                access, path, host="codex", kind="fact",
-                collection=path.relative_to(root).as_posix(),
-            )
-            for item in items:
+        if "fact" in types:
+            for path in _memory_markdown(root):
+                key = RangeKey(str(root), "fact")
+                result.complete.setdefault(key, True)
                 if limit is not None and count >= limit:
                     result.complete[key] = False
                     break
-                result.items.append(item)
-                count += 1
+                try:
+                    items = scan_markdown(
+                        access, path, result=result, host="codex", kind="fact",
+                        collection=path.relative_to(root).as_posix(),
+                    )
+                except AccessDenied:
+                    result.complete[key] = False
+                    continue
+                except OSError:
+                    result.complete[key] = False
+                    result.skipped.append((str(path), "memory file unreadable"))
+                    continue
+                available = items if limit is None else items[:limit - count]
+                if len(available) < len(items):
+                    result.complete[key] = False
+                result.items.extend(available)
+                count += len(available)
         if "session_turn" in types:
             for path in sorted((root / "sessions").rglob("rollout-*.jsonl")):
                 key = RangeKey(str(root), "session_turn")
                 result.complete.setdefault(key, True)
-                if since is not None and datetime.fromtimestamp(path.stat().st_mtime) < since:
-                    result.complete[key] = False
-                    continue
                 if limit is not None and count >= limit:
                     result.complete[key] = False
                     continue
-                for item in _rollout_from_text(
-                    access.open_text(path, kind="session_turn"), path.name,
-                    root=str(root),
-                ):
+                try:
+                    if since is not None and datetime.fromtimestamp(path.stat().st_mtime) < since:
+                        result.complete[key] = False
+                        continue
+                    text = access.open_text(path, kind="session_turn")
+                except AccessDenied:
+                    result.complete[key] = False
+                    continue
+                except OSError:
+                    result.complete[key] = False
+                    result.skipped.append((str(path), "session file unreadable"))
+                    continue
+                for item in _rollout_from_text(text, path.name, root=str(root)):
                     if limit is not None and count >= limit:
                         result.complete[key] = False
                         break
                     result.items.append(item)
                     count += 1
-    if access.truncated:
-        for key in list(result.complete):
-            result.complete[key] = False
-    result.skipped.extend(access.skipped)
-    result.skipped.extend((path, "file exceeds 2 MiB") for path in access.truncated)
-    return result
+    return finish_scan(access, result)
 
 
 def _rollout_from_text(text, name, root=""):

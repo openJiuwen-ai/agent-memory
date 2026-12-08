@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-12-03 |
+| 最近一次修订日期 | 2026-12-08 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
 | 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
@@ -1007,7 +1007,8 @@ memory_scene 选择业务策略，调用方通过 profile 选择实例。通用 
 （派生 unit id → 来源 unit id）。来源缺失的派生 unit 由编排层整批共享并记
 `shared_attribution` 降级信号；抽取在落盘前失败抛 `ExtractNotCommittedError`
 （可安全重放），落盘后失败不包装（重放可能重复，按未知处理）。单条输入的原因若为
-`LLMTimeoutError` 或 `LLMServiceError`，直接返回原错误，不额外执行逐条抽取。
+`LLMTimeoutError` 或 `LLMServiceError`，直接返回其错误信息，不额外执行逐条抽取。
+普通与动态抽取仅在生成候选的调用中将模型超时和服务错误的 `during_extraction` 设为 `True`，表示本次派生记忆尚未提交。调用方可据此区分候选生成失败与去重、反思或落盘阶段的错误。
 
 `UnitCommitState` 三态：`COMMITTED` / `FAILED` / `UNKNOWN`。`UNKNOWN` 表示
 「写入已发出但结果未知」，调用方不得假定未提交；后续条目在首个失败后为 `FAILED`。

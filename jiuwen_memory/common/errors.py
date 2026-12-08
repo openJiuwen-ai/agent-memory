@@ -137,16 +137,25 @@ class HealthCheckError(AgentMemoryError):
 
 
 class LLMTimeoutError(AgentMemoryError):
-    """LLM 调用超时——确定性失败，调用方不应重试。
+    """LLM 调用超时。模型适配器不在本次调用内重试。
 
     LLM 契约的统一超时类型（见 common/llm/base.py 的 chat 契约）：各适配器
     必须把自家 SDK 的超时异常转换为本类型后抛出；构建层据此统一做"超时不
     重试"，不再感知具体 SDK 异常（BUG2026092802777：超时叠加重试 = N×timeout）。
+
+    ``during_extraction`` 由构建层在候选抽取阶段设置，表示此次抽取尚未提交派生记忆。
     """
+
+    def __init__(self, *args: object, during_extraction: bool = False) -> None:
+        super().__init__(*args)
+        self.during_extraction = during_extraction
 
 
 class LLMServiceError(AgentMemoryError):
-    """模型服务调用失败；只携带可公开的原因和上游状态，不携带响应正文。"""
+    """模型服务调用失败；只携带可公开的原因和上游状态，不携带响应正文。
+
+    ``during_extraction`` 表示候选抽取阶段失败，本次抽取没有提交派生记忆。
+    """
 
     def __init__(
         self,
@@ -155,8 +164,10 @@ class LLMServiceError(AgentMemoryError):
         response_error: bool = False,
         empty_response: bool = False,
         empty_content: bool = False,
+        during_extraction: bool = False,
     ):
         self.upstream_status = status_code
+        self.during_extraction = during_extraction
         self.empty_response = empty_response
         # 仅标记有 choice 但正文为空；缺失 choices 不允许业务层当作空结果。
         self.empty_content = empty_response and empty_content

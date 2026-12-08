@@ -104,6 +104,8 @@ Evolver.evolve(units, mode):
 其他模式继承父类。装配或 pipeline profile 选择注册名即启用对应 EXTRACT 路径。
 阶段状态只存在于单次调用，不保存在共享 Evolver 上。
 
+普通与动态 EXTRACT 共用 `_extract_step`。此步收到模型超时或服务错误时设置 `during_extraction`，供上层区分候选抽取与后续去重或提交阶段。
+
 ### 隐私保护装配
 
 `privacy_index_builder.py` 在 IndexBuilderProducer 边界包装各 target，先保护完整投影、

@@ -8,8 +8,9 @@ from datetime import datetime
 from pathlib import Path
 
 from jiuwen_memory_entry.local.hosts.workbuddy import detect_workbuddy
+from jiuwen_memory_entry.local.sync.access import AccessDenied
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
-from jiuwen_memory_entry.local.sync.readers import _source, markdown_items
+from jiuwen_memory_entry.local.sync.readers import _source, finish_scan, markdown_items
 
 EXCLUDED = {"SOUL.md", "IDENTITY.md", "AGENTS.md", "models.json", "mcp.json"}
 
@@ -80,58 +81,64 @@ def _scan_workbuddy(self, access, *, types, since, limit):
     count = 0
     for root in access.roots:
         user = root / "USER.md"
-        if user.is_file():
+        if "profile" in types and user.is_file():
             key = RangeKey(str(root), "profile")
             result.complete.setdefault(key, True)
-            if "profile" not in types:
-                result.complete[key] = False
-                result.skipped.append((str(user), "type not authorized"))
-            elif since is not None and datetime.fromtimestamp(user.stat().st_mtime) < since:
-                result.complete[key] = False
-            elif limit is None or count < limit:
-                result.items.append(
-                    ImportItem(
-                        item_id=ItemId(
-                            "profile", user.relative_to(root).as_posix(), "file"
-                        ),
-                        text=access.open_text(user, kind="profile"),
-                        locator="USER.md",
-                        root=str(root),
+            try:
+                if since is not None and datetime.fromtimestamp(user.stat().st_mtime) < since:
+                    result.complete[key] = False
+                elif limit is not None and count >= limit:
+                    result.complete[key] = False
+                else:
+                    result.items.append(
+                        ImportItem(
+                            item_id=ItemId("profile", user.relative_to(root).as_posix(), "file"),
+                            text=access.open_text(user, kind="profile"),
+                            locator="USER.md",
+                            root=str(root),
+                        )
                     )
-                )
-                count += 1
+                    count += 1
+            except AccessDenied:
+                result.complete[key] = False
+            except OSError:
+                result.complete[key] = False
+                result.skipped.append((str(user), "profile file unreadable"))
+        if "daily_log" not in types:
+            continue
         for directory in _memory_dirs(root):
             if not directory.is_dir():
                 continue
             for path in sorted(directory.rglob("*.md")):
-                if path.name in EXCLUDED or not path.stat().st_size:
+                if path.name in EXCLUDED:
                     continue
                 key = RangeKey(str(root), "daily_log")
-                result.complete.setdefault(key, True)
-                if "daily_log" not in types:
+                try:
+                    stat = path.stat()
+                    if not stat.st_size:
+                        continue
+                    result.complete.setdefault(key, True)
+                    if since is not None and datetime.fromtimestamp(stat.st_mtime) < since:
+                        result.complete[key] = False
+                        continue
+                    if limit is not None and count >= limit:
+                        result.complete[key] = False
+                        continue
+                    items = scan_markdown(
+                        access, path, result=result, host="workbuddy", kind="daily_log",
+                        collection=path.relative_to(root).as_posix(),
+                    )
+                except AccessDenied:
                     result.complete[key] = False
-                    result.skipped.append((str(path), "type not authorized"))
                     continue
-                if since is not None and datetime.fromtimestamp(path.stat().st_mtime) < since:
+                except OSError:
                     result.complete[key] = False
+                    result.skipped.append((str(path), "daily log unreadable"))
                     continue
-                if limit is not None and count >= limit:
-                    result.complete[key] = False
-                    continue
-                relative = path.relative_to(root).as_posix()
-                items = scan_markdown(
-                    access, path, host="workbuddy", kind="daily_log",
-                    collection=relative,
-                )
                 for item in items:
                     if limit is not None and count >= limit:
                         result.complete[key] = False
                         break
                     result.items.append(item)
                     count += 1
-    if access.truncated:
-        for key in list(result.complete):
-            result.complete[key] = False
-    result.skipped.extend(access.skipped)
-    result.skipped.extend((path, "file exceeds 2 MiB") for path in access.truncated)
-    return result
+    return finish_scan(access, result)

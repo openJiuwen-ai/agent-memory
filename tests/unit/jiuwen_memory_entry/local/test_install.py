@@ -174,6 +174,19 @@ def test_swarm_rejects_unsupported_capture_before_changing_an_install(home, capt
     assert install_module._find_install(home, "jiuwenswarm") == install
 
 
+def test_connect_rejects_legacy_dsh_terminal_profile(home, tmp_path, monkeypatch):
+    dsh_home = tmp_path / "dsh"
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(dsh_home))
+    terminal = dsh_home / "profiles" / "dsh-tui"
+    terminal.mkdir(parents=True)
+
+    result = connect(home, "dsh", profile="dsh-tui", confirm=lambda _: True)
+
+    assert result.state == "incomplete" and not result.install_id
+    assert "desktop and web" in result.message
+    assert not (terminal / "cordis.patch.yml").exists()
+
+
 def test_connect_merges_host_entries_and_registers_connector(home, tmp_path):
     result = connect(home, "codex", confirm=lambda _text: True)
     assert result.state == "complete", result.message

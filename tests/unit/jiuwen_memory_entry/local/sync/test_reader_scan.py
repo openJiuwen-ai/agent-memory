@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from jiuwen_memory_entry.local.sync.access import SourceAccess
+from jiuwen_memory_entry.local.sync.access import MAX_READ_BYTES, SourceAccess
 from jiuwen_memory_entry.local.sync.grant import new_grant
 from jiuwen_memory_entry.local.sync.model import RangeKey
+from jiuwen_memory_entry.local.sync.readers.codex import CodexReader
 from jiuwen_memory_entry.local.sync.readers.hermes import HermesReader
 from jiuwen_memory_entry.local.sync.readers.workbuddy import WorkBuddyReader
 
@@ -34,6 +38,24 @@ def _hermes_tree(tmp_path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"entry kept in {path.parent}\n", encoding="utf-8")
     return home
+
+
+def test_codex_imports_v2_consolidated_memory_as_existing_facts(tmp_path):
+    v2 = tmp_path / "memories_v2"
+    summaries = v2 / "rollout_summaries"
+    summaries.mkdir(parents=True)
+    (summaries / "one.md").write_text("per-session material", encoding="utf-8")
+    summary = v2 / "memory_summary.md"
+    summary.write_text("# User preferences\n\n- Prefers numbered checklists.\n", encoding="utf-8")
+    reader = CodexReader()
+    access = _access(tmp_path, {"fact"})
+    result = reader.scan(access, types=access.grant.types, since=None, limit=None)
+
+    assert [item.text for item in result.items] == ["Prefers numbered checklists."]
+    assert result.items[0].item_id.collection == "memories_v2/memory_summary.md"
+    assert access.opened == [str(summary)]
+    assert result.complete == {RangeKey(str(tmp_path), "fact"): True}
+    assert [file.path for file in reader.discover(tmp_path, sessions=False)] == [summary]
 
 
 def test_memory_item_id_survives_insertion_and_reorder(tmp_path):
@@ -86,10 +108,10 @@ def test_hermes_reader_accepts_memories_dir_as_root(tmp_path):
 
 def test_hermes_reader_scans_every_profile_from_home_root(tmp_path):
     home = _hermes_tree(tmp_path)
-    database = sqlite3.connect(home / "state.db")
-    database.execute("CREATE TABLE messages (role TEXT, content TEXT, created_at REAL)")
-    database.commit()
-    database.close()
+    with closing(sqlite3.connect(home / "state.db")) as database:
+        database.execute(
+            "CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT, created_at REAL)"
+        )
     types = {"fact", "profile", "session_turn"}
     access = _access(home, types)
     result = HermesReader().scan(
@@ -104,6 +126,61 @@ def test_hermes_reader_scans_every_profile_from_home_root(tmp_path):
         "a Hermes home root still reads its own session database"
     )
     assert str(home / "state.db") in access.opened, "sessions were not read from the home"
+
+
+@pytest.mark.parametrize("time_column", ["timestamp", "created_at"])
+def test_hermes_sessions_pair_messages_inside_the_authorized_database(tmp_path, time_column):
+    home = _hermes_tree(tmp_path / "home #1")
+    database = home / "profiles" / "work" / "state.db"
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, "
+            f"content TEXT, {time_column} REAL, observed INTEGER DEFAULT 0)"
+        )
+        conn.executemany(
+            "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (1, "a", "user", "Question A", 1, 0),
+                (2, "b", "user", "Question B", 2, 0),
+                (3, "c", "assistant", "Orphan answer", 3, 0),
+                (4, "a", "assistant", "Answer A", 4, 0),
+                (5, "b", "tool", "Tool result", 5, 0),
+                (6, "b", "assistant", "Answer B", 6, 0),
+                (7, "a", "user", "Injected observation", 7, 1),
+                (8, "c", "user", "Unanswered question", 8, 0),
+            ],
+        )
+    types = {"session_turn"}
+    access = _access(database, types)
+    result = HermesReader().scan(access, types=frozenset(types), since=None, limit=None)
+    assert access.opened == [str(database)]
+    assert result.complete == {RangeKey(str(database), "session_turn"): True}
+    assert [item.text for item in result.items] == [
+        "user: Question A\nassistant: Answer A",
+        "user: Question B\nassistant: Answer B",
+    ]
+
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("INSERT INTO messages VALUES (9,'b','assistant','Final answer B',9,0)")
+    cutoff = datetime.fromtimestamp(5, UTC)
+    updated = HermesReader().scan(
+        _access(database, types), types=frozenset(types), since=cutoff, limit=1,
+    )
+    assert [item.text for item in updated.items] == ["user: Question B\nassistant: Final answer B"]
+    assert updated.items[0].item_id == result.items[1].item_id
+    assert updated.items[0].occurred_at == datetime.fromtimestamp(9, UTC)
+    assert not updated.complete[RangeKey(str(database), "session_turn")]
+
+
+def test_hermes_unsupported_session_database_is_an_incomplete_scan(tmp_path):
+    database = tmp_path / "state.db"
+    with closing(sqlite3.connect(database)) as conn:
+        conn.execute("CREATE TABLE messages (role TEXT, content TEXT, timestamp REAL)")
+    types = {"session_turn"}
+    result = HermesReader().scan(_access(database, types), types=types, since=None, limit=None)
+    assert not result.items
+    assert result.complete == {RangeKey(str(database), "session_turn"): False}
+    assert len(result.skipped) == 1
 
 
 def test_profile_detection_ignores_ancestor_named_profiles(tmp_path):
@@ -135,3 +212,76 @@ def test_workbuddy_user_and_daily_same_text_are_distinct(tmp_path):
     assert len(result.items) == 2
     assert str(result.items[0].item_id).split("|")[0] != str(result.items[1].item_id).split("|")[0]
     assert all("SOUL" not in str(item.item_id) for item in result.items)
+
+
+@pytest.mark.parametrize(
+    ("reader", "types", "large_name", "small_name"),
+    [
+        (CodexReader, {"fact"}, "memories/a.md", "memories/b.md"),
+        (CodexReader, {"session_turn"}, "sessions/rollout-a.jsonl", "sessions/rollout-b.jsonl"),
+        (HermesReader, {"fact", "profile"}, "memories/MEMORY.md", "memories/USER.md"),
+        (WorkBuddyReader, {"profile", "daily_log"}, "USER.md", "memory/b.md"),
+        (WorkBuddyReader, {"daily_log"}, "memory/a.md", "memory/b.md"),
+    ],
+)
+def test_strict_reader_skips_only_oversize_file(tmp_path, reader, types, large_name, small_name):
+    large = tmp_path / large_name
+    large.parent.mkdir(parents=True, exist_ok=True)
+    large.write_bytes(b"x" * (MAX_READ_BYTES + 1))
+    small = tmp_path / small_name
+    small.parent.mkdir(parents=True, exist_ok=True)
+    if small.suffix == ".jsonl":
+        messages = (
+            ("user", "input_text", "short conversation"),
+            ("assistant", "output_text", "answer"),
+        )
+        events = [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message", "role": role,
+                    "content": [{"type": part, "text": text}],
+                },
+            }
+            for role, part, text in messages
+        ]
+        small.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+        expected = "user: short conversation\nassistant: answer"
+    else:
+        expected = "short memory"
+        small.write_text(expected, encoding="utf-8")
+
+    grant = new_grant([str(tmp_path)], types=types, target_space="init")
+    access = SourceAccess(grant, skip_truncated=True)
+    result = reader().scan(access, types=grant.types, since=None, limit=None)
+    assert [item.text for item in result.items] == [expected]
+    assert result.skipped == [(str(large), "file exceeds 2 MiB")]
+    assert str(small) in access.opened and str(large) not in access.opened
+    assert not all(result.complete.values())
+
+
+@pytest.mark.parametrize(
+    ("reader", "types", "selected", "unselected"),
+    [
+        (HermesReader, {"fact"}, "memories/MEMORY.md", "memories/USER.md"),
+        (HermesReader, {"profile"}, "memories/USER.md", "memories/MEMORY.md"),
+        (WorkBuddyReader, {"profile"}, "USER.md", "memory/daily.md"),
+        (WorkBuddyReader, {"daily_log"}, "memory/daily.md", "USER.md"),
+    ],
+)
+def test_unselected_memory_file_never_affects_scan(tmp_path, reader, types, selected, unselected):
+    path = tmp_path / selected
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("selected memory", encoding="utf-8")
+    access = _access(tmp_path, types)
+    before = reader().scan(access, types=types, since=None, limit=None)
+
+    other = tmp_path / unselected
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text("unselected memory", encoding="utf-8")
+    access = _access(tmp_path, types)
+    after = reader().scan(access, types=types, since=None, limit=None)
+
+    assert after == before
+    assert not after.skipped
+    assert access.opened == [str(path)]

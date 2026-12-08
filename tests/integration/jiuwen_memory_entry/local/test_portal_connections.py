@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from http.cookiejar import CookieJar
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
@@ -253,7 +257,7 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
     with running_http_portal(configs[0]) as selected, running_http_portal(configs[1]) as other:
         status = selected.agents()
         assert status["availability"] == "ready" and status["service_url"] == selected.base
-        assert not status["auto_connect"] and len(status["clients"]) == 7
+        assert not status["auto_connect"] and len(status["clients"]) == 6
         assert other.call("add", {"content": control, "scope": {}})[0] == 200
         cards = selected.perform("scan")
         codex = selected.perform("connect", target=cards["codex", ""]["target"])["codex", ""]
@@ -390,6 +394,253 @@ def test_http_portal_attributes_writes_to_the_authenticated_host(tmp_path, monke
         assert {hit["item"]["unit_id"] for hit in found["items"]} == {
             item["id"] for item in page["items"] if item["system_metadata"]["source_app"] == "codex"
         }
+
+
+@pytest.mark.parametrize("durable", [True, False], ids=["document", "in-memory"])
+def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
+    tmp_path, monkeypatch, durable,
+):
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    (codex / "memories").mkdir(parents=True)
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    source = codex / "memories" / "facts.md"
+    source.write_text("# Facts\n\n- prefers lemon tea\n", encoding="utf-8")
+    config = tmp_path / "portal.yml"
+    memory = document_config(tmp_path / "documents") if durable else {}
+    # The fixture force-stops HTTP, so keep the unrelated Dreaming lease out of the restart.
+    memory.setdefault("globals", {})["memory_consolidation"] = {"enabled": False}
+    config.write_text(yaml.safe_dump({
+        "memory_api": memory,
+        "http": {"agent_write_target": {"space": "", "agent": "main_agent", "session": ""}},
+    }), encoding="utf-8")
+
+    def import_request(browser, action, **fields):
+        status, response = browser.call(
+            "agent_import", {"action": action, "install_id": install_id, **fields}
+        )
+        assert status == 200, response
+        return response
+
+    def completed(browser, job):
+        deadline = time.monotonic() + 20
+        while job["state"] == "running":
+            assert time.monotonic() < deadline, job
+            time.sleep(0.05)
+            job = import_request(browser, "status", job_id=job["job_id"])["job"]
+        return job
+
+    with running_http_portal(config) as browser:
+        assert Browser(browser.base).post("/v1/agent_import", {"action": "options"})[0] == 404
+        card = browser.perform("scan")["codex", ""]
+        card = browser.perform("connect", target=card["target"])["codex", ""]
+        install_id = card["target"]
+        assert browser.agents()["history_import"]
+        options = import_request(browser, "options")
+        assert options["roots"] == [str(codex)]
+        selection = {"source_id": options["source_id"], "types": ["fact"]}
+        preview = import_request(browser, "preview", **selection)
+        assert preview["added"] == 1, preview
+        assert browser.call("list", personal_list(source="codex"))[1]["count"] == 0
+
+        source.write_text("# Facts\n\n- prefers mint tea\n", encoding="utf-8")
+        stale = import_request(browser, "apply", plan_id=preview["plan_id"])["job"]
+        assert completed(browser, stale)["state"] == "changed"
+        assert browser.call("list", personal_list(source="codex"))[1]["count"] == 0
+        source.write_text("# Facts\n\n- prefers mint tea\n- prefers rye bread\n", encoding="utf-8")
+        preview = import_request(browser, "preview", **selection)
+        assert preview["added"] == 2, preview
+        job = import_request(browser, "apply", plan_id=preview["plan_id"])["job"]
+        replay = import_request(browser, "apply", plan_id=preview["plan_id"])["job"]
+        assert replay["job_id"] == job["job_id"]
+        job = completed(browser, job)
+        assert (job["state"], job["added"], job["unprocessed"]) == ("complete", 2, 0), job
+        assert job["created_memories"] == 2, job
+
+        launch = tomllib.loads((codex / "config.toml").read_text(encoding="utf-8"))
+        env = launch["mcp_servers"]["jiuwen-memory"]["env"]
+        token = (Path(env["JIUWEN_MEMORY_HTTP_STATE"]) / "installs" / install_id / "token")
+        headers = {"Authorization": "Bearer " + token.read_text(encoding="utf-8").strip()}
+        status, body = browser.post(
+            "/portal/agent-mcp/add", {"content": "enjoys biking"}, **headers,
+        )
+        assert status == 200, body
+        status, result = browser.call("list", personal_list(source="codex"))
+        assert status == 200 and result["count"] == 3, result
+        assert {item["scope"]["agent"] for item in result["items"]} == {"main_agent"}
+        assert all("Facts" not in memory_content(item) for item in result["items"])
+        status, found = browser.post("/portal/agent-mcp/search", {"query": "mint tea"}, **headers)
+        assert status == 200 and found["items"], found
+        repeat = import_request(browser, "preview", **selection)
+        assert (repeat["added"], repeat["already_imported"]) == (0, 2), repeat
+        assert browser.agents()["import_jobs"][install_id]["job_id"] == job["job_id"]
+        if not durable:
+            imported = next(
+                item for item in result["items"] if "mint tea" in memory_content(item)
+            )
+            status, forgotten = browser.call("delete", {"selector": {
+                "scope": imported["scope"], "unit_ids": [imported["id"]], "mode": "forget",
+            }})
+            assert status == 200, forgotten
+            repeat = import_request(browser, "preview", **selection)
+            assert (repeat["added"], repeat["already_imported"]) == (0, 2), repeat
+        port = urlsplit(browser.base).port
+
+    with running_http_portal(config, port=port) as browser:
+        assert import_request(browser, "status")["job"] == job
+        if not durable:
+            assert browser.call("list", personal_list(source="codex"))[1]["count"] == 0
+            preview = import_request(browser, "preview", **selection)
+            assert (preview["added"], preview["already_imported"]) == (2, 0), preview
+            restored = import_request(browser, "apply", plan_id=preview["plan_id"])["job"]
+            restored = completed(browser, restored)
+            assert (restored["state"], restored["added"], restored["unprocessed"]) == (
+                "complete", 2, 0,
+            ), restored
+            assert browser.call("list", personal_list(source="codex"))[1]["count"] == 2
+            return
+        source.write_text("# Facts\n\n- prefers mint tea\n", encoding="utf-8")
+        preview = import_request(browser, "preview", **selection)
+        assert (preview["added"], preview["already_imported"]) == (0, 1), preview
+        second = import_request(browser, "apply", plan_id=preview["plan_id"])["job"]
+        assert completed(browser, second)["state"] == "complete"
+        assert browser.call("list", personal_list(source="codex"))[1]["count"] == 3
+
+
+def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    hermes = tmp_path / "JIUWEN_HERMES_HOME"
+    work = hermes / "profiles" / "work"
+    for directory, question in ((hermes, "Default profile conversation"), (work, "I prefer tea.")):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "config.yaml").write_text("{}\n", encoding="utf-8")
+        with closing(sqlite3.connect(directory / "state.db")) as conn, conn:
+            conn.execute(
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, "
+                "role TEXT, content TEXT, timestamp REAL)"
+            )
+            conn.executemany("INSERT INTO messages VALUES (?, ?, ?, ?, ?)", [
+                (1, "main", "user", question, 1.0),
+                (2, "other", "assistant", "Orphan reply from another session", 2.0),
+                (3, "main", "assistant", "Got it.", 3.0),
+            ])
+
+    prompts = []
+    produce_memory = False
+
+    class Model(BaseHTTPRequestHandler):
+        def handle_post(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            prompt = data["messages"][-1]["content"]
+            prompts.append(prompt)
+            candidates = []
+            source = re.search(r"(?m)^\[ID: ([^\]\r\n]+)\]", prompt)
+            has_conversation = "I prefer tea." in prompt and "Got it." in prompt
+            if produce_memory and source and has_conversation:
+                candidates.append({
+                    "source_id": source[1], "target": "fact", "tier": "semantic",
+                    "memory_class": "long_term_memory", "confidence": 0.95,
+                    "content": "The user prefers tea.", "tags": ["tea"],
+                })
+            body = json.dumps({"choices": [{"message": {"content": json.dumps(candidates)}}]})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        do_POST = handle_post  # HTTP server method dispatch.
+
+    config = tmp_path / "portal.yml"
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
+        config.write_text(yaml.safe_dump({"memory_api": {
+            "llm": {"default": {"target": "openai", "params": {
+                "llm_base_url": f"http://127.0.0.1:{model.server_port}/v1",
+                "llm_model": "hermes-test", "llm_api_key": "local-test",
+            }}},
+            "extractor": {"default": {"target": "agent_llm", "params": {"llm": "default"}}},
+        }}), encoding="utf-8")
+        worker = Thread(target=model.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with running_http_portal(config) as browser:
+                card = browser.perform("scan")[("hermes", "work")]
+                card = browser.perform("connect", target=card["target"])[("hermes", "work")]
+                install_id = card["target"]
+
+                def request(action, **payload):
+                    status, result = browser.call("agent_import", {
+                        "action": action, "install_id": install_id, **payload,
+                    })
+                    assert status == 200, result
+                    return result
+
+                def apply_plan(plan_id):
+                    job = request("apply", plan_id=plan_id)["job"]
+                    deadline = time.monotonic() + 20
+                    while job["state"] == "running":
+                        assert time.monotonic() < deadline, job
+                        time.sleep(0.05)
+                        job = request("status", job_id=job["job_id"])["job"]
+                    return job
+
+                options = request("options")
+                assert options["roots"] == [str(work / "state.db")]
+                assert options["types"] == ["session_turn"]
+                selection = {"source_id": options["source_id"], "types": ["session_turn"]}
+                preview = request("preview", **selection)
+                assert (preview["added"], preview["skipped"]) == (1, 0), preview
+                assert not prompts, "preview must not call the model"
+                empty = apply_plan(preview["plan_id"])
+                assert (empty["state"], empty["created_memories"], empty["without_output"]) == (
+                    "complete", 0, 1,
+                ), empty
+                repeat_empty = request("preview", **selection)
+                assert (repeat_empty["added"], repeat_empty["previously_without_output"]) == (0, 1)
+                produce_memory = True
+                calls_before = len(prompts)
+                redo = request(
+                    "preview", source_id=options["source_id"], reextract="without_output",
+                )
+                assert (redo["added"], redo["updated"]) == (1, 0), redo
+                assert len(prompts) == calls_before
+                job = apply_plan(redo["plan_id"])
+                assert (job["state"], job["added"]) == ("complete", 1), (
+                    job, config.with_suffix(".log").read_text(encoding="utf-8")[-6500:],
+                )
+                assert job["created_memories"] == 1, job
+                assert any("I prefer tea." in prompt for prompt in prompts)
+                assert all("Default profile conversation" not in prompt for prompt in prompts)
+                assert all("Orphan reply" not in prompt for prompt in prompts)
+                status, memories = browser.call("list", personal_list(source="hermes"))
+                assert status == 200, memories
+                assert [memory_content(item) for item in memories["items"]] == [
+                    "The user prefers tea."
+                ]
+                repeat = request("preview", **selection)
+                assert (repeat["added"], repeat["already_imported"]) == (0, 1), repeat
+
+                produce_memory = False
+                calls_before = len(prompts)
+                redo = request("preview", source_id=options["source_id"], reextract="with_output")
+                assert (redo["added"], redo["updated"]) == (0, 1), redo
+                assert len(prompts) == calls_before
+                job = apply_plan(redo["plan_id"])
+                assert (job["state"], job["created_memories"], job["without_output"]) == (
+                    "complete", 0, 1,
+                ), job
+                assert len(prompts) == calls_before + 1
+                status, memories = browser.call("list", personal_list(source="hermes"))
+                assert status == 200, memories
+                assert [memory_content(item) for item in memories["items"]] == [
+                    "The user prefers tea."
+                ]
+        finally:
+            model.shutdown()
+            worker.join()
 
 
 def test_http_portal_auto_connect_resumes_on_the_same_instance(tmp_path, monkeypatch):
@@ -571,7 +822,7 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
 
     start = browser.agents()
     assert start["availability"] == "ready" and not start["scanned"]
-    assert len(start["clients"]) == 7
+    assert len(start["clients"]) == 6
     assert set(card["status"] for card in start["clients"]) == {"unscanned"}
     route = "/v1/agent_connections"
     # These route and credential checks reject requests before reading their body.
@@ -638,8 +889,10 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
     assert browser.agents()["auto_connect"]
     assert cards["codex", ""]["status"] == "connected"
     assert cards["hermes", "work"]["status"] == "connected"
-    assert len(cards) == 8 and all(c["status"] == "connected" for c in cards.values())
-    for profile in ("desktop", "dsh-tui", "web"):
+    assert len(cards) == 7 and all(c["status"] == "connected" for c in cards.values())
+    assert ("dsh", "dsh-tui") not in cards
+    assert not (profiles / "dsh-tui" / "cordis.patch.yml").exists()
+    for profile in ("desktop", "web"):
         assert (
             cards["dsh", profile]["target"] in (profiles / profile / "cordis.patch.yml").read_text()
         )
@@ -674,7 +927,7 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
     assert fallback_mcp.read_bytes() == fallback_config
 
 
-def test_operator_connects_dsh_terminal_added_after_default_cli_install(service, tmp_path, capsys):
+def test_operator_connects_dsh_web_added_after_default_cli_install(service, tmp_path, capsys):
     home, discovery = service
     profiles = tmp_path / "JIUWEN_DSH_HOME" / "profiles"
     desktop = profiles / "desktop"
@@ -684,9 +937,9 @@ def test_operator_connects_dsh_terminal_added_after_default_cli_install(service,
     capsys.readouterr()
     desktop_patch = (desktop / "cordis.patch.yml").read_bytes()
 
-    terminal = profiles / "dsh-tui"
-    terminal.mkdir()
-    (terminal / "cordis.yml").write_text("[]\n", encoding="utf-8")
+    web = profiles / "web"
+    web.mkdir()
+    (web / "cordis.yml").write_text("[]\n", encoding="utf-8")
     browser = Browser(f"http://127.0.0.1:{discovery.port}")
     assert cli.main(["portal", "--home", str(home.root)]) == 0
     browser.bootstrap(capsys.readouterr().out.strip())
@@ -713,12 +966,12 @@ def test_operator_connects_dsh_terminal_added_after_default_cli_install(service,
     cards = browser.perform("verify", target=desktop_id)
     assert cards["dsh", "desktop"]["status"] == "connected"
     assert token_path.read_bytes() == token and patch_file.read_bytes() == desktop_patch
-    assert cards["dsh", "dsh-tui"]["status"] == "available"
+    assert cards["dsh", "web"]["status"] == "available"
 
-    cards = browser.perform("connect", target=cards["dsh", "dsh-tui"]["target"])
-    terminal_id = cards["dsh", "dsh-tui"]["target"]
-    assert cards["dsh", "dsh-tui"]["status"] == "connected"
-    assert terminal_id != desktop_id and terminal_id in (terminal / "cordis.patch.yml").read_text()
+    cards = browser.perform("connect", target=cards["dsh", "web"]["target"])
+    web_id = cards["dsh", "web"]["target"]
+    assert cards["dsh", "web"]["status"] == "connected"
+    assert web_id != desktop_id and web_id in (web / "cordis.patch.yml").read_text()
     assert (desktop / "cordis.patch.yml").read_bytes() == desktop_patch
 
 

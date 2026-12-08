@@ -136,13 +136,13 @@ def test_unusable_registration_cannot_offer_workbuddy(tmp_path, desktop_releases
     assert not any(r.host == "workbuddy" for r in probe_all(ScanGrant(allowed=True)).results)
 
 
-def test_existing_terminal_and_registered_desktop_are_separate(tmp_path, desktop_releases):
+def test_existing_web_and_registered_desktop_are_separate(tmp_path, desktop_releases):
     root = tmp_path / "JIUWEN_DSH_HOME" / "profiles"
-    (root / "dsh-tui").mkdir(parents=True)
+    (root / "web").mkdir(parents=True)
     results = [r for r in probe_all(ScanGrant(allowed=True)).results if r.host == "dsh"]
-    assert {r.instance["profile"] for r in results} == {"desktop", "dsh-tui"}
+    assert {r.instance["profile"] for r in results} == {"desktop", "web"}
     assert not (root / "desktop").exists()
-    assert [r.instance["profile"] for r in results if r.memory_roots] == ["dsh-tui"]
+    assert [r.instance["profile"] for r in results if r.memory_roots] == ["web"]
 
 
 def test_upgrade_and_missing_version_do_not_hide_clients(tmp_path, desktop_releases):

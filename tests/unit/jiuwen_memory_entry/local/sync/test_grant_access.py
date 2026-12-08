@@ -52,3 +52,22 @@ def test_access_rejects_unauthorized_type(tmp_path):
     with pytest.raises(AccessDenied):
         access.open_text(path, kind="profile")
     assert access.opened == []
+
+
+@pytest.mark.parametrize("skip_truncated", [False, True])
+def test_access_keeps_the_authorized_root_after_directory_replacement(
+    tmp_path, link_directory, skip_truncated,
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "MEMORY.md").write_text("outside memory", encoding="utf-8")
+    grant = new_grant([str(root)], types={"fact"}, target_space="init")
+    root.rmdir()
+    link_directory(outside, root)
+
+    access = SourceAccess(grant, skip_truncated=skip_truncated)
+    with pytest.raises(AccessDenied):
+        access.open_text("MEMORY.md", kind="fact")
+    assert access.opened == []

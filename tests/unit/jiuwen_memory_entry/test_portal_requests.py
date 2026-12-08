@@ -12,7 +12,7 @@ from jiuwen_memory.api import (
     build_dev_authenticator,
     new_request_context,
 )
-from jiuwen_memory_entry.portal.requests import invoke_browser_api
+from jiuwen_memory_entry.portal.requests import invoke_agent_mcp, invoke_browser_api
 
 pytestmark = pytest.mark.unit
 
@@ -47,3 +47,25 @@ def test_project_bound_portal_search_uses_the_verified_space():
     assert arguments["security"].attributes[PERSONAL_PROJECT_SPACE] == "project"
     assert arguments["context"].extensions["personal"]["space"] == "project"
     assert arguments["context"].extensions["personal"]["source"] == "codex"
+
+
+def test_installed_agent_search_uses_the_same_project_as_imports_and_new_writes():
+    scope = Scope(org="local", user="alice", space="project")
+    auth = build_dev_authenticator(identities={
+        "owner": {"actor": {"org": scope.org, "user": scope.user}, "role": "root"},
+    })
+    security = new_request_context(
+        auth.authenticate(Credentials(api_key="owner")),
+        surface=Surface.HTTP,
+        peer="127.0.0.1",
+    )
+    api = Mock()
+    api.search.return_value = {"items": []}
+    invoke_agent_mcp(
+        api, "search", {"query": "shared memory"}, security,
+        source_app="codex", write_scope=scope,
+    )
+
+    arguments = api.search.call_args.kwargs
+    assert arguments["security"].attributes[PERSONAL_PROJECT_SPACE] == scope.space
+    assert arguments["context"].extensions["personal"]["space"] == scope.space

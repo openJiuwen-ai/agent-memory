@@ -1,14 +1,88 @@
-"""Hermes memory files: MEMORY.md facts and USER.md profile entries."""
+"""Hermes memory files and profile-local SQLite conversation history."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from datetime import datetime
+import sqlite3
+from collections.abc import Iterable, Iterator
+from contextlib import closing
+from datetime import UTC, datetime
+from itertools import groupby, islice
+from operator import itemgetter
 from pathlib import Path
 
 from jiuwen_memory_entry.local.hosts.hermes import hermes_home
-from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
-from jiuwen_memory_entry.local.sync.readers import _source, markdown_items
+from jiuwen_memory_entry.local.sync.access import AccessDenied
+from jiuwen_memory_entry.local.sync.model import (
+    ImportItem,
+    ItemId,
+    RangeKey,
+    ScanResult,
+    SourceFile,
+)
+from jiuwen_memory_entry.local.sync.readers import _source, finish_scan, markdown_items
+
+
+def _session_rows(conn: sqlite3.Connection) -> sqlite3.Cursor:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+    time_column = "timestamp" if "timestamp" in columns else "created_at"
+    if not {"session_id", "role", "content", time_column} <= columns:
+        raise ValueError("unsupported Hermes session schema")
+    filters = ["role IN ('user', 'assistant')", "session_id <> ''"]
+    if "observed" in columns:
+        filters.append("COALESCE(observed, 0) = 0")
+    if "_compressed_summary" in columns:
+        filters.append("COALESCE(_compressed_summary, 0) = 0")
+    if {"active", "compacted"} <= columns:
+        filters.append("(COALESCE(active, 1) = 1 OR compacted = 1)")
+    # The interpolated timestamp column and predicates come from constants above.
+    return conn.execute(
+        f"SELECT session_id, rowid, role, content, {time_column} FROM messages "
+        f"WHERE {' AND '.join(filters)} ORDER BY session_id, {time_column}, rowid"
+    )
+
+
+def _turns(rows: sqlite3.Cursor) -> Iterator[tuple[int, str, str, float | None]]:
+    for _, messages in groupby(rows, key=itemgetter(0)):
+        user_id = 0
+        questions: list[str] = []
+        answer = ""
+        answered_at = None
+        for _, row_id, role, content, sent_at in messages:
+            if not isinstance(content, str) or not content.strip():
+                continue
+            text = content.strip()
+            if role == "user":
+                if answer:
+                    yield user_id, "\n".join(questions), answer, answered_at
+                    questions.clear()
+                    answer = ""
+                if not questions:
+                    user_id = row_id
+                questions.append(text)
+            elif questions:
+                answer = text
+                answered_at = sent_at
+        if answer:
+            yield user_id, "\n".join(questions), answer, answered_at
+
+
+def _session_items(
+    rows: sqlite3.Cursor, root: Path, since: datetime | None,
+) -> Iterator[ImportItem]:
+    cutoff = since.astimezone(UTC) if since else None
+    for user_id, question, answer, timestamp in _turns(rows):
+        occurred_at = (
+            datetime.fromtimestamp(float(timestamp), UTC) if timestamp is not None else None
+        )
+        if cutoff is not None and occurred_at is not None and occurred_at < cutoff:
+            continue
+        yield ImportItem(
+            item_id=ItemId("session_turn", "hermes:state.db", f"user:{user_id}"),
+            text=f"user: {question}\nassistant: {answer}",
+            occurred_at=occurred_at,
+            locator=f"state.db#user:{user_id}",
+            root=str(root),
+        )
 
 
 class HermesReader:
@@ -53,24 +127,25 @@ class HermesReader:
         del source, since
         return []
 
+    @staticmethod
+    def scan(access, *, types, since, limit):
+        return _scan_hermes(access, types=types, since=since, limit=limit)
 
-    def scan(self, access, *, types, since, limit):
-        return _scan_hermes(self, access, types=types, since=since, limit=limit)
 
-
-def _scan_hermes(self, access, *, types, since, limit):
-    from jiuwen_memory_entry.local.sync.model import ItemId, RangeKey, ScanResult
+def _scan_hermes(access, *, types, since, limit):
     from jiuwen_memory_entry.local.sync.readers import scan_markdown
 
     result = ScanResult()
     count = 0
     for root in access.roots:
         memories_only = root.name == "memories"
-        directories = (
-            [root]
-            if memories_only
-            else [root / "memories", *sorted((root / "profiles").glob("*/memories"))]
-        )
+        directories = []
+        if root.name != "state.db" and {"fact", "profile"} & types:
+            directories = (
+                [root]
+                if memories_only
+                else [root / "memories", *sorted((root / "profiles").glob("*/memories"))]
+            )
         for directory in directories:
             profile = (
                 directory.parent.name
@@ -78,28 +153,35 @@ def _scan_hermes(self, access, *, types, since, limit):
                 else "default"
             )
             for name, kind in (("MEMORY.md", "fact"), ("USER.md", "profile")):
+                if kind not in types:
+                    continue
                 path = directory / name
                 if not path.is_file():
                     continue
                 key = RangeKey(str(root), kind)
                 result.complete.setdefault(key, True)
-                if kind not in types:
-                    result.complete[key] = False
-                    result.skipped.append((str(path), "type not authorized"))
-                    continue
-                if since is not None and datetime.fromtimestamp(path.stat().st_mtime) < since:
-                    result.complete[key] = False
-                    continue
                 if limit is not None and count >= limit:
                     result.complete[key] = False
                     continue
-                items = scan_markdown(
-                    access,
-                    path,
-                    host="hermes",
-                    kind=kind,
-                    collection=f"{profile}:{'MEMORY' if kind == 'fact' else 'USER'}",
-                )
+                try:
+                    if since is not None and datetime.fromtimestamp(path.stat().st_mtime) < since:
+                        result.complete[key] = False
+                        continue
+                    items = scan_markdown(
+                        access,
+                        path,
+                        result=result,
+                        host="hermes",
+                        kind=kind,
+                        collection=f"{profile}:{'MEMORY' if kind == 'fact' else 'USER'}",
+                    )
+                except AccessDenied:
+                    result.complete[key] = False
+                    continue
+                except OSError:
+                    result.complete[key] = False
+                    result.skipped.append((str(path), "memory file unreadable"))
+                    continue
                 for item in items:
                     if limit is not None and count >= limit:
                         result.complete[key] = False
@@ -107,59 +189,23 @@ def _scan_hermes(self, access, *, types, since, limit):
                     result.items.append(item)
                     count += 1
         if "session_turn" in types and not memories_only:
-            db = root / "state.db"
+            db = root if root.name == "state.db" else root / "state.db"
             key = RangeKey(str(root), "session_turn")
             if db.is_file():
-                result.complete.setdefault(key, True)
-                if since is not None or limit is not None:
-                    result.complete[key] = False
+                result.complete[key] = since is None and limit is None
                 try:
-                    conn = access.open_sqlite(db, kind="session_turn")
-                    try:
-                        rows = conn.execute(
-                            "SELECT rowid, role, content, created_at FROM messages "
-                            "WHERE role IN ('user','assistant') ORDER BY created_at"
-                        ).fetchall()
-                    finally:
-                        conn.close()
-                except Exception as exc:  # noqa: BLE001
+                    remaining = None if limit is None else max(0, limit - count)
+                    with closing(access.open_sqlite(db, kind="session_turn")) as conn:
+                        turns = _session_items(_session_rows(conn), root, since)
+                        items = list(islice(turns, remaining))
+                except AccessDenied:
                     result.complete[key] = False
-                    result.skipped.append((str(db), type(exc).__name__))
-                    rows = []
-                pending = ""
-                pending_id = ""
-                for rowid, role, content, created in rows:
-                    text = str(content or "").strip()
-                    if not text:
-                        continue
-                    when = datetime.fromtimestamp(float(created)) if created else None
-                    if since is not None and when is not None and when < since:
-                        continue
-                    if role == "user":
-                        pending = text
-                        pending_id = str(rowid)
-                    elif pending:
-                        if limit is not None and count >= limit:
-                            result.complete[key] = False
-                            break
-                        result.items.append(
-                            ImportItem(
-                                item_id=ItemId(
-                                    "session_turn", "hermes:state.db",
-                                    f"{pending_id}:{rowid}",
-                                ),
-                                text=f"user: {pending}\nassistant: {text}",
-                                occurred_at=when,
-                                locator=f"state.db#{rowid}",
-                                root=str(root),
-                            )
-                        )
-                        count += 1
-                        pending = ""
-                        pending_id = ""
-        if access.truncated:
-            for key in list(result.complete):
-                result.complete[key] = False
-    result.skipped.extend(access.skipped)
-    result.skipped.extend((path, "file exceeds 2 MiB") for path in access.truncated)
-    return result
+                except (OSError, sqlite3.Error, ValueError, OverflowError, TypeError) as exc:
+                    result.complete[key] = False
+                    result.skipped.append(
+                        (str(db), f"Hermes session read failed: {type(exc).__name__}")
+                    )
+                else:
+                    result.items.extend(items)
+                    count += len(items)
+    return finish_scan(access, result)

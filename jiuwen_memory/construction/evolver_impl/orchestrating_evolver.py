@@ -36,6 +36,8 @@ from typing import NamedTuple
 
 from jiuwen_memory.common.errors import (
     ConflictError,
+    LLMServiceError,
+    LLMTimeoutError,
     MissingShardPlacementError,
     RelocationInProgressError,
     ValidationError,
@@ -2033,7 +2035,18 @@ class OrchestratingEvolver(Evolver):
         self, units: list[MemoryUnit], context: ExtractContext | None
     ) -> list[MemoryUnit]:
         """只调用 Extractor 产出候选；不在抽取阶段隐藏路由、标注或持久化。"""
-        extracted = self._extractor.extract(units, context=context)
+        try:
+            extracted = self._extractor.extract(units, context=context)
+        except (LLMTimeoutError, TimeoutError) as exc:
+            raise LLMTimeoutError(*exc.args, during_extraction=True) from exc
+        except LLMServiceError as exc:
+            error = LLMServiceError(
+                exc.upstream_status, empty_response=exc.empty_response,
+                empty_content=exc.empty_content, during_extraction=True,
+            )
+            error.args = exc.args
+            error.retryable = exc.retryable
+            raise error from exc
         logger.info("%s: EXTRACT extractor returned %d units", type(self).__name__, len(extracted))
         return extracted
 

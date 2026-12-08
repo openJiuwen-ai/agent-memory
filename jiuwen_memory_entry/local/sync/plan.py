@@ -23,6 +23,8 @@ class SyncPlan:
     writes: dict[str, str] = field(default_factory=dict)
     deletes: frozenset[str] = frozenset()
     created_at: float = 0.0
+    pending_only: bool = False
+    read_issues: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.plan_id:

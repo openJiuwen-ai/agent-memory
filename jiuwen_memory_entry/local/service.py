@@ -68,13 +68,13 @@ from jiuwen_memory_entry.local.hooks import (  # noqa: E402
     RecallExecutor,
     RecallRequest,
 )
-from jiuwen_memory_entry.local.maintenance import claim_secret  # noqa: E402
 from jiuwen_memory_entry.local.hosts.registry import HOSTS, HostSpec  # noqa: E402
 from jiuwen_memory_entry.local.install import (  # noqa: E402
     _install_dir,
     _read_record,
     effective_capture,
 )
+from jiuwen_memory_entry.local.maintenance import claim_secret  # noqa: E402
 from jiuwen_memory_entry.local.profile import project_profile_context  # noqa: E402
 from jiuwen_memory_entry.local.scan import (  # noqa: E402
     SCAN_CHECK_EVERY,
@@ -743,7 +743,7 @@ class _LocalHttpServer(HttpServer):
                 from jiuwen_memory_entry.local.sync.access import SourceAccess
                 from jiuwen_memory_entry.local.sync.engine import SyncEngine
                 from jiuwen_memory_entry.local.sync.ledger import SyncLedger
-                from jiuwen_memory_entry.local.sync.model import SyncReport
+                from jiuwen_memory_entry.local.sync.plan import PLANS, PlanChanged, SyncPlan
                 from jiuwen_memory_entry.local.sync.readers import READERS
 
                 reader_factory = READERS.get(install.host)
@@ -767,8 +767,6 @@ class _LocalHttpServer(HttpServer):
                     )
                     return
                 if body.get("plan_id"):
-                    from jiuwen_memory_entry.local.sync.plan import PLANS
-
                     plan = PLANS.get(str(body["plan_id"]))
                     if plan is None:
                         handler.send(
@@ -804,37 +802,7 @@ class _LocalHttpServer(HttpServer):
                         receipt_epoch=self._service.api.receipt_epoch,
                         grant_check=self._service.sync_grant_check(install, grant),
                     )
-                    report = SyncReport()
                     reader = reader_factory()
-                    if plan is not None and hasattr(reader, "scan"):
-                        from jiuwen_memory_entry.local.sync.plan import (
-                            PlanChanged,
-                            diff_plan,
-                        )
-
-                        try:
-                            preview = engine.run_scan(
-                                security,
-                                install,
-                                reader,
-                                SourceAccess(grant),
-                                grant,
-                                dry_run=True,
-                                since=since,
-                                limit=int(body["limit"]) if body.get("limit") else None,
-                            )
-                        except PlanChanged as exc:
-                            logger.warning("sync plan changed during scan: %s", exc)
-                            raise
-                        try:
-                            diff_plan(plan, preview.writes, frozenset(preview.deletes))
-                        except PlanChanged as exc:
-                            handler.send(
-                                409,
-                                {"error": str(exc), "changed": True},
-                                request_id=request_id,
-                            )
-                            return
                     if not hasattr(reader, "scan"):
                         handler.send(
                             400,
@@ -842,25 +810,28 @@ class _LocalHttpServer(HttpServer):
                             request_id=request_id,
                         )
                         return
-                    report = engine.run_scan(
-                        security,
-                        install,
-                        reader,
-                        SourceAccess(grant),
-                        grant,
-                        dry_run=bool(body.get("dry_run", False)),
-                        since=since,
-                        limit=int(body["limit"]) if body.get("limit") else None,
-                    )
+                    try:
+                        report = engine.run_scan(
+                            security,
+                            install,
+                            reader,
+                            SourceAccess(grant),
+                            grant,
+                            dry_run=bool(body.get("dry_run", False)),
+                            since=since,
+                            limit=int(body["limit"]) if body.get("limit") else None,
+                            plan=plan,
+                        )
+                    except PlanChanged as exc:
+                        handler.send(
+                            409, {"error": str(exc), "changed": True}, request_id=request_id
+                        )
+                        return
                 finally:
                     ledger.close()
                 if plan is not None:
-                    from jiuwen_memory_entry.local.sync.plan import PLANS
-
                     PLANS.pop(plan.plan_id)
                 if body.get("dry_run"):
-                    from jiuwen_memory_entry.local.sync.plan import PLANS, SyncPlan
-
                     plan = PLANS.put(
                         SyncPlan(
                             install_id=install.install_id,

@@ -25,7 +25,6 @@ if TYPE_CHECKING:
 
 _CODEX_MARKERS = ("config.toml", "auth.json", "sessions", "memories")
 _HERMES_MARKERS = ("memories", "config.yaml", "state.db")
-_HERMES_PROFILE_MARKERS = ("memories", "config.yaml")
 _WORKBUDDY_MARKERS = (
     "USER.md",
     "SOUL.md",
@@ -38,7 +37,7 @@ _WORKBUDDY_MARKERS = (
 _LONG_TERM_TYPES = {
     "codex": ("fact",),
     "hermes": ("fact", "profile"),
-    "workbuddy": ("profile", "fact", "daily_log"),
+    "workbuddy": ("profile", "daily_log"),
 }
 _NO_USER_INSTANCE = {
     "config_root": "",
@@ -181,10 +180,18 @@ def _present(view: PathView, base: Path, names: tuple[str, ...]) -> tuple[Path, 
     return tuple(found)
 
 
-def _memories_root(view: PathView, base: Path) -> tuple[str, ...]:
-    """``base/memories`` as a Hermes instance's own source root; empty when absent."""
+def _hermes_sources(view: PathView, base: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Keep the existing memory root and grant access to this profile's database file."""
     memories = base / "memories"
-    return (str(memories.resolve()),) if view.is_dir(memories) else ()
+    database = base / "state.db"
+    types = _importable("hermes")
+    memory_types = tuple(kind for kind in types if kind != "session_turn")
+    roots = (str(memories.resolve()),) if memory_types and view.is_dir(memories) else ()
+    offered = memory_types if roots else ()
+    # Do not offer a database symlink pointing to a different profile.
+    if "session_turn" in types and view.is_file(database) and database.resolve() == database:
+        return (*roots, str(database)), (*offered, "session_turn")
+    return roots, offered
 
 
 def _recognized(
@@ -284,7 +291,7 @@ def _probe_hermes(view: PathView) -> list[ProbeResult]:
     root = _visible_dir(view, home)
     if root is None:
         return []
-    importable = _importable("hermes")
+    memory_roots, importable = _hermes_sources(view, root)
     results = [
         _recognized(
             "hermes",
@@ -292,22 +299,26 @@ def _probe_hermes(view: PathView) -> list[ProbeResult]:
             root,
             importable,
             _present(view, home, _HERMES_MARKERS),
-            _memories_root(view, home),
+            memory_roots,
         )
     ]
-    profiles = home / "profiles"
+    profiles = root / "profiles"
     if view.is_dir(profiles):
         for directory in view.list_dir(profiles):
-            if not view.is_dir(directory):
+            # Hermes reserves the default identity for the root configuration.
+            if directory.name == "default" or not view.is_dir(directory):
                 continue
-            found = _present(view, directory, _HERMES_PROFILE_MARKERS)
+            if directory.resolve() != directory:
+                continue
+            found = _present(view, directory, _HERMES_MARKERS)
             if found:
+                memory_roots, importable = _hermes_sources(view, directory)
                 results.append(
                     ProbeResult(
                         host="hermes",
                         instance=_hermes_instance(profile=directory.name),
                         evidence=tuple(str(path) for path in found),
-                        memory_roots=_memories_root(view, directory),
+                        memory_roots=memory_roots,
                         importable=importable,
                         state="found",
                     )

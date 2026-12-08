@@ -13,6 +13,7 @@ from jiuwen_memory.api import assemble
 from jiuwen_memory.common.errors import LLMServiceError, LLMTimeoutError
 from jiuwen_memory.common.security.request_context import internal_context
 from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.construction.evolver_impl.orchestrating_evolver import OrchestratingEvolver
 from jiuwen_memory.construction.extractor_impl.agent_llm_extractor import AgentLlmExtractor
 from jiuwen_memory.control.executor import ExecutorLane
 from tests.support.scoped_authenticator import ScopedAuthenticator
@@ -147,7 +148,8 @@ def test_two_runtimes_do_not_share_degrade_counters() -> None:
 
 
 @pytest.mark.parametrize("timeout", [
-    LLMTimeoutError("model timed out"), LLMServiceError(401), LLMServiceError(503),
+    LLMTimeoutError("model timed out"), TimeoutError("model timed out"),
+    LLMServiceError(), LLMServiceError(401), LLMServiceError(429), LLMServiceError(503),
 ])
 def test_single_infer_model_error_releases_lock_without_repeating_extract(
     monkeypatch, timeout,
@@ -157,14 +159,33 @@ def test_single_infer_model_error_releases_lock_without_repeating_extract(
     try:
         monkeypatch.setattr(api._engine._evolver._extractor, "extract", extract)
         options = {"security": _security(), "system_metadata": {"infer": "true"}}
-        with pytest.raises(type(timeout)) as caught:
+        expected = LLMTimeoutError if isinstance(timeout, TimeoutError) else type(timeout)
+        with pytest.raises(expected) as caught:
             api.add("第一轮", _SCOPE, **options)
-        assert caught.value is timeout
+        assert caught.value.during_extraction
+        assert caught.value.__cause__ is timeout
+        if isinstance(timeout, LLMServiceError):
+            assert str(caught.value) == str(timeout)
+            assert caught.value.upstream_status == timeout.upstream_status
+            assert caught.value.retryable == timeout.retryable
         assert extract.call_count == 1
         assert "merge_fallback" not in api._engine.write_signals.counters()
 
         assert api.add("下一轮", _SCOPE, **options) == []
         assert extract.call_count == 2
+    finally:
+        api.close()
+
+
+@pytest.mark.parametrize("error", [LLMTimeoutError("commit timed out"), LLMServiceError(503)])
+def test_commit_model_error_is_not_marked_as_an_extraction_failure(monkeypatch, error) -> None:
+    monkeypatch.setattr(AgentLlmExtractor, "extract", Mock(return_value=[]))
+    monkeypatch.setattr(OrchestratingEvolver, "_commit_candidates", Mock(side_effect=error))
+    api = assemble()
+    try:
+        with pytest.raises(type(error)) as caught:
+            api.add("会话", _SCOPE, security=_security(), system_metadata={"infer": "true"})
+        assert caught.value is error and not caught.value.during_extraction
     finally:
         api.close()
 

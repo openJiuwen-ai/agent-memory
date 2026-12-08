@@ -243,7 +243,7 @@ def test_default_dsh_install_covers_both_scanned_profiles(home, connect, tmp_pat
     )
     report = _report(
         _found("dsh", {"config_root": home_dir, "profile": "desktop"}),
-        _found("dsh", {"config_root": home_dir, "profile": "dsh-tui"}),
+        _found("dsh", {"config_root": home_dir, "profile": "web"}),
     )
 
     assert candidates(home, report, ScanGrant(allowed=True)) == []
@@ -394,7 +394,7 @@ def test_successful_connect_marks_pending_sync(home, connect, tmp_path):
         memory_roots=(),
     )
     nothing = _found(
-        "dsh", {"config_root": str(tmp_path / "dsh"), "profile": "dsh-tui"}, importable=()
+        "dsh", {"config_root": str(tmp_path / "dsh"), "profile": "web"}, importable=()
     )
     grant = change_scan_grant(ScanGrant(), allowed=True)
     save_scan_grant(home, grant)

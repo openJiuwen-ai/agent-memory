@@ -54,7 +54,6 @@ def test_catalog_before_and_after_scan(home, tmp_path, monkeypatch):
     assert base == [
         ("codex", ""),
         ("dsh", "desktop"),
-        ("dsh", "dsh-tui"),
         ("dsh", "web"),
         ("hermes", "default"),
         ("workbuddy", "community"),
@@ -68,9 +67,8 @@ def test_catalog_before_and_after_scan(home, tmp_path, monkeypatch):
     assert all(c["status"] == "missing" and not c["target"] for c in client_cards(snapshot, []))
     (tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop").mkdir(parents=True)
     snapshot = portal_agents.run_action(home, "scan", "")["snapshot"]
-    desktop, terminal, web = [c for c in client_cards(snapshot, []) if c["host"] == "dsh"]
+    desktop, web = [c for c in client_cards(snapshot, []) if c["host"] == "dsh"]
     assert desktop["status"] == "available" and desktop["target"] and not desktop["hooks"]
-    assert terminal["status"] == "missing" and not terminal["target"]
     assert web["status"] == "missing" and not web["target"]
     assert not read_snapshot(home) and not (home.root / "scan.json").exists()
     assert not list(home.installs_dir.glob("*/install.json"))
@@ -299,9 +297,32 @@ def test_legacy_shared_dsh_install_cannot_disconnect_a_sibling():
     cards = [c for c in client_cards({}, [both]) if c["host"] == "dsh"]
     assert [(c["variant"], c["status"], c["target"], c["verify_target"]) for c in cards] == [
         ("desktop", "unverified", None, "old-dsh"),
-        ("dsh-tui", "unverified", None, "old-dsh"),
         ("web", "unverified", None, "old-dsh"),
     ]
+
+
+def test_catalog_hides_legacy_dsh_terminal_without_splitting_its_install():
+    old = Installation(
+        "old-dsh", "dsh", "old-dsh", Scope(org="local", agent="dsh"), "default",
+        state=STATE_CONNECTED, instance=InstanceRef("dsh", "/dsh"),
+        entries=[{"value": {"profile": "desktop"}}, {"value": {"profile": "dsh-tui"}}],
+    )
+    terminal = replace(
+        old, install_id="old-terminal", instance=InstanceRef("dsh", "/other", profile="dsh-tui"),
+    )
+    snapshot = {"instances": [
+        {"host": "dsh", "instance": {"config_root": "/dsh", "profile": "dsh-tui"}},
+    ]}
+
+    cards = [c for c in client_cards(snapshot, [old, terminal]) if c["host"] == "dsh"]
+
+    assert [(c["variant"], c["status"], c["target"]) for c in cards] == [
+        ("desktop", "unverified", None),
+        ("web", "missing", None),
+    ]
+    assert cards[0]["verify_target"] == "old-dsh"
+    assert cards[0]["import_target"] == "old-dsh"
+    assert "import_target" not in cards[1]
 
 
 @pytest.mark.parametrize("custom_home", [False, True])
@@ -480,7 +501,7 @@ def test_legacy_dsh_single_profile_remains_independent_after_disconnect(tmp_path
                       entries=[], disconnected_profiles=("desktop",))
     snapshot = {"instances": [
         {"host": "dsh", "instance": {"profile": p, "config_root": str(tmp_path)}}
-        for p in ("desktop", "dsh-tui")
+        for p in ("desktop", "web")
     ]}
     rows = [c for c in client_cards(snapshot, [removed]) if c["host"] == "dsh"]
-    assert [row["status"] for row in rows] == ["disconnected", "available", "missing"]
+    assert [row["status"] for row in rows] == ["disconnected", "available"]

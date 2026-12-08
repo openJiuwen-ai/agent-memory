@@ -4,35 +4,94 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from pathlib import Path
 
+import zstandard
+
 from jiuwen_memory_entry.local.hosts.dsh import dsh_home
+from jiuwen_memory_entry.local.sync.access import AccessDenied
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
-from jiuwen_memory_entry.local.sync.readers import _source
+from jiuwen_memory_entry.local.sync.readers import _source, finish_scan
 
 _VERSION = re.compile(r"session\.v(\d+)\.jsonl\.zstd$")
+_MAX_SESSION_BYTES = 16 * 1024 * 1024
+_COMPRESSED_CHUNK_BYTES = 256
 
 
-def _text(event: dict) -> str:
-    payload = event.get("payload") if isinstance(event.get("payload"), dict) else event
+def _decompress_session(decompressor, data: bytes) -> bytes:
+    # DSH appends independent frames after the header. Check the end of each
+    # frame so a partially written tail cannot count as a complete scan.
+    raw = bytearray()
+    frame = decompressor.decompressobj()
+    for offset in range(0, len(data), _COMPRESSED_CHUNK_BYTES):
+        # Small inputs bound how much output can accumulate between checks.
+        chunk = data[offset:offset + _COMPRESSED_CHUNK_BYTES]
+        while chunk:
+            if frame.eof:
+                frame = decompressor.decompressobj()
+            raw.extend(frame.decompress(chunk))
+            if len(raw) > _MAX_SESSION_BYTES:
+                raise ValueError("decompressed DSH session exceeds 16 MiB")
+            chunk = frame.unused_data
+    if not frame.eof:
+        raise ValueError("incomplete DSH compression frame")
+    return bytes(raw)
+
+
+def _text(payload: dict) -> str:
     for key in ("text", "content", "message"):
         value = payload.get(key)
+        if isinstance(value, dict):
+            value = value.get("text") or value.get("content")
         if isinstance(value, str) and value.strip():
             return value.strip()
-        if isinstance(value, dict):
-            nested = value.get("text") or value.get("content")
-            if isinstance(nested, str) and nested.strip():
-                return nested.strip()
         if isinstance(value, list):
-            parts = [
-                str(item.get("text", "")) for item in value
-                if isinstance(item, dict) and item.get("text")
-            ]
-            if parts:
-                return "\n".join(parts).strip()
+            parts = []
+            for item in value:
+                if not isinstance(item, dict) or item.get("type", "text") != "text":
+                    continue
+                part = item.get("text")
+                if isinstance(part, str) and part.strip():
+                    parts.append(part)
+            text = "\n".join(parts).strip()
+            if text:
+                return text
     return ""
+
+
+def _turns(raw: bytes) -> Iterator[str]:
+    user = ""
+    assistant = ""
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            data = event.get("data")
+            payload = data if isinstance(data, dict) else event
+        if kind == "user/message":
+            source = payload.get("source") or event.get("source")
+            if isinstance(source, dict):
+                source = source.get("kind")
+            if isinstance(source, str) and source.lower() in {"user", "human", "external"}:
+                user = _text(payload)
+                assistant = ""
+        elif kind in ("assistant/message", "assistant/final", "assistant"):
+            assistant = _text(payload) or assistant
+        elif kind == "turn/end":
+            if user and assistant:
+                yield f"user: {user}\nassistant: {assistant}"
+            user = ""
+            assistant = ""
+    if user and assistant:
+        yield f"user: {user}\nassistant: {assistant}"
 
 
 class DshReader:
@@ -59,77 +118,35 @@ class DshReader:
         if match is None or match.group(1) != "4":
             version = match.group(1) if match else "unknown"
             raise ValueError(f"unsupported DSH session format v{version}")
-        try:
-            import zstandard
-        except ImportError as exc:
-            raise RuntimeError("需要安装 JiuwenMemory[local] (zstandard)") from exc
-        raw = zstandard.ZstdDecompressor().decompress(
-            source.path.read_bytes(), max_output_size=16 * 1024 * 1024
-        )
-        items: list[ImportItem] = []
+        raw = _decompress_session(zstandard.ZstdDecompressor(), source.path.read_bytes())
         collection = source.path.as_posix()
-        user = ""
-        assistant = ""
-        for line in raw.decode("utf-8", errors="replace").splitlines():
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            kind = str(event.get("type", ""))
-            payload = event.get("payload") if isinstance(event.get("payload"), dict) else event
-            if kind == "user/message":
-                source_value = str(
-                    payload.get("source") or event.get("source") or ""
-                ).lower()
-                if source_value not in {"user", "human", "external"}:
-                    continue
-                user = _text(event)
-            elif kind in {"assistant/message", "assistant/final", "assistant"}:
-                assistant = _text(event)
-            elif kind == "turn/end":
-                if user and assistant:
-                    items.append(
-                        ImportItem(
-                            kind="session_turn",
-                            text=f"user: {user}\nassistant: {assistant}",
-                            source_key=f"dsh:{collection}#turn:{len(items)}",
-                            locator=f"{collection}#{len(items) + 1}",
-                        )
-                    )
-                user = ""
-                assistant = ""
-        if user and assistant:
-            items.append(
-                ImportItem(
-                    kind="session_turn",
-                    text=f"user: {user}\nassistant: {assistant}",
-                    source_key=f"dsh:{collection}#turn:{len(items)}",
-                    locator=f"{collection}#{len(items) + 1}",
-                )
+        return [
+            ImportItem(
+                kind="session_turn",
+                text=text,
+                source_key=f"dsh:{collection}#turn:{turn}",
+                locator=f"{collection}#{turn + 1}",
             )
-        return items
+            for turn, text in enumerate(_turns(raw))
+        ]
+
+    @staticmethod
+    def scan(access, *, types, since, limit):
+        return _scan_dsh(access, types=types, since=since, limit=limit)
 
 
-    def scan(self, access, *, types, since, limit):
-        return _scan_dsh(self, access, types=types, since=since, limit=limit)
-
-
-def _scan_dsh(self, access, *, types, since, limit):
+def _scan_dsh(access, *, types, since, limit):
     from jiuwen_memory_entry.local.sync.model import ItemId, RangeKey, ScanResult
 
     result = ScanResult()
     if "session_turn" not in types:
         return result
+    decompressor = zstandard.ZstdDecompressor()
     count = 0
     for root in access.roots:
         for path in sorted((root / "sessions").glob("*/session-*/session.v*.jsonl.zstd")):
             key = RangeKey(str(root), "session_turn")
             result.complete.setdefault(key, True)
-            if since is not None and datetime.fromtimestamp(path.stat().st_mtime) < since:
-                result.complete[key] = False
-                continue
             if limit is not None and count >= limit:
                 result.complete[key] = False
                 continue
@@ -139,17 +156,28 @@ def _scan_dsh(self, access, *, types, since, limit):
                 result.skipped.append((str(path), "unsupported DSH session version"))
                 continue
             try:
-                import zstandard
-            except ImportError:
+                if since is not None and datetime.fromtimestamp(path.stat().st_mtime) < since:
+                    result.complete[key] = False
+                    continue
+                truncated_before = len(access.truncated)
+                data = access.open_bytes(path, kind="session_turn")
+                if len(access.truncated) != truncated_before:
+                    result.complete[key] = False
+                    continue
+            except AccessDenied:
                 result.complete[key] = False
-                result.skipped.append((str(path), "zstandard is not installed"))
+                continue
+            except OSError:
+                result.complete[key] = False
+                result.skipped.append((str(path), "session file unreadable"))
                 continue
             try:
-                raw = zstandard.ZstdDecompressor().decompress(
-                    access.open_bytes(path, kind="session_turn"),
-                    max_output_size=16 * 1024 * 1024,
-                )
-            except Exception:
+                raw = _decompress_session(decompressor, data)
+            except ValueError as exc:
+                result.complete[key] = False
+                result.skipped.append((str(path), str(exc)))
+                continue
+            except zstandard.ZstdError:
                 result.complete[key] = False
                 result.skipped.append((str(path), "cannot decompress"))
                 continue
@@ -158,56 +186,17 @@ def _scan_dsh(self, access, *, types, since, limit):
             # wrong turns. ``collection`` keeps same-named files in other session
             # directories apart.
             collection = path.relative_to(root).as_posix()
-            turn = 0
-            user = ""
-            assistant = ""
-            for line in raw.decode("utf-8", errors="replace").splitlines():
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                kind = str(event.get("type", ""))
-                payload = event.get("payload") if isinstance(event.get("payload"), dict) else event
-                if kind == "user/message":
-                    source_value = str(
-                        payload.get("source") or event.get("source") or ""
-                    ).lower()
-                    if source_value in {"user", "human", "external"}:
-                        user = _text(event)
-                elif kind in {"assistant/message", "assistant/final", "assistant"}:
-                    assistant = _text(event)
-                elif kind == "turn/end" and user and assistant:
-                    if limit is not None and count >= limit:
-                        result.complete[key] = False
-                        break
-                    result.items.append(
-                        ImportItem(
-                            item_id=ItemId("session_turn", collection, f"turn:{turn}"),
-                            text=f"user: {user}\nassistant: {assistant}",
-                            locator=f"{collection}#{turn + 1}",
-                            root=str(root),
-                        )
-                    )
-                    turn += 1
-                    count += 1
-                    user = assistant = ""
-            turn_ready = bool(user and assistant)
-            within_limit = limit is None or count < limit
-            if turn_ready and within_limit:
+            for turn, text in enumerate(_turns(raw)):
+                if limit is not None and count >= limit:
+                    result.complete[key] = False
+                    break
                 result.items.append(
                     ImportItem(
                         item_id=ItemId("session_turn", collection, f"turn:{turn}"),
-                        text=f"user: {user}\nassistant: {assistant}",
+                        text=text,
                         locator=f"{collection}#{turn + 1}",
                         root=str(root),
                     )
                 )
                 count += 1
-    if access.truncated:
-        for key in list(result.complete):
-            result.complete[key] = False
-    result.skipped.extend(access.skipped)
-    result.skipped.extend((path, "file exceeds 2 MiB") for path in access.truncated)
-    return result
+    return finish_scan(access, result)
