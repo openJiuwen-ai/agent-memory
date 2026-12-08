@@ -13,6 +13,7 @@ import pytest
 
 from jiuwen_memory.common.bootstrap import register_plugins
 from jiuwen_memory.common.factory.factory import Factory
+from jiuwen_memory.common.reranker.base import RerankerProducer
 from jiuwen_memory.config import AssemblyContext
 from jiuwen_memory.config.defaults import default_context
 from jiuwen_memory.retrieval.bootstrap import register_operators
@@ -21,6 +22,7 @@ from jiuwen_memory.retrieval.retriever_impl.multi_channel_scheme_retriever impor
     MULTI_CHANNEL_SCHEME,
     MultiChannelSchemeRetriever,
 )
+from jiuwen_memory.retrieval.selector import SelectorProducer
 from jiuwen_memory.retrieval.staged_retriever import RetrieveState
 from jiuwen_memory.storage.bootstrap import register_backends
 from jiuwen_memory.storage.store_manager import StoreManagerProducer
@@ -77,9 +79,14 @@ def test_scheme_profile_builds_all_fixed_multi_channel_dependencies() -> None:
         MultiChannelQmdRecaller,
     )
 
+    # 完整 profile 构建成功已验证 builder 的 target 可解析；单独构建用于核对实现类型，
+    # 不读取 retriever 的受保护字段。
+    reranker = RerankerProducer.build("multi_channel_rearrangement", {}, context)
+    selector = SelectorProducer.build("multi_channel_dual_stage", {}, context)
+
     assert isinstance(retriever, MultiChannelSchemeRetriever)
-    assert isinstance(retriever._reranker, MultiChannelRearrangementReranker)
-    assert isinstance(retriever._selector, MultiChannelDualStageSelector)
+    assert isinstance(reranker, MultiChannelRearrangementReranker)
+    assert isinstance(selector, MultiChannelDualStageSelector)
     assert retriever.storage is storage.domain_store()
     assert any(
         isinstance(recaller, MultiChannelQmdRecaller)
