@@ -798,6 +798,16 @@ class LLMAbstractor(Abstractor):
 @AbstractorProducer.register("llm")
 def _build(config):
     reject_deprecated_llm_attempt_keys(config, "abstractor")
+    prompts_data = config.get("prompts")
+    from jiuwen_memory.config.config_source import ConfigSourceProducer
+
+    # 与 build_kernel 注入的 default ConfigSource 共享，使 prompts.abstract.* 可运行时切换
+    config_source = ConfigSourceProducer.get_cached("default")
+    registry = (
+        PromptRegistry.from_dict(prompts_data, config_source=config_source)
+        if prompts_data
+        else PromptRegistry(config_source=config_source)
+    )
     return LLMAbstractor(
         llm=LlmProducer.dep(config, default="echo"),
         feature_extractor=FeatureExtractorProducer.dep(config, default="keyword"),
@@ -810,4 +820,5 @@ def _build(config):
         max_attempts=config.get("abstractor_max_attempts", 3),
         retry_backoff_ms=config.get("abstractor_retry_backoff", 1000),
         importance_category_map=importance_category_map_from_config(config),
+        prompt_registry=registry,
     )

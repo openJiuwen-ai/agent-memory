@@ -86,6 +86,15 @@ globals:
 #     episodic: "事件变化时替换旧记忆，输出 JSON {decision, existing_id, reason}"
 #   reflect:
 #     default: "对候选记忆做一致性反思，必要时修正 content"
+#   # CONSOLIDATE 升华归纳（llm 抽象器）的自定义 system prompt：配置后整段替换内置的
+#   # summary / pattern / portrait 三段文本；未配置或空白回退内置。前提是抽象器选 llm
+#   # 实现（abstractor: { default: llm }），默认的 concat 不调模型、不读这段。
+#   # 必须自带 JSON 输出契约，否则解析失败、该组产出为空（只记 warning）。
+#   abstract:
+#     default: |
+#       你是记忆归纳器。业务规则：……（每条产物必须以 [ORDER-1] 开头）。
+#       Output ONLY a JSON array:
+#       [{"target": "summary", "content": "...", "evidence": "...", "confidence": 0.9}]
 
 # 启用动态四步：把默认 evolver 的 target 改为 dynamic（与 orchestrating 平级）。
 # 可选 target：

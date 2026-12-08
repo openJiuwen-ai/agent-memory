@@ -21,10 +21,12 @@ _D = "default"
 # 默认 prompts 段（顶层 ``prompts``）：按 phase/key 命名引用。metadata 只写 key，
 # 运行时由 PromptRegistry 按 key 查文本。这里给出空骨架——具体 prompt 由用户在 yml
 # 里覆盖；空 dict 表示该 phase 下无可用 prompt（consolidate/reflect 步会回退到规则）。
+# ``abstract`` 是 CONSOLIDATE 升华归纳的整段 system prompt（llm 抽象器），空时回退内置文本。
 _PROMPTS_DEFAULT: dict[str, dict[str, str]] = {
     "extract": {},
     "consolidate": {},
     "reflect": {},
+    "abstract": {},
 }
 
 

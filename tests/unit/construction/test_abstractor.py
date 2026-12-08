@@ -188,3 +188,36 @@ def test_custom_abstract_prompt_hot_switch_via_config_source():
 
     assert [messages[0].content for messages in llm.calls] == ["第一版规则", "第二版规则"]
     assert PHASE_ABSTRACT == "abstract"
+
+
+def test_abstractor_assembly_wires_custom_prompt_from_config():
+    """yml prompts.abstract.default 经装配注入演进器实际使用的抽象器。"""
+    from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel
+    from jiuwen_memory.common.factory.factory import Factory
+    from jiuwen_memory.config import Config
+    from jiuwen_memory.construction.evolver_impl.orchestrating_evolver import (
+        OrchestratingEvolver,
+    )
+    from tests.support.whitebox import private
+
+    built = []
+    with Factory.observe_builds(built.append):
+        kernel = _build_kernel(
+            config=Config.from_dict(
+                {
+                    "abstractor": {"default": "llm"},
+                    "prompts": {"abstract": {"default": _CUSTOM_PROMPT}},
+                }
+            )
+        )
+    try:
+        abstractors = [value for value in built if isinstance(value, LLMAbstractor)]
+        evolvers = [value for value in built if type(value) is OrchestratingEvolver]
+        assert abstractors, "默认抽象器按配置装配成 llm"
+        registry = private(abstractors[0], "_prompts")
+        assert registry.get(PHASE_ABSTRACT, "default") == _CUSTOM_PROMPT
+        assert evolvers and all(
+            private(evolver, "_abstractor") is abstractors[0] for evolver in evolvers
+        ), "演进器必须使用同一个注入了自定义提示词的抽象器"
+    finally:
+        kernel.close()
