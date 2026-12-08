@@ -142,6 +142,7 @@ exclude = [
 ]
 
 [tool.setuptools.package-data]
+"jiuwen_memory.construction" = ["prompts.yaml"]
 "jiuwen_memory_adapter.continuity" = ["skills/*/SKILL.md"]
 "jiuwen_memory_entry.portal" = [
     "index.html", "video.js", "video.css", "video-preview.js", "assets/agent-*.png", "assets/agent-logos-NOTICE.txt",
