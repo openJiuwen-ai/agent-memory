@@ -338,11 +338,12 @@ class LLMAbstractor(Abstractor):
                     group_target.value,
                     len(candidates),
                 )
-            except Exception:
+            except Exception as exc:
                 logger.warning(
-                    "Abstractor: LLM group failed (target=%s, %d units), skipping",
+                    "Abstractor: LLM group failed (target=%s, %d units), skipping: %s",
                     group_target.value,
                     len(group_units),
+                    type(exc).__name__,
                 )
                 # 失败隔离：单个 group 失败不影响其余
                 continue
@@ -584,11 +585,28 @@ class LLMAbstractor(Abstractor):
             message_role_of(u).casefold() in _NON_USER_SOURCE_ROLES for u in units
         )
 
-        # 过滤 confidence < min_confidence，构建 AbstractionCandidate
+        # 过滤 confidence < min_confidence，构建 AbstractionCandidate。
+        # 自定义提示词下模型可能返工：单条坏元素只跳过该条，不连坐同组合法产物。
         candidates = []
         for item in items:
-            confidence = float(item.get("confidence", 0.0))
+            if not isinstance(item, dict):
+                logger.warning(
+                    "Abstractor: skipping non-object candidate (%s)", type(item).__name__,
+                )
+                continue
+            try:
+                confidence = float(item.get("confidence", 0.0))
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Abstractor: skipping candidate with invalid confidence (%s)",
+                    type(item.get("confidence")).__name__,
+                )
+                continue
             if confidence < self._min_confidence:
+                continue
+            content = item.get("content", "")
+            if not isinstance(content, str) or not content.strip():
+                logger.warning("Abstractor: skipping candidate without usable content")
                 continue
 
             target_str = item.get("target", target.value)
@@ -603,7 +621,7 @@ class LLMAbstractor(Abstractor):
             candidates.append(
                 AbstractionCandidate(
                     target=parsed_target,
-                    content=item.get("content", ""),
+                    content=content,
                     source_unit_ids=[u.id for u in units],
                     confidence=confidence,
                     evidence=item.get("evidence", ""),
@@ -625,6 +643,14 @@ class LLMAbstractor(Abstractor):
                     },
                     visible_memory_unit_ids=[unit.id for unit in units],
                 ),
+            )
+
+        if items and not candidates:
+            logger.warning(
+                "Abstractor: group parsed %d items but produced no usable candidates "
+                "(target=%s); check the prompt's JSON output contract",
+                len(items),
+                target.value,
             )
 
         return candidates

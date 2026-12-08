@@ -89,12 +89,15 @@ globals:
 #   # CONSOLIDATE 升华归纳（llm 抽象器）的自定义 system prompt：配置后整段替换内置的
 #   # summary / pattern / portrait 三段文本；未配置或空白回退内置。前提是抽象器选 llm
 #   # 实现（abstractor: { default: llm }），默认的 concat 不调模型、不读这段。
-#   # 必须自带 JSON 输出契约，否则解析失败、该组产出为空（只记 warning）。
+#   # 必须自带 JSON 输出契约，否则解析失败、该组产出为空（只记 warning）。输入侧每个
+#   # 来源以 u1..uN 编号，带 [ROLE: ...] 的行是说话人、正文可能包在 <message_content>
+#   # 里。可省略 target，省略时按本组类型（summary/pattern/portrait）回填；显式写
+#   # "summary" 会把三组都降级成摘要。
 #   abstract:
 #     default: |
 #       你是记忆归纳器。业务规则：……（每条产物必须以 [ORDER-1] 开头）。
 #       Output ONLY a JSON array:
-#       [{"target": "summary", "content": "...", "evidence": "...", "confidence": 0.9}]
+#       [{"content": "[ORDER-1] ...", "evidence": "...", "confidence": 0.9}]
 
 # 启用动态四步：把默认 evolver 的 target 改为 dynamic（与 orchestrating 平级）。
 # 可选 target：

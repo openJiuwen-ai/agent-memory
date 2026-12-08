@@ -190,6 +190,26 @@ def test_custom_abstract_prompt_hot_switch_via_config_source():
     assert PHASE_ABSTRACT == "abstract"
 
 
+def test_custom_abstract_prompt_isolates_malformed_items():
+    """单条坏元素只跳过该条，不连坐同组合法产物（自定义契约下的常见输入）。"""
+    llm = ScriptedLLM(
+        [
+            json.dumps(
+                [
+                    {"content": "合法归纳", "evidence": "e", "confidence": 0.9},
+                    "说明文字",
+                    {"content": "置信度非法", "confidence": "high"},
+                ]
+            )
+        ]
+    )
+    abst = _make_abstractor(llm, _custom_registry(_CUSTOM_PROMPT))
+
+    products = abst.abstract([create_test_unit("s1", "已有记忆")])
+
+    assert [unit.content for unit in products] == ["合法归纳"]
+
+
 def test_abstractor_assembly_wires_custom_prompt_from_config():
     """yml prompts.abstract.default 经装配注入演进器实际使用的抽象器。"""
     from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel
@@ -216,6 +236,9 @@ def test_abstractor_assembly_wires_custom_prompt_from_config():
         assert abstractors, "默认抽象器按配置装配成 llm"
         registry = private(abstractors[0], "_prompts")
         assert registry.get(PHASE_ABSTRACT, "default") == _CUSTOM_PROMPT
+        assert private(registry, "_config_source") is not None, (
+            "运行时替换要求挂上装配期 ConfigSource"
+        )
         assert evolvers and all(
             private(evolver, "_abstractor") is abstractors[0] for evolver in evolvers
         ), "演进器必须使用同一个注入了自定义提示词的抽象器"

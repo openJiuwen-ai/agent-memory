@@ -40,7 +40,8 @@ warning、整组跳过，用户看不到报错。因此示例配置必须显式�
 
 1. 自定义文本**不绕开**两条既有护栏：批内含 `message_role` 时前置的 F16 权威归因段；
    输入全为 `assistant` / `tool` 原话时硬拦 `portrait` 产物（这两条在
-   `_llm_abstract_once` / `_parse_llm_response` 之后执行，位置不变）。
+   `_llm_abstract_once` / `_parse_llm_response` 之后执行，位置不变）。归因前缀是软规则，
+   自定义文本与它矛盾时模型可能听后者——硬护栏仍生效，运营文本须与前缀一致。
 2. 提示词文本只来自 yml / `ConfigSource`，不写进 `MemoryUnit` metadata（与动态抽取
    F02 决策 7 一致）。
 3. `prompts.consolidate` 已被 `DynamicEvolver` 的去重判定占用，升华提示词另开 phase
@@ -84,7 +85,8 @@ system prompt，三路分组共用；`PromptRegistry` 按 `phase=abstract + key=
 
 - 单测（`tests/unit/construction/test_abstractor.py`）：注入自定义文本后，模型收到的
   system prompt 就是该文本（用记录完整 messages 的脚本化 LLM 断言）；未配置 / 空白
-  时回退三条内置文本；批内含 `message_role` 时 F16 前缀仍在自定义文本之前；`target`
+  时回退三条内置文本；批内含 `message_role` 时 F16 前缀仍在自定义文本之前；单条坏元素
+  （非对象、置信度非数值、无正文）只跳过该条，不连坐同组合法产物；`target`
   缺省回退到本组目标、`confidence` 过滤等既有解析行为不变。
 - 装配测：`_build_kernel(Config.from_dict({... "prompts": {"abstract": {"default": ...}},
   "abstractor": {"default": "llm"}, ...}))`，断言演进器使用的是同一个注入了自定义提示词的
@@ -103,5 +105,6 @@ system prompt，三路分组共用；`PromptRegistry` 按 `phase=abstract + key=
 - 分路自定义（summary / pattern / portrait 各一条）未做，出现只改某一路的需求时再加。
 - `concat` 与 `skill` 抽象器不接受自定义提示词（前者无 LLM，后者按技能归纳自有链路）。
 - 自定义文本丢失 JSON 契约时产物为空且只记 warning，本次不增加响应校验或失败上报。
-- 一次注入覆盖全部三路分组，模型侧不再区分「总结 / 模式 / 画像」的措辞差异，产物
-  的目标类型由代码按分组回填。
+- 一次注入覆盖全部三路分组，模型侧不再区分「总结 / 模式 / 画像」的措辞差异；产物目标
+  类型只在模型**省略** `target` 时由代码按分组回填，显式给出则照用——所以示例契约
+  刻意省略 `target`，写成 `"summary"` 会把三组都降级成摘要。

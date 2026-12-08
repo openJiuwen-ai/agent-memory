@@ -27,7 +27,7 @@ _BUSINESS_RULE_PROMPT = """\
 Summarize the memories below. Business rule: EVERY content must start with the literal
 prefix "[ORDER-1] ".
 Output ONLY a JSON array, no markdown fences:
-[{"target": "summary", "content": "[ORDER-1] ...", "evidence": "...", "confidence": 0.9}]
+[{"content": "[ORDER-1] ...", "evidence": "...", "confidence": 0.9}]
 """
 
 pytestmark = [

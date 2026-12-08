@@ -119,7 +119,7 @@ def default_config_dict() -> dict[str, Any]:
             # 无默认影子索引端口时跳过装配。
             "watch_document": True,
         },
-        # 顶层 prompts 段：按 phase（consolidate/reflect）→ key → prompt 文本。
+        # 顶层 prompts 段：按 phase（extract/consolidate/reflect/abstract）→ key → prompt 文本。
         # 与 globals 同级，由 AssemblyContext 抽取到 globals["prompts"] 供
         # PromptRegistry 加载。metadata 只引用 key，不内联 prompt 文本。
         "prompts": _PROMPTS_DEFAULT,
