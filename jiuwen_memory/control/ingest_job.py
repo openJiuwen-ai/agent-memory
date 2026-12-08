@@ -20,6 +20,7 @@ from jiuwen_memory.common.ingest_cancellation import (
 from jiuwen_memory.common.type_def import MemoryUnit, Scope
 
 from .base import ControlOperator
+from .types import MemoryListResult
 
 INGEST_JOB_PREFIX = "ing_"
 IngestTask = Callable[[], list[MemoryUnit]]
@@ -35,6 +36,21 @@ class IngestCancellation:
 # Private execution context: never supplied through metadata or public write arguments.
 ingest_cancellation: ContextVar[IngestCancellation | None] = ContextVar(
     "ingest_cancellation", default=None
+)
+
+
+@dataclass(frozen=True)
+class ForgetAccess:
+    """请求内绑定到一个 Scope 的授权操作，控制层不持有身份或鉴权器。"""
+
+    recent: Callable[[int], MemoryListResult]
+    search_ids: Callable[[str, int], list[str]]
+    get: Callable[[str], MemoryUnit]
+    delete: Callable[[list[str]], list[str]]
+
+
+ingest_forget: ContextVar[Callable[[Scope], ForgetAccess] | None] = ContextVar(
+    "ingest_forget", default=None
 )
 
 

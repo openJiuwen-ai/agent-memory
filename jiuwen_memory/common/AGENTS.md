@@ -93,6 +93,9 @@ privacy_rule_ids / privacy_categories 诊断摘要，客户端不可赋值。私
 
 ## 行为铁律
 
+`type_def/memory.py` 的 `DIALOGUE_DUPLICATE_IDS` 是个人对话近期原文专用的内核保留键，
+不允许从外部写入或随原文传播到派生记忆。沿用现有系统元数据列表编码。
+
 视频 ASR 另支持 `asr.token_plan` 同步 DashScope 协议，复用本地音轨分段，段长最多 290 秒；
 JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统一返回视频相对时间。
 有转写文字但无有效时间戳必须失败，不伪造覆盖全段的时间。旧 OpenAI 默认 600 秒分段不变，

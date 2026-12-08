@@ -49,6 +49,10 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 
 ## 模块地图
 
+个人对话的显式遗忘由 write_ops.py 为非委托用户绑定当前 Scope 的 `ForgetAccess`。
+读取和删除回调分别经过 list/search/get 与 delete 的 PEP 和审计。写入授权不能替代删除授权。
+候选选择、调用 Evolver 和清理上下文由控制层编排，接口层不接收 Evolver。
+
 `runtime_configuration.py` 提供公开的 `sdk_continuity_runtime_identity` 配置检查辅助，
 只返回规范 Registry 路径与有效配置摘要；不构造 runtime、Store 或锁，不暴露 Config/SecretValue。
 

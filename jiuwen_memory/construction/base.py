@@ -29,6 +29,7 @@ from jiuwen_memory.common.type_def.memory import MemoryUnit
 
 if TYPE_CHECKING:
     from jiuwen_memory.construction.appraiser import Appraisal
+    from jiuwen_memory.construction.message_role import DialogueActions
 
 
 class OperatorType(str, Enum):
@@ -85,3 +86,5 @@ class ExtractContext:
     appraisal: Appraisal | None = None
     # Authorized destinations for transient Team source units.
     collective_destinations: dict[str, str] | None = None
+    # 请求内反馈通道，只接受本批已授权的完整原文。
+    dialogue: DialogueActions | None = None

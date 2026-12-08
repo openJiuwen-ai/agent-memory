@@ -23,7 +23,12 @@ from jiuwen_memory.construction.common import (
     reject_deprecated_llm_attempt_keys,
 )
 from jiuwen_memory.construction.extractor import Extractor, ExtractorProducer
-from jiuwen_memory.construction.message_role import filter_effective_units, is_procedural_units
+from jiuwen_memory.construction.message_role import (
+    DialogueActions,
+    InvalidDialogueAction,
+    filter_effective_units,
+    is_procedural_units,
+)
 from jiuwen_memory.construction.prompt_guard import (
     CONTENT_MAX_UNIT_CHARS,
     chunk_unit,
@@ -93,6 +98,12 @@ class DynamicLLMExtractor(Extractor):
         self._llm.health()
         self._fallback.health()
 
+    def supports_dialogue(self, units: list[MemoryUnit]) -> bool:
+        if any(parse_prompt_strategies(u.system_metadata, EXTRACT_PROMPT_PREFIX) for u in units):
+            # 子类可自定义响应协议，只有内置实现解析对话动作。
+            return self.__class__ is DynamicLLMExtractor and self._helper.supports_dialogue(units)
+        return self._fallback.supports_dialogue(units)
+
     def extract(
         self,
         units: list[MemoryUnit],
@@ -126,6 +137,8 @@ class DynamicLLMExtractor(Extractor):
             seen.add(strategy)
             try:
                 built = self._extract_strategy(accepted, context, strategy, prompt_key)
+            except InvalidDialogueAction:
+                raise
             except Exception as exc:
                 strategy_metadata = {"strategy": strategy, "prompt_key": prompt_key}
                 logger.warning(
@@ -149,13 +162,15 @@ class DynamicLLMExtractor(Extractor):
         response: str,
         sources: list[MemoryUnit],
         strategy: str,
+        *,
+        dialogue: DialogueActions | None = None,
     ) -> list[MemoryUnit]:
         """解析一次策略响应并转换为下游统一消费的 MemoryUnit 列表。
 
         默认实现按 JSON 解析。metadata prompt 负责约束响应格式；子类可解析任意内部
         结构，但必须在本方法边界内完成到 ``list[MemoryUnit]`` 的转换。
         """
-        candidates = self._parse_json_candidates(response, sources, strategy)
+        candidates = self._parse_json_candidates(response, sources, strategy, dialogue)
         return self._helper.build_units(candidates, sources)
 
     def _extract_strategy(
@@ -202,12 +217,17 @@ class DynamicLLMExtractor(Extractor):
             f"strategy: {strategy}\n{source_text}"
             + (f"\n{context_block}" if context_block else "")
         )
+        dialogue = context.dialogue if context and self.__class__ is DynamicLLMExtractor else None
+        if dialogue:
+            prompt += dialogue.prompt({unit.id: unit for unit in units}, self._prompts)
         response = self._helper.call_llm_with_retry(
             [
                 ChatMessage(role="system", content=prompt),
                 ChatMessage(role="user", content=user_text),
             ]
         )
+        if dialogue:
+            return self.parse_response(response, units, strategy, dialogue=dialogue)
         return self.parse_response(response, units, strategy)
 
     def _parse_json_candidates(
@@ -215,8 +235,11 @@ class DynamicLLMExtractor(Extractor):
         response: str,
         sources: list[MemoryUnit],
         strategy: str,
+        dialogue: DialogueActions | None = None,
     ) -> list[ExtractionCandidate]:
         items = self._helper.parse_llm_response(response)
+        if dialogue:
+            items = dialogue.separate(items, {unit.id: unit for unit in sources})
         candidates = self._helper.build_candidates(items, sources)
         for candidate in candidates:
             candidate.metadata[EXTRACTION_STRATEGY_KEY] = strategy
@@ -227,19 +250,10 @@ class DynamicLLMExtractor(Extractor):
 def _build(config):
     """装配 DynamicLLMExtractor；PromptRegistry 挂接共享 ConfigSource 以支持 prompt 晚绑定。"""
     reject_deprecated_llm_attempt_keys(config, "extractor")
-    prompts_data = config.get("prompts")
-    from jiuwen_memory.config.config_source import ConfigSourceProducer
-
-    config_source = ConfigSourceProducer.get_cached("default")
-    registry = (
-        PromptRegistry.from_dict(prompts_data, config_source=config_source)
-        if prompts_data
-        else PromptRegistry(config_source=config_source)
-    )
     return DynamicLLMExtractor(
         llm=LlmProducer.dep(config, default="echo"),
         fallback=ExtractorProducer.dep(config, "fallback", default="keyword"),
-        prompt_registry=registry,
+        prompt_registry=PromptRegistry.from_config(config),
         min_confidence=config.get("extractor_min_confidence", 0.5),
         max_attempts=config.get("extractor_max_attempts", 3),
         retry_backoff_ms=config.get("extractor_retry_backoff", 1000),

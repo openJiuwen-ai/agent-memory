@@ -29,7 +29,7 @@ import uuid
 from collections.abc import Callable
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 
@@ -44,6 +44,7 @@ from jiuwen_memory.common.errors import (
 from jiuwen_memory.common.experience import UtilityStore
 from jiuwen_memory.common.ingest_cancellation import IngestCancelled, check_ingest_cancelled
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
+from jiuwen_memory.common.llm.json_response import parse_json_response
 from jiuwen_memory.common.log import (
     get_logger,
     metadata_for_log,
@@ -51,6 +52,7 @@ from jiuwen_memory.common.log import (
     scope_for_log,
 )
 from jiuwen_memory.common.schema_property import is_schema_property_unit
+from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL
 from jiuwen_memory.common.security.privacy.base import privacy_operation
 from jiuwen_memory.common.trace import TraceLevel, trace_annotate, trace_event, traced
 from jiuwen_memory.common.type_def import (
@@ -76,7 +78,7 @@ from jiuwen_memory.common.type_def import (
 )
 from jiuwen_memory.common.type_def.chat import ChatMessage
 from jiuwen_memory.common.type_def.filter import FilterClause, FilterOp
-from jiuwen_memory.common.type_def.memory import ROUTE_CTX_KEY, Segment
+from jiuwen_memory.common.type_def.memory import DIALOGUE_DUPLICATE_IDS, ROUTE_CTX_KEY, Segment
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.config.document_flag import resolve_index_builder_default
 from jiuwen_memory.construction.abstractor import Abstractor, AbstractorProducer
@@ -150,6 +152,7 @@ from jiuwen_memory.construction.hierarchy_composer import (
 from jiuwen_memory.construction.index_builder import IndexBuilder, IndexBuilderProducer
 from jiuwen_memory.construction.layer_annotator import LayerAnnotator, LayerAnnotatorProducer
 from jiuwen_memory.construction.message_role import (
+    DialogueActions,
     fence_role_content,
     filter_effective_units,
     format_role_line,
@@ -157,6 +160,8 @@ from jiuwen_memory.construction.message_role import (
     ingest_sort_key,
     message_role_of,
 )
+from jiuwen_memory.construction.prompt_guard import truncate_unit_content
+from jiuwen_memory.construction.prompt_registry import PHASE_FORGET, PromptRegistry
 from jiuwen_memory.construction.prompt_strategy import copy_consolidation_prompts
 from jiuwen_memory.construction.router import (
     RouteContext,
@@ -197,6 +202,12 @@ _GROUPED_SOURCES: ContextVar[dict[str, list[str]] | None] = ContextVar(
 )
 
 
+# 仅在个人对话分段提交期间记录 NOOP。与落盘回执分开，避免把重复项算作本批新增。
+_DIALOGUE_DUPLICATES: ContextVar[dict[str, set[str] | None] | None] = ContextVar(
+    "dialogue_duplicates", default=None,
+)
+
+
 def _mark_persist_started() -> None:
     """标记本批已有派生记忆进入落盘阶段；此前失败才可安全重放。"""
     flag = _PERSIST_STARTED.get()
@@ -226,9 +237,8 @@ of an existing memory.
 
 Output ONLY a JSON object with:
 - "decision": "add" | "update" | "supersede" | "noop"
-- "existing_id": the short reference shown as [Memory ID: eN] that this update or supersede
-  targets;
-  use null for "add" and "noop"
+- "existing_id": the [Memory ID: eN] reference for "update", "supersede" or the memory
+  covering the candidate for "noop". Use null for "add".
 - "reason": brief explanation (one sentence)
 
 Decision rules:
@@ -260,8 +270,8 @@ fences.
 Each entry:
 - "candidate_id": the cN reference (the value after [ and before ])
 - "decision": "add" | "update" | "supersede" | "noop"
-- "existing_id": the exact eN reference that this update or supersede targets; use null
-  for "add" and "noop"
+- "existing_id": the exact eN reference in this candidate's block for "update",
+  "supersede" or the memory covering the candidate for "noop". Use null for "add".
 - "reason": brief explanation (one sentence)
 
 Decision rules:
@@ -398,9 +408,11 @@ class OrchestratingEvolver(Evolver):
         dedup_medium_similarity: float = 0.7,
         dedup_high_similarity: float = 1.0,
         dedup_extract: bool = True,
+        prompt_registry: PromptRegistry | None = None,
         privacy=None,
     ) -> None:
         self._extractor = extractor
+        self._prompts = prompt_registry or PromptRegistry()
         self._privacy = privacy
         self._abstractor = abstractor
         self._associator = associator
@@ -891,6 +903,9 @@ class OrchestratingEvolver(Evolver):
                     (unit, score) for unit, score in hits
                     if unit.id == target.id and same_scope(unit.scope, target.scope)
                 )
+            elif decision == DedupDecision.NOOP and _DIALOGUE_DUPLICATES.get() is not None:
+                # 未给出有效重复目标时，不能把最高分命中当成被重复的记忆。
+                best_unit = None
             self._trace_decision(candidate, decision, best_unit, best_score, "llm")
             noop_count += self._apply_decision(
                 candidate,
@@ -1248,6 +1263,16 @@ class OrchestratingEvolver(Evolver):
                 result.updated_ids.append(existing_unit.id)
 
         elif decision == DedupDecision.NOOP:
+            links = _DIALOGUE_DUPLICATES.get()
+            if links is not None:
+                for source_id in candidate.provenance:
+                    if existing_unit is None or existing_unit.scope != candidate.scope:
+                        # 任一重复项无法归属时，整条混合原文都不能作为后续抽取的参考。
+                        links[source_id] = None
+                        continue
+                    targets = links.setdefault(source_id, set())
+                    if targets is not None:
+                        targets.add(existing_unit.id)
             # 判为重复：把命中的已有条目 id 记入 duplicate_ids，读取方（评价算子的
             # finalize）据此记复现。重复结论没有有效的已有条目时不填、记警告——
             # 不用相似度最高的召回条目代替，避免误记复现（§2.2）。
@@ -1445,6 +1470,9 @@ class OrchestratingEvolver(Evolver):
             targets: dict[str, MemoryUnit] = {}
             decision = self._llm_dedup_decide(candidate, hit_units, targets=targets)
             target = targets.get(candidate.id)
+            if (decision == DedupDecision.NOOP and target is None
+                    and _DIALOGUE_DUPLICATES.get() is not None):
+                return decision, None, 0.0
             if target is not None:
                 best_unit, best_score = next(
                     (unit, score) for unit, score in hit_units
@@ -1471,13 +1499,16 @@ class OrchestratingEvolver(Evolver):
         references: dict[str, MemoryUnit],
         decision: DedupDecision,
     ) -> MemoryUnit | None:
-        if decision not in (DedupDecision.UPDATE, DedupDecision.SUPERSEDE):
+        if decision == DedupDecision.NOOP:
+            if _DIALOGUE_DUPLICATES.get() is None:
+                return None
+        elif decision not in (DedupDecision.UPDATE, DedupDecision.SUPERSEDE):
             return None
         raw_reference = payload.get("existing_id")
         if raw_reference is None and len(references) == 1:
             return next(iter(references.values()))
         target = _resolve_dedup_reference(raw_reference, references, "e")
-        if target is None:
+        if target is None and decision != DedupDecision.NOOP:
             raise ValueError("modification requires a listed existing_id")
         return target
 
@@ -1887,6 +1918,31 @@ class OrchestratingEvolver(Evolver):
         for unit_id in unit_ids:
             self._message_store.delete(scope, messages_key(unit_id))
 
+    def forget_context(self, forgotten: list[MemoryUnit]) -> None:
+        """Retire raw context without cascading to independent indexed siblings."""
+        if not forgotten or self._recent_originals_limit <= 0:
+            return
+        scope = forgotten[0].scope
+        sources: set[str] = set()
+        for unit in forgotten:
+            if unit.scope == scope:
+                sources.update(unit.provenance)
+        targets = {unit.id for unit in forgotten if unit.scope == scope}
+        for message in self._list_messages(scope):
+            duplicate_ids = message.system_metadata.get(DIALOGUE_DUPLICATE_IDS, [])
+            if message.scope != scope:
+                continue
+            linked = message.id in sources or (
+                isinstance(duplicate_ids, list) and not targets.isdisjoint(duplicate_ids)
+            )
+            if (
+                linked
+                and message.lifecycle == LifecycleState.ACTIVE
+                and message.system_metadata.get(AUTHOR_PRINCIPAL) == f"user:{scope.user}"
+            ):
+                message.lifecycle = LifecycleState.FORGOTTEN
+                self._message_store.update(scope, messages_key(message.id), dumps(message))
+
     def _persist_and_maintain_messages(self, units: list[MemoryUnit]) -> list[MemoryUnit]:
         """一次扫描完成原文维护：取最近 N 条 → 写入本轮 → 淘汰超出的旧原文。
 
@@ -1910,29 +1966,44 @@ class OrchestratingEvolver(Evolver):
             # 再被删除；经验 profile 用本参数关闭原文维护（轨迹由评价算子存为轨迹
             # 记录，§2.2）。
             return []
-        scope = units[0].scope
+        historical = self._message_history(units[0].scope)
+        recent = self._recent_messages(units, historical)
+        self._store_messages(units, historical)
+        return recent
+
+    def _message_history(self, scope: Scope) -> list[MemoryUnit]:
+        if self._recent_originals_limit <= 0:
+            return []
         try:
-            historical = self._list_messages(scope)
+            return self._list_messages(scope)
         except Exception as exc:
             logger.warning(
                 "Evolver._persist_and_maintain_messages: scan failed, empty: %s",
                 exc,
             )
-            # 读取失败仍落本轮原文（不维护淘汰），recent 为空
-            self._add_messages(scope, units)
             return []
-        # 1) 本轮新原文并入历史（尚未落盘），统一排序后决定保留/删除
+
+    def _recent_messages(
+        self, units: list[MemoryUnit], historical: list[MemoryUnit],
+    ) -> list[MemoryUnit]:
         current_ids = {u.id for u in units}
-        ordered = historical + list(units)
-        # 2) 按 (as_utc(t_ingest), unit.id) 降序（最新在前；本轮刚 ingest 排头部，不会被删）
-        ordered.sort(
-            key=ingest_sort_key,
-            reverse=True,
-        )
-        # 3) recent = 前 N 条历史原文（排除本轮——本轮已是提取来源，不重复进 context）
+        recent = []
+        for unit in historical:
+            if unit.id in current_ids or unit.lifecycle != LifecycleState.ACTIVE:
+                continue
+            # NOOP 无唯一目标时不猜测归属，该原文只留在窗口内，不用于抽取。
+            if unit.system_metadata.get(DIALOGUE_DUPLICATE_IDS) != []:
+                recent.append(unit)
+        return sorted(recent, key=ingest_sort_key, reverse=True)[:self._recent_originals_limit]
+
+    def _store_messages(
+        self, units: list[MemoryUnit], historical: list[MemoryUnit],
+    ) -> None:
+        if not units or self._recent_originals_limit <= 0:
+            return
+        scope = units[0].scope
         keep_count = self._recent_originals_limit
-        recent = [u for u in ordered if u.id not in current_ids][:keep_count]
-        # 4) 落本轮新原文 + 淘汰超出 N 条的旧原文（尾部最多 len(ordered)-N 条）
+        ordered = sorted(historical + units, key=ingest_sort_key, reverse=True)
         self._add_messages(scope, units)
         evicted_ids = [u.id for u in ordered[keep_count:]]
         if evicted_ids:
@@ -1949,7 +2020,6 @@ class OrchestratingEvolver(Evolver):
                     len(evicted_ids),
                     exc,
                 )
-        return recent
 
     def _related_memories(self, units: list[MemoryUnit]) -> list[MemoryUnit]:
         """用 dedup 召回相关记忆（复用去重向量空间，返回完整 MemoryUnit + score）。
@@ -2555,6 +2625,117 @@ class OrchestratingEvolver(Evolver):
             )
         return EvolveResult(updated_ids=[relation.target_id for relation in relations])
 
+    @privacy_operation
+    def prepare_dialogue(
+        self, units: list[MemoryUnit], dialogue: DialogueActions,
+    ) -> Callable[[list[MemoryUnit]], GroupedExtractResult] | None:
+        """复用 EXTRACT 请求，动作确定后再按来源提交原文和候选。"""
+        if (
+            self._appraiser is not None
+            or type(self)._evolve_extract is not OrchestratingEvolver._evolve_extract
+            or any(u.system_metadata.get("continuity_event")
+                   or u.system_metadata.get("continuity_kind") == "relation" for u in units)
+        ):
+            return None
+        sources = filter_effective_units(units)
+        if not sources or not self._extractor.supports_dialogue(sources):
+            return None
+        history = self._message_history(sources[0].scope)
+        recent = self._recent_messages(sources, history)
+        context = self._maybe_collect_extract_context(sources, recent) or ExtractContext()
+        context.dialogue = dialogue
+        candidates = self._extract_step(sources, context)
+
+        def commit(part: list[MemoryUnit]) -> GroupedExtractResult:
+            nonlocal history
+            ids = {u.id for u in part}
+            originals = [u for u in sources if u.id in ids]
+            accepted = []
+            for candidate in candidates:
+                if not candidate.provenance or not ids.issuperset(candidate.provenance):
+                    continue
+                # 同一回复可能同时返回确认和独立建议，只保留剩余正文有证据的建议。
+                if candidate.source_ref in dialogue.acknowledgements:
+                    evidence = candidate.system_metadata.get("evidence")
+                    source = dialogue.sources[candidate.source_ref]
+                    if not evidence or evidence not in source.content:
+                        continue
+                accepted.append(candidate)
+            self._store_messages(originals, history)
+            history = sorted(
+                history + originals, key=ingest_sort_key, reverse=True,
+            )[:self._recent_originals_limit]
+            state = ExtractState(originals, candidates=accepted)
+            links: dict[str, set[str] | None] = {}
+            token = _DIALOGUE_DUPLICATES.set(links)
+            try:
+                result = self._with_grouped_receipt(part, partial(self._commit_candidates, state))
+            finally:
+                _DIALOGUE_DUPLICATES.reset(token)
+            # 只更新本段仍在窗口内的原文。NOOP 不改派生记忆、回执或 provenance。
+            for unit in history:
+                if unit.id not in links or unit.id not in ids or unit.id not in dialogue.sources:
+                    continue
+                metadata = dict(unit.system_metadata)
+                metadata[DIALOGUE_DUPLICATE_IDS] = sorted(links[unit.id] or ())
+                self._message_store.update(
+                    unit.scope, messages_key(unit.id),
+                    dumps(replace(unit, system_metadata=metadata)),
+                )
+            return result
+
+        return commit
+
+    def resolve_forget(
+        self, request: MemoryUnit, candidates: list[MemoryUnit],
+    ) -> list[str]:
+        """Resolve short references using the same validation as deduplication."""
+        if truncate_unit_content(request.content) != request.content:
+            raise ValidationError("Forget request exceeds model input limit")
+        # Never decide from text with a potentially missing qualification.
+        complete = (u for u in candidates if truncate_unit_content(u.content) == u.content)
+        refs = {f"e{i}": unit for i, unit in enumerate(complete, start=1)}
+        if not refs:
+            return []
+        payload = json.dumps({
+            "request": request.content,
+            "memories": {key: unit.content for key, unit in refs.items()},
+        }, ensure_ascii=False)
+        prompt = self._prompts.get_or_default(PHASE_FORGET, "targets")
+        messages = [
+            ChatMessage(role="system", content=prompt),
+            ChatMessage(role="user", content=payload),
+        ]
+        response = self._llm.chat(messages, temperature=0)
+        try:
+            return self._forget_targets(response, refs)
+        except ValidationError:
+            # Discard the whole invalid result. Never salvage a subset or parse IDs
+            # out of free text. A second invalid response fails the write.
+            messages[0] = ChatMessage(
+                role="system",
+                content=prompt + "\n" + self._prompts.get_or_default(PHASE_FORGET, "retry"),
+            )
+            return self._forget_targets(self._llm.chat(messages, temperature=0), refs)
+
+    @staticmethod
+    def _forget_targets(response: str, refs: dict[str, MemoryUnit]) -> list[str]:
+        try:
+            data = parse_json_response(response)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Invalid forget decision") from exc
+        targets = data.get("targets") if isinstance(data, dict) else None
+        if not isinstance(targets, list):
+            raise ValidationError("Invalid forget decision")
+        selected = []
+        for ref in targets:
+            unit = _resolve_dedup_reference(ref, refs, "e")
+            if unit is None:
+                raise ValidationError("Unrecognized forget target")
+            if unit.id not in selected:
+                selected.append(unit.id)
+        return selected
+
     def _evolve_forget(self, units: list[MemoryUnit]) -> EvolveResult:
         """FORGET 作用于 SUPERSEDED 旧版（建索引记忆，在 /memory/）。
 
@@ -2696,6 +2877,7 @@ def _build(config):
     from jiuwen_memory.common.security.privacy.base import optional_privacy
 
     return OrchestratingEvolver(
+        prompt_registry=PromptRegistry.from_config(config),
         extractor=ExtractorProducer.dep(config, default="keyword"),
         abstractor=AbstractorProducer.dep(config, default="concat"),
         associator=AssociatorProducer.dep(config, default="keyword"),

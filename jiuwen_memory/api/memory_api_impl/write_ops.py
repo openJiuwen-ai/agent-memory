@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 from jiuwen_memory.api.memory_api_impl.continuity_ops import _Skipped
@@ -32,6 +33,7 @@ from jiuwen_memory.common.type_def import (
     PRODUCER_CREDENTIAL_KEY,
     PRODUCER_PRINCIPAL_KEY,
     ROUTE_CTX_KEY,
+    Context,
     MemoryUnit,
     MetadataValueType,
     Modality,
@@ -47,12 +49,15 @@ from jiuwen_memory.construction.router import (
 )
 from jiuwen_memory.control import collective
 from jiuwen_memory.control.executor import ExecutorLane
+from jiuwen_memory.control.ingest_job import ForgetAccess, ingest_forget
 from jiuwen_memory.control.pipeline import NO_FALLBACK_MEMORY_TYPES
 from jiuwen_memory.control.types import (
     AddReceipt,
     BatchWriteItem,
     BatchWriteOutcome,
     BatchWriteResult,
+    DeleteMode,
+    DeleteSelector,
 )
 
 from .local_support import (
@@ -381,6 +386,37 @@ class WriteOpsMixin:
             operation_id=operation_id,
         )
 
+    @contextmanager
+    def _bind_forget(self, security: RequestSecurityContext):
+        auth = security.auth
+        handler = None
+        if auth.actor.user and not auth.delegation_id:
+            handler = partial(self._forget_access, security)
+        token = ingest_forget.set(handler)
+        try:
+            yield
+        finally:
+            ingest_forget.reset(token)
+
+    def _forget_access(self, security: RequestSecurityContext, scope: Scope) -> ForgetAccess:
+        """只提供本人的授权读删操作，复用各入口的权限检查和审计。"""
+        if security.auth.actor.user != scope.user:
+            raise PermissionDeniedError("forget")
+
+        def search_ids(subject: str, limit: int) -> list[str]:
+            result = self.search(subject, Context(scope=scope), top_k=limit, security=security)
+            return [item.unit_id for item in result.items]
+
+        return ForgetAccess(
+            recent=lambda limit: self.list(scope, limit=limit, security=security),
+            search_ids=search_ids,
+            get=lambda uid: self.get(uid, scope, security=security),
+            delete=lambda ids: self.delete(
+                DeleteSelector(scope=scope, unit_ids=ids, mode=DeleteMode.FORGET),
+                security=security,
+            ),
+        )
+
     async def _add_impl(
         self,
         content: str,
@@ -398,7 +434,10 @@ class WriteOpsMixin:
         source_ref: str = "",
         operation_id: str | None = None,
     ) -> list[MemoryUnit]:
-        with self._receipt_claim(security.auth.actor, operation_id):
+        with (
+            self._receipt_claim(security.auth.actor, operation_id),
+            self._bind_forget(security),
+        ):
             return await self._add_impl_body(
                 content,
                 scope,
@@ -1181,7 +1220,10 @@ class WriteOpsMixin:
         operation_id: str | None = None,
     ) -> BatchWriteResult:
         # 整批是同一次逻辑写入：同 ID 并发在入口就拒绝，不等到第一项落盘之后。
-        with self._receipt_claim(security.auth.actor, operation_id):
+        with (
+            self._receipt_claim(security.auth.actor, operation_id),
+            self._bind_forget(security),
+        ):
             return await self._batch_add_impl(
                 items,
                 scope,

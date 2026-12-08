@@ -12,7 +12,8 @@
 
 tier 限定 ``episodic`` / ``semantic`` / ``procedural``（与 extractor 一致），非法值兜底
 EPISODIC（原文未分类时的保守默认，区别于派生兜底 SEMANTIC）。tags 1-3 个，清洗截断。
-LLM 不可用/解析失败降级为空 tags + EPISODIC tier，不阻断。
+普通分类失败时保留默认值。参与对话动作识别的来源必须有有效分类或动作，
+缺失时按来源返回失败，防止将未能识别的指令或确认当作普通原文写入。
 
 重要度（重要度 F12）：同一次调用一并产出 ``importance_category``，按 ``importance_category_map``
 查表写 ``system_metadata["importance"]``；调用方已显式给值时不覆盖。未判出类别（含批次
@@ -24,6 +25,8 @@ from __future__ import annotations
 
 import json
 
+from jiuwen_memory.common.errors import LLMServiceError
+from jiuwen_memory.common.ingest_cancellation import IngestCancelled
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
 from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
 from jiuwen_memory.common.log import get_logger, metadata_for_log, redact_for_log
@@ -43,7 +46,9 @@ from jiuwen_memory.construction.common import (
     validate_llm_attempt_policy,
 )
 from jiuwen_memory.construction.llm_retry import call_llm_with_retry
+from jiuwen_memory.construction.message_role import DialogueActions, InvalidDialogueAction
 from jiuwen_memory.construction.prompt_guard import truncate_unit_content
+from jiuwen_memory.construction.prompt_registry import PromptRegistry
 
 logger = get_logger(__name__)
 
@@ -119,8 +124,10 @@ class LLMClassifier(Classifier):
         retry_backoff_ms: int = 1000,
         importance_category_map: dict[str, str] | None = None,
         importance_category_prompt_enabled: bool = False,
+        prompt_registry: PromptRegistry | None = None,
     ) -> None:
         self._llm = llm
+        self._prompts = prompt_registry or PromptRegistry()
         self._importance_category_map = importance_category_map
         self._importance_category_prompt_enabled = importance_category_prompt_enabled
         self._system_prompt = _CLASSIFY_SYSTEM_PROMPT
@@ -155,6 +162,11 @@ class LLMClassifier(Classifier):
 
     def classify(self, units: list[MemoryUnit]) -> list[MemoryUnit]:
         """对一批 unit 调 LLM 产出 tier+tags，写回 unit.tier/unit.tags。"""
+        return self.classify_dialogue(units, None)
+
+    def classify_dialogue(
+        self, units: list[MemoryUnit], dialogue: DialogueActions | None,
+    ) -> list[MemoryUnit]:
         if not units:
             return units
         # 只分类 ACTIVE 且非空的 unit（派生/失效跳过）
@@ -172,23 +184,41 @@ class LLMClassifier(Classifier):
         # 按子批拼 prompt 逐批调用（单批失败不波及其余）
         for start in range(0, len(accepted), _CLASSIFY_BATCH_SIZE):
             sub = accepted[start:start + _CLASSIFY_BATCH_SIZE]
+            references = batch_source_table(sub)
+            required = {}
+            for key, unit in references.items():
+                if dialogue is None or isinstance(self._llm, EchoLLM):
+                    continue
+                if (dialogue.sources.get(unit.id) is unit
+                        and truncate_unit_content(unit.content) == unit.content):
+                    required[key] = unit
             try:
-                self._classify_batch(sub)
-            except Exception:
+                classified = self._classify_batch(references, dialogue, required)
+            except (InvalidDialogueAction, IngestCancelled):
+                raise
+            except Exception as exc:
                 logger.warning(
-                    "LLMClassifier: batch failed offset=%d size=%d, skipping",
-                    start, len(sub),
+                    "LLMClassifier: batch failed offset=%d size=%d, error=%s",
+                    start, len(sub), type(exc).__name__,
                 )
+                if dialogue and required:
+                    dialogue.record_failure(required.values(), exc)
+                continue
+            if dialogue:
+                for key, unit in required.items():
+                    if (key not in classified and unit.id not in dialogue.subjects
+                            and unit.id not in dialogue.acknowledgements):
+                        dialogue.failures[unit.id] = LLMServiceError(response_error=True)
         # 未判出类别的（批次失败 / LLM 漏条）补 default 类别值，保证新原文都有起始重要度
         for unit in accepted:
             fill_missing_importance(unit, None, self._importance_category_map)
         return units
 
-    def _classify_batch(self, units: list[MemoryUnit]) -> None:
-        """单批 LLM 分类：拼 prompt → 调 LLM → 解析 → 回写 tier/tags。"""
-        # 判定 tier/tags 不需要全文：护栏截断判定输入，防止超大 unit 把同步
-        # 写路径拖进分钟级 LLM 超时（存储/索引仍用全文，检索质量不受影响）。
-        references = batch_source_table(units)
+    def _classify_batch(
+        self, references: dict[str, MemoryUnit], dialogue: DialogueActions | None,
+        required: dict[str, MemoryUnit],
+    ) -> set[str]:
+        """回写 tier/tags，返回有有效分类的批内编号。默认 tier 不能证明已完成动作识别。"""
         parts = [
             _SOURCE_PREFIX.format(
                 unit_id=int(reference),
@@ -197,20 +227,25 @@ class LLMClassifier(Classifier):
             for reference, unit in references.items()
         ]
         user_text = "\n".join(parts)
+        system_prompt = self._system_prompt
+        if dialogue and required:
+            system_prompt += dialogue.prompt(required, self._prompts)
         messages = [
-            ChatMessage(role="system", content=self._system_prompt),
+            ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=user_text),
         ]
         response = self._call_llm_with_retry(messages)
         if isinstance(self._llm, EchoLLM) and response == user_text:
             logger.debug(
                 "LLMClassifier: skipping JSON parse for echoed prompt under EchoLLM (%d units)",
-                len(units),
+                len(references),
             )
-            return
+            return set()
         items = self._parse_response(response)
+        if dialogue and required:
+            items = dialogue.separate(items, required)
 
-        matched = 0
+        classified: set[str] = set()
         seen: set[str] = set()
         for item in items:
             if not isinstance(item, dict):
@@ -250,7 +285,8 @@ class LLMClassifier(Classifier):
                 # 截断
                 if len(unit.tags) > _MAX_TAGS:
                     unit.tags = unit.tags[:_MAX_TAGS]
-            matched += 1
+            if str(item.get("tier", "")).strip().lower() in _CLASSIFY_ALLOWED_TIERS:
+                classified.add(sid)
             logger.info(
                 "LLMClassifier: unit %s → tier=%s tags=%s",
                 unit.id[:8],
@@ -259,8 +295,9 @@ class LLMClassifier(Classifier):
             )
         logger.info(
             "LLMClassifier: classified %d/%d units (raw items=%d)",
-            matched, len(units), len(items),
+            len(classified), len(references), len(items),
         )
+        return classified
 
     def _call_llm_with_retry(self, messages: list) -> str:
         """调用 LLM.chat()——统一走构建层重试入口（超时确定性失败不重试）。"""
@@ -308,6 +345,7 @@ class LLMClassifier(Classifier):
 def _build(config):
     reject_deprecated_llm_attempt_keys(config, "classifier")
     return LLMClassifier(
+        prompt_registry=PromptRegistry.from_config(config),
         llm=LlmProducer.dep(config, default="echo"),
         max_attempts=config.get("classifier_max_attempts", 3),
         retry_backoff_ms=config.get("classifier_retry_backoff", 1000),

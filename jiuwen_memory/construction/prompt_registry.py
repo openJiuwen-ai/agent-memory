@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Prompt 注册表：从配置加载的命名 prompt 文本，供动态抽取/巩固/反思三步按 key 查询。
+"""Prompt 注册表：从配置加载的命名 prompt 文本，供构建算子按阶段和 key 查询。
 
 配置形态（yml 顶层 ``prompts`` 段）::
 
@@ -7,6 +7,7 @@
       extract: { episodic: "...", preference: "..." }
       consolidate: { episodic: "..." }
       reflect: { episodic: "..." }
+      forget: { actions: "...", targets: "...", retry: "...", advice: "..." }
       appraise: { feedback: "...", outcome: "...", attribute: "..." }
 
 metadata 只写 prompt 的 **key**；运行时由本注册表按 ``phase + key`` 取回真实文本。
@@ -18,11 +19,14 @@ metadata 只写 prompt 的 **key**；运行时由本注册表按 ``phase + key``
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import cache
+from importlib.resources import files
 from typing import TYPE_CHECKING, Any
 
 PHASE_EXTRACT = "extract"
 PHASE_CONSOLIDATE = "consolidate"
 PHASE_REFLECT = "reflect"
+PHASE_FORGET = "forget"
 # 升华阶段（CONSOLIDATE 归纳）：`prompts.abstract.default` 整段替换 Abstractor 内置提示词。
 PHASE_ABSTRACT = "abstract"
 # 评价阶段（mem2.0 §2.2）：判定反馈 / 判定成败 / 归因，使用方是 ExperienceAppraiser。
@@ -30,10 +34,20 @@ PHASE_APPRAISE = "appraise"
 
 if TYPE_CHECKING:
     from jiuwen_memory.config.config_source import ConfigSource
+    from jiuwen_memory.config.context import ComponentConfig
+
+
+@cache
+def _bundled_prompts() -> dict[str, dict[str, str]]:
+    """只缓存随包发布的默认文本，部署配置仍由注册表逐次查询。"""
+    from jiuwen_memory.config import Config
+
+    text = files(__package__).joinpath("prompts.yaml").read_text(encoding="utf-8")
+    return Config.from_yaml_str(text).context().globals["prompts"]
 
 
 class PromptRegistry:
-    """按阶段（extract/consolidate/reflect）和 key 查询 prompt 文本。
+    """按阶段和 key 查询 prompt 文本。
 
     缺 key 返回 ``None``，由调用方决定回退行为。
     """
@@ -51,6 +65,15 @@ class PromptRegistry:
                 str(key): str(value) for key, value in items.items()
             }
         self._config_source = config_source
+
+    @classmethod
+    def from_config(cls, config: ComponentConfig) -> PromptRegistry:
+        """复用当前装配的配置源与 prompts 快照。"""
+        from jiuwen_memory.config.config_source import ConfigSourceProducer
+
+        return cls.from_dict(
+            config.get("prompts"), config_source=ConfigSourceProducer.get_cached("default"),
+        )
 
     @classmethod
     def from_dict(
@@ -76,6 +99,11 @@ class PromptRegistry:
             if live is not None:
                 return live
         return self._prompts.get(phase, {}).get(key)
+
+    def get_or_default(self, phase: str, key: str) -> str:
+        """用于有随包默认值的固定键。留空时也使用默认值，避免发送空提示词。"""
+        text = self.get(phase, key)
+        return text if text and text.strip() else _bundled_prompts()[phase][key]
 
     def has_phase(self, phase: str) -> bool:
         """构造期快照是否包含该 phase（不含仅存在于 ConfigSource 的 live key）。"""

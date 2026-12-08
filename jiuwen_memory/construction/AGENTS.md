@@ -13,6 +13,17 @@ IndexBuilder、Router、Dedup、LayerAnnotator 与 Evolver（默认 `Orchestrati
 
 ## 模块地图
 
+message_role.py 的 DialogueActions 只接收当前请求授权的完整来源。普通 LLM 抽取、动态 JSON
+抽取或直写的 LLMClassifier 在原请求中识别动作。OrchestratingEvolver.prepare_dialogue
+先读历史，再抽取，最后按来源分段提交原文及候选。resolve_forget 只选择本轮可见的候选。
+普通对话抽取和直写分类共用 `DialogueActions.failures`，以真实来源 ID 反馈识别失败。
+抽取子批失败时丢弃该子批暂存的动作。成功子批只含动作或合法空数组也无需重放。
+直写时参与动作识别的完整来源必须返回分类或动作，不允许用默认分类掩盖未识别的指令。
+非对话分类的降级行为不变。
+普通和动态 Evolver 将 NOOP 命中的记忆 ID 关联到近期原文，不改已索引记忆的 provenance 和写入回执。
+forget_context 根据来源和重复关联让原文退出抽取上下文，保留其他独立派生记忆。
+后台 FORGET 仍只处理允许清理的 SUPERSEDED 旧版本。
+
 文档构建器可交给 `skill_file_output.py` 将通过自动试用检查的经验技能写成宿主技能库文件。
 
 | 文件 | 职责 |
@@ -31,7 +42,8 @@ IndexBuilder、Router、Dedup、LayerAnnotator 与 Evolver（默认 `Orchestrati
 | `message_role.py` | 对话消息角色公共辅助（F16）：`message_role_of`（优先 `MESSAGE_ROLE_KEY`，只读兼容旧 `"role"`）、`filter_effective_units`（普通跳 `system`/`developer`，过程记忆仅跳 `system`）、`format_role_line` 与 `(as_utc(t_ingest), unit.id)` 保序键 |
 | `classifier.py` | Classifier 接口：多维分类（认知角色/主题/重要度） |
 | `prompt_strategy.py` | 动态抽取/巩固/反思 prompt metadata 的解析与传递（key 透传） |
-| `prompt_registry.py` | PromptRegistry：从 yml `prompts` 段加载命名 prompt，按 phase+key 查询 |
+| `prompt_registry.py` | PromptRegistry：从 yml `prompts` 段加载命名 prompt，按 phase+key 查询，支持 ConfigSource 运行时覆盖 |
+| `prompts.yaml` | 随包发布的个人对话遗忘提示词默认值 |
 | `prompt_guard.py` | LLM prompt 输入护栏：`unit.content` 拼 prompt 的调用点统一经 `truncate_unit_content` 限长——判定类任务（分类/路由/关联）默认 4000；内容型任务（抽取/动态抽取/抽象/分层标注）用 `CONTENT_MAX_UNIT_CHARS=8000` 与 ingest 预切分上限对齐，超限**不截断**（中段截断=静默漏事实）而是分批完整消费：抽取/动态抽取分片逐批调用候选按 source 叠加，抽象两段式（分片提炼→原分组归纳），分层标注分片生成且全部有效才合并写回；只截判定输入，不动存储与索引（embed/全文索引仍用全文） |
 | `index_builder.py` | IndexBuilder 接口：多形式索引构建（文档/关键词/向量/图）；`supported_write_modes()` 公开写入模式能力，`require_full_write_chain()` 主写入链装配守卫（拒绝只声明 RETRIEVAL_ONLY 的构建器）；`vector_projection()` 公开向量投影契约（供编排层核对与 `Dedup.vector_projection()` 等价性）；`supports_grouped_build()` / `build_grouped()` 批量建索引原语（默认不支持），返回 `UnitCommitStatus` 三态（`COMMITTED`/`FAILED`/`UNKNOWN`） |
 | `router.py` | Router 接口与判定表：按归属坐标判定条目落哪个空间，产出候选空间集合与收窄维标签；`SpaceNaming.is_fallback_space` 判空间名是否由 fallback 模板渲染（repro_unit 的 auto 按落点解析用，v3 §2.4）；另含归属坐标的入口校验 `reject_kernel_coords` 与折算 `narrow_dims_of`（后者入参须为已以身份覆盖过内核三项的坐标，本层不接收 `identity`）。内核三项坐标名 `KERNEL_COORD_KEYS` 在 `common/type_def/scope.py`，本模块引用 |
@@ -103,7 +115,8 @@ Evolver.evolve(units, mode):
 ```
 
 三个 Evolver 同属 `evolver` 顶层命名空间。`DynamicEvolver` 与显式启用的
-`SchemaOrchestratingEvolver` 都继承 `OrchestratingEvolver`，通过覆盖 `_evolve_extract` 切换抽取路径；
+`SchemaOrchestratingEvolver` 都继承 `OrchestratingEvolver`。前者覆盖 `_commit_candidates`，
+后者覆盖 `_evolve_extract` 切换抽取路径。
 其他模式继承父类。装配或 pipeline profile 选择注册名即启用对应 EXTRACT 路径。
 阶段状态只存在于单次调用，不保存在共享 Evolver 上。
 
@@ -180,7 +193,7 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
    `Dedup` 接口只管召回（向量化/分词 → Store.search → 加载 → 聚合取 max），判定
    （ADD/UPDATE/SUPERSEDE/NOOP）与落盘归 Evolver 实现：
    `OrchestratingEvolver._evolve_extract`（legacy）启用 `dedup_extract` 时由 `_dedup_batch` 耦合判定与落盘；
-   `DynamicEvolver._evolve_extract`（dynamic）在 consolidate 只判定，reflect 后统一落盘。
+   `DynamicEvolver._commit_candidates`（dynamic）在 consolidate 只判定，reflect 后统一落盘。
    `VectorDedup` 在 `dedup_impl/` 中实现 `supports_batch_recall`/`recall_batch`/`begin_batch` 合批 embed、在后端声明 `StoreCapability.BATCH_SEARCH` 时优先走 `BatchSearchableVectorStore.search_batch`（异常自动回退逐条 `search`）与按 Scope 合批 KV `mget`，并在 `score_higher_is_better()` 为真、`similarity_metric()` 为 `"cosine"`/`"ip"` 且已注入 `Chunker` 时按共享 `project_vector_text` + `Chunker` + MaxP 提供同批内存 peer 复核；`OrchestratingEvolver` 与 `DynamicEvolver` 共用 `evolver_impl/batch_persist.py`（`BatchPersistState` / `flush_batch_persist_state` / `validate_candidate_id_conflicts`）、`_begin_dedup_batch` / `_open_batch_persist_state`（经公开 `VectorProjectionSpec` 核对读写投影等价）/ `_recheck_with_batch_state`（best-effort 异常隔离）及 `batch_add`（`evolve_grouped`）多条 `_related_memories` 批量上下文召回，免除批内远端复查并将全新纯 ADD 经 `build_grouped` 合批落盘（遇改写或重试先刷出缓冲纯 ADD 再走原单条路径并回写 peer 池）；不支持批量或投影未对齐时自动回落逐条路径。
    装配按 `vector_enabled` 选 `VectorDedup`/`KeywordDedup`，保证 fulltext-only 下去重仍可用。
    模型改选目标后，执行时使用该目标自身的召回分数，不能继续携带最高分命中的分数。
@@ -245,6 +258,9 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
     Extractor 和 Evolver 的 builder 分别构造并注入 registry。升华（CONSOLIDATE 抽象）
     只按固定 key `prompts.abstract.default` 查：`AbstractorProducer` 的 `llm` 实现装配期
     注入 `PromptRegistry`，非空即整段替换内置三路文本，空白回退。
+    个人对话按固定键 `prompts.forget` 下的 `actions`、`advice`、`targets`、`retry` 取值，
+    缺失或空白回退 `prompts.yaml` 对应项。识别动作复用抽取或分类请求，仅在有明确遗忘
+    请求且有完整候选时调用模型选择目标。来源、角色、原文和候选引用校验由代码执行。
 
 14. **过滤索引投影与真源语义对齐**
     Vector/Fulltext IndexBuilder 原样复制业务 metadata，再由真源系统字段覆盖保留 key；
@@ -255,9 +271,9 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
 
 15. **抽取与分层优先保证完整性**
     派生 L2 只保存紧凑陈述，通过 `source_ref`/`provenance`/`evidence` 回指来源；坏候选
-    与坏子批分别隔离，整次抽取无可用候选时才显式失败；动态抽取可隔离单策略失败，但
-    全部策略失败必须向上抛错。LLM 分层的重复、越界或遗漏 ID 拒绝整批，单条长度异常
-    只跳过该条，其余合法结果在结构校验完成后写入。
+    与坏子批分别隔离。无候选且有失败时向上抛错，已逐项反馈的对话部分失败除外。
+    动态抽取可隔离单策略失败，但全部策略失败必须向上抛错。LLM 分层的重复、越界或
+    遗漏 ID 拒绝整批，单条长度异常只跳过该条，其余合法结果在结构校验完成后写入。
 
 15. **Schema 时间投影保留精度与来源语义**
     年/月精度用 `schema_event_start/end/precision` 半开区间表达，
@@ -352,11 +368,12 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
 4. Evolver 返回 `EvolveResult`（created_ids / updated_ids / superseded_ids / forgotten_ids）。
 5. Dedup 必须实现 `recall(candidate) -> list[(MemoryUnit, score)]`；实现内部异常吞掉返回空列表，不阻断演进。
 6. 算子内部调用共享插件（Chunker/Embedder/Tokenizer/FeatureExtractor/LLM）必须使用注入的实例，不自行构造。
-7. `DynamicEvolver` 继承 `OrchestratingEvolver`，复用父类全部依赖（extractor/abstractor/associator/index_builder/kv/graph/dedup/llm/layer_annotator），额外注入 `PromptRegistry`；覆盖 `_evolve_extract` 切换抽取路径，其他模式（含 HIERARCHY）继承父类。
+7. `DynamicEvolver` 继承 `OrchestratingEvolver`，复用父类全部依赖（extractor/abstractor/associator/index_builder/kv/graph/dedup/llm/layer_annotator/`PromptRegistry`）；覆盖 `_commit_candidates` 完成动态判定、反思与落盘，其他模式（含 HIERARCHY）继承父类。
 8. `DynamicEvolver` 与 IndexBuilder/KVStore/Dedup 必须使用同一 profile 的共享实例；pipeline profile 选 evolver 实现名（`orchestrating` / `dynamic`）即切换 EXTRACT 路径。
 9. `DynamicLLMExtractor` 子类只覆盖 `parse_response` 完成响应解析与构建；策略遍历、fallback、
    `_extraction_strategy` 标记和 consolidation/reflect prompt key 透传由基类统一执行。
-10. `PromptRegistry` 由装配从 `ctx.globals["prompts"]` 加载；`DynamicEvolver._build` 用 `config.get("prompts")` 取该段（params 无 prompts 时回退 globals）构造注册表。
+10. `PromptRegistry.from_config` 供抽取、分类和演化的 builder 复用。`config.get("prompts")`
+    读取配置快照（params 缺失时取 globals），查询时优先读取共享的默认 `ConfigSource`。
 
 ### 树结构索引投影
 

@@ -15,20 +15,23 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
 from jiuwen_memory.common.errors import (
     AgentMemoryError,
+    ConflictError,
     LLMServiceError,
     LLMTimeoutError,
+    ValidationError,
     WriteIncompleteError,
 )
 from jiuwen_memory.common.ingest_cancellation import IngestCancelled
 from jiuwen_memory.common.log import get_logger, metadata_for_log
+from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
-from jiuwen_memory.common.type_def import MemoryUnit, Scope
+from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit, Modality, Scope
 from jiuwen_memory.construction import (
     EvolveMode,
     Evolver,
@@ -39,9 +42,12 @@ from jiuwen_memory.construction import (
     UnitCommitStatus,
 )
 from jiuwen_memory.construction.index_builder import align_unit_receipts
+from jiuwen_memory.construction.message_role import DialogueActions, InvalidDialogueAction
 from jiuwen_memory.control.executor import finish_on_cancel
 from jiuwen_memory.control.ingest_job import (
+    ForgetAccess,
     begin_ingest_write,
+    ingest_forget,
     record_ingest_ids,
     record_ingest_units,
 )
@@ -379,6 +385,8 @@ class GroupedWriteMixin:
         units = [unit for entry in segment for unit in entry.units]
         if merge:
             try:
+                if await self._execute_dialogue(segment, outcomes, indices, merged=True):
+                    return
                 grouped = await self._evolve_units(segment, units, grouped=True, guard=guard)
             except ExtractNotCommittedError as exc:
                 cause = exc.__cause__
@@ -411,6 +419,8 @@ class GroupedWriteMixin:
             if entry.evolver is None:
                 raise RuntimeError(f"{type(self).__name__} requires an Evolver for extract")
             try:
+                if await self._execute_dialogue([entry], outcomes, [index], merged=False):
+                    continue
                 begin_ingest_write()
                 result = await self._evolve_units(
                     [entry], entry.units, grouped=False, guard=guard,
@@ -426,6 +436,118 @@ class GroupedWriteMixin:
                 _raise_if_cancelled(exc)
                 _set_failure(outcomes[index], exc)
 
+    async def _execute_dialogue(
+        self, segment: list[PreparedWrite], outcomes: list[BatchWriteOutcome],
+        indices: list[int], *, merged: bool,
+    ) -> bool:
+        """先合批抽取或分类一次，再按遗忘指令切分提交。无动作时整段只提交一次。"""
+        eligible = {e.units[0].id: e.units[0] for e in segment if e.extra.get("dialogue")}
+        access_for = ingest_forget.get()
+        evolver = segment[0].evolver
+        if not eligible or access_for is None or evolver is None:
+            return False
+        units = [u for entry in segment for u in entry.units]
+        dialogue = DialogueActions(eligible)
+        direct = segment[0].path is WritePath.DIRECT
+        if direct:
+            classify = getattr(segment[0].classifier, "classify_dialogue", None)
+            if classify is None:
+                return False
+            await self._run_blocking(_llm_lane(), classify, units, dialogue)
+        else:
+            try:
+                commit = await self._run_blocking(
+                    _llm_lane(), evolver.prepare_dialogue, units, dialogue,
+                )
+            except (IngestCancelled, InvalidDialogueAction):
+                raise
+            except Exception as exc:
+                if merged:
+                    raise ExtractNotCommittedError("dialogue extraction failed") from exc
+                raise
+            if commit is None:
+                return False
+
+        async def flush(entries: list[PreparedWrite], positions: list[int]) -> None:
+            if not entries:
+                return
+            try:
+                if direct:
+                    await self._build_direct(entries, outcomes, positions)
+                    return
+                begin_ingest_write()
+                active = [u for entry in entries for u in entry.units]
+                grouped = await self._run_blocking(_llm_lane(), commit, active)
+                record_ingest_ids(grouped.result.created_ids)
+                _distribute(entries, positions, outcomes, active, grouped, self.write_signals)
+                self._trace_segment(entries, grouped.result, merged=merged)
+            except Exception as exc:
+                _raise_if_cancelled(exc)
+                if merged and not isinstance(exc, ExtractNotCommittedError):
+                    self.write_signals.record(
+                        DegradeEvent.UNKNOWN_NO_REPLAY, scope=_segment_scope(entries),
+                        batch_size=len(entries), reason=type(exc).__name__,
+                    )
+                self._fail_segment(entries, outcomes, positions, exc)
+
+        pending, positions = [], []
+        for entry, index in zip(segment, indices):
+            if entry.extra.get("dialogue"):
+                source = entry.units[0]
+                if source.id in dialogue.failures:
+                    _set_failure(outcomes[index], dialogue.failures[source.id])
+                    continue
+                if source.id in dialogue.subjects:
+                    await flush(pending, positions)
+                    pending, positions = [], []
+                    try:
+                        await self._apply_forget(
+                            source, dialogue.subjects[source.id], evolver, access_for(source.scope),
+                        )
+                    except Exception as exc:
+                        _raise_if_cancelled(exc)
+                        _set_failure(outcomes[index], exc)
+                    continue
+                if source.id in dialogue.acknowledgements:
+                    remainder = dialogue.remainder(source)
+                    if not remainder:
+                        continue
+                    source.segments = [replace(source.segments[0], content=remainder)]
+            pending.append(entry)
+            positions.append(index)
+        await flush(pending, positions)
+        return True
+
+    async def _apply_forget(
+        self, request: MemoryUnit, subject: str, evolver: Evolver, access: ForgetAccess,
+    ) -> None:
+        # 授权读删是同步 API，不能在它们自身依赖的执行器泳道中阻塞。
+        scope = request.scope
+        candidates = await asyncio.to_thread(_forget_candidates, access, scope, subject)
+        if not candidates:
+            return
+        selected = await self._run_blocking(
+            _llm_lane(), evolver.resolve_forget, request, candidates,
+        )
+        if not selected:
+            return
+        by_id = {u.id: u for u in candidates}
+        if not set(selected).issubset(by_id):
+            raise ValidationError("Unexpected forget target")
+        for unit_id in selected:
+            current = await asyncio.to_thread(access.get, unit_id)
+            if (not _eligible_forget_target(current, scope)
+                    or current.content != by_id[unit_id].content):
+                raise ConflictError("memory_unit", unit_id, message="Forget target changed")
+        begin_ingest_write()
+        affected = await asyncio.to_thread(access.delete, selected)
+        if affected:
+            await self._run_blocking(
+                _io_lane(), evolver.forget_context, [by_id[i] for i in affected if i in by_id],
+            )
+        if set(affected) != set(selected):
+            raise ConflictError(message="Forget targets changed during execution")
+
     async def _execute_direct(
         self,
         segment: list[PreparedWrite],
@@ -433,9 +555,17 @@ class GroupedWriteMixin:
         indices: list[int],
     ) -> None:
         units = [unit for entry in segment for unit in entry.units]
+        if await self._execute_dialogue(segment, outcomes, indices, merged=False):
+            return
         classifier = segment[0].classifier
         if classifier is not None:
             await self._run_blocking(_llm_lane(), classifier.classify, units)
+        await self._build_direct(segment, outcomes, indices)
+
+    async def _build_direct(
+        self, segment: list[PreparedWrite], outcomes: list[BatchWriteOutcome], indices: list[int],
+    ) -> None:
+        units = [unit for entry in segment for unit in entry.units]
         begin_ingest_write()
         index_builder = segment[0].index_builder
         if (
@@ -569,6 +699,32 @@ def _set_failure(outcome: BatchWriteOutcome, exc: Exception) -> None:
     outcome.error = str(exc) if domain_error else "unexpected write failure"
     outcome.error_type = type(exc).__name__ if domain_error else "InternalError"
     outcome.error_obj = exc
+
+
+def _eligible_forget_target(unit: MemoryUnit, scope: Scope) -> bool:
+    meta = unit.system_metadata
+    return (
+        unit.scope == scope and unit.lifecycle == LifecycleState.ACTIVE
+        and meta.get(AUTHOR_PRINCIPAL) == f"user:{scope.user}"
+        and unit.source == Modality.TEXT and not unit.assets
+        and not meta.get("continuity_kind") and not meta.get("continuity_event")
+        and str(meta.get("procedural", "")).casefold() != "true"
+        and not meta.get("memory_type")
+    )
+
+
+def _forget_candidates(
+    access: ForgetAccess, scope: Scope, subject: str,
+) -> list[MemoryUnit]:
+    # 最近写入的建议可能与用户的撤回请求没有共同词，先取近期页再补充检索。
+    limit = 24
+    page = access.recent(limit)
+    units = {unit.id: unit for unit in page.items}
+    if page.count > len(page.items):
+        for uid in access.search_ids(subject, limit):
+            if uid not in units:
+                units[uid] = access.get(uid)
+    return [u for u in units.values() if _eligible_forget_target(u, scope)]
 
 
 def _segment_scope(segment: list[PreparedWrite]) -> Scope | None:
