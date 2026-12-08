@@ -27,6 +27,8 @@
 
 - 普通 Work/Coding 按场景策略执行；接续预取与回写保持优先，SDK 接续只注册任务/恢复工具，不将文档工具交给接续客户端。
 - 普通进程内 SDK 和 HTTP 的前台预读经本人授权读取 Dreaming 画像，将非空正文作为独立小节追加到原有预读。画像读取失败或不可用时保留原结果。HTTP 画像请求不改变普通记忆读写的熔断状态。USER.md 与相关记忆召回继续沿用各场景策略。
+- Local Provider 的自动轮次走本机 Hook，显式工具走同一服务的 /v1。服务按安装令牌核验项目并执行 Team 权限检查。普通轮次由服务复用 Work/Code/Team 场景策略。Portal 使用短时启动凭据。
+- Swarm 的本机 Team 成员管理通过 Provider 的公开 `local_collective_membership()` 取得安装归属和成员操作。Provider 持有并关闭底层连接，宿主在 Provider 的使用周期内调用成员操作。
 - Code/Team 分别继承 BaseDocumentScene，仅复用项目绑定、文档配置与超时保护；工具、Pipeline 和召回策略各自定义，Team 不继承 Code。
 - 普通 Coding/Team 在配置来源解析后覆盖 write_document=true；SDK 接续保留独立配置基准，不应用场景覆盖，HTTP 不应用本地 SDK 配置。
 - 内置文档 SDK 配置显式声明 `markdown_store.default.params.root: "."`，供文档存储和看门狗共用。配置片段可以覆盖该目录。
@@ -56,7 +58,7 @@
 
 ## 与其他子目录的边界
 
-本机连接模式（F17）：`connection="local"` 的 `_LocalClient` 经 `ensure_service` 发现本机服务，读 `installs/<install_id>/token`；scope 用 SDK 五维直映射，`prefetch` 调 `/local/hook/recall`、`sync_turn` 调 `/local/hook/capture`，轮次标识优先 `event_id`、否则由 prefetch 生成并在 sync 复用，两者皆无时不写入。租约随 Provider 生命周期获取/释放，退出不关闭服务。`export_actor()` 返回 `bound_scope()` 五维，供 `migrate jiuwenswarm --actor-from-host` 使用。本机模式不注册视频工具。
+本机连接模式（F17）：`connection="local"` 的 `_LocalClient` 经 `ensure_service` 发现本机服务，读取 `installs/<install_id>/token`。场景客户端按服务登记的安装主体和项目构造数据请求。本机客户端的 `prefetch` 调 `/local/hook/recall`，`sync_turn` 调 `/local/hook/capture`；轮次标识优先使用 `event_id`，否则由 `prefetch` 生成并在 `sync_turn` 复用，两者皆无时跳过写入。租约随 Provider 生命周期获取和释放，服务独立运行。`export_actor()` 返回 `bound_scope()` 五维，供 `migrate jiuwenswarm --actor-from-host` 使用。本机模式不注册视频工具。
 
 MemoryAPI 执行授权和任务操作；Adapter 不维护任务目录或业务任务映射，也不为单个 Session 关闭共享内核。
 JiuwenSwarm 的 ContinuityRail、用户候选确认和 metadata.json 激活指针属于上游宿主。

@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
+from jiuwen_memory.api import Scope
 from jiuwen_memory_entry.local.hosts import (
     CAPABILITIES,
     HookWriter,
@@ -16,6 +19,9 @@ from jiuwen_memory_entry.local.hosts import (
     TakeoverWriter,
 )
 from jiuwen_memory_entry.local.scan import PathView, ProbeResult
+
+if TYPE_CHECKING:
+    from jiuwen_memory_entry.local.hooks import HookScene
 
 _CODEX_MARKERS = ("config.toml", "auth.json", "sessions", "memories")
 _HERMES_MARKERS = ("memories", "config.yaml", "state.db")
@@ -60,6 +66,18 @@ class HostSpec:
     probe: Callable[[PathView], list[ProbeResult]] | None = None
     takeover: Callable[[], TakeoverWriter] | None = None
     variants: tuple[str, ...] = ("",)
+    fixed_capture: str | None = None
+    capture_switch: str = ""
+    install_actor_axis: Literal["agent", "user"] = "agent"
+    legacy_agent_profile: bool = False
+    collective_memory: bool = False
+    hook_scene: Callable[[], HookScene] | None = None
+    document_pipelines: Callable[[dict], dict] | None = None
+
+    def install_actor(self, install_id: str, org: str) -> Scope:
+        """Keep distinct installations from inheriting each other's identity."""
+        suffix = hashlib.sha256(install_id.encode("utf-8")).hexdigest()[:16]
+        return Scope(org=org, **{self.install_actor_axis: f"{self.name}-{suffix}"})
 
 
 def _codex_instance(**_kwargs) -> dict:
@@ -98,6 +116,18 @@ def _workbuddy_instance(
 
 def _swarm_instance(**_kwargs) -> dict:
     return {"config_root": str(Path.home().resolve())}
+
+
+def _swarm_hook_scene() -> HookScene:
+    from jiuwen_memory_entry.local.hosts import swarm_hook_scene
+
+    return swarm_hook_scene
+
+
+def _swarm_document_pipelines(config: dict) -> dict:
+    from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import configure_document_pipelines
+
+    return configure_document_pipelines(config)
 
 
 def _dsh_upgrade(entries: list[dict], choose_profile) -> dict | None:
@@ -404,6 +434,10 @@ def _build_specs() -> dict[str, HostSpec]:
             "jiuwenswarm", CAPABILITIES["jiuwenswarm"], JiuwenSwarmWriter,
             default_hooks=True, native_hooks=True, manual_ok=True, syncable=False,
             instance=_swarm_instance,
+            fixed_capture="all", capture_switch="the Swarm memory plugin switch",
+            install_actor_axis="user", legacy_agent_profile=True, collective_memory=True,
+            hook_scene=_swarm_hook_scene,
+            document_pipelines=_swarm_document_pipelines,
         ),
     }
     return specs

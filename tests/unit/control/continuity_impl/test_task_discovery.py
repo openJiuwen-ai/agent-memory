@@ -104,7 +104,7 @@ def test_bm25_uses_term_frequency_and_document_length(setup):
     assert result["tasks"][0]["score"] == pytest.approx(expected)
 
 
-def test_configured_embedder_failure_does_not_fall_back_to_bm25(setup):
+def test_configured_embedder_failure_falls_back_to_bm25(setup):
     class BrokenEmbedder:
         @staticmethod
         def embed(texts):
@@ -112,9 +112,12 @@ def test_configured_embedder_failure_does_not_fall_back_to_bm25(setup):
 
     service, scope, _, read, _, _ = setup
     service.task_search = TaskSearchIndex(BrokenEmbedder())
-    service.task(scope, TaskRequest("create", "memory", title="memory report"), "o", read)
-    with pytest.raises(RuntimeError, match="embedding unavailable"):
-        service.task(scope, TaskRequest("find", query="memory"), "o", read)
+    task = service.task(scope, TaskRequest("create", "memory", title="memory report"), "o", read)
+    result = service.task(scope, TaskRequest("find", query="memory"), "o", read)
+
+    assert [item["task_id"] for item in result["tasks"]] == [task["task_id"]]
+    assert result["tasks"][0]["match_type"] == "description_bm25"
+    assert result["tasks"][0]["score"] > 0
 
 
 @pytest.mark.parametrize("query", [None, "recall"])

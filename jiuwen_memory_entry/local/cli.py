@@ -38,7 +38,7 @@ from jiuwen_memory_entry.local.home import (
     resolve_home,
 )
 from jiuwen_memory_entry.local.hosts.registry import HOOK_HOSTS, HOST_NAMES, HOSTS, SYNC_HOSTS
-from jiuwen_memory_entry.local.install import connect, disconnect
+from jiuwen_memory_entry.local.install import CAPTURES, connect, disconnect
 
 _BUILDERS: dict[str, Callable[[argparse.ArgumentParser], None]] = {}
 _STATUS_STOP_TIMEOUT = 30.0
@@ -303,7 +303,10 @@ def _connect_parser(parser: argparse.ArgumentParser) -> None:
         "host", choices=HOST_NAMES
     )
     parser.add_argument("--home")
-    parser.add_argument("--capture", choices=("off", "task"), default=None)
+    parser.add_argument(
+        "--capture", choices=CAPTURES, default=None,
+        help="automatic write policy; for JiuwenSwarm use the memory plugin switch",
+    )
     parser.add_argument("--project")
     parser.add_argument("--org")
     parser.add_argument("--profile", default="")
@@ -316,11 +319,16 @@ def _connect_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--yes",
         action="store_true",
-        help="accept capture=task and plugin/hook prompts without interaction",
+        help="accept automatic capture and plugin/hook prompts without interaction",
     )
 
 
 def _run_connect(args) -> int:
+    from jiuwen_memory_entry.local.install import (
+        InstanceRef,
+        select_installation,
+    )
+
     home = _home(args)
     if not home.service_config.exists():
         return _not_initialized(home)
@@ -334,6 +342,18 @@ def _run_connect(args) -> int:
                 "MCP works without --hooks"
             )
             return 3
+    capture = args.capture
+    if capture is None:
+        detected = HOSTS[args.host].instance(
+            profile=args.profile,
+            edition=args.edition,
+            scope=args.scope,
+            project_root=args.project_root,
+        )
+        existing = select_installation(home, args.host, instance=InstanceRef(args.host, **detected))
+        if existing is not None:
+            capture = existing.capture
+    args.capture = capture
     result = connect(
         home,
         args.host,
@@ -352,7 +372,7 @@ def _run_connect(args) -> int:
 
 
 def _connect_confirm(args):
-    """Non-interactive capture=off runs unattended; capture=task still needs --yes."""
+    """Non-interactive automatic capture requires --yes."""
     if args.yes:
         return _auto_confirm
     if args.capture == "off" and not sys.stdin.isatty():
@@ -1365,7 +1385,7 @@ def _run_migrate(args) -> int:
     try:
         plan = plan_migration(Path(args.config), actor_export=args.actor_from_host)
         report = apply_migration(
-            home, plan, confirm=_confirm_capture if not args.yes else (lambda _text: True)
+            home, plan, confirm=_auto_confirm if args.yes else _confirm_capture
         )
     except MigrationError as exc:
         _err(f"migrate failed: {exc}")

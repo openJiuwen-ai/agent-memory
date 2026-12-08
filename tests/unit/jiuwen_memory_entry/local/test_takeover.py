@@ -159,7 +159,6 @@ def own_memory(tmp_path, monkeypatch) -> _OwnMemory:
         ),
     )
     monkeypatch.setattr(cli, "HOST_NAMES", (*cli.HOST_NAMES, _HOST))
-    monkeypatch.setattr(install_module, "SUPPORTED_HOSTS", set(registry.HOSTS))
     return writer
 
 

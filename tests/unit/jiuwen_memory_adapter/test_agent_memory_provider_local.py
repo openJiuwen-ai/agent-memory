@@ -5,11 +5,14 @@ from __future__ import annotations
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from jiuwen_memory.api import Scope
 from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import (
+    AgentMemoryClientError,
     AgentMemoryMemoryProvider,
     _LocalClient,
 )
@@ -39,6 +42,33 @@ def _client():
     client._service = FakeService()
     client._is_initialized = True
     return client
+
+
+@pytest.mark.parametrize("user,document,initialized", [
+    ("swarm-user", True, True),
+    ("", True, True),
+    ("swarm-user", False, True),
+    ("swarm-user", True, False),
+])
+def test_public_local_collective_membership(user, document, initialized):
+    provider = AgentMemoryMemoryProvider(connection="local", install_id="swarm-1")
+    client = _LocalClient("swarm-1")
+    client._actor = {"org": "local", "user": user}
+    client._project = "default"
+    client.collective_document = document
+    provider._client = client
+    provider._initialized = initialized
+
+    membership = provider.local_collective_membership()
+
+    if document and initialized:
+        assert membership.owner == ("local", "default", user)
+        assert membership.enroll_collective == client.enroll_collective
+        assert membership.attach_collective == client.attach_collective
+        assert membership.active_collective_members == client.active_collective_members
+        assert membership.detach_collective == client.detach_collective
+    else:
+        assert membership is None
 
 
 def test_scope_payload_is_the_sdk_five_dimension_mapping():
@@ -97,6 +127,24 @@ def test_explicit_event_id_wins():
     )
     asyncio.run(client.sync_turn_local("u", "a", event_id="other"))
     assert client._service.calls[-1][1]["turn_id"] == "other"
+
+
+def test_scene_turn_without_a_session_id_uses_the_install_id():
+    client = _LocalClient("swarm-1")
+    client._service = FakeService()
+    client._is_initialized = True
+    scene = {"name": "team", "project": "p", "coordinates": {"team": "team-1"}}
+
+    asyncio.run(
+        client.prefetch_local(
+            "q", project="p", duty="general", top_k=10, event_id="t1", scene=scene
+        )
+    )
+    asyncio.run(client.sync_turn_local("user", "assistant", event_id="t1", scene_project="p"))
+
+    assert [payload["host_session_id"] for _, payload in client._service.calls] == [
+        "swarm-1", "swarm-1",
+    ], "an empty session must fall back to the install id instead of failing"
 
 
 def test_service_error_degrades_to_an_empty_view():
@@ -187,6 +235,150 @@ def test_provider_sync_turn_delegates_and_shutdown_releases():
     assert fake.released is True, "shutdown must release the lease"
     assert fake.closed is True, "shutdown must close the client"
     assert provider._client is None
+
+
+def test_local_scene_uses_hooks_for_recall_and_capture():
+    provider = AgentMemoryMemoryProvider(
+        connection="local", install_id="swarm-1", local_scene=True, scene="code", project="repo",
+    )
+    provider._client = client = _client()
+    provider._initialized = True
+    provider._session_id = "s1"
+
+    async def round_trip():
+        client._service.response = (200, {"view": {"text": "project memory"}})
+        assert await provider.prefetch(
+            "question", project="repo", event_id="native-turn",
+        ) == "project memory"
+        client._service.response = (200, {"status": "committed"})
+        assert await provider.sync_turn(
+            "question", "answer", project="repo", event_id="native-turn",
+        ) == {
+            "status": "committed"
+        }
+
+    asyncio.run(round_trip())
+    (recall_path, recall), (capture_path, capture) = client._service.calls
+    assert (recall_path, capture_path) == ("/local/hook/recall", "/local/hook/capture")
+    assert recall["scene"]["name"] == "code"
+    assert recall["scene"]["project"] == "repo"
+    assert recall["project"] == "repo"
+    assert capture["project"] == "repo"
+    assert recall["host_session_id"] == capture["host_session_id"] == "s1"
+    assert recall["turn_id"] == capture["turn_id"]
+    assert "continuity" not in capture
+
+
+def test_local_scene_repeated_prompts_can_complete_in_reverse_order():
+    client = _client()
+
+    async def round_trip():
+        for event_id in ("first", "second"):
+            await client.prefetch_local(
+                "q", project="", duty="general", top_k=10, scene={"project": "p"}, session_id="s1",
+                event_id=event_id,
+            )
+        for event_id in ("second", "first"):
+            await client.sync_turn_local(
+                "q", f"answer-{event_id}", scene_project="p", session_id="s1", event_id=event_id,
+            )
+
+    asyncio.run(round_trip())
+    recalls = [payload["turn_id"] for path, payload in client._service.calls
+               if path.endswith("/recall")]
+    captures = [(payload["turn_id"], payload["answer"]) for path, payload in client._service.calls
+                if path.endswith("/capture")]
+    assert recalls == ["first", "second"]
+    assert captures == [("second", "answer-second"), ("first", "answer-first")]
+
+
+def test_local_scene_capture_survives_many_recalls_and_client_recreation():
+    client = _client()
+    replacement = _client()
+    replacement._service = client._service
+
+    async def round_trip():
+        for index in range(33):
+            await client.prefetch_local(
+                "same question", project="p", duty="general", top_k=10, scene={"project": "p"},
+                event_id=f"turn-{index}", session_id="s1",
+            )
+        await replacement.sync_turn_local(
+            "same question", "original answer", scene_project="p", project="p",
+            event_id="turn-0", session_id="s1",
+        )
+
+    asyncio.run(round_trip())
+    path, capture = replacement._service.calls[-1]
+    assert path.endswith("/capture")
+    first_recall = client._service.calls[0][1]
+    assert capture["turn_id"] == first_recall["turn_id"] == "turn-0"
+    assert capture["host_session_id"] == first_recall["host_session_id"] == "s1"
+    assert capture["project"] == first_recall["project"] == "p"
+
+
+def test_local_scene_without_event_id_recalls_but_does_not_guess_capture():
+    client = _client()
+
+    async def round_trip():
+        for _ in range(2):
+            await client.prefetch_local(
+                "same question", project="p", duty="general", top_k=10,
+                scene={"project": "p"}, session_id="s1",
+            )
+        return await client.sync_turn_local(
+            "same question", "answer", scene_project="p", project="p", session_id="s1",
+        )
+
+    assert asyncio.run(round_trip()) == {
+        "status": "not_written", "reason": "scene capture requires a stable event_id",
+    }
+    assert all(path.endswith("/recall") for path, _ in client._service.calls)
+
+
+@pytest.mark.parametrize(("verb", "endpoint"), [
+    ("search", "recall"),
+    ("list", "recall"),
+    ("read_md_file", "recall"),
+    ("profile-summary-prefetch", "recall"),
+    ("add", "capture"),
+    ("batch_add", "capture"),
+    ("edit_md_file", "capture"),
+    ("evolve", "capture"),
+])
+def test_local_explicit_memory_transport_uses_v1_even_on_error(verb, endpoint):
+    client = _client()
+    calls = []
+
+    def send(request):
+        calls.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(403, json={"error": "PermissionDeniedError"})
+
+    async def invoke():
+        async with httpx.AsyncClient(
+            base_url="http://127.0.0.1", transport=httpx.MockTransport(send),
+        ) as http:
+            client._http = http
+            assert await client._post_verb(verb, {}, write=endpoint == "capture") is None
+
+    asyncio.run(invoke())
+    assert calls == [(f"/v1/{verb}", {})]
+
+
+def test_local_task_tool_returns_client_error_as_tool_failure(monkeypatch):
+    provider = AgentMemoryMemoryProvider(connection="local", install_id="swarm-1")
+    provider._client = client = _client()
+    provider._initialized = True
+    task_call = AsyncMock(side_effect=AgentMemoryClientError("Memory task request failed."))
+    monkeypatch.setattr(client, "task_for_session", task_call)
+    request = {"operation": "find"}
+
+    result = asyncio.run(provider.handle_tool_call(
+        "agent_memory_continuity_task", {"request": request}, host_session_id="conversation-1",
+    ))
+
+    assert json.loads(result) == {"success": False, "error": "Memory task request failed."}
+    task_call.assert_awaited_once_with(request, "conversation-1")
 
 
 def test_non_boolean_portal_option_is_rejected():

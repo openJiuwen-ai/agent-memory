@@ -210,7 +210,10 @@ AgentMemoryMemoryProvider(connection="local", install_id="jiuwenswarm-<id>")
 
 先用 `jiuwen-memory connect jiuwenswarm` 建立安装与令牌。本机模式经 `ensure_service` 自动拉起
 服务、读 `installs/<install_id>/token`，`prefetch` 走 `/local/hook/recall`、`sync_turn` 走
-`/local/hook/capture`，Scope 保持 SDK 五维直映射（不重写身份）。轮次标识优先使用 Rail 传来的
-`event_id`，否则 prefetch 生成并在 sync 复用；两者皆无时不写入。Provider 退出只释放租约，
+`/local/hook/capture`，Scope 保持 SDK 五维直映射（不重写身份）。Swarm 场景要求 Rail
+在召回和写回时传递同一组 `host_session_id` 和 `event_id`。两轮输入相同也独立写回，
+Provider 重建后仍可凭同一标识匹配服务端未过期的待写记录。缺少 `event_id` 时仍召回，
+写回返回 `not_written`。未启用场景的旧接续入口仍可复用 prefetch 生成的轮次 ID。
+Provider 退出只释放租约，
 不关闭服务。迁移旧 SDK 数据用 `jiuwen-memory migrate jiuwenswarm --config <旧配置>`，需要精确
 主体时加 `--actor-from-host <export_actor() 导出的 JSON>`。

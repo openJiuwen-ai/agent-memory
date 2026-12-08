@@ -13,7 +13,11 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 
-from jiuwen_memory.api.collective import dimensions_of, select_collective_coordinates
+from jiuwen_memory.api.collective import (
+    collective_profile_scope,
+    dimensions_of,
+    select_collective_coordinates,
+)
 from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.security import principal
 from jiuwen_memory.common.security.authorization.collective_read import diary_coordinates
@@ -235,8 +239,11 @@ class MdOpsMixin:
         target = context.extensions["collective_target"]
         visibility = None
         has_stable_agent = scope.agent not in ("", "main_agent")
-        if target == "profile" and filename == "USER.md" and scope.user:
-            scopes = self._profile_scopes(scope)
+        if target == "profile" and filename == "USER.md":
+            profile = collective_profile_scope(scope, security)
+            if profile is None:
+                raise ValidationError("Invalid collective document target or filename")
+            scopes = self._profile_scopes(scope) if scope.user else [profile]
             path = "USER.md"
         elif target == "agent" and filename == "MEMORY.md" and has_stable_agent:
             scopes = [scope]

@@ -40,6 +40,7 @@ from jiuwen_memory_entry.local.install import (
     _settings_lock,
     _token_db,
     _write_record,
+    effective_capture,
 )
 from jiuwen_memory_entry.local.locks import acquire_file_lock, release_file_lock
 from jiuwen_memory_entry.local.maintenance import issue_secret
@@ -662,7 +663,11 @@ def apply_migration(
 ) -> MigrationReport:
     if plan.losses and not confirm("losses:\n" + "\n".join(plan.losses) + "\ncontinue?"):
         return MigrationReport(state="aborted", losses=plan.losses)
-    if not confirm("stop the old JiuwenSwarm process before migrating?"):
+    if not confirm(
+        "With the Swarm memory plugin enabled, the Local connection saves both task and ordinary "
+        "turns. Use the plugin switch to turn this off.\n"
+        "Stop the old JiuwenSwarm process before migrating?"
+    ):
         return MigrationReport(state="aborted", losses=plan.losses)
     if plan.actor is None:
         raise MigrationError("cannot migrate without a verified actor")
@@ -720,7 +725,7 @@ def apply_migration(
                 connector_id=connector,
                 actor=install_actor,
                 project=project,
-                capture="task",
+                capture=effective_capture("jiuwenswarm", None),
                 state="connected",
             ),
         )

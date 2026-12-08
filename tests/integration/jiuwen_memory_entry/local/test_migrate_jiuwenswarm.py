@@ -133,7 +133,13 @@ def test_host_export_wins_over_config(tmp_path):
 def test_apply_writes_connector_and_install(home, tmp_path):
     _config(tmp_path)
     plan = plan_migration(tmp_path / "swarm.yaml", actor_export=None)
-    report = apply_migration(home, plan, confirm=lambda _text: True)
+    prompts = []
+
+    def confirm(text):
+        prompts.append(text)
+        return True
+
+    report = apply_migration(home, plan, confirm=confirm)
     assert report.state == "complete", report.message
     settings = yaml.safe_load(home.service_config.read_text(encoding="utf-8"))
     connectors = settings["memory_api"]["globals"]["continuity_connectors"]
@@ -141,6 +147,8 @@ def test_apply_writes_connector_and_install(home, tmp_path):
     assert any(name.startswith("jiuwenswarm-agent-1") for name in connectors)
     record = home.installs_dir / report.install_id / "install.json"
     assert record.exists()
+    assert "capture" not in yaml.safe_load(record.read_text(encoding="utf-8"))
+    assert any("saves both task and ordinary turns" in prompt for prompt in prompts)
     store = LocalTokenStore(str(home.data_dir / "tokens.db"))
     assert store.principal_for_install(report.install_id).revoked is False
     store.close()

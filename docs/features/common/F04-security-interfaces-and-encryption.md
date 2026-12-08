@@ -561,6 +561,12 @@ partial 只表示还有后续范围，该批的成功或失败须检查 items。
 
 ## 6. 密钥管理与分发
 
+Local 服务的 `jiuwen-memory init` 只把模型密钥引用（`${ENV_NAME}`）写入 `service.yaml`；POSIX 下
+服务配置文件权限为 0600、数据目录权限为 0700。密钥引用由服务进程解析，密钥不会由初始化命令
+以明文写入文件。`ModelSettings` 也只接受密钥引用。运维人员手工把真实密钥填进 YAML 仍会让
+密钥以明文落盘；该配置不受静态加密保护，同一操作系统账号下的进程也可读取，应改用环境变量引用
+并将服务目录纳入备份保护策略。
+
 Swarm 内置 SDK 的经验作者密钥优先使用显式配置，其次读取
 `JIUWEN_MEMORY_EXPERIENCE_AUTHOR_KEY`。两者为空时，首次启动生成随机密钥，同一配置目录的
 多个进程共用 `config/.experience-author.key`。部署根目录沿用 `JIUWENSWARM_DATA_DIR`，

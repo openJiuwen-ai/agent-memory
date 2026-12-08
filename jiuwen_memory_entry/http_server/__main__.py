@@ -302,6 +302,13 @@ class HttpServer(Server):
         except RuntimeError as exc:
             raise DreamingRestoreError(str(exc)) from exc
 
+    def bind_request_collective(self, security, credentials, coordinates, verb, payload):
+        from jiuwen_memory.api import bind_collective_context
+
+        if not credentials.api_key:
+            raise AuthenticationError("Collective gateway credentials required")
+        return bind_collective_context(security, coordinates)
+
     def close(self, *, wait=True):
         if self._http_agent_owner is not None and self.agent_connections is not None:
             self.agent_connections.stop_scan_schedule()
@@ -640,7 +647,6 @@ class HttpServer(Server):
                             COLLECTIVE_MANAGER_ID,
                             Context,
                             PermissionDeniedError,
-                            bind_collective_context,
                         )
 
                         if browser_request and security.auth.actor != owner:
@@ -734,15 +740,13 @@ class HttpServer(Server):
                         else:
                             raw_collective = self.headers.get(COLLECTIVE_CONTEXT_HEADER)
                             if raw_collective is not None:
-                                if not credentials.api_key:
-                                    raise AuthenticationError(
-                                        "Collective gateway credentials required"
-                                    )
                                 try:
                                     coordinates = json.loads(raw_collective)
                                 except ValueError as exc:
                                     raise ValidationError("invalid collective context") from exc
-                                security = bind_collective_context(security, coordinates)
+                                security = srv.bind_request_collective(
+                                    security, credentials, coordinates, verb, payload,
+                                )
                             body = invoke_api(srv.api, verb, payload, security)
                         if verb != _PROFILE_PREFETCH_VERB:
                             srv.register_profile_owner(security)
@@ -842,7 +846,7 @@ class HttpServer(Server):
                 path = self.path.rstrip("/")
                 portal_route = path == "/portal" or self.path.startswith("/portal/api/")
                 verb = path.removeprefix("/v1/")
-                private_route = verb in CONFIG_VERBS or verb in {
+                private_route = path.startswith("/local/hook/") or verb in CONFIG_VERBS or verb in {
                     _PROFILE_PREFETCH_VERB, "read_md_file", "edit_md_file",
                 }
                 if portal_route or self._uses_portal_session() or private_route:

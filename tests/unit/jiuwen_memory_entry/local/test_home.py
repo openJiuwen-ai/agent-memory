@@ -67,6 +67,9 @@ def test_template_carries_local_policies_and_document_mode(tmp_path):
     assert memory["authenticator"]["default"]["target"] == "local_token"
     assert memory["binding_policy"]["default"]["target"] == "loopback"
     assert settings["local"]["org"] == "local"
+    assert "capture" not in settings["local"], "capture is managed per install, not service config"
+    assert memory["globals"]["llm_api_key"] == "${JIUWEN_MEMORY_LLM_KEY}"
+    assert memory["globals"]["embedder_api_key"] == "${JIUWEN_MEMORY_EMBED_KEY}"
 
 
 def test_resolve_home_env_override(monkeypatch, tmp_path):
