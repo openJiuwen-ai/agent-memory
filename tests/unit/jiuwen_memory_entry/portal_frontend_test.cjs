@@ -77,6 +77,7 @@ function setup(handler, listHandler, {
   bootstrap, bootstrapStatus=200, hash=bootstrap?'#access=grant':'', onHeaders,
   history={state:null,replaceState(state){this.state=state;}},
   profileHandler=async () => response({available:false}),
+  dreamingHandler=async () => response({jobs: [], changes: []}),
   storage=memoryStorage(), timers={setTimeout,clearTimeout},
 } = {}) {
   const copied=[];
@@ -88,7 +89,6 @@ function setup(handler, listHandler, {
   const nodes = new Map();
   const get = id => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); };
   for (const id of ['source', 'search-source', 'agent', 'project', 'tier', 'memory-class']) get(id).value = '*';
-  get('profile-summary-form').hidden = true;
   get('lifecycle').value = 'active';
   for (const [tag, id] of html.matchAll(/<[^>]+ id="([^"]+)"[^>]*>/g)) {
     for (const [, marker, key] of tag.matchAll(/ (data-i18n(?:-label|-placeholder)?)="(\w+)"/g)) {
@@ -116,7 +116,7 @@ function setup(handler, listHandler, {
     location: {hash,pathname:"/portal/",search:"",reload() { reloads++; }},
     URL,URLSearchParams,history,
     document, localStorage: storage,
-    ...timers, navigator: {clipboard: {writeText: async text => {copied.push(text);}}},
+    setInterval: () => 0, ...timers, navigator: {clipboard: {writeText: async text => {copied.push(text);}}},
     Option: function (text, value) { const el = new Element('option'); el.textContent = text; el.value = value; return el; },
     fetch: async (url, args) => {
       if (url === '/portal/api/bootstrap' && bootstrap) {
@@ -126,7 +126,8 @@ function setup(handler, listHandler, {
       assert.match(url, /^\/v1\//);
       onHeaders?.(args.headers);
       const action = url.split('/').pop();
-      if (action.startsWith('profile-summary')) {
+      if (action === 'dreaming_activity') return dreamingHandler(action);
+      if (action.startsWith('profile_summary')) {
         return profileHandler(action, JSON.parse(args.body));
       }
       if (action === 'list' && listHandler) {
@@ -1021,11 +1022,18 @@ async function dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard() {
 }
 
 async function profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft() {
-  let body = '## 用户偏好\n- **先给结论**\n<img src=x onerror=alert(1)>';
+  let body = [
+    '## 人物档案', '长期维护记忆服务。', '', '- ', '',
+    '## 个人偏好与协作方式', '- **先给结论**', '<img src=x onerror=alert(1)>', '',
+    '## 当前阶段与长期目标', '- ', '',
+    '## 工作背景与常用环境', '常用项目：agent-memory。',
+  ].join('\n');
   let revision = 'original';
+  let saves = 0;
   const page = setup(() => assert.fail('unexpected API'), undefined, {
     profileHandler: async (action, payload) => {
-      if (action === 'profile-summary-edit') {
+      if (action === 'profile_summary_edit') {
+        saves++;
         if (payload.revision !== revision) return response({error:'ConflictError'}, false, 409);
         body = payload.body;
         revision = 'saved';
@@ -1034,24 +1042,120 @@ async function profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft() {
     },
   });
   await page.run('loadOverview()');
-  assert.match(page.get('profile-summary-body').textContent, /用户偏好.*先给结论.*<img/);
-  assert.deepEqual(page.get('profile-summary-body').children.map(child => child.tag),
-    ['h4', 'ul', 'div']);
-  page.get('edit-profile-summary').onclick();
-  assert.equal(page.get('profile-summary-input').value, body);
-  page.get('profile-summary-input').value = '## 用户偏好\n- 回答用中文';
-  await page.get('profile-summary-form').onsubmit({preventDefault() {}});
-  assert.match(page.get('profile-summary-body').textContent, /回答用中文/);
-  assert.equal(page.get('profile-summary-form').hidden, true);
-  page.get('edit-profile-summary').onclick();
-  page.get('profile-summary-input').value = '我的未保存修改';
-  body = 'Dreaming 的更新';
+  const document = () => page.get('profile-summary-body');
+  const edit = () => document().children[0].children[0];
+  const copy = () => document().children[1];
+  assert.deepEqual(copy().children.filter(child => child.tag === 'h3').map(child => child.textContent),
+    ['人物档案', '个人偏好与协作方式', '工作背景与常用环境']);
+  assert.match(copy().textContent, /先给结论.*<img/);
+  assert.match(copy().children[0].children[0].innerHTML, /<svg/);
+  assert.deepEqual(copy().children[1].children.map(item => item.textContent), ['长期维护记忆服务。']);
+  assert.match(edit().getAttribute('aria-label'), /编辑.*画像/);
+
+  edit().onclick();
+  let form = document().children.at(-1);
+  let input = form.children[0];
+  assert.equal(input.value, body);
+  assert.equal(copy().hidden, true);
+  const expected = '## 个人偏好与协作方式\n- 回答用中文';
+  input.value = expected;
+  await form.onsubmit({preventDefault() {}});
+  assert.equal(body, expected);
+  assert.equal(saves, 1);
+  assert.match(copy().textContent, /回答用中文/);
+  assert.equal(copy().children.filter(child => child.tag === 'h3').length, 1);
+  assert.equal(edit().disabled, false);
+
+  edit().onclick();
+  form = document().children.at(-1);
+  input = form.children[0];
+  input.value = '我的未保存修改';
+  body = '# 用户画像\n\n### 用户偏好\nDreaming 的更新';
   revision = 'dreaming';
-  await page.get('profile-summary-form').onsubmit({preventDefault() {}});
-  assert.match(page.get('profile-summary-status').textContent, /草稿仍在编辑框中/);
-  assert.equal(page.get('profile-summary-input').value, '我的未保存修改');
-  await page.get('cancel-profile-summary').onclick();
-  assert.match(page.get('profile-summary-body').textContent, /Dreaming 的更新/);
+  await form.onsubmit({preventDefault() {}});
+  assert.match(form.children[2].textContent, /草稿仍在编辑框中/);
+  assert.equal(input.value, '我的未保存修改');
+  await form.children[1].children[0].onclick();
+  assert.match(copy().textContent, /用户偏好.*Dreaming 的更新/);
+  assert.match(edit().innerHTML, /<svg/);
+}
+
+async function profileHeroUsesProfileKeywordsAndAlwaysShowsHistory() {
+  let body = '## 人物档案\n维护记忆服务。\n\n## 个人偏好与协作方式\n- **先给结论**：随后补充细节。\n\n'
+    + '## 当前阶段与长期目标\n\n## 工作背景与常用环境\n常用项目：agent-memory。';
+  let completed = null;
+  const page = setup(() => assert.fail('unexpected API'), undefined, {
+    profileHandler: async () => response({available: true, body, revision: 'r1'}),
+    dreamingHandler: async () => response({available: true, completed}),
+  });
+  await page.run('loadProfileSummary()');
+  const hero = page.get('profile-summary-hero');
+  const footer = page.get('profile-summary-footer');
+  const avatar = () => hero.children[0].children[0].children[0].textContent;
+  assert.equal(avatar(), 'M');
+  assert.match(hero.textContent, /先给结论/);
+  assert.match(hero.textContent, /agent-memory/);
+  assert.equal(footer.hidden, false);
+  assert.match(footer.textContent, /暂无整理记录/);
+
+  const kept = {scope: {session: 'a'}, unit_id: 'same'};
+  const retired = {scope: {session: 'b'}, unit_id: 'same'};
+  completed = {participating_count: 5, changes: [{kept, retired: {...retired, lifecycle: 'archived'}}],
+    at: new Date().toISOString()};
+  await page.run('loadDreamingActivity()');
+  assert.match(footer.textContent, /5 条记忆参与整理.*合并 1 条.*归档 1 条/);
+
+  body = body.replace('维护记忆服务。', '- **昵称**：小明');
+  await page.run('loadProfileSummary()');
+  assert.equal(avatar(), '小');
+}
+
+async function dreamingChangesShowOnlyActualMemoryChanges() {
+  const completed = {
+    changes: [], profile_available: true, summary_paths: ['memory/memory_summary.md'],
+    at: new Date().toISOString(),
+  };
+  const page = setup((action, payload) => {
+    assert.equal(action, 'get');
+    assert.equal(payload.unit_id, 'old');
+    return response({...unit('爱吃苹果'), id: 'old', lifecycle: 'archived'});
+  }, undefined, {
+    dreamingHandler: async () => response({available: true, completed}),
+  });
+  const trigger = page.get('dreaming-changes');
+  const panel = page.get('dreaming-results');
+  const list = page.get('memory-list');
+  list.textContent = '现有记忆';
+
+  await page.run('loadDreamingActivity()');
+  assert.equal(trigger.hidden, true);
+  assert.equal(panel.hidden, true);
+
+  completed.changes = [{
+    action: 'duplicate',
+    retired: {scope: {}, unit_id: 'old', title: '爱吃苹果', excerpt: '一段很长的旧记忆正文', lifecycle: 'archived'},
+    kept: {scope: {}, unit_id: 'kept', title: '喜欢苹果', excerpt: '一段很长的保留记忆正文'},
+  }];
+  await page.run('loadDreamingActivity()');
+  assert.equal(trigger.hidden, false);
+  trigger.onclick();
+  assert.equal(panel.hidden, false);
+  assert.equal(panel.textContent, '合并了 1 条归档了 1 条');
+  assert.equal(list.textContent, '现有记忆');
+  const [merged, archived] = panel.children[0].children;
+  const drawer = page.get('dreaming-change-dialog');
+  const changes = page.get('dreaming-change-list');
+  merged.onclick();
+  assert.equal(drawer.open, true);
+  assert.equal(changes.textContent, '爱吃苹果喜欢苹果');
+  page.get('close-dreaming-change').onclick();
+  archived.onclick();
+  assert.equal(changes.textContent, '爱吃苹果');
+  await changes.children[0].children[0].onclick();
+  assert.equal(drawer.open, false);
+  assert.equal(page.get('detail-dialog').open, true);
+  trigger.onclick();
+  assert.equal(panel.hidden, true);
 }
 
 async function profileSummaryUpdateUsesExistingJobs() {
@@ -1070,20 +1174,29 @@ async function profileSummaryUpdateUsesExistingJobs() {
     return response({status:nextStatus});
   }, undefined, {
     profileHandler: async () => response({available:true, body, revision:'summary'}),
+    dreamingHandler: async action => {
+      actions.push(action);
+      return response({jobs: [], changes: []});
+    },
   });
   await page.run('loadProfileSummary()');
   const button = page.get('update-profile-summary');
   assert.equal(button.hidden, false);
+  assert.equal(page.get('profile-summary-body').children[2].hidden, true, 'short profile needs no toggle');
   const update = button.onclick();
   assert.equal(button.disabled, true);
+  assert.match(page.get('profile-summary-footer').textContent, /正在根据新增记忆整理摘要/);
+  assert.doesNotMatch(page.get('profile-summary-status').textContent, /正在根据新增记忆整理摘要/);
   await button.onclick();
   await update;
-  assert.deepEqual(actions, ['evolve', 'job_status']);
-  assert.equal(page.get('profile-summary-body').textContent, '先给结论。');
+  assert.deepEqual(actions, ['dreaming_activity', 'evolve', 'job_status', 'dreaming_activity']);
+  assert.equal(page.get('profile-summary-body').children[1].textContent, '先给结论。');
   assert.match(page.get('profile-summary-status').textContent, /已更新/);
+  await button.onclick();
+  assert.equal(page.get('profile-summary-status').textContent, '');
   nextStatus = 'failed';
   await button.onclick();
-  assert.equal(page.get('profile-summary-body').textContent, '先给结论。');
+  assert.equal(page.get('profile-summary-body').children[1].textContent, '先给结论。');
   assert.match(page.get('profile-summary-status').textContent, /请重试/);
   assert.equal(button.disabled, false);
 }
@@ -1835,6 +1948,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await unifiedSearchKeepsScopesSeparate();
   await topicShortcutsUseExistingFilters();
   await profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft();
+  await profileHeroUsesProfileKeywordsAndAlwaysShowsHistory();
+  await dreamingChangesShowOnlyActualMemoryChanges();
   await profileSummaryUpdateUsesExistingJobs();
   await overviewCountsAndFailure();
   await freshCopy();

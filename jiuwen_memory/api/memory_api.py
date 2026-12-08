@@ -495,8 +495,11 @@ class MemoryAPI(ABC):
         同口径，F08 D5）。文档模式真源是 md + 影子索引，非文档模式无 md 文件——
         ``InMemoryEngine`` 抛 :class:`~common.errors.ValidationError`。
 
-        ``whole_document=True`` 读取本人的 Dreaming ``user_profile.md``，不接受行范围或
-        Context 扩展。返回 ``{"body": ..., "revision": ...}``，未生成时两个字段均为空。
+        ``whole_document=True`` 读取 Dreaming 文档，不接受行范围。本人
+        ``user_profile.md`` 不接收 Context 扩展。``memory_summary.md`` 可使用
+        ``coords.project`` 定位本人的项目摘要，或使用可信群体坐标与
+        ``collective_target`` 读取项目或团队摘要。返回 ``{"body": ..., "revision": ...}``，
+        没有当前可用的文档时两个字段均为空。
         """
 
     @abstractmethod

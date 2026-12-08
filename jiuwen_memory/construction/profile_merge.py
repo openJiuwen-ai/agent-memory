@@ -24,6 +24,10 @@ class ProfileMerge(ConstructionOperator):
     def health(self) -> None:
         """The merge strategy has no state to check by default."""
 
+    def needs_refresh(self, current_profile: str) -> bool:
+        """Return whether an existing body needs a format update without new evidence."""
+        return False
+
     @abstractmethod
     def merge(self, current_profile: str, new_memories: Sequence[str]) -> str:
         """Return the complete Markdown body for the caller to validate and publish."""

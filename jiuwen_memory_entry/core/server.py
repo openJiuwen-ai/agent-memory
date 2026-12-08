@@ -80,7 +80,9 @@ class Server:
         memory = config.settings.get("memory_api")
         if not memory:
             return config
-        prepared, _, _ = _prepare_document_dreaming(memory, resident=True)
+        prepared, _, _ = _prepare_document_dreaming(
+            memory, resident=True, allow_default_index=True,
+        )
         if prepared is memory:
             return config
         return replace(config, settings={**config.settings, "memory_api": prepared})
@@ -241,7 +243,9 @@ class Server:
         if callable(restore):
             restore()
         memory = self.config.settings.get("memory_api") or {}
-        _, _, self._profile_interval = _prepare_document_dreaming(memory)
+        _, _, self._profile_interval = _prepare_document_dreaming(
+            memory, allow_default_index=True,
+        )
         if self._profile_interval is not None and self._uses_configured_security:
             owner = fixed_personal_owner(memory)
             if owner is not None:

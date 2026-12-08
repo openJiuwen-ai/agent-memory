@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from contextlib import AbstractContextManager
 
 from jiuwen_memory.common.errors import UnsupportedStorageCapabilityError
 from jiuwen_memory.common.factory.factory import Factory
@@ -22,7 +23,7 @@ from jiuwen_memory.common.type_def import MemoryUnit, Scope
 
 from .base import BaseStore, StoreType
 from .security import StorageAccessContext
-from .types import ScoredID, TextQuery, VectorQuery
+from .types import ConsolidationMember, ScoredID, TextQuery, VectorQuery
 
 
 class ShadowIndexProducer(Factory):
@@ -40,6 +41,7 @@ class DocumentShadowIndex(BaseStore):
     """文档场景影子索引契约。"""
 
     supports_profile_inputs = False
+    supports_document_consolidation = False
 
     def profile_input_high_watermark(
         self, scope: Scope, *, access: StorageAccessContext | None = None,
@@ -53,9 +55,57 @@ class DocumentShadowIndex(BaseStore):
 
     def profile_input_page(
         self, scope: Scope, after: int, through: int, limit: int, *,
-        access: StorageAccessContext | None = None,
+        document: str | None = None, access: StorageAccessContext | None = None,
     ) -> list[tuple[int, str, bytes]]:
         raise UnsupportedStorageCapabilityError("profile input page unavailable")
+
+    def summary_headers(
+        self, scope: Scope, key: str, *, access: StorageAccessContext | None = None,
+    ) -> dict[str, str]:
+        """Read source-validation headers keyed by the summary body digest."""
+        raise UnsupportedStorageCapabilityError("long-term summary metadata unavailable")
+
+    def save_summary_headers(
+        self, scope: Scope, key: str, headers: dict[str, str], *,
+        access: StorageAccessContext | None = None,
+    ) -> None:
+        """Durably stage headers before the associated Markdown is replaced."""
+        raise UnsupportedStorageCapabilityError("long-term summary metadata unavailable")
+
+    def consolidation_vectors(
+        self, scope: Scope, texts: list[str], *, access: StorageAccessContext | None = None,
+    ) -> list[list[float]]:
+        raise UnsupportedStorageCapabilityError("consolidation embeddings unavailable")
+
+    def consolidation_members(
+        self, scope: Scope, buckets: list[Scope], key: str, *,
+        partitions: list[str] | None = None,
+        access: StorageAccessContext | None = None,
+    ) -> list[ConsolidationMember]:
+        """Read member vectors in the requested consolidation partitions."""
+        raise UnsupportedStorageCapabilityError("consolidation clusters unavailable")
+
+    def consolidation_guard(
+        self, scope: Scope, key: str, *, access: StorageAccessContext | None = None,
+    ) -> AbstractContextManager:
+        raise UnsupportedStorageCapabilityError("consolidation writer unavailable")
+
+    def consolidation_cluster_revision(
+        self, scope: Scope, key: str, *, access: StorageAccessContext | None = None,
+    ) -> int:
+        raise UnsupportedStorageCapabilityError("consolidation clusters unavailable")
+
+    def save_consolidation_members(
+        self, scope: Scope, key: str, members: list[ConsolidationMember], *, revision: int,
+        access: StorageAccessContext | None = None,
+    ) -> None:
+        raise UnsupportedStorageCapabilityError("consolidation clusters unavailable")
+
+    def consolidation_cursor(
+        self, scope: Scope, key: str, *, through: int | None = None,
+        access: StorageAccessContext | None = None,
+    ) -> int:
+        raise UnsupportedStorageCapabilityError("memory consolidation cursor unavailable")
 
     @property
     def write_lock_key(self) -> str:

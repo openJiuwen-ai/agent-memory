@@ -35,10 +35,17 @@ from jiuwen_memory.common.type_def import (
     RawPayload,
     Scope,
 )
-from jiuwen_memory.config.document_flag import resolve_index_builder_default
+from jiuwen_memory.config.document_flag import (
+    WRITE_DOCUMENT_KEY,
+    resolve_index_builder_default,
+    should_write_document,
+)
 from jiuwen_memory.construction import EvolveMode
 from jiuwen_memory.construction.classifier import Classifier, ClassifierProducer
-from jiuwen_memory.construction.evolver import Evolver, EvolverProducer, ProfileSummaryOperation
+from jiuwen_memory.construction.evolver import (
+    Evolver,
+    EvolverProducer,
+)
 from jiuwen_memory.construction.index_builder import (
     IndexBuilder,
     IndexBuilderProducer,
@@ -122,6 +129,7 @@ from jiuwen_memory.control.types import (
     DeleteMode,
     DeleteSelector,
     EvolveTaskOptions,
+    MemoryConsolidationOperation,
     MemoryListResult,
     MemoryPatch,
     PermissionContext,
@@ -134,6 +142,7 @@ from jiuwen_memory.ingest.hierarchy_hints import enrich_snapshot_hints
 from jiuwen_memory.ingest.ingestor import Ingestor, IngestorProducer
 from jiuwen_memory.retrieval.retriever import Retriever, RetrieverProducer
 from jiuwen_memory.retrieval.types import RetrievalQuery, RetrievalResult
+from jiuwen_memory.storage.domain_store import DomainStore
 from jiuwen_memory.storage.kv import KVStore, list_units, load_units
 from jiuwen_memory.storage.store_manager import StoreManagerProducer, resolve_name
 from jiuwen_memory.storage.types import IndexRemoveMode
@@ -227,6 +236,8 @@ def _expand_provenance_descendants(
 class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
     """编排接口层各语义；驱动接入/构建/检索算子与真源 Store 完成。"""
 
+    supports_default_memory_consolidation = True
+
     @property
     def supports_exact_metadata_lookup(self) -> bool:
         """Whether list metadata equality reads committed truth without index lag."""
@@ -255,6 +266,7 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         mode_evolvers: dict[EvolveMode, Evolver | ModeEvolverBinding] | None = None,
         privacy: PrivacyProtection | None = None,
         executor=None,
+        domain_store: DomainStore | None = None,
     ) -> None:
         self._ingestor = ingestor
         self._index = index_builder
@@ -262,6 +274,7 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         self._retrieval_pipelines = RetrievalPipelines(retriever, retrieval_pipelines)
         self._mode_evolvers = dict(mode_evolvers or {})
         self._kv = kv
+        self._domain_store = domain_store
         self._scheduler = scheduler
         self._evolver = evolver
         self._lifecycle = lifecycle
@@ -282,6 +295,10 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
     def kv(self) -> KVStore:
         """真源 KV 端口（API 层 dreaming 编排读注册表用，见 MemoryEngine.kv）。"""
         return self._kv
+
+    @property
+    def document_store(self) -> DomainStore | None:
+        return self._domain_store
 
     @property
     def pipeline(self) -> MemoryPipeline | None:
@@ -913,7 +930,7 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         candidate: CandidateSource | dict | None = None,
         buckets: list[Scope] | None = None,
         denied_scopes: list[str] | None = None,
-        summarize_profile: ProfileSummaryOperation | None = None,
+        consolidate_memory: MemoryConsolidationOperation | None = None,
     ) -> str | None:
         _ensure_local_scope(scope)
         if self._job_factory is None:
@@ -943,7 +960,7 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             retriever=self._retriever,
             buckets=buckets,
             denied_scopes=denied_scopes,
-            summarize_profile=summarize_profile,
+            consolidate_memory=consolidate_memory,
             evolver_for_unit=self._evolver_for_unit,
         )
 
@@ -1097,13 +1114,19 @@ def _build(config):
 
     retriever = RetrieverProducer.dep(config, default="pipeline")
     retrieval_pipelines = build_retrieval_pipelines(config)
+    storage = StoreManagerProducer.resolve(config)
+    kv_name = resolve_name(config, "kv_store")
+    domain_store = (
+        None if should_write_document(config.get(WRITE_DOCUMENT_KEY, False))
+        else storage.domain_store_for_kv(kv_name)
+    )
     return InMemoryEngine(
         IngestorProducer.dep(config, default="simple"),
         require_full_write_chain(
             IndexBuilderProducer.dep(config, "index_builder", default=ib_default)
         ),
         retriever,
-        StoreManagerProducer.resolve(config).kv(resolve_name(config, "kv_store")),
+        storage.kv(kv_name),
         SchedulerProducer.dep(config, default="in_process"),
         EvolverProducer.dep(config, default="orchestrating"),
         LifecycleProducer.dep(config, default="kv"),
@@ -1114,4 +1137,5 @@ def _build(config):
         job_factory=_opt_job_factory(),
         policy=PolicyProducer.build_named("default", config.ctx),
         executor=executor_from_config(config),
+        domain_store=domain_store,
     )

@@ -18,6 +18,8 @@ F07 把原统一 ``Storage`` ABC 拆为管理面 :class:`~storage.store_manager.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from typing import Any
 
 from jiuwen_memory.common.errors import UnsupportedStorageCapabilityError
@@ -37,7 +39,13 @@ from jiuwen_memory.common.type_def import (
 )
 
 from .security import StorageAccessContext, StorageSecurity
-from .types import IndexRemoveMode, IndexWriteMode, MemoryListResult, ShardedGetResult
+from .types import (
+    ConsolidationMember,
+    IndexRemoveMode,
+    IndexWriteMode,
+    MemoryListResult,
+    ShardedGetResult,
+)
 
 
 class DomainStoreProducer(Factory):
@@ -74,13 +82,21 @@ class DomainStore(ABC):
         return "Domain store does not support profile documents"
 
     def profile_snapshot(
-        self, scope: Scope, *, access: StorageAccessContext | None = None,
+        self, scope: Scope, *, document: str | None = None,
+        access: StorageAccessContext | None = None,
     ) -> str | None:
+        """Return the complete snapshot used for revision and source validation."""
         raise UnsupportedStorageCapabilityError(self.profile_unavailable_reason)
+
+    def personal_summary_sources(
+        self, scope: Scope, *, access: StorageAccessContext | None = None,
+    ) -> list[str]:
+        return []
 
     def publish_profile(
         self, scope: Scope, text: str, previous_text: str | None, *,
-        access: StorageAccessContext | None = None,
+        document: str | None = None, access: StorageAccessContext | None = None,
+        verify_inputs: Callable[[], None] | None = None,
     ) -> bool:
         raise UnsupportedStorageCapabilityError(self.profile_unavailable_reason)
 
@@ -93,6 +109,66 @@ class DomainStore(ABC):
         self, scope: Scope, buckets: list[Scope], start: int, upper: int, *,
         access: StorageAccessContext | None = None,
     ) -> list[MemoryUnit]:
+        raise UnsupportedStorageCapabilityError(self.profile_unavailable_reason)
+
+    @property
+    def supports_document_consolidation(self) -> bool:
+        return False
+
+    def configure_kv_consolidation(
+        self, embed: Callable[[list[str]], list[list[float]]],
+        refresh: Callable[[list[MemoryUnit]], None], *, embedder_name: str = "default",
+    ) -> bool:
+        return False
+
+    def consolidation_vectors(
+        self, scope: Scope, texts: list[str], *, access: StorageAccessContext | None = None,
+    ) -> list[list[float]]:
+        raise UnsupportedStorageCapabilityError("consolidation embeddings unavailable")
+
+    def consolidation_members(
+        self, scope: Scope, buckets: list[Scope], key: str, *,
+        partitions: list[str] | None = None,
+        access: StorageAccessContext | None = None,
+    ) -> list[ConsolidationMember]:
+        """Read member vectors in the requested consolidation partitions."""
+        raise UnsupportedStorageCapabilityError("consolidation clusters unavailable")
+
+    def consolidation_guard(
+        self, scope: Scope, key: str, *, access: StorageAccessContext | None = None,
+    ) -> AbstractContextManager:
+        raise UnsupportedStorageCapabilityError("consolidation writer unavailable")
+
+    def consolidation_cluster_revision(
+        self, scope: Scope, key: str, *, access: StorageAccessContext | None = None,
+    ) -> int:
+        raise UnsupportedStorageCapabilityError("consolidation clusters unavailable")
+
+    def save_consolidation_members(
+        self, scope: Scope, key: str, members: list[ConsolidationMember], *, revision: int,
+        access: StorageAccessContext | None = None,
+    ) -> None:
+        raise UnsupportedStorageCapabilityError("consolidation clusters unavailable")
+
+    def consolidation_page(
+        self, scope: Scope, buckets: list[Scope], key: str, limit: int, *,
+        document: str | None = None, matches: Callable[[MemoryUnit], bool] | None = None,
+        access: StorageAccessContext | None = None,
+    ) -> tuple[int, list[MemoryUnit]]:
+        raise UnsupportedStorageCapabilityError(self.profile_unavailable_reason)
+
+    def advance_consolidation(
+        self, scope: Scope, buckets: list[Scope], key: str, through: int, *,
+        access: StorageAccessContext | None = None,
+    ) -> None:
+        raise UnsupportedStorageCapabilityError(self.profile_unavailable_reason)
+
+    def commit_consolidation(
+        self, before: tuple[MemoryUnit, MemoryUnit], after: tuple[MemoryUnit, MemoryUnit], *,
+        access: StorageAccessContext | None = None,
+        on_commit: Callable[[], None] | None = None,
+    ) -> bool | None:
+        """Call on_commit once truth is durable, before any fallible index refresh."""
         raise UnsupportedStorageCapabilityError(self.profile_unavailable_reason)
 
     @property

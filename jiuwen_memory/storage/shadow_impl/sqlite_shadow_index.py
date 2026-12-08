@@ -26,12 +26,16 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import threading
-from datetime import datetime
+from contextlib import AbstractContextManager
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
 
 from jiuwen_memory.common.embedder.base import Embedder, EmbedderProducer
+from jiuwen_memory.common.embedder.embedder_impl.hashing_embedder import HashingEmbedder
 from jiuwen_memory.common.errors import ConflictError, NotFoundError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import get_logger
@@ -63,8 +67,12 @@ from jiuwen_memory.config.encryption import AtRestLocation
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.security import StorageAccessContext
 from jiuwen_memory.storage.shadow import DocumentShadowIndex, ShadowIndexProducer
-from jiuwen_memory.storage.sync_gate import resource_path_key
-from jiuwen_memory.storage.types import ScoredID, TextQuery, VectorQuery
+from jiuwen_memory.storage.sync_gate import (
+    document_operation,
+    open_exclusive_writer_file,
+    resource_path_key,
+)
+from jiuwen_memory.storage.types import ConsolidationMember, ScoredID, TextQuery, VectorQuery
 
 _DEFAULT_PROJECT = ""  # 无 project 时的兜底值：空串=跨项目可见（IN ['', value] 命中）
 _DEFAULT_CLASS = (
@@ -203,6 +211,10 @@ CREATE TABLE IF NOT EXISTS memory_unit (
     t_event      INTEGER,
     unit_json    BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS long_term_summary_header (
+    document_key TEXT PRIMARY KEY,
+    headers_json TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_content_hash ON memory_unit(content_hash);
 CREATE INDEX IF NOT EXISTS idx_md_filename ON memory_unit(md_filename);
 CREATE INDEX IF NOT EXISTS idx_project_category ON memory_unit(project, category);
@@ -271,6 +283,7 @@ _SYSTEM_PREDICATE_COLUMNS = {
     "t_event": "t_event",
     "system_metadata.project": "project",
     "system_metadata.memory_class": "category",
+    "system_metadata.md_filename": "md_filename",
     "system_metadata.collective.project": (
         "COALESCE(json_extract(CAST(unit_json AS TEXT), '$.system_metadata.project'), '')"
     ),
@@ -405,7 +418,7 @@ def _requires_vector_prefilter(
         return False
     scoped_fields = {
         "unit_id", "id", "system_metadata.memory_class", "system_metadata.team",
-        "system_metadata.is_credential",
+        "system_metadata.is_credential", "system_metadata.md_filename",
         "system_metadata.collective.project", "system_metadata.collective.team",
         "system_metadata.collective.group", "system_metadata.collective.shareable",
         "system_metadata.collective_destination",
@@ -660,7 +673,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         _ensure_private_scope_index(conn)
         # Upgrade an existing cursor before the first post-upgrade memory edit.
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='profile_input'").fetchone():
-            conn.execute(self._PROFILE_UPDATE_TRIGGER)
+            self._upgrade_profile_update_trigger(conn)
         return conn
 
     def _require_conn(self) -> sqlite3.Connection:
@@ -1170,14 +1183,81 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                 raise
 
     supports_profile_inputs = True
+    supports_document_consolidation = True
 
+    _PROFILE_INPUT_JSON_FIELDS = (
+        "tier",
+        "system_metadata.team",
+        "system_metadata.group",
+        "system_metadata.collective_parent_project",
+        "system_metadata.collective_parent_team",
+        "system_metadata.collective_destination",
+        "system_metadata.shareable",
+    )
     _PROFILE_UPDATE_TRIGGER = (
         "CREATE TRIGGER IF NOT EXISTS profile_input_update "
-        "AFTER UPDATE OF content_hash ON memory_unit "
-        "WHEN OLD.content_hash IS NOT NEW.content_hash BEGIN "
-        "DELETE FROM profile_input WHERE unit_id=OLD.unit_id; "
+        "AFTER UPDATE OF content_hash, lifecycle, t_valid, t_invalid, category, "
+        "t_event, md_filename, project, unit_json ON memory_unit "
+        "WHEN OLD.content_hash IS NOT NEW.content_hash OR OLD.lifecycle IS NOT NEW.lifecycle "
+        "OR OLD.t_valid IS NOT NEW.t_valid OR OLD.t_invalid IS NOT NEW.t_invalid "
+        "OR OLD.category IS NOT NEW.category OR OLD.md_filename IS NOT NEW.md_filename "
+        "OR OLD.project IS NOT NEW.project OR OLD.t_event IS NOT NEW.t_event "
+        + "".join(
+            f"OR json_extract(CAST(OLD.unit_json AS TEXT), '$.{field}') IS NOT "
+            f"json_extract(CAST(NEW.unit_json AS TEXT), '$.{field}') "
+            for field in _PROFILE_INPUT_JSON_FIELDS
+        )
+        + "BEGIN DELETE FROM profile_input WHERE unit_id=OLD.unit_id; "
         "INSERT INTO profile_input(unit_id) VALUES (NEW.unit_id); END"
     )
+
+    @classmethod
+    def _upgrade_profile_update_trigger(cls, conn: sqlite3.Connection) -> None:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='profile_input_update'"
+        ).fetchone()
+        if row and all(f"'$.{field}'" in row[0] for field in cls._PROFILE_INPUT_JSON_FIELDS):
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("DROP TRIGGER IF EXISTS profile_input_update")
+            conn.execute(cls._PROFILE_UPDATE_TRIGGER)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+    @staticmethod
+    def _record_profile_time_changes(conn: sqlite3.Connection, *, fresh: bool) -> None:
+        # The projections round to milliseconds. Process only completed milliseconds.
+        now = int(datetime.now(UTC).timestamp() * 1000) - 1
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS profile_time_watermark ("
+            "singleton INTEGER PRIMARY KEY CHECK (singleton=1), through_ms INTEGER NOT NULL)"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_memory_valid ON memory_unit(t_valid)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_memory_invalid ON memory_unit(t_invalid)")
+        conn.execute(
+            "INSERT OR IGNORE INTO profile_time_watermark(singleton, through_ms) VALUES (1, ?)",
+            (now if fresh else 0,),
+        )
+        (previous,) = conn.execute(
+            "SELECT through_ms FROM profile_time_watermark WHERE singleton=1",
+        ).fetchone()
+        if now <= previous:
+            return
+        boundaries = (
+            "SELECT unit_id FROM memory_unit WHERE t_valid>? AND t_valid<=? AND lifecycle=? "
+            "UNION SELECT unit_id FROM memory_unit WHERE t_invalid>? AND t_invalid<=? "
+            "AND lifecycle=?"
+        )
+        conn.execute(
+            f"INSERT OR REPLACE INTO profile_input(unit_id) {boundaries}",
+            (previous, now, _DEFAULT_LIFECYCLE, previous, now, _DEFAULT_LIFECYCLE),
+        )
+        conn.execute(
+            "UPDATE profile_time_watermark SET through_ms=? WHERE singleton=1", (now,),
+        )
 
     def profile_input_high_watermark(
         self, scope: Scope, *, access: StorageAccessContext | None = None,
@@ -1208,6 +1288,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                         "DELETE FROM profile_input WHERE unit_id=OLD.unit_id; END"
                     )
                     conn.execute(self._PROFILE_UPDATE_TRIGGER)
+                self._record_profile_time_changes(conn, fresh=not exists)
                 row = conn.execute(
                     "SELECT seq FROM sqlite_sequence WHERE name='profile_input'"
                 ).fetchone()
@@ -1217,18 +1298,236 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                 conn.rollback()
                 raise
 
+    @staticmethod
+    def _ensure_consolidation_members(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS memory_consolidation_target "
+            "(target TEXT PRIMARY KEY, revision INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS memory_consolidation_member ("
+            "target TEXT NOT NULL, unit_id TEXT NOT NULL, cluster_id TEXT NOT NULL, "
+            "partition_key TEXT NOT NULL, content_hash TEXT NOT NULL, vector TEXT NOT NULL, "
+            "PRIMARY KEY(target, unit_id))"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_consolidation_member_partition "
+            "ON memory_consolidation_member(target, partition_key)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_consolidation_member_unit "
+            "ON memory_consolidation_member(unit_id)"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS consolidation_member_delete "
+            "AFTER DELETE ON memory_unit BEGIN "
+            "DELETE FROM memory_consolidation_member WHERE unit_id=OLD.unit_id; END"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS consolidation_member_move "
+            "AFTER UPDATE OF md_filename ON memory_unit "
+            "WHEN OLD.md_filename IS NOT NEW.md_filename BEGIN "
+            "DELETE FROM memory_consolidation_member WHERE unit_id=OLD.unit_id; END"
+        )
+
+    def summary_headers(
+        self, scope: Scope, key: str, *, access: StorageAccessContext | None = None,
+    ) -> dict[str, str]:
+        with self._lock:
+            row = self._ensure_conn().execute(
+                "SELECT headers_json FROM long_term_summary_header WHERE document_key=?", (key,),
+            ).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def save_summary_headers(
+        self, scope: Scope, key: str, headers: dict[str, str], *,
+        access: StorageAccessContext | None = None,
+    ) -> None:
+        with self._lock:
+            self._ensure_conn().execute(
+                "INSERT INTO long_term_summary_header VALUES (?, ?) "
+                "ON CONFLICT(document_key) DO UPDATE SET headers_json=excluded.headers_json",
+                (key, json.dumps(headers)),
+            )
+
+    def consolidation_vectors(
+        self, scope: Scope, texts: list[str], *, access: StorageAccessContext | None = None,
+    ) -> list[list[float]]:
+        embedder = self._embedder or HashingEmbedder(self._tokenizer, dim=256)
+        return embedder.embed(texts)
+
+    def consolidation_members(
+        self, scope: Scope, buckets: list[Scope], key: str, *,
+        partitions: list[str] | None = None,
+        access: StorageAccessContext | None = None,
+    ) -> list[ConsolidationMember]:
+        if not buckets or partitions == []:
+            return []
+        coordinates = json.dumps([
+            (bucket.org, bucket.space, bucket.user, bucket.agent, bucket.session)
+            for bucket in buckets
+        ])
+        now = int(datetime.now(UTC).timestamp() * 1000)
+        limits = []
+        params = [key, _DEFAULT_LIFECYCLE, now, now]
+        if partitions is not None:
+            limits.append("AND c.partition_key IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(partitions))
+        selection = " ".join(limits)
+        params.append(coordinates)
+        with self._lock:
+            conn = self._ensure_conn()
+            self._ensure_consolidation_members(conn)
+            rows = conn.execute(
+                f"""SELECT c.cluster_id, m.unit_id, m.org, m.space, m.user, m.agent, m.session,
+                           c.partition_key, c.content_hash, c.vector
+                    FROM memory_consolidation_member AS c
+                    JOIN memory_unit AS m ON m.unit_id=c.unit_id AND m.content_hash=c.content_hash
+                    WHERE c.target=? AND m.lifecycle=?
+                        AND (m.t_valid IS NULL OR m.t_valid<=?)
+                        AND (m.t_invalid IS NULL OR m.t_invalid>?)
+                        {selection}
+                        AND EXISTS (
+                            SELECT 1 FROM json_each(?) AS bucket
+                            WHERE m.org=json_extract(bucket.value,'$[0]')
+                                AND m.space=json_extract(bucket.value,'$[1]')
+                                AND m.user=json_extract(bucket.value,'$[2]')
+                                AND m.agent=json_extract(bucket.value,'$[3]')
+                                AND m.session=json_extract(bucket.value,'$[4]')
+                        )
+                    ORDER BY c.cluster_id, m.unit_id""",
+                params,
+            ).fetchall()
+        return [
+            ConsolidationMember(
+                cluster, uid, Scope(org=org, space=space, user=user, agent=agent, session=session),
+                partition, digest, json.loads(vector),
+            )
+            for cluster, uid, org, space, user, agent, session, partition, digest, vector in rows
+        ]
+
+    def consolidation_guard(
+        self, scope: Scope, key: str, *, access: StorageAccessContext | None = None,
+    ) -> AbstractContextManager:
+        path = self._resolved_db_path()
+        suffix = hashlib.sha256(key.encode()).hexdigest()
+        if path == ":memory:":
+            return document_operation(
+                f"consolidation:{id(self)}:{suffix}", f"consolidation-memory:{id(self)}:{suffix}",
+            )
+        lock_path = Path(f"{Path(path).resolve()}.{suffix}.consolidation")
+        return open_exclusive_writer_file(lock_path, "Memory consolidation")
+
+    def consolidation_cluster_revision(
+        self, scope: Scope, key: str, *, access: StorageAccessContext | None = None,
+    ) -> int:
+        with self._lock:
+            conn = self._ensure_conn()
+            self._ensure_consolidation_members(conn)
+            return self._consolidation_cluster_revision(conn, key)
+
+    @staticmethod
+    def _consolidation_cluster_revision(conn: sqlite3.Connection, key: str) -> int:
+        row = conn.execute(
+            "SELECT revision FROM memory_consolidation_target WHERE target=?", (key,),
+        ).fetchone()
+        return row[0] if row else 0
+
+    def save_consolidation_members(
+        self, scope: Scope, key: str, members: list[ConsolidationMember], *, revision: int,
+        access: StorageAccessContext | None = None,
+    ) -> None:
+        with self._lock:
+            conn = self._ensure_conn()
+            self._ensure_consolidation_members(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if self._consolidation_cluster_revision(conn, key) != revision:
+                    raise ConflictError("consolidation target", key)
+                for member in members:
+                    self._save_consolidation_member(conn, key, member)
+                conn.execute(
+                    "INSERT INTO memory_consolidation_target VALUES (?, ?) "
+                    "ON CONFLICT(target) DO UPDATE SET revision=excluded.revision",
+                    (key, revision + 1),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+    @staticmethod
+    def _save_consolidation_member(
+        conn: sqlite3.Connection, key: str, member: ConsolidationMember,
+    ) -> None:
+        bucket = member.scope
+        current = conn.execute(
+            'SELECT lifecycle FROM memory_unit WHERE unit_id=? AND content_hash=? '
+            'AND org=? AND space=? AND "user"=? AND agent=? AND session=?',
+            (member.unit_id, member.content_hash,
+             bucket.org, bucket.space, bucket.user, bucket.agent, bucket.session),
+        ).fetchone()
+        if current is None:
+            return
+        if not member.cluster_id or current[0] != _DEFAULT_LIFECYCLE:
+            conn.execute(
+                "DELETE FROM memory_consolidation_member WHERE target=? AND unit_id=?",
+                (key, member.unit_id),
+            )
+            return
+        conn.execute(
+            "INSERT INTO memory_consolidation_member VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(target, unit_id) DO UPDATE SET cluster_id=excluded.cluster_id, "
+            "partition_key=excluded.partition_key, content_hash=excluded.content_hash, "
+            "vector=excluded.vector",
+            (key, member.unit_id, member.cluster_id, member.partition, member.content_hash,
+             json.dumps(member.vector, allow_nan=False)),
+        )
+
+    def consolidation_cursor(
+        self, scope: Scope, key: str, *, through: int | None = None,
+        access: StorageAccessContext | None = None,
+    ) -> int:
+        with self._lock:
+            conn = self._ensure_conn()
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS memory_consolidation_cursor ("
+                "key TEXT PRIMARY KEY, sequence INTEGER NOT NULL)"
+            )
+            if through is not None:
+                conn.execute(
+                    "INSERT INTO memory_consolidation_cursor(key, sequence) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET sequence=max(sequence, excluded.sequence)",
+                    (key, through),
+                )
+                return through
+            row = conn.execute(
+                "SELECT sequence FROM memory_consolidation_cursor WHERE key=?", (key,),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
     def profile_input_page(
         self, scope: Scope, after: int, through: int, limit: int, *,
-        access: StorageAccessContext | None = None,
+        document: str | None = None, access: StorageAccessContext | None = None,
     ) -> list[tuple[int, str, bytes]]:
+        document_filter = ""
+        params = [scope.org, scope.space, scope.user, scope.agent, scope.session, after, through]
+        if document is not None:
+            diary = f"{PurePosixPath(document).parent / 'daily_memory'}/"
+            document_filter = (
+                "AND (m.md_filename IN (?, ?) "
+                "OR substr(replace(m.md_filename, char(92), '/'), 1, ?) = ?) "
+            )
+            params.extend([document, document.replace("/", "\\"), len(diary), diary])
+        params.append(limit)
         with self._lock:
             rows = self._ensure_conn().execute(
                 "SELECT p.sequence, m.unit_id, m.unit_json FROM profile_input AS p "
                 "JOIN memory_unit AS m ON m.unit_id=p.unit_id "
                 'WHERE m.org=? AND m.space=? AND m."user"=? AND m.agent=? AND m.session=? '
-                "AND p.sequence>? AND p.sequence<=? ORDER BY p.sequence LIMIT ?",
-                (scope.org, scope.space, scope.user, scope.agent, scope.session,
-                 after, through, limit),
+                "AND p.sequence>? AND p.sequence<=? "
+                f"{document_filter}ORDER BY p.sequence LIMIT ?",
+                params,
             ).fetchall()
         return [(seq, uid, bytes(raw)) for seq, uid, raw in rows]
 
@@ -1295,7 +1594,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         只取 active 行（``LifecycleState.ACTIVE.value``），排除 superseded/archived/forgotten
         历史行（SUPERSEDE 后 md 已删旧块、shadow 保留旧行，md 无此 hash 是正确终态而
         非删除信号，不应进入 to_delete 对账）。insert 侧「已知块」扣除用 None 的全集
-        （archived/forgotten 行的 md 块仍留文件，须命中历史行避免重插 active，见
+        （旧文件可能仍有已归档或遗忘的块，须命中历史行避免重插 active，见
         ``LocalWatchdog._sync_one``）。None 不过滤（跨 scope 诊断原行为）。
 
         无 ``md_filename`` 参数校验——空串/None 由 SQL 自然返空（``md_filename`` 列

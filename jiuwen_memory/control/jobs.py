@@ -22,13 +22,13 @@ from threading import Event
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import Scope
 
-from .types import JobInfo
+from .types import JobDetail, JobInfo
 
 
 class JobCancelledError(RuntimeError):
     """任务收到协作式取消信号，可携带取消前已提交的结构化结果。"""
 
-    def __init__(self, message: str, *, detail: dict[str, str] | None = None) -> None:
+    def __init__(self, message: str, *, detail: JobDetail | None = None) -> None:
         super().__init__(message)
         self.detail = dict(detail or {})
 

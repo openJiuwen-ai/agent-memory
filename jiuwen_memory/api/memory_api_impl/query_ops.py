@@ -1710,7 +1710,7 @@ class QueryOpsMixin:
             space_action=_evolve_space_action(mode),
         )
         self._ensure_space_writable(scope)
-        reuse_profile_schedule = (
+        reuse_consolidation_schedule = (
             reuse_existing is True
             and mode is EvolveMode.MEMORY_CONSOLIDATE
             and dreaming is True
@@ -1718,14 +1718,14 @@ class QueryOpsMixin:
             and channel is Channel.BACKGROUND
         )
         unused_hierarchy_options = hierarchy_options is not None or (
-            reuse_existing is not False and not reuse_profile_schedule
+            reuse_existing is not False and not reuse_consolidation_schedule
         )
         if unused_hierarchy_options and (
             mode is EvolveMode.MEMORY_CONSOLIDATE or self._hierarchy_enabled()
         ):
             raise ValidationError(
                 "hierarchy_options 仅用于 HIERARCHY；"
-                "reuse_existing 仅用于 HIERARCHY 或默认画像后台周期任务"
+                "reuse_existing 仅用于 HIERARCHY 或默认记忆巩固定时任务"
             )
         self._ensure_audit_integrity_healthy()
         # 三态分发（dreaming F13 D2）：False=幂等注销（不命中不退化）；True=注册；
@@ -1745,8 +1745,8 @@ class QueryOpsMixin:
             )
             return None
         if mode is EvolveMode.MEMORY_CONSOLIDATE:
-            self._authorize_profile_owner(scope, security)
-            self._require_profile()
+            self._consolidation_targets(scope, security)
+            self._require_memory_consolidation()
         if dreaming is True:
             job_id = self._dreaming.register(
                 scope=scope,
@@ -1755,7 +1755,7 @@ class QueryOpsMixin:
                 candidate=candidate,
                 interval=interval,
                 security=security,
-                keep_matching_interval=reuse_profile_schedule,
+                keep_matching_interval=reuse_consolidation_schedule,
             )
             self._log(
                 identity,

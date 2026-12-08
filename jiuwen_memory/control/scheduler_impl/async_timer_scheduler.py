@@ -50,15 +50,15 @@ from jiuwen_memory.control.scheduler import (
     SchedulerProducer,
 )
 from jiuwen_memory.control.scheduler_impl.job_outcome import terminal_job_status
-from jiuwen_memory.control.types import Channel, JobInfo, JobStatus
+from jiuwen_memory.control.types import Channel, JobDetail, JobInfo, JobStatus
 
 logger = get_logger(__name__)
 
 
-def _serialize_job_detail(detail: dict[str, str]) -> str:
+def _serialize_job_detail(detail: JobDetail) -> str:
     """诊断序列化失败不影响任务终态、清理或后续队列消费。"""
     try:
-        return json.dumps(detail, ensure_ascii=False, default=str)
+        return json.dumps(detail, ensure_ascii=False, allow_nan=False, default=str)
     except Exception as error:
         logger.warning(
             "AsyncTimerScheduler.detail serialization failed: error_type=%s",

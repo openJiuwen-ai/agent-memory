@@ -55,9 +55,12 @@ from jiuwen_memory.storage.markdown_impl import experience_blocks, profile_docum
 from jiuwen_memory.storage.markdown_impl._md_blocks import collect_md_blocks
 from jiuwen_memory.storage.markdown_impl._md_path import (
     _FILE_NAME_TO_CLASS,
+    COLLECTIVE_DOCUMENT_ROOT,
+    collective_document_lineage,
     collective_document_target,
     collective_landing_metadata,
     is_collective_diary_path,
+    is_diary_filename,
     team_from_md_path,
 )
 from jiuwen_memory.storage.markdown_impl._md_path import (
@@ -329,7 +332,7 @@ class LocalWatchdog(Watchdog):
         md_filename = self._to_rel_path(abs_path)
         if md_filename is None:
             return  # 不在 memory 目录下，忽略
-        if profile_document.is_profile_path(md_filename):
+        if profile_document.is_derived_document(md_filename):
             return
         if (
             md_filename != experience_blocks.DOCUMENT_PATH
@@ -551,19 +554,23 @@ class LocalWatchdog(Watchdog):
         两侧基准分开（不同口径对称设计，缺一不可）：delete 侧只认 active 行——
         superseded/archived/forgotten 历史版本（SUPERSEDE/治理后保留，md 已删旧块、shadow
         留行做版本链/as_of）不参与 to_delete，否则看门狗会把旧版行物理删除、断版本链。
-        insert 侧用全集 hash 扣除——archived/forgotten 行的 md 块仍留在文件里（FORGET/
-        ARCHIVE 只改 lifecycle + remove(SOFT)，md 不删块），若只用 active 集合扣会把这
-        残留块重插为 active 重复行（遗忘语义失效 + 内容重复）；全集扣除命中历史行、跳过 insert。
+        insert 侧用全集 hash 扣除——旧版本遗留或用户重新写入的历史块仍可由历史行识别，
+        避免同步将其重新插为 active 单元。
         """
         if md_filename == experience_blocks.DOCUMENT_PATH:
             return self._sync_experience(md_filename, deleted)
-        if profile_document.is_profile_path(md_filename):
+        if profile_document.is_derived_document(md_filename):
+            return False
+        collective_diary = is_collective_diary_path(md_filename)
+        if (
+            md_filename.startswith(f"{COLLECTIVE_DOCUMENT_ROOT}/")
+            and is_diary_filename(md_filename.rsplit("/", 1)[-1])
+            and not collective_diary
+        ):
             return False
         scope = self._scope
         # ① 旧 unit 全集（含 content_hash）——insert 侧「已知块」扣除基准。用全集而非
-        #    active：archived/forgotten 行的 md 块仍留在文件里（FORGET/ARCHIVE 只改
-        #    lifecycle + remove(SOFT)，md 不删块），用 active 集合扣会把这残留块重插为
-        #    active 重复行（遗忘失效 + 内容重复）；全集扣除命中历史行、跳过 insert。
+        #    active：用全集识别旧版本遗留或重新写入的历史块，跳过 insert。
         all_pairs = self._shadow.list_units_by_md(scope, md_filename)
         known_hash_set = {ch for _, ch in all_pairs}
 
@@ -577,7 +584,6 @@ class LocalWatchdog(Watchdog):
         for unit_id, ch in old_pairs:
             old_by_hash[ch] = unit_id
         old_hash_set = set(old_by_hash.keys())
-        collective_diary = is_collective_diary_path(md_filename)
 
         # ② 新 (content_hash, content) list（按块结构解析 md，保留 content 原文供建 unit）。
         # collect_md_blocks 返回三元组 (hash, content, block_index)，看门狗只取前两元
@@ -742,6 +748,11 @@ class LocalWatchdog(Watchdog):
         if collective is not None:
             destination, key = collective
             collective_metadata = collective_landing_metadata(destination, key)
+            lineage = collective_document_lineage(md_filename)
+            collective_metadata.update({
+                f"collective_parent_{kind}": key
+                for kind, key in lineage.items() if kind != destination
+            })
         now = datetime.now(UTC)
         unit_id = str(uuid.uuid4())
         return MemoryUnit(

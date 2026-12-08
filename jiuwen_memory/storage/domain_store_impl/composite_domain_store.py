@@ -17,16 +17,21 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import uuid
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextvars import copy_context
-from dataclasses import replace
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar, copy_context
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 
 from jiuwen_memory.common.errors import (
+    ConflictError,
     NotFoundError,
     PermissionDeniedError,
     StorageRetrievalError,
@@ -40,6 +45,7 @@ from jiuwen_memory.common.type_def import (
     MD_FILENAME_KEY,
     MD_TITLE_KEY,
     MEMORY_CLASS_KEY,
+    MEMORY_KEY_PREFIX,
     MESSAGE_ROLE_KEY,
     SYSTEM_T_VALID_KEY,
     CandidateFuser,
@@ -64,6 +70,8 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.common.type_def.filter import FilterClause, FilterOp, and_merge
 from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_value
+from jiuwen_memory.common.type_def.retrieval_filter import passes_lifecycle
+from jiuwen_memory.common.type_def.scope import scoped_unit_key
 from jiuwen_memory.config.document_flag import WRITE_DOCUMENT_KEY, should_write_document
 from jiuwen_memory.storage.capability import StoreCapability, capabilities_of
 from jiuwen_memory.storage.domain_store import DomainStore, DomainStoreProducer
@@ -75,6 +83,7 @@ from jiuwen_memory.storage.markdown_impl._md_blocks import (
     collect_blocks_from_text,
     content_hash,
     document_line,
+    memory_block_title,
 )
 from jiuwen_memory.storage.markdown_impl._md_path import (
     class_from_md_path,
@@ -95,8 +104,13 @@ from jiuwen_memory.storage.store_manager import (
     StoreManagerProducer,
     resolve_name,
 )
-from jiuwen_memory.storage.sync_gate import document_operation
+from jiuwen_memory.storage.sync_gate import (
+    document_operation,
+    open_exclusive_writer_file,
+    resource_operation,
+)
 from jiuwen_memory.storage.types import (
+    ConsolidationMember,
     IndexRemoveMode,
     IndexWriteMode,
     MemoryListResult,
@@ -125,6 +139,21 @@ def _parse_pipeline(value: RetrievalPipeline | str | None) -> RetrievalPipeline:
 
 
 logger = get_logger(__name__)
+
+
+def _consolidation_identity(scope: Scope, identifier: str) -> str:
+    return json.dumps([scope.org, scope.space, scope.user, scope.agent, scope.session, identifier])
+
+
+@dataclass
+class _KVConsolidationState:
+    owner: Scope
+    journal_key: str
+    revision: int = 0
+    seen: dict[str, str] = field(default_factory=dict)
+    members: dict[str, ConsolidationMember] = field(default_factory=dict)
+    page: dict[str, str] = field(default_factory=dict)
+    dirty: bool = False
 
 
 class CompositeDomainStore(DomainStore):
@@ -156,6 +185,12 @@ class CompositeDomainStore(DomainStore):
         # markdown/shadow 端口是否装配与它绑定（manager 扫命名空间决定）。
         self._write_document = write_document
         self._experience_partition = experience_partition
+        self._consolidation_embed: Callable[[list[str]], list[list[float]]] | None = None
+        self._consolidation_embedder_name = "default"
+        self._consolidation_refresh: Callable[[list[MemoryUnit]], None] | None = None
+        self._consolidation_state: ContextVar[_KVConsolidationState] = ContextVar(
+            "kv_consolidation_state",
+        )
 
     @classmethod
     def for_manager(cls, manager: StoreManager, config: Any = None) -> CompositeDomainStore:
@@ -409,6 +444,7 @@ class CompositeDomainStore(DomainStore):
         *,
         mode: IndexWriteMode = IndexWriteMode.ALL,
         access: StorageAccessContext | None = None,
+        require_document_match: bool = False,
         **kwargs: Any,
     ) -> None:
         # 本实现落地范围仅记忆本体，FORWARD_ONLY 与 ALL 行为相同（无检索索引可跳过）。
@@ -489,38 +525,43 @@ class CompositeDomainStore(DomainStore):
                         and MD_TITLE_KEY in metadata
                     ):
                         new_title = str(metadata.get(MD_TITLE_KEY) or "").strip()
+                    if old.lifecycle is LifecycleState.ARCHIVED:
+                        continue
+                    hides_memory = unit.lifecycle in {
+                        LifecycleState.SUPERSEDED, LifecycleState.FORGOTTEN,
+                    }
+                    archives_duplicate = (
+                        require_document_match and unit.lifecycle is LifecycleState.ARCHIVED
+                    )
+                    removes_block = old.lifecycle is LifecycleState.ACTIVE and (
+                        hides_memory or archives_duplicate
+                    )
                     title_changed = (
                         new_title is not None
                         and new_title != str(
                             (old.system_metadata or {}).get(MD_TITLE_KEY) or ""
                         ).strip()
-                        and old.lifecycle in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED)
-                        and unit.lifecycle in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED)
+                        and old.lifecycle is LifecycleState.ACTIVE
+                        and unit.lifecycle is LifecycleState.ACTIVE
                     )
-                    if old_content == new_content:
-                        # 纯 lifecycle 流转（content 不变）按「md 可见性」分三态（#261 方案 C）：
-                        # - SUPERSEDED/FORGOTTEN「隐藏态」= 从文档消失 → remove_content 物理删旧块；
-                        # - ARCHIVED「转冷态」= 可回溯、保留 md 块（不经此处）。
-                        # 与影子索引 unit_json 里 lifecycle 投影列更新同口径——md 真源不能留
-                        # "幽灵块"让用户看到与索引矛盾的两条都在。old 取自本次 update 前影子
-                        # 索引快照（上方 shadow.get_units），unit.lifecycle 是改过的新值。
-                        # 只在「可见态(ACTIVE/ARCHIVED)→隐藏态(SUPERSEDED/FORGOTTEN)」时删块；
-                        # 隐藏态间流转（如 SUPERSEDED→FORGOTTEN，块早已删除）不重删，避免
-                        # remove_content 未命中误报 drift。
-                        if (
-                            old.lifecycle in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED)
-                            and unit.lifecycle in (
-                                LifecycleState.SUPERSEDED,
-                                LifecycleState.FORGOTTEN,
-                            )
-                        ):
+                    if old_content == new_content or removes_block:
+                        # Retired units remain in the index for history, with no visible MD block.
+                        if removes_block:
                             if md_filename:
                                 # remove_content 未命中（md 与索引漂移）返 False 不抛错，
                                 # 普通文档漂移交看门狗对账；共享日记未命中时回滚索引。
                                 try:
+                                    options = {}
+                                    if require_document_match:
+                                        options["title"] = memory_block_title(
+                                            old,
+                                            daily=class_from_md_path(md_filename) == "daily_memory",
+                                        )
                                     removed = md.remove_content(
-                                        scope, md_filename, old_content
+                                        scope, md_filename, old_content, **options,
                                     )
+                                    if require_document_match and not removed:
+                                        raise ConflictError("document block", unit.id)
                                     if not removed and is_collective_diary_path(md_filename):
                                         raise ValidationError(
                                             "Collective diary block was not found"
@@ -544,7 +585,7 @@ class CompositeDomainStore(DomainStore):
                                         "suspected unit=%s md_filename=%s",
                                         unit.id[:8], md_filename,
                                     )
-                        if not title_changed:
+                        if removes_block or not title_changed:
                             continue
                     if md_filename:
                         # 普通文档未命中（如手改 md）返 False，漂移交看门狗（§12.3）对账。
@@ -560,6 +601,8 @@ class CompositeDomainStore(DomainStore):
                                     else None
                                 ),
                             )
+                            if require_document_match and not replaced:
+                                raise ConflictError("document block", unit.id)
                             if not replaced and is_collective_diary_path(md_filename):
                                 raise ValidationError("Collective diary block was not found")
                         except Exception as exc:
@@ -651,8 +694,16 @@ class CompositeDomainStore(DomainStore):
                                 md.change_experience(scope, old, None)
                                 removed.append(old)
                                 continue
+                            if old.lifecycle is not LifecycleState.ACTIVE:
+                                active = shadow.list_units_by_md(
+                                    scope, md_filename, lifecycle=LifecycleState.ACTIVE.value,
+                                )
+                                if any(digest == content_hash(content) for _, digest in active):
+                                    continue
                             ok = md.remove_content(scope, md_filename, content)
-                            if not ok:
+                            if ok:
+                                removed.append(old)
+                            else:
                                 if is_collective_diary_path(md_filename):
                                     raise ValidationError("Collective diary block was not found")
                                 logger.warning(
@@ -660,7 +711,6 @@ class CompositeDomainStore(DomainStore):
                                     "unit_id=%s md_filename=%s",
                                     old.id[:8], md_filename,
                                 )
-                            removed.append(old)
                 except Exception as exc:
                     logger.error("doc delete failed: %s", exc)
                     # shadow 回滚：把删的全部插回。
@@ -816,6 +866,14 @@ class CompositeDomainStore(DomainStore):
             return "Shadow index does not support incremental profile inputs"
         return ""
 
+    @property
+    def supports_document_consolidation(self) -> bool:
+        return (
+            self.should_write_document() and self._manager.has_markdown()
+            and self._manager.has_shadow_index()
+            and self._raw_shadow_index().supports_document_consolidation
+        )
+
     def profile_input_window(
         self, scope: Scope, start: int, *, access: StorageAccessContext | None = None,
     ) -> tuple[int, list[Scope]]:
@@ -864,14 +922,371 @@ class CompositeDomainStore(DomainStore):
                 unit = load_memory_unit(raw, scope=bucket, key=identifier)
                 if unit is None:
                     raise ValidationError("Could not read a profile input")
-                if profile_document.eligible(unit, filters):
+                if profile_document.is_profile_change(unit, filters):
                     yield sequence, unit
             cursor = page[-1][0]
 
+    def configure_kv_consolidation(
+        self, embed: Callable[[list[str]], list[list[float]]],
+        refresh: Callable[[list[MemoryUnit]], None], *, embedder_name: str = "default",
+    ) -> bool:
+        """Bind defaults only when the truth store can commit both units atomically."""
+        kv = self._kv()
+        if not kv.supports_atomic_batch or not kv.supports_compare_and_swap():
+            return False
+        self._consolidation_embed = embed
+        self._consolidation_embedder_name = embedder_name
+        self._consolidation_refresh = refresh
+        return True
+
+    def consolidation_vectors(
+        self, scope: Scope, texts: list[str], *, access: StorageAccessContext | None = None,
+    ) -> list[list[float]]:
+        self._authorize(access, scope, StorageAction.GET, "memory_unit")
+        if self.should_write_document():
+            return self._raw_shadow_index().consolidation_vectors(scope, texts, access=access)
+        if self._consolidation_embed is None:
+            raise UnsupportedStorageCapabilityError("KV consolidation embeddings unavailable")
+        return self._consolidation_embed(texts)
+
+    def consolidation_members(
+        self, scope: Scope, buckets: list[Scope], key: str, *,
+        partitions: list[str] | None = None,
+        access: StorageAccessContext | None = None,
+    ) -> list[ConsolidationMember]:
+        self._authorize(access, scope, StorageAction.GET, "memory_unit")
+        for bucket in buckets:
+            self._authorize(access, bucket, StorageAction.GET, "memory_unit")
+        if not self.should_write_document():
+            members = self._consolidation_state.get().members.values()
+            scoped_members = (member for member in members if member.scope in buckets)
+            if partitions is None:
+                return list(scoped_members)
+            return [member for member in scoped_members if member.partition in partitions]
+        return self._raw_shadow_index().consolidation_members(
+            scope, buckets, key, partitions=partitions, access=access,
+        )
+
+    def consolidation_guard(
+        self, scope: Scope, key: str, *, access: StorageAccessContext | None = None,
+    ) -> AbstractContextManager:
+        self._authorize(access, scope, StorageAction.UPDATE, "memory_unit")
+        if self.should_write_document():
+            return self._raw_shadow_index().consolidation_guard(scope, key, access=access)
+        return self._kv_consolidation_guard(scope, key, access)
+
+    def consolidation_cluster_revision(
+        self, scope: Scope, key: str, *, access: StorageAccessContext | None = None,
+    ) -> int:
+        self._authorize(access, scope, StorageAction.GET, "memory_unit")
+        if self.should_write_document():
+            return self._raw_shadow_index().consolidation_cluster_revision(
+                scope, key, access=access,
+            )
+        return self._consolidation_state.get().revision
+
+    def save_consolidation_members(
+        self, scope: Scope, key: str, members: list[ConsolidationMember], *, revision: int,
+        access: StorageAccessContext | None = None,
+    ) -> None:
+        self._authorize(access, scope, StorageAction.UPDATE, "memory_unit")
+        for member in members:
+            self._authorize(access, member.scope, StorageAction.GET, "memory_unit")
+        if not self.should_write_document():
+            self._save_kv_consolidation_members(key, members, revision)
+            return
+        self._raw_shadow_index().save_consolidation_members(
+            scope, key, members, revision=revision, access=access,
+        )
+
+    def consolidation_page(
+        self, scope: Scope, buckets: list[Scope], key: str, limit: int, *,
+        document: str | None = None, matches: Callable[[MemoryUnit], bool] | None = None,
+        access: StorageAccessContext | None = None,
+    ) -> tuple[int, list[MemoryUnit]]:
+        self._authorize(access, scope, StorageAction.GET, "memory_unit")
+        if not self.should_write_document():
+            return 0, self._kv_consolidation_inputs(buckets, limit, access, matches)
+        if not self.supports_document_consolidation:
+            raise UnsupportedStorageCapabilityError("Document consolidation unavailable")
+        shadow = self._raw_shadow_index()
+        upper = shadow.profile_input_high_watermark(scope, access=access)
+        rows: list[tuple[int, str, bytes, Scope]] = []
+        for bucket in buckets:
+            self._authorize(access, bucket, StorageAction.GET, "memory_unit")
+            cursor_key = self._consolidation_bucket_key(key, bucket)
+            start = shadow.consolidation_cursor(scope, cursor_key, access=access)
+            page = shadow.profile_input_page(
+                bucket, start, upper, limit + 1, document=document, access=access,
+            )
+            rows.extend((sequence, unit_id, raw, bucket) for sequence, unit_id, raw in page)
+            rows.sort(key=lambda row: row[0])
+            del rows[limit + 1:]
+        through = rows[limit - 1][0] if len(rows) > limit else upper
+        units = []
+        for _, unit_id, raw, bucket in rows[:limit]:
+            unit = load_memory_unit(raw, scope=bucket, key=unit_id)
+            if unit is None:
+                raise ValidationError("Could not read a consolidation input")
+            units.append(unit)
+        return through, units
+
+    def advance_consolidation(
+        self, scope: Scope, buckets: list[Scope], key: str, through: int, *,
+        access: StorageAccessContext | None = None,
+    ) -> None:
+        self._authorize(access, scope, StorageAction.UPDATE, "memory_unit")
+        if not self.should_write_document():
+            state = self._consolidation_state.get()
+            if state.page:
+                state.seen.update(state.page)
+                state.dirty = True
+            return
+        shadow = self._raw_shadow_index()
+        for bucket in buckets:
+            self._authorize(access, bucket, StorageAction.GET, "memory_unit")
+            cursor_key = self._consolidation_bucket_key(key, bucket)
+            shadow.consolidation_cursor(scope, cursor_key, through=through, access=access)
+
+    @staticmethod
+    def _consolidation_bucket_key(key: str, bucket: Scope) -> str:
+        return json.dumps([
+            key, bucket.org, bucket.space, bucket.user, bucket.agent, bucket.session,
+        ])
+
+    def commit_consolidation(
+        self, before: tuple[MemoryUnit, MemoryUnit], after: tuple[MemoryUnit, MemoryUnit], *,
+        access: StorageAccessContext | None = None,
+        on_commit: Callable[[], None] | None = None,
+    ) -> bool | None:
+        """Return False for stale units and None if a Markdown target cannot be verified."""
+        for unit in before:
+            self._authorize(access, unit.scope, StorageAction.GET, "memory_unit")
+            self._authorize(access, unit.scope, StorageAction.UPDATE, "memory_unit")
+        originals = {scoped_unit_key(unit.scope, unit.id): unit for unit in before}
+        replacements = {scoped_unit_key(unit.scope, unit.id): unit for unit in after}
+        if len(originals) != 2 or originals.keys() != replacements.keys():
+            raise ValidationError("Consolidation must preserve the two unit identities and scopes")
+        if not self.should_write_document():
+            return self._commit_kv_consolidation(before, after, access, on_commit)
+        if not self.supports_document_consolidation:
+            raise UnsupportedStorageCapabilityError("Document consolidation unavailable")
+        shadow = self._raw_shadow_index()
+        md = self._raw_markdown()
+        with document_operation(md.root, shadow.write_lock_key, writing=True):
+            kept, retired = after
+            kept_before = originals[scoped_unit_key(kept.scope, kept.id)]
+            for expected in before:
+                current = self.get(expected.scope, [expected.id], access=access)
+                if not current or dumps(current[0]) != dumps(expected):
+                    return False
+                filename = expected.system_metadata.get(MD_FILENAME_KEY)
+                if not isinstance(filename, str) or not filename:
+                    return False
+                text = md.read_content(expected.scope, "MEMORY.md", collective_path=filename)
+                replacement = replacements[scoped_unit_key(expected.scope, expected.id)]
+                if replacement.system_metadata.get(MD_FILENAME_KEY) != filename:
+                    raise ValidationError("Consolidation must preserve the Markdown document")
+                changes_body = expected.content != replacement.content
+                removes_block = replacement.lifecycle in {
+                    LifecycleState.ARCHIVED, LifecycleState.SUPERSEDED, LifecycleState.FORGOTTEN,
+                }
+                if removes_block and replacement.lifecycle is LifecycleState.ARCHIVED:
+                    daily = class_from_md_path(filename) == "daily_memory"
+                    title = memory_block_title(expected, daily=daily)
+                    block = f"# {title}\n{expected.content}"
+                    same_block = (
+                        kept_before.system_metadata.get(MD_FILENAME_KEY) == filename
+                        and kept_before.content == expected.content
+                        and memory_block_title(kept_before, daily=daily) == title
+                    )
+                    blocks = text.split("\n\n")
+                    if same_block:
+                        if blocks.count(block) < 2:
+                            return None
+                    elif blocks.count(block) != 1:
+                        return None
+                elif changes_body or removes_block:
+                    bodies = [block.partition("\n")[2] for block in text.split("\n\n")]
+                    if bodies.count(expected.content) != 1:
+                        return None
+                    if changes_body and replacement.content in bodies:
+                        return None
+                elif not any(
+                    body == expected.content for _, body, _ in collect_blocks_from_text(text)
+                ):
+                    return None
+            self.update(kept.scope, [kept], access=access, require_document_match=True)
+            try:
+                self.update(retired.scope, [retired], access=access, require_document_match=True)
+            except Exception:
+                self.update(
+                    kept.scope, [kept_before], access=access, require_document_match=True,
+                )
+                raise
+            if on_commit is not None:
+                on_commit()
+        return True
+
+    def _read_consolidation_record(self, scope, key, access):
+        try:
+            return self._kv().get(scope, key, access=access)
+        except NotFoundError:
+            return None
+
+    @contextmanager
+    def _kv_consolidation_guard(self, scope, key, access) -> Iterator[None]:
+        if self._consolidation_refresh is None:
+            raise UnsupportedStorageCapabilityError("KV memory consolidation unavailable")
+        kv = self._kv()
+        identity = kv.coordination_key()
+        suffix = hashlib.sha256(key.encode()).hexdigest()
+        prefix = f"/dreaming/consolidation/{suffix}"
+        file_lock = (
+            open_exclusive_writer_file(
+                Path(f"{identity[1]}.{suffix}.consolidation"), "Memory consolidation",
+            )
+            if identity[0] == "sqlite" else nullcontext()
+        )
+        with (
+            file_lock,
+            resource_operation(f"consolidation:{identity}:{suffix}", writing=True),
+            kv.bind_coordination(identity),
+        ):
+            stored = self._read_consolidation_record(scope, prefix, access)
+            values = json.loads(stored) if stored is not None else {}
+            revision = values.get("revision", 0)
+            if values.get("embedder", "default") != self._consolidation_embedder_name:
+                # Member vectors and processed-input markers belong to the same embedding space.
+                values = {}
+            state = _KVConsolidationState(
+                owner=scope,
+                journal_key=f"{prefix}/repair",
+                revision=revision,
+                seen=values.get("seen", {}),
+                members={
+                    uid: ConsolidationMember(**{**member, "scope": Scope(**member["scope"])})
+                    for uid, member in values.get("members", {}).items()
+                },
+            )
+            token = self._consolidation_state.set(state)
+            try:
+                self._repair_consolidated_indexes(scope, state, access)
+                yield
+                if state.dirty:
+                    data = json.dumps({
+                        "revision": state.revision, "seen": state.seen,
+                        "embedder": self._consolidation_embedder_name,
+                        "members": {uid: asdict(member) for uid, member in state.members.items()},
+                    }, allow_nan=False).encode()
+                    if not kv.compare_and_swap(
+                        scope, prefix, stored, data, access=access,
+                    ):
+                        raise ConflictError("consolidation target", prefix)
+            finally:
+                self._consolidation_state.reset(token)
+
+    def _kv_consolidation_inputs(
+        self, buckets: list[Scope], limit: int, access: StorageAccessContext | None,
+        matches: Callable[[MemoryUnit], bool] | None,
+    ) -> list[MemoryUnit]:
+        state = self._consolidation_state.get()
+        live = set()
+        scope_prefixes = {_consolidation_identity(bucket, "") for bucket in buckets}
+        seeds = []
+        for bucket in buckets:
+            self._authorize(access, bucket, StorageAction.GET, "memory_unit")
+            for kv_key, raw in self._kv().scan(bucket, MEMORY_KEY_PREFIX, access=access):
+                identifier = kv_key.removeprefix(MEMORY_KEY_PREFIX)
+                uid = _consolidation_identity(bucket, identifier)
+                unit = load_memory_unit(raw, scope=bucket, key=identifier)
+                if unit is None or (matches is not None and not matches(unit)):
+                    continue
+                live.add(uid)
+                digest = hashlib.sha256(raw).hexdigest()
+                marker = f"{digest}:{passes_lifecycle(unit, None)}"
+                if state.seen.get(uid) != marker and len(seeds) < limit:
+                    state.page[uid] = marker
+                    seeds.append(unit)
+        for uid in set(state.seen) | set(state.members):
+            if uid not in live and json.dumps([*json.loads(uid)[:-1], ""]) in scope_prefixes:
+                state.seen.pop(uid, None)
+                state.members.pop(uid, None)
+                state.dirty = True
+        return seeds
+
+    def _save_kv_consolidation_members(self, key, members, revision) -> None:
+        state = self._consolidation_state.get()
+        if state.revision != revision:
+            raise ConflictError("consolidation target", key)
+        for member in members:
+            uid = _consolidation_identity(member.scope, member.unit_id)
+            if member.cluster_id:
+                state.members[uid] = member
+            else:
+                state.members.pop(uid, None)
+        state.revision += 1
+        state.dirty = True
+
+    def _commit_kv_consolidation(
+        self, before: tuple[MemoryUnit, MemoryUnit], after: tuple[MemoryUnit, MemoryUnit],
+        access: StorageAccessContext | None, on_commit: Callable[[], None] | None,
+    ) -> bool:
+        state = self._consolidation_state.get()
+        owner = state.owner
+        replacements = {scoped_unit_key(unit.scope, unit.id): unit for unit in after}
+        writes = []
+        for old in before:
+            key = memory_key(old.id)
+            raw = self._read_consolidation_record(old.scope, key, access)
+            current = load_memory_unit(raw, scope=old.scope, key=old.id) if raw else None
+            if current is None or dumps(current) != dumps(old):
+                return False
+            replacement = replacements[scoped_unit_key(old.scope, old.id)]
+            writes.append((old.scope, key, raw, dumps(replacement)))
+        journal = json.dumps({
+            "operation": uuid.uuid4().hex,
+            "units": [(asdict(unit.scope), unit.id) for unit in after],
+        }).encode()
+        writes.append((owner, state.journal_key, None, journal))
+        if not self._kv().compare_and_swap_many(owner, writes, access=access):
+            return False
+        if on_commit is not None:
+            on_commit()
+        self._repair_consolidated_indexes(owner, state, access)
+        return True
+
+    def _repair_consolidated_indexes(
+        self, owner: Scope, state: _KVConsolidationState, access: StorageAccessContext | None,
+    ) -> None:
+        journal = self._read_consolidation_record(owner, state.journal_key, access)
+        if journal is None:
+            return
+        units = []
+        payload = json.loads(journal)
+        entries = payload if isinstance(payload, list) else payload["units"]
+        for coords, identifier in entries:
+            units.extend(self.get(Scope(**coords), [identifier], access=access))
+        if units and self._consolidation_refresh is not None:
+            self._consolidation_refresh(units)
+        self._kv().compare_and_swap(owner, state.journal_key, journal, None, access=access)
+
     def profile_snapshot(
-        self, scope: Scope, *, access: StorageAccessContext | None = None,
+        self, scope: Scope, *, document: str | None = None,
+        access: StorageAccessContext | None = None,
     ) -> str | None:
         self._authorize(access, scope, StorageAction.GET, "memory_unit")
+        if document is not None:
+            if not self.supports_document_consolidation:
+                raise UnsupportedStorageCapabilityError("Document consolidation unavailable")
+            md = self._raw_markdown()
+            shadow = self._raw_shadow_index()
+            relative = profile_document.long_term_path(document)
+            path = profile_document.absolute_path(md.root, relative, document=document)
+            with document_operation(md.root, shadow.write_lock_key):
+                return profile_document.read_summary(
+                    path, lambda: shadow.summary_headers(scope, str(path), access=access),
+                )
         self._require_profile_documents()
         md = self._raw_markdown()
         shadow = self._raw_shadow_index()
@@ -883,20 +1298,65 @@ class CompositeDomainStore(DomainStore):
                 ),
             )
 
+    def personal_summary_sources(
+        self, scope: Scope, *, access: StorageAccessContext | None = None,
+    ) -> list[str]:
+        self._authorize(access, scope, StorageAction.GET, "memory_unit")
+        root = Path(self._raw_markdown().root).resolve()
+        memory = root / "memory"
+        if memory.resolve() != memory:
+            return []
+        paths = []
+        for summary in memory.glob(f"*/{profile_document.LONG_TERM_BASENAME}"):
+            if summary.parent.name in {"team_memory", "teams", "daily_memory"}:
+                continue
+            if summary.resolve() == summary:
+                paths.append(summary.with_name("MEMORY.md").relative_to(root).as_posix())
+        return paths
+
     def publish_profile(
         self, scope: Scope, text: str, previous_text: str | None, *,
-        access: StorageAccessContext | None = None,
+        document: str | None = None, access: StorageAccessContext | None = None,
+        verify_inputs: Callable[[], None] | None = None,
     ) -> bool:
         """Atomically publish Markdown and its cursor if the user's file has not changed."""
         self._authorize(access, scope, StorageAction.UPDATE, "memory_unit")
-        self._require_profile_documents()
+        if document is None:
+            self._require_profile_documents()
+        elif not self.supports_document_consolidation:
+            raise UnsupportedStorageCapabilityError("Document consolidation unavailable")
         md = self._raw_markdown()
         shadow = self._raw_shadow_index()
-        path = profile_document.absolute_path(md.root, profile_document.relative_path(scope))
-        with document_operation(md.root, shadow.write_lock_key, writing=True):
-            if profile_document.read(path) != previous_text:
+        relative = (
+            profile_document.relative_path(scope) if document is None
+            else profile_document.long_term_path(document)
+        )
+        path = profile_document.absolute_path(md.root, relative, document=document)
+        with (
+            document_operation(md.root, shadow.write_lock_key, writing=True),
+            nullcontext() if document is None else shadow.consolidation_guard(
+                scope, f"summary:{path}", access=access,
+            ),
+        ):
+            current = (
+                profile_document.read(path) if document is None
+                else profile_document.read_summary(
+                    path, lambda: shadow.summary_headers(scope, str(path), access=access),
+                )
+            )
+            if current != previous_text:
                 return False
-            profile_document.replace_text(path, text)
+            if verify_inputs is not None:
+                verify_inputs()
+            if document is None:
+                profile_document.replace_text(path, text)
+            else:
+                profile_document.replace_summary(
+                    path, text, current,
+                    lambda headers: shadow.save_summary_headers(
+                        scope, str(path), headers, access=access,
+                    ),
+                )
         return True
 
     def _require_profile_documents(self) -> None:

@@ -105,6 +105,14 @@ class MigrationVerificationError(BackendError):
 
 
 class KVStore(BaseStore):
+    supports_atomic_batch = False
+
+    def compare_and_swap_many(
+        self, writes: list[tuple[Scope, str, bytes | None, bytes]],
+    ) -> bool:
+        """Replace all matching live values atomically. None expects an absent key."""
+        raise UnsupportedCapabilityError("compare_and_swap_many", "kv", "storage")
+
     def space_queries(self) -> SpaceQueries | None:
         """Index service for this logical KV view, when supported by the backend."""
         return None

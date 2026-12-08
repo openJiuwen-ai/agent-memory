@@ -28,6 +28,7 @@ from jiuwen_memory_entry.core.profiles import OFFLINE, load_config
 from jiuwen_memory_entry.http_server.__main__ import HttpServer
 from jiuwen_memory_entry.portal.video_impl.video_models import VideoModels
 from jiuwen_memory_entry.portal.video_impl.video_transport import parse_range
+from tests.support.whitebox import private_method
 
 
 @pytest.fixture(autouse=True)
@@ -550,7 +551,8 @@ def test_http_cookie_origin_upload_and_authenticated_range(tmp_path, monkeypatch
             "jiuwen_memory.control.video_archive_impl.library.subprocess.run",
             lambda *a, **k: probe_result()
         )
-        monkeypatch.setattr(server.video_library.executor, "submit", lambda *a: None)
+        monkeypatch.setattr(server.video_library.executor, "submit", Mock())
+        monkeypatch.setattr(server.video_library.sprite_executor, "submit", Mock())
         content_path = f"{PREFIX}/resources/{record['id']}/content"
         assert (
             request(content_path, "PUT", b"data", {"Content-Type": "application/octet-stream"})[0]
@@ -560,9 +562,11 @@ def test_http_cookie_origin_upload_and_authenticated_range(tmp_path, monkeypatch
         assert status == 206 and raw == b"at", "video playback must serve the requested bytes"
         assert headers["Content-Range"] == "bytes 1-2/4", "range response must include total size"
         assert request(record["media_url"], headers={"Range": "bytes=99-"})[0] == 416
-        item = server.video_library._owned(record["id"], SCOPE)
-        item.update(parse_state="succeeded")
-        server.video_library._save(item)
+        library = server.video_library
+        with library.lock:
+            item = private_method(library, "_owned")(record["id"], SCOPE)
+            item.update(parse_state="succeeded")
+            private_method(library, "_save")(item)
         monkeypatch.setattr(
             server.video_library,
             "records",
@@ -584,7 +588,8 @@ def test_http_cookie_origin_upload_and_authenticated_range(tmp_path, monkeypatch
             == 404
         )
         status, raw, _ = request(category_path, "POST", {"category": "knowledge"})
-        assert status == 200 and json.loads(raw)["category"] == "knowledge"
+        assert status == 200, raw
+        assert json.loads(raw)["category"] == "knowledge"
         status, raw, _ = request(f"{PREFIX}/resources?category=knowledge")
         assert status == 200 and json.loads(raw)["count"] == 1
         assert request(category_path, "POST", {"category": "invalid"})[0] == 400

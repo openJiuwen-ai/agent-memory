@@ -28,9 +28,16 @@ from jiuwen_memory.common.type_def import (
 )
 from jiuwen_memory.common.type_def.continuity import ContinuityWrite
 from jiuwen_memory.construction.evolver import EvolveMode
+from jiuwen_memory.construction.evolver import (
+    MemoryConsolidationOperation as MemoryConsolidationOperation,
+)
 from jiuwen_memory.construction.hierarchy_composer import HierarchyComposeOptions
 
 BackgroundJobAdmission = Callable[[Scope], None]
+
+
+JSONValue = str | int | float | bool | None | list["JSONValue"] | dict[str, "JSONValue"]
+JobDetail = dict[str, JSONValue]
 
 
 class PrincipalPath(str, Enum):
@@ -326,7 +333,7 @@ class JobInfo:
     mode: str = ""  # 演进阶段（EvolveMode 的值）
     scope: Scope = field(default_factory=Scope)  # 演进作用范围
     status: JobStatus = JobStatus.PENDING  # 当前状态
-    detail: dict[str, str] = field(default_factory=dict)  # 附加信息（进度/错误原因等）
+    detail: JobDetail = field(default_factory=dict)  # JSON 兼容的进度、结果与诊断信息
 
 
 @dataclass

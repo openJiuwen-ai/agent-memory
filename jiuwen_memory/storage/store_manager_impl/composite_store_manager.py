@@ -87,8 +87,20 @@ class _AuthorizedStoreProxy:
 
         # Backend metadata and coordination do not access scoped records.
         # CRUD still passes through the authorization wrapper.
-        if name in {"backend_info", "coordination_key", "bind_coordination"}:
+        if name in {
+            "backend_info", "coordination_key", "bind_coordination", "supports_compare_and_swap",
+        }:
             return member
+
+        if name == "compare_and_swap_many":
+            def compare_many(scope, writes, *, access=None):
+                self._security.authorize(access, scope, StorageAction.UPDATE, self._resource)
+                for bucket, _, previous, _ in writes:
+                    action = StorageAction.ADD if previous is None else StorageAction.UPDATE
+                    self._security.authorize(access, bucket, action, self._resource)
+                return member(writes)
+
+            return compare_many
 
         def authorized(*args: Any, **kwargs: Any) -> Any:
             access = kwargs.pop("access", None)
@@ -115,11 +127,24 @@ def _action_for_store_method(
     args: tuple[Any, ...] = (),
     kwargs: dict[str, Any] | None = None,
 ) -> Any:
+    if name == "consolidation_cursor":
+        writes_cursor = (kwargs or {}).get("through") is not None
+        return StorageAction.UPDATE if writes_cursor else StorageAction.GET
+    if name in {
+        "save_consolidation_members", "consolidation_guard", "save_summary_headers",
+    }:
+        return StorageAction.UPDATE
     if name == "insert":
         return StorageAction.ADD
     if name == "compare_exchange":
         replacement = args[3] if len(args) > 3 else (kwargs or {}).get("replacement")
         return StorageAction.DELETE if replacement is None else StorageAction.UPDATE
+    if name == "compare_and_swap":
+        replacement = args[3] if len(args) > 3 else (kwargs or {}).get("value")
+        if replacement is None:
+            return StorageAction.DELETE
+        expected = args[2] if len(args) > 2 else (kwargs or {}).get("expected")
+        return StorageAction.ADD if expected is None else StorageAction.UPDATE
     if name in {"update", "change_experience", "sync_experience_document"}:
         return StorageAction.UPDATE
     if name == "delete":
@@ -129,6 +154,8 @@ def _action_for_store_method(
     if name in {
         "get", "mget", "exists", "scan", "list", "stat",
         "profile_input_high_watermark", "profile_input_owner_scopes", "profile_input_page",
+        "consolidation_vectors", "consolidation_members", "consolidation_cluster_revision",
+        "summary_headers",
     }:
         return StorageAction.GET
     return StorageAction.ADMIN

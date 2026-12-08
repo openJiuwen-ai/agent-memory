@@ -125,12 +125,17 @@ from jiuwen_memory_adapter.jiuwenswarm.memory_tools import parse_line_range
 from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import configure_document_pipelines
 from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
     DREAMING_PROFILE_MAX_CHARS,
-    AgentMemoryClientError as AgentMemoryClientError,
     search_items,
     unit_view,
     validated_units,
 )
-from jiuwen_memory_adapter.jiuwenswarm.scene_turn import ordinary_turn_batch, prefetch_scene_memories
+from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
+    AgentMemoryClientError as AgentMemoryClientError,
+)
+from jiuwen_memory_adapter.jiuwenswarm.scene_turn import (
+    ordinary_turn_batch,
+    prefetch_scene_memories,
+)
 from jiuwen_memory_adapter.jiuwenswarm.sdk_runtime import OperationWaitTimeout
 from jiuwen_memory_adapter.jiuwenswarm.work_memory import (
     _merge_prefetch_lines as _merge_prefetch_lines,
@@ -1808,13 +1813,39 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         ordinary_recall = self._prefetch_memories(context, query, **kwargs)
         if not isinstance(context.client, (_InProcessClient, _HttpClient)):
             return await ordinary_recall
-        ordinary, profile = await asyncio.gather(
+        project = self._scene.resolve_project(kwargs)
+        coordinates = context.collective or {}
+        if self._scene_name == "team":
+            # The Team scene's constructor project may be a placeholder.
+            project = str(kwargs.get("project") or "").strip()
+        requested_team = kwargs.get("team")
+        collective_project = coordinates.get("project")
+        collective_team = coordinates.get("team")
+        same_project = not project or project == collective_project
+        summaries = {}
+        if collective_project and same_project:
+            summaries["Project"] = ("project", "")
+        elif project:
+            summaries["Project"] = ("", project)
+        if collective_team and same_project and requested_team in (None, "", collective_team):
+            summaries["Team"] = ("team", "")
+        if not summaries and not (collective_project or collective_team):
+            summaries["Personal"] = ("", "")
+        long_term_reads = [
+            context.client.prefetch_long_term_summary(context.scope, target, name, coordinates)
+            for target, name in summaries.values()
+        ]
+        ordinary, profile, *long_term = await asyncio.gather(
             ordinary_recall, context.client.prefetch_dreaming_profile(context.scope),
+            *long_term_reads,
         )
-        if not profile:
-            return ordinary
-        section = "## Dreaming user profile\n" + profile
-        return f"{ordinary}\n\n{section}" if ordinary else section
+        sections = [ordinary] if ordinary else []
+        for title, body in zip(summaries, long_term, strict=True):
+            if body:
+                sections.append(f"## {title} long-term memory\n{body}")
+        if profile:
+            sections.append("## Dreaming user profile\n" + profile)
+        return "\n\n".join(sections)
 
     def _schedule_skill_sync(self) -> None:
         if (
@@ -2415,18 +2446,35 @@ class _AgentMemoryClient:
         raise NotImplementedError
 
     async def prefetch_dreaming_profile(self, scope: _Scope) -> str:
+        return await self._prefetch_dreaming_document(self._read_dreaming_profile(scope))
+
+    async def prefetch_long_term_summary(
+        self, scope: _Scope, target: str, project: str, coordinates: Mapping[str, str],
+    ) -> str:
+        if target:
+            with self.collective_request(dict(coordinates)):
+                return await self._prefetch_dreaming_document(
+                    self._read_long_term_summary(scope, target, project),
+                )
+        return await self._prefetch_dreaming_document(
+            self._read_long_term_summary(scope, target, project),
+        )
+
+    @staticmethod
+    async def _prefetch_dreaming_document(read) -> str:
         try:
-            body = await asyncio.wait_for(
-                self._read_dreaming_profile(scope), timeout=RECALL_TIMEOUT,
-            )
+            body = await asyncio.wait_for(read, timeout=RECALL_TIMEOUT)
         except (UnsupportedCapabilityError, PermissionDeniedError):
             return ""
         except Exception as exc:
-            logger.warning("Dreaming profile prefetch failed: %s", type(exc).__name__)
+            logger.warning("Dreaming document prefetch failed: %s", type(exc).__name__)
             return ""
         return body.strip()[:DREAMING_PROFILE_MAX_CHARS].rstrip()
 
     async def _read_dreaming_profile(self, scope: _Scope) -> str:
+        raise NotImplementedError
+
+    async def _read_long_term_summary(self, scope: _Scope, target: str, project: str) -> str:
         raise NotImplementedError
 
     async def read_md_file(
@@ -3212,6 +3260,23 @@ class _HttpClient(_AgentMemoryClient):
         )
         profile = data.get("body") if isinstance(data, dict) else None
         return profile if isinstance(profile, str) else ""
+
+    async def _read_long_term_summary(self, scope: _Scope, target: str, project: str) -> str:
+        extensions = {"collective_target": target} if target else {"coords": {"project": project}}
+        scope = replace(scope, session="", **({} if target else {"agent": ""}))
+        request_scope = {**self._request_scope(scope), "session": ""}
+        data = await self._post_verb(
+            "read_md_file",
+            {
+                "context": {"scope": request_scope, "extensions": extensions},
+                "md_filename": "memory_summary.md",
+                "whole_document": True,
+            },
+            request_headers=self._request_headers(),
+            track_health=False,
+        )
+        body = data.get("body") if isinstance(data, dict) else None
+        return body if isinstance(body, str) else ""
 
     async def read_md_file(  # pylint: disable=too-many-arguments
         self, md_filename, scope, *, project="", line_range=None, team="", target=None
@@ -4095,6 +4160,19 @@ class _InProcessClient(_AgentMemoryClient):
         return snapshot["body"]
 
     @track_memory_operation
+    async def _read_long_term_summary(self, scope: _Scope, target: str, project: str) -> str:
+        api_scope = replace(self._to_api_scope(scope), session="")
+        if target:
+            context = Context(scope=api_scope, extensions={"collective_target": target})
+        else:
+            context = self._md_context(replace(api_scope, agent=""), project)
+        snapshot = await asyncio.to_thread(
+            self._api.read_md_file, context, "memory_summary.md",
+            whole_document=True, security=self._request_security(),
+        )
+        return snapshot["body"]
+
+    @track_memory_operation
     async def read_md_file(  # pylint: disable=too-many-arguments
         self, md_filename, scope, *, project="", line_range=None, team="", target=None
     ) -> list[dict[str, Any]] | None:
@@ -4279,6 +4357,8 @@ class _InProcessClient(_AgentMemoryClient):
         )
 
     async def register_memory_consolidation(self, scope) -> None:
+        if self._profile_activity is None:
+            return
         background = background_for(self._document_root) or self._memory_background
         if background is not None:
             try:

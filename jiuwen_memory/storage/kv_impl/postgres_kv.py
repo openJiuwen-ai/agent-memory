@@ -204,6 +204,43 @@ class PostgresKVStore(PgStoreBase, KVStore, ConditionalKV):
         with wrap_backend("postgres conditional update"):
             return self._fetch_one(statement, params) is not None
 
+    supports_atomic_batch = True
+
+    def compare_and_swap_many(self, writes) -> bool:
+        pool = self.pool
+        table = self._table_ref
+        identity = "scope_org, scope_space, scope_user, scope_agent, scope_session, key"
+        live = "expires_at IS NULL OR expires_at > extract(epoch from clock_timestamp())"
+        absent = (
+            f"INSERT INTO {table} AS current ({identity}, value) VALUES ($1,$2,$3,$4,$5,$6,$7) "
+            f"ON CONFLICT ({identity}) DO UPDATE SET value=EXCLUDED.value, expires_at=NULL "
+            "WHERE current.expires_at <= extract(epoch from clock_timestamp()) RETURNING 1"
+        )
+        predicate = " AND ".join(f"{name}=${i}" for i, name in enumerate(identity.split(", "), 1))
+        present = (
+            f"UPDATE {table} SET value=$7, expires_at=NULL WHERE {predicate} "
+            f"AND value=$8 AND ({live}) RETURNING 1"
+        )
+
+        async def commit() -> None:
+            async with pool.acquire() as connection, connection.transaction():
+                for scope, key, old, new in sorted(
+                    writes, key=lambda write: (*self._scope_params(write[0]), write[1]),
+                ):
+                    params = (*self._scope_params(scope), key, new)
+                    statement = absent if old is None else present
+                    if old is not None:
+                        params = (*params, old)
+                    if await connection.fetchval(statement, *params) is None:
+                        raise ConflictError("kv", key)
+
+        with wrap_backend("postgres conditional batch"):
+            try:
+                self._run(commit())
+            except ConflictError:
+                return False
+        return True
+
     def insert(self, scope: Scope, key: str, value: bytes, ttl: float = 0.0) -> None:
         statement = f"""
             INSERT INTO {self._table_ref} AS current (

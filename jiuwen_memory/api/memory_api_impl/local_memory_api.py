@@ -32,6 +32,7 @@ from jiuwen_memory.common.security.capabilities import (
 )
 from jiuwen_memory.common.security.protection.workload_guard import WorkloadGuard
 from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.construction.dreaming import LongTermSummaryOperator, MemoryConsolidationOperator
 from jiuwen_memory.construction.evolver_impl.user_profile_summary import UserProfileSummary
 from jiuwen_memory.construction.router import EMPTY_ROUTE_TABLE, Router, RouteTable
 from jiuwen_memory.control import collective
@@ -118,6 +119,8 @@ class LocalMemoryAPI(
         document_mode: bool = False,
         consolidation_ready: Callable[[Scope], Awaitable[bool]] | None = None,
         profile_summary: UserProfileSummary | None = None,
+        long_term_summary: LongTermSummaryOperator | None = None,
+        memory_consolidation: MemoryConsolidationOperator | None = None,
         profile_unavailable_reason: str = "Profile summary requires document memory",
         continuity: Continuity | None = None,
         continuity_connectors: dict | None = None,
@@ -186,6 +189,8 @@ class LocalMemoryAPI(
         self._collective_dedup = collective_dedup
         self._collective_extractor = collective_extractor
         self._profile_summary = profile_summary
+        self._long_term_summary = long_term_summary
+        self._memory_consolidation = memory_consolidation
         self._profile_unavailable_reason = profile_unavailable_reason
         self._orchestrator = orchestrator
         self._executor = executor
@@ -206,14 +211,16 @@ class LocalMemoryAPI(
         self._dreaming = DreamingCoordinator(
             registry=DreamingRegistry(dreaming_registry_kv or engine.kv, lock=dreaming_lock),
             consolidation_ready=consolidation_ready,
-            summary=self._summarize_profile if profile_summary is not None else None,
+            consolidate_memory=(
+                self._execute_memory_consolidation if memory_consolidation is not None else None
+            ),
             scheduler=scheduler,
             commands=self._commands,
             authorize=self._authorize,
             ensure_space_writable=self._ensure_space_writable,
             scope_supplier=engine.candidate_scopes,
             mode_scope_supplier=engine.candidate_scopes_for_mode,
-            mode_validator=self._validate_profile_evolve_mode,
+            mode_validator=self._validate_consolidation_mode,
             standby=dreaming_standby,
         )
         # 部署配置的经验缺省落点（globals.experience 的 default_space，v3 §2）。

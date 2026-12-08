@@ -17,6 +17,7 @@ from enum import Enum
 from jiuwen_memory.common.errors import AgentMemoryError, UnsupportedCapabilityError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import CandidateGroup, HierarchyKind, MemoryUnit, Modality
+from jiuwen_memory.common.type_def.scope import ScopedUnitKey
 
 from .base import ConstructionOperator
 from .hierarchy_composer import (
@@ -25,8 +26,6 @@ from .hierarchy_composer import (
     HierarchyComposeResult,
     HierarchyIncrementalContext,
 )
-
-ProfileSummaryOperation = Callable[[Callable[[], None], list[CandidateGroup] | None], str | None]
 
 
 class EvolveMode(str, Enum):
@@ -56,8 +55,6 @@ class EvolveRequest:
     metadata: dict[str, str] = field(default_factory=dict)
     hierarchy_options: HierarchyComposeOptions | None = None
     hierarchy_incremental: HierarchyIncrementalContext | None = None
-    # Trusted, owner-scoped document operation supplied for this execution only.
-    summarize_profile: Callable[[], str | None] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -83,6 +80,18 @@ class EvolveResult:
     duplicate_ids: list[str] = field(default_factory=list)
     hierarchy_result: HierarchyComposeResult | None = None
     profile_path: str | None = None
+    archived_ids: list[str] = field(default_factory=list)
+    deferred_ids: list[str] = field(default_factory=list)
+    summary_paths: list[str] = field(default_factory=list)
+    document_published: bool = False
+    consolidation_changes: list[dict] = field(default_factory=list)
+    consolidation_participants: set[ScopedUnitKey] = field(default_factory=set)
+    profile_updated: bool = False
+
+
+MemoryConsolidationOperation = Callable[
+    [Callable[[], None], list[CandidateGroup] | None, EvolveResult], None,
+]
 
 
 class ExtractNotCommittedError(AgentMemoryError):
@@ -141,6 +150,13 @@ class Evolver(ConstructionOperator):
         self, units: list[MemoryUnit] | EvolveRequest, mode: EvolveMode | None = None,
     ) -> EvolveResult:
         """对一批记忆单元执行指定阶段的演进，返回变更结果。"""
+
+    def evolve_memory_consolidation(
+        self, operation: MemoryConsolidationOperation, check_cancelled: Callable[[], None],
+        groups: list[CandidateGroup] | None, result: EvolveResult,
+    ) -> None:
+        """Execute the authorized operation, recording progress in the supplied result."""
+        raise UnsupportedCapabilityError("memory_consolidation", "evolve", type(self).__name__)
 
     def supports_grouped_extract(self) -> bool:
         """是否支持一次抽取整批、并把派生记忆按来源分回各条（F10 决策 5）。

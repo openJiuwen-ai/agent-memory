@@ -213,6 +213,34 @@ class RedisKVStore(KVStore, ConditionalKV):
                 "delete" if value is None else "write", value or b"",
             ))
 
+    supports_atomic_batch = True
+
+    def compare_and_swap_many(self, writes) -> bool:
+        if not writes:
+            return True
+        script = """
+        for i, key in ipairs(KEYS) do
+            local offset = (i - 1) * 3
+            local current = redis.call('GET', key)
+            if ARGV[offset + 1] == 'absent' then
+                if current then return 0 end
+            elseif current ~= ARGV[offset + 2] then
+                return 0
+            end
+        end
+        for i, key in ipairs(KEYS) do
+            redis.call('SET', key, ARGV[i * 3])
+        end
+        return 1
+        """
+        keys = [self._namespaced(scope, key) for scope, key, _, _ in writes]
+        args = [
+            item for _, _, old, new in writes
+            for item in ("absent" if old is None else "present", old or b"", new)
+        ]
+        with wrap_backend("redis conditional batch"):
+            return bool(self.client.eval(script, len(keys), *keys, *args))
+
     def update(self, scope: Scope, key: str, value: bytes, ttl: float = 0.0) -> None:
         """覆写 ``scope`` 下已有 ``key``；不存在时报缺失。"""
         nk = self._namespaced(scope, key)

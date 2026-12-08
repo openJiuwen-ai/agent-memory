@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -33,6 +34,7 @@ from typing import Any
 
 from jiuwen_memory.common.errors import (
     BackendError,
+    NotFoundError,
     PermissionDeniedError,
     UnsupportedCapabilityError,
     ValidationError,
@@ -48,6 +50,7 @@ from jiuwen_memory.common.type_def import (
     candidate_to_dict,
 )
 from jiuwen_memory.construction import EvolveMode
+from jiuwen_memory.construction.evolver import EvolveResult
 from jiuwen_memory.control.engine_impl.dreaming_registry import (
     _SCOPE_FIELDS,
     DreamingEntry,
@@ -235,7 +238,11 @@ class DreamingDriverJob(Job):
             self._mode is EvolveMode.MEMORY_CONSOLIDATE
             and not await coordinator.memory_consolidation_ready(self.scope)
         ):
-            return JobInfo(scope=self.scope, status=JobStatus.SUCCEEDED)
+            coordinator.note_consolidation_activity(self.scope, None, automatic=True)
+            return JobInfo(
+                scope=self.scope, status=JobStatus.SUCCEEDED,
+                detail={"skip_reason": "user_busy"},
+            )
         # 2) fan-out 逐桶裁决（API 层）：获准桶下发给 Engine，拒绝桶回显。
         buckets, denied = coordinator.authorize_fan_out(
             security, self.scope, self._candidate, self._mode
@@ -257,6 +264,7 @@ class DreamingDriverJob(Job):
             buckets=buckets,
             denied_scopes=denied,
             security=security,
+            automatic=True,
         )
         # 本轮已提交演进——回写注册记录的上次触发时间（改动 2）。generation
         # 不匹配（注册已换代）时 note_triggered 内部跳过，防旧代任务改写新代
@@ -301,9 +309,12 @@ class DreamingCoordinator:
         commands: Any = None,
         authorize: Callable[..., None] | None = None,
         ensure_space_writable: Callable[[Scope], None] | None = None,
-        summary: Callable[
-            [Scope, RequestSecurityContext, Callable[[], None], list[CandidateGroup] | None],
-            str | None,
+        consolidate_memory: Callable[
+            [
+                Scope, RequestSecurityContext, Callable[[], None],
+                list[CandidateGroup] | None, EvolveResult,
+            ],
+            None,
         ] | None = None,
         scope_supplier: Callable[[], list[Scope]] | None = None,
         mode_scope_supplier: Callable[[EvolveMode], list[Scope]] | None = None,
@@ -344,13 +355,16 @@ class DreamingCoordinator:
         self._commands = commands
         self._authorize = authorize
         self._ensure_space_writable = ensure_space_writable
-        self._summary = summary
+        self._consolidate_memory = consolidate_memory
         self._consolidation_ready = consolidation_ready
         self._scope_supplier = scope_supplier
         self._mode_scope_supplier = mode_scope_supplier
         self._mode_validator = mode_validator
         self._registry = registry
         self._active_jobs: dict[str, str] = {}
+        self._consolidation_activity: OrderedDict[
+            str, deque[tuple[str | None, bool, str]]
+        ] = OrderedDict()
         self._experience_readiness: dict[str, tuple[int, Callable[[], Awaitable[bool]]]] = {}
         # 生命周期操作串行锁可跨 Scheduler 阻塞调用持有；Scheduler loop 上的
         # tick 清理绝不获取它，避免 unregister(cancel) 与 remove_registration
@@ -771,22 +785,62 @@ class DreamingCoordinator:
         buckets: list[Scope] | None,
         denied_scopes: list[str] | None,
         security: RequestSecurityContext,
+        automatic: bool = False,
     ) -> str | None:
         """提交一次性 EvolveJob（tick 驱动与立即路径共用件，纯执行链）。"""
-        summary = self._summary
-        summarize_profile = (
-            partial(summary, scope, security)
-            if mode is EvolveMode.MEMORY_CONSOLIDATE and summary is not None else None
+        operation = self._consolidate_memory
+        consolidate_memory = (
+            partial(operation, scope, security)
+            if mode is EvolveMode.MEMORY_CONSOLIDATE and operation is not None else None
         )
-        return await self._commands.evolve(
+        job_id = await self._commands.evolve(
             scope,
             mode,
             channel,
             candidate=candidate,
             buckets=buckets,
             denied_scopes=denied_scopes,
-            **({"summarize_profile": summarize_profile} if summarize_profile else {}),
+            **({"consolidate_memory": consolidate_memory} if consolidate_memory else {}),
         )
+        if job_id and mode is EvolveMode.MEMORY_CONSOLIDATE:
+            self.note_consolidation_activity(scope, job_id, automatic=automatic)
+        return job_id
+
+    def note_consolidation_activity(
+        self, scope: Scope, job_id: str | None, *, automatic: bool,
+    ) -> None:
+        key = self._registration_key(scope, EvolveMode.MEMORY_CONSOLIDATE)
+        with self._mutation_lock:
+            runs = self._consolidation_activity.setdefault(key, deque(maxlen=16))
+            runs.appendleft((job_id, automatic, datetime.now(UTC).isoformat()))
+            self._consolidation_activity.move_to_end(key)
+            if len(self._consolidation_activity) > 1024:
+                self._consolidation_activity.popitem(last=False)
+
+    def consolidation_activity(self, scope: Scope) -> dict:
+        key = self._registration_key(scope, EvolveMode.MEMORY_CONSOLIDATE)
+        with self._mutation_lock:
+            runs = tuple(self._consolidation_activity.get(key, ()))
+        latest = active = completed = None
+        for job_id, automatic, at in runs:
+            if job_id is None:
+                latest = latest or {"status": "skipped", "at": at, "automatic": automatic}
+                continue
+            try:
+                info = self._scheduler.status(job_id)
+            except NotFoundError:
+                continue
+            if info.scope != scope or info.mode != EvolveMode.MEMORY_CONSOLIDATE.value:
+                continue
+            run = {"job": info, "at": at, "automatic": automatic}
+            latest = latest or run
+            if info.status in {JobStatus.PENDING, JobStatus.RUNNING}:
+                active = active or run
+            if info.status is JobStatus.SUCCEEDED:
+                completed = completed or run
+            if latest and active and completed:
+                break
+        return {"latest": latest, "active": active, "completed": completed}
 
     def link_spawned_job(self, job_id: str, parent_job_id: str) -> None:
         self._scheduler.link_child(job_id, parent_job_id)
