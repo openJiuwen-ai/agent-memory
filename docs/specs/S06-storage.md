@@ -5,10 +5,16 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-06 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md |
 ## Markdown 块更新契约
+
+领域存储通过 `profile_unavailable_reason` 声明画像能力，空字符串表示可用。`profile_snapshot` 和 `publish_profile` 对目标用户分别执行 GET 和 UPDATE，迁移旧文件同样要求 UPDATE。`profile_input_window` 和 `profile_inputs` 按 GET 授权，读取正文还需逐来源范围授权。所有操作继承认证主体的 `StorageAccessContext`。
+影子索引通过 `supports_profile_inputs` 声明增量能力，提供 `profile_input_high_watermark`、`profile_input_owner_scopes` 和 `profile_input_page`。正文修改产生新序号，画像正文仅保存在 Markdown 中。
+画像增量读取和显式候选共用画像输入判定，排除 `system_metadata.is_credential` 标记为真的记忆。
+
+默认本地范围 `(org="__default__", space="", user="__default__")` 的 Dreaming 画像相对路径为 `memory/dreaming/user_profile.md`。其余范围使用 `memory/dreaming/<用户范围摘要>/user_profile.md`，摘要来自组织、空间与用户，不包含 agent 或 session。首次读取时可从同一范围的旧路径迁移，保留正文和游标。当前路径优先，其次是旧版 `memory/dreaming/<用户范围摘要>/user_profile.md`，最后是 `users/<用户范围摘要>/memory/dreaming/user_profile.md`。
 
 `MarkdownStore.replace_content(scope, md_filename, old_content, new_content, *,
 new_title=None, old_title=None) -> bool` 定位并替换首个符合条件的块。
@@ -228,7 +234,8 @@ params 显式覆盖 → `globals.store_manager` → `"default"` 三级链解析�
 **数据面装配参数归位（F07）**：`store_manager.<inst>.params` **不承载任何数据面配置**——
 九类端口由命名空间全量聚合（声明即端口），与 params 无关。数据面的全部装配参数住在
 `store_manager.<inst>.params.domain_stores: {<name>: {...}}`：`preferred_retrieval_pipeline`
-/ `kv_store` / `domain_store_target` / 七个 `*_recaller` 选择键。`default` 可显式声明且
+/ `kv_store` / `domain_store_target` / 七个既有基础 `*_recaller` 选择键，以及默认 false 的
+`multi_channel_qmd_enabled` 和可选 `multi_channel_qmd_recaller` 选择键。`default` 可显式声明且
 **必建**（整段缺省时按全默认构造）。
 
 **继承规则只有一条，对所有键统一生效**：`default` entry 是 base，命名 entry overlay 在其
@@ -295,12 +302,61 @@ globals，inline dict 拒绝），缺省 `"default"`。注意与跨切面开关�
 
 **装配**：`CompositeDomainStore.for_manager(manager, ds_config)` 内按能力开关
 （`vector_enabled` / `graph_enabled` / `layers_index_enabled`，`config.get` 回退 globals）与
-`domain_stores.<name>` 的七个 `*_recaller` 选择键同步组装，构建期 fail-fast。手工/测试接线
+`domain_stores.<name>` 的七个既有基础 `*_recaller` 选择键同步组装，构建期 fail-fast。
+`multi_channel_qmd_enabled=true` 时再经 `multi_channel_qmd_recaller` 选择键追加一路，
+缺省 target 为 `multi_channel_qmd`；默认 false，不改变普通装配。该追加位于非文档
+Composite 数据面路径，文档模式的 shadow / graph 提前返回分支不组装它。手工/测试接线
 走 `bind_recallers`（同一实例不允许绑定两套不同 recaller）。
+
+#### `multi_channel_qmd` 请求局部契约
+
+该实现注册名是 `multi_channel_qmd`，通道为 `RecallChannel.QMD`，`supports_shards()`
+返回 false。builder 读取受管 `fulltext_store` / `kv_store` 名字及以下可选参数：
+
+| 参数 | 默认 | 约束 / 语义 |
+|---|---|---|
+| `route_limit` | `None` | 正整数或 None；非空时限制输出上界，`MULTI_CHANNEL_ROUTE_LIMIT_EXTENSION`（`_multi_channel_route_limit`）请求值还会进一步取较小值，并在全文后端调用前从扩展中移除 |
+| `tree_root_limit` | `8` | 正整数；本次树路线选择的初始根上限 |
+| `tree_novel_limit` | `40` | 正整数或 None；进入 tree novel 合并前先移除全部 BM25 seed id，再限制树结果数量；None 不启用该数量截断 |
+
+缺少 fulltext 端口时返回空列表；缺少 KV、`hierarchy_policy_enabled is False`、没有可选根
+或所选根不存在真实双向父子边时，只返回 flat BM25 候选。hierarchy 策略关闭时，初始
+`TextQuery.filters=query.scalar_filters`，标量谓词随 BM25 搜索下推；策略未关闭时的初始
+父导向搜索不把叶级谓词强推到父根，树展开后的可见叶必须重新通过
+`is_retrieval_candidate(unit, query, filters=query.recheck_filters)`。
+
+flat 候选保留正 BM25 分和原顺序，改标 QMD，并以自身 id 作为初始 `route_roots`。tree
+路线只做有界桥接、兄弟/次父扩展和沿原生子边的叶物化，不枚举整个 Scope。flat 与 tree
+分别去重、排名，再以等权 RRF（k=60）合并，同 id 合并 `route_roots`。
+`multi_channel_request_text.py` 的 ID 索引、投影文档和文本分析均为请求局部缓存；父/叶
+正文与 `child_ids` 按有界 ID 懒加载，不建立全量词法或向量影子索引。
 
 `scope` 是 `Recaller.recall` 的显式第一入参，不随查询对象携带、不混进 `filters`——与
 S04 的「scope 是独立轴」同一条铁律。召回分数统一「分越大越相关」，chunk→unit 归并由
 同目录 `unit_aggregation.aggregate_to_units` 按 `metadata['unit_id']` 取 MaxP。
+
+#### `multi_channel_qmd` 请求局部契约
+
+该实现注册名是 `multi_channel_qmd`，通道为 `RecallChannel.QMD`，`supports_shards()`
+返回 false。builder 读取受管 `fulltext_store` / `kv_store` 名字及以下可选参数：
+
+| 参数 | 默认 | 约束 / 语义 |
+|---|---|---|
+| `route_limit` | `None` | 正整数或 None；非空时限制输出上界，`MULTI_CHANNEL_ROUTE_LIMIT_EXTENSION`（`_multi_channel_route_limit`）请求值还会进一步取较小值，并在全文后端调用前从扩展中移除 |
+| `tree_root_limit` | `8` | 正整数；本次树路线选择的初始根上限 |
+| `tree_novel_limit` | `40` | 正整数或 None；进入 tree novel 合并前先移除全部 BM25 seed id，再限制树结果数量；None 不启用该数量截断 |
+
+缺少 fulltext 端口时返回空列表；缺少 KV、`hierarchy_policy_enabled is False`、没有可选根
+或所选根不存在真实双向父子边时，只返回 flat BM25 候选。hierarchy 策略关闭时，初始
+`TextQuery.filters=query.scalar_filters`，标量谓词随 BM25 搜索下推；策略未关闭时的初始
+父导向搜索不把叶级谓词强推到父根，树展开后的可见叶必须重新通过
+`is_retrieval_candidate(unit, query, filters=query.recheck_filters)`。
+
+flat 候选保留正 BM25 分和原顺序，改标 QMD，并以自身 id 作为初始 `route_roots`。tree
+路线只做有界桥接、兄弟/次父扩展和沿原生子边的叶物化，不枚举整个 Scope。flat 与 tree
+分别去重、排名，再以等权 RRF（k=60）合并，同 id 合并 `route_roots`。
+`multi_channel_request_text.py` 的 ID 索引、投影文档和文本分析均为请求局部缓存；父/叶
+正文与 `child_ids` 按有界 ID 懒加载，不建立全量词法或向量影子索引。
 
 
 ### 共享读 helper（`kv.py::load_memory_unit` / `load_units` / `list_units`）

@@ -5,7 +5,7 @@
 | 项 | 值           |
 |---|-------------|
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-06 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
@@ -265,6 +265,17 @@ OpenAI 兼容模型的连接失败和上游 HTTP 失败转换为 `LLMServiceErro
 错误包的 `retryable` 读取同一属性。仅有错误名称而无原异常信息时保守返回 false；
 超时保持不可重试。此标记不增加重试次数，也不要求调用方自动重放写入。
 
+空 `choices` 或正文为 `None`、空串、纯空白时，使用 `LLMServiceError` 并标记
+`empty_response=True`、`retryable=True`，不交给业务层解析为参数错误。统一重试入口
+在总预算内最多额外重试一次。仅当本次失败为空响应，且空响应重试机会或总尝试次数
+已耗尽时，将同一异常的 `retryable` 置为 false，固定提示
+`Memory model service returned an empty response; automatic retries have ended.`，
+HTTP 返回 502。该限制不改变连接、限流、上游 5xx 的原重试分类，也不改变 SDK 的
+`llm_max_retries`。有效文本 `"[]"` 不是空响应，抽取无新增事实时正常成功。
+异常的 `empty_content=True` 仅表示存在 choice 但正文为空，缺失 choices 时为 false。
+经验抽取可据此保留“空正文表示无候选”的语义；该标记不改变普通调用的重试分类，
+也不扩展 HTTP 错误包字段。
+
 **超时契约**：Adapter 必须把自家 SDK 的超时异常转换为 `common.errors.LLMTimeoutError`
 （或内建 `TimeoutError` 子类）后抛出，原始异常挂 `__cause__` 保留定位信息。消费方据此
 统一「超时不重试」——超时是确定性失败，重试只会把单次超时放大为 N×timeout；消费侧不得
@@ -284,6 +295,13 @@ OpenAI 兼容模型的连接失败和上游 HTTP 失败转换为 `LLMServiceErro
 
 - `RerankResolution`：`kept_indices`（保留的输入下标，稳定子序列）+ `duplicates`（`DuplicateGroup` 列表）+ `conflict_dropped`（冲突丢弃下标）；`keep_all(n)` 类方法构造全保留默认结果。
 - `DuplicateGroup`：重复簇的 `representative`（保留下标）+ `dropped`（被去重下标）。
+
+内置注册名另增 `multi_channel_rearrangement`。它是无状态的本地请求级 rearrangement，
+只在 `common.multi_channel_selection.use_multi_channel_selection(...)` 激活的 ContextVar
+作用域内工作，按输入单元顺序返回分数；未激活或缺少准备状态时显式失败，不回退到
+`overlap`，也不覆写普通 `resolve`。该 target 由
+`common/reranker/reranker_impl/__init__.py` import 实现模块触发注册。ContextVar 必须在
+`finally` 中 reset，插件实例不得保存跨请求候选或分数。
 
 `kept_indices` 只做选择不合成内容——每个保留下标仍指向真源 `MemoryUnit`，`unit_id` ↔ 真源对应不断裂。
 
@@ -481,6 +499,32 @@ F04 安全能力总纲对应的契约层（认证 / 密码学 / 保护 / 授权 
 | `matches_filter_value` | `(object, FilterClause) -> bool` | 真源与内存索引共用的标量/数组/缺值比较 |
 | `matches_memory_unit` | `(MemoryUnit, FilterExpr \| None) -> bool` | retrieval 真源复核和 KV list 共用的 MemoryUnit 字段投影与过滤求值 |
 | `AuditEvent` | id / actor / target / action / target_id / layer / decision / occurred_at / detail | 审计事件；`actor` 与 `target` 均为 Scope，支持 actor_* 与 target_* 字段过滤；`detail` 可承载 `acting_user` / `role` / `credential_id` / `auth_method` 等认证审计字段 |
+
+### 检索共享类型的向后兼容增量
+
+`type_def/retrieval.py` 保持既有位置参数兼容，仅追加可选字段和枚举值：
+
+- `RecallChannel.QMD = "qmd"` 表示 QMD 召回通道；`SPACE` / `HIERARCHY` 的诊断用途不变。
+- `ParsedQuery.hierarchy_policy_enabled: bool | None = None` 位于末尾，保存请求的可信
+  树策略快照；None 表示未提供该快照。它不是新增的公开 `MemoryAPI.search` 参数。
+- `ScoredUnit.route_roots: tuple[str, ...] = ()` 与
+  `ScoredMemoryUnit.route_roots: tuple[str, ...] = ()` 位于末尾，记录产生候选的
+  QMD / 树路线根 id（按首次出现顺序去重）；默认空元组，既有 `evidence: list[ChannelEvidence]` 继续保存逐来源
+  融合证据，普通未设置 route roots 的候选无需改写构造参数。
+
+`multi_channel_selection.py` 只承载策略、预算、独立来源 RRF、选择准备、head/tail 分配及
+请求局部 ContextVar 等共享纯逻辑，不 import retrieval / storage 的实现模块。调用方负责
+在请求结束时恢复上下文；common 不持有请求级单例，也不定义新的 MemoryAPI 数据返回字段。
+
+### 检索共享类型的向后兼容增量
+
+`type_def/retrieval.py` 保持既有位置参数兼容，仅追加可选字段和枚举值：
+
+- `RecallChannel.QMD = "qmd"` 表示 QMD 召回通道；`SPACE` / `HIERARCHY` 的诊断用途不变。
+- `ParsedQuery.hierarchy_policy_enabled: bool | None = None` 位于末尾，保存请求的可信树策略快照；None 表示未提供该快照。它不是新增的公开 `MemoryAPI.search` 参数。
+- `ScoredUnit.route_roots: tuple[str, ...] = ()` 与 `ScoredMemoryUnit.route_roots: tuple[str, ...] = ()` 位于末尾，记录产生候选的 QMD / 树路线根 id（按首次出现顺序去重）；默认空元组，既有 `evidence: list[ChannelEvidence]` 继续保存逐来源融合证据，普通未设置 route roots 的候选无需改写构造参数。
+
+`multi_channel_selection.py` 只承载策略、预算、独立来源 RRF、选择准备、head/tail 分配及请求局部 ContextVar 等共享纯逻辑，不 import retrieval / storage 的实现模块。调用方负责在请求结束时恢复上下文；common 不持有请求级单例，也不定义新的 MemoryAPI 数据返回字段。
 
 ### 安全类型（`security/types.py`）
 

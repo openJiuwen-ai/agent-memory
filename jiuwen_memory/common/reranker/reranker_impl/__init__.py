@@ -9,6 +9,7 @@ from jiuwen_memory.common._import_support import import_optional
 from jiuwen_memory.common.reranker.base import RerankerProducer
 
 import_optional(".overlap_reranker", __name__)
+import_optional(".multi_channel_rearrangement_reranker", __name__)
 import_optional(".bge_reranker", __name__)
 import_optional(".api_reranker", __name__)
 import_optional(".llm_reranker", __name__)

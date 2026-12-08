@@ -9,5 +9,6 @@ from jiuwen_memory.common._import_support import import_optional
 from jiuwen_memory.retrieval.selector import SelectorProducer
 
 import_optional(".experience_selector", __name__)
+import_optional(".multi_channel_dual_stage_selector", __name__)
 
 __all__ = ["SelectorProducer"]

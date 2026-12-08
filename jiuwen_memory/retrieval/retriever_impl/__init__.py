@@ -9,6 +9,7 @@ from jiuwen_memory.common._import_support import import_optional
 from jiuwen_memory.retrieval.retriever import RetrieverProducer
 
 import_optional(".pipeline_retriever", __name__)
+import_optional(".multi_channel_scheme_retriever", __name__)
 import_optional(".multimodal_retriever", __name__)
 
 __all__ = ["RetrieverProducer"]

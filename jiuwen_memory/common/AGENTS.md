@@ -36,13 +36,14 @@
 | `experience.py` | 经验记忆的效用域共用部件（mem2.0，F08）：效用/统计/复现作者/类别计数/基线/清除标记的键构造与 `UtilityStore` 读写、`AttributionEvent`/`ReproductionEvent`/`StatsRecord`、策略取值常量（证据权重、质量与排序参数、隔离期 7 天、复现上限 2）、质量分四函数（`weighted_count`/`validity`/`freshness`/`quality_score`）、`usage_ref` 编解码、效用事件聚合（`aggregate_utility` 从事件全量重算，`prior` 只带过聚合不产生的字段）。构建侧（写入）与检索侧（选取）共用——分家线是读者：效用域记录的读取方横跨两层，轨迹/判定记录等构建侧专用部件留在 `construction/experience.py` |
 | `factory/factory.py` | Factory 基类：`TOP_NAME` 注册 + 三接口 `build`/`build_named`/`dep`；`registration_key` 提供不暴露注册表的 builder 身份比较；注册表属 Producer，InstanceCache 属 AssemblyContext；builder 内继承缓存上下文，根注入/查询显式传 ctx（配置数据结构在 `config/context.py`） |
 | `loop_runner.py` | 实例持有的后台事件循环线程；惰性启动，`close` 停止循环并回收异步生成器、默认线程池和线程，关闭后不可重启 |
+| `multi_channel_selection.py` | multi-channel 请求局部纯函数与 ContextVar：策略/预算、三路独立 RRF、候选准备和 head/tail 选择；不依赖 retrieval 或 storage 实现，不在共享插件上保存请求数据 |
 | `embedder/` | Embedder 插件目录（接口 + 实现） |
 | `chunker/` | Chunker 插件目录 |
 | `tokenizer/` | Tokenizer 插件目录 |
 | `normalizer/` | Normalizer 插件目录（passthrough / routing / video）；passthrough 只接已是 UTF-8 文本的 TEXT/CODE，DOCUMENT 需专用解析器；`ensure_normalizer_supports` 是共用模态能力门禁；`structured_modalities()` 声明哪些模态的规约结果是结构化中间产物（video 声明 VIDEO，routing 按分派汇总，其余缺省空集），接入层据此跳过预切分；视频 ASR 支持 OpenAI transcription 与 DashScope filetrans；内置视频文件读取统一经过 LocalMediaImports 准入及私有副本 |
 | `feature_extractor/` | FeatureExtractor 插件目录 |
 | `llm/` | LLM 插件目录（`echo` / `openai` / `dashscope`）；托管配置源提供 `build_model` 时，具名 builder 在读取参数前交回当前完整快照构造，普通配置源沿用原装配路径 |
-| `reranker/` | Reranker 插件目录（`base.py` 契约：`rerank(query, units)` 入参为 `list[MemoryUnit]`，实现可消费 `unit.content/tier/temporal/tags/entities/provenance` 多字段；`rerank_texts` 为 str 兼容入口、`resolve` 为可选去重/冲突消解入口——`resolve(query, units, scores=None)`，`scores` 供调用方复用精排分避免二次打分，两者非抽象默认实现，另含 `RerankResolution`/`DuplicateGroup` 数据结构）。实现目录当前：`overlap` / `bge_reranker` / `api` / `llm`（F10，`llm_reranker.py`：LLM 打分 + 语义去重/冲突消解，裁决为确定性元数据规则、不靠 LLM 自由发挥；送 LLM 候选受条数上限 + 总字符预算约束，被截断候选只保留不丢） |
+| `reranker/` | Reranker 插件目录（`base.py` 契约：`rerank(query, units)` 入参为 `list[MemoryUnit]`，实现可消费 `unit.content/tier/temporal/tags/entities/provenance` 多字段；`rerank_texts` 为 str 兼容入口、`resolve` 为可选去重/冲突消解入口——`resolve(query, units, scores=None)`，`scores` 供调用方复用精排分避免二次打分，两者非抽象默认实现，另含 `RerankResolution`/`DuplicateGroup` 数据结构）。实现目录当前：`overlap` / `bge_reranker` / `api` / `llm`（F10，`llm_reranker.py`：LLM 打分 + 语义去重/冲突消解，裁决为确定性元数据规则、不靠 LLM 自由发挥；送 LLM 候选受条数上限 + 总字符预算约束，被截断候选只保留不丢）/ `multi_channel_rearrangement`（无状态本地请求级重排，只在 multi-channel ContextVar 作用域内按输入顺序返回分数，不覆写 `resolve`） |
 | `audit/` | AuditLogger 插件目录；内存 / SQLite 后端实现 ChainedAuditStore；`protected_audit_logger.py` 的 `ProtectedAuditLogger` 把 record 委派审计完整性 provider、query 透传，并在构造时校验 provider chain store 与 logger 是同一对象；经内核显式装配，写链失败锁存 degraded，mutation 预检失闭，detail 在写入边界过滤 |
 | `security/protection/local_media.py` | `LocalMediaImports`：服务端落点 Scope 与本地媒体目录绑定，仅接绝对源路径；POSIX 校验配置根设备号/inode 并从根 dir_fd 逐段打开，每次暂存使用独立任务子目录，描述符通过显式上下文成对释放；空策略拒绝，不依赖 privacy，也不把身份下传给业务层。 |
 | `egress.py` | 出站数据去向声明与清单（F17 D9）：`declare(namespace, target, remote, sends, endpoint_param)` 登记组件；`EgressInventory.from_settings` 从 `memory_api` 生成报告，未声明组件一律显示 `unknown`，本地组件显示 `local`。实现位于各出站组件的注册模块末尾，S09 不变量 16 要求新增出站组件必须声明。内置构建/控制类组件由 `_BUILTIN_LOCAL`（命名空间 → 内置 target）集中登记为本地，只按 target 放行，同类别的第三方插件未声明时仍为 `unknown`；新增内置实现须同步补表。 |
@@ -303,5 +304,15 @@ DeferredEmbedder 在首次调用时解析并共享实际插件，失败不缓存
 common.time_utils.as_utc，naive 按 UTC 解释，不改变原输入对象。
 `is_retrieval_candidate(unit, query, *, filters)` 接受 ParsedQuery，在三条存储路径
 共用 lifecycle、valid/event-time、结构字段及用户过滤的真源复核。
+`ParsedQuery.hierarchy_policy_enabled` 是末尾可选 `bool | None` 快照，Parser 从
+`RetrievalQuery` 原样复制；不得把它当作新的 MemoryAPI 公开搜索参数，也不得用它替代
+显式 `hierarchy_kind` 或完整结构过滤。`RecallChannel.QMD` 是新增枚举值；
+`ScoredUnit.route_roots` 与 `ScoredMemoryUnit.route_roots` 均为末尾默认空元组，
+用于传递候选叶的召回根，既有 evidence 与构造位置参数保持兼容。
+
+`multi_channel_selection.py` 是 common 的纯策略 / 排名 / 选择辅助模块，不得反向 import
+retrieval 或 storage 实现。`use_multi_channel_selection` 的 ContextVar 只覆盖明确的
+rerank/select 调用作用域，并在 `finally` 中恢复旧值；未激活时读取方必须显式失败。
+策略对象可由实例持有，候选、分数、可见单元及分析结果不得写入共享插件。
 
 RawPayload.event_time 是可选的 keyword-only 显式事件时间（含时区），独立于 occurred_at 消息时间；不通过系统元数据承载时间指令。

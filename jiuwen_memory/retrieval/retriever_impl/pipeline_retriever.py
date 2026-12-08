@@ -347,6 +347,10 @@ class PipelineRetriever(StagedRetriever):
         parsed.hierarchy_role = candidate_hierarchy.hierarchy_role
         parsed.span_start = hierarchy.span_start
         parsed.span_end = hierarchy.span_end
+        # 解析器无需理解该策略开关，由编排层统一快照到请求局部 parsed。
+        # Parsers need not understand this policy flag; orchestration snapshots
+        # it onto request-local parsed.
+        parsed.hierarchy_policy_enabled = query.hierarchy_policy_enabled
         if not parsed.raw.strip():
             step("parse", t0, detail={"skipped": "empty_after_parse"})
             return False
@@ -443,6 +447,38 @@ class PipelineRetriever(StagedRetriever):
 
         state.recall_k, state.budget_n = recall_k, budget_n
 
+    def _start_property_recall(self, state: RetrieveState) -> Future | None:
+        """提交 schema temporal property 并行召回；普通与 multi-channel 编排共用。
+        Submit schema temporal property recall, shared by ordinary and
+        multi-channel orchestration."""
+        query, parsed = state.query, state.parsed
+        if parsed is None:
+            raise RuntimeError("parse must complete first")
+        if self._schema_temporal_extension is None or (
+            query.expand_depth and query.defer_expansion
+        ):
+            return None
+        try:
+            parallel = self._schema_temporal_extension.should_select(parsed)
+        except Exception as exc:
+            # 非法 schema_temporal 扩展不得破坏普通检索；留给 apply 的降级路径报错。
+            logger.warning(
+                "Retriever.parallel property recall skipped: trace_id=%s error_type=%s "
+                "error=%s",
+                state.run.trace_id,
+                type(exc).__name__,
+                redact_for_log(safe_error_message(exc)),
+            )
+            parallel = False
+        if not parallel:
+            return None
+        return self._schema_temporal_executor.submit(
+            self._schema_temporal_extension.recall_property_hits,
+            state.scope,
+            parsed,
+            user_filters=state.user_filters,
+        )
+
     def recall_and_fuse(self, state: RetrieveState) -> None:
         query = state.query
         parsed = state.parsed
@@ -454,29 +490,7 @@ class PipelineRetriever(StagedRetriever):
         recall_k, budget_n = state.recall_k, state.budget_n
         # [3b-6] DomainStore 的全局首选值选择三条 recall/get/rank 路径。
         # Property 直达召回与普通召回并行：parse 后立即提交，disclosure 后 join。
-        parallel_recall = None
-        if self._schema_temporal_extension is not None and not (
-            query.expand_depth and query.defer_expansion
-        ):
-            try:
-                parallel = self._schema_temporal_extension.should_select(parsed)
-            except Exception as exc:
-                # 非法 schema_temporal 扩展不得破坏普通检索；留给 apply 的降级路径报错。
-                logger.warning(
-                    "Retriever.parallel property recall skipped: trace_id=%s error_type=%s "
-                    "error=%s",
-                    trace_id,
-                    type(exc).__name__,
-                    redact_for_log(safe_error_message(exc)),
-                )
-                parallel = False
-            if parallel:
-                parallel_recall = self._schema_temporal_executor.submit(
-                    self._schema_temporal_extension.recall_property_hits,
-                    scope,
-                    parsed,
-                    user_filters=state.user_filters,
-                )
+        parallel_recall = self._start_property_recall(state)
         pipeline = self._domain.preferred_retrieval_pipeline()
         t0 = perf_counter()
         errors: list[ChannelError]
@@ -929,19 +943,38 @@ class PipelineRetriever(StagedRetriever):
 # -- 注册到 RetrieverProducer（实现自注册，新增无需改 producer/装配入口） -------- #
 
 
-@RetrieverProducer.register("pipeline")
-def _build(config):
+_UNSET_DEPENDENCY = object()
+
+
+def build_pipeline_retriever(
+    config, *, retriever_type=PipelineRetriever, extra_init: dict | None = None,
+    reranker_override=_UNSET_DEPENDENCY, selector_override=_UNSET_DEPENDENCY,
+):
+    """构造普通与变体 pipeline 共用的依赖；新增参数均有关键字默认值。
+    Build dependencies shared by ordinary and variant pipelines; added
+    parameters are keyword-only with defaults."""
     # 召回路装配归 CompositeStoreManager 工厂（按 vector_enabled 等开关构建期同步
     # 组装）；这里只取 manager 与其 domain_store——非 Composite 实现自带检索路径。
     manager = StoreManagerProducer.resolve(config)
     kv_name = resolve_name(config, "kv_store")
     domain = manager.domain_store(resolve_name(config, "domain_store"))
     # 精排器与 UnitReader 的真源 kv 与索引/构建侧共享同一实例。
-    reranker = (
-        RerankerProducer.dep(config, default="overlap")
-        if config.get("rerank_enabled", True)
-        else None
-    )
+    rerank_enabled = config.get("rerank_enabled", True)
+    if reranker_override is _UNSET_DEPENDENCY:
+        reranker = RerankerProducer.dep(config, default="overlap") if rerank_enabled else None
+        temporal_reranker = reranker
+    else:
+        # 变体使用自己的重排算子；只有 schema temporal 确实启用时才构造普通精排器。
+        # A variant supplies its own reranker; build the ordinary one only when
+        # schema temporal needs it.
+        temporal_reranker = (
+            RerankerProducer.dep(config, default="overlap")
+            if rerank_enabled and as_bool(
+                Factory.cfg_get(config, "schema_temporal_enabled", None), default=False,
+            )
+            else None
+        )
+        reranker = reranker_override
     discloser = DiscloserProducer.dep(config, default="truncating")
     secondary_rank_enabled = as_bool(
         Factory.cfg_get(config, "secondary_rank_enabled", None), default=False
@@ -949,20 +982,23 @@ def _build(config):
     doc_mode = should_write_document(config.get(WRITE_DOCUMENT_KEY, False))
     # 选取算子默认关（对话记忆检索不配置；经验 profile 显式打开，mem2.0 §2.4）。
     # 开关与 reranker 的 rerank_enabled 同构：true 而未指名时取缺省实现 experience。
-    selector = (
-        SelectorProducer.dep(config, default="experience")
-        if config.get("selector_enabled", False)
-        else None
-    )
+    if selector_override is _UNSET_DEPENDENCY:
+        selector = (
+            SelectorProducer.dep(config, default="experience")
+            if config.get("selector_enabled", False)
+            else None
+        )
+    else:
+        selector = selector_override
     unit_reader = None if doc_mode else (
         UnitReader(manager.kv(kv_name)) if manager.has_kv(kv_name) else None
     )
-    retriever = PipelineRetriever(
-        QueryParserProducer.dep(config, default="simple"),
-        FuserProducer.dep(config, default="rrf"),
-        discloser,
-        unit_reader,
-        reranker,
+    init_kwargs = dict(
+        parser=QueryParserProducer.dep(config, default="simple"),
+        fuser=FuserProducer.dep(config, default="rrf"),
+        discloser=discloser,
+        unit_reader=unit_reader,
+        reranker=reranker,
         over_fetch_factor=int(Factory.cfg_get(config, "over_fetch_factor", 4)),
         over_fetch_floor=int(Factory.cfg_get(config, "over_fetch_floor", 60)),
         # 回退值 = 出厂默认（与 defaults.py 的 retriever params 保持一致）：实例级覆盖会
@@ -980,7 +1016,7 @@ def _build(config):
             config,
             manager,
             domain,
-            reranker,
+            temporal_reranker,
             discloser,
         ),
         doc_mode=doc_mode,
@@ -1009,8 +1045,18 @@ def _build(config):
             else None
         ),
     )
+    init_kwargs.update(extra_init or {})
+    retriever = retriever_type(**init_kwargs)
     retriever.bind_expander(ExpanderProducer.build("default", {"domain_store": domain}, config.ctx))
     return retriever
+
+
+@RetrieverProducer.register("pipeline")
+def _build(config):
+    """构造普通 pipeline；注册 target 与行为保持不变。
+    Build the ordinary pipeline; its registered target and behavior remain
+    unchanged."""
+    return build_pipeline_retriever(config)
 
 
 def _estimate_tokens(text: str) -> int:
@@ -1117,7 +1163,8 @@ def _materialize_recalled(
                 )
                 continue
             scored = ScoredMemoryUnit(
-                unit, candidate.score, candidate.channel, candidate.evidence
+                unit, candidate.score, candidate.channel, candidate.evidence,
+                candidate.route_roots,
             )
             if _passes_recheck(scored, query):
                 materialized.append(scored)

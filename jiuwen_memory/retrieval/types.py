@@ -137,6 +137,10 @@ class RetrievalQuery:
     query_context: tuple[str, ...] | None = None
 
     pipeline: str | None = None  # engine 白名单公开名；None 保留 profile/default 路由
+    # 层级总开关的请求内快照；None 表示由检索实现按默认策略解释。
+    # Request-local hierarchy switch snapshot; None leaves the default policy
+    # to the retriever.
+    hierarchy_policy_enabled: bool | None = None
 
     def __post_init__(self) -> None:
         # 查询对象边界规范化：外部兼容旧输入，内部只保留 FilterExpr | None。
