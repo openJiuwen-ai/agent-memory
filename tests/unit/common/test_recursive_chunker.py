@@ -270,3 +270,80 @@ def test_deterministic_output():
         assert c1.start == c2.start
         assert c1.end == c2.end
         assert c1.seq == c2.seq
+
+
+def test_overlap_respects_chunk_size_budget():
+    """Issue #807: overlap 必须占用 chunk_size 预算，每个 chunk 长度不超过上限。"""
+    text = ("A" * 90) + "\n\n" + ("B" * 90) + "\n\n" + ("C" * 90)
+    chunker = RecursiveChunker(chunk_size_chars=100, overlap_chars=64, min_chunk_chars=10)
+    chunks = chunker.chunk(text, unit_id="u1")
+
+    assert len(chunks) == 3
+    for c in chunks:
+        assert len(c.text) <= 100
+        assert c.token_count == len(c.text)
+        assert c.token_count <= 100
+        assert text[c.start : c.end] == c.text
+    # 完整覆盖三段内容且相邻 chunk 之间仍保留有效重叠
+    assert "A" * 90 in chunks[0].text
+    assert "B" * 90 in chunks[1].text
+    assert "C" * 90 in chunks[2].text
+    assert chunks[1].start < chunks[0].end
+    assert chunks[2].start < chunks[1].end
+
+
+def test_overlap_zero_does_not_repeat_splits():
+    """overlap_chars=0 时相邻 chunk 不重复上一个分片，且不超过 chunk_size。"""
+    text = ("A" * 60) + "\n\n" + ("B" * 60) + "\n\n" + ("C" * 60)
+    chunker = RecursiveChunker(chunk_size_chars=100, overlap_chars=0, min_chunk_chars=10)
+    chunks = chunker.chunk(text, unit_id="u1")
+
+    assert len(chunks) == 3
+    for c in chunks:
+        assert len(c.text) <= 100
+        assert text[c.start : c.end] == c.text
+    assert chunks[0].end == chunks[1].start
+    assert chunks[1].end == chunks[2].start
+
+
+def test_overlap_ge_chunk_size_still_bounds_and_advances():
+    """overlap_chars >= chunk_size_chars 时仍严格受 chunk_size 限制且单调推进。"""
+    text = ("A" * 40) + "\n\n" + ("B" * 40) + "\n\n" + ("C" * 40)
+    chunker = RecursiveChunker(chunk_size_chars=50, overlap_chars=80, min_chunk_chars=5)
+    chunks = chunker.chunk(text, unit_id="u1")
+
+    assert len(chunks) == 3
+    for idx, c in enumerate(chunks):
+        assert len(c.text) <= 50
+        assert c.token_count <= 50
+        assert text[c.start : c.end] == c.text
+        if idx > 0:
+            assert c.end > chunks[idx - 1].end
+
+
+def test_hard_split_long_text_without_separators():
+    """无分隔符的超长连续文本硬切分后每个 chunk 不超过 chunk_size 且保留 overlap。"""
+    text = "".join(chr(ord("a") + (i % 26)) for i in range(250))
+    chunker = RecursiveChunker(chunk_size_chars=100, overlap_chars=20, min_chunk_chars=10)
+    chunks = chunker.chunk(text, unit_id="u1")
+
+    assert len(chunks) >= 3
+    assert chunks[0].start == 0
+    assert chunks[-1].end == len(text)
+    for idx, c in enumerate(chunks):
+        assert len(c.text) <= 100
+        assert text[c.start : c.end] == c.text
+        if idx > 0:
+            assert c.start < chunks[idx - 1].end
+            assert c.end > chunks[idx - 1].end
+
+
+def test_merge_small_does_not_exceed_chunk_size():
+    """碎片合并不得将片段撑破 chunk_size 上限。"""
+    text = ("A" * 93) + "。" + ("B" * 5) + "。" + ("C" * 30)
+    chunker = RecursiveChunker(chunk_size_chars=100, overlap_chars=10, min_chunk_chars=10)
+    chunks = chunker.chunk(text, unit_id="u1")
+
+    for c in chunks:
+        assert len(c.text) <= 100
+        assert text[c.start : c.end] == c.text

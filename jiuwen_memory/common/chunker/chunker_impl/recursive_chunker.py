@@ -158,6 +158,62 @@ class RecursiveChunker(Chunker):
     # 递归切分核心
     # ------------------------------------------------------------------
 
+    def _effective_overlap(self) -> int:
+        """返回受 chunk_size 约束的有效重叠字符数（始终小于 chunk_size）。"""
+        if self._chunk_size <= 1 or self._overlap <= 0:
+            return 0
+        return min(self._overlap, self._chunk_size - 1)
+
+    @staticmethod
+    def _take_overlap(current: list[_Split], max_overlap: int) -> tuple[list[_Split], int]:
+        """从当前组尾部回溯不超过 max_overlap 字符的 overlap 片段。"""
+        if max_overlap <= 0 or not current:
+            return [], 0
+
+        overlap_splits: list[_Split] = []
+        overlap_chars = 0
+        for prev_s in reversed(current):
+            prev_len = len(prev_s.text)
+            if overlap_chars + prev_len <= max_overlap:
+                overlap_splits.insert(0, prev_s)
+                overlap_chars += prev_len
+                if overlap_chars >= max_overlap:
+                    break
+            else:
+                if not overlap_splits:
+                    tail_text = prev_s.text[-max_overlap:]
+                    overlap_splits.append(
+                        _Split(
+                            text=tail_text,
+                            start=prev_s.end - max_overlap,
+                            end=prev_s.end,
+                        )
+                    )
+                    overlap_chars = max_overlap
+                break
+
+        return overlap_splits, overlap_chars
+
+    def _hard_split(self, text: str) -> list[_Split]:
+        """无可用分隔符且超长时，按 chunk_size 预算硬切分为不重叠片段。"""
+        if len(text) <= self._chunk_size:
+            return [_Split(text=text, start=0, end=len(text))]
+
+        effective_overlap = self._effective_overlap()
+        step = max(1, self._chunk_size - effective_overlap)
+        splits: list[_Split] = []
+
+        first_end = min(len(text), self._chunk_size)
+        splits.append(_Split(text=text[0:first_end], start=0, end=first_end))
+
+        pos = first_end
+        while pos < len(text):
+            end = min(len(text), pos + step)
+            splits.append(_Split(text=text[pos:end], start=pos, end=end))
+            pos = end
+
+        return splits
+
     def _recursive_split(
         self,
         text: str,
@@ -169,8 +225,8 @@ class RecursiveChunker(Chunker):
         偏移量始终相对于原始输入 text，通过逐层累加修正。
         """
         if level >= len(separator_levels):
-            # 最底层：无法再按分隔符切，直接返回整段
-            return [_Split(text=text, start=0, end=len(text))]
+            # 最底层：无法再按分隔符切，超长则硬截断
+            return self._hard_split(text)
 
         # 找到当前层级中第一个出现在文本里的分隔符
         separators = separator_levels[level]
@@ -211,9 +267,9 @@ class RecursiveChunker(Chunker):
         merged: list[_Split] = [splits[0]]
 
         for s in splits[1:]:
-            if len(s.text) < self._min_chunk and merged:
-                # 合并到前一个
-                prev = merged[-1]
+            prev = merged[-1]
+            if len(s.text) < self._min_chunk and len(prev.text) + len(s.text) <= self._chunk_size:
+                # 合并到前一个（不超过 chunk_size 上限）
                 merged[-1] = _Split(text=prev.text + s.text, start=prev.start, end=s.end)
             else:
                 merged.append(s)
@@ -258,6 +314,7 @@ class RecursiveChunker(Chunker):
             ]
 
         # 多组分组
+        effective_overlap = self._effective_overlap()
         groups: list[list[_Split]] = []
         current: list[_Split] = []
         current_len = 0
@@ -269,19 +326,9 @@ class RecursiveChunker(Chunker):
             if current_len + s_len > self._chunk_size and current:
                 groups.append(current)
 
-                # overlap 回溯：从当前组尾部取 overlap_chars 的片段作为下一组开头
-                overlap_splits: list[_Split] = []
-                overlap_chars = 0
-                for prev_s in reversed(current):
-                    prev_len = len(prev_s.text)
-                    overlap_splits.insert(0, prev_s)
-                    overlap_chars += prev_len
-                    if overlap_chars >= self._overlap:
-                        break
-
-                # 下一组以 overlap 片段开头
-                current = overlap_splits
-                current_len = overlap_chars
+                # overlap 回溯：占用下一组 chunk_size 预算，确保加入 s 后不超上限
+                max_overlap = min(effective_overlap, max(0, self._chunk_size - s_len))
+                current, current_len = self._take_overlap(current, max_overlap)
 
             # 加入当前片段
             current.append(s)
