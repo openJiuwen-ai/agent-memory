@@ -74,7 +74,9 @@ logger = get_logger(__name__)
 @dataclass
 class MultiChannelRequestState:
     """单次请求的全部算法中间态；绝不写入共享 retriever。
-    All algorithm intermediates for one request, never on the shared retriever."""
+
+    All algorithm intermediates for one request, never on the shared retriever.
+    """
 
     policy: MultiChannelPolicy
     budget: MultiChannelBudget
@@ -135,7 +137,9 @@ def _passes_keyword_root_recheck(
 
 class MultiChannelSchemeRetriever(PipelineRetriever):
     """原生三路召回之上的请求局部 multi-channel 算法。
-    Request-local multi-channel algorithm over three native recall routes."""
+
+    Request-local multi-channel algorithm over three native recall routes.
+    """
 
     def __init__(
         self, *args: Any, multi_channel_policy: MultiChannelPolicy,
@@ -299,12 +303,12 @@ class MultiChannelSchemeRetriever(PipelineRetriever):
             ] if outcome.recalled is not None else []
             for channel, outcome in outcomes.items()
         }
-        unit_ids = list(dict.fromkeys(
-            candidate.unit_id
-            for batches in raw_batches.values()
-            for batch in batches
-            for candidate in batch.candidates
-        ))
+        raw_unit_ids: list[str] = []
+        for batches in raw_batches.values():
+            for batch in batches:
+                for candidate in batch.candidates:
+                    raw_unit_ids.append(candidate.unit_id)
+        unit_ids = list(dict.fromkeys(raw_unit_ids))
         units = {
             unit.id: unit for unit in self._domain.get(state.scope, unit_ids)
         } if unit_ids else {}
@@ -433,6 +437,17 @@ class MultiChannelSchemeRetriever(PipelineRetriever):
             uid: unit for uid in tuple(index.units) if uid in visible
         }
         request_state.analysis_cache = analysis_cache
+        keyword_missing_roots = 0
+        keyword_missing_children = 0
+        for materialized_route in (warmup, route):
+            if materialized_route is None:
+                continue
+            keyword_missing_roots += materialized_route.diagnostics.get(
+                "missing_root_count", 0,
+            )
+            keyword_missing_children += materialized_route.diagnostics.get(
+                "missing_child_count", 0,
+            )
         request_state.diagnostics = {
             **initial.diagnostics,
             "native_keyword_roots": len(keyword),
@@ -442,6 +457,8 @@ class MultiChannelSchemeRetriever(PipelineRetriever):
             "request_read_units": len(index.units),
             "qmd_batch_seen": int(qmd_batch_seen),
             "keyword_warmup_leaves": len(warmup.hits) if warmup is not None else 0,
+            "keyword_missing_root_count": keyword_missing_roots,
+            "keyword_missing_child_count": keyword_missing_children,
         }
         state.candidates = list(initial.candidates)
         state.errors = errors
@@ -559,13 +576,12 @@ def _build(config: Any) -> MultiChannelSchemeRetriever:
     if isinstance(result_limit, bool) or not isinstance(result_limit, int) or result_limit <= 0:
         raise ValidationError("multi-channel result_limit must be a positive integer")
     discovery_limit = config.get("discovery_limit")
-    if discovery_limit is not None and (
-        isinstance(discovery_limit, bool) or not isinstance(discovery_limit, int)
-        or discovery_limit < result_limit
-    ):
-        raise ValidationError(
-            "multi-channel discovery_limit must be an integer >= result_limit or null"
-        )
+    if discovery_limit is not None:
+        if (isinstance(discovery_limit, bool) or not isinstance(discovery_limit, int)
+                or discovery_limit < result_limit):
+            raise ValidationError(
+                "multi-channel discovery_limit must be an integer >= result_limit or null"
+            )
     scale = config.get("scale_to_request_top_k", False)
     if not isinstance(scale, bool):
         raise ValidationError("multi-channel scale_to_request_top_k must be a boolean")

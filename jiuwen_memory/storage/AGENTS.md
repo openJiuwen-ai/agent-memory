@@ -459,8 +459,14 @@ CompositeDomainStore 与 KeywordRecaller 的真源候选检查传入完整 Parse
   父根通过替代最终叶复核。
 - `multi_channel_request_text.py` 的 `RequestUnitIndex`、`ProjectionDocuments`、
   `VisibleFinalLeaves`、BM25/parent features 都是单次请求对象或缓存。只按候选和结构
-  边涉及的有界 id 点读，懒加载 `child_ids`，保留缺失 id 的负缓存及环/深度/节点保护；
-  不得扩展成全 Scope 枚举、共享可变索引或跨请求文本缓存。
+  边涉及的有界 id 点读，懒加载 `child_ids`，保留缺失 id 的负缓存；不得扩展成全 Scope
+  枚举、共享可变索引或跨请求文本缓存。缺失 root 计入 `missing_root_count` 并缓存空
+  展开，缺失 child 计入 `missing_child_count` 后只跳过该边，其他分支继续；共享
+  descendants cache 命中不重复计数，只有完整结束的遍历（含跳过缺失边后的部分叶列表）
+  才写缓存。环、超深、超节点继续抛 `ValidationError`，真实后端异常和
+  `PlaintextDataError` 不得吞成缺失节点。scheme 汇总 warmup/正式物化计数到
+  `keyword_missing_root_count` / `keyword_missing_child_count`；QMD 汇总
+  anchor/scoped/secondary 计数并写入完成日志 `missing_roots` / `missing_children`。
 - QMD `channel()` 为 `RecallChannel.QMD`，`supports_shards()` 为 false。普通
   `DomainStore.get_in_shards` 与其他通道的分片语义不受影响；multi-channel scheme 的
   显式 shards 拒绝由检索层记录为 `sharded_multi_channel_reads`。

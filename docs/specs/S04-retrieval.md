@@ -879,7 +879,11 @@ source=query 时 name 为白名单公开名，source=profile 时为 profile 名�
   KEYWORD 可在 `hierarchy_policy_enabled is not False` 且本次 hierarchy 未启用时
   使用本地父根复核，省略普通 TIME 生成父排除；VECTOR/QMD 始终执行完整
   `is_retrieval_candidate` 复核。父根只用于物化可见叶及保留 route root，进入初始
-  排名的候选必须是无 `child_ids` 的最终叶。
+  排名的候选必须是无 `child_ids` 的最终叶。树展开时点读确认缺失的 root 记
+  `missing_root_count` 并缓存空结果，缺失 child 记 `missing_child_count` 且只跳过
+  该边；其他分支继续，共享缓存命中不重复计数。环、超过深度/节点上限、真实读异常
+  及 `PlaintextDataError` 继续抛出，不得伪装成缺失节点；具体请求诊断和 QMD 日志
+  字段见 [F16](../features/retrieval/F16-multi-channel-scheme-v1.md)。
 - rearrangement 在 common 的请求局部 ContextVar 中读取准备好的特征和分数上下文，
   返回与输入同序的分数；Retriever 校验数量和有限性，但不按这些分数重新排序，
   也不调用普通 `Reranker.resolve`，并设置 `calibrated=False`。threshold 与

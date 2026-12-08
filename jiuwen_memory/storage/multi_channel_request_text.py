@@ -76,11 +76,14 @@ def _normalize_english_token(token: str) -> str:
 
 def lexical_tokens(text: str) -> list[str]:
     """查询与文档共用停用词和词尾规则。 / Apply shared stopword and suffix rules to queries and documents."""
-    return [
-        normalized for token in _raw_tokens(text)
-        if token not in LEXICAL_STOPWORDS
-        for normalized in (_normalize_english_token(token),) if normalized
-    ]
+    tokens: list[str] = []
+    for token in _raw_tokens(text):
+        if token in LEXICAL_STOPWORDS:
+            continue
+        normalized = _normalize_english_token(token)
+        if normalized:
+            tokens.append(normalized)
+    return tokens
 
 
 def lexical_query_tokens(text: str, *, raw_if_empty: bool = False) -> list[str]:
@@ -111,7 +114,9 @@ def _finite(value: float, feature: str) -> float:
 
 class BM25RequestIndex:
     """仅由本次传入的有界文档集合构造 BM25/TF-IDF 局部统计。
-    Build BM25/TF-IDF statistics only from the bounded request document set."""
+
+    Build BM25/TF-IDF statistics only from the bounded request document set.
+    """
 
     def __init__(
         self, documents: Mapping[str, str], *,
@@ -218,7 +223,9 @@ class BM25RequestIndex:
 
 class NGramRequestIndex:
     """请求局部字符 3–5 gram 或词 2–3 gram 的 sublinear TF-IDF。
-    Request-local character 3–5 gram or word 2–3 gram sublinear TF-IDF."""
+
+    Request-local character 3–5 gram or word 2–3 gram sublinear TF-IDF.
+    """
 
     def __init__(self, documents: Mapping[str, str], *, kind: str) -> None:
         if kind not in {"char", "word"}:
@@ -306,7 +313,9 @@ def traditional_text_features(
     analysis_cache: LexicalAnalysisCache | None = None,
 ) -> dict[str, float]:
     """计算 coverage、proximity、position 和长度特征。
-    Compute coverage, proximity, position, and length features."""
+
+    Compute coverage, proximity, position, and length features.
+    """
     if query_terms is None:
         query_terms = lexical_query_tokens(query, raw_if_empty=True)
     query_set = set(query_terms)
@@ -333,7 +342,9 @@ def traditional_text_features(
 
 def enriched_body(unit: MemoryUnit, markdown_title: str = "") -> str:
     """按需拼接 title、正文、标签和已审核 metadata 字段。
-    Build enriched text on demand from title, content, tags, and reviewed metadata."""
+
+    Build enriched text on demand from title, content, tags, and reviewed metadata.
+    """
     metadata = unit.system_metadata
     tags = [tag for tag in unit.tags
              if isinstance(tag, str) and tag != "extracted" and not tag.startswith("session_")]
@@ -356,7 +367,9 @@ def enriched_body(unit: MemoryUnit, markdown_title: str = "") -> str:
 @dataclass(frozen=True, slots=True)
 class ProjectionDocument:
     """MemoryUnit 的请求局部文本/树投影，不是存储记录。
-    Request-local text/tree projection of a MemoryUnit, not a stored record."""
+
+    Request-local text/tree projection of a MemoryUnit, not a stored record.
+    """
 
     id: str
     text: str
@@ -387,7 +400,9 @@ def projection_document(unit: MemoryUnit) -> ProjectionDocument:
 
 class RequestUnitIndex:
     """使用有界 ID loader 的请求局部 MemoryUnit 缓存。
-    Request-local MemoryUnit cache backed by a bounded-ID loader."""
+
+    Request-local MemoryUnit cache backed by a bounded-ID loader.
+    """
 
     def __init__(self, loader: Callable[[list[str]], list[MemoryUnit]]) -> None:
         self._loader = loader
@@ -427,7 +442,9 @@ class RequestUnitIndex:
 
 class ProjectionDocuments(Mapping[str, ProjectionDocument]):
     """沿 child_ids 懒加载的投影 Mapping；不枚举 Scope。
-    Projection mapping lazily loaded along child_ids without enumerating Scope."""
+
+    Projection mapping lazily loaded along child_ids without enumerating Scope.
+    """
 
     def __init__(self, index: RequestUnitIndex) -> None:
         self._index = index
@@ -459,7 +476,9 @@ class ProjectionDocuments(Mapping[str, ProjectionDocument]):
 
 class VisibleFinalLeaves(Mapping[str, MemoryUnit]):
     """无 children 且通过完整真源复核的最终叶视图。
-    Final-leaf view without children and passing full source rechecks."""
+
+    Final-leaf view without children and passing full source rechecks.
+    """
 
     def __init__(self, index: RequestUnitIndex, query: ParsedQuery) -> None:
         self._index = index
@@ -521,7 +540,9 @@ class MaterializedRoute:
 
 def deduplicate_parents(parent_hits: Sequence[ScoredID]) -> list[ScoredID]:
     """同 root 保留最高分，再按分数和 ID 稳定排序。
-    Keep the best score per root and sort deterministically by score and ID."""
+
+    Keep the best score per root and sort deterministically by score and ID.
+    """
     best: dict[str, ScoredID] = {}
     for hit in parent_hits:
         if hit.id not in best or hit.score > best[hit.id].score:
@@ -532,14 +553,23 @@ def deduplicate_parents(parent_hits: Sequence[ScoredID]) -> list[ScoredID]:
 def descendants(
     documents: ProjectionDocuments, root_id: str,
     cache: dict[str, list[tuple[str, int]]] | None = None,
+    *, diagnostics: dict[str, int] | None = None,
 ) -> list[tuple[str, int]]:
-    """沿原生边展开最终叶，并防御环、缺节点、深度和节点数异常。
-    Expand final leaves along native edges with cycle, missing-node, depth, and
-    node-count guards."""
+    """沿原生边展开最终叶；缺失 root/child 局部跳过并计数。
+
+    Expand final leaves along native edges. Missing roots and children are
+    skipped and counted; cycles, excessive depth, and excessive nodes still raise.
+    """
     if cache is not None and root_id in cache:
         return cache[root_id]
     if root_id not in documents:
-        raise ValidationError(f"parent {root_id} is absent from request projections")
+        if diagnostics is not None:
+            diagnostics["missing_root_count"] = (
+                diagnostics.get("missing_root_count", 0) + 1
+            )
+        if cache is not None:
+            cache[root_id] = []
+        return []
     result: list[tuple[str, int]] = []
     visited: set[str] = set()
     active: set[str] = set()
@@ -560,9 +590,11 @@ def descendants(
         active.add(unit_id)
         for child_id in document.child_ids:
             if child_id not in documents:
-                raise ValidationError(
-                    f"hierarchy child {child_id} of {unit_id} is absent from request projections"
-                )
+                if diagnostics is not None:
+                    diagnostics["missing_child_count"] = (
+                        diagnostics.get("missing_child_count", 0) + 1
+                    )
+                continue
             walk(child_id, depth + 1)
         active.remove(unit_id)
 
@@ -578,16 +610,21 @@ def materialize_parents(
     limit: int | None, descendants_cache: dict[str, list[tuple[str, int]]] | None = None,
 ) -> MaterializedRoute:
     """可见性先于叶上限，保留 parent diversity 与 evidence/session penalty。
+
     Apply visibility before leaf limits, retaining parent diversity and
-    evidence/session penalties."""
+    evidence/session penalties.
+    """
     max_parent = max((hit.score for hit in parent_hits), default=0.0)
     max_leaf = max(leaf_scores.values(), default=0.0)
     candidates: dict[str, RouteHit] = {}
     roots: dict[str, list[str]] = defaultdict(list)
     choices: dict[str, tuple[str, str, str]] = {}
+    missing_counts: dict[str, int] = {}
     expanded = 0
     for hit in parent_hits:
-        found = descendants(documents, hit.id, descendants_cache)
+        found = descendants(
+            documents, hit.id, descendants_cache, diagnostics=missing_counts,
+        )
         expanded += len(found)
         for leaf_id, depth in found:
             parent_component = hit.score / max_parent * 0.65 ** depth if max_parent > 0 else 0.0
@@ -598,9 +635,15 @@ def materialize_parents(
             score = parent_component + leaf_component
             choice = (hit.id, hit.id, "")
             current = candidates.get(leaf_id)
-            if current is None or score > current.score or (
-                score == current.score and choice < choices[leaf_id]
-            ):
+            if current is None:
+                should_replace = True
+            elif score > current.score:
+                should_replace = True
+            elif score == current.score and choice < choices[leaf_id]:
+                should_replace = True
+            else:
+                should_replace = False
+            if should_replace:
                 candidates[leaf_id] = RouteHit(leaf_id, score, (), hit.id, hit.id)
                 choices[leaf_id] = choice
             if hit.id not in roots[leaf_id] and len(roots[leaf_id]) < 4:
@@ -648,6 +691,8 @@ def materialize_parents(
         "parent_hit_count": len(parent_hits), "expanded_lineage_rows": expanded,
         "unique_leaf_candidates": candidate_count, "leaf_count_after_limit": len(hits),
         "diversity_reserved_count": reserved_count,
+        "missing_root_count": missing_counts.get("missing_root_count", 0),
+        "missing_child_count": missing_counts.get("missing_child_count", 0),
     })
 
 
@@ -677,7 +722,9 @@ def speaker_scope(query: str, units: Mapping[str, MemoryUnit]) -> str | None:
 
 class RequestTextAnalysis:
     """一组已读可见叶上的 bare/enriched BM25 与 n-gram 局部索引。
-    Bare/enriched BM25 and n-gram indexes over a set of read visible leaves."""
+
+    Bare/enriched BM25 and n-gram indexes over a set of read visible leaves.
+    """
 
     def __init__(
         self, units: Mapping[str, MemoryUnit], *,
@@ -710,7 +757,9 @@ class RequestTextAnalysis:
         self, query: str, candidate_ids: Sequence[str],
     ) -> MultiChannelPrecutFeatures:
         """用独立 enriched 叶反馈种子计算 precut 特征，不使用 gold。
-        Compute precut features from independent enriched-leaf feedback seeds without gold."""
+
+        Compute precut features from independent enriched-leaf feedback seeds without gold.
+        """
         ids = list(dict.fromkeys(candidate_ids))
         ranked = self.enriched.rank(query)
         visible_ranked = [(hit.id, hit.score) for hit in ranked if hit.id in self.units]
@@ -782,8 +831,13 @@ class RequestTextAnalysis:
             for rank, (uid, score) in enumerate(documents, start=1):
                 length = max(self.enriched.length(uid), 1)
                 for term, frequency in self.enriched.term_frequencies(uid).items():
-                    if (term in original or term in _FEEDBACK_STOPWORDS or len(term) < 3
-                            or any(char.isdigit() for char in term)):
+                    if term in original:
+                        continue
+                    if term in _FEEDBACK_STOPWORDS:
+                        continue
+                    if len(term) < 3:
+                        continue
+                    if any(char.isdigit() for char in term):
                         continue
                     weights[term] += (
                         score / maximum / rank * math.sqrt(frequency / length)
@@ -831,10 +885,16 @@ def parent_features(
     *, analysis_cache: LexicalAnalysisCache | None = None,
 ) -> dict[str, dict[str, float]]:
     """在本次已读 root 池上计算 parent BM25/coverage/proximity/rank 最大值。
-    Compute maximum parent BM25/coverage/proximity/rank over the read root pool."""
+
+    Compute maximum parent BM25/coverage/proximity/rank over the read root pool.
+    """
     root_ids = list(dict.fromkeys(root for roots in leaf_roots.values() for root in roots))
     index.preload(root_ids)
-    roots = {uid: unit for uid in root_ids if (unit := index.find(uid)) is not None}
+    roots: dict[str, MemoryUnit] = {}
+    for uid in root_ids:
+        unit = index.find(uid)
+        if unit is not None:
+            roots[uid] = unit
     if not roots:
         return {uid: _zero_parent() for uid in leaf_roots}
     cache = analysis_cache if analysis_cache is not None else {}
@@ -861,6 +921,9 @@ def parent_features(
 
 
 def _zero_parent() -> dict[str, float]:
-    return {name: 0.0 for name in (
-        "parent_bm25", "parent_coverage", "parent_proximity", "parent_rank",
-    )}
+    return {
+        "parent_bm25": 0.0,
+        "parent_coverage": 0.0,
+        "parent_proximity": 0.0,
+        "parent_rank": 0.0,
+    }

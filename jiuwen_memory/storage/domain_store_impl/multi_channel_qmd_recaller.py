@@ -93,7 +93,7 @@ def _load_qmd_units(kv: KVStore, scope: Scope, unit_ids: list[str]) -> list[Memo
     for start in range(0, len(unit_ids), _QMD_MGET_CHUNK):
         units.extend(
             _load_qmd_units_chunk(
-                kv, scope, unit_ids[start : start + _QMD_MGET_CHUNK]
+                kv, scope, unit_ids[start:start + _QMD_MGET_CHUNK]
             )
         )
     return units
@@ -123,12 +123,14 @@ def _select_roots(index: RequestUnitIndex, seeds: list[ScoredUnit], limit: int) 
 def _has_reachable_tree(index: RequestUnitIndex, roots: list[ScoredID]) -> bool:
     """只检查选中 roots 的直接有效父子边，不枚举完整 Scope。
     Check only direct valid parent-child edges of selected roots without a Scope scan."""
-    parent_ids = {
-        unit.hierarchy.parent_id
-        for root in roots
-        if (unit := index.units.get(root.id)) is not None
-        and not unit.hierarchy.child_ids and unit.hierarchy.parent_id
-    }
+    parent_ids: set[str] = set()
+    for root in roots:
+        unit = index.units.get(root.id)
+        if unit is None:
+            continue
+        if unit.hierarchy.child_ids or not unit.hierarchy.parent_id:
+            continue
+        parent_ids.add(unit.hierarchy.parent_id)
     if parent_ids:
         index.preload(parent_ids)
     for root in roots:
@@ -181,7 +183,7 @@ def _merge_flat_and_tree(
     result = [
         ScoredUnit(
             unit_id=unit_id, score=votes[unit_id], channel=RecallChannel.QMD,
-            route_roots=tuple(roots[unit_id]),
+            route_roots=tuple(roots.get(unit_id, ())),
         ) for unit_id in votes
     ]
     result.sort(key=lambda hit: (-hit.score, hit.unit_id))
@@ -190,29 +192,30 @@ def _merge_flat_and_tree(
 
 class MultiChannelQmdRecaller(Recaller):
     """显式启用的 multi-channel QMD 数据面 recaller。
-    Explicitly enabled multi-channel QMD data-plane recaller."""
+
+    Explicitly enabled multi-channel QMD data-plane recaller.
+    """
 
     def __init__(
         self, storage: StoreManager, *, fulltext_name: str = "default",
         kv_name: str = "default", route_limit: int | None = None,
         tree_novel_limit: int | None = 40, tree_root_limit: int = _ROOTS_LIMIT,
     ) -> None:
-        if tree_novel_limit is not None and (
-            isinstance(tree_novel_limit, bool) or not isinstance(tree_novel_limit, int)
-            or tree_novel_limit <= 0
-        ):
-            raise ValidationError(
-                "multi_channel_qmd tree_novel_limit must be a positive integer or null"
-            )
+        if tree_novel_limit is not None:
+            if (isinstance(tree_novel_limit, bool) or not isinstance(tree_novel_limit, int)
+                    or tree_novel_limit <= 0):
+                raise ValidationError(
+                    "multi_channel_qmd tree_novel_limit must be a positive integer or null"
+                )
         if (isinstance(tree_root_limit, bool) or not isinstance(tree_root_limit, int)
                 or tree_root_limit <= 0):
             raise ValidationError("multi_channel_qmd tree_root_limit must be a positive integer")
-        if route_limit is not None and (
-            isinstance(route_limit, bool) or not isinstance(route_limit, int) or route_limit <= 0
-        ):
-            raise ValidationError(
-                "multi_channel_qmd route_limit must be a positive integer or null"
-            )
+        if route_limit is not None:
+            if (isinstance(route_limit, bool) or not isinstance(route_limit, int)
+                    or route_limit <= 0):
+                raise ValidationError(
+                    "multi_channel_qmd route_limit must be a positive integer or null"
+                )
         self._fulltext = (
             storage.fulltext(fulltext_name) if storage.has_fulltext(fulltext_name) else None
         )
@@ -282,9 +285,13 @@ class MultiChannelQmdRecaller(Recaller):
         documents = ProjectionDocuments(index)
         visible = VisibleFinalLeaves(index, query)
         descendants_cache = {}
+        tree_missing_counts: dict[str, int] = {
+            "missing_root_count": 0,
+            "missing_child_count": 0,
+        }
         tree = self._tree_qmd(
             roots, documents, visible, bridge_cache, secondary_parents,
-            output_limit, descendants_cache,
+            output_limit, descendants_cache, tree_missing_counts,
         )
         raw_count = len(tree)
         if self._tree_novel_limit is not None:
@@ -292,9 +299,12 @@ class MultiChannelQmdRecaller(Recaller):
             tree = [hit for hit in tree if hit.unit_id not in seed_ids][:self._tree_novel_limit]
         logger.info(
             "MultiChannelQmdRecaller: scope=%s seeds=%d roots=%d bridge_queries=%d "
-            "tree_raw=%d tree_novel=%d flat=%d returned=%d",
+            "tree_raw=%d tree_novel=%d flat=%d returned=%d missing_roots=%d "
+            "missing_children=%d",
             scope_for_log(scope), len(seeds), len(roots), bridge_count, raw_count,
             len(tree), len(flat), min(output_limit, len(tree) + len(flat)),
+            tree_missing_counts["missing_root_count"],
+            tree_missing_counts["missing_child_count"],
         )
         return _merge_flat_and_tree(flat, tree, output_limit)
 
@@ -370,6 +380,7 @@ class MultiChannelQmdRecaller(Recaller):
         documents: ProjectionDocuments, visible: VisibleFinalLeaves,
         cache: _BridgeCache, secondary_parents: list[ScoredID], output_limit: int,
         descendants_cache: dict[str, list[tuple[str, int]]],
+        missing_counts: dict[str, int] | None = None,
     ) -> list[ScoredUnit]:
         """执行 anchor、sibling/scoped、secondary/bridge 与 primary 保留。
         Run anchor, sibling/scoped, secondary/bridge, and primary preservation."""
@@ -409,6 +420,14 @@ class MultiChannelQmdRecaller(Recaller):
             documents, visible, cache.leaf_scores, secondary_parents, limit=None,
             descendants_cache=descendants_cache,
         )
+        if missing_counts is not None:
+            for route in (anchor, scoped, secondary):
+                missing_counts["missing_root_count"] = missing_counts.get(
+                    "missing_root_count", 0,
+                ) + route.diagnostics.get("missing_root_count", 0)
+                missing_counts["missing_child_count"] = missing_counts.get(
+                    "missing_child_count", 0,
+                ) + route.diagnostics.get("missing_child_count", 0)
         for route, weight in ((scoped, 0.85), (secondary, 0.65)):
             maximum = max((hit.score for hit in route.hits), default=0.0)
             self._merge_roots(candidate_roots, route.hits)
@@ -437,10 +456,12 @@ class MultiChannelQmdRecaller(Recaller):
     ) -> str:
         """按固定 metadata→高 IDF 顺序重建至多六个 bridge 词。
         Reconstruct at most six bridge terms in fixed metadata-then-high-IDF order."""
-        metadata = [
-            term for value in document.metadata_terms
-            for term in lexical_tokens(value) if len(term) >= 3 and not term.isdigit()
-        ]
+        metadata: list[str] = []
+        for value in document.metadata_terms:
+            for term in lexical_tokens(value):
+                if len(term) < 3 or term.isdigit():
+                    continue
+                metadata.append(term)
         root_terms = set(lexical_tokens(document.enriched_text))
         high_idf = sorted(
             (term for term in root_terms - query_terms

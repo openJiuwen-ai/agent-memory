@@ -328,8 +328,14 @@ Composite 数据面路径，文档模式的 shadow / graph 提前返回分支不
 flat 候选保留正 BM25 分和原顺序，改标 QMD，并以自身 id 作为初始 `route_roots`。tree
 路线只做有界桥接、兄弟/次父扩展和沿原生子边的叶物化，不枚举整个 Scope。flat 与 tree
 分别去重、排名，再以等权 RRF（k=60）合并，同 id 合并 `route_roots`。
-`multi_channel_request_text.py` 的 ID 索引、投影文档和文本分析均为请求局部缓存；父/叶
-正文与 `child_ids` 按有界 ID 懒加载，不建立全量词法或向量影子索引。
+请求局部 ID 索引、投影文档和文本分析缓存只按有界 ID 懒加载父/叶正文与 `child_ids`，
+不建立全量词法或向量影子索引。树展开将“点读确认不存在”与结构异常区分处理：缺失
+root 累计 `missing_root_count` 并缓存空展开；缺失 child 累计 `missing_child_count`
+后仅跳过该边，保留其他兄弟分支。每条 parent route 的诊断携带这两个计数，共享展开
+缓存命中不重复计数；只有完整结束的遍历才写缓存，环、超深或超节点遍历不写缓存。
+环、深度/节点上限违规、真实后端读异常及 `PlaintextDataError` 继续传播，不得作为
+缺失节点吞掉。实现地图见 `jiuwen_memory/storage/AGENTS.md`，决策与验证记录见
+[F16](../features/retrieval/F16-multi-channel-scheme-v1.md)。
 
 `scope` 是 `Recaller.recall` 的显式第一入参，不随查询对象携带、不混进 `filters`——与
 S04 的「scope 是独立轴」同一条铁律。召回分数统一「分越大越相关」，chunk→unit 归并由

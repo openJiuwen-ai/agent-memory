@@ -1067,8 +1067,10 @@ def build_pipeline_retriever(
     reranker_override=_UNSET_DEPENDENCY, selector_override=_UNSET_DEPENDENCY,
 ):
     """构造普通与变体 pipeline 共用的依赖；新增参数均有关键字默认值。
+
     Build dependencies shared by ordinary and variant pipelines; added
-    parameters are keyword-only with defaults."""
+    parameters are keyword-only with defaults.
+    """
     # 召回路装配归 CompositeStoreManager 工厂（按 vector_enabled 等开关构建期同步
     # 组装）；这里只取 manager 与其 domain_store——非 Composite 实现自带检索路径。
     manager = StoreManagerProducer.resolve(config)

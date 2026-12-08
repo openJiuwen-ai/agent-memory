@@ -43,8 +43,8 @@
 | `RerankerProducer` | `multi_channel_rearrangement` | `common/reranker/reranker_impl/multi_channel_rearrangement_reranker.py` |
 | `SelectorProducer` | `multi_channel_dual_stage` | `retrieval/selector_impl/multi_channel_dual_stage_selector.py` |
 
-各实现包的 `__init__.py` import 对应模块，从而触发注册。target 是工厂注册名；
-不表示调用方可以在一次请求中任意拼接这些阶段。
+上述四个实现均随当前源码提供，各实现包的 `__init__.py` import 对应模块并触发注册，
+不是规划中的 target。target 是工厂注册名；不表示调用方可以在一次请求中任意拼接这些阶段。
 
 ### 2.2 请求与候选字段
 
@@ -142,7 +142,12 @@ QMD 参数：
 - hierarchy 策略明确为 false 时，带 `child_ids` 的 KEYWORD 候选被移除。
 - VECTOR / QMD 不享受该例外，始终执行完整 `is_retrieval_candidate`。
 - 父根经原生子边物化叶节点；`materialize_parents` 在叶数限制前应用可见性，
-  保留 route root，并具有环、缺失节点、深度 64 和节点数 10000 等保护。
+  保留 route root，并具有环、深度 64 和节点数 10000 等保护。点读确认缺失的 root
+  或 child 不再中止整次检索：缺失 root 累计 `missing_root_count` 并缓存空展开，
+  缺失 child 累计 `missing_child_count` 后只跳过该边，其他兄弟分支继续物化。
+  共享 descendants cache 命中不重复计数；只有完整结束的遍历才写缓存，包括跳过
+  缺失边后得到的部分叶列表，因环、深度或节点上限失败的遍历不写缓存。真实点读
+  异常（含 `PlaintextDataError`）不按缺失节点吞掉。
 
 请求局部 BM25 索引只覆盖本次有界读取的叶文本；parent features 只读取候选叶关联的
 根，计算局部父文本 BM25、覆盖率、邻近度和排名特征。它们不是全库索引，也不在请求间
@@ -241,6 +246,11 @@ tree = [hit for hit in tree if hit.unit_id not in seed_ids][:tree_novel_limit]
 
 - 单路异常转换为对应通道的 `ChannelError`，其他成功路线继续；三路全部失败时抛
   `StorageRetrievalError`。`PlaintextDataError` 不降级、不吞掉，继续沿既有边界传播。
+  树物化中的缺失 root/child 按 §4.2 局部跳过并计数；环、超深、超节点和真实后端
+  读失败不属于可跳过的缺失节点，不做整树静默降级。scheme 将 warmup 与正式物化的
+  计数汇总到请求 diagnostics 的 `keyword_missing_root_count` /
+  `keyword_missing_child_count`；QMD 将 anchor、scoped、secondary 三条路线的计数
+  汇总到现有完成日志的 `missing_roots` / `missing_children` 字段。
 - 如果 QMD 没有产生 batch、QMD 本身没有报错，且
   `hierarchy_policy_enabled is not False`，方案显式抛 `ValidationError`，要求配置
   `multi_channel_qmd` 并开启 `multi_channel_qmd_enabled=true`，避免把“漏装 QMD”
@@ -253,23 +263,31 @@ tree = [hit for hit in tree if hit.unit_id not in seed_ids][:tree_novel_limit]
 
 ## 8. 验证记录
 
-以下为此前已经发生的验证，可作为本文实现基线：
+以下为当前源码的验证基线：
 
-- 相关 Python 文件的 `py_compile` 检查。
-- 实现包 import 与四个注册 target 的注册检查。
-- 两组既有 focused pytest 回归。
-- 针对 QMD、scheme 编排、完整 retrieve、部分失败和公共 builder 的临时 smoke 验证。
+- `tests/unit/storage/test_multi_channel_tree_degradation.py` 覆盖缺失 root/child、
+  兄弟分支保留、完整树的遍历顺序/分数/route roots、缓存不重复计数、环/深度/节点
+  上限继续报错，以及 `BackendError` 不被吞掉。
+- `tests/unit/retrieval/test_multi_channel_scheme_wiring.py` 通过真实工厂按 target
+  构建 QMD recaller、rearrangement reranker 和 dual-stage selector，并验证
+  `typing.get_type_hints(RetrieveState)` 可解析 `Any`。
+- 上述新增用例、`tests/unit/retrieval/`、QMD/composite/KV 相关既有 storage 用例及
+  `tests/unit/common/test_import_isolation.py` 均以退出码 0 完成；另有 QMD、scheme
+  编排、完整 retrieve、部分失败和公共 builder 的历史临时 smoke 验证。
+- `compileall -q jiuwen_memory`、四个 multi-channel 实现模块直接 import、
+  `get_type_hints(RetrieveState)` 和 `git diff --check` 均通过。
 
-没有在仓库中新增 tests 文件，因此不声称存在本特性的新增测试用例。未运行或未通过的
-项目不在此补写结论：不声称全量 pytest、ruff、真实远端后端或完整检索评测已经完成。
+不声称全量 pytest、Ruff、openlibing CodeCheck 重扫、真实远端后端或完整检索评测已经
+完成；Ruff 在当前环境不可用，CodeCheck 与 PR 评论状态需由远端重扫和人工 resolve 确认。
 
 ## 9. 已知限制与评测口径
 
 1. **dense 特征限制**：当前 `dense_scores` 为空，选择准备允许 dense 分数缺失；
    缺失值不提供 dense 加权。该路径没有读取全部存储向量，也没有执行完整 chunk→unit
    余弦 MaxP。原生 VECTOR ANN 召回仍存在，但不能据此声称 dense 特征已完整实现。
-2. **结构依赖**：QMD tree 路线依赖 KV 中的真实父子边；结构缺失或不可达时退化为
-   flat BM25。父根存在不等于树路线可用。
+2. **结构依赖**：QMD tree 路线依赖 KV 中的真实父子边；完全选不出根或没有可达树时
+   整体退化为 flat BM25。已进入树物化后若只有部分 root/child 缺失，则按 §4.2 保留
+   其余分支，不等同于整棵树完整。父根存在不等于树路线可用。
 3. **文档模式未接入**：当前 QMD opt-in 组装不覆盖文档模式提前返回的数据面。
 4. **能力边界**：不支持本变体的 expand、rollup 和显式 shards；需要这些能力的请求
    应使用普通 pipeline 或后续单独设计的组合实现。

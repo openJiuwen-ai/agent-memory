@@ -75,7 +75,9 @@ class MultiChannelBudget:
 @dataclass(frozen=True, slots=True)
 class MultiChannelPolicy:
     """已审核的固定比率运行点；不接受任意逐请求权重。
-    Reviewed fixed-ratio operating point; arbitrary per-request weights are rejected."""
+
+    Reviewed fixed-ratio operating point; arbitrary per-request weights are rejected.
+    """
 
     result_limit: int = MULTI_CHANNEL_RESULT_LIMIT
     scale_to_request_top_k: bool = False
@@ -108,7 +110,9 @@ class MultiChannelPolicy:
 @dataclass
 class MultiChannelPrecutFeatures:
     """precut 候选的 speaker、feedback 和 n-gram 特征。
-    Speaker, feedback, and n-gram features for precut candidates."""
+
+    Speaker, feedback, and n-gram features for precut candidates.
+    """
 
     speaker_match: dict[str, float]
     tail_feedback: dict[str, dict[str, float]]
@@ -121,7 +125,9 @@ class MultiChannelPrecutFeatures:
 @dataclass
 class MultiChannelInitialRanking:
     """完整候选并集的初排及后续阶段所需局部统计。
-    Initial full-union ranking and request-local statistics for later stages."""
+
+    Initial full-union ranking and request-local statistics for later stages.
+    """
 
     candidates: list[ScoredMemoryUnit]
     rrf_scores: dict[str, float]
@@ -134,7 +140,9 @@ class MultiChannelInitialRanking:
 @dataclass
 class MultiChannelPreparedScores:
     """rearrangement 已算好的 head/tail 分和顺序。
-    Prepared head/tail scores and orders produced by rearrangement."""
+
+    Prepared head/tail scores and orders produced by rearrangement.
+    """
 
     candidates: list[ScoredMemoryUnit]
     tail_order: list[str]
@@ -198,7 +206,9 @@ def rank_traditional_union(
     traditional: Mapping[str, Mapping[str, float]], *, enabled: bool = True,
 ) -> list[ScoredMemoryUnit]:
     """在完整并集上归一化传统特征并确定 precut 前顺序。
-    Normalize traditional features over the full union and order candidates before precut."""
+
+    Normalize traditional features over the full union and order candidates before precut.
+    """
     ids = [candidate.unit_id for candidate in candidates]
     if len(set(ids)) != len(ids) or set(rrf_scores) != set(ids):
         raise ValidationError("initial ranking requires unique union IDs and RRF scores")
@@ -224,7 +234,9 @@ def rank_initial(
     *, dense_scores: Mapping[str, float] | None = None,
 ) -> MultiChannelInitialRanking:
     """BM25、QMD、dense 分别从 1 排名并独立累加 RRF 票。
-    Rank BM25, QMD, and dense from one independently and accumulate separate RRF votes."""
+
+    Rank BM25, QMD, and dense from one independently and accumulate separate RRF votes.
+    """
     sources = {MULTI_CHANNEL_BM25_SOURCE, MULTI_CHANNEL_QMD_SOURCE, MULTI_CHANNEL_DENSE_SOURCE}
     if len(batches) != 3 or {batch.source for batch in batches} != sources:
         raise ValidationError("multi-channel retrieval requires exactly the three fixed routes")
@@ -239,7 +251,8 @@ def rank_initial(
     roots: dict[str, list[str]] = {}
     counts: dict[str, int] = {}
     for batch in batches:
-        if batch.channel != expected_channels[batch.source]:
+        expected_channel = expected_channels.get(batch.source)
+        if expected_channel is None or batch.channel != expected_channel:
             raise ValidationError(f"route {batch.source} has the wrong recall channel")
         seen: set[str] = set()
         ordered = []
@@ -299,8 +312,10 @@ def prepare_selection(
     *, allow_missing_dense: bool = True,
 ) -> MultiChannelPreparedScores:
     """计算 precut 内独立 head/tail 分；缺失 dense 不伪造存储零分。
+
     Compute separate head/tail scores inside precut; missing dense values are not
-    fabricated by storage."""
+    fabricated by storage.
+    """
     selected = list(candidates)
     ids = [item.unit_id for item in selected]
     if len(set(ids)) != len(ids) or set(ids) - initial.rrf_scores.keys():
@@ -369,7 +384,9 @@ def dual_stage_select(
     budget: MultiChannelBudget,
 ) -> list[ScoredMemoryUnit]:
     """先选 head，再从剩余 ID 补 tail，绝不重复。
-    Select the head first, then fill the tail from remaining IDs without duplicates."""
+
+    Select the head first, then fill the tail from remaining IDs without duplicates.
+    """
     by_id = {item.unit_id: item for item in prepared.candidates}
     if len(by_id) != len(prepared.candidates):
         raise ValidationError("dual-stage selection rejects duplicate IDs")
@@ -391,7 +408,9 @@ def dual_stage_select(
 @dataclass(frozen=True, slots=True)
 class MultiChannelSelectionContext:
     """仅在当前请求的 rearrangement/selector 调用期间可见的分数上下文。
-    Score context visible only during this request's rearrangement/selector calls."""
+
+    Score context visible only during this request's rearrangement/selector calls.
+    """
 
     prepared: MultiChannelPreparedScores
     initial: MultiChannelInitialRanking
@@ -408,7 +427,9 @@ def use_multi_channel_selection(
     context: MultiChannelSelectionContext,
 ) -> Iterator[None]:
     """设置并在 finally 重置 ContextVar，禁止请求数据驻留共享插件。
-    Set and reset a ContextVar in finally so request data never resides in shared plugins."""
+
+    Set and reset a ContextVar in finally so request data never resides in shared plugins.
+    """
     token = _SELECTION_CONTEXT.set(context)
     try:
         yield
@@ -418,8 +439,10 @@ def use_multi_channel_selection(
 
 def current_multi_channel_selection() -> MultiChannelSelectionContext:
     """读取当前请求上下文；缺失时明确失败而不是回退普通选择。
+
     Read the current request context and fail explicitly instead of falling back to
-    ordinary selection."""
+    ordinary selection.
+    """
     context = _SELECTION_CONTEXT.get()
     if context is None:
         raise ValidationError("multi-channel selection context is not active")
