@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any
 PHASE_EXTRACT = "extract"
 PHASE_CONSOLIDATE = "consolidate"
 PHASE_REFLECT = "reflect"
+# 升华阶段（CONSOLIDATE 归纳）：`prompts.abstract.default` 整段替换 Abstractor 内置提示词。
+PHASE_ABSTRACT = "abstract"
 # 评价阶段（mem2.0 §2.2）：判定反馈 / 判定成败 / 归因，使用方是 ExperienceAppraiser。
 PHASE_APPRAISE = "appraise"
 

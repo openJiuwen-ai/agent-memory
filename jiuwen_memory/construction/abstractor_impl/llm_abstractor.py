@@ -56,6 +56,7 @@ from jiuwen_memory.construction.prompt_guard import (
     chunk_unit,
     truncate_unit_content,
 )
+from jiuwen_memory.construction.prompt_registry import PHASE_ABSTRACT, PromptRegistry
 
 from ..abstractor import Abstractor
 from ..base import OperatorType
@@ -245,9 +246,11 @@ class LLMAbstractor(Abstractor):
         max_attempts: int = 3,
         retry_backoff_ms: int = 1000,
         importance_category_map: dict[str, str] | None = None,
+        prompt_registry: PromptRegistry | None = None,
     ) -> None:
         self._llm = llm
         self._feature_extractor = feature_extractor
+        self._prompts = prompt_registry or PromptRegistry()
         self._importance_category_map = importance_category_map
         self._min_confidence = min_confidence
         self._min_group_size_summary = min_group_size_summary
@@ -627,7 +630,14 @@ class LLMAbstractor(Abstractor):
         return candidates
 
     def _get_system_prompt(self, target: AbstractionTarget) -> str:
-        """按 AbstractionTarget 获取对应的 LLM system prompt。"""
+        """按 AbstractionTarget 获取对应的 LLM system prompt。
+
+        yml ``prompts.abstract.default`` 有非空文本时整段替换内置三路文本（F18）；
+        缺失或空白回退内置。
+        """
+        custom = self._prompts.get(PHASE_ABSTRACT, "default")
+        if custom and custom.strip():
+            return custom
         if target == AbstractionTarget.SUMMARY:
             return _SUMMARY_SYSTEM_PROMPT
         elif target == AbstractionTarget.PATTERN:
