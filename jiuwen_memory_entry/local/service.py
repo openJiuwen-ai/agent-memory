@@ -12,7 +12,6 @@ Run as ``python -m jiuwen_memory_entry.local.service <data-dir>`` (started by
 from __future__ import annotations
 
 import argparse
-import hmac
 import json
 import logging
 import os
@@ -25,6 +24,7 @@ import time
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 from jiuwen_memory_entry.local.client import ServiceClient  # noqa: F401  (re-export convenience)
@@ -38,12 +38,14 @@ from jiuwen_memory.api import (  # noqa: E402
     AgentMemoryError,
     AuthenticationError,
     LocalTokenStore,
+    PermissionDeniedError,
+    RequestSecurityContext,
     Scope,
-    SpaceContentRole,
-    SpaceGovernanceRole,
-    SpaceMember,
+    SpaceMaintenancePort,
     Surface,
     ValidationError,
+    bind_collective_context,
+    new_request_context,
 )
 from jiuwen_memory_entry.core.auth_middleware import (  # noqa: E402
     authenticated,
@@ -52,6 +54,7 @@ from jiuwen_memory_entry.core.auth_middleware import (  # noqa: E402
 from jiuwen_memory_entry.core.config_loader import load_layer  # noqa: E402
 from jiuwen_memory_entry.core.profiles import load_config  # noqa: E402
 from jiuwen_memory_entry.http_server.__main__ import (  # noqa: E402
+    DreamingRestoreError,
     HttpServer,
     _BoundedThreadingHTTPServer,
     _parse_content_length,
@@ -65,19 +68,30 @@ from jiuwen_memory_entry.local.hooks import (  # noqa: E402
     RecallExecutor,
     RecallRequest,
 )
-from jiuwen_memory_entry.local.install import _install_dir, _read_record  # noqa: E402
-from jiuwen_memory_entry.local.scan import load_scan_grant  # noqa: E402
+from jiuwen_memory_entry.local.maintenance import claim_secret  # noqa: E402
+from jiuwen_memory_entry.local.hosts.registry import HOSTS, HostSpec  # noqa: E402
+from jiuwen_memory_entry.local.install import (  # noqa: E402
+    _install_dir,
+    _read_record,
+    effective_capture,
+)
+from jiuwen_memory_entry.local.profile import project_profile_context  # noqa: E402
+from jiuwen_memory_entry.local.scan import (  # noqa: E402
+    SCAN_CHECK_EVERY,
+    SCAN_FIRST_DELAY,
+    last_scan_start,
+    load_scan_grant,
+    record_scan_start,
+    scan_due,
+)
 from jiuwen_memory_entry.local.turns import TurnStore  # noqa: E402
+from jiuwen_memory_entry.portal.sessions import BrowserSessions  # noqa: E402
 
 logger = logging.getLogger("agent-memory.local")
 
 LEASE_SECONDS = 60.0
 IDLE_EXIT_SECONDS = 600.0
 MAX_LOCAL_BODY_BYTES = 1024 * 1024
-SCAN_FIRST_DELAY = 5.0
-SCAN_CHECK_EVERY = 60.0
-SCAN_INTERVAL = 86400.0
-SCAN_LAST_FILE = "scan.last"
 SCAN_LOG_FILE = "scan.log"
 
 
@@ -108,11 +122,63 @@ def _mirror_profile_root(roots: Sequence[str], profile: str) -> str:
     return fallback
 
 
+def _installed_scene_project(record: dict | None, policy, actor) -> str | None:
+    """Resolve the connected install's authorized scene project."""
+    project = policy.fixed_project
+    if not record or not project:
+        return None
+    if record.get("host") != policy.host or record.get("state") != "connected":
+        return None
+    if record.get("project") != project:
+        return None
+    if actor.space not in ("", project):
+        return None
+    return project
+
+
+def _is_member_scope(scope: object, actor, project: str) -> bool:
+    """A collective member acts as the requesting user, inside the installed project."""
+    if not isinstance(scope, dict):
+        return False
+    if (scope.get("org"), scope.get("space")) != (actor.org, project):
+        return False
+    if scope.get("user", "") != actor.user or scope.get("session", ""):
+        return False
+    return bool(scope.get("agent"))
+
+
+def _valid_turn_sources(sources: object) -> bool:
+    """Turn sources are the role-tagged messages of a Swarm team turn (at most 64)."""
+    if not isinstance(sources, list) or len(sources) > 64:
+        return False
+    for source in sources:
+        if not isinstance(source, dict) or set(source) not in (
+            {"id", "role", "text"}, {"id", "role", "text", "selection"},
+        ):
+            return False
+        if any(not isinstance(source[key], str) for key in ("id", "role", "text")):
+            return False
+        if source["role"] not in {"user", "agent", "assistant"}:
+            return False
+    return True
+
+
 class _LocalHttpServer(HttpServer):
     """The shared HTTP surface plus ``/local/*`` management routes."""
 
-    def __init__(self, config, runtime, security_runtime, *, service: LocalService) -> None:
-        super().__init__(config, runtime, security_runtime)
+    def __init__(
+        self,
+        config,
+        runtime,
+        security_runtime,
+        *,
+        service: LocalService,
+        portal_sessions,
+    ) -> None:
+        super().__init__(
+            config, runtime, security_runtime, portal_sessions=portal_sessions
+        )
+        self.agent_connections = service.agent_connections
         self._service = service
 
     def handler_cls(self):
@@ -151,8 +217,12 @@ class _LocalHttpServer(HttpServer):
                     return srv.local_egress(self)
                 if path == "/local/recover-admin":
                     return srv.local_recover_admin(self)
+                if path == "/local/ensure-membership":
+                    return srv.local_ensure_membership(self)
                 if path == "/local/op":
                     return srv.local_op(self)
+                if path == "/local/swarm/collective":
+                    return srv.local_swarm_collective(self)
                 if path == "/local/sync":
                     return srv.local_sync(self)
                 if path == "/local/sync/mirror":
@@ -208,6 +278,9 @@ class _LocalHttpServer(HttpServer):
     def local_reload(self, handler) -> None:
         self._local_reload(handler)
 
+    def local_ensure_membership(self, handler) -> None:
+        self._local_ensure_membership(handler)
+
     def local_recover_admin(self, handler) -> None:
         self._local_recover_admin(handler)
 
@@ -238,17 +311,156 @@ class _LocalHttpServer(HttpServer):
     def local_hook(self, handler) -> None:
         self._local_hook(handler)
 
+    def scene_install(
+        self, security, *, collective: bool = False, policy: InstallPolicy | None = None,
+    ) -> tuple[str, str, HostSpec]:
+        auth = security.auth
+        if auth.auth_method != "local_token" or auth.delegation_id:
+            raise PermissionDeniedError("An active scene installation is required")
+        try:
+            policy = policy or self._service.install_policy(security)
+        except ValidationError as exc:
+            raise PermissionDeniedError("An active scene installation is required") from exc
+        spec = HOSTS.get(policy.host)
+        if spec is None or spec.hook_scene is None:
+            raise PermissionDeniedError("This installation does not support the requested scene")
+        if collective and not spec.collective_memory:
+            raise PermissionDeniedError("This installation does not support the requested scene")
+        record = _read_record(_install_dir(self._service.home, policy.install_id) / "install.json")
+        project = _installed_scene_project(record, policy, auth.actor)
+        if project is None:
+            raise PermissionDeniedError("An active scene installation is required")
+        return project, policy.install_id, spec
+
+    def register_profile_owner(self, security: RequestSecurityContext) -> None:
+        if self._profile_interval is None or not security.auth.actor.user:
+            return
+        if security.auth.auth_method == "local_token" and not security.auth.delegation_id:
+            try:
+                policy = self._service.install_policy(security)
+            except ValidationError:
+                policy = None
+            spec = HOSTS.get(policy.host) if policy is not None else None
+            if spec is not None and spec.hook_scene is not None:
+                try:
+                    project, _, _ = self.scene_install(security, policy=policy)
+                except PermissionDeniedError:
+                    return
+                scoped = project_profile_context(security, project)
+                if scoped is not None:
+                    super().register_profile_owner(scoped)
+                return
+        super().register_profile_owner(security)
+
+    def bind_request_collective(self, security, credentials, coordinates, verb, payload):
+        project, install_id, spec = self.scene_install(security, collective=True)
+        request = payload if isinstance(payload, dict) else {}
+        scope = request.get("scope")
+        if verb in ("search", "read_md_file", "edit_md_file"):
+            context = request.get("context")
+            scope = context.get("scope") if isinstance(context, dict) else None
+        actor = security.auth.actor
+        if (
+            verb not in ("add", "batch_add", "search", "read_md_file", "edit_md_file")
+            or not isinstance(scope, dict)
+            or (scope.get("org"), scope.get("space")) != (actor.org, project)
+        ):
+            raise PermissionDeniedError("Collective request is outside the installed project")
+        auth = replace(security.auth, actor=replace(actor, space=project))
+        internal = new_request_context(
+            auth,
+            surface=Surface.INTERNAL,
+            peer=security.peer,
+            attributes=security.attributes,
+            request_id=security.request_id,
+        )
+        agent_profile = False
+        if spec.legacy_agent_profile:
+            profile_user = spec.install_actor(install_id, actor.org).user
+            agent_profile = actor == Scope(org=actor.org, agent=profile_user)
+        return bind_collective_context(internal, coordinates, agent_profile=agent_profile)
+
+    def local_swarm_collective(self, handler) -> None:
+        from jiuwen_memory.api import (
+            COLLECTIVE_MANAGEMENT_OPERATIONS,
+            COLLECTIVE_MANAGER_ID,
+            Role,
+        )
+        from jiuwen_memory_entry.core.api_contract import invoke_api
+
+        request_id = self._request_id()
+        try:
+            with self._security(handler, request_id) as security:
+                project, _, _ = self.scene_install(security, collective=True)
+                actor = security.auth.actor
+                space = self.api.get_space(actor.org, project, security=security)
+                if not any(
+                    (owner.org, owner.user, owner.agent) == (actor.org, actor.user, actor.agent)
+                    for owner in space.owners
+                ):
+                    raise PermissionDeniedError("Collective management requires the project owner")
+                body = self._json_body(handler)
+                if body is None:
+                    return
+                verb = body.pop("verb", "")
+                if (
+                    not isinstance(verb, str)
+                    or verb not in COLLECTIVE_MANAGEMENT_OPERATIONS
+                    or "operator_scope" in body
+                ):
+                    raise ValidationError("Invalid collective operation")
+                dimension = body.get("dimension")
+                if dimension is not None or verb != "remove_collective_members":
+                    if not isinstance(dimension, dict) or (
+                        dimension.get("org"), dimension.get("space")
+                    ) != (actor.org, project):
+                        raise PermissionDeniedError(
+                            "Collective dimension is outside the installed project"
+                        )
+                members = body.get("members", [])
+                targets = body.get("targets", [])
+                if not isinstance(members, list) or not isinstance(targets, list):
+                    raise ValidationError("Invalid collective members")
+                scopes = [
+                    member.get("scope") if isinstance(member, dict) else None for member in members
+                ]
+                for scope in [*scopes, *targets]:
+                    if not _is_member_scope(scope, actor, project):
+                        raise PermissionDeniedError(
+                            "Collective member is outside the installed project"
+                        )
+                admin_auth = replace(
+                    security.auth, actor=Scope(org=actor.org, user=COLLECTIVE_MANAGER_ID),
+                    role=Role.ADMIN,
+                )
+                admin = new_request_context(
+                    admin_auth,
+                    surface=Surface.INTERNAL,
+                    peer=security.peer,
+                    request_id=security.request_id,
+                )
+                handler.send(
+                    200, invoke_api(self.api, verb, body, admin), request_id=security.request_id,
+                )
+        except AuthenticationError:
+            handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
+        except PermissionDeniedError:
+            handler.send(403, {"error": "PermissionDeniedError"}, request_id=request_id)
+        except AgentMemoryError as exc:
+            handler.send(400, {"error": str(exc)}, request_id=request_id)
+
     # -- local endpoint helpers ------------------------------------------------ #
 
     def _request_id(self) -> str:
         return uuid.uuid4().hex
 
+    @contextmanager
     def _security(self, handler, request_id: str):
         runtime = self.security_runtime
         if runtime is None:
             raise AuthenticationError("authentication unavailable")
         peer = handler.client_address[0] if handler.client_address else ""
-        return authenticated(
+        with authenticated(
             runtime.authenticator,
             credentials_from_headers(handler.headers, peer_address=peer),
             audit=getattr(runtime, "audit", None) or self.audit,
@@ -256,7 +468,9 @@ class _LocalHttpServer(HttpServer):
             workload_guard=getattr(runtime, "workload_guard", None),
             surface=Surface.HTTP,
             request_id=request_id,
-        )
+        ) as security:
+            yield security
+            self.register_profile_owner(security)
 
     def _json_body(self, handler) -> dict | None:
         request_id = self._request_id()
@@ -299,6 +513,10 @@ class _LocalHttpServer(HttpServer):
         request_id = self._request_id()
         try:
             with self._security(handler, request_id) as security:
+                try:
+                    policy = self._service.install_policy(security)
+                except ValidationError:
+                    policy = None
                 handler.send(
                     200,
                     {
@@ -308,6 +526,13 @@ class _LocalHttpServer(HttpServer):
                         "detached": self._service.detached,
                         "reloading": self._service.reloading,
                         "reload_generation": self._service.reload_generation,
+                        "actor": {
+                            name: getattr(security.auth.actor, name)
+                            for name in ("org", "space", "user", "agent", "session")
+                        },
+                        "project": (policy.fixed_project or "") if policy else "",
+                        "connector_id": policy.connector_id if policy else "",
+                        "collective_document": bool(getattr(self.api, "_document_mode", False)),
                     },
                     request_id=security.request_id or request_id,
                 )
@@ -358,43 +583,68 @@ class _LocalHttpServer(HttpServer):
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
 
-    def _local_recover_admin(self, handler) -> None:
-        """Local break-glass maintenance: same space component, no token elevation.
+    def _maintenance_secret_path(self, handler, body: dict, request_id: str):
+        """Atomically claim a local maintenance authorization file."""
+        try:
+            path = claim_secret(
+                self._service.home,
+                str(body.get("secret_id", "")),
+                str(body.get("secret", "")),
+            )
+        except ValidationError as exc:
+            handler.send(400, {"error": str(exc)}, request_id=request_id)
+            return None
+        if path is None:
+            handler.send(403, {"error": "Forbidden"}, request_id=request_id)
+            return None
+        return path
 
-        The caller proves filesystem access with a one-time 0600 secret written by the
-        CLI; the service then calls the space manager's member maintenance operation and
-        invalidates its fact cache. Deliberately not authenticated with an install token:
-        the recovering install has no space governance right by definition.
-        """
+    @staticmethod
+    def _maintenance_member(body: dict, space: str) -> Scope:
+        scope_data = dict(body["member"]["scope"])
+        scope_data["space"] = space
+        scope_data["session"] = ""
+        return Scope(**scope_data)
+
+    def _local_ensure_membership(self, handler) -> None:
+        """Local provisioning: create the space owner or add one contributor."""
         request_id = self._request_id()
         body = self._json_body(handler)
         if body is None:
             return
-        secret = str(body.get("secret", ""))
-        path = self._service.home.data_dir / "recovery.secret"
-        try:
-            expected = path.read_text(encoding="utf-8").strip()
-        except OSError:
-            expected = ""
-        if not expected or not hmac.compare_digest(secret, expected):
-            handler.send(403, {"error": "Forbidden"}, request_id=request_id)
+        path = self._maintenance_secret_path(handler, body, request_id)
+        if path is None:
             return
         try:
             org = str(body["org"])
             space = str(body["space"])
-            scope_data = dict(body["member"]["scope"])
-            # Space membership is a user/agent principal in the target space; session
-            # is a runtime dimension and is deliberately not stored in the member row.
-            scope_data["space"] = space
-            scope_data["session"] = ""
-            scope = Scope(**scope_data)
-            member = SpaceMember(
-                scope=scope,
-                content_role=SpaceContentRole.CONTRIBUTOR,
-                governance_role=SpaceGovernanceRole.MANAGER,
+            scope = self._maintenance_member(body, space)
+            result = self._service.ensure_space_membership(org, space, scope)
+            handler.send(200, result, request_id=request_id)
+        except (KeyError, TypeError, ValidationError) as exc:
+            handler.send(400, {"error": str(exc)}, request_id=request_id)
+        except Exception as exc:  # noqa: BLE001 - report, never drop the connection
+            logger.exception("ensure-membership failed")
+            handler.send(
+                500, {"error": f"{type(exc).__name__}: {exc}"}, request_id=request_id
             )
-            self._service.add_space_member(org, space, member)
+        finally:
             path.unlink(missing_ok=True)
+
+    def _local_recover_admin(self, handler) -> None:
+        """Local break-glass maintenance: explicitly grant one space manager."""
+        request_id = self._request_id()
+        body = self._json_body(handler)
+        if body is None:
+            return
+        path = self._maintenance_secret_path(handler, body, request_id)
+        if path is None:
+            return
+        try:
+            org = str(body["org"])
+            space = str(body["space"])
+            scope = self._maintenance_member(body, space)
+            self._service.recover_space_admin(org, space, scope)
             handler.send(
                 200, {"state": "complete", "space": space}, request_id=request_id
             )
@@ -405,6 +655,8 @@ class _LocalHttpServer(HttpServer):
             handler.send(
                 500, {"error": f"{type(exc).__name__}: {exc}"}, request_id=request_id
             )
+        finally:
+            path.unlink(missing_ok=True)
 
     def _local_op(self, handler) -> None:
         """Serve op show through the authenticated service so read permission applies."""
@@ -1200,6 +1452,8 @@ class _LocalHttpServer(HttpServer):
                 handler.send(status, payload, request_id=security.request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
+        except PermissionDeniedError:
+            handler.send(403, {"error": "PermissionDeniedError"}, request_id=request_id)
         except ValidationError as exc:
             handler.send(400, {"error": str(exc)}, request_id=request_id)
         except Exception as exc:  # noqa: BLE001 - a hook must never reset the connection
@@ -1238,25 +1492,31 @@ def _restrict(path: Path, mode: int) -> None:
         logger.warning("cannot restrict %s: %s", path, exc)
 
 
-def scan_due(last: float | None, now: float, interval: float = SCAN_INTERVAL) -> bool:
-    """Whether the periodic host scan is due at ``now``.
-
-    ``last`` is when the previous scan was started; ``None`` means no scan is
-    known to have run, so one is due.
-    """
-    return last is None or now - last >= interval
-
-
 class LocalService:
     """One resident service process for a data directory."""
 
-    def __init__(self, home: MemoryHome, *, clock=time.monotonic, port: int = 0) -> None:
+    def __init__(
+        self,
+        home: MemoryHome,
+        *,
+        clock=time.monotonic,
+        port: int = 0,
+        space_maintenance: SpaceMaintenancePort | None = None,
+    ) -> None:
+        from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, is_operator
+
         self.home = home
+        self.agent_connections = PortalAgentConnections(
+            home, lambda security, _operation: is_operator(security, self._token_db()),
+            operator_homes=True,
+        )
         self.nonce = secrets.token_hex(16)
+        self._portal_sessions = BrowserSessions()
         self.detached = os.environ.get("JIUWEN_MEMORY_DETACHED", "session")
         self._clock = clock
         self._port = port
         self._server: HttpServer | None = None
+        self._space_maintenance = space_maintenance
         self._settings: dict = {}
         self._leases: dict[str, float] = {}
         self._lock = threading.Lock()
@@ -1273,6 +1533,7 @@ class LocalService:
         self._recovery_stop: threading.Event | None = None
         self._recovery_thread: threading.Thread | None = None
         self._recall_executor: RecallExecutor | None = None
+        self._profile_recall_executor: RecallExecutor | None = None
         self._sync_stop: threading.Event | None = None
         self._sync_thread: threading.Thread | None = None
         self._sync_last: dict[str, float] = {}
@@ -1299,15 +1560,18 @@ class LocalService:
     def install_policy(self, security):
         return self._install_policy(security)
 
-    def add_space_member(self, org: str, space: str, member: SpaceMember) -> None:
-        api = self.api
-        manager = getattr(api, "_space", None)
-        if manager is None:
-            raise ValidationError("space manager is not assembled")
-        manager.add_member(org, space, member)
-        invalidate = getattr(api, "_invalidate_space_facts", None)
-        if callable(invalidate):
-            invalidate(org, space)
+    def recover_space_admin(self, org: str, space: str, actor: Scope) -> None:
+        maintenance = self._space_maintenance
+        if maintenance is None:
+            raise ValidationError("space maintenance capability is not assembled")
+        maintenance.recover_admin(org, space, actor)
+
+    def ensure_space_membership(self, org: str, space: str, actor: Scope) -> dict:
+        """Create the space owner or add the actor as a contributor."""
+        maintenance = self._space_maintenance
+        if maintenance is None:
+            raise ValidationError("space maintenance capability is not assembled")
+        return maintenance.ensure_membership(org, space, actor)
 
     def sync_lock_path(self, install_id: str) -> Path:
         return self.home.installs_dir / install_id / "sync.lock"
@@ -1372,7 +1636,8 @@ class LocalService:
         with self._lock:
             self._reload_requested += 1
             target = self._reload_requested
-        self._reload.set()
+            self._reloading = True
+            self._reload.set()
         return target
 
     def request_stop(self) -> None:
@@ -1407,14 +1672,16 @@ class LocalService:
             raise ValidationError("install record is missing")
         org = str((self._settings.get("local") or {}).get("org", "local"))
         project = str(record.get("project") or "")
+        host = str(record.get("host", ""))
         return InstallPolicy(
             install_id=install_id,
             connector_id=str(record.get("connector_id", install_id)),
-            capture=str(record.get("capture", "task")),
+            capture=effective_capture(host, record.get("capture")),
             fixed_project=project or None,
             projects=(project,) if project else (),
             org=org,
             actor=security.auth.actor,
+            host=host,
         )
 
     def turn_store(self) -> TurnStore:
@@ -1423,14 +1690,21 @@ class LocalService:
         return self._turns
 
     def handle_hook(self, path: str, body: dict, security) -> tuple[int, dict]:
-        api = self._server.api if self._server is not None else None
+        server = self._server
+        api = server.api if server is not None else None
         if api is None:
             raise ValidationError("service is not assembled")
+        policy = self._install_policy(security)
+        spec = HOSTS.get(policy.host)
+        scene_backend = spec.hook_scene() if spec and spec.hook_scene else None
         hook = HookService(
             api,
             self.turn_store(),
-            self._install_policy(security),
+            policy,
             executor=self._recall_executor,
+            profile_executor=self._profile_recall_executor,
+            bind_collective=getattr(server, "bind_request_collective", None),
+            scene_backend=scene_backend,
         )
         if path.endswith("/retry"):
             return 200, self._capture_payload(
@@ -1442,6 +1716,15 @@ class LocalService:
         if not host_session_id or not turn_id or not isinstance(prompt, str):
             raise ValidationError("host_session_id, turn_id and prompt are required")
         if path.endswith("/recall"):
+            scene = None
+            if "scene" in body:
+                if scene_backend is None:
+                    raise PermissionDeniedError("This installation does not support Hook scenes")
+                project, _, _ = server.scene_install(security)
+                if body.get("project") not in (None, "", project):
+                    raise PermissionDeniedError("Hook scene is outside the installed project")
+                scene = scene_backend.parse_scene(body["scene"])
+                scene_backend.validate_scene_project(scene, project)
             result = hook.recall(
                 security,
                 RecallRequest(
@@ -1451,6 +1734,7 @@ class LocalService:
                     project=body.get("project"),
                     duty=body.get("duty"),
                     top_k=body.get("top_k"),
+                    scene=scene,
                 ),
             )
             return 200, {
@@ -1462,6 +1746,9 @@ class LocalService:
         answer = body.get("answer")
         if not isinstance(answer, str):
             raise ValidationError("answer is required for capture")
+        sources = body.get("sources")
+        if sources is not None and not _valid_turn_sources(sources):
+            raise ValidationError("invalid Hook turn sources")
         result = hook.capture(
             security,
             CaptureRequest(
@@ -1470,8 +1757,13 @@ class LocalService:
                 prompt=prompt,
                 answer=answer,
                 project=body.get("project"),
+                sources=sources,
             ),
         )
+        if result.status == "committed":
+            register_profile = getattr(server, "register_profile_owner", None)
+            if register_profile is not None:
+                register_profile(security)
         return 200, self._capture_payload(result)
 
     @staticmethod
@@ -1494,19 +1786,40 @@ class LocalService:
             )
         settings = load_layer(str(self.home.service_config))
         self._settings = settings
-        config = load_config([settings])
-        from jiuwen_memory.api import assemble_server_runtime
-
-        runtime = assemble_server_runtime(config=config.settings.get("memory_api"))
+        memory = settings.get("memory_api", {})
+        pipeline = (memory.get("pipeline") or {}).get("default")
+        writes_document = (memory.get("globals") or {}).get("write_document") is True
+        keeps_metadata_target = pipeline is None or (
+            isinstance(pipeline, dict) and pipeline.get("target") == "metadata"
+        )
+        if writes_document and keeps_metadata_target:
+            for spec in HOSTS.values():
+                if spec.document_pipelines is not None:
+                    memory = spec.document_pipelines(memory)
+            settings = {**settings, "memory_api": memory}
+        config = HttpServer.resident_config(load_config([settings]))
+        runtime = self._assemble_runtime(config)
         try:
             server = _LocalHttpServer(
-                config, runtime, runtime.security_runtime, service=self
+                config,
+                runtime,
+                runtime.security_runtime,
+                service=self,
+                portal_sessions=self._portal_sessions,
             )
         except BaseException:
             runtime.close(wait=True)
             raise
+        self._space_maintenance = runtime.space_maintenance
         server.portal_enabled = True
         return server
+
+    @staticmethod
+    def _assemble_runtime(config):
+        memory = config.settings.get("memory_api")
+        from jiuwen_memory.api import assemble_server_runtime
+
+        return assemble_server_runtime(config=memory)
 
     def _bind(self, server: HttpServer):
         httpd = _BoundedThreadingHTTPServer(
@@ -1538,16 +1851,30 @@ class LocalService:
             return True
         return bool(self._settings.get("dreaming"))
 
-    def _should_exit_idle(self) -> bool:
+    def should_exit_idle(self) -> bool:
+        """Return whether the service can stop after its idle timeout."""
+        scan_worker = self._scan_proc
+        if self.agent_connections.busy or (scan_worker is not None and scan_worker.poll() is None):
+            return False
         if self._resident():
             return False
-        if self._live_leases():
+        server = self._server
+        if self._live_leases() or (
+            server is not None and server.portal_sessions.has_active_sessions()
+        ):
+            return False
+        scan_worker = self._scan_proc
+        if scan_worker is not None and scan_worker.poll() is None:
             return False
         if self._in_flight:
             return False
         with self._lock:
             idle_for = self._clock() - self._idle_since
         return idle_for >= IDLE_EXIT_SECONDS
+
+    def _should_exit_idle(self) -> bool:
+        """Backward-compatible internal name for lifecycle checks."""
+        return self.should_exit_idle()
 
     def _serve_cycle(self, httpd) -> None:
         thread = threading.Thread(
@@ -1561,7 +1888,7 @@ class LocalService:
                     self._reloading = True
                     self._drain()
                     return
-                if self._should_exit_idle():
+                if self.should_exit_idle():
                     logger.info("local service idle for %.0fs, exiting", IDLE_EXIT_SECONDS)
                     self._stop.set()
                     return
@@ -1598,21 +1925,20 @@ class LocalService:
                 self._publish()
                 try:
                     server.start()
-                except BaseException:
-                    self._close_cycle(httpd, server)
-                    raise
-                try:
-                    server.restore_dreaming()
-                except RuntimeError:
+                except DreamingRestoreError:
                     # A crashed instance's dream KV TTL lease may still hold the lock.
                     logger.warning("dreaming lock is held by a previous instance; retrying")
                     self._close_cycle(httpd, server)
                     return discovery.RETRYABLE_EXIT
+                except BaseException:
+                    self._close_cycle(httpd, server)
+                    raise
                 self._reloading = False
                 # 新 runtime 已启动并可服务：把已完成代数推进到当前请求值，
                 # 覆盖窗口内合并的多次 reload 请求。
                 self._reload_generation = self._reload_requested
                 self._recall_executor = RecallExecutor()
+                self._profile_recall_executor = RecallExecutor(max_workers=2)
                 self._start_recovery()
                 self._start_sync_scheduler()
                 self._start_scan_scheduler()
@@ -1621,7 +1947,9 @@ class LocalService:
                 finally:
                     self._close_cycle(httpd, server)
         finally:
+            self._scan_proc = None
             discovery.clear_discovery(self.home, nonce=self.nonce)
+            self._portal_sessions.close()
         return exit_code
 
     def _start_recovery(self) -> None:
@@ -1632,7 +1960,7 @@ class LocalService:
             api = self._server.api if self._server is not None else None
 
             def probe(operation):
-                if api is None or not operation.request:
+                if api is None or not operation.request or not operation.task_id:
                     return None
                 scope = Scope(org=org, space=str(operation.request.get("project", "")))
                 return api.continuity_receipt_status(
@@ -1727,10 +2055,7 @@ class LocalService:
             thread.join(timeout=5.0)
             if thread.is_alive():
                 logger.warning("scan thread did not stop within 5s")
-        proc, self._scan_proc = self._scan_proc, None
-        if proc is not None:
-            # 子进程在新会话里，服务停止不打断它：只回收已结束的句柄，不 kill。
-            proc.poll()
+        # The scan itself may have requested this reload. The next cycle keeps its handle.
 
     def _scan_tick(self, now: float) -> bool:
         """Run one periodic check; ``True`` when a scan was started.
@@ -1748,7 +2073,7 @@ class LocalService:
             if proc.poll() is None:
                 return False
             self._scan_proc = None
-        if not scan_due(self._scan_last(), now):
+        if not scan_due(last_scan_start(self.home), now):
             return False
         grant = load_scan_grant(self.home)
         if not grant.allowed or not grant.auto_connect:
@@ -1772,16 +2097,14 @@ class LocalService:
                 stdout=log,
                 stderr=log,
                 start_new_session=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 env=os.environ.copy(),
             )
         finally:
             # Popen 已复制文件描述符，父进程即可关闭自己的句柄。
             log.close()
         self._scan_proc = spawned
-        target = self.home.data_dir / SCAN_LAST_FILE
-        tmp = self.home.data_dir / f"{SCAN_LAST_FILE}.tmp"
-        tmp.write_text(f"{now!r}\n", encoding="utf-8")
-        os.replace(tmp, target)
+        record_scan_start(self.home, now)
         return True
 
     # -- public seam for the scan scheduler (G.CLS.11) -------------------------- #
@@ -1797,22 +2120,6 @@ class LocalService:
 
     def scan_tick(self, now: float) -> bool:
         return self._scan_tick(now)
-
-    def _scan_last(self) -> float | None:
-        """When the last scan was started, or ``None`` when that is not known.
-
-        The time lives in the data directory, so it outlives reloads and
-        restarts. A marker that cannot be read or understood is no proof of a
-        recent scan.
-        """
-        last: float | None = None
-        try:
-            last = float(
-                (self.home.data_dir / SCAN_LAST_FILE).read_text(encoding="utf-8").strip()
-            )
-        except (OSError, ValueError):
-            last = None
-        return last
 
     def stop_recovery(self) -> None:
         self._stop_recovery()
@@ -1837,6 +2144,9 @@ class LocalService:
         if self._recall_executor is not None:
             self._recall_executor.close()
             self._recall_executor = None
+        if self._profile_recall_executor is not None:
+            self._profile_recall_executor.close()
+            self._profile_recall_executor = None
         if self._turns is not None:
             self._turns.close()
             self._turns = None
@@ -1846,6 +2156,7 @@ class LocalService:
             server.close(wait=True)
             self._httpd = None
             self._server = None
+            self._space_maintenance = None
 
     def _install_signals(self) -> None:
         for signum in (signal.SIGINT, signal.SIGTERM):

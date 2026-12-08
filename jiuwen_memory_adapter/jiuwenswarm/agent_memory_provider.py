@@ -92,6 +92,7 @@ from jiuwen_memory.api import (
     UnsupportedCapabilityError,
     ValidationError,
     _config_overlay_candidates,
+    _prepare_document_dreaming,
     _prepare_shared_document_portal,
     _should_write_document,  # noqa: PLC2701 -- 内置适配器通过 API 复用私有装配辅助函数
     assemble_managed_runtime,
@@ -106,15 +107,30 @@ from jiuwen_memory.api import (
 )
 from jiuwen_memory.api import Scope as ApiScope
 from jiuwen_memory_adapter.jiuwenswarm.base_document_scene import (
-    BaseDocumentScene,
+    RECALL_TIMEOUT,
     is_credential_item,
 )
 from jiuwen_memory_adapter.jiuwenswarm.experience_author_key import configure_experience_author_key
+from jiuwen_memory_adapter.jiuwenswarm.memory_background import (
+    MemoryBackground,
+    activity_for,
+    background_for,
+    start_memory_background,
+    track_memory_operation,
+)
 from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
 from jiuwen_memory_adapter.jiuwenswarm.memory_scenes import create_memory_scene
 from jiuwen_memory_adapter.jiuwenswarm.memory_tools import MAX_TOP_K as _MAX_TOP_K
 from jiuwen_memory_adapter.jiuwenswarm.memory_tools import parse_line_range
 from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import configure_document_pipelines
+from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
+    DREAMING_PROFILE_MAX_CHARS,
+    AgentMemoryClientError as AgentMemoryClientError,
+    search_items,
+    unit_view,
+    validated_units,
+)
+from jiuwen_memory_adapter.jiuwenswarm.scene_turn import ordinary_turn_batch, prefetch_scene_memories
 from jiuwen_memory_adapter.jiuwenswarm.sdk_runtime import OperationWaitTimeout
 from jiuwen_memory_adapter.jiuwenswarm.work_memory import (
     _merge_prefetch_lines as _merge_prefetch_lines,
@@ -838,6 +854,17 @@ def _tool_error_json(message: str) -> str:
     return json.dumps({"success": False, "error": message})
 
 
+@dataclass(frozen=True)
+class LocalCollectiveMembership:
+    """Team enrollment operations and the installation's authorized scope."""
+
+    owner: tuple[str, str, str]
+    enroll_collective: Callable[..., Awaitable[Any]]
+    attach_collective: Callable[..., Awaitable[Any]]
+    active_collective_members: Callable[..., Awaitable[Any]]
+    detach_collective: Callable[..., Awaitable[Any]]
+
+
 class AgentMemoryMemoryProvider(MemoryProvider):
     """AgentMemory 适配 ``MemoryProvider`` ABC。
 
@@ -920,6 +947,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         document_runtime_holder: Any = None,
         connection: str | None = None,
         install_id: str | None = None,
+        local_scene: bool = False,
         **_kwargs: Any,
     ) -> None:
         self._managed_http = managed_http
@@ -932,7 +960,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             if not install_id:
                 raise ValueError("local connection requires install_id")
         self._install_id = install_id
-        self._continuity_enabled = continuity_enabled
+        self._local_scene = local_scene
+        self._continuity_enabled = continuity_enabled or connection == "local"
         if continuity_mode not in {"continuity", "role"}:
             raise ValueError("continuity_mode must be 'continuity' or 'role'")
         self._continuity_mode = continuity_mode
@@ -949,7 +978,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
 
             probe = ContinuityClient(base_url or "", api_key)
             probe.close()
-        if continuity_enabled and not base_url:
+        if continuity_enabled and not base_url and connection != "local":
             if continuity_mode != "continuity":
                 raise ValueError("SDK continuity requires continuity_mode='continuity'")
             if security_provider is None:
@@ -1099,9 +1128,33 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         报不可用（config 可由外部文件或内置 agent 默认装配，二选一必有）。
         不真发请求（避免网络）。
         """
+        if self._connection == "local":
+            return bool(self._install_id)
         if self._base_url:
             return True
         return self._security_provider is not None
+
+    def local_collective_membership(self) -> LocalCollectiveMembership | None:
+        """Expose the initialized Local provider's host-only Team operations."""
+        client = self._client
+        if not (
+            self._initialized and isinstance(client, _LocalClient) and client.collective_document
+        ):
+            return None
+        owner = client.collective_owner
+        if not isinstance(owner, tuple) or len(owner) != 3:
+            return None
+        org, space, user = owner
+        if not isinstance(org, str) or not org.strip():
+            return None
+        if not isinstance(space, str) or not space.strip():
+            return None
+        if not isinstance(user, str) or (user and not user.strip()):
+            return None
+        return LocalCollectiveMembership(
+            owner, client.enroll_collective, client.attach_collective,
+            client.active_collective_members, client.detach_collective,
+        )
 
     @property
     def portal_url(self):
@@ -1149,7 +1202,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         was_initialized = self._initialized
         if not was_initialized:
             await self.initialize()
-        if not self._base_url:
+        if self._connection == "sdk":
             async with self._initialize_lock:
                 if self._portal_handle is not None and self._portal_handle.closed:
                     self._portal_handle = None
@@ -1199,7 +1252,9 @@ class AgentMemoryMemoryProvider(MemoryProvider):
     async def initialize(self, **kwargs: Any) -> None:
         async with self._initialize_lock:
             await self._initialize(**kwargs)
-            local_portal_enabled = not self._base_url and self._portal_settings.get("enabled", True)
+            local_portal_enabled = (
+                self._connection == "sdk" and self._portal_settings.get("enabled", True)
+            )
             can_start = self._portal_handle is None and self._portal_error is None
             if local_portal_enabled and can_start:
                 await self._start_portal()
@@ -1282,12 +1337,15 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                         and not self._continuity_enabled):
                     self._client = None  # The failed lease has already released its resources.
                 raise
-        self._initialized = True
-        if self._connection == "local":
-            await asyncio.to_thread(self._client.lease)
+            if self._connection == "local":
+                await asyncio.to_thread(self._client.lease)
+            self._initialized = True
+        consolidation_registration = getattr(self._client, "register_memory_consolidation", None)
+        if consolidation_registration is not None:
+            await consolidation_registration(self.bound_scope())
         logger.info(
             "[AgentMemoryMemoryProvider] initialized (mode=%s, config=%s, scope=%s)",
-            "http" if self._base_url else "in-process",
+            self._connection,
             self._base_url
             or (self._config_dict and "merged-dict")
             or self._config_path
@@ -1364,9 +1422,35 @@ class AgentMemoryMemoryProvider(MemoryProvider):
 
     # -- MemoryProvider: 工具声明 + 调度 -------------------------------------- #
 
+    @staticmethod
+    async def start_background_memory(
+        *,
+        config_dict: dict[str, Any] | None,
+        security_provider: Callable[[], RequestSecurityContext],
+        document_runtime_holder: Any = None,
+    ) -> MemoryBackground | None:
+        """Start SDK background memory for the service lifetime."""
+        config = _merge_config_over_default(config_dict or {})
+        config, _ = _resolve_sdk_config(None, config, {})
+
+        def build_client(options: dict[str, Any]):
+            def create_client():
+                return _InProcessClient(
+                    None, config_dict=options, security_provider=security_provider,
+                    manage_configuration=document_runtime_holder is not None, strict_close=True,
+                )
+
+            if document_runtime_holder is not None:
+                return document_runtime_holder.acquire(options, security_provider, create_client)
+            return create_client()
+
+        return await start_memory_background(config, build_client)
+
     def _ensure_client(self) -> _AgentMemoryClient:
         if self._client is None and self._connection == "local":
             self._client = _LocalClient(self._install_id or "")
+            if self._local_scene and self._collective_coordinates.get("team"):
+                self._client.bind_collective_coordinates(self._collective_coordinates)
         if self._client is None:
             self._client = _build_client(
                 self._base_url,
@@ -1392,7 +1476,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         return self._client
 
     def _video_tools_enabled(self) -> bool:
-        if self._base_url or not self.is_available():
+        if self._connection == "local" or self._base_url or not self.is_available():
             return False
         # Rail asks for schemas before initialize; assemble once, then reuse that client.
         has_config = (
@@ -1418,7 +1502,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         return MemorySceneContext(
             client=self._client, scope=self.bound_scope(), prepare=self._prepare,
             video_enabled=self._video_tools_enabled,
-            continuity_enabled=self._continuity_enabled, continuity_mode=self._continuity_mode,
+            continuity_enabled=self._continuity_enabled and self._connection != "local",
+            continuity_mode=self._continuity_mode,
             team=self._team, sidebar=self._sidebar, member=self._member,
             collective=coordinates,
         )
@@ -1436,8 +1521,10 @@ class AgentMemoryMemoryProvider(MemoryProvider):
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         if self._connection == "local":
-            # Video tools are out of scope for the local connection.
-            return self._scene.get_tool_schemas(self._scene_context())
+            return [
+                *self._scene.get_tool_schemas(self._scene_context()),
+                _LOCAL_TASK_TOOL,
+            ]
         if self._continuity_enabled and not self._base_url:
             from jiuwen_memory_adapter.continuity import tool_schemas
 
@@ -1447,7 +1534,9 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             schemas.append(EXPERIENCE_SCHEMA)
         return schemas
 
-    async def handle_tool_call(self, tool_name: str, args: dict) -> str:
+    async def handle_tool_call(
+        self, tool_name: str, args: dict, *, host_session_id: str | None = None,
+    ) -> str:
         """LLM 调工具时触发；返 JSON 字符串（Rail 会 ``json.loads``）。"""
         logger.info(
             "[AgentMemoryMemoryProvider] handle_tool_call CALLED tool=%s args=%s",
@@ -1456,6 +1545,20 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         )
         if not self._initialized or self._client is None:
             return _tool_error_json("provider not initialized")
+        if self._connection == "local" and tool_name.startswith("agent_memory_continuity_"):
+            if tool_name != _LOCAL_TASK_TOOL["name"]:
+                return _tool_error_json("unknown continuity tool")
+            try:
+                result = await self.continuity_request(
+                    "continuity_task",
+                    {
+                        "request": args.get("request"),
+                        "host_session_id": host_session_id or self._session_id,
+                    },
+                )
+            except (ValidationError, ValueError, AgentMemoryClientError) as exc:
+                return _tool_error_json(str(exc))
+            return json.dumps(result, ensure_ascii=False)
         if tool_name.startswith("agent_memory_continuity_"):
             if not self._continuity_enabled:
                 return _tool_error_json("continuity is not enabled")
@@ -1544,6 +1647,12 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         """Validate task requests and attach a fresh trusted context for local calls."""
         if not self._continuity_enabled or self._client is None:
             raise RuntimeError("continuity provider not initialized")
+        if self._connection == "local":
+            if verb != "continuity_task":
+                raise ValidationError("unsupported Local task operation")
+            return await self._client.task_for_session(
+                payload.get("request"), payload.get("host_session_id") or self._session_id,
+            )
         allowed = {"continuity_task", "search", "add", "continuity_recover"}
         if self._base_url:
             allowed.add("continuity_relation")
@@ -1611,13 +1720,42 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             if self._client is None:
                 raise RuntimeError("local provider not initialized")
             scope = kwargs.get("scope") if isinstance(kwargs.get("scope"), dict) else {}
+            session_id = (
+                kwargs.get("host_session_id") or kwargs.get("session_id") or self._session_id
+            )
+            # Local scene hooks resolve the connected project before validating
+            # the scene binding. Team scenes can carry a project even when the
+            # local install serves several projects, so forward that bound value
+            # at the request level as well as inside scene metadata.
+            project = ""
+            if self._local_scene:
+                project = self._scene.resolve_project(kwargs) or ""
+            scene_options = {}
+            if self._local_scene:
+                if not self._initialized:
+                    return ""
+                self._schedule_skill_sync()
+                scene_options["scene"] = {
+                    "name": self._scene_name,
+                    "project": self._scene.resolve_project(kwargs),
+                    "agent": self._agent_id,
+                    "session": self.bound_scope().session,
+                    "coordinates": (
+                        self._collective_coordinates if self._scene_name == "team" else {}
+                    ),
+                    "background": bool(kwargs.get("background")),
+                }
+            else:
+                session_id = session_id or scope.get("user", "")
+                project = str(kwargs.get("project") or scope.get("space", ""))
             return await self._client.prefetch_local(
-                query,
-                project=str(scope.get("space", "")),
+                self._prepare(query or "") if self._local_scene else query,
+                project=project,
                 duty=kwargs.get("duty", self._default_duty),
                 top_k=int(kwargs.get("top_k", 10)),
-                event_id=str(kwargs.get("event_id", "")),
-                session_id=self._session_id or str(scope.get("user", "")),
+                event_id=str(kwargs.get("event_id") or ""),
+                session_id=str(session_id),
+                **scene_options,
             )
         if self._continuity_enabled:
             if self._client is None:
@@ -1663,8 +1801,22 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         )
         if not self._initialized or self._client is None:
             return ""
-        # mem2.0 §2.5.6：距上次同步超过间隔时后台同步技能（不占任务时延——
-        # create_task 即返，失败只记日志）。skills_dir 未配置 / 经验能力关闭时跳过。
+        self._schedule_skill_sync()
+        context = self._scene_context()
+        if kwargs.get("background") or not isinstance(query, str) or not query.strip():
+            return await self._scene.prefetch(context, query, **kwargs)
+        ordinary_recall = self._prefetch_memories(context, query, **kwargs)
+        if not isinstance(context.client, (_InProcessClient, _HttpClient)):
+            return await ordinary_recall
+        ordinary, profile = await asyncio.gather(
+            ordinary_recall, context.client.prefetch_dreaming_profile(context.scope),
+        )
+        if not profile:
+            return ordinary
+        section = "## Dreaming user profile\n" + profile
+        return f"{ordinary}\n\n{section}" if ordinary else section
+
+    def _schedule_skill_sync(self) -> None:
         if (
             self._skills_dir
             and self._experience_enabled
@@ -1672,44 +1824,13 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         ):
             self._last_skill_sync = time.monotonic()
             asyncio.create_task(self._sync_skills_background())
-        context = self._scene_context()
-        ordinary_recall = self._scene.prefetch(context, query, **kwargs)
-        if kwargs.get("background") or not isinstance(query, str) or not query.strip():
-            return await ordinary_recall
-        supplement = BaseDocumentScene.project_recall(
-            context,
-            query,
-            self._scene.resolve_project(kwargs),
-            top_k=5,
-            exclude_credentials=True,
+
+    async def _prefetch_memories(
+        self, context: MemorySceneContext, query: str, **kwargs: Any,
+    ) -> str:
+        return await prefetch_scene_memories(
+            self._scene, self._scene_name, context, query, **kwargs,
         )
-        if supplement is None:
-            return await ordinary_recall
-        ordinary, hits = await asyncio.gather(
-            ordinary_recall,
-            BaseDocumentScene.bounded_recall(supplement, operation="project search"),
-        )
-        shared: list[str] = []
-        seen_shared: set[str] = set()
-        for item in hits:
-            content = item.get("content")
-            if not content or is_credential_item(item):
-                continue
-            if content in ordinary or content in seen_shared:
-                continue
-            seen_shared.add(content)
-            shared.append(content)
-        if not shared:
-            return ordinary
-        if self._scene_name == "agent":
-            bullets = "\n".join(f"- {line}" for line in shared)
-            return f"{ordinary}\n{bullets}" if ordinary else f"## AgentMemory Memory\n{bullets}"
-        if self._scene_name == "code":
-            if "## Project memory\n" in ordinary:
-                return f"{ordinary}\n" + "\n".join(shared)
-            block = "## Project memory\n" + "\n".join(shared)
-            return "\n\n".join(text for text in (ordinary, block) if text)
-        return "\n\n".join(text for text in (ordinary, "\n".join(shared)) if text)
 
     # -- MemoryProvider: 每轮回写（after_invoke，非心跳/cron） --------------- #
 
@@ -1730,11 +1851,32 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         if self._connection == "local":
             if self._client is None:
                 raise RuntimeError("local provider not initialized")
+            scene_options = {}
+            if self._local_scene:
+                sources = kwargs.get("sources") if self._scene_name == "team" else None
+                scene_options = {
+                    "scene_project": self._scene.resolve_project(kwargs),
+                    "sources": sources,
+                }
+                if sources:
+                    user_msg = user_msg or "\n".join(
+                        source["text"] for source in sources if source["role"] == "user"
+                    )
+                    assistant_msg = assistant_msg or "\n".join(
+                        source["text"] for source in sources if source["role"] != "user"
+                    )
             return await self._client.sync_turn_local(
                 self._prepare(user_msg),
                 assistant_msg,
-                event_id=str(kwargs.get("event_id", "")),
-                session_id=self._session_id,
+                event_id=str(kwargs.get("event_id") or ""),
+                session_id=str(
+                    kwargs.get("host_session_id") or kwargs.get("session_id") or self._session_id
+                ),
+                project=(
+                    self._scene.resolve_project(kwargs) or ""
+                    if self._local_scene else str(kwargs.get("project") or "")
+                ),
+                **scene_options,
             )
         if self._collective_coordinates.get("team"):
             sources = kwargs.get("sources")
@@ -1743,7 +1885,9 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             try:
                 result = await self._client.add(
                     "", self.bound_scope(),
-                    system_metadata={"infer": True, "sources": sources, "source_app": "jiuwenswarm"},
+                    system_metadata={
+                        "infer": True, "sources": sources, "source_app": "jiuwenswarm",
+                    },
                 )
             except Exception as exc:
                 logger.warning(
@@ -1784,21 +1928,9 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         user_msg = self._prepare(user_msg)
         if not user_msg.strip() or not assistant_msg.strip():
             return
-        items: list[dict[str, Any]] = [
-            {"content": user_msg, "system_metadata": {"message_role": "user"}},
-            {"content": assistant_msg, "system_metadata": {"message_role": "assistant"}},
-        ]
-        system_metadata: dict[str, str] = {
-            **self._scene.write_route().metadata(),
-            "source_app": "jiuwenswarm",
-            "agent_label": self._agent_id,
-            **self._scene.sync_metadata(self._scene_context()),
-        }
-        # rail 经 _resolve_project 传入 project；与 conclude 分支同口径直传标量
-        # system_metadata["project"]，让 md 落盘按 memory/{project}/... 分流。
-        project = self._scene.resolve_project(kwargs)
-        if project:
-            system_metadata["project"] = project
+        items, system_metadata = ordinary_turn_batch(
+            self._scene, self._scene_context(), user_msg, assistant_msg, kwargs,
+        )
         logger.info(
             "[AgentMemoryMemoryProvider] sync_turn batch_add system_metadata=%s scope=%s items=%d",
             metadata_for_log(system_metadata),
@@ -2186,14 +2318,6 @@ class _AddResult:
     tier: str = ""
 
 
-class AgentMemoryClientError(RuntimeError):
-    """可向调用方展示的业务拒绝或已分类写入错误。
-
-    显式记忆工具转为失败结果，普通后台同步捕获并记录。
-    写锁竞争及已有读改文档的业务拒绝不计入熔断器；HTTP 传输失败仍计数。
-    """
-
-
 class AgentMemoryTransportError(RuntimeError):
     """轨迹写入的传输失败（mem2.0 §2.1：add_trajectory 出错抛回）。
 
@@ -2288,6 +2412,21 @@ class _AgentMemoryClient:
         [本地修改 2026-10-17] profile 工具下线后暂无调用方，保留备用
         （进程内 space 隔离排查 / 后续 profile 类工具复用）。
         """
+        raise NotImplementedError
+
+    async def prefetch_dreaming_profile(self, scope: _Scope) -> str:
+        try:
+            body = await asyncio.wait_for(
+                self._read_dreaming_profile(scope), timeout=RECALL_TIMEOUT,
+            )
+        except (UnsupportedCapabilityError, PermissionDeniedError):
+            return ""
+        except Exception as exc:
+            logger.warning("Dreaming profile prefetch failed: %s", type(exc).__name__)
+            return ""
+        return body.strip()[:DREAMING_PROFILE_MAX_CHARS].rstrip()
+
+    async def _read_dreaming_profile(self, scope: _Scope) -> str:
         raise NotImplementedError
 
     async def read_md_file(
@@ -2448,10 +2587,12 @@ def _build_client(
             if config_dict or not config_path else None
         )
         config, _ = _resolve_sdk_config(config_path, config, config_overrides)
+        config, _, _ = _prepare_document_dreaming(config, resident=True)
         return document_runtime_holder.acquire(config, security_provider, lambda: _InProcessClient(
             None, config_dict=config, security_provider=security_provider,
             manage_configuration=manage_configuration, portal_instance_id=portal_instance_id,
             strict_close=True,
+            schedule_document_memory=True,
         ))
     if config_dict or not config_path:
         # [本地修改 2026-10-20] 上层 config_dict 深合并到内置 agent 默认装配之上，
@@ -2632,6 +2773,9 @@ class _HttpClient(_AgentMemoryClient):
 
     # -- 统一分发 ------------------------------------------------------------- #
 
+    def _memory_request(self, verb: str, payload: dict) -> tuple[str, dict]:
+        return f"/v1/{verb}", payload
+
     async def _post_verb(
         self,
         verb: str,
@@ -2641,8 +2785,9 @@ class _HttpClient(_AgentMemoryClient):
         raise_on_client_error: bool = False,
         raise_on_error: bool = False,
         request_headers: dict[str, str] | None = None,
+        track_health: bool = True,
     ) -> Any:
-        """POST ``/v1/<verb>``；默认降级，可按调用方需求透出分类错误。
+        """提交记忆请求。默认降级，可按调用方需求透出分类错误。
 
         熔断开启或未初始化 → 直接 None（``raise_on_error=True`` 时抛错）。默认将传输
         失败记入熔断器并返回 None；启用错误透传的调用方自行决定工具返回或后台日志，
@@ -2665,10 +2810,11 @@ class _HttpClient(_AgentMemoryClient):
             return None
         import httpx
 
+        path, body = self._memory_request(verb, payload)
         try:
             resp = await self._http.post(
-                f"/v1/{verb}",
-                json=payload,
+                path,
+                json=body,
                 **({"headers": request_headers} if request_headers else {}),
                 timeout=self._write_timeout if write else self._read_timeout,
             )
@@ -2681,14 +2827,15 @@ class _HttpClient(_AgentMemoryClient):
                 if error_body.get("error") in {
                     "LLMServiceError", "LLMTimeoutError",
                 } and isinstance(error_body.get("message"), str):
-                    self._record_success()
+                    if track_health:
+                        self._record_success()
                     message = safe_error_message(Exception(error_body["message"]))
                     if raise_on_error or raise_on_client_error:
                         raise AgentMemoryClientError(message)
                     logger.warning(
-                        "[AgentMemoryMemoryProvider/http] /v1/%s model failure: "
+                        "[AgentMemoryMemoryProvider/http] %s model failure: "
                         "HTTP %s error_type=%s message=%s",
-                        verb, resp.status_code, error_body["error"], message,
+                        path, resp.status_code, error_body["error"], message,
                     )
                     return None
                 if write and raise_on_error and error_body.get("error") == "LockTimeoutError":
@@ -2701,15 +2848,16 @@ class _HttpClient(_AgentMemoryClient):
                         elif str(error_body.get("message", "")).startswith("old_text not unique"):
                             reason = " (old_text not unique)"
                     raise AgentMemoryClientError(
-                        f"/v1/{verb} rejected: HTTP {resp.status_code}{reason}."
+                        f"{path} rejected: HTTP {resp.status_code}{reason}."
                     )
                 if raise_on_client_error and 400 <= resp.status_code < 500:
                     raise AgentMemoryClientError(
-                        f"/v1/{verb} rejected: HTTP {resp.status_code}: {resp.text[:300]}"
+                        f"{path} rejected: HTTP {resp.status_code}: {resp.text[:300]}"
                     )
-                self._record_failure()
+                if track_health:
+                    self._record_failure()
                 logger.warning(
-                    "[AgentMemoryMemoryProvider/http] /v1/%s -> HTTP %s", verb, resp.status_code,
+                    "[AgentMemoryMemoryProvider/http] %s -> HTTP %s", path, resp.status_code,
                 )
                 if raise_on_error:
                     operation = "write" if write else verb
@@ -2718,15 +2866,17 @@ class _HttpClient(_AgentMemoryClient):
                     )
                 return None
             data = resp.json()
-            self._record_success()
+            if track_health:
+                self._record_success()
             return data
         except AgentMemoryClientError:
             raise
         except Exception as exc:
-            self._record_failure()
+            if track_health:
+                self._record_failure()
             logger.warning(
-                "[AgentMemoryMemoryProvider/http] /v1/%s failed: error_type=%s",
-                verb,
+                "[AgentMemoryMemoryProvider/http] %s failed: error_type=%s",
+                path,
                 type(exc).__name__,
             )
             if raise_on_error:
@@ -2774,6 +2924,10 @@ class _HttpClient(_AgentMemoryClient):
             "init_collective_dimension", dimension,
             {"members": [asdict(member) for member in members]}, admin_identity,
         )
+
+    async def detach_collective(self, dimension, targets, admin_identity):
+        """Remove members from a collective dimension (host-only Team management)."""
+        return await self._remove_collective(dimension, targets, admin_identity)
 
     async def _remove_collective(self, dimension, targets, admin_identity):
         return await self._collective_admin_request(
@@ -2841,7 +2995,7 @@ class _HttpClient(_AgentMemoryClient):
         if user_metadata:
             payload["user_metadata"] = user_metadata
         logger.info(
-            "[AgentMemoryMemoryProvider/http] POST /v1/add tags=%s system_metadata=%s "
+            "[AgentMemoryMemoryProvider/http] add tags=%s system_metadata=%s "
             "content_len=%d",
             metadata_for_log(tags or []),
             metadata_for_log({
@@ -2853,7 +3007,7 @@ class _HttpClient(_AgentMemoryClient):
             "add", payload, write=True, raise_on_error=True,
             request_headers=self._request_headers(),
         )
-        units = self._validated_units("add", units)
+        units = validated_units("add", units)
         if not units:
             return _AddResult(item_id=None)
         unit = units[0]
@@ -2883,7 +3037,7 @@ class _HttpClient(_AgentMemoryClient):
         if user_metadata:
             payload["user_metadata"] = user_metadata
         logger.info(
-            "[AgentMemoryMemoryProvider/http] POST /v1/batch_add tags=%s system_metadata=%s "
+            "[AgentMemoryMemoryProvider/http] batch_add tags=%s system_metadata=%s "
             "items=%d",
             metadata_for_log(tags or []),
             metadata_for_log({
@@ -2899,7 +3053,7 @@ class _HttpClient(_AgentMemoryClient):
             return None
         if not isinstance(raw, Mapping) or not isinstance(raw.get("outcomes"), list):
             logger.warning(
-                "[AgentMemoryMemoryProvider/http] /v1/batch_add invalid response shape: %s",
+                "[AgentMemoryMemoryProvider/http] batch_add invalid response shape: %s",
                 type(raw).__name__,
             )
             return None
@@ -2911,13 +3065,13 @@ class _HttpClient(_AgentMemoryClient):
         for idx, outcome in enumerate(outcomes):
             if not isinstance(outcome, Mapping):
                 logger.warning(
-                    "[AgentMemoryMemoryProvider/http] /v1/batch_add malformed outcome at index=%d",
+                    "[AgentMemoryMemoryProvider/http] batch_add malformed outcome at index=%d",
                     idx,
                 )
                 continue
             if outcome.get("error"):
                 logger.warning(
-                    "[AgentMemoryMemoryProvider/http] /v1/batch_add item failed "
+                    "[AgentMemoryMemoryProvider/http] batch_add item failed "
                     "index=%s error_type=%s",
                     outcome.get("index", idx),
                     outcome.get("error_type", ""),
@@ -3000,7 +3154,7 @@ class _HttpClient(_AgentMemoryClient):
         if filters:
             payload["filters"] = filters
         logger.info(
-            "[AgentMemoryMemoryProvider/http] POST /v1/search query=%s top_k=%d filters=%s",
+            "[AgentMemoryMemoryProvider/http] search query=%s top_k=%d filters=%s",
             redact_for_log(query),
             top_k,
             metadata_for_log(filters or {}),
@@ -3010,28 +3164,15 @@ class _HttpClient(_AgentMemoryClient):
             raise_on_error=True,
             request_headers=self._request_headers(),
         )
-        items = data.get("items") if isinstance(data, dict) else None
-        if not isinstance(items, list) or any(
-            not isinstance(item, dict) or not isinstance(item.get("content"), str) for item in items
-        ):
-            raise AgentMemoryClientError("Memory search returned an invalid response.")
-        return [
-            {
-                "item_id": it.get("unit_id", ""),
-                "content": it.get("content", ""),
-                "score": it.get("score", 0),
-                "is_credential": _is_credential_metadata(it.get("system_metadata")),
-            }
-            for it in items
-        ]
+        return search_items(data)
 
     async def list_semantic(self, scope) -> list[dict[str, Any]]:
-        """列出 scope 下已建索引的记忆单元（POST /v1/list）。
+        """列出 scope 下已建索引的记忆单元。
 
         [本地修改 2026-10-17] profile 工具下线后暂无调用方，保留备用。
         """
         payload = {"scope": self._scope_payload(scope)}
-        logger.info("[AgentMemoryMemoryProvider/http] POST /v1/list")
+        logger.info("[AgentMemoryMemoryProvider/http] list")
         data = await self._post_verb("list", payload)
         if not isinstance(data, dict):
             return []
@@ -3063,30 +3204,14 @@ class _HttpClient(_AgentMemoryClient):
             context.setdefault("extensions", {}).setdefault("coords", {})["team"] = team
         return context
 
-    @staticmethod
-    def _validated_units(verb: str, units: Any) -> list[dict]:
-        invalid = f"Memory {verb} returned invalid memory units."
-        if not isinstance(units, list):
-            raise AgentMemoryClientError(invalid)
-        for unit in units:
-            if not isinstance(unit, dict) or not isinstance(unit.get("id"), str) or not unit["id"]:
-                raise AgentMemoryClientError(invalid)
-            segments = unit.get("segments")
-            if not isinstance(segments, list) or not all(
-                isinstance(seg, dict) and isinstance(seg.get("content"), str) for seg in segments
-            ):
-                raise AgentMemoryClientError(invalid)
-        return units
-
-    @classmethod
-    def _unit_view(cls, unit: dict) -> dict[str, Any]:
-        """序列化 MemoryUnit → provider 统一视图（content 从 segments 重建）。"""
-        return {
-            "item_id": unit.get("id", ""),
-            "content": cls._content_view(unit),
-            "tier": unit.get("tier", ""),
-            "is_credential": _is_credential_metadata(unit.get("system_metadata")),
-        }
+    async def _read_dreaming_profile(self, scope: _Scope) -> str:
+        del scope
+        data = await self._post_verb(
+            "profile-summary-prefetch", {}, raise_on_error=True,
+            request_headers=self._request_headers(), track_health=False,
+        )
+        profile = data.get("body") if isinstance(data, dict) else None
+        return profile if isinstance(profile, str) else ""
 
     async def read_md_file(  # pylint: disable=too-many-arguments
         self, md_filename, scope, *, project="", line_range=None, team="", target=None
@@ -3107,7 +3232,7 @@ class _HttpClient(_AgentMemoryClient):
         if line_range is not None:
             payload["line_range"] = [line_range[0], line_range[1]]
         logger.info(
-            "[AgentMemoryMemoryProvider/http] POST /v1/read_md_file file=%s project=%s "
+            "[AgentMemoryMemoryProvider/http] read_md_file file=%s project=%s "
             "line_range=%s",
             md_filename,
             metadata_for_log(project or ""),
@@ -3117,7 +3242,7 @@ class _HttpClient(_AgentMemoryClient):
             "read_md_file", payload, raise_on_error=True,
             request_headers=self._request_headers(),
         )
-        return [self._unit_view(unit) for unit in self._validated_units("read_md_file", units)]
+        return [unit_view(unit) for unit in validated_units("read_md_file", units)]
 
     async def edit_md_file(  # pylint: disable=too-many-arguments
         self, md_filename, scope, old_text, new_text, *, project="", team="", target=None
@@ -3138,7 +3263,7 @@ class _HttpClient(_AgentMemoryClient):
             "new_text": new_text,
         }
         logger.info(
-            "[AgentMemoryMemoryProvider/http] POST /v1/edit_md_file file=%s project=%s "
+            "[AgentMemoryMemoryProvider/http] edit_md_file file=%s project=%s "
             "old_len=%d new_len=%d",
             md_filename,
             metadata_for_log(project or ""),
@@ -3149,14 +3274,14 @@ class _HttpClient(_AgentMemoryClient):
             "edit_md_file", payload, write=True, raise_on_error=True,
             request_headers=self._request_headers(),
         )
-        return [self._unit_view(unit) for unit in self._validated_units("edit_md_file", units)]
+        return [unit_view(unit) for unit in validated_units("edit_md_file", units)]
 
     async def evolve_extract(self, scope) -> None:
         """触发批量 EXTRACT。响应是裸 job_id 字符串（无信封）。"""
         payload = {"scope": self._scope_payload(scope), "mode": "extract"}
-        logger.info("[AgentMemoryMemoryProvider/http] POST /v1/evolve mode=extract")
+        logger.info("[AgentMemoryMemoryProvider/http] evolve mode=extract")
         job_id = await self._post_verb("evolve", payload, write=True)
-        logger.info("[AgentMemoryMemoryProvider/http] /v1/evolve -> job_id=%s", job_id)
+        logger.info("[AgentMemoryMemoryProvider/http] evolve -> job_id=%s", job_id)
 
     async def open_portal(self, scope=None, *, experience_space=None):
         self.portal_available = False
@@ -3223,7 +3348,7 @@ class _HttpClient(_AgentMemoryClient):
             "candidate": _experience_consolidation_candidate(),
         }
         logger.info(
-            "[AgentMemoryMemoryProvider/http] POST /v1/evolve experience_consolidate "
+            "[AgentMemoryMemoryProvider/http] evolve experience_consolidate "
             "dreaming=True interval=%s",
             interval,
         )
@@ -3315,9 +3440,9 @@ def _prepare_document_portal(
     return None
 
 
-def _assemble_sdk_runtime(config, store, owner, current_security=None):
+def _assemble_sdk_runtime(config, store, owner, current_security=None, *, consolidation_ready=None):
     if store is None:
-        return assemble_runtime(config=config)
+        return assemble_runtime(config=config, consolidation_ready=consolidation_ready)
 
     def authorize(security, operation):
         if security.auth.actor != owner:
@@ -3331,7 +3456,7 @@ def _assemble_sdk_runtime(config, store, owner, current_security=None):
 
     runtime = assemble_managed_runtime(
         config=config, store=store, llm_instances=document_llm_instances(config),
-        authorize=authorize,
+        authorize=authorize, consolidation_ready=consolidation_ready,
     )
     return runtime
 
@@ -3590,6 +3715,7 @@ class _InProcessClient(_AgentMemoryClient):
         config_overrides: dict[str, Any] | None = None,
         strict_close: bool = False,
         provision_author_key: bool = False,
+        schedule_document_memory: bool = False,
     ) -> None:
         if security_provider is None:
             # P1-2 fail-closed：进程内直连不再从业务 scope 自述身份。缺少可信身份
@@ -3612,6 +3738,8 @@ class _InProcessClient(_AgentMemoryClient):
             isinstance(experience_builder, dict)
             and "skill_files" in experience_builder.get("params", {})
         )
+        _, self._document_root, interval = _prepare_document_dreaming(config)
+        self._profile_activity = activity_for(self._document_root) if interval is not None else None
         # assemble_runtime 而非 assemble：保留 start/close 生命周期句柄——文档模式
         # （watch_document=true）下 start_background 起看门狗（监听 md 手改同步影子
         # 索引），close 释放 shadow sqlite。
@@ -3631,11 +3759,18 @@ class _InProcessClient(_AgentMemoryClient):
                     self.portal_location = setup.document.location
                 store = setup.open_overlay()
             owner = deepcopy(security_provider().auth.actor) if store is not None else None
-            self._runtime = _assemble_sdk_runtime(config, store, owner, security_provider)
+            ready = self._profile_activity.ready if self._profile_activity is not None else None
+            self._runtime = _assemble_sdk_runtime(
+                config, store, owner, security_provider, consolidation_ready=ready,
+            )
         except BaseException:
             self._portal_claim.close()
             raise
         self._api = self._runtime.api
+        self._memory_background = (
+            MemoryBackground(self._document_root, self, interval)
+            if schedule_document_memory and interval is not None else None
+        )
 
     @property
     def runtime(self) -> Any:
@@ -3770,6 +3905,7 @@ class _InProcessClient(_AgentMemoryClient):
             session=getattr(scope, "session", ""),
         )
 
+    @track_memory_operation
     async def add(
         self, content, scope, *, tags=None, system_metadata=None, user_metadata=None,
     ) -> _AddResult | None:
@@ -3795,6 +3931,7 @@ class _InProcessClient(_AgentMemoryClient):
                 type(exc).__name__,
             )
             return None
+        await self.register_memory_consolidation(api_scope)
         if not units:
             return _AddResult(item_id=None)
         unit = units[0]
@@ -3874,6 +4011,7 @@ class _InProcessClient(_AgentMemoryClient):
             tier=getattr(getattr(first_unit, "tier", None), "value", ""),
         )
 
+    @track_memory_operation
     async def search(self, query, scope, *, top_k=10, filters=None) -> list[dict[str, Any]]:
         api_scope = self._to_api_scope(scope)
         try:
@@ -3910,6 +4048,7 @@ class _InProcessClient(_AgentMemoryClient):
             for it in result.items
         ]
 
+    @track_memory_operation
     async def list_semantic(self, scope) -> list[dict[str, Any]]:
         """列出 scope 下已建索引的记忆单元（MemoryAPI.list，同步方法须 to_thread）。
 
@@ -3946,6 +4085,16 @@ class _InProcessClient(_AgentMemoryClient):
             extensions.setdefault("coords", {})["team"] = team
         return Context(scope=api_scope, extensions=extensions)
 
+    @track_memory_operation
+    async def _read_dreaming_profile(self, scope: _Scope) -> str:
+        owner = ApiScope(org=scope.org, space=scope.space, user=scope.user)
+        snapshot = await asyncio.to_thread(
+            self._api.read_md_file, Context(scope=owner), "user_profile.md",
+            whole_document=True, security=self._request_security(),
+        )
+        return snapshot["body"]
+
+    @track_memory_operation
     async def read_md_file(  # pylint: disable=too-many-arguments
         self, md_filename, scope, *, project="", line_range=None, team="", target=None
     ) -> list[dict[str, Any]] | None:
@@ -3975,6 +4124,7 @@ class _InProcessClient(_AgentMemoryClient):
             for unit in units
         ]
 
+    @track_memory_operation
     async def edit_md_file(  # pylint: disable=too-many-arguments
         self, md_filename, scope, old_text, new_text, *, project="", team="", target=None
     ) -> list[dict[str, Any]] | None:
@@ -4128,6 +4278,14 @@ class _InProcessClient(_AgentMemoryClient):
             ready=ready,
         )
 
+    async def register_memory_consolidation(self, scope) -> None:
+        background = background_for(self._document_root) or self._memory_background
+        if background is not None:
+            try:
+                await background.register(self._to_api_scope(scope), self._security())
+            except Exception as exc:
+                logger.warning("Memory consolidation registration failed: %s", type(exc).__name__)
+
     async def close(self) -> None:
         # 停看门狗/释放 shadow sqlite（文档模式），幂等；runtime.close 是同步方法。
         runtime = self._runtime
@@ -4157,22 +4315,62 @@ def _load_yaml(path):
         return yaml.safe_load(f)
 
 
-__all__ = ["AgentMemoryMemoryProvider", "OperationWaitTimeout"]
+_LOCAL_TASK_OPERATIONS = {
+    "find": {"query"},
+    "get": {"task_id"},
+    "create": {"title", "description"},
+    "bind": {"task_id"},
+    "unbind": {"task_id"},
+}
+
+_LOCAL_TASK_TOOL = {
+    "name": "agent_memory_continuity_task",
+    "description": (
+        "Find, view, create, bind or unbind tasks in the current memory project. "
+        "Use find with query to search by description, or omit query for current bindings. "
+        "Confirm the target with the user before binding. Unbind the task the user selected."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "request": {
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": list(_LOCAL_TASK_OPERATIONS)},
+                    **{
+                        field: {"type": "string"}
+                        for field in ("query", "task_id", "title", "description")
+                    },
+                },
+                "required": ["operation"],
+                "additionalProperties": False,
+            }
+        },
+        "required": ["request"],
+        "additionalProperties": False,
+    },
+}
+
+
+__all__ = ["AgentMemoryMemoryProvider", "LocalCollectiveMembership", "OperationWaitTimeout"]
 
 
 class _LocalClient(_HttpClient):
-    """Local service connection: discovery + install token + hook endpoints (F17 D6).
+    """Use the local service's scene and hook endpoints with an install token.
 
-    Scope payload is the SDK five-dimension mapping: the service authorizes the install
-    principal directly, so no identity rewriting happens here.
+    Scene requests use the installed principal and project returned by the service.
     """
 
     def __init__(self, install_id: str) -> None:
         base_url = "http://127.0.0.1:0"  # 占位：真实端口在 initialize() 里由发现文件解析
         super().__init__(base_url)
         self._install_id = install_id
+        self._lease_id = f"{install_id}:{uuid.uuid4().hex}"
         self._service = None
         self._turn_id = ""
+        self._actor: dict[str, str] = {}
+        self._project = ""
+        self._connector_id = ""
         self.portal_available = False
         # 由 base 建立；在 __init__ 里重申初值，避免 initialize/close 之外首次赋值
         self._base_url = base_url
@@ -4183,15 +4381,33 @@ class _LocalClient(_HttpClient):
         from jiuwen_memory_entry.local.discovery import ensure_service
         from jiuwen_memory_entry.local.home import resolve_home
 
+        if self._http is not None:
+            await super().close()
         home = resolve_home()
         token_path = home.installs_dir / self._install_id / "token"
         token = (await asyncio.to_thread(token_path.read_text, encoding="utf-8")).strip()
         discovery = await asyncio.to_thread(ensure_service, home)
         self._base_url = f"http://127.0.0.1:{discovery.port}"
         self._service = ServiceClient(discovery, token)
-        self._is_initialized = True
+        status = await asyncio.to_thread(self._service.status)
+        self._actor = status["actor"]
+        self._project = status["project"]
+        self._connector_id = status.get("connector_id", "")
+        self._api_key = token
+        await super().initialize()
+        self.collective_document = bool(status.get("collective_document"))
 
     def _scope_payload(self, scope) -> dict[str, Any]:
+        if self._actor:
+            return {
+                "org": self._actor["org"],
+                "space": self._actor["space"] or self._project,
+                "user": self._actor["user"],
+                "agent": self._actor["agent"] or getattr(scope, "agent", ""),
+                "session": self._actor["session"] or (
+                    "" if self._request_coordinates() else getattr(scope, "session", "")
+                ),
+            }
         return {
             "org": getattr(scope, "org", ""),
             "space": getattr(scope, "space", ""),
@@ -4199,6 +4415,82 @@ class _LocalClient(_HttpClient):
             "agent": getattr(scope, "agent", ""),
             "session": getattr(scope, "session", ""),
         }
+
+    def _request_scope(self, scope):
+        return self._scope_payload(scope)
+
+    def _request_headers(self) -> dict[str, str]:
+        coordinates = self._request_coordinates()
+        return {COLLECTIVE_CONTEXT_HEADER: json.dumps(coordinates)} if coordinates else {}
+
+    async def task_for_session(self, request, session_id: str) -> dict:
+        """Use the installed project and the host's session for task operations."""
+        if not isinstance(request, dict) or not isinstance(request.get("operation"), str):
+            raise ValidationError("task operation is required")
+        operation = request["operation"]
+        fields = _LOCAL_TASK_OPERATIONS.get(operation)
+        if fields is None or request.keys() - fields - {"operation"}:
+            raise ValidationError("unsupported Local task operation or arguments")
+        if any(not isinstance(value, str) for value in request.values()):
+            raise ValidationError("task tool arguments must be strings")
+        if not self._project or not self._connector_id or not session_id:
+            raise ValidationError("a connected Swarm installation and session are required")
+        scope = {"org": self._actor["org"], "space": self._project}
+        context = {"connector_id": self._connector_id, "context_id": session_id}
+        task = {key: value.strip() for key, value in request.items()}
+        if operation == "find" and not task.get("query"):
+            task.update(context)
+        if operation in {"bind", "unbind"}:
+            current = await self.continuity_call(
+                "continuity_task",
+                {
+                    "scope": scope,
+                    "request": {"operation": "get", "task_id": task.get("task_id", "")},
+                },
+            )
+            if "revision" not in current:
+                return current
+            task["expected_revision"] = current["revision"]
+            bindings = []
+            for binding in current.get("bindings", []):
+                if binding.get("active") and all(
+                    binding.get(key) == value for key, value in context.items()
+                ):
+                    bindings.append(binding)
+            if operation == "bind":
+                if len(bindings) == 1:
+                    return {
+                        "task_id": task["task_id"],
+                        "revision": current["revision"],
+                        "task": current,
+                    }
+                if bindings:
+                    raise ValidationError("the session already has multiple bindings to this task")
+                task.update(context)
+            else:
+                if len(bindings) != 1:
+                    raise ValidationError("no unique active task binding for this session")
+                task["binding_id"] = bindings[0]["binding_id"]
+        if operation in {"create", "bind", "unbind"}:
+            task["request_id"] = uuid.uuid4().hex
+        return await self.continuity_call("continuity_task", {"scope": scope, "request": task})
+
+    @property
+    def collective_owner(self) -> tuple[str, str, str]:
+        return self._actor.get("org", ""), self._project, self._actor.get("user", "")
+
+    async def _collective_admin_request(self, verb, dimension, fields, admin_identity, *, org=None):
+        status, result = await self._local_post(
+            "/local/swarm/collective",
+            {
+                "verb": verb,
+                "dimension": asdict(dimension) if dimension is not None else None,
+                **fields,
+            },
+        )
+        if status != 200:
+            raise AgentMemoryClientError(f"Local collective operation rejected: HTTP {status}")
+        return result
 
     async def _local_post(self, path: str, payload: dict) -> tuple[int, dict]:
         if self._service is None:
@@ -4214,30 +4506,52 @@ class _LocalClient(_HttpClient):
         top_k: int,
         event_id: str = "",
         session_id: str = "",
+        scene: dict | None = None,
     ) -> str:
-        self._turn_id = event_id or uuid.uuid4().hex
+        host_session_id = session_id or self._install_id
+        turn_id = event_id.strip() or uuid.uuid4().hex
+        if scene is None:
+            self._turn_id = turn_id
         status, body = await self._local_post(
             "/local/hook/recall",
             {
-                "host_session_id": session_id or self._install_id,
-                "turn_id": self._turn_id,
+                "host_session_id": host_session_id,
+                "turn_id": turn_id,
                 "prompt": query,
                 "project": project,
                 "duty": duty,
                 "top_k": top_k,
+                **({"scene": scene} if scene is not None else {}),
             },
         )
         if status != 200:
+            if scene is not None:
+                return ""
             return json.dumps(
                 {"items": [], "gaps": [{"code": "local_unavailable", "blocking": False}],
                  "paths": [], "errors": []},
                 ensure_ascii=False,
             )
-        return json.dumps(body.get("view") or {}, ensure_ascii=False)
+        view = body.get("view") or {}
+        if body.get("candidates"):
+            return json.dumps(body, ensure_ascii=False)
+        if scene is not None and "text" in view:
+            return str(view["text"])
+        if scene is not None and not view:
+            if body.get("status") in {"need_selection", "need_project"}:
+                return json.dumps(body, ensure_ascii=False)
+            return str(body.get("notice") or "")
+        return json.dumps(view, ensure_ascii=False)
 
     async def sync_turn_local(
-        self, user_msg: str, assistant_msg: str, *, event_id: str = "", session_id: str = ""
+        self, user_msg: str, assistant_msg: str, *, event_id: str = "", session_id: str = "",
+        project: str = "", scene_project: str | None = None, sources: list[dict] | None = None,
     ) -> dict | None:
+        host_session_id = session_id or self._install_id
+        event_id = event_id.strip()
+        if scene_project is not None and not event_id:
+            logger.info("[continuity.local.no_turn] scene capture requires a stable event_id")
+            return {"status": "not_written", "reason": "scene capture requires a stable event_id"}
         turn_id = event_id or self._turn_id
         if not turn_id:
             logger.info("[continuity.local.no_turn] no stable turn id; turn not written")
@@ -4245,25 +4559,28 @@ class _LocalClient(_HttpClient):
         status, body = await self._local_post(
             "/local/hook/capture",
             {
-                "host_session_id": session_id or self._install_id,
+                "host_session_id": host_session_id,
                 "turn_id": turn_id,
                 "prompt": user_msg,
                 "answer": assistant_msg,
+                **({"project": project} if project else {}),
+                **({"sources": sources} if sources is not None else {}),
             },
         )
-        self._turn_id = ""
+        if scene_project is None:
+            self._turn_id = ""
         if status != 200:
             return {"status": "unconfirmed", "reason": f"HTTP {status}"}
         return body
 
     def lease(self) -> None:
         if self._service is not None:
-            self._service.lease(self._install_id)
+            self._service.lease(self._lease_id)
 
     def release(self) -> None:
         if self._service is not None:
-            self._service.release(self._install_id)
+            self._service.release(self._lease_id)
 
     async def close(self) -> None:
         self._service = None
-        self._is_initialized = False
+        await super().close()

@@ -10,7 +10,8 @@ from __future__ import annotations
 import asyncio
 import secrets
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 
 from jiuwen_memory.api.memory_api import MemoryAPI
 from jiuwen_memory.common.audit import AuditLogger
@@ -30,6 +31,8 @@ from jiuwen_memory.common.security.capabilities import (
     validate_authorization_capabilities,
 )
 from jiuwen_memory.common.security.protection.workload_guard import WorkloadGuard
+from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.construction.evolver_impl.user_profile_summary import UserProfileSummary
 from jiuwen_memory.construction.router import EMPTY_ROUTE_TABLE, Router, RouteTable
 from jiuwen_memory.control import collective
 from jiuwen_memory.control.application import (
@@ -62,9 +65,13 @@ from .local_support import (
 )
 from .md_ops import MdOpsMixin
 from .pep_ops import PepOpsMixin
+from .profile_ops import ProfileOpsMixin
 from .query_ops import QueryOpsMixin
 from .space_ops import SpaceOpsMixin
 from .write_ops import WriteOpsMixin
+
+if TYPE_CHECKING:
+    from .space_maintenance import SpaceMaintenancePort
 
 __all__ = ["LocalMemoryAPI", "_first_family_predicate", "_resolve_space_owner"]
 
@@ -75,6 +82,7 @@ class LocalMemoryAPI(
     HumanViewOpsMixin,
     WriteOpsMixin,
     QueryOpsMixin,
+    ProfileOpsMixin,
     MdOpsMixin,
     AdminOpsMixin,
     SpaceOpsMixin,
@@ -108,6 +116,9 @@ class LocalMemoryAPI(
         authorizer: Authorizer | None = None,
         credential_registry: CredentialStatusRegistry | None = None,
         document_mode: bool = False,
+        consolidation_ready: Callable[[Scope], Awaitable[bool]] | None = None,
+        profile_summary: UserProfileSummary | None = None,
+        profile_unavailable_reason: str = "Profile summary requires document memory",
         continuity: Continuity | None = None,
         continuity_connectors: dict | None = None,
         privacy=None,
@@ -117,6 +128,7 @@ class LocalMemoryAPI(
         collective_members=None,
         collective_dedup=None,
         collective_extractor=None,
+        dreaming_registry_kv=None,
     ) -> None:
         if audit_integrity_provider is not None and audit_verify_guard is None:
             raise ValidationError(
@@ -130,6 +142,7 @@ class LocalMemoryAPI(
         self._continuity_connectors = (
             continuity_connectors if continuity_connectors is not None else {}
         )
+        self._video_resources = None
         self._engine = engine
         self._privacy = privacy
         self._init_human_view()
@@ -172,6 +185,8 @@ class LocalMemoryAPI(
         self._collective_members = collective_members
         self._collective_dedup = collective_dedup
         self._collective_extractor = collective_extractor
+        self._profile_summary = profile_summary
+        self._profile_unavailable_reason = profile_unavailable_reason
         self._orchestrator = orchestrator
         self._executor = executor
         self._merge_extract_default = bool(merge_extract_default)
@@ -189,14 +204,16 @@ class LocalMemoryAPI(
         # fan-out 逐桶裁决都在 API 层——Engine / EvolveJob 是纯执行件。须在全部
         # 组件装配完成后创建（它反向引用本 API 的鉴权组件、Engine 与 Scheduler）。
         self._dreaming = DreamingCoordinator(
-            registry=DreamingRegistry(engine.kv, lock=dreaming_lock),
+            registry=DreamingRegistry(dreaming_registry_kv or engine.kv, lock=dreaming_lock),
+            consolidation_ready=consolidation_ready,
+            summary=self._summarize_profile if profile_summary is not None else None,
             scheduler=scheduler,
             commands=self._commands,
             authorize=self._authorize,
             ensure_space_writable=self._ensure_space_writable,
             scope_supplier=engine.candidate_scopes,
             mode_scope_supplier=engine.candidate_scopes_for_mode,
-            mode_validator=engine.validate_evolve_mode,
+            mode_validator=self._validate_profile_evolve_mode,
             standby=dreaming_standby,
         )
         # 部署配置的经验缺省落点（globals.experience 的 default_space，v3 §2）。
@@ -204,6 +221,12 @@ class LocalMemoryAPI(
         # （见 WriteOpsMixin._authorize_experience_space）；own 时落点就是写入
         # 落点，已由现有逻辑校验，鉴权逻辑空过。
         self._experience_default_space = str(experience_default_space or "own").strip()
+
+    def space_maintenance_capability(self) -> SpaceMaintenancePort:
+        """Build the maintenance port without exposing internal space components."""
+        from .space_maintenance import LocalSpaceMaintenance
+
+        return LocalSpaceMaintenance(self._space, self._invalidate_space_facts)
 
     @property
     def receipt_epoch(self) -> str:
@@ -249,6 +272,10 @@ class LocalMemoryAPI(
             raise ValidationError("显式 authorizer 不得关闭已配置 router 的空间治理")
         self._authorizer = authorizer
         self._require_grant_management = management_required
+
+    @property
+    def video_resources(self):
+        return self._video_resources
 
     def close(self) -> None:
         """增量 CloseableSecurityCapability：纯 API 句柄也委托其装配根释放资源。"""

@@ -29,12 +29,18 @@ from jiuwen_memory_entry.local.discovery import (
     live_discovery,
     read_discovery,
 )
-from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home, resolve_home
+from jiuwen_memory_entry.local.home import (
+    DEFAULT_MODEL,
+    MemoryHome,
+    ModelSettings,
+    default_document_root,
+    init_home,
+    resolve_home,
+)
 from jiuwen_memory_entry.local.hosts.registry import HOOK_HOSTS, HOST_NAMES, HOSTS, SYNC_HOSTS
-from jiuwen_memory_entry.local.install import connect, disconnect
+from jiuwen_memory_entry.local.install import CAPTURES, connect, disconnect
 
 _BUILDERS: dict[str, Callable[[argparse.ArgumentParser], None]] = {}
-_DEFAULT_DOCUMENT_ROOT = Path.home() / "Documents" / "jiuwen-memory"
 _STATUS_STOP_TIMEOUT = 30.0
 
 
@@ -74,6 +80,16 @@ def _not_initialized(home: MemoryHome) -> int:
     return 1
 
 
+def _run_portal(args) -> int:
+    from jiuwen_memory_entry.local.portal_agents import operator_url
+
+    home = _home(args)
+    if not home.service_config.is_file():
+        return _not_initialized(home)
+    _out(operator_url(home))
+    return 0
+
+
 # -- init ------------------------------------------------------------------- #
 
 
@@ -81,23 +97,23 @@ def _init_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--home", help="data directory (defaults to JIUWEN_MEMORY_HOME)")
     parser.add_argument(
         "--document-root",
-        default=str(_DEFAULT_DOCUMENT_ROOT),
+        default=str(default_document_root()),
         help="Markdown document directory owned by the service",
     )
     parser.add_argument("--org", default="local")
     parser.add_argument("--space", default="default")
-    parser.add_argument("--llm-base-url", default="https://api.deepseek.com")
-    parser.add_argument("--llm-model", default="deepseek-v4-pro")
+    parser.add_argument("--llm-base-url", default=DEFAULT_MODEL.llm_base_url)
+    parser.add_argument("--llm-model", default=DEFAULT_MODEL.llm_model)
     parser.add_argument(
         "--llm-api-key-ref",
-        default="env:JIUWEN_MEMORY_LLM_API_KEY",
+        default=DEFAULT_MODEL.llm_api_key_ref,
         help="environment reference such as env:NAME (never the key itself)",
     )
-    parser.add_argument("--embedder-base-url", default="https://api.siliconflow.cn/v1")
-    parser.add_argument("--embedder-model", default="BAAI/bge-m3")
+    parser.add_argument("--embedder-base-url", default=DEFAULT_MODEL.embedder_base_url)
+    parser.add_argument("--embedder-model", default=DEFAULT_MODEL.embedder_model)
     parser.add_argument(
         "--embedder-api-key-ref",
-        default="env:JIUWEN_MEMORY_EMBED_API_KEY",
+        default=DEFAULT_MODEL.embedder_api_key_ref,
         help="environment reference such as env:NAME (never the key itself)",
     )
     parser.add_argument("--force", action="store_true", help="overwrite an existing configuration")
@@ -287,7 +303,10 @@ def _connect_parser(parser: argparse.ArgumentParser) -> None:
         "host", choices=HOST_NAMES
     )
     parser.add_argument("--home")
-    parser.add_argument("--capture", choices=("off", "task"), default=None)
+    parser.add_argument(
+        "--capture", choices=CAPTURES, default=None,
+        help="automatic write policy; for JiuwenSwarm use the memory plugin switch",
+    )
     parser.add_argument("--project")
     parser.add_argument("--org")
     parser.add_argument("--profile", default="")
@@ -300,12 +319,15 @@ def _connect_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--yes",
         action="store_true",
-        help="accept capture=task and plugin/hook prompts without interaction",
+        help="accept automatic capture and plugin/hook prompts without interaction",
     )
 
 
 def _run_connect(args) -> int:
-    from jiuwen_memory_entry.local.install import select_install
+    from jiuwen_memory_entry.local.install import (
+        InstanceRef,
+        select_installation,
+    )
 
     home = _home(args)
     if not home.service_config.exists():
@@ -322,17 +344,20 @@ def _run_connect(args) -> int:
             return 3
     capture = args.capture
     if capture is None:
-        existing = select_install(
-            home, args.host,
-            profile=args.profile or None,
-            edition=args.edition or None,
+        detected = HOSTS[args.host].instance(
+            profile=args.profile,
+            edition=args.edition,
+            scope=args.scope,
+            project_root=args.project_root,
         )
-        capture = existing.capture if existing is not None else "task"
+        existing = select_installation(home, args.host, instance=InstanceRef(args.host, **detected))
+        if existing is not None:
+            capture = existing.capture
     args.capture = capture
     result = connect(
         home,
         args.host,
-        capture=capture,
+        capture=args.capture,
         project=args.project,
         org=args.org,
         hooks=args.hooks,
@@ -347,7 +372,7 @@ def _run_connect(args) -> int:
 
 
 def _connect_confirm(args):
-    """Non-interactive capture=off runs unattended; capture=task still needs --yes."""
+    """Non-interactive automatic capture requires --yes."""
     if args.yes:
         return _auto_confirm
     if args.capture == "off" and not sys.stdin.isatty():
@@ -867,11 +892,11 @@ def _scan_consent(extra_dirs: Sequence[str], depth: int) -> str:
     lines.extend(f"  {path} (user-added)" for path in extra_dirs)
     if extra_dirs:
         lines.append(f"user-added directories are descended at most {depth} levels")
-    lines.extend(
-        (
-            "only paths are checked (stat and directory listing); no file content is read",
-            "found instances are connected automatically, and so are instances that appear later",
-        )
+    lines.append("in user directories only paths are checked, including names of files and folders")
+    if sys.platform == "win32":
+        lines.append("Windows also checks desktop install registrations and product manifests")
+    lines.append(
+        "found instances are connected automatically, and so are instances that appear later"
     )
     return "\n".join(lines)
 
@@ -945,6 +970,11 @@ def _scan_run(home: MemoryHome, args) -> int:
     if args.background:
         apply_host_homes(grant)
     report = probe_all(grant)
+    can_save_snapshot = not args.background or grant.auto_connect
+    if not args.dry_run and can_save_snapshot:
+        from jiuwen_memory_entry.local.portal_catalog import save_snapshot, scan_snapshot
+
+        save_snapshot(home, scan_snapshot(report))
     found = candidates(home, report, grant, persist=not args.dry_run)
     listed = [result for result in report.results if result.state != "found"]
     _out(f"scan: {len(found)} instance(s) to connect, {len(listed)} only listed")
@@ -1355,7 +1385,7 @@ def _run_migrate(args) -> int:
     try:
         plan = plan_migration(Path(args.config), actor_export=args.actor_from_host)
         report = apply_migration(
-            home, plan, confirm=_confirm_capture if not args.yes else (lambda _text: True)
+            home, plan, confirm=_auto_confirm if args.yes else _confirm_capture
         )
     except MigrationError as exc:
         _err(f"migrate failed: {exc}")
@@ -1413,6 +1443,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("init", help="create the data directory and service.yaml")
     _init_parser(init)
+    portal = sub.add_parser("portal", help="print a one-time local management Portal URL")
+    portal.add_argument("--home")
     service = sub.add_parser("service", help="start/stop/status/install the resident service")
     _service_parser(service)
     connect_parser = sub.add_parser(
@@ -1466,6 +1498,7 @@ def main(argv: list[str] | None = None) -> int:
     _pending_sync_hint(args)
     handlers = {
         "init": _run_init,
+        "portal": _run_portal,
         "service": _run_service,
         "connect": _run_connect,
         "disconnect": _run_disconnect,

@@ -653,7 +653,7 @@ fs_store:
 
 | `target` | 实现类 | 功能 | 启用参数 | 主要可选参数 |
 |---|---|---|---|---|
-| `elasticsearch` | `ElasticsearchEntityStore` | 实体 hash 精确反查、MemoryUnit 关联反查和批量变更 | `hosts` 或 `endpoint`；未配时 builder 返回 `None`，实体链路静默关闭 | `index`、`username`、`password`、`timeout`、`list_limit`、`number_of_shards`、`number_of_replicas`、`ssl_verify`、`ssl_ca_cert` |
+| `elasticsearch` | `ElasticsearchEntityStore` | 实体 hash 精确反查、MemoryUnit 关联反查和批量变更 | `hosts` 或 `endpoint`；未配时 builder 返回 `None`，实体链路静默关闭 | `index`、`username`、`password`、`timeout`、`list_limit`、`number_of_shards`、`number_of_replicas`、`refresh_interval`（正整数时长 `ms`/`s`/`m`/`h`，须短于 `timeout`，默认沿用 ES `1s`；与分片/副本数一样仅在新建索引时生效）、`ssl_verify`、`ssl_ca_cert` |
 
 ```yaml
 globals:

@@ -50,6 +50,7 @@ from jiuwen_memory.common.normalizer.base import LocalMediaPreflight
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
 from jiuwen_memory.common.type_def import (
     ISOLATED_MEMORY_TYPES,
+    SYSTEM_T_VALID_KEY,
     CandidateSource,
     Context,
     FilterExpr,
@@ -64,7 +65,7 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.config.document_flag import resolve_index_builder_default
 from jiuwen_memory.construction import EvolveMode
 from jiuwen_memory.construction.classifier import Classifier, ClassifierProducer
-from jiuwen_memory.construction.evolver import Evolver, EvolverProducer
+from jiuwen_memory.construction.evolver import Evolver, EvolverProducer, ProfileSummaryOperation
 from jiuwen_memory.construction.index_builder import (
     IndexBuilder,
     IndexBuilderProducer,
@@ -291,6 +292,10 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         读写（注册表 key 非 MemoryUnit）；MemoryUnit 读取经 ``_domain_store``。
         """
         return self._kv
+
+    @property
+    def document_store(self) -> DomainStore:
+        return self._domain_store
 
     def candidate_scopes(self) -> list[Scope]:
         """返回演进候选数据面中已有记忆的作用域（对齐 CloudEngine，经 DomainStore）。
@@ -593,7 +598,8 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         contexts: list[PermissionContext] = []
         for scope in scopes:
             for unit in self._list_units(scope):
-                self._ensure_unit_scope(unit, scope)
+                if unit.scope != scope:
+                    raise ValidationError("Batch update candidate scope mismatch")
                 # 仅匹配 ACTIVE 态：SUPERSEDED 历史版本不应参与批量更新（Issue #8）
                 if unit.lifecycle != LifecycleState.ACTIVE:
                     continue
@@ -690,6 +696,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         else:  # SUPERSEDE：新 id、记版本链，旧版标记 superseded
             if patch.t_valid is None:
                 new.temporal.t_valid = _now()
+                new.system_metadata[SYSTEM_T_VALID_KEY] = "true"
             self._supersede_unit(
                 scope,
                 old,
@@ -935,6 +942,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         candidate: CandidateSource | dict | None = None,
         buckets: list[Scope] | None = None,
         denied_scopes: list[str] | None = None,
+        summarize_profile: ProfileSummaryOperation | None = None,
     ) -> str | None:
         if self._job_factory is None:
             raise RuntimeError(
@@ -963,6 +971,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             retriever=self._retriever,
             buckets=buckets,
             denied_scopes=denied_scopes,
+            summarize_profile=summarize_profile,
         )
 
     async def admin_get(self, key: str) -> str:  # 由 API 层直达 PolicyManager

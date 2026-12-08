@@ -22,6 +22,8 @@ memory_api:
     vector_enabled: true        # 向量索引 + 向量召回路（Milvus）
     graph_enabled: false        # 不启用图召回路
     rerank_enabled: true        # 披露前精排（本地 bge reranker）
+    content_pack_enabled: false # Top-K 后置内容打包总开关（默认关闭；算子实现与参数见下方 content_packer 段；
+                                # 禁止删条仅请求级：经 search Context.extensions["content_pack_keep_count"]）
     entity_enabled: false       # 实体关联链路总开关：写入侧 HybridIndexBuilder 建实体反向索引、
                                 # 召回侧 KeywordRecaller 经 manager 的 ENTITY 端口做 L2 实体扩展。
                                 # 设 true 生效；false 时两侧消费方均跳过（端口仍会被 manager
@@ -145,6 +147,26 @@ memory_api:
         tokenizer: default
         embedder: default
         llm: { target: echo }
+
+  # content_packer：可插拔 Top-K 后置内容打包算子（cut_to_top_k 之后、Discloser 之前）。
+  # target 默认 default（即 AdaptiveContentPacker，别名 adaptive）；自定义实现经
+  # @ContentPackerProducer.register("<target>") 注册后在此切换 target 即可生效。
+  # 是否启用由 globals.content_pack_enabled（或单次 RetrievalQuery.content_pack）控制。
+  content_packer:
+    default:
+      target: default
+      params:
+        budget_ratio: 0.8
+        strategy: auto
+        role_compact_max_items: 10
+        telegraph_max_items: 20
+        w_rel: 0.45
+        w_question: 0.50
+        w_recency: 0.0
+        w_entity: 0.0
+        w_cost: 0.05
+        recency_tau_days: 30.0
+        dup_coverage: 0.8
 
   # scheduler：生产档显式装配 async_timer（默认 in_process 不支持周期任务，
   # dreaming 注册会 fail fast 拒绝）。async_timer 自带私有后台事件循环——

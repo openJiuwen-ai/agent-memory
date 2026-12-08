@@ -21,13 +21,12 @@ pytestmark = pytest.mark.integration
 CONFIG = Path(__file__).resolve().parents[3] / "examples/security/privacy-api-key.yml"
 
 
-@pytest.fixture
-def api_key_privacy(tmp_path, monkeypatch):
+def _serve_api_key_privacy(state_dir, monkeypatch):
     root_key = secrets.token_urlsafe(32)
     invites = {name: secrets.token_urlsafe(32) for name in ("alice", "bob")}
     monkeypatch.setenv("AGENT_MEMORY_ROOT_API_KEY", root_key)
     monkeypatch.setenv("JIUWEN_PRIVACY_MASTER_KEY", secrets.token_hex(32))
-    monkeypatch.setenv("JIUWEN_PRIVACY_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("JIUWEN_PRIVACY_STATE_DIR", str(state_dir))
     for name, invite in invites.items():
         monkeypatch.setenv(
             f"JIUWEN_PRIVACY_{name.upper()}_INVITE_SHA256",
@@ -38,7 +37,7 @@ def api_key_privacy(tmp_path, monkeypatch):
     origin = f"http://localhost:{httpd.server_port}"
     service, worker = None, None
 
-    def request(path, payload=None, *, key=None, cookie=None):
+    def http_request(path, payload=None, *, key=None, cookie=None):
         connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
         try:
             headers = {"Host": f"localhost:{httpd.server_port}"}
@@ -77,17 +76,19 @@ def api_key_privacy(tmp_path, monkeypatch):
                 "passkey": VirtualPasskey(origin=origin),
             }
         httpd.RequestHandlerClass = service.handler_cls()
-        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker = threading.Thread(
+            target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True,
+        )
         worker.start()
         for name, user in users.items():
-            status, headers, _ = request("/security/privacy")
+            status, headers, _ = http_request("/security/privacy")
             assert status == 200
             user["cookie"] = headers["Set-Cookie"].split(";", 1)[0]
-            status, _, start = request(
+            status, _, start = http_request(
                 "/security/privacy/begin", {"invite": invites[name]}, cookie=user["cookie"]
             )
             assert status == 200
-            status, _, result = request(
+            status, _, result = http_request(
                 "/security/privacy/finish",
                 {
                     "challenge_id": start["challenge_id"],
@@ -96,7 +97,7 @@ def api_key_privacy(tmp_path, monkeypatch):
                 cookie=user["cookie"],
             )
             assert status == 200 and result["enrolled"]
-        yield request, users
+        yield http_request, users
     finally:
         if worker is not None:
             httpd.shutdown()
@@ -104,6 +105,18 @@ def api_key_privacy(tmp_path, monkeypatch):
         httpd.server_close()
         if service is not None:
             service.close(wait=True)
+
+
+@pytest.fixture(scope="module")
+def api_key_privacy(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        yield from _serve_api_key_privacy(tmp_path_factory.mktemp("privacy-owners"), monkeypatch)
+
+
+@pytest.fixture
+def cross_user_api_key_privacy(tmp_path, monkeypatch):
+    """Give the cross-user checks a fresh authentication budget."""
+    yield from _serve_api_key_privacy(tmp_path, monkeypatch)
 
 
 def _write(request, user):
@@ -162,8 +175,8 @@ def test_user_can_disclose_own_memory_but_get_and_search_stay_redacted(api_key_p
         assert "13800138000" not in encoded and f"{name}-guide-secret" not in encoded
 
 
-def test_valid_bob_passkey_cannot_disclose_alice_memory(api_key_privacy):
-    request, users = api_key_privacy
+def test_valid_bob_passkey_cannot_disclose_alice_memory(cross_user_api_key_privacy):
+    request, users = cross_user_api_key_privacy
     alice, bob = users["alice"], users["bob"]
     alice_unit, alice_text = _write(request, alice)
     bob_unit, bob_text = _write(request, bob)

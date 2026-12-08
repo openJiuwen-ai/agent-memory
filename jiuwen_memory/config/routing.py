@@ -294,6 +294,9 @@ class RoutingVectorStore(VectorStore):
     def update(self, scope: Scope, records: list[VectorRecord]) -> None:
         self._router.get().update(scope, records)
 
+    def upsert(self, scope: Scope, records: list[VectorRecord]) -> None:
+        self._router.get().upsert(scope, records)
+
     def delete(self, scope: Scope, ids: list[str]) -> None:
         self._router.get().delete(scope, ids)
 

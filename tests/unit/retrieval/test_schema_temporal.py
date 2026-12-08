@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Lock
 from time import perf_counter, sleep
 from types import SimpleNamespace
@@ -1739,3 +1741,43 @@ def test_query_and_extractor_agree_on_year_month_window(text: str) -> None:
     result = SchemaTimeExtractor(now=lambda: _YEAR_MONTH_NOW).extract(text)
 
     assert (result.start, result.end) == (lo, hi)
+
+
+@pytest.mark.unit
+def test_extractor_llm_preserves_exact_current_time_for_relative_window() -> None:
+    """启用 LLM 时间抽取时，必须传递真实当前时间，不得截断秒级精度导致相对时间窗漂移。"""
+    now = datetime(2026, 12, 7, 14, 30, 58, 987654, tzinfo=UTC)
+    seen_prompts: list[str] = []
+
+    class _RelativeSecondsLLM:
+        @staticmethod
+        def generate(prompt: str, **_kwargs) -> str:
+            seen_prompts.append(prompt)
+            match = re.search(
+                r"Current UTC time \(for resolving relative expressions\):\s*(\S+)",
+                prompt,
+            )
+            assert match is not None, "prompt 缺少 Current UTC time"
+            current = datetime.fromisoformat(match.group(1))
+            return json.dumps(
+                {
+                    "has_time": True,
+                    "start": (current - timedelta(seconds=30)).isoformat(),
+                    "end": current.isoformat(),
+                    "precision": "datetime",
+                }
+            )
+
+    extractor = SchemaTimeExtractor(
+        _RelativeSecondsLLM(),
+        llm_enabled=True,
+        now=lambda: now,
+    )
+    result = extractor.extract("过去 30 秒")
+
+    assert len(seen_prompts) == 1
+    assert now.isoformat() in seen_prompts[0], "LLM prompt 不得截断当前时间的秒/微秒"
+    assert result.found is True
+    assert result.start == now - timedelta(seconds=30)
+    assert result.end == now
+    assert result.precision == EventTimePrecision.DATETIME

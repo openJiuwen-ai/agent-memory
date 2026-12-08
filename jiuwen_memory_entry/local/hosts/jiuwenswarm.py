@@ -14,7 +14,8 @@ import json
 import os
 from pathlib import Path
 
-from jiuwen_memory_entry.local.hosts import EntryRef, HostInstall
+from jiuwen_memory_entry.local.hosts import EntryRef, HostInstall, atomic_host_text
+from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text
 
 
 def swarm_config() -> Path | None:
@@ -54,9 +55,7 @@ def _write_config(config: Path, data: dict) -> None:
         text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
     else:
         text = json.dumps(data, indent=2) + "\n"
-    temporary = config.with_name(config.name + ".tmp")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, config)
+    atomic_host_text(config, text)
 
 
 class JiuwenSwarmWriter:
@@ -75,6 +74,7 @@ class JiuwenSwarmWriter:
                 )
             ]
         data = _read_config(config)
+        before = read_text(config)
         previous = copy.deepcopy(
             ((data.get("memory") or {}).get("builtin") or {}).get("jiuwen")
         )
@@ -82,13 +82,18 @@ class JiuwenSwarmWriter:
         written = dict(snippet["memory"]["builtin"]["jiuwen"])
         data = _deep_merge(data, snippet)
         _write_config(config, data)
+        snapshot = FileSnapshot(
+            config.absolute(), before, read_text(config) or "",
+            config.with_name(config.name + ".lock"),
+        )
         return [
             EntryRef(
-                path=config,
+                path=config.absolute(),
                 section="memory.builtin.jiuwen",
                 value={"previous": previous, "written": written,
                        "install_id": install.install_id},
                 raw=install.install_id,
+                snapshots=(snapshot,),
             )
         ]
 
@@ -112,11 +117,11 @@ class JiuwenSwarmWriter:
     @staticmethod
     def rollback(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         ours = [entry for entry in entries if entry.section == "memory.builtin.jiuwen"]
-        config = swarm_config()
         if not ours:
             return []
-        if config is None or not config.exists():
-            return list(ours)
+        config = ours[0].path
+        if not config.exists():
+            return []
         data = _read_config(config)
         block = (data.get("memory") or {}).get("builtin") or {}
         current = block.get("jiuwen")

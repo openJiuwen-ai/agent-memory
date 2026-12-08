@@ -5,17 +5,23 @@ from __future__ import annotations
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 import hashlib
 import json
-import sqlite3
+import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import yaml
 
-from jiuwen_memory.api import LocalTokenStore, Scope, token_digest
+from jiuwen_memory.api import LocalTokenStore, Scope, ValidationError, token_digest
+from jiuwen_memory_entry.local import cli
 from jiuwen_memory_entry.local import discovery as discovery_module
 from jiuwen_memory_entry.local import install as install_module
+from jiuwen_memory_entry.local import maintenance as maintenance_module
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexMcpWriter
+from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.install import connect, disconnect
 
 pytestmark = pytest.mark.unit
@@ -48,6 +54,13 @@ class FakeClient:
         if path == "/v1/get_space":
             key = (payload["org"], payload["space"])
             return (200, {}) if key in self.spaces else (404, {"error": "NotFoundError"})
+        if path == "/local/ensure-membership":
+            key = (payload["org"], payload["space"])
+            member = payload["member"]
+            bucket = self.spaces.setdefault(key, [])
+            if member not in bucket:
+                bucket.append(member)
+            return 200, {"state": "complete", "space": payload["space"]}
         if path == "/v1/create_space":
             spec = payload["spec"]
             key = (spec["org"], spec["space"])
@@ -92,6 +105,8 @@ def home(tmp_path, monkeypatch) -> MemoryHome:
     memory_home = MemoryHome(tmp_path / "home")
     init_home(memory_home, document_root=tmp_path / "docs", model=MODEL)
     monkeypatch.setattr(install_module, "ServiceClient", FakeClient)
+    monkeypatch.setattr(maintenance_module, "ServiceClient", FakeClient)
+    monkeypatch.setattr(install_module, "check_bridge", lambda *_: None)
     monkeypatch.setattr(
         install_module.discovery_module, "ensure_service", lambda *a, **k: DISCOVERY
     )
@@ -113,9 +128,56 @@ def _hooks(tmp_path) -> dict:
     return json.loads((tmp_path / "codex" / "hooks.json").read_text(encoding="utf-8"))
 
 
+def test_swarm_cli_defaults_to_plugin_controlled_capture(home, monkeypatch):
+    monkeypatch.delenv("JIUWEN_SWARM_CONFIG", raising=False)
+
+    assert cli.main(["connect", "jiuwenswarm", "--home", str(home.root), "--yes"]) == 0
+
+    install = install_module._find_install(home, "jiuwenswarm")
+    assert install.capture == "all"
+    record = home.installs_dir / install.install_id / "install.json"
+    assert "capture" not in json.loads(record.read_text(encoding="utf-8"))
+
+
+def test_new_host_selects_capture_and_install_identity_through_registry(home, monkeypatch):
+    host = "registered-host"
+    monkeypatch.setitem(HOSTS, host, replace(
+        HOSTS["codex"], name=host, fixed_capture="all", capture_switch="its memory switch",
+        install_actor_axis="user",
+    ))
+    result = connect(home, host, write_host_config=False)
+    assert result.state == "complete", result.message
+    record = json.loads((home.installs_dir / result.install_id / "install.json").read_text(
+        encoding="utf-8",
+    ))
+    assert "capture" not in record
+    assert record["actor"]["user"].startswith(f"{host}-")
+    assert not record["actor"]["agent"]
+    assert connect(
+        home, host, capture="task", write_host_config=False,
+    ).state == "incomplete"
+
+
+@pytest.mark.parametrize("capture", ["off", "task"])
+def test_swarm_rejects_unsupported_capture_before_changing_an_install(home, capture):
+    failed = connect(home, "jiuwenswarm", capture=capture, write_host_config=False)
+    assert failed.state == "incomplete"
+    assert "use the Swarm memory plugin switch" in failed.message
+    assert install_module._find_install(home, "jiuwenswarm") is None
+    assert FakeClient.calls == []
+
+    accepted = connect(home, "jiuwenswarm", capture="all", write_host_config=False)
+    assert accepted.state == "complete", accepted.message
+    install = install_module._find_install(home, "jiuwenswarm")
+    with pytest.raises(ValidationError, match="use the Swarm memory plugin switch"):
+        install_module.step_policy(home, install, capture=capture, project="other")
+    assert install_module._find_install(home, "jiuwenswarm") == install
+
+
 def test_connect_merges_host_entries_and_registers_connector(home, tmp_path):
     result = connect(home, "codex", confirm=lambda _text: True)
     assert result.state == "complete", result.message
+    assert install_module._find_install(home, "codex").capture == "task"
     hooks = _hooks(tmp_path)
     commands = {
         item["command"] for item in hooks["hooks"]["UserPromptSubmit"]
@@ -129,6 +191,38 @@ def test_connect_merges_host_entries_and_registers_connector(home, tmp_path):
     digest = hashlib.sha256(result.install_id.encode("utf-8")).hexdigest()[:16]
     assert actor["agent"] == f"codex-{digest}"
     assert connectors[result.install_id]["projects"] == ["default"]
+
+
+def test_bridge_failure_leaves_host_untouched_and_retry_reuses_id(home, tmp_path, monkeypatch):
+    def no_sdk(*_):
+        raise install_module.BridgeCheckError("mcp_missing")
+
+    monkeypatch.setattr(install_module, "check_bridge", no_sdk)
+    failed = connect(home, "codex")
+    assert (failed.state, failed.issue) == ("incomplete", "mcp_missing")
+    assert not (tmp_path / "codex" / "config.toml").exists()
+    assert not (tmp_path / "codex" / "hooks.json").exists()
+    assert install_module._load_install(home, failed.install_id).mcp_check == failed.issue
+    monkeypatch.setattr(install_module, "check_bridge", lambda *_: None)
+    retried = connect(home, "codex")
+    assert (retried.state, retried.install_id) == ("complete", failed.install_id)
+    assert install_module._load_install(home, retried.install_id).mcp_check == "verified"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows readers briefly deny atomic replacement")
+def test_verified_install_is_published_while_portal_is_reading(home):
+    record = install_module.Installation("legacy", "dsh", "legacy", Scope(org="local"), "default")
+    install_module._write_record(home, record)
+    path = install_module._record_path(home, record.install_id)
+    with path.open("rb") as reader:
+        release = threading.Timer(0.1, reader.close)
+        release.start()
+        try:
+            install_module._write_record(home, replace(record, mcp_check="verified"))
+        finally:
+            release.join()
+    assert install_module._load_install(home, record.install_id).mcp_check == "verified"
+    assert not list(path.parent.glob("*.tmp"))
 
 
 def test_connect_is_resumable_and_idempotent(home, tmp_path):
@@ -147,32 +241,47 @@ def test_connect_is_resumable_and_idempotent(home, tmp_path):
     assert list(connectors) == [first.install_id]
 
 
-def test_first_connect_creates_space_as_admin_then_demotes(home):
+def test_connect_uses_config_root_as_part_of_install_identity(home, tmp_path, monkeypatch):
+    first = connect(home, "codex", confirm=lambda _text: True)
+    first_hooks = tmp_path / "codex" / "hooks.json"
+    assert first_hooks.exists()
+
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex-b"))
+    second = connect(home, "codex", confirm=lambda _text: True)
+
+    assert second.install_id != first.install_id
+    assert (tmp_path / "codex-b" / "hooks.json").exists()
+    install_module.disconnect(home, second.install_id)
+    remaining = json.loads(first_hooks.read_text(encoding="utf-8"))
+    assert any(
+        first.install_id in item.get("command", "")
+        for item in remaining["hooks"]["UserPromptSubmit"]
+    ), "disconnecting the second config root must not touch the first"
+
+
+def test_repeated_hook_enable_keeps_entries_and_disable_removes_them(home, tmp_path):
+    connected = connect(home, "codex", confirm=lambda _text: True)
+
+    assert install_module.set_hooks(home, connected.install_id, True).state == "complete"
+    assert install_module.set_hooks(home, connected.install_id, True).state == "complete"
+    assert install_module.set_hooks(home, connected.install_id, False).state == "complete"
+
+    assert not (tmp_path / "codex" / "hooks.json").exists()
+    assert (tmp_path / "codex" / "config.toml").exists()
+
+
+def test_first_connect_uses_the_local_maintenance_grant(home):
     result = connect(home, "codex", confirm=lambda _text: True)
     assert result.state == "complete", result.message
     assert ("local", "default") in FakeClient.spaces
-    create_calls = [payload for path, payload in FakeClient.calls if path == "/v1/create_space"]
-    assert create_calls, "space was not created"
+    maintenance_calls = [
+        payload for path, payload in FakeClient.calls if path == "/local/ensure-membership"
+    ]
+    assert maintenance_calls, "local space provisioning was not used"
     store = LocalTokenStore(str(home.data_dir / "tokens.db"))
     principal = store.principal_for_install(result.install_id)
     store.close()
     assert principal is not None and principal.role.value == "user"
-    conn = sqlite3.connect(str(home.data_dir / "tokens.db"))
-    try:
-        admins = conn.execute(
-            "SELECT install_id FROM install_tokens WHERE revoked = 0 AND role = 'admin'"
-        ).fetchall()
-    finally:
-        conn.close()
-    assert admins == [], "an active ADMIN token was left behind"
-    conn = sqlite3.connect(str(home.data_dir / "tokens.db"))
-    try:
-        one_off = conn.execute(
-            "SELECT install_id FROM install_tokens WHERE install_id LIKE 'space-admin-%'"
-        ).fetchall()
-    finally:
-        conn.close()
-    assert one_off == [], "the one-off space admin credential was not purged"
 
 
 def test_host_config_not_written_before_status_confirmation(home, tmp_path):
@@ -187,8 +296,7 @@ def test_disconnect_revokes_token_and_rolls_back_entries(home, tmp_path):
     assert result.state == "complete", result.message
     kept = disconnect(home, result.install_id)
     assert kept == []
-    hooks = _hooks(tmp_path)
-    assert hooks["hooks"]["UserPromptSubmit"] == [], "hook entry was not rolled back"
+    assert not (tmp_path / "codex" / "hooks.json").exists()
     store = LocalTokenStore(str(home.data_dir / "tokens.db"))
     assert store.principal_for_install(result.install_id).revoked is True
     store.close()
@@ -198,10 +306,39 @@ def test_disconnect_revokes_token_and_rolls_back_entries(home, tmp_path):
     assert result.install_id not in connectors
 
 
+def test_connect_and_disconnect_preserve_latest_sync_policy(home, monkeypatch):
+    original_step_hosts = install_module.step_hosts
+    original_rollback = CodexMcpWriter.rollback
+
+    def install_while_updating_sync(home_dir, install):
+        entries = original_step_hosts(home_dir, install)
+        install_module.set_sync_policy(home_dir, install.install_id, interval=60)
+        return entries
+
+    def rollback_while_updating_sync(install, entries):
+        kept = original_rollback(install, entries)
+        install_module.set_sync_policy(home, install.install_id, interval=120)
+        return kept
+
+    monkeypatch.setattr(install_module, "step_hosts", install_while_updating_sync)
+    result = connect(home, "codex")
+    assert result.state == "complete", result.message
+    path = home.installs_dir / result.install_id / "install.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["sync"]["interval"] == 60
+
+    monkeypatch.setattr(CodexMcpWriter, "rollback", staticmethod(rollback_while_updating_sync))
+    assert disconnect(home, result.install_id) == []
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert (record["state"], record["sync"]["interval"]) == ("disconnected", 120)
+
+
 def test_concurrent_connects_keep_both_connections(home, tmp_path, monkeypatch):
     from jiuwen_memory_entry.local.hosts.dsh import DshHookWriter, DshMcpWriter
 
-    monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path / "dsh"))
+    dsh_home = tmp_path / "dsh"
+    (dsh_home / "profiles" / "desktop").mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(dsh_home))
     monkeypatch.setattr(DshHookWriter, "merge", lambda self, install: [])
     monkeypatch.setattr(DshHookWriter, "verify", lambda self, install: True)
     monkeypatch.setattr(DshMcpWriter, "merge", lambda self, install: [])
@@ -307,31 +444,130 @@ def test_actor_is_stable_per_install_and_distinct_between_installs():
     same = _actor("jiuwenswarm", "jiuwenswarm-aaaaaaaaaaaaaaaa", "local")
     other = _actor("jiuwenswarm", "jiuwenswarm-bbbbbbbbbbbbbbbb", "local")
     assert first == same
-    assert first.agent != other.agent
-    assert first.agent.startswith("jiuwenswarm-") and len(first.agent) > len("jiuwenswarm-")
+    assert first.user != other.user
+    assert first.user.startswith("jiuwenswarm-") and len(first.user) > len("jiuwenswarm-")
+    assert first.agent == other.agent == ""
+    assert _actor("codex", "codex-aaaaaaaaaaaaaaaa", "local").agent.startswith("codex-")
 
 
-def test_host_verify_failure_rolls_back_the_written_entries(home, monkeypatch):
-    from pathlib import Path
-
-    from jiuwen_memory_entry.local.hosts import EntryRef
-
+def test_hook_verify_failure_keeps_the_verified_mcp_layer(home, monkeypatch):
     install = install_module.step_install_id(
-        home, "codex", capture="task", project="proj", org="local"
+        home, "codex", capture="task", project="p", org="local"
     )
-    install_module.step_token(home, install)
-    entry = EntryRef(path=Path("/tmp/fake"), section="hooks", value={"install_id": "x"})
-    calls = []
-    monkeypatch.setattr(CodexMcpWriter, "merge", lambda self, host: [entry])
-    monkeypatch.setattr(CodexMcpWriter, "verify", lambda self, host: True)
-    monkeypatch.setattr(CodexHookWriter, "merge", lambda self, host: [entry])
-    monkeypatch.setattr(CodexHookWriter, "verify", lambda self, host: False)
-    monkeypatch.setattr(
-        CodexHookWriter, "rollback", lambda self, host, entries: calls.append(entries) or []
-    )
+    monkeypatch.setattr(CodexHookWriter, "verify", lambda *_: False)
     with pytest.raises(Exception, match="did not verify"):
         install_module.step_hosts(home, install)
-    assert calls == [[entry]]
+    from jiuwen_memory_entry.local.hosts.codex import codex_home
+
+    assert not (codex_home() / "hooks.json").exists()
+    assert (codex_home() / "config.toml").exists()
+    entries = install_module._load_install(home, install.install_id).entries
+    assert [entry["layer"] for entry in entries] == ["mcp", "skill"]
+
+
+def test_mcp_verify_failure_restores_the_pre_merge_config(home, tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts.workbuddy import WorkBuddyMcpWriter
+
+    workbuddy = tmp_path / "workbuddy"
+    workbuddy.mkdir()
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_HOME", str(workbuddy))
+    monkeypatch.setenv("JIUWEN_CODEBUDDY_HOME", str(tmp_path / "codebuddy"))
+    install = install_module.step_install_id(
+        home, "workbuddy", capture="task", project="p", org="local"
+    )
+    install_module.step_hosts(home, install)
+    stored = install_module._load_install(home, install.install_id)
+    assert stored is not None
+    mcp_entry = next(entry for entry in stored.entries if entry["layer"] == "mcp")
+    path = Path(mcp_entry["path"])
+    name = mcp_entry["value"]["name"]
+    launch = mcp_entry["value"]["entry"]
+    legacy = {
+        **launch,
+        "env": {"JIUWEN_MEMORY_INSTALL": install.install_id},
+    }
+    before = json.dumps({"mcpServers": {name: legacy}}, indent=2) + "\n"
+    path.write_text(before, encoding="utf-8")
+    monkeypatch.setattr(WorkBuddyMcpWriter, "verify", lambda *_: False)
+
+    with pytest.raises(Exception, match="configuration"):
+        install_module.step_hosts(home, stored)
+
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_status_retries_a_transient_reload_disconnect(home, monkeypatch):
+    install = install_module.step_install_id(
+        home, "codex", capture="task", project="p", org="local"
+    )
+    calls = []
+
+    def status(_self):
+        calls.append("status")
+        if len(calls) == 1:
+            raise install_module.ServiceUnavailable("connection reset")
+        return {"instance_nonce": DISCOVERY.instance_nonce, "reloading": False}
+
+    monkeypatch.setattr(FakeClient, "status", status)
+
+    result = install_module.step_status(home, install, "token", DISCOVERY)
+
+    assert result["instance_nonce"] == DISCOVERY.instance_nonce
+    assert calls == ["status", "status"]
+
+
+def test_space_probe_waits_for_reload_to_rebind():
+    calls = []
+
+    class Client:
+        @staticmethod
+        def post(path, payload):
+            calls.append((path, payload))
+            if len(calls) == 1:
+                raise install_module.ServiceUnavailable("connection reset")
+            if len(calls) == 2:
+                return 503, {"error": "Reloading"}
+            return 200, {"space": "project"}
+
+    status, body = install_module._post_when_ready(
+        Client(), "/v1/get_space", {"org": "local", "space": "project"}
+    )
+
+    assert (status, body) == (200, {"space": "project"})
+    assert len(calls) == 3
+
+
+def test_failed_hook_merge_preserves_existing_mcp_on_retry(home, tmp_path, monkeypatch):
+    first = connect(home, "codex", hooks=False)
+    assert first.state == "complete"
+    config = tmp_path / "codex" / "config.toml"
+    before = config.read_bytes()
+    hooks = config.with_name("hooks.json")
+    hooks.write_text("invalid JSON", encoding="utf-8")
+    retry = connect(home, "codex", hooks=True)
+    assert retry.state == "incomplete" and retry.install_id == first.install_id
+    assert install_module._load_install(home, first.install_id).mcp_check == "verified"
+    assert config.read_bytes() == before
+    assert disconnect(home, first.install_id) == [] and not config.exists()
+    assert hooks.read_text(encoding="utf-8") == "invalid JSON"
+
+
+def test_create_space_permission_error_has_stable_issue(home, monkeypatch):
+    original = FakeClient.post
+
+    def post(client, path, payload, **kwargs):
+        if path == "/local/ensure-membership":
+            return 403, {"error": "PermissionDeniedError"}
+        return original(client, path, payload, **kwargs)
+
+    monkeypatch.setattr(FakeClient, "post", post)
+    assert connect(home, "codex").issue == "project_space_denied"
+
+
+def test_connect_rejects_a_directory_changed_since_the_scan(home, tmp_path):
+    result = connect(home, "codex", expected_root=str(tmp_path / "old-location"))
+    assert result.state == "incomplete" and not result.install_id
+    assert not list(home.installs_dir.glob("*/install.json"))
 
 
 def test_reconnect_applies_an_explicit_capture_off(home, tmp_path):
@@ -348,25 +584,15 @@ def test_reconnect_applies_an_explicit_capture_off(home, tmp_path):
     assert settings["memory_api"]["globals"]["continuity_connectors"][
         install.connector_id
     ]["projects"] == ["other"]
+    assert connect(home, "codex", confirm=lambda _text: True).state == "complete"
+    assert install_module._find_install(home, "codex").capture == "off"
 
 
-def test_is_member_ignores_normalized_space():
-    members = {
-        "members": [
-            {
-                "scope": {
-                    "org": "local",
-                    "space": "default",
-                    "user": "u1",
-                    "agent": "",
-                    "session": "",
-                }
-            }
-        ]
-    }
-    assert install_module._is_member(members, Scope(user="u1", space="")) is True, (
-        "成员 scope 的 org/space 被服务端规范化，不应参与身份比较"
-    )
-    assert install_module._is_member(members, Scope(user="u2", space="")) is False, (
-        "user 不同即不是成员"
-    )
+def test_reconnect_with_hooks_off_removes_previous_hook_layer(home, tmp_path):
+    first = connect(home, "codex", hooks=True)
+    assert first.state == "complete"
+    retried = connect(home, "codex", hooks=False)
+    assert retried.state == "complete" and retried.install_id == first.install_id
+    assert not (tmp_path / "codex/hooks.json").exists()
+    assert (tmp_path / "codex/config.toml").exists()
+    assert disconnect(home, first.install_id) == []

@@ -7,6 +7,7 @@ binding selection, pending-record creation, recall budget) lives here.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import json
@@ -15,9 +16,10 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Literal
+from typing import Literal, Protocol
 
 from jiuwen_memory.api import (
+    BatchWriteItem,
     Context,
     ContinuityRecovery,
     ContinuityWrite,
@@ -28,7 +30,11 @@ from jiuwen_memory.api import (
     ValidationError,
     WriteIncompleteError,
 )
-from jiuwen_memory_entry.local.capture_filter import build_turn_content
+from jiuwen_memory_entry.local.capture_filter import (
+    build_turn_content,
+    clean_answer,
+    strip_context_blocks,
+)
 from jiuwen_memory_entry.local.turns import (
     Operation,
     Selection,
@@ -37,11 +43,34 @@ from jiuwen_memory_entry.local.turns import (
 )
 
 RECALL_TIMEOUT_SECONDS = 2.0
+PROFILE_RECALL_TIMEOUT_SECONDS = 0.5
 TERMINAL_OPERATION_STATUSES = frozenset({"committed", "rejected", "stopped", "expired"})
 VIEW_BYTE_LIMIT = 16 * 1024
 DEFAULT_TOP_K = 10
 _OPERATION_LOCKS: dict[str, threading.Lock] = {}
 _OPERATION_LOCKS_GUARD = threading.Lock()
+
+
+class HookScene(Protocol):
+    """Host-supplied strategy for scene payloads and ordinary turn memory."""
+
+    def parse_scene(self, value: object) -> dict:
+        ...
+
+    def validate_scene_project(self, scene: dict, project: str) -> None:
+        ...
+
+    def scene_scope(self, actor: Scope, project: str, scene: dict) -> Scope:
+        ...
+
+    async def recall_scene(
+        self, api, security, bind_collective, scope, scene, query, *,
+        profile_executor: RecallExecutor, profile_timeout: float,
+    ) -> str:
+        ...
+
+    def build_scene_write(self, scope, scene, prompt, answer, sources) -> tuple[str, dict]:
+        ...
 
 
 def _operation_lock(local_op_id: str) -> threading.Lock:
@@ -66,11 +95,12 @@ class InstallPolicy:
 
     install_id: str
     connector_id: str
-    capture: Literal["off", "task"]
+    capture: Literal["off", "task", "all"]
     fixed_project: str | None
     projects: tuple[str, ...]
     org: str
     actor: Scope | None = None
+    host: str = ""
 
 
 @dataclass(frozen=True)
@@ -82,6 +112,7 @@ class RecallRequest:
     selection: Selection | None = None
     duty: str | list[str] | None = None
     top_k: int | None = None
+    scene: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +122,7 @@ class CaptureRequest:
     prompt: str
     answer: str
     project: str | None = None
+    sources: list[dict] | None = None
 
 
 @dataclass
@@ -188,6 +220,9 @@ class HookService:
         default_top_k: int = DEFAULT_TOP_K,
         timeout: float = RECALL_TIMEOUT_SECONDS,
         executor: RecallExecutor | None = None,
+        profile_executor: RecallExecutor | None = None,
+        bind_collective=None,
+        scene_backend: HookScene | None = None,
     ) -> None:
         self._api = api
         self._turns = turns
@@ -195,6 +230,14 @@ class HookService:
         self._default_top_k = default_top_k
         self._timeout = timeout
         self._executor = executor or RecallExecutor()
+        self._profile_executor = profile_executor or RecallExecutor(max_workers=2)
+        self._bind_collective = bind_collective
+        self._scene_backend = scene_backend
+
+    def _require_scene(self) -> HookScene:
+        if self._scene_backend is None:
+            raise ValidationError("Hook scenes are not supported by this installation")
+        return self._scene_backend
 
     def recall(self, security, request: RecallRequest) -> RecallResult:
         project = self._resolve_project(request)
@@ -236,7 +279,10 @@ class HookService:
             task_id = str(matches[0]["task_id"])
             binding_id = str(matches[0]["binding_id"])
             view = self._search(security, scope, request, task_id=task_id, top_k=top_k)
-            if self._policy.capture == "task":
+            if (
+                self._policy.capture in {"task", "all"}
+                and not (request.scene or {}).get("background")
+            ):
                 injected = [
                     str(item.get("content", ""))
                     for item in (view or {}).get("items") or []
@@ -257,13 +303,54 @@ class HookService:
                 candidates=[self._candidate(task) for task in matches],
                 notice="this session is bound to several tasks; choose one explicitly",
             )
-        view = self._search(security, scope, request, task_id=None, top_k=top_k)
+        return self._recall_ordinary(security, request, project, top_k, candidates)
+
+    def _recall_ordinary(self, security, request, project, top_k, candidates) -> RecallResult:
+        scope = self._ordinary_scope(project, request.scene)
+        if request.scene:
+            backend = self._require_scene()
+            text = self._executor.run(
+                lambda: asyncio.run(backend.recall_scene(
+                    self._api, security, self._bind_collective,
+                    scope, request.scene, request.prompt,
+                    profile_executor=self._profile_executor,
+                    profile_timeout=min(PROFILE_RECALL_TIMEOUT_SECONDS, self._timeout / 2),
+                )),
+                self._timeout,
+            )
+            safe_text = (text or "").encode("utf-8")[:VIEW_BYTE_LIMIT].decode("utf-8", "ignore")
+            view = {"text": safe_text}
+            # Keep the exact recall block as one filter value. Splitting rendered
+            # Markdown into lines makes short entries (for example "OK" or "1")
+            # globally remove unrelated text from the assistant's answer.
+            injected = (safe_text,) if safe_text else ()
+        else:
+            view = self._search(
+                security, scope, request, task_id=None, top_k=top_k, ordinary=True,
+            )
+            injected = tuple(
+                item.get("content", "") for item in (view or {}).get("items", [])
+                if isinstance(item, dict)
+            )
+        prompt = strip_context_blocks(request.prompt)
+        if self._policy.capture == "all" and prompt and not (request.scene or {}).get("background"):
+            key = TurnKey(
+                self._policy.connector_id, project, request.host_session_id, request.turn_id,
+            )
+            self._turns.put_pending(
+                key, "", "", prompt, injected=injected, scene=request.scene,
+            )
         return RecallResult(
-            "unbound",
-            view=view,
-            candidates=candidates,
-            notice="this session is not bound to a task; this turn will not be saved",
+            "unbound", view=view, candidates=candidates,
+            notice="this turn may be saved as ordinary memory" if self._policy.capture == "all"
+            else "this session is not bound to a task; this turn will not be saved",
         )
+
+    def _ordinary_scope(self, project: str, scene: dict | None) -> Scope:
+        actor = self._policy.actor or Scope(org=self._policy.org)
+        if scene:
+            return self._require_scene().scene_scope(actor, project, scene)
+        return dataclasses.replace(actor, space=project)
 
     def _resolve_project(self, request: RecallRequest) -> str | None:
         if request.project:
@@ -276,7 +363,9 @@ class HookService:
             return self._policy.projects[0]
         return None
 
-    def _find(self, scope: Scope, security, request: RecallRequest) -> list[dict]:
+    def _find(
+        self, scope: Scope, security, request: RecallRequest, *, candidates: bool = True,
+    ) -> list[dict]:
         result = self._api.continuity_task(
             scope,
             TaskRequest(
@@ -291,15 +380,17 @@ class HookService:
             task["binding_id"] = self._active_binding(
                 scope, security, task["task_id"], request.host_session_id
             )
+            if not task["binding_id"]:
+                raise ValidationError("the session binding could not be confirmed; recall again")
         if tasks:
             return tasks
-        if request.prompt.strip():
-            candidates = self._api.continuity_task(
+        if candidates and request.prompt.strip():
+            matches = self._api.continuity_task(
                 scope,
                 TaskRequest("find", query=request.prompt),
                 security=security,
             )
-            return list(candidates.get("tasks") or [])
+            return list(matches.get("tasks") or [])
         return []
 
     def _active_binding(self, scope: Scope, security, task_id: str, host_session_id: str) -> str:
@@ -329,14 +420,11 @@ class HookService:
     # -- capture -------------------------------------------------------------- #
 
     def capture(self, security, request: CaptureRequest) -> CaptureResult:
-        project = self._resolve_project(
-            RecallRequest(
-                host_session_id=request.host_session_id,
-                turn_id=request.turn_id,
-                prompt=request.prompt,
-                project=request.project,
-            )
+        recall = RecallRequest(
+            host_session_id=request.host_session_id, turn_id=request.turn_id,
+            prompt=request.prompt, project=request.project,
         )
+        project = self._resolve_project(recall)
         if project is None:
             return CaptureResult("not_written", reason="project undetermined")
         key = TurnKey(
@@ -351,11 +439,12 @@ class HookService:
         )
         # Identity of a retry is the answer being captured, not the pending prompt row
         # (which expires first) and not a reconstruction of the frozen content (which
-        # would hide a different answer).
+        # would hide a different answer). Optional sources are left out for the same
+        # reason: a retry may no longer carry them.
         digest = self._digest(request.answer, project)
         if existing is not None:
             return self._replay(security, existing, digest)
-        if self._policy.capture != "task":
+        if self._policy.capture not in {"task", "all"}:
             # A pending row may have been created before the user switched capture off;
             # a late Stop must not start a new operation from it. Existing operations
             # were already handled above and keep their query/idempotency semantics.
@@ -364,9 +453,24 @@ class HookService:
             )
         if pending is None:
             return CaptureResult("not_written", reason="no pending turn for this session")
-        reason = self._binding_invalid(security, project, pending)
-        if reason:
-            return CaptureResult("rejected", reason=reason)
+        if pending.task_id:
+            reason = self._binding_invalid(security, project, pending)
+            if reason:
+                return CaptureResult("rejected", reason=reason)
+            frozen = {
+                "content": content,
+                "project": project,
+                "task_id": pending.task_id,
+                "binding_id": pending.binding_id,
+                "event_id": self._event_id(key),
+                "digest": digest,
+            }
+        else:
+            if self._policy.capture != "all":
+                return CaptureResult("not_written", reason="ordinary capture is disabled")
+            frozen = self._ordinary_write(project, pending, request)
+            if frozen is None:
+                return CaptureResult("not_written", reason="no eligible ordinary turn content")
         operation = Operation(
             local_op_id="op-" + uuid.uuid4().hex[:16],
             key=key,
@@ -377,14 +481,7 @@ class HookService:
             event_id=self._event_id(key),
             digest=digest,
             status="prepared",
-            request={
-                "content": content,
-                "project": project,
-                "task_id": pending.task_id,
-                "binding_id": pending.binding_id,
-                "event_id": self._event_id(key),
-                "digest": digest,
-            },
+            request=frozen,
             created_at=time.time(),
             request_expires_at=time.time() + 7 * 24 * 60 * 60,
             association_until=time.time() + 30 * 24 * 60 * 60,
@@ -402,6 +499,49 @@ class HookService:
         if created.local_op_id != operation.local_op_id:
             return self._replay(security, created, digest)
         return self._advance(security, created)
+
+    def _ordinary_write(self, project, pending, request) -> dict | None:
+        prompt = strip_context_blocks(pending.user_text)
+        answer = clean_answer(request.answer, injected=pending.injected)
+        if not prompt or not answer:
+            return None
+        scene = pending.scene
+        scope = self._ordinary_scope(project, scene)
+        if scene:
+            sources = self._ordinary_sources(prompt, answer, pending.injected, request.sources)
+            verb, payload = self._require_scene().build_scene_write(
+                scope, scene, prompt, answer, sources,
+            )
+        else:
+            verb = "batch_add"
+            payload = {
+                "items": [
+                    {"content": prompt, "system_metadata": {"message_role": "user"}},
+                    {"content": answer, "system_metadata": {"message_role": "assistant"}},
+                ],
+                "system_metadata": {"infer": True},
+                "tags": ["conversation"],
+            }
+        return {
+            "project": project, "scope": dataclasses.asdict(scope),
+            "verb": verb, "payload": payload,
+            "coordinates": (scene or {}).get("coordinates"),
+        }
+
+    @staticmethod
+    def _ordinary_sources(prompt, answer, injected, sources) -> list[dict]:
+        if sources:
+            cleaned = []
+            for source in sources:
+                text = clean_answer(source["text"], injected=injected)
+                if text:
+                    cleaned.append({**source, "text": text})
+            if cleaned:
+                return cleaned
+        return [
+            {"id": "user", "role": "user", "text": prompt},
+            {"id": "assistant", "role": "assistant", "text": answer},
+        ]
 
     def _actor(self) -> dict:
         actor = self._policy.actor
@@ -497,6 +637,8 @@ class HookService:
                     refs=refs,
                     operation_id=operation_id,
                 )
+            elif not current.task_id:
+                result = self._advance_ordinary(security, current)
             else:
                 kernel_receipt = self._receipt(current) if consult_receipt else None
                 if kernel_receipt is not None:
@@ -507,9 +649,113 @@ class HookService:
         # "expired" are record states that no CaptureResult carries. Dropping a lock while
         # the operation can still advance would let a third thread race on a fresh lock.
         final = self._turns.get_operation_by_id(operation.local_op_id)
-        if final is None or final.status in TERMINAL_OPERATION_STATUSES:
+        terminal = final is None or final.status in TERMINAL_OPERATION_STATUSES
+        if terminal or (not final.task_id and final.status == "unconfirmed"):
             _forget_operation_lock(operation.local_op_id)
         return result
+
+    def _advance_ordinary(self, security, operation: Operation) -> CaptureResult:
+        frozen = operation.request
+        if not frozen:
+            return self._nonterminal(operation, "the ordinary write request has expired")
+        scope = Scope(**frozen["scope"])
+        verb = frozen["verb"]
+        payload = frozen["payload"]
+        if operation.status == "prepared":
+            reason = self._ordinary_binding_invalid(security, operation)
+            if reason:
+                self._turns.update_operation(operation.local_op_id, status="rejected", request=None)
+                return CaptureResult("rejected", local_op_id=operation.local_op_id, reason=reason)
+        coords = frozen.get("coordinates")
+        if coords:
+            security = self._bind_collective(
+                security, None, coords, verb, {"scope": frozen["scope"]},
+            )
+        operation_id = operation.event_id
+        if operation.status != "prepared":
+            collective_sources = (
+                verb == "add"
+                and isinstance(payload.get("system_metadata"), dict)
+                and "sources" in payload["system_metadata"]
+            )
+            if collective_sources:
+                self._turns.update_operation(operation.local_op_id, status="unconfirmed")
+                return CaptureResult(
+                    "unconfirmed",
+                    local_op_id=operation.local_op_id,
+                    reason=(
+                        "collective team writes do not produce a kernel operation receipt; "
+                        "the result cannot be confirmed and the write will not be resent"
+                    ),
+                    next_actions=["inspect the team memory before taking any manual action"],
+                )
+            receipt = self._api.operation_receipt(
+                operation_id, scope, security=security,
+            ) if self._api.supports_operation_receipt() else None
+            result = None
+            if receipt is not None:
+                result = receipt.batch_result if verb == "batch_add" else receipt.units
+            if result is None:
+                self._turns.update_operation(operation.local_op_id, status="unconfirmed")
+                return CaptureResult(
+                    "unconfirmed", local_op_id=operation.local_op_id,
+                    reason="ordinary write has no readable receipt",
+                )
+            return self._finish_ordinary(security, operation, result, verb)
+        # A crash or exception after dispatch is ambiguous. Only a receipt can confirm it.
+        self._turns.update_operation(operation.local_op_id, status="unknown")
+        try:
+            if verb == "batch_add":
+                result = self._api.batch_add(
+                    [BatchWriteItem(**item) for item in payload["items"]],
+                    scope, security=security, operation_id=operation_id,
+                    system_metadata=payload["system_metadata"], tags=payload["tags"],
+                )
+            else:
+                result = self._api.add(
+                    payload["content"], scope, security=security, operation_id=operation_id,
+                    system_metadata=payload["system_metadata"],
+                )
+        except PermissionDeniedError:
+            self._turns.update_operation(operation.local_op_id, status="rejected", request=None)
+            raise
+        except Exception as exc:  # noqa: BLE001 - recovery probes before reporting the result
+            return CaptureResult(
+                "unconfirmed", local_op_id=operation.local_op_id,
+                reason=f"ordinary write failed: {type(exc).__name__}",
+            )
+        return self._finish_ordinary(security, operation, result, verb)
+
+    def _ordinary_binding_invalid(self, security, operation: Operation) -> str:
+        if self._policy.capture != "all":
+            return "ordinary capture is disabled"
+        key = operation.key
+        scope = Scope(org=self._policy.org, space=key.project)
+        request = RecallRequest(key.host_session_id, key.turn_id, "", project=key.project)
+        if self._find(scope, security, request, candidates=False):
+            return "task binding changed during this turn"
+        return ""
+
+    def _finish_ordinary(self, security, operation, result, verb) -> CaptureResult:
+        if verb == "batch_add":
+            outcomes = result.outcomes
+            units = [unit for outcome in outcomes for unit in outcome.units]
+            complete = all(not outcome.error for outcome in outcomes)
+        else:
+            units, complete = result, True
+        refs = [_jsonable(MemoryRef.of(unit)) for unit in units]
+        status = "committed" if complete else "unconfirmed"
+        self._turns.update_operation(
+            operation.local_op_id, status=status,
+            receipt={"operation_id": operation.event_id, "refs": refs, "status": status},
+            **({"request": None} if complete else {}),
+        )
+        visible, operation_id = self._echo(security, refs, operation.event_id)
+        return CaptureResult(
+            status, local_op_id=operation.local_op_id, event_id=operation.event_id,
+            refs=visible, operation_id=operation_id,
+            reason="" if complete else "ordinary batch contains unsuccessful items",
+        )
 
     def _advance_locked(self, security, operation: Operation) -> CaptureResult:
         if not operation.request:
@@ -748,30 +994,52 @@ class HookService:
             "unconfirmed",
             local_op_id=operation.local_op_id,
             reason=reason,
-            next_actions=["recover with the original operation id, then retry the turn"],
+            next_actions=(["recover with the original operation id, then retry the turn"]
+                          if operation.task_id else []),
         )
 
-    def _search(self, security, scope: Scope, request: RecallRequest, *, task_id, top_k):
+    def _search(self, security, scope: Scope, request: RecallRequest, *, task_id, top_k,
+                ordinary: bool = False):
         kwargs = {}
         if task_id:
             kwargs["task_id"] = task_id
-        if request.duty:
+        if request.duty and not ordinary:
             kwargs["duty"] = request.duty
+        if ordinary:
+            kwargs["filters"] = {"system_metadata.is_credential": {"ne": "true"}}
+
+        def search(target):
+            return _jsonable(self._api.search(
+                request.prompt, Context(target), security=security, top_k=top_k, **kwargs,
+            ))
+
+        def recall():
+            project_scope = Scope(org=scope.org, space=scope.space)
+            if not ordinary or scope == project_scope:
+                return search(scope)
+            try:
+                view = search(scope)
+            except PermissionDeniedError:
+                return search(project_scope)
+            # Preserve ordinary project memories written before Hook captured
+            # conversations in the installation's own scope.
+            try:
+                project_view = search(project_scope)
+            except PermissionDeniedError:
+                return view
+            items = view["items"]
+            seen = {item.get("unit_id") for item in items}
+            items.extend(item for item in project_view["items"] if item.get("unit_id") not in seen)
+            items.sort(key=lambda item: item.get("score") or 0, reverse=True)
+            view["items"] = items[:top_k]
+            return view
+
         # A context manager would join the worker on exit and defeat the timeout; the
         # bounded executor caps slow backends and is drained with the runtime.
-        result = self._executor.run(
-            lambda: self._api.search(
-                request.prompt,
-                Context(scope),
-                security=security,
-                top_k=top_k,
-                **kwargs,
-            ),
-            self._timeout,
-        )
+        result = self._executor.run(recall, self._timeout)
         if result is None:
             return None
-        return _trim_view(_jsonable(result))
+        return _trim_view(result)
 
 
 def _trim_view(view: dict) -> dict:

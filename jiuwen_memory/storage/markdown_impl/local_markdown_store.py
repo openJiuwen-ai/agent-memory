@@ -39,7 +39,11 @@ from jiuwen_memory.config.binding import resolve_connection_url
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.markdown import MarkdownProducer, MarkdownStore
 from jiuwen_memory.storage.markdown_impl import experience_blocks
-from jiuwen_memory.storage.markdown_impl._md_path import collective_document_path
+from jiuwen_memory.storage.markdown_impl._md_path import (
+    collective_diary_path,
+    collective_document_path,
+    is_collective_diary_path,
+)
 
 # memory_class → (子路径模板, 是否进 project 子目录)
 # user_profile 不进 project 子目录（跨项目用户画像，落 root 顶层）；
@@ -155,6 +159,13 @@ class LocalMarkdownStore(MarkdownStore):
                     self._change_experience(
                         scope, md_filename, {unit.id: unit for unit, _ in pairs}, inserting=True,
                     )
+                elif is_collective_diary_path(md_filename):
+                    with open(abs_path, "a+", encoding="utf-8") as fh:
+                        fh.seek(0)
+                        existing = fh.read()
+                        if existing and not existing.endswith("\n\n"):
+                            merged = ("\n" if existing.endswith("\n") else "\n\n") + merged
+                        fh.write(merged)
                 else:
                     with open(abs_path, "a", encoding="utf-8") as fh:
                         fh.write(merged)
@@ -270,6 +281,7 @@ class LocalMarkdownStore(MarkdownStore):
             # 末尾 \n\n 会产生末尾空串，filter 掉。
             raw_blocks = text.split("\n\n")
             blocks = [b for b in raw_blocks if b]
+            shared_diary = is_collective_diary_path(md_filename)
 
             # 标题只用于消歧；漂移时仅在正文唯一的情况下退化匹配。
             matching_bodies = []
@@ -289,7 +301,10 @@ class LocalMarkdownStore(MarkdownStore):
             for block in blocks:
                 # 块结构：首行标题（# {id}）+ 第二行正文。取标题后的正文比对。
                 # split("\n", 1)：[0]=标题，[1]=正文（若无换行，说明块格式异常，跳过）。
-                parts = block.split("\n", 1)
+                original = block.rstrip("\n") if shared_diary else block
+                parts = original.split("\n", 1)
+                if len(parts) == 1 and shared_diary and not parts[0].startswith("#"):
+                    parts.insert(0, "")
                 if len(parts) != 2:
                     new_blocks.append(block)
                     continue
@@ -300,7 +315,9 @@ class LocalMarkdownStore(MarkdownStore):
                         title = f"# {' '.join(new_title.split())}"
                     # 替换首个命中（old_content 重复时只改第一处，§5.2.3 注：重复 content
                     # 字符串匹配会误替多块——首版取首个，后续可加 unit_id 重载优化锚点）。
-                    new_blocks.append(f"{title}\n{new_content}")
+                    new_blocks.append(
+                        new_content if shared_diary and not title else f"{title}\n{new_content}"
+                    )
                     replaced = True
                 else:
                     new_blocks.append(block)
@@ -359,12 +376,16 @@ class LocalMarkdownStore(MarkdownStore):
             raw_blocks = text.split("\n\n")
             blocks = [b for b in raw_blocks if b]
 
+            shared_diary = is_collective_diary_path(md_filename)
             removed = False
             new_blocks: list[str] = []
             for block in blocks:
                 # 块结构：首行标题（# {id}）+ 第二行正文。取标题后的正文比对。
                 # split("\n", 1)：[0]=标题，[1]=正文（若无换行，说明块格式异常，跳过）。
-                parts = block.split("\n", 1)
+                original = block.rstrip("\n") if shared_diary else block
+                parts = original.split("\n", 1)
+                if len(parts) == 1 and shared_diary and not parts[0].startswith("#"):
+                    parts.insert(0, "")
                 if len(parts) != 2:
                     new_blocks.append(block)
                     continue
@@ -606,10 +627,12 @@ class LocalMarkdownStore(MarkdownStore):
             key = unit.scope.agent if destination == "agent" else metadata.get(destination)
             if not isinstance(key, str) or not key:
                 raise ValidationError("collective document requires a destination key")
-            filename = "MEMORY.md"
             if metadata.get("memory_class") == "daily_memory":
-                filename = f"{datetime.date.today().isoformat()}.md"
-            return collective_document_path(destination, key, filename)
+                if destination != "project":
+                    raise ValidationError("Only collective projects support diary documents")
+                previous_path = metadata.get(MD_FILENAME_KEY, "") if unit.supersedes else ""
+                return collective_diary_path(key, previous_path)
+            return collective_document_path(destination, key)
         memory_class = self._resolved_memory_class(metadata)
         project = self._project_of(unit)
         if memory_class == "team_memory":
@@ -684,8 +707,8 @@ class LocalMarkdownStore(MarkdownStore):
         标题分流（F08 §8.2）：
 
         - daily 文件（daily_memory，落 ``daily_memory/日期.md``）：
-          标题 = ``coords["team"]``——daily 按天聚合多人多来源的记忆，标题行用 team 名
-          标识本条记忆的来源团队；team 坐标缺失时标题留空。
+          标题优先取 ``coords["team"]``（标识来源团队），缺失时回落 ``system_metadata["md_title"]``，
+          两者皆空时留空。
         - 其余文件（USER.md / MEMORY.md）：标题 = ``system_metadata["md_title"]``
           （LLM 抽取时与 tier/tags 同 prompt 生成，见 extractor）；缺失时标题留空
           （infer=false 直写与看门狗重建路径无 LLM 标题，不再用 unit_id 占位）。
@@ -705,9 +728,10 @@ class LocalMarkdownStore(MarkdownStore):
             team = ""
             if isinstance(coords, dict):
                 team = str(coords.get("team") or "").strip()
-            title = team
+            md_title = " ".join(str(metadata.get(MD_TITLE_KEY) or "").split())
+            title = team or md_title
             if metadata.get("collective_destination") == "project":
-                title = str(metadata.get(MD_TITLE_KEY) or "").strip()
+                title = md_title
         else:
             title = str((unit.system_metadata or {}).get(MD_TITLE_KEY) or "").strip()
         logger.info(

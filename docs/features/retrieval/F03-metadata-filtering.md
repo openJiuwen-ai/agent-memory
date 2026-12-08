@@ -368,9 +368,8 @@ filters = {
 - `tests/unit/construction/test_index_builder.py`
   - 业务 metadata 原生类型写入索引
   - `t_invalid=None` 投影为 `T_INVALID_OPEN`
-- `tests/integration/storage/test_integration_backends.py`
 - `tests/integration/storage/test_integration_fulltext.py`
-  - 真实 Milvus / Elasticsearch 在 top-k 前执行过滤，并区分标量等值与数组成员
+  - 真实 Elasticsearch 在 top-k 前执行过滤，并区分标量等值与数组成员
 - `tests/integration/storage/test_integration_postgres.py`
   - 真实 pgvector 在 top-k 前执行过滤，并区分标量等值与数组成员
 
@@ -378,9 +377,7 @@ filters = {
 
 ```bash
 PYTHONPATH=. uv run --no-sync pytest -q -m unit
-PYTHONPATH=. uv run --no-sync pytest -q \
-  tests/integration/storage/test_integration_backends.py \
-  tests/integration/storage/test_integration_fulltext.py
+PYTHONPATH=. uv run --no-sync pytest -q tests/integration/storage/test_integration_fulltext.py
 git diff --name-only -z HEAD -- '*.py' | xargs -0 uv run --no-sync ruff check
 ```
 

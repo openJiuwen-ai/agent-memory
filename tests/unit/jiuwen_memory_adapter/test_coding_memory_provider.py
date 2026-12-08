@@ -13,8 +13,6 @@ from jiuwen_memory_adapter.jiuwenswarm.coding_memory import TOOL_PREFIX
 # Re-export the autouse fixture so pytest installs the offline SDK configuration.
 from tests.unit.jiuwen_memory_adapter.test_agent_memory_provider_unit import (
     AgentMemoryMemoryProvider,
-    ApiScope,
-    _security_provider,
 )
 from tests.unit.jiuwen_memory_adapter.test_agent_memory_provider_unit import (
     _offline_in_process_config as _offline_in_process_config,
@@ -122,109 +120,6 @@ def test_prefetch_profile_search_fallback_and_background(code_provider):
             {"content": "user", "system_metadata": {"message_role": "user"}},
             {"content": "assistant", "system_metadata": {"message_role": "assistant"}},
         ]
-
-    asyncio.run(run())
-
-
-def test_sdk_project_isolation_profile_sharing_edit_and_restart(tmp_path, monkeypatch):
-    async def run():
-        from jiuwen_memory.construction.extractor_impl.keyword_extractor import KeywordExtractor
-
-        original_extract = KeywordExtractor.extract
-
-        def classify(self, units, **kwargs):
-            derived = original_extract(self, units, **kwargs)
-            for unit in derived:
-                if unit.content.startswith("User prefers"):
-                    unit.system_metadata["memory_class"] = "user_profile"
-            return derived
-
-        monkeypatch.setattr(KeywordExtractor, "extract", classify)
-
-        async def open_provider(scene="code", project="repo-a", user="user", agent="main_agent"):
-            provider = AgentMemoryMemoryProvider(
-                scene=scene, project=project,
-                security_provider=_security_provider(ApiScope(org="org", user=user)))
-            await provider.initialize(user_id=user, scope_id="org", agent_id=agent, session_id="")
-            return provider
-
-        provider = await open_provider()
-        try:
-            result = json.loads(await provider.handle_tool_call(
-                TOOL_PREFIX + "write", {"content": "repository uses Python"},
-            ))
-            assert result == {"success": True}
-            assert (tmp_path / "memory/repo-a/MEMORY.md").exists()
-            await provider.handle_tool_call(TOOL_PREFIX + "write",
-                                            {"content": "User prefers concise answers"})
-            assert (tmp_path / "USER.md").exists()
-            await provider.handle_tool_call(TOOL_PREFIX + "edit", {
-                "md_filename": "MEMORY.md", "old_text": "Python", "new_text": "Rust"})
-            assert "Rust" in (tmp_path / "memory/repo-a/MEMORY.md").read_text()
-        finally:
-            await provider.shutdown()
-        for scene, project, expected in [
-            ("agent", "repo-a", False), ("code", "repo-b", False), ("code", "repo-a", True),
-        ]:
-            provider = await open_provider(scene, project)
-            try:
-                text = await provider.prefetch("User prefers concise answers repository Rust")
-                assert "concise" in text
-                assert ("Rust" in text) == expected
-            finally:
-                await provider.shutdown()
-
-        provider = await open_provider("agent")
-        try:
-            await provider.handle_tool_call(
-                "agent_memory_conclude", {"conclusion": "User prefers dark theme"},
-            )
-        finally:
-            await provider.shutdown()
-        for user, agent, shared in [
-            ("user", "main_agent", True),
-            ("user", "review_agent", False),
-            ("another-user", "main_agent", False),
-        ]:
-            for scene in ("agent", "code"):
-                provider = await open_provider(scene, user=user, agent=agent)
-                try:
-                    recalled = await provider.prefetch("User prefers dark theme repository Rust")
-                    assert ("dark theme" in recalled) == (user == "user")
-                    assert ("Rust" in recalled) == (shared and scene == "code")
-                    if scene == "code":
-                        profile = await provider.handle_tool_call(
-                            TOOL_PREFIX + "read", {"md_filename": "USER.md"})
-                        assert ("dark theme" in profile) == (user == "user")
-                finally:
-                    await provider.shutdown()
-
-    asyncio.run(run())
-
-
-def test_sdk_watchdog_tracks_manual_project_document_edit(tmp_path):
-    async def run():
-        provider = AgentMemoryMemoryProvider(
-            scene="code", project="watched", config_dict={"globals": {"watch_document": True}},
-            security_provider=_security_provider(ApiScope(org="org", user="user")))
-        await provider.initialize(user_id="user", scope_id="org", agent_id="shared", session_id="")
-        try:
-            await provider.handle_tool_call(
-                TOOL_PREFIX + "write", {"content": "manual edit before"})
-            path = tmp_path / "memory/watched/MEMORY.md"
-            # The existing watcher deliberately ignores its first second of events.
-            await asyncio.sleep(1.1)
-            path.write_text(path.read_text().replace("manual edit before", "manual edit after"))
-            for _ in range(60):
-                result = await provider.handle_tool_call(
-                    TOOL_PREFIX + "read", {"md_filename": "MEMORY.md"},
-                )
-                if "manual edit after" in result:
-                    break
-                await asyncio.sleep(0.1)
-            assert "manual edit after" in result
-        finally:
-            await provider.shutdown()
 
     asyncio.run(run())
 

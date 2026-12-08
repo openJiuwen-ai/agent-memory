@@ -12,6 +12,7 @@ globals:
   vector_enabled: true        # 向量索引 + 向量召回路
   graph_enabled: true         # 图召回路
   rerank_enabled: true        # 披露前精排
+  content_pack_enabled: false # Top-K 后置内容打包总开关（默认关闭；可插拔算子见下方 content_packer）
   embedder_dim: 64
   chunk_size: 120
   policies:                   # 运行时可变策略（交 PolicyManager；值保持字符串）
@@ -28,6 +29,10 @@ globals:
 # ---- 覆盖算子参数 ----
 # fuser:
 #   default: { target: rrf, params: { k: 80 } }
+# content_packer:             # 可插拔内容打包算子（target 默认 default / adaptive，可换自定义注册实现）
+#   default:
+#     target: default
+#     params: { budget_ratio: 0.8, strategy: auto }
 
 # ---- 换真实模型（不配则是 echo 回显桩：返回最后一条 user 消息原文，没有真实推理）----
 # 各 LLM 消费方（classifier / extractor / abstractor / associator / evolver /

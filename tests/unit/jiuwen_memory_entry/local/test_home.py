@@ -67,6 +67,9 @@ def test_template_carries_local_policies_and_document_mode(tmp_path):
     assert memory["authenticator"]["default"]["target"] == "local_token"
     assert memory["binding_policy"]["default"]["target"] == "loopback"
     assert settings["local"]["org"] == "local"
+    assert "capture" not in settings["local"], "capture is managed per install, not service config"
+    assert memory["globals"]["llm_api_key"] == "${JIUWEN_MEMORY_LLM_KEY}"
+    assert memory["globals"]["embedder_api_key"] == "${JIUWEN_MEMORY_EMBED_KEY}"
 
 
 def test_resolve_home_env_override(monkeypatch, tmp_path):
@@ -78,6 +81,43 @@ def test_resolve_home_env_override(monkeypatch, tmp_path):
         assert home.root.name == "jiuwen-memory"
     else:
         assert home.root == Path(os.path.expanduser("~/.jiuwen-memory"))
+
+
+def test_private_write_retries_sharing_violations_and_cleans_up(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.home import _write_private
+
+    path = tmp_path / "state.json"
+    original = os.replace
+    attempts = []
+
+    def replace(source, target):
+        attempts.append(source)
+        if len(attempts) == 1:
+            error = PermissionError("sharing violation")
+            error.winerror = 32
+            raise error
+        original(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    _write_private(path, "first")
+    _write_private(path, "second")
+    assert attempts[0] == attempts[1] != attempts[2]
+    assert path.read_text(encoding="utf-8") == "second"
+    assert not list(tmp_path.glob("*.tmp"))
+
+    with pytest.raises(UnicodeEncodeError):
+        _write_private(path, "\ud800")
+    assert path.read_text(encoding="utf-8") == "second"
+    assert not list(tmp_path.glob("*.tmp"))
+
+    def denied(*_):
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr(os, "replace", denied)
+    with pytest.raises(PermissionError, match="permission denied"):
+        _write_private(path, "third")
+    assert path.read_text(encoding="utf-8") == "second"
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_init_refuses_existing(tmp_path):

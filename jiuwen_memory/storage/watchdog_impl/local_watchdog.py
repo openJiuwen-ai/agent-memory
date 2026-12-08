@@ -30,6 +30,7 @@ import os
 import re
 import threading
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -50,12 +51,13 @@ from jiuwen_memory.common.type_def import (
     Temporal,
 )
 from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_value
-from jiuwen_memory.storage.markdown_impl import experience_blocks
+from jiuwen_memory.storage.markdown_impl import experience_blocks, profile_document
 from jiuwen_memory.storage.markdown_impl._md_blocks import collect_md_blocks
 from jiuwen_memory.storage.markdown_impl._md_path import (
     _FILE_NAME_TO_CLASS,
     collective_document_target,
     collective_landing_metadata,
+    is_collective_diary_path,
     team_from_md_path,
 )
 from jiuwen_memory.storage.markdown_impl._md_path import (
@@ -327,6 +329,8 @@ class LocalWatchdog(Watchdog):
         md_filename = self._to_rel_path(abs_path)
         if md_filename is None:
             return  # 不在 memory 目录下，忽略
+        if profile_document.is_profile_path(md_filename):
+            return
         if (
             md_filename != experience_blocks.DOCUMENT_PATH
             and md_filename.rsplit("/", 1)[-1] == experience_blocks.FILE_NAME
@@ -473,6 +477,7 @@ class LocalWatchdog(Watchdog):
         Mirrors ``_sync_one``'s two-sided baseline: active rows missing a block mean a
         delete, file blocks the index never saw mean an insert. History rows
         (superseded/archived/forgotten) do not count as drift by themselves.
+        Existing collective diaries only have new blocks to recover.
         """
         resolved_path = _resolve_in_root(self._markdown_root, md_filename)
         if resolved_path is None:
@@ -490,6 +495,8 @@ class LocalWatchdog(Watchdog):
         if not os.path.isfile(resolved_path):
             return bool(active_hashes)
         new_hashes = {h for h, _, _ in collect_md_blocks(resolved_path)}
+        if is_collective_diary_path(md_filename):
+            return bool(new_hashes - known_hashes)
         return bool(active_hashes - new_hashes or new_hashes - known_hashes)
 
     # -- 内部：同步逻辑（在 to_thread 线程跑） ------------------------------- #
@@ -550,6 +557,8 @@ class LocalWatchdog(Watchdog):
         """
         if md_filename == experience_blocks.DOCUMENT_PATH:
             return self._sync_experience(md_filename, deleted)
+        if profile_document.is_profile_path(md_filename):
+            return False
         scope = self._scope
         # ① 旧 unit 全集（含 content_hash）——insert 侧「已知块」扣除基准。用全集而非
         #    active：archived/forgotten 行的 md 块仍留在文件里（FORGET/ARCHIVE 只改
@@ -568,6 +577,7 @@ class LocalWatchdog(Watchdog):
         for unit_id, ch in old_pairs:
             old_by_hash[ch] = unit_id
         old_hash_set = set(old_by_hash.keys())
+        collective_diary = is_collective_diary_path(md_filename)
 
         # ② 新 (content_hash, content) list（按块结构解析 md，保留 content 原文供建 unit）。
         # collect_md_blocks 返回三元组 (hash, content, block_index)，看门狗只取前两元
@@ -585,12 +595,19 @@ class LocalWatchdog(Watchdog):
                 )
                 return False
             if os.path.isfile(resolved_path):
-                new_pairs = [(h, c) for h, c, _ in collect_md_blocks(resolved_path)]
+                blocks = collect_md_blocks(resolved_path, deduplicate=not collective_diary)
+                new_pairs = [(h, c) for h, c, _ in blocks]
                 new_hash_set = {h for h, _ in new_pairs}
 
         # ④ diff
         to_delete = old_hash_set - new_hash_set
         to_insert_pairs = [(h, c) for h, c in new_pairs if h not in known_hash_set]
+        if collective_diary:
+            # A shared file identifies its owner. Only an explicit edit identifies the old unit.
+            if not deleted:
+                to_delete.clear()
+            new_counts = Counter(ch for ch, _ in new_pairs)
+            to_insert_pairs = [(h, c) for h, c in to_insert_pairs if new_counts[h] == 1]
 
         if not to_delete and not to_insert_pairs:
             logger.debug("LocalWatchdog: no drift, skip sync %s", md_filename)
@@ -604,31 +621,45 @@ class LocalWatchdog(Watchdog):
         )
 
         # Capture ownership and replaced-block classification before deleting old rows.
-        inherited_scope = self._scope
-        if to_insert_pairs:
-            inherited_scope = self._shadow.latest_scope_by_md(scope, md_filename) or self._scope
+        insert_scope = self._scope
+        if to_insert_pairs and not collective_diary:
+            insert_scope = self._shadow.latest_scope_by_md(scope, md_filename) or self._scope
 
-        inherit_credential = False
-        insert_scope = inherited_scope
-        if to_delete and to_insert_pairs:
+        replaced_units: list[MemoryUnit] = []
+        all_loaded = True
+        if collective_diary and to_insert_pairs:
+            visible_pairs = old_pairs + self._shadow.list_units_by_md(
+                scope, md_filename, lifecycle=LifecycleState.ARCHIVED.value,
+            )
+            owners, all_loaded = self._load_units_for_sync(
+                [uid for uid, _ in (visible_pairs or all_pairs)], scope,
+            )
+            homes = {(unit.scope.org, unit.scope.space, unit.scope.user) for unit in owners}
+            if not all_loaded or len(homes) != 1 or not owners[0].scope.user:
+                return False
+            insert_scope = owners[0].scope
+            old_counts = Counter(ch for _, ch in visible_pairs)
+            missing_ids = {uid for uid, ch in visible_pairs if new_counts[ch] < old_counts[ch]}
+            replaced_units = [unit for unit in owners if unit.id in missing_ids]
+        elif to_delete and to_insert_pairs:
             replaced_ids = [uid for uid, ch in old_pairs if ch in to_delete]
-            replaced_units, all_loaded = self._load_units_for_sync(
-                replaced_ids, inherited_scope
-            )
-            inherit_credential = (not all_loaded) or any(
-                normalize_is_credential_value(
-                    (unit.system_metadata or {}).get("is_credential")
-                )
-                == "true"
-                for unit in replaced_units
-            )
+            replaced_units, all_loaded = self._load_units_for_sync(replaced_ids, insert_scope)
             single_replacement = len(to_delete) == 1 and len(to_insert_pairs) == 1
             if all_loaded and single_replacement and len(replaced_units) == 1:
                 insert_scope = replaced_units[0].scope
+        inherit_credential = (not all_loaded) or any(
+            normalize_is_credential_value(
+                (unit.system_metadata or {}).get("is_credential")
+            )
+            == "true"
+            for unit in replaced_units
+        )
 
         # delete 分支
         if to_delete:
             del_ids = [old_by_hash[h] for h in to_delete]
+            if collective_diary:
+                del_ids = [uid for uid, ch in old_pairs if ch in to_delete]
             self._shadow.delete_units(scope, del_ids)
             logger.info(
                 "LocalWatchdog: deleted %d unit(s) from %s (md changed/removed)",
@@ -638,9 +669,8 @@ class LocalWatchdog(Watchdog):
 
         # insert 分支：建新 unit（content 原文来自 new_pairs）
         if to_insert_pairs:
-            # scope 继承：1 对 1 替换时直接沿用被替换旧块的 scope；其余按 md_filename
-            # 查该文件最新一条 unit 的 scope（无历史落 self._scope）。分类元数据按替换块
-            # 继承，多块替换或无法查回旧块时保守保留 is_credential="true"。
+            # 普通文档 1 对 1 替换时沿用旧块 scope，其余从该文件最新条目继承。
+            # 群体日记只恢复归属可确认的新块；凭据分类按可能被替换的旧块保守继承。
             units = [
                 self._build_unit(md_filename, content, insert_scope)
                 for _, content in to_insert_pairs

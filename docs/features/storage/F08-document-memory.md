@@ -70,7 +70,7 @@ md 与影子索引的关系是**单向分工**而非互为镜像：召回走影�
 
 块格式恒为 `# {标题}\n{正文单行}\n\n`：
 
-- **标题分流**：daily 文件用 `coords["team"]`（标识来源团队）；其余文件用 `system_metadata["md_title"]`（LLM 抽取时与 tier/tags 同 prompt 生成），缺失均为空标题。文件编辑后同步解析标题回填影子索引，但召回不依赖解析 md。
+- **标题分流**：daily 文件优先取 `coords["team"]`（标识来源团队），缺失或单 Agent 场景回落 `system_metadata["md_title"]`；其余文件用 `system_metadata["md_title"]`（LLM 抽取时与 tier/tags 同 prompt 生成），两者皆空时为空标题。文件编辑后同步解析标题回填影子索引，但召回不依赖解析 md。
 - **正文单行**是存储层强约束（见决策六）。
 
 `write` 落盘后**就地回填** `unit.system_metadata[MD_FILENAME_KEY]`（md 相对路径），供影子索引落 `memory_unit.md_filename` 列、看门狗定位文件。整批共持一次锁、按文件分组一次追加写（同文件多 unit 的块拼一起，减少 IO）。

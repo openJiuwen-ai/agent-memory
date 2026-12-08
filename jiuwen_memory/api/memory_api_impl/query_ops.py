@@ -14,10 +14,16 @@ from functools import partial
 from pathlib import PurePosixPath
 from typing import Any
 
-from jiuwen_memory.api.collective import collective_coordinates, dimensions_of
+from jiuwen_memory.api.collective import (
+    collective_coordinates,
+    dimensions_of,
+    select_collective_coordinates,
+)
 from jiuwen_memory.api.personal_memory import (
+    PERSONAL_PROJECT_SPACE,
     PersonalScopeBinding,
     personal_scope_binding,
+    portal_owns_collective_scope,
     search_personal_records,
 )
 from jiuwen_memory.api.search_options import SearchOptions
@@ -36,6 +42,7 @@ from jiuwen_memory.common.plaintext import PlaintextDataError
 from jiuwen_memory.common.security import principal, space_predicates
 from jiuwen_memory.common.security.authorization.collective_read import (
     ORDINARY_VISIBILITY,
+    diary_visibility,
     own_visibility,
 )
 from jiuwen_memory.common.security.privacy.base import privacy_operation
@@ -45,6 +52,7 @@ from jiuwen_memory.common.trace import TraceLevel, traced
 from jiuwen_memory.common.type_def import (
     COORDS_KEY,
     EXT_MAX_TOKENS,
+    MD_FILENAME_KEY,
     CandidateSource,
     ChannelError,
     Context,
@@ -109,6 +117,7 @@ from .local_support import (
     _list_routing_clauses,
     _normalize_list_extensions,
     _parse_max_tokens,
+    _pop_content_pack_keep_count,
     _pop_coords,
     _pop_query_context,
     _pop_spaces,
@@ -132,6 +141,15 @@ logger = get_logger("jiuwen_memory.api.memory_api_impl.local_memory_api")
 _CONSOLIDATION_FACT_KEYS = frozenset(
     {"schema_entity_id", "schema_property_name", "schema_property_operation"}
 )
+
+
+def _reject_collective_coordinate_change(unit: MemoryUnit, patch: MemoryPatch) -> None:
+    metadata = patch.system_metadata or {}
+    if is_collective_metadata(unit.system_metadata) and any(
+        key in metadata and metadata[key] != unit.system_metadata.get(key, "")
+        for key in ("project", "team", MD_FILENAME_KEY)
+    ):
+        raise ValidationError("Collective source coordinates and document path cannot be changed")
 
 
 def _clear_consolidation_marks(patch: MemoryPatch) -> MemoryPatch:
@@ -216,7 +234,10 @@ class QueryOpsMixin:
         """将原有平铺参数装成选项，委托统一查询入口。"""
         if "personal" in context.extensions:
             selection = context.extensions["personal"]
-            valid_selection = isinstance(selection, dict) and selection.keys() <= {"source"}
+            valid_selection = (
+                isinstance(selection, dict)
+                and selection.keys() <= {"source", "space"}
+            )
             personal_only = (
                 context.scope == Scope() and set(context.extensions) == {"personal"}
                 and valid_selection
@@ -231,11 +252,14 @@ class QueryOpsMixin:
                 None, None, 1, True, "", None, None, None,
             )
             if not personal_only or has_recall_options or options != defaults:
-                raise ValidationError("personal search only accepts a query, source and top_k")
+                raise ValidationError(
+                    "personal search only accepts a query, source, space and top_k"
+                )
             if not isinstance(query, str) or not query.strip():
                 raise ValidationError("query must be a non-empty string")
+            shared_space = self._personal_space(selection.get("space"))
             hits = search_personal_records(
-                self, self._personal_candidates(security), query,
+                self, self._personal_bindings(security, shared_space), query,
                 security=security, top_k=top_k, source=selection.get("source"),
                 read_scope=partial(self._list_scope, skip_unavailable_scope=True),
                 skip_candidate=lambda unit: self._requires_continuity_point_read(
@@ -288,6 +312,7 @@ class QueryOpsMixin:
         extensions = dict(context.extensions)
         max_tokens = _parse_max_tokens(extensions.pop(EXT_MAX_TOKENS, None))
         query_context = _pop_query_context(extensions)
+        content_pack_keep_count = _pop_content_pack_keep_count(extensions)
         pipeline = extensions.pop("retrieval_pipeline", None)
         self._queries.validate_retrieval_pipeline(pipeline)
         if self._privacy is not None:
@@ -320,6 +345,7 @@ class QueryOpsMixin:
             text=query, filters=options.filters, as_of=options.as_of,
             top_k=options.top_k, disclosure=options.disclosure,
             max_tokens=max_tokens, with_trajectory=options.with_trajectory,
+            content_pack_keep_count=content_pack_keep_count,
             extensions=extensions, hierarchy_kind=hierarchy.hierarchy_kind,
             hierarchy_role=hierarchy.hierarchy_role,
             span_start=hierarchy.span_start, span_end=hierarchy.span_end,
@@ -334,7 +360,7 @@ class QueryOpsMixin:
             if view_requested:
                 raise ValidationError("collective recall cannot be combined with continuity views")
             return self._search_collective(context, rq, security=security)
-        if self._document_mode:
+        if self._document_mode and not portal_owns_collective_scope(context.scope, security):
             rq.filters = and_merge(rq.filters, [ORDINARY_VISIBILITY])
         if view_requested:
             if spaces is not None:
@@ -786,6 +812,34 @@ class QueryOpsMixin:
                 eligible.append(deepcopy(binding))
         return eligible
 
+    @staticmethod
+    def _personal_space(value) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValidationError("personal space must be a non-empty label")
+        space = value.strip()
+        if not space:
+            raise ValidationError("personal space must be a non-empty label")
+        if len(space) > 128:
+            raise ValidationError("personal space must be a non-empty label")
+        if any(ord(char) < 32 for char in space):
+            raise ValidationError("personal space must be a non-empty label")
+        return space
+
+    def _personal_bindings(
+        self, security: RequestSecurityContext, space: str | None = None,
+    ) -> list[PersonalScopeBinding]:
+        candidates = self._personal_candidates(security)
+        if space is None:
+            return candidates
+        shared = security.attributes.get(PERSONAL_PROJECT_SPACE) == space
+        return [
+            PersonalScopeBinding(binding.scope) if shared else binding
+            for binding in candidates
+            if binding.scope.space == space
+        ]
+
     def list(
         self,
         scope: Scope | None = None,
@@ -807,17 +861,19 @@ class QueryOpsMixin:
                 "lifecycle",
                 "snapshot", "include_lifecycle_counts", "overview_timezone",
                 "collective_destination", "team_label",
+                "space",
             }
             if not personal_only or has_scoped_filters or not valid_selection:
                 raise ValidationError("invalid personal list options; omit scope")
             selection = dict(selection)
+            shared_space = self._personal_space(selection.pop("space", None))
             memory_type = selection.pop("memory_type", None)
             if memory_type is not None and (
                 not isinstance(memory_type, str) or not memory_type.strip()
             ):
                 raise ValidationError("memory_type must be a non-empty string")
             selected_types = [memory_type] if memory_type is not None else None
-            candidates = self._personal_candidates(security)
+            candidates = self._personal_bindings(security, shared_space)
             bindings = {scope_key(binding.scope): binding for binding in candidates}
 
             def read_scope(target, start, size):
@@ -898,13 +954,19 @@ class QueryOpsMixin:
                     )
                 ],
             )
-        if self._document_mode:
+        if self._document_mode and not portal_owns_collective_scope(scope, security):
             coordinates = collective_coordinates(security)
             visibility = ORDINARY_VISIBILITY
             if coordinates is not None:
                 self._require_collective_subject(scope, security, Action.READ, "list")
+                bound = dimensions_of(scope, coordinates)
+                selected = select_collective_coordinates(
+                    coordinates, normalized_extensions.get(COORDS_KEY),
+                )
                 active = set(self._member_store().active_dimensions(scope))
-                visibility = own_visibility(active.intersection(dimensions_of(scope, coordinates)))
+                allowed = active.intersection(dimensions_of(scope, selected))
+                visibility = own_visibility(allowed)
+                effective_filters = and_merge(effective_filters, [diary_visibility(bound, allowed)])
             effective_filters = and_merge(effective_filters, [visibility])
         # list 必须注入第一族，否则个体空间的隔离只在 search 上成立：它是同样按空间返回
         # 条目的批量入口，不注入的后果与 search 同因同向。第二段逐条鉴权不能替代谓词——
@@ -1127,6 +1189,7 @@ class QueryOpsMixin:
         patch = _clear_consolidation_marks(patch)
         self._ensure_space_writable(scope)
         before = asyncio.run(self._queries.get(unit_id, scope, None))
+        _reject_collective_coordinate_change(before, patch)
         plan = None
         if self._commands.requires_update_preparation(before, patch):
             plan = asyncio.run(self._commands.prepare_update(unit_id, scope, patch))
@@ -1188,6 +1251,7 @@ class QueryOpsMixin:
         self._ensure_audit_integrity_healthy()
         before = asyncio.run(self._queries.get(unit_id, scope, None))
         self._guard_collective_unit(before, security)
+        _reject_collective_coordinate_change(before, patch)
         _reject_memory_type_transition(before, patch.system_metadata)
         if self._privacy is not None:
             from dataclasses import replace as copy_patch
@@ -1648,11 +1712,23 @@ class QueryOpsMixin:
             space_action=_evolve_space_action(mode),
         )
         self._ensure_space_writable(scope)
-        if (
-            (hierarchy_options is not None or reuse_existing is not False)
-            and self._hierarchy_enabled()
+        reuse_profile_schedule = (
+            reuse_existing is True
+            and mode is EvolveMode.MEMORY_CONSOLIDATE
+            and dreaming is True
+            and candidate is None
+            and channel is Channel.BACKGROUND
+        )
+        unused_hierarchy_options = hierarchy_options is not None or (
+            reuse_existing is not False and not reuse_profile_schedule
+        )
+        if unused_hierarchy_options and (
+            mode is EvolveMode.MEMORY_CONSOLIDATE or self._hierarchy_enabled()
         ):
-            raise ValidationError("仅 HIERARCHY 接受 hierarchy_options/reuse_existing")
+            raise ValidationError(
+                "hierarchy_options 仅用于 HIERARCHY；"
+                "reuse_existing 仅用于 HIERARCHY 或默认画像后台周期任务"
+            )
         self._ensure_audit_integrity_healthy()
         # 三态分发（dreaming F13 D2）：False=幂等注销（不命中不退化）；True=注册；
         # None=立即执行。持续授权（每 tick 复验）与 fan-out 逐桶裁决都在 API 层
@@ -1670,6 +1746,9 @@ class QueryOpsMixin:
                 },
             )
             return None
+        if mode is EvolveMode.MEMORY_CONSOLIDATE:
+            self._authorize_profile_owner(scope, security)
+            self._require_profile()
         if dreaming is True:
             job_id = self._dreaming.register(
                 scope=scope,
@@ -1678,6 +1757,7 @@ class QueryOpsMixin:
                 candidate=candidate,
                 interval=interval,
                 security=security,
+                keep_matching_interval=reuse_profile_schedule,
             )
             self._log(
                 identity,
@@ -1694,13 +1774,14 @@ class QueryOpsMixin:
         # 立即执行：fan-out 候选源先逐桶裁决（获准桶 / 拒绝桶标签），再走纯执行链。
         buckets, denied = self._dreaming.authorize_fan_out(security, scope, candidate, mode)
         job_id = asyncio.run(
-            self._commands.evolve(
-                scope,
-                mode,
-                channel,
+            self._dreaming.submit_evolve(
+                scope=scope,
+                mode=mode,
+                channel=channel,
                 candidate=candidate,
                 buckets=buckets,
                 denied_scopes=denied,
+                security=security,
             )
         )
         detail = {

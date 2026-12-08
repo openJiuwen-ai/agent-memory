@@ -74,6 +74,7 @@ from jiuwen_memory.control import (
     UpdateSelector,
 )
 from jiuwen_memory.control.application.personal_memory import PersonalPage, PersonalSearchResult
+from jiuwen_memory.control.video_resources import VideoResourceService
 from jiuwen_memory.retrieval import DisclosureLevel, RetrievalResult
 from jiuwen_memory.storage.collective_members import Dimension, Member, MemberStatus
 
@@ -466,6 +467,7 @@ class MemoryAPI(ABC):
         可选四类候选源，缺省谓词全量源）；``dreaming=True`` 注册定时
         （``interval>0``，KV 持久化，重启恢复）；``dreaming=False`` 注销
         （命中 (scope, mode) 注册则取消并删除，返回 None）。
+        MEMORY_CONSOLIDATE 的默认后台周期任务可用 reuse_existing=True 复用相同周期的注册。
         """
 
     @abstractmethod
@@ -476,7 +478,8 @@ class MemoryAPI(ABC):
         *,
         security: RequestSecurityContext,
         line_range: tuple[int, int] | None = None,
-    ) -> list[MemoryUnit]:
+        whole_document: bool = False,
+    ) -> list[MemoryUnit] | dict[str, str]:
         """按 ``md_filename`` + 行范围读 md 文件原文，返回命中的 MemoryUnit 列表（F08）。
 
         入参形态与 :meth:`search` 一致（用 ``context: Context``）：``context.scope``
@@ -491,6 +494,9 @@ class MemoryAPI(ABC):
         本层据 ``context.scope`` 鉴权 ``READ``（单段，与 :meth:`get` / :meth:`list`
         同口径，F08 D5）。文档模式真源是 md + 影子索引，非文档模式无 md 文件——
         ``InMemoryEngine`` 抛 :class:`~common.errors.ValidationError`。
+
+        ``whole_document=True`` 读取本人的 Dreaming ``user_profile.md``，不接受行范围或
+        Context 扩展。返回 ``{"body": ..., "revision": ...}``，未生成时两个字段均为空。
         """
 
     @abstractmethod
@@ -502,7 +508,8 @@ class MemoryAPI(ABC):
         new_text: str,
         *,
         security: RequestSecurityContext,
-    ) -> list[MemoryUnit]:
+        revision: str | None = None,
+    ) -> list[MemoryUnit] | dict[str, str]:
         """按 ``md_filename`` + ``old_text`` 在文件内做唯一替换，返回受影响的新
         MemoryUnit 列表（F08）。
 
@@ -519,6 +526,9 @@ class MemoryAPI(ABC):
 
         本层据 ``context.scope`` 鉴权 ``WRITE``（单段，与 :meth:`add` 同口径——edit 本质
         是写入新记忆，语义对齐 ``add`` 而非 ``update``，F08 D5 / R6）。
+
+        传入 ``revision`` 则按版本替换本人的 Dreaming ``user_profile.md`` 全文。
+        ``old_text`` 传空字符串，``new_text`` 为新正文；返回正文和新版本。
         """
 
     @abstractmethod
@@ -534,6 +544,16 @@ class MemoryAPI(ABC):
         """Pre-flight WRITE 鉴权，不落盘。用于长耗时摄入任务入队前拒绝无权限请求，
         避免 DoS（队列被无权限请求占满）。后台实际写入仍保留一次鉴权作防御层。
         """
+
+    @property
+    def video_resources(self) -> VideoResourceService | None:
+        """Optional scope-authorized native video resource service for trusted hosts."""
+        return None
+
+    @property
+    def video_embedding_configured(self):
+        """Whether this runtime has an embedding configuration for new video ingestion."""
+        return getattr(self, "_video_embedding_configured", False)
 
     def supports_video_ingest(self) -> bool:
         """Whether the explicit local-video ingest route is fully assembled."""

@@ -46,6 +46,7 @@ from jiuwen_memory.construction.evolver_impl.orchestrating_evolver import (
     OrchestratingEvolver,
     _opt_appraiser,
     _opt_curator,
+    _resolve_dedup_reference,
     _resolve_message_store,
     _resolve_read_domain,
 )
@@ -259,18 +260,23 @@ class DynamicEvolver(OrchestratingEvolver):
         hits: list[tuple[MemoryUnit, float]],
         prompt: str,
     ) -> tuple[DedupDecision, MemoryUnit | None, float]:
-        hit_map = {unit.id: (unit, score) for unit, score in hits[:5]}
-        existing_text = "\n\n".join(
-            f"[Memory ID: {unit.id}]\nContent: {format_role_line(unit)}\n"
-            f"Tier: {unit.tier.value}\nSimilarity: {score:.3f}\n{time_context(unit)}"
-            for unit, score in hits[:5]
-        )
+        visible_hits = hits[:5]
+        ref_units: dict[str, MemoryUnit] = {}
+        existing_blocks: list[str] = []
+        for index, (unit, score) in enumerate(visible_hits, start=1):
+            reference = f"e{index}"
+            ref_units[reference] = unit
+            existing_blocks.append(
+                f"[Memory ID: {reference}]\nContent: {format_role_line(unit)}\n"
+                f"Tier: {unit.tier.value}\nSimilarity: {score:.3f}\n{time_context(unit)}"
+            )
+        existing_text = "\n\n".join(existing_blocks)
         messages = [
             ChatMessage(role="system", content=prompt),
             ChatMessage(
                 role="user",
                 content=(
-                    f"Candidate ID: {candidate.id}\n"
+                    "Candidate ID: c1\n"
                     f"Candidate content: {format_role_line(candidate)}\n"
                     f"{time_context(candidate)}\n\n"
                     f"Existing memories:\n{existing_text or '(none)'}"
@@ -294,8 +300,12 @@ class DynamicEvolver(OrchestratingEvolver):
                 decision.value, candidate.id[:8],
             )
             return DedupDecision.ADD, None, 0.0
-        existing_id = str(payload.get("existing_id", "")).strip()
-        existing, score = hit_map.get(existing_id, (None, 0.0))
+        existing = _resolve_dedup_reference(payload.get("existing_id"), ref_units, "e")
+        score = (
+            next((hit_score for hit_unit, hit_score in visible_hits if hit_unit is existing), 0.0)
+            if existing is not None
+            else 0.0
+        )
         if decision in {DedupDecision.UPDATE, DedupDecision.SUPERSEDE} and existing is None:
             raise ValueError("修改型决策必须引用本次召回中的 existing_id")
         if decision == DedupDecision.NOOP and existing is None and is_credential_unit(candidate):

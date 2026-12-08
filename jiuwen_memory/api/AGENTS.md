@@ -13,6 +13,8 @@
 
 个人记忆纠正／遗忘先复核绑定与真源读取权限，再委托 MemoryAPI.update／delete 判定修改权限；纠正采用 SUPERSEDE，遗忘采用 FORGET。
 
+个人 Portal 的可信浏览器上下文允许非委托用户管理本人范围内的未分享群体条目；列表、检索与单条操作沿用原有鉴权。普通工具请求仍执行群体可见性规则。
+
 Portal 入口确定手动新增的范围和来源。实际写入由 `MemoryAPI.add` 执行授权。
 
 个人列表的来源、Agent、文档项目、认知层级、记忆分类、生命周期及正文／标签子串筛选委托控制层在完整
@@ -51,7 +53,7 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 | `personal_memory.py` | 按认证身份判定个人范围和历史记录归属，复用 MemoryAPI 做单条读取和检索候选限制 |
 | `collective.py` | SDK 和受信 HTTP 宿主的群体坐标绑定与子集验证 |
 | `memory_api_impl/collective_ops.py` | 结构化来源写入和成员治理的 PEP，读取成员事实后由 PDP 生成群体召回计划 |
-| `memory_api.py` | MemoryAPI 抽象接口：统一语义定义（add/batch_add/check_write/supports_video_ingest/prepare_video_ingest/submit_ingest/search/list/get/update/delete/evolve/admin/inspect/trace/audit/grant/revoke/space 管理）；另有写入回执的进程内可信探测（`supports_operation_receipt` / `operation_receipt` / `receipt_evicted` / `receipt_epoch`），均为非抽象默认成员、不进传输契约 |
+| `memory_api.py` | MemoryAPI 抽象接口：统一语义定义（add/batch_add/check_write/supports_video_ingest/prepare_video_ingest/submit_ingest/search/list/get/update/delete/evolve/read_md_file/edit_md_file/admin/inspect/trace/audit/grant/revoke/space 管理）；另有写入回执的进程内可信探测（`supports_operation_receipt` / `operation_receipt` / `receipt_evicted` / `receipt_epoch`），均为非抽象默认成员、不进传输契约 |
 | `memory_api_impl/` | 具体实现目录 |
 | `memory_api_impl/assembly.py` / `managed_assembly.py` | 公开装配及托管配置注入（含写入编排：执行器、per-user 锁、`WriteOrchestrator`，并在 `deployment.multi_instance=true` 配进程内锁时装配失败）：assemble 返回 MemoryAPI；assemble_runtime 返回 api/authenticate/start/start_background/close 句柄，并在创建 SDK 时设置进程共用的日志输出；assemble_server_runtime 增量提供安全组合与共享 audit。私有 Kernel 持有原始端口。close 先停止准入，再等待 watcher/摄入/调度任务结束；wait=False 由单个收尾线程完成屏障与资源释放，wait=True 等待并报告异常；共享所有者统一关闭 shadow 和安全依赖 |
 | `memory_api_impl/local_memory_api.py` | LocalMemoryAPI facade：构造、属性，公开方法由 mixin 提供 |
@@ -60,6 +62,7 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 | `memory_api_impl/human_view_ops.py` | HumanViewOpsMixin：可选 begin_human_view/finish_human_view 安全入口；Runtime 适配器转发到 API，API 内执行认证并经 Engine 返回用户访问正文 |
 | `memory_api_impl/write_ops.py` | WriteOpsMixin：add/batch 与落点解析，鉴权后走 CommandService；`system_metadata.merge_extract` 在此剥离并校验，调用级开关与部署级开关取逻辑与，不进入 MemoryUnit；`add_async` 的 `@privacy_operation` / `@traced` 覆盖路由、鉴权与写入整段操作，三者经注入执行器分别走 llm / io 泳道 |
 | `memory_api_impl/query_ops.py` | QueryOpsMixin：search/list/get/update/delete/evolve/batch_update，鉴权后走 Query/Command；无路由文档模式的 search 在 API 层把 project 坐标折算为收窄谓词；个人模式逐范围授权读取；Schema 更新对 Command 返回的计划逐项鉴权后提交；evolve 的 dreaming 三态分发委托 `DreamingCoordinator`；batch_update 编排唯一真源在此层——`engine.permission_contexts_for_update(selector)` 取候选鉴权后逐条走单条 update 的 prepare→鉴权→commit 链路（引擎不提供整批方法），`selector.limit`/参数 `limit` 统一正整数校验，逐条模式 limit 只做下界承诺不截断候选集 |
+| `memory_api_impl/profile_ops.py` | ProfileOpsMixin：Dreaming 画像本人鉴权、整文档读写和生成回调；读写经 MdOpsMixin 的公开 Markdown 入口。 |
 | `memory_api_impl/md_ops.py` | MdOpsMixin（F08）：`read_md_file` / `edit_md_file`，经 Engine 窄端口委托（非经 `_commands.write`/`_queries.get`）。鉴权对齐 `get`（READ 单段）/ `add`（WRITE 单段，edit 走继承式 SUPERSEDE 本质是写新记忆，D5）；`read_md_file` 的鉴权与审计 target 是折算后的空间级反查 scope（与写入侧对落点判权对称，空 space 不绕过空间轴判权），折算不出退回 raw scope 时判权/审计/反查三轴同轴；project 解析在 Engine 层 `project_from_context`，本层不拆 Context。返回前剥瞬态键（coords 等是路径解析依据，不是条目属性）。`edit_md_file` 经 `_ensure_space_writable`（与 `add` 同，装配空间级判定时由 `ENTRY_RULES` 登记 `edit_md_file` 触发状态校验） |
 | `memory_api_impl/dreaming.py` | DreamingCoordinator + DreamingDriverJob：dreaming 编排（PEP 边界）——leader-only 注册、`CANCEL_REQUESTED` 持久化幂等注销、generation 隔离旧代 Driver、生命周期操作串行与短状态锁分离、按 leader 任期缓存恢复结果、每 tick 持续授权（`created_by` 复验）、fan-out 逐桶裁决；Coordinator 只持鉴权、提交、调度、注册表、Engine 候选 scope 枚举窄端口，不反向持有完整 API；驱动 Job 每 tick 经 `commands.evolve` 提交一次性 EvolveJob |
 | `memory_api_impl/admin_ops.py` | AdminOpsMixin：`submit_ingest`、任务、admin、治理、verify_audit、grant/revoke |
@@ -313,6 +316,9 @@ HTTP/CLI 从 MemoryAPI 反射原方法，MCP 只提供原 memory_evolve。
 
 ### Runtime 周期注册
 
+常驻宿主在 Runtime 装配前统一解析文档目录和画像周期，并补齐调度器与持久注册表的默认配置。
+画像周期任务通过 evolve 的 MEMORY_CONSOLIDATE 分支登记，由 DreamingCoordinator 判断是否复用已有注册。
+
 assembly 的 MemoryRuntime / ServerRuntime 提供异步 start_background_jobs，关闭屏障前后
 检查注册状态，不在持锁时 await 调度器。装配期绑定 QueryOps._start_background_jobs
 私有回调，Runtime 才公开同名注册能力；具体 API 不保留公开注册方法。内部入口只做固定 home 的
@@ -341,8 +347,22 @@ query_ops 消费 retrieval_pipeline 扩展键并写入 RetrievalQuery.pipeline�
 
 接续服务和可信连接映射由装配根通过 LocalMemoryAPI 构造参数注入，不在构造后改写其私有成员。一次性维护工具（如关系迁移脚本）走公开的 `assemble_maintenance_ports`，不 import 内核私有装配函数。
 
+文档画像的 LLM 在装配层按配置注入。具名引用按需解析，与其他组件共享对应实例。
+
 Trace 装配为每个 API、Scheduler 与摄入执行器绑定独立策略及具名插件，Access 通过
 begin_api_trace 选择本实例策略。成功装配才更新进程内 begin_trace 的 legacy 默认值。
 trace 文件插件与其他 runtime 资源共同在后台屏障后释放，装配失败关闭新建 sink。
 
 经验按作者清除在回调运行时发现同组织的经验效用空间，不依赖预先配置空间清单；周期整理仍由任务注册范围和逐桶鉴权约束。
+
+### 原生视频归档接线
+
+装配计算只读 `video_embedding_configured` 能力；未配置时视频预检与受管摄入拒绝，不更改普通文本能力。
+资源服务的模型更新器只绑定本次装配中已缓存的共享视频目标；接入层通过公开 video_resources 能力使用它，
+不读取 Engine 或模型插件私有属性。Embedding 保存不更新该运行时能力，必须重启重新装配。
+
+LocalMemoryAPI 的 add/add_async 与 batch_add 路径在鉴权后调用视频资源服务准备副本；submit_ingest 沿原有 add 任务体复用同一接线。写入成功回执先独立保存，再通知归档；失败或未知提交状态保留对账标记。MemoryAPI.video_resources 是受信宿主使用的可选能力，未装配返回 None。资源契约位于 control/video_resources.py；api 仅导出 VideoResourceService、VideoResourceError、VIDEO_RESOURCE_PREFIX 与可信宿主工厂 create_video_resources，不导出实现模块。入口不得导入 control/common 实现路径。
+
+视频支持查询和导入预检同时复核已装配视频资源服务的运行时启停状态；不从浏览器字段自述推断实际状态。
+
+视频资源宿主工厂与原生 Runtime 均经 VideoResourceProducer 配置装配；API 不直接构造 VideoLibrary。

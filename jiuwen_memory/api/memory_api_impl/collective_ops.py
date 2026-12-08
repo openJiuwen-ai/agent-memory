@@ -7,16 +7,22 @@ from datetime import UTC, datetime
 from jiuwen_memory.api.collective import (
     COLLECTIVE_MANAGER_ID,
     collective_coordinates,
+    collective_profile_scope,
     dimensions_of,
     select_collective_coordinates,
 )
+from jiuwen_memory.api.personal_memory import portal_owns_collective_scope
 from jiuwen_memory.common.errors import (
     PermissionDeniedError,
     UnsupportedCapabilityError,
     ValidationError,
 )
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.security.authorization.collective_read import COLLECTIVE_MEMBER_LIMIT
+from jiuwen_memory.common.security.authorization.collective_read import (
+    COLLECTIVE_MEMBER_LIMIT,
+    diary_coordinates,
+    diary_visibility,
+)
 from jiuwen_memory.common.security.authorization.scope_rules import PrincipalPath, scope_covers
 from jiuwen_memory.common.security.request_context import reset_request_id, set_request_id
 from jiuwen_memory.common.security.space_decision import ATTR_PRINCIPAL_PATH
@@ -27,9 +33,21 @@ from jiuwen_memory.common.security.types import (
     ResourceDescriptor,
     Role,
 )
-from jiuwen_memory.common.type_def import MD_TITLE_KEY, Context, MemoryUnit, Modality, Scope, Segment
+from jiuwen_memory.common.type_def import (
+    MD_TITLE_KEY,
+    Context,
+    MemoryUnit,
+    Modality,
+    Scope,
+    Segment,
+    Temporal,
+)
 from jiuwen_memory.common.type_def.filter import and_merge
-from jiuwen_memory.common.type_def.memory_filter import is_collective_metadata
+from jiuwen_memory.common.type_def.memory_filter import (
+    collective_destination_of,
+    is_collective_diary,
+    matches_memory_unit,
+)
 from jiuwen_memory.control.collective.cross_space_recall import SpaceRecallTarget
 from jiuwen_memory.control.executor import ExecutorLane
 from jiuwen_memory.control.pipeline import route_value_of
@@ -56,25 +74,35 @@ class CollectiveOpsMixin:
         return self._collective_members
 
     def _guard_collective_unit(self, unit: MemoryUnit, security: RequestSecurityContext) -> None:
-        if not is_collective_metadata(unit.system_metadata):
+        metadata = unit.system_metadata
+        destination = collective_destination_of(metadata)
+        if not destination or portal_owns_collective_scope(unit.scope, security):
             return
-        if unit.system_metadata.get("shareable") is True:
+        daily = is_collective_diary(metadata)
+        if not daily and metadata.get("shareable") is True:
             return
         coordinates = self._require_collective_subject(
             unit.scope, security, Action.READ, "read unit",
         )
         current = set(dimensions_of(unit.scope, coordinates))
         active = set(self._member_store().active_dimensions(unit.scope))
-        if not any(unit.system_metadata.get(d.kind) == d.id for d in current & active):
+        if daily:
+            visibility = diary_coordinates(current, active)
+            allowed = visibility is not None and matches_memory_unit(unit, visibility)
+        else:
+            allowed = any(
+                d.kind == destination and metadata.get(d.kind) == d.id for d in current & active
+            )
+        if not allowed:
             raise PermissionDeniedError("memory is limited to its current collective context")
 
     async def _add_collective(
         self, sources, scope, *, security, system_metadata, user_metadata, tags,
         occurred_at, event_time,
     ) -> list[MemoryUnit]:
-        coordinates = self._require_collective_subject(scope, security, Action.WRITE, "add")
+        bound = self._require_collective_subject(scope, security, Action.WRITE, "add")
         options = dict(system_metadata or {})
-        coordinates = select_collective_coordinates(coordinates, options.pop("coords", None))
+        coordinates = select_collective_coordinates(bound, options.pop("coords", None))
         if options.keys() - {"infer", "shareable", "pipeline", "source_app"}:
             raise ValidationError("unsupported collective add system metadata")
         source_app = options.get("source_app", "")
@@ -89,6 +117,9 @@ class CollectiveOpsMixin:
             raise ValidationError("shareable must be a boolean")
         if not isinstance(sources, (list, tuple)) or not 0 < len(sources) <= 64:
             raise ValidationError("collective sources must contain between 1 and 64 segments")
+        source_time = occurred_at if isinstance(occurred_at, datetime) else None
+        if isinstance(source_time, datetime) and source_time.utcoffset() is None:
+            source_time = source_time.replace(tzinfo=UTC)
         segments = []
         seen_ids = set()
         total_length = 0
@@ -126,6 +157,7 @@ class CollectiveOpsMixin:
             if text.strip():
                 segments.append(MemoryUnit(
                     id=source_id, scope=scope, segments=[Segment(content=text)],
+                    temporal=Temporal(t_message=source_time),
                     system_metadata=metadata,
                 ))
 
@@ -138,11 +170,12 @@ class CollectiveOpsMixin:
         current = set(dimensions_of(scope, coordinates))
         active = current.intersection(members.active_dimensions(scope))
         destinations = {dimension.kind: dimension.id for dimension in active}
+        profile = collective_profile_scope(scope, security)
         if shareable is not False:
             if scope.agent and scope.agent != "main_agent":
                 destinations["agent"] = scope.agent
-            if scope.user and any(s.system_metadata["source_role"] == "user" for s in segments):
-                destinations["user_profile"] = scope.user
+            if profile is not None and any(s.system_metadata["source_role"] == "user" for s in segments):
+                destinations["user_profile"] = profile.user or profile.agent
         if not destinations or not segments:
             _logger.info(
                 "Collective add request_id=%s sources=%d destinations=%d accepted=0 written=0",
@@ -170,17 +203,23 @@ class CollectiveOpsMixin:
             key = destinations[destination]
             target = scope
             metadata = collective_landing_metadata(destination, key, shareable=shareable)
+            metadata.update(bound)
             if source_app.strip():
                 metadata["source_app"] = source_app.strip()
-            if destination == "user_profile":
-                target = Scope(org=scope.org, space=scope.space, user=scope.user)
+            if destination == "user_profile" and profile is not None:
+                target = profile
             elif destination in coordinates:
                 dimension = Dimension(scope.org, scope.space, destination, key)
                 if dimension not in members.active_dimensions(scope):
                     skipped_member += 1
                     continue
-            if destination == "project" and candidate.system_metadata.get("memory_class") == "daily_memory":
-                metadata["memory_class"] = "daily_memory"
+            if destination == "project" and (
+                candidate.system_metadata.get("memory_class") == "daily_memory"
+            ):
+                if not set(dimensions_of(scope, bound)).issubset(members.active_dimensions(scope)):
+                    skipped_member += 1
+                    continue
+                metadata.update(memory_class="daily_memory", shareable=False)
             for field in ("team_label", MD_TITLE_KEY):
                 if candidate.system_metadata.get(field):
                     metadata[field] = candidate.system_metadata[field]
@@ -191,10 +230,13 @@ class CollectiveOpsMixin:
                 if await self._run_blocking(ExecutorLane.IO, self._collective_dedup, unit):
                     deduplicated += 1
                     continue
+            candidate_event_time = (
+                event_time if event_time is not None else candidate.temporal.t_event
+            )
             written.extend(await self._commands.write(
                 candidate.content, target, Modality.TEXT, tags=tags,
                 system_metadata=metadata, user_metadata=user_metadata,
-                occurred_at=occurred_at, event_time=event_time,
+                occurred_at=occurred_at, event_time=candidate_event_time,
             ))
         self._log(security.auth.actor, "add", target_scope=scope, detail=auth)
         _logger.info(
@@ -234,10 +276,10 @@ class CollectiveOpsMixin:
         *,
         security: RequestSecurityContext,
     ) -> RetrievalResult:
-        coordinates = self._require_collective_subject(
+        bound = self._require_collective_subject(
             context.scope, security, Action.READ, "search"
         )
-        coordinates = select_collective_coordinates(coordinates, context.extensions.get("coords"))
+        coordinates = select_collective_coordinates(bound, context.extensions.get("coords"))
         policy_context = _recall_permission_context(
             context, query.filters, self._authorizer.routing_fields(),
         )
@@ -246,14 +288,15 @@ class CollectiveOpsMixin:
             context=policy_context, require_space=bool(context.scope.space),
         )
         resource = self._resource_descriptor(context.scope, Action.READ, "", policy_context)
+        members = self._member_store()
+        current = dimensions_of(context.scope, coordinates)
         plan = self._authorizer.authorize_collective_search(
             auth=security.auth,
             resource=ResourceDescriptor(
                 Action.READ, "collective_search", context.scope, attributes=resource.attributes,
             ),
             environment=AuthorizationEnvironment.from_request(security, now=datetime.now(UTC)),
-            memberships=self._member_store().contributors(context.scope),
-            current=dimensions_of(context.scope, coordinates),
+            memberships=members.contributors(context.scope), current=current,
             limit=COLLECTIVE_MEMBER_LIMIT,
         )
         if plan is None:
@@ -265,6 +308,8 @@ class CollectiveOpsMixin:
             route = route_value_of(query.extensions, filters, self._route_key())
             policy_clauses.append(_type_isolation_clause(route))
 
+        active = set(members.active_dimensions(context.scope)).intersection(current)
+        policy_clauses.append(diary_visibility(dimensions_of(context.scope, bound), active))
         merged, failures = self._recall_authorized_targets(
             [
                 SpaceRecallTarget(target.scope, (target.filters, *policy_clauses))

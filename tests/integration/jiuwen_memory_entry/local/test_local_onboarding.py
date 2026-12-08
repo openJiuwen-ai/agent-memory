@@ -1,0 +1,144 @@
+"""Real local service onboarding without another connected administrator."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import time
+
+import pytest
+import yaml
+
+from jiuwen_memory_entry.local import discovery as discovery_module
+from jiuwen_memory_entry.local.client import ServiceClient
+from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
+from jiuwen_memory_entry.local.install import connect, disconnect
+
+pytestmark = pytest.mark.integration
+
+MODEL = ModelSettings(llm_base_url="https://api.deepseek.com", llm_model="m")
+ORG = "local"
+SPACE = "default"
+
+
+def _local_only(path) -> None:
+    settings = yaml.safe_load(path.read_text(encoding="utf-8"))
+    api = settings["memory_api"]
+    api["tokenizer"] = {"default": {"target": "whitespace"}}
+    api["llm"] = {"default": "echo"}
+    api["embedder"] = {
+        "default": {
+            "target": "hashing",
+            "params": {"tokenizer": "default", "embedder_dim": 64},
+        }
+    }
+    api["extractor"] = {
+        "default": {"target": "keyword", "params": {"tokenizer": "default"}}
+    }
+    api["reranker"] = {
+        "default": {"target": "overlap", "params": {"tokenizer": "default"}}
+    }
+    path.write_text(yaml.safe_dump(settings, sort_keys=False), encoding="utf-8")
+
+
+def _stop(home: MemoryHome) -> None:
+    discovery = discovery_module.read_discovery(home)
+    if discovery is None:
+        return
+    try:
+        os.kill(discovery.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and discovery_module.read_discovery(home):
+        time.sleep(0.1)
+
+
+def _token(home: MemoryHome, install_id: str) -> str:
+    return (home.installs_dir / install_id / "token").read_text(encoding="utf-8").strip()
+
+
+def _actor(home: MemoryHome, install_id: str) -> str:
+    data = json.loads(
+        (home.installs_dir / install_id / "install.json").read_text(encoding="utf-8")
+    )
+    return str(data["actor"]["agent"])
+
+
+def test_new_harness_joins_and_reconnects_without_another_connection(
+    tmp_path, monkeypatch, request
+):
+    home = MemoryHome(tmp_path / "home")
+    init_home(home, document_root=tmp_path / "docs", model=MODEL)
+    _local_only(home.service_config)
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
+    request.addfinalizer(lambda: _stop(home))
+
+    codex = connect(home, "codex", hooks=False, confirm=lambda _text: True)
+    assert codex.state == "complete", codex.message
+    codex_actor = _actor(home, codex.install_id)
+
+    discovery = discovery_module.ensure_service(home, timeout=180)
+    status, _body = ServiceClient(discovery, "").post(
+        "/local/ensure-membership",
+        {
+            "secret_id": "a" * 32,
+            "secret": "not-issued",
+            "org": ORG,
+            "space": SPACE,
+            "member": {"scope": {"org": ORG, "agent": "forged"}},
+        },
+    )
+    assert status == 403
+    owner = ServiceClient(discovery, _token(home, codex.install_id))
+    status, space = owner.post("/v1/get_space", {"org": ORG, "space": SPACE})
+    assert status == 200, space
+    assert [item["agent"] for item in space["owners"]] == [codex_actor]
+
+    disconnect(home, codex.install_id)
+    hermes = connect(home, "hermes", hooks=False, confirm=lambda _text: True)
+    assert hermes.state == "complete", hermes.message
+    assert hermes.install_id != codex.install_id
+    hermes_client = ServiceClient(discovery, _token(home, hermes.install_id))
+    status, body = hermes_client.post("/v1/get_space", {"org": ORG, "space": SPACE})
+    assert status == 200, body
+
+    codex_reconnected = connect(home, "codex", hooks=False, confirm=lambda _text: True)
+    assert codex_reconnected.state == "complete", codex_reconnected.message
+    assert codex_reconnected.install_id == codex.install_id
+    owner = ServiceClient(discovery, _token(home, codex.install_id))
+    status, body = owner.post(
+        "/v1/list_space_members", {"org": ORG, "space": SPACE}
+    )
+    assert status == 200, body
+    members = body["members"] if isinstance(body, dict) else body
+    roles = {
+        item["scope"]["agent"]: (
+            item["content_role"],
+            item["governance_role"],
+        )
+        for item in members
+    }
+    hermes_actor = _actor(home, hermes.install_id)
+    assert roles[hermes_actor] == ("contributor", "none")
+    assert roles[codex_actor] == ("editor", "owner")
+
+    old_hermes_token = _token(home, hermes.install_id)
+    disconnect(home, hermes.install_id)
+    hermes_reconnected = connect(
+        home, "hermes", hooks=False, confirm=lambda _text: True
+    )
+    assert hermes_reconnected.state == "complete", hermes_reconnected.message
+    assert hermes_reconnected.install_id == hermes.install_id
+    new_hermes_token = _token(home, hermes.install_id)
+    assert new_hermes_token != old_hermes_token
+    status, _body = ServiceClient(discovery, old_hermes_token).post(
+        "/v1/get_space", {"org": ORG, "space": SPACE}
+    )
+    assert status == 401
+    status, body = ServiceClient(discovery, new_hermes_token).post(
+        "/v1/get_space", {"org": ORG, "space": SPACE}
+    )
+    assert status == 200, body

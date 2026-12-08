@@ -14,10 +14,16 @@ ef_construction/m`` 删除。索引退化为纯 ``{entity_text_hash → linked_m
 
 from __future__ import annotations
 
+import math
+import re
 from typing import Any
 
 from jiuwen_memory.common._support import read_ssl_config, require_tls_scheme, wrap_backend
-from jiuwen_memory.common.errors import BackendError, UnsupportedCapabilityError
+from jiuwen_memory.common.errors import (
+    BackendError,
+    UnsupportedCapabilityError,
+    ValidationError,
+)
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import get_logger, redact_for_log
 from jiuwen_memory.common.type_def import Scope
@@ -38,6 +44,92 @@ from ..entity_store import EntityStore, EntityStoreProducer
 
 logger = get_logger(__name__)
 
+_REFRESH_INTERVAL_RE = re.compile(r"^([1-9][0-9]*)(ms|s|m|h)$")
+_REFRESH_UNIT_SECONDS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+_STRICT_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+
+
+def _normalize_refresh_interval(
+    value: Any, *, request_timeout: Any = None
+) -> str | None:
+    """校验并规范化 ES 索引 ``refresh_interval``（正时长且须短于 ``request_timeout``）。
+
+    ``execute_operations`` 固定使用 ``refresh="wait_for"``；若误配 ``"-1"``（关闭定时刷新）
+    或时长大于等于客户端 ``request_timeout``（默认 10s），每次写入都会阻塞至超时，因此在
+    构造期显式拒绝。``None`` 或空串（如 ``${VAR:-}`` 未设置展开）表示沿用 ES 服务端默认 ``1s``。
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if not normalized:
+            return None
+        match = _REFRESH_INTERVAL_RE.fullmatch(normalized)
+        if match:
+            amount = int(match.group(1))
+            unit = match.group(2)
+            interval_sec = amount * _REFRESH_UNIT_SECONDS[unit]
+            timeout_sec: float = 10.0
+            if request_timeout is not None and not isinstance(request_timeout, bool):
+                try:
+                    parsed_timeout = float(request_timeout)
+                except (TypeError, ValueError):
+                    parsed_timeout = 10.0
+                if math.isfinite(parsed_timeout) and parsed_timeout > 0:
+                    timeout_sec = parsed_timeout
+            if interval_sec >= timeout_sec:
+                raise ValidationError(
+                    f"elasticsearch entity store 'refresh_interval' ({normalized!r}) must be "
+                    f"shorter than request_timeout ({timeout_sec:g}s) when writes use "
+                    "refresh='wait_for'"
+                )
+            return normalized
+    raise ValidationError(
+        "elasticsearch entity store 'refresh_interval' must be a positive duration "
+        f"such as '50ms', '100ms', or '1s', got {value!r}"
+    )
+
+
+def _parse_int_setting(
+    value: Any,
+    *,
+    name: str,
+    default: int,
+    minimum: int,
+    zero_as_default: bool = False,
+) -> int:
+    """校验整型索引配置；兼容 ``${VAR}`` 十进制字符串与空串，按需保留 ``0``，拒绝布尔与越界值。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValidationError(
+            f"elasticsearch entity store '{name}' must be an integer >= {minimum}, got {value!r}"
+        )
+    parsed: int
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return default
+        if not _STRICT_INT_RE.fullmatch(stripped):
+            raise ValidationError(
+                f"elasticsearch entity store '{name}' must be an integer >= {minimum}, "
+                f"got {value!r}"
+            )
+        parsed = int(stripped)
+    else:
+        raise ValidationError(
+            f"elasticsearch entity store '{name}' must be an integer >= {minimum}, got {value!r}"
+        )
+    if zero_as_default and parsed == 0:
+        return default
+    if parsed < minimum:
+        raise ValidationError(
+            f"elasticsearch entity store '{name}' must be an integer >= {minimum}, got {value!r}"
+        )
+    return parsed
+
 
 class ElasticsearchEntityStore(EntityStore):
     """entity 反向索引的 Elasticsearch 实现（与 ``ElasticsearchFulltextStore`` 同构）。
@@ -47,25 +139,40 @@ class ElasticsearchEntityStore(EntityStore):
     不影响 ``import storage``。
     """
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-arguments
         self,
         *,
         hosts: list[str] | str,
         index: str = "memory_entities",
         username: str | None = None,
         password: str | None = None,
-        list_limit: int = 10000,
-        number_of_shards: int = 32,
-        number_of_replicas: int = 1,
+        list_limit: int | str | None = 10000,
+        number_of_shards: int | str | None = 32,
+        number_of_replicas: int | str | None = 1,
+        refresh_interval: str | None = None,
         **options: Any,
     ) -> None:
         self._hosts = hosts or "http://localhost:9200"
         self._index = index
         self._auth = dict(username=username, password=password)
-        # 索引参数（建 index 用）
-        self._list_limit = list_limit
-        self._number_of_shards = number_of_shards
-        self._number_of_replicas = number_of_replicas
+        # 索引参数（建 index 用）；list_limit / number_of_shards 沿用历史 0 回落默认语义，
+        # 仅 number_of_replicas 保留 0（单节点关闭副本）。
+        self._list_limit = _parse_int_setting(
+            list_limit, name="list_limit", default=10000, minimum=1, zero_as_default=True
+        )
+        self._number_of_shards = _parse_int_setting(
+            number_of_shards,
+            name="number_of_shards",
+            default=32,
+            minimum=1,
+            zero_as_default=True,
+        )
+        self._number_of_replicas = _parse_int_setting(
+            number_of_replicas, name="number_of_replicas", default=1, minimum=0
+        )
+        self._refresh_interval = _normalize_refresh_interval(
+            refresh_interval, request_timeout=options.get("request_timeout")
+        )
         self._options = options  # SSL 等额外构造参数
         # （ca_certs/verify_certs 由 _build 读 SSL 后传入）
         self._client: Any = None
@@ -149,8 +256,10 @@ class ElasticsearchEntityStore(EntityStore):
 
         Shared by LINK bulk operations. painless is ES native — ES/OS 语法零差异,
         脚本可直接复用。``ctx._source.linked_memory_ids`` 幂等去重追加。
+        ``upsert_document`` 存在时额外给出与 ``script`` 平级的 ``upsert`` 与
+        ``scripted_upsert``：物理文档缺失时以模板为底执行脚本，本次 ids 不丢。
         """
-        return {
+        body: dict = {
             "script": {
                 "lang": "painless",
                 "source": (
@@ -181,9 +290,15 @@ class ElasticsearchEntityStore(EntityStore):
                     "}"
                 ),
                 "params": {"memory_ids": memory_ids, "shards": dict(memory_shards or {})},
-                **({"upsert": upsert_document} if upsert_document is not None else {}),
             }
         }
+        if upsert_document is not None:
+            # ES Bulk update 要求 upsert 与 script 平级；嵌在 script 内会整批 400
+            # （x_content_parse_exception: [script] unknown field [upsert]）。
+            body["upsert"] = upsert_document
+            # 物理文档缺失时以 upsert 文档为底执行脚本，本次 LINK 的新 id 才不丢。
+            body["scripted_upsert"] = True
+        return body
 
     @staticmethod
     def _unlink_script_body(
@@ -413,6 +528,10 @@ class ElasticsearchEntityStore(EntityStore):
     def supports_complete_linked_enumeration(self) -> bool:
         return True
 
+    @property
+    def supports_semantic_search(self) -> bool:
+        return False
+
     def find_by_linked_memory_id(
         self,
         scope: Scope,
@@ -584,6 +703,7 @@ class ElasticsearchEntityStore(EntityStore):
                     "_id": op.record.id,
                     "routing": routing,
                 }})
+                action_meta.append((op.record.id, False))
                 bulk_ops.append({"doc": self._to_document(op.record)})
             elif op.type is EntityOpType.DELETE:
                 if op.record_id is None:
@@ -655,10 +775,13 @@ class ElasticsearchEntityStore(EntityStore):
         logger.info("existing_entity_index_validated index=%s", self._index)
 
     def _build_index_settings(self) -> dict:
-        return {
+        settings: dict[str, Any] = {
             "number_of_shards": self._number_of_shards,
             "number_of_replicas": self._number_of_replicas,
         }
+        if self._refresh_interval is not None:
+            settings["refresh_interval"] = self._refresh_interval
+        return settings
 
     def _build_index_mappings(self) -> dict:
         return {
@@ -723,9 +846,10 @@ def _build(config):
         index=Factory.cfg_get(config, "index", "memory_entities"),
         username=Factory.cfg_get(config, "username"),
         password=Factory.cfg_get(config, "password"),
-        list_limit=Factory.cfg_get(config, "list_limit", 10000) or 10000,
-        number_of_shards=Factory.cfg_get(config, "number_of_shards", 32) or 32,
-        number_of_replicas=Factory.cfg_get(config, "number_of_replicas", 1) or 1,
+        list_limit=Factory.cfg_get(config, "list_limit", 10000),
+        number_of_shards=Factory.cfg_get(config, "number_of_shards", 32),
+        number_of_replicas=Factory.cfg_get(config, "number_of_replicas", 1),
+        refresh_interval=Factory.cfg_get(config, "refresh_interval"),
         **options,
     )
     preload_backend("elasticsearch")

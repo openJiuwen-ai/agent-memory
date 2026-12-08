@@ -136,6 +136,25 @@ def test_lock_release_failure_still_closes_shadow_and_reports_all_errors() -> No
     assert not runtime._close_thread.is_alive()
 
 
+def test_video_cleanup_failure_does_not_skip_shadow_cleanup() -> None:
+    events = []
+
+    def fail_video():
+        events.append("video")
+        raise RuntimeError("video cleanup failed")
+
+    shadow = SimpleNamespace(close=lambda: events.append("shadow"))
+    api = SimpleNamespace(video_resources=SimpleNamespace(close=fail_video))
+    kernel = _Kernel(
+        api=api, kv=None,
+        storage=SimpleNamespace(has_shadow_index=lambda: True, shadow_index=lambda: shadow),
+        ingest_jobs=SimpleNamespace(close=lambda wait=True: None),
+    )
+    with pytest.raises(RuntimeError, match="video cleanup failed"):
+        kernel.close()
+    assert events == ["video", "shadow"], "independent stores must close after media failure"
+
+
 def test_runtime_close_cannot_wait_on_scheduler_own_loop() -> None:
     runtime = assemble_runtime(config={"scheduler": {"default": {"target": "async_timer"}}})
     scheduler = runtime._kernel.scheduler

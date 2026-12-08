@@ -25,6 +25,7 @@ from jiuwen_memory.common.log import (
 from jiuwen_memory.common.security.privacy.base import PrivacyProtection
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
 from jiuwen_memory.common.type_def import (
+    SYSTEM_T_VALID_KEY,
     CandidateSource,
     Context,
     FilterExpr,
@@ -39,7 +40,7 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.config.document_flag import resolve_index_builder_default
 from jiuwen_memory.construction import EvolveMode
 from jiuwen_memory.construction.classifier import Classifier, ClassifierProducer
-from jiuwen_memory.construction.evolver import Evolver, EvolverProducer
+from jiuwen_memory.construction.evolver import Evolver, EvolverProducer, ProfileSummaryOperation
 from jiuwen_memory.construction.index_builder import (
     IndexBuilder,
     IndexBuilderProducer,
@@ -240,6 +241,10 @@ def _permission_context_from_unit(unit: MemoryUnit) -> PermissionContext:
 
 class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
     """云侧读写编排：以 message_type 选择构建/查询 profile。"""
+
+    @property
+    def document_store(self) -> DomainStore:
+        return self._domain_store
 
     @property
     def supports_exact_metadata_lookup(self) -> bool:
@@ -784,6 +789,7 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
 
         if patch.t_valid is None:
             new.temporal.t_valid = _now()
+            new.system_metadata[SYSTEM_T_VALID_KEY] = "true"
         self._supersede_unit(scope, old, new, new_index, new_pipeline)
         return new
 
@@ -982,6 +988,7 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         candidate: CandidateSource | dict | None = None,
         buckets: list[Scope] | None = None,
         denied_scopes: list[str] | None = None,
+        summarize_profile: ProfileSummaryOperation | None = None,
     ) -> str | None:
         """提交 EvolveJob——一次性演进执行共用件（dreaming F13 D3，纯执行）。"""
         if self._job_factory is None:
@@ -1011,6 +1018,7 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             retriever=self._retriever,
             buckets=buckets,
             denied_scopes=denied_scopes,
+            summarize_profile=summarize_profile,
             evolver_for_unit=self._evolver_for_unit,
         )
 

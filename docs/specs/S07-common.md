@@ -5,12 +5,18 @@
 | 项 | 值           |
 |---|-------------|
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-12-06 |
+| 最近一次修订日期 | 2026-12-08 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
 
 ## 摄入协作取消
+
+视频 ASR 的 `token_plan` 实现复用 `transcribe(audio_path, language, chunk_seconds)` 契约，
+将本地音轨按最多 290 秒分段，使用 DashScope JSON Base64 请求，单段 WAV 上限 10 MiB。
+句子 begin_time/end_time 毫秒转换后加分段偏移，再输出统一视频相对时间；缺失结果结构、
+有文字无有效时间戳必须报错，显式空语音结果可返回空列表。每次请求前后检查摄入取消；
+POST 不做隐式重试，超时和 TLS 沿用 ASR 配置。提供方选择及 URL 契约见 S08。
 
 摄入控制器绑定任务局部的取消信号，common 只提供检查与可唤醒等待，不依赖 control。
 内置视频规约、ASR 共享同一信号；在分片、模型请求及应用层重试之前检查，调用返回后
@@ -39,7 +45,7 @@ true 仅表示格式可识别，仍须 decrypt 认证；false 表示拒绝非信
 
 不修改 `Segment` 结构、不升级 `memory_codec` 版本号（沿用 `_v=4`；`TreeFact` 增可选 `message_role: str = ""` 仅在非空时序列化，无角色树事实序列化字节级不变）、不向 `_BUILTIN_FIELDS` 新增裸名。在 `common.type_def` 定义统一常量 `MESSAGE_ROLE_KEY = "message_role"`，对话消息发言人标识作为标量字符串落于 `MemoryUnit.system_metadata[MESSAGE_ROLE_KEY]`：不限制为封闭枚举，开放为任意非空单行字符串（长度 `1..64`、无首尾空白、不含换行及控制字符，内置推荐标准值与校验规则见 [S02](S02-memory-api.md#对话消息角色)）；无角色时**不写该键**（绝不写 `""` 或 `None`），普通非对话记忆与派生事实缺省不含该键。`message_role` 表示发言角色，与实体抽取使用的发言人姓名字段（`speaker`）互补，与 `hierarchy_role` / `memory_role` / `entity_vector_role` 正交。
 
-`message_role`、历史兼容键 `"role"` 与凭据隔离键 `"is_credential"` 统一纳入公开导出的 `NON_PROPAGATED_SYSTEM_METADATA_KEYS`（`inherited_system_metadata`、建树流水线及 `VideoMemoryExtractor` 统一复用并自动剥离，防止派生事实、建树父节点与去重合并结果盲继承发言人角色或源单元凭据标记；不做逐条重判的抽取、凭据合并、抽象与建树需保留隔离时由对应算子显式回写 `is_credential="true"`）；写入（`add` / `batch_add`）由 API 边界校验 `message_role` 格式与 `continuity` 互斥，更新（`update` / `batch_update`）及 `evolve(HIERARCHY)` 的 `hierarchy_options.metadata` 禁止写入或篡改该键，且实质改写正文（`patch.content is not None and patch.content != old.content`）时由 `apply_memory_patch`（在 `system_metadata.update` 之后）自动清除。设计取舍见 [F16](../features/construction/F16-dialogue-message-roles.md)。
+`message_role`、历史兼容键 `"role"`、凭据隔离键 `"is_credential"` 与系统默认生效时间标记 `SYSTEM_T_VALID_KEY`（`"t_valid_is_system_default"`）统一纳入公开导出的 `NON_PROPAGATED_SYSTEM_METADATA_KEYS`（`inherited_system_metadata`、建树流水线及 `VideoMemoryExtractor` 统一复用并自动剥离，防止派生事实、建树父节点与去重合并结果盲继承发言人角色、源单元凭据标记或默认 `t_valid` 标记；不做逐条重判的抽取、凭据合并、抽象与建树需保留隔离时由对应算子显式回写 `is_credential="true"`，去重 `UPDATE` 合并保留 `existing_unit` 自身的 `SYSTEM_T_VALID_KEY`）；写入（`add` / `batch_add`）由 API 边界校验 `message_role` 格式与 `continuity` 互斥，更新（`update` / `batch_update`）及 `evolve(HIERARCHY)` 的 `hierarchy_options.metadata` 禁止写入或篡改该键，且实质改写正文（`patch.content is not None and patch.content != old.content`）时由 `apply_memory_patch`（在 `system_metadata.update` 之后）自动清除。设计取舍见 [F16](../features/construction/F16-dialogue-message-roles.md)。
 
 ## 范围 / 边界
 
@@ -206,6 +212,7 @@ class Plugin(ABC):
 | `normalize` | `(payload: RawPayload) -> str` | 从原始负载提取/翻译为可治理文本 |
 | `modalities` | `() -> list[Modality]` | 返回本 normalizer 支持的模态类型 |
 | `structured_modalities` | `() -> frozenset[Modality]` | 返回规约结果为**结构化中间产物**（给下游程序整体解析的包络）的模态子集；缺省实现返回空集，非抽象，既有实现无需改动 |
+| `video_targets` | `() -> tuple[Normalizer, ...]` | 宿主配置装配用的共享视频目标枚举；缺省为空，video 返回自身，routing 汇总子目标。仅查已有实例，不为热更新创建新规约实例 |
 | `ensure_normalizer_supports` | `(normalizer, modality) -> None` | 公共能力门禁；支持时返回 `None`，否则抛含 capability/value/component 的 `UnsupportedCapabilityError` |
 | `ensure_structured_modalities_declared` | `(normalizer) -> frozenset[Modality]` | 装配期门禁：`structured_modalities()` 必须是 `modalities()` 的子集，否则抛 `ValidationError`；消费方（如 `SimpleIngestor`）构造时调用并缓存返回值 |
 
@@ -219,6 +226,10 @@ route 的模态取 delegate 的声明，其余取 fallback 的声明。
 装配错误抛 `ValidationError`；运行时真实 payload 不受支持时抛
 `UnsupportedCapabilityError`。HTTP 视频入口缺少视频 Normalizer 时使用同一能力错误，
 缺少 video Evolver 仍按装配错误处理。
+
+装配后缺少有效 Embedding 配置时，内置视频规约在处理媒体之前拒绝新输入并抛 `ValidationError`；
+TEXT 等其他模态维持原有行为。视频的 VLM/ASR 客户端按单次 normalize 固定快照，
+运行时更新只影响后续处理；Embedding 配置仍由启动装配决定，不随视频客户端热替换。
 
 `PassthroughNormalizer` 只支持已经是 UTF-8 文本表示的 `TEXT` / `CODE`。CODE 表示调用方
 已经提供源码文本，不读取源码文件；只有 TEXT 允许在无 data 时把 uri 字符串作为兼容文本
@@ -516,16 +527,6 @@ F04 安全能力总纲对应的契约层（认证 / 密码学 / 保护 / 授权 
 请求局部 ContextVar 等共享纯逻辑，不 import retrieval / storage 的实现模块。调用方负责
 在请求结束时恢复上下文；common 不持有请求级单例，也不定义新的 MemoryAPI 数据返回字段。
 
-### 检索共享类型的向后兼容增量
-
-`type_def/retrieval.py` 保持既有位置参数兼容，仅追加可选字段和枚举值：
-
-- `RecallChannel.QMD = "qmd"` 表示 QMD 召回通道；`SPACE` / `HIERARCHY` 的诊断用途不变。
-- `ParsedQuery.hierarchy_policy_enabled: bool | None = None` 位于末尾，保存请求的可信树策略快照；None 表示未提供该快照。它不是新增的公开 `MemoryAPI.search` 参数。
-- `ScoredUnit.route_roots: tuple[str, ...] = ()` 与 `ScoredMemoryUnit.route_roots: tuple[str, ...] = ()` 位于末尾，记录产生候选的 QMD / 树路线根 id（按首次出现顺序去重）；默认空元组，既有 `evidence: list[ChannelEvidence]` 继续保存逐来源融合证据，普通未设置 route roots 的候选无需改写构造参数。
-
-`multi_channel_selection.py` 只承载策略、预算、独立来源 RRF、选择准备、head/tail 分配及请求局部 ContextVar 等共享纯逻辑，不 import retrieval / storage 的实现模块。调用方负责在请求结束时恢复上下文；common 不持有请求级单例，也不定义新的 MemoryAPI 数据返回字段。
-
 ### 安全类型（`security/types.py`）
 
 请求身份与加密上下文归安全域，不再住 `type_def/`——`type_def` 是被所有层 import 的
@@ -652,7 +653,7 @@ tree_memory: TreeMemoryData | None = None
 两键都不在不传播清单内，也不是内核保留键——调用方可显式传入，派生 unit 由产出算子
 自行重写。
 
-> control/F07 起：前者增六键——内核按调用方身份写入的两个作者标记键、判定算子写入的命中类别名（`memory_class`），以及三个后续阶段才写入、提前占位以防存量数据占用的溯源键；后者增判定上下文的透传键。此外，`is_credential` 纳入 `KERNEL_SYSTEM_METADATA_KEYS`（仅内核抽取/合并/抽象/建树与文档同步/编辑兜底路径写入 `"true"`，外部入参禁止伪造或改写撤销隔离），并在 `memory_filter` 与所有检索/影子索引后端保持统一归一化语义：真值（布尔 `True` 或大小写/空白不敏感 `"true"`）归一为 `"true"`，非真值与缺失统一投影为 `None`/`NULL`（匹配 `NE`/`NOT_IN`、不匹配 `EQ`/`IN`）。两份清单均为扩充，条目结构与序列化版本不变。
+> control/F07 起：前者增六键——内核按调用方身份写入的两个作者标记键、判定算子写入的命中类别名（`memory_class`），以及三个后续阶段才写入、提前占位以防存量数据占用的溯源键；后者增判定上下文的透传键。此外，`is_credential` 与 `SYSTEM_T_VALID_KEY`（`"t_valid_is_system_default"`，导出自 `common.type_def`）均纳入 `KERNEL_SYSTEM_METADATA_KEYS` 与 `NON_PROPAGATED_SYSTEM_METADATA_KEYS`：`is_credential` 仅由内核抽取/合并/抽象/建树与文档同步/编辑兜底路径写入 `"true"`（外部入参禁止伪造或改写撤销隔离），并在 `memory_filter` 与所有检索/影子索引后端保持统一归一化语义：真值（布尔 `True` 或大小写/空白不敏感 `"true"`）归一为 `"true"`，非真值与缺失统一投影为 `None`/`NULL`（匹配 `NE`/`NOT_IN`、不匹配 `EQ`/`IN`）；`SYSTEM_T_VALID_KEY` 仅由内核在未指定 `patch.t_valid` 的版本替换、巩固合并及文档对齐编辑等路径以当前 UTC 时钟填充 `t_valid` 时写入 `"true"`，外部显式传入 `patch.t_valid` 时由 `apply_memory_patch` 清除，供去重 `time_context` 省略系统默认时钟、只向模型展示显式业务有效期。两份清单均为扩充，条目结构与序列化版本不变。
 >
 > 其中作者主体是判定与检索谓词的判据，作者代理只是记录项。两者与全部收窄维标签键一律恒写入、取值为空也不省略键：过滤算子在字段缺失时的行为按算子而异，集合谓词判为不匹配即静默收窄，因此语义可预期的前提是键恒存在。判定标签键不是静态保留键，而是装配期由判定表配置解析得出的运行时集合。
 
@@ -855,3 +856,16 @@ PrivacyProtection 和 HumanAuthenticator 是独立安全横切契约，不加入
 共享段落切分允许可选 boundary(text, limit) 回调，仅调整单段硬切位置，返回值必须在
 (0, limit] 内；默认切分行为不变。隐私能力据此保留完整引用，不承载认证或授权状态。
 完整契约、控制总开关、保留配置及故障语义统一见 S10/S08；实现地图维护在对应模块 AGENTS.md。
+
+## 视频语义标签
+
+视频规约包络增加单值 `category`：knowledge/life/entertainment/other。文本模型在同一次标签请求中返回 `{"tags":[...],"category":"life"}`，不额外发送媒体或新增推理请求。旧字符串数组响应仍兼容；缺失、非法分类或生成失败归入 other。构建侧将初始分类复制到每条 CLM/ELM 的 `system_metadata.video_category`，不修改来源对象；资源级人工分类由视频资源服务独立维护，见 S02。
+
+视频结构化规约包络可包含 `tags: list[str]`，由文本模型依据已有描述和事件总结归纳；缺失或生成失败视为空数组，不使已成功的视频感知失败。最多 10 个模型标签，每个最多 20 字。构建侧将其与来源标签按手动优先合并、去重，仅补足到 20 个（已有来源超过 20 个时不截断来源标签）；CLM 和 ELM 均写入顶层 `MemoryUnit.tags`，不是元数据字段。
+
+## 受控媒体复制与图片原语
+
+本地视频归档复用按完整 Scope 绑定的安全文件句柄准入。可选复制上限在读取前检查文件大小、空间余量，并在复制过程中累计检查，阻止增长文件超过上限；不带上限的现有调用保持原行为。图片生成有界执行 FFmpeg，发布前检查清单、版本、字节哈希和预算，不通过图片处理额外调用理解模型。
+
+视频规约模型租约在进入时复核运行时启停标记，停用后新的 normalize 拒绝，旧租约不重新读取开关。
+启停发布与客户端发布复用关闭屏障；仅切换标记不创建客户端，宿主恢复禁用标记时不得绑定到不存在的共享目标。

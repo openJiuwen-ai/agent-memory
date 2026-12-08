@@ -33,6 +33,7 @@ import contextlib
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
@@ -111,6 +112,7 @@ def memory_http_url_fixture(request, tmp_path_factory):
         from jiuwen_memory.common.security.types import Role
 
         register_trusted_principal(server.authenticator, Scope(org="local", user="developer"))
+        register_trusted_principal(server.authenticator, Scope(org="local", user="alice"))
         register_trusted_principal(
             server.authenticator, Scope(org="local", user=COLLECTIVE_MANAGER_ID), role=Role.ADMIN,
         )
@@ -517,16 +519,23 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
     from jiuwen_memory.api.collective import COLLECTIVE_MANAGER_ID, Dimension, Member
     from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
 
+    observation_dates = []
+
     def chat(_self, messages, **_kwargs):
         if len(messages) != 2 or "source_segments" not in messages[1].content:
             return messages[-1].content
+        payload = json.loads(messages[1].content)
+        observation_dates.append(payload["observation_date"])
         return json.dumps([
             {
-                "source_id": segment["id"], "kind": "experience",
-                "destination": "team" if segment["id"] == "tool" else segment["id"],
+                "source_id": segment["id"],
+                "kind": "daily" if segment["id"] == "daily" else "experience",
+                "destination": {"daily": "project", "tool": "team"}.get(
+                    segment["id"], segment["id"],
+                ),
                 "evidence": segment["text"], "content": segment["text"],
             }
-            for segment in json.loads(messages[1].content)["source_segments"]
+            for segment in payload["source_segments"]
         ])
 
     monkeypatch.setattr(EchoLLM, "chat", chat)
@@ -573,6 +582,7 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
                 {"id": "team", "role": "assistant", "text": "ocean architecture"},
                 {"id": "project", "role": "assistant", "text": "ocean project uses sqlite"},
                 {"id": "agent", "role": "assistant", "text": lesson},
+                {"id": "daily", "role": "assistant", "text": "Rollback drill finished on Tuesday"},
             ])
             assert written and written["stored"]
             agent_target = {"target": "agent", "name": "MEMORY.md"}
@@ -632,6 +642,21 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
             sources = {client._content_view(unit): unit["system_metadata"].get("source_app") for unit in units}
             assert sources["river architecture"] == "jiuwenswarm"
             assert sources["Verify the deployment checklist"] == "jiuwenswarm"
+
+            event_time = "2020-01-02T00:00:00+00:00"
+            observed_before = datetime.now(UTC).date().isoformat()
+            dated = await client._post_verb("add", {
+                "content": "",
+                "scope": client._request_scope(leader.bound_scope()),
+                "event_time": event_time,
+                "system_metadata": {
+                    "infer": True,
+                    "sources": [{"id": "agent", "role": "assistant", "text": "Verify dated backups"}],
+                },
+            }, write=True, raise_on_error=True, request_headers=client._request_headers())
+            assert dated[0]["temporal"]["t_event"] == event_time
+            assert observation_dates[-1] in {observed_before, datetime.now(UTC).date().isoformat()}
+
             for model_reply, expected in (("[]", True), ("invalid model output", False)):
                 monkeypatch.setattr(
                     EchoLLM, "chat", lambda *args, reply=model_reply, **kwargs: reply,
@@ -642,6 +667,64 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
                 assert outcome["success"] is expected, outcome
                 if not expected:
                     assert "HTTP 503" in outcome["error"] and model_reply not in outcome["error"]
+
+            from tests.integration.portal.test_document_portal import (
+                Browser,
+                personal_list,
+                personal_search,
+                record_target,
+            )
+
+            async def open_browser(user):
+                launch = await leader._client._http.post("/portal/api/launch", json={}, headers={
+                    "Origin": memory_http_url, "X-Org-Id": "local",
+                    "X-Principal-Type": "user", "X-Principal-Id": user,
+                })
+                launch.raise_for_status()
+                return await asyncio.to_thread(Browser, launch.json()["portal_url"])
+
+            browser = await open_browser("developer")
+            diary_filter = personal_list(
+                memory_class="daily_memory", collective_destination="project",
+            )
+            status, page = browser.call("list", diary_filter)
+            assert status == 200 and page["count"] == 1, page
+            [diary_unit] = page["items"]
+            status, corrected = browser.call("update", {
+                **record_target(diary_unit),
+                "patch": {"content": "Rollback drill finished on Wednesday"},
+            })
+            assert status == 200, corrected
+            metadata = corrected["system_metadata"]
+            assert metadata["md_filename"] == diary_unit["system_metadata"]["md_filename"]
+            assert metadata["team"] == dimension.id
+            today = {"target": "project", "name": metadata["md_filename"].rsplit("/", 1)[-1]}
+            leader_diary = await leader.handle_tool_call("team_memory_read", today)
+            assert "Rollback drill finished on Wednesday" in leader_diary
+
+            team_filter = personal_list(memory_class="team_memory")
+            status, page = browser.call("list", team_filter)
+            assert status == 200 and page["count"] == 2, page
+            unit = next(unit for unit in page["items"] if client._content_view(unit) == "river architecture")
+            assert unit["system_metadata"]["source_app"] == "jiuwenswarm"
+            target = record_target(unit)
+            status, hits = browser.call("search", personal_search("river architecture"))
+            assert status == 200 and any(hit["item"]["unit_id"] == target["unit_id"] for hit in hits["items"])
+            ordinary = await leader._client._http.post("/v1/get", json=target, headers={
+                "X-Org-Id": "local", "X-Principal-Type": "user", "X-Principal-Id": "developer",
+            })
+            assert ordinary.status_code == 403
+            other_browser = await open_browser("alice")
+            assert other_browser.call("list", team_filter)[1]["count"] == 0
+            assert other_browser.call("get", target)[0] == 403
+            status, current = browser.call("get", target)
+            assert status == 200 and current["system_metadata"]["shareable"] is False
+            status, corrected = browser.call("update", {**target, "patch": {"content": "lake architecture"}})
+            assert status == 200 and corrected["system_metadata"]["shareable"] is False, corrected
+            assert browser.call("delete", {"selector": {
+                "scope": corrected["scope"], "unit_ids": [corrected["id"]], "mode": "forget",
+            }})[0] == 200
+            assert browser.call("list", team_filter)[1]["count"] == 1
             assert leader.runtime is None
         finally:
             await asyncio.gather(*(provider.shutdown() for provider in providers))

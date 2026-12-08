@@ -5,7 +5,7 @@ from __future__ import annotations
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 import argparse
 import json
-import os
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -137,6 +137,49 @@ def test_connect_confirm_allows_non_interactive_capture_off(monkeypatch):
     assert forced("anything") is True
 
 
+def test_connect_does_not_preflight_ambiguous_live_records(tmp_path, monkeypatch):
+    home = _initialized(tmp_path)
+    instance = InstanceRef("hermes", config_root=str(tmp_path / "hermes"))
+    for install_id, created_at in (("hermes-old", 1.0), ("hermes-new", 2.0)):
+        install_module._write_record(
+            home,
+            Installation(
+                install_id=install_id,
+                host="hermes",
+                connector_id=install_id,
+                actor=Scope(org="local", agent=install_id),
+                project="default",
+                state=install_module.STATE_INSTALLING,
+                created_at=created_at,
+                instance=instance,
+            ),
+        )
+    seen: list[str | None] = []
+
+    def fake_connect(_home, host, *, capture, **_kwargs):
+        assert host == "hermes"
+        seen.append(capture)
+        return install_module.ConnectResult("hermes-new", "complete")
+
+    monkeypatch.setattr(cli, "connect", fake_connect)
+    args = argparse.Namespace(
+        host="hermes",
+        home=str(home.root),
+        capture=None,
+        project=None,
+        org=None,
+        hooks=None,
+        profile="",
+        edition="",
+        scope="",
+        project_root="",
+        yes=True,
+    )
+
+    assert cli._run_connect(args) == 0
+    assert seen == [None], "connect owns instance selection and policy inheritance"
+
+
 def test_op_show_uses_the_authenticated_service(tmp_path, monkeypatch, capsys):
     home = MemoryHome(tmp_path / "home")
     (home.installs_dir / "other").mkdir(parents=True)
@@ -266,7 +309,7 @@ def _codex(tmp_path) -> ProbeResult:
     return ProbeResult(
         host="codex",
         instance={"config_root": root},
-        evidence=(f"{root}/config.toml",),
+        evidence=(str(tmp_path / "codex" / "config.toml"),),
         memory_roots=(root,),
         importable=("fact", "session_turn"),
         state="found",
@@ -308,7 +351,8 @@ def test_scan_declined_consent_looks_at_nothing(tmp_path, monkeypatch, capsys):
     assert str(tmp_path / "codex") in output and str(tmp_path / "codebuddy") in output, (
         "the locations that would be looked at are listed"
     )
-    assert "no file content is read" in output
+    assert "in user directories only paths are checked" in output
+    assert ("install registrations and product manifests" in output) == (sys.platform == "win32")
     assert "instances that appear later" in output
     assert calls == [] and connects == [], "a declined grant scans nothing"
     assert load_scan_grant(home) == ScanGrant()
@@ -437,13 +481,16 @@ def test_dry_run_does_not_persist_host_homes(tmp_path, monkeypatch):
     assert (home.root / "scan.json").read_bytes() == before, "dry-run 不得写入宿主目录"
 
 
-def test_host_homes_does_not_override_explicit_env(tmp_path, monkeypatch):
-    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "explicit"))
+@pytest.mark.parametrize("variable", ["JIUWEN_CODEX_HOME", "CODEX_HOME"])
+def test_host_homes_does_not_override_explicit_env(tmp_path, monkeypatch, variable):
+    monkeypatch.delenv("JIUWEN_CODEX_HOME", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "native"))
+    monkeypatch.setenv(variable, str(tmp_path / "explicit"))
     grant = ScanGrant(host_homes={"JIUWEN_CODEX_HOME": str(tmp_path / "persisted")})
 
     scan_module.apply_host_homes(grant)
 
-    assert os.environ["JIUWEN_CODEX_HOME"] == str(tmp_path / "explicit"), (
+    assert scan_module.capture_host_homes()["JIUWEN_CODEX_HOME"] == str(tmp_path / "explicit"), (
         "an explicitly set host home must not be overridden by the persisted one"
     )
 

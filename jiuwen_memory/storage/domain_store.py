@@ -69,6 +69,33 @@ class DomainStore(ABC):
     """
 
     @property
+    def profile_unavailable_reason(self) -> str:
+        """Empty when this domain supports authorized profile documents and incremental inputs."""
+        return "Domain store does not support profile documents"
+
+    def profile_snapshot(
+        self, scope: Scope, *, access: StorageAccessContext | None = None,
+    ) -> str | None:
+        raise UnsupportedStorageCapabilityError(self.profile_unavailable_reason)
+
+    def publish_profile(
+        self, scope: Scope, text: str, previous_text: str | None, *,
+        access: StorageAccessContext | None = None,
+    ) -> bool:
+        raise UnsupportedStorageCapabilityError(self.profile_unavailable_reason)
+
+    def profile_input_window(
+        self, scope: Scope, start: int, *, access: StorageAccessContext | None = None,
+    ) -> tuple[int, list[Scope]]:
+        raise UnsupportedStorageCapabilityError(self.profile_unavailable_reason)
+
+    def profile_inputs(
+        self, scope: Scope, buckets: list[Scope], start: int, upper: int, *,
+        access: StorageAccessContext | None = None,
+    ) -> list[MemoryUnit]:
+        raise UnsupportedStorageCapabilityError(self.profile_unavailable_reason)
+
+    @property
     def supports_exact_metadata_lookup(self) -> bool:
         """Whether list metadata equality reads committed truth without index lag."""
         return False

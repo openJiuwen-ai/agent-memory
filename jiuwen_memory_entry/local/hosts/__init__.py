@@ -8,13 +8,28 @@ verbatim, and rollback only removes entries this tool wrote.
 
 from __future__ import annotations
 
-import json
 import os
+import stat
+import sys
+import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
-from jiuwen_memory_entry.local.locks import file_lock
+from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot
+
+NATIVE_HOST_HOMES = {
+    "JIUWEN_CODEX_HOME": "CODEX_HOME",
+    "JIUWEN_DSH_HOME": "DSH_HOME",
+    "JIUWEN_HERMES_HOME": "HERMES_HOME",
+    "JIUWEN_WORKBUDDY_HOME": "WORKBUDDY_CONFIG_DIR",
+}
+
+
+def configured_host_home(name: str, env: Mapping[str, str] | None = None) -> str:
+    env = os.environ if env is None else env
+    return env.get(name, "").strip() or env.get(NATIVE_HOST_HOMES.get(name, name), "").strip()
 
 
 @dataclass(frozen=True)
@@ -30,6 +45,81 @@ class HostInstall:
     edition: str = ""
     scope: str = ""
     project_root: str = ""
+    memory_home: str = ""
+    http_url: str = ""
+
+    def mcp_server(self) -> dict:
+        """The managed stdio launch settings shared by host writers and verification."""
+        env = {"JIUWEN_MEMORY_INSTALL": self.install_id}
+        if self.http_url:
+            env["JIUWEN_MEMORY_HTTP_URL"] = self.http_url
+            env["JIUWEN_MEMORY_HTTP_STATE"] = self.memory_home
+        elif self.memory_home:
+            env["JIUWEN_MEMORY_HOME"] = self.memory_home
+        return {
+            "command": self.interpreter or sys.executable,
+            "args": ["-m", "jiuwen_memory_adapter.continuity.mcp"],
+            "env": env,
+        }
+
+    def matches_mcp_server(self, entry: object) -> bool:
+        return (
+            isinstance(entry, dict)
+            and all(entry.get(key) == value for key, value in self.mcp_server().items())
+            and not any(entry.get(key) for key in ("url", "cwd", "env_vars"))
+            and entry.get("transport", "stdio") == "stdio"
+            and entry.get("enabled") is not False
+            and entry.get("disabled") is not True
+        )
+
+    def owned_mcp_server(self, entry: object, snapshot: dict | None = None) -> bool:
+        """Match the exact launch entry we wrote, also for records predating snapshots."""
+        if snapshot is not None:
+            return entry == snapshot
+        launch = self.mcp_server()
+        if entry == launch:
+            return True
+        legacy = {
+            **launch,
+            "env": {"JIUWEN_MEMORY_INSTALL": self.install_id},
+            "command": self.interpreter
+            or (sys.executable if self.host in {"codex", "dsh"} else "python"),
+        }
+        return entry == legacy
+
+
+class HostConfigConflict(ValueError):
+    """A named host entry already belongs to the user or has been edited."""
+
+
+class SkillConfigConflict(HostConfigConflict):
+    """The shared Agent Skill is not owned by this installation."""
+
+
+def atomic_host_text(path: Path, text: str) -> None:
+    """Publish complete UTF-8 host configuration."""
+    atomic_host_bytes(path, text.encode("utf-8"))
+
+
+def atomic_host_bytes(path: Path, content: bytes) -> None:
+    """Publish complete host configuration, carrying forward POSIX mode bits."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = 0o600
+    if os.name != "nt":
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            pass
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(content)
+        if os.name != "nt":
+            os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -42,6 +132,17 @@ class EntryRef:
     raw: str = field(default="")
     layer: str = "mcp"
     created_file: bool = False
+    created_dirs: tuple[Path, ...] = ()
+    snapshots: tuple[FileSnapshot, ...] = field(default=(), repr=False, compare=False)
+    restore_side_effects: bool = field(default=False, repr=False, compare=False)
+
+
+class PartialHostWriteError(ValueError):
+    """A host operation failed after making changes that still need rollback."""
+
+    def __init__(self, message: str, entries: list[EntryRef]):
+        super().__init__(message)
+        self.entries = entries
 
 
 class HostWriter(Protocol):
@@ -70,94 +171,6 @@ class TakeoverWriter(Protocol):
     def restore(self, install: HostInstall, entry: EntryRef) -> bool:
         """Put the recorded value back; ``False`` when the user changed it since."""
         ...
-
-
-def _read_json(path: Path) -> dict:
-    """Read a host config file. A broken file is an error, never an empty config.
-
-    Returning ``{}`` here would rewrite the file with only our entries and drop every
-    other server or hook the host's other tools registered.
-    """
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return {}
-    try:
-        data = json.loads(text)
-    except ValueError as exc:
-        raise ValueError(
-            f"{path}: cannot parse the host config; refusing to overwrite other tools' entries"
-        ) from exc
-    if not isinstance(data, dict):
-        raise ValueError(f"{path}: the host config is not a JSON object")
-    return data
-
-
-def _atomic_write(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(data, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
-
-
-def _merge_json(path: Path, section: str, entries: list[dict], *, key: str) -> list[EntryRef]:
-    """Append entries under ``section`` that are not already present (by ``key``)."""
-    written: list[EntryRef] = []
-    with file_lock(path.with_name(path.name + ".lock"), timeout=10.0,
-                   conflict_message=f"{path} is being modified by another process"):
-        data = _read_json(path)
-        bucket = data.setdefault(section, [])
-        if not isinstance(bucket, list):
-            raise ValueError(f"{path}: '{section}' is not a list")
-        existing = {
-            json.dumps(item.get(key), sort_keys=True)
-            for item in bucket
-            if isinstance(item, dict)
-        }
-        for entry in entries:
-            marker = json.dumps(entry.get(key), sort_keys=True)
-            if marker in existing:
-                continue
-            bucket.append(entry)
-            existing.add(marker)
-            written.append(EntryRef(path=path, section=section, value=entry, raw=marker))
-        _atomic_write(path, data)
-    return written
-
-
-def _rollback_json(path: Path, section: str, markers: set[str], *, key: str) -> list[EntryRef]:
-    kept: list[EntryRef] = []
-    with file_lock(path.with_name(path.name + ".lock"), timeout=10.0,
-                   conflict_message=f"{path} is being modified by another process"):
-        try:
-            data = _read_json(path)
-        except (OSError, ValueError):
-            return list(kept)
-        bucket = data.get(section)
-        if not isinstance(bucket, list):
-            return kept
-        remaining = []
-        for item in bucket:
-            marker = (
-                json.dumps(item.get(key), sort_keys=True) if isinstance(item, dict) else ""
-            )
-            if marker in markers:
-                continue
-            remaining.append(item)
-        if len(remaining) != len(bucket):
-            data[section] = remaining
-            _atomic_write(path, data)
-        # Entries whose marker is still present were modified by the user after merge;
-        # keep them and report.
-        live = {
-            json.dumps(item.get(key), sort_keys=True)
-            for item in remaining
-            if isinstance(item, dict)
-        }
-        for marker in markers:
-            if marker in live:
-                kept.append(EntryRef(path=path, section=section, value=marker, raw=marker))
-    return kept
 
 
 Cap = Literal["supported", "unverified", "unsupported"]

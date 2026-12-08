@@ -55,11 +55,11 @@ docs/AGENTS.md                   ← 文档归档规约：文档目录结构、�
 ## 环境与运行
 
 - **Python**：`>=3.11`。包为顶层布局（`jiuwen_memory` / `jiuwen_memory_entry` / `jiuwen_memory_adapter`），**无 `src/` 布局**——仓库根存在空的 `src/` 目录但未纳入 `[tool.setuptools.packages.find]`，不要往里放代码或从中导入。
-- **安装**：`pip install -e ".[dev]"` 装开发依赖。按需追加 extras：`deploy`（Milvus/ES/Redis/PG 真后端 + api_reranker 出站 httpx）、`mcp`（MCP server）、`nlp`（spacy/hanlp）、`embed`（FlagEmbedding/torch）。`pyproject.toml` 已配 uv 阿里云镜像。
+- **安装**：`pip install -e ".[dev]"` 装开发依赖。MCP SDK 随基础包安装。按需追加 `deploy`（Milvus/ES/Redis/PG 真后端 + api_reranker 出站 httpx）、`nlp`（spacy/hanlp）、`embed`（FlagEmbedding/torch）。`pyproject.toml` 已配 uv 阿里云镜像。
 - **运行入口用 `scripts/run-{cli,server,mcp}.sh`**：它们已把 `PYTHONPATH` 设为 `仓库根:jiuwen_memory_entry/core`；直接 `python -m jiuwen_memory_entry...` 会因缺 `jiuwen_memory_entry/core` 路径导致导入失败。
   - CLI：`scripts/run-cli.sh`
   - HTTP server：`scripts/run-server.sh`
-  - MCP：`scripts/run-mcp.sh`（需先 `pip install ".[mcp]"`；默认 stdio，设 `MCP_TRANSPORT=http` + `MCP_PORT` 切 Streamable HTTP）
+  - MCP：`scripts/run-mcp.sh`（默认 stdio，设 `MCP_TRANSPORT=http` + `MCP_PORT` 切 Streamable HTTP）
 - **Postgres schema**：`scripts/pg_schema.sql`（deploy 后端用）。
 
 ## 测试
@@ -133,3 +133,5 @@ commit message scope 固定用 `memory`（如 `feat(memory): ...`、`fix(memory)
 footer 用 `Refs: #<issue>` 关联 issue；issue 号无法从上下文确认时必须先询问用户，不要臆造。
 
 每个实现 PR 最终交付一个合并提交，统一包含实现代码、测试和相关文档，细则见上文「设计文档归档与双向同步」约束 #1。
+
+Portal 视频模块规约见 [jiuwen_memory_entry/portal/AGENTS.md](jiuwen_memory_entry/portal/AGENTS.md)。

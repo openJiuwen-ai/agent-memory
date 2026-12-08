@@ -12,7 +12,7 @@ from collections.abc import Iterable
 
 from jiuwen_memory.common.chunker.base import Chunker
 from jiuwen_memory.common.embedder.base import Embedder
-from jiuwen_memory.common.errors import ValidationError
+from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
 from jiuwen_memory.common.log import get_logger, redact_for_log, scope_for_log
 from jiuwen_memory.common.time_utils import epoch_ms
 from jiuwen_memory.common.type_def import (
@@ -362,11 +362,24 @@ def vectorize_units(
 def write_vector_index(
     vector_store: VectorStore, scope_groups: dict[ScopeKey, list[VectorRecord]]
 ) -> None:
-    """按 scope 分组写入 VectorStore；insert 失败回退 update。"""
+    """按 scope 分组写入 VectorStore；优先 upsert，仅不支持时回退 insert → update。
+
+    授权拒绝（``PermissionDeniedError``）与 ``upsert`` 真实后端失败均原样传播，
+    不降级也不改走 ``insert`` / ``update``。
+    """
+    upsert_fn = getattr(vector_store, "upsert", None)
     for key, group_records in scope_groups.items():
         scope = scope_from_key(key)
+        if callable(upsert_fn):
+            try:
+                upsert_fn(scope, group_records)
+                continue
+            except NotImplementedError:
+                pass
         try:
             vector_store.insert(scope, group_records)
+        except PermissionDeniedError:
+            raise
         except Exception as exc:
             logger.warning(
                 "index_ops: VectorStore.insert failed for scope %s: error_type=%s, try update",
@@ -375,6 +388,8 @@ def write_vector_index(
             )
             try:
                 vector_store.update(scope, group_records)
+            except PermissionDeniedError:
+                raise
             except Exception as exc2:
                 logger.error(
                     "index_ops: VectorStore.update also failed for scope %s: error_type=%s",

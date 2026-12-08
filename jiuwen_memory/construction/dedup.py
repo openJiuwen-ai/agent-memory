@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import re
 from abc import abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import get_logger
@@ -27,12 +29,14 @@ from jiuwen_memory.common.type_def import (
     ISOLATED_MEMORY_TYPES,
     MEMORY_CLASS_KEY,
     MEMORY_TYPE_FILTER_FIELD,
+    SYSTEM_T_VALID_KEY,
     FilterClause,
     FilterOp,
     MemoryUnit,
     Scope,
 )
 from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_value
+from jiuwen_memory.construction.message_role import message_role_of
 from jiuwen_memory.storage.kv import KVStore, load_units
 
 from .base import ConstructionOperator
@@ -280,3 +284,67 @@ def prioritize_exact_identifier_hits(
         else:
             others.append(item)
     return [*matched, *others] if matched else list(hits)
+
+
+def _dt_sort_key(value: datetime | None) -> str:
+    if value is None:
+        return ""
+    if value.utcoffset() is not None:
+        return value.astimezone(UTC).isoformat()
+    return value.isoformat()
+
+
+def _rendered_t_valid_sort_key(unit: MemoryUnit) -> str:
+    """与 time_context 一致的 t_valid 断平键：省略系统默认时钟，仅保留显式业务起点。"""
+    t_valid = unit.temporal.t_valid
+    if t_valid is None:
+        return ""
+    if t_valid.utcoffset() is not None:
+        valid_utc = t_valid.astimezone(UTC)
+        t_ingest = unit.temporal.t_ingest
+        ingest_utc = (
+            t_ingest.astimezone(UTC)
+            if t_ingest is not None and t_ingest.utcoffset() is not None
+            else None
+        )
+        if (unit.system_metadata or {}).get(SYSTEM_T_VALID_KEY) == "true" or (
+            ingest_utc is not None and valid_utc == ingest_utc
+        ):
+            return ""
+        return valid_utc.isoformat()
+    return t_valid.isoformat()
+
+
+@dataclass(frozen=True, order=True)
+class _DedupTieBreakKey:
+    """去重召回同分断平键（按 prompt 渲染字段确定性排序，不依赖随机 UUID）。"""
+
+    neg_score: float
+    content: str
+    tier: str
+    message_role: str
+    t_message: str
+    t_event: str
+    t_valid: str
+    t_invalid: str
+
+
+def _dedup_tie_break_key(item: tuple[MemoryUnit, float]) -> _DedupTieBreakKey:
+    unit, score = item
+    return _DedupTieBreakKey(
+        neg_score=-score,
+        content=unit.content,
+        tier=unit.tier.value,
+        message_role=message_role_of(unit),
+        t_message=_dt_sort_key(unit.temporal.t_message),
+        t_event=_dt_sort_key(unit.temporal.t_event),
+        t_valid=_rendered_t_valid_sort_key(unit),
+        t_invalid=_dt_sort_key(unit.temporal.t_invalid),
+    )
+
+
+def sort_dedup_hits(
+    hits: Iterable[tuple[MemoryUnit, float]],
+) -> list[tuple[MemoryUnit, float]]:
+    """按相似度降序排列去重召回结果，同分时用全部 prompt 渲染字段稳定断平（不依赖随机 UUID）。"""
+    return sorted(hits, key=_dedup_tie_break_key)

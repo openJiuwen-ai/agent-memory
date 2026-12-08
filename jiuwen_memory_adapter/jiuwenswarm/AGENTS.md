@@ -9,6 +9,7 @@
 | memory_scene.py / memory_scenes.py | 场景协议、请求级上下文与独立实例工厂注册表 |
 | base_document_scene.py | Code/Team/Work 共用的项目绑定、文档写入配置、`tail_within_budget(20, 2000)` 预算裁剪、预取超时保护 |
 | work_memory.py / coding_memory.py / team_memory.py | Work/Coding/Team 工具、预取、项目归属、提示词及普通 SDK 配置要求 |
+| memory_background.py | 按文档目录共享画像后台运行时，登记用户任务；同一目录按用户共享进行中的记忆操作计数，运行时装配时绑定就绪判断 |
 | pipeline_profiles.py | 普通文档的具名写入配置与 Team 抽取器装配 |
 | memory_tools.py | 共用工具定义与文档读取、编辑操作 |
 | sdk_runtime.py | 同进程共享 runtime、lease、统一有界执行池和真实在途操作计数、关闭状态机 |
@@ -25,6 +26,9 @@
 - 群体请求用可信宿主绑定坐标；Swarm 个人版内置 HTTP 服务以路由用户注册认证身份，未指定时使用 `developer`；普通工具与 Portal 都使用配置的 `session_id`，默认空串。HTTP 成员管理使用 Memory 预登记的专用身份，数据请求使用普通身份。
 
 - 普通 Work/Coding 按场景策略执行；接续预取与回写保持优先，SDK 接续只注册任务/恢复工具，不将文档工具交给接续客户端。
+- 普通进程内 SDK 和 HTTP 的前台预读经本人授权读取 Dreaming 画像，将非空正文作为独立小节追加到原有预读。画像读取失败或不可用时保留原结果。HTTP 画像请求不改变普通记忆读写的熔断状态。USER.md 与相关记忆召回继续沿用各场景策略。
+- Local Provider 的自动轮次走本机 Hook，显式工具走同一服务的 /v1。服务按安装令牌核验项目并执行 Team 权限检查。普通轮次由服务复用 Work/Code/Team 场景策略。Portal 使用短时启动凭据。
+- Swarm 的本机 Team 成员管理通过 Provider 的公开 `local_collective_membership()` 取得安装归属和成员操作。Provider 持有并关闭底层连接，宿主在 Provider 的使用周期内调用成员操作。
 - Code/Team 分别继承 BaseDocumentScene，仅复用项目绑定、文档配置与超时保护；工具、Pipeline 和召回策略各自定义，Team 不继承 Code。
 - 普通 Coding/Team 在配置来源解析后覆盖 write_document=true；SDK 接续保留独立配置基准，不应用场景覆盖，HTTP 不应用本地 SDK 配置。
 - 内置文档 SDK 配置显式声明 `markdown_store.default.params.root: "."`，供文档存储和看门狗共用。配置片段可以覆盖该目录。
@@ -43,6 +47,7 @@
 - submit 接受的任务追踪到 concurrent future 实际结束，超时/取消不得传播成底层任务取消。
 - SDK continuity 的读写操作共用执行池；globals.sdk_max_workers 默认 16（正整数），globals.sdk_max_queue_size 默认 256（非负整数，0 表示不预留等待容量）。执行及等待槽位合计限制为两者之和，满载时在提交前抛 RateLimitedError，不执行请求。Registry 修改仍由内部实例锁保护；不承诺读写提交顺序，需要读到本次写入时先等待写入完成。
 - 并发参数属于可信装配配置，首次 acquire 时校验并纳入共享配置摘要；省略和显式默认值兼容，同 Registry 使用不同参数返回冲突，改值需释放旧 runtime 后重装。取消/超时不归还仍在执行或排队的操作槽位。
+- 本机连接的每个 Provider 客户端独立续租、释放常驻服务，安装身份仍用于认证。
 - 最后 lease 离开且所有已接受调用结束后关闭；关闭中不准入，关闭失败不复用，不能依赖 GC 释放锁。
 - 符合条件的 SDK 文档实例按固定 Markdown 目录和 SQLite 索引共享本地 Portal。配置覆盖和实例 ID 归 Runtime 所有，每个 Provider 分别注册浏览器授权来源。ID 或配置库冲突只影响 Portal 接入。退出时先注销来源并排空其请求，Runtime 确认关闭后才释放实例 ID。
 - Portal 为兼容旧宿主继续接受并忽略 `portal.allowed_frame_origins`，收到非空值时记录弃用警告。嵌入无需来源配置。
@@ -53,7 +58,7 @@
 
 ## 与其他子目录的边界
 
-本机连接模式（F17）：`connection="local"` 的 `_LocalClient` 经 `ensure_service` 发现本机服务，读 `installs/<install_id>/token`；scope 用 SDK 五维直映射，`prefetch` 调 `/local/hook/recall`、`sync_turn` 调 `/local/hook/capture`，轮次标识优先 `event_id`、否则由 prefetch 生成并在 sync 复用，两者皆无时不写入。租约随 Provider 生命周期获取/释放，退出不关闭服务。`export_actor()` 返回 `bound_scope()` 五维，供 `migrate jiuwenswarm --actor-from-host` 使用。本机模式不注册视频工具。
+本机连接模式（F17）：`connection="local"` 的 `_LocalClient` 经 `ensure_service` 发现本机服务，读取 `installs/<install_id>/token`。场景客户端按服务登记的安装主体和项目构造数据请求。本机客户端的 `prefetch` 调 `/local/hook/recall`，`sync_turn` 调 `/local/hook/capture`；轮次标识优先使用 `event_id`，否则由 `prefetch` 生成并在 `sync_turn` 复用，两者皆无时跳过写入。租约随 Provider 生命周期获取和释放，服务独立运行。`export_actor()` 返回 `bound_scope()` 五维，供 `migrate jiuwenswarm --actor-from-host` 使用。本机模式不注册视频工具。
 
 MemoryAPI 执行授权和任务操作；Adapter 不维护任务目录或业务任务映射，也不为单个 Session 关闭共享内核。
 JiuwenSwarm 的 ContinuityRail、用户候选确认和 metadata.json 激活指针属于上游宿主。

@@ -10,6 +10,7 @@ from typing import Any
 
 from jiuwen_memory.common.errors import BackendError
 from jiuwen_memory.common.log import get_logger
+from jiuwen_memory.common.media.categories import video_category
 from jiuwen_memory.common.type_def import (
     NON_PROPAGATED_SYSTEM_METADATA_KEYS,
     LifecycleState,
@@ -76,6 +77,21 @@ class VideoMemoryExtractor(Extractor):
                     exc,
                 )
                 continue
+            # A private copy preserves the input and merges manual tags before model tags.
+            source = deepcopy(source)
+            source.system_metadata["video_category"] = video_category(video_data.get("category"))
+            generated = video_data.get("tags", [])
+            if not isinstance(generated, list):
+                generated = []
+            supplied = list(dict.fromkeys(source.tags))
+            additions = []
+            for tag in generated:
+                if not isinstance(tag, str):
+                    continue
+                tag = tag.strip()
+                if 0 < len(tag) <= 80 and tag not in supplied and tag not in additions:
+                    additions.append(tag)
+            source.tags = supplied + additions[: max(0, 20 - len(supplied))]
             clips = _build_clips(source, video_data)
             events = _build_events(source, video_data, clips)
             # 重要度 F12: CLM/ELM are derived memories -> origin=inferred, default-category
@@ -212,8 +228,8 @@ def _memory_system_metadata(
     end: object,
 ) -> dict[str, MetadataValueType]:
     metadata = {
-        k: v for k, v in source.system_metadata.items()
-        if k not in _CALL_LEVEL_METADATA_KEYS
+        key: value for key, value in source.system_metadata.items()
+        if key not in _CALL_LEVEL_METADATA_KEYS
     }
     metadata.update(
         {

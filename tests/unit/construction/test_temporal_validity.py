@@ -8,16 +8,28 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from jiuwen_memory.common.type_def import DedupDecision, LifecycleState, Temporal, memory_key
+from jiuwen_memory.common.type_def import (
+    SYSTEM_T_VALID_KEY,
+    DedupDecision,
+    LifecycleState,
+    Temporal,
+    memory_key,
+)
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.common.type_def.retrieval_filter import passes_lifecycle
+from jiuwen_memory.construction.dedup import sort_dedup_hits
 from jiuwen_memory.construction.evolver import EvolveResult
 from jiuwen_memory.construction.evolver_impl.dynamic_evolver import (
     ConsolidateDecision,
     DynamicEvolver,
 )
 from jiuwen_memory.construction.evolver_impl.orchestrating_evolver import OrchestratingEvolver
-from jiuwen_memory.construction.evolver_impl.temporal_validity import compare_validity
+from jiuwen_memory.construction.evolver_impl.temporal_validity import (
+    compare_validity,
+    time_context,
+)
+from jiuwen_memory.control.engine_impl.update_support import apply_memory_patch
+from jiuwen_memory.control.types import MemoryPatch
 from tests.unit.construction.test_dynamic_extraction_consolidation import _make_evolver, _unit
 
 pytestmark = pytest.mark.unit
@@ -254,8 +266,8 @@ def test_model_selected_target_keeps_its_own_similarity(path, decision):
 
     first, selected, candidate = _fact("first", 1), _fact("selected", 2), _fact("c", 3)
     payload = {
-        "candidate_id": "c" if path == "dynamic" else "c1",
-        "existing_id": "selected" if path == "dynamic" else "e2",
+        "candidate_id": "c1",
+        "existing_id": "e2",
         "decision": decision.value,
     }
     responses = [json.dumps([payload] if path == "batch" else payload), "merged content"]
@@ -501,3 +513,175 @@ def test_created_units_refresh_does_not_replace_same_id_in_another_scope(decisio
     assert result.created_units[1] == unrelated
     assert loads(kv.get(unrelated.scope, memory_key(unrelated.id))) == unrelated
     assert result.created_units[0] == loads(kv.get(original.scope, memory_key(original.id)))
+
+
+def test_time_context_omits_default_ingest_and_system_t_valid_stamps():
+    first_ingest = datetime(2026, 12, 3, 8, 55, 19, 123456, tzinfo=UTC)
+    second_ingest = datetime(2026, 12, 4, 14, 12, 5, 654321, tzinfo=UTC)
+    msg_time = datetime(2023, 6, 7, 14, 20, tzinfo=UTC)
+
+    unit_run_a = _unit("u-a", "Alice moved to Paris")
+    unit_run_a.temporal = Temporal(
+        t_message=msg_time, t_ingest=first_ingest, t_valid=first_ingest
+    )
+    unit_run_b = _unit("u-b", "Alice moved to Paris")
+    unit_run_b.temporal = Temporal(
+        t_message=msg_time, t_ingest=second_ingest, t_valid=second_ingest
+    )
+
+    ctx_a = time_context(unit_run_a)
+    ctx_b = time_context(unit_run_b)
+    assert ctx_a == ctx_b
+    assert "Validity interval: [None, None)" in ctx_a
+    assert "2026-12-03" not in ctx_a
+
+    # Default ingest t_valid stays omitted even when a future t_invalid boundary is added.
+    explicit_end = datetime(2026, 12, 31, tzinfo=UTC)
+    unit_bounded = _unit("u-bnd", "Temporary pass")
+    unit_bounded.temporal = Temporal(
+        t_message=msg_time,
+        t_ingest=first_ingest,
+        t_valid=first_ingest,
+        t_invalid=explicit_end,
+    )
+    assert f"Validity interval: [None, {explicit_end})" in time_context(unit_bounded)
+
+    # System-generated t_valid != t_ingest (e.g. SUPERSEDE / consolidation / edit) is also omitted.
+    system_updated = _unit("u-sys", "Alice moved to Lyon", {SYSTEM_T_VALID_KEY: "true"})
+    system_updated.temporal = Temporal(
+        t_message=msg_time, t_ingest=first_ingest, t_valid=second_ingest
+    )
+    assert "Validity interval: [None, None)" in time_context(system_updated)
+
+    # Applying an explicit patch.t_valid clears the system marker and renders the explicit start.
+    explicit_start = datetime(2026, 6, 1, tzinfo=UTC)
+    patched = apply_memory_patch(system_updated, MemoryPatch(t_valid=explicit_start))
+    assert SYSTEM_T_VALID_KEY not in patched.system_metadata
+    assert f"Validity interval: [{explicit_start}, None)" in time_context(patched)
+
+    # Explicit business validity interval (differs from t_ingest, no system marker) is kept.
+    unit_explicit = _unit("u-exp", "Contract active")
+    unit_explicit.temporal = Temporal(
+        t_message=msg_time, t_ingest=first_ingest, t_valid=explicit_start
+    )
+    assert f"Validity interval: [{explicit_start}, None)" in time_context(unit_explicit)
+
+    # Naive timestamps with unknown timezone must not be silently collapsed as equal.
+    naive_ts = datetime(2026, 6, 1, 12, 0, 0)
+    unit_naive = _unit("u-naive", "Naive time")
+    unit_naive.temporal = Temporal(t_message=msg_time, t_ingest=naive_ts, t_valid=naive_ts)
+    assert f"Validity interval: [{naive_ts}, None)" in time_context(unit_naive)
+
+
+def test_update_merge_preserves_system_t_valid_marker_on_existing_unit():
+    # pylint: disable=protected-access
+    evolver, kv, _ = _make_evolver()
+    existing = _fact("existing", 1)
+    existing.temporal.t_ingest = datetime(2026, 5, 1, 10, 0, 0, tzinfo=UTC)
+    existing.temporal.t_valid = datetime(2026, 12, 3, 8, 55, 19, 123456, tzinfo=UTC)
+    existing.system_metadata[SYSTEM_T_VALID_KEY] = "true"
+    candidate = _fact("candidate", 2)
+    kv.insert(existing.scope, memory_key(existing.id), dumps(existing))
+
+    result = EvolveResult()
+    evolver._apply_decision(candidate, DedupDecision.UPDATE, existing, 0.85, result)
+    stored = loads(kv.get(existing.scope, memory_key(existing.id)))
+
+    assert stored.system_metadata.get(SYSTEM_T_VALID_KEY) == "true"
+    assert "Validity interval: [None, None)" in time_context(stored)
+
+
+def test_dynamic_evolver_prompt_is_deterministic_and_rejects_raw_unit_id():
+    # pylint: disable=protected-access
+    from tests.unit.construction.test_dynamic_extraction_consolidation import _ScriptedLLM
+
+    msg_time = datetime(2026, 5, 2, tzinfo=UTC)
+    prompts_seen: list[str] = []
+    for run_idx, ingest_time in enumerate(
+        (
+            datetime(2026, 12, 3, 8, 55, 19, 111111, tzinfo=UTC),
+            datetime(2026, 12, 4, 9, 30, 45, 999999, tzinfo=UTC),
+        )
+    ):
+        existing = _unit(f"uuid-existing-{run_idx}", "Alice lives in Beijing")
+        existing.temporal = Temporal(
+            t_message=datetime(2026, 5, 1, tzinfo=UTC),
+            t_ingest=ingest_time,
+            t_valid=ingest_time,
+        )
+        candidate = _unit(f"uuid-candidate-{run_idx}", "Alice moved to Shanghai")
+        candidate.temporal = Temporal(
+            t_message=msg_time,
+            t_ingest=ingest_time,
+            t_valid=ingest_time,
+        )
+        llm = _ScriptedLLM(
+            [json.dumps({"decision": "supersede", "existing_id": "e1", "reason": "moved"})]
+        )
+        evolver, _, _ = _make_evolver(kind=DynamicEvolver, llm=llm)
+        decision, target, score = evolver._llm_judge(candidate, [(existing, 0.82)], "Judge")
+        assert decision == DedupDecision.SUPERSEDE
+        assert target is existing
+        assert score == pytest.approx(0.82)
+        user_prompt = llm.messages[0][1].content
+        assert f"uuid-candidate-{run_idx}" not in user_prompt
+        assert f"uuid-existing-{run_idx}" not in user_prompt
+        assert "Candidate ID: c1" in user_prompt
+        assert "[Memory ID: e1]" in user_prompt
+        prompts_seen.append(user_prompt)
+
+    assert prompts_seen[0] == prompts_seen[1]
+
+    # Returning the raw unit.id instead of the visible short reference must be rejected.
+    raw_existing = _unit("raw-uuid-1", "Alice lives in Beijing")
+    raw_candidate = _unit("raw-uuid-2", "Alice moved to Shanghai")
+    bad_llm = _ScriptedLLM(
+        [json.dumps({"decision": "supersede", "existing_id": "raw-uuid-1", "reason": "moved"})]
+    )
+    evolver, _, _ = _make_evolver(kind=DynamicEvolver, llm=bad_llm)
+    with pytest.raises(ValueError, match="existing_id"):
+        evolver._llm_judge(raw_candidate, [(raw_existing, 0.82)], "Judge")
+
+
+def test_sort_dedup_hits_breaks_ties_deterministically_without_uuid():
+    first_a = _unit("zzz-random-uuid", "Alpha fact")
+    second_a = _unit("aaa-random-uuid", "Beta fact")
+    first_b = _unit("111-random-uuid", "Alpha fact")
+    second_b = _unit("999-random-uuid", "Beta fact")
+
+    ordered_a = sort_dedup_hits([(second_a, 0.85), (first_a, 0.85)])
+    ordered_b = sort_dedup_hits([(first_b, 0.85), (second_b, 0.85)])
+
+    assert [u.content for u, _ in ordered_a] == ["Alpha fact", "Beta fact"]
+    assert [u.content for u, _ in ordered_b] == ["Alpha fact", "Beta fact"]
+
+    # Same content/tier/t_message: break ties by role, t_event, and t_invalid while
+    # ignoring default wall-clock t_valid timestamps.
+    t_msg = datetime(2026, 5, 1, tzinfo=UTC)
+    t_ev_early = datetime(2026, 5, 2, tzinfo=UTC)
+    t_ev_late = datetime(2026, 5, 3, tzinfo=UTC)
+    u_assistant = _unit("uuid-9", "Shared fact", {"message_role": "assistant"})
+    u_assistant.temporal = Temporal(
+        t_message=t_msg,
+        t_event=t_ev_late,
+        t_ingest=datetime(2026, 12, 3, 8, 0, 2, tzinfo=UTC),
+        t_valid=datetime(2026, 12, 3, 8, 0, 2, tzinfo=UTC),
+    )
+    u_user_early = _unit("uuid-8", "Shared fact", {"message_role": "user"})
+    u_user_early.temporal = Temporal(
+        t_message=t_msg,
+        t_event=t_ev_early,
+        t_ingest=datetime(2026, 12, 3, 8, 0, 9, tzinfo=UTC),
+        t_valid=datetime(2026, 12, 3, 8, 0, 9, tzinfo=UTC),
+    )
+    u_user_late = _unit("uuid-1", "Shared fact", {"message_role": "user"})
+    u_user_late.temporal = Temporal(
+        t_message=t_msg,
+        t_event=t_ev_late,
+        t_ingest=datetime(2026, 12, 3, 8, 0, 1, tzinfo=UTC),
+        t_valid=datetime(2026, 12, 3, 8, 0, 1, tzinfo=UTC),
+        t_invalid=datetime(2026, 12, 31, tzinfo=UTC),
+    )
+
+    ordered = sort_dedup_hits([(u_user_late, 0.85), (u_user_early, 0.85), (u_assistant, 0.85)])
+    assert [u.id for u, _ in ordered] == ["uuid-9", "uuid-8", "uuid-1"]

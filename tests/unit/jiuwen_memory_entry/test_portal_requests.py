@@ -1,0 +1,49 @@
+"""Portal request binding must carry the verified project-only view."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from jiuwen_memory.api import (
+    PERSONAL_PROJECT_SPACE,
+    Credentials,
+    Scope,
+    Surface,
+    build_dev_authenticator,
+    new_request_context,
+)
+from jiuwen_memory_entry.portal.requests import invoke_browser_api
+
+pytestmark = pytest.mark.unit
+
+
+def test_project_bound_portal_search_uses_the_verified_space():
+    auth = build_dev_authenticator(identities={
+        "owner": {"actor": {"org": "local", "user": "alice"}, "role": "root"},
+    })
+    security = new_request_context(
+        auth.authenticate(Credentials(api_key="owner")),
+        surface=Surface.HTTP,
+        peer="127.0.0.1",
+    )
+    api = Mock()
+    api.search.return_value = {"items": []}
+
+    result = invoke_browser_api(
+        api,
+        "search",
+        {
+            "query": "shared memory",
+            "context": {
+                "extensions": {"personal": {"source": "codex", "space": "attacker"}},
+            },
+        },
+        security=security,
+        write_scope=Scope(org="local", user="alice", space="project"),
+    )
+
+    assert result == {"items": []}
+    arguments = api.search.call_args.kwargs
+    assert arguments["security"].attributes[PERSONAL_PROJECT_SPACE] == "project"
+    assert arguments["context"].extensions["personal"]["space"] == "project"
+    assert arguments["context"].extensions["personal"]["source"] == "codex"

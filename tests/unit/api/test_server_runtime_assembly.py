@@ -11,6 +11,7 @@ import pytest
 from jiuwen_memory.api import (
     MemoryRuntime,
     Scope,
+    SpaceMaintenancePort,
     ValidationError,
     assemble_server_runtime,
     build_configured_security_runtime,
@@ -175,3 +176,12 @@ def test_memory_runtime_public_contract_includes_sdk_authentication() -> None:
         "start_background_jobs",
         "close",
     }
+
+
+def test_server_runtime_exposes_only_the_narrow_space_maintenance_port() -> None:
+    runtime = assemble_server_runtime(config={})
+    try:
+        assert isinstance(runtime.space_maintenance, SpaceMaintenancePort)
+        assert not hasattr(runtime, "space")
+    finally:
+        runtime.close(wait=False)

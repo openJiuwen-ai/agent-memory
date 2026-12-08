@@ -17,6 +17,7 @@ from .assembly import (
 )
 from .continuity_ops import ReceiptStatus
 from .local_memory_api import LocalMemoryAPI
+from .space_maintenance import SpaceMaintenancePort
 
 __all__ = [
     "LocalMemoryAPI",
@@ -33,4 +34,5 @@ __all__ = [
     "assemble_server_runtime",
     "AUTO_SECURITY_RUNTIME",
     "ReceiptStatus",
+    "SpaceMaintenancePort",
 ]

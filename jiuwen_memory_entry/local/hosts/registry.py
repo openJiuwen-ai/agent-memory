@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
-import os
+import hashlib
 import shutil
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
+from jiuwen_memory.api import Scope
 from jiuwen_memory_entry.local.hosts import (
     CAPABILITIES,
     HookWriter,
@@ -18,10 +20,21 @@ from jiuwen_memory_entry.local.hosts import (
 )
 from jiuwen_memory_entry.local.scan import PathView, ProbeResult
 
-_CODEX_MARKERS = ("config.toml", "sessions", "memories")
+if TYPE_CHECKING:
+    from jiuwen_memory_entry.local.hooks import HookScene
+
+_CODEX_MARKERS = ("config.toml", "auth.json", "sessions", "memories")
 _HERMES_MARKERS = ("memories", "config.yaml", "state.db")
 _HERMES_PROFILE_MARKERS = ("memories", "config.yaml")
-_WORKBUDDY_MARKERS = ("USER.md", "SOUL.md", "mcp.json", ".mcp.json")
+_WORKBUDDY_MARKERS = (
+    "USER.md",
+    "SOUL.md",
+    "mcp.json",
+    ".mcp.json",
+    "workbuddy.db",
+    "settings.json",
+    "models.json",
+)
 _LONG_TERM_TYPES = {
     "codex": ("fact",),
     "hermes": ("fact", "profile"),
@@ -43,6 +56,7 @@ class HostSpec:
     capabilities: HostCapabilities
     mcp_writer: Callable[[], HostWriter]
     hook_writer: Callable[[], HookWriter] | None = None
+    skill_writer: Callable[[], HostWriter] | None = None
     default_hooks: bool = False
     native_hooks: bool = False
     manual_ok: bool = False
@@ -51,6 +65,19 @@ class HostSpec:
     upgrade_instance: Callable[..., dict | None] | None = None
     probe: Callable[[PathView], list[ProbeResult]] | None = None
     takeover: Callable[[], TakeoverWriter] | None = None
+    variants: tuple[str, ...] = ("",)
+    fixed_capture: str | None = None
+    capture_switch: str = ""
+    install_actor_axis: Literal["agent", "user"] = "agent"
+    legacy_agent_profile: bool = False
+    collective_memory: bool = False
+    hook_scene: Callable[[], HookScene] | None = None
+    document_pipelines: Callable[[dict], dict] | None = None
+
+    def install_actor(self, install_id: str, org: str) -> Scope:
+        """Keep distinct installations from inheriting each other's identity."""
+        suffix = hashlib.sha256(install_id.encode("utf-8")).hexdigest()[:16]
+        return Scope(org=org, **{self.install_actor_axis: f"{self.name}-{suffix}"})
 
 
 def _codex_instance(**_kwargs) -> dict:
@@ -80,21 +107,27 @@ def _hermes_instance(profile: str = "", **_kwargs) -> dict:
 def _workbuddy_instance(
     edition: str = "", scope: str = "", project_root: str = "", **_kwargs
 ) -> dict:
-    from jiuwen_memory_entry.local.hosts.workbuddy import detect_workbuddy
+    from jiuwen_memory_entry.local.hosts.workbuddy import workbuddy_instance
 
-    layout = detect_workbuddy(project_root or None, edition)
-    return {
-        "config_root": str((layout.home or Path.home()).resolve()),
-        "edition": edition or (layout.edition if layout else ""),
-        "scope": scope or "user",
-        "project_root": str(Path(project_root).expanduser().resolve())
-        if project_root
-        else "",
-    }
+    return workbuddy_instance(
+        edition=edition, scope=scope, project_root=project_root,
+    )
 
 
 def _swarm_instance(**_kwargs) -> dict:
     return {"config_root": str(Path.home().resolve())}
+
+
+def _swarm_hook_scene() -> HookScene:
+    from jiuwen_memory_entry.local.hosts import swarm_hook_scene
+
+    return swarm_hook_scene
+
+
+def _swarm_document_pipelines(config: dict) -> dict:
+    from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import configure_document_pipelines
+
+    return configure_document_pipelines(config)
 
 
 def _dsh_upgrade(entries: list[dict], choose_profile) -> dict | None:
@@ -131,6 +164,11 @@ def _visible_dir(view: PathView, home: Path) -> Path | None:
     if not view.within_roots(home) or not view.is_dir(home):
         return None
     return home.expanduser().resolve()
+
+
+def _config_target(view: PathView, path: Path) -> bool:
+    """An existing config file or an authorized location for a new one."""
+    return view.within_roots(path) and not view.is_dir(path)
 
 
 def _present(view: PathView, base: Path, names: tuple[str, ...]) -> tuple[Path, ...]:
@@ -190,39 +228,52 @@ def _probe_codex(view: PathView) -> list[ProbeResult]:
 
 
 def _probe_dsh(view: PathView) -> list[ProbeResult]:
-    from jiuwen_memory_entry.local.hosts.dsh import PROFILES, dsh_home
+    from jiuwen_memory_entry.local.hosts.dsh import PROFILES, desktop_first_launch, dsh_home
 
     home = dsh_home()
-    root = _visible_dir(view, home)
-    if root is None:
+    if not view.within_roots(home):
         return []
+    root = _visible_dir(view, home)
     importable = _importable("dsh")
     directories = [
         directory
         for directory in (home / "profiles" / profile for profile in PROFILES)
-        if view.is_dir(directory)
+        if view.is_dir(directory) and _config_target(view, directory / "cordis.patch.yml")
     ]
-    if not directories:
-        return [_recognized("dsh", _dsh_instance(), root, importable)]
-    missing = shutil.which("dsh") is None
-    owner = directories[0].name
+    missing = bool(directories) and shutil.which("dsh") is None
     results: list[ProbeResult] = []
     for index, directory in enumerate(directories):
         later = index > 0
-        reasons = ["dsh command not found"] if missing else []
+        reasons = ["dsh command not found; hook installation is unavailable"] if missing else []
         if later:
-            reasons.append(f"sessions are shared with profile {owner}")
+            reasons.append(f"sessions are shared with profile {directories[0].name}")
         results.append(
             ProbeResult(
                 host="dsh",
                 instance=_dsh_instance(profile=directory.name),
                 evidence=(str(directory.resolve()),),
-                memory_roots=() if later else (str(root),),
+                memory_roots=() if later else (str(home.resolve()),),
                 importable=() if later else importable,
-                state="unavailable" if missing else "found",
+                state="found",
                 reason="; ".join(reasons),
             )
         )
+    desktop = home / "profiles" / "desktop"
+    if desktop not in directories and _config_target(view, desktop / "cordis.patch.yml"):
+        executable = desktop_first_launch(home)
+        if executable:
+            results.append(
+                _recognized(
+                    "dsh",
+                    _dsh_instance(profile="desktop"),
+                    home,
+                    (),
+                    (executable,),
+                    memory_roots=(),
+                )
+            )
+    if not results and root:
+        return [_recognized("dsh", _dsh_instance(), root, importable)]
     return results
 
 
@@ -265,61 +316,79 @@ def _probe_hermes(view: PathView) -> list[ProbeResult]:
 
 
 def workbuddy_homes() -> tuple[tuple[str, Path], ...]:
-    """User-level home of each WorkBuddy edition, from the env or the user directory."""
-    community = Path(
-        os.environ.get("JIUWEN_WORKBUDDY_HOME", Path.home() / ".workbuddy")
-    ).expanduser()
-    enterprise = Path(
-        os.environ.get("JIUWEN_CODEBUDDY_HOME", Path.home() / ".codebuddy")
-    ).expanduser()
-    return (("community", community), ("enterprise", enterprise))
+    """User-level home of each WorkBuddy edition."""
+    from jiuwen_memory_entry.local.hosts.workbuddy import (
+        workbuddy_homes as configured_workbuddy_homes,
+    )
+
+    return configured_workbuddy_homes()
 
 
 def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+
     importable = _importable("workbuddy")
-    results: list[ProbeResult] = []
-    for edition, home in workbuddy_homes():
-        root = _visible_dir(view, home)
-        if root is None:
-            continue
-        instance = {
-            "config_root": str(root),
-            "edition": edition,
-            "scope": "user",
-            "project_root": "",
-        }
-        results.append(
-            _recognized(
-                "workbuddy",
-                instance,
-                root,
-                importable,
-                _present(view, home, _WORKBUDDY_MARKERS),
-            )
-        )
-    projects: list[Path] = []
+    editions = workbuddy_homes()
+    projects: dict[str, list[str]] = {edition: [] for edition, _home in editions}
+    project_markers = {"community": ".workbuddy", "enterprise": ".codebuddy"}
     for extra in view.extra_roots:
-        for directory in view.walk_for(extra, ".workbuddy"):
-            memory = directory / ".workbuddy" / "memory"
-            if view.is_dir(memory):
-                projects.append(memory)
-    if not projects:
-        return results
-    roots = tuple(str(directory) for directory in projects)
-    if not results:
-        return [
+        for edition, marker in project_markers.items():
+            for directory in view.walk_for(extra, marker):
+                memory = directory / marker / "memory"
+                if view.is_dir(memory):
+                    projects[edition].append(str(memory))
+
+    results: list[ProbeResult] = []
+    for edition, home in editions:
+        root = _visible_dir(view, home)
+        evidence = []
+        if root is not None:
+            for name in _WORKBUDDY_MARKERS:
+                path = home / name
+                visible = (
+                    view.is_file(path)
+                    if name in {"mcp.json", ".mcp.json"}
+                    else view.is_file(path) or view.is_dir(path)
+                )
+                if visible:
+                    evidence.append(str(path))
+        elif edition == "community":
+            executable = windows_desktop.first_launch_executable("workbuddy", home)
+            if executable:
+                evidence.append(str(executable))
+        if root is None and not evidence and not projects[edition]:
+            continue
+        first_launch = root is None and bool(evidence)
+        memory_roots = (
+            ((str(root),) if root is not None else ()) + tuple(projects[edition])
+        )
+        results.append(
             ProbeResult(
                 host="workbuddy",
-                instance=dict(_NO_USER_INSTANCE),
-                evidence=roots,
-                memory_roots=roots,
-                importable=importable,
-                state="suspected",
-                reason="project memory found but no user-level WorkBuddy",
+                instance={
+                    "config_root": str(
+                        (root or home).expanduser().resolve()
+                    ),
+                    "edition": edition,
+                    "scope": "user",
+                    "project_root": "",
+                },
+                evidence=tuple(evidence) or memory_roots,
+                memory_roots=memory_roots,
+                importable=importable if root is not None else (),
+                state="found" if evidence else "suspected",
+                reason=(
+                    "first-launch configuration will be created on connect"
+                    if first_launch
+                    else (
+                        "project memory found but no user-level WorkBuddy"
+                        if projects[edition] and not evidence
+                        else ""
+                    )
+                ),
             )
-        ]
-    owner, *others = results
-    return [replace(owner, memory_roots=(*owner.memory_roots, *roots)), *others]
+        )
+    return results
 
 
 def _build_specs() -> dict[str, HostSpec]:
@@ -327,12 +396,13 @@ def _build_specs() -> dict[str, HostSpec]:
         CodexHookWriter,
         CodexMcpWriter,
     )
-    from jiuwen_memory_entry.local.hosts.dsh import DshHookWriter, DshMcpWriter
+    from jiuwen_memory_entry.local.hosts.dsh import PROFILES, DshHookWriter, DshMcpWriter
     from jiuwen_memory_entry.local.hosts.hermes import (
         HermesHookWriter,
         HermesMcpWriter,
     )
     from jiuwen_memory_entry.local.hosts.jiuwenswarm import JiuwenSwarmWriter
+    from jiuwen_memory_entry.local.hosts.skill import MemorySkillWriter
     from jiuwen_memory_entry.local.hosts.workbuddy import (
         WorkBuddyHookWriter,
         WorkBuddyMcpWriter,
@@ -341,24 +411,33 @@ def _build_specs() -> dict[str, HostSpec]:
     specs = {
         "codex": HostSpec(
             "codex", CAPABILITIES["codex"], CodexMcpWriter, CodexHookWriter,
-            default_hooks=True, instance=_codex_instance, probe=_probe_codex,
+            skill_writer=MemorySkillWriter, default_hooks=True,
+            instance=_codex_instance, probe=_probe_codex,
         ),
         "dsh": HostSpec(
             "dsh", CAPABILITIES["dsh"], DshMcpWriter, DshHookWriter,
-            instance=_dsh_instance, upgrade_instance=_dsh_upgrade, probe=_probe_dsh,
+            skill_writer=MemorySkillWriter, instance=_dsh_instance,
+            upgrade_instance=_dsh_upgrade, probe=_probe_dsh, variants=PROFILES,
         ),
         "hermes": HostSpec(
             "hermes", CAPABILITIES["hermes"], HermesMcpWriter, HermesHookWriter,
-            instance=_hermes_instance, probe=_probe_hermes,
+            skill_writer=MemorySkillWriter, instance=_hermes_instance, probe=_probe_hermes,
+            variants=("default",),
         ),
         "workbuddy": HostSpec(
             "workbuddy", CAPABILITIES["workbuddy"], WorkBuddyMcpWriter,
-            WorkBuddyHookWriter, instance=_workbuddy_instance, probe=_probe_workbuddy,
+            WorkBuddyHookWriter, skill_writer=MemorySkillWriter,
+            instance=_workbuddy_instance, probe=_probe_workbuddy,
+            variants=("community", "enterprise"),
         ),
         "jiuwenswarm": HostSpec(
             "jiuwenswarm", CAPABILITIES["jiuwenswarm"], JiuwenSwarmWriter,
             default_hooks=True, native_hooks=True, manual_ok=True, syncable=False,
             instance=_swarm_instance,
+            fixed_capture="all", capture_switch="the Swarm memory plugin switch",
+            install_actor_axis="user", legacy_agent_profile=True, collective_memory=True,
+            hook_scene=_swarm_hook_scene,
+            document_pipelines=_swarm_document_pipelines,
         ),
     }
     return specs

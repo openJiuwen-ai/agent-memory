@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -20,9 +21,57 @@ def test_portal_frontend_keeps_drafts_and_uses_fresh_detail() -> None:
     result = subprocess.run(
         [node, str(SCRIPT), str(PAGE)],
         capture_output=True,
+        stdin=subprocess.DEVNULL,
         check=False,
         text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         timeout=60,
     )
 
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.unit
+def test_video_upload_cancel_stops_preparation() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required for the Portal frontend regression")
+    result = subprocess.run(
+        [node, str(SCRIPT.with_name("video_frontend_test.cjs")), str(PAGE.with_name("video.js"))],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.unit
+def test_video_scrubbing_uses_time_mapping_and_bounded_lazy_cache() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required for the Portal frontend regression")
+    result = subprocess.run(
+        [
+            node,
+            str(SCRIPT.with_name("video_preview_test.cjs")),
+            str(PAGE.with_name("video-preview.js")),
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.unit
+def test_video_tag_save_uses_one_batch_and_retries_only_unfinished_records():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required for the Portal frontend regression")
+    result = subprocess.run(
+        [node, str(SCRIPT.with_name("video_tags_test.cjs")), str(PAGE.with_name("video.js"))],
+        capture_output=True, check=False, text=True, timeout=20,
+    )
     assert result.returncode == 0, result.stdout + result.stderr

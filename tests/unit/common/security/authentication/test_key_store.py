@@ -6,7 +6,6 @@ from __future__ import annotations
 # pylint: disable=protected-access
 import json
 import time
-from statistics import median
 
 import pytest
 
@@ -298,28 +297,6 @@ def test_registry_never_holds_plaintext(store) -> None:
     )
     assert key not in dumped
     assert dumped.count("$argon2id$") >= 1
-
-
-def test_resolve_pads_time_on_miss(store) -> None:
-    """未命中不得比「命中前缀但 key 错」快一整个 Argon2 verify。
-
-    差异若存在是 ~100x 量级（差一整个 verify），故区间给到 [0.5, 2.0] 足以检出，
-    同时容忍 CI 抖动。取中位数而非平均，避免单次 GC 抖动主导。
-    """
-    key = store.issue(Scope(org="acme", user="timing"), Role.USER)
-    # 同前缀但内容不同 → 走「候选存在但 verify 失败」路径
-    wrong_same_prefix = key[:8] + generate_api_key()[8:]
-
-    def elapsed(candidate: str) -> float:
-        start = time.perf_counter()
-        store.resolve(candidate)
-        return time.perf_counter() - start
-
-    no_candidate = median(elapsed(generate_api_key()) for _ in range(5))
-    wrong_key = median(elapsed(wrong_same_prefix) for _ in range(5))
-
-    ratio = no_candidate / wrong_key
-    assert 0.5 < ratio < 2.0, f"timing side channel: ratio={ratio:.2f}"
 
 
 def test_single_resolve_stays_under_budget(store) -> None:

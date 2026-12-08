@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,7 +68,7 @@ class MemoryHome:
 class ModelSettings:
     """Model endpoints written into ``service.yaml``.
 
-    ``*_api_key_ref`` values are references, never secrets: ``env:NAME`` (or a bare
+    ``*_api_key_ref`` values are references: ``env:NAME`` (or a bare
     variable name) renders as ``${NAME}`` and is resolved from the service process
     environment. Empty means "no key configured".
     """
@@ -77,6 +79,21 @@ class ModelSettings:
     embedder_base_url: str = ""
     embedder_model: str = ""
     embedder_api_key_ref: str = ""
+    use_hashing_embedder: bool = False
+
+
+DEFAULT_MODEL = ModelSettings(
+    llm_base_url="https://api.deepseek.com",
+    llm_model="deepseek-v4-pro",
+    llm_api_key_ref="env:JIUWEN_MEMORY_LLM_API_KEY",
+    embedder_base_url="https://api.siliconflow.cn/v1",
+    embedder_model="BAAI/bge-m3",
+    embedder_api_key_ref="env:JIUWEN_MEMORY_EMBED_API_KEY",
+)
+
+
+def default_document_root() -> Path:
+    return Path.home() / "Documents" / "jiuwen-memory"
 
 
 def resolve_home(env: Mapping[str, str] | None = None) -> MemoryHome:
@@ -113,10 +130,31 @@ def _secret_ref(ref: str) -> str:
 
 def _write_private(path: Path, text: str) -> None:
     """Atomically write a service-owned file with owner-only permission."""
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(text, encoding="utf-8")
-    os.chmod(temporary, _SERVICE_FILE_MODE)
-    os.replace(temporary, path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".",
+            suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = stream.name
+            stream.write(text)
+        os.chmod(temporary, _SERVICE_FILE_MODE)
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError as exc:
+                # Windows readers can briefly deny replacement while polling this file.
+                if getattr(exc, "winerror", None) not in {5, 32} or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass  # The atomic replacement consumed the temporary path.
 
 
 def init_home(
@@ -159,6 +197,7 @@ def init_home(
         "embedder_base_url": _yaml_scalar(model.embedder_base_url),
         "embedder_model": _yaml_scalar(model.embedder_model),
         "embedder_api_key": _secret_ref(model.embedder_api_key_ref),
+        "embedder_target": "hashing" if model.use_hashing_embedder else "openai",
     }
     rendered = _TEMPLATE.read_text(encoding="utf-8")
     for name, replacement in values.items():

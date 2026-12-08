@@ -1,4 +1,4 @@
-"""Remote-only transport shared by import scripts and product MCP bridges."""
+"""HTTP transport shared by import scripts and product MCP bridges."""
 
 from __future__ import annotations
 
@@ -21,7 +21,10 @@ VERBS = frozenset(
 
 
 class ContinuityClient:
-    def __init__(self, base_url: str, api_key: str, *, transport=None):
+    _verbs = VERBS
+    _prefix = "/v1"
+
+    def __init__(self, base_url: str, api_key: str, *, transport=None, trust_env=True):
         url = urlsplit(base_url)
         try:
             loopback = ipaddress.ip_address(url.hostname or "").is_loopback
@@ -37,13 +40,14 @@ class ContinuityClient:
             timeout=httpx.Timeout(60, connect=5),
             transport=transport,
             follow_redirects=False,
+            trust_env=trust_env,
         )
 
     def call(self, verb: str, payload: dict):
-        if verb not in VERBS:
+        if verb not in self._verbs:
             raise ValueError("unsupported continuity operation")
         try:
-            response = self._http.post(f"/v1/{verb}", json=payload)
+            response = self._http.post(f"{self._prefix}/{verb}", json=payload)
             if response.status_code >= 400:
                 return _error_result(response)
             response.raise_for_status()
@@ -53,6 +57,17 @@ class ContinuityClient:
 
     def close(self):
         self._http.close()
+
+
+class PortalAgentClient(ContinuityClient):
+    """The personal memory operations exposed by an HTTP Portal to installed clients."""
+
+    _verbs = frozenset({"status", "add", "search"})
+    _prefix = ""
+
+    def verify(self) -> None:
+        if self.call("status", {}) != {"status": "ok"}:
+            raise RuntimeError("HTTP Portal rejected the Agent installation")
 
 
 def _error_result(response) -> dict:

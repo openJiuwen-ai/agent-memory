@@ -135,6 +135,10 @@ class LegacyEntityStoreAdapter(EntityStore):
             failed.extend(result.failed_ids)
         return EntityBatchResult(successful_ids=successful, failed_ids=failed)
 
+    @property
+    def supports_semantic_search(self) -> bool:
+        return bool(getattr(self._legacy, "supports_semantic_search", True))
+
     def search(
         self,
         scope: Scope,

@@ -5,9 +5,9 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-06 |
+| 最近一次修订日期 | 2026-12-08 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
-| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md |
+| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md |
 ## Markdown 块更新契约
 
 领域存储通过 `profile_unavailable_reason` 声明画像能力，空字符串表示可用。`profile_snapshot` 和 `publish_profile` 对目标用户分别执行 GET 和 UPDATE，迁移旧文件同样要求 UPDATE。`profile_input_window` 和 `profile_inputs` 按 GET 授权，读取正文还需逐来源范围授权。所有操作继承认证主体的 `StorageAccessContext`。
@@ -27,7 +27,7 @@ new_title=None, old_title=None) -> bool` 定位并替换首个符合条件的块
 `edit_content` 要求 old_text 在文件全文中唯一，支持任意子串及跨块编辑。
 USER.md/MEMORY.md 单行正文变化时，可同步替换未显式编辑标题中的唯一旧事实片段；
 概括性标题、daily 团队标题及跨块编辑标题不自动改写。
-文件编辑后标题同步到 shadow，重复正文结合块位置和旧标题定位，不仅按哈希覆盖；跨块编辑降级新建条目时若任一被替换旧块带 `is_credential`，新块必须保守继承 `is_credential="true"`。文档同步看门狗处理手工编辑的 Markdown 时同样须在删旧前读取被替换块分类信息：1 对 1 替换保留原块 `is_credential` 与 scope，多块替换或无法查回旧块时保守标记 `is_credential="true"`，纯追加新块不误标。
+文件编辑后标题同步到 shadow，重复正文结合块位置和旧标题定位，不仅按哈希覆盖；跨块编辑降级新建条目时若任一被替换旧块带 `is_credential`，新块必须保守继承 `is_credential="true"`。普通文档的看门狗处理手工编辑时须先读取被替换块的分类信息：1 对 1 替换保留原块 `is_credential` 与 scope，多块替换或无法查回旧块时保守标记 `is_credential="true"`，纯追加新块不误标。
 标题与正文同次文件写入，shadow 更新失败时恢复文件快照并补偿索引。
 
 ## 显式明文维护增量能力
@@ -335,29 +335,6 @@ flat 候选保留正 BM25 分和原顺序，改标 QMD，并以自身 id 作为�
 S04 的「scope 是独立轴」同一条铁律。召回分数统一「分越大越相关」，chunk→unit 归并由
 同目录 `unit_aggregation.aggregate_to_units` 按 `metadata['unit_id']` 取 MaxP。
 
-#### `multi_channel_qmd` 请求局部契约
-
-该实现注册名是 `multi_channel_qmd`，通道为 `RecallChannel.QMD`，`supports_shards()`
-返回 false。builder 读取受管 `fulltext_store` / `kv_store` 名字及以下可选参数：
-
-| 参数 | 默认 | 约束 / 语义 |
-|---|---|---|
-| `route_limit` | `None` | 正整数或 None；非空时限制输出上界，`MULTI_CHANNEL_ROUTE_LIMIT_EXTENSION`（`_multi_channel_route_limit`）请求值还会进一步取较小值，并在全文后端调用前从扩展中移除 |
-| `tree_root_limit` | `8` | 正整数；本次树路线选择的初始根上限 |
-| `tree_novel_limit` | `40` | 正整数或 None；进入 tree novel 合并前先移除全部 BM25 seed id，再限制树结果数量；None 不启用该数量截断 |
-
-缺少 fulltext 端口时返回空列表；缺少 KV、`hierarchy_policy_enabled is False`、没有可选根
-或所选根不存在真实双向父子边时，只返回 flat BM25 候选。hierarchy 策略关闭时，初始
-`TextQuery.filters=query.scalar_filters`，标量谓词随 BM25 搜索下推；策略未关闭时的初始
-父导向搜索不把叶级谓词强推到父根，树展开后的可见叶必须重新通过
-`is_retrieval_candidate(unit, query, filters=query.recheck_filters)`。
-
-flat 候选保留正 BM25 分和原顺序，改标 QMD，并以自身 id 作为初始 `route_roots`。tree
-路线只做有界桥接、兄弟/次父扩展和沿原生子边的叶物化，不枚举整个 Scope。flat 与 tree
-分别去重、排名，再以等权 RRF（k=60）合并，同 id 合并 `route_roots`。
-`multi_channel_request_text.py` 的 ID 索引、投影文档和文本分析均为请求局部缓存；父/叶
-正文与 `child_ids` 按有界 ID 懒加载，不建立全量词法或向量影子索引。
-
 
 ### 共享读 helper（`kv.py::load_memory_unit` / `load_units` / `list_units`）
 
@@ -463,6 +440,7 @@ AAD 版本当前为 `1`，绑定 `scope(org/space/user/agent/session)`、KV `key
 |------|------|------|
 | `insert` | `(scope, records: list[VectorRecord]) -> None` | 在 scope 下新建向量行；id 已存在时报冲突 |
 | `update` | `(scope, records: list[VectorRecord]) -> None` | 替换已有向量行；id 不存在时报缺失 |
+| `upsert` | `(scope, records: list[VectorRecord]) -> None` | **可选能力**：在 scope 内按 id 幂等覆盖写入（有则替换、无则新建）；基类默认抛 `NotImplementedError`，调用方仅捕获此异常回退 `insert`/`update`，授权拒绝与真实后端错误原样传播。经 manager 代理调用须同时通过 `StorageAction.ADD` 与 `StorageAction.UPDATE` 授权；原 `insert`/`update` 契约不变 |
 | `delete` | `(scope, ids: list[str]) -> None` | 在 scope 内按 id 删除向量行（幂等） |
 | `get` | `(scope, ids: list[str]) -> list[VectorRecord]` | 在 scope 内按 id 点查向量行；缺失的 id 从结果中省略 |
 | `search` | `(scope, query: VectorQuery) -> list[ScoredID]` | 在 scope 内做 ANN 近邻检索，按相似度返回 top-k |
@@ -600,7 +578,11 @@ mapper、保留镜像供排查，不自动覆盖或修复已有卷。挂载后�
 
 **partial failure 语义**：`execute_operations` 是 per-item 粒度——一条失败不影响其他，
 失败 id 经 `EntityBatchResult.failed_ids` 回传，**不抛异常**（与主链路 `BulkWriteError`
-的 all-or-nothing 相反）。
+的 all-or-nothing 相反）。`EntityStore.supports_semantic_search`（默认 `True`）声明后端是否
+支持向量 kNN 语义检索，hash-only 后端（如 `ElasticsearchEntityStore`）覆写为 `False`，
+使调用方跳过冗余 embedding 计算并兼容动态路由切换。分片包装层采用全部分片的全局交集
+（`all(...)`），并在声明为 `False` 时于 `search()` 入口统一抛出 `UnsupportedCapabilityError`
+（即使 `shards` 收窄到单个支持向量的物理分片也不局部放行，遵守 S09 §6 能力声明与执行一致）。
 
 **显式候选 ID 过滤**：文档全文与向量召回接受 `unit_id`（或 `id`）条件时，
 须在结果数量截取前应用候选范围及可下推的系统、Scope 条件。向量不能只先取全库
@@ -1130,6 +1112,10 @@ KV 是分片归属的唯一事实来源：只有分片 KV 在 `insert` 新的 `/
 
 群体长期文档使用 `memory/team_memory/{projects,teams,groups,agents}/{encoded_key}/MEMORY.md`。群体项目日记使用 `memory/team_memory/projects/{encoded_key}/daily_memory/YYYY-MM-DD.md`，普通项目日记使用 `memory/{project}/daily_memory/YYYY-MM-DD.md`。团队和 Group 目录键独立于项目。专家键中的冒号显示为下划线，字面下划线以百分号编码区分，原始专家身份可从规范路径反推。结构化落点标记和群体文档路径均可识别群体条目。已识别的群体条目若缺少布尔分享状态，按未分享处理。按已授权作者 scope 做内容哈希反查后精确核对文件名。通过 API 更新共享正文时，原条目所在 scope 是版本链的写入范围。
 
+群体项目日记继续按项目和日期共用 Markdown。project、team、group 和 shareable 由影子索引保留，正文文件无需额外标记。显式文档编辑沿用原条目的来源坐标。文件仍存在时，看门狗保留旧索引，仅在能确认同一用户归属时恢复手改的新正文，并清空 team 和 group。凭据分类按可能被改写的原条目保守继承。
+
+不同来源坐标的独立新增可在同一群体日记文件中产生完全相同的正文块。对这些独立条目的改写、遗忘或删除要求正文块与有效索引条目能唯一对应。多个块匹配同一正文，或仅剩一个块但仍对应多个有效索引条目时，拒绝操作。若文件内已无该正文，授权的遗忘或删除可按目标 ID 清理其残留索引。
+
 Shadow 使用项目投影及 JSON 元数据判定团队、Group 和分享状态。归属字段缺省为空串；普通文档缺分享信息时视为可分享，群体目录缺显式分享信息时视为不可分享。前置 SQLite 筛选与回读使用同样的缺省规则。成员名册及主体反查通过同一个 CAS 更新保存在文档根下的持久 SQLite KV 中。
 
 ### #472 上游基线文档坐标
@@ -1157,3 +1143,11 @@ Swarm 内置 SDK 的经验文档模式将可用技能直接写入宿主技能库
 失效授权集合内的全部旧副本，并保证失败时不留下部分更新。默认实现抛
 `UnsupportedStorageCapabilityError`，不降级为单 Scope 编辑。RoutingDomainStore 委托
 活动数据面的同名契约。普通 `edit_md_file` 的原参数保持不变，Engine 不额外传实现私有参数。
+
+## 本机视频资源台账
+
+视频资源目录保存独立 SQLite 台账和图片文件，台账记录完整 Scope、资源 ID、关联 MemoryUnit ID、解析与归档状态、版本和哈希。正文与 tags 不另建权威副本，资源详情回读记忆真源。视频台账不是新的记忆 StoreManager 端口。
+
+媒体台账以事务更新，资源使用非阻塞跨进程租约。受管副本目录不得递归落入其他 Scope 的导入根；只能删除系统创建的受管副本，禁止删除调用方源文件。不确定提交须保守保留，不从“没有回执”推断“没有记忆”。
+
+本机视频资源台账使用WAL日志模式及15秒有界写锁等待，多线程/多进程写入仍由SQLite事务串行化，跨进程资源排他仍由资源租约保证。

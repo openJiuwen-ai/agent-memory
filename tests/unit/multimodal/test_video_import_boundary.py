@@ -54,6 +54,7 @@ def media_api(tmp_path, monkeypatch):
         return [{"id": "clip", "time_range": [0, 1], "ASR": "admitted transcript"}], []
 
     monkeypatch.setattr(VideoNormalizer, "_run_pipeline", pipeline)
+    settings.setdefault("globals", {})["video_archive"] = False
     runtime = assemble_runtime(config=settings)
     security = internal_context(ScopedAuthenticator(SCOPE))
     try:

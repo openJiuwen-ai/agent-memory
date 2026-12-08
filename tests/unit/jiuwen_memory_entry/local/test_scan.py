@@ -23,7 +23,6 @@ from jiuwen_memory_entry.local.scan import (
     ScanGrant,
     ScanReport,
     change_scan_grant,
-    default_roots,
     instance_key,
     load_scan_grant,
     probe_all,
@@ -100,7 +99,7 @@ def _installed(homes: _Homes) -> None:
     _touch(homes.hermes / "config.yaml")
     (homes.hermes / "memories").mkdir(parents=True)
     _touch(homes.workbuddy / "USER.md")
-    _touch(homes.codebuddy / ".mcp.json")
+    _touch(homes.codebuddy / "mcp.json")
 
 
 def _host(report: ScanReport, host: str) -> list:
@@ -252,39 +251,36 @@ def test_dsh_sessions_belong_to_one_instance(homes):
     assert later.reason == "sessions are shared with profile desktop"
 
 
-def test_dsh_shared_sessions_note_keeps_unavailable_reason(homes, monkeypatch):
+def test_dsh_shared_sessions_note_keeps_missing_cli_reason(homes, monkeypatch):
     (homes.dsh / "profiles" / "desktop").mkdir(parents=True)
     (homes.dsh / "profiles" / "dsh-tui").mkdir(parents=True)
     monkeypatch.setattr(shutil, "which", lambda command: None)
     owner, later = _host(probe_all(_ALLOWED), "dsh")
-    assert {result.state for result in (owner, later)} == {"unavailable"}, (
-        "a missing dsh command leaves every profile unavailable"
+    assert {result.state for result in (owner, later)} == {"found"}, (
+        "MCP config access does not depend on the optional hook CLI"
     )
-    assert owner.reason == "dsh command not found"
-    assert later.reason == "dsh command not found; sessions are shared with profile desktop", (
-        "the sharing note must not hide why the instance is unavailable"
-    )
+    assert owner.reason == "dsh command not found; hook installation is unavailable"
+    assert later.reason == (
+        "dsh command not found; hook installation is unavailable; "
+        "sessions are shared with profile desktop"
+    ), "the sharing note must not hide the hook limitation"
 
 
-def test_workbuddy_editions_are_separate_instances(homes):
+def test_workbuddy_directories_are_independent_instances(homes):
     _touch(homes.workbuddy / "USER.md")
     _touch(homes.codebuddy / ".mcp.json")
-    results = _host(probe_all(_ALLOWED), "workbuddy")
-    assert [result.instance["edition"] for result in results] == ["community", "enterprise"]
-    assert {result.state for result in results} == {"found"}, "homes with markers must be found"
-    community, enterprise = results
-    assert community.instance["config_root"] == str(homes.workbuddy.resolve())
-    assert enterprise.instance["config_root"] == str(homes.codebuddy.resolve())
-    assert {result.instance["scope"] for result in results} == {"user"}, (
-        "editions default to user scope"
-    )
+    community, enterprise = _host(probe_all(_ALLOWED), "workbuddy")
+    assert {community.state, enterprise.state} == {"found"}
+    assert {
+        community.instance["edition"]: community.instance["config_root"],
+        enterprise.instance["edition"]: enterprise.instance["config_root"],
+    } == {
+        "community": str(homes.workbuddy.resolve()),
+        "enterprise": str(homes.codebuddy.resolve()),
+    }
+    assert community.instance["scope"] == enterprise.instance["scope"] == "user"
     assert community.evidence == (str((homes.workbuddy / "USER.md").resolve()),)
     assert enterprise.evidence == (str((homes.codebuddy / ".mcp.json").resolve()),)
-    assert community.memory_roots == (str(homes.workbuddy.resolve()),)
-    assert enterprise.memory_roots == (str(homes.codebuddy.resolve()),)
-    assert len({instance_key(result.host, result.instance) for result in results}) == 2, (
-        "editions must map to distinct instance keys"
-    )
 
 
 def test_directory_without_markers_is_suspected(homes):
@@ -309,21 +305,39 @@ def test_directory_without_markers_is_suspected(homes):
     assert dsh.instance["profile"] == "default"
 
 
-def test_dsh_without_command_is_unavailable(homes, monkeypatch):
+def test_dsh_without_command_still_supports_mcp_probe(homes, monkeypatch):
     (homes.dsh / "profiles" / "desktop").mkdir(parents=True)
     monkeypatch.setattr(shutil, "which", lambda command: None)
     (result,) = _host(probe_all(_ALLOWED), "dsh")
-    assert result.state == "unavailable", f"expected unavailable, got {result.state}"
-    assert result.reason == "dsh command not found"
+    assert result.state == "found"
+    assert result.reason == "dsh command not found; hook installation is unavailable"
     assert result.instance["profile"] == "desktop"
 
 
-def test_symlink_escaping_root_is_not_followed(homes):
+def test_dsh_first_launch_is_connectable_without_creating_the_profile(homes, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+
+    executable = homes.root / "Program Files" / "DSH" / "DSH.exe"
+    monkeypatch.setattr(
+        windows_desktop,
+        "first_launch_executable",
+        lambda host, directory: executable,
+    )
+
+    (result,) = _host(probe_all(_ALLOWED), "dsh")
+
+    assert result.state == "found"
+    assert result.instance["profile"] == "desktop"
+    assert result.evidence == (str(executable),)
+    assert not (homes.dsh / "profiles" / "desktop").exists()
+
+
+def test_symlink_escaping_root_is_not_followed(homes, link_directory):
     _touch(homes.workbuddy / "USER.md")
     homes.projects.mkdir()
     outside = homes.root / "outside"
     (outside / ".workbuddy" / "memory").mkdir(parents=True)
-    os.symlink(outside, homes.projects / "escape")
+    link_directory(outside, homes.projects / "escape")
     report = probe_all(ScanGrant(allowed=True, extra_dirs=(str(homes.projects),)))
     roots = [Path(root) for result in report.results for root in result.memory_roots]
     assert not any(root.is_relative_to(outside.resolve()) for root in roots), (
@@ -383,31 +397,125 @@ def test_workbuddy_project_memory_joins_user_instance(homes):
     ), "project memory must join the user-level instance as a candidate source root"
 
 
-def test_workbuddy_project_memory_joins_one_instance(homes):
+def test_workbuddy_project_memory_joins_only_its_edition(homes):
     _touch(homes.workbuddy / "USER.md")
     _touch(homes.codebuddy / ".mcp.json")
     project = homes.projects / "svc"
     _project_memory(project)
     grant = ScanGrant(allowed=True, extra_dirs=(str(homes.projects),))
     community, enterprise = _host(probe_all(grant), "workbuddy")
-    assert [result.instance["edition"] for result in (community, enterprise)] == [
-        "community",
-        "enterprise",
-    ], "two user-level editions stay two instances"
+    project_root = str((project / ".workbuddy" / "memory").resolve())
+    assert community.memory_roots == (
+        str(homes.workbuddy.resolve()),
+        project_root,
+    )
+    assert enterprise.memory_roots == (str(homes.codebuddy.resolve()),)
+
+
+def test_workbuddy_project_memory_does_not_create_an_enterprise_instance(homes):
+    homes.workbuddy.mkdir()
+    _touch(homes.codebuddy / "mcp.json")
+    project = homes.projects / "svc"
+    _project_memory(project)
+    grant = ScanGrant(allowed=True, extra_dirs=(str(homes.projects),))
+
+    community, enterprise = _host(probe_all(grant), "workbuddy")
+    assert community.state == "suspected"
+    assert enterprise.state == "found"
     assert community.memory_roots == (
         str(homes.workbuddy.resolve()),
         str((project / ".workbuddy" / "memory").resolve()),
-    ), "project memory joins the preferred edition, community"
-    assert enterprise.memory_roots == (str(homes.codebuddy.resolve()),), (
-        "the other edition must not import the same project logs a second time"
     )
-    shutil.rmtree(homes.workbuddy)
-    (enterprise,) = _host(probe_all(grant), "workbuddy")
-    assert enterprise.instance["edition"] == "enterprise"
-    assert enterprise.memory_roots == (
-        str(homes.codebuddy.resolve()),
-        str((project / ".workbuddy" / "memory").resolve()),
-    ), "without a community edition the project memory joins the enterprise edition"
+    assert enterprise.memory_roots == (str(homes.codebuddy.resolve()),)
+
+
+def test_codex_auth_json_is_valid_installation_evidence(homes):
+    _touch(homes.codex / "auth.json")
+
+    (result,) = _host(probe_all(_ALLOWED), "codex")
+
+    assert result.state == "found"
+
+
+def test_workbuddy_new_install_files_are_valid_evidence(homes):
+    home = homes.workbuddy
+    home.mkdir()
+    _touch(home / "workbuddy.db")
+    _touch(home / "settings.json")
+    _touch(home / "models.json")
+
+    (result,) = _host(probe_all(_ALLOWED), "workbuddy")
+
+    assert result.state == "found"
+
+
+def test_workbuddy_first_launch_is_connectable_without_creating_files(homes, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+
+    executable = homes.root / "Program Files" / "WorkBuddy" / "WorkBuddy.exe"
+    monkeypatch.setattr(
+        windows_desktop,
+        "first_launch_executable",
+        lambda host, home: executable,
+    )
+
+    (result,) = _host(probe_all(_ALLOWED), "workbuddy")
+
+    assert result.state == "found"
+    assert result.instance["edition"] == "community"
+    assert result.instance["config_root"] == str(homes.workbuddy.resolve())
+    assert result.evidence == (str(executable),)
+    assert not homes.workbuddy.exists(), "scan must not create the first-launch directory"
+
+
+def test_host_specific_environment_variables_resolve_the_same_config_root(
+    homes, monkeypatch
+):
+    from jiuwen_memory_entry.local.hosts.codex import codex_home
+    from jiuwen_memory_entry.local.hosts.dsh import dsh_home
+    from jiuwen_memory_entry.local.hosts.hermes import hermes_home
+    from jiuwen_memory_entry.local.hosts.workbuddy import workbuddy_home
+    from jiuwen_memory_entry.local.scan import capture_host_homes
+
+    for override, native, resolve in (
+        ("JIUWEN_CODEX_HOME", "CODEX_HOME", codex_home),
+        ("JIUWEN_HERMES_HOME", "HERMES_HOME", hermes_home),
+        ("JIUWEN_DSH_HOME", "DSH_HOME", dsh_home),
+        ("JIUWEN_WORKBUDDY_HOME", "WORKBUDDY_CONFIG_DIR", lambda: workbuddy_home("community")),
+    ):
+        directory = homes.root / native
+        monkeypatch.setenv(native, str(directory))
+        assert resolve() != directory
+        monkeypatch.delenv(override)
+        assert resolve() == directory
+        assert capture_host_homes()[override] == str(directory.resolve())
+    assert workbuddy_home("enterprise") == homes.codebuddy
+
+
+def test_hermes_home_uses_windows_local_appdata(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import hermes as hermes_module
+
+    local = tmp_path / "Local"
+    monkeypatch.delenv("JIUWEN_HERMES_HOME", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setattr(hermes_module.sys, "platform", "win32")
+
+    assert hermes_module.hermes_home() == local / "hermes"
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_workbuddy_legacy_single_file_is_not_supported(homes, monkeypatch, custom):
+    monkeypatch.delenv("JIUWEN_CODEBUDDY_HOME")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: homes.root))
+    config = homes.root / ("my-client.json" if custom else ".codebuddy.json")
+    if custom:
+        monkeypatch.setenv("JIUWEN_CODEBUDDY_HOME", str(config))
+    original = '{"mcpServers": {"other": {"command": "other"}}}'
+    config.write_text(original, encoding="utf-8")
+
+    assert not _host(probe_all(_ALLOWED), "workbuddy")
+    assert config.read_text(encoding="utf-8") == original
 
 
 def test_workbuddy_project_root_excludes_project_user_md(homes):
@@ -474,18 +582,8 @@ def test_importable_types_follow_capabilities(homes):
     assert importable.get("workbuddy") == {"profile", "fact", "daily_log"}
 
 
-def test_default_roots_returns_existing_locations(homes):
-    assert default_roots() == [], "missing host homes must not be reported as scan roots"
-    homes.codex.mkdir()
-    homes.codebuddy.mkdir()
-    homes.workbuddy.write_text("not a directory", encoding="utf-8")
-    assert default_roots() == [homes.codex.resolve(), homes.codebuddy.resolve()], (
-        "existing default directories are returned once, in host order"
-    )
-
-
-def test_default_roots_skips_location_it_cannot_stat(homes, monkeypatch):
-    homes.codex.mkdir()
+def test_scan_skips_unreadable_home_and_reports_other_clients(homes, monkeypatch):
+    _touch(homes.codex / "config.toml")
     homes.codebuddy.mkdir()
     real_is_dir = Path.is_dir
 
@@ -495,9 +593,7 @@ def test_default_roots_skips_location_it_cannot_stat(homes, monkeypatch):
         return real_is_dir(self)
 
     monkeypatch.setattr(Path, "is_dir", is_dir)
-    assert default_roots() == [homes.codex.resolve()], (
-        "a default location that cannot be stat'ed is left out, not fatal"
-    )
+    assert [r.host for r in probe_all(_ALLOWED).results] == ["codex"]
 
 
 def test_missing_host_homes_are_not_reported(homes):
@@ -624,13 +720,13 @@ def test_unreadable_directory_is_skipped_not_raised(tmp_path, monkeypatch):
     ), f"denied directory was not reported: {view.skipped}"
 
 
-def test_scan_grant_roundtrip_and_version(tmp_path):
+def test_scan_grant_roundtrip_and_version(tmp_path, link_directory):
     home = MemoryHome(tmp_path / "memory")
     assert load_scan_grant(home) == ScanGrant(), "a missing grant file yields the default grant"
     assert not home.root.exists(), "reading a missing grant must not create the data directory"
     projects = tmp_path / "projects"
     projects.mkdir()
-    os.symlink(projects, tmp_path / "alias")
+    link_directory(projects, tmp_path / "alias")
     grant = change_scan_grant(
         ScanGrant(), allowed=True, extra_dirs=(str(tmp_path / "alias"), "", str(projects))
     )
@@ -702,6 +798,8 @@ def test_scan_grant_waits_for_another_process(tmp_path):
     helper = subprocess.Popen(
         [sys.executable, "-c", _HOLD_LOCK, str(home.root / "scan.json.lock")],
         cwd=Path(__file__).resolve().parents[4],
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

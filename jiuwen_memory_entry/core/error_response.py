@@ -1,6 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Shared status mapping and redacted errors for HTTP and CLI."""
 
+import os
+import re
+from typing import BinaryIO
+
 from jiuwen_memory.api import AgentMemoryError, LLMServiceError, safe_error_message
 
 _RETRY_AFTER_SECONDS = 1
@@ -15,6 +19,7 @@ _HTTP_ERROR_POLICIES = {
     "UnknownVerb": (404, False, "resource not found"),
     "MethodNotAllowed": (405, False, "method not allowed"),
     "ConflictError": (409, False, "resource conflict"),
+    "LockTimeoutError": (400, True, "Timed out waiting for the memory write lock."),
     "RelocationInProgressError": (409, True, "memory relocation in progress"),
     "PartialFailureError": (409, False, None),
     "WriteIncompleteError": (409, False, None),
@@ -33,6 +38,47 @@ _HTTP_ERROR_POLICIES = {
 _PARTIAL_FAILURE_FIELDS = ("completed", "failed", "retry_action")
 _WRITE_INCOMPLETE_FIELDS = ("operation_id", "status", "refs", "retry_action")
 _UNSET = object()
+
+_START_ERROR = re.compile(
+    r"((?:[A-Za-z_][A-Za-z_0-9.]{0,79})?(?:Error|Exception(?:Group)?)|pywintypes\.error)"
+    r"(?::? (.*))?"
+)
+_OS_ERROR = re.compile(r"^\[(Errno|WinError) ([0-9]{1,5})\]")
+_PIPE_ERROR = re.compile(r"^\(([0-9]{1,5}),")
+_MISSING_MODULE = re.compile(r"^No module named '([A-Za-z_][A-Za-z_0-9.]{0,79})'$")
+
+
+def summarize_process_stderr(tail: bytes) -> str:
+    """Extract the error kind and OS code or missing module, omitting arbitrary user text."""
+    for line in reversed(tail.decode(errors="replace").splitlines()):
+        # A Portal worker may relay an already summarized bridge error.
+        match = _START_ERROR.fullmatch(line.rpartition("stderr=")[2])
+        if not match:
+            continue
+        kind, detail = match.groups()
+        detail = detail or ""
+        os_error = _OS_ERROR.match(detail)
+        if os_error:
+            label, code = os_error.groups()
+            description = f" {os.strerror(int(code))}" if label == "Errno" else ""
+            return f"{kind} [{label} {code}]{description}"
+        if kind == "pywintypes.error":
+            pipe_error = _PIPE_ERROR.match(detail)
+            if pipe_error:
+                return f"{kind} [WinError {pipe_error[1]}]"
+        if kind == "ModuleNotFoundError":
+            module = _MISSING_MODULE.fullmatch(detail)
+            if module:
+                return f"{kind}: No module named '{module[1]}'"
+        return kind
+    return ""
+
+
+def read_process_stderr(stream: BinaryIO) -> str:
+    """Summarize the last 2 KiB without loading a child's complete output."""
+    stream.seek(0, os.SEEK_END)
+    stream.seek(max(0, stream.tell() - 2048))
+    return summarize_process_stderr(stream.read(2048))
 
 
 def _error_name(value: object) -> str:

@@ -10,6 +10,7 @@ from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.types import Role
 from jiuwen_memory.common.type_def import (
+    EXT_CONTENT_PACK_KEEP_COUNT,
     EXT_MAX_TOKENS,
     EXT_QUERY_CONTEXT,
     Context,
@@ -163,3 +164,58 @@ def test_query_context_is_not_authorization_routing_metadata() -> None:
     )
 
     assert permission_context.metadata == {}, "query_context 不应进入权限路由 metadata"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (True, True),
+        (False, False),
+        ("true", True),
+        ("FALSE", False),
+        ("1", True),
+        ("0", False),
+    ],
+)
+def test_search_forwards_content_pack_keep_count_and_strips_extension(
+    raw, expected, monkeypatch
+) -> None:
+    api = _api()
+    captured = _capture_recall(monkeypatch)
+    caller_ext = {EXT_CONTENT_PACK_KEEP_COUNT: raw, "custom": "v"}
+
+    api.search(
+        "hello",
+        Context(_SCOPE, extensions=caller_ext),
+        security=_security(_ACTOR),
+    )
+
+    assert captured[0].content_pack_keep_count is expected
+    assert EXT_CONTENT_PACK_KEEP_COUNT not in captured[0].extensions
+    assert captured[0].extensions == {"custom": "v"}
+    assert EXT_CONTENT_PACK_KEEP_COUNT in caller_ext, "不得原地修改调用方 extensions"
+
+
+@pytest.mark.parametrize("bad_raw", [None, 1, 0, "maybe", ["true"]])
+def test_search_rejects_invalid_content_pack_keep_count(bad_raw, monkeypatch) -> None:
+    api = _api()
+    captured = _capture_recall(monkeypatch)
+
+    with pytest.raises(ValidationError, match="content_pack_keep_count must be a boolean"):
+        api.search(
+            "hello",
+            Context(_SCOPE, extensions={EXT_CONTENT_PACK_KEEP_COUNT: bad_raw}),
+            security=_security(_ACTOR),
+        )
+
+    assert captured == [], "invalid content_pack_keep_count must fail before recall"
+
+
+def test_content_pack_keep_count_is_not_authorization_routing_metadata() -> None:
+    permission_context = _recall_permission_context(
+        Context(_SCOPE, extensions={EXT_CONTENT_PACK_KEEP_COUNT: True}),
+        None,
+        (EXT_CONTENT_PACK_KEEP_COUNT,),
+    )
+
+    assert permission_context.metadata == {}, "content_pack_keep_count 不应进入权限路由 metadata"

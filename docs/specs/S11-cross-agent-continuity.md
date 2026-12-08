@@ -4,9 +4,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
+| 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-07 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
@@ -375,7 +375,19 @@ supported_in_conditions 由已确认 `supports` 关系提升其语义 target 的
 
 ## 本机服务的接续策略与只读回执（本机记忆服务 F17）
 
+本机连接按客户端实例续租和释放服务。多个使用同一安装身份的 SDK 客户端各自持有租约，关闭其中一个时，其他实例可以继续使用服务。
+
 本机服务（本机记忆服务 F17）新增 `admin_manage_tasks`（默认关闭）与 `self_bind`（默认开启，与现行接续端口一致）两个开关；既有 SDK / HTTP 部署不配置时行为不变。
+
+本机 Hook 用连接、项目、宿主会话和轮次标识召回及写入。有效任务绑定进入任务接续，确认未绑定进入普通召回。
+
+`capture=off` 只召回，`task` 写已绑定任务，`all` 也写未绑定轮次。写入使用召回阶段冻结的目标，目标变化时拒绝写入。任务创建、绑定和解绑经 `continuity_task`；Hook 请求无需传入 `continuity`。
+
+Swarm 插件的普通场景保留 Work、Code 和 Team 策略。已认证的 `/local/status` 只返回当前请求身份及其安装项目；没有安装记录的受信凭据返回空项目。本机 Team 管理只允许已连接的 Swarm 项目所有者操作该项目中的团队成员，且不把管理权限授予长期安装令牌。其他宿主及通用 HTTP 接入不继承这项能力。
+
+Swarm 本机 Provider 使用同一安装令牌调用轮次 Hook 和显式 /v1 操作。任务工具复用 /v1/continuity_task，开放 find、get、create、bind、unbind，绑定请求的 context_id 与轮次 Hook 的 host_session_id 相同。Swarm 使用记忆插件启停自动轮次和显式工具。
+
+Swarm 的安装策略由插件开关控制。接入时省略 `--capture` 或传入 `all` 均使用该策略，`off` 和 `task` 返回校验错误。本机任务工具以 `{"success": false, "error": "…"}` 返回可展示的客户端错误，服务端的结构化回执保持原格式。
 
 - `TaskPolicy.self_bind`（模板 `memory_api.continuity.self_bind`）：连接可为**自己的连接名**
   `bind`，或移除自己连接上的绑定 `unbind`；为其他连接 bind/unbind 仍按 owner 规则拒绝。
@@ -498,7 +510,9 @@ Registry 修改的读改写仍由同一实例锁保护，不允许通过调大�
 调用方需要读到某次写入时须先等待该写入完成，不能依赖读写入队顺序。
 最后使用者释放且已提交操作实际结束后才关闭 runtime；关闭期间新申请等待，关闭失败的实例禁止复用。
 符合 S02 条件的 SDK 文档 Runtime 按 Markdown 目录和 SQLite 索引共用 Portal。
-共用 Runtime 的 Provider 在配置页对应同一个 `instance_id`。其他接续 SDK 的本地 Portal
+共用 Runtime 的 Provider 在配置页对应同一个 `instance_id`。服务内可重载的 Runtime 重建
+HTTP 表面时，必须复用同一个浏览器会话注册表和 cookie 身份；只有服务进程真正退出时才清空会
+话。其他接续 SDK 的本地 Portal
 跟随 Runtime 的共享生命周期。每个 Provider 签发的浏览器授权
 绑定该 Provider 自己的可信安全上下文来源。签发链接和处理请求时，来源的认证主体须与
 Provider 取得 Runtime 时相同。每次请求还要复核角色、凭据及委托权限。Provider 退出时撤销
@@ -594,6 +608,8 @@ general 使用同一关系集合的有界通用展开。所有策略对返回判
 工具命名：内核 MCP 沿用 `memory_<方法名>`（`memory_add`、`memory_search`、`memory_continuity_task`、`memory_continuity_recover`，角色模式另有 `memory_continuity_relation`）；JiuwenSwarm 适配器为 `agent_memory_<方法名>`。服务端无法报告 `continuity_mode` 时适配器按接续模式注册（少注册优于误注册）。
 
 Provider/MCP Adapter 只负责注册、可信上下文、参数转换及结构化回写，不执行图算法。已固定职责可经连接配置提供默认值；多职责 Agent 可显式选择。宿主不能表达所需 schema 时由适配器显式转换并测试，不静默丢弃职责或路径。Agent 不需掌握全部边类型，关系策略由服务端维护。
+
+本机 MCP 适配器绑定一个安装，Scope 固定为该安装的 `org + project`，与 hook 使用同一解析来源。工具 schema 不暴露 `scope` 或 search 的 `context`，桥在调用服务前自动注入；调用方绕过 schema 携带这些字段时必须拒绝。显式远程 MCP 不绑定本机安装，仍由调用方按要求传 Scope；两种模式不得互相回退。
 
 ## 结构化职责视图（role-view/2）
 

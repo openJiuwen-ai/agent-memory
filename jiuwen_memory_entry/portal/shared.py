@@ -26,11 +26,13 @@ from jiuwen_memory.api import (
     ValidationError,
 )
 from jiuwen_memory_entry.core.api_contract import CONFIG_VERBS
+from jiuwen_memory_entry.core.error_response import summarize_process_stderr
 from jiuwen_memory_entry.local.locks import acquire_file_lock as _acquire_file_lock
 from jiuwen_memory_entry.local.locks import file_lock as _lock_file
 from jiuwen_memory_entry.portal.hosting import _PortalServer, request_error, runtime_request
 from jiuwen_memory_entry.portal.requests import (
     EXPERIENCE_VERBS,
+    PROFILE_SUMMARY_VERBS,
     portal_experience_space,
 )
 
@@ -50,12 +52,6 @@ _AUTH_REJECTED = {"error": "AuthenticationError", "dispatched": False}
 _IDENTITY_CHANGED = _AUTH_REJECTED | {"identity_changed": True}
 _INSTANCE_UNAVAILABLE = (404, {"error": "NotFoundError", "message": "配置实例不可用，请刷新配置"})
 _MODULE = "jiuwen_memory_entry.portal.shared"
-_START_ERROR = re.compile(
-    r"^((?:[A-Za-z_][A-Za-z_0-9.]{0,79})?(?:Error|Exception)|pywintypes\.error): (.*)$",
-)
-_OS_ERROR = re.compile(r"^\[(Errno|WinError) ([0-9]{1,5})\]")
-_PIPE_ERROR = re.compile(r"^\(([0-9]{1,5}),")
-_MISSING_MODULE = re.compile(r"^No module named '([A-Za-z_][A-Za-z_0-9.]{0,79})'$")
 logger = logging.getLogger(__name__)
 
 
@@ -83,29 +79,7 @@ class _StartupStderr:
     def summary(self):
         with self._lock:
             tail = self._tail or b""
-        for line in reversed(tail.decode(errors="replace").splitlines()):
-            match = _START_ERROR.fullmatch(line)
-            if match is not None:
-                return self._safe_exception(*match.groups())
-        return "no safe error details"
-
-    @staticmethod
-    def _safe_exception(kind, detail):
-        # Tracebacks and free-form messages can contain local paths or credentials.
-        os_error = _OS_ERROR.match(detail)
-        if os_error is not None:
-            label, code = os_error.groups()
-            description = f" {os.strerror(int(code))}" if label == "Errno" else ""
-            return f"{kind} [{label} {code}]{description}"
-        if kind == "pywintypes.error":
-            pipe_error = _PIPE_ERROR.match(detail)
-            if pipe_error is not None:
-                return f"{kind} [WinError {pipe_error[1]}]"
-        if kind == "ModuleNotFoundError":
-            module = _MISSING_MODULE.fullmatch(detail)
-            if module is not None:
-                return f"{kind}: No module named '{module[1]}'"
-        return kind
+        return summarize_process_stderr(tail) or "no safe error details"
 
 
 class _InstanceDisconnected(ConnectionError):
@@ -409,8 +383,11 @@ class _Registry:
             self.register(info, info["instance_id"], endpoint)
 
     def dispatch(self, verb, payload, access: _BrowserAccess, _peer):
-        provider_bound = access.provider_bound or (
-            access.experience_space is not None and verb in EXPERIENCE_VERBS
+        provider_bound = (
+            access.provider_bound
+            or verb in PROFILE_SUMMARY_VERBS
+            or verb == "agent_connections"
+            or (access.experience_space is not None and verb in EXPERIENCE_VERBS)
         )
         with self.lock:
             opening_instance = self.registrations.get(access.registration)

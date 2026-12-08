@@ -16,7 +16,13 @@ from .candidate import (
 )
 from .chat import ChatMessage
 from .chunk import Chunk
-from .context import EXT_MAX_TOKENS, EXT_QUERY_CONTEXT, EXT_SPACES, Context
+from .context import (
+    EXT_CONTENT_PACK_KEEP_COUNT,
+    EXT_MAX_TOKENS,
+    EXT_QUERY_CONTEXT,
+    EXT_SPACES,
+    Context,
+)
 from .entity import (
     EntityBatchResult,
     EntityLinkResult,
@@ -78,6 +84,7 @@ from .memory import (
     PRODUCER_CREDENTIAL_KEY,
     PRODUCER_PRINCIPAL_KEY,
     ROUTE_CTX_KEY,
+    SYSTEM_T_VALID_KEY,
     T_EVENT_UNKNOWN,
     T_INVALID_OPEN,
     TRANSIENT_SYSTEM_METADATA_KEYS,
@@ -152,6 +159,7 @@ __all__ = [
     "Scope",
     "space_id_from_scope",
     "Context",
+    "EXT_CONTENT_PACK_KEEP_COUNT",
     "EXT_MAX_TOKENS",
     "EXT_SPACES",
     "EXT_QUERY_CONTEXT",
@@ -173,6 +181,7 @@ __all__ = [
     "ORIGIN_INFER",
     "IMPORTANCE_KEY",
     "MESSAGE_ROLE_KEY",
+    "SYSTEM_T_VALID_KEY",
     "NON_PROPAGATED_SYSTEM_METADATA_KEYS",
     "DedupDecision",
     "LifecycleState",

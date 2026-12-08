@@ -25,7 +25,10 @@ pytestmark = pytest.mark.unit
 _REPO = Path(__file__).resolve().parents[3]
 _ACCESS_ROOTS = (_REPO / "jiuwen_memory_entry", _REPO / "jiuwen_memory_adapter")
 _ALLOWED_JIUWEN_MODULES = frozenset({"jiuwen_memory.api"})
-_PUBLIC_FORBIDDEN = ("Kernel", "build_kernel", "LocalMemoryAPI")
+_PUBLIC_FORBIDDEN = (
+    "Kernel", "build_kernel", "LocalMemoryAPI",
+    "video_archive_library", "video_archive_previews", "video_archive_storyboards",
+)
 _RUNTIME_FORBIDDEN_PORTS = ("kv", "storage", "space", "ingest_jobs")
 
 
@@ -169,6 +172,7 @@ def test_server_build_consumes_only_public_assembly_result(monkeypatch) -> None:
         api = object()
         audit = object()
         security_runtime = entry_security
+        space_maintenance = object()
 
         def __init__(self) -> None:
             self.events = events

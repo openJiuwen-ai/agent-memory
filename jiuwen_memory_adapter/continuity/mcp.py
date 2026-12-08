@@ -12,40 +12,49 @@ import json
 import logging
 import os
 import threading
+from ipaddress import ip_address
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from jiuwen_memory_adapter.continuity import tool_schemas
-from jiuwen_memory_adapter.continuity.client import ContinuityClient
+from jiuwen_memory_adapter.continuity.client import ContinuityClient, PortalAgentClient
 
 logger = logging.getLogger(__name__)
 
 _ADMIN_OPERATIONS = frozenset({"close", "attach"})
 _LEASE_SECONDS = 20.0
+_SCOPE_TOOLS = frozenset({
+    "agent_memory_add",
+    "agent_memory_continuity_task",
+    "agent_memory_continuity_relation",
+    "agent_memory_continuity_recover",
+})
 
 
 class _Lease:
     """Renew the local service lease in the background until closed."""
 
-    def __init__(self, client, install_id: str) -> None:
+    def __init__(self, client, client_id: str) -> None:
         self._client = client
-        self._install_id = install_id
+        self._client_id = client_id
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
-        self._client.lease(self._install_id)
+        self._client.lease(self._client_id)
         self._thread.start()
 
     def _run(self) -> None:
         while not self._stop.wait(_LEASE_SECONDS):
             try:
-                self._client.lease(self._install_id)
+                self._client.lease(self._client_id)
             except Exception:
                 logger.warning("continuity lease renewal failed", exc_info=True)
 
     def close(self) -> None:
         self._stop.set()
         try:
-            self._client.release(self._install_id)
+            self._client.release(self._client_id)
         except Exception:
             logger.debug("continuity lease release failed", exc_info=True)
 
@@ -53,7 +62,7 @@ class _Lease:
 class _LocalConnection:
     def __init__(
         self, discovery, token: str, install_id: str, connector_id: str = "",
-        hooks: bool = False,
+        hooks: bool = False, default_scope: dict | None = None,
     ) -> None:
         from jiuwen_memory_entry.local.client import ServiceClient
 
@@ -63,8 +72,10 @@ class _LocalConnection:
         self.install_id = install_id
         self.connector_id = connector_id
         self.hooks = hooks
+        self.default_scope = default_scope
         self._client = ServiceClient(discovery, token)
-        self.lease = _Lease(self._client, install_id)
+        # A verification process can run alongside the host's bridge for this installation.
+        self.lease = _Lease(self._client, f"{install_id}:{os.getpid()}")
 
     def start(self) -> None:
         self.lease.start()
@@ -74,8 +85,13 @@ class _LocalConnection:
 
 
 def _connect():
+    http_url = os.environ.get("JIUWEN_MEMORY_HTTP_URL")
+    if http_url:
+        return _connect_portal(http_url)
     url = os.environ.get("AGENT_MEMORY_URL")
-    if url:
+    install = os.environ.get("JIUWEN_MEMORY_INSTALL", "").strip()
+    # The managed host config pins a local install; an inherited URL cannot redirect it.
+    if url and not (install and os.environ.get("JIUWEN_MEMORY_HOME", "").strip()):
         return (
             ContinuityClient(url, os.environ["AGENT_MEMORY_API_KEY"]),
             "remote",
@@ -85,7 +101,6 @@ def _connect():
     from jiuwen_memory_entry.local.home import resolve_home
 
     home = resolve_home()
-    install = os.environ.get("JIUWEN_MEMORY_INSTALL", "").strip()
     if not install:
         raise RuntimeError(
             "local MCP mode needs JIUWEN_MEMORY_INSTALL; run `jiuwen-memory connect` for "
@@ -94,6 +109,14 @@ def _connect():
     token_path = home.installs_dir / install / "token"
     if not token_path.exists():
         raise RuntimeError(f"unknown install {install!r}; run `jiuwen-memory connect` first")
+    from jiuwen_memory_entry.local.install import install_default_scope
+
+    default_scope = install_default_scope(home, install)
+    if default_scope is None or not default_scope.space:
+        raise RuntimeError(
+            f"install record for {install!r} has no project; run `jiuwen-memory connect` "
+            "again"
+        )
     discovery = ensure_service(home)
     token = token_path.read_text(encoding="utf-8").strip()
     connector_id = ""
@@ -107,15 +130,72 @@ def _connect():
     except (OSError, ValueError):
         connector_id = ""
     return (
-        ContinuityClient(f"http://127.0.0.1:{discovery.port}", token),
+        ContinuityClient(f"http://127.0.0.1:{discovery.port}", token, trust_env=False),
         "local",
-        _LocalConnection(discovery, token, install, connector_id, hooks),
+        _LocalConnection(
+            discovery,
+            token,
+            install,
+            connector_id,
+            hooks,
+            {"org": default_scope.org, "space": default_scope.space},
+        ),
     )
 
 
-def schemas_for(mode: str, *, hooks: bool = False) -> list[dict]:
-    """Remote deployments keep their existing tool list; only local adds add/search."""
-    return tool_schemas(include_io=(mode == "local"), hooks=hooks)
+def _connect_portal(url: str):
+    from jiuwen_memory_entry.local.home import MemoryHome
+
+    target = urlsplit(url)
+    host = target.hostname or ""
+    try:
+        loopback = ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    authority = f"[{host}]" if ":" in host else host
+    local_origin = (
+        target.scheme == "http" and target.port is not None
+        and target.netloc == f"{authority}:{target.port}"
+    )
+    bridge_route = target.path == "/portal/agent-mcp" and not target.query and not target.fragment
+    if not loopback or not local_origin or not bridge_route:
+        raise ValueError("invalid HTTP Portal Agent endpoint")
+    install = os.environ.get("JIUWEN_MEMORY_INSTALL", "")
+    state = Path(os.environ.get("JIUWEN_MEMORY_HTTP_STATE", ""))
+    if not install or Path(install).name != install or install in {".", ".."}:
+        raise RuntimeError("the HTTP Portal installation is incomplete")
+    if not state.is_absolute():
+        raise RuntimeError("the HTTP Portal installation directory is missing")
+    token_path = MemoryHome(state).installs_dir / install / "token"
+    token = token_path.read_text(encoding="utf-8").strip()
+    client = PortalAgentClient(url, token, trust_env=False)
+    try:
+        client.verify()
+    except BaseException:
+        client.close()
+        raise
+    return client, "portal_http", None
+
+
+def schemas_for(
+    mode: str, *, hooks: bool = False, local_scope: dict | None = None
+) -> list[dict]:
+    """Expose only personal memory I/O for managed HTTP Portal installations."""
+    if mode == "portal_http":
+        return [
+            {"name": "agent_memory_add", "description": "Write a memory to this Portal instance.",
+             "parameters": {"type": "object", "properties": {"content": {"type": "string"}},
+                            "required": ["content"], "additionalProperties": False}},
+            {"name": "agent_memory_search",
+             "description": "Search this Portal instance's memories.",
+             "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+                            "required": ["query"], "additionalProperties": False}},
+        ]
+    return tool_schemas(
+        include_io=(mode == "local"),
+        hooks=hooks,
+        local_default_scope=local_scope if mode == "local" else None,
+    )
 
 
 async def run():
@@ -127,7 +207,9 @@ async def run():
     if local is not None:
         local.start()
     schemas = schemas_for(
-        mode, hooks=bool(getattr(local, "hooks", False)) if local is not None else False
+        mode,
+        hooks=bool(getattr(local, "hooks", False)) if local is not None else False,
+        local_scope=getattr(local, "default_scope", None) if local is not None else None,
     )
     by_name = {schema["name"]: schema for schema in schemas}
 
@@ -149,9 +231,12 @@ async def run():
         if name not in by_name:
             raise ValueError(f"unknown tool: {name}")
         verb = name.removeprefix("agent_memory_")
+        arguments = arguments or {}
+        if mode == "local":
+            arguments = _apply_local_scope(name, arguments, local.default_scope)
         if mode == "local" and verb == "continuity_task":
-            await _check_task_operation(client, local, arguments or {})
-        result = await asyncio.to_thread(client.call, verb, arguments or {})
+            await _check_task_operation(client, local, arguments)
+        result = await asyncio.to_thread(client.call, verb, arguments)
         return [types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
 
     try:
@@ -161,6 +246,23 @@ async def run():
         if local is not None:
             local.close()
         client.close()
+
+
+def _apply_local_scope(name: str, arguments: dict, local_scope: dict | None) -> dict:
+    """Reject caller-supplied Scope and inject the fixed installation project."""
+    if not local_scope:
+        raise ValueError("local MCP mode has no installation scope")
+    payload = dict(arguments)
+    if name == "agent_memory_search":
+        if "context" in payload:
+            raise ValueError("context is managed automatically in local MCP mode")
+        payload["context"] = {"scope": dict(local_scope)}
+        return payload
+    if name in _SCOPE_TOOLS:
+        if "scope" in payload:
+            raise ValueError("scope is managed automatically in local MCP mode")
+        payload["scope"] = dict(local_scope)
+    return payload
 
 
 async def _check_task_operation(client, local, arguments: dict) -> None:

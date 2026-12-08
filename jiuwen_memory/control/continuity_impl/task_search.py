@@ -8,8 +8,11 @@ from collections import Counter
 from dataclasses import asdict
 
 from jiuwen_memory.common.errors import BackendError
+from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import WhitespaceTokenizer
 from jiuwen_memory.common.type_def.continuity import fingerprint
+
+logger = get_logger(__name__)
 
 
 class TaskSearchIndex:
@@ -57,19 +60,28 @@ class TaskSearchIndex:
                     current[key] = cached
                 else:
                     missing.append((key, digest, text))
-            if missing:
-                vectors = self.embedder.embed([entry[2] for entry in missing])
-                if len(vectors) != len(missing):
-                    raise BackendError("task search embedding count mismatch")
-                for (key, digest, _), vector in zip(missing, vectors, strict=True):
-                    current[key] = (digest, self._normalize(vector))
-            query_vector = self._normalize(self.embedder.embed_query(query))
+            try:
+                if missing:
+                    vectors = self.embedder.embed([entry[2] for entry in missing])
+                    if len(vectors) != len(missing):
+                        raise BackendError("task search embedding count mismatch")
+                    for (key, digest, _), vector in zip(missing, vectors, strict=True):
+                        current[key] = (digest, self._normalize(vector))
+                query_vector = self._normalize(self.embedder.embed_query(query))
+                for task in candidates:
+                    key = fingerprint({"scope": scope_key, "task": task["task_id"]})
+                    if len(current[key][1]) != len(query_vector):
+                        raise BackendError("task search embedding dimension changed")
+            except Exception as exc:  # noqa: BLE001 — BM25 can search Registry text directly.
+                logger.warning(
+                    "Task search embedding failed; falling back to BM25: error_type=%s",
+                    type(exc).__name__,
+                )
+                return self._bm25_search(candidates, query, top_k)
             ranked = []
             for task in candidates:
                 key = fingerprint({"scope": scope_key, "task": task["task_id"]})
                 vector = current[key][1]
-                if len(vector) != len(query_vector):
-                    raise BackendError("task search embedding dimension changed")
                 score = sum(a * b for a, b in zip(vector, query_vector, strict=True))
                 if score > 0:
                     ranked.append((score, task))

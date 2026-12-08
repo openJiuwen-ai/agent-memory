@@ -284,6 +284,8 @@ def test_scan_tick_skips_while_previous_running(home, monkeypatch):
     service = LocalService(home)
 
     assert service.scan_tick(NOW) is True
+    service.stop_scan_scheduler()  # reload keeps the same service object and active worker
+    assert not service.should_exit_idle()
     assert service.scan_tick(NOW + DAY) is False, (
         "上一个扫描还在运行时不启动第二个，也不推进 scan.last"
     )

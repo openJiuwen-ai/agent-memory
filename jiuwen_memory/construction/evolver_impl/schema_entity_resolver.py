@@ -148,8 +148,13 @@ class SchemaEntityResolver:
         query = vectors[0]
         ranked = sorted(
             zip(existing, vectors[1:], strict=True),
-            key=lambda item: _cosine(query, item[1]),
-            reverse=True,
+            key=lambda item: (
+                -_cosine(query, item[1]),
+                item[0].name,
+                item[0].entity_type,
+                tuple(item[0].aliases),
+                item[0].description,
+            ),
         )
         return [item for item, _vector in ranked[: self._recall_top_k]]
 
@@ -161,11 +166,12 @@ class SchemaEntityResolver:
         if not self._enable_merge_decision or not candidates:
             return None
         by_id = {item.entity_id: item for item in candidates}
+        by_ref = {f"e{index}": item for index, item in enumerate(candidates, start=1)}
         by_name = {item.name: item for item in candidates}
         lines = "\n".join(
-            f"- id={item.entity_id}; name={item.name}; type={item.entity_type}; "
+            f"- id=e{index}; name={item.name}; type={item.entity_type}; "
             f"aliases={item.aliases}; description={item.description}"
-            for item in candidates
+            for index, item in enumerate(candidates, start=1)
         )
         prompt = _MERGE_PROMPT.format(
             entity_name=observation.name,
@@ -185,15 +191,19 @@ class SchemaEntityResolver:
                 decision = _parse_json(response)
                 if str(decision.get("action") or "").lower() != "update":
                     return None
-                target = by_name.get(str(decision.get("target_entity") or ""))
+                raw_target_entity = str(decision.get("target_entity") or "").strip()
+                target = by_name.get(raw_target_entity)
+                if target is None:
+                    target = by_ref.get(raw_target_entity)
                 if target is None:
                     target_name = _fuzzy_candidate_name(
-                        str(decision.get("target_entity") or ""),
+                        raw_target_entity,
                         by_name,
                     )
                     target = by_name.get(target_name or "")
                 if target is None:
-                    target = by_id.get(str(decision.get("target_entity_id") or ""))
+                    raw_target_id = str(decision.get("target_entity_id") or "").strip()
+                    target = by_ref.get(raw_target_id) or by_id.get(raw_target_id)
                 if target is not None:
                     return target
             except Exception as exc:

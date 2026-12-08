@@ -75,6 +75,7 @@
     #session-expired { max-width:640px; margin:24px auto; }
     .notice { border:1px solid #cce8d5; background:#eff8f2; color:#23653c; border-radius:8px; padding:12px 16px; margin-bottom:20px; font-size:13px; white-space:pre-wrap; overflow-wrap:anywhere; }
     .notice:empty { display:none; }
+    .notice.info { background:#f4f7fb; border-color:#d8e3f0; color:#334e68; }
     .notice.error { background:#fff4f3; border-color:#f1d0cb; color:#b03028; }
     .memory-heading-actions { display:flex; align-items:center; gap:12px; }
     .pill-button { min-height:30px; padding:4px 20px; border-radius:999px; border-color:#777; font-size:13px; white-space:nowrap; }
@@ -158,6 +159,11 @@
     .toolbar-action { min-height:28px; padding:0 0 0 8px; white-space:nowrap; }
     .toolbar-action:hover { color:var(--accent); }
     .toolbar-action svg { width:16px; height:16px; }
+    .profile-summary-body { line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; }
+    .profile-summary-body :is(h3,h4,h5,h6) { margin:16px 0 6px; }
+    .profile-summary-body :is(ul,ol) { margin:6px 0 12px; padding-inline-start:24px; }
+    #profile-summary-input { min-height:220px; margin-bottom:12px; }
+    #profile-summary .profile-summary-content { padding:16px; border:1px solid var(--line); border-radius:12px; }
     .overview-block { min-width:0; margin-bottom:32px; }
     .overview-heading { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px; }
     .metric-grid { display:grid; grid-template-columns:1.95fr repeat(5,minmax(0,1fr)); padding:16px 0; border-radius:16px; background:linear-gradient(165deg,#f0f6fc,#f7fafa); }
@@ -375,9 +381,38 @@
 .experience-review { margin-top:22px; padding-top:14px; border-top:1px solid var(--line); }
 .experience-review h3 { margin:0 0 6px; }
 .experience-review [role=status]:empty { display:none; }
-</style></head>
+    .agent-policy { border:1px solid var(--line); border-radius:12px; padding:16px 20px; background:var(--raised); margin-bottom:24px; }
+    .agent-policy h2 { font-size:15px; line-height:22px; }
+    .agent-policy p { margin:6px 0 0; }
+    .agent-policy-actions { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:14px; }
+    .agent-section-title { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 12px; margin-bottom:12px; }
+    .agent-list:not(:empty) { border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--surface); }
+    .agent-card { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:16px; align-items:center; padding:14px 18px; transition:background .12s; }
+    .agent-card:hover { background:#fafbfc; }
+    .agent-card + .agent-card { border-top:1px solid var(--line); }
+    .agent-card > .row { grid-column:1; flex-wrap:nowrap; gap:10px; }
+    .agent-card h3 { min-width:0; overflow-wrap:anywhere; }
+    .agent-card .badge { flex:none; }
+    .agent-card .source-icon { width:28px; height:28px; }
+    .agent-card > button,.agent-card > .agent-actions { grid-column:2; grid-row:1; justify-self:end; }
+    .agent-actions { display:flex; align-items:center; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
+    .agent-btn { min-height:30px; padding:4px 12px; font-size:13px; border-radius:6px; white-space:nowrap; }
+    .agent-btn.quiet.danger:not(:disabled):hover { background:#fff0ee; border-color:#f1d0cb; }
+    .agent-issue,.agent-verified,.agent-note { grid-column:1/-1; margin:6px 0 0 38px; font-size:12px; line-height:1.6; }
+    .agent-issue { color:var(--red); }
+    .agent-verified { color:#1a8a3d; display:flex; align-items:center; gap:5px; }
+    .agent-verified::before { content:"✓"; font-weight:700; }
+    .agent-note { color:var(--muted); }
+    .agent-consent-meta { margin-top:12px; padding:10px 12px; border-radius:8px; background:var(--raised); font-size:12px; line-height:1.65; color:var(--muted); overflow-wrap:anywhere; }
+    .agent-consent-meta:empty { display:none; }
+    @media(max-width:600px) {
+      .agent-card { column-gap:10px; padding:12px 14px; }
+      .agent-card > .agent-actions { grid-column:1/-1; grid-row:2; justify-self:start; margin:8px 0 0 38px; }
+    }
+</style><link rel="stylesheet" href="/portal/video.css"></head>
 <body><main id="session-expired" class="notice error" role="alert" hidden data-i18n="sessionExpired">访问会话已失效，请从应用重新打开记忆管理。</main><div id="portal-shell" class="app-shell"><aside class="module-sidebar"><div class="brand"><strong data-i18n="brand">记忆管理</strong></div><nav role="tablist" aria-label="页面导航" aria-orientation="vertical" data-i18n-label="pageNavigation"><button id="tab-overview" class="active" data-tab="overview" role="tab" aria-selected="true" aria-controls="overview" tabindex="0"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span data-i18n="overview">记忆概览</span></button>
 <button id="tab-memories" class="" data-tab="memories" role="tab" aria-selected="false" aria-controls="memories" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M3 7h4M3 12h4M3 17h4M10 8h5M10 12h5"/></svg><span data-i18n="memoryLibrary">记忆仓库</span></button>
+<button id="tab-agents" data-tab="agents" role="tab" aria-selected="false" aria-controls="agents" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-10 0zM12 16v5"/></svg><span data-i18n="agentConnections">Agent 接入</span></button>
 <button id="tab-settings" class="" data-tab="settings" role="tab" aria-selected="false" aria-controls="settings" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h6M14 6h6M4 12h10M18 12h2M4 18h2M10 18h10M10 3v6M14 9v6M6 15v6"/></svg><span data-i18n="configuration">配置</span></button>
 </nav></aside><div class="app-main"><header class="topbar"><button id="language-toggle" type="button" class="language-toggle" lang="en" aria-label="Switch to English">English</button></header><main class="portal-content"><div id="notice" class="notice" role="status" aria-live="polite"></div><section id="overview" role="tabpanel" aria-labelledby="tab-overview">
 <div class="page-heading">
@@ -424,6 +459,27 @@
   <h2 id="distribution-title" class="overview-heading" data-i18n="sourceDistribution">记忆来源</h2>
   <div id="overview-sources"></div>
 </section>
+<section id="profile-summary" class="overview-block" aria-labelledby="profile-summary-title">
+  <div class="overview-heading">
+    <h2 id="profile-summary-title" data-i18n="profileSummaryTitle">记忆摘要</h2>
+    <div class="memory-heading-actions">
+      <button id="edit-profile-summary" class="pill-button" type="button" hidden data-i18n="profileSummaryEdit">编辑摘要</button>
+      <button id="update-profile-summary" class="pill-button" type="button" hidden data-i18n="profileSummaryUpdate">更新摘要</button>
+    </div>
+  </div>
+  <div class="profile-summary-content">
+  <div id="profile-summary-body" class="profile-summary-body"></div>
+  <form id="profile-summary-form" hidden>
+    <label for="profile-summary-input" data-i18n="profileSummaryMarkdown">摘要正文（Markdown）</label>
+    <textarea id="profile-summary-input" spellcheck="false"></textarea>
+    <div class="row">
+      <button id="cancel-profile-summary" class="pill-button" type="button" data-i18n="cancel">取消</button>
+      <button id="save-profile-summary" class="emphasis pill-button" type="submit" data-i18n="profileSummarySave">保存摘要</button>
+    </div>
+  </form>
+  <p id="profile-summary-status" class="muted small" role="status"></p>
+  </div>
+</section>
 </section><section id="memories" role="tabpanel" aria-labelledby="tab-memories" hidden>
   <div class="page-heading">
     <div><h1 id="memory-page-title" data-i18n="memoryLibrary">记忆仓库</h1><p id="memory-page-description" class="muted" data-i18n="allMyMemoriesHint">汇总所有记忆来源，按需筛选与管理。</p></div>
@@ -438,6 +494,7 @@
     <button id="topic-profile" type="button" aria-pressed="false" data-i18n="userProfile">用户画像</button>
     <button id="topic-knowledge" type="button" aria-pressed="false" data-i18n="projectKnowledge">项目知识</button>
     <button id="topic-experience" type="button" aria-pressed="false" data-i18n="experienceMemory">经验记忆</button>
+    <button id="topic-video" type="button" aria-pressed="false" data-i18n="videoMemory">视频记忆</button>
   </div>
   <form id="search-form">
     <div class="memory-search-row">
@@ -500,7 +557,30 @@
       <div id="batch-bar" class="batch-bar" role="region" aria-label="所选记忆操作" hidden data-i18n-label="selectedMemoryActions"><strong id="batch-count"></strong><button id="copy-selected" type="button" data-i18n="copySelected">复制所选</button><button id="export-selected" type="button" data-i18n="exportMarkdown">导出 Markdown</button><button id="export-json" type="button" data-i18n="exportJson">导出 JSON</button><button id="forget-selected" type="button" class="danger" data-i18n="forgetSelected">遗忘所选</button><button id="clear-selection" type="button" class="quiet" data-i18n="clearSelection">取消选择</button></div>
       <div id="memory-list" class="memory-list" aria-label="记忆列表" data-i18n-label="memoryList"></div>
       <div id="memory-pager" class="pager" hidden><div class="row page-size-group"><label for="page-size" style="margin:0" data-i18n="perPage">每页</label><select id="page-size"><option value="20" data-i18n="pageSize20">20 条</option><option value="50" data-i18n="pageSize50">50 条</option><option value="100" data-i18n="pageSize100">100 条</option></select></div><div class="row"><button id="previous" type="button" disabled data-i18n="previousPage">上一页</button><span id="page-info"></span><button id="next" type="button" disabled data-i18n="nextPage">下一页</button></div></div>
-    </div></section><section id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+    </div></section>
+<section id="agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
+  <div class="page-heading">
+    <div><h1 data-i18n="agentConnections">Agent 接入</h1><p class="muted" data-i18n="agentConnectionsIntro">发现本机的 Agent 客户端，管理它们与记忆服务的连接。</p></div>
+  </div>
+  <section class="agent-policy" aria-labelledby="agent-policy-title">
+    <div class="row"><h2 id="agent-policy-title" data-i18n="agentPolicy">自动接入新客户端</h2><span id="agent-policy-state" class="badge"></span></div>
+    <p id="agent-policy-copy" class="muted"></p>
+    <div class="agent-policy-actions" id="agent-policy-actions" hidden>
+      <button id="agent-scan" type="button" class="emphasis pill-button"></button>
+      <button id="agent-enable" type="button" class="pill-button"></button>
+    </div>
+  </section>
+  <div id="agent-message" class="notice" role="status" aria-live="polite"></div>
+  <div class="agent-section-title">
+    <h2 data-i18n="agentCatalog">支持的客户端</h2>
+    <div class="row">
+      <span class="muted small" id="agent-count"></span>
+      <button id="agent-retry" type="button" class="quiet toolbar-action" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13a9 9 0 1 0-6 7m6-12v5h-5"/></svg><span data-i18n="refreshOverview">刷新</span></button>
+    </div>
+  </div>
+  <div id="agent-cards" class="agent-list"></div>
+</section>
+<section id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
   <div class="page-heading">
     <div><h1 data-i18n="configuration">配置</h1><p class="muted" data-i18n="modelSettingsHint">查看保存记忆时使用的模型配置详情。</p></div>
     <button id="reload-settings" class="quiet toolbar-action" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13a9 9 0 1 0-6 7m6-12v5h-5"/></svg><span data-i18n="refreshOverview">刷新</span></button>
@@ -547,6 +627,16 @@
       <button id="submit-memory" class="emphasis pill-button" type="submit" data-i18n="saveMemory">保存记忆</button>
     </div>
   </form>
+</dialog>
+<dialog id="agent-consent-dialog" aria-labelledby="agent-consent-title" aria-describedby="agent-consent-copy">
+  <div class="dialog-header"><h2 id="agent-consent-title"></h2><button id="close-agent-consent" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeDialog">×</button></div>
+  <div class="dialog-body"><p id="agent-consent-copy" class="muted"></p><p id="agent-destination" class="agent-consent-meta"></p></div>
+  <div class="dialog-footer"><button id="agent-cancel-enable" class="pill-button" type="button" data-i18n="cancel">取消</button><button id="agent-confirm-enable" class="emphasis pill-button" type="button"></button></div>
+</dialog>
+<dialog id="agent-disconnect-dialog" aria-labelledby="agent-disconnect-title" aria-describedby="agent-disconnect-copy">
+  <div class="dialog-header"><h2 id="agent-disconnect-title"></h2><button id="close-agent-disconnect" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeDialog">×</button></div>
+  <div class="dialog-body"><p id="agent-disconnect-copy" class="muted" data-i18n="agentDisconnectCopy">将清理这次接入写入的配置，并保留你修改过的条目。自动扫描会跳过此实例，直到你重新接入。</p></div>
+  <div class="dialog-footer"><button id="agent-cancel-disconnect" class="pill-button" type="button" data-i18n="cancel">取消</button><button id="agent-confirm-disconnect" class="pill-button danger" type="button" data-i18n="agentConfirmDisconnect">确认断开</button></div>
 </dialog>
 <dialog id="forget-dialog" aria-labelledby="forget-title">
   <div class="dialog-header"><div><h2 id="forget-title" data-i18n="forgetMemoryQuestion">遗忘这条记忆？</h2><p class="muted" data-i18n="forgetMemoryHint">遗忘后将退出有效记忆和默认检索</p></div><button id="close-forget-dialog" class="quiet" type="button" aria-label="关闭遗忘确认窗口" data-i18n-label="closeForgetDialog">×</button></div><div class="dialog-body"><p class="muted" data-i18n="forgetMemoryExplanation">这不会永久擦除磁盘数据。你仍可在“已遗忘”状态中核对记录，不提供恢复操作。</p><div id="forget-content" class="preview-block before"></div><div id="forget-error" class="inline-error" role="alert"></div></div><div class="dialog-footer"><button id="cancel-forget" type="button" data-i18n="cancel">取消</button><button id="confirm-forget" class="danger" type="button" data-i18n="confirmForget">确认遗忘</button></div>
@@ -631,7 +721,82 @@ const messages = {
   experienceTip: ["操作建议", "Suggested action"],
   experienceCount: [(first,last,total)=>`第 ${first}–${last} 条，共 ${total} 条`, (first,last,total)=>`${first}–${last} of ${total}`],
   experienceMemory: ["经验记忆", "Experience Memory"],
+  videoMemory: ["视频记忆", "Video Memory"],
+  videoDescription: ["查看与管理视频记忆，支持悬停预览、片段图文浏览与标签编辑。", "View and manage video memories with hover previews, clip storyboards, and tag editing."],
   configuration: ["配置", "Configuration"],
+  agentConnections: ["Agent 接入", "Agent connections"],
+  agentConnectionsIntro: ["发现本机的 Agent 客户端，管理它们与记忆服务的连接。", "Discover local agent clients and manage their connections to the memory service."],
+  agentPolicy: ["自动接入新客户端", "Automatically connect new clients"],
+  agentHttpTarget: [url => `接入目标为当前记忆实例（${url}）。`, url => `Clients will connect to this memory instance (${url}).`],
+  agentCatalog: ["支持的客户端", "Supported clients"],
+  agentOn: ["已开启", "On"],
+  agentOff: ["未开启", "Off"],
+  agentReadOnly: ["仅查看", "View only"],
+  agentEnable: ["开启自动接入", "Enable automatic connections"],
+  agentEnabling: ["正在开启…", "Enabling…"],
+  agentDisable: ["关闭自动接入", "Turn off automatic connections"],
+  agentScan: ["扫描客户端", "Scan clients"],
+  agentRescan: ["重新扫描", "Scan again"],
+  agentScanning: ["正在扫描…", "Scanning…"],
+  agentConnecting: ["正在接入…", "Connecting…"],
+  agentDisconnecting: ["正在断开…", "Disconnecting…"],
+  closeDialog: ["关闭", "Close"],
+  agentOffCopy: ["扫描记忆服务所在电脑上的 Codex、DSH、Hermes 和 WorkBuddy。", "Scan the memory service computer for Codex, DSH, Hermes and WorkBuddy."],
+  agentOnCopy: ["记忆服务运行期间约每 24 小时检查一次，并接入新发现的客户端。", "The memory service checks for new clients about every 24 hours while running and connects them automatically."],
+  agentScannedCopy: ["可逐个接入已发现的客户端，也可以开启自动接入。", "Connect discovered clients individually or enable automatic connections."],
+  agentUnbound: ["当前会话可查看支持的客户端。扫描和接入需要本机个人管理权限。", "This session can view supported clients. Scanning and connecting require local owner access."],
+  agentUnsupported: ["当前记忆实例不支持 Agent 接入。", "This memory instance does not support Agent connections."],
+  agentConnectTitle: [name => `将 ${name} 接入当前记忆实例？`, name => `Connect ${name} to this memory instance?`],
+  agentConnectCopy: ["接入后，该客户端可以读写当前实例的记忆。自动接入仍由你单独开启。", "This client can read and write memories in this instance. You can enable automatic connections separately."],
+  agentDestination: [home => `接入目标为本机记忆服务（${home}）。`, home => `Clients will connect to the local memory service at ${home}.`],
+  agentSetup: [(home, docs) => `首次接入将使用默认配置在 ${home} 创建本机记忆服务，客户端的记忆文档将保存在 ${docs}。`, (home, docs) => `First-time setup will create the local memory service with its default settings at ${home}. Clients will store their memory documents in ${docs}.`],
+  agentConsentTitle: ["允许定期扫描并接入客户端？", "Allow periodic scans and automatic connections?"],
+  agentConsentCopy: ["确认后立即扫描并接入可用客户端，之后本机服务运行期间约每 24 小时检查一次。接入的客户端可以读写记忆。Codex 还会自动召回记忆、记录已绑定任务的问答。导入已有记忆需单独授权。", "Scan and connect available clients now, then check about every 24 hours while the local service is running. Connected clients can read and write memories. Codex also recalls memories and records exchanges for bound tasks. Importing existing memories requires separate consent."],
+  agentHttpConsent: ["确认后立即扫描并接入可用客户端。当前 HTTP 服务运行期间约每 24 小时检查一次。接入的客户端可通过 MCP 读写当前实例的记忆。", "Scan and connect available clients now, then check about every 24 hours while this HTTP service is running. Connected clients can read and write this instance’s memories through MCP."],
+  agentAllow: ["确认开启", "Confirm and enable"],
+  agentDesktop: ["DSH 桌面版", "DSH Desktop"],
+  agentTerminal: ["DSH 终端版", "DSH Terminal"],
+  agentCommunity: ["WorkBuddy 社区版", "WorkBuddy Community"],
+  agentEnterprise: ["WorkBuddy 企业版", "WorkBuddy Enterprise"],
+  agentPending: ["待扫描", "Awaiting scan"],
+  agentMissing: ["未发现", "Not found"],
+  agentAvailable: ["可接入", "Available"],
+  agentConnected: ["已接入", "Connected"],
+  agentUnverified: ["待验证", "Needs verification"],
+  agentCheckFailed: ["接入异常", "Connection failed"],
+  agentVerify: ["验证连接", "Verify connection"],
+  agentVerifying: ["正在验证…", "Verifying…"],
+  agentVerified: ["连接验证通过", "Connection verified"],
+  agentVerifyUnknown: ["未能确认本次验证结果，请重试。", "Could not confirm the result of this check. Try again."],
+  agentRetryConnect: ["重试接入", "Retry connection"],
+  agentDisconnected: ["已断开", "Disconnected"],
+  agentConnect: ["接入", "Connect"],
+  agentReconnect: ["重新接入", "Reconnect"],
+  agentSharedInstall: ["多个客户端配置共用这条旧接入记录。如需一起断开，请用本机 CLI 管理该安装。", "Multiple profiles share this installation. Use the local CLI to disconnect them together."],
+  agentDisconnect: ["断开接入", "Disconnect"],
+  agentDisconnectTitle: [name => `断开 ${name} 的接入？`, name => `Disconnect ${name}?`],
+  agentDisconnectCopy: ["将清理这次接入写入的配置，并保留你修改过的条目。自动扫描会跳过此实例，直到你重新接入。", "Remove the settings written for this installation and keep entries you have edited. Automatic scans will skip this instance until you reconnect it."],
+  agentConfirmDisconnect: ["确认断开", "Confirm disconnect"],
+  agentCounts: [(found, connected) => `已发现 ${found} 个 · 已接入 ${connected} 个`, (found, connected) => `${found} discovered · ${connected} connected`],
+  agentTotal: [(total, connected) => `支持 ${total} 个客户端 · 已接入 ${connected} 个`, (total, connected) => `${total} supported · ${connected} connected`],
+  agentSupported: [total => `支持 ${total} 个客户端`, total => `${total} supported clients`],
+  agentWorking: ["正在处理，请稍候…", "Working on the connections…"],
+  agentUnavailable: ["暂时无法读取接入状态，请刷新重试。", "Connection status is temporarily unavailable. Refresh to try again."],
+  agentChanged: ["客户端状态已变化，请按最新列表重试。", "The client’s status changed. Try again using the updated list."],
+  agentKept: ["已断开。已由用户修改的配置项予以保留。", "Disconnected. Settings you edited were preserved."],
+  agentFailed: ["操作未完成，请查看客户端状态后重试。", "The operation did not complete. Check the client status and try again."],
+  agentConnectFailed: [host => `${host} 接入未完成。`, host => `Could not connect ${host}.`],
+  agentProjectSpaceDenied: [host => `${host} 接入未完成。本机记忆服务拒绝了项目空间的接入请求（HTTP 403）。`, host => `Could not connect ${host}. The local memory service denied access to the project space (HTTP 403).`],
+  agentMcpMissing: [host => `${host} 的接入环境缺少 Python 包 mcp。请在客户端配置指定的 Python 环境中更新 JiuwenMemory 后重试。`, host => `The Python environment configured for ${host} is missing the mcp package. Update JiuwenMemory in that environment and try again.`],
+  agentVerifierMissing: [host => `验证 ${host} 所用的本机服务环境缺少 Python 包 mcp。请更新该环境中的 JiuwenMemory 后重试。`, host => `The local service verifying ${host} is missing the mcp package. Update JiuwenMemory in the service environment and try again.`],
+  agentBridgeStart: [host => `${host} 配置中的 Python 解释器无法启动记忆工具。请检查解释器路径后重试。`, host => `The Python interpreter configured for ${host} could not start the memory tools. Check the interpreter path and try again.`],
+  agentBridgeService: [host => `验证 ${host} 时无法启动本机记忆服务。请检查服务状态后重试。`, host => `The local memory service could not start while verifying ${host}. Check the service and try again.`],
+  agentBridgeTimeout: [host => `${host} 的记忆工具未在规定时间内响应，请重试。`, host => `The memory tools for ${host} timed out. Try again.`],
+  agentBridgeHandshake: [host => `${host} 的记忆工具未能完成初始化或返回读写工具。请检查接入环境后重试。`, host => `The memory tools for ${host} could not initialize or list the read and write tools. Check the client environment and try again.`],
+  agentHostConflict: [host => `${host} 的同名配置已存在或已被修改。请核对后重新接入。`, host => `An entry with the same name already exists or was edited in ${host}. Check it before reconnecting.`],
+  agentWorkerTimeout: ['操作超时。请重新扫描，查看各客户端的当前状态。', 'The operation timed out. Scan again to check each client’s current state.'],
+  agentOperatorHomes: ['无法读取本机客户端目录设置。请重新运行 jiuwen-memory portal 并打开新的管理链接。', 'The client directory settings could not be read. Run jiuwen-memory portal again and open the new management link.'],
+  agentBridgeConfig: [host => `${host} 当前的客户端配置与这条接入记录不一致。请核对配置，或断开后重新接入。`, host => `The current configuration for ${host} differs from this installation. Check the settings or disconnect and reconnect.`],
   overviewIntro: ["了解当前实例的记忆情况，让每一条记忆都有迹可循。", "Review the memories and sources in this instance."],
   refreshOverview: ["刷新", "Refresh"],
   dataOverview: ["数据概览", "Summary"],
@@ -649,6 +814,23 @@ const messages = {
   friday: ["周五","Fri"],
   heatLess: ["少","Less"],
   heatMore: ["多","More"],
+  profileSummaryTitle: ["记忆摘要", "Memory Summary"],
+  profileSummaryEdit: ["编辑摘要", "Edit summary"],
+  profileSummaryUpdate: ["更新摘要", "Update summary"],
+  profileSummaryUpdating: ["正在根据新增记忆整理摘要…", "Updating the summary from new memories…"],
+  profileSummaryUpdated: ["记忆摘要已更新。", "Memory summary updated."],
+  profileSummaryUnchanged: ["记忆摘要没有变化。", "Memory summary is unchanged."],
+  profileSummaryUpdateError: ["无法更新记忆摘要，请重试。", "Could not update the memory summary. Try again."],
+  profileSummaryUpdateTimeout: ["暂未收到更新结果。请稍后查看摘要。", "The update result is still pending. Check the summary again later."],
+  profileSummaryMarkdown: ["摘要正文（Markdown）", "Summary (Markdown)"],
+  profileSummarySave: ["保存摘要", "Save summary"],
+  profileSummaryEmpty: ["还没有记忆摘要。你可以先补充想让助手记住的信息。", "No summary yet. You can add information you want the assistant to remember."],
+  profileSummaryUnavailable: ["当前实例不支持记忆摘要。", "Memory summaries are unavailable for this instance."],
+  profileSummaryLoading: ["正在读取记忆摘要…", "Loading memory summary…"],
+  profileSummarySaved: ["记忆摘要已保存。", "Memory summary saved."],
+  profileSummaryLoadError: ["无法读取记忆摘要，请刷新概览后重试。", "Could not load the memory summary. Refresh the overview to try again."],
+  profileSummarySaveError: ["无法保存记忆摘要，草稿仍在编辑框中。", "Could not save the summary. Your draft is still in the editor."],
+  profileSummaryConflict: ["记忆摘要已有更新。草稿仍在编辑框中，请先复制要保留的内容，再取消编辑查看最新版。", "The summary has changed. Copy any changes you want to keep, then cancel to see the latest version."],
   sourceDistribution: ["记忆来源","Memory sources"],
   emptyDistribution: ["暂无有效记忆","No active memories yet"],
   sourcesOverview: ["来源应用数统计所有可见记录中已标注的应用。来源分布统计有效记忆，日期按浏览器时区统计全部状态的写入。","Source Apps counts distinct named apps across all visible records. Source distribution counts active memories. Daily additions use the browser time zone and include all statuses."],
@@ -851,7 +1033,7 @@ const messages = {
   copyMemoryFailed: ["无法自动复制，请选择正文后复制。", "Could not copy automatically. Select the text and copy it."],
   sourceAndRecord: ["记忆来源", "Memory Source"],
   app: ["应用", "App"],
-  noAgent: ["未关联 Agent", "No Agent"],
+  noAgent: ["未指定 Agent", "No agent specified"],
   projectUnspecified: ["跨项目 / 未标注", "Cross-project / Unspecified"],
   session: ["会话", "Session"],
   notLinked: ["未关联", "Not linked"],
@@ -1090,6 +1272,7 @@ let offset=0,total=0,snapshot=null,version=null,fields=[],drafts=new Map(),resto
 let preview=null,saving=false,settingsLoaded=false,settingControls=[],configAvailable=false,settingsRequest=0;
 let sharedPortal=false,settingsInstance=null,settingsLoading=false,settingsNeedApply=false;
 const instanceDrafts=new Map();
+let videoModelSettingsAvailable=false;
 let memoryRequest=0,detailRequest={memories:0,search:0},rows={memories:[],search:[]};
 let memoryActionRequest=0;
 let filterTimer,searchRequest=0,hasSearched=false,activeTab='overview',editorMode='add',editorItem=null,editorPreview=false,mutationBusy=false;
@@ -1111,6 +1294,7 @@ const topicPresets={
   profile:{memoryClass:'user_profile',tier:'*',description:msg('profileDescription')},
   knowledge:{memoryClass:'*',memoryClasses:['long_term_memory','project_memory'],tier:'semantic',description:msg('knowledgeDescription')},
   experience:{memoryClass:'*',memoryType:'experience',tier:'*',description:msg('experienceDescription')},
+  video:{memoryClass:'*',tier:'*',description:msg('videoDescription')},
 };
 const classLabels=new Map([
   ['user_profile',msg('userProfile')], ['long_term_memory',msg('longTermMemory')],
@@ -1132,12 +1316,16 @@ let portalSession, addContext, sessionExpired=false, addContextReady=false, addA
 const sessionExpiredMessage=msg('sessionExpired');
 function expireSession(){
   sessionExpired=true;
+  window.dispatchEvent(new Event('portal-session-expired'));
   portalSession=undefined;
   if(history.state?.sharedPortalToken||history.state?.experiencePortalToken)history.replaceState(null,'');
   $('portal-shell').hidden=true;
   $('session-expired').hidden=false;
   for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();
 }
+window.addEventListener('hashchange',()=>{
+  if(new URLSearchParams(location.hash.slice(1)).has('access'))location.reload();
+});
 const browserReady=(async()=>{
   const grant=new URLSearchParams(location.hash.slice(1)).get('access');
   let session;
@@ -1188,12 +1376,14 @@ async function request(action,payload={}) {
 function recordKey(scope,unit_id){return JSON.stringify({scope,unit_id});}
 function memoryViewOf(unit){
   const metadata=unit.system_metadata||{},scope=unit.scope;
-  const project=typeof metadata.project==='string'&&metadata.project.trim()
-    ||(typeof metadata.coords?.project==='string'?metadata.coords.project:'');
   const documentPath=/^memory\/team_memory\/(projects|teams|groups|agents)\/([^/]+)\//
     .exec(String(metadata.md_filename||'').replaceAll('\\','/'));
   const destination=typeof metadata.collective_destination==='string'&&metadata.collective_destination
     ||directoryDestinations[documentPath?.[1]]||'';
+  const project=destination&&destination!=='project'?'':(
+    typeof metadata.project==='string'&&metadata.project.trim()
+    ||(typeof metadata.coords?.project==='string'?metadata.coords.project:'')
+  );
   const dimension=destination==='agent'?(metadata.agent_label||scope.agent)
     :destinationLabels.has(destination)&&destination!=='user_profile'?metadata[destination]||documentPath?.[2]:'';
   return {
@@ -1202,8 +1392,9 @@ function memoryViewOf(unit){
     source:metadata.source_app||'',agent_label:metadata.agent_label||'',agent:scope.agent,
     project,session:scope.session,tier:unit.tier,lifecycle:unit.lifecycle,tags:unit.tags,
     source_ref:unit.source_ref,supersedes:unit.supersedes,memory_class:metadata.memory_class||'',
-    destination,dimension,team_label:metadata.team_label||'',shareable:metadata.shareable===true,
-    title:destination&&typeof metadata.md_title==='string'?metadata.md_title.trim():'',
+    destination,dimension,team_label:metadata.team_label||'',
+    shareable:metadata.shareable===true&&!(destination&&metadata.memory_class==='daily_memory'),
+    title:typeof metadata.md_title==='string'?metadata.md_title.trim():'',
     created_at:unit.temporal.t_ingest,
   };
 }
@@ -1384,13 +1575,19 @@ $('experience-category').onchange=()=>loadMemories(true);
 $('close-experience-detail').onclick = closeExperienceDetail;
 $('experience-dialog').addEventListener('cancel',closeExperienceDetail);
 
-const memoryTopics={memories:'all',team:'team',profile:'profile',knowledge:'knowledge',experience:'experience'};
+function memoryViewContext(){
+  return {view:activeTab,mode:searchMode,filters:{text:$('memory-filter').value.trim(),
+    source:selectionValue('source'),agent:selectionValue('agent'),project:selectionValue('project'),
+    tier:selectionValue('tier'),memory_class:selectionValue('memory-class'),lifecycle:selectionValue('lifecycle')}};
+}
+function notifyMemoryView(){window.dispatchEvent(new CustomEvent('portal-memory-view',{detail:memoryViewContext()}));}
+const memoryTopics={memories:'all',team:'team',profile:'profile',knowledge:'knowledge',experience:'experience',video:'video'};
 function isMemoryView(name){return Object.hasOwn(memoryTopics,name);}
 function renderNavigation(name){
   activeTab=name;
   const panel=isMemoryView(name)?'memories':name;
   if(panel==='memories')memoryView=name;
-  for(const id of ['overview','memories','settings']){
+  for(const id of ['overview','memories','agents','settings']){
     const selected=panel===id,tab=$('tab-'+id);
     tab.classList.toggle('active',selected);
     tab.setAttribute('aria-selected',String(selected));
@@ -1402,10 +1599,11 @@ function renderNavigation(name){
   $('mode-semantic').hidden=name!=='memories';
   if(name!=='memories')setSearchMode('text',false);
   setMemoryFiltersOpen(false);
+  notifyMemoryView();
 }
 function syncTopicShortcut(){
   const fixed=memoryView!=='memories',preset=topicPresets[memoryTopics[memoryView]];
-  $('open-add').hidden=memoryView==='team'||memoryView==='experience';
+  $('open-add').hidden=memoryView==='team'||memoryView==='experience'||memoryView==='video';
   if(fixed){setFilterValue('memory-class',preset.memoryClass,classLabels.get(preset.memoryClass));setFilterValue('tier',preset.tier,tierLabels.get(preset.tier));}
   for(const [id,wrapper]of [['tier','tier-filter'],['memory-class','class-filter']]){$(id).disabled=fixed;$(wrapper).hidden=fixed;}
   const filtered=$('memory-class').value!=='*'||$('tier').value!=='*';
@@ -1461,8 +1659,10 @@ function memoryStatusBadge(item,fallback,compact=false){
 }
 function appendCollectiveBadges(root,item){
   if(!item.destination)return;
-  const destination=destinationLabels.get(item.destination)||item.destination;
-  root.append(node('span',item.dimension?joinText([destination,item.dimension],' · '):destination,'badge'));
+  if(item.destination!=='project'||!item.project){
+    const destination=destinationLabels.get(item.destination)||item.destination;
+    root.append(node('span',item.dimension?joinText([destination,item.dimension],' · '):destination,'badge'));
+  }
   if(item.team_label)root.append(node('span',contentLabels.get(item.team_label)||item.team_label,'badge blue'));
 }
 function cards(target,items){
@@ -1485,7 +1685,7 @@ function cards(target,items){
     appendCollectiveBadges(meta,item);
     if(item.source||!item.destination)meta.append(node('span',msg('memoryMetadata',msg('app'),item.source||msg('sourceUnknown'))));
     if((item.agent_label||item.agent)&&item.destination!=='agent')meta.append(node('span',msg('memoryMetadata','Agent',item.agent_label||item.agent)));
-    if(item.project&&item.destination!=='project')meta.append(node('span',msg('memoryMetadata',msg('project'),item.project)));
+    if(item.project)meta.append(node('span',msg('memoryMetadata',msg('project'),item.project)));
     if(item.tier)meta.append(node('span',msg('tierBadge',tierLabels.get(item.tier)||item.tier)));
     if(item.memory_class)meta.append(node('span',msg('classBadge',classLabels.get(item.memory_class)||item.memory_class)));
     if(item.experience){
@@ -1560,7 +1760,7 @@ async function selectMemory(item,kind){
 async function loadMemories(reset=false){
   const sequence=++memoryRequest;memoryLoading=true;$('memory-list').inert=true;$('memory-list').setAttribute('aria-busy','true');checked.clear();updateSelection();closeDetail();
   for(const b of document.querySelectorAll('[data-status]')){const active=b.dataset.status===$('lifecycle').value;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));}
-  syncTopicShortcut();if(reset){offset=0;snapshot=null;}
+  syncTopicShortcut();if(reset){offset=0;snapshot=null;}notifyMemoryView();
   setText($('memory-count'),msg('loadingMemories'));$('previous').disabled=true;$('next').disabled=true;
   try{
     const {memoryClasses,memoryType}=topicPresets[memoryTopics[memoryView]];
@@ -1814,6 +2014,7 @@ function renderSettings(){
   }
   const advancedParameters=new Set(['llm_temperature',...numericSteppers.keys(),'enable_thinking']);
   for(const [name,modelFields] of groups){
+    if(videoModelSettingsAvailable&&name==='video_vision'&&modelFields.every(field=>!field.writable))continue;
     const group=node('section',undefined,'settings-group');
     const heading=node('div',undefined,'row settings-group-heading');
     heading.append(node('h2',name==='default'?msg('defaultModel'):name),node('span',name==='default'?'default':msg('namedModel'),'badge'));
@@ -1920,7 +2121,273 @@ async function loadSettings(message,{refreshInstances=true}={}){
   }
 }
 function changes(){const result={};for(const [key,value]of drafts){if(key.endsWith('.llm_api_key')&&!value)continue;if(key.endsWith('.llm_base_url')&&!value.trim())continue;if(key.endsWith('.enable_thinking'))result[key]=value==='true';else if(/\.(llm_temperature|llm_max_tokens|llm_timeout|llm_max_retries)$/.test(key)){if(!String(value).trim()||!Number.isFinite(Number(value)))throw portalError(msg('invalidNumber',fieldLabel(key)));result[key]=Number(value);}else result[key]=value;}return result;}
+let agentState = null, agentRequest = 0, agentPoll, agentSending = false, agentFailures = 0;
+let disconnectTarget = null, disconnectRow = null, setupClient = null, agentPending = null;
+const agentVerifications = new Map();
+const agentStatuses = {
+  unscanned:'agentPending', missing:'agentMissing', available:'agentAvailable',
+  disconnected:'agentDisconnected', connected:'agentConnected',
+  unverified:'agentUnverified', failed:'agentCheckFailed',
+};
+
+function agentFailure(host, issue) {
+  const key = {
+    host_config_conflict:'agentHostConflict', project_space_denied:'agentProjectSpaceDenied', mcp_missing:'agentMcpMissing',
+    mcp_verifier_missing:'agentVerifierMissing', mcp_start_failed:'agentBridgeStart',
+    mcp_service_failed:'agentBridgeService', mcp_timeout:'agentBridgeTimeout',
+    mcp_handshake_failed:'agentBridgeHandshake', mcp_config_changed:'agentBridgeConfig',
+  }[issue] || 'agentConnectFailed';
+  return msg(key, host);
+}
+
+function agentName(client) {
+  const {host, variant} = client;
+  if (host === 'codex') return 'Codex';
+  if (host === 'dsh' && variant === 'desktop') return msg('agentDesktop');
+  if (host === 'dsh' && variant === 'dsh-tui') return msg('agentTerminal');
+  if (host === 'workbuddy' && variant === 'community') return msg('agentCommunity');
+  if (host === 'workbuddy' && variant === 'enterprise') return msg('agentEnterprise');
+  const brand = {dsh:'DSH', hermes:'Hermes', workbuddy:'WorkBuddy'}[host] || host;
+  return variant && variant !== 'default' ? brand + ' · ' + variant : brand;
+}
+
+function agentFeedback(message, tone = 'info') {
+  const el = $('agent-message');
+  setText(el, message);
+  el.classList.toggle('error', tone === 'error');
+  el.classList.toggle('info', tone === 'info');
+}
+
+function agentRowKey(client) {
+  // Legacy DSH variants can share one installation, but have separate rows.
+  return `${client.verify_target || client.target}:${client.variant}`;
+}
+
+function agentCard(client, busy) {
+  const name = client.label ? joinText([agentName(client), client.label], ' · ') : agentName(client);
+  const card = node('article', undefined, 'agent-card');
+  const head = node('div', undefined, 'row');
+  const connected = client.status === 'connected';
+  const available = ['available','disconnected','failed'].includes(client.status);
+  const rowKey = agentRowKey(client);
+  const verification = agentVerifications.get(rowKey) || null;
+  const checking = verification === 'checking';
+  const rowBusy = busy && agentPending?.row === rowKey;
+  const tone = connected ? ' green'
+    : client.status === 'failed' ? ' red'
+    : client.status === 'unverified' ? ' amber'
+    : client.status === 'available' ? ' blue' : '';
+  head.append(sourceIcon(client.host), node('h3', name),
+    node('span', msg(agentStatuses[client.status]), 'badge' + tone));
+  card.append(head);
+  if (connected || client.verify_target) {
+    const actions = node('div', undefined, 'agent-actions');
+    if (client.verify_target) {
+      const verify = button(msg(checking ? 'agentVerifying' : 'agentVerify'), () => {
+        agentVerifications.set(rowKey, 'checking');
+        return loadAgents('verify', client.verify_target, false, rowKey);
+      }, 'agent-btn');
+      verify.disabled = busy;
+      actions.append(verify);
+    }
+    if (client.target) {
+      const removing = rowBusy && agentPending.action === 'disconnect';
+      const remove = button(msg(removing ? 'agentDisconnecting' : 'agentDisconnect'), () => {
+        disconnectTarget = client.target;
+        disconnectRow = rowKey;
+        setText($('agent-disconnect-title'), msg('agentDisconnectTitle', name));
+        showDialog('agent-disconnect-dialog');
+        $('agent-cancel-disconnect').focus();
+      }, 'agent-btn quiet danger');
+      remove.disabled = busy;
+      actions.append(remove);
+    }
+    if (actions.children.length) card.append(actions);
+    if (!client.target) card.append(node('p', msg('agentSharedInstall'), 'agent-note'));
+  } else if (available && client.target) {
+    const connecting = rowBusy && agentPending.action === 'connect';
+    const label = connecting ? 'agentConnecting'
+      : ({disconnected:'agentReconnect', failed:'agentRetryConnect'}[client.status] || 'agentConnect');
+    const connect = button(msg(label),
+      () => agentState.availability === 'uninitialized'
+        ? showAgentConsent(client, rowKey) : loadAgents('connect', client.target, false, rowKey),
+      'agent-btn');
+    connect.disabled = busy;
+    card.append(connect);
+  }
+  let issue = !checking && client.issue ? agentFailure(name, client.issue) : null;
+  if (!issue && verification === 'unknown') issue = msg('agentVerifyUnknown');
+  if (issue || (verification === 'passed' && connected)) {
+    const result = node('p', issue || msg('agentVerified'), issue ? 'agent-issue' : 'agent-verified');
+    result.setAttribute('role', 'status');
+    card.append(result);
+  }
+  return card;
+}
+
+function renderAgents() {
+  if (!agentState) return;
+  const {availability, clients, auto_connect:auto, scanned, busy, issues, service_url:url} = agentState;
+  const canManage = availability === 'ready' || (availability === 'uninitialized' && !!agentState.document_root);
+  const working = busy || agentSending;
+  const policyBadge = $('agent-policy-state');
+  setText(policyBadge, msg(!canManage ? 'agentReadOnly' : auto ? 'agentOn' : 'agentOff'));
+  policyBadge.classList.toggle('green', canManage && auto);
+  const copy = availability === 'unsupported' ? 'agentUnsupported'
+    : !canManage ? 'agentUnbound' : auto ? 'agentOnCopy' : scanned ? 'agentScannedCopy' : 'agentOffCopy';
+  const policy = url ? joinText([msg(copy), msg('agentHttpTarget', url)], ' ') : msg(copy);
+  setText($('agent-policy-copy'), policy);
+  if ((!canManage || auto || busy) && $('agent-consent-dialog').open) $('agent-consent-dialog').close();
+  if ($('agent-consent-dialog').open) renderAgentConsent();
+  $('agent-policy-actions').hidden = !canManage;
+  const enabling = working && agentPending?.action === 'enable';
+  setText($('agent-enable'), msg(enabling ? 'agentEnabling' : auto ? 'agentDisable' : 'agentEnable'));
+  $('agent-enable').disabled = agentSending || (busy && !auto);
+  const scanBtn = $('agent-scan');
+  const scanning = working && agentPending?.action === 'scan';
+  setText(scanBtn, msg(scanning ? 'agentScanning' : scanned ? 'agentRescan' : 'agentScan'));
+  scanBtn.classList.toggle('emphasis', !scanned);
+  scanBtn.disabled = working;
+  const found = clients.filter(c => c.found).length;
+  const connected = clients.filter(c => c.status === 'connected').length;
+  const count = scanned ? msg('agentCounts', found, connected) : connected
+    ? msg('agentTotal', clients.length, connected) : msg('agentSupported', clients.length);
+  setText($('agent-count'), count);
+  const grid = $('agent-cards');
+  grid.replaceChildren(...clients.map(client => agentCard(client, working)));
+  if (working) {
+    // Keep feedback inline on the active button; only show a neutral banner for untracked background work.
+    return agentFeedback(agentPending ? '' : msg('agentWorking'), 'info');
+  }
+  const notes = issues.map(issue => {
+    if (issue.startsWith('connect_failed:')) {
+      const [, host, reason] = issue.split(':');
+      if (clients.some(c => c.host === host && c.issue === reason && reason)) return '';
+      return agentFailure(agentName({host}), reason);
+    }
+    return msg({target_changed:'agentChanged', kept_changes:'agentKept', worker_timeout:'agentWorkerTimeout', operator_homes_unavailable:'agentOperatorHomes'}[issue] || 'agentFailed');
+  }).filter(Boolean);
+  const hasError = issues.some(issue => issue !== 'kept_changes');
+  agentFeedback(joinText(notes, '\n'), hasError ? 'error' : 'info');
+}
+
+async function loadAgents(action = 'status', target = null, initialize = false, rowKey = null) {
+  if (activeTab !== 'agents' || agentSending) return false;
+  clearTimeout(agentPoll);
+  const sequence = ++agentRequest;
+  agentSending = action !== 'status';
+  if (agentSending) {
+    // Disabling the schedule does not replace the worker currently being polled.
+    if (action !== 'disable') agentPending = {action, row: rowKey};
+    if (action === 'scan' || action === 'enable') agentVerifications.clear();
+    else if (rowKey && action !== 'verify') agentVerifications.delete(rowKey);
+    if ($('agent-consent-dialog').open) $('agent-consent-dialog').close();
+    renderAgents();
+  }
+  $('agent-retry').hidden = true;
+  if (!agentState) agentFeedback(msg('agentWorking'), 'info');
+  try {
+    const body = {action};
+    if (target) body.target = target;
+    if (initialize) body.initialize = true;
+    const data = await request('agent_connections', body);
+    if (sequence !== agentRequest || activeTab !== 'agents') return false;
+    agentState = data;
+    agentFailures = 0;
+    agentSending = false;
+    if (!data.busy) {
+      if (agentPending?.action === 'verify' && agentVerifications.get(agentPending.row) === 'checking') {
+        const checked = data.clients.find(client => agentRowKey(client) === agentPending.row);
+        if (checked?.issue) agentVerifications.delete(agentPending.row);
+        else agentVerifications.set(
+          agentPending.row,
+          checked?.status === 'connected' && data.issues.length === 0 ? 'passed' : 'unknown',
+        );
+      }
+      agentPending = null;
+    }
+    renderAgents();
+    if (data.busy) agentPoll = setTimeout(() => loadAgents(), 800);
+    return true;
+  } catch (error) {
+    if (sequence !== agentRequest || activeTab !== 'agents' || sessionExpired) return false;
+    agentSending = false;
+    // After an interrupted check, a later status may describe an earlier successful connection.
+    const interruptedVerify = agentPending?.action === 'verify' ? agentPending.row : null;
+    if (action !== 'disable' && agentVerifications.get(interruptedVerify) === 'checking') {
+      agentVerifications.set(interruptedVerify, 'unknown');
+    }
+    if (error.status === 409 && action !== 'status') {
+      if (action !== 'disable') agentPending = null;
+      const refreshed = await loadAgents();
+      if (refreshed && !agentState.busy) agentFeedback(msg('agentChanged'), 'error');
+      return false;
+    }
+    // A reload can close the connection after accepting a mutation. Only retry status.
+    if ((!error.status || error.status >= 500) && ++agentFailures <= 12) {
+      agentFeedback(msg('agentWorking'), 'info');
+      agentPoll = setTimeout(() => loadAgents(), Math.min(3000, agentFailures * 600));
+      return false;
+    }
+    agentPending = null;
+    if (agentVerifications.get(interruptedVerify) === 'checking') {
+      agentVerifications.set(interruptedVerify, 'unknown');
+    }
+    if (agentState) {
+      // Stop displaying cached progress when polling can no longer confirm it.
+      agentState = {...agentState, busy:false};
+      renderAgents();
+    }
+    agentFeedback(msg(action === 'status' ? 'agentUnavailable' : 'agentFailed'), 'error');
+    $('agent-policy-actions').hidden = true;
+    $('agent-retry').hidden = false;
+    return false;
+  }
+}
+
+$('agent-scan').onclick = () => loadAgents('scan');
+$('agent-retry').onclick = () => { agentFailures = 0; return loadAgents(); };
+function renderAgentConsent() {
+  const {service_home:home, document_root:docs, service_url:url} = agentState;
+  const name = setupClient && (setupClient.client.label
+    ? joinText([agentName(setupClient.client), setupClient.client.label], ' · ') : agentName(setupClient.client));
+  setText($('agent-consent-title'), name ? msg('agentConnectTitle', name) : msg('agentConsentTitle'));
+  setText($('agent-consent-copy'), msg(name ? 'agentConnectCopy' : url ? 'agentHttpConsent' : 'agentConsentCopy'));
+  setText($('agent-confirm-enable'), msg(name ? 'agentConnect' : 'agentAllow'));
+  const destination = url ? msg('agentHttpTarget', url)
+    : docs ? msg('agentSetup', home, docs) : home ? msg('agentDestination', home) : '';
+  setText($('agent-destination'), destination);
+}
+function showAgentConsent(client = null, rowKey = null) {
+  setupClient = client ? {client, rowKey} : null;
+  renderAgentConsent();
+  showDialog('agent-consent-dialog');
+  $('agent-confirm-enable').focus();
+}
+$('agent-enable').onclick = () => agentState?.auto_connect ? loadAgents('disable') : showAgentConsent();
+$('agent-confirm-enable').onclick = () => loadAgents(
+  setupClient ? 'connect' : 'enable',
+  setupClient?.client.target,
+  agentState.availability === 'uninitialized',
+  setupClient?.rowKey || null,
+);
+for (const id of ['agent-cancel-enable', 'close-agent-consent']) {
+  $(id).onclick = () => $('agent-consent-dialog').close();
+}
+for (const id of ['agent-cancel-disconnect', 'close-agent-disconnect']) {
+  $(id).onclick = () => $('agent-disconnect-dialog').close();
+}
+$('agent-confirm-disconnect').onclick = () => {
+  $('agent-disconnect-dialog').close();
+  return loadAgents('disconnect', disconnectTarget, false, disconnectRow);
+};
+
 async function switchTab(name,load=true){
+  clearTimeout(agentPoll);
+  ++agentRequest;
+  agentSending = false;
+  agentPending = null;
+  agentVerifications.clear();
   if(name==='search'){await switchTab('memories');setSearchMode('semantic');$('memory-filter').focus();return;}
   notice('');closeDetail();clearTimeout(filterTimer);renderNavigation(name);
   closeExperienceDetail();
@@ -1932,10 +2399,16 @@ async function switchTab(name,load=true){
     }
   }
   if(activeTab!==name)return;
-  $('browse-results').hidden=searchMode!=='text';
+  $('browse-results').hidden=searchMode!=='text'||name==='video';
   $('experience-category-field').hidden=!isBoundExperience();
+  if(name==='video'){++memoryRequest;syncTopicShortcut();notifyMemoryView();return;}
   if(isMemoryView(name)&&load){const preset=topicPresets[memoryTopics[name]];setFilterValue('memory-class',preset.memoryClass,classLabels.get(preset.memoryClass)||msg('allClasses'));setFilterValue('tier',preset.tier,tierLabels.get(preset.tier)||msg('allTiers'));return loadMemories(true);}
   if(name==='overview')return loadOverview();
+  if(name==='agents'){
+    agentFailures = 0;
+    if ($('agent-consent-dialog').open) $('agent-consent-dialog').close();
+    return loadAgents();
+  }
   if(name==='settings'&&!saving)return loadSettings();
 }
 for(const b of document.querySelectorAll('nav button[data-tab]')){b.addEventListener('click',()=>switchTab(b.dataset.tab));b.addEventListener('keydown',event=>{if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key))return;event.preventDefault();const tabs=[...document.querySelectorAll('nav button[data-tab]')],index=tabs.indexOf(b),next=event.key==='Home'?0:event.key==='End'?tabs.length-1:(index+(['ArrowRight','ArrowDown'].includes(event.key)?1:-1)+tabs.length)%tabs.length;tabs[next].focus();switchTab(tabs[next].dataset.tab);});}
@@ -1957,15 +2430,16 @@ function setSearchMode(mode,reload=true){
   if(mode==='semantic'&&memoryView!=='memories')return;
   const changed=mode!==searchMode;searchMode=mode;clearTimeout(filterTimer);
   $('mode-text').setAttribute('aria-pressed',String(mode==='text'));$('mode-semantic').setAttribute('aria-pressed',String(mode==='semantic'));
-  $('semantic-options').hidden=mode!=='semantic';$('semantic-results').hidden=mode!=='semantic';$('browse-results').hidden=mode!=='text';$('refresh').hidden=mode!=='text';$('search-submit').hidden=mode!=='semantic';
+  $('semantic-options').hidden=mode!=='semantic';$('semantic-results').hidden=mode!=='semantic';$('browse-results').hidden=mode!=='text'||memoryView==='video';$('refresh').hidden=mode!=='text';$('search-submit').hidden=mode!=='semantic';
   if(mode==='semantic')setMemoryFiltersOpen(false);
   setText($('memory-filter'),msg(mode==='semantic'?'semanticSearchPlaceholder':'textSearchPlaceholder'),'placeholder');$('memory-filter').required=mode==='semantic';$('top-k').disabled=mode!=='semantic';$('search-source').disabled=mode!=='semantic';
   if(changed){++searchRequest;$('search-submit').disabled=false;closeDetail();setText($('search-count'),msg('runSearch'));$('search-list').replaceChildren();if(mode==='text'&&reload)loadMemories(true);}
+  notifyMemoryView();
 }
 $('mode-text').onclick=()=>setSearchMode('text');$('mode-semantic').onclick=()=>setSearchMode('semantic');
-$('refresh').onclick=()=>{notice('');return loadMemories(true);};for(const id of ['source','agent','project','tier','memory-class','lifecycle'])$(id).onchange=()=>{clearTimeout(filterTimer);notice('');loadMemories(true);};
-$('memory-filter').oninput=()=>{clearTimeout(filterTimer);if(searchMode==='text')filterTimer=setTimeout(()=>loadMemories(true),250);else{++searchRequest;$('search-submit').disabled=false;setText($('search-count'),msg('queryChanged'));$('search-list').replaceChildren();closeDetail();}};
-$('reset-filters').onclick=async()=>{clearTimeout(filterTimer);for(const id of ['source','agent','project','tier','memory-class'])$(id).value='*';$('experience-category').value='*';$('lifecycle').value='active';$('memory-filter').value='';notice('');await loadMemories(true);};
+$('refresh').onclick=()=>{notice('');if(memoryView==='video'){notifyMemoryView();return;}return loadMemories(true);};for(const id of ['source','agent','project','tier','memory-class','lifecycle'])$(id).onchange=()=>{clearTimeout(filterTimer);notice('');loadMemories(true);};
+$('memory-filter').oninput=()=>{clearTimeout(filterTimer);if(memoryView==='video'){filterTimer=setTimeout(()=>notifyMemoryView(),250);return;}if(searchMode==='text')filterTimer=setTimeout(()=>loadMemories(true),250);else{++searchRequest;$('search-submit').disabled=false;setText($('search-count'),msg('queryChanged'));$('search-list').replaceChildren();closeDetail();}};
+$('reset-filters').onclick=async()=>{clearTimeout(filterTimer);for(const id of ['source','agent','project','tier','memory-class'])$(id).value='*';$('experience-category').value='*';$('lifecycle').value='active';$('memory-filter').value='';notice('');if(memoryView==='video'){notifyMemoryView();return;}await loadMemories(true);};
 $('previous').onclick=()=>{offset=Math.max(0,offset-pageSize);return loadMemories();};$('next').onclick=()=>{offset+=pageSize;return loadMemories();};
 $('open-add').onclick=openAdd;$('close-sources').onclick=()=>$('sources-dialog').close();
 $('close-memory-guide').onclick=()=>$('memory-guide').close();
@@ -2018,7 +2492,7 @@ $('confirm-forget').onclick=async()=>{
 };
 $('search-form').onsubmit=async event=>{
   event.preventDefault();
-  if(searchMode==='text'){clearTimeout(filterTimer);return loadMemories(true);}
+  if(searchMode==='text'){clearTimeout(filterTimer);if(memoryView==='video'){notifyMemoryView();return;}return loadMemories(true);}
   const sequence=++searchRequest;
   hasSearched=true;$('search-submit').disabled=true;setText($('search-count'),msg('searchInProgress'));notice('');
   try{
@@ -2227,6 +2701,7 @@ const sourceIconNames = new Map([
   ['githubcopilot', 'githubcopilot'], ['githubcopilotcli', 'githubcopilot'],
   ['gemini', 'gemini'], ['geminicli', 'gemini'],
   ['hermes', 'hermes'], ['hermesagent', 'hermes'],
+  ['workbuddy', 'workbuddy'],
 ]);
 
 function sourceIcon(source) {
@@ -2260,7 +2735,169 @@ function renderSourceDistribution(counts, active) {
 }
 
 const overviewStates = ['active', 'superseded', 'forgotten', 'archived'];
+let profileSummary = null;
+let profileSummaryRequest = 0;
+
+function profileSummaryLine(tag, text) {
+  const element = node(tag);
+  const inline = /(\*\*([^*]+)\*\*|`([^`]+)`|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+  let offset = 0;
+  for (const match of text.matchAll(inline)) {
+    element.append(node('span', text.slice(offset, match.index)));
+    if (match[2]) element.append(node('strong', match[2]));
+    else if (match[3]) element.append(node('code', match[3]));
+    else {
+      const link = node('a', match[4]);
+      link.href = match[5];
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      element.append(link);
+    }
+    offset = match.index + match[0].length;
+  }
+  element.append(node('span', text.slice(offset)));
+  return element;
+}
+
+function renderProfileSummary(body) {
+  const root = $('profile-summary-body');
+  root.replaceChildren();
+  if (!body) return;
+  let list = null;
+  for (const line of body.split('\n')) {
+    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+    const item = /^\s*(?:([-*+])|(\d+[.)]))\s+(.+)$/.exec(line);
+    if (item) {
+      const tag = item[2] ? 'ol' : 'ul';
+      if (list?.tag !== tag) {
+        list = {tag, element: node(tag)};
+        root.append(list.element);
+      }
+      list.element.append(profileSummaryLine('li', item[3]));
+    } else {
+      list = null;
+      if (heading) root.append(profileSummaryLine('h' + Math.min(6, heading[1].length + 2), heading[2]));
+      else if (line) root.append(profileSummaryLine('div', line));
+      else root.append(node('br'));
+    }
+  }
+}
+
+function showProfileSummary(result) {
+  profileSummary = result.available ? result : null;
+  $('edit-profile-summary').hidden = !profileSummary;
+  $('update-profile-summary').hidden = !profileSummary;
+  renderProfileSummary(profileSummary?.body || '');
+  setText($('profile-summary-status'), !profileSummary ? (result.reason || msg('profileSummaryUnavailable'))
+    : profileSummary.body.trim() ? '' : msg('profileSummaryEmpty'));
+}
+
+async function loadProfileSummary() {
+  if (!$('profile-summary-form').hidden || $('update-profile-summary').disabled) return;
+  const sequence = ++profileSummaryRequest;
+  if (!profileSummary) setText($('profile-summary-status'), msg('profileSummaryLoading'));
+  try {
+    const result = await request('profile-summary');
+    if (sequence === profileSummaryRequest && $('profile-summary-form').hidden) {
+      showProfileSummary(result);
+    }
+  } catch (error) {
+    if (sequence === profileSummaryRequest && $('profile-summary-form').hidden) {
+      if (error.status === 404) showProfileSummary({available: false});
+      else setText($('profile-summary-status'), msg('profileSummaryLoadError'));
+    }
+  }
+}
+
+function closeProfileEditor() {
+  $('profile-summary-form').hidden = true;
+  $('profile-summary-body').hidden = false;
+  $('edit-profile-summary').hidden = !profileSummary;
+  $('update-profile-summary').hidden = !profileSummary;
+  $('edit-profile-summary').focus();
+}
+
+$('edit-profile-summary').onclick = () => {
+  if (!profileSummary) return;
+  ++profileSummaryRequest;
+  $('profile-summary-input').value = profileSummary.body;
+  $('profile-summary-form').hidden = false;
+  $('profile-summary-body').hidden = true;
+  $('edit-profile-summary').hidden = true;
+  $('update-profile-summary').hidden = true;
+  setText($('profile-summary-status'), '');
+  $('profile-summary-input').focus();
+};
+$('cancel-profile-summary').onclick = () => {
+  closeProfileEditor();
+  return loadProfileSummary();
+};
+$('profile-summary-form').onsubmit = async event => {
+  event.preventDefault();
+  const save = $('save-profile-summary');
+  const cancel = $('cancel-profile-summary');
+  const input = $('profile-summary-input');
+  if (!profileSummary || save.disabled) return;
+  save.disabled = cancel.disabled = input.disabled = true;
+  setText($('profile-summary-status'), '');
+  try {
+    const result = await request('profile-summary-edit', {
+      body: input.value, revision: profileSummary.revision,
+    });
+    showProfileSummary(result);
+    closeProfileEditor();
+    setText($('profile-summary-status'), msg('profileSummarySaved'));
+  } catch (error) {
+    setText($('profile-summary-status'), msg(error.status === 409
+      ? 'profileSummaryConflict' : 'profileSummarySaveError'));
+  } finally {
+    save.disabled = cancel.disabled = input.disabled = false;
+  }
+};
+
+$('update-profile-summary').onclick = async () => {
+  const update = $('update-profile-summary');
+  const edit = $('edit-profile-summary');
+  const status = $('profile-summary-status');
+  if (!profileSummary || update.disabled || !$('profile-summary-form').hidden) return;
+
+  const previousBody = profileSummary.body;
+  ++profileSummaryRequest;
+  update.disabled = edit.disabled = true;
+  setText(status, msg('profileSummaryUpdating'));
+  try {
+    const {job_id: jobId} = await request('evolve');
+    if (jobId) {
+      const deadline = Date.now() + 120000;
+      while (true) {
+        const job = await request('job_status', {job_id: jobId});
+        if (job.status === 'succeeded') break;
+        if (job.status !== 'pending' && job.status !== 'running') {
+          setText(status, msg('profileSummaryUpdateError'));
+          return;
+        }
+        if (Date.now() >= deadline) {
+          setText(status, msg('profileSummaryUpdateTimeout'));
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+    }
+    const result = await request('profile-summary');
+    showProfileSummary(result);
+    if (result.available) {
+      setText(status, msg(result.body === previousBody
+        ? 'profileSummaryUnchanged' : 'profileSummaryUpdated'));
+    }
+  } catch {
+    setText(status, msg('profileSummaryUpdateError'));
+  } finally {
+    update.disabled = edit.disabled = false;
+  }
+};
+
 async function loadOverview() {
+  const summary = loadProfileSummary();
   const sequence = ++overviewRequest;
   setText($('overview-error'), '');
   for (const id of ['all', ...overviewStates, 'sources']) setText($('stat-' + id), '—');
@@ -2287,6 +2924,7 @@ async function loadOverview() {
   } finally {
     if (sequence === overviewRequest) setText($('activity-loading'), '');
   }
+  await summary;
 }
 
 async function openMemoryFilter(status, source = null) {
@@ -2305,5 +2943,6 @@ document.addEventListener('keydown',event=>{if(event.key==='/'&&isMemoryView(act
 bindStaticText();
 applyLanguage();
 setSearchMode('text',false);
-loadOverview();
-</script></body></html>
+if (new URLSearchParams(location.search).get('tab') === 'agents') switchTab('agents');
+else loadOverview();
+</script><script src="/portal/video-preview.js"></script><script src="/portal/video.js"></script></body></html>

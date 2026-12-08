@@ -224,4 +224,4 @@ agent-memory 的错误体系是**两层结构**（区别于数字错误码）：
 
 ### A.3 错误信息脱敏说明
 
-`safe_error_message` 会将异常文本中的 `password / passwd / pwd / token / api_key / secret` 键值、`Authorization: Bearer/Basic ...` 头、URL 内嵌凭据（`//user:pass@`）统一替换为 `<redacted>`，并截断到 200 字符。HTTP 400/策略类错误统一调用该函数；401/403/404/409/429/500/503 使用固定泛化文案。HTTP 不返回 traceback，排障时用响应中的 `request_id` 到服务端日志和审计记录定位。
+`safe_error_message` 会将异常文本中的 `password / passwd / pwd / token / api_key / secret` 键值、`Authorization: Bearer/Basic ...` 头、URL 内嵌凭据（`//user:pass@`）统一替换为 `<redacted>`，并截断到 200 字符。一般的 HTTP 400/策略类错误调用该函数；`LockTimeoutError` 虽保留 HTTP 400，但使用固定提示 `Timed out waiting for the memory write lock.`，不回显锁键。401/403/404/409/429/500/503 使用固定泛化文案。上述锁超时固定提示仅适用于 HTTP/CLI 共享错误映射，不代表 MCP/legacy 已采用相同输出。HTTP 不返回 traceback，排障时用响应中的 `request_id` 到服务端日志和审计记录定位。

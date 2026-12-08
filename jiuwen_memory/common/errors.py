@@ -148,10 +148,23 @@ class LLMTimeoutError(AgentMemoryError):
 class LLMServiceError(AgentMemoryError):
     """模型服务调用失败；只携带可公开的原因和上游状态，不携带响应正文。"""
 
-    def __init__(self, status_code: int | None = None, *, response_error: bool = False):
+    def __init__(
+        self,
+        status_code: int | None = None,
+        *,
+        response_error: bool = False,
+        empty_response: bool = False,
+        empty_content: bool = False,
+    ):
         self.upstream_status = status_code
+        self.empty_response = empty_response
+        # 仅标记有 choice 但正文为空；缺失 choices 不允许业务层当作空结果。
+        self.empty_content = empty_response and empty_content
         self.retryable = False
-        if response_error:
+        if empty_response:
+            message = "Memory model service returned an empty response."
+            self.retryable = True
+        elif response_error:
             message = "Memory model service returned an invalid response."
         elif status_code is None:
             message = "Unable to connect to the memory model service."
@@ -165,6 +178,13 @@ class LLMServiceError(AgentMemoryError):
             else:
                 message = f"Memory model request failed (upstream HTTP {status_code})."
         super().__init__(message)
+
+    def exhaust_empty_response_retries(self) -> None:
+        """空响应预算耗尽后保留原异常链，并向调用方报告已停止自动重试。"""
+        self.retryable = False
+        self.args = (
+            "Memory model service returned an empty response; automatic retries have ended.",
+        )
 
 
 class BackendError(AgentMemoryError):

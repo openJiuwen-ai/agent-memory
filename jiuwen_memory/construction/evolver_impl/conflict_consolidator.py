@@ -24,6 +24,7 @@ from jiuwen_memory.common.schema_property import (
 from jiuwen_memory.common.type_def import (
     CONSOLIDATION_DONE_AT_KEY,
     CONSOLIDATION_RUN_ID_KEY,
+    SYSTEM_T_VALID_KEY,
     LifecycleState,
     MemoryUnit,
     Scope,
@@ -143,7 +144,8 @@ class ConflictConsolidator:
 
             # 簇内动作先落局部 plan：任一阶段 LLM 失败则整簇丢弃且不打标记，留待重试。
             local = ConsolidatePlan(run_id=result.run_id)
-            groups = self._detect_relations(cluster)
+            ordered_memories, id_to_ref, ref_to_id = self._cluster_refs(cluster)
+            groups = self._detect_relations(cluster, ordered_memories, id_to_ref, ref_to_id)
             if groups is None:
                 logger.warning(
                     "ConflictConsolidator: cluster (%s, %s) relation detection failed; "
@@ -154,11 +156,11 @@ class ConflictConsolidator:
                 continue
             failed = False
             for group in groups:
-                actions = self._plan_actions(cluster, group)
+                actions = self._plan_actions(cluster, group, id_to_ref)
                 if actions is None:
                     failed = True
                     break
-                self._apply_actions_to_plan(cluster, actions, local)
+                self._apply_actions_to_plan(cluster, actions, local, ref_to_id=ref_to_id)
             if failed:
                 logger.warning(
                     "ConflictConsolidator: cluster (%s, %s) action planning failed; "
@@ -308,12 +310,38 @@ class ConflictConsolidator:
     # P4 关系检测 / P5 动作规划
     # ------------------------------------------------------------------
 
-    def _detect_relations(self, cluster: Cluster) -> list[IssueGroup] | None:
+    @staticmethod
+    def _cluster_refs(
+        cluster: Cluster,
+    ) -> tuple[list[MemoryUnit], dict[str, str], dict[str, str]]:
+        """为簇内记忆分配稳定短编号（mem1..memN），避免随机 UUID 与存储顺序漂移进 prompt。"""
+        epoch = datetime.min.replace(tzinfo=UTC)
+        ordered = sorted(
+            cluster.memories,
+            key=lambda unit: (_effective_time(unit) or epoch, unit.content),
+        )
+        id_to_ref: dict[str, str] = {}
+        ref_to_id: dict[str, str] = {}
+        for index, unit in enumerate(ordered, start=1):
+            ref = f"mem{index}"
+            id_to_ref[unit.id] = ref
+            ref_to_id[ref] = unit.id
+        return ordered, id_to_ref, ref_to_id
+
+    def _detect_relations(
+        self,
+        cluster: Cluster,
+        ordered_memories: list[MemoryUnit] | None = None,
+        id_to_ref: dict[str, str] | None = None,
+        ref_to_id: dict[str, str] | None = None,
+    ) -> list[IssueGroup] | None:
         """返回 issue group 列表；``None`` 表示本次调用/解析失败（簇应留待重试）。"""
+        if ordered_memories is None or id_to_ref is None or ref_to_id is None:
+            ordered_memories, id_to_ref, ref_to_id = self._cluster_refs(cluster)
         prompt = CONFLICT_RELATION_DETECTION_PROMPT.format(
-            entity_name=cluster.entity_name or cluster.entity_id,
+            entity_name=cluster.entity_name or "unknown",
             property_name=cluster.property_name,
-            context=self._cluster_context(cluster),
+            context=self._cluster_context(cluster, ordered_memories, id_to_ref),
         )
         try:
             response = self._llm.chat(
@@ -324,13 +352,22 @@ class ConflictConsolidator:
         except Exception as exc:
             logger.warning("ConflictConsolidator: relation detection failed: %s", exc)
             return None
-        return _parse_issue_groups(response, {unit.id for unit in cluster.memories})
+        return _parse_issue_groups(
+            response, {unit.id for unit in cluster.memories}, ref_to_id=ref_to_id
+        )
 
-    def _plan_actions(self, cluster: Cluster, group: IssueGroup) -> list[dict] | None:
+    def _plan_actions(
+        self,
+        cluster: Cluster,
+        group: IssueGroup,
+        id_to_ref: dict[str, str] | None = None,
+    ) -> list[dict] | None:
         """返回动作列表；``None`` 表示本次调用/解析失败（簇应留待重试）。"""
+        if id_to_ref is None:
+            _, id_to_ref, _ = self._cluster_refs(cluster)
         prompt = CONFLICT_ACTION_PLANNING_PROMPT.format(
             issue_type=group.issue_type,
-            context=self._group_context(cluster, group),
+            context=self._group_context(cluster, group, id_to_ref),
         )
         try:
             response = self._llm.chat(
@@ -352,8 +389,16 @@ class ConflictConsolidator:
         cluster: Cluster,
         actions: list[dict],
         plan: ConsolidatePlan,
+        *,
+        ref_to_id: dict[str, str] | None = None,
     ) -> None:
         by_id = {unit.id: unit for unit in cluster.memories}
+        refs = ref_to_id or {}
+
+        def _resolve_id(raw_value: object) -> str:
+            text = str(raw_value or "").strip()
+            return refs.get(text, text)
+
         # 跨 issue group 共享已退役集合：同一条记忆可能被 LLM#1 划进多个 group，
         # 后续 group 的 update/merge/archive 不得再以已退役对象为目标或来源，
         # 否则会为同一条旧值生成第二份 ACTIVE 产物（冲突被平移到下一轮）。
@@ -371,7 +416,7 @@ class ConflictConsolidator:
                 continue
             if action_type == "create":
                 content = str(action.get("content") or "").strip()
-                evidence = _valid_ids(action.get("evidence_unit_ids"), by_id)
+                evidence = _valid_ids(action.get("evidence_unit_ids"), by_id, ref_to_id=refs)
                 if not content or not evidence:
                     continue
                 plan.additions.append(
@@ -379,7 +424,10 @@ class ConflictConsolidator:
                 )
             elif action_type == "merge":
                 content = str(action.get("target_content") or "").strip()
-                sources = [by_id[i] for i in _valid_ids(action.get("source_unit_ids"), by_id)]
+                sources = [
+                    by_id[i]
+                    for i in _valid_ids(action.get("source_unit_ids"), by_id, ref_to_id=refs)
+                ]
                 if not content or len(sources) < 2:
                     continue
                 if any(source.id in retired for source in sources):
@@ -396,7 +444,7 @@ class ConflictConsolidator:
                 )
             elif action_type == "update":
                 content = str(action.get("content") or "").strip()
-                target = by_id.get(str(action.get("unit_id") or "").strip())
+                target = by_id.get(_resolve_id(action.get("unit_id")))
                 if not content or target is None or target.id in retired:
                     continue
                 _retire(target)
@@ -409,7 +457,7 @@ class ConflictConsolidator:
                     )
                 )
             else:  # archive
-                target = by_id.get(str(action.get("unit_id") or "").strip())
+                target = by_id.get(_resolve_id(action.get("unit_id")))
                 if target is not None and target.id not in retired:
                     _retire(target)
 
@@ -418,27 +466,53 @@ class ConflictConsolidator:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _cluster_context(cluster: Cluster) -> str:
+    def _format_time_fields(unit: MemoryUnit) -> str:
+        """有显式业务时间（t_event/t_message）时省略墙钟 ingest_time，避免精确缓存击穿。"""
+        explicit_time = unit.temporal.t_event or unit.temporal.t_message
+        if explicit_time is not None:
+            return (
+                f"time={_format_time(_effective_time(unit))} "
+                f"event_time={_format_time(unit.temporal.t_event)}"
+            )
+        return (
+            f"time={_format_time(_effective_time(unit))} "
+            f"event_time=unknown "
+            f"ingest_time={_format_time(unit.temporal.t_ingest)}"
+        )
+
+    @classmethod
+    def _cluster_context(
+        cls,
+        cluster: Cluster,
+        ordered_memories: list[MemoryUnit] | None = None,
+        id_to_ref: dict[str, str] | None = None,
+    ) -> str:
+        memories = ordered_memories if ordered_memories is not None else cluster.memories
+        refs = id_to_ref or {}
         lines = [
             f"entity_name: {cluster.entity_name or 'unknown'}",
             f"entity_type: {cluster.entity_type or 'unknown'}",
             f"property_name: {cluster.property_name}",
-            f"memory_count: {len(cluster.memories)}",
+            f"memory_count: {len(memories)}",
             "",
         ]
-        for index, unit in enumerate(cluster.memories, 1):
+        for index, unit in enumerate(memories, 1):
             lines.append(
-                f"[{index}] memory_id={unit.id} "
-                f"time={_format_time(_effective_time(unit))} "
-                f"event_time={_format_time(unit.temporal.t_event)} "
-                f"ingest_time={_format_time(unit.temporal.t_ingest)} "
+                f"[{index}] memory_id={refs.get(unit.id, unit.id)} "
+                f"{cls._format_time_fields(unit)} "
                 f"content: {unit.content}"
             )
         return "\n".join(lines)
 
-    @staticmethod
-    def _group_context(cluster: Cluster, group: IssueGroup) -> str:
+    @classmethod
+    def _group_context(
+        cls,
+        cluster: Cluster,
+        group: IssueGroup,
+        id_to_ref: dict[str, str] | None = None,
+    ) -> str:
         by_id = {unit.id: unit for unit in cluster.memories}
+        refs = id_to_ref or {}
         lines = [
             f"entity_name: {cluster.entity_name or 'unknown'}",
             f"property_name: {cluster.property_name}",
@@ -452,10 +526,8 @@ class ConflictConsolidator:
                 continue
             hint = group.value_hints.get(memory_id, "")
             lines.append(
-                f"- memory_id={unit.id} "
-                f"time={_format_time(_effective_time(unit))} "
-                f"event_time={_format_time(unit.temporal.t_event)} "
-                f"ingest_time={_format_time(unit.temporal.t_ingest)} "
+                f"- memory_id={refs.get(unit.id, unit.id)} "
+                f"{cls._format_time_fields(unit)} "
                 f"value_hint: {hint} content: {unit.content}"
             )
         return "\n".join(lines)
@@ -500,12 +572,18 @@ def _make_property_unit(
     unit.lifecycle = LifecycleState.ACTIVE
     unit.temporal.t_valid = datetime.now(UTC)
     unit.temporal.t_invalid = None
+    unit.system_metadata[SYSTEM_T_VALID_KEY] = "true"
     unit.system_metadata["schema_property_operation"] = "set"
     unit.tags = merge_unit_tags(unit.tags, ["conflict_consolidate"])
     return unit
 
 
-def _parse_issue_groups(response: str, valid_ids: set[str]) -> list[IssueGroup] | None:
+def _parse_issue_groups(
+    response: str,
+    valid_ids: set[str],
+    *,
+    ref_to_id: dict[str, str] | None = None,
+) -> list[IssueGroup] | None:
     """解析关系检测响应；``None`` = 响应不可解析/结构非法（该簇留待重试）。"""
     payload = _load_json_object(response)
     if payload is None:
@@ -513,11 +591,12 @@ def _parse_issue_groups(response: str, valid_ids: set[str]) -> list[IssueGroup] 
     raw_groups = payload.get("issue_groups")
     if not isinstance(raw_groups, list):
         return None
+    refs = ref_to_id or {}
     groups: list[IssueGroup] = []
     for raw in raw_groups:
         if not isinstance(raw, dict):
             continue
-        memory_ids = _valid_ids(raw.get("memory_ids"), None)
+        memory_ids = _valid_ids(raw.get("memory_ids"), None, ref_to_id=refs)
         memory_ids = [mid for mid in memory_ids if mid in valid_ids]
         if len(memory_ids) < 2:
             continue
@@ -526,7 +605,7 @@ def _parse_issue_groups(response: str, valid_ids: set[str]) -> list[IssueGroup] 
             continue
         value_hints = raw.get("value_hints")
         hints = (
-            {str(k): str(v) for k, v in value_hints.items()}
+            {refs.get(str(k).strip(), str(k).strip()): str(v) for k, v in value_hints.items()}
             if isinstance(value_hints, dict)
             else {}
         )
@@ -574,17 +653,24 @@ def _load_json_object(response: str) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _valid_ids(values: object, by_id: dict[str, MemoryUnit] | None) -> list[str]:
+def _valid_ids(
+    values: object,
+    by_id: dict[str, MemoryUnit] | None,
+    *,
+    ref_to_id: dict[str, str] | None = None,
+) -> list[str]:
     if not isinstance(values, list):
         return []
+    refs = ref_to_id or {}
     result: list[str] = []
     for value in values:
         text = str(value or "").strip()
-        if not text or text in result:
+        resolved = refs.get(text, text)
+        if not resolved or resolved in result:
             continue
-        if by_id is not None and text not in by_id:
+        if by_id is not None and resolved not in by_id:
             continue
-        result.append(text)
+        result.append(resolved)
     return result
 
 

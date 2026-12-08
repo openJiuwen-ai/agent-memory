@@ -5,6 +5,7 @@
 调用所需的全部类型，调用方无需 import 内核其他包。
 """
 
+# Trusted host compatibility adapters; normal clients use MemoryAPI.video_resources.
 from jiuwen_memory.api.human_view import HumanView, HumanViewRuntime
 from jiuwen_memory.common.egress import EgressInventory, EgressRow
 from jiuwen_memory.common.errors import (
@@ -40,6 +41,7 @@ from jiuwen_memory.common.security.capabilities import (
     CloseableSecurityCapability,
     share_security_lifecycle,
 )
+from jiuwen_memory.common.security.principal import covers_owner
 from jiuwen_memory.common.security.protection.local_media import LocalMediaImports
 from jiuwen_memory.common.security.request_context import (
     get_request_id,
@@ -73,6 +75,7 @@ from jiuwen_memory.common.trace import (
     trace_event,
 )
 from jiuwen_memory.common.type_def import (
+    EXT_CONTENT_PACK_KEEP_COUNT,
     EXT_MAX_TOKENS,
     EXT_QUERY_CONTEXT,
     AuditEvent,
@@ -104,7 +107,7 @@ from jiuwen_memory.common.type_def.continuity import (
     ViewBudget,
 )
 
-# Private assembly dependency of the bundled SDK adapter.
+# Private assembly dependencies of the bundled hosts.
 from jiuwen_memory.config.auto_overlay import (
     _config_overlay_candidates as _config_overlay_candidates,
 )
@@ -153,6 +156,11 @@ from jiuwen_memory.control import (
     UpdateSelector,
 )
 from jiuwen_memory.control.types import EvolveTaskOptions
+from jiuwen_memory.control.video_resources import (
+    VIDEO_RESOURCE_PREFIX,
+    VideoResourceError,
+    VideoResourceService,
+)
 from jiuwen_memory.retrieval import (
     DisclosureLevel,
     RetrievalResult,
@@ -186,6 +194,7 @@ from .memory_api_impl import (
     MemoryRuntime,
     ReceiptStatus,
     ServerRuntime,
+    SpaceMaintenancePort,
     assemble,
     assemble_maintenance_ports,
     assemble_managed_runtime,
@@ -193,7 +202,11 @@ from .memory_api_impl import (
     assemble_runtime,
     assemble_server_runtime,
 )
-from .personal_memory import read_personal_record
+from .memory_api_impl.assembly import (
+    _prepare_document_dreaming as _prepare_document_dreaming,
+)
+from .memory_api_impl.assembly import create_video_resources
+from .personal_memory import PERSONAL_PROJECT_SPACE, read_personal_record
 from .runtime_configuration import sdk_continuity_runtime_identity
 from .search_options import SearchOptions
 
@@ -220,6 +233,7 @@ __all__ = [
     "EgressRow",
     "ReceiptStatus",
     "read_personal_record",
+    "PERSONAL_PROJECT_SPACE",
     "open_config_overlay",
     "open_document_overlay",
     "open_file_overlay",
@@ -246,14 +260,17 @@ __all__ = [
     "CloseableSecurityCapability",
     "MemoryRuntime",
     "ServerRuntime",
+    "SpaceMaintenancePort",
     "assemble_server_runtime",
     "AUTO_SECURITY_RUNTIME",
     "build_dev_authenticator",
     "register_trusted_principal",
+    "covers_owner",
     "build_configured_security_runtime",
     # 数据模型（common.type_def）
     "Scope",
     "Context",
+    "EXT_CONTENT_PACK_KEEP_COUNT",
     "EXT_MAX_TOKENS",
     "EXT_QUERY_CONTEXT",
     "Modality",
@@ -361,3 +378,6 @@ __all__ += [
     "ContinuityWrite", "ContinuityEvent", "Duty", "EvidenceRelation", "MemoryRef",
     "RelationRecord", "RelationStatus", "RoleViewQuery", "TaskRequest", "ViewBudget",
 ]
+
+__all__ += ["VideoResourceService", "VideoResourceError", "VIDEO_RESOURCE_PREFIX",
+            "create_video_resources"]

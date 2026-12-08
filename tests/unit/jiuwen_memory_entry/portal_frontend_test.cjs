@@ -71,12 +71,19 @@ function memoryStorage() {
 function setup(handler, listHandler, {
   bootstrap, bootstrapStatus=200, hash=bootstrap?'#access=grant':'', onHeaders,
   history={state:null,replaceState(state){this.state=state;}},
-  storage=memoryStorage(),
+  profileHandler=async () => response({available:false}),
+  storage=memoryStorage(), timers={setTimeout,clearTimeout},
 } = {}) {
   const copied=[];
+  const windowEvents = {};
+  let reloads = 0;
+  const window = {addEventListener(name, handler) { windowEvents[name] = handler; },
+    dispatchEvent(event) { windowEvents[event.type]?.(event); }};
+  window.self = window.top = window;
   const nodes = new Map();
   const get = id => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); };
   for (const id of ['source', 'search-source', 'agent', 'project', 'tier', 'memory-class']) get(id).value = '*';
+  get('profile-summary-form').hidden = true;
   get('lifecycle').value = 'active';
   for (const [tag, id] of html.matchAll(/<[^>]+ id="([^"]+)"[^>]*>/g)) {
     for (const [, marker, key] of tag.matchAll(/ (data-i18n(?:-label|-placeholder)?)="(\w+)"/g)) {
@@ -100,10 +107,11 @@ function setup(handler, listHandler, {
     },
   };
   const context = vm.createContext({
-    location: {hash,pathname:"/portal/",search:""},
-    URLSearchParams,Event,history,
+    window, Event, CustomEvent: class extends Event {constructor(type,options){super(type);this.detail=options.detail;}},
+    location: {hash,pathname:"/portal/",search:"",reload() { reloads++; }},
+    URL,URLSearchParams,history,
     document, localStorage: storage,
-    setTimeout, clearTimeout, navigator: {clipboard: {writeText: async text => {copied.push(text);}}},
+    ...timers, navigator: {clipboard: {writeText: async text => {copied.push(text);}}},
     Option: function (text, value) { const el = new Element('option'); el.textContent = text; el.value = value; return el; },
     fetch: async (url, args) => {
       if (url === '/portal/api/bootstrap' && bootstrap) {
@@ -113,6 +121,9 @@ function setup(handler, listHandler, {
       assert.match(url, /^\/v1\//);
       onHeaders?.(args.headers);
       const action = url.split('/').pop();
+      if (action.startsWith('profile-summary')) {
+        return profileHandler(action, JSON.parse(args.body));
+      }
       if (action === 'list' && listHandler) {
         const {offset,limit,extensions}=JSON.parse(args.body);
         return listHandler({offset,limit,...extensions.personal});
@@ -124,8 +135,22 @@ function setup(handler, listHandler, {
     },
   });
   vm.runInContext(source, context);
-  return {nodes, get, copied, document, run: code => vm.runInContext(code, context)};
+  return {nodes, get, copied, document, run: code => vm.runInContext(code, context),
+    dispatchWindow: name => windowEvents[name]?.(), get reloads() { return reloads; }};
 }
+
+async function newLaunchReloadsExpiredDocument() {
+  const page = setup(async () => response({}));
+  await page.run('browserReady');
+  page.run("expireSession(); location.hash = '#access=fresh-grant'");
+  assert.equal(page.get('session-expired').hidden, false);
+  page.dispatchWindow('hashchange');
+  assert.equal(page.reloads, 1, 'a new launch grant must reload the expired document');
+  page.run("location.hash = '#section'");
+  page.dispatchWindow('hashchange');
+  assert.equal(page.reloads, 1, 'ordinary hash changes must not reload the page');
+}
+
 
 async function languageSwitchKeepsFiltersAndResults() {
   const content = '用户原文';
@@ -224,13 +249,20 @@ async function teamTopicShowsLandingAndLabelWithoutExtraFilters() {
   const recovered = {...unit('记录发布前检查结果'), id:'recovered', lifecycle:'active', system_metadata:{
     md_filename:'memory/team_memory/agents/agent/MEMORY.md', memory_class:'agent_memory',
   }};
+  const soloProject = {...unit('单 Agent 项目正文'), id:'solo-project', system_metadata:{
+    project:'default', memory_class:'long_term_memory', md_title:'单 Agent 项目标题',
+  }};
+  const collectiveProject = {...unit('群体项目正文'), id:'collective-project', system_metadata:{
+    collective_destination:'project', project:'default', memory_class:'project_memory',
+    md_title:'群体项目标题',
+  }};
   const calls = [];
   const page = setup(async action => {
     assert.equal(action, 'get');
     return response(team);
   }, async body => {
     calls.push(body);
-    const items = body.memory_class==='team_memory' ? [team] : [agent, recovered];
+    const items = body.memory_class==='team_memory' ? [team] : [agent, recovered, soloProject, collectiveProject];
     return response({items, count:items.length, snapshot:'s'});
   });
   await page.run("switchTab('team')");
@@ -252,6 +284,15 @@ async function teamTopicShowsLandingAndLabelWithoutExtraFilters() {
   const agentRows = page.get('memory-list').children;
   assert.match(agentRows[0].textContent, /Agent · 发布专家/);
   assert.match(agentRows[1].textContent, /Agent · agent/);
+  assert.match(agentRows[2].textContent, /单 Agent 项目标题/);
+  assert.match(agentRows[3].textContent, /群体项目标题/);
+  const collectiveMeta = agentRows[3].children.find(child => child.className === 'memory-meta');
+  assert.ok(collectiveMeta);
+  assert.ok(!collectiveMeta.children.some(child => child.className === 'badge' && child.textContent === 'Project'));
+  for (const row of agentRows.slice(2)) {
+    assert.equal((row.textContent.match(/default/g) || []).length, 1);
+    assert.match(row.textContent, /Project: default/);
+  }
 }
 
 async function languageSwitchKeepsDraftAndPreference() {
@@ -474,16 +515,32 @@ async function stalePreview() {
 }
 
 async function detailContent() {
+  let record = unit('fresh detail content');
   const page = setup(async action => {
-    if (action === 'get') return response(unit('fresh detail content'));
+    if (action === 'get') return response(record);
     throw Error(action);
   });
   await new Promise(resolve => setImmediate(resolve));
   page.run("cards('memory-list', [{content:'old list content', source:'app', ref:recordKey({},'r')}])");
   const card = page.get('memory-list').children[0];
-  await card.children.find(el => el.className === 'card-open').onclick();
-  assert.match(page.get('memory-detail').textContent, /fresh detail content/);
-  assert.doesNotMatch(page.get('memory-detail').textContent, /old list content/);
+  const open = () => card.children.find(el => el.className === 'card-open').onclick();
+  const detail = page.get('memory-detail');
+  record.system_metadata.agent_label = 'Research assistant';
+  await open();
+  assert.match(detail.textContent, /fresh detail content/);
+  assert.doesNotMatch(detail.textContent, /old list content/);
+  assert.match(detail.textContent, /AgentResearch assistantAgent IDagent/);
+
+  record.system_metadata = {source_app:'codex'};
+  await open();
+  assert.match(detail.textContent, /应用codexAgentagent/);
+
+  record.scope = {};
+  await open();
+  assert.match(detail.textContent, /应用codexAgent未指定 Agent/);
+  assert.doesNotMatch(detail.textContent, /未关联 Agent/);
+  page.get('language-toggle').onclick();
+  assert.match(detail.textContent, /AppcodexAgentNo agent specified/);
 }
 
 async function rowActionsUseFreshLifecycleAndContent() {
@@ -706,7 +763,7 @@ async function topicShortcutsUseExistingFilters(){
   const page=setup(async action=>{throw Error(action);},async body=>{if(body.limit===20)requests.push(body);return response({items:[],count:0,snapshot:'s',sources:[],agents:[],projects:[],tiers:[],memory_classes:[]});});
   await new Promise(resolve=>setImmediate(resolve));
   page.run("setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');$('lifecycle').value='forgotten';$('memory-filter').value='keyword';offset=40;snapshot='old'");
-  assert.match(html, /id="topic-experience"[^>]*>经验记忆<\/button>/);
+  assert.match(html, /id="topic-experience"[^>]*>经验记忆<\/button>\s*<button id="topic-video"[^>]*>视频记忆<\/button>/);
   const fixedTopics=[['team','team_memory',null,undefined],['profile','user_profile',null,undefined],
     ['knowledge',['long_term_memory','project_memory'],'semantic',undefined],['experience',null,null,'experience']];
   for(const [name,memoryClass,tier,memoryType]of [...fixedTopics,['all',null,null,undefined]]){
@@ -730,6 +787,17 @@ async function topicShortcutsUseExistingFilters(){
     assert.equal(page.run('activeTab'),name,'reset must keep the current category');assert.equal(page.get('topic-'+name)['aria-pressed'],'true');
   }
   await page.run("switchTab('memories')");assert.equal(page.get('tier-filter').hidden,false);assert.equal(page.get('class-filter').hidden,false);
+  const requestsBeforeVideo = requests.length;
+  await page.get('topic-video').onclick();
+  assert.equal(page.run('activeTab'),'video');assert.equal(page.get('topic-video')['aria-pressed'],'true');
+  assert.equal(page.get('tab-memories')['aria-selected'],'true','video topic keeps the memory library selected');
+  assert.equal(page.get('browse-results').hidden,true,'video topic hides document memory list');
+  assert.equal(page.get('open-add').hidden,true,'video topic hides text add-memory button');
+  assert.equal(page.get('search-modes').hidden,true,'video topic hides semantic search toggle');
+  assert.equal(requests.length,requestsBeforeVideo,'switching to video topic must not list document memories');
+  await page.get('topic-all').onclick();
+  assert.equal(page.get('browse-results').hidden,false,'all memories shows document memory list');
+  assert.equal(page.get('open-add').hidden,false);
   page.get('filter-toggle').onclick();
   assert.equal(page.get('more-filters').hidden,false);
   assert.equal(page.get('filter-toggle')['aria-expanded'],'true');
@@ -936,9 +1004,369 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   assert.equal(reloaded.run('sharedPortal'),false);
 }
 
+async function dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard() {
+  const page=setup(async action=>response({available:true,version:1,apply_state:'applied',fields:[
+    field(0.7),{key:'llm.video_vision.target',base:'openai',writable:false,options:['openai']},
+  ]}));
+  await page.run('loadSettings()');assert.equal(page.get('settings-list').children.length,2);
+  page.run('videoModelSettingsAvailable=true;renderSettings()');
+  assert.equal(page.get('settings-list').children.length,1,'dedicated video editor replaces duplicate readonly card');
+  page.run("fields.find(item=>item.key==='llm.video_vision.target').writable=true;renderSettings()");
+  assert.equal(page.get('settings-list').children.length,2,'an independently writable model must stay visible');
+}
+
+async function profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft() {
+  let body = '## 用户偏好\n- **先给结论**\n<img src=x onerror=alert(1)>';
+  let revision = 'original';
+  const page = setup(() => assert.fail('unexpected API'), undefined, {
+    profileHandler: async (action, payload) => {
+      if (action === 'profile-summary-edit') {
+        if (payload.revision !== revision) return response({error:'ConflictError'}, false, 409);
+        body = payload.body;
+        revision = 'saved';
+      }
+      return response({available:true, body, revision});
+    },
+  });
+  await page.run('loadOverview()');
+  assert.match(page.get('profile-summary-body').textContent, /用户偏好.*先给结论.*<img/);
+  assert.deepEqual(page.get('profile-summary-body').children.map(child => child.tag),
+    ['h4', 'ul', 'div']);
+  page.get('edit-profile-summary').onclick();
+  assert.equal(page.get('profile-summary-input').value, body);
+  page.get('profile-summary-input').value = '## 用户偏好\n- 回答用中文';
+  await page.get('profile-summary-form').onsubmit({preventDefault() {}});
+  assert.match(page.get('profile-summary-body').textContent, /回答用中文/);
+  assert.equal(page.get('profile-summary-form').hidden, true);
+  page.get('edit-profile-summary').onclick();
+  page.get('profile-summary-input').value = '我的未保存修改';
+  body = 'Dreaming 的更新';
+  revision = 'dreaming';
+  await page.get('profile-summary-form').onsubmit({preventDefault() {}});
+  assert.match(page.get('profile-summary-status').textContent, /草稿仍在编辑框中/);
+  assert.equal(page.get('profile-summary-input').value, '我的未保存修改');
+  await page.get('cancel-profile-summary').onclick();
+  assert.match(page.get('profile-summary-body').textContent, /Dreaming 的更新/);
+}
+
+async function profileSummaryUpdateUsesExistingJobs() {
+  let body = '';
+  let nextStatus = 'succeeded';
+  const actions = [];
+  const page = setup(async (action, payload) => {
+    actions.push(action);
+    if (action === 'evolve') {
+      assert.deepEqual(payload, {});
+      return response({job_id:'summary-job'});
+    }
+    assert.equal(action, 'job_status');
+    assert.deepEqual(payload, {job_id:'summary-job'});
+    if (nextStatus === 'succeeded') body = '先给结论。';
+    return response({status:nextStatus});
+  }, undefined, {
+    profileHandler: async () => response({available:true, body, revision:'summary'}),
+  });
+  await page.run('loadProfileSummary()');
+  const button = page.get('update-profile-summary');
+  assert.equal(button.hidden, false);
+  const update = button.onclick();
+  assert.equal(button.disabled, true);
+  await button.onclick();
+  await update;
+  assert.deepEqual(actions, ['evolve', 'job_status']);
+  assert.equal(page.get('profile-summary-body').textContent, '先给结论。');
+  assert.match(page.get('profile-summary-status').textContent, /已更新/);
+  nextStatus = 'failed';
+  await button.onclick();
+  assert.equal(page.get('profile-summary-body').textContent, '先给结论。');
+  assert.match(page.get('profile-summary-status').textContent, /请重试/);
+  assert.equal(button.disabled, false);
+}
+
+async function agentConnectionsUseConsentAndInstanceTargets() {
+  const catalog = [
+    ['codex',''], ['dsh','desktop'], ['dsh','dsh-tui'], ['dsh','web'],
+    ['hermes','default'], ['workbuddy',''],
+  ].map(([host,variant]) => ({host, variant, hooks:host === 'codex', status:'unscanned', found:false, target:null}));
+  const state = {availability:'uninitialized', service_home:'/local/service', document_root:'/local/docs',
+    clients:catalog, auto_connect:false, scanned:false, busy:false, issues:[]};
+  const actions = [];
+  let reloading = false;
+  let dshHasSdk = false;
+  const page = setup((verb, body) => {
+    assert.equal(verb, 'agent_connections');
+    actions.push(body);
+    if (body.action === 'status' && reloading) {
+      reloading = false;
+      return response({}, false, 503);
+    }
+    if (body.action === 'scan') {
+      state.scanned = true;
+      for (const client of catalog) client.status = 'missing';
+      Object.assign(catalog[0], {status:'available',found:true,target:'probe-a'});
+    } else if (body.action === 'connect') {
+      assert.equal(body.target, 'probe-a');
+      assert.equal(body.initialize, true);
+      state.availability = 'ready';
+      delete state.document_root;
+      Object.assign(catalog[0], {status:'connected',target:'install-a',verify_target:'install-a'});
+      reloading = true;
+      return response({...state, busy:true});
+    } else if (body.action === 'disconnect') {
+      assert.equal(body.target, 'install-a');
+      Object.assign(catalog[0], {status:'disconnected',target:'probe-a'});
+      delete catalog[0].verify_target;
+    } else if (body.action === 'verify') {
+      assert.equal(body.target, 'dsh-old');
+      catalog[1].status = dshHasSdk ? 'connected' : 'failed';
+      if (dshHasSdk) delete catalog[1].issue;
+      else catalog[1].issue = 'mcp_missing';
+    } else if (body.action === 'enable' || body.action === 'disable') {
+      state.auto_connect = body.action === 'enable';
+    }
+    return response(state);
+  });
+  await page.run("switchTab('agents')");
+  const grid = page.get('agent-cards');
+  const codexAction = () => grid.children[0].children[1];
+  assert.equal(grid.children.length, 6);
+  assert.ok(grid.children.every(row => row.children.length === 1), 'unscanned rows contain just the heading');
+  assert.doesNotMatch(grid.textContent, /MCP|Hook|自动召回|问答记录/i);
+  const workbuddyImage = grid.children.at(-1).children[0].children[0];
+  assert.equal(workbuddyImage.src, '/portal/assets/agent-workbuddy.png');
+  assert.equal(page.get('agent-policy-actions').hidden, false);
+  assert.equal(page.get('agent-count').textContent, '支持 6 个客户端');
+  page.get('agent-enable').onclick();
+  assert.equal(page.get('agent-consent-dialog').open, true);
+  assert.match(page.get('agent-destination').textContent, /\/local\/docs/);
+  assert.match(page.get('agent-consent-copy').textContent, /记录已绑定任务的问答/);
+  assert.doesNotMatch(page.get('agent-consent-copy').textContent, /MCP|Hook/i);
+  page.get('agent-cancel-enable').onclick();
+  assert.equal(page.get('agent-consent-dialog').open, false);
+  assert.deepEqual(actions.map(action => action.action), ['status']);
+  assert.match(grid.textContent, /DSH 终端版待扫描/);
+  await page.get('agent-scan').onclick();
+  assert.match(grid.textContent, /WorkBuddy未发现/);
+  assert.equal(grid.children[5].children.length, 1, 'missing clients show only the heading and status');
+  assert.equal(page.get('agent-enable').textContent, '开启自动接入');
+  await codexAction().onclick();
+  assert.equal(page.get('agent-consent-dialog').open, true);
+  assert.match(page.get('agent-consent-title').textContent, /Codex/);
+  page.get('agent-cancel-enable').onclick();
+  assert.equal(page.get('agent-consent-dialog').open, false);
+  assert.equal(actions.some(a => a.action === 'connect'), false);
+  await codexAction().onclick();
+  await page.get('agent-confirm-enable').onclick();
+  assert.equal(page.get('agent-consent-dialog').open, false);
+  assert.ok(page.get('agent-scan').disabled);
+  assert.equal(page.get('agent-message').textContent, '', 'tracked connect keeps progress inline');
+  await page.run('loadAgents()'); // transient 503 during the host write
+  await page.run('loadAgents()');
+  assert.equal(actions.filter(action => action.action === 'connect').length, 1);
+  assert.doesNotMatch(grid.children[0].textContent, /MCP|Hook|自动召回|问答记录/i);
+  Object.assign(catalog[0], {found:false, label:'old-codex'});
+  await page.run('loadAgents()');
+  const codexActions = codexAction();
+  assert.equal(codexActions.className, 'agent-actions');
+  assert.equal(codexActions.children.length, 2);
+  codexActions.children[1].onclick();
+  assert.equal(page.get('agent-disconnect-dialog').open, true);
+  assert.match(page.get('agent-disconnect-title').textContent, /Codex · old-codex/);
+  assert.match(page.get('agent-disconnect-copy').textContent, /保留你修改过的条目/);
+  page.get('agent-cancel-disconnect').onclick();
+  assert.equal(page.get('agent-disconnect-dialog').open, false);
+  assert.equal(catalog[0].status, 'connected');
+  codexActions.children[1].onclick();
+  await page.get('agent-confirm-disconnect').onclick();
+  assert.equal(codexAction().textContent, '重新接入');
+  assert.equal(grid.children[0].children[0].children[2].className, 'badge');
+  page.get('agent-enable').onclick();
+  assert.equal(page.get('agent-consent-dialog').open, true);
+  page.get('agent-cancel-enable').onclick();
+  assert.equal(page.get('agent-consent-dialog').open, false);
+  assert.equal(actions.some(action => action.action === 'enable'), false);
+  page.get('agent-enable').onclick();
+  await page.get('agent-confirm-enable').onclick();
+  assert.equal(page.get('agent-enable').textContent, '关闭自动接入');
+  await page.get('agent-enable').onclick();
+  assert.equal(state.auto_connect, false);
+  Object.assign(catalog[1], {status:'unverified', found:true, target:'dsh-old', verify_target:'dsh-old'});
+  await page.run('loadAgents()');
+  const dshRow = () => grid.children[1];
+  assert.match(dshRow().textContent, /DSH 桌面版待验证/);
+  assert.equal(dshRow().children[0].children[2].className, 'badge amber');
+  assert.match(page.get('agent-count').textContent, /已接入 0 个/);
+  const verifyDsh = () => dshRow().children[1].children[0].onclick();
+  await verifyDsh();
+  assert.match(dshRow().textContent, /接入异常/);
+  assert.match(dshRow().textContent, /缺少 Python 包 mcp/);
+  assert.doesNotMatch(dshRow().textContent, /连接验证通过/);
+  assert.match(page.get('agent-count').textContent, /已接入 0 个/);
+  dshHasSdk = true;
+  await verifyDsh();
+  assert.match(dshRow().textContent, /DSH 桌面版已接入/);
+  assert.match(dshRow().textContent, /连接验证通过/);
+  assert.doesNotMatch(dshRow().textContent, /mcp/i);
+  assert.match(page.get('agent-count').textContent, /已接入 1 个/);
+  state.issues = ['connect_failed:codex:project_space_denied', 'connect_failed:hermes'];
+  await page.run('loadAgents()');
+  assert.equal(page.get('agent-message').textContent,
+    'Codex 接入未完成。本机记忆服务拒绝了项目空间的接入请求（HTTP 403）。\nHermes 接入未完成。');
+  page.get('language-toggle').onclick();
+  assert.match(page.get('agent-message').textContent, /denied access to the project space \(HTTP 403\)/);
+  state.issues = ['worker_timeout', 'connect_failed:codex:host_config_conflict'];
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-message').textContent, /timed out/);
+  assert.match(page.get('agent-message').textContent, /same name/);
+  state.issues = [];
+  assert.match(grid.textContent, /WorkBuddyNot found/);
+  assert.doesNotMatch(grid.textContent, /MCP|Hook|automatic recall/i);
+  assert.equal(codexAction().textContent, 'Reconnect');
+  Object.assign(state, {clients:catalog.map(c => ({...c,status:'unscanned',found:false,target:null})), availability:'unbound', scanned:false});
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-policy-copy').textContent, /local owner access/);
+  state.availability = 'unsupported';
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-policy-copy').textContent, /this memory instance does not support/i);
+  assert.ok(page.get('agent-policy-actions').hidden);
+  Object.assign(state, {availability:'ready', service_url:'http://127.0.0.1:8137'});
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-policy-copy').textContent, /127\.0\.0\.1:8137/);
+  assert.equal(page.get('agent-enable').textContent, 'Enable automatic connections');
+  assert.ok(!page.get('agent-enable').hidden);
+  page.get('agent-enable').onclick();
+  assert.match(page.get('agent-destination').textContent, /127\.0\.0\.1:8137/);
+  assert.match(page.get('agent-consent-copy').textContent, /24 hours/);
+  page.get('agent-cancel-enable').onclick();
+  assert.equal(page.get('agent-policy-actions').hidden, false);
+  assert.equal(page.get('agent-count').textContent, '6 supported clients');
+  assert.equal(grid.children.length, 6);
+}
+
+async function agentVerificationShowsTheResultInTheSelectedRow() {
+  const clients = ['desktop','dsh-tui'].map(variant => ({
+    host:'dsh', variant, status:'connected', found:true, target:null, verify_target:'shared-install',
+  }));
+  const state = {availability:'ready', clients, auto_connect:false, scanned:true, busy:false, issues:[]};
+  let loseVerifyReply = false;
+  let loseStatusReply = false;
+  let attempts = 0;
+  let scheduledPoll;
+  const timers = {
+    setTimeout(callback) { scheduledPoll = callback; return callback; },
+    clearTimeout(timer) { if (timer === scheduledPoll) scheduledPoll = null; },
+  };
+  const page = setup((verb, body) => {
+    assert.equal(verb, 'agent_connections');
+    if (body.action === 'status') {
+      if (!loseStatusReply) return response(state);
+      loseStatusReply = false;
+      return response({}, false, 503);
+    }
+    if (body.action === 'disable') {
+      state.auto_connect = false;
+      return response({...state, busy:true});
+    }
+    assert.deepEqual(body, {action:'verify',target:'shared-install'});
+    attempts++;
+    return loseVerifyReply ? response({}, false, 503) : response({...state, busy:true});
+  }, undefined, {timers});
+  await page.run("switchTab('agents')");
+  const rows = page.get('agent-cards');
+  const actions = index => rows.children[index].children[1];
+  const verify = () => actions(0).children[0];
+  const first = verify().onclick();
+  assert.equal(verify().textContent, '正在验证…');
+  assert.equal(verify().disabled, true);
+  assert.equal(page.get('agent-message').textContent, '', 'do not show top working banner for row verify');
+  await first;
+  assert.equal(verify().textContent, '正在验证…', 'keep progress visible while the worker is busy');
+  assert.equal(page.get('agent-message').textContent, '');
+  assert.doesNotMatch(rows.children[1].textContent, /正在验证|连接验证通过/);
+  await scheduledPoll();
+  assert.match(rows.children[0].textContent, /连接验证通过/);
+  assert.doesNotMatch(rows.children[1].textContent, /连接验证通过/);
+  assert.equal(verify().disabled, false);
+  page.get('language-toggle').onclick();
+  assert.match(rows.children[0].textContent, /Connection verified/);
+  page.get('language-toggle').onclick();
+
+  loseVerifyReply = true;
+  await verify().onclick();
+  await scheduledPoll();
+  assert.equal(attempts, 2, 'refresh status without replaying the verification');
+  assert.match(rows.children[0].textContent, /未能确认本次验证结果/);
+  assert.doesNotMatch(rows.children[0].textContent, /连接验证通过/);
+
+  loseVerifyReply = false;
+  await verify().onclick();
+  loseStatusReply = true;
+  await scheduledPoll();
+  await scheduledPoll();
+  assert.match(rows.children[0].textContent, /未能确认本次验证结果/);
+  assert.doesNotMatch(rows.children[0].textContent, /连接验证通过/);
+
+  await verify().onclick();
+  state.issues = ['worker_failed'];
+  await scheduledPoll();
+  assert.match(rows.children[0].textContent, /未能确认本次验证结果/);
+  assert.doesNotMatch(rows.children[0].textContent, /连接验证通过/);
+
+  state.issues = [];
+  state.auto_connect = true;
+  await page.run('loadAgents()');
+  await verify().onclick();
+  await page.get('agent-enable').onclick();
+  assert.equal(verify().textContent, '正在验证…');
+  await scheduledPoll();
+  assert.match(rows.children[0].textContent, /连接验证通过/);
+  assert.equal(verify().disabled, false);
+  await page.run("switchTab('agents')");
+  assert.doesNotMatch(rows.textContent, /未能确认本次验证结果|连接验证通过/);
+}
+
+async function agentRequestFailuresCanRetryWithoutLosingFeedback() {
+  const client = {host:'codex', variant:'', status:'available', found:true, target:'codex'};
+  const state = {availability:'ready', clients:[client], auto_connect:false, scanned:true,
+    busy:false, issues:[]};
+  let connectError = 403;
+  let statusError = 0;
+  const page = setup((verb, body) => {
+    assert.equal(verb, 'agent_connections');
+    if (body.action === 'status') return statusError ? response({}, false, statusError) : response(state);
+    assert.equal(body.action, 'connect');
+    return response({}, false, connectError);
+  });
+  await page.run("switchTab('agents')");
+  const connect = () => page.get('agent-cards').children[0].children[1];
+  const retry = page.get('agent-retry');
+  await connect().onclick();
+  assert.equal(connect().disabled, false);
+  assert.equal(connect().textContent, '接入');
+  assert.equal(retry.hidden, false);
+  await retry.onclick();
+  assert.equal(page.get('agent-policy-actions').hidden, false);
+  assert.equal(page.get('agent-scan').hidden, false);
+
+  connectError = 409;
+  statusError = 403;
+  await connect().onclick();
+  assert.equal(retry.hidden, false);
+  assert.equal(page.get('agent-message').textContent, page.run("textOf(msg('agentUnavailable'))"));
+  statusError = 0;
+  await retry.onclick();
+  assert.equal(page.get('agent-scan').hidden, false);
+}
+
 (async () => {
+  await dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard();
   await experienceTabHandlesBootstrapFailure();
   await experiencesUseReadOnlyDetailAndBoundSession();
+
+  await newLaunchReloadsExpiredDocument();
+  await agentConnectionsUseConsentAndInstanceTargets();
+  await agentVerificationShowsTheResultInTheSelectedRow();
+  await agentRequestFailuresCanRetryWithoutLosingFeedback();
   await languageSwitchKeepsFiltersAndResults();
   await collectiveClassLabelsUseRawFilterValues();
   await teamTopicShowsLandingAndLabelWithoutExtraFilters();
@@ -947,6 +1375,8 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   await filterBadgeCountsAdditionalPanelConditions();
   await unifiedSearchKeepsScopesSeparate();
   await topicShortcutsUseExistingFilters();
+  await profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft();
+  await profileSummaryUpdateUsesExistingJobs();
   await overviewCountsAndFailure();
   await freshCopy();
   await singleForgetUnlocksRemainingMemory();

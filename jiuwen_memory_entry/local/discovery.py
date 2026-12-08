@@ -191,6 +191,19 @@ def _interpreter(home) -> str:
     return recorded or sys.executable
 
 
+def _windows() -> bool:
+    return os.name == "nt"
+
+
+def _service_interpreter(home) -> str:
+    interpreter = Path(_interpreter(home))
+    if _windows() and interpreter.name.lower() == "python.exe":
+        windowless = interpreter.with_name("pythonw.exe")
+        if windowless.is_file():
+            return str(windowless)
+    return str(interpreter)
+
+
 def service_log_path(home) -> Path:
     return home.run_dir / "service.log"
 
@@ -210,7 +223,12 @@ def _launch(
     home, *, detached: str, allow_systemd: bool = True
 ) -> tuple[subprocess.Popen | None, str]:
     """Start the service subprocess; returns ``(handle, detached_mode)``."""
-    command = [_interpreter(home), "-m", "jiuwen_memory_entry.local.service", str(home.root)]
+    command = [
+        _service_interpreter(home),
+        "-m",
+        "jiuwen_memory_entry.local.service",
+        str(home.root),
+    ]
     env = service_env(home)
     env[_DETACHED_ENV] = detached
     log = _service_log(home)
@@ -229,17 +247,13 @@ def _launch(
 
 def _spawn(home, command, kwargs, detached, allow_systemd):
     env = kwargs["env"]
-    if os.name == "nt":
-        flags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
-        )
+    if _windows():
+        detached_flag = subprocess.DETACHED_PROCESS
+        flags = detached_flag | subprocess.CREATE_BREAKAWAY_FROM_JOB
         try:
             return subprocess.Popen(command, creationflags=flags, **kwargs), detached
         except OSError:
-            degraded = subprocess.Popen(
-                command, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0x8), **kwargs
-            )
+            degraded = subprocess.Popen(command, creationflags=detached_flag, **kwargs)
             return degraded, "degraded"
     systemd_run = (
         shutil.which("systemd-run")

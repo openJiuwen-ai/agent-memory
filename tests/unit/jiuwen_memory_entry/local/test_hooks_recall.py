@@ -5,6 +5,7 @@ from __future__ import annotations
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 import pytest
 
+from jiuwen_memory.api import Scope
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory_entry.local.hooks import HookService, InstallPolicy, RecallRequest
 from jiuwen_memory_entry.local.turns import Selection, TurnKey, TurnStore
@@ -43,15 +44,17 @@ class FakeApi:
             return {"task_id": request.task_id, "bindings": list(self.bindings)}
         raise AssertionError(request.operation)
 
-    def search(self, query, context, *, security, top_k=10, task_id=None, duty=None):
+    def search(self, query, context, *, security, top_k=10, task_id=None, duty=None, filters=None):
         self.searches.append(
             {"query": query, "task_id": task_id, "duty": duty, "top_k": top_k,
-             "space": context.scope.space}
+             "space": context.scope.space, "filters": filters}
         )
         return self.view
 
 
-def _service(tmp_path, api, *, capture="task", project="p1", projects=("p1",)):
+def _service(
+    tmp_path, api, *, capture="task", project="p1", projects=("p1",), actor=None, scene_backend=None,
+):
     store = TurnStore(tmp_path / "turns.db")
     policy = InstallPolicy(
         install_id="codex-1",
@@ -60,8 +63,9 @@ def _service(tmp_path, api, *, capture="task", project="p1", projects=("p1",)):
         fixed_project=project if len(projects) == 1 else None,
         projects=tuple(projects),
         org="local",
+        actor=actor,
     )
-    return HookService(api, store, policy), store
+    return HookService(api, store, policy, scene_backend=scene_backend), store
 
 
 def _request(**overrides):
@@ -99,6 +103,68 @@ def test_unbound_shows_notice_and_candidates_without_pending(tmp_path):
     assert result.status == "unbound"
     assert "will not be saved" in result.notice
     assert result.candidates[0]["task_id"] == "task-z"
+    assert store.get_pending(TurnKey("codex-1", "p1", "s1", "t1")) is None
+
+
+def test_capture_all_stages_unbound_turn_with_credential_filtered_recall(tmp_path):
+    api = FakeApi(description=[{"task_id": "task-z", "title": "other"}])
+    service, store = _service(tmp_path, api, capture="all")
+    result = service.recall(None, _request())
+    assert result.status == "unbound"
+    assert result.candidates[0]["task_id"] == "task-z"
+    assert api.searches[0]["filters"] == {"system_metadata.is_credential": {"ne": "true"}}
+    pending = store.get_pending(TurnKey("codex-1", "p1", "s1", "t1"))
+    assert pending and not pending.task_id and pending.user_text == "how do I fix it"
+
+
+def test_scene_recall_keeps_rendered_view_as_one_injected_block(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import swarm_hook_scene as hook_scene
+    from jiuwen_memory_entry.local.capture_filter import clean_answer
+
+    rendered = "## Recall\n- OK\n- 1"
+
+    async def fake_recall_scene(*_args, **_kwargs):
+        return rendered
+
+    monkeypatch.setattr(hook_scene, "recall_scene", fake_recall_scene)
+    service, store = _service(tmp_path, FakeApi(), capture="all", scene_backend=hook_scene)
+    scene = {
+        "name": "code", "project": "p1", "agent": "main_agent", "session": "",
+        "coordinates": {}, "background": False,
+    }
+
+    result = service.recall(None, _request(scene=scene))
+
+    assert result.view == {"text": rendered}
+    pending = store.get_pending(TurnKey("codex-1", "p1", "s1", "t1"))
+    assert pending is not None
+    assert pending.injected == (rendered,)
+    answer = "OK, that is correct. The answer is 1."
+    assert clean_answer(answer, injected=pending.injected) == answer
+    assert clean_answer(rendered, injected=pending.injected) == ""
+
+
+def test_capture_all_does_not_treat_unresolved_binding_as_unbound(tmp_path):
+    api = FakeApi(tasks=[{"task_id": "task-a"}])
+    service, store = _service(tmp_path, api, capture="all")
+    with pytest.raises(ValidationError, match="binding could not be confirmed"):
+        service.recall(None, _request())
+    assert store.get_pending(TurnKey("codex-1", "p1", "s1", "t1")) is None
+    assert api.searches == []
+
+
+def test_capture_off_recalls_both_installation_and_project_memories(tmp_path):
+    class ScopedApi(FakeApi):
+        def search(self, query, context, **kwargs):
+            unit_id = "personal" if context.scope.agent else "shared"
+            return View([Item(unit_id, unit_id), Item("duplicate", "duplicate")])
+
+    service, store = _service(
+        tmp_path, ScopedApi(), capture="off", actor=Scope(org="local", agent="codex-1"),
+    )
+    result = service.recall(None, _request())
+    assert {item["unit_id"] for item in result.view["items"]} == {"personal", "shared", "duplicate"}
+    assert len(result.view["items"]) == 3
     assert store.get_pending(TurnKey("codex-1", "p1", "s1", "t1")) is None
 
 

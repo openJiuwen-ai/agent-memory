@@ -55,11 +55,13 @@ from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.common.type_def.memory_filter import (
     COLLECTIVE_DOCUMENT_PREFIXES,
     IS_CREDENTIAL_FILTER_FIELD,
+    collective_destination_of,
     normalize_is_credential_clause_value,
     normalize_is_credential_value,
 )
 from jiuwen_memory.config.encryption import AtRestLocation
 from jiuwen_memory.storage.base import StoreType
+from jiuwen_memory.storage.security import StorageAccessContext
 from jiuwen_memory.storage.shadow import DocumentShadowIndex, ShadowIndexProducer
 from jiuwen_memory.storage.sync_gate import resource_path_key
 from jiuwen_memory.storage.types import ScoredID, TextQuery, VectorQuery
@@ -132,13 +134,19 @@ _COLLECTIVE_PATH_SQL = " OR ".join(
     f"substr(replace(md_filename, char(92), '/'), 1, {len(prefix)}) = '{prefix}'"
     for prefix in COLLECTIVE_DOCUMENT_PREFIXES
 )
+_COLLECTIVE_SQL = (
+    "(json_type(CAST(unit_json AS TEXT), '$.system_metadata.collective_destination') = 'text' "
+    f"AND {_COLLECTIVE_DESTINATION_SQL} != '') OR ({_COLLECTIVE_PATH_SQL})"
+)
 _COLLECTIVE_SHAREABLE_SQL = (
     "CASE json_type(CAST(unit_json AS TEXT), '$.system_metadata.shareable') "
-    "WHEN 'true' THEN 1 WHEN 'false' THEN 0 "
-    "ELSE CASE WHEN (json_type(CAST(unit_json AS TEXT), "
-    "'$.system_metadata.collective_destination') = 'text' "
-    f"AND {_COLLECTIVE_DESTINATION_SQL} != '') OR ({_COLLECTIVE_PATH_SQL}) "
-    "THEN 0 ELSE 1 END END"
+    f"WHEN 'true' THEN CASE WHEN category = 'daily_memory' AND ({_COLLECTIVE_SQL}) "
+    "THEN 0 ELSE 1 END WHEN 'false' THEN 0 "
+    f"ELSE CASE WHEN {_COLLECTIVE_SQL} THEN 0 ELSE 1 END END"
+)
+_PRIVATE_SCOPE_INDEX = (
+    'CREATE INDEX idx_private_scope ON memory_unit(org, space, "user", agent) '
+    f'WHERE {_COLLECTIVE_SHAREABLE_SQL} = 0'
 )
 _IS_CREDENTIAL_SQL = (
     "CASE "
@@ -202,8 +210,6 @@ CREATE INDEX IF NOT EXISTS idx_scope ON memory_unit(org, space, "user", agent, s
 CREATE INDEX IF NOT EXISTS idx_memory_type_scope
     ON memory_unit({_MEMORY_TYPE_SQL}, org, space, "user", agent, session);
 
-CREATE INDEX IF NOT EXISTS idx_private_scope ON memory_unit(org, space, "user", agent)
-    WHERE {_COLLECTIVE_SHAREABLE_SQL} = 0;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
     content,
@@ -265,7 +271,9 @@ _SYSTEM_PREDICATE_COLUMNS = {
     "t_event": "t_event",
     "system_metadata.project": "project",
     "system_metadata.memory_class": "category",
-    "system_metadata.collective.project": "COALESCE(project, '')",
+    "system_metadata.collective.project": (
+        "COALESCE(json_extract(CAST(unit_json AS TEXT), '$.system_metadata.project'), '')"
+    ),
     "system_metadata.collective_destination": f"COALESCE({_COLLECTIVE_DESTINATION_SQL}, '')",
     "system_metadata.collective.team": (
         "COALESCE(json_extract(CAST(unit_json AS TEXT), '$.system_metadata.team'), '')"
@@ -400,6 +408,7 @@ def _requires_vector_prefilter(
         "system_metadata.is_credential",
         "system_metadata.collective.project", "system_metadata.collective.team",
         "system_metadata.collective.group", "system_metadata.collective.shareable",
+        "system_metadata.collective_destination",
         "system_metadata.message_role",
     }
     if isinstance(expr, FilterClause):
@@ -464,6 +473,27 @@ def _ensure_system_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE memory_unit ADD COLUMN agent TEXT NOT NULL DEFAULT ''")
     if "session" not in cols:
         conn.execute("ALTER TABLE memory_unit ADD COLUMN session TEXT NOT NULL DEFAULT ''")
+
+
+def _ensure_private_scope_index(conn: sqlite3.Connection) -> None:
+    def current():
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name='idx_private_scope'"
+        ).fetchone()
+        return " ".join(row[0].split()) if row else ""
+
+    expected = " ".join(_PRIVATE_SCOPE_INDEX.split())
+    if current() == expected:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if current() != expected:
+            conn.execute("DROP INDEX IF EXISTS idx_private_scope")
+            conn.execute(_PRIVATE_SCOPE_INDEX)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
 
 
 class SqliteDocumentShadowIndex(DocumentShadowIndex):
@@ -627,6 +657,10 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         # 迁移：旧表缺 lifecycle/t_valid/t_invalid/t_event 投影列时幂等补齐
         # （文档记忆根设计实现期演进）。
         _ensure_system_columns(conn)
+        _ensure_private_scope_index(conn)
+        # Upgrade an existing cursor before the first post-upgrade memory edit.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='profile_input'").fetchone():
+            conn.execute(self._PROFILE_UPDATE_TRIGGER)
         return conn
 
     def _require_conn(self) -> sqlite3.Connection:
@@ -662,6 +696,8 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
             or metadata.get(MEMORY_CLASS_KEY) == "user_profile"
         ):
             return _DEFAULT_PROJECT
+        if collective_destination_of(metadata) not in ("", "project"):
+            return _DEFAULT_PROJECT
         if "project" in metadata and isinstance(metadata["project"], str):
             return metadata["project"].strip()
         coords = metadata.get(COORDS_KEY) or {}
@@ -669,7 +705,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
 
     @staticmethod
     def _sync_project_metadata(unit: MemoryUnit, project: str) -> None:
-        """把派生的 ``project`` 持久化进 ``system_metadata.project``，与投影列 ``project`` 对齐。
+        """将普通记忆的项目投影回填到元数据，群体记忆保留来源项目。
 
         投影列取值自 ``system_metadata.project``（agent 抽取路径）或 ``coords.project``
         （watchdog/router 路径，TRANSIENT，``dumps`` 剥除）。二者只在写入瞬间可读；
@@ -681,7 +717,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         传空串（跨项目可见），其余传具体项目值。
         """
         sm = unit.system_metadata or {}
-        if sm.get("project") == project:
+        if collective_destination_of(sm) or sm.get("project") == project:
             return
         sm = dict(sm)
         sm["project"] = project
@@ -965,7 +1001,8 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         # （memory_class 是落盘键、读回保留，取到兜底说明上游重建对象丢了键）。
         # lifecycle/t_valid/t_invalid/t_event 不守卫——它们是 update 的语义本体
         # （SUPERSEDE 改的就是它们），且 t_valid=None 是合法值非兜底。
-        if project == _DEFAULT_PROJECT and old_project:
+        destination = collective_destination_of(unit.system_metadata)
+        if project == _DEFAULT_PROJECT and old_project and destination in ("", "project"):
             project = old_project
         if not md_filename and old_md_filename:
             md_filename = old_md_filename
@@ -1131,6 +1168,85 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+    supports_profile_inputs = True
+
+    _PROFILE_UPDATE_TRIGGER = (
+        "CREATE TRIGGER IF NOT EXISTS profile_input_update "
+        "AFTER UPDATE OF content_hash ON memory_unit "
+        "WHEN OLD.content_hash IS NOT NEW.content_hash BEGIN "
+        "DELETE FROM profile_input WHERE unit_id=OLD.unit_id; "
+        "INSERT INTO profile_input(unit_id) VALUES (NEW.unit_id); END"
+    )
+
+    def profile_input_high_watermark(
+        self, scope: Scope, *, access: StorageAccessContext | None = None,
+    ) -> int:
+        """Initialize the commit-ordered profile input index on first use."""
+        with self._lock:
+            conn = self._ensure_conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='profile_input'"
+                ).fetchone()
+                if not exists:
+                    conn.execute(
+                        "CREATE TABLE profile_input (sequence INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "unit_id TEXT NOT NULL UNIQUE)"
+                    )
+                    conn.execute(
+                        "INSERT INTO profile_input(unit_id) SELECT unit_id FROM memory_unit "
+                        "ORDER BY rowid"
+                    )
+                    conn.execute(
+                        "CREATE TRIGGER profile_input_insert AFTER INSERT ON memory_unit BEGIN "
+                        "INSERT INTO profile_input(unit_id) VALUES (NEW.unit_id); END"
+                    )
+                    conn.execute(
+                        "CREATE TRIGGER profile_input_delete AFTER DELETE ON memory_unit BEGIN "
+                        "DELETE FROM profile_input WHERE unit_id=OLD.unit_id; END"
+                    )
+                    conn.execute(self._PROFILE_UPDATE_TRIGGER)
+                row = conn.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name='profile_input'"
+                ).fetchone()
+                conn.commit()
+                return int(row[0]) if row else 0
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def profile_input_page(
+        self, scope: Scope, after: int, through: int, limit: int, *,
+        access: StorageAccessContext | None = None,
+    ) -> list[tuple[int, str, bytes]]:
+        with self._lock:
+            rows = self._ensure_conn().execute(
+                "SELECT p.sequence, m.unit_id, m.unit_json FROM profile_input AS p "
+                "JOIN memory_unit AS m ON m.unit_id=p.unit_id "
+                'WHERE m.org=? AND m.space=? AND m."user"=? AND m.agent=? AND m.session=? '
+                "AND p.sequence>? AND p.sequence<=? ORDER BY p.sequence LIMIT ?",
+                (scope.org, scope.space, scope.user, scope.agent, scope.session,
+                 after, through, limit),
+            ).fetchall()
+        return [(seq, uid, bytes(raw)) for seq, uid, raw in rows]
+
+    def profile_input_owner_scopes(
+        self, scope: Scope, after: int, through: int, *, access: StorageAccessContext | None = None,
+    ) -> list[Scope]:
+        with self._lock:
+            rows = self._ensure_conn().execute(
+                "SELECT DISTINCT m.agent, m.session FROM profile_input AS p "
+                "JOIN memory_unit AS m ON m.unit_id=p.unit_id "
+                'WHERE m.org=? AND m.space=? AND m."user"=? '
+                "AND p.sequence>? AND p.sequence<=? ORDER BY m.agent, m.session",
+                (scope.org, scope.space, scope.user, after, through),
+            ).fetchall()
+        return [
+            Scope(org=scope.org, space=scope.space, user=scope.user, agent=agent, session=session)
+            for agent, session in rows
+        ]
 
     def list_units(self, scope: Scope) -> list[tuple[str, bytes]]:
         """全量拉 ``(unit_id, unit_json bytes)``，供 list 接口内存过滤排序分页（F07 §5.3）。

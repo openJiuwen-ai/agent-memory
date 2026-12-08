@@ -2,10 +2,12 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
+from unittest.mock import Mock
 
 import pytest
 
 from jiuwen_memory.common.errors import ConflictError, ValidationError
+from jiuwen_memory.common.llm.llm_impl.openai_llm import OpenAILLM
 from jiuwen_memory.common.relations.catalog import RelationCatalog
 from jiuwen_memory.common.type_def.continuity import (
     ContinuityEvent,
@@ -16,6 +18,7 @@ from jiuwen_memory.common.type_def.continuity import (
     TaskRequest,
 )
 from jiuwen_memory.construction.conflict_resolver_impl.strategies import (
+    LLMResolver,
     RecencyResolver,
     ResolverChain,
     VerificationResolver,
@@ -163,6 +166,35 @@ def test_support_resolution_and_manual_review_survive_revision(setup):
     current = service.resolve_edge(scope, "conflict", read)
     assert current.resolution == "both_valid"
     assert current.resolution_origin == "human"
+
+
+@pytest.mark.parametrize("content", [None, "", " \n\t"])
+def test_empty_model_content_persists_conflict_for_review(setup, content):
+    """真实适配器的空正文不阻止关系落盘，且仍作为未决冲突呈现。"""
+    service, scope, write, read, _, _ = setup
+    a, b = [MemoryRef.of(write(text)[0]) for text in ("16GB", "32GB")]
+    conflict = RelationRecord(
+        "conflict", a, b, "contradicts", status="confirmed",
+        conditions=["host A"], evidence_refs=[a], conflict_kind="factual",
+    )
+    llm = OpenAILLM(model_name="test-model", api_key="test-key")
+    try:
+        create = Mock(return_value=Mock(choices=[Mock(message=Mock(content=content))]))
+        llm.client.chat.completions.create = create
+        service.conflict_resolver = LLMResolver(llm)
+        service.relation(scope, conflict, 0, read)
+        resolved = service.resolve_edge(scope, conflict.relation_id, read)
+        assert resolved.resolution == "escalate", "空正文应保存为未决冲突"
+        assert resolved.resolution_origin == "model_candidate", "模型不能直接生成最终裁决"
+        assert resolved.resolution_reason == "unusable model assessment"
+        view = service.view(scope, RoleViewQuery(anchor=a), read, lambda *_: [])
+        assert any(
+            gap["code"] == "conflict_escalated" and gap["blocking"] for gap in view["gaps"]
+        ), "查询应提示冲突需要复核"
+        assert read(a).content == "16GB" and read(b).content == "32GB", "两端记忆保持原样"
+        create.assert_called_once()
+    finally:
+        llm.close()
 
 
 def test_advisory_never_chooses_winner(setup):

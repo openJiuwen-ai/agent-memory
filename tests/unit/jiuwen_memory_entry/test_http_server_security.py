@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import urllib.error
 import urllib.request
@@ -35,10 +36,12 @@ from jiuwen_memory.common.security.authentication.base import Authenticator
 from jiuwen_memory.common.security.authorization.authorization_impl.allow_all_authorizer import (
     AllowAllAuthorizer,
 )
+from jiuwen_memory.common.security.request_context import new_request_context
 from jiuwen_memory.common.security.types import (
     Action,
     AuthContext,
     Role,
+    Surface,
     get_current,
 )
 from jiuwen_memory.common.type_def import Scope
@@ -258,6 +261,32 @@ def dev_http_endpoint():
         httpd.server_close()
         thread.join(timeout=2)
         server.close(wait=True)
+
+
+def test_borrowed_portal_sessions_survive_http_runtime_close():
+    from jiuwen_memory_entry.portal.sessions import BrowserSessions
+
+    runtime = SimpleNamespace(
+        api=SimpleNamespace(video_resources=None),
+        authenticator=_Authenticator(),
+        rate_limiter=None,
+        workload_guard=None,
+        audit=None,
+        close=lambda **_: None,
+    )
+    sessions = BrowserSessions()
+    grant = sessions.issue({"identity": "persisted"})
+    token = sessions.redeem(grant, embedded=True)
+    server = HttpServer(
+        load_config([OFFLINE]), runtime, runtime, portal_sessions=sessions
+    )
+
+    server.close(wait=True)
+
+    assert sessions.lookup(None, token=token) == (True, {"identity": "persisted"}), (
+        "a reloaded HTTP runtime must not close the service-owned browser sessions"
+    )
+    sessions.close()
 
 
 def test_explicit_security_runtime_authorizer_is_the_pep_authorizer() -> None:
@@ -1550,6 +1579,16 @@ def test_portal_uses_existing_authentication_and_requires_same_origin(http_endpo
     assert response_headers["cache-control"] == "no-store"
     browser = Browser(launch["portal_url"])
     assert browser.call("list", personal_list())[0] == 200
+    status, profile = browser.call("profile-summary", {})
+    assert status == 200 and profile["available"] is False
+    assert profile["reason"]
+    assert browser.call("profile-summary", {}, origin="http://evil.test")[0] == 404
+    status, _, _ = _request(base_url, "/v1/profile-summary", b"{}", key="test-key")
+    assert status == 404
+    status, clients = browser.call("agent_connections", {"action": "status"})
+    assert status == 200 and clients["availability"] == "unsupported"
+    assert "service_home" not in clients and len(clients["clients"]) == 7
+    assert browser.call("agent_connections", {"action": "enable", "initialize": True})[0] == 403
     assert browser.call("list", personal_list(), origin="http://evil.test")[0] == 404
     assert browser.call("admin_get", {})[0] == 404
     status, _, _ = _request(base_url, "/portal/api/list", b"{}", key="test-key", headers=headers)
@@ -1557,6 +1596,43 @@ def test_portal_uses_existing_authentication_and_requires_same_origin(http_endpo
     for path, data, method in (("/healthz", None, "GET"), ("/v1/add", b"{}", "POST")):
         _, _, response_headers = _request_with_headers(base_url, path, data, method=method)
         assert "cache-control" not in response_headers
+
+
+@pytest.mark.parametrize(
+    "issue_peer,request_peer",
+    [
+        ("192.0.2.10", "127.0.0.1"),
+        ("127.0.0.1", "192.0.2.10"),
+        ("invalid", "127.0.0.1"),
+    ],
+)
+def test_agent_connections_checks_both_local_peers(
+    http_endpoint, monkeypatch, issue_peer, request_peer
+):
+    from http.server import HTTPServer
+
+    from tests.integration.portal.test_document_portal import Browser
+
+    base, _ = http_endpoint
+    peer = issue_peer
+    accept = HTTPServer.get_request
+
+    def get_request(server):
+        connection, address = accept(server)
+        return connection, (peer, address[1])
+
+    monkeypatch.setattr(HTTPServer, "get_request", get_request)
+    status, launch, _ = _request(
+        base,
+        "/portal/api/launch",
+        b"{}",
+        key="test-key",
+        headers={"Origin": base, "Content-Type": "application/json"},
+    )
+    assert status == 200
+    peer = request_peer
+    browser = Browser(launch["portal_url"])
+    assert browser.call("agent_connections", {"action": "status"})[0] == 403
 
 
 def test_portal_rejects_dns_rebinding_host(http_endpoint):
@@ -1567,6 +1643,58 @@ def test_portal_rejects_dns_rebinding_host(http_endpoint):
         key="test-key",
     )
     assert status == 404
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_personal_http_portal_targets_its_bound_listener(tmp_path, monkeypatch, override):
+    from tests.integration.portal.test_document_portal import Browser
+
+    default_home = tmp_path / "default"
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(default_home))
+    memory_home = tmp_path / "custom" if override else default_home
+    http = {"local_agent_home": str(memory_home)} if override else {}
+    config = with_local_dev_security(load_config([OFFLINE, {"http": http}]))
+    server = HttpServer.build(config)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls())
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{httpd.server_port}"
+    try:
+        code, grant, _ = _request(base_url, "/portal/api/launch", b"{}", headers={
+            "Origin": base_url, "Content-Type": "application/json",
+        })
+        assert code == 200
+        browser = Browser(grant["portal_url"])
+        code, catalog = browser.call("agent_connections", {"action": "status"})
+        assert code == 200 and catalog["availability"] == "ready"
+        assert catalog["service_url"] == base_url and not catalog["auto_connect"]
+        assert len(catalog["clients"]) == 7
+        assert not default_home.exists() and not memory_home.exists()
+        denied, _ = browser.call("agent_connections", {"action": "scan"}, origin="http://elsewhere")
+        assert denied == 404
+        monkeypatch.setattr(
+            server.api, "check_configuration_access", Mock(side_effect=PermissionDeniedError()),
+        )
+        code, catalog = browser.call("agent_connections", {"action": "status"})
+        assert code == 200 and catalog["availability"] == "unbound"
+        assert len(catalog["clients"]) == 7
+        assert browser.call("agent_connections", {"action": "scan"})[0] == 403
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join()
+        server.close()
+
+
+@pytest.mark.parametrize("scope_field", ["space", "session"])
+def test_http_agent_home_requires_unscoped_owner(tmp_path, monkeypatch, scope_field):
+    owner = Scope(org="local", user="developer", **{scope_field: "restricted"})
+    monkeypatch.setattr("jiuwen_memory.api.fixed_personal_owner", lambda _: owner)
+    config = with_local_dev_security(load_config([
+        OFFLINE, {"http": {"local_agent_home": str(tmp_path)}},
+    ]))
+    with pytest.raises(ValidationError, match="requires a fixed personal owner"):
+        HttpServer.build_personal(config, llm_instances={}, authorize=lambda *_: True)
 
 
 def test_portal_session_rejects_changed_authenticated_identity(http_endpoint):
@@ -1952,6 +2080,8 @@ def test_http_portal_cold_start_accepts_registered_document_plugins(tmp_path):
     code = """
 from pathlib import Path
 import sys
+# Simulate a server environment that predates the WorkBuddy JSONC dependency.
+sys.modules["json5"] = None
 from jiuwen_memory_entry.core.dev_security import with_local_dev_security
 from jiuwen_memory_entry.core.profiles import load_config
 from jiuwen_memory_entry.http_server.__main__ import HttpServer
@@ -1967,6 +2097,8 @@ finally:
     result = subprocess.run(
         [sys.executable, "-c", code, str(tmp_path)],
         cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True, timeout=15,
+        stdin=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stderr
 
@@ -2151,9 +2283,10 @@ def test_portal_add_uses_authenticated_scope_and_rejects_other_users_write_targe
 def test_portal_record_operations_recheck_binding_and_read_permission(operation):
     api = Mock()
     scope = Scope(org="local", user="alice")
-    security = SimpleNamespace(auth=SimpleNamespace(actor=scope))
+    auth = AuthContext(actor=scope, role=Role.USER, auth_method="dev")
+    security = new_request_context(auth, surface=Surface.HTTP)
 
-    def call(target):
+    def call(target, *, context=security):
         payload = {"scope": vars(target), "unit_id": "one"}
         if operation == "update":
             payload["patch"] = {"content": "changed"}
@@ -2161,7 +2294,12 @@ def test_portal_record_operations_recheck_binding_and_read_permission(operation)
             payload = {"selector": {
                 "scope": vars(target), "unit_ids": ["one"], "mode": "forget",
             }}
-        return invoke_browser_api(api, operation, payload, security=security)
+        return invoke_browser_api(api, operation, payload, security=context)
+
+    sdk_context = new_request_context(auth, surface=Surface.SDK)
+    with pytest.raises(PermissionDeniedError):
+        call(scope, context=sdk_context)
+    api.get.assert_not_called()
 
     with pytest.raises(PermissionDeniedError):
         call(Scope(org="other"))
@@ -2169,6 +2307,7 @@ def test_portal_record_operations_recheck_binding_and_read_permission(operation)
     api.get.side_effect = PermissionDeniedError()
     with pytest.raises(PermissionDeniedError):
         call(scope)
+    api.get.assert_called_once()
     api.update.assert_not_called()
     api.delete.assert_not_called()
 
@@ -2353,3 +2492,74 @@ def test_portal_rejects_invalid_experience_space(value):
 
     with pytest.raises(ValidationError):
         portal_experience_space(value)
+
+
+def test_portal_batch_tags_uses_existing_reflected_api(dev_http_endpoint):
+    from tests.integration.portal.test_document_portal import Browser
+
+    base_url, _ = dev_http_endpoint
+    status, launch, _ = _request(
+        base_url,
+        "/portal/api/launch",
+        b"{}",
+        key=None,
+        headers={"Origin": base_url, "Content-Type": "application/json"},
+    )
+    assert status == 200, "launch must succeed"
+    call = Browser(launch["portal_url"]).call
+    units = [call("add", {"content": f"tag test {index}", "scope": {}})[1][0] for index in range(2)]
+    scope = units[0]["scope"]
+    payload = {
+        "selector": {"scope": scope, "unit_ids": [unit["id"] for unit in units]},
+        "patches": [{"tags": ["猫", "动物"], "mode": "overwrite"}],
+    }
+    status, result = call("batch_update", payload)
+    assert status == 200, result
+    assert len(result["outcomes"]) == 2, "one call must update both explicit records"
+    assert all(
+        outcome["updated_unit"]["tags"] == ["猫", "动物"] for outcome in result["outcomes"]
+    ), result
+    for unit in units:
+        assert call("get", {"scope": scope, "unit_id": unit["id"]})[1]["tags"] == ["猫", "动物"], (
+            "tags must persist"
+        )
+    target = {"scope": scope, "unit_id": units[0]["id"]}
+    for patch in ({"tags": ["tag"], "mode": "overwrite"},
+                  {"content": "forged", "tags": ["tag"]},
+                  {"system_metadata": {"project": "forged"}}):
+        assert call("update", {**target, "patch": patch})[0] == 400
+    assert call("update", {**target, "patch": {"content": "corrected"}})[0] == 200
+    payload["selector"]["unit_ids"] = [units[1]["id"]]
+    for ids in ([], [units[1]["id"]] * 2, [units[1]["id"]] * 201):
+        rejected = {**payload, "selector": {"scope": scope, "unit_ids": ids}}
+        assert call("batch_update", rejected)[0] == 400
+    for tags in ([""], ["a，b"], ["a,b"], ["a\nb"], ["a" * 81]):
+        rejected = {**payload, "patches": [{"tags": tags, "mode": "overwrite"}]}
+        assert call("batch_update", rejected)[0] == 400
+    payload["patches"] = [{"tags": [], "mode": "overwrite"}]
+    assert call("batch_update", payload)[0] == 200, "empty tags must clear"
+    payload["patches"] = [{"content": "forged", "mode": "overwrite"}]
+    assert call("batch_update", payload)[0] == 400, "batch browser permission must stay tags-only"
+    payload["patches"] = [{"tags": ["猫"]}]
+    assert call("batch_update", payload)[0] == 400, "tag changes must retain IDs"
+    payload["patches"] = [{"tags": ["x"] * 21, "mode": "overwrite"}]
+    assert call("batch_update", payload)[0] == 400, "tag count must be bounded"
+    payload["selector"] = {"scope": scope, "tags": ["猫"]}
+    assert call("batch_update", payload)[0] == 400, "browser cannot use broad selectors"
+    payload["selector"] = {"scope": {**scope, "user": "other"}, "unit_ids": [units[0]["id"]]}
+    payload["patches"] = [{"tags": ["猫"], "mode": "overwrite"}]
+    assert call("batch_update", payload)[0] == 403, "foreign personal targets must be rejected"
+
+
+def test_portal_video_scripts_and_styles_use_static_allowlist(dev_http_endpoint):
+    base_url, _ = dev_http_endpoint
+    for name, mime in (
+        ("video.js", "text/javascript"),
+        ("video-preview.js", "text/javascript"),
+        ("video.css", "text/css"),
+    ):
+        with _NO_PROXY_OPENER.open(f"{base_url}/portal/{name}", timeout=3) as response:
+            assert response.status == 200, "video assets must remain reachable after rebase"
+            assert response.headers.get_content_type() == mime, "asset MIME must match"
+            assert response.headers.get("Cache-Control") == "no-store", "no stale assets"
+            assert response.read(), "video assets must not be empty"

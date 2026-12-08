@@ -44,7 +44,8 @@ def default_config_dict() -> dict[str, Any]:
             # TemporalEntity 是 Schema Property 的只读检索视图；默认不装配，
             # 不影响普通召回。启用后仍需 query extension 或自动时间分支命中。
             "schema_temporal_enabled": False,
-            # construction 重要度 F12 重要度类别 → 数值（浮点字符串）。LLM 只判类别，classifier/extractor/
+            # construction 重要度 F12 重要度类别 → 数值（浮点字符串）。LLM 只判类别，
+            # classifier/extractor/
             # abstractor 装配期按此查表；YAML 覆盖时整张表替换，未命中类别取 "default"。
             # 与 construction.common.DEFAULT_IMPORTANCE_CATEGORY_MAP 保持一致。
             "importance_category_map": {
@@ -92,10 +93,15 @@ def default_config_dict() -> dict[str, Any]:
             "vector_enabled": True,
             "graph_enabled": True,
             "rerank_enabled": True,
-            # 次级排序（retrieval 次级排序 F11）总开关：threshold 之后、top_k 之前，仅精排（校准）路径
+            # 次级排序（retrieval 次级排序 F11）总开关：threshold 之后、top_k 之前，
+            # 仅精排（校准）路径
             # 生效；默认关闭，算子参数在 secondary_scorer 段。与 rerank_enabled 同放 globals：
             # 检索器经 config.get 读取（本实例 params 优先、回退 globals），写在任一处都生效。
             "secondary_rank_enabled": False,
+            # Top-K 后置内容打包（retrieval F15）总开关：cut_to_top_k 之后、Discloser 之前，
+            # 在预算内对 K 条候选筛选与压缩并逐条输出；默认关闭，算子参数在 content_packer 段。
+            # 禁止删条仅请求级：Context.extensions["content_pack_keep_count"]，不进 globals。
+            "content_pack_enabled": False,
             "embedder_dim": 64,
             "chunk_size": 120,
             # 全局唯一 StoreManager 指名（Store拆分 F07）：值为 store_manager 命名空间下的实例名。
@@ -222,6 +228,24 @@ def default_config_dict() -> dict[str, Any]:
                 },
             }
         },
+        "content_packer": {
+            _D: {
+                "target": _D,
+                "params": {
+                    "budget_ratio": 0.8,
+                    "strategy": "auto",
+                    "role_compact_max_items": 10,
+                    "telegraph_max_items": 20,
+                    "w_rel": 0.45,
+                    "w_question": 0.50,
+                    "w_recency": 0.0,
+                    "w_entity": 0.0,
+                    "w_cost": 0.05,
+                    "recency_tau_days": 30.0,
+                    "dup_coverage": 0.8,
+                },
+            }
+        },
         "discloser": {_D: "truncating"},
         "retriever": {
             _D: {
@@ -232,6 +256,7 @@ def default_config_dict() -> dict[str, Any]:
                     "fuser": _D,
                     "discloser": _D,
                     "secondary_scorer": _D,
+                    "content_packer": _D,
                     # 召回超采样 + 精排预算 + 相关性阈值（本算子私有调参，非跨切面）
                     "over_fetch_factor": 4,
                     "over_fetch_floor": 60,
@@ -379,6 +404,7 @@ def default_config_dict() -> dict[str, Any]:
         "scheduler": {_D: {"target": "in_process", "params": {}}},
         "ingest_job": {_D: {"target": "in_process", "params": {}}},
         # F10：阻塞执行器（llm / io 两个线程池），三个引擎与 API 层共享同一实例。
+        "video_resources": {_D: {"target": "local", "params": {}}},
         "executor": {_D: {"target": "thread_pool", "params": {}}},
         # F10：写入链路的 per-user 锁。基线是离线进程内栈，故显式声明 memory 锁
         # （不是代码兜底）；多实例部署必须覆盖为 redis，见部署文档。

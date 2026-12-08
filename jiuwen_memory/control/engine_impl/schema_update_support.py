@@ -8,7 +8,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.type_def import MemoryUnit
+from jiuwen_memory.common.type_def import SYSTEM_T_VALID_KEY, MemoryUnit
 from jiuwen_memory.construction.evolver import Evolver
 from jiuwen_memory.construction.index_builder import IndexBuilder
 from jiuwen_memory.construction.source_update import SourceUpdatePlan, SourceUpdateSupport
@@ -55,6 +55,7 @@ async def prepare_schema_update(
             )
     if patch.mode == UpdateMode.SUPERSEDE and patch.t_valid is None:
         new.temporal.t_valid = datetime.now(UTC)
+        new.system_metadata[SYSTEM_T_VALID_KEY] = "true"
     return await asyncio.to_thread(
         support.prepare_source_update, old, new, mode=patch.mode.value
     )

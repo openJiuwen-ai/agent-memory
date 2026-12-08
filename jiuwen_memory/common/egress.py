@@ -72,6 +72,7 @@ _BUILTIN_LOCAL: dict[str, frozenset[str]] = {
     "classifier": frozenset({"keyword", "llm"}),
     "config_source": frozenset({"dict", "overlay", "yaml_defaults"}),
     "constructor": frozenset({"document"}),
+    "content_packer": frozenset({"adaptive", "default"}),
     "dedup": frozenset({"keyword", "project_team", "shadow", "vector"}),
     "discloser": frozenset({"structured", "truncating"}),
     "engine": frozenset({"agent", "cloud", "in_memory"}),
@@ -93,6 +94,7 @@ _BUILTIN_LOCAL: dict[str, frozenset[str]] = {
     "query_parser": frozenset({"simple"}),
     "retriever": frozenset({"multimodal", "pipeline"}),
     "scheduler": frozenset({"async_timer", "in_process"}),
+    "video_resources": frozenset({"local"}),
     "space": frozenset({"kv"}),
 }
 

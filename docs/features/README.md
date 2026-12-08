@@ -11,9 +11,7 @@
 | `F01` | [F01-system-spec-design](F01-system-spec-design.md) | 系统各层接口规约设计 |
 | `F02` | [F02-packaging-unique-toplevel](F02-packaging-unique-toplevel.md) | whl 唯一顶层包名（src → jiuwen_memory） |
 | `F03` | [F03-mcp-surface](F03-mcp-surface.md) | MCP surface：MemoryAPI 的 Model Context Protocol 接入面 |
-| `F05` | [F05-personal-memory-portal](F05-personal-memory-portal.md) | 个人记忆管理 Portal 设计方案 |
 | `F06` | [F06-coding-document-memory](F06-coding-document-memory.md) | Coding 场景接入文档记忆 |
-| `F13` | [F13-swarmflow-experience-integration](F13-swarmflow-experience-integration.md) | SwarmFlow 经验记忆接入 |
 
 ## API / 接入面（`docs/features/api/`）
 
@@ -93,6 +91,12 @@
 | `F11` | [F11-team-document-memory](control/F11-team-document-memory.md) | Team 文档读写、日记、预取兜底与 Swarm 接线 |
 | `F12` | [F12-collective-memory](control/F12-collective-memory.md) | 群体记忆抽取、成员治理、落点与授权召回 |
 
+## entry 用户界面与运行入口（`docs/features/entry/`）
+
+| 编号 | 文档 | 主题 |
+|---|---|---|
+| `F01` | [F01-personal-memory-portal](entry/F01-personal-memory-portal.md) | 个人记忆管理 Portal 设计方案（原顶层 F05 迁入 entry） |
+
 ## ingest 接入层（`docs/features/ingest/`）
 
 | 编号 | 文档 | 主题 |
@@ -118,7 +122,8 @@
 | `F12` | [F12-filter-contract-governance](retrieval/F12-filter-contract-governance.md) | filters 契约治理：把公共过滤语言当产品治理 |
 | `F13` | [F13-filter-governance-playbook](retrieval/F13-filter-governance-playbook.md) | filters 契约治理落地规范（团队执行版） |
 | `F14` | [F14-experience-retrieval](retrieval/F14-experience-retrieval.md) | 经验记忆检索与效用排序 |
-| `F15` | [F15-multi-channel-scheme-v1](retrieval/F15-multi-channel-scheme-v1.md) | 固定三路召回、来源独立 RRF 与 dual-stage 选择的 opt-in multi-channel 检索方案 |
+| `F15` | [F15-content-pack](retrieval/F15-content-pack.md) | Top-K 后置内容打包算子（ContentPacker） |
+| `F16` | [F16-multi-channel-scheme-v1](retrieval/F16-multi-channel-scheme-v1.md) | 固定三路召回、来源独立 RRF 与 dual-stage 选择的 opt-in multi-channel 检索方案
 
 ## storage 存储层（`docs/features/storage/`）
 
@@ -133,7 +138,8 @@
 | `F07` | [F07-storage-manager-domain-store-split](storage/F07-storage-manager-domain-store-split.md) | Storage 双面拆分（StoreManager/DomainStore）、全局唯一 manager、控制面直连 KV 与 EntityStore 纳管 |
 | `F08` | [F08-document-memory](storage/F08-document-memory.md) | 文档记忆（markdown 视图 + 影子索引 + 看门狗） |
 | `F09` | [F09-logical-sharding](storage/F09-logical-sharding.md) | 逻辑分片（shard）——分片逻辑由 storage 统一管理，写入透明、读取可按分片收窄 |
+| `F10` | [F10-es-entity-refresh-and-semantic-capability](storage/F10-es-entity-refresh-and-semantic-capability.md) | EntityStore 语义检索能力声明与 ES 实体索引配置治理 |
 
 ---
 
-共 83 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。
+共 85 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。

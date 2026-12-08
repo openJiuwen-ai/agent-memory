@@ -176,3 +176,22 @@ def collective_document_target(md_filename: str) -> tuple[str, str] | None:
         return (kind, key) if collective_document_path(kind, key, filename) == path else None
     except ValidationError:
         return None
+
+
+def is_collective_diary_path(md_filename: str) -> bool:
+    """Recognize the canonical shared file for a collective project and date."""
+    return (
+        isinstance(md_filename, str)
+        and is_diary_filename(md_filename.replace("\\", "/").rsplit("/", 1)[-1])
+        and collective_document_target(md_filename) is not None
+    )
+
+
+def collective_diary_path(project: str, previous_path: str = "") -> str:
+    """Resolve a diary write, keeping the original date for revisions."""
+    if (
+        is_collective_diary_path(previous_path)
+        and collective_document_target(previous_path) == ("project", project)
+    ):
+        return previous_path.replace("\\", "/")
+    return collective_document_path("project", project, f"{date.today().isoformat()}.md")
