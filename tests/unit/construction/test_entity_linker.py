@@ -648,3 +648,85 @@ def test_build_logs_partial_failure_when_failed_count_nonzero(
                for r in caplog.records), (
         "部分失败应 error 级别带 failed_count 可见，实际无对应日志"
     )
+
+
+def test_entity_linker_follows_real_routing_store_manager_switch() -> None:
+    """真实 RoutingStoreManager 切换实体后端时，EntityLinkService 实时短路/恢复语义归并。"""
+    from jiuwen_memory.common.errors import UnsupportedCapabilityError
+    from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
+    from jiuwen_memory.config.routing import ActiveRouter, RoutingStoreManager
+    from jiuwen_memory.storage.entity_impl.in_memory_entity_store import (
+        InMemoryEntityStore as RealInMemoryEntityStore,
+    )
+    from jiuwen_memory.storage.store_manager_impl.composite_store_manager import (
+        CompositeStoreManager,
+    )
+
+    class _HashOnlyEntityStore(RealInMemoryEntityStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.search_calls = 0
+
+        @property
+        def supports_semantic_search(self) -> bool:
+            return False
+
+        def search(self, scope, query_vector, *, top_k, filters, shards=None):
+            _ = (scope, query_vector, top_k, filters, shards)
+            self.search_calls += 1
+            raise UnsupportedCapabilityError(
+                capability="vector_search",
+                value="hash_only",
+                component="_HashOnlyEntityStore",
+                message="hash-only test backend",
+            )
+
+    class _CountingEmbedder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            self.calls += 1
+            return [[1.0, 0.0] for _ in texts]
+
+    hash_only = _HashOnlyEntityStore()
+    semantic_store = RealInMemoryEntityStore()
+    cfg = DictConfigSource({"store_manager.active": "hash_only"})
+    routed_mgr = RoutingStoreManager(
+        ActiveRouter(
+            namespace="store_manager",
+            instances={
+                "hash_only": CompositeStoreManager(entity=hash_only),
+                "semantic": CompositeStoreManager(entity=semantic_store),
+            },
+            config_source=cfg,
+            default_name="hash_only",
+        )
+    )
+    embedder = _CountingEmbedder()
+    linker = EntityLinkService(
+        entity_store=routed_mgr.entity(),
+        embedder=embedder,  # type: ignore[arg-type]
+        admission_policy=EntityIndexAdmissionPolicy(),
+    )
+
+    # 1. 路由指向 hash-only：零次 embed，不触发 search
+    r1 = linker.link_memories([_make_unit("u1", "x", entities=["Alice", "Bob"])])
+    assert r1.inserted_count == 2 and r1.failed_count == 0
+    assert embedder.calls == 0 and hash_only.search_calls == 0
+
+    # 2. 动态切换至支持语义检索的后端：恢复 embed 并完成语义归并
+    cfg.put("store_manager.active", "semantic")
+    r2 = linker.link_memories([_make_unit("u2", "x", entities=["Carol"])])
+    assert r2.inserted_count == 1 and r2.failed_count == 0
+    assert embedder.calls == 1
+
+    r3 = linker.link_memories([_make_unit("u3", "x", entities=["Carol Alias"])])
+    assert r3.updated_count == 1 and r3.inserted_count == 0 and r3.failed_count == 0
+    assert embedder.calls == 2
+
+    # 3. 切回 hash-only：再次短路，零新增 embed
+    cfg.put("store_manager.active", "hash_only")
+    r4 = linker.link_memories([_make_unit("u4", "x", entities=["Dave"])])
+    assert r4.inserted_count == 1 and r4.failed_count == 0
+    assert embedder.calls == 2 and hash_only.search_calls == 0

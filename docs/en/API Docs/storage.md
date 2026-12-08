@@ -678,7 +678,7 @@ fs_store:
 
 | `target` | Implementation class | Function | Enabling parameter | Main optional parameters |
 |---|---|---|---|---|
-| `elasticsearch` | `ElasticsearchEntityStore` | Exact entity-hash lookup, reverse MemoryUnit association lookup, and batch mutation. | `hosts` or `endpoint`; if neither is set, the builder returns `None` and silently disables the entity path | `index`, `username`, `password`, `timeout`, `list_limit`, `number_of_shards`, `number_of_replicas`, `ssl_verify`, `ssl_ca_cert` |
+| `elasticsearch` | `ElasticsearchEntityStore` | Exact entity-hash lookup, reverse MemoryUnit association lookup, and batch mutation. | `hosts` or `endpoint`; if neither is set, the builder returns `None` and silently disables the entity path | `index`, `username`, `password`, `timeout`, `list_limit`, `number_of_shards`, `number_of_replicas`, `refresh_interval` (positive integer duration `ms`/`s`/`m`/`h`, shorter than `timeout`, defaults to ES `1s`; applied on index creation only, like shard/replica counts), `ssl_verify`, `ssl_ca_cert` |
 
 ```yaml
 globals:
