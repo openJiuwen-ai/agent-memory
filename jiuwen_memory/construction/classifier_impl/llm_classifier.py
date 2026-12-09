@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
+from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
 from jiuwen_memory.common.log import get_logger, metadata_for_log, redact_for_log
 from jiuwen_memory.common.type_def import ChatMessage, LifecycleState, MemoryTier, MemoryUnit
 from jiuwen_memory.construction.base import OperatorType
@@ -201,6 +202,12 @@ class LLMClassifier(Classifier):
             ChatMessage(role="user", content=user_text),
         ]
         response = self._call_llm_with_retry(messages)
+        if isinstance(self._llm, EchoLLM) and response == user_text:
+            logger.debug(
+                "LLMClassifier: skipping JSON parse for echoed prompt under EchoLLM (%d units)",
+                len(units),
+            )
+            return
         items = self._parse_response(response)
 
         matched = 0
