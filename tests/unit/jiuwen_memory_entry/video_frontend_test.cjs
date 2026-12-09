@@ -52,9 +52,17 @@ async function cancelWhilePreparing(stage) {
     },
     window:{addEventListener(name,fn){windowListeners[name]=fn;}}, memoryViewContext:()=>({view:stage==='cards-poll'?'video':'memories',mode:'text',filters:{lifecycle:'active'}}), URLSearchParams,
     $: id => byId[id], language: 'zh', browserReady: Promise.resolve(), sessionExpired: false,
+    portalSession:'test-tab-session',
+    expireSession(){context.sessionExpired=true;},
     setTimeout:stage==='cards-poll'?()=>0:setTimeout, clearTimeout,
     fetch: async (url, request) => {
       calls.push([url, request.method]);
+      assert.equal(request.headers['X-Memory-Portal-Session'],'test-tab-session',
+        'video JSON requests must carry the tab session token');
+      if(stage==='capabilities-401'&&url.endsWith('/capabilities'))
+        return {ok:false,status:401,json:async()=>({message:'video unavailable'})};
+      if(stage==='settings-401'&&url.endsWith('/settings'))
+        return {ok:false,status:401,json:async()=>({message:'expired'})};
       let data = url.endsWith('/capabilities') ? caps : {id: 'resource'};
       if(url.includes('/resources?'))data={count:cards.length,items:structuredClone(cards)};
       if(url.endsWith('/settings')){
@@ -73,11 +81,35 @@ async function cancelWhilePreparing(stage) {
       }
       return {ok: true, status: 200, json: async () => data};
     },
-    XMLHttpRequest: class { constructor() { uploads++; throw new Error('Cancelled upload started'); } },
+    XMLHttpRequest: class {
+      constructor() {
+        uploads++;
+        if(stage!=='upload-session')throw new Error('Cancelled upload started');
+        this.upload={};this.headers={};this.status=200;
+      }
+      open(){}
+      setRequestHeader(name,value){this.headers[name]=value;}
+      send(){
+        assert.equal(this.headers['X-Memory-Portal-Session'],'test-tab-session',
+          'binary video upload must carry the tab session token');
+        this.onload();
+      }
+    },
   });
   context.PortalVideoPreview = {loadImage:(image,path)=>{pictureLoads.push({image,path});},Scrubber: class {clear(){} detach(){} leave(){} isActive(){return false;} position(){return 0;} attach(){}}};
   vm.runInContext(source, context);
   await flush();
+  if(stage==='capabilities-401'){
+    assert.equal(context.sessionExpired,false,'optional probe must not expire the memory session');
+    assert.equal(byId['topic-video'].hidden,true,'unavailable video entry must be hidden');
+    assert.equal(elements.filter(x=>x.textContent==='＋ 添加视频').at(-1).hidden,true);
+    return;
+  }
+  if(stage==='settings-401'){
+    await byId['tab-settings'].events.click();await flush();
+    assert.equal(context.sessionExpired,true,'other video 401 responses still expire the session');
+    return;
+  }
   assert.equal(elements.find(x => x.id === 'all-video-resources').children[0].id, 'videos', 'video view must mount inside the unified memory warehouse');
   if (stage !== 'cards-poll') {
     assert.equal(elements.find(x => x.id === 'all-video-resources').hidden, true, 'all-memories view must not display video cards');
@@ -157,6 +189,9 @@ async function cancelWhilePreparing(stage) {
   file.files = [{name: 'cat.mp4', size: 4}]; file.onchange();
   const submit = elements.find(x => x.textContent === '上传视频');
   const cancel = elements.find(x => x.textContent === '取消');
+  if(stage==='upload-session'){
+    await submit.onclick();assert.equal(uploads,1);return;
+  }
   armed = true;
   const operation = submit.onclick();
   await flush();
@@ -172,6 +207,9 @@ async function cancelWhilePreparing(stage) {
 }
 
 (async () => {
+  await cancelWhilePreparing('capabilities-401');
+  await cancelWhilePreparing('settings-401');
+  await cancelWhilePreparing('upload-session');
   await cancelWhilePreparing('cards-poll');
   await cancelWhilePreparing('models-cold');
   await cancelWhilePreparing('models-configured');
