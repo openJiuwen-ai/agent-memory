@@ -18,6 +18,7 @@ dependencies = [
     "pyyaml>=6.0",
     "tzdata",
     "pywin32>=306; sys_platform == 'win32'",
+    "zstandard>=0.22",  # DSH 会话导入
 ]
 
 [project.scripts]
@@ -82,7 +83,6 @@ local = [
     "watchdog>=4.0",
     "sqlite-vec>=0.1",
     "pyyaml>=6",
-    "zstandard>=0.22",
 ]
 # 兼容已有的 pip install ".[mcp]" 命令，SDK 和 YAML 已随基础包安装。
 mcp = []

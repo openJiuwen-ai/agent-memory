@@ -72,9 +72,9 @@ curl -fsS "${portal_base_url}/portal/api/launch" \
 
 在固定个人身份的 HTTP Portal 侧边栏打开「Agent 接入」。扫描后选择一个客户端，客户端的 MCP 会读写这个 Portal 正在展示的记忆实例。页面会显示该实例的 HTTP 地址。
 
-列表中每个客户端实例占一行，包括 Codex、DSH 桌面版、DSH 终端版、DSH Web、Hermes、WorkBuddy 社区版和 WorkBuddy 企业版。WorkBuddy 两版分别安装、分别显示。扫描发现的 Hermes 命名配置也各占一行。
+列表中每个客户端实例占一行，包括 Codex、DSH 桌面版、DSH Web UI、Hermes、WorkBuddy 社区版和 WorkBuddy 企业版。WorkBuddy 两版分别安装、分别显示。扫描发现的 Hermes 命名配置也各占一行。
 
-Windows 上，装好 DSH 桌面版或 WorkBuddy 社区版后，即使还没打开过客户端，也可以点击「重新扫描」。Portal 根据本机安装信息识别客户端，无需匹配特定版本号。扫描不会创建文件；点击「接入」后，DSH 首次启动候选会创建缺失的桌面版 profile，WorkBuddy Community 会创建缺失的用户目录，然后写入 MCP 与 Skill 配置。DSH 的 `dsh-tui`、`web` 和 WorkBuddy Enterprise 不会因首次启动候选被代为创建。
+Windows 上，装好 DSH 桌面版或 WorkBuddy 社区版后，即使还没打开过客户端，也可以点击「重新扫描」。Portal 根据本机安装信息识别客户端，无需匹配特定版本号。扫描不会创建文件；点击「接入」后，DSH 首次启动候选会创建缺失的桌面版 profile，WorkBuddy Community 会创建缺失的用户目录，然后写入 MCP 与 Skill 配置。DSH 的 `web` profile 和 WorkBuddy 企业版目录由各自客户端初始化。
 
 通过 HTTP Portal 接入时，客户端配置记录当前 HTTP 地址和安装凭据目录。通过本机常驻服务接入时，客户端配置记录本机服务目录。如果旧安装使用自定义目录，请在启动客户端和验证连接的环境中将 `JIUWEN_MEMORY_HOME` 设为该目录。Codex 启用本机钩子时也需在其进程环境中设置这个变量。
 
@@ -87,6 +87,15 @@ Windows 上，装好 DSH 桌面版或 WorkBuddy 社区版后，即使还没打�
 如果操作超时，点「重新扫描」查看哪些客户端已接入。出现同名配置冲突时，先核对该客户端的配置，再决定是否重试。
 
 HTTP Portal 支持手动及自动接入和 MCP 记忆读写。通过 `jiuwen-memory portal` 打开本机常驻服务的管理页时，还可使用对应的本机钩子。进程内 SDK Portal 可以查看支持清单。
+
+## 导入第三方 Agent 的历史记忆
+
+1. 在支持导入的本机个人 HTTP Portal 打开「Agent 接入」，在已接入的客户端一行点「导入历史记忆」。
+2. 核对来源路径，按客户端支持情况选择「导入已有记忆」或「从历史对话提取记忆」。历史对话需要单独勾选。可展开已有记忆查看并选择用户画像、记忆日志等内容。
+3. 点击「授权读取并预览」，检查待导入数量和可能使用的处理服务，再点击「确认导入」。记忆写入当前记忆库，原客户端文件保留。
+4. 关闭弹窗后，可在「Agent 接入」看进行中的任务进度。打开该客户端的「导入历史记忆」可查看上次结果和明细，按提示重试失败项或重新提取历史对话。普通重复导入会跳过仍有效的已处理来源，并补导新增或变化的内容。
+
+DSH 支持从桌面版和 Web UI 的官方会话来源提取。社区 `dsh-tui` 的旧配置和凭据由原安装保留，Portal 不显示该客户端，也不读取该插件独立保存的会话。
 
 ## 查看和管理记忆
 

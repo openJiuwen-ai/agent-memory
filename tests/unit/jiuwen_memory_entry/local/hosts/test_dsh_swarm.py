@@ -48,7 +48,7 @@ def test_dsh_merge_installs_into_all_supported_profiles_and_verifies(tmp_path, m
     entries = DshWriter.merge(INSTALL)
     assert entries and DshWriter.verify(INSTALL)
     assert any("desktop" in " ".join(args) for args in commands)
-    assert any("dsh-tui" in " ".join(args) for args in commands)
+    assert all("dsh-tui" not in args for args in commands)
     assert any("web" in " ".join(args) for args in commands)
 
 
@@ -304,7 +304,7 @@ def test_dsh_rollback_cleans_side_effects_after_marker_restore(tmp_path, monkeyp
         "added_profiles": [],
     }
     before = json.dumps({"installations": {"dsh-1": previous}}, indent=2) + "\n"
-    path.write_text(before, encoding="utf-8")
+    path.write_text(before, encoding="utf-8", newline="")
     installed = {
         "install_id": "dsh-1",
         "profiles": ["desktop", "web"],
@@ -312,7 +312,7 @@ def test_dsh_rollback_cleans_side_effects_after_marker_restore(tmp_path, monkeyp
     }
     after = json.dumps({"installations": {"dsh-1": installed}}, indent=2) + "\n"
     snapshot = FileSnapshot(path, before, after)
-    path.write_text(after, encoding="utf-8")
+    path.write_text(after, encoding="utf-8", newline="")
     calls = []
     monkeypatch.setattr(
         "subprocess.run",

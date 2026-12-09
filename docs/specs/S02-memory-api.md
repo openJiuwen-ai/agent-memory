@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-06 |
+| 最近一次修订日期 | 2026-12-08 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -256,7 +256,38 @@ SDK 和 HTTP 共用定位顺序，优先使用文档根目录，其次使用实�
 
 每张卡有 `host`、`variant`、`status`、`found`、`hooks` 与服务端解析的 `target`。同名实例可带 `label` 区分。已接入且开启钩子的 Codex 还返回 `capture`。状态为 `unscanned`、`missing`、`available`、`unverified`、`connected`、`failed` 或 `disconnected`。`available` 表示已发现可配置的客户端。`connected` 表示上次接入或验证已完成握手并列出记忆读写工具。`unverified` 表示既有安装尚无验证记录。`failed` 卡片的 `issue` 说明失败原因。有 `verify_target` 的记录支持原位验证，共享安装可共用此值，单独断开的 `target` 仍为空。首次接入检查失败时，可使用扫描目标重试接入。扫描、接入和验证可以返回 `busy: true`，页面随后通过 `status` 读取结果。接入和验证核对客户端当前配置目录。断开核对安装记录并清理该记录指向的原目录。目标已失效时返回 `target_changed`。单次扫描、接入和验证均不授予定期扫描权限。
 
+DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web UI。历史安装覆盖多个 profile 时，卡片仍保留共享安装的断开限制。支持的卡片可附带 `import_target`，其值为用于历史导入与批次查询的共享安装 ID。同一共享安装只在一张卡片返回该字段。
+
 接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。同名宿主配置已被占用或编辑时返回 `connect_failed:<host>:host_config_conflict`。
+
+#### 第三方 Agent 历史记忆导入
+
+固定个人 HTTP Portal 提供浏览器专用 `POST /v1/agent_import`。接口要求当前个人管理会话及本机回环访问。请求使用已接入卡片的 `install_id`；服务端决定来源目录和目标范围。管理会话的 `agent_connections` 状态附带 `history_import` 及按安装标识索引的 `import_jobs`。
+
+| `action` | 请求附加字段 | 结果 |
+|---|---|---|
+| `options` | 无 | `source_id`、可读取的 `roots` 和 `types`、数据去向 `egress`、最近一次 `job` |
+| `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一 | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation` |
+| `apply` | `plan_id` | `job`；重复确认返回同一任务 |
+| `status` | 可选 `job_id` | `job`；省略时查询当前安装最近一次任务 |
+
+预览计划有有效期，只可用于原安装、授权与写入范围。预览不保存或变更同步授权。`apply` 校验安装快照与数据去向后保存授权并启动任务，启动前的冲突返回 409。后台复核发现来源或数据去向变化时，任务置为 `changed`，上次实际导入记录仍可查询。任务还可处于 `running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`state`、`started_at` 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、`unprocessed`、`truncated`。
+
+候选抽取阶段发生模型服务错误或超时，且可以确认派生记忆尚未提交时，条目计入 `failed`，用户可重新预览并确认导入。`unconfirmed` 计入写入结果无法核实的来源条目，包括因历史写入结果未知而暂停重试的选中条目。正常写入中的条目仍计入 `unprocessed`。其他符合条件的条目仍可预览和导入。
+
+批次进度中的 `processed` 是本次计划内已有处理结果的条目数，包含失败和本批次写入结果未知的条目。`processed` 与 `unprocessed` 合计为本次计划条目数。
+
+`retry_job_id` 仅可以引用当前安装最近一次 `partial` 或 `interrupted` 批次。重试计划使用现有授权，只纳入该批次中仍可重试且源摘要未变化的条目。原批次未记录数据去向或数据去向已变化时，`retry_requires_confirmation` 为真，Portal 提示重新确认。新批次的 `retryable` 为已确认可重试的来源条目数，`created_memories` 为账本能确认由该批次新建的去重记忆单元数。两者独立于来源条目计数，旧记录可能没有这些字段。
+
+对于账本已提交且摘要相同的来源条目，预览会在原写入范围内核对输出。已有任一可读取输出时计入 `already_imported`，包括已遗忘或被替代的记录。已记录的输出全部确认不存在时计入 `added`。目标查询失败时计入 `failed`。确认时重新核对目标输出，待写入集合变化时任务进入 `changed`。
+
+历史会话已处理但没有记忆输出时，`previously_without_output` 记录预览时已处理的来源条目，`without_output` 记录本次任务处理完成的来源条目。这两项与 `already_imported` 和本次有输出的 `added`、`updated` 分开。来源内容变化后，普通预览可重新纳入该条目。
+
+对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。
+
+同一 HTTP 服务只执行一个导入任务。已有任务运行时，新的 `preview`、`apply` 或针对同一安装的断开请求返回 HTTP 409 和 `AgentImportBusyError`。对已创建批次的重复 `apply` 仍返回已有任务。未选中的来源类型不参与预览问题统计。
+
+Hermes 的 `roots` 可以包含同一 profile 下的 `memories/` 和单独的 `state.db` 文件。只有发现该 profile 的会话数据库时，`types` 才包含 `session_turn`，用户需显式选择此类型后才会读取会话。
 
 管理操作超过总时限时，服务回收工作进程并解除 `busy`，返回 `worker_timeout`。客户端可重新扫描以确认批量操作中各项的状态。工作进程异常退出时返回 `worker_failed`。CLI 管理链接保存的客户端目录设置不可用时返回 `operator_homes_unavailable`，重新运行 `jiuwen-memory portal` 可刷新设置。
 
@@ -804,6 +835,7 @@ target。调用方还必须在配置中显式选择 Schema Extractor 和 Schema 
   返回新派生单元，只有 UPDATE/NOOP 时合法返回空列表。
 - **缺省 / 非 `"true"`（infer=false）**：原文经 `classifier.classify` 打 tier+tags（纯 LLM 抽取 episodic/semantic/procedural + 1-3 个 tags）→ 落盘 `/memory/{id}` + 建索引。classifier 未注入时跳过（tier 保持 EPISODIC 默认，向后兼容）。返回原始单元列表。
 - **evolver 缺失**：`infer="true"` 但装配未注入 `Evolver` 时 Engine 抛 `RuntimeError`——装配问题暴露而非静默降级。默认装配 `evolver: orchestrating` 总是注入。
+- **候选生成失败**：普通和动态写入在生成候选时遇到模型超时或服务错误时，`LLMTimeoutError` 和 `LLMServiceError` 的 `during_extraction=True` 表示本次抽取尚未提交派生记忆。此时原始上下文可能已保留。HTTP 状态码与错误名称沿用对应模型错误契约。
 
 ##### procedural 开关（add 的过程记忆抽取）
 

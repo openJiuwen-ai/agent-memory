@@ -31,7 +31,7 @@ from jiuwen_memory_entry.local.hosts import (
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text
 from jiuwen_memory_entry.local.locks import file_lock
 
-PROFILES = ("desktop", "dsh-tui", "web")
+PROFILES = ("desktop", "web")
 PACKAGE = "@jiuwen/dsh-memory"
 MCP_PLUGIN = "@deepseek-ai/dsh-mcp-client"
 

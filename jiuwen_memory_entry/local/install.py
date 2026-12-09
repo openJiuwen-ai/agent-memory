@@ -24,7 +24,6 @@ from jiuwen_memory.api import (
     Role,
     Scope,
     ValidationError,
-    covers_owner,
     issue_token,
     token_digest,
 )
@@ -149,7 +148,9 @@ def covered_instances(install: Installation) -> tuple[InstanceRef, ...]:
     """Instances covered by the install, including early shared DSH records."""
     ref = install_instance_ref(install)
     if install.host == "dsh" and ref.profile in {"", "default"}:
-        profiles = HOSTS["dsh"].variants
+        supported = HOSTS["dsh"].variants
+        # Keep explicitly recorded legacy siblings in the same install for safe removal.
+        profiles = (*supported, "dsh-tui")
         recorded = set(install.disconnected_profiles)
         for entry in install.entries:
             value = entry.get("value")
@@ -161,7 +162,7 @@ def covered_instances(install: Installation) -> tuple[InstanceRef, ...]:
         if not recorded and install.state == STATE_DISCONNECTED:
             return ()
         # Older live shared records lack per-profile entries.
-        covered = [name for name in profiles if name in recorded] or profiles
+        covered = [name for name in profiles if name in recorded] or supported
         return tuple(replace(ref, profile=name) for name in covered)
     return (ref,)
 
@@ -853,6 +854,8 @@ def connect(
     locks = ExitStack()
     try:
         host_spec = HOSTS[host]
+        if host == "dsh" and profile not in {"", "default", *host_spec.variants}:
+            raise ValidationError("DSH supports only the desktop and web profiles")
         detected = host_spec.instance(
             profile=profile, edition=edition, scope=scope, project_root=project_root
         )
@@ -961,7 +964,10 @@ def connect(
             home, install,
             state=STATE_CONNECTED,
             mcp_check=VERIFIED if host_spec.probe else "",
-            entries=[_entry_record(entry) for entry in entries] if write_host_config else install.entries,
+            entries=(
+                [_entry_record(entry) for entry in entries]
+                if write_host_config else install.entries
+            ),
         )
         message = f"connected {host}; service on port {status.get('port', discovery.port)}"
         if takeover_note:
@@ -1525,7 +1531,9 @@ def set_sync_policy(
         return updated
 
 
-def set_sync_grant(home: MemoryHome, install_id: str, grant) -> Installation:
+def set_sync_grant(
+    home: MemoryHome, install_id: str, grant, *, expected: Installation | None = None,
+) -> Installation:
     with _settings_lock(home), file_lock(
         home.installs_dir / install_id / "grant.lock",
         timeout=10.0,
@@ -1534,6 +1542,8 @@ def set_sync_grant(home: MemoryHome, install_id: str, grant) -> Installation:
         install = _load_install(home, install_id)
         if install is None:
             raise ValidationError(f"unknown install: {install_id}")
+        if expected is not None and install != expected:
+            raise ConflictError(message="Agent installation changed; refresh its import options")
         updated = replace(install, sync=grant.as_dict())
         _write_record(home, updated)
         return updated

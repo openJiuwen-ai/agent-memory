@@ -98,9 +98,9 @@ Request a new link each time you mount the iframe.
 
 Open **Agent connections** in the sidebar of your personal HTTP Portal. Scan for clients and select a client to connect. Its MCP tools read and write to the memory instance that currently serves the Portal. The page displays the target HTTP address.
 
-The list shows one row per client instance, including Codex, DSH Desktop, DSH Terminal, DSH Web, Hermes, WorkBuddy Community and WorkBuddy Enterprise. WorkBuddy editions are installed and displayed separately. Each discovered named Hermes profile also gets its own row.
+The list shows one row per client instance, including Codex, DSH Desktop, DSH Web UI, Hermes, WorkBuddy Community and WorkBuddy Enterprise. WorkBuddy editions are installed and displayed separately. Each discovered named Hermes profile also gets its own row.
 
-On Windows, select **Scan again** after installing DSH Desktop or WorkBuddy Community, even before you first open the client. Portal identifies the installation without requiring a specific version number. Scanning does not create files. When you select **Connect**, a first-launch DSH Desktop candidate creates the missing desktop profile, and WorkBuddy Community creates its missing user directory before writing MCP and Skill configuration. Portal does not create missing DSH `dsh-tui` or `web` profiles, or a WorkBuddy Enterprise directory.
+On Windows, select **Scan again** after installing DSH Desktop or WorkBuddy Community, even before you first open the client. Portal identifies the installation without requiring a specific version number. Scanning does not create files. When you select **Connect**, a first-launch DSH Desktop candidate creates the missing desktop profile, and WorkBuddy Community creates its missing user directory before writing MCP and Skill configuration. DSH Web UI and WorkBuddy Enterprise initialize their own configuration directories.
 
 HTTP Portal connections record the current HTTP address and the installation credential directory in the client configuration. Connections from the resident service record its service directory. If an older installation uses a custom directory, set `JIUWEN_MEMORY_HOME` to that directory in both the client and verification environments. Local Codex hooks also use this environment variable to locate a custom directory.
 
@@ -113,6 +113,15 @@ HTTP Portal connections record the current HTTP address and the installation cre
 Disconnect removes entries that still match the installation record and identifies changes kept on disk. If an operation times out, scan again to see which clients connected. If a name conflicts with an existing entry, check that client’s configuration before retrying.
 
 The HTTP Portal supports both manual and scheduled connections for MCP memory reads and writes. The resident service management page, opened with `jiuwen-memory portal`, also supports local client hooks. In-process SDK Portals display the supported client catalog.
+
+## Import historical memories from an Agent
+
+1. Open **Agent connections** in a local personal HTTP Portal that supports imports. Select **Import historical memories** on a connected client's row.
+2. Review the source paths and choose **Import existing memories** or **Extract memories from chat history**, as available. Select chat history explicitly. Expand the existing memory options to select items such as user profiles or memory logs.
+3. Select **Allow reading and preview**, review the counts and any listed processing services, then select **Confirm import**. The import writes to the current memory library and preserves the original client files.
+4. After closing the dialog, follow the running task in **Agent connections**. Open the same client's import dialog to see its last result and details, retry available failures, or extract conversations again when offered. A standard repeat import skips processed source items with existing results and picks up new or changed items.
+
+DSH imports conversations from the official Desktop and Web UI session source. Existing community `dsh-tui` configurations and credentials remain with their original installation. Portal keeps that client and its separate conversation storage outside the import workflow.
 
 ## View and manage memories
 

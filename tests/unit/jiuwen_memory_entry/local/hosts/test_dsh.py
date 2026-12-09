@@ -200,11 +200,11 @@ def test_default_merge_covers_every_existing_supported_profile(tmp_path, monkeyp
 
     assert {entry.value["profile"] for entry in entries} == {
         "desktop",
-        "dsh-tui",
         "web",
     }
     assert writer.verify(install)
-    for name in ("desktop", "dsh-tui", "web"):
+    assert not (tmp_path / "profiles/dsh-tui/cordis.patch.yml").exists()
+    for name in ("desktop", "web"):
         data = yaml.safe_load(
             (tmp_path / "profiles" / name / "cordis.patch.yml").read_text()
         )

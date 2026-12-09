@@ -6,6 +6,7 @@ from pathlib import Path
 
 from jiuwen_memory.api import (
     AuthenticationError,
+    ConflictError,
     LocalTokenStore,
     Role,
     Scope,
@@ -32,11 +33,15 @@ from jiuwen_memory_entry.local.install import (
     step_hosts,
     step_install_id,
 )
-from jiuwen_memory_entry.local.locks import private_directory
+from jiuwen_memory_entry.local.locks import acquire_file_lock, private_directory, release_file_lock
 from jiuwen_memory_entry.local.mcp_check import VERIFIED, BridgeCheckError
 from jiuwen_memory_entry.local.scan import _installs
 
 MCP_ROUTE = "/portal/agent-mcp/"
+
+
+class AgentImportBusyError(ConflictError):
+    """An active Agent import conflicts with the requested operation."""
 
 
 @dataclass(frozen=True)
@@ -46,6 +51,11 @@ class HttpAgentTarget:
     port: int
     owner: Scope
     host: str = "127.0.0.1"
+    write_scope: Scope | None = None
+
+    @property
+    def memory_scope(self) -> Scope:
+        return self.write_scope if self.write_scope is not None else self.owner
 
     @property
     def origin(self) -> str:
@@ -76,6 +86,20 @@ class HttpAgentTarget:
             finally:
                 tokens.close()
         raise AuthenticationError("Agent installation credential is invalid")
+
+    def installation_active(self, home: MemoryHome, install_id: str) -> bool:
+        token_path = _install_dir(home, install_id) / "token"
+        if not (token_path.is_file() and self._db(home).is_file()):
+            return False
+        token = token_path.read_text(encoding="utf-8").strip()
+        tokens = LocalTokenStore(str(self._db(home)))
+        try:
+            auth = tokens.resolve(token)
+            return auth is not None and auth.actor == self.owner and (
+                tokens.install_for_digest(auth.credential_id) == install_id
+            )
+        finally:
+            tokens.close()
 
     @staticmethod
     def prepare_home(home: MemoryHome) -> None:
@@ -157,9 +181,20 @@ class HttpAgentTarget:
         install = _load_install(home, install_id)
         if install is None:
             raise ValidationError("unknown HTTP Agent installation")
-        tokens = LocalTokenStore(str(self._db(home)))
+        # The import holds this lock across the whole scan, including the write boundary.
         try:
-            tokens.revoke(install.install_id)
+            lock = acquire_file_lock(
+                _install_dir(home, install_id) / "sync.lock", timeout=0,
+                conflict_message="an import is running for this Agent",
+            )
+        except ConflictError as exc:
+            raise AgentImportBusyError() from exc
+        try:
+            tokens = LocalTokenStore(str(self._db(home)))
+            try:
+                tokens.revoke(install.install_id)
+            finally:
+                tokens.close()
+            return finish_disconnect(home, install, http_url=self.url)
         finally:
-            tokens.close()
-        return finish_disconnect(home, install, http_url=self.url)
+            release_file_lock(lock)

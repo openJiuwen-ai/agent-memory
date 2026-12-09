@@ -60,11 +60,22 @@ class LedgerRow:
 
 
 class SyncLedger:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
         self.path = Path(path)
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._lock = threading.Lock()
+        if read_only:
+            if self.path.is_file():
+                self._conn = sqlite3.connect(
+                    self.path.absolute().as_uri() + "?mode=ro", uri=True, check_same_thread=False,
+                )
+            else:
+                self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+                self._conn.executescript(_TABLES)
+                self._conn.execute(_TABLE)
+                self._conn.execute("PRAGMA query_only=ON")
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         with self._lock, self._conn:
             self._conn.executescript(_TABLES)
             self._conn.execute(_TABLE)

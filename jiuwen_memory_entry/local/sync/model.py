@@ -65,6 +65,8 @@ class ScanResult:
     items: list[ImportItem] = field(default_factory=list)
     complete: dict[RangeKey, bool] = field(default_factory=dict)
     skipped: list[tuple[str, str]] = field(default_factory=list)
+    # Source entries that still exist but only qualify for retaining legacy outputs.
+    retained_items: set[tuple[str, ItemId]] = field(default_factory=set)
 
 
 @dataclass
@@ -79,6 +81,15 @@ class SyncReport:
     writes: dict[str, str] = field(default_factory=dict)
     deletes: set[str] = field(default_factory=set)
     plan_id: str = ""
+    already_imported: int = 0
+    previously_without_output: int = 0
+    processed_sessions_with_output: int = 0
+    pending: dict[str, str] = field(default_factory=dict)
+    replacements: set[str] = field(default_factory=set)
+    read_issues: tuple[str, ...] = ()
+    unconfirmed: int = 0
+    unconfirmed_writes: list[tuple[str, str]] = field(default_factory=list)
+    blocked: int = 0
 
     def as_dict(self) -> dict:
         return {
@@ -86,7 +97,8 @@ class SyncReport:
             "updated": self.updated,
             "skipped": self.skipped,
             "deleted_in_source": list(self.deleted_in_source),
-            "failed": [list(item) for item in self.failed],
+            # The local sync protocol historically includes uncertain writes in this list.
+            "failed": [list(item) for item in (*self.failed, *self.unconfirmed_writes)],
             "truncated": list(self.truncated),
             "unrecognized": self.unrecognized,
             "deletes": sorted(self.deletes),

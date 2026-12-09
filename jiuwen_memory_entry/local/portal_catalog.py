@@ -155,6 +155,8 @@ def client_cards(
             continue
         seen.add(key)
         variant = _variant(host, instance)
+        if host == "dsh" and variant not in HOSTS[host].variants:
+            continue
         rows = groups.setdefault((host, variant), [])
         ref = InstanceRef(host, **instance)
         matches = [(i, known) for i, known in installed if known.matches(ref)]
@@ -185,6 +187,8 @@ def client_cards(
     for install, ref in installed:
         if install.host in scannable and (install.install_id, ref) not in placed:
             variant = _variant(install.host, asdict(ref))
+            if install.host == "dsh" and variant not in HOSTS[install.host].variants:
+                continue
             groups.setdefault((install.host, variant), []).append(
                 installed_card(install, variant, False)
             )
@@ -193,9 +197,14 @@ def client_cards(
         if len(rows) == 1:
             rows[0].pop("label")
         clients.extend(rows or [card(host, variant)])
-    linked = Counter(c["verify_target"] for c in clients if "verify_target" in c)
+    linked = Counter(install.install_id for install, _ in installed)
+    shared_imports = set()
     for client in clients:
         if linked[client["target"]] > 1:
             # Revoking a shared legacy token would disconnect all of its profiles.
+            install_id = client["target"]
+            if client["host"] == "dsh" and install_id not in shared_imports:
+                client["import_target"] = install_id
+                shared_imports.add(install_id)
             client["target"] = None
     return clients

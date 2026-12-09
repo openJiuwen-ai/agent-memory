@@ -156,4 +156,4 @@ def test_sync_frozen_plan_rejects_changed_source(sync_home):
     assert status == 409, changed
     status, fresh = client.post("/local/sync", {"dry_run": True})
     assert status == 200, fresh
-    assert fresh["added"] == 3, fresh
+    assert fresh["added"] == 2, fresh
