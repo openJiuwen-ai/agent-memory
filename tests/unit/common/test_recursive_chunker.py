@@ -283,7 +283,7 @@ def test_overlap_respects_chunk_size_budget():
         assert len(c.text) <= 100
         assert c.token_count == len(c.text)
         assert c.token_count <= 100
-        assert text[c.start : c.end] == c.text
+        assert text[c.start:c.end] == c.text
     # 完整覆盖三段内容且相邻 chunk 之间仍保留有效重叠
     assert "A" * 90 in chunks[0].text
     assert "B" * 90 in chunks[1].text
@@ -301,7 +301,7 @@ def test_overlap_zero_does_not_repeat_splits():
     assert len(chunks) == 3
     for c in chunks:
         assert len(c.text) <= 100
-        assert text[c.start : c.end] == c.text
+        assert text[c.start:c.end] == c.text
     assert chunks[0].end == chunks[1].start
     assert chunks[1].end == chunks[2].start
 
@@ -316,7 +316,7 @@ def test_overlap_ge_chunk_size_still_bounds_and_advances():
     for idx, c in enumerate(chunks):
         assert len(c.text) <= 50
         assert c.token_count <= 50
-        assert text[c.start : c.end] == c.text
+        assert text[c.start:c.end] == c.text
         if idx > 0:
             assert c.end > chunks[idx - 1].end
 
@@ -332,7 +332,7 @@ def test_hard_split_long_text_without_separators():
     assert chunks[-1].end == len(text)
     for idx, c in enumerate(chunks):
         assert len(c.text) <= 100
-        assert text[c.start : c.end] == c.text
+        assert text[c.start:c.end] == c.text
         if idx > 0:
             assert c.start < chunks[idx - 1].end
             assert c.end > chunks[idx - 1].end
@@ -346,4 +346,4 @@ def test_merge_small_does_not_exceed_chunk_size():
 
     for c in chunks:
         assert len(c.text) <= 100
-        assert text[c.start : c.end] == c.text
+        assert text[c.start:c.end] == c.text
