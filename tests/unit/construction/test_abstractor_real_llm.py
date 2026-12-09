@@ -80,7 +80,7 @@ def test_consolidate_products_follow_custom_business_rule():
     with Factory.observe_builds(built.append):
         kernel = _build_kernel(config=Config.from_dict(config))
     try:
-        evolvers = [value for value in built if type(value) is OrchestratingEvolver]
+        evolvers = [value for value in built if isinstance(value, OrchestratingEvolver)]
         assert evolvers, "默认演进器装配为 orchestrating"
         result = evolvers[0].evolve(units, EvolveMode.CONSOLIDATE)
     finally:

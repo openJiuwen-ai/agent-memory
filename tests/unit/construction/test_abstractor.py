@@ -232,7 +232,7 @@ def test_abstractor_assembly_wires_custom_prompt_from_config():
         )
     try:
         abstractors = [value for value in built if isinstance(value, LLMAbstractor)]
-        evolvers = [value for value in built if type(value) is OrchestratingEvolver]
+        evolvers = [value for value in built if isinstance(value, OrchestratingEvolver)]
         assert abstractors, "默认抽象器按配置装配成 llm"
         registry = private(abstractors[0], "_prompts")
         assert registry.get(PHASE_ABSTRACT, "default") == _CUSTOM_PROMPT
