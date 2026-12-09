@@ -1,0 +1,305 @@
+"""Task memory through authenticated HTTP and SDK Portal browser sessions."""
+
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict
+from http.server import ThreadingHTTPServer
+from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from jiuwen_memory.api import (
+    ContinuityWrite,
+    Scope,
+    TaskRequest,
+    assemble_runtime,
+    internal_context,
+)
+from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.type_def.continuity import MemoryRef
+from jiuwen_memory.config import Config
+from jiuwen_memory_entry.core.profiles import Config as ServerConfig
+from jiuwen_memory_entry.http_server.__main__ import HttpServer
+from jiuwen_memory_entry.portal.hosting import start_portal
+from jiuwen_memory_entry.portal.shared import SharedPortalHandle, SharedPortalLocation
+from tests.integration.portal.test_document_portal import Browser, requires_shared_portal
+from tests.integration.portal.test_shared_sdk_portal import sdk_config
+from tests.support.scoped_authenticator import ScopedAuthenticator
+
+pytestmark = pytest.mark.integration
+SPACE = Scope(org="demo", space="role-project")
+OWNER = Scope(org="demo", user="owner")
+
+
+@pytest.fixture
+def tasks_runtime(tmp_path):
+    config = sdk_config(tmp_path)
+    config["globals"]["continuity_connectors"] = {
+        "codex": {"actor": asdict(OWNER), "projects": [SPACE.space], "enabled": True},
+    }
+    runtime = assemble_runtime(config=Config.from_dict(config))
+    security = internal_context(ScopedAuthenticator(OWNER, role=Role.ROOT))
+    try:
+        yield runtime, security
+    finally:
+        runtime.close()
+
+
+def create_tasks(api, security):
+    task = api.continuity_task(
+        SPACE, TaskRequest("create", "calculator", title="Web Calculator",
+                           description="Calculator handoff"),
+        security=security,
+    )
+    task_id = task["task_id"]
+    bind = api.continuity_task(
+        SPACE, TaskRequest(
+            "bind", "bind", task_id, task["revision"], connector_id="codex", context_id="c1",
+        ),
+        security=security,
+    )
+    binding = bind["task"]["bindings"][0]["binding_id"]
+    for index in range(2):
+        api.add(
+            f"Verify keyboard support {index}", SPACE, security=security,
+            continuity=ContinuityWrite(task_id, binding, str(index)),
+        )
+    unit, = api.add("Record validation passed", SPACE, security=security)
+    closed = api.continuity_task(
+        SPACE,
+        TaskRequest("create", "done", title="Previous task", background=[MemoryRef.of(unit)]),
+        security=security,
+    )
+    api.continuity_task(
+        SPACE, TaskRequest("close", "close", closed["task_id"], closed["revision"]),
+        security=security,
+    )
+    return task_id, closed["task_id"]
+
+
+@contextmanager
+def http_portal(runtime):
+    host = HttpServer(
+        ServerConfig(settings={"http": {"portal_task_space": SPACE.space}}), runtime,
+        SimpleNamespace(authenticator=ScopedAuthenticator(OWNER, role=Role.ROOT)),
+    )
+    host.portal_enabled = True
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), host.handler_cls())
+    thread = Thread(target=httpd.serve_forever)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_port}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join()
+
+
+def check_task_views(browser, task_id, closed_id):
+    status, page = browser.call("task_memory_catalog", {})
+    assert status == 200, page
+    assert page["status_counts"] == {"all": 2, "open": 1, "closed": 1}
+    assert page["tasks"]["count"] == 2
+    status, page = browser.call("task_memory_catalog", {"state": "closed", "query": closed_id})
+    assert status == 200
+    assert [task["task_id"] for task in page["tasks"]["items"]] == [closed_id]
+
+    status, page = browser.call(
+        "task_memory_catalog", {"query": "keyboard", "search_records": True, "limit": 1},
+    )
+    assert status == 200
+    assert page["tasks"]["count"] == 0 and page["record_hits"]["count"] == 2
+    newest = page["record_hits"]["items"][0]
+    cursor = page["record_hits"]["next_cursor"]
+    status, page = browser.call(
+        "task_memory_catalog",
+        {"query": "keyboard", "search_records": True, "limit": 1, "record_cursor": cursor},
+    )
+    assert status == 200
+    target = page["record_hits"]["items"][0]
+    assert target["task_id"] == task_id
+    with_focus = {"task_id": task_id, "limit": 1, "focus_record_key": target["record_key"]}
+    status, page = browser.call("task_memory_records", with_focus)
+    assert status == 200
+    assert page["items"][0]["record_key"] == target["record_key"]
+    assert page["source_count"] == 1 and page["memory_count"] == 2
+    assert page["source_facets"] == [{"key": "Codex", "label": "Codex", "count": 2}]
+    assert "content" not in page["items"][0]
+    status, second = browser.call(
+        "task_memory_records", {**with_focus, "focus_record_key": newest["record_key"]},
+    )
+    assert status == 200 and second["start"] == 1
+    assert second["items"][0]["record_key"] == newest["record_key"]
+
+    detail = {"task_id": task_id, "record_key": target["record_key"]}
+    status, record = browser.call("task_memory_record", detail)
+    assert status == 200 and "Verify keyboard support" in record["content"]
+    status, _ = browser.call("task_memory_record", {**detail, "task_id": closed_id})
+    assert status == 404
+    status, _ = browser.call("task_memory_catalog", {"scope": asdict(SPACE)})
+    assert status == 400
+    status, _ = browser.call("continuity_task", {"operation": "close"})
+    assert status == 404
+
+
+def test_task_memory_http_browser_session(tasks_runtime):
+    import httpx
+
+    runtime, security = tasks_runtime
+    task_id, closed_id = create_tasks(runtime.api, security)
+    with http_portal(runtime) as origin, httpx.Client(base_url=origin, trust_env=False) as client:
+        assert client.post("/v1/task_memory_catalog", json={}).status_code == 404
+        assert client.post("/v1/task_memory_catalog", json={}, headers={
+            "Origin": origin, "X-Memory-Portal-Browser": "1",
+        }).status_code == 401
+        response = client.post("/portal/api/launch", json={}, headers={"Origin": origin})
+        assert response.status_code == 200, response.text
+        browser = Browser(response.json()["portal_url"])
+        assert "X-Memory-Portal-Session" in browser.headers
+        second_launch = client.post(
+            "/portal/api/launch", json={}, headers={"Origin": origin},
+        )
+        assert second_launch.status_code == 200
+        second = Browser(second_launch.json()["portal_url"], opener=browser.opener)
+        assert second.headers != browser.headers
+        assert second.call("task_memory_catalog", {})[1]["status_counts"]["all"] == 2
+        assert browser.call("task_memory_catalog", {}, origin="https://invalid.example")[0] == 404
+        assert client.get("/portal/task_memory.js").status_code == 200
+        check_task_views(browser, task_id, closed_id)
+        browser.headers.clear()
+        assert browser.call("task_memory_catalog", {})[0] == 401
+
+
+def test_task_memory_sdk_browser_session(tasks_runtime):
+    runtime, security = tasks_runtime
+    task_id, closed_id = create_tasks(runtime.api, security)
+    handle = start_portal(runtime, security_provider=lambda: security)
+    try:
+        unbound = Browser(handle.launch_url(write_scope=SPACE))
+        assert unbound.call("task_memory_catalog", {}) == (
+            200, {"available": False, "reason": "space_unbound"},
+        )
+        browser = Browser(handle.launch_url(task_space=SPACE.space), opener=unbound.opener)
+        other = Scope(org=SPACE.org, space="other-space")
+        other_task = runtime.api.continuity_task(
+            other, TaskRequest("create", "other", title="Other task"), security=security,
+        )
+        second = Browser(handle.launch_url(task_space=other.space), opener=browser.opener)
+        status, page = second.call("task_memory_catalog", {})
+        assert status == 200
+        assert [item["task_id"] for item in page["tasks"]["items"]] == [other_task["task_id"]]
+        check_task_views(browser, task_id, closed_id)
+    finally:
+        handle.close()
+
+
+def test_task_memory_exact_reads_bypass_bulk_budgets(tasks_runtime, monkeypatch):
+    from jiuwen_memory.control.continuity_impl import task_memory
+
+    runtime, security = tasks_runtime
+    api = runtime.api
+    task_id, closed_id = create_tasks(api, security)
+    key = api.continuity_read_task_records(SPACE, task_id, security=security).records[0].key
+    for index in range(499):
+        api.continuity_task(
+            SPACE, TaskRequest("create", f"other-{index}", title=f"Other task {index}"),
+            security=security,
+        )
+    monkeypatch.setattr(task_memory, "_MAX_REFERENCES", 1)
+    handle = start_portal(runtime, security_provider=lambda: security)
+    try:
+        browser = Browser(handle.launch_url(task_space=SPACE.space))
+        status, data = browser.call("task_memory_catalog", {"query": task_id})
+        assert status == 200
+        assert [task["task_id"] for task in data["tasks"]["items"]] == [task_id]
+        assert data["status_counts"] is None
+        status, data = browser.call("task_memory_catalog", {"query": task_id, "state": "closed"})
+        assert status == 200 and not data["tasks"]["items"]
+        status, data = browser.call("task_memory_catalog", {})
+        assert status == 200 and data["reason"] == "catalog_budget_exceeded"
+        assert data["status_counts"] is None and not data["tasks"]["items"]
+        status, data = browser.call("task_memory_records", {"task_id": task_id})
+        assert status == 422 and data["error"] == "TaskMemoryBudgetError"
+        status, data = browser.call("task_memory_record", {"task_id": task_id, "record_key": key})
+        assert status == 200 and data["content"].startswith("Verify keyboard support")
+        assert browser.call(
+            "task_memory_record", {"task_id": closed_id, "record_key": key},
+        )[0] == 404
+    finally:
+        handle.close()
+
+
+def test_task_catalog_reads_summaries_and_preserves_them_at_search_limit(
+    tasks_runtime, monkeypatch,
+):
+    from jiuwen_memory_entry.portal import task_memory
+
+    runtime, security = tasks_runtime
+    task_id, _ = create_tasks(runtime.api, security)
+    read = Mock(wraps=runtime.api.continuity_read_task_records)
+    monkeypatch.setattr(runtime.api, "continuity_read_task_records", read)
+    monkeypatch.setattr(task_memory, "_MAX_SEARCH_RECORDS", 1)
+    with http_portal(runtime) as origin:
+        import httpx
+
+        with httpx.Client(base_url=origin, trust_env=False) as client:
+            launch = client.post("/portal/api/launch", json={}, headers={"Origin": origin})
+        browser = Browser(launch.json()["portal_url"])
+        status, page = browser.call("task_memory_catalog", {"limit": 1})
+        assert status == 200 and page["tasks"]["count"] == 2
+        status, page = browser.call(
+            "task_memory_catalog", {"limit": 1, "task_cursor": page["tasks"]["next_cursor"]},
+        )
+        assert status == 200 and page["tasks"]["start"] == 1
+        query = {"query": "calculator", "state": "open"}
+        status, page = browser.call("task_memory_catalog", query)
+        assert status == 200 and [item["task_id"] for item in page["tasks"]["items"]] == [task_id]
+        read.assert_not_called()
+        status, page = browser.call("task_memory_catalog", {**query, "search_records": True})
+        assert status == 200 and page["reason"] == "record_search_budget_exceeded"
+        assert [item["task_id"] for item in page["tasks"]["items"]] == [task_id]
+        assert page["record_hits"]["count"] == 0
+        read.assert_called_once_with(SPACE, task_id, security=read.call_args.kwargs["security"])
+
+
+@requires_shared_portal
+def test_task_memory_shared_sdk_browser_session(tasks_runtime, tmp_path):
+    runtime, security = tasks_runtime
+    task_id, closed_id = create_tasks(runtime.api, security)
+    location = SharedPortalLocation((str(tmp_path / "docs"), str(tmp_path / "index.db")))
+    peer_dir = tmp_path / "peer"
+    peer_dir.mkdir()
+    peer = assemble_runtime(config=Config.from_dict(sdk_config(peer_dir)))
+    with ExitStack() as stack:
+        stack.callback(peer.close)
+        handle = SharedPortalHandle(runtime, lambda: security, location, "task-test", port=0)
+        stack.callback(handle.close)
+        backup = SharedPortalHandle(peer, lambda: security, location, "task-peer", port=0)
+        stack.callback(backup.close)
+        browser = Browser(handle.launch_url(task_space=SPACE.space))
+        peer_browser = Browser(backup.launch_url(task_space=SPACE.space), opener=browser.opener)
+        check_task_views(browser, task_id, closed_id)
+        assert peer_browser.call("task_memory_catalog", {})[1]["status_counts"]["all"] == 0
+        handle.close()
+        assert browser.call("task_memory_catalog", {})[0] == 401
+        assert peer_browser.call("task_memory_catalog", {})[0] == 200
+
+
+def test_task_memory_unavailable_without_continuity(tmp_path):
+    config = sdk_config(tmp_path)
+    config.pop("continuity")
+    runtime = assemble_runtime(config=Config.from_dict(config))
+    security = internal_context(ScopedAuthenticator(OWNER, role=Role.ROOT))
+    try:
+        handle = start_portal(runtime, security_provider=lambda: security)
+        try:
+            browser = Browser(handle.launch_url(task_space=SPACE.space))
+            assert browser.call("task_memory_catalog", {}) == (
+                200, {"available": False, "reason": "task_memory_unsupported"},
+            )
+            assert browser.call("list", {"extensions": {"personal": {}}})[0] == 200
+        finally:
+            handle.close()
+    finally:
+        runtime.close()

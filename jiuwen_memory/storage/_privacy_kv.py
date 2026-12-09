@@ -131,6 +131,9 @@ class PrivacyKVStore(KVStore):
     def scan(self, scope, prefix=""):
         return self._delegate.scan(scope, prefix)
 
+    def scan_prefix(self, scope, prefix, *, limit):
+        return self._delegate.scan_prefix(scope, prefix, limit=limit)
+
     def list(self, scope, **kwargs):
         return self._delegate.list(scope, **kwargs)
 

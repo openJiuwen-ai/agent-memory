@@ -241,6 +241,10 @@ class KVStore(BaseStore):
         顺序由实现定义（调用方不应依赖）。
         """
 
+    def scan_prefix(self, scope: Scope, prefix: str, *, limit: int) -> list[tuple[str, bytes]]:
+        """Read at most ``limit`` raw entries under a prefix without materializing the rest."""
+        raise UnsupportedCapabilityError("bounded_prefix_scan", "", type(self).__name__)
+
     @abstractmethod
     def list(
         self,

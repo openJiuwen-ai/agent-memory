@@ -29,6 +29,7 @@ _HTTP_ERROR_POLICIES = {
     "LLMServiceError": (502, False, None),
     "LLMTimeoutError": (504, False, "Memory model request timed out."),
     "BackendError": (503, True, "service temporarily unavailable"),
+    "TaskMemoryBudgetError": (422, False, "task memory read limit exceeded"),
     "HealthCheckError": (503, True, "service temporarily unavailable"),
     "SecurityUnavailable": (503, False, "HTTP authentication is not configured"),
     "PayloadTooLarge": (413, False, "request body is too large"),

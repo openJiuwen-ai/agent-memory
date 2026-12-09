@@ -28,6 +28,7 @@ from jiuwen_memory_entry.core.api_contract import (
     parse_request,
     to_jsonable,
 )
+from jiuwen_memory_entry.portal.task_memory import TASK_MEMORY_VERBS, read_task_memory
 
 _PROFILE_SUMMARY_ALIASES = {
     "profile-summary": "profile_summary",
@@ -39,7 +40,7 @@ PROFILE_SUMMARY_VERBS = frozenset({
 })
 EXPERIENCE_VERBS = {"experience_list", "experience_get", "experience_rate"}
 AGENT_IMPORT_VERB = "agent_import"
-BROWSER_VERBS = CONFIG_VERBS | EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | {
+BROWSER_VERBS = CONFIG_VERBS | EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | TASK_MEMORY_VERBS | {
     "list", "search", "add", "get", "update", "batch_update", "delete", "agent_connections",
     AGENT_IMPORT_VERB,
 }
@@ -51,6 +52,16 @@ def portal_experience_space(value):
     space = _label(value, "experience space")
     if not space:
         raise ValidationError("invalid Portal experience space")
+    return space
+
+
+def portal_task_space(value):
+    """Validate the optional trusted task-space binding."""
+    if value is None:
+        return None
+    space = _label(value, "task space")
+    if not space:
+        raise ValidationError("invalid Portal task space")
     return space
 
 
@@ -379,12 +390,17 @@ def invoke_browser_api(
     security,
     write_scope=None,
     experience_space=None,
+    task_memory_scope=None,
     configuration=None,
     agent_connections=None, source_app="portal",
 ):
     """Apply browser request restrictions before calling the public memory API."""
     if verb not in BROWSER_VERBS:
         raise ValidationError("unsupported browser API")
+    if verb in TASK_MEMORY_VERBS:
+        return read_task_memory(
+            api, verb, payload, security, task_memory_scope,
+        )
     if verb == "agent_connections":
         if agent_connections is not None:
             return agent_connections.request(payload, security)

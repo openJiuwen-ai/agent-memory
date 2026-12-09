@@ -205,6 +205,10 @@ class BackendError(AgentMemoryError):
     """
 
 
+class TaskMemoryBudgetError(BackendError):
+    """A bounded task-memory read cannot complete within its limits."""
+
+
 class UnsupportedCapabilityError(AgentMemoryError):
     """组件不支持调用方请求的某项能力。"""
 

@@ -398,6 +398,21 @@ class SQLiteKVStore(KVStore):
             ).fetchall()
         return [(key, bytes(value)) for key, value in rows]
 
+    def scan_prefix(self, scope: Scope, prefix: str, *, limit: int) -> list[tuple[str, bytes]]:
+        if limit <= 0:
+            return []
+        pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        with self._lock:
+            rows = self._ensure_conn().execute(
+                'SELECT key, value FROM kv WHERE org=? AND space=? AND "user"=? '
+                "AND agent=? AND session=? AND key LIKE ? ESCAPE '\\' "
+                "AND substr(key, 1, length(?)) = ? "
+                "AND (expires_at IS NULL OR expires_at > ?) LIMIT ?",
+                (scope.org, scope.space, scope.user, scope.agent, scope.session,
+                 pattern, prefix, prefix, time.time(), limit),
+            ).fetchall()
+        return [(key, bytes(value)) for key, value in rows]
+
     def list(
         self,
         scope: Scope,

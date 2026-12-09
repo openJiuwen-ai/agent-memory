@@ -142,6 +142,7 @@ exclude = [
 "jiuwen_memory_entry.portal" = [
     "index.html", "video.js", "video.css", "video-preview.js", "assets/agent-*.png", "assets/agent-logos-NOTICE.txt",
     "assets/overview-emblem.png", "assets/memory-empty.svg",
+    "task_memory.js", "task_memory.css",
 ]
 "jiuwen_memory_entry.local" = ["service_template.yaml"]
 

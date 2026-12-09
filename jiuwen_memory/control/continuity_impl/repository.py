@@ -11,7 +11,12 @@ import threading
 from collections.abc import Callable
 from copy import deepcopy
 
-from jiuwen_memory.common.errors import ConflictError, NotFoundError, ValidationError
+from jiuwen_memory.common.errors import (
+    ConflictError,
+    NotFoundError,
+    TaskMemoryBudgetError,
+    ValidationError,
+)
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.common.type_def.continuity import canonical, fingerprint
 from jiuwen_memory.storage.kv import KVStore
@@ -49,8 +54,15 @@ class ContinuityRepository:
     def delete(self, scope: Scope, kind: str, key: str) -> None:
         self.kv.delete(scope, f"/continuity/{kind}/{key}")
 
-    def list(self, scope: Scope, kind: str) -> list[dict]:
-        return [json.loads(value) for _, value in self.kv.scan(scope, f"/continuity/{kind}/")]
+    def list(self, scope: Scope, kind: str, *, limit: int | None = None) -> list[dict]:
+        prefix = f"/continuity/{kind}/"
+        rows = (
+            self.kv.scan(scope, prefix) if limit is None
+            else self.kv.scan_prefix(scope, prefix, limit=limit + 1)
+        )
+        if limit is not None and len(rows) > limit:
+            raise TaskMemoryBudgetError("Too many tasks to read at once")
+        return [json.loads(value) for _, value in rows]
 
     def mutate(
         self,

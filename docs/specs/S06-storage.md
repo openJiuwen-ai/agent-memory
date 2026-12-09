@@ -368,6 +368,7 @@ class BaseStore(ABC):
 | `exists` | `(scope, key) -> bool` | 返回 scope 下 key 是否存在 |
 | `list` | `(scope, *, offset=0, limit=100, memory_types=None, filters=None, extensions=None) -> KVMemoryListResult` | 查询 `/memory/` MemoryUnit；先执行 `memory_types AND filters`，再精确计数、稳定排序和分页 |
 | `scan` | `(scope, prefix="") -> list[tuple[str, bytes]]` | 扫描 scope 下的全部 (key, value)（可选只取 prefix 开头的 key）；顺序由实现定义 |
+| `scan_prefix` | `(scope, prefix, *, limit) -> list[tuple[str, bytes]]` | 可选有界原始记录查询：同一完整 Scope 内按字面前缀匹配未过期键，最多读取 limit 条，不物化其余值；顺序不保证。非正上限返回空列表。未支持时明确拒绝 |
 | `scopes` | `() -> list[Scope]` | 枚举本存储中已用过的全部 scope |
 | `backend_info` | `() -> tuple[str, str \| None]` | 自描述当前生效的 KV 后端及可用的本地路径。默认使用实现类名。缺少可报告的单一本地路径时返回 `None`。该查询无需建立连接，返回值不含连接 URL 和凭据 |
 | `supports_compare_and_swap` | `() -> bool` | 可选原子条件写能力；默认 False，不增加第三方插件的必填抽象方法 |

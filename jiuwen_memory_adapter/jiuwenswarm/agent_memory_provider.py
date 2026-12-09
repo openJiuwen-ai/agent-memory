@@ -992,9 +992,19 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         # Keep accepting the retired option in existing host configurations.
         if self._portal_settings.pop("allowed_frame_origins", None):
             logger.warning("Portal option allowed_frame_origins is obsolete and ignored")
-        unknown = set(self._portal_settings) - {"enabled", "port", "instance_id", "language"}
+        unknown = set(self._portal_settings) - {
+            "enabled", "port", "instance_id", "language", "task_space",
+        }
         if unknown:
             raise ValueError("unknown Portal option")
+        from jiuwen_memory_entry.portal.requests import portal_task_space
+
+        try:
+            self._portal_task_space = portal_task_space(self._portal_settings.get("task_space"))
+        except ValidationError as exc:
+            raise ValueError(str(exc)) from exc
+        if self._portal_task_space and (base_url or connection == "local"):
+            raise ValueError("HTTP Portal task space must be set on the server")
         if not isinstance(self._portal_settings.get("enabled", True), bool):
             raise ValueError("Portal enabled must be a boolean")
         instance_id = self._portal_settings.get("instance_id")
@@ -1177,6 +1187,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             options["identity"] = self._portal_identity
         if self._experience_enabled:
             options["experience_space"] = self._experience_space
+        if self._portal_task_space:
+            options["task_space"] = self._portal_task_space
         return options
 
     def _with_portal_language(self, link: str) -> str:

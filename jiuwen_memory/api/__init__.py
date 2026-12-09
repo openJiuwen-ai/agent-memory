@@ -21,6 +21,7 @@ from jiuwen_memory.common.errors import (
     PolicyError,
     RateLimitedError,
     RelocationInProgressError,
+    TaskMemoryBudgetError,
     UnsupportedCapabilityError,
     ValidationError,
     WriteIncompleteError,
@@ -104,7 +105,10 @@ from jiuwen_memory.common.type_def.continuity import (
     RelationRecord,
     RelationStatus,
     RoleViewQuery,
+    TaskMemoryRecord,
+    TaskMemorySnapshot,
     TaskRequest,
+    TaskSummary,
     ViewBudget,
 )
 
@@ -360,6 +364,7 @@ __all__ = [
     "PolicyError",
     "RateLimitedError",
     "RelocationInProgressError",
+    "TaskMemoryBudgetError",
     "UnsupportedCapabilityError",
     "ValidationError",
     "safe_error_message",
@@ -379,6 +384,7 @@ __all__ += [
     "ContinuityRecovery",
     "ContinuityWrite", "ContinuityEvent", "Duty", "EvidenceRelation", "MemoryRef",
     "RelationRecord", "RelationStatus", "RoleViewQuery", "TaskRequest", "ViewBudget",
+    "TaskMemoryRecord", "TaskMemorySnapshot", "TaskSummary",
 ]
 
 __all__ += ["VideoResourceService", "VideoResourceError", "VIDEO_RESOURCE_PREFIX",

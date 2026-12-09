@@ -181,6 +181,20 @@ class _LocalHttpServer(HttpServer):
         self.agent_connections = service.agent_connections
         self._service = service
 
+    def portal_task_scope(self, security):
+        auth = security.auth
+        if auth.auth_method == "local_token" and not auth.delegation_id:
+            try:
+                policy = self._service.install_policy(security)
+            except ValidationError:
+                return super().portal_task_scope(security)
+            if (
+                policy.fixed_project and policy.org == auth.actor.org
+                and auth.actor.space in ("", policy.fixed_project)
+            ):
+                return Scope(org=policy.org, space=policy.fixed_project)
+        return super().portal_task_scope(security)
+
     def handler_cls(self):
         base = super().handler_cls()
         srv = self

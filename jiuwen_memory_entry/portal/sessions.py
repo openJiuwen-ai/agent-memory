@@ -20,12 +20,14 @@ def bootstrap(sessions, body, *, shared=False):
     embedded = body.get("embedded", False)
     if not isinstance(embedded, bool):
         return None, None
-    session, bound = sessions.redeem_for_page(body.get("token"), embedded=embedded or shared)
+    session, page_bound, experience_bound = sessions.redeem_for_page(
+        body.get("token"), embedded=embedded or shared,
+    )
     if session is None:
         return None, None
-    if embedded or shared or bound:
+    if page_bound:
         response = {"ready": True, "session_token": session}
-        if bound:
+        if experience_bound:
             response["experience_bound"] = True
         if shared:
             response["shared"] = True
@@ -47,37 +49,39 @@ class BrowserSessions:
                 if table[key][0] <= now:
                     del table[key]
 
-    def issue(self, payload=None, *, page_bound=False):
+    def issue(self, payload=None, *, page_bound=False, experience_bound=False):
         with self.lock:
             self._prune()
             if len(self.grants) >= _MAX_ENTRIES:
                 del self.grants[next(iter(self.grants))]
             token = secrets.token_urlsafe(32)
-            self.grants[token] = (time.monotonic() + 300, payload, page_bound)
+            self.grants[token] = (
+                time.monotonic() + 300, payload, page_bound or experience_bound, experience_bound,
+            )
             return token
 
     def redeem(self, token, *, embedded=False):
-        session, _ = self.redeem_for_page(token, embedded=embedded)
+        session, _, _ = self.redeem_for_page(token, embedded=embedded)
         return session
 
     def redeem_for_page(self, token, *, embedded=False):
         if not isinstance(token, str):
-            return None, False
+            return None, False, False
         with self.lock:
             self._prune()
             grant = self.grants.pop(token, None)
             if grant is None:
-                return None, False
+                return None, False, False
             if len(self.sessions) >= _MAX_ENTRIES:
                 del self.sessions[next(iter(self.sessions))]
             session = secrets.token_urlsafe(32)
             embedded = embedded or grant[2]
             self.sessions[session] = (time.monotonic() + 3600, grant[1], embedded)
             if embedded:
-                return session, grant[2]
+                return session, True, grant[3]
             return (
                 f"{self.cookie}={session}; Path=/v1/; HttpOnly; SameSite=Strict; Max-Age=3600"
-            ), False
+            ), False, False
 
     def _read_cookie(self, header):
         cookie = SimpleCookie()
