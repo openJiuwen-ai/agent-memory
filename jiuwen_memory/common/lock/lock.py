@@ -147,8 +147,11 @@ class LockProvider(ABC):
 
     is_distributed = False
 
+    async def open_connection(self) -> None:
+        """Keep a connection for a long-lived loop until its owner closes it."""
+
     async def close_connection(self) -> None:
-        """Close resources owned by a dedicated provider on its operating loop."""
+        """Release this loop's retained connection; active borrowers finish before it closes."""
 
     def __init__(
         self,
