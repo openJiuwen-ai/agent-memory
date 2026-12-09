@@ -56,6 +56,7 @@ from jiuwen_memory.construction.prompt_guard import (
     chunk_unit,
     truncate_unit_content,
 )
+from jiuwen_memory.construction.prompt_registry import PHASE_ABSTRACT, PromptRegistry
 
 from ..abstractor import Abstractor
 from ..base import OperatorType
@@ -245,9 +246,11 @@ class LLMAbstractor(Abstractor):
         max_attempts: int = 3,
         retry_backoff_ms: int = 1000,
         importance_category_map: dict[str, str] | None = None,
+        prompt_registry: PromptRegistry | None = None,
     ) -> None:
         self._llm = llm
         self._feature_extractor = feature_extractor
+        self._prompts = prompt_registry or PromptRegistry()
         self._importance_category_map = importance_category_map
         self._min_confidence = min_confidence
         self._min_group_size_summary = min_group_size_summary
@@ -335,11 +338,12 @@ class LLMAbstractor(Abstractor):
                     group_target.value,
                     len(candidates),
                 )
-            except Exception:
+            except Exception as exc:
                 logger.warning(
-                    "Abstractor: LLM group failed (target=%s, %d units), skipping",
+                    "Abstractor: LLM group failed (target=%s, %d units), skipping: %s",
                     group_target.value,
                     len(group_units),
+                    type(exc).__name__,
                 )
                 # 失败隔离：单个 group 失败不影响其余
                 continue
@@ -581,11 +585,28 @@ class LLMAbstractor(Abstractor):
             message_role_of(u).casefold() in _NON_USER_SOURCE_ROLES for u in units
         )
 
-        # 过滤 confidence < min_confidence，构建 AbstractionCandidate
+        # 过滤 confidence < min_confidence，构建 AbstractionCandidate。
+        # 自定义提示词下模型可能返工：单条坏元素只跳过该条，不连坐同组合法产物。
         candidates = []
         for item in items:
-            confidence = float(item.get("confidence", 0.0))
+            if not isinstance(item, dict):
+                logger.warning(
+                    "Abstractor: skipping non-object candidate (%s)", type(item).__name__,
+                )
+                continue
+            try:
+                confidence = float(item.get("confidence", 0.0))
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Abstractor: skipping candidate with invalid confidence (%s)",
+                    type(item.get("confidence")).__name__,
+                )
+                continue
             if confidence < self._min_confidence:
+                continue
+            content = item.get("content", "")
+            if not isinstance(content, str) or not content.strip():
+                logger.warning("Abstractor: skipping candidate without usable content")
                 continue
 
             target_str = item.get("target", target.value)
@@ -600,7 +621,7 @@ class LLMAbstractor(Abstractor):
             candidates.append(
                 AbstractionCandidate(
                     target=parsed_target,
-                    content=item.get("content", ""),
+                    content=content,
                     source_unit_ids=[u.id for u in units],
                     confidence=confidence,
                     evidence=item.get("evidence", ""),
@@ -624,10 +645,25 @@ class LLMAbstractor(Abstractor):
                 ),
             )
 
+        if items and not candidates:
+            logger.warning(
+                "Abstractor: group parsed %d items but produced no usable candidates "
+                "(target=%s); check the prompt's JSON output contract",
+                len(items),
+                target.value,
+            )
+
         return candidates
 
     def _get_system_prompt(self, target: AbstractionTarget) -> str:
-        """按 AbstractionTarget 获取对应的 LLM system prompt。"""
+        """按 AbstractionTarget 获取对应的 LLM system prompt。
+
+        yml ``prompts.abstract.default`` 有非空文本时整段替换内置三路文本（F18）；
+        缺失或空白回退内置。
+        """
+        custom = self._prompts.get(PHASE_ABSTRACT, "default")
+        if custom and custom.strip():
+            return custom
         if target == AbstractionTarget.SUMMARY:
             return _SUMMARY_SYSTEM_PROMPT
         elif target == AbstractionTarget.PATTERN:
@@ -788,6 +824,16 @@ class LLMAbstractor(Abstractor):
 @AbstractorProducer.register("llm")
 def _build(config):
     reject_deprecated_llm_attempt_keys(config, "abstractor")
+    prompts_data = config.get("prompts")
+    from jiuwen_memory.config.config_source import ConfigSourceProducer
+
+    # 与 build_kernel 注入的 default ConfigSource 共享，使 prompts.abstract.* 可运行时切换
+    config_source = ConfigSourceProducer.get_cached("default")
+    registry = (
+        PromptRegistry.from_dict(prompts_data, config_source=config_source)
+        if prompts_data
+        else PromptRegistry(config_source=config_source)
+    )
     return LLMAbstractor(
         llm=LlmProducer.dep(config, default="echo"),
         feature_extractor=FeatureExtractorProducer.dep(config, default="keyword"),
@@ -800,4 +846,5 @@ def _build(config):
         max_attempts=config.get("abstractor_max_attempts", 3),
         retry_backoff_ms=config.get("abstractor_retry_backoff", 1000),
         importance_category_map=importance_category_map_from_config(config),
+        prompt_registry=registry,
     )

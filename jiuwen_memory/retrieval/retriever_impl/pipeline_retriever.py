@@ -170,8 +170,9 @@ class PipelineRetriever(StagedRetriever):
         rerank_max_doc_chars: int = _MAX_RERANK_DOC_CHARS,
         schema_temporal_executor_max_workers: int = _SCHEMA_TEMPORAL_EXECUTOR_MAX_WORKERS,
         schema_temporal_recall_timeout: float = _SCHEMA_TEMPORAL_RECALL_TIMEOUT,
-        # 次级排序（retrieval 次级排序 F11）：总开关默认关；开启时须注入 SecondaryScorer。
+        # 选取算子（F10 经验记忆）：相关性过滤后、top_k 前的名额分配；不配置时链路不变。
         selector: Selector | None = None,
+        # 次级排序（retrieval F11）：总开关默认关；开启时须注入 SecondaryScorer。
         secondary_rank_enabled: bool = False,
         secondary_scorer: SecondaryScorer | None = None,
         # Top-K 后置内容打包（retrieval F15）：总开关默认关；开启时须注入 ContentPacker。

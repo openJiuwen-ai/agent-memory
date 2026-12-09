@@ -73,6 +73,7 @@
 | `F15` | [F15-staged-evolver](construction/F15-staged-evolver.md) | Evolver 阶段编排与扩展 |
 | `F16` | [F16-dialogue-message-roles](construction/F16-dialogue-message-roles.md) | 对话消息角色的写入、按角色检索原话与抽取归因 |
 | `F17` | [F17-local-memory-service](construction/F17-local-memory-service.md) | 本机记忆服务与多宿主自动接入 |
+| `F18` | [F18-custom-consolidate-prompt](construction/F18-custom-consolidate-prompt.md) | CONSOLIDATE 自定义升华提示词 |
 
 ## control 控制层（`docs/features/control/`）
 

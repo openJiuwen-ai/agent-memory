@@ -5,23 +5,28 @@ import json
 
 import pytest
 
+from jiuwen_memory.common.type_def import MemoryTier
 from jiuwen_memory.construction.abstractor_impl.llm_abstractor import LLMAbstractor
+from jiuwen_memory.construction.message_role import MESSAGE_ROLE_KEY
+from jiuwen_memory.construction.prompt_registry import PHASE_ABSTRACT, PromptRegistry
 from tests.unit.construction.fixtures import (
     RecordingLLM,
     RuleFeatureExtractor,
+    ScriptedLLM,
     create_test_unit,
 )
 
 pytestmark = pytest.mark.unit
 
 
-def _make_abstractor(llm):
+def _make_abstractor(llm, prompt_registry=None):
     return LLMAbstractor(
         llm=llm,
         feature_extractor=RuleFeatureExtractor(),
         min_confidence=0.5,
         max_attempts=3,
         retry_backoff_ms=0,
+        prompt_registry=prompt_registry,
     )
 
 
@@ -93,3 +98,149 @@ def test_abstract_output_writes_origin_inferred_and_table_importance():
 
     assert unit.system_metadata["origin"] == "inferred"
     assert unit.system_metadata["importance"] == "0.35"
+
+
+# ---------------------------------------------------------------------------
+# 自定义升华提示词（yml prompts.abstract.default，F18）
+# ---------------------------------------------------------------------------
+
+_CUSTOM_PROMPT = (
+    "Output ONLY a JSON array. Business rule: every content must start with [ORDER-1].\n"
+    '[{"target": "summary", "content": "...", "evidence": "...", "confidence": 0.5~1.0}]'
+)
+
+
+def _custom_registry(prompt: str) -> PromptRegistry:
+    return PromptRegistry.from_dict({"abstract": {"default": prompt}})
+
+
+def test_custom_abstract_prompt_replaces_builtin_for_every_group():
+    """自定义文本替换三路内置 prompt：PORTRAIT 与 PATTERN 分组都用同一段。"""
+    llm = ScriptedLLM([json.dumps([{"content": "归纳产物", "confidence": 0.9}])] * 2)
+    abst = _make_abstractor(llm, _custom_registry(_CUSTOM_PROMPT))
+    units = [
+        create_test_unit(f"s{i}", f"语义事实 {i}", tier=MemoryTier.SEMANTIC) for i in range(5)
+    ] + [create_test_unit(f"e{i}", f"经历 {i}", tier=MemoryTier.EPISODIC) for i in range(3)]
+
+    abst.abstract(units)
+
+    assert len(llm.calls) == 2, "5 条语义走 PORTRAIT 组、3 条情景走 PATTERN 组"
+    assert [messages[0].content for messages in llm.calls] == [_CUSTOM_PROMPT] * 2
+
+
+def test_blank_custom_abstract_prompt_falls_back_to_builtin():
+    """空白提示词视同未配置：回退内置文本，不把空 system prompt 发给模型。"""
+    llm = ScriptedLLM([json.dumps([{"content": "归纳产物", "confidence": 0.9}])])
+    abst = _make_abstractor(llm, _custom_registry("   \n"))
+
+    abst.abstract([create_test_unit("s1", "周五团队例会")])
+
+    assert llm.calls[0][0].content.startswith("Synthesize a concise semantic statement")
+
+
+def test_custom_abstract_prompt_keeps_role_attribution_prefix():
+    """F16 护栏不因自定义提示词失效：权威归因段仍前置拼接。"""
+    unit = create_test_unit("s1", "assistant 定稿口吻正文")
+    unit.system_metadata[MESSAGE_ROLE_KEY] = "assistant"
+    llm = ScriptedLLM([json.dumps([{"content": "归纳产物", "confidence": 0.9}])])
+    abst = _make_abstractor(llm, _custom_registry(_CUSTOM_PROMPT))
+
+    abst.abstract([unit])
+
+    system_text = llm.calls[0][0].content
+    assert system_text.startswith("IMPORTANT — Authoritative speaker role override")
+    assert system_text.endswith(_CUSTOM_PROMPT)
+
+
+def test_custom_abstract_prompt_non_json_response_yields_no_products():
+    """模型不按契约返回时跳过该组，不抛异常打断整理。"""
+    llm = ScriptedLLM(["这不是 JSON"])
+    abst = _make_abstractor(llm, _custom_registry(_CUSTOM_PROMPT))
+
+    assert abst.abstract([create_test_unit("s1", "已有记忆")]) == []
+
+
+def test_custom_abstract_prompt_used_for_every_chunk_call():
+    """超长 unit 的分片提炼调用也必须带自定义提示词。"""
+    content = "X" * 8000 + "中段事实" + "Y" * 7984
+    llm = ScriptedLLM(
+        [json.dumps([{"content": f"提炼{i}", "confidence": 0.9}]) for i in range(3)]
+    )
+    abst = _make_abstractor(llm, _custom_registry(_CUSTOM_PROMPT))
+
+    abst.abstract([create_test_unit("s1", content)])
+
+    assert len(llm.calls) == 3, "两次分片提炼 + 一次归纳"
+    assert [messages[0].content for messages in llm.calls] == [_CUSTOM_PROMPT] * 3
+
+
+def test_custom_abstract_prompt_hot_switch_via_config_source():
+    """ConfigSource 上改 prompts.abstract.default 后，下一次归纳用新文本。"""
+    from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
+
+    source = DictConfigSource({"prompts.abstract.default": "第一版规则"})
+    llm = ScriptedLLM([json.dumps([{"content": "产物", "confidence": 0.9}])] * 2)
+    abst = _make_abstractor(llm, PromptRegistry(config_source=source))
+
+    abst.abstract([create_test_unit("s1", "记忆甲")])
+    source.put("prompts.abstract.default", "第二版规则")
+    abst.abstract([create_test_unit("s2", "记忆乙")])
+
+    assert [messages[0].content for messages in llm.calls] == ["第一版规则", "第二版规则"]
+    assert PHASE_ABSTRACT == "abstract"
+
+
+def test_custom_abstract_prompt_isolates_malformed_items():
+    """单条坏元素只跳过该条，不连坐同组合法产物（自定义契约下的常见输入）。"""
+    llm = ScriptedLLM(
+        [
+            json.dumps(
+                [
+                    {"content": "合法归纳", "evidence": "e", "confidence": 0.9},
+                    "说明文字",
+                    {"content": "置信度非法", "confidence": "high"},
+                ]
+            )
+        ]
+    )
+    abst = _make_abstractor(llm, _custom_registry(_CUSTOM_PROMPT))
+
+    products = abst.abstract([create_test_unit("s1", "已有记忆")])
+
+    assert [unit.content for unit in products] == ["合法归纳"]
+
+
+def test_abstractor_assembly_wires_custom_prompt_from_config():
+    """yml prompts.abstract.default 经装配注入演进器实际使用的抽象器。"""
+    from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel
+    from jiuwen_memory.common.factory.factory import Factory
+    from jiuwen_memory.config import Config
+    from jiuwen_memory.construction.evolver_impl.orchestrating_evolver import (
+        OrchestratingEvolver,
+    )
+    from tests.support.whitebox import private
+
+    built = []
+    with Factory.observe_builds(built.append):
+        kernel = _build_kernel(
+            config=Config.from_dict(
+                {
+                    "abstractor": {"default": "llm"},
+                    "prompts": {"abstract": {"default": _CUSTOM_PROMPT}},
+                }
+            )
+        )
+    try:
+        abstractors = [value for value in built if isinstance(value, LLMAbstractor)]
+        evolvers = [value for value in built if isinstance(value, OrchestratingEvolver)]
+        assert abstractors, "默认抽象器按配置装配成 llm"
+        registry = private(abstractors[0], "_prompts")
+        assert registry.get(PHASE_ABSTRACT, "default") == _CUSTOM_PROMPT
+        assert private(registry, "_config_source") is not None, (
+            "运行时替换要求挂上装配期 ConfigSource"
+        )
+        assert evolvers and all(
+            private(evolver, "_abstractor") is abstractors[0] for evolver in evolvers
+        ), "演进器必须使用同一个注入了自定义提示词的抽象器"
+    finally:
+        kernel.close()
