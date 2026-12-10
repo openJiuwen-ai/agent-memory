@@ -130,6 +130,14 @@ Portal 可以用 project-only Scope 打开共享视图：入口校验通过后�
 共享范围中的记录还须具有可验证的作者归属。不能确认属于当前用户的记录不自动纳入。
 这条规则不赋予 Portal 共享管理权限。
 
+本机 Operator 会话是上述个人默认视图的受限例外。宿主只在
+`list`、`search`、`get`、`update`、`delete` 和任务记忆三个读取入口为通过本机管理凭据校验的
+请求附加 `personal.operator_view`，并把该次请求的角色提升为 ROOT；个人范围发现因此返回同
+组织内全部用户、Agent 和会话 Scope。组织仍是硬边界。`update` / `delete` 必须携带显式 Scope
+和记录 ID，单条更新仍使用 SUPERSEDE，单条遗忘仍使用 FORGET，并执行原有 MemoryAPI 鉴权与
+入口审计。`add`、`batch_update`、配置、经验写入口和 Agent 接入不获得这次提升，Operator 也
+不能把跨主体权限转交给安装令牌或聊天 Agent。
+
 | 操作 | 行为 |
 |---|---|
 | list | 各范围读取完成后汇总、筛选、计数和分页，返回 PersonalPage |
@@ -255,8 +263,8 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 | 经验详情 | `/v1/experience_get` | `unit_id` | 有效经验、反馈、可读的来源与关联技能 |
 | 个人评价 | `/v1/experience_rate` | `unit_id`、`choice`（`helpful`、`neutral`、`harmful`、`clear`） | 任务反馈汇总及当前用户的评价 |
 | 任务目录及搜索 | `/v1/task_memory_catalog` | `state`（`all` / `open` / `closed`）、`query`、`search_records`、`limit`、`task_cursor`、`record_cursor` 均可选 | `available`、`reason`、状态计数、独立分页的 `tasks` 和 `record_hits` |
-| 任务记忆列表 | `/v1/task_memory_records` | `task_id`，可选 `source_key`、`query`、`order`（`graph` / `timeline`）、`cursor`、`limit`、`focus_record_key` | 任务摘要、来源选项及分组计数、记录摘录和分页；定位键与分页游标不能同时提供 |
-| 任务记忆详情 | `/v1/task_memory_record` | `task_id`、`record_key` | 经重新授权的记忆正文、来源、入库时间；不存在或不可读的关联返回 404 |
+| 任务记忆列表 | `/v1/task_memory_records` | `task_id`，Operator 跨空间时必填 `space`；可选 `source_key`、`query`、`order`（`graph` / `timeline`）、`cursor`、`limit`、`focus_record_key` | 任务摘要、来源选项及分组计数、记录摘录和分页；定位键与分页游标不能同时提供 |
+| 任务记忆详情 | `/v1/task_memory_record` | `task_id`、`record_key`，Operator 跨空间时必填 `space` | 经重新授权的记忆正文、来源、入库时间；不存在或不可读的关联返回 404 |
 | HTTP 宿主取得页面链接 | `/portal/api/launch` | 使用原认证凭据，可带 `write_target`（`space`、`agent`、`session`）和 `experience_space` | `portal_url` |
 | 浏览器兑换会话 | `/portal/api/bootstrap` | `token`，可选 `embedded` | 普通独立页面建立 HttpOnly Cookie。iframe、跨进程共享页面以及绑定经验或任务空间的页面返回页签级 `session_token`。共享页面另返回 `shared: true`，只有绑定经验空间时返回 `experience_bound: true` |
 | 本机 Agent 接入 | `/v1/agent_connections` | 同源浏览器会话。`action` 可取 `status`、`scan`、`enable`、`disable`、`connect`、`disconnect` 或 `verify`。接入和断开携带卡片的 `target`，验证携带 `target: <verify_target>` | `availability`、`auto_connect`、`scanned`、`busy`、`clients` 和最近的操作结果 `issues` |
@@ -273,9 +281,11 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 
 #### 任务记忆
 
-三个任务入口只接受已认证的同源 Portal 会话。HTTP 用 `http.portal_task_space` 绑定空间；本机服务优先读取已认证安装的固定项目。SDK 宿主通过 `launch_url(task_space=...)` 绑定，SDK Provider 可配置 `portal.task_space`。组织取自认证身份；共享 Portal 固定使用签发链接的 Provider。浏览器不能指定 Scope、凭据或实例。没有空间绑定或运行时未提供任务能力时，目录返回 `available: false` 与 `space_unbound` 或 `task_memory_unsupported`；权限错误仍正常返回。
+三个任务入口只接受已认证的同源 Portal 会话。HTTP 用 `http.portal_task_space` 绑定空间；本机服务优先读取已认证安装的固定项目。SDK 宿主通过 `launch_url(task_space=...)` 绑定，SDK Provider 可配置 `portal.task_space`。组织取自认证身份；共享 Portal 固定使用签发链接的 Provider。浏览器不能指定 Scope、凭据或实例。没有空间绑定或运行时未提供任务能力时，目录返回 `available: false` 与 `space_unbound` 或 `task_memory_unsupported`；权限错误仍正常返回。本机 Operator 未绑定任务空间时聚合当前组织已登记的全部空间，任务和正文命中增加 `space` 字段；空间超过 1000 个时目录返回 `space_budget_exceeded`，不静默返回部分空间。
 
 目录默认只读摘要，按不区分大小写的子串匹配标题、描述，按标题和 ID 排序。非空关键词且 `search_records: true` 时，另外在符合状态筛选的任务中搜索获授权的记忆正文；完整任务 ID 始终直接点查摘要并应用状态筛选，状态计数为 `null`。其他查询的状态计数基于空间内可见任务。
+
+Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页面打开详情、刷新记录或读取单条正文时必须原样回传该 `space`，服务端据此直接构造一个 `Scope` 并执行一次记录读取，不再按全部空间逐条探测任务。已绑定单一空间的 Portal 可以省略 `space`；未绑定空间的 Operator 请求缺少 `space` 时返回参数错误。
 
 目录超预算时返回 `available: true`、`reason: catalog_budget_exceeded`、空分页与 `null` 状态计数，页面仍允许按完整 ID 查找。正文搜索超预算时返回 `reason: record_search_budget_exceeded`，保留任务摘要结果，正文分页为空且不代表没有命中。正常结果的 `reason` 为 `null`。单个任务的列表超限返回 `422 TaskMemoryBudgetError`。上述超限不归类为临时后端故障。
 

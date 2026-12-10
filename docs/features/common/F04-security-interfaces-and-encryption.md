@@ -661,6 +661,13 @@ Runtime。接续模式下，每个 Provider 签发的浏览器授权绑定该 Pr
 授权来源，其他 Provider 的会话可继续使用共享 Portal。浏览器用 Scope 和记录 ID 定位已有记录，
 服务端重新检查个人归属和权限。新增记录使用认证身份和宿主可选的绑定范围，来源由服务端标记。
 
+本机 `jiuwen-memory portal` 的 Operator 令牌保持本机 USER 身份，无法直接通过管理面准入。
+只有宿主按独立安装标识 `portal-operator` 校验浏览器会话后，个人列表、检索、详情、任务记忆
+读取及显式单条 update/delete 才会把当前请求转换为带 `personal.operator_view` 的 ROOT
+上下文，用于管理同一组织的全部 Agent、用户和已登记任务空间。更新和遗忘仍分别执行
+MemoryAPI 的 UPDATE/DELETE 鉴权与入口审计；提升不作用于 add、batch_update、配置、经验
+写入口或 Agent 接入，也不传播给安装令牌和聊天 Agent。跨组织仍由硬边界拒绝。
+
 HTTP 自动管理配置时，先检查安全 Runtime 和认证插件是否声明了固定个人身份，再尝试
 打开或创建配置库。内置固定身份 DEV 可以通过检查。使用多身份认证或由宿主传入自定义
 安全组件时，普通启动跳过配置库。宿主可以显式接入配置存储和授权。
