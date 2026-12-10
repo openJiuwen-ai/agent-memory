@@ -128,17 +128,11 @@ am:lock:v1:{org}:{space}:{user}:{agent}:{session}:{name}
 
 **获取**：`SET key token NX PX lease_ms` 单命令，原子。`token` 为 `uuid4`。
 
-**释放**：Lua 脚本做 CAS，避免删掉他人在租约过期后重新获得的锁。
+释放与续期都要在修改锁键前核对持有者的 token。默认模式下，释放脚本在 token 相等时执行 `DEL`，续期脚本在 token 相等时执行 `PEXPIRE`。token 不符时，释放保留当前锁，续期返回 `False`。
 
-```lua
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  return redis.call("DEL", KEYS[1])
-else
-  return 0
-end
-```
+显式设置 `redis_lua: false`，或客户端收到服务端明确拒绝 `EVALSHA` 命令的响应后，释放与续期改用 WATCH。客户端先监视锁键并读取 token，仅在匹配时用 `MULTI` / `EXEC` 提交修改。若锁在读取后到提交前被其他持有者取得，Redis 会中止事务，客户端重新检查持有者。取锁始终使用 `SET NX PX`。
 
-**续期**：同构 Lua，`PEXPIRE` 替换 `DEL`。返回 0 表示已失去持有权。
+默认模式首次使用某个锁脚本时，若服务端没有缓存，redis-py 还需执行 `SCRIPT LOAD`。单独禁止加载会让这次续期或释放报错。命令权限与冷缓存验证见 [Redis 无 Lua 兼容](../storage/F14-redis-no-lua-compat.md)。
 
 **竞争等待**：有界。默认 `wait_timeout_ms = 10000`，退避初值 20ms、系数 1.6、上限 200ms、
 全抖动。超时抛 `LockTimeoutError`，不无限自旋。
