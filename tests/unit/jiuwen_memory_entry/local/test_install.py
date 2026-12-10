@@ -254,6 +254,34 @@ def test_connect_is_resumable_and_idempotent(home, tmp_path):
     assert list(connectors) == [first.install_id]
 
 
+def test_swarm_repair_rotates_rejected_token_and_writes_config(home, tmp_path, monkeypatch):
+    config = tmp_path / "swarm.yaml"
+    config.write_text("unrelated: keep\n", encoding="utf-8")
+    monkeypatch.setenv("JIUWEN_SWARM_CONFIG", str(config))
+    first = connect(home, "jiuwenswarm")
+    assert first.state == "complete", first.message
+    path = home.installs_dir / first.install_id / "token"
+    old_token = path.read_text(encoding="utf-8")
+    monkeypatch.setattr(FakeClient, "authenticates_installation", lambda *_: False, raising=False)
+
+    repaired = connect(home, "jiuwenswarm", repair_token=True)
+
+    assert repaired.state == "complete", repaired.message
+    assert repaired.install_id == first.install_id
+    new_token = path.read_text(encoding="utf-8")
+    assert new_token != old_token
+    with_store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    try:
+        assert with_store.digest_for(repaired.install_id) == token_digest(new_token.strip())
+    finally:
+        with_store.close()
+    saved = yaml.safe_load(config.read_text(encoding="utf-8"))
+    assert saved["unrelated"] == "keep"
+    assert saved["memory"]["builtin"]["jiuwen"] == {
+        "connection": "local", "project": "default", "install_id": repaired.install_id,
+    }
+
+
 def test_connect_uses_config_root_as_part_of_install_identity(home, tmp_path, monkeypatch):
     first = connect(home, "codex", confirm=lambda _text: True)
     first_hooks = tmp_path / "codex" / "hooks.json"

@@ -13,7 +13,7 @@ import logging
 import secrets
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -496,12 +496,34 @@ def step_policy(
         return updated
 
 
-def step_token(home: MemoryHome, install: Installation) -> str:
+def swarm_installation_credentials_valid(home: MemoryHome, install_id: str) -> bool:
+    """Verify the registered Swarm identity against the live Local service."""
+    if not install_id or install_id in {".", ".."} or Path(install_id).name != install_id:
+        return False
+    install = _load_install(home, install_id)
+    if install is None:
+        return False
+    if install.host != "jiuwenswarm" or install.state != STATE_CONNECTED:
+        return False
+    if not install.connector_id or not home.service_config.is_file():
+        return False
+    token_path = _install_dir(home, install_id) / "token"
+    try:
+        token = token_path.read_text(encoding="utf-8").strip()
+    except (FileNotFoundError, UnicodeError):
+        return False
+    if not token:
+        return False
+    discovery = discovery_module.ensure_service(home)
+    return ServiceClient(discovery, token).authenticates_installation(install.connector_id)
+
+
+def step_token(home: MemoryHome, install: Installation, *, replace_token: bool = False) -> str:
     """Step 1: the token file is authoritative; the digest registration follows it."""
     settings = _settings(home)
     token_path = _install_dir(home, install.install_id) / "token"
     token_path.parent.mkdir(parents=True, exist_ok=True)
-    if token_path.exists():
+    if token_path.exists() and not replace_token:
         token = token_path.read_text(encoding="utf-8").strip()
         if not token:
             raise ValidationError(f"empty install token file: {token_path}")
@@ -843,6 +865,8 @@ def connect(
     expected_root: str = "",
     confirm=None,
     write_host_config: bool = True,
+    repair_token: bool = False,
+    host_config_lock=None,
 ) -> ConnectResult:
     """Run D5 steps 0–6; every step is idempotent and re-runnable."""
     settings = _settings(home)
@@ -885,7 +909,12 @@ def connect(
         candidate_hooks = install.hooks if hooks is None else hooks
         candidate_profile = profile or install.profile
         candidate_edition = resolved_edition or install.edition
-        token = step_token(home, install)
+        if repair_token and host == "jiuwenswarm" and not swarm_installation_credentials_valid(
+            home, install.install_id,
+        ):
+            token = step_token(home, install, replace_token=True)
+        else:
+            token = step_token(home, install)
         discovery = discovery_module.ensure_service(home)
         # Confirm before any space ownership/membership is created: a "no" must leave
         # no service-side residue, and undoing space provisioning is not reliable.
@@ -959,7 +988,11 @@ def connect(
         _ensure_space(home, install, token, discovery)
         step_reload(home, install, token, discovery)
         status = step_status(home, install, token, discovery)
-        entries = step_hosts(home, install) if write_host_config else ()
+        if write_host_config:
+            with host_config_lock() if host_config_lock is not None else nullcontext():
+                entries = step_hosts(home, install)
+        else:
+            entries = ()
         install = _update_record(
             home, install,
             state=STATE_CONNECTED,

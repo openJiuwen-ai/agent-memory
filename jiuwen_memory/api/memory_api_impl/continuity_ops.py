@@ -33,6 +33,7 @@ from jiuwen_memory.common.type_def.continuity import (
     TaskRequest,
     fingerprint,
 )
+from jiuwen_memory.common.type_def.memory import MEMORY_CLASS_KEY
 from jiuwen_memory.control.continuity import TaskPolicy
 from jiuwen_memory.control.types import BatchWriteItem
 
@@ -362,6 +363,7 @@ class ContinuityOpsMixin:
         system_metadata=None,
         user_metadata=None,
         occurred_at=None,
+        document_memory_class: str | None = None,
     ):
         def write(content, metadata):
             # 接续写入固定 infer/middle=false（原文直接落盘、不经分类器改写），
@@ -369,6 +371,8 @@ class ContinuityOpsMixin:
             # 只有**原始事件**继承事件时间；派生输出（metadata 带 continuity_output）是
             # 按构建时刻生成的新记忆，不能继承来源的发生时间（角色记忆 F11 4.2）。
             merged = {**(system_metadata or {}), "infer": "false", "middle": "false"}
+            if document_memory_class is not None and not metadata.get("continuity_output"):
+                metadata = {**metadata, MEMORY_CLASS_KEY: document_memory_class}
             return asyncio.run(
                 self._add_impl(
                     content,
@@ -852,6 +856,7 @@ class ContinuityOpsMixin:
         system_metadata: dict | None = None,
         user_metadata: dict | None = None,
         occurred_at=None,
+        document_memory_class: str | None = None,
     ) -> list[MemoryUnit]:
         """Reliable continuity write through ``add``: idempotent event + task background.
 
@@ -916,6 +921,8 @@ class ContinuityOpsMixin:
                 "user_metadata": dict(user_metadata or {}),
                 "occurred_at": None if occurred_at is None else occurred_at.isoformat(),
                 "event_time": None if event_time is None else event_time.isoformat(),
+                **({"document_memory_class": document_memory_class}
+                   if document_memory_class is not None else {}),
             }
         )
         receipt = service.record(
@@ -928,6 +935,7 @@ class ContinuityOpsMixin:
                 source_ref=continuity.source_locator or "",
                 source=source, assets=assets, system_metadata=system_metadata,
                 user_metadata=user_metadata, occurred_at=occurred_at,
+                document_memory_class=document_memory_class,
             ),
             query_output=(
                 lambda output_key: (

@@ -34,6 +34,15 @@ class ServiceClient:
             raise ServiceUnavailable(f"status failed: HTTP {status}")
         return body
 
+    def authenticates_installation(self, connector_id: str) -> bool:
+        """Tell a rejected installation credential from a service failure."""
+        status, body = self._call("GET", "/local/status")
+        if status == 401:
+            return False
+        if status != 200 or body.get("instance_nonce") != self._discovery.instance_nonce:
+            raise ServiceUnavailable(f"installation status check failed: HTTP {status}")
+        return body.get("connector_id") == connector_id
+
     def health(self) -> dict:
         status, body = self._call("GET", "/local/health", authenticated=False)
         if status != 200:
@@ -45,6 +54,13 @@ class ServiceClient:
         if status != 200 or not isinstance(body.get("portal_url"), str):
             raise ServiceUnavailable(f"could not open Portal: HTTP {status}")
         return body["portal_url"]
+
+    def update_model_defaults(self, changes: dict[str, str]) -> dict:
+        """Publish the connected Swarm host's default model to the Local service."""
+        status, body = self.post("/local/swarm/model-defaults", {"changes": changes})
+        if status != 200:
+            raise ServiceUnavailable(f"model configuration update failed: HTTP {status}")
+        return body
 
     def egress(self) -> list[dict]:
         status, body = self._call("GET", "/local/egress")

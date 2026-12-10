@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-12-08 |
+| 日期 | 2026-12-09 |
 | 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
 | 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
 | 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 9 项。完整真机矩阵见「验证」 |
@@ -297,7 +297,7 @@ Team 场景把一轮问答作为 `system_metadata.sources` 交给内核的 colle
 | 工具调用 | 有工具事件时只写一行操作记录（工具名、命令或文件名、成功/失败），不写输出 |
 | 疑似密钥 | 尽量过滤，不承诺过滤干净 |
 
-- 写入形式：绑定任务时写成该任务的事件（`add` 带 `continuity`，`kind=statement`），保留原文；事件 ID = 连接 + 宿主会话 + 轮次，重复触发幂等。
+- 写入形式：绑定任务时写成该任务的事件（`add` 带 `continuity`），保留原文，重复触发按事件 ID 幂等。JiuwenSwarm 新事件的来源取已认证安装的宿主标识，文档项目取已校验的任务项目。文档模式下由运行时默认 LLM 在 3 秒预算内判定归档类别，只有明确的稳定项目事实或长期规则归 `long_term_memory`；其余内容与分类失败均归 `daily_memory`。分类只影响文档落点，原始事件仍作为任务证据。三个字段在首次写入前冻结，重试沿用，存量事件保留原路径。
 - 未绑定时，`all` 按普通记忆管线写入带角色的问答并触发抽取。Swarm 保留 Work、Code 和 Team 场景策略。服务从绑定关系判断写入目标，宿主 Hook 使用原有会话和轮次标识。绑定流程与授权见 D13。
 - `off` 只召回，`task` 只写已绑定任务，`all` 也写普通轮次。普通安装默认 `task`，已有安装保留原选择。Swarm 由宿主记忆插件控制启停，启用时保存绑定及未绑定的前台轮次。接入时说明数据去向并确认。
 - Swarm 接入可省略 `--capture`，也接受与插件行为一致的 `--capture all`。显式传 `off` 或 `task` 会在修改安装记录前报错，并提示使用 Swarm 记忆插件开关。迁移确认同样说明插件开启后的写入范围。
@@ -784,6 +784,12 @@ jiuwen-memory scan revoke
 - 读取授权与 `capture` 分开确认；两者开启前都展示 D9 的出站清单。同步授权另外展示目标空间的可见人群，并单独提示 `profile` 类含个人信息。
 - 导入内容写入时会经 Embedder 向量化，包含 `session_turn` 时还会发给 LLM 抽取，清单中按实际装配列出；dry-run 不发生任何出站。
 - 安装插件（DSH、Hermes 的 hook）时说明插件会在宿主进程内运行，并在关闭 hook 时卸载、恢复原配置。
+
+### D18：Portal 管理本机模型配置
+
+- Local 服务通过 `assemble_managed_server_runtime` 装配现有版本化模型配置接口；覆盖库存放在 `service.yaml` 旁的私有 SQLite 文件中，保存后由服务 Runtime 热应用。Swarm 全局默认模型写入 `service.yaml`，API Key 保存在加密凭据库，YAML 只保留引用。选择可解析的单一会话模型时，Swarm 随 capture 传递端点，本机服务用请求作用域隔离模型，不修改其它会话或全局默认。无法确定单一端点时沿用服务默认。
+- 模型配置接口只允许 `portal-operator` 与仍处于 `connected` 状态的 JiuwenSwarm 本机安装令牌。其它宿主令牌不能管理服务模型；授权仅限本机模型管理，不提升项目空间权限。
+- 配置页仍使用同一 `read_config` / `save_config` API、字段白名单、版本冲突检查和模型凭据存储，不为 Local 模式增加第二套配置格式或写入流程。
 
 ## 本版交付与上线条件
 

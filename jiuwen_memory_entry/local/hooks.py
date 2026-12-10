@@ -14,12 +14,15 @@ import json
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Literal, Protocol
 
 from jiuwen_memory.api import (
     BatchWriteItem,
+    ConflictError,
     Context,
     ContinuityRecovery,
     ContinuityWrite,
@@ -44,6 +47,7 @@ from jiuwen_memory_entry.local.turns import (
 
 RECALL_TIMEOUT_SECONDS = 2.0
 PROFILE_RECALL_TIMEOUT_SECONDS = 0.5
+TASK_CLASSIFY_TIMEOUT_SECONDS = 3.0
 TERMINAL_OPERATION_STATUSES = frozenset({"committed", "rejected", "stopped", "expired"})
 VIEW_BYTE_LIMIT = 16 * 1024
 DEFAULT_TOP_K = 10
@@ -191,7 +195,7 @@ class RecallExecutor:
                     self._active.discard(thread)
                 self._slots.release()
 
-        thread = threading.Thread(target=target, daemon=True)
+        thread = threading.Thread(target=copy_context().run, args=(target,), daemon=True)
         with self._lock:
             self._active.add(thread)
         thread.start()
@@ -210,6 +214,13 @@ class RecallExecutor:
             thread.join(remaining)
 
 
+_SWARM_TASK_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+
+def _swarm_task_lock(connector: str, session_id: str):
+    return _SWARM_TASK_LOCKS[hash((connector, session_id)) % len(_SWARM_TASK_LOCKS)]
+
+
 class HookService:
     def __init__(
         self,
@@ -223,6 +234,8 @@ class HookService:
         profile_executor: RecallExecutor | None = None,
         bind_collective=None,
         scene_backend: HookScene | None = None,
+        classify_task_document: Callable[..., str] | None = None,
+        write_captured_task_document: Callable | None = None,
     ) -> None:
         self._api = api
         self._turns = turns
@@ -233,11 +246,97 @@ class HookService:
         self._profile_executor = profile_executor or RecallExecutor(max_workers=2)
         self._bind_collective = bind_collective
         self._scene_backend = scene_backend
+        self._classify_task_document = classify_task_document
+        self._write_captured_task_document = write_captured_task_document
 
     def _require_scene(self) -> HookScene:
         if self._scene_backend is None:
             raise ValidationError("Hook scenes are not supported by this installation")
         return self._scene_backend
+
+    def bind_swarm_task(self, security, project: str, session_id: str, task_id: str, turn_id: str) -> dict:
+        """Select one task for this Swarm conversation using the normal task permissions."""
+        scope = Scope(org=self._policy.org, space=project)
+        connector = self._policy.connector_id
+        key = TurnKey(connector, project, session_id, turn_id)
+
+        def request(operation, **fields):
+            return self._api.continuity_task(scope, TaskRequest(operation, **fields), security=security)
+
+        def active(task):
+            binding_ids = []
+            for item in task.get("bindings", ()):
+                if not item.get("active"):
+                    continue
+                if item.get("connector_id") != connector:
+                    continue
+                if item.get("context_id") != session_id:
+                    continue
+                binding_ids.append(item["binding_id"])
+            return binding_ids
+
+        def get(target):
+            return request("get", task_id=target)
+
+        def change(operation, target, **fields):
+            return request(
+                operation, task_id=target, expected_revision=get(target)["revision"],
+                request_id=uuid.uuid4().hex, **fields,
+            )["task"]
+
+        def bind(target):
+            return change("bind", target, connector_id=connector, context_id=session_id)
+
+        with _swarm_task_lock(connector, session_id):
+            if turn_id and self._turns.get_operation(key):
+                raise ConflictError("turn", message="this turn already started writing memory")
+            task = get(task_id)
+            if task["state"] != "open":
+                raise ConflictError("task", message="task is closed")
+            matched = request("find", connector_id=connector, context_id=session_id)
+            previous = {item["task_id"]: active(get(item["task_id"])) for item in matched["tasks"]}
+            existing = active(task)
+            created = not existing
+            if created:
+                task = bind(task_id)
+            binding_id = active(task)[0]
+            removed = set()
+            capture_turn = bool(turn_id) and self._policy.capture in {"task", "all"}
+            try:
+                for target, bindings in previous.items():
+                    for old_binding in bindings:
+                        if target == task_id and old_binding == binding_id:
+                            continue
+                        change("unbind", target, binding_id=old_binding)
+                        removed.add(target)
+                if capture_turn:
+                    if not self._turns.assign_pending_task(key, task_id, binding_id):
+                        raise ConflictError("turn", message="this turn already started writing memory")
+            except Exception:
+                # The registry commits each task separately. Restore the prior
+                # conversation links before removing a newly created one.
+                try:
+                    for target in sorted(removed):
+                        if not active(get(target)):
+                            bind(target)
+                    if created:
+                        change("unbind", task_id, binding_id=binding_id)
+                except Exception as recovery_error:
+                    raise ConflictError(
+                        "task", message="task switch could not restore all previous bindings",
+                    ) from recovery_error
+                raise
+
+            if task_id in removed:
+                task = get(task_id)
+            return {
+                "status": "switched" if removed else "bound" if created else "already_bound",
+                "task_id": task_id,
+                "binding_id": binding_id,
+                "turn_capture_assigned": capture_turn,
+                "revision": task["revision"],
+                "task": task,
+            }
 
     def recall(self, security, request: RecallRequest) -> RecallResult:
         project = self._resolve_project(request)
@@ -420,6 +519,12 @@ class HookService:
     # -- capture -------------------------------------------------------------- #
 
     def capture(self, security, request: CaptureRequest) -> CaptureResult:
+        if self._policy.host == "jiuwenswarm":
+            with _swarm_task_lock(self._policy.connector_id, request.host_session_id):
+                return self._capture(security, request)
+        return self._capture(security, request)
+
+    def _capture(self, security, request: CaptureRequest) -> CaptureResult:
         recall = RecallRequest(
             host_session_id=request.host_session_id, turn_id=request.turn_id,
             prompt=request.prompt, project=request.project,
@@ -465,6 +570,8 @@ class HookService:
                 "event_id": self._event_id(key),
                 "digest": digest,
             }
+            if self._policy.host == "jiuwenswarm" and self._write_captured_task_document:
+                frozen["system_metadata"] = {"source_app": self._policy.host, "project": project}
         else:
             if self._policy.capture != "all":
                 return CaptureResult("not_written", reason="ordinary capture is disabled")
@@ -762,11 +869,42 @@ class HookService:
             return self._nonterminal(operation, "the original write request was discarded")
         frozen = operation.request
         scope = Scope(org=self._policy.org, space=frozen["project"])
+        metadata = frozen.get("system_metadata")
+        write_document = self._write_captured_task_document
+        if metadata is not None and write_document is None:
+            return self._nonterminal(operation, "task document writer is unavailable")
+        if metadata is not None and "memory_class" not in metadata:
+            result = None
+            classify = self._classify_task_document
+            if classify is not None:
+                result = self._executor.run(
+                    lambda: classify(
+                        strip_context_blocks(frozen["content"]), scope, security=security,
+                    ),
+                    TASK_CLASSIFY_TIMEOUT_SECONDS,
+                )
+            category = (
+                "long_term_memory"
+                if isinstance(result, str) and result.strip() == "long_term_memory"
+                else "daily_memory"
+            )
+            metadata = {**metadata, "memory_class": category}
+            # Persist before dispatch: the kernel fingerprints metadata along with the event.
+            try:
+                saved = self._turns.update_operation(
+                    operation.local_op_id, request={**frozen, "system_metadata": metadata}
+                )
+            except Exception:  # noqa: BLE001 - no write was dispatched
+                saved = None
+            if saved is None:
+                return self._nonterminal(operation, "could not freeze task document metadata")
         try:
-            units = self._api.add(
+            write = write_document if metadata is not None else self._api.add
+            units = write(
                 frozen["content"],
                 scope,
                 security=security,
+                system_metadata=metadata,
                 continuity=ContinuityWrite(
                     frozen["task_id"], frozen["binding_id"], frozen["event_id"]
                 ),
