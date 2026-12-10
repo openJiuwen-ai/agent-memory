@@ -26,7 +26,7 @@ from jiuwen_memory_entry.local.home import (
     init_home,
 )
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
-from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
+from jiuwen_memory_entry.local.http_agents import AgentImportBusyError, HttpAgentTarget
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
     _load_install,
@@ -178,7 +178,10 @@ def _manage_install(home, action, target, http=None):
                 return {"issues": [issue] if issue else []}
             if not install_instance_ref(fresh).config_root or len(covered) != 1:
                 return {"issues": ["target_changed"]}
-            kept = http.disconnect(home, target) if http else disconnect(home, target)
+            try:
+                kept = http.disconnect(home, target) if http else disconnect(home, target)
+            except AgentImportBusyError:
+                return {"issues": ["agent_import_busy"]}
             return {"issues": ["kept_changes"] if kept else []}
     return {"issues": ["target_changed"]}
 
@@ -242,12 +245,13 @@ def run_action(
 class PortalAgentConnections:
     def __init__(
         self, home: MemoryHome, authorize, *,
-        operator_homes=False, http: HttpAgentTarget | None = None,
+        operator_homes=False, http: HttpAgentTarget | None = None, check_disconnect=None,
     ):
         self.home = home
         self.authorize = authorize
         self.operator_homes = operator_homes
         self.http = http
+        self._check_disconnect = check_disconnect
         self._lock = threading.Lock()
         self._policy_lock = threading.Lock()
         self._busy = False
@@ -384,6 +388,8 @@ class PortalAgentConnections:
             raise PermissionDeniedError(message="local operator access required")
         if action == "status":
             return self._status()
+        if action == "disconnect" and self._check_disconnect is not None:
+            self._check_disconnect(target)
         if self.http and payload.get("initialize"):
             raise ValidationError("this HTTP instance is already running")
         # Keep policy changes ordered while allowing status polling during local I/O.

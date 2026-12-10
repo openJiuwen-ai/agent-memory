@@ -21,6 +21,7 @@ from jiuwen_memory.common.type_def import ChatMessage
 
 from .video_asr import VideoAsrConfig, VideoAsrService, run_video_asr
 from .video_models import MediumTermMemory, ShortTermMemory
+from .video_perception import VideoPerceptionPool
 from .video_prompts import (
     CAPTION_PROMPT,
     EVENT_LINK_WITH_ET_PROMPT_AIO,
@@ -33,8 +34,23 @@ from .video_prompts import (
 
 JSON_API_MAX_ATTEMPTS = 3
 DEFAULT_MAX_INLINE_VIDEO_BYTES = 50 * 1024 * 1024
+MIN_SPLIT_CLIP_SECONDS = 5.0
 
 logger = get_logger(__name__)
+
+
+def _snap_short_split(start_s: float, end_s: float, split_s: float) -> float:
+    """Keep tiny edge fragments in the existing clip instead of re-inferring them."""
+    if start_s < split_s < end_s and min(split_s - start_s, end_s - split_s) < (
+        MIN_SPLIT_CLIP_SECONDS
+    ):
+        snapped = start_s if split_s - start_s <= end_s - split_s else end_s
+        logger.info(
+            "VideoPipeline: short split snapped start=%.3f end=%.3f requested=%.3f actual=%.3f",
+            start_s, end_s, split_s, snapped,
+        )
+        return snapped
+    return split_s
 
 
 @dataclass(frozen=True)
@@ -67,6 +83,11 @@ class VideoPipelineConfig:
     vlm_max_inline_video_bytes: int = DEFAULT_MAX_INLINE_VIDEO_BYTES
     resume_from_stream: bool = True
     cleanup: bool = True
+    vlm_concurrency: int = 2
+
+    def __post_init__(self) -> None:
+        if type(self.vlm_concurrency) is not int or not 1 <= self.vlm_concurrency <= 8:
+            raise ValueError("vlm_concurrency must be an integer between 1 and 8")
 
 UPDATE_EVENT_TABLE_PROMPT_FORCE_CONTINUE = (
     UPDATE_EVENT_TABLE_PROMPT
@@ -619,7 +640,7 @@ def _judge_event_with_et(
     data, content, err = _call_openai_json_with_retry(
         llm_port=llm_port,
         prompt=prompt,
-        max_tokens=1024,
+        max_tokens=4096,
         validator=_validate_event_link_payload,
         call_name="judge_event_with_et",
         grow_token_budget=True,
@@ -1195,10 +1216,11 @@ def run_video_memory_pipeline_off(
     if vlm_port is None:
         raise ValueError("configure vlm_port in the video normalizer")
     logger.info(
-        "VideoPipeline: starting video=%s work_root=%s chunk_seconds=%d",
+        "VideoPipeline: starting video=%s work_root=%s chunk_seconds=%d vlm_concurrency=%d",
         redact_for_log(video_path),
         redact_for_log(work_root),
         chunk_seconds,
+        config.vlm_concurrency,
     )
     work_root = Path(work_root)
     segments_dir = work_root / "segments"
@@ -1884,7 +1906,10 @@ def run_video_memory_pipeline_off(
         gap = start_t - last_accepted_split_time_s
         return 0.0 <= gap < min_split_gap_s
 
-    def _apply_split(split_t: float, start_t: float, end_t: float, seg_id: int) -> None:
+    def _apply_split(
+        split_t: float, start_t: float, end_t: float, seg_id: int,
+        *, source_stm: ShortTermMemory,
+    ) -> None:
         nonlocal session_clip_ids
         nonlocal session_details
         nonlocal prev_stm
@@ -1892,7 +1917,25 @@ def run_video_memory_pipeline_off(
         nonlocal current_event_id
         nonlocal last_accepted_split_time_s
 
-        pre_stm, _, _ = _run_stm_for_segment(start_t, split_t, f"{seg_id}_a")
+        split_t = _snap_short_split(start_t, end_t, split_t)
+        internal_split = start_t < split_t < end_t
+        split_futures = None
+        if perception is not None and internal_split:
+            intervals = []
+            if split_t > start_t:
+                intervals.append((start_t, split_t, f"{seg_id}_a"))
+            if end_t > split_t:
+                intervals.append((split_t, end_t, f"{seg_id}_b"))
+            split_futures = iter(perception.submit_splits(intervals))
+
+        pre_stm = None
+        if split_t == end_t:
+            pre_stm = source_stm
+        elif split_t > start_t:
+            pre_stm, _, _ = (
+                perception.result(next(split_futures)) if split_futures is not None
+                else _run_stm_for_segment(start_t, split_t, f"{seg_id}_a")
+            )
         if pre_stm:
             _record_stm(pre_stm)
             session_clip_ids.append(pre_stm.id)
@@ -1918,7 +1961,14 @@ def run_video_memory_pipeline_off(
         current_event_id = None
         last_accepted_split_time_s = split_t
 
-        post_stm, _, _ = _run_stm_for_segment(split_t, end_t, f"{seg_id}_b")
+        post_stm = None
+        if split_t == start_t:
+            post_stm = source_stm
+        elif end_t > split_t:
+            post_stm, _, _ = (
+                perception.result(next(split_futures)) if split_futures is not None
+                else _run_stm_for_segment(split_t, end_t, f"{seg_id}_b")
+            )
         if post_stm:
             _record_stm(post_stm)
             session_clip_ids = [post_stm.id]
@@ -1968,7 +2018,7 @@ def run_video_memory_pipeline_off(
             return float(fallback_t)
         return None
 
-    def _run_stm_for_segment(
+    def _perceive_segment(
         start_t: float, end_t: float, seg_tag: str
     ) -> tuple[ShortTermMemory | None, list[float], str]:
         check_ingest_cancelled()
@@ -2001,17 +2051,27 @@ def run_video_memory_pipeline_off(
         asr_text = "\n".join(asr_lines) if asr_lines else "无可用音频或转录失败"
         pre_et_text = (
             "null"
-            if not current_event_table
+            if config.vlm_concurrency > 1 or not current_event_table
             else json.dumps(current_event_table, ensure_ascii=False, indent=2)
         )
         prompt = CAPTION_PROMPT.replace("{event_table}", pre_et_text)
         logger.info("VideoPipeline: running VLM inference segment=%s", seg_tag)
-        cap = _offline_vu(
-            out_clip,
-            prompt,
-            llm_port=vlm_port,
-            max_inline_video_bytes=config.vlm_max_inline_video_bytes,
-        )
+        try:
+            cap = _offline_vu(
+                out_clip,
+                prompt,
+                llm_port=vlm_port,
+                max_inline_video_bytes=config.vlm_max_inline_video_bytes,
+            )
+        finally:
+            if cleanup:
+                try:
+                    out_clip.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    logger.warning(
+                        "VideoPipeline: temporary segment cleanup failed segment=%s error_type=%s",
+                        seg_tag, type(cleanup_error).__name__,
+                    )
         logger.info("VideoPipeline: VLM inference completed segment=%s", seg_tag)
 
         visual_summary = str(cap.get("visual_summary", "")).strip()
@@ -2052,10 +2112,32 @@ def run_video_memory_pipeline_off(
             )
         return old_et or {}
 
+    perception = (
+        VideoPerceptionPool(config.vlm_concurrency, _perceive_segment)
+        if config.vlm_concurrency > 1 else None
+    )
+
+    def _run_stm_for_segment(start_t, end_t, seg_tag):
+        if perception is not None:
+            return perception.perceive(start_t, end_t, seg_tag)
+        return _perceive_segment(start_t, end_t, seg_tag)
+
     try:
         segments = _prepare_segments()
         logger.info("VideoPipeline: processing segments=%d", len(segments))
-        for seg in segments:
+        if resume_active:
+            remaining_segments = []
+            for segment in segments:
+                start_s = round(float(segment["start_s"]), 3)
+                end_s = round(float(segment["end_s"]), 3)
+                if not _is_segment_already_covered(start_s, end_s):
+                    remaining_segments.append(segment)
+            segments = remaining_segments
+        results = (
+            perception.ordered(segments) if perception is not None else
+            ((seg, None) for seg in segments)
+        )
+        for seg, prefetched in results:
             start_t = round(float(seg["start_s"]), 3)
             end_t = round(float(seg["end_s"]), 3)
             if resume_active and _is_segment_already_covered(start_t, end_t):
@@ -2070,7 +2152,7 @@ def run_video_memory_pipeline_off(
                 b for b in chapter_boundaries if start_t <= b < end_t
             ]
 
-            stm_full, _, _ = _run_stm_for_segment(
+            stm_full, _, _ = prefetched if perception is not None else _run_stm_for_segment(
                 start_t, end_t, f"{seg['segment_id']}"
             )
             if stm_full is None:
@@ -2108,6 +2190,7 @@ def run_video_memory_pipeline_off(
                         start_t,
                         end_t,
                         int(seg.get("segment_id", 0) or 0),
+                        source_stm=stm_full,
                     )
                     continue
 
@@ -2263,6 +2346,8 @@ def run_video_memory_pipeline_off(
                         for i, pstm in enumerate(pending_stms):
                             st_i = float(pstm.time_range[0])
                             ed_i = float(pstm.time_range[1])
+                            if st_i <= split_t <= ed_i:
+                                split_t = _snap_short_split(st_i, ed_i, split_t)
                             if st_i + eps < split_t < ed_i - eps:
                                 split_idx = i
                                 split_seg_start = st_i
@@ -2327,6 +2412,7 @@ def run_video_memory_pipeline_off(
                             split_seg_start,
                             split_seg_end,
                             int(seg.get("segment_id", 0) or 0),
+                            source_stm=pending_stms[split_idx],
                         )
 
                         for pstm in pending_stms[split_idx + 1:]:
@@ -2698,6 +2784,8 @@ def run_video_memory_pipeline_off(
         if session_clip_ids:
             _finalize_session()
     finally:
+        if perception is not None:
+            perception.close()
         gc.collect()
 
     logger.info(

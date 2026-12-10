@@ -21,10 +21,12 @@ _D = "default"
 # 默认 prompts 段（顶层 ``prompts``）：按 phase/key 命名引用。metadata 只写 key，
 # 运行时由 PromptRegistry 按 key 查文本。这里给出空骨架——具体 prompt 由用户在 yml
 # 里覆盖；空 dict 表示该 phase 下无可用 prompt（consolidate/reflect 步会回退到规则）。
+# ``abstract`` 是 CONSOLIDATE 升华归纳的整段 system prompt（llm 抽象器），空时回退内置文本。
 _PROMPTS_DEFAULT: dict[str, dict[str, str]] = {
     "extract": {},
     "consolidate": {},
     "reflect": {},
+    "abstract": {},
 }
 
 
@@ -117,7 +119,7 @@ def default_config_dict() -> dict[str, Any]:
             # 无默认影子索引端口时跳过装配。
             "watch_document": True,
         },
-        # 顶层 prompts 段：按 phase（consolidate/reflect）→ key → prompt 文本。
+        # 顶层 prompts 段：按 phase（extract/consolidate/reflect/abstract）→ key → prompt 文本。
         # 与 globals 同级，由 AssemblyContext 抽取到 globals["prompts"] 供
         # PromptRegistry 加载。metadata 只引用 key，不内联 prompt 文本。
         "prompts": _PROMPTS_DEFAULT,

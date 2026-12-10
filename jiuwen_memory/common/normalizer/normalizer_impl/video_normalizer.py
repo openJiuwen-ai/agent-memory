@@ -42,6 +42,7 @@ class VideoNormalizer(Normalizer):
         self,
         *,
         chunk_seconds: int = 30,
+        vlm_concurrency: int = 2,
         asr_port: VideoAsrService | None = None,
         asr_language: str = "",
         asr_chunk_seconds: int = 600,
@@ -55,6 +56,9 @@ class VideoNormalizer(Normalizer):
     ) -> None:
         if chunk_seconds <= 0:
             raise ValidationError("chunk_seconds must be greater than zero")
+        if type(vlm_concurrency) is not int or not 1 <= vlm_concurrency <= 8:
+            raise ValidationError("vlm_concurrency must be an integer between 1 and 8")
+        self._vlm_concurrency = vlm_concurrency
         if asr_chunk_seconds <= 0:
             raise ValidationError("asr_chunk_seconds must be greater than zero")
         if vlm_max_inline_video_bytes <= 0:
@@ -90,6 +94,7 @@ class VideoNormalizer(Normalizer):
         params = dict(config or {})
         return cls(
             chunk_seconds=int(params.get("chunk_seconds", 30)),
+            vlm_concurrency=params.get("vlm_concurrency", 2),
             asr_port=asr_port,
             asr_language=str(params.get("asr_language", "")),
             asr_chunk_seconds=int(params.get("asr_chunk_seconds", 600)),
@@ -276,6 +281,7 @@ class VideoNormalizer(Normalizer):
                 run_root,
                 VideoPipelineConfig(
                     chunk_seconds=self._chunk_seconds,
+                    vlm_concurrency=self._vlm_concurrency,
                     asr_port=asr,
                     asr_language=self._asr_language or None,
                     asr_chunk_seconds=self._asr_chunk_seconds,
@@ -362,6 +368,7 @@ def _time_range(item: dict[str, Any], key: str, label: str) -> tuple[float, floa
 def _build(config):
     return VideoNormalizer(
         chunk_seconds=int(config.get("chunk_seconds", 30)),
+        vlm_concurrency=config.get("vlm_concurrency", 2),
         asr_port=VideoAsrProducer.dep(config, "asr_port"),
         asr_language=str(config.get("asr_language", "")),
         asr_chunk_seconds=int(config.get("asr_chunk_seconds", 600)),

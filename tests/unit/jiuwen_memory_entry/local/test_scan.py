@@ -198,16 +198,31 @@ def test_hermes_memory_roots_do_not_overlap(homes):
     _touch(homes.hermes / "memories" / "MEMORY.md")
     _touch(profiles / "work" / "memories" / "USER.md")
     _touch(profiles / "life" / "memories" / "MEMORY.md")
+    _touch(homes.hermes / "state.db")
+    _touch(profiles / "work" / "state.db")
+    _touch(profiles / "sessions-only" / "state.db")
+    _touch(profiles / "default" / "state.db")
     results = _host(probe_all(_ALLOWED), "hermes")
     assert {result.state for result in results} == {"found"}, (
         "every instance holds a memories directory with a marker"
     )
     roots = {result.instance["profile"]: result.memory_roots for result in results}
+    assert len(results) == len(roots), "default must point only to the root instance"
     assert roots == {
-        "default": (str((homes.hermes / "memories").resolve()),),
-        "work": (str((profiles / "work" / "memories").resolve()),),
+        "default": (
+            str((homes.hermes / "memories").resolve()), str((homes.hermes / "state.db").resolve()),
+        ),
+        "work": (
+            str((profiles / "work" / "memories").resolve()),
+            str((profiles / "work" / "state.db").resolve()),
+        ),
         "life": (str((profiles / "life" / "memories").resolve()),),
-    }, f"each instance must offer exactly its own memories directory: {roots}"
+        "sessions-only": (str((profiles / "sessions-only" / "state.db").resolve()),),
+    }, f"each instance must offer only its own memory sources: {roots}"
+    types = {result.instance["profile"]: set(result.importable) for result in results}
+    assert types["default"] == types["work"] == {"fact", "profile", "session_turn"}
+    assert types["life"] == {"fact", "profile"}
+    assert types["sessions-only"] == {"session_turn"}
     offered = [Path(root) for pair in roots.values() for root in pair]
     for one, two in combinations(offered, 2):
         assert not one.is_relative_to(two) and not two.is_relative_to(one), (
@@ -218,8 +233,9 @@ def test_hermes_memory_roots_do_not_overlap(homes):
 def test_dsh_profiles_are_separate_instances(homes):
     (homes.dsh / "profiles" / "desktop").mkdir(parents=True)
     (homes.dsh / "profiles" / "dsh-tui").mkdir(parents=True)
+    (homes.dsh / "profiles" / "web").mkdir(parents=True)
     results = _host(probe_all(_ALLOWED), "dsh")
-    assert [result.instance["profile"] for result in results] == ["desktop", "dsh-tui"]
+    assert [result.instance["profile"] for result in results] == ["desktop", "web"]
     assert {result.state for result in results} == {"found"}, "profile directories must be found"
     assert all(
         result.instance["config_root"] == str(homes.dsh.resolve()) for result in results
@@ -231,10 +247,10 @@ def test_dsh_profiles_are_separate_instances(homes):
 
 
 def test_dsh_sessions_belong_to_one_instance(homes):
-    (homes.dsh / "profiles" / "dsh-tui").mkdir(parents=True)
+    (homes.dsh / "profiles" / "web").mkdir(parents=True)
     (homes.dsh / "profiles" / "desktop").mkdir(parents=True)
     results = _host(probe_all(_ALLOWED), "dsh")
-    assert [result.instance["profile"] for result in results] == ["desktop", "dsh-tui"], (
+    assert [result.instance["profile"] for result in results] == ["desktop", "web"], (
         "the owning profile follows PROFILES order, not the order directories appear in"
     )
     assert {result.state for result in results} == {"found"}, (
@@ -253,7 +269,7 @@ def test_dsh_sessions_belong_to_one_instance(homes):
 
 def test_dsh_shared_sessions_note_keeps_missing_cli_reason(homes, monkeypatch):
     (homes.dsh / "profiles" / "desktop").mkdir(parents=True)
-    (homes.dsh / "profiles" / "dsh-tui").mkdir(parents=True)
+    (homes.dsh / "profiles" / "web").mkdir(parents=True)
     monkeypatch.setattr(shutil, "which", lambda command: None)
     owner, later = _host(probe_all(_ALLOWED), "dsh")
     assert {result.state for result in (owner, later)} == {"found"}, (
@@ -569,17 +585,15 @@ def test_project_memory_without_user_instance_is_only_listed(homes):
 
 def test_importable_types_follow_capabilities(homes):
     _installed(homes)
+    _touch(homes.hermes / "state.db")
     report = probe_all(_ALLOWED)
     importable: dict[str, set[str]] = {}
     for result in report.results:
         importable.setdefault(result.host, set(result.importable))
     assert importable.get("dsh") == {"session_turn"}, "DSH has no built-in long-term memory"
-    assert "session_turn" not in importable.get("hermes", set()), (
-        "Hermes session import is unverified"
-    )
-    assert importable.get("hermes") == {"fact", "profile"}
+    assert importable.get("hermes") == {"fact", "profile", "session_turn"}
     assert importable.get("codex") == {"fact", "session_turn"}
-    assert importable.get("workbuddy") == {"profile", "fact", "daily_log"}
+    assert importable.get("workbuddy") == {"profile", "daily_log"}
 
 
 def test_scan_skips_unreadable_home_and_reports_other_clients(homes, monkeypatch):

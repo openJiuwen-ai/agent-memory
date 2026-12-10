@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-06 |
+| 最近一次修订日期 | 2026-12-08 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
@@ -77,6 +77,8 @@ dimension 必须等于宿主声明的已有向量库维度，本机为 1024，�
 SDK 的 `Config` 直接接收内核配置。
 
 固定个人 HTTP Portal 可用绝对路径 `http.local_agent_home` 指定 Agent 安装记录和凭据的存放根目录。默认在操作系统用户的本机数据目录下保存。回环地址、监听端口、启动配置文件路径列表和固定个人身份共同区分各实例的安装记录。没有启动配置文件时使用空路径列表，同一存放根目录、回环地址、端口和固定个人身份重启后复用记录。MCP 访问当前 HTTP 实例的回环地址，写入目标由该 HTTP Runtime 决定。
+
+固定个人 HTTP 服务可通过 `http.agent_write_target` 配置第三方 Agent 的共同写入范围。配置为对象，包含字符串 `space`、`agent` 和 `session`，组织和用户取已认证的固定个人主体。省略配置时使用该主体的默认范围。HTTP MCP 新写入和 Portal 历史导入使用这份范围。配置了 `space` 时，HTTP MCP 检索也使用同一项目空间。宿主显式绑定了其他写入范围的浏览器会话只显示原有接入操作。
 
 ## Portal 配置保存与恢复
 
@@ -612,6 +614,19 @@ Composer 的 `params.hierarchy_profiles` 配置；显式 Composer 不自动合�
 
 
 ## 视频本地媒体目录配置
+
+视频 normalizer 的 `params.chunk_seconds` 为基础切片目标秒数，缺省 30；
+`params.vlm_concurrency` 为单次视频规约的 VLM 工作线程上限，缺省 2，接受 1～8 的整数
+（不接受布尔值、字符串或小数）。基础切片和动态细分共用此上限；此配置不是跨视频或跨进程
+的全局请求限流。设为 1 使用原有串行视觉描述及动态事件表上下文；大于 1 时并行提取片段内
+视觉事实，视觉提示词的事件表为 null，事件更新与边界决策仍按时间顺序执行。因此并发模式
+不保证与串行输出完全一致。改变配置须重建 Runtime，不属于 Portal 模型热更新字段。
+取消会停止后续调度及应用层重试，但已发送的同步模型请求须返回或超时后才能回收工作线程。
+视觉任务完成即在窗口内独立补位，不等待事件消费。未消费基础片段（含在途）最多为并发数的
+两倍；当前细分对优先调度并共用活动请求上限，两个子片段可同时理解，但按前后顺序更新事件。
+单任务缓存近期视觉结果，只复用完全相同起止时间的结果；新的子区间仍重新理解，不从父描述
+推断子描述，零长度区间不调用模型。结果不提前写入记忆；异常退出取消排队任务并等待在途线程，再释放
+模型快照与临时媒体。无源重跑或服务重启后的任务恢复语义不因并发配置改变。
 
 `normalizer.<name>.params.local_media_roots` 是服务端配置的列表，每项仅包含 `scope`
 和 `root`。`scope` 可声明 org/space/user/agent/session，org 必须为非空字符串，其他

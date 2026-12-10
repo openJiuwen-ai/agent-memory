@@ -441,7 +441,7 @@ def test_personal_sdk_portal_cannot_manage_a_separate_service(
             assert browser.shared == shared
             status, data = browser.call("agent_connections", {"action": "status"})
             assert status == 200 and data["availability"] == "unsupported"
-            assert "service_home" not in data and len(data["clients"]) == 7
+            assert "service_home" not in data and len(data["clients"]) == 6
             assert browser.call("agent_connections", {"action": "scan"})[0] == 403
         finally:
             await provider.shutdown()

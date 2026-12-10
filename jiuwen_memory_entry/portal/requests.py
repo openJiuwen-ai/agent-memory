@@ -32,8 +32,10 @@ PROFILE_SUMMARY_VERBS = frozenset({
     "profile-summary", "profile-summary-edit", "evolve", "job_status",
 })
 EXPERIENCE_VERBS = {"experience_list", "experience_get", "experience_rate"}
+AGENT_IMPORT_VERB = "agent_import"
 BROWSER_VERBS = CONFIG_VERBS | EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | {
     "list", "search", "add", "get", "update", "batch_update", "delete", "agent_connections",
+    AGENT_IMPORT_VERB,
 }
 _MAX_EXPERIENCES = 10000
 
@@ -305,18 +307,19 @@ def _with_personal_space(payload, write_scope):
     return updated
 
 
-def invoke_agent_mcp(api, verb, payload, security, *, source_app: str):
+def invoke_agent_mcp(api, verb, payload, security, *, source_app: str, write_scope=None):
     """Limit installed HTTP clients to the owner's personal memory operations."""
     if verb == "status" and payload == {}:
         return {"status": "ok"}
     if verb == "add" and isinstance(payload, dict) and payload.keys() == {"content"}:
         return invoke_browser_api(
             api, "add", {**payload, "scope": {}}, security=security, source_app=source_app,
+            write_scope=write_scope,
         )
     if verb == "search" and isinstance(payload, dict) and payload.keys() == {"query"}:
         return invoke_browser_api(
             api, "search", {**payload, "context": {"extensions": {"personal": {}}}},
-            security=security,
+            security=security, write_scope=write_scope,
         )
     raise ValidationError("invalid Portal Agent request")
 

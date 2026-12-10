@@ -10,14 +10,13 @@ from pathlib import Path
 from typing import Protocol
 
 from jiuwen_memory_entry.local.capture_filter import strip_closed_context_blocks
+from jiuwen_memory_entry.local.sync.access import MAX_READ_BYTES, TRUNCATED_FILE_REASON
 from jiuwen_memory_entry.local.sync.model import (
     ImportItem,
     ItemId,
     ScanResult,
     SourceFile,
 )
-
-MAX_READ_BYTES = 2 * 1024 * 1024
 
 
 class SourceReader(Protocol):
@@ -45,6 +44,16 @@ class SourceReader(Protocol):
         ...
 
 
+def finish_scan(access, result: ScanResult) -> ScanResult:
+    if access.truncated:
+        for key in result.complete:
+            result.complete[key] = False
+    issues = [*result.skipped, *access.skipped]
+    issues.extend((path, TRUNCATED_FILE_REASON) for path in access.truncated)
+    result.skipped = list(dict.fromkeys(issues))
+    return result
+
+
 def read_text(path: Path, *, max_bytes: int = MAX_READ_BYTES) -> tuple[str, bool]:
     data = path.read_bytes()
     raw = data[:max_bytes]
@@ -57,23 +66,34 @@ def _entry_key(host: str, relative: str, text: str, index: int) -> str:
     return f"{host}:{relative}#{digest}:{index}"
 
 
-def split_markdown(text: str) -> list[str]:
+def split_markdown(text: str, *, bare_headings: set[str] | None = None) -> list[str]:
     chunks: list[str] = []
     current: list[str] = []
+    has_content = False
+    legacy_heading = False
+
+    def finish_chunk() -> None:
+        if has_content:
+            chunks.append("\n".join(current).strip())
+        elif bare_headings is not None and legacy_heading and current[0]:
+            bare_headings.add(current[0])
+
     for line in text.splitlines():
-        if line.startswith("## ") or line.startswith("# "):
-            if current and "\n".join(current).strip():
-                chunks.append("\n".join(current).strip())
+        if re.match(r"^#{1,6}\s+", line):
+            finish_chunk()
             current = [line.lstrip("# ").strip()]
+            has_content = False
+            legacy_heading = line.startswith(("# ", "## "))
         elif line.startswith("- "):
-            if current and "\n".join(current).strip():
-                chunks.append("\n".join(current).strip())
+            finish_chunk()
             current = [line[2:].strip()]
+            has_content = bool(current[0])
+            legacy_heading = False
         else:
             current.append(line)
-    if current and "\n".join(current).strip():
-        chunks.append("\n".join(current).strip())
-    return chunks or ([text.strip()] if text.strip() else [])
+            has_content = has_content or bool(line.strip())
+    finish_chunk()
+    return chunks
 
 
 def normalized_digest(text: str) -> str:
@@ -91,6 +111,7 @@ def _item_root(access, path) -> str:
 
 def scan_markdown(
     access, path, *, host: str, kind: str, collection: str, whole_file: bool = False,
+    result: ScanResult | None = None,
 ) -> list[ImportItem]:
     # 先在整段文本上去掉成对的召回注入块，避免标记与召回条目被拆到不同 chunk，
     # 使逐条 strip_context_blocks 失效；只删成对块，未闭合标记不吞掉其后条目。
@@ -106,16 +127,22 @@ def scan_markdown(
             )
         ]
     items = []
-    for index, chunk in enumerate(split_markdown(text)):
+    root = _item_root(access, path)
+    bare_headings: set[str] = set()
+    for index, chunk in enumerate(split_markdown(text, bare_headings=bare_headings)):
         digest = normalized_digest(chunk)
         items.append(
             ImportItem(
                 item_id=ItemId(kind, collection, digest),
                 text=chunk,
                 locator=f"{collection}#{index + 1}",
-                root=_item_root(access, path),
+                root=root,
             )
         )
+    # These source headings still exist, so legacy output IDs must not be mirror-deleted.
+    if result is not None:
+        for heading in bare_headings:
+            result.retained_items.add((root, ItemId(kind, collection, normalized_digest(heading))))
     return items
 
 
@@ -133,23 +160,7 @@ def markdown_items(
     # 未闭合标记原样保留，其后的条目不会被当成源端已删除。
     text = strip_closed_context_blocks(text)
     relative = path.relative_to(root).as_posix()
-    chunks: list[str] = []
-    current: list[str] = []
-    for line in text.splitlines():
-        if line.startswith("## ") or line.startswith("# "):
-            if current and "\n".join(current).strip():
-                chunks.append("\n".join(current).strip())
-            current = [line.lstrip("# ").strip()]
-        elif line.startswith("- "):
-            if current and "\n".join(current).strip():
-                chunks.append("\n".join(current).strip())
-            current = [line[2:].strip()]
-        else:
-            current.append(line)
-    if current and "\n".join(current).strip():
-        chunks.append("\n".join(current).strip())
-    if not chunks and text.strip():
-        chunks = [text.strip()]
+    chunks = split_markdown(text)
     items: list[ImportItem] = []
     for index, chunk in enumerate(chunks):
         items.append(

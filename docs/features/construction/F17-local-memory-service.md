@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-12-07 |
+| 日期 | 2026-12-08 |
 | 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
 | 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
 | 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 9 项。完整真机矩阵见「验证」 |
@@ -53,7 +53,7 @@
 
 | 宿主 | 整理过的记忆 | 会话历史 | 依据 |
 |---|---|---|---|
-| Codex | `~/.codex/memories_1.sqlite` 的 `stage1_outputs`（每会话一行：`raw_memory`、`rollout_summary`、`source_updated_at`）；开启记忆后另有 `~/.codex/memories/` | `~/.codex/sessions/年/月/日/rollout-*.jsonl`，用户与助手消息在 `response_item`（`type=message`），本轮最终回答也见 `event_msg` 的 `task_complete.last_agent_message` | 本机 0.166.0 实查结构 |
+| Codex | 旧版 `~/.codex/memories_1.sqlite` 的 `stage1_outputs.raw_memory` 与 `~/.codex/memories/*.md`；新版 `~/.codex/memories_v2/memory_summary.md` 整合摘要 | `~/.codex/sessions/年/月/日/rollout-*.jsonl`，用户与助手消息在 `response_item`（`type=message`），本轮最终回答也见 `event_msg` 的 `task_complete.last_agent_message` | 本机确认两种记忆布局 |
 | DSH | **无内置长期记忆** | `~/.dsh/sessions/<工作区>/session-*/session.v4.jsonl.zstd`：zstd 压缩、带格式版本（当前 v4）的事件流 | 本机 0.2.2-rc.1 实查结构 |
 | Hermes | `~/.hermes/memories/MEMORY.md`（环境事实与经验）、`USER.md`（用户画像）；每个 profile 另有 `~/.hermes/profiles/<名>/memories/` | `~/.hermes/state.db`（SQLite） | 官方文档摘要 |
 | WorkBuddy | `~/.workbuddy/USER.md`（用户信息）、`SOUL.md` / `IDENTITY.md`（行为与角色设定）；项目内 `.workbuddy/memory/<日期>.md` 每日日志；企业版可能在 `~/.codebuddy/memories/<项目>/` | 未知 | 社区文章，来源互相矛盾 |
@@ -433,7 +433,7 @@ xwh 的 `codex/role-memory-mcp-dual-transport` 分支（`b9b2d1cd`、`4e39c533`�
 | 宿主 | MCP 写入位置 | hook 的实现 | hook 默认 | 原因 |
 |---|---|---|---|---|
 | Codex | `~/.codex/config.toml` 的 `[mcp_servers.jiuwen-memory]` | `hooks.json` 登记 `UserPromptSubmit` / `Stop` 命令（配置级） | **开** | 只改配置；0.166.0 已核实事件 |
-| DSH | 已存在 profile 的 `cordis.patch.yml` 通过 `insert` 加载 `@deepseek-ai/dsh-mcp-client`；Windows 首次启动前 desktop 缺失但安装证据有效时，在确认接入后创建 desktop；Skill 写到 `~/.dsh/skills/jiuwen-memory/` | Cordis 插件（`jiuwen_memory_adapter/deepseek_harness/`） | 关 | 需安装代码插件；开发者预览版，插件接口随版本变，支持的 `dsh-tui`、`web` 按实际存在情况分别安装，缺失时不代为创建 |
+| DSH | 已存在 profile 的 `cordis.patch.yml` 通过 `insert` 加载 `@deepseek-ai/dsh-mcp-client`；Windows 首次启动前 desktop 缺失但安装证据有效时，在确认接入后创建 desktop；Skill 写到 `~/.dsh/skills/jiuwen-memory/` | Cordis 插件（`jiuwen_memory_adapter/deepseek_harness/`） | 关 | 需安装代码插件；开发者预览版，插件接口随版本变，`web` 按实际存在情况安装，缺失时不代为创建 |
 | Hermes | `~/.hermes/config.yaml` 的 MCP 段（每个 profile 一份） | `MemoryProvider` 插件 | 关 | 需安装代码插件；且 Hermes **同时只能启用一个外部记忆插件**，开启会替换用户现有的插件 |
 | WorkBuddy | 社区版写 `~/.workbuddy/mcp.json` 与对应 Skill，企业版写 `~/.codebuddy/mcp.json` 与对应 Skill；每版独立安装，不共用令牌。不支持旧版 `~/.codebuddy.json` | 宿主自带 hook 配置（待实测） | 关 | 是否有"发言前""回答后"事件未证实；实测确认后可按配置级 hook 规则改为默认开 |
 | JiuwenSwarm | —（原生记忆插件） | 原生插件 `prefetch` / `sync_turn` | 始终开 | 现状不变 |
@@ -446,14 +446,14 @@ xwh 的 `codex/role-memory-mcp-dual-transport` 分支（`b9b2d1cd`、`4e39c533`�
 
 **安装实例：宿主名不足以标识要接入的对象**
 
-同一宿主可能有多个实例：Hermes 的多个 profile、DSH 的 `desktop` / `dsh-tui` / `web` profile，以及 WorkBuddy 的 `community` / `enterprise` 版别。一个**安装**对应一个实例，各有自己的主体、令牌和配置条目。
+同一宿主可能有多个实例：Hermes 的多个 profile、DSH 的 `desktop` / `web` profile，以及 WorkBuddy 的 `community` / `enterprise` 版别。一个**安装**对应一个实例，各有自己的主体、令牌和配置条目。
 
 - 安装记录新增 `instance`：`{kind, config_root, profile?, edition?, scope?, project_root?}`，其中 `config_root` 存**规范化后的真实路径**（解析符号链接），并参与安装选择。同一宿主的两个实例是两个安装，不共用凭据；旧记录缺少配置根时，从已写入的宿主配置路径恢复可唯一确定的实例，确认接入后补全记录。
 - 选择规则（`hooks`、`sync`、`disconnect` 等所有按宿主操作的命令一致）：
   - 该宿主只有一个有效安装时，可以只写宿主名；
   - 有多个时，必须用 `--install <ID>`，或用 `--profile` / `--edition` / `--scope` 唯一确定；否则报错并列出候选，不默认选第一条。
 - `connect` 按实例去重：同一实例重复 `connect` 续做原安装，不同实例新建安装。
-- Hermes 的外部记忆插件绑定**初始化它的 profile**，因此 hook 也按 profile 开关；同一 profile 内只替换该 profile 的 `memory.provider`。DSH 未指定 profile 时覆盖当时已经存在的受支持 profile；Windows 首次启动候选明确对应缺失的 `desktop`，确认接入时才创建该 profile。`dsh-tui`、`web` 缺失时不会被代为创建。
+- Hermes 的外部记忆插件绑定**初始化它的 profile**，因此 hook 也按 profile 开关；同一 profile 内只替换该 profile 的 `memory.provider`。DSH 未指定 profile 时覆盖当时已经存在的受支持 profile；Windows 首次启动候选明确对应缺失的 `desktop`，确认接入时才创建该 profile。`web` 缺失时不会被代为创建。
 
 **已有安装的升级**：旧安装记录没有 `instance`，升级时按"优先保留原身份与绑定"映射，不能唯一映射时让用户选择。
 
@@ -487,7 +487,7 @@ WorkBuddy 的社区版与企业版按 edition 分开识别、接入和断开。�
 |---|---|---|---|---|---|
 | Codex | 支持 | 支持（hook） | 支持（hook） | 支持 | 支持 |
 | DSH | 支持 | 支持（插件） | 支持（插件） | 不支持（无内置长期记忆） | 支持（v4 格式） |
-| Hermes | 支持 | 支持（插件 `prefetch`） | 支持（插件 `sync_turn`） | 支持 | 待实测（`state.db` 结构） |
+| Hermes | 支持 | 支持（插件 `prefetch`） | 支持（插件 `sync_turn`） | 支持 | 支持（各 profile 的 `state.db`） |
 | WorkBuddy | 支持 | 待实测 | 待实测 | 支持（格式实测后） | 不支持（位置未知） |
 
 - 对"待实测"或"不支持"的能力，`--hooks`、`--sessions` 等返回"该宿主当前不支持此能力"与原因，退出码区别于失败；MCP 接入与已核实格式的记忆导入不受影响，可单独交付。
@@ -558,6 +558,7 @@ jiuwen-memory sync revoke <宿主> [--install ID]
     - 整个文件作为一个条目的（见下），集合内标识固定为文件本身，内容变化就是同一条目的更新；
     - Markdown 中逐条拆分、没有自带 ID 的条目，用**规范化正文的指纹**（去首尾空白、统一换行）。插入、重排不会改变已有条目的标识；**内容一改，就是一条新条目，旧条目按缺席处理**，不做"一消失一新增即替换"的推断。
   - **哪些按条目拆分**：`USER.md` 与 `MEMORY.md` 都按 Markdown 条目拆分，稳定标识为“类型 + 逻辑集合 + 规范化正文摘要”；这样镜像单条画像写入只更新该条，不会替换整份画像。升级前同步过的整份 `USER.md` 旧 `:file` 行在首次新扫描时按替换迁移。具体拆分方式随实测格式定稿。
+  - Markdown 裸标题不再生成新记忆。升级前已同步的裸标题仍出现在原文件时，其旧来源标识保留为扫描命中，避免镜像删除误判。源文件确实移除该标题时，仍按完整扫描和既有镜像删除规则处理。
   - 标识的作用范围包含来源根和 profile，所以相同正文出现在两个 profile 里，是两条合法的独立条目。
 - 正文摘要只用于判断内容是否变化，不用于判断是不是同一条。
 - 读取器只读，SQLite 的约束写成可验收的形式：**只读打开、有限等待（繁忙超时 2 秒）、在一个只读事务内读出一致快照；繁忙超时或格式不支持时，把该范围标为未完整扫描并报告跳过**，不阻塞宿主、不重试到超时为止。
@@ -568,12 +569,13 @@ jiuwen-memory sync revoke <宿主> [--install ID]
 | 类型 | 来源举例 | 默认授权 | 写入方式 |
 |---|---|---|---|
 | `profile` 用户画像 | Hermes / WorkBuddy 的 `USER.md` | 包含，授权时单独提示含个人信息 | 写为用户画像类记忆 |
-| `fact` 长期事实与经验 | Hermes `MEMORY.md` 各条目、Codex `stage1_outputs.raw_memory`、`~/.codex/memories/` | 包含 | 已是整理过的事实，直接写入，不调用模型抽取 |
+| `fact` 长期事实与经验 | Hermes `MEMORY.md` 各条目、Codex `stage1_outputs.raw_memory`、`~/.codex/memories/` 与 `memories_v2/memory_summary.md` | 包含 | 已是整理过的事实，直接写入，不调用模型抽取 |
 | `daily_log` 每日日志 | WorkBuddy `.workbuddy/memory/<日期>.md` | 包含 | 写为日志类记忆，保留日期 |
 | 角色与行为设定 | WorkBuddy `SOUL.md` / `IDENTITY.md`、各宿主的 `AGENTS.md` | **不提供此类型** | 是给该宿主的指令，导入会影响其他 Agent |
 | `session_turn` 会话历史 | Codex rollout、DSH 会话、Hermes `state.db` | 不包含，需显式加入 | 经抽取写入，一条来源可能产生多条记忆；只取用户与助手可见文本，过滤规则同 D9 |
 
-- DSH 没有内置长期记忆，只能导入会话历史；会话为 zstd 压缩、带格式版本的事件流，读取器只支持已知版本（当前 v4），未知版本标为未完整扫描并报告。
+- DSH 没有内置长期记忆，只能导入会话历史。v4 会话可能由连续追加的多个 zstd 帧组成，读取器跨帧解压并适配桌面版的 `data` 事件和旧版的 `payload` 事件。只读取真实用户发言与助手可见文本。未知格式、压缩帧未写完整或解压后超过 16 MiB 时，跳过对应文件并将扫描范围标为未完整。
+- Hermes 只读打开所选 profile 的 `state.db`，按 `session_id` 分组，兼容 `timestamp` 和 `created_at`。轮次以该数据库内首条用户消息的行 ID 定位，追加助手答复仍属于同一轮。读取可见的问答正文，略过工具事件、旁听输入和压缩摘要。无法识别的数据库结构记为未完整扫描。
 - Hermes 条目的分隔方式、WorkBuddy 的目录结构须在选定版本上实测后定稿。
 - 每条记忆带来源标记：`source_app`、来源根、稳定条目标识、源内容摘要、同步操作标识；原记录里的作者只作为"声称作者"保存，不当作已认证身份（与角色记忆 F11 第 8 节一致）。
 - 本同步导入的是**个人记忆**，不绑定任务；把历史导入到某个任务仍走 F11 第 8 节的 `batch_add` + `continuity` 路径。
@@ -634,7 +636,7 @@ jiuwen-memory sync revoke <宿主> [--install ID]
   - 内核明确拒绝且回执表明未执行：任何类型都可自动重发；仅有 `writing` 记录不能证明请求未发出。
   - **确定性直写**（`profile` / `fact` / `daily_log`，不调用模型抽取，同样的输入得到同样的输出）：部分写入后，若对每个已发现单元逐一检查统一删除条件全部满足（本批创建、无其他引用、未被修改），**证明产物已安全清理后**可整批重写；默认后端没有原子删除能力时不清理，置 `unconfirmed`，不删除、不重写。这里的"清理部分产物"属于破坏性清理，**只能在下方空间级恢复的第三步执行**，不能在逐条恢复时立即删除。
   - **会话抽取**（`session_turn`，经模型抽取）：两次抽取可能得到不同结果，即使清理成功也不能保证重写与第一次一致。只有第一次的**抽取结果已被持久化**（冻结的抽取输出）时才自动续写剩余部分；否则一律置 `unconfirmed`。本版普通 `add` 的抽取不产出冻结结果，因此会话来源的部分写入在本版一律进入 `unconfirmed`。
-- **哪些失败可以自动重试**：只有能确认**没有产生任何写入**的失败，才在下次同步自动重试——例如授权校验拒绝、内核明确拒绝（校验错误、权限拒绝）且回执表明未执行。结果未知的失败（超时、连接中断、`add` 返回前崩溃）一律按上面的恢复规则处理，不能证明时进入 `unconfirmed`。
+- **哪些失败可以重试**：只有确认本次没有提交到目标记忆库时，来源条目才可在下次同步重试。会话候选抽取收到明确标记的模型超时或服务错误时，派生记忆尚未提交，账本记录 `retryable` 并保留旧输出引用。其他写入超时、连接中断、`add` 返回前崩溃等结果未知的情况仍走回执核对，无法确认时进入 `unconfirmed`。成功返回空会话抽取结果时，账本记录本次没有新产出并保留已有输出引用。
 - 本版默认后端（本机模板的文档记忆）须在验收中覆盖以下断点：一批多条只写入部分后中断；替换时新输出已提交、旧输出未删完时中断；数据已写入真源、索引尚不可见时中断；删除前的检查通过之后、删除执行之前发生人工编辑；输出全部来自去重复用、`add` 已返回但账本落盘前中断。
 - **并发约束**分两层：
   - 同一 `{安装, 来源根}` 上的手动同步、定期同步、Hermes 镜像写入全部串行执行；后到的请求排队等待，或返回"同步进行中"，不并发处理同一来源。
@@ -730,15 +732,15 @@ jiuwen-memory scan revoke
 | 宿主 | 查看的位置 | 实例划分 | 可导入类型（按 D14 能力表） | 可接管自带记忆（见第 7 节） |
 |---|---|---|---|---|
 | Codex | `JIUWEN_CODEX_HOME` > `CODEX_HOME` > `~/.codex` | 单实例 | 长期记忆、会话 | 待实测（自带记忆默认关闭，开关位于 `config.toml`） |
-| DSH | `JIUWEN_DSH_HOME` > `DSH_HOME` > `~/.dsh`，以及 `desktop`、`dsh-tui`、`web` 中实际存在的 profile；Windows 首次启动前 desktop 可由有效安装证据形成候选 | 每个 profile 一个实例；首次启动候选对应 desktop | 会话（无内置长期记忆） | 不涉及 |
-| Hermes | `JIUWEN_HERMES_HOME` > `HERMES_HOME` > Windows `%LOCALAPPDATA%\hermes` > `~/.hermes`，以及 `profiles/<名>/` | 每个 profile 一个实例 | `MEMORY.md`、`USER.md`；会话待实测，不可选 | 待实测（内置记忆配置项） |
+| DSH | `JIUWEN_DSH_HOME` > `DSH_HOME` > `~/.dsh`，以及 `desktop`、`web` 中实际存在的 profile；Windows 首次启动前 desktop 可由有效安装证据形成候选 | 每个 profile 一个实例；首次启动候选对应 desktop | 会话（无内置长期记忆） | 不涉及 |
+| Hermes | `JIUWEN_HERMES_HOME` > `HERMES_HOME` > Windows `%LOCALAPPDATA%\hermes` > `~/.hermes`，以及 `profiles/<名>/` | 每个 profile 一个实例 | `MEMORY.md`、`USER.md`；发现对应 `state.db` 后可选会话 | 待实测（内置记忆配置项） |
 | WorkBuddy | 社区版 `JIUWEN_WORKBUDDY_HOME` > `WORKBUDDY_CONFIG_DIR` > `~/.workbuddy`；企业版 `JIUWEN_CODEBUDDY_HOME` > `~/.codebuddy`。项目日志位于用户追加目录下的 `.workbuddy/memory/` 或 `.codebuddy/memory/` | 每个 edition 一个用户级实例；显式项目级接入按 edition + project root 独立识别 | `USER.md` 等长期记忆、项目每日日志；会话不支持 | 待实测（能否单独关闭未知） |
 
 - 每家的特征文件声明在宿主注册表中，以选定版本的实测结果定稿。只有目录且没有受支持的安装证据时标为"疑似"：列出供用户判断，不自动接入。
 - **Hermes 根实例**：探测到的 `profile=default` 是根实例，接入时写根 `config.yaml`（`profiles/default/config.yaml` 不是它的配置），避免默认实例与命名 profile 的配置目录混用。
 - DSH 的 `dsh` 命令只影响代码 hook 插件安装。命令缺失时，已发现的 MCP 配置仍可接入，并提示 hook 暂不可用。
 - Windows 首次启动前，DSH 桌面版和 WorkBuddy 社区版可按安装信息产生扫描候选，无需匹配发行版本号。WorkBuddy 安装包的 `dataFolderName` 为 `.workbuddy` 时，才能将该安装归入社区版。扫描本身不创建配置；用户确认接入后，WorkBuddy Community 创建缺失的用户目录，DSH 创建缺失的 `desktop` profile。
-- 确认接入后，WorkBuddy 只写所选 edition 用户目录中的 `mcp.json` 和 Skill；DSH 写对应 profile 的 `cordis.patch.yml`，用 `insert` 新增一条由 DSH 内置 MCP 客户端加载的记忆连接，并写共享 Skill。首次创建 desktop 后，断开时只在该目录仍为空时清理它；宿主已生成其他文件则保留。`dsh-tui`、`web` 不会被自动创建，用户新建 profile 后可在下一次扫描中单独发现。
+- 确认接入后，WorkBuddy 只写所选 edition 用户目录中的 `mcp.json` 和 Skill；DSH 写对应 profile 的 `cordis.patch.yml`，用 `insert` 新增一条由 DSH 内置 MCP 客户端加载的记忆连接，并写共享 Skill。首次创建 desktop 后，断开时只在该目录仍为空时清理它；宿主已生成其他文件则保留。`web` 在首次使用 Web UI 后可由下一次扫描单独发现。
 - **WorkBuddy 项目日志并入对应 edition 的用户级安装**：项目里的 `.workbuddy/memory/` 加入社区版来源根，`.codebuddy/memory/` 加入企业版来源根。不为每个项目新建项目作用域安装，也不往项目里写 `.workbuddy/memory`。
 
 **5. 插件化**
@@ -902,7 +904,7 @@ D16（授权后扫描本机 Agent 并自动接入）当前实现：
 | 层 | 落点 | 测试 |
 |---|---|---|
 | 扫描授权、用户目录遍历与 Windows 安装识别 | `local/scan.py`（`ScanGrant`/`scan.json`、`scan_grant_lock`、`PathView`、`ProbeResult`、`probe_all`）及 `hosts/windows_desktop.py` | `test_scan.py`、`hosts/test_windows_desktop.py` |
-| 四家识别 | `local/hosts/registry.py` 的 `_probe_codex`/`_probe_dsh`/`_probe_hermes`/`_probe_workbuddy`；Hermes 来源根为各实例自己的 `memories/`，DSH 会话只归第一个 profile，WorkBuddy 项目日志只挂一个用户级实例；`detect_workbuddy(edition=...)` 按版本识别 | `test_scan.py`、`sync/test_reader_scan.py`、`hosts/test_workbuddy.py` |
+| 四家识别 | `local/hosts/registry.py` 的 `_probe_codex`/`_probe_dsh`/`_probe_hermes`/`_probe_workbuddy`；Hermes 来源为各实例自己的 `memories/` 和 `state.db` 文件，DSH 会话只归第一个 profile，WorkBuddy 项目日志只挂一个用户级实例；`detect_workbuddy(edition=...)` 按版本识别 | `test_scan.py`、`sync/test_reader_scan.py`、`hosts/test_workbuddy.py` |
 | 批量接入与命令 | `scan.py` 的 `candidates`/`connect_results`/`dismiss_instance`/`include_instance`/`resolve_pending_sync`；`cli.py` 的 `scan run|status|include|auto-connect|revoke`、`init` 询问、待授权同步提示；`disconnect` 记入已忽略并移出待授权同步 | `test_scan_connect.py`、`test_local_cli.py` |
 | 定期扫描 | 常驻服务调度 `jiuwen-memory scan run --background`。独立 HTTP Portal 调度绑定当前实例的接入工作进程。两者共用 `scan.py` 的周期判定，各自记录 `data/scan.last` | `test_scan_scheduler.py`、`test_portal_connections.py` |
 | 注入标记与回流 | `capture_filter.py`（`CONTEXT_OPEN/CLOSE`、`strip_context_blocks`）、三家适配器包裹并中和标记、`sync/engine.py` 入账前剥除、镜像纯标记内容返回 `ignored` | `test_capture_filter.py`、`sync/test_scan_engine.py`、适配器测试、`test_sync_endpoints.py` |
@@ -1156,7 +1158,7 @@ HTTP 原生数据替代）、macOS arm64 / Windows 11 / Linux 三平台矩阵、
 - 委托授权：为不希望项目成员自绑定的部署提供更严格的接手方式。
 - D16 四家宿主的特征文件与 Windows、Linux 默认路径须在选定版本实测后定稿；OpenClaw 等其他宿主的 `probe` 后续补充；周期扫描后续可改为监听目录变化。宿主把注入内容改写、摘要后记下的回流条目无法可靠识别，仍会作为新条目导入（D16）。
 - OpenClaw 等其他宿主的接入；WorkBuddy hook 事件与配置路径、Hermes 条目分隔方式须在选定版本实测后定稿（D14、D15）。
-- Hermes `state.db` 会话导入的表结构适配（待实测）；WorkBuddy 会话历史位置未知，暂不导入。
+- Hermes 会话导入已按本机 `state.db` 表结构校验，并使用测试对话走通 Portal 确认和模型抽取。真实会话输出质量随部署模型验收。WorkBuddy 会话历史暂不导入。
 - 定期自动同步改为监听宿主记忆文件变化（目前按间隔轮询）。
 - DSH `system-prompt/assemble` 是否每轮触发、插件 API 随版本变化，须在锁定版本上实测。
 - Codex 每轮启动 hook 进程的延迟需实测；可评估 Codex 的 MCP 工具型 hook 替代命令型 hook。

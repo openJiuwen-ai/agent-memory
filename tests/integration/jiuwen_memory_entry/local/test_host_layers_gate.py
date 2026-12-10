@@ -27,7 +27,7 @@ def test_every_host_has_mcp_and_capability_row(host):
 
 def test_host_specific_unverified_capabilities_are_explicit():
     assert CAPABILITIES["dsh"].memory_import == "unsupported"
-    assert CAPABILITIES["hermes"].session_import == "unverified"
+    assert CAPABILITIES["hermes"].session_import == "supported"
     assert CAPABILITIES["workbuddy"].auto_recall == "unverified"
     assert CAPABILITIES["workbuddy"].auto_capture == "unverified"
     assert CAPABILITIES["workbuddy"].session_import == "unsupported"

@@ -239,7 +239,10 @@ def test_scan_marks_unconfirmed_without_receipt(tmp_path):
     report = engine.run_scan(
         security, _install(), Reader(item, str(tmp_path)), Access(), grant
     )
-    assert report.failed
+    assert not report.failed and report.unconfirmed == 1
+    assert report.as_dict()["failed"] == [
+        [f"{grant.grant_id}|space|{tmp_path}|fact|c|x", "RuntimeError"],
+    ]
     stored = ledger.get_source("install", str(tmp_path), "fact|c|x", "space")
     assert stored is not None and stored.state == "unconfirmed"
     assert stored.refs == []

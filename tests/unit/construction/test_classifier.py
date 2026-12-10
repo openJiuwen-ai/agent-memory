@@ -555,3 +555,34 @@ def test_category_prompt_switch_reads_globals_via_assembly(enabled, expected):
     extractor = ExtractorProducer.build_named("default", ctx)
     assert ('"importance_category"' in classifier._system_prompt) is expected
     assert extractor._importance_category_prompt_enabled is expected
+
+
+def test_echo_llm_skips_json_parse_warning_and_fills_default_importance(caplog):
+    """Default EchoLLM echoes user_text verbatim; skip JSON warning while preserving default importance."""
+    from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
+
+    clf = LLMClassifier(llm=EchoLLM(), max_attempts=1, retry_backoff_ms=10)
+    unit = _make_unit("u-echo", "用户今天去了公园")
+    with caplog.at_level(logging.WARNING, logger="jiuwen_memory.construction.classifier_impl.llm_classifier"):
+        result = clf.classify([unit])
+
+    assert result[0].tier == MemoryTier.EPISODIC
+    assert result[0].tags == []
+    assert "importance" in result[0].system_metadata
+    assert "cannot parse LLM response as JSON" not in caplog.text
+
+
+def test_monkeypatched_echo_llm_still_classifies_normally(monkeypatch):
+    """Tests that monkeypatch EchoLLM.chat to return valid JSON continue working."""
+    from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
+
+    resp = _classify_response([{"source_id": 1, "tier": "semantic", "tags": ["coffee"]}])
+    monkeypatch.setattr(EchoLLM, "chat", lambda *_args, **_kwargs: resp)
+
+    clf = LLMClassifier(llm=EchoLLM(), max_attempts=1, retry_backoff_ms=10)
+    unit = _make_unit("u-patched", "用户喜欢手冲咖啡")
+    result = clf.classify([unit])
+
+    assert result[0].tier == MemoryTier.SEMANTIC
+    assert result[0].tags == ["coffee"]
+

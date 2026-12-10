@@ -52,7 +52,11 @@
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     const response = await fetch(base + path, {method, headers,
       credentials: 'same-origin', ...(body !== undefined ? {body: JSON.stringify(body)} : {})});
-    if (response.status === 401) { expireSession(); previews.clear(); }
+    // Capability discovery is optional; its authentication failure must not
+    // invalidate an otherwise working memory-management session.
+    if (response.status === 401 && !(method === 'GET' && path === '/capabilities')) {
+      expireSession(); previews.clear();
+    }
     const data = await response.json();
     if (!response.ok) {const error=new Error(data.message || `HTTP ${response.status}`);error.status=response.status;throw error;}
     return data;
@@ -502,6 +506,7 @@
       await new Promise((resolve,reject)=>{
         xhr=new XMLHttpRequest();xhr.open('PUT',base+`/resources/${resource.id}/content`);xhr.withCredentials=true;
         xhr.setRequestHeader('Content-Type','application/octet-stream');xhr.setRequestHeader('X-Memory-Portal-Browser','1');xhr.timeout=15*60*1000;
+        if(typeof portalSession!=='undefined'&&portalSession)xhr.setRequestHeader('X-Memory-Portal-Session',portalSession);
         xhr.upload.onprogress=event=>{if(event.lengthComputable){progress.value=event.loaded/event.total*100;uploadStatus.textContent=progress.value>=100?'上传完成，正在校验视频…':`正在上传 ${Math.floor(progress.value)}%`;}};
         xhr.onload=()=>{if(xhr.status===401)expireSession();if(xhr.status>=200&&xhr.status<300)resolve();else{let message=`HTTP ${xhr.status}`;try{message=JSON.parse(xhr.responseText).message||message;}catch{}reject(new Error(message));}};
         xhr.onerror=()=>reject(new Error('上传连接中断，请刷新列表核对。'));xhr.onabort=()=>reject(new Error('上传已取消。'));xhr.ontimeout=()=>reject(new Error('上传超时，请刷新列表核对。'));xhr.send(selectedFile);

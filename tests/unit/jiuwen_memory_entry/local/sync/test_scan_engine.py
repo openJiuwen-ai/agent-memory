@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
+import hashlib
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
-from jiuwen_memory.api import Scope
+from jiuwen_memory.api import (
+    LLMServiceError,
+    LLMTimeoutError,
+    NotFoundError,
+    PermissionDeniedError,
+    Scope,
+)
 from jiuwen_memory_entry.local.capture_filter import CONTEXT_CLOSE, CONTEXT_OPEN
+from jiuwen_memory_entry.local.sync.access import SourceAccess
 from jiuwen_memory_entry.local.sync.engine import SyncEngine
 from jiuwen_memory_entry.local.sync.grant import new_grant
-from jiuwen_memory_entry.local.sync.ledger import SyncLedger
+from jiuwen_memory_entry.local.sync.ledger import SourceRow, SyncLedger
 from jiuwen_memory_entry.local.sync.model import ImportItem, ItemId, RangeKey, ScanResult
+from jiuwen_memory_entry.local.sync.plan import PlanChanged, SyncPlan
+from jiuwen_memory_entry.local.sync.readers import split_markdown
+from jiuwen_memory_entry.local.sync.readers.hermes import HermesReader
 
 pytestmark = pytest.mark.unit
 
@@ -80,6 +92,277 @@ def test_scan_writes_and_skips_repeat(tmp_path):
     ledger.close()
 
 
+def test_scan_accepts_a_successful_empty_extraction_without_receipts(tmp_path, monkeypatch):
+    api = API()
+    monkeypatch.setattr(api, "add", lambda *_args, **_kwargs: [])
+    grant = new_grant([str(tmp_path)], types={"session_turn"}, target_space="space")
+    item = ImportItem(item_id=ItemId("session_turn", "c", "x"), text="hello")
+    reader = Reader(ScanResult(items=[item]))
+    with closing(SyncLedger(tmp_path / "l.db")) as ledger:
+        report = SyncEngine(api, ledger).run_scan(None, _install(), reader, Access(), grant)
+        source = ledger.get_source("i", grant.roots[0], str(item.item_id), grant.target_space)
+        assert (report.added, report.failed, report.unconfirmed) == (0, [], 0)
+        assert source.state == "ok" and source.refs == []
+
+
+def test_scan_failure_during_apply_is_reported_without_claiming_plan_drift(tmp_path, caplog):
+    class BrokenReader:
+        @staticmethod
+        def scan(*_args, **_kwargs):
+            raise RuntimeError("private source detail")
+
+    grant = new_grant([str(tmp_path)], types={"fact"}, target_space="space")
+    api = API()
+    with closing(SyncLedger(tmp_path / "l.db")) as ledger:
+        report = SyncEngine(api, ledger).run_scan(
+            None, _install(), BrokenReader(), Access(), grant, plan=SyncPlan(),
+        )
+        assert report.failed == [("", "source scan: RuntimeError")]
+        assert not api.added
+        assert "Sync source scan failed (RuntimeError)" in caplog.text
+        assert "private source detail" not in caplog.text
+
+
+def test_confirmed_plan_writes_the_scan_that_was_validated(tmp_path):
+    ledger = SyncLedger(tmp_path / "l.db")
+    api = API()
+    grant = new_grant([str(tmp_path)], types={"fact"}, target_space="test")
+    original = ScanResult(items=[ImportItem(item_id=ItemId("fact", "MEMORY", "a"), text="agreed")])
+    modified = ScanResult(items=[ImportItem(item_id=ItemId("fact", "MEMORY", "a"), text="changed")])
+    engine = SyncEngine(api, ledger, lock_path=tmp_path / "sync.lock")
+    try:
+        preview = engine.run_scan(None, _install(), Reader(original), Access(), grant, dry_run=True)
+        snapshots = iter([original, modified])
+        reader = SimpleNamespace(scan=lambda *_args, **_kwargs: next(snapshots))
+        plan = SyncPlan(writes=preview.pending, pending_only=True)
+        report = engine.run_scan(None, _install(), reader, Access(), grant, plan=plan)
+        assert report.added == 1
+        assert api.added == ["agreed"]
+        assert next(snapshots) is modified
+    finally:
+        ledger.close()
+
+
+class TargetAPI(API):
+    def __init__(self, scope):
+        super().__init__()
+        self.scope = scope
+        self.units = {}
+        self.read_error = None
+
+    def add(self, text, scope, **kwargs):
+        assert scope == self.scope
+        self.added.append(text)
+        units = [
+            SimpleNamespace(id=f"u{len(self.added)}-{index}", lifecycle="active")
+            for index in range(2)
+        ]
+        self.units.update((unit.id, unit) for unit in units)
+        return units
+
+    def get(self, unit_id, scope, *, security):
+        assert scope == self.scope
+        if self.read_error is not None:
+            raise self.read_error
+        if unit_id not in self.units:
+            raise NotFoundError("memory_unit", unit_id)
+        return self.units[unit_id]
+
+
+def test_portal_reimports_when_all_previous_outputs_are_missing(tmp_path):
+    scope = Scope(org="o", user="u", agent="main_agent")
+    api = TargetAPI(scope)
+    grant = new_grant([str(tmp_path)], types={"session_turn"}, target_space="portal:test")
+    reader = Reader(ScanResult(items=[
+        ImportItem(item_id=ItemId("session_turn", "session", "a"), text="hello"),
+    ]))
+    path = tmp_path / "l.db"
+    install = _install()
+    with closing(SyncLedger(path)) as ledger:
+        engine = SyncEngine(api, ledger, write_scope=scope, check_target_outputs=True)
+        first = engine.run_scan(None, install, reader, Access(), grant)
+        assert first.added == 1
+        key = next(iter(first.pending))
+        old_ids = ledger.get(install.install_id, key).unit_ids
+
+    archived = api.units.pop(old_ids[0])
+    api.units[old_ids[1]].lifecycle = "forgotten"
+    with closing(SyncLedger(path)) as ledger:
+        engine = SyncEngine(api, ledger, write_scope=scope, check_target_outputs=True)
+        repeat = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
+        assert (repeat.added, repeat.already_imported) == (0, 1)
+
+        api.units.clear()
+        preview = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
+        assert (preview.added, preview.updated, preview.already_imported) == (1, 0, 0)
+        assert ledger.get(install.install_id, key).unit_ids == old_ids
+        plan = SyncPlan(writes=preview.pending, pending_only=True)
+
+        api.units[archived.id] = archived
+        with pytest.raises(PlanChanged):
+            engine.run_scan(None, install, reader, Access(), grant, plan=plan)
+        assert api.added == ["hello"]
+
+        api.units.clear()
+        restored = engine.run_scan(None, install, reader, Access(), grant, plan=plan)
+        assert (restored.added, restored.updated) == (1, 0)
+        assert set(ledger.get(install.install_id, key).unit_ids) == set(api.units)
+        assert all(ledger.get_output(unit_id).refcount == 0 for unit_id in old_ids)
+        assert api.deleted == []
+        repeat = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
+        assert (repeat.added, repeat.already_imported) == (0, 1)
+
+        for error in (
+            TimeoutError(),
+            PermissionDeniedError(),
+            NotFoundError("document", "unavailable"),
+        ):
+            api.read_error = error
+            preview = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
+            assert (preview.added, preview.already_imported) == (0, 0)
+            assert preview.failed == [(key, f"target read: {type(error).__name__}")]
+
+
+def test_portal_counts_an_unchanged_session_without_outputs_separately(tmp_path):
+    install = _install()
+    grant = new_grant([str(tmp_path)], types={"session_turn"}, target_space="portal:test")
+    item_id = ItemId("session_turn", "session", "old")
+    reader = Reader(ScanResult(items=[ImportItem(item_id=item_id, text="No memory")]))
+    key = f"{grant.grant_id}|{grant.target_space}|{grant.roots[0]}|{item_id}"
+    content_digest = hashlib.sha256(b"No memory").hexdigest()
+    with closing(SyncLedger(tmp_path / "l.db")) as ledger:
+        ledger.upsert(install.install_id, key, [], content_digest, 1.0)
+        engine = SyncEngine(API(), ledger, check_target_outputs=True)
+        report = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
+        assert (report.added, report.already_imported, report.previously_without_output) == (
+            0, 0, 1,
+        )
+        reader.result.items[0] = ImportItem(item_id=item_id, text="Changed conversation")
+        report = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
+        assert (report.added, report.previously_without_output) == (1, 0)
+
+
+def test_portal_reextracts_only_selected_processed_sessions_and_keeps_old_on_empty(
+    tmp_path, monkeypatch,
+):
+    scope = Scope(org="o")
+    api = TargetAPI(scope)
+    install = _install()
+    grant = new_grant([str(tmp_path)], types={"session_turn", "fact"}, target_space="portal:test")
+    sources = (
+        ("session_turn", "empty"), ("session_turn", "saved"),
+        ("session_turn", "unseen"), ("fact", "direct"),
+    )
+    items = [
+        ImportItem(item_id=ItemId(kind, "session", name), text=name)
+        for kind, name in sources
+    ]
+    options = dict(check_target_outputs=True, isolate_unconfirmed=True, write_scope=scope)
+    install_root = grant.roots[0]
+    prefix = f"{grant.grant_id}|{grant.target_space}|{install_root}|"
+    with closing(SyncLedger(tmp_path / "l.db")) as ledger:
+        existing = SyncEngine(api, ledger, **options)
+        existing.run_scan(None, install, Reader(ScanResult(items=items[1:2])), Access(), grant)
+        saved_key = prefix + str(items[1].item_id)
+        old_refs = ledger.get(install.install_id, saved_key).unit_ids
+        ledger.upsert(
+            install.install_id, prefix + str(items[0].item_id), [],
+            hashlib.sha256(b"empty").hexdigest(), 1.0,
+        )
+        reader = Reader(ScanResult(items=items))
+        normal = existing.run_scan(None, install, reader, Access(), grant, dry_run=True)
+        assert normal.previously_without_output == normal.processed_sessions_with_output == 1
+        assert len(normal.pending) == 2
+
+        engine = SyncEngine(api, ledger, reextract="without_output", **options)
+        preview = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
+        assert set(preview.pending) == {prefix + str(items[0].item_id)}
+        plan = SyncPlan(writes=preview.pending, pending_only=True)
+        report = engine.run_scan(None, install, reader, Access(), grant, plan=plan)
+        assert report.added == 1 and api.added == ["saved", "empty"]
+
+        engine = SyncEngine(api, ledger, reextract="with_output", **options)
+        selected = Reader(ScanResult(items=[items[1], items[2], items[3]]))
+        api.units[old_refs[0]].lifecycle = "forgotten"
+        assert not engine.run_scan(None, install, selected, Access(), grant, dry_run=True).pending
+        normal = existing.run_scan(None, install, selected, Access(), grant, dry_run=True)
+        assert normal.already_imported == 1 and normal.processed_sessions_with_output == 0
+        api.units[old_refs[0]].lifecycle = "active"
+        preview = engine.run_scan(None, install, selected, Access(), grant, dry_run=True)
+        assert preview.updated == 1 and set(preview.pending) == {saved_key}
+        plan = SyncPlan(writes=preview.pending, pending_only=True)
+
+        def timed_out(text, _scope, **_kwargs):
+            assert text == "saved"
+            raise LLMTimeoutError("timeout", during_extraction=True)
+
+        monkeypatch.setattr(api, "add", timed_out)
+        report = engine.run_scan(None, install, selected, Access(), grant, plan=plan)
+        assert len(report.failed) == 1 and report.unconfirmed == 0
+        assert ledger.get(install.install_id, saved_key).unit_ids == old_refs
+
+        def empty_again(text, _scope, **_kwargs):
+            assert text == "saved"
+            return []
+
+        monkeypatch.setattr(api, "add", empty_again)
+        engine = SyncEngine(api, ledger, retry_writes=plan.writes, **options)
+        report = engine.run_scan(None, install, selected, Access(), grant, plan=plan)
+        source = ledger.get_source_by_key(install.install_id, saved_key)
+        assert not report.failed and report.updated == 0
+        assert source.intent == "empty_extract" and source.refs == old_refs
+        assert ledger.get(install.install_id, saved_key).unit_ids == old_refs
+        assert all(unit_id in api.units for unit_id in old_refs)
+        assert api.deleted == []
+
+        source.intent, source.state, source.refs = "replace", "writing", []
+        ledger.put_source(source)
+        monkeypatch.setattr(api, "supports_operation_receipt", lambda: True)
+        monkeypatch.setattr(
+            api, "operation_receipt", lambda *_args, **_kwargs: SimpleNamespace(outputs=[]),
+            raising=False,
+        )
+        recovery = engine.recover_space(None, grant.target_space, install_id=install.install_id)
+        assert recovery.recovered == [source.op_id]
+        assert ledger.get(install.install_id, saved_key).unit_ids == old_refs
+        assert api.deleted == []
+
+
+@pytest.mark.parametrize("text, chunks", [
+    ("# Heading\n## Another\n", []),
+    ("# Heading\n\n- Body\n", ["Body"]),
+])
+def test_markdown_headings_do_not_create_new_memories(text, chunks):
+    assert split_markdown(text) == chunks
+
+
+def test_mirror_keeps_legacy_outputs_for_headings_still_in_source(tmp_path):
+    api = DedupAPI({})
+    root = tmp_path / "memories"
+    root.mkdir()
+    source = root / "MEMORY.md"
+    source.write_text("# Legacy title\n- Body\n- Another fact\n", encoding="utf-8")
+    grant = new_grant([str(root)], types={"fact"}, target_space="init", mirror_deletes=True)
+    install = _install()
+    old_item = ImportItem(
+        item_id=ItemId("fact", "default:MEMORY", hashlib.sha256(b"Legacy title").hexdigest()),
+        text="Legacy title",
+        root=grant.roots[0],
+    )
+    previous = ScanResult(items=[old_item], complete={RangeKey(grant.roots[0], "fact"): True})
+    with closing(SyncLedger(tmp_path / "l.db")) as ledger:
+        engine = SyncEngine(api, ledger)
+        initial = engine.run_scan(_security(), install, Reader(previous), Access(), grant)
+        key = next(iter(initial.writes))
+        upgraded = engine.run_scan(_security(), install, HermesReader(), SourceAccess(grant), grant)
+        assert upgraded.deleted_in_source == [] and api.deleted == []
+        assert api.synced == ["Legacy title", "Body", "Another fact"]
+        source.write_text("- Body\n- Another fact\n", encoding="utf-8")
+        removed = engine.run_scan(_security(), install, HermesReader(), SourceAccess(grant), grant)
+        assert removed.deleted_in_source == [key]
+        assert api.deleted == ["u0"]
+
+
 def test_scan_does_not_delete_when_range_incomplete(tmp_path):
     ledger = SyncLedger(tmp_path / "l.db")
     api = API()
@@ -116,6 +399,115 @@ def test_scan_defers_delete_when_another_op_is_unconfirmed(tmp_path):
     assert report.writes == {}
     assert api.deleted == []
     ledger.close()
+
+
+@pytest.mark.parametrize("failure", [
+    LLMTimeoutError("extract timeout", during_extraction=True),
+    LLMServiceError(429, during_extraction=True),
+    LLMServiceError(503, during_extraction=True),
+    LLMServiceError(401, during_extraction=True),
+])
+def test_portal_retries_extraction_timeout_but_pauses_unknown_write(tmp_path, monkeypatch, failure):
+    scope = Scope(org="o", user="u")
+    api = TargetAPI(scope)
+    install = _install()
+    grant = new_grant([str(tmp_path)], types={"session_turn"}, target_space="portal:test")
+    root = grant.roots[0]
+    items = [
+        ImportItem(item_id=ItemId("session_turn", "session", name), text=name)
+        for name in ("extraction timeout", "commit timeout", "ready")
+    ]
+    reader = Reader(ScanResult(items=items))
+    path = tmp_path / "l.db"
+    engine_options = {
+        "lock_path": tmp_path / "sync.lock", "write_scope": scope, "isolate_unconfirmed": True,
+    }
+    add = api.add
+    timeouts = {
+        "extraction timeout": failure,
+        "commit timeout": LLMTimeoutError("commit timeout"),
+    }
+    attempted = []
+
+    def add_with_timeouts(text, scope, **kwargs):
+        attempted.append(text)
+        if text in timeouts:
+            raise timeouts.pop(text)
+        return add(text, scope, **kwargs)
+
+    monkeypatch.setattr(api, "add", add_with_timeouts)
+    with closing(SyncLedger(path)) as ledger:
+        engine = SyncEngine(api, ledger, **engine_options)
+        report = engine.run_scan(None, install, reader, Access(), grant)
+        assert (report.added, len(report.failed), report.unconfirmed) == (1, 1, 1)
+        assert [
+            ledger.get_source(install.install_id, root, str(item.item_id), grant.target_space).state
+            for item in items
+        ] == ["retryable", "unconfirmed", "ok"]
+
+    reader.result.items.append(
+        ImportItem(item_id=ItemId("session_turn", "session", "unseen"), text="unseen")
+    )
+    failed_key = next(key for key in report.pending if key.endswith("|extraction timeout"))
+    retry_writes = {failed_key: report.pending[failed_key]}
+    with closing(SyncLedger(path)) as ledger:
+        engine = SyncEngine(api, ledger, **engine_options)
+        preview = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
+        assert (preview.added, preview.already_imported, preview.blocked) == (2, 1, 1)
+        engine = SyncEngine(api, ledger, **engine_options, retry_writes=retry_writes)
+        preview = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
+        assert preview.pending == retry_writes
+        plan = SyncPlan(writes=preview.pending, pending_only=True)
+        original = reader.result.items[0]
+        reader.result.items[0] = ImportItem(item_id=original.item_id, text="changed after preview")
+        with pytest.raises(PlanChanged):
+            engine.run_scan(None, install, reader, Access(), grant, plan=plan)
+        reader.result.items[0] = original
+        report = engine.run_scan(None, install, reader, Access(), grant, plan=plan)
+        assert (report.added, report.blocked, report.failed) == (1, 1, [])
+        assert attempted == ["extraction timeout", "commit timeout", "ready", "extraction timeout"]
+        assert api.deleted == []
+
+
+def test_portal_imports_other_turns_while_old_operations_need_review(tmp_path):
+    scope = Scope(org="o", user="u")
+    api = TargetAPI(scope)
+    install = _install()
+    grant = new_grant([str(tmp_path)], types={"session_turn"}, target_space="portal:test")
+    root = grant.roots[0]
+    items = [
+        ImportItem(item_id=ItemId("session_turn", "session", name), text=name)
+        for name in ("timed out", "lost response", "ready")
+    ]
+    reader = Reader(ScanResult(items=items, complete={RangeKey(root, "session_turn"): True}))
+
+    with closing(SyncLedger(tmp_path / "l.db")) as ledger:
+        engine = SyncEngine(
+            api, ledger, write_scope=scope, lock_path=tmp_path / "sync.lock",
+            check_target_outputs=True, isolate_unconfirmed=True,
+        )
+        previous = [
+            SourceRow(
+                install.install_id, root, str(item.item_id), grant.target_space, "earlier digest",
+                op_id=f"op-{state}", state=state, grant_id=grant.grant_id,
+            )
+            for item, state in zip(items[:2], ("unconfirmed", "writing"), strict=True)
+        ]
+        for source in previous:
+            ledger.put_source(source)
+
+        preview = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
+        assert (preview.added, preview.blocked) == (1, 2)
+        plan = SyncPlan(writes=preview.pending, pending_only=True)
+        report = engine.run_scan(None, install, reader, Access(), grant, plan=plan)
+
+        assert (report.added, report.blocked, report.failed) == (1, 2, [])
+        assert api.added == ["ready"]
+        assert api.deleted == []
+        for source in previous:
+            assert ledger.get_source(*source.key) == source
+        repeat = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
+        assert (repeat.added, repeat.already_imported, repeat.blocked) == (0, 1, 2)
 
 
 class SharedAPI(API):

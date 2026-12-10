@@ -193,7 +193,7 @@ CAPABILITIES: dict[str, HostCapabilities] = {
         takeover="unsupported",
     ),
     "hermes": HostCapabilities(
-        "supported", "supported", "supported", "supported", "unverified"
+        "supported", "supported", "supported", "supported", "supported"
     ),
     "workbuddy": HostCapabilities(
         "supported", "unverified", "unverified", "supported", "unsupported"

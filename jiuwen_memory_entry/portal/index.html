@@ -405,6 +405,12 @@
     .agent-note { color:var(--muted); }
     .agent-consent-meta { margin-top:12px; padding:10px 12px; border-radius:8px; background:var(--raised); font-size:12px; line-height:1.65; color:var(--muted); overflow-wrap:anywhere; }
     .agent-consent-meta:empty { display:none; }
+    .agent-import-types { display:grid; gap:12px; }
+    .agent-import-choice { display:flex; align-items:center; gap:8px; width:fit-content; }
+    .agent-import-details { margin:4px 0 0 24px; }
+    .agent-import-details .agent-import-choice + .agent-import-choice { margin-top:6px; }
+    .agent-import-job { margin-top:10px; }
+    .agent-import-job .agent-note { margin-left:0; }
     @media(max-width:600px) {
       .agent-card { column-gap:10px; padding:12px 14px; }
       .agent-card > .agent-actions { grid-column:1/-1; grid-row:2; justify-self:start; margin:8px 0 0 38px; }
@@ -571,6 +577,7 @@
     </div>
   </section>
   <div id="agent-message" class="notice" role="status" aria-live="polite"></div>
+  <div id="agent-import-status" class="notice info" hidden><span id="agent-import-status-message" role="status"></span></div>
   <div class="agent-section-title">
     <h2 data-i18n="agentCatalog">支持的客户端</h2>
     <div class="row">
@@ -637,6 +644,24 @@
   <div class="dialog-header"><h2 id="agent-disconnect-title"></h2><button id="close-agent-disconnect" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeDialog">×</button></div>
   <div class="dialog-body"><p id="agent-disconnect-copy" class="muted" data-i18n="agentDisconnectCopy">将清理这次接入写入的配置，并保留你修改过的条目。自动扫描会跳过此实例，直到你重新接入。</p></div>
   <div class="dialog-footer"><button id="agent-cancel-disconnect" class="pill-button" type="button" data-i18n="cancel">取消</button><button id="agent-confirm-disconnect" class="pill-button danger" type="button" data-i18n="agentConfirmDisconnect">确认断开</button></div>
+</dialog>
+<dialog id="agent-import-dialog" aria-labelledby="agent-import-title">
+  <div class="dialog-header"><h2 id="agent-import-title"></h2><button id="close-agent-import" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeDialog">×</button></div>
+  <div class="dialog-body">
+    <div id="agent-import-options">
+      <p class="muted" data-i18n="agentImportDestination">导入到当前记忆库。原客户端文件保留。</p>
+      <div id="agent-import-sources"></div>
+      <div id="agent-import-types" class="agent-import-types"></div>
+      <p id="agent-import-profile-notice" class="muted" data-i18n="agentImportProfileNotice" hidden>本次选择包含用户画像，可能含个人信息。</p>
+    </div>
+    <p id="agent-import-egress" class="muted"></p>
+    <p id="agent-import-summary" role="status"></p>
+    <p id="agent-import-background" class="muted" data-i18n="agentImportBackground" hidden>关闭弹窗后，导入会在后台继续。</p>
+    <p id="agent-import-wait" class="muted" role="status" hidden></p>
+    <div id="agent-import-error" class="inline-error" role="alert"></div>
+    <div id="agent-import-job" class="agent-import-job" hidden></div>
+  </div>
+  <div class="dialog-footer"><button id="cancel-agent-import" class="pill-button" type="button" data-i18n="cancel">取消</button><button id="submit-agent-import" class="emphasis pill-button" type="button" disabled></button></div>
 </dialog>
 <dialog id="forget-dialog" aria-labelledby="forget-title">
   <div class="dialog-header"><div><h2 id="forget-title" data-i18n="forgetMemoryQuestion">遗忘这条记忆？</h2><p class="muted" data-i18n="forgetMemoryHint">遗忘后将退出有效记忆和默认检索</p></div><button id="close-forget-dialog" class="quiet" type="button" aria-label="关闭遗忘确认窗口" data-i18n-label="closeForgetDialog">×</button></div><div class="dialog-body"><p class="muted" data-i18n="forgetMemoryExplanation">这不会永久擦除磁盘数据。你仍可在“已遗忘”状态中核对记录，不提供恢复操作。</p><div id="forget-content" class="preview-block before"></div><div id="forget-error" class="inline-error" role="alert"></div></div><div class="dialog-footer"><button id="cancel-forget" type="button" data-i18n="cancel">取消</button><button id="confirm-forget" class="danger" type="button" data-i18n="confirmForget">确认遗忘</button></div>
@@ -755,7 +780,7 @@ const messages = {
   agentHttpConsent: ["确认后立即扫描并接入可用客户端。当前 HTTP 服务运行期间约每 24 小时检查一次。接入的客户端可通过 MCP 读写当前实例的记忆。", "Scan and connect available clients now, then check about every 24 hours while this HTTP service is running. Connected clients can read and write this instance’s memories through MCP."],
   agentAllow: ["确认开启", "Confirm and enable"],
   agentDesktop: ["DSH 桌面版", "DSH Desktop"],
-  agentTerminal: ["DSH 终端版", "DSH Terminal"],
+  agentWeb: ["DSH Web UI", "DSH Web UI"],
   agentCommunity: ["WorkBuddy 社区版", "WorkBuddy Community"],
   agentEnterprise: ["WorkBuddy 企业版", "WorkBuddy Enterprise"],
   agentPending: ["待扫描", "Awaiting scan"],
@@ -772,11 +797,76 @@ const messages = {
   agentDisconnected: ["已断开", "Disconnected"],
   agentConnect: ["接入", "Connect"],
   agentReconnect: ["重新接入", "Reconnect"],
-  agentSharedInstall: ["多个客户端配置共用这条旧接入记录。如需一起断开，请用本机 CLI 管理该安装。", "Multiple profiles share this installation. Use the local CLI to disconnect them together."],
+  agentSharedInstall: ["多个客户端配置共用这条旧接入记录。此配置无法单独断开。", "Multiple profiles share this installation. This profile cannot be disconnected individually."],
   agentDisconnect: ["断开接入", "Disconnect"],
   agentDisconnectTitle: [name => `断开 ${name} 的接入？`, name => `Disconnect ${name}?`],
   agentDisconnectCopy: ["将清理这次接入写入的配置，并保留你修改过的条目。自动扫描会跳过此实例，直到你重新接入。", "Remove the settings written for this installation and keep entries you have edited. Automatic scans will skip this instance until you reconnect it."],
   agentConfirmDisconnect: ["确认断开", "Confirm disconnect"],
+  agentImport: ["导入历史记忆", "Import history"],
+  agentImportTitle: [name => "导入 " + name + " 的历史记忆", name => "Import history from " + name],
+  agentImportDestination: ["导入到当前记忆库。原客户端文件保留。", "Import into the current memory library. Source files are kept."],
+  agentImportPreview: ["授权读取并预览", "Allow reading and preview"],
+  agentImportApply: ["确认导入", "Confirm import"],
+  agentImportNoSource: ["未找到该客户端可导入的历史数据。", "No importable history was found for this client."],
+  agentImportNoChanges: ["当前选择没有待导入的新增或更新记忆。", "There are no new or updated memories in the current selection."],
+  agentImportReady: [n => `可导入 ${n} 项内容。`, n => n === 1 ? '1 entry is ready to import.' : `${n} entries are ready to import.`],
+  agentImportSaved: [n => `已导入 ${n} 条记忆`, n => n === 1 ? 'Imported 1 memory' : `Imported ${n} memories`],
+  agentImportUpdated: ["已更新已有记忆", "Existing memories updated"],
+  agentImportNone: ["没有新增记忆", "No new memories"],
+  agentImportOutcome: [(result, remainder) => result + remainder + '。', (result, remainder) => result + remainder + '.'],
+  agentImportWithFailures: ["，部分内容未完成", ", with some entries incomplete"],
+  agentImportWithPaused: ["，部分内容的写入结果无法确认", ", with some write results unconfirmed"],
+  agentImportPaused: ["部分内容的写入结果无法确认。", "Some write results could not be confirmed."],
+  agentImportNoRetry: ["当前没有可重试的失败项。", "No failed entries are available to retry."],
+  agentImportRetry: ["重试失败项", "Retry failed entries"],
+  agentImportReextract: ["重新提取", "Extract again"],
+  agentImportReextractWithOutput: [n => `重新提取 ${n} 段已有结果的对话`, n => `Re-extract ${n} conversations with saved results`],
+  agentImportReextractConfirm: ["确认重新提取", "Confirm re-extraction"],
+  agentImportReextractReady: [n => `将重新提取 ${n} 段对话。`, n => `Ready to re-extract ${n} conversations.`],
+  agentImportReextractNone: ["当前没有符合条件的对话。", "No eligible conversations to re-extract."],
+  agentImportReextractOffer: [n => `有 ${n} 段对话此前未提取到记忆。`,
+    n => `${n} conversations previously produced no memories.`],
+  agentImportDone: ["完成", "Done"],
+  agentImportViewDetails: ["查看详情", "View details"],
+  agentImportPrevious: [time => `上次导入 · ${time}`, time => `Last import · ${time}`],
+  agentImportReviewPending: ["部分条目的写入结果无法确认。为避免重复写入，重新导入时会跳过这些条目。", "Some write results could not be confirmed. Re-import skips these entries to avoid duplicate writes."],
+  agentImportChanged: ["来源、授权或数据去向已变化，请重新预览。", "The source, permission, or data destinations changed. Preview again."],
+  agentImportFailed: ["暂时无法完成导入，请重新预览后重试。", "Could not finish the import. Preview again to retry."],
+  agentImportOptionsFailed: ["暂时无法读取导入选项。", "Import options are temporarily unavailable."],
+  agentImportReloadOptions: ["重新加载选项", "Reload import options"],
+  agentImportRunning: ["正在导入", "Importing"],
+  agentImportProgress: [
+    (name, done, remaining) => `${name ? `正在导入 ${name} 的记忆` : '正在导入'}，已处理 ${done} 项，待处理 ${remaining} 项。`,
+    (name, done, remaining) => `${name ? `Importing memories from ${name}` : 'Importing'}. ${done} processed, ${remaining} remaining.`,
+  ],
+  agentImportBackground: ["关闭弹窗后，导入会在后台继续。", "Import continues in the background if you close this dialog."],
+  agentImportBusy: [
+    name => name ? `正在导入 ${name} 的记忆，请等待当前任务完成。` : "有记忆正在导入，请等待当前任务完成。",
+    name => name ? `Importing memories from ${name}. Wait for this import to finish.` : "A memory import is running. Wait for it to finish.",
+  ],
+  agentImportTryAgain: ["刚才有其他记忆正在导入，请再试一次。", "Another memory import was running. Try again."],
+  agentImportComplete: ["导入完成", "Import complete"],
+  agentImportPartial: ["导入未全部完成", "Import incomplete"],
+  agentImportInterrupted: ["导入中断", "Import interrupted"],
+  agentImportView: ["查看该来源的记忆", "View memories from this source"],
+  agentImportExisting: ["导入已有记忆", "Import existing memories"],
+  agentImportDetails: ["选择导入内容", "Choose what to import"],
+  agentImportFacts: ["长期事实与经验", "Long-term facts and experience"],
+  agentImportProfile: ["用户画像", "User profile"],
+  agentImportProfileNotice: ["本次选择包含用户画像，可能含个人信息。", "Your selection includes a user profile that may contain personal information."],
+  agentImportDaily: ["记忆日志", "Memory logs"],
+  agentImportSessions: ["从历史对话提取记忆", "Extract memories from chat history"],
+  agentImportSources: ["来源路径", "Source paths"],
+  agentImportEgress: [destinations => "导入时可能将数据发送到：" + destinations, destinations => "Import may send data to: " + destinations],
+  agentImportTruncated: [n => `有 ${n} 处来源内容因读取限制未导入。`, n => `${n} source locations hit read limits and were omitted.`],
+  agentImportCounts: [(a,u,i,s,f,p,n) => [a && `新增 ${a}`, u && `更新 ${u}`, i && `此前已处理 ${i}`,
+    s && `跳过 ${s}`, f && `失败 ${f}`, p && `写入结果未知 ${p}`, n && `未处理 ${n}`].filter(Boolean).join(' · '),
+    (a,u,i,s,f,p,n) => [a && `${a} new`, u && `${u} updated`, i && `${i} previously processed`,
+      s && `${s} skipped`, f && `${f} failed`, p && `${p} unconfirmed`, n && `${n} remaining`].filter(Boolean).join(' · ')],
+  agentImportWithoutOutput: [n => `本次处理了 ${n} 项，未生成新记忆。`,
+    n => `Processed ${n} without creating any new memories in this import.`],
+  agentImportPreviouslyWithoutOutput: [n => `此前处理过 ${n} 项，未生成新记忆。`,
+    n => `Previously processed ${n} without creating any new memories.`],
   agentCounts: [(found, connected) => `已发现 ${found} 个 · 已接入 ${connected} 个`, (found, connected) => `${found} discovered · ${connected} connected`],
   agentTotal: [(total, connected) => `支持 ${total} 个客户端 · 已接入 ${connected} 个`, (total, connected) => `${total} supported · ${connected} connected`],
   agentSupported: [total => `支持 ${total} 个客户端`, total => `${total} supported clients`],
@@ -1260,10 +1350,11 @@ $('language-toggle').onclick = () => {
   }
 };
 
-function portalError(message, status) {
+function portalError(message, status, code) {
   const error = new Error(textOf(message));
   if (typeof message === 'function') error.localizedMessage = message;
   error.status = status;
+  error.code = code;
   return error;
 }
 const errorText = error => error.localizedMessage ?? error.message;
@@ -1367,7 +1458,7 @@ async function request(action,payload={}) {
     }else if(response.status===409&&['update','delete'].includes(action)){
       message=msg('recordInactive');
     }
-    throw portalError(message,response.status);
+    throw portalError(message,response.status,data.error);
   }
   if(action==='list'&&data.add_context)addContext=data.add_context;
   return data;
@@ -2124,6 +2215,7 @@ function changes(){const result={};for(const [key,value]of drafts){if(key.endsWi
 let agentState = null, agentRequest = 0, agentPoll, agentSending = false, agentFailures = 0;
 let disconnectTarget = null, disconnectRow = null, setupClient = null, agentPending = null;
 const agentVerifications = new Map();
+let agentImportSelection = null, agentImportApplying = null;
 const agentStatuses = {
   unscanned:'agentPending', missing:'agentMissing', available:'agentAvailable',
   disconnected:'agentDisconnected', connected:'agentConnected',
@@ -2144,11 +2236,18 @@ function agentName(client) {
   const {host, variant} = client;
   if (host === 'codex') return 'Codex';
   if (host === 'dsh' && variant === 'desktop') return msg('agentDesktop');
-  if (host === 'dsh' && variant === 'dsh-tui') return msg('agentTerminal');
+  if (host === 'dsh' && variant === 'web') return msg('agentWeb');
   if (host === 'workbuddy' && variant === 'community') return msg('agentCommunity');
   if (host === 'workbuddy' && variant === 'enterprise') return msg('agentEnterprise');
   const brand = {dsh:'DSH', hermes:'Hermes', workbuddy:'WorkBuddy'}[host] || host;
   return variant && variant !== 'default' ? brand + ' · ' + variant : brand;
+}
+
+function agentDisplayName(client) {
+  const name = agentName(client);
+  if (!client.label) return name;
+  if (client.host === 'dsh') return joinText([name, `(${client.label})`], ' ');
+  return joinText([name, client.label], ' · ');
 }
 
 function agentFeedback(message, tone = 'info') {
@@ -2163,8 +2262,27 @@ function agentRowKey(client) {
   return `${client.verify_target || client.target}:${client.variant}`;
 }
 
-function agentCard(client, busy) {
-  const name = client.label ? joinText([agentName(client), client.label], ' · ') : agentName(client);
+function activeAgentImport() {
+  return agentImportApplying || Object.keys(agentState?.import_jobs || {})
+    .find(target => agentState.import_jobs[target].state === 'running');
+}
+
+function agentImportProgress(job, name = '') {
+  const processed = job.processed ?? ((job.added || 0) + (job.updated || 0)
+    + (job.without_output || 0) + (job.failed || 0));
+  return msg('agentImportProgress', name, processed, job.unprocessed || 0);
+}
+
+function agentImportJobLabel(job) {
+  return msg({
+    running: 'agentImportRunning', complete: 'agentImportComplete',
+    partial: 'agentImportPartial', interrupted: 'agentImportInterrupted',
+    changed: 'agentImportChanged',
+  }[job.state] || 'agentImportInterrupted');
+}
+
+function agentCard(client, busy, importing) {
+  const name = agentDisplayName(client);
   const card = node('article', undefined, 'agent-card');
   const head = node('div', undefined, 'row');
   const connected = client.status === 'connected';
@@ -2190,6 +2308,12 @@ function agentCard(client, busy) {
       verify.disabled = busy;
       actions.append(verify);
     }
+    if (connected && agentState.history_import && (client.import_target || client.target)) {
+      const importButton = button(msg('agentImport'),
+        () => showAgentImport(client, name), 'agent-btn');
+      importButton.disabled = busy || !!importing;
+      actions.append(importButton);
+    }
     if (client.target) {
       const removing = rowBusy && agentPending.action === 'disconnect';
       const remove = button(msg(removing ? 'agentDisconnecting' : 'agentDisconnect'), () => {
@@ -2199,7 +2323,7 @@ function agentCard(client, busy) {
         showDialog('agent-disconnect-dialog');
         $('agent-cancel-disconnect').focus();
       }, 'agent-btn quiet danger');
-      remove.disabled = busy;
+      remove.disabled = busy || importing === client.target;
       actions.append(remove);
     }
     if (actions.children.length) card.append(actions);
@@ -2254,7 +2378,28 @@ function renderAgents() {
     ? msg('agentTotal', clients.length, connected) : msg('agentSupported', clients.length);
   setText($('agent-count'), count);
   const grid = $('agent-cards');
-  grid.replaceChildren(...clients.map(client => agentCard(client, working)));
+  const importing = activeAgentImport();
+  const source = clients.find(client => (client.import_target || client.target) === importing);
+  const sourceName = source ? agentDisplayName(source) : '';
+  const runningJob = agentState.import_jobs?.[importing];
+  let status = '';
+  if (importing) {
+    status = runningJob?.state === 'running' && runningJob.unprocessed != null
+      ? agentImportProgress(runningJob, sourceName) : msg('agentImportBusy', sourceName);
+  }
+  $('agent-import-status').hidden = !importing;
+  const statusMessage = $('agent-import-status-message');
+  if (statusMessage.textContent !== textOf(status)) setText(statusMessage, status);
+  grid.replaceChildren(...clients.map(client => agentCard(client, working, importing)));
+  $('agent-confirm-disconnect').disabled = !!importing && importing === disconnectTarget;
+  if ($('agent-import-dialog').open) {
+    const selection = agentImportSelection;
+    const job = agentState.import_jobs?.[selection?.target];
+    if (job && selection?.job?.job_id === job.job_id && selection.job.state === 'running') {
+      showAgentImportResult(selection, job);
+    }
+    updateAgentImportControls();
+  }
   if (working) {
     // Keep feedback inline on the active button; only show a neutral banner for untracked background work.
     return agentFeedback(agentPending ? '' : msg('agentWorking'), 'info');
@@ -2265,7 +2410,8 @@ function renderAgents() {
       if (clients.some(c => c.host === host && c.issue === reason && reason)) return '';
       return agentFailure(agentName({host}), reason);
     }
-    return msg({target_changed:'agentChanged', kept_changes:'agentKept', worker_timeout:'agentWorkerTimeout', operator_homes_unavailable:'agentOperatorHomes'}[issue] || 'agentFailed');
+    return msg({target_changed:'agentChanged', kept_changes:'agentKept', worker_timeout:'agentWorkerTimeout',
+      operator_homes_unavailable:'agentOperatorHomes', agent_import_busy:'agentImportBusy'}[issue] || 'agentFailed');
   }).filter(Boolean);
   const hasError = issues.some(issue => issue !== 'kept_changes');
   agentFeedback(joinText(notes, '\n'), hasError ? 'error' : 'info');
@@ -2307,7 +2453,9 @@ async function loadAgents(action = 'status', target = null, initialize = false, 
       agentPending = null;
     }
     renderAgents();
-    if (data.busy) agentPoll = setTimeout(() => loadAgents(), 800);
+    if (data.busy || Object.values(data.import_jobs || {}).some(job => job.state === 'running')) {
+      agentPoll = setTimeout(() => loadAgents(), 800);
+    }
     return true;
   } catch (error) {
     if (sequence !== agentRequest || activeTab !== 'agents' || sessionExpired) return false;
@@ -2320,7 +2468,9 @@ async function loadAgents(action = 'status', target = null, initialize = false, 
     if (error.status === 409 && action !== 'status') {
       if (action !== 'disable') agentPending = null;
       const refreshed = await loadAgents();
-      if (refreshed && !agentState.busy) agentFeedback(msg('agentChanged'), 'error');
+      if (refreshed && !agentState.busy) {
+        agentFeedback(msg(error.code === 'AgentImportBusyError' ? 'agentImportBusy' : 'agentChanged'), 'error');
+      }
       return false;
     }
     // A reload can close the connection after accepting a mutation. Only retry status.
@@ -2364,6 +2514,374 @@ function showAgentConsent(client = null, rowKey = null) {
   showDialog('agent-consent-dialog');
   $('agent-confirm-enable').focus();
 }
+
+function agentImportCounts(result) {
+  const keys = ['added', 'updated', 'already_imported', 'skipped', 'failed', 'unconfirmed', 'unprocessed'];
+  return msg('agentImportCounts', ...keys.map(key => result[key] || 0));
+}
+
+function showImportEgress(egress) {
+  const services = [...new Set(egress.map(row => row.destination))];
+  setText($('agent-import-egress'), services.length
+    ? msg('agentImportEgress', services.join(', ')) : '');
+}
+
+function agentImportChoice(key, checked, onchange) {
+  const input = node('input');
+  input.type = 'checkbox';
+  input.checked = checked;
+  input.onchange = onchange;
+  const label = node('label', undefined, 'agent-import-choice');
+  label.append(input, node('span', msg(key)));
+  return {input, label};
+}
+
+function renderAgentImportTypes(selection, selected) {
+  const container = $('agent-import-types');
+  const available = selection.options.types;
+  const existing = [
+    ['fact', 'agentImportFacts'],
+    ['profile', 'agentImportProfile'],
+    ['daily_log', 'agentImportDaily'],
+  ].filter(([type]) => available.includes(type));
+  if (existing.length) {
+    const group = node('div');
+    const master = agentImportChoice('agentImportExisting', true, agentImportTypesChanged);
+    group.append(master.label);
+    if (existing.length === 1 && existing[0][0] === 'fact') {
+      master.input.value = 'fact';
+      if (selected) master.input.checked = selected.has('fact');
+      selection.inputs.push(master.input);
+    } else {
+      const details = node('details', undefined, 'agent-import-details');
+      details.append(node('summary', msg('agentImportDetails')));
+      const children = existing.map(([type, key]) => {
+        const choice = agentImportChoice(key, !selected || selected.has(type), () => {
+          master.input.checked = children.every(input => input.checked);
+          master.input.indeterminate = !master.input.checked && children.some(input => input.checked);
+          agentImportTypesChanged();
+        });
+        choice.input.value = type;
+        details.append(choice.label);
+        return choice.input;
+      });
+      master.input.checked = children.every(input => input.checked);
+      master.input.indeterminate = !master.input.checked && children.some(input => input.checked);
+      master.input.onchange = () => {
+        master.input.indeterminate = false;
+        for (const input of children) input.checked = master.input.checked;
+        agentImportTypesChanged();
+      };
+      selection.inputs.push(...children);
+      group.append(details);
+    }
+    container.append(group);
+  }
+  if (available.includes('session_turn')) {
+    const history = agentImportChoice('agentImportSessions', selected?.has('session_turn') || false,
+      agentImportTypesChanged);
+    history.input.value = 'session_turn';
+    selection.inputs.push(history.input);
+    container.append(history.label);
+  }
+}
+
+function clearAgentImportPreview(selection) {
+  selection.preview = null;
+  selection.plan = null;
+  selection.reextractPlan = false;
+  setText($('agent-import-summary'), '');
+  showAgentImportDetails(null);
+}
+
+function agentImportTypesChanged() {
+  const selection = agentImportSelection;
+  if (!selection || selection.sending || activeAgentImport()) return;
+  clearAgentImportPreview(selection);
+  showImportEgress(selection.options.egress || []);
+  setText($('agent-import-error'), '');
+  showAgentImportDetails(selection.options.job, selection.host, true);
+  updateAgentImportControls();
+}
+
+function showAgentImportDetails(result, host, historical = false, offerReextract = false) {
+  const selection = agentImportSelection;
+  if (selection) selection.detailActions = [];
+  const container = $('agent-import-job');
+  container.replaceChildren();
+  container.hidden = !result || result.state === 'running';
+  if (container.hidden) return;
+  const details = node('details');
+  const label = historical
+    ? msg('agentImportPrevious', new Date(result.started_at * 1000).toLocaleString([], {
+      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    })) : msg('agentImportViewDetails');
+  details.append(node('summary', label));
+  const counts = agentImportCounts(result);
+  if (textOf(counts)) details.append(node('p', counts, 'agent-note'));
+  if (result.truncated) details.append(node('p', msg('agentImportTruncated', result.truncated), 'agent-note'));
+  if (result.without_output) {
+    details.append(node('p', msg('agentImportWithoutOutput', result.without_output), 'agent-note'));
+  }
+  if (result.previously_without_output) {
+    details.append(node('p', msg('agentImportPreviouslyWithoutOutput', result.previously_without_output),
+      'agent-note'));
+  }
+  if (result.unconfirmed) details.append(node('p', msg('agentImportReviewPending'), 'agent-note'));
+  const action = (label, onClick) => {
+    const link = button(label, onClick, 'agent-btn quiet');
+    selection.detailActions.push(link);
+    details.append(link);
+  };
+  if (offerReextract && result.previously_without_output && (result.added || result.updated)) {
+    action(msg('agentImportReextract'), () => runAgentImport('without_output'));
+  }
+  if (offerReextract && result.processed_sessions_with_output) {
+    action(msg('agentImportReextractWithOutput', result.processed_sessions_with_output),
+      () => runAgentImport('with_output'));
+  }
+  if (historical && canRetryAgentImport(result) && selection.staleJobId !== result.job_id) {
+    action(msg('agentImportRetry'), () => {
+      if (selection !== agentImportSelection || selection.sending || activeAgentImport()) return;
+      showAgentImportResult(selection, result);
+      updateAgentImportControls();
+      return $('submit-agent-import').onclick();
+    });
+  }
+  if (host && (result.created_memories || result.added || result.updated || result.already_imported)) {
+    details.append(button(msg('agentImportView'), () => {
+      $('agent-import-dialog').close();
+      return openMemoryFilter('active', host);
+    }, 'agent-btn quiet'));
+  }
+  container.append(details);
+}
+
+function canRetryAgentImport(job) {
+  return ['partial', 'interrupted'].includes(job?.state) && job.retryable > 0;
+}
+
+function selectedAgentImportTypes(selection) {
+  return selection.inputs.filter(input => input.checked).map(input => input.value);
+}
+
+function canReextractEmptySessions(selection) {
+  return !selection?.plan && !selection?.job && selection?.preview?.previously_without_output > 0
+    && selectedAgentImportTypes(selection).includes('session_turn');
+}
+
+function agentImportPrimaryAction(selection) {
+  if (selection?.plan) return selection.reextractPlan ? 'agentImportReextractConfirm' : 'agentImportApply';
+  if (selection?.job?.state === 'running') return 'agentImportRunning';
+  if (selection?.job?.state === 'changed' || selection?.optionsFailed) return 'agentImportReloadOptions';
+  if (selection?.job) {
+    return canRetryAgentImport(selection.job) && !selection.retryUnavailable ? 'agentImportRetry' : 'agentImportDone';
+  }
+  return canReextractEmptySessions(selection) ? 'agentImportReextract' : 'agentImportPreview';
+}
+
+function showAgentImportResult(selection, job) {
+  selection.job = job;
+  if (job.state === 'running') {
+    const progress = agentImportProgress(job);
+    if ($('agent-import-summary').textContent !== textOf(progress)) {
+      setText($('agent-import-summary'), progress);
+    }
+  } else if (job.state === 'changed' || job.state === 'interrupted') {
+    setText($('agent-import-summary'), agentImportJobLabel(job));
+  } else {
+    const result = job.created_memories ? msg('agentImportSaved', job.created_memories)
+      : job.updated ? msg('agentImportUpdated')
+        : job.created_memories === 0 ? msg('agentImportNone') : agentImportJobLabel(job);
+    const remainder = job.failed || job.unprocessed ? msg('agentImportWithFailures')
+      : job.unconfirmed ? msg('agentImportWithPaused') : '';
+    setText($('agent-import-summary'), msg('agentImportOutcome', result, remainder));
+  }
+  showAgentImportDetails(job, selection.host);
+}
+
+function updateAgentImportControls() {
+  const selection = agentImportSelection;
+  const types = $('agent-import-types');
+  const running = !!activeAgentImport();
+  const waiting = $('agent-import-wait');
+  waiting.hidden = !running || !!(selection?.sending || selection?.job);
+  setText(waiting, waiting.hidden ? '' : msg('agentImportBusy'));
+  const submit = $('submit-agent-import');
+  const job = selection?.job;
+  const loading = !!selection?.sending;
+  $('agent-import-options').hidden = !!job;
+  $('agent-import-egress').hidden = !!job && !selection.plan;
+  $('cancel-agent-import').hidden = !!job && !selection.plan;
+  $('agent-import-profile-notice').hidden = !selection || (selection.plan && selection.reextractPlan)
+    || !selectedAgentImportTypes(selection).includes('profile');
+  const primary = agentImportPrimaryAction(selection);
+  setText(submit, msg(primary));
+  submit.disabled = loading || primary === 'agentImportRunning' || (running && primary !== 'agentImportDone')
+    || (primary === 'agentImportPreview' && !selection?.inputs.some(input => input.checked));
+  for (const input of types.querySelectorAll('input')) {
+    input.disabled = running || loading;
+  }
+  for (const action of selection?.detailActions || []) action.disabled = running || loading;
+  $('agent-import-background').hidden = job?.state !== 'running';
+}
+
+async function showAgentImport(client, name) {
+  if (activeAgentImport()) return;
+  const selection = {target: client.import_target || client.target, host: client.host, options: null, inputs: [],
+    plan: null, job: null, sending: false, retryUnavailable: false};
+  agentImportSelection = selection;
+  setText($('agent-import-title'), msg('agentImportTitle', name));
+  setText($('agent-import-error'), '');
+  setText($('agent-import-summary'), msg('agentWorking'));
+  showAgentImportDetails(null);
+  showDialog('agent-import-dialog');
+  return loadAgentImportOptions(selection);
+}
+
+async function loadAgentImportOptions(selection, selected) {
+  selection.sending = true;
+  selection.optionsFailed = false;
+  selection.options = null;
+  selection.inputs = [];
+  $('agent-import-sources').replaceChildren();
+  $('agent-import-types').replaceChildren();
+  showImportEgress([]);
+  updateAgentImportControls();
+  try {
+    const data = await request('agent_import', {action: 'options', install_id: selection.target});
+    if (agentImportSelection !== selection) return;
+    selection.options = data;
+    if (data.roots.length) {
+      $('agent-import-sources').append(node('p', msg('agentImportSources'), 'muted'));
+      for (const root of data.roots) {
+        $('agent-import-sources').append(node('p', root, 'agent-consent-meta'));
+      }
+      renderAgentImportTypes(selection, selected);
+    }
+    setText($('agent-import-summary'), selection.inputs.length ? '' : msg('agentImportNoSource'));
+    showImportEgress(data.egress || []);
+    showAgentImportDetails(data.job, selection.host, true);
+  } catch (error) {
+    if (agentImportSelection !== selection) return;
+    selection.optionsFailed = true;
+    setText($('agent-import-summary'), '');
+    setText($('agent-import-error'), msg('agentImportOptionsFailed'));
+  } finally {
+    selection.sending = false;
+    if (agentImportSelection === selection) updateAgentImportControls();
+  }
+}
+
+$('submit-agent-import').onclick = () => runAgentImport(
+  canReextractEmptySessions(agentImportSelection) ? 'without_output' : null,
+);
+
+async function runAgentImport(reextract = null) {
+  const selection = agentImportSelection;
+  const submit = $('submit-agent-import');
+  if (!selection || submit.disabled) return;
+  if (agentImportPrimaryAction(selection) === 'agentImportReloadOptions') {
+    const selected = selection.options ? new Set(selectedAgentImportTypes(selection)) : undefined;
+    selection.job = null;
+    clearAgentImportPreview(selection);
+    setText($('agent-import-error'), '');
+    setText($('agent-import-summary'), msg('agentWorking'));
+    return loadAgentImportOptions(selection, selected);
+  }
+  const retry = canRetryAgentImport(selection.job) && !selection.retryUnavailable;
+  if (selection.job && !selection.plan && !retry) return $('agent-import-dialog').close();
+  const selected = selectedAgentImportTypes(selection);
+  if (reextract && (!selection.preview || !selected.includes('session_turn'))) return;
+  if (reextract) selection.plan = null;
+  let plan = selection.plan;
+  selection.sending = true;
+  if (plan) agentImportApplying = selection.target;
+  setText($('agent-import-error'), '');
+  updateAgentImportControls();
+  if (plan) renderAgents();
+  try {
+    if (!plan) {
+      const result = await request('agent_import', {
+        action: 'preview', install_id: selection.target, source_id: selection.options.source_id,
+        ...(retry ? {retry_job_id: selection.job.job_id} : reextract ? {reextract} : {types: selected}),
+      });
+      if (agentImportSelection !== selection) return;
+      const pending = (result.added || 0) + (result.updated || 0);
+      if (!result.plan_id) {
+        clearAgentImportPreview(selection);
+        setText($('agent-import-error'), msg('agentImportFailed'));
+        return;
+      }
+      showImportEgress(result.egress);
+      const previousPreview = selection.preview;
+      selection.preview = retry || reextract ? null : result;
+      const offerReextract = !!selection.preview && selected.includes('session_turn');
+      showAgentImportDetails(result, null, false, offerReextract);
+      setText($('agent-import-summary'), pending
+        ? msg(reextract ? 'agentImportReextractReady' : 'agentImportReady', pending)
+        : reextract ? msg('agentImportReextractNone')
+          : offerReextract && result.previously_without_output
+            ? msg('agentImportReextractOffer', result.previously_without_output)
+            : msg(retry ? 'agentImportNoRetry' : result.unconfirmed ? 'agentImportPaused' : 'agentImportNoChanges'));
+      selection.plan = pending ? result.plan_id : null;
+      selection.reextractPlan = !!reextract;
+      if (retry && !pending) selection.retryUnavailable = true;
+      const sameReextractScope = reextract === 'without_output'
+        && pending === previousPreview.previously_without_output
+        && JSON.stringify(result.egress) === JSON.stringify(previousPreview.egress);
+      if (!selection.plan || !(sameReextractScope || (retry && result.retry_requires_confirmation === false))) return;
+      plan = selection.plan;
+      agentImportApplying = selection.target;
+      renderAgents();
+    }
+    const {job} = await request('agent_import', {
+      action: 'apply', install_id: selection.target, plan_id: plan,
+    });
+    selection.plan = null;
+    selection.preview = null;
+    selection.retryUnavailable = false;
+    if (agentState) {
+      agentState.import_jobs ||= {};
+      agentState.import_jobs[selection.target] = job;
+    }
+    if (agentImportSelection === selection) showAgentImportResult(selection, job);
+    return loadAgents();
+  } catch (error) {
+    if (error.code === 'AgentImportBusyError') {
+      if (plan) agentImportApplying = null;
+      await loadAgents();
+      if (agentImportSelection === selection && !activeAgentImport()) {
+        setText($('agent-import-error'), msg('agentImportTryAgain'));
+      }
+      return;
+    }
+    if (agentImportSelection !== selection) return;
+    if (error.status === 409) {
+      if (retry) selection.staleJobId = selection.job.job_id;
+      selection.job = null;
+      selection.retryUnavailable = false;
+      clearAgentImportPreview(selection);
+      setText($('agent-import-error'), msg('agentImportChanged'));
+      await loadAgentImportOptions(selection, new Set(selected));
+    } else {
+      setText($('agent-import-error'), msg('agentImportFailed'));
+    }
+  } finally {
+    selection.sending = false;
+    if (plan) {
+      agentImportApplying = null;
+      renderAgents();
+    }
+    if (agentImportSelection === selection) updateAgentImportControls();
+  }
+}
+for (const id of ['cancel-agent-import', 'close-agent-import']) {
+  $(id).onclick = () => $('agent-import-dialog').close();
+}
+$('agent-import-dialog').addEventListener('close', () => {
+  if (!$('agent-import-dialog').open) agentImportSelection = null;
+});
 $('agent-enable').onclick = () => agentState?.auto_connect ? loadAgents('disable') : showAgentConsent();
 $('agent-confirm-enable').onclick = () => loadAgents(
   setupClient ? 'connect' : 'enable',
@@ -2378,6 +2896,7 @@ for (const id of ['agent-cancel-disconnect', 'close-agent-disconnect']) {
   $(id).onclick = () => $('agent-disconnect-dialog').close();
 }
 $('agent-confirm-disconnect').onclick = () => {
+  if (activeAgentImport() === disconnectTarget) return;
   $('agent-disconnect-dialog').close();
   return loadAgents('disconnect', disconnectTarget, false, disconnectRow);
 };

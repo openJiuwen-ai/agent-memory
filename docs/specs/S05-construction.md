@@ -5,10 +5,10 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-12-03 |
+| 最近一次修订日期 | 2026-12-08 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
-| 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
+| 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## 乱序陈述的修改型决策契约
 
@@ -337,7 +337,7 @@ Schema Evolver 对非 procedural 写入采用 Source-first，并将属性候选�
 
 **procedural 路径**：`_evolve_extract` 检测到 procedural=true 时 `super()._evolve_extract(units)` 走父类行为（不收集 context、不判定、直接落盘）——procedural 语义是"记成一条 how-to"，无需动态判定。
 
-**PromptRegistry**（`prompt_registry.py`）：按 `phase + key` 查询命名 prompt 文本。metadata 只写 prompt 的 **key**，不写全文。装配列以 yml 顶层 `prompts` / `globals["prompts"]` 为默认数据；引入 `ConfigSource`（S08）后，查询路径应能经 `fetch("prompts.<phase>.<name>")` 晚绑定，而不要求业务 API 传入 prompt 全文。extract 步的 registry 由 `ExtractorProducer._build` 注入 `DynamicLLMExtractor`；consolidate 步的 registry 由 `DynamicEvolver._build` 注入。reflect key 当前只透传给候选，默认实现不查询 registry，子类可按 `PHASE_REFLECT` 扩展。
+**PromptRegistry**（`prompt_registry.py`）：按 `phase + key` 查询命名 prompt 文本。metadata 只写 prompt 的 **key**，不写全文。装配列以 yml 顶层 `prompts` / `globals["prompts"]` 为默认数据；引入 `ConfigSource`（S08）后，查询路径应能经 `fetch("prompts.<phase>.<name>")` 晚绑定，而不要求业务 API 传入 prompt 全文。extract 步的 registry 由 `ExtractorProducer._build` 注入 `DynamicLLMExtractor`；consolidate 步的 registry 由 `DynamicEvolver._build` 注入。升华（CONSOLIDATE 抽象）步的 registry 由 `AbstractorProducer` 的 `llm` 实现注入 `LLMAbstractor`，按固定 key `prompts.abstract.default` 查询。reflect key 当前只透传给候选，默认实现不查询 registry，子类可按 `PHASE_REFLECT` 扩展。
 
 **prompt key 透传**：源 unit 的 `_consolidation_prompt_<strategy>` / `_reflect_prompt_<strategy>` 由 `copy_consolidation_prompts` / `copy_reflect_prompts` 透传给派生候选，供后续步骤按 key 查 PromptRegistry。`_extract_prompt_<strategy>` 由调用方在 write 时直接传入，extract 步就地消费。
 
@@ -357,6 +357,12 @@ Schema Evolver 对非 procedural 写入采用 Source-first，并将属性候选�
 误判成重复，版本演进由条目 id 幂等与版本号承载。`OrchestratingEvolver.
 _evolve_consolidate` 在 `_annotate_layers` 之后读本属性，False 时跳过
 `_dedup_batch` 直接落盘。
+
+升华步的 system prompt 可由 yml 顶层 `prompts.abstract.default` 覆盖：`AbstractorProducer`
+的 `llm` 实现装配期注入 `PromptRegistry`，查询非空时整段替换内置 summary / pattern /
+portrait 三段文本，缺失或空白回退内置文本；产物契约（JSON 数组）由该文本自行约定。
+自定义文本不改变 F16 护栏——批内含 `message_role` 时权威归因段仍前置拼接，全非用户源
+仍硬拦 `portrait` 产物。`concat` / `skill` 实现不读取该 key。
 
 ### Associator（`associator.py`）
 
@@ -1007,7 +1013,8 @@ memory_scene 选择业务策略，调用方通过 profile 选择实例。通用 
 （派生 unit id → 来源 unit id）。来源缺失的派生 unit 由编排层整批共享并记
 `shared_attribution` 降级信号；抽取在落盘前失败抛 `ExtractNotCommittedError`
 （可安全重放），落盘后失败不包装（重放可能重复，按未知处理）。单条输入的原因若为
-`LLMTimeoutError` 或 `LLMServiceError`，直接返回原错误，不额外执行逐条抽取。
+`LLMTimeoutError` 或 `LLMServiceError`，直接返回其错误信息，不额外执行逐条抽取。
+普通与动态抽取仅在生成候选的调用中将模型超时和服务错误的 `during_extraction` 设为 `True`，表示本次派生记忆尚未提交。调用方可据此区分候选生成失败与去重、反思或落盘阶段的错误。
 
 `UnitCommitState` 三态：`COMMITTED` / `FAILED` / `UNKNOWN`。`UNKNOWN` 表示
 「写入已发出但结果未知」，调用方不得假定未提交；后续条目在首个失败后为 `FAILED`。
