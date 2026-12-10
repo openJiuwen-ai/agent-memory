@@ -37,6 +37,7 @@ from jiuwen_memory.common.type_def.entity import (
 )
 from jiuwen_memory.common.type_def.scope import space_id_from_scope
 
+from .._es_client import build_es_client, resolve_api_style, verify_client_major_version
 from .._support import preload_backend
 from ..base import StoreType
 from ..capability import StoreCapability
@@ -150,11 +151,15 @@ class ElasticsearchEntityStore(EntityStore):
         number_of_shards: int | str | None = 32,
         number_of_replicas: int | str | None = 1,
         refresh_interval: str | None = None,
+        api_style: str = "8",
         **options: Any,
     ) -> None:
         self._hosts = hosts or "http://localhost:9200"
         self._index = index
         self._auth = dict(username=username, password=password)
+        # 客户端 api 风格（F11）：builder 装配期解析后传入（"7"/"8"）；
+        # 地址在构造期固定，风格同为实例装配期属性。
+        self._api_style = api_style
         # 索引参数（建 index 用）；list_limit / number_of_shards 沿用历史 0 回落默认语义，
         # 仅 number_of_replicas 保留 0（单节点关闭副本）。
         self._list_limit = _parse_int_setting(
@@ -185,18 +190,14 @@ class ElasticsearchEntityStore(EntityStore):
     @property
     def client(self) -> Any:
         if self._client is None:
-            try:
-                from elasticsearch import Elasticsearch
-            except ImportError as exc:
-                raise BackendError(
-                    "elasticsearch client not installed (pip install elasticsearch) "
-                    "——entity 索引需要 elasticsearch-py 8.x"
-                ) from exc
-            opts: dict[str, Any] = dict(self._options)
-            if self._auth["username"]:
-                opts["basic_auth"] = (self._auth["username"], self._auth["password"])
             with wrap_backend("elasticsearch (entity) connect"):
-                self._client = Elasticsearch(self._hosts, **opts)
+                self._client = build_es_client(
+                    self._hosts,
+                    style=self._api_style,
+                    auth=self._auth,
+                    options=self._options,
+                    backend="elasticsearch entity",
+                )
             logger.info(
                 "EntityStore: Elasticsearch client initialized hosts=%s index=%s",
                 redact_for_log(self._hosts),
@@ -841,6 +842,21 @@ def _build(config):
     else:
         options["verify_certs"] = False
 
+    # F11：api_style 解析（显式直通 / auto 探测）+ 已装客户端版本校验，
+    # 与 FulltextStore 同一共享件，装配期 fail-fast。
+    probe_auth = (
+        (Factory.cfg_get(config, "username"), Factory.cfg_get(config, "password"))
+        if Factory.cfg_get(config, "username")
+        else None
+    )
+    style = resolve_api_style(
+        Factory.cfg_get(config, "api_style"),
+        hosts=hosts_list,
+        ssl=ssl,
+        auth=probe_auth,
+        backend="elasticsearch entity",
+    )
+    verify_client_major_version(style, backend="elasticsearch entity")
     store = ElasticsearchEntityStore(
         hosts=hosts_list,
         index=Factory.cfg_get(config, "index", "memory_entities"),
@@ -850,6 +866,7 @@ def _build(config):
         number_of_shards=Factory.cfg_get(config, "number_of_shards", 32),
         number_of_replicas=Factory.cfg_get(config, "number_of_replicas", 1),
         refresh_interval=Factory.cfg_get(config, "refresh_interval"),
+        api_style=style,
         **options,
     )
     preload_backend("elasticsearch")

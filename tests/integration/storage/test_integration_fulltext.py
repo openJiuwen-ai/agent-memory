@@ -18,7 +18,7 @@ from contextlib import suppress
 
 import pytest
 
-from jiuwen_memory.common.errors import ConflictError, NotFoundError
+from jiuwen_memory.common.errors import BackendError, ConflictError, NotFoundError
 from jiuwen_memory.common.type_def import (
     T_INVALID_OPEN,
     FilterClause,
@@ -27,10 +27,15 @@ from jiuwen_memory.common.type_def import (
     FilterOp,
     Scope,
 )
+from jiuwen_memory.storage._es_client import verify_client_major_version
 from jiuwen_memory.storage.fulltext_impl.elasticsearch_fulltext import ElasticsearchFulltextStore
 from jiuwen_memory.storage.types import Document, TextQuery
+from tests.support.whitebox import private
 
 ES_HOSTS = os.getenv("AGENT_MEMORY_TEST_ES_HOSTS", "http://localhost:9200")
+# F11：7.10.x 集群跑同一全集时设 AGENT_MEMORY_TEST_ES_API_STYLE=7（需已装 7.17
+# 客户端）；默认 8 走既有路径。auto 探测路径由 builder 冒烟用例单独覆盖。
+ES_API_STYLE = os.getenv("AGENT_MEMORY_TEST_ES_API_STYLE", "8")
 SCOPE = Scope(org="itest", user="u1")
 
 
@@ -44,7 +49,13 @@ def _ft_index():
 def _ft(ft_index):
     """连到真实 ES 的 fulltext store（唯一 index）+ scope；teardown 删 index。"""
     pytest.importorskip("elasticsearch")
-    store = ElasticsearchFulltextStore(hosts=ES_HOSTS, index=ft_index, refresh="wait_for")
+    # 客户端版本与声明风格错配直接 fail（配置错误，不是环境问题）：否则本机
+    # 装错大版本时 ensure_index 的签名 TypeError 会被下面的 except 吞成 skip，
+    # ES 集成组整体静默跳过、掩盖真实回归。
+    verify_client_major_version(ES_API_STYLE, backend="fulltext integration")
+    store = ElasticsearchFulltextStore(
+        hosts=ES_HOSTS, index=ft_index, refresh="wait_for", api_style=ES_API_STYLE
+    )
     try:
         store.health()
         _ = store.client  # 触发连接 + 建索引
@@ -53,6 +64,41 @@ def _ft(ft_index):
     yield store, SCOPE
     with suppress(Exception):
         store.client.indices.delete(index=ft_index, ignore_unavailable=True)
+
+
+def test_ft_builder_auto_detects_style_and_smoke_crud(ft_index):
+    """F11 auto 探测路径：经 builder 装配（非直传构造）探测服务端大版本路由。
+
+    装配期 httpx ``GET /`` 探测 + 已装客户端版本校验必须全通过，随后走一次
+    最小 CRUD 冒烟，验证探测选中的风格真实可用。
+    """
+    from jiuwen_memory.config import AssemblyContext
+    from jiuwen_memory.storage.bootstrap import register_backends
+    from jiuwen_memory.storage.fulltext import FulltextProducer
+
+    register_backends()
+    try:
+        store = FulltextProducer.build(
+            "elasticsearch",
+            # 缺省默认走 8 不探测；本用例专测 auto 探测路径，须显式声明。
+            {"hosts": ES_HOSTS, "index": ft_index, "refresh": "wait_for",
+             "api_style": "auto"},
+            AssemblyContext(),
+        )
+    except BackendError as exc:
+        # 与本文件 fixture 契约一致：ES 不可达（探测失败）或已装客户端与
+        # 服务端版本不匹配（装配期 fail-fast）视为环境不具备，跳过而不是
+        # 失败——不阻塞无 ES 环境的常规提交/CI 门禁。
+        pytest.skip(f"auto assembly unavailable on {ES_HOSTS}: {exc}")
+    scope = Scope(org="itest", user="auto")
+    try:
+        store.insert(scope, [Document(id="a", text="auto probe smoke", metadata={"k": "v"})])
+        hits = store.search(scope, TextQuery(text="probe"))
+        assert {h.id for h in hits} == {"a"}, "auto 探测装配的路径必须完成写入与检索"
+        assert private(store, "_api_style") in {"7", "8"}
+    finally:
+        with suppress(Exception):
+            store.client.indices.delete(index=ft_index, ignore_unavailable=True)
 
 
 def _ids(hits) -> set[str]:

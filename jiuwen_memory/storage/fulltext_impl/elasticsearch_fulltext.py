@@ -9,7 +9,9 @@ CRUD，``search`` 走 ``match`` 关键词检索（BM25）。``scope`` 为方法�
 
 工厂在装配期预加载 ``elasticsearch``，连接和建索引仍惰性执行；
 未安装/未就绪不影响 ``import storage``。
-目标客户端 API 为 elasticsearch-py 8.x。
+客户端经 ``_es_client.build_es_client`` 按 api 风格构造：``8`` 走 elasticsearch-py
+8.x 官方客户端（既有路径）；``7`` 走 ``Es7Client`` 适配层（elasticsearch-py 7.x，
+服务 7.10.x 存量集群，见 F11）。风格由 builder 装配期 ``api_style`` 解析并校验。
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_clause_value
 from jiuwen_memory.storage.fulltext import FulltextProducer
 
+from .._es_client import build_es_client, resolve_api_style, verify_client_major_version
 from .._support import (
     preload_backend,
     read_ssl_config,
@@ -74,6 +77,7 @@ class ElasticsearchFulltextStore(FulltextStore):
         text_field: str = "text",
         text_analyzer: str | None = None,
         refresh: str = "false",
+        api_style: str = "8",
         config_source=None,
         config_namespace: str = "fulltext_store",
         **options: Any,
@@ -90,6 +94,9 @@ class ElasticsearchFulltextStore(FulltextStore):
         # 生效——已存在的索引不会被重映射，变更后需删除或换 index 重建才能应用。
         self._text_analyzer = text_analyzer
         self._refresh = refresh  # "false" / "true" / "wait_for"
+        # 客户端 api 风格（F11）：装配期由 builder 解析后传入（"7"/"8"），直连
+        # 构造默认 "8"；ConfigSource 晚绑定重建 client 时沿用已定风格，不重探测。
+        self._api_style = api_style
         self._auth = {"username": username, "password": password, "api_key": api_key}
         self._options = options
         self._client: Any = None
@@ -101,19 +108,14 @@ class ElasticsearchFulltextStore(FulltextStore):
         fingerprint: object = tuple(hosts) if isinstance(hosts, list) else hosts
         if self._client is not None and self._client_hosts == fingerprint:
             return self._client
-        try:
-            from elasticsearch import Elasticsearch
-        except ImportError as exc:
-            raise BackendError(
-                "elasticsearch client not installed (pip install elasticsearch)"
-            ) from exc
-        opts: dict[str, Any] = dict(self._options)
-        if self._auth["api_key"]:
-            opts["api_key"] = self._auth["api_key"]
-        elif self._auth["username"]:
-            opts["basic_auth"] = (self._auth["username"], self._auth["password"])
         with wrap_backend("elasticsearch connect"):
-            self._client = Elasticsearch(hosts, **opts)
+            self._client = build_es_client(
+                hosts,
+                style=self._api_style,
+                auth=self._auth,
+                options=self._options,
+                backend="elasticsearch fulltext",
+            )
             self._client_hosts = fingerprint
             self._ensure_index()
         return self._client
@@ -646,6 +648,22 @@ def _build(config):
             param="params.hosts",
         )
         options["ca_certs"] = ssl.ca_cert
+    # F11：api_style 解析（显式直通 / auto 探测服务端大版本）+ 已装客户端版本
+    # 校验，装配期 fail-fast，不静默降级。探测请求携带已配置凭据，供启用
+    # x-pack 安全的集群通过探测（见 F11 D3）。
+    probe_auth = (
+        (Factory.cfg_get(config, "username"), Factory.cfg_get(config, "password"))
+        if Factory.cfg_get(config, "username")
+        else (Factory.cfg_get(config, "api_key") or None)
+    )
+    style = resolve_api_style(
+        Factory.cfg_get(config, "api_style"),
+        hosts=hosts,
+        ssl=ssl,
+        auth=probe_auth,
+        backend="elasticsearch fulltext",
+    )
+    verify_client_major_version(style, backend="elasticsearch fulltext")
     store = ElasticsearchFulltextStore(
         hosts=hosts,
         index=Factory.cfg_get(config, "index", "agent_memory_fulltext"),
@@ -655,6 +673,7 @@ def _build(config):
         text_field=Factory.cfg_get(config, "text_field", "text"),
         text_analyzer=Factory.cfg_get(config, "text_analyzer"),
         refresh=Factory.cfg_get(config, "refresh", "false"),
+        api_style=style,
         config_source=ConfigSourceProducer.get_cached("default"),
         **options,
     )

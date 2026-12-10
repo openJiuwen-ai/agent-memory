@@ -49,7 +49,9 @@ pytestmark = pytest.mark.unit
 @pytest.fixture
 def elasticsearch_dependency(monkeypatch):
     """端口装配测试仅需可导入依赖，不创建真实 ES 客户端。"""
-    monkeypatch.setitem(sys.modules, "elasticsearch", ModuleType("elasticsearch"))
+    module = ModuleType("elasticsearch")
+    module.__version__ = "8.13.4"  # 装配期 api 风格校验读已装客户端大版本（F11）
+    monkeypatch.setitem(sys.modules, "elasticsearch", module)
 
 
 @pytest.fixture(autouse=True)
@@ -394,6 +396,8 @@ def _ctx(entity_ns: dict[str, Any] | None) -> Any:
 
 
 def _es(**params: Any) -> dict[str, Any]:
+    # 单测不连网：ES 端口装配默认显式 8 风格，跳过装配期 auto 探测（F11）。
+    params.setdefault("api_style", "8")
     return {"target": "elasticsearch", "params": params}
 
 

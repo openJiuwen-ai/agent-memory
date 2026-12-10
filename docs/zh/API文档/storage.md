@@ -568,7 +568,7 @@ vector_store:
 | `target` | 实现类 | 功能 | 必填参数 | 主要可选参数 |
 |---|---|---|---|---|
 | `memory` | `InMemoryFulltextStore` | 进程内基于 Tokenizer 的词项命中计分 | 无 | `tokenizer`（具名引用，默认匿名 `whitespace`） |
-| `elasticsearch` | `ElasticsearchFulltextStore` | Elasticsearch 文档 CRUD + `match`/BM25 检索，Scope 和 FilterExpr 下推 | `hosts` | `index`、`username`、`password`、`api_key`、`text_field`、`text_analyzer`、`refresh`、`ssl_verify`、`ssl_ca_cert` |
+| `elasticsearch` | `ElasticsearchFulltextStore` | Elasticsearch 文档 CRUD + `match`/BM25 检索，Scope 和 FilterExpr 下推（服务端 7.10.x~8.x，见 F11） | `hosts` | `index`、`username`、`password`、`api_key`、`text_field`、`text_analyzer`、`refresh`、`api_style`（`auto\|7\|8`，**缺省默认 `"8"` 不探测**；显式 `auto` 装配期探测服务端大版本路由，并校验已装 elasticsearch-py 大版本，错配启动即报错）、`ssl_verify`、`ssl_ca_cert` |
 
 ```yaml
 fulltext_store:
@@ -653,7 +653,7 @@ fs_store:
 
 | `target` | 实现类 | 功能 | 启用参数 | 主要可选参数 |
 |---|---|---|---|---|
-| `elasticsearch` | `ElasticsearchEntityStore` | 实体 hash 精确反查、MemoryUnit 关联反查和批量变更 | `hosts` 或 `endpoint`；未配时 builder 返回 `None`，实体链路静默关闭 | `index`、`username`、`password`、`timeout`、`list_limit`、`number_of_shards`、`number_of_replicas`、`refresh_interval`（正整数时长 `ms`/`s`/`m`/`h`，须短于 `timeout`，默认沿用 ES `1s`；与分片/副本数一样仅在新建索引时生效）、`ssl_verify`、`ssl_ca_cert` |
+| `elasticsearch` | `ElasticsearchEntityStore` | 实体 hash 精确反查、MemoryUnit 关联反查和批量变更（服务端 7.10.x~8.x，见 F11） | `hosts` 或 `endpoint`；未配时 builder 返回 `None`，实体链路静默关闭 | `index`、`username`、`password`、`timeout`、`list_limit`、`number_of_shards`、`number_of_replicas`、`refresh_interval`（正整数时长 `ms`/`s`/`m`/`h`，须短于 `timeout`，默认沿用 ES `1s`；与分片/副本数一样仅在新建索引时生效）、`api_style`（`auto\|7\|8`，缺省默认 `"8"` 不探测，语义同 fulltext 的 elasticsearch 后端）、`ssl_verify`、`ssl_ca_cert` |
 
 ```yaml
 globals:
@@ -927,11 +927,11 @@ FS 的 `ref` 是 Store 返回的规范引用，不应由调用方拼接物理路
 |---|---|---|---|
 | KV | `memory` | `sqlite`、`redis`、`postgres`；`encrypted` 包装任意 raw KV | Redis builder 需 `url`；Postgres 需 `dsn`；TTL 单位秒 |
 | Vector | `memory` | `milvus`、`pgvector` | `dim` 与 Embedder 一致；检索链要求高分优先 |
-| Fulltext | `memory` | `elasticsearch` | analyzer 改变后需重建索引 |
+| Fulltext | `memory` | `elasticsearch` | analyzer 改变后需重建索引；服务端 7.10.x~8.x（`api_style` 路由，F11） |
 | Graph | `memory` | `nano_graphrag` | 外部实现按 Scope 生成独立 GraphML 命名空间 |
 | Fusion | `memory` | `milvus_graph` | `milvus_graph` 当前为“向量种子 + 图扩展”，不实现 BM25 文本融合 |
 | FS | `memory` | `local` | LocalFS 在 `root/<scope>/` 内存储并阻止目录穿越 |
-| Entity | 无 | `elasticsearch` | StorageCapability 第七席 ENTITY；hosts 未配时降级为无该能力 |
+| Entity | 无 | `elasticsearch` | StorageCapability 第七席 ENTITY；hosts 未配时降级为无该能力；服务端 7.10.x~8.x（`api_style` 路由，F11） |
 
 连接型后端通常在首次访问或 `health()` 时才完成真实连接。配置对象能构建成功，
 不等于远程服务、schema/index 或 TLS 链路已可用；部署验收应显式调用 `health()`。

@@ -7,7 +7,7 @@
 | 关联模块 | jiuwen_memory/storage/ |
 | 最近一次修订日期 | 2026-12-10 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
-| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md |
+| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
 ## Markdown 块更新契约
 
 领域存储通过 `profile_unavailable_reason` 声明画像能力，空字符串表示可用。`profile_snapshot` 和 `publish_profile` 对目标用户分别执行 GET 和 UPDATE，迁移旧文件同样要求 UPDATE。`profile_input_window` 和 `profile_inputs` 按 GET 授权，读取正文还需逐来源范围授权。所有操作继承认证主体的 `StorageAccessContext`。
@@ -212,6 +212,39 @@ ES 实体未配置 hosts/endpoint 时仍关闭该端口，不要求安装客户�
 直接构造 Store 的手工接线仍保留惰性导入语义。
 这是将运行期冷加载前移到启动期的缓解措施，不代表已定位或修复 Windows loader
 底层慢加载机制；部署应为启动依赖加载保留时间。
+
+### Elasticsearch 服务端版本兼容（F11）
+
+ES 全文与 ES 实体后端的服务端兼容范围是 **7.10.x ~ 8.x**（支持矩阵见
+`docs/features/storage/F11`）。elasticsearch-py 7.x 与 8.x 是互斥大版本，
+同一环境只能装其一，后端按装配期解析的 api 风格走双调用路径：
+
+- 配置项 `api_style` 取值 `auto | 7 | 8`，**缺省默认 `"8"`（不探测、装配
+  零网络依赖）**——存量 8.x 用户不配置时行为与本特性之前完全一致，不引入
+  "装配期 ES 必须可达"的新启动约束；连接 7.10.x 集群需显式配置 `"7"` 或
+  `"auto"`。`7` 走 7.x 客户端适配（`Es7Client`），`8` 走 8.x 官方客户端
+  直连。风格是实例装配期属性，晚绑定换 hosts 沿用已定风格（同实例换地址
+  语义，不跨大版本重评估）。
+- 显式 `auto` 在装配期经独立 httpx `GET /` 读取服务端 `version.number`
+  大版本路由（探测不经过 elasticsearch-py，避免 8.x 客户端对 7.10 的
+  product check 偏倚）：探测请求**按序尝试全部 hosts**（与
+  elasticsearch-py 的多 host 轮询语义对齐）并**携带已配置的
+  username/password/api_key**（供启用 x-pack 安全的集群通过探测）；
+  凭据被拒（401/403）、全部节点不可达、或探测到大版本小于 7（ES 6.x /
+  OpenSearch 等兼容服务）均装配期报 `BackendError`，错误信息提示可
+  显式配置 `api_style` 跳过探测，不静默选默认、不静默路由。显式 `7`/`8`
+  信任声明，不做探测（装配零网络依赖）。
+- 显式 `auto` 的探测是**装配期唯一的例外网络调用**（每个 host 至多一次
+  GET、各 10 秒超时）——不建立客户端连接、不校验索引可用性，上节「客户端
+  连接及索引初始化仍为首次使用时执行」的惰性语义与 `health()` 的探活语义
+  均不变；缺省与显式 `7`/`8` 完全无装配期网络调用。
+- 选定风格后校验已装 elasticsearch-py 大版本与之一致，不一致装配期
+  fail-fast，报错携带安装指引（连接 7.10 集群装 7.17.x，8.x 集群装默认
+  8.x）；装错大版本不存在静默回退路径。
+- 7.x 路径的 Store 行为契约（scope 隔离、CRUD 语义、FilterExpr 编译、
+  bulk 幂等、索引映射与校验、SSL 装配期强制）与 8.x 路径一致；调用面
+  翻译的差异由 client 适配层吸收（含 `http_auth` 认证、body 风格
+  search/mget/bulk、NDJSON 组装、analyze/mget 的 7.x 参数接受面差异）。
 
 Milvus 向量后端在集合初始化（存在检查、建集合、异步建索引及状态轮询、异步装载与就绪轮询）中复用有限正数 `load_timeout`（默认 30s）作为共享截止时间：各步按剩余时间传入正整数秒 RPC 超时以消除无 deadline 无限悬挂并兼容 `pymilvus>=2.4` 重试总时限判定，预算耗尽停止发起下一轮（单次 SDK 辅助方法内部若含多跳 RPC 则各自受当次剩余预算约束）；建集合与建索引（`sync=False`）、装载（`_async=True`）拆步由存储层负责等待，已有集合先直接装载、仅遇明确缺索引错误再按 `vector` 字段检查（缺失则补建、已有未完成索引则等待就绪后再装载），轮询仅容忍索引暂不可见与集合尚未载入（`code=101`）状态，权限/参数/超时等异常立即上抛。初始化失败（含取消/中断）须保留底层异常、释放建连锁、关闭未发布的局部连接且不缓存未就绪客户端；服务恢复后同一 Store 可重试完成初始化与写入。
 
