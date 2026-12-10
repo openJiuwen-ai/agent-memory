@@ -1572,6 +1572,27 @@ def _restrict(path: Path, mode: int) -> None:
         logger.warning("cannot restrict %s: %s", path, exc)
 
 
+def _preferred_port_path(home) -> Path:
+    return home.run_dir / "preferred-port"
+
+
+def read_preferred_port(home) -> int:
+    try:
+        port = int(_preferred_port_path(home).read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return 0
+    return port if 0 < port < 65536 else 0
+
+
+def write_preferred_port(home, port: int) -> None:
+    path = _preferred_port_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(f"{port}\n", encoding="ascii")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
 class LocalService:
     """One resident service process for a data directory."""
 
@@ -1595,6 +1616,7 @@ class LocalService:
         self.detached = os.environ.get("JIUWEN_MEMORY_DETACHED", "session")
         self._clock = clock
         self._port = port
+        self._preferred_port = port or read_preferred_port(home)
         self._server: HttpServer | None = None
         self._space_maintenance = space_maintenance
         self._settings: dict = {}
@@ -1636,6 +1658,10 @@ class LocalService:
     @property
     def settings(self):
         return self._settings
+
+    @property
+    def preferred_port(self) -> int:
+        return self._preferred_port
 
     def install_policy(self, security):
         return self._install_policy(security)
@@ -1964,12 +1990,28 @@ class LocalService:
             authorize=self._authorize_model_configuration,
         )
 
-    def _bind(self, server: HttpServer):
-        httpd = _BoundedThreadingHTTPServer(
-            ("127.0.0.1", self._port), server.handler_cls()
-        )
+    def bind_server(self, server: HttpServer):
+        port = self._port or self._preferred_port
+        try:
+            httpd = _BoundedThreadingHTTPServer(
+                ("127.0.0.1", port), server.handler_cls()
+            )
+        except OSError as exc:
+            if port == 0:
+                raise
+            logger.warning(
+                "cannot bind preferred local port %s (%s); selecting a new port", port, exc,
+            )
+            httpd = _BoundedThreadingHTTPServer(
+                ("127.0.0.1", 0), server.handler_cls()
+            )
         httpd.daemon_threads = True
         self._port = httpd.server_address[1]
+        self._preferred_port = self._port
+        try:
+            write_preferred_port(self.home, self._port)
+        except OSError as exc:
+            logger.warning("cannot record preferred local port %s: %s", self._port, exc)
         return httpd
 
     def _publish(self) -> None:
@@ -2063,7 +2105,7 @@ class LocalService:
             while not self._stop.is_set():
                 server = self._assemble()
                 self._server = server
-                httpd = self._bind(server)
+                httpd = self.bind_server(server)
                 self._httpd = httpd
                 self._publish()
                 try:

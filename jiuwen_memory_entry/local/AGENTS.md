@@ -8,7 +8,7 @@
 | service_template.yaml | 服务配置模板：文档模式 + SQLite 固定路径 + `local_token` + 接续策略开启 |
 | locks.py | 私有目录与跨进程文件锁；Portal 与本机服务共用 |
 | discovery.py | 发现文件 `run/service.json`、无认证据活、`ensure_service` 拉起（POSIX/Windows/Linux） |
-| service.py | 常驻进程：`/local/*` 路由、租约、reload 保端口与 nonce、空闲退出、hook recall/capture/retry、后台恢复；Portal 模型设置写入 service.yaml 旁的版本化私有覆盖库 |
+| service.py | 常驻进程：`/local/*` 路由、租约、上次监听端口复用、reload 保端口与 nonce、空闲退出、hook recall/capture/retry、后台恢复；Portal 模型设置写入 service.yaml 旁的版本化私有覆盖库 |
 | client.py | `ServiceClient`（status/health/lease/release/reload/post） |
 | cli.py | `init`（交互终端完成后询问扫描授权）/ `portal` / `service` / `connect` / `disconnect` / `hook` / `hooks` / `sync` / `scan` / `takeover` / `migrate` / `space` / `op` 子命令 |
 | portal_catalog.py | 从宿主注册表、扫描快照和安装记录生成客户端卡片，按实例关联接入目标 |
@@ -42,8 +42,9 @@
 - 可扫描的客户端在接入时须通过 MCP 握手并返回记忆读写工具，写入后的有效配置须与通过验证的启动命令一致。旧安装在 Portal 显示「待验证」。显式验证重新读取目标配置，保留安装令牌、宿主配置和定期扫描授权。
 - Portal 单次扫描和手动接入由获准管理的用户逐次触发，不授予持久扫描权限。单次扫描只在内存保留发现结果，定期扫描的快照写入 `run/agent-discovery.json`。手动接入在工作进程重新核对所选实例，单卡授权独立于定期扫描与记忆同步授权。断开按所选安装记录的原目录清理，已删除的配置文件视为清理完成。显式重新接入可恢复该实例并换发令牌。
 
-- 一个数据目录只跑一个服务进程：启动锁 + 发现文件 + nonce 探活；reload 保持端口、nonce 和 Portal 浏览器会话注册表，空闲退出还需确认没有活动租约、在途请求、Portal 操作或后台扫描进程。重载期间继续跟踪原扫描进程。
+- 一个数据目录只跑一个服务进程：启动锁 + 发现文件 + nonce 探活；服务在启动成功后把实际端口记录在 `run/preferred-port`，重启优先复用，端口被占用时回退到系统分配端口。发现文件始终是客户端解析实际地址的唯一入口；reload 保持端口、nonce 和 Portal 浏览器会话注册表，空闲退出还需确认没有活动租约、在途请求、Portal 操作或后台扫描进程。重载期间继续跟踪原扫描进程。
 - Portal 模型配置只允许本机 operator 或已连接的 JiuwenSwarm 安装；模型配置覆盖写入 service.yaml 旁的私有版本化数据库，并由当前 Runtime 热应用。Swarm 全局默认模型写入 service.yaml，凭据经私有数据库加密保存；会话模型只用于当前 capture。
+- 本地连接遇到连接建立失败时重新发现服务并重试一次；已发出的请求超时不重试，避免写入结果未知时重复提交。
 - 数据目录只对本人可见：`init_home` 新建的 root/run/installs/data 为 0700；服务启动时 `harden_private_paths` 再把这四个目录收紧为 0700、`data/` 下已有文件收紧为 0600（兼容旧版本创建的目录），并把进程 umask 设为 077，之后服务写出的所有文件（含 SQLite journal/WAL 与 Markdown 文档目录中的文件）都只对本人可读；`TurnStore` 打开时把数据库文件设为 0600。宿主配置文件（如 Codex `hooks.json`、WorkBuddy `mcp.json`、Hermes `config.yaml`）解析失败时一律报错，不得当作空配置覆盖；WorkBuddy JSONC 使用对应解析器，不能按严格 JSON 误判。`maintenance/*.secret` 是同一系统账号信任边界内的一次性空间维护授权：只接受普通 0600 文件，变更前原子领取，不能当成跨用户凭据。
 - 令牌摘要为准、令牌文件为准：`installs/<id>/token` 是唯一凭据来源；安装记录只是进度缓存，任何一步可安全重跑。
 - `connect` 的 capture/project 与 connector 写入是确认后的候选策略：确认前只生成临时安装/令牌，不更新安装记录或 connector；已连接安装取消重连时保持原连接、原令牌与原策略不变。确认前任何异常也不得把已连接安装改成 `installing`，否则下次取消会误删原连接。
