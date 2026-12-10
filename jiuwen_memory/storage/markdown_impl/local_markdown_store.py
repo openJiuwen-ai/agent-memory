@@ -39,10 +39,12 @@ from jiuwen_memory.config.binding import resolve_connection_url
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.markdown import MarkdownProducer, MarkdownStore
 from jiuwen_memory.storage.markdown_impl import experience_blocks
+from jiuwen_memory.storage.markdown_impl._md_blocks import memory_block_title
 from jiuwen_memory.storage.markdown_impl._md_path import (
-    collective_diary_path,
+    collective_document_lineage,
     collective_document_path,
     is_collective_diary_path,
+    is_diary_filename,
 )
 
 # memory_class → (子路径模板, 是否进 project 子目录)
@@ -346,7 +348,9 @@ class LocalMarkdownStore(MarkdownStore):
                 raise
             return True
 
-    def remove_content(self, scope: Scope, md_filename: str, content: str) -> bool:
+    def remove_content(
+        self, scope: Scope, md_filename: str, content: str, *, title: str | None = None,
+    ) -> bool:
         """在 md 文件里定位含 ``content`` 的块，删除该块（F07 §5.4）。
 
         与 :meth:`replace_content` 同口径切块/比对（``\\n\\n`` 切块，标题行后正文
@@ -389,8 +393,9 @@ class LocalMarkdownStore(MarkdownStore):
                 if len(parts) != 2:
                     new_blocks.append(block)
                     continue
-                body = parts[1]
-                if body == content and not removed:
+                heading, body = parts
+                title_matches = title is None or heading == f"# {title}"
+                if not removed and body == content and title_matches:
                     # 命中：删除该块（不加入新块序列）。删除首个命中，与 replace_content
                     # 首版「取首个」同款语义（content 重复时只删第一处）。
                     removed = True
@@ -627,12 +632,24 @@ class LocalMarkdownStore(MarkdownStore):
             key = unit.scope.agent if destination == "agent" else metadata.get(destination)
             if not isinstance(key, str) or not key:
                 raise ValidationError("collective document requires a destination key")
+            filename = "MEMORY.md"
             if metadata.get("memory_class") == "daily_memory":
-                if destination != "project":
-                    raise ValidationError("Only collective projects support diary documents")
-                previous_path = metadata.get(MD_FILENAME_KEY, "") if unit.supersedes else ""
-                return collective_diary_path(key, previous_path)
-            return collective_document_path(destination, key)
+                filename = f"{datetime.date.today().isoformat()}.md"
+            path = collective_document_path(
+                destination, key, filename,
+                project=str(metadata.get("collective_parent_project") or ""),
+                team=str(metadata.get("collective_parent_team") or ""),
+            )
+            if filename != "MEMORY.md" and unit.supersedes:
+                previous = str(metadata.get(MD_FILENAME_KEY, "")).replace("\\", "/")
+                previous_directory, _, previous_name = previous.rpartition("/")
+                if (
+                    previous_directory == path.rpartition("/")[0]
+                    and is_diary_filename(previous_name)
+                    and collective_document_lineage(previous)
+                ):
+                    return previous
+            return path
         memory_class = self._resolved_memory_class(metadata)
         project = self._project_of(unit)
         if memory_class == "team_memory":
@@ -707,8 +724,7 @@ class LocalMarkdownStore(MarkdownStore):
         标题分流（F08 §8.2）：
 
         - daily 文件（daily_memory，落 ``daily_memory/日期.md``）：
-          标题优先取 ``coords["team"]``（标识来源团队），缺失时回落 ``system_metadata["md_title"]``，
-          两者皆空时留空。
+          标题优先取团队来源，缺失时回落到记忆标题，两者皆空时留空。
         - 其余文件（USER.md / MEMORY.md）：标题 = ``system_metadata["md_title"]``
           （LLM 抽取时与 tier/tags 同 prompt 生成，见 extractor）；缺失时标题留空
           （infer=false 直写与看门狗重建路径无 LLM 标题，不再用 unit_id 占位）。
@@ -722,24 +738,15 @@ class LocalMarkdownStore(MarkdownStore):
         标题行在任何读回路径中不被解析（看门狗跳过 ``#`` 行、replace/remove 按正文
         定位块、影子索引不存标题），标题内容变化对机器路径零影响。
         """
-        if memory_class == "daily_memory":
-            metadata = unit.system_metadata or {}
-            coords = metadata.get(COORDS_KEY)
-            team = ""
-            if isinstance(coords, dict):
-                team = str(coords.get("team") or "").strip()
-            md_title = " ".join(str(metadata.get(MD_TITLE_KEY) or "").split())
-            title = team or md_title
-            if metadata.get("collective_destination") == "project":
-                title = md_title
-        else:
-            title = str((unit.system_metadata or {}).get(MD_TITLE_KEY) or "").strip()
+        metadata = unit.system_metadata
+        coords = metadata.get(COORDS_KEY)
+        title = memory_block_title(unit, daily=memory_class == "daily_memory")
         logger.info(
             "[trace/md] render block | title=%r | memory_class=%s | md_title_key=%s "
             "| team=%r | unit_id=%s",
             redact_for_log(title),
             redact_for_log(memory_class),
-            redact_for_log((unit.system_metadata or {}).get(MD_TITLE_KEY)),
+            redact_for_log(metadata.get(MD_TITLE_KEY)),
             redact_for_log(coords.get("team") if isinstance(coords, dict) else None)
             if memory_class == "daily_memory"
             else None,

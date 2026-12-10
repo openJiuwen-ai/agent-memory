@@ -7,6 +7,7 @@ from jiuwen_memory.api import (
     ContinuityWrite,
     MemoryRef,
     RelationRecord,
+    RetrievalResult,
     Scope,
     TaskRequest,
     assemble_runtime,
@@ -15,6 +16,7 @@ from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.types import Role
 from jiuwen_memory.config import Config
 from jiuwen_memory.control.types import SpaceSpec
+from jiuwen_memory.retrieval import Retriever
 from tests.support.scoped_authenticator import ScopedAuthenticator
 
 pytestmark = pytest.mark.unit
@@ -24,7 +26,7 @@ def _security(actor, role=Role.USER):
     return internal_context(ScopedAuthenticator(actor, role=role))
 
 
-def test_public_role_view_and_task_registration():
+def test_public_role_view_and_task_registration(monkeypatch, built_component):
     config = Config.from_dict(
         {
             "engine": {
@@ -80,11 +82,18 @@ def test_public_role_view_and_task_registration():
         )
         result = api.continuity_relation(project, relation, 0, security=security)
         assert result["status"] == "committed"
-        view = api.search(
-            "", Context(project), security=security,
-            anchor=MemoryRef.of(a), duty="testing",
-        )
-        assert any(p["steps"][-1]["relation_id"] == "r" for p in view.paths)
+
+        def no_semantic_candidates(_scope, _query):
+            return RetrievalResult()
+
+        # Cold semantic recall can exhaust the view budget before the explicit edge is read.
+        with monkeypatch.context() as search_patch:
+            search_patch.setattr(built_component(Retriever), "retrieve", no_semantic_candidates)
+            view = api.search(
+                "", Context(project), security=security,
+                anchor=MemoryRef.of(a), duty="testing",
+            )
+        assert any(p["steps"][-1]["relation_id"] == "r" for p in view.paths), view.gaps
     finally:
         runtime.close()
 

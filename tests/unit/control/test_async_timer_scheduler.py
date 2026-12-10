@@ -939,3 +939,18 @@ def test_timer_loop_skips_tick_when_same_kind_already_queued() -> None:
 
     asyncio.run(_run())
     scheduler.shutdown()
+
+
+def test_job_detail_serialization_preserves_structured_consolidation_results():
+    from jiuwen_memory.control.scheduler_impl.async_timer_scheduler import _serialize_job_detail
+
+    detail = JobInfo(detail={
+        "updated_ids": "keep",
+        "archived_ids": ["old"],
+        "summary_paths": ["memory/memory_summary.md"],
+        "consolidation_changes": [
+            {"retired": {"scope": {"session": "chat-b"}, "unit_id": "old"}, "effective_at": None},
+        ],
+    }).detail
+    error = JobCancelledError("cancelled after commit", detail=detail)
+    assert json.loads(_serialize_job_detail(error.detail)) == detail

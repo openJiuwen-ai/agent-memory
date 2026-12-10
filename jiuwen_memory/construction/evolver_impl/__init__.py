@@ -10,5 +10,7 @@ from jiuwen_memory.construction.evolver import EvolverProducer
 
 import_optional(".orchestrating_evolver", __name__)
 import_optional(".dynamic_evolver", __name__)
+import_optional(".memory_consolidation", __name__)
+import_optional(".long_term_memory_summary", __name__)
 
 __all__ = ["EvolverProducer"]

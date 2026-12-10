@@ -89,6 +89,8 @@ _BUILTIN_LOCAL: dict[str, frozenset[str]] = {
     "ingestor": frozenset({"simple"}),
     "job_factory": frozenset({"default"}),
     "lifecycle": frozenset({"kv"}),
+    "long_term_summary": frozenset({"llm"}),
+    "memory_consolidation": frozenset({"clustered"}),
     "normalizer": frozenset({"passthrough", "routing", "video"}),
     "policy": frozenset({"dict", "loopback"}),
     "query_parser": frozenset({"simple"}),

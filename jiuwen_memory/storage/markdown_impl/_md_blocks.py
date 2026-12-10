@@ -26,6 +26,22 @@ import hashlib
 import os
 from typing import Any
 
+from jiuwen_memory.common.type_def import COORDS_KEY, MD_TITLE_KEY, MemoryUnit
+
+
+def memory_block_title(unit: MemoryUnit, *, daily: bool) -> str:
+    """Resolve the heading used to render and identify a unit's Markdown block."""
+    metadata = unit.system_metadata
+    title = str(metadata.get(MD_TITLE_KEY) or "").strip()
+    if not daily:
+        return title
+    coords = metadata.get(COORDS_KEY)
+    if isinstance(coords, dict) and metadata.get("collective_destination") != "project":
+        team = str(coords.get("team") or "").strip()
+        if team:
+            return team
+    return " ".join(title.split())
+
 
 def document_line(content: str) -> str:
     """Fold multiline text into the single line stored by document memory."""

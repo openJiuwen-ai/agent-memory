@@ -78,6 +78,7 @@ from jiuwen_memory.common.type_def import (
     EXT_CONTENT_PACK_KEEP_COUNT,
     EXT_MAX_TOKENS,
     EXT_QUERY_CONTEXT,
+    MD_TITLE_KEY,
     AuditEvent,
     Context,
     FilterClause,
@@ -277,6 +278,7 @@ __all__ = [
     "MemoryTier",
     "LifecycleState",
     "MemoryUnit",
+    "MD_TITLE_KEY",
     "Segment",
     # 写入/修正/删除（control）
     "MemoryPatch",

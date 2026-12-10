@@ -121,3 +121,24 @@ def test_builtin_content_packers_are_local_but_a_third_party_one_is_not():
     assert destinations["content_packer.default"] == "local"
     assert destinations["content_packer.adaptive"] == "local"
     assert destinations["content_packer.custom"] == "unknown"
+
+
+def test_dreaming_operators_and_remote_dependencies_have_separate_destinations():
+    rows = EgressInventory.from_settings({
+        "globals": {
+            "llm_base_url": "https://llm.example",
+            "embedder_base_url": "https://embedding.example",
+        },
+        "memory_consolidation": {"default": "clustered", "custom": "third_party"},
+        "long_term_summary": {"default": "llm", "custom": "third_party"},
+        "llm": {"default": "openai"},
+        "embedder": {"dreaming": "openai"},
+    }).as_list()
+    assert {row["component"]: row["destination"] for row in rows} == {
+        "memory_consolidation.default": "local",
+        "memory_consolidation.custom": "unknown",
+        "long_term_summary.default": "local",
+        "long_term_summary.custom": "unknown",
+        "llm.default": "https://llm.example",
+        "embedder.dreaming": "https://embedding.example",
+    }

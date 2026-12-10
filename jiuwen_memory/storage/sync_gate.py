@@ -10,14 +10,17 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import BinaryIO
 from weakref import WeakValueDictionary
 
-from jiuwen_memory.common.errors import BackendError
+from jiuwen_memory.common.errors import BackendError, ConflictError
 
 SYNC_DEFERRAL_POLL_SECONDS = 0.25
 MAX_SYNC_DEFERRAL_SECONDS = 60.0
@@ -55,10 +58,16 @@ def document_operation(
     获取整组锁共用超时预算；超时释放已取得的锁并抛 BackendError。
     writing=True 表示程序写窗口，看门狗对账使用默认值。
     """
-    keys = _resource_keys(markdown_root, shadow_key)
+    with resource_operation(*_resource_keys(markdown_root, shadow_key), writing=writing):
+        yield
+
+
+@contextmanager
+def resource_operation(*keys: str, writing: bool = False) -> Iterator[None]:
+    """Serialize synchronous operations on the given resources within this process."""
     with _REGISTRY_LOCK:
         gates = []
-        for key in keys:
+        for key in sorted(set(keys)):
             gate = _GATES.get(key)
             if gate is None:
                 gate = _ResourceGate()
@@ -82,6 +91,29 @@ def document_operation(
                 with _REGISTRY_LOCK:
                     for gate in gates:
                         gate.writers -= 1
+
+
+def open_exclusive_writer_file(path: Path, resource: str) -> BinaryIO:
+    """Acquire an OS writer lock. Closing the handle releases it across processes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+b")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            if handle.seek(0, 2) == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise ConflictError("writer", message=f"{resource} writer already exists") from exc
+    return handle
 
 
 def write_window_open(markdown_root: str | None = None, shadow_key: str = "") -> bool:

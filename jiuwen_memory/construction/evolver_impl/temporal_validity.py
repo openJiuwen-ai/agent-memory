@@ -88,6 +88,16 @@ def compare_validity(
     return TemporalVerdict("newer", "newer_statement", boundary)
 
 
+def explicit_valid_start(unit: MemoryUnit) -> datetime | None:
+    """Return a timezone-aware business start, excluding system-generated timestamps."""
+    valid = aware_utc(unit.temporal.t_valid)
+    if (unit.system_metadata or {}).get(SYSTEM_T_VALID_KEY) == "true":
+        return None
+    if valid == aware_utc(unit.temporal.t_ingest):
+        return None
+    return valid
+
+
 def time_context(unit: MemoryUnit) -> str:
     """Label independent axes so the model does not mistake event time for recency.
 
@@ -97,13 +107,7 @@ def time_context(unit: MemoryUnit) -> str:
     """
     t_valid = unit.temporal.t_valid
     t_invalid = unit.temporal.t_invalid
-    valid_utc = aware_utc(t_valid)
-    ingest_utc = aware_utc(unit.temporal.t_ingest)
-    is_default_valid_stamp = valid_utc is not None and (
-        (unit.system_metadata or {}).get(SYSTEM_T_VALID_KEY) == "true"
-        or (ingest_utc is not None and valid_utc == ingest_utc)
-    )
-    if is_default_valid_stamp:
+    if aware_utc(t_valid) is not None and explicit_valid_start(unit) is None:
         t_valid = None
     return (
         f"Message time (statement order): {unit.temporal.t_message}\n"

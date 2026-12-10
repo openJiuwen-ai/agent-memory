@@ -172,6 +172,24 @@ class EncryptedKVStore(KVStore, ConditionalKV):
         encoded = self._encrypt(scope, key, value) if value is not None else None
         return self._raw.compare_and_swap(scope, key, raw_expected, encoded)
 
+    @property
+    def supports_atomic_batch(self) -> bool:
+        return self._raw.supports_atomic_batch
+
+    def compare_and_swap_many(self, writes) -> bool:
+        encoded = []
+        for scope, key, old, new in writes:
+            raw = None
+            if old is not None:
+                try:
+                    raw = self._raw.get(scope, key)
+                except NotFoundError:
+                    return False
+                if self._decrypt(scope, key, raw) != old:
+                    return False
+            encoded.append((scope, key, raw, self._encrypt(scope, key, new)))
+        return self._raw.compare_and_swap_many(encoded)
+
     def insert(self, scope: Scope, key: str, value: bytes, ttl: float = 0.0) -> None:
         self._raw.insert(scope, key, self._encrypt(scope, key, value), ttl=ttl)
 

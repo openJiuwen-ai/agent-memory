@@ -76,6 +76,8 @@
 
 ## 行为铁律
 
+记忆巩固的提交回调在两条真源记录写入后执行。KV 路径先通知已提交结果，再刷新索引，刷新失败时保留修复记录供下轮续跑。
+
 `DomainStore.edit_shared_profile` 是独立可选契约，默认抛能力不支持错误；
 CompositeDomainStore 将其委托到 USER.md 的授权集合编辑，普通插件的
 `edit_md_file` 签名保持不变。
@@ -85,7 +87,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 才收集同 org/space/user/session 的其他 agent 副本，由影子索引单事务统一失效。`read_md_file` 在组装结果时检查生命周期。
 文件读改的可见性与副本失效契约见 S02 的 `read_md_file` / `edit_md_file`。
 
-- 画像读写与增量输入都经过 DomainStore 统一授权。影子索引声明增量能力后才装配画像；新增记忆和正文更正进入后续窗口。
+- 画像读写与增量输入都经过 DomainStore 统一授权。影子索引声明增量能力后才装配画像；新增记忆和正文更正进入后续窗口，来源按用户范围归集。长期摘要在同一文件原子保存正文和来源引用，读取时复核条目。
 - 默认本地用户的 Dreaming 画像存放于文档根下的 `memory/dreaming/user_profile.md`。其他用户范围通过摘要使用各自的子目录。看门狗跳过当前和旧版画像路径，画像正文及其游标由画像流程共同维护。
 
 - **显式维护能力**：内置 KV 通过公开 migration_identity、原子 compare_exchange 和声明过的有界 migration_records 迭代支持受控维护，不回退全量 scan。内存 KV 的读写、枚举和 CAS 在实例方法内持有同一把锁，过期清理也在锁内；SQLite 的 insert/CAS 在取得实例锁和数据库写锁后检查状态与到期时间，冲突插入不覆盖。EncryptedKV 的扫描/迁移能力不用于正常读取，保留到期语义且不复活扫描后消失的记录。缺少可靠枚举/CAS 时明确不支持。
@@ -412,7 +414,7 @@ DocumentIndexBuilder 委托 DomainStore，ShadowDedup 读取 shadow。文档模�
     （`CloudEngine`/`AgentEngine`）。
 
 18. **看门狗只删 active，历史状态不因 md 块消失而清掉**
-    `_sync_one` 用该文件的全部已知正文判重，纠正、遗忘或归档的正文都不会因同步重新生效。
+    `_sync_one` 用该文件的全部已知正文判重，纠正、遗忘或归档的正文都不会因同步重新生效。归档流转移除普通记忆的 Markdown 块，历史单元保留在影子索引。
     删除 diff 只对 `lifecycle="active"` 生效，历史记录仍保留在 shadow；
     `list_units_by_md` 的 `lifecycle` 参数承载该过滤。写入和看门狗在读取旧状态前，
     通过 `document_operation` 获取文档根目录与索引资源锁，持有到完成或补偿结束。
@@ -467,8 +469,12 @@ DSL。只记录查询/过滤与向量维数，不记录凭证或完整向量；�
 经验正文存为 Markdown 根下 `memory/experience/EXPERIENCE.md` 的列表，同目录 `.EXPERIENCE.meta.json`
 记录索引重建所需的稳定 ID 和完整作用域。同一文件只接受一个组织和空间。
 存储和看门狗使用同一固定路径和配对格式，修改正文或删除条目时按 ID 同步。
+共享日期文档仅由 Project 路径识别，Team、Group 和 Agent 集体文档只使用 MEMORY.md。
+长期摘要 Markdown 仅保存正文，影子库按文档路径及正文摘要绑定来源校验信息。
 经验和普通文档数据面通过 `DocumentShadowIndex.scopes()` 的类型条件枚举作用域。
 Swarm 内置 SDK 文档模式的技能文件由文档构建器直接交给宿主技能库。
+
+普通文档记忆巩固通过 DomainStore 读取有界增量，并在文档写窗口内比较已读条目与当前版本后提交。巩固和画像的消费进度独立，采用影子索引的提交序号。巩固游标按任务目标和来源 Scope 保存。持久簇按目标保存条目引用与向量，读取时复核当前正文、状态和授权 Scope。默认索引由 DomainStore 复用具名 KV，按原子批量条件写入能力装配。簇成员和已读标记使用独立命名空间，两条真源记录和检索修复记录原子提交。
 
 ### 视频资源清单
 

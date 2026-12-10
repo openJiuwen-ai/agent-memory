@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-08 |
+| 最近一次修订日期 | 2026-12-10 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -235,8 +235,8 @@ SDK 和 HTTP 共用定位顺序，优先使用文档根目录，其次使用实�
 | 页面操作 | HTTP 路径 | 请求内容 | 主要响应字段 |
 |---|---|---|---|
 | 列表、筛选和概览 | `/v1/list` | `offset`、`limit`；筛选、分页快照和概览计数选项放在 `extensions.personal` | 个人列表原始结果；浏览器会话额外取得 `add_context`，包含 `agent` 和 `agent_locked` |
-| 读取记忆摘要 | `/v1/profile-summary` | 空 JSON 对象 | `available`，可用时返回 Markdown `body` 与 `revision` |
-| 保存记忆摘要 | `/v1/profile-summary-edit` | Markdown `body` 与读取时取得的 `revision` | 保存后的 `body` 与新 `revision`；版本冲突返回 409 |
+| 读取记忆摘要 | `/v1/profile_summary` | 空 JSON 对象 | `available`，可用时返回 Markdown `body` 与 `revision` |
+| 保存记忆摘要 | `/v1/profile_summary_edit` | Markdown `body` 与读取时取得的 `revision` | 保存后的 `body` 与新 `revision`；版本冲突返回 409 |
 | 语义检索 | `/v1/search` | `query`、`top_k`；来源放在 `context.extensions.personal.source` | `items`、`scores_comparable`；每个命中携带 `scope` 和 `item` |
 | 读取详情 | `/v1/get` | `scope`、`unit_id` | 一条 `MemoryUnit` |
 | 新增记忆 | `/v1/add` | `content`、`scope`（只允许选填 `agent`）、可选 `system_metadata.project` | 新增的 `MemoryUnit` 数组 |
@@ -1289,7 +1289,9 @@ def read_md_file(
 
 普通读取只返回 ACTIVE / ARCHIVED 块，不因正文再次出现而回显历史失效版本。
 
-`whole_document=True` 读取 Dreaming 的 `user_profile.md`。Context 使用明确的本人
+`whole_document=True` 可读取 Dreaming 派生文档。`memory_summary.md` 返回 `body` 和 `revision`，不接受行范围或编辑。普通项目使用本人 Scope 和 `extensions.coords.project`，留空表示个人摘要；共享项目和团队使用可信宿主坐标及 `extensions.collective_target=project|team`，按活动成员和来源条目权限读取。项目键沿用原有名称或 ID。缺失或来源已失效时返回空正文。
+
+`user_profile.md` 使用 `whole_document=True` 读取。Context 使用明确的本人
 `Scope(org, space, user)`，行范围和 Context 扩展须留空。返回 `{"body": ..., "revision": ...}`，
 未生成时两个字段均为空。该路径不经块索引。
 
@@ -1397,6 +1399,11 @@ def job_cancel(
 报告持久化失败；不能将业务已结束的任务留在 running，也不能吞掉真实业务错误。
 
 周期任务注销或本地失锁停摆时，取消信号覆盖其已排队驱动和已关联的派生演进任务；后续演进桶不再开始。已进入的同步 Evolver 调用可以结束，取消不回滚已完成写入，也不提供存储 fencing 保证。同步调用返回后才观察到取消时，任务状态为 `CANCELLED`，但 `detail` 必须保留已返回的变更 ID，并回显 `partial_write`、`completed_groups`、`retry_requires_reconciliation`；调用方须先查询真源核对结果，不得把 CANCELLED 当作“零写入”直接全量重试。
+
+普通记忆巩固发生异常时，任务状态仍为 `FAILED`。若此前已提交记忆变更或发布摘要，
+`detail` 保留已登记的变更 ID、`consolidation_changes` 和已产生的摘要路径，以及原错误类型和消息。
+回执同时标记 `partial_write="true"` 和 `retry_requires_reconciliation="true"`。
+KV 真源提交成功但索引刷新失败也适用，后续巩固会先处理遗留的索引修复记录。
 
 ---
 
@@ -1832,8 +1839,14 @@ detail 为 `{"reason":"max_nodes","dropped":"N"}`，N 为本次检索捕获区�
 
 - `Channel`：`HOT`（在线低时延）/ `BACKGROUND`（离线异步，默认）。
 - 独立常驻服务与 Swarm 共用文档摘要的周期配置和登记契约。固定个人身份在服务启动认证后登记，按请求认证的用户在首次成功使用后登记。相同组织、空间、用户和周期复用已有的摘要任务。
-- 画像生成复用 `evolve(MEMORY_CONSOLIDATE)`。默认后台周期登记传 `dreaming=True, reuse_existing=True`，复用同一用户、相同周期的已有任务。生成、读取与手动编辑均绑定认证用户，生成对来源范围逐一鉴权。缺少画像存储能力时，生成、登记、读取和编辑统一抛 `UnsupportedCapabilityError`。支持画像但尚无文件时，读取返回空正文和空版本号。Portal 读取响应在不可用时返回 `available: false` 与原因。
-- `MEMORY_CONSOLIDATE` 显式传入 `candidate` 时只合并同一用户已获准且符合画像条件的候选，保留默认增量游标。省略 `candidate` 时按用户增量窗口整合并在成功写入后推进游标。
+- 画像生成复用 `evolve(MEMORY_CONSOLIDATE)`。默认后台周期登记传 `dreaming=True, reuse_existing=True`，复用同一用户、相同周期的已有任务。生成、读取与手动编辑均绑定认证用户，生成对来源范围逐一鉴权。缺少画像存储能力时，画像的读取和编辑抛 `UnsupportedCapabilityError`。巩固的执行和登记依靠各模式的数据面能力。支持画像但尚无文件时，读取返回空正文和空版本号。Portal 读取响应在不可用时返回 `available: false` 与原因。
+- `MEMORY_CONSOLIDATE` 整理已授权的普通长期记忆。用户任务可在授权范围内跨会话。支持画像的文档模式在短事实写回后更新该用户画像。默认索引复用同一模式入口，要求 KV 提供原子批量条件写入，任务回执只含条目结果。项目或团队任务依赖可信宿主绑定及活动成员关系，Agent 任务绑定当前 Agent。聚类按完整归属目录隔离，日记增加文档日期。默认选材生成的 Markdown 摘要按目标目录汇集可读证据，个人画像和个人摘要覆盖同一 `org/space/user` 的可读来源，可跨项目、团队、Agent 和会话。项目和团队摘要按目标坐标覆盖本级及下级，群体子目录证据需允许共享。项目、团队和 Agent 任务不产生个人画像。显式 `candidate` 指定本次种子，持久簇候选仍受相同维护范围约束；显式任务保留默认增量游标。默认任务在条目写回和画像发布成功后分别确认处理进度。候选对因有效起点不同或 Markdown 块定位不明确而暂缓时，任务可继续处理其他候选，并回显 deferred_ids。
+- 跨会话变更通过 `consolidation_changes` 回显保留条目与退役条目的完整 Scope 和 ID。
+  `archived_ids`、`deferred_ids`、`summary_paths` 和 `consolidation_changes` 使用 JSON 数组。 `participating_count` 统计实际进入巩固的有效种子和参与比较的历史条目，按 Scope 与 ID 去重。 `profile_updated` 标识本轮是否实际写入画像。合作式取消返回
+  `CANCELLED`，并保留已提交的条目变更、已发布的摘要路径及部分写入和重试对账标志。
+- 个人巩固按已认证本人、组织和空间复核本人的未共享团队和项目条目，并继续执行单条读写授权。群体日记仍要求可信群体上下文。旧游标跳过的条目由本人文档任务按批补扫。
+- 文档模式用默认选材执行时，可在对应个人、项目或团队的 `MEMORY.md` 旁发布 `memory_summary.md`，任务通过 `summary_paths` 返回已生成或有效复用的摘要路径。涉及共享目标时必须通过成员及条目权限检查。指定 `candidate` 的任务保留指定选材范围。关闭文档模式时不产出 Markdown 摘要。
+- Portal 跨轮的条目整理历史来自受保护的 `dreaming_history`，写入与该对记忆一起提交。浏览器的 `dreaming_activity` 和 `job_status` 只查看当前用户的整理任务，关系涉及的记录必须通过个人记录读取校验，权限不足的端点不会返回给变化面板。agent-memory 的 Portal 入口继续接受 `profile-summary`、`profile-summary-edit` 和 `dreaming-activity` 原路径，并沿用相同的会话校验。
 - `EvolveMode`：`EXTRACT`（抽取低抽象事实）/ `ASSOCIATE`（关联分析）/ `CONSOLIDATE`（升华画像）/ `EXPERIENCE_CONSOLIDATE`（有新增才整理经验）/ `CONFLICT_CONSOLIDATE`（属性冲突巩固）/ `FORGET`（遗忘/清理）。`HIERARCHY`（显式建树/区间替换，经 evolve(mode=HIERARCHY)）。
 - `JobInfo`（`job_status` 返回）：`id` / `channel` / `mode` / `scope` / `status`（`JobStatus`：PENDING/RUNNING/SUCCEEDED/FAILED/CANCELLED）/ `detail`。
 

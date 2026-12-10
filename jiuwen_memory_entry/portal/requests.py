@@ -4,6 +4,7 @@
 from dataclasses import replace
 
 from jiuwen_memory.api import (
+    MD_TITLE_KEY,
     PERSONAL_PROJECT_SPACE,
     ConflictError,
     Context,
@@ -28,8 +29,13 @@ from jiuwen_memory_entry.core.api_contract import (
     to_jsonable,
 )
 
+_PROFILE_SUMMARY_ALIASES = {
+    "profile-summary": "profile_summary",
+    "profile-summary-edit": "profile_summary_edit",
+    "dreaming-activity": "dreaming_activity",
+}
 PROFILE_SUMMARY_VERBS = frozenset({
-    "profile-summary", "profile-summary-edit", "evolve", "job_status",
+    *_PROFILE_SUMMARY_ALIASES, *_PROFILE_SUMMARY_ALIASES.values(), "evolve", "job_status",
 })
 EXPERIENCE_VERBS = {"experience_list", "experience_get", "experience_rate"}
 AGENT_IMPORT_VERB = "agent_import"
@@ -324,6 +330,47 @@ def invoke_agent_mcp(api, verb, payload, security, *, source_app: str, write_sco
     raise ValidationError("invalid Portal Agent request")
 
 
+def _dreaming_job_view(api, job, security, write_scope) -> dict:
+    """Expose only committed actions and resolve both references through Portal reads."""
+    detail = job.detail
+    personal = _bind_personal_portal_context(security, write_scope)
+    records: dict[tuple, dict | None] = {}
+
+    def visible(ref: dict) -> dict | None:
+        scope = Scope(**ref["scope"])
+        unit_id = ref["unit_id"]
+        key = (scope.org, scope.space, scope.user, scope.agent, scope.session, unit_id)
+        if key not in records:
+            try:
+                unit = read_personal_record(api, scope, unit_id, security=personal)
+            except (PermissionDeniedError, NotFoundError):
+                records[key] = None
+            else:
+                records[key] = {
+                    **ref, "title": unit.system_metadata.get(MD_TITLE_KEY),
+                    "excerpt": unit.content[:200], "lifecycle": unit.lifecycle.value,
+                }
+        return records[key]
+
+    changes = []
+    for change in detail.get("consolidation_changes", ()):
+        kept, retired = visible(change["kept"]), visible(change["retired"])
+        if kept or retired:
+            changes.append({
+                "action": change["action"], "at": change["at"],
+                "effective_at": change.get("effective_at"), "kept": kept, "retired": retired,
+            })
+    return {
+        "status": job.status.value, "finished_at": detail.get("finished_at"),
+        "error_type": detail.get("error_type"),
+        "changes": changes, "deferred_count": len(detail.get("deferred_ids", ())),
+        "profile_available": bool(detail.get("profile_path")),
+        "summary_paths": detail.get("summary_paths", []),
+        "participating_count": detail.get("participating_count"),
+        "profile_updated": bool(detail.get("profile_updated")),
+    }
+
+
 def invoke_browser_api(
     api,
     verb,
@@ -352,12 +399,13 @@ def invoke_browser_api(
         return _read_experience(api, verb, payload, security, experience_space)
 
     if verb in PROFILE_SUMMARY_VERBS:
+        verb = _PROFILE_SUMMARY_ALIASES.get(verb, verb)
         actor = security.auth.actor
         if not actor.org or not actor.user:
             raise PermissionDeniedError(message="Profile summary requires a user identity")
         scope = replace(actor, agent="", session="")
         fields = {
-            "profile-summary-edit": {"body", "revision"},
+            "profile_summary_edit": {"body", "revision"},
             "job_status": {"job_id"},
         }.get(verb, set())
         if not isinstance(payload, dict) or payload.keys() != fields:
@@ -365,6 +413,30 @@ def invoke_browser_api(
         if verb == "evolve":
             job_id = api.evolve(scope, EvolveMode.MEMORY_CONSOLIDATE, security=security)
             return {"job_id": job_id}
+        if verb == "dreaming_activity":
+            try:
+                activity = api.memory_consolidation_activity(scope, security=security)
+            except UnsupportedCapabilityError:
+                return {"available": False}
+            views = {}
+            for key, run in activity.items():
+                if run and "job" in run:
+                    job = run["job"]
+                    detail = (
+                        _dreaming_job_view(api, job, security, write_scope)
+                        if key == "completed"
+                        else {
+                            "status": job.status.value,
+                            "error_type": job.detail.get("error_type"),
+                        }
+                    )
+                    views[key] = {
+                        "at": run["at"], "automatic": run["automatic"],
+                        **detail,
+                    }
+                else:
+                    views[key] = run
+            return {"available": True, **views}
         if verb == "job_status":
             job_id = _label(payload["job_id"], "job id")
             if not job_id:
@@ -372,9 +444,9 @@ def invoke_browser_api(
             job = api.job_status(job_id, scope=scope, security=security)
             if job.scope != scope or job.mode != EvolveMode.MEMORY_CONSOLIDATE.value:
                 raise NotFoundError(message="Profile summary job not found")
-            return {"status": job.status.value}
+            return _dreaming_job_view(api, job, security, write_scope)
         context = Context(scope=scope)
-        if verb == "profile-summary-edit":
+        if verb == "profile_summary_edit":
             if not all(isinstance(payload[field], str) for field in fields):
                 raise ValidationError("Profile summary body and revision must be strings")
             result = api.edit_md_file(

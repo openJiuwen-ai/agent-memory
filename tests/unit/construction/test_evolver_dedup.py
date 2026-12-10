@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from contextlib import nullcontext
 from datetime import UTC, datetime
+from unittest.mock import Mock
 
 import pytest
 
@@ -41,6 +43,7 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.common.type_def.feature import Relation
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.common.type_def.memory_filter import matches_filter_value
+from jiuwen_memory.common.type_def.scope import scoped_unit_key
 from jiuwen_memory.construction.abstractor import Abstractor
 from jiuwen_memory.construction.associator import Associator
 from jiuwen_memory.construction.base import OperatorType
@@ -48,6 +51,11 @@ from jiuwen_memory.construction.evolver import EvolveMode, EvolveResult
 from jiuwen_memory.construction.evolver_impl.conflict_consolidator import (
     ConflictConsolidator,
     ConsolidatePlan,
+)
+from jiuwen_memory.construction.evolver_impl.memory_consolidation import (
+    MemoryConsolidation,
+    _member,
+    consolidate,
 )
 from jiuwen_memory.construction.evolver_impl.orchestrating_evolver import (
     _DEDUP_BATCH_SYSTEM_PROMPT,
@@ -65,6 +73,7 @@ from jiuwen_memory.storage._schema_property_index import SchemaPropertyIndex
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.graph import GraphStore
 from jiuwen_memory.storage.kv import KVStore, load_units
+from jiuwen_memory.storage.security import StorageAccessContext
 from jiuwen_memory.storage.types import (
     IndexRemoveMode,
     IndexWriteMode,
@@ -2284,3 +2293,170 @@ def test_single_agent_memory_classes_isolated_in_batch_dedup(tmp_path) -> None:
         system_metadata={MEMORY_CLASS_KEY: "daily_memory"},
     )
     assert [u.id for u, _ in kdedup.recall(cand_daily)] == ["k-daily"]
+
+
+def test_exact_repeats_bypass_model_and_related_pairs_share_one_review():
+    scope = Scope(org="local", user="alice")
+    texts = {
+        "a": "我喜欢吃苹果",
+        "b": "苹果是我爱吃的水果",
+        "c": "做苹果派时我喜欢用青苹果",
+        "d": "我喜欢吃苹果",
+        "e": "苹果派出炉后晾十分钟",
+        "f": "烤好的苹果派要先晾十分钟",
+    }
+    units = {
+        identifier: MemoryUnit(
+            id=identifier, scope=scope, tier=MemoryTier.SEMANTIC,
+            segments=[Segment(content=text)],
+        )
+        for identifier, text in texts.items()
+    }
+    neighbors = {"b": ["a"], "c": ["a"], "d": ["a"], "f": ["e"]}
+
+    def respond(messages, **_kwargs):
+        request = json.loads(messages[-1].content)
+        by_text = {text: uid for uid, text in texts.items() if uid != "d"}
+        labels = {
+            label: by_text[entry["text"]] for label, entry in request["memories"].items()
+        }
+        assert set(labels.values()) == {"a", "b", "c", "e", "f"}
+        pairs = {(labels[pair["older_id"]], labels[pair["newer_id"]]) for pair in request["pairs"]}
+        assert pairs == {("a", "b"), ("a", "c"), ("e", "f")}
+        return json.dumps({"decisions": [
+            {**pair, "action": "duplicate" if labels[pair["newer_id"]] == "b" else "keep"}
+            for pair in request["pairs"]
+        ]})
+
+    model = Mock()
+    model.chat.side_effect = respond
+
+    def commit_pair(_before, _after, on_commit):
+        on_commit()
+        return True
+
+    commit = Mock(side_effect=commit_pair)
+    result = consolidate(
+        [units[uid] for uid in neighbors],
+        {
+            scoped_unit_key(scope, seed): [units[uid] for uid in peers]
+            for seed, peers in neighbors.items()
+        },
+        dict.fromkeys((scoped_unit_key(scope, seed) for seed in neighbors), "fruit"),
+        commit, lambda: None, lambda: model,
+    )
+
+    assert model.chat.call_count == 1
+    assert result.archived_ids == ["d", "b"]
+    assert result.updated_ids == ["a"]
+    assert commit.call_count == 2
+
+
+def test_consolidation_finds_exact_duplicate_after_unreadable_member_in_large_cluster():
+    scope = Scope(org="local", user="alice")
+
+    def fact(identifier, text):
+        return MemoryUnit(
+            id=identifier, scope=scope, tier=MemoryTier.SEMANTIC,
+            segments=[Segment(content=text)],
+        )
+
+    existing = [fact(f"old-{i:02}", f"fruit preference {i}") for i in range(12)]
+    exact = fact("old-12", "I like apples")
+    seed = fact("seed", "I like apples")
+    existing.append(exact)
+    records = {unit.id: unit for unit in existing}
+    members = [_member(unit, [1.0], "fruit") for unit in existing]
+    store = Mock()
+    store.consolidation_guard.return_value = nullcontext()
+    store.consolidation_cluster_revision.return_value = 0
+    store.consolidation_page.return_value = (1, [seed])
+    store.consolidation_vectors.return_value = [[1.0]]
+    store.consolidation_members.return_value = members
+
+    def get_records(_scope, ids, **_kwargs):
+        return [records[uid] for uid in ids]
+
+    store.get.side_effect = get_records
+
+    def commit_pair(_before, _after, *, access, on_commit):
+        on_commit()
+        return True
+
+    store.commit_consolidation.side_effect = commit_pair
+
+    result = MemoryConsolidation(store, None).consolidate_units(
+        scope, [scope], None, lambda _: True, lambda unit: unit.id != "old-00",
+        lambda *_: None, lambda: None, StorageAccessContext(actor=scope), None,
+    )
+
+    assert result.updated_ids == ["old-12"]
+    assert result.archived_ids == ["seed"]
+    assert store.consolidation_members.call_args.kwargs["partitions"]
+    assert store.get.call_count == len(existing)  # The center uses all readable members.
+
+
+def test_review_batch_keeps_all_ten_candidates_of_one_seed_in_a_single_call():
+    scope = Scope(org="local", user="alice")
+    facts = {
+        name: MemoryUnit(
+            id=name, scope=scope, tier=MemoryTier.SEMANTIC, segments=[Segment(content=name)],
+        )
+        for name in ["a-new", "b-new", "c-new", *(f"old-{i}" for i in range(10))]
+    }
+    candidates = {
+        "a-new": [facts["old-0"]],
+        "b-new": [facts[f"old-{i}"] for i in range(10)],
+        "c-new": [facts["old-0"]],
+    }
+    model = Mock()
+
+    def respond(messages, **_kwargs):
+        pairs = json.loads(messages[-1].content)["pairs"]
+        return json.dumps({"decisions": [{**pair, "action": "keep"} for pair in pairs]})
+
+    model.chat.side_effect = respond
+    consolidate(
+        [facts[seed] for seed in candidates],
+        {scoped_unit_key(scope, seed): peers for seed, peers in candidates.items()},
+        dict.fromkeys((scoped_unit_key(scope, seed) for seed in candidates), "fruit"),
+        Mock(), lambda: None, lambda: model,
+    )
+
+    requests = [json.loads(call.args[0][-1].content) for call in model.chat.call_args_list]
+    assert [len(request["pairs"]) for request in requests] == [2, 10]
+    request = requests[1]
+    assert {
+        request["memories"][pair["older_id"]]["text"] for pair in request["pairs"]
+    } == {"b-new"}
+
+
+def test_new_statement_matches_readable_cluster_center_even_when_members_do_not_match_alone():
+    scope = Scope(org="local", user="alice")
+    first, second, seed = [
+        MemoryUnit(id=name, scope=scope, tier=MemoryTier.SEMANTIC, segments=[Segment(content=name)])
+        for name in ("first", "second", "new")
+    ]
+    saved = [_member(first, [0.7, 0.71], "fruit"), _member(second, [0.7, -0.71], "fruit")]
+    store = Mock()
+    store.consolidation_guard.return_value = nullcontext()
+    store.consolidation_page.return_value = (1, [seed])
+    store.consolidation_vectors.return_value = [[1.0, 0.0]]
+    store.consolidation_members.return_value = saved
+    units = {"first": first, "second": second}
+
+    def get_units(_scope, ids, **_kwargs):
+        found = []
+        for uid in ids:
+            unit = units.get(uid)
+            if unit is not None:
+                found.append(unit)
+        return found
+
+    store.get.side_effect = get_units
+    MemoryConsolidation(store, None).consolidate_units(
+        scope, [scope], None, lambda _: True, lambda _: True,
+        lambda *_: None, lambda: None, StorageAccessContext(actor=scope), None,
+    )
+    (assignment,) = store.save_consolidation_members.call_args.args[2]
+    assert (assignment.unit_id, assignment.cluster_id) == ("new", "fruit")

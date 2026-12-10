@@ -39,6 +39,8 @@ class InMemoryKVStore(KVStore, ConditionalKV):
     操作），可作为分片归属存储在测试与无外部服务部署中使用。
     """
 
+    supports_atomic_batch = True
+
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._data: dict[_ScopeKey, dict[str, tuple[bytes, float | None]]] = (
@@ -58,6 +60,14 @@ class InMemoryKVStore(KVStore, ConditionalKV):
                 self._data[namespace].pop(key, None)
             else:
                 self._data[namespace][key] = (value, None)
+            return True
+
+    def compare_and_swap_many(self, writes) -> bool:
+        with self._lock:
+            if any(self._live(_skey(scope), key) != old for scope, key, old, _ in writes):
+                return False
+            for scope, key, _, new in writes:
+                self._data[_skey(scope)][key] = (new, None)
             return True
 
     def store_type(self) -> StoreType:

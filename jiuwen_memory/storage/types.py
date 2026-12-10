@@ -14,7 +14,19 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from jiuwen_memory.common.type_def import FilterExpr, MemoryUnit, normalize
+from jiuwen_memory.common.type_def import FilterExpr, MemoryUnit, Scope, normalize
+
+
+@dataclass
+class ConsolidationMember:
+    """Derived membership. The MemoryUnit remains in the document store."""
+
+    cluster_id: str
+    unit_id: str
+    scope: Scope
+    partition: str
+    content_hash: str
+    vector: list[float]
 
 
 class IndexWriteMode(str, Enum):

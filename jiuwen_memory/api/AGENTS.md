@@ -62,7 +62,7 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 | `memory_api_impl/human_view_ops.py` | HumanViewOpsMixin：可选 begin_human_view/finish_human_view 安全入口；Runtime 适配器转发到 API，API 内执行认证并经 Engine 返回用户访问正文 |
 | `memory_api_impl/write_ops.py` | WriteOpsMixin：add/batch 与落点解析，鉴权后走 CommandService；`system_metadata.merge_extract` 在此剥离并校验，调用级开关与部署级开关取逻辑与，不进入 MemoryUnit；`add_async` 的 `@privacy_operation` / `@traced` 覆盖路由、鉴权与写入整段操作，三者经注入执行器分别走 llm / io 泳道 |
 | `memory_api_impl/query_ops.py` | QueryOpsMixin：search/list/get/update/delete/evolve/batch_update，鉴权后走 Query/Command；无路由文档模式的 search 在 API 层把 project 坐标折算为收窄谓词；个人模式逐范围授权读取；Schema 更新对 Command 返回的计划逐项鉴权后提交；evolve 的 dreaming 三态分发委托 `DreamingCoordinator`；batch_update 编排唯一真源在此层——`engine.permission_contexts_for_update(selector)` 取候选鉴权后逐条走单条 update 的 prepare→鉴权→commit 链路（引擎不提供整批方法），`selector.limit`/参数 `limit` 统一正整数校验，逐条模式 limit 只做下界承诺不截断候选集 |
-| `memory_api_impl/profile_ops.py` | ProfileOpsMixin：Dreaming 画像本人鉴权、整文档读写和生成回调；读写经 MdOpsMixin 的公开 Markdown 入口。 |
+| `memory_api_impl/profile_ops.py` | ProfileOpsMixin：Dreaming 用户画像、个人及共享目录摘要的鉴权、整文档读写和生成回调；读写经 MdOpsMixin 的公开 Markdown 入口。 |
 | `memory_api_impl/md_ops.py` | MdOpsMixin（F08）：`read_md_file` / `edit_md_file`，经 Engine 窄端口委托（非经 `_commands.write`/`_queries.get`）。鉴权对齐 `get`（READ 单段）/ `add`（WRITE 单段，edit 走继承式 SUPERSEDE 本质是写新记忆，D5）；`read_md_file` 的鉴权与审计 target 是折算后的空间级反查 scope（与写入侧对落点判权对称，空 space 不绕过空间轴判权），折算不出退回 raw scope 时判权/审计/反查三轴同轴；project 解析在 Engine 层 `project_from_context`，本层不拆 Context。返回前剥瞬态键（coords 等是路径解析依据，不是条目属性）。`edit_md_file` 经 `_ensure_space_writable`（与 `add` 同，装配空间级判定时由 `ENTRY_RULES` 登记 `edit_md_file` 触发状态校验） |
 | `memory_api_impl/dreaming.py` | DreamingCoordinator + DreamingDriverJob：dreaming 编排（PEP 边界）——leader-only 注册、`CANCEL_REQUESTED` 持久化幂等注销、generation 隔离旧代 Driver、生命周期操作串行与短状态锁分离、按 leader 任期缓存恢复结果、每 tick 持续授权（`created_by` 复验）、fan-out 逐桶裁决；Coordinator 只持鉴权、提交、调度、注册表、Engine 候选 scope 枚举窄端口，不反向持有完整 API；驱动 Job 每 tick 经 `commands.evolve` 提交一次性 EvolveJob |
 | `memory_api_impl/admin_ops.py` | AdminOpsMixin：`submit_ingest`、任务、admin、治理、verify_audit、grant/revoke |
@@ -317,7 +317,7 @@ HTTP/CLI 从 MemoryAPI 反射原方法，MCP 只提供原 memory_evolve。
 ### Runtime 周期注册
 
 常驻宿主在 Runtime 装配前统一解析文档目录和画像周期，并补齐调度器与持久注册表的默认配置。
-画像周期任务通过 evolve 的 MEMORY_CONSOLIDATE 分支登记，由 DreamingCoordinator 判断是否复用已有注册。
+画像周期任务通过 evolve 的 MEMORY_CONSOLIDATE 分支登记，由 DreamingCoordinator 判断是否复用已有注册。普通巩固的个人范围绑定认证用户，项目、团队和 Agent 复用可信群体文档入口。个人摘要汇集该用户的可读文档，群体摘要沿目标目录读取获准作为摘要证据的子级记忆。读写候选分别按条目权限复核。API 通过已装配的算子执行巩固与目录摘要，并把逐次提交结果写入当前任务回执。
 
 assembly 的 MemoryRuntime / ServerRuntime 提供异步 start_background_jobs，关闭屏障前后
 检查注册状态，不在持锁时 await 调度器。装配期绑定 QueryOps._start_background_jobs

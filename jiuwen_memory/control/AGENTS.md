@@ -6,7 +6,7 @@
 
 编排层（管理面）：不直接生产/检索记忆,而是管理它们的生命周期与使用规则。`MemoryEngine` 是接口层各语义的编排中枢，驱动接入层、构建层、检索层、存储层完成实际工作；其余算子（Pipeline/Lifecycle/Governance/Permission/Scheduler/IngestJob/Policy/Space）各自管一个治理切面。
 
-AgentEngine 与 CloudEngine 通过 `document_store` 暴露各自绑定的领域数据面，供装配层检查画像能力。
+三种引擎通过 `document_store` 暴露其巩固数据面。AgentEngine 与 CloudEngine 还用此数据面检查文档画像能力。InMemoryEngine 的普通读写保持原 KV 路径，巩固提交后通过原有 IndexBuilder 更新检索投影。
 画像巩固请求携带 API 层绑定的生成回调，Engine 将它传给现有演进任务。
 
 所有算子继承 `ControlOperator`（`base.py`），由外部装配注入到引擎，引擎本身不实现具体能力。
@@ -288,6 +288,8 @@ background_trace。任务策略在装配时绑定，不读取提交请求覆盖�
 类型（默认 default，内置 evolve/middle_to_long/dreaming），取消路径也成对结束作用域。
 
 文档团队直写的标签/坐标校验由 engine_impl/doc_mode_support.py 统一完成；Agent/Cloud 两引擎共用，API 保留键校验不放宽。
+
+`EvolveJob` 将已绑定授权的 `MEMORY_CONSOLIDATE` 操作交给选中的 Evolver，并记录已提交的条目变更和已发布的摘要。任务缺少绑定操作时构建失败，取消时保留已有提交结果。普通演进分支继续逐桶执行。
 
 AgentEngine 的批量更新候选解析逐条验证 DomainStore 返回记录的完整 Scope；不调用未定义的 CloudEngine 私有辅助方法，错域候选在变更前拒绝。
 

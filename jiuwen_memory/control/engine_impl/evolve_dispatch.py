@@ -36,7 +36,7 @@ from jiuwen_memory.common.type_def import (
     candidate_from_dict,
 )
 from jiuwen_memory.construction import EvolveMode, Evolver
-from jiuwen_memory.construction.evolver import EvolverProducer, ProfileSummaryOperation
+from jiuwen_memory.construction.evolver import EvolverProducer
 from jiuwen_memory.control.jobs import JobFactory, JobType
 from jiuwen_memory.control.jobs_impl.candidate_resolver import (
     CandidateResolver,
@@ -47,7 +47,7 @@ from jiuwen_memory.control.jobs_impl.candidate_resolver import (
     RecallResolver,
 )
 from jiuwen_memory.control.scheduler import Scheduler
-from jiuwen_memory.control.types import Channel
+from jiuwen_memory.control.types import Channel, MemoryConsolidationOperation
 from jiuwen_memory.retrieval.retriever import Retriever, RetrieverProducer
 from jiuwen_memory.storage.store_manager import StoreManagerProducer
 
@@ -297,7 +297,7 @@ async def submit_evolve(
     denied_scopes: list[str] | None = None,
     evolver_for_unit: Callable[[MemoryUnit], Evolver | None] | None = None,
     mode_evolvers: dict[EvolveMode, Evolver | ModeEvolverBinding] | None = None,
-    summarize_profile: ProfileSummaryOperation | None = None,
+    consolidate_memory: MemoryConsolidationOperation | None = None,
 ) -> str | None:
     """立即执行一次演进（唯一执行链条）：candidate → resolver → EvolveJob → submit。
 
@@ -334,6 +334,6 @@ async def submit_evolve(
         evolver=evolver,
         resolver=resolver,
         evolver_for_unit=evolver_for_unit,
-        **({"summarize_profile": summarize_profile} if summarize_profile else {}),
+        **({"consolidate_memory": consolidate_memory} if consolidate_memory else {}),
     )
     return await scheduler.submit(job, channel)

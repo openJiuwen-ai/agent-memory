@@ -16,7 +16,9 @@ from jiuwen_memory.storage.markdown_impl._md_path import (
     collective_document_path,
     collective_document_target,
     collective_landing_metadata,
+    is_collective_diary_path,
 )
+from jiuwen_memory.storage.markdown_impl.local_markdown_store import LocalMarkdownStore
 from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
 from jiuwen_memory.storage.watchdog_impl.local_watchdog import LocalWatchdog
 
@@ -121,5 +123,26 @@ def test_collective_agent_memory_class_matches_write_and_document_recovery(tmp_p
 def test_collective_project_diary_path_round_trip():
     path = "memory/team_memory/projects/P/daily_memory/2026-11-24.md"
     assert collective_document_target(path) == ("project", "P")
+    assert is_collective_diary_path(path)
     assert class_from_md_path(path) == "daily_memory"
     assert collective_document_path("project", "P", "2026-11-24.md") == path
+
+
+@pytest.mark.parametrize("destination", ["team", "group", "agent"])
+def test_non_project_collective_diaries_reject_path_and_direct_write(tmp_path, destination):
+    day = "2026-11-24.md"
+    with pytest.raises(ValidationError, match="Only Project"):
+        collective_document_path(destination, "shared", day)
+    base = collective_document_path(destination, "shared").removesuffix("MEMORY.md")
+    assert not is_collective_diary_path(f"{base}daily_memory/{day}")
+    unit = MemoryUnit(
+        scope=Scope(agent="shared"),
+        system_metadata={
+            destination: "shared", "memory_class": "daily_memory",
+            "collective_destination": destination,
+        },
+        segments=[Segment("Draft daily entry")],
+    )
+    store = LocalMarkdownStore(str(tmp_path))
+    with pytest.raises(ValidationError, match="Only Project"):
+        store.write(unit.scope, [unit])

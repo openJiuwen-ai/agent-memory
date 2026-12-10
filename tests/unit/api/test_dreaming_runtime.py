@@ -14,7 +14,6 @@ from types import SimpleNamespace
 import pytest
 
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel, _build_profile_merge
-from jiuwen_memory.common.errors import UnsupportedCapabilityError
 from jiuwen_memory.common.llm.base import LlmProducer
 from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
 from jiuwen_memory.common.security import internal_context
@@ -23,7 +22,6 @@ from jiuwen_memory.config import Config
 from jiuwen_memory.config.context import AssemblyContext
 from jiuwen_memory.construction import EvolveMode, EvolveResult
 from jiuwen_memory.construction.bootstrap import register_constructors
-from jiuwen_memory.construction.evolver import EvolveRequest
 from jiuwen_memory.control.jobs import Job
 from jiuwen_memory.control.jobs_impl.evolve_job import EvolveJob
 from jiuwen_memory.control.types import Channel, JobInfo, JobStatus
@@ -132,28 +130,11 @@ def _pending_driver(scheduler, parent_id):
     )
 
 
-def test_memory_consolidation_without_document_memory_reports_missing_capability(runtime):
+def test_memory_consolidation_without_document_memory_omits_profile(runtime):
     security = internal_context(ScopedAuthenticator(SCOPE))
-    with pytest.raises(UnsupportedCapabilityError, match="document"):
-        runtime.api.evolve(SCOPE, EvolveMode.MEMORY_CONSOLIDATE, security=security)
-
-
-def test_direct_memory_consolidation_dispatches_once_for_the_owner(runtime, monkeypatch):
-    evolver = runtime.api._engine._evolver
-    calls = []
-    monkeypatch.setattr(evolver, "_consolidate_memory", lambda units: calls.append("consolidate"))
-
-    def summarize():
-        calls.append(SCOPE)
-        return "memory/dreaming/user_profile.md"
-
-    mode = EvolveMode.MEMORY_CONSOLIDATE
-    result = evolver.evolve(EvolveRequest(units=[], mode=mode, summarize_profile=summarize))
-    assert result.profile_path == "memory/dreaming/user_profile.md"
-    assert calls == ["consolidate", SCOPE]
-    calls.clear()
-    assert evolver.evolve([], mode).profile_path is None
-    assert calls == ["consolidate"]
+    job_id = runtime.api.evolve(SCOPE, EvolveMode.MEMORY_CONSOLIDATE, security=security)
+    _wait_for(lambda: runtime.scheduler.status(job_id).status == JobStatus.SUCCEEDED)
+    assert "profile_path" not in runtime.scheduler.status(job_id).detail
 
 
 def test_real_tick_executes_evolver_and_returns_string_job_id(runtime):
@@ -300,3 +281,29 @@ def test_cancel_while_evolver_waits_in_thread_pool(runtime):
             assert calls == [], "线程池中尚未开始的 Evolver 必须检查取消信号"
         finally:
             release.set()
+
+
+def test_engine_and_job_factory_reject_unbound_memory_consolidation(built_component, runtime):
+    from jiuwen_memory.common.errors import ValidationError
+    from jiuwen_memory.construction import Evolver
+    from jiuwen_memory.control.engine import MemoryEngine
+    from jiuwen_memory.control.jobs import JobFactory, JobType
+
+    engine = built_component(MemoryEngine)
+    jobs = built_component(JobFactory)
+    evolver = built_component(Evolver)
+    with pytest.raises(ValidationError, match="requires an authorized consolidation operation"):
+        asyncio.run(engine.evolve(SCOPE, EvolveMode.MEMORY_CONSOLIDATE))
+    with pytest.raises(ValidationError, match="requires an authorized consolidation operation"):
+        jobs.get_job(JobType.EVOLVE, SCOPE, mode=EvolveMode.MEMORY_CONSOLIDATE, evolver=evolver)
+
+    def operation(check_cancelled, groups, result):
+        check_cancelled()
+        assert groups is None
+        result.updated_ids.append("already-committed")
+
+    job_id = asyncio.run(engine.evolve(
+        SCOPE, EvolveMode.MEMORY_CONSOLIDATE, consolidate_memory=operation,
+    ))
+    _wait_for(lambda: runtime.scheduler.status(job_id).status == JobStatus.SUCCEEDED)
+    assert runtime.scheduler.status(job_id).detail["updated_ids"] == "already-committed"
