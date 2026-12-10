@@ -627,11 +627,12 @@ def _with_author_marks(metadata: dict[str, Any] | None, identity: Scope) -> dict
     if not identity.user and not identity.agent:
         return dict(metadata or {})  # 与正常分支同契约：恒返回新对象
     author_principal, author_agent = principal.derive_author(identity)
-    return {
+    marked = {
         **(metadata or {}),
         principal.AUTHOR_PRINCIPAL: author_principal,
         principal.AUTHOR_AGENT: author_agent,  # 空串也写入，不省略键
     }
+    return marked
 
 
 def _policy_bool(policy: PolicyManager, key: str, *, default: bool = False) -> bool:

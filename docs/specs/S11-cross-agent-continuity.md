@@ -6,7 +6,7 @@
 | --- | --- |
 | 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-11 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
@@ -352,15 +352,20 @@ supported_in_conditions 由已确认 `supports` 关系提升其语义 target 的
 
 ### `continuity_connectors`
 
-服务端配置 `globals.continuity_connectors`，类型为 `{连接名: {actor, projects, enabled}}`：
+服务端配置 `globals.continuity_connectors`，类型为 `{连接名: {actor, projects, enabled, source_app}}`：
 
 | 字段 | 类型 | 约束 |
 | --- | --- | --- |
 | `actor` | 五维身份 | 必须与该连接的认证主体完全一致 |
 | `projects` | string[] | 允许绑定和写入的 space |
 | `enabled` | bool | 缺省视为启用；false 时拒绝该连接的新事件，并在普通读取、搜索、列表和视图中隐藏其来源内容（规则见[来源治理与列表过滤](#来源治理与列表过滤)） |
+| `source_app` | string | 本地安装写入的宿主标识；存在时覆盖 continuity 写入中的同名展示字段 |
 
 它是服务端身份映射，不是认证器，也不授予空间权限；不是 dict 时装配失败。
+`source_app` 只用于展示、分面与筛选，不参与鉴权；历史记录缺少该字段时，Portal 可按
+记录中的 `continuity_connector` 或作者安装身份做历史兼容解析，不要求当前安装登记
+仍然存在。格式匹配不是安装身份证明。个人来源搜索与列表、详情使用同一记录解析
+语义，只有精确匹配的来源记录计入 10000 条候选预算，详见来源归因 F20。
 
 ### 导入清单（manifest）
 

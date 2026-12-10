@@ -314,6 +314,19 @@ def test_capture_all_writes_unbound_turn_as_role_tagged_ordinary_memory(tmp_path
     assert options["operation_id"] == first.event_id
 
 
+def test_capture_all_writes_the_installation_source(tmp_path):
+    api = OrdinaryApi()
+    service, store = _service(tmp_path, api, capture="all", host="codex")
+    service._bind_collective = _identity_bind_collective
+    store.put_pending(KEY, "", "", "frozen question")
+
+    result = _capture(service)
+
+    assert result.status == "committed", result.reason
+    [(_, _, options)] = api.batches
+    assert options["system_metadata"] == {"infer": True, "source_app": "codex"}
+
+
 def test_capture_all_rejects_after_unbound_session_joins_a_task(tmp_path):
     api = OrdinaryApi()
     service, store = _service(tmp_path, api, capture="all")

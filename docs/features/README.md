@@ -75,6 +75,7 @@
 | `F17` | [F17-local-memory-service](construction/F17-local-memory-service.md) | 本机记忆服务与多宿主自动接入 |
 | `F18` | [F18-custom-consolidate-prompt](construction/F18-custom-consolidate-prompt.md) | CONSOLIDATE 自定义升华提示词 |
 | `F19` | [F19-dedup-batch-vector-search-and-build](construction/F19-dedup-batch-vector-search-and-build.md) | 批量去重召回、内存同批复核与演进合批落盘 |
+| `F20` | [F20-local-source-attribution-normalization](construction/F20-local-source-attribution-normalization.md) | 本机接入记忆的来源归因归一化 |
 
 ## control 控制层（`docs/features/control/`）
 
@@ -144,4 +145,4 @@
 
 ---
 
-共 88 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。
+共 89 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。
