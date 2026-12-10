@@ -124,13 +124,17 @@ def test_every_backend_requires_ca_cert_when_verify_enabled(
 
 def test_elasticsearch_accepts_multi_node_https_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
     """hosts 支持多节点列表，须逐个校验——整体转字符串会误拒合法配置。"""
-    monkeypatch.setitem(sys.modules, "elasticsearch", ModuleType("elasticsearch"))
+    module = ModuleType("elasticsearch")
+    module.__version__ = "8.13.4"  # 显式 api_style 下装配期校验客户端大版本
+    monkeypatch.setitem(sys.modules, "elasticsearch", module)
     FulltextProducer.build(
         "elasticsearch",
         {
             "hosts": ["https://a:9200", "https://b:9200"],
             "ssl_verify": "true",
             "ssl_ca_cert": "/certs/ca.pem",
+            # 单测不连网：显式声明风格跳过装配期 auto 探测。
+            "api_style": "8",
         },
         AssemblyContext(),
     )
@@ -254,6 +258,8 @@ def test_elasticsearch_passes_ca_cert_to_client(monkeypatch: pytest.MonkeyPatch)
     elasticsearch = pytest.importorskip("elasticsearch")
     recorded: dict[str, Any] = {}
     monkeypatch.setattr(elasticsearch, "Elasticsearch", _recorder(recorded))
+    # 本测 8.x 路径的 SSL 参数传递：显式风格跳过探测，版本声明满足装配期校验。
+    monkeypatch.setattr(elasticsearch, "__version__", "8.13.4")
 
     store = FulltextProducer.build(
         "elasticsearch",
@@ -261,6 +267,7 @@ def test_elasticsearch_passes_ca_cert_to_client(monkeypatch: pytest.MonkeyPatch)
             "hosts": "https://h:9200",
             "ssl_verify": "true",
             "ssl_ca_cert": "/certs/css-ca.pem",
+            "api_style": "8",
         },
         AssemblyContext(),
     )

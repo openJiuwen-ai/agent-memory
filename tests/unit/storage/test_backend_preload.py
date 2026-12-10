@@ -27,8 +27,19 @@ from jiuwen_memory.storage.vector import VectorProducer
 pytestmark = pytest.mark.unit
 
 _BACKENDS = [
-    (FulltextProducer, "elasticsearch", {"hosts": "http://es:9200"}, "elasticsearch"),
-    (EntityStoreProducer, "elasticsearch", {"hosts": "http://es:9200"}, "elasticsearch"),
+    # ES 用例显式声明 api_style=8：单测不连网，跳过装配期 auto 探测（F11）。
+    (
+        FulltextProducer,
+        "elasticsearch",
+        {"hosts": "http://es:9200", "api_style": "8"},
+        "elasticsearch",
+    ),
+    (
+        EntityStoreProducer,
+        "elasticsearch",
+        {"hosts": "http://es:9200", "api_style": "8"},
+        "elasticsearch",
+    ),
     (VectorProducer, "milvus", {"uri": "http://milvus:19530", "dim": 8}, "pymilvus"),
     (FusionProducer, "milvus_graph", {"uri": "http://milvus:19530", "dim": 8}, "pymilvus"),
 ]
@@ -54,6 +65,9 @@ def backend_imports(monkeypatch):
     for name, attribute in (("elasticsearch", "Elasticsearch"), ("pymilvus", "MilvusClient")):
         module = ModuleType(name)
         setattr(module, attribute, constructor)
+        if name == "elasticsearch":
+            # 装配期 api 风格校验读已装客户端大版本（F11）；本套用例语境是 8.x。
+            setattr(module, "__version__", "8.13.4")
         monkeypatch.setitem(sys.modules, name, module)
 
     def observe(name):
@@ -81,6 +95,13 @@ def test_backend_dependency_failure_is_reported_at_build(
     monkeypatch, producer, target, backend_params, module_name, error_type,
 ):
     register_backends()
+    # ES 用例不依赖真实安装的客户端版本（本机可能是 7.x）：注入 8.x 桩模块
+    # 让装配期风格校验通过，本测聚焦 preload 依赖失败的归一路径。
+    if module_name == "elasticsearch":
+        module = ModuleType("elasticsearch")
+        setattr(module, "Elasticsearch", Mock())
+        setattr(module, "__version__", "8.13.4")
+        monkeypatch.setitem(sys.modules, "elasticsearch", module)
     error = error_type("dependency unavailable")
 
     def fail(name):
@@ -211,7 +232,10 @@ def test_offline_server_does_not_load_backend_dependencies(backend_imports):
 
 def test_first_write_keeps_connection_and_index_creation_lazy(backend_imports):
     events, constructor, client = backend_imports
-    store = FulltextProducer.build("elasticsearch", {"hosts": "http://es:9200"}, AssemblyContext())
+    # 显式 8 风格：单测不连网，装配期跳过 auto 探测（F11）。
+    store = FulltextProducer.build(
+        "elasticsearch", {"hosts": "http://es:9200", "api_style": "8"}, AssemblyContext()
+    )
     constructor.assert_not_called()
 
     async def write():

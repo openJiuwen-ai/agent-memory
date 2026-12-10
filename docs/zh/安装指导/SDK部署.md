@@ -52,6 +52,52 @@ python -m pip install -e '.[deploy]'
 python -m pip install -e '.[embed]'
 ```
 
+### 2.1 连接 Elasticsearch 7.10.x 存量集群
+
+ES 后端支持 **7.10.x ~ 8.x** 服务端。elasticsearch-py 7.x 与 8.x 是互斥大版本
+（同一环境只能装其一），所以连接 7.10 存量集群时需要把客户端换成 7.17.x：
+
+**第一步：确认集群版本**（不确定时）：
+
+```bash
+curl http://<es-host>:9200
+# 响应中 "version" : { "number" : "7.10.2" } 即 7.x 集群
+```
+
+**第二步：按集群版本安装客户端**：
+
+| 集群版本 | 安装命令 |
+|---|---|
+| 7.10.x ~ 7.17.x | `pip install "elasticsearch>=7.17,<8"`（替换已装的 8.x 客户端） |
+| 8.x | `pip install -e '.[deploy]'` 默认解析即可 |
+
+**第三步：配置**——连接 7.10.x 集群**必须**显式声明 `api_style: "7"` 或
+`"auto"`（缺省默认 `"8"` 不探测，7.10 集群会被按 8 风格装配然后在启动期
+报客户端错配）：
+
+```yaml
+memory_api:
+  fulltext_store:
+    default:
+      target: elasticsearch
+      params:
+        hosts: ["http://<es-host>:9200"]
+        index: "agent_memory_fulltext"
+        api_style: "7"           # 或 "auto"：装配期探测集群大版本自动路由
+```
+
+8.x 集群用户无需任何配置（缺省默认走 8、不探测、装配零网络依赖）。
+
+装错了也不会带病运行：启动装配期即校验已装客户端大版本与集群/声明风格，
+不一致直接报错并在错误信息中给出上面表格里的安装命令，按提示重装、重启即可。
+
+**安全集群（已启用 x-pack security）注意**：显式 `auto` 的版本探测请求
+会携带上面配置的 username/password（或 api_key），按序尝试全部 hosts；若
+集群拒绝探测凭据（启动报 401/403 并提示核对凭据）或不希望装配期发出
+探测请求，直接显式声明 `api_style: "7"`（或 "8"）——装配零网络依赖，
+版本由你声明，客户端连接仍在首次读写时建立。**使用 `auto` 时 ES 须先于
+本服务可达**（探测不可达即启动失败，这是显式选择探测的代价）。
+
 ## 3. 方式一：内存存储 + 直接调用 MemoryAPI
 
 不传配置时，`assemble()` 使用内置离线装配：`CompositeStorage` 组合进程内 KV、Vector、

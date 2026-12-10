@@ -1,11 +1,22 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """真实后端集成测试：ElasticsearchEntityStore。
 
-验证真实 Elasticsearch 服务端的索引 settings（``refresh_interval`` /
-``number_of_shards`` / ``number_of_replicas=0``）、``refresh="wait_for"`` 写后
-立即可见性、以及 ``UNLINK_UPDATE`` / ``DELETE``（含 404）混批返回语义。
+覆盖两组正交用例：
 
-需要真实 ES（默认 ``http://localhost:9200``，可用 ``AGENT_MEMORY_TEST_ES_HOSTS`` 覆盖）；
+- F11 双版本兼容（7.10.x~8.x）：hash 精确查询、bulk
+  INSERT/LINK/UNLINK/DELETE_IF_EMPTY 生命周期、幂等操作的 404 容忍、按
+  memory_id 反查、scope 隔离、builder auto 探测装配路径；
+- 索引 settings 与可见性：真实服务端的 ``refresh_interval`` /
+  ``number_of_shards`` / ``number_of_replicas=0``、``refresh="wait_for"``
+  写后立即可见、``UNLINK_UPDATE`` / ``DELETE``（含 404）混批返回语义、
+  hash-only 后端的 ``search()`` 能力拒绝。
+
+需要真实 ES：
+
+- 默认 ``http://localhost:9200``（``AGENT_MEMORY_TEST_ES_HOSTS`` 覆盖）
+- 7.10.x 集群跑同一全集时设 ``AGENT_MEMORY_TEST_ES_API_STYLE=7``（需已装
+  7.17 客户端），与 fulltext 集成同一约定
+
 后端不可达时整组自动 skip；每个用例使用唯一索引名并在 teardown 删除。
 """
 
@@ -17,7 +28,7 @@ from contextlib import suppress
 
 import pytest
 
-from jiuwen_memory.common.errors import UnsupportedCapabilityError
+from jiuwen_memory.common.errors import BackendError, UnsupportedCapabilityError
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.common.type_def.entity import (
     EntityOperation,
@@ -26,13 +37,17 @@ from jiuwen_memory.common.type_def.entity import (
     EntityStoreFilters,
     hash_entity_text,
 )
+from jiuwen_memory.common.type_def.scope import space_id_from_scope
+from jiuwen_memory.storage._es_client import verify_client_major_version
 from jiuwen_memory.storage.entity_impl.elasticsearch_entity_store import (
     ElasticsearchEntityStore,
 )
+from tests.support.whitebox import private
 
 pytestmark = pytest.mark.integration
 
 ES_HOSTS = os.getenv("AGENT_MEMORY_TEST_ES_HOSTS", "http://localhost:9200")
+ES_API_STYLE = os.getenv("AGENT_MEMORY_TEST_ES_API_STYLE", "8")
 SCOPE = Scope(org="itest", space="entity_space", user="u1")
 FILTERS = EntityStoreFilters(actor_id="u1")
 
@@ -53,21 +68,62 @@ def _make_record(
     )
 
 
+def _record(
+    scope: Scope, entity_id: str, text: str, memory_ids: tuple[str, ...] = ()
+) -> EntityRecord:
+    """F11 用例的 scope 派生记录（space_id / filters 随 scope 走）。"""
+    return EntityRecord(
+        id=entity_id,
+        space_id=space_id_from_scope(scope),
+        entity_text=text,
+        entity_text_hash=hash_entity_text(text),
+        entity_type="person",
+        linked_memory_ids=memory_ids,
+        filters=EntityStoreFilters.from_scope(scope),
+    )
+
+
+def _filters(scope: Scope) -> EntityStoreFilters:
+    return EntityStoreFilters.from_scope(scope)
+
+
 @pytest.fixture(name="entity_index")
 def _entity_index() -> str:
+    """为每个测试生成唯一 Elasticsearch index 名称。"""
     return f"itest_entity_{uuid.uuid4().hex[:12]}"
+
+
+@pytest.fixture(name="estore")
+def _estore(entity_index: str):
+    """连到真实 ES 的 entity store（唯一 index，风格随环境变量）；teardown 删索引。"""
+    pytest.importorskip("elasticsearch")
+    # 错配 fail-fast（与 fulltext 集成同一理由）：不把签名 TypeError 吞成 skip。
+    verify_client_major_version(ES_API_STYLE, backend="entity integration")
+    store = ElasticsearchEntityStore(
+        hosts=ES_HOSTS, index=entity_index, api_style=ES_API_STYLE
+    )
+    try:
+        store.health()
+        store.ensure_index()
+    except Exception as exc:
+        pytest.skip(f"elasticsearch unreachable on {ES_HOSTS}: {exc}")
+    yield store
+    with suppress(Exception):
+        store.client.indices.delete(index=entity_index, ignore_unavailable=True)
 
 
 @pytest.fixture(name="es_entity")
 def _es_entity(entity_index: str):
     """连到真实 ES 的实体存储（自定义短 refresh_interval 与 0 副本）；teardown 删索引。"""
     pytest.importorskip("elasticsearch")
+    verify_client_major_version(ES_API_STYLE, backend="entity integration")
     store = ElasticsearchEntityStore(
         hosts=ES_HOSTS,
         index=entity_index,
         number_of_shards=1,
         number_of_replicas=0,
         refresh_interval="100ms",
+        api_style=ES_API_STYLE,
     )
     try:
         store.health()
@@ -77,6 +133,156 @@ def _es_entity(entity_index: str):
     yield store, entity_index
     with suppress(Exception):
         store.client.indices.delete(index=entity_index, ignore_unavailable=True)
+
+
+# ------------------------------------------------------- F11 双版本兼容用例
+
+
+def _hits_by_hash(store: ElasticsearchEntityStore, scope: Scope, text: str) -> list[EntityRecord]:
+    return store.find_by_entity_text_hash(scope, (hash_entity_text(text),), filters=_filters(scope))
+
+
+def test_entity_bulk_lifecycle(estore) -> None:
+    """INSERT → hash 查询 → LINK 追加 → 反查 → UNLINK → DELETE_IF_EMPTY 全链。"""
+    result = estore.execute_operations(
+        SCOPE,
+        [
+            EntityOperation(
+                type=EntityOpType.INSERT, record=_record(SCOPE, "e1", "张三", ("m1",))
+            )
+        ],
+    )
+    assert result.successful_ids == ["e1"], "INSERT 应全部成功"
+    assert result.failed_ids == []
+
+    hits = _hits_by_hash(estore, SCOPE, "张三")
+    assert [r.id for r in hits] == ["e1"]
+    assert hits[0].linked_memory_ids == ("m1",)
+
+    result = estore.execute_operations(
+        SCOPE,
+        [
+            EntityOperation(
+                type=EntityOpType.LINK, record_id="e1", link_memory_ids=["m2", "m3"]
+            )
+        ],
+    )
+    assert result.successful_ids == ["e1"], "LINK 追加成功"
+    hits = _hits_by_hash(estore, SCOPE, "张三")
+    assert set(hits[0].linked_memory_ids) == {"m1", "m2", "m3"}, "LINK 幂等追加后应含全部关联"
+
+    linked = estore.find_by_linked_memory_id(SCOPE, "m2", filters=_filters(SCOPE))
+    assert [r.id for r in linked] == ["e1"], "反查应命中关联实体"
+
+    result = estore.execute_operations(
+        SCOPE,
+        [
+            EntityOperation(
+                type=EntityOpType.UNLINK, record_id="e1", unlink_memory_ids=["m1", "m2"]
+            )
+        ],
+    )
+    assert result.successful_ids == ["e1"], "UNLINK 成功"
+    assert estore.find_by_linked_memory_id(SCOPE, "m2", filters=_filters(SCOPE)) == []
+    hits = _hits_by_hash(estore, SCOPE, "张三")
+    assert hits[0].linked_memory_ids == ("m3",), "移除的关联不应再出现"
+
+    estore.execute_operations(
+        SCOPE,
+        [
+            EntityOperation(
+                type=EntityOpType.UNLINK, record_id="e1", unlink_memory_ids=["m3"]
+            )
+        ],
+    )
+    result = estore.execute_operations(
+        SCOPE,
+        [EntityOperation(type=EntityOpType.DELETE_IF_EMPTY, record_id="e1")],
+    )
+    assert result.successful_ids == ["e1"], "判空删除应成功"
+    assert _hits_by_hash(estore, SCOPE, "张三") == [], "删除后 hash 查询为空"
+
+
+def test_entity_unlink_on_missing_doc_is_tolerated(estore) -> None:
+    """幂等容忍：对不存在的文档 UNLINK 返回 404，按成功计（不产生失败）。"""
+    result = estore.execute_operations(
+        SCOPE,
+        [
+            EntityOperation(
+                type=EntityOpType.UNLINK, record_id="ghost", unlink_memory_ids=["m1"]
+            )
+        ],
+    )
+    assert result.successful_ids == ["ghost"], "404 对幂等操作视为成功"
+    assert result.failed_ids == []
+
+
+def test_entity_scope_isolation(estore) -> None:
+    """不同 space 的实体互不可见（space_id routing + term 过滤双保险）。"""
+    other = Scope(org="itest", space="entity_space2", user="u1")
+    estore.execute_operations(
+        SCOPE,
+        [
+            EntityOperation(
+                type=EntityOpType.INSERT,
+                record=_record(SCOPE, "e-a", "实体甲", ("m1",)),
+            )
+        ],
+    )
+    estore.execute_operations(
+        other,
+        [
+            EntityOperation(
+                type=EntityOpType.INSERT,
+                record=_record(other, "e-b", "实体甲", ("m9",)),
+            )
+        ],
+    )
+
+    hits_a = _hits_by_hash(estore, SCOPE, "实体甲")
+    assert [r.id for r in hits_a] == ["e-a"], "本 scope 只见本 scope 实体"
+    hits_b = _hits_by_hash(estore, other, "实体甲")
+    assert [r.id for r in hits_b] == ["e-b"], "另一 scope 只见自己的实体"
+
+
+def test_entity_builder_auto_detects_style_and_smoke(entity_index) -> None:
+    """F11 auto 探测路径：经 builder 装配探测服务端大版本并完成一次最小读写。"""
+    from jiuwen_memory.config import AssemblyContext
+    from jiuwen_memory.storage.bootstrap import register_backends
+    from jiuwen_memory.storage.entity_store import EntityStoreProducer
+
+    register_backends()
+    try:
+        store = EntityStoreProducer.build(
+            "elasticsearch",
+            # 缺省默认走 8 不探测；本用例专测 auto 探测路径，须显式声明。
+            {"hosts": ES_HOSTS, "index": entity_index, "api_style": "auto"},
+            AssemblyContext(),
+        )
+    except BackendError as exc:
+        # 同 fulltext 集成的契约：ES 不可达或客户端版本不匹配视为环境不具备，
+        # 跳过而不是失败。
+        pytest.skip(f"auto assembly unavailable on {ES_HOSTS}: {exc}")
+    assert store is not None, "hosts 已配，实体端口应装配成功"
+    try:
+        store.execute_operations(
+            SCOPE,
+            [
+                EntityOperation(
+                    type=EntityOpType.INSERT,
+                    record=_record(SCOPE, "e-auto", "自动探测", ("m1",)),
+                )
+            ],
+        )
+        hits = _hits_by_hash(store, SCOPE, "自动探测")
+        assert [r.id for r in hits] == ["e-auto"], "auto 探测装配的路径必须可读写"
+        assert private(store, "_api_style") in {"7", "8"}
+    finally:
+        with suppress(Exception):
+            store.client.indices.delete(index=entity_index, ignore_unavailable=True)
+
+
+# ------------------------------------------------------- 索引 settings 与混批
 
 
 def test_es_entity_index_settings_applied(es_entity) -> None:
