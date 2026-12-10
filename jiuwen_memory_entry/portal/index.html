@@ -154,7 +154,7 @@
     .memory-list .memory-empty { border:0; }
     .memory-empty img { display:block; width:80px; height:80px; margin:0 auto 10px; }
     .memory-empty .link { display:inline-flex; vertical-align:baseline; margin:0 0 0 6px; }
-    #overview { container-type:inline-size; --overview-blue:#1476fa; --heat-empty:#f0f0f2; --heat-gap:clamp(4px,.36vw,7px); }
+    #overview { container-type:inline-size; --overview-blue:#1476fa; --activity-bar-bg:#f8fafd; --activity-bar-line:#dde5f0; --activity-zero:#e5ebf3; --activity-low:#9db8d4; --activity-mid:#5e8fc2; --activity-high:#2563eb; --activity-peak:#1746a2; --activity-focus:#14387d; }
     #overview h2 { font-size:16px; line-height:24px; }
     .toolbar-action { min-height:28px; padding:0 0 0 8px; white-space:nowrap; }
     .toolbar-action:hover { color:var(--accent); }
@@ -176,33 +176,72 @@
     #metric-all .metric-value { font-size:34px; }
     #metric-all .metric-label { color:inherit; }
     .overview-emblem { width:64px; height:64px; flex:none; align-self:center; object-fit:contain; }
-    .calendar-panel { --day-size:clamp(11px,calc((100cqw - 70px - 52 * var(--heat-gap)) / 53),22px); position:relative; padding:14px 16px; border:1px solid #e4e4e4; border-radius:16px; }
-    .calendar-frame { display:grid; grid-template-columns:auto minmax(0,1fr); gap:9px; }
-    .calendar-axis,.calendar-week { display:grid; grid-template-rows:18px repeat(7,var(--day-size)); row-gap:var(--heat-gap); }
-    .calendar-axis { align-items:center; font-size:12px; color:var(--muted); }
-    .calendar-scroll { overflow-x:auto; scrollbar-width:thin; }
-    .calendar-plot { display:flex; gap:var(--heat-gap); min-width:calc(53 * 11px + 52 * var(--heat-gap)); }
-    .calendar-week { flex:1; min-width:0; grid-template-columns:minmax(0,1fr); }
-    .calendar-month { align-self:center; white-space:nowrap; font-size:12px; color:var(--muted); }
-    .calendar-week:nth-last-child(-n+2) .calendar-month { justify-self:end; }
-    .heat-day,.heat-key { background:var(--heat-color,var(--heat-empty)); border-radius:5px; }
-    .heat-day { min-height:0; padding:0; border:0; width:100%; }
-    .heat-day:hover,.heat-day:focus-visible { background:var(--heat-color,var(--heat-empty)); outline:2px solid #285792; outline-offset:-2px; }
-    .heat-1 { --heat-color:#cee2fd; } .heat-2 { --heat-color:#a0c7fd; }
-    .heat-3 { --heat-color:var(--overview-blue); } .heat-4 { --heat-color:#0e59cc; }
-    .calendar-tooltip { position:absolute; z-index:1; padding:8px 12px; border-radius:8px; background:var(--surface); box-shadow:0 3px 12px #14243e26; pointer-events:none; font-size:12px; text-align:center; }
-    .calendar-tooltip::after { content:''; position:absolute; top:-4px; left:calc(50% - 4px); width:8px; height:8px; transform:rotate(45deg); background:inherit; }
-    .calendar-tooltip.above::after { top:auto; bottom:-4px; }
-    .calendar-tooltip span { display:block; }
-    .calendar-tooltip span + span { margin-top:4px; }
-    .calendar-footer,.heat-legend { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:12px; }
-    .calendar-footer { min-height:22px; margin-top:14px; flex-wrap:wrap; justify-content:space-between; }
-    .calendar-footer summary { color:var(--color-text-primary); cursor:pointer; list-style:none; }
-    .calendar-footer summary svg { width:12px; height:12px; margin-left:4px; vertical-align:middle; }
-    .calendar-footer details[open] summary svg { transform:rotate(180deg); }
-    .activity-summary { margin-top:6px; }
-    .heat-legend { margin-left:auto; }
-    .heat-key { width:var(--day-size); height:var(--day-size); }
+    .activity-panel { position:relative; min-width:0; border:1px solid #e4e4e7; border-radius:12px; background:var(--surface); overflow:visible; }
+    .activity-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px 18px; padding:12px 18px; border-bottom:1px solid #eef1f5; background:var(--activity-bar-bg); border-radius:11px 11px 0 0; }
+    .activity-metrics { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 18px; min-width:0; }
+    .activity-total-readout { font-size:15px; font-weight:600; color:var(--color-text-primary); letter-spacing:-.01em; }
+    .activity-substats { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px; font-size:12px; color:#5a6577; font-variant-numeric:tabular-nums; }
+    .activity-range-switch { display:inline-flex; align-items:center; padding:2px; border-radius:7px; background:#eaeff6; gap:2px; }
+    .activity-range-switch button { min-height:26px; padding:2px 10px; border:0; border-radius:5px; background:transparent; font-size:12px; color:#526074; white-space:nowrap; }
+    .activity-range-switch button:hover { color:var(--color-text-primary); background:#ffffff80; }
+    .activity-range-switch button[aria-pressed=true] { background:var(--surface); color:var(--color-text-primary); font-weight:600; box-shadow:0 1px 2px #14243e14; }
+    .activity-stage { padding:16px 18px 8px; }
+    .activity-canvas { display:grid; grid-template-columns:34px minmax(0,1fr); gap:8px 10px; align-items:stretch; }
+    .activity-yaxis { display:flex; flex-direction:column; justify-content:space-between; padding:2px 0 24px; text-align:right; font-size:11px; line-height:1; color:#7b8696; font-variant-numeric:tabular-nums; user-select:none; }
+    .activity-scroll { min-width:0; overflow-x:auto; scrollbar-width:thin; padding-bottom:2px; }
+    .activity-plot-wrap { position:relative; min-width:100%; padding-inline:2px; }
+    .activity-gridlines { position:absolute; inset:0 0 24px 0; display:flex; flex-direction:column; justify-content:space-between; pointer-events:none; }
+    .activity-gridlines span { display:block; height:1px; background:#edf1f6; }
+    .activity-gridlines span:last-child { background:#d8e1ec; }
+    .activity-bars { position:relative; z-index:1; display:flex; align-items:flex-end; height:142px; padding-top:4px; gap:var(--bar-gap,2px); }
+    .activity-bar { position:relative; flex:1 1 0; min-width:var(--bar-min,4px); height:100%; min-height:0; padding:0; border:0; border-radius:0; background:transparent; display:flex; align-items:flex-end; justify-content:center; cursor:pointer; }
+    .activity-bar:hover,.activity-bar:focus-visible { background:#f0f5fc; outline:none; }
+    .activity-bar:focus-visible::before { content:''; position:absolute; inset:0; border:1.5px solid var(--activity-focus); border-radius:3px; pointer-events:none; }
+    .activity-bar.selected { background:#eaf2fe; }
+    .activity-bar.selected::after { content:''; position:absolute; left:50%; bottom:-1px; width:min(100%,14px); height:2px; transform:translateX(-50%); background:var(--activity-focus); border-radius:2px; }
+    .activity-stem { display:block; width:min(100%,var(--bar-max,14px)); height:var(--bar-h,3px); border-radius:3px 3px 0 0; background:var(--bar-color,var(--activity-zero)); transition:height .16s ease,background .12s ease; }
+    .activity-bar.heat-0 .activity-stem { --bar-color:var(--activity-zero); height:2px; border-radius:1px; }
+    .activity-bar.heat-1 .activity-stem { --bar-color:var(--activity-low); }
+    .activity-bar.heat-2 .activity-stem { --bar-color:var(--activity-mid); }
+    .activity-bar.heat-3 .activity-stem { --bar-color:var(--activity-high); }
+    .activity-bar.heat-4 .activity-stem { --bar-color:var(--activity-peak); }
+    .activity-bar:hover .activity-stem,.activity-bar.selected .activity-stem { filter:brightness(.88); }
+    .activity-bar.heat-0:hover .activity-stem,.activity-bar.heat-0.selected .activity-stem { background:#b9c8dc; height:4px; }
+    .activity-xaxis { position:relative; height:24px; margin-top:4px; font-size:11px; color:#7b8696; font-variant-numeric:tabular-nums; user-select:none; }
+    .activity-tick { position:absolute; top:4px; transform:translateX(-50%); white-space:nowrap; }
+    .activity-tick.edge-start { transform:none; }
+    .activity-tick.edge-end { transform:translateX(-100%); }
+    .activity-panel[data-range="365"] .activity-plot-wrap { min-width:max(100%, 730px); --bar-gap:0px; --bar-min:2px; --bar-max:3px; }
+    .activity-panel[data-range="90"] .activity-plot-wrap { min-width:max(100%, 540px); --bar-gap:2px; --bar-min:4px; --bar-max:10px; }
+    .activity-panel[data-range="30"] .activity-plot-wrap { min-width:100%; --bar-gap:4px; --bar-min:6px; --bar-max:18px; }
+    .activity-tooltip { position:absolute; z-index:4; padding:7px 11px; border:1px solid #d9e2ee; border-radius:8px; background:var(--surface); box-shadow:0 6px 18px #14243e1f; pointer-events:none; font-size:12px; line-height:1.45; white-space:nowrap; }
+    .activity-tooltip::after { content:''; position:absolute; top:-5px; left:calc(50% - 4px); width:8px; height:8px; transform:rotate(45deg); background:var(--surface); border-left:1px solid #d9e2ee; border-top:1px solid #d9e2ee; }
+    .activity-tooltip.above::after { top:auto; bottom:-5px; border-left:0; border-top:0; border-right:1px solid #d9e2ee; border-bottom:1px solid #d9e2ee; }
+    .activity-tooltip-count { display:block; font-weight:600; color:var(--color-text-primary); font-variant-numeric:tabular-nums; }
+    .activity-tooltip-date { display:block; font-size:11px; color:#647082; margin-top:2px; }
+    .activity-months-wrap { padding:10px 18px 12px; border-top:1px solid #eef1f5; }
+    .activity-months-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 12px; margin-bottom:8px; font-size:12px; color:#5a6577; min-width:0; }
+    .activity-months-head span { min-width:0; overflow-wrap:anywhere; }
+    .activity-months-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(62px,1fr)); gap:6px; }
+    .activity-month-btn { display:grid; gap:5px; min-height:0; padding:6px 7px; border:1px solid #edf1f6; border-radius:7px; background:var(--surface); text-align:left; font-size:11px; color:#5a6577; }
+    .activity-month-btn:hover { background:#f5f8fd; border-color:#cad9ee; }
+    .activity-month-btn[aria-pressed=true] { background:#eef4fe; border-color:#8cb3ee; color:var(--color-text-primary); }
+    .activity-month-top { display:flex; align-items:baseline; justify-content:space-between; gap:4px; width:100%; }
+    .activity-month-name { font-size:11px; color:#647082; white-space:nowrap; }
+    .activity-month-val { font-size:12px; font-weight:600; color:var(--color-text-primary); font-variant-numeric:tabular-nums; }
+    .activity-month-track { display:block; width:100%; height:4px; border-radius:999px; background:#edf1f6; overflow:hidden; }
+    .activity-month-fill { display:block; height:100%; border-radius:999px; background:var(--activity-high); }
+    .activity-footer { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 16px; padding:10px 18px; border-top:1px solid #eef1f5; font-size:12px; color:var(--muted); }
+    .activity-day-readout { display:flex; align-items:center; gap:8px; color:var(--color-text-primary); min-width:0; }
+    .activity-day-dot { width:8px; height:8px; border-radius:999px; background:var(--activity-high); flex:none; }
+    .activity-footer-hint { font-size:12px; color:#7b8696; }
+    .activity-table-toggle { min-height:26px; padding:2px 8px; font-size:12px; color:#4b5563; border-color:#e2e8f0; }
+    .activity-table-wrap { border-top:1px solid #eef1f5; max-height:220px; overflow:auto; padding:0 18px 12px; }
+    .activity-table { width:100%; border-collapse:collapse; font-size:12px; font-variant-numeric:tabular-nums; }
+    .activity-table th,.activity-table td { padding:7px 8px; border-bottom:1px solid #f0f3f7; text-align:left; }
+    .activity-table th { position:sticky; top:0; background:var(--surface); color:#647082; font-weight:600; }
+    .activity-table td:last-child,.activity-table th:last-child { text-align:right; }
+    .activity-table tr.selected td { background:#eef4fe; font-weight:600; }
     .source-row { display:grid; grid-template-columns:clamp(144px,18%,220px) minmax(0,1fr) 8em; width:100%; min-height:38px; gap:12px; padding:4px 0; border:0; text-align:left; font-size:14px; }
     .source-identity { display:flex; align-items:center; gap:8px; min-width:0; }
     .source-icon { width:22px; height:22px; flex:none; object-fit:contain; }
@@ -348,7 +387,11 @@
       .metric { padding:8px 10px; }
       .metric-label { font-size:12px; }
       #metric-all .metric-value { font-size:27px; }
-      .calendar-panel { padding-inline:10px; }
+      .activity-header,.activity-stage,.activity-months-wrap,.activity-footer,.activity-table-wrap { padding-inline:12px; }
+      .activity-panel { max-width:100%; overflow:hidden; }
+      .activity-canvas { grid-template-columns:28px minmax(0,1fr); gap:6px; }
+      .activity-bars { height:118px; }
+      .activity-months-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
       .source-row { grid-template-columns:minmax(0,1fr) auto; gap:4px 8px; padding:6px 3px; }
       .source-row progress { grid-column:1/-1; grid-row:2; height:6px; }
       .source-count { grid-column:2; grid-row:1; }
@@ -446,18 +489,53 @@
     <button id="view-all-activity" class="quiet toolbar-action" type="button"><span data-i18n="viewAllActivity">查看全部</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
   </div>
   <p id="activity-loading" class="muted" role="status"></p>
-  <div id="calendar-panel" class="calendar-panel" hidden>
-    <div class="calendar-frame" id="activity-chart">
-      <div class="calendar-axis" aria-hidden="true"><span style="grid-row:2" data-i18n="monday">周一</span><span style="grid-row:4" data-i18n="wednesday">周三</span><span style="grid-row:6" data-i18n="friday">周五</span></div>
-      <div class="calendar-scroll" id="calendar-scroll"><div class="calendar-plot" id="activity-days"></div></div>
+  <div id="calendar-panel" class="activity-panel" data-range="90" hidden>
+    <div class="activity-header">
+      <div class="activity-metrics">
+        <span id="activity-total" class="activity-total-readout"></span>
+        <div class="activity-substats">
+          <span id="activity-active-days"></span>
+          <span id="activity-peak"></span>
+        </div>
+      </div>
+      <div class="activity-range-switch" role="group" aria-label="时间范围" data-i18n-label="activityRangeLabel">
+        <button id="activity-range-30" type="button" data-range="30" aria-pressed="false" data-i18n="activityRange30">近 30 天</button>
+        <button id="activity-range-90" type="button" data-range="90" aria-pressed="true" data-i18n="activityRange90">近 90 天</button>
+        <button id="activity-range-365" type="button" data-range="365" aria-pressed="false" data-i18n="activityRange365">近一年</button>
+      </div>
     </div>
-    <div id="activity-tooltip" class="calendar-tooltip" aria-hidden="true" hidden><span id="activity-tooltip-date"></span><span id="activity-tooltip-count"></span></div>
-    <div class="calendar-footer">
-      <details>
-        <summary><span id="day-detail"></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
-        <p id="activity-total" class="activity-summary"></p>
-      </details>
-      <span class="heat-legend"><span data-i18n="heatLess">少</span><i aria-hidden="true" class="heat-key heat-0"></i><i aria-hidden="true" class="heat-key heat-1"></i><i aria-hidden="true" class="heat-key heat-2"></i><i aria-hidden="true" class="heat-key heat-3"></i><i aria-hidden="true" class="heat-key heat-4"></i><span data-i18n="heatMore">多</span></span>
+    <div class="activity-stage" id="activity-chart">
+      <div class="activity-canvas">
+        <div class="activity-yaxis" id="activity-yaxis" aria-hidden="true"><span></span><span></span><span>0</span></div>
+        <div class="activity-scroll" id="calendar-scroll">
+          <div class="activity-plot-wrap">
+            <div class="activity-gridlines" aria-hidden="true"><span></span><span></span><span></span></div>
+            <div class="activity-bars" id="activity-days"></div>
+            <div class="activity-xaxis" id="activity-xaxis" aria-hidden="true"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="activity-tooltip" class="activity-tooltip" aria-hidden="true" hidden><span id="activity-tooltip-count" class="activity-tooltip-count"></span><span id="activity-tooltip-date" class="activity-tooltip-date"></span></div>
+    <div class="activity-months-wrap">
+      <div class="activity-months-head">
+        <span data-i18n="activityMonthlyTitle">按月汇总（点击切换该月）</span>
+        <span id="activity-scope-hint"></span>
+      </div>
+      <div id="activity-months" class="activity-months-grid"></div>
+    </div>
+    <div class="activity-footer">
+      <div class="activity-day-readout">
+        <i class="activity-day-dot" aria-hidden="true"></i>
+        <span id="day-detail"></span>
+      </div>
+      <button id="activity-table-toggle" class="activity-table-toggle" type="button" aria-expanded="false" aria-controls="activity-table-wrap" data-i18n="activityTableShow">数据明细</button>
+    </div>
+    <div id="activity-table-wrap" class="activity-table-wrap" hidden>
+      <table class="activity-table">
+        <thead><tr><th data-i18n="activityTableDate">日期</th><th data-i18n="activityTableCount">新增条数</th></tr></thead>
+        <tbody id="activity-table-body"></tbody>
+      </table>
     </div>
   </div>
 </section>
@@ -899,11 +977,21 @@ const messages = {
   loadingOverview: ["正在读取记忆…", "Reading memories…"],
   dailyActivity: ["每日新增","Daily additions"],
   viewAllActivity: ["查看全部","View all"],
-  monday: ["周一","Mon"],
-  wednesday: ["周三","Wed"],
-  friday: ["周五","Fri"],
-  heatLess: ["少","Less"],
-  heatMore: ["多","More"],
+  activityRangeLabel: ["时间范围", "Time range"],
+  activityRange30: ["近 30 天", "30d"],
+  activityRange90: ["近 90 天", "90d"],
+  activityRange365: ["近一年", "1y"],
+  activityMonthlyTitle: ["月度分布（点选月份聚焦）", "Monthly breakdown (select to focus)"],
+  activityActiveDays: [n => `活跃 ${n} 天`, n => `${n} active ${n === 1 ? 'day' : 'days'}`],
+  activityPeak: [(n, date) => `峰值 ${n} 条（${date}）`, (n, date) => `Peak ${n} (${date})`],
+  activityPeakNone: ["暂无写入峰值", "No peak yet"],
+  activityScopeDays: [(days, count) => `当前视图：近 ${days} 天共 ${count} 条`, (days, count) => `Showing last ${days} days: ${count} total`],
+  activityScopeMonth: [(month, count) => `当前视图：${month} 共 ${count} 条`, (month, count) => `Showing ${month}: ${count} total`],
+  activityTableShow: ["数据明细", "Table view"],
+  activityTableHide: ["收起明细", "Hide table"],
+  activityTableDate: ["日期", "Date"],
+  activityTableCount: ["新增条数", "Added"],
+  activityTableEmpty: ["所选范围内暂无写入记录", "No additions in this range"],
   profileSummaryTitle: ["记忆摘要", "Memory Summary"],
   profileSummaryEdit: ["编辑摘要", "Edit summary"],
   profileSummaryUpdate: ["更新摘要", "Update summary"],
@@ -3128,10 +3216,14 @@ const overviewFormats = Object.fromEntries(['zh-CN', 'en'].map(locale => [
   locale, {
     share: new Intl.NumberFormat(locale, {style:'percent', maximumFractionDigits:1}),
     month: new Intl.DateTimeFormat(locale, {month:'short', timeZone:'UTC'}),
+    yearMonth: new Intl.DateTimeFormat(locale, {year:'numeric', month:'short', timeZone:'UTC'}),
+    monthDay: new Intl.DateTimeFormat(locale, {month:'numeric', day:'numeric', timeZone:'UTC'}),
     day: new Intl.DateTimeFormat(locale, {dateStyle:'long', timeZone:'UTC'}),
     shortDay: new Intl.DateTimeFormat(locale, {year:'numeric', month:'numeric', day:'numeric', timeZone:'UTC'}),
   },
 ]));
+
+const activityState = {entries: [], months: [], range: 365, activeMonth: null, selectedIndex: -1, tableOpen: false};
 
 function showActivityTooltip(cell, date, count) {
   const tooltip = $('activity-tooltip');
@@ -3144,40 +3236,128 @@ function showActivityTooltip(cell, date, count) {
   const center = day.left - panel.left + day.width / 2;
   const left = Math.max(8, Math.min(center - tooltip.offsetWidth / 2, panel.width - tooltip.offsetWidth - 8));
   tooltip.style.left = left + 'px';
-  tooltip.style.top = (above ? day.top - tooltip.offsetHeight - 7 : day.bottom + 7) - panel.top + 'px';
+  tooltip.style.top = (above ? day.top - tooltip.offsetHeight - 8 : day.bottom + 8) - panel.top + 'px';
   tooltip.classList.toggle('above', above);
 }
 
-function renderActivity({start_date, daily_counts}) {
-  const plot = $('activity-days');
-  const firstDay = new Date(start_date + 'T00:00:00Z');
-  const cells = [];
-  let week, currentCell, latestWrite;
-  function selectDay(cell, label) {
-    if (currentCell) currentCell.tabIndex = -1;
-    currentCell = cell;
-    cell.tabIndex = 0;
-    setText($('day-detail'), label);
+function niceActivityCeiling(maxCount) {
+  if (maxCount <= 2) return 2;
+  if (maxCount <= 4) return 4;
+  const power = 10 ** Math.floor(Math.log10(maxCount));
+  const scaled = maxCount / power;
+  const step = scaled <= 1 ? 1 : scaled <= 1.2 ? 1.2 : scaled <= 2 ? 2 : scaled <= 3 ? 3 : scaled <= 4 ? 4 : scaled <= 5 ? 5 : scaled <= 6 ? 6 : scaled <= 8 ? 8 : 10;
+  let value = Math.max(2, Math.ceil(step * power));
+  if (value % 2 === 1) value += 1;
+  return value;
+}
+
+function activitySlice() {
+  const {entries, range, activeMonth} = activityState;
+  if (activeMonth) return entries.filter(item => item.monthKey === activeMonth);
+  if (range >= entries.length) return entries;
+  return entries.slice(entries.length - range);
+}
+
+function syncActivityControls() {
+  const panel = $('calendar-panel');
+  const effectiveRange = activityState.activeMonth ? 30 : activityState.range;
+  panel.setAttribute('data-range', String(effectiveRange));
+  for (const r of [30, 90, 365]) {
+    const btn = $('activity-range-' + r);
+    if (btn) btn.setAttribute('aria-pressed', String(!activityState.activeMonth && activityState.range === r));
   }
+  const monthsRoot = $('activity-months');
+  for (const child of monthsRoot.children) {
+    child.setAttribute('aria-pressed', String(child.dataset.month === activityState.activeMonth));
+  }
+}
+
+function renderActivityTable(slice) {
+  const body = $('activity-table-body');
+  if (!body) return;
+  body.replaceChildren();
+  const nonZero = slice.filter(item => item.count > 0).reverse();
+  if (!nonZero.length) {
+    const row = node('tr');
+    const cell = node('td', msg('activityTableEmpty'));
+    cell.setAttribute('colspan', '2');
+    row.append(cell);
+    body.append(row);
+    return;
+  }
+  for (const item of nonZero) {
+    const row = node('tr');
+    if (item.index === activityState.selectedIndex) row.classList.add('selected');
+    row.append(
+      node('td', () => overviewFormats[language].day.format(item.date)),
+      node('td', msg('activityDayCount', item.count)),
+    );
+    body.append(row);
+  }
+}
+
+function renderActivityView() {
+  const plot = $('activity-days');
+  const xaxis = $('activity-xaxis');
+  const yaxis = $('activity-yaxis');
   const hideTooltip = () => { $('activity-tooltip').hidden = true; };
-  for (const [index, count] of daily_counts.entries()) {
-    // The server already resolved local calendar dates. Use UTC arithmetic to step over DST.
-    const date = new Date(firstDay);
-    date.setUTCDate(firstDay.getUTCDate() + index);
-    const weekday = (date.getUTCDay() + 6) % 7;
-    if (!week || weekday === 0) {
-      week = node('div', undefined, 'calendar-week');
-      plot.append(week);
+  hideTooltip();
+  plot.replaceChildren();
+  xaxis.replaceChildren();
+  syncActivityControls();
+
+  const slice = activitySlice();
+  if (!slice.length) return;
+
+  const sliceTotal = slice.reduce((sum, item) => sum + item.count, 0);
+  const maxCount = slice.reduce((max, item) => Math.max(max, item.count), 0);
+  const ceiling = niceActivityCeiling(maxCount);
+  const midTick = ceiling % 2 === 0 ? String(ceiling / 2) : String(Math.round(ceiling / 2));
+
+  yaxis.replaceChildren(node('span', String(ceiling)), node('span', midTick), node('span', '0'));
+
+  if (activityState.activeMonth) {
+    const monthMeta = activityState.months.find(m => m.key === activityState.activeMonth);
+    setText($('activity-scope-hint'), msg('activityScopeMonth', () => overviewFormats[language].yearMonth.format(monthMeta.date), sliceTotal));
+  } else {
+    setText($('activity-scope-hint'), msg('activityScopeDays', slice.length, sliceTotal));
+  }
+
+  const cells = [];
+  let currentCell = null;
+  function selectDay(cell, item) {
+    if (currentCell) {
+      currentCell.tabIndex = -1;
+      currentCell.classList.remove('selected');
     }
-    if (date.getUTCDate() === 1 || (index === 0 && date.getUTCDate() <= 14)) {
-      const month = node('span', () => overviewFormats[language].month.format(date), 'calendar-month');
-      month.style.gridRow = '1';
-      week.append(month);
+    currentCell = cell;
+    activityState.selectedIndex = item.index;
+    cell.tabIndex = 0;
+    cell.classList.add('selected');
+    setText($('day-detail'), item.label);
+    if (activityState.tableOpen) renderActivityTable(slice);
+  }
+
+  const tickIndices = new Set();
+  if (slice.length > 60) {
+    for (const [i, item] of slice.entries()) {
+      if (item.date.getUTCDate() === 1 || (i === 0 && item.date.getUTCDate() <= 14)) tickIndices.add(i);
     }
-    const level = count >= 10 ? 4 : count >= 5 ? 3 : count >= 2 ? 2 : count > 0 ? 1 : 0;
-    const label = msg('activityDay', () => overviewFormats[language].day.format(date), count);
-    const cell = button('', () => selectDay(cell, label), 'heat-day heat-' + level);
-    cell.style.gridRow = String(weekday + 2);
+  } else {
+    const step = slice.length <= 16 ? 3 : slice.length <= 35 ? 5 : 10;
+    for (let i = 0; i < slice.length; i += step) tickIndices.add(i);
+    tickIndices.add(slice.length - 1);
+  }
+
+  let selectedCell = null;
+  let latestWriteCell = null;
+  for (const [i, item] of slice.entries()) {
+    const {date, count, level, label} = item;
+    const cell = button('', () => selectDay(cell, item), 'activity-bar heat-' + level);
+    const stem = node('span', undefined, 'activity-stem');
+    const ratio = count > 0 ? Math.max(0.08, Math.min(1, count / ceiling)) : 0;
+    stem.style.height = count > 0 ? Math.round(ratio * 100) + '%' : '2px';
+    cell.append(stem);
     cell.tabIndex = -1;
     setText(cell, label, 'aria-label');
     cell.onmouseenter = () => showActivityTooltip(cell, date, count);
@@ -3188,24 +3368,121 @@ function renderActivity({start_date, daily_counts}) {
     };
     cell.onblur = hideTooltip;
     cell.onkeydown = event => {
-      // Columns are weeks. Move vertically by day and horizontally by week.
-      const moves = {ArrowUp:-1, ArrowDown:1, ArrowLeft:-7, ArrowRight:7, Home:-index, End:daily_counts.length-1-index};
+      const moves = {ArrowLeft:-1, ArrowRight:1, ArrowUp:-7, ArrowDown:7, Home:-i, End:slice.length - 1 - i};
       if (event.key === 'Escape') hideTooltip();
       if (!Object.hasOwn(moves, event.key)) return;
       event.preventDefault();
-      cells[Math.max(0, Math.min(cells.length - 1, index + moves[event.key]))].focus();
+      cells[Math.max(0, Math.min(cells.length - 1, i + moves[event.key]))].focus();
     };
     cells.push(cell);
-    week.append(cell);
-    if (count > 0) latestWrite = cell;
+    plot.append(cell);
+    if (item.index === activityState.selectedIndex) selectedCell = cell;
+    if (count > 0) latestWriteCell = cell;
+
+    if (tickIndices.has(i)) {
+      const pct = slice.length === 1 ? 50 : ((i + 0.5) / slice.length) * 100;
+      const formatTick = slice.length > 60
+        ? () => overviewFormats[language].month.format(date)
+        : () => overviewFormats[language].monthDay.format(date);
+      const cls = 'activity-tick' + (pct < 4 ? ' edge-start' : pct > 94 ? ' edge-end' : '');
+      const tick = node('span', formatTick, cls);
+      tick.style.left = pct.toFixed(2) + '%';
+      xaxis.append(tick);
+    }
   }
-  const selected = latestWrite || cells.at(-1);
-  selected.onclick();
-  setText($('activity-total'), msg('activityTotal', daily_counts.reduce((sum, count) => sum + count, 0)));
-  $('calendar-panel').hidden = false;
+
+  const initial = selectedCell || latestWriteCell || cells.at(-1);
+  if (initial) initial.onclick();
+  if (activityState.tableOpen) renderActivityTable(slice);
+
   const scroll = $('calendar-scroll');
   scroll.scrollLeft = scroll.scrollWidth;
   scroll.onscroll = hideTooltip;
+}
+
+function renderActivity({start_date, daily_counts}) {
+  const firstDay = new Date(start_date + 'T00:00:00Z');
+  const entries = [];
+  const monthMap = new Map();
+  let totalCount = 0;
+  let activeDays = 0;
+  let peak = null;
+
+  for (const [index, count] of daily_counts.entries()) {
+    // The server already resolved local calendar dates. Use UTC arithmetic to step over DST.
+    const date = new Date(firstDay);
+    date.setUTCDate(firstDay.getUTCDate() + index);
+    const level = count >= 10 ? 4 : count >= 5 ? 3 : count >= 2 ? 2 : count > 0 ? 1 : 0;
+    const label = msg('activityDay', () => overviewFormats[language].day.format(date), count);
+    const monthKey = date.getUTCFullYear() + '-' + String(date.getUTCMonth() + 1).padStart(2, '0');
+    entries.push({index, date, count, level, label, monthKey});
+    totalCount += count;
+    if (count > 0) activeDays++;
+    if (count > 0 && (!peak || count >= peak.count)) peak = {count, date};
+    if (!monthMap.has(monthKey)) {
+      monthMap.set(monthKey, {key: monthKey, date: new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)), count: 0});
+    }
+    monthMap.get(monthKey).count += count;
+  }
+
+  const months = [...monthMap.values()];
+  const maxMonthCount = months.reduce((m, item) => Math.max(m, item.count), 0);
+  activityState.entries = entries;
+  activityState.months = months;
+  activityState.range = 365;
+  activityState.activeMonth = null;
+  activityState.selectedIndex = -1;
+
+  setText($('activity-total'), msg('activityTotal', totalCount));
+  setText($('activity-active-days'), msg('activityActiveDays', activeDays));
+  setText($('activity-peak'), peak
+    ? msg('activityPeak', peak.count, () => overviewFormats[language].monthDay.format(peak.date))
+    : msg('activityPeakNone'));
+
+  const monthsRoot = $('activity-months');
+  monthsRoot.replaceChildren();
+  for (const month of months) {
+    const btn = button('', () => {
+      activityState.activeMonth = activityState.activeMonth === month.key ? null : month.key;
+      activityState.selectedIndex = -1;
+      renderActivityView();
+    }, 'activity-month-btn');
+    btn.dataset.month = month.key;
+    btn.setAttribute('aria-pressed', 'false');
+    const top = node('span', undefined, 'activity-month-top');
+    top.append(
+      node('span', () => overviewFormats[language].month.format(month.date), 'activity-month-name'),
+      node('span', String(month.count), 'activity-month-val'),
+    );
+    const track = node('span', undefined, 'activity-month-track');
+    const fill = node('span', undefined, 'activity-month-fill');
+    fill.style.width = maxMonthCount > 0 ? Math.round((month.count / maxMonthCount) * 100) + '%' : '0%';
+    track.append(fill);
+    btn.append(top, track);
+    monthsRoot.append(btn);
+  }
+
+  $('calendar-panel').hidden = false;
+  renderActivityView();
+}
+
+for (const range of [30, 90, 365]) {
+  const btn = $('activity-range-' + range);
+  if (btn) btn.onclick = () => {
+    activityState.activeMonth = null;
+    activityState.range = range;
+    activityState.selectedIndex = -1;
+    renderActivityView();
+  };
+}
+if ($('activity-table-toggle')) {
+  $('activity-table-toggle').onclick = () => {
+    activityState.tableOpen = !activityState.tableOpen;
+    $('activity-table-wrap').hidden = !activityState.tableOpen;
+    $('activity-table-toggle').setAttribute('aria-expanded', String(activityState.tableOpen));
+    setText($('activity-table-toggle'), msg(activityState.tableOpen ? 'activityTableHide' : 'activityTableShow'));
+    if (activityState.tableOpen) renderActivityTable(activitySlice());
+  };
 }
 
 const sourceIconNames = new Map([
@@ -3422,7 +3699,20 @@ async function loadOverview() {
   for (const id of ['all', ...overviewStates, 'sources']) setText($('stat-' + id), '—');
   $('calendar-panel').hidden = true;
   $('activity-tooltip').hidden = true;
+  $('activity-table-wrap').hidden = true;
+  activityState.tableOpen = false;
+  if ($('activity-table-toggle')) {
+    $('activity-table-toggle').setAttribute('aria-expanded', 'false');
+    setText($('activity-table-toggle'), msg('activityTableShow'));
+  }
   $('activity-days').replaceChildren();
+  $('activity-xaxis').replaceChildren();
+  $('activity-months').replaceChildren();
+  $('activity-table-body').replaceChildren();
+  setText($('activity-total'), '');
+  setText($('activity-active-days'), '');
+  setText($('activity-peak'), '');
+  setText($('activity-scope-hint'), '');
   setText($('day-detail'), '');
   setText($('activity-loading'), msg('loadingOverview'));
   $('overview-sources').replaceChildren();

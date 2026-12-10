@@ -709,9 +709,12 @@ async function overviewCountsAndFailure(){
   assert.equal(page.get('stat-active').textContent,'180');assert.equal(page.get('stat-sources').textContent,'3');
   assert.equal(page.get('stat-forgotten').textContent,'5');assert.equal(page.get('stat-superseded').textContent,'12');assert.equal(page.get('stat-archived').textContent,'3');
   assert.equal(page.get('activity-total').textContent,'近一年新增 13 条');
-  const cells=page.get('activity-days').children.flatMap(week=>week.children.filter(el=>el.tag==='button'));
-  assert.equal(cells.length,365);assert.equal(cells[0].style.gridRow,'7'); // Saturday
+  assert.equal(page.get('activity-active-days').textContent,'活跃 2 天');
+  assert.match(page.get('activity-peak').textContent,/峰值 10 条/);
+  const cells=page.get('activity-days').children.filter(el=>el.tag==='button');
+  assert.equal(cells.length,365);
   assert.ok(cells[0].className.includes('heat-2'));assert.ok(cells.at(-1).className.includes('heat-4'));
+  assert.equal(cells.at(-1).children[0].style.height,'100%');
   assert.equal(cells.at(-1).tabIndex,0);
   assert.match(page.get('day-detail').textContent,/2024年3月2日 · 10 条/);
   cells[0].onmouseenter();
@@ -725,6 +728,21 @@ async function overviewCountsAndFailure(){
   assert.match(page.get('day-detail').textContent,/2023年3月4日 · 3 条/);
   cells[0].onblur();
   cells.at(-1).onclick();
+  // Time-range switching, month focusing, and table-view toggle
+  page.get('activity-range-30').onclick();
+  assert.equal(page.get('activity-days').children.length,30);
+  assert.equal(page.get('activity-range-30')['aria-pressed'],'true');
+  page.get('activity-months').children[0].onclick();
+  assert.equal(page.get('activity-months').children[0]['aria-pressed'],'true');
+  assert.ok(page.get('activity-days').children.length<=31&&page.get('activity-days').children.length>=28);
+  page.get('activity-range-365').onclick();
+  assert.equal(page.get('activity-days').children.length,365);
+  assert.equal(page.get('activity-table-wrap').hidden,true);
+  page.get('activity-table-toggle').onclick();
+  assert.equal(page.get('activity-table-wrap').hidden,false);
+  assert.equal(page.get('activity-table-body').children.length,2);
+  page.get('activity-table-toggle').onclick();
+  assert.equal(page.get('activity-table-wrap').hidden,true);
   const sources=page.get('overview-sources').children;
   assert.match(sources[0].textContent,/Claude_Code144 条 · 80%/);
   assert.match(sources[1].textContent,/未标注来源35 条/);
