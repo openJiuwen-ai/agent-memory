@@ -299,3 +299,15 @@ def test_zero_overlap_does_not_duplicate_boundary_text():
 
     assert all(c.token_count <= 20 for c in chunks)
     assert "".join(c.text for c in chunks) == text
+
+
+def test_merge_small_does_not_exceed_chunk_size() -> None:
+    """A separator split plus a small tail must not be merged past the cap."""
+    chunker = _make_chunker(chunk_size=100, overlap=0, min_chunk=10)
+    text = "a" * 98 + "。" + "b" * 5
+
+    chunks = chunker.chunk(text)
+
+    assert chunks
+    assert all(len(chunk.text) <= 100 for chunk in chunks)
+    assert all(chunk.token_count <= 100 for chunk in chunks)

@@ -219,9 +219,14 @@ class RecursiveChunker(Chunker):
         merged: list[_Split] = [splits[0]]
 
         for s in splits[1:]:
-            if len(s.text) < self._min_chunk and merged:
-                # 合并到前一个
-                prev = merged[-1]
+            prev = merged[-1] if merged else None
+            if (
+                len(s.text) < self._min_chunk
+                and prev is not None
+                and len(prev.text) + len(s.text) <= self._chunk_size
+            ):
+                # 只在不突破 chunk_size 时合并；否则保留为独立片段，
+                # 由 _build_chunks 正常分组，避免 min_chunk 把结果撑过上限。
                 merged[-1] = _Split(text=prev.text + s.text, start=prev.start, end=s.end)
             else:
                 merged.append(s)
