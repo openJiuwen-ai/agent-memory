@@ -1,0 +1,73 @@
+name: MariaDB and MySQL storage contracts
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/mariadb.yml"
+      - "jiuwen_memory/storage/**"
+      - "jiuwen_memory/common/type_def/**"
+      - "tests/**/storage/**"
+      - "pyproject.toml"
+      - "scripts/mariadb*"
+      - "scripts/mysql_kv_schema.sql"
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { dialect: mariadb, version: "10.11", suite: mysql_kv }
+          - { dialect: mariadb, version: "11.8", suite: mysql_kv }
+          - { dialect: mysql, version: "8.4", suite: mysql_kv }
+          - { dialect: mariadb, version: "11.7.2", suite: mariadb_vector }
+          - { dialect: mariadb, version: "11.8.8", suite: mariadb_vector }
+          - { dialect: mariadb, version: "11.8.10", suite: mariadb_vector }
+    services:
+      database:
+        image: ${{ matrix.dialect }}:${{ matrix.version }}
+        env:
+          MYSQL_DATABASE: memory_it
+          MYSQL_USER: it_user
+          MYSQL_PASSWORD: it_pw
+          MYSQL_ROOT_PASSWORD: root_it
+          MYSQL_ROOT_HOST: "%"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="${{ matrix.dialect == 'mysql' && 'mysqladmin --protocol=TCP -h127.0.0.1 -uit_user -pit_pw status' || 'healthcheck.sh --connect --innodb_initialized' }}"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -e ".[dev]" "PyMySQL[rsa]>=1.2.4"
+      - run: >-
+          python -m pytest tests/integration/storage/test_${{ matrix.suite }}_integration.py
+          ${{ matrix.suite == 'mysql_kv' && 'tests/integration/storage/test_kv_backend_contract.py' || '' }}
+        env:
+          KV_TEST_DIALECT: ${{ matrix.dialect }}
+          MARIADB_TEST_DSN: ${{ matrix.dialect }}://it_user:it_pw@127.0.0.1:3306/memory_it
+          MARIADB_TEST_ADMIN_DSN: ${{ matrix.dialect }}://root:root_it@127.0.0.1:3306/memory_it
+      - name: Check folded MySQL database and table names
+        if: matrix.dialect == 'mysql'
+        shell: bash
+        run: |
+          image="mysql:${{ matrix.version }}"
+          db=$(docker run -d -p 127.0.0.1::3306 -e MYSQL_DATABASE=memory_it \
+            -e MYSQL_USER=it_user -e MYSQL_PASSWORD=it_pw -e MYSQL_ROOT_PASSWORD=root_it \
+            "$image" --lower-case-table-names=1)
+          trap 'docker rm -f "$db" >/dev/null' EXIT
+          for attempt in {1..60}; do
+            if mode=$(docker exec "$db" mysql --protocol=TCP -h127.0.0.1 -uit_user -pit_pw \
+              -Nse 'SELECT @@lower_case_table_names' 2>/dev/null); then
+              break
+            fi
+            sleep 2
+          done
+          [[ "$mode" == 1 ]]
+          address=$(docker port "$db" 3306/tcp)
+          KV_TEST_DIALECT=mysql MARIADB_TEST_DSN="mysql://it_user:it_pw@$address/memory_it" \
+            python -m pytest tests/integration/storage/test_mysql_kv_integration.py \
+              -k test_table_names_respect_server_case_mode

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from jiuwen_memory.common.errors import (
@@ -219,8 +220,13 @@ class ShardRoutedVectorStore(VectorStore):
                 store.insert_for_relocation(scope, [record])
             except ConflictError:
                 existing = store.get_for_relocation(scope, [record.id])
-                if existing and existing[0] == record:
-                    continue
+                if existing:
+                    stored = existing[0]
+                    same_vector_record = (stored.id, stored.vector) == (record.id, record.vector)
+                    if same_vector_record and json.dumps(
+                        stored.metadata, sort_keys=True,
+                    ) == json.dumps(record.metadata, sort_keys=True):
+                        continue
                 raise
 
     def relocate_unit(
