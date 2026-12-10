@@ -93,6 +93,8 @@ class _AuthorizedStoreProxy:
             "supports_compare_and_swap",
             "score_higher_is_better",
             "similarity_metric",
+            "supports_shared_records",
+            "supports_remaining_ttl",
         }:
             return member
 
@@ -108,7 +110,8 @@ class _AuthorizedStoreProxy:
 
         def authorized(*args: Any, **kwargs: Any) -> Any:
             access = kwargs.pop("access", None)
-            scope = args[0] if args and isinstance(args[0], Scope) else Scope()
+            candidate = args[0] if args else kwargs.get("scope")
+            scope = candidate if isinstance(candidate, Scope) else Scope()
             for action in _actions_for_store_method(name, args, kwargs):
                 self._security.authorize(access, scope, action, self._resource)
             return member(*args, **kwargs)
@@ -154,6 +157,13 @@ def _action_for_store_method(
         return StorageAction.UPDATE
     if name == "insert":
         return StorageAction.ADD
+    if name == "compare_and_swap":
+        fields = kwargs or {}
+        expected = args[2] if len(args) > 2 else fields.get("expected")
+        value = args[3] if len(args) > 3 else fields.get("value")
+        if expected is None:
+            return StorageAction.GET if value is None else StorageAction.ADD
+        return StorageAction.DELETE if value is None else StorageAction.UPDATE
     if name == "compare_exchange":
         replacement = args[3] if len(args) > 3 else (kwargs or {}).get("replacement")
         return StorageAction.DELETE if replacement is None else StorageAction.UPDATE
@@ -170,7 +180,7 @@ def _action_for_store_method(
     if name in {"search", "search_batch", "recall", "seed_ids", "incident_edges", "locate"}:
         return StorageAction.SEARCH
     if name in {
-        "get", "mget", "exists", "scan", "list", "stat",
+        "get", "mget", "exists", "remaining_ttl", "scan", "list", "stat",
         "profile_input_high_watermark", "profile_input_owner_scopes", "profile_input_page",
         "consolidation_vectors", "consolidation_members", "consolidation_cluster_revision",
         "summary_headers",

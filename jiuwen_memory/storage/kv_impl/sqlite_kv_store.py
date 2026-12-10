@@ -21,10 +21,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from jiuwen_memory.common.errors import ConflictError, NotFoundError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import MEMORY_KEY_PREFIX, FilterExpr, Scope
+from jiuwen_memory.storage._support import wrap_backend
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.capability import StoreCapability
 from jiuwen_memory.storage.kv import KvProducer, KVStore
@@ -69,7 +71,7 @@ class SQLiteKVStore(KVStore):
 
     @property
     def persistent_atomic_records(self) -> bool:
-        return self._config_source is None and self._fallback_db_path != ":memory:"
+        return self._config_source is None and self.resource_descriptor() is not None
 
     def claim_single_writer(self, namespace: str) -> None:
         import hashlib
@@ -104,10 +106,10 @@ class SQLiteKVStore(KVStore):
         return type(self).__name__, path or None
 
     def coordination_key(self) -> tuple[str, str | int]:
-        path = self._resolved_db_path()
-        if path in ("", ":memory:"):
+        descriptor = self.resource_descriptor()
+        if descriptor is None:
             return super().coordination_key()
-        return ("sqlite", str(Path(path).resolve()))
+        return ("sqlite", descriptor.removeprefix("sqlite://"))
 
     @contextmanager
     def bind_coordination(self, key: tuple[str, str | int]) -> Iterator[None]:
@@ -124,7 +126,16 @@ class SQLiteKVStore(KVStore):
     def resource_descriptor(self) -> str | None:
         path = self._resolved_db_path()
         if not path or path == ":memory:":
-            return None  # 进程内数据库没有跨重启稳定身份
+            return None
+        if str(path).startswith("file:"):
+            uri = urlsplit(str(path))
+            options = parse_qs(uri.query)
+            if (
+                unquote(uri.path) in ("", ":memory:")
+                or "memory" in options.get("mode", [])
+                or "memdb" in options.get("vfs", [])
+            ):
+                return None
         return f"sqlite://{Path(path).expanduser().resolve()}"
 
     def store_type(self) -> StoreType:
@@ -152,8 +163,8 @@ class SQLiteKVStore(KVStore):
         return True
 
     def compare_and_swap(self, scope, key, expected, value) -> bool:
-        from jiuwen_memory.storage._support import wrap_backend
-
+        if expected is None and value is None:
+            return self.remaining_ttl(scope, key) is None
         with self._lock, wrap_backend("sqlite conditional update"):
             conn = self._ensure_conn()
             conn.execute("BEGIN IMMEDIATE")
@@ -290,40 +301,34 @@ class SQLiteKVStore(KVStore):
             )
 
     @contextmanager
-    def _write_transaction(self):
+    def _write_transaction(self) -> Iterator[sqlite3.Connection]:
         """Caller holds the instance lock; acquire SQLite's writer before checking state."""
-        connection = self._ensure_conn()
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            yield connection
-            connection.commit()
-        except BaseException:
-            connection.rollback()
-            raise
+        with wrap_backend("sqlite write transaction"):
+            connection = self._ensure_conn()
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield connection
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
 
     def update(self, scope: Scope, key: str, value: bytes, ttl: float = 0.0) -> None:
-        with self._lock:
-            self._ensure_conn()
-            if self._live_value(scope, key) is None:
-                raise NotFoundError("kv", key)
-            conn = self._require_conn()
-            conn.execute(
-                'INSERT OR REPLACE INTO kv (org,space,"user",agent,session,key,value,expires_at) '
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    scope.org,
-                    scope.space,
-                    scope.user,
-                    scope.agent,
-                    scope.session,
-                    key,
-                    value,
-                    self._expiry(ttl),
-                ),
+        with self._lock, self._write_transaction() as conn:
+            # Sample expiry only after acquiring the cross-connection writer lock.
+            now = time.time()
+            cursor = conn.execute(
+                'UPDATE kv SET value=?, expires_at=? '
+                'WHERE org=? AND space=? AND "user"=? AND agent=? AND session=? '
+                'AND key=? AND (expires_at IS NULL OR expires_at>?)',
+                (value, now + ttl if ttl else None, scope.org, scope.space,
+                 scope.user, scope.agent, scope.session, key, now),
             )
+            if cursor.rowcount != 1:
+                raise NotFoundError("kv", key)
 
     def delete(self, scope: Scope, key: str) -> None:
-        with self._lock:
+        with self._lock, wrap_backend("sqlite delete"):
             conn = self._ensure_conn()
             conn.execute(
                 'DELETE FROM kv WHERE org=? AND space=? AND "user"=? '
@@ -332,7 +337,7 @@ class SQLiteKVStore(KVStore):
             )
 
     def get(self, scope: Scope, key: str) -> bytes:
-        with self._lock:
+        with self._lock, wrap_backend("sqlite get"):
             self._ensure_conn()
             value = self._live_value(scope, key)
         if value is None:
@@ -365,19 +370,22 @@ class SQLiteKVStore(KVStore):
         return out
 
     def exists(self, scope: Scope, key: str) -> bool:
-        with self._lock:
+        with self._lock, wrap_backend("sqlite exists"):
             self._ensure_conn()
             return self._live_value(scope, key) is not None
 
+    def supports_remaining_ttl(self) -> bool:
+        return True
+
     def remaining_ttl(self, scope: Scope, key: str) -> float | None:
-        now = time.time()
-        with self._lock:
+        with self._lock, wrap_backend("sqlite remaining TTL"):
             conn = self._ensure_conn()
             row = conn.execute(
                 'SELECT expires_at FROM kv WHERE org=? AND space=? AND "user"=? '
                 "AND agent=? AND session=? AND key=?",
                 (scope.org, scope.space, scope.user, scope.agent, scope.session, key),
             ).fetchone()
+            now = time.time()
         if row is None:
             return None
         if row[0] is None:
@@ -475,11 +483,15 @@ class SQLiteKVStore(KVStore):
             self._conn_path = None
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        connection = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        try:
+            self._migrate_schema(connection)
+        except BaseException:
+            connection.close()
+            raise
+        self._conn = connection
         self._conn_path = path
-        self._conn.execute(_SCHEMA)
-        self._migrate_schema(self._conn)
-        return self._conn
+        return connection
 
     def _require_conn(self) -> sqlite3.Connection:
         """返回已打开连接；调用方须已持锁且刚调用过 ``_ensure_conn``。"""
@@ -492,7 +504,10 @@ class SQLiteKVStore(KVStore):
         columns = {
             row[1] for row in conn.execute("PRAGMA table_info(kv)").fetchall()
         }
-        if not columns or "space" in columns:
+        if not columns:
+            conn.execute(_SCHEMA)
+            return
+        if "space" in columns:
             return
         conn.execute("ALTER TABLE kv RENAME TO kv_legacy")
         conn.execute(_SCHEMA)

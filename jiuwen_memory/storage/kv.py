@@ -171,6 +171,14 @@ class KVStore(BaseStore):
         """Fixed durable namespace with atomic single-record replacement (not CAS)."""
         return False
 
+    def supports_shared_records(self) -> bool:
+        """Whether independent processes can address records on the same configured resource.
+
+        An external KV can override this when it has no durable resource descriptor.
+        Deployment must still point all replicas at the same physical resource.
+        """
+        return self.resource_descriptor() is not None or self.persistent_atomic_records
+
     def claim_single_writer(self, namespace: str) -> None:
         """Hold an exclusive management writer claim until store.close(); fail if unsupported."""
         raise UnsupportedCapabilityError(
@@ -257,6 +265,10 @@ class KVStore(BaseStore):
         extensions: dict[str, str] | None = None,
     ) -> KVMemoryListResult:
         """查询 ``scope`` 下的 MemoryUnit，返回当前页条目和分页前匹配总数。"""
+
+    def supports_remaining_ttl(self) -> bool:
+        """Whether a None result from remaining_ttl means missing/expired, not unsupported."""
+        return False
 
     def remaining_ttl(self, scope: Scope, key: str) -> float | None:
         """返回 key 的剩余 TTL（秒），契约见下；默认实现不声明该能力。

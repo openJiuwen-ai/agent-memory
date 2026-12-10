@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from jiuwen_memory.common.ingest_cancellation import IngestCancelled, ingest_before_memory_commit
 from jiuwen_memory.common.llm.base import LLM
 from jiuwen_memory.common.type_def import (
     MemoryUnit,
@@ -235,6 +236,40 @@ def test_edited_profile_does_not_block_another_scope(tmp_path, axis) -> None:
     else:
         assert "other" in result.created_ids
     assert domain.get(_SCOPE, ["old"])[0].lifecycle.value == "superseded"
+
+
+def test_grouped_commit_finishes_and_returns_ids_after_late_ingest_cancel() -> None:
+    from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+
+    kv = InMemoryKVStore()
+    source = _unit("source", "two facts")
+    derived = [
+        _unit("first", "first independent fact", provenance=[source.id]),
+        _unit("second", "second independent fact", provenance=[source.id]),
+    ]
+    cancel_requested = False
+
+    class CommitThenCancel(ForwardIndexBuilder):
+        def build(self, units, *, mode=None):
+            nonlocal cancel_requested
+            super().build(units)
+            if any(unit.id == "first" for unit in units):
+                cancel_requested = True
+
+    def check_before_write():
+        if cancel_requested:
+            raise IngestCancelled("cancelled during commit")
+
+    evolver = _evolver(
+        kv, derived=derived, hits={}, builder=CommitThenCancel(make_storage(kv=kv)),
+    )
+    token = ingest_before_memory_commit.set(check_before_write)
+    try:
+        result = evolver.evolve_grouped([source])
+    finally:
+        ingest_before_memory_commit.reset(token)
+    assert cancel_requested
+    assert result.result.created_ids == ["first", "second"]
 
 
 def test_sources_cover_add_and_update() -> None:

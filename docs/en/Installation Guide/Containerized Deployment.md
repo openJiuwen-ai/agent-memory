@@ -268,6 +268,12 @@ Before deployment on a shared network or in production, at least:
   `deployment.multi_instance=true`. The in-process `memory` lock only protects a single
   instance, and assembly rejects "multi-instance declared with the memory lock"; if the lock
   backend is unavailable, infer writes fail closed instead of silently skipping the lock;
+- **replicated asynchronous ingest**: point every replica at the same task KV with atomic
+  conditional writes and TTL, then verify submission, status, and cancellation. If Dreaming
+  is enabled, configure its cross-instance lock and standby mode. Before enabling the shared
+  ingest protocol, upgrading, or rolling back, stop admission, drain active queues, and confirm
+  durable terminal results before replacing replicas. Process exit and a successful `/healthz`
+  response do not confirm that ingest drained;
 - **merged extraction** is enabled by default (`deployment.merge_extract`, default `true`):
   infer writes in the same `(scope, stream_id)` batch are extracted in one call. To match
   per-item extraction exactly, set it to `false` in the deployment config, or pass

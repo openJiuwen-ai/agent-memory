@@ -1,6 +1,7 @@
 """Task-local cooperative cancellation shared by ingest orchestration and model plugins."""
 
 import time
+from collections.abc import Callable
 from contextvars import ContextVar
 from threading import Event
 
@@ -10,6 +11,9 @@ class IngestCancelled(Exception):
 
 
 ingest_cancel_signal: ContextVar[Event | None] = ContextVar("ingest_cancel_signal", default=None)
+ingest_before_memory_commit: ContextVar[Callable[[], None] | None] = ContextVar(
+    "ingest_before_memory_commit", default=None,
+)
 
 
 def check_ingest_cancelled() -> None:

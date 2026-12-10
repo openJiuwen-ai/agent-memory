@@ -271,17 +271,20 @@ class InMemoryKVStore(KVStore, ConditionalKV):
                     out[key] = value
         return out
 
+    def supports_remaining_ttl(self) -> bool:
+        return True
+
     def remaining_ttl(self, scope: Scope, key: str) -> float | None:
         sk = _skey(scope)
         with self._lock:
-            value = self._live(sk, key)
-            if value is None:
+            entry = self._data.get(sk, {}).get(key)
+            if entry is None:
                 return None
-            _, expires_at = self._data[sk][key]
-        if expires_at is None:
-            return 0.0
-        remaining = expires_at - time.time()
-        return remaining if remaining > 0 else None
+            _, expires_at = entry
+            if expires_at is None:
+                return 0.0
+            remaining = expires_at - time.time()
+            return remaining if remaining > 0 else None
 
     def now(self) -> float:
         return time.time()

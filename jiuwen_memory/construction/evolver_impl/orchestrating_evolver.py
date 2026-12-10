@@ -42,7 +42,11 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.experience import UtilityStore
-from jiuwen_memory.common.ingest_cancellation import IngestCancelled, check_ingest_cancelled
+from jiuwen_memory.common.ingest_cancellation import (
+    IngestCancelled,
+    check_ingest_cancelled,
+    ingest_before_memory_commit,
+)
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
 from jiuwen_memory.common.log import (
     get_logger,
@@ -200,6 +204,9 @@ _GROUPED_SOURCES: ContextVar[dict[str, list[str]] | None] = ContextVar(
 def _mark_persist_started() -> None:
     """标记本批已有派生记忆进入落盘阶段；此前失败才可安全重放。"""
     flag = _PERSIST_STARTED.get()
+    before_commit = ingest_before_memory_commit.get()
+    if before_commit is not None and (flag is None or not flag[0]):
+        before_commit()
     if flag is not None:
         flag[0] = True
 

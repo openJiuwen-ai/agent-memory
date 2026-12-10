@@ -1091,3 +1091,80 @@ def test_authorized_kv_proxy_maps_compare_exchange_to_update_and_delete() -> Non
     assert proxy_kv.compare_exchange(scope, "/memory/u1", b"v2", None) is True
     assert security.recorded == [StorageAction.UPDATE, StorageAction.DELETE]
     assert kv.exists(scope, "/memory/u1") is False
+
+
+def test_ingest_uses_only_tenant_crud_permissions():
+    from threading import Event
+
+    from jiuwen_memory.control.job_impl.ingest_job import InProcessIngestJobController
+
+    target = Scope(org="tenant", space="team", user="alice")
+    started, finish = Event(), Event()
+
+    class TenantPolicy(StorageSecurity):
+        def authorize(self, access, scope, action, resource):
+            if scope != target or action is StorageAction.ADMIN:
+                raise PermissionDeniedError(f"{scope.org}: {action.value}")
+
+    store = make_storage(kv=InMemoryKVStore(), security=TenantPolicy()).kv()
+    controller = InProcessIngestJobController(kv=store)
+
+    def work():
+        started.set()
+        assert finish.wait(5)
+        return []
+
+    try:
+        job = controller.submit(scope=target, payload_id="p", source_ref="s", task=work).job
+        assert started.wait(5)
+        assert controller.status(job.id, scope=target).status == "running"
+        controller.cancel(job.id, scope=target)
+    finally:
+        finish.set()
+        controller.close()
+    assert controller.status(job.id, scope=target).status == "cancelled"
+
+
+def test_authorized_kv_cas_classifies_conditional_crud():
+    scope = Scope(org="tenant", user="a")
+    operations = []
+
+    class Recorder(StorageSecurity):
+        def authorize(self, access, actual, action, resource):
+            assert actual == scope
+            operations.append(action)
+
+    store = make_storage(kv=InMemoryKVStore(), security=Recorder()).kv()
+    for expected, value in [(None, b"a"), (b"a", b"b"), (b"b", None), (None, None)]:
+        assert store.compare_and_swap(scope=scope, key="claim", expected=expected, value=value)
+    assert operations == [StorageAction.ADD, StorageAction.UPDATE, StorageAction.DELETE,
+                          StorageAction.GET]
+
+
+def test_ingest_race_loser_reuses_winner_when_cleanup_denied(monkeypatch):
+    from jiuwen_memory.control.job_impl.ingest_job import InProcessIngestJobController
+
+    class DenyDelete(StorageSecurity):
+        def authorize(self, access, scope, action, resource):
+            if action is StorageAction.DELETE:
+                raise PermissionDeniedError(action.value)
+
+    kv = make_storage(kv=InMemoryKVStore(), security=DenyDelete()).kv()
+    winner = InProcessIngestJobController(kv=kv)
+    loser = InProcessIngestJobController(kv=kv)
+    args = dict(scope=Scope(org="tenant", user="alice"), payload_id="p", source_ref="s")
+    claim = loser._shared.claim
+    executions = []
+
+    def publish_winner(job, previous):
+        winner.submit(**args, task=lambda: executions.append("winner") or [])
+        return claim(job, previous)
+
+    monkeypatch.setattr(loser._shared, "claim", publish_winner)
+    try:
+        result = loser.submit(**args, task=lambda: executions.append("loser") or [])
+        assert result.reused
+    finally:
+        winner.close()
+        loser.close()
+    assert executions == ["winner"]

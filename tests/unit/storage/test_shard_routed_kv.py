@@ -446,9 +446,22 @@ def test_reserved_prefix_rejected() -> None:
         lambda: store.delete(SCOPE, key),
         lambda: store.get(SCOPE, key),
         lambda: store.exists(SCOPE, key),
+        lambda: store.remaining_ttl(SCOPE, key),
+        lambda: store.compare_and_swap(SCOPE, key, None, b"x"),
     ):
         with pytest.raises(ValidationError):
             operation()
+
+
+def test_shard_cas_cannot_bypass_memory_placement() -> None:
+    store, _, _ = make_store()
+    key = memory_key("u1")
+    value = dumps(unit("u1"))
+    with pytest.raises(ValidationError, match="sharded memory"):
+        store.compare_and_swap(SCOPE, key, None, value)
+    assert not store.exists(SCOPE, key)
+    store.insert(SCOPE, key, value)
+    assert store.get(SCOPE, key) == value
 
 
 def test_locator_partial_result() -> None:

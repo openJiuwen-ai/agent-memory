@@ -46,6 +46,8 @@ USER.md/MEMORY.md 单行正文变化时，可同步替换未显式编辑标题�
 
 ## 显式明文维护增量能力
 
+授权代理按 CAS 的预期值与新值选择存储动作。首次创建、覆写、删除与仅检查缺失分别要求 ADD、UPDATE、DELETE 和 GET。租约的剩余 TTL 查询使用目标 Scope 的 GET 权限。
+
 KVStore 增量提供非抽象 `compare_exchange(scope, key, expected, replacement) -> bool`：
 完整 Scope/key/value 原子匹配，保留原绝对到期时间；replacement=None 为比较删除。
 缺失、过期、变化返回 false，不创建记录。无法提供原子性时明确报不支持，禁止读后
@@ -404,8 +406,11 @@ class BaseStore(ABC):
 | `scan_prefix` | `(scope, prefix, *, limit) -> list[tuple[str, bytes]]` | 可选有界原始记录查询：同一完整 Scope 内按字面前缀匹配未过期键，最多读取 limit 条，不物化其余值；顺序不保证。非正上限返回空列表。未支持时明确拒绝 |
 | `scopes` | `() -> list[Scope]` | 枚举本存储中已用过的全部 scope |
 | `backend_info` | `() -> tuple[str, str \| None]` | 自描述当前生效的 KV 后端及可用的本地路径。默认使用实现类名。缺少可报告的单一本地路径时返回 `None`。该查询无需建立连接，返回值不含连接 URL 和凭据 |
+| `supports_shared_records` | `() -> bool` | 配置相同物理资源时，独立进程能否共享记录。缺省采用已有持久资源标识或持久原子记录声明；插件可显式覆盖。路由、加密与隐私包装沿用底层判断。部署仍需为各副本挂载同一文件或指定同一数据库。 |
 | `supports_compare_and_swap` | `() -> bool` | 可选原子条件写能力；默认 False，不增加第三方插件的必填抽象方法 |
 | `compare_and_swap` | `(scope, key, expected: bytes \| None, value: bytes \| None) -> bool` | 原子比较并替换；expected=None 表示不存在，value=None 表示删除；不匹配返回 False，后端失败抛异常 |
+| `supports_remaining_ttl` | `() -> bool` | 声明支持读取剩余 TTL，默认 False。读取受支持的键不清理过期记录 |
+| `remaining_ttl` | `(scope, key) -> float \| None` | 剩余 TTL（秒），永久记录返回 0.0，缺失或过期返回 None，默认未实现也返回 None |
 
 **ttl** 单位为秒（float），`0` 表示永不过期。
 
@@ -413,6 +418,13 @@ class BaseStore(ABC):
 TTL。未声明能力的后端拒绝调用，禁止用无锁 get/update 模拟原子性。加密包装层比较
 逻辑明文并在底层对原密文执行条件写，不得只比较明文后无条件覆盖。隐私业务 KV
 包装层拒绝对 `/memory/`、`/messages/` 使用此方法绕过正常保护流程；其他键透传。
+分片路由对透传键（如 `/ingest/*`）把共享记录能力、CAS、TTL 查询和协调绑定委托
+给 passthrough。CAS 拒绝 `/memory/` 和 `/__shard_placement/`。分片路由层的 TTL
+查询只覆盖透传键，搬迁仍通过实际分片存储读取记忆 TTL。
+任务库协调绑定固定本次操作实际使用的路由端口与 SQLite 数据库路径。切换任务存储后须重新装配。
+SQLite 在实例锁内完成 TTL 读取和过期判断，过期检查不发 DELETE；
+摄入相关的查询、存在性判断、删除与事务操作把 SQLite 驱动错误归一为 BackendError。
+SQLite 的缺失比较且无替换值只检查活跃记录，写锁内续租不恢复已过期记录。
 
 #### EncryptedKVStore（`kv_impl/encrypted_kv_store.py`）
 

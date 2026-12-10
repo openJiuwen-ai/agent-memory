@@ -1,4 +1,4 @@
-"""RoutingStoreManager/RoutingDomainStore：按 ``store_manager.active`` 动态选用（F02/Store拆分 F07）。"""
+"""RoutingStoreManager/RoutingDomainStore：按 ``store_manager.active`` 动态选用（F02/F07）。"""
 
 from __future__ import annotations
 
@@ -6,12 +6,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from jiuwen_memory.common.errors import ValidationError
+from jiuwen_memory.common.errors import BackendError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.type_def import MemoryUnit, Scope, Segment
 from jiuwen_memory.common.type_def.entity import EntityStoreFilters
 from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
 from jiuwen_memory.config.routing import ActiveRouter, RoutingStoreManager
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+from jiuwen_memory.storage.security import StorageAction, StorageSecurity
 from jiuwen_memory.storage.store_manager_impl import CompositeStoreManager
 from jiuwen_memory.storage.types import VectorQuery, VectorRecord
 from jiuwen_memory.storage.vector_impl.in_memory_vector_store import InMemoryVectorStore
@@ -94,6 +95,32 @@ def test_lazy_port_follows_active_after_construct_cache() -> None:
     assert instance_a.vector().get(_SCOPE, ["vb"]) == []
     hits = cached_vector.search(_SCOPE, VectorQuery(vector=[0.0, 1.0], top_k=1))
     assert hits and hits[0].id == "vb"
+
+
+def test_coordinated_kv_keeps_the_selected_authorized_port() -> None:
+    class DenyInserts(StorageSecurity):
+        def authorize(self, access, scope, action, resource):
+            if action is StorageAction.ADD:
+                raise PermissionDeniedError("insert denied")
+
+    a = CompositeStoreManager(kv=InMemoryKVStore())
+    b = CompositeStoreManager(kv=InMemoryKVStore(), security=DenyInserts())
+    cfg = DictConfigSource({"store_manager.active": "a"})
+    manager = RoutingStoreManager(_router({"a": a, "b": b}, cfg, default="a"))
+    cached_kv = manager.kv()
+    key = cached_kv.coordination_key()
+
+    with cached_kv.bind_coordination(key):
+        cfg.put("store_manager.active", "b")
+        cached_kv.insert(_SCOPE, "during", b"a")
+        assert cached_kv.coordination_key() == key
+
+    assert a.kv().get(_SCOPE, "during") == b"a"
+    assert not b.kv().exists(_SCOPE, "during")
+    with pytest.raises(PermissionDeniedError, match="insert denied"):
+        cached_kv.insert(_SCOPE, "after", b"b")
+    with pytest.raises(BackendError, match="store changed"), cached_kv.bind_coordination(key):
+        pytest.fail("stale coordination key was accepted")
 
 
 def test_capabilities_follow_active() -> None:

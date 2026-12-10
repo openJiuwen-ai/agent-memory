@@ -5,6 +5,7 @@ from contextvars import ContextVar
 
 from jiuwen_memory.common.errors import NotFoundError, ValidationError
 from jiuwen_memory.common.security.privacy.base import PrivacyProtection, privacy_operation
+from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.common.type_def.memory import MEMORY_KEY_PREFIX
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.common.type_def.raw import MESSAGES_KEY_PREFIX, messages_key
@@ -46,6 +47,9 @@ class PrivacyKVStore(KVStore):
 
     def release_single_writer(self, namespace: str) -> None:
         self._delegate.release_single_writer(namespace)
+
+    def supports_shared_records(self) -> bool:
+        return self._delegate.supports_shared_records()
 
     def supports_compare_and_swap(self) -> bool:
         return self._delegate.supports_compare_and_swap()
@@ -124,6 +128,12 @@ class PrivacyKVStore(KVStore):
 
     def mget(self, scope, keys):
         return self._delegate.mget(scope, keys)
+
+    def supports_remaining_ttl(self) -> bool:
+        return self._delegate.supports_remaining_ttl()
+
+    def remaining_ttl(self, scope: Scope, key: str) -> float | None:
+        return self._delegate.remaining_ttl(scope, key)
 
     def exists(self, scope, key):
         return self._delegate.exists(scope, key)
