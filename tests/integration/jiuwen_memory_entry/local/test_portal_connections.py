@@ -1180,6 +1180,67 @@ def test_bound_swarm_capture_reaches_project_documents_and_portal(
         ]
 
 
+def test_operator_portal_can_bind_an_installation_without_elevating_its_role(service):
+    from jiuwen_memory_entry.local.install import Installation, _write_record
+
+    home, discovery = service
+    actor = Scope(org="local", user="workswarm-owner")
+    target = Installation(
+        "jiuwenswarm-test",
+        "jiuwenswarm",
+        "jiuwenswarm-test",
+        actor,
+        "default",
+        state="connected",
+    )
+    _write_record(home, target)
+    token = step_token(home, target)
+    give_test_clients_membership(home, discovery, reader=actor)
+    marker = f"WorkSwarm operator target {uuid4()}"
+    status, result = ServiceClient(discovery, token).post(
+        "/v1/add",
+        {"content": marker, "scope": {"org": "local", "space": "default"}},
+    )
+    assert status == 200, result
+
+    url = operator_url(home, target_install_id=target.install_id, agent="jiuwenswarm")
+    assert urlsplit(url).query == "tab=agents"
+
+    operator_token = (
+        home.run_dir / "portal-operator" / target.install_id / "token"
+    ).read_text(encoding="utf-8").strip()
+    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    try:
+        principal = store.principal_for_install(f"portal-operator:{target.install_id}")
+        assert principal is not None
+        assert principal.role is Role.USER
+        assert store.resolve(operator_token).role is Role.USER
+    finally:
+        store.close()
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(url)
+    assert browser.agents()["availability"] == "ready"
+    code, page = browser.call("list", personal_list())
+    assert code == 200, page
+    assert marker in json.dumps(page)
+
+    standalone = Browser(f"http://127.0.0.1:{discovery.port}")
+    standalone.bootstrap(operator_url(home))
+    assert standalone.agents()["availability"] == "ready"
+    code, page = standalone.call("list", personal_list())
+    assert code == 200, page
+    # The standalone Operator management view also sees the target installation's memory.
+    assert marker in json.dumps(page)
+
+    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    try:
+        store.revoke(target.install_id)
+    finally:
+        store.close()
+    assert browser.call("list", personal_list())[0] == 403
+
+
 def test_operator_connects_dsh_web_added_after_default_cli_install(service, tmp_path, capsys):
     home, discovery = service
     profiles = tmp_path / "JIUWEN_DSH_HOME" / "profiles"
