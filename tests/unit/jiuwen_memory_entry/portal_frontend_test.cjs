@@ -831,22 +831,61 @@ async function overviewCountsAndFailure(){
   assert.equal(page.get('stat-active').textContent,'180');assert.equal(page.get('stat-sources').textContent,'3');
   assert.equal(page.get('stat-forgotten').textContent,'5');assert.equal(page.get('stat-superseded').textContent,'12');assert.equal(page.get('stat-archived').textContent,'3');
   assert.equal(page.get('activity-total').textContent,'近一年新增 13 条');
-  const cells=page.get('activity-days').children.flatMap(week=>week.children.filter(el=>el.tag==='button'));
-  assert.equal(cells.length,365);assert.equal(cells[0].style.gridRow,'7'); // Saturday
+  assert.equal(page.get('activity-active-days').textContent,'活跃 2 天');
+  assert.match(page.get('activity-peak').textContent,/峰值 10 条/);
+  const cells=page.get('activity-days').children.filter(el=>el.tag==='button');
+  assert.equal(cells.length,365);
   assert.ok(cells[0].className.includes('heat-2'));assert.ok(cells.at(-1).className.includes('heat-4'));
+  assert.equal(cells.at(-1).children[0].style.height,'100%');
   assert.equal(cells.at(-1).tabIndex,0);
   assert.match(page.get('day-detail').textContent,/2024年3月2日 · 10 条/);
+  // Tooltip anchors to the visible bar stem and never overlaps the header band
+  const tip=page.get('activity-tooltip');
+  const tipClasses=new Set();
+  tip.classList={toggle(name,force){if(force)tipClasses.add(name);else tipClasses.delete(name);},add(n){tipClasses.add(n);},remove(n){tipClasses.delete(n);}};
+  tip.offsetWidth=96;tip.offsetHeight=48;
+  page.get('calendar-panel').getBoundingClientRect=()=>({left:0,top:100,bottom:420,width:900});
+  page.get('activity-chart').getBoundingClientRect=()=>({left:0,top:152,bottom:340,width:900});
+  // Full-height column button vs. short visible stem near baseline
+  cells[0].getBoundingClientRect=()=>({left:120,top:168,bottom:310,width:16});
+  cells[0].children[0].getBoundingClientRect=()=>({left:122,top:268,bottom:310,width:12});
   cells[0].onmouseenter();
-  assert.equal(page.get('activity-tooltip').hidden,false);
+  assert.equal(tip.hidden,false);
   assert.match(page.get('activity-tooltip-date').textContent,/2023\/3\/4/);
   assert.equal(page.get('activity-tooltip-count').textContent,'新增 3 条');
+  assert.equal(tipClasses.has('above'),true,'short bar has room inside chart stage above stem');
+  assert.equal(tip.style.top,'112px','tooltip should anchor above the stem (268-100-48-8) rather than column top');
+  // Tall bar near chart top should shift to the side of the stem instead of covering the header
+  cells.at(-1).getBoundingClientRect=()=>({left:820,top:168,bottom:310,width:16});
+  cells.at(-1).children[0].getBoundingClientRect=()=>({left:822,right:834,top:172,bottom:310,width:12});
+  cells.at(-1).onmouseenter();
+  assert.equal(tipClasses.has('above'),false,'tall bar near stage top should not sit above and overlap header');
+  assert.equal(tipClasses.has('side-left'),true,'tall bar near right edge places tooltip to its left');
+  assert.ok(parseFloat(tip.style.top)>=54,'tooltip must stay below the activity header');
+  assert.equal(tip.style.top,'80px','side tooltip aligns near stem top (172-100+8)');
+  assert.equal(tip.style.left,'716px','side-left tooltip sits 10px left of stem (822-96-10)');
   cells[0].onmouseleave();
-  assert.equal(page.get('activity-tooltip').hidden,true);
+  assert.equal(tip.hidden,true);
   cells[0].onfocus();
   assert.equal(cells[0].tabIndex,0);assert.equal(cells.at(-1).tabIndex,-1);
   assert.match(page.get('day-detail').textContent,/2023年3月4日 · 3 条/);
   cells[0].onblur();
   cells.at(-1).onclick();
+  // Time-range switching, month focusing, and table-view toggle
+  page.get('activity-range-30').onclick();
+  assert.equal(page.get('activity-days').children.length,30);
+  assert.equal(page.get('activity-range-30')['aria-pressed'],'true');
+  page.get('activity-months').children[0].onclick();
+  assert.equal(page.get('activity-months').children[0]['aria-pressed'],'true');
+  assert.ok(page.get('activity-days').children.length<=31&&page.get('activity-days').children.length>=28);
+  page.get('activity-range-365').onclick();
+  assert.equal(page.get('activity-days').children.length,365);
+  assert.equal(page.get('activity-table-wrap').hidden,true);
+  page.get('activity-table-toggle').onclick();
+  assert.equal(page.get('activity-table-wrap').hidden,false);
+  assert.equal(page.get('activity-table-body').children.length,2);
+  page.get('activity-table-toggle').onclick();
+  assert.equal(page.get('activity-table-wrap').hidden,true);
   const sources=page.get('overview-sources').children;
   assert.match(sources[0].textContent,/Claude_Code144 条 · 80%/);
   assert.match(sources[1].textContent,/未标注来源35 条/);
