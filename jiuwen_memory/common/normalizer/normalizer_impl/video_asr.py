@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tempfile
 import time
 from abc import abstractmethod
 from collections.abc import Mapping
@@ -211,13 +212,17 @@ def run_video_asr(video_path: str | Path, config: VideoAsrConfig) -> list[dict[s
     source_path = Path(video_path)
     output_json = Path(config.output_json) if config.output_json else None
     cleaned_txt = Path(config.cleaned_txt_path) if config.cleaned_txt_path else None
-    owns_temp_dir = config.temp_work_dir is None
-    temp_dir = (
+    temp_root = (
         Path(config.temp_work_dir)
         if config.temp_work_dir
         else (output_json.parent / "_asr_tmp" if output_json else source_path.parent / ".asr_tmp")
     )
-    temp_dir.mkdir(parents=True, exist_ok=True)
+    temp_root.mkdir(parents=True, exist_ok=True)
+    # A fixed child name is shared by every concurrent ingest of the same
+    # directory. Give this call its own directory and remove only that, so a
+    # caller-owned temp_work_dir is never deleted and concurrent calls cannot
+    # unlink each other's audio.
+    temp_dir = Path(tempfile.mkdtemp(prefix=".asr-", dir=temp_root))
     try:
         if _has_audio_stream(source_path):
             audio_path = _ensure_audio(source_path, temp_dir)
@@ -242,10 +247,9 @@ def run_video_asr(video_path: str | Path, config: VideoAsrConfig) -> list[dict[s
             _write_cleaned_segments(segments, cleaned_txt)
         return segments
     finally:
-        # Only remove a directory this call created. A caller-supplied
-        # temp_work_dir may also hold output_json/cleaned_txt_path or other
-        # files; deleting it whole loses data the caller owns.
-        if config.cleanup and owns_temp_dir:
+        # Remove only this call's private directory. The caller-supplied
+        # temp_work_dir and its output_json/cleaned_txt_path stay in place.
+        if config.cleanup:
             try:
                 shutil.rmtree(temp_dir, ignore_errors=True)
             except OSError as exc:
