@@ -116,6 +116,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 
 4. **kv/fs 对 key/路径做命名空间隔离**  
    同一逻辑 key 在不同 scope 下是相互隔离的不同物理键。`KVStore.scan(scope, prefix)` 物理约束在该 scope 内，不跨 scope。
+   原始记录有界前缀扫描 `scan_prefix` 由 SQLite、内存实现，PrivacyKVStore 只转发。不能用全量 `scan` 后截断替代。
 
 5. **KV list 先过滤再分页**
    `KVStore.list` 只查询 `/memory/` MemoryUnit；在完整 Scope 内依次执行

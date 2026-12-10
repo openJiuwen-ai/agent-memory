@@ -131,6 +131,9 @@ class ReceiptStatus:
 
 _MANAGE_RELATION = ContextVar("continuity_manage_relation", default=False)
 _READ_DEPTH = ContextVar("continuity_read_depth", default=0)
+_TASK_READ_SPACE: ContextVar[tuple[str, str] | None] = ContextVar(
+    "continuity_task_read_space", default=None,
+)
 
 
 class _ContinuityConnectorPolicy:
@@ -312,6 +315,9 @@ class ContinuityOpsMixin:
 
     def _role_reader(self, security, project):
         def read(ref):
+            boundary = _TASK_READ_SPACE.get()
+            if boundary is not None and (ref.scope.org, ref.scope.space) != boundary:
+                raise PermissionDeniedError("reference outside task memory space")
             if ref.scope.org != project.org:
                 raise PermissionDeniedError("cross-organization reference")
             unit = self.get(ref.unit_id, ref.scope, security=security)
@@ -457,6 +463,31 @@ class ContinuityOpsMixin:
             managing=managing,
         )
         self._log(security.auth.actor, "continuity_task", request.task_id, target_scope=scope)
+        return result
+
+    def continuity_list_tasks(self, scope, *, security):
+        self._authorize(security, scope, Action.READ, "continuity_task_read")
+        result = self._role_service(scope).list_tasks(scope)
+        self._log(security.auth.actor, "continuity_task", "", target_scope=scope)
+        return result
+
+    def continuity_read_task(self, scope, task_id, *, security):
+        self._authorize(security, scope, Action.READ, "continuity_task_read")
+        result = self._role_service(scope).read_task(scope, task_id)
+        self._log(security.auth.actor, "continuity_task", task_id, target_scope=scope)
+        return result
+
+    def continuity_read_task_records(self, scope, task_id, *, security, record_key=None):
+        self._authorize(security, scope, Action.READ, "continuity_task_read")
+        service = self._role_service(scope)
+        token = _TASK_READ_SPACE.set((scope.org, scope.space))
+        try:
+            result = service.read_task_records(
+                scope, task_id, self._role_reader(security, scope), record_key=record_key,
+            )
+        finally:
+            _TASK_READ_SPACE.reset(token)
+        self._log(security.auth.actor, "continuity_task", task_id, target_scope=scope)
         return result
 
     def _task_connector_policy(

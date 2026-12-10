@@ -46,7 +46,9 @@ from jiuwen_memory.common.type_def.continuity import (
     ContinuityWrite,
     MemoryRef,
     RelationRecord,
+    TaskMemorySnapshot,
     TaskRequest,
+    TaskSummary,
     ViewBudget,
 )
 from jiuwen_memory.construction import EvolveMode
@@ -129,6 +131,25 @@ class MemoryAPI(ABC):
         self, scope: Scope, request: TaskRequest, *, security: RequestSecurityContext,
     ) -> dict:
         """Register/bind/read task context without execution ownership transfer."""
+
+    def continuity_list_tasks(
+        self, scope: Scope, *, security: RequestSecurityContext
+    ) -> tuple[TaskSummary, ...]:
+        """Optional process-local directory including open and closed tasks."""
+        raise UnsupportedCapabilityError("task_directory", "", type(self).__name__)
+
+    def continuity_read_task(
+        self, scope: Scope, task_id: str, *, security: RequestSecurityContext
+    ) -> TaskSummary:
+        """Read one authorized task summary without scanning the directory."""
+        raise UnsupportedCapabilityError("task_directory", "", type(self).__name__)
+
+    def continuity_read_task_records(
+        self, scope: Scope, task_id: str, *, security: RequestSecurityContext,
+        record_key: str | None = None,
+    ) -> TaskMemorySnapshot:
+        """Read authorized task records, optionally restricted to one record key."""
+        raise UnsupportedCapabilityError("task_records", "", type(self).__name__)
 
     @abstractmethod
     def continuity_relation(self, scope: Scope, relation: RelationRecord, expected_revision: int,

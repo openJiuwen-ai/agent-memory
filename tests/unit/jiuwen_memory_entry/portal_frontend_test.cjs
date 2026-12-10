@@ -24,21 +24,25 @@ class Element {
     this.classList = {toggle() {}, add() {}, remove() {}}; this._text = ''; this.className = '';
   }
   set textContent(value) { this._text = String(value); this.children = []; }
-  get textContent() { return this._text + this.children.map(x => x.textContent).join(''); }
+  get textContent() { return this._text + this.children.map(x => x.textContent ?? x).join(''); }
   append(...children) { this.children.push(...children); }
   add(child) { this.append(child); }
   replaceChildren(...children) { this._text = ''; this.children = children; }
+  contains(child) { return this === child || this.children.some(el => el.contains?.(child)); }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   querySelectorAll(selector) {
     const selectors = {
       'details[open]': child => child.tag === 'details' && child.open,
       '[data-batch-control]': child => child.getAttribute('data-batch-control') !== null,
+      '[data-record]': child => child.dataset?.record !== undefined,
+      '[data-source-group]': child => child.dataset?.sourceGroup !== undefined,
+      '.task-graph-group': child => child.className === 'task-graph-group',
       'input': child => child.tag === 'input',
       'input:checked': child => child.tag === 'input' && child.checked,
     };
     const matches = selectors[selector];
     assert.ok(matches, selector);
-    return this.children.flatMap(child => [
+    return this.children.filter(child => child instanceof Element).flatMap(child => [
       ...(matches(child) ? [child] : []),
       ...child.querySelectorAll(selector),
     ]);
@@ -105,7 +109,7 @@ function setup(handler, listHandler, {
       const matches = [];
       function collect(el) {
         if (el.getAttribute(marker) !== null) matches.push(el);
-        el.children.forEach(collect);
+        el.children.filter(child => child instanceof Element).forEach(collect);
       }
       nodes.forEach(collect);
       return matches;
@@ -116,7 +120,8 @@ function setup(handler, listHandler, {
     location: {hash,pathname:"/portal/",search:"",reload() { reloads++; }},
     URL,URLSearchParams,history,
     document, localStorage: storage,
-    setInterval: () => 0, ...timers, navigator: {clipboard: {writeText: async text => {copied.push(text);}}},
+    setInterval: () => 0, ...timers, ResizeObserver: class { observe() {} disconnect() {} },
+    navigator: {clipboard: {writeText: async text => {copied.push(text);}}},
     Option: function (text, value) { const el = new Element('option'); el.textContent = text; el.value = value; return el; },
     fetch: async (url, args) => {
       if (url === '/portal/api/bootstrap' && bootstrap) {
@@ -143,6 +148,122 @@ function setup(handler, listHandler, {
   vm.runInContext(source, context);
   return {nodes, get, copied, document, run: code => vm.runInContext(code, context),
     dispatchWindow: name => windowEvents[name]?.(), get reloads() { return reloads; }};
+}
+
+async function taskMemoryKeepsSourceAndOpeningConsistent() {
+  const calls = [];
+  const history = {state:null,replaceState(state){this.state=state;}};
+  const task = {task_id:'task', title:'Calculator', description:'', state:'open'};
+  const source = {key:'DSH', label:'DSH', count:1};
+  const content = `Implementation notes. ${'Details. '.repeat(20)}scientific notation`;
+  const record = {
+    record_key:'record', source, opening:content.slice(0,75), excerpt:'...scientific notation',
+    task_id:task.task_id, task_title:task.title,
+  };
+  let vanished = false;
+  let empty = false;
+  const collection = (items, next_cursor = null) => ({
+    items, count:items.length, start:0, next_cursor,
+  });
+  const handler = async (action, args) => {
+    calls.push([action,args]);
+    if (action === 'task_memory_catalog') return response({
+      available:true, status_counts:{all:1, open:1, closed:0}, memory_count:1,
+      tasks:collection(args.query ? [] : [{...task, memory_count:1, sources:[]}]),
+      record_hits:collection(args.query ? [record] : []),
+    });
+    if (action === 'task_memory_record') return response({...record,content});
+    if (vanished && args.cursor) return response({},false,409);
+    const options = vanished ? [] : [source];
+    return response({
+      task, source_options:options, source_facets:[],
+      source_count:0, memory_count:0, ...collection([], empty ? null : 'next'),
+    });
+  };
+  const page = setup(handler, undefined, {history,bootstrap:{session_token:'task-tab'}});
+  await page.run('browserReady');
+  const reloaded = setup(handler, undefined, {history});
+  await reloaded.run('browserReady');
+  assert.equal(reloaded.run('portalSession'), 'task-tab');
+  assert.equal(reloaded.run('experienceBound'), false);
+
+  const script = fs.readFileSync(path.join(path.dirname(htmlPath),'task_memory.js'),'utf8');
+  page.run(script.replace(/\}\)\(\);\s*$/, `
+    window.taskTest = {state, openTask, loadRecords, recordCard, openRecord, recordOpening,
+      source:()=>sourceSelect};
+  })();`));
+  page.run("window.dispatchEvent(new CustomEvent('portal-memory-view',{detail:{view:'tasks'}}))");
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  await page.run("window.taskTest.openTask('task')");
+  await flush();
+  page.run("window.taskTest.state.source = 'DSH'");
+  await page.run('window.taskTest.loadRecords()');
+  assert.equal(calls.at(-1)[1].source_key,'DSH');
+  vanished = empty = true;
+  page.run("window.taskTest.state.detailCursor = 'next'");
+  const start = calls.length;
+  await page.run('window.taskTest.loadRecords()');
+  assert.deepEqual(calls.slice(start).map(([,args]) => [args.source_key,args.cursor]), [
+    ['DSH','next'], ['DSH',undefined], [undefined,undefined],
+  ]);
+  assert.equal(page.run('window.taskTest.source().selectedIndex'),0);
+  assert.match(page.get('task-record-count').textContent,/0.*0/);
+
+  const card = page.run(`window.taskTest.recordCard(${JSON.stringify(record)},'scientific notation',()=>{},{
+    withSource:false,taskTitle:'Calculator'
+  })`);
+  assert.equal(card.children[0].textContent,'Implementation notes.');
+  assert.equal(card.children[1].children.find(child=>child.tag==='mark').textContent,'scientific notation');
+  assert.match(card.textContent,/Calculator/);
+  assert.equal(page.run(`window.taskTest.recordOpening(${JSON.stringify(content)})`),card.children[0].textContent);
+}
+
+async function taskMemoryKeepsSearchAvailableAtBudgetLimit() {
+  const calls = [];
+  const taskId = 'a'.repeat(64);
+  const task = {task_id:taskId, title:'Calculator', description:'', state:'open'};
+  const empty = {items:[], count:0, start:0};
+  const page = setup((action, args) => {
+    assert.equal(action, 'task_memory_catalog');
+    calls.push(args);
+    const reason = !args.query ? 'catalog_budget_exceeded' :
+      (args.search_records && args.query !== taskId ? 'record_search_budget_exceeded' : null);
+    return response({
+      available:true, reason, status_counts:reason === 'catalog_budget_exceeded' ? null : {all:1},
+      tasks:args.query ? {...empty, items:[task], count:1} : empty, record_hits:empty,
+    });
+  });
+  await page.run('browserReady');
+  page.run(fs.readFileSync(path.join(path.dirname(htmlPath),'task_memory.js'),'utf8'));
+  page.run("window.dispatchEvent(new CustomEvent('portal-memory-view',{detail:{view:'tasks'}}))");
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  const panel = page.get('tasks').children[0];
+  const [form, results] = panel.children.slice(2);
+  const [input, submit] = form.children;
+  assert.match(results.textContent, /完整任务 ID/);
+  assert.equal(results.children.length, 1, 'do not offer retry for a deterministic limit');
+  assert.equal(input.disabled, false);
+  assert.equal(submit.disabled, false);
+  input.value = 'Calculator';
+  input.oninput();
+  await new Promise(resolve => setTimeout(resolve, 250));
+  await flush();
+  assert.equal(calls.at(-1).search_records, false);
+  assert.match(results.textContent, /Calculator/);
+  form.onsubmit({preventDefault() {}});
+  await flush();
+  assert.equal(calls.at(-1).search_records, true);
+  assert.match(results.textContent, /正文搜索范围过大.*Calculator/);
+  assert.doesNotMatch(results.textContent, /没有匹配结果|重试/);
+  input.value = taskId;
+  input.oninput();
+  form.onsubmit({preventDefault() {}});
+  await flush();
+  assert.equal(calls.at(-1).query, taskId);
+  assert.match(results.textContent, /Calculator/);
+  assert.doesNotMatch(results.textContent, /范围过大|没有匹配结果/);
 }
 
 async function newLaunchReloadsExpiredDocument() {
@@ -361,14 +482,14 @@ async function portalLaunchUsesConfiguredLanguage() {
   await page.run('browserReady');
   assert.equal(page.document.documentElement.lang, 'en');
   assert.equal(history.url, '/portal/');
-  assert.equal(history.state.sharedPortalToken, 'tab-session');
+  assert.equal(history.state.portalPageSession.session_token, 'tab-session');
   assert.equal(history.state.portalLanguage, 'en');
   assert.equal(storage.getItem(key), 'zh-CN');
 
   const reloaded = setup(handler, undefined, {history, storage});
   assert.equal(reloaded.document.documentElement.lang, 'en');
   reloaded.get('language-toggle').onclick();
-  assert.equal(history.state.sharedPortalToken, 'tab-session');
+  assert.equal(history.state.portalPageSession.session_token, 'tab-session');
   assert.equal(history.state.portalLanguage, 'zh-CN');
   storage.setItem(key, 'en');
   const switched = setup(handler, undefined, {history, storage});
@@ -847,7 +968,7 @@ async function expiredReferenceOffersListRefresh(){
 }
 async function expiredSessionStopsPortalActions(){
   let requests=0;
-  const history={state:{sharedPortalToken:'stale'},replaceState(state){this.state=state;}};
+  const history={state:{portalPageSession:{shared:true,session_token:'stale'}},replaceState(state){this.state=state;}};
   const page=setup(async()=>{requests++;return response({},false,401);},undefined,{history});
   await new Promise(resolve=>setImmediate(resolve));
   await assert.rejects(page.run("request('get',{ref:'old'})"),/从应用重新打开/);
@@ -1944,6 +2065,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await teamTopicShowsLandingAndLabelWithoutExtraFilters();
   await languageSwitchKeepsDraftAndPreference();
   await portalLaunchUsesConfiguredLanguage();
+  await taskMemoryKeepsSourceAndOpeningConsistent();
+  await taskMemoryKeepsSearchAvailableAtBudgetLimit();
   await filterBadgeCountsAdditionalPanelConditions();
   await unifiedSearchKeepsScopesSeparate();
   await topicShortcutsUseExistingFilters();

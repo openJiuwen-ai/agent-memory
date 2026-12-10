@@ -248,6 +248,28 @@ class TaskRequest:
             raise ValidationError("find requires both connector_id and context_id, or neither")
 
 
+@dataclass(frozen=True)
+class TaskSummary:
+    task_id: str
+    title: str
+    description: str
+    state: str
+
+
+@dataclass(frozen=True)
+class TaskMemoryRecord:
+    key: str
+    content: str
+    connector: str
+    ingested_at: datetime | None
+
+
+@dataclass(frozen=True)
+class TaskMemorySnapshot:
+    task: TaskSummary
+    records: tuple[TaskMemoryRecord, ...]
+
+
 @dataclass
 class ContinuityEvent:
     task_id: str

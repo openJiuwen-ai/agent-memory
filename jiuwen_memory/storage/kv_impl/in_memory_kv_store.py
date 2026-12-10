@@ -134,6 +134,20 @@ class InMemoryKVStore(KVStore, ConditionalKV):
                     out.append((key, value))
             return out
 
+    def scan_prefix(self, scope: Scope, prefix: str, *, limit: int) -> list[tuple[str, bytes]]:
+        if limit <= 0:
+            return []
+        with self._lock:
+            sk = _skey(scope)
+            rows = []
+            now = time.time()
+            for key, (value, expires_at) in self._data[sk].items():
+                if key.startswith(prefix) and (expires_at is None or expires_at > now):
+                    rows.append((key, value))
+                    if len(rows) >= limit:
+                        break
+            return rows
+
     def list(
         self,
         scope: Scope,

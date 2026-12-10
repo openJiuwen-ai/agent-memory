@@ -112,8 +112,11 @@ class Browser:
     def __init__(self, base):
         self.base = base
         self.opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+        self.session_token = None
 
     def post(self, route, body, **headers):
+        if self.session_token and route.startswith("/v1/"):
+            headers.setdefault("X-Memory-Portal-Session", self.session_token)
         request = Request(
             urljoin(self.base, route),
             b"" if body is None else json.dumps(body).encode(),
@@ -128,7 +131,9 @@ class Browser:
 
     def bootstrap(self, url):
         token = parse_qs(urlsplit(url).fragment)["access"][0]
-        assert self.post("/portal/api/bootstrap", {"token": token})[0] == 200
+        status, session = self.post("/portal/api/bootstrap", {"token": token})
+        assert status == 200, session
+        self.session_token = session.get("session_token")
         assert self.post("/portal/api/bootstrap", {"token": token})[0] == 401
 
     def call(self, verb, payload):

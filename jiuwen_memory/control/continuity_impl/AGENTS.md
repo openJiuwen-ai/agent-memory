@@ -10,6 +10,7 @@
 | __init__.py | 通过 import_optional 导入实现，触发 local 注册 |
 | repository.py | 具名 KV 上的单记录修订及回执；单写进程锁由后端持有 |
 | task_search.py | TaskRecord 标题/说明的可重建向量缓存与无 Embedder 时的 BM25；复用分词器，查询前从 Registry 扫描当前项目记录，返回候选不建立 binding |
+| task_memory.py | 读取任务已登记的背景，复用授权读取回调，并基于同任务派生回执去重；不启动抽取 |
 | projection.py | 关系→图投影端口：`RelationProjector.project(scope, relation, revision)`；`IndexBuilderRelationProjector` 是唯一把关系包装成 MemoryUnit 的适配器，service 不再伪造条目 |
 | derivation.py | 派生构建恢复核对（计划由 service 持久化）：输出标识、按 created / reused 逐项核对；写入前置能力（写后可读精确查询）以注入式回调承契约 |
 | service.py | 任务、事件、关系真源、视图委派与失败恢复；local 注册实现 |
@@ -23,6 +24,8 @@
 - 关系可用性：`connectors` 由装配作为构造参数注入（启用 + 项目覆盖 + 未隔离，隔离判断复用 `source_quarantine`）；配置缺失时对带连接的关系 fail closed；`resolve_edge`/`repair` 在解析前检查，不可用按「关系不存在」处理，不对外区分原因。`view_result` / `continuity_view_result` 共用 `_view_entry` + `_finalize_view`：条目统一为完整 S11 标注（`kind`/`status`/`discovery`/`required`/`classification_confidence`/`evidence_refs`/`conditions`/`duty_ids`/`valid_duties`/`common`/`path_ids`，缺值给空值不省略；角色档原样取构建器算出的值，只去掉条目级 `id`/`text`；`kind`/`status` 映射由 `common.type_def.continuity.view_kind`/`view_status` 两档共用；条目必需标记只来自必需背景与显式 anchor），按 background → anchor → relation → semantic_candidate 排序后再按 `top_k` 截断（溢出追加 `budget_exhausted`），两档都回 `meta.mode`；API 层只做类型转换与携带底层检索的 `errors`。
 - 关系修订保留历史；自动裁决只依据同条件、已确认、带证据的 supports 保存裁决引用（verifies 不编码验证结果、不单独作为选胜依据），读取时回查验证关系头；不得仅凭写入时间或模型置信选胜者。
 - 管理用旧关系读取只用于已授权复核/撤回，不用于绕过视图的源权限和依赖核验。
+- 任务记忆目录包含关闭任务，按前缀有界读取；完整 ID 直接读取摘要。记录列表与按键精确读取共享可见性规则，跳过无法解析的引用；派生覆盖以最近一次完整提交的构建为准。提交时同事务替换该事件的背景关联，读取额度不计已失效或无法解析的关联。不从原文生成任务状态或标题。
+- 对外任务背景共用当前派生关联的筛选规则；任务详情和接续背景按记忆身份去重，同一摘要的 `required` 只升不降。不要为了去重删除 Registry 内各事件的关联。
 - 跨进程产品连接统一写服务；单 Agent 同进程 SDK 可以由 Adapter 共享一个 runtime，single_writer 标志不替代后端排他能力，ephemeral 只用于测试。
 - 任务父链仅 create 可设置，root_task_id 由父记录计算，旧根记录缺值按自身 task_id 读取。find 优先查开放任务的有效上下文 binding，仅无结果时用可选 query 查询开放任务描述；关闭任务不作为候选。描述查询缺少 Embedder 时使用 BM25；装配 embedder=null 可明确选择 BM25，tokenizer 默认共享 default，独立构造未传分词器时用内置 whitespace。Embedder 故障不回退；缓存不成为控制真源。旧字段全部缺省时保持原 mutation 回执摘要。任务变更在 Registry 单写锁内按同一任务记录判定 owner、绑定归属、回执归属与绑定状态后提交：已提交 `request_id` 的回执重放先于 connector 启用与 binding active 检查；参与者回执在同一原子提交内记录服务端提交主体与确认 connector，同 request_id 内容不同返回冲突。`Continuity.task` 要求 `connector_policy` 策略回调，装配期校验该签名。
 - continuity 档在最终截断前先排列必需背景，其余背景按登记倒序；角色档排序不变。等待超预算缺口仍为非阻断。

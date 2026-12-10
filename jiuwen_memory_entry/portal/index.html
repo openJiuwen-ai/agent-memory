@@ -536,9 +536,10 @@ ul.portrait-object-list li::before {
       .agent-card { column-gap:10px; padding:12px 14px; }
       .agent-card > .agent-actions { grid-column:1/-1; grid-row:2; justify-self:start; margin:8px 0 0 38px; }
     }
-</style><link rel="stylesheet" href="/portal/video.css"></head>
+</style><link rel="stylesheet" href="/portal/video.css"><link rel="stylesheet" href="/portal/task_memory.css"></head>
 <body><main id="session-expired" class="notice error" role="alert" hidden data-i18n="sessionExpired">访问会话已失效，请从应用重新打开记忆管理。</main><div id="portal-shell" class="app-shell"><aside class="module-sidebar"><div class="brand"><strong data-i18n="brand">记忆管理</strong></div><nav role="tablist" aria-label="页面导航" aria-orientation="vertical" data-i18n-label="pageNavigation"><button id="tab-overview" class="active" data-tab="overview" role="tab" aria-selected="true" aria-controls="overview" tabindex="0"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span data-i18n="overview">记忆概览</span></button>
 <button id="tab-memories" class="" data-tab="memories" role="tab" aria-selected="false" aria-controls="memories" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M3 7h4M3 12h4M3 17h4M10 8h5M10 12h5"/></svg><span data-i18n="memoryLibrary">记忆仓库</span></button>
+<button id="tab-tasks" data-tab="tasks" role="tab" aria-selected="false" aria-controls="tasks" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="18" cy="19" r="2"/><path d="M7 12h4m0 0V5h5m-5 7v7h5"/></svg><span data-i18n="taskMemory">任务记忆</span></button>
 <button id="tab-agents" data-tab="agents" role="tab" aria-selected="false" aria-controls="agents" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-10 0zM12 16v5"/></svg><span data-i18n="agentConnections">Agent 接入</span></button>
 <button id="tab-settings" class="" data-tab="settings" role="tab" aria-selected="false" aria-controls="settings" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h6M14 6h6M4 12h10M18 12h2M4 18h2M10 18h10M10 3v6M14 9v6M6 15v6"/></svg><span data-i18n="configuration">配置</span></button>
 </nav></aside><div class="app-main"><header class="topbar"><button id="language-toggle" type="button" class="language-toggle" lang="en" aria-label="Switch to English">English</button></header><main class="portal-content"><div id="notice" class="notice" role="status" aria-live="polite"></div><section id="overview" role="tabpanel" aria-labelledby="tab-overview">
@@ -685,6 +686,7 @@ ul.portrait-object-list li::before {
       <div id="memory-list" class="memory-list" aria-label="记忆列表" data-i18n-label="memoryList"></div>
       <div id="memory-pager" class="pager" hidden><div class="row page-size-group"><label for="page-size" style="margin:0" data-i18n="perPage">每页</label><select id="page-size"><option value="20" data-i18n="pageSize20">20 条</option><option value="50" data-i18n="pageSize50">50 条</option><option value="100" data-i18n="pageSize100">100 条</option></select></div><div class="row"><button id="previous" type="button" disabled data-i18n="previousPage">上一页</button><span id="page-info"></span><button id="next" type="button" disabled data-i18n="nextPage">下一页</button></div></div>
     </div></section>
+<section id="tasks" role="tabpanel" aria-labelledby="tab-tasks" hidden></section>
 <section id="agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
   <div class="page-heading">
     <div><h1 data-i18n="agentConnections">Agent 接入</h1><p class="muted" data-i18n="agentConnectionsIntro">发现本机的 Agent 客户端，管理它们与记忆服务的连接。</p></div>
@@ -821,7 +823,11 @@ ul.portrait-object-list li::before {
 <dialog id="experience-dialog" class="detail-drawer" aria-labelledby="experience-detail-title">
   <div class="dialog-header"><h2 id="experience-detail-title" data-i18n="experienceDetail">经验详情</h2><button id="close-experience-detail" type="button" class="quiet" data-i18n-label="closeExperienceDetail">×</button></div>
   <div id="experience-detail" class="detail-pane" aria-live="polite"></div>
-</dialog><script>
+</dialog>
+<aside id="task-memory-drawer" class="detail-drawer task-drawer" role="dialog" aria-labelledby="task-drawer-title" hidden>
+  <div class="dialog-header"><div id="task-drawer-heading" class="row"><h2 id="task-drawer-title"></h2></div><button id="close-task-drawer" type="button" class="quiet" aria-label="关闭记忆详情" data-i18n-label="closeMemoryDetail">&#215;</button></div>
+  <div id="task-drawer-body" class="detail-pane" aria-live="polite"></div>
+</aside><script>
 'use strict';
 
 const messages = {
@@ -832,6 +838,7 @@ const messages = {
   pageNavigation: ["页面导航", "Page navigation"],
   overview: ["记忆概览", "Memory Overview"],
   memoryLibrary: ["记忆仓库", "Memory Library"],
+  taskMemory: ["任务记忆", "Task Memory"],
   userProfile: ["用户画像", "User Profile"],
   projectKnowledge: ["项目知识", "Project Knowledge"],
   experiences: ["经验记忆", "Experience Memory"],
@@ -1583,7 +1590,7 @@ function expireSession(){
   sessionExpired=true;
   window.dispatchEvent(new Event('portal-session-expired'));
   portalSession=undefined;
-  if(history.state?.sharedPortalToken||history.state?.experiencePortalToken)history.replaceState(null,'');
+  if(history.state?.portalPageSession)history.replaceState(null,'');
   $('portal-shell').hidden=true;
   $('session-expired').hidden=false;
   for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();
@@ -1601,15 +1608,14 @@ const browserReady=(async()=>{
     if(response.status===401){expireSession();return;}
     if(!response.ok)throw portalError(msg('bootstrapFailed'));
     session=await response.json();
-    if(session.experience_bound===true){
-      history.replaceState({...history.state,experiencePortalToken:session.session_token},'');
+    if(session.session_token){
+      history.replaceState({...history.state,portalPageSession:session},'');
     }
-    if(session.shared===true)history.replaceState({...history.state,sharedPortalToken:session.session_token},'');
-  }else if(history.state?.sharedPortalToken){
-    session={shared:true,session_token:history.state.sharedPortalToken};
+  }else{
+    session=history.state?.portalPageSession;
   }
-  experienceBound=Boolean(history.state?.experiencePortalToken);
-  portalSession=session?.session_token||history.state?.experiencePortalToken;
+  experienceBound=session?.experience_bound===true;
+  portalSession=session?.session_token;
   sharedPortal=session?.shared===true;
   if(sharedPortal){
     $('configuration-instance').hidden=false;
@@ -1892,7 +1898,7 @@ function renderNavigation(name){
   activeTab=name;
   const panel=isMemoryView(name)?'memories':name;
   if(panel==='memories')memoryView=name;
-  for(const id of ['overview','memories','agents','settings']){
+  for(const id of ['overview','memories','tasks','agents','settings']){
     const selected=panel===id,tab=$('tab-'+id);
     tab.classList.toggle('active',selected);
     tab.setAttribute('aria-selected',String(selected));
@@ -3460,6 +3466,7 @@ const sourceIconNames = new Map([
   ['gemini', 'gemini'], ['geminicli', 'gemini'],
   ['hermes', 'hermes'], ['hermesagent', 'hermes'],
   ['workbuddy', 'workbuddy'],
+  ['workswarm', 'jiuwenswarm'],
 ]);
 
 function sourceIcon(source) {
@@ -4066,4 +4073,4 @@ setInterval(()=>{
   if(document.visibilityState==='visible'&&isMemoryView(activeTab))loadDreamingActivity();
 },15000);
 </script></body></html>
-</script><script src="/portal/video-preview.js"></script><script src="/portal/video.js"></script></body></html>
+</script><script src="/portal/video-preview.js"></script><script src="/portal/video.js"></script><script src="/portal/task_memory.js"></script></body></html>
