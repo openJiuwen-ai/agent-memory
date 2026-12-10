@@ -215,8 +215,10 @@
     .activity-panel[data-range="90"] .activity-plot-wrap { min-width:max(100%, 540px); --bar-gap:2px; --bar-min:4px; --bar-max:10px; }
     .activity-panel[data-range="30"] .activity-plot-wrap { min-width:100%; --bar-gap:4px; --bar-min:6px; --bar-max:18px; }
     .activity-tooltip { position:absolute; z-index:4; padding:7px 11px; border:1px solid #d9e2ee; border-radius:8px; background:var(--surface); box-shadow:0 6px 18px #14243e1f; pointer-events:none; font-size:12px; line-height:1.45; white-space:nowrap; }
-    .activity-tooltip::after { content:''; position:absolute; top:-5px; left:calc(50% - 4px); width:8px; height:8px; transform:rotate(45deg); background:var(--surface); border-left:1px solid #d9e2ee; border-top:1px solid #d9e2ee; }
+    .activity-tooltip::after { content:''; position:absolute; top:-5px; left:calc(var(--tip-arrow,50%) - 4px); width:8px; height:8px; transform:rotate(45deg); background:var(--surface); border-left:1px solid #d9e2ee; border-top:1px solid #d9e2ee; }
     .activity-tooltip.above::after { top:auto; bottom:-5px; border-left:0; border-top:0; border-right:1px solid #d9e2ee; border-bottom:1px solid #d9e2ee; }
+    .activity-tooltip.side-right::after { top:14px; left:-5px; border-left:1px solid #d9e2ee; border-bottom:1px solid #d9e2ee; border-top:0; border-right:0; }
+    .activity-tooltip.side-left::after { top:14px; left:auto; right:-5px; border-right:1px solid #d9e2ee; border-top:1px solid #d9e2ee; border-left:0; border-bottom:0; }
     .activity-tooltip-count { display:block; font-weight:600; color:var(--color-text-primary); font-variant-numeric:tabular-nums; }
     .activity-tooltip-date { display:block; font-size:11px; color:#647082; margin-top:2px; }
     .activity-months-wrap { padding:10px 18px 12px; border-top:1px solid #eef1f5; }
@@ -3231,13 +3233,36 @@ function showActivityTooltip(cell, date, count) {
   setText($('activity-tooltip-count'), msg('activityDayCount', count));
   tooltip.hidden = false;
   const panel = $('calendar-panel').getBoundingClientRect();
-  const day = cell.getBoundingClientRect();
-  const above = day.top - panel.top >= tooltip.offsetHeight + 10;
-  const center = day.left - panel.left + day.width / 2;
-  const left = Math.max(8, Math.min(center - tooltip.offsetWidth / 2, panel.width - tooltip.offsetWidth - 8));
+  const stage = $('activity-chart').getBoundingClientRect();
+  const anchor = (cell.firstElementChild || cell.children?.[0] || cell).getBoundingClientRect();
+  const tipWidth = tooltip.offsetWidth || 0;
+  const tipHeight = tooltip.offsetHeight || 0;
+  const minTop = Math.max(8, stage.top - panel.top + 2);
+  const aboveTop = anchor.top - panel.top - tipHeight - 8;
+  const above = aboveTop >= minTop;
+  const top = above ? aboveTop : Math.max(minTop, anchor.top - panel.top + 8);
+  const center = anchor.left - panel.left + anchor.width / 2;
+  let left = Math.max(8, Math.min(center - tipWidth / 2, panel.width - tipWidth - 8));
+  let side = null;
+  if (!above) {
+    const anchorRight = anchor.right ?? anchor.left + anchor.width;
+    const rightSpace = panel.width - 8 - (anchorRight - panel.left + 10);
+    const leftSpace = anchor.left - panel.left - 10 - 8;
+    if (rightSpace >= tipWidth) {
+      left = anchorRight - panel.left + 10;
+      side = 'right';
+    } else if (leftSpace >= tipWidth) {
+      left = anchor.left - panel.left - tipWidth - 10;
+      side = 'left';
+    }
+  }
+  const arrowLeft = Math.max(12, Math.min(center - left, tipWidth - 12));
   tooltip.style.left = left + 'px';
-  tooltip.style.top = (above ? day.top - tooltip.offsetHeight - 8 : day.bottom + 8) - panel.top + 'px';
+  tooltip.style.top = top + 'px';
+  tooltip.style.setProperty?.('--tip-arrow', arrowLeft + 'px');
   tooltip.classList.toggle('above', above);
+  tooltip.classList.toggle('side-left', side === 'left');
+  tooltip.classList.toggle('side-right', side === 'right');
 }
 
 function niceActivityCeiling(maxCount) {
