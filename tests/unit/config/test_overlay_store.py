@@ -27,7 +27,7 @@ def test_commit_survives_reopen_and_removes_deleted_overrides(tmp_path):
 
 def test_legacy_overlay_and_credentials_remain_owned_by_default(tmp_path):
     root = tmp_path / "Library"
-    root.mkdir()
+    root.mkdir(mode=0o700)
     path = root / "config.db"
     alternate_root = root.with_name("library")
     original_path = alternate_root / path.name if alternate_root.exists() else path
