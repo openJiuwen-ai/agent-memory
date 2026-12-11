@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-11 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
 ## Markdown 块更新契约
@@ -616,6 +616,12 @@ ID 限制的向量召回路径保持不变。
 这是可选增强层的降级策略；其他连接型后端缺必填参数时通常由 `require_param` 拒绝构建。
 
 ### MarkdownStore / DocumentShadowIndex（文档记忆真源，F08）
+
+文件读改的 basename、project、team 必须是单个路径分量；最终路径仍检查根目录边界。
+领域编辑在共享写锁内、写 Markdown 前复核受影响块的影子记录。有效及归档记录必须全部
+处于目标 Scope 或 API 显式授权的共享画像集合内；无法确认归属、同正文有未授权副本时
+拒绝修改，不将此情形降级成当前 Scope 下的新记忆。标题及会改变块边界的编辑同样复核。
+底层 Markdown 端口负责文件和路径操作，块级归属由同时持有影子索引的领域存储强制执行。
 
 文档模式（`globals.write_document=true`）的真源形态：`MarkdownStore` 是人类可读 markdown
 视图，`DocumentShadowIndex` 保存机器可读条目。领域 `list` 只从 shadow 读取，再执行

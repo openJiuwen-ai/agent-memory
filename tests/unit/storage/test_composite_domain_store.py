@@ -14,10 +14,12 @@ edit 走继承式 SUPERSEDE（元数据继承 + supersedes 版本链 + 旧版标
 from __future__ import annotations
 
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
+from dataclasses import replace
+
 import pytest
 
 from jiuwen_memory.common.bootstrap import register_plugins
-from jiuwen_memory.common.errors import ValidationError
+from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
 from jiuwen_memory.common.type_def import (
     COORDS_KEY,
     MD_FILENAME_KEY,
@@ -208,10 +210,6 @@ def test_profile_edit_supersedes_all_duplicate_versions_in_own_scope(tmp_path) -
         system_metadata={**metadata, "md_filename": "USER.md"},
     )
     ds._raw_shadow_index().insert_units(SCOPE, [duplicate])
-    other = Scope(org="acme", user="u2")
-    other_unit = MemoryUnit(id="other", scope=other, segments=[Segment(content=duplicate.content)],
-                            system_metadata={**metadata, "md_filename": "USER.md"})
-    ds._raw_shadow_index().insert_units(other, [other_unit])
 
     (updated,) = ds.edit_md_file(SCOPE, "USER.md", "呼伦贝尔", "克拉玛依")
 
@@ -221,7 +219,6 @@ def test_profile_edit_supersedes_all_duplicate_versions_in_own_scope(tmp_path) -
                for unit in ds.get(SCOPE, ["old1", "old2"]))
     assert all(unit.temporal.t_invalid is not None
                for unit in ds.get(SCOPE, ["old1", "old2"]))
-    assert ds.get(other, ["other"])[0].lifecycle is LifecycleState.ACTIVE
 
 
 def test_profile_edit_inherits_active_metadata_instead_of_later_history(tmp_path) -> None:
@@ -246,8 +243,6 @@ def test_profile_edit_inherits_active_metadata_instead_of_later_history(tmp_path
 
 @pytest.mark.parametrize("fail_update", [False, True])
 def test_authorized_profile_edit_updates_all_agents_atomically(tmp_path, monkeypatch, fail_update):
-    from dataclasses import replace
-
     ds = _build_doc_store(tmp_path)
     sibling = replace(SCOPE, agent="a2")
     metadata = {MEMORY_CLASS_KEY: "user_profile", "md_filename": "USER.md"}
@@ -285,8 +280,6 @@ def test_authorized_profile_edit_updates_all_agents_atomically(tmp_path, monkeyp
 
 @pytest.mark.parametrize("axis", ["org", "space", "user", "session"])
 def test_shared_profile_edit_rejects_unrelated_scope(tmp_path, axis):
-    from dataclasses import replace
-
     ds = _build_doc_store(tmp_path)
     _write_unit(ds, "old", "用户住在上海。", metadata={MEMORY_CLASS_KEY: "user_profile"})
     unrelated = replace(SCOPE, **{axis: "another"})
@@ -515,8 +508,6 @@ def test_edit_md_file_rolls_back_on_shadow_failure(tmp_path, monkeypatch) -> Non
     仍 ACTIVE）——应删除刚插的新 unit + md 回写旧全文，且同一 old_text 可重试
     （检视意见 P1：修复前 md 已改、shadow 残留、重试因 old_text 消失报 NotFoundError）。
     """
-    from dataclasses import replace
-
     ds = _build_doc_store(tmp_path)
     _write_unit(ds, "u1", "hello world")
     shadow = ds._raw_shadow_index()
@@ -613,3 +604,52 @@ def test_edit_md_file_rolls_back_on_shadow_failure(tmp_path, monkeypatch) -> Non
     assert "Revised legacy wording" in legacy_file.read_text(encoding="utf8")
     new_units = ds.edit_md_file(SCOPE, "MEMORY.md", "hello world", "hello NEW", project="")
     assert new_units[0].segments[0].content == "hello NEW"
+
+
+@pytest.mark.parametrize("axis", ["user", "space", "agent"])
+@pytest.mark.parametrize("old_text", [
+    "private fact", "# victim", "own fact\n\n# victim\nprivate fact", "\n\n# victim",
+])
+def test_edit_rejects_foreign_blocks_before_writing(tmp_path, monkeypatch, axis, old_text):
+    ds = _build_doc_store(tmp_path)
+    other = replace(SCOPE, **{axis: "other"})
+    _write_unit(ds, "own", "own fact", metadata={MD_TITLE_KEY: "own", "project": "p"})
+    _write_unit(ds, "victim", "private fact", scope=other,
+                metadata={MD_TITLE_KEY: "victim", "project": "p"})
+    document = tmp_path / "memory/p/MEMORY.md"
+    before = document.read_bytes()
+    shadow = ds._raw_shadow_index()
+    rows = shadow.list_units_by_md(SCOPE, "memory/p/MEMORY.md")
+
+    def unexpected_write(*_args, **_kwargs):
+        pytest.fail("Unauthorized edit reached the Markdown writer")
+
+    monkeypatch.setattr(ds._raw_markdown(), "edit_content", unexpected_write)
+    with pytest.raises(PermissionDeniedError):
+        ds.edit_md_file(SCOPE, "MEMORY.md", old_text, "changed", project="p")
+    assert document.read_bytes() == before
+    assert shadow.list_units_by_md(SCOPE, "memory/p/MEMORY.md") == rows
+    assert ds.get(other, ["victim"])[0].lifecycle is LifecycleState.ACTIVE
+
+
+@pytest.mark.parametrize("foreign_duplicate", [False, True])
+def test_edit_rejects_unknown_or_ambiguous_ownership(tmp_path, foreign_duplicate):
+    ds = _build_doc_store(tmp_path)
+    _write_unit(ds, "own", "known fact", metadata={MEMORY_CLASS_KEY: "user_profile"})
+    profile = tmp_path / "USER.md"
+    if foreign_duplicate:
+        other = Scope(org="acme", user="another")
+        ds._raw_shadow_index().insert_units(other, [MemoryUnit(
+            id="other", scope=other, segments=[Segment(content="known fact")],
+            system_metadata={MEMORY_CLASS_KEY: "user_profile", "md_filename": "USER.md"},
+        )])
+        old_text = "known fact"
+    else:
+        profile.write_text(profile.read_text(encoding="utf-8") + "# manual\nunknown fact\n\n",
+                           encoding="utf-8")
+        old_text = "unknown fact"
+    before = profile.read_bytes()
+    with pytest.raises(PermissionDeniedError):
+        ds.edit_md_file(SCOPE, "USER.md", old_text, "changed")
+    assert profile.read_bytes() == before
+    assert ds.get(SCOPE, ["own"])[0].lifecycle is LifecycleState.ACTIVE

@@ -19,10 +19,14 @@ from __future__ import annotations
 
 from abc import abstractmethod
 
+from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import MemoryUnit, Scope
 
 from .base import BaseStore
+
+_ASCII_SPACE = 32
+_ASCII_DELETE = 127
 
 
 class MarkdownProducer(Factory):
@@ -224,11 +228,20 @@ class MarkdownStore(BaseStore):
         - 其余（daily 文件名，如 ``2026-09-30.md``）→ project 非空
           ``memory/{project}/daily_memory/{basename}``，空 ``memory/daily_memory/{basename}``。
 
-        不做路径安全校验——逃逸 ``..`` / 绝对路径由调用方 ``_safe_abs_path`` 收口
-        抛 ``ValidationError``。
+        各输入只接受单个路径分量；拒绝路径穿越，即使归一化后仍处于 root 内。
+        调用方仍须通过 ``_safe_abs_path`` 校验最终路径和软链接不逃出根目录。
         """
+        for name, value in (("md_basename", md_basename), ("project", project), ("team", team)):
+            if not isinstance(value, str) or value in {".", ".."}:
+                raise ValidationError(f"{name} must be a single path component")
+            if name == "md_basename" and not value:
+                raise ValidationError(f"{name} must be a single path component")
+            if any(
+                char in "/\\:" or ord(char) < _ASCII_SPACE or ord(char) == _ASCII_DELETE
+                for char in value
+            ):
+                raise ValidationError(f"{name} must be a single path component")
         if team:
-            from jiuwen_memory.common.errors import ValidationError
             from jiuwen_memory.storage.markdown_impl._md_path import team_project
 
             if md_basename != "MEMORY.md" or team_project(team) != project:
