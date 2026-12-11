@@ -306,13 +306,33 @@ def reject_url_tls_params(value: Any, *, backend: str, param: str) -> None:
 # -- scope 命名空间与后端异常归一 ------------------------------------------------ #
 
 
+def _scope_segment(dim: str, value: str) -> str:
+    """渲染单个 scope 维度为命名空间分量；不安全的取值一律拒绝。
+
+    段直接拼进 KV key / FS 路径 / 图 namespace，故拒绝而非转义：``.`` / ``..`` 会被
+    ``Path.resolve`` 折叠掉，不同 scope 落到同一物理目录甚至越出 FS root（issue #374）；
+    反斜杠与 NUL 在 Windows 上同样被当路径处理；首尾空白与尾随点在 Windows 建目录时被
+    剥掉，会让两个不同的 scope 折叠成同一目录。
+    """
+    segment = (value or "_").replace("/", "_").replace(":", "_")
+    if (
+        segment in {"", ".", ".."}
+        or segment != segment.strip()
+        or segment != segment.rstrip(".")
+        or "\\" in segment
+        or "\x00" in segment
+    ):
+        raise ValidationError(f"invalid scope segment {dim}={value!r}")
+    return segment
+
+
 def scope_segments(scope: Scope) -> list[str]:
     """把 scope 渲染为定长五段（空维度用 ``_`` 占位），供 kv/fs/lock 做命名空间隔离。
 
     定长且占位可避免不同 scope 折叠到同一命名空间（如 ``org`` 空与 ``user`` 空
-    错位拼接）；各段把路径分隔符替换掉以防越界。
+    错位拼接）；各段把路径分隔符替换掉以防越界，路径不安全的取值抛 ``ValidationError``。
     """
-    return [(getattr(scope, dim) or "_").replace("/", "_").replace(":", "_") for dim in SCOPE_DIMS]
+    return [_scope_segment(dim, getattr(scope, dim)) for dim in SCOPE_DIMS]
 
 
 @contextmanager
