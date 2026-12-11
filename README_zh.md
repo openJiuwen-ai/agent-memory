@@ -142,22 +142,31 @@ JIUWEN_MEMORY_MCP_AUTH_MODE=dev MCP_TRANSPORT=http MCP_PORT=8138 scripts/run-mcp
 
 基础安装默认使用内置纯内存模式，无需配置外部数据库或模型服务即可运行完整写入与检索流程：
 
+> 本地开发提示：默认 DEV 身份为 `local/developer`、角色为 USER，不自动获得建空间或跨 scope 写入权限。下面示例显式选择 ROOT，仅用于隔离的本地测试。角色必须由认证器产出；修改业务 `scope` 或用 `dataclasses.replace` 改安全上下文不能提权，后者会因来源绑定校验失败而被拒绝。生产环境请使用可信认证。
+
 ```python
 from jiuwen_memory.api import (
     Context,
     Scope,
     assemble_runtime,
-    build_dev_authenticator,
-    internal_context,
+    Credentials,
 )
 
 # 1. 初始化运行时（默认使用内置纯内存模式）
-runtime = assemble_runtime()
+config = {
+    "security": {
+        "default": {
+            "target": "standard",
+            "params": {"authenticator": {"target": "dev", "params": {"role": "root"}}},
+        }
+    }
+}
+runtime = assemble_runtime(config=config)
 api = runtime.api
 
 # 2. 构造操作范围与本地开发身份
 scope = Scope(org="local", user="developer")
-security = internal_context(build_dev_authenticator())
+security = runtime.authenticate(Credentials())
 
 try:
     # 3. 写入记忆

@@ -143,22 +143,31 @@ JIUWEN_MEMORY_MCP_AUTH_MODE=dev MCP_TRANSPORT=http MCP_PORT=8138 scripts/run-mcp
 
 The core package defaults to an in-memory mode, requiring no external databases or model keys to run writes and searches:
 
+> Local development: DEV defaults to the `local/developer` USER identity, without automatic space creation or cross-scope write privileges. This example explicitly selects ROOT for isolated local testing only. Roles must come from the authenticator; changing business `scope` or editing a security context with `dataclasses.replace` cannot grant privileges (the latter fails provenance validation). Use trusted authentication in production.
+
 ```python
 from jiuwen_memory.api import (
     Context,
     Scope,
     assemble_runtime,
-    build_dev_authenticator,
-    internal_context,
+    Credentials,
 )
 
 # 1. Assemble the runtime (uses the built-in in-memory stack by default)
-runtime = assemble_runtime()
+config = {
+    "security": {
+        "default": {
+            "target": "standard",
+            "params": {"authenticator": {"target": "dev", "params": {"role": "root"}}},
+        }
+    }
+}
+runtime = assemble_runtime(config=config)
 api = runtime.api
 
 # 2. Define a target scope and local dev security context
 scope = Scope(org="local", user="developer")
-security = internal_context(build_dev_authenticator())
+security = runtime.authenticate(Credentials())
 
 try:
     # 3. Write a memory

@@ -1,6 +1,6 @@
 # SDK 部署
 
-最近一次修订日期：2026-09-09
+最近一次修订日期：2026-12-10
 
 SDK 部署是指在使用方的 Python 进程中安装和装配 `jiuwen_memory`。运行形态可以是直接调用
 `MemoryAPI`，也可以是在本机启动 HTTP 服务；存储可以使用默认进程内实现，也可以连接由 Docker
@@ -103,13 +103,23 @@ memory_api:
 不传配置时，`assemble()` 使用内置离线装配：`CompositeStorage` 组合进程内 KV、Vector、
 Fulltext 与 Graph Store，嵌入、LLM 和精排也使用无外部依赖的默认实现。
 
-```python
-from jiuwen_memory.api import Context, Scope, assemble_runtime, build_dev_authenticator, internal_context
+> 本地开发提示：默认 DEV 身份为 `local/developer`、角色为 USER，不自动获得建空间或跨 scope 写入权限。下面示例显式选择 ROOT，仅用于隔离的本地测试。角色必须由认证器产出；修改业务 `scope` 或用 `dataclasses.replace` 改安全上下文不能提权，后者会因来源绑定校验失败而被拒绝。生产环境请使用可信认证。
 
-runtime = assemble_runtime()
+```python
+from jiuwen_memory.api import Context, Credentials, Scope, assemble_runtime
+
+config = {
+    "security": {
+        "default": {
+            "target": "standard",
+            "params": {"authenticator": {"target": "dev", "params": {"role": "root"}}},
+        }
+    }
+}
+runtime = assemble_runtime(config=config)
 api = runtime.api
 scope = Scope(org="demo", user="alice")
-security = internal_context(build_dev_authenticator())
+security = runtime.authenticate(Credentials())
 
 try:
     units = api.add(
@@ -132,11 +142,37 @@ finally:
 
 该模式的所有数据都在当前进程内，进程退出后丢失。它不需要 Docker，也不需要模型服务。
 
-示例中的 `build_dev_authenticator()` 仅供进程内调用方在本地测试等场景显式穿过认证边界，
-不验证凭据，产出的是固定开发身份（`local/developer`，USER 档）。注意业务 `scope` 只是
-操作目标，不是身份：`internal_context()` 的身份由传入的认证器产出，调用方决定不了自己
-是谁。生产调用应由应用的可信认证边界生成 `RequestSecurityContext`；HTTP / CLI 已使用
-独立认证边界，不走这条本地通道。
+SDK 的 `assemble_runtime(config=...)` 接收内层配置（`security`、`llm` 等）；HTTP/CLI YAML 则放在 `memory_api:` 下。无参 `build_dev_authenticator()` 仍是 USER，不提供管理权限。`create_space` 需要同组织 ADMIN 或 ROOT；命名空间写入还需相应成员/授权，角色不会替代空间治理。业务 `scope` 是操作目标，不是调用身份。
+
+### 3.1 让抽取与归纳调用 LLM
+
+仅配置 `llm.default`（或 embedder）不会切换构建算子。默认 `extractor.default` 为 `dynamic_llm`，没有匹配的 prompt 策略时回退到 `legacy` keyword；`abstractor.default` 为 `concat`，只拼接原文。要让 EXTRACT 抽取和 CONSOLIDATE 归纳使用 LLM，可在 HTTP/CLI 配置中显式绑定：
+
+```yaml
+memory_api:
+  llm:
+    default:
+      target: openai
+      params:
+        llm_base_url: "https://your-provider.example/v1"
+        llm_model: "your-model"
+        llm_api_key: "replace-with-your-key"
+  extractor:
+    default:
+      target: llm
+      params:
+        llm: default
+  abstractor:
+    default:
+      target: llm
+      params:
+        llm: default
+```
+
+替换端点、模型和密钥后加载该配置；不要提交真实密钥。SDK 直接使用 `assemble_runtime(config=cfg["memory_api"])`（`cfg` 为解析后的上述 YAML），并合并前例的 `security` 配置以保留认证。
+`llm: default` 引用同一命名空间中的 LLM 实例，不是模型名。此配置保留默认离线存储和 embedder，不要求向量数据库。
+
+验证时检查模型请求日志、任务结果中的 `created_ids`，再用 `get`/`search` 核对生成内容。`SUCCEEDED` 只表示任务完成，不保证有新记忆；抽取数量还受输入、候选筛选、去重和模型输出影响。空结果不应通过强制生成或更改默认权限来修复。参见 [Dreaming 设计](../../features/construction/F13-dreaming.md)。
 
 ## 4. 方式二：内存存储 + 本地 HTTP 启动器
 
@@ -285,15 +321,23 @@ export ES_HOSTS='http://127.0.0.1:9200'
 配置格式和环境变量展开逻辑，可以这样加载：
 
 ```python
-from jiuwen_memory.api import Context, Scope, assemble_runtime, build_dev_authenticator, internal_context
+from jiuwen_memory.api import Context, Credentials, Scope, assemble_runtime
 from jiuwen_memory_entry.core.config_loader import load_layer
 
 layer = load_layer("local-real-storage.yml")
-runtime = assemble_runtime(config=layer["memory_api"])
+sdk_config = dict(layer["memory_api"])
+# Explicit local test role; production must use trusted authentication.
+sdk_config["security"] = {
+    "default": {
+        "target": "standard",
+        "params": {"authenticator": {"target": "dev", "params": {"role": "root"}}},
+    }
+}
+runtime = assemble_runtime(config=sdk_config)
 api = runtime.api
 
 scope = Scope(org="demo", user="alice")
-security = internal_context(build_dev_authenticator())
+security = runtime.authenticate(Credentials())
 try:
     api.add("需要持久化的记忆", scope, security=security)
     result = api.search("持久化", Context(scope), security=security, top_k=5)
