@@ -39,6 +39,7 @@ from jiuwen_memory.common.type_def import (
     hierarchy_index_metadata,
 )
 from jiuwen_memory.construction.base import OperatorType
+from jiuwen_memory.construction.common import VectorProjectionSpec
 from jiuwen_memory.construction.index_builder import IndexBuilder, IndexBuilderProducer
 from jiuwen_memory.storage.domain_store import DomainStore
 from jiuwen_memory.storage.entity_store import EntityStoreProducer
@@ -85,6 +86,11 @@ class UnifiedIndexBuilder(IndexBuilder):
     def read_domain_store(self) -> DomainStore:
         """Expose the same domain used by build/update for pre-write rechecks."""
         return self._domain
+
+    def vector_projection(self) -> VectorProjectionSpec | None:
+        if not self._vector_enabled or self._chunker is None:
+            return None
+        return VectorProjectionSpec(chunker=self._chunker, embedder=self._embedder)
 
     def operator_type(self) -> OperatorType:
         return OperatorType.INDEX_BUILDER

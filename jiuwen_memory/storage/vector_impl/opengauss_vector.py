@@ -193,6 +193,13 @@ class OpenGaussVectorStore(OpenGaussStoreBase, VectorStore):
             ScoredID(id=h.id, score=h.score) for h in self._search(scope, query, metadata=False)
         ]
 
+    def similarity_metric(self) -> str | None:
+        if self._metric == "COSINE":
+            return "cosine"
+        if self._metric == "IP":
+            return "ip"
+        return None
+
     def recall(
         self,
         scope: Scope,

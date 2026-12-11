@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.llm.base import LlmProducer
@@ -33,6 +33,7 @@ from jiuwen_memory.config.document_flag import resolve_index_builder_default
 from jiuwen_memory.construction.abstractor import AbstractorProducer
 from jiuwen_memory.construction.associator import AssociatorProducer
 from jiuwen_memory.construction.dedup import (
+    DedupBatchContext,
     DedupProducer,
     is_credential_unit,
     is_dedup_isolated,
@@ -49,6 +50,7 @@ from jiuwen_memory.construction.evolver_impl.orchestrating_evolver import (
     _resolve_dedup_reference,
     _resolve_message_store,
     _resolve_read_domain,
+    _unit_key,
 )
 from jiuwen_memory.construction.evolver_impl.temporal_validity import time_context
 from jiuwen_memory.construction.extractor import ExtractorProducer
@@ -85,6 +87,8 @@ class ConsolidateDecision:
     decision: DedupDecision
     existing: MemoryUnit | None
     score: float
+    initial_hits: list[tuple[MemoryUnit, float]] = field(default_factory=list, repr=False)
+    batch_ctx: DedupBatchContext | None = field(default=None, repr=False)
 
 
 class DynamicEvolver(OrchestratingEvolver):
@@ -165,21 +169,13 @@ class DynamicEvolver(OrchestratingEvolver):
         candidates: list[MemoryUnit],
     ) -> list[ConsolidateDecision]:
         decisions: list[ConsolidateDecision] = []
-        for candidate in candidates:
-            try:
-                raw_hits = self._dedup.recall(candidate)
-                hits = [
-                    (unit, score)
-                    for unit, score in raw_hits
-                    if not is_dedup_isolated(candidate, unit)
-                ]
-            except Exception as exc:
-                logger.warning(
-                    "DynamicEvolver recall failed for %s, fallback ADD: %s",
-                    candidate.id[:8],
-                    exc,
-                )
-                hits = []
+        initial_hits, batch_ctx = self._begin_dedup_batch(candidates)
+        for candidate, raw_hits in zip(candidates, initial_hits):
+            hits = [
+                (unit, score)
+                for unit, score in raw_hits
+                if not is_dedup_isolated(candidate, unit)
+            ]
             decision, existing, score = self._judge(candidate, hits)
             decisions.append(
                 ConsolidateDecision(
@@ -187,6 +183,8 @@ class DynamicEvolver(OrchestratingEvolver):
                     decision=decision,
                     existing=existing,
                     score=score,
+                    initial_hits=hits,
+                    batch_ctx=batch_ctx,
                 )
             )
         return decisions
@@ -332,10 +330,36 @@ class DynamicEvolver(OrchestratingEvolver):
         candidates: list[MemoryUnit],
         decisions: list[ConsolidateDecision],
     ) -> EvolveResult:
+        """执行巩固判定并落盘。
+
+        在合批路径下，先经 ``validate_candidate_id_conflicts`` 原子预检全部候选 ID 复用冲突
+        （冲突在任何存储写入前抛出，``evolve_grouped`` 经 ``_with_grouped_receipt`` 转为
+        ``ExtractNotCommittedError`` 供上层退回逐条重跑）；随后仅缓冲全新无依赖纯 ``ADD``
+        并在末尾或遇改写（``UPDATE`` / ``SUPERSEDE`` / ``older`` / 重试）前经
+        ``IndexBuilder.build_grouped`` 一次性刷盘，改写本身走原单条路径并回写 peer 池。
+        """
         result = EvolveResult()
         successors: dict[tuple[str, str, str, str, str, str], MemoryUnit] = {}
         accepted = self._filter_edited_profiles([decision.candidate for decision in decisions])
         accepted_ids = {candidate.id for candidate in accepted}
+        batch_ctx = next(
+            (item.batch_ctx for item in decisions if item.batch_ctx is not None),
+            None,
+        )
+        write_candidates: list[MemoryUnit] = []
+        for item in decisions:
+            if item.candidate.id not in accepted_ids:
+                continue
+            if item.decision != DedupDecision.NOOP or (
+                item.existing is not None
+                and is_dedup_isolated(item.candidate, item.existing)
+            ):
+                write_candidates.append(item.candidate)
+        batch_state = self._open_batch_persist_state(
+            batch_ctx,
+            {_unit_key(item.candidate): item.initial_hits for item in decisions},
+            write_candidates,
+        )
         for decision in decisions:
             if decision.candidate.id not in accepted_ids:
                 continue
@@ -346,8 +370,22 @@ class DynamicEvolver(OrchestratingEvolver):
                 decision.score,
                 result,
                 successors=successors,
+                batch_state=batch_state,
             )
+        if batch_state is not None:
+            self._flush_pending_adds(batch_state, result)
         return result
+
+    def _recheck_from_hits(
+        self,
+        candidate: MemoryUnit,
+        hit_units: list[tuple[MemoryUnit, float]],
+    ) -> tuple[DedupDecision, MemoryUnit | None, float]:
+        try:
+            return self._judge(candidate, hit_units)
+        except Exception as exc:
+            logger.warning("DynamicEvolver batch recheck failed: %s", type(exc).__name__)
+            return DedupDecision.ADD, None, 0.0
 
     def _recheck_candidate(
         self, candidate: MemoryUnit

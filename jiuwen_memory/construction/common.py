@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from jiuwen_memory.common._support import as_bool
@@ -29,12 +30,14 @@ from jiuwen_memory.common.type_def import (
     ORIGIN_KEY,
     ORIGIN_ORIGINAL,
     ImportanceCategory,
+    MemoryTier,
     MemoryUnit,
 )
 
 __all__ = [
     "DEFAULT_IMPORTANCE",
     "DEFAULT_IMPORTANCE_CATEGORY_MAP",
+    "DEFAULT_VECTOR_PROJECTION_SCHEME",
     "IMPORTANCE_CATEGORY_MAP_KEY",
     "IMPORTANCE_KEY",
     "MAX_TAGS",
@@ -42,6 +45,7 @@ __all__ = [
     "ORIGIN_KEY",
     "ORIGIN_ORIGINAL",
     "ImportanceCategory",
+    "VectorProjectionSpec",
     "default_importance_for_category",
     "fill_missing_importance",
     "importance_category_map_from_config",
@@ -55,6 +59,7 @@ __all__ = [
     "parse_importance",
     "parse_importance_category",
     "parse_tags",
+    "project_vector_text",
     "reject_deprecated_llm_attempt_keys",
     "validate_llm_attempt_policy",
     "strip_batch_reference_shell",
@@ -403,3 +408,43 @@ def resolve_message_store(config: Any) -> KVStore:
     if "default" in config.ctx.namespaces.get(KvProducer.TOP_NAME, {}):
         return KvProducer.build_named("default", config.ctx)
     return KvProducer.build("memory", {}, config.ctx)
+
+
+def project_vector_text(unit: MemoryUnit) -> str:
+    """提取进入向量索引的投影文本。
+
+    procedural tier 优先使用 ``system_metadata["searchable_text"]``
+    （Title+Use Cases+Key Hints），其余 tier 直接使用 ``unit.content``。
+    由向量索引构建与 ``VectorDedup`` 同批内存 peer 复核共用，保证投影口径一致。
+    """
+    if unit.tier == MemoryTier.PROCEDURAL:
+        searchable = (unit.system_metadata or {}).get("searchable_text")
+        if searchable:
+            return str(searchable)
+    return unit.content
+
+
+DEFAULT_VECTOR_PROJECTION_SCHEME = "project_vector_text_v1"
+
+
+@dataclass(frozen=True)
+class VectorProjectionSpec:
+    """公开向量索引投影契约：描述写侧与去重读侧共享的切片、向量化与文本投影策略。
+
+    编排层在开启同批内存 peer 复核前经此公开契约核对读写等价（S09 §3/§7），
+    不访问具体实现的私有属性。
+    """
+
+    chunker: Any
+    embedder: Any | None = None
+    scheme: str = DEFAULT_VECTOR_PROJECTION_SCHEME
+
+    def matches(self, other: VectorProjectionSpec) -> bool:
+        """仅当投影策略、切片器与向量化器均明确非空且指向同一实例时返回 True。"""
+        if self.chunker is None or self.embedder is None:
+            return False
+        return (
+            self.scheme == other.scheme
+            and self.chunker is other.chunker
+            and self.embedder is other.embedder
+        )

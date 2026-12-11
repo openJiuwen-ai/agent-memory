@@ -27,15 +27,15 @@ IndexBuilder、Router、Dedup、LayerAnnotator 与 Evolver（默认 `Orchestrati
 | `curator.py` | Curator 接口：周期整理（CONSOLIDATE 与 EXPERIENCE_CONSOLIDATE 归纳之前 `curate`，返回参与归纳的条目）+ CuratorProducer 工厂；可选装配，不配置即不接线（同 Appraiser 形态） |
 | `abstractor.py` | Abstractor 接口：抽象与精炼/升华（高抽象粒度）；类属性 `dedup_products`（缺省 True）声明产物是否过语义去重，技能实现置 False |
 | `associator.py` | Associator 接口：关联分析（实体共指/因果链/引用关系） |
-| `common.py` | 构建层共享工具：LLM 尝试策略、派生 metadata 继承、F12 重要度（`parse_importance` / 类别查表 `importance_category_map_from_config` / `inferred_attribution` / `fill_missing_importance` / `merge_importance_max` / prompt 类别段），以及 F01 模型可见短引用协议的唯一实现（`batch_source_table` 批内序号表 / `is_ordinal_reference` 序号校验 `[1-9]\d*` / `strip_batch_reference_shell` `[ID: ...]` 去壳；分类、路由、普通抽取与去重 cN/eN 校验共用，不得在各算子内复刻） |
+| `common.py` | 构建层共享工具：LLM 尝试策略、派生 metadata 继承、F12 重要度（`parse_importance` / 类别查表 `importance_category_map_from_config` / `inferred_attribution` / `fill_missing_importance` / `merge_importance_max` / prompt 类别段）、向量索引文本投影 `project_vector_text` 与公开投影契约 `VectorProjectionSpec`（`PROCEDURAL` 优先取 `searchable_text`，由索引构建与 `VectorDedup` 同批内存复核共用并在编排层核对等价），以及 F01 模型可见短引用协议的唯一实现（`batch_source_table` 批内序号表 / `is_ordinal_reference` 序号校验 `[1-9]\d*` / `strip_batch_reference_shell` `[ID: ...]` 去壳；分类、路由、普通抽取与去重 cN/eN 校验共用，不得在各算子内复刻） |
 | `message_role.py` | 对话消息角色公共辅助（F16）：`message_role_of`（优先 `MESSAGE_ROLE_KEY`，只读兼容旧 `"role"`）、`filter_effective_units`（普通跳 `system`/`developer`，过程记忆仅跳 `system`）、`format_role_line` 与 `(as_utc(t_ingest), unit.id)` 保序键 |
 | `classifier.py` | Classifier 接口：多维分类（认知角色/主题/重要度） |
 | `prompt_strategy.py` | 动态抽取/巩固/反思 prompt metadata 的解析与传递（key 透传） |
 | `prompt_registry.py` | PromptRegistry：从 yml `prompts` 段加载命名 prompt，按 phase+key 查询 |
 | `prompt_guard.py` | LLM prompt 输入护栏：`unit.content` 拼 prompt 的调用点统一经 `truncate_unit_content` 限长——判定类任务（分类/路由/关联）默认 4000；内容型任务（抽取/动态抽取/抽象/分层标注）用 `CONTENT_MAX_UNIT_CHARS=8000` 与 ingest 预切分上限对齐，超限**不截断**（中段截断=静默漏事实）而是分批完整消费：抽取/动态抽取分片逐批调用候选按 source 叠加，抽象两段式（分片提炼→原分组归纳），分层标注分片生成且全部有效才合并写回；只截判定输入，不动存储与索引（embed/全文索引仍用全文） |
-| `index_builder.py` | IndexBuilder 接口：多形式索引构建（文档/关键词/向量/图）；`supported_write_modes()` 公开写入模式能力，`require_full_write_chain()` 主写入链装配守卫（拒绝只声明 RETRIEVAL_ONLY 的构建器）；`supports_grouped_build()` / `build_grouped()` 批量建索引原语（默认不支持），返回 `UnitCommitStatus` 三态（`COMMITTED`/`FAILED`/`UNKNOWN`） |
+| `index_builder.py` | IndexBuilder 接口：多形式索引构建（文档/关键词/向量/图）；`supported_write_modes()` 公开写入模式能力，`require_full_write_chain()` 主写入链装配守卫（拒绝只声明 RETRIEVAL_ONLY 的构建器）；`vector_projection()` 公开向量投影契约（供编排层核对与 `Dedup.vector_projection()` 等价性）；`supports_grouped_build()` / `build_grouped()` 批量建索引原语（默认不支持），返回 `UnitCommitStatus` 三态（`COMMITTED`/`FAILED`/`UNKNOWN`） |
 | `router.py` | Router 接口与判定表：按归属坐标判定条目落哪个空间，产出候选空间集合与收窄维标签；`SpaceNaming.is_fallback_space` 判空间名是否由 fallback 模板渲染（repro_unit 的 auto 按落点解析用，v3 §2.4）；另含归属坐标的入口校验 `reject_kernel_coords` 与折算 `narrow_dims_of`（后者入参须为已以身份覆盖过内核三项的坐标，本层不接收 `identity`）。内核三项坐标名 `KERNEL_COORD_KEYS` 在 `common/type_def/scope.py`，本模块引用 |
-| `dedup.py` | Dedup 接口：去重召回（向量/倒排两路）+ DedupProducer 工厂 |
+| `dedup.py` | Dedup 接口：去重召回契约（`recall` + 可选能力声明 `supports_batch_recall` / `recall_batch` / `begin_batch` + 抽象 `DedupBatchContext`）+ DedupProducer 工厂 |
 | `evolver.py` | Evolver 接口：抽取/关联/归纳/经验整理/属性冲突巩固/遗忘/显式建树；`EvolveMode` / `EvolveRequest` / `EvolveResult`；批量抽取能力由 `supports_grouped_extract()` / `evolve_grouped()` 声明，`GroupedExtractResult` 携带结果及来源，`ExtractNotCommittedError` 表示落盘前失败、可安全重放 |
 | `source_update.py` | 可选 Schema source 更新能力、完整抽取结果、请求内变更计划与严格实体写入上下文；不依赖 control |
 | `layer_annotator.py` | LayerAnnotator 接口：分层披露标注（L0/L1 写入 unit.layers）+ LayerAnnotatorProducer 工厂 |
@@ -47,9 +47,9 @@ IndexBuilder、Router、Dedup、LayerAnnotator 与 Evolver（默认 `Orchestrati
 | `classifier_impl/` | Classifier 实现目录（keyword / llm） |
 | `index_builder_impl/` | IndexBuilder 实现目录（forward / fulltext / hybrid / unified / vector / entity + 共享 `_index_ops.py`）。**IndexBuilder 是记忆写入的唯一入口**：`hybrid`（默认 target）纯编排，组合 forward / fulltext / vector / entity 四个子 builder；`unified` 全部写委托 DomainStore 领域接口（`add`/`update`/`delete`，`mode` 原样透传，不触碰任何底层端口），构建侧完成两件事——(a) `vector_enabled` 时按 VectorIndexBuilder 同管线（Chunker 切片 → 共享 Embedder 逐 chunk embed，经 `_index_ops.vectorize_unit` 与 vector builder 共用实现）回填 `MemoryUnit.vectors`（`list[ChunkVector]`）随本体下传（一体化数据面实现消费该字段自建 chunk 级向量索引，CompositeDomainStore 仅随本体落盘）；(b) 把 `index_metadata` 的过滤投影字段（`content_layer`/`t_valid`/`t_event`/`t_invalid` 哨兵与 epoch 毫秒）直接补进 `unit.system_metadata`，一体化后端从 `system_metadata`/`user_metadata` 直接读取建索引、无需 `index_metadata` 投影下传；`forward` 只交付记忆本体（正排 KV），`fulltext`/`vector`/`entity` 只建各自的检索索引，**不交付记忆本体**，作为独立 target 使用时写路径无人写本体。`_index_ops.py` 承载 fulltext / vector 共享的投影与流水线（metadata 投影、scope 分组、端口解析、全文文档构造、向量切片-embed-写库、L0/L1 分层建删），unified 复用其 scope 分组与 `vectorize_unit` 切片-embed 单元管线。另提供分片装配守卫 `require_forward_index_when_sharded`（分片部署的归属由 KV insert 创建，只写派生索引的构建器 fulltext / vector 在装配期直接拒绝并提示改用 forward / hybrid / unified）。写接口用 `IndexWriteMode`（`ALL`/`FORWARD_ONLY`/`RETRIEVAL_ONLY`）表达写入范围，`remove` 用 `IndexRemoveMode`（`SOFT`/`HARD`）表达删除语义：`SOFT` 只移出检索索引、本体保留且 get/list 可读；`HARD` 物理删除。vector/fulltext 各扩展 L0/L1 分层索引（独立 store 分表，store None 跳过），详见 F01-memory-layer |
 | `layer_annotator_impl/` | LayerAnnotator 实现目录（keyword / llm）；evolver 抽取后调用，对超阈 content 标注 L0/L1 |
-| `dedup_impl/` | Dedup 实现目录（vector / keyword / shadow）；shadow 显式选配，读取文档机器真源 |
+| `dedup_impl/` | Dedup 实现目录（vector / keyword / shadow / project_team + 批量上下文与 KV 批量读取辅助 `batch_context.py`）；shadow 显式选配，读取文档机器真源 |
 | `index_builder_impl/document_index_builder.py` | document target：通过 DomainStore 写入 Markdown/shadow；不依赖某个 SQLite/Markdown 实现类 |
-| `evolver_impl/` | Evolver 实现目录（orchestrating=legacy / dynamic=动态 prompt 四步（可配 `dedup_decisions` 按抽取策略限定允许的去重结论）/ schema_orchestrating=Source-first Schema 属性抽取）；前两者共享 Appraiser/Curator 可选装配。`orchestrating_evolver.py` 定义每次调用独立的 `ExtractState` 及上下文、抽取、候选准备、整理、归纳、产物准备与持久化阶段；主方法显式编排路由、分层和判定 |
+| `evolver_impl/` | Evolver 实现目录（orchestrating=legacy / dynamic=动态 prompt 四步（可配 `dedup_decisions` 按抽取策略限定允许的去重结论）/ schema_orchestrating=Source-first Schema 属性抽取 + `batch_persist.py` 轻量纯 ADD 批内缓冲与 peer 复核池）；前两者共享 Appraiser/Curator 可选装配。`orchestrating_evolver.py` 定义每次调用独立的 `ExtractState` 及上下文、抽取、候选准备、整理、归纳、产物准备与持久化阶段；主方法显式编排路由、分层和判定 |
 | `profile_merge.py` / `profile_merge_impl/` | 画像合并算子契约及默认 LLM 实现；接收已授权的文本，不访问文档和游标 |
 | `dreaming.py` | 普通记忆巩固和目录长期摘要的算子与 Producer 契约 |
 | `evolver_impl/memory_consolidation.py` | 默认巩固算子，负责增量分页、持久簇归组、候选判定和条件写回，按完整 Scope 与 ID 定位条目 |
@@ -181,6 +181,7 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
    （ADD/UPDATE/SUPERSEDE/NOOP）与落盘归 Evolver 实现：
    `OrchestratingEvolver._evolve_extract`（legacy）启用 `dedup_extract` 时由 `_dedup_batch` 耦合判定与落盘；
    `DynamicEvolver._evolve_extract`（dynamic）在 consolidate 只判定，reflect 后统一落盘。
+   `VectorDedup` 在 `dedup_impl/` 中实现 `supports_batch_recall`/`recall_batch`/`begin_batch` 合批 embed、在后端声明 `StoreCapability.BATCH_SEARCH` 时优先走 `BatchSearchableVectorStore.search_batch`（异常自动回退逐条 `search`）与按 Scope 合批 KV `mget`，并在 `score_higher_is_better()` 为真、`similarity_metric()` 为 `"cosine"`/`"ip"` 且已注入 `Chunker` 时按共享 `project_vector_text` + `Chunker` + MaxP 提供同批内存 peer 复核；`OrchestratingEvolver` 与 `DynamicEvolver` 共用 `evolver_impl/batch_persist.py`（`BatchPersistState` / `flush_batch_persist_state` / `validate_candidate_id_conflicts`）、`_begin_dedup_batch` / `_open_batch_persist_state`（经公开 `VectorProjectionSpec` 核对读写投影等价）/ `_recheck_with_batch_state`（best-effort 异常隔离）及 `batch_add`（`evolve_grouped`）多条 `_related_memories` 批量上下文召回，免除批内远端复查并将全新纯 ADD 经 `build_grouped` 合批落盘（遇改写或重试先刷出缓冲纯 ADD 再走原单条路径并回写 peer 池）；不支持批量或投影未对齐时自动回落逐条路径。
    装配按 `vector_enabled` 选 `VectorDedup`/`KeywordDedup`，保证 fulltext-only 下去重仍可用。
    模型改选目标后，执行时使用该目标自身的召回分数，不能继续携带最高分命中的分数。
    LLM 返回 UPDATE/SUPERSEDE 时应给出 `existing_id`；执行时只能在该候选本次
