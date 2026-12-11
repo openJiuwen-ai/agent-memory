@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import json
 from collections.abc import Callable
@@ -21,6 +20,7 @@ from jiuwen_memory.common.errors import (
     WriteIncompleteError,
 )
 from jiuwen_memory.common.log import get_logger
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import MemoryUnit, Modality, Scope
 from jiuwen_memory.common.type_def.continuity import (
@@ -373,7 +373,7 @@ class ContinuityOpsMixin:
             merged = {**(system_metadata or {}), "infer": "false", "middle": "false"}
             if document_memory_class is not None and not metadata.get("continuity_output"):
                 metadata = {**metadata, MEMORY_CLASS_KEY: document_memory_class}
-            return asyncio.run(
+            return run_coro_sync(
                 self._add_impl(
                     content,
                     scope,
@@ -673,7 +673,7 @@ class ContinuityOpsMixin:
             failed = False
 
             def write_batch(writes, _run=run, _scope=scope):
-                return asyncio.run(
+                return run_coro_sync(
                     self._add_many_impl(writes, _scope, _run, security=security)
                 )
 

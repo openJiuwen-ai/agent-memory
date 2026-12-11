@@ -1,14 +1,15 @@
-"""LoopRunner 显式释放与线程池收尾。"""
+"""LoopRunner 显式释放与线程池收尾；run_coro_sync 的活动 loop 桥接。"""
 
 # pylint: disable=protected-access  # 白盒验证线程退出和循环关闭，不为测试扩展生产接口
 
 import asyncio
+import contextvars
 import threading
 from types import SimpleNamespace
 
 import pytest
 
-from jiuwen_memory.common.loop_runner import LoopRunner
+from jiuwen_memory.common.loop_runner import LoopRunner, run_coro_sync
 
 pytestmark = pytest.mark.unit
 
@@ -171,3 +172,31 @@ def test_close_finalizes_pending_tasks_and_async_generators() -> None:
     assert cancelled.is_set() and task.cancelled(), "Runner must cancel remaining tasks"
     assert finalized.is_set(), "Runner must finalize open asynchronous generators"
     assert generator.ag_frame is None, "generator cleanup must complete before thread exits"
+
+
+def test_run_coro_sync_outside_loop_stays_on_calling_thread() -> None:
+    async def where() -> threading.Thread:
+        return threading.current_thread()
+
+    assert run_coro_sync(where()) is threading.current_thread(), (
+        "无活动 loop 时保持同线程，不额外建线程"
+    )
+
+
+def test_run_coro_sync_bridges_active_loop_keeping_context_and_errors() -> None:
+    probe: contextvars.ContextVar[str] = contextvars.ContextVar("probe")
+
+    async def read() -> str:
+        return probe.get()
+
+    async def fail() -> None:
+        raise TimeoutError("inner-original")
+
+    async def caller() -> str:
+        probe.set("trace")
+        with pytest.raises(TimeoutError, match="inner-original"):
+            run_coro_sync(fail())
+        return run_coro_sync(read())
+
+    assert asyncio.run(caller()) == "trace", "桥接线程须继承调用方 ContextVar，异常原样回传"
+
