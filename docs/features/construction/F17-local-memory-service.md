@@ -89,7 +89,8 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
 
   ```
   service.yaml   服务独占配置：模型端点与密钥引用、文档目录、全部持久存储
-  run/           start.lock、service.json（pid、端口、协议版本、启动时间），目录权限 0700
+  run/           start.lock、service.json（pid、端口、协议版本、启动时间）、
+                 preferred-port（上次成功监听的端口），目录权限 0700
   installs/      每个宿主安装一份：令牌文件、安装记录（写了哪些宿主配置）
   data/          SQLite（KV、Registry、权限、审计、证据图）与影子索引
   ```
@@ -99,7 +100,7 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
 
 ### D2：本机传输用 loopback HTTP + 发现文件
 
-- 服务复用现有 `HttpServer`（`/v1/<方法名>`、Portal 路由、认证中间件、有界线程池），绑定 `127.0.0.1:0`，实际端口写入 `run/service.json`。
+- 服务复用现有 `HttpServer`（`/v1/<方法名>`、Portal 路由、认证中间件、有界线程池）。首次启动绑定 `127.0.0.1:0`；启动成功后记录实际端口，此后优先复用 `run/preferred-port` 中的上次监听端口，端口已被占用时回退到 `127.0.0.1:0`。实际端口写入 `run/service.json`，发现文件始终是客户端解析地址的唯一入口。
 - 客户端读发现文件后用现有 `_HttpClient` / `ContinuityClient` 连接；团队部署只是把发现文件换成显式 HTTPS 地址。
 - Unix 套接字和命名管道不作为首版传输。Portal 面向浏览器，本来就要开端口；命名管道需要两端都自写 HTTP 层。
 - 启动锁、私有目录校验从 `portal/shared.py` 与 `_posix_ipc.py` / `_windows_ipc.py` 抽成公共模块，Portal 与本服务共用一份。
@@ -166,6 +167,7 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
 ### D6：自动拉起与进程脱离
 
 - 所有客户端（JiuwenSwarm Provider、MCP 桥、Codex hook、DSH 插件、命令行）共用同一段拉起逻辑：读发现文件并探活 → 失败则取 `run/start.lock` → 再探活 → 仍失败则用固定解释器拉起服务子进程 → 等待就绪（超时按加载模型的耗时设，远长于 Portal 的 10 秒）。多个客户端并发只会起一个服务。
+- 已建立的本地连接遇到 `ConnectError` / `ConnectTimeout` 时重新读取发现文件和安装令牌，重建客户端后重试一次。只重试“连接尚未建立”的错误；已经发出的请求超时不重试，避免写入结果未知时重复提交。JiuwenSwarm Provider 与 continuity MCP 桥使用同一规则。
 - POSIX 服务在新会话中启动，Linux 有 systemd 时优先使用 `systemd-run --user`。Windows 优先选用 `pythonw.exe`，以 `DETACHED_PROCESS` 脱离父控制台，并用 `CREATE_BREAKAWAY_FROM_JOB` 申请脱离父 Job。系统拒绝 breakaway 时，以 `DETACHED_PROCESS` 重试。
 - 解释器固定为安装时的环境（推荐 `uv tool install JiuwenMemory[local]`），不随拉起方的 `sys.executable` 变化。
 - `service.json` 带协议版本：客户端版本不匹配时，服务空闲则重启为新版本，否则报错提示。

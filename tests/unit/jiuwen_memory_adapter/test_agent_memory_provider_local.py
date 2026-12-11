@@ -24,11 +24,14 @@ class FakeService:
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
         self.leases = set()
-        self.response = (200, {"view": {"items": [{"unit_id": "u1"}]}})
+        self.response = [200, {"view": {"items": [{"unit_id": "u1"}]}}]
+
+    def respond(self, status, body):
+        self.response[:] = (status, body)
 
     def post(self, path, payload, **kwargs):
         self.calls.append((path, payload))
-        return self.response
+        return tuple(self.response)
 
     def lease(self, install_id):
         self.leases.add(install_id)
@@ -149,7 +152,7 @@ def test_scene_turn_without_a_session_id_uses_the_install_id():
 
 def test_service_error_degrades_to_an_empty_view():
     client = _client()
-    client._service.response = (503, {})
+    client._service.respond(503, {})
     text = asyncio.run(client.prefetch_local("q", project="p", duty="general", top_k=10))
     view = json.loads(text)
     assert view["items"] == []
@@ -177,6 +180,239 @@ def test_local_connection_requires_install_id():
         AgentMemoryMemoryProvider(connection="local", install_id="i", base_url="http://x")
     with pytest.raises(ValueError):
         AgentMemoryMemoryProvider(connection="telnet")
+
+
+def test_local_client_reconnects_before_retrying_connect_failure():
+    client = _LocalClient("codex-1")
+    client._is_initialized = True
+    first = AsyncMock()
+    first.post.side_effect = httpx.ConnectError(
+        "service moved", request=httpx.Request("POST", "http://127.0.0.1:1/v1/search"),
+    )
+    second = AsyncMock()
+    second.post.return_value = httpx.Response(200, json={"items": []})
+    client._http = first
+
+    async def reconnect(expected_http):
+        assert expected_http is first
+        client._http = second
+
+    client._connect_local = AsyncMock(side_effect=reconnect)
+    response = asyncio.run(client._post("/v1/search", json={}))
+
+    assert response.status_code == 200
+    client._connect_local.assert_awaited_once()
+    first.post.assert_awaited_once()
+    second.post.assert_awaited_once()
+
+
+def test_local_client_concurrent_connect_failures_refresh_once():
+    client = _LocalClient("codex-1")
+    client._is_initialized = True
+
+    class NewClient:
+        async def post(self, *args, **kwargs):
+            return httpx.Response(200, json={"items": []})
+
+        async def aclose(self):
+            pass
+
+    refreshed = NewClient()
+
+    async def reconnect():
+        client._http = refreshed
+
+    client._connect_local_locked = AsyncMock(side_effect=reconnect)
+
+    async def round_trip():
+        arrived = 0
+        all_arrived = asyncio.Event()
+
+        class OldClient:
+            async def post(self, *args, **kwargs):
+                nonlocal arrived
+                arrived += 1
+                if arrived == 2:
+                    all_arrived.set()
+                await all_arrived.wait()
+                request = httpx.Request("POST", "http://127.0.0.1:1/v1/search")
+                raise httpx.ConnectError("service moved", request=request)
+
+            async def aclose(self):
+                pass
+
+        client._http = OldClient()
+        return await asyncio.gather(
+            client._post("/v1/search", json={}),
+            client._post("/v1/search", json={}),
+        )
+
+    responses = asyncio.run(round_trip())
+
+    assert [response.status_code for response in responses] == [200, 200]
+    client._connect_local_locked.assert_awaited_once()
+
+
+def test_local_client_reconnect_failure_degrades_continuity_call():
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+    client._is_initialized = True
+    client._http = AsyncMock()
+    client._http.post.side_effect = httpx.ConnectError(
+        "service stopped", request=httpx.Request("POST", "http://127.0.0.1:1/v1/search"),
+    )
+
+    async def fail_reconnect(expected_http):
+        client._http = None
+        client._is_initialized = False
+        raise ServiceUnavailable("memory service is unavailable")
+
+    client._connect_local = AsyncMock(side_effect=fail_reconnect)
+
+    for _ in range(2):
+        result = asyncio.run(client.continuity_call("search", {"query": "q"}))
+        assert result == {"status": "unknown", "error": "transport_unavailable"}
+    client._connect_local.assert_awaited_once()
+
+
+def test_local_reconnect_failure_keeps_existing_http_client(monkeypatch):
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+    old_http = AsyncMock()
+    client._http = old_http
+    client._is_initialized = True
+
+    def fail_home():
+        raise ServiceUnavailable("home unavailable")
+
+    monkeypatch.setattr("jiuwen_memory_entry.local.home.resolve_home", fail_home)
+
+    with pytest.raises(ServiceUnavailable, match="home unavailable"):
+        asyncio.run(client._connect_local())
+
+    assert client._http is old_http
+    assert client._is_initialized is True
+    old_http.aclose.assert_not_awaited()
+
+
+def test_local_service_call_reconnects_after_service_unavailable():
+    from urllib.error import URLError
+
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+
+    class MovedService:
+        @staticmethod
+        def post(path, payload):
+            raise ServiceUnavailable("service moved") from URLError(
+                ConnectionRefusedError("connection refused")
+            )
+
+    class CurrentService:
+        @staticmethod
+        def post(path, payload):
+            return 200, {"path": path, "payload": payload}
+
+    client._service = MovedService()
+
+    async def reconnect():
+        client._service = CurrentService()
+
+    client._connect_local = AsyncMock(side_effect=reconnect)
+    response = asyncio.run(client._local_post("/local/hook/recall", {"query": "q"}))
+
+    assert response == (200, {"path": "/local/hook/recall", "payload": {"query": "q"}})
+    client._connect_local.assert_awaited_once()
+
+
+def test_local_service_call_degrades_when_reconnect_fails():
+    from urllib.error import URLError
+
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+
+    class RefusedService:
+        @staticmethod
+        def post(path, payload):
+            raise ServiceUnavailable("service moved") from URLError(
+                ConnectionRefusedError("connection refused")
+            )
+
+    client._service = RefusedService()
+    client._connect_local = AsyncMock(side_effect=FileNotFoundError("token removed"))
+
+    result = asyncio.run(client._local_post("/local/hook/recall", {"query": "q"}))
+
+    assert result == (503, {})
+    client._connect_local.assert_awaited_once()
+
+
+def test_local_service_call_degrades_when_retry_is_still_refused():
+    from urllib.error import URLError
+
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+
+    class RefusedService:
+        @staticmethod
+        def post(path, payload):
+            raise ServiceUnavailable("service moved") from URLError(
+                ConnectionRefusedError("connection refused")
+            )
+
+    client._service = RefusedService()
+    client._connect_local = AsyncMock()
+
+    result = asyncio.run(client._local_post("/local/hook/recall", {"query": "q"}))
+
+    assert result == (503, {})
+    client._connect_local.assert_awaited_once()
+
+
+def test_local_service_call_does_not_retry_a_read_timeout():
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+
+    class TimedOutService:
+        @staticmethod
+        def post(path, payload):
+            raise ServiceUnavailable("memory service timed out") from TimeoutError(
+                "read timed out"
+            )
+
+    client._service = TimedOutService()
+    client._connect_local = AsyncMock()
+
+    with pytest.raises(ServiceUnavailable, match="timed out"):
+        asyncio.run(client._local_post("/local/hook/capture", {"turn_id": "t1"}))
+    client._connect_local.assert_not_awaited()
+
+
+def test_local_service_call_does_not_retry_a_malformed_response():
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+
+    class MalformedService:
+        @staticmethod
+        def post(path, payload):
+            try:
+                raise ValueError("invalid response JSON")
+            except ValueError as exc:
+                raise ServiceUnavailable("memory service returned invalid JSON") from exc
+
+    client._service = MalformedService()
+    client._connect_local = AsyncMock()
+
+    with pytest.raises(ServiceUnavailable, match="invalid JSON"):
+        asyncio.run(client._local_post("/local/hook/capture", {"turn_id": "t1"}))
+    client._connect_local.assert_not_awaited()
 
 
 class FakeLocal:
@@ -246,11 +482,11 @@ def test_local_scene_uses_hooks_for_recall_and_capture():
     provider._session_id = "s1"
 
     async def round_trip():
-        client._service.response = (200, {"view": {"text": "project memory"}})
+        client._service.respond(200, {"view": {"text": "project memory"}})
         assert await provider.prefetch(
             "question", project="repo", event_id="native-turn",
         ) == "project memory"
-        client._service.response = (200, {"status": "committed"})
+        client._service.respond(200, {"status": "committed"})
         assert await provider.sync_turn(
             "question", "answer", project="repo", event_id="native-turn",
         ) == {
