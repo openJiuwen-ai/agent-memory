@@ -67,18 +67,15 @@ class LocalFSStore(FSStore):
         path = self._path(scope, key)
         with wrap_backend(f"fs insert {key!r}"):
             path.parent.mkdir(parents=True, exist_ok=True)
-            # O_EXCL 让「查存在」与「创建」在同一系统调用里完成：并发 insert
-            # 同一 (scope, key) 时只有一个能建成，其余拿到 FileExistsError。
-            # 先用 exists() 再 open("wb") 的写法两者之间有窗口，且 "wb" 会截断，
-            # 并发下全部成功并互相覆盖，违反 insert 的冲突契约。
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+            # "x" 模式把「查存在」与「创建」放在同一次 open 里，文件已存在时直接抛
+            # FileExistsError，不会像 "wb" 那样截断后覆盖。并发 insert 同一
+            # (scope, key) 时只有一个调用能建成文件，其余按契约报冲突；文件对象
+            # 由 with 负责关闭，创建失败时也不会遗留未关闭的描述符。
             try:
-                fd = os.open(path, flags, 0o666)
+                with open(path, "xb") as fh:
+                    shutil.copyfileobj(data, fh)
             except FileExistsError:
                 raise ConflictError(entity="file", key=key) from None
-            try:
-                with os.fdopen(fd, "wb") as fh:
-                    shutil.copyfileobj(data, fh)
             except BaseException:
                 # 写入中途失败时清掉半成品，否则这个 key 会被永久占住。
                 path.unlink(missing_ok=True)
