@@ -112,7 +112,10 @@ class JiuwenSwarmWriter:
         except Exception:
             return False
         block = ((data.get("memory") or {}).get("builtin") or {}).get("jiuwen")
-        return isinstance(block, dict) and block.get("install_id") == install.install_id
+        expected = _snippet(install)["memory"]["builtin"]["jiuwen"]
+        return isinstance(block, dict) and all(
+            block.get(key) == value for key, value in expected.items()
+        )
 
     @staticmethod
     def rollback(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:

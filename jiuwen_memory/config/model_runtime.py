@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import RLock
 
@@ -16,6 +17,8 @@ from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfi
 from jiuwen_memory.config.context import AssemblyContext
 from jiuwen_memory.config.keys import resolve_instance_namespace
 from jiuwen_memory.config.project import project_assembly_values
+
+_REQUEST_MODEL = ContextVar("memory_request_model", default=None)
 
 
 def frozen_source(ctx: AssemblyContext) -> ConfigSource:
@@ -47,8 +50,9 @@ def _close(model):
 
 
 class ManagedLLM(LLM):
-    def __init__(self, source, model):
+    def __init__(self, source, model, name="default"):
         self.source = source
+        self.name = name
         self.current = _Lease(model)
 
     @contextmanager
@@ -56,7 +60,10 @@ class ManagedLLM(LLM):
         with self.source.lock:
             if self.source.closed:
                 raise ValidationError("managed model is closed")
+            request = _REQUEST_MODEL.get()
             lease = self.current
+            if request and request[:2] == (self.source, self.name) and not request[2].retired:
+                lease = request[2]
             lease.active += 1
         try:
             yield lease.model
@@ -112,7 +119,7 @@ class ModelRuntimeSource(ConfigSource):
             if self.closed:
                 raise ValidationError("managed model is closed")
             model = self._build_current(self.context, name)
-            handle = ManagedLLM(self, model)
+            handle = ManagedLLM(self, model, name)
             self.models.setdefault(name, []).append(handle)
             return handle
 
@@ -125,6 +132,23 @@ class ModelRuntimeSource(ConfigSource):
         if not isinstance(model, LLM):
             raise ValidationError("model builder returned an invalid model")
         return model
+
+    @contextmanager
+    def use_request_model(self, context, name):
+        with self.lock:
+            if self.closed:
+                raise ValidationError("managed model is closed")
+            lease = _Lease(self._build_current(context, name))
+        token = _REQUEST_MODEL.set((self, name, lease))
+        try:
+            yield
+        finally:
+            _REQUEST_MODEL.reset(token)
+            with self.lock:
+                lease.retired = True
+                dispose = not lease.active
+            if dispose:
+                self.dispose(lease.model)
 
     def apply(self, context, version):
         with self.lock:

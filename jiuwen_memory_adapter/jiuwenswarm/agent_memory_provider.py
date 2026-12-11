@@ -1553,6 +1553,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
 
     async def handle_tool_call(
         self, tool_name: str, args: dict, *, host_session_id: str | None = None,
+        host_turn_id: str = "",
     ) -> str:
         """LLM 调工具时触发；返 JSON 字符串（Rail 会 ``json.loads``）。"""
         logger.info(
@@ -1571,6 +1572,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                     {
                         "request": args.get("request"),
                         "host_session_id": host_session_id or self._session_id,
+                        "host_turn_id": host_turn_id,
                     },
                 )
             except (ValidationError, ValueError, AgentMemoryClientError) as exc:
@@ -1667,8 +1669,10 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         if self._connection == "local":
             if verb != "continuity_task":
                 raise ValidationError("unsupported Local task operation")
+            turn_id = payload.get("host_turn_id")
             return await self._client.task_for_session(
                 payload.get("request"), payload.get("host_session_id") or self._session_id,
+                **({"turn_id": turn_id} if turn_id else {}),
             )
         allowed = {"continuity_task", "search", "add", "continuity_recover"}
         if self._base_url:
@@ -1918,6 +1922,10 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 project=(
                     self._scene.resolve_project(kwargs) or ""
                     if self._local_scene else str(kwargs.get("project") or "")
+                ),
+                **(
+                    {"request_model": kwargs["request_model"]}
+                    if kwargs.get("request_model") else {}
                 ),
                 **scene_options,
             )
@@ -4420,7 +4428,11 @@ _LOCAL_TASK_TOOL = {
     "description": (
         "Find, view, create, bind or unbind tasks in the current memory project. "
         "Use find with query to search by description, or omit query for current bindings. "
-        "Confirm the target with the user before binding. Unbind the task the user selected."
+        "When asked to continue a named task, find and verify the target, then bind it "
+        "before doing the work. If the target is ambiguous, confirm it with the user. "
+        "A successful bind keeps an existing binding to that task or replaces the "
+        "conversation's previous task, and routes this turn's progress to the selected task. "
+        "Do not proceed on a failed bind. Unbind only when the user requests it."
     ),
     "parameters": {
         "type": "object",
@@ -4515,7 +4527,7 @@ class _LocalClient(_HttpClient):
         coordinates = self._request_coordinates()
         return {COLLECTIVE_CONTEXT_HEADER: json.dumps(coordinates)} if coordinates else {}
 
-    async def task_for_session(self, request, session_id: str) -> dict:
+    async def task_for_session(self, request, session_id: str, *, turn_id: str = "") -> dict:
         """Use the installed project and the host's session for task operations."""
         if not isinstance(request, dict) or not isinstance(request.get("operation"), str):
             raise ValidationError("task operation is required")
@@ -4530,9 +4542,16 @@ class _LocalClient(_HttpClient):
         scope = {"org": self._actor["org"], "space": self._project}
         context = {"connector_id": self._connector_id, "context_id": session_id}
         task = {key: value.strip() for key, value in request.items()}
+        if operation == "bind":
+            status, body = await self._local_post("/local/hook/bind-task", {
+                "host_session_id": session_id, "turn_id": turn_id, "task_id": task.get("task_id", ""),
+            })
+            if status != 200:
+                raise AgentMemoryClientError(body.get("message") or f"Could not bind task (HTTP {status})")
+            return body
         if operation == "find" and not task.get("query"):
             task.update(context)
-        if operation in {"bind", "unbind"}:
+        if operation == "unbind":
             current = await self.continuity_call(
                 "continuity_task",
                 {
@@ -4549,21 +4568,10 @@ class _LocalClient(_HttpClient):
                     binding.get(key) == value for key, value in context.items()
                 ):
                     bindings.append(binding)
-            if operation == "bind":
-                if len(bindings) == 1:
-                    return {
-                        "task_id": task["task_id"],
-                        "revision": current["revision"],
-                        "task": current,
-                    }
-                if bindings:
-                    raise ValidationError("the session already has multiple bindings to this task")
-                task.update(context)
-            else:
-                if len(bindings) != 1:
-                    raise ValidationError("no unique active task binding for this session")
-                task["binding_id"] = bindings[0]["binding_id"]
-        if operation in {"create", "bind", "unbind"}:
+            if len(bindings) != 1:
+                raise ValidationError("no unique active task binding for this session")
+            task["binding_id"] = bindings[0]["binding_id"]
+        if operation in {"create", "unbind"}:
             task["request_id"] = uuid.uuid4().hex
         return await self.continuity_call("continuity_task", {"scope": scope, "request": task})
 
@@ -4638,6 +4646,7 @@ class _LocalClient(_HttpClient):
     async def sync_turn_local(
         self, user_msg: str, assistant_msg: str, *, event_id: str = "", session_id: str = "",
         project: str = "", scene_project: str | None = None, sources: list[dict] | None = None,
+        request_model: dict[str, str] | None = None,
     ) -> dict | None:
         host_session_id = session_id or self._install_id
         event_id = event_id.strip()
@@ -4657,6 +4666,7 @@ class _LocalClient(_HttpClient):
                 "answer": assistant_msg,
                 **({"project": project} if project else {}),
                 **({"sources": sources} if sources is not None else {}),
+                **({"request_model": request_model} if request_model is not None else {}),
             },
         )
         if scene_project is None:

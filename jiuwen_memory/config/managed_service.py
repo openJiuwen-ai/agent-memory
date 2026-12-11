@@ -346,7 +346,22 @@ class ManagedConfigService:
             if value < 0 or exceeds_openai_limit or exceeds_dashscope_limit:
                 raise ValidationError("model numeric value is invalid")
 
-    def update_defaults(self, changes: Mapping[str, Any]):
+    def request_model(self, changes):
+        """Use a validated endpoint for one request without changing the startup defaults."""
+        with self._lock:
+            self._fields.validate(changes)
+            if (
+                changes.keys() != self._endpoint_keys("default")
+                or changes.keys() & self._locked_keys
+            ):
+                raise ValidationError("invalid request model endpoint")
+            context = apply_assembly_overrides(
+                self.assembly_context(), changes, self._fields.fields,
+            )
+            self._validate_context(context)
+            return self._source.use_request_model(context, "default")
+
+    def update_defaults(self, changes: Mapping[str, Any], *, persist=None):
         """更新宿主提供的完整模型连接；用户覆盖保留，默认凭据不另行落库。"""
         with self._lock:
             self._fields.validate(changes)
@@ -374,6 +389,8 @@ class ManagedConfigService:
                 if candidate != previous:
                     # Invalidate stale Portal previews while retaining only user overrides.
                     snapshot = self._store.commit(snapshot.version, snapshot.values)
+                if persist is not None:
+                    persist(changes)
             except Exception:
                 self._base = previous
                 raise

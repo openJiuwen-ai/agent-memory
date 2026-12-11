@@ -37,6 +37,7 @@ if str(_src) not in sys.path:
 from jiuwen_memory.api import (  # noqa: E402
     AgentMemoryError,
     AuthenticationError,
+    ConflictError,
     LocalTokenStore,
     PermissionDeniedError,
     RequestSecurityContext,
@@ -51,7 +52,6 @@ from jiuwen_memory_entry.core.auth_middleware import (  # noqa: E402
     authenticated,
     credentials_from_headers,
 )
-from jiuwen_memory_entry.core.config_loader import load_layer  # noqa: E402
 from jiuwen_memory_entry.core.profiles import load_config  # noqa: E402
 from jiuwen_memory_entry.http_server.__main__ import (  # noqa: E402
     DreamingRestoreError,
@@ -70,6 +70,7 @@ from jiuwen_memory_entry.local.hooks import (  # noqa: E402
 )
 from jiuwen_memory_entry.local.hosts.registry import HOSTS, HostSpec  # noqa: E402
 from jiuwen_memory_entry.local.install import (  # noqa: E402
+    STATE_CONNECTED,
     _install_dir,
     _read_record,
     effective_capture,
@@ -180,6 +181,8 @@ class _LocalHttpServer(HttpServer):
         )
         self.agent_connections = service.agent_connections
         self._service = service
+        self.classify_task_document = getattr(runtime, "classify_task_document", None)
+        self.write_captured_task_document = getattr(runtime, "write_captured_task_document", None)
 
     def portal_task_scope(self, security):
         auth = security.auth
@@ -237,6 +240,8 @@ class _LocalHttpServer(HttpServer):
                     return srv.local_op(self)
                 if path == "/local/swarm/collective":
                     return srv.local_swarm_collective(self)
+                if path == "/local/swarm/model-defaults":
+                    return srv.local_swarm_model_defaults(self)
                 if path == "/local/sync":
                     return srv.local_sync(self)
                 if path == "/local/sync/mirror":
@@ -253,6 +258,7 @@ class _LocalHttpServer(HttpServer):
                     "/local/hook/recall",
                     "/local/hook/capture",
                     "/local/hook/retry",
+                    "/local/hook/bind-task",
                 }:
                     return srv.local_hook(self)
                 if service.reloading:
@@ -321,6 +327,9 @@ class _LocalHttpServer(HttpServer):
 
     def local_egress(self, handler) -> None:
         self._local_egress(handler)
+
+    def local_swarm_model_defaults(self, handler) -> None:
+        self._local_swarm_model_defaults(handler)
 
     def local_hook(self, handler) -> None:
         self._local_hook(handler)
@@ -1426,14 +1435,71 @@ class _LocalHttpServer(HttpServer):
         except AgentMemoryError as exc:
             handler.send(400, {"error": type(exc).__name__}, request_id=request_id)
 
-    def _local_hook(self, handler) -> None:
+    def _local_swarm_model_defaults(self, handler) -> None:
+        """Apply Swarm's current default model through the managed config seam."""
+        from functools import partial
+
+        from jiuwen_memory_entry.local.swarm_model import MODEL_FIELDS, persist_swarm_default
+
         request_id = self._request_id()
         try:
             with self._security(handler, request_id) as security:
                 body = self._json_body(handler)
                 if body is None:
                     return
-                status, payload = self._service.handle_hook(handler.path, body, security)
+                if body.keys() != {"changes"} or not isinstance(body["changes"], dict):
+                    raise ValidationError("model defaults require a changes mapping")
+                changes = body["changes"]
+                if changes.keys() != MODEL_FIELDS or any(
+                    not isinstance(value, str) for value in changes.values()
+                ):
+                    raise ValidationError("invalid Swarm model defaults")
+                configuration = self.configuration
+                update_defaults = getattr(configuration, "update_defaults", None)
+                if not callable(update_defaults):
+                    raise ValidationError("model configuration management is unavailable")
+                result = update_defaults(
+                    changes, security=security,
+                    persist=partial(persist_swarm_default, self._service.home),
+                )
+                handler.send(200, result, request_id=security.request_id)
+        except AuthenticationError:
+            handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
+        except PermissionDeniedError:
+            handler.send(403, {"error": "PermissionDeniedError"}, request_id=request_id)
+        except AgentMemoryError as exc:
+            handler.send(400, {"error": type(exc).__name__}, request_id=request_id)
+        except Exception as exc:  # noqa: BLE001 - Keep model credentials out of diagnostics.
+            logger.warning("Swarm model default update failed (%s)", type(exc).__name__)
+            handler.send(500, {"error": "InternalError"}, request_id=request_id)
+
+    def _local_hook(self, handler) -> None:
+        from contextlib import ExitStack
+
+        request_id = self._request_id()
+        try:
+            with self._security(handler, request_id) as security:
+                body = self._json_body(handler)
+                if body is None:
+                    return
+                request_model = body.pop("request_model", None)
+                with ExitStack() as stack:
+                    if request_model is not None:
+                        if not handler.path.endswith("/capture") or not (
+                            self._service.is_connected_swarm(security) and self.configuration
+                        ):
+                            raise PermissionDeniedError(
+                                "request models require connected Swarm capture"
+                            )
+                        if not isinstance(request_model, dict):
+                            raise ValidationError("invalid capture model")
+                        try:
+                            stack.enter_context(
+                                self.configuration.request_model(request_model, security=security)
+                            )
+                        except (ValidationError, ValueError):
+                            logger.warning("Swarm capture model unavailable; using service default")
+                    status, payload = self._service.handle_hook(handler.path, body, security)
                 handler.send(status, payload, request_id=security.request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
@@ -1441,6 +1507,8 @@ class _LocalHttpServer(HttpServer):
             handler.send(403, {"error": "PermissionDeniedError"}, request_id=request_id)
         except ValidationError as exc:
             handler.send(400, {"error": str(exc)}, request_id=request_id)
+        except ConflictError as exc:
+            handler.send(409, {"error": "ConflictError", "message": str(exc)}, request_id=request_id)
         except Exception as exc:  # noqa: BLE001 - a hook must never reset the connection
             logger.exception("hook request failed: %s", type(exc).__name__)
             handler.send(
@@ -1690,10 +1758,29 @@ class LocalService:
             profile_executor=self._profile_recall_executor,
             bind_collective=getattr(server, "bind_request_collective", None),
             scene_backend=scene_backend,
+            classify_task_document=getattr(server, "classify_task_document", None),
+            write_captured_task_document=getattr(server, "write_captured_task_document", None),
         )
         if path.endswith("/retry"):
             return 200, self._capture_payload(
                 hook.retry(security, str(body.get("local_op_id", "")))
+            )
+        if path.endswith("/bind-task"):
+            if policy.host != "jiuwenswarm":
+                raise PermissionDeniedError("a connected JiuwenSwarm installation is required")
+            project, _, _ = server.scene_install(security, policy=policy)
+            allowed_fields = {"host_session_id", "task_id", "turn_id"}
+            has_extra_fields = bool(body.keys() - allowed_fields)
+            values_are_strings = all(isinstance(value, str) for value in body.values())
+            if has_extra_fields or not values_are_strings:
+                raise ValidationError("invalid Swarm task binding request")
+            host_session_id = body.get("host_session_id", "")
+            task_id = body.get("task_id", "")
+            if not host_session_id.strip() or not task_id.strip():
+                raise ValidationError("invalid Swarm task binding request")
+            return 200, hook.bind_swarm_task(
+                security, project, host_session_id.strip(), task_id.strip(),
+                body.get("turn_id", "").strip(),
             )
         host_session_id = str(body.get("host_session_id", "")).strip()
         turn_id = str(body.get("turn_id", "")).strip()
@@ -1769,7 +1856,9 @@ class LocalService:
             raise ValidationError(
                 f"service is not initialized: run `jiuwen-memory init` first ({self.home.root})"
             )
-        settings = load_layer(str(self.home.service_config))
+        from jiuwen_memory_entry.local.swarm_model import load_service_settings
+
+        settings = load_service_settings(self.home)
         self._settings = settings
         memory = settings.get("memory_api", {})
         pipeline = (memory.get("pipeline") or {}).get("default")
@@ -1799,12 +1888,53 @@ class LocalService:
         server.portal_enabled = True
         return server
 
-    @staticmethod
-    def _assemble_runtime(config):
-        memory = config.settings.get("memory_api")
-        from jiuwen_memory.api import assemble_server_runtime
+    def _authorize_model_configuration(self, security, operation: str) -> bool:
+        """Allow model settings to the local operator and connected JiuwenSwarm only."""
+        if (
+            operation not in {"read", "write"}
+            or security.auth.auth_method != "local_token"
+            or security.auth.delegation_id
+        ):
+            return False
+        from jiuwen_memory_entry.local.portal_agents import is_operator
 
-        return assemble_server_runtime(config=memory)
+        if is_operator(security, self._token_db()):
+            return True
+        return self.is_connected_swarm(security)
+
+    def is_connected_swarm(self, security) -> bool:
+        """Validate the credential against a connected JiuwenSwarm installation."""
+        try:
+            policy = self._install_policy(security)
+        except (AgentMemoryError, OSError, ValueError):
+            return False
+        if policy.host != "jiuwenswarm":
+            return False
+        record = _read_record(_install_dir(self.home, policy.install_id) / "install.json")
+        return bool(record and record.get("state") == STATE_CONNECTED)
+
+    def _assemble_runtime(self, config):
+        memory = config.settings.get("memory_api")
+        from jiuwen_memory.api import (
+            assemble_managed_server_runtime,
+            assemble_server_runtime,
+            document_llm_instances,
+            open_file_overlay,
+        )
+
+        store = open_file_overlay(memory, [str(self.home.service_config.resolve())])
+        if store is None:
+            logger.warning(
+                "model configuration management unavailable: "
+                "service config has no persistent overlay"
+            )
+            return assemble_server_runtime(config=memory)
+        return assemble_managed_server_runtime(
+            config=memory,
+            store=store,
+            llm_instances=document_llm_instances(memory),
+            authorize=self._authorize_model_configuration,
+        )
 
     def _bind(self, server: HttpServer):
         httpd = _BoundedThreadingHTTPServer(

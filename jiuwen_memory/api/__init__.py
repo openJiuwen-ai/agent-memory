@@ -29,6 +29,7 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.lock import LockTimeoutError
 from jiuwen_memory.common.log import (
+    get_logger,
     install_privacy_filter,
     metadata_for_log,
     redact_for_log,
@@ -373,6 +374,7 @@ __all__ = [
     # 安全上下文构造（access 面需要，替代 legacy_request_context）
     "internal_context",
     # Access 日志隐私能力（adapter 不直接依赖内核 common 包）
+    "get_logger",
     "install_privacy_filter",
     "metadata_for_log",
     "redact_for_log",

@@ -176,6 +176,32 @@ class TurnStore:
             )
             return cursor.rowcount
 
+    def assign_pending_task(self, key: TurnKey, task_id: str, binding_id: str) -> bool:
+        """Assign an explicit task before capture, preserving the original recall text."""
+        identity = (key.connector, key.project, key.host_session_id, key.turn_id)
+        now = self._clock()
+        with self._lock, self._conn:
+            if self._conn.execute(
+                "SELECT 1 FROM turn_operation WHERE connector = ? AND project = ? "
+                "AND host_session_id = ? AND turn_id = ?", identity,
+            ).fetchone():
+                return False
+            self._conn.execute(
+                "DELETE FROM pending_turn WHERE connector = ? AND project = ? "
+                "AND host_session_id = ? AND turn_id = ? AND expires_at <= ?",
+                (*identity, now),
+            )
+            self._conn.execute(
+                "INSERT INTO pending_turn (connector, project, host_session_id, turn_id, "
+                "task_id, binding_id, user_text, expires_at) VALUES (?, ?, ?, ?, ?, ?, '', ?) "
+                "ON CONFLICT(connector, project, host_session_id, turn_id) DO UPDATE SET "
+                "task_id = excluded.task_id, binding_id = excluded.binding_id "
+                "WHERE pending_turn.task_id <> excluded.task_id "
+                "OR pending_turn.binding_id <> excluded.binding_id",
+                (*identity, task_id, binding_id, now + 24 * 60 * 60),
+            )
+            return True
+
     def delete_pending(self, key: TurnKey) -> None:
         with self._lock, self._conn:
             self._conn.execute(
