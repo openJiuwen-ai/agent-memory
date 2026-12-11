@@ -8,6 +8,7 @@ redis/postgres/elasticsearch/milvus 的真实读写需要起后端服务，属�
 from __future__ import annotations
 
 import io
+import threading
 from importlib import import_module
 
 import pytest
@@ -198,6 +199,33 @@ def test_fs_insert_conflict(fs: LocalFSStore) -> None:
     fs.insert(SCOPE, "x", io.BytesIO(b"a"))
     with pytest.raises(ConflictError):
         fs.insert(SCOPE, "x", io.BytesIO(b"b"))
+
+
+def test_fs_concurrent_insert_is_atomic(fs: LocalFSStore) -> None:
+    """并发 insert 同一 key：只能有一个成功，其余报冲突且不互相覆盖。"""
+    workers = 16
+    barrier = threading.Barrier(workers)
+    outcomes: list[str] = []
+
+    def worker(i: int) -> None:
+        barrier.wait()
+        try:
+            fs.insert(SCOPE, "race", io.BytesIO(f"data{i}".encode()))
+        except ConflictError:
+            outcomes.append("conflict")
+        else:
+            outcomes.append("ok")
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert outcomes.count("ok") == 1, outcomes
+    assert outcomes.count("conflict") == workers - 1, outcomes
+    with fs.get(SCOPE, "race") as fh:
+        assert fh.read().startswith(b"data")
 
 
 def test_fs_scope_isolates_same_key(fs: LocalFSStore) -> None:
