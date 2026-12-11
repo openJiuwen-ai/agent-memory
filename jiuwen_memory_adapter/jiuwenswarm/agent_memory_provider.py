@@ -2362,11 +2362,14 @@ class _AddResult:
     产空或派生记忆全量 dedup 是**合法结果**，不能与失败混淆（§6.2-A）。
     写锁超时与 HTTP 写入故障通过 AgentMemoryClientError 透出；未分类的 SDK
     写入故障返回 None。
+    ``written`` 是完整返回数组中的条目数，零表示本次没有新增条目；不能据此
+    区分抽取零候选和全部去重，也不能推断目标事实已经存在。
     """
 
     item_id: str | None
     content: str = ""
     tier: str = ""
+    written: int = 0
 
 
 class AgentMemoryTransportError(RuntimeError):
@@ -3083,6 +3086,7 @@ class _HttpClient(_AgentMemoryClient):
             item_id=unit.get("id"),
             content=self._content_view(unit),
             tier=unit.get("tier", ""),
+            written=len(units),
         )
 
     async def batch_add(
@@ -3130,6 +3134,7 @@ class _HttpClient(_AgentMemoryClient):
             return None
         succeeded = 0
         first_unit: dict[str, Any] | None = None
+        written = 0
         for idx, outcome in enumerate(outcomes):
             if not isinstance(outcome, Mapping):
                 logger.warning(
@@ -3146,6 +3151,7 @@ class _HttpClient(_AgentMemoryClient):
                 )
                 continue
             succeeded += 1
+            written += len(outcome.get("units") or [])
             if first_unit is None and isinstance(outcome.get("units"), list):
                 first_unit = next(
                     (c for c in outcome["units"] if isinstance(c, dict)), None
@@ -3158,6 +3164,7 @@ class _HttpClient(_AgentMemoryClient):
             item_id=first_unit.get("id"),
             content=self._content_view(first_unit),
             tier=first_unit.get("tier", ""),
+            written=written,
         )
 
     async def continuity_call(self, verb: str, payload: dict) -> dict:
@@ -4024,6 +4031,7 @@ class _InProcessClient(_AgentMemoryClient):
             item_id=unit.id,
             content=unit.content,
             tier=getattr(getattr(unit, "tier", None), "value", ""),
+            written=len(units),
         )
 
     async def batch_add(
@@ -4074,6 +4082,7 @@ class _InProcessClient(_AgentMemoryClient):
             return None
         succeeded = 0
         first_unit = None
+        written = 0
         for idx, outcome in enumerate(outcomes):
             if getattr(outcome, "error", ""):
                 logger.warning(
@@ -4084,6 +4093,7 @@ class _InProcessClient(_AgentMemoryClient):
                 )
                 continue
             succeeded += 1
+            written += len(getattr(outcome, "units", None) or [])
             if first_unit is None and getattr(outcome, "units", None):
                 first_unit = outcome.units[0]
         if succeeded == 0:
@@ -4094,6 +4104,7 @@ class _InProcessClient(_AgentMemoryClient):
             item_id=first_unit.id,
             content=first_unit.content,
             tier=getattr(getattr(first_unit, "tier", None), "value", ""),
+            written=written,
         )
 
     @track_memory_operation

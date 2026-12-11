@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-11 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
 | 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
@@ -1051,3 +1051,8 @@ Team 具名抽取器实现同一 `Extractor` 契约。输入为本轮瞬态来�
 ## 视频语义标签
 
 视频结构化规约包络可包含 `tags: list[str]`，由文本模型依据已有描述和事件总结归纳；缺失或生成失败视为空数组，不使已成功的视频感知失败。最多 10 个模型标签，每个最多 20 字。构建侧将其与来源标签按手动优先合并、去重，仅补足到 20 个（已有来源超过 20 个时不截断来源标签）；CLM 和 ELM 均写入顶层 `MemoryUnit.tags`，不是元数据字段。
+
+
+## 群体日程抽取
+
+Team 的第一阶段 daily 候选包括已确认项目日程、计划及当日事实进展，单段 user/agent/assistant 来源足够，不依赖助手重述、已完成交付或跨任务价值。计划只表示安排成立，不能标为已经完成。抽取的证据和来源校验保持不变；裸确认、推测和明确不记忆内容继续排除。显式保存日记的确定性写入契约见 S02「群体文档入口」，不以降低模型采样温度替代可靠写入。
