@@ -26,3 +26,39 @@ def test_scope_disappears_after_last_key_is_deleted() -> None:
     assert store.scopes() == [SCOPE]
     store.delete(SCOPE, memory_key("u1"))
     assert store.scopes() == []
+
+
+def _buckets(store: InMemoryKVStore) -> dict:
+    return getattr(store, "_data")
+
+
+def test_delete_removes_the_empty_bucket() -> None:
+    store = InMemoryKVStore()
+    store.insert(SCOPE, memory_key("u1"), b"v")
+
+    store.delete(SCOPE, memory_key("u1"))
+
+    assert store.scopes() == []
+    assert _buckets(store) == {}
+
+
+def test_expiry_removes_the_empty_bucket(monkeypatch) -> None:
+    import jiuwen_memory.storage.kv_impl.in_memory_kv_store as kv_module
+
+    now = [100.0]
+    monkeypatch.setattr(kv_module.time, "time", lambda: now[0])
+    store = InMemoryKVStore()
+    store.insert(SCOPE, memory_key("u1"), b"v", ttl=1.0)
+
+    now[0] = 102.0
+    assert store.exists(SCOPE, memory_key("u1")) is False
+    assert _buckets(store) == {}
+
+
+def test_conditional_deletes_remove_the_empty_bucket() -> None:
+    store = InMemoryKVStore()
+    key = memory_key("u1")
+    store.insert(SCOPE, key, b"v")
+
+    assert store.delete_if_value(SCOPE, key, b"v") is True
+    assert _buckets(store) == {}
