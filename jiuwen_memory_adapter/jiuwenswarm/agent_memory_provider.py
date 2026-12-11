@@ -2529,6 +2529,23 @@ class _AgentMemoryClient:
         """
         raise NotImplementedError
 
+    async def delete_md_file(
+        self,
+        md_filename: str,
+        scope,
+        old_text: str = "",
+        item_id: str = "",
+        *,
+        project: str = "",
+        team: str = "",
+        target=None,
+    ) -> list[str] | None:
+        """md 文件内删除一个记忆块，返回被删除的 unit_id 列表（md文件接口 F08）。
+
+        传输失败 → None；业务错误（old_text 未命中/命中多块、非文档模式）向上抛。
+        """
+        raise NotImplementedError
+
     async def evolve_extract(self, scope) -> None:
         raise NotImplementedError
 
@@ -2910,11 +2927,20 @@ class _HttpClient(_AgentMemoryClient):
                     raise AgentMemoryClientError(_WRITE_LOCK_TIMEOUT_MESSAGE)
                 if raise_on_error and 400 <= resp.status_code < 500:
                     reason = ""
-                    if verb == "edit_md_file":
+                    if verb in {"edit_md_file", "delete_md_file"}:
                         if error_body.get("error") == "NotFoundError":
-                            reason = " (document or old_text not found)"
+                            reason = (
+                                " (document or memory block not found)"
+                                if verb == "delete_md_file"
+                                else " (document or old_text not found)"
+                            )
                         elif str(error_body.get("message", "")).startswith("old_text not unique"):
                             reason = " (old_text not unique)"
+                    if verb == "delete_md_file" and not reason and isinstance(
+                        error_body.get("message"), str
+                    ):
+                        # 删除的定位失败原因（命中多块需传 item_id 等）要透给 LLM 才能自我纠正。
+                        reason = f" ({error_body['message'][:200]})"
                     raise AgentMemoryClientError(
                         f"{path} rejected: HTTP {resp.status_code}{reason}."
                     )
@@ -3360,6 +3386,38 @@ class _HttpClient(_AgentMemoryClient):
             request_headers=self._request_headers(),
         )
         return [unit_view(unit) for unit in validated_units("edit_md_file", units)]
+
+    async def delete_md_file(  # pylint: disable=too-many-arguments
+        self, md_filename, scope, old_text="", item_id="", *, project="", team="", target=None
+    ) -> list[str] | None:
+        """md 文件内删除一个记忆块（md文件接口 F08）。响应是被删 unit_id 的顶层数组。
+
+        4xx（old_text 未命中/命中多块、非文档模式）抛 :class:`AgentMemoryClientError`
+        透出；写请求超时标记结果未知。
+        """
+        payload: dict[str, Any] = {
+            "context": (
+                {"scope": self._request_scope(scope), "extensions": {"collective_target": target}}
+                if self._request_coordinates() is not None
+                else self._context_payload(scope, project, team=team)
+            ),
+            "md_filename": md_filename,
+            "old_text": old_text,
+            "item_id": item_id,
+        }
+        logger.info(
+            "[AgentMemoryMemoryProvider/http] delete_md_file file=%s project=%s old_len=%d",
+            md_filename,
+            metadata_for_log(project or ""),
+            len(old_text),
+        )
+        deleted = await self._post_verb(
+            "delete_md_file", payload, write=True, raise_on_error=True,
+            request_headers=self._request_headers(),
+        )
+        if not isinstance(deleted, list) or not all(isinstance(item, str) for item in deleted):
+            raise AgentMemoryClientError("Memory delete_md_file returned an invalid response.")
+        return deleted
 
     async def evolve_extract(self, scope) -> None:
         """触发批量 EXTRACT。响应是裸 job_id 字符串（无信封）。"""
@@ -4251,6 +4309,27 @@ class _InProcessClient(_AgentMemoryClient):
             }
             for unit in units
         ]
+
+    @track_memory_operation
+    async def delete_md_file(  # pylint: disable=too-many-arguments
+        self, md_filename, scope, old_text="", item_id="", *, project="", team="", target=None
+    ) -> list[str] | None:
+        api_scope = self._to_api_scope(scope)
+        context = (
+            Context(scope=api_scope, extensions={"collective_target": target})
+            if self._request_coordinates() is not None
+            else self._md_context(api_scope, project, team=team)
+        )
+        # delete_md_file 同步方法（to_thread）；old_text 未命中/命中多块抛
+        # NotFoundError/ValidationError，向上透出。
+        return await asyncio.to_thread(
+            self._api.delete_md_file,
+            context,
+            md_filename,
+            old_text,
+            item_id=item_id,
+            security=self._request_security(),
+        )
 
     async def evolve_extract(self, scope) -> None:
         api_scope = self._to_api_scope(scope)

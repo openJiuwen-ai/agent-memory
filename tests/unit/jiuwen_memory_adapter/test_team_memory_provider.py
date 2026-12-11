@@ -341,7 +341,7 @@ def test_team_schemas_are_fresh_and_have_no_identity_arguments(scene):
     schemas = provider.get_tool_schemas()
     if scene == "team":
         assert {tool["name"] for tool in schemas} == {
-            "team_memory_" + action for action in ("read", "write", "edit", "search")
+            "team_memory_" + action for action in ("read", "write", "edit", "delete", "search")
         }
         for tool in schemas:
             assert (
@@ -823,4 +823,24 @@ def test_team_prefetch_enforces_tail_budget_and_explicit_write_prompts():
         assert "ONLY when the user explicitly asks" in schemas["team_memory_edit"]
         assert "ONLY when the user explicitly asks" in scene.system_prompt(ctx)
 
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("old_text", [None, "   "])
+def test_team_delete_accepts_item_id_without_old_text(old_text):
+    async def run():
+        provider, client = await _initialized_team_provider()
+        client.delete_md_file = AsyncMock(return_value=["chosen"])
+        client.close = AsyncMock()
+        args = {"target": "project", "name": "MEMORY.md", "item_id": "chosen"}
+        if old_text is not None:
+            args["old_text"] = old_text
+        try:
+            result = json.loads(await provider.handle_tool_call("team_memory_delete", args))
+            assert result["success"] is True
+            assert result["deleted"] == ["chosen"]
+            assert client.delete_md_file.call_args.args[2] == ""
+            assert client.delete_md_file.call_args.kwargs["item_id"] == "chosen"
+        finally:
+            await provider.shutdown()
     asyncio.run(run())

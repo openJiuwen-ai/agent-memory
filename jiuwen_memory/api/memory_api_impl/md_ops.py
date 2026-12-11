@@ -255,6 +255,100 @@ class MdOpsMixin:
                   detail={"previous_unit": original.id, "document": path})
         return [_strip_transient_metadata(unit) for unit in units]
 
+    def delete_md_file(
+        self,
+        context: Context,
+        md_filename: str,
+        old_text: str = "",
+        *,
+        security: RequestSecurityContext,
+        item_id: str = "",
+    ) -> list[str]:
+        """删除 ``md_filename`` 中的一个完整记忆块，返回被删除的 unit_id（F08）。
+
+        鉴权 ``DELETE`` 对 ``context.scope`` 单段（与 ``delete`` 同口径）；USER.md 共享
+        画像与群体文档沿用 ``edit_md_file`` 的多 scope 授权口径（对每个关联 scope 判权）。
+        删除是整块遗忘，不产生继任版本，故不走 edit 的「必须保留一个非空块」校验。
+        """
+        if "collective_target" in context.extensions:
+            paths, scopes, visibility = self._collective_document_scope(
+                context, md_filename, security, Action.DELETE,
+                operation="delete_md_file",
+            )
+            self._require_document_delete_selector(old_text, item_id)
+            self._ensure_space_writable(context.scope)
+            self._ensure_audit_integrity_healthy()
+            return self._delete_shared_document(
+                paths, scopes, md_filename, old_text, item_id, security, visibility=visibility,
+            )
+        self._reject_internal_document_options(context)
+        identity = security.auth.actor
+        auth = self._authorize(security, context.scope, Action.DELETE, "delete_md_file")
+        self._require_document_delete_selector(old_text, item_id)
+        self._ensure_space_writable(context.scope)
+        self._ensure_audit_integrity_healthy()
+        if self._shared_profile(context.scope, md_filename):
+            return self._delete_shared_document(
+                ("USER.md",), self._profile_scopes(context.scope),
+                md_filename, old_text, item_id, security,
+            )
+        deleted = asyncio.run(
+            self._commands.delete_md_file(context, md_filename, old_text, item_id)
+        )
+        self._log(identity, "delete_md_file", target_scope=context.scope, detail=auth)
+        return deleted
+
+    def _delete_shared_document(
+        self, paths, scopes, filename, old_text, item_id, security, *, visibility=None,
+    ):
+        units = [
+            (path, unit)
+            for path in paths
+            for unit in self._collective_document_units(path, scopes, filename, None)
+        ]
+        if item_id:
+            selected = [
+                (path, unit) for path, unit in units
+                if unit.id == item_id and matches_memory_unit(unit, visibility)
+            ]
+        else:
+            selected = [
+                (path, unit) for path, unit in units
+                if old_text in unit.content and matches_memory_unit(unit, visibility)
+            ]
+        if not selected:
+            raise NotFoundError(message="No matching visible document memory")
+        shared_profile = filename == "USER.md" and all(path == "USER.md" for path, _ in selected)
+        matched_paths = {path for path, _ in selected}
+        matched_scopes = {
+            (unit.scope.org, unit.scope.space, unit.scope.user,
+             unit.scope.agent, unit.scope.session)
+            for _, unit in selected
+        }
+        if len(matched_paths) != 1 or (not shared_profile and len(matched_scopes) != 1):
+            raise ValidationError("Shared document delete requires one visible original memory")
+        path, original = selected[0]
+        target = Context(scope=original.scope, extensions={"_authorized_collective_document": path})
+        if filename == "USER.md" and all(item == "USER.md" for item in paths):
+            for scope in scopes:
+                self._authorize(security, scope, Action.DELETE, "delete_md_file")
+            target.extensions["_authorized_profile_scopes"] = scopes
+        deleted = asyncio.run(
+            self._commands.delete_md_file(target, filename, old_text, item_id)
+        )
+        self._log(security.auth.actor, "delete_md_file", target_scope=target.scope,
+                  detail={"previous_unit": original.id, "document": path})
+        return deleted
+
+    @staticmethod
+    def _require_document_delete_selector(old_text, item_id) -> None:
+        """入参校验；须在鉴权之后调用，保证不可信上下文先被拒。"""
+        if (
+            not isinstance(old_text, str) or not isinstance(item_id, str)
+            or not (old_text or item_id)
+        ):
+            raise ValidationError("Document delete requires old_text or item_id")
+
     @staticmethod
     def _reject_internal_document_options(context):
         if "_authorized_collective_document" in context.extensions:
@@ -262,10 +356,14 @@ class MdOpsMixin:
         if "_authorized_profile_scopes" in context.extensions:
             raise ValidationError("Invalid document options")
 
-    def _collective_document_scope(self, context, filename, security, action):
+    def _collective_document_scope(
+        self, context, filename, security, action, *, operation: str = "",
+    ):
         self._reject_internal_document_options(context)
         scope = context.scope
-        operation = "read_md_file" if action == Action.READ else "edit_md_file"
+        operation = operation or (
+            "read_md_file" if action == Action.READ else "edit_md_file"
+        )
         coordinates = self._require_collective_subject(scope, security, action, operation)
         auth = self._authorize(security, scope, action, operation)
         target = context.extensions["collective_target"]

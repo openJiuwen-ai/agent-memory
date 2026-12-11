@@ -78,6 +78,7 @@ from jiuwen_memory.construction.source_update import SourceUpdatePlan
 from jiuwen_memory.control.base import ControlOperatorType
 from jiuwen_memory.control.engine import EngineProducer, MemoryEngine
 from jiuwen_memory.control.engine_impl.doc_mode_support import (
+    delete_document,
     document_options,
     edit_document,
     restore_coords_from_md_filename,
@@ -1031,6 +1032,23 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             md_filename,
             old_text,
             new_text,
+        )
+
+    async def delete_md_file(
+        self,
+        context: Context,
+        md_filename: str,
+        old_text: str = "",
+        item_id: str = "",
+    ) -> list[str]:
+        """异步协程：委托 DomainStore.delete_md_file（``asyncio.to_thread``），文档记忆 F08。"""
+        return await asyncio.to_thread(
+            delete_document,
+            self._domain_store,
+            context,
+            md_filename,
+            old_text,
+            item_id,
         )
 
     def _write_binding(self, units: list[MemoryUnit]) -> PipelineBinding | None:

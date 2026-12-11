@@ -8,6 +8,7 @@
 
 RoutingDomainStore 的共享画像编辑通过 `edit_shared_profile` 委托当前活动数据面；
 活动插件未实现时保留可选契约的能力不支持错误，不回退普通编辑。
+共享文档删除通过 `delete_md_file` 转发 `collective_path` 和授权的 `profile_scopes`。
 
 ## 模块地图
 

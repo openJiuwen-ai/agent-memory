@@ -94,6 +94,90 @@ def test_profile_scope_injection_is_rejected():
         MdOpsMixin._reject_internal_document_options(context)
 
 
+@pytest.mark.parametrize("deny_sibling", [False, True])
+def test_shared_profile_delete_authorizes_and_forwards_all_agent_scopes(deny_sibling):
+    """整块删除共享画像：对每个 agent scope 判 DELETE，再带授权 scope 集合委托内核。"""
+    from dataclasses import replace
+
+    scopes = [SCOPE, replace(SCOPE, agent="another")]
+    originals = [
+        MemoryUnit(id="0", scope=scopes[0], segments=[Segment(content="old fact")]),
+        MemoryUnit(id="1", scope=scopes[1], segments=[Segment(content="other fact")]),
+    ]
+    authorized = []
+    forwarded = []
+
+    async def delete(context, md_filename, old_text, item_id):
+        forwarded.append((context, md_filename, old_text, item_id))
+        return ["0"]
+
+    def authorize(_security, scope, action, operation):
+        authorized.append((scope, action, operation))
+        if deny_sibling and scope == scopes[1]:
+            raise PermissionDeniedError("sibling denied")
+
+    api = SimpleNamespace(
+        _collective_document_units=lambda *_args: originals,
+        _authorize=authorize,
+        _commands=SimpleNamespace(delete_md_file=delete),
+        _log=lambda *_args, **_kwargs: None,
+    )
+    security = SimpleNamespace(auth=SimpleNamespace(actor="user"))
+    if deny_sibling:
+        with pytest.raises(PermissionDeniedError, match="sibling denied"):
+            MdOpsMixin._delete_shared_document(
+                api, ["USER.md"], scopes, "USER.md", "old fact", "", security,
+            )
+        assert not forwarded
+        return
+    assert MdOpsMixin._delete_shared_document(
+        api, ["USER.md"], scopes, "USER.md", "old fact", "", security,
+    ) == ["0"]
+    assert [scope for scope, _, _ in authorized] == scopes
+    assert all(action == "delete" and operation == "delete_md_file"
+               for _, action, operation in authorized)
+    context = forwarded[0][0]
+    assert context.extensions["_authorized_profile_scopes"] == scopes
+    assert context.extensions["_authorized_collective_document"] == "USER.md"
+    # item_id 可选中内容重复的另一条
+    MdOpsMixin._delete_shared_document(
+        api, ["USER.md"], scopes, "USER.md", "", "1", security,
+    )
+    assert forwarded[1][3] == "1"
+    with pytest.raises(Exception, match="No matching visible document memory"):
+        MdOpsMixin._delete_shared_document(
+            api, ["USER.md"], scopes, "USER.md", "missing text", "", security,
+        )
+
+
+def test_delete_md_file_entry_rejects_empty_selector():
+    """入参校验在鉴权之后：不可信上下文先被拒，空选择器才报 ValidationError。"""
+    from jiuwen_memory.common.errors import ValidationError
+
+    authorized = []
+    api = SimpleNamespace(
+        _require_document_delete_selector=MdOpsMixin._require_document_delete_selector,
+        _authorize=lambda _security, _scope, action, operation: (
+            authorized.append((action, operation)) or {}
+        ),
+        _reject_internal_document_options=lambda *_args: None,
+        _shared_profile=lambda *_args: False,
+        _ensure_space_writable=lambda *_args: None,
+        _ensure_audit_integrity_healthy=lambda *_args: None,
+    )
+    with pytest.raises(ValidationError, match="old_text or item_id"):
+        MdOpsMixin.delete_md_file(
+            api, Context(scope=SCOPE), "MEMORY.md", "",
+            security=SimpleNamespace(auth=SimpleNamespace(actor="user")),
+        )
+    assert authorized == [("delete", "delete_md_file")]
+
+
+def test_delete_md_file_is_registered_as_content_delete_entry():
+    rule = ENTRY_RULES["delete_md_file"]
+    assert (rule.axis, rule.action) == (SpaceAxis.CONTENT, SpaceAction.DELETE)
+
+
 class _FakeEngine:
     """记录调用；返回带瞬态键的 unit 以验证出口剥离。"""
 
@@ -497,3 +581,47 @@ def test_read_md_file_denies_without_authorization() -> None:
             Context(scope=SCOPE, extensions={}), "MEMORY.md", security=security
         )
     assert len(fake.calls) == 0, "PEP 拒绝时不得委托 Engine"
+
+
+@pytest.mark.parametrize("paths,contents", [
+    (["memory/new/MEMORY.md", "memory/legacy/MEMORY.md"], ["same fact", "same fact"]),
+])
+def test_shared_delete_rejects_ambiguous_matches_before_writing(paths, contents):
+    from unittest.mock import AsyncMock
+
+    from jiuwen_memory.common.errors import ValidationError
+
+    units = [MemoryUnit(id=str(index), scope=SCOPE, segments=[Segment(content=content)])
+             for index, content in enumerate(contents)]
+    command = AsyncMock()
+    api = SimpleNamespace(
+        _collective_document_units=lambda path, *_args: (
+            units if len(paths) == 1 else [units[paths.index(path)]]
+        ),
+        _commands=SimpleNamespace(delete_md_file=command),
+    )
+    with pytest.raises(ValidationError, match="one visible original memory"):
+        MdOpsMixin._delete_shared_document(
+            api, paths, [SCOPE], "USER.md" if len(paths) == 1 else "MEMORY.md",
+            "fact", "", SimpleNamespace(),
+        )
+    command.assert_not_called()
+
+
+def test_shared_delete_defers_same_path_multiline_selection_to_store():
+    from unittest.mock import AsyncMock
+
+    units = [MemoryUnit(id=str(index), scope=SCOPE, segments=[Segment(content=text)])
+             for index, text in enumerate(["first fact", "second fact"])]
+    command = AsyncMock(return_value=["0", "1"])
+    api = SimpleNamespace(
+        _collective_document_units=lambda *_args: units,
+        _commands=SimpleNamespace(delete_md_file=command),
+        _authorize=lambda *_args: None,
+        _log=lambda *_args, **_kwargs: None,
+    )
+    assert MdOpsMixin._delete_shared_document(
+        api, ["USER.md"], [SCOPE], "USER.md", "fact", "",
+        SimpleNamespace(auth=SimpleNamespace(actor="user")),
+    ) == ["0", "1"]
+    command.assert_awaited_once()

@@ -459,6 +459,76 @@ def test_http_work_code_profile_scope_sync_and_restart(memory_http_url, monkeypa
 
 
 @pytest.mark.parametrize("memory_http_url", ["document"], indirect=True)
+def test_http_delete_md_file_removes_whole_memory(memory_http_url, monkeypatch):
+    """agent-memory #379：Work 会话删除共享画像 USER.md 的一条整记忆；Code 会话删除项目记忆。"""
+    from jiuwen_memory.construction.extractor_impl.keyword_extractor import KeywordExtractor
+
+    original = KeywordExtractor.extract
+
+    def classify(self, units, **kwargs):
+        derived = original(self, units, **kwargs)
+        for unit in derived:
+            if unit.content.startswith("User prefers"):
+                unit.system_metadata["memory_class"] = "user_profile"
+        return derived
+
+    monkeypatch.setattr(KeywordExtractor, "extract", classify)
+
+    async def run():
+        def providers(scene, project):
+            return AgentMemoryMemoryProvider(
+                base_url=memory_http_url, scene=scene, project=project, agent_id="delete-agent",
+            )
+
+        work = providers("agent", "delete-repo")
+        await work.initialize(user_id="delete-user", scope_id="tenant", session_id="")
+        code = providers("code", "delete-repo")
+        await code.initialize(user_id="delete-user", scope_id="tenant", session_id="")
+        prefix = "agent_memory_coding_memory_"
+
+        async def call(provider, tool, args):
+            return json.loads(await provider.handle_tool_call(tool, args))
+
+        try:
+            for fact in ("User prefers concise answers", "User prefers amber lamps",
+                         "User prefers tea"):
+                assert await call(code, prefix + "write", {"content": fact}) == {"success": True}
+            before = await call(work, "agent_memory_read_md_file", {"md_filename": "USER.md"})
+            assert len(before["blocks"]) == 3
+
+            deleted = await call(work, "agent_memory_delete_md_file", {
+                "md_filename": "USER.md", "old_text": "amber lamps",
+            })
+            assert deleted["success"] is True and deleted["count"] == 1, deleted
+            after = await call(work, "agent_memory_read_md_file", {"md_filename": "USER.md"})
+            assert [block["memory"] for block in after["blocks"]] == [
+                "User prefers concise answers", "User prefers tea",
+            ]
+            assert "amber lamps" not in await work.prefetch("amber lamps concise tea")
+
+            missing = await call(work, "agent_memory_delete_md_file", {
+                "md_filename": "USER.md", "old_text": "no such memory",
+            })
+            assert missing["success"] is False and "rejected" in missing["error"], missing
+
+            assert await call(code, prefix + "write", {"content": "Repository uses Cedar7319"}) == {
+                "success": True,
+            }
+            removed = await call(code, prefix + "delete", {
+                "md_filename": "MEMORY.md", "old_text": "Cedar7319",
+            })
+            assert removed["success"] is True and removed["count"] == 1, removed
+            remaining = await call(code, prefix + "read", {"md_filename": "MEMORY.md"})
+            assert "Cedar7319" not in json.dumps(remaining)
+            assert "Cedar7319" not in await code.prefetch("Cedar7319")
+        finally:
+            await work.shutdown()
+            await code.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("memory_http_url", ["document"], indirect=True)
 def test_http_denied_scope_does_not_claim_write_and_recovers(memory_http_url):
     """The real server denies a target outside its authenticated USER boundary."""
     async def run():

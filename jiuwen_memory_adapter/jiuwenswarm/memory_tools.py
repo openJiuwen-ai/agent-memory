@@ -179,7 +179,8 @@ EDIT_MD_SCHEMA: dict[str, Any] = {
         "stored: replaces old_text with new_text in place (old_text must appear exactly "
         "once in the file, an error otherwise; the edit supersedes the affected memory "
         "units and returns the new ones). Do NOT call proactively — ONLY call this tool when the "
-        "user explicitly asks to modify, correct, or delete an existing stored memory. Use "
+        "user explicitly asks to modify or correct an existing stored memory; to remove a whole "
+        "memory use agent_memory_delete_md_file instead. Use "
         "agent_memory_read_md_file FIRST to locate the exact current text — personal info may "
         "live in USER.md or a daily file (YYYY-MM-DD.md)."
     ),
@@ -196,7 +197,10 @@ EDIT_MD_SCHEMA: dict[str, Any] = {
             },
             "new_text": {
                 "type": "string",
-                "description": "Replacement text (empty string deletes old_text).",
+                "description": (
+                    "Replacement text (must be non-empty; "
+                    "use agent_memory_delete_md_file to remove a memory)."
+                ),
             },
             "project": {
                 "type": "string",
@@ -206,6 +210,47 @@ EDIT_MD_SCHEMA: dict[str, Any] = {
             },
         },
         "required": ["md_filename", "old_text", "new_text"],
+    },
+}
+
+DELETE_MD_SCHEMA: dict[str, Any] = {
+    "name": "agent_memory_delete_md_file",
+    "description": (
+        "Delete ONE existing memory block from a markdown memory file, including its "
+        "title. Use this — NOT agent_memory_edit_md_file — whenever the user asks to "
+        "delete, forget, or remove a stored memory. Use agent_memory_read_md_file FIRST to "
+        "locate the exact current text. Pass old_text that appears in exactly one memory "
+        "block; when several blocks share the same text, pass the item_id of the block to "
+        "delete. Do NOT call proactively — ONLY when the user explicitly asks."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "md_filename": {
+                "type": "string",
+                "description": "Memory filename: USER.md, MEMORY.md, or YYYY-MM-DD.md.",
+            },
+            "old_text": {
+                "type": "string",
+                "description": (
+                    "Exact text of the memory block to delete; must match exactly one block."
+                ),
+            },
+            "item_id": {
+                "type": "string",
+                "description": (
+                    "The item_id of the memory to delete (from agent_memory_read_md_file); "
+                    "required only when the same text appears in several blocks."
+                ),
+            },
+            "project": {
+                "type": "string",
+                "description": (
+                    "Project coordinate; omit to delete from the cross-project file (memory root)."
+                ),
+            },
+        },
+        "required": ["md_filename", "old_text"],
     },
 }
 
@@ -288,7 +333,7 @@ async def edit_document(context: MemorySceneContext, args: dict[str, Any]) -> st
         return json.dumps({"success": False, "error": "Missing required parameter: md_filename"})
     if not old_text:
         return json.dumps({"success": False, "error": "Missing required parameter: old_text"})
-    # new_text 允许空串（old_text → "" 即删除该片段）。
+    # new_text 允许空串（仅普通文档可删片段；共享文档被内核拒绝，整条删除走 delete 工具）。
     project = str(args.get("project") or "")
     # md文件接口 F08：按 md_filename + old_text 文件内唯一替换，继承式 SUPERSEDE——
     # 返回受影响的**新** unit（旧版已失效）。old_text 不存在/不唯一由
@@ -320,4 +365,34 @@ async def edit_document(context: MemorySceneContext, args: dict[str, Any]) -> st
             "count": len(blocks),
             "units": blocks,
         }
+    )
+
+
+async def delete_document(context: MemorySceneContext, args: dict[str, Any]) -> str:
+    """Delete one complete memory block and report the removed memory ids."""
+    scope = context.scope
+    md_filename = str(args.get("md_filename") or "")
+    old_text = str(args.get("old_text") or "")
+    item_id = str(args.get("item_id") or "")
+    if not md_filename:
+        return json.dumps({"success": False, "error": "Missing required parameter: md_filename"})
+    if not old_text and not item_id:
+        return json.dumps({"success": False, "error": "Missing required parameter: old_text"})
+    project = str(args.get("project") or "")
+    # old_text 须唯一命中一个记忆块（或以 item_id 指定）；未命中 / 命中多块由内核抛
+    # NotFoundError / ValidationError（经 client 透出给 LLM）。
+    deleted = await context.client.delete_md_file(
+        md_filename, scope, old_text, item_id=item_id, project=project
+    )
+    if deleted is None:
+        return json.dumps(
+            {"success": False, "error": "AgentMemory delete_md_file failed (server unavailable)."}
+        )
+    logger.info(
+        "[AgentMemoryMemoryProvider] agent_memory_delete_md_file file=%s -> count=%d",
+        md_filename,
+        len(deleted),
+    )
+    return json.dumps(
+        {"success": True, "md_filename": md_filename, "count": len(deleted), "deleted": deleted}
     )

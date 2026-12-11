@@ -83,7 +83,8 @@ def test_streamable_http_initializes_and_lists_tools(
             "memory_list_collective_members",
         } <= names
         assert names.isdisjoint({"memory_quarantine_source", "memory_release_source"})
-        assert len(names) == 46
+        assert "memory_delete_md_file" in names
+        assert len(names) == 47
         response = client.post(
             "/mcp",
             headers=session_headers,
