@@ -938,6 +938,7 @@ memory、其他模型协议、持久化/分布式审批和外部历史导入；�
 
 - **内核保留与防盲继承**：`is_credential` 纳入 `KERNEL_SYSTEM_METADATA_KEYS` 与 `_NON_PROPAGATED_SYSTEM_METADATA_KEYS`——外部写入/更新入参禁止伪造或改写撤标，通用 `inherited_system_metadata` 不盲目传播该键；过滤与索引投影统一将布尔 `True` 与大小写/空白不敏感 `"true"` 归一为 `"true"`，其余与缺失视为非凭据。
 - **全链路隔离边界**：
+  - 批内标记冲突：单 Agent 文档抽取在生成派生单元前检查全部有效候选。同一来源的相同正文只要被标记为凭据，就只发布凭据版本，避免未标记副本进入普通预取。比较时去掉首尾空白，保留大小写与内部空白。
   - 抽取与落盘：`AgentLlmExtractor`（含文档模式子类）将凭据统一标 `is_credential="true"` 并收口至 `long_term_memory`（绝不写入 `USER.md`）；不做逐条凭据重判的派生抽取路径在任一源带凭据时显式保留该标记。
   - 去重、演进、抽象与建树：所有去重/演进实现隔离凭据与非凭据及 `user_profile`/`daily_memory`；`Evolver` 在公共整合编排边界统一排除凭据输入并做出口溯源兜底，保证替换任意 `Abstractor` 插件均满足 S09 §7/§11 安全不退化；层次建树入口过滤未挂父凭据叶节点并在父节点构建时保守回写。
   - 编辑与手工同步：`edit_md_file` 对齐编辑及跨块兜底、以及 `LocalWatchdog` 手工编辑同步均在替换含凭据旧块（或看门狗无法查回旧块确认分类）时保留/保守标记 `is_credential="true"`（纯追加不误标）。

@@ -177,6 +177,9 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
    经验专用模式要求 Curator 且仅接受 experience 条目。索引维护不作为 evolve 模式。
 
 7. **去重召回与判定分离**
+   生成派生单元前，`agent_llm` 与 `document_fact` 在整批有效候选中检查凭据标签冲突。
+   同源正文去掉首尾空白后逐字相同时，只要有候选标记为凭据，就只保留凭据版本。
+   普通候选按来源、归一化正文和有效类别去重；凭据正文保留大小写与内部空白差异。
    `Dedup` 接口只管召回（向量化/分词 → Store.search → 加载 → 聚合取 max），判定
    （ADD/UPDATE/SUPERSEDE/NOOP）与落盘归 Evolver 实现：
    `OrchestratingEvolver._evolve_extract`（legacy）启用 `dedup_extract` 时由 `_dedup_batch` 耦合判定与落盘；

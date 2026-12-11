@@ -622,6 +622,10 @@ _NON_USER_PROFILE_ROLES = frozenset({"assistant", "tool"})
 _IS_CREDENTIAL_KEY = "is_credential"
 
 
+def _effective_memory_class(memory_class: str) -> str:
+    return memory_class if memory_class in _MEMORY_CLASSES else _DEFAULT_MEMORY_CLASS
+
+
 def _is_credential_flag(value: object) -> bool:
     """只认布尔 True 与大小写不敏感字符串 ``"true"``，防止模型字符串输出漏检凭据。"""
     return normalize_is_credential_value(value) == "true"
@@ -705,14 +709,43 @@ class AgentLlmExtractor(ExtractorImpl):
         """
         meta: dict[str, object] = ExtractorImpl._candidate_metadata(item, source, memory_class)
         source_meta = source.system_metadata or {}
-        effective_class = (
-            memory_class if memory_class in _MEMORY_CLASSES else _DEFAULT_MEMORY_CLASS
-        )
-        if effective_class == _USER_PROFILE_CLASS:
+        if memory_class == _USER_PROFILE_CLASS:
             _clear_project_metadata(meta, source_meta)
         if _is_credential_flag(item.get(_IS_CREDENTIAL_KEY)):
             meta[_IS_CREDENTIAL_KEY] = "true"
         return meta
+
+    @staticmethod
+    def _batch_dedup_key(
+        candidate: ExtractionCandidate, source: MemoryUnit, normalized: str,
+    ) -> tuple[str, ...]:
+        # 与派生单元的元数据合并顺序一致：候选类别覆盖来源类别，凭据标记仅取自候选。
+        raw_class = candidate.metadata.get(
+            MEMORY_CLASS_KEY, source.system_metadata.get(MEMORY_CLASS_KEY),
+        )
+        memory_class = _effective_memory_class(str(raw_class or "").strip())
+        if _is_credential_flag(candidate.metadata.get(_IS_CREDENTIAL_KEY)):
+            # 凭据值可能区分大小写和内部空白。
+            return source.id, memory_class, "credential", candidate.content.strip()
+        return source.id, memory_class, normalized
+
+    def build_units(
+        self, candidates: list[ExtractionCandidate], source_units: list[MemoryUnit],
+    ) -> list[MemoryUnit]:
+        """同源同文有矛盾标签时只发布凭据版本，保留其余候选的原始顺序。"""
+        credential_bodies = {
+            (item.source_unit_id, item.content.strip()) for item in candidates
+            if _is_credential_flag(item.metadata.get(_IS_CREDENTIAL_KEY))
+        }
+        if credential_bodies:
+            accepted = []
+            for item in candidates:
+                key = (item.source_unit_id, item.content.strip())
+                marked = _is_credential_flag(item.metadata.get(_IS_CREDENTIAL_KEY))
+                if key not in credential_bodies or marked:
+                    accepted.append(item)
+            candidates = accepted
+        return super().build_units(candidates, source_units)
 
     def build_candidates(
         self, items: list[dict], units: list[MemoryUnit],
@@ -781,7 +814,8 @@ class AgentLlmExtractor(ExtractorImpl):
         for unit in derived:
             metadata = unit.system_metadata or {}
             memory_class = str(metadata.get(MEMORY_CLASS_KEY, "") or "").strip()
-            if memory_class not in _MEMORY_CLASSES:
+            effective_class = _effective_memory_class(memory_class)
+            if memory_class != effective_class:
                 if memory_class:
                     logger.warning(
                         "AgentLlmExtractor: 非法 memory_class=%r，兜底 %s（unit=%s）",
@@ -789,11 +823,10 @@ class AgentLlmExtractor(ExtractorImpl):
                         _DEFAULT_MEMORY_CLASS,
                         unit.id[:8],
                     )
-                metadata[MEMORY_CLASS_KEY] = _DEFAULT_MEMORY_CLASS
+                metadata[MEMORY_CLASS_KEY] = effective_class
                 unit.system_metadata = metadata
-                memory_class = _DEFAULT_MEMORY_CLASS
             if (
-                memory_class == _USER_PROFILE_CLASS
+                effective_class == _USER_PROFILE_CLASS
                 or _is_credential_flag(metadata.get(_IS_CREDENTIAL_KEY))
             ) and unit.tier is MemoryTier.EPISODIC:
                 unit.tier = MemoryTier.SEMANTIC

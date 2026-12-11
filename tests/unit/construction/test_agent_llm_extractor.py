@@ -216,6 +216,81 @@ def test_memory_class_missing_falls_back():
     )
 
 
+@pytest.mark.parametrize(
+    ("source_class", "candidate_class", "explicit_class"),
+    [
+        (None, None, "long_term_memory"),
+        ("daily_memory", "invalid", "long_term_memory"),
+        ("daily_memory", None, "daily_memory"),
+    ],
+)
+def test_batch_dedup_uses_effective_class(source_class, candidate_class, explicit_class):
+    source = create_test_unit("u1", "使用 Alpha 节点")
+    if source_class:
+        source.system_metadata[MEMORY_CLASS_KEY] = source_class
+    first = json.loads(_candidate_json(memory_class=candidate_class))[0]
+    first["content"] = "使用 Alpha 节点"
+    second = {**first, "content": "使用  ALPHA 节点", "memory_class": explicit_class}
+    ext, _ = _make([json.dumps([first, second])])
+
+    result = ext.extract([source])
+
+    assert len(result) == 1, "同一最终类别内应折叠大小写与空白差异"
+    assert result[0].system_metadata[MEMORY_CLASS_KEY] == explicit_class
+    assert result[0].content == first["content"]
+
+
+@pytest.mark.parametrize("credential_first", [True, False])
+def test_conflicting_credential_label_does_not_publish_plain_copy(tmp_path, credential_first):
+    from jiuwen_memory.storage.markdown_impl.local_markdown_store import LocalMarkdownStore
+
+    source = create_test_unit()
+    ordinary = json.loads(_candidate_json())[0]
+    ordinary.update(content="测试标记 Sample-A", project_fact=False)
+    credential = {**ordinary, "content": "  测试标记 Sample-A ", "is_credential": True}
+    summary = {**ordinary, "content": "用户已完成授权配置"}
+    pair = [credential, ordinary] if credential_first else [ordinary, credential]
+    items = [*pair, credential, summary]
+    ext, _ = _make([json.dumps(items)], extractor_type=DocumentFactExtractor)
+    result = ext.extract([source])
+
+    assert len(result) == 2
+    protected, diary = result
+    assert protected.system_metadata[MEMORY_CLASS_KEY] == "long_term_memory"
+    assert protected.system_metadata["is_credential"] == "true"
+    assert diary.system_metadata[MEMORY_CLASS_KEY] == "daily_memory"
+    LocalMarkdownStore(root=str(tmp_path)).write(source.scope, result)
+    long_term = (tmp_path / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+    daily_file, = (tmp_path / "memory" / "daily_memory").glob("*.md")
+    daily = daily_file.read_text(encoding="utf-8")
+    assert long_term.count(ordinary["content"]) == 1
+    assert ordinary["content"] not in daily
+    assert summary["content"] in daily
+
+
+def test_credential_conflict_requires_same_source_and_exact_text():
+    sources = [create_test_unit("u1"), create_test_unit("u2")]
+    ordinary = json.loads(_candidate_json())[0]
+    ordinary["content"] = "Sample A"
+    credential = {**ordinary, "is_credential": True}
+    items = [
+        credential,
+        {**credential, "content": "Sample a"},
+        {**ordinary, "content": "Sample  A"},
+        {**ordinary, "source_id": "u2"},
+        {**credential, "source_id": "u2", "confidence": 0.1},
+    ]
+    ext, _ = _make([json.dumps(items)])
+
+    result = ext.extract(sources)
+
+    assert [(unit.source_ref, unit.content, unit.system_metadata.get("is_credential"))
+            for unit in result] == [
+        ("u1", "Sample A", "true"), ("u1", "Sample a", "true"),
+        ("u1", "Sample  A", None), ("u2", "Sample A", None),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # 可复用标识另抽稳定事实（prompt 规则）+ user_profile 层级收口
 # ---------------------------------------------------------------------------
