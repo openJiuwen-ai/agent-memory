@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 日期 | 2026-10-24 |
-| 影响范围 | `jiuwen_memory/common/time_utils.py`（`first_absolute_date` + 两形态正则）、`jiuwen_memory/retrieval/query_parser_impl/time_parse.py`（查询侧回退）、`jiuwen_memory/ingest/ingestor_impl/simple_ingestor.py`（写入侧 `t_event`） |
+| 影响范围 | `jiuwen_memory/common/time_utils.py`（共享日期解析，保留日/月粒度）、`jiuwen_memory/retrieval/query_parser_impl/time_parse.py`（查询侧回退）、`jiuwen_memory/ingest/ingestor_impl/simple_ingestor.py`（写入侧 `t_event`） |
 | 测试基线 | TDD 新增用例全绿；全量 unit 失败集合与干净 HEAD 基线一致（既有测试隔离 flakiness，零新增） |
 | Refs | issue #252（查"6月8日"无法命中记忆里的"6月8日"）、AGENTS.md 约束「歧义情况默认归档」 |
 
@@ -29,7 +29,7 @@
 无年形态  (?<![\d年])(\d{1,2})月(\d{1,2})[日号]
 ```
 
-- 两侧调用：查询侧 `time_parse`（相对规则解析不出时回退本函数生成当日窗）、
+- 两侧调用：查询侧 `time_parse`（相对规则解析不出时按日期粒度生成日窗或月窗）、
   写入侧 `SimpleIngestor.ingest`（`t_event=first_absolute_date(content, now)`）。
 - 匹配按文本位置排序取首个；同位时分组多者（带年）优先（仅稳定排序用）。
 - 带年用显式年份；无年按 `now.year` 补齐，时区取 `now` 的时区，返回当日零点。
@@ -75,3 +75,13 @@
   time_parse 相对规则回退 9 + ingest 写入侧 3），全部通过。
 - 集成验证：写「6月8日团建」→ 查「6月8日」仅命中该条；ISO 写入
   （2026-06-08）与中文写入跨格式互相命中；查无记忆的「6月15日」空召回。
+
+
+## 月粒度扩展（issue #405）
+
+- 「8月」「2026年8月」与完整日期共用匹配顺序；无显式年的月份按当前年解释。
+  显式相对年在查询侧仍由相对规则解释，非法完整日期不应降级成裸月。
+- 查询按整月套用既有半开索引窗，写入以月初为 `t_event`。直存只存单个事件时间，
+  因此不引入新的索引字段或区间数据结构。
+- 历史未知时间记录继续按既有哨兵规则召回；本次不回填。Schema 属性的年月精度
+  仍使用其独立的区间表示。

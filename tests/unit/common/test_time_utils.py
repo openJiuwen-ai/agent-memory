@@ -90,3 +90,20 @@ def test_position_order_skips_invalid_leading_with_year_form() -> None:
     assert first_absolute_date("2026年13月40日，6月6日团建", NOW) == datetime(
         2026, 6, 6, tzinfo=UTC
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("8月部门组织团建", datetime(2026, 8, 1, tzinfo=UTC)),
+        ("2025年的8月部门组织团建", datetime(2025, 8, 1, tzinfo=UTC)),
+        ("13月团建，8月活动", datetime(2026, 8, 1, tzinfo=UTC)),
+        ("8月活动，9月9日开会", datetime(2026, 8, 1, tzinfo=UTC)),
+        ("去年 8月活动", None),
+        ("2026年8月 32日团建", None),
+        ("编号12026年的8月", None),
+        ("18月团建", None),
+    ],
+)
+def test_first_absolute_date_handles_month_precision(text, expected) -> None:
+    assert first_absolute_date(text, NOW) == expected

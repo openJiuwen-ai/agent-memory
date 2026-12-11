@@ -18,6 +18,10 @@ _ABSOLUTE_DATE_PATTERNS = (
     re.compile(r"(?<!\d)(\d{4})[-/年][的，,\s]*(\d{1,2})[-/月][的，,\s]*(\d{1,2})(?:[日号])?(?!\d)"),
     re.compile(r"(?<![\d年])(\d{1,2})月(\d{1,2})[日号]"),
 )
+_ABSOLUTE_MONTH_PATTERN = re.compile(
+    r"(?<![\d年])(?:(\d{4})年[的，,\s]*)?(\d{1,2})月(?!\d|\s*(?:\d+\s*)?[日号])"
+)
+_YEAR_PREFIX = re.compile(r"年[的，,\s]*$")
 
 
 def as_utc(value: datetime) -> datetime:
@@ -33,7 +37,13 @@ def epoch_ms(value: datetime) -> int:
 
 
 def first_absolute_date(text: str, now: datetime) -> datetime | None:
-    """提取文本中第一个绝对日期，返回当日零点（时区取 ``now`` 的时区）。
+    """返回首个绝对日期的零点，月粒度取该月第一天。"""
+    match = first_absolute_date_match(text, now)
+    return match[0] if match is not None else None
+
+
+def first_absolute_date_match(text: str, now: datetime) -> tuple[datetime, bool] | None:
+    """返回首个绝对日期的零点与是否为月粒度（时区取 ``now`` 的时区）。
 
     - 「第一个」按文本位置计、跨形态一致（「6月6日团建，2026年6月8日吃饭」取
       6月6日）。带年份的日期用显式年份；无年份按 ``now.year`` 补齐（跨年写入/
@@ -49,18 +59,22 @@ def first_absolute_date(text: str, now: datetime) -> datetime | None:
     matches: list[tuple[int, re.Match[str]]] = []
     for pattern in _ABSOLUTE_DATE_PATTERNS:
         matches.extend((match.start(), match) for match in pattern.finditer(text))
-    # 按文本位置取首个；同位时分组多（带年）者优先——两形态起始本就不重叠，仅为稳定排序。
-    matches.sort(key=lambda pair: (pair[0], -len(pair[1].groups())))
-    for _position, match in matches:
-        # 带年形态分组为 (year, month, day)，无年形态为 (month, day)。
-        *year, month, day = match.groups()
+    matches.extend((match.start(), match) for match in _ABSOLUTE_MONTH_PATTERN.finditer(text))
+    # 同一位置优先使用完整日期，月粒度匹配在最后加入。
+    matches.sort(key=lambda pair: pair[0])
+    for position, match in matches:
+        month_only = match.re is _ABSOLUTE_MONTH_PATTERN
+        if month_only:
+            year, month = match.groups()
+            if year is None and _YEAR_PREFIX.search(text, 0, position):
+                continue
+            day = "1"
+        else:
+            *years, month, day = match.groups()
+            year = years[0] if years else None
         try:
-            return datetime(
-                int(year[0]) if year else now.year,
-                int(month),
-                int(day),
-                tzinfo=tzinfo,
-            )
+            start = datetime(int(year) if year else now.year, int(month), int(day), tzinfo=tzinfo)
+            return start, month_only
         except ValueError:
             continue
     return None
