@@ -1,4 +1,4 @@
-"""RoutingStoreManager/RoutingDomainStore：按 ``store_manager.active`` 动态选用（F02/Store拆分 F07）。"""
+"""RoutingStoreManager/RoutingDomainStore：按 active 动态选用（F02/Store拆分 F07）。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.type_def import MemoryUnit, Scope, Segment
+from jiuwen_memory.common.type_def import Context, MemoryUnit, Scope, Segment
 from jiuwen_memory.common.type_def.entity import EntityStoreFilters
 from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
 from jiuwen_memory.config.routing import ActiveRouter, RoutingStoreManager
@@ -56,6 +56,24 @@ def test_routing_store_manager_switches_by_active() -> None:
 
     cfg.put("store_manager.active", "ops")
     assert {u.id for u in domain.list(_SCOPE).items} == {"in-ops"}
+
+
+def test_routed_shared_profile_delete_reaches_active_document_store(tmp_path):
+    from jiuwen_memory.control.engine_impl.doc_mode_support import delete_document
+    from tests.unit.storage.test_composite_domain_store import SCOPE, _build_doc_store, _write_unit
+
+    backend = _build_doc_store(tmp_path)
+    _write_unit(backend, "profile", "profile fact", metadata={
+        "memory_class": "user_profile", "md_filename": "USER.md", "md_title": "Profile",
+    })
+    manager = MagicMock()
+    manager.domain_store.return_value = backend
+    cfg = DictConfigSource({"store_manager.active": "docs"})
+    storage = RoutingStoreManager(_router({"docs": manager}, cfg, default="docs"))
+    context = Context(scope=SCOPE, extensions={"_authorized_profile_scopes": [SCOPE]})
+    assert delete_document(storage.domain_store(), context, "USER.md", "", "profile") == ["profile"]
+    assert (tmp_path / "USER.md").read_text(encoding="utf8") == ""
+    assert backend.get(SCOPE, ["profile"]) == []
 
 
 def test_routing_store_manager_unknown_active_raises() -> None:

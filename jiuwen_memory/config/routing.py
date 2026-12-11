@@ -841,6 +841,24 @@ class RoutingDomainStore(DomainStore):
             scope, md_basename, old_text, new_text, project=project, access=access
         )
 
+    def delete_md_file(
+        self,
+        scope: Scope,
+        md_basename: str,
+        old_text: str = "",
+        item_id: str = "",
+        *,
+        project: str = "",
+        access: StorageAccessContext | None = None,
+        team: str = "",
+        collective_path: str = "",
+        profile_scopes: list[Scope] | None = None,
+    ) -> list[str]:
+        return self._active_domain().delete_md_file(
+            scope, md_basename, old_text, item_id, project=project, team=team,
+            access=access, collective_path=collective_path, profile_scopes=profile_scopes,
+        )
+
     def edit_shared_profile(
         self,
         scope: Scope,

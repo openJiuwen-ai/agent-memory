@@ -12,8 +12,10 @@ from jiuwen_memory.api import (
     FilterClause,
     FilterOp,
     MemoryPatch,
+    MemoryUnit,
     PermissionDeniedError,
     Scope,
+    Segment,
     ServerRuntime,
     ValidationError,
     assemble_runtime,
@@ -302,5 +304,63 @@ def test_unrouted_agent_document_search_uses_project_coords(tmp_path) -> None:
         assert not api.search("zephyr", p1_context, filters=p2_filter, security=security).items
         explicit = api.search("zephyr", unscoped, filters=p2_filter, security=security)
         assert {item.unit_id for item in explicit.items} == {p2.id}
+    finally:
+        runtime.close()
+
+
+def test_public_api_deletes_shared_profile_by_cross_line_text(tmp_path):
+    runtime = assemble_runtime(config=_doc_config(tmp_path, watch=False))
+    scope = Scope(org="acme", user="alice")
+    security = internal_context(ScopedAuthenticator(scope))
+    try:
+        units = [MemoryUnit(id=str(index), scope=scope, segments=[Segment(content=text)],
+                            system_metadata={"memory_class": "user_profile",
+                                             "md_title": "Facts", "md_filename": "USER.md"})
+                 for index, text in enumerate(("first fact", "second fact"))]
+        # Seed the persisted per-line index of a manually edited block.
+        # pylint: disable-next=protected-access
+        runtime._kernel.storage.shadow_index().insert_units(scope, units)
+        profile = tmp_path / "USER.md"
+        profile.write_text("# Facts\nfirst fact\nsecond fact\n\n", encoding="utf8")
+        deleted = runtime.api.delete_md_file(
+            Context(scope=scope), "USER.md", "first fact\nsecond fact", security=security,
+        )
+        assert set(deleted) == {unit.id for unit in units}
+        assert profile.read_text(encoding="utf8") == ""
+        assert runtime.api.read_md_file(Context(scope=scope), "USER.md", security=security) == []
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("filename", ["USER.md", "MEMORY.md"])
+def test_public_document_delete_inside_running_event_loop(tmp_path, filename):
+    runtime = assemble_runtime(config=_doc_config(tmp_path, watch=False))
+    scope = Scope(org="acme", user="alice")
+    security = internal_context(ScopedAuthenticator(scope))
+    profile = filename == "USER.md"
+    relative = "USER.md" if profile else "memory/MEMORY.md"
+    unit = MemoryUnit(
+        id="loop-delete", scope=scope, segments=[Segment(content="loop fact")],
+        system_metadata={
+            "memory_class": "user_profile" if profile else "long_term_memory",
+            "md_filename": relative, "md_title": "Loop",
+        },
+    )
+    try:
+        # Seed the real document and index; invoke the public API from the caller's loop.
+        # pylint: disable-next=protected-access
+        runtime._kernel.storage.shadow_index().insert_units(scope, [unit])
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# Loop\nloop fact\n\n", encoding="utf8")
+
+        async def caller():
+            return runtime.api.delete_md_file(
+                Context(scope=scope), filename, "loop fact", security=security,
+            )
+
+        assert asyncio.run(caller()) == ["loop-delete"]
+        assert path.read_text(encoding="utf8") == ""
+        assert runtime.api.read_md_file(Context(scope=scope), filename, security=security) == []
     finally:
         runtime.close()
