@@ -145,6 +145,13 @@ def _consolidation_identity(scope: Scope, identifier: str) -> str:
     return json.dumps([scope.org, scope.space, scope.user, scope.agent, scope.session, identifier])
 
 
+def _split_block(lines: list[str]) -> tuple[str, str]:
+    """把一个 md 块的行拆成 ``(标题行, 正文)``；首行不是 ``# `` 标题时标题行为空串。"""
+    if lines[0].startswith("# "):
+        return lines[0], "\n".join(lines[1:])
+    return "", "\n".join(lines)
+
+
 @dataclass
 class _KVConsolidationState:
     owner: Scope
@@ -1548,6 +1555,179 @@ class CompositeDomainStore(DomainStore):
                     )
                 raise
             return shadow.get_units(scope, new_unit_ids)
+
+    def delete_md_file(
+        self,
+        scope: Scope,
+        md_basename: str,
+        old_text: str = "",
+        item_id: str = "",
+        *,
+        project: str = "",
+        access: StorageAccessContext | None = None,
+        team: str = "",
+        collective_path: str = "",
+        profile_scopes: list[Scope] | None = None,
+    ) -> list[str]:
+        """md 文件级删除一个记忆块并同步 shadow，返回被删除的 active unit_id（F08）。
+
+        写窗保护下：读全文按块定位（``old_text`` 命中唯一块，或 ``item_id`` 指定承载
+        该块的 unit）→ ``remove_content`` 删 md 块（标题随块删除）→ ``delete_units`` 删
+        shadow 中承载该块正文行的 active unit。shadow 删除失败时回写旧全文补偿。删除不
+        保留继任版本（区别于 ``edit_md_file`` 的继承式 SUPERSEDE）。非文档模式抛
+        ``ValidationError``。块须带标题行——裸正文块（手改产物）无法定位，抛
+        ``NotFoundError``。
+        """
+        self._authorize(access, scope, StorageAction.DELETE, "memory_unit")
+        if not self.should_write_document():
+            raise ValidationError(
+                "delete_md_file requires document mode (write_document=true)"
+            )
+        if not old_text and not item_id:
+            raise ValidationError("delete_md_file requires old_text or item_id")
+        md = self._raw_markdown()
+        shadow = self._raw_shadow_index()
+        rel_path = collective_path or MarkdownStore.resolve_md_path(md_basename, project, team=team)
+        search_scopes = [scope]
+        if profile_scopes is not None:
+            if rel_path != "USER.md" or scope not in profile_scopes:
+                raise ValidationError(
+                    "Shared profile delete requires USER.md and its original scope"
+                )
+            home = (scope.org, scope.space, scope.user, scope.session)
+            for related in profile_scopes:
+                if (related.org, related.space, related.user, related.session) != home:
+                    raise ValidationError(
+                        "Shared profile delete cannot cross user identity or session"
+                    )
+                self._authorize(access, related, StorageAction.DELETE, "memory_unit")
+            search_scopes = profile_scopes
+        document_options = {"project": project, **({"team": team} if team else {})}
+        if collective_path:
+            document_options["collective_path"] = collective_path
+        with document_operation(md.root, shadow.write_lock_key, writing=True):
+            raw_old = md.read_content(scope, md_basename, **document_options)
+            # (标题行, 正文) 列表；标题行为空串表示裸正文块。按空行切块，与 remove_content 同口径。
+            blocks: list[tuple[str, str]] = []
+            lines: list[str] = []
+            for line in raw_old.splitlines():
+                if line.strip():
+                    lines.append(line)
+                elif lines:
+                    blocks.append(_split_block(lines))
+                    lines = []
+            if lines:
+                blocks.append(_split_block(lines))
+            # 目标块：item_id 未给出时，old_text 须恰好命中一个块。
+            selected = [
+                (heading, body) for heading, body in blocks
+                if old_text and old_text in body
+            ]
+            if not item_id and len(selected) != 1:
+                if not selected:
+                    raise NotFoundError(f"old_text not found in {md_basename!r}: {old_text!r}")
+                raise ValidationError(
+                    f"old_text matches {len(selected)} memory blocks in {md_basename!r}; "
+                    "pass the item_id of the block to delete"
+                )
+            rows = shadow.list_units_by_md(scope, rel_path)
+            row_ids = [uid for uid, _ in rows]
+            units = [
+                unit
+                for search in search_scopes
+                for unit in shadow.get_units(search, row_ids)
+            ]
+            if item_id:
+                targets = []
+                for unit in units:
+                    if unit.id == item_id and unit.lifecycle == LifecycleState.ACTIVE:
+                        targets.append(unit)
+                if not targets:
+                    raise NotFoundError(message="No matching active memory in the document")
+                target = targets[0]
+                title = memory_block_title(
+                    target, daily=class_from_md_path(rel_path) == "daily_memory",
+                )
+                selected = [
+                    (heading, body) for heading, body in blocks
+                    if target.content == body or target.content in body.split("\n")
+                ]
+                titled = [block for block in selected if block[0] == f"# {title}"]
+                if titled:
+                    selected = titled
+                if not selected:
+                    raise NotFoundError(message="No matching active memory in the document")
+                if len(selected) != 1:
+                    raise ValidationError("item_id cannot identify one unique memory block")
+            heading, body = selected[0]
+            body_hashes = {content_hash(text) for text in [body, *body.split("\n")]}
+            remaining = blocks.copy()
+            remaining.remove((heading, body))
+
+            def belongs_to_block(unit, block_heading, block_body):
+                title = memory_block_title(
+                    unit, daily=class_from_md_path(rel_path) == "daily_memory",
+                )
+                return (
+                    (not title or block_heading == f"# {title}")
+                    and (unit.content == block_body or unit.content in block_body.split("\n"))
+                )
+
+            owners = []
+            for unit in units:
+                if unit.lifecycle != LifecycleState.ACTIVE:
+                    continue
+                if content_hash(unit.content) not in body_hashes:
+                    continue
+                if not belongs_to_block(unit, heading, body):
+                    continue
+                if any(belongs_to_block(unit, other_heading, other_body)
+                       for other_heading, other_body in remaining):
+                    continue
+                owners.append((unit.scope, unit))
+            if not owners or (item_id and not any(unit.id == item_id for _, unit in owners)):
+                raise NotFoundError(message="No matching active memory in the document")
+            if any(
+                unit.system_metadata.get("memory_type") == "experience"
+                for _, unit in owners
+            ):
+                raise ValidationError("Experience memory cannot be deleted by document block")
+            if is_collective_diary_path(rel_path) and owners:
+                self._require_diary_block(md, shadow, owners[0][1], text=raw_old)
+            removed_ids: list[tuple[Scope, list[MemoryUnit]]] = []
+            try:
+                if not md.remove_content(scope, rel_path, body, title=heading[2:] or None):
+                    raise NotFoundError(message="Memory block was not found in the document")
+                try:
+                    grouped: list[tuple[Scope, list[MemoryUnit]]] = []
+                    for owner_scope, unit in owners:
+                        for group in grouped:
+                            if group[0] == owner_scope:
+                                group[1].append(unit)
+                                break
+                        else:
+                            grouped.append((owner_scope, [unit]))
+                    for owner_scope, group in grouped:
+                        shadow.delete_units(owner_scope, [unit.id for unit in group])
+                        removed_ids.append((owner_scope, group))
+                except Exception:
+                    # shadow 回滚：把已删的 unit 插回（delete 后 id 已释放，insert 不冲突）。
+                    for owner_scope, group in removed_ids:
+                        try:
+                            shadow.insert_units(owner_scope, group)
+                        except Exception as rb_exc:
+                            logger.warning("delete_md_file shadow 补偿回滚失败: %s", rb_exc)
+                    raise
+            except Exception:
+                # md 侧补偿：无条件回写删除前全文，让「异常等价于未发生」对 md 成立。
+                try:
+                    md.restore_content(scope, md_basename, raw_old, **document_options)
+                except Exception as restore_exc:
+                    logger.warning(
+                        "delete_md_file md 回滚失败 %s: %s", md_basename, restore_exc
+                    )
+                raise
+            return [unit.id for _, unit in owners]
 
     def _supersede_shadow_for_md(
         self,

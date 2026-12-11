@@ -1133,6 +1133,35 @@ async def memory_edit_md_file(
     )
 
 
+@mcp.tool()
+async def memory_delete_md_file(
+    context: dict,
+    md_filename: str,
+    old_text: str = "",
+    item_id: str = "",
+    ctx: Context = None,
+) -> list[str]:
+    """删除 markdown 文件中的一个完整记忆块（标题随块删除），返回被删除的 unit_id。
+
+    仅文档模式支持，需具备 DELETE 权限。
+
+    context: {"scope": {...}, "extensions": {"coords": {"project": "..."}}}。
+    md_filename: 文件 basename，如 USER.md、MEMORY.md 或 YYYY-MM-DD.md。
+    old_text: 须恰好出现在一个记忆块内；未命中或命中多个块时返回错误。
+    item_id: read_md_file 返回的 unit_id，用于在内容重复的块中指定要删除的那一个。
+    """
+    return await _invoke(
+        "delete_md_file",
+        {
+            "context": context,
+            "md_filename": md_filename,
+            "old_text": old_text,
+            "item_id": item_id,
+        },
+        context=ctx,
+    )
+
+
 def _tighten_tool_arg_models() -> None:
     """把每个工具的参数模型收紧为 extra=forbid，与 HTTP/CLI 严格契约对齐。
 

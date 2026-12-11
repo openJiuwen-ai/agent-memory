@@ -742,6 +742,7 @@ HTTP 与本地 CLI 保留 OpenAI SDK `RateLimitError` 类型，错误体的 `err
 | 数据面 | `evolve` | 原有四种演进与 dreaming | [evolve](#evolve) | F01、F02 |
 | 数据面（文档模式，经 Engine 窄端口） | `read_md_file` | 已实现；仅文档模式可用 | [read_md_file](#read_md_file) | F08 |
 | 数据面（文档模式） | `edit_md_file` | 已实现；仅文档模式可用 | [edit_md_file](#edit_md_file) | F08 |
+| 数据面（文档模式） | `delete_md_file` | 已实现；仅文档模式可用 | [delete_md_file](#delete_md_file) | F08 |
 | 任务面（委托 Scheduler / IngestJobController） | `job_status` | 已实现 | [job_status](#job_status) | F01 |
 | 任务面 | `job_cancel` | 已实现 | [job_cancel](#job_cancel) | F01 |
 | 治理面（委托 Governor） | `inspect` | 已实现 | [inspect](#inspect) | F01 |
@@ -1359,6 +1360,23 @@ def edit_md_file(
 与 `update` 的差别：`update` 按 `unit_id` 做 SUPERSEDE/OVERWRITE（替换整个 unit.content）；本方法按文件内 `old_text` 做局部文本替换，保留文件其他部分。edit 走「继承式 SUPERSEDE」——新 unit 继承旧 unit 的元数据 + 新 id + `supersedes` 指向旧 id + 旧版标记 SUPERSEDED（F08 D4）。返回新 unit（旧版已失效，返回它会让调用方误用失效 id）。
 
 鉴权 `WRITE` 对 `context.scope` 单段（与 `add` 同口径——edit 本质是写入新记忆，语义对齐 `add` 而非 `update`，F08 D5 / R6）。写入前置状态校验经 `_ensure_space_writable`（与 `add` 同，装配空间级判定时由 `ENTRY_RULES` 登记 `edit_md_file` 触发 `_ensure_space_state_allows`）。返回前剥瞬态键。
+
+#### delete_md_file
+
+```python
+def delete_md_file(
+    context: Context,
+    md_filename: str,
+    old_text: str = "",
+    *,
+    security: RequestSecurityContext,
+    item_id: str = "",
+) -> list[str]: ...
+```
+
+删除 `md_filename` 中的一个完整记忆块（标题随块删除），返回被删除的 unit_id。`old_text` 须恰好出现在一个记忆块内：未命中抛 `NotFoundError`，命中多个块抛 `ValidationError`；同一文本出现在多条记忆中时，改用 `read_md_file` 返回的 `item_id` 指定要删除的那一条，并通过标题区分；仍无法唯一定位则拒绝。必须存在授权 Scope 内的 active shadow，否则抛 `NotFoundError`，不修改文件。多行块删除全部关联单元，其他块仍使用的单元保留。仅文档模式可用。
+
+与 `edit_md_file` 的差别：edit 是继承式 SUPERSEDE，旧块换成新块；本方法直接删除 md 块和对应的记忆单元，不保留继任版本，用于「忘记某条记忆」，且允许删到文件为空。鉴权 `DELETE` 对 `context.scope` 单段（与 `delete` 同口径），共享画像与群体文档对每个关联 scope 分别判权。
 
 ---
 

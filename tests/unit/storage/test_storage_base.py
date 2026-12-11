@@ -139,6 +139,10 @@ class UnitOnlyDomainStore(DomainStore):
     def edit_md_file(self, scope, md_basename, old_text, new_text, *, project="", access=None):
         raise UnsupportedStorageCapabilityError("markdown", md_basename)
 
+    def delete_md_file(self, scope, md_basename, old_text="", item_id="", *, project="",
+                       access=None, team="", profile_scopes=None):
+        raise UnsupportedStorageCapabilityError("markdown", md_basename)
+
     def health(self) -> None:
         return None
 

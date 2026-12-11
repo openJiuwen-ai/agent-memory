@@ -460,3 +460,19 @@ class MemoryEngine(ControlOperator):
 
         非文档模式（``InMemoryEngine``）抛 ``ValidationError``。
         """
+
+    @abstractmethod
+    async def delete_md_file(
+        self,
+        context: Context,
+        md_filename: str,
+        old_text: str = "",
+        item_id: str = "",
+    ) -> list[str]:
+        """异步协程：按 md 文件 basename 删除一个记忆块，返回被删除的 active unit_id（F08）。
+
+        入参形态与 :meth:`read_md_file` 一致（``context: Context``）。``old_text`` 须唯一
+        命中一块，或以 ``item_id`` 指定承载该块的 unit。经
+        ``DomainStore.delete_md_file``（``asyncio.to_thread`` 委托）在写窗保护下删除 md
+        块并同步 shadow。非文档模式（``InMemoryEngine``）抛 ``ValidationError``。
+        """

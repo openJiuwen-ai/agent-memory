@@ -231,9 +231,25 @@ agent-core 的 `ExternalMemoryRail` 是纯透传机制（从 provider 拿 schema
 
 > **md 侧零触碰**：步骤 4 后 md 已是最终态，步骤 5 只动 shadow 表（标旧版 + 插新版），不再调 `md.write`/`md.replace_content`/`md.remove_content`——这是与现有 `domain_store.update` SUPERSEDE 路径（先改 shadow 再改 md）的根本差异，因 edit_md_file 的 md 改动在 edit_content 阶段就完成了。
 
+### delete_md_file 实现路径
+
+对应 issue #379：此前没有「删除整条记忆」的入口，只能用 `edit_md_file` 传空 `new_text` 模拟，而共享文档的集体编辑校验要求保留非空块，必然被拒。
+
+1. API 层鉴权 `DELETE` 对 `context.scope` 单段（与 `delete` 同口径）；共享画像与群体文档沿用 edit 的多 scope 授权口径
+2. 进入写窗口，`md.read_content(...)` 读全文，按空行切成（标题行, 正文）块
+3. 定位目标块：`old_text` 须恰好命中一个块（未命中抛 `NotFoundError`，命中多个抛 `ValidationError`）；或由 `item_id` 指定承载该块的 active unit，以标题区分重复正文，仍有歧义则拒绝
+4. 取该文件下生命周期为 active、正文行哈希属于目标块的 unit 作为待删集合（共享画像跨 agent scope 一并取）
+5. `md.remove_content(...)` 删 md 块（标题随块删除）
+6. `shadow.delete_units(...)` 删除对应 unit；失败时把已删 unit 插回并回写旧全文，再重抛
+7. 返回被删除的 unit_id 列表
+
+删除前必须找到授权 Scope 内该块的 active shadow；无索引归属的文本命中不允许修改 Markdown。按 ID 定位后仍清理整个多行块的关联单元，保留其他块仍使用的单元。动态 StoreManager 透传共享文档路径和授权 Scope 集合。
+
+与 edit 的差别：删除不保留继任版本（旧 unit 直接删除而非标记 SUPERSEDED），也不做「必须保留一个非空块」校验，因此可以删到文件为空。块须带标题行；手改产生的裸正文块无法定位，抛 `NotFoundError`。
+
 ## 验证
 
-> 待实现后填充实测结果。测试路径镜像源码，存储后端用内存实现。
+2026-12-11 补充整块删除回归：重复正文按 ID 精确删除、多行块完整清理、跨 Scope 拒绝、动态路由共享画像删除，以及 provider SDK / 真实 HTTP 链路。测试路径镜像源码，存储后端使用本地 Markdown 与 SQLite shadow。
 
 | 测试文件 | 覆盖 |
 |---|---|
@@ -250,3 +266,5 @@ agent-core 的 `ExternalMemoryRail` 是纯透传机制（从 provider 拿 schema
 4. **看门狗与 edit_md_file 两套构造逻辑不合并**：`collect_blocks_from_text`（原看门狗 `_collect_new_contents`）/ `_build_unit` 提取到 `_md_blocks.py` 共享模块后，看门狗的 scope 继承（`latest_scope_by_md`）与「删旧建新」逻辑须一并保留（看门狗面对任意文件修改，仍走删旧建新、不继承元数据——edit_md_file 的继承式 SUPERSEDE 是 DomainStore 专用路径，不改造看门狗），避免回归。
 5. **InMemoryEngine 不支持**：read_md_file / edit_md_file 仅文档模式可用，`InMemoryEngine` 抛 `ValidationError`。若未来 InMemoryEngine 需支持，需另议非文档模式的 md 文件语义（当前非文档模式真源是 KV，无 md 文件）。
 6. **line_range 切断块的 hash 匹配**：read_md_file 按 line_range 切片后，被切断的不完整块算出的 hash 匹配不上 shadow 里的完整块 hash，自然跳过——这是预期行为（只返回完整块对应的 unit），但 provider 层转 `MdFileContent` 时若需要切断块的原文，应直接读 md 原文而非依赖 MemoryUnit list（见 `jiuwen-memory-md文件接口设计.md` §2.5 选项 a）。
+
+共享文档删除在委托写入前校验跨当前／legacy 路径的唯一性；同路径的多行索引单元由存储层按物理块校验唯一性，群体文档不得因匹配多个 Scope 而静默只删其中一个。Team 删除允许只传 item_id，old_text 省略或为空白时按空串处理。MCP 工具注册与真实 HTTP 启动测试同步包含 memory_delete_md_file。

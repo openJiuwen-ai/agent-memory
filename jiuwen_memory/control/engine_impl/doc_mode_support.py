@@ -32,6 +32,23 @@ def edit_document(
     )
 
 
+def delete_document(
+    domain: DomainStore, context: Context, filename: str, old_text: str, item_id: str,
+) -> list[str]:
+    """Dispatch shared-profile deletes through the API-authorized scope collection."""
+    scopes = context.extensions.get("_authorized_profile_scopes")
+    if scopes is not None:
+        if filename != "USER.md":
+            raise ValidationError("Shared profile delete requires USER.md")
+        return domain.delete_md_file(
+            context.scope, filename, old_text, item_id,
+            collective_path="USER.md", profile_scopes=scopes,
+        )
+    return domain.delete_md_file(
+        context.scope, filename, old_text, item_id, **document_options(context),
+    )
+
+
 def project_from_context(context: Context) -> str:
     """从 ``context.extensions["coords"]["project"]`` 取 project 标量，空落空串（F08）。
 

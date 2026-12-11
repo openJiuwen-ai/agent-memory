@@ -74,7 +74,7 @@ def test_registered_scene_uses_existing_provider_pipeline(tmp_path, monkeypatch)
             await provider.initialize(
                 user_id="user", scope_id="org", agent_id="reviewer", session_id="",
             )
-            assert len(provider.get_tool_schemas()) == 4
+            assert len(provider.get_tool_schemas()) == 5
             assert "Coding memory" in provider.system_prompt_block()
             result = json.loads(await provider.handle_tool_call(
                 TOOL_PREFIX + "write", {"content": "review fact"},

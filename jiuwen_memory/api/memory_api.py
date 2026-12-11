@@ -556,6 +556,30 @@ class MemoryAPI(ABC):
         """
 
     @abstractmethod
+    def delete_md_file(
+        self,
+        context: Context,
+        md_filename: str,
+        old_text: str = "",
+        *,
+        security: RequestSecurityContext,
+        item_id: str = "",
+    ) -> list[str]:
+        """按 ``md_filename`` 删除一个完整的记忆块（标题随块删除），返回被删除的 unit_id。
+
+        定位方式二选一：``old_text`` 须恰好出现在文件的一个记忆块内（未命中抛
+        :class:`~common.errors.NotFoundError`，命中多个块抛
+        :class:`~common.errors.ValidationError`）；或传 :meth:`read_md_file` 返回的
+        ``item_id`` 指定承载该块的 unit。与 :meth:`edit_md_file` 的差别：edit 是继承式
+        SUPERSEDE（旧块换成新块），本方法直接删除且不保留继任版本，用于「忘记某条
+        记忆」。
+
+        本层据 ``context.scope`` 鉴权 ``DELETE``（单段，与 :meth:`delete` 同口径）。
+        USER.md 共享画像与群体文档沿用 ``edit_md_file`` 的多 scope 授权口径。
+        仅文档模式可用。
+        """
+
+    @abstractmethod
     def check_write(
         self,
         scope: Scope,

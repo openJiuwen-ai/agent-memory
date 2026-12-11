@@ -931,7 +931,7 @@ class HttpServer(Server):
                 portal_route = path == "/portal" or self.path.startswith("/portal/api/")
                 verb = path.removeprefix("/v1/")
                 private_route = path.startswith("/local/hook/") or verb in CONFIG_VERBS or verb in {
-                    _PROFILE_PREFETCH_VERB, "read_md_file", "edit_md_file",
+                    _PROFILE_PREFETCH_VERB, "read_md_file", "edit_md_file", "delete_md_file",
                 }
                 if portal_route or self._uses_portal_session() or private_route:
                     self.send_header("Cache-Control", "no-store")

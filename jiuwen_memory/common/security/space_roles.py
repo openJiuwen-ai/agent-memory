@@ -227,6 +227,8 @@ ENTRY_RULES: dict[str, EntryRule] = {
     # 否则 edit_md_file 在 FROZEN 空间漏掉状态校验（_ensure_space_writable 在该形态 early return）。
     "read_md_file": EntryRule(SpaceAxis.CONTENT, SpaceAction.READ),
     "edit_md_file": EntryRule(SpaceAxis.CONTENT, SpaceAction.WRITE),
+    # 整块遗忘不产生继任版本，动作对齐 delete（内容轴 DELETE），同样登记以触发空间状态校验。
+    "delete_md_file": EntryRule(SpaceAxis.CONTENT, SpaceAction.DELETE),
     # 去重与遗忘两种演进模式取 UPDATE，由鉴权点按模式覆盖本表的默认动作；
     # 两种模式都不放宽到「本人所写」——输入是一批条目，逐条判会使一次调用部分生效。
     "evolve": EntryRule(SpaceAxis.CONTENT, SpaceAction.WRITE, own_actions_apply=False),

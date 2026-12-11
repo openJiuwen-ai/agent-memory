@@ -229,6 +229,16 @@ class MemoryCommandService:
         """
         return await self._engine.edit_md_file(context, md_filename, old_text, new_text)
 
+    async def delete_md_file(
+        self,
+        context: Context,
+        md_filename: str,
+        old_text: str = "",
+        item_id: str = "",
+    ) -> list[str]:
+        """薄包装：委托 ``MemoryEngine.delete_md_file``（F08 md 文件级删除接口）。"""
+        return await self._engine.delete_md_file(context, md_filename, old_text, item_id)
+
     async def evolve(
         self,
         scope: Scope,

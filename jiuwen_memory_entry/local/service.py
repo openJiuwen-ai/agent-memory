@@ -405,12 +405,14 @@ class _LocalHttpServer(HttpServer):
         project, install_id, spec = self.scene_install(security, collective=True)
         request = payload if isinstance(payload, dict) else {}
         scope = request.get("scope")
-        if verb in ("search", "read_md_file", "edit_md_file"):
+        if verb in ("search", "read_md_file", "edit_md_file", "delete_md_file"):
             context = request.get("context")
             scope = context.get("scope") if isinstance(context, dict) else None
         actor = security.auth.actor
         if (
-            verb not in ("add", "batch_add", "search", "read_md_file", "edit_md_file")
+            verb not in (
+                "add", "batch_add", "search", "read_md_file", "edit_md_file", "delete_md_file",
+            )
             or not isinstance(scope, dict)
             or (scope.get("org"), scope.get("space")) != (actor.org, project)
         ):
