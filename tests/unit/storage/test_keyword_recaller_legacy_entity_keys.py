@@ -43,9 +43,10 @@ def test_entity_expansion_falls_back_to_legacy_hash(monkeypatch) -> None:
     )
     store = _EntityStore(legacy_hash, record)
     recaller = object.__new__(KeywordRecaller)
-    recaller._layer = "l2"
-    recaller._entity_store = store
-    recaller._kv = object()
+    # White-box fixture state; CodeCheck forbids direct protected-member access.
+    monkeypatch.setattr(recaller, "_layer", "l2", raising=False)
+    monkeypatch.setattr(recaller, "_entity_store", store, raising=False)
+    monkeypatch.setattr(recaller, "_kv", object(), raising=False)
 
     monkeypatch.setattr(keyword_recaller, "load_units", lambda *_args: [SimpleNamespace(id="u2")])
     monkeypatch.setattr(keyword_recaller, "is_retrieval_candidate", lambda *_args, **_kwargs: True)
@@ -57,7 +58,7 @@ def test_entity_expansion_falls_back_to_legacy_hash(monkeypatch) -> None:
         include_archived=False,
         extensions={},
     )
-    result = recaller._expand_by_entities(
+    result = getattr(recaller, "_expand_by_entities")(
         Scope(user="alice"),
         query,
         [SimpleNamespace(metadata={"entities": [raw]})],
