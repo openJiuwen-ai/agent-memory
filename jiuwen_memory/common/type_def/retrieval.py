@@ -30,6 +30,9 @@ class RecallChannel(str, Enum):
     TEMPORAL = "temporal"
     SPACE = "space"
     HIERARCHY = "hierarchy"  # 结构遍历诊断，不参与召回融合
+    # QMD 共识召回（multi-channel 独立外部路线）。
+    # QMD consensus recall (independent external multi-channel route).
+    QMD = "qmd"
 
 
 @dataclass
@@ -68,6 +71,10 @@ class ParsedQuery:
     span_end: datetime | None = None
     rewrite_status: str = "off"  # off / used / fallback / no_intent
     rewrite_fallback_reason: str = ""  # 仅 fallback 状态有值
+    # 层级策略开关快照；仅由需要区分平库与树扩展的检索器读取。
+    # Hierarchy policy snapshot, read only by retrievers that distinguish
+    # flat and tree behavior.
+    hierarchy_policy_enabled: bool | None = None
 
 
 @dataclass
@@ -78,6 +85,10 @@ class ScoredUnit:
     score: float = 0.0
     channel: RecallChannel = RecallChannel.VECTOR
     evidence: list[ChannelEvidence] = field(default_factory=list)
+    # 产生该候选的 QMD/树路线根 ID，按首次出现顺序去重。
+    # QMD/tree route root IDs that produced this candidate, deduplicated in
+    # first-seen order.
+    route_roots: tuple[str, ...] = ()
 
 
 @dataclass
@@ -88,6 +99,10 @@ class ScoredMemoryUnit:
     score: float = 0.0
     channel: RecallChannel = RecallChannel.VECTOR
     evidence: list[ChannelEvidence] = field(default_factory=list)
+    # 物化时保留路线根，供请求局部 parent 特征使用。
+    # Route roots retained through materialization for request-local parent
+    # features.
+    route_roots: tuple[str, ...] = ()
 
     @property
     def unit_id(self) -> str:

@@ -307,6 +307,13 @@ HTTP 返回 502。该限制不改变连接、限流、上游 5xx 的原重试分
 - `RerankResolution`：`kept_indices`（保留的输入下标，稳定子序列）+ `duplicates`（`DuplicateGroup` 列表）+ `conflict_dropped`（冲突丢弃下标）；`keep_all(n)` 类方法构造全保留默认结果。
 - `DuplicateGroup`：重复簇的 `representative`（保留下标）+ `dropped`（被去重下标）。
 
+内置注册名另增 `multi_channel_rearrangement`。它是无状态的本地请求级 rearrangement，
+只在 `common.multi_channel_selection.use_multi_channel_selection(...)` 激活的 ContextVar
+作用域内工作，按输入单元顺序返回分数；未激活或缺少准备状态时显式失败，不回退到
+`overlap`，也不覆写普通 `resolve`。该 target 由
+`common/reranker/reranker_impl/__init__.py` import 实现模块触发注册。ContextVar 必须在
+`finally` 中 reset，插件实例不得保存跨请求候选或分数。
+
 `kept_indices` 只做选择不合成内容——每个保留下标仍指向真源 `MemoryUnit`，`unit_id` ↔ 真源对应不断裂。
 
 ### AuditLogger（`audit/base.py`）
@@ -506,6 +513,22 @@ F04 安全能力总纲对应的契约层（认证 / 密码学 / 保护 / 授权 
 | `matches_filter_value` | `(object, FilterClause) -> bool` | 真源与内存索引共用的标量/数组/缺值比较 |
 | `matches_memory_unit` | `(MemoryUnit, FilterExpr \| None) -> bool` | retrieval 真源复核和 KV list 共用的 MemoryUnit 字段投影与过滤求值 |
 | `AuditEvent` | id / actor / target / action / target_id / layer / decision / occurred_at / detail | 审计事件；`actor` 与 `target` 均为 Scope，支持 actor_* 与 target_* 字段过滤；`detail` 可承载 `acting_user` / `role` / `credential_id` / `auth_method` 等认证审计字段 |
+
+### 检索共享类型的向后兼容增量
+
+`type_def/retrieval.py` 保持既有位置参数兼容，仅追加可选字段和枚举值：
+
+- `RecallChannel.QMD = "qmd"` 表示 QMD 召回通道；`SPACE` / `HIERARCHY` 的诊断用途不变。
+- `ParsedQuery.hierarchy_policy_enabled: bool | None = None` 位于末尾，保存请求的可信
+  树策略快照；None 表示未提供该快照。它不是新增的公开 `MemoryAPI.search` 参数。
+- `ScoredUnit.route_roots: tuple[str, ...] = ()` 与
+  `ScoredMemoryUnit.route_roots: tuple[str, ...] = ()` 位于末尾，记录产生候选的
+  QMD / 树路线根 id（按首次出现顺序去重）；默认空元组，既有 `evidence: list[ChannelEvidence]` 继续保存逐来源
+  融合证据，普通未设置 route roots 的候选无需改写构造参数。
+
+`multi_channel_selection.py` 只承载策略、预算、独立来源 RRF、选择准备、head/tail 分配及
+请求局部 ContextVar 等共享纯逻辑，不 import retrieval / storage 的实现模块。调用方负责
+在请求结束时恢复上下文；common 不持有请求级单例，也不定义新的 MemoryAPI 数据返回字段。
 
 ### 安全类型（`security/types.py`）
 

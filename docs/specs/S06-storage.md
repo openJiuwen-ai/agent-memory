@@ -281,7 +281,8 @@ params 显式覆盖 → `globals.store_manager` → `"default"` 三级链解析�
 **数据面装配参数归位（F07）**：`store_manager.<inst>.params` **不承载任何数据面配置**——
 九类端口由命名空间全量聚合（声明即端口），与 params 无关。数据面的全部装配参数住在
 `store_manager.<inst>.params.domain_stores: {<name>: {...}}`：`preferred_retrieval_pipeline`
-/ `kv_store` / `domain_store_target` / 七个 `*_recaller` 选择键。`default` 可显式声明且
+/ `kv_store` / `domain_store_target` / 七个既有基础 `*_recaller` 选择键，以及默认 false 的
+`multi_channel_qmd_enabled` 和可选 `multi_channel_qmd_recaller` 选择键。`default` 可显式声明且
 **必建**（整段缺省时按全默认构造）。
 
 **继承规则只有一条，对所有键统一生效**：`default` entry 是 base，命名 entry overlay 在其
@@ -348,8 +349,40 @@ globals，inline dict 拒绝），缺省 `"default"`。注意与跨切面开关�
 
 **装配**：`CompositeDomainStore.for_manager(manager, ds_config)` 内按能力开关
 （`vector_enabled` / `graph_enabled` / `layers_index_enabled`，`config.get` 回退 globals）与
-`domain_stores.<name>` 的七个 `*_recaller` 选择键同步组装，构建期 fail-fast。手工/测试接线
+`domain_stores.<name>` 的七个既有基础 `*_recaller` 选择键同步组装，构建期 fail-fast。
+`multi_channel_qmd_enabled=true` 时再经 `multi_channel_qmd_recaller` 选择键追加一路，
+缺省 target 为 `multi_channel_qmd`；默认 false，不改变普通装配。该追加位于非文档
+Composite 数据面路径，文档模式的 shadow / graph 提前返回分支不组装它。手工/测试接线
 走 `bind_recallers`（同一实例不允许绑定两套不同 recaller）。
+
+#### `multi_channel_qmd` 请求局部契约
+
+该实现注册名是 `multi_channel_qmd`，通道为 `RecallChannel.QMD`，`supports_shards()`
+返回 false。builder 读取受管 `fulltext_store` / `kv_store` 名字及以下可选参数：
+
+| 参数 | 默认 | 约束 / 语义 |
+|---|---|---|
+| `route_limit` | `None` | 正整数或 None；非空时限制输出上界，`MULTI_CHANNEL_ROUTE_LIMIT_EXTENSION`（`_multi_channel_route_limit`）请求值还会进一步取较小值，并在全文后端调用前从扩展中移除 |
+| `tree_root_limit` | `8` | 正整数；本次树路线选择的初始根上限 |
+| `tree_novel_limit` | `40` | 正整数或 None；进入 tree novel 合并前先移除全部 BM25 seed id，再限制树结果数量；None 不启用该数量截断 |
+
+缺少 fulltext 端口时返回空列表；缺少 KV、`hierarchy_policy_enabled is False`、没有可选根
+或所选根不存在真实双向父子边时，只返回 flat BM25 候选。hierarchy 策略关闭时，初始
+`TextQuery.filters=query.scalar_filters`，标量谓词随 BM25 搜索下推；策略未关闭时的初始
+父导向搜索不把叶级谓词强推到父根，树展开后的可见叶必须重新通过
+`is_retrieval_candidate(unit, query, filters=query.recheck_filters)`。
+
+flat 候选保留正 BM25 分和原顺序，改标 QMD，并以自身 id 作为初始 `route_roots`。tree
+路线只做有界桥接、兄弟/次父扩展和沿原生子边的叶物化，不枚举整个 Scope。flat 与 tree
+分别去重、排名，再以等权 RRF（k=60）合并，同 id 合并 `route_roots`。
+请求局部 ID 索引、投影文档和文本分析缓存只按有界 ID 懒加载父/叶正文与 `child_ids`，
+不建立全量词法或向量影子索引。树展开将“点读确认不存在”与结构异常区分处理：缺失
+root 累计 `missing_root_count` 并缓存空展开；缺失 child 累计 `missing_child_count`
+后仅跳过该边，保留其他兄弟分支。每条 parent route 的诊断携带这两个计数，共享展开
+缓存命中不重复计数；只有完整结束的遍历才写缓存，环、超深或超节点遍历不写缓存。
+环、深度/节点上限违规、真实后端读异常及 `PlaintextDataError` 继续传播，不得作为
+缺失节点吞掉。实现地图见 `jiuwen_memory/storage/AGENTS.md`，决策与验证记录见
+[F16](../features/retrieval/F16-multi-channel-scheme-v1.md)。
 
 `scope` 是 `Recaller.recall` 的显式第一入参，不随查询对象携带、不混进 `filters`——与
 S04 的「scope 是独立轴」同一条铁律。召回分数统一「分越大越相关」，chunk→unit 归并由

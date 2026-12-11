@@ -124,6 +124,7 @@
 | `F13` | [F13-filter-governance-playbook](retrieval/F13-filter-governance-playbook.md) | filters 契约治理落地规范（团队执行版） |
 | `F14` | [F14-experience-retrieval](retrieval/F14-experience-retrieval.md) | 经验记忆检索与效用排序 |
 | `F15` | [F15-content-pack](retrieval/F15-content-pack.md) | Top-K 后置内容打包算子（ContentPacker） |
+| `F16` | [F16-multi-channel-scheme-v1](retrieval/F16-multi-channel-scheme-v1.md) | 固定三路召回、来源独立 RRF 与 dual-stage 选择的 opt-in multi-channel 检索方案
 
 ## storage 存储层（`docs/features/storage/`）
 

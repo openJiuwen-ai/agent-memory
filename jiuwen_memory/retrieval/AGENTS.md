@@ -32,8 +32,8 @@
 | `query_parser_impl/` | QueryParser 实现目录（simple_query_parser / sanitize / time_parse） |
 | `fuser_impl/` | Fuser 实现目录（rrf【默认】/ weighted_rrf / score_max）+ `layered_merge` 分层归并前处理；`secondary_scorer/` 子目录是次级排序算子（`SecondaryScorer` 接口 + `default` 分带实现，非 Fuser） |
 | `discloser_impl/` | Discloser 实现目录（structured / truncating） |
-| `selector_impl/` | Selector 实现目录（experience：复现要求 → 排序分 → 探索名额 → 按能力分组；效用部件读 `common/experience.py`）|
-| `retriever_impl/` | Retriever 实现目录；pipeline 经 `StoreManagerProducer.resolve` 取全局 manager 并持其 `domain_store()`；multimodal 组合原生、CLM、ELM 三个过滤分支并执行 RRF 融合 |
+| `selector_impl/` | Selector 实现目录（experience：复现要求 → 排序分 → 探索名额 → 按能力分组；效用部件读 `common/experience.py`；`multi_channel_dual_stage_selector.py` 是请求局部 head/tail 两阶段选择器，注册名 `multi_channel_dual_stage`）|
+| `retriever_impl/` | Retriever 实现目录；pipeline 经 `StoreManagerProducer.resolve` 取全局 manager 并持其 `domain_store()`；`multi_channel_scheme_retriever.py` 注册 `multi_channel_scheme_v1`，实现固定三路来源、请求局部特征、rearrangement 与 dual-stage 选择；multimodal 组合原生、CLM、ELM 三个过滤分支并执行 RRF 融合 |
 | `schema_temporal/` | 只读 Schema TemporalEntity 视图：双轴查询、实体/Property 双路、实体内裁剪、邻居扩展与最终 Source fallback；正式输出为每 Entity 一个结果 |
 | `bootstrap.py` | 统一触发所有检索算子注册 |
 
@@ -261,6 +261,37 @@ L0/L1 分层检索在 content（L2）之外，额外召回预生成的概要（L
 - 经验 Selector 在 threshold 后、top_k 前执行，披露使用选取后的条目副本。
 
 - 阶段前置状态缺失时显式抛出 RuntimeError，不使用会被 Python 优化模式移除的 assert。
+
+### multi-channel 检索变体
+
+- `multi_channel_scheme_retriever.py` 注册 `multi_channel_scheme_v1`。构造走公共
+  `build_pipeline_retriever`，通过 keyword-only `reranker_override` / `selector_override`
+  固定注入 `multi_channel_rearrangement` / `multi_channel_dual_stage`，通过
+  `extra_init` 传 `multi_channel_policy` 与 `discovery_limit`；不要把这两个算法依赖
+  退化成普通可选项，也不要改写普通 pipeline 的默认装配。
+- 策略、预算、初始排名、可见单元、文本分析缓存和准备分数只存
+  `state.multi_channel_state`（普通 pipeline 为 None）。rearrangement 的 ContextVar
+  作用域必须随调用结束 reset；共享 retriever、reranker、selector 不得保存请求中间态。
+- 三路固定为 KEYWORD / VECTOR / QMD，最终来源 id 为 `memory_page_bm25` /
+  `qmd_consensus` / `dense_leaf`；每个来源独立从 1 排名，以 k=60 做 RRF。同通道
+  L0/L1/L2 层级入口沿用 MaxP/分层归并，不得包装成额外独立 RRF 来源。
+- 候选只按有界 id 经 DomainStore 点读，`child_ids` 与正文按需加载，不枚举 Scope。
+  仅 KEYWORD 父根允许在 `parsed.hierarchy_policy_enabled is not False` 且
+  `state.hierarchy` 存在但本次 hierarchy 未启用时，省略普通 TIME 生成父排除；
+  生命周期、事件窗和普通 filters 仍检查。VECTOR/QMD 始终完整
+  `is_retrieval_candidate`。物化后只有无 `child_ids` 的最终叶进入初始排名，
+  `route_roots` 随候选保留。
+- `rerank` 只计算并校验 rearrangement 分数，不按返回分重排、不调用普通
+  `Reranker.resolve`，并保持 `calibrated=False`；`threshold` 与 `secondary_rank`
+  在本变体中是记录跳过原因的 no-op；Select 先 head 后 tail，候选 id 集合必须与
+  准备集合完全一致且不得重复。
+- 当前 `dense_scores={}` 且允许 dense 缺失；不得伪称读取了存储向量或完成完整
+  chunk→unit 余弦 MaxP。缺少 dense 分时不增加 dense 加权。
+- `expand_depth>0` / `rollup=true` 拒绝为 `hierarchy_composition`；显式 shards
+  拒绝为 `sharded_multi_channel_reads`。这是该变体的边界，不改变下文普通树展开、
+  上卷与分片契约。
+- Property 直达 Future 在三路召回前启动并写入 `state.property_recall`；本类不覆写
+  `finalize`，必须保留继承的 join、Schema Temporal 和结果收尾。
 
 角色视图复用已判权关系快照传播依赖失效：supports 正向、requires 反向；视图内按此做保守降级。
 跨视图的复核聚合（`meta.review`、变更日志与影响面传播）已随 2026-11-05 接口合并删除，不再有视图外未检查范围的汇总。

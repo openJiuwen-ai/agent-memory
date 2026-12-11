@@ -2037,7 +2037,10 @@ class CompositeDomainStore(DomainStore):
                     )
                     continue
                 candidates.append(
-                    ScoredMemoryUnit(unit, candidate.score, candidate.channel, candidate.evidence)
+                    ScoredMemoryUnit(
+                        unit, candidate.score, candidate.channel, candidate.evidence,
+                        candidate.route_roots,
+                    )
                 )
             batches.append(RecallBatch(batch.channel, batch.source, candidates))
         return RecallResult(batches=batches, errors=errors)
@@ -2117,6 +2120,11 @@ def _assemble_recallers(config: Any, *, storage: StoreManager) -> list[Any]:
         if config.get("vector_enabled", True):
             recallers.append(_dep("vector_l0_recaller", "vector_l0"))
             recallers.append(_dep("vector_l1_recaller", "vector_l1"))
+    # 仅 multi-channel 数据面 profile 显式开启；普通 pipeline 默认不增加 QMD 入口。
+    # Enable only for an explicit multi-channel data-plane profile; ordinary
+    # pipelines add no QMD entry by default.
+    if config.get("multi_channel_qmd_enabled", False):
+        recallers.append(_dep("multi_channel_qmd_recaller", "multi_channel_qmd"))
     return recallers
 
 

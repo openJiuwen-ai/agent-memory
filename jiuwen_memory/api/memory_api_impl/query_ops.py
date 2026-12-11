@@ -295,7 +295,8 @@ class QueryOpsMixin:
             security, _TrustedRequestTarget(Action.READ, "search", context.scope)
         )
         options = deepcopy(options)
-        if not self._hierarchy_enabled():
+        hierarchy_enabled = self._hierarchy_enabled()
+        if not hierarchy_enabled:
             options = replace(
                 options, hierarchy_kind=None, hierarchy_role=None,
                 span_start=None, span_end=None, expand_depth=0, rollup=False,
@@ -350,6 +351,7 @@ class QueryOpsMixin:
             span_start=hierarchy.span_start, span_end=hierarchy.span_end,
             expand_depth=options.expand_depth, rollup=options.rollup,
             query_context=query_context, pipeline=pipeline,
+            hierarchy_policy_enabled=hierarchy_enabled,
         )
         # 配置中的类型范围在鉴权及视图组装前与调用方过滤一起生效。
         rq = self._queries.prepare_retrieval_query(rq)

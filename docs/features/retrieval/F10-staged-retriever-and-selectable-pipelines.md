@@ -396,3 +396,27 @@ API 在构造授权所用的查询上下文之前经 `prepare_retrieval_query` �
 
 验证增加真实三引擎 API/Engine 回归：仅选名称即可隔离普通/经验/技能、任意别名、
 用户条件冲突为空、调用方对象不变、坏配置拒绝；同时运行原 Selector 和树检索回归。
+
+## 2026-12-06 补充：公共构造函数与变体覆写点
+
+当前普通 pipeline 与分阶段变体共用
+`jiuwen_memory.retrieval.retriever_impl.pipeline_retriever.build_pipeline_retriever`：
+
+`build_pipeline_retriever(config, *, retriever_type=PipelineRetriever,
+extra_init=None, reranker_override=<未设置>, selector_override=<未设置>)`。
+新增参数均为 keyword-only 并保留默认值；`<未设置>` 表示未提供对应 override，
+不是要求调用方传入的字符串或注册名。
+
+- `retriever_type` 指定实际实例类，`extra_init` 在公共构造参数之后更新，用于传入
+  变体专有的构造关键字。变体类仍须接受公共依赖并遵守分阶段状态契约。
+- 未提供 `reranker_override` 时，沿用 `rerank_enabled` 与
+  `RerankerProducer.dep(config, default="overlap")`；未提供 `selector_override` 时，
+  仅在 `selector_enabled=true` 时构造缺省 `experience` Selector。
+- 显式提供 `reranker_override` / `selector_override` 时，该值直接作为本次实例的
+  精排器 / 选取器，不再由普通开关决定；显式传入 `None` 也表示覆盖为不注入，
+  与省略该参数不同。变体使用自己的 rearrangement 时，只有
+  Schema Temporal 确实启用才另建普通 temporal reranker，避免把普通精排器误用于
+  变体候选；普通 `Reranker.resolve` 也不是变体编排的必经步骤。
+- builder 仍解析共享 parser、fuser、discloser、DomainStore、UnitReader、预算和
+  Schema Temporal 依赖，并绑定默认 Expander。上述是当前构造接缝的增量说明，
+  不改变本文原有历史阶段、验证记录和已知遗留。

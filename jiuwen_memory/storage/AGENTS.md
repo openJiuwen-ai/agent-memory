@@ -50,7 +50,7 @@
 | `fs_impl/` | FSStore 实现目录（memory / local / encrypted）；local 的 `root` 晚绑定；encrypted_fs_store.py 用稳定 object_id 绑定 AAD、有界读写并声明 StoreSecurity |
 | `entity_impl/` | EntityStore 实现目录（elasticsearch / memory / shard_routed / legacy）；elasticsearch 同经 `_es_client` 版本路由（`api_style`，7.10.x 兼容，F11）；命名空间中已声明实例经 manager 全量聚合为 ENTITY 端口，消费方按端口名选择；`hosts` / 兼容 `endpoint` 未配时 builder 返 None → 无 ENTITY 能力（增强层装配期降级，不报错）；地址在构造期固定；`elasticsearch_entity_store.py` 声明 `supports_semantic_search=False`（hash-only），写入保持 `refresh="wait_for"` 强可见，支持可配置正时长 `refresh_interval`（默认 `None` 沿用 ES `1s`）与 `number_of_replicas=0`。`in_memory_entity_store.py` 提供契约测试与无外部服务部署用的内存实现；`shard_routed_entity.py` 是 F09 shared / split 包装层（逻辑 id + `{id}@{shard}` 物理文档），仅在内层声明完整枚举能力时声明 `SHARD_RELOCATABLE`，`supports_semantic_search` 按全部分片 `all(...)` 全局交集聚合，且在为 `False` 时于 `search()` 入口统一抛 `UnsupportedCapabilityError`（不因 `shards` 收窄局部放行，满足 S09 §6）；`legacy_entity_store_adapter.py` 过渡旧 `space_id` 签名（声明非原子，分片包装层拒绝） |
 | `store_manager_impl/` | 管理面实现目录；`CompositeStoreManager` 以 `composite` target 自注册。双入口：`__init__` 收已构造的 Store 实例（手工/测试），`from_config` 从配置内部构造九类 Store 与全部命名数据面（装配路径，`_build` 即其一行封装）。含 `_AuthorizedStoreProxy` + ENTITY 专用的 `_AuthorizedEntityStoreProxy` 授权代理、九类端口全量聚合、分片装配校验 `_validate_shard_support`、拓扑登记 `_register_shard_topology`、定位器装配期绑定 `_bind_shard_locators`、连接预算汇总 `_validate_connection_budget`、`_build_domain_stores`（`domain_stores` 段逐套装配，`default` 必建且是命名实例的 overlay base）。**manager 段 params 不承载数据面配置**：端口来自命名空间聚合，数据面参数全在 `domain_stores.<name>` |
-| `domain_store_impl/` | 数据面实现目录；`CompositeDomainStore`（`recallers` property + `bind_recallers` 手工接线口 + `for_manager(manager, config)` 供 manager 装配期直接构造——profile 派生、召回路组装与绑定一次完成；真源 KV 端口名由装配期指名，非硬编码 default）、`_assemble_recallers`（F06 内收设计）与**召回路全家**：契约 `recaller.py`（`Recaller` + `RecallerProducer`，`TOP_NAME=recaller`）+ 实现 `keyword_recaller.py` / `vector_recaller.py` / `graph_recaller.py` + 共用的 `unit_aggregation.py`（chunk→unit MaxP 归并）。Recaller 是数据面内部件而非检索层算子，不继承 `RetrievalOperator`（F07） |
+| `domain_store_impl/` | 数据面实现目录；`CompositeDomainStore`（`recallers` property + `bind_recallers` 手工接线口 + `for_manager(manager, config)` 供 manager 装配期直接构造——profile 派生、召回路组装与绑定一次完成；真源 KV 端口名由装配期指名，非硬编码 default）、`_assemble_recallers`（F06 内收设计）与**召回路全家**：契约 `recaller.py`（`Recaller` + `RecallerProducer`，`TOP_NAME=recaller`）+ 实现 `keyword_recaller.py` / `vector_recaller.py` / `graph_recaller.py` + 共用的 `unit_aggregation.py`（chunk→unit MaxP 归并）+ 可选 `multi_channel_qmd_recaller.py`（注册 `multi_channel_qmd`）+ 共用的 `multi_channel_request_text.py`（有界 ID 点读、惰性子边、可见叶复核与请求局部文本特征）。Recaller 是数据面内部件而非检索层算子，不继承 `RetrievalOperator`（F07） |
 | `markdown.py` / `shadow.py` | 文档视图与机器真源接口及 Producer；local Markdown 与 SQLite shadow 可选装配。群体长期文档及项目日记的可逆目录映射在 `markdown_impl/_md_path.py` |
 | `sync_gate.py` | 同进程根目录与索引资源锁、资源写窗口计数；完整文档修改/补偿与对账共用，独立资源可并行 |
 | `watchdog.py` / `watchdog_impl/` | 文件监听公共生命周期；LocalWatchdog 停止准入后通过线程条件等待已进入 shadow 的工作，排队旧代不再访问依赖；不等待调用方 loop 恢复协程 |
@@ -344,7 +344,8 @@ Milvus 向量后端的 `load_timeout`（默认 30s，须为有限正数）用于
     通过 `_collect_ports` 全量聚合九类 Store 命名空间中的已声明实例，不按 manager params
     的 Store 引用键选择或匿名新建端口；未声明某类 Store 即无该能力。兼容 Recaller 由
     manager 工厂按数据面配置（`vector_enabled`/
-    `graph_enabled`/`layers_index_enabled` 与 `*_recaller` 选择键）在构建期同步组装，装配错误
+    `graph_enabled`/`layers_index_enabled`、基础 `*_recaller` 选择键，以及默认关闭的
+    `multi_channel_qmd_enabled` + 可选 `multi_channel_qmd_recaller`）在构建期同步组装，装配错误
     fail-fast。recaller builder 会经 `StoreManagerProducer.resolve` 回取本 manager，故工厂先
     预注册再组装打破循环依赖：具名构建用 `config.name` 预注册（recaller 命名空间下具名实例的
     `store_manager` 引用走 `build_named` 命中缓存），匿名构建无缓存键用合成名
@@ -385,7 +386,8 @@ Milvus 向量后端的 `load_timeout`（默认 30s，须为有限正数）用于
     （若启用），不在 `RoutingStoreManager` 外包一层。
 15. **数据面参数一律住 `domain_stores.<name>`（F07）**：`store_manager.<inst>.params` 不承载
     任何数据面配置——九类端口由命名空间全量聚合，与 params 无关。`preferred_retrieval_pipeline`
-    / `kv_store` / `domain_store_target` / 七个 `*_recaller` 选择键全在
+    / `kv_store` / `domain_store_target` / 七个既有基础 `*_recaller` 选择键，以及可选
+    `multi_channel_qmd_enabled` / `multi_channel_qmd_recaller` 全在
     `params.domain_stores.<name>` 里。**继承只有一条规则、对所有键统一生效**：`default`
     entry 是 base，命名 entry overlay 在其上，再经 `ComponentConfig.get` 回退 globals。
     base 是必需而非便利——`Factory.dep` 读 `config.params` 直读不回退 globals，命名 entry
@@ -441,6 +443,37 @@ SQLite 影子索引的 temporal 列复用 common/time_utils.epoch_ms，与构建
 
 CompositeDomainStore 与 KeywordRecaller 的真源候选检查传入完整 ParsedQuery；
 不得仅传时间字段，否则会遗漏结构过滤。API 负责鉴权，数据面消费已授权的 Scope 与谓词。
+
+### multi-channel QMD 与请求局部文本读取
+
+- `multi_channel_qmd_recaller.py` 注册 `multi_channel_qmd`，仅在
+  `multi_channel_qmd_enabled=true` 时追加到非文档 Composite 数据面；默认关闭。
+  选择键为 `multi_channel_qmd_recaller`，缺省 target 同名。文档模式提前走 shadow /
+  graph 装配并返回，不把该分支描述成文档召回能力。
+- 构造参数：`route_limit=None`、`tree_root_limit=8`、`tree_novel_limit=40`；后两者分别
+  限制初始根数量和 novel tree 结果，`tree_novel_limit=None` 关闭 novel 数量截断。
+  `tree_novel_limit` / `tree_root_limit` 必须为正整数，`route_limit` 为正整数或 None。
+- 缺 fulltext 返回空；缺 KV、hierarchy 策略明确为 false、无根或没有真实双向父子边时
+  只返回 flat。不得为了启用树路线而伪造父子边或全 Scope 扫描。flat BM25 seed 不因
+  tree novel 截断而删除；tree 结果在 novel 截断前移除全部 seed id；flat/tree 各自去重排名后按 k=60 等权 RRF，
+  同 id 合并 `route_roots`。
+- `hierarchy_policy_enabled is False` 时把 `query.scalar_filters` 下推到初始全文查询；
+  非 false 的父导向初始搜索不把叶级谓词强加给父根。树展开的可见叶必须按完整
+  `is_retrieval_candidate(..., filters=query.recheck_filters)` 复核，不能用索引命中或
+  父根通过替代最终叶复核。
+- `multi_channel_request_text.py` 的 `RequestUnitIndex`、`ProjectionDocuments`、
+  `VisibleFinalLeaves`、BM25/parent features 都是单次请求对象或缓存。只按候选和结构
+  边涉及的有界 id 点读，懒加载 `child_ids`，保留缺失 id 的负缓存；不得扩展成全 Scope
+  枚举、共享可变索引或跨请求文本缓存。缺失 root 计入 `missing_root_count` 并缓存空
+  展开，缺失 child 计入 `missing_child_count` 后只跳过该边，其他分支继续；共享
+  descendants cache 命中不重复计数，只有完整结束的遍历（含跳过缺失边后的部分叶列表）
+  才写缓存。环、超深、超节点继续抛 `ValidationError`，真实后端异常和
+  `PlaintextDataError` 不得吞成缺失节点。scheme 汇总 warmup/正式物化计数到
+  `keyword_missing_root_count` / `keyword_missing_child_count`；QMD 汇总
+  anchor/scoped/secondary 计数并写入完成日志 `missing_roots` / `missing_children`。
+- QMD `channel()` 为 `RecallChannel.QMD`，`supports_shards()` 为 false。普通
+  `DomainStore.get_in_shards` 与其他通道的分片语义不受影响；multi-channel scheme 的
+  显式 shards 拒绝由检索层记录为 `sharded_multi_channel_reads`。
 
 
 ### 正排 KV 真源领域读取

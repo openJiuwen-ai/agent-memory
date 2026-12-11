@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/retrieval/ |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-08 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md、docs/features/construction/F04-cc-memory-compat.md、docs/features/construction/F05-construction-spec-multimodal-design.md、docs/features/construction/F16-dialogue-message-roles.md、docs/features/retrieval/F02-retrieval-threshold-topk-design.md、docs/features/retrieval/F03-metadata-filtering.md、docs/features/retrieval/F04-score-max-fusion.md、docs/features/retrieval/F05-storage-retrieval-pipelines.md、docs/features/retrieval/F08-schema-temporal-entity.md、docs/features/retrieval/F09-query-rewrite.md、docs/features/retrieval/F11-recency-importance-secondary-rank.md、docs/features/retrieval/F14-experience-retrieval.md、docs/features/retrieval/F15-content-pack.md、docs/features/common/F01-memory-layer.md、docs/features/common/F08-memory-tree.md、docs/features/common/F10-llm-reranker.md、docs/features/storage/F06-composite-recaller-assembly.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md |
 
@@ -554,6 +554,8 @@ SDK Adapter 在目标 `org + space` 的授权范围内按经验类型检索。qu
 | `expand_depth` | int | `0` | 后代最大边深度；0 不展开 |
 | `rollup` | bool | `False` | 是否启用后代分数向父传播 |
 | `query_context` | tuple[str, ...] \| None | `None` | 可选最近上下文；由 API 从 `Context.extensions["query_context"]` 校验并转换，仅上下文感知改写 parser 消费 |
+| `pipeline` | str \| None | `None` | Engine 具名检索流程选择键；None 保留 profile/default 路由。直接调用 Retriever 不解析该键，不进入 `ParsedQuery.extensions` |
+| `hierarchy_policy_enabled` | bool \| None | `None` | 可信树策略的请求内快照；API 按 `hierarchy.enabled`（缺省 false）写入，False 表示本次树策略关闭。不是新增的 `MemoryAPI.search` 公开参数 |
 
 ### ParsedQuery
 
@@ -576,6 +578,7 @@ SDK Adapter 在目标 `org + space` 的授权范围内按经验类型检索。qu
 | `extensions` | dict[str, Any] | 透传配置 |
 | `rewrite_status` | str | 改写状态：`off` / `used` / `fallback` / `no_intent` |
 | `rewrite_fallback_reason` | str | 改写回退原因；成功、关闭或 no-intent 时为空 |
+| `hierarchy_policy_enabled` | bool \| None | 末尾可选字段；Parser 从 `RetrievalQuery` 原样快照，供数据面和父节点准入区分树策略关闭与直接内部调用未提供快照 |
 
 1. `top_k > 0`，`expand_depth >= 0`；非空 `max_tokens` 必须大于 0。
 2. `hierarchy_role`、任一 span、`expand_depth > 0` 或 `rollup=true` 都要求显式 `hierarchy_kind`。
@@ -586,11 +589,11 @@ SDK Adapter 在目标 `org + space` 的授权范围内按经验类型检索。qu
 
 | 类型 | 关键字段 |
 |------|----------|
-| `ScoredUnit` | unit_id / score / channel / evidence: list[ChannelEvidence] |
+| `ScoredUnit` | unit_id / score / channel / evidence: list[ChannelEvidence] / route_roots: tuple[str, ...] |
 | `ChannelEvidence` | channel / rank / score / weight / contribution |
 | `RetrievedItem` | unit_id / score / content / user_metadata / system_metadata / parent_id / level: DisclosureLevel |
 | `TrajectoryStep` | stage / channel / candidate_count / cost_ms / detail |
-| `ScoredMemoryUnit` | unit: MemoryUnit / score / channel / evidence |
+| `ScoredMemoryUnit` | unit: MemoryUnit / score / channel / evidence / route_roots: tuple[str, ...] |
 | `ChannelError` | channel / source / error_type / message |
 | `RetrievalResult` | items / trajectory / errors: list[ChannelError] |
 
@@ -656,7 +659,7 @@ NodeKey 为 `(org, space, user, agent, session, id)`。issues 不包含被排除
 
 | 类型 | 精确字段 |
 |---|---|
-| `ScoredUnit` | `unit_id` / `score` / `channel` / `evidence` |
+| `ScoredUnit` | `unit_id` / `score` / `channel` / `evidence` / `route_roots` |
 | `ChannelEvidence` | `channel` / `rank` / `score` / `weight` / `contribution` |
 | `RetrievedItem` | `unit_id` / `score` / `abstract` / `overview` / `content` / `user_metadata` / `system_metadata` / `level` / `parent_id` |
 | `TrajectoryStep` | `stage` / `channel` / `candidate_count` / `cost_ms` / `detail` |
@@ -670,7 +673,7 @@ NodeKey 为 `(org, space, user, agent, session, id)`。issues 不包含被排除
 | 枚举 | 值 |
 |------|------|
 | `DisclosureLevel` | L0 / L1 / L2 / ADAPTIVE |
-| `RecallChannel` | DOCUMENT / KEYWORD / VECTOR / ENTITY / GRAPH / TEMPORAL；SPACE/HIERARCHY 仅用于诊断 |
+| `RecallChannel` | DOCUMENT / KEYWORD / VECTOR / ENTITY / GRAPH / TEMPORAL / QMD；QMD 是已注册数据面召回通道，SPACE/HIERARCHY 仅用于诊断 |
 
 ### 轨迹
 
@@ -749,6 +752,12 @@ jiuwen_memory/retrieval/<算子>_impl/
 （`storage/domain_store_impl/recaller.py`，注册随 `storage.bootstrap.register_backends`
 触发）；YAML 命名空间仍是 `recaller`，配置写法不变。
 
+multi-channel 增量的具名实现均由对应实现包的 `__init__.py` import 触发注册：
+`RetrieverProducer` 的 `multi_channel_scheme_v1`、`SelectorProducer` 的
+`multi_channel_dual_stage`，以及 common `RerankerProducer` 的
+`multi_channel_rearrangement`；QMD recaller 的 `multi_channel_qmd` 见 S06。
+这些名字是注册 target，不是单次请求可任意拼接的阶段列表。
+
 ## 与其它 spec 的关系
 
 | 关联 spec | 关系 |
@@ -825,6 +834,9 @@ valid-time 起点为空表示无下界：前置使用 NOT(t_valid > as_of)，真
 语义，不是可替换算子；自定义编排仍须满足前置条件，由契约测试验证，不声称运行时禁止跳过。
 parse 短路时 parsed 可为空，返回带已有轨迹的空结果。其余产物初始为 None、空列表或零值；
 calibrated=False、rolled=None。RollupResult 是共享阶段数据，不依赖具体上卷实现。
+`RetrieveState.property_recall` 保存已启动的 Schema Temporal Property Future；末尾扩展槽
+`multi_channel_state: Any = None` 只保存 multi-channel 变体的请求局部中间态，普通 pipeline
+保持 None，不得把这些状态放到共享 retriever / reranker / selector 实例上。
 
 预算截断后、精排前保存 recalled_children 快照；精排不得原地修改快照中的候选。
 TIME 父角色上卷展开时，即使快照为空也须调用 keep_recalled 标记已准备完成。
@@ -848,6 +860,42 @@ None 表示未声明；声明时返回稳定、真实的已注入 parser 实例�
 选择器在 with_trajectory=True 时加入首个 pipeline step，detail 为 name/source。
 source=query 时 name 为白名单公开名，source=profile 时为 profile 名，source=default 时为
 默认路由标识 default；后两种不是白名单存在性声明。检索直接调用的阶段轨迹不增加此 step。
+
+### multi-channel 变体的请求契约
+
+注册名 `multi_channel_scheme_v1` 的 Retriever 复用 `PipelineRetriever` 的请求生命周期，
+但由公共 builder 的 `reranker_override` / `selector_override` 固定注入
+`multi_channel_rearrangement` 与 `multi_channel_dual_stage`，并传入策略及 discovery
+配置。普通 pipeline 仍使用原有可选 overlap/其他 Reranker 与 experience Selector。
+
+- 显式 `channels=[]` 仍是非法输入；其他 channels 覆盖不会改变该变体的 KEYWORD /
+  VECTOR / QMD 三路。最终融合批次固定为 `memory_page_bm25`、`qmd_consensus`、
+  `dense_leaf`，每个来源从 1 独立排名并以 k=60 贡献 RRF；同 id 的 evidence 与
+  `route_roots` 合并。L0/L1/L2 等同一通道的层级入口不得另算为第四个独立来源。
+- 策略、预算、初始排名、可见单元和文本分析缓存只存于本次
+  `state.multi_channel_state`。`plan_budget` 写当前 route/discovery 上界与 precut
+  预算，默认值和计算公式见 [F16](../features/retrieval/F16-multi-channel-scheme-v1.md)。
+- 候选 id 经 DomainStore 有界点读，结构子边按需懒加载，不枚举整个 Scope。仅
+  KEYWORD 可在 `hierarchy_policy_enabled is not False` 且本次 hierarchy 未启用时
+  使用本地父根复核，省略普通 TIME 生成父排除；VECTOR/QMD 始终执行完整
+  `is_retrieval_candidate` 复核。父根只用于物化可见叶及保留 route root，进入初始
+  排名的候选必须是无 `child_ids` 的最终叶。树展开时点读确认缺失的 root 记
+  `missing_root_count` 并缓存空结果，缺失 child 记 `missing_child_count` 且只跳过
+  该边；其他分支继续，共享缓存命中不重复计数。环、超过深度/节点上限、真实读异常
+  及 `PlaintextDataError` 继续抛出，不得伪装成缺失节点；具体请求诊断和 QMD 日志
+  字段见 [F16](../features/retrieval/F16-multi-channel-scheme-v1.md)。
+- rearrangement 在 common 的请求局部 ContextVar 中读取准备好的特征和分数上下文，
+  返回与输入同序的分数；Retriever 校验数量和有限性，但不按这些分数重新排序，
+  也不调用普通 `Reranker.resolve`，并设置 `calibrated=False`。threshold 与
+  secondary_rank 在该变体中为记录跳过原因的 no-op，最终由 dual-stage Selector
+  先选 head、再从剩余 id 选不重复的 tail。Selector 要求候选集合与准备集合一致。
+- 当前 `dense_scores` 为空且准备选择时允许 dense 分数缺失；缺失 dense 值不提供
+  dense 加权。该路径不表示已读取存储向量并完成 chunk→unit 余弦计算。
+- `expand_depth>0` 或 `rollup=true` 抛 `UnsupportedCapabilityError`，capability 为
+  `hierarchy_composition`；显式 shards 抛同类错误，capability 为
+  `sharded_multi_channel_reads`。普通 pipeline 的展开、上卷和分片语义不变。
+- Property 直达 Future 在三路召回前启动并保存在 state；该变体没有覆写 `finalize`，
+  仍继承 `PipelineRetriever.finalize` 的 join、Schema Temporal 与结果处理。
 
 ## 职责关系视图
 
