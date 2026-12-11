@@ -191,8 +191,14 @@ class _LocalHttpServer(HttpServer):
         self.write_captured_task_document = getattr(runtime, "write_captured_task_document", None)
 
     def browser_memory_context(self, verb, security, write_scope):
-        """Elevate only allowlisted Portal operations for the local Operator credential."""
-        from jiuwen_memory_entry.local.portal_agents import is_operator
+        """Bind target installations, then apply the local Operator management view."""
+        from jiuwen_memory_entry.local.portal_agents import is_operator, operator_destination
+
+        destination = operator_destination(
+            self._service.home, security, self._service.token_db(), write_scope,
+        )
+        if destination is not None:
+            return destination
 
         if verb not in OPERATOR_MEMORY_VERBS:
             return security, write_scope

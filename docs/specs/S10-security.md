@@ -285,6 +285,11 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
 - 边界：同一系统账号可读 `installs/*/token`，因此令牌不防同账号冒充；它解决的是
   「记忆不属于某个 Agent 进程」与按安装归属写入，而不是多用户隔离。`/local/health` 无认证
   （只回显 nonce 与数据目录，供发现/探活），`/local/status` 需要令牌。
+- 本机 `jiuwen-memory portal` 与宿主签发的 Operator 会话使用独立的 `portal-operator` 令牌，
+  始终以同组织的 `USER` 身份登记，不取得组织级管理角色。宿主可为 Operator 会话绑定一个已连接
+  安装；记忆页只在该本机会话内改用目标安装的现有令牌、主体和项目范围，扫描与接入仍按独立
+  Operator 身份授权。该绑定不改变聊天 Agent、安装令牌、其他浏览器会话或目标安装的角色，
+  不能跨组织，也不能提升为 `ADMIN` 或 `ROOT`。
 - `${data_dir}/maintenance/*.secret` 与令牌文件受同一系统账号文件权限保护，同样不防同账号
   冒充。它是一次性本地管理授权，不是跨用户认证因子。服务只接受普通 0600 文件并在变更前
   原子领取；`ensure-membership` 的已有空间路径不授予 manager，缺失空间可登记首个 owner；
