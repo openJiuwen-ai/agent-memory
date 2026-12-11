@@ -42,8 +42,9 @@
 | `_es_client.py` | ES 客户端版本兼容层（F11，7.10.x~8.x 双路径）：`resolve_api_style`（配置 `api_style` auto\|7\|8，**缺省默认 `"8"` 不探测**；显式 auto 经独立 httpx `GET /` 探测服务端大版本——按序尝试全部 hosts、携带已配置 basic/api_key 凭据、401/403 报安全集群指引、major<7（ES 6.x/OpenSearch）显式拒绝，显式值直通不探测）+ `verify_client_major_version`（已装 elasticsearch-py 大版本与风格错配装配期 fail-fast，报错带安装指引）+ `build_es_client`（8 官方直连 / 7 包 `Es7Client`，认证参数按版本翻译 `basic_auth`/`http_auth`）+ `Es7Client`（包装 7.x 客户端、对外暴露 8.x 方法签名、内部翻译 body 风格 search/mget/bulk 自组 NDJSON；7.10 的 mget body 只认 docs/ids——`_source` 走 query 参数，analyze 不收 field/text 顶层参数——进 body，见 F11 D4 翻译表） |
 | `_pg.py` | PostgreSQL 后端共享基础：asyncpg 惰性连接池（专职事件循环线程桥接同步调用）、schema 工具与 FilterExpr SQL 编译；`dsn` 支持 ConfigSource 晚绑定 |
 | `_opengauss.py` | openGauss 原生 SQL 连接基础：外部安装的 psycopg2/libpq、每实例有界保留空闲连接的线程安全池（pool_timeout 默认30秒/0立即失败；建连不持借还锁）、事务与五维 Scope/JSONB 过滤；Scope 列经 `scope_value` 加 `#` 前缀落库，不依赖库的 SQL 兼容模式（A 兼容把 `''` 存为 NULL）；连接串晚绑定换池不关闭仍在使用的连接，批量写入先加锁预检再整体提交 |
-| `kv_impl/` | KVStore 实现目录（memory / sqlite / redis / encrypted / postgres / shard_routed）及共用的 `memory_list.py` 兼容逻辑；连接型后端支持 `kv_store.*` 晚绑定。`shard_routed_kv.py` 是分片 KV 数据面（归属协议读写路径、scan/list、模板展开、`ShardLocator` 实现、`moving` 语义与 `update` 打搬迁标记），`shard_admin.py` 是控制面（拓扑登记与退役、对账、维护窗口内的重新分区），`shard_placement.py` 定义归属记录 / 拓扑登记的数据形态与 key 约定（`moving` + 可选 `relocate_to` / `step` / `cleanup_from` / `failures` / `mark_digest` / `claim` / `claimed_at`，空值不序列化），`shard_relocation.py` 是搬迁状态机（`ShardRelocator`：复制 KV 与派生记录、切换归属、清理、回滚、遗留 `moving` 恢复）。`ShardRoutedKVStore` 把公开的控制面方法薄转发给 `ShardAdmin`，删除协议直接调用 `ShardAdmin` 的分步实现 |
-| `vector_impl/` | VectorStore 实现目录（memory / milvus / pgvector / opengauss / shard_routed）；`uri`/`dsn` 晚绑定；Milvus 覆写 `upsert()` 直接走原生 `client.upsert` 省去 `_existing_ids` 查重，`insert`/`update` 仍保持冲突/缺失预检；openGauss 使用原生 DataVec HNSW（strict_order）或精确距离排序，不依赖 pgvector 扩展；`shard_routed_vector.py` 支持 shared / split 两种模式（`recall` 与 `upsert` 透传内层；`upsert` 先遍历全部分片，仅在涉及分片均不支持且无先序失败时透传 `NotImplementedError`，异构 split 或已有失败时对不支持分片按单分片回退 `get` + `update`/`insert`，不依赖输入顺序）；Milvus 搬迁复制使用强一致冲突预检，避免弱一致重试产生重复行 |
+| `_mysql.py` | MySQL / MariaDB 共用的连接池、事务和五维 scope。连接配置使用 UTC 和匹配行数；断连只重试只读操作。`health()` 每次探测绑定表必要列的读权限。KV 同键插入取得排他锁后决定冲突或复活。`update`、`compare_and_swap` 与 `compare_exchange` 在取得行锁后检查有效期。InnoDB 完整复合主键及各方言的 NO PAD 二进制排序规则（MySQL `utf8mb4_0900_bin`、MariaDB `utf8mb4_nopad_bin`）保证 scope 与 key 逐字符隔离。 |
+| `kv_impl/` | KVStore 实现目录（memory / sqlite / redis / encrypted / postgres / mysql / mariadb / shard_routed，mysql 与 mariadb 共用 `mysql_kv.py` 实现）及共用的 `memory_list.py` 兼容逻辑；连接型后端支持 `kv_store.*` 晚绑定。`shard_routed_kv.py` 是分片 KV 数据面（归属协议读写路径、scan/list、模板展开、`ShardLocator` 实现、`moving` 语义与 `update` 打搬迁标记），`shard_admin.py` 是控制面（拓扑登记与退役、对账、维护窗口内的重新分区），`shard_placement.py` 定义归属记录 / 拓扑登记的数据形态与 key 约定（`moving` + 可选 `relocate_to` / `step` / `cleanup_from` / `failures` / `mark_digest` / `claim` / `claimed_at`，空值不序列化），`shard_relocation.py` 是搬迁状态机（`ShardRelocator`：复制 KV 与派生记录、切换归属、清理、回滚、遗留 `moving` 恢复）。`ShardRoutedKVStore` 把公开的控制面方法薄转发给 `ShardAdmin`，删除协议直接调用 `ShardAdmin` 的分步实现 |
+| `vector_impl/` | VectorStore 实现目录（memory / milvus / pgvector / opengauss / mariadb / shard_routed）；`uri`/`dsn` 晚绑定；MariaDB 使用原生 VECTOR，在 Scope 与元数据过滤后精确计算 COSINE 或 L2；编译器直接接收 `VectorQuery` 已规范化的过滤树，建池校验预建表 `metadata` 的 JSON 约束；Milvus 覆写 `upsert()` 直接走原生 `client.upsert` 省去 `_existing_ids` 查重，`insert`/`update` 仍保持冲突/缺失预检；openGauss 使用原生 DataVec HNSW（strict_order）或精确距离排序，不依赖 pgvector 扩展；`shard_routed_vector.py` 支持 shared / split 两种模式（`recall` 与 `upsert` 透传内层；`upsert` 先遍历全部分片，仅在涉及分片均不支持且无先序失败时透传 `NotImplementedError`，异构 split 或已有失败时对不支持分片按单分片回退 `get` + `update`/`insert`，不依赖输入顺序）；Milvus 搬迁复制使用强一致冲突预检，避免弱一致重试产生重复行 |
 | `graph_impl/` | GraphStore 实现目录（memory / nano_graphrag / kv / neo4j / shard_routed）；`shard_routed_graph.py` 支持 shared（节点 `storage_shard` 标签、后端截断前过滤）与 split（每分片独立图、跨分片边丢弃）；`memory` / `nano_graphrag` / `neo4j` 声明 `SHARD_PREFILTER`，`kv`/`memory`/`neo4j` 声明条件投影能力（`project_edge`/`unproject_edge`），`neo4j` 驱动惰性导入、连接参数 `graph_store.<field>` 晚绑定；nano / Neo4j / KV 图声明 `resource_descriptor()`，split 同名物理资源装配期拒绝。两种模式写入缺归属抛 `MissingShardPlacementError`、命中 `moving` 的写入与删除抛 `RelocationInProgressError`；遍历可经过任意节点，只在收集结果时按标签过滤（三后端同一语义）。`seed_ids` 的 `extensions` 只在带 `shards` 时传入，兼容旧签名插件。证据图只能用普通后端，`shard_routed` 不声明有向邻接/条件投影，构建期拒绝 |
 | `fulltext_impl/` | FulltextStore 实现目录（memory / elasticsearch / opengauss / shard_routed）；`hosts`/`dsn` 晚绑定；elasticsearch 后端经 `_es_client` 按 `api_style` 走 8.x 官方或 7.x 适配（7.10.x 兼容，F11）双路径，`search` / `recall` 共用查询执行并按需裁剪 `_source`（`search` 与不取 metadata 的 `recall` 仅拉 `logical_id`，取 metadata 的 `recall` 仅拉 `logical_id` + `metadata` 并按 `_to_document` 同口径拍平嵌套命名空间，`update` 查缺 `mget` 传 `source=False`），避免回退 `get` 重复拉取正文；openGauss 用单字段原生 BM25(content)，search/recall 共用安全 SQL 路径，recall 在同条 SELECT 按需回带完整 metadata；建池时发现并缓存 BM25 索引名，每次检索以 EXPLAIN 校验有序 BM25 索引计划（索引名不在缓存时重查一次目录），拒绝普通扫描独立评分；`shard_routed_fulltext.py` 支持 shared / split 两种模式，recall 沿用基类默认回退 |
 | `fusion_impl/` | FusionStore 实现目录（memory / milvus_graph）；`uri`/`working_dir` 晚绑定 |
@@ -78,6 +79,8 @@
 ## 行为铁律
 
 记忆巩固的提交回调在两条真源记录写入后执行。KV 路径先通知已提交结果，再刷新索引，刷新失败时保留修复记录供下轮续跑。
+
+- **向量 split 搬迁重试**：比较源与目标记录时保留 metadata 的 JSON 类型，例如布尔值与数字不能互认。
 
 `DomainStore.edit_shared_profile` 是独立可选契约，默认抛能力不支持错误；
 CompositeDomainStore 将其委托到 USER.md 的授权集合编辑，普通插件的
@@ -170,6 +173,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
    `ssl_verify=true` 意味着实际必须校验服务端证书。缺 `ssl_ca_cert`、连接串仍为明文
    scheme、或连接串自带会覆盖本设置的 TLS 参数，一律在**装配阶段**报错，不得放行到
    运行期——调用方以为受保护而实际未校验，比明文更危险。
+   MySQL / MariaDB KV 在装配时拒绝只填 CA 的配置，开启校验时由驱动在认证前强制 TLS。
 
 11. **Storage capability 是端口能力的唯一事实来源**
    capability 只包含 KV/VECTOR/FULLTEXT/GRAPH/FUSION/FS/ENTITY/MARKDOWN/DOCUMENT_SHADOW。
@@ -222,7 +226,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 - **能力声明**：`StoreCapability` 由 `BaseStore.capabilities()` 返回，装配期固定；缺失
   `CONDITIONAL_KV` 的归属存储、缺 `ATOMIC_UNLINK`（+ shared 的 `GROUPED_LINKS`）的实体内层
   均在启动期拒绝。
-- **归属存储只能是声明 `CONDITIONAL_KV` 的后端**：PG / Redis / 内存（含各自被
+- **归属存储只能是声明 `CONDITIONAL_KV` 的后端**：PG / Redis / MySQL / MariaDB / 内存（含各自被
   `encrypted` 包装后的实例）。SQLite 等没有条件 KV 的后端只能用于单机测试，配成
   `placement_store` 时装配期直接拒绝并说明支持范围，不拖到运行期。
 - **连接预算**：每个物理 Store 各持一个池，分片数直接放大总连接数。`BaseStore`
@@ -450,7 +454,8 @@ CompositeStoreManager 实现该方法，返回显式绑定受管 KV 的领域门
 该门面仍执行 memory_unit 授权并通过受管 KV 代理读数，不借用默认数据面的真源端口、
 文档模式或召回配置，不注册或替换 manager 的具名数据面。
 
-KV 与 DomainStore 不提供 compare_and_swap / 条件更新（原仅服务角色记忆派生 updated，已随 updated 推迟一并删除，见 S06「原子条件更新」）；Registry 并发依赖单写者声明。
+DomainStore 的公共领域接口没有 CAS 端口。KVStore 的可选 `compare_and_swap` 与 `compare_exchange`
+语义见 [S06 存储规约](../../docs/specs/S06-storage.md)。Registry 并发依赖单写者声明。
 
 SQLite Registry 单写声明使用固定路径旁的锁文件，POSIX 用非阻塞 flock，Windows 用
 msvcrt 非阻塞字节锁；重复写者返回 ConflictError，release/close 必须关闭持锁句柄。
