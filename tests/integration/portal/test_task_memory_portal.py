@@ -10,19 +10,23 @@ from unittest.mock import Mock
 import pytest
 
 from jiuwen_memory.api import (
+    PERSONAL_OPERATOR_VIEW,
     ContinuityWrite,
     Scope,
     TaskRequest,
     assemble_runtime,
     internal_context,
+    new_request_context,
 )
 from jiuwen_memory.common.security.types import Role
 from jiuwen_memory.common.type_def.continuity import MemoryRef
 from jiuwen_memory.config import Config
+from jiuwen_memory.control import SpaceSpec
 from jiuwen_memory_entry.core.profiles import Config as ServerConfig
 from jiuwen_memory_entry.http_server.__main__ import HttpServer
 from jiuwen_memory_entry.portal.hosting import start_portal
 from jiuwen_memory_entry.portal.shared import SharedPortalHandle, SharedPortalLocation
+from jiuwen_memory_entry.portal.task_memory import read_task_memory
 from tests.integration.portal.test_document_portal import Browser, requires_shared_portal
 from tests.integration.portal.test_shared_sdk_portal import sdk_config
 from tests.support.scoped_authenticator import ScopedAuthenticator
@@ -76,6 +80,40 @@ def create_tasks(api, security):
         security=security,
     )
     return task_id, closed["task_id"]
+
+
+def test_operator_task_memory_aggregates_all_spaces(tasks_runtime):
+    runtime, security = tasks_runtime
+    runtime.api.create_space(SpaceSpec(org=SPACE.org, space=SPACE.space), security=security)
+    create_tasks(runtime.api, security)
+    other = Scope(org=SPACE.org, space="operator-other")
+    runtime.api.create_space(SpaceSpec(org=other.org, space=other.space), security=security)
+    other_task = runtime.api.continuity_task(
+        other, TaskRequest("create", "other", title="Other calculator"),
+        security=security,
+    )
+    operator = new_request_context(
+        security.auth, surface=security.surface, peer=security.peer,
+        request_id=security.request_id,
+        attributes={PERSONAL_OPERATOR_VIEW: "true"},
+    )
+
+    catalog = read_task_memory(
+        runtime.api, "task_memory_catalog", {}, operator, None,
+    )
+    assert catalog["available"] is True
+    assert catalog["tasks"]["count"] == 3
+    assert {task["space"] for task in catalog["tasks"]["items"]} == {
+        SPACE.space, other.space,
+    }
+
+    records = read_task_memory(
+        runtime.api, "task_memory_records", {
+            "task_id": other_task["task_id"], "space": other.space,
+        },
+        operator, None,
+    )
+    assert records["task"]["task_id"] == other_task["task_id"]
 
 
 @contextmanager

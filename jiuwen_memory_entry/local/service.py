@@ -35,12 +35,14 @@ if str(_src) not in sys.path:
     sys.path.append(str(_src))
 
 from jiuwen_memory.api import (  # noqa: E402
+    PERSONAL_OPERATOR_VIEW,
     AgentMemoryError,
     AuthenticationError,
     ConflictError,
     LocalTokenStore,
     PermissionDeniedError,
     RequestSecurityContext,
+    Role,
     Scope,
     SpaceMaintenancePort,
     Surface,
@@ -87,6 +89,7 @@ from jiuwen_memory_entry.local.scan import (  # noqa: E402
 )
 from jiuwen_memory_entry.local.turns import TurnStore  # noqa: E402
 from jiuwen_memory_entry.portal.sessions import BrowserSessions  # noqa: E402
+from jiuwen_memory_entry.portal.task_memory import TASK_MEMORY_VERBS  # noqa: E402
 
 logger = logging.getLogger("agent-memory.local")
 
@@ -94,6 +97,9 @@ LEASE_SECONDS = 60.0
 IDLE_EXIT_SECONDS = 600.0
 MAX_LOCAL_BODY_BYTES = 1024 * 1024
 SCAN_LOG_FILE = "scan.log"
+OPERATOR_MEMORY_VERBS = frozenset({
+    "delete", "get", "list", "search", "update",
+}) | TASK_MEMORY_VERBS
 
 
 def _mirror_profile_root(roots: Sequence[str], profile: str) -> str:
@@ -183,6 +189,26 @@ class _LocalHttpServer(HttpServer):
         self._service = service
         self.classify_task_document = getattr(runtime, "classify_task_document", None)
         self.write_captured_task_document = getattr(runtime, "write_captured_task_document", None)
+
+    def browser_memory_context(self, verb, security, write_scope):
+        """Elevate only allowlisted Portal operations for the local Operator credential."""
+        from jiuwen_memory_entry.local.portal_agents import is_operator
+
+        if verb not in OPERATOR_MEMORY_VERBS:
+            return security, write_scope
+        if write_scope is not None:
+            return security, write_scope
+        if security.auth.role is not Role.USER:
+            return security, write_scope
+        if not is_operator(security, self._service.token_db()):
+            return security, write_scope
+        return new_request_context(
+            replace(security.auth, role=Role.ROOT),
+            surface=security.surface,
+            peer=security.peer,
+            request_id=security.request_id,
+            attributes={**security.attributes, PERSONAL_OPERATOR_VIEW: "true"},
+        ), None
 
     def portal_task_scope(self, security):
         auth = security.auth
@@ -407,7 +433,6 @@ class _LocalHttpServer(HttpServer):
         from jiuwen_memory.api import (
             COLLECTIVE_MANAGEMENT_OPERATIONS,
             COLLECTIVE_MANAGER_ID,
-            Role,
         )
         from jiuwen_memory_entry.core.api_contract import invoke_api
 
@@ -1508,7 +1533,9 @@ class _LocalHttpServer(HttpServer):
         except ValidationError as exc:
             handler.send(400, {"error": str(exc)}, request_id=request_id)
         except ConflictError as exc:
-            handler.send(409, {"error": "ConflictError", "message": str(exc)}, request_id=request_id)
+            handler.send(
+                409, {"error": "ConflictError", "message": str(exc)}, request_id=request_id,
+            )
         except Exception as exc:  # noqa: BLE001 - a hook must never reset the connection
             logger.exception("hook request failed: %s", type(exc).__name__)
             handler.send(
@@ -1560,7 +1587,7 @@ class LocalService:
 
         self.home = home
         self.agent_connections = PortalAgentConnections(
-            home, lambda security, _operation: is_operator(security, self._token_db()),
+            home, lambda security, _operation: is_operator(security, self.token_db()),
             operator_homes=True,
         )
         self.nonce = secrets.token_hex(16)
@@ -1703,7 +1730,8 @@ class LocalService:
             self._settings.get("memory_api") or {}
         ).as_list()
 
-    def _token_db(self) -> str:
+    def token_db(self) -> str:
+        """Return the local token registry path used by request authentication."""
         params = (
             (self._settings.get("memory_api") or {})
             .get("authenticator", {})
@@ -1713,7 +1741,7 @@ class LocalService:
         return str(params.get("db_path") or (self.home.data_dir / "tokens.db"))
 
     def _install_policy(self, security) -> InstallPolicy:
-        store = LocalTokenStore(self._token_db())
+        store = LocalTokenStore(self.token_db())
         try:
             install_id = store.install_for_digest(security.auth.credential_id)
         finally:
@@ -1898,7 +1926,7 @@ class LocalService:
             return False
         from jiuwen_memory_entry.local.portal_agents import is_operator
 
-        if is_operator(security, self._token_db()):
+        if is_operator(security, self.token_db()):
             return True
         return self.is_connected_swarm(security)
 

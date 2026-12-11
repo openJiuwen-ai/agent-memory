@@ -37,6 +37,7 @@ from .memory_api import MemoryAPI
 
 _PERSONAL_PORTAL = "personal.portal"
 PERSONAL_PROJECT_SPACE = "personal.project_space"
+PERSONAL_OPERATOR_VIEW = "personal.operator_view"
 
 
 def portal_owns_collective_scope(scope: Scope, security: RequestSecurityContext) -> bool:
@@ -70,8 +71,12 @@ class PersonalScopeBinding:
         return None
 
 
-def personal_scope_binding(identity: Scope, scope: Scope) -> PersonalScopeBinding | None:
-    """按当前身份判定个人归属，实际读取仍需由 MemoryAPI 鉴权。"""
+def personal_scope_binding(
+    identity: Scope, scope: Scope, *, operator_view: bool = False,
+) -> PersonalScopeBinding | None:
+    """按当前身份判定个人归属；Operator 视图仅放宽到同组织，读取仍由 MemoryAPI 鉴权。"""
+    if operator_view:
+        return PersonalScopeBinding(scope) if scope.org == identity.org else None
     if scope.org != identity.org or (scope.user and scope.user != identity.user):
         return None
     if scope.user:
@@ -94,7 +99,11 @@ def read_personal_record(
 ) -> MemoryUnit:
     """检查指定记录的个人归属及当前权限，无需枚举其他范围。"""
     principal.require_principal(security.auth.actor)
-    binding = personal_scope_binding(security.auth.actor, scope)
+    binding = personal_scope_binding(
+        security.auth.actor,
+        scope,
+        operator_view=security.attributes.get(PERSONAL_OPERATOR_VIEW) == "true",
+    )
     if binding is None:
         raise PermissionDeniedError(message="scope is outside the personal binding")
     return _read_bound_record(api, binding, unit_id, security)
