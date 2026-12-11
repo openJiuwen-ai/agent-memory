@@ -34,7 +34,7 @@ openJiuwen **agent-memory**（又称 Jiuwen Memory）是 openJiuwen 社区开源
 - **多形态开箱接入**：提供本机 CLI 与 Web Portal、标准 **MCP** 接入、**Python SDK** 及 **HTTP API**，所有入口共享同一套记忆接口（`MemoryAPI`）。
 - **混合检索与自动演进**：融合原文、关键词（BM25）、向量与 Markdown 文档记忆，支持混合召回与精排，并能在交互过程中持续抽取、更新与遗忘记忆。
 - **灵活可装配的处理流水线**：记忆构建与检索采用模块化 pipeline 设计，支持通过 YAML 配置自由组合和替换向量模型、LLM 抽取器、精排器以及存储后端（内置内存 / SQLite / Redis / Milvus / Elasticsearch / PostgreSQL / Neo4j），无需修改业务代码。
-- **隔离、可观测与安全管控**：通过 `org + space` 实现多租户与多 Agent 隔离，支持检索轨迹追踪与操作审计；配合 [MindVault](jiuwen_memory_adapter/agent_security/README.md) 可管控敏感记忆的调用与外发。
+- **隔离、可观测与安全管控**：通过 `org + space` 实现多租户与多 Agent 隔离，支持检索轨迹追踪与操作审计；[memoryVault](jiuwen_memory_adapter/agent_security/README.md) 支持显式受控的 openJiuwen 智能体和[WorkSwarm Work／Code 会话](jiuwen_memory_adapter/jiuwenswarm/README.md)中的敏感记忆使用与外发管控。
 
 ---
 

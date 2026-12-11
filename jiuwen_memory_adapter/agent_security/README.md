@@ -1,6 +1,6 @@
-# MindVault SDK
+# memoryVault
 
-MindVault SDK 是可独立分发的 agent 侧安全插件。在 openJiuwen 智能体与 jiuwen memory
+memoryVault 是可独立分发的 agent 侧安全插件。在 openJiuwen 智能体与 jiuwen memory
 之间检查敏感记忆的使用，并在模型请求、工具执行和 agent 消息实际发出前执行外发管控。
 下层认证、授权、脱敏和人类原文查看统称 **jiuwen 安全能力**。
 
@@ -27,7 +27,7 @@ python -m pip install -e ".[security]"
 python -m pip install -e ./jiuwen_memory_adapter/agent_security
 ```
 
-根 `JiuwenMemory` wheel 排除本插件目录；只安装根包不会安装 `MindVaultSDK`。
+根 `JiuwenMemory` wheel 排除本插件目录；只安装根包不会安装 `memoryVault`。
 插件自身只强制依赖 `regex>=2024.11.6`，导入和配置解析不要求框架或记忆 SDK 已安装。
 实际运行还需要 openJiuwen 及其模型客户端依赖，浏览器宿主演示另需 ASGI server。
 
@@ -75,7 +75,7 @@ SDK 同步读取与检测内部在线程运行；宿主负责提供适合在线�
 这只是本地接入示例：报告工具只写本进程内存，不向外部业务系统发送报告。
 
 ```powershell
-$env:MINDVAULT_DEMO_API_KEY = "你的模型凭据"
+$env:MEMORYVAULT_DEMO_API_KEY = "你的模型凭据"
 python -m jiuwen_memory_adapter.agent_security.examples.openjiuwen_demo --endpoint https://your-host/v1/chat/completions --model your-model --provider your-provider
 ```
 
@@ -274,8 +274,8 @@ python -m pytest tests/unit/jiuwen_memory_adapter/agent_security tests/integrati
 ```powershell
 python -m pip install uvicorn
 # 使用已安装的 playwright-core；下面路径均替换为本机实际路径。
-$env:MINDVAULT_PLAYWRIGHT = "C:/path/to/playwright-core/index.mjs"
-$env:MINDVAULT_BROWSER = "C:/path/to/msedge.exe"
+$env:MEMORYVAULT_PLAYWRIGHT = "C:/path/to/playwright-core/index.mjs"
+$env:MEMORYVAULT_BROWSER = "C:/path/to/msedge.exe"
 python -m pytest tests/integration/jiuwen_memory_adapter/agent_security/test_browser_conversation.py --confcutdir=tests/integration/jiuwen_memory_adapter/agent_security -o addopts= -q
 ```
 
