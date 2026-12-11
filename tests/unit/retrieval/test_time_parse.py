@@ -200,3 +200,23 @@ def test_out_of_range_month_falls_back_to_year_rule(
 ) -> None:
     """月份不在 1..12 时不构造单月窗，回落到原有「今年/去年」整年语义。"""
     assert parse_time(text, now=NOW) == (start, end)
+
+
+@pytest.mark.parametrize(
+    ("query", "start", "end"),
+    [
+        ("8月活动", (2026, 8, 1), (2026, 9, 1)),
+        ("12月活动", (2026, 12, 1), (2027, 1, 1)),
+        ("去年8月活动", (2025, 8, 1), (2025, 9, 1)),
+        ("8月8日活动", (2026, 8, 8), (2026, 8, 9)),
+    ],
+)
+def test_absolute_month_uses_full_month_window(query, start, end) -> None:
+    assert parse_time(query, now=NOW) == (
+        datetime(*start, tzinfo=UTC),
+        datetime(*end, tzinfo=UTC),
+    )
+
+
+def test_month_window_overflow_returns_no_window() -> None:
+    assert parse_time("9999年12月活动", now=NOW) == (None, None)

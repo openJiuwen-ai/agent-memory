@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import yaml
 
-from jiuwen_memory.api import BatchWriteItem, Modality, Scope, assemble_runtime
+from jiuwen_memory.api import BatchWriteItem, Context, Modality, Scope, assemble_runtime
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.types import Role
@@ -59,6 +59,25 @@ def test_batch_item_event_time_overrides_batch_default(env):
     )
     actual_times = [outcome.units[0].temporal.t_event for outcome in result.outcomes]
     assert actual_times == [EVENT_TIME, OTHER_TIME]
+
+
+def test_search_bare_month_excludes_other_month(env):
+    api, project, security = env
+    august, september = api.batch_add(
+        [
+            BatchWriteItem(content="8月活动 团建 徒步", system_metadata={"infer": False}),
+            BatchWriteItem(content="9月活动 体检 运动", system_metadata={"infer": False}),
+        ],
+        project,
+        security=security,
+    ).outcomes
+    august_unit = august.units[0]
+    september_unit = september.units[0]
+    assert (august_unit.temporal.t_event.month, august_unit.temporal.t_event.day) == (8, 1)
+    assert (september_unit.temporal.t_event.month, september_unit.temporal.t_event.day) == (9, 1)
+
+    result = api.search("8月活动", Context(project), security=security)
+    assert {item.unit_id for item in result.items} == {august_unit.id}
 
 
 def test_batch_event_time_is_independent_of_message_time(env):
@@ -125,4 +144,3 @@ def test_submit_ingest_passes_event_time_to_background_add(env, monkeypatch):
     )
     units = submit.call_args.kwargs["task"]()
     assert units[0].temporal.t_event == EVENT_TIME
-

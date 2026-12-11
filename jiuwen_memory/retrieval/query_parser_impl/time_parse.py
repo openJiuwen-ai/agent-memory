@@ -3,7 +3,7 @@
 
 **规则版**：覆盖中文常见相对时间（今天/昨天/前天/本周/上周/本月/上个月/今年/
 去年/最近 N 天/过去 N 周…）与绝对日期（2026年6月8日 / 2026-06-08 / 6月8日/号，
-无年份按当前年补齐，规则与写入侧共用 ：func:`common.time_utils.first_absolute_date`）。
+无年份按当前年补齐），以及「8月」「2026年8月」等月粒度日期。规则与写入侧共用。
 命中即返回闭/半开区间的起止 ``datetime``，未命中返回 ``(None, None)``。
 
 **属性问闸门**：属性问（多大/几岁/爱好/是谁/住址/名字/生日/年龄…）即使含时间词
@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 
-from jiuwen_memory.common.time_utils import first_absolute_date
+from jiuwen_memory.common.time_utils import first_absolute_date_match
 
 TimeWindow = tuple[datetime | None, datetime | None]
 
@@ -38,6 +38,12 @@ _ATTRIBUTE_QUERY_PATTERN = re.compile(
 def _day_bounds(d: datetime) -> TimeWindow:
     start = d.replace(hour=0, minute=0, second=0, microsecond=0)
     return start, start + timedelta(days=1)
+
+
+def _month_bounds(start: datetime) -> tuple[datetime, datetime]:
+    if start.month == 12:
+        return start, start.replace(year=start.year + 1, month=1)
+    return start, start.replace(month=start.month + 1)
 
 
 def _month_start(d: datetime) -> datetime:
@@ -72,11 +78,7 @@ def _year_month_window(text: str, now: datetime) -> tuple[datetime, datetime] | 
         )
     except ValueError:
         return None
-    if start.month == 12:
-        end = start.replace(year=start.year + 1, month=1)
-    else:
-        end = start.replace(month=start.month + 1)
-    return start, end
+    return _month_bounds(start)
 
 
 def _rule_based(text: str, now: datetime) -> TimeWindow:
@@ -129,15 +131,12 @@ def _rule_based(text: str, now: datetime) -> TimeWindow:
     if "今年" in t:
         return year_start, now
 
-    # 绝对日期（2026年6月8日 / 2026-06-08 / 6月8日/号）：生成当日事件窗。放在相对
-    # 规则之后——相对词（今天/最近3天）是更强的意图信号；与写入侧共用
-    # common.time_utils 的同一份规则，无年份日期两侧都按各自 now 的年份补齐。
-    date_hit = first_absolute_date(t, now)
+    # 绝对日期沿用写入侧的起点和粒度；相对词仍优先。
+    date_hit = first_absolute_date_match(t, now)
     if date_hit is not None:
+        start, month_only = date_hit
         try:
-            # 当日窗的排他端（start + 1 天）在 date_hit 为 9999-12-31 时越过
-            # datetime.max 抛 OverflowError，与相对时间溢出同构回落空窗。
-            return _day_bounds(date_hit)
+            return _month_bounds(start) if month_only else _day_bounds(start)
         except (ValueError, OverflowError):
             return None, None
 
