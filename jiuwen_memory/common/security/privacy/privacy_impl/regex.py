@@ -13,8 +13,8 @@ import json
 import secrets
 import threading
 import time
-from collections.abc import Callable
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -610,6 +610,28 @@ class RegexPrivacy(PrivacyProtection):
         *,
         channel: str = "memory",
     ) -> None:
+        with self._writing(unit, read, channel=channel):
+            commit(unit)
+
+    def write_batch(
+        self,
+        units: list[MemoryUnit],
+        commit: Callable[[], None],
+        read: Callable[[MemoryUnit], MemoryUnit | None],
+    ) -> None:
+        with ExitStack() as pending:
+            for unit in units:
+                pending.enter_context(self._writing(unit, lambda unit=unit: read(unit)))
+            commit()
+
+    @contextmanager
+    def _writing(
+        self,
+        unit: MemoryUnit,
+        read: Callable[[], MemoryUnit | None],
+        *,
+        channel: str = "memory",
+    ) -> Iterator[None]:
         """Keep encrypted recovery bindings until the truth write's outcome is known.
 
         The lock serializes this provider's truth mutations and private collection.
@@ -621,7 +643,7 @@ class RegexPrivacy(PrivacyProtection):
             self._store.checkpoint(unit.scope, record_id)
             try:
                 self.persist(unit, channel=channel)
-                commit(unit)
+                yield
             except BaseException:
                 try:
                     current = read()

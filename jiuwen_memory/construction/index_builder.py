@@ -198,6 +198,9 @@ class IndexBuilderProducer(Factory):
         from jiuwen_memory.construction.privacy_index_builder import PrivacyIndexBuilder
 
         privacy = optional_privacy(config)
+        if target == "document":
+            # The document truth store prepares only the units it protects.
+            privacy = None
         if not as_bool(config.get("schema_enabled"), default=False):
             return PrivacyIndexBuilder(builder, privacy) if privacy else builder
 

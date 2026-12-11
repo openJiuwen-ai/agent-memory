@@ -33,6 +33,7 @@ from tests.support.scoped_authenticator import ScopedAuthenticator
         "batch",
         "shared",
         "document",
+        "protected_document",
         "archive_error",
         "http",
         "http_fallback",
@@ -77,7 +78,7 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
     config["engine"] = {"default": {"target": "agent"}}
     config["llm"]["video_text"]["target"] = "echo"
     config["llm"]["video_vision"]["target"] = "echo"
-    if mode == "document":
+    if mode in {"document", "protected_document"}:
         from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import _agent_default_config
 
         base_config = _agent_default_config()
@@ -94,6 +95,13 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
             "default": {"target": "local", "params": {"root": str(documents)}}
         }
         config["shadow_index"]["default"]["params"]["db_path"] = str(documents / "shadow.db")
+    if mode == "protected_document":
+        from tests.integration.security.test_document_write_privacy import settings
+
+        secure = settings(tmp_path)
+        config["globals"]["privacy_enabled"] = True
+        for namespace in ("privacy", "privacy_store", "cryptography", "key_provider"):
+            config[namespace] = secure[namespace]
     calls = []
 
     def perception(self, video, work):
@@ -137,6 +145,10 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
     ipc_directory = None
     try:
         metadata = {"infer": True, "pipeline": "video", "payload_id": "native-test"}
+        if mode == "protected_document":
+            text, = kernel.api.add("联系电话 13800138000", scope, security=security)
+            assert "13800138000" not in text.content
+            assert "[JW-PRIVATE:" in text.content
         if mode == "missing_embedding":
             from jiuwen_memory.api import ValidationError
 
@@ -199,6 +211,12 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
             assert status.status.value == "succeeded"
             units = status.detail["unit_ids"].split(",")
         assert len(units) == 2, result if mode == "batch" else units
+        if mode == "protected_document":
+            persisted = [kernel.api.get(uid, scope, security=security) for uid in units]
+            paths = {item.system_metadata["md_filename"] for item in persisted}
+            assert paths == {"memory/VIDEO.md"}
+            video_doc = documents / "memory" / "VIDEO.md"
+            assert "Red screen" in video_doc.read_text(encoding="utf-8")
         if mode == "archive_error":
             replay = kernel.api.add(
                 source.as_uri(),

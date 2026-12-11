@@ -148,6 +148,28 @@ class PrivacyProtection(ABC):
     ) -> None:
         """Publish protected truth; reconcile failures without destroying surviving revisions."""
 
+    def write_batch(
+        self,
+        units: list[MemoryUnit],
+        commit: Callable[[], None],
+        read: Callable[[MemoryUnit], MemoryUnit | None],
+    ) -> None:
+        """Publish one batch of protected units with a single truth commit."""
+        from jiuwen_memory.common.errors import ValidationError
+
+        # Preserve the bounded callback protocol for existing providers.
+        if len(units) > 64:
+            raise ValidationError("This privacy provider supports up to 64 units per write batch")
+
+        def stage(index: int) -> None:
+            if index == len(units):
+                commit()
+                return
+            unit = units[index]
+            self.write(unit, lambda _: stage(index + 1), lambda: read(unit))
+
+        stage(0)
+
     @abstractmethod
     def refresh_revision(self, unit: MemoryUnit) -> None:
         """Copy a matching committed manifest revision to the caller's protected unit."""
@@ -172,15 +194,23 @@ class PrivacyProtection(ABC):
         """Private service operation, callable only after human proof and normal resource PEP."""
 
 
-def optional_privacy(config: Any) -> PrivacyProtection | None:
-    specs = config.ctx.namespaces.get(PrivacyProducer.TOP_NAME, {})
-    enabled = config.ctx.globals.get("privacy_enabled", bool(specs))
+def privacy_enabled(config: Any) -> bool:
+    """Read the deployment's fixed privacy switch without constructing its provider."""
+    default = bool(config.ctx.namespaces.get(PrivacyProducer.TOP_NAME))
+    enabled = config.ctx.globals.get("privacy_enabled", default)
     from jiuwen_memory.common.errors import ValidationError
 
     if not isinstance(enabled, bool):
         raise ValidationError("globals.privacy_enabled must be bool")
-    if not enabled:
+    return enabled
+
+
+def optional_privacy(config: Any) -> PrivacyProtection | None:
+    from jiuwen_memory.common.errors import ValidationError
+
+    if not privacy_enabled(config):
         return None
+    specs = config.ctx.namespaces.get(PrivacyProducer.TOP_NAME, {})
     if not specs:
         raise ValidationError("privacy_enabled requires privacy.default configuration")
 

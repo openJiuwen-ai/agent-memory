@@ -5,6 +5,7 @@ from contextvars import ContextVar
 
 from jiuwen_memory.common.errors import NotFoundError, ValidationError
 from jiuwen_memory.common.security.privacy.base import PrivacyProtection, privacy_operation
+from jiuwen_memory.common.type_def import Modality
 from jiuwen_memory.common.type_def.memory import MEMORY_KEY_PREFIX
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.common.type_def.raw import MESSAGES_KEY_PREFIX, messages_key
@@ -14,8 +15,11 @@ _ACTIVE_KV: ContextVar[frozenset[tuple]] = ContextVar("privacy_kv_operation", de
 
 
 class PrivacyKVStore(KVStore):
-    def __init__(self, delegate: KVStore, privacy: PrivacyProtection) -> None:
+    def __init__(
+        self, delegate: KVStore, privacy: PrivacyProtection, *, allow_video_messages: bool = False,
+    ) -> None:
         self._delegate, self._privacy = delegate, privacy
+        self._allow_video_messages = allow_video_messages
 
     @property
     def security(self):
@@ -83,6 +87,8 @@ class PrivacyKVStore(KVStore):
             raise ValidationError("invalid privacy message record")
         if unit.scope != scope or expected_key != key or ttl:
             raise ValidationError("invalid privacy message record")
+        if self._allow_video_messages and channel == "message" and unit.source == Modality.VIDEO:
+            return method(scope, key, value, ttl)
         marker = _ACTIVE_KV.set(_ACTIVE_KV.get() | {operation})
 
         def read():

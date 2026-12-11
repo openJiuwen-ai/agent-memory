@@ -41,6 +41,7 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.log import get_logger, scope_for_log
 from jiuwen_memory.common.plaintext import PlaintextDataError
+from jiuwen_memory.common.security.privacy.base import optional_privacy
 from jiuwen_memory.common.type_def import (
     MD_FILENAME_KEY,
     MD_TITLE_KEY,
@@ -117,6 +118,7 @@ from jiuwen_memory.storage.types import (
     ShardedGetResult,
 )
 
+from .protected_documents import ProtectedDocuments, is_protected_text_unit
 from .recaller import RecallerProducer
 
 
@@ -191,6 +193,11 @@ class CompositeDomainStore(DomainStore):
         self._consolidation_state: ContextVar[_KVConsolidationState] = ContextVar(
             "kv_consolidation_state",
         )
+        self._protected_documents: ProtectedDocuments | None = None
+
+    @property
+    def protects_document_writes(self) -> bool:
+        return self._protected_documents is not None
 
     @classmethod
     def for_manager(cls, manager: StoreManager, config: Any = None) -> CompositeDomainStore:
@@ -217,6 +224,12 @@ class CompositeDomainStore(DomainStore):
             write_document=should_write_document(config.get(WRITE_DOCUMENT_KEY, False)),
             experience_partition=config.get("experience_partition", ""),
         )
+        if domain_store.should_write_document():
+            privacy = optional_privacy(config)
+            if privacy is not None:
+                domain_store._protected_documents = ProtectedDocuments(
+                    manager.markdown(), manager.shadow_index(), privacy,
+                )
         domain_store.bind_recallers(_assemble_recallers(config, storage=manager))
         return domain_store
 
@@ -354,10 +367,25 @@ class CompositeDomainStore(DomainStore):
             logger.info(
                 "doc add: n=%d scope=%s", len(units), scope_for_log(scope)
             )
-            self._sanitize_document_content(units)
             md = self._raw_markdown()
             shadow = self._raw_shadow_index()
             with document_operation(md.root, shadow.write_lock_key, writing=True):
+                if self._protected_documents is not None:
+                    protected = [unit for unit in units if is_protected_text_unit(unit)]
+                    ordinary = [unit for unit in units if not is_protected_text_unit(unit)]
+                    protected_paths = {
+                        self._protected_documents.destination(unit) for unit in protected
+                    }
+                    for unit in ordinary:
+                        path = self._protected_documents.destination(unit)
+                        if path in protected_paths or self._protected_documents.protects(path):
+                            raise ValidationError("Unprotected writes require an ordinary document")
+                    if protected:
+                        self._protected_documents.add(protected)
+                    units = ordinary
+                    if not units:
+                        return
+                self._sanitize_document_content(units)
                 diary_snapshots = {}
                 for unit in units:
                     metadata = unit.system_metadata
@@ -463,10 +491,35 @@ class CompositeDomainStore(DomainStore):
             logger.info(
                 "doc update: n=%d scope=%s", len(units), scope_for_log(scope)
             )
-            self._sanitize_document_content(units)
             shadow = self._raw_shadow_index()
             md = self._raw_markdown()
             with document_operation(md.root, shadow.write_lock_key, writing=True):
+                if self._protected_documents is not None:
+                    previous_units = shadow.get_units(scope, [unit.id for unit in units])
+                    existing = {unit.id: unit for unit in previous_units}
+                    protected, ordinary = [], []
+                    for unit in units:
+                        old = existing.get(unit.id)
+                        path = old.system_metadata.get(MD_FILENAME_KEY, "") if old else ""
+                        if self._protected_documents.protects(path):
+                            unit.system_metadata[MD_FILENAME_KEY] = path
+                            if class_from_md_path(path) == "daily_memory":
+                                unit.system_metadata[MD_TITLE_KEY] = old.system_metadata.get(
+                                    MD_TITLE_KEY, "",
+                                )
+                            protected.append(unit)
+                        else:
+                            if self._protected_documents.protects(
+                                unit.system_metadata.get(MD_FILENAME_KEY, ""),
+                            ):
+                                raise ValidationError("An update cannot change document protection")
+                            ordinary.append(unit)
+                    if protected:
+                        self._protected_documents.mutate(
+                            updated=protected, retire_archived=require_document_match,
+                        )
+                    units = ordinary
+                self._sanitize_document_content(units)
                 for unit in units:
                     # 先取旧 unit 拿 old content + md_filename（replace_content 的定位锚与路径）。
                     olds = shadow.get_units(scope, [unit.id])
@@ -660,6 +713,19 @@ class CompositeDomainStore(DomainStore):
             md = self._raw_markdown()
             with document_operation(md.root, shadow.write_lock_key, writing=True):
                 olds = shadow.get_units(scope, unit_ids)
+                if self._protected_documents is not None:
+                    protected = []
+                    for old in olds:
+                        path = old.system_metadata.get(MD_FILENAME_KEY, "")
+                        if self._protected_documents.protects(path):
+                            protected.append(old)
+                    if protected:
+                        self._protected_documents.mutate(deleted=protected)
+                        protected_ids = {unit.id for unit in protected}
+                        olds = [unit for unit in olds if unit.id not in protected_ids]
+                        unit_ids = [uid for uid in unit_ids if uid not in protected_ids]
+                if not unit_ids:
+                    return
                 document_units = []
                 for old in olds:
                     if is_collective_diary_path(old.system_metadata.get(MD_FILENAME_KEY, "")):
@@ -1074,6 +1140,24 @@ class CompositeDomainStore(DomainStore):
         shadow = self._raw_shadow_index()
         md = self._raw_markdown()
         with document_operation(md.root, shadow.write_lock_key, writing=True):
+            protected = self._protected_documents
+            if protected is not None and all(
+                protected.protects(unit.system_metadata.get(MD_FILENAME_KEY, ""))
+                for unit in before
+            ):
+                for expected in before:
+                    current = self.get(expected.scope, [expected.id], access=access)
+                    if not current or dumps(current[0]) != dumps(expected):
+                        return False
+                    replacement = replacements[scoped_unit_key(expected.scope, expected.id)]
+                    if replacement.system_metadata.get(MD_FILENAME_KEY) != (
+                        expected.system_metadata.get(MD_FILENAME_KEY)
+                    ):
+                        raise ValidationError("Consolidation must preserve the Markdown document")
+                protected.mutate(updated=list(after), retire_archived=True)
+                if on_commit is not None:
+                    on_commit()
+                return True
             kept, retired = after
             kept_before = originals[scoped_unit_key(kept.scope, kept.id)]
             for expected in before:
@@ -1390,6 +1474,9 @@ class CompositeDomainStore(DomainStore):
             raise ValidationError(
                 "read_md_file requires document mode (write_document=true)"
             )
+        path = collective_path or MarkdownStore.resolve_md_path(md_basename, project, team=team)
+        if self._protected_documents is not None and self._protected_documents.protects(path):
+            return self._protected_documents.read(scope, path, line_range)
         md = self._raw_markdown()
         shadow = self._raw_shadow_index()
         text = md.read_content(
@@ -1455,8 +1542,6 @@ class CompositeDomainStore(DomainStore):
             raise ValidationError(
                 "edit_md_file requires document mode (write_document=true)"
             )
-        md = self._raw_markdown()
-        shadow = self._raw_shadow_index()
         rel_path = collective_path or MarkdownStore.resolve_md_path(md_basename, project, team=team)
         if profile_scopes is not None:
             if rel_path != "USER.md" or scope not in profile_scopes:
@@ -1470,10 +1555,18 @@ class CompositeDomainStore(DomainStore):
                         "Shared profile edit cannot cross user identity or session"
                     )
                 self._authorize(access, related, StorageAction.ADD, "memory_unit")
+        md = self._raw_markdown()
+        shadow = self._raw_shadow_index()
         document_options = {"project": project, **({"team": team} if team else {})}
         if collective_path:
             document_options["collective_path"] = collective_path
         with document_operation(md.root, shadow.write_lock_key, writing=True):
+            if self._protected_documents is not None:
+                rows = shadow.document_units(rel_path)
+                if self._protected_documents.protects(rel_path) or (
+                    any(is_protected_text_unit(unit) and old_text in unit.content for unit in rows)
+                ):
+                    return self._protected_documents.edit(scope, rel_path, old_text, new_text)
             # edit 前旧全文快照（md 侧失败补偿用：shadow 同步失败时回写整个文件到编辑前
             # 字节态）。同一次读既算块 diff 又留快照，避免二次读文件。
             raw_old = md.read_content(scope, md_basename, **document_options)

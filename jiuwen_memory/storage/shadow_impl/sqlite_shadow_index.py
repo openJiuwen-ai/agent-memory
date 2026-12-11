@@ -66,7 +66,7 @@ from jiuwen_memory.common.type_def.memory_filter import (
 from jiuwen_memory.config.encryption import AtRestLocation
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.security import StorageAccessContext
-from jiuwen_memory.storage.shadow import DocumentShadowIndex, ShadowIndexProducer
+from jiuwen_memory.storage.shadow import DocumentShadowIndex, ProtectedDocument, ShadowIndexProducer
 from jiuwen_memory.storage.sync_gate import (
     document_operation,
     open_exclusive_writer_file,
@@ -216,6 +216,11 @@ CREATE TABLE IF NOT EXISTS long_term_summary_header (
     headers_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_content_hash ON memory_unit(content_hash);
+CREATE TABLE IF NOT EXISTS protected_document (
+    path TEXT PRIMARY KEY,
+    snapshot TEXT NOT NULL,
+    unit_ids TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_md_filename ON memory_unit(md_filename);
 CREATE INDEX IF NOT EXISTS idx_project_category ON memory_unit(project, category);
 CREATE INDEX IF NOT EXISTS idx_scope ON memory_unit(org, space, "user", agent, session);
@@ -775,6 +780,78 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         return (unit.system_metadata or {}).get(MD_FILENAME_KEY) or ""
 
     # -- DocumentShadowIndex 契约 ------------------------------------------- #
+
+    @property
+    def supports_protected_documents(self) -> bool:
+        return True
+
+    def protected_document(self, path: str) -> ProtectedDocument | None:
+        with self._lock:
+            return self._protected_document(self._ensure_conn(), path)
+
+    @staticmethod
+    def _protected_row(conn: sqlite3.Connection, path: str):
+        select = "SELECT path, snapshot, unit_ids FROM protected_document"
+        row = conn.execute(f"{select} WHERE path=?", (path,)).fetchone()
+        if row is not None or os.name != "nt":
+            return row
+        # A Windows file event can report a different case for the same path.
+        row = conn.execute(f"{select} WHERE path=? COLLATE NOCASE", (path,)).fetchone()
+        if row is not None or path.isascii():
+            return row
+        folded = os.path.normcase(path)
+        keys = conn.execute("SELECT path FROM protected_document")
+        for (key,) in keys:
+            if os.path.normcase(key) == folded:
+                return conn.execute(f"{select} WHERE path=?", (key,)).fetchone()
+        return None
+
+    @classmethod
+    def _protected_document(cls, conn: sqlite3.Connection, path: str) -> ProtectedDocument | None:
+        row = cls._protected_row(conn, path)
+        return ProtectedDocument(row[1], tuple(json.loads(row[2]))) if row else None
+
+    def document_units(self, path: str) -> list[MemoryUnit]:
+        with self._lock:
+            rows = self._ensure_conn().execute(
+                "SELECT unit_json FROM memory_unit WHERE md_filename=? ORDER BY rowid", (path,),
+            ).fetchall()
+            return [loads(row[0]) for row in rows]
+
+    def commit_protected_documents(
+        self, changes, inserted, superseded, publish, *, deleted=None, ordinary_updates=None,
+    ) -> None:
+        with self._lock:
+            conn = self._ensure_conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for path, (expected, current) in changes.items():
+                    row = self._protected_row(conn, path)
+                    existing = ProtectedDocument(row[1], tuple(json.loads(row[2]))) if row else None
+                    if existing != expected:
+                        raise ConflictError("protected document", path)
+                    conn.execute(
+                        "INSERT INTO protected_document(path, snapshot, unit_ids) VALUES (?, ?, ?) "
+                        "ON CONFLICT(path) DO UPDATE SET snapshot=excluded.snapshot, "
+                        "unit_ids=excluded.unit_ids",
+                        (row[0] if row else path, current.text, json.dumps(current.unit_ids)),
+                    )
+                for unit in inserted:
+                    self._insert_one(conn, unit)
+                for unit in superseded:
+                    self._update_one(conn, unit)
+                for unit in ordinary_updates or ():
+                    path = unit.system_metadata[MD_FILENAME_KEY]
+                    if self._protected_document(conn, path) is not None:
+                        raise ConflictError("ordinary document", path)
+                    self._update_one(conn, unit)
+                self._delete_rows(conn, [unit.id for unit in (deleted or ())])
+                with publish():
+                    conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
 
     def insert_units(self, scope: Scope, units: list[MemoryUnit]) -> None:
         with self._lock:
@@ -1859,6 +1936,7 @@ logger = get_logger(__name__)
     },
 )
 def _build(config):
+    from jiuwen_memory.common.security.privacy.base import privacy_enabled
     from jiuwen_memory.config.config_source import ConfigSourceProducer
 
     # 跨 namespace 读 markdown_store.default 的 root，供 db_path 派生（F07 §6.6）。
@@ -1882,10 +1960,18 @@ def _build(config):
     embedder = None
     if "embedder" in config.params:
         embedder = EmbedderProducer.dep(config)
+    db_path = Factory.cfg_get(config, "db_path", None)
+    config_source = ConfigSourceProducer.get_cached("default")
+    if privacy_enabled(config):
+        config_source = None
+        if db_path and db_path != ":memory:":
+            db_path = os.path.abspath(db_path)
+        if markdown_root:
+            markdown_root = os.path.abspath(markdown_root)
     return SqliteDocumentShadowIndex(
-        Factory.cfg_get(config, "db_path", None),
+        db_path,
         embedder=embedder,
         tokenizer=TokenizerProducer.dep(config, default="jieba"),
-        config_source=ConfigSourceProducer.get_cached("default"),
+        config_source=config_source,
         markdown_root=markdown_root,
     )
