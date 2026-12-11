@@ -665,7 +665,7 @@ class ExtractorImpl(Extractor):
 
         # Phase 3: 构建 MemoryUnit（tier/tags 取自 candidate，由 LLM 在 Phase 2 产出）
         # L0/L1 分层标注不由本算子负责——由 Evolver 抽取后委托 LayerAnnotator 生成。
-        result = self._build_units(all_candidates, accepted)
+        result = self.build_units(all_candidates, accepted)
         self._trace_results(result)
         return result
 
@@ -1172,6 +1172,13 @@ class ExtractorImpl(Extractor):
             max_tokens=max_tokens,
         )
 
+    @staticmethod
+    def _batch_dedup_key(
+        candidate: ExtractionCandidate, source: MemoryUnit, normalized: str,
+    ) -> tuple[str, ...]:
+        """普通抽取按来源和归一化正文去重。"""
+        return source.id, normalized
+
     def _build_units(
         self,
         candidates: list[ExtractionCandidate],
@@ -1188,7 +1195,7 @@ class ExtractorImpl(Extractor):
         source_map = {u.id: u for u in source_units}
 
         result = []
-        seen: set[tuple[str, str]] = set()
+        seen: set[tuple[str, ...]] = set()
         for c in candidates:
             source = source_map.get(c.source_unit_id)
             if source is None:
@@ -1204,7 +1211,8 @@ class ExtractorImpl(Extractor):
             statement = c.content.strip()
             if not statement:
                 continue
-            dedup_key = (source.id, " ".join(statement.split()).casefold())
+            normalized = " ".join(statement.split()).casefold()
+            dedup_key = self._batch_dedup_key(c, source, normalized)
             if dedup_key in seen:
                 continue
             seen.add(dedup_key)
