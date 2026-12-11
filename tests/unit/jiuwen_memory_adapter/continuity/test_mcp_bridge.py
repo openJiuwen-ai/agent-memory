@@ -117,6 +117,21 @@ def test_local_scope_is_injected_without_mutating_arguments():
     assert search_arguments == {"query": "remember"}
 
 
+def test_local_add_injects_installation_source():
+    result = _apply_local_scope(
+        "agent_memory_add",
+        {"content": "remember this"},
+        LOCAL_SCOPE,
+        local_source="codex",
+    )
+
+    assert result == {
+        "content": "remember this",
+        "scope": LOCAL_SCOPE,
+        "system_metadata": {"source_app": "codex"},
+    }
+
+
 def test_local_scope_rejects_caller_supplied_scope_and_search_context():
     with pytest.raises(ValueError, match="scope is managed automatically"):
         _apply_local_scope(

@@ -67,7 +67,7 @@ class _Lease:
 class _LocalConnection:
     def __init__(
         self, discovery, home, token: str, install_id: str, connector_id: str = "",
-        hooks: bool = False, default_scope: dict | None = None,
+        hooks: bool = False, default_scope: dict | None = None, source_app: str = "",
     ) -> None:
         self._lock = threading.RLock()
         self.home = home
@@ -77,6 +77,7 @@ class _LocalConnection:
         self.connector_id = connector_id
         self.hooks = hooks
         self.default_scope = default_scope
+        self.source_app = source_app
         self.base_url = ""
         self._continuity = None
         self._continuity_refs: dict[int, int] = {}
@@ -262,14 +263,18 @@ def _connect():
     token = token_path.read_text(encoding="utf-8").strip()
     connector_id = ""
     hooks = False
+    source_app = ""
     try:
         record = json.loads(
             (home.installs_dir / install / "install.json").read_text(encoding="utf-8")
         )
         connector_id = str(record.get("connector_id", ""))
+        host = record.get("host")
+        source_app = host if isinstance(host, str) else ""
         hooks = bool(record.get("hooks", str(record.get("host", "")) == "codex"))
     except (OSError, ValueError):
         connector_id = ""
+        source_app = ""
     local = _LocalConnection(
         discovery,
         home,
@@ -278,6 +283,7 @@ def _connect():
         connector_id,
         hooks,
         {"org": default_scope.org, "space": default_scope.space},
+        source_app=source_app,
     )
     return local, "local", local
 
@@ -372,7 +378,9 @@ async def run():
         verb = name.removeprefix("agent_memory_")
         arguments = arguments or {}
         if mode == "local":
-            arguments = _apply_local_scope(name, arguments, local.default_scope)
+            arguments = _apply_local_scope(
+                name, arguments, local.default_scope, local_source=local.source_app,
+            )
         if mode == "local" and verb == "continuity_task":
             await _check_task_operation(client, local, arguments)
         result = await asyncio.to_thread(client.call, verb, arguments)
@@ -385,7 +393,9 @@ async def run():
         client.close()
 
 
-def _apply_local_scope(name: str, arguments: dict, local_scope: dict | None) -> dict:
+def _apply_local_scope(
+    name: str, arguments: dict, local_scope: dict | None, *, local_source: str = "",
+) -> dict:
     """Reject caller-supplied Scope and inject the fixed installation project."""
     if not local_scope:
         raise ValueError("local MCP mode has no installation scope")
@@ -399,6 +409,14 @@ def _apply_local_scope(name: str, arguments: dict, local_scope: dict | None) -> 
         if "scope" in payload:
             raise ValueError("scope is managed automatically in local MCP mode")
         payload["scope"] = dict(local_scope)
+    if name == "agent_memory_add" and local_source:
+        metadata = payload.get("system_metadata")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("system_metadata must be an object")
+        explicit = (metadata or {}).get("source_app")
+        if explicit and explicit != local_source:
+            raise ValueError("source_app is managed automatically in local MCP mode")
+        payload["system_metadata"] = {**(metadata or {}), "source_app": local_source}
     return payload
 
 

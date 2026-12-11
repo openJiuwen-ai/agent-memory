@@ -11,6 +11,7 @@ import pytest
 
 from jiuwen_memory.api import (
     PERSONAL_OPERATOR_VIEW,
+    BatchWriteItem,
     ContinuityWrite,
     Scope,
     TaskRequest,
@@ -40,7 +41,12 @@ OWNER = Scope(org="demo", user="owner")
 def tasks_runtime(tmp_path):
     config = sdk_config(tmp_path)
     config["globals"]["continuity_connectors"] = {
-        "codex": {"actor": asdict(OWNER), "projects": [SPACE.space], "enabled": True},
+        "codex": {
+            "actor": asdict(OWNER),
+            "projects": [SPACE.space],
+            "enabled": True,
+            "source_app": "codex",
+        },
     }
     runtime = assemble_runtime(config=Config.from_dict(config))
     security = internal_context(ScopedAuthenticator(OWNER, role=Role.ROOT))
@@ -65,10 +71,11 @@ def create_tasks(api, security):
     )
     binding = bind["task"]["bindings"][0]["binding_id"]
     for index in range(2):
-        api.add(
+        unit, = api.add(
             f"Verify keyboard support {index}", SPACE, security=security,
             continuity=ContinuityWrite(task_id, binding, str(index)),
         )
+        assert unit.system_metadata["source_app"] == "codex"
     unit, = api.add("Record validation passed", SPACE, security=security)
     closed = api.continuity_task(
         SPACE,
@@ -114,6 +121,72 @@ def test_operator_task_memory_aggregates_all_spaces(tasks_runtime):
         operator, None,
     )
     assert records["task"]["task_id"] == other_task["task_id"]
+
+
+def test_continuity_batch_add_uses_connector_source_app(tasks_runtime):
+    runtime, security = tasks_runtime
+    task = runtime.api.continuity_task(
+        SPACE, TaskRequest("create", "batch-source", title="Batch source"),
+        security=security,
+    )
+    bind = runtime.api.continuity_task(
+        SPACE,
+        TaskRequest(
+            "bind", "batch-bind", task["task_id"], task["revision"],
+            connector_id="codex", context_id="batch-context",
+        ),
+        security=security,
+    )
+    binding_id = bind["task"]["bindings"][0]["binding_id"]
+
+    result = runtime.api.batch_add(
+        [BatchWriteItem(
+            content="Batch continuity memory",
+            scope=SPACE,
+            continuity=ContinuityWrite(task["task_id"], binding_id, "batch-event"),
+        )],
+        SPACE,
+        security=security,
+    )
+
+    assert not result.outcomes[0].error
+    assert result.outcomes[0].units[0].system_metadata["source_app"] == "codex"
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_continuity_source_attribution_does_not_change_event_identity(tasks_runtime, batch):
+    runtime, security = tasks_runtime
+    task = runtime.api.continuity_task(
+        SPACE, TaskRequest("create", "retry-source", title="Retry source"),
+        security=security,
+    )
+    bind = runtime.api.continuity_task(
+        SPACE,
+        TaskRequest(
+            "bind", "retry-bind", task["task_id"], task["revision"],
+            connector_id="codex", context_id="retry-context",
+        ),
+        security=security,
+    )
+    binding_id = bind["task"]["bindings"][0]["binding_id"]
+    continuity = ContinuityWrite(task["task_id"], binding_id, "retry-event")
+
+    def write():
+        if batch:
+            result = runtime.api.batch_add(
+                [BatchWriteItem(content="Retry memory", scope=SPACE, continuity=continuity)],
+                SPACE,
+                security=security,
+            )
+            assert not result.outcomes[0].error
+            return result.outcomes[0].units
+        return runtime.api.add("Retry memory", SPACE, security=security, continuity=continuity)
+
+    first = write()
+    second = write()
+
+    assert [unit.id for unit in second] == [unit.id for unit in first]
+    assert second[0].system_metadata["source_app"] == "codex"
 
 
 @contextmanager

@@ -569,6 +569,7 @@ def step_connector(home: MemoryHome, install: Installation) -> None:
             "actor": scope,
             "projects": [install.project],
             "enabled": True,
+            "source_app": install.host,
         }
         _write_settings(home, settings)
 

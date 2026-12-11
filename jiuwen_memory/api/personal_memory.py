@@ -21,15 +21,14 @@ from jiuwen_memory.common.type_def.filter import (
     FilterGroup,
     FilterLogic,
     FilterOp,
-    and_merge,
     normalize,
 )
 from jiuwen_memory.control.application.personal_memory import (
     LocatedHit,
-    memory_source,
     scope_key,
     search_personal,
 )
+from jiuwen_memory.control.application.source_attribution import memory_source, with_memory_source
 from jiuwen_memory.control.types import MemoryListResult
 from jiuwen_memory.retrieval.types import DisclosureLevel, RetrievalResult
 
@@ -38,6 +37,7 @@ from .memory_api import MemoryAPI
 _PERSONAL_PORTAL = "personal.portal"
 PERSONAL_PROJECT_SPACE = "personal.project_space"
 PERSONAL_OPERATOR_VIEW = "personal.operator_view"
+_SOURCE_SCAN_PAGE_SIZE = 10000
 
 
 def portal_owns_collective_scope(scope: Scope, security: RequestSecurityContext) -> bool:
@@ -106,7 +106,7 @@ def read_personal_record(
     )
     if binding is None:
         raise PermissionDeniedError(message="scope is outside the personal binding")
-    return _read_bound_record(api, binding, unit_id, security)
+    return with_memory_source(_read_bound_record(api, binding, unit_id, security))
 
 
 def search_personal_records(
@@ -128,22 +128,19 @@ def search_personal_records(
     def author_filter(scope):
         return normalize(by_scope[scope_key(scope)].author_filter())
 
-    source_filter = None
-    if source:
-        source_filter = FilterClause("system_metadata.source_app", FilterOp.EQ, source)
-
     def filters(scope, unit_ids):
         author = author_filter(scope)
         # Explicitly select all projects, including missing metadata (NE matches
         # missing values). Document recall otherwise defaults to project="".
         # This is a presentation boundary, not authorization: scope, author and
-        # source restrictions remain AND predicates and API PEP still runs.
+        # unit restrictions remain AND predicates and API PEP still runs. Source was
+        # already resolved from record metadata before unit_ids was built.
         all_projects = FilterGroup(FilterLogic.OR, [
             FilterClause("system_metadata.project", FilterOp.EQ, ""),
             FilterClause("system_metadata.project", FilterOp.NE, ""),
         ])
         predicates = (
-            author, source_filter, all_projects, FilterClause("unit_id", FilterOp.IN, unit_ids),
+            author, all_projects, FilterClause("unit_id", FilterOp.IN, unit_ids),
         )
         clauses = [predicate for predicate in predicates if predicate is not None]
         return FilterGroup(FilterLogic.AND, clauses)
@@ -154,25 +151,55 @@ def search_personal_records(
 
     def search_scope(scope, count):
         nonlocal remaining
-        page = read_scope(
-            scope, security=security, limit=remaining + 1,
-            filters=and_merge(
-                author_filter(scope),
-                [source_filter] if source_filter is not None else [],
-            ),
-        )
-        if page.count < 0 or page.count > remaining:
-            raise UnsupportedCapabilityError("list_size", "10000", "personal")
-        if len(page.items) != page.count:
-            raise ConflictError(message="personal search could not obtain a complete scope")
-        if any(unit.scope != scope for unit in page.items):
-            raise ValidationError("personal search candidate does not match its scope")
-        remaining -= page.count
-        # Exclude records that ordinary recall would drop after top_k.
-        unit_ids = [
-            unit.id for unit in page.items
-            if (source != "" or not memory_source(unit)) and not skip_candidate(unit)
-        ]
+        unit_ids: list[str] = []
+        if source is None:
+            page = read_scope(
+                scope, security=security, limit=remaining + 1,
+                filters=author_filter(scope),
+            )
+            if page.count < 0 or page.count > remaining:
+                raise UnsupportedCapabilityError("list_size", "10000", "personal")
+            if len(page.items) != page.count:
+                raise ConflictError(message="personal search could not obtain a complete scope")
+            if any(unit.scope != scope for unit in page.items):
+                raise ValidationError("personal search candidate does not match its scope")
+            remaining -= page.count
+            unit_ids = [unit.id for unit in page.items if not skip_candidate(unit)]
+        else:
+            offset = 0
+            source_matches = 0
+            seen_ids: set[str] = set()
+            while True:
+                page = read_scope(
+                    scope,
+                    security=security,
+                    offset=offset,
+                    limit=_SOURCE_SCAN_PAGE_SIZE,
+                    filters=author_filter(scope),
+                )
+                if page.count < 0:
+                    raise ConflictError(message="personal search candidates changed while scanning")
+                if any(unit.scope != scope for unit in page.items):
+                    raise ValidationError("personal search candidate does not match its scope")
+                for unit in page.items:
+                    if memory_source(unit) != source:
+                        continue
+                    if unit.id in seen_ids:
+                        continue
+                    seen_ids.add(unit.id)
+                    source_matches += 1
+                    if source_matches > remaining:
+                        raise UnsupportedCapabilityError("list_size", "10000", "personal")
+                    if not skip_candidate(unit):
+                        unit_ids.append(unit.id)
+                offset += len(page.items)
+                if offset >= page.count:
+                    break
+                if not page.items:
+                    raise ConflictError(
+                        message="personal search could not obtain a complete scope"
+                    )
+            remaining -= source_matches
         if not unit_ids:
             return RetrievalResult()
         return api.search(

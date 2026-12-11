@@ -5,9 +5,9 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-11 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
-| 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
+| 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
 ## 对话消息角色
 
@@ -159,7 +159,7 @@ snapshot 检查成员和来源，不冻结正文，详情仍需重新读取。
 
 | 参数 | 匹配对象 | 空字符串的含义 |
 |---|---|---|
-| source | system_metadata.source_app | 未标注来源 |
+| source | 解析后的来源应用：优先 system_metadata.source_app，其次 continuity_connector、author_agent、author_principal 的历史安装身份回退 | 未标注来源 |
 | agent | scope.agent，agent_label 仅作显示名 | 未指定 Agent |
 | project | system_metadata.project 优先，coords.project 兜底 | 跨项目／未标注 |
 | tier | MemoryTier.value | 不接受空串，须使用有效枚举或 None |
@@ -190,9 +190,13 @@ agents 在 Python 接口中是一组 `(id, label)` 元组，HTTP 返回对应的
 
 ### 个人检索
 
-来源过滤先于候选数量截取。个人全量检索显式包含全部项目及缺少项目字段的旧 KV 记录，
-并与作者、来源条件按 AND 合并；原有 Scope、权限及内核策略限制继续生效。普通
-MemoryAPI.search 的默认项目行为不变。
+来源过滤先于候选数量截取。个人全量检索显式包含全部项目及缺少项目字段的旧 KV 记录；
+每个候选 Scope 按作者条件分页读取授权记录后，使用与列表、详情完全相同的记录解析规则
+识别来源。来源查询不要求当前 `continuity_connectors` 仍登记该历史连接，也不把格式
+匹配当作安装身份验证。只有解析结果精确等于请求来源的记录计入 10000 条候选预算；
+显式 `source_app` 与历史字段冲突时以显式字段为准。最终以精确命中的 unit ID 限定召回，
+并继续执行原有 Scope、权限、内核策略及 top_k 截断。普通 MemoryAPI.search 的默认项目
+行为不变。
 
 个人检索的每个子查询须在 top_k 截断前限定到精确绑定 Scope（包含 session）的已授权
 记录集合，来源与作者过滤也须先应用于候选集合。需要按条复核角色证据的记录按普通检索
@@ -521,9 +525,15 @@ SDK 分发器都遵守此约定。后续正常记录仍可继续输出。
 
 ## Metadata 公共 API 契约
 
-接入来源标记约定：jiuwenswarm 写入的 `system_metadata.source_app` 为 `jiuwenswarm`，
-`agent_label` 为适配器配置的 agent 标识，供展示与 `system_metadata.<key>` 筛选；
-它们不是可信身份或授权依据。历史记录及多来源派生记录可能缺少这些字段。
+接入来源标记约定：`system_metadata.source_app` 是展示与筛选标签，不是可信身份或授权
+依据。Local connector 写入 `source_app=<host>`；continuity 单条和批量写入从已认证
+connector 补充该字段。接入装配和宿主适配器必须显式提供 `source_app`；本地 MCP
+桥从安装记录取得 host，本地 hook 从当前安装策略取得 host。普通 `add` / `batch_add`
+不按 Agent ID 格式推断来源。Portal
+list/get/search 对历史记录按 `source_app -> continuity_connector -> author_agent ->
+author_principal` 解析并在授权快照中补入来源；不要求当前 connector 登记仍存在，
+不符合安装身份格式的值保持未标注，不猜测来源。`agent_label` 仍仅为适配器配置的显示
+标识，与来源应用独立。
 
 
 `add` / `add_async` / `batch_add` 以及 `BatchWriteItem` 分别接收
