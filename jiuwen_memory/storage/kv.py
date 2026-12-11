@@ -31,7 +31,7 @@ from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import get_logger, metadata_for_log, scope_for_log
 from jiuwen_memory.common.type_def import MEMORY_KEY_PREFIX, FilterExpr, MemoryUnit, Scope
 from jiuwen_memory.common.type_def.memory import memory_key
-from jiuwen_memory.common.type_def.memory_codec import loads
+from jiuwen_memory.common.type_def.memory_codec import MemoryCodecVersionError, loads
 
 from .base import BaseStore
 from .migration import MigrationRecord
@@ -307,7 +307,10 @@ def load_memory_unit(raw: bytes, *, scope: Scope, key: str) -> MemoryUnit | None
     """反序列化一条 MemoryUnit；字节级损坏时隔离该记录并保留定位日志。"""
     try:
         return loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except MemoryCodecVersionError:
+        # Old schema versions must be migrated explicitly, not silently skipped.
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         unit_id = key.removeprefix(MEMORY_KEY_PREFIX)
         logger.warning(
             "MemoryUnit decode failed; skipped record scope=%s unit_id=%s bytes=%d error=%s",
