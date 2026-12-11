@@ -1882,6 +1882,8 @@ def test_http_write_error_reaches_tool_and_preserves_breaker(
             result = json.loads(await provider.handle_tool_call(tool, {field: "A durable fact"}))
             if expected:
                 assert result == {"success": False, "error": expected}
+            elif scene == "team":
+                assert result == {"success": True, "written": 0, "status": "no_new_memory"}
             else:
                 assert result == {"success": True}
             assert client._consecutive_failures == failures

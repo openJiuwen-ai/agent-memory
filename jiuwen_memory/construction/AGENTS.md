@@ -434,7 +434,7 @@ forward、hybrid、unified 不再提供条件更新（原仅服务角色记忆�
 输入/抽取条目/派生结果与逐条去重决策标 debug。正文只保留于受限内存快照，
 内置日志 sink 使用隐私标记；明细构造使用惰性 callable。
 
-文档场景按配置装配 DocumentFactExtractor 和 TeamLlmExtractor。Team 使用共同的 Extractor
+文档场景按配置装配 DocumentFactExtractor 和 TeamLlmExtractor。Team 的日记抽取覆盖已确认安排和当日实际进展，单段 user/agent/assistant 来源即可，不要求已完成交付或长期价值，计划不得改写为已完成；显式 record_kind=daily 的日记由 API 确定性构造，不调用抽取器。Team 使用共同的 Extractor
 契约，从已授权的来源单元及落点上下文提炼候选；`TeamLlmExtractor` 区分长期写作/协作规则（`user_fact` 严格原文字面）与确认共识/角色分工（`experience`），兼容 `kind`/`label` 归一化及 `[ID: ...]` 剥壳；来源 ID 必须存在，证据必须是连续原文。模型响应无法解析或顶层不是数组时，按请求标识记录错误类别并报告抽取失败；合法空数组表示零候选。正常解析后记录请求标识、候选总数、接受数和丢弃原因计数（含超过上限的候选），无需记录正文和标题。通用 AgentLlmExtractor 与 ShadowDedup
 继续使用各自策略，Team 落点默认值由文档落点规则统一提供，详见 S05 和 [群体记忆 F12](../../docs/features/control/F12-collective-memory.md)。
 

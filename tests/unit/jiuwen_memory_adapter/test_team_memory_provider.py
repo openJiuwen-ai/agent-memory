@@ -595,7 +595,8 @@ async def _initialized_team_provider(team: str = "repo--" + "a" * 24):
         portal={"enabled": False},
     )
     client = SimpleNamespace(
-        initialize=AsyncMock(), add=AsyncMock(return_value=SimpleNamespace(item_id="saved")),
+        initialize=AsyncMock(),
+        add=AsyncMock(return_value=SimpleNamespace(item_id="saved", written=1)),
         bind_collective_coordinates=lambda _coordinates: None, is_unavailable=lambda: False,
     )
     with patch("agent_memory_provider._build_client", return_value=client):
@@ -610,7 +611,7 @@ def test_explicit_conclusion_uses_agent_source_and_bound_context():
             "content": "  confirmed fact  ",
         }))
         client.add.assert_awaited_once()
-        assert response == {"success": True}
+        assert response == {"success": True, "written": 1, "status": "written"}
         assert client.add.call_args.args[0] == ""
         options = client.add.call_args.kwargs
         assert options == {"system_metadata": {
