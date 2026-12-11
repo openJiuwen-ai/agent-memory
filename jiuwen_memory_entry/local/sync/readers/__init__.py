@@ -44,6 +44,13 @@ class SourceReader(Protocol):
         ...
 
 
+def naive_local(value: datetime | None) -> datetime | None:
+    """文件 mtime 一律按本地 naive 时间比较；把可能带时区的 since 折算到同一口径。"""
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone().replace(tzinfo=None)
+
+
 def finish_scan(access, result: ScanResult) -> ScanResult:
     if access.truncated:
         for key in result.complete:

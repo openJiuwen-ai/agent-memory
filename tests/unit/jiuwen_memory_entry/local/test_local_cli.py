@@ -27,7 +27,7 @@ from jiuwen_memory_entry.local.scan import (
     load_scan_grant,
     save_scan_grant,
 )
-from jiuwen_memory_entry.local.sync.grant import SyncGrant
+from jiuwen_memory_entry.local.sync.grant import SyncGrant, new_grant
 
 pytestmark = pytest.mark.unit
 
@@ -1038,3 +1038,48 @@ def test_sync_grant_stops_the_pending_sync_reminder(tmp_path, monkeypatch, capsy
     assert load_scan_grant(home).pending_sync == (), "a granted install no longer waits"
     stored = install_module._load_install(home, install_id).sync
     assert SyncGrant.from_dict(stored).roots == (str(source.resolve()),)
+
+
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+def test_sync_run_exits_nonzero_when_the_report_has_failures(tmp_path, monkeypatch, capsys, extra):
+    """Issue #380: 报告里已有 failed 条目时，sync 不能以 0 退出。"""
+    home = _initialized(tmp_path)
+    install_id = "codex-1"
+    source = tmp_path / "codex" / "memories"
+    source.mkdir(parents=True)
+    install_module._write_record(
+        home,
+        Installation(
+            install_id=install_id,
+            host="codex",
+            connector_id=install_id,
+            actor=Scope(org="local", agent="a"),
+            project="default",
+            state=STATE_CONNECTED,
+            instance=InstanceRef("codex", config_root=str(tmp_path / "codex")),
+        ),
+    )
+    (home.installs_dir / install_id / "token").write_text("token\n", encoding="utf-8")
+    install_module.set_sync_grant(
+        home, install_id, new_grant([str(source)], types={"fact"}, target_space="default"),
+    )
+    posted = []
+
+    class Fake:
+        def __init__(self, discovery, token):
+            pass
+
+        @staticmethod
+        def post(path, payload, **kwargs):
+            posted.append(payload)
+            return 200, {"failed": [["", "source scan: TypeError"]], "plan_id": ""}
+
+    monkeypatch.setattr(cli, "ServiceClient", Fake)
+    monkeypatch.setattr(cli, "live_discovery", lambda _home: object())
+    argv = [
+        "sync", "run", "codex", "--install", install_id, "--yes", *extra,
+        "--home", str(home.root),
+    ]
+    assert cli.main(argv) == 1, "a sync report with failures must not exit 0"
+    assert len(posted) == 1, "a failed preview must never be applied"
+    assert json.loads(capsys.readouterr().out)["failed"] == [["", "source scan: TypeError"]]

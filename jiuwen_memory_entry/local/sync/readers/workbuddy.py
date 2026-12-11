@@ -10,7 +10,12 @@ from pathlib import Path
 from jiuwen_memory_entry.local.hosts.workbuddy import detect_workbuddy
 from jiuwen_memory_entry.local.sync.access import AccessDenied
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
-from jiuwen_memory_entry.local.sync.readers import _source, finish_scan, markdown_items
+from jiuwen_memory_entry.local.sync.readers import (
+    _source,
+    finish_scan,
+    markdown_items,
+    naive_local,
+)
 
 EXCLUDED = {"SOUL.md", "IDENTITY.md", "AGENTS.md", "models.json", "mcp.json"}
 
@@ -79,6 +84,7 @@ def _scan_workbuddy(self, access, *, types, since, limit):
 
     result = ScanResult()
     count = 0
+    since = naive_local(since)
     for root in access.roots:
         user = root / "USER.md"
         if "profile" in types and user.is_file():

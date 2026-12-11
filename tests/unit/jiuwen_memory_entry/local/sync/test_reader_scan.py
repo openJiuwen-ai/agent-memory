@@ -285,3 +285,52 @@ def test_unselected_memory_file_never_affects_scan(tmp_path, reader, types, sele
     assert after == before
     assert not after.skipped
     assert access.opened == [str(path)]
+
+
+def _rollout_text() -> str:
+    events = [
+        {"type": "response_item", "payload": {
+            "type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "hi"}],
+        }},
+        {"type": "response_item", "payload": {
+            "type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "hello"}],
+        }},
+    ]
+    return "\n".join(json.dumps(event) for event in events)
+
+
+@pytest.mark.parametrize("since_text", ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+08:00"])
+def test_aware_since_is_accepted_by_read_and_scan(tmp_path, since_text):
+    """Issue #380: 带时区的 --since 不应把增量扫描打成 TypeError 失败。"""
+    cutoff = datetime.fromisoformat(since_text)
+    codex = tmp_path / "codex"
+    (codex / "sessions").mkdir(parents=True)
+    (codex / "sessions" / "rollout-x.jsonl").write_text(_rollout_text(), encoding="utf-8")
+    reader = CodexReader()
+    source = next(iter(reader.discover(codex, sessions=True)))
+    assert len(list(reader.read(source, since=cutoff))) == 1
+    scanned = reader.scan(
+        _access(codex, {"session_turn"}), types=frozenset({"session_turn"}),
+        since=cutoff, limit=None,
+    )
+    assert [item.kind for item in scanned.items] == ["session_turn"]
+
+    workbuddy = tmp_path / "workbuddy"
+    daily = workbuddy / "memory" / "2026-01-02.md"
+    daily.parent.mkdir(parents=True)
+    daily.write_text("daily note", encoding="utf-8")
+    workbuddy_scan = WorkBuddyReader().scan(
+        _access(workbuddy, {"daily_log"}), types=frozenset({"daily_log"}),
+        since=cutoff, limit=None,
+    )
+    assert [item.text for item in workbuddy_scan.items] == ["daily note"]
+
+    hermes = _hermes_tree(tmp_path)
+    hermes_scan = HermesReader().scan(
+        _access(hermes, {"fact"}), types=frozenset({"fact"}), since=cutoff, limit=None,
+    )
+    assert hermes_scan.items and all(
+        str(hermes) in item.text for item in hermes_scan.items
+    ), "带时区的 since 不应让已授权目录里的记忆文件整体丢失"

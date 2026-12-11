@@ -12,7 +12,12 @@ from pathlib import Path
 from jiuwen_memory_entry.local.hosts.codex import codex_home
 from jiuwen_memory_entry.local.sync.access import AccessDenied
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
-from jiuwen_memory_entry.local.sync.readers import _source, finish_scan, markdown_items
+from jiuwen_memory_entry.local.sync.readers import (
+    _source,
+    finish_scan,
+    markdown_items,
+    naive_local,
+)
 
 
 def _memory_markdown(root: Path) -> list[Path]:
@@ -46,6 +51,7 @@ class CodexReader:
     def read(
         self, source: SourceFile, *, since: datetime | None = None
     ) -> Iterable[ImportItem]:
+        since = naive_local(since)
         if source.path.suffix == ".sqlite":
             return self._facts(source)
         if source.path.suffix == ".jsonl":
@@ -111,6 +117,7 @@ def _scan_codex(self, access, *, types, since, limit):
 
     result = ScanResult()
     count = 0
+    since = naive_local(since)
     for root in access.roots:
         db = root / "memories_1.sqlite"
         if db.is_file() and "fact" in types:
@@ -137,7 +144,7 @@ def _scan_codex(self, access, *, types, since, limit):
                     continue
                 when = None
                 try:
-                    when = datetime.fromisoformat(str(updated)) if updated else None
+                    when = naive_local(datetime.fromisoformat(str(updated))) if updated else None
                 except ValueError:
                     when = None
                 if since is not None and when is not None and when < since:

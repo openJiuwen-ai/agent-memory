@@ -19,7 +19,12 @@ from jiuwen_memory_entry.local.sync.model import (
     ScanResult,
     SourceFile,
 )
-from jiuwen_memory_entry.local.sync.readers import _source, finish_scan, markdown_items
+from jiuwen_memory_entry.local.sync.readers import (
+    _source,
+    finish_scan,
+    markdown_items,
+    naive_local,
+)
 
 
 def _session_rows(conn: sqlite3.Connection) -> sqlite3.Cursor:
@@ -137,6 +142,7 @@ def _scan_hermes(access, *, types, since, limit):
 
     result = ScanResult()
     count = 0
+    mtime_cutoff = naive_local(since)
     for root in access.roots:
         memories_only = root.name == "memories"
         directories = []
@@ -164,7 +170,10 @@ def _scan_hermes(access, *, types, since, limit):
                     result.complete[key] = False
                     continue
                 try:
-                    if since is not None and datetime.fromtimestamp(path.stat().st_mtime) < since:
+                    if (
+                        mtime_cutoff is not None
+                        and datetime.fromtimestamp(path.stat().st_mtime) < mtime_cutoff
+                    ):
                         result.complete[key] = False
                         continue
                     items = scan_markdown(

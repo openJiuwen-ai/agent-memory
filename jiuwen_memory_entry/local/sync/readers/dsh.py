@@ -13,7 +13,7 @@ import zstandard
 from jiuwen_memory_entry.local.hosts.dsh import dsh_home
 from jiuwen_memory_entry.local.sync.access import AccessDenied
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
-from jiuwen_memory_entry.local.sync.readers import _source, finish_scan
+from jiuwen_memory_entry.local.sync.readers import _source, finish_scan, naive_local
 
 _VERSION = re.compile(r"session\.v(\d+)\.jsonl\.zstd$")
 _MAX_SESSION_BYTES = 16 * 1024 * 1024
@@ -141,6 +141,7 @@ def _scan_dsh(access, *, types, since, limit):
     result = ScanResult()
     if "session_turn" not in types:
         return result
+    since = naive_local(since)
     decompressor = zstandard.ZstdDecompressor()
     count = 0
     for root in access.roots:
