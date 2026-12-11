@@ -289,6 +289,43 @@ def test_link_hashes_match_appends_memory_id(store: InMemoryEntityStore) -> None
     assert set(records[0].linked_memory_ids) == {"u1", "u2"}
 
 
+def test_link_reuses_a_record_written_with_the_legacy_hash(
+    store: InMemoryEntityStore,
+) -> None:
+    """新 key 未命中时回查 legacy key，LINK 到升级前的同实体记录。
+
+    升级前的 ``Straße`` 落的是 lower() key；新 normalize 得到 strasse。若不回查，
+    下一次写入会 INSERT 第二条 EntityRecord，旧记录关联的 m1/m2 从实体通道消失。
+    """
+    linker = _linker(store)
+    unit = _make_unit("u3", "x", entities=["Straße"])
+    space_id = space_id_from_scope(unit.scope)
+    legacy_hash = hash_entity_text(EntityNormalizer.normalize_legacy("Straße"))
+    old = EntityRecord(
+        id="old-strasse",
+        space_id=space_id,
+        entity_text="Straße",
+        entity_type="PERSON",
+        linked_memory_ids=("m1", "m2"),
+        filters=EntityStoreFilters.from_scope(unit.scope),
+        entity_text_hash=legacy_hash,
+    )
+    store.execute_operations(
+        unit.scope,
+        [EntityOperation(type=EntityOpType.INSERT, record=old)],
+    )
+
+    result = linker.link_memories([unit])
+
+    assert result.inserted_count == 0, "旧键命中时不应 INSERT 第二条实体"
+    assert result.updated_count == 1
+    assert result.failed_count == 0
+    records = store.records(space_id)
+    assert len(records) == 1
+    assert records[0].entity_text_hash == legacy_hash
+    assert set(records[0].linked_memory_ids) == {"m1", "m2", "u3"}
+
+
 def test_link_hash_match_skips_already_linked_id(store: InMemoryEntityStore) -> None:
     # 同一 unit.id 重复 link 同一实体 → 不产生 LINK op（ids_to_add 为空）
     linker = _linker(store)
