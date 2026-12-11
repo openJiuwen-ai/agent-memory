@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
+from jiuwen_memory.retrieval.query_parser_impl import time_parse
 from jiuwen_memory.retrieval.query_parser_impl.time_parse import parse_time
 
 pytestmark = pytest.mark.unit
@@ -18,6 +19,41 @@ def test_yesterday_returns_day_bounds() -> None:
 
     assert lo == datetime(2026, 6, 15, tzinfo=UTC)
     assert hi == datetime(2026, 6, 16, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("query", "local_day", "expected_start", "expected_end"),
+    [
+        ("本周", (2026, 8, 31), (2026, 8, 30, 16), None),
+        ("上周", (2026, 8, 31), (2026, 8, 23, 16), (2026, 8, 30, 16)),
+        ("本月", (2026, 9, 1), (2026, 8, 31, 16), None),
+        ("上月", (2026, 9, 1), (2026, 7, 31, 16), (2026, 8, 31, 16)),
+        ("今年", (2026, 1, 1), (2025, 12, 31, 16), None),
+        ("去年", (2026, 1, 1), (2024, 12, 31, 16), (2025, 12, 31, 16)),
+        ("今年1月", (2026, 1, 1), (2025, 12, 31, 16), (2026, 1, 31, 16)),
+        ("1月1日会议", (2026, 1, 1), (2025, 1, 1, 0), (2025, 1, 2, 0)),
+        ("最近1天", (2026, 1, 1), (2025, 12, 30, 20), None),
+    ],
+)
+def test_relative_calendar_uses_local_boundaries_before_utc_rollover(
+    monkeypatch, query, local_day, expected_start, expected_end,
+) -> None:
+    local_zone = timezone(timedelta(hours=8))
+    clock_utc = datetime(*local_day, 4, tzinfo=local_zone).astimezone(UTC)
+
+    class LocalClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock_utc.timestamp(), tz or local_zone)
+
+        def astimezone(self, tz=None):
+            value = self.replace(tzinfo=local_zone) if self.tzinfo is None else self
+            return datetime.astimezone(value, tz or local_zone)
+
+    monkeypatch.setattr(time_parse, "datetime", LocalClock)
+    start, end = parse_time(query)
+    assert start == datetime(*expected_start, tzinfo=UTC)
+    assert end == (datetime(*expected_end, tzinfo=UTC) if expected_end else clock_utc)
 
 
 def test_recent_n_days_window_ends_now() -> None:

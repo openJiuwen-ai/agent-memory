@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/retrieval/ |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-11 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md、docs/features/construction/F04-cc-memory-compat.md、docs/features/construction/F05-construction-spec-multimodal-design.md、docs/features/construction/F16-dialogue-message-roles.md、docs/features/retrieval/F02-retrieval-threshold-topk-design.md、docs/features/retrieval/F03-metadata-filtering.md、docs/features/retrieval/F04-score-max-fusion.md、docs/features/retrieval/F05-storage-retrieval-pipelines.md、docs/features/retrieval/F08-schema-temporal-entity.md、docs/features/retrieval/F09-query-rewrite.md、docs/features/retrieval/F11-recency-importance-secondary-rank.md、docs/features/retrieval/F14-experience-retrieval.md、docs/features/retrieval/F15-content-pack.md、docs/features/common/F01-memory-layer.md、docs/features/common/F08-memory-tree.md、docs/features/common/F10-llm-reranker.md、docs/features/storage/F06-composite-recaller-assembly.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md |
 
@@ -464,6 +464,9 @@ metadata 比较保留 JSON 原生类型。查询侧不做 string / number / bool
 后置复核两侧都投影为哨兵 `T_EVENT_UNKNOWN=0`，使下推与复核语义不分叉。
 `in_event_window` 后置仍读真源 datetime、对 None / naive 放行，与下推的
 「窗内 OR 未知放行」意图对齐。半开边界与原扁平 GTE+LT 一致，不引入 LTE。
+相对日、周、月、年的默认窗口按部署进程的本地日历取界，起止零点分别换算为 UTC。
+本周、本月、今年的上界为当前时刻；显式参考时间的日历由调用方指定。绝对日期和
+「最近 N 天」等滚动窗口的默认参考时间仍为 UTC。
 
 属性问（多大/几岁/爱好/是谁/住址/名字/生日/年龄…）即便含时间词也清空
 `time_from/to` 不下推——属性问不是事件时间检索，误下推会放大 `t_event=None`

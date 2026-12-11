@@ -1,14 +1,14 @@
 """Explicit event_time across batch, background ingest and verbatim publication."""
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
 
-from jiuwen_memory.api import BatchWriteItem, Modality, Scope, assemble_runtime
+from jiuwen_memory.api import BatchWriteItem, Context, Modality, Scope, assemble_runtime
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.types import Role
@@ -16,6 +16,7 @@ from jiuwen_memory.control.engine_impl.agent_engine import AgentEngine
 from jiuwen_memory.control.engine_impl.cloud_engine import CloudEngine
 from jiuwen_memory.control.engine_impl.in_memory_engine import InMemoryEngine
 from jiuwen_memory.control.types import SpaceSpec
+from jiuwen_memory.retrieval.query_parser_impl import time_parse
 from tests.support.scoped_authenticator import ScopedAuthenticator
 
 pytestmark = pytest.mark.unit
@@ -126,3 +127,39 @@ def test_submit_ingest_passes_event_time_to_background_add(env, monkeypatch):
     units = submit.call_args.kwargs["task"]()
     assert units[0].temporal.t_event == EVENT_TIME
 
+
+@pytest.mark.parametrize("hour", [4, 12])
+def test_search_relative_day_uses_local_calendar(env, monkeypatch, hour):
+    api, project, security = env
+    local_zone = timezone(timedelta(hours=8))
+    clock_utc = datetime(2026, 12, 8, hour, 3, tzinfo=local_zone).astimezone(UTC)
+
+    class LocalClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock_utc.timestamp(), tz or local_zone)
+
+        def astimezone(self, tz=None):
+            value = self.replace(tzinfo=local_zone) if self.tzinfo is None else self
+            return datetime.astimezone(value, tz or local_zone)
+
+    monkeypatch.setattr(time_parse, "datetime", LocalClock)
+    dates = [
+        datetime(2026, 12, 7, tzinfo=UTC),
+        datetime(2026, 12, 8, tzinfo=UTC),
+        datetime(2026, 12, 8, 16, tzinfo=UTC),
+    ]
+    outcomes = api.batch_add(
+        [
+            BatchWriteItem(
+                content=f"meal record {index}", system_metadata={"infer": False}, event_time=stamp,
+            )
+            for index, stamp in enumerate(dates)
+        ],
+        project,
+        security=security,
+    ).outcomes
+
+    for day_word, expected in (("今天", 1), ("昨天", 0)):
+        result = api.search(f"{day_word} meal record", Context(project), security=security)
+        assert {item.unit_id for item in result.items} == {outcomes[expected].units[0].id}
