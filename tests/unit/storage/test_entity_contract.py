@@ -27,6 +27,7 @@ from jiuwen_memory.storage.entity_impl.in_memory_entity_store import InMemoryEnt
 from jiuwen_memory.storage.entity_impl.legacy_entity_store_adapter import (
     LegacyEntityStoreAdapter,
 )
+from jiuwen_memory.storage.entity_impl.shard_routed_entity import ShardRoutedEntityStore
 from jiuwen_memory.storage.shard_routing import RuleBasedShardResolver, ShardLocation
 
 pytestmark = pytest.mark.unit
@@ -419,6 +420,93 @@ def test_es_link_bulk_without_record_has_no_upsert_keys(
     assert "upsert" not in body
     assert "scripted_upsert" not in body
     assert body["script"]["params"]["memory_ids"] == ["u2"]
+
+
+class _DictShardLocator:
+    """测试用分片定位桩：只有显式给出归属的 id 才能定位。"""
+
+    def __init__(self, mapping: dict[str, str]) -> None:
+        """保存 unit_id → shard 的固定映射。"""
+        self._mapping = mapping
+
+    def locate(self, scope: Scope, unit_ids: list[str]) -> ShardLocation:
+        """返回已定位与未定位的部分结果。"""
+        found = {uid: self._mapping[uid] for uid in unit_ids if uid in self._mapping}
+        return ShardLocation(found=found, unlocated=frozenset(set(unit_ids) - set(found)))
+
+
+def _split_es_store(monkeypatch: pytest.MonkeyPatch, mapping: dict[str, str]):
+    """按分片建独立 ES store + 捕获 client，检查 split 包装层下发的 bulk 请求体。"""
+    from jiuwen_memory.storage.entity_impl.elasticsearch_entity_store import (
+        ElasticsearchEntityStore,
+    )
+
+    clients: dict[str, _CapturingBulkClient] = {}
+    current: dict[str, _CapturingBulkClient] = {}
+
+    def create_client(*_args: object, **_kwargs: object) -> _CapturingBulkClient:
+        return current["client"]
+
+    elasticsearch = ModuleType("elasticsearch")
+    elasticsearch.Elasticsearch = create_client
+    monkeypatch.setitem(sys.modules, "elasticsearch", elasticsearch)
+
+    stores = {}
+    for shard in ("working", "profile", "main"):
+        current["client"] = _CapturingBulkClient()
+        store = ElasticsearchEntityStore(
+            hosts="http://localhost:9200", index=f"memory_entities_{shard}"
+        )
+        assert store.client is current["client"]  # 立即建 client，固定捕获目标
+        stores[shard] = store
+        clients[shard] = current["client"]
+
+    routed = ShardRoutedEntityStore(
+        resolver=RuleBasedShardResolver(
+            shards=["working", "profile", "main"], default_shard="main", rules=[]
+        ),
+        locator=_DictShardLocator(mapping),
+        mode="split",
+        stores=stores,
+    )
+    routed.ensure_index()
+    return routed, clients
+
+
+def test_split_link_upsert_template_keeps_same_shard_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2：split 下物理文档缺失时，upsert 模板必须带上同分片的历史关联。
+
+    只带本批新 id 会让历史 ``linked_memory_ids`` 落在所有分片桶之外：按分片过滤
+    召回不可见，Grouped UNLINK 也会把它们当成「已无分组」移出并集。
+    """
+    routed, clients = _split_es_store(
+        monkeypatch, {"u1": "profile", "u1b": "profile", "u2": "working"}
+    )
+    # profile 物理文档「缺失」：不先 INSERT，直接 LINK；record 携带历史关联 u1。
+    # u2 属于 working，不得混进 profile 的 upsert 模板。
+    result = routed.execute_operations(
+        SCOPE,
+        [
+            EntityOperation(
+                type=EntityOpType.LINK,
+                record_id="e1",
+                link_memory_ids=("u1b",),
+                record=record(linked=("u1", "u2")),
+            )
+        ],
+    )
+
+    assert result.successful_ids == ["e1"], result
+    assert not clients["working"].operations and not clients["main"].operations
+    body = clients["profile"].operations[1]
+    assert body["upsert"]["linked_memory_ids"] == ["u1", "u1b"]
+    assert body["upsert"]["linked_by_shard"] == {"profile": ["u1", "u1b"]}
+    assert body["upsert"]["linked_shards"] == ["profile"]
+    assert body["script"]["params"]["memory_ids"] == ["u1b"]
+    assert body["script"]["params"]["shards"] == {"u1": "profile", "u1b": "profile"}
+    assert body["scripted_upsert"] is True
 
 
 def test_legacy_adapter_is_configurable_from_yaml() -> None:
