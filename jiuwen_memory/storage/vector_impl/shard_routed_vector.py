@@ -41,7 +41,11 @@ from jiuwen_memory.storage.shard_search import (
     with_shard_filter,
 )
 from jiuwen_memory.storage.types import ScoredHit, ScoredID, VectorQuery, VectorRecord
-from jiuwen_memory.storage.vector import VectorProducer, VectorStore
+from jiuwen_memory.storage.vector import (
+    VectorProducer,
+    VectorStore,
+    resolve_search_batch,
+)
 
 logger = get_logger(__name__)
 
@@ -111,11 +115,17 @@ class ShardRoutedVectorStore(VectorStore):
 
     def capabilities(self) -> frozenset[StoreCapability]:
         caps = {StoreCapability.SHARD_ROUTED}
+        physical = self._physical_stores()
         if all(
             StoreCapability.UNIT_RECORD_LOOKUP in store.capabilities()
-            for store in self._physical_stores()
+            for store in physical
         ):
             caps.add(StoreCapability.SHARD_RELOCATABLE)
+        if physical and all(
+            StoreCapability.BATCH_SEARCH in store.capabilities()
+            for store in physical
+        ):
+            caps.add(StoreCapability.BATCH_SEARCH)
         if self._mode == "shared" and self._inner is not None:
             # 只有共享索引的「截断前过滤」才构成前置过滤；split 靠选表，不声称该能力。
             if StoreCapability.SHARD_PREFILTER in self._inner.capabilities():
@@ -181,6 +191,14 @@ class ShardRoutedVectorStore(VectorStore):
         if self._inner is not None:
             return self._inner.score_higher_is_better()
         return next(iter(self._stores.values())).score_higher_is_better()
+
+    def similarity_metric(self) -> str | None:
+        if self._inner is not None:
+            return self._inner.similarity_metric()
+        metrics = {store.similarity_metric() for store in self._stores.values()}
+        if len(metrics) == 1:
+            return next(iter(metrics))
+        return None
 
     # -- 搬迁（F09 D16） ------------------------------------------------------ #
 
@@ -433,6 +451,72 @@ class ShardRoutedVectorStore(VectorStore):
             key=lambda item: item.id,
             score=lambda item: item.score,
         )
+
+    def search_batch(
+        self, scope: Scope, queries: list[VectorQuery]
+    ) -> list[list[ScoredID]]:
+        require_capability(self, StoreCapability.BATCH_SEARCH, role="shard_routed vector")
+        if not queries:
+            return []
+        higher_is_better = self.score_higher_is_better()
+        if self._mode == "shared":
+            if self._inner is None:
+                raise RuntimeError("shared mode requires an inner store")
+            search_batch_fn = resolve_search_batch(self._inner)
+            narrowed_queries = [
+                _narrowed_query(
+                    query, selected_shards(query.extensions, self.shards), mode="shared"
+                )
+                for query in queries
+            ]
+            raw_batches = search_batch_fn(scope, narrowed_queries)
+            if raw_batches is None or len(raw_batches) != len(queries):
+                got = 0 if raw_batches is None else len(raw_batches)
+                raise BackendError(
+                    "shard_routed search_batch result mismatch: "
+                    f"expected {len(queries)}, got {got}"
+                )
+            return [
+                merge_scored(
+                    raw,
+                    query.top_k,
+                    higher_is_better=higher_is_better,
+                    key=lambda item: item.id,
+                    score=lambda item: item.score,
+                )
+                for raw, query in zip(raw_batches, queries)
+            ]
+        per_shard_indices: dict[str, list[int]] = {}
+        per_shard_queries: dict[str, list[VectorQuery]] = {}
+        for idx, query in enumerate(queries):
+            shards = selected_shards(query.extensions, self.shards)
+            narrowed = _narrowed_query(query, shards, mode="split")
+            for shard in shards:
+                per_shard_indices.setdefault(shard, []).append(idx)
+                per_shard_queries.setdefault(shard, []).append(narrowed)
+        merged_raw: list[list[ScoredID]] = [[] for _ in queries]
+        for shard, shard_queries in per_shard_queries.items():
+            indices = per_shard_indices[shard]
+            store = self._stores[shard]
+            shard_results = resolve_search_batch(store)(scope, shard_queries)
+            if shard_results is None or len(shard_results) != len(indices):
+                got = 0 if shard_results is None else len(shard_results)
+                raise BackendError(
+                    f"shard_routed search_batch result mismatch on shard {shard!r}: "
+                    f"expected {len(indices)}, got {got}"
+                )
+            for idx, hits in zip(indices, shard_results):
+                merged_raw[idx].extend(hits)
+        return [
+            merge_scored(
+                hits,
+                query.top_k,
+                higher_is_better=higher_is_better,
+                key=lambda item: item.id,
+                score=lambda item: item.score,
+            )
+            for hits, query in zip(merged_raw, queries)
+        ]
 
     def recall(
         self,

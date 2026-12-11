@@ -164,6 +164,13 @@ class PgVectorStore(PgStoreBase, VectorStore):
     def score_higher_is_better(self) -> bool:
         return True
 
+    def similarity_metric(self) -> str | None:
+        if self._metric == "COSINE":
+            return "cosine"
+        if self._metric == "IP":
+            return "ip"
+        return None
+
     def insert(self, scope: Scope, records: list[VectorRecord]) -> None:
         if not records:
             return

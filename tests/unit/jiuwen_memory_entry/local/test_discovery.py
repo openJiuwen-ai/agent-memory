@@ -6,6 +6,7 @@ import json
 import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
@@ -136,6 +137,87 @@ def test_live_discovery_uses_probe(tmp_path):
         )
         assert live_discovery(home) is not None
     assert live_discovery(home) is None, "stale discovery must not count as live"
+
+
+def test_local_service_prefers_the_previous_published_port(tmp_path):
+    from jiuwen_memory_entry.local.service import LocalService, write_preferred_port
+
+    home = _home(tmp_path)
+    write_preferred_port(home, 43210)
+
+    assert LocalService(home).preferred_port == 43210
+
+
+def test_local_service_falls_back_and_republishes_when_preferred_port_is_busy(
+    tmp_path, monkeypatch,
+):
+    from jiuwen_memory_entry.local import service as service_module
+
+    home = _home(tmp_path)
+    service_module.write_preferred_port(home, 43210)
+    attempts = []
+
+    class FakeServer:
+        server_address = ("127.0.0.1", 54321)
+
+    def bind(address, _handler):
+        attempts.append(address[1])
+        if address[1]:
+            raise OSError("address already in use")
+        return FakeServer()
+
+    monkeypatch.setattr(service_module, "_BoundedThreadingHTTPServer", bind)
+    service = service_module.LocalService(home)
+    bound = service.bind_server(SimpleNamespace(handler_cls=lambda: None))
+
+    assert attempts == [43210, 0]
+    assert bound.server_address[1] == 54321
+    assert service_module.read_preferred_port(home) == 54321
+
+
+def test_local_service_recreates_run_directory_when_recording_its_port(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local import service as service_module
+
+    home = MemoryHome(tmp_path / "home")
+
+    class FakeServer:
+        server_address = ("127.0.0.1", 54321)
+
+    monkeypatch.setattr(
+        service_module, "_BoundedThreadingHTTPServer",
+        lambda _address, _handler: FakeServer(),
+    )
+    service = service_module.LocalService(home)
+    service.bind_server(SimpleNamespace(handler_cls=lambda: None))
+
+    assert service_module.read_preferred_port(home) == 54321
+
+
+def test_local_service_starts_when_recording_its_port_fails(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local import service as service_module
+
+    home = _home(tmp_path)
+
+    def fail_to_record_port(*_args):
+        raise OSError("read-only")
+
+    class FakeServer:
+        server_address = ("127.0.0.1", 54321)
+
+    monkeypatch.setattr(
+        service_module, "_BoundedThreadingHTTPServer",
+        lambda _address, _handler: FakeServer(),
+    )
+    monkeypatch.setattr(
+        service_module, "write_preferred_port",
+        fail_to_record_port,
+    )
+    service = service_module.LocalService(home)
+
+    bound = service.bind_server(SimpleNamespace(handler_cls=lambda: None))
+
+    assert bound.server_address[1] == 54321
+    assert service.preferred_port == 54321
 
 
 def test_failed_start_leaves_a_diagnosable_service_log(tmp_path, monkeypatch):

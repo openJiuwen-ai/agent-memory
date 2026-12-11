@@ -43,7 +43,9 @@ class ContinuityClient:
             trust_env=trust_env,
         )
 
-    def call(self, verb: str, payload: dict):
+    def call(
+        self, verb: str, payload: dict, *, raise_on_connect_error: bool = False,
+    ):
         if verb not in self._verbs:
             raise ValueError("unsupported continuity operation")
         try:
@@ -52,6 +54,10 @@ class ContinuityClient:
                 return _error_result(response)
             response.raise_for_status()
             return response.json()
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            if raise_on_connect_error:
+                raise
+            return {"status": "unknown", "error": "transport_unavailable"}
         except (httpx.HTTPError, ValueError):
             return {"status": "unknown", "error": "transport_unavailable"}
 

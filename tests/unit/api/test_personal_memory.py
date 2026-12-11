@@ -27,12 +27,20 @@ from jiuwen_memory.common.errors import (
     UnsupportedCapabilityError,
     ValidationError,
 )
-from jiuwen_memory.common.type_def import LifecycleState, MemoryTier, Segment, Temporal, memory_key
+from jiuwen_memory.common.type_def import (
+    LifecycleState,
+    MemoryTier,
+    Segment,
+    Temporal,
+    iter_clauses,
+    matches_memory_unit,
+    memory_key,
+)
 from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.control.application import personal_memory
 from jiuwen_memory.control.application.query import MemoryQueryService
 from jiuwen_memory.control.types import DeleteMode, DeleteSelector, MemoryListResult
-from jiuwen_memory.retrieval.types import ChannelError, RetrievalResult
+from jiuwen_memory.retrieval.types import ChannelError, RetrievalResult, RetrievedItem
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 
 pytestmark = pytest.mark.unit
@@ -117,6 +125,195 @@ def test_partial_retrieval_failure_is_not_treated_as_complete():
             api, [PersonalScopeBinding(Scope(org="a"))], "query", security=object(),
             read_scope=api.list, skip_candidate=lambda _unit: False, top_k=1, source=None,
         )
+
+
+def _paged_reader(records):
+    calls = []
+
+    def read(scope, start=0, size=100, *, security=None, offset=None, limit=None, filters=None):
+        del security
+        actual_offset = offset if offset is not None else start
+        actual_limit = limit if limit is not None else size
+        matching = [
+            unit for unit in records
+            if unit.scope == scope and matches_memory_unit(unit, filters)
+        ]
+        calls.append((actual_offset, actual_limit, filters))
+        return MemoryListResult(matching[actual_offset:actual_offset + actual_limit], len(matching))
+
+    return read, calls
+
+
+def _api_for(records, selected_ids):
+    by_id = {unit.id: unit for unit in records}
+    api = Mock()
+    api.search.return_value = RetrievalResult(items=[
+        RetrievedItem(unit_id=unit_id, score=1.0, content=by_id[unit_id].content)
+        for unit_id in selected_ids
+    ])
+
+    def get(unit_id, _scope, *, security):
+        del security
+        return by_id[unit_id]
+
+    api.get.side_effect = get
+    return api
+
+
+def test_personal_search_source_uses_record_semantics_without_current_connectors():
+    scope = Scope(org="local", user="owner")
+    connector_id = "dsh-0123456789abcdef"
+    records = [
+        MemoryUnit(
+            id="legacy-connector",
+            scope=scope,
+            segments=[Segment(content="legacy connector")],
+            system_metadata={"continuity_connector": connector_id},
+        ),
+        MemoryUnit(
+            id="legacy-author",
+            scope=scope,
+            segments=[Segment(content="legacy author")],
+            system_metadata={"author_principal": f"agent:{connector_id}"},
+        ),
+        MemoryUnit(
+            id="explicit-portal",
+            scope=scope,
+            segments=[Segment(content="explicit portal")],
+            system_metadata={
+                "source_app": "portal",
+                "author_principal": f"agent:{connector_id}",
+            },
+        ),
+        MemoryUnit(
+            id="explicit-dsh",
+            scope=scope,
+            segments=[Segment(content="explicit dsh")],
+            system_metadata={"source_app": "dsh"},
+        ),
+    ]
+    read, _ = _paged_reader(records)
+    listed = personal_memory.list_personal(
+        [scope], read, source="dsh", limit=10,
+    )
+    expected = {"legacy-connector", "legacy-author", "explicit-dsh"}
+    assert {unit.id for unit in listed.items} == expected
+
+    api = _api_for(records, [unit.id for unit in records if unit.id in expected])
+
+    hits = search_personal_records(
+        api,
+        [PersonalScopeBinding(scope)],
+        "legacy",
+        read_scope=read,
+        skip_candidate=lambda _unit: False,
+        security=object(),
+        top_k=3,
+        source="dsh",
+    )
+
+    assert {hit.item.unit_id for hit in hits} == expected
+    assert all(hit.item.system_metadata["source_app"] == "dsh" for hit in hits)
+    unit_filter = api.search.call_args.kwargs["filters"]
+    selected = set()
+    for clause in iter_clauses(unit_filter):
+        if clause.field == "unit_id":
+            selected.update(clause.value)
+    assert selected == expected
+
+
+def test_personal_search_source_budget_counts_only_exact_source_matches():
+    scope = Scope(org="local", user="owner")
+    records = [
+        MemoryUnit(
+            id=f"portal-{index}",
+            scope=scope,
+            segments=[Segment(content="portal memory")],
+            system_metadata={
+                "source_app": "portal",
+                "author_principal": "agent:dsh-0123456789abcdef",
+            },
+        )
+        for index in range(10001)
+    ]
+    records.append(MemoryUnit(
+        id="dsh",
+        scope=scope,
+        segments=[Segment(content="dsh memory")],
+        system_metadata={"author_principal": "agent:dsh-0123456789abcdef"},
+    ))
+    read, calls = _paged_reader(records)
+    api = _api_for(records, ["dsh"])
+
+    hits = search_personal_records(
+        api,
+        [PersonalScopeBinding(scope)],
+        "memory",
+        read_scope=read,
+        skip_candidate=lambda _unit: False,
+        security=object(),
+        top_k=1,
+        source="dsh",
+    )
+
+    assert [hit.item.unit_id for hit in hits] == ["dsh"]
+    assert len(calls) == 2
+
+
+def test_personal_search_source_tolerates_visibility_filtered_pages(monkeypatch):
+    from jiuwen_memory.api import assemble_runtime, build_dev_authenticator, internal_context
+
+    kv = InMemoryKVStore()
+    runtime = assemble_runtime(kv=kv)
+    try:
+        security = internal_context(build_dev_authenticator())
+        actor = security.auth.actor
+        scope = Scope(org=actor.org, user=actor.user, agent="review")
+        future = datetime(2030, 1, 1, tzinfo=UTC)
+        for index in range(1001):
+            unit = MemoryUnit(
+                id=f"p-{index:04d}",
+                scope=scope,
+                segments=[Segment(content="portal memory")],
+                temporal=Temporal(t_ingest=future),
+                system_metadata={"source_app": "portal"},
+            )
+            kv.insert(scope, memory_key(unit.id), dumps(unit))
+        hidden = MemoryUnit(
+            id="zz-hidden",
+            scope=scope,
+            segments=[Segment(content="hidden memory")],
+            temporal=Temporal(t_ingest=future),
+            system_metadata={
+                "source_app": "portal",
+                "continuity_connector": "removed-0123456789abcdef",
+            },
+        )
+        kv.insert(scope, memory_key(hidden.id), dumps(hidden))
+        target = runtime.api.add(
+            "release dsh memory",
+            scope,
+            security=security,
+            system_metadata={"source_app": "dsh"},
+        )[0]
+
+        monkeypatch.setattr(
+            "jiuwen_memory.api.personal_memory._SOURCE_SCAN_PAGE_SIZE", 1000,
+        )
+        listed = runtime.api.list(
+            security=security, extensions={"personal": {"source": "dsh"}},
+        )
+        searched = runtime.api.search(
+            "release",
+            Context(extensions={"personal": {"source": "dsh"}}),
+            security=security,
+            top_k=5,
+        )
+
+        assert [unit.id for unit in listed.items] == [target.id]
+        assert [hit.item.unit_id for hit in searched.items] == [target.id]
+    finally:
+        runtime.close()
 
 
 def test_personal_list_explicitly_reads_experience_independent_of_tier():

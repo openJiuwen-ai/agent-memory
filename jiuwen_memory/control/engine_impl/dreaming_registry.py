@@ -34,13 +34,11 @@ leader 部署模型（dreaming F13 D8）：周期实例启动和注册前须持�
 - **LockProvider 注入（生产推荐）**：复用 common 层锁原语（Redis 实现跨
   实例互斥），租约 + **自动续租**——健康实例持锁超过初始 TTL 不会被
   第二实例抢占（dreaming F13 D8，"TTL 过期双跑"遗留的修复）。acquire / renew /
-  release 全部在 registry 自有的"锁看守线程"专属事件循环内执行：Redis
-  客户端惰性建连且绑定首次使用的事件循环，而 restore 的调用循环是
-  ``asyncio.run`` 临时循环——锁操作必须落在一个长命循环上。续租失败
-  （网络分区 / Redis 切主）→ ERROR 日志 + 标记失锁 + 停止续租（锁靠租约
-  自然过期，另一实例可接管）。注入的 provider 必须是**独立具名实例**：
-  其他消费方（如 MiddleToLongJob 的 guard）若共享同一实例会在各自的
-  循环里争抢同一 Redis 连接。
+  release 全部在注册表的锁看守线程上执行。看守线程在常驻事件循环中
+  保留连接池，停机时在同一循环关闭；其他调用循环各自管理连接。续租失败
+  （网络分区 / Redis 切主）→ ERROR 日志 + 标记失锁 + 停止续租（租约
+  自然过期后，另一实例可接管）。装配使用独立具名的 ``lock.dreaming``，
+  使实例竞选的 Redis 配置和租约独立于实时写锁。
 - **未注入（默认，本地单进程）**：KV TTL 锁（``dreaming_instance_lock``
   记录，owner uuid + expires_at）也由看守线程续租，并在每 tick 前复核 owner。
   KV 接口无 CAS，严格多实例竞选仍必须注入 LockProvider。
@@ -406,6 +404,7 @@ class DreamingRegistry:
             # 本地时钟已判定上一任期到期时，先清理旧 driver，再尝试抢占新任期。
             if self._lock_handle is not None:
                 self._mark_provider_lock_lost()
+            await self._lock.open_connection()
             started = time.monotonic()
             handle = await self._lock.acquire(_DREAMING_SCOPE, _LOCK_NAME, **acquire_kwargs)
             return handle, started + handle.lease_ms / 1000.0

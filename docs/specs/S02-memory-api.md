@@ -5,9 +5,9 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-11 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
-| 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
+| 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
 ## 对话消息角色
 
@@ -130,6 +130,14 @@ Portal 可以用 project-only Scope 打开共享视图：入口校验通过后�
 共享范围中的记录还须具有可验证的作者归属。不能确认属于当前用户的记录不自动纳入。
 这条规则不赋予 Portal 共享管理权限。
 
+本机 Operator 会话是上述个人默认视图的受限例外。宿主只在
+`list`、`search`、`get`、`update`、`delete` 和任务记忆三个读取入口为通过本机管理凭据校验的
+请求附加 `personal.operator_view`，并把该次请求的角色提升为 ROOT；个人范围发现因此返回同
+组织内全部用户、Agent 和会话 Scope。组织仍是硬边界。`update` / `delete` 必须携带显式 Scope
+和记录 ID，单条更新仍使用 SUPERSEDE，单条遗忘仍使用 FORGET，并执行原有 MemoryAPI 鉴权与
+入口审计。`add`、`batch_update`、配置、经验写入口和 Agent 接入不获得这次提升，Operator 也
+不能把跨主体权限转交给安装令牌或聊天 Agent。
+
 | 操作 | 行为 |
 |---|---|
 | list | 各范围读取完成后汇总、筛选、计数和分页，返回 PersonalPage |
@@ -151,7 +159,7 @@ snapshot 检查成员和来源，不冻结正文，详情仍需重新读取。
 
 | 参数 | 匹配对象 | 空字符串的含义 |
 |---|---|---|
-| source | system_metadata.source_app | 未标注来源 |
+| source | 解析后的来源应用：优先 system_metadata.source_app，其次 continuity_connector、author_agent、author_principal 的历史安装身份回退 | 未标注来源 |
 | agent | scope.agent，agent_label 仅作显示名 | 未指定 Agent |
 | project | system_metadata.project 优先，coords.project 兜底 | 跨项目／未标注 |
 | tier | MemoryTier.value | 不接受空串，须使用有效枚举或 None |
@@ -182,9 +190,13 @@ agents 在 Python 接口中是一组 `(id, label)` 元组，HTTP 返回对应的
 
 ### 个人检索
 
-来源过滤先于候选数量截取。个人全量检索显式包含全部项目及缺少项目字段的旧 KV 记录，
-并与作者、来源条件按 AND 合并；原有 Scope、权限及内核策略限制继续生效。普通
-MemoryAPI.search 的默认项目行为不变。
+来源过滤先于候选数量截取。个人全量检索显式包含全部项目及缺少项目字段的旧 KV 记录；
+每个候选 Scope 按作者条件分页读取授权记录后，使用与列表、详情完全相同的记录解析规则
+识别来源。来源查询不要求当前 `continuity_connectors` 仍登记该历史连接，也不把格式
+匹配当作安装身份验证。只有解析结果精确等于请求来源的记录计入 10000 条候选预算；
+显式 `source_app` 与历史字段冲突时以显式字段为准。最终以精确命中的 unit ID 限定召回，
+并继续执行原有 Scope、权限、内核策略及 top_k 截断。普通 MemoryAPI.search 的默认项目
+行为不变。
 
 个人检索的每个子查询须在 top_k 截断前限定到精确绑定 Scope（包含 session）的已授权
 记录集合，来源与作者过滤也须先应用于候选集合。需要按条复核角色证据的记录按普通检索
@@ -255,8 +267,8 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 | 经验详情 | `/v1/experience_get` | `unit_id` | 有效经验、反馈、可读的来源与关联技能 |
 | 个人评价 | `/v1/experience_rate` | `unit_id`、`choice`（`helpful`、`neutral`、`harmful`、`clear`） | 任务反馈汇总及当前用户的评价 |
 | 任务目录及搜索 | `/v1/task_memory_catalog` | `state`（`all` / `open` / `closed`）、`query`、`search_records`、`limit`、`task_cursor`、`record_cursor` 均可选 | `available`、`reason`、状态计数、独立分页的 `tasks` 和 `record_hits` |
-| 任务记忆列表 | `/v1/task_memory_records` | `task_id`，可选 `source_key`、`query`、`order`（`graph` / `timeline`）、`cursor`、`limit`、`focus_record_key` | 任务摘要、来源选项及分组计数、记录摘录和分页；定位键与分页游标不能同时提供 |
-| 任务记忆详情 | `/v1/task_memory_record` | `task_id`、`record_key` | 经重新授权的记忆正文、来源、入库时间；不存在或不可读的关联返回 404 |
+| 任务记忆列表 | `/v1/task_memory_records` | `task_id`，Operator 跨空间时必填 `space`；可选 `source_key`、`query`、`order`（`graph` / `timeline`）、`cursor`、`limit`、`focus_record_key` | 任务摘要、来源选项及分组计数、记录摘录和分页；定位键与分页游标不能同时提供 |
+| 任务记忆详情 | `/v1/task_memory_record` | `task_id`、`record_key`，Operator 跨空间时必填 `space` | 经重新授权的记忆正文、来源、入库时间；不存在或不可读的关联返回 404 |
 | HTTP 宿主取得页面链接 | `/portal/api/launch` | 使用原认证凭据，可带 `write_target`（`space`、`agent`、`session`）和 `experience_space` | `portal_url` |
 | 浏览器兑换会话 | `/portal/api/bootstrap` | `token`，可选 `embedded` | 普通独立页面建立 HttpOnly Cookie。iframe、跨进程共享页面以及绑定经验或任务空间的页面返回页签级 `session_token`。共享页面另返回 `shared: true`，只有绑定经验空间时返回 `experience_bound: true` |
 | 本机 Agent 接入 | `/v1/agent_connections` | 同源浏览器会话。`action` 可取 `status`、`scan`、`enable`、`disable`、`connect`、`disconnect` 或 `verify`。接入和断开携带卡片的 `target`，验证携带 `target: <verify_target>` | `availability`、`auto_connect`、`scanned`、`busy`、`clients` 和最近的操作结果 `issues` |
@@ -273,9 +285,11 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 
 #### 任务记忆
 
-三个任务入口只接受已认证的同源 Portal 会话。HTTP 用 `http.portal_task_space` 绑定空间；本机服务优先读取已认证安装的固定项目。SDK 宿主通过 `launch_url(task_space=...)` 绑定，SDK Provider 可配置 `portal.task_space`。组织取自认证身份；共享 Portal 固定使用签发链接的 Provider。浏览器不能指定 Scope、凭据或实例。没有空间绑定或运行时未提供任务能力时，目录返回 `available: false` 与 `space_unbound` 或 `task_memory_unsupported`；权限错误仍正常返回。
+三个任务入口只接受已认证的同源 Portal 会话。HTTP 用 `http.portal_task_space` 绑定空间；本机服务优先读取已认证安装的固定项目。SDK 宿主通过 `launch_url(task_space=...)` 绑定，SDK Provider 可配置 `portal.task_space`。组织取自认证身份；共享 Portal 固定使用签发链接的 Provider。浏览器不能指定 Scope、凭据或实例。没有空间绑定或运行时未提供任务能力时，目录返回 `available: false` 与 `space_unbound` 或 `task_memory_unsupported`；权限错误仍正常返回。本机 Operator 未绑定任务空间时聚合当前组织已登记的全部空间，任务和正文命中增加 `space` 字段；空间超过 1000 个时目录返回 `space_budget_exceeded`，不静默返回部分空间。
 
 目录默认只读摘要，按不区分大小写的子串匹配标题、描述，按标题和 ID 排序。非空关键词且 `search_records: true` 时，另外在符合状态筛选的任务中搜索获授权的记忆正文；完整任务 ID 始终直接点查摘要并应用状态筛选，状态计数为 `null`。其他查询的状态计数基于空间内可见任务。
+
+Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页面打开详情、刷新记录或读取单条正文时必须原样回传该 `space`，服务端据此直接构造一个 `Scope` 并执行一次记录读取，不再按全部空间逐条探测任务。已绑定单一空间的 Portal 可以省略 `space`；未绑定空间的 Operator 请求缺少 `space` 时返回参数错误。
 
 目录超预算时返回 `available: true`、`reason: catalog_budget_exceeded`、空分页与 `null` 状态计数，页面仍允许按完整 ID 查找。正文搜索超预算时返回 `reason: record_search_budget_exceeded`，保留任务摘要结果，正文分页为空且不代表没有命中。正常结果的 `reason` 为 `null`。单个任务的列表超限返回 `422 TaskMemoryBudgetError`。上述超限不归类为临时后端故障。
 
@@ -511,9 +525,15 @@ SDK 分发器都遵守此约定。后续正常记录仍可继续输出。
 
 ## Metadata 公共 API 契约
 
-接入来源标记约定：jiuwenswarm 写入的 `system_metadata.source_app` 为 `jiuwenswarm`，
-`agent_label` 为适配器配置的 agent 标识，供展示与 `system_metadata.<key>` 筛选；
-它们不是可信身份或授权依据。历史记录及多来源派生记录可能缺少这些字段。
+接入来源标记约定：`system_metadata.source_app` 是展示与筛选标签，不是可信身份或授权
+依据。Local connector 写入 `source_app=<host>`；continuity 单条和批量写入从已认证
+connector 补充该字段。接入装配和宿主适配器必须显式提供 `source_app`；本地 MCP
+桥从安装记录取得 host，本地 hook 从当前安装策略取得 host。普通 `add` / `batch_add`
+不按 Agent ID 格式推断来源。Portal
+list/get/search 对历史记录按 `source_app -> continuity_connector -> author_agent ->
+author_principal` 解析并在授权快照中补入来源；不要求当前 connector 登记仍存在，
+不符合安装身份格式的值保持未标注，不猜测来源。`agent_label` 仍仅为适配器配置的显示
+标识，与来源应用独立。
 
 
 `add` / `add_async` / `batch_add` 以及 `BatchWriteItem` 分别接收

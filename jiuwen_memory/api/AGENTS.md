@@ -20,12 +20,18 @@
 Portal 入口确定手动新增的范围和来源。实际写入由 `MemoryAPI.add` 执行授权。
 
 个人列表的来源、Agent、文档项目、认知层级、记忆分类、生命周期及正文／标签子串筛选委托控制层在完整
-授权集合上执行后分页；过滤字段不改变授权。Agent 使用 scope.agent，文档项目使用
+授权集合上执行后分页；过滤字段不改变授权。来源优先读 source_app，并可对历史记录从
+continuity_connector、author_agent 或 author_principal 的安装身份做兼容解析，不依赖
+当前 connector 登记；格式匹配不是身份证明，也不从当前应用或任意 Agent 名称猜测。
+Agent 使用 scope.agent，文档项目使用
 system_metadata.project（缺失时回退 coords.project）；选项来自完整授权集合，不从当前页或应用名猜测。
 memory_class 读取 system_metadata.memory_class，支持自定义分类和未分类；tier 使用完整
 MemoryTier 枚举，两者独立，不把 archival 层级和 archived 生命周期混为一谈。
 个人全量检索显式组合全部项目谓词（含缺失项目的旧 KV 记录），来源／作者谓词仍以 AND
-约束，普通 MemoryAPI.search 的默认项目范围不变，不直接访问影子索引或改全局策略。
+约束；来源按与列表相同的记录解析规则识别，只有精确命中来源的记录计入 10000 上限，
+再以 unit_id 收窄召回候选。新写入的来源由接入装配显式提供，普通 MemoryAPI.write
+不按 Agent ID 格式推断。普通 MemoryAPI.search 的默认项目范围不变，不直接访问影子
+索引或改全局策略。
 每个检索子查询先通过 MemoryAPI.list 取得精确绑定 Scope 且满足来源／作者条件的
 已授权 ID 集合，并以
 unit_id IN 在召回截断前收窄，避免文档跨 session 召回与严格点查口径冲突；候选总量
@@ -52,7 +58,7 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 | `__init__.py` | Access 唯一公共导入面：重导出 Core API 所需类型、异常、装配函数、Trusted 初始化、SDK 本地视频导入预检与日志脱敏辅助函数；`assemble` 和 `assemble_runtime` 可用具名参数 `log_handler` 传入业务日志处理器；一次性维护工具用 `assemble_maintenance_ports` |
 | `access_security.py` | 公开安全装配辅助。提供 dev Authenticator 与 `register_trusted_principal`，Trusted 初始化委派实际认证器。私有 `_build_security_runtime` 从同一装配上下文选择并检查 Runtime，公开 mapping helper 复用它。`fixed_personal_owner` 沿用 Runtime 选择规则并读取插件声明 |
 | `managed_configuration.py` | `ManagedConfiguration`：通过可信宿主授权回调访问配置管理，不向页面暴露内核或存储 |
-| `personal_memory.py` | 按认证身份判定个人范围和历史记录归属，复用 MemoryAPI 做单条读取和检索候选限制 |
+| `personal_memory.py` | 按认证身份判定个人范围和历史记录归属，复用 MemoryAPI 做单条读取和检索候选限制；仅接受宿主附加的 Operator 管理视图属性放宽同组织范围发现 |
 | `collective.py` | SDK 和受信 HTTP 宿主的群体坐标绑定与子集验证 |
 | `memory_api_impl/collective_ops.py` | 结构化来源写入和成员治理的 PEP，读取成员事实后由 PDP 生成群体召回计划 |
 | `memory_api.py` | MemoryAPI 抽象接口：统一语义定义（add/batch_add/check_write/supports_video_ingest/prepare_video_ingest/submit_ingest/search/list/get/update/delete/evolve/read_md_file/edit_md_file/admin/inspect/trace/audit/grant/revoke/space 管理）；另有写入回执的进程内可信探测（`supports_operation_receipt` / `operation_receipt` / `receipt_evicted` / `receipt_epoch`），均为非抽象默认成员、不进传输契约 |

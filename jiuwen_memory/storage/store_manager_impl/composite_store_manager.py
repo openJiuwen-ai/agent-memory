@@ -29,7 +29,7 @@ from typing import Any, cast
 from jiuwen_memory.common.errors import UnsupportedStorageCapabilityError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.type_def import RetrievalPipeline
+from jiuwen_memory.common.type_def import RetrievalPipeline, Scope
 from jiuwen_memory.common.type_def.entity import EntityOpType
 from jiuwen_memory.config.context import ComponentConfig
 from jiuwen_memory.storage.domain_store import DomainStore, DomainStoreProducer
@@ -57,7 +57,7 @@ from jiuwen_memory.storage.store_manager import (
     StoreManager,
     StoreManagerProducer,
 )
-from jiuwen_memory.storage.vector import VectorProducer, VectorStore
+from jiuwen_memory.storage.vector import VectorProducer, VectorStore, resolve_search_batch
 
 logger = get_logger(__name__)
 
@@ -79,8 +79,6 @@ class _AuthorizedStoreProxy:
         return None
 
     def __getattr__(self, name: str) -> Any:
-        from jiuwen_memory.common.type_def import Scope
-
         member = getattr(self._store, name)
         if not callable(member):
             return member
@@ -88,7 +86,13 @@ class _AuthorizedStoreProxy:
         # Backend metadata and coordination do not access scoped records.
         # CRUD still passes through the authorization wrapper.
         if name in {
-            "backend_info", "coordination_key", "bind_coordination", "supports_compare_and_swap",
+            "backend_info",
+            "capabilities",
+            "coordination_key",
+            "bind_coordination",
+            "supports_compare_and_swap",
+            "score_higher_is_better",
+            "similarity_metric",
         }:
             return member
 
@@ -110,6 +114,20 @@ class _AuthorizedStoreProxy:
             return member(*args, **kwargs)
 
         return authorized
+
+
+class _AuthorizedBatchVectorStoreProxy(_AuthorizedStoreProxy):
+    """为声明 ``StoreCapability.BATCH_SEARCH`` 的向量端口静态暴露 ``search_batch``。
+
+    Python 3.12+ 的 ``isinstance(..., runtime_checkable Protocol)`` 依赖
+    ``inspect.getattr_static``，不触发 ``__getattr__``；通过专用子类静态定义方法，
+    同时确保 ``search_batch`` 仍受 ``StorageAction.SEARCH`` 鉴权保护。
+    """
+
+    def search_batch(self, scope: Any, queries: Any, *, access: Any = None) -> Any:
+        auth_scope = scope if isinstance(scope, Scope) else Scope()
+        self._security.authorize(access, auth_scope, StorageAction.SEARCH, self._resource)
+        return resolve_search_batch(self._store)(scope, queries)
 
 
 def _actions_for_store_method(
@@ -149,7 +167,7 @@ def _action_for_store_method(
         return StorageAction.UPDATE
     if name == "delete":
         return StorageAction.DELETE
-    if name in {"search", "recall", "seed_ids", "incident_edges", "locate"}:
+    if name in {"search", "search_batch", "recall", "seed_ids", "incident_edges", "locate"}:
         return StorageAction.SEARCH
     if name in {
         "get", "mget", "exists", "scan", "list", "stat",
@@ -180,8 +198,7 @@ _ENTITY_OP_ACTIONS = {
 
 def _entity_scope(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     """取首参真实 Scope（F09）；缺失时回退为空 Scope（仅防御性）。"""
-    from jiuwen_memory.common.type_def import Scope
-
+    _ = kwargs
     if args and isinstance(args[0], Scope):
         return args[0]
     return Scope()
@@ -236,9 +253,18 @@ class _AuthorizedEntityStoreProxy:
 
 def _proxy_for(capability: StorageCapability, store: Any, security: StorageSecurity,
                *, default_policy: bool) -> Any:
-    """ENTITY 端口用专用代理（space_id 首参 + entity 方法名映射）；其他能力走通用代理。"""
+    """ENTITY 端口用专用代理；声明 BATCH_SEARCH 的 VECTOR 端口用静态批量代理；其余走通用代理。"""
+    from jiuwen_memory.storage.capability import StoreCapability, capabilities_of
+
     if capability is StorageCapability.ENTITY:
         return _AuthorizedEntityStoreProxy(store, security, capability.value)
+    if (
+        capability is StorageCapability.VECTOR
+        and StoreCapability.BATCH_SEARCH in capabilities_of(store)
+    ):
+        return _AuthorizedBatchVectorStoreProxy(
+            store, security, capability.value, default_policy=default_policy
+        )
     return _AuthorizedStoreProxy(store, security, capability.value, default_policy=default_policy)
 
 

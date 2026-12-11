@@ -16,6 +16,8 @@ from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
+
 from jiuwen_memory_adapter.continuity import tool_schemas
 from jiuwen_memory_adapter.continuity.client import ContinuityClient, PortalAgentClient
 
@@ -34,54 +36,194 @@ _SCOPE_TOOLS = frozenset({
 class _Lease:
     """Renew the local service lease in the background until closed."""
 
-    def __init__(self, client, client_id: str) -> None:
-        self._client = client
+    def __init__(self, connection, client_id: str) -> None:
+        self._connection = connection
         self._client_id = client_id
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
+        self._started = False
 
     def start(self) -> None:
-        self._client.lease(self._client_id)
+        self._connection.lease_service(self._client_id)
+        self._started = True
         self._thread.start()
 
     def _run(self) -> None:
         while not self._stop.wait(_LEASE_SECONDS):
             try:
-                self._client.lease(self._client_id)
+                self._connection.lease_service(self._client_id)
             except Exception:
                 logger.warning("continuity lease renewal failed", exc_info=True)
 
     def close(self) -> None:
         self._stop.set()
-        try:
-            self._client.release(self._client_id)
-        except Exception:
-            logger.debug("continuity lease release failed", exc_info=True)
+        if self._started:
+            try:
+                self._connection.release_service(self._client_id)
+            except Exception:
+                logger.debug("continuity lease release failed", exc_info=True)
 
 
 class _LocalConnection:
     def __init__(
-        self, discovery, token: str, install_id: str, connector_id: str = "",
-        hooks: bool = False, default_scope: dict | None = None,
+        self, discovery, home, token: str, install_id: str, connector_id: str = "",
+        hooks: bool = False, default_scope: dict | None = None, source_app: str = "",
     ) -> None:
-        from jiuwen_memory_entry.local.client import ServiceClient
-
+        self._lock = threading.RLock()
+        self.home = home
         self.discovery = discovery
-        self.base_url = f"http://127.0.0.1:{discovery.port}"
         self.token = token
         self.install_id = install_id
         self.connector_id = connector_id
         self.hooks = hooks
         self.default_scope = default_scope
-        self._client = ServiceClient(discovery, token)
+        self.source_app = source_app
+        self.base_url = ""
+        self._continuity = None
+        self._continuity_refs: dict[int, int] = {}
+        self._retired_continuity = []
+        self._service = None
+        self._replace_clients(discovery, token)
         # A verification process can run alongside the host's bridge for this installation.
-        self.lease = _Lease(self._client, f"{install_id}:{os.getpid()}")
+        self.lease = _Lease(self, f"{install_id}:{os.getpid()}")
+
+    def _replace_clients(self, discovery, token: str) -> None:
+        from jiuwen_memory_entry.local.client import ServiceClient
+
+        old = self._continuity
+        base_url = f"http://127.0.0.1:{discovery.port}"
+        service = ServiceClient(discovery, token)
+        continuity = ContinuityClient(base_url, token, trust_env=False)
+        self.discovery = discovery
+        self.token = token
+        self.base_url = base_url
+        self._service = service
+        self._continuity = continuity
+        if old is not None:
+            if self._continuity_refs.get(id(old), 0):
+                self._retired_continuity.append(old)
+            else:
+                self._close_continuity(old)
+
+    @staticmethod
+    def _close_continuity(client) -> None:
+        try:
+            client.close()
+        except Exception:
+            logger.debug("continuity client close failed", exc_info=True)
+
+    def _acquire_continuity(self):
+        with self._lock:
+            client = self._continuity
+            if client is None:
+                return None
+            key = id(client)
+            self._continuity_refs[key] = self._continuity_refs.get(key, 0) + 1
+            return client
+
+    def _release_continuity(self, client) -> None:
+        retired = None
+        with self._lock:
+            key = id(client)
+            count = self._continuity_refs.get(key, 0)
+            if count > 1:
+                self._continuity_refs[key] = count - 1
+            else:
+                self._continuity_refs.pop(key, None)
+                for index, candidate in enumerate(self._retired_continuity):
+                    if candidate is client:
+                        retired = self._retired_continuity.pop(index)
+                        break
+        if retired is not None:
+            self._close_continuity(retired)
+
+    def _refresh(self, expected) -> None:
+        from jiuwen_memory_entry.local.discovery import ensure_service
+
+        discovery = ensure_service(self.home)
+        token_path = self.home.installs_dir / self.install_id / "token"
+        token = token_path.read_text(encoding="utf-8").strip()
+        with self._lock:
+            if (
+                discovery.port == self.discovery.port
+                and token == self.token
+                and expected is self._continuity
+            ):
+                return
+            if expected is not self._continuity and expected is not self._service:
+                return
+            self._replace_clients(discovery, token)
+
+    def call(self, verb: str, payload: dict):
+        client = self._acquire_continuity()
+        if client is None:
+            return {"status": "unknown", "error": "transport_unavailable"}
+        try:
+            try:
+                return client.call(verb, payload, raise_on_connect_error=True)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                pass
+        finally:
+            self._release_continuity(client)
+
+        try:
+            self._refresh(client)
+        except Exception:
+            logger.warning("continuity connection refresh failed", exc_info=True)
+            return {"status": "unknown", "error": "transport_unavailable"}
+
+        client = self._acquire_continuity()
+        if client is None:
+            return {"status": "unknown", "error": "transport_unavailable"}
+        try:
+            return client.call(verb, payload)
+        finally:
+            self._release_continuity(client)
+
+    def lease_service(self, client_id: str) -> None:
+        from jiuwen_memory_entry.local.client import is_connection_refused
+        from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+        with self._lock:
+            client = self._service
+        try:
+            client.lease(client_id)
+        except (OSError, ServiceUnavailable) as exc:
+            if not is_connection_refused(exc):
+                raise
+            self._refresh(client)
+            with self._lock:
+                client = self._service
+            client.lease(client_id)
+
+    def release_service(self, client_id: str) -> None:
+        with self._lock:
+            client = self._service
+        client.release(client_id)
 
     def start(self) -> None:
         self.lease.start()
 
     def close(self) -> None:
         self.lease.close()
+        with self._lock:
+            client = self._continuity
+            self._continuity = None
+            clients = []
+            if client is not None:
+                if self._continuity_refs.get(id(client), 0):
+                    self._retired_continuity.append(client)
+                else:
+                    clients.append(client)
+            remaining = []
+            for retired in self._retired_continuity:
+                if self._continuity_refs.get(id(retired), 0):
+                    remaining.append(retired)
+                else:
+                    clients.append(retired)
+            self._retired_continuity = remaining
+        for client in clients:
+            self._close_continuity(client)
 
 
 def _connect():
@@ -121,26 +263,29 @@ def _connect():
     token = token_path.read_text(encoding="utf-8").strip()
     connector_id = ""
     hooks = False
+    source_app = ""
     try:
         record = json.loads(
             (home.installs_dir / install / "install.json").read_text(encoding="utf-8")
         )
         connector_id = str(record.get("connector_id", ""))
+        host = record.get("host")
+        source_app = host if isinstance(host, str) else ""
         hooks = bool(record.get("hooks", str(record.get("host", "")) == "codex"))
     except (OSError, ValueError):
         connector_id = ""
-    return (
-        ContinuityClient(f"http://127.0.0.1:{discovery.port}", token, trust_env=False),
-        "local",
-        _LocalConnection(
-            discovery,
-            token,
-            install,
-            connector_id,
-            hooks,
-            {"org": default_scope.org, "space": default_scope.space},
-        ),
+        source_app = ""
+    local = _LocalConnection(
+        discovery,
+        home,
+        token,
+        install,
+        connector_id,
+        hooks,
+        {"org": default_scope.org, "space": default_scope.space},
+        source_app=source_app,
     )
+    return local, "local", local
 
 
 def _connect_portal(url: str):
@@ -233,7 +378,9 @@ async def run():
         verb = name.removeprefix("agent_memory_")
         arguments = arguments or {}
         if mode == "local":
-            arguments = _apply_local_scope(name, arguments, local.default_scope)
+            arguments = _apply_local_scope(
+                name, arguments, local.default_scope, local_source=local.source_app,
+            )
         if mode == "local" and verb == "continuity_task":
             await _check_task_operation(client, local, arguments)
         result = await asyncio.to_thread(client.call, verb, arguments)
@@ -243,12 +390,12 @@ async def run():
         async with stdio_server() as (read, write):
             await server.run(read, write, server.create_initialization_options())
     finally:
-        if local is not None:
-            local.close()
         client.close()
 
 
-def _apply_local_scope(name: str, arguments: dict, local_scope: dict | None) -> dict:
+def _apply_local_scope(
+    name: str, arguments: dict, local_scope: dict | None, *, local_source: str = "",
+) -> dict:
     """Reject caller-supplied Scope and inject the fixed installation project."""
     if not local_scope:
         raise ValueError("local MCP mode has no installation scope")
@@ -262,6 +409,14 @@ def _apply_local_scope(name: str, arguments: dict, local_scope: dict | None) -> 
         if "scope" in payload:
             raise ValueError("scope is managed automatically in local MCP mode")
         payload["scope"] = dict(local_scope)
+    if name == "agent_memory_add" and local_source:
+        metadata = payload.get("system_metadata")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("system_metadata must be an object")
+        explicit = (metadata or {}).get("source_app")
+        if explicit and explicit != local_source:
+            raise ValueError("source_app is managed automatically in local MCP mode")
+        payload["system_metadata"] = {**(metadata or {}), "source_app": local_source}
     return payload
 
 

@@ -116,6 +116,116 @@ def _stop_process(process):
         process.wait()
 
 
+def test_operator_portal_manages_memories_from_all_agents(service):
+    home, discovery = service
+    identities = (
+        Scope(org="local", space="default", agent="test-agent-one"),
+        Scope(org="local", space="project-two", user="test-user-two"),
+    )
+    markers = ("operator view agent memory", "operator view user memory")
+    units = []
+    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    try:
+        for index, (scope, marker) in enumerate(zip(identities, markers, strict=True)):
+            token = issue_token()
+            store.register(
+                f"operator-view-reader-{index}", token_digest(token), scope, Role.USER,
+                allow_scope=True,
+            )
+            status, result = ServiceClient(discovery, token).post(
+                "/v1/add", {"content": marker, "scope": asdict(scope)},
+            )
+            assert status == 200, result
+            units.append(result[0])
+        foreign_scope = Scope(org="foreign", user="outsider")
+        foreign_token = issue_token()
+        store.register(
+            "operator-view-foreign", token_digest(foreign_token), foreign_scope, Role.USER,
+            allow_scope=True,
+        )
+        status, result = ServiceClient(discovery, foreign_token).post(
+            "/v1/add", {"content": "outside operator organization", "scope": asdict(foreign_scope)},
+        )
+        assert status == 200, result
+        foreign_unit = result[0]
+    finally:
+        store.close()
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(operator_url(home))
+    operator_token = (
+        home.run_dir / "portal-operator" / "token"
+    ).read_text(encoding="utf-8").strip()
+    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    try:
+        principal = store.principal_for_install("portal-operator")
+        assert principal is not None and principal.role is Role.USER
+    finally:
+        store.close()
+    status, denied = ServiceClient(discovery, operator_token).post(
+        "/v1/create_space", {"spec": {"org": "local", "space": "operator-escalation"}},
+    )
+    assert status == 403, denied
+
+    status, page = browser.call("list", personal_list())
+    assert status == 200, page
+    assert page["count"] == 2, page
+    assert {memory_content(unit) for unit in page["items"]} == set(markers)
+    assert {tuple(agent) for agent in page["agents"]} == {("", ""), ("test-agent-one", "")}
+
+    status, found = browser.call("search", personal_search("operator view agent memory"))
+    assert status == 200 and found["items"], found
+    hit = found["items"][0]
+    # Personal search hits expose the owning scope at top level; item is the retrieval payload.
+    assert hit["scope"]["agent"] == "test-agent-one"
+
+    status, detail = browser.call(
+        "get", {"scope": asdict(identities[0]), "unit_id": units[0]["id"]},
+    )
+    assert status == 200, detail
+    assert memory_content(detail) == markers[0]
+
+    status, updated = browser.call("update", {
+        "scope": asdict(identities[0]),
+        "unit_id": units[0]["id"],
+        "patch": {"content": "operator updated agent memory"},
+    })
+    assert status == 200, updated
+    assert memory_content(updated) == "operator updated agent memory"
+    assert updated["scope"] == asdict(identities[0])
+
+    status, denied_batch = browser.call("batch_update", {
+        "selector": {
+            "scope": asdict(identities[0]),
+            "unit_ids": [updated["id"]],
+        },
+        "patches": [{"tags": [], "mode": "overwrite"}],
+    })
+    assert status == 403, denied_batch
+
+    status, forgotten = browser.call("delete", {
+        "selector": {
+            "scope": asdict(identities[1]),
+            "unit_ids": [units[1]["id"]],
+            "mode": "forget",
+        },
+    })
+    assert status == 200, forgotten
+    assert forgotten == [units[1]["id"]]
+
+    status, denied = browser.call("update", {
+        "scope": asdict(foreign_scope),
+        "unit_id": foreign_unit["id"],
+        "patch": {"content": "cross-organization update"},
+    })
+    assert status == 403, denied
+
+    status, page = browser.call("list", personal_list())
+    assert status == 200, page
+    assert page["count"] == 1
+    assert memory_content(page["items"][0]) == "operator updated agent memory"
+
+
 class Browser:
     def __init__(self, base):
         self.base = base
@@ -1068,6 +1178,67 @@ def test_bound_swarm_capture_reaches_project_documents_and_portal(
         assert [name for name, _ in model_calls] == [
             "session-choice", "saved-default", "saved-default",
         ]
+
+
+def test_operator_portal_can_bind_an_installation_without_elevating_its_role(service):
+    from jiuwen_memory_entry.local.install import Installation, _write_record
+
+    home, discovery = service
+    actor = Scope(org="local", user="workswarm-owner")
+    target = Installation(
+        "jiuwenswarm-test",
+        "jiuwenswarm",
+        "jiuwenswarm-test",
+        actor,
+        "default",
+        state="connected",
+    )
+    _write_record(home, target)
+    token = step_token(home, target)
+    give_test_clients_membership(home, discovery, reader=actor)
+    marker = f"WorkSwarm operator target {uuid4()}"
+    status, result = ServiceClient(discovery, token).post(
+        "/v1/add",
+        {"content": marker, "scope": {"org": "local", "space": "default"}},
+    )
+    assert status == 200, result
+
+    url = operator_url(home, target_install_id=target.install_id, agent="jiuwenswarm")
+    assert urlsplit(url).query == "tab=agents"
+
+    operator_token = (
+        home.run_dir / "portal-operator" / target.install_id / "token"
+    ).read_text(encoding="utf-8").strip()
+    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    try:
+        principal = store.principal_for_install(f"portal-operator:{target.install_id}")
+        assert principal is not None
+        assert principal.role is Role.USER
+        assert store.resolve(operator_token).role is Role.USER
+    finally:
+        store.close()
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(url)
+    assert browser.agents()["availability"] == "ready"
+    code, page = browser.call("list", personal_list())
+    assert code == 200, page
+    assert marker in json.dumps(page)
+
+    standalone = Browser(f"http://127.0.0.1:{discovery.port}")
+    standalone.bootstrap(operator_url(home))
+    assert standalone.agents()["availability"] == "ready"
+    code, page = standalone.call("list", personal_list())
+    assert code == 200, page
+    # The standalone Operator management view also sees the target installation's memory.
+    assert marker in json.dumps(page)
+
+    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    try:
+        store.revoke(target.install_id)
+    finally:
+        store.close()
+    assert browser.call("list", personal_list())[0] == 403
 
 
 def test_operator_connects_dsh_web_added_after_default_cli_install(service, tmp_path, capsys):

@@ -762,7 +762,7 @@ def test_expired_concurrent_usage_shares_one_scan_and_fences_writes(store, monke
 
 @pytest.mark.parametrize("store", [True, False], indirect=True)
 @pytest.mark.parametrize("name", ["_", "/"])
-def test_ambiguous_bucket_counts_only_proven_records(api, store, caplog, name):
+def test_ambiguous_bucket_counts_only_proven_records(capfd, api, store, name):
     org_level = Scope(org="org")
     room = Scope(org="org", space=name)
     user = Scope(org="org", space=name, user="u")
@@ -785,8 +785,9 @@ def test_ambiguous_bucket_counts_only_proven_records(api, store, caplog, name):
             0, 1, base + len(owned)
         )
 
+    capfd.readouterr()
     expected()
-    assert "without verified space ownership" in caplog.text
+    assert "without verified space ownership" in capfd.readouterr().err
     if cache is not None:
         cache.refresh()
         assert cache.usage("org", name) == (0, 1, base + len(owned))
@@ -824,7 +825,7 @@ def test_shared_prefix_ttl_and_read_only_refresh(store):
 
 @pytest.mark.parametrize("store", [True, False], indirect=True)
 @pytest.mark.parametrize(("org", "name"), [("acme", "team_ops"), ("org_ops", "team-ops")])
-def test_literal_underscore_keeps_legacy_trajectory_usage(api, store, caplog, org, name):
+def test_literal_underscore_keeps_legacy_trajectory_usage(capfd, api, store, org, name):
     from datetime import UTC, datetime, timedelta
 
     from jiuwen_memory.common.type_def import trajectory_key
@@ -866,11 +867,11 @@ def test_literal_underscore_keeps_legacy_trajectory_usage(api, store, caplog, or
     assert usage() == (0, 1, expected + 6)
     store.delete(user, "/messages/legacy")
     assert usage() == (0, 0, expected)
-    assert "without verified space ownership" not in caplog.text
+    assert "without verified space ownership" not in capfd.readouterr().err
 
 
 @pytest.mark.parametrize("store", [True, False], indirect=True)
-def test_nonempty_alias_only_counts_verified_records_and_preserves_delete_scope(api, store, caplog):
+def test_nonempty_alias_only_counts_verified_records_and_preserves_delete_scope(capfd, api, store):
     historical = Scope(org="org", space="dept_sales", user="u")
     real = Scope(org="org", space="dept/sales", user="u")
     other = dumps(MemoryUnit(id="other", scope=historical))
@@ -885,8 +886,9 @@ def test_nonempty_alias_only_counts_verified_records_and_preserves_delete_scope(
         row = api.space_usage("org", real.space, security=OPS)
         assert (row.message_count, row.storage_bytes) == (1, len(info_bytes) + len(payload))
 
+    capfd.readouterr()
     check(own)
-    assert "without verified space ownership" in caplog.text
+    assert "without verified space ownership" in capfd.readouterr().err
     cache = store.cache
     if cache is not None:
         cache.refresh()

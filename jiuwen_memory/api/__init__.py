@@ -212,7 +212,11 @@ from .memory_api_impl.assembly import (
     _prepare_document_dreaming as _prepare_document_dreaming,
 )
 from .memory_api_impl.assembly import create_video_resources
-from .personal_memory import PERSONAL_PROJECT_SPACE, read_personal_record
+from .personal_memory import (
+    PERSONAL_OPERATOR_VIEW,
+    PERSONAL_PROJECT_SPACE,
+    read_personal_record,
+)
 from .runtime_configuration import sdk_continuity_runtime_identity
 from .search_options import SearchOptions
 
@@ -239,6 +243,7 @@ __all__ = [
     "EgressRow",
     "ReceiptStatus",
     "read_personal_record",
+    "PERSONAL_OPERATOR_VIEW",
     "PERSONAL_PROJECT_SPACE",
     "open_config_overlay",
     "open_document_overlay",

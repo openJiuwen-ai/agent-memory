@@ -273,6 +273,7 @@ FanOutCandidate(child, require_empty, require_nonempty)  # ④ 枚举源：scope
    抢到锁后重扫并换绑任务，恢复完成后才接受周期注册与注销。备实例上的这两类请求返回
    HTTP 503，可由调用方在主实例重试。失锁后取消本机 driver 并重新参与竞选。
    续租等待受本地租约截止时间约束，后端无响应时到期停止本机调度。
+   定时任务注册表在常驻锁看守循环上保留连接池，竞选、续租和释放复用该池，停机时在原循环关闭连接。
    主备要求任务 KV 支持原子条件更新和删除。登记、换绑、注销和到期时间回写
    都比较调用方先前读取的注册值，已被其他实例更新的记录保留。
    Runtime 关闭先停止并等待竞选，再等待任务收尾，最后释放租约。
@@ -439,8 +440,7 @@ skill=false 仅整理，以及普通文档列举不混入经验 KV。
 - **KV 锁不具备后端 CAS**：写后 owner 复核 + 每 tick 检查可检测所有权变化，
   检测失锁后通过取消信号停止后续执行步骤；严格跨进程原子竞选仍须注入 Redis LockProvider；KV 路径只作
   本地/单实例兜底。
-- **多实例第二实例 fail-fast 不自动抢占**：高可用需外层进程管理，
-  不在本层解决。
+- **锁竞争**：单实例模式遇到持锁者时启动失败。启用主备后，备实例定期竞选并在获锁后恢复调度。
 
 ## 2026-09-22：内部提交与取消传播修复
 
@@ -459,3 +459,7 @@ fan-out 首桶执行期间注销/失锁，以及工作线程排队期间取消�
 本次合入基线：dreaming runtime/coordinator、async timer、dispatch、
 candidate/resolver、application ports、CloudEngine、handler 与 MCP 定向回归
 全部通过；修改的 Python 文件通过 Ruff 检查。
+
+## 接入配置：启用 LLM 抽取与归纳
+
+默认离线装配不保证执行语义归纳：`extractor.default` 为 `dynamic_llm`，没有匹配 prompt 策略时回退 `legacy` keyword；`abstractor.default` 为 `concat`。仅配置 `llm.default` 不会自动切换这两个算子。需要固定使用 LLM 时，显式将二者设为 `target: llm`、`params: {llm: default}`，并配置可用的 `llm.default`。完整配置与验证步骤见 [SDK 部署](../../zh/安装指导/SDK部署.md#31-让抽取与归纳调用-llm)。任务成功不保证 `created_ids` 非空，仍需核对输入、去重与模型输出。本说明修复 #427 的接入文档缺口，不改变离线默认值或抽取策略。

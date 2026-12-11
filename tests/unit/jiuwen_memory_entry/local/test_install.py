@@ -204,6 +204,7 @@ def test_connect_merges_host_entries_and_registers_connector(home, tmp_path):
     digest = hashlib.sha256(result.install_id.encode("utf-8")).hexdigest()[:16]
     assert actor["agent"] == f"codex-{digest}"
     assert connectors[result.install_id]["projects"] == ["default"]
+    assert connectors[result.install_id]["source_app"] == "codex"
 
 
 def test_bridge_failure_leaves_host_untouched_and_retry_reuses_id(home, tmp_path, monkeypatch):

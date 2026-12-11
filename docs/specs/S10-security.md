@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-10 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -95,6 +95,16 @@ Portal 页面、浏览器会话请求和托管配置接口的响应使用 `Cache
 Portal 页面通过 `X-Memory-Portal-Browser: 1` 标记业务请求。此类请求必须有有效的浏览器
 会话，只能调用个人记忆管理、经验记忆和模型配置所需的接口。会话失效返回 401，页面提示重新打开。
 HTTP DEV 的直接 API 调用仍使用原认证规则。
+
+本机 Operator 页面使用独立的本机管理令牌，令牌保持 `USER` 角色，不能直接通过管理面准入。
+宿主只有在独立安装标识等于 `portal-operator` 且请求属于浏览器会话时，才能对
+`list`、`search`、`get`、`update`、`delete`、`task_memory_catalog`、
+`task_memory_records` 和 `task_memory_record` 创建一次性的 ROOT 管理上下文，并附加
+不可由浏览器提交的 `personal.operator_view` 属性。该上下文放宽同组织内的个人范围发现，
+允许按显式 Scope 与记录 ID 执行单条 update/delete，并允许任务空间聚合；跨组织仍拒绝。
+上下文不作用于 add、batch_update、配置、经验写入口或 Agent 接入，也不修改令牌记录、
+聊天 Agent 的安全上下文或后续请求。Operator 令牌不得复用安装令牌，安装令牌也不得通过
+请求头或 payload 自报该属性。
 
 SDK 每次请求重新取得并复核宿主的可信身份。HTTP 会话用原凭据重新认证，并保留原来的
 限流和并发保护。认证结果与打开页面时的身份不一致时返回 401。服务端用记录的 Scope
@@ -275,6 +285,11 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
 - 边界：同一系统账号可读 `installs/*/token`，因此令牌不防同账号冒充；它解决的是
   「记忆不属于某个 Agent 进程」与按安装归属写入，而不是多用户隔离。`/local/health` 无认证
   （只回显 nonce 与数据目录，供发现/探活），`/local/status` 需要令牌。
+- 本机 `jiuwen-memory portal` 与宿主签发的 Operator 会话使用独立的 `portal-operator` 令牌，
+  始终以同组织的 `USER` 身份登记，不取得组织级管理角色。宿主可为 Operator 会话绑定一个已连接
+  安装；记忆页只在该本机会话内改用目标安装的现有令牌、主体和项目范围，扫描与接入仍按独立
+  Operator 身份授权。该绑定不改变聊天 Agent、安装令牌、其他浏览器会话或目标安装的角色，
+  不能跨组织，也不能提升为 `ADMIN` 或 `ROOT`。
 - `${data_dir}/maintenance/*.secret` 与令牌文件受同一系统账号文件权限保护，同样不防同账号
   冒充。它是一次性本地管理授权，不是跨用户认证因子。服务只接受普通 0600 文件并在变更前
   原子领取；`ensure-membership` 的已有空间路径不授予 manager，缺失空间可登记首个 owner；

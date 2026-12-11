@@ -626,7 +626,10 @@ class HookService:
                     {"content": prompt, "system_metadata": {"message_role": "user"}},
                     {"content": answer, "system_metadata": {"message_role": "assistant"}},
                 ],
-                "system_metadata": {"infer": True},
+                "system_metadata": {
+                    "infer": True,
+                    **({"source_app": self._policy.host} if self._policy.host else {}),
+                },
                 "tags": ["conversation"],
             }
         return {

@@ -8,9 +8,11 @@ from json import dumps
 from time import monotonic
 
 from jiuwen_memory.api import (
+    PERSONAL_OPERATOR_VIEW,
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
+    Role,
     Scope,
     TaskMemoryBudgetError,
     UnsupportedCapabilityError,
@@ -28,13 +30,15 @@ _FIELDS = {
         "state", "query", "search_records", "task_cursor", "record_cursor", "limit",
     },
     "task_memory_records": {
-        "task_id", "source_key", "query", "order", "cursor", "limit", "focus_record_key",
+        "task_id", "space", "source_key", "query", "order", "cursor", "limit",
+        "focus_record_key",
     },
-    "task_memory_record": {"task_id", "record_key"},
+    "task_memory_record": {"task_id", "space", "record_key"},
 }
 _MAX_SEARCH_RECORDS = 3000
 _MAX_SEARCH_BYTES = 8 * 1024 * 1024
 _SEARCH_SECONDS = 12
+_SPACE_SCAN_LIMIT = 1000
 _INSTALL_ID = re.compile(r"([a-z][a-z-]*)-[0-9a-f]{16}")
 _PLATFORMS = {
     "codex": "Codex", "workswarm": "WorkSwarm", "dsh": "DSH",
@@ -46,22 +50,77 @@ _PLATFORMS = {
 def read_task_memory(api, verb, payload, security, binding):
     if not isinstance(payload, dict) or payload.keys() - _FIELDS[verb]:
         raise ValidationError("invalid task memory request fields")
-    actor = security.auth.actor
-    if binding is None or not binding.space:
+    try:
+        scopes = (
+            _task_scopes(api, security, binding)
+            if verb == "task_memory_catalog"
+            else _task_request_scopes(api, security, binding, payload)
+        )
+    except TaskMemoryBudgetError:
+        if verb == "task_memory_catalog":
+            return {"available": False, "reason": "space_budget_exceeded"}
+        raise
+    if not scopes:
         if verb == "task_memory_catalog":
             return {"available": False, "reason": "space_unbound"}
         raise NotFoundError("task memory")
-    if binding.org != actor.org or actor.space not in ("", binding.space):
-        raise PermissionDeniedError("task memory is outside the current space")
-    scope = Scope(org=binding.org, space=binding.space)
     try:
         if verb == "task_memory_catalog":
-            return _catalog(api, scope, payload, security)
-        return _task(api, scope, verb, payload, security)
+            return _catalog(api, scopes, payload, security)
+        return _task(api, scopes, verb, payload, security)
     except UnsupportedCapabilityError:
         if verb == "task_memory_catalog":
             return {"available": False, "reason": "task_memory_unsupported"}
         raise NotFoundError("task memory") from None
+
+
+def _task_scopes(api, security, binding):
+    actor = security.auth.actor
+    if binding is not None:
+        if not binding.space:
+            return []
+        if binding.org != actor.org or actor.space not in ("", binding.space):
+            raise PermissionDeniedError("task memory is outside the current space")
+        return [Scope(org=binding.org, space=binding.space)]
+    if (
+        security.attributes.get(PERSONAL_OPERATOR_VIEW) != "true"
+        or security.auth.role is not Role.ROOT
+    ):
+        return []
+    spaces = api.list_spaces(
+        actor.org, security=security, limit=_SPACE_SCAN_LIMIT + 1,
+    )
+    if len(spaces) > _SPACE_SCAN_LIMIT:
+        raise TaskMemoryBudgetError("Task memory space scan exceeds the read budget")
+    return [Scope(org=actor.org, space=info.space) for info in spaces]
+
+
+def _task_request_scopes(api, security, binding, payload):
+    actor = security.auth.actor
+    operator_view = (
+        security.attributes.get(PERSONAL_OPERATOR_VIEW) == "true"
+        and security.auth.role is Role.ROOT
+    )
+    if "space" in payload:
+        space = _text(payload, "space")
+        if not space:
+            raise ValidationError("task space is required")
+        if binding is not None:
+            if (
+                binding.org != actor.org
+                or actor.space not in ("", binding.space)
+                or space != binding.space
+            ):
+                raise PermissionDeniedError("task memory is outside the current space")
+            return [Scope(org=binding.org, space=binding.space)]
+        if operator_view:
+            return [Scope(org=actor.org, space=space)]
+        return []
+    if binding is not None:
+        return _task_scopes(api, security, binding)
+    if operator_view:
+        raise ValidationError("task space is required for the Operator task view")
+    return []
 
 
 def _text(payload, name, *, default="", maximum=256):
@@ -145,7 +204,7 @@ def _facets(records):
     ]
 
 
-def _catalog(api, scope, payload, security):
+def _catalog(api, scopes, payload, security):
     state = _text(payload, "state", default="all")
     if state not in {"all", "open", "closed"}:
         raise ValidationError("invalid task state")
@@ -159,40 +218,56 @@ def _catalog(api, scope, payload, security):
     exact = _ID.fullmatch(query.lower()) is not None
     status_counts = None
     reason = None
-    if exact:
+    directory = []
+    for scope in scopes:
+        if exact:
+            try:
+                task = api.continuity_read_task(scope, query.lower(), security=security)
+            except (NotFoundError, PermissionDeniedError):
+                continue
+            directory.append((scope, task))
+            continue
         try:
-            directory = (api.continuity_read_task(scope, query.lower(), security=security),)
-        except NotFoundError:
-            directory = ()
-    else:
-        try:
-            directory = api.continuity_list_tasks(scope, security=security)
+            directory.extend(
+                (scope, task)
+                for task in api.continuity_list_tasks(scope, security=security)
+            )
         except TaskMemoryBudgetError:
-            directory = ()
+            directory.clear()
             reason = "catalog_budget_exceeded"
-        else:
-            counts = Counter(task.state for task in directory)
-            status_counts = {
-                "all": len(directory), "open": counts["open"], "closed": counts["closed"],
-            }
-    candidates = [task for task in directory if state in ("all", task.state)]
+            break
+        except (NotFoundError, PermissionDeniedError):
+            continue
+    if reason is None and not exact:
+        counts = Counter(task.state for _, task in directory)
+        status_counts = {
+            "all": len(directory), "open": counts["open"], "closed": counts["closed"],
+        }
+    candidates = [
+        (scope, task) for scope, task in directory if state in ("all", task.state)
+    ]
     tasks = []
-    for task in candidates:
+    for scope, task in candidates:
         if exact or _matches(task.title, query) or _matches(task.description, query):
-            tasks.append({**asdict(task), "description": _excerpt(task.description, query)})
-    tasks.sort(key=lambda item: (item["title"].casefold(), item["task_id"]))
+            tasks.append({
+                **asdict(task), "space": scope.space,
+                "description": _excerpt(task.description, query),
+            })
+    tasks.sort(key=lambda item: (item["title"].casefold(), item["task_id"], item["space"]))
     hits = []
     has_text_query = bool(query) and not exact
     if has_text_query and search_records and reason is None:
         try:
-            hits = _search_records(api, scope, security, candidates, query)
+            hits = _search_records(api, security, candidates, query)
         except TaskMemoryBudgetError:
             reason = "record_search_budget_exceeded"
     if reason == "catalog_budget_exceeded":
         task_cursor = ""
     if reason is not None:
         record_cursor = ""
-    context = [asdict(scope), asdict(security.auth.actor), state, query, limit]
+    context = [
+        [asdict(scope) for scope in scopes], asdict(security.auth.actor), state, query, limit,
+    ]
     return {
         "available": True, "reason": reason, "status_counts": status_counts,
         "tasks": _page(tasks, task_cursor, limit, [context, "tasks"]),
@@ -200,14 +275,19 @@ def _catalog(api, scope, payload, security):
     }
 
 
-def _search_records(api, scope, security, candidates, query):
+def _search_records(api, security, candidates, query):
     hits = []
     record_count = size = 0
     deadline = monotonic() + _SEARCH_SECONDS
-    for summary in candidates:
+    for scope, summary in candidates:
         if monotonic() > deadline:
             raise TaskMemoryBudgetError("Task memory search timed out")
-        snapshot = api.continuity_read_task_records(scope, summary.task_id, security=security)
+        try:
+            snapshot = api.continuity_read_task_records(
+                scope, summary.task_id, security=security,
+            )
+        except (NotFoundError, PermissionDeniedError):
+            continue
         records = snapshot.records
         record_count += len(records)
         size += sum(len(record.content.encode()) for record in records)
@@ -220,7 +300,7 @@ def _search_records(api, scope, security, candidates, query):
             if _matches(record.content, query):
                 hits.append({
                     **_record_item(record, query),
-                    "task_id": task.task_id, "task_title": task.title,
+                    "task_id": task.task_id, "task_title": task.title, "space": scope.space,
                 })
     if monotonic() > deadline:
         raise TaskMemoryBudgetError("Task memory search timed out")
@@ -229,10 +309,13 @@ def _search_records(api, scope, security, candidates, query):
     return hits
 
 
-def _task(api, scope, verb, payload, security):
+def _task(api, scopes, verb, payload, security):
     task_id = _text(payload, "task_id")
     if not _ID.fullmatch(task_id):
         raise ValidationError("invalid task ID")
+    if len(scopes) != 1:
+        raise ValidationError("task space is required")
+    scope = scopes[0]
     if verb == "task_memory_record":
         key = _text(payload, "record_key")
         if not _RECORD_KEY.fullmatch(key):
@@ -241,13 +324,16 @@ def _task(api, scope, verb, payload, security):
             snapshot = api.continuity_read_task_records(
                 scope, task_id, security=security, record_key=key,
             )
-        except NotFoundError:
+        except (NotFoundError, PermissionDeniedError):
             raise NotFoundError("task memory record") from None
         for record in snapshot.records:
             if record.key == key:
                 return {**_record_item(record), "content": record.content}
         raise NotFoundError("task memory record")
-    return _records(api, scope, task_id, payload, security)
+    try:
+        return _records(api, scope, task_id, payload, security)
+    except (NotFoundError, PermissionDeniedError):
+        raise NotFoundError("task memory") from None
 
 
 def _records(api, scope, task_id, payload, security):

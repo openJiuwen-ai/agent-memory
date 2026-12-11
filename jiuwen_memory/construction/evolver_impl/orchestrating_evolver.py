@@ -32,7 +32,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
-from typing import NamedTuple
 
 from jiuwen_memory.common.errors import (
     ConflictError,
@@ -94,6 +93,7 @@ from jiuwen_memory.construction.common import (
 from jiuwen_memory.construction.curator import Curator, CuratorProducer
 from jiuwen_memory.construction.dedup import (
     Dedup,
+    DedupBatchContext,
     DedupProducer,
     is_credential_unit,
     is_dedup_isolated,
@@ -110,6 +110,19 @@ from jiuwen_memory.construction.evolver import (
     ExtractNotCommittedError,
     GroupedExtractResult,
     MemoryConsolidationOperation,
+)
+from jiuwen_memory.construction.evolver_impl.batch_persist import (
+    BatchPersistState as _BatchPersistState,
+)
+from jiuwen_memory.construction.evolver_impl.batch_persist import (
+    UnitKey as _UnitKey,
+)
+from jiuwen_memory.construction.evolver_impl.batch_persist import (
+    flush_batch_persist_state,
+    validate_candidate_id_conflicts,
+)
+from jiuwen_memory.construction.evolver_impl.batch_persist import (
+    unit_key as _unit_key,
 )
 from jiuwen_memory.construction.evolver_impl.conflict_consolidator import ConflictConsolidator
 from jiuwen_memory.construction.evolver_impl.dedup_direct_noop import should_direct_noop
@@ -317,24 +330,6 @@ def _unique_units(units: list[MemoryUnit]) -> list[MemoryUnit]:
 # ---------------------------------------------------------------------------
 # OrchestratingEvolver
 # ---------------------------------------------------------------------------
-
-
-class _UnitKey(NamedTuple):
-    """记忆单元的全维身份键：Scope 五元组 + 单元 id，用于后继追踪的去重集合。"""
-
-    org: str
-    space: str
-    user: str
-    agent: str
-    session: str
-    unit_id: str
-
-
-def _unit_key(unit: MemoryUnit) -> _UnitKey:
-    scope = unit.scope
-    return _UnitKey(
-        scope.org, scope.space, scope.user, scope.agent, scope.session, unit.id
-    )
 
 
 def _resolve_dedup_reference(
@@ -654,15 +649,124 @@ class OrchestratingEvolver(Evolver):
     # 去重核心方法
     # ------------------------------------------------------------------
 
+    def _dedup_supports_batch(self) -> bool:
+        supports = getattr(self._dedup, "supports_batch_recall", None)
+        if not callable(supports):
+            return False
+        try:
+            return bool(supports())
+        except Exception:
+            return False
+
+    def _recall_dedup_single(
+        self, units: list[MemoryUnit]
+    ) -> list[list[tuple[MemoryUnit, float]]]:
+        results: list[list[tuple[MemoryUnit, float]]] = []
+        for unit in units:
+            try:
+                results.append(self._dedup.recall(unit))
+            except Exception as exc:
+                logger.warning(
+                    "Evolver._dedup: recall failed for %s, fallback empty: %s",
+                    unit.id[:8],
+                    exc,
+                )
+                results.append([])
+        return results
+
+    def _recall_dedup_batch(
+        self, units: list[MemoryUnit]
+    ) -> list[list[tuple[MemoryUnit, float]]]:
+        """批量去重召回（供批量上下文收集与降级路径共用）。"""
+        if not units:
+            return []
+        if self._dedup_supports_batch():
+            try:
+                batch_hits = self._dedup.recall_batch(units)
+                if len(batch_hits) == len(units):
+                    return batch_hits
+            except Exception as exc:
+                logger.warning(
+                    "Evolver._dedup: recall_batch failed for %d units, "
+                    "falling back to single recall: %s",
+                    len(units),
+                    exc,
+                )
+        return self._recall_dedup_single(units)
+
+    def _begin_dedup_batch(
+        self, candidates: list[MemoryUnit]
+    ) -> tuple[list[list[tuple[MemoryUnit, float]]], DedupBatchContext | None]:
+        """批量初次召回：支持时经 Dedup.begin_batch 获取批上下文，否则降级逐条 recall。"""
+        if not candidates:
+            return [], None
+        if self._dedup_supports_batch():
+            try:
+                batch_ctx = self._dedup.begin_batch(candidates)
+                if len(batch_ctx.initial_hits) == len(candidates):
+                    return batch_ctx.initial_hits, batch_ctx
+            except Exception as exc:
+                logger.warning(
+                    "Evolver._dedup: begin_batch failed for %d candidates, "
+                    "falling back to single recall: %s",
+                    len(candidates),
+                    exc,
+                )
+        return self._recall_dedup_single(candidates), None
+
+    def _peer_recheck_projection_aligned(self) -> bool:
+        """通过公开投影契约确认写侧与去重读侧投影一致；无法确认等价时安全关闭 peer 复核。"""
+        if self._dedup is None:
+            return False
+        dedup_proj = self._dedup.vector_projection()
+        if dedup_proj is None:
+            return True
+        index_proj = self._index.vector_projection()
+        if index_proj is None or not dedup_proj.matches(index_proj):
+            logger.info(
+                "Evolver: disabling in-memory peer recheck because Dedup and "
+                "IndexBuilder do not share an aligned vector projection"
+            )
+            return False
+        return True
+
+    def _open_batch_persist_state(
+        self,
+        batch_ctx: DedupBatchContext | None,
+        initial_hits_map: dict[_UnitKey, list[tuple[MemoryUnit, float]]],
+        write_candidates: list[MemoryUnit],
+    ) -> _BatchPersistState | None:
+        """统一的合批写状态入口（OrchestratingEvolver 与 DynamicEvolver 共用）。"""
+        if batch_ctx is None or not batch_ctx.supports_peer_recheck:
+            return None
+        if not self._peer_recheck_projection_aligned():
+            return None
+        snapshot = (
+            self._prefetch_existing_units(write_candidates)
+            if write_candidates
+            else {}
+        )
+        validate_candidate_id_conflicts(write_candidates, snapshot)
+        return _BatchPersistState(
+            batch_ctx,
+            initial_hits_map,
+            existing_snapshot=snapshot,
+        )
+
     def _dedup_batch(self, candidates: list[MemoryUnit]) -> EvolveResult:
         """对一批候选 unit 执行去重判定和后续动作，返回 EvolveResult。
 
-        两段式（批量 LLM 优化）：
-        1. 逐条 ``Dedup.recall`` 召回 + 阈值筛选——无命中或低相似(< medium)直接判 ADD；
-           分数 ≥ high(默认 1.0)且 ``should_direct_noop`` 为真时判 NOOP；
+        三段式（批量召回 + 批量 LLM + 内存 peer 复核合批落盘）：
+        1. ``Dedup.begin_batch`` 批量初次召回 + 阈值筛选——无命中或低相似(< medium)
+           直接判 ADD；分数 ≥ high(默认 1.0)且 ``should_direct_noop`` 为真时判 NOOP；
            高相似但存在实质差异，以及 medium ~ high 之间的候选收集成 ``need_llm`` 列表。
         2. ``need_llm`` 批量喂一次 LLM 判定（``_llm_dedup_decide_batch``），按返回的
            decision 逐条执行。批量失败则降级为逐条单次 LLM 判定。
+        3. 若 ``batch_ctx.supports_peer_recheck`` 为真且读写公开投影契约一致，批内复核
+           直接在内存中与同批 peer 比对（零远端搜索 RPC），全新无依赖纯 ADD 缓冲后经
+           ``IndexBuilder.build_grouped`` 一次性刷盘；遇 ``UPDATE`` / ``SUPERSEDE`` /
+           ``older`` 或已存在 ID 重试前先刷出已缓冲纯 ADD 再走原单条路径并回写 peer 池；
+           否则回退原有逐条远端 ``_recheck_candidate`` 与 ``_build_candidate``。
         """
         result = EvolveResult()
         successors: dict[tuple[str, str, str, str, str, str], MemoryUnit] = {}
@@ -677,20 +781,12 @@ class OrchestratingEvolver(Evolver):
         direct_add: list[tuple[MemoryUnit, MemoryUnit | None, float]] = []
         direct_noop: list[tuple[MemoryUnit, MemoryUnit, float]] = []
         need_llm: list[tuple[MemoryUnit, MemoryUnit, float, list[tuple[MemoryUnit, float]]]] = []
+        initial_hits_map: dict[_UnitKey, list[tuple[MemoryUnit, float]]] = {}
 
-        # ---- 第一段：逐条 recall + 阈值筛选（不调 LLM）----
-        for candidate in candidates:
-            try:
-                hit_units = self._dedup.recall(candidate)
-            except Exception as exc:
-                logger.warning(
-                    "Evolver._dedup: recall failed for %s, fallback ADD: %s",
-                    candidate.id[:8],
-                    exc,
-                )
-                direct_add.append((candidate, None, 0.0))
-                continue
-
+        # ---- 第一段：批量初次 recall + 阈值筛选（不调 LLM）----
+        initial_hits, batch_ctx = self._begin_dedup_batch(candidates)
+        for candidate, raw_hits in zip(candidates, initial_hits):
+            hit_units = list(raw_hits)
             logger.debug(
                 "[trace/dedup] recall | candidate_id=%s | content=%r | hits=%d "
                 "| dedup_impl=%s | scope=%r",
@@ -715,6 +811,7 @@ class OrchestratingEvolver(Evolver):
                 direct_add.append((candidate, None, 0.0))
                 continue
 
+            initial_hits_map[_unit_key(candidate)] = hit_units
             best_unit, best_score = max(hit_units, key=lambda x: x[1])
             if best_score < self._dedup_medium_similarity and not shares_exact_identifier(
                 candidate, hit_units
@@ -737,17 +834,53 @@ class OrchestratingEvolver(Evolver):
             batch_items = [(c, hits) for c, _, _, hits in need_llm]
             decisions = self._llm_dedup_decide_batch(batch_items, targets=targets)
 
-        # ---- 第三段：逐条执行 ----
+        # ---- 第三段：逐条决策执行 + 合批落盘 ----
+        write_candidates: list[MemoryUnit] = [c for c, _, _ in direct_add]
+        for candidate, best_unit, _ in direct_noop:
+            if best_unit is not None and is_dedup_isolated(candidate, best_unit):
+                write_candidates.append(candidate)
+        for candidate, best_unit, _, hits in need_llm:
+            decision = decisions.get(candidate.id, DedupDecision.ADD)
+            target = targets.get(candidate.id)
+            effective_unit = best_unit
+            if target is not None:
+                effective_unit = next(
+                    (
+                        unit
+                        for unit, _ in hits
+                        if unit.id == target.id and same_scope(unit.scope, target.scope)
+                    ),
+                    best_unit,
+                )
+            if decision != DedupDecision.NOOP or (
+                effective_unit is not None and is_dedup_isolated(candidate, effective_unit)
+            ):
+                write_candidates.append(candidate)
+        batch_state = self._open_batch_persist_state(
+            batch_ctx, initial_hits_map, write_candidates
+        )
         for candidate, best_unit, best_score in direct_add:
             self._trace_decision(candidate, DedupDecision.ADD, best_unit, best_score, "direct")
             noop_count += self._apply_decision(
-                candidate, DedupDecision.ADD, best_unit, best_score, result, successors=successors
+                candidate,
+                DedupDecision.ADD,
+                best_unit,
+                best_score,
+                result,
+                successors=successors,
+                batch_state=batch_state,
             )
 
         for candidate, best_unit, best_score in direct_noop:
             self._trace_decision(candidate, DedupDecision.NOOP, best_unit, best_score, "direct")
             noop_count += self._apply_decision(
-                candidate, DedupDecision.NOOP, best_unit, best_score, result, successors=successors
+                candidate,
+                DedupDecision.NOOP,
+                best_unit,
+                best_score,
+                result,
+                successors=successors,
+                batch_state=batch_state,
             )
 
         for candidate, best_unit, best_score, hits in need_llm:
@@ -760,8 +893,17 @@ class OrchestratingEvolver(Evolver):
                 )
             self._trace_decision(candidate, decision, best_unit, best_score, "llm")
             noop_count += self._apply_decision(
-                candidate, decision, best_unit, best_score, result, successors=successors
+                candidate,
+                decision,
+                best_unit,
+                best_score,
+                result,
+                successors=successors,
+                batch_state=batch_state,
             )
+
+        if batch_state is not None:
+            self._flush_pending_adds(batch_state, result)
 
         logger.info(
             "Evolver._dedup: total=%d add=%d update=%d supersede=%d noop=%d "
@@ -814,7 +956,7 @@ class OrchestratingEvolver(Evolver):
             level=TraceLevel.DEBUG,
         )
 
-    def _apply_decision(
+    def _apply_decision(  # pylint: disable=too-many-arguments
         self,
         candidate: MemoryUnit,
         decision: DedupDecision,
@@ -823,14 +965,21 @@ class OrchestratingEvolver(Evolver):
         result: EvolveResult,
         *,
         successors: dict[tuple[str, str, str, str, str, str], MemoryUnit] | None = None,
+        batch_state: _BatchPersistState | None = None,
     ) -> int:
         """执行单条候选的去重决策，更新 result；返回 noop 计数（0 或 1）。"""
         # Builders may mutate candidates; NOOP never reaches a write path.
         if decision != DedupDecision.NOOP:
             candidate = deepcopy(candidate)
-        if decision == DedupDecision.ADD and result.created_units:
-            # Initial batch recall ran before writes. A new indexed peer may now exist.
-            decision, existing_unit, similarity = self._recheck_candidate(candidate)
+        if decision == DedupDecision.ADD:
+            if batch_state is not None:
+                if batch_state.peer_units:
+                    rechecked = self._recheck_with_batch_state(candidate, batch_state)
+                    if rechecked is not None:
+                        decision, existing_unit, similarity = rechecked
+            elif result.created_units:
+                # Initial batch recall ran before writes. A new indexed peer may now exist.
+                decision, existing_unit, similarity = self._recheck_candidate(candidate)
         if (
             decision == DedupDecision.NOOP
             and existing_unit is not None
@@ -842,8 +991,7 @@ class OrchestratingEvolver(Evolver):
         boundary = _now()
         if decision in (DedupDecision.UPDATE, DedupDecision.SUPERSEDE):
             if existing_unit is not None:
-                fresh = self._domain.get(existing_unit.scope, [existing_unit.id])
-                existing_unit = fresh[0] if fresh else None
+                existing_unit = self._load_latest_target(existing_unit, batch_state)
             # A previous decision in this batch may have superseded this target.
             seen: set[tuple[str, str, str, str, str, str]] = set()
             while (
@@ -867,8 +1015,7 @@ class OrchestratingEvolver(Evolver):
                         ):
                             successor = unit
                 if successor is not None:
-                    fresh = self._domain.get(successor.scope, [successor.id])
-                    existing_unit = fresh[0] if fresh else None
+                    existing_unit = self._load_latest_target(successor, batch_state)
                 else:
                     existing_unit = None
             target_active = (
@@ -911,7 +1058,11 @@ class OrchestratingEvolver(Evolver):
                                 "bounded_by_newer_existing"
                             )
                         candidate.system_metadata["dedup_superseded_by"] = existing_unit.id
+                        if batch_state is not None:
+                            self._flush_pending_adds(batch_state, result)
                         candidate = self._build_candidate(candidate)
+                        if batch_state is not None:
+                            batch_state.record_peer(candidate)
                         result.created_ids.append(candidate.id)
                         result.created_units.append(candidate)
                         if candidate.lifecycle == LifecycleState.SUPERSEDED:
@@ -970,11 +1121,18 @@ class OrchestratingEvolver(Evolver):
                     metadata_for_log({"dedup_decision": decision.value}),
                     candidate.id[:8],
                 )
-            candidate = self._build_candidate(candidate)
+            candidate = self._queue_or_build_candidate(candidate, result, batch_state)
             result.created_ids.append(candidate.id)
             result.created_units.append(candidate)
 
         elif decision == DedupDecision.UPDATE:
+            if batch_state is not None:
+                was_pending = _unit_key(existing_unit) in batch_state.pending_adds
+                self._flush_pending_adds(batch_state, result)
+                if was_pending:
+                    refreshed = self._domain.get(existing_unit.scope, [existing_unit.id])
+                    if refreshed:
+                        existing_unit = refreshed[0]
             # Copy the refreshed target only when it will actually be modified.
             existing_unit = deepcopy(existing_unit)
             # 合成新旧 content
@@ -1031,12 +1189,14 @@ class OrchestratingEvolver(Evolver):
             for key in ("dedup_temporal_reason", "dedup_time_basis"):
                 if key in candidate.system_metadata:
                     existing_unit.system_metadata[key] = candidate.system_metadata[key]
-            # existing_unit 是已建索引的记忆，经 IndexBuilder 统一回写。
+            # existing_unit 已存在于真源（若此前在 pending_adds 已先刷盘），经 IndexBuilder 回写。
             if snapshot is not None:
                 existing_unit.hierarchy = snapshot
             _mark_persist_started()
             self._index.update([existing_unit])
             _record_source(existing_unit.id, candidate.provenance)
+            if batch_state is not None:
+                batch_state.record_peer(existing_unit)
             result.created_units[:] = [
                 existing_unit if unit.scope == existing_unit.scope and unit.id == existing_unit.id
                 else unit for unit in result.created_units
@@ -1044,8 +1204,14 @@ class OrchestratingEvolver(Evolver):
             result.updated_ids.append(existing_unit.id)
 
         elif decision == DedupDecision.SUPERSEDE:
+            if batch_state is not None:
+                was_pending = _unit_key(existing_unit) in batch_state.pending_adds
+                self._flush_pending_adds(batch_state, result)
+                if was_pending:
+                    refreshed = self._domain.get(existing_unit.scope, [existing_unit.id])
+                    if refreshed:
+                        existing_unit = refreshed[0]
             existing_unit = deepcopy(existing_unit)
-            # 新版落盘
             candidate.supersedes = existing_unit.id
             candidate.provenance = list(set(candidate.provenance) | {existing_unit.id})
             importance = merge_importance_max(
@@ -1065,6 +1231,9 @@ class OrchestratingEvolver(Evolver):
             old_end = aware_utc(existing_unit.temporal.t_invalid)
             existing_unit.temporal.t_invalid = min(boundary, old_end) if old_end else boundary
             self._index.update([existing_unit])
+            if batch_state is not None:
+                batch_state.record_peer(candidate)
+                batch_state.record_peer(existing_unit)
             result.created_units[:] = [
                 existing_unit if unit.scope == existing_unit.scope and unit.id == existing_unit.id
                 else unit for unit in result.created_units
@@ -1117,11 +1286,99 @@ class OrchestratingEvolver(Evolver):
         self._read_domain = domain
         return domain
 
+    def _load_latest_target(
+        self,
+        target: MemoryUnit,
+        batch_state: _BatchPersistState | None,
+    ) -> MemoryUnit | None:
+        if batch_state is not None:
+            buffered = batch_state.get_latest(target)
+            if buffered is not None:
+                return buffered
+        fresh = self._domain.get(target.scope, [target.id])
+        return fresh[0] if fresh else None
+
+    def _queue_or_build_candidate(
+        self,
+        candidate: MemoryUnit,
+        result: EvolveResult,
+        batch_state: _BatchPersistState | None,
+    ) -> MemoryUnit:
+        if batch_state is not None:
+            if batch_state.can_buffer_add(candidate):
+                return batch_state.add_pending(candidate, candidate.provenance)
+            # 已存在重试或同批重复 ID：先刷出缓冲纯 ADD，再走原单条幂等构建路径
+            self._flush_pending_adds(batch_state, result)
+        built = self._build_candidate(candidate)
+        if batch_state is not None:
+            batch_state.record_peer(built)
+        return built
+
+    def _prefetch_existing_units(
+        self, candidates: list[MemoryUnit]
+    ) -> dict[_UnitKey, MemoryUnit]:
+        """进入合批写循环前按 scope 批量预读候选 ID 真源快照，提前暴露冲突并保留真源状态。"""
+        if not candidates:
+            return {}
+        scoped_ids: dict[tuple[str, str, str, str, str], tuple[Scope, list[str]]] = {}
+        for unit in candidates:
+            scope = unit.scope
+            skey = (scope.org, scope.space, scope.user, scope.agent, scope.session)
+            if skey not in scoped_ids:
+                scoped_ids[skey] = (scope, [])
+            scoped_ids[skey][1].append(unit.id)
+        snapshot: dict[_UnitKey, MemoryUnit] = {}
+        for scope, ids in scoped_ids.values():
+            unique_ids = list(dict.fromkeys(ids))
+            for stored in self._domain.get(scope, unique_ids):
+                snapshot[_unit_key(stored)] = stored
+        return snapshot
+
+    def _flush_pending_adds(
+        self,
+        batch_state: _BatchPersistState,
+        result: EvolveResult,
+    ) -> None:
+        """刷出批内缓冲的全新纯 ADD，按逐条回执记来源并裁剪未落盘项。"""
+        flush_batch_persist_state(
+            batch_state,
+            result,
+            self._index,
+            mark_persist_started=_mark_persist_started,
+            record_source=_record_source,
+        )
+
+    def _recheck_with_batch_state(
+        self,
+        candidate: MemoryUnit,
+        batch_state: _BatchPersistState,
+    ) -> tuple[DedupDecision, MemoryUnit | None, float] | None:
+        """合批内存复核（无 peer 命中或异常返回 None，保留原 ADD 及低分日志上下文）。"""
+        try:
+            merged_hits = batch_state.merge_recheck_hits(candidate)
+            if merged_hits is None:
+                return None
+            return self._recheck_from_hits(candidate, merged_hits)
+        except Exception as exc:
+            logger.warning("Evolver batch recheck failed: %s", type(exc).__name__)
+            return None
+
     def _recheck_candidate(
         self, candidate: MemoryUnit
     ) -> tuple[DedupDecision, MemoryUnit | None, float]:
         try:
             return self._dedup_single(candidate)
+        except Exception as exc:
+            logger.warning("Evolver batch recheck failed: %s", type(exc).__name__)
+            return DedupDecision.ADD, None, 0.0
+
+    def _recheck_from_hits(
+        self,
+        candidate: MemoryUnit,
+        hit_units: list[tuple[MemoryUnit, float]],
+    ) -> tuple[DedupDecision, MemoryUnit | None, float]:
+        try:
+            return self._decide_from_hits(candidate, hit_units)
         except Exception as exc:
             logger.warning("Evolver batch recheck failed: %s", type(exc).__name__)
             return DedupDecision.ADD, None, 0.0
@@ -1149,19 +1406,20 @@ class OrchestratingEvolver(Evolver):
     def _dedup_single(
         self, candidate: MemoryUnit
     ) -> tuple[DedupDecision, MemoryUnit | None, float]:
-        """单条候选的去重判定：Dedup.recall → 阈值短路 → LLM 语义判定。
-
-        返回 (decision, selected_existing_unit, selected_similarity_score)。
-        召回 + min 阈值过滤 + 加载 + 聚合取 max 全在 recaller 内完成；本方法做
-        high/medium 阈值短路与 LLM 判定。阈值判断使用最高命中的分数；LLM 选择
-        其他目标时，返回该目标自身在本次召回中的分数。
-        """
-        # Step A+B: 召回已有相似记忆（已滤自身、已按 min_similarity 过滤、已聚合取 max）
+        """单条候选的去重判定：Dedup.recall → 阈值短路 → LLM 语义判定。"""
         hit_units: list[tuple[MemoryUnit, float]] = [
             (unit, score)
             for unit, score in self._dedup.recall(candidate)
             if not is_dedup_isolated(candidate, unit)
         ]
+        return self._decide_from_hits(candidate, hit_units)
+
+    def _decide_from_hits(
+        self,
+        candidate: MemoryUnit,
+        hit_units: list[tuple[MemoryUnit, float]],
+    ) -> tuple[DedupDecision, MemoryUnit | None, float]:
+        """基于已过滤召回结果做 high/medium 阈值短路与 LLM 语义判定。"""
         if not hit_units:
             logger.debug("Evolver._dedup_single: no hits for candidate %s → ADD", candidate.id[:8])
             return (DedupDecision.ADD, None, 0.0)
@@ -1694,17 +1952,26 @@ class OrchestratingEvolver(Evolver):
         return recent
 
     def _related_memories(self, units: list[MemoryUnit]) -> list[MemoryUnit]:
-        """用 dedup.recall 召回相关记忆（复用去重向量空间，返回完整 MemoryUnit + score）。
+        """用 dedup 召回相关记忆（复用去重向量空间，返回完整 MemoryUnit + score）。
 
-        对本轮每个 unit 调一次 dedup.recall（它已滤自身、滤非 ACTIVE、按 min_similarity
-        过滤、聚合取 max），合并去重后取 top-N。dedup.recall 内部异常吞掉返回空，不阻断。
+        单条走 ``dedup.recall``；多条（如 ``batch_add`` 合并抽取）且 ``dedup`` 声明支持
+        批量召回时统一走 ``_recall_dedup_batch`` 合批 embed 与 KV ``mget``，合并去重后取
+        top-N。异常吞掉返回空，不阻断。
 
         ``related_memories_top_k`` 取 0 时整步跳过（不调去重召回）——经验 profile
         的取法：经验的去重召回由去重判定自己做，上下文不收集相关记忆（§2.2）。
         """
-        if self._related_memories_top_k <= 0:
+        if self._related_memories_top_k <= 0 or not units:
             return []
         seen: dict[str, MemoryUnit] = {}
+        if len(units) > 1 and self._dedup_supports_batch():
+            for hits in self._recall_dedup_batch(units):
+                for hit_unit, _score in hits:
+                    if hit_unit.id not in seen:
+                        seen[hit_unit.id] = hit_unit
+                    if len(seen) >= self._related_memories_top_k:
+                        return list(seen.values())[: self._related_memories_top_k]
+            return list(seen.values())[: self._related_memories_top_k]
         for unit in units:
             try:
                 hits = self._dedup.recall(unit)

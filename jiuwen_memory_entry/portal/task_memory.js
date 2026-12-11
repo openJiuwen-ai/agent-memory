@@ -44,7 +44,7 @@
   const headingText = (tag, key) => node(tag, text(key));
   const region = (cls, tag = 'div') => node(tag, undefined, cls);
   const state = {
-    active:false, task:null, state:'all', homeQuery:'', detailQuery:'', mode:'graph',
+    active:false, task:null, taskSpace:'', state:'all', homeQuery:'', detailQuery:'', mode:'graph',
     source:null, overlay:null, selected:null, revision:0, drawerRevision:0, searchRecords:false,
     listCursor:{}, detailCursor:null, filterTimer:null,
   };
@@ -130,7 +130,7 @@
       highlight(description, task.description, state.homeQuery);
       info.append(description);
     }
-    card.append(info, button(text('view'), () => openTask(task.task_id)));
+    card.append(info, button(text('view'), () => openTask(task)));
     return card;
   }
 
@@ -258,7 +258,7 @@
       if (!limited && state.searchRecords && data.status_counts !== null) {
         homeResults.append(node('p', () => `${text('records')()} ${data.record_hits.count}`));
         catalogPage(homeResults, data.record_hits, 'record_cursor', item => recordCard(
-          item, state.homeQuery, () => openTask(item.task_id, item.record_key),
+          item, state.homeQuery, () => openTask(item, item.record_key),
           {taskTitle:item.task_title || text('unnamed')()},
         ));
       }
@@ -269,7 +269,8 @@
 
   function openTask(task, recordKey) {
     clearTimeout(state.filterTimer);
-    state.task = task;
+    state.task = task.task_id;
+    state.taskSpace = task.space || '';
     state.source = null;
     state.detailQuery = '';
     state.detailCursor = null;
@@ -283,6 +284,7 @@
     graphObserver.disconnect();
     closeDrawer(false);
     state.task = null;
+    state.taskSpace = '';
     renderHome();
     homeInput.focus();
   }
@@ -364,6 +366,7 @@
 
   function recordParams() {
     const args = {task_id:state.task, order:state.mode, query:state.detailQuery};
+    if (state.taskSpace) args.space = state.taskSpace;
     if (state.source !== null) args.source_key = state.source;
     return args;
   }
@@ -601,7 +604,10 @@
     markSelection();
     showDrawer('memoryDetail', from && (() => openSource(from.source, from.trigger, from.cursor, key)));
     try {
-      const item = await request('task_memory_record', {task_id:task, record_key:key});
+      const item = await request('task_memory_record', {
+        task_id:task, record_key:key,
+        ...(state.taskSpace ? {space:state.taskSpace} : {}),
+      });
       if (revision !== state.drawerRevision || state.task !== task) return;
       const meta = region('task-metadata');
       meta.append(sourceLabel(item.source), node('span', () => `${text('saved')()}: ${date(item.ingested_at)()}`));

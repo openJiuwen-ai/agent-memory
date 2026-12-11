@@ -15,11 +15,13 @@ import sys
 import threading
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 import jiuwen_memory.common.lock.lock_impl  # noqa: F401  触发自注册
 from jiuwen_memory.common.errors import BackendError, ValidationError
+from jiuwen_memory.common.ingest_cancellation import IngestCancelled
 from jiuwen_memory.common.lock import (
     KEY_PREFIX,
     LockHandle,
@@ -31,6 +33,7 @@ from jiuwen_memory.common.lock.lock_impl.in_memory_lock import InMemoryLockProvi
 from jiuwen_memory.common.lock.lock_impl.redis_lock import _RELEASE_LUA, RedisLockProvider
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.config import AssemblyContext
+from jiuwen_memory.control.engine_impl.dreaming_registry import DreamingRegistry
 from tests.unit.common.fixtures import LockTestClock
 
 pytestmark = pytest.mark.unit
@@ -458,6 +461,9 @@ class _FakeRedis:
     def register_script(self, source: str) -> _FakeScript:
         return _FakeScript(self, source)
 
+    async def aclose(self) -> None:
+        pass
+
     async def ping(self) -> bool:
         self.pinged = True
         return True
@@ -653,8 +659,6 @@ def test_mutex_scope_defaults_process_redis_cross_instance() -> None:
 
 def test_in_memory_lock_atomic_across_event_loops() -> None:
     """同步 add 每次 asyncio.run 新建事件循环，HTTP 又是多线程：CAS 必须真正互斥。"""
-    from concurrent.futures import ThreadPoolExecutor
-
     provider = InMemoryLockProvider(lease_ms=30_000, wait_timeout_ms=0)
     barrier = threading.Barrier(8)
 
@@ -682,3 +686,336 @@ def test_defaults_declare_memory_lock() -> None:
     assert config["lock"]["default"]["target"] == "memory", (
         "基线必须显式声明 memory 锁；写入链路不在代码里兜底"
     )
+
+
+@pytest.fixture
+def loop_bound_redis(monkeypatch):
+    """Model redis-py loop affinity with a shared Redis keyspace across connections."""
+    clients = []
+    store = {}
+
+    class LoopBoundRedis(_FakeRedis):
+        def __init__(self):
+            super().__init__()
+            self.store = store
+            self.loop = None
+            self.closed = False
+            self.registered_scripts = []
+
+        def _check_open(self):
+            assert not self.closed, "Redis operation used a closed client"
+            loop = asyncio.get_running_loop()
+            if self.loop is None:
+                self.loop = loop
+            assert loop is self.loop, "Redis connection reused across loops"
+
+        async def set(self, *args, **kwargs):
+            self._check_open()
+            return await super().set(*args, **kwargs)
+
+        def register_script(self, source):
+            self.registered_scripts.append(source)
+            script = super().register_script(source)
+
+            async def run(*, keys, args, client=None):
+                self._check_open()
+                return await script(keys, args, client=client)
+
+            return run
+
+        async def ping(self):
+            self._check_open()
+            return await super().ping()
+
+        async def aclose(self):
+            self._check_open()
+            self.closed = True
+            await super().aclose()
+
+    def from_url(*args, **kwargs):
+        client = LoopBoundRedis()
+        clients.append(client)
+        return client
+
+    module = types.ModuleType("redis")
+    module.asyncio = types.SimpleNamespace(Redis=types.SimpleNamespace(from_url=from_url))
+    monkeypatch.setitem(sys.modules, "redis", module)
+    return RedisLockProvider(url="redis://localhost"), clients, store
+
+
+def test_redis_guards_finish_before_their_request_loop_closes(loop_bound_redis) -> None:
+    """模拟 HTTP 连续 asyncio.run；连接与关闭必须都属于创建连接的循环。"""
+    provider, clients, store = loop_bound_redis
+
+    async def request():
+        async with provider.guard(_SCOPE, "write", wait_timeout_ms=0) as handle:
+            assert await provider.renew(handle), "the active request must be able to renew"
+
+    asyncio.run(request())
+    asyncio.run(request())
+    assert not store, "either request left its lock behind"
+    assert all(client.closed for client in clients), "request left an open Redis connection"
+
+
+def test_redis_reuses_script_wrappers_only_within_their_pool(loop_bound_redis) -> None:
+    provider, clients, store = loop_bound_redis
+
+    async def run_writes():
+        await provider.open_connection()
+        try:
+            for _ in range(2):
+                async with provider.guard(_SCOPE, "write", auto_renew=False) as handle:
+                    assert await provider.renew(handle), "each write must be able to renew its lock"
+                assert not store, "each write must release its lock"
+        finally:
+            await provider.close_connection()
+
+    asyncio.run(run_writes())
+    asyncio.run(run_writes())
+
+    assert len(clients) == 2
+    for client in clients:
+        assert len(client.calls) == 4
+        assert len(client.registered_scripts) == len(set(client.registered_scripts)) == 2, (
+            "each pool must register its renew and release wrappers once"
+        )
+
+
+def test_redis_overlapping_guards_keep_pool_until_last_release(loop_bound_redis) -> None:
+    provider, clients, store = loop_bound_redis
+
+    async def requests():
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def overlapping_request():
+            async with provider.guard(_SCOPE, "second") as handle:
+                entered.set()
+                await finish.wait()
+                assert await provider.renew(handle), "remaining guard must still own its token"
+
+        async with provider.guard(_SCOPE, "first"):
+            task = asyncio.create_task(overlapping_request())
+            await asyncio.wait_for(entered.wait(), timeout=2)
+        try:
+            assert len(clients) == 1 and not clients[0].closed, "peer still holds a guard"
+        finally:
+            finish.set()
+            await task
+
+    asyncio.run(requests())
+    assert not store and clients[0].closed, "both guards must release before the pool closes"
+
+
+def test_dreaming_keeper_reuses_pool_and_closes_it_on_shutdown(
+    loop_bound_redis, monkeypatch
+) -> None:
+    provider, clients, store = loop_bound_redis
+    registry = DreamingRegistry(None, lock=provider)
+    renewals = threading.Semaphore(0)
+    renew = provider.renew
+
+    async def observe_renewal(handle, *, lease_ms=None):
+        result = await renew(handle, lease_ms=lease_ms)
+        if result:
+            renewals.release()
+        return result
+
+    monkeypatch.setattr(provider, "renew", observe_renewal)
+    try:
+        assert registry.acquire_instance_lock(ttl_seconds=1.5)
+        for _ in range(2):
+            assert renewals.acquire(timeout=5), "Dreaming did not renew the instance lock"
+        assert registry.owns_instance_lock
+
+        assert len(clients) == 1 and not clients[0].closed, (
+            "Dreaming must keep one connection pool across acquires and renewals"
+        )
+
+        async def request():
+            async with provider.guard(_SCOPE, "write"):
+                pass
+
+        asyncio.run(request())
+        assert len(clients) == 2 and clients[1].closed, (
+            "the same provider's temporary request loop must close its own pool"
+        )
+        assert not clients[0].closed, "the request must leave the Dreaming pool open"
+    finally:
+        registry.release_instance_lock()
+
+    assert len(clients) == 2 and all(client.closed for client in clients)
+    assert not store, "Dreaming shutdown must also release its lease"
+
+
+@pytest.mark.parametrize("precreate", [False, True], ids=["async-client", "sync-precreated"])
+def test_redis_raw_client_closes_only_on_its_owner_loop(loop_bound_redis, precreate) -> None:
+    provider, clients, _ = loop_bound_redis
+    precreated = provider.client if precreate else None
+
+    with asyncio.Runner() as owner, asyncio.Runner() as peer:
+        async def open_raw():
+            raw = provider.client
+            await raw.ping()
+            return raw
+
+        async def use_and_close_peer_pool():
+            await provider.open_connection()
+            await provider.health()
+            await provider.close_connection()
+            with pytest.raises(BackendError, match="different event loop"):
+                _ = provider.client
+
+        raw = owner.run(open_raw())
+        if precreate:
+            assert raw is precreated
+        try:
+            peer.run(use_and_close_peer_pool())
+            assert len(clients) == 2 and clients[1].closed
+            assert not raw.closed
+            owner.run(raw.ping())
+        finally:
+            owner.run(provider.close_connection())
+        assert raw.closed
+
+
+async def _fail_to_close(self):
+    raise TimeoutError("connection teardown timed out")
+
+
+@pytest.mark.parametrize("close_fails", [False, True], ids=["clean-close", "failed-close"])
+@pytest.mark.parametrize("error_type", [LockTimeoutError, IngestCancelled, ValueError])
+def test_redis_guard_keeps_original_exception(
+    loop_bound_redis, monkeypatch, caplog, close_fails, error_type
+) -> None:
+    provider, clients, store = loop_bound_redis
+    key = provider.build_key(_SCOPE, "write")
+
+    if close_fails:
+        monkeypatch.setattr(_FakeRedis, "aclose", _fail_to_close)
+
+    async def request():
+        async with provider.guard(_SCOPE, "write", wait_timeout_ms=0):
+            assert error_type is not LockTimeoutError, "entered critical section without the lock"
+            raise error_type("critical section stopped")
+
+    if error_type is LockTimeoutError:
+        store[key] = "held-by-peer"
+
+    with pytest.raises(error_type):
+        asyncio.run(request())
+
+    assert len(clients) == 1 and clients[0].closed
+    assert store == ({key: "held-by-peer"} if error_type is LockTimeoutError else {})
+    assert ("auto-close failed" in caplog.text) is close_fails
+
+
+def test_redis_auto_close_error_preserves_acquired_handle(loop_bound_redis, monkeypatch) -> None:
+    provider, clients, store = loop_bound_redis
+
+    monkeypatch.setattr(_FakeRedis, "aclose", _fail_to_close)
+
+    async def request():
+        handle = await provider.acquire(_SCOPE, "write", wait_timeout_ms=0)
+        assert store[handle.key] == handle.token
+        await provider.release(handle)
+
+    asyncio.run(request())
+    assert len(clients) == 2 and all(client.closed for client in clients)
+    assert not store
+
+
+def test_redis_explicit_close_reports_failure(loop_bound_redis, monkeypatch) -> None:
+    provider, clients, _ = loop_bound_redis
+
+    monkeypatch.setattr(_FakeRedis, "aclose", _fail_to_close)
+
+    async def owner():
+        await provider.open_connection()
+        with pytest.raises(BackendError, match="redis lock close"):
+            await provider.close_connection()
+
+    asyncio.run(owner())
+    assert len(clients) == 1 and clients[0].closed
+
+
+def test_redis_auto_close_preserves_task_cancellation(loop_bound_redis, monkeypatch) -> None:
+    provider, _, _ = loop_bound_redis
+
+    async def cancel_close(self):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(_FakeRedis, "aclose", cancel_close)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(provider.health())
+
+
+def test_redis_open_and_close_during_borrow(loop_bound_redis) -> None:
+    provider, clients, store = loop_bound_redis
+
+    async def request():
+        async with provider.guard(_SCOPE, "write"):
+            await provider.open_connection()
+            await provider.open_connection()
+            assert len(clients) == 1
+        assert not clients[0].closed, "explicit opening must retain the borrowed pool"
+
+        async with provider.guard(_SCOPE, "write") as handle:
+            await provider.close_connection()
+            await provider.close_connection()
+            assert not clients[0].closed, "close must wait for the active borrower"
+            assert await provider.renew(handle)
+        assert len(clients) == 1 and clients[0].closed
+
+    asyncio.run(request())
+    assert not store
+
+
+def test_redis_concurrent_request_loops_use_distinct_pools(loop_bound_redis) -> None:
+    provider, clients, store = loop_bound_redis
+    both_inside = threading.Barrier(2)
+
+    def run_request(name):
+        async def request():
+            async with provider.guard(_SCOPE, name) as handle:
+                await provider.health()
+                both_inside.wait(timeout=5)
+                assert await provider.renew(handle)
+
+        asyncio.run(request())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run_request, ("first", "second")))
+    assert len(clients) == 2 and len({client.loop for client in clients}) == 2
+    assert all(client.closed for client in clients) and not store
+
+
+@pytest.mark.parametrize("error_type", [LockTimeoutError, BackendError])
+def test_dreaming_retry_reuses_keeper_pool(loop_bound_redis, monkeypatch, error_type) -> None:
+    provider, clients, store = loop_bound_redis
+    registry = DreamingRegistry(None, lock=provider)
+    original_set = _FakeRedis.set
+    attempts = []
+
+    async def fail_first_set(self, *args, **kwargs):
+        attempts.append(self)
+        if len(attempts) == 1:
+            if error_type is BackendError:
+                raise ConnectionError("Redis unavailable")
+            return None
+        return await original_set(self, *args, **kwargs)
+
+    monkeypatch.setattr(_FakeRedis, "set", fail_first_set)
+    try:
+        if error_type is BackendError:
+            with pytest.raises(BackendError, match="Redis unavailable"):
+                registry.acquire_instance_lock()
+        else:
+            assert not registry.acquire_instance_lock()
+        assert len(clients) == 1 and not clients[0].closed
+        assert registry.acquire_instance_lock()
+        assert attempts == [clients[0], clients[0]]
+    finally:
+        registry.release_instance_lock()
+    assert len(clients) == 1 and clients[0].closed
+    assert not store

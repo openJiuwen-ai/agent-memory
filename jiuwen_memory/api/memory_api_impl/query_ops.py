@@ -20,6 +20,7 @@ from jiuwen_memory.api.collective import (
     select_collective_coordinates,
 )
 from jiuwen_memory.api.personal_memory import (
+    PERSONAL_OPERATOR_VIEW,
     PERSONAL_PROJECT_SPACE,
     PersonalScopeBinding,
     personal_scope_binding,
@@ -803,9 +804,10 @@ class QueryOpsMixin:
             security, _TrustedRequestTarget(Action.READ, "personal_scope_discovery", identity)
         )
         principal.require_principal(identity)
+        operator_view = security.attributes.get(PERSONAL_OPERATOR_VIEW) == "true"
         eligible: list[PersonalScopeBinding] = []
         for scope in self._queries.candidate_scopes():
-            binding = personal_scope_binding(identity, scope)
+            binding = personal_scope_binding(identity, scope, operator_view=operator_view)
             if binding is not None:
                 eligible.append(deepcopy(binding))
         return eligible

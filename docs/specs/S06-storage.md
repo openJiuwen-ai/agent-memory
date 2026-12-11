@@ -5,9 +5,9 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-11 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
-| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
+| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
 ## Markdown 块更新契约
 
 领域存储通过 `profile_unavailable_reason` 声明画像能力，空字符串表示可用。`profile_snapshot` 和 `publish_profile` 对目标用户分别执行 GET 和 UPDATE，迁移旧文件同样要求 UPDATE。`profile_input_window` 和 `profile_inputs` 按 GET 授权，读取正文还需逐来源范围授权。所有操作继承认证主体的 `StorageAccessContext`。
@@ -466,6 +466,9 @@ AAD 版本当前为 `1`，绑定 `scope(org/space/user/agent/session)`、KV `key
 | `get` | `(scope, ids: list[str]) -> list[VectorRecord]` | 在 scope 内按 id 点查向量行；缺失的 id 从结果中省略 |
 | `search` | `(scope, query: VectorQuery) -> list[ScoredID]` | 在 scope 内做 ANN 近邻检索，按相似度返回 top-k |
 | `recall` | `(scope, query: VectorQuery, output_fields: list[str]\|None=None) -> list[ScoredHit]` | 在 scope 内做 ANN 近邻检索，并按需在同一次请求内回带命中行 payload（当前仅认 `metadata`）；**可选能力**，基类默认抛 `NotImplementedError`，子类按需 override；未实现时调用方回退 `search + get` |
+| `similarity_metric` | `() -> str \| None` | 返回 `search` 分数的标准化小写相似度度量名（`"cosine"` / `"ip"` / `None`，供去重内存同批 peer 复核判断）；基类默认返回 `None`，具体后端须在 `vector_impl/` 中显式覆写；经 manager 代理视为只读元信息，不触发 `ADMIN` 授权 |
+
+原生多向量批量检索不扩入 `VectorStore` 基类方法表，而是作为 F09 `StoreCapability.BATCH_SEARCH` 可选能力与 `BatchSearchableVectorStore(Protocol)`（`search_batch(scope, queries: list[VectorQuery]) -> list[list[ScoredID]]`）维护：仅具备原生多向量批查的后端（如 Milvus）及全分片/全预装实例支持的透传包装层声明该能力并实现 `search_batch`（`RoutingVectorStore` 按全部预装实例交集在构造期固定能力集合，遵循 S09 §6）；调用方按 `StoreCapability.BATCH_SEARCH in capabilities_of(store)` 判断并经 `resolve_search_batch(store)` 解析（兼容动态代理与 Python 3.12+），不支持时回落逐条 `search`。经 `CompositeStoreManager` 授权代理包装时，声明 `BATCH_SEARCH` 的向量端口通过 `_AuthorizedBatchVectorStoreProxy` 静态暴露 `search_batch()`（兼容 `inspect.getattr_static` / `Protocol` 判定）并按 `StorageAction.SEARCH` 授权，`capabilities()` 免鉴权；结果条数与请求不匹配时须抛 `BackendError`。
 
 ### GraphStore（`graph.py`）
 

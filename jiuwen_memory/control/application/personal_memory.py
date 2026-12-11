@@ -31,6 +31,8 @@ from jiuwen_memory.common.type_def.memory_filter import collective_destination_o
 from jiuwen_memory.control.types import MemoryListResult
 from jiuwen_memory.retrieval.types import RetrievalResult, RetrievedItem
 
+from .source_attribution import memory_source, with_memory_source
+
 
 @dataclass(frozen=True)
 class LocatedHit:
@@ -83,11 +85,6 @@ def _project(unit: MemoryUnit) -> str:
     coords = metadata.get("coords")
     value = coords.get("project") if isinstance(coords, dict) else None
     return value if isinstance(value, str) else ""
-
-
-def memory_source(unit: MemoryUnit) -> str:
-    source = unit.system_metadata.get("source_app")
-    return source if isinstance(source, str) and source else ""
 
 
 def _memory_class(unit: MemoryUnit) -> str:
@@ -190,7 +187,7 @@ def list_personal(
             raise ConflictError(message="personal list could not obtain a complete scope snapshot")
         if any(scope_key(unit.scope) != key for unit in page.items):
             raise ValidationError("personal list item does not match its source scope")
-        units.extend(page.items)
+        units.extend(with_memory_source(unit) for unit in page.items)
     units.sort(key=lambda unit: (scope_key(unit.scope), unit.id))
     identities = [(scope_key(unit.scope), unit.id) for unit in units]
     if len(set(identities)) != len(identities):
@@ -244,7 +241,7 @@ def list_personal(
         state_filter = FilterClause("lifecycle", value=lifecycle)
         units = [unit for unit in units if matches_memory_unit(unit, state_filter)]
     # token 仅对列表的身份与来源作变更检测；具体内容读取仍使用同次授权结果。
-    token_data = [(scope_key(unit.scope), unit.id, unit.system_metadata.get("source_app"))
+    token_data = [(scope_key(unit.scope), unit.id, memory_source(unit))
                   for unit in units]
     token = hashlib.sha256(json.dumps(token_data, ensure_ascii=False).encode()).hexdigest()
     if snapshot is not None and snapshot != token:
@@ -279,7 +276,7 @@ def search_personal(
                 or not math.isfinite(item.score)
             ):
                 raise ValidationError("personal search returned a non-finite score")
-            unit = authorize_hit(scope, item.unit_id)
+            unit = with_memory_source(authorize_hit(scope, item.unit_id))
             if scope_key(unit.scope) != key or unit.id != item.unit_id:
                 raise ValidationError("personal search result does not match its source")
             # 返回内容和元数据仅取刚完成授权的真源快照；披露器可以重塑文本，
