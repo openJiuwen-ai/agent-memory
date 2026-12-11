@@ -1,0 +1,16 @@
+# 合并到已有 memory_api 配置，设置 FULLTEXT_DSN。默认 MySQL，MariaDB 请设 FULLTEXT_TARGET=mariadb。
+# 先执行对应的 scripts/{mysql,mariadb}_fulltext_schema.sql。
+memory_api:
+  fulltext_store:
+    default:
+      target: &dialect "${FULLTEXT_TARGET:-mysql}"
+      params: &fulltext
+        dsn: "${FULLTEXT_DSN}"
+        table: agent_memory_fulltext
+        auto_create_schema: false
+    layers_l0:
+      target: *dialect
+      params: {<<: *fulltext, table: agent_memory_fulltext_l0}
+    layers_l1:
+      target: *dialect
+      params: {<<: *fulltext, table: agent_memory_fulltext_l1}
