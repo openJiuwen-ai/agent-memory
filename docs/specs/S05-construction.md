@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-12-14 |
+| 最近一次修订日期 | 2026-12-15 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
 | 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/construction/F19-dedup-batch-vector-search-and-build.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
@@ -25,6 +25,7 @@
   三者不得互相兜底。只有双方有时区且不在未来的消息时间才可排序；同刻或缺失时保守 ADD。
 - UPDATE 成功合并较新候选时，正文与 `t_message` 一并持久化，后者推进为该候选的消息时间
   （归一到 UTC），用于后续陈述排序；`t_event` 与已有有效期不随之改变。
+- 文本抽取的仅日期事件按部署本地零点换算为 UTC；带时分秒的结果沿用原时刻解析规则。
 - 旧 SUPERSEDE 候选落盘并退出当前态，existing 不变；旧 UPDATE 候选独立保留，禁止旧值合并覆盖。
   不相交或非法有效期不自动截断，不从消息时间回填 t_valid，不重建缺乏事实生效依据的业务历史。
 - 反向失效的候选同时计入 created_ids/created_units 和 superseded_ids；后者表示本次被标为
@@ -43,7 +44,9 @@
   直接构造 Evolver 也执行相同绑定校验，不允许显式注入绕过；已声明读接口时应省略
   domain_store，或直接注入 builder 返回的同一接口实例。相同 KV 不代表门面的编码、文档模式
   和授权语义等价，因此不据此放宽校验。
-- 抽取日期依据逐来源确定：显式 observation_date、aware t_message 的当地日期、当前 UTC 日期。
+- 普通文本与实体属性的提示词和相对日期校验按同一规则逐来源确定参考日：优先使用显式 observation_date；非零偏移的 t_message 保留来源日期，
+  零偏移消息按该时刻换算部署本地日期；缺失或无时区消息使用当前部署本地日期。
+- 日精度实体属性保留 DAY，t_event 和区间起点使用本地零点，排他终点使用次日本地零点，分别换算为 UTC。
   不允许整批借用首条消息的日期。调用方不传消息时间时，不承诺自动解决陈述乱序。
   自定义 prompts.extract 应按各来源旁的 observation_date 解析相对时间，不能假定
   首个 observation_date 是整批共享日期；来源 ID 与日期一一对应。
