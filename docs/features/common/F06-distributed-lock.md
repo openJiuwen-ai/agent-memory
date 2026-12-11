@@ -96,6 +96,8 @@ class LockProvider(ABC):
         """acquire / 自动续期 / release 的组合，推荐入口。"""
 
     async def health(self) -> None: ...
+    async def open_connection(self) -> None: ...
+    async def close_connection(self) -> None: ...
 
     # 后端原语，由各实现提供
     @abstractmethod
@@ -140,6 +142,10 @@ end
 
 **续期**：同构 Lua，`PEXPIRE` 替换 `DEL`。返回 0 表示已失去持有权。
 
+释放和续期各自在池内按需缓存 redis-py 的脚本对象，随池释放。注册脚本时在客户端构造
+对象并计算 SHA。执行时先发 `EVALSHA`，Redis 返回 `NOSCRIPT` 时才发 `SCRIPT LOAD`
+并重试。缓存脚本对象减少客户端开销，Redis 清空脚本缓存后仍可自动恢复。
+
 **竞争等待**：有界。默认 `wait_timeout_ms = 10000`，退避初值 20ms、系数 1.6、上限 200ms、
 全抖动。超时抛 `LockTimeoutError`，不无限自旋。
 
@@ -157,7 +163,32 @@ False 时置位 `handle.lost` 并终止续期循环。持有者可在临界区�
 旁路。与 F03-storage-ssl 的处置一致。
 
 **客户端**：`redis.asyncio.Redis.from_url`。`redis>=5` 已在 `pyproject.toml` 的 `deploy`
-extra 中声明，无新增依赖。与 redis KV 后端各自持有连接池，互不复用。
+extra 中声明。锁和 KV 使用独立连接池。同一个写锁 provider 会服务多个 HTTP 请求；
+同步入口为每次请求新建事件循环，redis-py 的连接只能在首次 I/O 所在的循环使用。
+provider 按循环借用连接池。一次 `guard` 覆盖获取、续期和释放。同一循环上重叠的操作共用
+该池；单独调用 `acquire`、`release`、`renew` 或 `health` 时，借用覆盖这次调用。
+无显式保留时，最后一个借用者退出即关池，无论循环是否继续运行。下次独立操作会重新建连，
+TLS 下也会重新握手。临时循环在关池后便可由 `asyncio.run()` 安全销毁。
+自动关池的普通异常只记告警，避免覆盖取锁结果、锁超时或临界区异常。显式关闭空闲池的错误仍返回调用方。
+直接使用 `provider.client` 时，在执行 I/O 的循环内取该属性并在同一循环关闭；其他循环可继续使用各自的锁操作连接池。
+
+各入口按实际执行锁 I/O 的循环接线。
+
+| 入口 | 锁操作所在的循环 | 连接池生命周期 |
+| --- | --- | --- |
+| HTTP 和 MCP 请求写入 | 同步 MemoryAPI 写入经 `asyncio.run()`。这两个入口的异步写入动词也由共享 `invoke_api()` 经 `asyncio.run()` 执行，MCP 在工作线程调用该入口。 | 每次独立 `guard` 用毕关池。MCP 传输宿主的启动和停机钩子运行在另一个循环上。 |
+| SDK 直接 await 异步 MemoryAPI | SDK 调用方拥有的循环。 | 持有实际写入 provider 的宿主可在开始服务前调用 `open_connection()`，待请求收尾后在同一循环的 `finally` 中调用 `close_connection()`。 |
+| 中期转长期、层级整理等周期 Job | 配置了 Redis 锁且由 `AsyncTimerScheduler` 执行时，使用调度器的后台循环。 | 当前按 `guard` 借用，空闲后关池。若接入常驻池，应由后台循环在开始处理任务前保留实际 Job 使用的 provider，停机时排空或取消任务后在同一循环关闭。 |
+| Dreaming 实例任期 | `DreamingRegistry` 独立的看守循环。 | 竞选前已调用 `open_connection()`，竞选重试、续租和释放共用该池，停机释放租约后在原循环调用 `close_connection()`。 |
+
+**测量口径**。在独立 Redis 上用同一 provider、同一循环顺序执行等量短 `guard`，每次
+显式续期一次并释放。脚本预热后，对比有无 `open_connection()` 的
+`INFO stats` 中 `total_connections_received` 增量，并用 `INFO commandstats` 的
+`cmdstat_evalsha` 和 `cmdstat_script|load` 统计脚本命令。采样端复用自己的连接。
+本机 Redis 8.10.3 / redis-py 8.2.0 下，20 次 TCP 或 TLS `guard` 均产生 40 次
+`EVALSHA` 和 0 次 `SCRIPT LOAD`。预热后保留池新增 0 条连接，未保留新增 20 条。
+清空测试实例的脚本缓存后，下一次续期和释放各加载一次。评估在线影响时，在相同并发、
+锁竞争和网络条件下比较每百次写入新增连接数及端到端写入延迟 p50/p95/p99。
 
 **TLS**：与 redis KV 后端同一套参数（`ssl_verify` / `ssl_ca_cert`）与同一套装配期校验
 （`rediss://` scheme 强制、拒绝 URL 自带 `ssl_*` 查询参数）。

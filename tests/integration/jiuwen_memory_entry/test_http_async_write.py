@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,8 @@ from typing import Any
 
 import pytest
 
+from jiuwen_memory.common.lock import LockProvider
+from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory_entry.core.dev_security import with_local_dev_security
 from jiuwen_memory_entry.core.profiles import OFFLINE, load_config
 from jiuwen_memory_entry.http_server import __main__ as http_server_module
@@ -26,7 +29,7 @@ pytestmark = pytest.mark.integration
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-@pytest.fixture(name="async_http_url", params=["in_process", "async_timer"])
+@pytest.fixture(name="async_http_url", params=[("in_process", False), ("async_timer", False)])
 def async_http_url_fixture(request, monkeypatch):
     ready: Queue[ThreadingHTTPServer] = Queue()
 
@@ -36,9 +39,14 @@ def async_http_url_fixture(request, monkeypatch):
             super().serve_forever(poll_interval=poll_interval)
 
     monkeypatch.setattr(http_server_module, "ThreadingHTTPServer", _ReadyHttpd)
-    config = load_config(
-        [OFFLINE, {"memory_api": {"scheduler": {"default": {"target": request.param}}}}]
-    )
+    scheduler, use_redis = request.param
+    memory_config = {"scheduler": {"default": {"target": scheduler}}}
+    if use_redis:
+        redis_url = os.environ.get("AGENT_MEMORY_TEST_REDIS_URL")
+        if not redis_url:
+            pytest.skip("AGENT_MEMORY_TEST_REDIS_URL is required for real Redis coverage")
+        memory_config["lock"] = {"default": {"target": "redis", "params": {"url": redis_url}}}
+    config = load_config([OFFLINE, {"memory_api": memory_config}])
     server = HttpServer.build(with_local_dev_security(config))
     with ThreadPoolExecutor(max_workers=1) as executor:
         serving = executor.submit(server.serve, "127.0.0.1", 0)
@@ -122,3 +130,21 @@ def test_real_batch_add_async_returns_persisted_outcomes(async_http_url) -> None
     assert status == 200, page
     assert page["count"] == len(written_ids)
     assert {unit["id"] for unit in page["items"]} == written_ids
+
+
+@pytest.mark.parametrize("async_http_url", [("in_process", True)], indirect=True)
+def test_real_redis_write_lock_survives_consecutive_http_requests(async_http_url) -> None:
+    from redis import Redis
+
+    scope = {"org": "local", "user": "developer"}
+    key = LockProvider.build_key(Scope(**scope), "infer_write")
+    with Redis.from_url(os.environ["AGENT_MEMORY_TEST_REDIS_URL"]) as redis:
+        for content in ("Alice prefers coffee", "Bob lives in Montreal"):
+            status, result = _post(
+                async_http_url,
+                "add",
+                {"content": content, "scope": scope, "system_metadata": {"infer": "true"}},
+            )
+            assert status == 200, result
+            assert isinstance(result, list)
+            assert not redis.exists(key), "the HTTP request left its Redis write lock behind"
