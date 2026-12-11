@@ -1,6 +1,6 @@
 # SDK Deployment
 
-Last revised: 2026-09-09
+Last revised: 2026-12-10
 
 SDK deployment means installing and assembling `jiuwen_memory` in the consumer's Python process.
 The process can call `MemoryAPI` directly or run a local HTTP service. Storage can use the default
@@ -59,13 +59,23 @@ Without a configuration, `assemble()` uses the built-in offline assembly. `Compo
 combines the in-process KV, Vector, Fulltext, and Graph Store implementations. Embedding, the LLM,
 and reranking also use default implementations with no external dependencies.
 
-```python
-from jiuwen_memory.api import Context, Scope, assemble_runtime, build_dev_authenticator, internal_context
+> Local development: DEV defaults to the `local/developer` USER identity, without automatic space creation or cross-scope write privileges. This example explicitly selects ROOT for isolated local testing only. Roles must come from the authenticator; changing business `scope` or editing a security context with `dataclasses.replace` cannot grant privileges (the latter fails provenance validation). Use trusted authentication in production.
 
-runtime = assemble_runtime()
+```python
+from jiuwen_memory.api import Context, Credentials, Scope, assemble_runtime
+
+config = {
+    "security": {
+        "default": {
+            "target": "standard",
+            "params": {"authenticator": {"target": "dev", "params": {"role": "root"}}},
+        }
+    }
+}
+runtime = assemble_runtime(config=config)
 api = runtime.api
 scope = Scope(org="demo", user="alice")
-security = internal_context(build_dev_authenticator())
+security = runtime.authenticate(Credentials())
 
 try:
     units = api.add(
@@ -89,13 +99,37 @@ finally:
 All data in this mode lives in the current process and is lost when the process exits. Docker and
 model services are not required.
 
-The example's `build_dev_authenticator()` is for in-process callers that explicitly cross the
-authentication boundary in local testing and similar scenarios; it does not validate credentials
-and returns a fixed development identity (`local/developer`, USER grade). Note that the business
-`scope` is only the operation target, not an identity: `internal_context()` derives the identity
-from the authenticator passed in, so a caller cannot decide who it is. Production applications must
-obtain `RequestSecurityContext` from a trusted authentication boundary. HTTP and CLI already use
-independent authentication boundaries and do not use this local channel.
+SDK `assemble_runtime(config=...)` accepts the inner configuration (`security`, `llm`, etc.); HTTP/CLI YAML wraps it under `memory_api:`. A no-argument `build_dev_authenticator()` still returns USER without management privileges. `create_space` requires ADMIN in the same org or ROOT; named-space writes also require the appropriate membership/grants. Roles do not replace space governance. Business `scope` is the operation target, not the caller identity.
+
+### 3.1 Enable LLM Extraction and Abstraction
+
+Configuring only `llm.default` (or an embedder) does not switch construction operators. The default `extractor.default` is `dynamic_llm`, which falls back to the `legacy` keyword extractor without a matching prompt strategy; `abstractor.default` is `concat`, which concatenates source text. Explicitly bind both operators for LLM-based EXTRACT and CONSOLIDATE in HTTP/CLI configuration:
+
+```yaml
+memory_api:
+  llm:
+    default:
+      target: openai
+      params:
+        llm_base_url: "https://your-provider.example/v1"
+        llm_model: "your-model"
+        llm_api_key: "replace-with-your-key"
+  extractor:
+    default:
+      target: llm
+      params:
+        llm: default
+  abstractor:
+    default:
+      target: llm
+      params:
+        llm: default
+```
+
+Replace the endpoint, model and key before loading this configuration; never commit real keys. For SDK calls use `assemble_runtime(config=cfg["memory_api"])`, where `cfg` is the parsed YAML above, merging the earlier `security` configuration to retain authentication.
+`llm: default` references the named LLM instance, not a model name. This retains offline storage and the default embedder; a vector database is not required.
+
+Verify model request logs and job `created_ids`, then read generated content with `get`/`search`. `SUCCEEDED` means the job finished, not that it created memories; counts depend on inputs, candidate selection, deduplication and model output. Empty results do not justify forcing generation or changing default privileges. See the [Dreaming design](../../features/construction/F13-dreaming.md).
 
 ## 4. Option Two: In-Memory Storage + Local HTTP Launcher
 
@@ -255,15 +289,23 @@ both the HTTP configuration format and its environment-variable expansion, load 
 follows:
 
 ```python
-from jiuwen_memory.api import Context, Scope, assemble_runtime, build_dev_authenticator, internal_context
+from jiuwen_memory.api import Context, Credentials, Scope, assemble_runtime
 from jiuwen_memory_entry.core.config_loader import load_layer
 
 layer = load_layer("local-real-storage.yml")
-runtime = assemble_runtime(config=layer["memory_api"])
+sdk_config = dict(layer["memory_api"])
+# Explicit local test role; production must use trusted authentication.
+sdk_config["security"] = {
+    "default": {
+        "target": "standard",
+        "params": {"authenticator": {"target": "dev", "params": {"role": "root"}}},
+    }
+}
+runtime = assemble_runtime(config=sdk_config)
 api = runtime.api
 
 scope = Scope(org="demo", user="alice")
-security = internal_context(build_dev_authenticator())
+security = runtime.authenticate(Credentials())
 try:
     api.add("A memory that must be persisted", scope, security=security)
     result = api.search("persisted memory", Context(scope), security=security, top_k=5)
