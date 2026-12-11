@@ -384,6 +384,29 @@ class DomainStore(ABC):
         新 unit_id 返回。非文档模式抛 ``ValidationError``。
         """
 
+    @abstractmethod
+    def delete_md_file(
+        self,
+        scope: Scope,
+        md_basename: str,
+        old_text: str = "",
+        item_id: str = "",
+        *,
+        project: str = "",
+        access: StorageAccessContext | None = None,
+        team: str = "",
+        collective_path: str = "",
+        profile_scopes: list[Scope] | None = None,
+    ) -> list[str]:
+        """按 md 文件 basename 删除一个记忆块，返回被删除的 active unit_id（F08）。
+
+        文档模式专用接口：写窗保护下按 ``old_text``（须唯一命中一块）或 ``item_id``
+        定位块 → ``MarkdownStore.remove_content`` 删 md 块（标题随块删除）→ 删除 shadow
+        中承载该块正文行的 active unit，shadow 失败时回写旧全文补偿。删除不保留继任
+        版本。``profile_scopes`` 是经 API 层授权的共享画像 scope 集合（仅 ``USER.md``）。
+        非文档模式抛 ``ValidationError``。
+        """
+
     def edit_shared_profile(
         self,
         scope: Scope,

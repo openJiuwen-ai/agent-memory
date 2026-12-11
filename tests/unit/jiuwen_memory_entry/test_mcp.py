@@ -132,6 +132,10 @@ TOOL_CASES: dict[str, tuple[str, dict[str, Any]]] = {
         "read_md_file",
         {"context": {"scope": SCOPE}, "md_filename": "USER.md", "line_range": [1, 2]},
     ),
+    "memory_delete_md_file": (
+        "delete_md_file", {"context": {"scope": SCOPE}, "md_filename": "USER.md",
+                           "old_text": "", "item_id": "u1"},
+    ),
     "memory_edit_md_file": (
         "edit_md_file",
         {

@@ -1,5 +1,7 @@
 # Agent Memory Storage（存储层）
 
+`delete_md_file` 仅删除可在授权 Scope 内定位到 active shadow 的完整块；按 ID 删除时用标题消除重复正文歧义，无法唯一定位则拒绝。多行块清理其全部关联单元。
+
 **规约文档**：[S06-storage.md](../../docs/specs/S06-storage.md)
 
 > 本文档只记录相对稳定的模块本地规约（职责边界、行为铁律、本地约束）。特性设计与方案取舍记录在 `docs/features/` 下。
