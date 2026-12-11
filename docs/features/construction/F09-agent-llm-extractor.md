@@ -484,7 +484,7 @@ Output schema:
 **数据通路**（零新增数据结构，全程复用既有通道）：
 
 1. LLM 输出 `memory_class`（及 `project_fact` / `is_credential`）→ `AgentLlmExtractor` 子类覆写 `build_candidates` / `_candidate_metadata` 完成跨项目坐标与凭据标记收口后交由基类 `build_candidates` 封装进 `ExtractionCandidate.metadata`（`llm_extractor.py`，基类**纯搬运不校验值域**——`llm` 基线 prompt 不输出该字段，恒空即零影响）；
-2. `_build_units` 的 `system_metadata = inherited_system_metadata([source]) | {...} | c.metadata`——candidate.metadata 直接并入派生 unit 的 `system_metadata[MEMORY_CLASS_KEY]`；
+2. 构建派生单元前，在整批通过校验的候选中检查凭据标签冲突（见安全总纲 F04 §11.1）。普通候选按来源、归一化正文和有效类别去重。类别优先取候选声明，缺失时沿用来源类别，最终缺失或非法时按长期记忆处理。同文的普通当日记录、长期事实和画像各自保留，同类重复项保留首条。
 3. `AgentLlmExtractor.extract` 覆写做**值域与层级收口**：合法三类保留；非法值 warning 留痕后兜底 `long_term_memory`；缺失静默兜底（procedural 汇总路径的 prompt 未要求输出该字段，同落默认类）；`user_profile` 与 `is_credential="true"` 条目标成 episodic 时同处收口为 semantic，procedural 不动（避免在按 tier 隔离的去重里与同批事件碰撞判重）；
 4. 文档模式落盘：`MEMORY_CLASS_KEY` 本就是 md 分流键，`_PATH_MAP` 以三类新名为键（收敛后单一命名口径，旧三类名已从 `_PATH_MAP` 移除，F08 §决策二）。
 
