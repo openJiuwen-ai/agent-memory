@@ -140,7 +140,8 @@
 | `F09` | [F09-logical-sharding](storage/F09-logical-sharding.md) | 逻辑分片（shard）——分片逻辑由 storage 统一管理，写入透明、读取可按分片收窄 |
 | `F10` | [F10-es-entity-refresh-and-semantic-capability](storage/F10-es-entity-refresh-and-semantic-capability.md) | EntityStore 语义检索能力声明与 ES 实体索引配置治理 |
 | `F11` | [F11-elasticsearch-7x-compat](storage/F11-elasticsearch-7x-compat.md) | ES 7.10.x 存量集群兼容：api_style 双客户端路径与装配期版本校验 |
+| `F14` | [Redis 无 Lua 兼容](storage/F14-redis-no-lua-compat.md) | Redis 禁用脚本时的条件写、迁移读取与分布式锁 |
 
 ---
 
-共 85 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。
+共 88 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。

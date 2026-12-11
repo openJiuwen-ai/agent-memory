@@ -1,0 +1,145 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Exercise WATCH transaction boundaries with real Redis replies and connection pools."""
+
+import asyncio
+import secrets
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from unittest.mock import patch
+
+import pytest
+
+from jiuwen_memory.common.errors import BackendError
+from jiuwen_memory.common.lock.lock_impl.redis_lock import RedisLockProvider
+from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
+from tests.integration.storage.fixtures import redis_test_client
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(name="target")
+def target_fixture():
+    with redis_test_client() as service:
+        yield service, Scope(org="watch-it-" + secrets.token_hex(10), space="s", user="u")
+
+
+@pytest.fixture(name="kv")
+def kv_fixture(target):
+    service, scope = target
+    with closing(RedisKVStore(
+        url=service.url, redis_lua=False, space_query_index=False,
+        max_connections=1,
+    )) as store:
+        store.insert(scope, "cas", b"initial", ttl=60)
+        try:
+            yield store
+        finally:
+            store.delete(scope, "cas")
+
+
+def test_conflicting_exec_retries_after_both_read_initial_value(target, kv):
+    service, scope = target
+    barrier = threading.Barrier(2)
+
+    def compete(store, replacement):
+        # This pool has one connection. Observe only this contender's driver replies.
+        with store.client.client() as leased:
+            connection = leased.connection
+        read = connection.read_response
+        replies = []
+
+        def observe(*args, **kwargs):
+            reply = read(*args, **kwargs)
+            replies.append(reply)
+            if reply == b"initial":
+                barrier.wait(timeout=5)
+            return reply
+
+        with patch.object(connection, "read_response", observe):
+            won = store.compare_exchange(scope, "cas", b"initial", replacement)
+        return replacement, won, replies
+
+    with closing(RedisKVStore(
+        url=service.url, redis_lua=False, space_query_index=False, max_connections=1,
+    )) as other, ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(compete, kv, b"first")
+        second = pool.submit(compete, other, b"second")
+        results = [first.result(), second.result()]
+
+    assert sum(won for _, won, _ in results) == 1
+    winner, _, committed = next(result for result in results if result[1])
+    _, _, aborted = next(result for result in results if not result[1])
+    assert [b"OK"] in committed
+    assert aborted.count(None) == 1  # Redis returned a null EXEC array.
+    assert winner in aborted[aborted.index(None) + 1:]  # The retry read the winner's bytes.
+    assert kv.get(scope, "cas") == winner
+
+
+def test_unconfirmed_exec_is_not_retried(target, kv):
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    _, scope = target
+    with kv.client.client() as leased:
+        connection = leased.connection
+    send = connection.send_command
+    commands = []
+
+    def discard_exec_reply(command, *args, **kwargs):
+        commands.append(command)
+        send(command, *args, **kwargs)
+        if command == "EXEC":
+            # Consume the commit reply before AM can read it. QUIT closes this
+            # socket on the server so AM sees a real driver disconnect on read.
+            assert connection.read_response() == [b"OK"]
+            send("QUIT", check_health=False)
+            assert connection.read_response() == b"OK"
+
+    with patch.object(connection, "send_command", discard_exec_reply):
+        with pytest.raises(BackendError) as caught:
+            kv.compare_exchange(scope, "cas", b"initial", b"committed")
+    assert isinstance(caught.value.__cause__, RedisConnectionError)
+    assert commands.count("WATCH") == commands.count("EXEC") == 1
+    assert kv.get(scope, "cas") == b"committed"
+
+
+def test_cancel_after_queued_returns_clean_connection_to_single_slot_pool(target):
+    service, scope = target
+    provider = RedisLockProvider(url=service.url, redis_lua=False, max_connections=1)
+    key = provider.build_key(scope, "write")
+
+    async def scenario():
+        try:
+            handle = await provider.acquire(scope, "write")
+            async with provider.client.client() as leased:
+                connection = leased.connection
+            read = connection.read_response
+            queued = asyncio.Event()
+
+            async def pause_after_queued(*args, **kwargs):
+                reply = await read(*args, **kwargs)
+                if reply in ("QUEUED", b"QUEUED"):
+                    queued.set()
+                    await asyncio.Future()
+                return reply
+
+            with patch.object(connection, "read_response", pause_after_queued):
+                task = asyncio.create_task(provider.release(handle))
+                try:
+                    await asyncio.wait_for(queued.wait(), timeout=5)
+                finally:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+
+            assert service.client.get(key) == handle.token.encode()
+            await provider.release(handle)
+            assert service.client.get(key) is None
+        finally:
+            await provider.close_connection()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        service.client.delete(key)

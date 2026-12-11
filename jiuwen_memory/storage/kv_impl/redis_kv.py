@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
-from typing import Any
+from typing import Any, TypeVar
+from urllib.parse import unquote_plus
 
 from jiuwen_memory.common.errors import (
     BackendError,
@@ -26,6 +28,14 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.factory.factory import Factory
+from jiuwen_memory.common.redis_compat import (
+    backoff_delay,
+    eval_or_watch,
+    execute_watched,
+    parse_lua_mode,
+    watch_cas,
+    watched_pipeline,
+)
 from jiuwen_memory.common.type_def import MEMORY_KEY_PREFIX, FilterExpr, Scope
 from jiuwen_memory.storage.kv import KvProducer
 from jiuwen_memory.storage.migration import MigrationRecord, opaque_location
@@ -44,13 +54,30 @@ from ..types import KVMemoryListResult
 from .memory_list import list_memory_entries
 from .redis_space_cache import RedisSpaceCache, RedisSpaceReader
 
+_WatchResult = TypeVar("_WatchResult")
+
 
 def _decode_scope_segment(segment: str) -> str:
     return "" if segment == "_" else segment
 
 
+def _binary_response_url(url: str) -> str:
+    """Redis gives URL options precedence over kwargs; KV always reads bytes."""
+    location, fragment_separator, fragment = url.partition("#")
+    address, _, query = location.partition("?")
+    kept = "&".join(
+        item for item in query.split("&")
+        if unquote_plus(item.partition("=")[0]) != "decode_responses"
+    )
+    if kept == query:
+        return url
+    # Preserve unix:/// paths, credentials and escaping of all other options.
+    return address + (f"?{kept}" if kept else "") + fragment_separator + fragment
+
+
 class RedisKVStore(KVStore, ConditionalKV):
-    """Redis KV 后端；支持构造期 url/host 与运行时 ``kv_store.*`` 晚绑定。
+    """
+    Redis KV 后端；支持构造期 url/host 与运行时 ``kv_store.*`` 晚绑定。
 
     **部署形态：仅支持单机 / 主从（含 Sentinel 的普通客户端场景）**。客户端固定为
     ``redis.Redis``（单节点）：连到 Redis Cluster 时所有命令都发往同一节点，非该节点
@@ -58,8 +85,13 @@ class RedisKVStore(KVStore, ConditionalKV):
     ``redis.RedisCluster`` 客户端并补真实集群集成测试，目前没有实现，也不宣称支持。
 
     同时实现 :class:`~storage.kv.ConditionalKV`：``SET NX`` 原子创建、Lua 脚本
-    完成整值比较后再替换 / 删除（保留原 TTL）、逐 key ``GET`` 的部分读、``TIME``
-    存储侧时间。
+    （默认）或 WATCH/MULTI/EXEC 事务完成整值比较后再替换 / 删除（保留原 TTL）、
+    逐 key ``GET`` 的部分读、``TIME`` 存储侧时间。
+
+    条件写的无 Lua 路径：``redis_lua=off`` 时不发任何
+    EVAL/EVALSHA/SCRIPT 命令；``redis_lua=on`` 且服务端禁脚本时经
+    :mod:`jiuwen_memory.common.redis_compat` 惰性降级（client 级 memo）。条件不匹配按接口返回，
+    连续事务竞争或连接故障抛出 BackendError。
     """
 
     def __init__(
@@ -74,6 +106,7 @@ class RedisKVStore(KVStore, ConditionalKV):
         config_namespace: str = "kv_store",
         space_query_index: bool = True,
         space_query_batch_size: int = 1000,
+        redis_lua: bool | str = True,
         **options: Any,
     ) -> None:
         # 构造期字段为 ConfigSource 缺失时的回落
@@ -98,8 +131,9 @@ class RedisKVStore(KVStore, ConditionalKV):
             lambda: self.client, space_query_batch_size, self._space_cache
         )
         self._options = dict(options)
-        self._client: Any = None
-        self._client_fingerprint: object | None = None
+        self._bound_client: tuple[tuple, Any] | None = None
+        # False：条件写走无脚本路径；True：eval 优先 + 惰性降级
+        self._lua_enabled = parse_lua_mode(redis_lua)
 
     @property
     def client(self) -> Any:
@@ -108,9 +142,10 @@ class RedisKVStore(KVStore, ConditionalKV):
         ``kv_store.url`` 或 ``host``/``port``/``db``/``password`` 经 ConfigSource
         晚绑定；指纹变化时重建客户端。
         """
-        key = self._client_key()
-        if self._client is not None and self._client_fingerprint == key:
-            return self._client
+        key, options = self._client_settings()
+        bound = self._bound_client
+        if bound is not None and bound[0] == key:
+            return bound[1]
         try:
             import redis
         except ImportError as exc:  # 依赖缺失归一为后端不可用
@@ -119,15 +154,13 @@ class RedisKVStore(KVStore, ConditionalKV):
             ) from exc
         with wrap_backend("redis connect"):
             if key[0] == "url":
-                # url 里的 query 参数优先级高于此处 kwargs（redis-py 解析顺序所致）。
-                self._client = redis.Redis.from_url(
-                    key[1], decode_responses=False, **self._options
+                client = redis.Redis.from_url(
+                    _binary_response_url(key[1]), decode_responses=False, **options
                 )
             else:
-                conn = self._resolved_host_conn()
-                self._client = redis.Redis(decode_responses=False, **conn)
-        self._client_fingerprint = key
-        return self._client
+                client = redis.Redis(decode_responses=False, **options)
+        self._bound_client = (key, client)
+        return client
 
     @staticmethod
     def _namespaced(scope: Scope, key: str) -> str:
@@ -147,7 +180,8 @@ class RedisKVStore(KVStore, ConditionalKV):
         )
 
     def migration_identity(self) -> object:
-        return opaque_location("redis", self._client_key())
+        key, _ = self._client_settings()
+        return opaque_location("redis", key)
 
     def migration_scope_supported(self, scope: Scope) -> bool:
         values = (scope.org, scope.space, scope.user, scope.agent, scope.session)
@@ -169,11 +203,11 @@ class RedisKVStore(KVStore, ConditionalKV):
         """Release an owned client; assembly stops readers before closing dependencies."""
         if self._space_cache is not None:
             self._space_cache.close()
-        if self._client is not None:
+        bound = self._bound_client
+        if bound is not None:
             with wrap_backend("redis close"):
-                self._client.close()
-            self._client = None
-            self._client_fingerprint = None
+                bound[1].close()
+            self._bound_client = None
 
     def _observe(self, scope, key, **known):
         if self._space_cache is None:
@@ -206,16 +240,30 @@ class RedisKVStore(KVStore, ConditionalKV):
         end
         return 1
         """
+        name = self._namespaced(scope, key)
+        if expected is None and value is None:
+            with wrap_backend("redis conditional update"):
+                return self.client.get(name) is None
         with self._observe(scope, key), wrap_backend("redis conditional update"):
-            return bool(self.client.eval(
-                script, 1, self._namespaced(scope, key),
-                "absent" if expected is None else "present", expected or b"",
-                "delete" if value is None else "write", value or b"",
+            client = self.client
+            if not self._lua_enabled:
+                return self._compare_and_swap_watch(client, name, expected, value)
+            return bool(eval_or_watch(
+                client,
+                lambda: client.eval(
+                    script, 1, name,
+                    "absent" if expected is None else "present", expected or b"",
+                    "delete" if value is None else "write", value or b"",
+                ),
+                lambda: self._compare_and_swap_watch(client, name, expected, value),
+                op="kv compare_and_swap",
             ))
 
     supports_atomic_batch = True
 
-    def compare_and_swap_many(self, writes) -> bool:
+    def compare_and_swap_many(
+        self, writes: list[tuple[Scope, str, bytes | None, bytes]],
+    ) -> bool:
         if not writes:
             return True
         script = """
@@ -233,13 +281,36 @@ class RedisKVStore(KVStore, ConditionalKV):
         end
         return 1
         """
-        keys = [self._namespaced(scope, key) for scope, key, _, _ in writes]
-        args = [
-            item for _, _, old, new in writes
-            for item in ("absent" if old is None else "present", old or b"", new)
-        ]
+        batch = [(self._namespaced(scope, key), old, new) for scope, key, old, new in writes]
+        keys = [key for key, _, _ in batch]
+
+        def eval_batch() -> bool:
+            args = [
+                item for _, old, new in batch
+                for item in ("absent" if old is None else "present", old or b"", new)
+            ]
+            return bool(client.eval(script, len(keys), *keys, *args))
+
+        def watch_batch() -> bool | None:
+            with watched_pipeline(client, *keys) as pipe:
+                for key, expected, _ in batch:
+                    if pipe.command("GET", key, disable_decoding=True) != expected:
+                        return False
+                # Commit as a single write so a command error cannot persist half the batch.
+                replacements = [item for key, _, new in batch for item in (key, new)]
+                result = execute_watched(pipe, "MSET", *replacements)
+                return None if result is None else bool(result[0])
+
         with wrap_backend("redis conditional batch"):
-            return bool(self.client.eval(script, len(keys), *keys, *args))
+            client = self.client
+            if not self._lua_enabled:
+                return self._run_watched(watch_batch)
+            return eval_or_watch(
+                client,
+                eval_batch,
+                lambda: self._run_watched(watch_batch),
+                op="kv compare_and_swap_many",
+            )
 
     def update(self, scope: Scope, key: str, value: bytes, ttl: float = 0.0) -> None:
         """覆写 ``scope`` 下已有 ``key``；不存在时报缺失。"""
@@ -263,10 +334,18 @@ class RedisKVStore(KVStore, ConditionalKV):
         if redis.call('STRLEN',KEYS[1])>tonumber(ARGV[1]) then return {false,1} end
         return {redis.call('GET',KEYS[1]),0}
         """
+        name = self._namespaced(scope, key)
         with wrap_backend("redis bounded migration read"):
-            value, oversized = self.client.eval(
-                script, 1, self._namespaced(scope, key), max_value_bytes
-            )
+            client = self.client
+            if not self._lua_enabled:
+                value, oversized = self._migration_read_watch(client, name, max_value_bytes)
+            else:
+                value, oversized = eval_or_watch(
+                    client,
+                    lambda: client.eval(script, 1, name, max_value_bytes),
+                    lambda: self._migration_read_watch(client, name, max_value_bytes),
+                    op="kv migration_read",
+                )
         if oversized:
             return None
         if value is None:
@@ -309,20 +388,9 @@ class RedisKVStore(KVStore, ConditionalKV):
     def compare_exchange(
         self, scope: Scope, key: str, expected: bytes, replacement: bytes | None
     ) -> bool:
-        script = """
-        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
-        if ARGV[2] == 'delete' then return redis.call('DEL', KEYS[1]) end
-        local ttl = redis.call('PTTL', KEYS[1])
-        if ttl == 0 or ttl == -2 then return 0 end
-        redis.call('SET', KEYS[1], ARGV[3])
-        if ttl > 0 then redis.call('PEXPIRE', KEYS[1], ttl) end
-        return 1
-        """
+        name = self._namespaced(scope, key)
         with self._observe(scope, key), wrap_backend("redis compare_exchange"):
-            return bool(self.client.eval(
-                script, 1, self._namespaced(scope, key), expected,
-                "delete" if replacement is None else "replace", replacement or b"",
-            ))
+            return self._compare_exchange(name, expected, replacement)
 
     def get(self, scope: Scope, key: str) -> bytes:
         """读取 ``scope`` 下 ``key`` 的值；不存在时报缺失。"""
@@ -412,19 +480,25 @@ class RedisKVStore(KVStore, ConditionalKV):
             )
         return scopes
 
-    # -- ConditionalKV（F09 D6）：Lua 保证「比较 + 写入」原子 --------------------- #
+    # -- ConditionalKV（F09 D6）：Lua 或 WATCH 事务保证「比较 + 写入」原子 -------- #
 
-    #: 比较后替换。**保留原 TTL**：归属记录当前不设过期，但本方法是通用
-    #: ``ConditionalKV`` 契约的一部分，替换丢掉 TTL 会让「有 TTL 的条件记录」
-    #: 变成永久值。用 ``PTTL`` + ``PX`` 而不是 ``KEEPTTL``，避免抬高 Redis 版本门槛。
-    _CAS_SCRIPT = """
-        local current = redis.call('GET', KEYS[1])
-        if not current or current ~= ARGV[1] then return 0 end
+    # KEEPTTL preserves the exact deadline. Servers before Redis 6 reject that
+    # SET option with a syntax error; retain their original relative-PX behavior.
+    _COMPARE_EXCHANGE_SCRIPT = """
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+        if ARGV[2] == 'delete' then return redis.call('DEL', KEYS[1]) end
         local ttl = redis.call('PTTL', KEYS[1])
-        if ttl and ttl > 0 then
-            redis.call('SET', KEYS[1], ARGV[2], 'PX', ttl)
+        if ttl == -1 then
+            redis.call('SET', KEYS[1], ARGV[3])
+        elseif ttl > 0 then
+            local reply = redis.pcall('SET', KEYS[1], ARGV[3], 'KEEPTTL')
+            if reply.err == 'ERR syntax error' then
+                redis.call('SET', KEYS[1], ARGV[3], 'PX', ttl)
+            elseif reply.err then
+                return reply
+            end
         else
-            redis.call('SET', KEYS[1], ARGV[2])
+            return 0
         end
         return 1
     """
@@ -435,6 +509,8 @@ class RedisKVStore(KVStore, ConditionalKV):
         redis.call('DEL', KEYS[1])
         return 1
     """
+
+    _CAS_WATCH_ATTEMPTS = 3
 
     def create_if_absent(self, scope: Scope, key: str, value: bytes) -> None:
         name = self._namespaced(scope, key)
@@ -450,14 +526,92 @@ class RedisKVStore(KVStore, ConditionalKV):
         name = self._namespaced(scope, key)
         with self._observe(scope, key):
             with wrap_backend(f"redis conditional replace {key!r}"):
-                ok = self.client.eval(self._CAS_SCRIPT, 1, name, expected, value)
+                ok = self._compare_exchange(name, expected, value)
             if not ok:
                 raise ConflictError("key", key)
 
     def delete_if_value(self, scope: Scope, key: str, expected: bytes) -> bool:
         name = self._namespaced(scope, key)
         with self._observe(scope, key), wrap_backend(f"redis conditional delete {key!r}"):
-            return bool(self.client.eval(self._CAD_SCRIPT, 1, name, expected))
+            client = self.client
+            if not self._lua_enabled:
+                result = self._watch_cas_retry(
+                    client, name, expected, "DEL", name
+                )
+                return result == [1]
+            return bool(eval_or_watch(
+                client,
+                lambda: client.eval(self._CAD_SCRIPT, 1, name, expected),
+                lambda: self._watch_cas_retry(
+                    client, name, expected, "DEL", name
+                ) == [1],
+                op="kv delete_if_value",
+            ))
+
+    def _run_watched(self, operation: Callable[[], _WatchResult | None]) -> _WatchResult:
+        """只重试已确认未提交的事务；None 表示 watch_cas 已判定为竞争。"""
+        for attempt in range(self._CAS_WATCH_ATTEMPTS):
+            result = operation()
+            if result is not None:
+                return result
+            if attempt + 1 < self._CAS_WATCH_ATTEMPTS:
+                time.sleep(backoff_delay(attempt))
+        raise BackendError("redis WATCH transaction repeatedly aborted by concurrent writes")
+
+    def _watch_cas_retry(
+        self, client: Any, name: str, expected: bytes | None, *command: Any
+    ) -> list:
+        return self._run_watched(lambda: watch_cas(client, name, expected, *command))
+
+    def _compare_and_swap_watch(
+        self, client: Any, name: str, expected: bytes | None, value: bytes | None
+    ) -> bool:
+        if value is None:
+            return self._watch_cas_retry(client, name, expected, "DEL", name) == [1]
+        return bool(self._watch_cas_retry(client, name, expected, "SET", name, value))
+
+    def _compare_exchange(self, name: str, expected: bytes, replacement: bytes | None) -> bool:
+        client = self.client
+        if not self._lua_enabled:
+            return self._compare_exchange_watch(client, name, expected, replacement)
+        return bool(eval_or_watch(
+            client,
+            lambda: client.eval(
+                self._COMPARE_EXCHANGE_SCRIPT, 1, name, expected,
+                "delete" if replacement is None else "replace", replacement or b"",
+            ),
+            lambda: self._compare_exchange_watch(client, name, expected, replacement),
+            op="kv compare_exchange",
+        ))
+
+    def _compare_exchange_watch(
+        self, client: Any, name: str, expected: bytes, replacement: bytes | None
+    ) -> bool:
+        if replacement is None:
+            return self._watch_cas_retry(client, name, expected, "DEL", name) == [1]
+
+        def replace() -> bool | None:
+            with watched_pipeline(client, name) as pipe:
+                stored = pipe.command("GET", name, disable_decoding=True)
+                if stored != expected or pipe.command("PTTL", name) in (0, -2):
+                    return False
+                result = execute_watched(pipe, "SET", name, replacement, "KEEPTTL")
+                return None if result is None else bool(result[0])
+
+        return self._run_watched(replace)
+
+    def _migration_read_watch(
+        self, client: Any, name: str, max_value_bytes: int
+    ) -> tuple[bytes | None, bool]:
+        """先检查长度，再读取同一版本的值；超限时不传输大值。"""
+        def read() -> tuple[bytes | None, bool] | None:
+            with watched_pipeline(client, name) as pipe:
+                if pipe.command("STRLEN", name) > max_value_bytes:
+                    return None, True
+                result = execute_watched(pipe, "GET", name)
+                return None if result is None else (result[0], False)
+
+        return self._run_watched(read)
 
     def read_many(self, scope: Scope, keys: list[str]) -> dict[str, bytes]:
         """逐 key 读取（部分结果）；**不用 ``MGET``**。
@@ -559,19 +713,13 @@ class RedisKVStore(KVStore, ConditionalKV):
             **self._options,
         }
 
-    def _client_key(self) -> object:
-        """当前连接指纹：有 url 用 url；否则用 host 四元组。"""
+    def _client_settings(self) -> tuple[tuple, dict[str, Any]]:
+        """由同一次配置读取生成连接指纹和建连参数。"""
         url = self._resolved_url()
         if url:
-            return ("url", url)
+            return ("url", url), self._options
         conn = self._resolved_host_conn()
-        return (
-            "host",
-            conn["host"],
-            conn["port"],
-            conn["db"],
-            conn.get("password"),
-        )
+        return ("host", conn["host"], conn["port"], conn["db"], conn.get("password")), conn
 
 
 # -- 注册到 KvProducer（接口层定义的工厂；实现自注册，新增无需改 producer/build_kernel） -------- #
@@ -603,5 +751,6 @@ def _build(config):
         config_source=kv_config_source(),
         space_query_index=Factory.cfg_get(config, "space_query_index", True),
         space_query_batch_size=Factory.cfg_get(config, "space_query_batch_size", 1000),
+        redis_lua=Factory.cfg_get(config, "redis_lua", True),
         **options,
     )

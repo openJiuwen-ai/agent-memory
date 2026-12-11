@@ -5,7 +5,7 @@
 | 项 | 值           |
 |---|-------------|
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-12-03 |
+| 最近一次修订日期 | 2026-12-10 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
@@ -363,6 +363,10 @@ opt-in 的 `audit_integrity` 能力（见上文安全域契约表），经 `Prot
 | `close_connection` | `() -> None` | 由专用 provider 的所有者在操作事件循环上异步关闭连接 |
 
 `is_distributed` 声明锁是否由共享后端提供。Redis 为 True，进程内实现为 False。
+
+Redis 锁的 `params.redis_lua=off` 使释放和续租均使用 WATCH 事务，保留 owner token 校验，全程不发 EVAL、EVALSHA 或 SCRIPT 命令。默认 `on` 优先使用 Lua；只有脚本执行命令被明确禁用，才为该客户端切换到事务路径。无 Lua 模式支持 Redis 7.0 及以上的单节点客户端部署。
+
+锁客户端须确认同一连接已进入事务后再发送释放或续期命令。按原始字节比较 token。所有者已变更或锁已到期时，释放为空操作，续租返回 False。WATCH 冲突后须重新核对所有者，单纯的 TTL 变更仍可能属于同一持有者。重试耗尽、权限不足和网络故障抛出后端错误；请求发出后丢失响应时，不能推断释放或续期的结果。详见[Redis 无 Lua 兼容](../features/storage/F14-redis-no-lua-compat.md)。
 
 `LockProducer.TOP_NAME` 为 `lock`，**不设默认实现**——消费方必须显式配置，避免漏配时
 静默退化成不跨实例的单机锁。内核基线 `config/defaults.py` 显式声明 `lock.default: memory`

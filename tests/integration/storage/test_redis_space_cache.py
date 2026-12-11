@@ -964,6 +964,46 @@ def test_business_write_commands_and_results_with_and_without_cache(store, monke
     assert commands[2][1] == (name, b"three", "XX")
 
 
+@pytest.mark.parametrize(
+    "store", [{"space_query_index": False, "redis_lua": False}], indirect=True
+)
+def test_business_write_commands_no_lua_mode(store, monkeypatch):
+    """记录发送到真实连接的命令，核对整个业务序列及零脚本调用。"""
+    from jiuwen_memory.common.errors import NotFoundError
+
+    store.insert(ROOM, "/space/info", metadata())
+    commands = []
+    connection = store.client.connection_pool.connection_class
+    send = connection.send_command
+
+    def record(conn, command, *args, **kwargs):
+        commands.append(command.upper())
+        return send(conn, command, *args, **kwargs)
+
+    monkeypatch.setattr(connection, "send_command", record)
+
+    key = "/business"
+    assert store.insert(USER, key, b"one", ttl=60) is None
+    with pytest.raises(ConflictError):
+        store.insert(USER, key, b"two")
+    assert store.update(USER, key, b"three") is None
+    assert store.compare_and_swap(USER, key, b"two", None) is False
+    assert store.compare_and_swap(USER, key, b"three", b"four") is True
+    assert store.delete_if_value(USER, key, b"wrong") is False
+    assert store.delete(USER, key) is None
+    assert store.delete(USER, key) is None
+    with pytest.raises(NotFoundError):
+        store.update(USER, key, b"missing")
+
+    assert commands == [
+        "SET", "SET", "SET",
+        "WATCH", "GET", "UNWATCH",
+        "WATCH", "GET", "MULTI", "SET", "EXEC",
+        "WATCH", "GET", "UNWATCH",
+        "DEL", "DEL", "SET",
+    ]
+
+
 def test_first_build_overlapping_unobserved_write_reloads_baseline(store, monkeypatch):
     store.insert(ROOM, "/space/info", metadata())
     entered, resume = threading.Event(), threading.Event()
