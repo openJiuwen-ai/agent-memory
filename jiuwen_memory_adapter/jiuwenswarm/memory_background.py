@@ -125,13 +125,17 @@ class MemoryBackground:
         with self._lock:
             if self._closing or key in self._registered:
                 return
-        await self._client.restore_dreaming()
-        await asyncio.to_thread(
-            self._client.runtime.api.evolve, owner, EvolveMode.MEMORY_CONSOLIDATE,
-            dreaming=True, security=security, interval=self._interval, reuse_existing=True,
-        )
-        with self._lock:
             self._registered.add(key)
+        try:
+            await self._client.restore_dreaming()
+            await asyncio.to_thread(
+                self._client.runtime.api.evolve, owner, EvolveMode.MEMORY_CONSOLIDATE,
+                dreaming=True, security=security, interval=self._interval, reuse_existing=True,
+            )
+        except BaseException:
+            with self._lock:
+                self._registered.discard(key)
+            raise
 
     def operation(self, scope: Scope):
         return self._activity.operation(scope)

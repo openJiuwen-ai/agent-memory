@@ -335,26 +335,77 @@ def test_evolver_for_unit_with_empty_bucket_still_calls_global_evolver() -> None
     assert info.status == JobStatus.SUCCEEDED
 
 
+def run_bound_operation(operation, *args):
+    operation(*args)
+
+
 @pytest.mark.parametrize("use_resolver", [False, True])
-@pytest.mark.parametrize("path", [None, "memory/dreaming/user_profile.md"])
-def test_profile_cancellation_reports_completed_outputs(use_resolver, path):
+@pytest.mark.parametrize(("output", "published", "partial"), [
+    ({}, False, "false"),
+    ({"profile_path": "memory/dreaming/user_profile.md"}, True, "true"),
+    ({"summary_paths": ["memory/memory_summary.md"]}, True, "true"),
+    ({"summary_paths": ["memory/memory_summary.md"]}, False, "false"),
+    ({"archived_ids": ["duplicate"]}, False, "true"),
+])
+def test_memory_consolidation_cancellation_reports_completed_outputs(
+    use_resolver, output, published, partial,
+):
     from unittest.mock import AsyncMock, Mock
 
     from jiuwen_memory.common.type_def import CandidateOutcome
     from jiuwen_memory.control.jobs import JobCancelledError
 
-    def finish(request):
+    def finish(check_cancelled, groups, result):
+        check_cancelled()
+        assert groups == ([] if use_resolver else None)
         job.request_cancel()
-        return EvolveResult(profile_path=path)
+        result.document_published = published
+        for field, value in output.items():
+            setattr(result, field, value)
 
+    evolver = Mock()
+    evolver.evolve_memory_consolidation.side_effect = run_bound_operation
     job = EvolveJob(
         scope=Scope(org="acme", user="alice"), kv=InMemoryKVStore(),
-        evolver=Mock(evolve=finish), mode=EvolveMode.MEMORY_CONSOLIDATE,
+        evolver=evolver, mode=EvolveMode.MEMORY_CONSOLIDATE, consolidate_memory=finish,
         resolver=Mock(resolve=AsyncMock(return_value=CandidateOutcome())) if use_resolver else None,
     )
     with pytest.raises(JobCancelledError) as cancelled:
         asyncio.run(job.run())
     detail = cancelled.value.detail
-    assert detail.get("profile_path") == path
-    assert detail["partial_write"] == ("true" if path else "false")
+    for key, value in output.items():
+        assert detail[key] == value
+    assert detail["partial_write"] == partial
     assert detail["retry_requires_reconciliation"] == "true"
+    evolver.evolve.assert_not_called()
+
+
+def test_memory_consolidation_failure_preserves_committed_outputs():
+    from unittest.mock import Mock
+
+    def finish(_check_cancelled, _groups, result):
+        result.updated_ids.append("kept")
+        result.archived_ids.append("duplicate")
+        result.consolidation_changes.append({"action": "duplicate"})
+        result.profile_path = "memory/dreaming/user_profile.md"
+        result.summary_paths.append("memory/memory_summary.md")
+        result.document_published = True
+        raise RuntimeError("second summary failed")
+
+    evolver = Mock()
+    evolver.evolve_memory_consolidation.side_effect = run_bound_operation
+    job = EvolveJob(
+        scope=Scope(org="acme", user="alice"), kv=InMemoryKVStore(),
+        evolver=evolver, mode=EvolveMode.MEMORY_CONSOLIDATE, consolidate_memory=finish,
+    )
+    info = asyncio.run(job.run())
+    assert info.status is JobStatus.FAILED
+    assert info.detail["error_type"] == "RuntimeError"
+    assert info.detail["error"] == "second summary failed"
+    assert info.detail["updated_ids"] == "kept"
+    assert info.detail["archived_ids"] == ["duplicate"]
+    assert info.detail["consolidation_changes"] == [{"action": "duplicate"}]
+    assert info.detail["profile_path"] == "memory/dreaming/user_profile.md"
+    assert info.detail["summary_paths"] == ["memory/memory_summary.md"]
+    assert info.detail["partial_write"] == "true"
+    assert info.detail["retry_requires_reconciliation"] == "true"

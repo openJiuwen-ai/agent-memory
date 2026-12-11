@@ -24,8 +24,10 @@ from jiuwen_memory.common.security.authorization.collective_read import diary_co
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import COORDS_KEY, Context, MemoryUnit, Scope
 from jiuwen_memory.common.type_def.memory_filter import matches_memory_unit
+from jiuwen_memory.storage.markdown import MarkdownStore
 from jiuwen_memory.storage.markdown_impl._md_path import collective_document_path, is_diary_filename
 from jiuwen_memory.storage.markdown_impl.profile_document import BASENAME as PROFILE_BASENAME
+from jiuwen_memory.storage.markdown_impl.profile_document import LONG_TERM_BASENAME
 
 from .local_support import _strip_transient_metadata, space_scope_for_md_read
 
@@ -62,9 +64,11 @@ class MdOpsMixin:
         路径解析依据，不是条目属性），与 ``add`` 出口同处置。
         """
         if whole_document:
-            _require_profile_document(context, md_filename)
             if line_range is not None:
                 raise ValidationError("Whole-document reads do not accept line_range")
+            if md_filename == LONG_TERM_BASENAME:
+                return self._read_long_term_document(context, security)
+            _require_profile_document(context, md_filename)
             return self._read_profile_summary(context.scope, security=security)
         if "collective_target" in context.extensions:
             paths, scopes, visibility = self._collective_document_scope(
@@ -93,6 +97,34 @@ class MdOpsMixin:
             )
         self._log(identity, "read_md_file", target_scope=read_scope, detail=auth)
         return [_strip_transient_metadata(unit) for unit in units]
+
+    def _read_long_term_document(
+        self, context: Context, security: RequestSecurityContext,
+    ) -> dict[str, str]:
+        scope = context.scope
+        extensions = context.extensions
+        if set(extensions) == {"collective_target"}:
+            target = extensions["collective_target"]
+            if target not in ("project", "team"):
+                raise ValidationError("Long-term summary target must be project or team")
+            paths, _, _ = self._collective_document_scope(
+                context, "MEMORY.md", security, Action.READ,
+            )
+            if target == "team":
+                # Prefer the team-wide summary before its project-specific copy.
+                paths = paths[::-1]
+        else:
+            coords = extensions.get(COORDS_KEY, {})
+            if not isinstance(coords, dict) or extensions.keys() - {COORDS_KEY}:
+                raise ValidationError("Invalid long-term summary document options")
+            project = coords.get("project", "")
+            if coords.keys() - {"project"} or not isinstance(project, str):
+                raise ValidationError("Invalid long-term summary document options")
+            if project in {".", ".."} or any(char in project for char in "/\\\x00"):
+                raise ValidationError("Long-term summary requires a project basename")
+            self._authorize_profile_owner(scope, security)
+            paths = (MarkdownStore.resolve_md_path("MEMORY.md", project),)
+        return self._read_long_term_summary(scope, paths, security=security)
 
     def _md_read_scope(
         self, context: Context, md_filename: str, security: RequestSecurityContext
@@ -238,6 +270,7 @@ class MdOpsMixin:
         auth = self._authorize(security, scope, action, operation)
         target = context.extensions["collective_target"]
         visibility = None
+        legacy_path = ""
         has_stable_agent = scope.agent not in ("", "main_agent")
         if target == "profile" and filename == "USER.md":
             profile = collective_profile_scope(scope, security)
@@ -245,9 +278,13 @@ class MdOpsMixin:
                 raise ValidationError("Invalid collective document target or filename")
             scopes = self._profile_scopes(scope) if scope.user else [profile]
             path = "USER.md"
-        elif target == "agent" and filename == "MEMORY.md" and has_stable_agent:
+        elif target == "agent" and has_stable_agent:
+            if filename != "MEMORY.md":
+                raise ValidationError("Invalid collective document target or filename")
             scopes = [scope]
-            path = collective_document_path(target, scope.agent)
+            parents = self._collective_document_parents(scope, coordinates, target)
+            path = collective_document_path(target, scope.agent, filename, **parents)
+            legacy_path = collective_document_path(target, scope.agent, filename) if parents else ""
         elif target in ("project", "team", "group"):
             if filename != "MEMORY.md" and (target != "project" or not is_diary_filename(filename)):
                 raise ValidationError("Invalid collective document target or filename")
@@ -269,11 +306,15 @@ class MdOpsMixin:
                 member.scope for member in members.members(dimension)
                 if member.scope.user == scope.user
             ]
-            path = collective_document_path(target, dimension.id, filename)
+            parents = self._collective_document_parents(scope, coordinates, target)
+            path = collective_document_path(target, dimension.id, filename, **parents)
+            if parents:
+                legacy_path = collective_document_path(target, dimension.id, filename)
         else:
             raise ValidationError("Invalid collective document target or filename")
         self._log(security.auth.actor, operation, target_scope=scope, detail=auth)
-        return (path,), _unique_scopes(scopes), visibility
+        paths = tuple(value for value in (path, legacy_path) if value)
+        return paths, _unique_scopes(scopes), visibility
 
     def _collective_document_units(self, path, scopes, filename, line_range):
         async def read():

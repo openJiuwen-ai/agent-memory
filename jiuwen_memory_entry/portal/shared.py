@@ -33,7 +33,9 @@ from jiuwen_memory_entry.portal.hosting import _PortalServer, request_error, run
 from jiuwen_memory_entry.portal.requests import (
     EXPERIENCE_VERBS,
     PROFILE_SUMMARY_VERBS,
+    TASK_MEMORY_VERBS,
     portal_experience_space,
+    portal_task_space,
 )
 
 if os.name == "nt":
@@ -102,6 +104,7 @@ class _BrowserAccess:
     write_scope: dict | None
     provider_bound: bool
     experience_space: str | None = None
+    task_space: str | None = None
 
 
 def _identity(auth, *, bind_credential=True):
@@ -287,6 +290,7 @@ class SharedPortalHandle:
                     runtime, auth, message["verb"], message["payload"],
                     Scope(**scope) if scope else None,
                     experience_space=message.get("experience_space"),
+                    task_space=message.get("task_space"),
                 )
             except Exception as error:
                 return request_error(error)
@@ -330,7 +334,7 @@ class SharedPortalHandle:
             return None
         return address if status == 200 else None
 
-    def launch_url(self, write_scope=None, *, experience_space=None):
+    def launch_url(self, write_scope=None, *, experience_space=None, task_space=None):
         with self._lock:
             if self.closed:
                 return None
@@ -344,6 +348,7 @@ class SharedPortalHandle:
             try:
                 status, link = self._control(
                     "launch", write_scope=payload, experience_space=experience_space,
+                    task_space=task_space,
                 )
             except ConnectionError:
                 status = 404
@@ -351,6 +356,7 @@ class SharedPortalHandle:
                 self._register()
                 status, link = self._control(
                     "launch", write_scope=payload, experience_space=experience_space,
+                    task_space=task_space,
                 )
             if status != 200:
                 raise BackendError("could not open the shared Portal")
@@ -386,6 +392,7 @@ class _Registry:
         provider_bound = (
             access.provider_bound
             or verb in PROFILE_SUMMARY_VERBS
+            or verb in TASK_MEMORY_VERBS
             or verb == "agent_connections"
             or (access.experience_space is not None and verb in EXPERIENCE_VERBS)
         )
@@ -490,6 +497,7 @@ class _Registry:
             "verb": verb, "payload": payload,
             "write_scope": access.write_scope,
             "experience_space": access.experience_space,
+            "task_space": access.task_space,
         }, timeout=300)
 
     def _accepts_identity(self, source, identity, checked_endpoint):
@@ -544,8 +552,9 @@ class _Registry:
                 instance.identity, instance_id, registration, message.get("write_scope"),
                 provider_bound=instance.runtime_key is not None,
                 experience_space=experience_space,
+                task_space=portal_task_space(message.get("task_space")),
             )
-            link = self.portal.launch_url(access, page_bound=experience_space is not None)
+            link = self.portal.launch_url(access, experience_bound=experience_space is not None)
             address, _, fragment = link.partition("#")
         # A new document navigation also replaces the old session when an iframe is reused.
         return 200, f"{address}?open={uuid4().hex}#{fragment}"

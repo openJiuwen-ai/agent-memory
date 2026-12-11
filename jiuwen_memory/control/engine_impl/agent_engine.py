@@ -65,7 +65,10 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.config.document_flag import resolve_index_builder_default
 from jiuwen_memory.construction import EvolveMode
 from jiuwen_memory.construction.classifier import Classifier, ClassifierProducer
-from jiuwen_memory.construction.evolver import Evolver, EvolverProducer, ProfileSummaryOperation
+from jiuwen_memory.construction.evolver import (
+    Evolver,
+    EvolverProducer,
+)
 from jiuwen_memory.construction.index_builder import (
     IndexBuilder,
     IndexBuilderProducer,
@@ -140,6 +143,7 @@ from jiuwen_memory.control.types import (
     Channel,
     DeleteMode,
     DeleteSelector,
+    MemoryConsolidationOperation,
     MemoryListResult,
     MemoryPatch,
     PermissionContext,
@@ -292,6 +296,8 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         读写（注册表 key 非 MemoryUnit）；MemoryUnit 读取经 ``_domain_store``。
         """
         return self._kv
+
+    supports_default_memory_consolidation = True
 
     @property
     def document_store(self) -> DomainStore:
@@ -942,7 +948,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         candidate: CandidateSource | dict | None = None,
         buckets: list[Scope] | None = None,
         denied_scopes: list[str] | None = None,
-        summarize_profile: ProfileSummaryOperation | None = None,
+        consolidate_memory: MemoryConsolidationOperation | None = None,
     ) -> str | None:
         if self._job_factory is None:
             raise RuntimeError(
@@ -971,7 +977,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             retriever=self._retriever,
             buckets=buckets,
             denied_scopes=denied_scopes,
-            summarize_profile=summarize_profile,
+            consolidate_memory=consolidate_memory,
         )
 
     async def admin_get(self, key: str) -> str:  # 由 API 层直达 PolicyManager

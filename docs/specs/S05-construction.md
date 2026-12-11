@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-12-08 |
+| 最近一次修订日期 | 2026-12-10 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
 | 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
@@ -644,10 +644,19 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 **EvolveMode**：
 - `EXTRACT` — 信息提取
 - `ASSOCIATE` — 关联分析
-- `MEMORY_CONSOLIDATE` — 按用户执行一次整合。请求携带已绑定用户身份和来源鉴权的画像生成函数时，调用一次并返回画像路径。未装配时跳过生成。
+- `MEMORY_CONSOLIDATE` — 执行一次已授权的长期条目巩固。判定以已落盘条目为输入，保留身份和落点，通过绑定的提交操作写回。普通短事实流程独立负责增量分页、按有效可读成员的簇中心归组和组内候选判定。聚类范围使用完整归属路径，日常记忆增加文档日期。选材接纳各 memory_class 以及除 ARCHIVAL 外各层级的合格条目。冷启动时，同批新条目完成归簇后可互为候选。候选先按正文匹配，再按向量相似度排序。模型每批只判断一个持久簇内的候选对，同一条变更的候选一次送完，优先合批共享旧条目的候选。控制层 EvolveJob 执行 API 绑定的巩固操作。文档模式下，个人条目写回后执行画像步骤。失效证据仅用于复核旧画像。文档个人任务返回受影响的条目 ID 及已生成的画像路径。默认索引返回条目变更；文档任务也返回生成的摘要路径。
 
-画像文档编排负责选取已授权的增量输入、分批、校验输出和原子发布。合并策略通过
-`ProfileMerge.merge(current_profile, new_memories)` 返回完整 Markdown 正文。策略接收的
+普通记忆巩固和目录长期摘要分别由 `MemoryConsolidationProducer` 和 `LongTermSummaryProducer`
+装配。API 绑定权限与执行范围，Job 经选中的 Evolver 执行已授权操作。缺少绑定时构建失败。
+巩固的候选、配对、归簇及写回均按完整 Scope 与 ID 定位。模型使用局部编号。
+可替换算子在每次提交后更新共享任务结果，供取消或异常时回显此前的条目变更及摘要路径。
+非文档巩固可用 `globals.memory_consolidation.embedder` 引用顶层 `embedder` 中的具名实例。
+缺省优先复用 `embedder.default`。该实例也缺省时，经同一 `EmbedderProducer` 选择本地
+`hashing` 实现，使用 256 维和默认空白分词。该设置仅控制 KV 巩固的聚类向量。切换具名实例时，巩固从现有
+真源重新分页建簇，并先处理未完成的索引修复。
+
+画像文档编排按同一用户选择已授权的增量输入，允许跨项目、团队、Agent 和会话，并负责分批、校验输出和原子发布。目录长期摘要按授权目标归集候选，模型返回单个按价值排序的编号数组，程序按完整 Scope 和 ID 复核来源，以来源正文渲染 Markdown 列表。合并策略通过
+`ProfileMerge.merge(current_profile, new_memories)` 返回完整 Markdown 正文。策略可通过 `needs_refresh(current_profile)` 请求在无新增证据时重排已有正文，采用同一校验和原子发布流程。策略接收的
 材料已经过授权，无须访问存储、任务游标或请求身份。使用
 `globals.memory_consolidation.profile_merge` 引用顶层 `profile_merge` 具名组件，或提供
 `{target, params}` 内联配置。未配置时通过同一 Producer 选择 `llm` 实现，继续使用
@@ -667,14 +676,13 @@ class EvolveRequest:
     metadata: dict[str, str] = field(default_factory=dict)
     hierarchy_options: HierarchyComposeOptions | None = None
     hierarchy_incremental: HierarchyIncrementalContext | None = None
-    summarize_profile: Callable[[], str | None] | None = None
 ```
 
 `metadata` 承载 correlation id、触发来源等请求级透传信息，不写回 unit 核心字段。
 仅 `HIERARCHY` 接受 `hierarchy_options`，且必须提供 kind、leaf_role、parent_roles 与
 tree_home_scope 与 TIME 所需 span；其他 mode 提供该 options 或 incremental 时拒绝。继续兼容
 `evolve(units, mode)` 作为兼容入口，其语义等价于构造不带 metadata/options 的请求；
-该入口不能触发 HIERARCHY。
+该入口不能触发 HIERARCHY，也不直接执行 MEMORY_CONSOLIDATE。
 
 **EvolveResult**：
 

@@ -370,6 +370,8 @@ def _es_store_for_bulk(monkeypatch: pytest.MonkeyPatch, **store_kwargs: object):
 
     elasticsearch = ModuleType("elasticsearch")
     elasticsearch.Elasticsearch = create_client
+    # 装配期 api 风格校验读已装客户端大版本（F11）；本套用例语境是 8.x。
+    elasticsearch.__version__ = "8.13.4"
     monkeypatch.setitem(sys.modules, "elasticsearch", elasticsearch)
 
     return ElasticsearchEntityStore(hosts="http://localhost:9200", **store_kwargs), client
@@ -499,6 +501,8 @@ def test_es_entity_store_custom_index_settings_and_env_expansion(
             "number_of_shards": " 1 ",
             "number_of_replicas": "0",
             "refresh_interval": "50ms",
+            # 单测不连网：显式声明风格跳过装配期 auto 探测（F11）。
+            "api_style": "8",
         },
         AssemblyContext(),
     )
@@ -519,12 +523,14 @@ def test_es_entity_store_custom_index_settings_and_env_expansion(
               number_of_shards: "${UNSET_ENTITY_SHARDS:-1}"
               number_of_replicas: "${UNSET_ENTITY_REPLICAS:-0}"
               refresh_interval: "${UNSET_ENTITY_REFRESH:-}"
+              api_style: "8"
           fallback_empty:
             target: elasticsearch
             params:
               hosts: "http://localhost:9200"
               number_of_replicas: "${UNSET_ENTITY_REPLICAS:-}"
               refresh_interval: "   "
+              api_style: "8"
         """
     ).context()
     built_from_yaml = EntityStoreProducer.build_named("default", yaml_ctx)

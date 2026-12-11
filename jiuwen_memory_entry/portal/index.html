@@ -154,16 +154,137 @@
     .memory-list .memory-empty { border:0; }
     .memory-empty img { display:block; width:80px; height:80px; margin:0 auto 10px; }
     .memory-empty .link { display:inline-flex; vertical-align:baseline; margin:0 0 0 6px; }
-    #overview { container-type:inline-size; --overview-blue:#1476fa; --heat-empty:#f0f0f2; --heat-gap:clamp(4px,.36vw,7px); }
+    #overview { container-type:inline-size; --overview-blue:#1476fa; --activity-bar-bg:#f8fafd; --activity-bar-line:#dde5f0; --activity-zero:#e5ebf3; --activity-low:#9db8d4; --activity-mid:#5e8fc2; --activity-high:#2563eb; --activity-peak:#1746a2; --activity-focus:#14387d; }
     #overview h2 { font-size:16px; line-height:24px; }
     .toolbar-action { min-height:28px; padding:0 0 0 8px; white-space:nowrap; }
     .toolbar-action:hover { color:var(--accent); }
     .toolbar-action svg { width:16px; height:16px; }
-    .profile-summary-body { line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; }
-    .profile-summary-body :is(h3,h4,h5,h6) { margin:16px 0 6px; }
-    .profile-summary-body :is(ul,ol) { margin:6px 0 12px; padding-inline-start:24px; }
-    #profile-summary-input { min-height:220px; margin-bottom:12px; }
-    #profile-summary .profile-summary-content { padding:16px; border:1px solid var(--line); border-radius:12px; }
+.portrait-hero {
+  padding: 12px 20px;
+  background:
+    radial-gradient(520px 160px at 96% -20%, rgba(37, 99, 235, 0.08), transparent 65%),
+    linear-gradient(180deg, #fafcff 0%, #ffffff 100%);
+  border-bottom: 1px solid #eef2f6;
+}
+.portrait-hero-top {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap;
+}
+.portrait-identity {
+  display: flex; align-items: center; gap: 12px; min-width: 0;
+}
+.portrait-avatar {
+  width: 38px; height: 38px; border-radius: 11px; flex-shrink: 0;
+  display: grid; place-items: center;
+  background: linear-gradient(135deg, #2563eb 0%, #60a5fa 100%);
+  color: #ffffff; font-weight: 600; font-size: 15px;
+}
+.portrait-name {
+  font-size: 15px; font-weight: 600; color: #191919;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.portrait-role-tag {
+  font-size: 11.5px; font-weight: 500; color: #475569;
+  padding: 2px 9px; border-radius: 999px;
+  background: #f1f5f9;
+}
+.portrait-sub {
+  font-size: 12px; color: #777777; margin-top: 2px;
+}
+.portrait-live-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 11px; border-radius: 999px;
+  background: #eff6ff; border: 1px solid #dbeafe;
+  color: #1d4ed8; font-size: 12px; font-weight: 500; white-space: nowrap;
+}
+.portrait-live-dot {
+  width: 6px; height: 6px; border-radius: 50%; background: #3b82f6;
+}
+.portrait-pills {
+  display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px;
+}
+.portrait-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 10px; border-radius: 999px;
+  font-size: 12px; color: #475569;
+  background: #ffffff; border: 1px solid #e2e8f0;
+}
+.portrait-pill.highlight {
+  background: #f0f7ff; border-color: #bfdbfe; color: #1d4ed8; font-weight: 500;
+}
+.portrait-document { position: relative; padding: 12px 20px 16px; }
+.portrait-document-actions { position: absolute; z-index: 1; inset: 10px 20px auto auto; }
+.portrait-document-copy.is-collapsed {
+  position: relative; overflow: hidden; max-height: min(340px, 55vh);
+}
+.portrait-document-copy.is-truncated::after {
+  content: ""; position: absolute; inset: auto 0 0; height: 28px;
+  background: linear-gradient(transparent, #fff); pointer-events: none;
+}
+.portrait-document-toggle { display: block; margin: 6px auto 0; }
+.portrait-document-copy > :first-child { padding-right: 40px; }
+.portrait-document-copy .portrait-document-heading {
+  display: flex; align-items: center; gap: 8px;
+  margin: 15px 0 5px; font-size: 14px; line-height: 24px; color: #191919;
+}
+.portrait-document-copy > .portrait-document-heading:first-child { margin-top: 0; }
+.portrait-card-icon {
+  width: 24px; height: 24px; border-radius: 6px; flex: 0 0 24px;
+  display: grid; place-items: center; background: #eff6ff; color: #2563eb;
+}
+.portrait-card-icon svg { width: 14px; height: 14px; }
+.portrait-card-icon.tone-green { background: #ecfdf5; color: #059669; }
+.portrait-card-icon.tone-amber { background: #fffbeb; color: #d97706; }
+.portrait-card-icon.tone-purple { background: #f5f3ff; color: #6d28d9; }
+.portrait-document-copy > .portrait-object-list { margin: 0 0 0 32px; padding: 0; }
+.portrait-document-copy > ol.portrait-object-list { padding-left: 17px; }
+.portrait-document-copy > :is(h4,h5,h6) { margin: 8px 0 3px 32px; }
+ul.portrait-object-list { list-style: none; }
+.portrait-object-list li { margin: 0 0 3px; line-height: 1.65; }
+ul.portrait-object-list li { position: relative; padding-left: 12px; }
+ul.portrait-object-list li::before {
+  content: ""; position: absolute; left: 0; top: .66em;
+  width: 4px; height: 4px; border-radius: 50%; background: #94a3b8;
+}
+.portrait-object-list strong { color: #191919; font-weight: 600; }
+.portrait-evolution {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap;
+  padding: 10px 20px;
+  background: #fafbfc;
+  border-top: 1px solid #eef2f6;
+  font-size: 12px; color: #64748b;
+}
+.portrait-evolution-main {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+}
+.portrait-evo-badge {
+  padding: 1px 7px; border-radius: 999px;
+  background: #fef3c7; color: #b45309; font-size: 11px; font-weight: 600;
+}
+    .portrait-card-icon svg, .profile-summary-edit svg {
+      fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round;
+    }
+    .profile-summary-card-copy { color:#475569; font-size:13px; line-height:1.65; overflow-wrap:anywhere; }
+    .profile-summary-card-copy > :last-child { margin-bottom:0; }
+    .profile-summary-edit svg { width:15px; height:15px; }
+    .profile-summary-edit { flex:0 0 32px; width:32px; min-height:32px; padding:0; border-radius:8px;
+      background:var(--surface); color:var(--accent); font-size:18px; line-height:1; }
+    .profile-summary-editor textarea { width:100%; min-height:124px; resize:vertical; margin-bottom:8px; }
+    .profile-summary-editor .row { justify-content:flex-end; }
+    .profile-summary-editor [role="status"]:empty, #profile-summary-status:empty { display:none; }
+    .profile-summary-editor [role="status"], #profile-summary-status { margin:10px 0 0; }
+    .dreaming-controls { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:0 0 14px; }
+    .dreaming-note { flex-basis:100%; color:var(--muted); font-size:.83rem; }
+    .dreaming-history { border-top:1px solid var(--line); margin-top:14px; padding-top:10px; }
+    .dreaming-change { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:6px 0; }
+    #dreaming-change-list .dreaming-change { display:grid; padding:12px 0; border-bottom:1px solid var(--line); }
+    #dreaming-change-list .link { display:block; min-width:0; overflow:hidden; text-align:left; text-overflow:ellipsis; white-space:nowrap; }
+    #profile-summary .profile-summary-content {
+      overflow:hidden; background:white; border:1px solid #e2eaf4; border-radius:14px;
+      box-shadow:0 2px 10px #172b4d08;
+    }
+    #profile-summary-status:not(:empty) { padding:0 20px 14px; }
     .overview-block { min-width:0; margin-bottom:32px; }
     .overview-heading { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px; }
     .metric-grid { display:grid; grid-template-columns:1.95fr repeat(5,minmax(0,1fr)); padding:16px 0; border-radius:16px; background:linear-gradient(165deg,#f0f6fc,#f7fafa); }
@@ -176,33 +297,74 @@
     #metric-all .metric-value { font-size:34px; }
     #metric-all .metric-label { color:inherit; }
     .overview-emblem { width:64px; height:64px; flex:none; align-self:center; object-fit:contain; }
-    .calendar-panel { --day-size:clamp(11px,calc((100cqw - 70px - 52 * var(--heat-gap)) / 53),22px); position:relative; padding:14px 16px; border:1px solid #e4e4e4; border-radius:16px; }
-    .calendar-frame { display:grid; grid-template-columns:auto minmax(0,1fr); gap:9px; }
-    .calendar-axis,.calendar-week { display:grid; grid-template-rows:18px repeat(7,var(--day-size)); row-gap:var(--heat-gap); }
-    .calendar-axis { align-items:center; font-size:12px; color:var(--muted); }
-    .calendar-scroll { overflow-x:auto; scrollbar-width:thin; }
-    .calendar-plot { display:flex; gap:var(--heat-gap); min-width:calc(53 * 11px + 52 * var(--heat-gap)); }
-    .calendar-week { flex:1; min-width:0; grid-template-columns:minmax(0,1fr); }
-    .calendar-month { align-self:center; white-space:nowrap; font-size:12px; color:var(--muted); }
-    .calendar-week:nth-last-child(-n+2) .calendar-month { justify-self:end; }
-    .heat-day,.heat-key { background:var(--heat-color,var(--heat-empty)); border-radius:5px; }
-    .heat-day { min-height:0; padding:0; border:0; width:100%; }
-    .heat-day:hover,.heat-day:focus-visible { background:var(--heat-color,var(--heat-empty)); outline:2px solid #285792; outline-offset:-2px; }
-    .heat-1 { --heat-color:#cee2fd; } .heat-2 { --heat-color:#a0c7fd; }
-    .heat-3 { --heat-color:var(--overview-blue); } .heat-4 { --heat-color:#0e59cc; }
-    .calendar-tooltip { position:absolute; z-index:1; padding:8px 12px; border-radius:8px; background:var(--surface); box-shadow:0 3px 12px #14243e26; pointer-events:none; font-size:12px; text-align:center; }
-    .calendar-tooltip::after { content:''; position:absolute; top:-4px; left:calc(50% - 4px); width:8px; height:8px; transform:rotate(45deg); background:inherit; }
-    .calendar-tooltip.above::after { top:auto; bottom:-4px; }
-    .calendar-tooltip span { display:block; }
-    .calendar-tooltip span + span { margin-top:4px; }
-    .calendar-footer,.heat-legend { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:12px; }
-    .calendar-footer { min-height:22px; margin-top:14px; flex-wrap:wrap; justify-content:space-between; }
-    .calendar-footer summary { color:var(--color-text-primary); cursor:pointer; list-style:none; }
-    .calendar-footer summary svg { width:12px; height:12px; margin-left:4px; vertical-align:middle; }
-    .calendar-footer details[open] summary svg { transform:rotate(180deg); }
-    .activity-summary { margin-top:6px; }
-    .heat-legend { margin-left:auto; }
-    .heat-key { width:var(--day-size); height:var(--day-size); }
+    .activity-panel { position:relative; min-width:0; border:1px solid #e4e4e7; border-radius:12px; background:var(--surface); overflow:visible; }
+    .activity-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px 18px; padding:12px 18px; border-bottom:1px solid #eef1f5; background:var(--activity-bar-bg); border-radius:11px 11px 0 0; }
+    .activity-metrics { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 18px; min-width:0; }
+    .activity-total-readout { font-size:15px; font-weight:600; color:var(--color-text-primary); letter-spacing:-.01em; }
+    .activity-substats { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px; font-size:12px; color:#5a6577; font-variant-numeric:tabular-nums; }
+    .activity-range-switch { display:inline-flex; align-items:center; padding:2px; border-radius:7px; background:#eaeff6; gap:2px; }
+    .activity-range-switch button { min-height:26px; padding:2px 10px; border:0; border-radius:5px; background:transparent; font-size:12px; color:#526074; white-space:nowrap; }
+    .activity-range-switch button:hover { color:var(--color-text-primary); background:#ffffff80; }
+    .activity-range-switch button[aria-pressed=true] { background:var(--surface); color:var(--color-text-primary); font-weight:600; box-shadow:0 1px 2px #14243e14; }
+    .activity-stage { padding:16px 18px 8px; }
+    .activity-canvas { display:grid; grid-template-columns:34px minmax(0,1fr); gap:8px 10px; align-items:stretch; }
+    .activity-yaxis { display:flex; flex-direction:column; justify-content:space-between; padding:2px 0 24px; text-align:right; font-size:11px; line-height:1; color:#7b8696; font-variant-numeric:tabular-nums; user-select:none; }
+    .activity-scroll { min-width:0; overflow-x:auto; scrollbar-width:thin; padding-bottom:2px; }
+    .activity-plot-wrap { position:relative; min-width:100%; padding-inline:2px; }
+    .activity-gridlines { position:absolute; inset:0 0 24px 0; display:flex; flex-direction:column; justify-content:space-between; pointer-events:none; }
+    .activity-gridlines span { display:block; height:1px; background:#edf1f6; }
+    .activity-gridlines span:last-child { background:#d8e1ec; }
+    .activity-bars { position:relative; z-index:1; display:flex; align-items:flex-end; height:142px; padding-top:4px; gap:var(--bar-gap,2px); }
+    .activity-bar { position:relative; flex:1 1 0; min-width:var(--bar-min,4px); height:100%; min-height:0; padding:0; border:0; border-radius:0; background:transparent; display:flex; align-items:flex-end; justify-content:center; cursor:pointer; }
+    .activity-bar:hover,.activity-bar:focus-visible { background:#f0f5fc; outline:none; }
+    .activity-bar:focus-visible::before { content:''; position:absolute; inset:0; border:1.5px solid var(--activity-focus); border-radius:3px; pointer-events:none; }
+    .activity-bar.selected { background:#eaf2fe; }
+    .activity-bar.selected::after { content:''; position:absolute; left:50%; bottom:-1px; width:min(100%,14px); height:2px; transform:translateX(-50%); background:var(--activity-focus); border-radius:2px; }
+    .activity-stem { display:block; width:min(100%,var(--bar-max,14px)); height:var(--bar-h,3px); border-radius:3px 3px 0 0; background:var(--bar-color,var(--activity-zero)); transition:height .16s ease,background .12s ease; }
+    .activity-bar.heat-0 .activity-stem { --bar-color:var(--activity-zero); height:2px; border-radius:1px; }
+    .activity-bar.heat-1 .activity-stem { --bar-color:var(--activity-low); }
+    .activity-bar.heat-2 .activity-stem { --bar-color:var(--activity-mid); }
+    .activity-bar.heat-3 .activity-stem { --bar-color:var(--activity-high); }
+    .activity-bar.heat-4 .activity-stem { --bar-color:var(--activity-peak); }
+    .activity-bar:hover .activity-stem,.activity-bar.selected .activity-stem { filter:brightness(.88); }
+    .activity-bar.heat-0:hover .activity-stem,.activity-bar.heat-0.selected .activity-stem { background:#b9c8dc; height:4px; }
+    .activity-xaxis { position:relative; height:24px; margin-top:4px; font-size:11px; color:#7b8696; font-variant-numeric:tabular-nums; user-select:none; }
+    .activity-tick { position:absolute; top:4px; transform:translateX(-50%); white-space:nowrap; }
+    .activity-tick.edge-start { transform:none; }
+    .activity-tick.edge-end { transform:translateX(-100%); }
+    .activity-panel[data-range="365"] .activity-plot-wrap { min-width:max(100%, 730px); --bar-gap:0px; --bar-min:2px; --bar-max:3px; }
+    .activity-panel[data-range="90"] .activity-plot-wrap { min-width:max(100%, 540px); --bar-gap:2px; --bar-min:4px; --bar-max:10px; }
+    .activity-panel[data-range="30"] .activity-plot-wrap { min-width:100%; --bar-gap:4px; --bar-min:6px; --bar-max:18px; }
+    .activity-tooltip { position:absolute; z-index:4; padding:7px 11px; border:1px solid #d9e2ee; border-radius:8px; background:var(--surface); box-shadow:0 6px 18px #14243e1f; pointer-events:none; font-size:12px; line-height:1.45; white-space:nowrap; }
+    .activity-tooltip::after { content:''; position:absolute; top:-5px; left:calc(var(--tip-arrow,50%) - 4px); width:8px; height:8px; transform:rotate(45deg); background:var(--surface); border-left:1px solid #d9e2ee; border-top:1px solid #d9e2ee; }
+    .activity-tooltip.above::after { top:auto; bottom:-5px; border-left:0; border-top:0; border-right:1px solid #d9e2ee; border-bottom:1px solid #d9e2ee; }
+    .activity-tooltip.side-right::after { top:14px; left:-5px; border-left:1px solid #d9e2ee; border-bottom:1px solid #d9e2ee; border-top:0; border-right:0; }
+    .activity-tooltip.side-left::after { top:14px; left:auto; right:-5px; border-right:1px solid #d9e2ee; border-top:1px solid #d9e2ee; border-left:0; border-bottom:0; }
+    .activity-tooltip-count { display:block; font-weight:600; color:var(--color-text-primary); font-variant-numeric:tabular-nums; }
+    .activity-tooltip-date { display:block; font-size:11px; color:#647082; margin-top:2px; }
+    .activity-months-wrap { padding:10px 18px 12px; border-top:1px solid #eef1f5; }
+    .activity-months-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 12px; margin-bottom:8px; font-size:12px; color:#5a6577; min-width:0; }
+    .activity-months-head span { min-width:0; overflow-wrap:anywhere; }
+    .activity-months-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(62px,1fr)); gap:6px; }
+    .activity-month-btn { display:grid; gap:5px; min-height:0; padding:6px 7px; border:1px solid #edf1f6; border-radius:7px; background:var(--surface); text-align:left; font-size:11px; color:#5a6577; }
+    .activity-month-btn:hover { background:#f5f8fd; border-color:#cad9ee; }
+    .activity-month-btn[aria-pressed=true] { background:#eef4fe; border-color:#8cb3ee; color:var(--color-text-primary); }
+    .activity-month-top { display:flex; align-items:baseline; justify-content:space-between; gap:4px; width:100%; }
+    .activity-month-name { font-size:11px; color:#647082; white-space:nowrap; }
+    .activity-month-val { font-size:12px; font-weight:600; color:var(--color-text-primary); font-variant-numeric:tabular-nums; }
+    .activity-month-track { display:block; width:100%; height:4px; border-radius:999px; background:#edf1f6; overflow:hidden; }
+    .activity-month-fill { display:block; height:100%; border-radius:999px; background:var(--activity-high); }
+    .activity-footer { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 16px; padding:10px 18px; border-top:1px solid #eef1f5; font-size:12px; color:var(--muted); }
+    .activity-day-readout { display:flex; align-items:center; gap:8px; color:var(--color-text-primary); min-width:0; }
+    .activity-day-dot { width:8px; height:8px; border-radius:999px; background:var(--activity-high); flex:none; }
+    .activity-footer-hint { font-size:12px; color:#7b8696; }
+    .activity-table-toggle { min-height:26px; padding:2px 8px; font-size:12px; color:#4b5563; border-color:#e2e8f0; }
+    .activity-table-wrap { border-top:1px solid #eef1f5; max-height:220px; overflow:auto; padding:0 18px 12px; }
+    .activity-table { width:100%; border-collapse:collapse; font-size:12px; font-variant-numeric:tabular-nums; }
+    .activity-table th,.activity-table td { padding:7px 8px; border-bottom:1px solid #f0f3f7; text-align:left; }
+    .activity-table th { position:sticky; top:0; background:var(--surface); color:#647082; font-weight:600; }
+    .activity-table td:last-child,.activity-table th:last-child { text-align:right; }
+    .activity-table tr.selected td { background:#eef4fe; font-weight:600; }
     .source-row { display:grid; grid-template-columns:clamp(144px,18%,220px) minmax(0,1fr) 8em; width:100%; min-height:38px; gap:12px; padding:4px 0; border:0; text-align:left; font-size:14px; }
     .source-identity { display:flex; align-items:center; gap:8px; min-width:0; }
     .source-icon { width:22px; height:22px; flex:none; object-fit:contain; }
@@ -348,7 +510,11 @@
       .metric { padding:8px 10px; }
       .metric-label { font-size:12px; }
       #metric-all .metric-value { font-size:27px; }
-      .calendar-panel { padding-inline:10px; }
+      .activity-header,.activity-stage,.activity-months-wrap,.activity-footer,.activity-table-wrap { padding-inline:12px; }
+      .activity-panel { max-width:100%; overflow:hidden; }
+      .activity-canvas { grid-template-columns:28px minmax(0,1fr); gap:6px; }
+      .activity-bars { height:118px; }
+      .activity-months-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
       .source-row { grid-template-columns:minmax(0,1fr) auto; gap:4px 8px; padding:6px 3px; }
       .source-row progress { grid-column:1/-1; grid-row:2; height:6px; }
       .source-count { grid-column:2; grid-row:1; }
@@ -415,9 +581,10 @@
       .agent-card { column-gap:10px; padding:12px 14px; }
       .agent-card > .agent-actions { grid-column:1/-1; grid-row:2; justify-self:start; margin:8px 0 0 38px; }
     }
-</style><link rel="stylesheet" href="/portal/video.css"></head>
+</style><link rel="stylesheet" href="/portal/video.css"><link rel="stylesheet" href="/portal/task_memory.css"></head>
 <body><main id="session-expired" class="notice error" role="alert" hidden data-i18n="sessionExpired">访问会话已失效，请从应用重新打开记忆管理。</main><div id="portal-shell" class="app-shell"><aside class="module-sidebar"><div class="brand"><strong data-i18n="brand">记忆管理</strong></div><nav role="tablist" aria-label="页面导航" aria-orientation="vertical" data-i18n-label="pageNavigation"><button id="tab-overview" class="active" data-tab="overview" role="tab" aria-selected="true" aria-controls="overview" tabindex="0"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span data-i18n="overview">记忆概览</span></button>
 <button id="tab-memories" class="" data-tab="memories" role="tab" aria-selected="false" aria-controls="memories" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M3 7h4M3 12h4M3 17h4M10 8h5M10 12h5"/></svg><span data-i18n="memoryLibrary">记忆仓库</span></button>
+<button id="tab-tasks" data-tab="tasks" role="tab" aria-selected="false" aria-controls="tasks" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="18" cy="19" r="2"/><path d="M7 12h4m0 0V5h5m-5 7v7h5"/></svg><span data-i18n="taskMemory">任务记忆</span></button>
 <button id="tab-agents" data-tab="agents" role="tab" aria-selected="false" aria-controls="agents" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-10 0zM12 16v5"/></svg><span data-i18n="agentConnections">Agent 接入</span></button>
 <button id="tab-settings" class="" data-tab="settings" role="tab" aria-selected="false" aria-controls="settings" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h6M14 6h6M4 12h10M18 12h2M4 18h2M10 18h10M10 3v6M14 9v6M6 15v6"/></svg><span data-i18n="configuration">配置</span></button>
 </nav></aside><div class="app-main"><header class="topbar"><button id="language-toggle" type="button" class="language-toggle" lang="en" aria-label="Switch to English">English</button></header><main class="portal-content"><div id="notice" class="notice" role="status" aria-live="polite"></div><section id="overview" role="tabpanel" aria-labelledby="tab-overview">
@@ -446,18 +613,53 @@
     <button id="view-all-activity" class="quiet toolbar-action" type="button"><span data-i18n="viewAllActivity">查看全部</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
   </div>
   <p id="activity-loading" class="muted" role="status"></p>
-  <div id="calendar-panel" class="calendar-panel" hidden>
-    <div class="calendar-frame" id="activity-chart">
-      <div class="calendar-axis" aria-hidden="true"><span style="grid-row:2" data-i18n="monday">周一</span><span style="grid-row:4" data-i18n="wednesday">周三</span><span style="grid-row:6" data-i18n="friday">周五</span></div>
-      <div class="calendar-scroll" id="calendar-scroll"><div class="calendar-plot" id="activity-days"></div></div>
+  <div id="calendar-panel" class="activity-panel" data-range="90" hidden>
+    <div class="activity-header">
+      <div class="activity-metrics">
+        <span id="activity-total" class="activity-total-readout"></span>
+        <div class="activity-substats">
+          <span id="activity-active-days"></span>
+          <span id="activity-peak"></span>
+        </div>
+      </div>
+      <div class="activity-range-switch" role="group" aria-label="时间范围" data-i18n-label="activityRangeLabel">
+        <button id="activity-range-30" type="button" data-range="30" aria-pressed="false" data-i18n="activityRange30">近 30 天</button>
+        <button id="activity-range-90" type="button" data-range="90" aria-pressed="true" data-i18n="activityRange90">近 90 天</button>
+        <button id="activity-range-365" type="button" data-range="365" aria-pressed="false" data-i18n="activityRange365">近一年</button>
+      </div>
     </div>
-    <div id="activity-tooltip" class="calendar-tooltip" aria-hidden="true" hidden><span id="activity-tooltip-date"></span><span id="activity-tooltip-count"></span></div>
-    <div class="calendar-footer">
-      <details>
-        <summary><span id="day-detail"></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
-        <p id="activity-total" class="activity-summary"></p>
-      </details>
-      <span class="heat-legend"><span data-i18n="heatLess">少</span><i aria-hidden="true" class="heat-key heat-0"></i><i aria-hidden="true" class="heat-key heat-1"></i><i aria-hidden="true" class="heat-key heat-2"></i><i aria-hidden="true" class="heat-key heat-3"></i><i aria-hidden="true" class="heat-key heat-4"></i><span data-i18n="heatMore">多</span></span>
+    <div class="activity-stage" id="activity-chart">
+      <div class="activity-canvas">
+        <div class="activity-yaxis" id="activity-yaxis" aria-hidden="true"><span></span><span></span><span>0</span></div>
+        <div class="activity-scroll" id="calendar-scroll">
+          <div class="activity-plot-wrap">
+            <div class="activity-gridlines" aria-hidden="true"><span></span><span></span><span></span></div>
+            <div class="activity-bars" id="activity-days"></div>
+            <div class="activity-xaxis" id="activity-xaxis" aria-hidden="true"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="activity-tooltip" class="activity-tooltip" aria-hidden="true" hidden><span id="activity-tooltip-count" class="activity-tooltip-count"></span><span id="activity-tooltip-date" class="activity-tooltip-date"></span></div>
+    <div class="activity-months-wrap">
+      <div class="activity-months-head">
+        <span data-i18n="activityMonthlyTitle">按月汇总（点击切换该月）</span>
+        <span id="activity-scope-hint"></span>
+      </div>
+      <div id="activity-months" class="activity-months-grid"></div>
+    </div>
+    <div class="activity-footer">
+      <div class="activity-day-readout">
+        <i class="activity-day-dot" aria-hidden="true"></i>
+        <span id="day-detail"></span>
+      </div>
+      <button id="activity-table-toggle" class="activity-table-toggle" type="button" aria-expanded="false" aria-controls="activity-table-wrap" data-i18n="activityTableShow">数据明细</button>
+    </div>
+    <div id="activity-table-wrap" class="activity-table-wrap" hidden>
+      <table class="activity-table">
+        <thead><tr><th data-i18n="activityTableDate">日期</th><th data-i18n="activityTableCount">新增条数</th></tr></thead>
+        <tbody id="activity-table-body"></tbody>
+      </table>
     </div>
   </div>
 </section>
@@ -469,21 +671,14 @@
   <div class="overview-heading">
     <h2 id="profile-summary-title" data-i18n="profileSummaryTitle">记忆摘要</h2>
     <div class="memory-heading-actions">
-      <button id="edit-profile-summary" class="pill-button" type="button" hidden data-i18n="profileSummaryEdit">编辑摘要</button>
       <button id="update-profile-summary" class="pill-button" type="button" hidden data-i18n="profileSummaryUpdate">更新摘要</button>
     </div>
   </div>
   <div class="profile-summary-content">
-  <div id="profile-summary-body" class="profile-summary-body"></div>
-  <form id="profile-summary-form" hidden>
-    <label for="profile-summary-input" data-i18n="profileSummaryMarkdown">摘要正文（Markdown）</label>
-    <textarea id="profile-summary-input" spellcheck="false"></textarea>
-    <div class="row">
-      <button id="cancel-profile-summary" class="pill-button" type="button" data-i18n="cancel">取消</button>
-      <button id="save-profile-summary" class="emphasis pill-button" type="submit" data-i18n="profileSummarySave">保存摘要</button>
-    </div>
-  </form>
-  <p id="profile-summary-status" class="muted small" role="status"></p>
+    <div id="profile-summary-hero" class="portrait-hero" hidden></div>
+    <div id="profile-summary-body" class="portrait-document" hidden></div>
+    <div id="profile-summary-footer" class="portrait-evolution" hidden></div>
+    <p id="profile-summary-status" class="muted small" role="status"></p>
   </div>
 </section>
 </section><section id="memories" role="tabpanel" aria-labelledby="tab-memories" hidden>
@@ -491,9 +686,15 @@
     <div><h1 id="memory-page-title" data-i18n="memoryLibrary">记忆仓库</h1><p id="memory-page-description" class="muted" data-i18n="allMyMemoriesHint">汇总所有记忆来源，按需筛选与管理。</p></div>
     <div class="memory-heading-actions">
       <button id="refresh" class="quiet toolbar-action" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13a9 9 0 1 0-6 7m6-12v5h-5"/></svg><span data-i18n="refreshOverview">刷新</span></button>
+      <button id="run-dreaming" class="pill-button" type="button" hidden data-i18n="dreamingRun">闲时整理</button>
       <button id="open-add" class="emphasis pill-button" type="button" data-i18n="addMemory">新增记忆</button>
     </div>
   </div>
+  <div id="dreaming-controls" class="dreaming-controls" hidden>
+    <span id="dreaming-status" class="muted small" role="status"></span>
+    <button id="dreaming-changes" class="link small" type="button" aria-controls="dreaming-results" aria-expanded="false" hidden data-i18n="dreamingChanges">查看本次变化</button>
+  </div>
+  <section id="dreaming-results" class="dreaming-history" aria-label="本次整理变化" hidden></section>
   <div class="memory-topics" role="group" aria-label="记忆分类导航" data-i18n-label="memoryTopics">
     <button id="topic-all" type="button" aria-pressed="true" data-i18n="allMemories">全部记忆</button>
     <button id="topic-team" type="button" aria-pressed="false" data-i18n="teamMemory">团队记忆</button>
@@ -531,6 +732,7 @@
           <div id="status-shortcuts" class="status-tabs" role="group" aria-label="快捷状态筛选" data-i18n-label="quickStatusFilters">
             <button type="button" data-status="*" aria-pressed="false" data-i18n="all">全部</button>
             <button type="button" data-status="active" aria-pressed="true" data-i18n="activeMemories">有效记忆</button>
+            <button type="button" data-status="archived" aria-pressed="false" data-i18n="archived">已归档</button>
             <button type="button" data-status="superseded" aria-pressed="false" data-i18n="correctionHistory">纠正历史</button>
             <button type="button" data-status="forgotten" aria-pressed="false" data-i18n="forgotten">已遗忘</button>
           </div>
@@ -564,6 +766,7 @@
       <div id="memory-list" class="memory-list" aria-label="记忆列表" data-i18n-label="memoryList"></div>
       <div id="memory-pager" class="pager" hidden><div class="row page-size-group"><label for="page-size" style="margin:0" data-i18n="perPage">每页</label><select id="page-size"><option value="20" data-i18n="pageSize20">20 条</option><option value="50" data-i18n="pageSize50">50 条</option><option value="100" data-i18n="pageSize100">100 条</option></select></div><div class="row"><button id="previous" type="button" disabled data-i18n="previousPage">上一页</button><span id="page-info"></span><button id="next" type="button" disabled data-i18n="nextPage">下一页</button></div></div>
     </div></section>
+<section id="tasks" role="tabpanel" aria-labelledby="tab-tasks" hidden></section>
 <section id="agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
   <div class="page-heading">
     <div><h1 data-i18n="agentConnections">Agent 接入</h1><p class="muted" data-i18n="agentConnectionsIntro">发现本机的 Agent 客户端，管理它们与记忆服务的连接。</p></div>
@@ -687,6 +890,10 @@
     <li data-i18n="memoryGuideSearch"></li><li data-i18n="memoryGuideManage"></li><li data-i18n="memoryGuideAdd"></li>
   </ul>
 </dialog>
+<dialog id="dreaming-change-dialog" class="detail-drawer" aria-labelledby="dreaming-change-title">
+  <div class="dialog-header"><h2 id="dreaming-change-title"></h2><button id="close-dreaming-change" type="button" class="quiet" aria-label="关闭整理详情" data-i18n-label="dreamingCloseDetail">×</button></div>
+  <div id="dreaming-change-list" class="detail-pane"></div>
+</dialog>
 <dialog id="detail-dialog" class="detail-drawer" aria-labelledby="detail-dialog-title">
   <div class="dialog-header"><h2 id="detail-dialog-title" data-i18n="memoryDetail">记忆详情</h2><button id="close-detail" type="button" class="quiet" aria-label="关闭记忆详情" data-i18n-label="closeMemoryDetail">×</button></div>
   <div id="memory-detail" class="detail-pane" aria-live="polite"></div>
@@ -696,7 +903,11 @@
 <dialog id="experience-dialog" class="detail-drawer" aria-labelledby="experience-detail-title">
   <div class="dialog-header"><h2 id="experience-detail-title" data-i18n="experienceDetail">经验详情</h2><button id="close-experience-detail" type="button" class="quiet" data-i18n-label="closeExperienceDetail">×</button></div>
   <div id="experience-detail" class="detail-pane" aria-live="polite"></div>
-</dialog><script>
+</dialog>
+<aside id="task-memory-drawer" class="detail-drawer task-drawer" role="dialog" aria-labelledby="task-drawer-title" hidden>
+  <div class="dialog-header"><div id="task-drawer-heading" class="row"><h2 id="task-drawer-title"></h2></div><button id="close-task-drawer" type="button" class="quiet" aria-label="关闭记忆详情" data-i18n-label="closeMemoryDetail">&#215;</button></div>
+  <div id="task-drawer-body" class="detail-pane" aria-live="polite"></div>
+</aside><script>
 'use strict';
 
 const messages = {
@@ -707,6 +918,7 @@ const messages = {
   pageNavigation: ["页面导航", "Page navigation"],
   overview: ["记忆概览", "Memory Overview"],
   memoryLibrary: ["记忆仓库", "Memory Library"],
+  taskMemory: ["任务记忆", "Task Memory"],
   userProfile: ["用户画像", "User Profile"],
   projectKnowledge: ["项目知识", "Project Knowledge"],
   experiences: ["经验记忆", "Experience Memory"],
@@ -899,21 +1111,80 @@ const messages = {
   loadingOverview: ["正在读取记忆…", "Reading memories…"],
   dailyActivity: ["每日新增","Daily additions"],
   viewAllActivity: ["查看全部","View all"],
-  monday: ["周一","Mon"],
-  wednesday: ["周三","Wed"],
-  friday: ["周五","Fri"],
-  heatLess: ["少","Less"],
-  heatMore: ["多","More"],
+  activityRangeLabel: ["时间范围", "Time range"],
+  activityRange30: ["近 30 天", "30d"],
+  activityRange90: ["近 90 天", "90d"],
+  activityRange365: ["近一年", "1y"],
+  activityMonthlyTitle: ["月度分布（点选月份聚焦）", "Monthly breakdown (select to focus)"],
+  activityActiveDays: [n => `活跃 ${n} 天`, n => `${n} active ${n === 1 ? 'day' : 'days'}`],
+  activityPeak: [(n, date) => `峰值 ${n} 条（${date}）`, (n, date) => `Peak ${n} (${date})`],
+  activityPeakNone: ["暂无写入峰值", "No peak yet"],
+  activityScopeDays: [(days, count) => `当前视图：近 ${days} 天共 ${count} 条`, (days, count) => `Showing last ${days} days: ${count} total`],
+  activityScopeMonth: [(month, count) => `当前视图：${month} 共 ${count} 条`, (month, count) => `Showing ${month}: ${count} total`],
+  activityTableShow: ["数据明细", "Table view"],
+  activityTableHide: ["收起明细", "Hide table"],
+  activityTableDate: ["日期", "Date"],
+  activityTableCount: ["新增条数", "Added"],
+  activityTableEmpty: ["所选范围内暂无写入记录", "No additions in this range"],
   profileSummaryTitle: ["记忆摘要", "Memory Summary"],
-  profileSummaryEdit: ["编辑摘要", "Edit summary"],
+  dreamingChanges: ["查看本次变化", "View latest changes"],
+  dreamingRun: ["闲时整理", "Organize now"],
+  dreamingIdle: ["记忆整理 · 空闲", "Memory organization · Idle"],
+  dreamingRunning: ["正在整理记忆…", "Organizing memories…"],
+  dreamingSkipped: ["本轮跳过，用户仍在使用", "Skipped while the user was active"],
+  dreamingUnchanged: ["已完成，无需调整", "Completed, no changes needed"],
+  dreamingChangesCount: [count => `${count} 处变化`, count => `${count} changes`],
+  dreamingMergedCount: [count => `合并了 ${count} 条`, count => `Merged ${count} memories`],
+  dreamingArchivedCount: [count => `归档了 ${count} 条`, count => `Archived ${count} memories`],
+  dreamingCorrectedCount: [count => `纠正了 ${count} 条`, count => `Corrected ${count} memories`],
+  dreamingCloseDetail: ["关闭整理详情", "Close organization details"],
+  dreamingDeferred: [count => `${count} 条暂缓`, count => `${count} deferred`],
+  dreamingFailed: ["本次整理未完成", "Organization did not finish"],
+  dreamingModelError: ["记忆模型未返回可用结果，整理未完成", "The memory model did not return a usable result"],
+  dreamingModelTimeout: ["记忆模型请求超时，整理未完成", "The memory model request timed out"],
+  dreamingManual: ["手动整理", "Manual run"],
+  dreamingAutomatic: ["自动整理", "Automatic run"],
+  dreamingHistory: ["整理记录", "Organization history"],
+  dreamingJustNow: ["刚刚", "Just now"],
+  dreamingDuplicate: ["合并了重复记忆", "Merged a duplicate memory"],
+  dreamingComplement: ["补充了记忆细节", "Added details to a memory"],
+  dreamingCorrection: ["纠正了记忆", "Corrected a memory"],
+  dreamingDuplicateArchived: ["与另一条记忆重复，已归档", "Archived as a duplicate"],
+  dreamingComplementArchived: ["内容已合入保留记录", "Merged into the retained memory"],
+  dreamingSuperseded: ["已被新说法接替", "Replaced by a corrected memory"],
+  dreamingRetained: ["查看保留记录", "View retained memory"],
+  dreamingCurrent: ["查看当前版本", "View current version"],
+  dreamingEvidence: ["查看原记录", "View original memory"],
+  dreamingEffective: [time => `生效时间 · ${time}`, time => `Effective · ${time}`],
+  profileSummaryEdit: [title => "编辑" + title, title => "Edit " + title],
+  profileSummaryPersona: ["人物档案", "Personal Profile"],
+  profileSummaryPreferences: ["个人偏好与协作方式", "Preferences and Collaboration"],
+  profileSummaryGoals: ["当前阶段与长期目标", "Current Work and Long-term Goals"],
+  profileSummaryEnvironment: ["工作背景与常用环境", "Work Background and Environment"],
+  profilePortraitTitle: ["个人画像", "Personal profile"],
+  profilePortraitSub: ["从个人记忆整理，可查看和编辑全文", "From your memories. View and edit the full profile."],
+  profilePortraitActive: [count => count + " 条有效记忆", count => count + " active memories"],
+  profilePortraitLatest: ["最近巩固", "Latest consolidation"],
+  profilePortraitKeywords: ["画像关键词", "Profile keywords"],
+  profileExpand: ["展开全文", "Show full profile"],
+  profileCollapse: ["收起", "Collapse profile"],
+  profilePortraitNoRuns: ["暂无整理记录", "No consolidation history yet"],
+  profilePortraitParticipated: [count => count + " 条记忆参与整理",
+    count => count + (count === 1 ? " memory reviewed" : " memories reviewed")],
+  profilePortraitNone: ["暂无需要整理的新记忆", "No new memories to organize"],
+  profilePortraitNoChanges: ["未发现需合并的记忆", "No merges needed"],
+  profilePortraitMerged: [count => "合并 " + count + " 条", count => "Merged " + count],
+  profilePortraitArchived: [count => "归档 " + count + " 条", count => "Archived " + count],
+  profilePortraitUpdated: ["个人画像已更新", "Profile updated"],
+  profileSummarySectionEmpty: ["暂无内容", "No content yet"],
+  profileSummaryFenceError: ["请先补齐 Markdown 代码块的结束标记。", "Close the Markdown code block before saving."],
   profileSummaryUpdate: ["更新摘要", "Update summary"],
   profileSummaryUpdating: ["正在根据新增记忆整理摘要…", "Updating the summary from new memories…"],
   profileSummaryUpdated: ["记忆摘要已更新。", "Memory summary updated."],
-  profileSummaryUnchanged: ["记忆摘要没有变化。", "Memory summary is unchanged."],
   profileSummaryUpdateError: ["无法更新记忆摘要，请重试。", "Could not update the memory summary. Try again."],
   profileSummaryUpdateTimeout: ["暂未收到更新结果。请稍后查看摘要。", "The update result is still pending. Check the summary again later."],
   profileSummaryMarkdown: ["摘要正文（Markdown）", "Summary (Markdown)"],
-  profileSummarySave: ["保存摘要", "Save summary"],
+  profileSummarySave: ["保存", "Save"],
   profileSummaryEmpty: ["还没有记忆摘要。你可以先补充想让助手记住的信息。", "No summary yet. You can add information you want the assistant to remember."],
   profileSummaryUnavailable: ["当前实例不支持记忆摘要。", "Memory summaries are unavailable for this instance."],
   profileSummaryLoading: ["正在读取记忆摘要…", "Loading memory summary…"],
@@ -1409,7 +1680,7 @@ function expireSession(){
   sessionExpired=true;
   window.dispatchEvent(new Event('portal-session-expired'));
   portalSession=undefined;
-  if(history.state?.sharedPortalToken||history.state?.experiencePortalToken)history.replaceState(null,'');
+  if(history.state?.portalPageSession)history.replaceState(null,'');
   $('portal-shell').hidden=true;
   $('session-expired').hidden=false;
   for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();
@@ -1427,15 +1698,14 @@ const browserReady=(async()=>{
     if(response.status===401){expireSession();return;}
     if(!response.ok)throw portalError(msg('bootstrapFailed'));
     session=await response.json();
-    if(session.experience_bound===true){
-      history.replaceState({...history.state,experiencePortalToken:session.session_token},'');
+    if(session.session_token){
+      history.replaceState({...history.state,portalPageSession:session},'');
     }
-    if(session.shared===true)history.replaceState({...history.state,sharedPortalToken:session.session_token},'');
-  }else if(history.state?.sharedPortalToken){
-    session={shared:true,session_token:history.state.sharedPortalToken};
+  }else{
+    session=history.state?.portalPageSession;
   }
-  experienceBound=Boolean(history.state?.experiencePortalToken);
-  portalSession=session?.session_token||history.state?.experiencePortalToken;
+  experienceBound=session?.experience_bound===true;
+  portalSession=session?.session_token;
   sharedPortal=session?.shared===true;
   if(sharedPortal){
     $('configuration-instance').hidden=false;
@@ -1487,6 +1757,9 @@ function memoryViewOf(unit){
     shareable:metadata.shareable===true&&!(destination&&metadata.memory_class==='daily_memory'),
     title:typeof metadata.md_title==='string'?metadata.md_title.trim():'',
     created_at:unit.temporal.t_ingest,
+    dreaming_history:(Array.isArray(metadata.dreaming_history)?metadata.dreaming_history:[])
+      .flatMap(value=>{try{return [JSON.parse(value)];}catch{return [];}})
+      .filter(change=>change && ['duplicate','complement','correction'].includes(change.action)),
   };
 }
 async function listMemories({offset=0,limit=50,...personal}={}){
@@ -1511,6 +1784,43 @@ function forgetRecord(ref){
 function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)setText(el,text);if(cls)el.className=cls;return el;}
 function button(text,handler,cls=''){const el=node('button',text,cls);el.type='button';el.onclick=handler;return el;}
 function titleOf(item){if(item.title)return item.title;let first=(item.content||'').trim().split(/\n/).find(line=>line.trim());if(!first)return msg('emptyMemoryTitle');const space=first.indexOf(' ');if(space>3&&space<32&&/[\u3400-\u9fff]/.test(first.slice(0,space)))first=first.slice(0,space);return first.length>32?first.slice(0,32)+'…':first;}
+function relativeRunTime(value) {
+  const age = Math.max(0, (Date.now() - Date.parse(value)) / 1000);
+  if (!Number.isFinite(age)) return '';
+  if (age < 60) return msg('dreamingJustNow');
+  const [unit, size] = age >= 86400 ? ['day', 86400] : age >= 3600 ? ['hour', 3600] : ['minute', 60];
+  return new Intl.RelativeTimeFormat(language === 'en' ? 'en' : 'zh-CN', {numeric:'always'})
+    .format(-Math.floor(age / size), unit);
+}
+function dreamingAction(change) {
+  if (change.role === 'retired') return msg({
+    duplicate:'dreamingDuplicateArchived', complement:'dreamingComplementArchived',
+    correction:'dreamingSuperseded',
+  }[change.action]);
+  return msg({duplicate:'dreamingDuplicate', complement:'dreamingComplement',
+    correction:'dreamingCorrection'}[change.action]);
+}
+function dreamingRef(value) {
+  return value?.scope && typeof value.unit_id === 'string' ? recordKey(value.scope, value.unit_id) : '';
+}
+async function openDreamingRecord(value, kind, follow=false) {
+  let ref = dreamingRef(value);
+  if (!ref) return;
+  if (!follow) return selectMemory({ref}, kind);
+  const visited = new Set();
+  try {
+    while (ref && visited.size < 32 && !visited.has(ref)) {
+      visited.add(ref);
+      const record = await fetchRecord(ref);
+      const event = record.dreaming_history?.at(-1);
+      const next = event?.role === 'retired' ? dreamingRef(event.kept) : '';
+      if (!next || next === ref) return selectMemory({ref}, kind);
+      ref = next;
+    }
+  } catch (error) {
+    notice(errorText(error), true);
+  }
+}
 function summaryOf(item){const text=(item.content||'').trim();if(!text)return '';const title=titleOf(item);return text.startsWith(title+' ')||text.startsWith(title+'\n')?text.slice(title.length).trim():text;}
 const dateFormats=Object.fromEntries(['zh-CN','en'].map(locale=>[
   locale,new Intl.DateTimeFormat(locale,{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}),
@@ -1678,7 +1988,7 @@ function renderNavigation(name){
   activeTab=name;
   const panel=isMemoryView(name)?'memories':name;
   if(panel==='memories')memoryView=name;
-  for(const id of ['overview','memories','agents','settings']){
+  for(const id of ['overview','memories','tasks','agents','settings']){
     const selected=panel===id,tab=$('tab-'+id);
     tab.classList.toggle('active',selected);
     tab.setAttribute('aria-selected',String(selected));
@@ -1801,7 +2111,14 @@ function cards(target,items){
       actions.append(batchControl(correct),batchControl(forget));
       row.append(actions);
     }
-    row.append(meta);root.append(row);
+    const event=item.dreaming_history?.at(-1);
+    if(event){
+      const note=node('span',joinText([relativeRunTime(event.at),dreamingAction(event)],' · '),'dreaming-note');
+      setText(note,timeLabel(event.at),'title');
+      meta.append(note);
+    }
+    row.append(meta);
+    root.append(row);
   }
 }
 function renderDetail(item,kind){
@@ -1828,6 +2145,22 @@ function renderDetail(item,kind){
   if(item.supersedes)addPair(meta,msg('previousVersion'),item.supersedes);
   const raw=node('dd');raw.append(node('pre',JSON.stringify({source_app:item.source||'',agent_label:item.agent_label||'',agent:item.agent||'',project:item.project||'',session:item.session||'',source_ref:item.source_ref||''},null,2)));
   meta.append(node('dt',msg('recordSourceFields')),raw);root.append(meta);
+  if(item.dreaming_history?.length){
+    const historyBlock=node('section',undefined,'dreaming-history');
+    historyBlock.append(node('h3',msg('dreamingHistory')));
+    for(const event of [...item.dreaming_history].reverse()){
+      const line=node('div',undefined,'dreaming-change');
+      line.append(node('span',joinText([timeLabel(event.at),dreamingAction(event)],' · ')));
+      if(event.effective_at)line.append(node('span',msg('dreamingEffective',timeLabel(event.effective_at)),'muted small'));
+      const related=event.role==='retired'?event.kept:event.retired;
+      if(dreamingRef(related)){
+        const label=event.role==='retired'?(event.action==='correction'?'dreamingCurrent':'dreamingRetained'):'dreamingEvidence';
+        line.append(button(msg(label),()=>openDreamingRecord(related,kind,event.role==='retired'),'link small'));
+      }
+      historyBlock.append(line);
+    }
+    root.append(historyBlock);
+  }
   const footer=$('detail-footer');
   footer.replaceChildren(button(msg('detailDataSources'),sourceHelp,'link'),actions);
   footer.hidden=false;
@@ -1849,6 +2182,8 @@ async function selectMemory(item,kind){
   }
 }
 async function loadMemories(reset=false){
+  $('dreaming-results').hidden=true;
+  $('dreaming-changes').setAttribute('aria-expanded','false');
   const sequence=++memoryRequest;memoryLoading=true;$('memory-list').inert=true;$('memory-list').setAttribute('aria-busy','true');checked.clear();updateSelection();closeDetail();
   for(const b of document.querySelectorAll('[data-status]')){const active=b.dataset.status===$('lifecycle').value;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));}
   syncTopicShortcut();if(reset){offset=0;snapshot=null;}notifyMemoryView();
@@ -2965,7 +3300,7 @@ $('close-memory-guide').onclick=()=>$('memory-guide').close();
 for(const id of ['close-memory-dialog','cancel-memory-dialog'])$(id).onclick=()=>{if(!mutationBusy)$('memory-dialog').close();};
 for(const id of ['close-forget-dialog','cancel-forget'])$(id).onclick=()=>{if(!mutationBusy)$('forget-dialog').close();};
 for(const id of ['memory-dialog','forget-dialog'])$(id).addEventListener('cancel',event=>{if(mutationBusy)event.preventDefault();});
-for(const id of ['memory-dialog','forget-dialog','sources-dialog','detail-dialog','experience-dialog','memory-guide'])$(id).addEventListener('keydown',event=>{if(event.key!=='Tab')return;const controls=[...$(id).querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),summary,a[href]')].filter(el=>el.getClientRects().length);const first=controls[0],last=controls.at(-1);if(!first){event.preventDefault();return;}if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}});
+for(const id of ['memory-dialog','forget-dialog','sources-dialog','detail-dialog','experience-dialog','memory-guide','dreaming-change-dialog'])$(id).addEventListener('keydown',event=>{if(event.key!=='Tab')return;const controls=[...$(id).querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),summary,a[href]')].filter(el=>el.getClientRects().length);const first=controls[0],last=controls.at(-1);if(!first){event.preventDefault();return;}if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}});
 function updateMemoryCounter(){const input=$('new-memory');setText($('memory-counter'),msg('characterCount',input.value.length,input.maxLength));}
 $('new-memory').oninput=updateMemoryCounter;
 $('memory-back').onclick=()=>{editorPreview=false;prepareEditor();$('new-memory').focus();};
@@ -3128,10 +3463,14 @@ const overviewFormats = Object.fromEntries(['zh-CN', 'en'].map(locale => [
   locale, {
     share: new Intl.NumberFormat(locale, {style:'percent', maximumFractionDigits:1}),
     month: new Intl.DateTimeFormat(locale, {month:'short', timeZone:'UTC'}),
+    yearMonth: new Intl.DateTimeFormat(locale, {year:'numeric', month:'short', timeZone:'UTC'}),
+    monthDay: new Intl.DateTimeFormat(locale, {month:'numeric', day:'numeric', timeZone:'UTC'}),
     day: new Intl.DateTimeFormat(locale, {dateStyle:'long', timeZone:'UTC'}),
     shortDay: new Intl.DateTimeFormat(locale, {year:'numeric', month:'numeric', day:'numeric', timeZone:'UTC'}),
   },
 ]));
+
+const activityState = {entries: [], months: [], range: 365, activeMonth: null, selectedIndex: -1, tableOpen: false};
 
 function showActivityTooltip(cell, date, count) {
   const tooltip = $('activity-tooltip');
@@ -3139,45 +3478,156 @@ function showActivityTooltip(cell, date, count) {
   setText($('activity-tooltip-count'), msg('activityDayCount', count));
   tooltip.hidden = false;
   const panel = $('calendar-panel').getBoundingClientRect();
-  const day = cell.getBoundingClientRect();
-  const above = day.top - panel.top >= tooltip.offsetHeight + 10;
-  const center = day.left - panel.left + day.width / 2;
-  const left = Math.max(8, Math.min(center - tooltip.offsetWidth / 2, panel.width - tooltip.offsetWidth - 8));
+  const stage = $('activity-chart').getBoundingClientRect();
+  const anchor = (cell.firstElementChild || cell.children?.[0] || cell).getBoundingClientRect();
+  const tipWidth = tooltip.offsetWidth || 0;
+  const tipHeight = tooltip.offsetHeight || 0;
+  const minTop = Math.max(8, stage.top - panel.top + 2);
+  const aboveTop = anchor.top - panel.top - tipHeight - 8;
+  const above = aboveTop >= minTop;
+  const top = above ? aboveTop : Math.max(minTop, anchor.top - panel.top + 8);
+  const center = anchor.left - panel.left + anchor.width / 2;
+  let left = Math.max(8, Math.min(center - tipWidth / 2, panel.width - tipWidth - 8));
+  let side = null;
+  if (!above) {
+    const anchorRight = anchor.right ?? anchor.left + anchor.width;
+    const rightSpace = panel.width - 8 - (anchorRight - panel.left + 10);
+    const leftSpace = anchor.left - panel.left - 10 - 8;
+    if (rightSpace >= tipWidth) {
+      left = anchorRight - panel.left + 10;
+      side = 'right';
+    } else if (leftSpace >= tipWidth) {
+      left = anchor.left - panel.left - tipWidth - 10;
+      side = 'left';
+    }
+  }
+  const arrowLeft = Math.max(12, Math.min(center - left, tipWidth - 12));
   tooltip.style.left = left + 'px';
-  tooltip.style.top = (above ? day.top - tooltip.offsetHeight - 7 : day.bottom + 7) - panel.top + 'px';
+  tooltip.style.top = top + 'px';
+  tooltip.style.setProperty?.('--tip-arrow', arrowLeft + 'px');
   tooltip.classList.toggle('above', above);
+  tooltip.classList.toggle('side-left', side === 'left');
+  tooltip.classList.toggle('side-right', side === 'right');
 }
 
-function renderActivity({start_date, daily_counts}) {
-  const plot = $('activity-days');
-  const firstDay = new Date(start_date + 'T00:00:00Z');
-  const cells = [];
-  let week, currentCell, latestWrite;
-  function selectDay(cell, label) {
-    if (currentCell) currentCell.tabIndex = -1;
-    currentCell = cell;
-    cell.tabIndex = 0;
-    setText($('day-detail'), label);
+function niceActivityCeiling(maxCount) {
+  if (maxCount <= 2) return 2;
+  if (maxCount <= 4) return 4;
+  const power = 10 ** Math.floor(Math.log10(maxCount));
+  const scaled = maxCount / power;
+  const step = scaled <= 1 ? 1 : scaled <= 1.2 ? 1.2 : scaled <= 2 ? 2 : scaled <= 3 ? 3 : scaled <= 4 ? 4 : scaled <= 5 ? 5 : scaled <= 6 ? 6 : scaled <= 8 ? 8 : 10;
+  let value = Math.max(2, Math.ceil(step * power));
+  if (value % 2 === 1) value += 1;
+  return value;
+}
+
+function activitySlice() {
+  const {entries, range, activeMonth} = activityState;
+  if (activeMonth) return entries.filter(item => item.monthKey === activeMonth);
+  if (range >= entries.length) return entries;
+  return entries.slice(entries.length - range);
+}
+
+function syncActivityControls() {
+  const panel = $('calendar-panel');
+  const effectiveRange = activityState.activeMonth ? 30 : activityState.range;
+  panel.setAttribute('data-range', String(effectiveRange));
+  for (const r of [30, 90, 365]) {
+    const btn = $('activity-range-' + r);
+    if (btn) btn.setAttribute('aria-pressed', String(!activityState.activeMonth && activityState.range === r));
   }
+  const monthsRoot = $('activity-months');
+  for (const child of monthsRoot.children) {
+    child.setAttribute('aria-pressed', String(child.dataset.month === activityState.activeMonth));
+  }
+}
+
+function renderActivityTable(slice) {
+  const body = $('activity-table-body');
+  if (!body) return;
+  body.replaceChildren();
+  const nonZero = slice.filter(item => item.count > 0).reverse();
+  if (!nonZero.length) {
+    const row = node('tr');
+    const cell = node('td', msg('activityTableEmpty'));
+    cell.setAttribute('colspan', '2');
+    row.append(cell);
+    body.append(row);
+    return;
+  }
+  for (const item of nonZero) {
+    const row = node('tr');
+    if (item.index === activityState.selectedIndex) row.classList.add('selected');
+    row.append(
+      node('td', () => overviewFormats[language].day.format(item.date)),
+      node('td', msg('activityDayCount', item.count)),
+    );
+    body.append(row);
+  }
+}
+
+function renderActivityView() {
+  const plot = $('activity-days');
+  const xaxis = $('activity-xaxis');
+  const yaxis = $('activity-yaxis');
   const hideTooltip = () => { $('activity-tooltip').hidden = true; };
-  for (const [index, count] of daily_counts.entries()) {
-    // The server already resolved local calendar dates. Use UTC arithmetic to step over DST.
-    const date = new Date(firstDay);
-    date.setUTCDate(firstDay.getUTCDate() + index);
-    const weekday = (date.getUTCDay() + 6) % 7;
-    if (!week || weekday === 0) {
-      week = node('div', undefined, 'calendar-week');
-      plot.append(week);
+  hideTooltip();
+  plot.replaceChildren();
+  xaxis.replaceChildren();
+  syncActivityControls();
+
+  const slice = activitySlice();
+  if (!slice.length) return;
+
+  const sliceTotal = slice.reduce((sum, item) => sum + item.count, 0);
+  const maxCount = slice.reduce((max, item) => Math.max(max, item.count), 0);
+  const ceiling = niceActivityCeiling(maxCount);
+  const midTick = ceiling % 2 === 0 ? String(ceiling / 2) : String(Math.round(ceiling / 2));
+
+  yaxis.replaceChildren(node('span', String(ceiling)), node('span', midTick), node('span', '0'));
+
+  if (activityState.activeMonth) {
+    const monthMeta = activityState.months.find(m => m.key === activityState.activeMonth);
+    setText($('activity-scope-hint'), msg('activityScopeMonth', () => overviewFormats[language].yearMonth.format(monthMeta.date), sliceTotal));
+  } else {
+    setText($('activity-scope-hint'), msg('activityScopeDays', slice.length, sliceTotal));
+  }
+
+  const cells = [];
+  let currentCell = null;
+  function selectDay(cell, item) {
+    if (currentCell) {
+      currentCell.tabIndex = -1;
+      currentCell.classList.remove('selected');
     }
-    if (date.getUTCDate() === 1 || (index === 0 && date.getUTCDate() <= 14)) {
-      const month = node('span', () => overviewFormats[language].month.format(date), 'calendar-month');
-      month.style.gridRow = '1';
-      week.append(month);
+    currentCell = cell;
+    activityState.selectedIndex = item.index;
+    cell.tabIndex = 0;
+    cell.classList.add('selected');
+    setText($('day-detail'), item.label);
+    if (activityState.tableOpen) renderActivityTable(slice);
+  }
+
+  const tickIndices = new Set();
+  if (slice.length > 60) {
+    for (const [i, item] of slice.entries()) {
+      if (item.date.getUTCDate() === 1 || (i === 0 && item.date.getUTCDate() <= 14)) tickIndices.add(i);
     }
-    const level = count >= 10 ? 4 : count >= 5 ? 3 : count >= 2 ? 2 : count > 0 ? 1 : 0;
-    const label = msg('activityDay', () => overviewFormats[language].day.format(date), count);
-    const cell = button('', () => selectDay(cell, label), 'heat-day heat-' + level);
-    cell.style.gridRow = String(weekday + 2);
+  } else {
+    const step = slice.length <= 16 ? 3 : slice.length <= 35 ? 5 : 10;
+    for (let i = 0; i < slice.length; i += step) tickIndices.add(i);
+    tickIndices.add(slice.length - 1);
+  }
+
+  let selectedCell = null;
+  let latestWriteCell = null;
+  for (const [i, item] of slice.entries()) {
+    const {date, count, level, label} = item;
+    const cell = button('', () => selectDay(cell, item), 'activity-bar heat-' + level);
+    const stem = node('span', undefined, 'activity-stem');
+    const ratio = count > 0 ? Math.max(0.08, Math.min(1, count / ceiling)) : 0;
+    stem.style.height = count > 0 ? Math.round(ratio * 100) + '%' : '2px';
+    cell.append(stem);
     cell.tabIndex = -1;
     setText(cell, label, 'aria-label');
     cell.onmouseenter = () => showActivityTooltip(cell, date, count);
@@ -3188,24 +3638,121 @@ function renderActivity({start_date, daily_counts}) {
     };
     cell.onblur = hideTooltip;
     cell.onkeydown = event => {
-      // Columns are weeks. Move vertically by day and horizontally by week.
-      const moves = {ArrowUp:-1, ArrowDown:1, ArrowLeft:-7, ArrowRight:7, Home:-index, End:daily_counts.length-1-index};
+      const moves = {ArrowLeft:-1, ArrowRight:1, ArrowUp:-7, ArrowDown:7, Home:-i, End:slice.length - 1 - i};
       if (event.key === 'Escape') hideTooltip();
       if (!Object.hasOwn(moves, event.key)) return;
       event.preventDefault();
-      cells[Math.max(0, Math.min(cells.length - 1, index + moves[event.key]))].focus();
+      cells[Math.max(0, Math.min(cells.length - 1, i + moves[event.key]))].focus();
     };
     cells.push(cell);
-    week.append(cell);
-    if (count > 0) latestWrite = cell;
+    plot.append(cell);
+    if (item.index === activityState.selectedIndex) selectedCell = cell;
+    if (count > 0) latestWriteCell = cell;
+
+    if (tickIndices.has(i)) {
+      const pct = slice.length === 1 ? 50 : ((i + 0.5) / slice.length) * 100;
+      const formatTick = slice.length > 60
+        ? () => overviewFormats[language].month.format(date)
+        : () => overviewFormats[language].monthDay.format(date);
+      const cls = 'activity-tick' + (pct < 4 ? ' edge-start' : pct > 94 ? ' edge-end' : '');
+      const tick = node('span', formatTick, cls);
+      tick.style.left = pct.toFixed(2) + '%';
+      xaxis.append(tick);
+    }
   }
-  const selected = latestWrite || cells.at(-1);
-  selected.onclick();
-  setText($('activity-total'), msg('activityTotal', daily_counts.reduce((sum, count) => sum + count, 0)));
-  $('calendar-panel').hidden = false;
+
+  const initial = selectedCell || latestWriteCell || cells.at(-1);
+  if (initial) initial.onclick();
+  if (activityState.tableOpen) renderActivityTable(slice);
+
   const scroll = $('calendar-scroll');
   scroll.scrollLeft = scroll.scrollWidth;
   scroll.onscroll = hideTooltip;
+}
+
+function renderActivity({start_date, daily_counts}) {
+  const firstDay = new Date(start_date + 'T00:00:00Z');
+  const entries = [];
+  const monthMap = new Map();
+  let totalCount = 0;
+  let activeDays = 0;
+  let peak = null;
+
+  for (const [index, count] of daily_counts.entries()) {
+    // The server already resolved local calendar dates. Use UTC arithmetic to step over DST.
+    const date = new Date(firstDay);
+    date.setUTCDate(firstDay.getUTCDate() + index);
+    const level = count >= 10 ? 4 : count >= 5 ? 3 : count >= 2 ? 2 : count > 0 ? 1 : 0;
+    const label = msg('activityDay', () => overviewFormats[language].day.format(date), count);
+    const monthKey = date.getUTCFullYear() + '-' + String(date.getUTCMonth() + 1).padStart(2, '0');
+    entries.push({index, date, count, level, label, monthKey});
+    totalCount += count;
+    if (count > 0) activeDays++;
+    if (count > 0 && (!peak || count >= peak.count)) peak = {count, date};
+    if (!monthMap.has(monthKey)) {
+      monthMap.set(monthKey, {key: monthKey, date: new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)), count: 0});
+    }
+    monthMap.get(monthKey).count += count;
+  }
+
+  const months = [...monthMap.values()];
+  const maxMonthCount = months.reduce((m, item) => Math.max(m, item.count), 0);
+  activityState.entries = entries;
+  activityState.months = months;
+  activityState.range = 365;
+  activityState.activeMonth = null;
+  activityState.selectedIndex = -1;
+
+  setText($('activity-total'), msg('activityTotal', totalCount));
+  setText($('activity-active-days'), msg('activityActiveDays', activeDays));
+  setText($('activity-peak'), peak
+    ? msg('activityPeak', peak.count, () => overviewFormats[language].monthDay.format(peak.date))
+    : msg('activityPeakNone'));
+
+  const monthsRoot = $('activity-months');
+  monthsRoot.replaceChildren();
+  for (const month of months) {
+    const btn = button('', () => {
+      activityState.activeMonth = activityState.activeMonth === month.key ? null : month.key;
+      activityState.selectedIndex = -1;
+      renderActivityView();
+    }, 'activity-month-btn');
+    btn.dataset.month = month.key;
+    btn.setAttribute('aria-pressed', 'false');
+    const top = node('span', undefined, 'activity-month-top');
+    top.append(
+      node('span', () => overviewFormats[language].month.format(month.date), 'activity-month-name'),
+      node('span', String(month.count), 'activity-month-val'),
+    );
+    const track = node('span', undefined, 'activity-month-track');
+    const fill = node('span', undefined, 'activity-month-fill');
+    fill.style.width = maxMonthCount > 0 ? Math.round((month.count / maxMonthCount) * 100) + '%' : '0%';
+    track.append(fill);
+    btn.append(top, track);
+    monthsRoot.append(btn);
+  }
+
+  $('calendar-panel').hidden = false;
+  renderActivityView();
+}
+
+for (const range of [30, 90, 365]) {
+  const btn = $('activity-range-' + range);
+  if (btn) btn.onclick = () => {
+    activityState.activeMonth = null;
+    activityState.range = range;
+    activityState.selectedIndex = -1;
+    renderActivityView();
+  };
+}
+if ($('activity-table-toggle')) {
+  $('activity-table-toggle').onclick = () => {
+    activityState.tableOpen = !activityState.tableOpen;
+    $('activity-table-wrap').hidden = !activityState.tableOpen;
+    $('activity-table-toggle').setAttribute('aria-expanded', String(activityState.tableOpen));
+    setText($('activity-table-toggle'), msg(activityState.tableOpen ? 'activityTableHide' : 'activityTableShow'));
+    if (activityState.tableOpen) renderActivityTable(activitySlice());
+  };
 }
 
 const sourceIconNames = new Map([
@@ -3221,6 +3768,7 @@ const sourceIconNames = new Map([
   ['gemini', 'gemini'], ['geminicli', 'gemini'],
   ['hermes', 'hermes'], ['hermesagent', 'hermes'],
   ['workbuddy', 'workbuddy'],
+  ['workswarm', 'jiuwenswarm'],
 ]);
 
 function sourceIcon(source) {
@@ -3256,6 +3804,147 @@ function renderSourceDistribution(counts, active) {
 const overviewStates = ['active', 'superseded', 'forgotten', 'archived'];
 let profileSummary = null;
 let profileSummaryRequest = 0;
+let profileEditorOpen = false;
+let profileEditButtons = [];
+let profileUpdating = false;
+let profileSizeObserver;
+let profileActiveCount = null;
+let dreamingActivity = null;
+let dreamingBusy = false;
+let dreamingRequest = 0;
+let dreamingRun = null;
+
+function dreamingFailure(job) {
+  return msg({
+    LLMServiceError:'dreamingModelError', LLMTimeoutError:'dreamingModelTimeout',
+  }[job?.error_type] || 'dreamingFailed');
+}
+
+function renderDreamingActivity() {
+  const {available, active, latest, completed} = dreamingActivity || {};
+  const hidden = !available || isBoundExperience();
+  $('dreaming-controls').hidden = hidden;
+  $('run-dreaming').hidden = hidden;
+  $('run-dreaming').disabled = dreamingBusy || Boolean(active);
+  const count = completed?.changes.length || 0;
+  const changes = $('dreaming-changes');
+  changes.hidden = !count;
+  if (hidden || !count) {
+    $('dreaming-results').hidden = true;
+    changes.setAttribute('aria-expanded','false');
+  }
+  const result = count ? msg('dreamingChangesCount',count)
+    : completed?.deferred_count ? msg('dreamingDeferred',completed.deferred_count)
+    : msg('dreamingUnchanged');
+  const last = completed && joinText([
+    msg(completed.automatic ? 'dreamingAutomatic' : 'dreamingManual'),
+    relativeRunTime(completed.finished_at || completed.at), result,
+  ],' · ');
+  const status = dreamingBusy || active ? msg('dreamingRunning')
+    : latest?.status==='skipped' ? msg('dreamingSkipped')
+    : ['failed','cancelled'].includes(latest?.status) ? dreamingFailure(latest) : null;
+  const lines=[status,last].filter(Boolean);
+  setText($('dreaming-status'), lines.length ? joinText(lines,' ｜ ') : msg('dreamingIdle'));
+  renderProfileFooter();
+}
+
+async function loadDreamingActivity() {
+  const sequence=++dreamingRequest;
+  try {
+    const result=await request('dreaming_activity');
+    if(sequence===dreamingRequest)dreamingActivity=result;
+  } catch {
+    return;
+  }
+  if(sequence===dreamingRequest)renderDreamingActivity();
+}
+
+function requestDreamingRun() {
+  dreamingRun ||= performDreamingRun().finally(()=>{dreamingRun=null;});
+  return dreamingRun;
+}
+
+async function performDreamingRun() {
+  const {job_id:jobId}=await request('evolve');
+  if(!jobId)throw portalError(msg('dreamingFailed'));
+  const deadline=Date.now()+120000;
+  while(true){
+    const job=await request('job_status',{job_id:jobId});
+    if(job.status==='succeeded')return job;
+    if(!['pending','running'].includes(job.status))throw portalError(dreamingFailure(job));
+    if(Date.now()>=deadline)throw portalError(msg('profileSummaryUpdateTimeout'));
+    await new Promise(resolve=>setTimeout(resolve,1000));
+  }
+}
+
+$('run-dreaming').onclick=async()=>{
+  if(dreamingBusy)return;
+  dreamingBusy=true;
+  renderDreamingActivity();
+  try{
+    await requestDreamingRun();
+    await loadMemories(true);
+  }catch(error){
+    notice(errorText(error),true);
+  }finally{
+    dreamingBusy=false;
+    await loadDreamingActivity();
+    renderDreamingActivity();
+  }
+};
+
+$('dreaming-changes').onclick=()=>{
+  const completed=dreamingActivity?.completed;
+  if(!completed?.changes.length)return;
+  const trigger=$('dreaming-changes');
+  const banner=$('dreaming-results');
+  if(!banner.hidden){
+    banner.hidden=true;
+    trigger.setAttribute('aria-expanded','false');
+    return;
+  }
+  const groups=[
+    ['dreamingMergedCount',completed.changes.filter(change=>['duplicate','complement'].includes(change.action))],
+    ['dreamingArchivedCount',completed.changes.filter(change=>change.retired?.lifecycle==='archived')],
+    ['dreamingCorrectedCount',completed.changes.filter(change=>change.action==='correction')],
+  ];
+  const counts=node('div',undefined,'dreaming-change');
+  for(const [key,changes] of groups){
+    if(!changes.length)continue;
+    const title=msg(key,changes.length);
+    counts.append(button(title,()=>showDreamingChanges(title,changes,key==='dreamingArchivedCount'),'link small'));
+  }
+  banner.replaceChildren(counts);
+  if(completed.deferred_count)banner.append(node('p',msg('dreamingDeferred',completed.deferred_count),'muted small'));
+  banner.hidden=false;
+  trigger.setAttribute('aria-expanded','true');
+};
+
+function showDreamingChanges(title,changes,archivedOnly){
+  const list=$('dreaming-change-list');
+  list.replaceChildren();
+  setText($('dreaming-change-title'),title);
+  for(const change of changes){
+    const row=node('div',undefined,'dreaming-change');
+    const original=[change.retired,'dreamingEvidence'];
+    const records=archivedOnly?[original]:[original,[change.kept,'dreamingRetained']];
+    for(const [record,label] of records){
+      if(!dreamingRef(record))continue;
+      const title=titleOf({title:typeof record.title==='string'?record.title.trim():'',content:record.excerpt});
+      const link=button(title,()=>{
+        $('dreaming-change-dialog').close();
+        return openDreamingRecord(record,'memories');
+      },'link small');
+      setText(link,joinText([msg(label),title],' · '),'aria-label');
+      setText(link,title,'title');
+      row.append(link);
+    }
+    list.append(row);
+  }
+  list.scrollTop=0;
+  showDialog('dreaming-change-dialog');
+}
+$('close-dreaming-change').onclick=()=>$('dreaming-change-dialog').close();
 
 function profileSummaryLine(tag, text) {
   const element = node(tag);
@@ -3278,140 +3967,355 @@ function profileSummaryLine(tag, text) {
   return element;
 }
 
-function renderProfileSummary(body) {
-  const root = $('profile-summary-body');
-  root.replaceChildren();
-  if (!body) return;
+const PORTRAIT_ICONS = {
+  briefcase: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+  leaf: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19c2-7 8-12 15-13-1 7-6 13-13 14-1 0-2-.4-2-1Z"/><path d="M5 19c3-3 6-6 10-8"/></svg>',
+  clock: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v4.8l3 1.8"/></svg>',
+  chat: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8.5 8.5 0 0 1-8.5 8.5c-1.4 0-2.7-.3-3.9-.9L4 21l1.4-4.2A8.5 8.5 0 1 1 21 12Z"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6 4 4M4 20l4.5-1 11-11a2.8 2.8 0 0 0-4-4l-11 11L4 20Z"/></svg>',
+};
+
+const profileHeadingIcons = new Map([
+  ['人物档案', ['leaf', 'tone-green']],
+  ['个人偏好与协作方式', ['chat', 'tone-purple']],
+  ['当前阶段与长期目标', ['clock', 'tone-amber']],
+  ['工作背景与常用环境', ['briefcase', '']],
+]);
+
+function profileHeadings(lines) {
+  const headings = [];
+  let fence = null;
+  lines.forEach((line, index) => {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
+        fence = null;
+      }
+    } else if (marker) {
+      fence = marker[1];
+    } else {
+      const heading = /^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/.exec(line);
+      if (heading) headings.push({index, level: heading[1].length, title: heading[2]});
+    }
+  });
+  return {headings, fence};
+}
+
+function profileDocument(body) {
+  const lines = body.split(/\r?\n/);
+  const {headings} = profileHeadings(lines);
+  const first = lines.findIndex(line => line.trim());
+  const title = headings[0];
+  const start = title?.index === first && /^(用户画像|记忆摘要|User Profile|Memory Summary)$/.test(title.title)
+    ? title.index + 1 : 0;
+  const candidates = headings.filter(heading => heading.index >= start);
+  const level = Math.min(...candidates.map(heading => heading.level), 6);
+  const top = candidates.filter(heading => heading.level === level);
+  const sections = top.map((heading, index) => ({
+    title: heading.title, heading: heading.index, start: heading.index + 1,
+    end: top[index + 1]?.index ?? lines.length,
+  }));
+  return {lines, start, level, sections};
+}
+
+function profileBodyLine(line) {
+  return line.trim().replace(/^(?:[-*+]|\d+[.)])(?:\s+|$)/, '').trim();
+}
+
+function renderProfileBody(root, body, level) {
   let list = null;
   for (const line of body.split('\n')) {
-    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
-    const item = /^\s*(?:([-*+])|(\d+[.)]))\s+(.+)$/.exec(line);
-    if (item) {
-      const tag = item[2] ? 'ol' : 'ul';
-      if (list?.tag !== tag) {
-        list = {tag, element: node(tag)};
-        root.append(list.element);
-      }
-      list.element.append(profileSummaryLine('li', item[3]));
-    } else {
+    const heading = /^ {0,3}(#{1,6})\s+(.+)$/.exec(line);
+    if (heading) {
       list = null;
-      if (heading) root.append(profileSummaryLine('h' + Math.min(6, heading[1].length + 2), heading[2]));
-      else if (line) root.append(profileSummaryLine('div', line));
-      else root.append(node('br'));
+      const title = heading[2].trim();
+      if (!title) continue;
+      if (heading[1].length === level) {
+        const [symbol, tone] = profileHeadingIcons.get(title) || ['briefcase', ''];
+        const icon = node('span', undefined, 'portrait-card-icon ' + tone);
+        icon.setAttribute('aria-hidden', 'true');
+        icon.innerHTML = PORTRAIT_ICONS[symbol];
+        const section = node('h3', undefined, 'portrait-document-heading');
+        section.append(icon, profileSummaryLine('span', title));
+        root.append(section);
+      } else {
+        root.append(profileSummaryLine('h' + Math.min(6, heading[1].length + 1), title));
+      }
+      continue;
     }
+    const text = profileBodyLine(line);
+    if (!text || /^(?:#{1,6}|[-*_]{3,})$/.test(text)) continue;
+    const tag = /^\s*\d+[.)]\s+/.test(line) ? 'ol' : 'ul';
+    if (list?.tag !== tag) {
+      list = {tag, element: node(tag, undefined, 'portrait-object-list')};
+      root.append(list.element);
+    }
+    list.element.append(profileSummaryLine('li', text));
+  }
+}
+
+function profileKeywords(doc) {
+  const labels = [];
+  const terms = [];
+  for (const line of doc.lines.slice(doc.start)) {
+    const text = line.trim().replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '');
+    const label = /^(?:\*\*([^*]{2,20})\*\*|#{3,6}\s+(.{2,20})$|([^：:，。！？]{2,16})[：:])/.exec(text);
+    if (label) labels.push((label[1] || label[2] || label[3]).replace(/[：:]$/, '').trim());
+    terms.push(...text.match(/[A-Za-z][A-Za-z0-9+#.]*(?:[-_][A-Za-z0-9]+)+|[A-Z][A-Z0-9]{1,}|[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]*|[+#]+|\d+)+/g) || []);
+  }
+  const keywords = new Map();
+  for (const term of [...labels, ...terms]) {
+    if (term.length >= 2 && term.length <= 20 && !keywords.has(term.toLowerCase())) {
+    keywords.set(term.toLowerCase(), term);
+    }
+  }
+  return [...keywords.values()].slice(0, 7);
+}
+
+function renderProfileHero(doc = profileSummary && profileDocument(profileSummary.body)) {
+  const hero = $('profile-summary-hero');
+  hero.hidden = !doc;
+  hero.replaceChildren();
+  if (!doc) return;
+
+  const top = node('div', undefined, 'portrait-hero-top');
+  const identity = node('div', undefined, 'portrait-identity');
+  const persona = doc.sections.find(section => section.title === '人物档案');
+  const personaLines = persona ? doc.lines.slice(persona.start, persona.end) : [];
+  const name = personaLines.map(line => /^\s*(?:[-*+]\s+)?(?:\*\*)?(?:姓名|昵称|Name|Nickname)(?:\*\*)?[：:](?:\*\*)?\s*([\p{L}\p{N}])/iu.exec(line))
+    .find(Boolean)?.[1];
+  const title = msg('profilePortraitTitle');
+  const avatar = node('div', name || 'M', 'portrait-avatar');
+  avatar.setAttribute('aria-hidden', 'true');
+  const titleGroup = node('div');
+  titleGroup.append(node('div', title, 'portrait-name'), node('div', msg('profilePortraitSub'), 'portrait-sub'));
+  identity.append(avatar, titleGroup);
+  top.append(identity);
+  if (Number.isInteger(profileActiveCount)) {
+    const pill = node('span', undefined, 'portrait-live-pill');
+    const dot = node('span', undefined, 'portrait-live-dot');
+    dot.setAttribute('aria-hidden', 'true');
+    pill.append(dot, node('span', msg('profilePortraitActive', profileActiveCount)));
+    top.append(pill);
+  }
+  hero.append(top);
+
+  const keywords = profileKeywords(doc);
+  if (keywords.length) {
+    const pills = node('div', undefined, 'portrait-pills');
+    setText(pills, msg('profilePortraitKeywords'), 'aria-label');
+    pills.append(...keywords.map((keyword, index) =>
+      node('span', keyword, 'portrait-pill' + (index < 3 ? ' highlight' : ''))));
+    hero.append(pills);
+  }
+}
+
+function renderProfileFooter() {
+  const footer = $('profile-summary-footer');
+  const {active, latest, completed} = dreamingActivity || {};
+  const running = profileUpdating || dreamingBusy || active;
+  footer.hidden = !profileSummary;
+  footer.replaceChildren();
+  if (footer.hidden) return;
+  const main = node('div', undefined, 'portrait-evolution-main');
+  main.append(node('span', msg('profilePortraitLatest'), 'portrait-evo-badge'));
+  if (running) {
+    main.append(node('span', msg('profileSummaryUpdating')));
+  } else if (['failed', 'cancelled'].includes(latest?.status)) {
+    main.append(node('span', dreamingFailure(latest)));
+  } else if (!completed) {
+    main.append(node('span', msg('profilePortraitNoRuns')));
+  } else {
+    const count = completed.participating_count;
+    const changes = completed.changes || [];
+    const merged = changes.filter(change => change.kept).length;
+    const archived = changes.filter(change => change.retired?.lifecycle === 'archived').length;
+    const details = [];
+    if (count > 0) details.push(msg('profilePortraitParticipated', count));
+    if (merged) details.push(msg('profilePortraitMerged', merged));
+    if (archived) details.push(msg('profilePortraitArchived', archived));
+    if (completed.profile_updated) details.push(msg('profilePortraitUpdated'));
+    if (count > 0 && !changes.length && !completed.profile_updated) {
+      details.push(msg('profilePortraitNoChanges'));
+    }
+    if (!details.length) details.push(msg(count === 0 ? 'profilePortraitNone' : 'dreamingUnchanged'));
+    main.append(node('span', joinText(details, ' · ')));
+  }
+  footer.append(main);
+  if (!running && completed) footer.append(node('span', joinText([
+    'Dreaming', relativeRunTime(completed.finished_at || completed.at),
+  ], ' · ')));
+}
+
+function renderProfileSummary() {
+  const root = $('profile-summary-body');
+  root.hidden = !profileSummary;
+  root.replaceChildren();
+  profileEditButtons = [];
+  profileSizeObserver?.disconnect();
+  const doc = profileSummary && profileDocument(profileSummary.body);
+  renderProfileHero(doc);
+  renderProfileFooter();
+  if (!doc) return;
+
+  const actions = node('div', undefined, 'portrait-document-actions');
+  const copy = node('div', undefined, 'profile-summary-card-copy portrait-document-copy');
+  copy.id = 'profile-document-copy';
+  let expanded = false;
+  const toggle = button(msg('profileExpand'), () => {
+    expanded = !expanded;
+    copy.classList.toggle('is-collapsed', !expanded);
+    setText(toggle, msg(expanded ? 'profileCollapse' : 'profileExpand'));
+    toggle.setAttribute('aria-expanded', String(expanded));
+    updateOverflow();
+  }, 'link portrait-document-toggle');
+  toggle.setAttribute('aria-controls', copy.id);
+  toggle.setAttribute('aria-expanded', 'false');
+  const updateOverflow = () => {
+    if (copy.hidden) return;
+    const truncated = !expanded && copy.scrollHeight > copy.clientHeight + 1;
+    copy.classList.toggle('is-truncated', truncated);
+    toggle.hidden = !expanded && !truncated;
+  };
+  copy.classList.add('is-collapsed');
+  const edit = button('', () => editProfileDocument(root, copy, toggle), 'profile-summary-edit');
+  edit.innerHTML = PORTRAIT_ICONS.edit;
+  setText(edit, msg('profileSummaryEdit', msg('profilePortraitTitle')), 'aria-label');
+  setText(edit, msg('profileSummaryEdit', msg('profilePortraitTitle')), 'title');
+  edit.disabled = $('update-profile-summary').disabled;
+  profileEditButtons.push(edit);
+  actions.append(edit);
+  const emptyHeadings = new Set(doc.sections.filter(section =>
+    !doc.lines.slice(section.start, section.end).some(line => profileBodyLine(line))
+  ).map(section => section.heading));
+  const content = doc.lines.slice(doc.start).filter((line, index) =>
+    !emptyHeadings.has(doc.start + index)
+  ).join('\n');
+  if (content.trim()) renderProfileBody(copy, content, doc.level);
+  else copy.append(node('div', msg('profileSummarySectionEmpty'), 'muted small'));
+  root.append(actions, copy, toggle);
+  updateOverflow();
+  if (typeof ResizeObserver === 'function') {
+    profileSizeObserver = new ResizeObserver(updateOverflow);
+    profileSizeObserver.observe(copy);
   }
 }
 
 function showProfileSummary(result) {
   profileSummary = result.available ? result : null;
-  $('edit-profile-summary').hidden = !profileSummary;
   $('update-profile-summary').hidden = !profileSummary;
-  renderProfileSummary(profileSummary?.body || '');
+  renderProfileSummary();
   setText($('profile-summary-status'), !profileSummary ? (result.reason || msg('profileSummaryUnavailable'))
     : profileSummary.body.trim() ? '' : msg('profileSummaryEmpty'));
 }
 
 async function loadProfileSummary() {
-  if (!$('profile-summary-form').hidden || $('update-profile-summary').disabled) return;
+  if (profileEditorOpen || $('update-profile-summary').disabled) return;
   const sequence = ++profileSummaryRequest;
   if (!profileSummary) setText($('profile-summary-status'), msg('profileSummaryLoading'));
   try {
-    const result = await request('profile-summary');
-    if (sequence === profileSummaryRequest && $('profile-summary-form').hidden) {
-      showProfileSummary(result);
-    }
+    const result = await request('profile_summary');
+    if (sequence === profileSummaryRequest && !profileEditorOpen) showProfileSummary(result);
   } catch (error) {
-    if (sequence === profileSummaryRequest && $('profile-summary-form').hidden) {
+    if (sequence === profileSummaryRequest && !profileEditorOpen) {
       if (error.status === 404) showProfileSummary({available: false});
       else setText($('profile-summary-status'), msg('profileSummaryLoadError'));
     }
   }
 }
 
-function closeProfileEditor() {
-  $('profile-summary-form').hidden = true;
-  $('profile-summary-body').hidden = false;
-  $('edit-profile-summary').hidden = !profileSummary;
-  $('update-profile-summary').hidden = !profileSummary;
-  $('edit-profile-summary').focus();
-}
-
-$('edit-profile-summary').onclick = () => {
-  if (!profileSummary) return;
+function editProfileDocument(root, copy, toggle) {
+  const update = $('update-profile-summary');
+  if (!profileSummary || profileEditorOpen || update.disabled) return;
+  const revision = profileSummary.revision;
   ++profileSummaryRequest;
-  $('profile-summary-input').value = profileSummary.body;
-  $('profile-summary-form').hidden = false;
-  $('profile-summary-body').hidden = true;
-  $('edit-profile-summary').hidden = true;
-  $('update-profile-summary').hidden = true;
+  profileEditorOpen = update.disabled = true;
+  profileEditButtons.forEach(edit => { edit.disabled = true; });
+  copy.hidden = toggle.hidden = true;
   setText($('profile-summary-status'), '');
-  $('profile-summary-input').focus();
-};
-$('cancel-profile-summary').onclick = () => {
-  closeProfileEditor();
-  return loadProfileSummary();
-};
-$('profile-summary-form').onsubmit = async event => {
-  event.preventDefault();
-  const save = $('save-profile-summary');
-  const cancel = $('cancel-profile-summary');
-  const input = $('profile-summary-input');
-  if (!profileSummary || save.disabled) return;
-  save.disabled = cancel.disabled = input.disabled = true;
-  setText($('profile-summary-status'), '');
-  try {
-    const result = await request('profile-summary-edit', {
-      body: input.value, revision: profileSummary.revision,
-    });
-    showProfileSummary(result);
-    closeProfileEditor();
-    setText($('profile-summary-status'), msg('profileSummarySaved'));
-  } catch (error) {
-    setText($('profile-summary-status'), msg(error.status === 409
-      ? 'profileSummaryConflict' : 'profileSummarySaveError'));
-  } finally {
-    save.disabled = cancel.disabled = input.disabled = false;
+  const original = profileSummary.body;
+  const form = node('form', undefined, 'profile-summary-editor');
+  const input = node('textarea');
+  setText(input, msg('profileSummaryMarkdown'), 'aria-label');
+  input.spellcheck = false;
+  input.value = original;
+  const actions = node('div', undefined, 'row');
+  const cancel = button(msg('cancel'), async () => {
+    close();
+    await loadProfileSummary();
+    profileEditButtons[0]?.focus();
+  }, 'pill-button');
+  const save = node('button', msg('profileSummarySave'), 'emphasis pill-button');
+  save.type = 'submit';
+  const status = node('p', undefined, 'muted small');
+  status.setAttribute('role', 'status');
+
+  function close() {
+    profileEditorOpen = update.disabled = false;
+    renderProfileSummary();
+    profileEditButtons[0]?.focus();
   }
-};
+
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    const body = input.value;
+    if (body === original) {
+      close();
+      return;
+    }
+    const {fence} = profileHeadings(body.split('\n'));
+    if (fence) {
+      setText(status, msg('profileSummaryFenceError'));
+      return;
+    }
+    save.disabled = cancel.disabled = input.disabled = true;
+    setText(status, '');
+    try {
+      const result = await request('profile_summary_edit', {body, revision});
+      profileEditorOpen = update.disabled = false;
+      showProfileSummary(result);
+      profileEditButtons[0]?.focus();
+      setText($('profile-summary-status'), msg('profileSummarySaved'));
+    } catch (error) {
+      setText(status, msg(error.status === 409 ? 'profileSummaryConflict' : 'profileSummarySaveError'));
+    } finally {
+      save.disabled = cancel.disabled = input.disabled = false;
+    }
+  };
+  actions.append(cancel, save);
+  form.append(input, actions, status);
+  root.append(form);
+  input.focus();
+}
 
 $('update-profile-summary').onclick = async () => {
   const update = $('update-profile-summary');
-  const edit = $('edit-profile-summary');
   const status = $('profile-summary-status');
-  if (!profileSummary || update.disabled || !$('profile-summary-form').hidden) return;
+  if (!profileSummary || update.disabled || profileEditorOpen) return;
 
   const previousBody = profileSummary.body;
   ++profileSummaryRequest;
-  update.disabled = edit.disabled = true;
-  setText(status, msg('profileSummaryUpdating'));
+  update.disabled = true;
+  profileEditButtons.forEach(edit => { edit.disabled = true; });
+  profileUpdating = true;
+  setText(status, '');
+  renderProfileFooter();
   try {
-    const {job_id: jobId} = await request('evolve');
-    if (jobId) {
-      const deadline = Date.now() + 120000;
-      while (true) {
-        const job = await request('job_status', {job_id: jobId});
-        if (job.status === 'succeeded') break;
-        if (job.status !== 'pending' && job.status !== 'running') {
-          setText(status, msg('profileSummaryUpdateError'));
-          return;
-        }
-        if (Date.now() >= deadline) {
-          setText(status, msg('profileSummaryUpdateTimeout'));
-          return;
-        }
-        await new Promise(resolve => setTimeout(resolve, 1000));
-      }
-    }
-    const result = await request('profile-summary');
+    await requestDreamingRun();
+    const result = await request('profile_summary');
     showProfileSummary(result);
-    if (result.available) {
-      setText(status, msg(result.body === previousBody
-        ? 'profileSummaryUnchanged' : 'profileSummaryUpdated'));
+    if (result.available && result.body !== previousBody) {
+      setText(status, msg('profileSummaryUpdated'));
     }
   } catch {
     setText(status, msg('profileSummaryUpdateError'));
   } finally {
-    update.disabled = edit.disabled = false;
+    update.disabled = false;
+    profileEditButtons.forEach(edit => { edit.disabled = false; });
+    profileUpdating = false;
+    await loadDreamingActivity();
+    renderProfileFooter();
   }
 };
 
@@ -3422,7 +4326,20 @@ async function loadOverview() {
   for (const id of ['all', ...overviewStates, 'sources']) setText($('stat-' + id), '—');
   $('calendar-panel').hidden = true;
   $('activity-tooltip').hidden = true;
+  $('activity-table-wrap').hidden = true;
+  activityState.tableOpen = false;
+  if ($('activity-table-toggle')) {
+    $('activity-table-toggle').setAttribute('aria-expanded', 'false');
+    setText($('activity-table-toggle'), msg('activityTableShow'));
+  }
   $('activity-days').replaceChildren();
+  $('activity-xaxis').replaceChildren();
+  $('activity-months').replaceChildren();
+  $('activity-table-body').replaceChildren();
+  setText($('activity-total'), '');
+  setText($('activity-active-days'), '');
+  setText($('activity-peak'), '');
+  setText($('activity-scope-hint'), '');
   setText($('day-detail'), '');
   setText($('activity-loading'), msg('loadingOverview'));
   $('overview-sources').replaceChildren();
@@ -3437,6 +4354,8 @@ async function loadOverview() {
     setText($('stat-all'), overviewStates.reduce((sum, id) => sum + counts[id], 0));
     renderActivity(overview);
     renderSourceDistribution(overview.source_counts, counts.active);
+    profileActiveCount = counts.active;
+    renderProfileHero();
   } catch (error) {
     if (sequence !== overviewRequest) return;
     setText($('overview-error'), msg('overviewLoadError', errorText(error)));
@@ -3464,4 +4383,9 @@ applyLanguage();
 setSearchMode('text',false);
 if (new URLSearchParams(location.search).get('tab') === 'agents') switchTab('agents');
 else loadOverview();
-</script><script src="/portal/video-preview.js"></script><script src="/portal/video.js"></script></body></html>
+loadDreamingActivity();
+setInterval(()=>{
+  if(document.visibilityState==='visible'&&isMemoryView(activeTab))loadDreamingActivity();
+},15000);
+</script></body></html>
+</script><script src="/portal/video-preview.js"></script><script src="/portal/video.js"></script><script src="/portal/task_memory.js"></script></body></html>

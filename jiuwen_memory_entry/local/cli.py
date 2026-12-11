@@ -167,7 +167,9 @@ def _run_service(args) -> int:
         return _not_initialized(home)
     if action in ("start", "ensure", "restart"):
         if action == "restart":
-            _stop(home, force=False)
+            stop_status = _stop(home, force=False)
+            if stop_status != 0:
+                return stop_status
         discovery = ensure_service(home)
         _out(f"running: pid={discovery.pid} port={discovery.port} home={home.root}")
         return 0

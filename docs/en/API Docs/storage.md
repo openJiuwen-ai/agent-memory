@@ -591,7 +591,7 @@ matches the PostgreSQL KV implementation.
 | `target` | Implementation class | Function | Required parameters | Main optional parameters |
 |---|---|---|---|---|
 | `memory` | `InMemoryFulltextStore` | In-process term-hit scoring based on a Tokenizer. | None | `tokenizer` (named reference; default is an anonymous `whitespace` tokenizer) |
-| `elasticsearch` | `ElasticsearchFulltextStore` | Elasticsearch document CRUD plus `match`/BM25 search, with pushed-down Scope and FilterExpr. | `hosts` | `index`, `username`, `password`, `api_key`, `text_field`, `text_analyzer`, `refresh`, `ssl_verify`, `ssl_ca_cert` |
+| `elasticsearch` | `ElasticsearchFulltextStore` | Elasticsearch document CRUD plus `match`/BM25 search, with pushed-down Scope and FilterExpr (server 7.10.x~8.x, see F11). | `hosts` | `index`, `username`, `password`, `api_key`, `text_field`, `text_analyzer`, `refresh`, `api_style` (`auto\|7\|8`, defaults to `"8"` with no probing; explicit `auto` probes the server major version at assembly time and routes, verifying the installed elasticsearch-py major version; mismatch fails at startup), `ssl_verify`, `ssl_ca_cert` |
 
 ```yaml
 fulltext_store:
@@ -678,7 +678,7 @@ fs_store:
 
 | `target` | Implementation class | Function | Enabling parameter | Main optional parameters |
 |---|---|---|---|---|
-| `elasticsearch` | `ElasticsearchEntityStore` | Exact entity-hash lookup, reverse MemoryUnit association lookup, and batch mutation. | `hosts` or `endpoint`; if neither is set, the builder returns `None` and silently disables the entity path | `index`, `username`, `password`, `timeout`, `list_limit`, `number_of_shards`, `number_of_replicas`, `refresh_interval` (positive integer duration `ms`/`s`/`m`/`h`, shorter than `timeout`, defaults to ES `1s`; applied on index creation only, like shard/replica counts), `ssl_verify`, `ssl_ca_cert` |
+| `elasticsearch` | `ElasticsearchEntityStore` | Exact entity-hash lookup, reverse MemoryUnit association lookup, and batch mutation. | `hosts` or `endpoint`; if neither is set, the builder returns `None` and silently disables the entity path | `index`, `username`, `password`, `timeout`, `list_limit`, `number_of_shards`, `number_of_replicas`, `refresh_interval` (positive integer duration `ms`/`s`/`m`/`h`, shorter than `timeout`, defaults to ES `1s`; applied on index creation only, like shard/replica counts), `api_style` (`auto\|7\|8`, defaults to `"8"` without probing, same semantics as the fulltext elasticsearch backend), `ssl_verify`, `ssl_ca_cert` |
 
 ```yaml
 globals:

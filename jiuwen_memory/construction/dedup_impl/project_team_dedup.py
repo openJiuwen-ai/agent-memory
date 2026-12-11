@@ -2,7 +2,10 @@
 """Project facts and team conclusions occupy separate comparison ranges."""
 from __future__ import annotations
 
+from datetime import date
+
 from jiuwen_memory.common.type_def import (
+    MD_FILENAME_KEY,
     FilterClause,
     FilterOp,
     LifecycleState,
@@ -23,6 +26,7 @@ from jiuwen_memory.construction.dedup_impl.shadow_dedup import (
     candidate_project,
 )
 from jiuwen_memory.storage.markdown_impl._md_blocks import content_hash, document_line
+from jiuwen_memory.storage.markdown_impl._md_path import collective_document_path
 from jiuwen_memory.storage.types import FilterExpr
 
 
@@ -34,8 +38,24 @@ class ProjectTeamDedup(ShadowDedup):
         content = document_line(candidate.content)
         ids = shadow.find_unit_ids_by_content_hash(candidate.scope, content_hash(content))
         filters = cls.recall_filter(candidate)
+        metadata = candidate.system_metadata
+        destination = metadata.get("collective_destination")
+        document = None
+        if destination in {"project", "team", "agent", "group"}:
+            key = candidate.scope.agent if destination == "agent" else metadata.get(destination)
+            if isinstance(key, str) and key:
+                filename = (
+                    f"{date.today().isoformat()}.md"
+                    if metadata.get("memory_class") == "daily_memory" else "MEMORY.md"
+                )
+                document = collective_document_path(
+                    destination, key, filename,
+                    project=str(metadata.get("collective_parent_project") or ""),
+                    team=str(metadata.get("collective_parent_team") or ""),
+                )
         return any(
             old.content == content
+            and (document is None or old.system_metadata.get(MD_FILENAME_KEY) == document)
             and matches_memory_unit(old, filters)
             and not is_credential_dedup_isolated(candidate, old)
             and not is_memory_class_dedup_isolated(candidate, old)

@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-08 |
+| 最近一次修订日期 | 2026-12-10 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -211,6 +211,14 @@ MemoryAPI.search 的默认项目行为不变。
 SDK 和 HTTP 共用定位顺序，优先使用文档根目录，其次使用实际加载的配置文件路径。
 可信宿主可以显式接入配置存储和授权。
 
+本机 Local 服务使用 service.yaml 旁的私有版本化覆盖库，并在同一个服务 Runtime 中
+装配配置接口。只有本机 operator 和状态为 connected 的 JiuwenSwarm local_token 安装
+可以读取或保存模型设置；其它宿主安装令牌不能编辑服务模型配置。
+Portal 保存的覆盖由本机服务持久化并热应用。
+Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据库中的加密引用恢复；
+已有 Portal 手动覆盖仍优先。Swarm 本机 capture 可以携带当前会话的模型端点，仅供该请求
+使用，不更新全局默认值、Portal 覆盖或回合账本。
+
 所有候选位置都无法创建配置库时，记忆服务仍可运行，页面无法编辑设置。已有的保存配置
 无法读取时，启动报错。字段校验、版本、凭据和应用规则见 S08。
 
@@ -235,8 +243,8 @@ SDK 和 HTTP 共用定位顺序，优先使用文档根目录，其次使用实�
 | 页面操作 | HTTP 路径 | 请求内容 | 主要响应字段 |
 |---|---|---|---|
 | 列表、筛选和概览 | `/v1/list` | `offset`、`limit`；筛选、分页快照和概览计数选项放在 `extensions.personal` | 个人列表原始结果；浏览器会话额外取得 `add_context`，包含 `agent` 和 `agent_locked` |
-| 读取记忆摘要 | `/v1/profile-summary` | 空 JSON 对象 | `available`，可用时返回 Markdown `body` 与 `revision` |
-| 保存记忆摘要 | `/v1/profile-summary-edit` | Markdown `body` 与读取时取得的 `revision` | 保存后的 `body` 与新 `revision`；版本冲突返回 409 |
+| 读取记忆摘要 | `/v1/profile_summary` | 空 JSON 对象 | `available`，可用时返回 Markdown `body` 与 `revision` |
+| 保存记忆摘要 | `/v1/profile_summary_edit` | Markdown `body` 与读取时取得的 `revision` | 保存后的 `body` 与新 `revision`；版本冲突返回 409 |
 | 语义检索 | `/v1/search` | `query`、`top_k`；来源放在 `context.extensions.personal.source` | `items`、`scores_comparable`；每个命中携带 `scope` 和 `item` |
 | 读取详情 | `/v1/get` | `scope`、`unit_id` | 一条 `MemoryUnit` |
 | 新增记忆 | `/v1/add` | `content`、`scope`（只允许选填 `agent`）、可选 `system_metadata.project` | 新增的 `MemoryUnit` 数组 |
@@ -246,8 +254,11 @@ SDK 和 HTTP 共用定位顺序，优先使用文档根目录，其次使用实�
 | 经验列表 | `/v1/experience_list` | 可选 `query`、`category`、`source`、`agent`、`project`、`lifecycle`、`offset`、`limit` | `available`、`items`、`count` 及筛选选项 |
 | 经验详情 | `/v1/experience_get` | `unit_id` | 有效经验、反馈、可读的来源与关联技能 |
 | 个人评价 | `/v1/experience_rate` | `unit_id`、`choice`（`helpful`、`neutral`、`harmful`、`clear`） | 任务反馈汇总及当前用户的评价 |
+| 任务目录及搜索 | `/v1/task_memory_catalog` | `state`（`all` / `open` / `closed`）、`query`、`search_records`、`limit`、`task_cursor`、`record_cursor` 均可选 | `available`、`reason`、状态计数、独立分页的 `tasks` 和 `record_hits` |
+| 任务记忆列表 | `/v1/task_memory_records` | `task_id`，可选 `source_key`、`query`、`order`（`graph` / `timeline`）、`cursor`、`limit`、`focus_record_key` | 任务摘要、来源选项及分组计数、记录摘录和分页；定位键与分页游标不能同时提供 |
+| 任务记忆详情 | `/v1/task_memory_record` | `task_id`、`record_key` | 经重新授权的记忆正文、来源、入库时间；不存在或不可读的关联返回 404 |
 | HTTP 宿主取得页面链接 | `/portal/api/launch` | 使用原认证凭据，可带 `write_target`（`space`、`agent`、`session`）和 `experience_space` | `portal_url` |
-| 浏览器兑换会话 | `/portal/api/bootstrap` | `token`，可选 `embedded` | 普通独立页面建立 HttpOnly Cookie。iframe、跨进程共享页面和绑定经验空间的页面返回 `session_token`。共享页面另返回 `shared: true`，绑定经验空间的页面另返回 `experience_bound: true` |
+| 浏览器兑换会话 | `/portal/api/bootstrap` | `token`，可选 `embedded` | 普通独立页面建立 HttpOnly Cookie。iframe、跨进程共享页面以及绑定经验或任务空间的页面返回页签级 `session_token`。共享页面另返回 `shared: true`，只有绑定经验空间时返回 `experience_bound: true` |
 | 本机 Agent 接入 | `/v1/agent_connections` | 同源浏览器会话。`action` 可取 `status`、`scan`、`enable`、`disable`、`connect`、`disconnect` 或 `verify`。接入和断开携带卡片的 `target`，验证携带 `target: <verify_target>` | `availability`、`auto_connect`、`scanned`、`busy`、`clients` 和最近的操作结果 `issues` |
 
 接入接口属于 Portal。`availability` 为 `unsupported`（当前实例无法管理 Agent（如进程内 SDK））、`unbound`（本机服务会话未获管理授权）、`uninitialized`（可直接扫描）或 `ready`。本机管理会话返回服务目录 `service_home`。待初始化时还返回首次创建服务使用的 `document_root`。此时 `scan` 只产生本次发现结果，`connect` 和 `enable` 需要在用户确认目标目录后提交布尔值 `initialize: true`。本机常驻服务使用自己的数据目录。固定个人身份的 HTTP Portal 状态包含 `service_url`。支持单次扫描、逐个接入、验证和断开，也可通过 `enable`、`disable` 管理当前实例的定期扫描授权。开启时立即批量接入，此后服务运行期间约每 24 小时检查一次。HTTP 实例已经初始化，拒绝 `initialize: true`。其它会话按实例能力或授权返回支持清单。初始化发现服务配置已存在时返回 409，页面可重新读取状态。
@@ -259,6 +270,16 @@ SDK 和 HTTP 共用定位顺序，优先使用文档根目录，其次使用实�
 DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web UI。历史安装覆盖多个 profile 时，卡片仍保留共享安装的断开限制。支持的卡片可附带 `import_target`，其值为用于历史导入与批次查询的共享安装 ID。同一共享安装只在一张卡片返回该字段。
 
 接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。同名宿主配置已被占用或编辑时返回 `connect_failed:<host>:host_config_conflict`。
+
+#### 任务记忆
+
+三个任务入口只接受已认证的同源 Portal 会话。HTTP 用 `http.portal_task_space` 绑定空间；本机服务优先读取已认证安装的固定项目。SDK 宿主通过 `launch_url(task_space=...)` 绑定，SDK Provider 可配置 `portal.task_space`。组织取自认证身份；共享 Portal 固定使用签发链接的 Provider。浏览器不能指定 Scope、凭据或实例。没有空间绑定或运行时未提供任务能力时，目录返回 `available: false` 与 `space_unbound` 或 `task_memory_unsupported`；权限错误仍正常返回。
+
+目录默认只读摘要，按不区分大小写的子串匹配标题、描述，按标题和 ID 排序。非空关键词且 `search_records: true` 时，另外在符合状态筛选的任务中搜索获授权的记忆正文；完整任务 ID 始终直接点查摘要并应用状态筛选，状态计数为 `null`。其他查询的状态计数基于空间内可见任务。
+
+目录超预算时返回 `available: true`、`reason: catalog_budget_exceeded`、空分页与 `null` 状态计数，页面仍允许按完整 ID 查找。正文搜索超预算时返回 `reason: record_search_budget_exceeded`，保留任务摘要结果，正文分页为空且不代表没有命中。正常结果的 `reason` 为 `null`。单个任务的列表超限返回 `422 TaskMemoryBudgetError`。上述超限不归类为临时后端故障。
+
+搜索结果与来源计数先授权、排序及过滤，再分页。`limit` 为 1–50，默认 20。游标绑定当前查询条件和授权结果，变化后返回 409，客户端从第一页重载。列表返回独立的正文开头和关键词摘录；图谱、时间线和单条详情共用 S11 的记录投影。没有任务关闭或绑定写入动作。
 
 #### 第三方 Agent 历史记忆导入
 
@@ -1289,7 +1310,9 @@ def read_md_file(
 
 普通读取只返回 ACTIVE / ARCHIVED 块，不因正文再次出现而回显历史失效版本。
 
-`whole_document=True` 读取 Dreaming 的 `user_profile.md`。Context 使用明确的本人
+`whole_document=True` 可读取 Dreaming 派生文档。`memory_summary.md` 返回 `body` 和 `revision`，不接受行范围或编辑。普通项目使用本人 Scope 和 `extensions.coords.project`，留空表示个人摘要；共享项目和团队使用可信宿主坐标及 `extensions.collective_target=project|team`，按活动成员和来源条目权限读取。项目键沿用原有名称或 ID。缺失或来源已失效时返回空正文。
+
+`user_profile.md` 使用 `whole_document=True` 读取。Context 使用明确的本人
 `Scope(org, space, user)`，行范围和 Context 扩展须留空。返回 `{"body": ..., "revision": ...}`，
 未生成时两个字段均为空。该路径不经块索引。
 
@@ -1397,6 +1420,11 @@ def job_cancel(
 报告持久化失败；不能将业务已结束的任务留在 running，也不能吞掉真实业务错误。
 
 周期任务注销或本地失锁停摆时，取消信号覆盖其已排队驱动和已关联的派生演进任务；后续演进桶不再开始。已进入的同步 Evolver 调用可以结束，取消不回滚已完成写入，也不提供存储 fencing 保证。同步调用返回后才观察到取消时，任务状态为 `CANCELLED`，但 `detail` 必须保留已返回的变更 ID，并回显 `partial_write`、`completed_groups`、`retry_requires_reconciliation`；调用方须先查询真源核对结果，不得把 CANCELLED 当作“零写入”直接全量重试。
+
+普通记忆巩固发生异常时，任务状态仍为 `FAILED`。若此前已提交记忆变更或发布摘要，
+`detail` 保留已登记的变更 ID、`consolidation_changes` 和已产生的摘要路径，以及原错误类型和消息。
+回执同时标记 `partial_write="true"` 和 `retry_requires_reconciliation="true"`。
+KV 真源提交成功但索引刷新失败也适用，后续巩固会先处理遗留的索引修复记录。
 
 ---
 
@@ -1832,8 +1860,14 @@ detail 为 `{"reason":"max_nodes","dropped":"N"}`，N 为本次检索捕获区�
 
 - `Channel`：`HOT`（在线低时延）/ `BACKGROUND`（离线异步，默认）。
 - 独立常驻服务与 Swarm 共用文档摘要的周期配置和登记契约。固定个人身份在服务启动认证后登记，按请求认证的用户在首次成功使用后登记。相同组织、空间、用户和周期复用已有的摘要任务。
-- 画像生成复用 `evolve(MEMORY_CONSOLIDATE)`。默认后台周期登记传 `dreaming=True, reuse_existing=True`，复用同一用户、相同周期的已有任务。生成、读取与手动编辑均绑定认证用户，生成对来源范围逐一鉴权。缺少画像存储能力时，生成、登记、读取和编辑统一抛 `UnsupportedCapabilityError`。支持画像但尚无文件时，读取返回空正文和空版本号。Portal 读取响应在不可用时返回 `available: false` 与原因。
-- `MEMORY_CONSOLIDATE` 显式传入 `candidate` 时只合并同一用户已获准且符合画像条件的候选，保留默认增量游标。省略 `candidate` 时按用户增量窗口整合并在成功写入后推进游标。
+- 画像生成复用 `evolve(MEMORY_CONSOLIDATE)`。默认后台周期登记传 `dreaming=True, reuse_existing=True`，复用同一用户、相同周期的已有任务。生成、读取与手动编辑均绑定认证用户，生成对来源范围逐一鉴权。缺少画像存储能力时，画像的读取和编辑抛 `UnsupportedCapabilityError`。巩固的执行和登记依靠各模式的数据面能力。支持画像但尚无文件时，读取返回空正文和空版本号。Portal 读取响应在不可用时返回 `available: false` 与原因。
+- `MEMORY_CONSOLIDATE` 整理已授权的普通长期记忆。用户任务可在授权范围内跨会话。支持画像的文档模式在短事实写回后更新该用户画像。默认索引复用同一模式入口，要求 KV 提供原子批量条件写入，任务回执只含条目结果。项目或团队任务依赖可信宿主绑定及活动成员关系，Agent 任务绑定当前 Agent。聚类按完整归属目录隔离，日记增加文档日期。默认选材生成的 Markdown 摘要按目标目录汇集可读证据，个人画像和个人摘要覆盖同一 `org/space/user` 的可读来源，可跨项目、团队、Agent 和会话。项目和团队摘要按目标坐标覆盖本级及下级，群体子目录证据需允许共享。项目、团队和 Agent 任务不产生个人画像。显式 `candidate` 指定本次种子，持久簇候选仍受相同维护范围约束；显式任务保留默认增量游标。默认任务在条目写回和画像发布成功后分别确认处理进度。候选对因有效起点不同或 Markdown 块定位不明确而暂缓时，任务可继续处理其他候选，并回显 deferred_ids。
+- 跨会话变更通过 `consolidation_changes` 回显保留条目与退役条目的完整 Scope 和 ID。
+  `archived_ids`、`deferred_ids`、`summary_paths` 和 `consolidation_changes` 使用 JSON 数组。 `participating_count` 统计实际进入巩固的有效种子和参与比较的历史条目，按 Scope 与 ID 去重。 `profile_updated` 标识本轮是否实际写入画像。合作式取消返回
+  `CANCELLED`，并保留已提交的条目变更、已发布的摘要路径及部分写入和重试对账标志。
+- 个人巩固按已认证本人、组织和空间复核本人的未共享团队和项目条目，并继续执行单条读写授权。群体日记仍要求可信群体上下文。旧游标跳过的条目由本人文档任务按批补扫。
+- 文档模式用默认选材执行时，可在对应个人、项目或团队的 `MEMORY.md` 旁发布 `memory_summary.md`，任务通过 `summary_paths` 返回已生成或有效复用的摘要路径。涉及共享目标时必须通过成员及条目权限检查。指定 `candidate` 的任务保留指定选材范围。关闭文档模式时不产出 Markdown 摘要。
+- Portal 跨轮的条目整理历史来自受保护的 `dreaming_history`，写入与该对记忆一起提交。浏览器的 `dreaming_activity` 和 `job_status` 只查看当前用户的整理任务，关系涉及的记录必须通过个人记录读取校验，权限不足的端点不会返回给变化面板。agent-memory 的 Portal 入口继续接受 `profile-summary`、`profile-summary-edit` 和 `dreaming-activity` 原路径，并沿用相同的会话校验。
 - `EvolveMode`：`EXTRACT`（抽取低抽象事实）/ `ASSOCIATE`（关联分析）/ `CONSOLIDATE`（升华画像）/ `EXPERIENCE_CONSOLIDATE`（有新增才整理经验）/ `CONFLICT_CONSOLIDATE`（属性冲突巩固）/ `FORGET`（遗忘/清理）。`HIERARCHY`（显式建树/区间替换，经 evolve(mode=HIERARCHY)）。
 - `JobInfo`（`job_status` 返回）：`id` / `channel` / `mode` / `scope` / `status`（`JobStatus`：PENDING/RUNNING/SUCCEEDED/FAILED/CANCELLED）/ `detail`。
 
@@ -2073,11 +2107,12 @@ SDK、HTTP、MCP、CLI 通过已有 extensions 通道传入，无需新增 searc
 | 可靠写入、历史导入 | `add(..., continuity=ContinuityWrite)`；`batch_add` 的 `BatchWriteItem.continuity` |
 | 任务背景 / 职责视图 | `search(..., duty=, task_id=, anchor=, view_budget=)` |
 | 任务登记与绑定 | `continuity_task(scope, request: TaskRequest, *, security) -> dict` |
+| 可选进程内任务只读能力 | `continuity_list_tasks(scope, *, security) -> tuple[TaskSummary, ...]`；`continuity_read_task(scope, task_id, *, security) -> TaskSummary`；`continuity_read_task_records(scope, task_id, *, security, record_key=None) -> TaskMemorySnapshot` |
 | 关系登记、复核、撤回（角色模式） | `continuity_relation(scope, relation: RelationRecord, expected_revision: int, *, security) -> dict` |
 | 未知写入核对与投影修复 | `continuity_recover(scope, recovery: ContinuityRecovery, *, security) -> dict` |
 | 来源隔离与解除（治理面） | `quarantine_source(scope, source_key, reason, *, security) -> dict`；`release_source(scope, source_key, *, security) -> bool` |
 
-HTTP `/v1/<verb>` 与 CLI 由 MemoryAPI 契约反射；MCP 由 `memory_add` / `memory_search` 携带接续参数，另注册 `memory_continuity_task`、`memory_continuity_recover` 与（角色模式）`memory_continuity_relation`（沿用 `memory_<方法名>`；JiuwenSwarm 适配器为 `agent_memory_*`）；`quarantine_source` / `release_source` 通过 SDK、HTTP 和 CLI 提供，继续由 MemoryAPI 校验 `MANAGE_SPACE` 权限；内核 MCP 不注册这两个工具。不再提供跨空间发布（以现有 `grant` ＋ `continuity_task(attach)` 挂引用代替）与双写切换。
+HTTP `/v1/<verb>` 与 CLI 由 MemoryAPI 契约反射；MCP 由 `memory_add` / `memory_search` 携带接续参数，另注册 `memory_continuity_task`、`memory_continuity_recover` 与（角色模式）`memory_continuity_relation`（沿用 `memory_<方法名>`；JiuwenSwarm 适配器为 `agent_memory_*`）；`quarantine_source` / `release_source` 通过 SDK、HTTP 和 CLI 提供，继续由 MemoryAPI 校验 `MANAGE_SPACE` 权限；内核 MCP 不注册这两个工具。不再提供跨空间发布（以现有 `grant` ＋ `continuity_task(attach)` 挂引用代替）与双写切换。可选进程内任务目录与记录投影不参与 HTTP/CLI 反射，也不是 MCP 工具。
 
 仅显式配置 `continuity`（且 `mode` 为 `continuity` 或 `role`）才启用；未启用时带接续参数的 `add`/`batch_add`/`search` 与上述专用入口返回 `UnsupportedCapabilityError`。接续模式下 `continuity_relation`、`continuity_recover(kind=relation)` 返回 `UnsupportedCapabilityError`，`search` 带非 general duty 时降级（见下）。scope 必须是 org+space 的项目空间。API 执行项目权限、参与者元数据守卫及关系修订 UPDATE 权校验；任务 owner、绑定归属、回执归属与绑定状态由 Continuity 在提交时按同一任务记录判定，connector 配置校验经 `connector_policy` 策略回调注入。引用按真实 Scope 点读，不因 duty、任务绑定或图路径扩权。关系真源存于 Registry KV，不出现在普通 get/list/search 结果中。
 

@@ -56,9 +56,11 @@ from jiuwen_memory_entry.portal.requests import (
     BROWSER_VERBS,
     EXPERIENCE_VERBS,
     PROFILE_SUMMARY_VERBS,
+    TASK_MEMORY_VERBS,
     invoke_agent_mcp,
     invoke_browser_api,
     portal_experience_space,
+    portal_task_space,
 )
 from jiuwen_memory_entry.portal.sessions import (
     BROWSER_HEADER,
@@ -236,6 +238,7 @@ class HttpServer(Server):
         self.agent_imports = None
         self._http_agent_owner = None
         self._http_agent_write_scope = None
+        self._portal_task_space = portal_task_space(http_settings.get("portal_task_space"))
         self._agent_lock = threading.Lock()
         video_settings = http_settings.get("portal_video")
         self.video_library = self.api.video_resources
@@ -245,6 +248,13 @@ class HttpServer(Server):
     def agent_portal_write_scope(self, owner):
         """Return the configured Agent write scope for its bound Portal owner."""
         return self._http_agent_write_scope if owner == self._http_agent_owner else None
+
+    def portal_task_scope(self, security):
+        actor = security.auth.actor
+        space = self._portal_task_space
+        if space and actor.space in ("", space):
+            return _api_module.Scope(org=actor.org, space=space)
+        return None
 
     def agent_manager(self, address):
         """Return the Agent manager for this server's listening address, if configured."""
@@ -481,7 +491,7 @@ class HttpServer(Server):
                 )
                 if not valid or srv.security_runtime is None:
                     raise AuthenticationError("Portal session unavailable")
-                credentials, owner, write_scope, _experience_space = access
+                credentials, owner, write_scope, _experience_space, _task_scope = access
                 runtime = srv.security_runtime
                 with authenticated(
                     runtime.authenticator,
@@ -532,6 +542,8 @@ class HttpServer(Server):
                         "/portal/video.js",
                         "/portal/video.css",
                         "/portal/video-preview.js",
+                        "/portal/task_memory.js",
+                        "/portal/task_memory.css",
                     }
                 )
                 if srv.portal_enabled and portal_path:
@@ -585,7 +597,7 @@ class HttpServer(Server):
                     if browser_request and verb not in BROWSER_VERBS:
                         self.send_api_error("NotFound", request_id=request_id)
                         return
-                    browser_only = EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | {
+                    browser_only = EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | TASK_MEMORY_VERBS | {
                         "agent_connections", AGENT_IMPORT_VERB,
                     }
                     portal_verb = browser_request and verb in browser_only
@@ -639,7 +651,7 @@ class HttpServer(Server):
                         self.send(200, body, request_id=request_id, cookie=cookie)
                     return
                 credentials = credentials_from_headers(self.headers, peer_address=peer)
-                write_scope = experience_space = None
+                write_scope = experience_space = task_memory_scope = None
                 if browser_request:
                     valid, access = srv.portal_sessions.lookup(
                         self.headers.get("Cookie"),
@@ -648,7 +660,7 @@ class HttpServer(Server):
                     if not valid:
                         self.send_api_error("AuthenticationError", request_id=request_id)
                         return
-                    credentials, owner, write_scope, experience_space = access
+                    credentials, owner, write_scope, experience_space, task_memory_scope = access
                 authenticator = runtime.authenticator
                 if agent_mcp:
                     from types import SimpleNamespace
@@ -723,9 +735,14 @@ class HttpServer(Server):
                                 experience_space = portal_experience_space(
                                     payload["experience_space"]
                                 )
+                            task_scope = srv.portal_task_scope(security)
                             token = srv.portal_sessions.issue(
-                                (credentials, owner, write_scope, experience_space),
-                                page_bound=experience_space is not None,
+                                (
+                                    credentials, owner, write_scope, experience_space,
+                                    task_scope,
+                                ),
+                                page_bound=task_scope is not None,
+                                experience_bound=experience_space is not None,
                             )
                             body = {
                                 "portal_url": urlunsplit(
@@ -763,6 +780,7 @@ class HttpServer(Server):
                                     security=security, write_scope=write_scope,
                                     experience_space=experience_space,
                                     agent_connections=manager,
+                                    task_memory_scope=task_memory_scope,
                                 )
                                 if verb == "agent_connections" and manager and manager.http:
                                     body["history_import"] = bool(

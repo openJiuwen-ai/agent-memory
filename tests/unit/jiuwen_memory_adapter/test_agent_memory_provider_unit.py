@@ -243,8 +243,16 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
 
     def summarize(_model, messages, **_options):
         request = json.loads(messages[-1].content)
+        if "未来仍值得查阅" in messages[0].content:
+            selected = [label for label, body in request.items() if body == "project"]
+            return json.dumps(selected)
         prompts.append(request)
-        return request["current_profile"] + "\n\n" + "\n".join(request["new_memories"])
+        current = request["current_profile"]
+        if not current.startswith("## 人物档案\n"):
+            legacy = [line for line in current.splitlines() if not line.startswith("#")]
+            persona = "\n".join(line for line in legacy if line)
+            current = f"## 人物档案\n\n{persona}\n"
+        return current + "\n" + "\n".join(request["new_memories"])
 
     monkeypatch.setattr(EchoLLM, "chat", summarize)
     provider = AgentMemoryMemoryProvider(
@@ -310,10 +318,10 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
             assert prompts.pop()["new_memories"] == ["preference"]
             assert profile_document.unpack(domain.profile_snapshot(scope))[1] == 0
             await evolve({"type": "fan_out", "child": {"type": "predicate"}})
-            assert set(prompts.pop()["new_memories"]) == {"role", "style", "preference"}
+            assert set(prompts.pop()["new_memories"]) == {"role", "style", "preference", "project"}
             assert profile_document.unpack(domain.profile_snapshot(scope))[1] == 0
             await evolve()
-            assert set(prompts[0]["new_memories"]) == {"role", "style", "preference"}
+            assert set(prompts[0]["new_memories"]) == {"role", "style", "preference", "project"}
             first_body, first_cursor = profile_document.unpack(domain.profile_snapshot(scope))
             assert "preference" in first_body
             assert first_cursor > 0
@@ -328,12 +336,25 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
                 ordinary, dreamed = text.split("\n\n## Dreaming user profile\n", 1)
                 assert "USER.md fact" in ordinary
                 assert "Project fact" in ordinary
+                assert "## Personal long-term memory" in ordinary
                 assert dreamed == first_body.strip()
                 assert "credential" not in dreamed
 
-                prefetch_patch.setattr(api, "read_md_file", Mock(side_effect=OSError))
+                read_md_file = api.read_md_file
+
+                def read_with_profile_error(context, filename, **options):
+                    if filename == "user_profile.md":
+                        raise OSError
+                    return read_md_file(context, filename, **options)
+
+                prefetch_patch.setattr(api, "read_md_file", read_with_profile_error)
                 assert await provider.prefetch("What should I remember?") == ordinary
                 assert read_user.await_count == search.await_count == 2
+            text = await provider.prefetch("What should I remember?", project="A")
+            assert "## Project long-term memory" in text
+            assert "# 长期记忆摘要\n\n- project" in text
+            text = await provider.prefetch("What should I remember?", project="B")
+            assert "## Project long-term memory" not in text
             await evolve({"type": "ids", "unit_ids": ["preference"]})
             assert prompts.pop()["new_memories"] == ["preference"]
             first_body, cursor_after_selection = profile_document.unpack(
@@ -379,7 +400,8 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
             manually_revised = profile_document.pack("Manually revised again\n", latest_cursor)
 
             def edit_during_generation(model, messages, **options):
-                (tmp_path / relative).write_text(manually_revised, encoding="utf-8")
+                if "current_profile" in json.loads(messages[-1].content):
+                    (tmp_path / relative).write_text(manually_revised, encoding="utf-8")
                 return summarize(model, messages, **options)
 
             monkeypatch.setattr(EchoLLM, "chat", edit_during_generation)
@@ -484,8 +506,15 @@ def test_background_start_observes_work_already_in_flight(tmp_path):
         service = await start_memory_background(config, lambda _: client)
         try:
             security = SimpleNamespace(auth=SimpleNamespace(actor=owner))
-            await service.register(owner, security)
-            await service.register(owner, security)
+            disabled = SimpleNamespace(
+                _profile_activity=None, _document_root=tmp_path, _memory_background=service,
+                _to_api_scope=lambda scope: scope, _security=lambda: security,
+            )
+            await _InProcessClient.register_memory_consolidation(disabled, owner)
+            client.runtime.api.evolve.assert_not_called()
+            await asyncio.gather(
+                service.register(owner, security), service.register(owner, security),
+            )
             client.runtime.api.evolve.assert_called_once_with(
                 owner, EvolveMode.MEMORY_CONSOLIDATE, dreaming=True,
                 security=security, interval=4 * 60 * 60, reuse_existing=True,
@@ -525,7 +554,8 @@ def test_background_can_restart_after_close_error(tmp_path):
 
 
 @pytest.mark.usefixtures("_offline_in_process_config")
-def test_user_profile_periodic_dreaming_waits_for_user_idle(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scene", ["agent", "code"])
+def test_user_profile_periodic_dreaming_waits_for_user_idle(tmp_path, monkeypatch, scene):
     from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
     from jiuwen_memory.storage.markdown_impl import profile_document
 
@@ -546,7 +576,7 @@ def test_user_profile_periodic_dreaming_waits_for_user_idle(tmp_path, monkeypatc
     }}}
     provider = AgentMemoryMemoryProvider(
         user_id=alice.user, security_provider=lambda: auth, portal={"enabled": False},
-        config_dict=config,
+        config_dict=config, scene=scene,
     )
 
     async def expect_profile(path):

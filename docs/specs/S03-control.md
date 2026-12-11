@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/control/ |
-| 最近一次修订日期 | 2026-12-03 |
+| 最近一次修订日期 | 2026-12-09 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F10-batch-update-api.md |
 | 规划中的变更 | 群体记忆与空间治理（含契约与决策）见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)；本文描述当前形态 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F03-control-pipeline-routing.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/control/F06-middle-term-memory.md，docs/features/control/F08-engine-job-builder-alignment.md，docs/features/construction/F13-dreaming.md，docs/features/common/F08-memory-tree.md，docs/features/common/F03-scope-space-isolation.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/storage/F07-storage-manager-domain-store-split.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
@@ -410,6 +410,10 @@ delegate，避免调用方理解授权记录应落在哪个后端。路由值只
 
 **周期触发条件**：异步定时调度器在入队前调用已到期任务的 `Job.ready_for_tick()`，默认允许。
 返回 false 或检查异常时保留原到期时间，下次轮询重新检查。检查在生命周期锁外执行，返回后重新校验任务仍有效。
+
+`JobInfo.detail` 与取消异常的 detail 由字符串键和 JSON 值组成。巩固的归档 ID、暂缓 ID、
+摘要路径和变更记录使用数组。原有计数及通用演进 ID 字段继续沿用字符串格式。
+周期任务的 `last_run_detail` 为以上结构序列化后的 JSON 字符串。取消回执仅将实际发布或条目提交计入部分写入。
 
 **周期取消边界**：父定时器取消或永久停摆后，其既有排队实例和已关联派生任务在执行边界检查共享取消信号，转为 CANCELLED；不得继续开始新的演进桶。EvolveJob 在候选解析前、每桶派发前以及工作线程实际调用 Evolver 前检查，运行中同步调用可以结束。同步调用返回后必须先合并 `EvolveResult` 再响应取消；此时 CANCELLED 的 `JobInfo.detail` 保留变更 ID，并以 `partial_write`、`completed_groups`、`retry_requires_reconciliation` 明示部分写入与人工/上层核对要求。取消不会终止同 scope 的消费循环或影响无关任务。注销后重新注册以持久化 `generation` 隔离旧代驱动；注册状态为 `CANCEL_REQUESTED` 时不得产生新演进，恢复只收口、不重提。协调器不得在短状态锁内调用阻塞式 `Scheduler.cancel/status/submit`。该机制不是存储写入 fencing，检查与同步调用之间不提供跨实例原子性。
 

@@ -106,7 +106,9 @@ class MarkdownStore(BaseStore):
         """
 
     @abstractmethod
-    def remove_content(self, scope: Scope, md_filename: str, content: str) -> bool:
+    def remove_content(
+        self, scope: Scope, md_filename: str, content: str, *, title: str | None = None,
+    ) -> bool:
         """在 md 文件里定位含 ``content`` 的块，删除该块（F07 §5.4）。
 
         delete 调用：影子索引 ``delete_units`` 删三表后，md 侧需同步删掉对应块，

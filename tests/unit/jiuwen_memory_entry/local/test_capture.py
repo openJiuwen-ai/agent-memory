@@ -5,10 +5,18 @@ from __future__ import annotations
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 
 import pytest
 
-from jiuwen_memory.api import BatchWriteOutcome, BatchWriteResult, MemoryUnit, Scope, Segment
+from jiuwen_memory.api import (
+    BatchWriteOutcome,
+    BatchWriteResult,
+    MemoryUnit,
+    PermissionDeniedError,
+    Scope,
+    Segment,
+)
 from jiuwen_memory.common.errors import WriteIncompleteError
 from jiuwen_memory_entry.local.hooks import (
     CaptureRequest,
@@ -30,6 +38,7 @@ def _identity_bind_collective(security, *_args):
 class FakeApi:
     def __init__(self):
         self.adds = []
+        self.write_metadata = []
         self.state = "open"
         self.fail = None
         self.deny_get = False
@@ -38,8 +47,6 @@ class FakeApi:
 
     def get(self, unit_id, scope, *, security, as_of=None):
         if self.deny_get:
-            from jiuwen_memory.common.errors import PermissionDeniedError
-
             raise PermissionDeniedError("get")
         return None
 
@@ -61,8 +68,9 @@ class FakeApi:
             raise self.receipt
         return self.receipt
 
-    def add(self, content, scope, *, security, continuity):
+    def add(self, content, scope, *, security, continuity, system_metadata=None):
         self.adds.append((content, continuity))
+        self.write_metadata.append(system_metadata)
         if self.fail is not None:
             raise self.fail
         unit = MemoryUnit(
@@ -71,7 +79,10 @@ class FakeApi:
         return [unit]
 
 
-def _service(tmp_path, api, *, capture="task", scene_backend=None, bind_collective=None):
+def _service(
+    tmp_path, api, *, capture="task", scene_backend=None, bind_collective=None,
+    host="", classify_task_document=None,
+):
     store = TurnStore(tmp_path / "turns.db")
     policy = InstallPolicy(
         install_id="codex-1",
@@ -81,9 +92,12 @@ def _service(tmp_path, api, *, capture="task", scene_backend=None, bind_collecti
         projects=("p1",),
         org="local",
         actor=Scope(org="local", agent="codex-1"),
+        host=host,
     )
     return HookService(
         api, store, policy, scene_backend=scene_backend, bind_collective=bind_collective,
+        classify_task_document=classify_task_document,
+        write_captured_task_document=api.add if host == "jiuwenswarm" else None,
     ), store
 
 
@@ -106,9 +120,140 @@ def test_capture_writes_once_and_replays(tmp_path):
     assert first.status == "committed", first.reason
     assert len(api.adds) == 1
     assert "INJECTED" not in api.adds[0][0]
+    assert api.write_metadata == [None]
     second = _capture(service)
     assert second.status == "committed"
     assert len(api.adds) == 1, "replaying a committed turn must not write again"
+
+
+class TaskApi(FakeApi):
+    def __init__(self):
+        super().__init__()
+        self.tasks = {
+            "task-a": {"state": "open", "revision": 1, "bindings": [{
+                "binding_id": "b1", "active": True, "connector_id": KEY.connector,
+                "context_id": KEY.host_session_id,
+            }]},
+            "task-b": {"state": "open", "revision": 0, "bindings": []},
+        }
+        self.mutations = []
+        self.deny_unbind = ""
+
+    def continuity_task(self, scope, request, *, security):
+        if request.operation == "find":
+            matching_tasks = []
+            for task_id, task in self.tasks.items():
+                for binding in task["bindings"]:
+                    if not binding["active"]:
+                        continue
+                    if binding["connector_id"] != request.connector_id:
+                        continue
+                    if binding["context_id"] != request.context_id:
+                        continue
+                    matching_tasks.append({"task_id": task_id})
+                    break
+            return {"tasks": matching_tasks}
+        target = self.tasks[request.task_id]
+        if request.operation != "get":
+            assert request.expected_revision == target["revision"]
+            if request.operation == "unbind" and request.task_id == self.deny_unbind:
+                raise PermissionDeniedError("unbind")
+            self.mutations.append((request.operation, request.task_id))
+            target["revision"] += 1
+            if request.operation == "bind":
+                target["bindings"].append({
+                    "binding_id": f"binding-{len(self.mutations)}", "active": True,
+                    "connector_id": request.connector_id, "context_id": request.context_id,
+                })
+            else:
+                binding = next(b for b in target["bindings"] if b["binding_id"] == request.binding_id)
+                binding["active"] = False
+        view = deepcopy(target)
+        return view if request.operation == "get" else {"task": view}
+
+
+def test_swarm_switch_routes_current_turn_to_new_task_and_rebind_is_idempotent(tmp_path):
+    api = TaskApi()
+    service, store = _service(tmp_path, api)
+    _pending(store)
+
+    switched = service.bind_swarm_task(None, KEY.project, KEY.host_session_id, "task-b", KEY.turn_id)
+    repeated = service.bind_swarm_task(None, KEY.project, KEY.host_session_id, "task-b", KEY.turn_id)
+
+    assert switched["status"] == "switched"
+    assert repeated["status"] == "already_bound"
+    assert switched["binding_id"] == repeated["binding_id"]
+    assert api.mutations == [("bind", "task-b"), ("unbind", "task-a")]
+    assert not api.tasks["task-a"]["bindings"][0]["active"]
+    receipt = _capture(service, answer="INJECTED updated progress")
+    assert receipt.status == "committed", receipt.reason
+    content, continuity = api.adds[0]
+    assert continuity.task_id == "task-b"
+    assert "INJECTED" not in content
+
+
+def test_swarm_failed_switch_keeps_previous_task_and_pending_turn(tmp_path):
+    api = TaskApi()
+    api.deny_unbind = "task-a"
+    service, store = _service(tmp_path, api)
+    _pending(store)
+
+    with pytest.raises(PermissionDeniedError):
+        service.bind_swarm_task(None, KEY.project, KEY.host_session_id, "task-b", KEY.turn_id)
+
+    assert api.tasks["task-a"]["bindings"][0]["active"]
+    assert not api.tasks["task-b"]["bindings"][0]["active"]
+    assert store.get_pending(KEY).task_id == "task-a"
+
+
+def test_swarm_first_binding_can_capture_turn_without_prior_recall(tmp_path):
+    api = TaskApi()
+    api.tasks["task-a"]["bindings"].clear()
+    service, _ = _service(tmp_path, api, host="jiuwenswarm")
+
+    bound = service.bind_swarm_task(None, KEY.project, KEY.host_session_id, "task-b", KEY.turn_id)
+    receipt = _capture(service)
+
+    assert bound["status"] == "bound" and bound["turn_capture_assigned"]
+    assert receipt.status == "committed", receipt.reason
+    assert api.adds[0][1].binding_id == bound["binding_id"]
+
+
+@pytest.mark.parametrize(
+    ("model_result", "category"),
+    [("long_term_memory\n", "long_term_memory"), ("user_profile", "daily_memory"),
+     (None, "daily_memory")],
+)
+def test_swarm_task_document_metadata_survives_retry(tmp_path, model_result, category):
+    api = FakeApi()
+    calls = []
+
+    def classify(content, scope, *, security):
+        assert scope == SCOPE
+        calls.append(content)
+        if model_result is None:
+            raise TimeoutError("model unavailable")
+        return model_result
+
+    service, store = _service(
+        tmp_path, api, host="jiuwenswarm", classify_task_document=classify,
+    )
+    _pending(store)
+    api.fail = RuntimeError("interrupted write")
+    first = _capture(service, answer="INJECTED\nthe answer")
+    assert first.status == "unconfirmed"
+    assert store.get_operation_by_id(first.local_op_id).status == "unknown"
+    expected = {"source_app": "jiuwenswarm", "project": "p1", "memory_class": category}
+    assert store.get_operation_by_id(first.local_op_id).request["system_metadata"] == expected
+
+    api.fail = None
+    restarted, _ = _service(
+        tmp_path, api, host="jiuwenswarm", classify_task_document=classify,
+    )
+    assert restarted.retry(None, first.local_op_id).status == "committed"
+    assert api.write_metadata == [expected, expected]
+    assert calls == ["user: user question\nassistant: the answer"]
+    assert api.adds[0] == api.adds[1]
 
 
 def test_same_turn_with_different_content_conflicts(tmp_path):
@@ -563,8 +708,6 @@ def test_recover_then_retry_runs_recover_before_writing(tmp_path):
 def test_permission_loss_stops_the_operation(tmp_path):
     from types import SimpleNamespace
 
-    from jiuwen_memory.common.errors import PermissionDeniedError
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     api.receipt = SimpleNamespace(
@@ -601,7 +744,8 @@ class _SceneApi(OrdinaryApi):
         self.scene_adds.append((content, system_metadata))
         return [
             MemoryUnit(
-                id=f"scene-u{len(self.scene_adds)}", scope=scope, segments=[Segment(content=content)]
+                id=f"scene-u{len(self.scene_adds)}", scope=scope,
+                segments=[Segment(content=content)],
             )
         ]
 

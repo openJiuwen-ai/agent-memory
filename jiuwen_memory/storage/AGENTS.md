@@ -39,15 +39,16 @@
 | `encryption.py` | PR1-1 的 StoreManager 装配保护：全部具名 KV/FS 包装、公开依赖契约去重、可配置 Producer 包装与缓存回填；公共 manager 保护清单准入检查 |
 | `entity_store.py` | EntityStore 端口契约（**StorageCapability 第七席位 ENTITY**）：`scope: Scope` 首参（F09 起与其它 Store 对齐，后端内部派生 `space_id` routing）+ `EntityStoreFilters` 隔离 + 可选 `shards` + 增量 `UNLINK` / `DELETE_IF_EMPTY` + `CONTRACT_VERSION`（v2；旧签名适配器据此识别新契约实现，不猜方法签名）+ `supports_complete_linked_enumeration`（搬迁完整枚举显式能力，默认 false）+ `supports_semantic_search`（向量 kNN 语义检索能力，默认 true，hash-only 后端覆写为 false）；授权由 `_AuthorizedEntityStoreProxy` 按 batch 逐条动作推导 |
 | `_support.py` | 后端实现共用：物理资源标识脱敏（`sanitize_resource_id`）、异常归一（`wrap_backend`）、scope 派生（`scope_dims`/`scope_segments`）、SSL 配置读取（`read_ssl_config`）、已选后端依赖预加载（`preload_backend`）；`SslConfig` 与 scheme 校验复用 `common._support` |
+| `_es_client.py` | ES 客户端版本兼容层（F11，7.10.x~8.x 双路径）：`resolve_api_style`（配置 `api_style` auto\|7\|8，**缺省默认 `"8"` 不探测**；显式 auto 经独立 httpx `GET /` 探测服务端大版本——按序尝试全部 hosts、携带已配置 basic/api_key 凭据、401/403 报安全集群指引、major<7（ES 6.x/OpenSearch）显式拒绝，显式值直通不探测）+ `verify_client_major_version`（已装 elasticsearch-py 大版本与风格错配装配期 fail-fast，报错带安装指引）+ `build_es_client`（8 官方直连 / 7 包 `Es7Client`，认证参数按版本翻译 `basic_auth`/`http_auth`）+ `Es7Client`（包装 7.x 客户端、对外暴露 8.x 方法签名、内部翻译 body 风格 search/mget/bulk 自组 NDJSON；7.10 的 mget body 只认 docs/ids——`_source` 走 query 参数，analyze 不收 field/text 顶层参数——进 body，见 F11 D4 翻译表） |
 | `_pg.py` | PostgreSQL 后端共享基础：asyncpg 惰性连接池（专职事件循环线程桥接同步调用）、schema 工具与 FilterExpr SQL 编译；`dsn` 支持 ConfigSource 晚绑定 |
 | `_opengauss.py` | openGauss 原生 SQL 连接基础：外部安装的 psycopg2/libpq、每实例有界保留空闲连接的线程安全池（pool_timeout 默认30秒/0立即失败；建连不持借还锁）、事务与五维 Scope/JSONB 过滤；Scope 列经 `scope_value` 加 `#` 前缀落库，不依赖库的 SQL 兼容模式（A 兼容把 `''` 存为 NULL）；连接串晚绑定换池不关闭仍在使用的连接，批量写入先加锁预检再整体提交 |
 | `kv_impl/` | KVStore 实现目录（memory / sqlite / redis / encrypted / postgres / shard_routed）及共用的 `memory_list.py` 兼容逻辑；连接型后端支持 `kv_store.*` 晚绑定。`shard_routed_kv.py` 是分片 KV 数据面（归属协议读写路径、scan/list、模板展开、`ShardLocator` 实现、`moving` 语义与 `update` 打搬迁标记），`shard_admin.py` 是控制面（拓扑登记与退役、对账、维护窗口内的重新分区），`shard_placement.py` 定义归属记录 / 拓扑登记的数据形态与 key 约定（`moving` + 可选 `relocate_to` / `step` / `cleanup_from` / `failures` / `mark_digest` / `claim` / `claimed_at`，空值不序列化），`shard_relocation.py` 是搬迁状态机（`ShardRelocator`：复制 KV 与派生记录、切换归属、清理、回滚、遗留 `moving` 恢复）。`ShardRoutedKVStore` 把公开的控制面方法薄转发给 `ShardAdmin`，删除协议直接调用 `ShardAdmin` 的分步实现 |
 | `vector_impl/` | VectorStore 实现目录（memory / milvus / pgvector / opengauss / shard_routed）；`uri`/`dsn` 晚绑定；Milvus 覆写 `upsert()` 直接走原生 `client.upsert` 省去 `_existing_ids` 查重，`insert`/`update` 仍保持冲突/缺失预检；openGauss 使用原生 DataVec HNSW（strict_order）或精确距离排序，不依赖 pgvector 扩展；`shard_routed_vector.py` 支持 shared / split 两种模式（`recall` 与 `upsert` 透传内层；`upsert` 先遍历全部分片，仅在涉及分片均不支持且无先序失败时透传 `NotImplementedError`，异构 split 或已有失败时对不支持分片按单分片回退 `get` + `update`/`insert`，不依赖输入顺序）；Milvus 搬迁复制使用强一致冲突预检，避免弱一致重试产生重复行 |
 | `graph_impl/` | GraphStore 实现目录（memory / nano_graphrag / kv / neo4j / shard_routed）；`shard_routed_graph.py` 支持 shared（节点 `storage_shard` 标签、后端截断前过滤）与 split（每分片独立图、跨分片边丢弃）；`memory` / `nano_graphrag` / `neo4j` 声明 `SHARD_PREFILTER`，`kv`/`memory`/`neo4j` 声明条件投影能力（`project_edge`/`unproject_edge`），`neo4j` 驱动惰性导入、连接参数 `graph_store.<field>` 晚绑定；nano / Neo4j / KV 图声明 `resource_descriptor()`，split 同名物理资源装配期拒绝。两种模式写入缺归属抛 `MissingShardPlacementError`、命中 `moving` 的写入与删除抛 `RelocationInProgressError`；遍历可经过任意节点，只在收集结果时按标签过滤（三后端同一语义）。`seed_ids` 的 `extensions` 只在带 `shards` 时传入，兼容旧签名插件。证据图只能用普通后端，`shard_routed` 不声明有向邻接/条件投影，构建期拒绝 |
-| `fulltext_impl/` | FulltextStore 实现目录（memory / elasticsearch / opengauss / shard_routed）；`hosts`/`dsn` 晚绑定；elasticsearch 的 `search` / `recall` 共用查询执行并按需裁剪 `_source`（`search` 与不取 metadata 的 `recall` 仅拉 `logical_id`，取 metadata 的 `recall` 仅拉 `logical_id` + `metadata` 并按 `_to_document` 同口径拍平嵌套命名空间，`update` 查缺 `mget` 传 `source=False`），避免回退 `get` 重复拉取正文；openGauss 用单字段原生 BM25(content)，search/recall 共用安全 SQL 路径，recall 在同条 SELECT 按需回带完整 metadata；建池时发现并缓存 BM25 索引名，每次检索以 EXPLAIN 校验有序 BM25 索引计划（索引名不在缓存时重查一次目录），拒绝普通扫描独立评分；`shard_routed_fulltext.py` 支持 shared / split 两种模式，recall 沿用基类默认回退 |
+| `fulltext_impl/` | FulltextStore 实现目录（memory / elasticsearch / opengauss / shard_routed）；`hosts`/`dsn` 晚绑定；elasticsearch 后端经 `_es_client` 按 `api_style` 走 8.x 官方或 7.x 适配（7.10.x 兼容，F11）双路径，`search` / `recall` 共用查询执行并按需裁剪 `_source`（`search` 与不取 metadata 的 `recall` 仅拉 `logical_id`，取 metadata 的 `recall` 仅拉 `logical_id` + `metadata` 并按 `_to_document` 同口径拍平嵌套命名空间，`update` 查缺 `mget` 传 `source=False`），避免回退 `get` 重复拉取正文；openGauss 用单字段原生 BM25(content)，search/recall 共用安全 SQL 路径，recall 在同条 SELECT 按需回带完整 metadata；建池时发现并缓存 BM25 索引名，每次检索以 EXPLAIN 校验有序 BM25 索引计划（索引名不在缓存时重查一次目录），拒绝普通扫描独立评分；`shard_routed_fulltext.py` 支持 shared / split 两种模式，recall 沿用基类默认回退 |
 | `fusion_impl/` | FusionStore 实现目录（memory / milvus_graph）；`uri`/`working_dir` 晚绑定 |
 | `fs_impl/` | FSStore 实现目录（memory / local / encrypted）；local 的 `root` 晚绑定；encrypted_fs_store.py 用稳定 object_id 绑定 AAD、有界读写并声明 StoreSecurity |
-| `entity_impl/` | EntityStore 实现目录（elasticsearch / memory / shard_routed / legacy）；命名空间中已声明实例经 manager 全量聚合为 ENTITY 端口，消费方按端口名选择；`hosts` / 兼容 `endpoint` 未配时 builder 返 None → 无 ENTITY 能力（增强层装配期降级，不报错）；地址在构造期固定；`elasticsearch_entity_store.py` 声明 `supports_semantic_search=False`（hash-only），写入保持 `refresh="wait_for"` 强可见，支持可配置正时长 `refresh_interval`（默认 `None` 沿用 ES `1s`）与 `number_of_replicas=0`。`in_memory_entity_store.py` 提供契约测试与无外部服务部署用的内存实现；`shard_routed_entity.py` 是 F09 shared / split 包装层（逻辑 id + `{id}@{shard}` 物理文档），仅在内层声明完整枚举能力时声明 `SHARD_RELOCATABLE`，`supports_semantic_search` 按全部分片 `all(...)` 全局交集聚合，且在为 `False` 时于 `search()` 入口统一抛 `UnsupportedCapabilityError`（不因 `shards` 收窄局部放行，满足 S09 §6）；`legacy_entity_store_adapter.py` 过渡旧 `space_id` 签名（声明非原子，分片包装层拒绝） |
+| `entity_impl/` | EntityStore 实现目录（elasticsearch / memory / shard_routed / legacy）；elasticsearch 同经 `_es_client` 版本路由（`api_style`，7.10.x 兼容，F11）；命名空间中已声明实例经 manager 全量聚合为 ENTITY 端口，消费方按端口名选择；`hosts` / 兼容 `endpoint` 未配时 builder 返 None → 无 ENTITY 能力（增强层装配期降级，不报错）；地址在构造期固定；`elasticsearch_entity_store.py` 声明 `supports_semantic_search=False`（hash-only），写入保持 `refresh="wait_for"` 强可见，支持可配置正时长 `refresh_interval`（默认 `None` 沿用 ES `1s`）与 `number_of_replicas=0`。`in_memory_entity_store.py` 提供契约测试与无外部服务部署用的内存实现；`shard_routed_entity.py` 是 F09 shared / split 包装层（逻辑 id + `{id}@{shard}` 物理文档），仅在内层声明完整枚举能力时声明 `SHARD_RELOCATABLE`，`supports_semantic_search` 按全部分片 `all(...)` 全局交集聚合，且在为 `False` 时于 `search()` 入口统一抛 `UnsupportedCapabilityError`（不因 `shards` 收窄局部放行，满足 S09 §6）；`legacy_entity_store_adapter.py` 过渡旧 `space_id` 签名（声明非原子，分片包装层拒绝） |
 | `store_manager_impl/` | 管理面实现目录；`CompositeStoreManager` 以 `composite` target 自注册。双入口：`__init__` 收已构造的 Store 实例（手工/测试），`from_config` 从配置内部构造九类 Store 与全部命名数据面（装配路径，`_build` 即其一行封装）。含 `_AuthorizedStoreProxy` + ENTITY 专用的 `_AuthorizedEntityStoreProxy` 授权代理、九类端口全量聚合、分片装配校验 `_validate_shard_support`、拓扑登记 `_register_shard_topology`、定位器装配期绑定 `_bind_shard_locators`、连接预算汇总 `_validate_connection_budget`、`_build_domain_stores`（`domain_stores` 段逐套装配，`default` 必建且是命名实例的 overlay base）。**manager 段 params 不承载数据面配置**：端口来自命名空间聚合，数据面参数全在 `domain_stores.<name>` |
 | `domain_store_impl/` | 数据面实现目录；`CompositeDomainStore`（`recallers` property + `bind_recallers` 手工接线口 + `for_manager(manager, config)` 供 manager 装配期直接构造——profile 派生、召回路组装与绑定一次完成；真源 KV 端口名由装配期指名，非硬编码 default）、`_assemble_recallers`（F06 内收设计）与**召回路全家**：契约 `recaller.py`（`Recaller` + `RecallerProducer`，`TOP_NAME=recaller`）+ 实现 `keyword_recaller.py` / `vector_recaller.py` / `graph_recaller.py` + 共用的 `unit_aggregation.py`（chunk→unit MaxP 归并）+ 可选 `multi_channel_qmd_recaller.py`（注册 `multi_channel_qmd`）+ 共用的 `multi_channel_request_text.py`（有界 ID 点读、惰性子边、可见叶复核与请求局部文本特征）。Recaller 是数据面内部件而非检索层算子，不继承 `RetrievalOperator`（F07） |
 | `markdown.py` / `shadow.py` | 文档视图与机器真源接口及 Producer；local Markdown 与 SQLite shadow 可选装配。群体长期文档及项目日记的可逆目录映射在 `markdown_impl/_md_path.py` |
@@ -76,6 +77,8 @@
 
 ## 行为铁律
 
+记忆巩固的提交回调在两条真源记录写入后执行。KV 路径先通知已提交结果，再刷新索引，刷新失败时保留修复记录供下轮续跑。
+
 `DomainStore.edit_shared_profile` 是独立可选契约，默认抛能力不支持错误；
 CompositeDomainStore 将其委托到 USER.md 的授权集合编辑，普通插件的
 `edit_md_file` 签名保持不变。
@@ -85,7 +88,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 才收集同 org/space/user/session 的其他 agent 副本，由影子索引单事务统一失效。`read_md_file` 在组装结果时检查生命周期。
 文件读改的可见性与副本失效契约见 S02 的 `read_md_file` / `edit_md_file`。
 
-- 画像读写与增量输入都经过 DomainStore 统一授权。影子索引声明增量能力后才装配画像；新增记忆和正文更正进入后续窗口。
+- 画像读写与增量输入都经过 DomainStore 统一授权。影子索引声明增量能力后才装配画像；新增记忆和正文更正进入后续窗口，来源按用户范围归集。长期摘要在同一文件原子保存正文和来源引用，读取时复核条目。
 - 默认本地用户的 Dreaming 画像存放于文档根下的 `memory/dreaming/user_profile.md`。其他用户范围通过摘要使用各自的子目录。看门狗跳过当前和旧版画像路径，画像正文及其游标由画像流程共同维护。
 
 - **显式维护能力**：内置 KV 通过公开 migration_identity、原子 compare_exchange 和声明过的有界 migration_records 迭代支持受控维护，不回退全量 scan。内存 KV 的读写、枚举和 CAS 在实例方法内持有同一把锁，过期清理也在锁内；SQLite 的 insert/CAS 在取得实例锁和数据库写锁后检查状态与到期时间，冲突插入不覆盖。EncryptedKV 的扫描/迁移能力不用于正常读取，保留到期语义且不复活扫描后消失的记录。缺少可靠枚举/CAS 时明确不支持。
@@ -113,6 +116,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 
 4. **kv/fs 对 key/路径做命名空间隔离**  
    同一逻辑 key 在不同 scope 下是相互隔离的不同物理键。`KVStore.scan(scope, prefix)` 物理约束在该 scope 内，不跨 scope。
+   原始记录有界前缀扫描 `scan_prefix` 由 SQLite、内存实现，PrivacyKVStore 只转发。不能用全量 `scan` 后截断替代。
 
 5. **KV list 先过滤再分页**
    `KVStore.list` 只查询 `/memory/` MemoryUnit；在完整 Scope 内依次执行
@@ -414,7 +418,7 @@ DocumentIndexBuilder 委托 DomainStore，ShadowDedup 读取 shadow。文档模�
     （`CloudEngine`/`AgentEngine`）。
 
 18. **看门狗只删 active，历史状态不因 md 块消失而清掉**
-    `_sync_one` 用该文件的全部已知正文判重，纠正、遗忘或归档的正文都不会因同步重新生效。
+    `_sync_one` 用该文件的全部已知正文判重，纠正、遗忘或归档的正文都不会因同步重新生效。归档流转移除普通记忆的 Markdown 块，历史单元保留在影子索引。
     删除 diff 只对 `lifecycle="active"` 生效，历史记录仍保留在 shadow；
     `list_units_by_md` 的 `lifecycle` 参数承载该过滤。写入和看门狗在读取旧状态前，
     通过 `document_operation` 获取文档根目录与索引资源锁，持有到完成或补偿结束。
@@ -500,8 +504,12 @@ DSL。只记录查询/过滤与向量维数，不记录凭证或完整向量；�
 经验正文存为 Markdown 根下 `memory/experience/EXPERIENCE.md` 的列表，同目录 `.EXPERIENCE.meta.json`
 记录索引重建所需的稳定 ID 和完整作用域。同一文件只接受一个组织和空间。
 存储和看门狗使用同一固定路径和配对格式，修改正文或删除条目时按 ID 同步。
+共享日期文档仅由 Project 路径识别，Team、Group 和 Agent 集体文档只使用 MEMORY.md。
+长期摘要 Markdown 仅保存正文，影子库按文档路径及正文摘要绑定来源校验信息。
 经验和普通文档数据面通过 `DocumentShadowIndex.scopes()` 的类型条件枚举作用域。
 Swarm 内置 SDK 文档模式的技能文件由文档构建器直接交给宿主技能库。
+
+普通文档记忆巩固通过 DomainStore 读取有界增量，并在文档写窗口内比较已读条目与当前版本后提交。巩固和画像的消费进度独立，采用影子索引的提交序号。巩固游标按任务目标和来源 Scope 保存。持久簇按目标保存条目引用与向量，读取时复核当前正文、状态和授权 Scope。默认索引由 DomainStore 复用具名 KV，按原子批量条件写入能力装配。簇成员和已读标记使用独立命名空间，两条真源记录和检索修复记录原子提交。
 
 ### 视频资源清单
 

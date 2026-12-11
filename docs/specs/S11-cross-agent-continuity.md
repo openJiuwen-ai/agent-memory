@@ -6,7 +6,7 @@
 | --- | --- |
 | 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-10 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
@@ -113,7 +113,7 @@ TaskRecord（`/continuity/tasks/<task_id>`）：
 | `parent_task_id` | string 或 null | 不可变直接父任务；根任务为 null |
 | `root_task_id` | string | 根任务为自身 task_id，子任务继承父任务 root_task_id；旧记录缺值按自身 task_id 读取 |
 | `bindings` | Binding[] | 见下 |
-| `background` | `{ref: MemoryRef, required: bool}[]` | 按值去重 |
+| `background` | `{ref: MemoryRef, required: bool}[]` | 内部派生关联另存 `derivation_event`、`derivation_build`；按完整关联去重 |
 | `receipts` | `{request_id: {digest, revision}}` | 最多 256 条，超出按修订号淘汰最旧；淘汰后的旧修订请求仍因修订号不符被拒绝 |
 
 Binding：`binding_id`（由任务与 bind 的 `request_id` 计算）、`connector_id`、`context_id`、`context_source`、`created_by`、`active`；解绑后增加 `revoked_by`、`revocation_reason`，记录保留。
@@ -136,6 +136,8 @@ Binding：`binding_id`（由任务与 bind 的 `request_id` 计算）、`connect
 | `schema_version` | string | `"continuity-write/1"` | 其他值拒绝 |
 
 字段映射：正文取 `add` 的 `content`；原始时间取 `add` 的 `event_time`（写 `temporal.t_event`），`occurred_at` 保持消息时间（t_message）语义；职责背景取 `tags`（`duty:<id>`），不产生权限；`kind` 写 `continuity_kind`，原始事件统一 `tier=episodic`（不经 classifier 改写）；其余字段由内部写路径注入 `continuity_*` 系统元数据（`continuity_task`、`continuity_binding`、`continuity_event`、`continuity_connector`、`continuity_confidence`、`continuity_evidence_refs`、`continuity_claimed_author`、`continuity_envelope_digest`）。公开调用方不得直接设置 `continuity_*`。
+
+本机 JiuwenSwarm Hook 为新原始事件附加 `source_app`、`project` 和文档 `memory_class`。来源取认证安装，项目取已校验的任务空间；分类限定为 `daily_memory` 或 `long_term_memory`，缺少有效判定时用 `daily_memory`。这些字段随原写入请求冻结并参与请求指纹，重试须原样复用。文档分类不改变任务事件的正文、层级和事件类型。
 
 带 `continuity` 的写入：scope 必须是项目空间（user、agent、session 为空）；连接由认证链解析并核对属于该项目；只有这类写入使用幂等键，普通 `add` 不变。
 
@@ -467,6 +469,12 @@ Adapter 交付 UTF-8 JSONL：每行一个 [`ContinuityEvent`](#continuityevent�
 
 ## TaskRegistry：任务登记与上下文绑定
 
+### 任务记忆只读投影
+
+`continuity_list_tasks` 读取同一 Registry 中的开放和关闭任务，返回 `TaskSummary`（ID、标题、说明及登记状态）；`continuity_read_task` 按完整 ID 点查同一摘要。`continuity_read_task_records` 返回任务摘要和 `TaskMemoryRecord` 序列（稳定记录键、正文、受信来源、`t_ingest`），不返回内部回执或原始 Scope。可选 `record_key` 只读命中的关联和判定其可见性所需的依赖，不受整批条数上限影响。三者要求组织、空间坐标及该空间的内容 READ 权限；`find` 的开放任务发现行为不变。未装配该能力时返回 `UnsupportedCapabilityError`。
+
+记录从任务 `background` 逐条按五维地址通过现有 ACL、依赖、来源、有效期和摘要检查，直接或间接引用均不得越出任务登记空间。无法解析的背景引用和回执来源引用不参与投影，其余引用仍正常核验。任务内按记录身份去重；同一条可属于多个任务。任务记忆只采用同一事件最近一次提交的派生构建，不因执行中或部分失败的构建切换。提交时移除该事件被替代的背景关联，保留历史正文和其他独立关联。引用读取上限只计当前且可解析的关联。仅当该构建的派生输出仍在授权记录内时，才隐藏该事件对应的已覆盖源记录，包含去重复用的输出。超出目录或记录读取预算时抛 `TaskMemoryBudgetError`，不返回不完整的精确计数。
+
 ### 对外操作语义
 
 | 操作 | 行为 | 权限与错误 |
@@ -483,6 +491,8 @@ Adapter 交付 UTF-8 JSONL：每行一个 [`ContinuityEvent`](#continuityevent�
 任务标识由 agent-memory 生成，用户或脚本负责显式绑定；Adapter 负责解析并回传绑定，产品无需实现“跨产品任务等价”API。一会话多任务默认使用不同绑定，未提供绑定而无法唯一解析时拒绝。解除后重新关联创建新绑定，不能让迟到事件被静默写入另一个任务。
 
 背景清单在控制真源中区分必需与可选引用。对外查询按源授权裁剪，不意味着内部删除引用：视图和可选背景快照的受信任核验仍检查必需集合。任何必需引用因无权或缺失不可用时，返回不含引用身份的通用 blocking gap，continuation_ready=false；不得通过先过滤、再对剩余集合宣布完整来绕过条件。可选引用未能读取时仅显示不泄露来源身份的覆盖限制。
+
+对外任务背景仅使用独立关联和各事件最近一次完整提交的派生关联。相同五维 Scope 和记忆 ID 只返回一次；同一有效引用的 `required` 取各关联的逻辑或。不同正文摘要分别核验，失效的必需引用继续上报缺口，不会使当前版本变为必需。
 
 TaskRecord 与 Binding 的字段见[数据结构](#taskrecord-与-binding内部)。首版绑定归入任务控制记录一并持久化；按本地上下文反查的索引（若建立）仅是可重建投影，缺失或滞后时回查控制真源，不能据旧索引接受已经解除的绑定。记录不得包含第三方登录凭据。
 

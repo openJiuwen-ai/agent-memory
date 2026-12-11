@@ -12,6 +12,7 @@ from jiuwen_memory.common.errors import PermissionDeniedError
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.space_roles import SpaceContentRole, SpaceGovernanceRole
 from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.type_def.continuity import MemoryRef
 from jiuwen_memory.config import Config
 from jiuwen_memory.control.types import SpaceMember, SpaceSpec
 from tests.support.scoped_authenticator import ScopedAuthenticator
@@ -259,3 +260,68 @@ def test_admin_policy_off_rejects_non_owner_admin(runtime_factory):
             TaskRequest("close", "close-admin", task["task_id"], task["revision"]),
             security=_security(ADMIN),
         )
+
+
+def test_task_directory_and_record_reads_enforce_space_and_record_permissions(runtime_factory):
+    api = _bootstrap(runtime_factory())
+    security = _security(OWNER)
+    _member(api, SWARM, content=SpaceContentRole.VIEWER)
+    viewer = _security(SWARM)
+    outsider = _security(HERMES)
+    assert api.continuity_list_tasks(PROJECT, security=viewer) == ()
+
+    foreign = Scope(org=PROJECT.org, space="other")
+    api.create_space(
+        SpaceSpec(org=foreign.org, space=foreign.space, owner=OWNER),
+        security=_security(Scope(org=foreign.org, user="ops"), Role.ADMIN),
+    )
+    own_record, = api.add("saved result", PROJECT, security=security)
+    foreign_record, = api.add("outside the task space", foreign, security=security)
+    task = api.continuity_task(
+        PROJECT, TaskRequest(
+            "create", "with-records", title="Calculator",
+            background=[MemoryRef.of(own_record), MemoryRef.of(foreign_record)],
+        ),
+        security=security,
+    )
+    task_id = task["task_id"]
+    api.continuity_task(
+        PROJECT, TaskRequest("close", "closed", task_id, task["revision"]), security=security,
+    )
+    _task(api, security, request_id="still-open")
+    directory = api.continuity_list_tasks(PROJECT, security=viewer)
+    assert {summary.state for summary in directory} == {"open", "closed"}
+    result = api.continuity_read_task_records(PROJECT, task_id, security=security)
+    assert result.task.title == "Calculator"
+    assert result.task.state == "closed"
+    assert [record.content for record in result.records] == ["saved result"]
+    with pytest.raises(PermissionDeniedError):
+        api.continuity_list_tasks(PROJECT, security=outsider)
+    with pytest.raises(PermissionDeniedError):
+        api.continuity_read_task_records(PROJECT, task_id, security=outsider)
+
+
+def test_task_records_reject_cross_space_dependencies(runtime_factory):
+    api = _bootstrap(runtime_factory())
+    actor = _security(SWARM)
+    _member(api, SWARM)
+    foreign = Scope(org=PROJECT.org, space="outside")
+    api.create_space(
+        SpaceSpec(org=foreign.org, space=foreign.space, owner=SWARM),
+        security=_security(Scope(org=foreign.org, user="ops"), Role.ADMIN),
+    )
+    evidence, = api.add("external evidence", foreign, security=actor)
+    task = _task(api, actor)
+    task = _bind(api, actor, task, "jiuwenswarm")
+    binding = task["task"]["bindings"][0]["binding_id"]
+    saved, = api.add(
+        "same-space record citing outside evidence",
+        PROJECT,
+        security=actor,
+        continuity=ContinuityWrite(
+            task["task_id"], binding, "with-evidence", evidence_refs=[MemoryRef.of(evidence)],
+        ),
+    )
+    assert api.get(saved.id, saved.scope, security=actor).id == saved.id
+    result = api.continuity_read_task_records(PROJECT, task["task_id"], security=actor)
+    assert result.records == ()

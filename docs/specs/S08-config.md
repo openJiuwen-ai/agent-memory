@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-08 |
+| 最近一次修订日期 | 2026-12-09 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
@@ -451,6 +451,10 @@ ConfigSource
   `default` 是主实例的保留名：`llm.default` 使用共享 `llm.*` 键族；其他名称（包括被当作
   主实例使用的自定义名称）使用自己的实例键族，不生成别名。
 - 具体后端连接字段名与装配 `params` 对齐，完整表与「已接线 / 待接线」见 F01 决策 2.1。
+- `globals.memory_consolidation.memory_consolidation` 与
+  `globals.memory_consolidation.long_term_summary` 分别选型普通巩固和目录长期摘要算子。两项均支持
+  引用对应顶层命名空间的具名组件，或内联 `{target, params}`。支持相应存储能力时默认用
+  `clustered` 和 `llm`。内置实现的 `params.llm` 引用具名 LLM，缺省为 `default`。
 - 文档画像通过 `globals.memory_consolidation.llm` 选择具名 LLM 或内联组件，缺省引用 `llm.default`。
 - 对某实现无意义的 key（如 hashing 的 `api_key`）消费方必须忽略，不得当作错误。
 - **消费约定**：OpenAI 兼容 Embedder/LLM、API Reranker 须在每次业务调用路径解析 `model`/`api_key`/`base_url`；连接型 Store 须在取客户端路径解析连接类 key；凭证或连接串变化时重建客户端。

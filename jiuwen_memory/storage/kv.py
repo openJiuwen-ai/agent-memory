@@ -105,6 +105,14 @@ class MigrationVerificationError(BackendError):
 
 
 class KVStore(BaseStore):
+    supports_atomic_batch = False
+
+    def compare_and_swap_many(
+        self, writes: list[tuple[Scope, str, bytes | None, bytes]],
+    ) -> bool:
+        """Replace all matching live values atomically. None expects an absent key."""
+        raise UnsupportedCapabilityError("compare_and_swap_many", "kv", "storage")
+
     def space_queries(self) -> SpaceQueries | None:
         """Index service for this logical KV view, when supported by the backend."""
         return None
@@ -232,6 +240,10 @@ class KVStore(BaseStore):
         key）。物理约束在该 ``scope`` 内，不跨 scope；已过期的键不返回。
         顺序由实现定义（调用方不应依赖）。
         """
+
+    def scan_prefix(self, scope: Scope, prefix: str, *, limit: int) -> list[tuple[str, bytes]]:
+        """Read at most ``limit`` raw entries under a prefix without materializing the rest."""
+        raise UnsupportedCapabilityError("bounded_prefix_scan", "", type(self).__name__)
 
     @abstractmethod
     def list(

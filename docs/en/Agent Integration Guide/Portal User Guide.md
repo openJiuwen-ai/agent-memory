@@ -151,6 +151,12 @@ DSH imports conversations from the official Desktop and Web UI session source. E
 Select **English** or **中文** in the top bar to switch the interface language. Current filters
 and search results stay in place.
 
+## Browse task memory
+
+Open **Task Memory** from the sidebar. Filter by **Incomplete / Completed** or type to search task titles and descriptions. Select **Search** or press Enter to also search visible memory text. If the catalog is too large, enter a full task ID. Open a task to switch between **Sources** and **Timeline** and read the original text. Matching keywords have a pale yellow background; the selected memory has a warm background and amber border. The registry states `open` and `closed` display as **Incomplete** and **Completed** respectively; memory text does not change the registered state.
+
+The host must bind the page to the space where its tasks are registered. For HTTP set `http.portal_task_space` on the server. For an SDK Provider set `portal={"task_space": "space-name"}`; a host holding the Runtime directly can use `portal.launch_url(task_space="space-name")`. The local service gives precedence to the installation's fixed project. A binding does not grant access: space and record read permissions still apply. The task page is read-only and does not change the memory library.
+
 ## Video memories submitted through the SDK
 
 Video cards offer five filters: All, Knowledge and tutorials, Life and observations, Film and entertainment, and Other. New videos receive one category during tag generation; older videos default to Other. Open a card and change Video category below the pictures to save it immediately. Tags and memory text are preserved. Category filtering combines with existing filters; an empty category still allows switching back to All.

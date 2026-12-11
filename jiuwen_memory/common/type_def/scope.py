@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 
 @dataclass
@@ -45,3 +46,19 @@ def space_id_from_scope(scope: Scope) -> str:
     if scope.org:
         return scope.org
     return "default"
+
+
+class ScopedUnitKey(NamedTuple):
+    """Coordinates and ID of one stored memory unit."""
+
+    org: str
+    space: str
+    user: str
+    agent: str
+    session: str
+    unit_id: str
+
+
+def scoped_unit_key(scope: Scope, unit_id: str) -> ScopedUnitKey:
+    """Return the complete storage identity of a memory unit."""
+    return ScopedUnitKey(scope.org, scope.space, scope.user, scope.agent, scope.session, unit_id)

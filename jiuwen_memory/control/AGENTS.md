@@ -6,7 +6,7 @@
 
 编排层（管理面）：不直接生产/检索记忆,而是管理它们的生命周期与使用规则。`MemoryEngine` 是接口层各语义的编排中枢，驱动接入层、构建层、检索层、存储层完成实际工作；其余算子（Pipeline/Lifecycle/Governance/Permission/Scheduler/IngestJob/Policy/Space）各自管一个治理切面。
 
-AgentEngine 与 CloudEngine 通过 `document_store` 暴露各自绑定的领域数据面，供装配层检查画像能力。
+三种引擎通过 `document_store` 暴露其巩固数据面。AgentEngine 与 CloudEngine 还用此数据面检查文档画像能力。InMemoryEngine 的普通读写保持原 KV 路径，巩固提交后通过原有 IndexBuilder 更新检索投影。
 画像巩固请求携带 API 层绑定的生成回调，Engine 将它传给现有演进任务。
 
 所有算子继承 `ControlOperator`（`base.py`），由外部装配注入到引擎，引擎本身不实现具体能力。
@@ -49,7 +49,7 @@ Agent、文档项目、生命周期、认知层级、记忆分类及正文／标
 | `application/` | 按用例划分的 typed application ports，四个服务及个人聚合辅助模块均非算子（无 Producer、不执行 PEP、不接收 `identity`）。`command.py`：`MemoryCommandService` 包装 Engine 的 write/batch_write/update/delete/evolve/evolve_v2/start_background_jobs，并提供 `batch_write_aligned` / `collect_batch_result` 做鉴权后的下标回填。`query.py`：`MemoryQueryService` 包装 recall/list/get、候选范围枚举与鉴权元数据读取；调用方须先做可信上下文预检。`space_lifecycle.py`：`SpaceLifecycleService` 先 `begin_delete` 标 `DELETING`，再 purge + `SpaceManager.delete` + `deleted_counts` 汇总；第二步失败抛 `PartialFailureError`，重试入口仍是 `delete_space`。`governance_service.py`：`GovernanceService` 包装 Governor 的 inspect/trace/audit。`personal_memory.py`：使用上游授权回调聚合绑定范围列表和检索结果，限制聚合规模并检测分页变更。由已注入的算子组成，不引入 Service Locator；SDK/HTTP/MCP 经 `LocalMemoryAPI` 共用。带实现的模块收在子包而不放顶层，见「文件关系」第一条 |
 | `membership.py` | `MembershipResolver` 接口——读空间授权事实（成员表与归属登记）供鉴权点判定，带短 TTL 缓存；正查与反查都只依赖 `SpaceManager` 一个契约 |
 | `__init__.py` | 公开导出全部接口类与数据类型 |
-| `engine_impl/` | MemoryEngine 实现目录（三引擎均混入 `GroupedWriteMixin`，构造时接受可选 `executor`）：`in_memory_engine.py`（本地最小实现）/ `cloud_engine.py`（云侧 message_type/profile 编排）/ `evolve_dispatch.py`（evolve 纯执行共用件：candidate→resolver 装配 + 一次性 EvolveJob 提交；三态分发 / 持续授权在 API 层 DreamingCoordinator）/ `dreaming_registry.py`（定时任务 KV 注册表：`created_by` 持续授权档案、`state + generation` 注销/旧代隔离状态、单实例锁 acquire/release；由 API 层 DreamingCoordinator 持有驱动） |
+| `engine_impl/` | MemoryEngine 实现目录（三引擎均混入 `GroupedWriteMixin`，构造时接受可选 `executor`）：`in_memory_engine.py`（本地最小实现）/ `cloud_engine.py`（云侧 message_type/profile 编排）/ `evolve_dispatch.py`（evolve 纯执行共用件：candidate→resolver 装配 + 一次性 EvolveJob 提交；三态分发 / 持续授权在 API 层 DreamingCoordinator）/ `dreaming_registry.py`（定时任务 KV 注册表：`created_by` 持续授权档案、`state + generation` 注销/旧代隔离状态、单实例锁 acquire/release；由 API 层 DreamingCoordinator 持有驱动，锁看守线程负责同一事件循环上的连接复用与关闭） |
 | `engine_impl/grouped_write.py` | 三 Engine 共用的写入编排 mixin：`write` 拆成 `_prepare`（构造 payload/ingest/选组件）+ `_execute_group`（分组执行），并提供 `write_group` 原语与 `supports_grouped_*` 查询助手。分组键 `(载体 scope, stream_id)`；infer 段合并抽取、直写段批量建索引；prepare、逐项 build、middle 子路径各自按条隔离失败；`UNKNOWN`/缺失回执映射为领域异常 `WriteIncompleteError`（单条与批量入口同类型） |
 | `write_orchestrator_impl/` | 编排实现目录：`signals.py`（降级事件枚举 + `WriteSignals` 装配实例级线程安全计数 + trace；引擎与编排器经装配共享同一实例）、`segments.py`（分组/锁段/切批纯函数）、`grouped.py`（缺省实现：组间有界并发、段内合并）、`sequential.py`（兼容实现：逐条保序、fail-fast 时逐项提交，仍加锁）。注册名即配置 `write.orchestrator` 的取值；`segments.py` 还负责装配期锁范围校验（按实际使用的锁）。`grouped.py` 的 `health()` 只反映锁路径的最近故障：取锁成功即清除，引擎/存储异常不污染；非领域异常写 ERROR 日志并在回执里屏蔽原文 |
 | `engine_impl/schema_update_support.py` | 两 Engine 共用的无 I/O 候选判断、Schema 能力/路由校验及更新委托；通过 Engine 注入的 Evolver/IndexBuilder 解析回调取得组件，不直接访问 Engine 受保护成员；普通更新跳过准备阶段，算法在构建层，计划授权在 API，异步入口将同步构建工作放入工作线程 |
@@ -288,6 +288,8 @@ background_trace。任务策略在装配时绑定，不读取提交请求覆盖�
 类型（默认 default，内置 evolve/middle_to_long/dreaming），取消路径也成对结束作用域。
 
 文档团队直写的标签/坐标校验由 engine_impl/doc_mode_support.py 统一完成；Agent/Cloud 两引擎共用，API 保留键校验不放宽。
+
+`EvolveJob` 将已绑定授权的 `MEMORY_CONSOLIDATE` 操作交给选中的 Evolver，并记录已提交的条目变更和已发布的摘要。任务缺少绑定操作时构建失败，取消时保留已有提交结果。普通演进分支继续逐桶执行。
 
 AgentEngine 的批量更新候选解析逐条验证 DomainStore 返回记录的完整 Scope；不调用未定义的 CloudEngine 私有辅助方法，错域候选在变更前拒绝。
 

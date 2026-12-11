@@ -1,17 +1,19 @@
 <h1 align="center">agent-memory</h1>
 
 <p align="center">
-  <strong>Framework-Agnostic · Layered Memory · Multi-Form Access — Long-Term Memory Infrastructure for AI Agents</strong>
+  <strong>Long-Term Memory for AI Agents — One-Click MCP Integration, Local Web Portal &amp; Python SDK</strong>
 </p>
 
 <p align="center">
-  <a href="README_zh.md">Chinese</a>
+  <a href="README_zh.md">简体中文</a>
   ·
-  <a href="docs/design/vision.md">Vision</a>
+  <a href="#architecture-overview">Architecture</a>
   ·
-  <a href="docs/design/architecture.md">Architecture</a>
+  <a href="#quick-start">Quick Start</a>
   ·
-  <a href="https://gitcode.com/openJiuwen/agent-memory">GitCode</a>
+  <a href="docs/en/">Developer Docs</a>
+  ·
+  <a href="https://github.com/openJiuwen-ai/agent-memory">GitHub</a>
 </p>
 
 <p align="center">
@@ -26,205 +28,284 @@
 
 ## Introduction
 
-openJiuwen **agent-memory** (also known as Jiuwen Memory) is a user-centric, high-precision, high-performance, natively secure, and configurable agent memory system open-sourced by the openJiuwen community. It goes beyond simple vector retrieval — integrating multi-form indexing, self-evolving memory, fused retrieval, and multiple integration methods into a general-purpose memory infrastructure. Whether the host is a chat assistant, a coding agent, or an autonomous agent, the same memory capabilities can be accessed conveniently through SDK, HTTP API, CLI, and more.
+openJiuwen **agent-memory** (also known as Jiuwen Memory) is an open-source long-term memory system for AI agents, delivering persistent, searchable, and self-evolving memory across sessions. Whether used with local coding agents or custom AI applications, it integrates cleanly without framework lock-in.
 
-**Note**: Future memory-related evolution in openJiuwen will primarily happen in this project. Memory capabilities in agent-core will gradually migrate here.
+### Key Highlights
 
+- **Multiple Integration Surfaces**: Offers a local CLI and Web Portal, standard **MCP** integration, an in-process **Python SDK**, and an **HTTP API** — all backed by a unified `MemoryAPI`.
+- **Hybrid Retrieval & Self-Evolving Memory**: Combines raw text, keyword (BM25), vector, and Markdown document memory with hybrid recall, reranking, and continuous extraction, conflict resolution, and decay.
+- **Modular, Configurable Pipeline**: Both memory construction and retrieval run on a composable pipeline. Swap embedding models, LLM extractors, rerankers, and storage backends (In-Memory, SQLite, Redis, Milvus, Elasticsearch, PostgreSQL, or Neo4j) via YAML configuration without changing application code.
+- **Multi-Tenant Isolation & Governance**: Enforces `org + space` scope isolation, retrieval trajectory tracing, and audit logs, with [MindVault](jiuwen_memory_adapter/agent_security/README.md) available for sensitive-memory egress control.
 
-### Why agent-memory?
-
-| Capability | Value |
-| --- | --- |
-| Framework-Agnostic, Multi-Form Access | Memory is no longer tied to a specific framework or product: in-process SDK embedding and out-of-process HTTP API access both converge to a unified `MemoryAPI` |
-| Flexible & Configurable | Layered design with pipeline-based processing and pluggable operators — horizontally extensible and configurable per scenario |
-| Layered Memory Structure | **Extraction → Abstraction/Refinement → Association Analysis** from raw data, accumulating memories across granularities: low (facts/snippets), mid (events/relationships/topics), high (profiles/preferences/skills) — supporting both detailed and macro perspectives |
-| Multi-Form Indexing | Beyond vectors: keyword (BM25) / vector / graph (planned) / document (planned) indexes enabled per configuration, with **hybrid recall + reranking** for both semantic accuracy and interpretability |
-| Self-Evolving Memory | Memory grows with interaction: extraction → association → **conflict resolution** → refinement → **forgetting/decay** — a complete closed loop with online hot-path and offline background channels |
-| Edge / Cloud / Hybrid Deployment (Planned) | Same abstraction, different deployment: edge-side for privacy, cloud-side for elastic retrieval, hybrid for hot/private on-edge + cold/shared on-cloud (selective sync + conflict merging) |
-| Native Scope Isolation & Sharing | `org + space` hard isolation with multi-tenancy: single-agent exclusive or multi-agent shared pools, with the same granularity for edge-cloud placement and sync |
-| Transparent & Governable | Memories can be inspected / edited / audited / lineage-traced / forgotten, with `as_of` historical lookback and retrieval trajectory observability |
-
-## Features
-
-| Component | Description |
-| --- | --- |
-| **Memory API** | `add / search / list / get / update / delete / evolve / admin` + governance (inspect/trace/audit/grant) and space management — all access forms map to the same semantics |
-| **Memory Retrieval** | Query understanding & denoising → Storage-preferred pipeline (recall/get/Fuser) → Reranker → relevance threshold → **progressive disclosure L0→L1→L2**, with observable retrieval trajectories and structured error returns |
-| **Memory Construction** | Six composable operator types: extractor / abstractor / associator / classifier / index_builder / evolver — covering the full pipeline from raw information to indexed memory |
-| **Storage Abstraction** | Unified `Storage` facade with six standard ports: **KV / Vector / Full-text / Graph / Fused / Filesystem** — capability discovery + two-tier security boundary, pluggable backends |
-| **Agent Plugins** | `jiuwen_memory_adapter/` provides JiuwenSwarm integration; [MindVault SDK](jiuwen_memory_adapter/agent_security/README.md) adds sensitive-memory use and egress controls for explicitly managed openJiuwen agents |
-| **Evaluation Framework** | Two-layer evaluation: component-level IR metrics (Recall@k/MRR/nDCG, etc.) and end-to-end QA (LLM-as-judge), with built-in LoCoMo / LongMemEval adapters + smoke tests |
+---
 
 ## Architecture Overview
 
-```
-┌──────────────────────────────────────────────────────────────────────────┐
-│  A. Access Layer        CLI · Skill · SDK(Python) · HTTP/gRPC · MCP      │
-│                         + Multi-modal sources (dialog/docs/code/traces/  │
-│                           images/audio/video)                            │
-│  B. Memory API          add · search · get · update · delete ·           │
-│                         evolve · admin (form-agnostic, PEP auth/audit)   │
-├──────────────────────────────────────────────────────────────────────────┤
-│  C. Memory Management   Lifecycle · Governance (inspect/edit/audit/      │
-│                          forget) · Permissions · Config/Policies         │
-├──────────────────────────────────────────────────────────────────────────┤
-│  D. Memory Retrieval    Query parsing · Storage retrieval core ·         │
-│                          Reranking · Progressive disclosure              │
-├──────────────────────────────────────────────────────────────────────────┤
-│  E. Memory Construction Layered memory structure (all reconstructible    │
-│     (Layered Memory)    from raw data): extract → abstract/refine/       │
-│                         associate → multi-granularity memories           │
-│                         + multi-form indexes (doc/keyword/vector/graph); │
-│                         continuously built & maintained by self-evolution│
-├──────────────────────────────────────────────────────────────────────────┤
-│  F. Memory Storage      Unified Storage domain ops · Capability          │
-│                          discovery · Security boundary · Retrieval      │
-│                          adaptation                                      │
-│                          Backend ports: KV · Vector · Fulltext · Graph  │
-│                          · Fused · Filesystem                            │
-├──────────────────────────────────────────────────────────────────────────┤
-│  G. Data Layer          User memory data · Agent memory data             │
-│                          (raw data, single source of truth)              │
-└──────────────────────────────────────────────────────────────────────────┘
-   Cross-cutting: Edge/Cloud/Hybrid deployment · Observability (retrieval
-   trajectories) · Multi-tenant isolation · Security & compliance
-```
+![openJiuwen AgentMemory architecture](docs/resources/openjiuwen_architecture_en.svg)
 
+The diagram shows the five core layers of the memory engine. All access surfaces (MCP, Portal, SDK, HTTP, CLI) converge on `MemoryAPI`, flowing through management, hybrid retrieval, and layered construction into pluggable storage backends. See [Architecture](docs/design/architecture.md) for the full seven-layer design and data model.
+
+---
 
 ## Quick Start
 
-### Prerequisites
-
-- Python 3.11+
-- (Optional) LLM configuration (for self-evolution extraction/abstraction) and embedding model
-
-### Installation
+Requires **Python 3.11+**. Clone the repository, activate a virtual environment, and install the package:
 
 ```bash
-# Option 1: From source (recommended, repo root = package root)
-git clone https://gitcode.com/openJiuwen/agent-memory.git
+git clone https://github.com/openJiuwen-ai/agent-memory.git
 cd agent-memory
-pip install -e .                 # Minimal core + SDK
-pip install -e ".[dev]"          # + dev/test dependencies
-pip install -e ".[deploy]"       # + real storage backends (Milvus / ES / Redis / PostgreSQL)
-pip install -e ".[embed]"        # + advanced embedding / reranking (torch, BGE, etc.)
+python -m venv .venv
 ```
 
-### Quick Integration (In-Process SDK)
+- **Linux / macOS (Bash)**: `source .venv/bin/activate`
+- **Windows (PowerShell)**: `.\.venv\Scripts\Activate.ps1`
+
+```bash
+python -m pip install -e .           # Base package (standalone MCP / Python SDK / HTTP server)
+python -m pip install -e ".[local]"  # Adds local resident service and Web Portal
+```
+
+Pick the setup that fits the scenario:
+
+- **Connect existing AI agents**: [Local Agent Setup + Portal](#1-local-agent-setup--web-portal-recommended) · [Standalone MCP Server](#2-standalone-mcp-server-cursor--claude-desktop--vs-code)
+- **Embed in an app or deploy a service**: [Python SDK](#1-python-sdk-in-process-integration) · [HTTP Server & Docker Compose](#2-http-server--docker-compose)
+
+---
+
+### Use with Existing AI Agents
+
+#### 1. Local Agent Setup + Web Portal (Recommended)
+
+Works with local clients such as **Codex, DSH, Hermes, WorkBuddy, and JiuwenSwarm** (requires `.[local]`), configuring client integrations automatically and providing a browser-based management UI.
+
+The default embedding model requires `JIUWEN_MEMORY_EMBED_API_KEY` to index new memories. Because connecting local clients during `init` starts the background service, set the environment variable before running `init` (also set `JIUWEN_MEMORY_LLM_API_KEY` when using the default remote LLM for extraction or evolution; if the service is already running, apply updated keys with `jiuwen-memory service restart`):
+
+- **Linux / macOS (Bash)**: `export JIUWEN_MEMORY_EMBED_API_KEY="embedding-api-key"`
+- **Windows (PowerShell)**: `$env:JIUWEN_MEMORY_EMBED_API_KEY = "embedding-api-key"`
+
+```bash
+# Initialize local config, scan & connect installed clients, then open the Web Portal
+jiuwen-memory init
+jiuwen-memory portal
+```
+
+- `init` creates the local data directory and prompts to configure MCP tools and optional memory hooks; clients can also be managed later via `jiuwen-memory scan` or `jiuwen-memory connect <host>`.
+- `portal` starts (or reuses) the local service and prints a one-time URL to view, search, add, edit, or forget memories, manage client connections, and update model settings. See the [Portal User Guide](<docs/en/Agent Integration Guide/Portal User Guide.md>) for full instructions.
+
+#### 2. Standalone MCP Server (Cursor / Claude Desktop / VS Code)
+
+Requires the base package. Exposes memory operations as standard MCP tools, runnable either as a local client command or as a standalone HTTP service:
+
+| MCP Tool | Purpose |
+| --- | --- |
+| `memory_add` / `memory_batch_add` | Store single or batch memories |
+| `memory_search` | Retrieve relevant memories via hybrid search |
+| `memory_list` / `memory_get` | List or fetch memories by ID |
+| `memory_update` / `memory_delete` | Update or remove existing memories |
+| `memory_evolve` | Trigger abstraction, conflict resolution, and evolution |
+
+- **Local client command (default, for single-user local setups)**
+
+Add the following entry to the MCP client configuration file (replace `/path/to/agent-memory` with the local clone path; `dev` mode is enabled here for local testing):
+
+```json
+{
+  "mcpServers": {
+    "agent-memory": {
+      "command": "/path/to/agent-memory/.venv/bin/python",
+      "args": ["-m", "jiuwen_memory_entry.mcp_server"],
+      "env": {
+        "PYTHONPATH": "/path/to/agent-memory:/path/to/agent-memory/jiuwen_memory_entry/core",
+        "JIUWEN_MEMORY_MCP_AUTH_MODE": "dev"
+      }
+    }
+  }
+}
+```
+
+To verify local startup manually in a terminal, run `JIUWEN_MEMORY_MCP_AUTH_MODE=dev scripts/run-mcp.sh` (Bash; on Windows, use `.venv\Scripts\python.exe` and `;` as the `PYTHONPATH` separator).
+
+- **Standalone HTTP endpoint (local development, Linux / macOS / Git Bash)**
+
+Listens on `http://127.0.0.1:8138/mcp` by default:
+
+```bash
+JIUWEN_MEMORY_MCP_AUTH_MODE=dev MCP_TRANSPORT=http MCP_PORT=8138 scripts/run-mcp.sh
+```
+
+> For production, use the default `required` mode and pass a server authentication configuration file to `scripts/run-mcp.sh`, such as [api-key.yml](examples/security/api-key.yml). Clients send credentials via `AGENT_MEMORY_API_KEY` for local commands or the `Authorization` header for HTTP. See [mcp_stdio.py](examples/security/mcp_stdio.py) for a complete example.
+
+---
+
+### Embed in Apps or Deploy Services
+
+#### 1. Python SDK (In-Process Integration)
+
+The core package defaults to an in-memory mode, requiring no external databases or model keys to run writes and searches:
 
 ```python
-from datetime import UTC, datetime
-
-from jiuwen_memory.api import Surface, assemble
-from jiuwen_memory.common.security import new_request_context
-from jiuwen_memory.common.security.types import AuthContext, Role
-from jiuwen_memory.common.type_def import Context, Scope
-from jiuwen_memory.config import Config
-
-# Assemble from YAML (falls back to built-in defaults — pure in-memory offline stack)
-api = assemble(config=Config.from_yaml("examples/config.yml"))
-
-scope = Scope(org="acme", user="alice", agent="assistant", session="s1")
-
-# Dev-mode security context: an in-process example may declare its own trusted identity;
-# in production it must come from an auth boundary (API Key / trusted gateway).
-security = new_request_context(
-    AuthContext(
-        actor=Scope(org="acme", user="alice"),
-        role=Role.USER,
-        credential_type="internal",
-        auth_method="internal",
-        authenticated_at=datetime.now(UTC),
-    ),
-    surface=Surface.INTERNAL,
+from jiuwen_memory.api import (
+    Context,
+    Scope,
+    assemble_runtime,
+    build_dev_authenticator,
+    internal_context,
 )
 
-# Write memory
-units = api.add("Alice prefers Americano in the morning, no sugar.", scope, security=security, tags=["demo"])
+# 1. Assemble the runtime (uses the built-in in-memory stack by default)
+runtime = assemble_runtime()
+api = runtime.api
 
-# Retrieve memory (hybrid recall + observable trajectory)
-res = api.search("coffee morning", Context(scope), security=security, top_k=3, with_trajectory=True)
-for item in res.items:
-    print(item.content)
+# 2. Define a target scope and local dev security context
+scope = Scope(org="local", user="developer")
+security = internal_context(build_dev_authenticator())
+
+try:
+    # 3. Write a memory
+    api.add("I prefer Americano without sugar.", scope, security=security, tags=["preference"])
+
+    # 4. Search memories
+    res = api.search("Americano", Context(scope), security=security, top_k=3)
+    for item in res.items:
+        print(item.content)
+finally:
+    runtime.close(wait=True)
 ```
 
-### HTTP Server
+See [examples/security/quickstart.py](examples/security/quickstart.py) and the [SDK Deployment Guide](<docs/en/Installation Guide/SDK Deployment.md>) for authentication and persistence setups.
+
+#### 2. HTTP Server & Docker Compose
+
+- **Local HTTP Server (Linux / macOS / Git Bash)**: Exposes every `MemoryAPI` method at `POST /v1/<method_name>` (with `GET /healthz` for health checks):
 
 ```bash
-scripts/run-server.sh                       # Starts at http://127.0.0.1:8080 by default
-scripts/run-cli.sh --server http://127.0.0.1:8080 search "coffee" -u alice
-curl -X POST http://127.0.0.1:8080/v1/add \
+scripts/run-server.sh --auth-mode dev --port 8137
+```
+
+> The `dev` mode is for local testing. You can run the examples below without an API key. For production, use the default `required` mode and follow the [API key example](examples/security/api_key.py) to configure the server and send authenticated requests.
+
+Verify write, search, and CLI calls from another terminal:
+
+```bash
+# Add a memory
+curl -X POST http://127.0.0.1:8137/v1/add \
   -H "Content-Type: application/json" \
-  -d '{"tenant_id": "default", "scope": "alice", "content": "Alice is a Python developer."}'
+  -d '{"content":"Alice prefers Python.","scope":{"org":"local","user":"developer"}}'
+
+# Search memories
+curl -X POST http://127.0.0.1:8137/v1/search \
+  -H "Content-Type: application/json" \
+  -d '{"query":"Python","context":{"scope":{"org":"local","user":"developer"}},"top_k":3}'
+
+# Call via the repository CLI
+scripts/run-cli.sh --server http://127.0.0.1:8137 search --query "Python" --context '{"scope":{"org":"local","user":"developer"}}'
 ```
 
-## Running Evaluations
+- **Docker Compose**: Three ready-to-run profiles are available under `deploy/docker/`:
+  - `online`: Remote LLM / embedding / rerank services + Redis + Milvus + Elasticsearch
+  - `local`: In-container BGE embedding & rerank models + Redis + Milvus + Elasticsearch
+  - `postgres`: Remote model services + PostgreSQL (KV + pgvector) + Elasticsearch
 
-From the repository root, follow the [evaluation setup guide](evaluation/README.md) to configure model access and the storage services. To run the default LongMemEval mini evaluation on Linux:
+See the [Containerized Deployment Guide](<docs/en/Installation Guide/Containerized Deployment.md>) and [deploy/docker/README.md](deploy/docker/README.md) for setup details.
 
-```bash
-sh evaluation/run.sh
-```
+---
 
-On Windows, run:
+## Supported Integrations & Backends
 
-```powershell
-powershell -ExecutionPolicy Bypass -File evaluation/run.ps1
-```
+| Category | Supported Options | Notes |
+| --- | --- | --- |
+| **Local Agent Clients** | Codex, DSH, Hermes, WorkBuddy, JiuwenSwarm | Auto-configured via `jiuwen-memory` (MCP + optional memory hooks) |
+| **Access Protocols** | MCP (Local Process / HTTP Service), HTTP REST, CLI, Python SDK | All map to the unified `MemoryAPI` |
+| **Storage Backends** | In-Memory, SQLite + Markdown, Redis, Milvus, Elasticsearch, PostgreSQL (pgvector), Neo4j | Switchable via YAML config with no application code changes |
+| **Optional Extras** | `.[local]` / `.[deploy]` / `.[embed]` / `.[security]` / `.[dev]` / `.[agent]` | Install as needed; see [pyproject.toml](pyproject.toml) |
 
-To evaluate LoCoMo, set `benchmark: locomo` in `evaluation/config.yml` and run the same command.
-
-## Storage Backend Configuration
-
-Use `examples/config_template.yml` (two-level namespace: component → named instance) to swap default implementations as needed. Changing backends only requires config changes — no code changes across layers:
+Switch storage backends in YAML without modifying application code (full template in [examples/config_template.yml](examples/config_template.yml)):
 
 ```yaml
 globals:
-  vector_enabled: true        # Vector indexing + recall path
-  graph_enabled: true         # Graph recall path
-  rerank_enabled: true        # Reranking before disclosure
+  vector_enabled: true
+  graph_enabled: true
+  rerank_enabled: true
 
-# Swap storage backends: override the default instance under each namespace
 kv_store:
   default: { target: redis, params: { url: "redis://localhost:6379/0", db: 0 } }
 vector_store:
   default: { target: milvus, params: { uri: "http://localhost:19530" } }
 ```
 
+---
+
+## Running Evaluations
+
+The repository includes a two-layer evaluation suite for **LoCoMo** and **LongMemEval** (retrieval IR metrics and end-to-end LLM-as-judge QA). Configure models and storage according to the [Evaluation Guide](evaluation/README.md), then run:
+
+```bash
+# Linux / macOS (Bash, runs LongMemEval mini by default)
+sh evaluation/run.sh
+```
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File evaluation/run.ps1
+```
+
+To run LoCoMo instead, set `benchmark: locomo` in `evaluation/config.yml` and re-run the same command.
+
+---
+
 ## Documentation
 
-| Document | Content |
+| Document | Description |
 | --- | --- |
-| [Vision](docs/design/vision.md) | Design principles, five capability pillars, competitive analysis & differentiation, success criteria |
-| [Architecture](docs/design/architecture.md) | Seven-layer architecture, data model (MemoryUnit/Scope), retrieval/construction/storage/deployment details, open questions |
-| [Competitor Analysis](docs/design/competitor_analysis.md) | Survey of mainstream memory systems |
-| [Benchmark Survey](docs/design/memory_benchmarks.md) | LoCoMo / LongMemEval / BEAM benchmark selection |
-| [Evaluation Guide](evaluation/README.md) | Two-layer evaluation usage and dataset guide |
-| [Feature Design](docs/features/) | Design decisions per module (storage / construction / retrieval / control / common) |
-| [Technical Specs](docs/specs/) | Module design specifications |
-| [Developer Guides](docs/en/) | Agent integration guides, API docs, FAQ, installation guides |
-| [Portal User Guide](<docs/en/Agent Integration Guide/Portal User Guide.md>) | Open the Portal, manage memories, and change model settings after integration |
+| [Deployment Overview](<docs/en/Installation Guide/Deployment Overview.md>) | Choose between local service, SDK, or containerized deployments |
+| [Portal User Guide](<docs/en/Agent Integration Guide/Portal User Guide.md>) | Connect local agents, manage memories, and configure models |
+| [SDK Deployment](<docs/en/Installation Guide/SDK Deployment.md>) | In-process SDK setup, authentication, and persistent backends |
+| [Containerized Deployment](<docs/en/Installation Guide/Containerized Deployment.md>) | Detailed Docker Compose setup for all three profiles |
+| [WorkSwarm Integration](<docs/en/Agent Integration Guide/WorkSwarm Integration.md>) | Integrating with the JiuwenSwarm agent framework |
+| [API Docs](<docs/en/API Docs/>) | Config, Construction, Retrieval, Storage, and Control APIs |
+| [Vision & Architecture](docs/design/architecture.md) | System [Architecture](docs/design/architecture.md), [Vision](docs/design/vision.md), and [Competitor Analysis](docs/design/competitor_analysis.md) |
+| [Specs & Design Notes](docs/specs/) | Technical specifications (`docs/specs/`) and feature decisions (`docs/features/`) |
 
+---
 
 ## Contributing
 
-Contributions to agent-memory are welcome. You can contribute in the following ways:
+Contributions are welcome via Issues and Pull Requests:
 
-- Submit bugs, feature suggestions, or usage questions: [Issues](https://github.com/openJiuwen-ai/agent-memory/issues)
-- Submit code, documentation, or examples: [Pull Requests](https://github.com/openJiuwen-ai/agent-memory/pulls)
+- Report bugs or request features in [GitHub Issues](https://github.com/openJiuwen-ai/agent-memory/issues)
+- Submit [pull requests](https://github.com/openJiuwen-ai/agent-memory/pulls) targeting the **`mem2.0`** branch (first-time contributors must sign the [CLA](https://gitcode.com/openJiuwen/community/blob/main/cla/cla%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md))
+- Review [AGENTS.md](AGENTS.md) and the [openJiuwen Contribution Guide](https://www.openjiuwen.com/contribute) before submitting
 
-**Important**: When merging PRs/MRs, please select `mem2.0` (the current development branch) as the base branch instead of the default `main`.
+---
 
-Before contributing, please read the [Development Guidelines](AGENTS.md) for code style, layering, and testing strategy. The project follows three contract categories — operators, plugins, and storage — please identify the appropriate layer in `docs/design/architecture.md` before proposing new features.
+## Community & Contact
+
+Official channels for discussions, issue feedback, and collaboration:
+
+- **Community Portal**: [openJiuwen Community](https://www.openjiuwen.com/en/community)
+- **Repository & Issues**: [Jiuwen Memory GitHub (openJiuwen-ai/agent-memory)](https://github.com/openJiuwen-ai/agent-memory)
+- **Discord**: [Jiuwen Memory Discord](https://discord.com/channels/1579440343026372749/1579440344536449096)
+- **X (Twitter)**: [Jiuwen Memory (@jiuwenmemory)](https://x.com/jiuwenmemory)
+- **Reddit**: [u/openJiuwen](https://www.reddit.com/user/openJiuwen/)
+- **DEV Community**: [dev.to/openjiuwen](https://dev.to/openjiuwen)
+- **Email**: [contact@openjiuwen.com](mailto:contact@openjiuwen.com)
+<!-- Reserved for additional multi-platform official accounts -->
+
+---
 
 ## FAQ
 
-1. **Why is the core package named `jiuwen_memory` instead of `src`?** The core has been migrated from `src/` to a top-level package `jiuwen_memory` for proper wheel distribution (avoiding interference from `src` layout).
-2. **Can it work without LLM / vector databases?** Yes. The default assembly is a pure in-memory offline stack (no external dependencies) — keyword retrieval works out of the box; self-evolution, graph, and vector capabilities can be enabled via configuration.
-3. For more, see the [FAQ](docs/en/FAQ/).
+1. **Is signing the CLA required before submitting a PR?**
+   Yes. Contributors must sign the openJiuwen CLA (Contributor License Agreement) before submitting pull requests, and ensure the signing email matches the Git commit email so PR checks pass. See the [CLA Guide](https://gitcode.com/openJiuwen/community/blob/main/cla/cla%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) for instructions.
+2. **Can it run without an LLM or vector database?**
+   Yes. Calling `assemble_runtime()` with no arguments uses an offline in-memory stack where keyword retrieval works out of the box. Vector, graph, and self-evolution features can be enabled via configuration.
+3. **Why is the core package named `jiuwen_memory` instead of `src`?**
+   The repository uses a top-level package layout (`jiuwen_memory`, `jiuwen_memory_entry`, `jiuwen_memory_adapter`) for consistent wheel packaging and editable installs. See the [FAQ](docs/en/FAQ/) for more answers.
+
+---
 
 ## License
 
-This project is open-sourced under the [Apache License 2.0](LICENSE).
+This project is licensed under the [Apache License 2.0](LICENSE).
 
-This product is a memory infrastructure and does not include built-in AI model capabilities. When connecting AI models for specific business use cases, users are responsible for ensuring compliance with applicable regulations such as GDPR, the EU AI Act, and others.
+This product is a memory infrastructure and does not include built-in AI model capabilities. Users connecting AI models for specific business scenarios are responsible for compliance with applicable regulations such as GDPR and the EU AI Act.

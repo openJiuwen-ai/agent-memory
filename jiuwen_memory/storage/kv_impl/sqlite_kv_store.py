@@ -29,6 +29,7 @@ from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.capability import StoreCapability
 from jiuwen_memory.storage.kv import KvProducer, KVStore
 from jiuwen_memory.storage.migration import MigrationRecord, opaque_location
+from jiuwen_memory.storage.sync_gate import open_exclusive_writer_file
 from jiuwen_memory.storage.types import KVMemoryListResult
 
 from .memory_list import list_memory_entries
@@ -72,34 +73,17 @@ class SQLiteKVStore(KVStore):
 
     def claim_single_writer(self, namespace: str) -> None:
         import hashlib
-        import sys
 
         if not self.persistent_atomic_records:
             super().claim_single_writer(namespace)
         suffix = hashlib.sha256(namespace.encode()).hexdigest()[:16]
         lock_path = str(Path(self._fallback_db_path).resolve()) + f".{suffix}.writer"
-        Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
             if namespace in self._writer_claims:
                 raise ConflictError("writer", message="Registry writer already exists")
-            handle = open(lock_path, "a+b")
-            try:
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    if handle.seek(0, 2) == 0:
-                        handle.write(b"\0")
-                        handle.flush()
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                handle.close()
-                raise ConflictError("writer", message="Registry writer already exists") from None
-            self._writer_claims[namespace] = handle
+            self._writer_claims[namespace] = open_exclusive_writer_file(
+                Path(lock_path), "Registry",
+            )
 
     def release_single_writer(self, namespace: str) -> None:
         with self._lock:
@@ -194,6 +178,30 @@ class SQLiteKVStore(KVStore):
             except BaseException:
                 conn.rollback()
                 raise
+
+    supports_atomic_batch = True
+
+    def compare_and_swap_many(self, writes) -> bool:
+        with self._lock:
+            conn = self._ensure_conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if any(self._live_value(bucket, key) != old for bucket, key, old, _ in writes):
+                    conn.rollback()
+                    return False
+                for bucket, key, _, new in writes:
+                    conn.execute(
+                        'INSERT INTO kv (org, space, "user", agent, session, key, value) '
+                        'VALUES (?,?,?,?,?,?,?) ON CONFLICT (org,space,"user",agent,session,key) '
+                        'DO UPDATE SET value=excluded.value, expires_at=NULL',
+                        (bucket.org, bucket.space, bucket.user, bucket.agent, bucket.session,
+                         key, new),
+                    )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        return True
 
     def migration_identity(self) -> object:
         import os
@@ -387,6 +395,21 @@ class SQLiteKVStore(KVStore):
                 "AND agent=? AND session=? AND key LIKE ? "
                 "AND (expires_at IS NULL OR expires_at > ?)",
                 (scope.org, scope.space, scope.user, scope.agent, scope.session, prefix + "%", now),
+            ).fetchall()
+        return [(key, bytes(value)) for key, value in rows]
+
+    def scan_prefix(self, scope: Scope, prefix: str, *, limit: int) -> list[tuple[str, bytes]]:
+        if limit <= 0:
+            return []
+        pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        with self._lock:
+            rows = self._ensure_conn().execute(
+                'SELECT key, value FROM kv WHERE org=? AND space=? AND "user"=? '
+                "AND agent=? AND session=? AND key LIKE ? ESCAPE '\\' "
+                "AND substr(key, 1, length(?)) = ? "
+                "AND (expires_at IS NULL OR expires_at > ?) LIMIT ?",
+                (scope.org, scope.space, scope.user, scope.agent, scope.session,
+                 pattern, prefix, prefix, time.time(), limit),
             ).fetchall()
         return [(key, bytes(value)) for key, value in rows]
 

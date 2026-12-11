@@ -22,7 +22,11 @@ from __future__ import annotations
 from abc import abstractmethod
 from datetime import datetime
 
-from jiuwen_memory.common.errors import AgentMemoryError, ValidationError
+from jiuwen_memory.common.errors import (
+    AgentMemoryError,
+    UnsupportedCapabilityError,
+    ValidationError,
+)
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.normalizer.base import LocalMediaPreflight
 from jiuwen_memory.common.type_def import (
@@ -35,17 +39,19 @@ from jiuwen_memory.common.type_def import (
     Scope,
 )
 from jiuwen_memory.construction import EvolveMode
-from jiuwen_memory.construction.evolver import ProfileSummaryOperation
+from jiuwen_memory.construction.index_builder import IndexBuilder
 from jiuwen_memory.construction.source_update import SourceUpdatePlan
 from jiuwen_memory.control.policy import PolicyManager
 from jiuwen_memory.control.types import (
     BackgroundJobAdmission,
     BackgroundJobStartResult,
     BatchWriteOutcome,
+    MemoryConsolidationOperation,
 )
 from jiuwen_memory.retrieval import RetrievalQuery, RetrievalResult
 from jiuwen_memory.storage.domain_store import DomainStore
 from jiuwen_memory.storage.kv import KVStore
+from jiuwen_memory.storage.types import IndexWriteMode
 
 from .base import ControlOperator
 from .pipeline import MemoryPipeline
@@ -76,13 +82,21 @@ class EngineProducer(Factory):
 class MemoryEngine(ControlOperator):
     """编排接口层各语义；本身不实现具体能力，驱动各层算子完成。"""
 
+    supports_default_memory_consolidation = False
+
+    def refresh_consolidated_units(self, units: list[MemoryUnit]) -> None:
+        """Refresh retrieval projections after an atomic default-store consolidation."""
+        for unit in units:
+            self._index_for_unit(unit).update([unit], mode=IndexWriteMode.RETRIEVAL_ONLY)
+
+    def _index_for_unit(self, unit: MemoryUnit) -> IndexBuilder:
+        raise UnsupportedCapabilityError("memory_consolidation", "index", type(self).__name__)
+
     @property
     def document_store(self) -> DomainStore | None:
         return None
 
     def configure_retention(self, guard) -> None:
-        from jiuwen_memory.common.errors import UnsupportedCapabilityError
-
         raise UnsupportedCapabilityError(
             "retention", "configure_retention", type(self).__name__,
             "engine does not expose retention coordination",
@@ -373,7 +387,7 @@ class MemoryEngine(ControlOperator):
         candidate: CandidateSource | dict | None = None,
         buckets: list[Scope] | None = None,
         denied_scopes: list[str] | None = None,
-        summarize_profile: ProfileSummaryOperation | None = None,
+        consolidate_memory: MemoryConsolidationOperation | None = None,
     ) -> str | None:
         """触发一次演进执行：委托 Scheduler 提交一次性 EvolveJob，返回任务 id。
 
@@ -382,7 +396,7 @@ class MemoryEngine(ControlOperator):
         None=谓词全量源。``buckets`` / ``denied_scopes`` 仅供 fan-out 候选源：
         API 层逐桶鉴权后传入获准桶列表（None = 内核直调路径，resolver 自行
         枚举全部命中桶）；``denied_scopes`` 为 API 层鉴权拒绝的桶标签，随
-        JobInfo 回显。``summarize_profile`` 是画像巩固任务的请求绑定回调，由上层
+        JobInfo 回显。``consolidate_memory`` 是普通记忆巩固任务必需的授权操作，由上层
         完成身份与来源鉴权后注入。dreaming 的注册/注销/恢复编排不在此层（API 层
         DreamingCoordinator）。
         """

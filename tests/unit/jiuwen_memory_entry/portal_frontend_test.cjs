@@ -24,21 +24,25 @@ class Element {
     this.classList = {toggle() {}, add() {}, remove() {}}; this._text = ''; this.className = '';
   }
   set textContent(value) { this._text = String(value); this.children = []; }
-  get textContent() { return this._text + this.children.map(x => x.textContent).join(''); }
+  get textContent() { return this._text + this.children.map(x => x.textContent ?? x).join(''); }
   append(...children) { this.children.push(...children); }
   add(child) { this.append(child); }
   replaceChildren(...children) { this._text = ''; this.children = children; }
+  contains(child) { return this === child || this.children.some(el => el.contains?.(child)); }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   querySelectorAll(selector) {
     const selectors = {
       'details[open]': child => child.tag === 'details' && child.open,
       '[data-batch-control]': child => child.getAttribute('data-batch-control') !== null,
+      '[data-record]': child => child.dataset?.record !== undefined,
+      '[data-source-group]': child => child.dataset?.sourceGroup !== undefined,
+      '.task-graph-group': child => child.className === 'task-graph-group',
       'input': child => child.tag === 'input',
       'input:checked': child => child.tag === 'input' && child.checked,
     };
     const matches = selectors[selector];
     assert.ok(matches, selector);
-    return this.children.flatMap(child => [
+    return this.children.filter(child => child instanceof Element).flatMap(child => [
       ...(matches(child) ? [child] : []),
       ...child.querySelectorAll(selector),
     ]);
@@ -77,6 +81,7 @@ function setup(handler, listHandler, {
   bootstrap, bootstrapStatus=200, hash=bootstrap?'#access=grant':'', onHeaders,
   history={state:null,replaceState(state){this.state=state;}},
   profileHandler=async () => response({available:false}),
+  dreamingHandler=async () => response({jobs: [], changes: []}),
   storage=memoryStorage(), timers={setTimeout,clearTimeout},
 } = {}) {
   const copied=[];
@@ -88,7 +93,6 @@ function setup(handler, listHandler, {
   const nodes = new Map();
   const get = id => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); };
   for (const id of ['source', 'search-source', 'agent', 'project', 'tier', 'memory-class']) get(id).value = '*';
-  get('profile-summary-form').hidden = true;
   get('lifecycle').value = 'active';
   for (const [tag, id] of html.matchAll(/<[^>]+ id="([^"]+)"[^>]*>/g)) {
     for (const [, marker, key] of tag.matchAll(/ (data-i18n(?:-label|-placeholder)?)="(\w+)"/g)) {
@@ -105,7 +109,7 @@ function setup(handler, listHandler, {
       const matches = [];
       function collect(el) {
         if (el.getAttribute(marker) !== null) matches.push(el);
-        el.children.forEach(collect);
+        el.children.filter(child => child instanceof Element).forEach(collect);
       }
       nodes.forEach(collect);
       return matches;
@@ -116,7 +120,8 @@ function setup(handler, listHandler, {
     location: {hash,pathname:"/portal/",search:"",reload() { reloads++; }},
     URL,URLSearchParams,history,
     document, localStorage: storage,
-    ...timers, navigator: {clipboard: {writeText: async text => {copied.push(text);}}},
+    setInterval: () => 0, ...timers, ResizeObserver: class { observe() {} disconnect() {} },
+    navigator: {clipboard: {writeText: async text => {copied.push(text);}}},
     Option: function (text, value) { const el = new Element('option'); el.textContent = text; el.value = value; return el; },
     fetch: async (url, args) => {
       if (url === '/portal/api/bootstrap' && bootstrap) {
@@ -126,7 +131,8 @@ function setup(handler, listHandler, {
       assert.match(url, /^\/v1\//);
       onHeaders?.(args.headers);
       const action = url.split('/').pop();
-      if (action.startsWith('profile-summary')) {
+      if (action === 'dreaming_activity') return dreamingHandler(action);
+      if (action.startsWith('profile_summary')) {
         return profileHandler(action, JSON.parse(args.body));
       }
       if (action === 'list' && listHandler) {
@@ -142,6 +148,122 @@ function setup(handler, listHandler, {
   vm.runInContext(source, context);
   return {nodes, get, copied, document, run: code => vm.runInContext(code, context),
     dispatchWindow: name => windowEvents[name]?.(), get reloads() { return reloads; }};
+}
+
+async function taskMemoryKeepsSourceAndOpeningConsistent() {
+  const calls = [];
+  const history = {state:null,replaceState(state){this.state=state;}};
+  const task = {task_id:'task', title:'Calculator', description:'', state:'open'};
+  const source = {key:'DSH', label:'DSH', count:1};
+  const content = `Implementation notes. ${'Details. '.repeat(20)}scientific notation`;
+  const record = {
+    record_key:'record', source, opening:content.slice(0,75), excerpt:'...scientific notation',
+    task_id:task.task_id, task_title:task.title,
+  };
+  let vanished = false;
+  let empty = false;
+  const collection = (items, next_cursor = null) => ({
+    items, count:items.length, start:0, next_cursor,
+  });
+  const handler = async (action, args) => {
+    calls.push([action,args]);
+    if (action === 'task_memory_catalog') return response({
+      available:true, status_counts:{all:1, open:1, closed:0}, memory_count:1,
+      tasks:collection(args.query ? [] : [{...task, memory_count:1, sources:[]}]),
+      record_hits:collection(args.query ? [record] : []),
+    });
+    if (action === 'task_memory_record') return response({...record,content});
+    if (vanished && args.cursor) return response({},false,409);
+    const options = vanished ? [] : [source];
+    return response({
+      task, source_options:options, source_facets:[],
+      source_count:0, memory_count:0, ...collection([], empty ? null : 'next'),
+    });
+  };
+  const page = setup(handler, undefined, {history,bootstrap:{session_token:'task-tab'}});
+  await page.run('browserReady');
+  const reloaded = setup(handler, undefined, {history});
+  await reloaded.run('browserReady');
+  assert.equal(reloaded.run('portalSession'), 'task-tab');
+  assert.equal(reloaded.run('experienceBound'), false);
+
+  const script = fs.readFileSync(path.join(path.dirname(htmlPath),'task_memory.js'),'utf8');
+  page.run(script.replace(/\}\)\(\);\s*$/, `
+    window.taskTest = {state, openTask, loadRecords, recordCard, openRecord, recordOpening,
+      source:()=>sourceSelect};
+  })();`));
+  page.run("window.dispatchEvent(new CustomEvent('portal-memory-view',{detail:{view:'tasks'}}))");
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  await page.run("window.taskTest.openTask('task')");
+  await flush();
+  page.run("window.taskTest.state.source = 'DSH'");
+  await page.run('window.taskTest.loadRecords()');
+  assert.equal(calls.at(-1)[1].source_key,'DSH');
+  vanished = empty = true;
+  page.run("window.taskTest.state.detailCursor = 'next'");
+  const start = calls.length;
+  await page.run('window.taskTest.loadRecords()');
+  assert.deepEqual(calls.slice(start).map(([,args]) => [args.source_key,args.cursor]), [
+    ['DSH','next'], ['DSH',undefined], [undefined,undefined],
+  ]);
+  assert.equal(page.run('window.taskTest.source().selectedIndex'),0);
+  assert.match(page.get('task-record-count').textContent,/0.*0/);
+
+  const card = page.run(`window.taskTest.recordCard(${JSON.stringify(record)},'scientific notation',()=>{},{
+    withSource:false,taskTitle:'Calculator'
+  })`);
+  assert.equal(card.children[0].textContent,'Implementation notes.');
+  assert.equal(card.children[1].children.find(child=>child.tag==='mark').textContent,'scientific notation');
+  assert.match(card.textContent,/Calculator/);
+  assert.equal(page.run(`window.taskTest.recordOpening(${JSON.stringify(content)})`),card.children[0].textContent);
+}
+
+async function taskMemoryKeepsSearchAvailableAtBudgetLimit() {
+  const calls = [];
+  const taskId = 'a'.repeat(64);
+  const task = {task_id:taskId, title:'Calculator', description:'', state:'open'};
+  const empty = {items:[], count:0, start:0};
+  const page = setup((action, args) => {
+    assert.equal(action, 'task_memory_catalog');
+    calls.push(args);
+    const reason = !args.query ? 'catalog_budget_exceeded' :
+      (args.search_records && args.query !== taskId ? 'record_search_budget_exceeded' : null);
+    return response({
+      available:true, reason, status_counts:reason === 'catalog_budget_exceeded' ? null : {all:1},
+      tasks:args.query ? {...empty, items:[task], count:1} : empty, record_hits:empty,
+    });
+  });
+  await page.run('browserReady');
+  page.run(fs.readFileSync(path.join(path.dirname(htmlPath),'task_memory.js'),'utf8'));
+  page.run("window.dispatchEvent(new CustomEvent('portal-memory-view',{detail:{view:'tasks'}}))");
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  const panel = page.get('tasks').children[0];
+  const [form, results] = panel.children.slice(2);
+  const [input, submit] = form.children;
+  assert.match(results.textContent, /完整任务 ID/);
+  assert.equal(results.children.length, 1, 'do not offer retry for a deterministic limit');
+  assert.equal(input.disabled, false);
+  assert.equal(submit.disabled, false);
+  input.value = 'Calculator';
+  input.oninput();
+  await new Promise(resolve => setTimeout(resolve, 250));
+  await flush();
+  assert.equal(calls.at(-1).search_records, false);
+  assert.match(results.textContent, /Calculator/);
+  form.onsubmit({preventDefault() {}});
+  await flush();
+  assert.equal(calls.at(-1).search_records, true);
+  assert.match(results.textContent, /正文搜索范围过大.*Calculator/);
+  assert.doesNotMatch(results.textContent, /没有匹配结果|重试/);
+  input.value = taskId;
+  input.oninput();
+  form.onsubmit({preventDefault() {}});
+  await flush();
+  assert.equal(calls.at(-1).query, taskId);
+  assert.match(results.textContent, /Calculator/);
+  assert.doesNotMatch(results.textContent, /范围过大|没有匹配结果/);
 }
 
 async function newLaunchReloadsExpiredDocument() {
@@ -360,14 +482,14 @@ async function portalLaunchUsesConfiguredLanguage() {
   await page.run('browserReady');
   assert.equal(page.document.documentElement.lang, 'en');
   assert.equal(history.url, '/portal/');
-  assert.equal(history.state.sharedPortalToken, 'tab-session');
+  assert.equal(history.state.portalPageSession.session_token, 'tab-session');
   assert.equal(history.state.portalLanguage, 'en');
   assert.equal(storage.getItem(key), 'zh-CN');
 
   const reloaded = setup(handler, undefined, {history, storage});
   assert.equal(reloaded.document.documentElement.lang, 'en');
   reloaded.get('language-toggle').onclick();
-  assert.equal(history.state.sharedPortalToken, 'tab-session');
+  assert.equal(history.state.portalPageSession.session_token, 'tab-session');
   assert.equal(history.state.portalLanguage, 'zh-CN');
   storage.setItem(key, 'en');
   const switched = setup(handler, undefined, {history, storage});
@@ -709,22 +831,61 @@ async function overviewCountsAndFailure(){
   assert.equal(page.get('stat-active').textContent,'180');assert.equal(page.get('stat-sources').textContent,'3');
   assert.equal(page.get('stat-forgotten').textContent,'5');assert.equal(page.get('stat-superseded').textContent,'12');assert.equal(page.get('stat-archived').textContent,'3');
   assert.equal(page.get('activity-total').textContent,'近一年新增 13 条');
-  const cells=page.get('activity-days').children.flatMap(week=>week.children.filter(el=>el.tag==='button'));
-  assert.equal(cells.length,365);assert.equal(cells[0].style.gridRow,'7'); // Saturday
+  assert.equal(page.get('activity-active-days').textContent,'活跃 2 天');
+  assert.match(page.get('activity-peak').textContent,/峰值 10 条/);
+  const cells=page.get('activity-days').children.filter(el=>el.tag==='button');
+  assert.equal(cells.length,365);
   assert.ok(cells[0].className.includes('heat-2'));assert.ok(cells.at(-1).className.includes('heat-4'));
+  assert.equal(cells.at(-1).children[0].style.height,'100%');
   assert.equal(cells.at(-1).tabIndex,0);
   assert.match(page.get('day-detail').textContent,/2024年3月2日 · 10 条/);
+  // Tooltip anchors to the visible bar stem and never overlaps the header band
+  const tip=page.get('activity-tooltip');
+  const tipClasses=new Set();
+  tip.classList={toggle(name,force){if(force)tipClasses.add(name);else tipClasses.delete(name);},add(n){tipClasses.add(n);},remove(n){tipClasses.delete(n);}};
+  tip.offsetWidth=96;tip.offsetHeight=48;
+  page.get('calendar-panel').getBoundingClientRect=()=>({left:0,top:100,bottom:420,width:900});
+  page.get('activity-chart').getBoundingClientRect=()=>({left:0,top:152,bottom:340,width:900});
+  // Full-height column button vs. short visible stem near baseline
+  cells[0].getBoundingClientRect=()=>({left:120,top:168,bottom:310,width:16});
+  cells[0].children[0].getBoundingClientRect=()=>({left:122,top:268,bottom:310,width:12});
   cells[0].onmouseenter();
-  assert.equal(page.get('activity-tooltip').hidden,false);
+  assert.equal(tip.hidden,false);
   assert.match(page.get('activity-tooltip-date').textContent,/2023\/3\/4/);
   assert.equal(page.get('activity-tooltip-count').textContent,'新增 3 条');
+  assert.equal(tipClasses.has('above'),true,'short bar has room inside chart stage above stem');
+  assert.equal(tip.style.top,'112px','tooltip should anchor above the stem (268-100-48-8) rather than column top');
+  // Tall bar near chart top should shift to the side of the stem instead of covering the header
+  cells.at(-1).getBoundingClientRect=()=>({left:820,top:168,bottom:310,width:16});
+  cells.at(-1).children[0].getBoundingClientRect=()=>({left:822,right:834,top:172,bottom:310,width:12});
+  cells.at(-1).onmouseenter();
+  assert.equal(tipClasses.has('above'),false,'tall bar near stage top should not sit above and overlap header');
+  assert.equal(tipClasses.has('side-left'),true,'tall bar near right edge places tooltip to its left');
+  assert.ok(parseFloat(tip.style.top)>=54,'tooltip must stay below the activity header');
+  assert.equal(tip.style.top,'80px','side tooltip aligns near stem top (172-100+8)');
+  assert.equal(tip.style.left,'716px','side-left tooltip sits 10px left of stem (822-96-10)');
   cells[0].onmouseleave();
-  assert.equal(page.get('activity-tooltip').hidden,true);
+  assert.equal(tip.hidden,true);
   cells[0].onfocus();
   assert.equal(cells[0].tabIndex,0);assert.equal(cells.at(-1).tabIndex,-1);
   assert.match(page.get('day-detail').textContent,/2023年3月4日 · 3 条/);
   cells[0].onblur();
   cells.at(-1).onclick();
+  // Time-range switching, month focusing, and table-view toggle
+  page.get('activity-range-30').onclick();
+  assert.equal(page.get('activity-days').children.length,30);
+  assert.equal(page.get('activity-range-30')['aria-pressed'],'true');
+  page.get('activity-months').children[0].onclick();
+  assert.equal(page.get('activity-months').children[0]['aria-pressed'],'true');
+  assert.ok(page.get('activity-days').children.length<=31&&page.get('activity-days').children.length>=28);
+  page.get('activity-range-365').onclick();
+  assert.equal(page.get('activity-days').children.length,365);
+  assert.equal(page.get('activity-table-wrap').hidden,true);
+  page.get('activity-table-toggle').onclick();
+  assert.equal(page.get('activity-table-wrap').hidden,false);
+  assert.equal(page.get('activity-table-body').children.length,2);
+  page.get('activity-table-toggle').onclick();
+  assert.equal(page.get('activity-table-wrap').hidden,true);
   const sources=page.get('overview-sources').children;
   assert.match(sources[0].textContent,/Claude_Code144 条 · 80%/);
   assert.match(sources[1].textContent,/未标注来源35 条/);
@@ -846,7 +1007,7 @@ async function expiredReferenceOffersListRefresh(){
 }
 async function expiredSessionStopsPortalActions(){
   let requests=0;
-  const history={state:{sharedPortalToken:'stale'},replaceState(state){this.state=state;}};
+  const history={state:{portalPageSession:{shared:true,session_token:'stale'}},replaceState(state){this.state=state;}};
   const page=setup(async()=>{requests++;return response({},false,401);},undefined,{history});
   await new Promise(resolve=>setImmediate(resolve));
   await assert.rejects(page.run("request('get',{ref:'old'})"),/从应用重新打开/);
@@ -1021,11 +1182,18 @@ async function dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard() {
 }
 
 async function profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft() {
-  let body = '## 用户偏好\n- **先给结论**\n<img src=x onerror=alert(1)>';
+  let body = [
+    '## 人物档案', '长期维护记忆服务。', '', '- ', '',
+    '## 个人偏好与协作方式', '- **先给结论**', '<img src=x onerror=alert(1)>', '',
+    '## 当前阶段与长期目标', '- ', '',
+    '## 工作背景与常用环境', '常用项目：agent-memory。',
+  ].join('\n');
   let revision = 'original';
+  let saves = 0;
   const page = setup(() => assert.fail('unexpected API'), undefined, {
     profileHandler: async (action, payload) => {
-      if (action === 'profile-summary-edit') {
+      if (action === 'profile_summary_edit') {
+        saves++;
         if (payload.revision !== revision) return response({error:'ConflictError'}, false, 409);
         body = payload.body;
         revision = 'saved';
@@ -1034,24 +1202,120 @@ async function profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft() {
     },
   });
   await page.run('loadOverview()');
-  assert.match(page.get('profile-summary-body').textContent, /用户偏好.*先给结论.*<img/);
-  assert.deepEqual(page.get('profile-summary-body').children.map(child => child.tag),
-    ['h4', 'ul', 'div']);
-  page.get('edit-profile-summary').onclick();
-  assert.equal(page.get('profile-summary-input').value, body);
-  page.get('profile-summary-input').value = '## 用户偏好\n- 回答用中文';
-  await page.get('profile-summary-form').onsubmit({preventDefault() {}});
-  assert.match(page.get('profile-summary-body').textContent, /回答用中文/);
-  assert.equal(page.get('profile-summary-form').hidden, true);
-  page.get('edit-profile-summary').onclick();
-  page.get('profile-summary-input').value = '我的未保存修改';
-  body = 'Dreaming 的更新';
+  const document = () => page.get('profile-summary-body');
+  const edit = () => document().children[0].children[0];
+  const copy = () => document().children[1];
+  assert.deepEqual(copy().children.filter(child => child.tag === 'h3').map(child => child.textContent),
+    ['人物档案', '个人偏好与协作方式', '工作背景与常用环境']);
+  assert.match(copy().textContent, /先给结论.*<img/);
+  assert.match(copy().children[0].children[0].innerHTML, /<svg/);
+  assert.deepEqual(copy().children[1].children.map(item => item.textContent), ['长期维护记忆服务。']);
+  assert.match(edit().getAttribute('aria-label'), /编辑.*画像/);
+
+  edit().onclick();
+  let form = document().children.at(-1);
+  let input = form.children[0];
+  assert.equal(input.value, body);
+  assert.equal(copy().hidden, true);
+  const expected = '## 个人偏好与协作方式\n- 回答用中文';
+  input.value = expected;
+  await form.onsubmit({preventDefault() {}});
+  assert.equal(body, expected);
+  assert.equal(saves, 1);
+  assert.match(copy().textContent, /回答用中文/);
+  assert.equal(copy().children.filter(child => child.tag === 'h3').length, 1);
+  assert.equal(edit().disabled, false);
+
+  edit().onclick();
+  form = document().children.at(-1);
+  input = form.children[0];
+  input.value = '我的未保存修改';
+  body = '# 用户画像\n\n### 用户偏好\nDreaming 的更新';
   revision = 'dreaming';
-  await page.get('profile-summary-form').onsubmit({preventDefault() {}});
-  assert.match(page.get('profile-summary-status').textContent, /草稿仍在编辑框中/);
-  assert.equal(page.get('profile-summary-input').value, '我的未保存修改');
-  await page.get('cancel-profile-summary').onclick();
-  assert.match(page.get('profile-summary-body').textContent, /Dreaming 的更新/);
+  await form.onsubmit({preventDefault() {}});
+  assert.match(form.children[2].textContent, /草稿仍在编辑框中/);
+  assert.equal(input.value, '我的未保存修改');
+  await form.children[1].children[0].onclick();
+  assert.match(copy().textContent, /用户偏好.*Dreaming 的更新/);
+  assert.match(edit().innerHTML, /<svg/);
+}
+
+async function profileHeroUsesProfileKeywordsAndAlwaysShowsHistory() {
+  let body = '## 人物档案\n维护记忆服务。\n\n## 个人偏好与协作方式\n- **先给结论**：随后补充细节。\n\n'
+    + '## 当前阶段与长期目标\n\n## 工作背景与常用环境\n常用项目：agent-memory。';
+  let completed = null;
+  const page = setup(() => assert.fail('unexpected API'), undefined, {
+    profileHandler: async () => response({available: true, body, revision: 'r1'}),
+    dreamingHandler: async () => response({available: true, completed}),
+  });
+  await page.run('loadProfileSummary()');
+  const hero = page.get('profile-summary-hero');
+  const footer = page.get('profile-summary-footer');
+  const avatar = () => hero.children[0].children[0].children[0].textContent;
+  assert.equal(avatar(), 'M');
+  assert.match(hero.textContent, /先给结论/);
+  assert.match(hero.textContent, /agent-memory/);
+  assert.equal(footer.hidden, false);
+  assert.match(footer.textContent, /暂无整理记录/);
+
+  const kept = {scope: {session: 'a'}, unit_id: 'same'};
+  const retired = {scope: {session: 'b'}, unit_id: 'same'};
+  completed = {participating_count: 5, changes: [{kept, retired: {...retired, lifecycle: 'archived'}}],
+    at: new Date().toISOString()};
+  await page.run('loadDreamingActivity()');
+  assert.match(footer.textContent, /5 条记忆参与整理.*合并 1 条.*归档 1 条/);
+
+  body = body.replace('维护记忆服务。', '- **昵称**：小明');
+  await page.run('loadProfileSummary()');
+  assert.equal(avatar(), '小');
+}
+
+async function dreamingChangesShowOnlyActualMemoryChanges() {
+  const completed = {
+    changes: [], profile_available: true, summary_paths: ['memory/memory_summary.md'],
+    at: new Date().toISOString(),
+  };
+  const page = setup((action, payload) => {
+    assert.equal(action, 'get');
+    assert.equal(payload.unit_id, 'old');
+    return response({...unit('爱吃苹果'), id: 'old', lifecycle: 'archived'});
+  }, undefined, {
+    dreamingHandler: async () => response({available: true, completed}),
+  });
+  const trigger = page.get('dreaming-changes');
+  const panel = page.get('dreaming-results');
+  const list = page.get('memory-list');
+  list.textContent = '现有记忆';
+
+  await page.run('loadDreamingActivity()');
+  assert.equal(trigger.hidden, true);
+  assert.equal(panel.hidden, true);
+
+  completed.changes = [{
+    action: 'duplicate',
+    retired: {scope: {}, unit_id: 'old', title: '爱吃苹果', excerpt: '一段很长的旧记忆正文', lifecycle: 'archived'},
+    kept: {scope: {}, unit_id: 'kept', title: '喜欢苹果', excerpt: '一段很长的保留记忆正文'},
+  }];
+  await page.run('loadDreamingActivity()');
+  assert.equal(trigger.hidden, false);
+  trigger.onclick();
+  assert.equal(panel.hidden, false);
+  assert.equal(panel.textContent, '合并了 1 条归档了 1 条');
+  assert.equal(list.textContent, '现有记忆');
+  const [merged, archived] = panel.children[0].children;
+  const drawer = page.get('dreaming-change-dialog');
+  const changes = page.get('dreaming-change-list');
+  merged.onclick();
+  assert.equal(drawer.open, true);
+  assert.equal(changes.textContent, '爱吃苹果喜欢苹果');
+  page.get('close-dreaming-change').onclick();
+  archived.onclick();
+  assert.equal(changes.textContent, '爱吃苹果');
+  await changes.children[0].children[0].onclick();
+  assert.equal(drawer.open, false);
+  assert.equal(page.get('detail-dialog').open, true);
+  trigger.onclick();
+  assert.equal(panel.hidden, true);
 }
 
 async function profileSummaryUpdateUsesExistingJobs() {
@@ -1070,20 +1334,29 @@ async function profileSummaryUpdateUsesExistingJobs() {
     return response({status:nextStatus});
   }, undefined, {
     profileHandler: async () => response({available:true, body, revision:'summary'}),
+    dreamingHandler: async action => {
+      actions.push(action);
+      return response({jobs: [], changes: []});
+    },
   });
   await page.run('loadProfileSummary()');
   const button = page.get('update-profile-summary');
   assert.equal(button.hidden, false);
+  assert.equal(page.get('profile-summary-body').children[2].hidden, true, 'short profile needs no toggle');
   const update = button.onclick();
   assert.equal(button.disabled, true);
+  assert.match(page.get('profile-summary-footer').textContent, /正在根据新增记忆整理摘要/);
+  assert.doesNotMatch(page.get('profile-summary-status').textContent, /正在根据新增记忆整理摘要/);
   await button.onclick();
   await update;
-  assert.deepEqual(actions, ['evolve', 'job_status']);
-  assert.equal(page.get('profile-summary-body').textContent, '先给结论。');
+  assert.deepEqual(actions, ['dreaming_activity', 'evolve', 'job_status', 'dreaming_activity']);
+  assert.equal(page.get('profile-summary-body').children[1].textContent, '先给结论。');
   assert.match(page.get('profile-summary-status').textContent, /已更新/);
+  await button.onclick();
+  assert.equal(page.get('profile-summary-status').textContent, '');
   nextStatus = 'failed';
   await button.onclick();
-  assert.equal(page.get('profile-summary-body').textContent, '先给结论。');
+  assert.equal(page.get('profile-summary-body').children[1].textContent, '先给结论。');
   assert.match(page.get('profile-summary-status').textContent, /请重试/);
   assert.equal(button.disabled, false);
 }
@@ -1831,10 +2104,14 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await teamTopicShowsLandingAndLabelWithoutExtraFilters();
   await languageSwitchKeepsDraftAndPreference();
   await portalLaunchUsesConfiguredLanguage();
+  await taskMemoryKeepsSourceAndOpeningConsistent();
+  await taskMemoryKeepsSearchAvailableAtBudgetLimit();
   await filterBadgeCountsAdditionalPanelConditions();
   await unifiedSearchKeepsScopesSeparate();
   await topicShortcutsUseExistingFilters();
   await profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft();
+  await profileHeroUsesProfileKeywordsAndAlwaysShowsHistory();
+  await dreamingChangesShowOnlyActualMemoryChanges();
   await profileSummaryUpdateUsesExistingJobs();
   await overviewCountsAndFailure();
   await freshCopy();

@@ -7,6 +7,7 @@
 - `index.html`：记忆管理页面、文本操作与普通 LLM 设置。
 - `sessions.py`：一次性授权兑换、会话查找及 iframe 策略。
 - `requests.py`：浏览器可调用的公共 MemoryAPI 子集。
+- `task_memory.py` / `task_memory.js` / `task_memory.css`：任务记忆只读查询、页面及样式。
 - `hosting.py` / `shared.py` / `_windows_ipc.py` / `_posix_ipc.py`：SDK 页面宿主与本机共享传输。
 - `video_impl/video_http.py`：独立媒体传输路由，复用 HTTP 宿主提供的认证上下文。
 - `video_impl/video_models.py`：宿主注入的视频及可选 Embedding 模型配置存储，使用现有凭据加密能力。
@@ -17,6 +18,8 @@
 - `video_impl/video_sdk.py`：SDK/共享 Portal 的视频资源传输，复用借用的 Runtime、Scope 和当前身份，图片通过有界 Base64 IPC 转交。
 
 ## 行为铁律
+
+任务目录、搜索、来源图谱、时间线和正文使用同一内核授权投影。HTTP/SDK 宿主把任务空间绑定到页签令牌；共享 Portal 的任务请求只转发给打开页面的 Provider。
 
 Portal 不自行理解视频或生成占位解析文段；解析复用原生记忆摄入和抽取。
 雪碧图与解析独立调度、失败和重试；只有实际生成的帧进入时间表。
@@ -57,7 +60,7 @@ HTTP 与 SDK/shared 宿主承担认证及 Cookie/页签令牌和 Origin 保护�
 
 标签编辑区位于详情图片控制栏下方、CLM 正文之前，随详情内容正常滚动，不吸附遮挡正文；每组图片对应一个 CLM。卡片标签仅单行展示，超出以＋N 收起；完整标签在详情编辑。保存后保持当前具体图片，不展示或请求完整视频。
 
-静态脚本、样式与上游图标统一通过 static.py 精确白名单交付；HTTP 入口同步允许这三个视频资源路径，不开放整个 Portal 包目录。记忆仓库中的视频展示保留上游主题切换，不依赖旧版面包屑节点。
+静态脚本、样式与上游图标统一通过 static.py 精确白名单交付；HTTP 入口同步允许相应的视频和任务记忆资源路径，不开放整个 Portal 包目录。记忆仓库中的视频展示保留上游主题切换，不依赖旧版面包屑节点。
 
 ## 图文归档不变量
 

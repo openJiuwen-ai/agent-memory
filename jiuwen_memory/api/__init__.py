@@ -21,6 +21,7 @@ from jiuwen_memory.common.errors import (
     PolicyError,
     RateLimitedError,
     RelocationInProgressError,
+    TaskMemoryBudgetError,
     UnsupportedCapabilityError,
     ValidationError,
     WriteIncompleteError,
@@ -28,6 +29,7 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.lock import LockTimeoutError
 from jiuwen_memory.common.log import (
+    get_logger,
     install_privacy_filter,
     metadata_for_log,
     redact_for_log,
@@ -78,6 +80,7 @@ from jiuwen_memory.common.type_def import (
     EXT_CONTENT_PACK_KEEP_COUNT,
     EXT_MAX_TOKENS,
     EXT_QUERY_CONTEXT,
+    MD_TITLE_KEY,
     AuditEvent,
     Context,
     FilterClause,
@@ -103,7 +106,10 @@ from jiuwen_memory.common.type_def.continuity import (
     RelationRecord,
     RelationStatus,
     RoleViewQuery,
+    TaskMemoryRecord,
+    TaskMemorySnapshot,
     TaskRequest,
+    TaskSummary,
     ViewBudget,
 )
 
@@ -277,6 +283,7 @@ __all__ = [
     "MemoryTier",
     "LifecycleState",
     "MemoryUnit",
+    "MD_TITLE_KEY",
     "Segment",
     # 写入/修正/删除（control）
     "MemoryPatch",
@@ -358,6 +365,7 @@ __all__ = [
     "PolicyError",
     "RateLimitedError",
     "RelocationInProgressError",
+    "TaskMemoryBudgetError",
     "UnsupportedCapabilityError",
     "ValidationError",
     "safe_error_message",
@@ -366,6 +374,7 @@ __all__ = [
     # 安全上下文构造（access 面需要，替代 legacy_request_context）
     "internal_context",
     # Access 日志隐私能力（adapter 不直接依赖内核 common 包）
+    "get_logger",
     "install_privacy_filter",
     "metadata_for_log",
     "redact_for_log",
@@ -377,6 +386,7 @@ __all__ += [
     "ContinuityRecovery",
     "ContinuityWrite", "ContinuityEvent", "Duty", "EvidenceRelation", "MemoryRef",
     "RelationRecord", "RelationStatus", "RoleViewQuery", "TaskRequest", "ViewBudget",
+    "TaskMemoryRecord", "TaskMemorySnapshot", "TaskSummary",
 ]
 
 __all__ += ["VideoResourceService", "VideoResourceError", "VIDEO_RESOURCE_PREFIX",

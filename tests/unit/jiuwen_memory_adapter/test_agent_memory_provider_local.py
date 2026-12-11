@@ -381,6 +381,29 @@ def test_local_task_tool_returns_client_error_as_tool_failure(monkeypatch):
     task_call.assert_awaited_once_with(request, "conversation-1")
 
 
+def test_local_bind_tool_posts_the_current_host_turn(monkeypatch):
+    provider = AgentMemoryMemoryProvider(connection="local", install_id="swarm-1")
+    provider._client = client = _client()
+    provider._initialized = True
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+    local_post = AsyncMock(return_value=(200, {"status": "switched", "task_id": "task-b"}))
+    monkeypatch.setattr(client, "_local_post", local_post)
+
+    result = asyncio.run(provider.handle_tool_call(
+        "agent_memory_continuity_task",
+        {"request": {"operation": "bind", "task_id": "task-b"}},
+        host_session_id="conversation-1",
+        host_turn_id="turn-1",
+    ))
+
+    assert json.loads(result)["status"] == "switched"
+    local_post.assert_awaited_once_with("/local/hook/bind-task", {
+        "host_session_id": "conversation-1", "turn_id": "turn-1", "task_id": "task-b",
+    })
+
+
 def test_non_boolean_portal_option_is_rejected():
     with pytest.raises(ValueError):
         AgentMemoryMemoryProvider(portal={"enabled": "yes"})

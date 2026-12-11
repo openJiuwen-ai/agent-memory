@@ -125,12 +125,17 @@ from jiuwen_memory_adapter.jiuwenswarm.memory_tools import parse_line_range
 from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import configure_document_pipelines
 from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
     DREAMING_PROFILE_MAX_CHARS,
-    AgentMemoryClientError as AgentMemoryClientError,
     search_items,
     unit_view,
     validated_units,
 )
-from jiuwen_memory_adapter.jiuwenswarm.scene_turn import ordinary_turn_batch, prefetch_scene_memories
+from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
+    AgentMemoryClientError as AgentMemoryClientError,
+)
+from jiuwen_memory_adapter.jiuwenswarm.scene_turn import (
+    ordinary_turn_batch,
+    prefetch_scene_memories,
+)
 from jiuwen_memory_adapter.jiuwenswarm.sdk_runtime import OperationWaitTimeout
 from jiuwen_memory_adapter.jiuwenswarm.work_memory import (
     _merge_prefetch_lines as _merge_prefetch_lines,
@@ -987,9 +992,19 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         # Keep accepting the retired option in existing host configurations.
         if self._portal_settings.pop("allowed_frame_origins", None):
             logger.warning("Portal option allowed_frame_origins is obsolete and ignored")
-        unknown = set(self._portal_settings) - {"enabled", "port", "instance_id", "language"}
+        unknown = set(self._portal_settings) - {
+            "enabled", "port", "instance_id", "language", "task_space",
+        }
         if unknown:
             raise ValueError("unknown Portal option")
+        from jiuwen_memory_entry.portal.requests import portal_task_space
+
+        try:
+            self._portal_task_space = portal_task_space(self._portal_settings.get("task_space"))
+        except ValidationError as exc:
+            raise ValueError(str(exc)) from exc
+        if self._portal_task_space and (base_url or connection == "local"):
+            raise ValueError("HTTP Portal task space must be set on the server")
         if not isinstance(self._portal_settings.get("enabled", True), bool):
             raise ValueError("Portal enabled must be a boolean")
         instance_id = self._portal_settings.get("instance_id")
@@ -1172,6 +1187,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             options["identity"] = self._portal_identity
         if self._experience_enabled:
             options["experience_space"] = self._experience_space
+        if self._portal_task_space:
+            options["task_space"] = self._portal_task_space
         return options
 
     def _with_portal_language(self, link: str) -> str:
@@ -1536,6 +1553,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
 
     async def handle_tool_call(
         self, tool_name: str, args: dict, *, host_session_id: str | None = None,
+        host_turn_id: str = "",
     ) -> str:
         """LLM 调工具时触发；返 JSON 字符串（Rail 会 ``json.loads``）。"""
         logger.info(
@@ -1554,6 +1572,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                     {
                         "request": args.get("request"),
                         "host_session_id": host_session_id or self._session_id,
+                        "host_turn_id": host_turn_id,
                     },
                 )
             except (ValidationError, ValueError, AgentMemoryClientError) as exc:
@@ -1650,8 +1669,10 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         if self._connection == "local":
             if verb != "continuity_task":
                 raise ValidationError("unsupported Local task operation")
+            turn_id = payload.get("host_turn_id")
             return await self._client.task_for_session(
                 payload.get("request"), payload.get("host_session_id") or self._session_id,
+                **({"turn_id": turn_id} if turn_id else {}),
             )
         allowed = {"continuity_task", "search", "add", "continuity_recover"}
         if self._base_url:
@@ -1808,13 +1829,39 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         ordinary_recall = self._prefetch_memories(context, query, **kwargs)
         if not isinstance(context.client, (_InProcessClient, _HttpClient)):
             return await ordinary_recall
-        ordinary, profile = await asyncio.gather(
+        project = self._scene.resolve_project(kwargs)
+        coordinates = context.collective or {}
+        if self._scene_name == "team":
+            # The Team scene's constructor project may be a placeholder.
+            project = str(kwargs.get("project") or "").strip()
+        requested_team = kwargs.get("team")
+        collective_project = coordinates.get("project")
+        collective_team = coordinates.get("team")
+        same_project = not project or project == collective_project
+        summaries = {}
+        if collective_project and same_project:
+            summaries["Project"] = ("project", "")
+        elif project:
+            summaries["Project"] = ("", project)
+        if collective_team and same_project and requested_team in (None, "", collective_team):
+            summaries["Team"] = ("team", "")
+        if not summaries and not (collective_project or collective_team):
+            summaries["Personal"] = ("", "")
+        long_term_reads = [
+            context.client.prefetch_long_term_summary(context.scope, target, name, coordinates)
+            for target, name in summaries.values()
+        ]
+        ordinary, profile, *long_term = await asyncio.gather(
             ordinary_recall, context.client.prefetch_dreaming_profile(context.scope),
+            *long_term_reads,
         )
-        if not profile:
-            return ordinary
-        section = "## Dreaming user profile\n" + profile
-        return f"{ordinary}\n\n{section}" if ordinary else section
+        sections = [ordinary] if ordinary else []
+        for title, body in zip(summaries, long_term, strict=True):
+            if body:
+                sections.append(f"## {title} long-term memory\n{body}")
+        if profile:
+            sections.append("## Dreaming user profile\n" + profile)
+        return "\n\n".join(sections)
 
     def _schedule_skill_sync(self) -> None:
         if (
@@ -1875,6 +1922,10 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 project=(
                     self._scene.resolve_project(kwargs) or ""
                     if self._local_scene else str(kwargs.get("project") or "")
+                ),
+                **(
+                    {"request_model": kwargs["request_model"]}
+                    if kwargs.get("request_model") else {}
                 ),
                 **scene_options,
             )
@@ -2415,18 +2466,35 @@ class _AgentMemoryClient:
         raise NotImplementedError
 
     async def prefetch_dreaming_profile(self, scope: _Scope) -> str:
+        return await self._prefetch_dreaming_document(self._read_dreaming_profile(scope))
+
+    async def prefetch_long_term_summary(
+        self, scope: _Scope, target: str, project: str, coordinates: Mapping[str, str],
+    ) -> str:
+        if target:
+            with self.collective_request(dict(coordinates)):
+                return await self._prefetch_dreaming_document(
+                    self._read_long_term_summary(scope, target, project),
+                )
+        return await self._prefetch_dreaming_document(
+            self._read_long_term_summary(scope, target, project),
+        )
+
+    @staticmethod
+    async def _prefetch_dreaming_document(read) -> str:
         try:
-            body = await asyncio.wait_for(
-                self._read_dreaming_profile(scope), timeout=RECALL_TIMEOUT,
-            )
+            body = await asyncio.wait_for(read, timeout=RECALL_TIMEOUT)
         except (UnsupportedCapabilityError, PermissionDeniedError):
             return ""
         except Exception as exc:
-            logger.warning("Dreaming profile prefetch failed: %s", type(exc).__name__)
+            logger.warning("Dreaming document prefetch failed: %s", type(exc).__name__)
             return ""
         return body.strip()[:DREAMING_PROFILE_MAX_CHARS].rstrip()
 
     async def _read_dreaming_profile(self, scope: _Scope) -> str:
+        raise NotImplementedError
+
+    async def _read_long_term_summary(self, scope: _Scope, target: str, project: str) -> str:
         raise NotImplementedError
 
     async def read_md_file(
@@ -3212,6 +3280,23 @@ class _HttpClient(_AgentMemoryClient):
         )
         profile = data.get("body") if isinstance(data, dict) else None
         return profile if isinstance(profile, str) else ""
+
+    async def _read_long_term_summary(self, scope: _Scope, target: str, project: str) -> str:
+        extensions = {"collective_target": target} if target else {"coords": {"project": project}}
+        scope = replace(scope, session="", **({} if target else {"agent": ""}))
+        request_scope = {**self._request_scope(scope), "session": ""}
+        data = await self._post_verb(
+            "read_md_file",
+            {
+                "context": {"scope": request_scope, "extensions": extensions},
+                "md_filename": "memory_summary.md",
+                "whole_document": True,
+            },
+            request_headers=self._request_headers(),
+            track_health=False,
+        )
+        body = data.get("body") if isinstance(data, dict) else None
+        return body if isinstance(body, str) else ""
 
     async def read_md_file(  # pylint: disable=too-many-arguments
         self, md_filename, scope, *, project="", line_range=None, team="", target=None
@@ -4095,6 +4180,19 @@ class _InProcessClient(_AgentMemoryClient):
         return snapshot["body"]
 
     @track_memory_operation
+    async def _read_long_term_summary(self, scope: _Scope, target: str, project: str) -> str:
+        api_scope = replace(self._to_api_scope(scope), session="")
+        if target:
+            context = Context(scope=api_scope, extensions={"collective_target": target})
+        else:
+            context = self._md_context(replace(api_scope, agent=""), project)
+        snapshot = await asyncio.to_thread(
+            self._api.read_md_file, context, "memory_summary.md",
+            whole_document=True, security=self._request_security(),
+        )
+        return snapshot["body"]
+
+    @track_memory_operation
     async def read_md_file(  # pylint: disable=too-many-arguments
         self, md_filename, scope, *, project="", line_range=None, team="", target=None
     ) -> list[dict[str, Any]] | None:
@@ -4279,6 +4377,8 @@ class _InProcessClient(_AgentMemoryClient):
         )
 
     async def register_memory_consolidation(self, scope) -> None:
+        if self._profile_activity is None:
+            return
         background = background_for(self._document_root) or self._memory_background
         if background is not None:
             try:
@@ -4328,7 +4428,11 @@ _LOCAL_TASK_TOOL = {
     "description": (
         "Find, view, create, bind or unbind tasks in the current memory project. "
         "Use find with query to search by description, or omit query for current bindings. "
-        "Confirm the target with the user before binding. Unbind the task the user selected."
+        "When asked to continue a named task, find and verify the target, then bind it "
+        "before doing the work. If the target is ambiguous, confirm it with the user. "
+        "A successful bind keeps an existing binding to that task or replaces the "
+        "conversation's previous task, and routes this turn's progress to the selected task. "
+        "Do not proceed on a failed bind. Unbind only when the user requests it."
     ),
     "parameters": {
         "type": "object",
@@ -4423,7 +4527,7 @@ class _LocalClient(_HttpClient):
         coordinates = self._request_coordinates()
         return {COLLECTIVE_CONTEXT_HEADER: json.dumps(coordinates)} if coordinates else {}
 
-    async def task_for_session(self, request, session_id: str) -> dict:
+    async def task_for_session(self, request, session_id: str, *, turn_id: str = "") -> dict:
         """Use the installed project and the host's session for task operations."""
         if not isinstance(request, dict) or not isinstance(request.get("operation"), str):
             raise ValidationError("task operation is required")
@@ -4438,9 +4542,16 @@ class _LocalClient(_HttpClient):
         scope = {"org": self._actor["org"], "space": self._project}
         context = {"connector_id": self._connector_id, "context_id": session_id}
         task = {key: value.strip() for key, value in request.items()}
+        if operation == "bind":
+            status, body = await self._local_post("/local/hook/bind-task", {
+                "host_session_id": session_id, "turn_id": turn_id, "task_id": task.get("task_id", ""),
+            })
+            if status != 200:
+                raise AgentMemoryClientError(body.get("message") or f"Could not bind task (HTTP {status})")
+            return body
         if operation == "find" and not task.get("query"):
             task.update(context)
-        if operation in {"bind", "unbind"}:
+        if operation == "unbind":
             current = await self.continuity_call(
                 "continuity_task",
                 {
@@ -4457,21 +4568,10 @@ class _LocalClient(_HttpClient):
                     binding.get(key) == value for key, value in context.items()
                 ):
                     bindings.append(binding)
-            if operation == "bind":
-                if len(bindings) == 1:
-                    return {
-                        "task_id": task["task_id"],
-                        "revision": current["revision"],
-                        "task": current,
-                    }
-                if bindings:
-                    raise ValidationError("the session already has multiple bindings to this task")
-                task.update(context)
-            else:
-                if len(bindings) != 1:
-                    raise ValidationError("no unique active task binding for this session")
-                task["binding_id"] = bindings[0]["binding_id"]
-        if operation in {"create", "bind", "unbind"}:
+            if len(bindings) != 1:
+                raise ValidationError("no unique active task binding for this session")
+            task["binding_id"] = bindings[0]["binding_id"]
+        if operation in {"create", "unbind"}:
             task["request_id"] = uuid.uuid4().hex
         return await self.continuity_call("continuity_task", {"scope": scope, "request": task})
 
@@ -4546,6 +4646,7 @@ class _LocalClient(_HttpClient):
     async def sync_turn_local(
         self, user_msg: str, assistant_msg: str, *, event_id: str = "", session_id: str = "",
         project: str = "", scene_project: str | None = None, sources: list[dict] | None = None,
+        request_model: dict[str, str] | None = None,
     ) -> dict | None:
         host_session_id = session_id or self._install_id
         event_id = event_id.strip()
@@ -4565,6 +4666,7 @@ class _LocalClient(_HttpClient):
                 "answer": assistant_msg,
                 **({"project": project} if project else {}),
                 **({"sources": sources} if sources is not None else {}),
+                **({"request_model": request_model} if request_model is not None else {}),
             },
         )
         if scene_project is None:

@@ -20,7 +20,9 @@ from jiuwen_memory.common.type_def.continuity import (
     MemoryRef,
     RelationRecord,
     RoleViewQuery,
+    TaskMemorySnapshot,
     TaskRequest,
+    TaskSummary,
 )
 
 ReadMemory = Callable[[MemoryRef], MemoryUnit]
@@ -145,6 +147,17 @@ class Continuity(ABC):
     @abstractmethod
     def task_owner(self, scope: Scope, task_id: str) -> str:
         ...
+
+    def list_tasks(self, scope: Scope) -> tuple[TaskSummary, ...]:
+        raise UnsupportedCapabilityError("task_directory", "", "continuity")
+
+    def read_task(self, scope: Scope, task_id: str) -> TaskSummary:
+        raise UnsupportedCapabilityError("task_directory", "", "continuity")
+
+    def read_task_records(
+        self, scope: Scope, task_id: str, read: ReadMemory, *, record_key: str | None = None
+    ) -> TaskMemorySnapshot:
+        raise UnsupportedCapabilityError("task_records", "", "continuity")
 
     @abstractmethod
     def binding_connector(self, scope: Scope, task_id: str, binding_id: str) -> str:

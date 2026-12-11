@@ -33,6 +33,7 @@ from jiuwen_memory.common.type_def.continuity import (
     TaskRequest,
     fingerprint,
 )
+from jiuwen_memory.common.type_def.memory import MEMORY_CLASS_KEY
 from jiuwen_memory.control.continuity import TaskPolicy
 from jiuwen_memory.control.types import BatchWriteItem
 
@@ -131,6 +132,9 @@ class ReceiptStatus:
 
 _MANAGE_RELATION = ContextVar("continuity_manage_relation", default=False)
 _READ_DEPTH = ContextVar("continuity_read_depth", default=0)
+_TASK_READ_SPACE: ContextVar[tuple[str, str] | None] = ContextVar(
+    "continuity_task_read_space", default=None,
+)
 
 
 class _ContinuityConnectorPolicy:
@@ -312,6 +316,9 @@ class ContinuityOpsMixin:
 
     def _role_reader(self, security, project):
         def read(ref):
+            boundary = _TASK_READ_SPACE.get()
+            if boundary is not None and (ref.scope.org, ref.scope.space) != boundary:
+                raise PermissionDeniedError("reference outside task memory space")
             if ref.scope.org != project.org:
                 raise PermissionDeniedError("cross-organization reference")
             unit = self.get(ref.unit_id, ref.scope, security=security)
@@ -356,6 +363,7 @@ class ContinuityOpsMixin:
         system_metadata=None,
         user_metadata=None,
         occurred_at=None,
+        document_memory_class: str | None = None,
     ):
         def write(content, metadata):
             # 接续写入固定 infer/middle=false（原文直接落盘、不经分类器改写），
@@ -363,6 +371,8 @@ class ContinuityOpsMixin:
             # 只有**原始事件**继承事件时间；派生输出（metadata 带 continuity_output）是
             # 按构建时刻生成的新记忆，不能继承来源的发生时间（角色记忆 F11 4.2）。
             merged = {**(system_metadata or {}), "infer": "false", "middle": "false"}
+            if document_memory_class is not None and not metadata.get("continuity_output"):
+                metadata = {**metadata, MEMORY_CLASS_KEY: document_memory_class}
             return asyncio.run(
                 self._add_impl(
                     content,
@@ -457,6 +467,31 @@ class ContinuityOpsMixin:
             managing=managing,
         )
         self._log(security.auth.actor, "continuity_task", request.task_id, target_scope=scope)
+        return result
+
+    def continuity_list_tasks(self, scope, *, security):
+        self._authorize(security, scope, Action.READ, "continuity_task_read")
+        result = self._role_service(scope).list_tasks(scope)
+        self._log(security.auth.actor, "continuity_task", "", target_scope=scope)
+        return result
+
+    def continuity_read_task(self, scope, task_id, *, security):
+        self._authorize(security, scope, Action.READ, "continuity_task_read")
+        result = self._role_service(scope).read_task(scope, task_id)
+        self._log(security.auth.actor, "continuity_task", task_id, target_scope=scope)
+        return result
+
+    def continuity_read_task_records(self, scope, task_id, *, security, record_key=None):
+        self._authorize(security, scope, Action.READ, "continuity_task_read")
+        service = self._role_service(scope)
+        token = _TASK_READ_SPACE.set((scope.org, scope.space))
+        try:
+            result = service.read_task_records(
+                scope, task_id, self._role_reader(security, scope), record_key=record_key,
+            )
+        finally:
+            _TASK_READ_SPACE.reset(token)
+        self._log(security.auth.actor, "continuity_task", task_id, target_scope=scope)
         return result
 
     def _task_connector_policy(
@@ -821,6 +856,7 @@ class ContinuityOpsMixin:
         system_metadata: dict | None = None,
         user_metadata: dict | None = None,
         occurred_at=None,
+        document_memory_class: str | None = None,
     ) -> list[MemoryUnit]:
         """Reliable continuity write through ``add``: idempotent event + task background.
 
@@ -885,6 +921,8 @@ class ContinuityOpsMixin:
                 "user_metadata": dict(user_metadata or {}),
                 "occurred_at": None if occurred_at is None else occurred_at.isoformat(),
                 "event_time": None if event_time is None else event_time.isoformat(),
+                **({"document_memory_class": document_memory_class}
+                   if document_memory_class is not None else {}),
             }
         )
         receipt = service.record(
@@ -897,6 +935,7 @@ class ContinuityOpsMixin:
                 source_ref=continuity.source_locator or "",
                 source=source, assets=assets, system_metadata=system_metadata,
                 user_metadata=user_metadata, occurred_at=occurred_at,
+                document_memory_class=document_memory_class,
             ),
             query_output=(
                 lambda output_key: (

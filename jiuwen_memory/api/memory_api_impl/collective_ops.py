@@ -24,6 +24,7 @@ from jiuwen_memory.common.security.authorization.collective_read import (
     diary_visibility,
 )
 from jiuwen_memory.common.security.authorization.scope_rules import PrincipalPath, scope_covers
+from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL, author_match
 from jiuwen_memory.common.security.request_context import reset_request_id, set_request_id
 from jiuwen_memory.common.security.space_decision import ATTR_PRINCIPAL_PATH
 from jiuwen_memory.common.security.types import (
@@ -73,14 +74,22 @@ class CollectiveOpsMixin:
             raise UnsupportedCapabilityError("collective_memory", "document", "MemoryAPI")
         return self._collective_members
 
-    def _guard_collective_unit(self, unit: MemoryUnit, security: RequestSecurityContext) -> None:
+    def _guard_collective_unit(
+        self, unit: MemoryUnit, security: RequestSecurityContext, *,
+        consolidation_owner: Scope | None = None,
+    ) -> None:
         metadata = unit.system_metadata
         destination = collective_destination_of(metadata)
         if not destination or portal_owns_collective_scope(unit.scope, security):
             return
-        daily = is_collective_diary(metadata)
+        daily = destination == "project" and is_collective_diary(metadata)
         if not daily and metadata.get("shareable") is True:
             return
+        if destination in {"project", "team"} and not is_collective_diary(metadata):
+            if consolidation_owner is not None and self._owns_consolidation_input(
+                unit, security, consolidation_owner,
+            ):
+                return
         coordinates = self._require_collective_subject(
             unit.scope, security, Action.READ, "read unit",
         )
@@ -95,6 +104,21 @@ class CollectiveOpsMixin:
             )
         if not allowed:
             raise PermissionDeniedError("memory is limited to its current collective context")
+
+    @staticmethod
+    def _owns_consolidation_input(
+        unit: MemoryUnit, security: RequestSecurityContext, owner: Scope,
+    ) -> bool:
+        actor = security.auth.actor
+        if security.auth.delegation_id or not security.has_valid_origin():
+            return False
+        if not owner.user or owner != Scope(org=actor.org, space=actor.space, user=actor.user):
+            return False
+        unit_scope = unit.scope
+        if owner != Scope(org=unit_scope.org, space=unit_scope.space, user=unit_scope.user):
+            return False
+        author = unit.system_metadata.get(AUTHOR_PRINCIPAL)
+        return author is None or author_match(actor, author)
 
     async def _add_collective(
         self, sources, scope, *, security, system_metadata, user_metadata, tags,
@@ -142,7 +166,10 @@ class CollectiveOpsMixin:
                     isinstance(part, str) and len(part) <= 2000 for part in selection.values()
                 )
                 expected_keys = {"question", "description"}
-                if set(selection) != expected_keys or not valid_text or not selection["question"].strip():
+                if (
+                    set(selection) != expected_keys or not valid_text
+                    or not selection["question"].strip()
+                ):
                     raise ValidationError("invalid collective user selection")
                 total_length += sum(map(len, selection.values()))
                 metadata["source_selection"] = {
@@ -174,7 +201,9 @@ class CollectiveOpsMixin:
         if shareable is not False:
             if scope.agent and scope.agent != "main_agent":
                 destinations["agent"] = scope.agent
-            if profile is not None and any(s.system_metadata["source_role"] == "user" for s in segments):
+            if profile is not None and any(
+                s.system_metadata["source_role"] == "user" for s in segments
+            ):
                 destinations["user_profile"] = profile.user or profile.agent
         if not destinations or not segments:
             _logger.info(
@@ -213,6 +242,8 @@ class CollectiveOpsMixin:
                 if dimension not in members.active_dimensions(scope):
                     skipped_member += 1
                     continue
+            parents = self._collective_document_parents(scope, coordinates, destination)
+            metadata.update({f"collective_parent_{kind}": key for kind, key in parents.items()})
             if destination == "project" and (
                 candidate.system_metadata.get("memory_class") == "daily_memory"
             ):
@@ -246,6 +277,18 @@ class CollectiveOpsMixin:
             skipped_member, skipped_destination,
         )
         return written
+
+    def _collective_document_parents(
+        self, scope: Scope, coordinates: Mapping[str, str], target: str,
+    ) -> dict[str, str]:
+        parents = {"team": {"project"}, "agent": {"project", "team"}}.get(target)
+        if not parents:
+            return {}
+        return {
+            dimension.kind: dimension.id
+            for dimension in self._member_store().active_dimensions(scope)
+            if dimension.kind in parents and coordinates.get(dimension.kind) == dimension.id
+        }
 
     def _require_collective_subject(
         self,

@@ -392,6 +392,15 @@ def test_insert_duplicate_id_conflicts(tmp_path) -> None:
         store.insert_units(SCOPE, [_unit("u1", "b")])
 
 
+def test_consolidation_target_lock_is_shared_by_sqlite_connections(tmp_path):
+    with closing(_store(tmp_path)) as first, closing(_store(tmp_path)) as second:
+        with first.consolidation_guard(SCOPE, "team"), second.consolidation_guard(SCOPE, "project"):
+            with pytest.raises(ConflictError, match="Memory consolidation writer already exists"):
+                second.consolidation_guard(SCOPE, "team")
+        with second.consolidation_guard(SCOPE, "team"):
+            assert second.consolidation_cluster_revision(SCOPE, "team") == 0
+
+
 def test_existing_profile_index_tracks_edit_before_first_summary_after_restart(tmp_path):
     store = _store(tmp_path)
     unit = _unit("u1", "old content")
@@ -411,8 +420,50 @@ def test_existing_profile_index_tracks_edit_before_first_summary_after_restart(t
         assert upper > consumed
         page = store.profile_input_page(SCOPE, consumed, upper, 8)
         assert [(seq, uid) for seq, uid, _ in page] == [(upper, "u1")]
+        unit.system_metadata["collective_parent_project"] = "parent-project"
+        store.update_units(SCOPE, [unit])
+        after_move = store.profile_input_high_watermark(SCOPE)
+        assert after_move > upper
+        page = store.profile_input_page(SCOPE, upper, after_move, 8)
+        assert [(seq, uid) for seq, uid, _ in page] == [(after_move, "u1")]
     finally:
         store.close()
+
+
+def test_profile_revisits_start_and_end_without_an_edit_after_restart(tmp_path, monkeypatch):
+    from jiuwen_memory.storage.shadow_impl import sqlite_shadow_index
+
+    class Clock(datetime):
+        current = datetime(2026, 12, 7, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setattr(sqlite_shadow_index, "datetime", Clock)
+    unit = _unit("future", "喜欢吃苹果")
+    unit.temporal.t_valid = datetime(2026, 12, 8, tzinfo=UTC)
+    unit.temporal.t_invalid = datetime(2026, 12, 9, tzinfo=UTC)
+
+    with closing(_store(tmp_path)) as store:
+        store.insert_units(SCOPE, [unit])
+        inserted = store.profile_input_high_watermark(SCOPE)
+
+    with closing(_store(tmp_path)) as store:
+        Clock.current = datetime(2026, 12, 8, 0, 0, 1, tzinfo=UTC)
+        activated = store.profile_input_high_watermark(SCOPE)
+        assert activated > inserted
+        assert [uid for _, uid, _ in store.profile_input_page(SCOPE, inserted, activated, 8)] == [
+            "future",
+        ]
+        assert store.profile_input_high_watermark(SCOPE) == activated
+
+        Clock.current = datetime(2026, 12, 9, 0, 0, 1, tzinfo=UTC)
+        expired = store.profile_input_high_watermark(SCOPE)
+        assert expired > activated
+        assert [uid for _, uid, _ in store.profile_input_page(SCOPE, activated, expired, 8)] == [
+            "future",
+        ]
 
 
 def test_update_overwrites_content_and_preserves_project_guard(tmp_path) -> None:
@@ -1158,7 +1209,10 @@ def test_vector_visibility_keeps_knn_for_unrestricted_scope(tmp_path, kind):
     ["long_term_memory", "user_profile", "daily_memory", "team_memory", "collective_diary"],
 )
 def test_team_conclusions_do_not_suppress_ordinary_dedup(tmp_path, kind):
+    from datetime import date
+
     from jiuwen_memory.construction.dedup_impl.project_team_dedup import ProjectTeamDedup
+    from jiuwen_memory.storage.markdown_impl._md_path import collective_document_path
 
     store = _store(tmp_path)
     ordinary = _unit("ordinary", "ocean")
@@ -1177,6 +1231,7 @@ def test_team_conclusions_do_not_suppress_ordinary_dedup(tmp_path, kind):
         memory_class="daily_memory",
         collective_destination="project",
         shareable=True,
+        md_filename=collective_document_path("project", "repo", f"{date.today().isoformat()}.md"),
     )
     candidate = {
         "long_term_memory": ordinary,

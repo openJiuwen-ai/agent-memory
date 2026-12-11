@@ -23,6 +23,7 @@ _ASSEMBLY_FILES = {"assembly.py", "__init__.py"}
 # 无 Producer 注册、实现不可替换、不访问模型或存储。
 _ALLOWED_CONSTRUCTION_CALLS = {
     "EvolveMode",  # 枚举
+    "EvolveResult",  # 数据类，用于聚合各授权范围的演进结果
     "RouteContext",  # 数据类
     "RouteDecision",  # 数据类
     "NarrowDim",  # 数据类

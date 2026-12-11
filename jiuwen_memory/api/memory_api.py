@@ -46,7 +46,9 @@ from jiuwen_memory.common.type_def.continuity import (
     ContinuityWrite,
     MemoryRef,
     RelationRecord,
+    TaskMemorySnapshot,
     TaskRequest,
+    TaskSummary,
     ViewBudget,
 )
 from jiuwen_memory.construction import EvolveMode
@@ -129,6 +131,25 @@ class MemoryAPI(ABC):
         self, scope: Scope, request: TaskRequest, *, security: RequestSecurityContext,
     ) -> dict:
         """Register/bind/read task context without execution ownership transfer."""
+
+    def continuity_list_tasks(
+        self, scope: Scope, *, security: RequestSecurityContext
+    ) -> tuple[TaskSummary, ...]:
+        """Optional process-local directory including open and closed tasks."""
+        raise UnsupportedCapabilityError("task_directory", "", type(self).__name__)
+
+    def continuity_read_task(
+        self, scope: Scope, task_id: str, *, security: RequestSecurityContext
+    ) -> TaskSummary:
+        """Read one authorized task summary without scanning the directory."""
+        raise UnsupportedCapabilityError("task_directory", "", type(self).__name__)
+
+    def continuity_read_task_records(
+        self, scope: Scope, task_id: str, *, security: RequestSecurityContext,
+        record_key: str | None = None,
+    ) -> TaskMemorySnapshot:
+        """Read authorized task records, optionally restricted to one record key."""
+        raise UnsupportedCapabilityError("task_records", "", type(self).__name__)
 
     @abstractmethod
     def continuity_relation(self, scope: Scope, relation: RelationRecord, expected_revision: int,
@@ -495,8 +516,11 @@ class MemoryAPI(ABC):
         同口径，F08 D5）。文档模式真源是 md + 影子索引，非文档模式无 md 文件——
         ``InMemoryEngine`` 抛 :class:`~common.errors.ValidationError`。
 
-        ``whole_document=True`` 读取本人的 Dreaming ``user_profile.md``，不接受行范围或
-        Context 扩展。返回 ``{"body": ..., "revision": ...}``，未生成时两个字段均为空。
+        ``whole_document=True`` 读取 Dreaming 文档，不接受行范围。本人
+        ``user_profile.md`` 不接收 Context 扩展。``memory_summary.md`` 可使用
+        ``coords.project`` 定位本人的项目摘要，或使用可信群体坐标与
+        ``collective_target`` 读取项目或团队摘要。返回 ``{"body": ..., "revision": ...}``，
+        没有当前可用的文档时两个字段均为空。
         """
 
     @abstractmethod

@@ -33,7 +33,15 @@ from jiuwen_memory_entry.local import cli
 from jiuwen_memory_entry.local.client import ServiceClient
 from jiuwen_memory_entry.local.discovery import live_discovery, service_env
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
-from jiuwen_memory_entry.local.install import InstanceRef, _load_install, step_install_id
+from jiuwen_memory_entry.local.install import (
+    STATE_CONNECTED,
+    InstanceRef,
+    _load_install,
+    _update_record,
+    step_connector,
+    step_install_id,
+    step_token,
+)
 from jiuwen_memory_entry.local.portal_agents import operator_url
 from jiuwen_memory_entry.local.scan import (
     HOST_HOME_VARIABLES,
@@ -112,8 +120,11 @@ class Browser:
     def __init__(self, base):
         self.base = base
         self.opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+        self.session_token = None
 
     def post(self, route, body, **headers):
+        if self.session_token and route.startswith("/v1/"):
+            headers.setdefault("X-Memory-Portal-Session", self.session_token)
         request = Request(
             urljoin(self.base, route),
             b"" if body is None else json.dumps(body).encode(),
@@ -128,7 +139,9 @@ class Browser:
 
     def bootstrap(self, url):
         token = parse_qs(urlsplit(url).fragment)["access"][0]
-        assert self.post("/portal/api/bootstrap", {"token": token})[0] == 200
+        status, session = self.post("/portal/api/bootstrap", {"token": token})
+        assert status == 200, session
+        self.session_token = session.get("session_token")
         assert self.post("/portal/api/bootstrap", {"token": token})[0] == 401
 
     def call(self, verb, payload):
@@ -925,6 +938,136 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
     browser.perform("disconnect", target=enterprise_id)
     assert json.loads(enterprise_mcp.read_bytes()) == original
     assert fallback_mcp.read_bytes() == fallback_config
+
+
+@pytest.fixture
+def task_document_model():
+    calls = []
+
+    class Model(BaseHTTPRequestHandler):
+        def do_post(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            turn = request["messages"][-1]["content"]
+            calls.append((request["model"], turn))
+            category = "long_term_memory" if "Release policy" in turn else "daily_memory"
+            body = json.dumps({"choices": [{"message": {"content": category}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    setattr(Model, "do_POST", Model.do_post)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
+        thread = Thread(target=model.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{model.server_port}/v1", calls
+        finally:
+            model.shutdown()
+            thread.join()
+
+
+def test_bound_swarm_capture_reaches_project_documents_and_portal(
+    tmp_path, monkeypatch, task_document_model,
+):
+    endpoint, model_calls = task_document_model
+    for variable in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(variable, str(tmp_path / variable))
+    home = MemoryHome(tmp_path / "memory")
+    documents = tmp_path / "documents"
+    init_home(home, document_root=documents, model=ModelSettings())
+    _local_only(home.service_config)
+    settings = yaml.safe_load(home.service_config.read_text(encoding="utf-8"))
+    settings["memory_api"]["globals"]["memory_consolidation"] = {"enabled": False}
+    settings["memory_api"]["llm"]["default"] = {"target": "openai", "params": {
+        "llm_base_url": endpoint, "llm_model": "task-classifier", "llm_api_key": "fixture-key",
+    }}
+    home.service_config.write_text(yaml.safe_dump(settings), encoding="utf-8")
+    install = step_install_id(
+        home, "jiuwenswarm", capture=None, project="default", org="local",
+        instance=InstanceRef("jiuwenswarm", str(tmp_path / "swarm-config")),
+    )
+    token = step_token(home, install)
+    step_connector(home, install)
+    _update_record(home, install, state=STATE_CONNECTED)
+
+    def model(name, key):
+        return {
+            "llm.default.target": "openai",
+            "llm.default.params.llm_base_url": endpoint,
+            "llm.default.params.llm_model": name,
+            "llm.default.params.llm_api_key": key,
+        }
+
+    with running_service(home, tmp_path / "resident.log") as discovery:
+        give_test_clients_membership(home, discovery, reader=install.actor)
+        client = ServiceClient(discovery, token)
+        assert client.update_model_defaults(model("saved-default", "persisted-fixture-key"))[
+            "applied"
+        ]
+        raw_config = home.service_config.read_text(encoding="utf-8")
+        assert "saved-default" in raw_config and "persisted-fixture-key" not in raw_config
+        scope = {"org": "local", "space": "default"}
+        route = "/v1/continuity_task"
+        status, task = client.post(route, {"scope": scope, "request": {
+            "operation": "create", "request_id": "create-report", "title": "Report",
+        }})
+        assert status == 200, task
+        status, binding = client.post(route, {"scope": scope, "request": {
+            "operation": "bind", "request_id": "bind-report", "task_id": task["task_id"],
+            "expected_revision": task["revision"], "connector_id": install.connector_id,
+            "context_id": "report-session",
+        }})
+        assert status == 200, binding
+        for turn_id, prompt, answer in (
+            ("first-chapter", "Record report progress", "Finished the first draft"),
+            ("release-policy", "Release policy", "Every release requires two reviewers"),
+        ):
+            turn = {
+                "host_session_id": "report-session", "turn_id": turn_id,
+                "prompt": prompt, "project": "default",
+            }
+            status, recall = client.post("/local/hook/recall", turn)
+            assert status == 200, recall
+            payload = {**turn, "answer": answer}
+            if turn_id == "first-chapter":
+                payload["request_model"] = model("session-choice", "session-fixture-key")
+            status, capture = client.post("/local/hook/capture", payload)
+            assert status == 200 and capture["status"] == "committed", capture
+        assert len(model_calls) == 2
+        assert [name for name, _ in model_calls] == ["session-choice", "saved-default"]
+        project_docs = documents / "memory" / "default"
+        diaries = list((project_docs / "daily_memory").glob("*.md"))
+        assert len(diaries) == 1
+        assert "Finished the first draft" in diaries[0].read_text(encoding="utf-8")
+        assert "Every release requires two reviewers" in (
+            project_docs / "MEMORY.md"
+        ).read_text(encoding="utf-8")
+
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(client.portal_url())
+        status, page = browser.call("list", {"extensions": {"personal": {
+            "source": "jiuwenswarm", "project": "default", "memory_class": "daily_memory",
+        }}})
+        assert status == 200 and page["count"] == 1, page
+        assert page["items"][0]["system_metadata"]["continuity_task"] == task["task_id"]
+
+    with running_service(home, tmp_path / "restarted.log") as discovery:
+        client = ServiceClient(discovery, token)
+        turn = {
+            "host_session_id": "report-session", "turn_id": "after-restart",
+            "prompt": "Continue the report", "project": "default",
+        }
+        assert client.post("/local/hook/recall", turn)[0] == 200
+        status, capture = client.post(
+            "/local/hook/capture", {**turn, "answer": "Second draft is ready"},
+        )
+        assert status == 200 and capture["status"] == "committed", capture
+        assert [name for name, _ in model_calls] == [
+            "session-choice", "saved-default", "saved-default",
+        ]
 
 
 def test_operator_connects_dsh_web_added_after_default_cli_install(service, tmp_path, capsys):

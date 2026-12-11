@@ -46,6 +46,12 @@ from jiuwen_memory.storage.store_manager import StoreManagerProducer
 
 from .projection import IndexBuilderRelationProjector
 from .repository import ContinuityRepository
+from .task_memory import (
+    active_task_background,
+    parse_task_reference,
+    read_task_memory,
+    summarize_task,
+)
 from .task_search import TaskSearchIndex
 
 logger = get_logger(__name__)
@@ -60,6 +66,20 @@ def _is_relation_head(record) -> bool:
     """
     return "current" in record or "ref" in record
 
+
+def _task_background_refs(task: dict) -> list[tuple[MemoryRef | None, bool]]:
+    """Merge flags on exact references; different content versions still need checking."""
+    refs: dict[tuple[str, str] | int, tuple[MemoryRef | None, bool]] = {}
+    for index, item in enumerate(active_task_background(task)):
+        required = bool(item.get("required", True))
+        ref = parse_task_reference(item.get("ref"))
+        if ref is None:
+            refs[index] = (None, required)
+            continue
+        key = (ref.key, ref.content_digest)
+        previous = refs.get(key)
+        refs[key] = (ref, required or (previous is not None and previous[1]))
+    return list(refs.values())
 
 
 _DISCOVERY_ORDER = ("background", "anchor", "relation", "semantic_candidate")
@@ -236,6 +256,37 @@ class ContinuityService(Continuity):
         """Stop the Registry writer; injected stores remain owned by their assembly root."""
         self.repository.close()
 
+    def list_tasks(self, scope):
+        return tuple(
+            summarize_task(task) for task in self.repository.list(scope, "tasks", limit=500)
+        )
+
+    def read_task(self, scope, task_id):
+        return summarize_task(self.repository.get(scope, "tasks", task_id))
+
+    def read_task_records(self, scope, task_id, read, *, record_key=None):
+        return read_task_memory(self.repository, scope, task_id, read, record_key=record_key)
+
+    @staticmethod
+    def _register_derivation_outputs(task, event_key, build_id, outputs):
+        background = task["background"]
+        background[:] = [
+            item for item in background
+            if item.get("derivation_event") != event_key or item.get("derivation_build") == build_id
+        ]
+        for output in outputs:
+            item = {
+                "ref": output["ref"], "required": False,
+                "derivation_event": event_key, "derivation_build": build_id,
+            }
+            if item not in background:
+                background.append(item)
+                task["revision"] += 1
+        current = task.setdefault("committed_derivations", {})
+        if current.get(event_key) != build_id:
+            current[event_key] = build_id
+            task["revision"] += 1
+
     def task(
         self,
         scope: Scope,
@@ -396,20 +447,27 @@ class ContinuityService(Continuity):
 
     @staticmethod
     def task_view(task: dict, read: ReadMemory) -> dict:
-        visible = {k: v for k, v in task.items() if k not in {"receipts", "background"}}
+        visible = {
+            k: v for k, v in task.items()
+            if k not in {"receipts", "background", "committed_derivations"}
+        }
         visible.setdefault("title", "")
         visible.setdefault("description", "")
         visible.setdefault("parent_task_id", None)
         visible.setdefault("root_task_id", task["task_id"])
-        visible["background"] = []
+        background = {}
         visible["background_partial"] = False
-        for item in task["background"]:
+        for ref, required in _task_background_refs(task):
+            if ref is None:
+                visible["background_partial"] = True
+                continue
             try:
-                read(MemoryRef.parse(item["ref"]))
+                read(ref)
             except (NotFoundError, PermissionDeniedError, ConflictError):
                 visible["background_partial"] = True
                 continue
-            visible["background"].append(item)
+            background.setdefault(ref.key, {"ref": asdict(ref), "required": required})
+        visible["background"] = list(background.values())
         return visible
 
     @staticmethod
@@ -879,8 +937,8 @@ class ContinuityService(Continuity):
                 receipt["build_id"] = build_id
                 receipt["derivation_status"] = "pending"
                 receipt["build_plan"] = plan
-                # A new plan supersedes the previous build's outputs; a later mid-reconcile
-                # failure must not leave the stale derived list behind for re-read checks.
+                # The attempt receipt describes the new plan; task visibility changes
+                # only after reconciliation commits.
                 receipt["derived"] = []
                 receipt["derivation_conflicts"] = []
                 repo.save(scope, "events", key, receipt)
@@ -932,12 +990,9 @@ class ContinuityService(Continuity):
                 derived=result.derived,
                 derivation_conflicts=result.conflicts,
             )
-            for derived in result.derived:
-                background = {"ref": derived["ref"], "required": False}
-                if background not in task["background"]:
-                    task["background"].append(background)
-                    task["revision"] += 1
-            repo.save(scope, "tasks", receipt["task_id"], task)
+            if result.status == "committed":
+                self._register_derivation_outputs(task, key, build_id, result.derived)
+                repo.save(scope, "tasks", receipt["task_id"], task)
         except Exception as exc:
             receipt["derivation_status"] = "partial"
             logger.error("continuity derivation incomplete; error_type=%s", type(exc).__name__)
@@ -1225,7 +1280,7 @@ class ContinuityService(Continuity):
             read=read,
             discover=discover,
             resolve_edge=lambda rid: self.resolve_edge(scope, rid, read),
-            background=task["background"] if task else [],
+            background=list(active_task_background(task)) if task else [],
             registry_revision=task["revision"] if task else None,
         )
         result["meta"]["relation_coverage"] = self.relation_coverage(scope)
@@ -1312,12 +1367,9 @@ class ContinuityService(Continuity):
                     }
                 ],
             }
-        units, required_ids = [], []
-        for item in task.get("background", []):
-            required = bool(item.get("required", True))
-            try:
-                ref = MemoryRef.parse(item["ref"])
-            except (ValueError, KeyError, TypeError):
+        background = {}
+        for ref, required in _task_background_refs(task):
+            if ref is None:
                 gaps.append(
                     {
                         "code": "background_unreadable",
@@ -1341,10 +1393,12 @@ class ContinuityService(Continuity):
                     }
                 )
                 continue
-            units.append(unit)
-            if required:
-                required_ids.append(unit.id)
-        return {"units": units, "required_ids": required_ids, "gaps": gaps}
+            background.setdefault(ref.key, (unit, required))
+        return {
+            "units": [unit for unit, _ in background.values()],
+            "required_ids": [unit.id for unit, required in background.values() if required],
+            "gaps": gaps,
+        }
 
     def task_owner(self, scope, task_id):
         return self.repository.get(scope, "tasks", task_id)["owner"]

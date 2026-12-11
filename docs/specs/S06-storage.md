@@ -5,14 +5,28 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-08 |
+| 最近一次修订日期 | 2026-12-10 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
-| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md |
+| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
 ## Markdown 块更新契约
 
 领域存储通过 `profile_unavailable_reason` 声明画像能力，空字符串表示可用。`profile_snapshot` 和 `publish_profile` 对目标用户分别执行 GET 和 UPDATE，迁移旧文件同样要求 UPDATE。`profile_input_window` 和 `profile_inputs` 按 GET 授权，读取正文还需逐来源范围授权。所有操作继承认证主体的 `StorageAccessContext`。
-影子索引通过 `supports_profile_inputs` 声明增量能力，提供 `profile_input_high_watermark`、`profile_input_owner_scopes` 和 `profile_input_page`。正文修改产生新序号，画像正文仅保存在 Markdown 中。
+影子索引通过 `supports_profile_inputs` 声明增量能力，提供 `profile_input_high_watermark`、`profile_input_owner_scopes` 和 `profile_input_page`。正文、生命周期、有效期或类别的修改产生新序号。SQLite 增量读取发现已跨过的生效或过期时间时也产生序号。画像正文仅保存在 Markdown 中。普通条目巩固按任务目标和来源 Scope 分别记录进度。个人文档任务升级本人选材权限时使用独立游标按批重扫，复用同一目标的持久簇。文档影子索引按任务目标保存持久簇成员，按当前批次的分区或簇读取，复核正文摘要、生命周期、有效期和授权 Scope。共享文档在分页截断前按文档路径过滤。SQLite 使用每目标的独占写锁协调整轮，版本在短事实修改前及成员提交时复核，成功后再推进游标。条目硬删除或换文档时剔除旧成员。提交保持条目 ID、Scope 和文档路径，先在文档写窗口内比较送判快照，待改写或移除的块可唯一定位时才写回。
 画像增量读取和显式候选共用画像输入判定，排除 `system_metadata.is_credential` 标记为真的记忆。
+
+非文档模式通过授权 Scope 扫描和版本标记提供有界巩固输入。成员和已读标记存于同一 KV 的独立命名空间。具备 `supports_atomic_batch` 的 KV 实现 `compare_and_swap_many`，对不同 Scope 下的完整键值逐一比较，全部匹配后才一起提交更新。空预期值表示键不存在或已过期。发生冲突时不得更改任何键。默认巩固以此原子提交两条 MemoryUnit 及索引修复记录，进度修改也检查原快照。索引投影更新成功后按原修复记录条件删除，失败时下轮先补齐。内存 KV 的恢复限于进程存续期间。分片或其他端口没有同等提交保证时不得伪装为已支持。
+
+巩固提交按完整 Scope 与 ID 校验前后两条记录的身份，在各自 Scope 内复核并写回。
+`commit_consolidation` 的可选 `on_commit` 回调只在两条真源写入均成功时执行一次。
+KV 路径在原子 CAS 写入两条记忆及修复记录后、刷新检索投影前执行该回调。调用方在此登记
+已提交结果，存储稍后遇到刷新失败时仍会保留修复记录。
+集体文档中的日期日记仅属于 Project。Team、Group 和 Agent 的集体文档入口只接受 MEMORY.md。
+
+目录摘要的 Markdown 文件只保存正文。文档影子库按文档路径与正文摘要记录来源和授权范围。
+发布复用巩固写锁，先写入新旧两版元数据，再原子替换正文，中断时旧正文仍能匹配原元数据。
+可读取旧版内嵌注释及独立元数据，后者在成功刷新后清理。读服务仍复核来源。
+
+`memory_summary.md` 是对应 `MEMORY.md` 的派生摘要，复用画像的整文件条件发布和原子替换。路径由已授权的源文件派生，摘要正文与其来源范围、候选摘要值及入选条目引用一并提交。发布前在文档写窗口内复核入选记忆和摘要版本。读取派生摘要时复核入选条目的当前正文、归属和授权。旧命名的摘要保留在磁盘上，默认任务会从当前记忆生成新文件供预读。两种命名的摘要文件都跳过影子索引和普通 Markdown 文件监听。
 
 默认本地范围 `(org="__default__", space="", user="__default__")` 的 Dreaming 画像相对路径为 `memory/dreaming/user_profile.md`。其余范围使用 `memory/dreaming/<用户范围摘要>/user_profile.md`，摘要来自组织、空间与用户，不包含 agent 或 session。首次读取时可从同一范围的旧路径迁移，保留正文和游标。当前路径优先，其次是旧版 `memory/dreaming/<用户范围摘要>/user_profile.md`，最后是 `users/<用户范围摘要>/memory/dreaming/user_profile.md`。
 
@@ -114,7 +128,7 @@ PostgreSQL JSONB 使用完整路径作 key；Elasticsearch 写入时展开为对
 14. **多租户隔离默认依赖逻辑 scope 边界**：当前不要求物理分库/分 collection，但要求同一逻辑 key/id 在不同 scope 下严格命名空间隔离。
 15. **EncryptedKVStore 只装饰 KV，不实现算法**：写前加密、读后解密通过注入的 `CryptographyProvider` 完成；`list` 在解密后执行 MemoryUnit 过滤，不能把过滤下推到密文 raw KV。
 16. **space 是 scope 的硬分区维度**：`scope_segments(scope)` 使用 `org/space/user/agent/session` 五段；`scope_dims(scope)` 在 `org` 非空时即使 `space==""` 也下推 `space == ""`，避免空 space 查询跨到非空 space。
-17. **标识唯一性分层**：非空 Space id 在 Space 资源注册表中全局唯一；MemoryUnit 与各 Store 记录 id 只要求在完整 Scope 内唯一。
+17. **标识唯一性分层**：非空 Space id 在 Space 资源注册表中全局唯一；MemoryUnit 与常规 KV 记录以完整 Scope 内的 ID 定位。当前 SQLite 文档影子索引以 unit_id 为整库主键，写入时拒绝同库重复 ID。
 18. **SSL 声明即生效**：接外部后端的实现统一接受 `ssl_verify` / `ssl_ca_cert` 两个装配参数（默认关闭）。`ssl_verify` 只表示**是否校验服务端证书**，不负责开启加密——加密开关落在连接串上（`rediss://` / `https://` / `sslmode=`）。开启后不得静默降级：缺证书、连接串仍为明文、或连接串自带会覆盖本设置的 TLS 参数，一律在**装配阶段**报错。
 19. **KV 是层级真源**（已实现）：序列化 `MemoryUnit.hierarchy` 与 unit
     一同存入 KV。当前契约不新增 hierarchy Store，也不把父子包含边双写到 GraphStore；
@@ -198,6 +212,39 @@ ES 实体未配置 hosts/endpoint 时仍关闭该端口，不要求安装客户�
 直接构造 Store 的手工接线仍保留惰性导入语义。
 这是将运行期冷加载前移到启动期的缓解措施，不代表已定位或修复 Windows loader
 底层慢加载机制；部署应为启动依赖加载保留时间。
+
+### Elasticsearch 服务端版本兼容（F11）
+
+ES 全文与 ES 实体后端的服务端兼容范围是 **7.10.x ~ 8.x**（支持矩阵见
+`docs/features/storage/F11`）。elasticsearch-py 7.x 与 8.x 是互斥大版本，
+同一环境只能装其一，后端按装配期解析的 api 风格走双调用路径：
+
+- 配置项 `api_style` 取值 `auto | 7 | 8`，**缺省默认 `"8"`（不探测、装配
+  零网络依赖）**——存量 8.x 用户不配置时行为与本特性之前完全一致，不引入
+  "装配期 ES 必须可达"的新启动约束；连接 7.10.x 集群需显式配置 `"7"` 或
+  `"auto"`。`7` 走 7.x 客户端适配（`Es7Client`），`8` 走 8.x 官方客户端
+  直连。风格是实例装配期属性，晚绑定换 hosts 沿用已定风格（同实例换地址
+  语义，不跨大版本重评估）。
+- 显式 `auto` 在装配期经独立 httpx `GET /` 读取服务端 `version.number`
+  大版本路由（探测不经过 elasticsearch-py，避免 8.x 客户端对 7.10 的
+  product check 偏倚）：探测请求**按序尝试全部 hosts**（与
+  elasticsearch-py 的多 host 轮询语义对齐）并**携带已配置的
+  username/password/api_key**（供启用 x-pack 安全的集群通过探测）；
+  凭据被拒（401/403）、全部节点不可达、或探测到大版本小于 7（ES 6.x /
+  OpenSearch 等兼容服务）均装配期报 `BackendError`，错误信息提示可
+  显式配置 `api_style` 跳过探测，不静默选默认、不静默路由。显式 `7`/`8`
+  信任声明，不做探测（装配零网络依赖）。
+- 显式 `auto` 的探测是**装配期唯一的例外网络调用**（每个 host 至多一次
+  GET、各 10 秒超时）——不建立客户端连接、不校验索引可用性，上节「客户端
+  连接及索引初始化仍为首次使用时执行」的惰性语义与 `health()` 的探活语义
+  均不变；缺省与显式 `7`/`8` 完全无装配期网络调用。
+- 选定风格后校验已装 elasticsearch-py 大版本与之一致，不一致装配期
+  fail-fast，报错携带安装指引（连接 7.10 集群装 7.17.x，8.x 集群装默认
+  8.x）；装错大版本不存在静默回退路径。
+- 7.x 路径的 Store 行为契约（scope 隔离、CRUD 语义、FilterExpr 编译、
+  bulk 幂等、索引映射与校验、SSL 装配期强制）与 8.x 路径一致；调用面
+  翻译的差异由 client 适配层吸收（含 `http_auth` 认证、body 风格
+  search/mget/bulk、NDJSON 组装、analyze/mget 的 7.x 参数接受面差异）。
 
 Milvus 向量后端在集合初始化（存在检查、建集合、异步建索引及状态轮询、异步装载与就绪轮询）中复用有限正数 `load_timeout`（默认 30s）作为共享截止时间：各步按剩余时间传入正整数秒 RPC 超时以消除无 deadline 无限悬挂并兼容 `pymilvus>=2.4` 重试总时限判定，预算耗尽停止发起下一轮（单次 SDK 辅助方法内部若含多跳 RPC 则各自受当次剩余预算约束）；建集合与建索引（`sync=False`）、装载（`_async=True`）拆步由存储层负责等待，已有集合先直接装载、仅遇明确缺索引错误再按 `vector` 字段检查（缺失则补建、已有未完成索引则等待就绪后再装载），轮询仅容忍索引暂不可见与集合尚未载入（`code=101`）状态，权限/参数/超时等异常立即上抛。初始化失败（含取消/中断）须保留底层异常、释放建连锁、关闭未发布的局部连接且不缓存未就绪客户端；服务恢复后同一 Store 可重试完成初始化与写入。
 
@@ -387,6 +434,7 @@ class BaseStore(ABC):
 | `exists` | `(scope, key) -> bool` | 返回 scope 下 key 是否存在 |
 | `list` | `(scope, *, offset=0, limit=100, memory_types=None, filters=None, extensions=None) -> KVMemoryListResult` | 查询 `/memory/` MemoryUnit；先执行 `memory_types AND filters`，再精确计数、稳定排序和分页 |
 | `scan` | `(scope, prefix="") -> list[tuple[str, bytes]]` | 扫描 scope 下的全部 (key, value)（可选只取 prefix 开头的 key）；顺序由实现定义 |
+| `scan_prefix` | `(scope, prefix, *, limit) -> list[tuple[str, bytes]]` | 可选有界原始记录查询：同一完整 Scope 内按字面前缀匹配未过期键，最多读取 limit 条，不物化其余值；顺序不保证。非正上限返回空列表。未支持时明确拒绝 |
 | `scopes` | `() -> list[Scope]` | 枚举本存储中已用过的全部 scope |
 | `backend_info` | `() -> tuple[str, str \| None]` | 自描述当前生效的 KV 后端及可用的本地路径。默认使用实现类名。缺少可报告的单一本地路径时返回 `None`。该查询无需建立连接，返回值不含连接 URL 和凭据 |
 | `supports_compare_and_swap` | `() -> bool` | 可选原子条件写能力；默认 False，不增加第三方插件的必填抽象方法 |
@@ -625,7 +673,7 @@ shadow 索引；同进程的写入、`edit_md_file` 及完整对账须在读取�
 必须返回相同稳定标识；SQLite 按实际数据库的归一绝对路径（含符号链接解析），`:memory:`
 按连接实例区分。标识不包含 Scope，不改变授权或查询过滤；存储位置不在单次操作中途切换。
 获取整组资源锁的等待有界，超过上限抛后端错误，并释放已取得的锁。
-文件同步只删除有效记录；纠正历史、遗忘和归档记录保留，其正文不会因同步重新生效。
+普通归档保留 Markdown 正文供历史回溯。Dreaming 去重归档时移除可准确定位的冗余 Markdown 块，影子索引保留归档条目。文件同步只删除有效记录；纠正历史、遗忘和归档记录保留，其正文不会因同步重新生效。既有归档记录不会触发批量文件重写。
 写失败沿用既有尽力补偿语义，不保证补偿本身一定成功。完整算子
 契约见 F08-document-memory.md（§2 MarkdownStore / §3 影子索引 / §4 写入路径分流 / 决策四写失败
 补偿）。**scope 原生隔离**：影子索引 `memory_unit` 表加 org/space/user/agent/session 五列

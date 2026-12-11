@@ -3,10 +3,17 @@
 
 import hashlib
 import re
+from collections import defaultdict
 from collections.abc import Callable
 
 from jiuwen_memory.common.errors import ConflictError, ValidationError
-from jiuwen_memory.common.type_def import CandidateGroup, MemoryUnit, Scope
+from jiuwen_memory.common.type_def import (
+    CandidateGroup,
+    MemoryUnit,
+    Scope,
+)
+from jiuwen_memory.common.type_def.scope import scoped_unit_key
+from jiuwen_memory.construction.evolver import EvolveResult
 from jiuwen_memory.construction.profile_merge import ProfileMerge
 from jiuwen_memory.storage.domain_store import DomainStore
 from jiuwen_memory.storage.markdown_impl import profile_document
@@ -20,9 +27,33 @@ def _revision(text: str | None) -> str:
 
 
 class UserProfileSummary:
-    def __init__(self, merger: ProfileMerge, store: DomainStore) -> None:
+    def __init__(
+        self, merger: ProfileMerge, store: DomainStore,
+    ) -> None:
         self._merger = merger
         self._store = store
+
+    def refresh_consolidated_groups(
+        self, scope: Scope, groups: list[CandidateGroup], result: EvolveResult,
+        authorize_inputs: Callable[[list[Scope]], list[Scope]], access: StorageAccessContext,
+    ) -> list[CandidateGroup]:
+        _, owner_scopes = self._store.profile_input_window(scope, 0, access=access)
+        by_scope = defaultdict(set)
+        for group in groups:
+            for unit in group.units:
+                by_scope[scoped_unit_key(unit.scope, "")[:-1]].add(unit.id)
+        for change in result.consolidation_changes:
+            for role in ("kept", "retired"):
+                ref = change[role]
+                bucket = Scope(**ref["scope"])
+                by_scope[scoped_unit_key(bucket, "")[:-1]].add(ref["unit_id"])
+        selected = []
+        for bucket in authorize_inputs(owner_scopes):
+            ids = by_scope.get(scoped_unit_key(bucket, "")[:-1])
+            if ids:
+                units = self._store.get(bucket, sorted(ids), access=access)
+                selected.append(CandidateGroup(bucket, units))
+        return selected
 
     def read(self, scope: Scope, access: StorageAccessContext) -> tuple[str, str]:
         text = self._store.profile_snapshot(scope, access=access)
@@ -36,7 +67,10 @@ class UserProfileSummary:
         if _revision(previous) != revision:
             raise ConflictError("user profile", profile_document.profile_id(scope))
         _, cursor = profile_document.unpack(previous)
-        text = profile_document.pack(body.replace("\r\n", "\n").replace("\r", "\n"), cursor)
+        text = profile_document.pack(
+            body.replace("\r\n", "\n").replace("\r", "\n"), cursor,
+            wide_inputs=profile_document.uses_wide_inputs(previous),
+        )
         if not self._store.publish_profile(scope, text, previous, access=access):
             raise ConflictError("user profile", profile_document.profile_id(scope))
         return profile_document.unpack(text)[0], _revision(text)
@@ -48,10 +82,16 @@ class UserProfileSummary:
         check_cancelled: Callable[[], None],
         access: StorageAccessContext,
         groups: list[CandidateGroup] | None = None,
+        *,
+        authorize_read: Callable[[MemoryUnit], bool] | None = None,
+        on_publish: Callable[[str], None] | None = None,
     ) -> str | None:
         previous = self._store.profile_snapshot(scope, access=access)
         body, start = profile_document.unpack(previous)
+        wide_inputs = profile_document.uses_wide_inputs(previous)
         if groups is None:
+            if not wide_inputs:
+                start = 0
             upper, scopes = self._store.profile_input_window(scope, start, access=access)
             if upper < start:
                 start = 0
@@ -65,23 +105,39 @@ class UserProfileSummary:
         batch: list[str] = []
         length = 0
         for unit in units:
-            for offset in range(0, len(unit.content), _BATCH_CHARS):
-                part = unit.content[offset:offset + _BATCH_CHARS]
+            if authorize_read is not None and not authorize_read(unit):
+                continue
+            withdrawn = profile_document.withdrawn(unit)
+            if withdrawn and not body:
+                continue
+            prefix = (
+                "[已失效的记忆，仅用于复核旧画像。若当前还有有效依据，保留对应描述。]"
+                if withdrawn else ""
+            )
+            chunk_size = _BATCH_CHARS - len(prefix)
+            for offset in range(0, len(unit.content), chunk_size):
+                part = prefix + unit.content[offset:offset + chunk_size]
                 if batch and length + len(part) > _BATCH_CHARS:
                     check_cancelled()
                     body = self._merge(body, batch)
                     batch, length = [], 0
                 batch.append(part)
                 length += len(part)
-        if not batch:
+        refresh_only = not batch
+        if refresh_only and not self._merger.needs_refresh(body):
             return profile_document.relative_path(scope) if previous is not None else None
         check_cancelled()
         body = self._merge(body, batch)
+        if refresh_only and self._merger.needs_refresh(body):
+            raise ValidationError("Profile model returned an invalid revised Markdown structure")
         check_cancelled()
-        text = profile_document.pack(body, upper)
+        text = profile_document.pack(body, upper, wide_inputs=groups is None or wide_inputs)
         if not self._store.publish_profile(scope, text, previous, access=access):
             raise ConflictError("user profile", profile_document.profile_id(scope))
-        return profile_document.relative_path(scope)
+        path = profile_document.relative_path(scope)
+        if on_publish is not None:
+            on_publish(path)
+        return path
 
     def _selected_inputs(
         self, scope: Scope, groups: list[CandidateGroup],
@@ -99,7 +155,7 @@ class UserProfileSummary:
                 self._store.security.authorize(access, bucket, StorageAction.GET, "memory_unit")
                 selected.extend(
                     unit for unit in group.units
-                    if unit.scope == bucket and profile_document.eligible(unit, filters)
+                    if unit.scope == bucket and profile_document.is_profile_change(unit, filters)
                 )
         return selected
 

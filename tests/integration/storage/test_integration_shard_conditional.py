@@ -14,12 +14,17 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 
-from jiuwen_memory.common.errors import ConflictError
+from jiuwen_memory.common._support import scope_segments
+from jiuwen_memory.common.errors import BackendError, ConflictError
 from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.storage.kv_impl.encrypted_kv_store import EncryptedKVStore
 from jiuwen_memory.storage.kv_impl.postgres_kv import PostgresKVStore
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
 from tests.integration.storage.fixtures import make_redis_test_store
@@ -108,6 +113,111 @@ def test_read_many_is_partial(store) -> None:
     store.create_if_absent(scope, "k1", b"v1")
     assert store.read_many(scope, ["k1", "missing"]) == {"k1": b"v1"}
     assert store.delete_if_value(scope, "k1", b"v1") is True
+
+
+@pytest.fixture
+def atomic_batch_keys(store):
+    first = Scope(org=f"batch-it-{uuid.uuid4().hex}", user="u1", session="a")
+    second = replace(first, session="b")
+    yield first, second
+    for scope in (first, second):
+        for key in ("shared", "repair"):
+            store.delete(scope, key)
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_atomic_batch_rolls_back_and_distinguishes_empty_from_absent(
+    store, atomic_batch_keys, privacy_crypto, encrypted,
+):
+    kv = EncryptedKVStore(store, privacy_crypto) if encrypted else store
+    first, second = atomic_batch_keys
+    kv.insert(first, "shared", b"")
+    kv.insert(second, "shared", b"other")
+    changes = [
+        (first, "shared", b"", b"merged"),
+        (second, "shared", None, b"wrong"),
+        (second, "repair", None, b"repair"),
+    ]
+    assert not kv.compare_and_swap_many(changes)
+    assert kv.get(first, "shared") == b""
+    assert kv.get(second, "shared") == b"other"
+    assert not kv.exists(second, "repair")
+    changes[1] = (second, "shared", b"other", b"archived")
+    assert kv.compare_and_swap_many(changes)
+    assert kv.get(first, "shared") == b"merged"
+    assert kv.get(second, "shared") == b"archived"
+    assert kv.get(second, "repair") == b"repair"
+    if encrypted:
+        assert store.get(second, "shared") != b"archived"
+
+
+def test_atomic_batch_treats_expired_keys_as_absent(store, atomic_batch_keys):
+    first, second = atomic_batch_keys
+    store.insert(first, "shared", b"old", ttl=0.03)
+    store.insert(second, "shared", b"current")
+    deadline = time.monotonic() + 3
+    while store.exists(first, "shared"):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert store.compare_and_swap_many([
+        (first, "shared", None, b"renewed"),
+        (second, "shared", b"current", b"replaced"),
+    ])
+    assert store.get(first, "shared") == b"renewed"
+    assert store.remaining_ttl(first, "shared") == 0.0
+    assert store.get(second, "shared") == b"replaced"
+
+
+def test_concurrent_atomic_batches_only_one_wins(store, atomic_batch_keys):
+    first, second = atomic_batch_keys
+    store.insert(first, "shared", b"old")
+    store.insert(second, "shared", b"old")
+    barrier = threading.Barrier(2)
+
+    def compete(scopes, value):
+        barrier.wait(timeout=5)
+        writes = [(scope, "shared", b"old", value) for scope in scopes]
+        return store.compare_and_swap_many(writes)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(compete, [first, second], b"a")
+        b = pool.submit(compete, [second, first], b"b")
+        assert sorted([a.result(timeout=10), b.result(timeout=10)]) == [False, True]
+    assert store.get(first, "shared") == store.get(second, "shared")
+    assert store.get(first, "shared") in {b"a", b"b"}
+
+
+def test_atomic_batch_write_exception_rolls_back(store, atomic_batch_keys):
+    first, second = atomic_batch_keys
+    store.insert(first, "shared", b"old")
+    if isinstance(store, PostgresKVStore):
+        store.insert(second, "shared", b"other")
+        # The test table is dedicated to this suite. Reject the second replacement in SQL.
+        execute = getattr(store, "_execute")
+        table = getattr(store, "_table_ref")
+        execute(
+            f"ALTER TABLE {table} ADD CONSTRAINT reject_batch_value "
+            "CHECK (value <> decode('72656a656374', 'hex'))",
+        )
+        try:
+            with pytest.raises(BackendError):
+                store.compare_and_swap_many([
+                    (first, "shared", b"old", b"new"),
+                    (second, "shared", b"other", b"reject"),
+                ])
+            assert store.get(second, "shared") == b"other"
+        finally:
+            execute(f"ALTER TABLE {table} DROP CONSTRAINT reject_batch_value")
+    else:
+        key = ":".join((*scope_segments(second), "shared"))
+        store.client.rpush(key, b"wrong type")
+        with pytest.raises(BackendError):
+            store.compare_and_swap_many([
+                (first, "shared", b"old", b"new"),
+                (second, "shared", None, b"reject"),
+            ])
+        assert store.client.lrange(key, 0, -1) == [b"wrong type"]
+    assert store.get(first, "shared") == b"old"
 
 
 def test_store_side_clock(store) -> None:

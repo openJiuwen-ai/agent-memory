@@ -28,6 +28,7 @@ _MAX_MASKED_MESSAGE_ROLE_LEN = 256
 _PRIVACY_PLACEHOLDER_RE = re.compile(r"\[JW-PRIVATE:[0-9a-f]{48}\]")
 NON_PROPAGATED_SYSTEM_METADATA_KEYS = frozenset(
     {
+        "dreaming_history",
         "infer",
         "procedural",
         "middle",
@@ -375,6 +376,8 @@ KERNEL_SYSTEM_METADATA_KEYS = frozenset(
     {
         # 调用级写入开关（F10）：由写入边界解释后剥离，绝不允许作为普通系统元数据落盘。
         "merge_extract",
+        "consolidation_sources",
+        "dreaming_history",
         "privacy_level",
         "privacy_rule_ids",
         "privacy_categories",
