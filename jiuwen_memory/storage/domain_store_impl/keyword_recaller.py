@@ -244,18 +244,26 @@ class KeywordRecaller(Recaller):
                 shards=shards,
                 limit=self._entity_list_limit(len(hashes)),
             ))
-            # Upgrades that change normalization leave pre-existing entity rows
-            # under the old strip+lower hash. Query that hash only for entities
-            # with no new-key row, so mixed indexes stay readable without
-            # double-counting an entity that already has a normalized row.
-            found_hashes = {record.entity_text_hash for record in entity_records}
-            legacy_hashes = {
-                hash_entity_text(EntityNormalizer.normalize_legacy(text))
-                for text in entity_texts
-                if hash_entity_text(EntityNormalizer.normalize(text)) not in found_hashes
-            }
-            legacy_hashes -= hashes
-            if legacy_hashes:
+        except PlaintextDataError:
+            raise
+        except Exception:
+            logger.warning("entity_expansion_lookup_failed space_id=%s", space_id, exc_info=True)
+            return []
+
+        # Upgrades that change normalization leave pre-existing entity rows
+        # under the old strip+lower hash. Query that hash only for entities
+        # with no new-key row, so mixed indexes stay readable without
+        # double-counting an entity that already has a normalized row. A
+        # failure here must not discard the new-key hits already collected.
+        found_hashes = {record.entity_text_hash for record in entity_records}
+        legacy_hashes = {
+            hash_entity_text(EntityNormalizer.normalize_legacy(text))
+            for text in entity_texts
+            if hash_entity_text(EntityNormalizer.normalize(text)) not in found_hashes
+        }
+        legacy_hashes -= hashes
+        if legacy_hashes:
+            try:
                 entity_records.extend(self._entity_store.find_by_entity_text_hash(
                     scope,
                     tuple(sorted(legacy_hashes)),
@@ -263,12 +271,12 @@ class KeywordRecaller(Recaller):
                     shards=shards,
                     limit=self._entity_list_limit(len(legacy_hashes)),
                 ))
-        except PlaintextDataError:
-            raise
-
-        except Exception:
-            logger.warning("entity_expansion_lookup_failed space_id=%s", space_id, exc_info=True)
-            return []
+            except PlaintextDataError:
+                raise
+            except Exception:
+                logger.warning(
+                    "entity_expansion_legacy_lookup_failed space_id=%s", space_id, exc_info=True
+                )
 
         # 聚合：unit_id → Σ idf(df_e)。df 用 EntityRecord.linked_memory_ids 全长
         # （实体固有属性，不因 batch1 命中浮动）。batch1 已命中 id 不扩展（MaxP 归并）。

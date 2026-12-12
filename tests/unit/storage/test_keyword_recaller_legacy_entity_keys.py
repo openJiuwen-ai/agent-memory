@@ -68,3 +68,56 @@ def test_entity_expansion_falls_back_to_legacy_hash(monkeypatch) -> None:
     assert store.queries[0] == (new_hash,)
     assert legacy_hash in store.queries[1]
     assert [unit.unit_id for unit in result] == ["u2"]
+
+
+class _NewHitLegacyFailureStore:
+    """New-key query succeeds; the legacy follow-up fails."""
+
+    def __init__(self, new_hash: str, record: EntityRecord) -> None:
+        self.new_hash = new_hash
+        self.record = record
+
+    def find_by_entity_text_hash(self, _space_id, hashes, **_kwargs):
+        if self.new_hash in hashes:
+            return [self.record]
+        raise RuntimeError("legacy lookup timed out")
+
+
+def test_legacy_lookup_failure_keeps_the_new_key_hits(monkeypatch) -> None:
+    raw = "ＡＢＣ"
+    new_hash = hash_entity_text(EntityNormalizer.normalize(raw))
+    record = EntityRecord(
+        id="e-new",
+        space_id="space",
+        entity_text="abc",
+        entity_type="PROPER",
+        linked_memory_ids=("u2",),
+        filters=EntityStoreFilters(),
+        entity_text_hash=new_hash,
+    )
+    store = _NewHitLegacyFailureStore(new_hash, record)
+    recaller = object.__new__(KeywordRecaller)
+    monkeypatch.setattr(recaller, "_layer", "l2", raising=False)
+    monkeypatch.setattr(recaller, "_entity_store", store, raising=False)
+    monkeypatch.setattr(recaller, "_kv", object(), raising=False)
+
+    monkeypatch.setattr(
+        keyword_recaller, "load_units", lambda *_args: [SimpleNamespace(id="u2")]
+    )
+    monkeypatch.setattr(keyword_recaller, "is_retrieval_candidate", lambda *_args, **_kwargs: True)
+    query = SimpleNamespace(
+        as_of=None,
+        time_from=None,
+        time_to=None,
+        scalar_filters=None,
+        include_archived=False,
+        extensions={},
+    )
+    result = getattr(recaller, "_expand_by_entities")(
+        Scope(user="alice"),
+        query,
+        [SimpleNamespace(metadata={"entities": [raw]})],
+        [ScoredUnit(unit_id="u1", score=1.0)],
+    )
+
+    assert [unit.unit_id for unit in result] == ["u2"]

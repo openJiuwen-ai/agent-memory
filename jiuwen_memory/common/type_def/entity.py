@@ -40,6 +40,9 @@ class EntityMention:
     entity_type: str
     display_name: str
     normalized_name: str
+    # Surface forms collapsed into this mention (same new key, different old
+    # keys); used only to look up pre-NFKC entity rows.
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

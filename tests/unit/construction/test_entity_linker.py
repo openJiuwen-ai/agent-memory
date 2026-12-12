@@ -326,6 +326,67 @@ def test_link_reuses_a_record_written_with_the_legacy_hash(
     assert set(records[0].linked_memory_ids) == {"m1", "m2", "u3"}
 
 
+@pytest.mark.parametrize("variants", [
+    ("ＡＢＣ", "ⓐⓑⓒ"),
+    ("ⓐⓑⓒ", "ＡＢＣ"),
+])
+def test_link_checks_every_legacy_variant_in_the_batch(
+    store: InMemoryEntityStore, variants: tuple[str, str],
+) -> None:
+    """同批两个写法映射到同一新 key，但旧 key 不同；输入顺序不能决定能否复用旧记录。"""
+    linker = _linker(store)
+    unit = _make_unit("u3", "x", entities=list(variants))
+    space_id = space_id_from_scope(unit.scope)
+    legacy_hash = hash_entity_text(EntityNormalizer.normalize_legacy(variants[1]))
+    assert legacy_hash != hash_entity_text(EntityNormalizer.normalize(variants[1]))
+    old = EntityRecord(
+        id="old-circled",
+        space_id=space_id,
+        entity_text=variants[1],
+        entity_type="PROPER",
+        linked_memory_ids=("m1",),
+        filters=EntityStoreFilters.from_scope(unit.scope),
+        entity_text_hash=legacy_hash,
+    )
+    store.execute_operations(
+        unit.scope,
+        [EntityOperation(type=EntityOpType.INSERT, record=old)],
+    )
+
+    result = linker.link_memories([unit])
+
+    assert result.inserted_count == 0
+    assert result.updated_count == 1
+    assert len(store.records(space_id)) == 1
+    assert set(store.records(space_id)[0].linked_memory_ids) == {"m1", "u3"}
+
+
+def test_cross_spelling_still_needs_a_rebuild(store: InMemoryEntityStore) -> None:
+    """已知边界：旧行 Straße 的旧 key 无法从新文本 STRASSE 反推，必须重建/回填。"""
+    linker = _linker(store)
+    old_unit = _make_unit("old", "x", entities=["Straße"])
+    space_id = space_id_from_scope(old_unit.scope)
+    old_hash = hash_entity_text(EntityNormalizer.normalize_legacy("Straße"))
+    old = EntityRecord(
+        id="old-strasse",
+        space_id=space_id,
+        entity_text="Straße",
+        entity_type="PROPER",
+        linked_memory_ids=("m1",),
+        filters=EntityStoreFilters.from_scope(old_unit.scope),
+        entity_text_hash=old_hash,
+    )
+    store.execute_operations(
+        old_unit.scope,
+        [EntityOperation(type=EntityOpType.INSERT, record=old)],
+    )
+
+    result = linker.link_memories([_make_unit("u3", "x", entities=["STRASSE"])])
+
+    assert result.inserted_count == 1
+    assert len(store.records(space_id)) == 2
+
+
 def test_link_hash_match_skips_already_linked_id(store: InMemoryEntityStore) -> None:
     # 同一 unit.id 重复 link 同一实体 → 不产生 LINK op（ids_to_add 为空）
     linker = _linker(store)

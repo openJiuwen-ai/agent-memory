@@ -53,6 +53,8 @@
 
 **旧键兼容**：升级前写入的行仍用 `normalize_legacy` 的 hash。写入侧在新 key 未命中时按 legacy hash 补查一次，命中就把本次 memory LINK 到旧 `EntityRecord`，避免同一实体分裂成两条；召回侧同样先查新 key，某个实体没有新 key 命中时才补查 legacy hash。两个兜底都只对未命中的实体发查询；全新部署会多一次通常为空的 legacy 查询，这是兼容旧行的成本。
 
+**兼容范围**：旧键必须能从当前文本推导出来。`Straße → strasse` 这种旧行键为 `straße`，而新写法 `STRASSE` 推导出的旧键仍是 `strasse`，无法命中旧行；这类跨写法/大面积归一化差异需要索引回填或重建，不能靠本 PR 的在线兜底自动修复。同批多个写法归一为同一新 key 时，写入侧保留全部 surface form 的 legacy hash，结果不依赖输入顺序。
+
 ### 两级归并（`EntityLinkService`）
 
 [`entity_index_builder.py`](../../../jiuwen_memory/construction/index_builder_impl/entity_index_builder.py) 的 `EntityLinkService.link_memories(units)` 是 sync 调用（配合 IndexBuilder 契约），流程：
@@ -197,7 +199,7 @@ u4 通过 Bob 关联被扩展召回（fulltext 未命中 alice）。IDF 打分�
 
 ### 单元测试
 
-- `tests/unit/construction/test_entity_linker.py`（20）— hash 精确 / 旧键兜底 / 语义归并 / INSERT/LINK、`unlink_memory` 的 UNLINK_UPDATE/DELETE 分类与跨 user 隔离、partial failure、分组隔离、准入过滤、查询失败不降级 INSERT、build 失败可见不阻断。
+- `tests/unit/construction/test_entity_linker.py`（23）— hash 精确 / 旧键兜底 / 语义归并 / INSERT/LINK、`unlink_memory` 的 UNLINK_UPDATE/DELETE 分类与跨 user 隔离、partial failure、分组隔离、准入过滤、查询失败不降级 INSERT、build 失败可见不阻断。
 - `tests/unit/construction/test_hybrid_entity_wiring.py`（5）— `HybridIndexBuilder` 组合 `EntityLinkService` 的 build/update/remove 委托、降级、容错。
 - `tests/unit/retrieval/test_query_parser.py`（3）— `SimpleQueryParser` 不建议实体通道。
 - `tests/unit/retrieval/test_keyword_recaller_entity_e2e.py`（13）— 端到端：写入带 entities 的 unit → HybridIndexBuilder.build（fulltext L2 落盘 entities + entity_linker 建反向索引）→ KeywordRecaller.recall（batch1 fulltext + batch2 实体扩展 + IDF 打分 + MaxP 合并 + top_k 截断）。覆盖扩展召回关联 unit、batch1<3 fallback、无 entities 不扩展、去重、top_k 截断、batch1≥top_k 短路、IDF 抑制高频实体、点读量 ≤20、S04:40 过滤先于截断。
@@ -215,12 +217,13 @@ u4 通过 Bob 关联被扩展召回（fulltext 未命中 alice）。IDF 打分�
 | 点读减量 | `storage.get` 的 unit 数 ≤ `_ENTITY_EXPANSION_TOP_K=20` | ✅ |
 | entity store 查询失败（召回侧） | `_expand_by_entities` 捕获返空，batch 2 空，不中断 | ✅ |
 | entity store 查询失败（写入侧） | `_link_group` 整组 abort 计 failed，不降级 INSERT 造重复 | ✅ |
+| 旧键查询失败（召回侧） | 保留已命中的新键记录，legacy 失败只降级该次补充查询 | ✅ |
 | entity store 未注入 | `_expand_by_entities` 前置判断返空 | ✅ |
 | 写入侧 entity 失败 | `build` 不阻断 write，error 级别可见 + failed_count 对账 | ✅ |
 
 ## 已知遗留
 
-0. **已经分裂的旧实体不会自动合并**：旧键兼容只保证“旧行尚未被再次写入”时不再分裂；如果升级后已经产生新旧两条 `EntityRecord`，两条都会参与召回（IDF 各算一次）。当前没有自动合并/重建入口，需要回填或手工清理；新写入会继续 LINK 到能命中的那条。
+0. **跨写法需要回填/重建**：在线旧键兜底只能覆盖“当前文本的 legacy hash 仍指向旧行”的情况；`Straße → STRASSE` 这类旧键无法反推的写法会分裂，当前没有自动回填入口。已经分裂的旧实体也不会自动合并：旧键兼容只保证“旧行尚未被再次写入”时不再分裂；如果升级后已经产生新旧两条 `EntityRecord`，两条都会参与召回（IDF 各算一次）。当前没有自动合并/重建入口，需要回填或手工清理；新写入会继续 LINK 到能命中的那条。
 
 1. **`rebuild()` 仍 no-op**：`EntityIndexBuilder.rebuild()` 直接 return None——但这是**全栈惯例**：fulltext/vector/hybrid 的 `rebuild()` 都是 `return None`（注释"索引与真源同生命周期，无独立重建路径"），不是 entity 独有。补救路径：存储故障后重新写入累积自愈，或手动调 `link_memories`。
 
