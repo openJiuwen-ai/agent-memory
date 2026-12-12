@@ -41,9 +41,6 @@ def _longmemeval_args(config_file: Path, settings: dict[str, Any]) -> list[str]:
         config_file,
         str(settings.get("output_root", "outputs/longmemeval")),
     )
-    timestamp = datetime.now(UTC).astimezone().strftime("%Y%m%d-%H%M%S")
-    run_id = f"{timestamp}-{uuid4().hex[:8]}"
-    output_dir = Path(output_root) / run_id
     args = [
         "--data",
         _resolve_path(
@@ -52,14 +49,12 @@ def _longmemeval_args(config_file: Path, settings: dict[str, Any]) -> list[str]:
         ),
         "--config",
         _resolve_path(config_file, str(settings.get("memory_config", "longmemeval/config.yml"))),
-        "--output-dir",
-        str(output_dir),
+        "--output-root",
+        str(output_root),
         "--max-questions",
         str(settings.get("max_questions", 1)),
         "--scope-org",
         str(settings.get("scope_org", "longmemeval-0804")),
-        "--run-id",
-        run_id,
         "--granularity",
         str(settings.get("granularity", "dialogue_turn")),
         "--dialogue-turn-max-chars",
@@ -73,6 +68,10 @@ def _longmemeval_args(config_file: Path, settings: dict[str, Any]) -> list[str]:
         "--concurrency",
         str(settings.get("concurrency", 1)),
     ]
+    if settings.get("resume_from"):
+        args.extend(["--resume-from", _resolve_path(config_file, str(settings["resume_from"]))])
+    if not settings.get("checkpoint_enabled", True):
+        args.append("--no-checkpoint")
     question_ids = [str(value) for value in settings.get("question_ids", []) if str(value)]
     sample_indices = settings.get("sample_indices", [0])
     if question_ids:
@@ -81,18 +80,14 @@ def _longmemeval_args(config_file: Path, settings: dict[str, Any]) -> list[str]:
     elif sample_indices is not None:
         args.extend(["--samples", ",".join(str(value) for value in sample_indices)])
     args.append(
-        "--oracle-sessions"
-        if settings.get("oracle_sessions", True)
-        else "--no-oracle-sessions"
+        "--oracle-sessions" if settings.get("oracle_sessions", True) else "--no-oracle-sessions"
     )
     args.append("--infer" if settings.get("infer", True) else "--no-infer")
     if settings.get("cleanup_after_run", False):
         args.append("--cleanup-after-run")
     if settings.get("judge_strict", False):
         args.append("--judge-strict")
-    os.environ["LONGMEMEVAL_PROXY_RETRY_ATTEMPTS"] = str(
-        settings.get("proxy_retry_attempts", 4)
-    )
+    os.environ["LONGMEMEVAL_PROXY_RETRY_ATTEMPTS"] = str(settings.get("proxy_retry_attempts", 4))
     return args
 
 

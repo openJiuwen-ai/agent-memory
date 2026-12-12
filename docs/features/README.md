@@ -12,6 +12,7 @@
 | `F02` | [F02-packaging-unique-toplevel](F02-packaging-unique-toplevel.md) | whl 唯一顶层包名（src → jiuwen_memory） |
 | `F03` | [F03-mcp-surface](F03-mcp-surface.md) | MCP surface：MemoryAPI 的 Model Context Protocol 接入面 |
 | `F06` | [F06-coding-document-memory](F06-coding-document-memory.md) | Coding 场景接入文档记忆 |
+| `F07` | [F07-longmemeval-resume](F07-longmemeval-resume.md) | LongMemEval 并发、断点与失败隔离 |
 
 ## API / 接入面（`docs/features/api/`）
 

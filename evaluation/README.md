@@ -33,13 +33,14 @@ sh evaluation/run.sh
    校验代理；
 6. 执行完整写入、抽取、检索、回答和判分链路，将结果写入 `evaluation/outputs/`。
 
-每次启动都会生成唯一 `run_id`。LongMemEval 将它追加到 `scope_org`；LoCoMo 用它
+LongMemEval 每轮生成一次运行标识，默认同时用于 `run_id` 和 `scope_org` 的后缀。
+手动指定运行标签时，后端空间仍使用本轮自动生成的标识。LoCoMo 使用 `run_id`
 生成唯一 `SCOPE_TAG/scope_org`。因此即使复用本机已有的 Redis、Elasticsearch 和
 Milvus，重复运行也不会检索到上一轮留下的记忆。两个 runner 都通过官方
-`assemble_runtime()` 装配，并在 `finally` 中关闭进程内写入任务和线程资源。
+`assemble_runtime()` 装配，并在结束时关闭进程内写入任务和线程资源。
 
 后端数据与运行产物默认保留，方便后续 bad case 和 evidence 溯源。LongMemEval 将
-`run_id` 与完整 Scope 写入 `result.json`；LoCoMo 将它们写入 `run_meta.json`。
+`run_id` 与 `scope_org` 写入 `result.json`，LoCoMo 将运行信息写入 `run_meta.json`。
 一键脚本不会自动删除 Docker 卷。
 
 如已确认不再需要从后端复盘本轮数据，可在 `evaluation/config.yml` 中显式开启：
@@ -105,8 +106,8 @@ benchmark: locomo
 
 临时覆盖命令只运行 Python，不会自动拉起后端；正常本地测试优先使用 `run.ps1`。
 
-旧版根 README 曾使用 `evaluation/configs/e2e_smoke.yml`。该路径现作为兼容入口保留，
-但同样只运行 Python；从零端到端测试仍应使用 `run.ps1`。
+统一启动配置为 `evaluation/config.yml`。直接运行 LongMemEval 命令行时，默认数据文件为
+`evaluation/datasets/longmemeval/longmemeval_oracle.json`。其他文件请用 `--data` 指定。
 
 ## 四、mini 数据不是伪造样本
 
@@ -180,7 +181,80 @@ longmemeval:
   sample_indices: [0]    # mini 中只有下标 0
   max_questions: 1       # 0 表示不限制
   concurrency: 1
+  checkpoint_enabled: true
+  resume_from: null
 ```
+
+### LongMemEval 并发与续跑
+
+多题评测可将 `concurrency` 设为 4。每题检索成功后立即保存一份断点，所有检索结束后，
+每题完成全部 cutoff 的回答与判分再保存一份。只运行 IR 时无需 QA 断点。
+单题中断会重做该题未完成的阶段。判分中断后会重做该题的所有 cutoff。
+
+恢复时保留原数据和题目选择，将 `resume_from` 改为上一次的**运行目录**，例如
+`outputs/longmemeval/20261212-100000-a1b2c3d4e5f6`，相对 YAML 所在目录解析。
+按原方式执行 `sh evaluation/run.sh` 或 Windows 启动脚本。程序生成新的运行目录，
+把命中的断点也写入其中。未命中的检索使用新 scope，旧目录和后端数据保持原样。
+开启清理时，LongMemEval 只清理当前实例成功写入过的 scope。检索全部命中时，
+程序跳过清理（`cleanup.status=skipped`），也不会连接记忆后端。
+全新执行前把 `resume_from` 恢复为 `null`。
+
+已自行配置模型和存储时也可直接运行。以下示例需要完整数据集。
+
+```bash
+python -m evaluation.longmemeval.run --max-questions 48 --concurrency 4 --output-dir outputs/run-1
+python -m evaluation.longmemeval.run --max-questions 48 --concurrency 2 \
+  --resume-from outputs/run-1 --output-dir outputs/run-2
+```
+
+- 同一数据文件内的 `question_id` 必须唯一，即使只选取其中一题。重复时会在写入前报错。
+  `question_ids` 或多个 `--question-id` 中的重复题号只执行一次，保留首次出现顺序。
+  若选中题数超过 `max_questions`，运行前会报错。可提高上限或设为 0 以执行全部指定题目。
+- 可以调整并发度或题目顺序。更改题集、数据文件、抽取或检索参数会重做两阶段。
+  仅改判分模型、回答参数、提示词或 cutoff 会保留检索结果。
+- 即使上游地址相同，将记忆配置中的 `llm_base_url` 从 `${API_BASE}` 改为
+  `${JUDGE_BASE_URL}` 或直连地址，也会重新摄入、检索和判分。记忆配置引用的
+  代理变更实际模型、输出上限或思考设置时同样重跑。若使用内置嵌入代理，修改
+  `LONGMEMEVAL_EMBED_DIMENSION`（默认 1024）也会重跑检索和 QA。
+  仅更换代理监听端口不影响命中。
+- 内置聊天代理使用 `LONGMEMEVAL_CHAT_MODEL`。默认 QA 代理保留思考设置，回答和判分
+  均受 `LONGMEMEVAL_ANSWER_MAX_TOKENS` 限制。显式指定抽取代理会关闭思考，限额为
+  4096 tokens。切换代理角色或改变实际模型、有效限额会重新执行 QA。
+  `--judge-base-url` 使用 `localhost`、`127.0.0.1` 或 `[::1]` 指向同一内置代理时，
+  仅更换回环地址或代理监听端口不影响命中。重复的 cutoff 按首次出现顺序保留一次。
+- 断点包含问题、检索正文和判分记录，请按数据权限保管。可用 `--no-checkpoint`
+  或 `checkpoint_enabled: false` 禁用。禁用时无法使用续跑，仍需选择新的运行目录。
+  `--output-root` 指定运行目录的父目录，`--output-dir` 直接指定本轮目录并优先生效。
+  输出目录、`--json` 的父目录及审计目录均不能含有已有运行的清单或断点。
+  并行启动多轮评测时，各轮的输出、报告、单题审计和客户端审计须使用互不重叠的写入目录。
+  同一轮可共用目录。目录被占用时立即返回 2。进程退出后自动释放锁，请保留目录中的
+  `.longmemeval.lock` 及父目录下的 `.<目录名>.longmemeval.lock`。
+  报告、输出和审计目录都不能放在历史运行目录下。若本地代理端口已被其他服务占用，
+  入口会拒绝启动本轮评测。请检查占用端口的服务或调整代理端口。
+  模型工程可在 `checkpoints/` 旁使用独立的 `outputs/run-1/`，无需移动模型权重。
+- 启用判分时，直接入口可通过 `LME_CLIENT_API_AUDIT_PATH` 指定客户端调用记录文件，留空
+  则不记录。代理入口使用本轮输出目录下的 `client_api_audit.jsonl`。回答和判分共用启动时
+  确定的路径。续跑前请检查该路径，确保它位于历史运行目录之外。
+- 模型回答为空或只有空白字符时，跳过该次判分，本题不计入 QA 分母。续跑时保留
+  检索结果并重新执行该题全部 cutoff，包括已有断点含空回答的情况。
+  回答或判分被截断、思考标签未闭合或缺少独立的 yes/no 判分时也会重做 QA。
+  旧版 QA 断点未验证响应是否完整，升级后首次续跑会重做 QA。
+- 任一召回通道报错时，本题记为 `DegradedRetrievalError`，`failures[].channels` 列出
+  失败通道。本题不计分、不保存断点，恢复后续跑会重试。
+- 仅全新串行运行采集性能指标。内部存储调用耗时按实际检索路径采集，无法采集时省略
+  该项，保留端到端耗时及检索结果。
+- 单题时，支持去重前采集的抽取器会自动生成审计产物，
+  默认内存后端会跳过自动审计。显式 `--artifact-dir` 要求全新串行单题且抽取器支持采集。
+  默认审计目录为本轮目录下的 `artifacts/`。显式和默认审计目录均不能已有同名审计文件。
+  报告可与审计产物同目录，但不能与审计文件、清单或代理日志重名，冲突时启动前返回 2。
+  审计能力检查未通过时不会写入清单，可移除该参数后使用原输出目录重试。
+  审计写入失败时，`failures` 中的阶段为 `save_artifact`，检索结果和判分仍会保留。
+  续跑不会补写审计文件，如需完整审计请重新进行单题评测。并发与续跑不输出单题耗时。
+- 进程退出码 0 表示完整成功，1 表示执行、保存或清理有失败，2 表示输入不合法。
+  失败时先检查 `result.json` 的 `execution`、`failures` 及
+  `evaluation_protocol.cleanup`。判分服务错误会排除出 QA 分母，正常答错计 0 分。
+  `n_queries` 为检索成功数，`execution.completed` 为所有要求阶段均完成的题数。
+  逐题 `source_scope_org` 标识检索结果原本所在的空间。
 
 LoCoMo 可修改：
 
@@ -233,6 +307,8 @@ LongMemEval：
 
 ```text
 evaluation/outputs/longmemeval/<run_id>/result.json
+evaluation/outputs/longmemeval/<run_id>/manifest.json
+evaluation/outputs/longmemeval/<run_id>/checkpoints/{retrieval,qa}/
 evaluation/outputs/longmemeval/<run_id>/artifacts/
 evaluation/outputs/longmemeval/<run_id>/*_proxy.log
 evaluation/outputs/longmemeval/<run_id>/*_proxy_audit.jsonl
@@ -291,8 +367,7 @@ docker compose -f evaluation\environment\docker-compose.yml down --volumes
 
 需要提交：
 
-- `evaluation/__init__.py`、`evaluation/__main__.py`、`evaluation/config.yml`、
-  `evaluation/configs/e2e_smoke.yml`；
+- `evaluation/__init__.py`、`evaluation/__main__.py`、`evaluation/config.yml`；
 - `evaluation/longmemeval/` 与 `evaluation/locomo/` 中的独立 runner、Prompt、指标、
   代理和内核配置；
 - `evaluation/shared/`、`evaluation/environment/docker-compose.yml`、

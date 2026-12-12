@@ -7,12 +7,15 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 
 from jiuwen_memory.config.config import Config
 from jiuwen_memory.config.defaults import default_context
 
+from .checkpoint import CheckpointStore
 from .harness import EvalHarness
 from .types import CaseOutcome, Dataset, MetricResult, RunResult
 
@@ -45,22 +48,71 @@ class Runner:
         config: Config | None = None,
         concurrency: int = 1,
         artifact_dir: str | Path | None = None,
+        checkpoint: CheckpointStore | None = None,
+        *,
+        auto_artifacts: bool = False,
+        cleanup_after_run: bool = False,
     ) -> RunResult:
-        harness = EvalHarness(config=config, artifact_dir=artifact_dir)
-        try:
-            outcomes = harness.evaluate(dataset, concurrency=concurrency)
-        finally:
-            harness.close()
-        results: list[MetricResult] = []
-        for metric in self._metrics:
-            results.extend(metric(outcomes))
+        failures = checkpoint.errors.failures if checkpoint else []
+        queries = dataset.queries()
+        restored: dict[str, CaseOutcome] = {}
+        if checkpoint and checkpoint.source:
+            if artifact_dir:
+                raise ValueError("--artifact-dir cannot be combined with --resume-from")
+            for case in queries:
+                cached = checkpoint.load_retrieval(case)
+                if cached is not None:
+                    restored[case.query_id] = cached
+        with ExitStack() as runtime:
+            harness = None
+            if not restored or len(restored) < len(queries):
+                harness = EvalHarness(
+                    config=config,
+                    artifact_dir=artifact_dir,
+                    auto_artifacts=auto_artifacts,
+                    concurrency=concurrency,
+                    checkpoint=checkpoint,
+                )
+                runtime.callback(harness.close)
+
+            if checkpoint:
+                checkpoint.begin(restored.values())
+
+            if harness is None:
+                outcomes = list(restored.values())
+            else:
+                outcomes = harness.evaluate(dataset, restored=restored)
+                failures = harness.failures
+                if not cleanup_after_run:
+                    runtime.close()
+
+            results: list[MetricResult] = []
+            if outcomes:
+                for metric in self._metrics:
+                    results.extend(metric(outcomes))
+            cleanup = _cleanup(harness, cleanup_after_run)
         return RunResult(
-            dataset=getattr(dataset, "name", "dataset"),
+            dataset=dataset.name,
             n_queries=len(outcomes),
             metrics=results,
             per_case=outcomes,
+            cleanup=cleanup,
+            artifacts_enabled=harness is not None and harness.artifacts_enabled,
             config_summary=_summarize(config),
+            failures=sorted(failures, key=lambda f: (f["query_id"], f["stage"])),
         )
+
+
+def _cleanup(harness: EvalHarness | None, requested: bool) -> dict[str, str | int | bool]:
+    if not requested:
+        return {"requested": False, "status": "retained"}
+    if harness is None:
+        return {"requested": True, "status": "skipped", "scopes": 0, "memory_units": 0}
+    try:
+        return {"requested": True, "status": "purged", **harness.purge_run_data()}
+    except Exception as exc:
+        logging.getLogger(__name__).error("评测数据清理失败: %s", type(exc).__name__)
+        return {"requested": True, "status": "failed", "error_type": type(exc).__name__}
 
 
 def _summarize(config: Config | None) -> dict[str, str]:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -75,6 +76,7 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
+                    "instance_id": os.getenv("LONGMEMEVAL_PROXY_INSTANCE_ID"),
                     "backend": "openai-compatible-cloud-embedding",
                     "model": self.state.model,
                     "dimension": self.state.dimension,

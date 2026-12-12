@@ -2,7 +2,7 @@
 
 设计要点：
 - **逻辑 key vs 物理 id**：数据集用稳定的 ``key`` 标识每条语料；真实 ``unit_id``
-  在写入时由 ``MemoryAPI.write`` 返回后捕获。标准相关集以 ``key`` 表达，跑分前
+  在写入时由 ``MemoryAPI.add`` 返回后捕获。标准相关集以 ``key`` 表达，跑分前
   经 harness 的 ``key→unit_id`` 映射落到物理 id，再与召回结果比对。
 - **IR 与 QA 共用一套 case**：``relevant_keys`` 服务 IR 排序指标；``expected_answer``
   服务端到端 QA 指标。二者可并存，按注入的 metric 各取所需。
@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from jiuwen_memory.common.type_def import FilterClause, Scope
-from jiuwen_memory.retrieval.types import DisclosureLevel
+from jiuwen_memory.retrieval.types import DisclosureLevel, TrajectoryStep
 
 
 @dataclass
@@ -57,15 +57,15 @@ class CaseOutcome:
 
     query_id: str
     query_text: str
-    ranked_unit_ids: list[str]  # recall 返回的有序 unit_id
+    ranked_unit_ids: list[str]  # search 返回的有序 unit_id
     relevant_unit_ids: set[str]  # relevant_keys 经 key→id 映射后的物理 id 集
     contents: list[str]  # 返回项内容（QA 合成 / token 估算用）
-    context_dates: list[str]  # 与 contents 对齐的消息时间（旧版回退事件时间；ISO 8601）
-    trajectory: list[object]  # list[TrajectoryStep]：阶段耗时/候选数/降级
+    context_dates: list[str]  # 与 contents 对齐的消息时间（缺失时使用事件时间；ISO 8601）
+    trajectory: list[TrajectoryStep]  # list[TrajectoryStep]：阶段耗时/候选数/降级
     context_message_dates: list[str] = field(default_factory=list)  # PR197 t_message
     context_event_dates: list[str] = field(default_factory=list)  # PR197 t_event
     # Primary user-facing retrieval latency: wall time from immediately before
-    # the public MemoryAPI search/recall call until that call returns. It
+    # the public MemoryAPI search call until that call returns. It
     # excludes only evaluator-side temporal inspect plus Answer/Judge.
     memory_retrieval_e2e_wall_ms: float = 0.0
     # Internal diagnostic: the single PipelineRetriever -> storage.recall call.
@@ -75,6 +75,7 @@ class CaseOutcome:
     # Preserve the logical evidence-source boundary. One source may produce many
     # derived MemoryUnits, and source-level recall should count it only once.
     relevant_key_unit_ids: dict[str, list[str]] = field(default_factory=dict)
+    source_scope_org: str = ""
 
 
 @dataclass
@@ -95,6 +96,9 @@ class RunResult:
     metrics: list[MetricResult] = field(default_factory=list)
     per_case: list[CaseOutcome] = field(default_factory=list)
     config_summary: dict[str, str] = field(default_factory=dict)
+    failures: list[dict[str, str]] = field(default_factory=list)
+    cleanup: dict[str, str | int | bool] = field(default_factory=dict)
+    artifacts_enabled: bool = False
 
 
 class Dataset(ABC):

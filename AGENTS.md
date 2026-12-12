@@ -12,7 +12,7 @@
 ├── docs/               # 设计文档归档（design / specs / features）
 ├── jiuwen_memory_adapter/ # 外部 agent 插件适配（whl 独立顶层）
 ├── deploy/             # 部署配置（docker / local）
-├── evaluation/         # 评测框架（benchmark / metrics / smoke_test）
+├── evaluation/         # 评测框架（LongMemEval / LoCoMo / MemoryAgentBench）
 ├── examples/           # 使用示例与快速上手
 ├── scripts/            # 运行脚本（run-cli / run-server / run-mcp，见「环境与运行」）
 └── .claude/            # AI 辅助工具配置（rules / skills / settings）
@@ -63,6 +63,10 @@ docs/AGENTS.md                   ← 文档归档规约：文档目录结构、�
 - **Postgres schema**：`scripts/pg_schema.sql`（deploy 后端用）。
 
 ## 测试
+
+LongMemEval 一键入口与续跑用法见 [evaluation/README.md](evaluation/README.md)。
+断点属于评测编排，保持在 `evaluation/` 内。检索和 QA 通过稳定的 `query_id` 对齐，
+并发及恢复规则见[评测规约](docs/specs/S12-longmemeval-resume.md)。
 
 - 单测路径镜像源码：`jiuwen_memory/retrieval/retriever.py` → `tests/unit/retrieval/test_retriever.py`
 - 集成测试放 `tests/integration/<模块>/`，验证跨层链路。

@@ -18,7 +18,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import threading
 import time
 from collections.abc import Callable
@@ -45,6 +44,8 @@ class OpenAIChatOptions:
     max_tokens: int | None = None
     timeout: float = 60.0
     audit_category: str = ""
+    audit_path: Path | None = None
+
 
 GENERIC_PROMPT_PROFILE = "generic"
 LONGMEMEVAL_PROMPT_PROFILE = "mem0_longmemeval"
@@ -118,22 +119,18 @@ def _parse_correct(content: str) -> bool | None:
     return None
 
 
-def _parse_longmemeval_correct(content: str) -> bool | None:
+def parse_longmemeval_correct(content: str) -> bool | None:
     """Parse the Mem0/LongMemEval judge's final yes/no verdict."""
-    text = (content or "").strip().lower()
-    marker = "</judge_thinking>"
-    if marker in text:
-        text = text.rsplit(marker, 1)[1].strip()
+    text = content.strip().lower()
+    opening, closing = "<judge_thinking>", "</judge_thinking>"
+    if text.startswith(opening):
+        if text.count(opening) != 1 or text.count(closing) != 1:
+            return None
+        text = text.partition(closing)[2].strip()
     verdict = text.strip("`*_ .!?\t\n\r")
     if verdict == "yes":
         return True
     if verdict == "no":
-        return False
-    yes_match = re.search(r"\byes\b", text)
-    no_match = re.search(r"\bno\b", text)
-    if yes_match and not no_match:
-        return True
-    if no_match and not yes_match:
         return False
     return None
 
@@ -160,43 +157,51 @@ class LLMJudge:
     def records(self) -> list[dict[str, object]]:
         return list(self._records)
 
+    def set_records(self, records: list[dict]) -> None:
+        """Publish records in dataset order after the worker pool has joined."""
+        self._records = records
+
     def __call__(self, query: str, expected: str, contexts, meta=None) -> float:
         metadata = meta or {}
         primary_cutoff = int(metadata.get("answer_cutoff", len(contexts)))
         return self.score_cutoffs(query, expected, contexts, metadata)[primary_cutoff]
 
     def score_cutoffs(self, query: str, expected: str, contexts, meta=None) -> dict[int, float]:
-        """Generate and judge every requested cutoff while keeping one record per query."""
+        record = self.evaluate(query, expected, contexts, meta)
+        self._records.append(record)
+        return {int(k): v["score"] for k, v in record["cutoffs"].items()}
+
+    def evaluate(self, query: str, expected: str, contexts, meta=None) -> dict:
+        """Return one self-contained record without mutating the shared judge."""
         metadata = meta or {}
         primary_cutoff = int(metadata.get("answer_cutoff", len(contexts)))
         raw_cutoffs = str(metadata.get("answer_cutoffs", primary_cutoff))
         cutoffs = list(
-            dict.fromkeys(
-                int(value.strip())
-                for value in raw_cutoffs.split(",")
-                if value.strip()
-            )
+            dict.fromkeys(int(value.strip()) for value in raw_cutoffs.split(",") if value.strip())
         )
         if primary_cutoff not in cutoffs:
             cutoffs.insert(0, primary_cutoff)
 
         cutoff_records: dict[str, dict[str, object]] = {}
-        scores: dict[int, float] = {}
         for cutoff in cutoffs:
-            score, record = self._score_one(
+            record = self._score_one(
                 query,
                 expected,
                 contexts,
                 metadata,
                 cutoff,
             )
-            scores[cutoff] = score
             cutoff_records[str(cutoff)] = record
 
         primary_record = dict(cutoff_records[str(primary_cutoff)])
         primary_record["cutoffs"] = cutoff_records
-        self._records.append(primary_record)
-        return scores
+        return primary_record
+
+    def _answer(self, system: str, prompt: str) -> str:
+        answer = self._answer_chat(system, prompt).strip()
+        if not answer:
+            raise ValueError("Empty model answer")
+        return answer
 
     def _score_one(
         self,
@@ -205,7 +210,7 @@ class LLMJudge:
         contexts,
         metadata,
         answer_cutoff: int,
-    ) -> tuple[float, dict[str, object]]:
+    ) -> dict[str, object]:
         question_date = metadata.get("question_date", "")
         answer_contexts = contexts[:answer_cutoff]
         prompt_context_dates = []
@@ -222,27 +227,17 @@ class LLMJudge:
             answer_search_results = [
                 {
                     "memory": content,
-                    "created_at": (
-                        context_dates[idx] if idx < len(context_dates) else ""
-                    ),
-                    "message_at": (
-                        message_dates[idx] if idx < len(message_dates) else ""
-                    ),
+                    "created_at": (context_dates[idx] if idx < len(context_dates) else ""),
+                    "message_at": (message_dates[idx] if idx < len(message_dates) else ""),
                     "event_at": event_dates[idx] if idx < len(event_dates) else "",
                     "retrieval_rank": idx + 1,
                 }
                 for idx, content in enumerate(answer_contexts)
             ]
             answer_contexts = [item["memory"] for item in answer_search_results]
-            prompt_context_dates = [
-                item.get("created_at", "") for item in answer_search_results
-            ]
-            prompt_message_dates = [
-                item.get("message_at", "") for item in answer_search_results
-            ]
-            prompt_event_dates = [
-                item.get("event_at", "") for item in answer_search_results
-            ]
+            prompt_context_dates = [item.get("created_at", "") for item in answer_search_results]
+            prompt_message_dates = [item.get("message_at", "") for item in answer_search_results]
+            prompt_event_dates = [item.get("event_at", "") for item in answer_search_results]
             prompt_retrieval_ranks = [
                 item.get("retrieval_rank", 0) for item in answer_search_results
             ]
@@ -251,7 +246,7 @@ class LLMJudge:
                 search_results=answer_search_results,
                 question_date=question_date,
             )
-            answer = self._answer_chat("", answer_prompt).strip()
+            answer = self._answer("", answer_prompt)
             judge_prompt = get_longmemeval_judge_prompt(
                 question=query,
                 answer=expected,
@@ -259,22 +254,24 @@ class LLMJudge:
                 question_date=question_date,
             )
             verdict = self._judge_chat("", judge_prompt)
-            parsed = _parse_longmemeval_correct(verdict)
+            parsed = parse_longmemeval_correct(verdict)
         else:
             memories = (
                 "\n".join(f"- {content}" for content in answer_contexts)
                 or "(no memories retrieved)"
             )
-            answer = self._answer_chat(
+            answer = self._answer(
                 _ANSWER_SYS,
                 _answer_user(query, memories, question_date),
-            ).strip()
+            )
             verdict = self._judge_chat(
                 _JUDGE_SYS,
                 _judge_user(query, expected, answer, self._strict),
             )
             parsed = _parse_correct(verdict)
-        score = 1.0 if parsed else 0.0
+        if parsed is None:
+            raise ValueError("Unparseable judge verdict")
+        score = float(parsed)
         record = {
             "question": query,
             "query_id": metadata.get("query_id", ""),
@@ -296,7 +293,7 @@ class LLMJudge:
             "context_retrieval_ranks": prompt_retrieval_ranks,
             "context_order": "rrf_retrieval_order_after_cutoff",
         }
-        return score, record
+        return record
 
 
 def openai_chat(
@@ -313,8 +310,7 @@ def openai_chat(
 
     settings = options or OpenAIChatOptions()
     client = OpenAI(base_url=base_url, api_key=api_key)
-    audit_path_raw = os.getenv("LME_CLIENT_API_AUDIT_PATH", "").strip()
-    audit_path = Path(audit_path_raw) if audit_path_raw else None
+    audit_path = settings.audit_path
     audit_lock = threading.Lock()
 
     def _append_audit(row: dict[str, object]) -> None:
@@ -346,6 +342,8 @@ def openai_chat(
         )
         try:
             resp = client.chat.completions.create(**kwargs)
+            if resp.choices[0].finish_reason != "stop":
+                raise ValueError("Incomplete model response")
             content = resp.choices[0].message.content or ""
             usage = resp.usage.model_dump() if resp.usage is not None else {}
             _append_audit(

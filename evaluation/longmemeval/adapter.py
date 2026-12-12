@@ -30,17 +30,19 @@ schema（按 LongMemEval 官方字段解析）：
 - **隔离**：每个 sample 用独立 scope ``Scope(org=..., user=question_id)``——每道题
   只在自己的 haystack 内召回（per-sample 隔离，对应架构的 scope 原生隔离）。
 
-数据集需下载到 ``evaluation/benchmark/data/longmemeval_s_cleaned.json``
+数据集需下载到 ``evaluation/datasets/longmemeval/longmemeval_oracle.json``
 （https://github.com/xiaowu0162/LongMemEval ）；打分走端到端 QA（注入 LLM judge）。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal
 
 from evaluation.longmemeval.types import Dataset, MemorySeed, QueryCase
@@ -49,7 +51,6 @@ from jiuwen_memory.retrieval.types import DisclosureLevel
 
 _DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "datasets", "longmemeval")
 _DEFAULT_DATA = os.path.join(_DATA_DIR, "longmemeval_oracle.json")
-_LEGACY_DATA = os.path.join(_DATA_DIR, "longmemeval_s_cleaned.json")
 _DATE_FMT = "%Y/%m/%d (%a) %H:%M"  # 如 "2023/05/20 (Sat) 10:30"
 _GRANULARITIES = {"turn", "dialogue_turn", "session"}
 LONG_TURN_CONTEXT_KEY = "longmemeval_sentence_context"
@@ -93,6 +94,8 @@ class LongMemEvalDataset(Dataset):
         infer: bool = False,
         oracle_sessions: bool = False,
         dialogue_turn_max_chars: int = 4096,
+        *,
+        question_ids: Sequence[str] = (),
     ) -> None:
         if granularity not in _GRANULARITIES:
             raise ValueError(
@@ -125,42 +128,59 @@ class LongMemEvalDataset(Dataset):
                 "LongMemEval dialogue_turn_max_chars must be positive, "
                 f"got {dialogue_turn_max_chars}"
             )
-        self._path = self._resolve_path(path)
         self._scope_org = scope_org
         self._granularity = granularity
         self._top_k = top_k
         self._answer_cutoff = answer_cutoff
-        self._answer_cutoffs = normalized_cutoffs
+        self.answer_cutoffs = normalized_cutoffs
         self._infer = infer
         self._oracle_sessions = oracle_sessions
         self._dialogue_turn_max_chars = dialogue_turn_max_chars
         self._seeds: list[MemorySeed] = []
         self._queries: list[QueryCase] = []
-        if os.path.exists(self._path):
-            self._parse(self._path, samples, max_questions)
-
-    @staticmethod
-    def _resolve_path(path: str) -> str:
-        """Cleaned split is canonical; keep the old local filename as a compatibility fallback."""
-        if path == _DEFAULT_DATA and not os.path.exists(path) and os.path.exists(_LEGACY_DATA):
-            return _LEGACY_DATA
-        return path
+        self._parse(path, samples, question_ids, max_questions)
 
     # -- 解析 --------------------------------------------------------------- #
     def _parse(
         self,
         path: str,
         samples: Sequence[int] | None,
+        question_ids: Sequence[str],
         max_questions: int | None,
     ) -> None:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
+        raw = Path(path).read_bytes()
+        self.data_sha256 = hashlib.sha256(raw).hexdigest()
+        data = json.loads(raw.decode("utf-8"))
+        del raw
         if not isinstance(data, list):
             raise ValueError("LongMemEval root must be a JSON array")
 
-        indices = list(samples) if samples is not None else list(range(len(data)))
-        if max_questions is not None:
-            indices = indices[:max_questions]
+        # 断点以题号为键，过滤后再检查会漏掉不同下标的同名样本。
+        index_by_id: dict[str, int] = {}
+        for index, row in enumerate(data):
+            if isinstance(row, dict) and row.get("question_id") is not None:
+                qid = str(row["question_id"])
+                if qid in index_by_id:
+                    raise ValueError(f"duplicate LongMemEval question_id: {qid}")
+                index_by_id[qid] = index
+
+        if question_ids:
+            if samples is not None:
+                raise ValueError("samples and question_ids are mutually exclusive")
+            unique_ids = dict.fromkeys(question_ids)
+            missing = [qid for qid in unique_ids if qid not in index_by_id]
+            if missing:
+                raise ValueError("找不到 question_id: " + ", ".join(missing))
+            if max_questions is not None and len(unique_ids) > max_questions:
+                raise ValueError(
+                    f"指定了 {len(unique_ids)} 个题号，超过 max_questions={max_questions}，"
+                    "请提高上限或设为 0"
+                )
+            indices = [index_by_id[qid] for qid in unique_ids]
+        else:
+            indices = samples if samples is not None else range(len(data))
+            if max_questions is not None:
+                indices = indices[:max_questions]
         for idx in indices:
             if idx < 0 or idx >= len(data):
                 raise IndexError(f"LongMemEval sample index out of range: {idx}")
@@ -169,6 +189,8 @@ class LongMemEvalDataset(Dataset):
     def _parse_sample(self, sample: dict) -> None:
         if not isinstance(sample, dict):
             raise ValueError("LongMemEval sample must be a JSON object")
+        if sample.get("question_id") is None:
+            raise ValueError("LongMemEval sample requires question_id")
         qid = str(sample["question_id"])
         scope = Scope(org=self._scope_org, user=qid)
         sessions = sample.get("haystack_sessions", [])
@@ -315,7 +337,7 @@ class LongMemEvalDataset(Dataset):
                     "input_session_count": str(selected_session_count),
                     "haystack_session_count": str(len(sessions)),
                     "answer_cutoff": str(self._answer_cutoff),
-                    "answer_cutoffs": ",".join(str(cutoff) for cutoff in self._answer_cutoffs),
+                    "answer_cutoffs": ",".join(str(cutoff) for cutoff in self.answer_cutoffs),
                     "dialogue_turn_max_chars": str(self._dialogue_turn_max_chars),
                     "sentence_fallback_request_count": str(
                         sentence_fallback_request_count
@@ -517,18 +539,8 @@ class LongMemEvalDataset(Dataset):
         return metadata
 
     # -- Dataset 接口 ------------------------------------------------------- #
-    def _require_loaded(self) -> None:
-        if not self._seeds and not self._queries:
-            raise FileNotFoundError(
-                f"LongMemEval 数据缺失：{self._path}。从 "
-                "https://github.com/xiaowu0162/LongMemEval 下载 "
-                "longmemeval_s_cleaned.json 后重试。"
-            )
-
     def seeds(self) -> Sequence[MemorySeed]:
-        self._require_loaded()
         return self._seeds
 
     def queries(self) -> Sequence[QueryCase]:
-        self._require_loaded()
         return self._queries
