@@ -93,6 +93,8 @@ privacy_rule_ids / privacy_categories 诊断摘要，客户端不可赋值。私
 
 ## 行为铁律
 
+`scope_segments` 按系统分隔符处理反斜杠，保留 POSIX 域账号，所有平台都拒绝空字节及点路径段。
+
 视频 ASR 另支持 `asr.token_plan` 同步 DashScope 协议，复用本地音轨分段，段长最多 290 秒；
 JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统一返回视频相对时间。
 有转写文字但无有效时间戳必须失败，不伪造覆盖全段的时间。旧 OpenAI 默认 600 秒分段不变，

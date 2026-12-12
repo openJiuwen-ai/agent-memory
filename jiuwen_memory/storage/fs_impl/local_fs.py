@@ -59,7 +59,7 @@ class LocalFSStore(FSStore):
             raise HealthCheckError(f"storage root not a directory: {root}")
 
     def object_id(self, scope: Scope, key_or_ref: str, *, for_insert: bool = False) -> str:
-        base = self._resolved_root().joinpath(*scope_segments(scope)).resolve()
+        base = self._scope_base(scope)
         relative = self._path(scope, key_or_ref).relative_to(base)
         return os.path.normcase(str(relative)).replace(os.sep, "/")
 
@@ -132,11 +132,23 @@ class LocalFSStore(FSStore):
             root.mkdir(parents=True, exist_ok=True)
         return root
 
+    def _scope_base(self, scope: Scope) -> Path:
+        root = self._resolved_root()
+        segments = scope_segments(scope)
+        base = root.joinpath(*segments).resolve()
+        if base == root or root not in base.parents:
+            raise ValidationError(f"scope escapes storage root: {scope!r}")
+        if len(base.relative_to(root).parts) != len(segments):
+            raise ValidationError(f"scope collapses storage hierarchy: {scope!r}")
+        return base
+
     def _path(self, scope: Scope, ref: str) -> Path:
         """把 ``(scope, ref)`` 解析为 ``root`` 下的绝对路径，并阻断目录穿越。"""
-        base = self._resolved_root().joinpath(*scope_segments(scope))
+        if not isinstance(ref, str) or "\x00" in ref or Path(ref).is_absolute():
+            raise ValidationError(f"invalid ref: {ref!r}")
+        base = self._scope_base(scope)
         target = (base / ref).resolve()
-        if target != base and base.resolve() not in target.parents:
+        if target == base or base not in target.parents:
             raise ValidationError(f"ref escapes scope root: {ref!r}")
         return target
 

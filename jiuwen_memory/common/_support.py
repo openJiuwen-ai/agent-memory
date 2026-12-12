@@ -310,9 +310,25 @@ def scope_segments(scope: Scope) -> list[str]:
     """把 scope 渲染为定长五段（空维度用 ``_`` 占位），供 kv/fs/lock 做命名空间隔离。
 
     定长且占位可避免不同 scope 折叠到同一命名空间（如 ``org`` 空与 ``user`` 空
-    错位拼接）；各段把路径分隔符替换掉以防越界。
+    错位拼接）；拒绝空字节和 ``.`` / ``..`` 路径段；仅当反斜杠是系统路径分隔符时拒绝它，
+    其余 ``/`` 与 ``:`` 替换为 ``_``。
     """
-    return [(getattr(scope, dim) or "_").replace("/", "_").replace(":", "_") for dim in SCOPE_DIMS]
+    segments: list[str] = []
+    for dim in SCOPE_DIMS:
+        raw = getattr(scope, dim)
+        if not raw:
+            segments.append("_")
+            continue
+        if "\x00" in raw or ("\\" in raw and "\\" in (os.sep, os.altsep)):
+            raise ValidationError(
+                f"invalid scope {dim!r}: contains illegal path character {raw!r}"
+            )
+        if any(part.strip() in (".", "..") for part in raw.split("/")):
+            raise ValidationError(
+                f"invalid scope {dim!r}: dot path segment is not allowed: {raw!r}"
+            )
+        segments.append(raw.replace("/", "_").replace(":", "_"))
+    return segments
 
 
 @contextmanager
