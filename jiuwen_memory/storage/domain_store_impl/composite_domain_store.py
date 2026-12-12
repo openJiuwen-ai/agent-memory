@@ -1906,13 +1906,30 @@ class CompositeDomainStore(DomainStore):
             return [by_id[uid] for uid in unit_ids if uid in by_id]
         kv = self._kv()
         unique = list(dict.fromkeys(unit_ids))
-        try:
-            loaded = list(zip(unique, kv.mget(scope, [memory_key(uid) for uid in unique])))
-        except NotFoundError:
-            loaded = []
-            for unit_id in unique:
+        # 召回放宽 session 仅在调用方未给 session 时生效；显式 session 的检索
+        # 仍按五段精确回读，避免读到其他 session 的同 id 记录。
+        relax = relax_session and not scope.session
+        keys = [memory_key(uid) for uid in unique]
+        loaded: list[tuple[str, bytes]] = []
+        # 先走严格等值（同 session 的常见路径），失败再按需放 session 重读。
+        for relax_flag in ((False, True) if relax else (False,)):
+            try:
+                raws = (
+                    kv.mget(scope, keys, relax_session=True)
+                    if relax_flag
+                    else kv.mget(scope, keys)
+                )
+                loaded = list(zip(unique, raws, strict=True))
+                break
+            except NotFoundError:
+                loaded = []
+        if not loaded:
+            for unit_id, key in zip(unique, keys, strict=True):
                 try:
-                    loaded.append((unit_id, kv.get(scope, memory_key(unit_id))))
+                    if relax:
+                        loaded.append((unit_id, kv.mget(scope, [key], relax_session=True)[0]))
+                    else:
+                        loaded.append((unit_id, kv.get(scope, key)))
                 except NotFoundError:
                     continue
         by_id: dict[str, MemoryUnit] = {}

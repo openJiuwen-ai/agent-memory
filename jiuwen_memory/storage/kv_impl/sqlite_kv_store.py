@@ -339,21 +339,27 @@ class SQLiteKVStore(KVStore):
             raise NotFoundError("kv", key)
         return value
 
-    def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
+    def mget(
+        self, scope: Scope, keys: list[str], *, relax_session: bool = False
+    ) -> list[bytes]:
         # 一次 IN 查询召回命中 key → 按 keys 下标一一对应组装；任一缺失报
         # NotFoundError（与 get 一致）。与 list 同款「WHERE 过滤已过期行」语义；
         # 惰性删仍走单 key 的 _live_value/get。不去重：keys 透传。
+        # relax_session 仅检索物化侧使用：org/space/user/agent 四段严格等值，
+        # session 段不进 WHERE（与影子索引 get_units(relax_session=True) 同口径）。
         if not keys:
             return []
         placeholders = ",".join("?" for _ in keys)
         now = time.time()
+        session_pred = "" if relax_session else " AND session=?"
+        session_params: tuple[str, ...] = () if relax_session else (scope.session,)
         with self._lock:
             conn = self._ensure_conn()
             rows = conn.execute(
                 f'SELECT key, value FROM kv WHERE org=? AND space=? AND "user"=? '
-                "AND agent=? AND session=? AND key IN "
+                f"AND agent=?{session_pred} AND key IN "
                 f"({placeholders}) AND (expires_at IS NULL OR expires_at > ?)",
-                (scope.org, scope.space, scope.user, scope.agent, scope.session, *keys, now),
+                (scope.org, scope.space, scope.user, scope.agent, *session_params, *keys, now),
             ).fetchall()
         hits = {key: bytes(value) for key, value in rows}
         out: list[bytes] = []

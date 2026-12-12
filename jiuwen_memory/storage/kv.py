@@ -219,7 +219,9 @@ class KVStore(BaseStore):
         """读取 ``scope`` 下 ``key`` 的值；不存在时报缺失。"""
 
     @abstractmethod
-    def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
+    def mget(
+        self, scope: Scope, keys: list[str], *, relax_session: bool = False
+    ) -> list[bytes]:
         """批量读取 ``scope`` 下多个 ``key`` 的值。
 
         返回 ``list[bytes]`` 与 ``keys`` **按下标一一对应**；不去重，调用方可传重复
@@ -227,6 +229,12 @@ class KVStore(BaseStore):
         :meth:`get` 一致：任一 key 不存在即抛 :class:`~common.errors.NotFoundError`，
         不静默省略——批量点读不承担「索引↔真源短暂不一致」的兜底职责。省逐条 ``get``
         的接口往返是唯一目的；去重（如有需要）由调用方负责，不下沉到本接口。
+
+        ``relax_session=True`` **仅检索物化侧使用**：召回放宽了 session 等值
+        （org/space/user/agent 四段），真源回读须同口径放 session 等值，否则跨
+        session 命中的 unit 拉不到（见 ``CompositeDomainStore._get_units``）。其余
+        维度仍严格等值；点查/列表等用户态接口保持 ``False``。存储层若无法在不引入
+        新身份的前提下跨 session 读，可按后端能力实现或保持严格等值。
         """
 
     @abstractmethod

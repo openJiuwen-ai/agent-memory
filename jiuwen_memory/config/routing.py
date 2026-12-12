@@ -253,8 +253,10 @@ class RoutingKVStore(KVStore):
     def get(self, scope: Scope, key: str) -> bytes:
         return self._active_store().get(scope, key)
 
-    def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
-        return self._active_store().mget(scope, keys)
+    def mget(
+        self, scope: Scope, keys: list[str], *, relax_session: bool = False
+    ) -> list[bytes]:
+        return self._active_store().mget(scope, keys, relax_session=relax_session)
 
     def exists(self, scope: Scope, key: str) -> bool:
         return self._active_store().exists(scope, key)

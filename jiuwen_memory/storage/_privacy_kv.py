@@ -122,8 +122,8 @@ class PrivacyKVStore(KVStore):
     def get(self, scope, key):
         return self._delegate.get(scope, key)
 
-    def mget(self, scope, keys):
-        return self._delegate.mget(scope, keys)
+    def mget(self, scope, keys, *, relax_session=False):
+        return self._delegate.mget(scope, keys, relax_session=relax_session)
 
     def exists(self, scope, key):
         return self._delegate.exists(scope, key)

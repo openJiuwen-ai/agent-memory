@@ -134,9 +134,9 @@ class CountingKVStore(InMemoryKVStore):
         self.read_keys += 1
         return super().get(scope, key)
 
-    def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
+    def mget(self, scope: Scope, keys: list[str], **kwargs) -> list[bytes]:
         self.read_keys += len(keys)
-        return super().mget(scope, keys)
+        return super().mget(scope, keys, **kwargs)
 
 
 def _build_retriever(
