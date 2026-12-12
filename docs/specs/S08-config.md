@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-09 |
+| 最近一次修订日期 | 2026-12-12 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
@@ -428,7 +428,8 @@ ConfigSource
 | 类别 | 改值 key（优先） | 改选用 key（次选） |
 |---|---|---|
 | 能力开关 | `globals.vector_enabled`、`globals.graph_enabled`、`globals.rerank_enabled`、`globals.layers_index_enabled`、`globals.schema_enabled`、`globals.schema_temporal_enabled` | — |
-| prompt | `prompts.extract.<name>`、`prompts.consolidate.<name>`、`prompts.reflect.<name>` | — |
+| 动态策略提示词 | `prompts.extract.<name>`、`prompts.consolidate.<name>`、`prompts.reflect.<name>` | — |
+| 固定用途提示词 | `prompts.abstract.default`、`prompts.appraise.{feedback,outcome,attribute}`、`prompts.forget.{actions,advice,targets,retry}`（S05） | — |
 | Embedder | `embedder.model`、`embedder.api_key`、`embedder.base_url` | `embedder.active` |
 | LLM | `llm.model`、`llm.api_key`、`llm.base_url` | `llm.active` |
 | Reranker | `reranker.model`、`reranker.api_key`、`reranker.base_url` | `reranker.active` |

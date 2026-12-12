@@ -21,6 +21,12 @@ AgentEngine / CloudEngine 共用 `doc_mode_support.edit_document`：普通编辑
 
 ## 模块地图
 
+InMemoryEngine 限定个人对话入口。GroupedWriteMixin 消费原有分类或抽取请求返回的动作，
+跳过识别失败的来源并返回逐项错误。用户与助手共用原有批次，分段提交只消费已生成的候选。
+在遗忘指令处先提交前段，通过 `ingest_forget` 获取本次请求授权的 `ForgetAccess`。
+控制层筛选候选、调用 Evolver 选择目标、复核后通过回调删除，再通知 Evolver 处理来源原文。
+认证和授权由接口层回调完成。
+
 视频资源分类由 video_archive_impl/library.py 读取有效记忆初始值，人工覆盖只保存资源登记；分类与文字组合筛选先于计数分页。保存分类必须校验完整 Scope、写权限和成功且可编辑的解析状态。
 
 个人聚合辅助 `application/personal_memory.py` 在授权回调返回的完整条目集合上筛选来源、

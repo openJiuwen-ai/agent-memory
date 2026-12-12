@@ -26,6 +26,7 @@ from .hierarchy_composer import (
     HierarchyComposeResult,
     HierarchyIncrementalContext,
 )
+from .message_role import DialogueActions
 
 
 class EvolveMode(str, Enum):
@@ -131,6 +132,21 @@ class Evolver(ConstructionOperator):
     def structured_modalities(self) -> frozenset[Modality]:
         """Declare structured inputs supported by the EXTRACT path."""
         return frozenset()
+
+    def prepare_dialogue(
+        self, units: list[MemoryUnit], dialogue: DialogueActions,
+    ) -> Callable[[list[MemoryUnit]], GroupedExtractResult] | None:
+        """抽取一次，返回按来源分段提交的操作。未支持此协议的实现走原入口。"""
+        return None
+
+    def resolve_forget(
+        self, request: MemoryUnit, candidates: list[MemoryUnit],
+    ) -> list[str]:
+        """Select authorized targets without changing their lifecycle."""
+        return []
+
+    def forget_context(self, forgotten: list[MemoryUnit]) -> None:
+        """Exclude source messages of successfully forgotten units from future extraction."""
 
     def configure_retention(self, guard) -> None:
         """Inject a trusted reference guard; failure must prevent automatic cleanup."""

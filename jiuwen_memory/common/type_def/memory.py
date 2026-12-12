@@ -20,6 +20,8 @@ MetadataValueType = str | int | float | bool | None | list[str]
 # 对话消息发言人角色（F16）：标量字符串（开放取值，如 user/assistant/system/developer/tool
 # 或自定义角色）；无角色时不写键，且禁止传播至派生记忆与 UPDATE 合并结果。
 MESSAGE_ROLE_KEY = "message_role"
+# 只存在于近期原文的去重关联，供个人对话遗忘时退出抽取上下文。
+DIALOGUE_DUPLICATE_IDS = "_dialogue_duplicate_ids"
 # 系统自动写入的默认 t_valid（如 SUPERSEDE / 巩固 / 合并 / 文档编辑的当前 UTC 时钟，
 # 与 t_ingest 不等时用于标识该 t_valid 非用户显式业务起点）；不向派生传播，禁止外部伪造。
 SYSTEM_T_VALID_KEY = "t_valid_is_system_default"
@@ -33,6 +35,7 @@ NON_PROPAGATED_SYSTEM_METADATA_KEYS = frozenset(
         "procedural",
         "middle",
         MESSAGE_ROLE_KEY,
+        DIALOGUE_DUPLICATE_IDS,
         "role",
         "is_credential",
         SYSTEM_T_VALID_KEY,
@@ -377,6 +380,7 @@ KERNEL_SYSTEM_METADATA_KEYS = frozenset(
         # 调用级写入开关（F10）：由写入边界解释后剥离，绝不允许作为普通系统元数据落盘。
         "merge_extract",
         "consolidation_sources",
+        DIALOGUE_DUPLICATE_IDS,
         "dreaming_history",
         "privacy_level",
         "privacy_rule_ids",
