@@ -215,12 +215,14 @@ class KeywordRecaller(Recaller):
             return []
 
         # 收集 batch 1 候选记录里的所有 entities 明文，归一化+hash 去重。
+        entity_texts: list[str] = []
         hashes: set[str] = set()
         for rec in records:
             meta = getattr(rec, "metadata", None) or {}
             for entity_text in meta.get("entities") or []:
                 normalized = EntityNormalizer.normalize(entity_text)
                 if normalized:
+                    entity_texts.append(entity_text)
                     hashes.add(hash_entity_text(normalized))
         if not hashes:
             return []
@@ -235,18 +237,46 @@ class KeywordRecaller(Recaller):
                 "entity channel does not support shards narrowing"
             )
         try:
-            entity_records = self._entity_store.find_by_entity_text_hash(
+            entity_records = list(self._entity_store.find_by_entity_text_hash(
                 scope,
                 tuple(hashes),
                 filters=filters,
                 shards=shards,
                 limit=self._entity_list_limit(len(hashes)),
-            )
+            ))
         except PlaintextDataError:
             raise
         except Exception:
             logger.warning("entity_expansion_lookup_failed space_id=%s", space_id, exc_info=True)
             return []
+
+        # Upgrades that change normalization leave pre-existing entity rows
+        # under the old strip+lower hash. Query that hash only for entities
+        # with no new-key row, so mixed indexes stay readable without
+        # double-counting an entity that already has a normalized row. A
+        # failure here must not discard the new-key hits already collected.
+        found_hashes = {record.entity_text_hash for record in entity_records}
+        legacy_hashes = {
+            hash_entity_text(EntityNormalizer.normalize_legacy(text))
+            for text in entity_texts
+            if hash_entity_text(EntityNormalizer.normalize(text)) not in found_hashes
+        }
+        legacy_hashes -= hashes
+        if legacy_hashes:
+            try:
+                entity_records.extend(self._entity_store.find_by_entity_text_hash(
+                    scope,
+                    tuple(sorted(legacy_hashes)),
+                    filters=filters,
+                    shards=shards,
+                    limit=self._entity_list_limit(len(legacy_hashes)),
+                ))
+            except PlaintextDataError:
+                raise
+            except Exception:
+                logger.warning(
+                    "entity_expansion_legacy_lookup_failed space_id=%s", space_id, exc_info=True
+                )
 
         # 聚合：unit_id → Σ idf(df_e)。df 用 EntityRecord.linked_memory_ids 全长
         # （实体固有属性，不因 batch1 命中浮动）。batch1 已命中 id 不扩展（MaxP 归并）。

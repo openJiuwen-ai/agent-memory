@@ -171,22 +171,33 @@ class EntityLinkService:
             # LLM 抽取的实体：display_name=实体文本，normalized_name 走 normalizer
             # 归一化 + 去重，与 _to_mentions 同形态（entity_type 统一 PROPER——
             # LLM 抽的是专名级实体，spaCy 五路里的 NER/专名 span 也产 PROPER）
-            seen: set[tuple[str, str]] = set()
+            seen: dict[tuple[str, str], int] = {}
+            mentions: list[EntityMention] = []
             for ent_text in unit.entities:
                 normalized = EntityNormalizer.normalize(ent_text)
                 if not normalized:
                     continue
                 key = ("PROPER", normalized)
                 if key in seen:
+                    position = seen[key]
+                    mention = mentions[position]
+                    if ent_text not in mention.aliases:
+                        mentions[position] = EntityMention(
+                            entity_type=mention.entity_type,
+                            display_name=mention.display_name,
+                            normalized_name=mention.normalized_name,
+                            aliases=mention.aliases + (ent_text,),
+                        )
                     continue
-                seen.add(key)
-                extracted_by_unit[index].append(
+                seen[key] = len(mentions)
+                mentions.append(
                     EntityMention(
                         entity_type="PROPER",
                         display_name=ent_text,
                         normalized_name=normalized,
                     )
                 )
+            extracted_by_unit[index].extend(mentions)
 
         # 分组：按 (space_id, 隔离三元组)，同组共享一次 bulk 查询/写入
         grouped: dict[tuple[str, tuple], list[tuple[MemoryUnit, int]]] = defaultdict(list)
@@ -369,6 +380,7 @@ class EntityLinkService:
 
         # 归一化 + hash 聚合：同 hash 的不同 unit_id 合并到一个 set
         entities_by_key: dict[str, tuple[str, str, str, set[str]]] = {}
+        legacy_keys_by_key: dict[str, set[str]] = {}
         extracted_count = 0
         for unit, index in group:
             mentions = extracted_by_unit[index] if index < len(extracted_by_unit) else []
@@ -377,6 +389,11 @@ class EntityLinkService:
                 if not normalized:
                     continue
                 key = hash_entity_text(normalized)
+                for name in (mention.display_name, *mention.aliases):
+                    legacy_normalized = EntityNormalizer.normalize_legacy(name)
+                    legacy_key = hash_entity_text(legacy_normalized) if legacy_normalized else key
+                    if legacy_key != key:
+                        legacy_keys_by_key.setdefault(key, set()).add(legacy_key)
                 extracted_count += 1
                 if key not in entities_by_key:
                     entities_by_key[key] = (
@@ -414,6 +431,45 @@ class EntityLinkService:
                 extracted_count=extracted_count,
                 failed_count=len(entities_by_key),
             )
+
+        # 阶段1b: 升级前写入的实体仍用旧 normalize 的 key。新 key 未命中时，
+        # 用 legacy hash 补查一次；命中就把本次 unit LINK 到旧记录，避免同一
+        # 实体被写入成两条 EntityRecord。只在确有未命中的实体时发查询。
+        missing_keys = [key for key in entities_by_key if key not in existing_by_hash]
+        legacy_keys = sorted({
+            legacy_key
+            for key in missing_keys
+            for legacy_key in legacy_keys_by_key.get(key, ())
+        })
+        if legacy_keys:
+            try:
+                legacy_existing = self._entity_store.find_by_entity_text_hash(
+                    scope, tuple(legacy_keys),
+                    filters=filters, limit=self._list_limit,
+                )
+            except Exception as exc:
+                logger.error(
+                    "entity_legacy_lookup_failed space_id=%s entity_count=%d "
+                    "abort_group error_type=%s",
+                    redact_for_log(space_id),
+                    len(entities_by_key),
+                    type(exc).__name__,
+                    exc_info=True,
+                )
+                return EntityLinkResult(
+                    extracted_count=extracted_count,
+                    failed_count=len(entities_by_key),
+                )
+            legacy_by_hash = {
+                record.entity_text_hash: record
+                for record in legacy_existing if record.entity_text_hash
+            }
+            for key in missing_keys:
+                for legacy_key in legacy_keys_by_key.get(key, ()):
+                    legacy_match = legacy_by_hash.get(legacy_key)
+                    if legacy_match is not None:
+                        existing_by_hash[key] = legacy_match
+                        break
 
         # 读 + 分类（per-entity try/except，单条失败不中断全组）
         pending_ops: list[tuple[EntityOperation, str]] = []

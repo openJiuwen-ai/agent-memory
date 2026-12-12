@@ -1,4 +1,4 @@
-# F06 — 实体关联召回并入 fulltext L2（hash-only 归并）
+# F06 — 实体关联召回并入 fulltext L2（hash 精确 + 旧键兼容）
 
 > 本文描述实体关联记忆召回的**当前业务实现**。召回侧接口契约见 [`docs/specs/S04-retrieval.md`](../../specs/S04-retrieval.md)；写入侧归并规约见 [`docs/specs/S05-construction.md`](../../specs/S05-construction.md) 的 IndexBuilder 段。
 
@@ -6,20 +6,20 @@
 
 实体是记忆里比内容更稳定的锚点（人名、项目名、概念名）。实体关联召回的能力是：给定一条命中查询的记忆，把"和它引用同一实体的其它记忆"也召回进来——即按 `entity → linked_memory_ids` 反向索引反查。
 
-本链路**并进 `KeywordRecaller` 的 fulltext L2 召回内部**做"第二批扩展"，不单列召回通道；写入侧维护一张纯 `{entity_text_hash → linked_memory_ids}` 的倒排表，**hash 精确匹配归并，不存 embedding、不做向量语义归并**。整条链路由一个开关 `entity_enabled` 控制，默认关闭。
+本链路**并进 `KeywordRecaller` 的 fulltext L2 召回内部**做"第二批扩展"，不单列召回通道；写入侧维护一张 `{entity_text_hash → linked_memory_ids}` 的倒排表，**以 hash 精确匹配为主；hash 未命中时按后端能力做向量语义归并**，实体文档可带 embedding、但不存 `entity_text` 明文。整条链路由一个开关 `entity_enabled` 控制，默认关闭。
 
 ## 链路总览：一条链路、两个执行点、一个开关
 
 | 端 | 执行点 | 作用 | 开关 |
 |---|---|---|---|
-| 写入侧 | `HybridIndexBuilder` 组合 `EntityLinkService` → `find_by_entity_text_hash` / `execute_operations` | 随记忆写入维护「entity_text_hash → linked_memory_ids」倒排（hash 精确归并，无向量） | `entity_enabled` |
+| 写入侧 | `HybridIndexBuilder` 组合 `EntityLinkService` → `find_by_entity_text_hash` / `execute_operations` | 随记忆写入维护「entity_text_hash → linked_memory_ids」倒排（hash 精确优先，未命中可做向量归并） | `entity_enabled` |
 | 召回侧 | `KeywordRecaller._build` 经 `manager.entity(name)` 取 ENTITY 端口，`recall` 内部 `_expand_by_entities` | L2 batch 1 候选的 entities 反查拿到 batch 2 关联 unit，中位数锚定打分并入候选 | `entity_enabled` |
 
 `entity_enabled` 默认 **False**。关闭时：写入侧不建索引、召回侧 `KeywordRecaller` 不取 ENTITY 端口（`_expand_by_entities` 自动跳过）——两端一致降级。
 
 > **storage/F07 起装配收敛**：EntityStore 是 `StorageCapability` 第七席（ENTITY 端口），两侧统一经 `manager.entity(name)` 取，不再各自 `EntityStoreProducer.dep`。读写共享同一实例由 manager 保证，不再依赖「两端 params 各引用同一具名实例」的配置纪律；`entity_enabled=true` 但端口未装配时降级关闭并留日志（此前是完全静默）。
 
-> **默认 False 的理由**：实体反向索引是重依赖特性——需 ES entity 索引，且依赖上游在写入前把 `unit.entities` 明文抽好填充。默认关、显式开是更稳的工程姿态。开启时召回侧不对 query 做实体抽取、不拉模型；写入侧只消费 `unit.entities` 明文，为空的 unit 直接跳过不入实体索引。
+> **默认 False 的理由**：实体反向索引是重依赖特性——需 ES entity 索引，且依赖上游在写入前把 `unit.entities` 明文抽好填充。默认关、显式开是更稳的工程姿态。开启时召回侧不对 query 做实体抽取、不拉模型；写入侧只消费 `unit.entities` 明文，为空的 unit 直接跳过不入实体索引；hash 未命中的实体才可能调用 embedder 做语义归并。
 
 ### 开关配置
 
@@ -41,14 +41,19 @@
 
 [`fulltext_index_builder.py`](../../../jiuwen_memory/construction/index_builder_impl/fulltext_index_builder.py) 的 `_index_metadata` 在 L2 文档 metadata 里写入 `"entities": list(unit.entities)`（[fulltext_index_builder.py:34](../../../jiuwen_memory/construction/index_builder_impl/fulltext_index_builder.py#L34)）。这是召回侧扩展的种子来源——L2 召回命中某条记录后，从该记录 metadata 读出实体明文列表。
 
-**隐私边界**：entities 明文存在 fulltext 文档 metadata 里（fulltext 索引本就存 content 明文，无额外暴露）。entity **反向索引**（`EntityStore`）只存 `entity_text_hash` 不存明文（见「归一化与 hash」），两处隔离口径不同。
+**隐私边界**：entities 明文存在 fulltext 文档 metadata 里（fulltext 索引本就存 content 明文，无额外暴露）。entity **反向索引**（`EntityStore`）不存 `entity_text` 明文，只存 `entity_text_hash`；hash 未命中并做语义归并时，文档还会带该实体的 embedding（见「归一化与 hash」），两处隔离口径不同。
 
 ### 归一化与 hash：写入/召回两端对齐的命脉
 
-- `EntityNormalizer.normalize`：strip + lower + 空白折叠
+- `EntityNormalizer.normalize`：NFKC + casefold + strip + 空白折叠
+- `EntityNormalizer.normalize_legacy`：旧版 strip + lower + 空白折叠，只用于兼容升级前写入的实体行
 - `hash_entity_text(normalized)`：sha256，持久化到 entity 反向索引（ES store 泄露也不暴露实体文本明文），同时是倒排精确匹配 key
 
 **两端对齐**：写入侧 `EntityLinkService._link_group` 对 `unit.entities` 明文 `normalize → hash_entity_text` 建/查索引；召回侧 `KeywordRecaller._expand_by_entities` 对 L2 候选记录的 `metadata['entities']` 明文做**同一套** `normalize → hash_entity_text` 反查。任一端归一化规则偏移，hash 对不上，召回失效。两端都读的是明文（写入侧 `unit.entities` / 召回侧 `metadata['entities']`，同源），不存在抽取器口径分叉。
+
+**旧键兼容**：升级前写入的行仍用 `normalize_legacy` 的 hash。写入侧在新 key 未命中时按 legacy hash 补查一次，命中就把本次 memory LINK 到旧 `EntityRecord`，避免同一实体分裂成两条；召回侧同样先查新 key，某个实体没有新 key 命中时才补查 legacy hash。两个兜底都只对未命中的实体发查询；全新部署会多一次通常为空的 legacy 查询，这是兼容旧行的成本。
+
+**兼容范围**：旧键必须能从当前文本推导出来。`Straße → strasse` 这种旧行键为 `straße`，而新写法 `STRASSE` 推导出的旧键仍是 `strasse`，无法命中旧行；这类跨写法/大面积归一化差异需要索引回填或重建，不能靠本 PR 的在线兜底自动修复。同批多个写法归一为同一新 key 时，写入侧保留全部 surface form 的 legacy hash，结果不依赖输入顺序。
 
 ### 两级归并（`EntityLinkService`）
 
@@ -57,10 +62,11 @@
 1. **准入过滤**（`EntityIndexAdmissionPolicy.decide`）：只让 SEMANTIC / CORE / EPISODIC 三个 tier 进索引；WORKING / ARCHIVAL 跳过。
 2. **消费 unit.entities 明文**：`unit.entities` 非空时直接构造 `EntityMention`（type 统一 PROPER）；**为空则跳过该 unit，不入实体索引（无 NER 兜底，不调 extract_batch）**。
 3. **分组**：按 `(space_id, EntityStoreFilters.key())` 分组，同组共享一次 bulk 查询/写入。
-4. **两级归并**（[`_link_group`](../../../jiuwen_memory/construction/index_builder_impl/entity_index_builder.py#L263)）：
-   - **hash 精确**：`find_by_entity_text_hash` 按 hash term 查。
+4. **归并**（[`_link_group`](../../../jiuwen_memory/construction/index_builder_impl/entity_index_builder.py#L263)）：
+   - **hash 精确**：`find_by_entity_text_hash` 按新 hash term 查。
    - **命中 → LINK**：追加新 unit_id（去重已有）。
-   - **未命中 → INSERT**：直接当新实体建文档，不做向量归并。
+   - **旧键兜底**：新 key 未命中、且 legacy hash 不同时，按 legacy hash 补查；命中旧记录同样 LINK，不 INSERT 第二条。
+   - **仍未命中 → 语义归并 / INSERT**：按后端能力做向量语义归并；不可用或无匹配时直接当新实体建文档。
 5. **bulk 提交**：`execute_operations` 一次提交整组 INSERT/LINK，per-item 粒度返回（`EntityBatchResult`，partial failure 不抛异常）。
 
 ### 隔离：space_id routing + actor 单段 term
@@ -77,7 +83,8 @@ entity 索引的隔离维度：`space_id`（`space_id_from_scope`）走 ES routi
 2. **短路**：`batch1 ≥ top_k` 时跳过 batch 2——扩展打分 `anchor × boost`（boost ≤ cap = max/median）注定 ≤ batch 1 最高分，挤不进 top_k 高分区，反查 + 点读 + 过滤属无用功。
 3. **batch 2**（实体关联扩展，[`_expand_by_entities`](../../../jiuwen_memory/storage/domain_store_impl/keyword_recaller.py#L117)）：
    - 从 batch 1 records 的 `metadata['entities']` 收集所有明文 → `normalize → hash_entity_text` 去重得 hash 集合。
-   - `entity_store.find_by_entity_text_hash(space_id, hashes, filters, limit)` 反查 → 拿 `EntityRecord` 列表，取其 `linked_memory_ids`（**排除已在 batch 1 的 unit_id**，避免重复）。
+   - `entity_store.find_by_entity_text_hash(space_id, hashes, filters, limit)` 反查 → 拿 `EntityRecord` 列表；某个实体没有新 key 命中时，再按 `normalize_legacy` 的 hash 补查一次。
+   - 取其 `linked_memory_ids`（**排除已在 batch 1 的 unit_id**，避免重复）。
    - 聚合 `raw_contrib: unit_id → Σ idf(df_e)`，`df_e = len(er.linked_memory_ids)` 是该实体关联的记忆数（**真正的文档频率**，user-scope 内）。
 4. **中位数锚定打分**：
    - batch 1 命中数 ≥ 3：`anchor = median(batch1 scores)`。
@@ -192,7 +199,7 @@ u4 通过 Bob 关联被扩展召回（fulltext 未命中 alice）。IDF 打分�
 
 ### 单元测试
 
-- `tests/unit/construction/test_entity_linker.py`（18）— 两级归并（hash 精确 / INSERT/LINK）、`unlink_memory` 的 UNLINK_UPDATE/DELETE 分类与跨 user 隔离、partial failure、分组隔离、准入过滤、查询失败不降级 INSERT、build 失败可见不阻断。
+- `tests/unit/construction/test_entity_linker.py`（23）— hash 精确 / 旧键兜底 / 语义归并 / INSERT/LINK、`unlink_memory` 的 UNLINK_UPDATE/DELETE 分类与跨 user 隔离、partial failure、分组隔离、准入过滤、查询失败不降级 INSERT、build 失败可见不阻断。
 - `tests/unit/construction/test_hybrid_entity_wiring.py`（5）— `HybridIndexBuilder` 组合 `EntityLinkService` 的 build/update/remove 委托、降级、容错。
 - `tests/unit/retrieval/test_query_parser.py`（3）— `SimpleQueryParser` 不建议实体通道。
 - `tests/unit/retrieval/test_keyword_recaller_entity_e2e.py`（13）— 端到端：写入带 entities 的 unit → HybridIndexBuilder.build（fulltext L2 落盘 entities + entity_linker 建反向索引）→ KeywordRecaller.recall（batch1 fulltext + batch2 实体扩展 + IDF 打分 + MaxP 合并 + top_k 截断）。覆盖扩展召回关联 unit、batch1<3 fallback、无 entities 不扩展、去重、top_k 截断、batch1≥top_k 短路、IDF 抑制高频实体、点读量 ≤20、S04:40 过滤先于截断。
@@ -201,7 +208,7 @@ u4 通过 Bob 关联被扩展召回（fulltext 未命中 alice）。IDF 打分�
 
 | 场景 | 验证方式 | 结果 |
 |------|---------|------|
-| 写入/召回归一化对齐 | L2 候选 entities 与写入 entities 同源，normalize+hash 一致 | ✅ |
+| 写入/召回归一化对齐 | 两端同一套 NFKC + casefold + hash；旧行有 legacy 兜底 | ✅ |
 | `entity_enabled=false` 默认关 | KeywordRecaller 不取 ENTITY 端口，`_expand_by_entities` 跳过，退化为原 L2 召回 | ✅ |
 | 高频实体不淹没精确实体 | IDF 抑制：df=1000→idf≈0.145，df=1→1.44；低频实体关联记忆分 > 高频实体关联记忆分 | ✅ |
 | top_k 契约 | recall 末尾 `[:top_k]` 截断，batch1+batch2 合并后 ≤ top_k | ✅ |
@@ -210,10 +217,13 @@ u4 通过 Bob 关联被扩展召回（fulltext 未命中 alice）。IDF 打分�
 | 点读减量 | `storage.get` 的 unit 数 ≤ `_ENTITY_EXPANSION_TOP_K=20` | ✅ |
 | entity store 查询失败（召回侧） | `_expand_by_entities` 捕获返空，batch 2 空，不中断 | ✅ |
 | entity store 查询失败（写入侧） | `_link_group` 整组 abort 计 failed，不降级 INSERT 造重复 | ✅ |
+| 旧键查询失败（召回侧） | 保留已命中的新键记录，legacy 失败只降级该次补充查询 | ✅ |
 | entity store 未注入 | `_expand_by_entities` 前置判断返空 | ✅ |
 | 写入侧 entity 失败 | `build` 不阻断 write，error 级别可见 + failed_count 对账 | ✅ |
 
 ## 已知遗留
+
+0. **跨写法需要回填/重建**：在线旧键兜底只能覆盖“当前文本的 legacy hash 仍指向旧行”的情况；`Straße → STRASSE` 这类旧键无法反推的写法会分裂，当前没有自动回填入口。已经分裂的旧实体也不会自动合并：旧键兼容只保证“旧行尚未被再次写入”时不再分裂；如果升级后已经产生新旧两条 `EntityRecord`，两条都会参与召回（IDF 各算一次）。当前没有自动合并/重建入口，需要回填或手工清理；新写入会继续 LINK 到能命中的那条。
 
 1. **`rebuild()` 仍 no-op**：`EntityIndexBuilder.rebuild()` 直接 return None——但这是**全栈惯例**：fulltext/vector/hybrid 的 `rebuild()` 都是 `return None`（注释"索引与真源同生命周期，无独立重建路径"），不是 entity 独有。补救路径：存储故障后重新写入累积自愈，或手动调 `link_memories`。
 
