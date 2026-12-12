@@ -37,12 +37,13 @@ def test_out_of_order_workers_are_bounded_and_context_is_preserved():
         assert identity.get() == "alice", "worker must inherit caller context"
         with lock:
             calls.append(tag)
+            # Workers can enter perceive out of order, including clip 5 before clip 3.
+            if len(calls) == 5:
+                window_full.set()
         if tag == "1":
             assert second_done.wait(3), "second clip must run before first completes"
         if tag == "2":
             second_done.set()
-        if tag == "5":
-            window_full.set()
         return tag
 
     pool = VideoPerceptionPool(2, perceive)
@@ -50,7 +51,8 @@ def test_out_of_order_workers_are_bounded_and_context_is_preserved():
         results = pool.ordered(segments(20))
         assert next(results)[1] == "1"
         assert window_full.wait(3), "visual workers must refill while event consumer is paused"
-        assert set(calls) == {"1", "2", "3", "4", "5"}, "lookahead must remain bounded"
+        with lock:
+            assert set(calls) == {"1", "2", "3", "4", "5"}, "lookahead must remain bounded"
         # A dynamically requested split shares the pool, without changing commit order.
         assert pool.perceive(0, 15, "1_a") == "1_a"
         assert [result for _, result in results] == [str(i) for i in range(2, 21)]

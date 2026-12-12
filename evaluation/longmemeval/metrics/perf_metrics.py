@@ -27,11 +27,7 @@ def perf_metrics():
 
     def _metric(outcomes: list[CaseOutcome]) -> list[MetricResult]:
         trajectory_stage_sums = [
-            sum(
-                getattr(step, "cost_ms", 0.0)
-                for step in outcome.trajectory
-                if getattr(step, "stage", "?") != "recall_wall"
-            )
+            sum(step.cost_ms for step in outcome.trajectory if step.stage != "recall_wall")
             for outcome in outcomes
             if outcome.trajectory
         ]
@@ -50,8 +46,8 @@ def perf_metrics():
         stage_counts: dict[str, int] = {}
         for outcome in outcomes:
             for step in outcome.trajectory:
-                stage = getattr(step, "stage", "?")
-                stage_totals[stage] = stage_totals.get(stage, 0.0) + getattr(step, "cost_ms", 0.0)
+                stage = step.stage
+                stage_totals[stage] = stage_totals.get(stage, 0.0) + step.cost_ms
                 stage_counts[stage] = stage_counts.get(stage, 0) + 1
         stage_avg = {
             f"{stage}_ms": stage_totals[stage] / stage_counts[stage] for stage in stage_totals

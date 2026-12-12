@@ -7,11 +7,12 @@ from typing import Any
 from .types import RunResult
 
 
-def to_json(run: RunResult) -> dict[str, Any]:
+def to_json(run: RunResult, *, include_timing: bool = True) -> dict[str, Any]:
     """机读结构：指标 + 装配摘要 + 逐 case 命中概览（不含正文，控制体积）。"""
     return {
         "dataset": run.dataset,
         "n_queries": run.n_queries,
+        "failures": run.failures,
         "config": run.config_summary,
         "metrics": {m.name: {"value": m.value, "detail": m.detail} for m in run.metrics},
         "cases": [
@@ -21,8 +22,19 @@ def to_json(run: RunResult) -> dict[str, Any]:
                 "relevant": sorted(c.relevant_unit_ids),
                 "relevant_key_units": c.relevant_key_unit_ids,
                 "n_returned": len(c.ranked_unit_ids),
-                "memory_retrieval_e2e_wall_ms": c.memory_retrieval_e2e_wall_ms,
-                "storage_recall_wall_ms": c.storage_recall_wall_ms,
+                "source_scope_org": c.source_scope_org,
+                **(
+                    {
+                        "memory_retrieval_e2e_wall_ms": c.memory_retrieval_e2e_wall_ms,
+                    }
+                    if include_timing
+                    else {}
+                ),
+                **(
+                    {"storage_recall_wall_ms": c.storage_recall_wall_ms}
+                    if include_timing and c.storage_recall_wall_ms > 0
+                    else {}
+                ),
             }
             for c in run.per_case
         ],

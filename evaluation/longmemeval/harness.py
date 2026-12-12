@@ -1,8 +1,8 @@
 """EvalHarness——用真实装配把数据集灌入并跑查询，产出可打分的原始观测。
 
-走 ``MemoryAPI`` 公共面（``write`` / ``recall``），因此评测的是「整体功能」而非
-检索层孤件：``write`` 经接入/构建/索引落库，``recall`` 经查询理解/多路召回/融合/
-披露返回。``key→unit_id`` 映射在写入时捕获（``write`` 返回本次创建的 ``MemoryUnit``），
+走 ``MemoryAPI`` 公共面（``add`` / ``search``），因此评测的是「整体功能」而非
+检索层孤件：``add`` 经接入/构建/索引落库，``search`` 经查询理解/多路召回/融合/
+披露返回。``key→unit_id`` 映射在写入时捕获（``add`` 返回本次创建的 ``MemoryUnit``），
 使数据集的逻辑相关集能映射到真实 ``unit_id`` 再与召回结果比对。
 
 每个 harness 持有一个正式的 ``MemoryRuntime``，评测结束后显式关闭。持久化后端的
@@ -11,9 +11,12 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from inspect import signature
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 from typing import Any
 
@@ -27,15 +30,21 @@ from jiuwen_memory.api import (
     build_dev_authenticator,
     new_request_context,
 )
-from jiuwen_memory.common.type_def import Context
+from jiuwen_memory.common.type_def import Context, Scope
+from jiuwen_memory.common.type_def.retrieval import RetrievalPipeline
 from jiuwen_memory.config.config import Config
 
-from .artifacts import sha256_file, to_jsonable, write_json
+from .artifacts import ArtifactPaths, sha256_file, to_jsonable, write_json
+from .checkpoint import CheckpointStore, DegradedRetrievalError, FailureLog
 from .no_source import assert_no_source, no_source_extraction
 from .types import CaseOutcome, Dataset, MemorySeed, QueryCase
 
 
-def _shared_evaluation_kv(api: Any) -> Any:
+class ArtifactUnavailableError(ValueError):
+    """当前抽取器不支持无损审计。"""
+
+
+def _shared_evaluation_kv(engine: Any) -> Any:
     """Return the KV already assembled into the API for the raw-source assertion.
 
     ``MemoryAPI.list`` intentionally excludes ``/messages/`` records, so this
@@ -43,7 +52,6 @@ def _shared_evaluation_kv(api: Any) -> Any:
     construct a second store: the returned object is the exact stateful dependency
     already shared by the official assembly topology.
     """
-    engine = getattr(api, "_engine", None)
     kv = getattr(engine, "_kv", None)
     if not callable(getattr(kv, "scan", None)):
         raise RuntimeError("Mem2.0 evaluation raw KV observation is unavailable")
@@ -57,7 +65,21 @@ class EvalHarness:
         self,
         config: Config | None = None,
         artifact_dir: str | Path | None = None,
+        *,
+        auto_artifacts: bool = False,
+        concurrency: int = 1,
+        checkpoint: CheckpointStore | None = None,
     ) -> None:
+        if concurrency <= 0:
+            raise ValueError("concurrency must be positive")
+        resuming = checkpoint is not None and checkpoint.source is not None
+        if artifact_dir and (concurrency > 1 or resuming):
+            raise ValueError("--artifact-dir requires a fresh serial run")
+        self._concurrency = concurrency
+        self._checkpoint = checkpoint
+        self._errors = checkpoint.errors if checkpoint else FailureLog()
+        self._written_scopes: dict[tuple[str, ...], Scope] = {}
+        self._write_lock = Lock()
         runtime = assemble_runtime(config=config)
         self._runtime: MemoryRuntime | None = runtime
         # 本地跨主体评测显式选择 ROOT，不依赖 DEV 缺省提权；数据集 scope 只作目标。
@@ -71,16 +93,24 @@ class EvalHarness:
         )
         try:
             self._api = runtime.api
-            self._kv = _shared_evaluation_kv(self._api)
-            self._key2ids: dict[str, list[str]] = {}
+            engine = getattr(self._api, "_engine", None)
+            self._kv = _shared_evaluation_kv(engine)
+            self._retriever = getattr(engine, "_retriever", None)
             self._artifact_dir = Path(artifact_dir) if artifact_dir else None
             self._pre_dedup_calls: list[dict] = []
             self._retrieval_audits: list[dict] = []
-            if self._artifact_dir is not None:
-                self._install_pre_dedup_capture()
+            if self._artifact_dir is not None and not self._install_pre_dedup_capture(engine):
+                if not auto_artifacts:
+                    raise ArtifactUnavailableError("--artifact-dir 需要抽取器支持去重前采集")
+                logging.getLogger(__name__).warning("当前抽取器不支持去重前采集，跳过自动审计")
+                self._artifact_dir = None
         except BaseException:
             self.close()
             raise
+
+    @property
+    def failures(self) -> list[dict[str, str]]:
+        return self._errors.failures
 
     def close(self) -> None:
         """Release resources owned by the official runtime exactly once."""
@@ -90,16 +120,15 @@ class EvalHarness:
         self._runtime = None
         runtime.close()
 
-    def purge_run_data(self, dataset: Dataset) -> dict[str, int]:
-        """Physically delete this run's memory units and derived indexes."""
-        scopes: dict[tuple[str, ...], Any] = {}
-        for seed in dataset.seeds():
-            scopes.setdefault(self._scope_key(seed.scope), seed.scope)
-        for case in dataset.queries():
-            scopes.setdefault(self._scope_key(case.scope), case.scope)
+    @property
+    def artifacts_enabled(self) -> bool:
+        return self._artifact_dir is not None
 
+    def purge_run_data(self) -> dict[str, int]:
+        """线程结束后仅清理此实例成功写过的 scope，不接受外部清理目标。"""
+        scopes = self._written_scopes.values()
         deleted_count = 0
-        for scope in scopes.values():
+        for scope in scopes:
             units = self._list_scope_units(scope)
             if units:
                 delete = self._api.delete
@@ -124,14 +153,15 @@ class EvalHarness:
         auth = self._authenticator.authenticate(Credentials(api_key="evaluation-root"))
         return {"security": new_request_context(auth, surface=Surface.INTERNAL)}
 
-    def _install_pre_dedup_capture(self) -> None:
+    def _install_pre_dedup_capture(self, engine: Any) -> bool:
         """Observe extractor output before Evolver dedup without changing it."""
-        engine = getattr(self._api, "_engine", None)
         evolver = getattr(engine, "_evolver", None)
         extractor = getattr(evolver, "_extractor", None)
         original_build_units = getattr(extractor, "_build_units", None)
-        if not callable(original_build_units):
-            raise RuntimeError("cannot install pre-dedup MemoryUnit capture")
+        try:
+            signature(original_build_units).bind([], [])
+        except (TypeError, ValueError):
+            return False
 
         def captured_build_units(candidates, source_units):
             memory_units = original_build_units(candidates, source_units)
@@ -145,92 +175,100 @@ class EvalHarness:
             )
             return memory_units
 
-        setattr(extractor, "_build_units", captured_build_units)
+        try:
+            setattr(extractor, "_build_units", captured_build_units)
+        except (AttributeError, TypeError):
+            return False
+        return True
 
-    def ingest(self, seeds: list[MemorySeed]) -> None:
+    def ingest(self, seeds: list[MemorySeed]) -> dict[str, list[str]]:
         """逐条写入语料，捕获每个数据集 key 对应的真实 unit_id（可为多条：规约/切分）。"""
-        add = getattr(self._api, "add", None) or getattr(self._api, "write")
-        metadata_arg = (
-            "system_metadata" if "system_metadata" in signature(add).parameters else "metadata"
-        )
+        key2ids = {}
         for seed in seeds:
-            kwargs = {
-                "tags": list(seed.tags),
-                "occurred_at": seed.occurred_at,
-                metadata_arg: dict(seed.metadata),
-            }
-            kwargs.update(self._security_kwargs(add, seed.scope))
-            units = add(
+            units = self._api.add(
                 seed.content,
                 seed.scope,
-                **kwargs,
+                tags=list(seed.tags),
+                occurred_at=seed.occurred_at,
+                system_metadata=dict(seed.metadata),
+                **self._security_kwargs(self._api.add, seed.scope),
             )
-            self._key2ids[seed.key] = [u.id for u in units]
+            # 后续写入或检索失败时，仍需保留此前已写入的 scope。
+            with self._write_lock:
+                self._written_scopes[self._scope_key(seed.scope)] = seed.scope
+            key2ids[seed.key] = [u.id for u in units]
 
-    def run_query(self, case: QueryCase) -> CaseOutcome:
-        """执行一次 recall，把相关性标注 key 映射为物理 id，连同轨迹打包为观测。"""
-        search = getattr(self._api, "search", None) or getattr(self._api, "recall")
-        search_security = self._security_kwargs(search, case.scope)
-        # Keep both boundaries explicit:
-        # - memory_retrieval_e2e_wall_ms wraps the public MemoryAPI search/recall
-        #   call that the benchmark client actually waits for;
-        # - storage_recall_wall_ms is an internal diagnostic for the single
-        #   storage-level multi-channel recall call.
-        # The public timer stops before the later inspect() calls used only to
-        # expose t_message/t_event to the evaluator.
-        engine = getattr(self._api, "_engine", None)
-        retriever = getattr(engine, "_retriever", None)
-        if retriever is None:
-            raise RuntimeError("cannot access retrieval internals for timing capture")
-        storage = retriever.storage
-        original_recall = storage.recall
-        recall_durations_ms: list[float] = []
-        storage_recall_outputs: list[object] = []
+        return key2ids
+
+    @contextmanager
+    def _capture_recall(self, enabled: bool):
+        """仅串行测量内部召回，线程池中的查询不得改写共享 storage。"""
+        calls = []
+        if not enabled:
+            yield calls
+            return
 
         def timed_recall(*args, **kwargs):
             started = perf_counter()
-            try:
-                output = original_recall(*args, **kwargs)
-                if self._artifact_dir is not None:
-                    storage_recall_outputs.append(to_jsonable(output))
-                return output
-            finally:
-                recall_durations_ms.append((perf_counter() - started) * 1000.0)
+            result = original(*args, **kwargs)
+            calls.append(((perf_counter() - started) * 1000.0, result))
+            return result
 
-        storage.recall = timed_recall
         try:
-            retrieval_started = perf_counter()
-            try:
-                result = search(
-                    case.text,
-                    Context(case.scope),
-                    **search_security,
-                    filters=list(case.filters) or None,
-                    as_of=case.as_of,
-                    top_k=case.top_k,
-                    disclosure=case.disclosure,
-                    with_trajectory=True,
-                )
-            finally:
-                memory_retrieval_e2e_wall_ms = (perf_counter() - retrieval_started) * 1000.0
+            storage = self._retriever.storage
+            preferred = getattr(storage, "preferred_retrieval_pipeline", None)
+            pipeline = preferred() if preferred else RetrievalPipeline.RECALL_GET_RANK
+            method = {
+                RetrievalPipeline.RECALL_GET_RANK: "recall",
+                RetrievalPipeline.RECALL_AND_GET_RANK: "recall_and_get",
+                RetrievalPipeline.RETRIEVE: "retrieve",
+            }[pipeline]
+            original = getattr(storage, method)
+            setattr(storage, method, timed_recall)
+        except Exception as exc:
+            # 仅隔离可选计时的安装错误，公开 search 的异常仍由调用方处理。
+            logging.getLogger(__name__).debug("跳过内部召回计时: %s", type(exc).__name__)
+            yield calls
+            return
+        try:
+            yield calls
         finally:
-            storage.recall = original_recall
-        if len(recall_durations_ms) != 1:
-            raise RuntimeError(
-                f"expected exactly one storage recall call, got {len(recall_durations_ms)}"
+            setattr(storage, method, original)
+
+    def run_query(
+        self, case: QueryCase, key2ids: dict[str, list[str]], *, collect_timing: bool
+    ) -> CaseOutcome:
+        """把本 scope 的相关性标注映射为物理 id，连同检索轨迹打包为观测。"""
+        search_security = self._security_kwargs(self._api.search, case.scope)
+        with self._capture_recall(collect_timing) as calls:
+            started = perf_counter()
+            result = self._api.search(
+                case.text,
+                Context(case.scope),
+                **search_security,
+                filters=list(case.filters) or None,
+                as_of=case.as_of,
+                top_k=case.top_k,
+                disclosure=case.disclosure,
+                with_trajectory=True,
             )
-        storage_recall_wall_ms = recall_durations_ms[0]
+            if result.errors:
+                raise DegradedRetrievalError({error.channel.value for error in result.errors})
+            memory_retrieval_e2e_wall_ms = (
+                (perf_counter() - started) * 1000 if collect_timing else 0
+            )
+        storage_recall_wall_ms = calls[0][0] if len(calls) == 1 else 0
         if self._artifact_dir is not None:
             self._retrieval_audits.append(
                 {
                     "query_id": case.query_id,
                     "query": case.text,
                     "memory_retrieval_e2e_wall_ms": memory_retrieval_e2e_wall_ms,
-                    "storage_recall_call_count": len(storage_recall_outputs),
+                    "storage_recall_call_count": len(calls),
                     "storage_recall_wall_ms": storage_recall_wall_ms,
-                    "storage_recall_output": storage_recall_outputs[0],
-                    "public_result_items": to_jsonable(result.items),
-                    "trajectory": to_jsonable(result.trajectory),
+                    "storage_recall_output": calls[0][1] if len(calls) == 1 else None,
+                    "public_result_items": result.items,
+                    "trajectory": result.trajectory,
                 }
             )
         unit_message_dates: dict[str, str] = {}
@@ -243,29 +281,28 @@ class EvalHarness:
                 **self._security_kwargs(self._api.inspect, case.scope),
             )
             for unit in units:
-                temporal = getattr(unit, "temporal", None)
-                message_at = getattr(temporal, "t_message", None)
-                event_at = getattr(temporal, "t_event", None)
+                message_at = unit.temporal.t_message
+                event_at = unit.temporal.t_event
                 unit_message_dates[unit.id] = message_at.isoformat() if message_at else ""
                 unit_event_dates[unit.id] = event_at.isoformat() if event_at else ""
         relevant_ids = set()
         relevant_key_unit_ids: dict[str, list[str]] = {}
         for key in case.relevant_keys:
-            unit_ids = list(self._key2ids.get(key, []))
+            unit_ids = list(key2ids.get(key, []))
             relevant_ids.update(unit_ids)
         source_keys = case.relevant_source_keys or {key: {key} for key in case.relevant_keys}
         for source_key, keys in source_keys.items():
             relevant_key_unit_ids[source_key] = [
-                unit_id for key in keys for unit_id in self._key2ids.get(key, [])
+                unit_id for key in keys for unit_id in key2ids.get(key, [])
             ]
         return CaseOutcome(
             query_id=case.query_id,
+            source_scope_org=case.scope.org,
             query_text=case.text,
             ranked_unit_ids=[item.unit_id for item in result.items],
             relevant_unit_ids=relevant_ids,
             contents=[item.content for item in result.items],
-            # ``context_dates`` remains the effective conversation date for
-            # older evaluators: latest t_message first, legacy t_event fallback.
+            # QA 提示词优先使用消息时间，缺失时采用事件时间。
             context_dates=[
                 unit_message_dates.get(item.unit_id, "") or unit_event_dates.get(item.unit_id, "")
                 for item in result.items
@@ -282,63 +319,94 @@ class EvalHarness:
             relevant_key_unit_ids=relevant_key_unit_ids,
         )
 
-    def evaluate(self, dataset: Dataset, concurrency: int = 1) -> list[CaseOutcome]:
-        """按 scope 隔离执行 write→recall；可并行不同 sample 的 scope。"""
+    def evaluate(
+        self,
+        dataset: Dataset,
+        concurrency: int | None = None,
+        *,
+        restored: dict[str, CaseOutcome] | None = None,
+    ) -> list[CaseOutcome]:
+        """按 scope 隔离执行 add→search；可并行不同 sample 的 scope。"""
+        if concurrency is None:
+            concurrency = self._concurrency
         if concurrency <= 0:
             raise ValueError(f"evaluation concurrency must be positive, got {concurrency}")
         seeds_by_scope: dict[tuple[str, ...], list[MemorySeed]] = {}
         cases_by_scope: dict[tuple[str, ...], list[tuple[int, QueryCase]]] = {}
         for seed in dataset.seeds():
             seeds_by_scope.setdefault(self._scope_key(seed.scope), []).append(seed)
+        indexed = []
         for index, case in enumerate(dataset.queries()):
+            if restored and case.query_id in restored:
+                indexed.append((index, restored[case.query_id]))
+                continue
             cases_by_scope.setdefault(self._scope_key(case.scope), []).append((index, case))
 
         jobs = [
             (seeds_by_scope.get(scope_key, []), indexed_cases)
             for scope_key, indexed_cases in cases_by_scope.items()
         ]
+        if self._artifact_dir is not None and concurrency > 1:
+            raise ValueError("--artifact-dir requires concurrency=1")
         if self._artifact_dir is not None and len(jobs) != 1:
             raise ValueError("--artifact-dir requires exactly one isolated sample scope")
+        if not jobs:
+            if indexed:
+                return [outcome for _, outcome in indexed]
+            raise ValueError("empty evaluation dataset")
+
+        def execute(job):
+            seeds, indexed_cases = job
+            try:
+                return self._evaluate_scope(
+                    seeds,
+                    indexed_cases,
+                    collect_timing=concurrency == 1
+                    and not (self._checkpoint and self._checkpoint.source),
+                )
+            except Exception as exc:
+                for _, case in indexed_cases:
+                    self._errors.fail("retrieval", case.query_id, exc)
+                return []
+
         with no_source_extraction():
             if concurrency == 1:
-                indexed_outcomes = [
-                    result
-                    for seeds, indexed_cases in jobs
-                    for result in self._evaluate_scope(seeds, indexed_cases)
-                ]
+                batches = [execute(job) for job in jobs]
             else:
-                indexed_outcomes = []
                 with ThreadPoolExecutor(
-                    max_workers=concurrency,
-                    thread_name_prefix="memory-eval",
-                ) as executor:
-                    futures = [
-                        executor.submit(self._evaluate_scope, seeds, indexed_cases)
-                        for seeds, indexed_cases in jobs
-                    ]
-                    for future in as_completed(futures):
-                        indexed_outcomes.extend(future.result())
-        return [outcome for _, outcome in sorted(indexed_outcomes, key=lambda item: item[0])]
+                    max_workers=concurrency, thread_name_prefix="memory-eval"
+                ) as pool:
+                    batches = list(pool.map(execute, jobs))
+        indexed.extend(pair for batch in batches for pair in batch)
+        return [outcome for _, outcome in sorted(indexed, key=lambda item: item[0])]
 
     def _evaluate_scope(
         self,
         seeds: list[MemorySeed],
         indexed_cases: list[tuple[int, QueryCase]],
+        *,
+        collect_timing: bool,
     ) -> list[tuple[int, CaseOutcome]]:
-        self.ingest(seeds)
+        key2ids = self.ingest(seeds)
         persisted_units = self._list_persisted_units(indexed_cases[0][1].scope)
         assert_no_source(
             self._kv,
             indexed_cases[0][1].scope,
             persisted_units,
         )
-        results = [(index, self.run_query(case)) for index, case in indexed_cases]
+        results = [
+            (index, self.run_query(case, key2ids, collect_timing=collect_timing))
+            for index, case in indexed_cases
+        ]
+        if self._checkpoint:
+            for _, outcome in results:
+                self._checkpoint.save_retrieval(outcome)
         if self._artifact_dir is not None:
-            self._write_scope_artifacts(
-                indexed_cases[0][1].scope,
-                [case.query_id for _, case in indexed_cases],
-                persisted_units,
-            )
+            case = indexed_cases[0][1]
+            with self._errors.saving("artifact", case.query_id):
+                self._write_scope_artifacts(
+                    case.scope, [item.query_id for _, item in indexed_cases], persisted_units
+                )
         return results
 
     def _list_persisted_units(self, scope) -> list[object]:
@@ -381,11 +449,9 @@ class EvalHarness:
             raise RuntimeError("artifact directory is required for artifact output")
         candidate_count = sum(len(call["candidates"]) for call in self._pre_dedup_calls)
         memory_unit_count = sum(len(call["memory_units"]) for call in self._pre_dedup_calls)
-        pre_dedup_path = self._artifact_dir / "pre_dedup_candidates.json"
-        persisted_path = self._artifact_dir / "persisted_memory_units.json"
-        retrieval_path = self._artifact_dir / "retrieval_audit.json"
+        paths = ArtifactPaths.in_directory(self._artifact_dir)
         write_json(
-            pre_dedup_path,
+            paths.pre_dedup,
             {
                 "schema_version": 1,
                 "capture_boundary": (
@@ -398,7 +464,7 @@ class EvalHarness:
             },
         )
         write_json(
-            persisted_path,
+            paths.persisted,
             {
                 "schema_version": 1,
                 "capture_boundary": "MemoryAPI.list after ingest and before query recall",
@@ -408,18 +474,18 @@ class EvalHarness:
             },
         )
         write_json(
-            retrieval_path,
+            paths.retrieval,
             {
                 "schema_version": 1,
                 "capture_boundary": (
-                    "single PipelineRetriever storage.recall output plus final public result"
+                    "single observed storage pipeline call (when available) and public result"
                 ),
                 "queries": self._retrieval_audits,
             },
         )
-        files = (pre_dedup_path, persisted_path, retrieval_path)
+        files = (paths.pre_dedup, paths.persisted, paths.retrieval)
         write_json(
-            self._artifact_dir / "artifact_manifest.json",
+            paths.manifest,
             {
                 "schema_version": 1,
                 "query_ids": query_ids,
@@ -440,22 +506,5 @@ class EvalHarness:
         )
 
     @staticmethod
-    def _scope_key(scope) -> tuple[str, ...]:
-        # Current Mem2.0 exposes ``space``; getattr keeps the evaluation overlay
-        # readable against older commits that did not yet have that field.
-        return (
-            scope.org,
-            getattr(scope, "space", ""),
-            scope.user,
-            scope.agent,
-            scope.session,
-        )
-
-
-def purge_run_data(dataset: Dataset, config: Config | None = None) -> dict[str, int]:
-    """Reassemble the official runtime and purge one completed evaluation run."""
-    harness = EvalHarness(config=config)
-    try:
-        return harness.purge_run_data(dataset)
-    finally:
-        harness.close()
+    def _scope_key(scope: Scope) -> tuple[str, ...]:
+        return scope.org, scope.space, scope.user, scope.agent, scope.session

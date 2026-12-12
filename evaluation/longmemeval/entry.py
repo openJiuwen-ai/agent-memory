@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
+import json
+import logging
 import os
 import subprocess
 import sys
@@ -9,33 +12,59 @@ import tempfile
 import time
 import urllib.request
 from contextlib import ExitStack
-from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from evaluation.longmemeval.runtime import Proxy, effective_max_tokens, resolve_proxy
 from evaluation.shared.env import EVALUATION_DIR, load_evaluation_env, require_env
 
-
-def _argument_value(argv: list[str], option: str) -> str | None:
-    try:
-        return argv[argv.index(option) + 1]
-    except (ValueError, IndexError):
-        return None
+if TYPE_CHECKING:
+    from evaluation.longmemeval.plan import RunPlan
 
 
-def _wait_ready(process: subprocess.Popen, port: int, log_path: Path) -> None:
+def _configure_judge(args: argparse.Namespace, qa: Proxy, proxies: dict[int, Proxy]) -> None:
+    """只对当前入口启动的聊天代理应用覆盖规则，外部端点保持原样。"""
+    url = qa.url if args.judge_base_url is None else args.judge_base_url
+    proxy = resolve_proxy(url, proxies)
+    if proxy is None or proxy.role == "embed":
+        return
+    args.judge_base_url = proxy.url
+    args.qa_route = proxy.role
+    args.disable_thinking_injection = proxy.disable_thinking
+    if args.judge_model != "":
+        args.judge_model = proxy.model
+    args.answer_max_tokens = effective_max_tokens(args.answer_max_tokens, proxy.max_output_tokens)
+    args.judge_max_tokens = effective_max_tokens(args.judge_max_tokens, proxy.max_output_tokens)
+
+
+class ProxyStartupError(RuntimeError):
+    """本轮代理未能正常接管监听端口。"""
+
+
+def _wait_ready(process: subprocess.Popen, port: int, log_path: Path, instance_id: str) -> None:
     deadline = time.monotonic() + 20.0
     url = f"http://127.0.0.1:{port}/health"
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            raise RuntimeError(f"GLM 代理启动失败，日志: {log_path}")
+            raise ProxyStartupError(f"代理启动失败，日志: {log_path}")
         try:
             with urllib.request.urlopen(url, timeout=1.0) as response:
-                if response.status == 200:
-                    return
+                payload = json.load(response)
+                if (
+                    response.status != 200
+                    or not isinstance(payload, dict)
+                    or payload.get("instance_id") != instance_id
+                ):
+                    raise ProxyStartupError(f"端口 {port} 的响应不属于本轮代理")
+                if process.poll() is not None:
+                    raise ProxyStartupError(f"代理启动期间退出，日志: {log_path}")
+                return
+        except ValueError as exc:
+            raise ProxyStartupError(f"端口 {port} 的代理健康响应无效") from exc
         except OSError:
             time.sleep(0.2)
-    raise RuntimeError(f"等待 GLM 代理超时，日志: {log_path}")
+    raise ProxyStartupError(f"等待代理超时，日志: {log_path}")
 
 
 def _stop(process: subprocess.Popen) -> None:
@@ -49,16 +78,29 @@ def _stop(process: subprocess.Popen) -> None:
         process.wait(timeout=5)
 
 
+def _start_proxy(
+    stack: ExitStack, command: list[str], port: int, log_path: Path
+) -> subprocess.Popen:
+    instance_id = uuid4().hex
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", "LONGMEMEVAL_PROXY_INSTANCE_ID": instance_id}
+    try:
+        log = stack.enter_context(log_path.open("w", encoding="utf-8"))
+        process = subprocess.Popen(
+            command, cwd=EVALUATION_DIR.parent, stdout=log, stderr=subprocess.STDOUT, env=env
+        )
+    except OSError as exc:
+        raise ProxyStartupError(f"无法启动端口 {port} 的代理，日志: {log_path}") from exc
+    stack.callback(_stop, process)
+    _wait_ready(process, port, log_path, instance_id)
+    return process
+
+
 def _proxy_command(
     *,
-    port: int,
+    proxy: Proxy,
     key_file: str,
-    upstream_url: str,
-    model: str,
     local_token: str,
-    output_dir: Path,
-    category: str,
-    disable_thinking: bool,
+    audit_path: Path,
 ) -> list[str]:
     concurrency = os.getenv("LONGMEMEVAL_CHAT_CONCURRENCY", "10")
     attempts = os.getenv("LONGMEMEVAL_PROXY_RETRY_ATTEMPTS", "4")
@@ -67,13 +109,13 @@ def _proxy_command(
         "-m",
         "evaluation.longmemeval.runtime.glm52_chat_proxy",
         "--port",
-        str(port),
+        str(proxy.port),
         "--upstream-base-url",
-        upstream_url,
+        proxy.upstream,
         "--upstream-api-key-file",
         key_file,
         "--upstream-model",
-        model,
+        proxy.model,
         "--local-token",
         local_token,
         "--timeout",
@@ -87,29 +129,33 @@ def _proxy_command(
         "--transient-retry-max-seconds",
         "15",
         "--audit-jsonl",
-        str(output_dir / f"{category}_proxy_audit.jsonl"),
+        str(audit_path),
+        "--max-output-tokens",
+        str(proxy.max_output_tokens),
     ]
-    if disable_thinking:
+    if proxy.disable_thinking:
         command.append("--disable-thinking")
-        command.extend(["--max-output-tokens", "4096"])
-    else:
-        command.extend(
-            [
-                "--max-output-tokens",
-                os.getenv("LONGMEMEVAL_ANSWER_MAX_TOKENS", "16384"),
-            ]
-        )
     return command
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = list(argv or [])
     load_evaluation_env()
-    if "-h" in args or "--help" in args:
-        from evaluation.longmemeval.run import main as run_main
+    from evaluation.longmemeval.run import prepare_run
 
-        return run_main(args)
+    plan = prepare_run(argv, with_proxies=True)
+    if plan is None:
+        return 2
+    try:
+        return _run_with_proxies(plan)
+    except ProxyStartupError as exc:
+        logging.getLogger(__name__).error("%s", exc)
+        return 1
 
+
+def _run_with_proxies(plan: RunPlan) -> int:
+    from evaluation.longmemeval.run import execute, reserve_output
+
+    args = plan.args
     required = require_env(
         "LONGMEMEVAL_CHAT_UPSTREAM_URL",
         "LONGMEMEVAL_CHAT_MODEL",
@@ -118,142 +164,105 @@ def main(argv: list[str] | None = None) -> int:
         "LONGMEMEVAL_EMBED_MODEL",
         "LONGMEMEVAL_EMBED_API_KEY",
     )
-    run_id = _argument_value(args, "--run-id")
-    if not run_id:
-        timestamp = datetime.now(UTC).astimezone().strftime("%Y%m%d-%H%M%S")
-        run_id = f"{timestamp}-{uuid4().hex[:8]}"
-        args.extend(["--run-id", run_id])
-    output_raw = _argument_value(args, "--output-dir")
-    if output_raw:
-        output_dir = Path(output_raw).resolve()
-    else:
-        output_dir = (
-            EVALUATION_DIR
-            / "outputs"
-            / "longmemeval"
-            / run_id
-        )
-        args.extend(["--output-dir", str(output_dir)])
-    output_dir.mkdir(parents=True, exist_ok=True)
 
-    extract_port = int(os.getenv("LONGMEMEVAL_EXTRACT_PROXY_PORT", "18938"))
-    qa_port = int(os.getenv("LONGMEMEVAL_QA_PROXY_PORT", "18939"))
-    embed_port = int(os.getenv("LONGMEMEVAL_EMBED_PROXY_PORT", "18937"))
+    upstream = required["LONGMEMEVAL_CHAT_UPSTREAM_URL"]
+    model = required["LONGMEMEVAL_CHAT_MODEL"]
+    extract = Proxy(
+        "extract",
+        int(os.getenv("LONGMEMEVAL_EXTRACT_PROXY_PORT", "18938")),
+        upstream,
+        model,
+        max_output_tokens=4096,
+        disable_thinking=True,
+    )
+    qa = Proxy(
+        "answer_judge",
+        int(os.getenv("LONGMEMEVAL_QA_PROXY_PORT", "18939")),
+        upstream,
+        model,
+        max_output_tokens=int(os.getenv("LONGMEMEVAL_ANSWER_MAX_TOKENS", "16384")),
+    )
+    try:
+        dimension = int(os.getenv("LONGMEMEVAL_EMBED_DIMENSION", "1024"))
+        if dimension < 1:
+            raise ValueError("LONGMEMEVAL_EMBED_DIMENSION 必须为正整数")
+        embed = Proxy(
+            "embed",
+            int(os.getenv("LONGMEMEVAL_EMBED_PROXY_PORT", "18937")),
+            required["LONGMEMEVAL_EMBED_UPSTREAM_URL"],
+            required["LONGMEMEVAL_EMBED_MODEL"],
+            dimension=dimension,
+        )
+        proxies = {proxy.port: proxy for proxy in (extract, qa, embed)}
+        if len(proxies) != 3:
+            raise ValueError("抽取、QA 和嵌入代理必须使用不同端口")
+        _configure_judge(args, qa, proxies)
+    except ValueError as exc:
+        logging.getLogger(__name__).error("%s", exc)
+        return 2
     local_token = os.getenv("LONGMEMEVAL_LOCAL_TOKEN", "mem2-local")
     key_values = [
-        value.strip()
-        for value in required["LONGMEMEVAL_CHAT_API_KEYS"].split(",")
-        if value.strip()
+        value.strip() for value in required["LONGMEMEVAL_CHAT_API_KEYS"].split(",") if value.strip()
     ]
     if not key_values:
         raise RuntimeError("LONGMEMEVAL_CHAT_API_KEYS 没有可用密钥")
 
-    secret_paths: list[str] = []
-    processes: list[subprocess.Popen] = []
-    log_stack = ExitStack()
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", prefix="mem2-longmemeval-", suffix=".keys", delete=False
-        ) as key_file:
-            key_file.write("\n".join(dict.fromkeys(key_values)) + "\n")
-            key_path = key_file.name
-            secret_paths.append(key_path)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            prefix="mem2-longmemeval-",
-            suffix=".embed-key",
-            delete=False,
-        ) as embed_key_file:
-            embed_key_file.write(required["LONGMEMEVAL_EMBED_API_KEY"] + "\n")
-            embed_key_path = embed_key_file.name
-            secret_paths.append(embed_key_path)
+    with tempfile.TemporaryDirectory(prefix="mem2-longmemeval-") as tmp, ExitStack() as stack:
+        if not reserve_output(plan, stack):
+            return 2
+        key_path = Path(tmp) / "chat.keys"
+        key_path.write_text("\n".join(dict.fromkeys(key_values)) + "\n", encoding="utf-8")
+        embed_key_path = Path(tmp) / "embed.key"
+        embed_key_path.write_text(required["LONGMEMEVAL_EMBED_API_KEY"] + "\n", encoding="utf-8")
 
-        embed_log_path = output_dir / "embed_proxy.log"
-        embed_log = log_stack.enter_context(
-            embed_log_path.open("w", encoding="utf-8")
-        )
-        embed_process = subprocess.Popen(
+        embed_process = _start_proxy(
+            stack,
             [
                 sys.executable,
                 "-m",
                 "evaluation.longmemeval.runtime.cloud_bge_proxy",
                 "--port",
-                str(embed_port),
+                str(embed.port),
                 "--upstream-url",
-                required["LONGMEMEVAL_EMBED_UPSTREAM_URL"],
+                embed.upstream,
                 "--api-key-file",
-                embed_key_path,
+                str(embed_key_path),
                 "--model",
-                required["LONGMEMEVAL_EMBED_MODEL"],
+                embed.model,
                 "--dimension",
-                os.getenv("LONGMEMEVAL_EMBED_DIMENSION", "1024"),
+                str(embed.dimension),
                 "--max-concurrency",
                 os.getenv("LONGMEMEVAL_EMBED_CONCURRENCY", "4"),
                 "--audit-jsonl",
-                str(output_dir / "embed_proxy_audit.jsonl"),
+                str(plan.proxy_audit("embed")),
             ],
-            cwd=EVALUATION_DIR.parent,
-            stdout=embed_log,
-            stderr=subprocess.STDOUT,
-            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+            embed.port,
+            plan.proxy_log("embed"),
         )
-        processes.append(embed_process)
-        _wait_ready(embed_process, embed_port, embed_log_path)
-
-        for category, port, disable_thinking in (
-            ("extract", extract_port, True),
-            ("answer_judge", qa_port, False),
-        ):
-            log_path = output_dir / f"{category}_proxy.log"
-            log_handle = log_stack.enter_context(
-                log_path.open("w", encoding="utf-8")
-            )
+        processes = [embed_process]
+        for proxy in (extract, qa):
             command = _proxy_command(
-                port=port,
-                key_file=key_path,
-                upstream_url=required["LONGMEMEVAL_CHAT_UPSTREAM_URL"],
-                model=required["LONGMEMEVAL_CHAT_MODEL"],
+                proxy=proxy,
+                key_file=str(key_path),
                 local_token=local_token,
-                output_dir=output_dir,
-                category=category,
-                disable_thinking=disable_thinking,
+                audit_path=plan.proxy_audit(proxy.role),
             )
-            process = subprocess.Popen(
-                command,
-                cwd=EVALUATION_DIR.parent,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                env={**os.environ, "PYTHONUNBUFFERED": "1"},
-            )
-            processes.append(process)
-            _wait_ready(process, port, log_path)
+            log_path = plan.proxy_log(proxy.role)
+            processes.append(_start_proxy(stack, command, proxy.port, log_path))
 
-        os.environ["API_BASE"] = f"http://127.0.0.1:{extract_port}/v1"
-        os.environ["MODEL_NAME"] = required["LONGMEMEVAL_CHAT_MODEL"]
+        if any(process.poll() is not None for process in processes):
+            raise ProxyStartupError(f"评测开始前代理已退出，请检查日志目录 {plan.output}")
+
+        os.environ["API_BASE"] = extract.url
+        os.environ["MODEL_NAME"] = extract.model
         os.environ["API_KEY"] = local_token
-        os.environ["JUDGE_BASE_URL"] = f"http://127.0.0.1:{qa_port}/v1"
-        os.environ["JUDGE_MODEL"] = required["LONGMEMEVAL_CHAT_MODEL"]
+        os.environ["JUDGE_BASE_URL"] = qa.url
+        os.environ["JUDGE_MODEL"] = qa.model
         os.environ["JUDGE_API_KEY"] = local_token
-        os.environ["EMBED_BASE_URL"] = f"http://127.0.0.1:{embed_port}/v1"
+        os.environ["EMBED_BASE_URL"] = embed.url
         os.environ["EMBED_API_KEY"] = local_token
-        os.environ["EMBED_MODEL_NAME"] = required["LONGMEMEVAL_EMBED_MODEL"]
-        os.environ["LME_CLIENT_API_AUDIT_PATH"] = str(
-            output_dir / "client_api_audit.jsonl"
-        )
-
-        from evaluation.longmemeval.run import main as run_main
-
-        return run_main(args)
-    finally:
-        for process in reversed(processes):
-            _stop(process)
-        log_stack.close()
-        for secret_path in secret_paths:
-            try:
-                Path(secret_path).unlink()
-            except FileNotFoundError:
-                pass
+        os.environ["EMBED_MODEL_NAME"] = embed.model
+        return execute(plan, proxies=proxies)
 
 
 if __name__ == "__main__":

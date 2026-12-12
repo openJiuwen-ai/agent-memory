@@ -12,6 +12,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
+from evaluation.longmemeval.checkpoint import CheckpointStore
+from evaluation.longmemeval.metrics.llm_judge import LLMJudge
 from evaluation.longmemeval.types import CaseOutcome, MetricResult
 
 # (query_text, expected_answer, retrieved_contents, meta) -> 正确分 [0,1]
@@ -19,7 +21,11 @@ from evaluation.longmemeval.types import CaseOutcome, MetricResult
 JudgeFn = Callable[[str, str, Sequence[str], Mapping[str, object]], float]
 
 
-def qa_accuracy(judge: JudgeFn | None = None, concurrency: int = 1):
+def qa_accuracy(
+    judge: JudgeFn | None = None,
+    concurrency: int = 1,
+    checkpoint: CheckpointStore | None = None,
+):
     """构造端到端 QA 准确率指标（一个 :data:`evaluation.longmemeval.runner.Metric`）。
 
     仅对带 ``expected_answer`` 的 case 计分；judge 缺省（None）则标记 skipped。
@@ -38,43 +44,31 @@ def qa_accuracy(judge: JudgeFn | None = None, concurrency: int = 1):
         if not graded:
             return [MetricResult("qa_accuracy", 0.0, {"qa_cases": 0.0})]
 
-        def _score(outcome: CaseOutcome):
-            metadata = {
-                **outcome.metadata,
-                "context_dates": outcome.context_dates,
-                "context_message_dates": outcome.context_message_dates,
-                "context_event_dates": outcome.context_event_dates,
-            }
-            score_cutoffs = getattr(judge, "score_cutoffs", None)
-            if callable(score_cutoffs):
-                scores = score_cutoffs(
-                    outcome.query_text,
-                    outcome.expected_answer,
-                    outcome.contents,
-                    metadata,
-                )
-            else:
-                primary = int(outcome.metadata.get("answer_cutoff", len(outcome.contents)))
-                scores = {
-                    primary: judge(
-                        outcome.query_text,
-                        outcome.expected_answer,
-                        outcome.contents,
-                        metadata,
-                    )
-                }
-            return outcome, scores
+        def _score(outcome):
+            try:
+                return _evaluate(outcome, judge, checkpoint)
+            except Exception as exc:
+                if checkpoint is None:
+                    raise
+                checkpoint.errors.fail("qa", outcome.query_id, exc)
+                return None
 
         if concurrency <= 0:
             raise ValueError(f"QA concurrency must be positive, got {concurrency}")
         if concurrency == 1:
-            scored = [_score(outcome) for outcome in graded]
+            attempts = [_score(outcome) for outcome in graded]
         else:
             with ThreadPoolExecutor(
                 max_workers=concurrency,
                 thread_name_prefix="qa-eval",
             ) as executor:
-                scored = list(executor.map(_score, graded))
+                attempts = list(executor.map(_score, graded))
+        successful = [item for item in attempts if item is not None]
+        if isinstance(judge, LLMJudge):
+            judge.set_records([record for _, _, record in successful])
+        if not successful:
+            return []
+        scored = [(outcome, scores) for outcome, scores, _ in successful]
 
         primary_scored = [
             (
@@ -83,34 +77,43 @@ def qa_accuracy(judge: JudgeFn | None = None, concurrency: int = 1):
             )
             for outcome, scores in scored
         ]
-        detail = {"qa_cases": float(len(primary_scored))}
-        detail.update(_by_bucket(primary_scored))
-        results = [
-            MetricResult(
-                "qa_accuracy",
-                sum(score for _, score in primary_scored) / len(primary_scored),
-                detail,
-            )
-        ]
-        all_cutoffs = sorted({cutoff for _, scores in scored for cutoff in scores})
-        for cutoff in all_cutoffs:
-            cutoff_scored = [
-                (outcome, scores[cutoff])
-                for outcome, scores in scored
-                if cutoff in scores
-            ]
-            cutoff_detail = {"qa_cases": float(len(cutoff_scored))}
-            cutoff_detail.update(_by_bucket(cutoff_scored))
-            results.append(
-                MetricResult(
-                    f"qa_accuracy@{cutoff}",
-                    sum(score for _, score in cutoff_scored) / len(cutoff_scored),
-                    cutoff_detail,
-                )
-            )
+        results = [_accuracy("qa_accuracy", primary_scored)]
+        for cutoff in sorted({key for _, scores in scored for key in scores}):
+            selected = [(case, scores[cutoff]) for case, scores in scored if cutoff in scores]
+            results.append(_accuracy(f"qa_accuracy@{cutoff}", selected))
         return results
 
     return _metric
+
+
+def _evaluate(outcome: CaseOutcome, judge: JudgeFn, checkpoint: CheckpointStore | None):
+    metadata = {
+        **outcome.metadata,
+        "context_dates": outcome.context_dates,
+        "context_message_dates": outcome.context_message_dates,
+        "context_event_dates": outcome.context_event_dates,
+    }
+    inputs = (outcome.query_text, outcome.expected_answer, outcome.contents, metadata)
+    if isinstance(judge, LLMJudge):
+        record = checkpoint.load_qa(outcome) if checkpoint else None
+        if record is None:
+            record = judge.evaluate(*inputs)
+        if checkpoint:
+            checkpoint.save_qa(outcome, record)
+        scores = {int(k): v["score"] for k, v in record["cutoffs"].items()}
+        return outcome, scores, record
+
+    # 自定义判分回调只返回分数，不生成 LLMJudge 的断点记录。
+    score_cutoffs = getattr(judge, "score_cutoffs", None)
+    if callable(score_cutoffs):
+        return outcome, score_cutoffs(*inputs), None
+    primary = int(outcome.metadata.get("answer_cutoff", len(outcome.contents)))
+    return outcome, {primary: judge(*inputs)}, None
+
+
+def _accuracy(name: str, scored: list[tuple[CaseOutcome, float]]) -> MetricResult:
+    detail = {"qa_cases": float(len(scored)), **_by_bucket(scored)}
+    return MetricResult(name, sum(score for _, score in scored) / len(scored), detail)
 
 
 def _by_bucket(scored) -> dict:
