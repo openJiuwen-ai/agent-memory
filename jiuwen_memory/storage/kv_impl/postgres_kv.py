@@ -352,10 +352,21 @@ class PostgresKVStore(PgStoreBase, KVStore, ConditionalKV):
             raise NotFoundError(entity="key", key=key)
         return bytes(row[0])
 
-    def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
+    def mget(
+        self, scope: Scope, keys: list[str], *, relax_session: bool = False
+    ) -> list[bytes]:
         if not keys:
             return []
-        clause, params = pg_scope_clause(scope, exact=True)
+        # relax_session 仅检索物化侧使用：org/space/user/agent 四段严格等值，
+        # session 段不进 WHERE（与影子索引 get_units(relax_session=True) 同口径）。
+        if relax_session:
+            clause = (
+                "scope_org = %s AND scope_space = %s AND scope_user = %s "
+                "AND scope_agent = %s"
+            )
+            params = [scope.org, scope.space, scope.user, scope.agent]
+        else:
+            clause, params = pg_scope_clause(scope, exact=True)
         statement = f"""
             SELECT key, value FROM {self._table_ref}
             WHERE {clause}

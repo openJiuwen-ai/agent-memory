@@ -490,16 +490,23 @@ class ShardRoutedKVStore(KVStore):
             return False
         return self._stores[record.shard].exists(scope, key)
 
-    def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
+    def mget(
+        self, scope: Scope, keys: list[str], *, relax_session: bool = False
+    ) -> list[bytes]:
         """批量点读，按**输入下标**一一对应返回；支持重复 key（S06 mget 契约）。
 
         定位按去重后的 unit_id 批量做一次，物理读取也按分片去重；回填必须回到原始
         下标——``{key: index}`` 这类映射会让重复 key 只剩最后一个位置（前面位置缺值）。
+        ``relax_session`` 仅检索物化侧使用：org/space/user/agent 四段严格等值，
+        session 段不参与匹配；归属记录按 scope 五段落盘，故需先枚举同四段的候选
+        scope，再逐 scope 定位分片。
         """
         if not keys:
             return []
         for key in keys:
             self._reject_control_key(key)
+        if relax_session:
+            return self._mget_across_sessions(scope, keys)
         memory_positions = [
             (index, key) for index, key in enumerate(keys) if _is_memory_key(key)
         ]
@@ -527,6 +534,44 @@ class ShardRoutedKVStore(KVStore):
             for (index, _), value in zip(passthrough_positions, values, strict=True):
                 result[index] = value
         return [result[index] for index in range(len(keys))]
+
+    def _mget_across_sessions(self, scope: Scope, keys: list[str]) -> list[bytes]:
+        """``relax_session`` 的跨 session 点读：按四段身份枚举候选 scope 后逐条读取。"""
+        result: dict[str, bytes] = {}
+        memory_keys = list(dict.fromkeys(key for key in keys if _is_memory_key(key)))
+        passthrough_keys = list(dict.fromkeys(key for key in keys if not _is_memory_key(key)))
+        if passthrough_keys:
+            values = self._passthrough.mget(scope, passthrough_keys, relax_session=True)
+            result.update(zip(passthrough_keys, values, strict=True))
+        identity = (scope.org, scope.space, scope.user, scope.agent)
+        for candidate in self.scopes():
+            if (
+                candidate.org,
+                candidate.space,
+                candidate.user,
+                candidate.agent,
+            ) != identity:
+                continue
+            remaining = [key for key in memory_keys if key not in result]
+            if not remaining:
+                break
+            unit_ids = [_memory_unit_id(key) for key in remaining]
+            location = self._locator.locate(candidate, unit_ids)
+            for unit_id, key in zip(unit_ids, remaining, strict=True):
+                shard = location.found.get(unit_id)
+                if shard is None:
+                    continue
+                try:
+                    result[key] = self._stores[shard].mget(candidate, [key])[0]
+                except NotFoundError:
+                    continue
+        missing = [key for key in keys if key not in result]
+        if missing:
+            key = missing[0]
+            if _is_memory_key(key):
+                raise NotFoundError("memory", _memory_unit_id(key))
+            raise NotFoundError("kv", key)
+        return [result[key] for key in keys]
 
     def scan(self, scope: Scope, prefix: str = "") -> list[tuple[str, bytes]]:
         out: dict[str, bytes] = {}

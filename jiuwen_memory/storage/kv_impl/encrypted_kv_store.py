@@ -214,13 +214,43 @@ class EncryptedKVStore(KVStore, ConditionalKV):
     def get(self, scope: Scope, key: str) -> bytes:
         return self._decrypt(scope, key, self._raw.get(scope, key))
 
-    def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
+    def mget(
+        self, scope: Scope, keys: list[str], *, relax_session: bool = False
+    ) -> list[bytes]:
         # 委托 raw KV 一次性批量取密文（raw 已保证全命中、缺失即抛 NotFoundError），
         # 再逐项解密——AAD 绑定 scope+key+purpose，各 key AAD 不同，不能批量统一
         # 解密（与 list 同款逐项解密）。
-        return [
-            self._decrypt(scope, key, raw) for key, raw in zip(keys, self._raw.mget(scope, keys))
-        ]
+        if not relax_session:
+            return [
+                self._decrypt(scope, key, raw)
+                for key, raw in zip(keys, self._raw.mget(scope, keys))
+            ]
+        # 跨 session 回读时密文 AAD 绑定的是写入侧 scope，必须按命中 scope 解密，
+        # 不能用调用方（session 为空）的 scope。
+        identity = (scope.org, scope.space, scope.user, scope.agent)
+        found: dict[str, bytes] = {}
+        for candidate in self._raw.scopes():
+            if (
+                candidate.org,
+                candidate.space,
+                candidate.user,
+                candidate.agent,
+            ) != identity:
+                continue
+            for key in keys:
+                if key in found:
+                    continue
+                try:
+                    raw = self._raw.get(candidate, key)
+                except NotFoundError:
+                    continue
+                found[key] = self._decrypt(candidate, key, raw)
+            if len(found) == len(set(keys)):
+                break
+        missing = [key for key in keys if key not in found]
+        if missing:
+            raise NotFoundError(entity="key", key=missing[0])
+        return [found[key] for key in keys]
 
     def exists(self, scope: Scope, key: str) -> bool:
         return self._raw.exists(scope, key)

@@ -49,6 +49,14 @@ def _decode_scope_segment(segment: str) -> str:
     return "" if segment == "_" else segment
 
 
+_GLOB_META_RE = re.compile(r"([\\*?\[\]])")
+
+
+def _escape_redis_glob(text: str) -> str:
+    """转义 Redis SCAN MATCH 的 glob 元字符（scope 段与 key 都可能含它们）。"""
+    return _GLOB_META_RE.sub(r"\\\1", text)
+
+
 class RedisKVStore(KVStore, ConditionalKV):
     """Redis KV 后端；支持构造期 url/host 与运行时 ``kv_store.*`` 晚绑定。
 
@@ -132,6 +140,32 @@ class RedisKVStore(KVStore, ConditionalKV):
     @staticmethod
     def _namespaced(scope: Scope, key: str) -> str:
         return ":".join((*scope_segments(scope), key))
+
+    def _namespaced_across_sessions(self, scope: Scope, keys: list[str]) -> list[str]:
+        """按 org/space/user/agent 四段前缀跨 session 定位 key 的完整 Redis 键。
+
+        键布局为 ``org:space:user:agent:session:key``，session 段不参与匹配；
+        用一次 SCAN 收集目标 key，最后交给 MGET 完成取值。
+        """
+        literal_prefix = ":".join(scope_segments(scope)[:4]) + ":"
+        pattern = f"{_escape_redis_glob(literal_prefix)}*"
+        wanted = set(keys)
+        found: dict[str, str] = {}
+        with wrap_backend("redis relaxed mget scan"):
+            for raw in self.client.scan_iter(match=pattern):
+                name = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+                if not name.startswith(literal_prefix):
+                    continue
+                _, sep, key = name[len(literal_prefix):].partition(":")
+                if not sep or key not in wanted or key in found:
+                    continue
+                found[key] = name
+                if len(found) == len(wanted):
+                    break
+        missing = [key for key in keys if key not in found]
+        if missing:
+            raise NotFoundError(entity="key", key=missing[0])
+        return [found[key] for key in keys]
 
     @staticmethod
     def _px(ttl: float) -> int | None:
@@ -332,13 +366,18 @@ class RedisKVStore(KVStore, ConditionalKV):
             raise NotFoundError(entity="key", key=key)
         return value
 
-    def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
+    def mget(
+        self, scope: Scope, keys: list[str], *, relax_session: bool = False
+    ) -> list[bytes]:
         """批量读取 ``scope`` 下多个 ``key``；返回与 ``keys`` 下标一一对应。"""
         # 原生 MGET 一次往返召回，返回与 keys 下标一一对应；天然支持重复 key。
         # 缺失位 redis 返回 None，归一为 NotFoundError（与 get 一致）。
         if not keys:
             return []
-        namespaced = [self._namespaced(scope, key) for key in keys]
+        if relax_session:
+            namespaced = self._namespaced_across_sessions(scope, keys)
+        else:
+            namespaced = [self._namespaced(scope, key) for key in keys]
         with wrap_backend(f"redis mget {len(keys)} keys"):
             values = self.client.mget(namespaced)
         out: list[bytes] = []
