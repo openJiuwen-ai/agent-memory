@@ -235,6 +235,17 @@ class RoutingKVStore(KVStore):
             finally:
                 self._bound_store.reset(token)
 
+    def supports_shared_records(self) -> bool:
+        return self._active_store().supports_shared_records()
+
+    def supports_compare_and_swap(self) -> bool:
+        return self._active_store().supports_compare_and_swap()
+
+    def compare_and_swap(
+        self, scope: Scope, key: str, expected: bytes | None, value: bytes | None
+    ) -> bool:
+        return self._active_store().compare_and_swap(scope, key, expected, value)
+
     def store_type(self) -> StoreType:
         return self._active_store().store_type()
 
@@ -255,6 +266,12 @@ class RoutingKVStore(KVStore):
 
     def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
         return self._active_store().mget(scope, keys)
+
+    def supports_remaining_ttl(self) -> bool:
+        return self._active_store().supports_remaining_ttl()
+
+    def remaining_ttl(self, scope: Scope, key: str) -> float | None:
+        return self._active_store().remaining_ttl(scope, key)
 
     def exists(self, scope: Scope, key: str) -> bool:
         return self._active_store().exists(scope, key)
@@ -512,16 +529,41 @@ class _LazyStorePort:
     def __init__(self, resolve: Callable[[], Any]) -> None:
         object.__setattr__(self, "_resolve", resolve)
 
+    def _current(self) -> Any:
+        return self._resolve()
+
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._resolve(), name)
+        return getattr(self._current(), name)
 
     def __repr__(self) -> str:
         try:
-            current = self._resolve()
+            current = self._current()
         except Exception as exc:
             # repr 不得向外抛；解析失败时仍给出可读占位
             return f"<LazyStorePort unresolved: {type(exc).__name__}: {exc}>"
         return f"<LazyStorePort -> {type(current).__name__}>"
+
+
+class _LazyKVPort(_LazyStorePort):
+    __slots__ = ("_bound_port",)
+
+    def __init__(self, resolve: Callable[[], KVStore]) -> None:
+        super().__init__(resolve)
+        self._bound_port: ContextVar[KVStore | None] = ContextVar("manager_kv_bound", default=None)
+
+    def _current(self) -> KVStore:
+        bound = self._bound_port.get()
+        return bound if bound is not None else self._resolve()
+
+    @contextmanager
+    def bind_coordination(self, key: tuple[str, str | int]) -> Iterator[None]:
+        port = self._current()
+        with port.bind_coordination(key):
+            token = self._bound_port.set(port)
+            try:
+                yield
+            finally:
+                self._bound_port.reset(token)
 
 
 class RoutingStoreManager(StoreManager):
@@ -533,7 +575,8 @@ class RoutingStoreManager(StoreManager):
     管理面方法每次 ``router.get()`` 后委托；端口方法（``kv(name)`` / ``vector(name)``
     等）返回稳定的 :class:`_LazyStorePort`——代理按 ``(capability, name)`` 缓存，同键
     多次调用返回同一代理对象（身份稳定），内部每次方法调用再解析当前实例端口，兼容
-    构造期缓存端口引用的 IndexBuilder/Recaller。:meth:`domain_store` 返回按 name
+    构造期缓存端口引用的 IndexBuilder/Recaller。KV 的协调上下文固定已授权的实际端口。
+    :meth:`domain_store` 返回按 name
     惰性缓存的 :class:`RoutingDomainStore`（同名身份稳定），其内部每次方法调用再解析
     当前 active 实例的同名数据面，使数据面调用同样随 ``store_manager.active`` 切换。
 
@@ -571,7 +614,8 @@ class RoutingStoreManager(StoreManager):
         key = (capability, name)
         port = self._lazy_ports.get(key)
         if port is None:
-            port = _LazyStorePort(
+            proxy_type = _LazyKVPort if capability == "kv" else _LazyStorePort
+            port = proxy_type(
                 lambda c=capability, n=name: getattr(self._router.get(), c)(n)
             )
             self._lazy_ports[key] = port

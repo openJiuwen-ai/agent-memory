@@ -4,21 +4,86 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
 from jiuwen_memory.common.bootstrap import register_plugins
-from jiuwen_memory.common.errors import ConflictError
+from jiuwen_memory.common.errors import BackendError, ConflictError, NotFoundError
 from jiuwen_memory.common.security.cryptography import CryptographyProducer
 from jiuwen_memory.common.type_def import MemoryUnit, Scope, Segment, memory_key
 from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.config.context import AssemblyContext
+from jiuwen_memory.control.ingest_job import IngestJob
+from jiuwen_memory.control.job_impl.ingest_job import InProcessIngestJobController
+from jiuwen_memory.control.job_impl.ingest_store import encode_job, job_key
 from jiuwen_memory.storage.kv_impl.encrypted_kv_store import EncryptedKVStore
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
 
 pytestmark = pytest.mark.unit
 SCOPE = Scope(org="acme", user="alice")
+
+
+def test_status_of_expired_sqlite_lease_executes_no_writes(tmp_path, monkeypatch):
+    path = str(tmp_path / "jobs.db")
+    writer = SQLiteKVStore(path)
+    now = datetime.now(UTC)
+    job = IngestJob("ing_test", "payload", "source", SCOPE, "running", now, now)
+    writer.insert(SCOPE, job_key(job.id), encode_job(job))
+    writer.insert(SCOPE, f"/ingest/leases/{job.id}", b"active", ttl=-1)
+    writer.close()
+    connect = sqlite3.connect
+    statements = []
+
+    def traced_connection(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connection)
+    store = SQLiteKVStore(path)
+    owner = InProcessIngestJobController(kv=store, require_shared=True)
+    try:
+        status = owner.status(job.id, scope=SCOPE)
+        assert status.status == "failed" and status.retry_requires_reconciliation
+        assert statements and all(
+            sql.startswith(("PRAGMA table_info", "SELECT")) for sql in statements
+        ), statements
+    finally:
+        owner.close()
+        store.close()
+
+
+@pytest.mark.parametrize("operation", ["insert", "update", "get", "exists", "remaining_ttl"])
+def test_sqlite_driver_errors_use_the_backend_error_contract(tmp_path, monkeypatch, operation):
+    path = tmp_path / "locked.db"
+    connect = sqlite3.connect
+    connections = []
+
+    def connect_store(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", connect_store)
+    store = SQLiteKVStore(str(path))
+    try:
+        store.insert(SCOPE, "key", b"active", ttl=30)
+        (connection,) = connections
+        connection.execute("PRAGMA busy_timeout=0")
+        with closing(connect(path, isolation_level=None)) as blocker:
+            if operation in {"insert", "update"}:
+                blocker.execute("BEGIN IMMEDIATE")
+                args = (SCOPE, "key", b"renewed")
+            else:
+                connection.set_authorizer(lambda *args: sqlite3.SQLITE_DENY)
+                args = (SCOPE, "key")
+            with pytest.raises(BackendError) as caught:
+                getattr(store, operation)(*args)
+            assert isinstance(caught.value.__cause__, sqlite3.Error)
+    finally:
+        store.close()
 
 
 def test_two_connection_import_has_one_winner_without_overwrite(tmp_path, monkeypatch):
@@ -77,9 +142,9 @@ def test_two_connection_import_has_one_winner_without_overwrite(tmp_path, monkey
             store.close()
 
 
-@pytest.mark.parametrize("replacement", [None, b"encrypted"])
+@pytest.mark.parametrize("operation", ["delete", "replace", "renew"])
 @pytest.mark.parametrize("wait_for", ["instance", "database"])
-def test_cas_checks_expiry_after_all_lock_waits(tmp_path, monkeypatch, replacement, wait_for):
+def test_mutation_checks_expiry_after_all_lock_waits(tmp_path, monkeypatch, operation, wait_for):
     now = [1000.0]
     held, release, sampled, started = (threading.Event() for _ in range(4))
     watch = [False]
@@ -97,7 +162,7 @@ def test_cas_checks_expiry_after_all_lock_waits(tmp_path, monkeypatch, replaceme
 
         def traced(statement):
             if watch[0] and wait_for == "database" and statement.startswith(
-                ("BEGIN IMMEDIATE", "UPDATE kv", "DELETE FROM kv")
+                ("BEGIN IMMEDIATE", "UPDATE kv", "DELETE FROM kv", "INSERT OR REPLACE INTO kv")
             ):
                 held.set()
 
@@ -127,6 +192,11 @@ def test_cas_checks_expiry_after_all_lock_waits(tmp_path, monkeypatch, replaceme
 
             def changed():
                 started.set()
+                if operation == "renew":
+                    with pytest.raises(NotFoundError):
+                        store.update(SCOPE, "key", b"renewed", ttl=30)
+                    return False
+                replacement = b"encrypted" if operation == "replace" else None
                 return store.compare_exchange(SCOPE, "key", b"old", replacement)
 
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cas") as cas_pool:

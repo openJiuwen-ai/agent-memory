@@ -491,6 +491,9 @@ class RedisKVStore(KVStore, ConditionalKV):
         conn = self._resolved_host_conn()
         return f"{conn.get('host')}:{conn.get('port')}/{conn.get('db')}"
 
+    def supports_remaining_ttl(self) -> bool:
+        return True
+
     def remaining_ttl(self, scope: Scope, key: str) -> float | None:
         name = self._namespaced(scope, key)
         with wrap_backend(f"redis ttl {key!r}"):

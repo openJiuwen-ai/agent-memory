@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextlib import closing
 from threading import Event, Thread
+from unittest.mock import Mock
 
 import pytest
 
@@ -11,8 +14,11 @@ from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfi
 from jiuwen_memory.config.routing import ActiveRouter, RoutingKVStore
 from jiuwen_memory.control.ingest_job import check_ingest_cancelled
 from jiuwen_memory.control.job_impl.ingest_job import InProcessIngestJobController
+from jiuwen_memory.storage._privacy_kv import PrivacyKVStore
+from jiuwen_memory.storage.kv_impl.encrypted_kv_store import EncryptedKVStore
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
+from tests.conftest import make_storage
 
 pytestmark = pytest.mark.unit
 
@@ -57,6 +63,56 @@ def test_nonwaiting_ingest_close_can_be_upgraded_to_waiting_drain() -> None:
         if waiter.ident is not None:
             waiter.join(timeout=3)
         controller.close(wait=True)
+
+
+@pytest.mark.parametrize("concurrent_call", ["duplicate", "close"])
+def test_shared_ingest_claim_can_enqueue_before_duplicate_or_close(monkeypatch, concurrent_call):
+    kv = InMemoryKVStore()
+    controller = InProcessIngestJobController(kv=kv, max_workers=1, max_pending_jobs=0)
+    scope = Scope(user="alice")
+    claiming, allow_claim = Event(), Event()
+    started, finish = Event(), Event()
+    swap = kv.compare_and_swap
+
+    def slow_claim(target_scope, key, expected, value):
+        if key == "/ingest/payloads/upload":
+            claiming.set()
+            assert allow_claim.wait(5)
+        return swap(target_scope, key, expected, value)
+
+    def task():
+        started.set()
+        assert finish.wait(5)
+        return []
+
+    def submit():
+        return controller.submit(scope=scope, payload_id="upload", source_ref="u", task=task)
+
+    monkeypatch.setattr(kv, "compare_and_swap", slow_claim)
+    with closing(controller), ThreadPoolExecutor(max_workers=2) as callers:
+        try:
+            first = callers.submit(submit)
+            assert claiming.wait(2)
+            if concurrent_call == "duplicate":
+                concurrent = callers.submit(submit)
+            else:
+                concurrent = callers.submit(controller.close, wait=False)
+            with pytest.raises(TimeoutError):
+                concurrent.result(timeout=0.2)
+            allow_claim.set()
+            admitted = first.result(timeout=2)
+            assert not admitted.reused and started.wait(2)
+            result = concurrent.result(timeout=2)
+            if concurrent_call == "duplicate":
+                assert result.reused and result.job.id == admitted.job.id
+            else:
+                with pytest.raises(BackendError, match="closed"):
+                    submit()
+                assert controller.status(admitted.job.id, scope=scope).status == "running"
+        finally:
+            allow_claim.set()
+            finish.set()
+    assert controller.status(admitted.job.id, scope=scope).status == "succeeded"
 
 
 def test_ingest_job_runs_in_background_and_reuses_payload() -> None:
@@ -370,3 +426,94 @@ def test_sqlite_job_coordination_uses_the_live_store_not_the_job_id(tmp_path) ->
         isolated.close()
         for store in (source, shared, snapshot):
             store.close()
+
+
+def test_declared_replicas_reject_ingest_on_store_without_atomic_claim(monkeypatch):
+    kv = InMemoryKVStore()
+    monkeypatch.setattr(kv, "supports_compare_and_swap", lambda: False)
+    jobs = InProcessIngestJobController(kv=kv, require_shared=True)
+    scope = Scope(user="alice")
+    try:
+        with pytest.raises(BackendError, match="compare_and_swap"):
+            jobs.submit(scope=scope, payload_id="p", source_ref="s", task=lambda: [])
+        with pytest.raises(BackendError, match="compare_and_swap"):
+            jobs.status("ing_unknown", scope=scope)
+        assert not kv.scan(scope), "a rejected submission must not publish a job"
+    finally:
+        jobs.close()
+
+
+@pytest.mark.parametrize(
+    "database", [None, "", ":memory:", "file:replica?mode=memory&cache=shared", "file:/x?vfs=memdb"]
+)
+def test_declared_replicas_reject_process_private_job_store(database, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    kv = InMemoryKVStore() if database is None else SQLiteKVStore(database)
+    jobs = InProcessIngestJobController(kv=kv, require_shared=True)
+    try:
+        with pytest.raises(BackendError, match="shared KV"):
+            jobs.submit(scope=Scope(user="alice"), payload_id="p", source_ref="s", task=lambda: [])
+    finally:
+        jobs.close()
+        if database is not None:
+            kv.close()
+
+
+def test_declared_replicas_accept_routed_file_backed_job_store(tmp_path):
+    shared = SQLiteKVStore(str(tmp_path / "jobs.db"))
+    routed = RoutingKVStore(ActiveRouter(
+        namespace="kv_store", instances={"disk": shared},
+        config_source=DictConfigSource({}), default_name="disk",
+    ))
+    jobs = InProcessIngestJobController(kv=routed, require_shared=True)
+    try:
+        job = jobs.submit(
+            scope=Scope(user="alice"), payload_id="p", source_ref="s", task=lambda: []
+        )
+        jobs.close()
+        assert jobs.status(job.job.id, scope=job.job.scope).status == "succeeded"
+    finally:
+        jobs.close()
+        shared.close()
+
+
+def test_store_capability_survives_security_and_encryption_wrappers(tmp_path):
+    class ExternalStore(SQLiteKVStore):
+        # A durable external KV can declare sharing without exporting a location identifier.
+        def resource_descriptor(self):
+            return None
+
+        @property
+        def persistent_atomic_records(self):
+            return True
+
+    raw = ExternalStore(str(tmp_path / "private-location.db"))
+    try:
+        for backend, expected in [(raw, True), (InMemoryKVStore(), False)]:
+            wrapped = PrivacyKVStore(EncryptedKVStore(backend, Mock()), Mock())
+            security = Mock()
+            managed = make_storage(kv=wrapped, security=security).kv()
+            assert managed.supports_shared_records() is expected
+            assert managed.supports_compare_and_swap()
+            security.authorize.assert_not_called()
+    finally:
+        raw.close()
+
+
+def test_single_instance_does_not_require_conditional_writes(monkeypatch):
+    kv = InMemoryKVStore()
+    controller = InProcessIngestJobController(kv=kv, require_shared=False)
+    scope = Scope(org="acme", user="alice")
+
+    def reject_cas(*args):
+        pytest.fail("a single instance with only CRUD access must not use CAS")
+
+    monkeypatch.setattr(kv, "compare_and_swap", reject_cas)
+    try:
+        job = controller.submit(
+            scope=scope, payload_id="p", source_ref="source", task=lambda: [],
+        ).job
+        controller.close()
+        assert controller.status(job.id, scope=scope).status == "succeeded"
+    finally:
+        controller.close()

@@ -1,8 +1,10 @@
 """Native conditional KV writes, including independent SQLite connections."""
 
 import asyncio
+import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from threading import Barrier
 from types import SimpleNamespace
@@ -11,7 +13,7 @@ from unittest.mock import Mock, PropertyMock, patch
 import pytest
 
 from jiuwen_memory.common._support import scope_segments
-from jiuwen_memory.common.errors import BackendError, ValidationError
+from jiuwen_memory.common.errors import BackendError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage._privacy_kv import PrivacyKVStore
 from jiuwen_memory.storage.kv_impl.encrypted_kv_store import EncryptedKVStore
@@ -19,6 +21,8 @@ from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 from jiuwen_memory.storage.kv_impl.postgres_kv import PostgresKVStore
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
+from jiuwen_memory.storage.security import StorageAction, StorageSecurity
+from jiuwen_memory.storage.store_manager_impl import CompositeStoreManager
 
 pytestmark = pytest.mark.unit
 SCOPE = Scope(org="o", space="s", user="u", agent="a", session="x")
@@ -78,8 +82,6 @@ def test_cas_isolates_all_scope_dimensions(backend, dimension):
 
 
 def test_expired_values_compare_as_absent_and_success_clears_ttl(backend, monkeypatch):
-    import time
-
     start = time.time()
     monkeypatch.setattr(time, "time", lambda: start)
     backend.insert(SCOPE, "key", b"old", ttl=10)
@@ -88,6 +90,26 @@ def test_expired_values_compare_as_absent_and_success_clears_ttl(backend, monkey
     assert backend.compare_and_swap(SCOPE, "key", None, b"new")
     monkeypatch.setattr(time, "time", lambda: start + 1000)
     assert backend.get(SCOPE, "key") == b"new"
+
+
+def test_sqlite_absence_check_under_get_permission_leaves_expired_row(tmp_path, monkeypatch):
+    class ReadOnly(StorageSecurity):
+        def authorize(self, access, scope, action, resource):
+            if action is not StorageAction.GET:
+                raise PermissionDeniedError("write denied")
+
+    path = tmp_path / "cas.sqlite"
+    start = time.time()
+    store = SQLiteKVStore(str(path))
+    try:
+        store.insert(SCOPE, "key", b"old", ttl=10)
+        monkeypatch.setattr(time, "time", lambda: start + 11)
+        kv = CompositeStoreManager(kv=store, security=ReadOnly()).kv()
+        assert kv.compare_and_swap(SCOPE, "key", None, None)
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute("SELECT value FROM kv WHERE key='key'").fetchone() == (b"old",)
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize("sqlite", [False, True])

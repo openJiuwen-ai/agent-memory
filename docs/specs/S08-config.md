@@ -806,6 +806,8 @@ injection.prompt 默认只产生分类依据，不改变等级或正文；显式
 - `multi_instance`（bool，缺省 `false`）：为真且锁实现的 `mutex_scope` 不是
   `CROSS_INSTANCE` 时**装配失败**（不是告警）。进程内锁只保证单进程互斥，声明多实例
   却用它等于放弃写入串行化。
+  该开关同时启用异步摄入的共享任务协调。启用时，所有副本必须连接同一支持原子条件写和
+  TTL 的任务 KV。缺省关闭时，异步摄入继续使用进程内协调和任务 KV 的普通 CRUD。
 - `merge_extract`（bool，缺省 `true`）：合并抽取的部署级开关；与调用级
   `system_metadata.merge_extract` 取逻辑与。
 

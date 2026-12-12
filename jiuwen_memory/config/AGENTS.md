@@ -87,7 +87,9 @@ RoutingDomainStore 的共享画像编辑通过 `edit_shared_profile` 委托当�
 9. **启用 Encrypted 时 RoutingKV 须在加密层之内**
    EncryptedKV 支持显式 opt-in；统一开关开启时由 manager 装配保护全部 KV/FS。启用加密时：
    `RoutingKVStore` 挂在 encrypted 的 raw，禁止把 Routing 包在加密层外面（见 F01 §2.1.5 / S08）。
-   未启用加密时，`RoutingKVStore` 可直接作为 `kv_store.default`。
+   未启用加密时，`RoutingKVStore` 可直接作为 `kv_store.default`。摄入任务的跨进程共享能力、
+   条件写及 TTL 查询均委托当前绑定的 KV，确保幂等映射、任务记录与租约位于同一后端。
+   `RoutingStoreManager` 的 KV 端口在任务协调绑定期间固定所选管理器及其实际 KV。
 
 10. **全后端静态加密是装配期开关**
     `globals.storage_encryption_enabled` 默认 false，严格接受 bool 或 true/false 字符串。

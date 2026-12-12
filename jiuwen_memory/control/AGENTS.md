@@ -186,18 +186,32 @@ metadata 用 `_extract_prompt_<strategy>` / `_consolidation_prompt_<strategy>` /
 普通文档列表与经验列表使用各自数据面。文档经验的删除候选读取同时用于权限上下文与
 执行，按经验 profile 调用写入器。周期整理通过专用 mode 的绑定读取经验数据面。
 
+## 与其他子目录的边界
+
+- `api/` 负责摄入任务的请求鉴权与入口审计，控制层维护执行状态与结果。
+- `job_impl/ingest_store.py` 通过 `storage/KVStore` 管理共享记录、payload 原子认领及执行租约。
+  任务状态查询只读；经授权的提交可持久化失去执行者的任务状态。
+
 ## 本地约束
 
-- 摄入取消与任务开始/完成在控制器状态锁内串行；Future 完成回调统一释放容量与执行句柄。
+- 单实例的摄入取消与任务开始、完成在控制器状态锁内串行。共享模式由 KV 条件写协调状态跃迁，
+  提交、取消、状态发布和完成回调的 KV 操作均在控制器状态锁及进程内 owner 注册锁之外执行。
+  每个控制器只对相同完整 Scope 和 payload 的提交串行。Future 完成回调统一释放容量与执行句柄。
   控制器为任务体绑定 common.ingest_cancellation 的共享信号并在 finally 中 reset，
   使内置视频模型调用和 ASR 分片可检查取消，不把 control 类型下传到 common 插件。
   回调观察并记录 Future 异常；终态持久化失败不覆盖内存实际结果，不留下无句柄的 running。
-  `status -> _load` 只返回重启恢复投影，不写库；恢复持久化只发生在授权的提交路径。
+  存储的条件写协调任务启动、取消与完成；只有赢得 payload 映射的实例可入队。
+  公开装配在声明多实例时启用共享协调并检查能力，单实例继续使用进程内协调。
+  失租和用户取消共用唤醒机制，但保留各自原因。失租在检查点中止时以 interrupted failed 收尾；
+  已完成的任务和远端恢复竞争同一条终态记录。监控只在锁内取得快照或更新本地结果，
+  在锁外续租、查询和补写。终态补写以退避方式重试 BackendError，确定性错误停止补写。
   Engine 只检查任务私有 ContextVar 中的取消信号，普通 write 无信号时行为不变；
-  已进入的同步写入先收尾，不提前报告终态。写入后取消保留产物并阻止原 payload 自动重试。
+  分组抽取在实际提交边界记录可能写入。已进入的同步写入先收尾，不提前报告终态。
+  写入后取消保留产物并阻止原 payload 自动重试。
 
 - `job_impl/ingest_job.py` 分开记录 `_closed`（停止接收）与 `_drained`（工作线程结束）。
-  wait=False 后仍允许 wait=True 完成 drain；线程等待不持状态锁，确保任务可写入终态。
+  关闭入口后先等已进入提交路径的共享任务完成入队交接，再关闭线程池。wait=False 后仍允许
+  wait=True 完成 drain。等待提交和线程退出时释放状态锁，确保任务可写入终态。
 
 - `AsyncTimerScheduler` 同循环提交也须 await 实际提交体；周期实例浅拷贝与 `link_child` 派生任务通过 `Job.inherit_cancellation_from` 读取父任务的只读 `cancellation_signal` 并共享取消信号，调度器只经 `Job.request_cancel` 发出取消，不直接访问事件对象。取消/永久停摆后不开始新的执行步骤，`EvolveJob` 每桶在线程内复核，已进入的同步调用不强制中断。活跃 Job 引用随完成清理，一次性与终态周期父任务的历史共用 10000 条有界上限。
 - `types.py` 中 `DeleteSelector` 各条件取「与」关系，至少给出一项；Engine 收到空 selector 必须抛 `ValidationError`

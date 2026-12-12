@@ -116,6 +116,9 @@ class PostgresKVStore(PgStoreBase, KVStore, ConditionalKV):
             rows = self._fetch_all(statement, (*params, keys))
         return {str(row[0]): bytes(row[1]) for row in rows}
 
+    def supports_remaining_ttl(self) -> bool:
+        return True
+
     def remaining_ttl(self, scope: Scope, key: str) -> float | None:
         clause, params = pg_scope_clause(scope, exact=True)
         statement = f"""

@@ -156,6 +156,9 @@ class EncryptedKVStore(KVStore, ConditionalKV):
         self._raw.health()
         self._encryption.health()
 
+    def supports_shared_records(self) -> bool:
+        return self._raw.supports_shared_records()
+
     def supports_compare_and_swap(self) -> bool:
         return self._raw.supports_compare_and_swap()
 
@@ -249,6 +252,9 @@ class EncryptedKVStore(KVStore, ConditionalKV):
             key: self._decrypt(scope, key, value)
             for key, value in self._raw.read_many(scope, keys).items()
         }
+
+    def supports_remaining_ttl(self) -> bool:
+        return self._raw.supports_remaining_ttl()
 
     def remaining_ttl(self, scope: Scope, key: str) -> float | None:
         return self._raw.remaining_ttl(scope, key)

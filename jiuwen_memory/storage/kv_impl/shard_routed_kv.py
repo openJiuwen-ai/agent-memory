@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import AbstractContextManager
 from typing import Any
 
 from jiuwen_memory.common.errors import (
@@ -209,6 +210,35 @@ class ShardRoutedKVStore(KVStore):
     def backend_info(self) -> tuple[str, str | None]:
         """Report the router itself, which has no single path across its stores."""
         return type(self).__name__, None
+
+    def coordination_key(self) -> tuple[str, str | int]:
+        return self._passthrough.coordination_key()
+
+    def bind_coordination(self, key: tuple[str, str | int]) -> AbstractContextManager[None]:
+        return self._passthrough.bind_coordination(key)
+
+    def supports_shared_records(self) -> bool:
+        return self._passthrough.supports_shared_records()
+
+    def supports_compare_and_swap(self) -> bool:
+        return self._passthrough.supports_compare_and_swap()
+
+    def compare_and_swap(
+        self, scope: Scope, key: str, expected: bytes | None, value: bytes | None,
+    ) -> bool:
+        self._reject_control_key(key)
+        if _is_memory_key(key):
+            raise ValidationError("sharded memory does not support compare_and_swap")
+        return self._passthrough.compare_and_swap(scope, key, expected, value)
+
+    def supports_remaining_ttl(self) -> bool:
+        return self._passthrough.supports_remaining_ttl()
+
+    def remaining_ttl(self, scope: Scope, key: str) -> float | None:
+        self._reject_control_key(key)
+        if _is_memory_key(key):
+            return None
+        return self._passthrough.remaining_ttl(scope, key)
 
     def capabilities(self) -> frozenset[StoreCapability]:
         return frozenset(

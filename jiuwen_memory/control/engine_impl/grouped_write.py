@@ -25,7 +25,7 @@ from jiuwen_memory.common.errors import (
     LLMTimeoutError,
     WriteIncompleteError,
 )
-from jiuwen_memory.common.ingest_cancellation import IngestCancelled
+from jiuwen_memory.common.ingest_cancellation import IngestCancelled, ingest_before_memory_commit
 from jiuwen_memory.common.log import get_logger, metadata_for_log
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
 from jiuwen_memory.common.type_def import MemoryUnit, Scope
@@ -42,6 +42,7 @@ from jiuwen_memory.construction.index_builder import align_unit_receipts
 from jiuwen_memory.control.executor import finish_on_cancel
 from jiuwen_memory.control.ingest_job import (
     begin_ingest_write,
+    ingest_cancellation,
     record_ingest_ids,
     record_ingest_units,
 )
@@ -339,6 +340,10 @@ class GroupedWriteMixin:
         evolver = segment[0].evolver
 
         async def commit(fn, *args):
+            # 合并提取含候选生成和落盘两段，在 Evolver 的真实写入边界记账。
+            boundary = None
+            if grouped and ingest_cancellation.get() is not None:
+                boundary = ingest_before_memory_commit.set(begin_ingest_write)
             try:
                 result = await self._run_blocking(_llm_lane(), fn, *args)
             except (ExtractNotCommittedError, IngestCancelled):
@@ -350,6 +355,9 @@ class GroupedWriteMixin:
                         batch_size=len(segment), reason=type(exc).__name__,
                     )
                 raise
+            finally:
+                if boundary is not None:
+                    ingest_before_memory_commit.reset(boundary)
             record_ingest_ids((result.result if grouped else result).created_ids)
             return result
 
