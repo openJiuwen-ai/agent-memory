@@ -311,3 +311,36 @@ def test_merge_small_does_not_exceed_chunk_size() -> None:
     assert chunks
     assert all(len(chunk.text) <= 100 for chunk in chunks)
     assert all(chunk.token_count <= 100 for chunk in chunks)
+
+
+def test_overlap_respects_remaining_budget_instead_of_dropping_all():
+    """Issue #807: overlap 按下一块剩余预算截断，尽量保留能放下的尾部片段。"""
+    # 前三个片段分别 30/30/20 字（合计 80 <= 100），下一片段 60 字；
+    # 剩余预算为 100 - 60 = 40，虽放不下 30+20=50，但应保留最后 20 字片段作为 overlap。
+    p1 = "A" * 28 + "\n\n"
+    p2 = "B" * 28 + "\n\n"
+    p3 = "C" * 18 + "\n\n"
+    p4 = "D" * 60
+    text = p1 + p2 + p3 + p4
+    chunker = RecursiveChunker(chunk_size_chars=100, overlap_chars=60, min_chunk_chars=10)
+    chunks = chunker.chunk(text, unit_id="u1")
+
+    assert len(chunks) == 2
+    for c in chunks:
+        assert len(c.text) <= 100
+        assert c.token_count == len(c.text)
+        assert text[c.start:c.end] == c.text
+    assert chunks[1].text == p3 + p4
+    assert chunks[1].start < chunks[0].end
+
+
+def test_overlap_with_whitespace_only_segment_preserves_exact_slice():
+    """含纯空白被丢弃片段时，下一 chunk 的 start/end 偏移不因截断而错位。"""
+    text = ("A" * 90) + "\n\n" + " \n\n" + ("B" * 5) + "\n\n" + ("C" * 90)
+    chunker = RecursiveChunker(chunk_size_chars=100, overlap_chars=64, min_chunk_chars=10)
+    chunks = chunker.chunk(text, unit_id="u1")
+
+    assert len(chunks) == 2
+    assert all(len(c.text) <= 100 for c in chunks)
+    assert chunks[1].text == "C" * 90
+    assert text[chunks[1].start:chunks[1].end] == chunks[1].text
