@@ -88,6 +88,16 @@ Windows 上，装好 DSH 桌面版或 WorkBuddy 社区版后，即使还没打�
 
 HTTP Portal 支持手动及自动接入和 MCP 记忆读写。通过 `jiuwen-memory portal` 打开本机常驻服务的管理页时，还可使用对应的本机钩子。进程内 SDK Portal 可以查看支持清单。
 
+### Hermes 提示技能冲突
+
+如果改动过 `jiuwen-memory` 的 `SKILL.md`，重新接入会保留文件并提示冲突。先在
+Hermes 使用的环境里执行 `jiuwen-memory repair-skill hermes`，核对检查结果和目标路径。
+这一步不会修改文件。命名配置需在两次命令中都指定 `--profile 配置名`。
+
+确认需要恢复后执行 `jiuwen-memory repair-skill hermes --apply`。命令会把现有文件
+备份到 Hermes 根目录，再恢复随包技能。记下输出中的备份路径，然后回到原页面重新接入。
+如果提示找不到有效的归属清单，请核对 Hermes 数据目录，保留原文件供排查。
+
 ## 导入第三方 Agent 的历史记忆
 
 1. 在支持导入的本机个人 HTTP Portal 打开「Agent 接入」，在已接入的客户端一行点「导入历史记忆」。

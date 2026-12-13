@@ -5,6 +5,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from jiuwen_memory_entry.local.hosts import (
@@ -125,6 +129,98 @@ def _write_manifest(
     text = _manifest_text(digest, install_ids, created_dirs)
     atomic_host_text(path, text)
     return text
+
+
+@dataclass(frozen=True)
+class SkillRepair:
+    path: Path
+    modified: bool
+    backup: Path | None = None
+
+
+def repair_hermes_skill(profile: str, *, apply: bool = False) -> SkillRepair:
+    """Inspect a changed, managed Hermes skill. Only explicit repair may replace it."""
+    from jiuwen_memory_entry.local.hosts.hermes import hermes_home
+
+    if type(apply) is not bool:
+        raise SkillConfigConflict("apply must be a boolean")
+    if (not isinstance(profile, str) or not re.fullmatch(r"[\w.-]*", profile)
+            or profile.endswith(".")):
+        raise SkillConfigConflict("invalid Hermes profile")
+    install = HostInstall("", "hermes", "", "", profile=profile)
+    (skill,) = _skill_paths(install)
+    home = hermes_home()
+    root = home.resolve()
+    manifest_path = _manifest_path(skill)
+    if not apply:
+        current, manifest = _check_repair_target(skill, home, root)
+        return SkillRepair(skill, _digest(current) != manifest["content_digest"])
+
+    if not skill.is_file():
+        raise SkillConfigConflict("expected a managed Hermes skill and its original manifest")
+    with file_lock(
+        _lock_path(skill), timeout=10.0,
+        conflict_message="another process is modifying the Jiuwen Memory skill",
+    ):
+        current, manifest = _check_repair_target(skill, home, root)
+        if _digest(current) == manifest["content_digest"]:
+            return SkillRepair(skill, False)
+        source = _source_path().read_bytes()
+        digest = _digest(source)
+        # Outside the skills tree so Hermes cannot discover a second copy. An exclusive,
+        # private file also keeps repeated repairs from replacing an earlier backup.
+        saved = tempfile.NamedTemporaryFile(
+            dir=root, prefix="jiuwen-memory-", suffix=".md.bak", delete=False,
+        )
+        backup = Path(saved.name)
+        try:
+            with saved:
+                saved.write(current)
+                saved.flush()
+                os.fsync(saved.fileno())
+        except OSError:
+            backup.unlink(missing_ok=True)
+            raise
+        try:
+            unchanged = _check_repair_target(skill, home, root) == (current, manifest)
+        except (OSError, SkillConfigConflict) as exc:
+            raise SkillConfigConflict(f"cannot recheck skill; backup: {backup}") from exc
+        if not unchanged:
+            raise SkillConfigConflict(f"skill changed during repair; backup: {backup}")
+        try:
+            atomic_host_bytes(skill, source)
+            if digest != manifest["content_digest"]:
+                manifest["content_digest"] = digest
+                atomic_host_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
+        except OSError as exc:
+            try:
+                if read_bytes(skill) == source:
+                    atomic_host_bytes(skill, current)
+            except OSError as rollback:
+                raise SkillConfigConflict(f"skill rollback failed; backup: {backup}") from rollback
+            raise SkillConfigConflict(f"skill repair failed; backup: {backup}") from exc
+    return SkillRepair(skill, True, backup)
+
+
+def _check_repair_target(skill: Path, home: Path, root: Path) -> tuple[bytes, dict]:
+    manifest_path = _manifest_path(skill)
+    for path in (skill, manifest_path):
+        if not path.is_file() or path.resolve() != root / path.relative_to(home):
+            raise SkillConfigConflict("expected a managed Hermes skill and its original manifest")
+    manifest = _read_manifest(manifest_path)
+    owners = manifest.get("install_ids")
+    digest = manifest.get("content_digest")
+    directories = manifest.get("created_dirs")
+    if (
+        type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1
+        or not isinstance(owners, list) or len(owners) != 1
+        or not isinstance(owners[0], str) or not re.fullmatch(r"hermes-[0-9a-f]{16}", owners[0])
+        or not isinstance(directories, list)
+        or any(not isinstance(d, str) or Path(d) not in skill.parents for d in directories)
+        or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise SkillConfigConflict("cannot repair an unmanaged or shared Hermes skill")
+    return skill.read_bytes(), manifest
 
 
 class MemorySkillWriter:

@@ -396,6 +396,26 @@ def _confirm_capture(text: str) -> bool:
     return answer.strip().lower() in {"y", "yes"}
 
 
+def _run_repair_skill(args) -> int:
+    from jiuwen_memory_entry.local.hosts import SkillConfigConflict
+    from jiuwen_memory_entry.local.hosts.skill import repair_hermes_skill
+
+    try:
+        result = repair_hermes_skill(args.profile, apply=args.apply)
+    except SkillConfigConflict as exc:
+        _err(f"error: {exc}")
+        return 1
+    if not result.modified:
+        _out(f"Unchanged: {result.path}. No repair needed.")
+    elif result.backup is None:
+        _out(f"Modified skill: {result.path}")
+        _out("No changes made. Use --apply to back up the file and restore the bundled skill.")
+    else:
+        _out(f"Backup: {result.backup}")
+        _out(f"Restored: {result.path}. Retry the connection in the original client.")
+    return 0
+
+
 def _disconnect_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("install_id")
     parser.add_argument("--home")
@@ -1173,7 +1193,7 @@ def _pending_sync_hint(args) -> None:
     that cannot be read (or a lock another process holds) skips the hint instead of
     failing that command.
     """
-    if args.command in {"hook", "scan"} or not sys.stdin.isatty():
+    if args.command in {"hook", "scan", "repair-skill"} or not sys.stdin.isatty():
         return
     from jiuwen_memory_entry.local.scan import load_scan_grant
 
@@ -1453,6 +1473,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "connect", help="install a host against the local service"
     )
     _connect_parser(connect_parser)
+    repair = sub.add_parser(
+        "repair-skill", allow_abbrev=False, help="inspect a modified managed Hermes skill",
+    )
+    repair.add_argument("host", choices=("hermes",))
+    repair.add_argument("--profile", default="", help="Hermes profile (default: root)")
+    repair.add_argument(
+        "--apply", action="store_true", help="back up the modified file and restore the skill",
+    )
     leave = sub.add_parser("disconnect", help="remove one host installation")
     _disconnect_parser(leave)
     hook = sub.add_parser("hook", help="host hook entry point (reads JSON on stdin)")
@@ -1503,6 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
         "portal": _run_portal,
         "service": _run_service,
         "connect": _run_connect,
+        "repair-skill": _run_repair_skill,
         "disconnect": _run_disconnect,
         "hook": _run_hook,
         "migrate": _run_migrate,

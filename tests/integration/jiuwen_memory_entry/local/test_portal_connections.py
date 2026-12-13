@@ -425,6 +425,41 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
         assert not default_home.service_config.exists()
 
 
+def test_hermes_reconnect_after_explicit_skill_repair(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local import cli
+
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    root.mkdir()
+    (root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    skill = root / "skills" / "jiuwen-memory" / "SKILL.md"
+    key = ("hermes", "default")
+    with running_http_portal(None, log_path=tmp_path / "hermes-repair.log") as browser:
+        available = browser.perform("scan")[key]
+        connected = browser.perform("connect", target=available["target"])[key]
+        assert connected["status"] == "connected"
+        original = skill.read_bytes()
+        edited = original + b"\n<!-- local note -->\n"
+        skill.write_bytes(edited)
+        disconnected = browser.perform(
+            "disconnect", target=connected["target"], expected_issues=["kept_changes"],
+        )[key]
+        failed = browser.perform(
+            "connect", target=disconnected["target"],
+            expected_issues=["connect_failed:hermes:skill_config_conflict"],
+        )[key]
+        assert failed["issue"] == "skill_config_conflict"
+        assert skill.read_bytes() == edited
+        assert cli.main(["repair-skill", "hermes", "--apply"]) == 0
+        retried = browser.perform("connect", target=failed["target"])[key]
+        assert retried["status"] == "connected"
+        assert skill.read_bytes() == original
+        (backup,) = root.glob("*.md.bak")
+        assert backup.read_bytes() == edited
+
+
 def test_http_portal_failed_skill_removes_the_new_mcp_entry(tmp_path, monkeypatch):
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:
