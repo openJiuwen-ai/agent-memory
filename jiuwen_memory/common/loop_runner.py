@@ -137,7 +137,7 @@ class LoopRunner:
 def run_coro_sync(
     coro: Coroutine[Any, Any, _T],
     *,
-    timeout: float | None = 300.0,
+    timeout: float | None = None,
 ) -> _T:
     """Execute ``coro`` synchronously, safely handling active event loops.
 
@@ -146,10 +146,10 @@ def run_coro_sync(
     - Inside an active event loop (e.g. ``openjiuwen.core.workflow``
       ``WorkflowComponent.invoke()``, FastAPI async endpoints, Jupyter):
       copies the caller's ``contextvars`` context and runs ``coro`` on a
-      short-lived dedicated daemon thread with a bounded ``timeout`` (default
-      ``300.0`` seconds). If the timeout expires, the inner task is cancelled
-      via ``loop.call_soon_threadsafe`` and ``TimeoutError`` is raised so a
-      misbehaving or loop-reentrant coroutine cannot hang the caller forever.
+      short-lived dedicated worker thread. When an optional ``timeout`` is
+      provided and expires, the inner task is cancelled via
+      ``loop.call_soon_threadsafe`` and ``TimeoutError`` is raised.
+      ``TimeoutError`` raised by ``coro`` itself is propagated unmodified.
 
     Note:
         Calling synchronous APIs directly on an active event-loop thread
@@ -192,6 +192,8 @@ def run_coro_sync(
     try:
         return future.result(timeout=timeout)
     except TimeoutError:
+        if future.done():
+            raise
         timed_out = True
         if loop_holder and task_holder:
             with contextlib.suppress(RuntimeError):

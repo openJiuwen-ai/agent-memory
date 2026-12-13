@@ -17,6 +17,8 @@ from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security.types import AuthContext, Surface
 from jiuwen_memory.common.type_def import Scope
 
+pytestmark = pytest.mark.unit
+
 _TRACE_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("trace_var", default="unset")
 
 
@@ -105,6 +107,20 @@ def test_timeout_cancels_hanging_coro_inside_active_loop() -> None:
     async def _outer() -> None:
         with pytest.raises(TimeoutError, match="timed out"):
             run_coro_sync(_hang(), timeout=0.05)
+
+    asyncio.run(_outer())
+
+
+def test_inner_timeout_error_is_propagated_unmodified() -> None:
+    """TimeoutError raised by the coroutine itself is propagated without being rewritten."""
+
+    async def _raise_inner_timeout() -> None:
+        await asyncio.sleep(0)
+        raise TimeoutError("inner-original")
+
+    async def _outer() -> None:
+        with pytest.raises(TimeoutError, match="inner-original"):
+            run_coro_sync(_raise_inner_timeout(), timeout=5.0)
 
     asyncio.run(_outer())
 
