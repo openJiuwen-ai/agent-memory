@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-11 |
+| 最近一次修订日期 | 2026-12-14 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -285,7 +285,7 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 
 #### 任务记忆
 
-三个任务入口只接受已认证的同源 Portal 会话。HTTP 用 `http.portal_task_space` 绑定空间；本机服务优先读取已认证安装的固定项目。SDK 宿主通过 `launch_url(task_space=...)` 绑定，SDK Provider 可配置 `portal.task_space`。组织取自认证身份；共享 Portal 固定使用签发链接的 Provider。浏览器不能指定 Scope、凭据或实例。没有空间绑定或运行时未提供任务能力时，目录返回 `available: false` 与 `space_unbound` 或 `task_memory_unsupported`；权限错误仍正常返回。本机 Operator 未绑定任务空间时聚合当前组织已登记的全部空间，任务和正文命中增加 `space` 字段；空间超过 1000 个时目录返回 `space_budget_exceeded`，不静默返回部分空间。
+三个任务入口只接受已认证的同源 Portal 会话。HTTP 用 `http.portal_task_space` 绑定空间；本机服务优先读取已认证安装的固定项目。SDK 宿主通过 `launch_url(task_space=...)` 绑定，SDK Provider 可配置 `portal.task_space`。组织取自认证身份；共享 Portal 固定使用签发链接的 Provider。浏览器不能指定 Scope、凭据或实例。绑定目标安装的本机 Operator 会在会话签发时固化安装项目，并在每次任务请求复核安装连接状态、令牌、主体和项目；任一不一致返回 403，不把已打开页签静默切换到重新连接后的新项目。没有空间绑定或运行时未提供任务能力时，目录返回 `available: false` 与 `space_unbound` 或 `task_memory_unsupported`；权限错误仍正常返回。仅真正未绑定目标的独立 Operator 聚合当前组织已登记的全部空间，任务和正文命中增加 `space` 字段；空间超过 1000 个时目录返回 `space_budget_exceeded`，不静默返回部分空间。
 
 目录默认只读摘要，按不区分大小写的子串匹配标题、描述，按标题和 ID 排序。非空关键词且 `search_records: true` 时，另外在符合状态筛选的任务中搜索获授权的记忆正文；完整任务 ID 始终直接点查摘要并应用状态筛选，状态计数为 `null`。其他查询的状态计数基于空间内可见任务。
 

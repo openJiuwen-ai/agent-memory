@@ -97,9 +97,7 @@ LEASE_SECONDS = 60.0
 IDLE_EXIT_SECONDS = 600.0
 MAX_LOCAL_BODY_BYTES = 1024 * 1024
 SCAN_LOG_FILE = "scan.log"
-OPERATOR_MEMORY_VERBS = frozenset({
-    "delete", "get", "list", "search", "update",
-}) | TASK_MEMORY_VERBS
+OPERATOR_MEMORY_VERBS = frozenset({"delete", "get", "list", "search", "update"})
 
 
 def _mirror_profile_root(roots: Sequence[str], profile: str) -> str:
@@ -170,6 +168,16 @@ def _valid_turn_sources(sources: object) -> bool:
     return True
 
 
+def _operator_management_context(security):
+    return new_request_context(
+        replace(security.auth, role=Role.ROOT),
+        surface=security.surface,
+        peer=security.peer,
+        request_id=security.request_id,
+        attributes={**security.attributes, PERSONAL_OPERATOR_VIEW: "true"},
+    )
+
+
 class _LocalHttpServer(HttpServer):
     """The shared HTTP surface plus ``/local/*`` management routes."""
 
@@ -190,12 +198,33 @@ class _LocalHttpServer(HttpServer):
         self.classify_task_document = getattr(runtime, "classify_task_document", None)
         self.write_captured_task_document = getattr(runtime, "write_captured_task_document", None)
 
-    def browser_memory_context(self, verb, security, write_scope):
+    def browser_memory_context(self, verb, security, write_scope, task_memory_scope):
         """Bind target installations, then apply the local Operator management view."""
-        from jiuwen_memory_entry.local.portal_agents import is_operator, operator_destination
+        from jiuwen_memory_entry.local.portal_agents import (
+            OperatorBinding,
+            operator_binding,
+            operator_destination,
+        )
+
+        binding = operator_binding(
+            self._service.home, security, self._service.token_db(), write_scope,
+        )
+        if (
+            verb in TASK_MEMORY_VERBS
+            and security.auth.role is Role.USER
+            and isinstance(binding, OperatorBinding)
+        ):
+            expected = binding.task_scope
+            if expected is not None and task_memory_scope != expected:
+                raise PermissionDeniedError(message="task memory binding changed")
+            return _operator_management_context(security), write_scope
 
         destination = operator_destination(
-            self._service.home, security, self._service.token_db(), write_scope,
+            self._service.home,
+            security,
+            self._service.token_db(),
+            write_scope,
+            binding=binding,
         )
         if destination is not None:
             return destination
@@ -206,19 +235,18 @@ class _LocalHttpServer(HttpServer):
             return security, write_scope
         if security.auth.role is not Role.USER:
             return security, write_scope
-        if not is_operator(security, self._service.token_db()):
+        if binding is None:
             return security, write_scope
-        return new_request_context(
-            replace(security.auth, role=Role.ROOT),
-            surface=security.surface,
-            peer=security.peer,
-            request_id=security.request_id,
-            attributes={**security.attributes, PERSONAL_OPERATOR_VIEW: "true"},
-        ), None
+        return _operator_management_context(security), None
 
     def portal_task_scope(self, security):
+        from jiuwen_memory_entry.local.portal_agents import operator_binding
+
         auth = security.auth
         if auth.auth_method == "local_token" and not auth.delegation_id:
+            binding = operator_binding(self._service.home, security, self._service.token_db())
+            if binding is not None and binding.task_scope is not None:
+                return binding.task_scope
             try:
                 policy = self._service.install_policy(security)
             except ValidationError:
