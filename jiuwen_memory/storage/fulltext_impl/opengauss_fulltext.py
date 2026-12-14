@@ -134,16 +134,19 @@ class OpenGaussFulltextStore(OpenGaussStoreBase, FulltextStore):
                 for id_, content, metadata in cursor.fetchall()
             ]
 
-    @staticmethod
-    def _safe_metadata(raw: str | None, doc_id: Any) -> dict:
+    def _safe_metadata(self, raw: str | None, doc_id: Any) -> dict:
         """解析 metadata JSON，腐蚀时回退空 dict 并告警（不阻断检索）。"""
         if not raw:
             return {}
         try:
-            return json.loads(raw)
+            parsed = json.loads(raw)
         except (ValueError, TypeError):
             logger.warning("openGauss metadata corrupt for doc %s, using empty dict", doc_id)
             return {}
+        if not isinstance(parsed, dict):
+            logger.warning("openGauss metadata is not a JSON object for doc %s, using empty dict", doc_id)
+            return {}
+        return parsed
 
     @staticmethod
     def _plan_index(plan: Any) -> str | None:
