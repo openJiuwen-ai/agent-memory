@@ -402,7 +402,7 @@ def test_credential_rule_cannot_hide_a_malformed_placeholder(privacy):
         privacy.persist(unit)
 
 
-def test_custom_regex_timeout_releases_already_staged_ciphertext(tmp_path):
+def test_custom_regex_timeout_releases_already_staged_ciphertext(tmp_path, monkeypatch):
     privacy = RegexPrivacy(
         LocalEnvelopeCryptographyProvider(LocalKeyProvider(key_hex="11" * 32)),
         str(tmp_path / "bounded.sqlite"),
@@ -425,9 +425,15 @@ def test_custom_regex_timeout_releases_already_staged_ciphertext(tmp_path):
                 )
             )
         recovered = MemoryUnit(id="recovered", scope=SCOPE, segments=[Segment("13800138001")])
-        # The budget covers the whole prepare, ciphertext staging included; widen it so the
+        import time
+
+        # The budget covers the whole prepare, store I/O included, so freeze the clock: the
         # recovery checks that the staged fragment was released, not how slow the disk is.
-        privacy._regex_timeout = 30.0
+        frozen = time.monotonic()
+        monkeypatch.setattr(
+            "jiuwen_memory.common.security.privacy.privacy_impl.regex.time.monotonic",
+            lambda: frozen,
+        )
         privacy.prepare(recovered)
         assert "13800138001" not in recovered.content
     finally:
