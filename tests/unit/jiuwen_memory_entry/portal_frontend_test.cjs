@@ -1318,6 +1318,54 @@ async function dreamingChangesShowOnlyActualMemoryChanges() {
   assert.equal(panel.hidden, true);
 }
 
+async function dreamingExplainsSubmissionAndJobFailures() {
+  let denied = true;
+  let job = null;
+  const page = setup(async action => {
+    if (action === 'evolve') {
+      return denied ? response({error:'PermissionDeniedError'}, false, 403)
+        : response({job_id:'dreaming-job'});
+    }
+    assert.equal(action, 'job_status');
+    return response(job);
+  }, undefined, {
+    dreamingHandler: async () => response({available:true, latest:job}),
+  });
+  const button = page.get('run-dreaming');
+  const notice = page.get('notice');
+  const activity = page.get('dreaming-status');
+  await button.onclick();
+  assert.match(notice.textContent, /没有整理这些记忆的权限/);
+  denied = false;
+
+  for (const [type, hint] of [
+    ['PermissionDeniedError', /没有整理这些记忆的权限/],
+    ['ValidationError', /未通过校验/],
+    ['LLMServiceError', /模型服务请求失败/],
+    ['LLMTimeoutError', /模型请求超时/],
+    ['ConflictError', /变更冲突/],
+    ['BackendError', /记忆服务暂时不可用/],
+    ['UnknownError', /本次整理未完成/],
+  ]) {
+    job = {status:'failed', error_type:type, error:'internal gateway response'};
+    await button.onclick();
+    assert.match(notice.textContent, hint);
+    assert.match(activity.textContent, hint);
+    assert.doesNotMatch(notice.textContent, /internal gateway response/);
+  }
+
+  job = {status:'cancelled'};
+  await button.onclick();
+  assert.match(notice.textContent, /本次整理已取消/);
+  assert.match(activity.textContent, /本次整理已取消/);
+
+  job = {status:'running'};
+  page.run('let dreamingTestNow = 0; Date.now = () => (dreamingTestNow += 120000);');
+  await button.onclick();
+  assert.match(notice.textContent, /任务可能仍在运行/);
+  assert.doesNotMatch(activity.textContent, /未完成|已取消/);
+}
+
 async function profileSummaryUpdateUsesExistingJobs() {
   let body = '';
   let nextStatus = 'succeeded';
@@ -2112,6 +2160,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft();
   await profileHeroUsesProfileKeywordsAndAlwaysShowsHistory();
   await dreamingChangesShowOnlyActualMemoryChanges();
+  await dreamingExplainsSubmissionAndJobFailures();
   await profileSummaryUpdateUsesExistingJobs();
   await overviewCountsAndFailure();
   await freshCopy();
