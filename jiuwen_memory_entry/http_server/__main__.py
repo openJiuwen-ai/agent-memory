@@ -256,7 +256,7 @@ class HttpServer(Server):
             return _api_module.Scope(org=actor.org, space=space)
         return None
 
-    def browser_memory_context(self, verb, security, write_scope):
+    def browser_memory_context(self, verb, security, write_scope, task_memory_scope):
         return security, write_scope
 
     def agent_manager(self, address):
@@ -780,7 +780,10 @@ class HttpServer(Server):
                             else:
                                 if verb != "agent_connections":
                                     security, write_scope = srv.browser_memory_context(
-                                        verb, security, write_scope,
+                                        verb,
+                                        security,
+                                        write_scope,
+                                        task_memory_scope,
                                     )
                                 body = invoke_browser_api(
                                     srv.api, verb, payload, configuration=srv.configuration,

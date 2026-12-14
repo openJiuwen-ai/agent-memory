@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from contextlib import nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -30,6 +30,7 @@ from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.http_agents import AgentImportBusyError, HttpAgentTarget
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
+    Installation,
     _load_install,
     covered_instances,
     disconnect,
@@ -73,6 +74,20 @@ _INSTALL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 # A single connection can include a cold service start, reload and MCP handshake.
 _WORKER_TIMEOUT = 180
 _AUTO_TIMEOUT = 900
+
+
+@dataclass(frozen=True)
+class OperatorBinding:
+    """One resolved Operator identity, optionally bound to an installation."""
+
+    install: Installation | None
+    auth: object | None
+
+    @property
+    def task_scope(self) -> Scope | None:
+        if self.install is None:
+            return None
+        return Scope(org=self.install.actor.org, space=self.install.project)
 
 
 class OperatorHomesError(ValueError):
@@ -175,15 +190,17 @@ def is_operator(security, token_db: str) -> bool:
         store.close()
 
 
-def operator_destination(home, security, token_db, write_scope):
-    """Use the bound installation's own principal for its Portal memory view."""
-    from jiuwen_memory.api import LocalTokenStore, new_request_context
+def operator_binding(home, security, token_db, write_scope=None) -> OperatorBinding | None:
+    """Resolve an Operator identity and validate its optional installation target."""
+    from jiuwen_memory.api import LocalTokenStore
 
-    if not is_operator(security, token_db):
+    if security.auth.auth_method != "local_token" or security.auth.actor.user != _OWNER:
         return None
     store = LocalTokenStore(token_db)
     try:
         owner = store.install_for_digest(security.auth.credential_id) or ""
+        if owner == _OWNER:
+            return OperatorBinding(install=None, auth=None)
         if not owner.startswith(f"{_OWNER}:"):
             return None
         install_id = owner[len(_OWNER) + 1:]
@@ -209,6 +226,20 @@ def operator_destination(home, security, token_db, write_scope):
         write_scope.org != install.actor.org or write_scope.space != install.project
     ):
         raise PermissionDeniedError(message="target installation scope is invalid")
+    return OperatorBinding(install=install, auth=auth)
+
+
+def operator_destination(
+    home, security, token_db, write_scope, *, binding: OperatorBinding | None = None,
+):
+    """Use the bound installation's own principal for its Portal memory view."""
+    from jiuwen_memory.api import new_request_context
+
+    if binding is None:
+        binding = operator_binding(home, security, token_db, write_scope)
+    if binding is None or binding.install is None:
+        return None
+    install, auth = binding.install, binding.auth
     scope = replace(
         install.actor,
         space=install.project,
