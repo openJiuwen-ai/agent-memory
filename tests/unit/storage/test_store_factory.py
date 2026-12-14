@@ -244,6 +244,45 @@ def test_fs_update_missing_raises(fs: LocalFSStore) -> None:
         fs.update(SCOPE, "nope", io.BytesIO(b"a"))
 
 
+def test_fs_update_atomic_preserves_old_content_on_write_failure(fs: LocalFSStore) -> None:
+    """update 写入中途失败时旧内容不丢失：原子替换先写临时文件再 os.replace。"""
+    fs.insert(SCOPE, "x", io.BytesIO(b"old-content"))
+
+    class _BoomStream:
+        """读两字节后抛 IO 错误，模拟写入中途磁盘满 / IO 故障。"""
+
+        def __init__(self) -> None:
+            self._sent = 0
+
+        def read(self, size: int = -1) -> bytes:
+            if self._sent >= 2:
+                raise OSError("simulated disk full")
+            self._sent += 2
+            return b"ne"
+
+    with pytest.raises(BackendError):
+        fs.update(SCOPE, "x", _BoomStream())
+
+    with fs.get(SCOPE, "x") as fh:
+        assert fh.read() == b"old-content", "写入失败后旧内容应完好"
+
+
+def test_fs_update_temp_file_cleaned_on_failure(fs: LocalFSStore, tmp_path) -> None:
+    """update 失败后不留临时文件残留。"""
+    fs.insert(SCOPE, "x", io.BytesIO(b"old"))
+    scope_dir = tmp_path / "o1" / "u1"
+
+    class _FailStream:
+        def read(self, size: int = -1) -> bytes:
+            raise OSError("fail")
+
+    with pytest.raises(BackendError):
+        fs.update(SCOPE, "x", _FailStream())
+
+    temps = list(scope_dir.glob("x.*.tmp"))
+    assert not temps, f"临时文件未清理: {temps}"
+
+
 def test_fs_get_missing_raises(fs: LocalFSStore) -> None:
     with pytest.raises(NotFoundError):
         fs.get(SCOPE, "nope")

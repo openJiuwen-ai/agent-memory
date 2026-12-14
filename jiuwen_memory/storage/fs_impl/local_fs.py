@@ -11,6 +11,7 @@ from __future__ import annotations
 import mimetypes
 import os
 import shutil
+import tempfile
 from pathlib import Path
 from typing import BinaryIO
 
@@ -87,8 +88,22 @@ class LocalFSStore(FSStore):
         if not path.exists():
             raise NotFoundError(entity="file", key=ref)
         with wrap_backend(f"fs update {ref!r}"):
-            with open(path, "wb") as fh:
-                shutil.copyfileobj(data, fh)
+            # 原子替换：先写临时文件再 os.replace 覆盖目标。open("wb") 直接截断写
+            # 时若 copyfileobj 中途抛错（磁盘满/IO），旧内容已永久丢失——与 insert
+            # 的 "xb" + 半成品清理同理，update 比 insert 更严重：insert 失败只是
+            # 没建成文件（可重试），update 失败是旧内容不可恢复。os.replace 在同一
+            # 文件系统上为原子操作（POSIX rename / Win32 MoveFileEx）。
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=ref + ".", suffix=".tmp")
+            staged = Path(tmp_name)
+            try:
+                os.close(fd)  # 关闭 mkstemp 返回的 fd，交由 open 重新打开写入
+                with staged.open("wb") as fh:
+                    shutil.copyfileobj(data, fh)
+                os.replace(staged, path)
+            except BaseException:
+                staged.unlink(missing_ok=True)
+                raise
         return ref
 
     def delete(self, scope: Scope, ref: str) -> None:
