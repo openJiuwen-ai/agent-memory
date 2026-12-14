@@ -19,6 +19,7 @@ import os
 
 import pytest
 
+from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.type_def import (
     COORDS_KEY,
     MD_FILENAME_KEY,
@@ -182,7 +183,9 @@ def test_render_block_falls_back_to_md_title_when_no_team() -> None:
     assert LocalMarkdownStore._render_block(unit, "hello", "daily_memory") == "# \nhello\n\n"
 
     unit.system_metadata[MD_TITLE_KEY] = "Frontend\nframework"
-    assert LocalMarkdownStore._render_block(unit, "hello", "daily_memory") == "# Frontend framework\nhello\n\n"
+    assert LocalMarkdownStore._render_block(unit, "hello", "daily_memory") == (
+        "# Frontend framework\nhello\n\n"
+    )
 
 
 # -- write 落盘与回填 -------------------------------------------------------- #
@@ -332,16 +335,12 @@ def test_replace_content_rejects_dotdot_escape(tmp_path) -> None:
     """md_filename 含 .. 逃逸 root → ValidationError（md_filename 源于调用方可写
     的 system_metadata，不可信——逃逸是非法输入，fail-closed 而非返 False）。
     """
-    from jiuwen_memory.common.errors import ValidationError
-
     store = _store(tmp_path)
     with pytest.raises(ValidationError):
         store.replace_content(SCOPE, "../escape.md", "a", "b")
 
 
 def test_remove_content_rejects_dotdot_escape(tmp_path) -> None:
-    from jiuwen_memory.common.errors import ValidationError
-
     store = _store(tmp_path)
     with pytest.raises(ValidationError):
         store.remove_content(SCOPE, "memory/../../escape.md", "a")
@@ -353,16 +352,12 @@ def test_replace_content_rejects_absolute_path(tmp_path) -> None:
     用 os.path.abspath 产出平台无关的绝对路径（与 remove 侧同款），
     避免硬编码 Windows 盘符在 POSIX 上不被 isabs 识别而漏拒。
     """
-    from jiuwen_memory.common.errors import ValidationError
-
     store = _store(tmp_path)
     with pytest.raises(ValidationError):
         store.replace_content(SCOPE, os.path.abspath("evil.md"), "a", "b")
 
 
 def test_remove_content_rejects_absolute_path(tmp_path) -> None:
-    from jiuwen_memory.common.errors import ValidationError
-
     store = _store(tmp_path)
     with pytest.raises(ValidationError):
         store.remove_content(SCOPE, os.path.abspath("evil.md"), "a")
@@ -372,8 +367,6 @@ def test_write_rejects_project_coord_escape(tmp_path) -> None:
     """write 的第三条注入路径：coords.project 拼进 md 路径——../../evil 同样穿透，
     _safe_abs_path 收口后抛 ValidationError，不落盘任何文件。
     """
-    from jiuwen_memory.common.errors import ValidationError
-
     store = _store(tmp_path)
     unit = _unit(
 "u1",
@@ -391,8 +384,6 @@ def test_write_rejects_project_coord_escape(tmp_path) -> None:
 def test_safe_abs_path_rejects_symlink_escape(tmp_path) -> None:
     """symlink 指向 root 外的文件——realpath 解析出真实位置后同样被拒。"""
     import os as _os
-
-    from jiuwen_memory.common.errors import ValidationError
 
     root = tmp_path / "md_root"
     root.mkdir()
@@ -499,12 +490,9 @@ def test_read_content_returns_empty_when_file_missing(tmp_path) -> None:
 def test_read_content_rejects_path_escape(tmp_path) -> None:
     """basename 逃逸 ``..`` 足够深（逃出 root）由 ``_safe_abs_path`` 拒绝。
 
-    ``resolve_md_path`` 会拼出 ``memory/daily_memory/<basename>``，basename 的 ``..``
-    若层数足够会逃出 root——``_safe_abs_path`` 的 realpath + commonpath 收口拒绝。
-    层数不足（``../../etc`` 经 daily_memory 消化回 root 内）不逃逸，是预期边界。
+    ``resolve_md_path`` 在路径拼接前拒绝文件名中的路径分隔符，
+    即使归一化后仍在 root 内也不允许；最终路径仍由 ``_safe_abs_path`` 校验。
     """
-    from jiuwen_memory.common.errors import ValidationError
-
     store = _store(tmp_path)
     # daily_memory/ 前缀吃掉两层 ..，需足够深才逃出 root（tmp_path 上一层之外）
     with pytest.raises(ValidationError):
@@ -678,8 +666,6 @@ def test_edit_content_raises_not_found_when_old_text_absent(tmp_path) -> None:
 
 def test_edit_content_raises_validation_when_old_text_not_unique(tmp_path) -> None:
     """old_text 不唯一（count>1）抛 ValidationError。"""
-    from jiuwen_memory.common.errors import ValidationError
-
     store = _store(tmp_path)
     meta = {MEMORY_CLASS_KEY: "long_term_memory", COORDS_KEY: {"project": ""}}
     store.write(SCOPE, [_unit("u1", "dup", meta)])
@@ -767,3 +753,23 @@ def test_title_logs_redact_pii_without_changing_document(
     assert unit.system_metadata[COORDS_KEY]["team"] == team, (
         "business coordinates must remain intact"
     )
+
+
+@pytest.mark.parametrize("filename,project", [
+    ("../../USER.md", ""), ("..\\..\\USER.md", ""), ("/USER.md", ""),
+    ("C:USER.md", ""), ("MEMORY.md", "../victim"), ("MEMORY.md", "p/../victim"),
+])
+@pytest.mark.parametrize("operation", ["read", "edit", "restore"])
+def test_file_operations_reject_non_basename_coordinates(tmp_path, filename, project, operation):
+    store = _store(tmp_path)
+    profile = tmp_path / "USER.md"
+    profile.write_text("# profile\nprivate fact\n\n", encoding="utf-8")
+    original = profile.read_bytes()
+    with pytest.raises(ValidationError):
+        if operation == "read":
+            store.read_content(SCOPE, filename, project=project)
+        elif operation == "edit":
+            store.edit_content(SCOPE, filename, "private fact", "changed", project=project)
+        else:
+            store.restore_content(SCOPE, filename, "changed", project=project)
+    assert profile.read_bytes() == original

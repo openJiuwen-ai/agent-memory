@@ -54,6 +54,7 @@ from jiuwen_memory.construction.evolver_impl.conflict_consolidator import (
 )
 from jiuwen_memory.construction.evolver_impl.memory_consolidation import (
     MemoryConsolidation,
+    _compatible,
     _member,
     consolidate,
 )
@@ -2352,7 +2353,8 @@ def test_exact_repeats_bypass_model_and_related_pairs_share_one_review():
     assert commit.call_count == 2
 
 
-def test_consolidation_finds_exact_duplicate_after_unreadable_member_in_large_cluster():
+@pytest.mark.parametrize("cross_class", [False, True])
+def test_consolidation_finds_exact_duplicate_after_unreadable_member_in_large_cluster(cross_class):
     scope = Scope(org="local", user="alice")
 
     def fact(identifier, text):
@@ -2364,6 +2366,10 @@ def test_consolidation_finds_exact_duplicate_after_unreadable_member_in_large_cl
     existing = [fact(f"old-{i:02}", f"fruit preference {i}") for i in range(12)]
     exact = fact("old-12", "I like apples")
     seed = fact("seed", "I like apples")
+    if cross_class:
+        for unit in existing:
+            unit.segments[0].content = seed.content
+            unit.system_metadata["memory_class"] = "another_class"
     existing.append(exact)
     records = {unit.id: unit for unit in existing}
     members = [_member(unit, [1.0], "fruit") for unit in existing]
@@ -2460,3 +2466,96 @@ def test_new_statement_matches_readable_cluster_center_even_when_members_do_not_
     )
     (assignment,) = store.save_consolidation_members.call_args.args[2]
     assert (assignment.unit_id, assignment.cluster_id) == ("new", "fruit")
+
+
+@pytest.mark.parametrize(
+    ("case", "review", "archive"),
+    [
+        ("preference", False, True),
+        ("event", True, False),
+        ("event_missing_time", True, False),
+        ("event_both_missing", True, False),
+        ("different_tier", True, True),
+        ("different_end", True, False),
+        ("annotations", True, False),
+        ("structured_annotations", True, True),
+        ("different_class", True, False),
+    ],
+)
+def test_consolidation_review_and_write_boundaries(case, review, archive):
+    event = case.startswith("event")
+    units = [
+        MemoryUnit(
+            id=str(day), scope=Scope(org="local", user="alice", agent=str(day), session=str(day)),
+            tier=MemoryTier.EPISODIC if event else MemoryTier.SEMANTIC,
+            source_ref=f"source-{day}",
+            temporal=Temporal(t_event=datetime(2026, 1, day, tzinfo=UTC)),
+            segments=[Segment(content="完成评审" if event else "喜欢 Python")],
+        )
+        for day in (1, 2)
+    ]
+    older, newer = units
+    if case == "event_missing_time":
+        newer.temporal.t_event = None
+    elif case == "event_both_missing":
+        older.temporal.t_event = None
+        newer.temporal.t_event = None
+    elif case == "different_tier":
+        newer.tier = MemoryTier.EPISODIC
+    elif case == "different_end":
+        newer.temporal.t_invalid = datetime(2099, 1, 1, tzinfo=UTC)
+    elif case == "annotations":
+        newer.user_metadata["topic"] = "coding"
+        newer.segments[0].content = "偏好 Python"
+    elif case == "structured_annotations":
+        older.user_metadata["labels"] = {"topics": ["coding"]}
+        newer.user_metadata["labels"] = {"topics": ["coding"]}
+        newer.segments[0].content = "偏好 Python"
+    elif case == "different_class":
+        newer.system_metadata.update(memory_class="user_profile", md_filename="USER.md")
+        older.system_metadata.update(
+            memory_class="long_term_memory", md_filename="memory/MEMORY.md",
+        )
+        newer.segments[0].content = "偏好 Python"
+
+    def respond(messages, **kwargs):
+        payload = json.loads(messages[-1].content)
+        [pair] = payload["pairs"]
+        assert len(payload["memories"]) == 2
+        action = "complement" if case == "different_class" else "duplicate"
+        return json.dumps({"decisions": [{**pair, "action": "keep" if event else action}]})
+
+    def commit(_before, _after, on_commit):
+        on_commit()
+        return True
+
+    model = Mock()
+    model.chat.side_effect = respond
+    key = scoped_unit_key(newer.scope, newer.id)
+    result = consolidate([newer], {key: [older]}, {key: "c"}, commit, lambda: None, lambda: model)
+    assert model.chat.call_count == int(review)
+    assert result.archived_ids == ([newer.id] if archive else [])
+    assert not result.deferred_ids
+
+
+@pytest.mark.parametrize("field", [
+    "project", "team", "group", "collective_parent_project", "collective_parent_team",
+    "shareable", "collective_destination",
+])
+def test_consolidation_preserves_ownership_boundaries(field):
+    scope = Scope(org="local", user="alice")
+    left = MemoryUnit(id="a", scope=scope)
+    right = MemoryUnit(id="b", scope=scope)
+    left.system_metadata[field] = True if field == "shareable" else "team"
+    assert not _compatible(left, right)
+
+
+def test_consolidation_keeps_diary_dates_separate():
+    scope = Scope(org="local", user="alice")
+    left = MemoryUnit(id="a", scope=scope)
+    right = MemoryUnit(id="b", scope=scope)
+    left.system_metadata = {"md_filename": "memory/daily_memory/2026-01-01.md"}
+    right.system_metadata = {"md_filename": "memory/daily_memory/2026-01-02.md"}
+    assert not _compatible(left, right)
+    right.system_metadata["md_filename"] = "memory/MEMORY.md"
+    assert not _compatible(left, right)

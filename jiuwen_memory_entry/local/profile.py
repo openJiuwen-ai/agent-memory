@@ -7,7 +7,7 @@ from jiuwen_memory.api import RequestSecurityContext, Scope, Surface, new_reques
 
 
 def project_profile_context(
-    security: RequestSecurityContext, project: str,
+    security: RequestSecurityContext, project: str, *, surface: Surface = Surface.INTERNAL,
 ) -> RequestSecurityContext | None:
     """Scope an authenticated owner's context to a project already verified by the caller."""
     actor = security.auth.actor
@@ -18,7 +18,7 @@ def project_profile_context(
     owner = Scope(org=actor.org, space=project, user=actor.user)
     return new_request_context(
         replace(security.auth, actor=owner),
-        surface=Surface.INTERNAL,
+        surface=surface,
         peer=security.peer,
         attributes=security.attributes,
         request_id=security.request_id,

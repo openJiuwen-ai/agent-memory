@@ -10,28 +10,26 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Mapping
 
 # ${VAR} 或 ${VAR:-默认值}
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
-def _sub_env(m: re.Match[str]) -> str:
-    name, default = m.group(1), m.group(2)
-    return os.environ.get(name, default if default is not None else "")
-
-
-def expand_env(obj):
+def expand_env(obj, env: Mapping[str, str] | None = None):
     """递归把字符串叶子里的 ``${VAR}`` / ``${VAR:-默认}`` 用环境变量展开。"""
+    if env is None:
+        env = os.environ
     if isinstance(obj, str):
-        return _ENV_RE.sub(_sub_env, obj)
+        return _ENV_RE.sub(lambda m: env.get(m[1], m[2] or ""), obj)
     if isinstance(obj, dict):
-        return {k: expand_env(v) for k, v in obj.items()}
+        return {k: expand_env(v, env) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [expand_env(v) for v in obj]
+        return [expand_env(v, env) for v in obj]
     return obj
 
 
-def load_layer(path: str) -> dict:
+def load_layer(path: str, *, env: Mapping[str, str] | None = None) -> dict:
     """读一层配置文件：``.yml/.yaml`` 走 YAML，其余按 JSON；读后做环境变量展开。"""
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
@@ -41,4 +39,4 @@ def load_layer(path: str) -> dict:
         data = yaml.safe_load(text) or {}
     else:
         data = json.loads(text) if text.strip() else {}
-    return expand_env(data)
+    return expand_env(data, env)

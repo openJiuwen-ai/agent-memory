@@ -19,8 +19,13 @@ def observation_date(unit: MemoryUnit) -> str:
     return datetime.now(UTC).date().isoformat()
 
 
+def observation_content(unit: MemoryUnit) -> str:
+    """动态策略展示的正文。动作来源必须与展示内容完全一致。"""
+    return truncate_unit_content(unit.content, limit=CONTENT_MAX_UNIT_CHARS)
+
+
 def _format_unit_body(unit: MemoryUnit) -> str:
-    truncated = truncate_unit_content(unit.content, limit=CONTENT_MAX_UNIT_CHARS)
+    truncated = observation_content(unit)
     role = message_role_of(unit)
     if not role:
         return truncated

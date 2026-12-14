@@ -403,37 +403,34 @@ def test_credential_rule_cannot_hide_a_malformed_placeholder(privacy):
 
 
 def test_custom_regex_timeout_releases_already_staged_ciphertext(tmp_path, monkeypatch):
+    from jiuwen_memory.common.security.privacy.privacy_impl.static_privacy_classifier import (
+        StaticPrivacyClassifier,
+    )
+
+    detect = StaticPrivacyClassifier.detect
+    timeout_input = "trigger deadline"
+
+    def expire_selected_input(classifier, text, *, deadline, capacity, protected):
+        if text == timeout_input:
+            deadline = float("-inf")
+        return detect(classifier, text, deadline=deadline, capacity=capacity, protected=protected)
+
+    monkeypatch.setattr(StaticPrivacyClassifier, "detect", expire_selected_input)
     privacy = RegexPrivacy(
         LocalEnvelopeCryptographyProvider(LocalKeyProvider(key_hex="11" * 32)),
         str(tmp_path / "bounded.sqlite"),
-        regex_timeout=0.01,
         staging_limit=1,
-        rules=[
-            {"level": "S2", "pattern": r"1[3-9]\d{9}"},
-            {"level": "S3", "pattern": "(a+)+$"},
-        ],
+        rules=[{"level": "S2", "pattern": r"1[3-9]\d{9}"}],
     )
     try:
-        with pytest.raises(ValidationError, match="regex timeout"):
-            privacy.prepare(
-                MemoryUnit(
-                    id="timeout", scope=SCOPE,
-                    user_metadata={
-                        "phone": "13800138000",
-                        "attack": "a" * 20000 + "!",
-                    },
-                )
-            )
-        recovered = MemoryUnit(id="recovered", scope=SCOPE, segments=[Segment("13800138001")])
-        import time
-
-        # The budget covers the whole prepare, store I/O included, so freeze the clock: the
-        # recovery checks that the staged fragment was released, not how slow the disk is.
-        frozen = time.monotonic()
-        monkeypatch.setattr(
-            "jiuwen_memory.common.security.privacy.privacy_impl.regex.time.monotonic",
-            lambda: frozen,
+        failed = MemoryUnit(
+            id="timeout", scope=SCOPE,
+            segments=[Segment("13800138000"), Segment(timeout_input)],
         )
+        with pytest.raises(ValidationError, match="regex timeout"):
+            privacy.prepare(failed)
+        assert "13800138000" not in failed.segments[0].content
+        recovered = MemoryUnit(id="recovered", scope=SCOPE, segments=[Segment("13800138001")])
         privacy.prepare(recovered)
         assert "13800138001" not in recovered.content
     finally:

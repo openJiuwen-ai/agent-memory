@@ -18,7 +18,7 @@ pytestmark = pytest.mark.integration
 @pytest.mark.parametrize("framework", ["openjiuwen"])
 @pytest.mark.parametrize("choice", list(ApprovalChoice))
 def test_browser_same_chat(llm_server, sdk_source, framework, choice):
-    if not os.environ.get("MINDVAULT_PLAYWRIGHT") or not os.environ.get("MINDVAULT_BROWSER"):
+    if not os.environ.get("MEMORYVAULT_PLAYWRIGHT") or not os.environ.get("MEMORYVAULT_BROWSER"):
         pytest.skip("需要显式指定隔离浏览器和 Playwright 路径")
     uvicorn = pytest.importorskip("uvicorn")
     pytest.importorskip("openjiuwen")

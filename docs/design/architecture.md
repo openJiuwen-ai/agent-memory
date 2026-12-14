@@ -654,7 +654,7 @@ agent-memory/
 │   └── RULES.md
 │
 ├── jiuwen_memory_adapter/                   # Agent 记忆 Provider 与独立安全插件
-│   ├── agent_security/              #   MindVault SDK：安全核心、框架驱动、可选记忆后端
+│   ├── agent_security/              #   memoryVault：安全核心、框架驱动、可选记忆后端
 │   ├── jiuwenswarm/
 │   ├── openclaw/
 │   ├── codex/
