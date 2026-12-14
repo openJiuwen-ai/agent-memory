@@ -205,6 +205,8 @@ def operator_binding(home, security, token_db, write_scope=None) -> OperatorBind
         if not owner.startswith(f"{_OWNER}:"):
             return None
         install_id = owner[len(_OWNER) + 1:]
+        if not _INSTALL_ID.fullmatch(install_id):
+            raise PermissionDeniedError(message="invalid operator install id")
         install = _load_install(home, install_id)
         if install is None or install.state != STATE_CONNECTED:
             raise PermissionDeniedError(message="target installation is disconnected")
