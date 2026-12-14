@@ -1243,9 +1243,10 @@ async function profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft() {
 async function profileHeroUsesProfileKeywordsAndAlwaysShowsHistory() {
   let body = '## 人物档案\n维护记忆服务。\n\n## 个人偏好与协作方式\n- **先给结论**：随后补充细节。\n\n'
     + '## 当前阶段与长期目标\n\n## 工作背景与常用环境\n常用项目：agent-memory。';
+  let keywords = '技术调研 | 证据优先';
   let completed = null;
   const page = setup(() => assert.fail('unexpected API'), undefined, {
-    profileHandler: async () => response({available: true, body, revision: 'r1'}),
+    profileHandler: async () => response({available: true, body, keywords, revision: 'r1'}),
     dreamingHandler: async () => response({available: true, completed}),
   });
   await page.run('loadProfileSummary()');
@@ -1253,8 +1254,12 @@ async function profileHeroUsesProfileKeywordsAndAlwaysShowsHistory() {
   const footer = page.get('profile-summary-footer');
   const avatar = () => hero.children[0].children[0].children[0].textContent;
   assert.equal(avatar(), 'M');
-  assert.match(hero.textContent, /先给结论/);
-  assert.match(hero.textContent, /agent-memory/);
+  assert.match(hero.textContent, /技术调研/);
+  assert.match(hero.textContent, /证据优先/);
+  assert.doesNotMatch(hero.textContent, /agent-memory/);
+  keywords = undefined;
+  await page.run('loadProfileSummary()');
+  assert.doesNotMatch(hero.textContent, /技术调研|先给结论|agent-memory/);
   assert.equal(footer.hidden, false);
   assert.match(footer.textContent, /暂无整理记录/);
 

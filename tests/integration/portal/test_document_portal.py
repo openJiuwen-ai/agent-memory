@@ -1189,7 +1189,8 @@ def test_portal_profile_summary_reads_and_edits_existing_dreaming_document(
     owner = security.auth.actor
     path = tmp_path / profile_document.relative_path(owner)
     path.parent.mkdir(parents=True)
-    path.write_text(profile_document.pack("## 用户偏好\n- 先给结论。\n", 7), encoding="utf-8")
+    initial_text = "## 用户偏好\n- 先给结论。\n\n<!-- keywords: 结论优先 | 中文交流 -->\n"
+    path.write_text(profile_document.pack(initial_text, 7), encoding="utf-8")
     runtime = assemble_runtime(config=document_config(tmp_path))
     try:
         portal = start_portal(runtime, security_provider=lambda: security)
@@ -1208,6 +1209,7 @@ def test_portal_profile_summary_reads_and_edits_existing_dreaming_document(
             assert browser.call("dreaming-activity", {"scope": {"user": "other"}})[0] == 400
             status, initial = browser.call("profile_summary", {})
             assert status == 200 and initial["body"] == "## 用户偏好\n- 先给结论。\n"
+            assert initial["keywords"] == "结论优先 | 中文交流"
             assert browser.call("profile-summary", {"scope": {"user": "other"}})[0] == 400
             with pytest.raises(PermissionDeniedError):
                 runtime.api.read_md_file(
@@ -1226,7 +1228,7 @@ def test_portal_profile_summary_reads_and_edits_existing_dreaming_document(
                 )
             assert browser.call("profile-summary-edit", {"body": "new", "revision": None})[0] == 400
             status, saved = browser.call("profile_summary_edit", {
-                "body": "## 个人偏好与协作方式\n- 回答用中文。\n",
+                "body": "## 个人偏好与协作方式\n回答用中文。\n",
                 "revision": initial["revision"],
             })
             assert status == 200

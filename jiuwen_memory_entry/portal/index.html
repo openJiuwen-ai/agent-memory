@@ -4069,24 +4069,6 @@ function renderProfileBody(root, body, level) {
   }
 }
 
-function profileKeywords(doc) {
-  const labels = [];
-  const terms = [];
-  for (const line of doc.lines.slice(doc.start)) {
-    const text = line.trim().replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '');
-    const label = /^(?:\*\*([^*]{2,20})\*\*|#{3,6}\s+(.{2,20})$|([^：:，。！？]{2,16})[：:])/.exec(text);
-    if (label) labels.push((label[1] || label[2] || label[3]).replace(/[：:]$/, '').trim());
-    terms.push(...text.match(/[A-Za-z][A-Za-z0-9+#.]*(?:[-_][A-Za-z0-9]+)+|[A-Z][A-Z0-9]{1,}|[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]*|[+#]+|\d+)+/g) || []);
-  }
-  const keywords = new Map();
-  for (const term of [...labels, ...terms]) {
-    if (term.length >= 2 && term.length <= 20 && !keywords.has(term.toLowerCase())) {
-    keywords.set(term.toLowerCase(), term);
-    }
-  }
-  return [...keywords.values()].slice(0, 7);
-}
-
 function renderProfileHero(doc = profileSummary && profileDocument(profileSummary.body)) {
   const hero = $('profile-summary-hero');
   hero.hidden = !doc;
@@ -4115,7 +4097,7 @@ function renderProfileHero(doc = profileSummary && profileDocument(profileSummar
   }
   hero.append(top);
 
-  const keywords = profileKeywords(doc);
+  const keywords = profileSummary?.keywords?.split(' | ') || [];
   if (keywords.length) {
     const pills = node('div', undefined, 'portrait-pills');
     setText(pills, msg('profilePortraitKeywords'), 'aria-label');
