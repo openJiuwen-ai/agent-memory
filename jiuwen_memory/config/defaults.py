@@ -331,7 +331,7 @@ def default_config_dict() -> dict[str, Any]:
         "dedup": {
             _D: {
                 "target": "vector",
-                "params": {"embedder": _D},
+                "params": {"embedder": _D, "chunker": _D},
             }
         },
         "evolver": {
@@ -348,6 +348,14 @@ def default_config_dict() -> dict[str, Any]:
                     "message_store": _D,
                     "dedup": _D,
                     "llm": _D,
+                    # 去重判定档位缺省值显式落表（与 S05/API 文档一致）：
+                    # < medium → ADD；medium ~ high → LLM 判定；
+                    # ≥ high 且无实质差异 → direct NOOP。仅精确重复才短路。
+                    # 优先级：本实例 params > globals 同名键 > 组件代码默认值。这两个键
+                    # 在此显式声明后，`globals.dedup_*_similarity` 不再对本实例生效；
+                    # 要调节阈值请写在本 params 内（与 API 文档示例一致）。
+                    "dedup_medium_similarity": 0.7,
+                    "dedup_high_similarity": 1.0,
                 },
             },
             # dynamic：EXTRACT 走动态 prompt 四步编排（extract→consolidate→reflect→落盘）。

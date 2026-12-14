@@ -117,6 +117,21 @@ def test_local_scope_is_injected_without_mutating_arguments():
     assert search_arguments == {"query": "remember"}
 
 
+def test_local_add_injects_installation_source():
+    result = _apply_local_scope(
+        "agent_memory_add",
+        {"content": "remember this"},
+        LOCAL_SCOPE,
+        local_source="codex",
+    )
+
+    assert result == {
+        "content": "remember this",
+        "scope": LOCAL_SCOPE,
+        "system_metadata": {"source_app": "codex"},
+    }
+
+
 def test_local_scope_rejects_caller_supplied_scope_and_search_context():
     with pytest.raises(ValueError, match="scope is managed automatically"):
         _apply_local_scope(
@@ -174,6 +189,18 @@ def test_conflict_without_receipt_stays_rejected():
 def test_add_accepts_a_top_level_array_response():
     client = _client(lambda request: httpx.Response(200, json=[{"id": "u1"}]))
     assert client.call("add", {"content": "x"}) == [{"id": "u1"}]
+
+
+def test_connect_failure_can_be_raised_for_safe_local_retry():
+    def transport(request):
+        raise httpx.ConnectError("service moved", request=request)
+
+    client = _client(transport)
+    with pytest.raises(httpx.ConnectError):
+        client.call("search", {"query": "x"}, raise_on_connect_error=True)
+    assert client.call("search", {"query": "x"}) == {
+        "status": "unknown", "error": "transport_unavailable",
+    }
 
 
 def test_remote_mode_tool_list_is_unchanged():

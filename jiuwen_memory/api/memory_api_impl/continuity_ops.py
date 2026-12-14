@@ -592,6 +592,10 @@ class ContinuityOpsMixin:
                     raise ValidationError(
                         "idempotency_key must equal the continuity event key"
                     )
+                source_app = configured.get("source_app")
+                write_metadata = dict(item.system_metadata or {})
+                if isinstance(source_app, str) and source_app.strip():
+                    write_metadata["source_app"] = source_app.strip()
             except AgentMemoryError as exc:
                 rejected.append((index, exc, expected_key))
                 if stop_on_error:
@@ -626,6 +630,7 @@ class ContinuityOpsMixin:
                         claimed_author=continuity.claimed_author,
                         duty_ids=duty_ids,
                     ),
+                    "system_metadata": write_metadata,
                     "request_fingerprint": fingerprint(
                         {
                             "content": item.content,
@@ -793,7 +798,7 @@ class ContinuityOpsMixin:
             item = entry["item"]
             target = item.scope
             # 与单条 _role_writer 一致：接续写入固定 infer/middle=false。
-            merged = {**(write.metadata or {}), **(item.system_metadata or {}),
+            merged = {**(write.metadata or {}), **entry["system_metadata"],
                       "infer": "false", "middle": "false"}
             items.append(
                 BatchWriteItem(
@@ -889,6 +894,10 @@ class ContinuityOpsMixin:
             or scope.space not in configured.get("projects", [])
         ):
             raise PermissionDeniedError("add")
+        source_app = configured.get("source_app")
+        write_metadata = dict(system_metadata or {})
+        if isinstance(source_app, str) and source_app.strip():
+            write_metadata["source_app"] = source_app.strip()
         read = self._role_reader(security, scope)
         # 经验条目的适用职责只以 `duty:<id>` 标签承载（ContinuityWrite 无独立字段），
         # 这里必须还原回事件，否则视图里经验条目的 duties 永远为空。
@@ -933,7 +942,7 @@ class ContinuityOpsMixin:
             self._role_writer(
                 scope, security, event_time=event_time, tags=tags,
                 source_ref=continuity.source_locator or "",
-                source=source, assets=assets, system_metadata=system_metadata,
+                source=source, assets=assets, system_metadata=write_metadata,
                 user_metadata=user_metadata, occurred_at=occurred_at,
                 document_memory_class=document_memory_class,
             ),

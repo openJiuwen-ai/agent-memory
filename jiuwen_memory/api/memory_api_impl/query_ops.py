@@ -20,6 +20,7 @@ from jiuwen_memory.api.collective import (
     select_collective_coordinates,
 )
 from jiuwen_memory.api.personal_memory import (
+    PERSONAL_OPERATOR_VIEW,
     PERSONAL_PROJECT_SPACE,
     PersonalScopeBinding,
     personal_scope_binding,
@@ -93,6 +94,7 @@ from jiuwen_memory.control.evolution.validation import (
     validate_evolve_options,
     validate_evolve_request,
 )
+from jiuwen_memory.control.ingest_job import DialogueForgetSelector
 from jiuwen_memory.control.pipeline import route_value_of
 from jiuwen_memory.control.types import (
     BackgroundJobStartResult,
@@ -803,9 +805,10 @@ class QueryOpsMixin:
             security, _TrustedRequestTarget(Action.READ, "personal_scope_discovery", identity)
         )
         principal.require_principal(identity)
+        operator_view = security.attributes.get(PERSONAL_OPERATOR_VIEW) == "true"
         eligible: list[PersonalScopeBinding] = []
         for scope in self._queries.candidate_scopes():
-            binding = personal_scope_binding(identity, scope)
+            binding = personal_scope_binding(identity, scope, operator_view=operator_view)
             if binding is not None:
                 eligible.append(deepcopy(binding))
         return eligible
@@ -1527,7 +1530,22 @@ class QueryOpsMixin:
         return BatchUpdateResult(outcomes=outcomes)
 
     def delete(self, selector: DeleteSelector, *, security: RequestSecurityContext) -> list[str]:
-        if selector.expected_digests and not self.supports_conditional_delete():
+        if isinstance(selector, DialogueForgetSelector):
+            raise ValidationError("Dialogue forget requires an authorized write request")
+        return self._delete_with_preflight(selector, security=security)
+
+    def _delete_with_preflight(
+        self, selector: DeleteSelector, *, security: RequestSecurityContext,
+        before_commit: Callable[[], None] | None = None,
+    ) -> list[str]:
+        """共用公开删除的鉴权和审计，内部准备操作只能在全部预检通过后执行。"""
+        if before_commit is not None:
+            if (
+                not isinstance(selector, DialogueForgetSelector)
+                or not self._engine.supports_atomic_forget()
+            ):
+                raise UnsupportedCapabilityError("dialogue_forget", "atomic_batch", "backend")
+        elif selector.expected_digests and not self.supports_conditional_delete():
             raise UnsupportedCapabilityError(
                 "conditional_delete",
                 "expected_digests",
@@ -1559,6 +1577,10 @@ class QueryOpsMixin:
                 context=selector_context,
             )
         contexts = asyncio.run(self._queries.permission_contexts_for_delete(selector))
+        if before_commit is not None:
+            context_ids = {ctx.unit_id for ctx in contexts}
+            if context_ids != set(selector.unit_ids):
+                raise ConflictError(message="Forget targets changed before authorization")
         if not contexts:
             auth = self._authorize(
                 security,
@@ -1587,6 +1609,8 @@ class QueryOpsMixin:
                 auth.update(unit_auth)
         # mutation 前审计完整性预检与故障隔离（R3，计划 §9.3）。
         self._ensure_audit_integrity_healthy()
+        if before_commit is not None:
+            before_commit()
         deleted = asyncio.run(self._commands.delete(selector))
         if self._privacy is not None:
             # IndexBuilder covers normal removals; this also revokes raw-message

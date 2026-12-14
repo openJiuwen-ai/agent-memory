@@ -289,10 +289,11 @@ from jiuwen_memory.storage.types import VectorQuery, VectorRecord
 | `search(scope, query)` | `list[ScoredID]` | 在 Scope 内做 ANN 检索 |
 | `recall(scope, query, output_fields=None)` | `list[ScoredHit]` | 可选单请求回带 payload 的 ANN 能力；默认抛 `NotImplementedError` |
 | `score_higher_is_better()` | `bool` | 返回分数方向；默认 `True` |
+| `similarity_metric()` | `str \| None` | 返回 `search` 分数的标准化小写相似度度量（`"cosine"` / `"ip"` / `None`）；默认 `None`，具体后端在 `vector_impl/` 中覆写 |
 
 `VectorRecord` 由 `id`、`vector`、`metadata` 组成。`VectorQuery` 由 `vector`、`top_k`、`filters`、`return_metadata` 组成。
 
-`recall()` 是可选优化 API，目前 `output_fields` 只识别 `"metadata"`。后端未覆盖该方法时，调用方应回退到 `search()` + `get()`。距离型后端如果“分越小越相关”，必须覆盖 `score_higher_is_better()` 返回 `False`。
+`recall()` 是可选优化 API，目前 `output_fields` 只识别 `"metadata"`。后端未覆盖该方法时，调用方应回退到 `search()` + `get()`。距离型后端如果“分越小越相关”，必须覆盖 `score_higher_is_better()` 返回 `False`。支持原生多向量批查的后端（如 Milvus）另在 `capabilities()` 中声明 `StoreCapability.BATCH_SEARCH` 并实现 `BatchSearchableVectorStore.search_batch(scope, queries)`，不扩入 `VectorStore` 基类。
 
 ## 6. FulltextStore API
 
@@ -810,6 +811,7 @@ recall(
     output_fields: list[str] | None = None,
 ) -> list[ScoredHit]
 score_higher_is_better() -> bool
+similarity_metric() -> str | None
 
 # FulltextStore
 insert(scope: Scope, docs: list[Document]) -> None

@@ -459,3 +459,7 @@ fan-out 首桶执行期间注销/失锁，以及工作线程排队期间取消�
 本次合入基线：dreaming runtime/coordinator、async timer、dispatch、
 candidate/resolver、application ports、CloudEngine、handler 与 MCP 定向回归
 全部通过；修改的 Python 文件通过 Ruff 检查。
+
+## 接入配置：启用 LLM 抽取与归纳
+
+默认离线装配不保证执行语义归纳：`extractor.default` 为 `dynamic_llm`，没有匹配 prompt 策略时回退 `legacy` keyword；`abstractor.default` 为 `concat`。仅配置 `llm.default` 不会自动切换这两个算子。需要固定使用 LLM 时，显式将二者设为 `target: llm`、`params: {llm: default}`，并配置可用的 `llm.default`。完整配置与验证步骤见 [SDK 部署](../../zh/安装指导/SDK部署.md#31-让抽取与归纳调用-llm)。任务成功不保证 `created_ids` 非空，仍需核对输入、去重与模型输出。本说明修复 #427 的接入文档缺口，不改变离线默认值或抽取策略。

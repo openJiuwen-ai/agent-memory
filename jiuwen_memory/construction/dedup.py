@@ -6,9 +6,9 @@ Evolver 的 EXTRACT/CONSOLIDATE 模式需判定候选是否与已有记忆重复
 故抽象成本接口，由装配按 ``vector_enabled`` 选实现：
 
 - 向量开 → :class:`~construction.dedup_impl.vector_dedup.VectorDedup`
-  （Embedder → VectorStore.search，cosine 计分）
+  （Embedder → VectorStore.search / search_batch，cosine/ip 计分）
 - 只倒排 → :class:`~construction.dedup_impl.keyword_dedup.KeywordDedup`
-  （FulltextStore.search，词重叠率计分，与 cosine 同为 0~1 量纲）
+  （FulltextStore.search，词重叠率计分，与 cosine/归一化 ip 同为 0~1 量纲）
 
 判定（中/高阈值 + LLM 语义判定）仍留在 Evolver——本接口只产出
 ``list[(MemoryUnit, score)]``（已加载、已滤自身、已按 ``min_similarity`` 过滤、
@@ -18,11 +18,12 @@ Evolver 的 EXTRACT/CONSOLIDATE 模式需判定候选是否与已有记忆重复
 from __future__ import annotations
 
 import re
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from jiuwen_memory.common.errors import UnsupportedCapabilityError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import (
@@ -36,6 +37,7 @@ from jiuwen_memory.common.type_def import (
     Scope,
 )
 from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_value
+from jiuwen_memory.construction.common import VectorProjectionSpec
 from jiuwen_memory.construction.message_role import message_role_of
 from jiuwen_memory.storage.kv import KVStore, load_units
 
@@ -55,13 +57,57 @@ class DedupProducer(Factory):
     TOP_NAME = "dedup"
 
 
+class DedupBatchContext(ABC):
+    """批量去重上下文契约：携带初次批量召回结果及可选的内存同批 peer 复核能力。
+
+    具体上下文实现位于 ``dedup_impl/``；调用方只依赖本抽象接口。
+    """
+
+    @property
+    @abstractmethod
+    def initial_hits(self) -> list[list[tuple[MemoryUnit, float]]]:
+        """与输入 ``candidates`` 等长、同序的初次全库召回结果。"""
+
+    @property
+    @abstractmethod
+    def top_k(self) -> int:
+        """同批复核归并时返回的最多命中数。"""
+
+    @property
+    def supports_peer_recheck(self) -> bool:
+        """是否支持免远端 RPC 的同批内存 peer 复核；默认 ``False``。"""
+        return False
+
+    def recall_peers(
+        self,
+        candidate: MemoryUnit,
+        peers: Sequence[MemoryUnit],
+    ) -> list[tuple[MemoryUnit, float]]:
+        """在内存中比对同批 peers；不支持内存复核时抛 ``UnsupportedCapabilityError``。"""
+        _ = (candidate, peers)
+        if not self.supports_peer_recheck:
+            raise UnsupportedCapabilityError(
+                "peer_recheck",
+                type(self).__name__,
+                "DedupBatchContext",
+                f"{type(self).__name__} does not support in-memory peer recheck",
+            )
+        if self.supports_peer_recheck:
+            raise NotImplementedError(
+                f"{type(self).__name__} declares supports_peer_recheck=True "
+                "but does not implement recall_peers"
+            )
+        return []
+
+
 class Dedup(ConstructionOperator):
     """去重召回路：对一条候选召回已有相似记忆。
 
     实现负责：组装底层 Store 的检索查询 → 召回 top-k → 加载 unit → 过滤自身与
     非 ACTIVE → 按 unit 聚合取 max score → 按 ``min_similarity`` 过滤低分项。
-    返回结果按 score 降序，score 量纲 0~1（向量=cosine，倒排=词重叠率），供 Evolver
-    做统一的阈值 + LLM 判定。
+    返回结果按 score 降序（向量=cosine/ip，倒排=词重叠率；cosine 与单位归一化向量的 ip
+    与词重叠率共享 `[0, 1]` 常规高分优先量纲，未归一化原始 ip 分数随向量范数缩放），
+    供 Evolver 做统一的阈值 + LLM 判定。
     """
 
     def __init__(
@@ -87,6 +133,52 @@ class Dedup(ConstructionOperator):
         按 ``min_similarity`` 过滤低分。空列表表示无相似记忆（Evolver 判 ADD）。
         实现内部任何异常都应吞掉并返回空列表——去重是尽力而为，不可阻断演进。
         """
+
+    def supports_batch_recall(self) -> bool:
+        """是否支持批量去重召回（``recall_batch`` / ``begin_batch``）；默认 ``False``。
+
+        遵循 S09 §6 可选能力声明约定：未声明支持时调用方回退逐条 :meth:`recall`。
+        """
+        _ = self
+        return False
+
+    def vector_projection(self) -> VectorProjectionSpec | None:
+        """公开向量投影契约：返回同批内存 peer 复核使用的向量投影依赖；非向量路返回 None。"""
+        _ = self
+        return None
+
+    def recall_batch(
+        self, candidates: Sequence[MemoryUnit]
+    ) -> list[list[tuple[MemoryUnit, float]]]:
+        """对一批候选执行批量去重召回；未声明支持时抛 ``UnsupportedCapabilityError``。"""
+        _ = candidates
+        if not self.supports_batch_recall():
+            raise UnsupportedCapabilityError(
+                "batch_recall",
+                type(self).__name__,
+                "Dedup",
+                f"{type(self).__name__} does not support batch recall",
+            )
+        if self.supports_batch_recall():
+            raise NotImplementedError(
+                f"{type(self).__name__} declares supports_batch_recall()=True "
+                "but does not implement recall_batch"
+            )
+        return []
+
+    def begin_batch(self, candidates: Sequence[MemoryUnit]) -> DedupBatchContext:
+        """执行批量初次召回并返回批复核上下文；未声明支持时抛 ``UnsupportedCapabilityError``。"""
+        _ = candidates
+        if not self.supports_batch_recall():
+            raise UnsupportedCapabilityError(
+                "batch_recall",
+                type(self).__name__,
+                "Dedup",
+                f"{type(self).__name__} does not support batch recall",
+            )
+        raise NotImplementedError(
+            f"{type(self).__name__} declared batch_recall without implementing begin_batch"
+        )
 
     # -- 共享：从真源按 unit_id 加载 MemoryUnit（跨 scope 回退） ---------------- #
     def _load_unit(self, unit_id: str, scope: Scope) -> MemoryUnit | None:

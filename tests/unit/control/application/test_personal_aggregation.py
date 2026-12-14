@@ -33,6 +33,28 @@ def test_list_source_filter_and_stale_page():
         list_personal([a, b], read, max_units=1)
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"continuity_connector": "hermes-0123456789abcdef"},
+        {"author_agent": "hermes-0123456789abcdef"},
+        {"author_principal": "agent:hermes-0123456789abcdef"},
+        {"author_principal": "user:hermes-0123456789abcdef"},
+    ],
+)
+def test_list_resolves_installation_identity_as_source(metadata):
+    scope = Scope(org="local", user="owner")
+    unit = MemoryUnit(id="continuity", scope=scope, system_metadata=metadata)
+
+    def read(_scope, offset, limit):
+        items = [unit]
+        return MemoryListResult(items[offset:offset + limit], len(items))
+
+    page = list_personal([scope], read, source="hermes")
+    assert page.sources == ("hermes",)
+    assert page.items[0].system_metadata["source_app"] == "hermes"
+
+
 def test_list_combines_agent_project_and_content_tag_filters_before_paging():
     scope = Scope(org="local", user="owner", agent="design")
     units = [MemoryUnit(

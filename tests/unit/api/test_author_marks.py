@@ -34,6 +34,29 @@ def test_add_writes_author_marks_from_the_caller_identity() -> None:
     assert _marks(units[0]) == ("agent:a1", "")
 
 
+def test_add_keeps_explicit_source_app_for_installation_agent() -> None:
+    api = build_kernel().api
+    scope = Scope(org="acme", agent="dsh-0123456789abcdef")
+
+    units = api.add(
+        "hello",
+        scope,
+        security=internal_context(ScopedAuthenticator(scope)),
+        system_metadata={"source_app": "portal"},
+    )
+
+    assert units[0].system_metadata["source_app"] == "portal"
+
+
+def test_install_formatted_agent_is_not_trusted_as_a_source() -> None:
+    api = build_kernel().api
+    scope = Scope(org="acme", agent="ordinary-0123456789abcdef")
+
+    units = api.add("hello", scope, security=internal_context(ScopedAuthenticator(scope)))
+
+    assert "source_app" not in units[0].system_metadata
+
+
 def test_author_marks_are_reserved_against_caller_supplied_metadata() -> None:
     api = build_kernel().api
     for key in (AUTHOR_PRINCIPAL, AUTHOR_AGENT):
