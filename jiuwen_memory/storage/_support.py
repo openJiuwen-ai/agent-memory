@@ -22,6 +22,7 @@ from jiuwen_memory.common._support import (  # noqa: F401
     SslConfig,
     as_bool,
     build_ssl_config,
+    decode_scope_segment,
     read_ssl_config,
     reject_url_tls_params,
     require_tls_scheme,

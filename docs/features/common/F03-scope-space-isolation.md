@@ -500,6 +500,22 @@ metadata，并与返回内容来自同一次分页读取。
 两个 Engine 对非空 Space 的责任边界必须明确，避免本地最小实现逐步复制云侧隔离、治理和
 offboarding 逻辑。
 
+### 决策 11：scope 取值到命名空间段必须单射（issue #374）
+
+`scope_segments` 是 kv/fs/graph/fusion/lock 共用的唯一渲染点，段直接进物理目录与 key 前缀。
+此前 `org`/`space` 里的 `/`、`:` 被替换成 `_`，于是 `Scope(org="a/b")` 与 `Scope(org="a_b")`
+共用同一物理目录——跨 space 甚至跨租户可读写对方数据；`.`/`..` 更会让 `Path.resolve` 折到
+root 之外。
+
+- 段渲染改为单射：`%`/`/`/`:` 可逆转义为 `%25`/`%2F`/`%3A`，空维仍占 `_`（故真实取值 `_`
+  被拒绝），`decode_scope_segment` 负责还原（Redis `scopes()` 枚举依赖它）。
+- 其余会被路径规则折叠的取值（`.`/`..`、尾随点、首尾空白、反斜杠、NUL）直接抛
+  `ValidationError`：这类取值没有可迁移的旧数据语义，转义只会留下第二个真源。
+- 校验放在渲染层而非写入边界：`Scope` 也是读参数，读路径拿不到“是否已入库”，只有渲染点
+  能同时覆盖 FS/KV/lock 与 SDK/HTTP 构造出来的 scope。
+- 已知影响：历史目录名按旧的有损规则生成（`a/b` 落在 `a_b`），与真实取值 `a_b` 的历史数据
+  本就混在同一目录，无法自动判定归属；升级需按新段名重命名或清空重建。
+
 ## 已知遗留
 
 - `org admin`、`space admin`、`space member` 的角色枚举与默认权限矩阵需要在 API spec 中固化。

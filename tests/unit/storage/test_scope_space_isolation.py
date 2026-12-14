@@ -7,7 +7,7 @@ import pytest
 from jiuwen_memory.common.errors import NotFoundError, ValidationError
 from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import WhitespaceTokenizer
 from jiuwen_memory.common.type_def import Scope
-from jiuwen_memory.storage._support import scope_dims, scope_segments
+from jiuwen_memory.storage._support import decode_scope_segment, scope_dims, scope_segments
 from jiuwen_memory.storage.fs_impl.in_memory_fs_store import InMemoryFSStore
 from jiuwen_memory.storage.fs_impl.local_fs import LocalFSStore
 from jiuwen_memory.storage.fulltext_impl.in_memory_fulltext_store import InMemoryFulltextStore
@@ -55,13 +55,34 @@ def test_scope_helpers_treat_space_as_fixed_partition_under_org() -> None:
 
 
 @pytest.mark.parametrize("dim", ["org", "space", "user", "agent", "session"])
-@pytest.mark.parametrize("value", [".", "..", "...", "..\\x", "a\x00b"])
+@pytest.mark.parametrize("value", [".", "..", "a.", "..\\x", "a\x00b", " a", "a ", "_"])
 def test_scope_segments_rejects_path_unsafe_values(dim: str, value: str) -> None:
     """任意维度都不能渲染成路径分量（issue #374）。"""
     scope = Scope(**{dim: value})
 
     with pytest.raises(ValidationError):
         scope_segments(scope)
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ({"org": "a/b"}, {"org": "a_b"}),
+        ({"org": "a:b"}, {"org": "a_b"}),
+        ({"space": "a:b"}, {"space": "a_b"}),
+        ({"org": "a/b"}, {"org": "a", "space": "b"}),
+        ({"user": "a%2Fb"}, {"user": "a/b"}),
+    ],
+)
+def test_scope_segments_are_injective(left: dict[str, str], right: dict[str, str]) -> None:
+    """不同取值必须渲染成不同段：替换式渲染会让 ``a/b`` 与 ``a_b`` 撞同一命名空间。"""
+    assert scope_segments(Scope(**left)) != scope_segments(Scope(**right))
+
+
+@pytest.mark.parametrize("value", ["", "acme", "a/b", "a:b", "a%2Fb", "a_b"])
+def test_scope_segment_rendering_round_trips(value: str) -> None:
+    """段可逆：``scope_segments`` 与 ``decode_scope_segment`` 互逆。"""
+    assert decode_scope_segment(scope_segments(Scope(org=value))[0]) == value
 
 
 def test_local_fs_scopes_with_dot_segments_never_collide(tmp_path) -> None:
@@ -77,7 +98,22 @@ def test_local_fs_scopes_with_dot_segments_never_collide(tmp_path) -> None:
     # ``org=".."`` 修复前会把 base 解析到 root 之外，资产管理直接写出 root
     with pytest.raises(ValidationError):
         store.insert(Scope(org=".."), "leak.txt", BytesIO(b"escaped"))
-    assert not (tmp_path / "leak.txt").exists()
+    assert not list(tmp_path.rglob("leak.txt")), "root 之外不得出现被拒绝取值的文件"
+
+
+def test_local_fs_escaped_segments_never_collide(tmp_path) -> None:
+    """``a/b`` 与 ``a_b`` 是不同的 org，必须落到不同物理目录（跨租户撞目录）。"""
+    store = LocalFSStore(root=str(tmp_path / "memfs"))
+    slash = Scope(org="a/b")
+    underscore = Scope(org="a_b")
+
+    store.insert(slash, "asset", BytesIO(b"slash"))
+    store.insert(underscore, "asset", BytesIO(b"underscore"))
+
+    with store.get(slash, "asset") as fh:
+        assert fh.read() == b"slash"
+    with store.get(underscore, "asset") as fh:
+        assert fh.read() == b"underscore"
 
 
 def test_in_memory_kv_isolates_same_key_by_space() -> None:

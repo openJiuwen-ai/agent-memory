@@ -306,17 +306,24 @@ def reject_url_tls_params(value: Any, *, backend: str, param: str) -> None:
 # -- scope 命名空间与后端异常归一 ------------------------------------------------ #
 
 
-def _scope_segment(dim: str, value: str) -> str:
-    """渲染单个 scope 维度为命名空间分量；不安全的取值一律拒绝。
+_SCOPE_ESCAPES = str.maketrans({"%": "%25", "/": "%2F", ":": "%3A"})
 
-    段直接拼进 KV key / FS 路径 / 图 namespace，故拒绝而非转义：``.`` / ``..`` 会被
-    ``Path.resolve`` 折叠掉，不同 scope 落到同一物理目录甚至越出 FS root（issue #374）；
-    反斜杠与 NUL 在 Windows 上同样被当路径处理；首尾空白与尾随点在 Windows 建目录时被
-    剥掉，会让两个不同的 scope 折叠成同一目录。
+
+def _scope_segment(dim: str, value: str) -> str:
+    """渲染单个 scope 维度为命名空间分量；取值到段必须单射，不安全的取值一律拒绝。
+
+    段直接拼进 KV key / FS 路径 / 图 namespace。``%`` / ``/`` / ``:`` 做可逆转义：把
+    ``/``、``:`` 换成 ``_`` 会让 ``a/b`` 与 ``a_b`` 落到同一目录，跨 space 甚至跨 org
+    共用物理路径（issue #374）。空维度占 ``_``，故真实取值 ``_`` 被拒绝。
+
+    其余取值原样输出，但会被路径规则折叠的取值拒绝而非转义：``.`` / ``..`` 会被
+    ``Path.resolve`` 折掉，反斜杠与 NUL 在 Windows 上按路径处理，首尾空白与尾随点在 Windows
+    建目录时被剥掉——都会让两个不同的 scope 折叠成同一目录或越出 FS root。
     """
-    segment = (value or "_").replace("/", "_").replace(":", "_")
+    segment = (value or "_").translate(_SCOPE_ESCAPES)
     if (
-        segment in {"", ".", ".."}
+        segment in {".", ".."}
+        or value == "_"  # 与空维度占位 ``_`` 冲突
         or segment != segment.strip()
         or segment != segment.rstrip(".")
         or "\\" in segment
@@ -326,11 +333,21 @@ def _scope_segment(dim: str, value: str) -> str:
     return segment
 
 
+def decode_scope_segment(segment: str) -> str:
+    """``_scope_segment`` 的逆：把段还原成维度取值（占位 ``_`` 还原为空维度）。"""
+    if segment == "_":
+        return ""
+    for escaped, raw in (("%2F", "/"), ("%3A", ":"), ("%25", "%")):
+        segment = segment.replace(escaped, raw)
+    return segment
+
+
 def scope_segments(scope: Scope) -> list[str]:
     """把 scope 渲染为定长五段（空维度用 ``_`` 占位），供 kv/fs/lock 做命名空间隔离。
 
     定长且占位可避免不同 scope 折叠到同一命名空间（如 ``org`` 空与 ``user`` 空
-    错位拼接）；各段把路径分隔符替换掉以防越界，路径不安全的取值抛 ``ValidationError``。
+    错位拼接）；各段单射（分隔符可逆转义，见 ``_scope_segment``），路径不安全的取值抛
+    ``ValidationError``。
     """
     return [_scope_segment(dim, getattr(scope, dim)) for dim in SCOPE_DIMS]
 

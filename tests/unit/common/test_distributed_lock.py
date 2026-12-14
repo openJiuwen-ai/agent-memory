@@ -117,9 +117,9 @@ def test_key_prefix_separates_locks_from_kv_namespace() -> None:
     assert InMemoryLockProvider.build_key(_SCOPE, "write").startswith(f"{KEY_PREFIX}:")
 
 
-def test_key_sanitizes_separators_in_scope_values() -> None:
+def test_key_escapes_separators_in_scope_values() -> None:
     key = InMemoryLockProvider.build_key(Scope(org="a/b", user="c:d"), "write")
-    assert key == f"{KEY_PREFIX}:a_b:_:c_d:_:_:write"
+    assert key == f"{KEY_PREFIX}:a%2Fb:_:c%3Ad:_:_:write"
 
 
 def test_key_granularity_is_the_callers_choice() -> None:

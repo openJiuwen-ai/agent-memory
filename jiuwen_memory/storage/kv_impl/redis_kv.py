@@ -31,6 +31,7 @@ from jiuwen_memory.storage.kv import KvProducer
 from jiuwen_memory.storage.migration import MigrationRecord, opaque_location
 
 from .._support import (
+    decode_scope_segment,
     read_ssl_config,
     reject_url_tls_params,
     require_tls_scheme,
@@ -43,10 +44,6 @@ from ..kv import ConditionalKV, KVStore
 from ..types import KVMemoryListResult
 from .memory_list import list_memory_entries
 from .redis_space_cache import RedisSpaceCache, RedisSpaceReader
-
-
-def _decode_scope_segment(segment: str) -> str:
-    return "" if segment == "_" else segment
 
 
 class RedisKVStore(KVStore, ConditionalKV):
@@ -150,8 +147,13 @@ class RedisKVStore(KVStore, ConditionalKV):
         return opaque_location("redis", self._client_key())
 
     def migration_scope_supported(self, scope: Scope) -> bool:
+        """段可逆，故只有取值本身不能渲染（``..``、NUL 等）时才无法解释该 scope。"""
+        try:
+            segments = scope_segments(scope)
+        except ValidationError:
+            return False
         values = (scope.org, scope.space, scope.user, scope.agent, scope.session)
-        return tuple(_decode_scope_segment(part) for part in scope_segments(scope)) == values
+        return tuple(decode_scope_segment(part) for part in segments) == values
 
     def health(self) -> None:
         """对 Redis 执行 ``PING``；失败抛 :class:`HealthCheckError`。"""
@@ -398,16 +400,16 @@ class RedisKVStore(KVStore, ConditionalKV):
                 if len(parts) < 6:  # 非本存储写入的键（不足 5 段 scope + key）
                     continue
                 seen.add(tuple(parts[:5]))
-        # 还原定长五段：``_`` 占位还原为空维度（与 scope_segments 互逆）
+        # 还原定长五段：占位 ``_`` 还原为空维度、转义还原为原字符（与 scope_segments 互逆）
         scopes = []
         for segments in seen:
             scopes.append(
                 Scope(
-                    org=_decode_scope_segment(segments[0]),
-                    space=_decode_scope_segment(segments[1]),
-                    user=_decode_scope_segment(segments[2]),
-                    agent=_decode_scope_segment(segments[3]),
-                    session=_decode_scope_segment(segments[4]),
+                    org=decode_scope_segment(segments[0]),
+                    space=decode_scope_segment(segments[1]),
+                    user=decode_scope_segment(segments[2]),
+                    agent=decode_scope_segment(segments[3]),
+                    session=decode_scope_segment(segments[4]),
                 )
             )
         return scopes
