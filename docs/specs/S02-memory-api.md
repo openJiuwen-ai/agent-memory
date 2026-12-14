@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-11 |
+| 最近一次修订日期 | 2026-12-14 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -251,6 +251,7 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 浏览器使用同源 JSON POST。页面通过会话获取认证身份，使用 Scope 和记录 ID 定位已有
 记录。服务端按当前身份检查记录归属和权限，历史记录缺少用户标识时还会核对作者。
 普通 HTTP 客户端继续使用原认证、请求和返回格式。
+本地 Swarm 安装会话的画像读写、手动整理和整理状态查询使用服务端核实的安装项目及其用户。
 
 | 页面操作 | HTTP 路径 | 请求内容 | 主要响应字段 |
 |---|---|---|---|
@@ -285,7 +286,7 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 
 #### 任务记忆
 
-三个任务入口只接受已认证的同源 Portal 会话。HTTP 用 `http.portal_task_space` 绑定空间；本机服务优先读取已认证安装的固定项目。SDK 宿主通过 `launch_url(task_space=...)` 绑定，SDK Provider 可配置 `portal.task_space`。组织取自认证身份；共享 Portal 固定使用签发链接的 Provider。浏览器不能指定 Scope、凭据或实例。没有空间绑定或运行时未提供任务能力时，目录返回 `available: false` 与 `space_unbound` 或 `task_memory_unsupported`；权限错误仍正常返回。本机 Operator 未绑定任务空间时聚合当前组织已登记的全部空间，任务和正文命中增加 `space` 字段；空间超过 1000 个时目录返回 `space_budget_exceeded`，不静默返回部分空间。
+三个任务入口只接受已认证的同源 Portal 会话。HTTP 用 `http.portal_task_space` 绑定空间；本机服务优先读取已认证安装的固定项目。SDK 宿主通过 `launch_url(task_space=...)` 绑定，SDK Provider 可配置 `portal.task_space`。组织取自认证身份；共享 Portal 固定使用签发链接的 Provider。浏览器不能指定 Scope、凭据或实例。绑定目标安装的本机 Operator 会在会话签发时固化安装项目，并在每次任务请求复核安装连接状态、令牌、主体和项目；任一不一致返回 403，不把已打开页签静默切换到重新连接后的新项目。没有空间绑定或运行时未提供任务能力时，目录返回 `available: false` 与 `space_unbound` 或 `task_memory_unsupported`；权限错误仍正常返回。仅真正未绑定目标的独立 Operator 聚合当前组织已登记的全部空间，任务和正文命中增加 `space` 字段；空间超过 1000 个时目录返回 `space_budget_exceeded`，不静默返回部分空间。
 
 目录默认只读摘要，按不区分大小写的子串匹配标题、描述，按标题和 ID 排序。非空关键词且 `search_records: true` 时，另外在符合状态筛选的任务中搜索获授权的记忆正文；完整任务 ID 始终直接点查摘要并应用状态筛选，状态计数为 `null`。其他查询的状态计数基于空间内可见任务。
 
@@ -297,7 +298,11 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 
 #### 第三方 Agent 历史记忆导入
 
-固定个人 HTTP Portal 提供浏览器专用 `POST /v1/agent_import`。接口要求当前个人管理会话及本机回环访问。请求使用已接入卡片的 `install_id`；服务端决定来源目录和目标范围。管理会话的 `agent_connections` 状态附带 `history_import` 及按安装标识索引的 `import_jobs`。
+固定个人 HTTP Portal，以及绑定了已连接目标安装的本机 Operator Portal，提供浏览器专用
+`POST /v1/agent_import`。接口要求当前管理会话及本机回环访问。请求使用已接入卡片的
+`install_id`；服务端决定来源目录和目标范围。本机 Operator 的导入身份和写入范围必须来自
+入口绑定的目标安装，普通未绑定 Operator 会话不开放该能力。管理会话的
+`agent_connections` 状态附带 `history_import` 及按安装标识索引的 `import_jobs`。
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
@@ -306,7 +311,15 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 | `apply` | `plan_id` | `job`；重复确认返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前安装最近一次任务 |
 
-预览计划有有效期，只可用于原安装、授权与写入范围。预览不保存或变更同步授权。`apply` 校验安装快照与数据去向后保存授权并启动任务，启动前的冲突返回 409。后台复核发现来源或数据去向变化时，任务置为 `changed`，上次实际导入记录仍可查询。任务还可处于 `running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`state`、`started_at` 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、`unprocessed`、`truncated`。
+预览计划有有效期，只可用于原安装、授权与写入范围。预览不保存或变更授权。`apply` 校验
+安装身份、数据去向和可用的私有导入目录后，保存按来源安装、目标安装与完整目标 Scope
+分区的 Portal 授权并启动任务；该授权不覆盖 CLI 定时同步授权。启动前的冲突返回 409。
+执行期间同时持有来源与目标安装的同步锁，断开任一方会被拒绝；每次提交前重新校验两边的
+连接状态、令牌主体及目标项目范围。撤销或断开后保留已完成结果并停止后续写入。后台复核
+发现来源或数据去向变化时，任务置为 `changed`，上次实际导入记录仍可查询。任务还可处于
+`running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`state`、`started_at`
+及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
+`unprocessed`、`truncated`。
 
 候选抽取阶段发生模型服务错误或超时，且可以确认派生记忆尚未提交时，条目计入 `failed`，用户可重新预览并确认导入。`unconfirmed` 计入写入结果无法核实的来源条目，包括因历史写入结果未知而暂停重试的选中条目。正常写入中的条目仍计入 `unprocessed`。其他符合条件的条目仍可预览和导入。
 
@@ -515,6 +528,26 @@ SDK 分发器都遵守此约定。后续正常记录仍可继续输出。
 
 方案选择见 [F09](../features/api/F09-sdk-runtime-logging.md)，配置字段见
 [S08](S08-config.md#sdk-运行日志配置)。
+
+## 本地个人对话的显式遗忘
+
+非委托用户通过 `add` 或 `batch_add` 写入本人作用域内带 user / assistant 角色的个人文本时，
+`infer=true` 在支持动作的事实抽取中识别遗忘，`infer=false` 在已有的 LLM 分类中识别遗忘。
+普通写入无需额外的识别请求。只有用户明确要求遗忘时才查找目标。
+写入需 WRITE，候选读取需 READ，命中后按具体 ID 执行 `delete(FORGET)` 的 DELETE 鉴权和审计。
+API 只为本人绑定当前 Scope 的授权读取和删除回调，委托控制层编排遗忘，不调用构建算子。
+补充检索携带通道错误时以 `BackendError` 终止该次遗忘，检索抛出的异常沿用原类型。
+提交前目标发生变化返回 `ConflictError`，不支持原子提交的后端返回 `UnsupportedCapabilityError`。
+指令成功返回空单元列表，目标为空也可重放。授权拒绝或解析失败沿用写入错误及批量回执。
+启用直写动作识别的完整来源若遇模型失败、响应不可解析或缺少对应的有效分类和动作，
+该来源返回错误且不写入原文。普通 LLM 合批抽取部分失败时，失败子批中参与动作识别的
+来源同样逐项返回错误且不写入原文。成功子批按原有写入策略处理，合法空数组表示没有事实。
+遗忘成功后，命中条目的首次来源和去重判为重复的近期原文退出后续抽取上下文，
+保留同源的其他独立记忆。删除已提交但清理失败时报告写入错误。再次提交遗忘请求
+或下次读取抽取上下文时，按已提交目标补偿清理，不重复删除已遗忘记忆。
+写入路径未声明完整能力时沿用原流程。已启用的能力缺少必需操作时显式报错。
+助手只能确认，去掉确认片段后仍有独立内容的，按原写入方式处理。
+未启用相应语义能力的写入路径（含关键词抽取回退）保持原写入语义，调用方可直接传 `DeleteSelector` 执行遗忘。
 
 ## 批量写入的调用级开关
 
@@ -1334,7 +1367,11 @@ def read_md_file(
 
 `user_profile.md` 使用 `whole_document=True` 读取。Context 使用明确的本人
 `Scope(org, space, user)`，行范围和 Context 扩展须留空。返回 `{"body": ..., "revision": ...}`，
-未生成时两个字段均为空。该路径不经块索引。
+未生成时两个字段均为空。有效的末行关键词注释从正文中分离，作为可选字段 `keywords` 返回，词间以 ` | ` 分隔。该路径不经块索引。
+
+普通文件读改的 `md_filename` 仅接受非空 basename；`coords.project` 和团队键仅接受
+单个路径分量。拒绝 `.`、`..`、路径分隔符、盘符及控制字符，非法输入返回 `ValidationError`，
+即使其归一化路径仍位于 Markdown 根目录内也不例外。
 
 #### edit_md_file
 
@@ -1362,6 +1399,10 @@ def edit_md_file(
 ```
 
 按 `md_filename` + `old_text` 在文件内做唯一替换，返回受影响的新 MemoryUnit 列表。语义对齐 agent-core `edit_memory`：`old_text` 在文件内必须唯一（`count > 1` 抛 `ValidationError`），不存在抛 `NotFoundError`，`replace(old, new, 1)` 精确替换一处后原子写回。`old_text` 任意文本（块内片段 / 跨多块均可），不强制对齐块边界。
+落盘前须确认受影响的全部记忆块在已授权范围内，包括标题修改与会合并相邻块的分隔符修改。
+未登记正文或存在未授权的有效/归档同正文副本时返回 `PermissionDeniedError`，Markdown
+和影子索引保持不变。同 Scope 跨块编辑及 API 已授权的共享画像集合编辑继续支持。
+
 
 传入 `revision` 时按版本替换本人的 Dreaming `user_profile.md` 全文，`old_text` 传空字符串。
 返回新正文和修订版本，保留后台增量游标。版本过期时返回冲突。

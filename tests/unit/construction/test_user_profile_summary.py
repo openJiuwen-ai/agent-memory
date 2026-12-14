@@ -135,22 +135,24 @@ def test_profile_with_real_sections_drops_only_root_title():
 
 
 @pytest.mark.parametrize("valid_format", [True, False])
-def test_old_profile_is_reformatted_without_new_evidence(valid_format):
+@pytest.mark.parametrize("old_body", [
+    "## 用户偏好\n先说结论。\n", "## 个人偏好与协作方式\n- 先说结论。\n",
+])
+def test_old_profile_is_reformatted_without_new_evidence(valid_format, old_body):
     scope = Scope(org="local", user="developer")
     access = StorageAccessContext(actor=scope)
-    previous = profile_document.pack("## 用户偏好\n先说结论。\n", 7)
+    previous = profile_document.pack(old_body, 7)
     formatted = "## 个人偏好与协作方式\n先说结论。\n"
     store = Mock()
     store.profile_snapshot.return_value = previous
     store.profile_input_window.return_value = (7, [])
     store.profile_inputs.return_value = []
     llm = Mock()
-    llm.chat.return_value = formatted if valid_format else "旧格式正文"
+    llm.chat.return_value = formatted if valid_format else old_body
     summary = user_profile_summary.UserProfileSummary(LLMProfileMerge(lambda: llm), store)
 
     if not valid_format:
-        with pytest.raises(ValidationError, match="invalid revised Markdown structure"):
-            summary.summary(scope, list, lambda: None, access)
+        assert summary.summary(scope, list, lambda: None, access)
         store.publish_profile.assert_not_called()
         return
 
@@ -160,3 +162,73 @@ def test_old_profile_is_reformatted_without_new_evidence(valid_format):
     store.profile_snapshot.return_value = published
     summary.summary(scope, list, lambda: None, access)
     llm.chat.assert_called_once()
+
+
+def test_profile_keywords_on_line_with_visible_text_preserve_body():
+    page = "## 人物档案\n<!-- keywords: 中文交流 -->只能用中文回复。\n"
+    assert profile_document.split_keywords(page) == ("## 人物档案\n只能用中文回复。\n", "")
+
+
+@pytest.mark.parametrize("valid_format", [True, False])
+def test_profile_empty_trailing_chapter_is_not_filled_by_keywords(valid_format):
+    scope = Scope(org="local", user="developer")
+    access = StorageAccessContext(actor=scope)
+    formatted = "## 个人偏好与协作方式\n先说结论。\n"
+    tags = "<!-- keywords: 直奔主题 -->"
+    body = formatted + "\n## 工作背景与常用环境\n" + tags
+    previous = profile_document.pack(body, 7)
+    store = Mock()
+    store.profile_snapshot.return_value = previous
+    store.profile_input_window.return_value = (7, [])
+    store.profile_inputs.return_value = []
+    llm = Mock()
+    llm.chat.return_value = formatted + tags if valid_format else body
+    summary = user_profile_summary.UserProfileSummary(LLMProfileMerge(lambda: llm), store)
+
+    assert summary.summary(scope, list, lambda: None, access)
+    llm.chat.assert_called_once()
+    if valid_format:
+        published = store.publish_profile.call_args.args[1]
+        assert profile_document.split_keywords(profile_document.unpack(published)[0]) == (
+            formatted, "直奔主题",
+        )
+    else:
+        store.publish_profile.assert_not_called()
+
+
+@pytest.mark.parametrize(("suffix", "tags"), [
+    ("", ""),
+    ("<!-- keywords: 技术调研 | 证据优先 -->", "技术调研 | 证据优先"),
+    ("<!-- keywords: 只有开头", ""),
+    ("<!-- keywords: 16 | -->", ""),
+])
+def test_optional_profile_keywords_do_not_gate_markdown(suffix, tags):
+    merger = Mock()
+    merger.merge.return_value = "## 人物档案\n维护记忆服务。\n" + suffix
+    scope = Scope(org="local", user="developer")
+    access = StorageAccessContext(actor=scope)
+    store = Mock()
+    store.profile_snapshot.return_value = profile_document.pack(
+        "旧画像\n<!-- keywords: 以前的主题 -->", 1,
+    )
+    store.profile_input_window.return_value = (2, [scope])
+    store.profile_inputs.return_value = [
+        MemoryUnit(
+            scope=scope, segments=[Segment(content="材料")],
+            system_metadata={"project": "研发]\n[伪造标签"},
+        ),
+    ]
+
+    summary = user_profile_summary.UserProfileSummary(merger, store)
+    assert summary.summary(scope, list, lambda: None, access)
+    published, _ = profile_document.unpack(store.publish_profile.call_args.args[1])
+    assert profile_document.split_keywords(published) == ("## 人物档案\n维护记忆服务。\n", tags)
+    merger.merge.assert_called_once_with("旧画像\n", ["[project=研发 伪造标签]材料"])
+
+
+@pytest.mark.parametrize("destination", ["project", "team", "agent"])
+def test_collective_diaries_are_excluded_from_personal_profile(destination):
+    unit = MemoryUnit(system_metadata={
+        "collective_destination": destination, "memory_class": "daily_memory", "shareable": True,
+    })
+    assert not profile_document.accepts_input(unit)

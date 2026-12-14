@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""A previous summary is reusable only for the same candidates and selection prompt."""
+"""A previous summary is reusable only for the same candidates and synthesis prompt."""
 
 import hashlib
 import json
@@ -29,7 +29,7 @@ def test_summary_cache_invalidates_on_prompt_change_and_keeps_last_valid_file(mo
     store.personal_summary_sources.return_value = []
     store.profile_snapshot.return_value = None
     model = Mock()
-    model.chat.return_value = '["1"]'
+    model.chat.return_value = '{"summary":"稳定结论。"}'
     summary = long_term_memory_summary.LongTermMemorySummary(store, lambda: model)
 
     def generate():
@@ -46,10 +46,35 @@ def test_summary_cache_invalidates_on_prompt_change_and_keeps_last_valid_file(mo
     model.chat.assert_not_called()
 
     monkeypatch.setattr(long_term_memory_summary, "_SUMMARY_SYSTEM", "updated rules")
-    model.chat.return_value = '["unknown"]'
+    model.chat.return_value = '["1"]'
     assert generate() == []
     model.chat.assert_called_once()
     store.publish_profile.assert_not_called()
+
+
+@pytest.mark.parametrize(("path", "audience"), [
+    ("memory/MEMORY.md", "personal"),
+    ("memory/sample/MEMORY.md", "project"),
+    ("memory/team_memory/teams/sample/MEMORY.md", "team"),
+])
+def test_summary_selects_prompt_audience_for_the_document(path, audience):
+    owner = Scope(org="local", user="developer")
+    unit = MemoryUnit(
+        id="fact", scope=owner, tier=MemoryTier.SEMANTIC,
+        system_metadata={"md_filename": path}, segments=[Segment(content="稳定事实")],
+    )
+    store = Mock()
+    store.list.return_value = SimpleNamespace(items=[unit], count=1)
+    store.profile_snapshot.return_value = None
+    model = Mock()
+    model.chat.return_value = '{"summary":"稳定结论。"}'
+    summary = long_term_memory_summary.LongTermMemorySummary(store, lambda: model)
+
+    assert summary.summarize_documents(
+        owner, [owner], path, lambda _: True, lambda _: True, lambda: None,
+        StorageAccessContext(actor=owner), authorize_publish=lambda: None,
+    )
+    assert json.loads(model.chat.call_args.args[0][-1].content)["audience"] == audience
 
 
 def test_summary_keeps_same_id_from_two_scopes_as_separate_sources():
@@ -66,8 +91,8 @@ def test_summary_keeps_same_id_from_two_scopes_as_separate_sources():
 
     def select(messages):
         batch = json.loads(messages[-1].content)
-        assert set(batch.values()) == {"Fact from a", "Fact from b"}
-        return json.dumps(list(batch))
+        assert set(batch["memories"]) == {"Fact from a", "Fact from b"}
+        return json.dumps({"summary": "综合两个会话的结论。"})
 
     def publish(_scope, _text, _previous, *, verify_inputs, **_kwargs):
         verify_inputs()
@@ -94,7 +119,7 @@ def test_summary_keeps_same_id_from_two_scopes_as_separate_sources():
     assert paths == ["memory/memory_summary.md"]
     store.profile_snapshot.return_value = store.publish_profile.call_args.args[1]
     body = summary.read(owner, "memory/MEMORY.md", lambda _: True, access)["body"]
-    assert "Fact from a" in body and "Fact from b" in body
+    assert body == "# 长期记忆摘要\n\n综合两个会话的结论。\n"
     assert {call.args[0].session for call in store.get.call_args_list} == {"a", "b"}
     units[1].segments[0].content = "Changed source"
     assert not summary.read(owner, "memory/MEMORY.md", lambda _: True, access)["body"]
@@ -173,3 +198,29 @@ def test_summary_headers_are_persisted_in_existing_shadow_database(tmp_path):
     with closing(SqliteDocumentShadowIndex(path, tokenizer=WhitespaceTokenizer())) as shadow:
         assert shadow.summary_headers(scope, key) == headers
         assert shadow.summary_headers(scope, f"{key}-different") == {}
+
+
+def test_summary_rewrites_previous_batch_instead_of_appending():
+    owner = Scope(org="local", user="developer")
+    units = [MemoryUnit(
+        id=str(index), scope=owner, tier=MemoryTier.SEMANTIC,
+        system_metadata={"md_filename": "memory/MEMORY.md"},
+        segments=[Segment(content=f"材料{index}")],
+    ) for index in range(7)]
+    store = Mock()
+    store.list.return_value = SimpleNamespace(items=units, count=len(units))
+    store.personal_summary_sources.return_value = []
+    store.profile_snapshot.return_value = None
+    model = Mock()
+    model.chat.side_effect = ['{"summary":"首批草稿"}', '{"summary":"综合结论。"}']
+    summary = long_term_memory_summary.LongTermMemorySummary(store, lambda: model)
+    summary.summarize_documents(
+        owner, [owner], None, lambda _: True, lambda _: True, lambda: None,
+        StorageAccessContext(actor=owner), authorize_publish=lambda: None,
+    )
+    assert json.loads(model.chat.call_args.args[0][-1].content) == {
+        "audience": "personal", "draft": "首批草稿", "memories": ["材料6"],
+    }
+    assert store.publish_profile.call_args.args[1].partition("\n\n")[2] == (
+        "# 长期记忆摘要\n\n综合结论。\n"
+    )

@@ -1,1 +1,1 @@
-"""MindVault SDK 测试。"""
+"""memoryVault 测试。"""

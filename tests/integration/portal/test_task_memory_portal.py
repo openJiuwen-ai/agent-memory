@@ -30,6 +30,7 @@ from jiuwen_memory_entry.portal.shared import SharedPortalHandle, SharedPortalLo
 from jiuwen_memory_entry.portal.task_memory import read_task_memory
 from tests.integration.portal.test_document_portal import Browser, requires_shared_portal
 from tests.integration.portal.test_shared_sdk_portal import sdk_config
+from tests.support.observed_config import ObservedConfig
 from tests.support.scoped_authenticator import ScopedAuthenticator
 
 pytestmark = pytest.mark.integration
@@ -38,9 +39,9 @@ OWNER = Scope(org="demo", user="owner")
 
 
 @pytest.fixture
-def tasks_runtime(tmp_path):
-    config = sdk_config(tmp_path)
-    config["globals"]["continuity_connectors"] = {
+def tasks_runtime_state(tmp_path):
+    config_data = sdk_config(tmp_path)
+    config_data["globals"]["continuity_connectors"] = {
         "codex": {
             "actor": asdict(OWNER),
             "projects": [SPACE.space],
@@ -48,12 +49,21 @@ def tasks_runtime(tmp_path):
             "source_app": "codex",
         },
     }
-    runtime = assemble_runtime(config=Config.from_dict(config))
+    config = ObservedConfig(config_data)
+    runtime = assemble_runtime(config=config)
+    assert config.context_value is not None
+    connectors = config.context_value.globals["continuity_connectors"]
     security = internal_context(ScopedAuthenticator(OWNER, role=Role.ROOT))
     try:
-        yield runtime, security
+        yield runtime, security, connectors
     finally:
         runtime.close()
+
+
+@pytest.fixture
+def tasks_runtime(tasks_runtime_state):
+    runtime, security, _ = tasks_runtime_state
+    yield runtime, security
 
 
 def create_tasks(api, security):
@@ -121,6 +131,61 @@ def test_operator_task_memory_aggregates_all_spaces(tasks_runtime):
         operator, None,
     )
     assert records["task"]["task_id"] == other_task["task_id"]
+
+
+def test_task_records_keep_history_after_connector_is_removed(tasks_runtime_state):
+    runtime, security, connectors = tasks_runtime_state
+    connector = "hermes-0123456789abcdef"
+    connectors[connector] = {
+        "actor": asdict(OWNER),
+        "projects": [SPACE.space],
+        "enabled": True,
+    }
+    task = runtime.api.continuity_task(
+        SPACE, TaskRequest("create", "disconnected-history", title="Calculator history"),
+        security=security,
+    )
+    binding_ids = {}
+    for name in ("codex", connector):
+        task = runtime.api.continuity_task(
+            SPACE,
+            TaskRequest(
+                "bind", f"bind-{name}", task["task_id"], task["revision"],
+                connector_id=name, context_id=f"context-{name}",
+            ),
+            security=security,
+        )
+        binding_ids[name] = task["task"]["bindings"][-1]["binding_id"]
+    for name, content in (
+        ("codex", "Codex background"),
+        (connector, "Hermes background"),
+    ):
+        runtime.api.add(
+            content,
+            SPACE,
+            security=security,
+            continuity=ContinuityWrite(task["task_id"], binding_ids[name], content),
+        )
+
+    connectors.pop(connector)
+    operator = new_request_context(
+        security.auth,
+        surface=security.surface,
+        peer=security.peer,
+        request_id=security.request_id,
+        attributes={PERSONAL_OPERATOR_VIEW: "true"},
+    )
+    records = read_task_memory(
+        runtime.api,
+        "task_memory_records",
+        {"task_id": task["task_id"], "space": SPACE.space},
+        operator,
+        None,
+    )
+
+    assert records["memory_count"] == 2
+    assert records["source_count"] == 2
+    assert {item["source"]["label"] for item in records["items"]} == {"Codex", "Hermes"}
 
 
 def test_continuity_batch_add_uses_connector_source_app(tasks_runtime):
