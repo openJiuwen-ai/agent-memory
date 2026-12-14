@@ -285,7 +285,7 @@ def test_http_profile_prefetch_is_owner_bound(tmp_path, built_component):
             )
             store.add(owner, [unit])
         summary = LongTermMemorySummary(store, lambda: SimpleNamespace(
-            chat=lambda messages: json.dumps(list(json.loads(messages[-1].content))),
+            chat=lambda messages: _summary_reply(json.loads(messages[-1].content)),
         ))
         personal = Scope(org=owner.org, user=owner.user)
         summary.summarize_documents(
@@ -442,7 +442,7 @@ def test_trusted_http_prefetch_reads_bound_team_summary(tmp_path, built_componen
             system_metadata=collective_landing_metadata("team", team, shareable=True),
         )])
         summary = LongTermMemorySummary(store, lambda: SimpleNamespace(
-            chat=lambda _: '["1"]',
+            chat=lambda _: json.dumps({"summary": rule}),
         ))
         summary.summarize_documents(
             owner, [owner], collective_document_path("team", team),
@@ -1090,7 +1090,7 @@ def test_profile_skips_document_store_without_summary_support(
 
     monkeypatch.setattr(SqliteDocumentShadowIndex, "supports_profile_inputs", False)
     monkeypatch.setattr(
-        EchoLLM, "chat", lambda *_args, **_kwargs: '["1"]',
+        EchoLLM, "chat", lambda *_args, **_kwargs: '{"summary":"喜欢吃苹果。"}',
     )
     security = internal_context(build_dev_authenticator())
     owner = security.auth.actor
@@ -1125,7 +1125,7 @@ def test_profile_skips_document_store_without_summary_support(
         assert "profile_path" not in job.detail
         assert job.detail["summary_paths"] == ["memory/memory_summary.md"]
         summary = (tmp_path / "memory" / "memory_summary.md").read_text(encoding="utf-8")
-        assert summary.startswith("# 长期记忆摘要\n\n- ")
+        assert summary.startswith("# 长期记忆摘要\n\n")
         assert "<!--" not in summary
         assert not (tmp_path / "memory" / ".memory_summary.meta.json").exists()
         assert not (tmp_path / "memory" / ".memory_summary.lock").exists()
@@ -1157,7 +1157,7 @@ def test_long_term_summary_rechecks_selected_memory_before_publish(
                 [unit] = store.get(owner, ["a"])
                 unit.segments[0].content = "持续使用青苹果"
                 store.update(owner, [unit])
-                return '["1"]'
+                return '{"summary":"喜欢吃苹果。"}'
             return "记录长期偏好。"
 
         monkeypatch.setattr(EchoLLM, "chat", respond)
@@ -1664,7 +1664,7 @@ def test_memory_consolidation_discovers_same_id_updates_and_archives_duplicates(
         if "new_memories" in request:
             return "## 水果\n" + "\n".join(request["new_memories"])
         if "未来仍值得查阅" in messages[0].content:
-            return json.dumps(list(request))
+            return _summary_reply(request)
         return json.dumps({
             "decisions": [{**pair, "action": "keep"} for pair in request["pairs"]],
         })
@@ -1848,7 +1848,7 @@ def test_dreaming_reuses_persisted_clusters_and_moves_an_edited_member(
         if "new_memories" in payload:
             return "## 偏好\n" + "\n".join(payload["new_memories"])
         if "未来仍值得查阅" in messages[0].content:
-            return '[]'
+            return '{"summary":""}'
         assert "max_tokens" not in options
         attempts += 1
         if attempts == 1:
@@ -2050,9 +2050,10 @@ def test_memory_consolidation_uses_only_bound_collective_memory(
         if "未来仍值得查阅" in messages[0].content:
             candidates = json.loads(messages[-1].content)
             reviews.append(candidates)
-            return json.dumps([
-                label for label, body in candidates.items() if "今天下午" not in body
-            ])
+            candidates["memories"] = [
+                body for body in candidates["memories"] if "今天下午" not in body
+            ]
+            return _summary_reply(candidates)
         if "核对一组" in messages[0].content:
             return '{"decisions": []}'
         return "长期偏好已经核对。"
@@ -2143,7 +2144,7 @@ def test_memory_consolidation_uses_only_bound_collective_memory(
                 body = (tmp_path / path).read_text(encoding="utf-8")
                 key = PurePosixPath(path).parent.name
                 assert (tmp_path / path).with_name("MEMORY.md").exists()
-                assert body.startswith("# 长期记忆摘要\n\n- ") and key in body
+                assert body.startswith("# 长期记忆摘要\n\n") and key in body
                 assert "今天下午" not in body and "another-team" not in body
                 assert all(other not in body for other in binding.values() if other != key)
             project_summary = PurePosixPath(collective_document_path(
@@ -2215,7 +2216,7 @@ def test_dreaming_partitions_daily_memory_and_summarizes_owned_documents(
         if "new_memories" in payload:
             return "## 画像\n保留用户确认的信息。"
         if "未来仍值得查阅" in messages[0].content:
-            return json.dumps(list(payload))
+            return _summary_reply(payload)
         return '{"decisions": []}'
 
     monkeypatch.setattr(EchoLLM, "chat", respond)
@@ -2331,7 +2332,7 @@ def test_consolidation_same_id_in_different_sessions(
             })
         if "new_memories" in payload:
             return "## 偏好\n- 喜欢水果"
-        return json.dumps(list(payload))
+        return _summary_reply(payload)
 
     monkeypatch.setattr(EchoLLM, "chat", respond)
     with closing(assemble_runtime(config=config)) as runtime:
@@ -2396,7 +2397,7 @@ def test_consolidation_cancellation_keeps_already_committed_results(
             if stage == "in_profile":
                 cancel.set()
             return "## 偏好\n- 喜欢吃苹果"
-        return json.dumps(list(payload))
+        return _summary_reply(payload)
 
     monkeypatch.setattr(EvolveJob, "check_cancelled", check)
     monkeypatch.setattr(EchoLLM, "chat", respond)
@@ -2511,3 +2512,7 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
             assert job.status.value == "succeeded", job.detail
             assert job.detail["profile_path"]
             assert calls == [("consolidation", owner), ("summary", owner), ("profile", owner)]
+
+
+def _summary_reply(payload):
+    return json.dumps({"summary": " ".join([payload["draft"], *payload["memories"]]).strip()})

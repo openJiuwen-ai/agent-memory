@@ -1642,6 +1642,7 @@ class LocalService:
         self._recovery_thread: threading.Thread | None = None
         self._recall_executor: RecallExecutor | None = None
         self._profile_recall_executor: RecallExecutor | None = None
+        self._summary_recall_executor: RecallExecutor | None = None
         self._sync_stop: threading.Event | None = None
         self._sync_thread: threading.Thread | None = None
         self._sync_last: dict[str, float] = {}
@@ -1816,6 +1817,7 @@ class LocalService:
             policy,
             executor=self._recall_executor,
             profile_executor=self._profile_recall_executor,
+            summary_executor=self._summary_recall_executor,
             bind_collective=getattr(server, "bind_request_collective", None),
             scene_backend=scene_backend,
             classify_task_document=getattr(server, "classify_task_document", None),
@@ -2130,6 +2132,7 @@ class LocalService:
                 self._reload_generation = self._reload_requested
                 self._recall_executor = RecallExecutor()
                 self._profile_recall_executor = RecallExecutor(max_workers=2)
+                self._summary_recall_executor = RecallExecutor(max_workers=2)
                 self._start_recovery()
                 self._start_sync_scheduler()
                 self._start_scan_scheduler()
@@ -2338,6 +2341,9 @@ class LocalService:
         if self._profile_recall_executor is not None:
             self._profile_recall_executor.close()
             self._profile_recall_executor = None
+        if self._summary_recall_executor is not None:
+            self._summary_recall_executor.close()
+            self._summary_recall_executor = None
         if self._turns is not None:
             self._turns.close()
             self._turns = None

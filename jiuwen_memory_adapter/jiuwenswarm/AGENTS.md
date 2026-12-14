@@ -81,6 +81,8 @@ Work／Code 安全接线复用已安装的 memoryVault，身份和轮次绑定�
 扩展保留原生子 Agent 配置。受保护子消息在入队或原生执行前
 确认最终候选，结果批准后才交给原生聚合器。装配时拒绝无法复核来源的旧会话。
 
+Work 普通会话在 SDK、HTTP 和 Local Hook 共用场景召回、Dreaming 文档注入顺序和正文预算。各接入层负责已鉴权的整文档读取和独立超时。
+
 MemoryAPI 执行授权和任务操作；Adapter 不维护任务目录或业务任务映射，也不为单个 Session 关闭共享内核。
 JiuwenSwarm 的 ContinuityRail、用户候选确认和 metadata.json 激活指针属于上游宿主。
 

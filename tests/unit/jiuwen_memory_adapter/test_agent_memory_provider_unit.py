@@ -244,8 +244,8 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
     def summarize(_model, messages, **_options):
         request = json.loads(messages[-1].content)
         if "未来仍值得查阅" in messages[0].content:
-            selected = [label for label, body in request.items() if body == "project"]
-            return json.dumps(selected)
+            body = "project" if "project" in request["memories"] else request["draft"]
+            return json.dumps({"summary": body})
         prompts.append(request)
         current = request["current_profile"]
         if not current.startswith("## 人物档案\n"):
@@ -352,7 +352,7 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
                 assert read_user.await_count == search.await_count == 2
             text = await provider.prefetch("What should I remember?", project="A")
             assert "## Project long-term memory" in text
-            assert "# 长期记忆摘要\n\n- project" in text
+            assert "# 长期记忆摘要\n\nproject" in text
             text = await provider.prefetch("What should I remember?", project="B")
             assert "## Project long-term memory" not in text
             await evolve({"type": "ids", "unit_ids": ["preference"]})
