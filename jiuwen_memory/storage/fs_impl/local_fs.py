@@ -94,14 +94,16 @@ class LocalFSStore(FSStore):
             # 没建成文件（可重试），update 失败是旧内容不可恢复。os.replace 在同一
             # 文件系统上为原子操作（POSIX rename / Win32 MoveFileEx）。
             path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
-            staged = Path(tmp_name)
+            staged = tempfile.NamedTemporaryFile(
+                dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False
+            )
+            tmp_path = Path(staged.name)
             try:
-                with os.fdopen(fd, "wb") as fh:
-                    shutil.copyfileobj(data, fh)
-                os.replace(staged, path)
+                with staged:
+                    shutil.copyfileobj(data, staged)
+                os.replace(tmp_path, path)
             except BaseException:
-                staged.unlink(missing_ok=True)
+                tmp_path.unlink(missing_ok=True)
                 raise
         return ref
 

@@ -281,7 +281,8 @@ def test_fs_update_temp_file_cleaned_on_failure(fs: LocalFSStore, tmp_path) -> N
     scope_dir = tmp_path / "o1" / "u1"
 
     class _FailStream:
-        def read(self, size: int = -1) -> bytes:
+        @staticmethod
+        def read(size: int = -1) -> bytes:
             raise OSError("fail")
 
     with pytest.raises(BackendError):
