@@ -321,13 +321,11 @@ def _scope_segment(dim: str, value: str) -> str:
     建目录时被剥掉——都会让两个不同的 scope 折叠成同一目录或越出 FS root。
     """
     segment = (value or "_").translate(_SCOPE_ESCAPES)
+    # ``.`` / ``..`` 自身以点结尾，已被尾随点判据覆盖，不单列
     if (
-        segment in {".", ".."}
+        segment != segment.strip().rstrip(".")
         or value == "_"  # 与空维度占位 ``_`` 冲突
-        or segment != segment.strip()
-        or segment != segment.rstrip(".")
-        or "\\" in segment
-        or "\x00" in segment
+        or any(char in segment for char in ("\\", "\x00"))
     ):
         raise ValidationError(f"invalid scope segment {dim}={value!r}")
     return segment
