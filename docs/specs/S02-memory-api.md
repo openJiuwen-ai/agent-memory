@@ -1336,6 +1336,10 @@ def read_md_file(
 `Scope(org, space, user)`，行范围和 Context 扩展须留空。返回 `{"body": ..., "revision": ...}`，
 未生成时两个字段均为空。该路径不经块索引。
 
+普通文件读改的 `md_filename` 仅接受非空 basename；`coords.project` 和团队键仅接受
+单个路径分量。拒绝 `.`、`..`、路径分隔符、盘符及控制字符，非法输入返回 `ValidationError`，
+即使其归一化路径仍位于 Markdown 根目录内也不例外。
+
 #### edit_md_file
 
 编辑取代的旧块全部标记失效，包括同正文的重复索引记录。USER.md 共享画像编辑由 API
@@ -1362,6 +1366,10 @@ def edit_md_file(
 ```
 
 按 `md_filename` + `old_text` 在文件内做唯一替换，返回受影响的新 MemoryUnit 列表。语义对齐 agent-core `edit_memory`：`old_text` 在文件内必须唯一（`count > 1` 抛 `ValidationError`），不存在抛 `NotFoundError`，`replace(old, new, 1)` 精确替换一处后原子写回。`old_text` 任意文本（块内片段 / 跨多块均可），不强制对齐块边界。
+落盘前须确认受影响的全部记忆块在已授权范围内，包括标题修改与会合并相邻块的分隔符修改。
+未登记正文或存在未授权的有效/归档同正文副本时返回 `PermissionDeniedError`，Markdown
+和影子索引保持不变。同 Scope 跨块编辑及 API 已授权的共享画像集合编辑继续支持。
+
 
 传入 `revision` 时按版本替换本人的 Dreaming `user_profile.md` 全文，`old_text` 传空字符串。
 返回新正文和修订版本，保留后台增量游标。版本过期时返回冲突。

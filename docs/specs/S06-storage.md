@@ -620,6 +620,12 @@ ID 限制的向量召回路径保持不变。
 
 ### MarkdownStore / DocumentShadowIndex（文档记忆真源，F08）
 
+文件读改的 basename、project、team 必须是单个路径分量；最终路径仍检查根目录边界。
+领域编辑在共享写锁内、写 Markdown 前复核受影响块的影子记录。有效及归档记录必须全部
+处于目标 Scope 或 API 显式授权的共享画像集合内；无法确认归属、同正文有未授权副本时
+拒绝修改，不将此情形降级成当前 Scope 下的新记忆。标题及会改变块边界的编辑同样复核。
+底层 Markdown 端口负责文件和路径操作，块级归属由同时持有影子索引的领域存储强制执行。
+
 文档模式（`globals.write_document=true`）的真源形态：`MarkdownStore` 是人类可读 markdown
 视图，`DocumentShadowIndex` 保存机器可读条目。领域 `list` 只从 shadow 读取，再执行
 过滤、计数、排序和分页；同时装配的 KV 端口不会扩大文档列表的数据源。该语义与文档

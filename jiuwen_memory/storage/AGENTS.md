@@ -87,6 +87,11 @@ CompositeDomainStore 将其委托到 USER.md 的授权集合编辑，普通插�
 USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `profile_scopes` 时，
 才收集同 org/space/user/session 的其他 agent 副本，由影子索引单事务统一失效。`read_md_file` 在组装结果时检查生命周期。
 文件读改的可见性与副本失效契约见 S02 的 `read_md_file` / `edit_md_file`。
+普通文件读改通过 `MarkdownStore.resolve_md_path` 校验文件名、项目和团队均为单个路径分量。
+`edit_md_file` 在文档写锁内、修改 Markdown 前通过 `edited_block_hashes` 定位受影响块，
+以影子索引核验有效及归档副本全部属于目标 Scope 或显式授权的画像集合。
+标题和块间分隔符同样参与检查；未登记正文及跨授权范围的同正文副本拒绝编辑。
+
 
 - 画像读写与增量输入都经过 DomainStore 统一授权。影子索引声明增量能力后才装配画像；新增记忆和正文更正进入后续窗口，来源按用户范围归集。长期摘要在同一文件原子保存正文和来源引用，读取时复核条目。
 - 默认本地用户的 Dreaming 画像存放于文档根下的 `memory/dreaming/user_profile.md`。其他用户范围通过摘要使用各自的子目录。看门狗跳过当前和旧版画像路径，画像正文及其游标由画像流程共同维护。

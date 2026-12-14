@@ -26,6 +26,7 @@ import hashlib
 import os
 from typing import Any
 
+from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.type_def import COORDS_KEY, MD_TITLE_KEY, MemoryUnit
 
 
@@ -171,3 +172,30 @@ def build_block_units(  # noqa: ARG001  — 保留 kwargs 供未来扩展，当�
         "build_block_units 留待后续提取；当前看门狗 _build_unit 与 edit_md_file 的"
         "继承式构造是两套逻辑，未合并到共享模块。"
     )
+
+
+def edited_block_hashes(text: str, old_text: str) -> set[str]:
+    """Return every block touched by an edit, including headings and shared separators."""
+    if not isinstance(old_text, str) or not old_text:
+        raise ValidationError("Document edit requires non-empty old_text")
+    occurrences = text.count(old_text)
+    if not occurrences:
+        raise NotFoundError("Document edit text not found")
+    if occurrences != 1:
+        raise ValidationError("Document edit text is not unique")
+    start = text.index(old_text)
+    end = start + len(old_text)
+    hashes: set[str] = set()
+    offset = 0
+    for block in text.split("\n\n"):
+        block_end = offset + len(block)
+        # Editing a separator can merge two blocks: both owners must permit the edit.
+        if block.strip() and start < block_end + 2 and end > max(0, offset - 2):
+            parsed = collect_blocks_from_text(block)
+            if not parsed:
+                raise PermissionDeniedError("Cannot establish document block ownership")
+            hashes.update(block_hash for block_hash, _, _ in parsed)
+        offset = block_end + 2
+    if not hashes:
+        raise PermissionDeniedError("Cannot establish document block ownership")
+    return hashes
