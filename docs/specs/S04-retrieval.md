@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/retrieval/ |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-15 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md、docs/features/construction/F04-cc-memory-compat.md、docs/features/construction/F05-construction-spec-multimodal-design.md、docs/features/construction/F16-dialogue-message-roles.md、docs/features/retrieval/F02-retrieval-threshold-topk-design.md、docs/features/retrieval/F03-metadata-filtering.md、docs/features/retrieval/F04-score-max-fusion.md、docs/features/retrieval/F05-storage-retrieval-pipelines.md、docs/features/retrieval/F08-schema-temporal-entity.md、docs/features/retrieval/F09-query-rewrite.md、docs/features/retrieval/F11-recency-importance-secondary-rank.md、docs/features/retrieval/F14-experience-retrieval.md、docs/features/retrieval/F15-content-pack.md、docs/features/common/F01-memory-layer.md、docs/features/common/F08-memory-tree.md、docs/features/common/F10-llm-reranker.md、docs/features/storage/F06-composite-recaller-assembly.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md |
 
@@ -710,6 +710,11 @@ BFS 路径保持原有统计与遍历语义。`with_trajectory=false` 时 `Retri
 TrajectoryStep；common 不导入 retrieval 类型。检索阶段不再独立维护 trajectory 列表。
 事件保留独立 stage / channel / candidate_count / 原精度 cost_ms / detail，不能通过
 将 detail 摊平到通用 data 后反推兼容字段。
+
+非树展开检索启用轨迹且确实因 `top_k` 丢弃候选时，截断后首个步骤（`content_pack`
+或 `disclose`）的 `detail.top_k_cut` 记录切片后的条数，格式为十进制字符串。
+它与该步骤自身的输出数量分开，避免把内容打包造成的减少误报为截断。原有步骤顺序
+及树展开的 `parent_recall` 不变。个人检索按 [S02](S02-memory-api.md) 展示此边界。
 
 with_trajectory=true 必须在检索调用边界保证可用 buffer；复用已有作用域，或建立临时
 作用域，调用结束投影后恢复增强 / 关闭临时作用域。noop / log 不能抑制显式轨迹请求；

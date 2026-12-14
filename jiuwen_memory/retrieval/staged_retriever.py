@@ -67,11 +67,17 @@ class RetrieveRun:
     trajectory: list[TrajectoryStep] = field(default_factory=list)
     fused_count: int = 0
     component: str = "PipelineRetriever"
+    top_k_cut: int | None = None
 
     def record(
         self, stage: str, cost_ms: float, n: int = 0,
         channel: RecallChannel | None = None, detail: dict[str, str] | None = None,
     ) -> None:
+        # Keep the public stage order. Only the first stage after the slice carries
+        # its actual output count, before packing or disclosure can drop more rows.
+        if self.top_k_cut is not None:
+            detail = {**(detail or {}), "top_k_cut": str(self.top_k_cut)}
+            self.top_k_cut = None
         data: dict[str, object] = {"candidates": n, "cost_ms": round(cost_ms, 3)}
         if channel is not None:
             data["channel"] = channel.value
@@ -159,6 +165,8 @@ class RetrieveState:
             self.run.record(
                 "parent_recall", 0.0, len(self.final), detail={"top_k": str(self.query.top_k)},
             )
+        elif self.run.trace and len(self.final) < len(self.candidates):
+            self.run.top_k_cut = len(self.final)
 
     def build_result(self) -> None:
         self.run.log_done(self.run.fused_count, len(self.candidates), len(self.items))

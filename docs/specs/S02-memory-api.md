@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-14 |
+| 最近一次修订日期 | 2026-12-15 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -115,7 +115,7 @@ MemoryAPI 方法及 HTTP/CLI/MCP 请求契约不变。
   `personal` 中的筛选条件，不与普通 `filters`、`memory_types` 或其他扩展混用。
   MCP 的 `memory_list` 遵循同一规则。按指定范围查询时仍需提供 `scope`。
 - `search` 在 `context.extensions` 传 `{"personal": {"source": "应用标识"}}`，
-  `context.scope` 留空。支持 `query`、`top_k` 和可选来源。与 `spaces`、
+  `context.scope` 留空。支持 `query`、`top_k`、可选来源和 `with_trajectory`。与 `spaces`、
   职责视图参数（`duty`、`task_id`、`anchor`、`view_budget`）或其他检索选项组合时，
   返回 `ValidationError`。个人结果包含各命中的完整 Scope 和排序口径。
 
@@ -209,6 +209,7 @@ agents 在 Python 接口中是一组 `(id, label)` 元组，HTTP 返回对应的
 个人检索从各个 Scope 的排名中轮流取结果，再截取 top_k，响应的 scores_comparable
 为 false。分组以完整 Scope 为准。子查询失败返回错误，不能
 将部分结果当成完整结果。返回正文、摘要及 metadata 来自刚通过鉴权的原记录。
+可通过 `with_trajectory` 启用[个人检索的可选诊断](#个人检索的可选诊断)。
 
 ## 配置管理公开接口
 
@@ -258,7 +259,7 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 | 列表、筛选和概览 | `/v1/list` | `offset`、`limit`；筛选、分页快照和概览计数选项放在 `extensions.personal` | 个人列表原始结果；浏览器会话额外取得 `add_context`，包含 `agent` 和 `agent_locked` |
 | 读取记忆摘要 | `/v1/profile_summary` | 空 JSON 对象 | `available`，可用时返回 Markdown `body` 与 `revision` |
 | 保存记忆摘要 | `/v1/profile_summary_edit` | Markdown `body` 与读取时取得的 `revision` | 保存后的 `body` 与新 `revision`；版本冲突返回 409 |
-| 语义检索 | `/v1/search` | `query`、`top_k`；来源放在 `context.extensions.personal.source` | `items`、`scores_comparable`；每个命中携带 `scope` 和 `item` |
+| 语义检索 | `/v1/search` | `query`、`top_k`、可选 `with_trajectory`；来源放在 `context.extensions.personal.source` | `items`、`scores_comparable`；每个命中携带 `scope` 和 `item`，开启轨迹时另含 `retrieval_trace` |
 | 读取详情 | `/v1/get` | `scope`、`unit_id` | 一条 `MemoryUnit` |
 | 新增记忆 | `/v1/add` | `content`、`scope`（只允许选填 `agent`）、可选 `system_metadata.project` | 新增的 `MemoryUnit` 数组 |
 | 纠正记忆 | `/v1/update` | `scope`、`unit_id`、`patch.content` | 新版 `MemoryUnit`，通过 `supersedes` 指向旧版 |
@@ -1100,6 +1101,36 @@ def search(
 树参数的默认值直接体现在签名中，不使用内部二次补默认值。开启树功能时，省略参数
 即使用 TIME/time_span、一级展开和 MaxP 上卷；显式 `expand_depth=0` 或 `rollup=False`
 原样生效，即使只传其中一项。
+
+#### 个人检索的可选诊断
+
+个人模式下 `with_trajectory` 默认为 false，响应保持原样。传布尔值 true 时增加
+`retrieval_trace`，示例请求为
+`{"query":"部署检查","top_k":5,"context":{"extensions":{"personal":{}}},"with_trajectory":true}`。
+普通单范围检索的 `trajectory` 仍按 [S04](S04-retrieval.md) 投影。通用调用树
+`trace` 保留独立开关。[Portal 设计](../features/entry/F01-personal-memory-portal.md)
+
+| 字段 | 口径 |
+| --- | --- |
+| `version` | 当前为 1 |
+| `status` | `ok`、`degraded` 或 `failed` |
+| `elapsed_ms` | 个人检索总耗时。并行召回共享计时，不累加阶段耗时 |
+| `steps` | 实际执行顺序，最多 128 条，末条为 `merge` 或 `failure` |
+| `truncated` | 底层轨迹或个人摘要达到预算时为 true |
+| `selection` | 与最终命中一一对应，`group` 为本次查询的匿名范围编号，`rank` 为范围内名次，均从 1 开始 |
+
+每步返回 `stage`、`group`、`channel`、`layer`、`candidate_count`、`cost_ms`、`status` 和
+`reason`。不适用的数字及通道为 null，阶段状态另有 `skipped`。原因使用固定代码，
+涵盖改写、降级、跳过、轮取、数量上限及失败。解析阶段的词元数不计作候选数。
+仅当内核报告 `top_k_cut` 时，才在打包或披露之前显示范围内的 `limit` 步骤。
+合并时的全局数量限制由 `merge` 的 `reason=top_k` 单独说明。没有独立计时的截断、
+融合和复核用 null 表示耗时。改写回退计入解析，后续成功的重排仍报告成功。
+插件返回的轨迹字段为 null 时，`trajectory` 步骤标记为 `degraded`，保留已授权的检索结果。
+无候选范围不分配编号。摘要不含查询、正文、范围坐标、记录标识、原始错误或插件明细。
+仅对内置关键词、向量通道标记可识别的 l0、l1、l2 层。部分通道失败保留
+`BackendError`（HTTP 503），全部召回入口失败保留 `StorageRetrievalError`（HTTP 400）。
+两者附带失败摘要且不返回部分命中。失败通道按首次出现顺序去重，各保留一个
+`failure` 步骤，优先于较早的阶段统计。鉴权和参数错误沿用原有处理。
 
 **状态：已实现**（[F11 trajectory 统一](../features/common/F11-new-trace.md)）：
 保留 with_trajectory 及返回 trajectory 步骤列表，底层使用 common.trace 的单一记录源。

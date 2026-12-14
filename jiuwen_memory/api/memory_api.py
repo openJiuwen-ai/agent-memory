@@ -353,8 +353,9 @@ class MemoryAPI(ABC):
     ) -> RetrievalResult | PersonalSearchResult:
         """执行混合检索；由 ``context`` 指定 scope、透传 options 与披露预算。
 
-        ``context.extensions["personal"]`` 为对象时启用个人检索，只接受可选来源，
+        ``context.extensions["personal"]`` 为对象时启用个人检索，可指定来源及空间，
         根据认证身份确定范围，返回带真实 Scope 的命中。个人检索与职责视图参数互斥。
+        ``with_trajectory=True`` 时另附无正文和范围标识的 ``retrieval_trace``。
 
         ``context.extensions`` 带 ``spaces`` 键时转为跨空间检索（群体记忆 F07「多空间读写」），
         取值为 ``list[str]``：**判据取键的有无，不取取值形态**——键不在即单空间检索，

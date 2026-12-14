@@ -55,6 +55,8 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 公开删除与内部删除共用 query_ops.py 的鉴权和审计流程。内部准备回调在全部鉴权和审计预检
 通过后、真源删除前执行。候选选择、调用 Evolver 和清理上下文由控制层编排，接口层不接收 Evolver。
 
+个人检索先鉴权和筛选来源，再为有候选的范围编号。失败时不返回部分命中，诊断不得跨请求复用。
+
 `runtime_configuration.py` 提供公开的 `sdk_continuity_runtime_identity` 配置检查辅助，
 只返回规范 Registry 路径与有效配置摘要；不构造 runtime、Store 或锁，不暴露 Config/SecretValue。
 

@@ -3,9 +3,15 @@
 
 import os
 import re
+from dataclasses import asdict
 from typing import BinaryIO
 
-from jiuwen_memory.api import AgentMemoryError, LLMServiceError, safe_error_message
+from jiuwen_memory.api import (
+    AgentMemoryError,
+    LLMServiceError,
+    personal_error_trace,
+    safe_error_message,
+)
 
 _RETRY_AFTER_SECONDS = 1
 _HTTP_ERROR_POLICIES = {
@@ -116,7 +122,11 @@ def error_response(error: object, detail: object = "") -> tuple[int, dict[str, o
         "message": message,
         "retryable": retryable,
     }
-    if name == "PartialFailureError":
+    if name in {"BackendError", "StorageRetrievalError"}:
+        trace = personal_error_trace(detail) or personal_error_trace(error)
+        if trace:
+            body["retrieval_trace"] = asdict(trace)
+    elif name == "PartialFailureError":
         for field in _PARTIAL_FAILURE_FIELDS:
             value = getattr(detail, field, _UNSET)
             if value is not _UNSET:

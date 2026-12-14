@@ -37,6 +37,7 @@ class Element {
       '[data-record]': child => child.dataset?.record !== undefined,
       '[data-source-group]': child => child.dataset?.sourceGroup !== undefined,
       '.task-graph-group': child => child.className === 'task-graph-group',
+      '.trace-rank': child => child.className === 'trace-rank',
       'input': child => child.tag === 'input',
       'input:checked': child => child.tag === 'input' && child.checked,
     };
@@ -970,6 +971,119 @@ async function topicShortcutsUseExistingFilters(){
   await page.run("switchTab('search')");assert.equal(page.run('activeTab'),'memories');assert.equal(page.run('searchMode'),'semantic');assert.equal(page.get('semantic-results').hidden,false);assert.equal(page.get('browse-results').hidden,true);
   assert.equal(page.get('filter-toggle')['aria-expanded'],'false');
 }
+async function retrievalHistoryStaysLocalAndRejectsStaleResults() {
+  const trace = {version:1, elapsed_ms:12, status:'degraded', truncated:true,
+    steps:[{group:1, stage:'recall', candidate_count:6, cost_ms:2, channel:'keyword', status:'ok'},
+        {group:1, stage:'rerank', candidate_count:3, cost_ms:4, status:'degraded', reason:'stage_unavailable'},
+        {group:1, stage:'limit', candidate_count:1, status:'ok', reason:'top_k'},
+        {stage:'merge', candidate_count:1, status:'ok', reason:'round_robin'}],
+    selection:[{group:1, rank:1}]};
+  let action = 'ok', release;
+  const page = setup(async (verb, body) => {
+    if (verb !== 'search') throw Error(verb);
+    assert.equal(body.with_trajectory,true);
+    if (action === 'wait') await new Promise(resolve => { release = resolve; });
+    if (action === 'fail') return response({error:'BackendError', retrieval_trace:{
+      ...trace, status:'failed', selection:[], steps:[{stage:'failure', channel:'graph',
+        status:'failed', reason:'channel_failure'}],
+    }},false,503);
+    const items = [{scope:{}, item:{unit_id:'private id', content:'private text', score:0.7}}];
+    return response({items,retrieval_trace:trace});
+  });
+  await page.run("switchTab('search')");
+  const enable = page.get('trace-enabled'), history = page.get('retrieval-history');
+  const picker = page.get('trace-picker'), detail = page.get('trace-detail');
+  const submit = () => page.get('search-form').onsubmit({preventDefault(){}});
+  enable.checked = true;
+  page.get('memory-filter').value = 'private query';
+  await submit();
+  assert.equal(history.hidden,false);
+  assert.match(detail.textContent,/召回.*关键词.*降级/);
+  assert.match(detail.textContent,/轨迹已截断/);
+  assert.match(detail.textContent,/范围 1 的第 1 名/);
+  assert.match(detail.textContent,/范围内截断/);
+  const results = page.get('search-list');
+  assert.match(results.textContent,/范围 1 的第 1 名/);
+  assert.doesNotMatch(JSON.stringify(page.run('traceHistory')),/private/);
+  page.get('language-toggle').onclick();
+  assert.match(detail.textContent,/Recall.*Keyword.*Degraded/);
+  assert.match(results.textContent,/Group 1, rank 1/);
+  action = 'fail';
+  await submit();
+  assert.match(detail.textContent,/Graph.*Channel failure/);
+  picker.value = '1';
+  picker.onchange();
+  assert.match(detail.textContent,/Group 1, rank 1/);
+  assert.match(detail.textContent,/previous search/i);
+  assert.doesNotMatch(results.textContent,/Group 1, rank 1/);
+  action = 'ok';
+  for(let i=0;i<10;i++) await submit();
+  assert.equal(picker.children.length,10);
+  action = 'wait';
+  const pending = submit();
+  await new Promise(resolve => setImmediate(resolve));
+  page.get('trace-clear').onclick();
+  release();
+  await pending;
+  assert.equal(history.hidden,true);
+  assert.equal(detail.textContent,'');
+  assert.doesNotMatch(results.textContent,/Group 1, rank 1/);
+  assert.match(results.textContent,/private text/);
+  assert.equal(page.run('traceHistory.length'),0);
+  action = 'ok';
+  await submit();
+  enable.checked = false;
+  enable.onchange();
+  assert.equal(history.hidden,true);
+  assert.equal(picker.children.length,0);
+}
+
+
+async function optionalTraceDoesNotChangeSearchResults() {
+  const merge = {stage:'merge',candidate_count:0,status:'ok'};
+  const sample = {version:1,elapsed_ms:3,status:'ok',selection:[],steps:[merge]};
+  let trace = {version:1}, release;
+  const page = setup(async () => {
+    if (!trace) await new Promise(resolve=>{release=resolve;});
+    return response({items:[], retrieval_trace:trace || sample});
+  });
+  await page.run("switchTab('search')");
+  const submit = () => page.get('search-form').onsubmit({preventDefault(){}});
+  const enable = page.get('trace-enabled'), picker = page.get('trace-picker');
+  enable.checked = true;
+  for (trace of [{version:1}, {...sample,steps:[null,merge]}, {...sample,steps:[{layer:3},merge]},
+                 {...sample,status:'graph'}, {...sample,status:'failed'},
+                 {...sample,steps:[{...merge,status:'failed'}]},
+                 {...sample,steps:[]}, {...sample,steps:[{...merge,candidate_count:1}]},
+                 {...sample,selection:[{group:1,rank:1}]},
+                 {...sample,selection:[null]}, {...sample,steps:Array(129).fill({})}]) {
+    await submit();
+    assert.equal(page.get('search-count').textContent,page.run("msg('foundMemories',msg('memoryCount',0))()"));
+    assert.match(page.get('trace-detail').textContent,/没有可用轨迹/);
+    assert.equal(picker.children.length,1);
+    page.get('trace-clear').onclick();
+  }
+  trace = {...sample, query:'sensitive', steps:[{stage:'recall',status:'ok',raw:'sensitive'},merge]};
+  await submit();
+  assert.match(page.get('trace-detail').textContent,/召回/);
+  assert.doesNotMatch(JSON.stringify(page.run('traceHistory')),/sensitive/);
+  for (const field of ['search-source','top-k']) {
+    page.get('trace-clear').onclick();
+    trace = null;
+    const pending = submit();
+    await new Promise(resolve=>setImmediate(resolve));
+    page.get(field).value = field === 'top-k' ? '3' : 'other';
+    if (field === 'top-k') page.get(field).oninput?.();
+    else page.get(field).onchange?.();
+    release();
+    await pending;
+    assert.equal(picker.children.length,0);
+    assert.equal(page.get('search-submit').disabled,false);
+  }
+  page.run('expireSession()');
+  assert.equal(enable.checked,false);
+}
+
 async function unifiedSearchKeepsScopesSeparate(){
   const calls=[];const page=setup(async(action,body)=>{if(action==='search'){calls.push(body);return response({items:[],scores_comparable:false});}throw Error(action);});
   await new Promise(resolve=>setImmediate(resolve));await page.run("switchTab('memories')");
@@ -2161,6 +2275,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await taskMemoryKeepsSearchAvailableAtBudgetLimit();
   await filterBadgeCountsAdditionalPanelConditions();
   await unifiedSearchKeepsScopesSeparate();
+  await retrievalHistoryStaysLocalAndRejectsStaleResults();
+  await optionalTraceDoesNotChangeSearchResults();
   await topicShortcutsUseExistingFilters();
   await profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft();
   await profileHeroUsesProfileKeywordsAndAlwaysShowsHistory();

@@ -161,6 +161,7 @@ from jiuwen_memory.control import (
     UpdateMode,
     UpdateSelector,
 )
+from jiuwen_memory.control.application.personal_trace import personal_error_trace
 from jiuwen_memory.control.types import EvolveTaskOptions
 from jiuwen_memory.control.video_resources import (
     VIDEO_RESOURCE_PREFIX,
@@ -359,6 +360,7 @@ __all__ = [
     "AgentMemoryError",
     "AuthenticationError",
     "BackendError",
+    "personal_error_trace",
     "LLMServiceError",
     "LLMTimeoutError",
     "ConflictError",

@@ -376,6 +376,24 @@ ul.portrait-object-list li::before {
     .source-count { text-align:right; white-space:nowrap; font-size:12px; font-variant-numeric:tabular-nums; }
     #semantic-options { margin-top:14px; }
     .semantic-results { margin-top:22px; }
+    .trace-toggle { display:flex; gap:8px; align-items:center; margin:14px 0 0; cursor:pointer; }
+    .trace-toggle input { width:16px; height:16px; min-height:0; accent-color:var(--accent); }
+    #retrieval-history { margin:0 0 18px; border:1px solid var(--line); border-radius:10px; padding:14px; }
+    #retrieval-history summary { font-weight:600; cursor:pointer; }
+    .trace-toolbar { display:flex; flex-wrap:wrap; gap:10px; margin:14px 0; }
+    .trace-toolbar select { flex:1; min-width:0; }
+    #trace-detail { max-height:360px; overflow:auto; }
+    #trace-detail table { border-collapse:collapse; width:100%; font-size:13px; font-variant-numeric:tabular-nums; }
+    #trace-detail th, #trace-detail td { padding:7px 10px; text-align:left; border-bottom:1px solid var(--line); white-space:nowrap; }
+    #trace-detail th { background:var(--raised); position:sticky; top:0; }
+    #trace-detail .trace-warning { color:var(--red); }
+    #trace-detail ol { padding-inline-start:24px; }
+    @media (max-width:600px) {
+      .trace-toolbar select { flex-basis:100%; }
+      #trace-detail th, #trace-detail td { white-space:normal; padding:6px 4px; font-size:12px; }
+      #trace-detail th { min-width:36px; }
+      #trace-detail td:nth-child(2), #trace-detail td:last-child { overflow-wrap:anywhere; }
+    }
     .search-options { display:grid; grid-template-columns:minmax(0,1fr) 110px; gap:16px; }
     .search-explanation { margin-bottom:18px; color:#777; font-size:12px; }
     .settings-instance { width:calc(50% - 10px); margin-bottom:20px; }
@@ -721,9 +739,18 @@ ul.portrait-object-list li::before {
         <div><label for="search-source" data-i18n="searchSource">检索来源</label><select id="search-source"><option value="*" data-i18n="allApps">全部应用</option></select></div>
         <div><label for="top-k" data-i18n="maxResults">最多返回</label><input id="top-k" type="number" min="1" max="100" value="10"></div>
       </div>
+      <label class="trace-toggle"><input id="trace-enabled" type="checkbox"><span data-i18n="traceEnable">记录检索轨迹（仅本页，最多 10 次）</span></label>
     </div>
   </form>
   <div id="semantic-results" class="semantic-results" hidden>
+    <details id="retrieval-history" hidden>
+      <summary data-i18n="traceTitle">检索轨迹</summary>
+      <div class="trace-toolbar">
+        <select id="trace-picker" aria-label="最近检索" data-i18n-label="traceRecent"></select>
+        <button type="button" id="trace-clear" data-i18n="traceClear">清空记录</button>
+      </div>
+      <div id="trace-detail" role="region" aria-label="检索阶段" data-i18n-label="traceStage" tabindex="0"></div>
+    </details>
     <p id="search-explanation" class="search-explanation" data-i18n="searchExplanation">输入问题后检索。来源筛选在结果数量限制之前生效。</p>
       <div><div><div class="list-caption" id="search-count" data-i18n="searchNotStarted">尚未开始检索</div><div id="search-list" class="memory-list"><div class="empty"><strong data-i18n="startWithQuestion">从一个问题开始</strong><span data-i18n="startWithQuestionHint">输入关键词或自然语言，验证当前实例的记忆检索。</span></div></div></div></div>
     </div><div id="browse-results">
@@ -1226,6 +1253,21 @@ const messages = {
   searchMethod: ["查找方式", "Search method"],
   textSearch: ["文字搜索", "Search by Text"],
   semanticSearch: ["语意搜索", "Search by Meaning"],
+  traceEnable: ["记录检索轨迹（仅本页，最多 10 次）", "Record retrieval traces (last 10 on this page only)"],
+  traceTitle: ["检索轨迹", "Retrieval traces"],
+  traceRecent: ["最近检索", "Recent searches"],
+  traceClear: ["清空记录", "Clear history"],
+  traceStage: ["检索阶段", "Stage"],
+  traceGroup: ["范围", "Group"],
+  traceCount: ["候选数", "Candidates"],
+  traceTime: ["耗时 (ms)", "Time (ms)"],
+  traceState: ["状态", "Status"],
+  traceLimit: ["轨迹已截断，部分阶段未显示。", "Trace truncated. Some stages are omitted."],
+  tracePast: ["正在查看历史轨迹，下方搜索结果不会随之切换。", "This trace is from a previous search. The results below have not changed."],
+  traceHint: ["范围编号仅本次有效。并行召回共用计时，各行耗时不能相加。没有独立计时的阶段显示为 —。", "Groups apply to this search only. Parallel channels share a timer. Do not add row times. A dash indicates no separate timer."],
+  traceSelected: ["入选顺序 · 各范围内按分数排序，再轮流取出", "Selection order · ranked by score within each group, then interleaved"],
+  traceRank: [(group,rank) => `范围 ${group} 的第 ${rank} 名`, (group,rank) => `Group ${group}, rank ${rank}`],
+  traceMissing: ["本次检索没有可用轨迹。", "No trace is available for this search."],
   searchMemories: ["查找记忆", "Search memories"],
   textSearchPlaceholder: ["请输入关键字搜索", "Search by keyword"],
   search: ["查找", "Search"],
@@ -1682,6 +1724,8 @@ let experienceBound=false;
 let portalSession, addContext, sessionExpired=false, addContextReady=false, addAgentLocked=false, addContextRequest=0;
 const sessionExpiredMessage=msg('sessionExpired');
 function expireSession(){
+  $('trace-enabled').checked = false;
+  clearTraceHistory();
   sessionExpired=true;
   window.dispatchEvent(new Event('portal-session-expired'));
   portalSession=undefined;
@@ -1735,7 +1779,9 @@ async function request(action,payload={}) {
     }else if(response.status===409&&['update','delete'].includes(action)){
       message=msg('recordInactive');
     }
-    throw portalError(message,response.status,data.error);
+    const failure=portalError(message,response.status,data.error);
+    if(action==='search')failure.retrievalTrace=data.retrieval_trace;
+    throw failure;
   }
   if(action==='list'&&data.add_context)addContext=data.add_context;
   return data;
@@ -2073,7 +2119,7 @@ function appendCollectiveBadges(root,item){
   }
   if(item.team_label)root.append(node('span',contentLabels.get(item.team_label)||item.team_label,'badge blue'));
 }
-function cards(target,items){
+function cards(target,items,selection=[]){
   const kind=target==='search-list'?'search':'memories';rows[kind]=items;
   const root=$(target);root.replaceChildren();
   if(!items.length){
@@ -2081,7 +2127,7 @@ function cards(target,items){
     else renderEmptyMemories(root);
     return;
   }
-  for(const item of items){
+  for(const [index,item] of items.entries()){
     const row=node('article',undefined,'memory-row'),title=titleOf(item);row.dataset.ref=item.ref;
     if(kind==='memories'){row.classList.add('selectable');const label=node('label',undefined,'row-select'),check=batchControl(node('input'));check.type='checkbox';check.checked=checked.has(item.ref);setText(check,msg('selectRecord',title),'aria-label');check.onchange=()=>{if(check.checked)checked.add(item.ref);else checked.delete(item.ref);updateSelection();};label.append(check);row.append(label);}
     const open=button('',()=>item.boundExperience?showExperienceDetail(item.id):selectMemory(item,kind),'card-open');setText(open,msg('viewRecord',title),'aria-label');
@@ -2110,6 +2156,8 @@ function cards(target,items){
     }
     if(item.score!==undefined)meta.append(node('span',msg('scoreWithinScope',Number(item.score).toFixed(3))));
     else meta.append(node('span',timeLabel(item.created_at),'memory-time'));
+    const hit = selection[index];
+    if(hit)meta.append(node('span',msg('traceRank',hit.group,hit.rank),'trace-rank'));
     row.append(open);
     if(kind==='memories'&&item.lifecycle==='active'&&!item.experience){
       const actions=node('div',undefined,'memory-row-actions');
@@ -3287,6 +3335,141 @@ $('memory-toolbar').addEventListener('keydown',event=>{
     event.preventDefault();setMemoryFiltersOpen(false);$('filter-toggle').focus();
   }
 });
+// Keep only the server's content-free projection, never the request, result items or error text.
+const traceHistory = [];
+let traceEpoch = 0, traceNumber = 0;
+const traceLabels = new Map(Object.entries({
+  eligible:['可检索记录','Eligible records'], parse:['查询解析','Parse query'],
+  recall:['召回','Recall'], fuse:['融合','Fusion'], recheck:['复核','Recheck'],
+  rerank:['重排','Rerank'], resolve:['去重与冲突消解','Deduplicate and resolve'],
+  threshold:['阈值过滤','Threshold'], select:['筛选','Select'], secondary_rank:['二次排序','Secondary ranking'],
+  content_pack:['内容打包','Pack content'], disclose:['结果披露','Disclosure'],
+  rollup:['层级汇总','Rollup'], schema_temporal:['时序选择','Temporal selection'],
+  limit:['范围内截断','Per-group limit'], authorize:['权限复核','Check access'],
+  trajectory:['轨迹采集','Trace collection'],
+  merge:['合并结果','Merge results'], failure:['检索失败','Search failed'],
+  keyword:['关键词','Keyword'], vector:['向量','Vector'], graph:['图','Graph'], document:['文档','Document'],
+  entity:['实体','Entity'], temporal:['时间','Temporal'], hierarchy:['层级','Hierarchy'], space:['空间','Space'],
+  ok:['完成','OK'], failed:['失败','Failed'], skipped:['跳过','Skipped'], degraded:['降级','Degraded'],
+  rewrite_off:['未启用改写','Rewrite off'], rewrite_used:['已改写','Rewritten'],
+  rewrite_fallback:['改写回退','Rewrite fallback'], no_intent:['无检索意图','No retrieval intent'],
+  stage_unavailable:['阶段不可用','Stage unavailable'], top_k:['已截断至上限','Top-K limit'],
+  round_robin:['按范围轮取','Round robin'], channel_failure:['召回通道失败','Channel failure'],
+  backend_failure:['后端失败','Backend failure'],
+}));
+function traceLabel(code) {
+  return () => traceLabels.get(code)?.[language === 'en' ? 1 : 0] || '—';
+}
+function clearTraceHistory() {
+  ++traceEpoch;
+  traceHistory.length = 0;
+  $('trace-picker').replaceChildren();
+  $('trace-detail').replaceChildren();
+  for (const rank of $('search-list').querySelectorAll('.trace-rank')) {
+    setText(rank,'');
+    rank.hidden = true;
+  }
+  $('retrieval-history').hidden = true;
+}
+function showTrace() {
+  const entry = traceHistory[Number($('trace-picker').value)];
+  const detail = $('trace-detail');
+  detail.replaceChildren();
+  if (!entry) return;
+  if (entry !== traceHistory[0]) detail.append(node('p',msg('tracePast'),'muted'));
+  const {trace} = entry;
+  if (!trace) {
+    detail.append(node('p',msg('traceMissing'),'muted'));
+    return;
+  }
+  if (trace.truncated) detail.append(node('p',msg('traceLimit'),'trace-warning'));
+  const issues = trace.steps.filter(step => step.status === 'failed' || step.status === 'degraded');
+  if (issues.length) {
+    const labels = new Set(issues.map(step => step.channel || step.stage));
+    detail.append(node('p',joinText([traceLabel(trace.status), ...Array.from(labels,traceLabel)],' · '),'trace-warning'));
+  }
+  const table = node('table'), header = node('tr'), head = node('thead'), body = node('tbody');
+  for (const key of ['traceGroup','traceStage','traceCount','traceTime','traceState']) {
+    header.append(node('th',msg(key)));
+  }
+  head.append(header);
+  for (const step of trace.steps) {
+    const row = node('tr');
+    const stage = [traceLabel(step.stage)];
+    if (step.channel) stage.push(traceLabel(step.channel));
+    if (step.layer) stage.push(step.layer.toUpperCase());
+    const status = [traceLabel(step.status)];
+    if (traceLabels.has(step.reason)) status.push(traceLabel(step.reason));
+    const warning = ['failed','degraded'].includes(step.status);
+    row.append(node('td',step.group ?? '—'),node('td',joinText(stage,' · ')),
+      node('td',step.candidate_count ?? '—'),node('td',step.cost_ms ?? '—'),
+      node('td',joinText(status,' · '),warning ? 'trace-warning' : ''));
+    body.append(row);
+  }
+  table.append(head,body);
+  detail.append(table,node('p',msg('traceHint'),'muted small'));
+  if (trace.selection.length) {
+    const list = node('ol');
+    for (const {group,rank} of trace.selection) list.append(node('li',msg('traceRank',group,rank)));
+    detail.append(node('strong',msg('traceSelected')),list);
+  }
+  detail.scrollTop = 0;
+}
+// A malformed optional diagnostic must not hide successful search results. Copy only
+// the displayed fields, even if a newer server includes additional metadata.
+function traceSummary(trace, hitCount) {
+  const positive = n => Number.isSafeInteger(n) && n > 0;
+  const duration = n => Number.isFinite(n) && n >= 0;
+  const label = code => traceLabels.has(code) ? code : null;
+  const failed = hitCount === null;
+  if (trace?.version !== 1 || !duration(trace.elapsed_ms)) return null;
+  if (!Array.isArray(trace.steps) || trace.steps.length > 128) return null;
+  if (!Array.isArray(trace.selection) || trace.selection.length > 100
+      || trace.selection.length !== (hitCount ?? 0)) return null;
+  const last = trace.steps.at(-1);
+  if (failed) {
+    if (trace.status !== 'failed' || last?.stage !== 'failure' || last.status !== 'failed') return null;
+  } else {
+    if (!['ok','degraded'].includes(trace.status) || last?.stage !== 'merge') return null;
+    if (last.status !== 'ok' || last.candidate_count !== hitCount) return null;
+  }
+  const steps = [], selection = [];
+  for (const s of trace.steps) {
+    if (!label(s?.stage) || !['ok','degraded','failed','skipped'].includes(s.status)) return null;
+    steps.push({stage:s.stage, status:s.status, reason:label(s.reason), channel:label(s.channel),
+      layer:['l0','l1','l2'].includes(s.layer) ? s.layer : null,
+      group:positive(s.group) ? s.group : null, cost_ms:duration(s.cost_ms) ? s.cost_ms : null,
+      candidate_count:s.candidate_count === 0 || positive(s.candidate_count) ? s.candidate_count : null});
+  }
+  for (const hit of trace.selection) {
+    if (!positive(hit?.group) || !positive(hit.rank)) return null;
+    selection.push({group:hit.group, rank:hit.rank});
+  }
+  return {elapsed_ms:trace.elapsed_ms, status:trace.status, truncated:trace.truncated === true, steps, selection};
+}
+function rememberTrace(raw, epoch, hitCount) {
+  if (epoch !== traceEpoch || !$('trace-enabled').checked) return;
+  const time = new Date().toTimeString().slice(0,8);
+  const trace = traceSummary(raw, hitCount);
+  traceHistory.unshift({number:++traceNumber, time, trace});
+  if (traceHistory.length > 10) traceHistory.pop();
+  const picker = $('trace-picker');
+  picker.replaceChildren();
+  traceHistory.forEach(({number,time,trace}, index) => {
+    const parts = [`#${number} · ${time}`];
+    if (trace) parts.push(traceLabel(trace.status), `${trace.elapsed_ms} ms`, msg('memoryCount',trace.selection.length));
+    else parts.push(msg('traceMissing'));
+    picker.add(option(joinText(parts,' · '),String(index)));
+  });
+  picker.value = '0';
+  $('retrieval-history').hidden = false;
+  $('retrieval-history').open = true;
+  showTrace();
+  return trace?.selection;
+}
+$('trace-picker').onchange = showTrace;
+$('trace-clear').onclick = clearTraceHistory;
+$('trace-enabled').onchange = () => { if (!$('trace-enabled').checked) clearTraceHistory(); };
 function setSearchMode(mode,reload=true){
   if(mode==='semantic'&&memoryView!=='memories')return;
   const changed=mode!==searchMode;searchMode=mode;clearTimeout(filterTimer);
@@ -3299,7 +3482,15 @@ function setSearchMode(mode,reload=true){
 }
 $('mode-text').onclick=()=>setSearchMode('text');$('mode-semantic').onclick=()=>setSearchMode('semantic');
 $('refresh').onclick=()=>{notice('');if(memoryView==='video'){notifyMemoryView();return;}return loadMemories(true);};for(const id of ['source','agent','project','tier','memory-class','lifecycle'])$(id).onchange=()=>{clearTimeout(filterTimer);notice('');loadMemories(true);};
-$('memory-filter').oninput=()=>{clearTimeout(filterTimer);if(memoryView==='video'){filterTimer=setTimeout(()=>notifyMemoryView(),250);return;}if(searchMode==='text')filterTimer=setTimeout(()=>loadMemories(true),250);else{++searchRequest;$('search-submit').disabled=false;setText($('search-count'),msg('queryChanged'));$('search-list').replaceChildren();closeDetail();}};
+function invalidateSemanticSearch() {
+  ++searchRequest;
+  $('search-submit').disabled=false;
+  setText($('search-count'),msg('queryChanged'));
+  $('search-list').replaceChildren();
+  closeDetail();
+}
+$('search-source').onchange = $('top-k').oninput = invalidateSemanticSearch;
+$('memory-filter').oninput=()=>{clearTimeout(filterTimer);if(memoryView==='video'){filterTimer=setTimeout(()=>notifyMemoryView(),250);return;}if(searchMode==='text')filterTimer=setTimeout(()=>loadMemories(true),250);else invalidateSemanticSearch();};
 $('reset-filters').onclick=async()=>{clearTimeout(filterTimer);for(const id of ['source','agent','project','tier','memory-class'])$(id).value='*';$('experience-category').value='*';$('lifecycle').value='active';$('memory-filter').value='';notice('');if(memoryView==='video'){notifyMemoryView();return;}await loadMemories(true);};
 $('previous').onclick=()=>{offset=Math.max(0,offset-pageSize);return loadMemories();};$('next').onclick=()=>{offset+=pageSize;return loadMemories();};
 $('open-add').onclick=openAdd;$('close-sources').onclick=()=>$('sources-dialog').close();
@@ -3355,10 +3546,12 @@ $('search-form').onsubmit=async event=>{
   event.preventDefault();
   if(searchMode==='text'){clearTimeout(filterTimer);if(memoryView==='video'){notifyMemoryView();return;}return loadMemories(true);}
   const sequence=++searchRequest;
+  const tracing = $('trace-enabled').checked, epoch = traceEpoch;
   hasSearched=true;$('search-submit').disabled=true;setText($('search-count'),msg('searchInProgress'));notice('');
   try{
     const data=await request('search',{
       query:$('memory-filter').value,top_k:Number($('top-k').value),
+      ...(tracing ? {with_trajectory:true} : {}),
       context:{extensions:{personal:{source:selectionValue('search-source')}}},
     });
     if(sequence!==searchRequest)return;
@@ -3366,12 +3559,18 @@ $('search-form').onsubmit=async event=>{
       ref:recordKey(scope,item.unit_id),content:item.content,
       source:item.system_metadata?.source_app||'',score:item.score,
     }));
-    cards('search-list',items);
+    const selection = tracing ? rememberTrace(data.retrieval_trace,epoch,items.length) : undefined;
+    cards('search-list',items,selection);
     setText($('search-count'),msg('foundMemories',msg('memoryCount',items.length)));
     setText($('search-explanation'),msg('searchScoreExplanation'));
     ++detailRequest.search;closeDetail();
   }
-  catch(e){if(sequence!==searchRequest)return;setText($('search-count'),msg('searchFailed'));emptyState($('search-list'),msg('searchIncomplete'),errorText(e));$('search-detail').replaceChildren();notice(msg('searchError',errorText(e)),true);}
+  catch(e){
+    if(sequence!==searchRequest)return;
+    if(tracing)rememberTrace(e.retrievalTrace,epoch,null);
+    setText($('search-count'),msg('searchFailed'));emptyState($('search-list'),msg('searchIncomplete'),errorText(e));
+    $('search-detail').replaceChildren();notice(msg('searchError',errorText(e)),true);
+  }
   finally{if(sequence===searchRequest)$('search-submit').disabled=false;}
 };
 $('reload-settings').onclick=()=>{if(!saving)loadSettings();};

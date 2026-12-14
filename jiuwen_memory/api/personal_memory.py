@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from time import perf_counter
 
 from jiuwen_memory.common.errors import (
     ConflictError,
@@ -28,6 +29,7 @@ from jiuwen_memory.control.application.personal_memory import (
     scope_key,
     search_personal,
 )
+from jiuwen_memory.control.application.personal_trace import PersonalTraceBuilder
 from jiuwen_memory.control.application.source_attribution import memory_source, with_memory_source
 from jiuwen_memory.control.types import MemoryListResult
 from jiuwen_memory.retrieval.types import DisclosureLevel, RetrievalResult
@@ -119,6 +121,7 @@ def search_personal_records(
     security: RequestSecurityContext,
     top_k: int,
     source: str | None,
+    trace: PersonalTraceBuilder | None = None,
 ) -> list[LocatedHit]:
     """复用原检索，并将候选限定在逐范围授权取得的记录 ID。"""
     if source is not None and not isinstance(source, str):
@@ -151,6 +154,7 @@ def search_personal_records(
 
     def search_scope(scope, count):
         nonlocal remaining
+        started = perf_counter() if trace else 0.0
         unit_ids: list[str] = []
         if source is None:
             page = read_scope(
@@ -202,7 +206,9 @@ def search_personal_records(
             remaining -= source_matches
         if not unit_ids:
             return RetrievalResult()
-        return api.search(
+        if trace:
+            trace.eligible(len(unit_ids), started)
+        result = api.search(
             query,
             Context(scope=scope),
             security=security,
@@ -213,7 +219,11 @@ def search_personal_records(
             hierarchy_role=None,
             expand_depth=0,
             rollup=False,
+            with_trajectory=trace is not None,
         )
+        if trace:
+            trace.collect(result, top_k=count)
+        return result
 
     return search_personal(
         deepcopy(tuple(binding.scope for binding in bindings)),
@@ -222,4 +232,5 @@ def search_personal_records(
             api, by_scope[scope_key(scope)], unit_id, security,
         ),
         top_k=top_k,
+        trace=trace,
     )
