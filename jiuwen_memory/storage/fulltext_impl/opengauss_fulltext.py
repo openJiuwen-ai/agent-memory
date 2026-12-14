@@ -130,9 +130,20 @@ class OpenGaussFulltextStore(OpenGaussStoreBase, FulltextStore):
                 (*params, ids),
             )
             return [
-                Document(id=str(id_), text=content, metadata=json.loads(metadata))
+                Document(id=str(id_), text=content, metadata=self._safe_metadata(metadata, id_))
                 for id_, content, metadata in cursor.fetchall()
             ]
+
+    @staticmethod
+    def _safe_metadata(raw: str | None, doc_id: Any) -> dict:
+        """解析 metadata JSON，腐蚀时回退空 dict 并告警（不阻断检索）。"""
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except (ValueError, TypeError):
+            logger.warning("openGauss metadata corrupt for doc %s, using empty dict", doc_id)
+            return {}
 
     @staticmethod
     def _plan_index(plan: Any) -> str | None:
@@ -218,7 +229,7 @@ class OpenGaussFulltextStore(OpenGaussStoreBase, FulltextStore):
                 ScoredHit(
                     id=str(row[0]),
                     score=float(row[1]),
-                    metadata=json.loads(row[2]) if metadata else {},
+                    metadata=self._safe_metadata(row[2], row[0]) if metadata else {},
                 )
                 for row in cursor.fetchall()
             ]
