@@ -1636,8 +1636,6 @@ def test_operator_and_background_scan_use_native_homes(service, tmp_path, monkey
 
 
 def test_operator_portal_imports_history_into_the_bound_installation(service, tmp_path):
-    from jiuwen_memory_entry.local.install import Installation, _write_record
-
     home, discovery = service
     target = Installation(
         "jiuwenswarm-import-target",
@@ -1723,8 +1721,6 @@ def test_operator_portal_imports_history_into_the_bound_installation(service, tm
 
 
 def test_operator_import_preserves_cli_sync_policy(service, tmp_path):
-    from jiuwen_memory_entry.local.install import Installation, _write_record
-
     home, discovery = service
     target = Installation(
         "jiuwenswarm-policy-target", "jiuwenswarm", "jiuwenswarm-policy-target",
@@ -1768,15 +1764,13 @@ def test_operator_import_preserves_cli_sync_policy(service, tmp_path):
         job = browser.call("agent_import", {
             "action": "status", "install_id": source_id, "job_id": job["job_id"],
         })[1]["job"]
-    assert job["state"] == "complete"
+    assert (job["state"], job["added"], job["unprocessed"]) == ("complete", 1, 0), job
     assert _load_install(home, source_id).sync == cli_grant.as_dict()
 
 
 def test_operator_import_uses_saved_host_directory_after_service_start(
     service, tmp_path, monkeypatch,
 ):
-    from jiuwen_memory_entry.local.install import Installation, _write_record
-
     home, discovery = service
     target = Installation(
         "jiuwenswarm-late-target", "jiuwenswarm", "jiuwenswarm-late-target",
@@ -1807,8 +1801,6 @@ def test_operator_import_uses_saved_host_directory_after_service_start(
 
 
 def test_operator_import_grants_are_partitioned_by_target(service, tmp_path):
-    from jiuwen_memory_entry.local.install import Installation, _write_record
-
     home, discovery = service
     targets = (
         Installation(
