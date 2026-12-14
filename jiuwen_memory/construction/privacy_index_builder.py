@@ -41,6 +41,11 @@ class PrivacyIndexBuilder(IndexBuilder):
     def read_domain_store(self) -> DomainStore | None:
         return self._delegate.read_domain_store()
 
+    def vector_projection(self):
+        """启用隐私保护时写入前替换为占位符，与未脱敏内存 peer 复核不等价，返回 None。"""
+        _ = self
+        return None
+
     def supports_grouped_build(self) -> bool:
         return self._delegate.supports_grouped_build()
 

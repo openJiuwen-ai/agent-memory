@@ -83,6 +83,7 @@ from jiuwen_memory.storage.markdown_impl._md_blocks import (
     collect_blocks_from_text,
     content_hash,
     document_line,
+    edited_block_hashes,
     memory_block_title,
 )
 from jiuwen_memory.storage.markdown_impl._md_path import (
@@ -1477,6 +1478,10 @@ class CompositeDomainStore(DomainStore):
             # edit 前旧全文快照（md 侧失败补偿用：shadow 同步失败时回写整个文件到编辑前
             # 字节态）。同一次读既算块 diff 又留快照，避免二次读文件。
             raw_old = md.read_content(scope, md_basename, **document_options)
+            self._require_document_edit_scope(
+                shadow, scope, rel_path, edited_block_hashes(raw_old, old_text),
+                profile_scopes=profile_scopes,
+            )
             # edit 前后全文块（含跨 scope），用于精确 diff：truly_inserted = new - old
             # 只含 edit 真正新增的块（不含跨 scope 已有块——其 hash 在 old_full 里），
             # 避免 list_units_by_md 跨 scope 导致当前 scope edit 误标/误插他 scope unit。
@@ -1548,6 +1553,27 @@ class CompositeDomainStore(DomainStore):
                     )
                 raise
             return shadow.get_units(scope, new_unit_ids)
+
+    @staticmethod
+    def _require_document_edit_scope(
+        shadow: DocumentShadowIndex, scope: Scope, path: str, affected: set[str],
+        *, profile_scopes: list[Scope] | None,
+    ) -> None:
+        """Check affected owners inside the document write window, before changing Markdown."""
+        rows: list[tuple[str, str]] = []
+        for state in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED):
+            for uid, block_hash in shadow.list_units_by_md(scope, path, lifecycle=state.value):
+                if block_hash in affected:
+                    rows.append((uid, block_hash))
+        identifiers = [uid for uid, _ in rows]
+        allowed: set[str] = set()
+        for owner in profile_scopes or [scope]:
+            allowed.update(unit.id for unit in shadow.get_units(owner, identifiers))
+        # A matching local hash alone is insufficient: another owner may share that body.
+        if affected != {block_hash for _, block_hash in rows} or any(
+            uid not in allowed for uid, _ in rows
+        ):
+            raise PermissionDeniedError("Document edit contains unowned or unauthorized blocks")
 
     def _supersede_shadow_for_md(
         self,

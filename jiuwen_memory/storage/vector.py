@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from collections.abc import Callable
+from typing import Protocol, runtime_checkable
 
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import Scope
@@ -102,3 +104,45 @@ class VectorStore(BaseStore):
         ``VectorRecaller`` 会在装配期拒绝该后端，避免静默反转相关性。默认 True。
         """
         return True
+
+    def similarity_metric(self) -> str | None:
+        """``search`` 返回分数的相似度度量名（供内存同批 peer 复核判断）。
+
+        返回标准化小写度量名：``"cosine"``（余弦相似度）、``"ip"``（向量内积）或
+        ``None``（距离变换如 ``L2`` 或未知第三方后端）。基类默认返回 ``None``，
+        具体后端须在 ``vector_impl/`` 中显式覆写声明。
+        """
+        _ = self
+        return None
+
+
+@runtime_checkable
+class BatchSearchableVectorStore(Protocol):
+    """声明 ``StoreCapability.BATCH_SEARCH`` 的向量后端承诺实现的可选批量检索协议。
+
+    不并入 :class:`VectorStore` 基类方法表，仅由具备原生多向量批查能力的后端（如 Milvus）
+    及其透传包装层实现；调用方先查 ``StoreCapability.BATCH_SEARCH in capabilities_of(store)``，
+    不支持时回退逐条 :meth:`VectorStore.search`。
+    """
+
+    def search_batch(
+        self, scope: Scope, queries: list[VectorQuery]
+    ) -> list[list[ScoredID]]:
+        """在 ``scope`` 内一次批量执行多条 ANN 近邻检索（返回与 ``queries`` 等长同序列表）。"""
+
+
+def resolve_search_batch(
+    store: VectorStore,
+) -> Callable[[Scope, list[VectorQuery]], list[list[ScoredID]]]:
+    """解析已声明 ``StoreCapability.BATCH_SEARCH`` 端口的 ``search_batch`` 可调用对象。
+
+    兼容动态 ``__getattr__`` 代理与 Python 3.12+（避免 ``isinstance(..., Protocol)`` 经
+    ``inspect.getattr_static`` 误判动态代理）；若声明能力却未实现则抛 ``NotImplementedError``。
+    """
+    fn = getattr(store, "search_batch", None)
+    if not callable(fn):
+        raise NotImplementedError(
+            f"{type(store).__name__} declares StoreCapability.BATCH_SEARCH "
+            "but does not implement search_batch"
+        )
+    return fn

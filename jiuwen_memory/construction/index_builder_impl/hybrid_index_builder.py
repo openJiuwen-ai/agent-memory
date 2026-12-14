@@ -23,6 +23,7 @@ from jiuwen_memory.common.errors import ConflictError, ValidationError
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import MemoryUnit, Scope
 from jiuwen_memory.construction.base import OperatorType
+from jiuwen_memory.construction.common import VectorProjectionSpec
 from jiuwen_memory.construction.index_builder import (
     IndexBuilder,
     IndexBuilderProducer,
@@ -87,6 +88,9 @@ class HybridIndexBuilder(IndexBuilder):
 
     def read_domain_store(self) -> DomainStore:
         return self._forward_builder.read_domain_store()
+
+    def vector_projection(self) -> VectorProjectionSpec | None:
+        return self._vector_builder.vector_projection()
 
     def operator_type(self) -> OperatorType:
         return OperatorType.INDEX_BUILDER

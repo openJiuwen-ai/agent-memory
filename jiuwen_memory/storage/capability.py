@@ -43,6 +43,8 @@ class StoreCapability(str, Enum):
     UNIT_RECORD_LOOKUP = "unit_record_lookup"
     #: 分片包装层支持搬迁 / 清理单条记忆的记录（F09 D16）
     SHARD_RELOCATABLE = "shard_relocatable"
+    #: 向量后端原生支持单次多向量批量检索（实现 BatchSearchableVectorStore 协议）
+    BATCH_SEARCH = "batch_search"
 
 
 def require_capability(

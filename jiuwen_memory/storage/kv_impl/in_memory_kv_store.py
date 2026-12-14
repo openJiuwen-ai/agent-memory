@@ -58,6 +58,8 @@ class InMemoryKVStore(KVStore, ConditionalKV):
                 return False
             if value is None:
                 self._data[namespace].pop(key, None)
+                if not self._data[namespace]:
+                    self._data.pop(namespace, None)
             else:
                 self._data[namespace][key] = (value, None)
             return True
@@ -98,7 +100,12 @@ class InMemoryKVStore(KVStore, ConditionalKV):
 
     def delete(self, scope: Scope, key: str) -> None:
         with self._lock:
-            self._data[_skey(scope)].pop(key, None)
+            sk = _skey(scope)
+            bucket = self._data.get(sk)
+            if bucket is not None:
+                bucket.pop(key, None)
+                if not bucket:
+                    self._data.pop(sk, None)
 
     def get(self, scope: Scope, key: str) -> bytes:
         with self._lock:
@@ -127,8 +134,11 @@ class InMemoryKVStore(KVStore, ConditionalKV):
     def scan(self, scope: Scope, prefix: str = "") -> list[tuple[str, bytes]]:
         with self._lock:
             sk = _skey(scope)
+            bucket = self._data.get(sk)
+            if not bucket:
+                return []
             out: list[tuple[str, bytes]] = []
-            for key in list(self._data[sk].keys()):  # list(...) 固化键，便于惰性删除
+            for key in list(bucket.keys()):  # list(...) 固化键，便于惰性删除
                 value = self._live(sk, key)
                 if value is not None and key.startswith(prefix):
                     out.append((key, value))
@@ -172,7 +182,8 @@ class InMemoryKVStore(KVStore, ConditionalKV):
         with self._lock:
             return [
                 Scope(org=k[0], space=k[1], user=k[2], agent=k[3], session=k[4])
-                for k in self._data
+                for k, bucket in self._data.items()
+                if bucket
             ]
 
     def migration_scan_supported(self) -> bool:
@@ -214,6 +225,8 @@ class InMemoryKVStore(KVStore, ConditionalKV):
                 return False
             if replacement is None:
                 del self._data[sk][key]
+                if not self._data[sk]:
+                    self._data.pop(sk, None)
             else:
                 self._data[sk][key] = (replacement, self._data[sk][key][1])
             return True
@@ -244,6 +257,8 @@ class InMemoryKVStore(KVStore, ConditionalKV):
             if current is None or current != expected:
                 return False
             del self._data[sk][key]
+            if not self._data[sk]:
+                self._data.pop(sk, None)
             return True
 
     def read_many(self, scope: Scope, keys: list[str]) -> dict[str, bytes]:
@@ -276,12 +291,17 @@ class InMemoryKVStore(KVStore, ConditionalKV):
 
     def _live(self, sk: _ScopeKey, key: str) -> bytes | None:
         """返回未过期的值；已过期则惰性删除并返回 None。"""
-        rec = self._data[sk].get(key)
+        bucket = self._data.get(sk)
+        if not bucket:
+            return None
+        rec = bucket.get(key)
         if rec is None:
             return None
         value, expires_at = rec
         if expires_at is not None and expires_at <= time.time():
-            del self._data[sk][key]
+            del bucket[key]
+            if not bucket:
+                self._data.pop(sk, None)
             return None
         return value
 

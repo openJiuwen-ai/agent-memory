@@ -41,6 +41,7 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.construction import EvolveMode
 from jiuwen_memory.construction.index_builder import IndexBuilder
 from jiuwen_memory.construction.source_update import SourceUpdatePlan
+from jiuwen_memory.control.ingest_job import DialogueForgetSelector
 from jiuwen_memory.control.policy import PolicyManager
 from jiuwen_memory.control.types import (
     BackgroundJobAdmission,
@@ -83,6 +84,13 @@ class MemoryEngine(ControlOperator):
     """编排接口层各语义；本身不实现具体能力，驱动各层算子完成。"""
 
     supports_default_memory_consolidation = False
+
+    def supports_atomic_forget(self) -> bool:
+        """能否按完整快照原子提交一批对话遗忘目标。"""
+        return False
+
+    async def forget_if_unchanged(self, selector: DialogueForgetSelector) -> list[str]:
+        raise UnsupportedCapabilityError("dialogue_forget", "atomic_batch", type(self).__name__)
 
     def refresh_consolidated_units(self, units: list[MemoryUnit]) -> None:
         """Refresh retrieval projections after an atomic default-store consolidation."""

@@ -38,7 +38,7 @@ SUPERSEDE/NOOP 判定和写入动作长期藏在 Evolver 内，职责上属于�
 3. **移除 `Consolidator` 接口与 `consolidation_impl/`**。判定 + 落盘合并的接口被拆开：
    - 判定（ADD/UPDATE/SUPERSEDE/NOOP）归 `DynamicEvolver._consolidate_step`，只产出 `ConsolidateDecision`，不调 KVStore / IndexBuilder；
    - 落盘延后到 reflect 步之后统一执行。
-4. **新增 `DynamicEvolver`**（`evolver_impl/dynamic_evolver.py`），继承 `OrchestratingEvolver`，覆盖 `_evolve_extract` 走四步：`extract → consolidate(判定) → reflect → 落盘`。与 `OrchestratingEvolver` 平级（同属 `evolver` 顶层命名空间，注册名 `dynamic` / `orchestrating`）；其他 mode（含 HIERARCHY、EXPERIENCE_CONSOLIDATE）继承父类。装配或 pipeline profile 选哪个 evolver 实例即启用哪条 EXTRACT 路径——不再需要 `evolver_mode` 开关或 `memory_operator` 注入。
+4. **新增 `DynamicEvolver`**（`evolver_impl/dynamic_evolver.py`），继承 `OrchestratingEvolver`，复用父类抽取，覆盖 `_commit_candidates` 完成后续阶段，整体流程为 `extract → consolidate(判定) → reflect → 落盘`。与 `OrchestratingEvolver` 平级（同属 `evolver` 顶层命名空间，注册名 `dynamic` / `orchestrating`）；其他 mode（含 HIERARCHY、EXPERIENCE_CONSOLIDATE）继承父类。装配或 pipeline profile 选哪个 evolver 实例即启用哪条 EXTRACT 路径——不再需要 `evolver_mode` 开关或 `memory_operator` 注入。
 5. **consolidate 只判定不落盘**：consolidate 步对每个候选调 `Dedup.recall` 召回已有
    记忆，按相似度阈值 + LLM 判定产出 `ConsolidateDecision`。无命中 → ADD；高相似度且
    `should_direct_noop` 为真 → NOOP；高相似但有实质差异（`has_meaningful_delta`）→ 走
@@ -51,16 +51,17 @@ SUPERSEDE/NOOP 判定和写入动作长期藏在 Evolver 内，职责上属于�
    运行时按 `phase + key` 查真实文本。四步共享同一 `PromptRegistry` 实例。
 8. **`OrchestratingEvolver.evolve` 拆分**：把 EXTRACT/CONSOLIDATE/ASSOCIATE/FORGET 四个分支
    抽成 `_evolve_extract` / `_evolve_consolidate` / `_evolve_associate` / `_evolve_forget`
-   四个可覆盖方法，`evolve` 只做分派。`DynamicEvolver` 覆盖 `_evolve_extract` 即切换
-   EXTRACT 路径，无需 `evolver_mode` 开关或外部编排器注入。
+   四个可覆盖方法，`evolve` 只做分派。`DynamicEvolver` 覆盖 `_commit_candidates` 切换
+   EXTRACT 的候选提交路径，无需 `evolver_mode` 开关或外部编排器注入。
 9. **`InMemoryEngine` 默认直写**：移除 `consolidator` 注入与默认路径里的 consolidate 调用，
    还原"原文落 /memory/ + 建索引"的直写语义。去重交给显式 `evolve()` 触发（装配选
    `orchestrating` 或 `dynamic` evolver 均可）。
 10. prompt key 位于 `system_metadata`，其值为字符串；其它 metadata 值遵循 MemoryUnit 的
     `MetadataValueType` 契约。调用方使用赋值或 `update` 传 prompt key；不新增
     `metadata.append()` 这种与 Python 字典不兼容的 API。
-11. **主流程显式展示阶段**：当前 `_evolve_extract` 将上下文准备、抽取、候选准备、
-    路由、分层、判定、反思、写入与收尾列在同一方法中；`_extract_step` 只产候选。
+11. **主流程显式展示阶段**：父类 `_evolve_extract` 负责上下文准备、抽取和评价收尾。
+    动态 `_commit_candidates` 负责候选准备、路由、分层、判定、反思和写入。
+    个人对话先一次抽取，再按遗忘边界分段调用同一提交方法，保留原有判定和反思策略。
     CONSOLIDATE 同样分阶段展示，装配的 Curator 与父类同源。扩展与兼容约束见
     [F15-staged-evolver.md](F15-staged-evolver.md)。
 
@@ -78,7 +79,7 @@ SUPERSEDE/NOOP 判定和写入动作长期藏在 Evolver 内，职责上属于�
 - **Engine 内直接调用 LLM**：会破坏控制层只编排的边界；Engine 只委托构建层算子。
 - **让 `DynamicEvolver` 继承 `Extractor`**：Extractor 有"不落盘"铁律，而 `DynamicEvolver`
   必须落盘；继承会让两条铁律互相冲突。改为继承 `OrchestratingEvolver`（Evolver 子类），
-  复用非 EXTRACT 全部逻辑，只覆盖 `_evolve_extract`。
+  复用父类的抽取和其他演进模式，在候选提交阶段扩展动态策略。
 - **把 dynamic 逻辑做成被 `OrchestratingEvolver` 持有的独立编排器**（`DynamicMemoryOperator`
   + 独立顶层段 + `evolver_mode` 开关）：新老不对等——老 dedup 内联在 Evolver 内，新的跑到
   Evolver 外被 Evolver 调用，突兀。改为 `DynamicEvolver` 与 `OrchestratingEvolver` 平级，

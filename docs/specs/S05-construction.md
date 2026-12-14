@@ -5,10 +5,10 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-12-11 |
+| 最近一次修订日期 | 2026-12-14 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
-| 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
+| 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/construction/F19-dedup-batch-vector-search-and-build.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## 乱序陈述的修改型决策契约
 
@@ -123,7 +123,7 @@ IndexBuilder 以带命名空间的逻辑路径投影两类字段。
    同样遵循此模式——`ForwardIndexBuilder` 生成 KV 记录投影，写入注入的 KV 端口。
 7. **scope 原生隔离**：构建索引时将来源 `MemoryUnit.scope` 作为 Store 方法的显式
    入参下推；`VectorRecord` / `Document` / `Node` 等记录结构不混入 scope 字段。
-8. **去重召回与判定分离**：去重召回（用哪个索引）由 `Dedup` 接口承担，判定（ADD/UPDATE/SUPERSEDE/NOOP）与落盘由 Evolver 实现承担——`OrchestratingEvolver._evolve_extract`（legacy，`_dedup_batch` 判定+落盘耦合）或 `DynamicEvolver._evolve_extract`（dynamic，consolidate 只判定、落盘延后到 reflect 之后）。装配按 `vector_enabled` 选 `VectorDedup`/`KeywordDedup`。
+8. **去重召回与判定分离**：去重召回（用哪个索引）由 `Dedup` 接口承担，判定（ADD/UPDATE/SUPERSEDE/NOOP）与落盘由 Evolver 实现承担——`OrchestratingEvolver._evolve_extract`（legacy，`_dedup_batch` 判定+落盘耦合）或 `DynamicEvolver._commit_candidates`（dynamic，consolidate 只判定、落盘延后到 reflect 之后）。装配按 `vector_enabled` 选 `VectorDedup`/`KeywordDedup`。
    LLM 判定为 UPDATE/SUPERSEDE 时应返回 `existing_id`，且该 ID 必须来自同一候选
    本次 `Dedup.recall` 的命中集合；最高相似项只用于排序，不能代替模型选择的语义目标。
    `OrchestratingEvolver` 仅对单命中且 ID 缺省保留兼容，多命中缺省或 ID 非法时降级
@@ -204,7 +204,7 @@ class ConstructionOperator(ABC):
     def health(self) -> None                 # 存活探测
 ```
 
-> `OperatorType` 枚举无独立 DEDUP 值——`Dedup` 实现复用 `OperatorType.EVOLVER`（去重召回服务于 evolver）。`DynamicEvolver` 返回 `OperatorType.EVOLVER`，通过覆盖 `_evolve_extract` 切换 EXTRACT 路径。Appraiser 与 Curator 分别返回独立的 `APPRAISER` / `CURATOR`。
+> `OperatorType` 枚举无独立 DEDUP 值——`Dedup` 实现复用 `OperatorType.EVOLVER`（去重召回服务于 evolver）。`DynamicEvolver` 返回 `OperatorType.EVOLVER`，通过覆盖 `_commit_candidates` 切换 EXTRACT 的提交路径。Appraiser 与 Curator 分别返回独立的 `APPRAISER` / `CURATOR`。
 
 ### 普通分类、路由、抽取与去重的模型可见引用
 
@@ -214,7 +214,8 @@ system prompt、来源标记和响应示例统一要求整数 `source_id`；解�
 分片分别从 `1` 重新编号。
 
 `OrchestratingEvolver` 的普通去重 prompt 使用 `cN` 区分候选、`eN` 区分已有记忆。
-UPDATE/SUPERSEDE 只能引用当前候选自己块内出现的 `eN`。一次批量 prompt 的 `eN` 表在
+UPDATE/SUPERSEDE 和个人对话关联 NOOP 目标时只能引用当前候选自己块内出现的 `eN`。
+一次批量 prompt 的 `eN` 表在
 全部候选间唯一；候选不得复用其他块的句柄。短句柄只在模型协议中存在，落盘身份、
 `provenance`、Scope 与公开 API 继续使用真实 ID。
 
@@ -250,8 +251,9 @@ LLM 抽取只合并同一实体同一关系或同一事件。派生单元的 L2 
 通过 `source_ref`、`provenance` 和模型返回的 `metadata["evidence"]` 回指来源（兼容
 自定义 prompt，允许 evidence 为空）。表格独立记录使用 `structured_record`，可复用助手
 产物使用 `artifact`。非法 JSON 作为子批失败显式记录；候选结构逐条校验并隔离坏候选，
-同批合法候选继续保留。单个子批失败不阻断其它子批；仅当整次抽取没有产生任何可用候选
-时向上抛出首个错误，以区别于模型明确返回合法 `[]`。
+同批合法候选继续保留。单个子批失败不阻断其他子批。若有失败且整次抽取没有可用候选，
+通常向上抛出首个错误。个人对话中，如果有成功子批且所有失败均已逐项反馈，则保留成功
+子批的结果，包括仅有动作和合法 `[]` 的响应，不重放成功子批。
 
 超过 `CONTENT_MAX_UNIT_CHARS`（8000，与 ingest 预切分上限对齐）的 unit 不截断——中段截断等于静默漏事实，显式拒绝又会丢掉合法输入——而是按段落边界分片逐批调用，候选按 `source_unit_ids` 叠加合并（溯源不变），单批 prompt 保持有界。
 
@@ -329,15 +331,20 @@ Schema Evolver 对非 procedural 写入采用 Source-first，并将属性候选�
 1. **extract**：`_extract_step` 只调用 `Extractor.extract` 产出派生候选；来源约束与
    consolidation/reflect prompt key 由候选准备阶段补全。主方法随后显式调用归属路由与
    分层标注，二者不再隐藏在抽取阶段内。
-2. **consolidate（只判定不落盘）**：对每个候选调 `Dedup.recall` 召回已有记忆，按相似度阈值 + LLM 判定产出 `ConsolidateDecision`（候选 + `DedupDecision` + 已有记忆 + 相似度）。无命中 → ADD；低相似（`< dedup_medium_similarity`）且与已召回命中不共享精确标识（邮箱/URL）→ 直接 ADD，共享精确标识时仍送 LLM 判定；高相似度且 `should_direct_noop` 为真（`score ≥ dedup_high_similarity` 且候选相对已有记忆无 `has_meaningful_delta`）→ NOOP；高相似但有实质差异 → 走 LLM；中段（`dedup_medium_similarity` ~ high）→ 查 `PromptRegistry` 取 consolidate prompt 调 LLM 判定；无 prompt 或 LLM 失败 → 回退规则（高相似且无实质差异才 NOOP，否则 ADD）。
+2. **consolidate（只判定不落盘）**：通过 `Dedup.begin_batch` 对整批候选执行批量去重召回（不支持或异常时降级逐条 `Dedup.recall`），按相似度阈值 + LLM 判定产出 `ConsolidateDecision`（候选 + `DedupDecision` + 已有记忆 + 相似度 + 初查命中与批上下文）。无命中 → ADD；低相似（`< dedup_medium_similarity`）且与已召回命中不共享精确标识（邮箱/URL）→ 直接 ADD，共享精确标识时仍送 LLM 判定；高相似度且 `should_direct_noop` 为真（`score ≥ dedup_high_similarity` 且候选相对已有记忆无 `has_meaningful_delta`）→ NOOP；高相似但有实质差异 → 走 LLM；中段（`dedup_medium_similarity` ~ high）→ 查 `PromptRegistry` 取 consolidate prompt 调 LLM 判定；无 prompt 或 LLM 失败 → 回退规则（高相似且无实质差异才 NOOP，否则 ADD）。
 3. **reflect（默认 no-op）**：基类 `_reflect_step` 直接返回候选；子类可覆盖
    `_reflect_step` 在落盘前原地修正候选。当前持久化仍读取
    `ConsolidateDecision.candidate`，替换候选对象不会生效。
-4. **落盘**：按每个 `ConsolidateDecision.decision` 执行 ADD/UPDATE/SUPERSEDE/NOOP——ADD/SUPERSEDE 调 `IndexBuilder.build`，UPDATE 调 LLM 合并内容后 `IndexBuilder.update`，NOOP 跳过。记忆本体的交付含在 IndexBuilder 内部。
+4. **落盘**：按每个 `ConsolidateDecision.decision` 执行 ADD/UPDATE/SUPERSEDE/NOOP——当批上下文声明 `supports_peer_recheck=True` 且读写公开 `VectorProjectionSpec` 一致时，先完成全批 ID 冲突预检，随后在内存中对同批 peer 执行复核（免远端搜索 RPC），仅缓冲全新无依赖纯 ADD 并在末尾或遇改写/重试前经 `IndexBuilder.build_grouped` 一次性刷盘，改写本身走原单条路径并回写 peer 池；否则回退逐条远端复核与落盘。NOOP 跳过；记忆本体的交付含在 IndexBuilder 内部。
 
 **procedural 路径**：`_evolve_extract` 检测到 procedural=true 时 `super()._evolve_extract(units)` 走父类行为（不收集 context、不判定、直接落盘）——procedural 语义是"记成一条 how-to"，无需动态判定。
 
-**PromptRegistry**（`prompt_registry.py`）：按 `phase + key` 查询命名 prompt 文本。metadata 只写 prompt 的 **key**，不写全文。装配列以 yml 顶层 `prompts` / `globals["prompts"]` 为默认数据；引入 `ConfigSource`（S08）后，查询路径应能经 `fetch("prompts.<phase>.<name>")` 晚绑定，而不要求业务 API 传入 prompt 全文。extract 步的 registry 由 `ExtractorProducer._build` 注入 `DynamicLLMExtractor`；consolidate 步的 registry 由 `DynamicEvolver._build` 注入。升华（CONSOLIDATE 抽象）步的 registry 由 `AbstractorProducer` 的 `llm` 实现注入 `LLMAbstractor`，按固定 key `prompts.abstract.default` 查询。reflect key 当前只透传给候选，默认实现不查询 registry，子类可按 `PHASE_REFLECT` 扩展。
+**PromptRegistry**（`prompt_registry.py`）按 `phase + key` 查询命名提示词。动态策略的
+metadata 只写 key。查询先读 `ConfigSource.fetch("prompts.<phase>.<name>")`（S08），
+缺失时读装配期 `prompts` 快照。抽取、分类和演化通过 `PromptRegistry.from_config`
+接入同一配置源。动态抽取和巩固分别按 `extract` 和 `consolidate` 查询。reflect key
+目前只透传给候选，默认实现不查询注册表，子类可按 `PHASE_REFLECT` 扩展。
+`LLMAbstractor` 由装配注入注册表，按固定键 `prompts.abstract.default` 查询。
 
 **prompt key 透传**：源 unit 的 `_consolidation_prompt_<strategy>` / `_reflect_prompt_<strategy>` 由 `copy_consolidation_prompts` / `copy_reflect_prompts` 透传给派生候选，供后续步骤按 key 查 PromptRegistry。`_extract_prompt_<strategy>` 由调用方在 write 时直接传入，extract 步就地消费。
 
@@ -452,6 +459,7 @@ unit 整体放弃本次标注——保留原有 layers（未标注为空）并 w
 | `remove` | `(units, *, mode: IndexRemoveMode = HARD) -> None` | 按每个 MemoryUnit 自带 Scope 删除索引（幂等）；`SOFT` 为软删除——只移出检索索引（search/recall 不再召回），记忆本体保留、get/list 仍可读；`HARD` 物理删除本体与全部索引 |
 | `rebuild` | `() -> None` | **目标契约**：从记忆本体全量重建派生索引（删索引不丢数据的保障）；重建时也重新投影 hierarchy metadata。当前实现尚未提供该能力。 |
 | `supported_write_modes` | `() -> set[IndexWriteMode]` | **公开能力**：声明本构建器实现的写入模式。默认返回 `{ALL, FORWARD_ONLY, RETRIEVAL_ONLY}`（完整写入链）；只声明 `RETRIEVAL_ONLY` 的构建器（如关系投影器 `evidence_graph`）只能配到投影位置，配到 Engine 主写入链时装配期拒绝（S09 §9 按能力声明而非 target 名/类型识别）。 |
+| `vector_projection` | `() -> VectorProjectionSpec \| None` | **公开投影契约**：返回写侧向量索引使用的 `(chunker, embedder, scheme)` 投影依赖，供编排层与 `Dedup.vector_projection()` 核对等价性；基类默认 `None`，`PrivacyIndexBuilder` 因写入前会替换为隐私占位符亦显式返回 `None`（安全关闭内存 peer 复核与纯 ADD 缓冲）。 |
 
 模块级助手 `require_full_write_chain(builder)` 承载主写入链装配守卫：声明不含 `ALL` 的构建器即抛 `ValidationError`，已接入 `cloud` / `in_memory` 两个 Engine 装配。
 
@@ -665,8 +673,50 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 - `CONSOLIDATE` — 冲突消解（近重复融合/矛盾标记失效）
 - `EXPERIENCE_CONSOLIDATE` — 专用经验整理与技能归纳，仅接受经验条目且要求 Curator
 - `CONFLICT_CONSOLIDATE` — Schema 属性记忆的簇内冲突巩固（需注入 `ConflictConsolidator`，未注入空跑）
-- `FORGET` — 遗忘/降权（过期/低价值记忆归档）
+- `FORGET` — 清理无需继续保留的 SUPERSEDED 旧版本，标记为 FORGOTTEN 并退出检索
 - `HIERARCHY` — 显式创建或重建父节点及双向包含边
+
+`Evolver.forget_capability()` 默认返回 None。启用时返回完整的 `ForgetCapability`，
+一次提供选择目标、预记来源、清理和恢复四项操作。声明不完整时在执行删除前报能力错误。
+`Classifier.supports_dialogue()` 默认返回 False，返回 True 时必须实现 `classify_dialogue`。
+控制层仅在取得完整能力后使用对话动作。未声明能力沿用原写入，不将不支持解释为匹配结果为空。
+个人对话的 `Evolver.prepare_dialogue(units, dialogue)` 只在抽取器支持本批对话动作时启用。
+普通 LLM 抽取和动态 JSON 策略通过 `ExtractContext.dialogue` 在同一响应中返回动作和普通事实，
+沿用各自的来源引用协议。未使用动态策略时由 fallback 决定是否支持。直写通过
+`LLMClassifier.classify_dialogue` 在原分类请求中返回动作。请求内的 `DialogueActions` 校验
+来源、角色和原文，用户只能指定独立遗忘请求中的对象，助手只能标识确认前缀。分片、截断和
+历史参考项不能作为指令。动态策略逐次校验原始对象和实际展示的正文，动作提示和响应解析
+共用本次完整来源表。动作不生成事实，混合回复的事实需有剩余正文中的逐字证据。
+`prepare_dialogue` 返回按来源提交原文和候选的操作，未启用时返回 None 并沿用原流程。
+只对有完整候选的遗忘请求发起目标匹配，普通对话和确认均不增加模型请求。
+
+直写时，参与语义动作识别的每个完整来源须返回有效 `tier` 或通过校验的动作。
+超时、模型异常、无效 JSON、空数组或漏项导致无法判断时，通过 `DialogueActions.failures`
+按真实来源 ID 反馈错误。普通分类的默认值不能证明已识别动作。未启用动作的分类仍可降级。
+
+普通 LLM 对话抽取允许返回合法空数组。子批调用或解析失败时，通过同一失败表反馈该子批
+中参与动作识别的来源，丢弃该子批暂存的动作。不同子批的局部编号可以相同，错误只按本轮
+原始单元 ID 归属。所有子批均失败时仍抛出首个错误。
+
+个人对话使用 `prompts.forget` 下的固定键，缺失或空白时按键回退到
+`jiuwen_memory/construction/prompts.yaml`。`actions` 追加到抽取或分类请求，`{roles}`
+替换为当前批次允许的来源与角色，其他 JSON 花括号原样保留。动作项与事实共用响应数组，
+包含 `source_id`、`action`（`forget` 或 `acknowledge`）和逐字 `text`。
+`advice` 供普通 LLM 抽取拆分助手建议。`targets` 要求返回含 `targets` 短引用数组的对象，
+`retry` 仅在首次目标校验失败后追加。覆盖提示词不改变来源和目标的校验规则。
+
+`ForgetCapability.resolve_forget(request, candidates)` 接收完整请求及有权读取的候选，模型只能选择本次
+提供的短引用。格式或引用不合法时整组丢弃，在相同候选集内最多重试一次，仍不合法则报错。
+返回值为选中记忆的 ID 列表。识别和目标选择均不修改存储。
+个人对话的 NOOP 只在近期原文中记录重复目标 ID（S07），不改已有记忆的 `provenance`、
+经验复现统计和分组写入回执。精确重复沿用命中目标，语义去重使用有效短引用。未给出编号
+且只有一个可选目标时可确定归属。无法确定归属时该原文退出抽取参考，不猜测最高分目标。
+`stage_forget_context(targets)` 在删除前按 `provenance` 和重复目标 ID 登记本人近期原文的
+目标关联，保持原文可见性。删除后 `forget_context(forgotten)` 只让已生效目标的原文退出上下文。
+`recover_forget_context(scope)` 与读取抽取上下文共用恢复逻辑。按关联 ID 批量读取同域真源，
+仅对已 FORGOTTEN 的本人目标幂等清理，原文状态与标记移除同次写入。核对或清理失败时
+不得将待核对的原文送入模型。恢复不重新匹配目标或执行删除。
+窗口淘汰策略不变，其他同源派生记忆的状态保持不变。
 
 ```python
 @dataclass
@@ -762,11 +812,15 @@ LLM 的修改型判定（UPDATE/SUPERSEDE）必须绑定具体已有单元：判
 | 方法 | 签名 | 语义 |
 |------|------|------|
 | `recall` | `(candidate: MemoryUnit) -> list[tuple[MemoryUnit, float]]` | 对候选召回已有相似记忆，返回 (unit, score) 列表（按 score 降序，同分按全部 prompt 渲染字段稳定断平）；已完成过滤自身、过滤非 ACTIVE、按 unit 聚合取 max、按 min_similarity 过滤低分。空列表 → 调用方判 ADD |
+| `supports_batch_recall` | `() -> bool` | 声明是否支持批量去重召回（`recall_batch` / `begin_batch`），遵循 S09 §6；基类默认 `False`，未声明支持时调用方回落逐条 `recall` |
+| `recall_batch` | `(candidates: Sequence[MemoryUnit]) -> list[list[tuple[MemoryUnit, float]]]` | 对一批候选执行去重召回，返回与 `candidates` 等长、同序的命中列表；基类默认抛 `UnsupportedCapabilityError`，具体实现放 `dedup_impl/`（如 `VectorDedup` 合批 embed、在后端声明 `StoreCapability.BATCH_SEARCH` 时走 `search_batch` 并按 Scope 合批 KV `mget`） |
+| `begin_batch` | `(candidates: Sequence[MemoryUnit]) -> DedupBatchContext` | 执行批量初次召回并返回抽象批复核上下文 `DedupBatchContext`（具体上下文实现在 `dedup_impl/`）；基类默认抛 `UnsupportedCapabilityError`。当后端 `similarity_metric()` 为 `"cosine"` 或 `"ip"`、高分优先且已注入 `Chunker` 时声明 `supports_peer_recheck=True`，并经公开 `vector_projection() -> VectorProjectionSpec | None` 契约与写侧 `IndexBuilder.vector_projection()` 核对等价（`scheme`/`chunker`/`embedder` 一致时方由 Evolver 启用同批内存 peer 复核，不一致或未知时安全回退逐条路径）；启用后按共享 `project_vector_text`（含 `PROCEDURAL searchable_text`）+ `Chunker` + MaxP 与后端一致度量比对同批 peers，仅缓冲全新无依赖纯 `ADD` 并经既有 `build_grouped` 合批落盘（遇 `UPDATE`/`SUPERSEDE`/`older`/重试前先刷出缓冲纯 `ADD` 再走原单条路径，并同步更新 peer 池） |
+| `vector_projection` | `() -> VectorProjectionSpec \| None` | 公开向量投影契约，供编排层在不访问私有属性前提下核对去重读侧与 `IndexBuilder.vector_projection()` 是否共享等价切片/向量化投影（S09 §3/§7）；非向量路或未注入 `Chunker` 时默认返回 `None` |
 
-**score 量纲 0~1**：向量路=cosine，倒排路=词重叠率，阈值统一复用。
+**score 量纲**：倒排路（词重叠率）为 `[0, 1]`，向量路 `cosine` 及单位归一化向量的 `ip` 同为相似度高分优先量纲（`[-1, 1]`，常规非负语义区间 `[0, 1]`）；若使用未归一化向量的原始 `ip`，分数随向量范数缩放而不受 `[0, 1]` 约束，阈值需按实际向量范数配置或对嵌入做 L2 归一化。
 
 **内置实现**（缺省装配按 `vector_enabled` 选 vector / keyword）：
-- `VectorDedup`（`vector`）— Embedder → VectorStore.search，cosine；record_id 为 `{unit_id}-{chunk_id}` 需解析
+- `VectorDedup`（`vector`）— Embedder → VectorStore.search / search_batch，cosine/ip；record_id 为 `{unit_id}-{chunk_id}` 需解析
 - `KeywordDedup`（`keyword`）— FulltextStore.search，词重叠率；Document.id = unit.id 恒等无需解析
 - `ShadowDedup`（`shadow`）— 显式配置使用文档 shadow 召回，保持相同候选召回契约
 

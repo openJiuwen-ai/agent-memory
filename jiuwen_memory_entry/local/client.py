@@ -10,6 +10,15 @@ import urllib.request
 from jiuwen_memory_entry.local.discovery import Discovery, ServiceUnavailable
 
 
+def is_connection_refused(error: BaseException) -> bool:
+    """Return whether an error chain represents a refused connection attempt."""
+    while isinstance(error, BaseException):
+        if isinstance(error, ConnectionRefusedError):
+            return True
+        error = getattr(error, "reason", None) or error.__cause__
+    return False
+
+
 class ServiceClient:
     """Bearer-token client bound to one discovery entry."""
 

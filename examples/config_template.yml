@@ -86,6 +86,17 @@ globals:
 #     episodic: "事件变化时替换旧记忆，输出 JSON {decision, existing_id, reason}"
 #   reflect:
 #     default: "对候选记忆做一致性反思，必要时修正 content"
+#   # 个人对话显式遗忘。按需复制 jiuwen_memory/construction/prompts.yaml 中的完整模板，
+#   # 可逐项覆盖，省略或空白使用随包默认值。无需在 metadata 选择策略。
+#   forget:
+#     actions: |-
+#       ... 保留 {roles} 占位符，在原 JSON 数组返回 source_id、action、text ...
+#     advice: |-
+#       ... 助手回复中独立建议的拆分规则 ...
+#     targets: |-
+#       ... 只返回当前候选短引用组成的 {"targets": ["e1"]} ...
+#     retry: |-
+#       ... 首次目标响应校验失败时追加的格式要求 ...
 #   # CONSOLIDATE 升华归纳（llm 抽象器）的自定义 system prompt：配置后整段替换内置的
 #   # summary / pattern / portrait 三段文本；未配置或空白回退内置。前提是抽象器选 llm
 #   # 实现（abstractor: { default: llm }），默认的 concat 不调模型、不读这段。

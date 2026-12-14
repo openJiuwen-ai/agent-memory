@@ -25,11 +25,11 @@ from jiuwen_memory.common.type_def import (
     Scope,
     hierarchy_index_metadata,
 )
-from jiuwen_memory.common.type_def.memory import MemoryTier
 from jiuwen_memory.common.type_def.memory_filter import (
     IS_CREDENTIAL_FILTER_FIELD,
     normalize_is_credential_value,
 )
+from jiuwen_memory.construction.common import project_vector_text
 from jiuwen_memory.storage.fulltext import FulltextStore
 from jiuwen_memory.storage.kv import KVStore
 from jiuwen_memory.storage.store_manager import StoreManager
@@ -295,11 +295,7 @@ def vectorize_unit(
     procedural tier 用 searchable_text 投影文本（Title+Use Cases+Key Hints）
     生成向量，而非完整 6 字段 content，保证 embedding 聚焦检索语义。
     """
-    text = unit.content
-    if unit.tier == MemoryTier.PROCEDURAL:
-        searchable = (unit.system_metadata or {}).get("searchable_text")
-        if searchable:
-            text = searchable
+    text = project_vector_text(unit)
     logger.info(
         "index_ops: vectorizing unit id=%s tier=%s provenance=%s content=%s",
         unit.id[:8],

@@ -66,6 +66,19 @@ def _actor(home: MemoryHome, install_id: str) -> str:
     return str(data["actor"]["agent"])
 
 
+def test_local_service_reuses_port_after_restart(tmp_path, request):
+    home = MemoryHome(tmp_path / "home")
+    init_home(home, document_root=tmp_path / "docs", model=MODEL)
+    _local_only(home.service_config)
+    request.addfinalizer(lambda: _stop(home))
+
+    first = discovery_module.ensure_service(home, timeout=180)
+    _stop(home)
+    second = discovery_module.ensure_service(home, timeout=180)
+
+    assert second.port == first.port
+
+
 def test_new_harness_joins_and_reconnects_without_another_connection(
     tmp_path, monkeypatch, request
 ):
