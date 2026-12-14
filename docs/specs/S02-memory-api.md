@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-14 |
+| 最近一次修订日期 | 2026-12-15 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -280,7 +280,9 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 
 每张卡有 `host`、`variant`、`status`、`found`、`hooks` 与服务端解析的 `target`。同名实例可带 `label` 区分。已接入且开启钩子的 Codex 还返回 `capture`。状态为 `unscanned`、`missing`、`available`、`unverified`、`connected`、`failed` 或 `disconnected`。`available` 表示已发现可配置的客户端。`connected` 表示上次接入或验证已完成握手并列出记忆读写工具。`unverified` 表示既有安装尚无验证记录。`failed` 卡片的 `issue` 说明失败原因。有 `verify_target` 的记录支持原位验证，共享安装可共用此值，单独断开的 `target` 仍为空。首次接入检查失败时，可使用扫描目标重试接入。扫描、接入和验证可以返回 `busy: true`，页面随后通过 `status` 读取结果。接入和验证核对客户端当前配置目录。断开核对安装记录并清理该记录指向的原目录。目标已失效时返回 `target_changed`。单次扫描、接入和验证均不授予定期扫描权限。
 
-DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web UI。历史安装覆盖多个 profile 时，卡片仍保留共享安装的断开限制。支持的卡片可附带 `import_target`，其值为用于历史导入与批次查询的共享安装 ID。同一共享安装只在一张卡片返回该字段。
+DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web UI。同一配置根下分别接入的两个客户端共用一个来源安装，验证和断开仍使用各自的标识。只接入 Web UI 时可直接导入同根官方会话。历史安装覆盖多个 profile 时仍限制单卡断开，同一共享安装只在一张卡片返回 `import_target`。
+
+卡片上的 `import_target` 来自扫描快照或安装记录，供展示进度时关联批次。请求 `options` 时使用所选卡片的 `target`，缺省时使用该卡片的 `import_target`。服务端从同根已发现、已验证且凭据有效的连接中选择来源。若返回 `import_target`，该次导入的预览、确认和批次查询都使用此标识。来源安装的凭据失效时，可从其他有效连接重新获取选项，不继承原安装的授权和账本。请求指定的来源安装已断开或凭据失效时返回 404。预览或确认时若该安装仍有效但共享来源的归属或路径发生变化，返回 409 并要求重新获取选项和预览。
 
 接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。同名宿主配置已被占用或编辑时返回 `connect_failed:<host>:host_config_conflict`。
 
@@ -306,7 +308,7 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
-| `options` | 无 | `source_id`、可读取的 `roots` 和 `types`、数据去向 `egress`、最近一次 `job` |
+| `options` | 无 | `source_id`、可读取的 `roots` 和 `types`、数据去向 `egress`、最近一次 `job`。DSH 有可用来源时另返回实时解析的 `import_target`，`source_id` 和 `job` 均对应此安装 |
 | `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一 | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation` |
 | `apply` | `plan_id` | `job`；重复确认返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前安装最近一次任务 |

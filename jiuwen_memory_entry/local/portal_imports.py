@@ -27,6 +27,7 @@ from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
     Installation,
     _load_install,
+    install_instance_ref,
 )
 from jiuwen_memory_entry.local.locks import file_lock, private_directory
 from jiuwen_memory_entry.local.sync.access import SourceAccess
@@ -41,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 _PLAN_TTL = 600
 _MAX_PLANS = 32
+_SOURCE_CHANGED = "Agent import source changed; reopen import options"
 _INSTALL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 _PLAN_ID = re.compile(r"[a-f0-9]{32}")
 _REQUEST_FIELDS = {
@@ -186,18 +188,20 @@ class PortalAgentImports:
         if action == "apply":
             return self._apply(install_id, payload.get("plan_id"), security)
         install = self._installation(install_id)
-        roots, types = self._sources(install)
-        source_id = _fingerprint([install_id, roots, types])
+        sources = self._http.source_roots(self._home, install)
+        target = install_id
+        if install.host == "dsh" and sources.roots:
+            target = sources.dsh_owner(self._home, install, self._http.installation_active)
+            if not target:
+                raise ConflictError(message=_SOURCE_CHANGED)
         if action == "options":
-            return {
-                "source_id": source_id,
-                "roots": list(roots),
-                "types": list(types),
-                "egress": self._egress(security),
-                "job": self._job(install_id, include_changed=False),
-            }
+            return self._options(install, sources, target, security)
+        if target != install_id:
+            raise ConflictError(message=_SOURCE_CHANGED)
+        roots, types = sources.roots, sources.types
+        source_id = _fingerprint([install_id, roots, types])
         if payload.get("source_id") != source_id:
-            raise ConflictError(message="Agent import source changed; reopen import options")
+            raise ConflictError(message=_SOURCE_CHANGED)
         if "retry_job_id" in payload:
             job_id = payload["retry_job_id"]
             if (
@@ -252,8 +256,23 @@ class PortalAgentImports:
             raise NotFoundError(message=message)
         return install
 
-    def _sources(self, install):
-        return self._http.source_roots(self._home, install)
+    def _options(self, install, sources, target, security):
+        # Only options may switch to the live owner. Preview and apply pin that ID.
+        if target != install.install_id:
+            owner = self._installation(target)
+            root = install_instance_ref(install).config_root
+            if owner.host != "dsh" or install_instance_ref(owner).config_root != root:
+                raise ConflictError(message=_SOURCE_CHANGED)
+        options = {
+            "source_id": _fingerprint([target, sources.roots, sources.types]),
+            "roots": list(sources.roots),
+            "types": list(sources.types),
+            "egress": self._egress(security),
+            "job": self._job(target, include_changed=False),
+        }
+        if install.host == "dsh" and sources.roots:
+            options["import_target"] = target
+        return options
 
     def _egress(self, security):
         settings = deepcopy(self._memory_settings or {})
@@ -369,47 +388,78 @@ class PortalAgentImports:
             response["retry_requires_confirmation"] = prior_egress != _fingerprint(egress)
         return response
 
+    def _pending_install(self, install_id, preview):
+        if self._activity.plan_id is not None:
+            raise AgentImportBusyError()
+        if self._closed:
+            raise ConflictError(message="Agent import service is closing")
+        if (
+            preview is None or preview.plan.install_id != install_id
+            or time.time() - preview.plan.created_at > _PLAN_TTL
+        ):
+            raise ConflictError(message="Agent import plan expired; preview again")
+        install = self._installation(install_id)
+        if not self._same_source(install, preview.installation):
+            raise ConflictError(message="Agent import authorization changed; preview again")
+        return install
+
     def _apply(self, install_id, plan_id, security):
         if not isinstance(plan_id, str) or not _PLAN_ID.fullmatch(plan_id):
             raise ValidationError("invalid Agent import plan ID")
+        # A Local probe waits for a subprocess. Never hold the shared activity
+        # lock across it, and don't probe for a replayed or expired plan.
         with self._lock:
             previous = self._job(install_id, plan_id)
             if previous is not None:
                 return {"job": previous}
-            if self._activity.plan_id is not None:
-                raise AgentImportBusyError()
-            if self._closed:
-                raise ConflictError(message="Agent import service is closing")
             preview = self._plans.get(plan_id)
-            if (
-                preview is None or preview.plan.install_id != install_id
-                or time.time() - preview.plan.created_at > _PLAN_TTL
-            ):
-                raise ConflictError(message="Agent import plan expired; preview again")
-            install = self._installation(install_id)
-            if not self._same_source(install, preview.installation):
-                raise ConflictError(message="Agent import authorization changed; preview again")
-            if preview.egress != self._egress(security):
-                raise ConflictError(message="Agent import destinations changed; preview again")
-            self._create_job(preview)
-            try:
-                self._save_grant(install_id, preview.grant, expected=preview.prior_grant)
-            except Exception:
-                self._finish_job(plan_id, "interrupted")
-                raise
-            self._activity.plan_id = plan_id
-            self._activity.install_id = install_id
-            self._activity.target_install_id = self._http.target_install_id or None
-            self._plans.pop(plan_id)
-            try:
-                self._executor.submit(self._execute, install, preview, security)
-            except RuntimeError:
-                self._activity.plan_id = None
-                self._activity.install_id = None
-                self._activity.target_install_id = None
-                self._finish_job(plan_id, "interrupted")
-                raise
+            install = self._pending_install(install_id, preview)
+            if install.host != "dsh":
+                self._start_import(install, preview, security)
+        if install.host == "dsh":
+            return self._confirm_dsh(install, preview, security)
         return {"job": self._job(install_id, plan_id)}
+
+    def _confirm_dsh(self, install, preview, security):
+        install_id = install.install_id
+        plan_id = preview.plan.plan_id
+        sources = self._http.source_roots(self._home, install)
+        with self._lock:
+            previous = self._job(install_id, plan_id)
+            if previous is not None:
+                return {"job": previous}
+            if self._plans.get(plan_id) is not preview:
+                raise ConflictError(message="Agent import plan expired; preview again")
+            install = self._pending_install(install_id, preview)
+            owner = sources.dsh_owner(self._home, install, self._http.installation_active)
+            if owner != install_id or sources.roots != preview.grant.roots:
+                raise ConflictError(message=_SOURCE_CHANGED)
+            self._start_import(install, preview, security)
+        return {"job": self._job(install_id, plan_id)}
+
+    def _start_import(self, install, preview, security):
+        install_id = install.install_id
+        plan_id = preview.plan.plan_id
+        if preview.egress != self._egress(security):
+            raise ConflictError(message="Agent import destinations changed; preview again")
+        self._create_job(preview)
+        try:
+            self._save_grant(install_id, preview.grant, expected=preview.prior_grant)
+        except Exception:
+            self._finish_job(plan_id, "interrupted")
+            raise
+        self._activity.plan_id = plan_id
+        self._activity.install_id = install_id
+        self._activity.target_install_id = self._http.target_install_id or None
+        self._plans.pop(plan_id)
+        try:
+            self._executor.submit(self._execute, install, preview, security)
+        except RuntimeError:
+            self._activity.plan_id = None
+            self._activity.install_id = None
+            self._activity.target_install_id = None
+            self._finish_job(plan_id, "interrupted")
+            raise
 
     @staticmethod
     def _same_source(current, install):
