@@ -289,10 +289,11 @@ from jiuwen_memory.storage.types import VectorQuery, VectorRecord
 | `search(scope, query)` | `list[ScoredID]` | Performs ANN search within the Scope |
 | `recall(scope, query, output_fields=None)` | `list[ScoredHit]` | Optional ANN capability that returns payloads in one request; raises `NotImplementedError` by default |
 | `score_higher_is_better()` | `bool` | Returns score direction semantics; defaults to `True` |
+| `similarity_metric()` | `str \| None` | Returns normalized lowercase similarity metric (`"cosine"`, `"ip"`, or `None`); defaults to `None` and is overridden in `vector_impl/` |
 
 `VectorRecord` consists of `id`, `vector`, and `metadata`. `VectorQuery` consists of `vector`, `top_k`, `filters`, and `return_metadata`.
 
-`recall()` is an optional optimization API. Currently, `output_fields` recognizes only `"metadata"`. If a backend does not override the method, the caller should fall back to `search()` + `get()`. A distance-based backend where lower scores are more relevant must override `score_higher_is_better()` and return `False`.
+`recall()` is an optional optimization API. Currently, `output_fields` recognizes only `"metadata"`. If a backend does not override the method, the caller should fall back to `search()` + `get()`. A distance-based backend where lower scores are more relevant must override `score_higher_is_better()` and return `False`. Backends with native multi-vector batch search (such as Milvus) declare `StoreCapability.BATCH_SEARCH` in `capabilities()` and implement the optional `BatchSearchableVectorStore.search_batch(scope, queries)` protocol instead of widening the base `VectorStore` ABC.
 
 ## 6. FulltextStore API
 
@@ -841,6 +842,7 @@ recall(
     output_fields: list[str] | None = None,
 ) -> list[ScoredHit]
 score_higher_is_better() -> bool
+similarity_metric() -> str | None
 
 # FulltextStore
 insert(scope: Scope, docs: list[Document]) -> None

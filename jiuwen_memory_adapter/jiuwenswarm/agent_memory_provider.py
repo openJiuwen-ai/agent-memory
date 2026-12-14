@@ -124,17 +124,17 @@ from jiuwen_memory_adapter.jiuwenswarm.memory_tools import MAX_TOP_K as _MAX_TOP
 from jiuwen_memory_adapter.jiuwenswarm.memory_tools import parse_line_range
 from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import configure_document_pipelines
 from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
-    DREAMING_PROFILE_MAX_CHARS,
+    AgentMemoryClientError as AgentMemoryClientError,
+)
+from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
     search_items,
     unit_view,
     validated_units,
 )
-from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
-    AgentMemoryClientError as AgentMemoryClientError,
-)
 from jiuwen_memory_adapter.jiuwenswarm.scene_turn import (
     ordinary_turn_batch,
     prefetch_scene_memories,
+    prefetch_with_dreaming_documents,
 )
 from jiuwen_memory_adapter.jiuwenswarm.sdk_runtime import OperationWaitTimeout
 from jiuwen_memory_adapter.jiuwenswarm.work_memory import (
@@ -1653,6 +1653,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                     }
                 )
 
+            if isinstance(self._client, _LocalClient):
+                args = self._client.resolve_document_tool_args(tool_name, args)
             return await self._scene.handle_tool_call(self._scene_context(), tool_name, args)
         except Exception as exc:
             logger.warning(
@@ -1847,21 +1849,15 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             summaries["Team"] = ("team", "")
         if not summaries and not (collective_project or collective_team):
             summaries["Personal"] = ("", "")
-        long_term_reads = [
-            context.client.prefetch_long_term_summary(context.scope, target, name, coordinates)
-            for target, name in summaries.values()
-        ]
-        ordinary, profile, *long_term = await asyncio.gather(
+        return await prefetch_with_dreaming_documents(
             ordinary_recall, context.client.prefetch_dreaming_profile(context.scope),
-            *long_term_reads,
+            {
+                title: context.client.prefetch_long_term_summary(
+                    context.scope, target, name, coordinates,
+                )
+                for title, (target, name) in summaries.items()
+            },
         )
-        sections = [ordinary] if ordinary else []
-        for title, body in zip(summaries, long_term, strict=True):
-            if body:
-                sections.append(f"## {title} long-term memory\n{body}")
-        if profile:
-            sections.append("## Dreaming user profile\n" + profile)
-        return "\n\n".join(sections)
 
     def _schedule_skill_sync(self) -> None:
         if (
@@ -2489,7 +2485,7 @@ class _AgentMemoryClient:
         except Exception as exc:
             logger.warning("Dreaming document prefetch failed: %s", type(exc).__name__)
             return ""
-        return body.strip()[:DREAMING_PROFILE_MAX_CHARS].rstrip()
+        return body
 
     async def _read_dreaming_profile(self, scope: _Scope) -> str:
         raise NotImplementedError
@@ -2772,6 +2768,9 @@ class _HttpClient(_AgentMemoryClient):
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
 
+    async def _post(self, path: str, **kwargs: Any):
+        return await self._http.post(path, **kwargs)
+
     async def initialize(self) -> None:
         if not self._base_url:
             raise ValueError("AgentMemory HTTP base_url is required.")
@@ -2858,8 +2857,8 @@ class _HttpClient(_AgentMemoryClient):
         """提交记忆请求。默认降级，可按调用方需求透出分类错误。
 
         熔断开启或未初始化 → 直接 None（``raise_on_error=True`` 时抛错）。默认将传输
-        失败记入熔断器并返回 None；启用错误透传的调用方自行决定工具返回或后台日志，
-        不重试请求。
+        失败记入熔断器并返回 None；本地连接建立失败会先刷新服务地址再安全重试，
+        已发送请求后的超时不重试。
 
         4xx 是**业务拒绝**而非服务不可用：``raise_on_client_error=True`` 的调用方
         （显式工具）抛:class:`AgentMemoryClientError` 把服务端错误信息透出给
@@ -2880,7 +2879,7 @@ class _HttpClient(_AgentMemoryClient):
 
         path, body = self._memory_request(verb, payload)
         try:
-            resp = await self._http.post(
+            resp = await self._post(
                 path,
                 json=body,
                 **({"headers": request_headers} if request_headers else {}),
@@ -3179,7 +3178,7 @@ class _HttpClient(_AgentMemoryClient):
         }:
             raise ValueError("unsupported continuity operation")
         try:
-            response = await self._http.post(f"/v1/{verb}", json=payload, timeout=120.0)
+            response = await self._post(f"/v1/{verb}", json=payload, timeout=120.0)
             if response.status_code == 409:
                 body = response.json()
                 if not isinstance(body, dict):
@@ -3378,7 +3377,7 @@ class _HttpClient(_AgentMemoryClient):
             payload["write_target"] = {name: mapped[name] for name in ("space", "agent", "session")}
         if experience_space is not None:
             payload["experience_space"] = experience_space
-        response = await self._http.post(
+        response = await self._post(
             f"{self._base_url}/portal/api/launch",
             json=payload,
             headers={"Origin": self._base_url},
@@ -4476,30 +4475,79 @@ class _LocalClient(_HttpClient):
         self._project = ""
         self._connector_id = ""
         self.portal_available = False
+        self._connect_lock = asyncio.Lock()
         # 由 base 建立；在 __init__ 里重申初值，避免 initialize/close 之外首次赋值
         self._base_url = base_url
         self._is_initialized = False
 
+    def resolve_document_tool_args(self, tool_name: str, args: dict) -> dict:
+        if tool_name not in {"agent_memory_read_md_file", "agent_memory_edit_md_file"}:
+            return args
+        if args.get("md_filename") == "MEMORY.md" and args.get("project") is None:
+            return {**args, "project": self._project}
+        return args
+
     async def initialize(self) -> None:
+        await self._connect_local()
+
+    async def _connect_local(self, expected_http=None) -> None:
+        async with self._connect_lock:
+            if expected_http is not None and self._http is not expected_http:
+                return
+            await self._connect_local_locked()
+
+    async def _connect_local_locked(self) -> None:
         from jiuwen_memory_entry.local.client import ServiceClient
         from jiuwen_memory_entry.local.discovery import ensure_service
         from jiuwen_memory_entry.local.home import resolve_home
 
-        if self._http is not None:
-            await super().close()
+        old_http = self._http
         home = resolve_home()
         token_path = home.installs_dir / self._install_id / "token"
         token = (await asyncio.to_thread(token_path.read_text, encoding="utf-8")).strip()
         discovery = await asyncio.to_thread(ensure_service, home)
+        service = ServiceClient(discovery, token)
+        status = await asyncio.to_thread(service.status)
         self._base_url = f"http://127.0.0.1:{discovery.port}"
-        self._service = ServiceClient(discovery, token)
-        status = await asyncio.to_thread(self._service.status)
+        self._service = service
         self._actor = status["actor"]
         self._project = status["project"]
         self._connector_id = status.get("connector_id", "")
         self._api_key = token
-        await super().initialize()
+        await _HttpClient.initialize(self)
         self.collective_document = bool(status.get("collective_document"))
+        if old_http is not None and old_http is not self._http:
+            try:
+                await old_http.aclose()
+            except Exception as exc:
+                logger.debug("[AgentMemoryMemoryProvider/local] old http close failed: %s", exc)
+
+    async def _post(self, path: str, **kwargs: Any):
+        import httpx
+
+        http = self._http
+        if http is None or not self._is_initialized:
+            request = httpx.Request("POST", httpx.URL(self._base_url).copy_with(path=path))
+            raise httpx.ConnectError(
+                "local memory client is not initialized", request=request,
+            )
+        try:
+            return await http.post(path, **kwargs)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as connect_error:
+            try:
+                await self._connect_local(http)
+            except Exception as exc:
+                logger.warning(
+                    "[AgentMemoryMemoryProvider/local] reconnect failed before retrying %s: %s",
+                    path,
+                    type(exc).__name__,
+                    exc_info=True,
+                )
+                raise connect_error from exc
+            http = self._http
+            if http is None or not self._is_initialized:
+                raise connect_error
+            return await http.post(path, **kwargs)
 
     def _scope_payload(self, scope) -> dict[str, Any]:
         if self._actor:
@@ -4544,10 +4592,14 @@ class _LocalClient(_HttpClient):
         task = {key: value.strip() for key, value in request.items()}
         if operation == "bind":
             status, body = await self._local_post("/local/hook/bind-task", {
-                "host_session_id": session_id, "turn_id": turn_id, "task_id": task.get("task_id", ""),
+                "host_session_id": session_id,
+                "turn_id": turn_id,
+                "task_id": task.get("task_id", ""),
             })
             if status != 200:
-                raise AgentMemoryClientError(body.get("message") or f"Could not bind task (HTTP {status})")
+                raise AgentMemoryClientError(
+                    body.get("message") or f"Could not bind task (HTTP {status})",
+                )
             return body
         if operation == "find" and not task.get("query"):
             task.update(context)
@@ -4593,9 +4645,39 @@ class _LocalClient(_HttpClient):
         return result
 
     async def _local_post(self, path: str, payload: dict) -> tuple[int, dict]:
+        from jiuwen_memory_entry.local.client import is_connection_refused
+        from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
         if self._service is None:
             return 503, {}
-        return await asyncio.to_thread(self._service.post, path, payload)
+        try:
+            return await asyncio.to_thread(self._service.post, path, payload)
+        except (OSError, ServiceUnavailable) as exc:
+            if not is_connection_refused(exc):
+                raise
+            try:
+                await self._connect_local()
+            except Exception as reconnect_error:
+                logger.warning(
+                    "[AgentMemoryMemoryProvider/local] reconnect failed before retrying %s: %s",
+                    path,
+                    type(reconnect_error).__name__,
+                    exc_info=True,
+                )
+                return 503, {}
+            if self._service is None:
+                return 503, {}
+            try:
+                return await asyncio.to_thread(self._service.post, path, payload)
+            except (OSError, ServiceUnavailable) as retry_error:
+                if not is_connection_refused(retry_error):
+                    raise
+                logger.warning(
+                    "[AgentMemoryMemoryProvider/local] retry still refused for %s: %s",
+                    path,
+                    type(retry_error).__name__,
+                )
+                return 503, {}
 
     async def prefetch_local(
         self,

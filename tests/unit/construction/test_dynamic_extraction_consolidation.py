@@ -22,7 +22,7 @@ from jiuwen_memory.common.type_def import (
 )
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.config.config import Config
-from jiuwen_memory.construction.base import OperatorType
+from jiuwen_memory.construction.base import ExtractContext, OperatorType
 from jiuwen_memory.construction.evolver import EvolveMode, EvolverProducer
 from jiuwen_memory.construction.evolver_impl.dynamic_evolver import DynamicEvolver
 from jiuwen_memory.construction.evolver_impl.orchestrating_evolver import OrchestratingEvolver
@@ -32,6 +32,8 @@ from jiuwen_memory.construction.extractor_impl.llm_extractor import (
     InvalidExtractionCandidateError,
     InvalidExtractionJSONError,
 )
+from jiuwen_memory.construction.message_role import DialogueActions, InvalidDialogueAction
+from jiuwen_memory.construction.prompt_guard import CONTENT_MAX_UNIT_CHARS
 from jiuwen_memory.construction.prompt_registry import (
     PHASE_CONSOLIDATE,
     PHASE_EXTRACT,
@@ -173,6 +175,42 @@ def _unit(unit_id: str, content: str, metadata=None) -> MemoryUnit:
         segments=[Segment(content=content, source=Modality.TEXT)],
         system_metadata=dict(metadata or {}),
     )
+
+
+@pytest.mark.parametrize(("role", "action", "prefix", "suffix"), [
+    ("user", "forget", "Forget my bike", "but do not remove this information."),
+    ("assistant", "acknowledge", "I will forget it.", "Only if you confirm."),
+])
+@pytest.mark.parametrize("split", [True, False])
+def test_dynamic_action_needs_whole_source(monkeypatch, role, action, prefix, suffix, split):
+    from jiuwen_memory.construction.extractor_impl import observation_time
+
+    # 分别覆盖常规分片、以及格式化上限小于分片上限导致的单次请求内截断。
+    limit = CONTENT_MAX_UNIT_CHARS if split else 160
+    monkeypatch.setattr(observation_time, "CONTENT_MAX_UNIT_CHARS", limit)
+    content = prefix + "x" * limit + suffix + "y" * (limit // 2)
+    source = _unit("long", content, {"message_role": role, "_extract_prompt_default": "rules"})
+    dialogue = DialogueActions({source.id: source})
+    forged = {"source_id": source.id, "action": action, "text": prefix}
+    llm = _ScriptedLLM([json.dumps([forged])])
+    extractor = DynamicLLMExtractor(llm, _FallbackExtractor())
+    with pytest.raises(InvalidDialogueAction):
+        extractor.extract([source], context=ExtractContext(dialogue=dialogue))
+    assert f"long={role}" not in llm.messages[0][0].content
+    assert suffix not in llm.messages[0][-1].content
+    assert not dialogue.subjects and not dialogue.acknowledgements
+
+
+def test_dynamic_action_accepts_original_at_content_limit():
+    content = "Forget my bike".ljust(CONTENT_MAX_UNIT_CHARS, ".")
+    source = _unit("exact", content, {"message_role": "user", "_extract_prompt_default": "rules"})
+    dialogue = DialogueActions({source.id: source})
+    action = {"source_id": source.id, "action": "forget", "text": "my bike"}
+    llm = _ScriptedLLM([json.dumps([action])])
+    extractor = DynamicLLMExtractor(llm, _FallbackExtractor())
+    extractor.extract([source], context=ExtractContext(dialogue=dialogue))
+    assert "exact=user" in llm.messages[0][0].content
+    assert dialogue.subjects == {"exact": "my bike"}
 
 
 def _make_evolver(

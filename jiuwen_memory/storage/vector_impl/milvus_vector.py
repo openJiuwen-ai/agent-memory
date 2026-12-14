@@ -64,6 +64,11 @@ _CMP_OPS = {
     FilterOp.LT: "<",
     FilterOp.LTE: "<=",
 }
+_MILVUS_SEARCH_BATCH_MAX_NQ = 128
+_SIMILARITY_METRICS = {
+    "COSINE": "cosine",
+    "IP": "ip",
+}
 
 
 def _lit(value: Any) -> str:
@@ -358,6 +363,7 @@ class MilvusVectorStore(VectorStore):
                 StoreCapability.RESOURCE_DESCRIPTOR,
                 StoreCapability.SHARD_PREFILTER,
                 StoreCapability.UNIT_RECORD_LOOKUP,
+                StoreCapability.BATCH_SEARCH,
             }
         )
 
@@ -490,6 +496,43 @@ class MilvusVectorStore(VectorStore):
         hits = results[0] if results else []
         return [ScoredID(id=_hit_id(hit), score=float(hit["distance"])) for hit in hits]
 
+    def search_batch(
+        self, scope: Scope, queries: list[VectorQuery]
+    ) -> list[list[ScoredID]]:
+        """按 ``(filter_expr, top_k)`` 分组并分块调用原生多向量 ``client.search``。"""
+        if not queries:
+            return []
+        grouped: dict[tuple[str, int], list[int]] = {}
+        for idx, query in enumerate(queries):
+            key = (self._expr(scope, query.filters), query.top_k)
+            grouped.setdefault(key, []).append(idx)
+
+        out: list[list[ScoredID]] = [[] for _ in queries]
+        for (filter_expr, top_k), indices in grouped.items():
+            for start in range(0, len(indices), _MILVUS_SEARCH_BATCH_MAX_NQ):
+                end = start + _MILVUS_SEARCH_BATCH_MAX_NQ
+                chunk_indices = indices[start:end]
+                vectors = [queries[i].vector for i in chunk_indices]
+                results = self._search_vectors_with_not_loaded_retry(
+                    op="milvus search_batch",
+                    vectors=vectors,
+                    top_k=top_k,
+                    filter_expr=filter_expr,
+                    output_fields=["logical_id"],
+                )
+                if results is None or len(results) != len(chunk_indices):
+                    got = 0 if results is None else len(results)
+                    raise BackendError(
+                        "milvus search_batch returned mismatched result count: "
+                        f"expected {len(chunk_indices)}, got {got}"
+                    )
+                for idx, hits in zip(chunk_indices, results):
+                    out[idx] = [
+                        ScoredID(id=_hit_id(hit), score=float(hit["distance"]))
+                        for hit in hits
+                    ]
+        return out
+
     def recall(
         self,
         scope: Scope,
@@ -537,6 +580,9 @@ class MilvusVectorStore(VectorStore):
         # 分数方向随 metric_type：COSINE/IP 越大越相关；L2 等距离型越小越相关。
         return str(self._metric_type).upper() in ("COSINE", "IP")
 
+    def similarity_metric(self) -> str | None:
+        return _SIMILARITY_METRICS.get(str(self._metric_type).upper())
+
     def _get(
         self, scope: Scope, ids: list[str], consistency: str
     ) -> list[VectorRecord]:
@@ -577,22 +623,23 @@ class MilvusVectorStore(VectorStore):
         # 不可把 self.client 放进上面的锁内——Lock 不可重入，会死锁。
         _ = self.client  # 触发重建 + ensure_collection
 
-    def _search_with_not_loaded_retry(
+    def _search_vectors_with_not_loaded_retry(
         self,
         *,
         op: str,
-        query: VectorQuery,
+        vectors: list[list[float]],
+        top_k: int,
         filter_expr: str,
         output_fields: list[str],
     ) -> Any:
-        """执行一次 milvus search；撞 code=101 / 连接丢失则重建后重试一次。"""
+        """执行一次单/多向量 milvus search；撞 code=101 / 连接丢失则重建后重试一次。"""
         client = self.client
         try:
             with wrap_backend(op):
                 return client.search(
                     self._collection,
-                    data=[query.vector],
-                    limit=query.top_k,
+                    data=vectors,
+                    limit=top_k,
                     filter=filter_expr,
                     output_fields=output_fields,
                     search_params={"metric_type": self._metric_type},
@@ -606,13 +653,30 @@ class MilvusVectorStore(VectorStore):
             with wrap_backend(op):
                 return client.search(
                     self._collection,
-                    data=[query.vector],
-                    limit=query.top_k,
+                    data=vectors,
+                    limit=top_k,
                     filter=filter_expr,
                     output_fields=output_fields,
                     search_params={"metric_type": self._metric_type},
                     consistency_level=self._consistency,
                 )
+
+    def _search_with_not_loaded_retry(
+        self,
+        *,
+        op: str,
+        query: VectorQuery,
+        filter_expr: str,
+        output_fields: list[str],
+    ) -> Any:
+        """执行一次单向量 milvus search；撞 code=101 / 连接丢失则重建后重试一次。"""
+        return self._search_vectors_with_not_loaded_retry(
+            op=op,
+            vectors=[query.vector],
+            top_k=query.top_k,
+            filter_expr=filter_expr,
+            output_fields=output_fields,
+        )
 
     def _query_with_not_loaded_retry(
         self,

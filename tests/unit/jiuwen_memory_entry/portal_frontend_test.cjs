@@ -1243,9 +1243,10 @@ async function profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft() {
 async function profileHeroUsesProfileKeywordsAndAlwaysShowsHistory() {
   let body = '## 人物档案\n维护记忆服务。\n\n## 个人偏好与协作方式\n- **先给结论**：随后补充细节。\n\n'
     + '## 当前阶段与长期目标\n\n## 工作背景与常用环境\n常用项目：agent-memory。';
+  let keywords = '技术调研 | 证据优先';
   let completed = null;
   const page = setup(() => assert.fail('unexpected API'), undefined, {
-    profileHandler: async () => response({available: true, body, revision: 'r1'}),
+    profileHandler: async () => response({available: true, body, keywords, revision: 'r1'}),
     dreamingHandler: async () => response({available: true, completed}),
   });
   await page.run('loadProfileSummary()');
@@ -1253,8 +1254,12 @@ async function profileHeroUsesProfileKeywordsAndAlwaysShowsHistory() {
   const footer = page.get('profile-summary-footer');
   const avatar = () => hero.children[0].children[0].children[0].textContent;
   assert.equal(avatar(), 'M');
-  assert.match(hero.textContent, /先给结论/);
-  assert.match(hero.textContent, /agent-memory/);
+  assert.match(hero.textContent, /技术调研/);
+  assert.match(hero.textContent, /证据优先/);
+  assert.doesNotMatch(hero.textContent, /agent-memory/);
+  keywords = undefined;
+  await page.run('loadProfileSummary()');
+  assert.doesNotMatch(hero.textContent, /技术调研|先给结论|agent-memory/);
   assert.equal(footer.hidden, false);
   assert.match(footer.textContent, /暂无整理记录/);
 
@@ -1316,6 +1321,54 @@ async function dreamingChangesShowOnlyActualMemoryChanges() {
   assert.equal(page.get('detail-dialog').open, true);
   trigger.onclick();
   assert.equal(panel.hidden, true);
+}
+
+async function dreamingExplainsSubmissionAndJobFailures() {
+  let denied = true;
+  let job = null;
+  const page = setup(async action => {
+    if (action === 'evolve') {
+      return denied ? response({error:'PermissionDeniedError'}, false, 403)
+        : response({job_id:'dreaming-job'});
+    }
+    assert.equal(action, 'job_status');
+    return response(job);
+  }, undefined, {
+    dreamingHandler: async () => response({available:true, latest:job}),
+  });
+  const button = page.get('run-dreaming');
+  const notice = page.get('notice');
+  const activity = page.get('dreaming-status');
+  await button.onclick();
+  assert.match(notice.textContent, /没有整理这些记忆的权限/);
+  denied = false;
+
+  for (const [type, hint] of [
+    ['PermissionDeniedError', /没有整理这些记忆的权限/],
+    ['ValidationError', /未通过校验/],
+    ['LLMServiceError', /模型服务请求失败/],
+    ['LLMTimeoutError', /模型请求超时/],
+    ['ConflictError', /变更冲突/],
+    ['BackendError', /记忆服务暂时不可用/],
+    ['UnknownError', /本次整理未完成/],
+  ]) {
+    job = {status:'failed', error_type:type, error:'internal gateway response'};
+    await button.onclick();
+    assert.match(notice.textContent, hint);
+    assert.match(activity.textContent, hint);
+    assert.doesNotMatch(notice.textContent, /internal gateway response/);
+  }
+
+  job = {status:'cancelled'};
+  await button.onclick();
+  assert.match(notice.textContent, /本次整理已取消/);
+  assert.match(activity.textContent, /本次整理已取消/);
+
+  job = {status:'running'};
+  page.run('let dreamingTestNow = 0; Date.now = () => (dreamingTestNow += 120000);');
+  await button.onclick();
+  assert.match(notice.textContent, /任务可能仍在运行/);
+  assert.doesNotMatch(activity.textContent, /未完成|已取消/);
 }
 
 async function profileSummaryUpdateUsesExistingJobs() {
@@ -2112,6 +2165,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft();
   await profileHeroUsesProfileKeywordsAndAlwaysShowsHistory();
   await dreamingChangesShowOnlyActualMemoryChanges();
+  await dreamingExplainsSubmissionAndJobFailures();
   await profileSummaryUpdateUsesExistingJobs();
   await overviewCountsAndFailure();
   await freshCopy();

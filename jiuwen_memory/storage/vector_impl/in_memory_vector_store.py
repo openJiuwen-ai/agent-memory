@@ -61,6 +61,10 @@ class InMemoryVectorStore(VectorStore):
     def health(self) -> None:
         return None
 
+    def similarity_metric(self) -> str | None:
+        _ = self
+        return "cosine"
+
     def capabilities(self) -> frozenset[StoreCapability]:
         # 内存后端在 top-k 截断前逐条求值 filters，可作共享索引的前置过滤内层。
         return frozenset(

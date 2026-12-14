@@ -5,16 +5,16 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-14 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
-| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
+| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
 ## Markdown 块更新契约
 
 领域存储通过 `profile_unavailable_reason` 声明画像能力，空字符串表示可用。`profile_snapshot` 和 `publish_profile` 对目标用户分别执行 GET 和 UPDATE，迁移旧文件同样要求 UPDATE。`profile_input_window` 和 `profile_inputs` 按 GET 授权，读取正文还需逐来源范围授权。所有操作继承认证主体的 `StorageAccessContext`。
 影子索引通过 `supports_profile_inputs` 声明增量能力，提供 `profile_input_high_watermark`、`profile_input_owner_scopes` 和 `profile_input_page`。正文、生命周期、有效期或类别的修改产生新序号。SQLite 增量读取发现已跨过的生效或过期时间时也产生序号。画像正文仅保存在 Markdown 中。普通条目巩固按任务目标和来源 Scope 分别记录进度。个人文档任务升级本人选材权限时使用独立游标按批重扫，复用同一目标的持久簇。文档影子索引按任务目标保存持久簇成员，按当前批次的分区或簇读取，复核正文摘要、生命周期、有效期和授权 Scope。共享文档在分页截断前按文档路径过滤。SQLite 使用每目标的独占写锁协调整轮，版本在短事实修改前及成员提交时复核，成功后再推进游标。条目硬删除或换文档时剔除旧成员。提交保持条目 ID、Scope 和文档路径，先在文档写窗口内比较送判快照，待改写或移除的块可唯一定位时才写回。
 画像增量读取和显式候选共用画像输入判定，排除 `system_metadata.is_credential` 标记为真的记忆。
 
-非文档模式通过授权 Scope 扫描和版本标记提供有界巩固输入。成员和已读标记存于同一 KV 的独立命名空间。具备 `supports_atomic_batch` 的 KV 实现 `compare_and_swap_many`，对不同 Scope 下的完整键值逐一比较，全部匹配后才一起提交更新。空预期值表示键不存在或已过期。发生冲突时不得更改任何键。默认巩固以此原子提交两条 MemoryUnit 及索引修复记录，进度修改也检查原快照。索引投影更新成功后按原修复记录条件删除，失败时下轮先补齐。内存 KV 的恢复限于进程存续期间。分片或其他端口没有同等提交保证时不得伪装为已支持。
+非文档模式通过授权 Scope 扫描和版本标记提供有界巩固输入。成员和已读标记存于同一 KV 的独立命名空间。具备 `supports_atomic_batch` 的 KV 实现 `compare_and_swap_many`，对不同 Scope 下的完整键值逐一比较，全部匹配后才一起提交更新。空预期值表示键不存在或已过期。发生冲突时不得更改任何键。默认巩固以此原子提交两条 MemoryUnit 及索引修复记录，进度修改也检查原快照。索引投影更新成功后按原修复记录条件删除，失败时下轮先补齐。巩固分区从 clusters-v2 升级到 clusters-v3 时继续补齐对应目标的旧索引修复记录。内存 KV 的恢复限于进程存续期间。分片或其他端口没有同等提交保证时不得伪装为已支持。
 
 巩固提交按完整 Scope 与 ID 校验前后两条记录的身份，在各自 Scope 内复核并写回。
 `commit_consolidation` 的可选 `on_commit` 回调只在两条真源写入均成功时执行一次。
@@ -169,6 +169,11 @@ PostgreSQL JSONB 使用完整路径作 key；Elasticsearch 写入时展开为对
     `DELETE_IF_EMPTY`/`DELETE`→DELETE；空 batch 零授权，因为它不执行任何动作）；整批先授权、
     全部通过才执行；`ensure_index` → `ADMIN`。交给 `authorize` 的 Scope 是方法首参的**真实
     Scope**（契约 v2 起，不再由 `space_id` 有损近似）。
+
+个人对话遗忘使用独立的批量条件写能力。非文档真源的授权 KV 端口支持
+`compare_and_swap_many(writes)` 和显式传入归属域的调用，均逐项校验各 Scope 的写权限。
+不具备批量原子比较写入能力时拒绝该操作。该能力不改变公开条件删除的声明。
+
 26.1 **条件删除能力**：`DomainStore` / 引擎可实现 `supports_conditional_delete() -> bool`（默认 False）。为 True 时，`DeleteSelector.expected_digests` 的摘要比较与删除必须在同一事务内完成；不一致的单元不删除，`delete` 只返回实际删除的 ID。为 False 时收到非空 `expected_digests` 应拒绝，而不是退化为无条件删除。
 27. **写接口覆盖范围由实现决定**：`DomainStore.add`/`update`/`delete` 落成哪些索引形式取决于该
     实现的能力，调用方不得假定「只写记忆本体」。`IndexWriteMode` / `IndexRemoveMode` 表达调用方
@@ -466,6 +471,9 @@ AAD 版本当前为 `1`，绑定 `scope(org/space/user/agent/session)`、KV `key
 | `get` | `(scope, ids: list[str]) -> list[VectorRecord]` | 在 scope 内按 id 点查向量行；缺失的 id 从结果中省略 |
 | `search` | `(scope, query: VectorQuery) -> list[ScoredID]` | 在 scope 内做 ANN 近邻检索，按相似度返回 top-k |
 | `recall` | `(scope, query: VectorQuery, output_fields: list[str]\|None=None) -> list[ScoredHit]` | 在 scope 内做 ANN 近邻检索，并按需在同一次请求内回带命中行 payload（当前仅认 `metadata`）；**可选能力**，基类默认抛 `NotImplementedError`，子类按需 override；未实现时调用方回退 `search + get` |
+| `similarity_metric` | `() -> str \| None` | 返回 `search` 分数的标准化小写相似度度量名（`"cosine"` / `"ip"` / `None`，供去重内存同批 peer 复核判断）；基类默认返回 `None`，具体后端须在 `vector_impl/` 中显式覆写；经 manager 代理视为只读元信息，不触发 `ADMIN` 授权 |
+
+原生多向量批量检索不扩入 `VectorStore` 基类方法表，而是作为 F09 `StoreCapability.BATCH_SEARCH` 可选能力与 `BatchSearchableVectorStore(Protocol)`（`search_batch(scope, queries: list[VectorQuery]) -> list[list[ScoredID]]`）维护：仅具备原生多向量批查的后端（如 Milvus）及全分片/全预装实例支持的透传包装层声明该能力并实现 `search_batch`（`RoutingVectorStore` 按全部预装实例交集在构造期固定能力集合，遵循 S09 §6）；调用方按 `StoreCapability.BATCH_SEARCH in capabilities_of(store)` 判断并经 `resolve_search_batch(store)` 解析（兼容动态代理与 Python 3.12+），不支持时回落逐条 `search`。经 `CompositeStoreManager` 授权代理包装时，声明 `BATCH_SEARCH` 的向量端口通过 `_AuthorizedBatchVectorStoreProxy` 静态暴露 `search_batch()`（兼容 `inspect.getattr_static` / `Protocol` 判定）并按 `StorageAction.SEARCH` 授权，`capabilities()` 免鉴权；结果条数与请求不匹配时须抛 `BackendError`。
 
 ### GraphStore（`graph.py`）
 
@@ -616,6 +624,12 @@ ID 限制的向量召回路径保持不变。
 这是可选增强层的降级策略；其他连接型后端缺必填参数时通常由 `require_param` 拒绝构建。
 
 ### MarkdownStore / DocumentShadowIndex（文档记忆真源，F08）
+
+文件读改的 basename、project、team 必须是单个路径分量；最终路径仍检查根目录边界。
+领域编辑在共享写锁内、写 Markdown 前复核受影响块的影子记录。有效及归档记录必须全部
+处于目标 Scope 或 API 显式授权的共享画像集合内；无法确认归属、同正文有未授权副本时
+拒绝修改，不将此情形降级成当前 Scope 下的新记忆。标题及会改变块边界的编辑同样复核。
+底层 Markdown 端口负责文件和路径操作，块级归属由同时持有影子索引的领域存储强制执行。
 
 文档模式（`globals.write_document=true`）的真源形态：`MarkdownStore` 是人类可读 markdown
 视图，`DocumentShadowIndex` 保存机器可读条目。领域 `list` 只从 shadow 读取，再执行

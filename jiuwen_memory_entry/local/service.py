@@ -24,7 +24,7 @@ import time
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from jiuwen_memory_entry.local.client import ServiceClient  # noqa: F401  (re-export convenience)
@@ -35,12 +35,14 @@ if str(_src) not in sys.path:
     sys.path.append(str(_src))
 
 from jiuwen_memory.api import (  # noqa: E402
+    PERSONAL_OPERATOR_VIEW,
     AgentMemoryError,
     AuthenticationError,
     ConflictError,
     LocalTokenStore,
     PermissionDeniedError,
     RequestSecurityContext,
+    Role,
     Scope,
     SpaceMaintenancePort,
     Surface,
@@ -72,6 +74,7 @@ from jiuwen_memory_entry.local.hosts.registry import HOSTS, HostSpec  # noqa: E4
 from jiuwen_memory_entry.local.install import (  # noqa: E402
     STATE_CONNECTED,
     _install_dir,
+    _load_install,
     _read_record,
     effective_capture,
 )
@@ -87,6 +90,7 @@ from jiuwen_memory_entry.local.scan import (  # noqa: E402
 )
 from jiuwen_memory_entry.local.turns import TurnStore  # noqa: E402
 from jiuwen_memory_entry.portal.sessions import BrowserSessions  # noqa: E402
+from jiuwen_memory_entry.portal.task_memory import TASK_MEMORY_VERBS  # noqa: E402
 
 logger = logging.getLogger("agent-memory.local")
 
@@ -94,6 +98,7 @@ LEASE_SECONDS = 60.0
 IDLE_EXIT_SECONDS = 600.0
 MAX_LOCAL_BODY_BYTES = 1024 * 1024
 SCAN_LOG_FILE = "scan.log"
+OPERATOR_MEMORY_VERBS = frozenset({"delete", "get", "list", "search", "update"})
 
 
 def _mirror_profile_root(roots: Sequence[str], profile: str) -> str:
@@ -164,6 +169,16 @@ def _valid_turn_sources(sources: object) -> bool:
     return True
 
 
+def _operator_management_context(security):
+    return new_request_context(
+        replace(security.auth, role=Role.ROOT),
+        surface=security.surface,
+        peer=security.peer,
+        request_id=security.request_id,
+        attributes={**security.attributes, PERSONAL_OPERATOR_VIEW: "true"},
+    )
+
+
 class _LocalHttpServer(HttpServer):
     """The shared HTTP surface plus ``/local/*`` management routes."""
 
@@ -184,9 +199,87 @@ class _LocalHttpServer(HttpServer):
         self.classify_task_document = getattr(runtime, "classify_task_document", None)
         self.write_captured_task_document = getattr(runtime, "write_captured_task_document", None)
 
+    def browser_memory_context(self, verb, security, write_scope, task_memory_scope):
+        """Bind target installations, then apply the local Operator management view."""
+        from jiuwen_memory_entry.local.portal_agents import (
+            OperatorBinding,
+            operator_binding,
+            operator_destination,
+        )
+        from jiuwen_memory_entry.portal.requests import PROFILE_SUMMARY_VERBS
+
+        binding = operator_binding(
+            self._service.home, security, self._service.token_db(), write_scope,
+        )
+        if (
+            verb in TASK_MEMORY_VERBS
+            and security.auth.role is Role.USER
+            and isinstance(binding, OperatorBinding)
+        ):
+            expected = binding.task_scope
+            if expected is not None and task_memory_scope != expected:
+                raise PermissionDeniedError(message="task memory binding changed")
+            return _operator_management_context(security), write_scope
+
+        destination = operator_destination(
+            self._service.home,
+            security,
+            self._service.token_db(),
+            write_scope,
+            binding=binding,
+        )
+        if destination is not None:
+            security, write_scope = destination
+        if verb in PROFILE_SUMMARY_VERBS:
+            scoped = self._portal_profile_security(security, write_scope)
+            if scoped is not security:
+                write_scope = replace(write_scope, space=scoped.auth.actor.space) if (
+                    write_scope is not None
+                ) else scoped.auth.actor
+            return scoped, write_scope
+        if destination is not None:
+            return destination
+
+        if verb not in OPERATOR_MEMORY_VERBS:
+            return security, write_scope
+        if write_scope is not None:
+            return security, write_scope
+        if security.auth.role is not Role.USER:
+            return security, write_scope
+        if binding is None:
+            return security, write_scope
+        return _operator_management_context(security), None
+
+    def portal_agent_import_binding(self, security, write_scope):
+        return self._service.agent_import_binding(security, write_scope)
+
+    def _portal_profile_security(self, security, write_scope):
+        auth = security.auth
+        if auth.auth_method != "local_token" or auth.delegation_id:
+            return security
+        try:
+            policy = self._service.install_policy(security)
+        except ValidationError:
+            return security
+        spec = HOSTS.get(policy.host)
+        if spec is None or spec.hook_scene is None:
+            return security
+        project, _, _ = self.scene_install(security, policy=policy)
+        if write_scope is not None and write_scope.space not in ("", project):
+            raise PermissionDeniedError("Portal profile is outside the installed project")
+        scoped = project_profile_context(security, project, surface=security.surface)
+        if scoped is None:
+            raise PermissionDeniedError("Portal profile requires the installed project owner")
+        return scoped
+
     def portal_task_scope(self, security):
+        from jiuwen_memory_entry.local.portal_agents import operator_binding
+
         auth = security.auth
         if auth.auth_method == "local_token" and not auth.delegation_id:
+            binding = operator_binding(self._service.home, security, self._service.token_db())
+            if binding is not None and binding.task_scope is not None:
+                return binding.task_scope
             try:
                 policy = self._service.install_policy(security)
             except ValidationError:
@@ -407,7 +500,6 @@ class _LocalHttpServer(HttpServer):
         from jiuwen_memory.api import (
             COLLECTIVE_MANAGEMENT_OPERATIONS,
             COLLECTIVE_MANAGER_ID,
-            Role,
         )
         from jiuwen_memory_entry.core.api_contract import invoke_api
 
@@ -1508,7 +1600,9 @@ class _LocalHttpServer(HttpServer):
         except ValidationError as exc:
             handler.send(400, {"error": str(exc)}, request_id=request_id)
         except ConflictError as exc:
-            handler.send(409, {"error": "ConflictError", "message": str(exc)}, request_id=request_id)
+            handler.send(
+                409, {"error": "ConflictError", "message": str(exc)}, request_id=request_id,
+            )
         except Exception as exc:  # noqa: BLE001 - a hook must never reset the connection
             logger.exception("hook request failed: %s", type(exc).__name__)
             handler.send(
@@ -1545,6 +1639,112 @@ def _restrict(path: Path, mode: int) -> None:
         logger.warning("cannot restrict %s: %s", path, exc)
 
 
+def _preferred_port_path(home) -> Path:
+    return home.run_dir / "preferred-port"
+
+
+def read_preferred_port(home) -> int:
+    try:
+        port = int(_preferred_port_path(home).read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return 0
+    return port if 0 < port < 65536 else 0
+
+
+def write_preferred_port(home, port: int) -> None:
+    path = _preferred_port_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(f"{port}\n", encoding="ascii")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+@dataclass(frozen=True)
+class _LocalAgentImportTarget:
+    """Adapt Local installation records to the Portal import manager."""
+
+    scope: Scope
+    token_db: str
+    target_install_id: str
+
+    @property
+    def memory_scope(self) -> Scope:
+        return self.scope
+
+    @staticmethod
+    def prepare_home(_home: MemoryHome) -> None:
+        return None
+
+    def installation_active(self, home: MemoryHome, install_id: str) -> bool:
+        store = LocalTokenStore(self.token_db)
+        try:
+            for current_id in dict.fromkeys((self.target_install_id, install_id)):
+                install = _load_install(home, current_id)
+                if install is None or install.state != STATE_CONNECTED:
+                    return False
+                target_scope_changed = (
+                    self.scope.org != install.actor.org
+                    or self.scope.space != install.project
+                    or self.scope.user != install.actor.user
+                )
+                if current_id == self.target_install_id and target_scope_changed:
+                    return False
+                token_path = home.installs_dir / current_id / "token"
+                try:
+                    token = token_path.read_text(encoding="utf-8").strip()
+                except OSError:
+                    return False
+                auth = store.resolve(token) if token else None
+                if (
+                    auth is None
+                    or auth.actor != install.actor
+                    or store.install_for_digest(auth.credential_id) != current_id
+                ):
+                    return False
+            return True
+        finally:
+            store.close()
+
+    @staticmethod
+    def source_roots(home: MemoryHome, install):
+        try:
+            completed = subprocess.run(
+                [
+                    sys.executable, "-m", "jiuwen_memory_entry.local.portal_agents",
+                    str(home.root), "sources", install.install_id,
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+                timeout=60,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return (), ()
+        if completed.returncode:
+            return (), ()
+        try:
+            roots, types = json.loads(completed.stdout)
+        except (TypeError, ValueError):
+            return (), ()
+        if not isinstance(roots, list) or not isinstance(types, list):
+            return (), ()
+        return tuple(roots), tuple(types)
+
+
+@dataclass(frozen=True)
+class _PortalImportKey:
+    """Identifies one target installation and its bounded import Scope."""
+
+    install_id: str
+    org: str
+    space: str
+    user: str
+    agent: str
+    session: str
+
+
 class LocalService:
     """One resident service process for a data directory."""
 
@@ -1557,17 +1757,22 @@ class LocalService:
         space_maintenance: SpaceMaintenancePort | None = None,
     ) -> None:
         from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, is_operator
+        from jiuwen_memory_entry.local.portal_imports import PortalImportActivity
 
         self.home = home
+        self._portal_import_lock = threading.Lock()
+        self._portal_import_activity = PortalImportActivity()
+        self._portal_imports: dict[_PortalImportKey, object] = {}
         self.agent_connections = PortalAgentConnections(
-            home, lambda security, _operation: is_operator(security, self._token_db()),
-            operator_homes=True,
+            home, lambda security, _operation: is_operator(security, self.token_db()),
+            operator_homes=True, check_disconnect=self._check_portal_import_disconnect,
         )
         self.nonce = secrets.token_hex(16)
         self._portal_sessions = BrowserSessions()
         self.detached = os.environ.get("JIUWEN_MEMORY_DETACHED", "session")
         self._clock = clock
         self._port = port
+        self._preferred_port = port or read_preferred_port(home)
         self._server: HttpServer | None = None
         self._space_maintenance = space_maintenance
         self._settings: dict = {}
@@ -1587,6 +1792,7 @@ class LocalService:
         self._recovery_thread: threading.Thread | None = None
         self._recall_executor: RecallExecutor | None = None
         self._profile_recall_executor: RecallExecutor | None = None
+        self._summary_recall_executor: RecallExecutor | None = None
         self._sync_stop: threading.Event | None = None
         self._sync_thread: threading.Thread | None = None
         self._sync_last: dict[str, float] = {}
@@ -1610,8 +1816,110 @@ class LocalService:
     def settings(self):
         return self._settings
 
+    @property
+    def preferred_port(self) -> int:
+        return self._preferred_port
+
     def install_policy(self, security):
         return self._install_policy(security)
+
+    def agent_import_binding(self, security, write_scope):
+        """Bind history import to the target install selected by an Operator Portal."""
+        from jiuwen_memory_entry.local.portal_agents import operator_destination
+
+        try:
+            destination = operator_destination(
+                self.home, security, self.token_db(), write_scope,
+            )
+        except (AgentMemoryError, OSError, ValueError):
+            return None
+        if destination is None:
+            return None
+        target_security, target_scope = destination
+        try:
+            policy = self._install_policy(target_security)
+        except (AgentMemoryError, OSError, ValueError):
+            return None
+        install = _load_install(self.home, policy.install_id)
+        if (
+            install is None
+            or install.state != STATE_CONNECTED
+            or target_security.auth.actor != install.actor
+        ):
+            return None
+        imports = self._portal_import_manager(policy.install_id, target_scope)
+        return imports, target_security, target_scope
+
+    @staticmethod
+    def _portal_import_key(install_id: str, target_scope: Scope) -> _PortalImportKey:
+        return _PortalImportKey(
+            install_id=install_id,
+            org=target_scope.org,
+            space=target_scope.space,
+            user=target_scope.user,
+            agent=target_scope.agent,
+            session=target_scope.session,
+        )
+
+    def _portal_import_manager(self, install_id: str, target_scope: Scope):
+        from jiuwen_memory_entry.local.portal_imports import PortalAgentImports
+
+        key = self._portal_import_key(install_id, target_scope)
+        with self._portal_import_lock:
+            current = self._portal_imports.get(key)
+            if current is not None:
+                return current
+
+            def authorize(current_security, operation):
+                auth = getattr(current_security, "auth", None)
+                if operation not in {"read", "write"}:
+                    return False
+                if auth is None:
+                    return False
+                if auth.auth_method != "local_token":
+                    return False
+                if auth.delegation_id:
+                    return False
+                try:
+                    policy = self._install_policy(current_security)
+                except (AgentMemoryError, OSError, ValueError):
+                    return False
+                fresh = _load_install(self.home, policy.install_id)
+                return bool(
+                    policy.install_id == install_id
+                    and fresh is not None
+                    and fresh.state == STATE_CONNECTED
+                    and auth.actor == fresh.actor
+                )
+
+            target = _LocalAgentImportTarget(
+                target_scope, self.token_db(), install_id,
+            )
+            configuration = self._server.configuration if self._server is not None else None
+            imports = PortalAgentImports(
+                self.home,
+                target,
+                self.api,
+                authorize,
+                memory_settings=self._settings.get("memory_api"),
+                configuration=configuration,
+                activity=self._portal_import_activity,
+            )
+            self._portal_imports[key] = imports
+            return imports
+
+    def _check_portal_import_disconnect(self, install_id: str) -> None:
+        with self._portal_import_lock:
+            managers = tuple(self._portal_imports.values())
+        for manager in managers:
+            manager.check_disconnect(install_id)
+
+    def _close_portal_imports(self) -> None:
+        with self._portal_import_lock:
+            managers = tuple(self._portal_imports.values())
+            self._portal_imports.clear()
+        for manager in managers:
+            manager.close()
 
     def recover_space_admin(self, org: str, space: str, actor: Scope) -> None:
         maintenance = self._space_maintenance
@@ -1703,7 +2011,8 @@ class LocalService:
             self._settings.get("memory_api") or {}
         ).as_list()
 
-    def _token_db(self) -> str:
+    def token_db(self) -> str:
+        """Return the local token registry path used by request authentication."""
         params = (
             (self._settings.get("memory_api") or {})
             .get("authenticator", {})
@@ -1713,7 +2022,7 @@ class LocalService:
         return str(params.get("db_path") or (self.home.data_dir / "tokens.db"))
 
     def _install_policy(self, security) -> InstallPolicy:
-        store = LocalTokenStore(self._token_db())
+        store = LocalTokenStore(self.token_db())
         try:
             install_id = store.install_for_digest(security.auth.credential_id)
         finally:
@@ -1756,6 +2065,7 @@ class LocalService:
             policy,
             executor=self._recall_executor,
             profile_executor=self._profile_recall_executor,
+            summary_executor=self._summary_recall_executor,
             bind_collective=getattr(server, "bind_request_collective", None),
             scene_backend=scene_backend,
             classify_task_document=getattr(server, "classify_task_document", None),
@@ -1898,7 +2208,7 @@ class LocalService:
             return False
         from jiuwen_memory_entry.local.portal_agents import is_operator
 
-        if is_operator(security, self._token_db()):
+        if is_operator(security, self.token_db()):
             return True
         return self.is_connected_swarm(security)
 
@@ -1936,12 +2246,28 @@ class LocalService:
             authorize=self._authorize_model_configuration,
         )
 
-    def _bind(self, server: HttpServer):
-        httpd = _BoundedThreadingHTTPServer(
-            ("127.0.0.1", self._port), server.handler_cls()
-        )
+    def bind_server(self, server: HttpServer):
+        port = self._port or self._preferred_port
+        try:
+            httpd = _BoundedThreadingHTTPServer(
+                ("127.0.0.1", port), server.handler_cls()
+            )
+        except OSError as exc:
+            if port == 0:
+                raise
+            logger.warning(
+                "cannot bind preferred local port %s (%s); selecting a new port", port, exc,
+            )
+            httpd = _BoundedThreadingHTTPServer(
+                ("127.0.0.1", 0), server.handler_cls()
+            )
         httpd.daemon_threads = True
         self._port = httpd.server_address[1]
+        self._preferred_port = self._port
+        try:
+            write_preferred_port(self.home, self._port)
+        except OSError as exc:
+            logger.warning("cannot record preferred local port %s: %s", self._port, exc)
         return httpd
 
     def _publish(self) -> None:
@@ -2035,7 +2361,7 @@ class LocalService:
             while not self._stop.is_set():
                 server = self._assemble()
                 self._server = server
-                httpd = self._bind(server)
+                httpd = self.bind_server(server)
                 self._httpd = httpd
                 self._publish()
                 try:
@@ -2054,6 +2380,7 @@ class LocalService:
                 self._reload_generation = self._reload_requested
                 self._recall_executor = RecallExecutor()
                 self._profile_recall_executor = RecallExecutor(max_workers=2)
+                self._summary_recall_executor = RecallExecutor(max_workers=2)
                 self._start_recovery()
                 self._start_sync_scheduler()
                 self._start_scan_scheduler()
@@ -2062,6 +2389,7 @@ class LocalService:
                 finally:
                     self._close_cycle(httpd, server)
         finally:
+            self._close_portal_imports()
             self._scan_proc = None
             discovery.clear_discovery(self.home, nonce=self.nonce)
             self._portal_sessions.close()
@@ -2256,12 +2584,16 @@ class LocalService:
         self._stop_recovery()
         self._stop_sync_scheduler()
         self._stop_scan_scheduler()
+        self._close_portal_imports()
         if self._recall_executor is not None:
             self._recall_executor.close()
             self._recall_executor = None
         if self._profile_recall_executor is not None:
             self._profile_recall_executor.close()
             self._profile_recall_executor = None
+        if self._summary_recall_executor is not None:
+            self._summary_recall_executor.close()
+            self._summary_recall_executor = None
         if self._turns is not None:
             self._turns.close()
             self._turns = None

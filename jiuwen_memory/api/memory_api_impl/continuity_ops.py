@@ -195,24 +195,19 @@ class _ContinuityConnectorPolicy:
 
 class ContinuityOpsMixin:
     def _source_available(self, scope, connector) -> bool:
-        """A connector's source is available only if enabled AND not quarantined."""
+        """A marked source is available only when continuity can verify its governance."""
         if not connector:
             return True
         if scope is None:
             # Merged results without a trusted per-item Scope cannot be checked against
             # scope-local quarantine state; never infer it from user metadata.
             return False
-        enabled = self._continuity_connectors.get(connector, {}).get(
-            "enabled", connector in self._continuity_connectors
-        )
-        if not enabled:
+        configured = self._continuity_connectors.get(connector)
+        if configured is not None and not configured.get("enabled", True):
             return False
-        if (
-            self._continuity is not None
-            and self._continuity.source_quarantine(scope, connector) is not None
-        ):
+        if self._continuity is None:
             return False
-        return True
+        return self._continuity.source_quarantine(scope, connector) is None
 
     def _guard_continuity_snapshot(self, unit, security):
         """Recheck explicit dependencies on every public snapshot read, even if disabled."""
@@ -592,6 +587,10 @@ class ContinuityOpsMixin:
                     raise ValidationError(
                         "idempotency_key must equal the continuity event key"
                     )
+                source_app = configured.get("source_app")
+                write_metadata = dict(item.system_metadata or {})
+                if isinstance(source_app, str) and source_app.strip():
+                    write_metadata["source_app"] = source_app.strip()
             except AgentMemoryError as exc:
                 rejected.append((index, exc, expected_key))
                 if stop_on_error:
@@ -626,6 +625,7 @@ class ContinuityOpsMixin:
                         claimed_author=continuity.claimed_author,
                         duty_ids=duty_ids,
                     ),
+                    "system_metadata": write_metadata,
                     "request_fingerprint": fingerprint(
                         {
                             "content": item.content,
@@ -793,7 +793,7 @@ class ContinuityOpsMixin:
             item = entry["item"]
             target = item.scope
             # 与单条 _role_writer 一致：接续写入固定 infer/middle=false。
-            merged = {**(write.metadata or {}), **(item.system_metadata or {}),
+            merged = {**(write.metadata or {}), **entry["system_metadata"],
                       "infer": "false", "middle": "false"}
             items.append(
                 BatchWriteItem(
@@ -889,6 +889,10 @@ class ContinuityOpsMixin:
             or scope.space not in configured.get("projects", [])
         ):
             raise PermissionDeniedError("add")
+        source_app = configured.get("source_app")
+        write_metadata = dict(system_metadata or {})
+        if isinstance(source_app, str) and source_app.strip():
+            write_metadata["source_app"] = source_app.strip()
         read = self._role_reader(security, scope)
         # 经验条目的适用职责只以 `duty:<id>` 标签承载（ContinuityWrite 无独立字段），
         # 这里必须还原回事件，否则视图里经验条目的 duties 永远为空。
@@ -933,7 +937,7 @@ class ContinuityOpsMixin:
             self._role_writer(
                 scope, security, event_time=event_time, tags=tags,
                 source_ref=continuity.source_locator or "",
-                source=source, assets=assets, system_metadata=system_metadata,
+                source=source, assets=assets, system_metadata=write_metadata,
                 user_metadata=user_metadata, occurred_at=occurred_at,
                 document_memory_class=document_memory_class,
             ),

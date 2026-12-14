@@ -569,6 +569,7 @@ def step_connector(home: MemoryHome, install: Installation) -> None:
             "actor": scope,
             "projects": [install.project],
             "enabled": True,
+            "source_app": install.host,
         }
         _write_settings(home, settings)
 
@@ -1102,7 +1103,12 @@ def disconnect(home: MemoryHome, install_id: str) -> list[EntryRef]:
     if install is None:
         raise ValidationError(f"unknown install: {install_id}")
     with lock_instances(home, covered_instances(install)):
-        return _disconnect_locked(home, install_id)
+        with file_lock(
+            home.installs_dir / install_id / "sync.lock",
+            timeout=0,
+            conflict_message="an import or sync is running for this Agent",
+        ):
+            return _disconnect_locked(home, install_id)
 
 
 def _disconnect_locked(home: MemoryHome, install_id: str) -> list[EntryRef]:

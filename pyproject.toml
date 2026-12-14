@@ -32,7 +32,7 @@ dev = [
     "argon2-cffi>=23.1",
     "webauthn>=2.7,<3",
     "regex>=2024.11.6",
-    # 测试套件自身消费的三个未声明依赖（test_outbound_ssl / test_multimodal_adapter /
+    # 测试套件自身消费的未声明依赖（test_outbound_ssl / test_multimodal_adapter /
     # test_middle_e2e_real_llm），缺失会让 pytest 卡在 collection error。
     "httpx>=0.27,<1",
     "requests>=2.31",
@@ -118,6 +118,7 @@ dev = [
     "httpx>=0.27,<1",
     "requests>=2.31",
     "python-dotenv>=1.0",
+    "watchdog>=4.0",
 ]
 
 [[tool.uv.index]]
@@ -136,11 +137,12 @@ exclude = [
     # 旧的 HTTP/CLI 与 MCP 入口不随根 wheel 分发（本地服务使用 jiuwen_memory_entry.local）。
     "jiuwen_memory_entry.cli*",
     "jiuwen_memory_entry.mcp_server*",
-    # MindVault SDK 通过其目录内的 pyproject 独立分发，避免两个 wheel 拥有相同文件。
+    # memoryVault 通过其目录内的 pyproject 独立分发，避免两个 wheel 拥有相同文件。
     "jiuwen_memory_adapter.agent_security*",
 ]
 
 [tool.setuptools.package-data]
+"jiuwen_memory.construction" = ["prompts.yaml"]
 "jiuwen_memory_adapter.continuity" = ["skills/*/SKILL.md"]
 "jiuwen_memory_entry.portal" = [
     "index.html", "video.js", "video.css", "video-preview.js", "assets/agent-*.png", "assets/agent-logos-NOTICE.txt",
@@ -148,6 +150,7 @@ exclude = [
     "task_memory.js", "task_memory.css",
 ]
 "jiuwen_memory_entry.local" = ["service_template.yaml"]
+"jiuwen_memory_adapter.jiuwenswarm" = ["extension.yaml", "frontend/*.html", "frontend/*.css", "frontend/*.js"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
