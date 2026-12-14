@@ -142,7 +142,7 @@ def repair_hermes_skill(profile: str, *, apply: bool = False) -> SkillRepair:
     """Inspect a changed, managed Hermes skill. Only explicit repair may replace it."""
     from jiuwen_memory_entry.local.hosts.hermes import hermes_home
 
-    if type(apply) is not bool:
+    if not isinstance(apply, bool):
         raise SkillConfigConflict("apply must be a boolean")
     if (not isinstance(profile, str) or not re.fullmatch(r"[\w.-]*", profile)
             or profile.endswith(".")):
@@ -208,18 +208,27 @@ def _check_repair_target(skill: Path, home: Path, root: Path) -> tuple[bytes, di
         if not path.is_file() or path.resolve() != root / path.relative_to(home):
             raise SkillConfigConflict("expected a managed Hermes skill and its original manifest")
     manifest = _read_manifest(manifest_path)
+    invalid = "cannot repair an unmanaged or shared Hermes skill"
+    version = manifest.get("schema_version")
+    # JSON true and 1.0 compare equal to 1, but neither is an integer version.
+    if not isinstance(version, int) or isinstance(version, bool) or version != 1:
+        raise SkillConfigConflict(invalid)
+
     owners = manifest.get("install_ids")
+    if not isinstance(owners, list) or len(owners) != 1:
+        raise SkillConfigConflict(invalid)
+    if not isinstance(owners[0], str) or not re.fullmatch(r"hermes-[0-9a-f]{16}", owners[0]):
+        raise SkillConfigConflict(invalid)
+
     digest = manifest.get("content_digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise SkillConfigConflict(invalid)
+
     directories = manifest.get("created_dirs")
-    if (
-        type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1
-        or not isinstance(owners, list) or len(owners) != 1
-        or not isinstance(owners[0], str) or not re.fullmatch(r"hermes-[0-9a-f]{16}", owners[0])
-        or not isinstance(directories, list)
-        or any(not isinstance(d, str) or Path(d) not in skill.parents for d in directories)
-        or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
-    ):
-        raise SkillConfigConflict("cannot repair an unmanaged or shared Hermes skill")
+    if not isinstance(directories, list):
+        raise SkillConfigConflict(invalid)
+    if any(not isinstance(d, str) or Path(d) not in skill.parents for d in directories):
+        raise SkillConfigConflict(invalid)
     return skill.read_bytes(), manifest
 
 

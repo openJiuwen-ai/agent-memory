@@ -426,8 +426,6 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
 
 
 def test_hermes_reconnect_after_explicit_skill_repair(tmp_path, monkeypatch):
-    from jiuwen_memory_entry.local import cli
-
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))

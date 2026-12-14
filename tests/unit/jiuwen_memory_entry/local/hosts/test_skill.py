@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -243,19 +245,21 @@ def test_repair_restores_local_bytes_if_manifest_write_fails(tmp_path, monkeypat
 
 @pytest.mark.parametrize("flag", ["--a", "--ap", "--app", "--appl"])
 def test_abbreviated_apply_never_changes_a_skill(tmp_path, monkeypatch, flag):
-    from jiuwen_memory_entry.local import cli
-
     monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
     path = MemorySkillWriter.merge(_install("hermes-1234567890abcdef", "hermes"))[0].path
     path.write_bytes(b"local edit")
-    with pytest.raises(SystemExit) as caught:
-        cli.main(["repair-skill", "hermes", flag])
-    assert caught.value.code == 2
+    result = subprocess.run(
+        [sys.executable, "-m", "jiuwen_memory_entry.local.cli", "repair-skill", "hermes", flag],
+        capture_output=True, check=False, timeout=30,
+    )
+    assert result.returncode == 2, result.stderr
+    assert flag.encode() in result.stderr
     assert path.read_bytes() == b"local edit"
 
 
 @pytest.mark.parametrize("patch", [
-    {"schema_version": True}, {"schema_version": 1.0}, {"install_ids": ["codex-1"]},
+    {"schema_version": True}, {"schema_version": 1.0}, {"schema_version": 2},
+    {"install_ids": []}, {"install_ids": [1]}, {"install_ids": ["codex-1"]},
     {"created_dirs": None}, {"created_dirs": [123]}, {"created_dirs": ["unrelated"]},
 ])
 def test_invalid_receipt_does_not_authorize_write(tmp_path, monkeypatch, patch):
