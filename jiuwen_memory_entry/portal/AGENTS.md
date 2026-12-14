@@ -4,7 +4,7 @@
 
 ## 模块地图
 
-- `index.html`：记忆管理页面、文本操作与普通 LLM 设置。
+- `index.html`：记忆管理页面、文本操作与普通 LLM 设置。画像标签仅展示接口返回的可选关键词。
 - `sessions.py`：一次性授权兑换、会话查找及 iframe 策略。
 - `requests.py`：浏览器可调用的公共 MemoryAPI 子集。
 - `task_memory.py` / `task_memory.js` / `task_memory.css`：任务记忆只读查询、页面及样式。

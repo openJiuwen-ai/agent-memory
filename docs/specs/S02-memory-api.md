@@ -1354,7 +1354,7 @@ def read_md_file(
 
 `user_profile.md` 使用 `whole_document=True` 读取。Context 使用明确的本人
 `Scope(org, space, user)`，行范围和 Context 扩展须留空。返回 `{"body": ..., "revision": ...}`，
-未生成时两个字段均为空。该路径不经块索引。
+未生成时两个字段均为空。有效的末行关键词注释从正文中分离，作为可选字段 `keywords` 返回，词间以 ` | ` 分隔。该路径不经块索引。
 
 普通文件读改的 `md_filename` 仅接受非空 basename；`coords.project` 和团队键仅接受
 单个路径分量。拒绝 `.`、`..`、路径分隔符、盘符及控制字符，非法输入返回 `ValidationError`，

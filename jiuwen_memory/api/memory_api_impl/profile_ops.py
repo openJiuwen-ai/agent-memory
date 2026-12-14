@@ -300,7 +300,11 @@ class ProfileOpsMixin:
         access = self._profile_storage_access(security)
         body, revision = self._require_profile().read(scope, access)
         self._log(security.auth.actor, "summary", target_scope=scope)
-        return {"body": body, "revision": revision}
+        body, keywords = profile_document.split_keywords(body)
+        result = {"body": body, "revision": revision}
+        if keywords:
+            result["keywords"] = keywords
+        return result
 
     def _read_long_term_summary(
         self, scope: Scope, documents: tuple[str, ...], *, security: RequestSecurityContext,
@@ -387,7 +391,9 @@ class ProfileOpsMixin:
 
         path = summary.summary(
             scope, authorized, check_cancelled, access, groups,
-            authorize_read=lambda unit: self._can_read_summary_input(unit, security),
+            authorize_read=lambda unit: self._can_read_summary_input(
+                unit, security, consolidation_owner=scope,
+            ),
             on_publish=record_profile,
         )
         self._log(security.auth.actor, "summary", target_scope=scope)

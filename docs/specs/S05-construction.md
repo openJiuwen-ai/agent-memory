@@ -670,6 +670,9 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 `{target, params}` 内联配置。未配置时通过同一 Producer 选择 `llm` 实现，继续使用
 `globals.memory_consolidation.llm`。显式选择 `llm` 策略时可在该组件的 `params.llm`
 指定模型，默认引用 `llm.default`。
+
+非默认项目日记与长期记忆可参与个人画像。本人项目和团队非日记条目可复用个人巩固授权，保留逐条读取检查，排除明确标记为其他作者的材料。群体日记不参与个人画像。无新增证据时仅尝试重排，无效结果保留原画像和游标。
+
 - `CONSOLIDATE` — 冲突消解（近重复融合/矛盾标记失效）
 - `EXPERIENCE_CONSOLIDATE` — 专用经验整理与技能归纳，仅接受经验条目且要求 Curator
 - `CONFLICT_CONSOLIDATE` — Schema 属性记忆的簇内冲突巩固（需注入 `ConflictConsolidator`，未注入空跑）
