@@ -158,7 +158,7 @@ supported property fact.
           "value": "In 2023-02 (next month from 2023-01-20), Jon plans to perform at a festival",
           "time": "2023-02",
           "operation": "set",
-          "source_unit_ids": ["unit-id-from-input"]
+          "source_unit_ids": ["u1"]
         }
       ]
     }
@@ -454,7 +454,8 @@ Issue categories:
 Rules:
 - Emit one group per problem type. Memories with the same problem share one group.
 - A group may contain more than two memories.
-- Use only memory ids that appear in the cluster; never invent ids.
+- Copy the short ids shown as memory_id=memN into memory_ids and value_hints.
+- Return an empty issue_groups list when there are no issues.
 - Do not use real-world knowledge to decide which value is correct.
 - When uncertain: if the values are alternative answers to the same question (mutually
   exclusive), use "conflict"; the action planner is instructed not to archive when times are
@@ -508,7 +509,8 @@ Action semantics:
 
 ## General
 - Prefer the least destructive action. Never drop a unique name, date, place, or detail.
-- Every unit_id, source_unit_ids entry, and evidence_unit_ids entry must be an id shown below.
+- Use only the short ids shown as memory_id=memN in this group's Memories section for
+  unit_id, source_unit_ids, and evidence_unit_ids.
 - Return an empty actions list when no change is justified.
 - Output only JSON, no Markdown, no commentary.
 

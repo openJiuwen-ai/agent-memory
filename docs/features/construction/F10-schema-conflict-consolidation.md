@@ -6,8 +6,8 @@
 |---|---|
 | 日期 | 2026-10-27 |
 | 影响范围 | `jiuwen_memory/construction/`（`evolver.py`、`evolver_impl/conflict_consolidator.py`、`evolver_impl/orchestrating_evolver.py`、`evolver_impl/schema_orchestrating_evolver.py`、`extractor_impl/entity_schema_extractor.py`、`schema_prompts.py`）、`jiuwen_memory/api/memory_api_impl/local_support.py`；`docs/specs/S02-memory-api.md`、`docs/specs/S05-construction.md`、`docs/specs/S08-config.md`；`jiuwen_memory/construction/AGENTS.md` |
-| 测试基线 | 新增 22 例（`test_conflict_consolidator.py` 18 例、`test_evolver_dedup.py` 新增 4 例）；`pytest tests/unit/construction` → 1142 passed |
-| Refs | —（issue 号待补） |
+| 测试基线 | 构建层单测门禁：1652 passed、1 skipped；原始实现另含 `test_conflict_consolidator.py` 与 `test_evolver_dedup.py` 的专项回归 |
+| Refs | #408 |
 
 ## 背景
 
@@ -48,10 +48,10 @@ seed（property + ACTIVE）
 | 聚类 | seed 命中的 `(实体, 属性)` 键 | 只展开 seed 命中的键 | 簇 | — | 否 |
 | 簇过滤 | 簇 | 成员数 ≥ `conflict_consolidate_min_cluster_size` | 保留簇 | 不足 → 直接跳过 | 否 |
 | settled 检查 | 簇 | 全员带 `consolidation_done_at` | 待处理簇 | — | 否 |
-| 确定性去重 | 簇内成员 | 归一化 content 相同 | 保留最新、其余退役 | 不依赖 LLM 是否成功 | 退役项不打标 |
-| 关系检测 | 簇上下文 | 合法 JSON、id 属于该簇 | issue groups | 异常/不可解析 → 放弃该簇 LLM 动作 | 否 |
-| 动作规划 | 每个 issue group | 合法 JSON、同簇 id、merge ≥2 源 | actions | 异常/不可解析 → 放弃该簇 LLM 动作 | 否 |
-| 应用计划 | actions | 四类动作 + 字段校验 | 产物、退役集 | 非法动作跳过 | — |
+| 确定性去重 | 簇内成员 | 归一化 content 相同 | 保留最新、其余待退役 | 若 LLM 失败且退役后剩余成员全部有旧完成标记，则暂缓退役 | 退役项不打标 |
+| 关系检测 | 簇上下文 | 合法 JSON、引用本簇展示的短号 | issue groups | 异常或必需引用无效 → 放弃该簇 LLM 动作 | 否 |
+| 动作规划 | 每个 issue group | 合法 JSON、引用当前组展示的短号、merge ≥2 源 | actions | 异常或必需引用无效 → 放弃该簇 LLM 动作 | 否 |
+| 应用计划 | actions | 四类动作 + 必填字段校验 | 产物、退役集 | 无效动作放弃该簇计划；已退役对象不得重复处理 | — |
 | 落盘与标记 | 产物、退役集、标记集 | 经 IndexBuilder | 见下方顺序 | 不回滚（非事务） | 成功处理后 |
 
 持久化顺序（不可交换）：
@@ -95,11 +95,13 @@ seed 命中的实体，且只有 `(实体, 属性)` 键被 seed 命中的簇参�
 - 第一段把一个簇切成 issue group，类型为
   `conflict / duplicate / near_duplicate / complementary`；
 - 第二段对每个 group 产出 `create / merge / update / archive` 四类动作；
-- 两段均 `temperature=0`，只输出 JSON；group 的 `memory_ids` 与动作引用的 unit id
-  必须属于该簇，越界 id 丢弃；动作缺 content 或缺证据时跳过；
+- 两段均 `temperature=0`，只输出 JSON。关系检测的 `memory_ids` 引用全簇 `memN`，
+  动作的目标、来源与证据必须全部在当前 issue group 的 Prompt 中。解析失败的必需引用
+  不可过滤成空结果或部分结果，否则可能漏处理冲突、替换错误目标或丢失证据；
 - `merge` 要求至少两个源；`archive` 只退役目标；`update` 生成新版本并让旧版退役；
+- 产物从动作的首条有效证据、首个合并来源或更新目标继承来源与元数据，避免带入该组之外的血缘；
 - 任一段 LLM 调用异常或解析失败，该簇的 LLM 动作整体放弃且**不打完成标记**，由下一次
-  调用重试；确定性去重（见算法流程）不受影响，仍会落盘。不引入进程内重试——失败代价是
+  调用重试；确定性去重仅在退役会让失败簇因旧标记被跳过时暂缓。不引入进程内重试，失败代价是
   一轮全簇重算，重试逻辑交给调用方。
 
 关系检测的判据与属性基数绑定，而不是与时间差绑定：
@@ -181,15 +183,15 @@ unsettled；外部修正记忆（`update`）同样触发重审。因此该形态
 
 ### 单元测试
 
-- `tests/unit/construction/test_conflict_consolidator.py`（18 例）：两维聚类无重叠、
-  seed 范围不外溢、单条簇过滤、确定性去重、关系检测与动作规划解析、越界 id 丢弃、
-  LLM 解析失败时计划为空、settled 簇跳过、退化取数、混用时区排序、产物清空派生字段与
-  幂等标记、跨 issue group 已退役目标不重复处理。
-- `tests/unit/construction/test_evolver_dedup.py`（23 例，其中 4 例覆盖巩固落盘）：
+- `tests/unit/construction/test_conflict_consolidator.py`：两维聚类无重叠、
+  seed 范围不外溢、单条簇过滤、确定性去重、关系或动作引用越界时整簇计划失败、
+  LLM 解析失败时不提交该簇的模型动作且保留重试资格、settled 簇跳过、退化取数、混用时区排序、产物清空派生字段与
+  幂等标记、跨 issue group 已退役目标不重复处理、失败后保留未标记成员以便重试。
+- `tests/unit/construction/test_evolver_dedup.py`：
   产物经 IndexBuilder 落盘（替身只写正排，不覆盖派生索引）、被退役 seed 不打标、
-  计划为空（失败簇）不打标、本轮展开拉入的非 seed 成员也打标。
-- 命令与结果：`.venv/bin/python -m pytest tests/unit/construction -o addopts=-ra -q`
-  → 1142 passed。
+  失败簇不退役越组目标也不打标、重试成功后正常退役与打标、非 seed 成员也打标。
+- 命令与结果：`.venv/bin/pytest -o addopts= -q -m unit tests/unit/construction`
+  → 1652 passed, 1 skipped。
 
 ### 评测
 

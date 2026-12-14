@@ -45,7 +45,7 @@ def test_sdk_team_sharing_isolation_edit_and_watchdog(tmp_path, monkeypatch):
         segment = json.loads(messages[1].content)["source_segments"][-1]
         is_daily = "milestone" in segment["text"]
         destination = "project" if is_daily else "team"
-        if segment["id"] == "agent-lesson":
+        if segment["text"] == "Verify rollback snapshots before a release":
             destination = "agent"
         return json.dumps([{
             "content": segment["text"], "kind": "daily" if is_daily else "experience",

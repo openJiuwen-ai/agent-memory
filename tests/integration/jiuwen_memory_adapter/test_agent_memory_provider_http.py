@@ -599,9 +599,15 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
         return json.dumps([
             {
                 "source_id": segment["id"],
-                "kind": "daily" if segment["id"] == "daily" else "experience",
-                "destination": {"daily": "project", "tool": "team"}.get(
-                    segment["id"], segment["id"],
+                "kind": "daily" if segment["text"].startswith("Rollback drill") else "experience",
+                "destination": {
+                    "ocean architecture": "team",
+                    "ocean project uses sqlite": "project",
+                    "Verify rollback snapshots": "agent",
+                    "Verify dated backups": "agent",
+                }.get(
+                    segment["text"],
+                    "project" if segment["text"].startswith("Rollback drill") else "team",
                 ),
                 "evidence": segment["text"], "content": segment["text"],
             }

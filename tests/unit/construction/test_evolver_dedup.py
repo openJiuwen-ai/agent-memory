@@ -725,6 +725,42 @@ class TestConflictConsolidateApply:
         assert not stored.system_metadata.get("consolidation_done_at")
 
     @staticmethod
+    def test_invalid_group_action_leaves_stored_units_active_and_retryable():
+        stores = _create_stores()
+        kv = stores["kv"]
+        embedder = _HashEmbedder()
+        units = [
+            _schema_property("one", "A"),
+            _schema_property("two", "B"),
+            _schema_property("three", "C"),
+        ]
+        for unit in units:
+            _index_unit(unit, kv, stores["vector"], embedder)
+        relations = '{"issue_groups":[{"issue_type":"conflict","memory_ids":["mem1","mem2"]}]}'
+        llm = _MockLLM([
+            relations,
+            '{"actions":[{"type":"archive","unit_id":"mem3"}]}',
+            relations,
+            '{"actions":[{"type":"archive","unit_id":"mem1"}]}',
+        ])
+        evolver = _make_evolver(
+            kv, stores["vector"], embedder, llm,
+            conflict_consolidator=ConflictConsolidator(kv=kv, llm=llm),
+        )
+
+        failed = evolver.evolve(units, EvolveMode.CONFLICT_CONSOLIDATE)
+
+        assert not failed.superseded_ids
+        for unit in load_units(kv, _DEFAULT_SCOPE, [u.id for u in units]):
+            assert unit.lifecycle is LifecycleState.ACTIVE
+            assert "consolidation_done_at" not in unit.system_metadata
+        retried = evolver.evolve(units, EvolveMode.CONFLICT_CONSOLIDATE)
+        assert retried.superseded_ids == ["one"]
+        assert len(llm.messages) == 4
+        for unit in load_units(kv, _DEFAULT_SCOPE, ["two", "three"]):
+            assert unit.system_metadata["consolidation_done_at"]
+
+    @staticmethod
     def test_expanded_cluster_member_is_marked():
         """簇内被展开拉入、但不在 seeds 里的老成员也要打标记，否则簇永不 settled。"""
         stores = _create_stores()
@@ -2228,8 +2264,8 @@ def test_single_agent_memory_classes_isolated_in_batch_dedup(
         preferred_pipeline=RetrievalPipeline.RECALL_GET_RANK,
     )
     extractor = DocumentFactExtractor(llm=_MockLLM(responses=[
-        response("src-1", [first_class, second_class, "user_profile", first_class]),
-        response("src-2", ["daily_memory", "long_term_memory"]),
+        response("1", [first_class, second_class, "user_profile", first_class]),
+        response("1", ["daily_memory", "long_term_memory"]),
     ]))
     llm = _MockLLM(responses=[])
     dedup = ProjectTeamDedup(manager, _ConstEmbedder(), min_similarity=0.5, tier_filter=False)

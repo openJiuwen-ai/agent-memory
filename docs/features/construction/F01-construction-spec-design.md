@@ -4,10 +4,10 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-11-28 |
+| 日期 | 2026-12-11 |
 | 影响范围 | jiuwen_memory/construction/（七个算子 + 实现包）、docs/specs/S05-construction.md、jiuwen_memory/construction/AGENTS.md |
-| 测试基线 | tests/unit/construction/（1702 passed，含 test_classifier.py / test_llm_router.py / test_extractor.py / test_evolver_dedup.py / test_evolver_appraiser.py 及日期/标题回归） |
-| Refs | #328 |
+| 测试基线 | `pytest tests/unit/construction -q` 全量通过（1 skipped） |
+| Refs | #328、#408 |
 
 > 本文是构建层的特性文档（features）——记来龙去脉与决策取舍 + 各算子实现的落地规约。接口契约见 [`docs/specs/S05-construction.md`](../../specs/S05-construction.md)；当前实现地图见 [`jiuwen_memory/construction/AGENTS.md`](../../../jiuwen_memory/construction/AGENTS.md)。
 
@@ -188,14 +188,23 @@
 
 ## 普通构建算子的模型可见短引用
 
-Issue #328 只调整普通分类、LLM 路由、普通 LLM 抽取和普通去重四条路径。长 UUID 仍是
-存储、Scope、`source_ref`、`provenance` 和公开 API 的真实身份；模型只在当前 LLM 调用
-内看到短引用。
+Issue #328 首次统一普通分类、路由、普通 LLM 抽取和普通去重的模型可见引用；Issue #408
+进一步补齐 Agent/Document Fact、Team、Entity Schema 与 Conflict Consolidator。长 UUID
+仍是存储、Scope、`source_ref`、`provenance` 和公开 API 的真实身份；模型只在当前 LLM
+调用内看到短引用。
 
-- 分类、路由和普通抽取使用批内整数 `1..N`。消息标记、system prompt 示例和响应协议
-  都使用整数，解析端只在该批来源表中还原真实 ID；布尔值、零、越界和真实 UUID 不按顺序
-  猜测。使用自有 prompt/响应协议的抽取子类通过 `BATCH_SOURCE_REFERENCES = False`
-  显式保持原协议，避免基类按具体类名分支。
+- `construction.common.build_prompt_id_map(ids_or_units, prefix="")` 是真实 ID 与 prompt
+  短引用的唯一双向映射入口；`resolve_prompt_id(raw, prompt_to_id)` 统一处理整数、空白、
+  `[ID: ...]` 外壳并还原真实 ID。两个函数不进入存储对象，不改变正文或证据。
+- 普通抽取、Agent、Document Fact 与 Team 使用批内序号 `1..N`。展示和解析共用一份来源表。
+  前三条路径在子批切分前隔离空白与重复来源 ID，避免后续按真实 ID 组装时串用来源元数据。
+  它们的事实抽取在“单来源、正整数越界”时回退到唯一来源，并标记
+  `source_id_inferred=true`；多来源、Team 和对话动作不使用此回退。
+- 分类和路由允许空或重复内部 ID，因此继续使用 `batch_source_table()` 的位置映射；这是
+  与 UUID 反向映射不同的使用场景，不强行套用唯一 ID 约束。
+- Entity Schema 使用 `u1..uN`，只在模型响应规范化时解析一次，后续时间与血缘使用真实 ID。
+  Conflict Consolidator 使用 `mem1..memN`；动作阶段只允许引用本问题组实际展示的成员。
+  两者均通过上述公共函数生成和解析。
 - 普通去重的候选使用 `cN`，已有记忆使用 `eN`。单条与批量 prompt 都只展示这些句柄；
   批量 prompt 的 `eN` 在整次调用内唯一，每个候选只解析自己块内出现的命中编号，防止
   跨候选误改。
@@ -211,26 +220,22 @@ UUID 易出错，抄错一位轻则绑定失败整批丢候选，重则静默绑
 
 - 放进通用 LLM 插件做全局替换：替换无法区分「模型可见文本」与「正文、证据、用户
   内容」，会把正文与证据里的 UUID 一起改写，破坏 provenance、证据摘要校验和审计；
-  插件层也没有批内来源表，无法在解析端校验引用归属。因此短引用由各算子在拼 prompt
-  时生成、解析时还原，序号表、序号校验（`[1-9]\d*`）与 `[ID: ...]` 去壳集中在
-  `construction/common.py`（`batch_source_table` / `is_ordinal_reference` /
-  `strip_batch_reference_shell`），各算子不得复刻。
+  插件层也没有批内来源表，无法在解析端校验引用归属。因此短引用由构建算子在拼 prompt
+  时生成、解析时还原；正反向映射、宽容解析、序号校验（`[1-9]\d*`）与 `[ID: ...]`
+  去壳集中在 `construction/common.py`，各算子不得复刻。
 - 去重沿用每候选独立的 `e1..eN` 编号：批量去重中每个候选的第一条命中都会是
   「第 1 条」，独立编号让模型无法区分「c1 的 e1」与「c2 的 e1」，会把 update /
   supersede 指到别的候选块。批量 prompt 因此使用整次调用唯一的 `eN` 全局表，而每个
   候选只解析自己块内的编号；单条去重路径保持候选内 `eN`。
 
-**仍在发真实 UUID 的路径**（本 issue 不改，接入时各自评估）：
+**仍未按本协议收敛的路径**（接入时各自评估）：
 
-- `agent_llm` 及其子类 `document_fact` / `team_llm`：`BATCH_SOURCE_REFERENCES = False`
-  保持 `[ID: uuid]` 原协议。
 - `dynamic_llm`：prompt 由 PromptRegistry 配置，协议随配置内容而定。
-- `entity_schema` 抽取：`[unit_id={unit.id}]`。
 - `llm_abstractor`：`[ID: {u.id}]`。
 
-验证覆盖 `test_classifier.py`、`test_llm_router.py`、`test_extractor.py` 及其日期/标题
-回归、`test_evolver_dedup.py` 和 `test_evolver_appraiser.py`。分类、路由和抽取都断言
-prompt 不含真实单元 ID，布尔、零、前导零、真实 UUID 与越界引用不会绑定来源，且拒绝
-原因回显模型返回的原始引用并区分「序号协议违规」与「越界」；序号校验放宽成 `\d+` 时
-这些用例会失败。批量去重断言不会把其他候选的 `eN` 解析为修改目标，且去重夹具的真实
-单元 ID 不使用 `eN`/`cN` 形式，旧协议（模型返回真实 ID）无法通过。
+验证覆盖 `test_common.py`、`test_classifier.py`、`test_llm_router.py`、`test_extractor.py`、
+`test_agent_llm_extractor.py`、`test_team_llm_extractor.py`、`test_dialogue_message_roles_construction.py`、
+`test_deterministic_llm_prompt_ids.py`、`test_conflict_consolidator.py` 与
+`test_entity_schema_extension.py`。测试断言公开映射的默认/`u`/`mem` 前缀、int/空白/
+`[ID: ...]` 解析、单块多行回退、Agent/Team prompt 与 payload 不含真实 UUID、Entity 示例为
+`u1`，混合无效来源隔离、单来源回退继承路径与 Conflict 整簇失败语义，并保留 `memN` 协议。
