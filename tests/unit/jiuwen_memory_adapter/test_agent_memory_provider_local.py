@@ -47,6 +47,37 @@ def _client():
     return client
 
 
+@pytest.mark.parametrize("verb", ["read_md_file", "edit_md_file"])
+@pytest.mark.parametrize(("filename", "project", "expected"), [
+    ("MEMORY.md", None, "installed-project"),
+    ("MEMORY.md", "", ""),
+    ("MEMORY.md", "explicit-project", "explicit-project"),
+    ("USER.md", None, ""),
+])
+def test_local_memory_document_defaults_to_installed_project(
+    monkeypatch, filename, project, expected, verb,
+):
+    client = _client()
+    client._project = "installed-project"
+    post = AsyncMock(return_value=[])
+    monkeypatch.setattr(client, "_post_verb", post)
+    provider = AgentMemoryMemoryProvider(connection="local", install_id="swarm-1")
+    provider._client = client
+    provider._initialized = True
+    args = {"md_filename": filename}
+    if project is not None:
+        args["project"] = project
+    if verb == "edit_md_file":
+        args.update(old_text="old", new_text="new")
+
+    result = asyncio.run(provider.handle_tool_call(f"agent_memory_{verb}", args))
+
+    assert json.loads(result)["success"], result
+    called_verb, payload = post.call_args.args
+    assert called_verb == verb
+    assert payload["context"].get("extensions", {}).get("coords", {}).get("project", "") == expected
+
+
 @pytest.mark.parametrize("user,document,initialized", [
     ("swarm-user", True, True),
     ("", True, True),

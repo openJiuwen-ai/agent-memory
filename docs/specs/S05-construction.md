@@ -665,7 +665,7 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 `hashing` 实现，使用 256 维和默认空白分词。该设置仅控制 KV 巩固的聚类向量。切换具名实例时，巩固从现有
 真源重新分页建簇，并先处理未完成的索引修复。
 
-画像文档编排按同一用户选择已授权的增量输入，允许跨项目、团队、Agent 和会话，并负责分批、校验输出和原子发布。目录长期摘要按授权目标归集候选，模型返回单个按价值排序的编号数组，程序按完整 Scope 和 ID 复核来源，以来源正文渲染 Markdown 列表。合并策略通过
+画像文档编排按同一用户选择已授权的增量输入，允许跨项目、团队、Agent 和会话，并负责分批、校验输出和原子发布。目录长期摘要按授权目标归集候选，模型按读者范围逐批合并本轮草稿和记忆，返回 JSON 对象的字符串字段 `summary` 作为完整段落正文。非空摘要按完整 Scope 和 ID 复核全部输入。合并策略通过
 `ProfileMerge.merge(current_profile, new_memories)` 返回完整 Markdown 正文。策略可通过 `needs_refresh(current_profile)` 请求在无新增证据时重排已有正文，采用同一校验和原子发布流程。策略接收的
 材料已经过授权，无须访问存储、任务游标或请求身份。使用
 `globals.memory_consolidation.profile_merge` 引用顶层 `profile_merge` 具名组件，或提供

@@ -69,7 +69,7 @@ recover_forget_context 和抽取前读取历史时，均按写入方真源核对
 | `dreaming.py` | 普通记忆巩固和目录长期摘要的算子与 Producer 契约 |
 | `evolver_impl/memory_consolidation.py` | 默认巩固算子，负责增量分页、持久簇归组、候选判定和条件写回，按完整 Scope 与 ID 定位条目，按归属、共享边界和日记日期分区，独立校验写回条件；通过调用方的执行边界在整轮成功后确认增量进度 |
 | `evolver_impl/user_profile_summary.py` | 按用户范围增量合并画像，校验通过后发布正文和游标 |
-| `evolver_impl/long_term_memory_summary.py` | 默认长期摘要算子，按目标目录选材并渲染，复核来源的完整 Scope 与 ID |
+| `evolver_impl/long_term_memory_summary.py` | 默认长期摘要算子，按目标目录分批综合正文，非空摘要复核全部输入的完整 Scope 与 ID |
 | `evolver_impl/schema_update.py` | Schema source/property 对应、模式动作和提交前修订检查；记忆写入只调用 IndexBuilder，注入 KV 仅用于读取，不保存恢复记录 |
 | `evolver_impl/conflict_consolidator.py` | `CONFLICT_CONSOLIDATE` 的规划器：按 `(schema_entity_id, schema_property_name)` 成簇，两段 LLM 产出无副作用的 `ConsolidatePlan`；不落盘 |
 | `evolver_impl/temporal_validity.py` | UPDATE/SUPERSEDE 的时间护栏纯函数；只以显式 aware `t_message` 排陈述先后，已有 valid-time 区间独立校验 |

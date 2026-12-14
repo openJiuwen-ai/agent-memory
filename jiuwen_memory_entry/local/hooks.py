@@ -69,7 +69,7 @@ class HookScene(Protocol):
 
     async def recall_scene(
         self, api, security, bind_collective, scope, scene, query, *,
-        profile_executor: RecallExecutor, profile_timeout: float,
+        profile_executor: RecallExecutor, summary_executor: RecallExecutor, profile_timeout: float,
     ) -> str:
         ...
 
@@ -232,6 +232,7 @@ class HookService:
         timeout: float = RECALL_TIMEOUT_SECONDS,
         executor: RecallExecutor | None = None,
         profile_executor: RecallExecutor | None = None,
+        summary_executor: RecallExecutor | None = None,
         bind_collective=None,
         scene_backend: HookScene | None = None,
         classify_task_document: Callable[..., str] | None = None,
@@ -244,6 +245,7 @@ class HookService:
         self._timeout = timeout
         self._executor = executor or RecallExecutor()
         self._profile_executor = profile_executor or RecallExecutor(max_workers=2)
+        self._summary_executor = summary_executor or RecallExecutor(max_workers=2)
         self._bind_collective = bind_collective
         self._scene_backend = scene_backend
         self._classify_task_document = classify_task_document
@@ -254,14 +256,18 @@ class HookService:
             raise ValidationError("Hook scenes are not supported by this installation")
         return self._scene_backend
 
-    def bind_swarm_task(self, security, project: str, session_id: str, task_id: str, turn_id: str) -> dict:
+    def bind_swarm_task(
+        self, security, project: str, session_id: str, task_id: str, turn_id: str,
+    ) -> dict:
         """Select one task for this Swarm conversation using the normal task permissions."""
         scope = Scope(org=self._policy.org, space=project)
         connector = self._policy.connector_id
         key = TurnKey(connector, project, session_id, turn_id)
 
         def request(operation, **fields):
-            return self._api.continuity_task(scope, TaskRequest(operation, **fields), security=security)
+            return self._api.continuity_task(
+                scope, TaskRequest(operation, **fields), security=security,
+            )
 
         def active(task):
             binding_ids = []
@@ -311,7 +317,9 @@ class HookService:
                         removed.add(target)
                 if capture_turn:
                     if not self._turns.assign_pending_task(key, task_id, binding_id):
-                        raise ConflictError("turn", message="this turn already started writing memory")
+                        raise ConflictError(
+                            "turn", message="this turn already started writing memory",
+                        )
             except Exception:
                 # The registry commits each task separately. Restore the prior
                 # conversation links before removing a newly created one.
@@ -413,6 +421,7 @@ class HookService:
                     self._api, security, self._bind_collective,
                     scope, request.scene, request.prompt,
                     profile_executor=self._profile_executor,
+                    summary_executor=self._summary_executor,
                     profile_timeout=min(PROFILE_RECALL_TIMEOUT_SECONDS, self._timeout / 2),
                 )),
                 self._timeout,
