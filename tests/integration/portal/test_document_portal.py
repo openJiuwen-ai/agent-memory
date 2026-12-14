@@ -1,6 +1,7 @@
 """Real Markdown/shadow storage, SDK plugin, local browser authentication and HTTP calls."""
 
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -1730,6 +1731,7 @@ def test_default_kv_dreaming_updates_memory_units_without_a_profile(
     from jiuwen_memory.common.type_def import LifecycleState, MemoryTier, MemoryUnit, Segment
     from jiuwen_memory.control.engine import MemoryEngine
     from jiuwen_memory.control.types import MemoryPatch, UpdateMode
+    from jiuwen_memory.storage.store_manager import StoreManager
 
     security = internal_context(build_dev_authenticator())
     owner = security.auth.actor
@@ -1810,6 +1812,18 @@ def test_default_kv_dreaming_updates_memory_units_without_a_profile(
             assert detail["retry_requires_reconciliation"] == "true"
             assert store.get(owner, ["d"])[0].lifecycle is LifecycleState.ARCHIVED
 
+        def repair_key(version):
+            target = ["personal", owner.org, owner.space, owner.user]
+            key = json.dumps([version, target], ensure_ascii=False)
+            digest = hashlib.sha256(key.encode()).hexdigest()
+            return f"/dreaming/consolidation/{digest}/repair"
+
+        kv_store = built_component(StoreManager).kv()
+        v3 = repair_key("clusters-v3")
+        v2 = repair_key("clusters-v2")
+        journal = kv_store.get(owner, v3)
+        assert kv_store.compare_and_swap(owner, v3, journal, None)
+        assert kv_store.compare_and_swap(owner, v2, None, journal)
         repaired = []
 
         def observe_refresh(units):
@@ -1837,7 +1851,7 @@ def test_dreaming_reuses_persisted_clusters_and_moves_an_edited_member(
     owner = security.auth.actor
     config = document_config(tmp_path)
     key = json.dumps(
-        ["clusters-v2", ["personal", owner.org, owner.space, owner.user]], ensure_ascii=False,
+        ["clusters-v3", ["personal", owner.org, owner.space, owner.user]], ensure_ascii=False,
     )
 
     attempts = 0
@@ -1971,8 +1985,9 @@ def test_personal_dreaming_replays_owned_private_collective_records(
     bucket = replace(owner, agent="main_agent")
     other = replace(bucket, user="another-user")
     security = new_request_context(AuthContext(actor=owner, role=Role.USER), surface=surface)
-    key = json.dumps(["clusters-v2", ["personal", owner.org, owner.space, owner.user]])
-    old_cursor = json.dumps([key, [owner.org, owner.space, owner.user]])
+    target = ["personal", owner.org, owner.space, owner.user]
+    key = json.dumps(["clusters-v3", target])
+    old_cursor = json.dumps([json.dumps(["clusters-v2", target]), target[1:], "owner-replay"])
 
     with closing(assemble_runtime(config=document_config(tmp_path))) as runtime:
         store = built_component(MemoryEngine).document_store
@@ -2007,9 +2022,9 @@ def test_personal_dreaming_replays_owned_private_collective_records(
             time.sleep(0.01)
 
         assert job.status.value == "succeeded", job.detail
-        assert job.detail["archived_ids"] == ["team-b"]
+        assert set(job.detail["archived_ids"]) == {"team-b", "project-b"}
         members = store.consolidation_members(owner, [bucket, other], key)
-        assert {member.unit_id for member in members} == {"team-a", "project-a", "project-b"}
+        assert {member.unit_id for member in members} == {"team-a", "project-a"}
         [wrong] = store.get(bucket, ["wrong-author"])
         [unrelated] = store.get(other, ["other-owner"])
         assert wrong.lifecycle is unrelated.lifecycle is LifecycleState.ACTIVE
@@ -2450,6 +2465,78 @@ def test_consolidation_cancellation_keeps_already_committed_results(
         assert all((tmp_path / path).exists() for path in expected_paths)
 
 
+@pytest.mark.parametrize("stage", ["summary", "profile"])
+def test_dreaming_failure_preserves_consolidation_window(
+    tmp_path, monkeypatch, built_component, stage,
+):
+    from jiuwen_memory.api import EvolveMode, assemble_runtime
+    from jiuwen_memory.common.errors import LLMTimeoutError
+    from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
+    from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
+    from jiuwen_memory.control.engine import MemoryEngine
+
+    security = internal_context(build_dev_authenticator())
+    owner = security.auth.actor
+    failing = True
+
+    def respond(_model, messages, **_kwargs):
+        payload = json.loads(messages[-1].content)
+        profile = "new_memories" in payload
+        if failing and stage == ("profile" if profile else "summary"):
+            raise LLMTimeoutError("model gateway timed out")
+        if profile:
+            return "## 偏好\n- 喜欢用表格"
+        if "memories" in payload:
+            return json.dumps({"summary": " ".join(payload["memories"])})
+        return json.dumps(list(payload))
+
+    monkeypatch.setattr(EchoLLM, "chat", respond)
+    with closing(assemble_runtime(config=document_config(tmp_path))) as runtime:
+        store = built_component(MemoryEngine).document_store
+        units = []
+        for identifier, body, memory_class in (
+            ("fact", "喜欢吃苹果", "long_term_memory"),
+            ("profile-input", "喜欢用表格", "user_profile"),
+        ):
+            units.append(MemoryUnit(
+                id=identifier, scope=owner, tier=MemoryTier.SEMANTIC,
+                segments=[Segment(content=body)], system_metadata={"memory_class": memory_class},
+            ))
+        store.add(owner, units)
+        page = store.consolidation_page
+        windows = []
+        advance = store.advance_consolidation
+        advances = []
+
+        def record_window(*args, **kwargs):
+            through, units = page(*args, **kwargs)
+            windows.append((through, [unit.id for unit in units]))
+            return through, units
+
+        def record_advance(scope, buckets, key, through, *, access):
+            advance(scope, buckets, key, through, access=access)
+            advances.append(through)
+
+        monkeypatch.setattr(store, "consolidation_page", record_window)
+        monkeypatch.setattr(store, "advance_consolidation", record_advance)
+
+        def dream():
+            job_id = runtime.api.evolve(owner, EvolveMode.MEMORY_CONSOLIDATE, security=security)
+            return _wait_for_memory_consolidation(runtime.api, job_id, owner, security)
+
+        failed = dream()
+        assert failed.status.value == "failed", failed.detail
+        assert failed.detail["error_type"] == "LLMTimeoutError"
+        assert "fact" in windows[0][1]
+        assert not advances
+
+        failing = False
+        retried = dream()
+        assert retried.status.value == "succeeded", retried.detail
+        assert windows[1] == windows[0]
+        assert advances == [windows[0][0]]
+
+
 def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
     tmp_path, monkeypatch, built_component,
 ):
@@ -2469,7 +2556,10 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
     calls = []
 
     class Consolidation(MemoryConsolidationOperator):
-        def consolidate_units(self, scope, *args, result, **kwargs):
+        def consolidate_units(
+            self, scope, buckets, document, matches, authorize_read, authorize_write,
+            check_cancelled, access, groups, *, collective=None, result, replay_personal=False,
+        ):
             calls.append(("consolidation", scope))
             return result
 

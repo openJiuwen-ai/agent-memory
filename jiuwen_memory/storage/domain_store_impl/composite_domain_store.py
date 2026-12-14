@@ -23,7 +23,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -1135,14 +1135,10 @@ class CompositeDomainStore(DomainStore):
         except NotFoundError:
             return None
 
+    @staticmethod
     @contextmanager
-    def _kv_consolidation_guard(self, scope, key, access) -> Iterator[None]:
-        if self._consolidation_refresh is None:
-            raise UnsupportedStorageCapabilityError("KV memory consolidation unavailable")
-        kv = self._kv()
-        identity = kv.coordination_key()
+    def _lock_kv_consolidation(kv, identity, key: str) -> Iterator[str]:
         suffix = hashlib.sha256(key.encode()).hexdigest()
-        prefix = f"/dreaming/consolidation/{suffix}"
         file_lock = (
             open_exclusive_writer_file(
                 Path(f"{identity[1]}.{suffix}.consolidation"), "Memory consolidation",
@@ -1154,6 +1150,21 @@ class CompositeDomainStore(DomainStore):
             resource_operation(f"consolidation:{identity}:{suffix}", writing=True),
             kv.bind_coordination(identity),
         ):
+            yield f"/dreaming/consolidation/{suffix}"
+
+    @contextmanager
+    def _kv_consolidation_guard(self, scope, key, access) -> Iterator[None]:
+        if self._consolidation_refresh is None:
+            raise UnsupportedStorageCapabilityError("KV memory consolidation unavailable")
+        kv = self._kv()
+        identity = kv.coordination_key()
+        with ExitStack() as locks:
+            version = '["clusters-v3", '
+            if key.startswith(version):
+                legacy_key = '["clusters-v2", ' + key.removeprefix(version)
+                legacy = locks.enter_context(self._lock_kv_consolidation(kv, identity, legacy_key))
+                self._repair_consolidated_indexes(scope, f"{legacy}/repair", access)
+            prefix = locks.enter_context(self._lock_kv_consolidation(kv, identity, key))
             stored = self._read_consolidation_record(scope, prefix, access)
             values = json.loads(stored) if stored is not None else {}
             revision = values.get("revision", 0)
@@ -1172,7 +1183,7 @@ class CompositeDomainStore(DomainStore):
             )
             token = self._consolidation_state.set(state)
             try:
-                self._repair_consolidated_indexes(scope, state, access)
+                self._repair_consolidated_indexes(scope, state.journal_key, access)
                 yield
                 if state.dirty:
                     data = json.dumps({
@@ -1254,13 +1265,13 @@ class CompositeDomainStore(DomainStore):
             return False
         if on_commit is not None:
             on_commit()
-        self._repair_consolidated_indexes(owner, state, access)
+        self._repair_consolidated_indexes(owner, state.journal_key, access)
         return True
 
     def _repair_consolidated_indexes(
-        self, owner: Scope, state: _KVConsolidationState, access: StorageAccessContext | None,
+        self, owner: Scope, journal_key: str, access: StorageAccessContext | None,
     ) -> None:
-        journal = self._read_consolidation_record(owner, state.journal_key, access)
+        journal = self._read_consolidation_record(owner, journal_key, access)
         if journal is None:
             return
         units = []
@@ -1270,7 +1281,7 @@ class CompositeDomainStore(DomainStore):
             units.extend(self.get(Scope(**coords), [identifier], access=access))
         if units and self._consolidation_refresh is not None:
             self._consolidation_refresh(units)
-        self._kv().compare_and_swap(owner, state.journal_key, journal, None, access=access)
+        self._kv().compare_and_swap(owner, journal_key, journal, None, access=access)
 
     def profile_snapshot(
         self, scope: Scope, *, document: str | None = None,
