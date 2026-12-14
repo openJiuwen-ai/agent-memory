@@ -383,10 +383,10 @@ def test_search_prunes_source_to_logical_id(monkeypatch: pytest.MonkeyPatch) -> 
     hits = store.search(scope, TextQuery(text="coffee", top_k=5))
 
     assert hits == [
-        ScoredID(id="d1", score=3.5),
+        ScoredID(id="d1", score=3.5, scope=scope),
         ScoredID(id="fallback-id", score=1.2),
     ]
-    assert client.searches[0]["source"] == ["logical_id"]
+    assert client.searches[0]["source"] == ["logical_id", "scope"]
     assert client.mget_calls == []
 
 
@@ -410,8 +410,8 @@ def test_recall_with_metadata_prunes_source_and_flattens_metadata(
 
     hits = store.recall(scope, TextQuery(text="coffee", top_k=5), output_fields=["metadata"])
 
-    assert hits == [ScoredHit(id="d1", score=4.2, metadata=metadata)]
-    assert client.searches[0]["source"] == ["logical_id", "metadata"]
+    assert hits == [ScoredHit(id="d1", score=4.2, metadata=metadata, scope=scope)]
+    assert client.searches[0]["source"] == ["logical_id", "metadata", "scope"]
     assert client.mget_calls == []
     assert store.get(scope, ["d1"])[0].metadata == hits[0].metadata
 
@@ -431,8 +431,8 @@ def test_recall_without_metadata_prunes_source_and_omits_metadata(
 
     hits = store.recall(scope, TextQuery(text="coffee", top_k=5), output_fields=output_fields)
 
-    assert hits == [ScoredHit(id="d1", score=2.0, metadata={})]
-    assert client.searches[0]["source"] == ["logical_id"]
+    assert hits == [ScoredHit(id="d1", score=2.0, metadata={}, scope=scope)]
+    assert client.searches[0]["source"] == ["logical_id", "scope"]
     assert client.mget_calls == []
 
 
@@ -456,10 +456,12 @@ def test_recall_ignores_unknown_output_fields_and_logs(
             scope, TextQuery(text="coffee", top_k=5), output_fields=["text"]
         )
 
-    assert with_meta == [ScoredHit(id="d1", score=2.5, metadata={"unit_id": "u1"})]
-    assert without_meta == [ScoredHit(id="d1", score=2.5, metadata={})]
-    assert client.searches[0]["source"] == ["logical_id", "metadata"]
-    assert client.searches[1]["source"] == ["logical_id"]
+    assert with_meta == [
+        ScoredHit(id="d1", score=2.5, metadata={"unit_id": "u1"}, scope=scope)
+    ]
+    assert without_meta == [ScoredHit(id="d1", score=2.5, metadata={}, scope=scope)]
+    assert client.searches[0]["source"] == ["logical_id", "metadata", "scope"]
+    assert client.searches[1]["source"] == ["logical_id", "scope"]
     assert "ignoring ['text']" in caplog.text
 
 
@@ -493,7 +495,7 @@ def test_keyword_recaller_uses_es_recall_without_mget_fallback(
         ("u2", 2.5, RecallChannel.KEYWORD),
     ]
     assert len(client.searches) == 1
-    assert client.searches[0]["source"] == ["logical_id", "metadata"]
+    assert client.searches[0]["source"] == ["logical_id", "metadata", "scope"]
     assert client.mget_calls == [], "ES recall 不得回退触发 mget 拉正文"
 
 

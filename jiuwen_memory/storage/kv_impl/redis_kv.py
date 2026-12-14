@@ -387,6 +387,20 @@ class RedisKVStore(KVStore, ConditionalKV):
             out.append(value)
         return out
 
+    def mget_partial(self, scope: Scope, keys: list[str]) -> dict[str, bytes]:
+        unique = list(dict.fromkeys(keys))
+        if not unique:
+            return {}
+        namespaced = [self._namespaced(scope, key) for key in unique]
+        with wrap_backend(f"redis mget_partial {len(unique)} keys"):
+            values = self.client.mget(namespaced)
+        out: dict[str, bytes] = {}
+        for key, value in zip(unique, values, strict=True):
+            if value is None:
+                continue
+            out[key] = value.encode("utf-8") if isinstance(value, str) else value
+        return out
+
     def exists(self, scope: Scope, key: str) -> bool:
         """返回 ``scope`` 下 ``key`` 是否存在。"""
         with wrap_backend(f"redis exists {key!r}"):

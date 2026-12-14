@@ -258,6 +258,9 @@ class RoutingKVStore(KVStore):
     ) -> list[bytes]:
         return self._active_store().mget(scope, keys, relax_session=relax_session)
 
+    def mget_partial(self, scope: Scope, keys: list[str]) -> dict[str, bytes]:
+        return self._active_store().mget_partial(scope, keys)
+
     def exists(self, scope: Scope, key: str) -> bool:
         return self._active_store().exists(scope, key)
 

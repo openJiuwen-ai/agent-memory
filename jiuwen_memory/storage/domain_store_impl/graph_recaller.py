@@ -73,7 +73,11 @@ class GraphRecaller(Recaller):
             ):
                 scores[node.id] = max(scores.get(node.id, 0.0), 1.0)
         ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
-        return [ScoredUnit(unit_id=uid, score=s, channel=RecallChannel.GRAPH) for uid, s in ranked]
+        # 图存储按完整 Scope 隔离分区，命中记录的写入侧就是本次查询 scope。
+        return [
+            ScoredUnit(unit_id=uid, score=s, channel=RecallChannel.GRAPH, scope=scope)
+            for uid, s in ranked
+        ]
 
 
 # -- 注册到 RecallerProducer（实现自注册，新增无需改 producer/build_kernel） -------- #

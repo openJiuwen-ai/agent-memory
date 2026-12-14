@@ -31,6 +31,18 @@ _METRICS = {
 }
 
 
+def _row_scope(row: Any, offset: int) -> Scope | None:
+    if len(row) < offset + 5:
+        return None
+    return Scope(
+        org=str(row[offset] or ""),
+        space=str(row[offset + 1] or ""),
+        user=str(row[offset + 2] or ""),
+        agent=str(row[offset + 3] or ""),
+        session=str(row[offset + 4] or ""),
+    )
+
+
 class OpenGaussVectorStore(OpenGaussStoreBase, VectorStore):
     def __init__(
         self,
@@ -159,8 +171,10 @@ class OpenGaussVectorStore(OpenGaussStoreBase, VectorStore):
         vector = self._vector_text(query.vector)
         where, params = self._search_where(scope, query.filters)
         operator, _, to_score = _METRICS[self._metric]
-        columns = f"id, embedding {operator} %s::vector AS distance" + (
-            ", metadata::text" if metadata else ""
+        columns = (
+            f"id, embedding {operator} %s::vector AS distance"
+            + (", metadata::text" if metadata else "")
+            + ", scope_org, scope_space, scope_user, scope_agent, scope_session"
         )
         # ORDER BY the select alias evaluates the distance once per row and still matches
         # the ANN order-by path; "+ 0.0" makes it an expression so exact mode never uses it.
@@ -184,13 +198,15 @@ class OpenGaussVectorStore(OpenGaussStoreBase, VectorStore):
                     id=str(row[0]),
                     score=to_score(float(row[1])),
                     metadata=json.loads(row[2]) if metadata else {},
+                    scope=_row_scope(row, 3 if metadata else 2),
                 )
                 for row in cursor.fetchall()
             ]
 
     def search(self, scope: Scope, query: VectorQuery) -> list[ScoredID]:
         return [
-            ScoredID(id=h.id, score=h.score) for h in self._search(scope, query, metadata=False)
+            ScoredID(id=h.id, score=h.score, scope=h.scope)
+            for h in self._search(scope, query, metadata=False)
         ]
 
     def similarity_metric(self) -> str | None:

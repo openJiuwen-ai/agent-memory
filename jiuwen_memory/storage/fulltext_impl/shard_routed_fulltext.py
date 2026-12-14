@@ -363,7 +363,6 @@ class ShardRoutedFulltextStore(FulltextStore):
             hits,
             query.top_k,
             higher_is_better=True,
-            key=lambda item: item.id,
             score=lambda item: item.score,
         )
 

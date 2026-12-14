@@ -396,7 +396,7 @@ class ElasticsearchFulltextStore(FulltextStore):
         hits = self._execute_search(
             scope,
             query,
-            source=["logical_id"],
+            source=["logical_id", "scope"],
             op_name="elasticsearch search",
         )
         results: list[ScoredID] = []
@@ -407,6 +407,7 @@ class ElasticsearchFulltextStore(FulltextStore):
                 ScoredID(
                     id=logical_id,
                     score=float(hit["_score"]),
+                    scope=self._scope_from_source(src),
                 )
             )
         return results
@@ -426,7 +427,9 @@ class ElasticsearchFulltextStore(FulltextStore):
                 "'metadata', ignoring %s",
                 unknown,
             )
-        source_fields = ["logical_id", "metadata"] if fetch_meta else ["logical_id"]
+        source_fields = ["logical_id", "scope"]
+        if fetch_meta:
+            source_fields.insert(1, "metadata")
         hits = self._execute_search(
             scope,
             query,
@@ -442,6 +445,7 @@ class ElasticsearchFulltextStore(FulltextStore):
                     id=logical_id,
                     score=float(hit["_score"]),
                     metadata=self._extract_metadata(src) if fetch_meta else {},
+                    scope=self._scope_from_source(src),
                 )
             )
         return results
@@ -572,6 +576,19 @@ class ElasticsearchFulltextStore(FulltextStore):
                 key for key, value in doc.metadata.items() if isinstance(value, list)
             ],
         }
+
+    @staticmethod
+    def _scope_from_source(src: dict[str, Any]) -> Scope | None:
+        raw = src.get("scope")
+        if not isinstance(raw, dict):
+            return None
+        return Scope(
+            org=str(raw.get("org") or ""),
+            space=str(raw.get("space") or ""),
+            user=str(raw.get("user") or ""),
+            agent=str(raw.get("agent") or ""),
+            session=str(raw.get("session") or ""),
+        )
 
     @staticmethod
     def _extract_metadata(src: dict[str, Any]) -> dict[str, Any]:

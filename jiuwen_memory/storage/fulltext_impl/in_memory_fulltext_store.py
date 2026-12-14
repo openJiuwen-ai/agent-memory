@@ -126,7 +126,9 @@ class InMemoryFulltextStore(FulltextStore):
                 continue
             hits = sum(1 for t in tokens if t in q_set)
             if hits:
-                scored.append(ScoredID(id=doc.id, score=hits / len(tokens)))
+                scored.append(
+                    ScoredID(id=doc.id, score=hits / len(tokens), scope=scope)
+                )
         scored.sort(key=lambda s: s.score, reverse=True)
         return scored[: query.top_k]
 

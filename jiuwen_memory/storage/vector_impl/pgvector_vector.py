@@ -47,6 +47,18 @@ _METRICS = {
 _INDEX_TYPES = {"hnsw", "none"}
 
 
+def _row_scope(row: Any, offset: int) -> Scope | None:
+    if len(row) < offset + 5:
+        return None
+    return Scope(
+        org=str(row[offset] or ""),
+        space=str(row[offset + 1] or ""),
+        user=str(row[offset + 2] or ""),
+        agent=str(row[offset + 3] or ""),
+        session=str(row[offset + 4] or ""),
+    )
+
+
 class PgVectorStore(PgStoreBase, VectorStore):
     """PostgreSQL + pgvector 的 CRUD、过滤下推与 HNSW 近邻搜索。"""
 
@@ -289,7 +301,10 @@ class PgVectorStore(PgStoreBase, VectorStore):
         where, where_params = self._search_where(scope, query.filters)
         statement = self._knn_statement(where)
         rows = self._knn_fetch("pgvector search", statement, query, query_vector, where_params)
-        return [ScoredID(id=str(row[0]), score=float(row[1])) for row in rows]
+        return [
+            ScoredID(id=str(row[0]), score=float(row[1]), scope=_row_scope(row, 2))
+            for row in rows
+        ]
 
     def recall(
         self,
@@ -316,10 +331,21 @@ class PgVectorStore(PgStoreBase, VectorStore):
         for row in rows:
             if fetch_meta:
                 out.append(
-                    ScoredHit(id=str(row[0]), score=float(row[2]), metadata=row[1] or {})
+                    ScoredHit(
+                        id=str(row[0]),
+                        score=float(row[2]),
+                        metadata=row[1] or {},
+                        scope=_row_scope(row, 3),
+                    )
                 )
             else:
-                out.append(ScoredHit(id=str(row[0]), score=float(row[1])))
+                out.append(
+                    ScoredHit(
+                        id=str(row[0]),
+                        score=float(row[1]),
+                        scope=_row_scope(row, 2),
+                    )
+                )
         return out
 
     def _knn_fetch(
@@ -483,7 +509,12 @@ class PgVectorStore(PgStoreBase, VectorStore):
         """
         score = _METRICS[self._metric]["score"]
         operator = _METRICS[self._metric]["operator"]
-        columns = "id, " + (f"{extra_columns}, " if extra_columns else "") + f"{score} AS score"
+        columns = (
+            "id, "
+            + (f"{extra_columns}, " if extra_columns else "")
+            + f"{score} AS score, "
+            + "scope_org, scope_space, scope_user, scope_agent, scope_session"
+        )
         return f"""
             SELECT {columns}
             FROM {self._table_ref}

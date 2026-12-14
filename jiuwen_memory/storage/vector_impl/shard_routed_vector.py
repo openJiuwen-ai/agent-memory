@@ -448,7 +448,6 @@ class ShardRoutedVectorStore(VectorStore):
             results,
             query.top_k,
             higher_is_better=self.score_higher_is_better(),
-            key=lambda item: item.id,
             score=lambda item: item.score,
         )
 
@@ -481,8 +480,7 @@ class ShardRoutedVectorStore(VectorStore):
                     raw,
                     query.top_k,
                     higher_is_better=higher_is_better,
-                    key=lambda item: item.id,
-                    score=lambda item: item.score,
+                            score=lambda item: item.score,
                 )
                 for raw, query in zip(raw_batches, queries)
             ]
@@ -512,8 +510,7 @@ class ShardRoutedVectorStore(VectorStore):
                 hits,
                 query.top_k,
                 higher_is_better=higher_is_better,
-                key=lambda item: item.id,
-                score=lambda item: item.score,
+                    score=lambda item: item.score,
             )
             for hits, query in zip(merged_raw, queries)
         ]
@@ -541,7 +538,6 @@ class ShardRoutedVectorStore(VectorStore):
             hits,
             query.top_k,
             higher_is_better=self.score_higher_is_better(),
-            key=lambda item: item.id,
             score=lambda item: item.score,
         )
 

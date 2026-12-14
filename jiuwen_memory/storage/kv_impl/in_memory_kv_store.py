@@ -150,6 +150,25 @@ class InMemoryKVStore(KVStore, ConditionalKV):
                 out.append(value)
             return out
 
+    def mget_partial(self, scope: Scope, keys: list[str]) -> dict[str, bytes]:
+        unique = list(dict.fromkeys(keys))
+        if not unique:
+            return {}
+        # 常见路径仍走一次批量 mget（子类若包装 mget 统计/审计，不会被绕过）；
+        # 任一缺失时再按 key 取命中子集。
+        try:
+            return dict(zip(unique, self.mget(scope, unique), strict=True))
+        except NotFoundError:
+            pass
+        out: dict[str, bytes] = {}
+        with self._lock:
+            sk = _skey(scope)
+            for key in unique:
+                value = self._live(sk, key)
+                if value is not None:
+                    out[key] = value
+        return out
+
     def exists(self, scope: Scope, key: str) -> bool:
         with self._lock:
             return self._live(_skey(scope), key) is not None

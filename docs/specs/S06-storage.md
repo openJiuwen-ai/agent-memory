@@ -353,7 +353,16 @@ globals，inline dict 拒绝），缺省 `"default"`。注意与跨切面开关�
 
 `scope` 是 `Recaller.recall` 的显式第一入参，不随查询对象携带、不混进 `filters`——与
 S04 的「scope 是独立轴」同一条铁律。召回分数统一「分越大越相关」，chunk→unit 归并由
-同目录 `unit_aggregation.aggregate_to_units` 按 `metadata['unit_id']` 取 MaxP。
+同目录 `unit_aggregation.aggregate_to_units` 按 `(ScoredUnit.scope, metadata['unit_id'])`
+取 MaxP——同一 unit_id 可能存在于不同 session，两条命中是不同记录。
+
+**候选的写入侧 Scope**：`ScoredUnit.scope` 由召回通道在命中行上回带（shadow /
+fulltext / vector 后端检索结果、图召回取查询 scope、实体扩展取实体记录的过滤维度）。
+`CompositeDomainStore._recall_and_get` 不用裸 unit_id 去重，而是按 `(写入 Scope, unit_id)`
+分组，每组一次 `KVStore.mget_partial` 或 `shadow.get_units` 精确批读。召回侧放宽
+session 后，只有用命中行的真实 scope 回读，才不会把另一条同 id 记录的正文和分数
+附到本候选上。无法回带 scope 的旧候选/第三方召回器走同身份 scope 枚举，且只在
+作用域唯一时解析；同 id 命中多个 scope 时报 `MissingMemoryUnit`，不猜。
 
 
 ### 共享读 helper（`kv.py::load_memory_unit` / `load_units` / `list_units`）
@@ -397,7 +406,8 @@ class BaseStore(ABC):
 | `update` | `(scope, key, value: bytes, ttl=0.0) -> None` | 覆写 scope 下已有 key；不存在时报缺失 |
 | `delete` | `(scope, key) -> None` | 删除 scope 下的 key（幂等） |
 | `get` | `(scope, key) -> bytes` | 读取 scope 下 key 的值；不存在时报缺失 |
-| `mget` | `(scope, keys: list[str], *, relax_session=False) -> list[bytes]` | 批量读取 scope 下多个 key 的值；返回与 `keys` **按下标一一对应**。缺失语义与 `get` 一致：任一 key 不存在即抛 `NotFoundError`，不静默省略。一次召回省去逐条 `get` 的接口往返。**不去重、按位置返回**：调用方可传重复 key，各下标独立返回该 key 的值（语义同 Redis `MGET`）；重复 key 的去重由调用方负责，本接口不做。`relax_session=True` 仅检索物化侧使用：org/space/user/agent 四段严格等值、session 段不参与匹配，与召回侧放宽口径一致；点查/列表等用户态接口保持 `False` |
+| `mget` | `(scope, keys: list[str], *, relax_session=False) -> list[bytes]` | 批量读取 scope 下多个 key 的值；返回与 `keys` **按下标一一对应**。缺失语义与 `get` 一致：任一 key 不存在即抛 `NotFoundError`，不静默省略。一次召回省去逐条 `get` 的接口往返。**不去重、按位置返回**：调用方可传重复 key，各下标独立返回该 key 的值（语义同 Redis `MGET`）；重复 key 的去重由调用方负责，本接口不做。`relax_session=True` 仅检索物化侧的**按 id 兜底**使用：org/space/user/agent 四段严格等值、session 段不参与匹配，与召回侧放宽口径一致；点查/列表等用户态接口保持 `False`。召回主路径不再使用它——候选带写入侧 Scope 后由 `_load_recall_units` 按完整 Scope 分组批读 |
+| `mget_partial` | `(scope, keys: list[str]) -> dict[str, bytes]` | **内部**批读：一次读取 scope 下多个 key，返回命中子集（缺失省略）。专供检索物化层：一条陈旧候选不会让整批退化为逐候选点读。不是 `mget` 的替代，`mget` 的「任一缺失即报错」契约不变 |
 | `exists` | `(scope, key) -> bool` | 返回 scope 下 key 是否存在 |
 | `list` | `(scope, *, offset=0, limit=100, memory_types=None, filters=None, extensions=None) -> KVMemoryListResult` | 查询 `/memory/` MemoryUnit；先执行 `memory_types AND filters`，再精确计数、稳定排序和分页 |
 | `scan` | `(scope, prefix="") -> list[tuple[str, bytes]]` | 扫描 scope 下的全部 (key, value)（可选只取 prefix 开头的 key）；顺序由实现定义 |
@@ -655,7 +665,8 @@ shadow 索引；同进程的写入、`edit_md_file` 及完整对账须在读取�
 列、真实 scope 召回不可见的遗留。**召回放宽 session**：`search_fulltext`/`search_vector`
 的 scope WHERE 只对 org/space/user/agent 四段严格等值，不做 session 等值（记忆跨 session
 共享）；`get_units`/`list_units` 仍五段严格等值（点查/列表不放宽）——召回与点查/列表口径
-不一致是有意为之的已知边界。
+不一致是有意为之的已知边界。`search_fulltext`/`search_vector` 的返回项带命中行五段
+scope（`ScoredID.scope`），物化层据此按写入 scope 精确回读，不再按裸 unit_id 关联。
 
 **装配期降级**：embedder 未注入或 sqlite-vec 不可用时，shadow 降级为两表（`memory_unit` +
 `memory_fts`）模式——向量召回返空、倒排与全量存储照常（与 EntityStore 同属增强层降级，但

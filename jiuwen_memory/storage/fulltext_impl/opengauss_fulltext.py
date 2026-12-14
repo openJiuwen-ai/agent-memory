@@ -36,6 +36,18 @@ def _bounded_float(value: Any, name: str, minimum: float, maximum: float) -> flo
     return result
 
 
+def _row_scope(row: Any, offset: int) -> Scope | None:
+    if len(row) < offset + 5:
+        return None
+    return Scope(
+        org=str(row[offset] or ""),
+        space=str(row[offset + 1] or ""),
+        user=str(row[offset + 2] or ""),
+        agent=str(row[offset + 3] or ""),
+        session=str(row[offset + 4] or ""),
+    )
+
+
 class OpenGaussFulltextStore(OpenGaussStoreBase, FulltextStore):
     def __init__(
         self,
@@ -170,7 +182,10 @@ class OpenGaussFulltextStore(OpenGaussStoreBase, FulltextStore):
         return sql, tuple(value for pair in settings for value in pair)
 
     def search(self, scope: Scope, query: TextQuery) -> list[ScoredID]:
-        return [ScoredID(id=hit.id, score=hit.score) for hit in self._search(scope, query)]
+        return [
+            ScoredID(id=hit.id, score=hit.score, scope=hit.scope)
+            for hit in self._search(scope, query)
+        ]
 
     def recall(
         self,
@@ -189,6 +204,7 @@ class OpenGaussFulltextStore(OpenGaussStoreBase, FulltextStore):
             return []
         where, params = self._search_where(scope, query.filters)
         payload = ", metadata::text" if metadata else ""
+        payload += ", scope_org, scope_space, scope_user, scope_agent, scope_session"
         statement = (
             f"SELECT id, content <&> %s AS score{payload} FROM {self._table_ref} "
             f"WHERE {where} ORDER BY content <&> %s DESC LIMIT %s"
@@ -219,6 +235,7 @@ class OpenGaussFulltextStore(OpenGaussStoreBase, FulltextStore):
                     id=str(row[0]),
                     score=float(row[1]),
                     metadata=json.loads(row[2]) if metadata else {},
+                    scope=_row_scope(row, 3 if metadata else 2),
                 )
                 for row in cursor.fetchall()
             ]

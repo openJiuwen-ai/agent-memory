@@ -535,6 +535,29 @@ class ShardRoutedKVStore(KVStore):
                 result[index] = value
         return [result[index] for index in range(len(keys))]
 
+    def mget_partial(self, scope: Scope, keys: list[str]) -> dict[str, bytes]:
+        """按完整 Scope 批量点读，返回命中子集（缺失省略），供检索物化层使用。"""
+        if not keys:
+            return {}
+        for key in keys:
+            self._reject_control_key(key)
+        result: dict[str, bytes] = {}
+        memory_keys = list(dict.fromkeys(key for key in keys if _is_memory_key(key)))
+        passthrough_keys = list(dict.fromkeys(key for key in keys if not _is_memory_key(key)))
+        if passthrough_keys:
+            result.update(self._passthrough.mget_partial(scope, passthrough_keys))
+        if memory_keys:
+            unit_ids = [_memory_unit_id(key) for key in memory_keys]
+            location = self._locator.locate(scope, unit_ids)
+            grouped: dict[str, list[str]] = {}
+            for unit_id, key in zip(unit_ids, memory_keys, strict=True):
+                shard = location.found.get(unit_id)
+                if shard is not None:
+                    grouped.setdefault(shard, []).append(key)
+            for shard, shard_keys in grouped.items():
+                result.update(self._stores[shard].mget_partial(scope, shard_keys))
+        return result
+
     def _mget_across_sessions(self, scope: Scope, keys: list[str]) -> list[bytes]:
         """``relax_session`` 的跨 session 点读：按四段身份枚举候选 scope 后逐条读取。"""
         result: dict[str, bytes] = {}

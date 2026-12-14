@@ -381,6 +381,21 @@ class PostgresKVStore(PgStoreBase, KVStore, ConditionalKV):
                 raise NotFoundError(entity="key", key=key)
         return [values[key] for key in keys]
 
+    def mget_partial(self, scope: Scope, keys: list[str]) -> dict[str, bytes]:
+        unique = list(dict.fromkeys(keys))
+        if not unique:
+            return {}
+        clause, params = pg_scope_clause(scope, exact=True)
+        statement = f"""
+            SELECT key, value FROM {self._table_ref}
+            WHERE {clause}
+              AND key = ANY(%s)
+              AND (expires_at IS NULL OR expires_at > extract(epoch from clock_timestamp()))
+        """
+        with wrap_backend(f"postgres mget_partial {len(unique)} keys"):
+            rows = self._fetch_all(statement, (*params, unique))
+        return {str(row[0]): bytes(row[1]) for row in rows}
+
     def exists(self, scope: Scope, key: str) -> bool:
         clause, params = pg_scope_clause(scope, exact=True)
         statement = f"""

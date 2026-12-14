@@ -252,15 +252,30 @@ class KeywordRecaller(Recaller):
         # （实体固有属性，不因 batch1 命中浮动）。batch1 已命中 id 不扩展（MaxP 归并）。
         batch1_ids = {u.unit_id for u in batch1}
         raw_contrib: dict[str, float] = defaultdict(float)
+        scope_by_uid: dict[str, Scope | None] = {}
         for er in entity_records:
             df = len(er.linked_memory_ids)
             if df <= 0:
                 continue
+            # 实体记录自带写入侧过滤维度；用它还原关联 unit 的完整 Scope，
+            # 供物化层精确回读。同一 unit 若被不同 scope 的实体记录关联，置 None
+            # 交由物化层按「作用域唯一」解析，不猜。
+            record_scope = Scope(
+                org=scope.org,
+                space=scope.space,
+                user=er.filters.actor_id or "",
+                agent=er.filters.assistant_id or "",
+                session=er.filters.session_id or "",
+            )
             weight = 1.0 / math.log(1.0 + df)  # idf(df): df=1→1.44, df=10→0.42, df=1000→0.145
             for uid in er.linked_memory_ids:
                 if uid in batch1_ids:
                     continue
                 raw_contrib[uid] += weight
+                if uid in scope_by_uid and scope_by_uid[uid] != record_scope:
+                    scope_by_uid[uid] = None
+                else:
+                    scope_by_uid.setdefault(uid, record_scope)
         if not raw_contrib:
             return []
 
@@ -307,6 +322,7 @@ class KeywordRecaller(Recaller):
                 unit_id=uid,
                 score=anchor * boost,
                 channel=RecallChannel.KEYWORD,
+                scope=scope_by_uid.get(uid),
             ))
         batch2.sort(key=lambda u: u.score, reverse=True)
         return batch2

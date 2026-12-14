@@ -12,6 +12,7 @@ from .feature import Entity
 from .filter import FilterExpr
 from .hierarchy import HierarchyKind, HierarchyRole
 from .memory import MemoryUnit
+from .scope import Scope
 
 
 class RecallChannel(str, Enum):
@@ -72,12 +73,19 @@ class ParsedQuery:
 
 @dataclass
 class ScoredUnit:
-    """尚未物化的召回候选。"""
+    """尚未物化的召回候选。
+
+    ``scope`` 是候选记录的**写入侧**完整 Scope，由召回通道在命中行上带出；
+    物化层按 ``(scope, unit_id)`` 精确批读真源。``None`` 表示该通道无法回带
+    （如第三方召回器），物化层只在作用域唯一时解析，避免把同 id 的另一条记录
+    正文附到本候选上。
+    """
 
     unit_id: str = ""
     score: float = 0.0
     channel: RecallChannel = RecallChannel.VECTOR
     evidence: list[ChannelEvidence] = field(default_factory=list)
+    scope: Scope | None = None
 
 
 @dataclass

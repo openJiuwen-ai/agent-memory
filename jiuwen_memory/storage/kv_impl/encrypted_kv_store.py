@@ -252,6 +252,14 @@ class EncryptedKVStore(KVStore, ConditionalKV):
             raise NotFoundError(entity="key", key=missing[0])
         return [found[key] for key in keys]
 
+    def mget_partial(self, scope: Scope, keys: list[str]) -> dict[str, bytes]:
+        # 缺失由 raw 的 mget_partial 省略；AAD 绑定 scope+key，逐项解密。
+        raws = self._raw.mget_partial(scope, keys)
+        return {
+            key: self._decrypt(scope, key, raw)
+            for key, raw in raws.items()
+        }
+
     def exists(self, scope: Scope, key: str) -> bool:
         return self._raw.exists(scope, key)
 

@@ -370,6 +370,23 @@ class SQLiteKVStore(KVStore):
             out.append(value)
         return out
 
+    def mget_partial(self, scope: Scope, keys: list[str]) -> dict[str, bytes]:
+        unique = list(dict.fromkeys(keys))
+        if not unique:
+            return {}
+        placeholders = ",".join("?" for _ in unique)
+        now = time.time()
+        with self._lock:
+            conn = self._ensure_conn()
+            rows = conn.execute(
+                f'SELECT key, value FROM kv WHERE org=? AND space=? AND "user"=? '
+                "AND agent=? AND session=? AND key IN "
+                f"({placeholders}) AND (expires_at IS NULL OR expires_at > ?)",
+                (scope.org, scope.space, scope.user, scope.agent, scope.session,
+                 *unique, now),
+            ).fetchall()
+        return {str(key): bytes(value) for key, value in rows}
+
     def exists(self, scope: Scope, key: str) -> bool:
         with self._lock:
             self._ensure_conn()

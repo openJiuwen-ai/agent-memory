@@ -119,15 +119,30 @@ def with_shard_filter(filters: FilterExpr | None, shards: tuple[str, ...]) -> Fi
     return FilterGroup(FilterLogic.AND, [clause, filters])
 
 
+def _scored_identity(item: Any) -> tuple[Any, ...]:
+    """同一 unit 在不同写入 scope 下是两条记录，合并键必须带 scope。"""
+    scope = getattr(item, "scope", None)
+    if scope is None:
+        return (None, item.id)
+    return (
+        scope.org,
+        scope.space,
+        scope.user,
+        scope.agent,
+        scope.session,
+        item.id,
+    )
+
+
 def merge_scored(
     items: list[_T],
     limit: int,
     *,
     higher_is_better: bool,
-    key: Any = lambda item: item.id,
+    key: Any = _scored_identity,
     score: Any = lambda item: item.score,
 ) -> list[_T]:
-    """按分数合并各分片结果，同 id 保留较优者，截断到 ``limit``。"""
+    """按分数合并各分片结果，同 scope+id 保留较优者，截断到 ``limit``。"""
     best: dict[Any, _T] = {}
     for item in items:
         identifier = key(item)
