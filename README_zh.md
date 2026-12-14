@@ -29,6 +29,15 @@
 ## 简介
 
 openJiuwen **agent-memory**（又称 Jiuwen Memory）是 openJiuwen 社区开源的通用智能体长期记忆系统，为各类 AI Agent 提供持久、可检索、可持续演进的跨会话记忆。
+
+<p align="center">
+  <a href="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-memory/video/openjiuwen_agentmemory_zh.mp4">
+    <img src="docs/resources/openjiuwen_promo_preview_zh.gif" alt="Jiuwen Memory 功能演示预览（点击下载完整视频）" width="800" />
+  </a>
+  <br />
+  <sub>点击画面下载完整宣传视频（1080p MP4，约 34 MB）</sub>
+</p>
+
 ### 核心能力
 
 - **多形态开箱接入**：提供本机 CLI 与 Web Portal、标准 **MCP** 接入、**Python SDK** 及 **HTTP API**，所有入口共享同一套记忆接口（`MemoryAPI`）。
@@ -269,11 +278,12 @@ powershell -ExecutionPolicy Bypass -File evaluation/run.ps1
 
 ## 参与贡献
 
-欢迎通过 Issue 或 Pull Request 参与 `agent-memory` 的建设：
+欢迎通过认领开放需求、提交 Issue 或发起 Pull Request 参与 `agent-memory` 的建设：
 
-- 问题反馈与建议：[GitCode Issues](https://gitcode.com/openJiuwen/agent-memory/issues)
-- 提交代码或文档：在 [GitCode 仓库](https://gitcode.com/openJiuwen/agent-memory) 发起合并请求，**目标分支请选择 `mem2.0`**（首次提交请先签署 [CLA](https://gitcode.com/openJiuwen/community/blob/main/cla/cla%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md)）
-- 贡献规范：提交前请阅读 [项目开发规范](AGENTS.md) 与 [openJiuwen 贡献指南](https://www.openjiuwen.com/contribute)
+- **开放需求共建**：查看并认领社区待建设特性与任务——[开放需求共建招募 #398](https://gitcode.com/openJiuwen/agent-memory/issues/398)
+- **问题反馈与建议**：[GitCode Issues](https://gitcode.com/openJiuwen/agent-memory/issues)
+- **提交代码或文档**：在 [GitCode 仓库](https://gitcode.com/openJiuwen/agent-memory) 发起合并请求，**目标分支请选择 `mem2.0`**（首次提交请先签署 [CLA](https://gitcode.com/openJiuwen/community/blob/main/cla/cla%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md)）
+- **贡献规范**：提交前请阅读 [项目开发规范](AGENTS.md) 与 [openJiuwen 贡献指南](https://www.openjiuwen.com/contribute)
 
 ---
 
@@ -287,7 +297,7 @@ powershell -ExecutionPolicy Bypass -File evaluation/run.ps1
 - **X (Twitter)**：[Jiuwen Memory（@jiuwenmemory）](https://x.com/jiuwenmemory)
 - **Reddit**：[u/openJiuwen](https://www.reddit.com/user/openJiuwen/)
 - **DEV Community**：[dev.to/openjiuwen](https://dev.to/openjiuwen)
-- **官方邮箱**：[contact@openjiuwen.com](mailto:contact@openjiuwen.com)
+- **官方邮箱**：[jiuwenmemory@outlook.com](mailto:jiuwenmemory@outlook.com)
 <!-- 后续可在此继续扩展其他平台官方账号 -->
 
 ---
