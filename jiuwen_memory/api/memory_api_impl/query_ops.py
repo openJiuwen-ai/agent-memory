@@ -142,6 +142,7 @@ logger = get_logger("jiuwen_memory.api.memory_api_impl.local_memory_api")
 _CONSOLIDATION_FACT_KEYS = frozenset(
     {"schema_entity_id", "schema_property_name", "schema_property_operation"}
 )
+_LIST_FILTER_BATCH = 500
 
 
 def _reject_collective_coordinate_change(unit: MemoryUnit, patch: MemoryPatch) -> None:
@@ -908,6 +909,10 @@ class QueryOpsMixin:
         skip_unavailable_scope: bool = False,
     ) -> MemoryListResult:
         identity = security.auth.actor
+        if offset < 0:
+            raise ValidationError("offset must be >= 0")
+        if limit <= 0:
+            raise ValidationError("limit must be > 0")
         normalized_extensions = extensions if extensions is not None else {}
         normalized_filters = normalize(filters)
         permission_contexts = _list_permission_contexts(
@@ -990,6 +995,18 @@ class QueryOpsMixin:
                     )
                 ],
             )
+        if self._continuity is None:
+            return self._list_scope_without_continuity(
+                scope,
+                security=security,
+                offset=offset,
+                limit=limit,
+                memory_types=memory_types,
+                extensions=normalized_extensions,
+                filters=effective_filters,
+                identity=identity,
+                auth=auth,
+            )
         result, unit_contexts = asyncio.run(
             self._queries.list_with_permission_contexts(
                 scope,
@@ -1046,6 +1063,75 @@ class QueryOpsMixin:
             result.count = max(0, result.count - (len(result.items) - len(visible)))
             result.items = visible
         return result
+
+    def _list_scope_without_continuity(
+        self,
+        scope,
+        *,
+        security,
+        offset,
+        limit,
+        memory_types,
+        extensions,
+        filters,
+        identity,
+        auth,
+    ) -> MemoryListResult:
+        """Apply caller pagination after continuity visibility and compute its exact count.
+
+        Without continuity there is no store-level predicate for a missing connector mapping,
+        so scan in bounded batches instead of filtering only the already-paged slice.
+        """
+        scan_offset = 0
+        visible_count = 0
+        page_items = []
+        total = 0
+        while True:
+            result, unit_contexts = asyncio.run(
+                self._queries.list_with_permission_contexts(
+                    scope,
+                    offset=scan_offset,
+                    limit=_LIST_FILTER_BATCH,
+                    memory_types=memory_types,
+                    extensions=extensions,
+                    filters=filters,
+                )
+            )
+            total = result.count
+            if not result.items:
+                break
+            for unit, permission_context in zip(result.items, unit_contexts):
+                try:
+                    self._guard_continuity_snapshot(unit, security)
+                except AgentMemoryError:
+                    continue
+                auth = self._authorize(
+                    security,
+                    permission_context.scope,
+                    Action.READ,
+                    "list",
+                    permission_context.unit_id,
+                    context=permission_context,
+                    carry_author_marks=False,
+                )
+                if offset <= visible_count < offset + limit:
+                    page_items.append(unit)
+                visible_count += 1
+            next_offset = scan_offset + len(result.items)
+            if next_offset <= scan_offset or next_offset >= total:
+                break
+            scan_offset = next_offset
+        self._log(
+            identity,
+            "list",
+            target_scope=scope,
+            detail={
+                **auth,
+                "count": str(visible_count),
+                "page_count": str(len(page_items)),
+            },
+        )
+        return MemoryListResult(items=page_items, count=visible_count)
 
     def experience_task_sources(self, unit_id, scope, *, security):
         """Disclose only the current user's authorized session and task references."""
