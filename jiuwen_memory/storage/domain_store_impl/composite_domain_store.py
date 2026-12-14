@@ -1924,12 +1924,16 @@ class CompositeDomainStore(DomainStore):
             if self.should_write_document()
             else self._kv().scopes()
         )
-        return [
-            candidate
-            for candidate in scopes
-            if (candidate.org, candidate.space, candidate.user, candidate.agent)
-            == identity
-        ]
+        matched: list[Scope] = []
+        for candidate in scopes:
+            if (
+                candidate.org,
+                candidate.space,
+                candidate.user,
+                candidate.agent,
+            ) == identity:
+                matched.append(candidate)
+        return matched
 
     def _read_units_unscoped(self, scope: Scope, unit_ids: list[str]) -> dict[str, MemoryUnit]:
         """按同身份的多个写入 Scope 精确批读；同 id 命中多个 scope 时不猜。
@@ -1965,8 +1969,13 @@ class CompositeDomainStore(DomainStore):
             if write_scope is None:
                 unscoped.append(unit_id)
                 continue
-            key = self._scope_key(write_scope)
-            assert key is not None
+            key = (
+                write_scope.org,
+                write_scope.space,
+                write_scope.user,
+                write_scope.agent,
+                write_scope.session,
+            )
             if key not in grouped:
                 grouped[key] = (write_scope, [])
             grouped[key][1].append(unit_id)

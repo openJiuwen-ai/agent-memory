@@ -119,19 +119,12 @@ def with_shard_filter(filters: FilterExpr | None, shards: tuple[str, ...]) -> Fi
     return FilterGroup(FilterLogic.AND, [clause, filters])
 
 
-def _scored_identity(item: Any) -> tuple[Any, ...]:
+def _scored_identity(item: Any) -> tuple[Any, str]:
     """同一 unit 在不同写入 scope 下是两条记录，合并键必须带 scope。"""
     scope = getattr(item, "scope", None)
     if scope is None:
         return (None, item.id)
-    return (
-        scope.org,
-        scope.space,
-        scope.user,
-        scope.agent,
-        scope.session,
-        item.id,
-    )
+    return ((scope.org, scope.space, scope.user, scope.agent, scope.session), item.id)
 
 
 def merge_scored(
