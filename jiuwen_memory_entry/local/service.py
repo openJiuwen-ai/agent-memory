@@ -206,6 +206,7 @@ class _LocalHttpServer(HttpServer):
             operator_binding,
             operator_destination,
         )
+        from jiuwen_memory_entry.portal.requests import PROFILE_SUMMARY_VERBS
 
         binding = operator_binding(
             self._service.home, security, self._service.token_db(), write_scope,
@@ -228,6 +229,15 @@ class _LocalHttpServer(HttpServer):
             binding=binding,
         )
         if destination is not None:
+            security, write_scope = destination
+        if verb in PROFILE_SUMMARY_VERBS:
+            scoped = self._portal_profile_security(security, write_scope)
+            if scoped is not security:
+                write_scope = replace(write_scope, space=scoped.auth.actor.space) if (
+                    write_scope is not None
+                ) else scoped.auth.actor
+            return scoped, write_scope
+        if destination is not None:
             return destination
 
         if verb not in OPERATOR_MEMORY_VERBS:
@@ -242,6 +252,25 @@ class _LocalHttpServer(HttpServer):
 
     def portal_agent_import_binding(self, security, write_scope):
         return self._service.agent_import_binding(security, write_scope)
+
+    def _portal_profile_security(self, security, write_scope):
+        auth = security.auth
+        if auth.auth_method != "local_token" or auth.delegation_id:
+            return security
+        try:
+            policy = self._service.install_policy(security)
+        except ValidationError:
+            return security
+        spec = HOSTS.get(policy.host)
+        if spec is None or spec.hook_scene is None:
+            return security
+        project, _, _ = self.scene_install(security, policy=policy)
+        if write_scope is not None and write_scope.space not in ("", project):
+            raise PermissionDeniedError("Portal profile is outside the installed project")
+        scoped = project_profile_context(security, project, surface=security.surface)
+        if scoped is None:
+            raise PermissionDeniedError("Portal profile requires the installed project owner")
+        return scoped
 
     def portal_task_scope(self, security):
         from jiuwen_memory_entry.local.portal_agents import operator_binding
