@@ -27,7 +27,7 @@ from jiuwen_memory_entry.local.home import (
     init_home,
 )
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
-from jiuwen_memory_entry.local.http_agents import AgentImportBusyError, HttpAgentTarget
+from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
     _load_install,
@@ -51,6 +51,7 @@ from jiuwen_memory_entry.local.scan import (
     SCAN_CHECK_EVERY,
     SCAN_FIRST_DELAY,
     _installs,
+    _same_instance,
     apply_host_homes,
     candidates,
     capture_host_homes,
@@ -66,8 +67,8 @@ from jiuwen_memory_entry.local.scan import (
 )
 
 logger = logging.getLogger(__name__)
-_WORKER_ACTIONS = {"scan", "enable", "connect", "verify", "disconnect"}
-_ACTIONS = _WORKER_ACTIONS | {"status", "disable"}
+_WORKER_ACTIONS = {"scan", "sources", "enable", "connect", "verify", "disconnect"}
+_ACTIONS = (_WORKER_ACTIONS - {"sources"}) | {"status", "disable"}
 _OWNER = "portal-operator"
 _INSTALL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 # A single connection can include a cold service start, reload and MCP handshake.
@@ -258,7 +259,7 @@ def _manage_install(home, action, target, http=None):
                 return {"issues": ["target_changed"]}
             try:
                 kept = http.disconnect(home, target) if http else disconnect(home, target)
-            except AgentImportBusyError:
+            except ConflictError:
                 return {"issues": ["agent_import_busy"]}
             return {"issues": ["kept_changes"] if kept else []}
     return {"issues": ["target_changed"]}
@@ -270,6 +271,39 @@ def run_action(
     """Only the worker mutates host configuration or applies saved host environment variables."""
     grant = load_scan_grant(home)
     apply_host_homes(grant)
+    if action == "sources":
+        try:
+            operator_homes = json.loads(
+                (home.run_dir / "portal-operator" / "host-homes.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (OSError, ValueError):
+            return {"roots": [], "types": []}
+        if not isinstance(operator_homes, dict):
+            return {"roots": [], "types": []}
+        for name in NATIVE_HOST_HOMES.values():
+            os.environ.pop(name, None)
+        for name in HOST_HOME_VARIABLES:
+            os.environ.pop(name, None)
+            value = operator_homes.get(name)
+            if isinstance(value, str) and Path(value).is_absolute():
+                os.environ[name] = value
+        install = _load_install(home, target)
+        if install is None or install.state != STATE_CONNECTED:
+            return {"roots": [], "types": []}
+        report = probe_all(replace(grant, allowed=True))
+        matches = [result for result in report.results
+                   if result.state == "found" and _same_instance(install, result)]
+        if matches and install.host == "dsh":
+            matches = [result for result in matches
+                       if result.memory_roots and result.importable]
+        if len(matches) != 1:
+            return {"roots": [], "types": []}
+        return {
+            "roots": list(matches[0].memory_roots),
+            "types": list(matches[0].importable),
+        }
     if action in {"disconnect", "verify"}:
         return _manage_install(home, action, target, http)
     if action == "enable":
@@ -573,6 +607,9 @@ if __name__ == "__main__":
         http = HttpAgentTarget(int(port), Scope(**json.loads(owner)), host)
     if operation not in _WORKER_ACTIONS:
         raise SystemExit(2)
-    sys.stdout.buffer.write(
-        json.dumps(run_action(MemoryHome(Path(directory)), operation, selection, http)).encode()
-    )
+    result = run_action(MemoryHome(Path(directory)), operation, selection, http)
+    if operation == "sources":
+        output = [result["roots"], result["types"]]
+    else:
+        output = result
+    sys.stdout.buffer.write(json.dumps(output).encode())

@@ -297,7 +297,11 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 
 #### 第三方 Agent 历史记忆导入
 
-固定个人 HTTP Portal 提供浏览器专用 `POST /v1/agent_import`。接口要求当前个人管理会话及本机回环访问。请求使用已接入卡片的 `install_id`；服务端决定来源目录和目标范围。管理会话的 `agent_connections` 状态附带 `history_import` 及按安装标识索引的 `import_jobs`。
+固定个人 HTTP Portal，以及绑定了已连接目标安装的本机 Operator Portal，提供浏览器专用
+`POST /v1/agent_import`。接口要求当前管理会话及本机回环访问。请求使用已接入卡片的
+`install_id`；服务端决定来源目录和目标范围。本机 Operator 的导入身份和写入范围必须来自
+入口绑定的目标安装，普通未绑定 Operator 会话不开放该能力。管理会话的
+`agent_connections` 状态附带 `history_import` 及按安装标识索引的 `import_jobs`。
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
@@ -306,7 +310,15 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 | `apply` | `plan_id` | `job`；重复确认返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前安装最近一次任务 |
 
-预览计划有有效期，只可用于原安装、授权与写入范围。预览不保存或变更同步授权。`apply` 校验安装快照与数据去向后保存授权并启动任务，启动前的冲突返回 409。后台复核发现来源或数据去向变化时，任务置为 `changed`，上次实际导入记录仍可查询。任务还可处于 `running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`state`、`started_at` 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、`unprocessed`、`truncated`。
+预览计划有有效期，只可用于原安装、授权与写入范围。预览不保存或变更授权。`apply` 校验
+安装身份、数据去向和可用的私有导入目录后，保存按来源安装、目标安装与完整目标 Scope
+分区的 Portal 授权并启动任务；该授权不覆盖 CLI 定时同步授权。启动前的冲突返回 409。
+执行期间同时持有来源与目标安装的同步锁，断开任一方会被拒绝；每次提交前重新校验两边的
+连接状态、令牌主体及目标项目范围。撤销或断开后保留已完成结果并停止后续写入。后台复核
+发现来源或数据去向变化时，任务置为 `changed`，上次实际导入记录仍可查询。任务还可处于
+`running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`state`、`started_at`
+及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
+`unprocessed`、`truncated`。
 
 候选抽取阶段发生模型服务错误或超时，且可以确认派生记忆尚未提交时，条目计入 `failed`，用户可重新预览并确认导入。`unconfirmed` 计入写入结果无法核实的来源条目，包括因历史写入结果未知而暂停重试的选中条目。正常写入中的条目仍计入 `unprocessed`。其他符合条件的条目仍可预览和导入。
 

@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-11 |
+| 最近一次修订日期 | 2026-12-14 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -290,6 +290,12 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
   安装；记忆页只在该本机会话内改用目标安装的现有令牌、主体和项目范围，扫描与接入仍按独立
   Operator 身份授权。该绑定不改变聊天 Agent、安装令牌、其他浏览器会话或目标安装的角色，
   不能跨组织，也不能提升为 `ADMIN` 或 `ROOT`。
+- 绑定目标安装的本机 Operator 可以进行历史记忆导入，但导入管理器必须使用服务端验证后的目标
+  安装令牌、主体和项目范围；来源仍须为仍连接且凭据有效的本机安装。普通未绑定 Operator 会话
+  不取得历史导入能力，导入也不能改用 Local 默认用户、空间或聊天 Agent 权限。每次写入前
+  重新校验目标和来源连接状态、令牌主体及目标项目；撤权或断开后停止后续提交。导入状态、
+  授权和账本使用独立私有目录，不复用普通 Local 数据目录的权限判断。导入执行期间同时持有
+  来源和目标安装的同步锁；断开源或目标安装必须等待该锁释放。
 - `${data_dir}/maintenance/*.secret` 与令牌文件受同一系统账号文件权限保护，同样不防同账号
   冒充。它是一次性本地管理授权，不是跨用户认证因子。服务只接受普通 0600 文件并在变更前
   原子领取；`ensure-membership` 的已有空间路径不授予 manager，缺失空间可登记首个 owner；

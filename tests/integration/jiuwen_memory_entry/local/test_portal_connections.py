@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import re
@@ -51,6 +52,7 @@ from jiuwen_memory_entry.local.scan import (
     probe_all,
     record_scan_start,
 )
+from jiuwen_memory_entry.local.sync.grant import new_grant
 from tests.integration.jiuwen_memory_entry.local.test_sync_endpoints import _local_only
 from tests.integration.portal.test_document_portal import (
     document_config,
@@ -1334,3 +1336,240 @@ def test_operator_and_background_scan_use_native_homes(service, tmp_path, monkey
     for key, path in expected.items():
         assert cards[key]["status"] == "connected", key
         assert cards[key]["target"] in path.read_text(encoding="utf-8")
+
+
+def test_operator_portal_imports_history_into_the_bound_installation(service, tmp_path):
+    from jiuwen_memory_entry.local.install import Installation, _write_record
+
+    home, discovery = service
+    target = Installation(
+        "jiuwenswarm-import-target",
+        "jiuwenswarm",
+        "jiuwenswarm-import-target",
+        Scope(org="local", user="workswarm-import-owner"),
+        "default",
+        state=STATE_CONNECTED,
+    )
+    _write_record(home, target)
+    step_token(home, target)
+
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    (codex / "memories").mkdir(parents=True)
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    source = codex / "memories" / "facts.md"
+    marker = f"local operator import {uuid4()}"
+    source.write_text(f"# Facts\n\n- {marker}\n", encoding="utf-8")
+    give_test_clients_membership(home, discovery, reader=target.actor)
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(
+        operator_url(home, target_install_id=target.install_id, agent="jiuwenswarm")
+    )
+    state = browser.agents()
+    assert state["availability"] == "ready"
+    assert state["history_import"] is True
+
+    cards = browser.perform("scan")
+    cards = browser.perform("connect", target=cards["codex", ""]["target"])
+    assert cards["codex", ""]["status"] == "connected"
+    source_id = cards["codex", ""]["target"]
+
+    def import_request(action, **fields):
+        status, result = browser.call(
+            "agent_import", {"action": action, "install_id": source_id, **fields}
+        )
+        assert status == 200, result
+        return result
+
+    options = import_request("options")
+    assert options["roots"] == [str(codex)]
+    assert "fact" in options["types"]
+    preview = import_request(
+        "preview", source_id=options["source_id"], types=["fact"],
+    )
+    assert preview["added"] == 1, preview
+    job = import_request("apply", plan_id=preview["plan_id"])["job"]
+    deadline = time.monotonic() + 20
+    while job["state"] == "running":
+        assert time.monotonic() < deadline, job
+        time.sleep(0.05)
+        job = import_request("status", job_id=job["job_id"])["job"]
+    assert (job["state"], job["added"], job["unprocessed"]) == ("complete", 1, 0), job
+
+    status, page = browser.call("list", personal_list(source="codex"))
+    assert status == 200, page
+    assert page["count"] == 1, page
+    item = page["items"][0]
+    assert marker in memory_content(item)
+    assert item["scope"] == {
+        "org": "local",
+        "space": "default",
+        "user": target.actor.user,
+        "agent": "jiuwenswarm",
+        "session": "",
+    }
+    assert item["system_metadata"]["source_app"] == "codex"
+    assert marker in source.read_text(encoding="utf-8")
+
+    standalone = Browser(f"http://127.0.0.1:{discovery.port}")
+    standalone.bootstrap(operator_url(home))
+    assert not standalone.agents().get("history_import")
+    status, denied = standalone.call(
+        "agent_import", {"action": "options", "install_id": source_id}
+    )
+    assert status == 403, denied
+
+    _write_record(home, dataclasses.replace(target, state="disconnected"))
+    state = browser.agents()
+    assert state["availability"] == "ready"
+    assert "history_import" not in state
+
+
+def test_operator_import_preserves_cli_sync_policy(service, tmp_path):
+    from jiuwen_memory_entry.local.install import Installation, _write_record
+
+    home, discovery = service
+    target = Installation(
+        "jiuwenswarm-policy-target", "jiuwenswarm", "jiuwenswarm-policy-target",
+        Scope(org="local", user="policy-owner"), "default", state=STATE_CONNECTED,
+    )
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    (codex / "memories").mkdir(parents=True)
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    (codex / "memories" / "facts.md").write_text("# Facts\n\n- policy test\n", encoding="utf-8")
+    _write_record(home, target)
+    step_token(home, target)
+    give_test_clients_membership(home, discovery, reader=target.actor)
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(
+        operator_url(home, target_install_id=target.install_id, agent="jiuwenswarm")
+    )
+    cards = browser.perform("scan")
+    cards = browser.perform("connect", target=cards["codex", ""]["target"])
+    source_id = cards["codex", ""]["target"]
+    cli_grant = dataclasses.replace(
+        new_grant([str(codex)], types={"fact"}, target_space="default"),
+        interval=3600, mirror_deletes=True,
+    )
+    source = _load_install(home, source_id)
+    _update_record(home, source, sync=cli_grant.as_dict())
+    options = browser.call(
+        "agent_import", {"action": "options", "install_id": source_id},
+    )[1]
+    preview = browser.call("agent_import", {
+        "action": "preview", "install_id": source_id,
+        "source_id": options["source_id"], "types": ["fact"],
+    })[1]
+    job = browser.call("agent_import", {
+        "action": "apply", "install_id": source_id, "plan_id": preview["plan_id"],
+    })[1]["job"]
+    deadline = time.monotonic() + 20
+    while job["state"] == "running":
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+        job = browser.call("agent_import", {
+            "action": "status", "install_id": source_id, "job_id": job["job_id"],
+        })[1]["job"]
+    assert job["state"] == "complete"
+    assert _load_install(home, source_id).sync == cli_grant.as_dict()
+
+
+def test_operator_import_uses_saved_host_directory_after_service_start(
+    service, tmp_path, monkeypatch,
+):
+    from jiuwen_memory_entry.local.install import Installation, _write_record
+
+    home, discovery = service
+    target = Installation(
+        "jiuwenswarm-late-target", "jiuwenswarm", "jiuwenswarm-late-target",
+        Scope(org="local", user="late-owner"), "default", state=STATE_CONNECTED,
+    )
+    _write_record(home, target)
+    step_token(home, target)
+    codex = tmp_path / "late-codex"
+    (codex / "memories").mkdir(parents=True)
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    (codex / "memories" / "facts.md").write_text("# Facts\n\n- late root\n", encoding="utf-8")
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(codex))
+    give_test_clients_membership(home, discovery, reader=target.actor)
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(
+        operator_url(home, target_install_id=target.install_id, agent="jiuwenswarm")
+    )
+    cards = browser.perform("scan")
+    cards = browser.perform("connect", target=cards["codex", ""]["target"])
+    source_id = cards["codex", ""]["target"]
+    status, options = browser.call(
+        "agent_import", {"action": "options", "install_id": source_id},
+    )
+    assert status == 200
+    assert options["roots"] == [str(codex)]
+    assert "fact" in options["types"]
+
+
+def test_operator_import_grants_are_partitioned_by_target(service, tmp_path):
+    from jiuwen_memory_entry.local.install import Installation, _write_record
+
+    home, discovery = service
+    targets = (
+        Installation(
+            "jiuwenswarm-import-a", "jiuwenswarm", "jiuwenswarm-import-a",
+            Scope(org="local", user="import-a"), "default", state=STATE_CONNECTED,
+        ),
+        Installation(
+            "jiuwenswarm-import-b", "jiuwenswarm", "jiuwenswarm-import-b",
+            Scope(org="local", user="import-b"), "default", state=STATE_CONNECTED,
+        ),
+    )
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    (codex / "memories").mkdir(parents=True)
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    (codex / "memories" / "facts.md").write_text("# Facts\n\n- partitioned\n", encoding="utf-8")
+    for target in targets:
+        _write_record(home, target)
+        step_token(home, target)
+        give_test_clients_membership(home, discovery, reader=target.actor)
+
+    def portal(target):
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(
+            operator_url(home, target_install_id=target.install_id, agent=target.actor.user)
+        )
+        return browser
+
+    first = portal(targets[0])
+    cards = first.perform("scan")
+    cards = first.perform("connect", target=cards["codex", ""]["target"])
+    source_id = cards["codex", ""]["target"]
+    options = first.call(
+        "agent_import", {"action": "options", "install_id": source_id},
+    )[1]
+    preview = first.call("agent_import", {
+        "action": "preview", "install_id": source_id,
+        "source_id": options["source_id"], "types": ["fact"],
+    })[1]
+    job = first.call("agent_import", {
+        "action": "apply", "install_id": source_id, "plan_id": preview["plan_id"],
+    })[1]["job"]
+    deadline = time.monotonic() + 20
+    while job["state"] == "running":
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+        job = first.call("agent_import", {
+            "action": "status", "install_id": source_id, "job_id": job["job_id"],
+        })[1]["job"]
+    assert job["state"] == "complete"
+
+    second = portal(targets[1])
+    second_preview = second.call("agent_import", {
+        "action": "preview", "install_id": source_id,
+        "source_id": options["source_id"], "types": ["fact"],
+    })[1]
+    assert second_preview["added"] == 1
+    first_again = first.call("agent_import", {
+        "action": "preview", "install_id": source_id,
+        "source_id": options["source_id"], "types": ["fact"],
+    })[1]
+    assert first_again["already_imported"] == 1
