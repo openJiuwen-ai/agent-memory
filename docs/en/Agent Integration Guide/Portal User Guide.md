@@ -114,6 +114,24 @@ Disconnect removes entries that still match the installation record and identifi
 
 The HTTP Portal supports both manual and scheduled connections for MCP memory reads and writes. The resident service management page, opened with `jiuwen-memory portal`, also supports local client hooks. In-process SDK Portals display the supported client catalog.
 
+#### Import existing WorkBuddy memories
+
+Use a personal HTTP Portal with a fixed write target or a local Operator Portal bound to a connected target installation. Under **Agent connections**, find the connected WorkBuddy client. Select **Import history** and expand **Choose what to import** under **Import existing memories**.
+
+- **Long-term facts and experience** reads `MEMORY.md` in the user directory and in authorized project memory directories.
+- **User profile** reads completed entries in `USER.md` and the visible content of cached profiles. It skips empty templates, timestamps, versions and raw JSON.
+- **Memory logs** reads logs in memory directories, including dated project files. This option does not import chats.
+
+Each time you open the dialog, user memories and all discovered projects are selected by default. **Source paths** shows the first selected directory and the number of additional projects. Hover over it to see all selected paths. Community Edition usually stores user memories in `~/.workbuddy`. If it contains one `user-<ID>-personal` directory, the importer looks there first for each of `MEMORY.md` and `USER.md`, then checks the root for missing files. If several personal directories exist, the importer skips account data to avoid mixing accounts.
+
+When projects are available, **Include project memories** starts collapsed and shows the selected count. To import only user memories, expand it and clear **Select all projects**. Search by name or path is available when there are multiple projects. **Select all matches** affects only matching projects. Clearing the search keeps your selections.
+
+To import only projects, clear **Include user memories** and keep **Import existing memories** selected. Keep **Long-term facts and experience** and **Memory logs** selected to include both `MEMORY.md` and dated files.
+
+For Community Edition with the default user directory, Portal looks for workspaces directly under `~/WorkBuddy`. For other locations, set `JIUWEN_WORKBUDDY_PROJECTS` on the server before starting the HTTP service. Use absolute workspace paths, for example `$env:JIUWEN_WORKBUDDY_PROJECTS = 'D:\projects\app;E:\work\demo'` in Windows PowerShell. On macOS and Linux, separate paths with `:`.
+
+Select **Allow reading and preview**, check the scope and counts, then select **Confirm import**. Filter by WorkBuddy in the memory library and search for the text. Repeating the import skips unchanged entries. Previously imported cache fragments are not automatically purged.
+
 ## Import historical memories from an Agent
 
 1. Open **Agent connections** in a local personal HTTP Portal that supports imports. Select **Import historical memories** on a connected client's row.

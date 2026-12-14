@@ -47,7 +47,7 @@ _INSTALL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 _PLAN_ID = re.compile(r"[a-f0-9]{32}")
 _REQUEST_FIELDS = {
     "options": set(),
-    "preview": {"source_id", "types", "retry_job_id", "reextract"},
+    "preview": {"source_id", "types", "root_ids", "retry_job_id", "reextract"},
     "apply": {"plan_id"},
     "status": {"job_id"},
 }
@@ -82,6 +82,28 @@ class _Preview:
 
 def _fingerprint(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _root_choices(install, sources) -> dict[str, str]:
+    if install.host != "workbuddy" or not sources.roots or not sources.types:
+        return {}
+    choices = {}
+    for root in (*sources.roots, *sources.workbuddy_projects):
+        choices[_fingerprint([install.install_id, root])] = root
+    return choices
+
+
+def _select_roots(payload: dict, choices: dict[str, str]) -> tuple[str, ...]:
+    """Resolve only IDs from the same installation's current source inventory."""
+    ids = payload["root_ids"]
+    if not choices or not isinstance(ids, list) or not ids:
+        raise ValidationError("select at least one available WorkBuddy source")
+    if len(ids) > len(choices) or not all(isinstance(key, str) and key in choices for key in ids):
+        raise ValidationError("invalid WorkBuddy source selection")
+    selected = set(ids)
+    if len(selected) != len(ids):
+        raise ValidationError("duplicate WorkBuddy source selection")
+    return tuple(path for key, path in choices.items() if key in selected)
 
 
 def _summary(report: SyncReport) -> dict:
@@ -194,22 +216,29 @@ class PortalAgentImports:
             target = sources.dsh_owner(self._home, install, self._http.installation_active)
             if not target:
                 raise ConflictError(message=_SOURCE_CHANGED)
+        roots, types = sources.roots, sources.types
+        choices = _root_choices(install, sources)
+        inventory = [target, roots, types]
+        if choices:
+            inventory.append(choices)
+        source_id = _fingerprint(inventory)
         if action == "options":
-            return self._options(install, sources, target, security)
+            return self._options(install, sources, target, security, source_id, choices)
         if target != install_id:
             raise ConflictError(message=_SOURCE_CHANGED)
-        roots, types = sources.roots, sources.types
-        source_id = _fingerprint([install_id, roots, types])
         if payload.get("source_id") != source_id:
             raise ConflictError(message=_SOURCE_CHANGED)
         if "retry_job_id" in payload:
             job_id = payload["retry_job_id"]
             if (
-                payload.keys() & {"types", "reextract"}
+                payload.keys() & {"types", "reextract", "root_ids"}
                 or not isinstance(job_id, str) or not _PLAN_ID.fullmatch(job_id)
             ):
                 raise ValidationError("expected an Agent import job ID for retry")
-            return self._retry_preview(install, roots, types, job_id, security)
+            available = tuple(choices.values()) if choices else roots
+            return self._retry_preview(install, available, types, job_id, security)
+        if "root_ids" in payload:
+            roots = _select_roots(payload, choices)
         if "reextract" in payload:
             mode = payload["reextract"]
             has_sessions = bool(roots) and "session_turn" in types
@@ -256,7 +285,7 @@ class PortalAgentImports:
             raise NotFoundError(message=message)
         return install
 
-    def _options(self, install, sources, target, security):
+    def _options(self, install, sources, target, security, source_id, choices):
         # Only options may switch to the live owner. Preview and apply pin that ID.
         if target != install.install_id:
             owner = self._installation(target)
@@ -264,7 +293,7 @@ class PortalAgentImports:
             if owner.host != "dsh" or install_instance_ref(owner).config_root != root:
                 raise ConflictError(message=_SOURCE_CHANGED)
         options = {
-            "source_id": _fingerprint([target, sources.roots, sources.types]),
+            "source_id": source_id,
             "roots": list(sources.roots),
             "types": list(sources.types),
             "egress": self._egress(security),
@@ -272,6 +301,11 @@ class PortalAgentImports:
         }
         if install.host == "dsh" and sources.roots:
             options["import_target"] = target
+        if choices:
+            options["root_choices"] = [
+                {"id": key, "path": path, "project": path != sources.roots[0]}
+                for key, path in choices.items()
+            ]
         return options
 
     def _egress(self, security):
@@ -305,6 +339,9 @@ class PortalAgentImports:
         message = "Agent import authorization changed; preview again"
         if grant is None or grant.revoked:
             raise ConflictError(message=message)
+        if install.host == "workbuddy" and set(grant.roots).issubset(roots):
+            # Retry only the confirmed subset, even if more projects appeared.
+            roots = grant.roots
         if (
             grant.target_space != self._target
             or grant.roots != roots or not grant.types.issubset(types)
@@ -414,13 +451,14 @@ class PortalAgentImports:
                 return {"job": previous}
             preview = self._plans.get(plan_id)
             install = self._pending_install(install_id, preview)
-            if install.host != "dsh":
+            recheck = install.host in {"dsh", "workbuddy"}
+            if not recheck:
                 self._start_import(install, preview, security)
-        if install.host == "dsh":
-            return self._confirm_dsh(install, preview, security)
+        if recheck:
+            return self._confirm_sources(install, preview, security)
         return {"job": self._job(install_id, plan_id)}
 
-    def _confirm_dsh(self, install, preview, security):
+    def _confirm_sources(self, install, preview, security):
         install_id = install.install_id
         plan_id = preview.plan.plan_id
         sources = self._http.source_roots(self._home, install)
@@ -431,9 +469,15 @@ class PortalAgentImports:
             if self._plans.get(plan_id) is not preview:
                 raise ConflictError(message="Agent import plan expired; preview again")
             install = self._pending_install(install_id, preview)
-            owner = sources.dsh_owner(self._home, install, self._http.installation_active)
-            if owner != install_id or sources.roots != preview.grant.roots:
-                raise ConflictError(message=_SOURCE_CHANGED)
+            if install.host == "dsh":
+                owner = sources.dsh_owner(self._home, install, self._http.installation_active)
+                if owner != install_id or sources.roots != preview.grant.roots:
+                    raise ConflictError(message=_SOURCE_CHANGED)
+            else:
+                choices = _root_choices(install, sources)
+                roots_available = set(preview.grant.roots).issubset(choices.values())
+                if not roots_available or not preview.grant.types.issubset(sources.types):
+                    raise ConflictError(message=_SOURCE_CHANGED)
             self._start_import(install, preview, security)
         return {"job": self._job(install_id, plan_id)}
 

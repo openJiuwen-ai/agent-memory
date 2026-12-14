@@ -74,6 +74,7 @@ def service(tmp_path, monkeypatch):
     home = MemoryHome(tmp_path / "memory")
     for variable in HOST_HOME_VARIABLES:
         monkeypatch.setenv(variable, str(tmp_path / variable))
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_PROJECTS", str(tmp_path / "workbuddy-project"))
     # Use the running Python by absolute path. No DSH CLI is installed in this fixture.
     monkeypatch.setenv("PATH", str(tmp_path))
     init_home(
@@ -826,6 +827,100 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
         second = import_request(browser, "apply", plan_id=preview["plan_id"])["job"]
         assert completed(browser, second)["state"] == "complete"
         assert browser.call("list", personal_list(source="codex"))[1]["count"] == 3
+
+
+def test_http_portal_workbuddy_imports_only_memory_content(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    root = tmp_path / ".workbuddy"
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_HOME", str(root))
+    custom = root / "memory" / "another-project"
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_PROJECTS", str(custom))
+    other = custom / ".workbuddy" / "memory"
+    other.mkdir(parents=True)
+    (other / "MEMORY.md").write_text("- unselected project", encoding="utf-8")
+    account = root / "user-demo-personal"
+    account.mkdir()
+    (account / "MEMORY.md").write_text(
+        "# MEMORY.md - 用户长期记忆\n\n用户明确要求记住的偏好（按编号记录）：\n\n"
+        "- 用户最喜欢的小动物是猫咪。\n- 喜欢喝绿茶。\n- 使用 Python。\n- 用中文回答。",
+        encoding="utf-8",
+    )
+    (account / "USER.md").write_text(
+        '---\nsummary: "User profile record"\n---\n# USER.md - About Your Human\n- **Name:**\n'
+        "## Context\n- 用户从事软件开发。", encoding="utf-8",
+    )
+    workspace = tmp_path / "WorkBuddy" / "sample-project"
+    project = workspace / ".workbuddy" / "memory"
+    project.mkdir(parents=True)
+    (project / "MEMORY.md").write_text("- 本项目使用 FastAPI。", encoding="utf-8")
+    (project / "2026-12-14.md").write_text(
+        "- 今天完成了登录模块联调。",
+        encoding="utf-8",
+    )
+    archive = root / "memory" / "demo_memory.md"
+    profile = (
+        "# User Memory Profile\n> Version: 0\n\n## Memory Block\n\n偏好简短的答复。\n\n---\n"
+        '<!-- RAW_JSON_START\n{"uid":"demo"}\nRAW_JSON_END -->'
+    )
+    archive.write_text(profile, encoding="utf-8")
+    config = tmp_path / "portal.yml"
+    config.write_text("memory_api: {}\n", encoding="utf-8")
+    with running_http_portal(config) as browser:
+        key = ("workbuddy", "community")
+        card = browser.perform("scan")[key]
+        install_id = browser.perform("connect", target=card["target"])[key]["target"]
+
+        def request(action, **fields):
+            status, response = browser.call(
+                "agent_import", {"action": action, "install_id": install_id, **fields}
+            )
+            assert status == 200, response
+            return response
+
+        options = request("options")
+        assert set(options["types"]) == {"fact", "profile", "daily_log"}
+        assert options["roots"] == [str(root)]
+        choices = {row["path"]: row["id"] for row in options["root_choices"]}
+        assert set(choices) == {str(root), str(project), str(other)}
+        selection = {"source_id": options["source_id"], "types": options["types"]}
+
+        def confirm(preview, expected):
+            assert preview["added"] == expected, preview
+            job = request("apply", plan_id=preview["plan_id"])["job"]
+            deadline = time.monotonic() + 20
+            while job["state"] == "running":
+                assert time.monotonic() < deadline, job
+                time.sleep(0.05)
+                job = request("status", job_id=job["job_id"])["job"]
+            assert (job["state"], job["created_memories"]) == ("complete", expected), job
+
+        # Existing clients send no IDs. Discovery alone cannot extend their grants.
+        confirm(request("preview", **selection), 6)
+        project_only = request("preview", **selection, root_ids=[choices[str(project)]])
+        assert (project_only["added"], project_only["already_imported"]) == (2, 0)
+        selection["root_ids"] = [choices[str(root)], choices[str(project)]]
+        preview = request("preview", **selection)
+        assert preview["already_imported"] == 6
+        confirm(preview, 2)
+        status, result = browser.call("list", personal_list(source="workbuddy"))
+        assert status == 200 and result["count"] == 8, result
+        assert {memory_content(item) for item in result["items"]} == {
+            "用户最喜欢的小动物是猫咪。", "偏好简短的答复。", "用户从事软件开发。",
+            "喜欢喝绿茶。", "使用 Python。", "用中文回答。",
+            "本项目使用 FastAPI。", "今天完成了登录模块联调。",
+        }
+        archive.write_text(profile.replace("Version: 0", "Version: 1"), encoding="utf-8")
+        repeat = request("preview", **selection)
+        assert (repeat["added"], repeat["already_imported"]) == (0, 8), repeat
+        selection["root_ids"] = [choices[str(other)]]
+        confirm(request("preview", **selection), 1)
+        selection["root_ids"] = [choices[str(root)], choices[str(other)]]
+        combined = request("preview", **selection)
+        assert (combined["added"], combined["already_imported"]) == (0, 7), combined
 
 
 def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monkeypatch):
@@ -1706,7 +1801,10 @@ def test_operator_and_background_scan_use_native_homes(service, tmp_path, monkey
         assert cards[key]["target"] in path.read_text(encoding="utf-8")
 
 
-def test_operator_portal_imports_history_into_the_bound_installation(service, tmp_path):
+@pytest.mark.parametrize("host, edition", [("codex", ""), ("workbuddy", "community")])
+def test_operator_portal_imports_history_into_the_bound_installation(
+    service, tmp_path, host, edition,
+):
     home, discovery = service
     target = Installation(
         "jiuwenswarm-import-target",
@@ -1719,10 +1817,17 @@ def test_operator_portal_imports_history_into_the_bound_installation(service, tm
     _write_record(home, target)
     step_token(home, target)
 
-    codex = tmp_path / "JIUWEN_CODEX_HOME"
-    (codex / "memories").mkdir(parents=True)
-    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
-    source = codex / "memories" / "facts.md"
+    if host == "workbuddy":
+        root = tmp_path / "JIUWEN_WORKBUDDY_HOME"
+        root.mkdir()
+        (root / "MEMORY.md").write_text("- Unselected user fact", encoding="utf-8")
+        source = tmp_path / "workbuddy-project" / ".workbuddy" / "memory" / "MEMORY.md"
+        source.parent.mkdir(parents=True)
+    else:
+        root = tmp_path / "JIUWEN_CODEX_HOME"
+        (root / "memories").mkdir(parents=True)
+        (root / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+        source = root / "memories" / "facts.md"
     marker = f"local operator import {uuid4()}"
     source.write_text(f"# Facts\n\n- {marker}\n", encoding="utf-8")
     give_test_clients_membership(home, discovery, reader=target.actor)
@@ -1736,9 +1841,9 @@ def test_operator_portal_imports_history_into_the_bound_installation(service, tm
     assert state["history_import"] is True
 
     cards = browser.perform("scan")
-    cards = browser.perform("connect", target=cards["codex", ""]["target"])
-    assert cards["codex", ""]["status"] == "connected"
-    source_id = cards["codex", ""]["target"]
+    cards = browser.perform("connect", target=cards[host, edition]["target"])
+    assert cards[host, edition]["status"] == "connected"
+    source_id = cards[host, edition]["target"]
 
     def import_request(action, **fields):
         status, result = browser.call(
@@ -1748,10 +1853,15 @@ def test_operator_portal_imports_history_into_the_bound_installation(service, tm
         return result
 
     options = import_request("options")
-    assert options["roots"] == [str(codex)]
+    assert options["roots"] == [str(root)]
     assert "fact" in options["types"]
+    selection = {}
+    if host == "workbuddy":
+        project, = [choice for choice in options["root_choices"] if choice["project"]]
+        assert project["path"] == str(source.parent)
+        selection["root_ids"] = [project["id"]]
     preview = import_request(
-        "preview", source_id=options["source_id"], types=["fact"],
+        "preview", source_id=options["source_id"], types=["fact"], **selection,
     )
     assert preview["added"] == 1, preview
     job = import_request("apply", plan_id=preview["plan_id"])["job"]
@@ -1762,7 +1872,7 @@ def test_operator_portal_imports_history_into_the_bound_installation(service, tm
         job = import_request("status", job_id=job["job_id"])["job"]
     assert (job["state"], job["added"], job["unprocessed"]) == ("complete", 1, 0), job
 
-    status, page = browser.call("list", personal_list(source="codex"))
+    status, page = browser.call("list", personal_list(source=host))
     assert status == 200, page
     assert page["count"] == 1, page
     item = page["items"][0]
@@ -1774,7 +1884,7 @@ def test_operator_portal_imports_history_into_the_bound_installation(service, tm
         "agent": "jiuwenswarm",
         "session": "",
     }
-    assert item["system_metadata"]["source_app"] == "codex"
+    assert item["system_metadata"]["source_app"] == host
     assert marker in source.read_text(encoding="utf-8")
 
     standalone = Browser(f"http://127.0.0.1:{discovery.port}")
