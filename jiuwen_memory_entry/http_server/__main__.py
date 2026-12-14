@@ -249,6 +249,13 @@ class HttpServer(Server):
         """Return the configured Agent write scope for its bound Portal owner."""
         return self._http_agent_write_scope if owner == self._http_agent_owner else None
 
+    def portal_agent_import_binding(self, security, write_scope):
+        """Return the import manager and the identity it may use for this Portal."""
+        imports = self.agent_imports
+        if imports is None or not imports.matches_scope(write_scope):
+            return None
+        return imports, security, write_scope
+
     def portal_task_scope(self, security):
         actor = security.auth.actor
         space = self._portal_task_space
@@ -772,11 +779,15 @@ class HttpServer(Server):
                                     raise PermissionDeniedError(message="local browser required")
                                 manager = srv.agent_manager(self.server.server_address)
                             if verb == AGENT_IMPORT_VERB:
-                                if manager is None or manager.http is None:
+                                binding = srv.portal_agent_import_binding(
+                                    security, write_scope,
+                                )
+                                if manager is None or binding is None:
                                     raise PermissionDeniedError(
                                         message="Agent import is unavailable",
                                     )
-                                body = srv.agent_imports.request(payload, security, write_scope)
+                                imports, import_security, import_scope = binding
+                                body = imports.request(payload, import_security, import_scope)
                             else:
                                 if verb != "agent_connections":
                                     security, write_scope = srv.browser_memory_context(
@@ -792,22 +803,24 @@ class HttpServer(Server):
                                     agent_connections=manager,
                                     task_memory_scope=task_memory_scope,
                                 )
-                                if verb == "agent_connections" and manager and manager.http:
-                                    body["history_import"] = bool(
-                                        body["availability"] == "ready"
-                                        and srv.agent_imports.matches_scope(write_scope)
-                                    )
-                                    if body["history_import"]:
-                                        import_ids = []
-                                        for client in body["clients"]:
-                                            install_id = (
-                                                client.get("import_target") or client["target"]
-                                            )
-                                            if client["status"] == "connected" and install_id:
-                                                import_ids.append(install_id)
-                                        body["import_jobs"] = srv.agent_imports.latest_jobs(
-                                            import_ids
+                                binding = (
+                                    srv.portal_agent_import_binding(security, write_scope)
+                                    if verb == "agent_connections" and manager
+                                    else None
+                                )
+                                if binding is not None and body["availability"] == "ready":
+                                    imports, _, _ = binding
+                                    body["history_import"] = True
+                                    import_ids = []
+                                    for client in body["clients"]:
+                                        install_id = (
+                                            client.get("import_target") or client["target"]
                                         )
+                                        if client["status"] == "connected" and install_id:
+                                            import_ids.append(install_id)
+                                    body["import_jobs"] = imports.latest_jobs(
+                                        import_ids
+                                    )
                         elif verb == _PROFILE_PREFETCH_VERB:
                             if payload != {}:
                                 raise ValidationError("profile prefetch requires an empty object")

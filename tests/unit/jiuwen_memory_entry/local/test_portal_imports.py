@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import time
 from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
@@ -27,15 +29,16 @@ from jiuwen_memory_entry.local.home import MemoryHome
 from jiuwen_memory_entry.local.http_agents import AgentImportBusyError, HttpAgentTarget
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
+    STATE_DISCONNECTED,
     Installation,
     InstanceRef,
-    set_sync_grant,
+    _write_record,
+    disconnect,
 )
 from jiuwen_memory_entry.local.locks import file_lock, private_directory
 from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, run_action
-from jiuwen_memory_entry.local.portal_imports import PortalAgentImports
-from jiuwen_memory_entry.local.scan import ProbeResult, ScanReport
-from jiuwen_memory_entry.local.sync.grant import SyncGrant
+from jiuwen_memory_entry.local.portal_imports import PortalAgentImports, PortalImportActivity
+from jiuwen_memory_entry.local.service import _LocalAgentImportTarget
 from jiuwen_memory_entry.local.sync.ledger import OutputRow, SourceRow, SyncLedger
 from jiuwen_memory_entry.local.sync.model import SyncReport
 from jiuwen_memory_entry.local.sync.plan import PlanChanged
@@ -49,7 +52,7 @@ class ImportScenario:
     def __init__(self, tmp_path, monkeypatch):
         self.root = str(tmp_path)
         self.home = MemoryHome(tmp_path / "service")
-        self.ledger_path = self.home.data_dir / "local_sync.db"
+        self.ledger_path = self.home.data_dir / "portal-import" / "local_sync.db"
         self.target = HttpAgentTarget(port=1234, owner=Scope(org="local", user="owner"))
         self.install = Installation(
             "codex-import", "codex", "connector", self.target.owner, "default",
@@ -61,8 +64,10 @@ class ImportScenario:
         self.item_ids = ("fact|memory|fresh",)
         self.preview_counts = {}
         self.saved_grants = []
+        self.grants = {}
         self.scans = []
         self.workers = []
+        self.engine_options = {}
         self.apply_error = None
         self.apply_report = SyncReport()
         self.target.prepare_home(self.home)
@@ -78,8 +83,13 @@ class ImportScenario:
             "jiuwen_memory_entry.local.portal_imports._load_install",
             self.load_install,
         )
-        monkeypatch.setattr("jiuwen_memory_entry.local.portal_imports.probe_all", self.probe)
-        monkeypatch.setattr("jiuwen_memory_entry.local.portal_imports.set_sync_grant", self.persist)
+        monkeypatch.setattr(
+            HttpAgentTarget,
+            "source_roots",
+            lambda *_args: ((self.root,), ("fact", "session_turn")),
+        )
+        monkeypatch.setattr(PortalAgentImports, "_load_grant", self.load_grant)
+        monkeypatch.setattr(PortalAgentImports, "_save_grant", self.save_grant)
         monkeypatch.setattr("jiuwen_memory_entry.local.portal_imports.SyncEngine", self.engine)
         monkeypatch.setattr(
             "jiuwen_memory_entry.local.portal_imports.ThreadPoolExecutor",
@@ -89,24 +99,20 @@ class ImportScenario:
     def load_install(self, _home, install_id):
         return self.install if install_id == self.install.install_id else None
 
-    def probe(self, _grant):
-        result = ProbeResult(
-            "codex", {"config_root": self.root}, (), (self.root,), ("fact", "session_turn"),
-            "found",
-        )
-        return ScanReport([result], [], [])
+    def load_grant(self, install_id):
+        return self.grants.get(install_id)
 
-    def persist(self, _home, _install_id, grant, *, expected):
-        assert expected == self.install
+    def save_grant(self, install_id, grant, *, expected):
+        assert self.grants.get(install_id) == expected
         self.saved_grants.append(grant)
-        self.install = replace(self.install, sync=grant.as_dict())
-        return self.install
+        self.grants[install_id] = grant
 
     def submit(self, callback, *args):
         self.workers.append(partial(callback, *args))
 
     def engine(self, _api, _ledger, *, retry_writes, reextract, **_options):
         assert reextract is None
+        self.engine_options = _options
         return SimpleNamespace(run_scan=partial(self.scan, retry_writes=retry_writes))
 
     def scan(self, _security, _install, _reader, _access, grant, *, dry_run, plan, retry_writes):
@@ -127,10 +133,10 @@ class ImportScenario:
         return f"{grant.grant_id}|{grant.target_space}|{self.root}|{item_id}"
 
     @contextmanager
-    def endpoint(self, *, authorize=lambda *_: True):
+    def endpoint(self, *, authorize=lambda *_: True, activity=None, target=None):
         imports = PortalAgentImports(
-            self.home, self.target, SimpleNamespace(receipt_epoch="test"), authorize,
-            memory_settings=self.settings,
+            self.home, target or self.target, SimpleNamespace(receipt_epoch="test"), authorize,
+            memory_settings=self.settings, activity=activity,
         )
         try:
             yield imports
@@ -153,7 +159,8 @@ def scenario(tmp_path, monkeypatch):
 
 
 def test_running_import_reports_busy_for_a_new_preview_or_confirmation(scenario):
-    with scenario.endpoint() as imports:
+    target = replace(scenario.target, target_install_id="jiuwenswarm-target")
+    with scenario.endpoint(target=target) as imports:
         first = scenario.preview(imports, types=["fact"])
         scenario.request(imports, "apply", plan_id=first["plan_id"])
 
@@ -165,6 +172,8 @@ def test_running_import_reports_busy_for_a_new_preview_or_confirmation(scenario)
             scenario.request(imports, "apply", install_id="another-install", plan_id="a" * 32)
         with pytest.raises(AgentImportBusyError):
             imports.check_disconnect(scenario.install.install_id)
+        with pytest.raises(AgentImportBusyError):
+            imports.check_disconnect("jiuwenswarm-target")
         imports.check_disconnect("another-install")
         connections = PortalAgentConnections(
             scenario.home, lambda *_: True, http=scenario.target,
@@ -173,6 +182,177 @@ def test_running_import_reports_busy_for_a_new_preview_or_confirmation(scenario)
         payload = {"action": "disconnect", "target": scenario.install.install_id}
         with pytest.raises(AgentImportBusyError):
             connections.request(payload, None)
+
+
+def test_shared_import_activity_blocks_a_second_target_manager(scenario):
+    activity = PortalImportActivity()
+    second_target = replace(
+        scenario.target,
+        write_scope=Scope(org="local", space="second-target", user="owner", agent="main"),
+    )
+    with (
+        scenario.endpoint(activity=activity) as first,
+        scenario.endpoint(activity=activity, target=second_target) as second,
+    ):
+        preview = scenario.preview(first, types=["fact"])
+        scenario.request(first, "apply", plan_id=preview["plan_id"])
+
+        with pytest.raises(AgentImportBusyError):
+            scenario.preview(second, types=["fact"])
+        with pytest.raises(AgentImportBusyError):
+            second.check_disconnect(scenario.install.install_id)
+
+
+def test_shared_activity_keeps_same_scope_job_running(scenario):
+    activity = PortalImportActivity()
+    with (
+        scenario.endpoint(activity=activity) as first,
+        scenario.endpoint(activity=activity) as second,
+    ):
+        preview = scenario.preview(first, types=["fact"])
+        scenario.request(first, "apply", plan_id=preview["plan_id"])
+
+        job = second.latest_jobs([scenario.install.install_id])[scenario.install.install_id]
+        assert job["state"] == "running"
+
+
+def test_same_scope_installations_use_distinct_job_partitions(scenario):
+    activity = PortalImportActivity()
+    first_target = replace(scenario.target, target_install_id="jiuwenswarm-first")
+    second_target = replace(scenario.target, target_install_id="jiuwenswarm-second")
+    with (
+        scenario.endpoint(activity=activity, target=first_target) as first,
+        scenario.endpoint(activity=activity, target=second_target) as second,
+    ):
+        preview = scenario.preview(first, types=["fact"])
+        scenario.request(first, "apply", plan_id=preview["plan_id"])
+
+        assert first.latest_jobs([scenario.install.install_id])[scenario.install.install_id][
+            "state"
+        ] == "running"
+        assert second.latest_jobs([scenario.install.install_id]) == {}
+
+
+def test_import_holds_source_and_target_sync_locks(scenario, monkeypatch):
+    locked = []
+
+    @contextmanager
+    def record_lock(path, **_kwargs):
+        locked.append(path.parent.name)
+        yield
+
+    monkeypatch.setattr("jiuwen_memory_entry.local.portal_imports.file_lock", record_lock)
+    target = replace(scenario.target, target_install_id="jiuwenswarm-target")
+    with scenario.endpoint(target=target) as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        scenario.workers[0]()
+
+    assert locked == ["jiuwenswarm-target"]
+    assert scenario.engine_options["lock_path"] == (
+        scenario.home.installs_dir / scenario.install.install_id / "sync.lock"
+    )
+
+
+def test_disconnect_obeys_the_import_lock(tmp_path):
+    home = MemoryHome(tmp_path / "service")
+    install = Installation(
+        "source-install", "codex", "source-install", Scope(org="local"),
+        "default", state=STATE_CONNECTED, instance=InstanceRef("codex", str(home.root)),
+    )
+    _write_record(home, install)
+    lock_path = home.installs_dir / install.install_id / "sync.lock"
+
+    with file_lock(lock_path):
+        with pytest.raises(ConflictError, match="import or sync is running"):
+            disconnect(home, install.install_id)
+
+
+def test_import_storage_uses_a_dedicated_private_directory(scenario):
+    with scenario.endpoint() as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        scenario.request(imports, "apply", plan_id=preview["plan_id"])
+
+    assert scenario.ledger_path.parent == scenario.home.data_dir / "portal-import"
+    if os.name != "nt":
+        mode = stat.S_IMODE(scenario.ledger_path.parent.stat().st_mode)
+        assert mode & 0o077 == 0
+
+
+def test_import_grant_rechecks_source_installation(scenario, monkeypatch):
+    checks = 0
+
+    def installation_active(_target, _home, _install_id):
+        nonlocal checks
+        checks += 1
+        return True
+
+    monkeypatch.setattr(HttpAgentTarget, "installation_active", installation_active)
+
+    with scenario.endpoint() as imports:
+        scenario.preview(imports, types=["fact"])
+        grant_check = scenario.engine_options["grant_check"]
+        checks = 0
+        assert grant_check(object())
+        assert grant_check(object())
+
+    assert checks == 2
+
+
+def test_import_grant_rejects_an_inactive_source(scenario, monkeypatch):
+    active = True
+
+    def installation_active(_target, _home, _install_id):
+        return active
+
+    monkeypatch.setattr(HttpAgentTarget, "installation_active", installation_active)
+
+    with scenario.endpoint() as imports:
+        scenario.preview(imports, types=["fact"])
+        grant_check = scenario.engine_options["grant_check"]
+        active = False
+        assert not grant_check(object())
+
+
+def _write_registered_install(home, install_id, actor, token_db):
+    install = Installation(
+        install_id, "codex", install_id, actor, "default",
+        state=STATE_CONNECTED, instance=InstanceRef("codex", str(home.root)),
+    )
+    _write_record(home, install)
+    token = issue_token()
+    token_path = home.installs_dir / install_id / "token"
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    token_path.write_text(token, encoding="utf-8")
+    with closing(LocalTokenStore(str(token_db))) as store:
+        store.register(install_id, token_digest(token), actor, Role.USER)
+    return install
+
+
+@pytest.mark.parametrize("invalidate", ["revoke", "disconnect", "project"])
+def test_local_target_revalidates_binding_on_each_check(tmp_path, invalidate):
+    home = MemoryHome(tmp_path / "service")
+    home.data_dir.mkdir(parents=True, exist_ok=True)
+    token_db = home.data_dir / "tokens.db"
+    target = _write_registered_install(
+        home, "jiuwenswarm-target", Scope(org="local", user="owner"), token_db,
+    )
+    source = _write_registered_install(
+        home, "codex-source", Scope(org="local", user="source"), token_db,
+    )
+    validator = _LocalAgentImportTarget(
+        replace(target.actor, space=target.project), str(token_db), target.install_id,
+    )
+
+    assert validator.installation_active(home, source.install_id)
+    if invalidate == "revoke":
+        with closing(LocalTokenStore(str(token_db))) as store:
+            store.revoke(target.install_id)
+    elif invalidate == "disconnect":
+        _write_record(home, replace(target, state=STATE_DISCONNECTED))
+    else:
+        _write_record(home, replace(target, project="changed"))
+    assert not validator.installation_active(home, source.install_id)
 
 
 def test_import_rejects_wrong_scope_and_unauthorized_operation(scenario):
@@ -191,15 +371,10 @@ def test_shared_dsh_install_offers_the_official_session_source(scenario, monkeyp
         scenario.install, host="dsh", instance=InstanceRef("dsh", scenario.root, profile="default"),
         entries=[{"value": {"profile": name}} for name in ("desktop", "web", "dsh-tui")],
     )
-    desktop = ProbeResult(
-        "dsh", {"config_root": scenario.root, "profile": "desktop"},
-        (), (scenario.root,), ("session_turn",), "found",
-    )
-    web = replace(desktop, instance={**desktop.instance, "profile": "web"},
-                  memory_roots=(), importable=())
     monkeypatch.setattr(
-        "jiuwen_memory_entry.local.portal_imports.probe_all",
-        lambda _grant: ScanReport([desktop, web], [], []),
+        HttpAgentTarget,
+        "source_roots",
+        lambda *_args: ((scenario.root,), ("session_turn",)),
     )
     with scenario.endpoint() as imports:
         options = scenario.request(imports, "options")
@@ -229,23 +404,24 @@ def test_import_rejects_stale_source_and_expired_plan(scenario, monkeypatch):
     assert not scenario.saved_grants and not scenario.workers and not scenario.ledger_path.exists()
 
 
-def test_apply_keeps_concurrent_install_change_when_grant_compare_fails(scenario, monkeypatch):
+def test_apply_keeps_concurrent_install_change_when_grant_save_conflicts(
+    scenario, monkeypatch,
+):
     path = scenario.home.installs_dir / scenario.install.install_id / "install.json"
     changed = replace(scenario.install, project="changed-by-another-operation")
     changed_payload = json.dumps(asdict(changed))
 
-    def persist(home, install_id, grant, *, expected):
-        assert expected == scenario.install
+    def save_grant(_imports, _install_id, _grant, *, expected):
         path.write_text(changed_payload, encoding="utf-8")
-        return set_sync_grant(home, install_id, grant, expected=expected)
+        raise ConflictError(message="Agent import authorization changed")
 
-    monkeypatch.setattr("jiuwen_memory_entry.local.portal_imports.set_sync_grant", persist)
+    monkeypatch.setattr(PortalAgentImports, "_save_grant", save_grant)
     with scenario.endpoint() as imports:
         preview = scenario.preview(imports, types=["fact"])
-        with pytest.raises(ConflictError, match="installation changed"):
+        with pytest.raises(ConflictError, match="authorization changed"):
             scenario.request(imports, "apply", plan_id=preview["plan_id"])
     assert path.read_text(encoding="utf-8") == changed_payload
-    assert not scenario.workers and not scenario.ledger_path.exists()
+    assert not scenario.workers
 
 
 def test_disconnect_worker_reports_busy_for_locked_install(scenario):
@@ -262,7 +438,8 @@ def test_import_restart_distinguishes_completed_failed_unconfirmed_and_unprocess
     install_id = scenario.install.install_id
     scenario.item_ids = tuple(f"fact|memory|{marker}" for marker in "abcde")
     scenario.preview_counts = dict(blocked=2, skipped=2, previously_without_output=2)
-    private_directory(scenario.home.data_dir)
+    scenario.ledger_path.parent.mkdir(parents=True, mode=0o700)
+    private_directory(scenario.ledger_path.parent)
     with scenario.endpoint() as imports:
         preview = scenario.preview(imports, types=["fact"])
         grant, _ = scenario.scans[-1]
@@ -337,7 +514,7 @@ def test_retry_preview_is_limited_to_safe_failures_from_that_batch(scenario):
         assert scenario.request(imports, "options")["job"]["job_id"] == first["plan_id"]
         scenario.preview(imports, types=["fact"])
         assert scenario.scans[-1][0].version == grant.version + 1
-        assert SyncGrant.from_dict(scenario.install.sync) == grant
+        assert scenario.load_grant(scenario.install.install_id) == grant
         result = scenario.preview(imports, retry_job_id=first["plan_id"])
         assert result["retry_requires_confirmation"] is False
         key = scenario.key(grant, "session_turn|session|failed")
