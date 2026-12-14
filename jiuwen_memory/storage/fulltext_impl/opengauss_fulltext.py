@@ -147,7 +147,6 @@ class OpenGaussFulltextStore(OpenGaussStoreBase, FulltextStore):
             logger.warning("openGauss metadata is not a JSON object for doc %s, using empty dict", doc_id)
             return {}
         return parsed
-        return parsed
 
     @staticmethod
     def _plan_index(plan: Any) -> str | None:
