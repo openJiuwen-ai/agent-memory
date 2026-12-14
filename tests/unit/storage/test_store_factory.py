@@ -195,6 +195,14 @@ def test_fs_update_overwrites(fs: LocalFSStore) -> None:
         assert fh.read() == b"newer"
 
 
+def test_fs_update_nested_ref_works(fs: LocalFSStore) -> None:
+    """嵌套 ref（含子目录）的 update 正常工作：临时文件前缀取 basename 不带目录。"""
+    fs.insert(SCOPE, "a/b/x.bin", io.BytesIO(b"old"))
+    fs.update(SCOPE, "a/b/x.bin", io.BytesIO(b"newer"))
+    with fs.get(SCOPE, "a/b/x.bin") as fh:
+        assert fh.read() == b"newer"
+
+
 def test_fs_insert_conflict(fs: LocalFSStore) -> None:
     fs.insert(SCOPE, "x", io.BytesIO(b"a"))
     with pytest.raises(ConflictError):
