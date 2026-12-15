@@ -81,6 +81,21 @@ class ManagedLLM(LLM):
         with self.lease() as model:
             model.health()
 
+    @property
+    def context_window(self) -> int | None:
+        with self.lease() as model:
+            return getattr(model, "context_window", None)
+
+    @property
+    def output_token_limit(self) -> int | None:
+        with self.lease() as model:
+            return getattr(model, "output_token_limit", None)
+
+    def count_tokens(self, text: str) -> int | None:
+        with self.lease() as model:
+            counter = getattr(model, "count_tokens", None)
+            return counter(text) if callable(counter) else None
+
     def chat(self, messages, **options):
         with self.lease() as model:
             return model.chat(messages, **options)

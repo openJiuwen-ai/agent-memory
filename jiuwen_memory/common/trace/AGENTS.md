@@ -8,7 +8,7 @@
 | 文件 | 职责 |
 |---|---|
 | trace.py | TraceCollector / TraceProducer、noop_collector 禁用实例接口、三级过滤、ContextVar 容器/当前 span、执行预算、局部捕获 |
-| runtime.py | trace 具名实例装配、API/执行器绑定、任务策略选择与独立作用域 |
+| runtime.py | trace 具名实例装配、API/执行器绑定、任务策略选择、独立作用域和任务 ID 传递 |
 | trace_impl/ | noop_trace.py / memory_trace.py / log_trace.py / memory_log_trace.py 内置注册 |
 | __init__.py | 对业务与自定义插件公开的接口导出 |
 

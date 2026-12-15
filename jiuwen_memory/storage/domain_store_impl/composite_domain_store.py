@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from jiuwen_memory.common.errors import (
+    BackendError,
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
@@ -773,10 +774,13 @@ class CompositeDomainStore(DomainStore):
         # （unit_id 当 key、unit_json 当 raw_bytes），无需区分来源。非文档维持原 KV.list 路径。
         if self.should_write_document():
             entries = self._raw_shadow_index().list_units(scope)
+            require_complete = kwargs.get("require_complete", False)
             if self._experience_partition:
                 partition_entries = []
                 for key, raw in entries:
                     unit = load_memory_unit(raw, scope=scope, key=key)
+                    if unit is None and require_complete:
+                        raise BackendError("Unreadable document memory")
                     if unit is not None and self._in_document_partition(unit):
                         partition_entries.append((key, raw))
                 entries = partition_entries
@@ -792,6 +796,10 @@ class CompositeDomainStore(DomainStore):
                 filters=filters,
                 extensions=extensions,
             )
+            # An unfiltered summary scan must not mistake skipped rows for deletions.
+            unfiltered = not memory_types and filters is None
+            if require_complete and unfiltered and result.count != len(entries):
+                raise BackendError("Incomplete document memory list")
         else:
             result = self._kv().list(
                 scope,

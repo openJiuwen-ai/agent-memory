@@ -279,3 +279,21 @@ def test_empty_response_can_recover_with_valid_empty_json(llm_class, first_conte
         assert create.call_count == calls
     finally:
         llm.close()
+
+
+def test_openai_reports_request_local_usage_without_content():
+    from types import SimpleNamespace
+
+    from jiuwen_memory.common.llm.base import ChatUsage, chat_usage
+
+    model = _make_mock_llm()
+    response = model.client.chat.completions.create.return_value
+    response.usage = SimpleNamespace(prompt_tokens=201, completion_tokens=17)
+    response.choices[0].finish_reason = "length"
+    counters = ChatUsage()
+    token = chat_usage.set(counters)
+    try:
+        model.chat([ChatMessage(role="user", content="private")])
+    finally:
+        chat_usage.reset(token)
+    assert counters == ChatUsage(201, 17, "length")

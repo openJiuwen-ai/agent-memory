@@ -1168,7 +1168,7 @@ const messages = {
   dreamingConflict: ["整理时检测到变更冲突，请稍后重试", "A conflict occurred during organization. Try again later."],
   dreamingBackendError: ["记忆服务暂时不可用，请稍后重试", "The memory service is temporarily unavailable. Try again later."],
   dreamingCancelled: ["本次整理已取消", "Organization was cancelled."],
-  dreamingResultPending: ["暂未收到整理结果，任务可能仍在运行，请稍后查看整理记录", "The result is still pending. Check the organization history later."],
+  dreamingResultPending: ["整理仍在进行，完成后将自动刷新记忆列表。", "Still organizing memories. The list will refresh automatically when ready."],
   dreamingManual: ["手动整理", "Manual run"],
   dreamingAutomatic: ["自动整理", "Automatic run"],
   dreamingHistory: ["整理记录", "Organization history"],
@@ -1208,6 +1208,8 @@ const messages = {
   profileSummaryUpdate: ["更新摘要", "Update summary"],
   profileSummaryUpdating: ["正在根据新增记忆整理摘要…", "Updating the summary from new memories…"],
   profileSummaryUpdated: ["记忆摘要已更新。", "Memory summary updated."],
+  profileSummaryPending: ["整理仍在进行，完成后将自动刷新摘要。", "Still organizing memories. The summary will refresh automatically when ready."],
+  profileSummaryPartial: ["个人画像已更新，但本次整理未全部完成。", "Your profile was updated, but memory organization did not finish."],
   profileSummaryUpdateError: ["无法更新记忆摘要，请重试。", "Could not update the memory summary. Try again."],
   profileSummaryMarkdown: ["摘要正文（Markdown）", "Summary (Markdown)"],
   profileSummarySave: ["保存", "Save"],
@@ -4030,10 +4032,13 @@ async function performDreamingRun() {
   const deadline=Date.now()+120000;
   while(true){
     const job=await request('job_status',{job_id:jobId});
-    if(job.status==='succeeded')return job;
-    if(!['pending','running'].includes(job.status))throw portalError(dreamingFailure(job));
-    if(Date.now()>=deadline)throw portalError(msg('dreamingResultPending'));
-    await new Promise(resolve=>setTimeout(resolve,1000));
+    if(!['pending','running'].includes(job.status))return job;
+    const pending = Date.now() >= deadline;
+    if (pending) {
+      if (dreamingBusy) setText($('dreaming-status'), msg('dreamingResultPending'));
+      if (profileUpdating) setText($('profile-summary-status'), msg('profileSummaryPending'));
+    }
+    await new Promise(resolve => setTimeout(resolve, pending ? 15000 : 1000));
   }
 }
 
@@ -4042,7 +4047,9 @@ $('run-dreaming').onclick=async()=>{
   dreamingBusy=true;
   renderDreamingActivity();
   try{
-    await requestDreamingRun();
+    const job = await requestDreamingRun();
+    if (job.profile_updated) await loadProfileSummary();
+    if (job.status !== 'succeeded') throw portalError(dreamingFailure(job));
     await loadMemories(true);
   }catch(error){
     notice(errorText(error),true);
@@ -4436,22 +4443,30 @@ $('update-profile-summary').onclick = async () => {
   const status = $('profile-summary-status');
   if (!profileSummary || update.disabled || profileEditorOpen) return;
 
-  const previousBody = profileSummary.body;
+  const previous = profileSummary;
   ++profileSummaryRequest;
   update.disabled = true;
   profileEditButtons.forEach(edit => { edit.disabled = true; });
   profileUpdating = true;
   setText(status, '');
   renderProfileFooter();
+  let job;
   try {
-    await requestDreamingRun();
+    job = await requestDreamingRun();
+    if (job.status !== 'succeeded' && !job.profile_updated) {
+      setText(status, msg('profileSummaryUpdateError'));
+      return;
+    }
     const result = await request('profile_summary');
     showProfileSummary(result);
-    if (result.available && result.body !== previousBody) {
+    if (!result.available) return;
+    if (job.status !== 'succeeded') {
+      setText(status, msg('profileSummaryPartial'));
+    } else if (result.body !== previous.body || result.keywords !== previous.keywords) {
       setText(status, msg('profileSummaryUpdated'));
     }
   } catch {
-    setText(status, msg('profileSummaryUpdateError'));
+    setText(status, msg(job ? 'profileSummaryLoadError' : 'profileSummaryUpdateError'));
   } finally {
     update.disabled = false;
     profileEditButtons.forEach(edit => { edit.disabled = false; });
