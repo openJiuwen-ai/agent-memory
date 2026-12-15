@@ -99,6 +99,7 @@
 | 编号 | 文档 | 主题 |
 |---|---|---|
 | `F01` | [F01-personal-memory-portal](entry/F01-personal-memory-portal.md) | 个人记忆管理 Portal 设计方案（原顶层 F05 迁入 entry） |
+| `F14` | [单实例 HTTP 服务运行与离线交付](entry/F14-deploy-wiring-and-delivery.md) | 部署配置、镜像与验证 |
 
 ## ingest 接入层（`docs/features/ingest/`）
 
@@ -145,4 +146,4 @@
 
 ---
 
-共 89 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。
+共 90 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。

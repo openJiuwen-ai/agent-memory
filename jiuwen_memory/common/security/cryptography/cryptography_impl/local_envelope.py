@@ -26,6 +26,7 @@ import hmac
 import json
 import os
 import secrets
+import stat
 import struct
 import subprocess
 import threading
@@ -35,6 +36,7 @@ from typing import Any
 
 from jiuwen_memory.common.errors import BackendError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
+from jiuwen_memory.common.security._private_sqlite import sqlite_open_mode
 from jiuwen_memory.common.security.cryptography.base import (
     AuthenticationFailedError,
     CorruptedCiphertextError,
@@ -347,7 +349,7 @@ class LocalKeyProvider(KeyProvider):
                 self._key_file.read_text(encoding="ascii").strip(),
                 source=str(self._key_file),
             )
-        if not self._create_key_file_enabled:
+        if not self._create_key_file_enabled or sqlite_open_mode.get() == "existing":
             raise BackendError(f"local security key file does not exist: {self._key_file}")
         return self._create_key_file()
 
@@ -733,7 +735,12 @@ def _restrict_file_mode(path: Path) -> None:
         _restrict_windows_acl(path)
         return
     try:
-        os.chmod(path, 0o600)
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise BackendError("local security key must be a regular file owned by the service")
+        # An already-private key can be mounted read-only by the deployment.
+        if stat.S_IMODE(info.st_mode) not in (0o400, 0o600):
+            os.chmod(path, 0o600)
     except OSError as exc:
         raise BackendError(f"failed to set key file permissions: {path}") from exc
 
