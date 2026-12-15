@@ -16,7 +16,7 @@ from jiuwen_memory_entry.local.sync.readers import (
     _source,
     finish_scan,
     markdown_items,
-    naive_local,
+    since_epoch,
 )
 
 
@@ -51,11 +51,11 @@ class CodexReader:
     def read(
         self, source: SourceFile, *, since: datetime | None = None
     ) -> Iterable[ImportItem]:
-        since = naive_local(since)
+        cutoff = since_epoch(since)
         if source.path.suffix == ".sqlite":
             return self._facts(source)
         if source.path.suffix == ".jsonl":
-            if since is not None and datetime.fromtimestamp(source.mtime) < since:
+            if cutoff is not None and source.mtime < cutoff:
                 return []
             return self._rollout(source)
         return markdown_items(
@@ -117,7 +117,7 @@ def _scan_codex(self, access, *, types, since, limit):
 
     result = ScanResult()
     count = 0
-    since = naive_local(since)
+    cutoff = since_epoch(since)
     for root in access.roots:
         db = root / "memories_1.sqlite"
         if db.is_file() and "fact" in types:
@@ -144,10 +144,10 @@ def _scan_codex(self, access, *, types, since, limit):
                     continue
                 when = None
                 try:
-                    when = naive_local(datetime.fromisoformat(str(updated))) if updated else None
+                    when = datetime.fromisoformat(str(updated)) if updated else None
                 except ValueError:
                     when = None
-                if since is not None and when is not None and when < since:
+                if cutoff is not None and when is not None and when.timestamp() < cutoff:
                     result.complete[key] = False
                     continue
                 result.items.append(
@@ -190,7 +190,7 @@ def _scan_codex(self, access, *, types, since, limit):
                     result.complete[key] = False
                     continue
                 try:
-                    if since is not None and datetime.fromtimestamp(path.stat().st_mtime) < since:
+                    if cutoff is not None and path.stat().st_mtime < cutoff:
                         result.complete[key] = False
                         continue
                     text = access.open_text(path, kind="session_turn")

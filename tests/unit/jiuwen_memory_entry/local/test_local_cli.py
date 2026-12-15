@@ -1040,9 +1040,8 @@ def test_sync_grant_stops_the_pending_sync_reminder(tmp_path, monkeypatch, capsy
     assert SyncGrant.from_dict(stored).roots == (str(source.resolve()),)
 
 
-@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
-def test_sync_run_exits_nonzero_when_the_report_has_failures(tmp_path, monkeypatch, capsys, extra):
-    """Issue #380: 报告里已有 failed 条目时，sync 不能以 0 退出。"""
+def _codex_sync_install(tmp_path):
+    """一个已授权 sync 的 Codex 安装，作为 `sync run` 的端到端前提。"""
     home = _initialized(tmp_path)
     install_id = "codex-1"
     source = tmp_path / "codex" / "memories"
@@ -1063,6 +1062,13 @@ def test_sync_run_exits_nonzero_when_the_report_has_failures(tmp_path, monkeypat
     install_module.set_sync_grant(
         home, install_id, new_grant([str(source)], types={"fact"}, target_space="default"),
     )
+    return home, install_id
+
+
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+def test_sync_run_exits_nonzero_when_the_report_has_failures(tmp_path, monkeypatch, capsys, extra):
+    """Issue #380: 报告里已有 failed 条目时，sync 不能以 0 退出。"""
+    home, install_id = _codex_sync_install(tmp_path)
     posted = []
 
     class Fake:
@@ -1083,3 +1089,36 @@ def test_sync_run_exits_nonzero_when_the_report_has_failures(tmp_path, monkeypat
     assert cli.main(argv) == 1, "a sync report with failures must not exit 0"
     assert len(posted) == 1, "a failed preview must never be applied"
     assert json.loads(capsys.readouterr().out)["failed"] == [["", "source scan: TypeError"]]
+
+
+def test_sync_apply_failure_after_a_successful_preview_exits_nonzero(
+    tmp_path, monkeypatch, capsys
+):
+    """预览成功、实际执行失败时，最终报告的 failed 仍要变成非零退出码。"""
+    home, install_id = _codex_sync_install(tmp_path)
+    calls = []
+
+    class Fake:
+        def __init__(self, discovery, token):
+            pass
+
+        @staticmethod
+        def post(path, payload, **kwargs):
+            calls.append(payload)
+            if payload.get("plan_id"):
+                return 200, {"failed": [["codex:memories#0", "LLMTimeoutError"]], "plan_id": ""}
+            return 200, {"failed": [], "plan_id": "plan-1"}
+
+    monkeypatch.setattr(cli, "ServiceClient", Fake)
+    monkeypatch.setattr(cli, "live_discovery", lambda _home: object())
+    argv = [
+        "sync", "run", "codex", "--install", install_id, "--yes", "--home", str(home.root),
+    ]
+    assert cli.main(argv) == 1, "apply 阶段的 failed 也要让 sync 非零退出"
+    assert [payload["dry_run"] for payload in calls] == [True, False], (
+        "先只读预览、再带着 plan_id 执行"
+    )
+    assert calls[1]["plan_id"] == "plan-1"
+    # 预览与最终报告都会打印，取最后一行：报告才是退出码的来源。
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report["failed"] == [["codex:memories#0", "LLMTimeoutError"]]

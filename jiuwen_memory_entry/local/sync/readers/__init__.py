@@ -44,11 +44,10 @@ class SourceReader(Protocol):
         ...
 
 
-def naive_local(value: datetime | None) -> datetime | None:
-    """文件 mtime 一律按本地 naive 时间比较；把可能带时区的 since 折算到同一口径。"""
-    if value is None or value.tzinfo is None:
-        return value
-    return value.astimezone().replace(tzinfo=None)
+def since_epoch(value: datetime | None) -> float | None:
+    """since 与文件 mtime、库内时间统一按 epoch 秒比较：naive 输入按本地时间解释（沿用 CLI
+    语义），带时区按真实时刻。折算成 naive 墙钟比较会在夏令时回拨时把先后顺序比反。"""
+    return None if value is None else value.timestamp()
 
 
 def finish_scan(access, result: ScanResult) -> ScanResult:

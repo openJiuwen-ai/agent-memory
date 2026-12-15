@@ -14,7 +14,7 @@ from jiuwen_memory_entry.local.sync.readers import (
     _source,
     finish_scan,
     markdown_items,
-    naive_local,
+    since_epoch,
 )
 
 EXCLUDED = {"SOUL.md", "IDENTITY.md", "AGENTS.md", "models.json", "mcp.json"}
@@ -84,14 +84,14 @@ def _scan_workbuddy(self, access, *, types, since, limit):
 
     result = ScanResult()
     count = 0
-    since = naive_local(since)
+    cutoff = since_epoch(since)
     for root in access.roots:
         user = root / "USER.md"
         if "profile" in types and user.is_file():
             key = RangeKey(str(root), "profile")
             result.complete.setdefault(key, True)
             try:
-                if since is not None and datetime.fromtimestamp(user.stat().st_mtime) < since:
+                if cutoff is not None and user.stat().st_mtime < cutoff:
                     result.complete[key] = False
                 elif limit is not None and count >= limit:
                     result.complete[key] = False
@@ -124,7 +124,7 @@ def _scan_workbuddy(self, access, *, types, since, limit):
                     if not stat.st_size:
                         continue
                     result.complete.setdefault(key, True)
-                    if since is not None and datetime.fromtimestamp(stat.st_mtime) < since:
+                    if cutoff is not None and stat.st_mtime < cutoff:
                         result.complete[key] = False
                         continue
                     if limit is not None and count >= limit:
