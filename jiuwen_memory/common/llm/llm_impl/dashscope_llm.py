@@ -14,6 +14,7 @@ from jiuwen_memory.common._support import (
 from jiuwen_memory.common.egress import declare
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.llm.base import LlmProducer
+from jiuwen_memory.common.llm.headers import read_llm_headers
 
 from .openai_llm import OpenAILLM
 
@@ -66,6 +67,7 @@ class DashScopeLLM(OpenAILLM):
         config_source=None,
         config_namespace: str = "llm",
         context_window: int | None = None,
+        _default_headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(
             model_name=model_name,
@@ -80,6 +82,7 @@ class DashScopeLLM(OpenAILLM):
             ssl_ca_cert=ssl_ca_cert,
             config_source=config_source,
             config_namespace=config_namespace,
+            _default_headers=_default_headers,
         )
         self._enable_thinking = enable_thinking
 
@@ -124,6 +127,7 @@ def _build(config):
         ssl_ca_cert=ssl.ca_cert,
         config_source=frozen,
         config_namespace=config_namespace,
+        _default_headers=read_llm_headers(config),
     )
 
 # F17 D9: data-destination declaration (registered when this module loads).

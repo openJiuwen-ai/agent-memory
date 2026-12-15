@@ -60,7 +60,7 @@ def test_late_nonshared_models_use_entire_applied_snapshot(
         runtime.close()
 
 
-def runtime_at(path):
+def runtime_at(path, **params):
     return assemble_managed_runtime(
         {
             "llm": {
@@ -71,6 +71,7 @@ def runtime_at(path):
                         "llm_base_url": "https://old.invalid/v1",
                         "llm_api_key": "old-synthetic-key",
                         "llm_max_tokens": 23,
+                        **params,
                     },
                 }
             }
@@ -214,6 +215,61 @@ def test_shared_handle_switches_provider_and_restores_startup_model(
         assert handle.chat([ChatMessage(role="user", content="hello")]) == "old"
     finally:
         runtime.close()
+
+
+def test_gateway_headers_allow_same_endpoint_host_updates(
+    tmp_path, clients, managed_models, monkeypatch,
+):
+    monkeypatch.setenv("HEADERS", '{"X-Tenant":"sample"}')
+    path = tmp_path / "config.db"
+    runtime = runtime_at(path, llm_headers_env="HEADERS")
+    config = runtime.configuration
+    url = "llm.default.params.llm_base_url"
+    changes = {
+        "llm.default.target": "openai",
+        url: "https://old.invalid/v1/",
+        "llm.default.params.llm_model": "new",
+        "llm.default.params.llm_api_key": "new-synthetic-key",
+    }
+    try:
+        handle = managed_models[-1]
+        with config.request_model(changes, security=object()):
+            assert handle.generate("test") == "new"
+            assert clients[0][-1].settings["default_headers"]["x-tenant"] == "sample"
+        assert handle.generate("test") == "old"
+        assert config.update_defaults(changes, security=object())["applied"]
+        assert handle.generate("test") == "new"
+        assert clients[0][-1].settings["api_key"] == "new-synthetic-key"
+        with pytest.raises(ValidationError):
+            config.save(1, {url: changes[url]}, security=object())
+        assert config.save(
+            1, {"llm.default.params.llm_model": "explicit"}, security=object()
+        )["applied"]
+        assert handle.generate("test") == "explicit"
+        assert clients[0][-1].settings["base_url"] == changes[url]
+        assert clients[0][-1].settings["api_key"] == "new-synthetic-key"
+        assert clients[0][-1].settings["default_headers"]["x-tenant"] == "sample"
+        fields = config.read(security=object())["fields"]
+        address = next(f for f in fields if f["key"] == url)
+        assert not address["writable"] and not address["has_override"]
+        assert url not in SQLiteOverlayStore(path).read().values
+        assert config.save(
+            2, {}, restore=[key for key in changes if key != url], security=object()
+        )["applied"]
+        assert not SQLiteOverlayStore(path).read().values
+        other = {**changes, url: "https://old.invalid/other"}
+        with pytest.raises(ValidationError):
+            config.request_model(other, security=object())
+        with pytest.raises(ValidationError):
+            config.update_defaults(other, security=object())
+    finally:
+        runtime.close()
+    restarted = runtime_at(path, llm_base_url="https://old.invalid/v2")
+    try:
+        assert managed_models[-1].generate("test") == "old"
+        assert clients[0][-1].settings["base_url"] == "https://old.invalid/v2"
+    finally:
+        restarted.close()
 
 
 def test_host_default_updates_preserve_explicit_endpoint_and_restore(

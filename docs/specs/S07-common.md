@@ -5,10 +5,10 @@
 | 项 | 值           |
 |---|-------------|
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-12-16 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
-| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
+| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md，docs/features/common/F13-anthropic-messages.md，docs/features/common/F14-llm-request-headers.md |
 
 ## 摄入协作取消
 
@@ -278,7 +278,23 @@ DashScope Adapter 的 `params.enable_thinking` 由 Adapter 转换为
 `extra_body.enable_thinking`，缺省为 `false`；通用 OpenAI Adapter 不按 base URL
 猜测厂商，也不自动注入该字段。
 
-OpenAI 兼容模型的连接失败和上游 HTTP 失败转换为 `LLMServiceError`，HTTP 入口
+OpenAI、DashScope 和 Anthropic 通过实例参数 `llm_headers_env` 配置的附加请求头
+对探活和业务调用同时生效。以下限制适用于该配置入口。OpenAI 和 DashScope 的
+Python 调用方仍可通过 SDK 的 `extra_headers` 覆盖同名头，切勿透传不可信输入。
+OpenAI 和 DashScope 禁止通过附加头指定 `Authorization` 或 `X-Api-Key`。
+Anthropic 有效 API Key 使用 Bearer 鉴权。未绑定 Key 时，允许通过非空附加头指定
+`Authorization`、`X-Api-Key` 之一，或只发送网关自定义凭据。三种标准凭据来源
+互斥。静态冲突在装配时拒绝，晚绑定冲突在发送前拒绝。只用网关头时不得附带 SDK 自动生成的鉴权头。
+所有实现均不允许通过附加头覆盖 `anthropic-version`、`Proxy-Authorization`、
+`Host`、`Connection`、`Content-Type`、`Content-Length`、`Transfer-Encoding`。
+附加头非空时必须显式配置 HTTPS 地址，装配时拒绝含空白或 ASCII 控制字符的地址。
+拒绝跟随重定向及携带原头切换端点。
+
+`anthropic` 只接收非流式纯文本，system 提示转换为顶层字段，user/assistant 保留顺序。
+支持 `max_tokens`，忽略 `temperature` 等采样参数。只交付完整回答的文本块，
+拒答、输出截断或上下文超限按响应异常处理，不能将残余文本视为提取结果。
+
+OpenAI 兼容模型及 Anthropic 的连接失败和上游 HTTP 失败转换为 `LLMServiceError`，HTTP 入口
 返回 502 并提供安全原因（连接失败、鉴权失败、限流或上游状态码）；不返回响应正文、
 请求内容、密钥或服务地址。SDK 响应校验及其余 API 异常同样转换为服务错误，
 使用固定的响应异常提示，原始异常只保留在异常链中。`LLMTimeoutError` 在 HTTP 入口返回 504。
@@ -295,7 +311,9 @@ OpenAI 兼容模型的连接失败和上游 HTTP 失败转换为 `LLMServiceErro
 `Memory model service returned an empty response; automatic retries have ended.`，
 HTTP 返回 502。该限制不改变连接、限流、上游 5xx 的原重试分类，也不改变 SDK 的
 `llm_max_retries`。有效文本 `"[]"` 不是空响应，抽取无新增事实时正常成功。
-异常的 `empty_content=True` 仅表示存在 choice 但正文为空，缺失 choices 时为 false。
+OpenAI 兼容响应仅在存在 choice 但正文为空时标记 `empty_content=True`。
+Anthropic 正常结束却没有文本块时按空响应重试，`empty_content=False`。
+存在文本块但拼接后只有空白时才标记 `empty_content=True`。
 经验抽取可据此保留“空正文表示无候选”的语义；该标记不改变普通调用的重试分类，
 也不扩展 HTTP 错误包字段。
 

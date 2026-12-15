@@ -37,7 +37,7 @@
 | `errors.py` | 自定义异常（含组件能力不匹配的 `UnsupportedCapabilityError`） |
 | `ingest_cancellation.py` | 摄入任务局部取消信号、检查点异常与可唤醒等待；不依赖 control、不读取业务 metadata |
 | `text_split.py` | 摄入与内容型 prompt 共用段落切分；可选 boundary 回调只向前调整硬切点，不扩大长度上限 |
-| `_support.py` | 跨层共用的小工具：配置值布尔归一（`as_bool`）、本地模型来源与 CPU fp16 降级解析（`resolve_model_source`/`resolve_effective_fp16`）、SSL 配置读取与装配期校验（`SslConfig`/`build_ssl_config`/`require_tls_scheme`/`require_ca_file`/`outbound_verify`/`read_ssl_config`/`reject_url_tls_params`）、scope 命名空间渲染（`SCOPE_NAMESPACE_VERSION="v2/"`/`SCOPE_DIMS`/`scope_segments`/`decode_scope_segment`/`scope_namespace`/`scope_namespace_max_length`/`scope_namespace_logical_id`/`scope_path_parts`/`scope_namespace_key`：段单射，`%`、`/`、`:` 可逆转义、空维占 `_`，维度取值不可作路径分量时抛 `ValidationError`；版本 token 含 `/` 与旧编码键空间结构上不相交，路径型后端以完整 scope 的 SHA-256 全长摘要（64 位小写十六进制）作目录分量以保证目录名 ≤255 字节且不依赖短指纹，图/融合按段长前缀拼接同一摘要）、后端异常归一（`wrap_backend`）；storage、lock 与出站客户端共用，避免各写一份 |
+| `_support.py` | 跨层共用的小工具：配置值布尔归一（`as_bool`）、本地模型来源与 CPU fp16 降级解析（`resolve_model_source`/`resolve_effective_fp16`）、SSL 配置读取与装配期校验（`SslConfig`/`build_ssl_config`/`require_tls_scheme`/`parse_llm_https_url`/`require_ca_file`/`outbound_verify`/`read_ssl_config`/`reject_url_tls_params`）、scope 命名空间渲染（`SCOPE_NAMESPACE_VERSION="v2/"`/`SCOPE_DIMS`/`scope_segments`/`decode_scope_segment`/`scope_namespace`/`scope_namespace_max_length`/`scope_namespace_logical_id`/`scope_path_parts`/`scope_namespace_key`：段单射，`%`、`/`、`:` 可逆转义、空维占 `_`，维度取值不可作路径分量时抛 `ValidationError`；版本 token 含 `/` 与旧编码键空间结构上不相交，路径型后端以完整 scope 的 SHA-256 全长摘要（64 位小写十六进制）作目录分量以保证目录名 ≤255 字节且不依赖短指纹，图/融合按段长前缀拼接同一摘要）、后端异常归一（`wrap_backend`）；storage、lock 与出站客户端共用，避免各写一份 |
 | `_import_support.py` | 导入容错样板的唯一归属地（`import_optional`/`import_required`/`import_required_attr`）：装配各 `*_impl` 包触发 `@Producer.register` 时逐个隔离可选依赖，单个缺失只让该插件缺席、不连坐同批其他插件、不阻断 `MemoryAPI` 构造。刻意与 `_support.py` 分家——后者讲配置值语义且连带 `type_def`/`Factory`/`errors`，本模块讲导入机制且**只依赖标准库**（51 个 `*_impl`/bootstrap 消费点各自 import 一次，自身须停在零项目依赖）；**不得**引入任何 `jiuwen_memory` 内部对象，以免装配期导入顺序反受各层先后影响。接入侧另有一份 `jiuwen_memory_entry/core/import_support.py`——Access 只允许依赖 `jiuwen_memory.api`（见 `tests/unit/api/test_access_api_boundary.py`），两侧不复用 |
 | `log/` | SDK 运行日志入口：`base.py` 的 `get_logger` 用于获取日志器，`setup_logging` 设置当前进程共用的 SDK 日志输出，接收 `agent_memory.*` 和 `jiuwen_memory.*` 两种名称。`privacy_filter.py` 同时提供安全故障诊断（独立 StreamHandler 直接 emit 到 stderr，不挂日志器、不经过业务 Handler，失败返回状态并防止递归）、脱敏过滤器及 `install_privacy_filter` / `redact_for_log` / `metadata_for_log` / `scope_for_log`。输出前先脱敏，`log_filters` 按业务/内置分别编译和应用正文正则，每个输出拿到单独的日志记录；不修改业务进程的全局日志器、业务对象或 API 响应，仍保留字段结构和经调用点确认的 MemoryUnit 技术 ID |
 | `time_utils.py` | 共享绝对日期解析保留日/月粒度；as_utc/epoch_ms 将无时区时间按 UTC 解释，有时区保持实际时刻；本地日界及来源日期使用部署时区，calendar_label_date 仅解码日历标签 |
@@ -58,7 +58,7 @@
 | `tokenizer/` | Tokenizer 插件目录 |
 | `normalizer/` | Normalizer 插件目录（passthrough / routing / video）；passthrough 只接已是 UTF-8 文本的 TEXT/CODE，DOCUMENT 需专用解析器；`ensure_normalizer_supports` 是共用模态能力门禁；`structured_modalities()` 声明哪些模态的规约结果是结构化中间产物（video 声明 VIDEO，routing 按分派汇总，其余缺省空集），接入层据此跳过预切分；视频 ASR 支持 OpenAI transcription 与 DashScope filetrans；内置视频文件读取统一经过 LocalMediaImports 准入及私有副本 |
 | `feature_extractor/` | FeatureExtractor 插件目录 |
-| `llm/` | 请求级 ChatUsage 仅记录数量与结束原因。LLM 插件目录（`echo` / `openai` / `dashscope`）；托管配置源提供 `build_model` 时，具名 builder 在读取参数前交回当前完整快照构造，普通配置源沿用原装配路径 |
+| `llm/` | 请求级 ChatUsage 仅记录数量与结束原因。LLM 插件目录（`echo` / `openai` / `dashscope` / `anthropic`）；托管配置源提供 `build_model` 时，具名 builder 在读取参数前交回当前完整快照构造，普通配置源沿用原装配路径 |
 | `reranker/` | Reranker 插件目录（`base.py` 契约：`rerank(query, units)` 入参为 `list[MemoryUnit]`，实现可消费 `unit.content/tier/temporal/tags/entities/provenance` 多字段；`rerank_texts` 为 str 兼容入口、`resolve` 为可选去重/冲突消解入口——`resolve(query, units, scores=None)`，`scores` 供调用方复用精排分避免二次打分，两者非抽象默认实现，另含 `RerankResolution`/`DuplicateGroup` 数据结构）。实现目录当前：`overlap` / `bge_reranker` / `api` / `llm`（F10，`llm_reranker.py`：LLM 打分 + 语义去重/冲突消解，裁决为确定性元数据规则、不靠 LLM 自由发挥；送 LLM 候选受条数上限 + 总字符预算约束，被截断候选只保留不丢） |
 | `audit/` | AuditLogger 插件目录；内存 / SQLite 后端实现 ChainedAuditStore；`protected_audit_logger.py` 的 `ProtectedAuditLogger` 把 record 委派审计完整性 provider、query 透传，并在构造时校验 provider chain store 与 logger 是同一对象；经内核显式装配，写链失败锁存 degraded，mutation 预检失闭，detail 在写入边界过滤 |
 | `security/protection/local_media.py` | `LocalMediaImports`：服务端落点 Scope 与本地媒体目录绑定，仅接绝对源路径；POSIX 校验配置根设备号/inode 并从根 dir_fd 逐段打开，每次暂存使用独立任务子目录，描述符通过显式上下文成对释放；空策略拒绝，不依赖 privacy，也不把身份下传给业务层。 |
@@ -235,7 +235,7 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
 
 ## 本地约束
 
-- **LLM 错误契约**：OpenAI/DashScope 把 SDK 服务异常转换为 `LLMServiceError`，
+- **LLM 错误契约**：OpenAI/DashScope/Anthropic 把 SDK 服务异常转换为 `LLMServiceError`，
   保留原始异常链，公开文案不含上游正文；`retryable` 由该领域类型统一分类，
   超时仍用 `LLMTimeoutError`。空 `choices`、`None`、空串和纯空白正文标记
   `empty_response=True`，交给统一重试入口限次处理；有效文本 `"[]"` 正常返回。
@@ -254,7 +254,11 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
 4. 重依赖实现在 `*_impl/__init__.py` 中用 `try/except ImportError` 包裹。
 5. 两级命名空间配置驱动装配：每个 Producer 声明全局唯一 `TOP_NAME`（占配置顶层段），其下是若干具名实例（`target` 指定实现名、`params` 传参、`new_instance` 控制是否共享）。`_build(config)` 里用 `XProducer.dep(config, param_name=None, default=...)` 取子依赖（引用名→共享 / 内联 dict→匿名 / 缺省→默认匿名）。
 6. LLM 的厂商扩展参数必须由对应 Provider Adapter 注入；构建、检索等内核业务调用点不得硬编码 `extra_body` 等传输层字段。
-   OpenAI/DashScope LLM builder 必须从 `config.name` 推导实例晚绑定命名空间：空名与
+   `llm/headers.py` 统一读取实例参数 `llm_headers_env`。带附加头的客户端只访问配置的 HTTPS 地址，不跟随重定向。
+   Anthropic 的有效 API Key 与显式认证头互斥，装配及晚绑定变更时检查。仅用网关头时移除 SDK 自动鉴权。
+   Anthropic 轮换连接时保留在途调用。缺少文本块按空响应重试，空白文本块另标记 `empty_content`。
+   Anthropic 按需加载官方 SDK，版本头由 SDK 管理，禁止透传采样参数及交付截断、拒答文本。
+   OpenAI/DashScope/Anthropic LLM builder 必须从 `config.name` 推导实例晚绑定命名空间：空名与
    `default` 使用 `llm`，其他具名实例使用 `llm.<name>`。显式 `config_namespace` 只从实例
    `params` 读取，不从 `globals` 回退，必须是非空字符串；空白或非字符串装配期拒绝。
 7. 横切能力（Authenticator / PrincipalKeyStore / RateLimiter / WorkloadGuard /
@@ -272,10 +276,11 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
    固定 actor/role 与 identities 映射互斥，映射每项独立决定角色，任何请求材料不能提权。
 9. 出站 HTTP 客户端（LLM / ASR / Embedder / Reranker）统一接受 `<prefix>_ssl_verify` /
    `<prefix>_ssl_ca_cert`（默认关闭），经 `_support.read_outbound_ssl` 读取。开启时须调
-   `require_https` 与 `require_ca_file` 在装配期拦截明文 scheme 和缺失证书，并只在此时
-   注入 `http_client`。OpenAI SDK 相关实现必须使用 `openai.DefaultHttpxClient`，不得用
-   裸 `httpx.Client` 覆盖 SDK 的连接池与重定向等默认值。`verify` 取值统一经
-   `outbound_verify` 翻译，不在各实现里内联。缺证书回落系统 CA 而非报错，这是与
+   `require_https` 与 `require_ca_file` 在装配期拦截明文 scheme 和缺失证书。
+   强制 HTTPS 的模型端点使用 `parse_llm_https_url` 校验基址，动态换址也须校验。
+   Anthropic 始终使用 SDK 的 HTTP 客户端关闭重定向。OpenAI SDK 相关实现必须使用
+   `openai.DefaultHttpxClient`，不得用裸 `httpx.Client` 覆盖 SDK 的连接池等默认值。
+   `verify` 取值统一经 `outbound_verify` 翻译，不在各实现里内联。缺证书回落系统 CA 而非报错，这是与
    storage 侧唯一的差异，详见
    [F05-model-service-ssl.md](../../docs/features/common/F05-model-service-ssl.md)。
 10. SSL 相关的公共件只在 `_support.py` 实现一份：`as_bool` / `SslConfig` /

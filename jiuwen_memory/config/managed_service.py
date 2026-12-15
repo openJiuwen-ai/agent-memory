@@ -412,6 +412,9 @@ class ManagedConfigService:
             spec = context.lookup("llm", name)
             for key in keys:
                 field = self._fields.fields[key].parameter
+                # 绑定请求头的地址始终由宿主提供，不写入 Portal 覆盖。
+                if field == "llm_base_url" and spec.params.get("llm_headers_env"):
+                    continue
                 value = spec.target if field == "target" else spec.params.get(
                     field, context.globals.get(field)
                 )

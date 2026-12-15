@@ -110,3 +110,13 @@ def test_overlay_rejects_unknown_fields_and_instances():
         apply_assembly_overrides(
             base, {"model": "new"}, {"model": AssemblyField("llm", "other", "llm_model")}
         )
+
+
+def test_gateway_headers_pin_only_the_model_url():
+    spec = {"target": "openai", "params": {"llm_headers_env": "HEADERS"}}
+    context = AssemblyContext.from_dict({"llm": {"main": spec}})
+    fields = ManagedFields(context, ["main"])
+    assert fields.readonly_reason("llm.main.params.llm_base_url")
+    with pytest.raises(ValidationError):
+        fields.validate({"llm.main.params.llm_base_url": "https://other.example"})
+    fields.validate({"llm.main.params.llm_model": "next"})
