@@ -53,6 +53,7 @@ from jiuwen_memory.construction.source_update import SourceUpdatePlan
 from jiuwen_memory.control.base import ControlOperatorType
 from jiuwen_memory.control.engine import EngineProducer, MemoryEngine
 from jiuwen_memory.control.engine_impl.doc_mode_support import (
+    delete_document,
     document_options,
     edit_document,
     restore_coords_from_md_filename,
@@ -1060,6 +1061,7 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         md_filename: str,
         *,
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
     ) -> list[MemoryUnit]:
         """异步协程：委托 DomainStore.read_md_file（``asyncio.to_thread``），文档记忆 F08。
 
@@ -1074,6 +1076,7 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             md_filename,
             **document_options(context),
             line_range=line_range,
+            **({"body_contains": body_contains} if body_contains is not None else {}),
         )
 
     async def edit_md_file(
@@ -1096,6 +1099,23 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             md_filename,
             old_text,
             new_text,
+        )
+
+    async def delete_md_file(
+        self,
+        context: Context,
+        md_filename: str,
+        old_text: str = "",
+        item_id: str = "",
+    ) -> list[str]:
+        """异步协程：委托 DomainStore.delete_md_file（``asyncio.to_thread``），文档记忆 F08。"""
+        return await asyncio.to_thread(
+            delete_document,
+            self._domain_store,
+            context,
+            md_filename,
+            old_text,
+            item_id,
         )
 
     def _load(self, scope: Scope, unit_id: str) -> MemoryUnit:

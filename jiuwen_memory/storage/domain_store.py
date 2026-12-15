@@ -352,10 +352,15 @@ class DomainStore(ABC):
         *,
         project: str = "",
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
         access: StorageAccessContext | None = None,
         team: str = "",
+        collective_path: str = "",
     ) -> list[MemoryUnit]:
         """按 md 文件 basename + project + 行范围读 md 原文，返回命中的 MemoryUnit 列表（F08）。
+
+        内部 ``body_contains`` 仅匹配单个完整块的正文，不与 ``line_range`` 同用；
+        ``collective_path`` 是上层授权后的精确文档路径，不由公开读取参数直接透传。
 
         文档模式专用接口：经 ``MarkdownStore.read_content`` 读 md 切片 → 按块算
         ``content_hash`` → ``shadow_index.find_unit_ids_by_content_hash`` 反查 →
@@ -382,6 +387,29 @@ class DomainStore(ABC):
         ``_supersede_shadow_for_md`` 同步 shadow（继承式 SUPERSEDE：旧版标记 SUPERSEDED +
         新版 deepcopy 旧 unit 继承元数据 + D4.1 跨块对齐/退化兜底）→ 用新 content_hash 反查
         新 unit_id 返回。非文档模式抛 ``ValidationError``。
+        """
+
+    @abstractmethod
+    def delete_md_file(
+        self,
+        scope: Scope,
+        md_basename: str,
+        old_text: str = "",
+        item_id: str = "",
+        *,
+        project: str = "",
+        access: StorageAccessContext | None = None,
+        team: str = "",
+        collective_path: str = "",
+        profile_scopes: list[Scope] | None = None,
+    ) -> list[str]:
+        """按 md 文件 basename 删除一个记忆块，返回被删除的 active unit_id（F08）。
+
+        文档模式专用接口：写窗保护下按 ``old_text``（须唯一命中一块）或 ``item_id``
+        定位块 → ``MarkdownStore.remove_content`` 删 md 块（标题随块删除）→ 删除 shadow
+        中承载该块正文行的 active unit，shadow 失败时回写旧全文补偿。删除不保留继任
+        版本。``profile_scopes`` 是经 API 层授权的共享画像 scope 集合（仅 ``USER.md``）。
+        非文档模式抛 ``ValidationError``。
         """
 
     def edit_shared_profile(

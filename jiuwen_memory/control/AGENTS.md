@@ -19,6 +19,9 @@ AgentEngine / CloudEngine 共用 `doc_mode_support.edit_document`：普通编辑
 `DomainStore.edit_md_file` 原签名；仅 API 注入授权画像 Scope 集合时调用可选
 `edit_shared_profile` 契约，不自行枚举或扩大共享范围，具体边界见 S02 / S06。
 
+
+共享文档删除的候选查询经 `MemoryQueryService.read_md_file` 和 Engine 透传内部 `body_contains` 至领域存储，控制层不按索引行重建 Markdown 块。普通读取不启用该过滤。
+
 ## 模块地图
 
 InMemoryEngine 限定个人对话入口。GroupedWriteMixin 消费原有分类或抽取请求返回的动作，

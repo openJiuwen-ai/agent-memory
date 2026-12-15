@@ -48,6 +48,9 @@ HTTP 和 SDK 使用 `open_config_overlay` 定位配置库。文件路径由可�
 USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐个 WRITE 鉴权后
 注入内部 `_authorized_profile_scopes`；外部传入该键时拒绝，边界以 S02 为准。
 
+
+共享文档删除通过内部查询端口的 `body_contains` 按实际 Markdown 块筛选候选路径，接口层不读取原始文件。跨行正文不得拆成索引行拼接判断；最终定位仍由存储写窗口复核。
+
 ## 模块地图
 
 个人对话的显式遗忘由 write_ops.py 为非委托用户绑定当前 Scope 的 `ForgetAccess`。

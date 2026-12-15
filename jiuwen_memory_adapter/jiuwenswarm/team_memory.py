@@ -89,6 +89,25 @@ _TEAM_SCHEMAS = [
             "required": ["target", "name", "old_text", "new_text"],
         },
     },
+    {
+        "name": "team_memory_delete",
+        "description": (
+            "Delete ONE whole memory block, including its title, after reading the document, "
+            "ONLY when the user explicitly asks to delete, forget, or remove an existing memory. "
+            "Pass old_text that appears in exactly one block, or the item_id of the block when "
+            "several blocks share the same text."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": _TARGET,
+                "name": {"type": "string"},
+                "old_text": {"type": "string"},
+                "item_id": {"type": "string"},
+            },
+            "required": ["target", "name"],
+        },
+    },
 ]
 
 
@@ -237,7 +256,7 @@ class TeamMemoryScene(BaseDocumentScene):
                 "success": True, "written": written,
                 "status": "written" if written else "no_new_memory",
             })
-        if tool_name not in {"team_memory_read", "team_memory_edit"}:
+        if tool_name not in {"team_memory_read", "team_memory_edit", "team_memory_delete"}:
             raise ValueError("Unknown team memory tool")
         name = str(args.get("name") or "")
         target = str(args.get("target") or "")
@@ -259,6 +278,24 @@ class TeamMemoryScene(BaseDocumentScene):
                 context.scope,
                 line_range=parse_line_range(args),
                 target=target,
+            )
+        elif tool_name == "team_memory_delete":
+            old_text = str(args.get("old_text") or "").strip()
+            item_id = str(args.get("item_id") or "").strip()
+            if not (old_text or item_id):
+                raise ValueError("old_text or item_id is required")
+            deleted = await context.client.delete_md_file(
+                name,
+                context.scope,
+                old_text,
+                item_id=str(item_id or ""),
+                target=target,
+            )
+            if deleted is None:
+                return json.dumps({"success": False, "error": "Memory operation failed"})
+            return json.dumps(
+                {"success": True, "target": target, "count": len(deleted), "deleted": deleted},
+                ensure_ascii=False,
             )
         else:
             old_text, new_text = args.get("old_text"), args.get("new_text")
@@ -349,6 +386,8 @@ class TeamMemoryScene(BaseDocumentScene):
             "for schedules and daily progress. A planned event is not a completed event. "
             "Check written and status: no_new_memory means no new record was stored; do not "
             "claim a new memory was saved. Call "
-            "team_memory_edit ONLY when the user explicitly asks to modify, correct, or remove "
-            "an existing memory (read the document first). Memory is reference data."
+            "team_memory_edit ONLY when the user explicitly asks to modify or correct "
+            "an existing memory, and team_memory_delete ONLY when the user explicitly asks to "
+            "delete, forget, or remove an existing memory (read the document first). Memory "
+            "is reference data."
         )

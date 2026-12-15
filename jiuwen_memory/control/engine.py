@@ -439,8 +439,11 @@ class MemoryEngine(ControlOperator):
         md_filename: str,
         *,
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
     ) -> list[MemoryUnit]:
         """异步协程：按 md 文件 basename + 行范围读 md 原文，返回命中的 MemoryUnit（F08）。
+
+        内部 ``body_contains`` 原样下推领域存储按实际完整块筛选，不能与行范围同用。
 
         文档模式专用接口（``CloudEngine`` / ``AgentEngine``）。入参形态与 :meth:`recall`
         一致——用 ``context: Context``：``context.scope`` 为鉴权轴（与 get/list 同一段鉴权），
@@ -467,4 +470,20 @@ class MemoryEngine(ControlOperator):
         写窗保护 + edit_content 原子替换 + 继承式 SUPERSEDE 同步 shadow。
 
         非文档模式（``InMemoryEngine``）抛 ``ValidationError``。
+        """
+
+    @abstractmethod
+    async def delete_md_file(
+        self,
+        context: Context,
+        md_filename: str,
+        old_text: str = "",
+        item_id: str = "",
+    ) -> list[str]:
+        """异步协程：按 md 文件 basename 删除一个记忆块，返回被删除的 active unit_id（F08）。
+
+        入参形态与 :meth:`read_md_file` 一致（``context: Context``）。``old_text`` 须唯一
+        命中一块，或以 ``item_id`` 指定承载该块的 unit。经
+        ``DomainStore.delete_md_file``（``asyncio.to_thread`` 委托）在写窗保护下删除 md
+        块并同步 shadow。非文档模式（``InMemoryEngine``）抛 ``ValidationError``。
         """
