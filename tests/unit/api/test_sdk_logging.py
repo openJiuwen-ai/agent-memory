@@ -9,6 +9,7 @@ import threading
 from collections import ChainMap, UserDict, UserList, deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from jiuwen_memory.common.log import base as log_base
 from jiuwen_memory.common.log import get_logger, redact_for_log
 from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import WhitespaceTokenizer
 from jiuwen_memory.config import Config
+from tests.conftest import isolated_sdk_logging_configuration
 
 
 class _RecordHandler(logging.Handler):
@@ -520,6 +522,128 @@ def test_all_filtered_routes_prepare_match_before_business_handler_mutates_opaqu
         assert log_file.read_text(encoding="utf-8") == "opaque=changed\n"
     finally:
         runtime.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("with_file", "report_errors"), [(False, True), (True, True), (True, False)]
+)
+def test_builtin_format_failure_protects_diagnostics(
+    with_file: bool,
+    report_errors: bool,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """内置输出按配置报告格式错误，并继续处理后续记录。"""
+    log_file = tmp_path / "builtin.log"
+    settings = {"log_file": str(log_file)} if with_file else {}
+    monkeypatch.setattr(logging, "raiseExceptions", report_errors)
+    runtime = assemble_runtime(config={"globals": settings})
+    try:
+        logger = get_logger("tests.builtin_format_failure")
+        capsys.readouterr()
+        logger.warning("sample count=%d", "sample-argument")
+        diagnostics = capsys.readouterr().err
+
+        if report_errors:
+            expected_reports = 2 if with_file else 1
+            assert diagnostics.count("failed with TypeError") == expected_reports
+            assert "sample count" not in diagnostics and "sample-argument" not in diagnostics
+            assert "Arguments:" not in diagnostics and "--- Logging error ---" not in diagnostics
+        else:
+            assert not diagnostics
+
+        logger.warning("next record")
+        assert "next record" in capsys.readouterr().err
+        if with_file:
+            contents = log_file.read_text(encoding="utf-8")
+            assert "sample count" not in contents and "sample-argument" not in contents
+            assert "next record" in contents
+    finally:
+        runtime.close()
+
+
+@pytest.mark.unit
+def test_filtered_router_coexists_with_an_existing_builtin_router(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """已安装的内置路由与新业务路由分别安全处理同一条格式错误的记录。"""
+    monkeypatch.setattr(logging, "raiseExceptions", True)
+    log_base.setup_logging()
+    with (
+        closing(_RecordHandler()) as business,
+        isolated_sdk_logging_configuration(keep_existing_router=True),
+    ):
+        log_base.setup_logging(
+            {"log_output": "business", "log_filters": {"business": {"include": "sample"}}},
+            log_handler=business,
+        )
+        logger = get_logger("tests.retained_builtin_router")
+        logger.warning("sample count=%d", "sample-argument")
+        diagnostics = capsys.readouterr().err
+        assert "log filter match" in diagnostics and "handler call" in diagnostics
+        assert "sample count" not in diagnostics and "sample-argument" not in diagnostics
+        assert not business.records
+
+        logger.warning("sample follow-up")
+        assert [record.getMessage() for record in business.records] == ["sample follow-up"]
+        assert "sample follow-up" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("namespace", ["agent_memory", "jiuwen_memory"])
+@pytest.mark.parametrize("attached", [True, False], ids=["retained", "business"])
+def test_external_stream_error_is_scoped_to_sdk_logs(
+    namespace: str,
+    attached: bool,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """共享处理器仅屏蔽 SDK 记录的默认错误回显，仍可按原对象移除。"""
+    monkeypatch.setattr(logging, "raiseExceptions", True)
+    root = logging.getLogger(namespace)
+    other = logging.Logger(namespace + "_other")
+    stream = io.StringIO()
+    with closing(logging.StreamHandler(stream)) as handler:
+        other.addHandler(handler)
+        if attached:
+            root.addHandler(handler)
+        try:
+            if attached:
+                log_base.setup_logging({"log_filters": {"builtin": {"include": "sample"}}})
+                assert handler in root.handlers
+            else:
+                log_base.setup_logging({"log_output": "business"}, log_handler=handler)
+
+            logger = logging.getLogger(namespace + ".shared")
+            logger.error("sample count=%d", "private-argument")
+            diagnostics = capsys.readouterr().err
+            assert "private-argument" not in diagnostics and "sample count" not in diagnostics
+            assert "Arguments:" not in diagnostics and "--- Logging error ---" not in diagnostics
+            if attached:
+                assert "log filter match" in diagnostics
+            logger.warning("sample follow-up")
+            assert stream.getvalue().count("sample follow-up") == 1
+
+            other.error("other count=%d", "other-argument")
+            other_diagnostics = capsys.readouterr().err
+            assert "Arguments:" in other_diagnostics and "other-argument" in other_diagnostics
+        finally:
+            other.removeHandler(handler)
+            root.removeHandler(handler)
+        assert handler not in root.handlers
+
+
+@pytest.mark.unit
+def test_external_stream_keeps_custom_error_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """业务处理器的自定义错误回调仍由业务方控制。"""
+    errors: list[logging.LogRecord] = []
+    with closing(logging.StreamHandler(io.StringIO())) as handler:
+        monkeypatch.setattr(handler, "handleError", errors.append)
+        log_base.setup_logging({"log_output": "business"}, log_handler=handler)
+        get_logger("tests.custom_error").error("sample count=%d", "invalid")
+        assert len(errors) == 1
 
 
 @pytest.mark.unit
