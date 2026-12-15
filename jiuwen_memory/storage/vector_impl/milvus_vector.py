@@ -49,6 +49,7 @@ from .._support import (
     scope_dims,
     scope_namespace,
     scope_namespace_logical_id,
+    scope_namespace_max_length,
     wrap_backend,
 )
 from ..base import StoreType
@@ -243,7 +244,11 @@ class MilvusVectorStore(VectorStore):
         self._consistency = consistency_level
         self._scope_len = scope_field_max_length
         self._id_len = id_max_length
-        self._physical_id_len = id_max_length + 5 * (scope_field_max_length + 1)
+        # 主键是 ``scope_namespace(scope):logical_id``，长度按新编码的最坏转义膨胀预留；
+        # 旧预算不含 ``v2/:`` 与 ``%``/``/``/``:`` 的三倍膨胀，边界值会超长。
+        self._physical_id_len = (
+            scope_namespace_max_length(scope_field_max_length) + 1 + id_max_length
+        )
         self._options = options
         self._client: Any = None
         self._client_uri: str | None = None

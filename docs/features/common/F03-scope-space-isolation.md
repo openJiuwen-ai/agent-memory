@@ -541,6 +541,13 @@ root 之外。
   `(org="a_b", space="c")` 与 `(org="a", space="b_c")` 会拼出同一个 namespace 并复用同一图
   实例。`scope_namespace_key` 用 `<len>-<part>` 连写（`3-abc2-de` 形式），段内的 `_` 不再
   能折叠段边界。
+- Milvus 主键长度预算按新编码的最坏情况计算：`scope_namespace` 含 `v2/:` 版本前缀、五段
+  各最多 `3 × scope_field_max_length`（`%`/`/`/`:` 单字符转义后膨胀为 3 字符）以及段间
+  分隔符，逻辑 ID 前还要再加一个 `:` 与 `id_max_length`；共用
+  `scope_namespace_max_length(scope_field_max_length) + 1 + id_max_length`（默认 256/512
+  时为 4361，旧预算 1797 不够）。新建集合按此建 `id` VARCHAR 主键上限；旧版本按旧预算
+  建好的集合不能假设可原地扩容，复用前须离线迁移到新集合或删除重建，否则边界长度物理 ID
+  的 `insert`/`upsert` 会因主键超长失败。旧集合里的历史行同样需随旧命名空间离线清理。
 - 已知遗留：旧命名空间下的数据不会自动迁移，升级依赖运维侧离线重命名/迁移或清空重建。
   ES/Milvus 复用原索引/集合时，旧文档/旧向量行在版本过滤下不可见，但也不会被自动清理，
   需要随旧命名空间一起离线删除；否则它们会持续占用配额与索引空间。

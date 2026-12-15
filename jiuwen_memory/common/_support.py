@@ -318,6 +318,7 @@ def reject_url_tls_params(value: Any, *, backend: str, param: str) -> None:
 SCOPE_NAMESPACE_VERSION = "v2/"
 
 _SCOPE_ESCAPES = str.maketrans({"%": "%25", "/": "%2F", ":": "%3A"})
+_SCOPE_ESCAPE_MAX_WIDTH = max(len(item) for item in _SCOPE_ESCAPES.values())
 _FINGERPRINT_LEN = 8
 
 
@@ -373,6 +374,23 @@ def scope_namespace(scope: Scope) -> str:
     ``scopes()`` 枚举成错误归属（issue #374 检视）。
     """
     return f"{SCOPE_NAMESPACE_VERSION}:{':'.join(scope_segments(scope))}"
+
+
+def scope_namespace_max_length(scope_field_max_length: int) -> int:
+    """``scope_namespace`` 在每维取值不超上限时的最长输出：按最坏转义膨胀计算。
+
+    转义把单个 ``%`` / ``/`` / ``:`` 变成 3 个字符，五段各按
+    ``_SCOPE_ESCAPE_MAX_WIDTH × scope_field_max_length`` 预留，再加版本分量、冒号分隔与
+    首个分隔符。建 VARCHAR 主键上限的后端必须按此预算，不能沿用旧编码的线性长度。
+    """
+    segment_len = max(1, _SCOPE_ESCAPE_MAX_WIDTH * scope_field_max_length)
+    return (
+        len(SCOPE_NAMESPACE_VERSION)
+        + 1
+        + len(SCOPE_DIMS) * segment_len
+        + len(SCOPE_DIMS)
+        - 1
+    )
 
 
 def scope_namespace_logical_id(physical_id: str) -> str:

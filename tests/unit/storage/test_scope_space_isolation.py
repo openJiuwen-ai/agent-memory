@@ -197,6 +197,29 @@ def test_physical_ids_round_trip_back_to_the_logical_id() -> None:
     assert getattr(milvus_vector, "_logical_id")(milvus_id) == logical_id
 
 
+def test_milvus_primary_key_budget_covers_escaped_max_length() -> None:
+    """建表上限必须容纳版本前缀、五段最坏转义与满长逻辑 ID，旧预算不够。"""
+    scope_len, id_len = 8, 16
+    max_scope = ("%/:" * 3)[:scope_len]
+    scope = Scope(
+        org=max_scope,
+        space=max_scope,
+        user=max_scope,
+        agent=max_scope,
+        session=max_scope,
+    )
+    logical_id = "l" * id_len
+    physical_id = getattr(MilvusVectorStore, "_physical_id")(scope, logical_id)
+    store = MilvusVectorStore(
+        dim=4, scope_field_max_length=scope_len, id_max_length=id_len
+    )
+
+    assert len(physical_id) == getattr(store, "_physical_id_len"), (
+        "边界物理 ID 必须正好落在主键 VARCHAR 上限内"
+    )
+    assert len(physical_id) > id_len + 5 * (scope_len + 1), "旧编码预算不足以容纳新编码"
+
+
 def test_logical_id_decodes_the_old_encoding_but_not_unknown_shapes() -> None:
     """旧有损编码的物理 ID 仍可回退还原（历史文档只读不枚举）；认不出的形状原样返回。"""
     legacy = ":".join((*scope_segments(_SPACE_A), "doc-1"))
