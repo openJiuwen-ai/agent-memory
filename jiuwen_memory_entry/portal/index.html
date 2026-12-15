@@ -1069,6 +1069,7 @@ const messages = {
   agentImportDaily: ["记忆日志", "Memory logs"],
   agentImportSessions: ["从历史对话提取记忆", "Extract memories from chat history"],
   agentImportSources: ["来源路径", "Source paths"],
+  agentImportDshShared: ["DSH 桌面版和 Web UI 共用此目录下的会话历史，只需导入一次。", "DSH Desktop and Web UI share the conversations in this directory. Import them once from either client."],
   agentImportEgress: [destinations => "导入时可能将数据发送到：" + destinations, destinations => "Import may send data to: " + destinations],
   agentImportTruncated: [n => `有 ${n} 处来源内容因读取限制未导入。`, n => `${n} source locations hit read limits and were omitted.`],
   agentImportCounts: [(a,u,i,s,f,p,n) => [a && `新增 ${a}`, u && `更新 ${u}`, i && `此前已处理 ${i}`,
@@ -1147,9 +1148,15 @@ const messages = {
   dreamingCorrectedCount: [count => `纠正了 ${count} 条`, count => `Corrected ${count} memories`],
   dreamingCloseDetail: ["关闭整理详情", "Close organization details"],
   dreamingDeferred: [count => `${count} 条暂缓`, count => `${count} deferred`],
-  dreamingFailed: ["本次整理未完成", "Organization did not finish"],
-  dreamingModelError: ["记忆模型未返回可用结果，整理未完成", "The memory model did not return a usable result"],
-  dreamingModelTimeout: ["记忆模型请求超时，整理未完成", "The memory model request timed out"],
+  dreamingFailed: ["本次整理未完成，请稍后重试", "Organization did not finish. Try again later."],
+  dreamingPermissionDenied: ["当前账号没有整理这些记忆的权限，请确认记忆归属或项目、团队权限", "You don't have permission to organize these memories. Check memory ownership or project and team permissions."],
+  dreamingValidationFailed: ["整理数据或模型返回的结果未通过校验，整理未完成", "The data or model output did not pass validation. Organization did not finish."],
+  dreamingModelError: ["记忆模型服务请求失败，请检查模型设置或稍后重试", "The memory model request failed. Check the model settings or try again later."],
+  dreamingModelTimeout: ["记忆模型请求超时，请稍后重试", "The memory model request timed out. Try again later."],
+  dreamingConflict: ["整理时检测到变更冲突，请稍后重试", "A conflict occurred during organization. Try again later."],
+  dreamingBackendError: ["记忆服务暂时不可用，请稍后重试", "The memory service is temporarily unavailable. Try again later."],
+  dreamingCancelled: ["本次整理已取消", "Organization was cancelled."],
+  dreamingResultPending: ["暂未收到整理结果，任务可能仍在运行，请稍后查看整理记录", "The result is still pending. Check the organization history later."],
   dreamingManual: ["手动整理", "Manual run"],
   dreamingAutomatic: ["自动整理", "Automatic run"],
   dreamingHistory: ["整理记录", "Organization history"],
@@ -1190,7 +1197,6 @@ const messages = {
   profileSummaryUpdating: ["正在根据新增记忆整理摘要…", "Updating the summary from new memories…"],
   profileSummaryUpdated: ["记忆摘要已更新。", "Memory summary updated."],
   profileSummaryUpdateError: ["无法更新记忆摘要，请重试。", "Could not update the memory summary. Try again."],
-  profileSummaryUpdateTimeout: ["暂未收到更新结果。请稍后查看摘要。", "The update result is still pending. Check the summary again later."],
   profileSummaryMarkdown: ["摘要正文（Markdown）", "Summary (Markdown)"],
   profileSummarySave: ["保存", "Save"],
   profileSummaryEmpty: ["还没有记忆摘要。你可以先补充想让助手记住的信息。", "No summary yet. You can add information you want the assistant to remember."],
@@ -1731,7 +1737,9 @@ async function request(action,payload={}) {
   const data=await response.json();
   if(!response.ok){
     let message=data.message||data.error||msg('requestFailed');
-    if(response.status===404&&['get','update','delete'].includes(action)){
+    if(['evolve','job_status'].includes(action)){
+      message=dreamingFailure({error_type:response.status===403?'PermissionDeniedError':data.error});
+    }else if(response.status===404&&['get','update','delete'].includes(action)){
       message=msg('recordUnavailable');
     }else if(response.status===409&&['update','delete'].includes(action)){
       message=msg('recordInactive');
@@ -2726,8 +2734,10 @@ function renderAgents() {
   setText($('agent-count'), count);
   const grid = $('agent-cards');
   const importing = activeAgentImport();
-  const source = clients.find(client => (client.import_target || client.target) === importing);
-  const sourceName = source ? agentDisplayName(source) : '';
+  const sources = importing
+    ? clients.filter(client => client.import_target === importing || client.target === importing) : [];
+  const sourceName = sources.length > 1 && sources[0].host === 'dsh'
+    ? 'DSH' : sources.length ? agentDisplayName(sources[0]) : '';
   const runningJob = agentState.import_jobs?.[importing];
   let status = '';
   if (importing) {
@@ -3075,7 +3085,9 @@ function updateAgentImportControls() {
 
 async function showAgentImport(client, name) {
   if (activeAgentImport()) return;
-  const selection = {target: client.import_target || client.target, host: client.host, options: null, inputs: [],
+  // Ask from the selected installation even if the saved scan names an older owner.
+  const origin = client.target || client.import_target;
+  const selection = {origin, target: origin, host: client.host, options: null, inputs: [],
     plan: null, job: null, sending: false, retryUnavailable: false};
   agentImportSelection = selection;
   setText($('agent-import-title'), msg('agentImportTitle', name));
@@ -3096,10 +3108,14 @@ async function loadAgentImportOptions(selection, selected) {
   showImportEgress([]);
   updateAgentImportControls();
   try {
-    const data = await request('agent_import', {action: 'options', install_id: selection.target});
+    const data = await request('agent_import', {action: 'options', install_id: selection.origin});
     if (agentImportSelection !== selection) return;
+    selection.target = data.import_target || selection.origin;
     selection.options = data;
     if (data.roots.length) {
+      if (selection.host === 'dsh') {
+        $('agent-import-sources').append(node('p', msg('agentImportDshShared'), 'muted'));
+      }
       $('agent-import-sources').append(node('p', msg('agentImportSources'), 'muted'));
       for (const root of data.roots) {
         $('agent-import-sources').append(node('p', root, 'agent-consent-meta'));
@@ -3826,10 +3842,18 @@ let dreamingBusy = false;
 let dreamingRequest = 0;
 let dreamingRun = null;
 
+const dreamingErrors = new Map([
+  ['PermissionDeniedError', 'dreamingPermissionDenied'],
+  ['ValidationError', 'dreamingValidationFailed'],
+  ['LLMServiceError', 'dreamingModelError'],
+  ['LLMTimeoutError', 'dreamingModelTimeout'],
+  ['ConflictError', 'dreamingConflict'],
+  ['BackendError', 'dreamingBackendError'],
+]);
+
 function dreamingFailure(job) {
-  return msg({
-    LLMServiceError:'dreamingModelError', LLMTimeoutError:'dreamingModelTimeout',
-  }[job?.error_type] || 'dreamingFailed');
+  if(job?.status==='cancelled')return msg('dreamingCancelled');
+  return msg(dreamingErrors.get(job?.error_type) || 'dreamingFailed');
 }
 
 function renderDreamingActivity() {
@@ -3884,7 +3908,7 @@ async function performDreamingRun() {
     const job=await request('job_status',{job_id:jobId});
     if(job.status==='succeeded')return job;
     if(!['pending','running'].includes(job.status))throw portalError(dreamingFailure(job));
-    if(Date.now()>=deadline)throw portalError(msg('profileSummaryUpdateTimeout'));
+    if(Date.now()>=deadline)throw portalError(msg('dreamingResultPending'));
     await new Promise(resolve=>setTimeout(resolve,1000));
   }
 }
@@ -4066,24 +4090,6 @@ function renderProfileBody(root, body, level) {
   }
 }
 
-function profileKeywords(doc) {
-  const labels = [];
-  const terms = [];
-  for (const line of doc.lines.slice(doc.start)) {
-    const text = line.trim().replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '');
-    const label = /^(?:\*\*([^*]{2,20})\*\*|#{3,6}\s+(.{2,20})$|([^：:，。！？]{2,16})[：:])/.exec(text);
-    if (label) labels.push((label[1] || label[2] || label[3]).replace(/[：:]$/, '').trim());
-    terms.push(...text.match(/[A-Za-z][A-Za-z0-9+#.]*(?:[-_][A-Za-z0-9]+)+|[A-Z][A-Z0-9]{1,}|[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]*|[+#]+|\d+)+/g) || []);
-  }
-  const keywords = new Map();
-  for (const term of [...labels, ...terms]) {
-    if (term.length >= 2 && term.length <= 20 && !keywords.has(term.toLowerCase())) {
-    keywords.set(term.toLowerCase(), term);
-    }
-  }
-  return [...keywords.values()].slice(0, 7);
-}
-
 function renderProfileHero(doc = profileSummary && profileDocument(profileSummary.body)) {
   const hero = $('profile-summary-hero');
   hero.hidden = !doc;
@@ -4112,7 +4118,7 @@ function renderProfileHero(doc = profileSummary && profileDocument(profileSummar
   }
   hero.append(top);
 
-  const keywords = profileKeywords(doc);
+  const keywords = profileSummary?.keywords?.split(' | ') || [];
   if (keywords.length) {
     const pills = node('div', undefined, 'portrait-pills');
     setText(pills, msg('profilePortraitKeywords'), 'aria-label');

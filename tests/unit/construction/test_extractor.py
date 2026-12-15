@@ -11,16 +11,20 @@ from unittest.mock import patch
 
 import pytest
 
+from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import (
     LifecycleState,
     MemoryTier,
 )
+from jiuwen_memory.construction.base import ExtractContext
 from jiuwen_memory.construction.extractor_impl.llm_extractor import (
     ExtractorImpl,
     InvalidExtractionCandidateError,
     InvalidExtractionJSONError,
 )
+from jiuwen_memory.construction.message_role import DialogueActions
+from tests.support.whitebox import private
 from tests.unit.construction.fixtures import (
     MockLLM,
     create_test_unit,
@@ -1235,3 +1239,104 @@ def test_extraction_trace_level_exposes_counts_and_gates_content(level):
         assert "extraction_items" not in nodes and "extract_input" not in nodes
     if level == "simple":
         assert set(nodes) == {"extract_result"}, "simple 不包含抽取正文或内部阶段"
+
+
+@pytest.mark.unit
+def test_extract_dialogue_controls_use_verbatim_sources_and_batch_references():
+    user = create_test_unit("user-unit", "之前提过的骑车通勤，从记忆里移除吧。")
+    user.system_metadata["message_role"] = "user"
+    reply = create_test_unit("reply-unit", "已移除。今天适合散步。")
+    reply.system_metadata["role"] = "assistant"
+    extractor = _make_extractor([json.dumps([
+        {"source_id": 1, "action": "forget", "text": "骑车通勤"},
+        {"source_id": 2, "action": "acknowledge", "text": "已移除。"},
+        {"source_id": 2, "content": "今天适合散步。", "confidence": 1,
+         "evidence": "今天适合散步。"},
+    ])])
+    dialogue = DialogueActions({user.id: user, reply.id: reply})
+    facts = extractor.extract([user, reply], context=ExtractContext(dialogue=dialogue))
+    assert [f.content for f in facts] == ["今天适合散步。"]
+    assert private(extractor, "_llm").call_count == 1
+    assert dialogue.subjects == {user.id: "骑车通勤"}
+    assert dialogue.acknowledgements == {reply.id: "已移除。"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("role", "ref", "action", "text"), [
+    ("assistant", 1, "forget", "通勤"),
+    ("user", 1, "acknowledge", "通勤"),
+    ("user", 1, "forget", "不在原文中的内容"),
+    ("user", 2, "forget", "通勤"),
+    ("user", True, "forget", "通勤"),
+    ("user", "stored-uuid", "forget", "通勤"),
+    ("assistant", 1, "acknowledge", "通勤"),
+])
+def test_reject_unverified_dialogue_actions(role, ref, action, text):
+    unit = create_test_unit("stored-uuid", "骑车通勤")
+    unit.system_metadata["message_role"] = role
+    extractor = _make_extractor([json.dumps([
+        {"source_id": ref, "action": action, "text": text},
+    ])])
+    dialogue = DialogueActions({unit.id: unit})
+    with pytest.raises(ValidationError):
+        extractor.extract([unit], context=ExtractContext(dialogue=dialogue))
+    assert not dialogue.subjects and not dialogue.acknowledgements
+
+
+@pytest.mark.unit
+def test_ordinary_dialogue_has_no_control_effect():
+    unit = create_test_unit("user-unit", "请不要忘记我的偏好。")
+    unit.system_metadata["role"] = "user"
+    dialogue = DialogueActions({unit.id: unit})
+    extractor = _make_extractor(["[]"])
+    assert extractor.extract([unit], context=ExtractContext(dialogue=dialogue)) == []
+    assert private(extractor, "_llm").call_count == 1
+    assert not dialogue.subjects and not dialogue.acknowledgements
+
+
+@pytest.mark.unit
+def test_dialogue_preserves_existing_sub_batches_and_local_references():
+    units = [create_test_unit(f"u-{i}", f"移除第{i}项") for i in range(3)]
+    for unit in units:
+        unit.system_metadata["role"] = "user"
+    dialogue = DialogueActions({u.id: u for u in units})
+    extractor = _make_extractor([
+        "[]",
+        json.dumps([{"source_id": 1, "action": "forget", "text": "第2项"}]),
+    ], extract_batch_size=2)
+    assert not extractor.extract(units, context=ExtractContext(dialogue=dialogue))
+    assert private(extractor, "_llm").call_count == 2
+    assert dialogue.subjects == {"u-2": "第2项"}
+
+
+@pytest.mark.unit
+def test_partial_dialogue_extraction_keeps_actions_and_valid_empty_batches():
+    units = [create_test_unit(f"u-{i}", f"移除第{i}项") for i in range(5)]
+    for unit in units:
+        unit.system_metadata["role"] = "user"
+    dialogue = DialogueActions({u.id: u for u in units})
+    extractor = _make_extractor([
+        # 动作已被分离，但同一子批的事实缺少置信度，不能执行暂存的动作。
+        json.dumps([
+            {"source_id": 1, "action": "forget", "text": "第0项"},
+            {"source_id": 2, "content": "无效事实"},
+        ]),
+        json.dumps([{"source_id": 1, "action": "forget", "text": "第2项"}]),
+        "[]",
+    ], extract_batch_size=2)
+    assert not extractor.extract(units, context=ExtractContext(dialogue=dialogue))
+    assert private(extractor, "_llm").call_count == 3
+    assert set(dialogue.failures) == {"u-0", "u-1"}
+    assert dialogue.subjects == {"u-2": "第2项"}
+
+
+@pytest.mark.unit
+def test_dialogue_extraction_preserves_error_when_all_batches_fail():
+    units = [create_test_unit(f"u-{i}", f"移除第{i}项") for i in range(2)]
+    for unit in units:
+        unit.system_metadata["role"] = "user"
+    dialogue = DialogueActions({u.id: u for u in units})
+    extractor = _make_extractor(["{bad json", "not JSON"], extract_batch_size=1)
+    with pytest.raises(InvalidExtractionJSONError):
+        extractor.extract(units, context=ExtractContext(dialogue=dialogue))
+    assert set(dialogue.failures) == {"u-0", "u-1"}

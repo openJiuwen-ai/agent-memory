@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 
@@ -27,10 +27,9 @@ from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
     Installation,
     _load_install,
-    set_sync_grant,
+    install_instance_ref,
 )
-from jiuwen_memory_entry.local.locks import private_directory
-from jiuwen_memory_entry.local.scan import _same_instance, load_scan_grant, probe_all
+from jiuwen_memory_entry.local.locks import file_lock, private_directory
 from jiuwen_memory_entry.local.sync.access import SourceAccess
 from jiuwen_memory_entry.local.sync.engine import SyncEngine
 from jiuwen_memory_entry.local.sync.grant import SyncGrant, change_grant, new_grant
@@ -43,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 _PLAN_TTL = 600
 _MAX_PLANS = 32
+_SOURCE_CHANGED = "Agent import source changed; reopen import options"
 _INSTALL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 _PLAN_ID = re.compile(r"[a-f0-9]{32}")
 _REQUEST_FIELDS = {
@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS portal_import_job (
     manifest TEXT NOT NULL, summary TEXT NOT NULL
 )
 """
+_GRANT_TABLE = """
+CREATE TABLE IF NOT EXISTS portal_import_grant (
+    install_id TEXT NOT NULL, target TEXT NOT NULL, grant TEXT NOT NULL,
+    PRIMARY KEY (install_id, target)
+)
+"""
 
 
 @dataclass(frozen=True)
@@ -71,6 +77,7 @@ class _Preview:
     retry_writes: dict[str, str] | None = None
     reextract: str | None = None
     installation: Installation | None = None
+    prior_grant: SyncGrant | None = None
 
 
 def _fingerprint(value) -> str:
@@ -91,30 +98,51 @@ def _summary(report: SyncReport) -> dict:
     }
 
 
+class PortalImportActivity:
+    """Shared busy state for every import target served by one Local HTTP Portal."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.plan_id: str | None = None
+        self.install_id: str | None = None
+        self.target_install_id: str | None = None
+
+
 class PortalAgentImports:
-    def __init__(self, home, target, api, authorize, *, memory_settings=None, configuration=None):
+    def __init__(
+        self, home, target, api, authorize, *, memory_settings=None, configuration=None,
+        activity=None,
+    ):
         self._home = home
         self._http = target
         self._scope = target.memory_scope
-        self._target = f"portal:{_fingerprint(asdict(self._scope))}"
+        target_identity = {
+            "scope": asdict(self._scope),
+            "install_id": self._http.target_install_id,
+        }
+        self._target = f"portal:{_fingerprint(target_identity)}"
         self._api = api
         self._authorize = authorize
         self._memory_settings = memory_settings
         self._configuration = configuration
-        self._db = home.data_dir / "local_sync.db"
-        self._lock = threading.Lock()
+        self._db = home.data_dir / "portal-import" / "local_sync.db"
+        self._activity = activity or PortalImportActivity()
+        self._lock = self._activity.lock
         self._plans: dict[str, _Preview] = {}
-        self._active: str | None = None
-        self._active_install: str | None = None
         self._closed = False
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="portal-import")
         if self._db.is_file():
             with closing(self._open_db()) as db, db:
                 db.execute(_JOBS_TABLE)
+                db.execute(_GRANT_TABLE)
                 for job in db.execute(
-                    "SELECT * FROM portal_import_job WHERE state='running'"
+                    "SELECT * FROM portal_import_job WHERE state='running' AND target=?",
+                    (self._target,),
                 ).fetchall():
-                    self._save_result(db, job, "interrupted")
+                    with self._activity.lock:
+                        active = self._activity.plan_id == job["id"]
+                    if not active:
+                        self._save_result(db, job, "interrupted")
 
     def close(self):
         with self._lock:
@@ -126,7 +154,9 @@ class PortalAgentImports:
 
     def check_disconnect(self, install_id: str) -> None:
         with self._lock:
-            if self._active_install == install_id:
+            if install_id in {
+                self._activity.install_id, self._activity.target_install_id,
+            }:
                 raise AgentImportBusyError()
 
     def request(self, payload, security, write_scope):
@@ -158,18 +188,20 @@ class PortalAgentImports:
         if action == "apply":
             return self._apply(install_id, payload.get("plan_id"), security)
         install = self._installation(install_id)
-        roots, types = self._sources(install)
-        source_id = _fingerprint([install_id, roots, types])
+        sources = self._http.source_roots(self._home, install)
+        target = install_id
+        if install.host == "dsh" and sources.roots:
+            target = sources.dsh_owner(self._home, install, self._http.installation_active)
+            if not target:
+                raise ConflictError(message=_SOURCE_CHANGED)
         if action == "options":
-            return {
-                "source_id": source_id,
-                "roots": list(roots),
-                "types": list(types),
-                "egress": self._egress(security),
-                "job": self._job(install_id, include_changed=False),
-            }
+            return self._options(install, sources, target, security)
+        if target != install_id:
+            raise ConflictError(message=_SOURCE_CHANGED)
+        roots, types = sources.roots, sources.types
+        source_id = _fingerprint([install_id, roots, types])
         if payload.get("source_id") != source_id:
-            raise ConflictError(message="Agent import source changed; reopen import options")
+            raise ConflictError(message=_SOURCE_CHANGED)
         if "retry_job_id" in payload:
             job_id = payload["retry_job_id"]
             if (
@@ -224,16 +256,23 @@ class PortalAgentImports:
             raise NotFoundError(message=message)
         return install
 
-    def _sources(self, install):
-        scan = probe_all(replace(load_scan_grant(self._home), allowed=True))
-        matches = [result for result in scan.results
-                   if result.state == "found" and _same_instance(install, result)]
-        if install.host == "dsh" and len(matches) > 1:
-            # Only one profile owns the shared official DSH session directory.
-            matches = [result for result in matches if result.memory_roots and result.importable]
-        if len(matches) != 1:
-            return (), ()
-        return matches[0].memory_roots, matches[0].importable
+    def _options(self, install, sources, target, security):
+        # Only options may switch to the live owner. Preview and apply pin that ID.
+        if target != install.install_id:
+            owner = self._installation(target)
+            root = install_instance_ref(install).config_root
+            if owner.host != "dsh" or install_instance_ref(owner).config_root != root:
+                raise ConflictError(message=_SOURCE_CHANGED)
+        options = {
+            "source_id": _fingerprint([target, sources.roots, sources.types]),
+            "roots": list(sources.roots),
+            "types": list(sources.types),
+            "egress": self._egress(security),
+            "job": self._job(target, include_changed=False),
+        }
+        if install.host == "dsh" and sources.roots:
+            options["import_target"] = target
+        return options
 
     def _egress(self, security):
         settings = deepcopy(self._memory_settings or {})
@@ -262,7 +301,7 @@ class PortalAgentImports:
         ]
 
     def _retry_preview(self, install, roots, types, job_id, security):
-        grant = SyncGrant.from_dict(install.sync)
+        grant = self._load_grant(install.install_id)
         message = "Agent import authorization changed; preview again"
         if grant is None or grant.revoked:
             raise ConflictError(message=message)
@@ -304,9 +343,9 @@ class PortalAgentImports:
         *, retry_writes=None, prior_egress=None, reextract=None,
     ):
         with self._lock:
-            if self._active is not None:
+            if self._activity.plan_id is not None:
                 raise AgentImportBusyError()
-        current = SyncGrant.from_dict(install.sync)
+        current = self._load_grant(install.install_id)
         if current is None or current.revoked or current.target_space != self._target:
             # The reader scope is pinned to the roots already checked by the source probe.
             grant = replace(new_grant([], types=set(types), target_space=self._target), roots=roots)
@@ -316,7 +355,10 @@ class PortalAgentImports:
             grant = change_grant(current, roots=roots, types=types)
         else:
             grant = current
-        report = self._run(install, grant, security, retry_writes=retry_writes, reextract=reextract)
+        report = self._run(
+            install, grant, security, expected_grant=current,
+            retry_writes=retry_writes, reextract=reextract,
+        )
         summary = _summary(report)
         egress = self._egress(security)
         if report.failed:
@@ -327,7 +369,7 @@ class PortalAgentImports:
             read_issues=report.read_issues, pending_only=True,
         )
         with self._lock:
-            if self._active is not None:
+            if self._activity.plan_id is not None:
                 raise AgentImportBusyError()
             if self._closed:
                 raise ConflictError(message="Agent import service is closing")
@@ -339,78 +381,144 @@ class PortalAgentImports:
             self._plans[plan.plan_id] = _Preview(
                 plan, grant, frozenset(report.replacements), summary, egress,
                 retry_writes=retry_writes, reextract=reextract, installation=install,
+                prior_grant=current,
             )
         response = {"plan_id": plan.plan_id, "egress": egress, **summary}
         if retry_writes is not None:
             response["retry_requires_confirmation"] = prior_egress != _fingerprint(egress)
         return response
 
+    def _pending_install(self, install_id, preview):
+        if self._activity.plan_id is not None:
+            raise AgentImportBusyError()
+        if self._closed:
+            raise ConflictError(message="Agent import service is closing")
+        if (
+            preview is None or preview.plan.install_id != install_id
+            or time.time() - preview.plan.created_at > _PLAN_TTL
+        ):
+            raise ConflictError(message="Agent import plan expired; preview again")
+        install = self._installation(install_id)
+        if not self._same_source(install, preview.installation):
+            raise ConflictError(message="Agent import authorization changed; preview again")
+        return install
+
     def _apply(self, install_id, plan_id, security):
         if not isinstance(plan_id, str) or not _PLAN_ID.fullmatch(plan_id):
             raise ValidationError("invalid Agent import plan ID")
+        # A Local probe waits for a subprocess. Never hold the shared activity
+        # lock across it, and don't probe for a replayed or expired plan.
         with self._lock:
             previous = self._job(install_id, plan_id)
             if previous is not None:
                 return {"job": previous}
-            if self._active is not None:
-                raise AgentImportBusyError()
-            if self._closed:
-                raise ConflictError(message="Agent import service is closing")
             preview = self._plans.get(plan_id)
-            if (
-                preview is None or preview.plan.install_id != install_id
-                or time.time() - preview.plan.created_at > _PLAN_TTL
-            ):
-                raise ConflictError(message="Agent import plan expired; preview again")
-            install = self._installation(install_id)
-            if install != preview.installation:
-                raise ConflictError(message="Agent import authorization changed; preview again")
-            if preview.egress != self._egress(security):
-                raise ConflictError(message="Agent import destinations changed; preview again")
-            if SyncGrant.from_dict(install.sync) != preview.grant:
-                install = set_sync_grant(self._home, install_id, preview.grant, expected=install)
-            self._create_job(preview)
-            self._active = plan_id
-            self._active_install = install_id
-            self._plans.pop(plan_id)
-            try:
-                self._executor.submit(self._execute, install, preview, security)
-            except RuntimeError:
-                self._active = None
-                self._active_install = None
-                self._finish_job(plan_id, "interrupted")
-                raise
+            install = self._pending_install(install_id, preview)
+            if install.host != "dsh":
+                self._start_import(install, preview, security)
+        if install.host == "dsh":
+            return self._confirm_dsh(install, preview, security)
         return {"job": self._job(install_id, plan_id)}
 
-    def _grant_matches(self, install):
-        current = _load_install(self._home, install.install_id)
-        return (
-            current is not None and current.state == STATE_CONNECTED
-            and current.host == install.host and current.instance == install.instance
-            and current.sync == install.sync
-            and self._http.installation_active(self._home, install.install_id)
-        )
+    def _confirm_dsh(self, install, preview, security):
+        install_id = install.install_id
+        plan_id = preview.plan.plan_id
+        sources = self._http.source_roots(self._home, install)
+        with self._lock:
+            previous = self._job(install_id, plan_id)
+            if previous is not None:
+                return {"job": previous}
+            if self._plans.get(plan_id) is not preview:
+                raise ConflictError(message="Agent import plan expired; preview again")
+            install = self._pending_install(install_id, preview)
+            owner = sources.dsh_owner(self._home, install, self._http.installation_active)
+            if owner != install_id or sources.roots != preview.grant.roots:
+                raise ConflictError(message=_SOURCE_CHANGED)
+            self._start_import(install, preview, security)
+        return {"job": self._job(install_id, plan_id)}
 
-    def _run(self, install, grant, security, *, plan=None, retry_writes=None, reextract=None):
+    def _start_import(self, install, preview, security):
+        install_id = install.install_id
+        plan_id = preview.plan.plan_id
+        if preview.egress != self._egress(security):
+            raise ConflictError(message="Agent import destinations changed; preview again")
+        self._create_job(preview)
+        try:
+            self._save_grant(install_id, preview.grant, expected=preview.prior_grant)
+        except Exception:
+            self._finish_job(plan_id, "interrupted")
+            raise
+        self._activity.plan_id = plan_id
+        self._activity.install_id = install_id
+        self._activity.target_install_id = self._http.target_install_id or None
+        self._plans.pop(plan_id)
+        try:
+            self._executor.submit(self._execute, install, preview, security)
+        except RuntimeError:
+            self._activity.plan_id = None
+            self._activity.install_id = None
+            self._activity.target_install_id = None
+            self._finish_job(plan_id, "interrupted")
+            raise
+
+    @staticmethod
+    def _same_source(current, install):
+        if current is None or current.state != STATE_CONNECTED:
+            return False
+        if current.host != install.host or current.instance != install.instance:
+            return False
+        return current.actor == install.actor
+
+    def _grant_matches(self, install, expected_grant):
+        current = _load_install(self._home, install.install_id)
+        source_ok = self._same_source(current, install)
+        stored_ok = self._load_grant(install.install_id) == expected_grant
+        installation_ok = self._http.installation_active(self._home, install.install_id)
+        matched = source_ok and stored_ok and installation_ok
+        if not matched:
+            logger.debug(
+                "Agent import grant rejected: source=%s stored=%s installation=%s",
+                source_ok, stored_ok, installation_ok,
+            )
+        return matched
+
+    def _run(
+        self, install, grant, security, *, expected_grant=None, plan=None,
+        retry_writes=None, reextract=None,
+    ):
         reading = plan is None
-        with closing(SyncLedger(self._db, read_only=reading)) as ledger:
-            engine = SyncEngine(
-                self._api, ledger, receipt_epoch=self._api.receipt_epoch, write_scope=self._scope,
-                check_target_outputs=True, isolate_unconfirmed=True, retry_writes=retry_writes,
-                reextract=reextract,
-                lock_path=(None if reading else
-                           self._home.installs_dir / install.install_id / "sync.lock"),
-                grant_check=lambda _: not self._closed and self._grant_matches(install),
-            )
-            manual_grant = replace(
-                grant, mirror_deletes=False,
-                types=frozenset({"session_turn"}) if reextract is not None else grant.types,
-            )
-            return engine.run_scan(
-                security, install, READERS[install.host](),
-                SourceAccess(manual_grant, skip_truncated=True),
-                manual_grant, dry_run=plan is None, plan=plan,
-            )
+        with ExitStack() as stack:
+            target_install_id = self._http.target_install_id
+            if (
+                not reading and target_install_id
+                and target_install_id != install.install_id
+            ):
+                stack.enter_context(file_lock(
+                    self._home.installs_dir / target_install_id / "sync.lock",
+                    timeout=0.05,
+                    conflict_message="an import or sync is running for this Agent",
+                ))
+            with closing(SyncLedger(self._db, read_only=reading)) as ledger:
+                engine = SyncEngine(
+                    self._api, ledger, receipt_epoch=self._api.receipt_epoch,
+                    write_scope=self._scope,
+                    check_target_outputs=True, isolate_unconfirmed=True,
+                    retry_writes=retry_writes, reextract=reextract,
+                    lock_path=(None if reading else
+                               self._home.installs_dir / install.install_id / "sync.lock"),
+                    grant_check=lambda _current: (
+                        not self._closed and self._grant_matches(install, expected_grant)
+                    ),
+                )
+                manual_grant = replace(
+                    grant, mirror_deletes=False,
+                    types=frozenset({"session_turn"}) if reextract is not None else grant.types,
+                )
+                return engine.run_scan(
+                    security, install, READERS[install.host](),
+                    SourceAccess(manual_grant, skip_truncated=True),
+                    manual_grant, dry_run=reading, plan=plan,
+                )
 
     def _execute(self, install, preview, security):
         job_id = preview.plan.plan_id
@@ -422,7 +530,8 @@ class PortalAgentImports:
                 raise PlanChanged("import data destinations changed")
             report = self._run(
                 install, preview.grant, security,
-                plan=preview.plan, retry_writes=preview.retry_writes, reextract=preview.reextract,
+                expected_grant=preview.grant, plan=preview.plan,
+                retry_writes=preview.retry_writes, reextract=preview.reextract,
             )
             needs_review = report.failed or report.unconfirmed or report.blocked
             state = "partial" if needs_review else "complete"
@@ -439,8 +548,10 @@ class PortalAgentImports:
             self._finish_job(job_id, "interrupted")
         finally:
             with self._lock:
-                self._active = None
-                self._active_install = None
+                if self._activity.plan_id == job_id:
+                    self._activity.plan_id = None
+                    self._activity.install_id = None
+                    self._activity.target_install_id = None
 
     def _open_db(self):
         db = sqlite3.connect(self._db)
@@ -448,10 +559,7 @@ class PortalAgentImports:
         return db
 
     def _create_job(self, preview):
-        self._http.prepare_home(self._home)
-        private_directory(self._home.data_dir)
-        if not self._db.is_file():
-            SyncLedger(self._db).close()
+        self._prepare_storage()
         manifest = {
             key: (digest, key in preview.replacements)
             for key, digest in preview.plan.writes.items()
@@ -466,6 +574,44 @@ class PortalAgentImports:
                 "INSERT INTO portal_import_job VALUES (?, ?, ?, ?, 'running', ?, ?)",
                 (preview.plan.plan_id, preview.plan.install_id, self._target, time.time(),
                  json.dumps(manifest), json.dumps(summary)),
+            )
+
+    def _prepare_storage(self):
+        self._http.prepare_home(self._home)
+        self._home.data_dir.mkdir(parents=True, exist_ok=True)
+        private_directory(self._db.parent)
+        if not self._db.is_file():
+            SyncLedger(self._db).close()
+        with closing(self._open_db()) as db, db:
+            db.execute(_JOBS_TABLE)
+            db.execute(_GRANT_TABLE)
+
+    def _load_grant(self, install_id):
+        if not self._db.is_file():
+            return None
+        with closing(self._open_db()) as db, db:
+            db.execute(_GRANT_TABLE)
+            row = db.execute(
+                "SELECT grant FROM portal_import_grant WHERE install_id=? AND target=?",
+                (install_id, self._target),
+            ).fetchone()
+        return None if row is None else SyncGrant.from_dict(json.loads(row["grant"]))
+
+    def _save_grant(self, install_id, grant, *, expected):
+        self._prepare_storage()
+        with closing(self._open_db()) as db, db:
+            db.execute(_GRANT_TABLE)
+            row = db.execute(
+                "SELECT grant FROM portal_import_grant WHERE install_id=? AND target=?",
+                (install_id, self._target),
+            ).fetchone()
+            current = None if row is None else SyncGrant.from_dict(json.loads(row["grant"]))
+            if current != expected:
+                raise ConflictError(message="Agent import authorization changed; preview again")
+            db.execute(
+                "INSERT INTO portal_import_grant VALUES (?, ?, ?) "
+                "ON CONFLICT(install_id, target) DO UPDATE SET grant=excluded.grant",
+                (install_id, self._target, json.dumps(grant.as_dict())),
             )
 
     def _finish_job(self, job_id, state, report=None):

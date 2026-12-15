@@ -124,17 +124,17 @@ from jiuwen_memory_adapter.jiuwenswarm.memory_tools import MAX_TOP_K as _MAX_TOP
 from jiuwen_memory_adapter.jiuwenswarm.memory_tools import parse_line_range
 from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import configure_document_pipelines
 from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
-    DREAMING_PROFILE_MAX_CHARS,
+    AgentMemoryClientError as AgentMemoryClientError,
+)
+from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
     search_items,
     unit_view,
     validated_units,
 )
-from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
-    AgentMemoryClientError as AgentMemoryClientError,
-)
 from jiuwen_memory_adapter.jiuwenswarm.scene_turn import (
     ordinary_turn_batch,
     prefetch_scene_memories,
+    prefetch_with_dreaming_documents,
 )
 from jiuwen_memory_adapter.jiuwenswarm.sdk_runtime import OperationWaitTimeout
 from jiuwen_memory_adapter.jiuwenswarm.work_memory import (
@@ -1653,6 +1653,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                     }
                 )
 
+            if isinstance(self._client, _LocalClient):
+                args = self._client.resolve_document_tool_args(tool_name, args)
             return await self._scene.handle_tool_call(self._scene_context(), tool_name, args)
         except Exception as exc:
             logger.warning(
@@ -1847,21 +1849,15 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             summaries["Team"] = ("team", "")
         if not summaries and not (collective_project or collective_team):
             summaries["Personal"] = ("", "")
-        long_term_reads = [
-            context.client.prefetch_long_term_summary(context.scope, target, name, coordinates)
-            for target, name in summaries.values()
-        ]
-        ordinary, profile, *long_term = await asyncio.gather(
+        return await prefetch_with_dreaming_documents(
             ordinary_recall, context.client.prefetch_dreaming_profile(context.scope),
-            *long_term_reads,
+            {
+                title: context.client.prefetch_long_term_summary(
+                    context.scope, target, name, coordinates,
+                )
+                for title, (target, name) in summaries.items()
+            },
         )
-        sections = [ordinary] if ordinary else []
-        for title, body in zip(summaries, long_term, strict=True):
-            if body:
-                sections.append(f"## {title} long-term memory\n{body}")
-        if profile:
-            sections.append("## Dreaming user profile\n" + profile)
-        return "\n\n".join(sections)
 
     def _schedule_skill_sync(self) -> None:
         if (
@@ -2362,11 +2358,14 @@ class _AddResult:
     产空或派生记忆全量 dedup 是**合法结果**，不能与失败混淆（§6.2-A）。
     写锁超时与 HTTP 写入故障通过 AgentMemoryClientError 透出；未分类的 SDK
     写入故障返回 None。
+    ``written`` 是完整返回数组中的条目数，零表示本次没有新增条目；不能据此
+    区分抽取零候选和全部去重，也不能推断目标事实已经存在。
     """
 
     item_id: str | None
     content: str = ""
     tier: str = ""
+    written: int = 0
 
 
 class AgentMemoryTransportError(RuntimeError):
@@ -2489,7 +2488,7 @@ class _AgentMemoryClient:
         except Exception as exc:
             logger.warning("Dreaming document prefetch failed: %s", type(exc).__name__)
             return ""
-        return body.strip()[:DREAMING_PROFILE_MAX_CHARS].rstrip()
+        return body
 
     async def _read_dreaming_profile(self, scope: _Scope) -> str:
         raise NotImplementedError
@@ -3086,6 +3085,7 @@ class _HttpClient(_AgentMemoryClient):
             item_id=unit.get("id"),
             content=self._content_view(unit),
             tier=unit.get("tier", ""),
+            written=len(units),
         )
 
     async def batch_add(
@@ -3133,6 +3133,7 @@ class _HttpClient(_AgentMemoryClient):
             return None
         succeeded = 0
         first_unit: dict[str, Any] | None = None
+        written = 0
         for idx, outcome in enumerate(outcomes):
             if not isinstance(outcome, Mapping):
                 logger.warning(
@@ -3149,6 +3150,7 @@ class _HttpClient(_AgentMemoryClient):
                 )
                 continue
             succeeded += 1
+            written += len(outcome.get("units") or [])
             if first_unit is None and isinstance(outcome.get("units"), list):
                 first_unit = next(
                     (c for c in outcome["units"] if isinstance(c, dict)), None
@@ -3161,6 +3163,7 @@ class _HttpClient(_AgentMemoryClient):
             item_id=first_unit.get("id"),
             content=self._content_view(first_unit),
             tier=first_unit.get("tier", ""),
+            written=written,
         )
 
     async def continuity_call(self, verb: str, payload: dict) -> dict:
@@ -4027,6 +4030,7 @@ class _InProcessClient(_AgentMemoryClient):
             item_id=unit.id,
             content=unit.content,
             tier=getattr(getattr(unit, "tier", None), "value", ""),
+            written=len(units),
         )
 
     async def batch_add(
@@ -4077,6 +4081,7 @@ class _InProcessClient(_AgentMemoryClient):
             return None
         succeeded = 0
         first_unit = None
+        written = 0
         for idx, outcome in enumerate(outcomes):
             if getattr(outcome, "error", ""):
                 logger.warning(
@@ -4087,6 +4092,7 @@ class _InProcessClient(_AgentMemoryClient):
                 )
                 continue
             succeeded += 1
+            written += len(getattr(outcome, "units", None) or [])
             if first_unit is None and getattr(outcome, "units", None):
                 first_unit = outcome.units[0]
         if succeeded == 0:
@@ -4097,6 +4103,7 @@ class _InProcessClient(_AgentMemoryClient):
             item_id=first_unit.id,
             content=first_unit.content,
             tier=getattr(getattr(first_unit, "tier", None), "value", ""),
+            written=written,
         )
 
     @track_memory_operation
@@ -4484,6 +4491,13 @@ class _LocalClient(_HttpClient):
         self._base_url = base_url
         self._is_initialized = False
 
+    def resolve_document_tool_args(self, tool_name: str, args: dict) -> dict:
+        if tool_name not in {"agent_memory_read_md_file", "agent_memory_edit_md_file"}:
+            return args
+        if args.get("md_filename") == "MEMORY.md" and args.get("project") is None:
+            return {**args, "project": self._project}
+        return args
+
     async def initialize(self) -> None:
         await self._connect_local()
 
@@ -4589,10 +4603,14 @@ class _LocalClient(_HttpClient):
         task = {key: value.strip() for key, value in request.items()}
         if operation == "bind":
             status, body = await self._local_post("/local/hook/bind-task", {
-                "host_session_id": session_id, "turn_id": turn_id, "task_id": task.get("task_id", ""),
+                "host_session_id": session_id,
+                "turn_id": turn_id,
+                "task_id": task.get("task_id", ""),
             })
             if status != 200:
-                raise AgentMemoryClientError(body.get("message") or f"Could not bind task (HTTP {status})")
+                raise AgentMemoryClientError(
+                    body.get("message") or f"Could not bind task (HTTP {status})",
+                )
             return body
         if operation == "find" and not task.get("query"):
             task.update(context)

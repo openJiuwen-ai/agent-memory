@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from contextlib import nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -27,9 +27,10 @@ from jiuwen_memory_entry.local.home import (
     init_home,
 )
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
-from jiuwen_memory_entry.local.http_agents import AgentImportBusyError, HttpAgentTarget
+from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
+    Installation,
     _load_install,
     covered_instances,
     disconnect,
@@ -40,6 +41,7 @@ from jiuwen_memory_entry.local.install import (
 from jiuwen_memory_entry.local.locks import private_directory
 from jiuwen_memory_entry.local.portal_catalog import (
     client_cards,
+    import_sources,
     probe_target,
     read_snapshot,
     save_snapshot,
@@ -66,13 +68,27 @@ from jiuwen_memory_entry.local.scan import (
 )
 
 logger = logging.getLogger(__name__)
-_WORKER_ACTIONS = {"scan", "enable", "connect", "verify", "disconnect"}
-_ACTIONS = _WORKER_ACTIONS | {"status", "disable"}
+_WORKER_ACTIONS = {"scan", "sources", "enable", "connect", "verify", "disconnect"}
+_ACTIONS = (_WORKER_ACTIONS - {"sources"}) | {"status", "disable"}
 _OWNER = "portal-operator"
 _INSTALL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 # A single connection can include a cold service start, reload and MCP handshake.
 _WORKER_TIMEOUT = 180
 _AUTO_TIMEOUT = 900
+
+
+@dataclass(frozen=True)
+class OperatorBinding:
+    """One resolved Operator identity, optionally bound to an installation."""
+
+    install: Installation | None
+    auth: object | None
+
+    @property
+    def task_scope(self) -> Scope | None:
+        if self.install is None:
+            return None
+        return Scope(org=self.install.actor.org, space=self.install.project)
 
 
 class OperatorHomesError(ValueError):
@@ -175,18 +191,22 @@ def is_operator(security, token_db: str) -> bool:
         store.close()
 
 
-def operator_destination(home, security, token_db, write_scope):
-    """Use the bound installation's own principal for its Portal memory view."""
-    from jiuwen_memory.api import LocalTokenStore, new_request_context
+def operator_binding(home, security, token_db, write_scope=None) -> OperatorBinding | None:
+    """Resolve an Operator identity and validate its optional installation target."""
+    from jiuwen_memory.api import LocalTokenStore
 
-    if not is_operator(security, token_db):
+    if security.auth.auth_method != "local_token" or security.auth.actor.user != _OWNER:
         return None
     store = LocalTokenStore(token_db)
     try:
         owner = store.install_for_digest(security.auth.credential_id) or ""
+        if owner == _OWNER:
+            return OperatorBinding(install=None, auth=None)
         if not owner.startswith(f"{_OWNER}:"):
             return None
         install_id = owner[len(_OWNER) + 1:]
+        if not _INSTALL_ID.fullmatch(install_id):
+            raise PermissionDeniedError(message="invalid operator install id")
         install = _load_install(home, install_id)
         if install is None or install.state != STATE_CONNECTED:
             raise PermissionDeniedError(message="target installation is disconnected")
@@ -209,6 +229,20 @@ def operator_destination(home, security, token_db, write_scope):
         write_scope.org != install.actor.org or write_scope.space != install.project
     ):
         raise PermissionDeniedError(message="target installation scope is invalid")
+    return OperatorBinding(install=install, auth=auth)
+
+
+def operator_destination(
+    home, security, token_db, write_scope, *, binding: OperatorBinding | None = None,
+):
+    """Use the bound installation's own principal for its Portal memory view."""
+    from jiuwen_memory.api import new_request_context
+
+    if binding is None:
+        binding = operator_binding(home, security, token_db, write_scope)
+    if binding is None or binding.install is None:
+        return None
+    install, auth = binding.install, binding.auth
     scope = replace(
         install.actor,
         space=install.project,
@@ -258,7 +292,7 @@ def _manage_install(home, action, target, http=None):
                 return {"issues": ["target_changed"]}
             try:
                 kept = http.disconnect(home, target) if http else disconnect(home, target)
-            except AgentImportBusyError:
+            except ConflictError:
                 return {"issues": ["agent_import_busy"]}
             return {"issues": ["kept_changes"] if kept else []}
     return {"issues": ["target_changed"]}
@@ -270,6 +304,29 @@ def run_action(
     """Only the worker mutates host configuration or applies saved host environment variables."""
     grant = load_scan_grant(home)
     apply_host_homes(grant)
+    if action == "sources":
+        try:
+            operator_homes = json.loads(
+                (home.run_dir / "portal-operator" / "host-homes.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (OSError, ValueError):
+            return {"roots": [], "types": []}
+        if not isinstance(operator_homes, dict):
+            return {"roots": [], "types": []}
+        for name in NATIVE_HOST_HOMES.values():
+            os.environ.pop(name, None)
+        for name in HOST_HOME_VARIABLES:
+            os.environ.pop(name, None)
+            value = operator_homes.get(name)
+            if isinstance(value, str) and Path(value).is_absolute():
+                os.environ[name] = value
+        install = _load_install(home, target)
+        if install is None or install.state != STATE_CONNECTED:
+            return {"roots": [], "types": []}
+        report = probe_all(replace(grant, allowed=True))
+        return asdict(import_sources(install, report))
     if action in {"disconnect", "verify"}:
         return _manage_install(home, action, target, http)
     if action == "enable":
@@ -573,6 +630,5 @@ if __name__ == "__main__":
         http = HttpAgentTarget(int(port), Scope(**json.loads(owner)), host)
     if operation not in _WORKER_ACTIONS:
         raise SystemExit(2)
-    sys.stdout.buffer.write(
-        json.dumps(run_action(MemoryHome(Path(directory)), operation, selection, http)).encode()
-    )
+    result = run_action(MemoryHome(Path(directory)), operation, selection, http)
+    sys.stdout.buffer.write(json.dumps(result).encode())

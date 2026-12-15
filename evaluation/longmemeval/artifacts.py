@@ -10,9 +10,25 @@ from dataclasses import fields, is_dataclass
 from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 _JSON_SCALAR_TYPES = (str, int, float, bool)
+
+
+class ArtifactPaths(NamedTuple):
+    pre_dedup: Path
+    persisted: Path
+    retrieval: Path
+    manifest: Path
+
+    @classmethod
+    def in_directory(cls, directory: Path) -> ArtifactPaths:
+        return cls(
+            directory / "pre_dedup_candidates.json",
+            directory / "persisted_memory_units.json",
+            directory / "retrieval_audit.json",
+            directory / "artifact_manifest.json",
+        )
 
 
 def to_jsonable(value: Any) -> Any:
@@ -60,10 +76,9 @@ def to_jsonable(value: Any) -> Any:
 
 def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(to_jsonable(payload), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    content = json.dumps(to_jsonable(payload), ensure_ascii=False, indent=2) + "\n"
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(content)
 
 
 def sha256_file(path: Path) -> str:

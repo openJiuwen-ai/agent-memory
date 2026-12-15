@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Install local Agent clients against an already-running HTTP Portal instance."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from jiuwen_memory.api import (
@@ -52,6 +52,7 @@ class HttpAgentTarget:
     owner: Scope
     host: str = "127.0.0.1"
     write_scope: Scope | None = None
+    target_install_id: str = ""
 
     @property
     def memory_scope(self) -> Scope:
@@ -91,7 +92,12 @@ class HttpAgentTarget:
         token_path = _install_dir(home, install_id) / "token"
         if not (token_path.is_file() and self._db(home).is_file()):
             return False
-        token = token_path.read_text(encoding="utf-8").strip()
+        try:
+            token = token_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            return False
+        if not token:
+            return False
         tokens = LocalTokenStore(str(self._db(home)))
         try:
             auth = tokens.resolve(token)
@@ -100,6 +106,14 @@ class HttpAgentTarget:
             )
         finally:
             tokens.close()
+
+    @staticmethod
+    def source_roots(home: MemoryHome, install):
+        from jiuwen_memory_entry.local.portal_catalog import import_sources
+        from jiuwen_memory_entry.local.scan import load_scan_grant, probe_all
+
+        scan = probe_all(replace(load_scan_grant(home), allowed=True))
+        return import_sources(install, scan)
 
     @staticmethod
     def prepare_home(home: MemoryHome) -> None:

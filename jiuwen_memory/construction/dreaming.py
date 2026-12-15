@@ -20,6 +20,9 @@ class LongTermSummaryProducer(Factory):
 
 
 class MemoryConsolidationOperator(ABC):
+    # Existing operators can keep the original consolidate_units signature.
+    supports_deferred_progress = False
+
     @abstractmethod
     def consolidate_units(
         self, scope: Scope, buckets: list[Scope], document: str | None,
@@ -29,7 +32,7 @@ class MemoryConsolidationOperator(ABC):
         collective: tuple[str, str] | None = None, result: EvolveResult,
         replay_personal: bool = False,
     ) -> EvolveResult:
-        """Update the shared result after each commit, before checking cancellation again."""
+        """Report committed changes. Opt-in operators accept a run ExitStack for progress."""
 
 
 class LongTermSummaryOperator(ABC):

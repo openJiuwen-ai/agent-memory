@@ -44,6 +44,7 @@ from jiuwen_memory.construction.hierarchy_composer import HierarchyComposer
 from jiuwen_memory.construction.index_builder import IndexBuilder, IndexBuilderProducer
 from jiuwen_memory.construction.layer_annotator import LayerAnnotator, LayerAnnotatorProducer
 from jiuwen_memory.construction.message_role import filter_effective_units
+from jiuwen_memory.construction.prompt_registry import PromptRegistry
 from jiuwen_memory.construction.prompt_strategy import copy_consolidation_prompts
 from jiuwen_memory.construction.source_update import (
     SourceExtraction,
@@ -85,9 +86,11 @@ class SchemaOrchestratingEvolver(OrchestratingEvolver, SourceUpdateSupport):
         kv_name: str = "default",
         dedup_medium_similarity: float = 0.7,
         dedup_high_similarity: float = 1.0,
+        prompt_registry: PromptRegistry | None = None,
         privacy=None,
     ) -> None:
         super().__init__(
+            prompt_registry=prompt_registry,
             extractor=extractor,
             abstractor=abstractor,
             associator=associator,
@@ -395,6 +398,7 @@ def _build(config):
         min_cluster_size=int(config.get("conflict_consolidate_min_cluster_size", 2)),
     )
     return SchemaOrchestratingEvolver(
+        prompt_registry=PromptRegistry.from_config(config),
         extractor=ExtractorProducer.dep(config, default="entity_schema"),
         abstractor=AbstractorProducer.dep(config, default="concat"),
         associator=AssociatorProducer.dep(config, default="keyword"),

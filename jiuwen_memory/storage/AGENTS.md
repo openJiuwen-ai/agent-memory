@@ -30,7 +30,7 @@
 | `_schema_property_index.py` | Schema Entity → Property MemoryUnit ID 的 KV 派生反向索引；以 Scope watermark 作为全量回填提交标记，membership/pointer 支持幂等更新与硬删；canonical identity 按 `schema_entity_id` → `schema_entity_key` → `type::name` 解析且要求非空 `schema_property_name`；支持按 Scope 批量反查（`lookup_batch` 按实体数阈值分流：≤阈值走窄前缀、>阈值走一次全 Scope scan）；不缓存 watermark——派生索引在检索/构建/演进多实例间维护，缓存会让 invalidate 失效后读者仍信任派生索引；失效先写 `needs-repair` 再删 watermark，双故障下读侧仍回退真源，成功提交清标记；`indexed=True` 但 membership 为空时，消费方（检索层 `schema_temporal/reader.py` 的 `_list_properties`、冲突巩固）回退真源复核，覆盖并发写窗口的主要漏召场景；旧版本坏数据用 `repair_scope()` 清该 scope 全部 exclusion、失效后立即重建（重建失败保留 needs-repair），入口为维护命令 `repair-schema-index` |
 | `migration.py` | 受保护插件的可选明文记忆维护契约，插件声明枚举、物理身份和原子转换，不依赖实现私有状态 |
 | `privacy.py` / `privacy_impl/` | PrivacyStore 私有状态契约及 Producer；KVPrivacyStore 以独立 KVStore 的原子条件写维护完整 Scope 状态，SQLitePrivacyStore 保留旧专用库兼容；EncryptedPrivacyStore 复用密码学能力保护片段和清单；安全模块独立持有，不进入管理面九类普通端口或 DomainStore 召回 |
-| `kv.py` | KVStore 接口：键值存储，统一 CRUD + MemoryUnit 列表查询 + 范围枚举；共享读 helper 三件——`load_memory_unit(raw, scope, key)` 解码隔离（坏字节记 warning 后返 `None`），`load_units(kv, scope, unit_ids)` 点读（缺失省略/保序/不去重/零过滤），`list_units(kv, scope, **list kwargs) -> (items, count)` 列表读（`kv.list` + 反序列化，过滤/计数/分页语义由 `KVStore.list` 契约承担）；另定义 `ConditionalKV` 能力契约（原子创建 / 整值条件替换与删除 / 批量部分读 / 存储侧时间 / 范围枚举） |
+| `kv.py` | 支持原子批写的 KV 通过 compare_and_swap_many 比较全部旧值后一起写回。授权代理兼容直接传入写入列表及显式指定归属域两种调用，逐项校验权限。KVStore 接口：键值存储，统一 CRUD + MemoryUnit 列表查询 + 范围枚举；共享读 helper 三件——`load_memory_unit(raw, scope, key)` 解码隔离（坏字节记 warning 后返 `None`），`load_units(kv, scope, unit_ids)` 点读（缺失省略/保序/不去重/零过滤），`list_units(kv, scope, **list kwargs) -> (items, count)` 列表读（`kv.list` + 反序列化，过滤/计数/分页语义由 `KVStore.list` 契约承担）；另定义 `ConditionalKV` 能力契约（原子创建 / 整值条件替换与删除 / 批量部分读 / 存储侧时间 / 范围枚举） |
 | `vector.py` | VectorStore 接口：向量存储，统一 CRUD + 可选 `upsert` + ANN 检索 + 可选 `recall` + `score_higher_is_better`/`similarity_metric`（`"cosine"`/`"ip"`/`None`）量纲元信息；另定义可选 `BatchSearchableVectorStore(Protocol)` 及代理兼容解析辅助 `resolve_search_batch` 供声明 `StoreCapability.BATCH_SEARCH` 的原生批查后端实现 |
 | `graph.py` | GraphStore 接口：属性图存储，节点与边统一 CRUD + 邻域遍历 |
 | `fulltext.py` | FulltextStore 接口：全文倒排索引存储，统一 CRUD + 关键词检索（BM25）+ 可选 recall payload；未实现默认抛 NotImplementedError |
@@ -87,8 +87,13 @@ CompositeDomainStore 将其委托到 USER.md 的授权集合编辑，普通插�
 USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `profile_scopes` 时，
 才收集同 org/space/user/session 的其他 agent 副本，由影子索引单事务统一失效。`read_md_file` 在组装结果时检查生命周期。
 文件读改的可见性与副本失效契约见 S02 的 `read_md_file` / `edit_md_file`。
+普通文件读改通过 `MarkdownStore.resolve_md_path` 校验文件名、项目和团队均为单个路径分量。
+`edit_md_file` 在文档写锁内、修改 Markdown 前通过 `edited_block_hashes` 定位受影响块，
+以影子索引核验有效及归档副本全部属于目标 Scope 或显式授权的画像集合。
+标题和块间分隔符同样参与检查；未登记正文及跨授权范围的同正文副本拒绝编辑。
 
-- 画像读写与增量输入都经过 DomainStore 统一授权。影子索引声明增量能力后才装配画像；新增记忆和正文更正进入后续窗口，来源按用户范围归集。长期摘要在同一文件原子保存正文和来源引用，读取时复核条目。
+
+- 画像读写与增量输入都经过 DomainStore 统一授权。影子索引声明增量能力后才装配画像；新增记忆和正文更正进入后续窗口，来源按用户范围归集，不按项目名或共享标记预筛项目和团队记忆，排除明确属于其他作者的条目。长期摘要正文与来源校验信息分别保存在 Markdown 和影子库，读取时复核条目。
 - 默认本地用户的 Dreaming 画像存放于文档根下的 `memory/dreaming/user_profile.md`。其他用户范围通过摘要使用各自的子目录。看门狗跳过当前和旧版画像路径，画像正文及其游标由画像流程共同维护。
 
 - **显式维护能力**：内置 KV 通过公开 migration_identity、原子 compare_exchange 和声明过的有界 migration_records 迭代支持受控维护，不回退全量 scan。内存 KV 的读写、枚举和 CAS 在实例方法内持有同一把锁，过期清理也在锁内；SQLite 的 insert/CAS 在取得实例锁和数据库写锁后检查状态与到期时间，冲突插入不覆盖。EncryptedKV 的扫描/迁移能力不用于正常读取，保留到期语义且不复活扫描后消失的记录。缺少可靠枚举/CAS 时明确不支持。
@@ -116,6 +121,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 
 4. **kv/fs 对 key/路径做命名空间隔离**  
    同一逻辑 key 在不同 scope 下是相互隔离的不同物理键。`KVStore.scan(scope, prefix)` 物理约束在该 scope 内，不跨 scope。
+   Redis 的普通扫描与迁移扫描共用 `_escape_redis_glob`，将完整 Scope 命名空间及 key 前缀按字面转义；普通扫描在 `MGET` 前校验完整字面前缀，禁止读取不匹配的 key。
    原始记录有界前缀扫描 `scan_prefix` 由 SQLite、内存实现，PrivacyKVStore 只转发。不能用全量 `scan` 后截断替代。
 
 5. **KV list 先过滤再分页**
@@ -434,6 +440,10 @@ DocumentIndexBuilder 委托 DomainStore，ShadowDedup 读取 shadow。文档模�
 更新替换记录而不原地修改，避免外部对象绕过锁改变查询快照。
 
 ### 时间投影
+
+SQLite KV 的 `scan` 与 `migration_records` 使用区分大小写的字面前缀比较；
+通过 `instr(key, ?) = 1` 保留 NUL 后的字符比较，不能依赖 TEXT `length` 截取前缀。
+不得使用裸 `LIKE`，避免 `%`、`_` 被解析为通配符或 ASCII 大小写混同。
 
 SQLite 影子索引的 temporal 列复用 common/time_utils.epoch_ms，与构建投影和真源过滤一致；缺值哨兵保持字段原有契约。
 

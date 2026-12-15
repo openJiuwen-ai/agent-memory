@@ -20,6 +20,7 @@ from jiuwen_memory.common.log import (
     metadata_for_log,
     scope_for_log,
 )
+from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL
 from jiuwen_memory.common.security.privacy.base import PrivacyProtection
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
 from jiuwen_memory.common.type_def import (
@@ -51,6 +52,7 @@ from jiuwen_memory.construction.index_builder import (
     IndexBuilderProducer,
     require_full_write_chain,
 )
+from jiuwen_memory.construction.message_role import message_role_of
 from jiuwen_memory.construction.source_update import SourceUpdatePlan
 from jiuwen_memory.control.base import ControlOperatorType
 from jiuwen_memory.control.engine import EngineProducer, MemoryEngine
@@ -107,6 +109,7 @@ from jiuwen_memory.control.evolution.hierarchy_submission import (
 from jiuwen_memory.control.ingest_job import (
     begin_ingest_write,
     check_ingest_cancelled,
+    ingest_forget,
     record_ingest_units,
 )
 from jiuwen_memory.control.jobs import JobFactory, JobFactoryProducer, JobType
@@ -404,6 +407,17 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         }, level=TraceLevel.DEBUG)
         units = self._ingestor.ingest([payload])
         check_ingest_cancelled()
+        dialogue = (
+            ingest_forget.get() is not None and bool(item.scope.user)
+            and item.source == Modality.TEXT and not item.assets and not item.source_ref
+            and not procedural and not middle and not meta.get("memory_type")
+            and not meta.get("continuity_kind") and not meta.get("continuity_event")
+            and not meta.get("pipeline")
+            and len(units) == 1 and units[0].scope == item.scope
+            and len(units[0].segments) == 1
+            and units[0].system_metadata.get(AUTHOR_PRINCIPAL) == f"user:{item.scope.user}"
+            and message_role_of(units[0]).casefold() in {"user", "assistant"}
+        )
         # Explicit input time is a write contract, independent of Ingestor choice.
         if item.event_time is not None:
             for unit in units:
@@ -440,7 +454,7 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             classifier=binding.classifier if binding is not None else self._classifier,
             binding=binding,
             middle_interval=parse_middle_interval(middle_interval),
-            extra={"meta": meta, "infer": infer, "procedural": procedural},
+            extra={"meta": meta, "infer": infer, "procedural": procedural, "dialogue": dialogue},
         )
 
     async def _execute_middle_item(self, prepared: PreparedWrite) -> list[MemoryUnit]:
