@@ -16,7 +16,6 @@ Space offboarding，MemoryUnit 的过滤、计数和分页则由独立 list 契�
 
 from __future__ import annotations
 
-import json
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -307,10 +306,10 @@ def load_memory_unit(raw: bytes, *, scope: Scope, key: str) -> MemoryUnit | None
     """反序列化一条 MemoryUnit；字节级损坏时隔离该记录并保留定位日志。"""
     try:
         return loads(raw)
-    except MemoryCodecVersionError:
-        # Old schema versions must be migrated explicitly, not silently skipped.
-        raise
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+    except ValueError as exc:
+        if isinstance(exc, MemoryCodecVersionError):
+            # Old schema versions must be migrated explicitly, not silently skipped.
+            raise
         unit_id = key.removeprefix(MEMORY_KEY_PREFIX)
         logger.warning(
             "MemoryUnit decode failed; skipped record scope=%s unit_id=%s bytes=%d error=%s",
