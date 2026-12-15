@@ -98,7 +98,7 @@ def test_redis_resume_preserves_unvisited_scan_keys_after_clear(monkeypatch):
         @staticmethod
         def scan(cursor, *, match, count):
             assert count == 64
-            assert match == prefix + "/memory/*"
+            assert match == f"{prefix}/memory/*"
             return (1, keys[:3]) if cursor == 0 else (0, keys[3:])
 
         @staticmethod
