@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -25,6 +26,7 @@ from jiuwen_memory_entry.local.hosts.transaction import (
 from jiuwen_memory_entry.local.locks import file_lock
 
 SERVER_PREFIX = "jiuwen-memory-"
+PERSONAL_DIR = re.compile(r"user-([a-zA-Z0-9_-]+)-personal")
 
 
 @dataclass(frozen=True)

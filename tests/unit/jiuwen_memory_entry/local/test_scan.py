@@ -453,6 +453,15 @@ def test_codex_auth_json_is_valid_installation_evidence(homes):
     assert result.state == "found"
 
 
+@pytest.mark.parametrize("relative", ["MEMORY.md", "user-demo-personal/MEMORY.md"])
+def test_workbuddy_memory_alone_is_valid_evidence(homes, relative):
+    _touch(homes.workbuddy / relative)
+    (result,) = _host(probe_all(_ALLOWED), "workbuddy")
+    assert result.state == "found"
+    assert result.memory_roots == (str(homes.workbuddy.resolve()),)
+    assert "fact" in result.importable
+
+
 def test_workbuddy_new_install_files_are_valid_evidence(homes):
     home = homes.workbuddy
     home.mkdir()
@@ -593,7 +602,7 @@ def test_importable_types_follow_capabilities(homes):
     assert importable.get("dsh") == {"session_turn"}, "DSH has no built-in long-term memory"
     assert importable.get("hermes") == {"fact", "profile", "session_turn"}
     assert importable.get("codex") == {"fact", "session_turn"}
-    assert importable.get("workbuddy") == {"profile", "daily_log"}
+    assert importable.get("workbuddy") == {"fact", "profile", "daily_log"}
 
 
 def test_scan_skips_unreadable_home_and_reports_other_clients(homes, monkeypatch):

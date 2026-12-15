@@ -665,8 +665,22 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
                     "team_memory_write", {"content": "Remember this team decision"},
                 ))
                 assert outcome["success"] is expected, outcome
+                if expected:
+                    assert outcome["written"] == 0 and outcome["status"] == "no_new_memory"
                 if not expected:
                     assert "HTTP 503" in outcome["error"] and model_reply not in outcome["error"]
+
+            # Even an unavailable/broken extractor cannot discard an explicit daily record.
+            daily_args = {"content": "今晚8点进行项目回归验证", "kind": "daily"}
+            recorded = json.loads(await leader.handle_tool_call("team_memory_write", daily_args))
+            assert recorded == {"success": True, "written": 1, "status": "written"}
+            duplicate = json.loads(await leader.handle_tool_call("team_memory_write", daily_args))
+            assert duplicate == {"success": True, "written": 0, "status": "no_new_memory"}
+            monkeypatch.setattr(EchoLLM, "chat", chat)
+            daily_hits = json.loads(await leader.handle_tool_call("team_memory_search", {
+                "query": daily_args["content"], "target": "project",
+            }))
+            assert any(daily_args["content"] in hit["content"] for hit in daily_hits["hits"])
 
             from tests.integration.portal.test_document_portal import (
                 Browser,
@@ -688,8 +702,9 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
                 memory_class="daily_memory", collective_destination="project",
             )
             status, page = browser.call("list", diary_filter)
-            assert status == 200 and page["count"] == 1, page
-            [diary_unit] = page["items"]
+            assert status == 200 and page["count"] == 2, page
+            diary_unit = next(unit for unit in page["items"]
+                              if client._content_view(unit) == "Rollback drill finished on Tuesday")
             status, corrected = browser.call("update", {
                 **record_target(diary_unit),
                 "patch": {"content": "Rollback drill finished on Wednesday"},

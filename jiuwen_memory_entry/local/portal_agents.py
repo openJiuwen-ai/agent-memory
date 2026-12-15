@@ -41,6 +41,7 @@ from jiuwen_memory_entry.local.install import (
 from jiuwen_memory_entry.local.locks import private_directory
 from jiuwen_memory_entry.local.portal_catalog import (
     client_cards,
+    import_sources,
     probe_target,
     read_snapshot,
     save_snapshot,
@@ -52,7 +53,6 @@ from jiuwen_memory_entry.local.scan import (
     SCAN_CHECK_EVERY,
     SCAN_FIRST_DELAY,
     _installs,
-    _same_instance,
     apply_host_homes,
     candidates,
     capture_host_homes,
@@ -205,6 +205,8 @@ def operator_binding(home, security, token_db, write_scope=None) -> OperatorBind
         if not owner.startswith(f"{_OWNER}:"):
             return None
         install_id = owner[len(_OWNER) + 1:]
+        if not _INSTALL_ID.fullmatch(install_id):
+            raise PermissionDeniedError(message="invalid operator install id")
         install = _load_install(home, install_id)
         if install is None or install.state != STATE_CONNECTED:
             raise PermissionDeniedError(message="target installation is disconnected")
@@ -324,17 +326,7 @@ def run_action(
         if install is None or install.state != STATE_CONNECTED:
             return {"roots": [], "types": []}
         report = probe_all(replace(grant, allowed=True))
-        matches = [result for result in report.results
-                   if result.state == "found" and _same_instance(install, result)]
-        if matches and install.host == "dsh":
-            matches = [result for result in matches
-                       if result.memory_roots and result.importable]
-        if len(matches) != 1:
-            return {"roots": [], "types": []}
-        return {
-            "roots": list(matches[0].memory_roots),
-            "types": list(matches[0].importable),
-        }
+        return asdict(import_sources(install, report, max_entries=grant.max_entries))
     if action in {"disconnect", "verify"}:
         return _manage_install(home, action, target, http)
     if action == "enable":
@@ -639,8 +631,4 @@ if __name__ == "__main__":
     if operation not in _WORKER_ACTIONS:
         raise SystemExit(2)
     result = run_action(MemoryHome(Path(directory)), operation, selection, http)
-    if operation == "sources":
-        output = [result["roots"], result["types"]]
-    else:
-        output = result
-    sys.stdout.buffer.write(json.dumps(output).encode())
+    sys.stdout.buffer.write(json.dumps(result).encode())

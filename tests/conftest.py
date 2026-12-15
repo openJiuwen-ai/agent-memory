@@ -7,7 +7,8 @@ import functools
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -129,8 +130,14 @@ def managed_models():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_sdk_logging_configuration() -> Any:
-    """隔离 SDK 日志单例；内部状态只供测试保存/恢复，不关闭业务 Handler。"""
+def _isolate_sdk_logging_configuration() -> Iterator[None]:
+    with isolated_sdk_logging_configuration():
+        yield
+
+
+@contextmanager
+def isolated_sdk_logging_configuration(*, keep_existing_router: bool = False) -> Iterator[None]:
+    """隔离并恢复日志配置；共存测试可保留已安装的路由接收记录。"""
     from jiuwen_memory.common.log import base as log_base
 
     previous_state = log_base._LOGGING_STATE  # pylint: disable=protected-access
@@ -149,7 +156,7 @@ def _isolate_sdk_logging_configuration() -> Any:
         }
         for logger in roots
     ]
-    if previous_state is not None:
+    if previous_state is not None and not keep_existing_router:
         for logger in roots:
             logger.removeHandler(previous_state.router)
     for logger in roots:

@@ -121,6 +121,12 @@ dev = [
     "watchdog>=4.0",
 ]
 
+[tool.uv]
+constraint-dependencies = [
+    "aiofile<3.14",
+    "caio<1.0",
+]
+
 [[tool.uv.index]]
 name = "aliyun"
 url = "https://mirrors.aliyun.com/pypi/simple/"

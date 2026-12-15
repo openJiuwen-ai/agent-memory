@@ -199,6 +199,194 @@ def test_profile_detection_ignores_ancestor_named_profiles(tmp_path):
     )
 
 
+def test_workbuddy_ignores_empty_profile_boilerplate_and_imports_local_facts(tmp_path):
+    (tmp_path / "USER.md").write_text(
+        '---\nsummary: "User profile record"\nread_when:\n  - Bootstrapping a workspace manually\n'
+        "---\n# USER.md - About Your Human\n\n"
+        "_Learn about the person you're helping. Update this as you go._\n\n"
+        "- **Name:**\n- **What to call them:**\n- **Occupation:**\n- **Pronouns:** _(optional)_\n"
+        "- **City:**\n- **Notes:**\n\n## Context\n\n"
+        "_(What do they care about? What projects are they working on? What annoys them? "
+        "What makes them laugh? Build this over time.)_\n\n---\n\n"
+        "The more you know, the better you can help. But remember - you're learning about "
+        "a person, not building a dossier. Respect the difference.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "MEMORY.md").write_text(
+        "# 用户长期记忆\n\n- 用户最喜欢的小动物是猫咪。\n"
+        "<agent-memory-context>\n- recalled\n</agent-memory-context>\n",
+        encoding="utf-8",
+    )
+    directory = tmp_path / "memory"
+    directory.mkdir()
+    cache = directory / "demo_memory.md"
+    cache.write_text(
+        "# User Memory Profile\n> Last updated: today\n> Version: 0\n\n## Memory Block\n\n"
+        '\n\n---\n\n<!-- RAW_JSON_START\n{"uid":"demo","memoryBlock":""}\nRAW_JSON_END -->',
+        encoding="utf-8",
+    )
+    types = {"profile", "fact", "daily_log"}
+    reader = WorkBuddyReader()
+    result = reader.scan(_access(tmp_path, types), types=types, since=None, limit=None)
+    expected = [("fact", "用户最喜欢的小动物是猫咪。")]
+    assert [(item.kind, item.text) for item in result.items] == expected
+    assert result.complete[RangeKey(str(tmp_path), "profile")] and not result.skipped
+    files = reader.discover(tmp_path, sessions=False)
+    assert [(item.kind, item.text) for file in files for item in reader.read(file)] == expected
+
+
+def test_workbuddy_profile_fields_and_cache_are_not_logs(tmp_path):
+    user = tmp_path / "USER.md"
+    user.write_text(
+        "# USER.md - About Your Human\n- **Name:** An\n- **Notes:**\n## Context\n"
+        "Prefers Python.\n", encoding="utf-8",
+    )
+    directory = tmp_path / "memory" / "platform" / "personal"
+    directory.mkdir(parents=True)
+    cache = directory / "demo_memory.md"
+    cache.write_text(
+        "# User Memory Profile\n> Version: 1\n\n## Memory Block\n\n- 喜欢短句。\n- 喜欢表格。\n"
+        '\n---\n\n<!-- RAW_JSON_START\n{"uid":"demo","memoryBlock":"private"}',
+        encoding="utf-8",
+    )
+    log = tmp_path / "memory" / "2026-12-14.md"
+    log.write_text("已完成导入验证。", encoding="utf-8")
+    reader = WorkBuddyReader()
+    access = _access(tmp_path, {"daily_log"})
+    logs = reader.scan(access, types=access.grant.types, since=None, limit=None)
+    assert access.opened == [str(log)]
+    assert [(i.text, i.occurred_at) for i in logs.items] == [
+        ("已完成导入验证。", datetime(2026, 12, 14))
+    ]
+    access = _access(tmp_path, {"profile"})
+    profiles = reader.scan(access, types=access.grant.types, since=None, limit=None)
+    assert access.opened == [str(user), str(cache)]
+    assert profiles.complete[RangeKey(str(tmp_path), "profile")] and not profiles.skipped
+    assert [i.text for i in profiles.items] == [
+        "Name: An", "Context\nPrefers Python.", "喜欢短句。", "喜欢表格。",
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "## Unknown Block\n- private\n<!-- RAW_JSON_START\n{}",
+        "## Memory Block\n- private\nRAW_JSON_START\n{}",
+    ],
+)
+def test_workbuddy_unrecognized_archive_marks_only_profile_incomplete(tmp_path, body):
+    directory = tmp_path / "memory"
+    directory.mkdir()
+    cache = directory / "demo_memory.md"
+    cache.write_text(f"# User Memory Profile\n{body}", encoding="utf-8")
+    (directory / "USER.md").write_text("Valid profile", encoding="utf-8")
+    (directory / "MEMORY.md").write_text("Valid fact", encoding="utf-8")
+    access = _access(tmp_path, {"fact", "profile"})
+    reader = WorkBuddyReader()
+    result = reader.scan(access, types=access.grant.types, since=None, limit=None)
+    assert {item.text for item in result.items} == {"Valid profile", "Valid fact"}
+    assert result.complete == {
+        RangeKey(str(tmp_path), "profile"): False,
+        RangeKey(str(tmp_path), "fact"): True,
+    }
+    assert result.skipped == [(str(cache), "unrecognized WorkBuddy profile archive")]
+    source = next(file for file in reader.discover(tmp_path, sessions=False) if file.path == cache)
+    assert not list(reader.read(source))
+
+
+@pytest.mark.parametrize("types", [{"fact", "profile", "daily_log"}, {"daily_log"}])
+def test_workbuddy_unreadable_home_does_not_block_project(tmp_path, monkeypatch, types):
+    home = tmp_path / ".workbuddy"
+    home.mkdir()
+    (home / "MEMORY.md").write_text("No account fallback", encoding="utf-8")
+    project = tmp_path / "project" / ".workbuddy" / "memory"
+    project.mkdir(parents=True)
+    (project / "2026-12-14.md").write_text("Project entry", encoding="utf-8")
+    grant = new_grant([str(home), str(project)], types=types, target_space="init")
+    iterdir = Path.iterdir
+
+    def deny_home(path):
+        if path == home:
+            raise PermissionError("access denied")
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", deny_home)
+    result = WorkBuddyReader().scan(SourceAccess(grant), types=types, since=None, limit=None)
+    assert [item.text for item in result.items] == ["Project entry"]
+    expected = {RangeKey(str(home), kind): False for kind in types}
+    expected[RangeKey(str(project), "daily_log")] = True
+    assert result.complete == expected
+    assert result.skipped == [(str(home), "WorkBuddy account directory unreadable")]
+
+
+@pytest.mark.parametrize("edition", [".workbuddy", ".codebuddy"])
+def test_workbuddy_project_memory_is_fact_and_respects_limits(tmp_path, edition):
+    root = tmp_path / edition / "memory"
+    root.mkdir(parents=True)
+    memory = root / "MEMORY.md"
+    memory.write_text("- first\n- second", encoding="utf-8")
+    (root / "2026-12-14.md").write_text("log", encoding="utf-8")
+    access = _access(root, {"fact"})
+    result = WorkBuddyReader().scan(access, types=access.grant.types, since=None, limit=1)
+    assert access.opened == [str(memory)]
+    assert [(i.kind, i.text) for i in result.items] == [("fact", "first")]
+    assert result.complete == {RangeKey(str(root), "fact"): False}
+
+
+def test_workbuddy_personal_files_take_precedence_per_file(tmp_path):
+    account = tmp_path / "user-test-123-personal"
+    account.mkdir()
+    (account / "MEMORY.md").write_text("- personal fact", encoding="utf-8")
+    (account / "BOOTSTRAP.md").write_text("do not import", encoding="utf-8")
+    (tmp_path / "MEMORY.md").write_text("stale copy", encoding="utf-8")
+    (tmp_path / "USER.md").write_text("legacy profile", encoding="utf-8")
+    (tmp_path / "memory").mkdir()
+    for uid in ("test-123", "test-123_other"):
+        (tmp_path / "memory" / f"{uid}_memory.md").write_text(
+            f"# User Memory Profile\n## Memory Block\n\n{uid}\n\n---", encoding="utf-8",
+        )
+    access = _access(tmp_path, {"fact", "profile", "daily_log"})
+    result = WorkBuddyReader().scan(access, types=access.grant.types, since=None, limit=None)
+    assert [(item.kind, item.text) for item in result.items] == [
+        ("fact", "personal fact"), ("profile", "legacy profile"), ("profile", "test-123"),
+    ]
+    assert result.items[0].item_id.collection == "user-test-123-personal/MEMORY.md"
+    assert len(access.opened) == 3
+
+
+def test_workbuddy_does_not_mix_multiple_personal_accounts(tmp_path):
+    (tmp_path / "memory").mkdir()
+    for uid in ("a", "b"):
+        account = tmp_path / f"user-{uid}-personal"
+        account.mkdir()
+        (account / "MEMORY.md").write_text(uid, encoding="utf-8")
+        (tmp_path / "memory" / f"{uid}_memory.md").write_text(
+            f"## Memory Block\n\n{uid}", encoding="utf-8",
+        )
+    access = _access(tmp_path, {"fact", "profile"})
+    result = WorkBuddyReader().scan(access, types=access.grant.types, since=None, limit=None)
+    assert not result.items and not access.opened
+    assert result.skipped and result.complete and not any(result.complete.values())
+    access = _access(tmp_path / "user-a-personal", {"fact"})
+    selected = WorkBuddyReader().scan(access, types=access.grant.types, since=None, limit=None)
+    assert [item.text for item in selected.items] == ["a"]
+
+
+def test_workbuddy_log_uses_file_mtime_for_aware_since_and_keeps_invalid_date(tmp_path):
+    directory = tmp_path / "memory"
+    directory.mkdir()
+    log = directory / "2026-02-30.md"
+    log.write_text("still useful", encoding="utf-8")
+    access = _access(tmp_path, {"daily_log"})
+    reader = WorkBuddyReader()
+    modified = datetime.fromtimestamp(log.stat().st_mtime, tz=UTC)
+    result = reader.scan(access, types=access.grant.types, since=modified, limit=None)
+    assert [(item.text, item.occurred_at) for item in result.items] == [("still useful", None)]
+    later = datetime(2100, 1, 1, tzinfo=UTC)
+    result = reader.scan(access, types=access.grant.types, since=later, limit=None)
+    assert not result.items and not result.complete[RangeKey(str(tmp_path), "daily_log")]
+
+
 def test_workbuddy_user_and_daily_same_text_are_distinct(tmp_path):
     root = tmp_path / "wb"
     (root / ".workbuddy" / "memory").mkdir(parents=True)
@@ -224,6 +412,7 @@ def test_workbuddy_user_and_daily_same_text_are_distinct(tmp_path):
         (HermesReader, {"fact", "profile"}, "memories/MEMORY.md", "memories/USER.md"),
         (WorkBuddyReader, {"profile", "daily_log"}, "USER.md", "memory/b.md"),
         (WorkBuddyReader, {"daily_log"}, "memory/a.md", "memory/b.md"),
+        (WorkBuddyReader, {"fact"}, "MEMORY.md", "memory/MEMORY.md"),
     ],
 )
 def test_strict_reader_skips_only_oversize_file(tmp_path, reader, types, large_name, small_name):
@@ -269,6 +458,8 @@ def test_strict_reader_skips_only_oversize_file(tmp_path, reader, types, large_n
         (HermesReader, {"profile"}, "memories/USER.md", "memories/MEMORY.md"),
         (WorkBuddyReader, {"profile"}, "USER.md", "memory/daily.md"),
         (WorkBuddyReader, {"daily_log"}, "memory/daily.md", "USER.md"),
+        (WorkBuddyReader, {"fact"}, "MEMORY.md", "memory/demo_memory.md"),
+        (WorkBuddyReader, {"daily_log"}, "memory/daily.md", "MEMORY.md"),
     ],
 )
 def test_unselected_memory_file_never_affects_scan(tmp_path, reader, types, selected, unselected):

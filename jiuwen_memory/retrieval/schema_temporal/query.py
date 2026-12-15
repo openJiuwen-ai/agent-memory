@@ -151,15 +151,17 @@ def _parsed_precision(parsed: ParsedQuery) -> EventTimePrecision:
     if start is None or end is None:
         return EventTimePrecision.UNKNOWN
     if start.hour == start.minute == start.second == start.microsecond == 0:
-        if start.month == 1 and start.day == 1 and end == start.replace(year=start.year + 1):
-            return EventTimePrecision.YEAR
-        next_month = (
-            start.replace(year=start.year + 1, month=1)
-            if start.month == 12
-            else start.replace(month=start.month + 1)
-        )
-        if start.day == 1 and end == next_month:
-            return EventTimePrecision.MONTH
+        if start.day == 1 and start.month == 1 and start.year < datetime.max.year:
+            if end == start.replace(year=start.year + 1):
+                return EventTimePrecision.YEAR
+        if start.day == 1 and (start.year, start.month) != (datetime.max.year, 12):
+            next_month = (
+                start.replace(year=start.year + 1, month=1)
+                if start.month == 12
+                else start.replace(month=start.month + 1)
+            )
+            if end == next_month:
+                return EventTimePrecision.MONTH
         if end - start == timedelta(days=1):
             return EventTimePrecision.DAY
     return EventTimePrecision.DATETIME

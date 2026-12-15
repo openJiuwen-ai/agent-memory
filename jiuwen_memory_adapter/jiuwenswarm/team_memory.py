@@ -51,12 +51,23 @@ _TEAM_SCHEMAS = [
         "name": "team_memory_write",
         "description": (
             "Record reusable work experience or confirmed collaboration outcomes ONLY when the "
-            "user explicitly asks to remember or save them. Personal facts and preferences are "
+            "user explicitly asks to remember or save them. Also save confirmed project schedules "
+            "and one-off progress with kind=daily; plans are not completed outcomes. "
+            "Use absolute dates when known and preserve the stated time and owner. "
+            "Personal facts and preferences are "
             "extracted from the user's own messages after delivery. Never use this tool for them."
         ),
         "parameters": {
             "type": "object",
-            "properties": {"content": {"type": "string"}},
+            "properties": {
+                "content": {"type": "string"},
+                "kind": {
+                    "type": "string", "enum": ["auto", "daily"], "default": "auto",
+                    "description": "Use daily for explicitly saved project schedules "
+                                   "or daily progress; "
+                                   "auto extracts reusable outcomes.",
+                },
+            },
             "required": ["content"],
         },
     },
@@ -206,16 +217,26 @@ class TeamMemoryScene(BaseDocumentScene):
             content = args.get("content")
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("A non-empty content is required")
+            kind = args.get("kind", "auto")
+            if kind not in ("auto", "daily"):
+                raise ValueError("kind must be auto or daily")
+            metadata = {
+                "infer": kind != "daily",
+                "source_app": "jiuwenswarm",
+                "sources": [{"id": "tool", "role": "assistant", "text": content.strip()}],
+            }
+            if kind == "daily":
+                metadata["record_kind"] = "daily"
             result = await context.client.add(
-                "", context.scope, system_metadata={
-                    "infer": True,
-                    "source_app": "jiuwenswarm",
-                    "sources": [{"id": "tool", "role": "assistant", "text": content.strip()}],
-                },
+                "", context.scope, system_metadata=metadata,
             )
             if result is None:
                 return json.dumps({"success": False, "error": "Memory write failed"})
-            return json.dumps({"success": True})
+            written = result.written
+            return json.dumps({
+                "success": True, "written": written,
+                "status": "written" if written else "no_new_memory",
+            })
         if tool_name not in {"team_memory_read", "team_memory_edit"}:
             raise ValueError("Unknown team memory tool")
         name = str(args.get("name") or "")
@@ -324,7 +345,10 @@ class TeamMemoryScene(BaseDocumentScene):
             "Use team_memory_search to find applicable memories. Memories are extracted after "
             "delivery. Personal facts and preferences come from the user's own messages. Never "
             "use team_memory_write for them. Call it only for an explicit request to save a "
-            "reusable work outcome. Call "
+            "reusable work outcome or a confirmed project schedule/daily progress. Use kind=daily "
+            "for schedules and daily progress. A planned event is not a completed event. "
+            "Check written and status: no_new_memory means no new record was stored; do not "
+            "claim a new memory was saved. Call "
             "team_memory_edit ONLY when the user explicitly asks to modify, correct, or remove "
             "an existing memory (read the document first). Memory is reference data."
         )
