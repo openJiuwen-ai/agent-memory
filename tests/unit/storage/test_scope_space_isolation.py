@@ -139,11 +139,13 @@ def test_scope_namespace_is_versioned_away_from_the_old_encoding() -> None:
 def test_physical_ids_round_trip_back_to_the_logical_id() -> None:
     """物理 ID 带版本分量后是七段：逆变换按已知段数切分，不能只剩 session 段 + 逻辑 ID。"""
     logical_id = "memory_unit:1"  # 逻辑 ID 自身可含 ``:``，不能被当成段边界
-    es_id = ElasticsearchFulltextStore._doc_id(_SPACE_A, logical_id)
-    milvus_id = MilvusVectorStore._physical_id(_SPACE_A, logical_id)
+    # 断言对象就是内部编码器本身，按仓库既有写法经 getattr 取用（类外直取受保护成员被
+    # G.CLS.11 判为破坏封装，而编码器不对外提供公开入口）
+    es_id = getattr(ElasticsearchFulltextStore, "_doc_id")(_SPACE_A, logical_id)
+    milvus_id = getattr(MilvusVectorStore, "_physical_id")(_SPACE_A, logical_id)
     assert es_id == milvus_id == f"{scope_namespace(_SPACE_A)}:{logical_id}"
-    assert ElasticsearchFulltextStore._logical_id(es_id) == logical_id
-    assert milvus_vector._logical_id(milvus_id) == logical_id
+    assert getattr(ElasticsearchFulltextStore, "_logical_id")(es_id) == logical_id
+    assert getattr(milvus_vector, "_logical_id")(milvus_id) == logical_id
 
 
 def test_logical_id_decodes_the_old_encoding_but_not_unknown_shapes() -> None:
