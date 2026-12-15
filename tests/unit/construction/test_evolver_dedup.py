@@ -11,6 +11,7 @@ import json
 import math
 from contextlib import nullcontext
 from datetime import UTC, datetime
+from threading import Barrier, get_ident
 from unittest.mock import Mock
 
 import pytest
@@ -2559,3 +2560,71 @@ def test_consolidation_keeps_diary_dates_separate():
     assert not _compatible(left, right)
     right.system_metadata["md_filename"] = "memory/MEMORY.md"
     assert not _compatible(left, right)
+
+
+@pytest.mark.parametrize("second_cluster", ["left", "right"])
+def test_consolidation_disjoint_batches_review_concurrently(monkeypatch, second_cluster):
+    from jiuwen_memory.construction.evolver_impl import memory_consolidation
+
+    monkeypatch.setattr(memory_consolidation, "_CANDIDATE_LIMIT", 1)
+    owner = Scope(user="owner")
+    rendezvous = Barrier(2, timeout=5)
+    caller = get_ident()
+    committed = []
+
+    def unit(identifier):
+        return MemoryUnit(
+            id=identifier, scope=owner, tier=MemoryTier.SEMANTIC,
+            segments=[Segment(content="memory " + identifier)],
+        )
+
+    def review(messages, **_options):
+        payload = json.loads(messages[-1].content)
+        rendezvous.wait()
+        return json.dumps({"decisions": [{**payload["pairs"][0], "action": "duplicate"}]})
+
+    def commit(before, after, on_commit):
+        assert get_ident() == caller
+        committed.append(before[0].id)
+        on_commit()
+        return True
+
+    seeds = [unit("a"), unit("b")]
+    keys = [scoped_unit_key(owner, seed.id) for seed in seeds]
+    model = Mock()
+    model.chat.side_effect = review
+    result = consolidate(
+        seeds, {keys[0]: [unit("c")], keys[1]: [unit("d")]},
+        {keys[0]: "left", keys[1]: second_cluster}, commit, lambda: None, lambda: model,
+    )
+    assert len(committed) == len(result.archived_ids) == 2
+
+
+def test_same_peer_cannot_be_sent_to_another_cluster_after_retirement():
+    owner = Scope(user="owner")
+
+    def unit(identifier):
+        return MemoryUnit(
+            id=identifier, scope=owner, tier=MemoryTier.SEMANTIC,
+            segments=[Segment(content="memory " + identifier)],
+        )
+
+    first, second, shared = unit("a"), unit("b"), unit("z")
+    keys = [scoped_unit_key(owner, seed.id) for seed in (first, second)]
+
+    def review(messages, **_options):
+        payload = json.loads(messages[-1].content)
+        return json.dumps({"decisions": [{**payload["pairs"][0], "action": "duplicate"}]})
+
+    def commit(before, after, on_commit):
+        on_commit()
+        return True
+
+    model = Mock()
+    model.chat.side_effect = review
+    result = consolidate(
+        [first, second], {key: [shared] for key in keys},
+        {keys[0]: "left", keys[1]: "right"}, commit, lambda: None, lambda: model,
+    )
+    assert result.archived_ids == ["z"]
+    model.chat.assert_called_once()

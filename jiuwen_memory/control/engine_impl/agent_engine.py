@@ -78,6 +78,7 @@ from jiuwen_memory.construction.source_update import SourceUpdatePlan
 from jiuwen_memory.control.base import ControlOperatorType
 from jiuwen_memory.control.engine import EngineProducer, MemoryEngine
 from jiuwen_memory.control.engine_impl.doc_mode_support import (
+    delete_document,
     document_options,
     edit_document,
     restore_coords_from_md_filename,
@@ -513,6 +514,22 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
     def prepare_retrieval_query(self, query: RetrievalQuery) -> RetrievalQuery:
         self.validate_retrieval_pipeline(query.pipeline)
         return self._retrieval_pipelines.prepare(query)
+
+    async def get_for_recall(self, scope: Scope, unit_ids: list[str]) -> list[MemoryUnit]:
+        unique_ids = list(dict.fromkeys(unit_ids))
+        if not unique_ids:
+            return []
+        by_id = {
+            unit.id: unit
+            for unit in self._domain_store.get_for_recall(scope, unique_ids)
+        }
+        missing = [uid for uid in unique_ids if uid not in by_id]
+        store = self._experience_domain() if missing else None
+        if store is not None and store is not self._domain_store:
+            for unit in store.get_for_recall(scope, missing):
+                if unit.system_metadata.get("memory_type") in ISOLATED_MEMORY_TYPES:
+                    by_id[unit.id] = unit
+        return [by_id[uid] for uid in unique_ids if uid in by_id]
 
     def candidate_scopes_for_mode(self, mode: EvolveMode) -> list[Scope]:
         return mode_candidate_scopes(mode, self._mode_evolvers, self.candidate_scopes)
@@ -995,6 +1012,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         md_filename: str,
         *,
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
     ) -> list[MemoryUnit]:
         """异步协程：委托 DomainStore.read_md_file（``asyncio.to_thread``），文档记忆 F08。
 
@@ -1009,6 +1027,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             md_filename,
             **document_options(context),
             line_range=line_range,
+            **({"body_contains": body_contains} if body_contains is not None else {}),
         )
 
     async def edit_md_file(
@@ -1031,6 +1050,23 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             md_filename,
             old_text,
             new_text,
+        )
+
+    async def delete_md_file(
+        self,
+        context: Context,
+        md_filename: str,
+        old_text: str = "",
+        item_id: str = "",
+    ) -> list[str]:
+        """异步协程：委托 DomainStore.delete_md_file（``asyncio.to_thread``），文档记忆 F08。"""
+        return await asyncio.to_thread(
+            delete_document,
+            self._domain_store,
+            context,
+            md_filename,
+            old_text,
+            item_id,
         )
 
     def _write_binding(self, units: list[MemoryUnit]) -> PipelineBinding | None:

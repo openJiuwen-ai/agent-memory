@@ -127,8 +127,10 @@ class DocumentShadowIndex(BaseStore):
     ) -> list[MemoryUnit]:
         """按 ``unit_id`` 点查全量 ``MemoryUnit``（从 ``unit_json`` 列反序列化）。缺失 id 省略。
 
-        ``relax_session=True`` 放 session 段等值（仅检索物化侧），与
-        ``search_fulltext``/``search_vector`` 的召回放宽口径对齐，加载跨 session 命中的 unit。
+        ``relax_session=True`` 仅检索物化侧使用，与 ``search_fulltext``/``search_vector``
+        共用召回 Scope 口径（默认 ``org``/``space``/``user``/``agent`` 四段严格等值、
+        仅放宽 ``session``；仅非空 ``space`` 且 ``KERNEL_COORD_KEYS`` 全空的纯空间 Scope
+        按硬分区维放宽主体维），确保跨 session 或经 PEP 授权的纯空间召回命中的 unit 能正常回读。
         """
 
     @abstractmethod
@@ -204,7 +206,9 @@ class DocumentShadowIndex(BaseStore):
         """
 
     @abstractmethod
-    def search_fulltext(self, scope: Scope, query: TextQuery) -> list[ScoredID]:
+    def search_fulltext(
+        self, scope: Scope, query: TextQuery, *, strict_scope: bool = False
+    ) -> list[ScoredID]:
         """FTS5 倒排检索，BM25 排序，返回 top-k ``(unit_id, score)``。
 
         单批按 ``project`` 过滤下推（路径甲：召回只看 project 过滤条件，不再按
@@ -212,15 +216,20 @@ class DocumentShadowIndex(BaseStore):
         里的 ``system_metadata.project`` 谓词，命中空串行（跨项目可见）+ 本项目行。
         ``category`` 维度不在召回 SQL 过滤；若需按类别收窄，上层应通过 ``query.filters``
         显式传 category 谓词（F08 §5 路径甲）。
+
+        ``strict_scope=True`` 供写入去重等严格隔离路径使用，按完整五维 Scope 精确等值过滤，
+        在 top-k 截断前排除其他 Scope 候选。
         """
 
     @abstractmethod
-    def search_vector(self, scope: Scope, query: VectorQuery) -> list[ScoredID]:
+    def search_vector(
+        self, scope: Scope, query: VectorQuery, *, strict_scope: bool = False
+    ) -> list[ScoredID]:
         """sqlite-vec KNN 检索，返回 top-k ``(unit_id, score)``。
 
         单批按 ``project`` 过滤下推（路径甲：与 :meth:`search_fulltext` 同口径，只看
         project 过滤条件，不再按 category 分批）。vec0 是 post-filter，project 隔离度
-        高时召回不足由实现侧过采样兜底。
+        高时召回不足由实现侧过采样兜底。``strict_scope=True`` 时按完整五维 Scope 精确过滤。
 
         降级协议：``vec_enabled`` 为 False 时返回空列表且不抛错——调用方应先查
         ``vec_enabled`` 区分「能力不可用」与「零召回」，而非仅凭空结果推断。
@@ -234,6 +243,16 @@ class DocumentShadowIndex(BaseStore):
         ``search_vector`` 返回空列表且不抛错。调用方应先查 ``vec_enabled`` 区分
         「能力不可用」与「零召回」。缺省 False（安全关闭），完整模式实现覆盖为 True。
         """
+        return False
+
+    @property
+    def supports_strict_scope(self) -> bool:
+        """是否支持 ``search_fulltext`` / ``search_vector`` 的 ``strict_scope=True`` 五维隔离。
+
+        缺省 False（安全关闭）：未显式声明支持该契约的旧实现会在装配期由去重组件拒绝，
+        避免运行期因 ``TypeError`` 被降级吞掉而导致写入去重静默失效。
+        """
+        _ = self
         return False
 
     def scopes(

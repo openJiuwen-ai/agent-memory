@@ -11,7 +11,7 @@
 ## Markdown 块更新契约
 
 领域存储通过 `profile_unavailable_reason` 声明画像能力，空字符串表示可用。`profile_snapshot` 和 `publish_profile` 对目标用户分别执行 GET 和 UPDATE，迁移旧文件同样要求 UPDATE。`profile_input_window` 和 `profile_inputs` 按 GET 授权，读取正文还需逐来源范围授权。所有操作继承认证主体的 `StorageAccessContext`。
-影子索引通过 `supports_profile_inputs` 声明增量能力，提供 `profile_input_high_watermark`、`profile_input_owner_scopes` 和 `profile_input_page`。正文、生命周期、有效期或类别的修改产生新序号。SQLite 增量读取发现已跨过的生效或过期时间时也产生序号。画像正文仅保存在 Markdown 中。普通条目巩固按任务目标和来源 Scope 分别记录进度。个人文档任务升级本人选材权限时使用独立游标按批重扫，复用同一目标的持久簇。文档影子索引按任务目标保存持久簇成员，按当前批次的分区或簇读取，复核正文摘要、生命周期、有效期和授权 Scope。共享文档在分页截断前按文档路径过滤。SQLite 使用每目标的独占写锁协调整轮，版本在短事实修改前及成员提交时复核，成功后再推进游标。条目硬删除或换文档时剔除旧成员。提交保持条目 ID、Scope 和文档路径，先在文档写窗口内比较送判快照，待改写或移除的块可唯一定位时才写回。
+影子索引通过 `supports_profile_inputs` 声明增量能力，提供 `profile_input_high_watermark`、`profile_input_owner_scopes` 和 `profile_input_page`。正文、生命周期、有效期或类别的修改产生新序号。SQLite 增量读取发现已跨过的生效或过期时间时也产生序号。画像正文仅保存在 Markdown 中。普通条目巩固按任务目标和来源 Scope 分别记录进度。个人文档任务升级本人选材权限时使用独立游标按批重扫，复用同一目标的持久簇。文档影子索引按任务目标保存持久簇成员，按当前批次的分区或簇读取，复核正文摘要、生命周期、有效期和授权 Scope。共享文档在分页截断前按文档路径过滤。SQLite 使用每目标的独占写锁协调条目巩固阶段，版本在短事实修改前及成员提交时复核。确认条目进度并释放锁后再生成文档。条目硬删除或换文档时剔除旧成员。提交保持条目 ID、Scope 和文档路径，先在文档写窗口内比较送判快照，待改写或移除的块可唯一定位时才写回。
 画像增量读取和显式候选共用画像输入判定，排除 `system_metadata.is_credential` 标记为真的记忆。
 
 非文档模式通过授权 Scope 扫描和版本标记提供有界巩固输入。成员和已读标记存于同一 KV 的独立命名空间。具备 `supports_atomic_batch` 的 KV 实现 `compare_and_swap_many`，对不同 Scope 下的完整键值逐一比较，全部匹配后才一起提交更新。空预期值表示键不存在或已过期。发生冲突时不得更改任何键。默认巩固以此原子提交两条 MemoryUnit 及索引修复记录，进度修改也检查原快照。索引投影更新成功后按原修复记录条件删除，失败时下轮先补齐。巩固分区从 clusters-v2 升级到 clusters-v3 时继续补齐对应目标的旧索引修复记录。内存 KV 的恢复限于进程存续期间。分片或其他端口没有同等提交保证时不得伪装为已支持。
@@ -26,7 +26,7 @@ KV 路径在原子 CAS 写入两条记忆及修复记录后、刷新检索投影
 发布复用巩固写锁，先写入新旧两版元数据，再原子替换正文，中断时旧正文仍能匹配原元数据。
 可读取旧版内嵌注释及独立元数据，后者在成功刷新后清理。读服务仍复核来源。
 
-`memory_summary.md` 是对应 `MEMORY.md` 的派生摘要，复用画像的整文件条件发布和原子替换。路径由已授权的源文件派生，摘要正文与其来源范围、候选摘要值及入选条目引用一并提交。发布前在文档写窗口内复核入选记忆和摘要版本。读取派生摘要时复核入选条目的当前正文、归属和授权。旧命名的摘要保留在磁盘上，默认任务会从当前记忆生成新文件供预读。两种命名的摘要文件都跳过影子索引和普通 Markdown 文件监听。
+`memory_summary.md` 是对应 `MEMORY.md` 的派生摘要，复用画像的整文件条件发布和原子替换。路径由已授权的源文件派生，摘要正文与其来源范围、候选摘要值及入选条目引用一并提交。发布前在文档写窗口内复核入选记忆和摘要版本。读取派生摘要时复核入选条目的当前正文、归属和授权。长期摘要对文档存储使用无筛选的 `DomainStore.list(require_complete=True)`，遇到无法解码的影子条目时终止生成，普通列表仍可跳过损坏记录。旧命名的摘要保留在磁盘上，默认任务会从当前记忆生成新文件供预读。两种命名的摘要文件都跳过影子索引和普通 Markdown 文件监听。
 
 默认本地范围 `(org="__default__", space="", user="__default__")` 的 Dreaming 画像相对路径为 `memory/dreaming/user_profile.md`。其余范围使用 `memory/dreaming/<用户范围摘要>/user_profile.md`，摘要来自组织、空间与用户，不包含 agent 或 session。首次读取时可从同一范围的旧路径迁移，保留正文和游标。当前路径优先，其次是旧版 `memory/dreaming/<用户范围摘要>/user_profile.md`，最后是 `users/<用户范围摘要>/memory/dreaming/user_profile.md`。
 
@@ -127,7 +127,7 @@ PostgreSQL JSONB 使用完整路径作 key；Elasticsearch 写入时展开为对
 13. **所有 Store 必须实现 `store_type()` 和 `health()`**：继承自 `BaseStore`。
 14. **多租户隔离默认依赖逻辑 scope 边界**：当前不要求物理分库/分 collection，但要求同一逻辑 key/id 在不同 scope 下严格命名空间隔离。
 15. **EncryptedKVStore 只装饰 KV，不实现算法**：写前加密、读后解密通过注入的 `CryptographyProvider` 完成；`list` 在解密后执行 MemoryUnit 过滤，不能把过滤下推到密文 raw KV。
-16. **space 是 scope 的硬分区维度**：`scope_segments(scope)` 使用 `org/space/user/agent/session` 五段；`scope_dims(scope)` 在 `org` 非空时即使 `space==""` 也下推 `space == ""`，避免空 space 查询跨到非空 space。取值到段必须单射：`%`、`/`、`:` 按 `%25`/`%2F`/`%3A` 可逆转义（`decode_scope_segment` 还原），空维度占 `_`，因此真实取值 `_` 被拒绝；`.`/`..`、尾随点、首尾空白、反斜杠、NUL 一律抛 `ValidationError`，不转义后继续渲染——路径型后端会把它们折叠掉，使不同 scope 落到同一物理目录甚至越出 root（issue #374）。校验落在渲染层而非写入边界：`Scope` 同时是读参数，写入边界拦不住读路径上手工构造的 scope。物理命名空间必须带版本分量 `SCOPE_NAMESPACE_VERSION="v2/"`（token 含 `/`：旧编码把五段里的 `/` 一律替换成 `_`，合法历史键首段撞不上它，新旧键空间结构上不相交），三种派生各自成形：`scope_namespace(scope)` = `v2/` + 五段 `:` 连接，供 KV/全文/向量/锁；`scope_path_parts(scope)` = `v2` 版本目录（目录分量去掉 `/`）+ 五段，每段尾部追加原始取值的 sha256 前 8 位十六进制指纹，供本地 FS——大小写不敏感（含 Unicode 归一）的文件系统会把 `Acme` 与 `acme` 折成同一目录，指纹让两者仍互不相同；`scope_namespace_key(scope)` 把同一组分量按「段长前缀」连写（`<len>-<part>`，如 `3-abc2-de`），供图/融合后端——`_` 拼接会让 `(org="a_b", space="c")` 与 `(org="a", space="b_c")` 复用同一图 namespace。**升级影响**：旧渲染把 `/`、`:` 替换成 `_`、`%` 原样保留，且不带版本分量，历史键与目录全落在旧命名空间下；新代码既不读取也不枚举它们（Redis `scopes()` 只认 `v2/:` 前缀；ES 查询带 `scope_version` term、Milvus 过滤带 `id like "v2/%"`，旧文档/旧行不命中），升级后历史数据不可见，必须先离线重命名/迁移或清空重建——归属无法确认的历史记录按隔离处理，不做有损兼容读取；被拒取值的历史 scope 升级后直接抛 `ValidationError`，属破坏性变更。Milvus 集合 `id` 主键 VARCHAR 上限按新编码最坏长度建表：`scope_namespace_max_length(scope_field_max_length) + 1 + id_max_length`，包含 `v2/:` 版本前缀、五段各 `%`/`/`/`:` 单字符最多 3 倍转义膨胀与分隔符；旧版本按旧预算建的集合不能假设可原地扩容，复用前须离线迁移到新集合或删除重建，否则边界长度物理 ID 写入会超长。
+16. **space 是 scope 的硬分区维度**：`scope_segments(scope)` 使用 `org/space/user/agent/session` 五段；`scope_dims(scope)` 在 `org` 非空时即使 `space==""` 也下推 `space == ""`，避免空 space 查询跨到非空 space。取值到段必须单射：`%`、`/`、`:` 按 `%25`/`%2F`/`%3A` 可逆转义（`decode_scope_segment` 还原），空维度占 `_`，因此真实取值 `_` 被拒绝；`.`/`..`、尾随点、首尾空白、反斜杠、NUL 一律抛 `ValidationError`，不转义后继续渲染——路径型后端会把它们折叠掉，使不同 scope 落到同一物理目录甚至越出 root（issue #374）。校验落在渲染层而非写入边界：`Scope` 同时是读参数，写入边界拦不住读路径上手工构造的 scope。物理命名空间必须带版本分量 `SCOPE_NAMESPACE_VERSION="v2/"`（token 含 `/`：旧编码把五段里的 `/` 一律替换成 `_`，合法历史键首段撞不上它，新旧键空间结构上不相交），三种派生各自成形：`scope_namespace(scope)` = `v2/` + 五段 `:` 连接，供 KV/全文/向量/锁；`scope_path_parts(scope)` = `v2` 版本目录（目录分量去掉 `/`）+ 五段，每段尾部追加原始取值的 sha256 前 8 位十六进制指纹，供本地 FS——大小写不敏感（含 Unicode 归一）的文件系统会把 `Acme` 与 `acme` 折成同一目录，指纹让两者仍互不相同；`scope_namespace_key(scope)` 把同一组分量按「段长前缀」连写（`<len>-<part>`，如 `3-abc2-de`），供图/融合后端——`_` 拼接会让 `(org="a_b", space="c")` 与 `(org="a", space="b_c")` 复用同一图 namespace。**升级影响**：旧渲染把 `/`、`:` 替换成 `_`、`%` 原样保留，且不带版本分量，历史键与目录全落在旧命名空间下；新代码既不读取也不枚举它们（Redis `scopes()` 只认 `v2/:` 前缀；ES 查询带 `scope_version` term、Milvus 过滤带 `id like "v2/%"`，旧文档/旧行不命中），升级后历史数据不可见，必须先离线重命名/迁移或清空重建——归属无法确认的历史记录按隔离处理，不做有损兼容读取；被拒取值的历史 scope 升级后直接抛 `ValidationError`，属破坏性变更。Milvus 集合 `id` 主键 VARCHAR 上限按新编码最坏长度建表：`scope_namespace_max_length(scope_field_max_length) + 1 + id_max_length`，包含 `v2/:` 版本前缀、五段各 `%`/`/`/`:` 单字符最多 3 倍转义膨胀与分隔符；旧版本按旧预算建的集合不能假设可原地扩容，复用前须离线迁移到新集合或删除重建，否则边界长度物理 ID 写入会超长。SQLite 文档影子索引（`SqliteDocumentShadowIndex`）的召回（`search_fulltext` / `search_vector`）与检索物化回读（`get_units(..., relax_session=True)`）默认维持严格四段等值（`org`/`space`/`user`/`agent`，仅放宽 `session`），**仅当传入非空 `space` 且完整 `KERNEL_COORD_KEYS`（`user`/`agent`/`session`）全空的纯空间 Scope**时按硬分区维（`org`/`space`）放宽主体维，杜绝空主体维或仅携带 `session` 绕过空间级授权门控造成跨用户越权；`DocumentShadowIndex.supports_strict_scope` 显式声明严格五维召回能力（缺省 `False`，`ShadowDedup` 在装配阶段校验并拒绝未声明支持的实现，避免运行期静默降级），写入去重传入 `strict_scope=True` 走完整五段等值与向量预过滤；点查（`relax_session=False`）、`find_unit_ids_by_content_hash` 与 `list_units` 仍维持严格五维等值隔离。
 17. **标识唯一性分层**：非空 Space id 在 Space 资源注册表中全局唯一；MemoryUnit 与常规 KV 记录以完整 Scope 内的 ID 定位。当前 SQLite 文档影子索引以 unit_id 为整库主键，写入时拒绝同库重复 ID。
 18. **SSL 声明即生效**：接外部后端的实现统一接受 `ssl_verify` / `ssl_ca_cert` 两个装配参数（默认关闭）。`ssl_verify` 只表示**是否校验服务端证书**，不负责开启加密——加密开关落在连接串上（`rediss://` / `https://` / `sslmode=`）。开启后不得静默降级：缺证书、连接串仍为明文、或连接串自带会覆盖本设置的 TLS 参数，一律在**装配阶段**报错。
 19. **KV 是层级真源**（已实现）：序列化 `MemoryUnit.hierarchy` 与 unit
@@ -306,7 +306,7 @@ globals，inline dict 拒绝），缺省 `"default"`。注意与跨切面开关�
 
 | 类别 | 接口 | 语义 |
 |---|---|---|
-| 领域操作 | `add/update(..., mode: IndexWriteMode = ALL)` / `delete(..., mode: IndexRemoveMode = HARD)` / `get` / `list` / `scopes` | 操作或枚举 MemoryUnit 真源；get 保序并省略缺失，list 返回 items 与 count |
+| 领域操作 | `add/update(..., mode: IndexWriteMode = ALL)` / `delete(..., mode: IndexRemoveMode = HARD)` / `get` / `get_for_recall` / `list` / `scopes` | 操作或枚举 MemoryUnit 真源；get 保序并省略缺失，get_for_recall 供检索物化按召回同口径批量回读（默认委托 get），list 返回 items 与 count |
 | 检索适配 | `preferred_retrieval_pipeline()` / `recall` / `recall_and_get` / `retrieve` | 供 Retriever 选择 recall/get/rank 三步的组合位置 |
 | 横切 | `security` / `health()` | 委托 manager 的统一授权与聚合健康检查 |
 
@@ -659,13 +659,14 @@ shadow 索引；同进程的写入、`edit_md_file` 及完整对账须在读取�
 契约见 F08-document-memory.md（§2 MarkdownStore / §3 影子索引 / §4 写入路径分流 / 决策四写失败
 补偿）。**scope 原生隔离**：影子索引 `memory_unit` 表加 org/space/user/agent/session 五列
 （对齐 KV 五段等值 WHERE），与 project+category 列隔离正交——project 是收窄维
-（`IN ['', value]`），scope 是身份隔离维（严格等值）。`list_units_by_md`（看门狗跨 scope
+（`IN ['', value]`），scope 是身份隔离维。`list_units_by_md`（看门狗跨 scope
 诊断）/`delete_units`（幂等按 unit_id）例外不限 scope。看门狗建新 unit 时按
 `latest_scope_by_md`（同 `list_units_by_md` 跨 scope 不限 WHERE 例外，`rowid DESC LIMIT 1`）
 在删除旧记录之前保存该 md 文件最新一条 unit 的 scope，供新增记录继承；文件全部正文被替换时仍保留原归属。无历史返 None 落空 Scope——修正补登 unit 落空 scope
-列、真实 scope 召回不可见的遗留。**召回放宽 session**：`search_fulltext`/`search_vector`
-的 scope WHERE 只对 org/space/user/agent 四段严格等值，不做 session 等值（记忆跨 session
-共享）；`get_units`/`list_units` 仍五段严格等值（点查/列表不放宽）——召回与点查/列表口径
+列、真实 scope 召回不可见的遗留。**召回与物化作用域口径**：`search_fulltext` /
+`search_vector` 与检索物化回读（`DomainStore.get_for_recall` → `get_units(..., relax_session=True)`）
+默认对 `org`/`space`/`user`/`agent` 四段严格等值（仅放宽 `session`），**仅当入参为非空 `space` 且完整 `KERNEL_COORD_KEYS`（`user`/`agent`/`session`）全空的纯空间 Scope**时按硬分区维（`org`/`space`）放宽主体维，防空主体维或仅 `session` 越权；普通向量召回保持 vec0 四倍过采样后过滤预算契约（不回落全表扫描，`ShadowRecaller` 全文路提供前置过滤互补），写入去重（`ShadowDedup`）要求实现声明 `supports_strict_scope=True` 并传 `strict_scope=True` 强制按完整五维前置预过滤；`DomainStore.get` / `get_units(..., relax_session=False)` /
+`find_unit_ids_by_content_hash` / `list_units` 仍五段严格等值（点查/列表不放宽）——召回与点查/列表口径
 不一致是有意为之的已知边界。
 
 **装配期降级**：embedder 未注入或 sqlite-vec 不可用时，shadow 降级为两表（`memory_unit` +
@@ -1186,3 +1187,7 @@ Swarm 内置 SDK 的经验文档模式将可用技能直接写入宿主技能库
 媒体台账以事务更新，资源使用非阻塞跨进程租约。受管副本目录不得递归落入其他 Scope 的导入根；只能删除系统创建的受管副本，禁止删除调用方源文件。不确定提交须保守保留，不从“没有回执”推断“没有记忆”。
 
 本机视频资源台账使用WAL日志模式及15秒有界写锁等待，多线程/多进程写入仍由SQLite事务串行化，跨进程资源排他仍由资源租约保证。
+
+### 内部文档块筛选
+
+领域存储的 `read_md_file` 可接收内部关键字参数 `body_contains: str | None = None`。非 None 时仅返回实际 Markdown 单个块正文包含完整选择器的索引单元；不得将不同块的行拼接匹配。该参数不能与 `line_range` 同用，混用抛 `ValidationError`。仍执行读取授权、Scope、文档路径及生命周期过滤；共享删除的最终唯一性和归属在存储写窗口重新校验。普通读取默认行为不变，公开 MemoryAPI 不增加此参数。

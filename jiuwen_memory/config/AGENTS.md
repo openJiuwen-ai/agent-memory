@@ -8,6 +8,10 @@
 
 RoutingDomainStore 的共享画像编辑通过 `edit_shared_profile` 委托当前活动数据面；
 活动插件未实现时保留可选契约的能力不支持错误，不回退普通编辑。
+共享文档删除通过 `delete_md_file` 转发 `collective_path` 和授权的 `profile_scopes`。
+
+
+RoutingDomainStore 的文档读取保留授权的 `collective_path`、团队坐标和内部 `body_contains` 块过滤，转发至当前活动数据面。未指定过滤时不向原读取实现附加该参数。
 
 ## 模块地图
 
@@ -22,7 +26,7 @@ RoutingDomainStore 的共享画像编辑通过 `edit_shared_profile` 委托当�
 | `managed_service.py` | 模型配置的完整候选校验、恢复覆盖、持久化和运行应用状态协调 |
 | `managed_fields.py` | 根据可信装配提供的 LLM 实例建立可编辑字段列表，校验修改并将覆盖值合成到装配配置，保留其他参数 |
 | `overlay_store.py` | 版本化覆盖持久化及受保护模型凭据引用存储，由托管装配绑定，宿主负责实例位置与授权 |
-| `model_runtime.py` | 托管模型运行时：冻结整组模型配置；`build_model` 按当前完整快照创建具名／非共享句柄，与 apply 共用锁；原子切换完整客户端，在途调用持有旧客户端租约 |
+| `model_runtime.py` | 托管模型运行时：冻结整组模型配置；`build_model` 按当前完整快照创建具名／非共享句柄，与 apply 共用锁；原子切换完整客户端，在途调用持有旧客户端租约，模型上下文、输出上限及可用的 token 计数器通过租约读取 |
 | `model_credentials.py` | 实例内部受保护模型凭据：信封加密存储与不可变引用，明文不进入配置覆盖 |
 | `config_source_impl/` | `yaml_defaults` / `dict` / `overlay` 实现与自注册（当前实现：`yaml_defaults_config_source.py` / `dict_config_source.py` / `overlay_config_source.py`） |
 | `keys.py` | 稳定 key 常量与拼接（`globals.*` / `prompts.*` / `<ns>.active`） |

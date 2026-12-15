@@ -769,6 +769,9 @@ def _run_sync(args) -> int:
             _err(f"sync preview failed: HTTP {status} {preview.get('error', '')}")
             return 1
         _out(json.dumps(preview, ensure_ascii=False))
+        if preview.get("failed"):
+            # failed 说明本次增量没导全（如拆包/读取异常），不能当成成功让脚本继续。
+            return 1
         if not getattr(args, "yes", False) and not _sync_confirm(args)("apply this sync?"):
             return 1
         if preview.get("plan_id"):
@@ -778,7 +781,7 @@ def _run_sync(args) -> int:
         _err(f"sync failed: HTTP {status} {report.get('error', '')}")
         return 1
     _out(json.dumps(report, ensure_ascii=False))
-    return 0
+    return 1 if report.get("failed") else 0
 
 
 # -- scan -------------------------------------------------------------------- #

@@ -63,7 +63,12 @@ from jiuwen_memory.common.type_def.memory_filter import (
     normalize_is_credential_clause_value,
     normalize_is_credential_value,
 )
+from jiuwen_memory.common.type_def.scope import (
+    HARD_PARTITION_SCOPE_DIMS,
+    is_pure_space_scope,
+)
 from jiuwen_memory.config.encryption import AtRestLocation
+from jiuwen_memory.storage._support import SCOPE_DIMS
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.security import StorageAccessContext
 from jiuwen_memory.storage.shadow import DocumentShadowIndex, ShadowIndexProducer
@@ -235,6 +240,33 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_vec USING vec0(
 );
 """
     return ddl
+
+
+_RECALL_SCOPE_DIMS = tuple(dim for dim in SCOPE_DIMS if dim != "session")
+
+
+def _scope_clause(scope: Scope, dims: tuple[str, ...]) -> tuple[str, list[str]]:
+    return " AND " + " AND ".join(f'"{dim}"=?' for dim in dims), [
+        getattr(scope, dim) for dim in dims
+    ]
+
+
+def _recall_scope_clause(
+    scope: Scope, *, strict_scope: bool = False
+) -> tuple[str, list[str]]:
+    """构造召回与检索物化的 Scope SQL 过滤子句。
+
+    - ``strict_scope=True``：完整五维严格等值（供写入去重等严格隔离路径，在 top-k 前隔离）。
+    - 纯空间 Scope（非空 ``space`` 且 ``KERNEL_COORD_KEYS`` 全空）：
+      仅按硬分区维过滤，支持经 PEP 空间级授权后的同项目空间跨主体召回。
+    - 其余全部情形（含仅携带 ``session`` 的 Scope）：保持严格四段等值（仅放宽 ``session``），
+      杜绝空主体维或仅 ``session`` 绕过空间级授权门控造成跨用户越权。
+    """
+    if strict_scope:
+        return _scope_clause(scope, SCOPE_DIMS)
+    if is_pure_space_scope(scope):
+        return _scope_clause(scope, HARD_PARTITION_SCOPE_DIMS)
+    return _scope_clause(scope, _RECALL_SCOPE_DIMS)
 
 
 def _epoch_ms(value: datetime | None) -> int | None:
@@ -557,6 +589,12 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         """向量召回是否可用（完整模式）。False 表示降级模式（无 memory_vec 表）。"""
         return self._embedder is not None and self._sqlite_vec is not None and self._vec_loaded
 
+    @property
+    def supports_strict_scope(self) -> bool:
+        """本实现在全文与向量检索中均支持 ``strict_scope=True`` 五维精确隔离。"""
+        _ = self
+        return True
+
     # -- 内部 ---------------------------------------------------------------- #
 
     def store_type(self) -> StoreType:
@@ -876,29 +914,24 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         若中途被删应静默跳过而非整批失败。返回列表按下标对应**输入顺序**组装
         （与 ``KVStore.mget`` 保序一致），便于调用方按下标对位。
 
-        **session 放宽（``relax_session=True``）**：仅检索物化侧使用——召回
-        （``search_fulltext``/``search_vector``）放宽 session 等值到 org/space/user/
-        agent 四段，故跨 session 召回的 unit（如 user_profile 记忆跨 session 共享）
-        回读时若仍按 session 五段等值会被过滤掉，命中却拉不到（MissingMemoryUnit）。
-        点查/列表等用户态接口保持 ``relax_session=False``（严格 session 等值）。
+        **检索物化放宽（``relax_session=True``）**：仅检索物化侧使用——与
+        ``search_fulltext`` / ``search_vector`` 共用 ``_recall_scope_clause`` 口径
+        （默认 ``org``/``space``/``user``/``agent`` 四段严格等值、仅放宽 ``session``；
+        仅非空 ``space`` 且 ``KERNEL_COORD_KEYS`` 全空的纯空间 Scope 按硬分区维放宽主体维），
+        确保跨 session 或经 PEP 授权的纯空间召回命中的 unit 回读时不被误滤（MissingMemoryUnit）。
+        点查/列表等用户态接口保持 ``relax_session=False``（严格 5 维等值）。
         """
         if not unit_ids:
             return []
-        # session 段缺省严格等值（点查口径）；relax_session=True 时放 session 段
-        # 进 WHERE，只对 org/space/user/agent 四段等值——与 recall 的放宽口径对齐。
-        scope_params = [scope.org, scope.space, scope.user, scope.agent]
-        if relax_session:
-            session_where = ""
-        else:
-            scope_params.append(scope.session)
-            session_where = " AND session=?"
+        scope_where, scope_params = (
+            _recall_scope_clause(scope) if relax_session else _scope_clause(scope, SCOPE_DIMS)
+        )
         with self._lock:
             conn = self._ensure_conn()
             placeholders = ",".join("?" for _ in unit_ids)
             rows = conn.execute(
                 f"SELECT unit_id, unit_json FROM memory_unit "
-                f"WHERE unit_id IN ({placeholders}) "
-                f'AND org=? AND space=? AND "user"=? AND agent=?{session_where}',
+                f"WHERE unit_id IN ({placeholders}){scope_where}",
                 (*unit_ids, *scope_params),
             ).fetchall()
         # 命中 id → MemoryUnit；非 dict/无 id 的 unit_json 经 loads 归 None，过滤掉
@@ -1678,7 +1711,9 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
 
     # -- 召回（单批按 project 过滤，路径甲：不再按 category 分批）----------- #
 
-    def search_fulltext(self, scope: Scope, query: TextQuery) -> list[ScoredID]:
+    def search_fulltext(
+        self, scope: Scope, query: TextQuery, *, strict_scope: bool = False
+    ) -> list[ScoredID]:
         """FTS5 倒排召回，BM25 排序。project 谓词经 ``_compile_system_filters`` 编译下推
         （保留 AND/OR 语义，替代已移除的旧平铺集合）。
 
@@ -1721,14 +1756,9 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                 sys_sql = f"({sys_sql}) AND {proj_default}" if sys_sql else proj_default
                 sys_params = [*sys_params, *proj_default_params]
             sys_where = f" AND ({sys_sql})" if sys_sql else ""
-            # scope 原生隔离：与 sys_where（系统前置谓词）并列 AND，scope 不进 query.filters
-            # （predicate_builder 只产 lifecycle/temporal/event，scope 五段是身份隔离维）。
-            # 召回放宽 session 等值——记忆应跨 session 共享（同一 user/agent 在不同 session
-            # 的记忆互通），只对 org/space/user/agent 四段严格等值。session 段不进 WHERE。
-            # 注意：get_units/list_units 仍保留 session 等值（点查/列表不放宽），故跨 session
-            # 召回的 unit 在 list 里看不到、get 点查拉不到——这是召回侧有意放宽的已知边界。
-            scope_where = ' AND org=? AND space=? AND "user"=? AND agent=?'
-            scope_params = [scope.org, scope.space, scope.user, scope.agent]
+            # scope 原生隔离：默认仅在非空 space 纯空间 Scope 时按硬分区维放宽主体维，
+            # 其余情形维持四段严格等值（仅放宽 session）；strict_scope=True 时严格五段等值。
+            scope_where, scope_params = _recall_scope_clause(scope, strict_scope=strict_scope)
             k = query.top_k
 
             params = (match_expr, *sys_params, *scope_params, k)
@@ -1746,7 +1776,9 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         merged.sort(key=lambda r: r[1])
         return [ScoredID(id=r[0], score=r[1]) for r in merged[:k]]
 
-    def search_vector(self, scope: Scope, query: VectorQuery) -> list[ScoredID]:
+    def search_vector(
+        self, scope: Scope, query: VectorQuery, *, strict_scope: bool = False
+    ) -> list[ScoredID]:
         """sqlite-vec KNN 向量召回。project 谓词经 ``_compile_system_filters`` 编译下推
         （保留 AND/OR 语义，与 search_fulltext 同口径）。
 
@@ -1779,16 +1811,18 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                 sys_sql = f"({sys_sql}) AND {proj_default}" if sys_sql else proj_default
                 sys_params = [*sys_params, *proj_default_params]
             sys_where = f" AND ({sys_sql})" if sys_sql else ""
-            # scope 原生隔离：与 sys_where 并列 AND（与 search_fulltext 同口径）。
-            # 召回放宽 session 等值——记忆应跨 session 共享（见 search_fulltext 注释）。
-            scope_where = ' AND org=? AND space=? AND "user"=? AND agent=?'
-            scope_params = [scope.org, scope.space, scope.user, scope.agent]
+            # scope 原生隔离：与 search_fulltext 共用 _recall_scope_clause 口径。
+            scope_where, scope_params = _recall_scope_clause(scope, strict_scope=strict_scope)
             k = query.top_k
             qblob = _vec_to_blob(query.vector)
 
-            prefilter = _requires_vector_prefilter(query.filters)
-            if prefilter and not _requires_vector_prefilter(
-                query.filters, ignore_default_visibility=True
+            prefilter = strict_scope or _requires_vector_prefilter(query.filters)
+            if (
+                not strict_scope
+                and prefilter
+                and not _requires_vector_prefilter(
+                    query.filters, ignore_default_visibility=True
+                )
             ):
                 # Leave the visibility predicate in both SQL plans. The partial index
                 # makes the scope probe cheap when no restricted document can crowd out KNN.
@@ -1797,28 +1831,32 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                     f"{scope_where} LIMIT 1",
                     scope_params,
                 ).fetchone() is not None
+            where_sql = f"{sys_where}{scope_where}"
+            where_params = (*sys_params, *scope_params)
             if prefilter:
                 # Score exact distances after filtering memory_unit. CROSS JOIN keeps
                 # memory_unit as the outer scan and does not require SQLite 3.35's CTE hint.
-                params = (qblob, *sys_params, *scope_params, k)
                 rows = _fetch_search_rows(
                     conn,
                     f"SELECT m.unit_id, vec_distance_l2(v.embedding, ?) AS score "
                     f"FROM memory_unit m CROSS JOIN memory_vec v ON v.rowid = m.rowid "
-                    f"WHERE 1=1 {sys_where}{scope_where} ORDER BY score LIMIT ?",
-                    params,
+                    f"WHERE 1=1 {where_sql} ORDER BY score LIMIT ?",
+                    (qblob, *where_params, k),
                 )
             else:
-                # 过采样兜底（post-filter 召回不足风险，§4.4.3）。
+                # 过采样兜底（post-filter 召回不足风险，§4.4.3）：普通召回保持 vec0 KNN
+                # 预算契约（不回落全表预过滤，对齐 knn-does-not-refill）；strict_scope=True
+                # 走上方预过滤确保去重严格隔离。
                 oversample = k * _DEFAULT_OVERSAMPLE
-                rows = conn.execute(
+                rows = _fetch_search_rows(
+                    conn,
                     f"SELECT m.unit_id, v.distance AS score "
                     f"FROM memory_vec v JOIN memory_unit m ON m.rowid = v.rowid "
                     f"WHERE v.embedding MATCH ? AND k = ? "
-                    f"{sys_where}{scope_where} "
+                    f"{where_sql} "
                     f"ORDER BY v.distance LIMIT ?",
-                    (qblob, oversample, *sys_params, *scope_params, k),
-                ).fetchall()
+                    (qblob, oversample, *where_params, k),
+                )
         merged = list(rows)
         # distance 越小越相关；升序取 top_k
         merged.sort(key=lambda r: r[1])

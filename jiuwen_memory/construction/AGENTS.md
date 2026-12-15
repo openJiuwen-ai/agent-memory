@@ -54,7 +54,7 @@ recover_forget_context 和抽取前读取历史时，均按写入方真源核对
 | `evolver.py` | Evolver 接口：抽取/关联/归纳/经验整理/属性冲突巩固/遗忘/显式建树；`EvolveMode` / `EvolveRequest` / `EvolveResult`；批量抽取能力由 `supports_grouped_extract()` / `evolve_grouped()` 声明，`GroupedExtractResult` 携带结果及来源，`ExtractNotCommittedError` 表示落盘前失败、可安全重放 |
 | `source_update.py` | 可选 Schema source 更新能力、完整抽取结果、请求内变更计划与严格实体写入上下文；不依赖 control |
 | `layer_annotator.py` | LayerAnnotator 接口：分层披露标注（L0/L1 写入 unit.layers）+ LayerAnnotatorProducer 工厂 |
-| `extractor_impl/` | Extractor 实现目录（keyword / llm / agent_llm / dynamic_llm / video_memory / team_llm，以及显式启用的 entity_schema 与 experience）；entity_schema 为 Property 产出稳定实体分组 key、Source 时间上下文与事件精度/区间；video_memory 将视频规约结果转换为 CLM/ELM；`agent_llm` 是 `llm` 的 agent 方向版——继承管线与响应解析，使用独立的 UUID 来源引用协议（F01 批内短引用只覆盖普通 llm 抽取），prompt 指令面 user↔agent 场景重定向 + `extractor_language` cn/en 切换（输出契约恒英文），采用无冲突两阶段漏斗（先按独立主题/主体将用户目标约束与助手最终交付具体参数合并记入 `daily_memory`，再高门槛提炼 `user_profile` / `long_term_memory`，拿不准长期价值只留 `daily_memory`；子类 `build_candidates` / `_candidate_metadata` 负责 `project_fact`、`is_credential` 与跨项目 `project` 坐标收口，子类 `extract` 收口 `memory_class` 值域及 `user_profile`/凭据的 `EPISODIC → SEMANTIC` 层级，非法/缺失兜底 `long_term_memory`）；`team_llm` 同采用三档分流与两阶段指令（先产含归属主体与核心交付正文、去过程审计噪音的 `kind="daily"` 项目日记，跳过纯分工播报，未决裁决与局部个例禁止升格或过度泛化为 `experience`，严格单源连续原文 `evidence` 校验，并透传 `observation_date` 解析绝对时间及支持可选 `event_date` 回填 `t_event`） |
+| `extractor_impl/` | Extractor 实现目录（keyword / llm / agent_llm / dynamic_llm / video_memory / team_llm，以及显式启用的 entity_schema 与 experience）；entity_schema 为 Property 产出稳定实体分组 key、Source 时间上下文与事件精度/区间（日精度使用部署本地日界）；video_memory 将视频规约结果转换为 CLM/ELM；`agent_llm` 是 `llm` 的 agent 方向版——继承管线与响应解析，使用独立的 UUID 来源引用协议（F01 批内短引用只覆盖普通 llm 抽取），prompt 指令面 user↔agent 场景重定向 + `extractor_language` cn/en 切换（输出契约恒英文），采用无冲突两阶段漏斗（先按独立主题/主体将用户目标约束与助手最终交付具体参数合并记入 `daily_memory`，再高门槛提炼 `user_profile` / `long_term_memory`，拿不准长期价值只留 `daily_memory`；子类 `build_candidates` / `_candidate_metadata` 负责 `project_fact`、`is_credential` 与跨项目 `project` 坐标收口，子类 `extract` 收口 `memory_class` 值域及 `user_profile`/凭据的 `EPISODIC → SEMANTIC` 层级，非法/缺失兜底 `long_term_memory`）；`team_llm` 同采用三档分流与两阶段指令（先产含归属主体与核心交付正文、去过程审计噪音的 `kind="daily"` 项目日记，跳过纯分工播报，未决裁决与局部个例禁止升格或过度泛化为 `experience`，严格单源连续原文 `evidence` 校验，并透传 `observation_date` 解析绝对时间及支持可选 `event_date` 回填 `t_event`） |
 | `appraiser_impl/` | Appraiser 实现目录（experience：轨迹沉淀八步中的 1-5 与 8 步；轨迹请求的 `context` 背景块校验（预定义字段 turn/started_at/ended_at/end_state/project/model/framework/extra 与 extra 的键数/键名/值约束，v3 §2.1）；第 5 步归因含技能识别——轨迹 `skill_tool` 调用在经验落点空间找同名已发布技能（v3 §2.5 技能与经验同空间），与取用过的经验同一次模型调用归因，见 F10；补报与反馈回填更新判定后补做——补报须与轨迹同一生产者（三主体维比对）、反馈回填按会话核对（session 相同且 turn 递增，只 gate 回填不 gate Pair P），按 `derived_ids` 补写复现事件、结论翻转时复用第 5 步重新归因，事件键带新修订号、聚合取最新一轮，见 F10） |
 | `curator_impl/` | Curator 实现目录（experience：经验空间周期整理——第 0 步按作者清除、聚合（`trajectory_spaces` 内的空间按轨迹数复现、不按作者限计，v3 §3.2）、退闲置/有害、合并删除（模型可选+簇级容错）、竞争淘汰、控规模、第 7 步技能维护（同空间的聚合回写/有害退休/试用转正/旧版取代，v3 §2.5）、类别重数；运行摘要条目 `memory_type=experience`；失败隔离见 F10） |
 | `abstractor_impl/` | Abstractor 实现目录（concat / llm / skill：技能归纳——类别+相似度+capability 分组、可靠成功与效用等草稿条件；独立复现数量用于自动试用（repro_unit 按落点解析为 user/trajectory）、逐组一次模型、技能名/脱敏/命令覆盖三项校验，草稿与来源经验同空间且 `dedup_products=False`（v3 §2.5），见 F10；llm 实现另支持 `prompts.abstract.default` 整段替换内置三路 system prompt，见 F18） |
@@ -66,14 +66,14 @@ recover_forget_context 和抽取前读取历史时，均按写入方真源核对
 | `index_builder_impl/document_index_builder.py` | document target：通过 DomainStore 写入 Markdown/shadow；不依赖某个 SQLite/Markdown 实现类 |
 | `evolver_impl/` | Evolver 实现目录（orchestrating=legacy / dynamic=动态 prompt 四步（可配 `dedup_decisions` 按抽取策略限定允许的去重结论）/ schema_orchestrating=Source-first Schema 属性抽取 + `batch_persist.py` 轻量纯 ADD 批内缓冲与 peer 复核池）；前两者共享 Appraiser/Curator 可选装配。`orchestrating_evolver.py` 定义每次调用独立的 `ExtractState` 及上下文、抽取、候选准备、整理、归纳、产物准备与持久化阶段；主方法显式编排路由、分层和判定 |
 | `profile_merge.py` / `profile_merge_impl/` | 画像合并算子契约及默认 LLM 实现；接收已授权的文本和可用的项目、团队来源标记，区分本人偏好与群体约定，不访问文档和游标 |
-| `dreaming.py` | 普通记忆巩固和目录长期摘要的算子与 Producer 契约 |
-| `evolver_impl/memory_consolidation.py` | 默认巩固算子，负责增量分页、持久簇归组、候选判定和条件写回，按完整 Scope 与 ID 定位条目，按归属、共享边界和日记日期分区，独立校验写回条件；通过调用方的执行边界在整轮成功后确认增量进度 |
+| `dreaming.py` | 普通记忆巩固和目录长期摘要的算子与 Producer 契约，独立任务的有序并发执行，嵌套任务复用同一线程池并在当前线程执行一个子批次 |
+| `evolver_impl/memory_consolidation.py` | 默认巩固算子，负责增量分页、持久簇归组、候选判定和条件写回，按完整 Scope 与 ID 定位条目，按归属、共享边界和日记日期分区，独立校验写回条件；通过调用方的执行边界在条目阶段成功后确认增量进度 |
 | `evolver_impl/user_profile_summary.py` | 按用户范围增量合并画像，校验通过后发布正文和游标 |
-| `evolver_impl/long_term_memory_summary.py` | 默认长期摘要算子，按目标目录分批综合正文，非空摘要复核全部输入的完整 Scope 与 ID |
+| `evolver_impl/long_term_memory_summary.py` | 默认长期摘要算子，每个 Scope 一次读取完整来源快照，按目标目录分批综合正文，个人和项目仅新增时复用已核验的旧摘要，增量结果为 `NO_MEMORY` 时保留旧正文并更新来源，来源扫描不完整时停止发布，非空摘要复核全部输入的完整 Scope 与 ID |
 | `evolver_impl/schema_update.py` | Schema source/property 对应、模式动作和提交前修订检查；记忆写入只调用 IndexBuilder，注入 KV 仅用于读取，不保存恢复记录 |
 | `evolver_impl/conflict_consolidator.py` | `CONFLICT_CONSOLIDATE` 的规划器：按 `(schema_entity_id, schema_property_name)` 成簇，两段 LLM 产出无副作用的 `ConsolidatePlan`；不落盘 |
 | `evolver_impl/temporal_validity.py` | UPDATE/SUPERSEDE 的时间护栏纯函数；只以显式 aware `t_message` 排陈述先后，已有 valid-time 区间独立校验 |
-| `extractor_impl/observation_time.py` | legacy/dynamic 抽取共用的逐来源日期上下文，显式 observation_date 优先，其次来源消息的当地日期；支持调用方日期前缀模板 |
+| `extractor_impl/observation_time.py` | legacy/dynamic 与实体属性抽取共用的逐来源日期上下文，显式 observation_date 优先，带非零 UTC 偏移的消息保留来源日期，UTC 或缺少消息时刻时取部署本地日期；支持调用方日期前缀模板 |
 | `bootstrap.py` | 统一触发所有构建算子注册（含 dedup_impl） |
 | `schema_bootstrap.py` | 由统一 assembly 在 Schema 开关开启时内部调用，注册 Schema Extractor/Evolver target；不是独立公共装配入口 |
 
@@ -148,7 +148,7 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
 - `llm_retry.call_llm_with_retry` 对超时和 `LLMServiceError.retryable=False` 直接抛出，
   空响应在一次调用内共用一次重试机会，遇到其他错误不重置；耗尽后保留原异常，
   置 `retryable=False` 并提示自动重试已结束。所有重试仍受原有总尝试次数及退避
-  预算约束，不按 SDK 异常类型分流。
+  预算约束，不按 SDK 异常类型分流。可选 ReplyCheck 将文本解析和调用统计纳入同一重试预算。
 - 经验抽取、评价、整理通过 `experience.call_experience_llm` 将调用和 JSON 解析
   纳入同一重试预算，不嵌套重试循环。仅抽取的 `allow_empty=True` 将有 choice 的
   空正文视为无候选；缺失 choices、评价和整理的空正文仍是服务错误。
@@ -402,7 +402,7 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
 ### 普通记忆巩固与摘要
 
 `EvolveJob` 把已绑定授权的操作交给配置选中的 Evolver，内置 Evolver 执行该操作。
-API 绑定范围并编排巩固、目录长期摘要与可用的个人画像。巩固与长期摘要算子分别由
+API 绑定授权范围，控制层按先巩固再生成文档的顺序执行。巩固与长期摘要算子分别由
 Producer 选型，在每次真源提交或文档发布后登记任务结果。取消或普通异常时回传此前已提交的变更。
 
 ### TIME 分组与摘要

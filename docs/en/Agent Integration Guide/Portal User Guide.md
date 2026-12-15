@@ -107,12 +107,31 @@ HTTP Portal connections record the current HTTP address and the installation cre
 - **Scan clients** to discover clients. Select **Connect** in an available client’s row to configure that instance. Clients that lack the requirements for connection show **Not found**.
 - **Enable automatic connections** scans and connects available clients to the current instance immediately after confirmation. The same memory service checks again about every 24 hours while it runs. **Turn off automatic connections** stops periodic checks.
 - All four client families get MCP memory tools. Connecting Codex to the resident service also enables automatic recall and capture of exchanges for bound tasks. Importing existing memories requires separate consent.
-- **Connected** means the last check started the client’s memory tools and listed its read and write tools. Select **Verify connection** in the client’s row to check the current settings again (also shown directly for older installations marked **Needs verification**). The button shows **Verifying…**, followed by **Connection verified** or the issue to address inline. If the `mcp` package is missing, update JiuwenMemory in the indicated Python environment and retry.
+- After connecting WorkBuddy Community or Enterprise, open **Connector Management** in the WorkBuddy client, select **Custom Connector** in the upper right, then authorize and enable Jiuwen Memory. WorkBuddy blocks the memory tools until this step is complete, so conversations cannot load or write memories yet.
+- **Connected** means the Portal completed the memory MCP handshake and wrote the client configuration. WorkBuddy also requires the authorization above before its tools appear in conversations. Select **Verify connection** in the client’s row to check the settings the Portal can verify (also shown directly for older installations marked **Needs verification**). The button shows **Verifying…**, followed by **Connection verified** or the issue to address inline. If the `mcp` package is missing, update JiuwenMemory in the indicated Python environment and retry.
 - Select **Disconnect** in a connected client’s row and confirm. Future automatic scans skip that instance. Select **Reconnect** when it is discovered again to restore the connection.
 
 Disconnect removes entries that still match the installation record and identifies changes kept on disk. If an operation times out, scan again to see which clients connected. If a name conflicts with an existing entry, check that client’s configuration before retrying.
 
 The HTTP Portal supports both manual and scheduled connections for MCP memory reads and writes. The resident service management page, opened with `jiuwen-memory portal`, also supports local client hooks. In-process SDK Portals display the supported client catalog.
+
+#### Import existing WorkBuddy memories
+
+Use a personal HTTP Portal with a fixed write target or a local Operator Portal bound to a connected target installation. Under **Agent connections**, find the connected WorkBuddy client. Select **Import history** and expand **Choose what to import** under **Import existing memories**.
+
+- **Long-term facts and experience** reads `MEMORY.md` in the user directory and in authorized project memory directories.
+- **User profile** reads completed entries in `USER.md` and the visible content of cached profiles. It skips empty templates, timestamps, versions and raw JSON.
+- **Memory logs** reads logs in memory directories, including dated project files. This option does not import chats.
+
+Each time you open the dialog, user memories and all discovered projects are selected by default. **Source paths** shows the first selected directory and the number of additional projects. Hover over it to see all selected paths. Community Edition usually stores user memories in `~/.workbuddy`. If it contains one `user-<ID>-personal` directory, the importer looks there first for each of `MEMORY.md` and `USER.md`, then checks the root for missing files. If several personal directories exist, the importer skips account data to avoid mixing accounts.
+
+When projects are available, **Include project memories** starts collapsed and shows the selected count. To import only user memories, expand it and clear **Select all projects**. Search by name or path is available when there are multiple projects. **Select all matches** affects only matching projects. Clearing the search keeps your selections.
+
+To import only projects, clear **Include user memories** and keep **Import existing memories** selected. Keep **Long-term facts and experience** and **Memory logs** selected to include both `MEMORY.md` and dated files.
+
+For Community Edition with the default user directory, Portal looks for workspaces directly under `~/WorkBuddy`. For other locations, set `JIUWEN_WORKBUDDY_PROJECTS` on the server before starting the HTTP service. Use absolute workspace paths, for example `$env:JIUWEN_WORKBUDDY_PROJECTS = 'D:\projects\app;E:\work\demo'` in Windows PowerShell. On macOS and Linux, separate paths with `:`.
+
+Select **Allow reading and preview**, check the scope and counts, then select **Confirm import**. Filter by WorkBuddy in the memory library and search for the text. Repeating the import skips unchanged entries. Previously imported cache fragments are not automatically purged.
 
 ## Import historical memories from an Agent
 
@@ -121,7 +140,7 @@ The HTTP Portal supports both manual and scheduled connections for MCP memory re
 3. Select **Allow reading and preview**, review the counts and any listed processing services, then select **Confirm import**. The import writes to the current memory library and preserves the original client files.
 4. After closing the dialog, follow the running task in **Agent connections**. Open the same client's import dialog to see its last result and details, retry available failures, or extract conversations again when offered. A standard repeat import skips processed source items with existing results and picks up new or changed items.
 
-DSH imports conversations from the official Desktop and Web UI session source. Existing community `dsh-tui` configurations and credentials remain with their original installation. Portal keeps that client and its separate conversation storage outside the import workflow.
+DSH Desktop and Web UI share official conversations under the same configuration directory. You can import with only Web UI connected. If you connected both clients separately, select conversation history on either card and import once. Both cards show the same progress and results. Existing community `dsh-tui` configurations and credentials remain with their original installation. Portal keeps that client and its separate conversation storage outside the import workflow.
 
 ## View and manage memories
 

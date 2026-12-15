@@ -92,7 +92,12 @@ class HttpAgentTarget:
         token_path = _install_dir(home, install_id) / "token"
         if not (token_path.is_file() and self._db(home).is_file()):
             return False
-        token = token_path.read_text(encoding="utf-8").strip()
+        try:
+            token = token_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            return False
+        if not token:
+            return False
         tokens = LocalTokenStore(str(self._db(home)))
         try:
             auth = tokens.resolve(token)
@@ -104,20 +109,11 @@ class HttpAgentTarget:
 
     @staticmethod
     def source_roots(home: MemoryHome, install):
-        from jiuwen_memory_entry.local.scan import (
-            _same_instance,
-            load_scan_grant,
-            probe_all,
-        )
+        from jiuwen_memory_entry.local.portal_catalog import import_sources
+        from jiuwen_memory_entry.local.scan import load_scan_grant, probe_all
 
-        scan = probe_all(replace(load_scan_grant(home), allowed=True))
-        matches = [result for result in scan.results
-                   if result.state == "found" and _same_instance(install, result)]
-        if install.host == "dsh" and len(matches) > 1:
-            matches = [result for result in matches if result.memory_roots and result.importable]
-        if len(matches) != 1:
-            return (), ()
-        return matches[0].memory_roots, matches[0].importable
+        grant = replace(load_scan_grant(home), allowed=True)
+        return import_sources(install, probe_all(grant), max_entries=grant.max_entries)
 
     @staticmethod
     def prepare_home(home: MemoryHome) -> None:

@@ -1,5 +1,7 @@
 # Agent Memory Storage（存储层）
 
+`delete_md_file` 仅删除可在授权 Scope 内定位到 active shadow 的完整块；按 ID 删除时用标题消除重复正文歧义，无法唯一定位则拒绝。多行块清理其全部关联单元。
+
 **规约文档**：[S06-storage.md](../../docs/specs/S06-storage.md)
 
 > 本文档只记录相对稳定的模块本地规约（职责边界、行为铁律、本地约束）。特性设计与方案取舍记录在 `docs/features/` 下。
@@ -12,13 +14,16 @@
 底层 Store 统一 CRUD 动词（insert/delete/update/get）和检索型 `search`。
 **scope 隔离是存储层的原生职责**（ENTITY 端口自 F09 起同样以 `Scope` 为首参，见铁律 1）。
 
+
+文档读取的内部 `body_contains` 选择器先按真实 Markdown 块的完整正文子串筛选，再反查作用域内的逐行索引；不能与 `line_range` 同用。共享删除以此定位文件，并在写窗口重新验证块及索引归属。
+
 ## 模块地图
 
 | 文件 | 职责 |
 |---|---|
 | `graph_impl/kv_graph_store.py` | 持久 KV 图投影与邻接查询；旧邻接不决定删除新边 |
 | `store_manager.py` | 管理面契约 `StoreManager`（端口单一入口 `kv(name)`/`has_kv(name)` 等、`domain_store(name)`/`has_domain_store(name)`、能力/健康聚合）+ `StoreManagerProducer`（TOP_NAME=`store_manager`；`resolve` 按 params → `globals.store_manager` → default 三级链解析全局唯一 manager，不做匿名兜底）+ `resolve_name`（消费者具名端口/数据面选择键统一读取：params 直读、拒 inline dict）+ `StorageCapability` |
-| `domain_store.py` | 数据面契约 `DomainStore`（MemoryUnit 领域操作：`add`/`update` 带 `IndexWriteMode`、`delete` 带 `IndexRemoveMode`、get/list/scopes、`requested_shards`（`extensions["shards"]` 的语义归属）、recall/recall_and_get/retrieve/preferred_retrieval_pipeline、`read_md_file`/`edit_md_file`（F08 md 文件级读写，仅文档模式））+ `DomainStoreProducer`（非平级 YAML 入口，由 manager 工厂内构建）。原文不在此列——由构建层注入独立 `KVStore` 自行读写 |
+| `domain_store.py` | 数据面契约 `DomainStore`（MemoryUnit 领域操作：`add`/`update` 带 `IndexWriteMode`、`delete` 带 `IndexRemoveMode`、get/get_for_recall/list/scopes、`requested_shards`（`extensions["shards"]` 的语义归属）、recall/recall_and_get/retrieve/preferred_retrieval_pipeline、`read_md_file`/`edit_md_file`（F08 md 文件级读写，仅文档模式））+ `DomainStoreProducer`（非平级 YAML 入口，由 manager 工厂内构建）。原文不在此列——由构建层注入独立 `KVStore` 自行读写 |
 | `security.py` | StorageSecurity 通用授权、StoreSecurity 数据保护能力标识及公开 StoreEncryptionBinding 依赖契约 |
 | `base.py` | BaseStore 基类：所有存储后端的自描述契约（store_type / health / capabilities / resource_descriptor / connection_budget / connection_dependencies） |
 | `capability.py` | Store 级能力声明（F09）：`StoreCapability` 枚举（conditional_kv / shard_locator / shard_routed / shard_placement / atomic_unlink / grouped_links / shard_prefilter / resource_descriptor / unit_record_lookup / shard_relocatable / batch_search）与 `require_capability` / `capabilities_of`；能力是装配期固定的实例事实，缺失统一抛 `UnsupportedStorageCapabilityError` |
@@ -109,7 +114,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 
 1. **scope 原生隔离**  
    `scope: Scope` 为每个 Store 方法的显式第一入参，物理约束在该 scope 内。写入按 scope 落库，检索/点查/删除绝不跨 scope 返回或影响。`org/space/user/agent/session` 五段 scope 必须参与命名空间或过滤；空 `space` 只匹配空 space 兼容域。隔离必须在存储层强制，上层不依赖调用纪律。
-   **文档影子索引（F08）已同构落地**：`memory_unit` 表加 org/space/user/agent/session 五列，scope 入参拼 WHERE AND 等值下推（对齐 KV 五段等值），与 project（收窄维 `IN ['', value]`）隔离正交。`list_units_by_md`（看门狗跨 scope 诊断）/`delete_units`（幂等按 unit_id）例外不限 scope。
+   **文档影子索引（F08）已同构落地**：`memory_unit` 表加 org/space/user/agent/session 五列，点查（`DomainStore.get` / `get_units(..., relax_session=False)`）、`find_unit_ids_by_content_hash` 与 `list_units` 仍维持严格五段等值隔离；召回（`search_fulltext` / `search_vector`）与检索物化回读（`DomainStore.get_for_recall` → `get_units(..., relax_session=True)`）默认维持严格四段等值（`org`/`space`/`user`/`agent`，仅放宽 `session`），**仅非空 `space` 且完整 `KERNEL_COORD_KEYS`（`user`/`agent`/`session`）全空的纯空间 Scope**按硬分区维（`org`/`space`）放宽主体维；`DocumentShadowIndex.supports_strict_scope` 声明严格五维召回能力（默认 `False`，`SqliteDocumentShadowIndex` 覆写为 `True`），写入去重（`ShadowDedup`）在装配期校验该能力并传 `strict_scope=True` 走完整五段等值与向量预过滤，并与 project（收窄维 `IN ['', value]`）隔离正交。`list_units_by_md`（看门狗跨 scope 诊断）/`delete_units`（幂等按 unit_id）例外不限 scope。
    显式 `unit_id` / `id` 候选过滤与可空 `system_metadata.message_role`、`system_metadata.is_credential`（真值归一为 `"true"`，仅编译 `EQ`/`NE`/`IN`/`NOT_IN`，`NE`/`NOT_IN` 补 `IS NULL OR`，纳入向量预过滤）由 SQLite 编译器下推；`_index_ops.index_metadata` 写入投影、内存过滤（`in_memory_fusion_store`）与远端后端 `Milvus`（`NE`/`NOT_IN` 显式并入 `not exists`，空 `IN`/`NOT_IN` 编译为恒假/恒真）、`Elasticsearch`、`PostgreSQL`、`openGauss` 统一按 `memory_filter` 归一口径编译 `is_credential`。文档编辑 `edit_md_file` 改写正文块对齐替代时清除 `message_role`（F16），跨块不对齐退化兜底新建块与 `LocalWatchdog._sync_one` 块替换重建均在任一被替换旧块为凭据（或看门狗无法查回旧块确认分类）时保守继承 `is_credential="true"`（纯追加不误标）。全文召回在 LIMIT 前过滤；向量的 ID、类别与团队约束通常先筛选系统谓词和 Scope，再计算 L2 距离并截断。`_requires_vector_prefilter` 仅豁免单独或 AND 中的 `memory_class != team_memory` 与 `is_credential != true`（含真值变体）；无其他此类约束时走 KNN 四倍过采样后 SQL 过滤，不补取。OR/NOT 保留原路径。
    **ENTITY 端口（F09 起）**：`EntityStore` 方法首参同样是 `scope: Scope`；后端内部用 `space_id_from_scope(scope)` 计算 routing，`EntityStoreFilters` 的 `actor_id` / `assistant_id` / `session_id` 仍是显式过滤维度。授权代理 `_AuthorizedEntityStoreProxy` 直接用真实 Scope 判定，不再做有损近似。旧签名实现经 `LegacyEntityStoreAdapter` 过渡一个发布周期。
 
@@ -441,6 +446,10 @@ DocumentIndexBuilder 委托 DomainStore，ShadowDedup 读取 shadow。文档模�
 
 ### 时间投影
 
+SQLite KV 的 `scan` 与 `migration_records` 使用区分大小写的字面前缀比较；
+通过 `instr(key, ?) = 1` 保留 NUL 后的字符比较，不能依赖 TEXT `length` 截取前缀。
+不得使用裸 `LIKE`，避免 `%`、`_` 被解析为通配符或 ASCII 大小写混同。
+
 SQLite 影子索引的 temporal 列复用 common/time_utils.epoch_ms，与构建投影和真源过滤一致；缺值哨兵保持字段原有契约。
 
 ### 结构查询消费
@@ -478,7 +487,7 @@ DSL。只记录查询/过滤与向量维数，不记录凭证或完整向量；�
 记录索引重建所需的稳定 ID 和完整作用域。同一文件只接受一个组织和空间。
 存储和看门狗使用同一固定路径和配对格式，修改正文或删除条目时按 ID 同步。
 共享日期文档仅由 Project 路径识别，Team、Group 和 Agent 集体文档只使用 MEMORY.md。
-长期摘要 Markdown 仅保存正文，影子库按文档路径及正文摘要绑定来源校验信息。
+长期摘要 Markdown 仅保存正文，影子库按文档路径及正文摘要绑定来源校验信息。摘要的无筛选文档扫描指定 `require_complete=True`，禁止将解码失败的缺项视为已删除。
 经验和普通文档数据面通过 `DocumentShadowIndex.scopes()` 的类型条件枚举作用域。
 Swarm 内置 SDK 文档模式的技能文件由文档构建器直接交给宿主技能库。
 

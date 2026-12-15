@@ -47,7 +47,7 @@ def test_code_tools_bind_project_and_report_actual_write_result(code_provider, m
     async def run():
         schemas = {tool["name"]: tool for tool in provider.get_tool_schemas()}
         assert set(schemas) == {
-            TOOL_PREFIX + action for action in ("read", "write", "edit", "search")}
+            TOOL_PREFIX + action for action in ("read", "write", "edit", "delete", "search")}
         assert all("project" not in tool["parameters"]["properties"] for tool in schemas.values())
         await provider.handle_tool_call(
             TOOL_PREFIX + "search", {"query": "fact", "project": "other"},

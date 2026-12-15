@@ -1012,6 +1012,7 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         md_filename: str,
         *,
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
     ) -> list[MemoryUnit]:
         """InMemoryEngine 不支持 md 文件接口（文档记忆 F08 已知遗留 5）。
 
@@ -1033,6 +1034,18 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         """InMemoryEngine 不支持 md 文件接口（文档记忆 F08 已知遗留 5），抛 ``ValidationError``。"""
         raise ValidationError(
             "edit_md_file requires document mode; InMemoryEngine has no md files"
+        )
+
+    async def delete_md_file(
+        self,
+        context: Context,
+        md_filename: str,
+        old_text: str = "",
+        item_id: str = "",
+    ) -> list[str]:
+        """InMemoryEngine 不支持 md 文件接口（文档记忆 F08 已知遗留 5），抛 ``ValidationError``。"""
+        raise ValidationError(
+            "delete_md_file requires document mode; InMemoryEngine has no md files"
         )
 
     def _write_binding(self, units: list[MemoryUnit]) -> PipelineBinding | None:

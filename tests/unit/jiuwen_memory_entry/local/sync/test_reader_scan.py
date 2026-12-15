@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import time
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -197,6 +199,194 @@ def test_profile_detection_ignores_ancestor_named_profiles(tmp_path):
     )
 
 
+def test_workbuddy_ignores_empty_profile_boilerplate_and_imports_local_facts(tmp_path):
+    (tmp_path / "USER.md").write_text(
+        '---\nsummary: "User profile record"\nread_when:\n  - Bootstrapping a workspace manually\n'
+        "---\n# USER.md - About Your Human\n\n"
+        "_Learn about the person you're helping. Update this as you go._\n\n"
+        "- **Name:**\n- **What to call them:**\n- **Occupation:**\n- **Pronouns:** _(optional)_\n"
+        "- **City:**\n- **Notes:**\n\n## Context\n\n"
+        "_(What do they care about? What projects are they working on? What annoys them? "
+        "What makes them laugh? Build this over time.)_\n\n---\n\n"
+        "The more you know, the better you can help. But remember - you're learning about "
+        "a person, not building a dossier. Respect the difference.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "MEMORY.md").write_text(
+        "# 用户长期记忆\n\n- 用户最喜欢的小动物是猫咪。\n"
+        "<agent-memory-context>\n- recalled\n</agent-memory-context>\n",
+        encoding="utf-8",
+    )
+    directory = tmp_path / "memory"
+    directory.mkdir()
+    cache = directory / "demo_memory.md"
+    cache.write_text(
+        "# User Memory Profile\n> Last updated: today\n> Version: 0\n\n## Memory Block\n\n"
+        '\n\n---\n\n<!-- RAW_JSON_START\n{"uid":"demo","memoryBlock":""}\nRAW_JSON_END -->',
+        encoding="utf-8",
+    )
+    types = {"profile", "fact", "daily_log"}
+    reader = WorkBuddyReader()
+    result = reader.scan(_access(tmp_path, types), types=types, since=None, limit=None)
+    expected = [("fact", "用户最喜欢的小动物是猫咪。")]
+    assert [(item.kind, item.text) for item in result.items] == expected
+    assert result.complete[RangeKey(str(tmp_path), "profile")] and not result.skipped
+    files = reader.discover(tmp_path, sessions=False)
+    assert [(item.kind, item.text) for file in files for item in reader.read(file)] == expected
+
+
+def test_workbuddy_profile_fields_and_cache_are_not_logs(tmp_path):
+    user = tmp_path / "USER.md"
+    user.write_text(
+        "# USER.md - About Your Human\n- **Name:** An\n- **Notes:**\n## Context\n"
+        "Prefers Python.\n", encoding="utf-8",
+    )
+    directory = tmp_path / "memory" / "platform" / "personal"
+    directory.mkdir(parents=True)
+    cache = directory / "demo_memory.md"
+    cache.write_text(
+        "# User Memory Profile\n> Version: 1\n\n## Memory Block\n\n- 喜欢短句。\n- 喜欢表格。\n"
+        '\n---\n\n<!-- RAW_JSON_START\n{"uid":"demo","memoryBlock":"private"}',
+        encoding="utf-8",
+    )
+    log = tmp_path / "memory" / "2026-12-14.md"
+    log.write_text("已完成导入验证。", encoding="utf-8")
+    reader = WorkBuddyReader()
+    access = _access(tmp_path, {"daily_log"})
+    logs = reader.scan(access, types=access.grant.types, since=None, limit=None)
+    assert access.opened == [str(log)]
+    assert [(i.text, i.occurred_at) for i in logs.items] == [
+        ("已完成导入验证。", datetime(2026, 12, 14))
+    ]
+    access = _access(tmp_path, {"profile"})
+    profiles = reader.scan(access, types=access.grant.types, since=None, limit=None)
+    assert access.opened == [str(user), str(cache)]
+    assert profiles.complete[RangeKey(str(tmp_path), "profile")] and not profiles.skipped
+    assert [i.text for i in profiles.items] == [
+        "Name: An", "Context\nPrefers Python.", "喜欢短句。", "喜欢表格。",
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "## Unknown Block\n- private\n<!-- RAW_JSON_START\n{}",
+        "## Memory Block\n- private\nRAW_JSON_START\n{}",
+    ],
+)
+def test_workbuddy_unrecognized_archive_marks_only_profile_incomplete(tmp_path, body):
+    directory = tmp_path / "memory"
+    directory.mkdir()
+    cache = directory / "demo_memory.md"
+    cache.write_text(f"# User Memory Profile\n{body}", encoding="utf-8")
+    (directory / "USER.md").write_text("Valid profile", encoding="utf-8")
+    (directory / "MEMORY.md").write_text("Valid fact", encoding="utf-8")
+    access = _access(tmp_path, {"fact", "profile"})
+    reader = WorkBuddyReader()
+    result = reader.scan(access, types=access.grant.types, since=None, limit=None)
+    assert {item.text for item in result.items} == {"Valid profile", "Valid fact"}
+    assert result.complete == {
+        RangeKey(str(tmp_path), "profile"): False,
+        RangeKey(str(tmp_path), "fact"): True,
+    }
+    assert result.skipped == [(str(cache), "unrecognized WorkBuddy profile archive")]
+    source = next(file for file in reader.discover(tmp_path, sessions=False) if file.path == cache)
+    assert not list(reader.read(source))
+
+
+@pytest.mark.parametrize("types", [{"fact", "profile", "daily_log"}, {"daily_log"}])
+def test_workbuddy_unreadable_home_does_not_block_project(tmp_path, monkeypatch, types):
+    home = tmp_path / ".workbuddy"
+    home.mkdir()
+    (home / "MEMORY.md").write_text("No account fallback", encoding="utf-8")
+    project = tmp_path / "project" / ".workbuddy" / "memory"
+    project.mkdir(parents=True)
+    (project / "2026-12-14.md").write_text("Project entry", encoding="utf-8")
+    grant = new_grant([str(home), str(project)], types=types, target_space="init")
+    iterdir = Path.iterdir
+
+    def deny_home(path):
+        if path == home:
+            raise PermissionError("access denied")
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", deny_home)
+    result = WorkBuddyReader().scan(SourceAccess(grant), types=types, since=None, limit=None)
+    assert [item.text for item in result.items] == ["Project entry"]
+    expected = {RangeKey(str(home), kind): False for kind in types}
+    expected[RangeKey(str(project), "daily_log")] = True
+    assert result.complete == expected
+    assert result.skipped == [(str(home), "WorkBuddy account directory unreadable")]
+
+
+@pytest.mark.parametrize("edition", [".workbuddy", ".codebuddy"])
+def test_workbuddy_project_memory_is_fact_and_respects_limits(tmp_path, edition):
+    root = tmp_path / edition / "memory"
+    root.mkdir(parents=True)
+    memory = root / "MEMORY.md"
+    memory.write_text("- first\n- second", encoding="utf-8")
+    (root / "2026-12-14.md").write_text("log", encoding="utf-8")
+    access = _access(root, {"fact"})
+    result = WorkBuddyReader().scan(access, types=access.grant.types, since=None, limit=1)
+    assert access.opened == [str(memory)]
+    assert [(i.kind, i.text) for i in result.items] == [("fact", "first")]
+    assert result.complete == {RangeKey(str(root), "fact"): False}
+
+
+def test_workbuddy_personal_files_take_precedence_per_file(tmp_path):
+    account = tmp_path / "user-test-123-personal"
+    account.mkdir()
+    (account / "MEMORY.md").write_text("- personal fact", encoding="utf-8")
+    (account / "BOOTSTRAP.md").write_text("do not import", encoding="utf-8")
+    (tmp_path / "MEMORY.md").write_text("stale copy", encoding="utf-8")
+    (tmp_path / "USER.md").write_text("legacy profile", encoding="utf-8")
+    (tmp_path / "memory").mkdir()
+    for uid in ("test-123", "test-123_other"):
+        (tmp_path / "memory" / f"{uid}_memory.md").write_text(
+            f"# User Memory Profile\n## Memory Block\n\n{uid}\n\n---", encoding="utf-8",
+        )
+    access = _access(tmp_path, {"fact", "profile", "daily_log"})
+    result = WorkBuddyReader().scan(access, types=access.grant.types, since=None, limit=None)
+    assert [(item.kind, item.text) for item in result.items] == [
+        ("fact", "personal fact"), ("profile", "legacy profile"), ("profile", "test-123"),
+    ]
+    assert result.items[0].item_id.collection == "user-test-123-personal/MEMORY.md"
+    assert len(access.opened) == 3
+
+
+def test_workbuddy_does_not_mix_multiple_personal_accounts(tmp_path):
+    (tmp_path / "memory").mkdir()
+    for uid in ("a", "b"):
+        account = tmp_path / f"user-{uid}-personal"
+        account.mkdir()
+        (account / "MEMORY.md").write_text(uid, encoding="utf-8")
+        (tmp_path / "memory" / f"{uid}_memory.md").write_text(
+            f"## Memory Block\n\n{uid}", encoding="utf-8",
+        )
+    access = _access(tmp_path, {"fact", "profile"})
+    result = WorkBuddyReader().scan(access, types=access.grant.types, since=None, limit=None)
+    assert not result.items and not access.opened
+    assert result.skipped and result.complete and not any(result.complete.values())
+    access = _access(tmp_path / "user-a-personal", {"fact"})
+    selected = WorkBuddyReader().scan(access, types=access.grant.types, since=None, limit=None)
+    assert [item.text for item in selected.items] == ["a"]
+
+
+def test_workbuddy_log_uses_file_mtime_for_aware_since_and_keeps_invalid_date(tmp_path):
+    directory = tmp_path / "memory"
+    directory.mkdir()
+    log = directory / "2026-02-30.md"
+    log.write_text("still useful", encoding="utf-8")
+    access = _access(tmp_path, {"daily_log"})
+    reader = WorkBuddyReader()
+    modified = datetime.fromtimestamp(log.stat().st_mtime, tz=UTC)
+    result = reader.scan(access, types=access.grant.types, since=modified, limit=None)
+    assert [(item.text, item.occurred_at) for item in result.items] == [("still useful", None)]
+    later = datetime(2100, 1, 1, tzinfo=UTC)
+    result = reader.scan(access, types=access.grant.types, since=later, limit=None)
+    assert not result.items and not result.complete[RangeKey(str(tmp_path), "daily_log")]
+
+
 def test_workbuddy_user_and_daily_same_text_are_distinct(tmp_path):
     root = tmp_path / "wb"
     (root / ".workbuddy" / "memory").mkdir(parents=True)
@@ -222,6 +412,7 @@ def test_workbuddy_user_and_daily_same_text_are_distinct(tmp_path):
         (HermesReader, {"fact", "profile"}, "memories/MEMORY.md", "memories/USER.md"),
         (WorkBuddyReader, {"profile", "daily_log"}, "USER.md", "memory/b.md"),
         (WorkBuddyReader, {"daily_log"}, "memory/a.md", "memory/b.md"),
+        (WorkBuddyReader, {"fact"}, "MEMORY.md", "memory/MEMORY.md"),
     ],
 )
 def test_strict_reader_skips_only_oversize_file(tmp_path, reader, types, large_name, small_name):
@@ -267,6 +458,8 @@ def test_strict_reader_skips_only_oversize_file(tmp_path, reader, types, large_n
         (HermesReader, {"profile"}, "memories/USER.md", "memories/MEMORY.md"),
         (WorkBuddyReader, {"profile"}, "USER.md", "memory/daily.md"),
         (WorkBuddyReader, {"daily_log"}, "memory/daily.md", "USER.md"),
+        (WorkBuddyReader, {"fact"}, "MEMORY.md", "memory/demo_memory.md"),
+        (WorkBuddyReader, {"daily_log"}, "memory/daily.md", "MEMORY.md"),
     ],
 )
 def test_unselected_memory_file_never_affects_scan(tmp_path, reader, types, selected, unselected):
@@ -285,3 +478,186 @@ def test_unselected_memory_file_never_affects_scan(tmp_path, reader, types, sele
     assert after == before
     assert not after.skipped
     assert access.opened == [str(path)]
+
+
+def _rollout_text() -> str:
+    events = [
+        {"type": "response_item", "payload": {
+            "type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "hi"}],
+        }},
+        {"type": "response_item", "payload": {
+            "type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "hello"}],
+        }},
+    ]
+    return "\n".join(json.dumps(event) for event in events)
+
+
+@pytest.mark.parametrize("since_text", ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+08:00"])
+def test_aware_since_is_accepted_by_read_and_scan(tmp_path, since_text):
+    """Issue #380: 带时区的 --since 不应把增量扫描打成 TypeError 失败。"""
+    cutoff = datetime.fromisoformat(since_text)
+    codex = tmp_path / "codex"
+    (codex / "sessions").mkdir(parents=True)
+    (codex / "sessions" / "rollout-x.jsonl").write_text(_rollout_text(), encoding="utf-8")
+    reader = CodexReader()
+    source = next(iter(reader.discover(codex, sessions=True)))
+    assert len(list(reader.read(source, since=cutoff))) == 1
+    scanned = reader.scan(
+        _access(codex, {"session_turn"}), types=frozenset({"session_turn"}),
+        since=cutoff, limit=None,
+    )
+    assert [item.kind for item in scanned.items] == ["session_turn"]
+
+    workbuddy = tmp_path / "workbuddy"
+    daily = workbuddy / "memory" / "2026-01-02.md"
+    daily.parent.mkdir(parents=True)
+    daily.write_text("daily note", encoding="utf-8")
+    workbuddy_scan = WorkBuddyReader().scan(
+        _access(workbuddy, {"daily_log"}), types=frozenset({"daily_log"}),
+        since=cutoff, limit=None,
+    )
+    assert [item.text for item in workbuddy_scan.items] == ["daily note"]
+
+    hermes = _hermes_tree(tmp_path)
+    hermes_scan = HermesReader().scan(
+        _access(hermes, {"fact"}), types=frozenset({"fact"}), since=cutoff, limit=None,
+    )
+    assert hermes_scan.items and all(
+        str(hermes) in item.text for item in hermes_scan.items
+    ), "带时区的 since 不应让已授权目录里的记忆文件整体丢失"
+
+
+def _set_mtime(path: Path, moment: datetime) -> None:
+    stamp = moment.timestamp()
+    os.utime(path, (stamp, stamp))
+
+
+@pytest.mark.parametrize("since_text", ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+08:00"])
+def test_scan_cutoff_holds_on_both_sides_of_the_file_mtime(tmp_path, since_text):
+    """--since 的截止点按真实时刻判定：截止前 1 秒丢弃、截止后 1 秒纳入。"""
+    cutoff = datetime.fromisoformat(since_text)
+    root = tmp_path / "workbuddy"
+    stale = root / "memory" / "2025-12-31.md"
+    fresh = root / "memory" / "2026-01-02.md"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("stale note", encoding="utf-8")
+    fresh.write_text("fresh note", encoding="utf-8")
+    _set_mtime(stale, cutoff - timedelta(seconds=1))
+    _set_mtime(fresh, cutoff + timedelta(seconds=1))
+
+    result = WorkBuddyReader().scan(
+        _access(root, {"daily_log"}), types=frozenset({"daily_log"}), since=cutoff, limit=None,
+    )
+    assert [item.text for item in result.items] == ["fresh note"]
+    assert not result.complete[RangeKey(str(root), "daily_log")], (
+        "被 --since 过滤的范围不算完整扫描，判删必须跳过"
+    )
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="switching TZ needs time.tzset")
+def test_dst_fallback_file_after_the_cutoff_is_not_dropped(tmp_path):
+    """夏令时回拨：墙钟 01:15 EST 比截止 01:45 EDT 晚 30 分钟，按墙钟比较会被误过滤。"""
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = "America/New_York"
+    time.tzset()
+    try:
+        cutoff = datetime.fromisoformat("2026-11-01T01:45:00-04:00")
+        later = datetime.fromisoformat("2026-11-01T01:15:00-05:00")
+        assert cutoff < later, "回拨后的墙钟 01:15 实际晚于 01:45"
+        root = tmp_path / "workbuddy"
+        path = root / "memory" / "2026-11-01.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("after the cutoff", encoding="utf-8")
+        _set_mtime(path, later)
+
+        result = WorkBuddyReader().scan(
+            _access(root, {"daily_log"}), types=frozenset({"daily_log"}),
+            since=cutoff, limit=None,
+        )
+        assert [item.text for item in result.items] == ["after the cutoff"]
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
+
+
+def test_codex_stage1_fact_keeps_the_source_offset_in_occurred_at(tmp_path):
+    """occurred_at 保留源端偏移：同一记录不因导入机器的时区得到不同消息时间。"""
+    database = tmp_path / "memories_1.sqlite"
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE stage1_outputs "
+            "(thread_id TEXT, source_updated_at TEXT, raw_memory TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO stage1_outputs VALUES "
+            "('t1', '2026-01-02T03:04:05+08:00', 'fact one')"
+        )
+    occurred = datetime.fromisoformat("2026-01-02T03:04:05+08:00")
+
+    kept = CodexReader().scan(
+        _access(tmp_path, {"fact"}), types=frozenset({"fact"}), since=None, limit=None,
+    )
+    assert [item.text for item in kept.items] == ["fact one"]
+    assert kept.items[0].occurred_at == occurred
+    assert kept.items[0].occurred_at.utcoffset() == occurred.utcoffset(), (
+        "带偏移的源端时间不能被折算成本地 naive 时间"
+    )
+
+    inside = CodexReader().scan(
+        _access(tmp_path, {"fact"}), types=frozenset({"fact"}),
+        since=occurred - timedelta(seconds=1), limit=None,
+    )
+    assert [item.text for item in inside.items] == ["fact one"]
+
+    after = CodexReader().scan(
+        _access(tmp_path, {"fact"}), types=frozenset({"fact"}),
+        since=occurred + timedelta(seconds=1), limit=None,
+    )
+    assert not after.items, "截止时间晚于该条时不应再导入"
+    assert not after.complete[RangeKey(str(tmp_path), "fact")]
+
+
+def test_naive_since_before_1970_still_scans(tmp_path):
+    """Windows 上 datetime.timestamp() 对 1970 前的 naive 时间抛 OSError：--since 1960-01-01
+    这类无时区输入不能因此让整个扫描失败（文件按本地墙钟比较即可）。
+    """
+    since = datetime(1960, 1, 1)
+
+    root = tmp_path / "workbuddy"
+    daily = root / "memory" / "2026-01-02.md"
+    daily.parent.mkdir(parents=True)
+    daily.write_text("old enough", encoding="utf-8")
+    scanned = WorkBuddyReader().scan(
+        _access(root, {"daily_log"}), types=frozenset({"daily_log"}), since=since, limit=None,
+    )
+    assert [item.text for item in scanned.items] == ["old enough"]
+
+    codex = tmp_path / "codex"
+    (codex / "sessions").mkdir(parents=True)
+    (codex / "sessions" / "rollout-x.jsonl").write_text(_rollout_text(), encoding="utf-8")
+    reader = CodexReader()
+    source = next(iter(reader.discover(codex, sessions=True)))
+    assert len(list(reader.read(source, since=since))) == 1
+
+
+def test_naive_since_keeps_the_local_wall_clock_cutoff(tmp_path):
+    """无时区 --since 沿用本地墙钟语义：截止前 1 秒丢弃、截止后 1 秒纳入。"""
+    cutoff = datetime(2026, 1, 1, 12, 0)
+    root = tmp_path / "workbuddy"
+    stale = root / "memory" / "2026-01-01.md"
+    fresh = root / "memory" / "2026-01-02.md"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("stale note", encoding="utf-8")
+    fresh.write_text("fresh note", encoding="utf-8")
+    _set_mtime(stale, cutoff - timedelta(seconds=1))
+    _set_mtime(fresh, cutoff + timedelta(seconds=1))
+
+    result = WorkBuddyReader().scan(
+        _access(root, {"daily_log"}), types=frozenset({"daily_log"}), since=cutoff, limit=None,
+    )
+    assert [item.text for item in result.items] == ["fresh note"]

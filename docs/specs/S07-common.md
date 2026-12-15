@@ -254,6 +254,8 @@ passthrough。UTF-8 解码失败抛 `ValidationError`，不得泄漏为未归一
 
 ### LLM（`llm/base.py`）
 
+调用方可通过 `chat_usage` 在单次请求上下文中绑定 `ChatUsage`。OpenAI 兼容实现只回填服务提供的输入输出 token 数和白名单内的结束原因，缺失值为空，不改变 `chat` 返回文本的约定。后台任务通过 `current_job_id` 在独立上下文关联调用记录，结束时恢复上层上下文。
+
 大模型调用能力（vLLM 部署 / OpenAI 兼容 chat 后端）。
 
 | 方法 | 签名 | 语义 |
