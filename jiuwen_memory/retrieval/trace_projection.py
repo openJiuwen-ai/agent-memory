@@ -90,10 +90,11 @@ def capture_retrieval(fn: Callable) -> Callable:
             # Personal search builds a separate summary. Let it handle missing plugin steps.
             if not isinstance(result, RetrievalResult) or not isinstance(result.trajectory, list):
                 return result
-            result.trajectory = [
-                s for s in result.trajectory if isinstance(s, TrajectoryStep)
-                and s.stage != "trace_truncated"
-            ]
+            steps = []
+            for step in result.trajectory:
+                if isinstance(step, TrajectoryStep) and step.stage != "trace_truncated":
+                    steps.append(step)
+            result.trajectory = steps
             result.trajectory.append(
                 TrajectoryStep(
                     stage="trace_truncated",

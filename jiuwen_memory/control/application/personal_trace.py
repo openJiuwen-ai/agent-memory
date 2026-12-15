@@ -45,7 +45,7 @@ class PersonalTrace:
 
 def personal_error_trace(error: object) -> PersonalTrace | None:
     """Read the bounded diagnostic without changing the exception's type or status."""
-    trace = getattr(error, "_personal_retrieval_trace", None)
+    trace = getattr(error, "personal_retrieval_trace", None)
     return trace if isinstance(trace, PersonalTrace) else None
 
 
@@ -184,16 +184,19 @@ class PersonalTraceBuilder:
         # A failed channel may have multiple physical sources. Keep each channel once,
         # even when the successful earlier groups have already used the step budget.
         budget = _MAX_STEPS - len(failures)
-        exc._personal_retrieval_trace = PersonalTrace(
+        exc.personal_retrieval_trace = PersonalTrace(
             self.steps[:budget] + failures, _elapsed(self.started), "failed",
             self.truncated or len(self.steps) > budget, [],
         )
 
 
 def _failed_channels(errors: Sequence[object]) -> list[str]:
-    return list(dict.fromkeys(
-        channel for error in errors if (channel := _channel(getattr(error, "channel", None)))
-    ))
+    channels: list[str] = []
+    for error in errors:
+        channel = _channel(getattr(error, "channel", None))
+        if channel and channel not in channels:
+            channels.append(channel)
+    return channels
 
 
 def _elapsed(started: float) -> float:

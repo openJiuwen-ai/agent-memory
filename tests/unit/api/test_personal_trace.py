@@ -3,6 +3,7 @@
 
 import json
 from dataclasses import asdict
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -16,10 +17,10 @@ from jiuwen_memory.api import (
     internal_context,
     personal_error_trace,
 )
-from jiuwen_memory.api.memory_api_impl.query_ops import QueryOpsMixin
 from jiuwen_memory.common.errors import StorageRetrievalError
 from jiuwen_memory.common.type_def import ChannelError, RecallChannel
 from jiuwen_memory.control.application.personal_trace import PersonalTraceBuilder
+from jiuwen_memory.control.application.query import MemoryQueryService
 from jiuwen_memory.retrieval.types import RetrievalResult, TrajectoryStep
 from jiuwen_memory_entry.core.api_contract import to_jsonable
 from jiuwen_memory_entry.core.error_response import error_response
@@ -66,22 +67,23 @@ def test_trace_is_opt_in_and_retains_the_same_authorized_order(search_data):
 
 def test_unrelated_scopes_are_excluded_before_tracing(search_data, monkeypatch):
     api, security, context = search_data
-    scopes = list(api._queries.candidate_scopes())
+    scopes = [hit.scope for hit in api.search("needle", context, security=security).items]
+    assert len(scopes) == 3
     outsiders = [Scope(org="other", user="developer"), Scope(org="local", user="someone")]
     monkeypatch.setattr(
-        type(api._queries), "candidate_scopes", lambda _: [*outsiders, *scopes],
+        MemoryQueryService, "candidate_scopes", lambda _: [*outsiders, *scopes],
     )
-    original = QueryOpsMixin._list_scope
+    original = MemoryQueryService.list_with_permission_contexts
 
-    def authorized_only(self, scope, **kwargs):
+    async def authorized_only(self, scope, **kwargs):
         assert scope not in outsiders
-        return original(self, scope, **kwargs)
+        return await original(self, scope, **kwargs)
 
-    monkeypatch.setattr(QueryOpsMixin, "_list_scope", authorized_only)
+    monkeypatch.setattr(MemoryQueryService, "list_with_permission_contexts", authorized_only)
     result = api.search("needle", context, security=security, with_trajectory=True)
     groups = [step.group for step in result.retrieval_trace.steps if step.stage == "eligible"]
     assert groups == [1, 2, 3]
-    assert all(hit.scope in scopes for hit in result.items)
+    assert [hit.scope for hit in result.items] == scopes
 
 
 def test_empty_source_does_not_disclose_group_count(search_data):
@@ -123,7 +125,7 @@ def test_successful_rerank_is_not_a_second_rewrite_failure(search_data, monkeypa
     api, security, context = search_data
     steps = [TrajectoryStep(stage, detail={"rewrite": "fallback"}) for stage in ("parse", "rerank")]
     monkeypatch.setattr(
-        QueryOpsMixin, "_search", lambda *a, **kw: RetrievalResult(trajectory=steps),
+        MemoryQueryService, "recall", AsyncMock(return_value=RetrievalResult(trajectory=steps)),
     )
     trace = api.search("needle", context, security=security, with_trajectory=True).retrieval_trace
     assert trace.status == "degraded"
@@ -143,7 +145,7 @@ def test_packing_is_not_mistaken_for_top_k(search_data, monkeypatch, cut, packed
         TrajectoryStep("content_pack", candidate_count=packed, detail=cut),
     ]
     monkeypatch.setattr(
-        QueryOpsMixin, "_search", lambda *a, **kw: RetrievalResult(trajectory=stages),
+        MemoryQueryService, "recall", AsyncMock(return_value=RetrievalResult(trajectory=stages)),
     )
     trace = api.search("needle", context, security=security, top_k=2, with_trajectory=True)
     assert [(s.stage, s.candidate_count) for s in trace.retrieval_trace.steps
@@ -185,7 +187,7 @@ def test_failed_channel_keeps_http_failure_and_omits_backend_message(search_data
     api, security, context = search_data
     error = ChannelError(RecallChannel.VECTOR, "private-source", "secret", "private error")
     monkeypatch.setattr(
-        QueryOpsMixin, "_search", lambda *a, **kw: RetrievalResult(errors=[error]),
+        MemoryQueryService, "recall", AsyncMock(return_value=RetrievalResult(errors=[error])),
     )
     with pytest.raises(BackendError) as ordinary:
         api.search("needle", context, security=security)
@@ -205,14 +207,14 @@ def test_failed_channel_keeps_http_failure_and_omits_backend_message(search_data
 def test_all_channels_failed_keeps_original_error_type(search_data, monkeypatch):
     api, security, context = search_data
 
-    def unavailable(*args, **kwargs):
+    async def unavailable(*args, **kwargs):
         raise StorageRetrievalError([
             ChannelError(RecallChannel.KEYWORD, "private-source", "secret", "private error"),
             ChannelError(RecallChannel.KEYWORD, "another-source", "secret", "private error"),
             ChannelError(RecallChannel.VECTOR, "private-source", "secret", "private error"),
         ])
 
-    monkeypatch.setattr(QueryOpsMixin, "_search", unavailable)
+    monkeypatch.setattr(MemoryQueryService, "recall", unavailable)
     with pytest.raises(StorageRetrievalError) as caught:
         api.search("needle", context, security=security, with_trajectory=True)
     status, body, _ = error_response(type(caught.value), caught.value)
@@ -230,10 +232,7 @@ def test_all_channels_failed_keeps_original_error_type(search_data, monkeypatch)
 def test_diagnostics_do_not_follow_reused_provider_exceptions(search_data, monkeypatch, error):
     api, security, context = search_data
 
-    def unavailable(*args, **kwargs):
-        raise error
-
-    monkeypatch.setattr(QueryOpsMixin, "_search", unavailable)
+    monkeypatch.setattr(MemoryQueryService, "recall", AsyncMock(side_effect=error))
     for enabled in (True, False, True):
         with pytest.raises(type(error)) as caught:
             api.search("needle", context, security=security, with_trajectory=enabled)
@@ -257,10 +256,10 @@ def test_trace_preserves_results_across_scope_and_limit_boundaries(search_data):
 
 def test_bad_optional_diagnostics_cannot_break_a_valid_search(search_data, monkeypatch):
     api, security, context = search_data
-    original = QueryOpsMixin._search
+    original = MemoryQueryService.recall
 
-    def odd_metadata(*args, **kwargs):
-        result = original(*args, **kwargs)
+    async def odd_metadata(*args, **kwargs):
+        result = await original(*args, **kwargs)
         result.trajectory.extend([
             TrajectoryStep("parse", detail=None),
             TrajectoryStep("recall", cost_ms=10**500, candidate_count=10**500),
@@ -271,7 +270,7 @@ def test_bad_optional_diagnostics_cannot_break_a_valid_search(search_data, monke
         return result
 
     expected = api.search("needle", context, security=security)
-    monkeypatch.setattr(QueryOpsMixin, "_search", odd_metadata)
+    monkeypatch.setattr(MemoryQueryService, "recall", odd_metadata)
     result = api.search("needle", context, security=security, with_trajectory=True)
     data = to_jsonable(result)
     trace = data.pop("retrieval_trace")
@@ -286,14 +285,14 @@ def test_bad_optional_diagnostics_cannot_break_a_valid_search(search_data, monke
 def test_missing_plugin_trajectory_keeps_authorized_hits(search_data, monkeypatch):
     api, security, context = search_data
     expected = to_jsonable(api.search("needle", context, security=security))
-    original = QueryOpsMixin._search
+    original = MemoryQueryService.recall
 
-    def without_steps(*args, **kwargs):
-        result = original(*args, **kwargs)
+    async def without_steps(*args, **kwargs):
+        result = await original(*args, **kwargs)
         result.trajectory = None
         return result
 
-    monkeypatch.setattr(QueryOpsMixin, "_search", without_steps)
+    monkeypatch.setattr(MemoryQueryService, "recall", without_steps)
     data = to_jsonable(api.search("needle", context, security=security, with_trajectory=True))
     trace = data.pop("retrieval_trace")
     assert trace["status"] == "degraded"
