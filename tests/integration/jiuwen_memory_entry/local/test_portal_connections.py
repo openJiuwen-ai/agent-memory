@@ -28,6 +28,7 @@ import tomllib
 
 import pytest
 import yaml
+import zstandard
 
 from jiuwen_memory.api import LocalTokenStore, Role, Scope, issue_token, token_digest
 from jiuwen_memory_entry.local import cli
@@ -47,6 +48,7 @@ from jiuwen_memory_entry.local.install import (
     step_token,
 )
 from jiuwen_memory_entry.local.portal_agents import operator_url
+from jiuwen_memory_entry.local.portal_catalog import save_snapshot
 from jiuwen_memory_entry.local.scan import (
     HOST_HOME_VARIABLES,
     SCAN_INTERVAL,
@@ -846,6 +848,29 @@ def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monk
                 (3, "main", "assistant", "Got it.", 3.0),
             ])
 
+    _check_session_import(tmp_path, "hermes", "work", work / "state.db")
+
+
+def test_http_portal_imports_shared_dsh_sessions_from_web(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    root = tmp_path / "JIUWEN_DSH_HOME"
+    for profile in ("desktop", "web"):
+        (root / "profiles" / profile).mkdir(parents=True)
+    session = root / "sessions" / "project" / "session-one" / "session.v4.jsonl.zstd"
+    session.parent.mkdir(parents=True)
+    events = [
+        {"type": "user/message", "data": {"text": "I prefer tea.", "source": "user"}},
+        {"type": "assistant/message", "data": {"text": "Got it."}},
+        {"type": "turn/end"},
+    ]
+    raw = "\n".join(json.dumps(event) for event in events)
+    session.write_bytes(zstandard.ZstdCompressor().compress(raw.encode()))
+    _check_session_import(tmp_path, "dsh", "web", root)
+
+
+def _check_session_import(tmp_path, host, variant, source_path):
     prompts = []
     produce_memory = False
 
@@ -873,19 +898,23 @@ def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monk
 
     config = tmp_path / "portal.yml"
     with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
-        config.write_text(yaml.safe_dump({"memory_api": {
+        # Restarting the DSH Portal must retain both the ledger and the imported output.
+        memory = document_config(tmp_path / "documents") if host == "dsh" else {}
+        memory.setdefault("globals", {})["memory_consolidation"] = {"enabled": False}
+        memory.update({
             "llm": {"default": {"target": "openai", "params": {
                 "llm_base_url": f"http://127.0.0.1:{model.server_port}/v1",
-                "llm_model": "hermes-test", "llm_api_key": "local-test",
+                "llm_model": "session-test", "llm_api_key": "local-test",
             }}},
             "extractor": {"default": {"target": "agent_llm", "params": {"llm": "default"}}},
-        }}), encoding="utf-8")
+        })
+        config.write_text(yaml.safe_dump({"memory_api": memory}), encoding="utf-8")
         worker = Thread(target=model.serve_forever, daemon=True)
         worker.start()
         try:
             with running_http_portal(config) as browser:
-                card = browser.perform("scan")[("hermes", "work")]
-                card = browser.perform("connect", target=card["target"])[("hermes", "work")]
+                card = browser.perform("scan")[host, variant]
+                card = browser.perform("connect", target=card["target"])[host, variant]
                 install_id = card["target"]
 
                 def request(action, **payload):
@@ -905,7 +934,7 @@ def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monk
                     return job
 
                 options = request("options")
-                assert options["roots"] == [str(work / "state.db")]
+                assert options["roots"] == [str(source_path)]
                 assert options["types"] == ["session_turn"]
                 selection = {"source_id": options["source_id"], "types": ["session_turn"]}
                 preview = request("preview", **selection)
@@ -932,11 +961,19 @@ def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monk
                 assert any("I prefer tea." in prompt for prompt in prompts)
                 assert all("Default profile conversation" not in prompt for prompt in prompts)
                 assert all("Orphan reply" not in prompt for prompt in prompts)
-                status, memories = browser.call("list", personal_list(source="hermes"))
+                status, memories = browser.call("list", personal_list(source=host))
                 assert status == 200, memories
                 assert [memory_content(item) for item in memories["items"]] == [
                     "The user prefers tea."
                 ]
+                if host == "dsh":
+                    desktop = browser.perform("scan")["dsh", "desktop"]
+                    cards = browser.perform("connect", target=desktop["target"])
+                    desktop = cards["dsh", "desktop"]
+                    assert desktop["target"] != install_id
+                    assert desktop["import_target"] == install_id
+                    assert cards["dsh", "web"]["target"] == install_id
+                    assert browser.agents()["import_jobs"][install_id]["job_id"] == job["job_id"]
                 repeat = request("preview", **selection)
                 assert (repeat["added"], repeat["already_imported"]) == (0, 1), repeat
 
@@ -950,11 +987,45 @@ def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monk
                     "complete", 0, 1,
                 ), job
                 assert len(prompts) == calls_before + 1
-                status, memories = browser.call("list", personal_list(source="hermes"))
+                status, memories = browser.call("list", personal_list(source=host))
                 assert status == 200, memories
                 assert [memory_content(item) for item in memories["items"]] == [
                     "The user prefers tea."
                 ]
+                port = urlsplit(browser.base).port
+            if host == "dsh":
+                # The last persisted scan predates the manual Desktop connection.
+                patch_file = source_path / "profiles" / "web" / "cordis.patch.yml"
+                patch = yaml.safe_load(patch_file.read_bytes())
+                env = patch[0]["insert"][0]["config"]["env"]
+                state = MemoryHome(Path(env["JIUWEN_MEMORY_HTTP_STATE"]))
+                web_ref = {"config_root": str(source_path), "profile": "web"}
+                save_snapshot(state, {
+                    "at": time.time_ns(), "instances": [{"host": "dsh", "instance": web_ref}],
+                })
+                log_path = tmp_path / "restart.log"
+                with running_http_portal(config, port=port, log_path=log_path) as app:
+                    clients = app.agents()["clients"]
+                    desk = next(c for c in clients if c["variant"] == "desktop")
+                    assert not desk["found"] and desk["status"] == "connected"
+                    code, options = app.call("agent_import", {
+                        "action": "options", "install_id": desk["target"],
+                    })
+                    assert code == 200 and options["import_target"] == install_id
+                    assert options["types"] == ["session_turn"]
+                    assert options["source_id"] == selection["source_id"]
+                    assert options["job"]["job_id"] == job["job_id"]
+                    code, repeated = app.call("agent_import", {
+                        "action": "preview", "install_id": options["import_target"], **selection,
+                    })
+                    assert code == 200 and repeated["already_imported"] == 1, repeated
+                    remaining = app.perform("disconnect", target=desk["target"])
+                    assert remaining["dsh", "web"]["status"] == "connected"
+                    code, result = app.call("agent_import", {
+                        "action": "options", "install_id": install_id,
+                    })
+                    assert code == 200 and result["types"] == ["session_turn"]
+                    assert result["job"]["job_id"] == job["job_id"]
         finally:
             model.shutdown()
             worker.join()
@@ -1783,6 +1854,10 @@ def test_operator_import_uses_saved_host_directory_after_service_start(
     (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
     (codex / "memories" / "facts.md").write_text("# Facts\n\n- late root\n", encoding="utf-8")
     monkeypatch.setenv("JIUWEN_CODEX_HOME", str(codex))
+    dsh = tmp_path / "late-dsh"
+    for profile in ("desktop", "web"):
+        (dsh / "profiles" / profile).mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(dsh))
     give_test_clients_membership(home, discovery, reader=target.actor)
 
     browser = Browser(f"http://127.0.0.1:{discovery.port}")
@@ -1798,6 +1873,36 @@ def test_operator_import_uses_saved_host_directory_after_service_start(
     assert status == 200
     assert options["roots"] == [str(codex)]
     assert "fact" in options["types"]
+
+    cards = browser.perform("connect", target=cards["dsh", "web"]["target"])
+    web_id = cards["dsh", "web"]["target"]
+    status, options = browser.call("agent_import", {"action": "options", "install_id": web_id})
+    assert status == 200, options
+    assert options["roots"] == [str(dsh)]
+    assert options["types"] == ["session_turn"]
+    assert options["import_target"] == web_id
+
+    desktop = cards["dsh", "desktop"]
+    cards = browser.perform("connect", target=desktop["target"])
+    desk_id = cards["dsh", "desktop"]["target"]
+    assert desk_id != web_id
+    status, shared = browser.call("agent_import", {"action": "options", "install_id": desk_id})
+    assert status == 200, shared
+    status, web = browser.call("agent_import", {"action": "options", "install_id": web_id})
+    assert status == 200 and web == shared
+    assert shared["import_target"] == cards["dsh", "web"].get("import_target", web_id)
+    assert shared["types"] == ["session_turn"]
+
+    # Revocation can precede cleanup of the connected installation record.
+    former = shared["import_target"]
+    remaining = web_id if former == desk_id else desk_id
+    with closing(LocalTokenStore(str(home.data_dir / "tokens.db"))) as store:
+        store.revoke(former)
+    status, current = browser.call("agent_import", {"action": "options", "install_id": remaining})
+    assert status == 200 and current["import_target"] == remaining, current
+    assert current["types"] == ["session_turn"] and current["roots"] == [str(dsh)]
+    assert current["source_id"] != shared["source_id"]
+    assert browser.call("agent_import", {"action": "options", "install_id": former})[0] == 404
 
 
 def test_operator_import_grants_are_partitioned_by_target(service, tmp_path):

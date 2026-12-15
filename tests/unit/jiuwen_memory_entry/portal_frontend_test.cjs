@@ -1575,6 +1575,41 @@ async function agentConnectionsUseConsentAndInstanceTargets() {
   assert.match(grid.textContent, /DSH Web UIAwaiting scan/);
 }
 
+async function dshWebImportsFromSharedDesktopTarget() {
+  const client = {host:'dsh', variant:'web', status:'connected', found:false, target:'web',
+    verify_target:'web'};
+  const calls = [];
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') {
+      return response({availability:'ready', clients:[client], scanned:true, busy:false,
+        issues:[], history_import:true});
+    }
+    calls.push(body);
+    if (body.action === 'preview') return response({plan_id:'plan', added:1, egress:[]});
+    if (body.action === 'apply') return response({job:{job_id:'job', state:'complete'}});
+    return response({roots:['dsh'], types:['session_turn'], source_id:'source', import_target:'desktop'});
+  });
+  await page.run("switchTab('agents')");
+  const actions = page.get('agent-cards').children[0].children[1];
+  await actions.children.find(btn => btn.textContent === '导入历史记忆').onclick();
+  assert.deepEqual(calls, [{action:'options', install_id:'web'}]);
+  assert.match(page.get('agent-import-title').textContent, /DSH Web UI/);
+  assert.match(page.get('agent-import-sources').textContent, /共用.*会话历史/);
+  assert.equal(page.get('agent-import-summary').textContent, '');
+  const history = page.get('agent-import-types').querySelector('input');
+  assert.equal(history.value, 'session_turn');
+  assert.equal(history.checked, false);
+  history.checked = true;
+  history.onchange();
+  assert.equal(page.get('submit-agent-import').disabled, false);
+  await page.get('submit-agent-import').onclick();
+  await page.get('submit-agent-import').onclick();
+  assert.deepEqual(calls.slice(1), [
+    {action:'preview', install_id:'desktop', source_id:'source', types:['session_turn']},
+    {action:'apply', install_id:'desktop', plan_id:'plan'},
+  ]);
+}
+
 async function agentVerificationShowsTheResultInTheSelectedRow() {
   const clients = ['desktop','web'].map(variant => ({
     host:'dsh', variant, status:'connected', found:true, target:null, verify_target:'shared-install',
@@ -2086,8 +2121,9 @@ async function agentImportDisablesAllCardsWhileAnotherImportRuns() {
 
 async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   const client = {host:'dsh', variant:'desktop', status:'connected', found:true, target:'dsh'};
-  const state = {availability:'ready', clients:[client], scanned:true, busy:false, issues:[],
-    history_import:true, import_jobs:{}};
+  const web = {...client, variant:'web', target:'web', import_target:client.target};
+  const state = {availability:'ready', clients:partial ? [client] : [client, web], scanned:true,
+    busy:false, issues:[], history_import:true, import_jobs:{}};
   let poll;
   const timers = {setTimeout(callback) { poll = callback; return callback; }, clearTimeout() {}};
   const page = setup((verb, body) => {
@@ -2116,7 +2152,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   page.get('close-agent-import').onclick();
   assert.equal(page.get('agent-import-dialog').open, false);
   const status = page.get('agent-import-status-message');
-  assert.match(status.textContent, /正在导入 DSH 桌面版 的记忆，已处理 0 项，待处理 10 项/);
+  const name = partial ? 'DSH 桌面版' : 'DSH';
+  assert.equal(status.textContent, `正在导入 ${name} 的记忆，已处理 0 项，待处理 10 项。`);
 
   Object.assign(state.import_jobs.dsh, {processed:3, unprocessed:7, unconfirmed:1, added:2});
   await poll();
@@ -2140,6 +2177,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
 
   await newLaunchReloadsExpiredDocument();
   await agentConnectionsUseConsentAndInstanceTargets();
+  await dshWebImportsFromSharedDesktopTarget();
   await agentVerificationShowsTheResultInTheSelectedRow();
   await agentRequestFailuresCanRetryWithoutLosingFeedback();
   await agentImportRequiresPreviewBeforeWriting();

@@ -7,7 +7,7 @@ import hashlib
 import json
 import time
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from jiuwen_memory_entry.local.home import MemoryHome, _write_private
@@ -26,6 +26,8 @@ from jiuwen_memory_entry.local.scan import (
     INSTANCE_FIELDS,
     ScanGrant,
     ScanReport,
+    _installs,
+    _same_instance,
     instance_key,
     scan_grant_lock,
 )
@@ -85,6 +87,75 @@ def _variant(host: str, instance: dict) -> str:
     if host in {"hermes", "dsh"}:
         return instance.get("profile") or "default"
     return ""
+
+
+def _dsh_import_targets(
+    installs: list[Installation], found: set[InstanceRef], *, active=None,
+) -> dict[str, str]:
+    """Keep the first connected installation as owner when another profile connects."""
+    candidates: dict[str, list[tuple[float, bool, str]]] = {}
+    for install in installs:
+        if install.host != "dsh" or install.state != STATE_CONNECTED:
+            continue
+        if install.mcp_check != VERIFIED:
+            continue
+        for ref in covered_instances(install):
+            if ref not in found or ref.profile not in HOSTS["dsh"].variants:
+                continue
+            if active is not None and not active(install.install_id):
+                continue
+            rank = (install.created_at, ref.profile != "desktop", install.install_id)
+            candidates.setdefault(ref.config_root, []).append(rank)
+
+    targets = {}
+    for group in candidates.values():
+        owner = min(group)[2]
+        for _, _, install_id in group:
+            targets[install_id] = owner
+    return targets
+
+
+@dataclass(frozen=True)
+class ImportSources:
+    """Paths and official profiles observed together by the host probe."""
+
+    roots: tuple[str, ...] = ()
+    types: tuple[str, ...] = ()
+    dsh_profiles: tuple[str, ...] = ()
+
+    def dsh_owner(self, home, install, installation_active) -> str:
+        """Choose a live source using the credentials of the calling Portal."""
+        root = install_instance_ref(install).config_root
+        if self.roots != (root,) or self.types != ("session_turn",):
+            return ""
+        found = {InstanceRef("dsh", root, profile=name) for name in self.dsh_profiles}
+        targets = _dsh_import_targets(
+            _installs(home), found, active=lambda key: installation_active(home, key),
+        )
+        return targets.get(install.install_id, "")
+
+
+def import_sources(install: Installation, report: ScanReport) -> ImportSources:
+    """Resolve one official source for a connected client in the current host environment."""
+    found = [result for result in report.results if result.state == "found"]
+    matches = [result for result in found if _same_instance(install, result)]
+    profiles = []
+    if install.host == "dsh" and matches:
+        # The scanner assigns sessions to the first profile on disk, even if unconnected.
+        root = install_instance_ref(install).config_root
+        matches = []
+        for result in found:
+            if result.host != "dsh":
+                continue
+            ref = InstanceRef("dsh", **result.instance)
+            if ref.config_root != root or ref.profile not in HOSTS["dsh"].variants:
+                continue
+            profiles.append(ref.profile)
+            if result.memory_roots == (root,) and result.importable == ("session_turn",):
+                matches.append(result)
+    if len(matches) != 1:
+        return ImportSources()
+    return ImportSources(matches[0].memory_roots, matches[0].importable, tuple(profiles))
 
 
 def client_cards(
@@ -198,13 +269,19 @@ def client_cards(
             rows[0].pop("label")
         clients.extend(rows or [card(host, variant)])
     linked = Counter(install.install_id for install, _ in installed)
+    # A persisted snapshot can predate a manual connection. This target is a hint
+    # for progress display. Import options resolve the owner from a live scan.
+    known_refs = {ref for _, ref in placed} if snapshot else {ref for _, ref in installed}
+    targets = _dsh_import_targets(installs, known_refs)
     shared_imports = set()
     for client in clients:
-        if linked[client["target"]] > 1:
+        target = client["target"]
+        if linked[target] > 1:
             # Revoking a shared legacy token would disconnect all of its profiles.
-            install_id = client["target"]
-            if client["host"] == "dsh" and install_id not in shared_imports:
-                client["import_target"] = install_id
-                shared_imports.add(install_id)
+            if client["host"] == "dsh" and target not in shared_imports:
+                client["import_target"] = targets.get(target, target)
+                shared_imports.add(target)
             client["target"] = None
+        elif target in targets and targets[target] != target:
+            client["import_target"] = targets[target]
     return clients
