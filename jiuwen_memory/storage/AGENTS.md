@@ -121,6 +121,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 
 4. **kv/fs 对 key/路径做命名空间隔离**  
    同一逻辑 key 在不同 scope 下是相互隔离的不同物理键。`KVStore.scan(scope, prefix)` 物理约束在该 scope 内，不跨 scope。
+   Redis 的普通扫描与迁移扫描共用 `_escape_redis_glob`，将完整 Scope 命名空间及 key 前缀按字面转义；普通扫描在 `MGET` 前校验完整字面前缀，禁止读取不匹配的 key。
    原始记录有界前缀扫描 `scan_prefix` 由 SQLite、内存实现，PrivacyKVStore 只转发。不能用全量 `scan` 后截断替代。
 
 5. **KV list 先过滤再分页**
