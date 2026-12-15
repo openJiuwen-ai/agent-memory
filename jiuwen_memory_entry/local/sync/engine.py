@@ -150,6 +150,7 @@ class ScanSyncMixin:
                 logger.warning("Sync source scan failed (%s)", type(exc).__name__)
                 report.failed.append(("", f"source scan: {type(exc).__name__}"))
                 return report
+            report.record_source_truncations(access.truncated)
             if plan is not None and not plan.pending_only:
                 preview = self._run_scan(
                     security, install, result, access, grant,
@@ -256,7 +257,7 @@ class ScanSyncMixin:
         install_id = install.install_id
         actor = _install_actor(install)
         scope = self.target_scope(actor.org, grant.target_space)
-        report.truncated.extend(access.truncated)
+        report.record_source_truncations(access.truncated)
         report.skipped += len(result.skipped)
         report.read_issues = tuple(sorted({f"{path}: {reason}" for path, reason in result.skipped}))
         if not result.items and not result.complete:
