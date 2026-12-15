@@ -150,6 +150,71 @@ function setup(handler, listHandler, {
     dispatchWindow: name => windowEvents[name]?.(), get reloads() { return reloads; }};
 }
 
+async function memoryPagesFollowVisibleEdgesDuringImports() {
+  const calls = [];
+  const scope = {org:'o',space:'s',user:'u',agent:'agent',session:'chat'};
+  const records = Array.from({length:43}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'), scope, lifecycle:'active', tags:[],
+  }));
+  let fail = null;
+  const page = setup(async () => response({}), async body => {
+    if(body.include_lifecycle_counts)return response({items:[], count:0, sources:[], lifecycle_counts:{}});
+    calls.push(body);
+    if(fail)return response(fail,false,409);
+    const {limit,page_anchor:anchor}=body;
+    assert.equal(body.offset,0);
+    assert.equal(body.lifecycle,'active');
+    if(anchor)assert.equal(body.snapshot,undefined);
+    else assert.equal(body.snapshot,null);
+    const at=key=>records.findIndex(record=>record.id===key[5]);
+    const end=anchor?.before?at(anchor.before):records.length;
+    const start=anchor?.after?at(anchor.after)+1:anchor?.before?Math.max(0,end-limit):0;
+    return response({items:records.slice(start,Math.min(end,start+limit)),count:records.length,
+      offset:start,snapshot:String(records.length),sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get=page.get;
+  const click=id=>get(id).onclick();
+  const key=id=>['o','s','u','agent','chat',id];
+  const insert=id=>records.unshift({...records[0],id});
+  insert('!1');
+  await click('next');
+  assert.deepEqual(calls.at(-1).page_anchor,{after:key('019')});
+  assert.equal(get('page-info').textContent,'22–41 / 44');
+  assert.equal(get('page-update').hidden,false);
+  assert.equal(get('notice').textContent,'');
+  insert('!0');
+  await click('next');
+  assert.deepEqual(calls.at(-1).page_anchor,{after:key('039')});
+  assert.equal(get('page-info').textContent,'43–45 / 45');
+  assert.equal(get('next').disabled,true);
+  await click('previous');
+  assert.deepEqual(calls.at(-1).page_anchor,{before:key('040')});
+  assert.equal(get('page-update').hidden,true);
+  await click('previous');
+  await click('previous');
+  assert.equal(get('page-info').textContent,'1–2 / 45');
+  assert.equal(get('previous').disabled,true);
+  assert.equal(get('next').disabled,false);
+  insert('!!');
+  await click('next');
+  await click('page-start');
+  assert.equal(calls.at(-1).page_anchor,undefined);
+  assert.equal(get('page-info').textContent,'1–20 / 46');
+  assert.equal(get('page-update').hidden,true);
+  fail={error:'ConflictError',message:'resource conflict'};
+  await click('next');
+  assert.match(get('memory-list').textContent,/暂时无法获取完整/);
+  assert.equal(get('notice').textContent,'');
+  fail={error:'RelocationInProgressError',message:'memory relocation in progress'};
+  await get('memory-list').children[0].children[2].onclick();
+  assert.match(get('memory-list').textContent,/memory relocation in progress/);
+  fail=null;
+  await get('memory-list').children[0].children[2].onclick();
+  assert.equal(get('memory-pager').hidden,false);
+  assert.equal(get('notice').textContent,'');
+}
+
 async function taskMemoryKeepsSourceAndOpeningConsistent() {
   const calls = [];
   const history = {state:null,replaceState(state){this.state=state;}};
@@ -2171,6 +2236,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
 }
 
 (async () => {
+  await memoryPagesFollowVisibleEdgesDuringImports();
   await dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard();
   await experienceTabHandlesBootstrapFailure();
   await experiencesUseReadOnlyDetailAndBoundSession();

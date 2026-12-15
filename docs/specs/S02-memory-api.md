@@ -111,7 +111,7 @@ MemoryAPI 方法及 HTTP/CLI/MCP 请求契约不变。
 默认个人视图复用这两个公开方法，个人模式需显式启用：
 
 - `list` 通过 `extensions={"personal": {...}}` 传列表筛选条件及可选的
-  `snapshot`、`include_lifecycle_counts`、`overview_timezone`，省略 `scope`。个人模式使用
+  `snapshot`、`page_anchor`、`include_lifecycle_counts`、`overview_timezone`，省略 `scope`。个人模式使用
   `personal` 中的筛选条件，不与普通 `filters`、`memory_types` 或其他扩展混用。
   MCP 的 `memory_list` 遵循同一规则。按指定范围查询时仍需提供 `scope`。
 - `search` 在 `context.extensions` 传 `{"personal": {"source": "应用标识"}}`，
@@ -149,8 +149,18 @@ Portal 可以用 project-only Scope 打开共享视图：入口校验通过后�
 
 列表按 Scope 和记录 ID 固定排序。默认模式对每个候选范围执行一次授权读取，
 跳过范围级拒绝，不在读取记录后吞掉鉴权或存储错误。跨 Scope 没有全局事务快照。聚合上限为10000条，超过则返回容量错误，不静默截断。
-后续页必须携带第一次读取的 snapshot；成员或来源变化时返回冲突，要求重新分页。
+默认按偏移量分页。非零 offset 必须携带第一次读取的 snapshot，成员或来源变化时返回冲突，要求重新分页。
 snapshot 检查成员和来源，不冻结正文，详情仍需重新读取。
+
+交互式浏览可改用 `extensions.personal.page_anchor` 读取最新列表中相邻的记录。
+此时请求 offset 必须为 0，snapshot 省略或为 null。锚点只接受 `{"after": key}` 或
+`{"before": key}`，其中 key 为按顺序排列的六个字符串
+`[org, space, user, agent, session, unit_id]`，最后一项非空。锚点只提供排序位置，
+不参与身份、范围发现或授权。按当前授权和全部筛选条件计算结果后，取严格晚于边界的前
+limit 条，或严格早于边界的最后 limit 条，均按原顺序返回。边界记录可已移除。
+指定方向已经没有记录时，向后翻返回当前末尾至多 limit 条，向前翻返回当前开头至多
+limit 条。空列表返回空页。每次重新计算 count 和 snapshot，已浏览区间内新增的记录
+需往回翻或刷新查看。需要检测整批结果一致性的调用方继续使用默认快照分页。
 
 ### 列表筛选与选项
 
@@ -173,7 +183,8 @@ snapshot 检查成员和来源，不冻结正文，详情仍需重新读取。
 MemoryTier 完整枚举为 working、core、episodic、semantic、procedural、archival。
 记忆分类为独立字符串，支持自定义类别；tier=archival 与 lifecycle=archived 是不同维度。
 
-PersonalPage 返回 items、count、snapshot、sources、agents、projects、memory_classes。
+PersonalPage 返回 items、count、snapshot、sources、agents、projects、memory_classes 和
+从零开始的 offset。页尾位置由 offset 加 items 的实际长度得到。
 传 `include_lifecycle_counts=true` 时，`lifecycle_counts` 返回应用其他筛选条件之后、
 应用状态条件之前的各状态计数。
 agents 在 Python 接口中是一组 `(id, label)` 元组，HTTP 返回对应的二元素数组。
