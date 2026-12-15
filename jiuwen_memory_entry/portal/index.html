@@ -109,7 +109,7 @@
     .status-tabs button { min-height:26px; border:0; background:transparent; padding:2px 0; color:#666; }
     .status-tabs button[aria-pressed=true] { color:#191919; font-weight:600; }
     .status-tabs button + button::before { content:""; height:1em; width:1px; margin:0 8px 0 4px; background:#dedede; }
-    .list-tools { position:relative; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin:20px 0 26px; }
+    .list-tools { position:relative; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin:20px 0 26px; scroll-margin-top:20px; }
     .list-caption { font-size:12px; color:#666; margin-bottom:10px; }
     .list-count { padding:1px 8px; background:#eee; border-radius:3px; color:#333; font-size:12px; }
     .list-controls,.list-status { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
@@ -591,6 +591,11 @@ ul.portrait-object-list li::before {
     .agent-consent-meta:empty { display:none; }
     .agent-import-types { display:grid; gap:12px; }
     .agent-import-choice { display:flex; align-items:center; gap:8px; width:fit-content; }
+    .agent-import-paths { max-height:100px; overflow:auto; white-space:pre-line; }
+    .agent-import-projects input[type=search] { margin:12px 0 8px; }
+    .agent-import-roots { max-height:190px; overflow:auto; margin:8px 0; }
+    .agent-import-roots .agent-import-choice { max-width:100%; cursor:pointer; overflow-wrap:anywhere; }
+    .agent-import-roots input { flex-shrink:0; }
     .agent-import-details { margin:4px 0 0 24px; }
     .agent-import-details .agent-import-choice + .agent-import-choice { margin-top:6px; }
     .agent-import-job { margin-top:10px; }
@@ -754,7 +759,7 @@ ul.portrait-object-list li::before {
     <p id="search-explanation" class="search-explanation" data-i18n="searchExplanation">输入问题后检索。来源筛选在结果数量限制之前生效。</p>
       <div><div><div class="list-caption" id="search-count" data-i18n="searchNotStarted">尚未开始检索</div><div id="search-list" class="memory-list"><div class="empty"><strong data-i18n="startWithQuestion">从一个问题开始</strong><span data-i18n="startWithQuestionHint">输入关键词或自然语言，验证当前实例的记忆检索。</span></div></div></div></div>
     </div><div id="browse-results">
-      <div class="list-tools" id="memory-toolbar">
+      <div class="list-tools" id="memory-toolbar" tabindex="-1">
         <div class="list-status">
           <div id="status-shortcuts" class="status-tabs" role="group" aria-label="快捷状态筛选" data-i18n-label="quickStatusFilters">
             <button type="button" data-status="*" aria-pressed="false" data-i18n="all">全部</button>
@@ -764,6 +769,10 @@ ul.portrait-object-list li::before {
             <button type="button" data-status="forgotten" aria-pressed="false" data-i18n="forgotten">已遗忘</button>
           </div>
           <span id="memory-count" class="list-count" role="status" data-i18n="loadingMemories">正在加载记忆…</span>
+          <div id="page-update" class="row small muted" hidden>
+            <span role="status" data-i18n="listUpdated">记忆列表已更新</span>
+            <button id="page-start" class="link" type="button" data-i18n="viewFromStart">从头查看</button>
+          </div>
         </div>
         <div class="list-controls">
           <label class="row small"><input id="select-page" type="checkbox"><span data-i18n="selectPage">选择本页</span></label>
@@ -791,7 +800,10 @@ ul.portrait-object-list li::before {
       </div>
       <div id="batch-bar" class="batch-bar" role="region" aria-label="所选记忆操作" hidden data-i18n-label="selectedMemoryActions"><strong id="batch-count"></strong><button id="copy-selected" type="button" data-i18n="copySelected">复制所选</button><button id="export-selected" type="button" data-i18n="exportMarkdown">导出 Markdown</button><button id="export-json" type="button" data-i18n="exportJson">导出 JSON</button><button id="forget-selected" type="button" class="danger" data-i18n="forgetSelected">遗忘所选</button><button id="clear-selection" type="button" class="quiet" data-i18n="clearSelection">取消选择</button></div>
       <div id="memory-list" class="memory-list" aria-label="记忆列表" data-i18n-label="memoryList"></div>
-      <div id="memory-pager" class="pager" hidden><div class="row page-size-group"><label for="page-size" style="margin:0" data-i18n="perPage">每页</label><select id="page-size"><option value="20" data-i18n="pageSize20">20 条</option><option value="50" data-i18n="pageSize50">50 条</option><option value="100" data-i18n="pageSize100">100 条</option></select></div><div class="row"><button id="previous" type="button" disabled data-i18n="previousPage">上一页</button><span id="page-info"></span><button id="next" type="button" disabled data-i18n="nextPage">下一页</button></div></div>
+      <div id="memory-pager" class="pager" hidden>
+        <div class="row page-size-group"><label for="page-size" style="margin:0" data-i18n="perPage">每页</label><select id="page-size"><option value="20" data-i18n="pageSize20">20 条</option><option value="50" data-i18n="pageSize50">50 条</option><option value="100" data-i18n="pageSize100">100 条</option></select></div>
+        <div class="row"><button id="previous" type="button" disabled data-i18n="previousPage">上一页</button><span id="page-info" aria-live="polite"></span><button id="next" type="button" disabled data-i18n="nextPage">下一页</button></div>
+      </div>
     </div></section>
 <section id="tasks" role="tabpanel" aria-labelledby="tab-tasks" hidden></section>
 <section id="agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
@@ -1097,6 +1109,14 @@ const messages = {
   agentImportSessions: ["从历史对话提取记忆", "Extract memories from chat history"],
   agentImportSources: ["来源路径", "Source paths"],
   agentImportDshShared: ["DSH 桌面版和 Web UI 共用此目录下的会话历史，只需导入一次。", "DSH Desktop and Web UI share the conversations in this directory. Import them once from either client."],
+  agentImportUserRoot: ["包含用户记忆", "Include user memories"],
+  agentImportMoreProjects: [n => '另有 ' + n + ' 个项目', n => n + ' more project' + (n === 1 ? '' : 's')],
+  agentImportSelectedProjects: [(n,total) => '包含项目记忆（已选 ' + n + '/' + total + '）', (n,total) => 'Include project memories (' + n + '/' + total + ' selected)'],
+  agentImportProjectSearch: ["搜索项目名称或路径", "Search project names or paths"],
+  agentImportAllProjects: ["全选项目", "Select all projects"],
+  agentImportMatchedProjects: ["全选搜索结果", "Select all matches"],
+  agentImportNoProjects: ["没有匹配的项目", "No matching projects"],
+  agentImportChooseSource: ["请选择用户记忆或至少一个项目。", "Select user memories or at least one project."],
   agentImportEgress: [destinations => "导入时可能将数据发送到：" + destinations, destinations => "Import may send data to: " + destinations],
   agentImportTruncated: [n => `有 ${n} 处来源内容因读取限制未导入。`, n => `${n} source locations hit read limits and were omitted.`],
   agentImportCounts: [(a,u,i,s,f,p,n) => [a && `新增 ${a}`, u && `更新 ${u}`, i && `此前已处理 ${i}`,
@@ -1464,10 +1484,11 @@ const messages = {
   filterCount: [n => `· ${n} 项筛选`, n => `· ${n} ${n === 1 ? 'filter' : 'filters'}`],
   listLoadFailed: ["加载失败", "Loading failed"],
   listUnavailable: ["无法加载记忆", "Could not load memories"],
-  reloadFirstPage: ["记忆在翻页期间发生变化，请重新加载第一页。", "Memories changed while paging. Reload the first page."],
+  listUpdated: ["记忆列表已更新", "Memory list updated"],
+  viewFromStart: ["从头查看", "View from start"],
+  listChanging: ["暂时无法获取完整的记忆列表，请重新加载。", "The complete memory list is temporarily unavailable. Reload to try again."],
   reload: ["重新加载", "Reload"],
   detailAfterList: ["列表加载成功后可查看详情", "Details are available once the list loads"],
-  listLoadError: [error => `无法加载记忆：${error}`, error => `Could not load memories: ${error}`],
   overviewLoadError: [error => `无法读取概览：${error}`, error => `Could not load the overview: ${error}`],
   overviewLoadFailed: ["数据读取失败，请刷新重试。", "Could not load the data. Refresh and try again."],
 
@@ -2237,23 +2258,38 @@ async function selectMemory(item,kind){
     emptyState(root,msg('detailFailed'),errorText(e),retry);
   }
 }
-async function loadMemories(reset=false){
+function memoryPageRequest(direction){
+  if(!direction)return {offset:0,snapshot:null};
+  if(isBoundExperience()){
+    return {offset:direction==='after'?offset+pageSize:Math.max(0,offset-pageSize)};
+  }
+  const edge=direction==='after'?rows.memories.at(-1):rows.memories[0];
+  const {scope,unit_id}=JSON.parse(edge.ref);
+  const key=[scope.org,scope.space,scope.user,scope.agent,scope.session,unit_id];
+  return {offset:0,page_anchor:{[direction]:key}};
+}
+async function loadMemories(reset=false,direction=null){
   $('dreaming-results').hidden=true;
   $('dreaming-changes').setAttribute('aria-expanded','false');
   const sequence=++memoryRequest;memoryLoading=true;$('memory-list').inert=true;$('memory-list').setAttribute('aria-busy','true');checked.clear();updateSelection();closeDetail();
   for(const b of document.querySelectorAll('[data-status]')){const active=b.dataset.status===$('lifecycle').value;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));}
   syncTopicShortcut();if(reset){offset=0;snapshot=null;}notifyMemoryView();
+  $('page-update').hidden=true;
   setText($('memory-count'),msg('loadingMemories'));$('previous').disabled=true;$('next').disabled=true;
   try{
     const {memoryClasses,memoryType}=topicPresets[memoryTopics[memoryView]];
+    const page=memoryPageRequest(direction);
     const data=await listMemories({
-      offset,limit:pageSize,lifecycle:selectionValue('lifecycle'),source:selectionValue('source'),
+      ...page,limit:pageSize,lifecycle:selectionValue('lifecycle'),source:selectionValue('source'),
       agent:selectionValue('agent'),project:selectionValue('project'),tier:selectionValue('tier'),
-      memory_class:memoryClasses??selectionValue('memory-class'),query:$('memory-filter').value.trim(),snapshot,
+      memory_class:memoryClasses??selectionValue('memory-class'),query:$('memory-filter').value.trim(),
       ...(memoryType?{memory_type:memoryType}:{}),
     });
     if(sequence!==memoryRequest)return;
     if(isBoundExperience())fillOptions('experience-category',(data.categories||[]).map(v=>[v,v]),msg('allClasses'));
+    offset=data.offset??page.offset;
+    $('page-update').hidden=!page.page_anchor||snapshot===data.snapshot||!data.count;
+    $('page-start').hidden=offset===0;
     total=data.count;snapshot=data.snapshot;checked.clear();cards('memory-list',data.items);
     const sourceOptions=(data.sources||[]).map(v=>[sourceOptionValue(v),v||msg('sourceUnknown')]);
     fillOptions('source',sourceOptions,msg('allApps'));
@@ -2267,23 +2303,28 @@ async function loadMemories(reset=false){
       const label=classLabels.get(v);
       return [v,label?joinText([label,v],' · '):v||msg('uncategorized')];
     }),msg('allClasses'));
-    setText($('memory-count'),msg('memoryCount',total));$('memory-pager').hidden=!total;$('page-info').textContent=`${total?offset+1:0}–${Math.min(offset+pageSize,total)} / ${total}`;
-    $('previous').disabled=offset===0;$('next').disabled=offset+pageSize>=total;
+    const end=offset+data.items.length;
+    setText($('memory-count'),msg('memoryCount',total));$('memory-pager').hidden=!total;$('page-info').textContent=`${total?offset+1:0}–${end} / ${total}`;
+    $('previous').disabled=offset===0;$('next').disabled=end>=total;
     const filterIds=['source','agent','project'];
     if(isBoundExperience())filterIds.push('experience-category');
     if(memoryView==='memories')filterIds.push('tier','memory-class');
     const activeFilters=filterIds.filter(id=>selectionValue(id)!==null).length+($('lifecycle').value!=='*'?1:0);
     setText($('filter-count'),activeFilters?msg('filterCount',activeFilters):'');
     syncTopicShortcut();updateSelection();
+    if(direction&&isMemoryView(activeTab)&&searchMode==='text'){
+      $('memory-toolbar').focus({preventScroll:true});
+      $('memory-toolbar').scrollIntoView?.({block:'start'});
+    }
     return true;
   }catch(e){
     if(sequence!==memoryRequest)return false;
     setText($('memory-count'),msg('listLoadFailed'));
     $('memory-pager').hidden=true;
     rows.memories=[];
-    emptyState($('memory-list'),msg('listUnavailable'),e.status===409?msg('reloadFirstPage'):errorText(e),button(msg('reload'),()=>loadMemories(true)));
+    const conflict=e.status===409&&e.code==='ConflictError';
+    emptyState($('memory-list'),msg('listUnavailable'),conflict?msg('listChanging'):errorText(e),button(msg('reload'),()=>loadMemories(true)));
     $('memory-detail').replaceChildren(node('div',msg('detailAfterList'),'detail-empty'));
-    notice(msg('listLoadError',errorText(e)),true);
     return false;
   }
   finally{if(sequence===memoryRequest){memoryLoading=false;$('memory-list').inert=false;$('memory-list').setAttribute('aria-busy','false');updateSelection();}}
@@ -2919,17 +2960,105 @@ function showImportEgress(egress) {
     ? msg('agentImportEgress', services.join(', ')) : '');
 }
 
-function agentImportChoice(key, checked, onchange) {
+function agentImportChoice(caption, checked, onchange) {
   const input = node('input');
   input.type = 'checkbox';
   input.checked = checked;
   input.onchange = onchange;
   const label = node('label', undefined, 'agent-import-choice');
-  label.append(input, node('span', msg(key)));
-  return {input, label};
+  const text = node('span', caption);
+  label.append(input, text);
+  return {input, label, text};
 }
 
-function renderAgentImportTypes(selection, selected) {
+function renderAgentImportSources(selection, previous) {
+  const container = $('agent-import-sources');
+  const {roots, root_choices: choices} = selection.options;
+  container.append(node('p', msg('agentImportSources'), 'muted'));
+  if (!choices?.some(choice => choice.project)) {
+    for (const root of roots) container.append(node('p', root, 'agent-consent-meta'));
+    return;
+  }
+  const paths = node('p', undefined, 'agent-consent-meta agent-import-paths');
+  container.append(paths);
+  const details = node('details', undefined, 'agent-import-details agent-import-projects');
+  const summary = node('summary');
+  details.open = false;
+  details.append(summary);
+  const panel = node('div');
+  const list = node('div', undefined, 'agent-import-roots');
+  const empty = node('p', msg('agentImportNoProjects'), 'muted');
+  const projects = [];
+  const all = agentImportChoice(msg('agentImportAllProjects'), false, () => {
+    for (const {input, label} of projects) {
+      if (!label.hidden) input.checked = all.input.checked;
+    }
+    changed();
+  });
+  for (const {id, path, project} of choices) {
+    const name = path.split(/[\\/]/).at(-3);
+    const caption = project ? name || path : msg('agentImportUserRoot');
+    const choice = agentImportChoice(caption, previous ? previous.has(id) : true, changed);
+    choice.input.value = id;
+    choice.label.title = path;
+    choice.input.setAttribute('aria-description', path);
+    selection.rootInputs.push(choice.input);
+    if (project) {
+      projects.push({...choice, path: path.toLowerCase()});
+      list.append(choice.label);
+    } else {
+      panel.append(choice.label);
+    }
+  }
+  // Keep focusable controls out of the dialog until the section is opened.
+  details.ontoggle = () => {
+    if (!details.open) return;
+    details.ontoggle = null;
+    if (projects.length > 1) {
+      const search = node('input');
+      search.type = 'search';
+      setText(search, msg('agentImportProjectSearch'), 'placeholder');
+      setText(search, msg('agentImportProjectSearch'), 'aria-label');
+      search.oninput = () => {
+        const query = search.value.trim().toLowerCase();
+        for (const {path, label} of projects) label.hidden = !path.includes(query);
+        setText(all.text, msg(query ? 'agentImportMatchedProjects' : 'agentImportAllProjects'));
+        updateAll();
+      };
+      panel.append(search);
+    }
+    panel.append(all.label, list, empty);
+    details.append(panel);
+    updateAgentImportControls();
+  };
+
+  function updateAll() {
+    const visible = projects.filter(item => !item.label.hidden);
+    const count = visible.filter(item => item.input.checked).length;
+    all.label.hidden = !visible.length;
+    empty.hidden = visible.length > 0;
+    all.input.checked = count > 0 && count === visible.length;
+    all.input.indeterminate = count > 0 && count < visible.length;
+  }
+  function updateSelection() {
+    const selected = choices.filter((_, i) => selection.rootInputs[i].checked);
+    const count = selected.filter(item => item.project).length;
+    const first = selected[0]?.path || msg('agentImportChooseSource');
+    setText(paths, selected.length > 1
+      ? joinText([first, msg('agentImportMoreProjects', selected.length - 1)], ' · ') : first);
+    paths.title = selected.map(item => item.path).join('\n');
+    setText(summary, msg('agentImportSelectedProjects', count, projects.length));
+    updateAll();
+  }
+  function changed() {
+    updateSelection();
+    agentImportTypesChanged();
+  }
+  updateSelection();
+  return details;
+}
+
+function renderAgentImportTypes(selection, selected, projectOptions) {
   const container = $('agent-import-types');
   const available = selection.options.types;
   const existing = [
@@ -2939,7 +3068,7 @@ function renderAgentImportTypes(selection, selected) {
   ].filter(([type]) => available.includes(type));
   if (existing.length) {
     const group = node('div');
-    const master = agentImportChoice('agentImportExisting', true, agentImportTypesChanged);
+    const master = agentImportChoice(msg('agentImportExisting'), true, agentImportTypesChanged);
     group.append(master.label);
     if (existing.length === 1 && existing[0][0] === 'fact') {
       master.input.value = 'fact';
@@ -2949,7 +3078,7 @@ function renderAgentImportTypes(selection, selected) {
       const details = node('details', undefined, 'agent-import-details');
       details.append(node('summary', msg('agentImportDetails')));
       const children = existing.map(([type, key]) => {
-        const choice = agentImportChoice(key, !selected || selected.has(type), () => {
+        const choice = agentImportChoice(msg(key), !selected || selected.has(type), () => {
           master.input.checked = children.every(input => input.checked);
           master.input.indeterminate = !master.input.checked && children.some(input => input.checked);
           agentImportTypesChanged();
@@ -2968,10 +3097,11 @@ function renderAgentImportTypes(selection, selected) {
       selection.inputs.push(...children);
       group.append(details);
     }
+    if (projectOptions) group.append(projectOptions);
     container.append(group);
   }
   if (available.includes('session_turn')) {
-    const history = agentImportChoice('agentImportSessions', selected?.has('session_turn') || false,
+    const history = agentImportChoice(msg('agentImportSessions'), selected?.has('session_turn') || false,
       agentImportTypesChanged);
     history.input.value = 'session_turn';
     selection.inputs.push(history.input);
@@ -3110,8 +3240,10 @@ function updateAgentImportControls() {
     || !selectedAgentImportTypes(selection).includes('profile');
   const primary = agentImportPrimaryAction(selection);
   setText(submit, msg(primary));
+  const roots = selection?.rootInputs || [];
+  const noSource = roots.length > 0 && !roots.some(input => input.checked);
   submit.disabled = loading || primary === 'agentImportRunning' || (running && primary !== 'agentImportDone')
-    || (primary === 'agentImportPreview' && !selection?.inputs.some(input => input.checked));
+    || (primary === 'agentImportPreview' && (noSource || !selection?.inputs.some(input => input.checked)));
   for (const input of types.querySelectorAll('input')) {
     input.disabled = running || loading;
   }
@@ -3135,6 +3267,9 @@ async function showAgentImport(client, name) {
 }
 
 async function loadAgentImportOptions(selection, selected) {
+  const previous = selection.rootInputs?.length
+    ? new Set(selection.rootInputs.filter(input => input.checked).map(input => input.value)) : null;
+  selection.rootInputs = [];
   selection.sending = true;
   selection.optionsFailed = false;
   selection.options = null;
@@ -3152,11 +3287,8 @@ async function loadAgentImportOptions(selection, selected) {
       if (selection.host === 'dsh') {
         $('agent-import-sources').append(node('p', msg('agentImportDshShared'), 'muted'));
       }
-      $('agent-import-sources').append(node('p', msg('agentImportSources'), 'muted'));
-      for (const root of data.roots) {
-        $('agent-import-sources').append(node('p', root, 'agent-consent-meta'));
-      }
-      renderAgentImportTypes(selection, selected);
+      const projectOptions = renderAgentImportSources(selection, previous);
+      renderAgentImportTypes(selection, selected, projectOptions);
     }
     setText($('agent-import-summary'), selection.inputs.length ? '' : msg('agentImportNoSource'));
     showImportEgress(data.egress || []);
@@ -3201,8 +3333,10 @@ async function runAgentImport(reextract = null) {
   if (plan) renderAgents();
   try {
     if (!plan) {
+      const rootIds = selection.rootInputs.filter(input => input.checked).map(input => input.value);
       const result = await request('agent_import', {
         action: 'preview', install_id: selection.target, source_id: selection.options.source_id,
+        ...(!retry && selection.rootInputs.length ? {root_ids: rootIds} : {}),
         ...(retry ? {retry_job_id: selection.job.job_id} : reextract ? {reextract} : {types: selected}),
       });
       if (agentImportSelection !== selection) return;
@@ -3501,7 +3635,9 @@ function invalidateSemanticSearch() {
 $('search-source').onchange = $('top-k').oninput = invalidateSemanticSearch;
 $('memory-filter').oninput=()=>{clearTimeout(filterTimer);if(memoryView==='video'){filterTimer=setTimeout(()=>notifyMemoryView(),250);return;}if(searchMode==='text')filterTimer=setTimeout(()=>loadMemories(true),250);else invalidateSemanticSearch();};
 $('reset-filters').onclick=async()=>{clearTimeout(filterTimer);for(const id of ['source','agent','project','tier','memory-class'])$(id).value='*';$('experience-category').value='*';$('lifecycle').value='active';$('memory-filter').value='';notice('');if(memoryView==='video'){notifyMemoryView();return;}await loadMemories(true);};
-$('previous').onclick=()=>{offset=Math.max(0,offset-pageSize);return loadMemories();};$('next').onclick=()=>{offset+=pageSize;return loadMemories();};
+$('previous').onclick=()=>loadMemories(false,'before');
+$('next').onclick=()=>loadMemories(false,'after');
+$('page-start').onclick=()=>loadMemories(true);
 $('open-add').onclick=openAdd;$('close-sources').onclick=()=>$('sources-dialog').close();
 $('close-memory-guide').onclick=()=>$('memory-guide').close();
 for(const id of ['close-memory-dialog','cancel-memory-dialog'])$(id).onclick=()=>{if(!mutationBusy)$('memory-dialog').close();};

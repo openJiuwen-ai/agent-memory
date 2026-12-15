@@ -19,6 +19,7 @@
 
 Portal 入口确定手动新增的范围和来源。实际写入由 `MemoryAPI.add` 执行授权。
 
+个人列表的可选 `page_anchor` 只传给聚合层定位，不能用于选择授权范围、身份或放宽作者过滤。
 个人列表的来源、Agent、文档项目、认知层级、记忆分类、生命周期及正文／标签子串筛选委托控制层在完整
 授权集合上执行后分页；过滤字段不改变授权。来源优先读 source_app，并可对历史记录从
 continuity_connector、author_agent 或 author_principal 的安装身份做兼容解析，不依赖
@@ -46,6 +47,9 @@ HTTP 和 SDK 使用 `open_config_overlay` 定位配置库。文件路径由可�
 
 USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐个 WRITE 鉴权后
 注入内部 `_authorized_profile_scopes`；外部传入该键时拒绝，边界以 S02 为准。
+
+
+共享文档删除通过内部查询端口的 `body_contains` 按实际 Markdown 块筛选候选路径，接口层不读取原始文件。跨行正文不得拆成索引行拼接判断；最终定位仍由存储写窗口复核。
 
 ## 模块地图
 

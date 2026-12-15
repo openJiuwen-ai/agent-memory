@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from jiuwen_memory_entry.local.home import MemoryHome, _write_private
-from jiuwen_memory_entry.local.hosts.registry import HOSTS
+from jiuwen_memory_entry.local.hosts.registry import HOSTS, workbuddy_import_projects
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
     STATE_DISCONNECTED,
@@ -122,6 +122,7 @@ class ImportSources:
     roots: tuple[str, ...] = ()
     types: tuple[str, ...] = ()
     dsh_profiles: tuple[str, ...] = ()
+    workbuddy_projects: tuple[str, ...] = ()
 
     def dsh_owner(self, home, install, installation_active) -> str:
         """Choose a live source using the credentials of the calling Portal."""
@@ -135,7 +136,9 @@ class ImportSources:
         return targets.get(install.install_id, "")
 
 
-def import_sources(install: Installation, report: ScanReport) -> ImportSources:
+def import_sources(
+    install: Installation, report: ScanReport, *, max_entries: int = ScanGrant.max_entries,
+) -> ImportSources:
     """Resolve one official source for a connected client in the current host environment."""
     found = [result for result in report.results if result.state == "found"]
     matches = [result for result in found if _same_instance(install, result)]
@@ -155,7 +158,13 @@ def import_sources(install: Installation, report: ScanReport) -> ImportSources:
                 matches.append(result)
     if len(matches) != 1:
         return ImportSources()
-    return ImportSources(matches[0].memory_roots, matches[0].importable, tuple(profiles))
+    match = matches[0]
+    projects = ()
+    # Discover optional workspaces in the probe's environment, outside the default grant.
+    if install.host == "workbuddy" and match.memory_roots and match.importable:
+        if match.instance.get("edition") == "community":
+            projects = workbuddy_import_projects(Path(match.memory_roots[0]), max_entries)
+    return ImportSources(match.memory_roots, match.importable, tuple(profiles), projects)
 
 
 def client_cards(

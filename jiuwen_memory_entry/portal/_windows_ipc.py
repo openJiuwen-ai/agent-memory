@@ -159,36 +159,58 @@ def _is_private_descriptor(descriptor, owner):
     if (
         descriptor.GetSecurityDescriptorOwner() != owner
         or acl is None
-        or acl.GetAceCount() != 1
+        or acl.GetAceCount() < 1
     ):
         return False
     control, _ = descriptor.GetSecurityDescriptorControl()
     if not control & win32security.SE_DACL_PROTECTED:
         return False
-    return _private_ace(acl.GetAce(0), owner)
+    directory_rights = 0
+    object_inherit_rights = 0
+    container_inherit_rights = 0
+    for index in range(acl.GetAceCount()):
+        parsed = _private_ace(acl.GetAce(index), owner)
+        if parsed is None:
+            return False
+        access_mask, ace_flags = parsed
+        if not ace_flags & win32security.INHERIT_ONLY_ACE:
+            directory_rights |= access_mask
+        if ace_flags & win32security.OBJECT_INHERIT_ACE:
+            object_inherit_rights |= access_mask
+        if ace_flags & win32security.CONTAINER_INHERIT_ACE:
+            container_inherit_rights |= access_mask
+    required = ntsecuritycon.FILE_ALL_ACCESS
+    return (
+        directory_rights & required == required
+        and object_inherit_rights & required == required
+        and container_inherit_rights & required == required
+    )
 
 
 def _private_ace(ace, owner):
     try:
         # Standard pywin32 ACE shape: ((ace_type, flags), access_mask, trustee).
         if len(ace) != 3:
-            return False
+            return None
         header, access_mask, trustee = ace
         if not isinstance(header, tuple) or len(header) != 2:
-            return False
+            return None
         ace_type, ace_flags = header
         mapped_mask = win32security.MapGenericMask(
             int(access_mask), _FILE_GENERIC_MAPPING,
         )
     except (IndexError, TypeError, ValueError, OverflowError):
-        return False
-    if (
-        ace_type != win32security.ACCESS_ALLOWED_ACE_TYPE
-        or trustee != owner
-        or ace_flags != _DIRECTORY_INHERIT_FLAGS
-    ):
-        return False
-    return mapped_mask & ntsecuritycon.FILE_ALL_ACCESS == ntsecuritycon.FILE_ALL_ACCESS
+        return None
+    allowed_flags = _DIRECTORY_INHERIT_FLAGS | win32security.INHERIT_ONLY_ACE
+    if ace_type != win32security.ACCESS_ALLOWED_ACE_TYPE:
+        return None
+    if trustee != owner:
+        return None
+    if not isinstance(ace_flags, int):
+        return None
+    if ace_flags & ~allowed_flags:
+        return None
+    return mapped_mask, ace_flags
 
 
 def open_lock(path):

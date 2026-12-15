@@ -326,7 +326,7 @@ def run_action(
         if install is None or install.state != STATE_CONNECTED:
             return {"roots": [], "types": []}
         report = probe_all(replace(grant, allowed=True))
-        return asdict(import_sources(install, report))
+        return asdict(import_sources(install, report, max_entries=grant.max_entries))
     if action in {"disconnect", "verify"}:
         return _manage_install(home, action, target, http)
     if action == "enable":

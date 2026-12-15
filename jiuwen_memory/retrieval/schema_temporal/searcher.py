@@ -12,6 +12,7 @@ from datetime import datetime
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.plaintext import PlaintextDataError
 from jiuwen_memory.common.reranker.base import Reranker
+from jiuwen_memory.common.time_utils import local_calendar_boundary
 from jiuwen_memory.common.type_def import (
     ChannelError,
     FilterExpr,
@@ -25,6 +26,7 @@ from jiuwen_memory.storage.vector import VectorStore
 
 from .formatter import SchemaTemporalFormatter
 from .model import (
+    EventTimePrecision,
     SchemaShrinkDiagnostics,
     SchemaTemporalQuery,
     SchemaTemporalResult,
@@ -34,6 +36,7 @@ from .query import resolve_temporal_query
 from .reader import PropertyIdLookup, PropertyIdLookupBatch, SchemaTemporalReader
 from .recall import SchemaDualPathRecaller, SchemaPropertyRecallHit
 from .shrink import SchemaTemporalShrinker
+from .time_extractor import TemporalIntentSource
 
 logger = get_logger(__name__)
 
@@ -243,6 +246,8 @@ class SchemaTemporalSearcher:
             full_entities,
             extension_step=self._extension_step,
         )
+        if plan.source is TemporalIntentSource.RULE:
+            result.entities = [_calendar_view(entity) for entity in result.entities]
         result = _apply_event_filter(result, plan.query)
         _synchronize_direct_diagnostics(result, direct_ids, direct_scores, neighbor_ids)
         final_reranked, final_error = self._rerank_final_entities(result, parsed)
@@ -480,6 +485,27 @@ def _extend_same_property_timelines(
                     target.add(neighbour)
                     added.add(neighbour.unit_id)
     return added
+
+
+def _period_boundary(value: datetime | None) -> datetime | None:
+    """Only reinterpret canonical UTC period labels, preserving explicit instants."""
+    if value is None or value.day != 1 or value.time() != datetime.min.time():
+        return value
+    return local_calendar_boundary(value)
+
+
+def _calendar_view(entity: TemporalEntity) -> TemporalEntity:
+    """Read stored month/year labels on the same calendar as the inferred query."""
+    view = entity.copy()
+    for timeline in view.properties.values():
+        for index, entry in enumerate(timeline):
+            if entry.event_precision in {EventTimePrecision.MONTH, EventTimePrecision.YEAR}:
+                timeline[index] = replace(
+                    entry,
+                    event_start=_period_boundary(entry.event_start),
+                    event_end=_period_boundary(entry.event_end),
+                )
+    return view
 
 
 def _apply_event_filter(

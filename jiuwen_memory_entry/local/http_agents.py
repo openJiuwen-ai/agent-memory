@@ -112,8 +112,8 @@ class HttpAgentTarget:
         from jiuwen_memory_entry.local.portal_catalog import import_sources
         from jiuwen_memory_entry.local.scan import load_scan_grant, probe_all
 
-        scan = probe_all(replace(load_scan_grant(home), allowed=True))
-        return import_sources(install, scan)
+        grant = replace(load_scan_grant(home), allowed=True)
+        return import_sources(install, probe_all(grant), max_entries=grant.max_entries)
 
     @staticmethod
     def prepare_home(home: MemoryHome) -> None:

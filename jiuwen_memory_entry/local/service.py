@@ -472,12 +472,14 @@ class _LocalHttpServer(HttpServer):
         project, install_id, spec = self.scene_install(security, collective=True)
         request = payload if isinstance(payload, dict) else {}
         scope = request.get("scope")
-        if verb in ("search", "read_md_file", "edit_md_file"):
+        if verb in ("search", "read_md_file", "edit_md_file", "delete_md_file"):
             context = request.get("context")
             scope = context.get("scope") if isinstance(context, dict) else None
         actor = security.auth.actor
         if (
-            verb not in ("add", "batch_add", "search", "read_md_file", "edit_md_file")
+            verb not in (
+                "add", "batch_add", "search", "read_md_file", "edit_md_file", "delete_md_file",
+            )
             or not isinstance(scope, dict)
             or (scope.get("org"), scope.get("space")) != (actor.org, project)
         ):
@@ -1734,11 +1736,11 @@ class _LocalAgentImportTarget:
             return ImportSources()
         roots, types = result.get("roots"), result.get("types")
         profiles = result.get("dsh_profiles", [])
-        if not isinstance(roots, list) or not isinstance(types, list):
-            return ImportSources()
-        if not isinstance(profiles, list) or not all(isinstance(p, str) for p in profiles):
-            return ImportSources()
-        return ImportSources(tuple(roots), tuple(types), tuple(profiles))
+        projects = result.get("workbuddy_projects", [])
+        for values in (roots, types, profiles, projects):
+            if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+                return ImportSources()
+        return ImportSources(tuple(roots), tuple(types), tuple(profiles), tuple(projects))
 
 
 @dataclass(frozen=True)

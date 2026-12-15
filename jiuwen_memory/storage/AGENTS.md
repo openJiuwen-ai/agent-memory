@@ -1,5 +1,7 @@
 # Agent Memory Storage（存储层）
 
+`delete_md_file` 仅删除可在授权 Scope 内定位到 active shadow 的完整块；按 ID 删除时用标题消除重复正文歧义，无法唯一定位则拒绝。多行块清理其全部关联单元。
+
 **规约文档**：[S06-storage.md](../../docs/specs/S06-storage.md)
 
 > 本文档只记录相对稳定的模块本地规约（职责边界、行为铁律、本地约束）。特性设计与方案取舍记录在 `docs/features/` 下。
@@ -11,6 +13,9 @@
 命名数据面，二者是同层级的受管成员（同构的 `xxx(name)` / `has_xxx(name)` 入口）。
 底层 Store 统一 CRUD 动词（insert/delete/update/get）和检索型 `search`。
 **scope 隔离是存储层的原生职责**（ENTITY 端口自 F09 起同样以 `Scope` 为首参，见铁律 1）。
+
+
+文档读取的内部 `body_contains` 选择器先按真实 Markdown 块的完整正文子串筛选，再反查作用域内的逐行索引；不能与 `line_range` 同用。共享删除以此定位文件，并在写窗口重新验证块及索引归属。
 
 ## 模块地图
 

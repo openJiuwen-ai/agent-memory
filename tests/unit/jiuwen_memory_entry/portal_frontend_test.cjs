@@ -151,6 +151,71 @@ function setup(handler, listHandler, {
     dispatchWindow: name => windowEvents[name]?.(), get reloads() { return reloads; }};
 }
 
+async function memoryPagesFollowVisibleEdgesDuringImports() {
+  const calls = [];
+  const scope = {org:'o',space:'s',user:'u',agent:'agent',session:'chat'};
+  const records = Array.from({length:43}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'), scope, lifecycle:'active', tags:[],
+  }));
+  let fail = null;
+  const page = setup(async () => response({}), async body => {
+    if(body.include_lifecycle_counts)return response({items:[], count:0, sources:[], lifecycle_counts:{}});
+    calls.push(body);
+    if(fail)return response(fail,false,409);
+    const {limit,page_anchor:anchor}=body;
+    assert.equal(body.offset,0);
+    assert.equal(body.lifecycle,'active');
+    if(anchor)assert.equal(body.snapshot,undefined);
+    else assert.equal(body.snapshot,null);
+    const at=key=>records.findIndex(record=>record.id===key[5]);
+    const end=anchor?.before?at(anchor.before):records.length;
+    const start=anchor?.after?at(anchor.after)+1:anchor?.before?Math.max(0,end-limit):0;
+    return response({items:records.slice(start,Math.min(end,start+limit)),count:records.length,
+      offset:start,snapshot:String(records.length),sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get=page.get;
+  const click=id=>get(id).onclick();
+  const key=id=>['o','s','u','agent','chat',id];
+  const insert=id=>records.unshift({...records[0],id});
+  insert('!1');
+  await click('next');
+  assert.deepEqual(calls.at(-1).page_anchor,{after:key('019')});
+  assert.equal(get('page-info').textContent,'22–41 / 44');
+  assert.equal(get('page-update').hidden,false);
+  assert.equal(get('notice').textContent,'');
+  insert('!0');
+  await click('next');
+  assert.deepEqual(calls.at(-1).page_anchor,{after:key('039')});
+  assert.equal(get('page-info').textContent,'43–45 / 45');
+  assert.equal(get('next').disabled,true);
+  await click('previous');
+  assert.deepEqual(calls.at(-1).page_anchor,{before:key('040')});
+  assert.equal(get('page-update').hidden,true);
+  await click('previous');
+  await click('previous');
+  assert.equal(get('page-info').textContent,'1–2 / 45');
+  assert.equal(get('previous').disabled,true);
+  assert.equal(get('next').disabled,false);
+  insert('!!');
+  await click('next');
+  await click('page-start');
+  assert.equal(calls.at(-1).page_anchor,undefined);
+  assert.equal(get('page-info').textContent,'1–20 / 46');
+  assert.equal(get('page-update').hidden,true);
+  fail={error:'ConflictError',message:'resource conflict'};
+  await click('next');
+  assert.match(get('memory-list').textContent,/暂时无法获取完整/);
+  assert.equal(get('notice').textContent,'');
+  fail={error:'RelocationInProgressError',message:'memory relocation in progress'};
+  await get('memory-list').children[0].children[2].onclick();
+  assert.match(get('memory-list').textContent,/memory relocation in progress/);
+  fail=null;
+  await get('memory-list').children[0].children[2].onclick();
+  assert.equal(get('memory-pager').hidden,false);
+  assert.equal(get('notice').textContent,'');
+}
+
 async function taskMemoryKeepsSourceAndOpeningConsistent() {
   const calls = [];
   const history = {state:null,replaceState(state){this.state=state;}};
@@ -2099,6 +2164,119 @@ async function agentImportRetryConflictReturnsToSelection(conflictAt) {
   assert.doesNotMatch(details.textContent, /重试失败项/);
 }
 
+async function workBuddySelectsProjectRootsBeforePreview() {
+  const client = {host:'workbuddy', variant:'community', status:'connected', found:true, target:'wb'};
+  const requests = [];
+  const roots = [
+    {id:'personal', path:'user', project:false},
+    {id:'project', path:'WorkBuddy/demo/.workbuddy/memory', project:true},
+    {id:'other', path:'D:\\projects\\example\\.workbuddy\\memory', project:true},
+  ];
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') {
+      return response({
+        availability:'ready', clients:[client], scanned:true, busy:false, issues:[], history_import:true,
+      });
+    }
+    assert.equal(verb, 'agent_import');
+    if (body.action === 'options') return response({
+      roots:['user'], types:['fact', 'profile', 'daily_log'], source_id:'inventory',
+      root_choices:roots,
+    });
+    assert.equal(body.action, 'preview');
+    requests.push(body);
+    return response({added:2, updated:0, plan_id:'pending', egress:[]});
+  });
+  await page.run("switchTab('agents')");
+  await page.run("showAgentImport({host:'workbuddy',target:'wb'}, 'WorkBuddy')");
+  const sources = page.get('agent-import-sources');
+  assert.equal(sources.querySelectorAll('input').length, 0);
+  assert.equal(sources.textContent, '来源路径user · 另有 2 个项目');
+  const types = page.get('agent-import-types');
+  const [master, content, projects] = types.children[0].children;
+  assert.equal(master.textContent, '导入已有记忆');
+  assert.equal(content.children[0].textContent, '选择导入内容');
+  assert.equal(projects.tag, 'details');
+  assert.ok(!projects.open);
+  assert.equal(projects.querySelectorAll('input').length, 0);
+  const [summary] = projects.children;
+  assert.equal(summary.textContent, '包含项目记忆（已选 2/2）');
+  const submit = page.get('submit-agent-import');
+  await submit.onclick();
+  assert.deepEqual(requests[0].root_ids, ['personal', 'project', 'other']);
+  assert.equal(submit.textContent, '确认导入');
+  projects.open = true;
+  projects.ontoggle();
+  const [userLabel, search, allLabel, list, empty] = projects.children[1].children;
+  assert.deepEqual(list.children.map(item => item.textContent), ['demo', 'example']);
+  assert.equal(list.children[1].title, roots[2].path);
+  const user = userLabel.querySelector('input');
+  const all = allLabel.querySelector('input');
+  const [project, other] = list.querySelectorAll('input');
+  assert.ok(user.checked && all.checked && project.checked && other.checked);
+  search.value = 'DEMO';
+  search.oninput();
+  assert.equal(submit.textContent, '确认导入');
+  assert.equal(allLabel.textContent, '全选搜索结果');
+  assert.deepEqual(list.children.map(item => item.hidden), [false, true]);
+  all.checked = false;
+  all.onchange();
+  assert.equal(summary.textContent, '包含项目记忆（已选 1/2）');
+  assert.ok(!project.checked && other.checked);
+  assert.equal(sources.children[1].title, 'user\n' + roots[2].path);
+  assert.equal(submit.textContent, '授权读取并预览');
+  await submit.onclick();
+  assert.deepEqual(requests[1].root_ids, ['personal', 'other']);
+  assert.ok(!JSON.stringify(requests[1]).includes('example'));
+  user.checked = false;
+  user.onchange();
+  assert.doesNotMatch(sources.textContent, /user/);
+  projects.open = false;
+  await submit.onclick();
+  assert.deepEqual(requests[2].root_ids, ['other']);
+  projects.open = true;
+  search.value = 'not-found';
+  search.oninput();
+  assert.ok(!empty.hidden && allLabel.hidden);
+  search.value = 'WorkBuddy/';
+  search.oninput();
+  all.checked = true;
+  all.onchange();
+  assert.ok(project.checked && other.checked);
+  search.value = '';
+  search.oninput();
+  assert.ok(all.checked && empty.hidden);
+  other.checked = false;
+  other.onchange();
+  assert.ok(all.indeterminate);
+  all.checked = false;
+  all.onchange();
+  assert.equal(submit.disabled, true);
+  assert.match(sources.textContent, /请选择用户记忆/);
+  page.get('agent-import-dialog').close();
+  roots.pop();
+  await page.run("showAgentImport({host:'workbuddy',target:'wb'}, 'WorkBuddy')");
+  const single = types.children[0].children[2];
+  assert.ok(!single.open);
+  assert.equal(single.textContent, '包含项目记忆（已选 1/1）');
+  single.open = true;
+  single.ontoggle();
+  const singleInputs = single.querySelectorAll('input');
+  assert.equal(singleInputs.length, 3);
+  assert.ok(singleInputs.every(input => input.type === 'checkbox' && input.checked));
+  singleInputs[0].checked = false;
+  singleInputs[0].onchange();
+  await submit.onclick();
+  assert.deepEqual(requests[3].root_ids, ['project']);
+  page.get('agent-import-dialog').close();
+  roots.splice(1);
+  await page.run("showAgentImport({host:'workbuddy',target:'wb'}, 'WorkBuddy')");
+  assert.equal(types.children[0].children.length, 2);
+  assert.equal(sources.textContent, '来源路径user');
+  await submit.onclick();
+  assert.ok(!('root_ids' in requests[4]));
+}
+
 async function agentImportGroupsExistingMemoryTypesUnderDetails() {
   const clients = [
     {host:'workbuddy', variant:'enterprise', status:'connected', found:true, target:'workbuddy'},
@@ -2285,6 +2463,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
 }
 
 (async () => {
+  await memoryPagesFollowVisibleEdgesDuringImports();
   await dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard();
   await experienceTabHandlesBootstrapFailure();
   await experiencesUseReadOnlyDetailAndBoundSession();
@@ -2301,6 +2480,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await agentImportClearsStalePreviewsAndConfirmsSavedReextraction();
   for (const action of ['preview', 'apply']) await agentImportRetryConflictReturnsToSelection(action);
   await agentImportGroupsExistingMemoryTypesUnderDetails();
+  await workBuddySelectsProjectRootsBeforePreview();
   await agentImportDisablesAllCardsWhileAnotherImportRuns();
   await agentImportKeepsShowingDshProgressAfterClosingDialog(false);
   await agentImportKeepsShowingDshProgressAfterClosingDialog(true);

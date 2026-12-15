@@ -884,7 +884,7 @@ class QueryOpsMixin:
             valid_selection = isinstance(selection, dict) and selection.keys() <= {
                 "source", "agent", "project", "query", "tier", "memory_class", "memory_type",
                 "lifecycle",
-                "snapshot", "include_lifecycle_counts", "overview_timezone",
+                "snapshot", "page_anchor", "include_lifecycle_counts", "overview_timezone",
                 "collective_destination", "team_label",
                 "space",
             }

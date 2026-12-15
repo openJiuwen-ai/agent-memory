@@ -116,7 +116,7 @@ def test_simple_ingestor_extracts_event_time_from_content() -> None:
         [_text_payload("2026年6月8日我和小王去了湘菜馆吃饭")]
     )
 
-    assert units[0].temporal.t_event == datetime(2026, 6, 8, tzinfo=UTC)
+    assert units[0].temporal.t_event == datetime(2026, 6, 8).astimezone(UTC)
 
 
 def test_simple_ingestor_event_time_infers_year_from_ingest_time() -> None:
@@ -126,8 +126,9 @@ def test_simple_ingestor_event_time_infers_year_from_ingest_time() -> None:
 
     t_event = units[0].temporal.t_event
     assert t_event is not None
-    assert (t_event.year, t_event.month, t_event.day) == (
-        datetime.now(UTC).year,
+    local_event = t_event.astimezone()
+    assert (local_event.year, local_event.month, local_event.day) == (
+        datetime.now(UTC).astimezone().year,
         6,
         8,
     )

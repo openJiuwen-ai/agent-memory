@@ -28,6 +28,17 @@ def segments(count):
 def test_out_of_order_workers_are_bounded_and_context_is_preserved():
     second_done = Event()
     window_full = Event()
+    sixth_requested = Event()
+
+    class Clips(list):
+        """Observe prefetch before a scheduled clip can reach a worker."""
+
+        def __iter__(self):
+            for clip in super().__iter__():
+                if clip["segment_id"] == 6:
+                    sixth_requested.set()
+                yield clip
+
     identity = ContextVar("test_video_identity", default=None)
     token = identity.set("alice")
     calls = []
@@ -37,22 +48,26 @@ def test_out_of_order_workers_are_bounded_and_context_is_preserved():
         assert identity.get() == "alice", "worker must inherit caller context"
         with lock:
             calls.append(tag)
+            # Either worker may start clip 5 before the other has recorded clip 4.
+            if len(calls) == 5:
+                window_full.set()
         if tag == "1":
             assert second_done.wait(3), "second clip must run before first completes"
         if tag == "2":
             second_done.set()
-        if tag == "5":
-            window_full.set()
         return tag
 
     pool = VideoPerceptionPool(2, perceive)
     try:
-        results = pool.ordered(segments(20))
+        results = pool.ordered(Clips(segments(20)))
         assert next(results)[1] == "1"
         assert window_full.wait(3), "visual workers must refill while event consumer is paused"
-        assert set(calls) == {"1", "2", "3", "4", "5"}, "lookahead must remain bounded"
+        with lock:
+            assert sorted(calls) == ["1", "2", "3", "4", "5"], "each initial clip must run once"
         # A dynamically requested split shares the pool, without changing commit order.
         assert pool.perceive(0, 15, "1_a") == "1_a"
+        # One consumed clip plus four pending clips fills the window for two workers.
+        assert not sixth_requested.is_set(), "lookahead must remain bounded"
         assert [result for _, result in results] == [str(i) for i in range(2, 21)]
     finally:
         pool.close()

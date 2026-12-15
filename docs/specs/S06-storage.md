@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-14 |
+| 最近一次修订日期 | 2026-12-15 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
 ## Markdown 块更新契约
@@ -1186,3 +1186,7 @@ Swarm 内置 SDK 的经验文档模式将可用技能直接写入宿主技能库
 媒体台账以事务更新，资源使用非阻塞跨进程租约。受管副本目录不得递归落入其他 Scope 的导入根；只能删除系统创建的受管副本，禁止删除调用方源文件。不确定提交须保守保留，不从“没有回执”推断“没有记忆”。
 
 本机视频资源台账使用WAL日志模式及15秒有界写锁等待，多线程/多进程写入仍由SQLite事务串行化，跨进程资源排他仍由资源租约保证。
+
+### 内部文档块筛选
+
+领域存储的 `read_md_file` 可接收内部关键字参数 `body_contains: str | None = None`。非 None 时仅返回实际 Markdown 单个块正文包含完整选择器的索引单元；不得将不同块的行拼接匹配。该参数不能与 `line_range` 同用，混用抛 `ValidationError`。仍执行读取授权、Scope、文档路径及生命周期过滤；共享删除的最终唯一性和归属在存储写窗口重新校验。普通读取默认行为不变，公开 MemoryAPI 不增加此参数。

@@ -1,10 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""记忆时间的公共解释规则：不依赖进程本地时区，不改写输入值。"""
+"""记忆时间的公共解释规则：公共转换与部署日历边界，不改写输入值。"""
 
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+import time
+from datetime import UTC, date, datetime, timedelta, timezone
 
 # 绝对日期共享规则：查询侧解析时间窗与写入侧抽取事件时间用同一份正则，
 # 保证同一自然年内、同一日期字符串在两侧解析到同一天——这是时间窗能命中的前提。
@@ -47,6 +48,35 @@ def as_utc(value: datetime) -> datetime:
     if value.utcoffset() is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def local_calendar_boundary(value: datetime) -> datetime:
+    """Interpret a wall-clock boundary in the deployment timezone and return its UTC instant."""
+    wall = value.replace(tzinfo=None)
+    try:
+        return wall.astimezone(UTC)
+    except (OSError, OverflowError, ValueError):
+        # Windows 本地时间函数无法处理部分 1970 年以前的时刻。
+        try:
+            return wall.replace(tzinfo=_standard_zone()).astimezone(UTC)
+        except OverflowError:
+            return wall.replace(tzinfo=UTC)
+
+
+def _standard_zone() -> timezone:
+    """平台无法提供历史偏移时，使用部署进程的标准时差。"""
+    return timezone(-timedelta(seconds=time.timezone))
+
+
+def local_calendar_date(value: datetime) -> date:
+    """Return the deployment date of an aware instant, including pre-epoch messages."""
+    try:
+        return value.astimezone().date()
+    except (OSError, OverflowError, ValueError):
+        try:
+            return value.astimezone(_standard_zone()).date()
+        except OverflowError:
+            return value.date()
 
 
 def epoch_ms(value: datetime) -> int:

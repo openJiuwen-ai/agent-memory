@@ -257,6 +257,11 @@ def test_domain_store_without_shard_support_rejects() -> None:
             raise NotImplementedError
 
         @staticmethod
+        def delete_md_file(scope, md_basename, old_text="", item_id="", *, project="",
+                           access=None, team="", profile_scopes=None):
+            raise NotImplementedError
+
+        @staticmethod
         def health() -> None:
             return None
 

@@ -19,6 +19,9 @@ AgentEngine / CloudEngine 共用 `doc_mode_support.edit_document`：普通编辑
 `DomainStore.edit_md_file` 原签名；仅 API 注入授权画像 Scope 集合时调用可选
 `edit_shared_profile` 契约，不自行枚举或扩大共享范围，具体边界见 S02 / S06。
 
+
+共享文档删除的候选查询经 `MemoryQueryService.read_md_file` 和 Engine 透传内部 `body_contains` 至领域存储，控制层不按索引行重建 Markdown 块。普通读取不启用该过滤。
+
 ## 模块地图
 
 InMemoryEngine 限定个人对话入口。GroupedWriteMixin 消费原有分类或抽取请求返回的动作，
@@ -35,6 +38,8 @@ InMemoryEngine 限定个人对话入口。GroupedWriteMixin 消费原有分类�
 个人聚合辅助 `application/personal_memory.py` 在授权回调返回的完整条目集合上筛选来源、
 Agent、文档项目、生命周期、认知层级、记忆分类及正文／标签，再计算 count、snapshot 和分页；
 来源／Agent／项目／记忆分类选项仍来自过滤前的授权集合。不接收或构造客户端身份。
+默认分页校验 snapshot。可选边界分页在同一筛选结果中按完整 Scope 和记录 ID 定位，
+返回实际 offset，禁止与非零请求 offset 或 snapshot 混用。
 个人检索按复核后的轮取顺序解释入选名次，不能跨范围比较得分。
 
 | 文件 | 职责 |

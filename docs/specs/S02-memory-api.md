@@ -111,7 +111,7 @@ MemoryAPI 方法及 HTTP/CLI/MCP 请求契约不变。
 默认个人视图复用这两个公开方法，个人模式需显式启用：
 
 - `list` 通过 `extensions={"personal": {...}}` 传列表筛选条件及可选的
-  `snapshot`、`include_lifecycle_counts`、`overview_timezone`，省略 `scope`。个人模式使用
+  `snapshot`、`page_anchor`、`include_lifecycle_counts`、`overview_timezone`，省略 `scope`。个人模式使用
   `personal` 中的筛选条件，不与普通 `filters`、`memory_types` 或其他扩展混用。
   MCP 的 `memory_list` 遵循同一规则。按指定范围查询时仍需提供 `scope`。
 - `search` 在 `context.extensions` 传 `{"personal": {"source": "应用标识"}}`，
@@ -149,8 +149,18 @@ Portal 可以用 project-only Scope 打开共享视图：入口校验通过后�
 
 列表按 Scope 和记录 ID 固定排序。默认模式对每个候选范围执行一次授权读取，
 跳过范围级拒绝，不在读取记录后吞掉鉴权或存储错误。跨 Scope 没有全局事务快照。聚合上限为10000条，超过则返回容量错误，不静默截断。
-后续页必须携带第一次读取的 snapshot；成员或来源变化时返回冲突，要求重新分页。
+默认按偏移量分页。非零 offset 必须携带第一次读取的 snapshot，成员或来源变化时返回冲突，要求重新分页。
 snapshot 检查成员和来源，不冻结正文，详情仍需重新读取。
+
+交互式浏览可改用 `extensions.personal.page_anchor` 读取最新列表中相邻的记录。
+此时请求 offset 必须为 0，snapshot 省略或为 null。锚点只接受 `{"after": key}` 或
+`{"before": key}`，其中 key 为按顺序排列的六个字符串
+`[org, space, user, agent, session, unit_id]`，最后一项非空。锚点只提供排序位置，
+不参与身份、范围发现或授权。按当前授权和全部筛选条件计算结果后，取严格晚于边界的前
+limit 条，或严格早于边界的最后 limit 条，均按原顺序返回。边界记录可已移除。
+指定方向已经没有记录时，向后翻返回当前末尾至多 limit 条，向前翻返回当前开头至多
+limit 条。空列表返回空页。每次重新计算 count 和 snapshot，已浏览区间内新增的记录
+需往回翻或刷新查看。需要检测整批结果一致性的调用方继续使用默认快照分页。
 
 ### 列表筛选与选项
 
@@ -173,7 +183,8 @@ snapshot 检查成员和来源，不冻结正文，详情仍需重新读取。
 MemoryTier 完整枚举为 working、core、episodic、semantic、procedural、archival。
 记忆分类为独立字符串，支持自定义类别；tier=archival 与 lifecycle=archived 是不同维度。
 
-PersonalPage 返回 items、count、snapshot、sources、agents、projects、memory_classes。
+PersonalPage 返回 items、count、snapshot、sources、agents、projects、memory_classes 和
+从零开始的 offset。页尾位置由 offset 加 items 的实际长度得到。
 传 `include_lifecycle_counts=true` 时，`lifecycle_counts` 返回应用其他筛选条件之后、
 应用状态条件之前的各状态计数。
 agents 在 Python 接口中是一组 `(id, label)` 元组，HTTP 返回对应的二元素数组。
@@ -309,10 +320,14 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
-| `options` | 无 | `source_id`、可读取的 `roots` 和 `types`、数据去向 `egress`、最近一次 `job`。DSH 有可用来源时另返回实时解析的 `import_target`，`source_id` 和 `job` 均对应此安装 |
-| `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一 | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation` |
+| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`。DSH 有可用来源时另返回实时解析的 `import_target`，`source_id` 和 `job` 均对应此安装 |
+| `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation` |
 | `apply` | `plan_id` | `job`；重复确认返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前安装最近一次任务 |
+
+WorkBuddy 的 `options.types` 支持 `fact`（长期事实与经验）、`profile`（用户画像）和 `daily_log`（记忆日志）。长期记忆文件归入 `fact`，本地画像和已识别的画像缓存仅在选择 `profile` 后读取。历史会话不在该来源的导入范围内。
+
+WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 和项目标记 `project`。服务端按当前安装生成候选，`source_id` 覆盖整个候选集。预览只接受当前集合中非空、不重复的 ID 列表，不接受客户端路径。省略 `root_ids` 沿用原扫描范围 `roots`，不会附加新发现的工作区。候选集变化后使用旧 `source_id` 预览，或确认时已选来源失效，均返回 409。重试沿用原授权范围，不能另传 `root_ids`。
 
 预览计划有有效期，只可用于原安装、授权与写入范围。预览不保存或变更授权。`apply` 校验
 安装身份、数据去向和可用的私有导入目录后，保存按来源安装、目标安装与完整目标 Scope
@@ -798,6 +813,7 @@ HTTP 与本地 CLI 保留 OpenAI SDK `RateLimitError` 类型，错误体的 `err
 | 数据面 | `evolve` | 原有四种演进与 dreaming | [evolve](#evolve) | F01、F02 |
 | 数据面（文档模式，经 Engine 窄端口） | `read_md_file` | 已实现；仅文档模式可用 | [read_md_file](#read_md_file) | F08 |
 | 数据面（文档模式） | `edit_md_file` | 已实现；仅文档模式可用 | [edit_md_file](#edit_md_file) | F08 |
+| 数据面（文档模式） | `delete_md_file` | 已实现；仅文档模式可用 | [delete_md_file](#delete_md_file) | F08 |
 | 任务面（委托 Scheduler / IngestJobController） | `job_status` | 已实现 | [job_status](#job_status) | F01 |
 | 任务面 | `job_cancel` | 已实现 | [job_cancel](#job_cancel) | F01 |
 | 治理面（委托 Governor） | `inspect` | 已实现 | [inspect](#inspect) | F01 |
@@ -1453,6 +1469,23 @@ def edit_md_file(
 与 `update` 的差别：`update` 按 `unit_id` 做 SUPERSEDE/OVERWRITE（替换整个 unit.content）；本方法按文件内 `old_text` 做局部文本替换，保留文件其他部分。edit 走「继承式 SUPERSEDE」——新 unit 继承旧 unit 的元数据 + 新 id + `supersedes` 指向旧 id + 旧版标记 SUPERSEDED（F08 D4）。返回新 unit（旧版已失效，返回它会让调用方误用失效 id）。
 
 鉴权 `WRITE` 对 `context.scope` 单段（与 `add` 同口径——edit 本质是写入新记忆，语义对齐 `add` 而非 `update`，F08 D5 / R6）。写入前置状态校验经 `_ensure_space_writable`（与 `add` 同，装配空间级判定时由 `ENTRY_RULES` 登记 `edit_md_file` 触发 `_ensure_space_state_allows`）。返回前剥瞬态键。
+
+#### delete_md_file
+
+```python
+def delete_md_file(
+    context: Context,
+    md_filename: str,
+    old_text: str = "",
+    *,
+    security: RequestSecurityContext,
+    item_id: str = "",
+) -> list[str]: ...
+```
+
+删除 `md_filename` 中的一个完整记忆块（标题随块删除），返回被删除的 unit_id。`old_text` 须恰好出现在一个记忆块内：未命中抛 `NotFoundError`，命中多个块抛 `ValidationError`；同一文本出现在多条记忆中时，改用 `read_md_file` 返回的 `item_id` 指定要删除的那一条，并通过标题区分；仍无法唯一定位则拒绝。必须存在授权 Scope 内的 active shadow，否则抛 `NotFoundError`，不修改文件。多行块删除全部关联单元，其他块仍使用的单元保留。仅文档模式可用。
+
+与 `edit_md_file` 的差别：edit 是继承式 SUPERSEDE，旧块换成新块；本方法直接删除 md 块和对应的记忆单元，不保留继任版本，用于「忘记某条记忆」，且允许删到文件为空。鉴权 `DELETE` 对 `context.scope` 单段（与 `delete` 同口径），共享画像与群体文档对每个关联 scope 分别判权。
 
 ---
 
@@ -2456,3 +2489,5 @@ supports_video_ingest、prepare_video_ingest、原生受管准备和规约共同
 模型开关及弹窗保存协议见 S08，不增加 MemoryAPI 业务方法或改变既有摄入参数。
 
 视频资源文字或分类筛选最多复核1000个候选资源，项目/来源过滤先于此上限；超过返回413并要求缩小范围，不返回截断计数。普通无文字/分类列表仍仅物化当前页。列表/详情遇到关联记忆缺失时忽略该项，卡片保留且可遗忘；媒体访问仍要求全部关联记忆存在且有效，不因缺失放行；权限拒绝和后端故障不按缺失吞掉。媒体流开始后异常关闭连接，不再追加错误响应。
+
+`delete_md_file` 的跨行 old_text 选择器先按授权路径中实际 Markdown 块的完整正文子串匹配，再判断可见路径是否唯一；不同块中零散出现各行不算命中。存储写窗口再次按完整物理块校验；共享画像逐行索引不限制选择器必须在单个索引单元中。正文唯一时不因手工修改标题而拒绝，标题只用于重复正文消歧；工具仅传 item_id 同样有效。

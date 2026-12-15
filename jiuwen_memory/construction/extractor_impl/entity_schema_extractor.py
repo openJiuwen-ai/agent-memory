@@ -19,6 +19,7 @@ from typing import Any
 from jiuwen_memory.common._support import as_bool
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
 from jiuwen_memory.common.log import get_logger
+from jiuwen_memory.common.time_utils import local_calendar_boundary, local_calendar_date
 from jiuwen_memory.common.type_def import (
     ChatMessage,
     LifecycleState,
@@ -44,6 +45,7 @@ from jiuwen_memory.construction.extractor_impl.llm_extractor import (
     InvalidExtractionJSONError,
     _format_context_block,
 )
+from jiuwen_memory.construction.extractor_impl.observation_time import observation_date
 from jiuwen_memory.construction.message_role import (
     fence_role_content,
     filter_effective_units,
@@ -769,10 +771,10 @@ class EntitySchemaExtractor(Extractor):
             )
             if candidate.identity_kind:
                 metadata["schema_entity_identity_kind"] = candidate.identity_kind
-            metadata.update(_event_time_metadata(candidate.property_time))
+            event_time, event_metadata = _project_event_time(candidate.property_time)
+            metadata.update(event_metadata)
             # 重要度 F12：属性记忆是派生记忆，origin=inferred，重要度取 default 类别值（覆盖继承值）
             metadata.update(inferred_attribution(None, self._importance_category_map))
-            event_fields = _event_time_fields(candidate.property_time)
             result.append(
                 MemoryUnit(
                     id=str(uuid.uuid4()),
@@ -781,7 +783,7 @@ class EntitySchemaExtractor(Extractor):
                     segments=[Segment(content=property_content, source=primary.source)],
                     source_ref=primary.id,
                     temporal=Temporal(
-                        **event_fields,
+                        t_event=event_time,
                         t_ingest=now,
                         t_valid=now,
                         t_message=primary.temporal.t_message,
@@ -866,18 +868,16 @@ def _schema_property_names(
 
 def _dialogue_timestamp(units: list[MemoryUnit]) -> str:
     for unit in units:
-        observation_date = str(unit.system_metadata.get("observation_date") or "").strip()
-        if observation_date:
-            return observation_date
+        if str(unit.system_metadata.get("observation_date") or "").strip():
+            return observation_date(unit)
     for unit in units:
         if unit.temporal.t_message is not None:
-            return unit.temporal.t_message.isoformat()
-    # Compatibility for raw-message units written before Temporal.t_message existed.  Those units
-    # stored their message timestamp in t_event.
+            return observation_date(unit)
+    # Older raw messages stored the message timestamp in t_event.
     for unit in units:
         if unit.temporal.t_event is not None:
             return unit.temporal.t_event.isoformat()
-    return datetime.now(UTC).date().isoformat()
+    return local_calendar_date(datetime.now(UTC)).isoformat()
 
 
 def _format_source_messages(units: list[MemoryUnit]) -> str:
@@ -902,11 +902,9 @@ def _format_source_messages(units: list[MemoryUnit]) -> str:
 
 
 def _source_message_time_text(unit: MemoryUnit) -> str:
-    if unit.temporal.t_message is not None:
-        return unit.temporal.t_message.isoformat()
-    observation_date = str(unit.system_metadata.get("observation_date") or "").strip()
-    if observation_date:
-        return observation_date
+    explicit = str(unit.system_metadata.get("observation_date") or "").strip()
+    if explicit or unit.temporal.t_message is not None:
+        return observation_date(unit)
     if unit.temporal.t_event is not None:
         return unit.temporal.t_event.isoformat()
     return ""
@@ -916,15 +914,9 @@ def _source_message_datetime(
     unit: MemoryUnit,
     fallback_timestamp: str = "",
 ) -> datetime | None:
-    if unit.temporal.t_message is not None:
-        return unit.temporal.t_message
-    observation_date = str(unit.system_metadata.get("observation_date") or "").strip()
-    parsed = _parse_message_datetime(observation_date)
-    if parsed is not None:
-        return parsed
-    if unit.temporal.t_event is not None:
-        return unit.temporal.t_event
-    return _parse_message_datetime(fallback_timestamp)
+    # Interpret relative dates against the same calendar date shown to the model.
+    source_time = _parse_message_datetime(_source_message_time_text(unit))
+    return source_time or _parse_message_datetime(fallback_timestamp)
 
 
 def _parse_message_datetime(value: str) -> datetime | None:
@@ -1013,20 +1005,12 @@ def _normalize_property_source_ids(
     return source_ids
 
 
-def _event_time_fields(value: str) -> dict[str, Any]:
-    """Project complete day/datetime values into mem2.0's native ``Temporal.t_event``."""
-
-    text = str(value or "").strip()
-    event = _parse_complete_event_time(text)
-    return {"t_event": event} if event is not None else {}
-
-
-def _event_time_metadata(value: str) -> dict[str, str]:
-    """Represent event precision as scalar metadata and a half-open UTC interval."""
+def _project_event_time(value: str) -> tuple[datetime | None, dict[str, str]]:
+    """Derive the event instant and precision metadata from the same half-open interval."""
 
     text = str(value or "").strip()
     if not text:
-        return {}
+        return None, {}
     if re.fullmatch(r"\d{4}", text):
         start = datetime(int(text), 1, 1, tzinfo=UTC)
         end = start.replace(year=start.year + 1)
@@ -1035,7 +1019,7 @@ def _event_time_metadata(value: str) -> dict[str, str]:
         try:
             start = datetime.strptime(text, "%Y-%m").replace(tzinfo=UTC)
         except ValueError:
-            return {}
+            return None, {}
         end = (
             start.replace(year=start.year + 1, month=1)
             if start.month == 12
@@ -1045,11 +1029,15 @@ def _event_time_metadata(value: str) -> dict[str, str]:
     else:
         start = _parse_complete_event_time(text)
         if start is None:
-            return {}
+            return None, {}
         precision = "day" if len(text) == 10 else "datetime"
-        delta = timedelta(days=1) if precision == "day" else timedelta(microseconds=1)
-        end = start + delta
-    return {
+        if precision == "day":
+            end = local_calendar_boundary(start + timedelta(days=1))
+            start = local_calendar_boundary(start)
+        else:
+            end = start + timedelta(microseconds=1)
+    event = start if precision in {"day", "datetime"} else None
+    return event, {
         "schema_event_precision": precision,
         "schema_event_start": start.isoformat(),
         "schema_event_end": end.isoformat(),
