@@ -122,6 +122,14 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
 
 - **LoopRunner 显式释放**：持有者负责先完成业务任务收尾，再关闭 Runner；等待退出不能发生在所属线程内。关闭后不得通过查询或提交隐式重启线程。循环在工作线程内由标准库 `asyncio.Runner` 创建和释放，就绪信号覆盖初始化成功/失败；外层线程池上下文保证已进入的同步调用完成后线程才退出。
 
+- **run_coro_sync 桥接**：同步入口一律经它桥接协程，不再直接 `asyncio.run`。无活动
+  loop 时同线程走 `asyncio.run`（零额外线程）；活动 loop 时复制调用方 `contextvars`
+  上下文，在独立守护线程建一次性 loop 执行，调用线程阻塞等待，异常原样回传。不设
+  硬超时（写入途中取消会留半写状态）；协程依赖被占住的调用方 loop 时会互相等待，
+  异步宿主应改用协程入口或 `asyncio.to_thread`。`LoopRunner` 自有 loop 线程内改为
+  直接抛 `RuntimeError` 不桥接：那些 loop 是调度器/写入链路的后台宿主，阻塞它会与
+  需要提交回它的桥接协程双向死锁。
+
 1. **插件接口与实现严格分离**
    接口模块（`<plugin>/base.py`）定义抽象契约 + Producer 工厂类，零依赖实现。实现模块（`<plugin>/<plugin>_impl/*.py`）具体实现 + 尾部 `@XxxProducer.register("name")` 自注册。消费方只 import 接口层，不触达 `*_impl`。
    唯一例外是 `LockProvider`：`acquire`/`release`/`guard` 在接口层落实现，只抽象后端原语。重入记账与 guard 组合是契约级行为而非后端细节，下沉会在两个实现里分叉。新增组件不得援引此例外，除非同样能论证「行为属于契约本身」。
