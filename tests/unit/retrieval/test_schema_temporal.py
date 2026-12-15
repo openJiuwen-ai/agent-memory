@@ -6,7 +6,7 @@ import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from threading import Lock
 from time import perf_counter, sleep
 from types import SimpleNamespace
@@ -49,6 +49,7 @@ from jiuwen_memory.retrieval.schema_temporal import (
     SchemaTimeExtractor,
     TemporalEntityAssembler,
     TemporalEntitySelector,
+    time_extractor,
 )
 from jiuwen_memory.retrieval.schema_temporal.pipeline import SchemaTemporalPipelineExtension
 from jiuwen_memory.retrieval.schema_temporal.query import resolve_temporal_query
@@ -415,8 +416,8 @@ def test_auto_query_detects_english_month_as_half_open_range() -> None:
     assert plan.enabled
     assert plan.query.mode is SchemaTemporalMode.RANGE
     assert plan.query.event_precision is EventTimePrecision.MONTH
-    assert plan.query.event_from == _dt("2023-08-01T00:00:00")
-    assert plan.query.event_to == _dt("2023-09-01T00:00:00")
+    assert plan.query.event_from == datetime(2023, 8, 1).astimezone(UTC)
+    assert plan.query.event_to == datetime(2023, 9, 1).astimezone(UTC)
 
 
 def test_typed_query_inherits_top_level_knowledge_controls() -> None:
@@ -1786,7 +1787,8 @@ def test_extractor_llm_preserves_exact_current_time_for_relative_window() -> Non
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("2025年8月至2025年9月", {"aug", "sep"}),
+        ("2025年8月至2025年9月", {"aug", "sep", "aug-month", "sep-month"}),
+        ("2025-08至2025-09", {"aug", "sep", "aug-month", "sep-month"}),
         ("9999年1月", {"jan"}),
     ],
 )
@@ -1796,11 +1798,26 @@ def test_auto_month_timeline_preserves_complete_range(text, expected):
             start, end = parse_time(query.text)
             return ParsedQuery(raw=query.text, time_from=start, time_to=end)
 
+    def local_day(unit_id, day):
+        start = datetime.fromisoformat(day)
+        end = start + timedelta(days=1)
+        return _property(
+            unit_id,
+            event_start=start.astimezone(UTC).isoformat(),
+            event_end=end.astimezone(UTC).isoformat(),
+            precision="day",
+        )
+
     records = [
-        _property("aug", event_start="2025-08-05", precision="day"),
-        _property("sep", event_start="2025-09-05", precision="day"),
-        _property("oct", event_start="2025-10-01", precision="day"),
+        local_day("jul", "2025-07-31"),
+        local_day("aug", "2025-08-01"),
+        local_day("sep", "2025-09-30"),
+        local_day("oct", "2025-10-01"),
         _property("jan", event_start="9999-01-05", precision="day"),
+        _property("jul-month", event_start="2025-07-01", precision="month"),
+        _property("aug-month", event_start="2025-08-01", precision="month"),
+        _property("sep-month", event_start="2025-09-01", precision="month"),
+        _property("oct-month", event_start="2025-10-01", precision="month"),
     ]
     domain = _FakeDomain(records, recalled_ids=[unit.id for unit in records])
     retriever = PipelineRetriever(
@@ -1810,7 +1827,67 @@ def test_auto_month_timeline_preserves_complete_range(text, expected):
             TemporalEntitySelector(domain, auto_enabled=True), _PlainDiscloser()
         ),
     )
-    result = retriever.retrieve(_SCOPE, RetrievalQuery(text=text, top_k=4))
+    result = retriever.retrieve(_SCOPE, RetrievalQuery(text=text, top_k=len(records)))
     assert not result.errors
     timeline = result.schema_temporal.entities[0].properties["occupation"]
     assert {entry.unit_id for entry in timeline} == expected
+
+
+@pytest.mark.parametrize(
+    ("offset", "local_time"),
+    [(8, (2024, 1, 1, 4)), (-5, (2023, 12, 31, 22))],
+)
+def test_auto_relative_calendar_uses_deployment_timezone(monkeypatch, offset, local_time):
+    zone = timezone(timedelta(hours=offset))
+    local_now = datetime(*local_time, 3, 45, tzinfo=zone)
+    instant = local_now.astimezone(UTC)
+
+    class LocalClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(instant.timestamp(), tz or zone)
+
+        def astimezone(self, tz=None):
+            value = self if self.tzinfo else self.replace(tzinfo=zone)
+            return datetime.astimezone(value, tz or zone)
+
+    monkeypatch.setattr(time_extractor, "datetime", LocalClock)
+    for english, chinese in [
+        ("today", "今天"), ("yesterday", "昨天"), ("day before yesterday", "前天"),
+        ("this week", "本周"), ("last week", "上周"),
+        ("this month", "本月"), ("last month", "上月"),
+        ("this year", "今年"), ("last year", "去年"),
+        ("December last year", "去年12月"), ("past 7 days", "过去7天"),
+    ]:
+        assert parse_time(english) == (None, None)
+        plan = resolve_temporal_query(None, ParsedQuery(raw=english), auto_enabled=True)
+        actual = plan.query.event_from, plan.query.event_to
+        assert actual == parse_time(chinese, now=local_now), english
+
+    midnight = local_now.replace(hour=0, minute=0, second=0).astimezone(UTC)
+    units = []
+    for delta in (-1, 0, 1):
+        start = midnight + timedelta(days=delta)
+        units.append(_property(str(delta), event_start=start.isoformat(), precision="day"))
+    entity = TemporalEntityAssembler().assemble("entity-alice", units)
+    today = resolve_temporal_query(None, ParsedQuery(raw="today"), auto_enabled=True)
+    selected = entity.select(today.query)
+    assert [entry.unit_id for entry in selected["occupation"]] == ["0"]
+
+
+@pytest.mark.parametrize("offset", [8, -5])
+def test_auto_year_month_range_converts_both_midnights(monkeypatch, offset):
+    zone = timezone(timedelta(hours=offset))
+
+    class LocalClock(datetime):
+        def astimezone(self, tz=None):
+            wall = self if self.tzinfo else self.replace(tzinfo=zone)
+            return datetime.astimezone(wall, tz or zone)
+
+    monkeypatch.setattr(time_extractor, "datetime", LocalClock)
+    text = "2025年8月至2025年9月"
+    assert parse_time(text) == (None, None)
+    plan = resolve_temporal_query(None, ParsedQuery(raw=text), auto_enabled=True)
+    assert plan.precision is EventTimePrecision.MONTH
+    assert plan.query.event_from == datetime(2025, 8, 1, tzinfo=zone).astimezone(UTC)
+    assert plan.query.event_to == datetime(2025, 10, 1, tzinfo=zone).astimezone(UTC)

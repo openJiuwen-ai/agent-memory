@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from unittest.mock import Mock, patch
 
 import pytest
@@ -287,3 +287,15 @@ def test_resolve_total_char_budget_limits_inspected() -> None:
 
     assert captured == [[0, 1, 2]], "预算 2000 只够送 3 条 600 字候选"
     assert resolution == RerankResolution.keep_all(5)
+
+
+def test_resolve_conflict_compares_legacy_naive_and_aware_event_times() -> None:
+    units = [
+        _unit("old", t_event=datetime(2026, 5, 20, 15)),
+        _unit("new", t_event=datetime(2026, 5, 20, 16, tzinfo=UTC)),
+    ]
+    llm = Mock()
+    llm.chat.return_value = '[{"pair": [0, 1], "relation": "conflict"}]'
+    result = _reranker(llm).resolve("q", units, scores=[0.9, 0.4])
+    assert result.kept_indices == [1]
+    assert result.conflict_dropped == [0]

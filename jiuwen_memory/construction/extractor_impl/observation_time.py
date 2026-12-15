@@ -1,8 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Per-source date context shared by legacy and dynamic extraction."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
+from jiuwen_memory.common.time_utils import local_calendar_date
 from jiuwen_memory.common.type_def import MemoryUnit
 from jiuwen_memory.construction.message_role import fence_role_content, message_role_of
 from jiuwen_memory.construction.prompt_guard import CONTENT_MAX_UNIT_CHARS, truncate_unit_content
@@ -13,10 +14,11 @@ def observation_date(unit: MemoryUnit) -> str:
     if explicit:
         return explicit.split("T", 1)[0]
     message_time = unit.temporal.t_message
-    if message_time is not None and message_time.utcoffset() is not None:
-        # Preserve the source's calendar day, including its timezone.
-        return message_time.date().isoformat()
-    return datetime.now(UTC).date().isoformat()
+    if message_time is None or message_time.utcoffset() is None:
+        message_time = datetime.now(UTC)
+    if message_time.utcoffset() == timedelta(0):
+        return local_calendar_date(message_time).isoformat()
+    return message_time.date().isoformat()
 
 
 def observation_content(unit: MemoryUnit) -> str:
