@@ -40,11 +40,11 @@
 | `_support.py` | 跨层共用的小工具：配置值布尔归一（`as_bool`）、本地模型来源与 CPU fp16 降级解析（`resolve_model_source`/`resolve_effective_fp16`）、SSL 配置读取与装配期校验（`SslConfig`/`build_ssl_config`/`require_tls_scheme`/`require_ca_file`/`outbound_verify`/`read_ssl_config`/`reject_url_tls_params`）、scope 命名空间渲染（`SCOPE_DIMS`/`scope_segments`）、后端异常归一（`wrap_backend`）；storage、lock 与出站客户端共用，避免各写一份 |
 | `_import_support.py` | 导入容错样板的唯一归属地（`import_optional`/`import_required`/`import_required_attr`）：装配各 `*_impl` 包触发 `@Producer.register` 时逐个隔离可选依赖，单个缺失只让该插件缺席、不连坐同批其他插件、不阻断 `MemoryAPI` 构造。刻意与 `_support.py` 分家——后者讲配置值语义且连带 `type_def`/`Factory`/`errors`，本模块讲导入机制且**只依赖标准库**（51 个 `*_impl`/bootstrap 消费点各自 import 一次，自身须停在零项目依赖）；**不得**引入任何 `jiuwen_memory` 内部对象，以免装配期导入顺序反受各层先后影响。接入侧另有一份 `jiuwen_memory_entry/core/import_support.py`——Access 只允许依赖 `jiuwen_memory.api`（见 `tests/unit/api/test_access_api_boundary.py`），两侧不复用 |
 | `log/` | SDK 运行日志入口：`base.py` 的 `get_logger` 用于获取日志器，`setup_logging` 设置当前进程共用的 SDK 日志输出，接收 `agent_memory.*` 和 `jiuwen_memory.*` 两种名称。`privacy_filter.py` 同时提供安全故障诊断（独立 StreamHandler 直接 emit 到 stderr，不挂日志器、不经过业务 Handler，失败返回状态并防止递归）、脱敏过滤器及 `install_privacy_filter` / `redact_for_log` / `metadata_for_log` / `scope_for_log`。输出前先脱敏，`log_filters` 按业务/内置分别编译和应用正文正则，每个输出拿到单独的日志记录；不修改业务进程的全局日志器、业务对象或 API 响应，仍保留字段结构和经调用点确认的 MemoryUnit 技术 ID |
-| `time_utils.py` | 纯时间转换 as_utc/epoch_ms：无时区按 UTC，有时区保持实际时刻；不依赖服务器时区、不改写真源 |
+| `time_utils.py` | 共享绝对日期解析保留日/月粒度；as_utc/epoch_ms 将无时区时间按 UTC 解释，有时区保持实际时刻；本地日界及来源日期使用部署时区 |
 | `plaintext.py` | 继承 BackendError 的内部非信封拒绝信号；不实现密码学算法或新增 API 错误结果值 |
 | `type_def/` | 核心数据类型定义目录 |
 | `type_def/memory.py` | MemoryUnit/Relation/Segment/Temporal/ContentLayers 等；MemoryUnit id 在完整 Scope 内唯一；KV key 前缀 `MEMORY_KEY_PREFIX`/`memory_key`（建索引记忆 `/memory/{id}`）。`ContentLayers`(l0/l1) 为分层披露标注，由 LayerAnnotator 对超阈 content 产出。`ImportanceCategory` 枚举（七个默认重要度类别，与 `MemoryTier` 正交）及 `system_metadata` 语义键常量 `ORIGIN_KEY` / `ORIGIN_ORIGINAL="original"` / `ORIGIN_INFER="inferred"` / `IMPORTANCE_KEY` / `MESSAGE_ROLE_KEY`（F16，同历史 `"role"` 均不向派生记忆传播） |
-| `type_def/scope.py` | Scope：`org/space/user/agent/session` 五维归属；非空 `space` 是全局唯一的逻辑隔离标识且为 keyword-only，旧位置参数保持 `org/user/agent/session` 顺序。另有 `KERNEL_COORD_KEYS`——内核自带的归属坐标实体名，三项取值必须是 `Scope` 的字段名，故与该类同处；`scoped_unit_key` 以 `ScopedUnitKey` 返回用于巩固与存储匹配的完整五维 Scope 和单元 ID |
+| `type_def/scope.py` | Scope：`org/space/user/agent/session` 五维归属；非空 `space` 是全局唯一的逻辑隔离标识且为 keyword-only，旧位置参数保持 `org/user/agent/session` 顺序。另有 `KERNEL_COORD_KEYS`（内核自带归属坐标实体名）、`SCOPE_DIMS`（由 `Scope` 字段动态派生并由 `common/_support.py` 再导出）、`HARD_PARTITION_SCOPE_DIMS`（由 `SCOPE_DIMS` 剔除 `KERNEL_COORD_KEYS` 动态派生）与纯空间判定 `is_pure_space_scope(scope)`；`scoped_unit_key` 以 `ScopedUnitKey` 返回用于巩固与存储匹配的完整五维 Scope 和单元 ID |
 | `type_def/filter.py` | FilterClause/FilterGroup/FilterExpr 及 normalize/evaluate；统一 API、检索和存储的树形过滤契约。保留字段 `storage_shard` 是内置过滤字段（共享向量/全文索引的分片标签，由 storage 写入并覆盖同名输入，F09 D8） |
 | `type_def/memory_filter.py` | MemoryUnit 字段投影与 FilterExpr 公共求值；供 retrieval 真源复核和 KV list 兼容实现共用。`memory_field_value(unit, field)` 公开只读取值投影（与过滤同源），供 F09 分片规则复用 |
 | `type_def/memory_codec.py` | `MemoryUnit` ↔ bytes 编解码（`dumps`/`loads`）；当前 `_v=4`，分别序列化 `system_metadata` / `user_metadata`，拒绝未迁移的 `_v<4` MemoryUnit |
@@ -58,7 +58,7 @@
 | `tokenizer/` | Tokenizer 插件目录 |
 | `normalizer/` | Normalizer 插件目录（passthrough / routing / video）；passthrough 只接已是 UTF-8 文本的 TEXT/CODE，DOCUMENT 需专用解析器；`ensure_normalizer_supports` 是共用模态能力门禁；`structured_modalities()` 声明哪些模态的规约结果是结构化中间产物（video 声明 VIDEO，routing 按分派汇总，其余缺省空集），接入层据此跳过预切分；视频 ASR 支持 OpenAI transcription 与 DashScope filetrans；内置视频文件读取统一经过 LocalMediaImports 准入及私有副本 |
 | `feature_extractor/` | FeatureExtractor 插件目录 |
-| `llm/` | LLM 插件目录（`echo` / `openai` / `dashscope`）；托管配置源提供 `build_model` 时，具名 builder 在读取参数前交回当前完整快照构造，普通配置源沿用原装配路径 |
+| `llm/` | 请求级 ChatUsage 仅记录数量与结束原因。LLM 插件目录（`echo` / `openai` / `dashscope`）；托管配置源提供 `build_model` 时，具名 builder 在读取参数前交回当前完整快照构造，普通配置源沿用原装配路径 |
 | `reranker/` | Reranker 插件目录（`base.py` 契约：`rerank(query, units)` 入参为 `list[MemoryUnit]`，实现可消费 `unit.content/tier/temporal/tags/entities/provenance` 多字段；`rerank_texts` 为 str 兼容入口、`resolve` 为可选去重/冲突消解入口——`resolve(query, units, scores=None)`，`scores` 供调用方复用精排分避免二次打分，两者非抽象默认实现，另含 `RerankResolution`/`DuplicateGroup` 数据结构）。实现目录当前：`overlap` / `bge_reranker` / `api` / `llm`（F10，`llm_reranker.py`：LLM 打分 + 语义去重/冲突消解，裁决为确定性元数据规则、不靠 LLM 自由发挥；送 LLM 候选受条数上限 + 总字符预算约束，被截断候选只保留不丢） |
 | `audit/` | AuditLogger 插件目录；内存 / SQLite 后端实现 ChainedAuditStore；`protected_audit_logger.py` 的 `ProtectedAuditLogger` 把 record 委派审计完整性 provider、query 透传，并在构造时校验 provider chain store 与 logger 是同一对象；经内核显式装配，写链失败锁存 degraded，mutation 预检失闭，detail 在写入边界过滤 |
 | `security/protection/local_media.py` | `LocalMediaImports`：服务端落点 Scope 与本地媒体目录绑定，仅接绝对源路径；POSIX 校验配置根设备号/inode 并从根 dir_fd 逐段打开，每次暂存使用独立任务子目录，描述符通过显式上下文成对释放；空策略拒绝，不依赖 privacy，也不把身份下传给业务层。 |
@@ -121,6 +121,14 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
 - **意外退出后的关闭**：工作循环已关闭时，LoopRunner.close 仍须允许等待线程退出；只忽略检查与停止请求之间循环刚好关闭的 RuntimeError，其他停止错误必须透出。
 
 - **LoopRunner 显式释放**：持有者负责先完成业务任务收尾，再关闭 Runner；等待退出不能发生在所属线程内。关闭后不得通过查询或提交隐式重启线程。循环在工作线程内由标准库 `asyncio.Runner` 创建和释放，就绪信号覆盖初始化成功/失败；外层线程池上下文保证已进入的同步调用完成后线程才退出。
+
+- **run_coro_sync 桥接**：同步入口一律经它桥接协程，不再直接 `asyncio.run`。无活动
+  loop 时同线程走 `asyncio.run`（零额外线程）；活动 loop 时复制调用方 `contextvars`
+  上下文，在独立守护线程建一次性 loop 执行，调用线程阻塞等待，异常原样回传。不设
+  硬超时（写入途中取消会留半写状态）；协程依赖被占住的调用方 loop 时会互相等待，
+  异步宿主应改用协程入口或 `asyncio.to_thread`。`LoopRunner` 自有 loop 线程内改为
+  直接抛 `RuntimeError` 不桥接：那些 loop 是调度器/写入链路的后台宿主，阻塞它会与
+  需要提交回它的桥接协程双向死锁。
 
 1. **插件接口与实现严格分离**
    接口模块（`<plugin>/base.py`）定义抽象契约 + Producer 工厂类，零依赖实现。实现模块（`<plugin>/<plugin>_impl/*.py`）具体实现 + 尾部 `@XxxProducer.register("name")` 自注册。消费方只 import 接口层，不触达 `*_impl`。
@@ -186,6 +194,10 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
     每个输出使用单独的日志记录，字典、列表等
     标准容器分别复制；自定义业务对象仍可能共用，具体规则见 S02。业务处理器抛出的普通
     异常不能中断 SDK 操作，也不能阻止双路模式下 SDK 自己的输出。
+    SDK 自建的终端和文件处理器在格式化或写入失败时，由分发器在处理器锁外报告安全诊断。
+    `logging.raiseExceptions=False` 时，这两类处理器静默处理该错误。
+    首次装配保留的外部流处理器和启用的业务流处理器仅对 SDK 命名空间屏蔽标准库默认错误回显。
+    保留处理器身份、业务自定义错误回调以及共享处理器对其他命名空间的报错行为。
 
 ### Trusted 初始化本地约束
 

@@ -3,6 +3,11 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from contextvars import ContextVar, copy_context
+from threading import Event
+from typing import TypeVar
 
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import CandidateGroup, MemoryUnit, Scope
@@ -51,3 +56,45 @@ class LongTermSummaryOperator(ABC):
         access: StorageAccessContext,
     ) -> dict[str, str]:
         """Read a summary whose evidence is still current and authorized."""
+
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+_pool: ContextVar[ThreadPoolExecutor | None] = ContextVar("dreaming_pool", default=None)
+
+
+def parallel(fn: Callable[[_T], _R], items: list[_T]) -> list[_R]:
+    """Share a single pool. Nested callers run queued work rather than waiting for it."""
+    if len(items) < 2:
+        return [fn(item) for item in items]
+
+    stopped = Event()
+
+    def run(item):
+        if stopped.is_set():
+            return None
+        try:
+            return fn(item)
+        except Exception:
+            stopped.set()
+            raise
+
+    with ExitStack() as stack:
+        pool = _pool.get()
+        nested = pool is not None
+        if pool is None:
+            pool = stack.enter_context(ThreadPoolExecutor(3, thread_name_prefix="dreaming"))
+            stack.callback(_pool.reset, _pool.set(pool))
+        # Reserve one child for the parent so it cannot wait idle while all other
+        # workers run its children and the next parent is still queued.
+        queued = items[1:] if nested else items
+        futures = [pool.submit(copy_context().run, run, item) for item in queued]
+        results = []
+        if nested:
+            results.append(copy_context().run(run, items[0]))
+        for item, future in zip(queued, futures, strict=True):
+            if nested and future.cancel():
+                results.append(copy_context().run(run, item))
+            else:
+                results.append(future.result())
+        return results

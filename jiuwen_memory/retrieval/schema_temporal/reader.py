@@ -89,7 +89,7 @@ class SchemaTemporalReader:
         """Point-read real MemoryUnits while preserving first-id order."""
 
         unique_ids = list(dict.fromkeys(unit_id for unit_id in unit_ids if unit_id))
-        return {unit.id: unit for unit in self._domain.get(scope, unique_ids)}
+        return {unit.id: unit for unit in self._domain.get_for_recall(scope, unique_ids)}
 
     def load_provenance_sources(
         self,

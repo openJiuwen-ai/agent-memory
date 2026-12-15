@@ -19,6 +19,7 @@ from jiuwen_memory.api.collective import (
     select_collective_coordinates,
 )
 from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError, ValidationError
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security import principal
 from jiuwen_memory.common.security.authorization.collective_read import diary_coordinates
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
@@ -86,11 +87,14 @@ class MdOpsMixin:
         read_scope = self._md_read_scope(context, md_filename, security)
         auth = self._authorize(security, read_scope, Action.READ, "read_md_file")
         if self._shared_profile(read_scope, md_filename) and read_scope == context.scope:
+            authorized_scopes = self._authorized_read_profile_scopes(
+                security, read_scope, relax_session=not read_scope.session,
+            )
             units = self._collective_document_units(
-                "USER.md", self._profile_scopes(read_scope), md_filename, line_range,
+                "USER.md", authorized_scopes, md_filename, line_range,
             )
         else:
-            units = asyncio.run(
+            units = run_coro_sync(
                 self._queries.read_md_file(
                     replace(context, scope=read_scope), md_filename, line_range=line_range
                 )
@@ -199,7 +203,7 @@ class MdOpsMixin:
                 ("USER.md",), self._profile_scopes(context.scope),
                 md_filename, old_text, new_text, security,
             )
-        units = asyncio.run(
+        units = run_coro_sync(
             self._commands.edit_md_file(context, md_filename, old_text, new_text)
         )
         self._log(identity, "edit_md_file", target_scope=context.scope, detail=auth)
@@ -211,13 +215,39 @@ class MdOpsMixin:
             and filename == "USER.md" and bool(scope.user)
         )
 
-    def _profile_scopes(self, scope: Scope) -> list[Scope]:
-        home = (scope.org, scope.space, scope.user, scope.session)
-        scopes = [
-            item for item in self._queries.candidate_scopes()
-            if (item.org, item.space, item.user, item.session) == home
-        ]
+    def _profile_scopes(
+        self, scope: Scope, *, relax_session: bool = False,
+    ) -> list[Scope]:
+        home = (scope.org, scope.space, scope.user)
+        scopes: list[Scope] = []
+        for item in self._queries.candidate_scopes():
+            if (item.org, item.space, item.user) != home:
+                continue
+            if not relax_session and item.session != scope.session:
+                continue
+            scopes.append(item)
         return _unique_scopes([scope, replace(scope, agent=""), *scopes])
+
+    def _authorized_read_profile_scopes(
+        self,
+        security: RequestSecurityContext,
+        scope: Scope,
+        *,
+        relax_session: bool = False,
+    ) -> list[Scope]:
+        """仅保留经 PEP 逐一放行 ``Action.READ`` 的共享画像展开 Scope，防跨 agent/session 越权。"""
+        candidates = self._profile_scopes(scope, relax_session=relax_session)
+        allowed: list[Scope] = []
+        for candidate in candidates:
+            if candidate == scope:
+                allowed.append(candidate)
+                continue
+            try:
+                self._authorize(security, candidate, Action.READ, "read_md_file")
+            except PermissionDeniedError:
+                continue
+            allowed.append(candidate)
+        return allowed
 
     def _edit_shared_document(
         self, paths, scopes, filename, old_text, new_text, security, *, visibility=None,
@@ -250,10 +280,101 @@ class MdOpsMixin:
             for scope in scopes:
                 self._authorize(security, scope, Action.WRITE, "edit_md_file")
             target.extensions["_authorized_profile_scopes"] = scopes
-        units = asyncio.run(self._commands.edit_md_file(target, filename, old_text, new_text))
+        units = run_coro_sync(self._commands.edit_md_file(target, filename, old_text, new_text))
         self._log(security.auth.actor, "edit_md_file", target_scope=target.scope,
                   detail={"previous_unit": original.id, "document": path})
         return [_strip_transient_metadata(unit) for unit in units]
+
+    def delete_md_file(
+        self,
+        context: Context,
+        md_filename: str,
+        old_text: str = "",
+        *,
+        security: RequestSecurityContext,
+        item_id: str = "",
+    ) -> list[str]:
+        """删除 ``md_filename`` 中的一个完整记忆块，返回被删除的 unit_id（F08）。
+
+        鉴权 ``DELETE`` 对 ``context.scope`` 单段（与 ``delete`` 同口径）；USER.md 共享
+        画像与群体文档沿用 ``edit_md_file`` 的多 scope 授权口径（对每个关联 scope 判权）。
+        删除是整块遗忘，不产生继任版本，故不走 edit 的「必须保留一个非空块」校验。
+        """
+        if "collective_target" in context.extensions:
+            paths, scopes, visibility = self._collective_document_scope(
+                context, md_filename, security, Action.DELETE,
+                operation="delete_md_file",
+            )
+            self._require_document_delete_selector(old_text, item_id)
+            self._ensure_space_writable(context.scope)
+            self._ensure_audit_integrity_healthy()
+            return self._delete_shared_document(
+                paths, scopes, md_filename, old_text, item_id, security, visibility=visibility,
+            )
+        self._reject_internal_document_options(context)
+        identity = security.auth.actor
+        auth = self._authorize(security, context.scope, Action.DELETE, "delete_md_file")
+        self._require_document_delete_selector(old_text, item_id)
+        self._ensure_space_writable(context.scope)
+        self._ensure_audit_integrity_healthy()
+        if self._shared_profile(context.scope, md_filename):
+            return self._delete_shared_document(
+                ("USER.md",), self._profile_scopes(context.scope),
+                md_filename, old_text, item_id, security,
+            )
+        deleted = run_coro_sync(
+            self._commands.delete_md_file(context, md_filename, old_text, item_id)
+        )
+        self._log(identity, "delete_md_file", target_scope=context.scope, detail=auth)
+        return deleted
+
+    def _delete_shared_document(
+        self, paths, scopes, filename, old_text, item_id, security, *, visibility=None,
+    ):
+        units = []
+        for path in paths:
+            path_units = self._collective_document_units(
+                path, scopes, filename, None,
+                **({"body_contains": old_text} if not item_id else {}),
+            )
+            for unit in path_units:
+                units.append((path, unit))
+        selected = [
+            (path, unit) for path, unit in units
+            if (not item_id or unit.id == item_id) and matches_memory_unit(unit, visibility)
+        ]
+        if not selected:
+            raise NotFoundError(message="No matching visible document memory")
+        shared_profile = filename == "USER.md" and all(path == "USER.md" for path, _ in selected)
+        matched_paths = {path for path, _ in selected}
+        matched_scopes = {
+            (unit.scope.org, unit.scope.space, unit.scope.user,
+             unit.scope.agent, unit.scope.session)
+            for _, unit in selected
+        }
+        if len(matched_paths) != 1 or (not shared_profile and len(matched_scopes) != 1):
+            raise ValidationError("Shared document delete requires one visible original memory")
+        path, original = selected[0]
+        target = Context(scope=original.scope, extensions={"_authorized_collective_document": path})
+        if filename == "USER.md" and all(item == "USER.md" for item in paths):
+            for scope in scopes:
+                self._authorize(security, scope, Action.DELETE, "delete_md_file")
+            target.extensions["_authorized_profile_scopes"] = scopes
+        deleted = run_coro_sync(
+            self._commands.delete_md_file(target, filename, old_text, item_id)
+        )
+        self._log(security.auth.actor, "delete_md_file", target_scope=target.scope,
+                  detail={"previous_unit": original.id, "document": path})
+        return deleted
+
+    @staticmethod
+    def _require_document_delete_selector(old_text, item_id) -> None:
+        """入参校验；须在鉴权之后调用，保证不可信上下文先被拒。"""
+        if (
+            not isinstance(old_text, str) or not isinstance(item_id, str)
+            or not (old_text or item_id)
+        ):
+            raise ValidationError("Document delete requires old_text or item_id")
 
     @staticmethod
     def _reject_internal_document_options(context):
@@ -262,10 +383,14 @@ class MdOpsMixin:
         if "_authorized_profile_scopes" in context.extensions:
             raise ValidationError("Invalid document options")
 
-    def _collective_document_scope(self, context, filename, security, action):
+    def _collective_document_scope(
+        self, context, filename, security, action, *, operation: str = "",
+    ):
         self._reject_internal_document_options(context)
         scope = context.scope
-        operation = "read_md_file" if action == Action.READ else "edit_md_file"
+        operation = operation or (
+            "read_md_file" if action == Action.READ else "edit_md_file"
+        )
         coordinates = self._require_collective_subject(scope, security, action, operation)
         auth = self._authorize(security, scope, action, operation)
         target = context.extensions["collective_target"]
@@ -276,7 +401,16 @@ class MdOpsMixin:
             profile = collective_profile_scope(scope, security)
             if profile is None:
                 raise ValidationError("Invalid collective document target or filename")
-            scopes = self._profile_scopes(scope) if scope.user else [profile]
+            if scope.user:
+                scopes = (
+                    self._authorized_read_profile_scopes(
+                        security, scope, relax_session=not scope.session,
+                    )
+                    if action == Action.READ
+                    else self._profile_scopes(scope)
+                )
+            else:
+                scopes = [profile]
             path = "USER.md"
         elif target == "agent" and has_stable_agent:
             if filename != "MEMORY.md":
@@ -316,15 +450,18 @@ class MdOpsMixin:
         paths = tuple(value for value in (path, legacy_path) if value)
         return paths, _unique_scopes(scopes), visibility
 
-    def _collective_document_units(self, path, scopes, filename, line_range):
+    def _collective_document_units(
+        self, path, scopes, filename, line_range, *, body_contains=None,
+    ):
         async def read():
             results = await asyncio.gather(*(
                 self._queries.read_md_file(
                     Context(scope=scope, extensions={"_authorized_collective_document": path}),
                     filename, line_range=line_range,
+                    **({"body_contains": body_contains} if body_contains is not None else {}),
                 )
                 for scope in scopes
             ))
             return list({unit.id: unit for units in results for unit in units}.values())
 
-        return asyncio.run(read())
+        return run_coro_sync(read())

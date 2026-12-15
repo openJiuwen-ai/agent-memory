@@ -23,6 +23,7 @@ from jiuwen_memory.api import (
 from jiuwen_memory_entry.local.capture_filter import strip_context_blocks
 from jiuwen_memory_entry.local.locks import file_lock
 from jiuwen_memory_entry.local.sync.ledger import (
+    LedgerRow,
     OutputRow,
     PendingCleanup,
     SourceRow,
@@ -207,6 +208,7 @@ class ScanSyncMixin:
         replaying = self._reextract is not None or self._retry_writes is not None
         seen: set[str] = set()
         legacy_groups: dict[tuple[str, str], dict[str, object]] = {}
+        blocked_profiles: set[tuple[str, str]] = set()
         for item in result.items:
             item_id = item.item_id or item.frozen_item_id
             if self._reextract is not None and item_id.kind != "session_turn":
@@ -217,6 +219,8 @@ class ScanSyncMixin:
                 # The source identity is stable across grant and content changes.
                 source = self.ledger.get_source(install_id, root, str(item_id), grant.target_space)
                 if source is not None and source.state in {"writing", "unconfirmed"}:
+                    if item_id.kind == "profile":
+                        blocked_profiles.add((root, item_id.collection))
                     report.blocked += 1
                     continue
                 if self._retry_writes is not None:
@@ -232,10 +236,15 @@ class ScanSyncMixin:
                 group_key = (root, collection)
                 group = legacy_groups.get(group_key)
                 if group is None:
-                    legacy_key = _legacy_user_key(
-                        grant.grant_id, grant.target_space, root, str(item_id)
-                    )
-                    legacy_item = f"profile|{collection}|file"
+                    moved_digest = result.legacy_profile_digests.get(group_key)
+                    if moved_digest is not None:
+                        legacy_item = "profile|USER.md|file"
+                        legacy_key = f"{prefix}{root}|{legacy_item}"
+                    else:
+                        legacy_key = _legacy_user_key(
+                            grant.grant_id, grant.target_space, root, str(item_id)
+                        )
+                        legacy_item = f"profile|{collection}|file"
                     legacy_row = (
                         self.ledger.get(install_id, legacy_key) if legacy_key else None
                     )
@@ -246,6 +255,10 @@ class ScanSyncMixin:
                         if legacy_key
                         else None
                     )
+                    if moved_digest is not None and not _verified_profile_move(
+                        legacy_row, legacy_source, moved_digest, grant.grant_id
+                    ):
+                        legacy_row = legacy_source = None
                     if legacy_row is not None or legacy_source is not None:
                         legacy_units = (
                             list(legacy_row.unit_ids) if legacy_row is not None else []
@@ -491,7 +504,9 @@ class ScanSyncMixin:
                     report.unconfirmed_writes.append((key, type(exc).__name__))
         full_scan = since is None and limit is None
         if not dry_run and full_scan and not replaying:
-            for (root, _collection), group in legacy_groups.items():
+            for (root, collection), group in legacy_groups.items():
+                if (root, collection) in blocked_profiles:
+                    continue
                 if result.complete.get(RangeKey(root, "profile")) is not True:
                     continue
                 if group["all"] != group["ok"]:
@@ -878,6 +893,19 @@ def _source_key(source: SourceRow) -> str:
     return f"{source.grant_id}|{source.target_space}|{source.root}|{source.item_id}"
 
 
+def _verified_profile_move(
+    row: LedgerRow | None, source: SourceRow | None, digest: str, grant_id: str,
+) -> bool:
+    """A unique current account alone cannot identify the former root profile."""
+    if row is None or row.state != "ok" or row.digest != digest:
+        return False
+    if source is None:
+        return True
+    if source.grant_id != grant_id or source.state != "ok":
+        return False
+    return source.digest == digest and set(source.refs) == set(row.unit_ids)
+
+
 def _legacy_user_key(
     grant_id: str, target_space: str, root: str, item_id: str
 ) -> str:
@@ -886,7 +914,7 @@ def _legacy_user_key(
     collection, sep, inner = rest.partition("|")
     if kind != "profile" or not sep:
         return ""
-    if not collection.endswith(":USER") or inner == "file":
+    if inner == "file" or not (collection.endswith(":USER") or collection == "USER.md"):
         return ""
     return f"{grant_id}|{target_space}|{root}|profile|{collection}|file"
 

@@ -307,3 +307,86 @@ def test_engine_and_job_factory_reject_unbound_memory_consolidation(built_compon
     ))
     _wait_for(lambda: runtime.scheduler.status(job_id).status == JobStatus.SUCCEEDED)
     assert runtime.scheduler.status(job_id).detail["updated_ids"] == "already-committed"
+
+
+def test_failed_second_target_releases_guards_without_advancing_the_first():
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from jiuwen_memory.construction.evolver_impl.memory_consolidation import MemoryConsolidation
+    from jiuwen_memory.control.jobs_impl.evolve_job import run_consolidation
+
+    owner = Scope(user="owner")
+    store = Mock()
+    store.consolidation_guard.side_effect = [nullcontext(), nullcontext()]
+    store.consolidation_page.side_effect = [(17, []), RuntimeError("second target")]
+    operation = MemoryConsolidation(store, None)
+
+    def consolidate(run):
+        for target in ("one", "two"):
+            operation.consolidate_units(
+                owner, [owner], target, Mock(), Mock(), Mock(), Mock(), Mock(), None, run=run,
+            )
+        return []
+
+    with pytest.raises(RuntimeError, match="second target"):
+        run_consolidation(consolidate, None, Mock(), EvolveResult())
+    store.advance_consolidation.assert_not_called()
+
+
+@pytest.mark.parametrize("fail_second", [False, True])
+def test_all_targets_finish_before_documents_start(fail_second):
+    from unittest.mock import Mock
+
+    from jiuwen_memory.api.memory_api_impl.profile_ops import ProfileOpsMixin
+
+    owner = Scope(user="owner")
+    api = ProfileOpsMixin()
+    api._ensure_audit_integrity_healthy = Mock()
+    api._dreaming = Mock()
+    api._document_mode = True
+    api._profile_summary = Mock()
+    api._long_term_summary = Mock()
+    api._authorize_profile_owner = Mock()
+    api._authorize = Mock()
+    api._log_consolidation = Mock()
+    api._profile_storage_access = Mock()
+    api._consolidation_targets = Mock(return_value=[("one", [owner]), ("two", [owner])])
+    api._consolidation_buckets = Mock(return_value=[owner])
+    committed = []
+    started = []
+    documents = threading.Barrier(3, timeout=5)
+
+    def consolidate(scope, security, check_cancelled, groups, path, *args):
+        if fail_second and path == "two":
+            raise RuntimeError("write failed")
+        committed.append(path)
+
+    def start(name):
+        assert committed == ["one", "two"]
+        started.append(name)
+        documents.wait()
+
+    def summarize(scope, security, check_cancelled, path, *args):
+        start(path)
+        return [path]
+
+    def summarize_profile(*args):
+        return start("profile")
+
+    api._run_consolidation = consolidate
+    api._summarize_target = summarize
+    api._summarize_profile = summarize_profile
+    result = EvolveResult()
+
+    def run():
+        api._execute_memory_consolidation(owner, Mock(), lambda: None, None, result)
+
+    if fail_second:
+        with pytest.raises(RuntimeError, match="write failed"):
+            run()
+        assert not started
+    else:
+        run()
+        assert sorted(started) == ["one", "profile", "two"]
+        assert result.summary_paths == ["one", "two"]

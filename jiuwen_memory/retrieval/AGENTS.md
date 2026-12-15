@@ -29,7 +29,7 @@
 | `retriever.py` | Retriever 接口与 Producer；完整链路入口及可选 query_parsers 依赖声明 |
 | `trace_projection.py` | 统一阶段记录到 TrajectoryStep 的有界投影、截断步骤与延迟展开记录；保留 detail 和原精度 cost_ms |
 | `staged_retriever.py` | StagedRetriever 抽象阶段与请求独占 RetrieveState / RetrieveRun；不提供 retrieve 编排；`RetrieveRun.record` 只写统一 trace 事件与独立投影字段 |
-| `query_parser_impl/` | QueryParser 实现目录（simple_query_parser / sanitize / time_parse） |
+| `query_parser_impl/` | QueryParser 实现目录（simple_query_parser / sanitize / time_parse，绝对日期复用 common 解析并按粒度生成时间窗） |
 | `fuser_impl/` | Fuser 实现目录（rrf【默认】/ weighted_rrf / score_max）+ `layered_merge` 分层归并前处理；`secondary_scorer/` 子目录是次级排序算子（`SecondaryScorer` 接口 + `default` 分带实现，非 Fuser） |
 | `discloser_impl/` | Discloser 实现目录（structured / truncating） |
 | `selector_impl/` | Selector 实现目录（experience：复现要求 → 排序分 → 探索名额 → 按能力分组；效用部件读 `common/experience.py`）|
@@ -80,6 +80,8 @@ L0/L1 分层检索在 content（L2）之外，额外召回预生成的概要（L
 **披露侧**：`RetrievedItem` 三层一次性填充——`abstract`(L0) / `overview`(L1) / `content`(L2)，优先用 `unit.layers.l0/l1`（空则回退截断/取窗兜底）。调用方按需取用：紧预算用 abstract，中等用 overview，全文用 content。`level` 标本次披露主层级（ADAPTIVE 按 max_tokens 选）。
 
 ## 行为铁律
+
+绝对日期及相对日、周、月、年查询默认采用部署进程的本地日历，各边界分别换算为 UTC。自动时序检索回退识别的相对日历窗口、绝对日期和年月范围与自动查询的日、月、年精度属性共用部署本地日界。显式时序查询保留原始时间边界。
 
 - **明文拒绝不可降级**：扩展、rollup、多模态及 Schema Temporal 的容错分支必须继续传播 PlaintextDataError，由 API 返回明确错误，不吞成缺失节点或成功空结果。
 
@@ -204,6 +206,8 @@ L0/L1 分层检索在 content（L2）之外，额外召回预生成的概要（L
 `predicate_builder.build_hierarchy_filters` 对无 kind 请求复用普通父隔离；显式 kind
 则下推结构状态、角色与闭区间条件。common 的 is_retrieval_candidate 在真源层复核。
 不得仅做返回后过滤，否则父节点会抢占普通叶的候选名额。
+
+12. 检索层忠实透传调用方传入的 `state.scope`，不在管线内部隐式改写 Scope（空间级跨主体召回由上层显式传入经入口 PEP 鉴权的 `Scope(org, space)`，底层存储解释口径见 S06）；检索物化回读（`RECALL_GET_RANK` / `schema_temporal`）直接调用公共契约 `DomainStore.get_for_recall`（不做 `getattr` 探测；文档模式全链路闭环，非文档模式 KV `UnitReader` 仍按五维分桶）。
 
 ### 显式层级召回
 

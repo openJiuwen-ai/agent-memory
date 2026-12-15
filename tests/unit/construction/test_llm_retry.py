@@ -7,11 +7,23 @@ LLMTimeoutError（由各适配器转换）、内建 TimeoutError 与 LLMServiceE
 """
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event, Lock, get_ident
+from unittest.mock import Mock
 
 import pytest
 
 from jiuwen_memory.common.errors import LLMServiceError, LLMTimeoutError
-from jiuwen_memory.construction.llm_retry import call_llm_with_retry, is_timeout_error
+from jiuwen_memory.common.llm.base import chat_usage
+from jiuwen_memory.common.trace.runtime import current_job_id
+from jiuwen_memory.common.type_def import ChatMessage
+from jiuwen_memory.construction.dreaming import parallel
+from jiuwen_memory.construction.llm_retry import (
+    ReplyCheck,
+    call_llm_with_retry,
+    is_timeout_error,
+    track_llm_calls,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -88,8 +100,8 @@ def test_options_forwarded_to_chat() -> None:
 
     call_llm_with_retry(chat, [], max_attempts=1, backoff_ms=0,
                         logger=_logger(), label="T",
-                        temperature=0, max_tokens=4096)
-    assert seen == {"temperature": 0, "max_tokens": 4096}
+                        temperature=0, max_tokens=4096, batch=4, target="model")
+    assert seen == {"temperature": 0, "max_tokens": 4096, "batch": 4, "target": "model"}
 
 
 def test_is_timeout_error_contract() -> None:
@@ -150,3 +162,89 @@ def test_mixed_transient_errors_can_recover_with_original_backoff(monkeypatch, k
                                logger=_logger(), label="T") == "ok"
     assert chat.calls == len(kinds) + 1
     assert waits == [1, 2][:len(kinds)]
+
+
+def test_first_parent_keeps_a_worker_available_for_the_next_parent(monkeypatch):
+    # Force both children to start before the caller submits the second parent.
+    caller = get_ident()
+    ready = Event()
+    started = set()
+    lock = Lock()
+    gate = Barrier(3, timeout=5)
+    submit = ThreadPoolExecutor.submit
+
+    def stagger(pool, *args, **kwargs):
+        future = submit(pool, *args, **kwargs)
+        if get_ident() == caller:
+            assert ready.wait(5)
+        return future
+
+    def child(index):
+        with lock:
+            started.add(index)
+            if len(started) == 2:
+                ready.set()
+        gate.wait()
+        return index
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", stagger)
+    assert parallel(lambda batch: parallel(child, batch), [[1, 2], [3]]) == [[1, 2], [3]]
+
+
+@pytest.mark.parametrize("sizes", [[2, 1], [2, 2, 2], [3, 0, 0]])
+def test_nested_calls_share_limit_and_propagate_job_id(caplog, sizes):
+    gate = Barrier(3, timeout=5)
+    lock = Lock()
+    threads = set()
+    active = peak = 0
+
+    def respond(_messages):
+        nonlocal active, peak
+        assert current_job_id.get() == "test-job"
+        with lock:
+            threads.add(get_ident())
+            active += 1
+            peak = max(peak, active)
+        gate.wait()
+        with lock:
+            active -= 1
+        usage = chat_usage.get()
+        usage.input_tokens = 11
+        usage.output_tokens = 7
+        usage.finish_reason = "stop"
+        return "secret-output"
+
+    model = Mock()
+    model.chat.side_effect = respond
+    token = current_job_id.set("test-job")
+    try:
+        with caplog.at_level(logging.INFO), track_llm_calls("documents", lambda: None):
+            parallel(lambda n: parallel(lambda _: _ask(model), list(range(n))), sizes)
+    finally:
+        current_job_id.reset(token)
+    assert peak == len(threads) == 3
+    assert f"calls={sum(sizes)} retries=0 success=True" in caplog.text
+    assert "secret" not in caplog.text
+    assert "input_tokens=11 output_tokens=7" in caplog.text
+    assert "finish_reason=stop" in caplog.text
+    assert "job_id=test-job stage=user_profile" in caplog.text
+
+
+def _ask(model):
+    return call_llm_with_retry(
+        model.chat, [ChatMessage(role="user", content="secret-input")],
+        label="user_profile", reply_check=ReplyCheck(str.strip, "personal", 2),
+        max_attempts=2, backoff_ms=0, logger=logging.getLogger(__name__),
+    )
+
+
+@pytest.mark.parametrize(("error", "attempts"), [
+    (LLMServiceError(503), 2), (LLMServiceError(401), 1),
+    (LLMTimeoutError("timeout"), 1), (LLMServiceError(empty_response=True), 2),
+])
+def test_retry_budget(error, attempts):
+    model = Mock()
+    model.chat.side_effect = error
+    with pytest.raises(type(error)):
+        _ask(model)
+    assert model.chat.call_count == attempts

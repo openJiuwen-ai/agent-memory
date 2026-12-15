@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 
 from jiuwen_memory.common.llm.base import LLM
+from jiuwen_memory.common.time_utils import YEAR_MONTH_RANGE, local_calendar_boundary
 
 from .model import EventTimePrecision
 
@@ -106,11 +107,12 @@ class SchemaTimeExtractor:
         self._llm = llm
         self._llm_enabled = bool(llm_enabled)
         self._min_window = max(0.0, float(min_window_days))
+        self._local_calendar = now is None
         self._now = now or (lambda: datetime.now(UTC))
 
     def extract(self, text: str) -> ExtractedTimeWindow:
         now = _aware(self._now())
-        result = _rule_based(str(text or ""), now)
+        result = _rule_based(str(text or ""), now, local_calendar=self._local_calendar)
         if not result.found and self._llm_enabled and self._llm is not None:
             result = self._extract_with_llm(text, now)
         return self._enforce_min_window(result)
@@ -161,11 +163,20 @@ class SchemaTimeExtractor:
         )
 
 
-def _rule_based(text: str, now: datetime) -> ExtractedTimeWindow:
+def _rule_based(text: str, now: datetime, *, local_calendar: bool) -> ExtractedTimeWindow:
     absolute = _absolute_range(text)
     if absolute.found:
+        # Absolute rules produce calendar dates, including mixed-precision ISO ranges.
+        # Resolve the exclusive end separately because the UTC offsets may differ.
+        if absolute.start is not None and absolute.end is not None:
+            return ExtractedTimeWindow(
+                local_calendar_boundary(absolute.start),
+                local_calendar_boundary(absolute.end),
+                absolute.precision,
+                absolute.source,
+            )
         return absolute
-    relative = _relative_range(text, now)
+    relative = _relative_range(text, now, local_calendar=local_calendar)
     if relative is None:
         return ExtractedTimeWindow()
     start, end, precision = relative
@@ -173,12 +184,7 @@ def _rule_based(text: str, now: datetime) -> ExtractedTimeWindow:
 
 
 def _absolute_range(text: str) -> ExtractedTimeWindow:
-    range_match = re.search(
-        r"(?P<sy>\d{4})\s*年(?:\s*(?P<sm>\d{1,2})\s*月)?"
-        r"\s*(?:至|到|—|-|~|～)\s*"
-        r"(?P<ey>\d{4})\s*年(?:\s*(?P<em>\d{1,2})\s*月)?",
-        text,
-    )
+    range_match = YEAR_MONTH_RANGE.search(text)
     if range_match:
         try:
             start = _month_or_year_start(range_match.group("sy"), range_match.group("sm"))
@@ -282,6 +288,8 @@ def _absolute_range(text: str) -> ExtractedTimeWindow:
 def _relative_range(
     text: str,
     now: datetime,
+    *,
+    local_calendar: bool,
 ) -> tuple[datetime, datetime, EventTimePrecision] | None:
     match = re.search(
         r"(?:最近|过去|近)\s*(\d+)\s*(天|日|周|星期)|"
@@ -304,6 +312,24 @@ def _relative_range(
             # 而非直接空窗——如「最近1000000000天，今天」应取今天窗。
             pass
 
+    # Rolling windows above measure elapsed time. Calendar periods use local wall time.
+    calendar_now = now.astimezone().replace(tzinfo=None) if local_calendar else now
+    window = _calendar_range(text, calendar_now)
+    if window is None:
+        return None
+    start, end, precision = window
+    if local_calendar:
+        start = local_calendar_boundary(start)
+        if end is not None:
+            end = local_calendar_boundary(end)
+    return start, end if end is not None else now, precision
+
+
+def _calendar_range(
+    text: str,
+    now: datetime,
+) -> tuple[datetime, datetime | None, EventTimePrecision] | None:
+    """An open upper bound means the original instant, even during a repeated DST hour."""
     lowered = text.casefold()
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     if "前天" in text or "day before yesterday" in lowered:
@@ -319,7 +345,7 @@ def _relative_range(
     if "上周" in text or "上星期" in text or "last week" in lowered:
         return week_start - timedelta(days=7), week_start, EventTimePrecision.DAY
     if "本周" in text or "这周" in text or "this week" in lowered:
-        return week_start, now, EventTimePrecision.DATETIME
+        return week_start, None, EventTimePrecision.DATETIME
 
     month_start = day_start.replace(day=1)
     if "上个月" in text or "上月" in text or "last month" in lowered:
@@ -329,7 +355,7 @@ def _relative_range(
         start = _next_month(month_start)
         return start, _next_month(start), EventTimePrecision.MONTH
     if "本月" in text or "这个月" in text or "this month" in lowered:
-        return month_start, now, EventTimePrecision.DATETIME
+        return month_start, None, EventTimePrecision.DATETIME
 
     year_start = month_start.replace(month=1)
     year_month_window = _year_month_window(text, now)
@@ -341,7 +367,7 @@ def _relative_range(
         start = _next_year(year_start)
         return start, _next_year(start), EventTimePrecision.YEAR
     if "今年" in text or "this year" in lowered:
-        return year_start, now, EventTimePrecision.DATETIME
+        return year_start, None, EventTimePrecision.DATETIME
     return None
 
 

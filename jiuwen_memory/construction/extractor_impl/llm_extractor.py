@@ -45,6 +45,7 @@ NOOP/UPDATE）。
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -59,6 +60,7 @@ from jiuwen_memory.common.log import (
     metadata_for_log,
     redact_for_log,
 )
+from jiuwen_memory.common.time_utils import local_calendar_boundary
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
 from jiuwen_memory.common.type_def import (
     MD_TITLE_KEY,
@@ -340,14 +342,17 @@ def _resolve_batch_source_ids(items: list, units: list[MemoryUnit]) -> list:
 def _parse_event_date(raw: str) -> datetime | None:
     """解析 LLM 输出的 event_date（ISO 8601）为 datetime；失败返回 None。
 
-    兼容带/不带时区、仅日期（YYYY-MM-DD）等形式。
+    仅日期按部署进程本地零点编码；带时间的值按原样解析。
     解析失败不阻断，返回 None；不继承来源消息的事件时间。
     """
     s = (raw or "").strip()
     if not s:
         return None
     try:
-        return datetime.fromisoformat(s)
+        parsed = datetime.fromisoformat(s)
+        if re.fullmatch(r"\d{4}-?\d{2}-?\d{2}", s):
+            return local_calendar_boundary(parsed)
+        return parsed
     except ValueError:
         logger.debug("Extractor._parse_event_date: cannot parse %r, fallback", s)
         return None

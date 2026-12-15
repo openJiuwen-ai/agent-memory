@@ -813,11 +813,13 @@ class HttpServer(Server):
                                     body["history_import"] = True
                                     import_ids = []
                                     for client in body["clients"]:
-                                        install_id = (
-                                            client.get("import_target") or client["target"]
-                                        )
-                                        if client["status"] == "connected" and install_id:
-                                            import_ids.append(install_id)
+                                        if client["status"] != "connected":
+                                            continue
+                                        # A live DSH import can differ from the saved scan.
+                                        if client["target"]:
+                                            import_ids.append(client["target"])
+                                        if client.get("import_target"):
+                                            import_ids.append(client["import_target"])
                                     body["import_jobs"] = imports.latest_jobs(
                                         import_ids
                                     )
@@ -947,7 +949,7 @@ class HttpServer(Server):
                 portal_route = path == "/portal" or self.path.startswith("/portal/api/")
                 verb = path.removeprefix("/v1/")
                 private_route = path.startswith("/local/hook/") or verb in CONFIG_VERBS or verb in {
-                    _PROFILE_PREFETCH_VERB, "read_md_file", "edit_md_file",
+                    _PROFILE_PREFETCH_VERB, "read_md_file", "edit_md_file", "delete_md_file",
                 }
                 if portal_route or self._uses_portal_session() or private_route:
                     self.send_header("Cache-Control", "no-store")

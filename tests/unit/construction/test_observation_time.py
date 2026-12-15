@@ -1,15 +1,19 @@
 """Relative dates use the matching source's message date in both extractors."""
 
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
+from jiuwen_memory.common import time_utils
+from jiuwen_memory.construction.extractor_impl import llm_extractor, observation_time
 from jiuwen_memory.construction.extractor_impl.dynamic_llm_extractor import DynamicLLMExtractor
-from jiuwen_memory.construction.extractor_impl.llm_extractor import ExtractorImpl
+from jiuwen_memory.construction.extractor_impl.llm_extractor import ExtractorImpl, _parse_event_date
 from jiuwen_memory.construction.extractor_impl.observation_time import (
     observation_date,
     observation_sources,
 )
+from jiuwen_memory.retrieval.query_parser_impl import time_parse
 from tests.unit.construction.test_dynamic_extraction_consolidation import (
     _FallbackExtractor,
     _ScriptedLLM,
@@ -23,8 +27,8 @@ pytestmark = pytest.mark.unit
 def test_each_source_has_its_own_date(dynamic):
     # pylint: disable=protected-access  # 白盒验证内部阶段与异常恢复，不扩大生产接口
     first, second = _unit("first", "昨天迁居北京"), _unit("second", "昨天迁居上海")
-    first.temporal.t_message = datetime(2026, 5, 1, tzinfo=UTC)
-    second.temporal.t_message = datetime(2026, 6, 1, tzinfo=UTC)
+    first.temporal.t_message = datetime(2026, 5, 1, tzinfo=timezone(timedelta(hours=8)))
+    second.temporal.t_message = datetime(2026, 6, 1, tzinfo=timezone(timedelta(hours=8)))
     llm = _ScriptedLLM(["[]"])
     if dynamic:
         extractor = DynamicLLMExtractor(llm, _FallbackExtractor())
@@ -71,8 +75,8 @@ def test_custom_date_prefix_is_applied_to_each_source():
         OBSERVATION_DATE_PREFIX = "Date context [{date}]\n"
 
     first, second = _unit("first", "yesterday"), _unit("second", "yesterday")
-    first.temporal.t_message = datetime(2026, 5, 1, tzinfo=UTC)
-    second.temporal.t_message = datetime(2026, 6, 1, tzinfo=UTC)
+    first.temporal.t_message = datetime(2026, 5, 1, tzinfo=timezone(timedelta(hours=8)))
+    second.temporal.t_message = datetime(2026, 6, 1, tzinfo=timezone(timedelta(hours=8)))
     llm = _ScriptedLLM(["[]"])
 
     CustomExtractor(llm, max_attempts=1)._llm_extract_batch([first, second])
@@ -90,7 +94,7 @@ def test_oversized_source_keeps_date_and_complete_content_across_chunks(dynamic)
     from jiuwen_memory.construction.prompt_guard import CONTENT_MAX_UNIT_CHARS
 
     source = _unit("large-source", "x" * (CONTENT_MAX_UNIT_CHARS + 100) + "SOURCE_TAIL")
-    source.temporal.t_message = datetime(2026, 5, 1, tzinfo=UTC)
+    source.temporal.t_message = datetime(2026, 5, 1, tzinfo=timezone(timedelta(hours=8)))
     llm = _ScriptedLLM(["[]"])
     if dynamic:
         DynamicLLMExtractor(llm, _FallbackExtractor())._extract_strategy(
@@ -107,3 +111,57 @@ def test_oversized_source_keeps_date_and_complete_content_across_chunks(dynamic)
     assert "SOURCE_TAIL" in prompts[-1], "the final chunk must retain the source tail"
     assert all("[TRUNCATED" not in prompt for prompt in prompts)
     assert source.content.endswith("SOURCE_TAIL"), "prompt guard must not mutate the source"
+
+
+@pytest.mark.parametrize("offset", [8, -5])
+@pytest.mark.parametrize("has_message_time", [False, True])
+def test_date_only_extraction_matches_local_search_window(monkeypatch, offset, has_message_time):
+    local_zone = timezone(timedelta(hours=offset))
+    local_hour = 4 if offset > 0 else 22
+    now = datetime(2026, 12, 8, local_hour, tzinfo=local_zone).astimezone(UTC)
+
+    class LocalClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(now.timestamp(), tz or local_zone)
+
+        def astimezone(self, tz=None):
+            value = self.replace(tzinfo=local_zone) if self.tzinfo is None else self
+            return datetime.astimezone(value, tz or local_zone)
+
+    for module in (observation_time, llm_extractor, time_parse, time_utils):
+        monkeypatch.setattr(module, "datetime", LocalClock)
+    source = _unit("source", "今天吃了麦当劳")
+    source.temporal.t_message = LocalClock.now(UTC) if has_message_time else None
+    event_day = observation_date(source)
+    assert event_day == "2026-12-08"
+    llm = _ScriptedLLM([json.dumps([{
+        "source_id": "1", "content": "吃了麦当劳", "event_date": event_day, "confidence": 1.0,
+    }])])
+    extracted, = ExtractorImpl(llm, max_attempts=1).extract([source])
+    assert f"observation_date: {event_day}" in llm.messages[0][1].content
+    event = extracted.temporal.t_event
+    assert event == datetime(2026, 12, 8, tzinfo=local_zone).astimezone(UTC)
+    for query in ("今天", "2026年12月8日"):
+        start, end = time_parse.parse_time(query)
+        assert start <= event < end
+    start, end = time_parse.parse_time("昨天")
+    assert not start <= event < end
+    precise = "2026-12-08T00:00:00Z"
+    assert _parse_event_date(precise) == datetime.fromisoformat(precise)
+
+
+def test_pre_epoch_message_uses_standard_offset_when_platform_rejects_date(monkeypatch):
+    class LimitedClock(datetime):
+        def astimezone(self, tz=None):
+            if tz is None or self.tzinfo is None:
+                raise OSError(22, "unsupported local time")
+            return super().astimezone(tz)
+
+    monkeypatch.setattr(time_utils.time, "timezone", -8 * 3600)
+    source = _unit("source", "今天")
+    source.temporal.t_message = LimitedClock(1949, 9, 30, 16, tzinfo=UTC)
+    assert observation_date(source) == "1949-10-01"
+    assert time_utils.local_calendar_boundary(LimitedClock(1949, 10, 1)) == (
+        datetime(1949, 9, 30, 16, tzinfo=UTC)
+    )

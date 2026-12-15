@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import NamedTuple
 
 
@@ -28,6 +28,18 @@ class Scope:
 # 取值与字段名对不上即 ``AttributeError``。新增第四项内核坐标时须同时给 ``Scope`` 加同名
 # 字段。落本模块而非构建层，是因为消费方跨安全层与构建层两侧，而安全层不得反向依赖构建层。
 KERNEL_COORD_KEYS: tuple[str, ...] = ("user", "agent", "session")
+
+# Scope 全部维度（从 Scope 字段动态派生，保持单一真源）。
+SCOPE_DIMS: tuple[str, ...] = tuple(item.name for item in fields(Scope))
+# 硬分区维度（非内核归属坐标维度，如 org/space，动态派生）。
+HARD_PARTITION_SCOPE_DIMS: tuple[str, ...] = tuple(
+    dim for dim in SCOPE_DIMS if dim not in KERNEL_COORD_KEYS
+)
+
+
+def is_pure_space_scope(scope: Scope) -> bool:
+    """判定是否为非空 ``space`` 且内核归属坐标全空的纯空间 Scope。"""
+    return bool(scope.space) and not any(getattr(scope, dim) for dim in KERNEL_COORD_KEYS)
 
 
 def space_id_from_scope(scope: Scope) -> str:

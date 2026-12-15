@@ -244,8 +244,7 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
     def summarize(_model, messages, **_options):
         request = json.loads(messages[-1].content)
         if "未来仍值得查阅" in messages[0].content:
-            body = "project" if "project" in request["memories"] else request["draft"]
-            return json.dumps({"summary": body})
+            return "project" if "project" in request["memories"] else "NO_MEMORY"
         prompts.append(request)
         current = request["current_profile"]
         if not current.startswith("## 人物档案\n"):
@@ -966,7 +965,7 @@ class TestAvailability:
 async def _assert_text_only_memory_works(provider: AgentMemoryMemoryProvider) -> None:
     assert {schema["name"] for schema in provider.get_tool_schemas()} == {
         "agent_memory_search", "agent_memory_conclude", "agent_memory_read_md_file",
-        "agent_memory_edit_md_file",
+        "agent_memory_edit_md_file", "agent_memory_delete_md_file",
     }
     await provider.initialize(user_id="user", scope_id="tenant")
     try:
@@ -992,7 +991,7 @@ def test_video_tools_require_sdk_callable_capability(monkeypatch, capabilities, 
     monkeypatch.setattr(provider, "_client", SimpleNamespace(**capabilities))
     assert {schema["name"] for schema in provider.get_tool_schemas()} == {
         "agent_memory_search", "agent_memory_conclude", "agent_memory_read_md_file",
-        "agent_memory_edit_md_file",
+        "agent_memory_edit_md_file", "agent_memory_delete_md_file",
     }
 
 
@@ -1078,7 +1077,7 @@ class TestSdkMode:
             config_path=str(tmp_path / "missing.yml"),
             security_provider=_security_provider(ApiScope(org="tenant", user="user")),
         )
-        assert len(provider.get_tool_schemas()) == 4
+        assert len(provider.get_tool_schemas()) == 5
         assert "agent_memory_video_submit" not in provider.system_prompt_block()
         with pytest.raises(FileNotFoundError):
             asyncio.run(provider.initialize())
@@ -1564,6 +1563,81 @@ class TestSdkMode:
         asyncio.run(run())
 
 
+def test_sdk_work_delete_tool_forgets_shared_profile_memory(monkeypatch, tmp_path):
+    """agent-memory #379：Work 会话经 delete 工具删除共享画像里的一条整记忆（进程内 SDK）。"""
+    from jiuwen_memory.control.types import BatchWriteItem
+
+    facts = iter(("用户的居住城市是呼伦贝尔", "用户喜欢喝咖啡"))
+
+    def profile_response(messages):
+        source = re.search(r"\[ID: ([^\]]+)\]", messages[1].content).group(1)
+        return json.dumps([{
+            "source_id": source, "content": next(facts), "project_fact": False,
+            "memory_class": "user_profile", "tier": "semantic", "confidence": 1.0,
+        }])
+
+    model = Mock(side_effect=profile_response)
+    monkeypatch.setattr(AgentLlmExtractor, "_call_llm_with_retry", model)
+    caller = ApiScope(org="tenant-sdk", user="sdk-delete")
+    provider = AgentMemoryMemoryProvider(
+        config_dict={"extractor": {"document_fact": {"target": "document_fact"}}},
+        security_provider=_security_provider(caller, role=Role.ROOT),
+    )
+
+    async def run():
+        await provider.initialize(user_id=caller.user, scope_id=caller.org)
+        try:
+            client = provider._client
+            for _ in range(2):
+                result = await client._api.batch_add_async(
+                    [BatchWriteItem(
+                        content="source text", scope=client._to_api_scope(provider.bound_scope()),
+                    )],
+                    security=client._security(),
+                    system_metadata={"infer": "true", "pipeline": "document_fact"},
+                    continue_on_error=True,
+                )
+                assert not result.outcomes[0].error, result.outcomes[0].error
+            read = json.loads(await provider.handle_tool_call(
+                "agent_memory_read_md_file", {"md_filename": "USER.md"},
+            ))
+            assert [block["memory"] for block in read["blocks"]] == [
+                "用户的居住城市是呼伦贝尔", "用户喜欢喝咖啡",
+            ]
+
+            deleted = json.loads(await provider.handle_tool_call(
+                "agent_memory_delete_md_file",
+                {"md_filename": "USER.md", "old_text": "呼伦贝尔"},
+            ))
+            assert deleted["success"] is True and len(deleted["deleted"]) == 1, deleted
+            text = (tmp_path / "USER.md").read_text(encoding="utf-8")
+            assert "呼伦贝尔" not in text and "用户喜欢喝咖啡" in text, text
+            read = json.loads(await provider.handle_tool_call(
+                "agent_memory_read_md_file", {"md_filename": "USER.md"},
+            ))
+            assert [block["memory"] for block in read["blocks"]] == ["用户喜欢喝咖啡"]
+
+            missing = json.loads(await provider.handle_tool_call(
+                "agent_memory_delete_md_file",
+                {"md_filename": "USER.md", "old_text": "不存在的记忆"},
+            ))
+            # 进程内模式直接透出内核 NotFoundError 文案；HTTP 模式则是 "rejected: HTTP 400 (...)"。
+            assert missing["success"] is False and "No matching" in missing["error"], missing
+            # 删到只剩一条仍可继续删除：整块遗忘不受「必须保留非空块」约束。
+            last = json.loads(await provider.handle_tool_call(
+                "agent_memory_delete_md_file", {
+                    "md_filename": "USER.md",
+                    "item_id": read["blocks"][0]["item_id"],
+                },
+            ))
+            assert last["success"] is True and last["count"] == 1, last
+            assert (tmp_path / "USER.md").read_text(encoding="utf-8") == ""
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(run())
+
+
 _DOCUMENT_FACT = "用户喜欢园艺"
 
 
@@ -1889,6 +1963,8 @@ def test_http_write_error_reaches_tool_and_preserves_breaker(
             result = json.loads(await provider.handle_tool_call(tool, {field: "A durable fact"}))
             if expected:
                 assert result == {"success": False, "error": expected}
+            elif scene == "team":
+                assert result == {"success": True, "written": 0, "status": "no_new_memory"}
             else:
                 assert result == {"success": True}
             assert client._consecutive_failures == failures
@@ -3757,11 +3833,14 @@ class TestCredentialIsolationAndProfileOverflow:
 
         class _MiniShadow:
             vec_enabled = False
+            supports_strict_scope = True
 
             def __init__(self, units):
                 self._map = {u.id: u for u in units}
+                self.strict_scopes = []
 
-            def search_fulltext(self, _scope, _query):
+            def search_fulltext(self, _scope, _query, *, strict_scope=False):
+                self.strict_scopes.append(strict_scope)
                 return [ScoredID(id=uid, score=-1.0) for uid in self._map]
 
             def get_units(self, _scope, unit_ids):
@@ -3813,6 +3892,7 @@ class TestCredentialIsolationAndProfileOverflow:
         assert [u.id for u, _ in vdedup.recall(other_normal)] == ["u-normal"]
         assert [u.id for u, _ in kdedup.recall(other_normal)] == ["u-normal"]
         assert [u.id for u, _ in sdedup.recall(other_normal)] == ["u-normal"]
+        assert storage.shadow_index().strict_scopes == [True]
         assert vdedup.recall(cred_unit) == []
         assert kdedup.recall(cred_unit) == []
         assert sdedup.recall(cred_unit) == []

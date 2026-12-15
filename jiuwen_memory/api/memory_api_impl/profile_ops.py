@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
 from contextlib import ExitStack
+from functools import partial
+from threading import Lock
 
 from jiuwen_memory.api.collective import Dimension, collective_coordinates
 from jiuwen_memory.common.errors import (
@@ -14,6 +15,7 @@ from jiuwen_memory.common.errors import (
     UnsupportedCapabilityError,
     ValidationError,
 )
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security.space_roles import SpaceAction
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import (
@@ -27,6 +29,7 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.common.type_def.memory_filter import collective_destination_of
 from jiuwen_memory.construction import EvolveMode, EvolveResult
 from jiuwen_memory.construction.dreaming import MemoryConsolidationOperator
+from jiuwen_memory.control.jobs_impl.evolve_job import run_consolidation
 from jiuwen_memory.storage.markdown_impl import profile_document
 from jiuwen_memory.storage.markdown_impl._md_path import (
     collective_document_lineage,
@@ -150,7 +153,15 @@ class ProfileOpsMixin:
         self, scope: Scope, security: RequestSecurityContext,
         check_cancelled: Callable[[], None], groups: list[CandidateGroup] | None,
         result: EvolveResult, run: ExitStack,
-    ) -> None:
+    ) -> list[Callable[[], list[str]]]:
+        summaries = []
+        published = Lock()
+
+        def record_summary(path: str) -> None:
+            with published:
+                result.summary_paths.append(path)
+                result.document_published = True
+
         access = self._profile_storage_access(security)
         for path, candidates in self._consolidation_targets(scope, security):
             check_cancelled()
@@ -158,6 +169,13 @@ class ProfileOpsMixin:
             self._run_consolidation(
                 scope, security, check_cancelled, groups, path, buckets, access, result, run,
             )
+
+            if self._long_term_summary is not None and groups is None and buckets:
+                summaries.append(partial(
+                    self._summarize_target, scope, security, check_cancelled, path, buckets,
+                    access, record_summary,
+                ))
+        return summaries
 
     def _consolidation_buckets(self, scope, security, path, candidates) -> list[Scope]:
         buckets = []
@@ -181,7 +199,7 @@ class ProfileOpsMixin:
         consolidation_owner: Scope | None = None,
     ) -> bool:
         try:
-            context = asyncio.run(self._queries.permission_context_for_unit(unit.id, unit.scope))
+            context = run_coro_sync(self._queries.permission_context_for_unit(unit.id, unit.scope))
             self._authorize(
                 security, context.scope, Action.READ, "get", unit.id, context=context,
             )
@@ -214,7 +232,7 @@ class ProfileOpsMixin:
 
         def authorize_write(unit: MemoryUnit, retired: bool) -> None:
             self._ensure_space_writable(unit.scope)
-            context = asyncio.run(self._queries.permission_context_for_unit(unit.id, unit.scope))
+            context = run_coro_sync(self._queries.permission_context_for_unit(unit.id, unit.scope))
             action = Action.DELETE if retired else Action.UPDATE
             operation = "delete" if retired else "update"
             self._authorize(security, context.scope, action, operation, unit.id, context=context)
@@ -235,66 +253,65 @@ class ProfileOpsMixin:
             replay_personal=self._document_mode and consolidation_owner is not None,
             **progress_options,
         )
-        if self._long_term_summary is not None and groups is None and buckets:
-            coordinates = collective_document_target(document) if document else None
-            if coordinates is not None and coordinates[0] == "agent":
-                coordinates = None
 
-            def inputs(candidates: list[Scope]) -> list[Scope]:
-                if coordinates is not None:
-                    dimension = Dimension(scope.org, scope.space, *coordinates)
-                    members = [
-                        member.scope for member in self._member_store().members(dimension)
-                        if member.status == "active"
-                    ]
-                    allowed_members = self._consolidation_buckets(scope, security, path, members)
-                    if len(allowed_members) != len(members):
-                        return []
-                    owners = {(m.org, m.space, m.user) for m in allowed_members}
-                    candidates = [*allowed_members, *(
-                        bucket for bucket in self._queries.candidate_scopes()
-                        if (bucket.org, bucket.space, bucket.user) in owners
-                    )]
-                return self._consolidation_buckets(scope, security, path, candidates)
+    def _summarize_target(
+        self, scope, security, check_cancelled, path, buckets, access, record_summary,
+    ) -> list[str]:
+        check_cancelled()
+        document = path if isinstance(path, str) else None
+        coordinates = collective_document_target(document) if document else None
+        if coordinates is not None and coordinates[0] == "agent":
+            coordinates = None
 
-            summary_buckets = inputs(buckets)
+        def inputs(candidates: list[Scope]) -> list[Scope]:
+            if coordinates is not None:
+                dimension = Dimension(scope.org, scope.space, *coordinates)
+                members = [
+                    member.scope for member in self._member_store().members(dimension)
+                    if member.status == "active"
+                ]
+                allowed_members = self._consolidation_buckets(scope, security, path, members)
+                if len(allowed_members) != len(members):
+                    return []
+                owners = {(m.org, m.space, m.user) for m in allowed_members}
+                candidates = [*allowed_members, *(
+                    bucket for bucket in self._queries.candidate_scopes()
+                    if (bucket.org, bucket.space, bucket.user) in owners
+                )]
+            return self._consolidation_buckets(scope, security, path, candidates)
 
-            def authorize_publish() -> None:
-                self._dreaming.check_authorization(security, scope, EvolveMode.MEMORY_CONSOLIDATE)
-                current = dict(self._consolidation_targets(scope, security))
-                if path not in current or inputs(current[path]) != summary_buckets:
-                    raise PermissionDeniedError("Long-term summary membership changed")
+        summary_buckets = inputs(buckets)
 
-            def summary_matches(unit: MemoryUnit) -> bool:
-                if document is None:
-                    return True
-                filename = str(unit.system_metadata.get(MD_FILENAME_KEY) or "")
-                source = memory_document_directory(filename)
-                directory = memory_document_directory(document)
-                if source == directory or source.startswith(f"{directory}/"):
-                    return True
-                # An older flat document may carry the same collective coordinates.
-                # Keep nested targets isolated by their enclosing project/team.
-                lineage = collective_document_lineage(document)
-                source_lineage = collective_document_lineage(filename)
-                return bool(lineage) and all(
-                    source_lineage.get(kind) == identifier for kind, identifier in lineage.items()
-                )
+        def authorize_publish() -> None:
+            self._dreaming.check_authorization(security, scope, EvolveMode.MEMORY_CONSOLIDATE)
+            current = dict(self._consolidation_targets(scope, security))
+            if path not in current or inputs(current[path]) != summary_buckets:
+                raise PermissionDeniedError("Long-term summary membership changed")
 
-            if summary_buckets:
-                start = len(result.summary_paths)
+        def summary_matches(unit: MemoryUnit) -> bool:
+            if document is None:
+                return True
+            filename = str(unit.system_metadata.get(MD_FILENAME_KEY) or "")
+            source = memory_document_directory(filename)
+            directory = memory_document_directory(document)
+            if source == directory or source.startswith(f"{directory}/"):
+                return True
+            # An older flat document may carry the same collective coordinates.
+            # Keep nested targets isolated by their enclosing project/team.
+            lineage = collective_document_lineage(document)
+            source_lineage = collective_document_lineage(filename)
+            return bool(lineage) and all(
+                source_lineage.get(kind) == identifier for kind, identifier in lineage.items()
+            )
 
-                def record_summary(path: str) -> None:
-                    result.summary_paths.append(path)
-                    result.document_published = True
-
-                paths = self._long_term_summary.summarize_documents(
-                    scope, summary_buckets, document, summary_matches,
-                    lambda unit: self._can_read_summary_input(unit, security),
-                    check_cancelled, access, authorize_publish=authorize_publish,
-                    on_publish=record_summary,
-                )
-                result.summary_paths[start:] = paths
+        if summary_buckets:
+            return self._long_term_summary.summarize_documents(
+                scope, summary_buckets, document, summary_matches,
+                lambda unit: self._can_read_summary_input(unit, security),
+                check_cancelled, access, authorize_publish=authorize_publish,
+                on_publish=record_summary,
+            )
+        return []
 
     def _read_profile_summary(
         self, scope: Scope, *, security: RequestSecurityContext,
@@ -359,15 +376,15 @@ class ProfileOpsMixin:
                 security, scope, Action.WRITE, "summary", space_action=SpaceAction.UPDATE,
             )
 
-        with ExitStack() as run:
-            self._consolidate_units(scope, security, check_cancelled, groups, result, run)
+        def consolidate(run: ExitStack) -> list[Callable[[], list[str]]]:
+            tasks = self._consolidate_units(scope, security, check_cancelled, groups, result, run)
             self._log_consolidation(scope, security, result)
-            if publish_profile:
-                check_cancelled()
-                result.profile_path = self._summarize_profile(
-                    scope, security, check_cancelled, groups, result,
-                )
-            check_cancelled()
+            return tasks
+
+        profile = partial(
+            self._summarize_profile, scope, security, check_cancelled, groups, result,
+        ) if publish_profile else None
+        run_consolidation(consolidate, profile, check_cancelled, result)
 
     def _summarize_profile(
         self, scope: Scope, security: RequestSecurityContext, check_cancelled: Callable[[], None],

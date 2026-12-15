@@ -712,6 +712,16 @@ class RoutingDomainStore(DomainStore):
     ) -> list[MemoryUnit]:
         return self._active_domain().get(scope, unit_ids, access=access, **kwargs)
 
+    def get_for_recall(
+        self,
+        scope: Scope,
+        unit_ids: list[str],
+        *,
+        access: StorageAccessContext | None = None,
+        **kwargs: Any,
+    ) -> list[MemoryUnit]:
+        return self._active_domain().get_for_recall(scope, unit_ids, access=access, **kwargs)
+
     def requested_shards(self, extensions: dict[str, Any] | None) -> frozenset[str] | None:
         """委托 active 数据面解析分片选择（逻辑分片 F09 D11）。"""
         return self._active_domain().requested_shards(extensions)
@@ -821,10 +831,16 @@ class RoutingDomainStore(DomainStore):
         *,
         project: str = "",
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
         access: StorageAccessContext | None = None,
+        team: str = "",
+        collective_path: str = "",
     ) -> list[MemoryUnit]:
         return self._active_domain().read_md_file(
-            scope, md_basename, project=project, line_range=line_range, access=access
+            scope, md_basename, project=project, line_range=line_range, access=access,
+            **({"body_contains": body_contains} if body_contains is not None else {}),
+            **({"team": team} if team else {}),
+            **({"collective_path": collective_path} if collective_path else {}),
         )
 
     def edit_md_file(
@@ -839,6 +855,24 @@ class RoutingDomainStore(DomainStore):
     ) -> list[MemoryUnit]:
         return self._active_domain().edit_md_file(
             scope, md_basename, old_text, new_text, project=project, access=access
+        )
+
+    def delete_md_file(
+        self,
+        scope: Scope,
+        md_basename: str,
+        old_text: str = "",
+        item_id: str = "",
+        *,
+        project: str = "",
+        access: StorageAccessContext | None = None,
+        team: str = "",
+        collective_path: str = "",
+        profile_scopes: list[Scope] | None = None,
+    ) -> list[str]:
+        return self._active_domain().delete_md_file(
+            scope, md_basename, old_text, item_id, project=project, team=team,
+            access=access, collective_path=collective_path, profile_scopes=profile_scopes,
         )
 
     def edit_shared_profile(

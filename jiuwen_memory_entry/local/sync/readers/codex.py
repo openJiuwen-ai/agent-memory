@@ -12,7 +12,12 @@ from pathlib import Path
 from jiuwen_memory_entry.local.hosts.codex import codex_home
 from jiuwen_memory_entry.local.sync.access import AccessDenied
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
-from jiuwen_memory_entry.local.sync.readers import _source, finish_scan, markdown_items
+from jiuwen_memory_entry.local.sync.readers import (
+    _source,
+    finish_scan,
+    markdown_items,
+    older_than,
+)
 
 
 def _memory_markdown(root: Path) -> list[Path]:
@@ -49,7 +54,7 @@ class CodexReader:
         if source.path.suffix == ".sqlite":
             return self._facts(source)
         if source.path.suffix == ".jsonl":
-            if since is not None and datetime.fromtimestamp(source.mtime) < since:
+            if older_than(source.mtime, since):
                 return []
             return self._rollout(source)
         return markdown_items(
@@ -140,7 +145,7 @@ def _scan_codex(self, access, *, types, since, limit):
                     when = datetime.fromisoformat(str(updated)) if updated else None
                 except ValueError:
                     when = None
-                if since is not None and when is not None and when < since:
+                if when is not None and older_than(when, since):
                     result.complete[key] = False
                     continue
                 result.items.append(
@@ -183,7 +188,7 @@ def _scan_codex(self, access, *, types, since, limit):
                     result.complete[key] = False
                     continue
                 try:
-                    if since is not None and datetime.fromtimestamp(path.stat().st_mtime) < since:
+                    if older_than(path.stat().st_mtime, since):
                         result.complete[key] = False
                         continue
                     text = access.open_text(path, kind="session_turn")

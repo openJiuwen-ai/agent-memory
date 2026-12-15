@@ -12,7 +12,7 @@ from contextlib import ExitStack, closing
 from dataclasses import replace
 from http.cookiejar import CookieJar
 from pathlib import PurePosixPath
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -443,7 +443,7 @@ def test_trusted_http_prefetch_reads_bound_team_summary(tmp_path, built_componen
             system_metadata=collective_landing_metadata("team", team, shareable=True),
         )])
         summary = LongTermMemorySummary(store, lambda: SimpleNamespace(
-            chat=lambda _: json.dumps({"summary": rule}),
+            chat=lambda _: rule,
         ))
         summary.summarize_documents(
             owner, [owner], collective_document_path("team", team),
@@ -1091,7 +1091,7 @@ def test_profile_skips_document_store_without_summary_support(
 
     monkeypatch.setattr(SqliteDocumentShadowIndex, "supports_profile_inputs", False)
     monkeypatch.setattr(
-        EchoLLM, "chat", lambda *_args, **_kwargs: '{"summary":"喜欢吃苹果。"}',
+        EchoLLM, "chat", lambda *_args, **_kwargs: "喜欢吃苹果。",
     )
     security = internal_context(build_dev_authenticator())
     owner = security.auth.actor
@@ -1135,6 +1135,55 @@ def test_profile_skips_document_store_without_summary_support(
         runtime.close()
 
 
+def test_long_term_summary_preserves_unreadable_sources_but_clears_deleted_ones(
+    tmp_path, built_component,
+):
+    from jiuwen_memory.api import assemble_runtime
+    from jiuwen_memory.construction.evolver_impl.long_term_memory_summary import (
+        LongTermMemorySummary,
+    )
+    from jiuwen_memory.control.engine import MemoryEngine
+    from jiuwen_memory.storage.security import StorageAccessContext
+    from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
+
+    security = internal_context(build_dev_authenticator())
+    owner = security.auth.actor
+    access = StorageAccessContext(actor=owner)
+    with closing(assemble_runtime(config=document_config(tmp_path))) as runtime:
+        unit = runtime.api.add("Use Markdown", owner, security=security)[0]
+        store = built_component(MemoryEngine).document_store
+        model = SimpleNamespace(chat=lambda messages: "保留 Markdown 格式。")
+        summary = LongTermMemorySummary(store, lambda: model)
+
+        def generate():
+            return summary.summarize_documents(
+                owner, [owner], None, lambda _: True, lambda _: True, lambda: None,
+                access, authorize_publish=lambda: None,
+            )
+
+        generate()
+        path = tmp_path / "memory/memory_summary.md"
+        previous = path.read_bytes()
+        assert "保留 Markdown 格式。" in previous.decode()
+        with patch.object(SqliteDocumentShadowIndex, "list_units", return_value=[(unit.id, b"{}")]):
+            assert store.list(owner, access=access).count == 0
+            with pytest.raises(BackendError):
+                generate()
+        assert path.read_bytes() == previous
+
+        store.delete(owner, [unit.id], access=access)
+        with patch.object(SqliteDocumentShadowIndex, "summary_headers", return_value={}):
+            assert generate() == []
+            assert path.read_bytes() == previous
+            assert not summary.read(owner, "memory/MEMORY.md", lambda _: True, access)["body"]
+        generate()
+        assert "暂无可保留的长期记忆。" in path.read_text(encoding="utf-8")
+
+        path.write_text("用户手工整理的正文", encoding="utf-8")
+        generate()
+        assert path.read_text(encoding="utf-8") == "用户手工整理的正文"
+
+
 def test_long_term_summary_rechecks_selected_memory_before_publish(
     tmp_path, monkeypatch, built_component,
 ):
@@ -1158,7 +1207,7 @@ def test_long_term_summary_rechecks_selected_memory_before_publish(
                 [unit] = store.get(owner, ["a"])
                 unit.segments[0].content = "持续使用青苹果"
                 store.update(owner, [unit])
-                return '{"summary":"喜欢吃苹果。"}'
+                return "喜欢吃苹果。"
             return "记录长期偏好。"
 
         monkeypatch.setattr(EchoLLM, "chat", respond)
@@ -1176,10 +1225,11 @@ def test_long_term_summary_rechecks_selected_memory_before_publish(
 
 
 def test_portal_profile_summary_reads_and_edits_existing_dreaming_document(
-    tmp_path, built_component,
+    tmp_path, built_component, monkeypatch,
 ):
     from jiuwen_memory.api import assemble_runtime
     from jiuwen_memory.api.memory_api_impl.dreaming import DreamingCoordinator
+    from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
     from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
     from jiuwen_memory.control.engine import MemoryEngine
     from jiuwen_memory.storage.markdown_impl import profile_document
@@ -1187,6 +1237,14 @@ def test_portal_profile_summary_reads_and_edits_existing_dreaming_document(
 
     security = internal_context(build_dev_authenticator())
     owner = security.auth.actor
+
+    def respond(_model, messages, **_options):
+        payload = json.loads(messages[-1].content)
+        if "new_memories" in payload:
+            return payload["current_profile"]
+        return _summary_reply(payload)
+
+    monkeypatch.setattr(EchoLLM, "chat", respond)
     path = tmp_path / profile_document.relative_path(owner)
     path.parent.mkdir(parents=True)
     initial_text = "## 用户偏好\n- 先给结论。\n\n<!-- keywords: 结论优先 | 中文交流 -->\n"
@@ -1864,7 +1922,7 @@ def test_dreaming_reuses_persisted_clusters_and_moves_an_edited_member(
         if "new_memories" in payload:
             return "## 偏好\n" + "\n".join(payload["new_memories"])
         if "未来仍值得查阅" in messages[0].content:
-            return '{"summary":""}'
+            return "NO_MEMORY"
         assert "max_tokens" not in options
         attempts += 1
         if attempts == 1:
@@ -2401,6 +2459,8 @@ def test_consolidation_cancellation_keeps_already_committed_results(
     security = internal_context(build_dev_authenticator())
     owner = security.auth.actor
     cancel = Event()
+    published_root = Event()
+    published_project = Event()
     check_cancelled = EvolveJob.check_cancelled
 
     def check(job):
@@ -2410,8 +2470,11 @@ def test_consolidation_cancellation_keeps_already_committed_results(
 
     def respond(_model, messages, **_kwargs):
         payload = json.loads(messages[-1].content)
+        if stage == "after_summary" and payload.get("audience") != "personal":
+            assert cancel.wait(5)
         if "new_memories" in payload:
             if stage == "in_profile":
+                assert published_root.wait(5) and published_project.wait(5)
                 cancel.set()
             return "## 偏好\n- 喜欢吃苹果"
         return _summary_reply(payload)
@@ -2431,8 +2494,13 @@ def test_consolidation_cancellation_keeps_already_committed_results(
 
         def publish_summary(*args, **kwargs):
             published = publish(*args, **kwargs)
-            if published and kwargs.get("document") and stage == "after_summary":
-                cancel.set()
+            if published and kwargs.get("document"):
+                if kwargs["document"] == "memory/MEMORY.md":
+                    published_root.set()
+                else:
+                    published_project.set()
+                if stage == "after_summary":
+                    cancel.set()
             return published
 
         monkeypatch.setattr(store, "commit_consolidation", commit_pair)
@@ -2464,12 +2532,12 @@ def test_consolidation_cancellation_keeps_already_committed_results(
         }
         expected_paths = expected.get(stage)
         assert expected_paths is not None
-        assert job.detail.get("summary_paths", []) == expected_paths
+        assert sorted(job.detail.get("summary_paths", [])) == expected_paths
         assert all((tmp_path / path).exists() for path in expected_paths)
 
 
 @pytest.mark.parametrize("stage", ["summary", "profile"])
-def test_dreaming_failure_preserves_consolidation_window(
+def test_document_retry_does_not_replay_committed_consolidation(
     tmp_path, monkeypatch, built_component, stage,
 ):
     from jiuwen_memory.api import EvolveMode, assemble_runtime
@@ -2481,16 +2549,22 @@ def test_dreaming_failure_preserves_consolidation_window(
     security = internal_context(build_dev_authenticator())
     owner = security.auth.actor
     failing = True
+    started = Barrier(2, timeout=5)
+    calls = []
 
     def respond(_model, messages, **_kwargs):
         payload = json.loads(messages[-1].content)
         profile = "new_memories" in payload
-        if failing and stage == ("profile" if profile else "summary"):
-            raise LLMTimeoutError("model gateway timed out")
+        kind = "profile" if profile else "summary"
+        calls.append(kind)
+        if failing:
+            started.wait()
+            if stage == kind:
+                raise LLMTimeoutError("model gateway timed out")
         if profile:
-            return "## 偏好\n- 喜欢用表格"
+            return "## 个人偏好与协作方式\n\n喜欢用表格。"
         if "memories" in payload:
-            return json.dumps({"summary": " ".join(payload["memories"])})
+            return " ".join(payload["memories"])
         return json.dumps(list(payload))
 
     monkeypatch.setattr(EchoLLM, "chat", respond)
@@ -2530,14 +2604,17 @@ def test_dreaming_failure_preserves_consolidation_window(
         failed = dream()
         assert failed.status.value == "failed", failed.detail
         assert failed.detail["error_type"] == "LLMTimeoutError"
+        assert failed.detail["profile_updated"] is (stage == "summary")
         assert "fact" in windows[0][1]
-        assert not advances
+        assert advances == [windows[0][0]]
 
+        calls.clear()
         failing = False
         retried = dream()
         assert retried.status.value == "succeeded", retried.detail
-        assert windows[1] == windows[0]
-        assert advances == [windows[0][0]]
+        assert windows[1][1] == []
+        assert calls == [stage]
+        assert advances == [windows[0][0], windows[1][0]]
 
 
 def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
@@ -2556,7 +2633,9 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
 
     security = internal_context(build_dev_authenticator())
     owner = security.auth.actor
+
     calls = []
+    documents = Barrier(2, timeout=5)
 
     class Consolidation(MemoryConsolidationOperator):
         def consolidate_units(
@@ -2568,6 +2647,7 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
 
     class Summary(LongTermSummaryOperator):
         def summarize_documents(self, scope, *args, **kwargs):
+            documents.wait()
             calls.append(("summary", scope))
             return []
 
@@ -2576,6 +2656,7 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
 
     def merge(_model, messages):
         assert json.loads(messages[-1].content)["new_memories"]
+        documents.wait()
         calls.append(("profile", owner))
         return "## 偏好\n- 喜欢用表格"
 
@@ -2603,8 +2684,9 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
             job = _wait_for_memory_consolidation(runtime.api, job_id, owner, security)
             assert job.status.value == "succeeded", job.detail
             assert job.detail["profile_path"]
-            assert calls == [("consolidation", owner), ("summary", owner), ("profile", owner)]
+            assert calls[0] == ("consolidation", owner)
+            assert sorted(calls[1:]) == [("profile", owner), ("summary", owner)]
 
 
 def _summary_reply(payload):
-    return json.dumps({"summary": " ".join([payload["draft"], *payload["memories"]]).strip()})
+    return " ".join(payload["memories"]).strip() or "NO_MEMORY"

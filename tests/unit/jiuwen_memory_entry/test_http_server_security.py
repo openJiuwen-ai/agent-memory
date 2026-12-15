@@ -1712,6 +1712,42 @@ def test_portal_session_rejects_changed_authenticated_identity(http_endpoint):
     assert browser.call("list", personal_list())[0] == 401
 
 
+def test_portal_continues_after_visible_edge_during_import(dev_http_endpoint):
+    """同一批新增记忆令旧快照失效，浏览器仍可从已读记录继续翻页。"""
+    from tests.integration.portal.test_document_portal import Browser, personal_list
+
+    base_url, _ = dev_http_endpoint
+    status, launch, _ = _request(
+        base_url, "/portal/api/launch", b"{}", key=None,
+        headers={"Origin": base_url, "Content-Type": "application/json"},
+    )
+    assert status == 200
+    browser = Browser(launch["portal_url"])
+
+    def add(agent):
+        payload = {
+            "content": f"imported memory from {agent}",
+            "scope": {"org": "local", "user": "developer", "agent": agent},
+        }
+        add_status, _, _ = _request(base_url, "/v1/add", json.dumps(payload).encode(), key=None)
+        assert add_status == 200
+
+    add("b")
+    add("c")
+    status, first = browser.call("list", {**personal_list(), "limit": 1})
+    assert status == 200 and first["count"] == 2 and first["offset"] == 0
+    edge = first["items"][0]
+    anchor = ["local", "", "developer", "b", "", edge["id"]]
+    add("a")
+    stale = personal_list(snapshot=first["snapshot"])
+    assert browser.call("list", {**stale, "offset": 1})[0] == 409
+    page = personal_list(page_anchor={"after": anchor})
+    status, following = browser.call("list", {**page, "limit": 1})
+    assert status == 200 and following["count"] == 3 and following["offset"] == 2
+    assert following["items"][0]["scope"]["agent"] == "c"
+    assert following["snapshot"] != first["snapshot"]
+
+
 def test_portal_real_write_list_search_and_detail(dev_http_endpoint):
     from tests.integration.portal.test_document_portal import (
         Browser,

@@ -848,6 +848,183 @@ def test_search_fulltext_relaxes_session(tmp_path) -> None:
     assert store.get_units(scope_s2, ["u1"]) == []
 
 
+def test_recall_and_relaxed_materialize_follow_scope_dims_hierarchy(tmp_path) -> None:
+    """仅非空 space 纯空间 Scope 放宽主体维，其余含主体维/空 space/strict_scope 严格隔离。"""
+    tokenizer = WhitespaceTokenizer()
+    embedder = HashingEmbedder(tokenizer=tokenizer, dim=16)
+    store = SqliteDocumentShadowIndex(
+        db_path=str(tmp_path / "shadow.db"),
+        tokenizer=tokenizer,
+        embedder=embedder,
+    )
+    project_scope = Scope(org="local", space="proj-a")
+    user_scope = Scope(org="local", space="proj-a", user="swarm-1", agent="main", session="s1")
+    other_agent = Scope(org="local", space="proj-a", user="swarm-1", agent="helper", session="s2")
+    codex_scope = Scope(org="local", space="proj-a", agent="codex-1")
+    other_space = Scope(org="local", space="proj-b", user="swarm-1", agent="main")
+    other_org = Scope(org="other", space="proj-a", user="swarm-1", agent="main")
+    try:
+        store.insert_units(project_scope, [_unit_scope("task-u", "alpha beta", project_scope)])
+        store.insert_units(user_scope, [_unit_scope("daily-u", "alpha beta", user_scope)])
+        store.insert_units(other_agent, [_unit_scope("helper-u", "alpha beta", other_agent)])
+        store.insert_units(codex_scope, [_unit_scope("codex-u", "alpha beta", codex_scope)])
+        store.insert_units(other_space, [_unit_scope("other-space-u", "alpha beta", other_space)])
+        store.insert_units(other_org, [_unit_scope("other-org-u", "alpha beta", other_org)])
+
+        # 1. 纯空间 Scope(org, space)：命中同项目空间所有 user/agent，严格隔离其他 space/org
+        ft_hits = store.search_fulltext(project_scope, TextQuery(text="alpha", top_k=10))
+        assert {h.id for h in ft_hits} == {"task-u", "daily-u", "helper-u", "codex-u"}
+
+        # 2. strict_scope=True：严格五维匹配（仅命中完全同 Scope 的 task-u）
+        strict_ft = store.search_fulltext(
+            project_scope, TextQuery(text="alpha", top_k=10), strict_scope=True
+        )
+        assert [h.id for h in strict_ft] == ["task-u"]
+
+        if store.vec_enabled:
+            vec = embedder.embed(["alpha beta"])[0]
+            # KNN 路径：纯空间 Scope 命中全部同空间主体，隔离其他 space/org
+            vec_hits = store.search_vector(project_scope, VectorQuery(vector=vec, top_k=10))
+            assert {h.id for h in vec_hits} == {"task-u", "daily-u", "helper-u", "codex-u"}
+            # 预过滤路径（带 category 谓词触发 prefilter SQL 分支）
+            prefilter_hits = store.search_vector(
+                project_scope,
+                VectorQuery(
+                    vector=vec,
+                    top_k=10,
+                    filters={"system_metadata.memory_class": {"eq": "long_term_memory"}},
+                ),
+            )
+            assert {h.id for h in prefilter_hits} == {"task-u", "daily-u", "helper-u", "codex-u"}
+            # strict_scope=True 在向量路径严格五维隔离
+            strict_vec = store.search_vector(
+                project_scope, VectorQuery(vector=vec, top_k=10), strict_scope=True
+            )
+            assert [h.id for h in strict_vec] == ["task-u"]
+            # 携带主体维时维持四段严格等值（不越权跨主体）
+            vec_exact_hits = store.search_vector(user_scope, VectorQuery(vector=vec, top_k=10))
+            assert {h.id for h in vec_exact_hits} == {"daily-u"}
+
+        # 3. 检索物化回读（relax_session=True）与召回同口径
+        materialized = store.get_units(
+            project_scope,
+            ["task-u", "daily-u", "helper-u", "codex-u", "other-space-u", "other-org-u"],
+            relax_session=True,
+        )
+        assert [u.id for u in materialized] == ["task-u", "daily-u", "helper-u", "codex-u"]
+
+        # 4. 含空主体维“空洞”的 Scope（仅 user 或仅 agent）必须走严格四段等值，不得越权跨主体
+        user_only = Scope(org="local", space="proj-a", user="swarm-1")
+        assert store.search_fulltext(user_only, TextQuery(text="alpha", top_k=10)) == []
+        agent_only = Scope(org="local", space="proj-a", agent="main")
+        assert store.search_fulltext(agent_only, TextQuery(text="alpha", top_k=10)) == []
+
+        # 5. 完整 user + agent：精确隔离同 user 下其他 agent
+        exact_agent_hits = store.search_fulltext(user_scope, TextQuery(text="alpha", top_k=10))
+        assert {h.id for h in exact_agent_hits} == {"daily-u"}
+
+        # 6. 普通点查（relax_session=False）与 list_units 仍保持严格 5 维隔离
+        assert [u.id for u in store.get_units(project_scope, ["task-u", "daily-u"])] == ["task-u"]
+        assert [uid for uid, _ in store.list_units(project_scope)] == ["task-u"]
+    finally:
+        store.close()
+
+
+def test_recall_scope_clause_reuses_scope_dims_and_keeps_hard_partitions() -> None:
+    """_recall_scope_clause 仅对非空 space 纯空间放宽主体维，其余走四段或五段严格等值。"""
+    # pylint: disable=protected-access
+    from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import _recall_scope_clause
+
+    # 空 space 严禁放宽主体维
+    sql_empty, params_empty = _recall_scope_clause(Scope())
+    assert sql_empty == ' AND "org"=? AND "space"=? AND "user"=? AND "agent"=?'
+    assert params_empty == ["", "", "", ""]
+
+    # 非空 space 且主体维全空：仅按硬分区维过滤
+    sql_space, params_space = _recall_scope_clause(Scope(org="local", space="proj-a"))
+    assert sql_space == ' AND "org"=? AND "space"=?'
+    assert params_space == ["local", "proj-a"]
+
+    # 携带任一主体维（含仅 user 或仅 agent 空洞）：严格四段等值
+    sql_user, params_user = _recall_scope_clause(
+        Scope(org="local", space="proj-a", user="alice", session="s1")
+    )
+    assert sql_user == ' AND "org"=? AND "space"=? AND "user"=? AND "agent"=?'
+    assert params_user == ["local", "proj-a", "alice", ""]
+
+    sql_agent, params_agent = _recall_scope_clause(
+        Scope(org="local", space="", user="", agent="bot-1", session="s1")
+    )
+    assert sql_agent == ' AND "org"=? AND "space"=? AND "user"=? AND "agent"=?'
+    assert params_agent == ["local", "", "", "bot-1"]
+
+    # strict_scope=True：完整五维严格等值
+    sql_strict, params_strict = _recall_scope_clause(
+        Scope(org="local", space="proj-a", session="s1"), strict_scope=True
+    )
+    assert sql_strict == ' AND "org"=? AND "space"=? AND "user"=? AND "agent"=? AND "session"=?'
+    assert params_strict == ["local", "proj-a", "", "", "s1"]
+
+
+def test_shadow_dedup_strict_scope_prevents_other_principals_crowding_top_k(tmp_path) -> None:
+    """P2 回归：ShadowDedup 在 Top-K 前严格五维隔离，不被其他主体相似记忆挤掉同 Scope 重复项。"""
+    from jiuwen_memory.construction.dedup_impl.shadow_dedup import ShadowDedup
+    from jiuwen_memory.storage.store_manager_impl.composite_store_manager import (
+        CompositeStoreManager,
+    )
+
+    tokenizer = WhitespaceTokenizer()
+    embedder = HashingEmbedder(tokenizer=tokenizer, dim=32)
+    store = SqliteDocumentShadowIndex(
+        db_path=str(tmp_path / "shadow.db"),
+        tokenizer=tokenizer,
+        embedder=embedder,
+    )
+    manager = CompositeStoreManager(shadow_index=store)
+    project_scope = Scope(org="local", space="proj-a")
+    try:
+        # 21 条其他主体近邻干扰记忆（超过 KNN 4 倍过采样 5 * 4 = 20），验证向量路也走严格预过滤
+        for idx in range(21):
+            other_scope = Scope(org="local", space="proj-a", user=f"user-{idx}", agent="main")
+            store.insert_units(
+                other_scope,
+                [
+                    _unit_scope(
+                        f"other-{idx}",
+                        "release checklist pipeline deployment verification",
+                        other_scope,
+                    )
+                ],
+            )
+        # 1 条同 Scope 的真实重复候选（略少一词，避免比干扰项分数更高）
+        store.insert_units(
+            project_scope,
+            [_unit_scope("same-scope-dup", "release checklist pipeline deployment", project_scope)],
+        )
+
+        # 1. 单独验证向量路径 strict_scope=True 在 21 条其他主体近邻下仍命中同 Scope 候选
+        if store.vec_enabled:
+            vec = embedder.embed(["release checklist pipeline deployment verification"])[0]
+            vec_hits = store.search_vector(
+                project_scope, VectorQuery(vector=vec, top_k=5), strict_scope=True
+            )
+            assert [hit.id for hit in vec_hits] == ["same-scope-dup"], (
+                "strict_scope=True 向量召回必须走预过滤，不得被 21 条其他主体近邻挤出 KNN 过采样"
+            )
+
+        # 2. 端到端验证 ShadowDedup 在 21 条其他主体近邻下仍命中同 Scope 重复候选
+        dedup = ShadowDedup(manager, embedder, top_k=5, min_similarity=0.5)
+        candidate = _unit_scope(
+            "incoming-u", "release checklist pipeline deployment verification", project_scope
+        )
+        hits = dedup.recall(candidate)
+        assert [unit.id for unit, _score in hits] == ["same-scope-dup"], (
+            "写入去重必须在 Top-K 截断前按严格 Scope 隔离，不被其他主体记忆挤掉真实重复项"
+        )
+    finally:
+        store.close()
+
+
 def test_list_units_by_md_does_not_filter_by_scope(tmp_path) -> None:
     """跨 scope 同 md_filename 两条都能查到（看门狗跨 scope 诊断语义回归锁）。"""
     store = _store(tmp_path)
@@ -1265,5 +1442,215 @@ def test_team_conclusions_do_not_suppress_ordinary_dedup(tmp_path, kind):
             "collective_diary": {"collective-diary"},
         }[kind]
         assert {hit.id for hit in hits} == expected
+    finally:
+        store.close()
+
+
+def test_session_only_scope_does_not_relax_principals_in_fulltext_vector_and_materialization(
+    tmp_path,
+):
+    """P1 #1：仅携带 session 的 Scope 不得被误判为纯空间 Scope 而在全文/向量/物化路径泄露记忆。"""
+    tokenizer = WhitespaceTokenizer()
+    embedder = HashingEmbedder(tokenizer, dim=64)
+    store = SqliteDocumentShadowIndex(
+        str(tmp_path / "session_only.db"), tokenizer=tokenizer, embedder=embedder,
+    )
+    alice_scope = Scope(org="local", space="proj-a", user="alice", agent="bot", session="s0")
+    space_only_scope = Scope(org="local", space="proj-a", user="", agent="", session="s0")
+    session_only_query = Scope(org="local", space="proj-a", user="", agent="", session="s1")
+    pure_space_query = Scope(org="local", space="proj-a")
+    try:
+        alice_unit = _unit_scope(
+            "alice-u1", "nebula release architecture", alice_scope, {"project": "proj-a"},
+        )
+        anon_unit = _unit_scope(
+            "anon-u1", "nebula release architecture", space_only_scope, {"project": "proj-a"},
+        )
+        store.insert_units(alice_scope, [alice_unit])
+        store.insert_units(space_only_scope, [anon_unit])
+
+        project_filter = FilterClause("system_metadata.project", FilterOp.EQ, "proj-a")
+        ft_hits = store.search_fulltext(
+            session_only_query,
+            TextQuery(text="nebula release architecture", top_k=10, filters=project_filter),
+        )
+        assert [h.id for h in ft_hits] == ["anon-u1"], (
+            "仅携带 session 时只能跨 session 命中 user='' & agent=''，严禁放宽命中 alice 记忆"
+        )
+
+        if store.vec_enabled:
+            vec_hits = store.search_vector(
+                session_only_query,
+                VectorQuery(
+                    vector=embedder.embed(["nebula release architecture"])[0],
+                    top_k=10,
+                    filters=project_filter,
+                ),
+            )
+            assert [h.id for h in vec_hits] == ["anon-u1"]
+
+        mat = store.get_units(session_only_query, ["alice-u1", "anon-u1"], relax_session=True)
+        assert [u.id for u in mat] == ["anon-u1"], (
+            "物化回读 relax_session=True 对仅携带 session 的 Scope 亦不得放宽主体维"
+        )
+
+        # 对照：完整 KERNEL_COORD_KEYS 全空的纯空间 Scope 仍可按硬分区维命中同空间全部记忆
+        pure_ft = store.search_fulltext(
+            pure_space_query,
+            TextQuery(text="nebula release architecture", top_k=10, filters=project_filter),
+        )
+        assert {h.id for h in pure_ft} == {"alice-u1", "anon-u1"}
+    finally:
+        store.close()
+
+
+def test_shadow_dedup_rejects_legacy_shadow_index_without_strict_scope_capability():
+    """P1 #3：未声明 supports_strict_scope=True 的旧 ShadowIndex 必须在装配期报错，不得静默降级。"""
+    from jiuwen_memory.construction.dedup_impl.shadow_dedup import ShadowDedup
+
+    class _LegacyShadow(DocumentShadowIndex):
+        def store_type(self):
+            return None
+
+        def health(self) -> None:
+            return None
+
+        def insert_units(self, scope, units) -> None:
+            _ = (scope, units)
+
+        def get_units(self, scope, unit_ids, *, relax_session=False):
+            _ = (scope, unit_ids, relax_session)
+            return []
+
+        def find_unit_ids_by_content_hash(self, scope, content_hash):
+            _ = (scope, content_hash)
+            return []
+
+        def update_units(self, scope, units) -> None:
+            _ = (scope, units)
+
+        def delete_units(self, scope, unit_ids) -> None:
+            _ = (scope, unit_ids)
+
+        def list_units(self, scope):
+            _ = scope
+            return []
+
+        def list_units_by_md(self, scope, md_filename, *, lifecycle=None):
+            _ = (scope, md_filename, lifecycle)
+            return []
+
+        def latest_scope_by_md(self, scope, md_filename):
+            _ = (scope, md_filename)
+            return None
+
+        def search_fulltext(self, scope, query):  # pylint: disable=arguments-differ
+            _ = (scope, query)
+            return []
+
+        def search_vector(self, scope, query):  # pylint: disable=arguments-differ
+            _ = (scope, query)
+            return []
+
+    class _Storage:
+        def __init__(self, shadow):
+            self._shadow = shadow
+
+        @staticmethod
+        def has_shadow_index() -> bool:
+            return True
+
+        def shadow_index(self, _name: str = "default"):
+            return self._shadow
+
+    legacy = _LegacyShadow()
+    assert legacy.supports_strict_scope is False
+    embedder = HashingEmbedder(WhitespaceTokenizer(), dim=32)
+    with pytest.raises(RuntimeError, match="supports_strict_scope"):
+        ShadowDedup(_Storage(legacy), embedder)  # type: ignore[arg-type]
+
+
+def test_shadow_dedup_does_not_swallow_type_error_on_broken_strict_scope_plugin():
+    """P1 #3：错误声明 supports_strict_scope=True 却缺参数的插件不得被静默吞掉。"""
+    from jiuwen_memory.construction.dedup_impl.shadow_dedup import ShadowDedup
+
+    class _BrokenShadow:
+        vec_enabled = False
+        supports_strict_scope = True
+
+        @staticmethod
+        def search_fulltext(scope, query):
+            _ = (scope, query)
+            return []
+
+        @staticmethod
+        def get_units(scope, unit_ids):
+            _ = (scope, unit_ids)
+            return []
+
+    class _Storage:
+        @staticmethod
+        def has_shadow_index() -> bool:
+            return True
+
+        @staticmethod
+        def shadow_index(_name: str = "default"):
+            return _BrokenShadow()
+
+    dedup = ShadowDedup(
+        _Storage(), HashingEmbedder(WhitespaceTokenizer(), dim=32),  # type: ignore[arg-type]
+    )
+    with pytest.raises(TypeError):
+        dedup.recall(_unit("cand-1", "alpha beta"))
+
+
+def test_vector_strict_scope_survives_high_density_cross_project_interference(tmp_path):
+    """P2 #7：跨项目高密度向量干扰下，strict_scope=True 预过滤与全文召回均稳定命中本作用域目标。"""
+    pytest.importorskip("sqlite_vec")
+
+    tokenizer = WhitespaceTokenizer()
+    embedder = HashingEmbedder(tokenizer, dim=64)
+    store = SqliteDocumentShadowIndex(
+        str(tmp_path / "cross_proj_vec.db"), tokenizer=tokenizer, embedder=embedder,
+    )
+    target_scope = Scope(org="local", space="proj-a", user="u1", agent="a1", session="s1")
+    noise_scope = Scope(org="local", space="proj-other", user="u2", agent="a2", session="s2")
+    try:
+        noise_units = [
+            _unit_scope(
+                f"noise-{i}", "nebula vector target", noise_scope, {"project": "proj-other"}
+            )
+            for i in range(25)
+        ]
+        target_unit = _unit_scope(
+            "target-a",
+            "nebula vector target " + "context " * 15,
+            target_scope,
+            {"project": "proj-a"},
+        )
+        store.insert_units(noise_scope, noise_units)
+        store.insert_units(target_scope, [target_unit])
+        assert store.vec_enabled
+
+        vec_hits = store.search_vector(
+            target_scope,
+            VectorQuery(
+                vector=embedder.embed(["nebula vector target"])[0],
+                top_k=5,
+                filters=FilterClause("system_metadata.project", FilterOp.EQ, "proj-a"),
+            ),
+            strict_scope=True,
+        )
+        assert [h.id for h in vec_hits] == ["target-a"]
+
+        ft_hits = store.search_fulltext(
+            target_scope,
+            TextQuery(
+                text="nebula vector target",
+                top_k=5,
+                filters=FilterClause("system_metadata.project", FilterOp.EQ, "proj-a"),
+            ),
+        )
+        assert [h.id for h in ft_hits] == ["target-a"]
     finally:
         store.close()

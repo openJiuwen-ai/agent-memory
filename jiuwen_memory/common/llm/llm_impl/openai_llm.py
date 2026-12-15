@@ -32,7 +32,7 @@ from jiuwen_memory.common._support import (
 from jiuwen_memory.common.base import PluginType
 from jiuwen_memory.common.egress import declare
 from jiuwen_memory.common.errors import HealthCheckError, LLMServiceError, LLMTimeoutError
-from jiuwen_memory.common.llm.base import LlmProducer
+from jiuwen_memory.common.llm.base import LlmProducer, chat_usage
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import ChatMessage
 
@@ -74,7 +74,11 @@ class OpenAILLM(LLM):
         ssl_ca_cert: str | None = None,
         config_source: ConfigSource | None = None,
         config_namespace: str = "llm",
+        context_window: int | None = None,
     ) -> None:
+        if context_window is not None and (type(context_window) is not int or context_window <= 0):
+            raise ValueError("llm_context_window must be a positive integer")
+        self.context_window = context_window
         self._fallback_model = model_name
         self._default_temperature = default_temperature
         self._default_max_tokens = default_max_tokens
@@ -91,6 +95,10 @@ class OpenAILLM(LLM):
         self._client_lock = RLock()
         self._client = None  # 惰性创建（见 client 属性）
         self._client_fingerprint: tuple[str, str | None, bool, str | None] | None = None
+
+    @property
+    def output_token_limit(self) -> int:
+        return self._default_max_tokens
 
     @property
     def client(self) -> openai.OpenAI:
@@ -214,6 +222,12 @@ class OpenAILLM(LLM):
             finish_reason = "other"
         usage = getattr(response, "usage", None)
         completion_tokens = getattr(usage, "completion_tokens", None)
+        counters = chat_usage.get()
+        if counters is not None:
+            prompt_tokens = getattr(usage, "prompt_tokens", None)
+            counters.input_tokens = prompt_tokens if type(prompt_tokens) is int else None
+            counters.output_tokens = completion_tokens if type(completion_tokens) is int else None
+            counters.finish_reason = finish_reason
         reasoning_tokens = getattr(
             getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None
         )
@@ -296,6 +310,7 @@ def _build(config):
         api_key=config.get("llm_api_key") or "",
         default_temperature=config.get("llm_temperature", 0.0),
         default_max_tokens=config.get("llm_max_tokens", 4096),
+        context_window=config.get("llm_context_window"),
         timeout=call_policy.timeout,
         max_retries=call_policy.max_retries,
         ssl_verify=ssl.verify,

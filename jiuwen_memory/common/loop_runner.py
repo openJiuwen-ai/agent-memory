@@ -12,10 +12,16 @@ loop（daemon 线程 ``run_forever``），生命周期由持有者显式关闭�
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 from collections.abc import Coroutine
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
+
+# 标记「当前线程是某个 LoopRunner 的 loop 线程」——run_coro_sync 据此拒绝自阻塞桥接。
+_loop_thread = threading.local()
 
 
 class LoopRunner:
@@ -75,6 +81,7 @@ class LoopRunner:
                 loop = runtime.get_loop()
                 loop.set_default_executor(executor)
                 self._loop = loop
+                _loop_thread.owned = True
                 ready.set()
                 loop.run_forever()
         except Exception as exc:
@@ -128,3 +135,59 @@ class LoopRunner:
             coro.close()
             raise
         return future.result(timeout)
+
+
+def run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
+    """同步等待协程结果；调用线程已有活动 loop 时改在独立守护线程执行。
+
+    同步 API 入口用 ``asyncio.run`` 桥接协程，活动 loop 内会直接抛
+    ``RuntimeError: asyncio.run() cannot be called from a running event loop``
+    （Issue #378），asyncio 宿主（openjiuwen WorkflowComponent、FastAPI async
+    处理函数、Jupyter）因此无法调用 ``add`` / ``search`` 等同步方法。
+    无活动 loop 时本函数等价 ``asyncio.run``：同线程执行、不建线程、语义不变。
+
+    活动 loop 内的调用会占住调用线程（即该 loop 线程）直到协程结束，其他
+    请求、定时器与回调在此期间停摆；协程若依赖这个被占住的 loop 才能推进
+    会互相等待，异步调用方应优先用 ``*_async`` 入口或 ``asyncio.to_thread``。
+
+    ``LoopRunner`` 自有 loop 线程内直接拒绝（抛 ``RuntimeError``）：那些 loop 是
+    调度器与写入链路的后台宿主，桥接协程常要 ``run_coroutine_threadsafe`` 提交回
+    被占住的 loop（``scheduler.submit`` 的建树/中期转换任务），阻塞等待即双向死锁。
+    shortcut: 按线程整体拒绝，不区分协程是否真依赖该 loop；若出现必须在自有 loop
+    线程内同步调用的合法场景，改为按目标 loop 精确判定。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    if getattr(_loop_thread, "owned", False):
+        coro.close()
+        raise RuntimeError(
+            "run_coro_sync cannot bridge from a LoopRunner loop thread: the coroutine may "
+            "need this blocked loop (e.g. scheduler submit) and deadlock; "
+            "use the *_async entry or asyncio.to_thread"
+        )
+
+    # 桥接线程没有调用方上下文，trace 与审计依赖的 ContextVar 需显式带过去。
+    ctx = contextvars.copy_context()
+    results: list[_T] = []
+    errors: list[BaseException] = []
+
+    def _bridge() -> None:
+        try:
+            results.append(ctx.run(asyncio.run, coro))
+        except BaseException as exc:  # noqa: BLE001 协程异常原样回传调用线程
+            errors.append(exc)
+
+    # 守护线程：协程卡死时不得拦住解释器退出。
+    thread = threading.Thread(target=_bridge, name="agent-memory-sync-bridge", daemon=True)
+    try:
+        thread.start()
+    except BaseException:
+        coro.close()
+        raise
+    thread.join()
+    if errors:
+        raise errors[0]
+    return results[0]

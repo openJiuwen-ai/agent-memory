@@ -44,6 +44,28 @@ class SourceReader(Protocol):
         ...
 
 
+def older_than(moment: float | datetime, since: datetime | None) -> bool:
+    """moment 是否早于增量截止时间 since。
+
+    naive since 按本地墙钟比较（沿用 CLI 语义）：`datetime.timestamp()` 在 Windows 上对
+    1970 年前的日期会抛 OSError，naive 截止时间不能走它。带时区的 since 按真实时刻比较，
+    否则夏令时回拨会把先后顺序比反。
+    """
+    if since is None:
+        return False
+    if since.tzinfo is not None:
+        when = moment if isinstance(moment, datetime) else datetime.fromtimestamp(
+            moment, tz=since.tzinfo
+        )
+        if when.tzinfo is None:
+            when = when.astimezone()
+        return when < since
+    wall = moment if isinstance(moment, datetime) else datetime.fromtimestamp(moment)
+    if wall.tzinfo is not None:
+        wall = wall.astimezone().replace(tzinfo=None)
+    return wall < since
+
+
 def finish_scan(access, result: ScanResult) -> ScanResult:
     if access.truncated:
         for key in result.complete:
@@ -112,22 +134,28 @@ def _item_root(access, path) -> str:
 def scan_markdown(
     access, path, *, host: str, kind: str, collection: str, whole_file: bool = False,
     result: ScanResult | None = None,
+    prepare: Callable[[str], str] | None = None,
+    occurred_at: datetime | None = None,
+    source_root: Path | None = None,
 ) -> list[ImportItem]:
     # 先在整段文本上去掉成对的召回注入块，避免标记与召回条目被拆到不同 chunk，
     # 使逐条 strip_context_blocks 失效；只删成对块，未闭合标记不吞掉其后条目。
     # engine 中的逐条 strip_context_blocks 保留作双保险。
     text = strip_closed_context_blocks(access.open_text(path, kind=kind))
+    if prepare is not None:
+        text = prepare(text)
+    root = str(source_root) if source_root is not None else _item_root(access, path)
     if whole_file:
         return [
             ImportItem(
                 item_id=ItemId(kind, collection, "file"),
                 text=text,
                 locator=collection,
-                root=_item_root(access, path),
+                occurred_at=occurred_at,
+                root=root,
             )
         ]
     items = []
-    root = _item_root(access, path)
     bare_headings: set[str] = set()
     for index, chunk in enumerate(split_markdown(text, bare_headings=bare_headings)):
         digest = normalized_digest(chunk)
@@ -136,6 +164,7 @@ def scan_markdown(
                 item_id=ItemId(kind, collection, digest),
                 text=chunk,
                 locator=f"{collection}#{index + 1}",
+                occurred_at=occurred_at,
                 root=root,
             )
         )
@@ -154,11 +183,14 @@ def markdown_items(
     kind: str,
     occurred_at: datetime | None = None,
     claimed_author: str | None = None,
+    prepare: Callable[[str], str] | None = None,
 ) -> list[ImportItem]:
     text, _truncated = read_text(path)
     # 拆分前先剔除成对召回注入块，保证标记与召回条目不会被当成独立记忆导入；
     # 未闭合标记原样保留，其后的条目不会被当成源端已删除。
     text = strip_closed_context_blocks(text)
+    if prepare is not None:
+        text = prepare(text)
     relative = path.relative_to(root).as_posix()
     chunks = split_markdown(text)
     items: list[ImportItem] = []

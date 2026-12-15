@@ -2358,11 +2358,14 @@ class _AddResult:
     产空或派生记忆全量 dedup 是**合法结果**，不能与失败混淆（§6.2-A）。
     写锁超时与 HTTP 写入故障通过 AgentMemoryClientError 透出；未分类的 SDK
     写入故障返回 None。
+    ``written`` 是完整返回数组中的条目数，零表示本次没有新增条目；不能据此
+    区分抽取零候选和全部去重，也不能推断目标事实已经存在。
     """
 
     item_id: str | None
     content: str = ""
     tier: str = ""
+    written: int = 0
 
 
 class AgentMemoryTransportError(RuntimeError):
@@ -2522,6 +2525,23 @@ class _AgentMemoryClient:
         """md 文件内唯一替换，返回受影响的**新** unit 列表（md文件接口 F08）。
 
         传输失败 → None；业务错误（old_text 不存在/不唯一、非文档模式）向上抛。
+        """
+        raise NotImplementedError
+
+    async def delete_md_file(
+        self,
+        md_filename: str,
+        scope,
+        old_text: str = "",
+        item_id: str = "",
+        *,
+        project: str = "",
+        team: str = "",
+        target=None,
+    ) -> list[str] | None:
+        """md 文件内删除一个记忆块，返回被删除的 unit_id 列表（md文件接口 F08）。
+
+        传输失败 → None；业务错误（old_text 未命中/命中多块、非文档模式）向上抛。
         """
         raise NotImplementedError
 
@@ -2909,11 +2929,20 @@ class _HttpClient(_AgentMemoryClient):
                     raise AgentMemoryClientError(_WRITE_LOCK_TIMEOUT_MESSAGE)
                 if raise_on_error and 400 <= resp.status_code < 500:
                     reason = ""
-                    if verb == "edit_md_file":
+                    if verb in {"edit_md_file", "delete_md_file"}:
                         if error_body.get("error") == "NotFoundError":
-                            reason = " (document or old_text not found)"
+                            reason = (
+                                " (document or memory block not found)"
+                                if verb == "delete_md_file"
+                                else " (document or old_text not found)"
+                            )
                         elif str(error_body.get("message", "")).startswith("old_text not unique"):
                             reason = " (old_text not unique)"
+                    if verb == "delete_md_file" and not reason and isinstance(
+                        error_body.get("message"), str
+                    ):
+                        # 删除的定位失败原因（命中多块需传 item_id 等）要透给 LLM 才能自我纠正。
+                        reason = f" ({error_body['message'][:200]})"
                     raise AgentMemoryClientError(
                         f"{path} rejected: HTTP {resp.status_code}{reason}."
                     )
@@ -3082,6 +3111,7 @@ class _HttpClient(_AgentMemoryClient):
             item_id=unit.get("id"),
             content=self._content_view(unit),
             tier=unit.get("tier", ""),
+            written=len(units),
         )
 
     async def batch_add(
@@ -3129,6 +3159,7 @@ class _HttpClient(_AgentMemoryClient):
             return None
         succeeded = 0
         first_unit: dict[str, Any] | None = None
+        written = 0
         for idx, outcome in enumerate(outcomes):
             if not isinstance(outcome, Mapping):
                 logger.warning(
@@ -3145,6 +3176,7 @@ class _HttpClient(_AgentMemoryClient):
                 )
                 continue
             succeeded += 1
+            written += len(outcome.get("units") or [])
             if first_unit is None and isinstance(outcome.get("units"), list):
                 first_unit = next(
                     (c for c in outcome["units"] if isinstance(c, dict)), None
@@ -3157,6 +3189,7 @@ class _HttpClient(_AgentMemoryClient):
             item_id=first_unit.get("id"),
             content=self._content_view(first_unit),
             tier=first_unit.get("tier", ""),
+            written=written,
         )
 
     async def continuity_call(self, verb: str, payload: dict) -> dict:
@@ -3359,6 +3392,38 @@ class _HttpClient(_AgentMemoryClient):
             request_headers=self._request_headers(),
         )
         return [unit_view(unit) for unit in validated_units("edit_md_file", units)]
+
+    async def delete_md_file(  # pylint: disable=too-many-arguments
+        self, md_filename, scope, old_text="", item_id="", *, project="", team="", target=None
+    ) -> list[str] | None:
+        """md 文件内删除一个记忆块（md文件接口 F08）。响应是被删 unit_id 的顶层数组。
+
+        4xx（old_text 未命中/命中多块、非文档模式）抛 :class:`AgentMemoryClientError`
+        透出；写请求超时标记结果未知。
+        """
+        payload: dict[str, Any] = {
+            "context": (
+                {"scope": self._request_scope(scope), "extensions": {"collective_target": target}}
+                if self._request_coordinates() is not None
+                else self._context_payload(scope, project, team=team)
+            ),
+            "md_filename": md_filename,
+            "old_text": old_text,
+            "item_id": item_id,
+        }
+        logger.info(
+            "[AgentMemoryMemoryProvider/http] delete_md_file file=%s project=%s old_len=%d",
+            md_filename,
+            metadata_for_log(project or ""),
+            len(old_text),
+        )
+        deleted = await self._post_verb(
+            "delete_md_file", payload, write=True, raise_on_error=True,
+            request_headers=self._request_headers(),
+        )
+        if not isinstance(deleted, list) or not all(isinstance(item, str) for item in deleted):
+            raise AgentMemoryClientError("Memory delete_md_file returned an invalid response.")
+        return deleted
 
     async def evolve_extract(self, scope) -> None:
         """触发批量 EXTRACT。响应是裸 job_id 字符串（无信封）。"""
@@ -4023,6 +4088,7 @@ class _InProcessClient(_AgentMemoryClient):
             item_id=unit.id,
             content=unit.content,
             tier=getattr(getattr(unit, "tier", None), "value", ""),
+            written=len(units),
         )
 
     async def batch_add(
@@ -4073,6 +4139,7 @@ class _InProcessClient(_AgentMemoryClient):
             return None
         succeeded = 0
         first_unit = None
+        written = 0
         for idx, outcome in enumerate(outcomes):
             if getattr(outcome, "error", ""):
                 logger.warning(
@@ -4083,6 +4150,7 @@ class _InProcessClient(_AgentMemoryClient):
                 )
                 continue
             succeeded += 1
+            written += len(getattr(outcome, "units", None) or [])
             if first_unit is None and getattr(outcome, "units", None):
                 first_unit = outcome.units[0]
         if succeeded == 0:
@@ -4093,6 +4161,7 @@ class _InProcessClient(_AgentMemoryClient):
             item_id=first_unit.id,
             content=first_unit.content,
             tier=getattr(getattr(first_unit, "tier", None), "value", ""),
+            written=written,
         )
 
     @track_memory_operation
@@ -4250,6 +4319,27 @@ class _InProcessClient(_AgentMemoryClient):
             }
             for unit in units
         ]
+
+    @track_memory_operation
+    async def delete_md_file(  # pylint: disable=too-many-arguments
+        self, md_filename, scope, old_text="", item_id="", *, project="", team="", target=None
+    ) -> list[str] | None:
+        api_scope = self._to_api_scope(scope)
+        context = (
+            Context(scope=api_scope, extensions={"collective_target": target})
+            if self._request_coordinates() is not None
+            else self._md_context(api_scope, project, team=team)
+        )
+        # delete_md_file 同步方法（to_thread）；old_text 未命中/命中多块抛
+        # NotFoundError/ValidationError，向上透出。
+        return await asyncio.to_thread(
+            self._api.delete_md_file,
+            context,
+            md_filename,
+            old_text,
+            item_id=item_id,
+            security=self._request_security(),
+        )
 
     async def evolve_extract(self, scope) -> None:
         api_scope = self._to_api_scope(scope)
