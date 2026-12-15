@@ -176,7 +176,7 @@ def test_recall_verifies_every_plan_and_refreshes_only_unknown_index_names(monke
     assert store._bm25_index_names == {"rebuilt"}
 
 
-def test_recall_refuses_missing_plan_and_invalid_metadata(monkeypatch):
+def test_recall_refuses_missing_plan_and_degrades_invalid_metadata(monkeypatch):
     store = make_store()
     cursor = search_cursor(monkeypatch, store)
     cursor.one.clear()
@@ -184,8 +184,9 @@ def test_recall_refuses_missing_plan_and_invalid_metadata(monkeypatch):
         store.recall(SCOPE, TextQuery(text="q"), ["metadata"])
     assert cursor.calls[-1][0].startswith("EXPLAIN")
     search_cursor(monkeypatch, store, rows=[("a", 1.0, "not json")])
-    with pytest.raises(ValueError):
-        store.recall(SCOPE, TextQuery(text="q"), ["metadata"])
+    hits = store.recall(SCOPE, TextQuery(text="q"), ["metadata"])
+    assert hits, "corrupt metadata should not block recall"
+    assert hits[0].metadata == {}, "corrupt metadata degrades to empty dict"
 
 
 def test_search_uses_native_score_and_filters_inside_limit(monkeypatch):
