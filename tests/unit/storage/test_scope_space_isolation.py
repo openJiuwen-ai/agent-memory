@@ -14,11 +14,13 @@ from jiuwen_memory.storage._support import (
     scope_dims,
     scope_namespace,
     scope_namespace_key,
+    scope_namespace_logical_id,
     scope_path_parts,
     scope_segments,
 )
 from jiuwen_memory.storage.fs_impl.in_memory_fs_store import InMemoryFSStore
 from jiuwen_memory.storage.fs_impl.local_fs import LocalFSStore
+from jiuwen_memory.storage.fulltext_impl.elasticsearch_fulltext import ElasticsearchFulltextStore
 from jiuwen_memory.storage.fulltext_impl.in_memory_fulltext_store import InMemoryFulltextStore
 from jiuwen_memory.storage.fusion_impl.in_memory_fusion_store import InMemoryFusionStore
 from jiuwen_memory.storage.graph_impl.in_memory_graph_store import InMemoryGraphStore
@@ -36,7 +38,9 @@ from jiuwen_memory.storage.types import (
     VectorQuery,
     VectorRecord,
 )
+from jiuwen_memory.storage.vector_impl import milvus_vector
 from jiuwen_memory.storage.vector_impl.in_memory_vector_store import InMemoryVectorStore
+from jiuwen_memory.storage.vector_impl.milvus_vector import MilvusVectorStore
 
 pytestmark = pytest.mark.unit
 
@@ -130,6 +134,23 @@ def test_scope_namespace_is_versioned_away_from_the_old_encoding() -> None:
     """新命名空间带版本分量：旧有损编码写下的键/目录永不被新代码当成自己的数据。"""
     assert scope_namespace(_SPACE_A).startswith(f"{SCOPE_NAMESPACE_VERSION}:")
     assert scope_namespace(_SPACE_A) != ":".join(scope_segments(_SPACE_A))
+
+
+def test_physical_ids_round_trip_back_to_the_logical_id() -> None:
+    """物理 ID 带版本分量后是七段：逆变换按已知段数切分，不能只剩 session 段 + 逻辑 ID。"""
+    logical_id = "memory_unit:1"  # 逻辑 ID 自身可含 ``:``，不能被当成段边界
+    es_id = ElasticsearchFulltextStore._doc_id(_SPACE_A, logical_id)
+    milvus_id = MilvusVectorStore._physical_id(_SPACE_A, logical_id)
+    assert es_id == milvus_id == f"{scope_namespace(_SPACE_A)}:{logical_id}"
+    assert ElasticsearchFulltextStore._logical_id(es_id) == logical_id
+    assert milvus_vector._logical_id(milvus_id) == logical_id
+
+
+def test_logical_id_decodes_the_old_encoding_but_not_unknown_shapes() -> None:
+    """旧有损编码的物理 ID 仍可回退还原（历史文档只读不枚举）；认不出的形状原样返回。"""
+    legacy = ":".join((*scope_segments(_SPACE_A), "doc-1"))
+    assert scope_namespace_logical_id(legacy) == "doc-1"
+    assert scope_namespace_logical_id("v3:a:b:c:d:e:doc-1") == "v3:a:b:c:d:e:doc-1"
 
 
 @pytest.mark.parametrize(

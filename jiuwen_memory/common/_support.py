@@ -370,6 +370,21 @@ def scope_namespace(scope: Scope) -> str:
     return f"{SCOPE_NAMESPACE_VERSION}:{':'.join(scope_segments(scope))}"
 
 
+def scope_namespace_logical_id(physical_id: str) -> str:
+    """``scope_namespace`` 的逆：剥离版本分量与五段 scope，还原逻辑 ID。
+
+    ``:`` 可在逻辑 ID 内出现，故按已知段数切分而非取最后一段。旧有损编码的物理 ID
+    （无版本分量，仍是五段 scope + 逻辑 ID）照样还原——历史文档只做回退读取，不参与
+    枚举；认不出的形状原样返回，猜一个只会把记录算到别的 scope 头上。
+    """
+    parts = physical_id.split(":", len(SCOPE_DIMS) + 1)
+    if len(parts) == len(SCOPE_DIMS) + 2 and parts[0] == SCOPE_NAMESPACE_VERSION:
+        return parts[-1]
+    if len(parts) == len(SCOPE_DIMS) + 1:  # 旧有损编码：五段 scope + 逻辑 ID
+        return parts[-1]
+    return physical_id
+
+
 def scope_path_parts(scope: Scope) -> tuple[str, ...]:
     """路径型后端（本地 FS）的命名空间分量：版本目录 + 五段（每段带取值指纹）。
 

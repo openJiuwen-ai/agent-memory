@@ -46,6 +46,7 @@ from .._support import (
     require_tls_scheme,
     scope_dims,
     scope_namespace,
+    scope_namespace_logical_id,
     wrap_backend,
 )
 from ..base import StoreType
@@ -137,8 +138,7 @@ class ElasticsearchFulltextStore(FulltextStore):
 
     @staticmethod
     def _logical_id(doc_id: str) -> str:
-        parts = doc_id.split(":", 5)
-        return parts[-1] if len(parts) == 6 else doc_id
+        return scope_namespace_logical_id(doc_id)
 
     @staticmethod
     def _array_marker(key: str) -> dict[str, Any]:

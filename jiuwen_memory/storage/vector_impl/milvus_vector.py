@@ -47,6 +47,7 @@ from .._support import (
     read_ssl_config,
     scope_dims,
     scope_namespace,
+    scope_namespace_logical_id,
     wrap_backend,
 )
 from ..base import StoreType
@@ -105,9 +106,7 @@ def _hit_id(hit: Any) -> str:
     return _logical_id(str(hit["id"]))
 
 
-def _logical_id(physical_id: str) -> str:
-    parts = physical_id.split(":", 5)
-    return parts[-1] if len(parts) == 6 else physical_id
+_logical_id = scope_namespace_logical_id
 
 
 def _is_collection_not_loaded(exc: Exception) -> bool:

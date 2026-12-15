@@ -30,6 +30,7 @@ from jiuwen_memory.common._support import (  # noqa: F401
     require_tls_scheme,
     scope_namespace,
     scope_namespace_key,
+    scope_namespace_logical_id,
     scope_path_parts,
     scope_segments,
     wrap_backend,
