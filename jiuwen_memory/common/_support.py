@@ -20,7 +20,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, NamedTuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import SplitResult, parse_qs, urlparse, urlsplit
 
 from jiuwen_memory.common.errors import AgentMemoryError, BackendError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
@@ -185,6 +185,20 @@ def require_https(base_url: Any, *, component: str, param: str) -> None:
         param=f"{param}_base_url",
         allow_empty=True,
     )
+
+
+def parse_llm_https_url(value: str) -> SplitResult:
+    """校验模型网关 HTTPS 基址，保留路径前缀供各协议处理。"""
+    try:
+        url = urlsplit(value if isinstance(value, str) else "")
+        url.port  # urlsplit 只在读取端口时检查格式和范围。
+    except ValueError:
+        raise ValidationError("Invalid llm_base_url") from None
+    if url.scheme != "https" or not url.hostname:
+        raise ValidationError("llm_base_url must use HTTPS with a hostname")
+    if url.username is not None or url.query or url.fragment:
+        raise ValidationError("llm_base_url must use HTTPS without userinfo, query or fragment")
+    return url
 
 
 def require_ca_file(ca_cert: str | None, *, component: str, param: str) -> None:
