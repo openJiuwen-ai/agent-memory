@@ -1928,9 +1928,9 @@ class LocalService:
     def _close_portal_imports(self) -> None:
         with self._portal_import_lock:
             managers = tuple(self._portal_imports.values())
+            prepared = self._portal_import_activity.prepare_close(managers)
             self._portal_imports.clear()
-        for manager in managers:
-            manager.close()
+        self._portal_import_activity.finish_close(prepared)
 
     def recover_space_admin(self, org: str, space: str, actor: Scope) -> None:
         maintenance = self._space_maintenance
@@ -2403,6 +2403,7 @@ class LocalService:
                     self._close_cycle(httpd, server)
         finally:
             self._close_portal_imports()
+            self._portal_import_activity.close()
             self._scan_proc = None
             discovery.clear_discovery(self.home, nonce=self.nonce)
             self._portal_sessions.close()
