@@ -20,6 +20,8 @@ message_role.py 的 DialogueActions 只接收当前请求授权的完整来源�
 抽取子批失败时丢弃该子批暂存的动作。成功子批只含动作或合法空数组也无需重放。
 直写时参与动作识别的完整来源必须返回分类或动作，不允许用默认分类掩盖未识别的指令。
 非对话分类的降级行为不变。
+助手确认按输入顺序关联同会话紧邻的遗忘请求，仅允许逐字前缀。待确认标记只保存状态。
+未关联的确认至多复核一次，复核只接收对应助手的普通项，禁止引入新动作或修改其他来源。
 普通和动态 Evolver 将 NOOP 命中的记忆 ID 关联到近期原文，不改已索引记忆的 provenance 和写入回执。
 动态 JSON 策略的动作提示与解析共用本次完整原文表。分片和截断内容只能作为普通事实来源。
 Classifier 通过 supports_dialogue 声明动作识别。Evolver 通过 forget_capability 成套提供遗忘操作。
@@ -261,7 +263,7 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
     Extractor 和 Evolver 的 builder 分别构造并注入 registry。升华（CONSOLIDATE 抽象）
     只按固定 key `prompts.abstract.default` 查：`AbstractorProducer` 的 `llm` 实现装配期
     注入 `PromptRegistry`，非空即整段替换内置三路文本，空白回退。
-    个人对话按固定键 `prompts.forget` 下的 `actions`、`advice`、`targets`、`retry` 取值，
+    个人对话按固定键 `prompts.forget` 下的 `actions`、`recheck`、`advice`、`targets`、`retry` 取值，
     缺失或空白回退 `prompts.yaml` 对应项。识别动作复用抽取或分类请求，仅在有明确遗忘
     请求且有完整候选时调用模型选择目标。来源、角色、原文和候选引用校验由代码执行。
 

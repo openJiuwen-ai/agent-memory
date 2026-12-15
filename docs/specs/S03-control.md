@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/control/ |
-| 最近一次修订日期 | 2026-12-14 |
+| 最近一次修订日期 | 2026-12-15 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F10-batch-update-api.md |
 | 规划中的变更 | 群体记忆与空间治理（含契约与决策）见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)；本文描述当前形态 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F03-control-pipeline-routing.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/control/F06-middle-term-memory.md，docs/features/control/F08-engine-job-builder-alignment.md，docs/features/construction/F13-dreaming.md，docs/features/common/F08-memory-tree.md，docs/features/common/F03-scope-space-isolation.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/storage/F07-storage-manager-domain-store-split.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
@@ -924,7 +924,11 @@ MemoryAPI 返回用户终端；不把原文附加到 MemoryUnit、普通 get/rec
 ## 个人对话的显式遗忘
 
 本地引擎校验个人文本的认证作者与消息角色。单条和批量写入复用原有抽取或分类批次，
-按来源角色校验动作，不按角色另发请求。合并抽取仅执行一次，分段提交不重复抽取。
+按来源角色校验动作，分段提交不重放合批请求。未关联的确认按 S05 复核，仍不确定的来源单独报错。
+待确认标记按完整 Scope 隔离。Scope 未指定会话时，另用系统元数据中的 session_id 分组。
+命中目标时在删除鉴权通过后的准备回调中登记标记，无目标时在完成候选检查后登记。
+标记只表示识别到请求，不能证明删除已完成。下一条成功处理的个人对话消息消费它，
+连续遗忘请求保留一个标记。确认校验失败或提交失败时保留标记，以便重试。
 用户遗忘指令划分提交边界，等前段落盘后才读取同一完整 Scope 下本人的有效记忆并选择目标。
 `ingest_forget` 由 API 绑定请求内的授权操作工厂，按 Scope 提供 `ForgetAccess` 的近期读取、
 检索 ID、按 ID 读取和删除回调。身份与鉴权不下沉，回调不进公开元数据。

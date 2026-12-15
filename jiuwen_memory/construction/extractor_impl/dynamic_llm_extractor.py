@@ -27,6 +27,7 @@ from jiuwen_memory.construction.common import (
 from jiuwen_memory.construction.extractor import Extractor, ExtractorProducer
 from jiuwen_memory.construction.message_role import (
     DialogueActions,
+    DialogueRecheck,
     InvalidDialogueAction,
     filter_effective_units,
     is_procedural_units,
@@ -166,13 +167,14 @@ class DynamicLLMExtractor(Extractor):
         strategy: str,
         *,
         dialogue: DialogueActions | None = None,
+        recheck: DialogueRecheck | None = None,
     ) -> list[MemoryUnit]:
         """解析一次策略响应并转换为下游统一消费的 MemoryUnit 列表。
 
         默认实现按 JSON 解析。metadata prompt 负责约束响应格式；子类可解析任意内部
         结构，但必须在本方法边界内完成到 ``list[MemoryUnit]`` 的转换。
         """
-        candidates = self._parse_json_candidates(response, sources, strategy, dialogue)
+        candidates = self._parse_json_candidates(response, sources, strategy, dialogue, recheck)
         return self._helper.build_units(candidates, sources)
 
     def _extract_strategy(
@@ -237,7 +239,10 @@ class DynamicLLMExtractor(Extractor):
             ]
         )
         if dialogue:
-            return self.parse_response(response, units, strategy, dialogue=dialogue)
+            return self.parse_response(
+                response, units, strategy, dialogue=dialogue,
+                recheck=DialogueRecheck(prompt, self._prompts, self._helper.call_llm_with_retry),
+            )
         return self.parse_response(response, units, strategy)
 
     def _parse_json_candidates(
@@ -246,10 +251,11 @@ class DynamicLLMExtractor(Extractor):
         sources: list[MemoryUnit],
         strategy: str,
         dialogue: DialogueActions | None = None,
+        recheck: DialogueRecheck | None = None,
     ) -> list[ExtractionCandidate]:
         items = self._helper.parse_llm_response(response)
         if dialogue:
-            items = dialogue.separate(items, dialogue.sources)
+            items = dialogue.separate(items, dialogue.sources, recheck=recheck)
         candidates = self._helper.build_candidates(items, sources)
         for candidate in candidates:
             candidate.metadata[EXTRACTION_STRATEGY_KEY] = strategy

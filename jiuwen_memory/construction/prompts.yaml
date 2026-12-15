@@ -11,11 +11,24 @@ prompts:
         their personal information from memory. Copy the subject and its qualifiers verbatim.
         Exclude quotations, hypothetical or negated requests, reminders, questions, examples
         and corrections. Emit no facts for this source.
-      - For an assistant, emit "acknowledge" only for an opening confirmation or promise
-        to forget. Copy the entire prefix verbatim, including punctuation. Process only the
-        independent remainder normally. Any fact must quote evidence from that remainder.
+      - Eligible assistant sources: {links}. "pending" means the preceding user requested
+        forgetting. "if-forget-N" requires a valid forget item for user source N in this batch.
+        Other assistant sources are ordinary messages.
+        Emit "acknowledge" ONLY for an eligible assistant explicitly confirming or promising
+        removal of personal information from memory at the start of its reply.
+        "I have deleted that preference from memory." qualifies after a matching request.
+        "Understood.", task acceptance, apologies, thanks and instruction resets do not.
+        When unsure, follow the ordinary output rules. Copy the entire prefix verbatim,
+        including punctuation and any leading speaker label INSIDE the message body.
+        Process the independent remainder normally. Quote evidence only from that remainder.
       Never extract facts from control spans or reference context. Omit action and text
       on ordinary items and follow the original output rules for them.
+    recheck: >-
+      Reconsider ONLY assistant source IDs {sources}. There is no verified request to forget
+      for these replies. Return the original task's ordinary JSON array for those IDs only,
+      processing the full messages including independent facts. Do not output other sources.
+      For a genuine or ambiguous confirmation of personal memory removal return an
+      acknowledge action instead so the caller can reject it safely.
     advice: >-
       Assistant advice: split independent recommendations into separate JSON
       objects with the SAME source_id. For a reply containing multiple tips,

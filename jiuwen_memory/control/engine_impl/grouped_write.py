@@ -465,6 +465,9 @@ class GroupedWriteMixin:
             supports = getattr(classifier, "supports_dialogue", None)
             if not callable(supports) or not supports():
                 return False
+        if capability.pending is not None:
+            await self._run_blocking(_io_lane(), capability.pending.load, dialogue)
+        if direct:
             await self._run_blocking(_llm_lane(), classifier.classify_dialogue, units, dialogue)
         else:
             try:
@@ -480,19 +483,31 @@ class GroupedWriteMixin:
             if commit is None:
                 return False
 
+        async def consume(source: MemoryUnit, index: int) -> None:
+            if capability.pending is None or not dialogue.follows_forget(source.id):
+                return
+            try:
+                await self._run_blocking(_io_lane(), capability.pending.consume, source)
+            except Exception as exc:
+                _raise_if_cancelled(exc)
+                _set_failure(outcomes[index], exc)
+
         async def flush(entries: list[PreparedWrite], positions: list[int]) -> None:
             if not entries:
                 return
             try:
                 if direct:
                     await self._build_direct(entries, outcomes, positions)
-                    return
-                begin_ingest_write()
-                active = [u for entry in entries for u in entry.units]
-                grouped = await self._run_blocking(_llm_lane(), commit, active)
-                record_ingest_ids(grouped.result.created_ids)
-                _distribute(entries, positions, outcomes, active, grouped, self.write_signals)
-                self._trace_segment(entries, grouped.result, merged=merged)
+                else:
+                    begin_ingest_write()
+                    active = [u for entry in entries for u in entry.units]
+                    grouped = await self._run_blocking(_llm_lane(), commit, active)
+                    record_ingest_ids(grouped.result.created_ids)
+                    _distribute(entries, positions, outcomes, active, grouped, self.write_signals)
+                    self._trace_segment(entries, grouped.result, merged=merged)
+                for entry, index in zip(entries, positions):
+                    if entry.extra.get("dialogue") and not outcomes[index].error:
+                        await consume(entry.units[0], index)
             except Exception as exc:
                 _raise_if_cancelled(exc)
                 if merged and not isinstance(exc, ExtractNotCommittedError):
@@ -524,6 +539,7 @@ class GroupedWriteMixin:
                 if source.id in dialogue.acknowledgements:
                     remainder = dialogue.remainder(source)
                     if not remainder:
+                        await consume(source, index)
                         continue
                     source.segments = [replace(source.segments[0], content=remainder)]
             pending.append(entry)
@@ -539,12 +555,14 @@ class GroupedWriteMixin:
         # 先补偿已生效的删除，避免重试时没有 ACTIVE 候选就提前返回。
         await self._run_blocking(_io_lane(), capability.recover_forget_context, scope)
         candidates = await asyncio.to_thread(_forget_candidates, access, scope, subject)
-        if not candidates:
-            return
-        selected = await self._run_blocking(
-            _llm_lane(), capability.resolve_forget, request, candidates,
-        )
+        selected = []
+        if candidates:
+            selected = await self._run_blocking(
+                _llm_lane(), capability.resolve_forget, request, candidates,
+            )
         if not selected:
+            if capability.pending is not None:
+                await self._run_blocking(_io_lane(), capability.pending.remember, request)
             return
         by_id = {u.id: u for u in candidates}
         if not set(selected).issubset(by_id):
@@ -565,7 +583,10 @@ class GroupedWriteMixin:
         selector = DialogueForgetSelector.for_targets(scope, targets)
 
         def prepare() -> None:
+            # 删除获授权后、真源变化前登记，删除回执丢失时仍保护确认中的复述。
             capability.stage_forget_context(targets)
+            if capability.pending is not None:
+                capability.pending.remember(request)
 
         affected = await asyncio.to_thread(access.delete, selector, prepare)
         if affected:

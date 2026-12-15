@@ -7,7 +7,7 @@
       extract: { episodic: "...", preference: "..." }
       consolidate: { episodic: "..." }
       reflect: { episodic: "..." }
-      forget: { actions: "...", targets: "...", retry: "...", advice: "..." }
+      forget: { actions: "...", recheck: "...", targets: "...", retry: "...", advice: "..." }
       appraise: { feedback: "...", outcome: "...", attribute: "..." }
 
 metadata 只写 prompt 的 **key**；运行时由本注册表按 ``phase + key`` 取回真实文本。
