@@ -60,12 +60,16 @@ def _skill_paths(install: HostInstall) -> list[Path]:
             hermes_home,
         )
 
+        # Discovery uses directory names, including spaces and punctuation. Both
+        # installation and repair must address exactly one profile under this home.
+        profile = install.profile
+        if (not isinstance(profile, str) or re.search(r"[/\\:\x00]", profile)
+                or profile.endswith((".", " "))):
+            raise SkillConfigConflict("invalid Hermes profile")
         base = hermes_home()
-        if _is_root_profile(install.profile):
-            return [base / "skills" / SKILL_NAME / "SKILL.md"]
-        return [
-            base / "profiles" / install.profile / "skills" / SKILL_NAME / "SKILL.md"
-        ]
+        if not _is_root_profile(profile):
+            base = base / "profiles" / profile
+        return [base / "skills" / SKILL_NAME / "SKILL.md"]
     if install.host == "workbuddy":
         from jiuwen_memory_entry.local.hosts.workbuddy import workbuddy_instance
 
@@ -89,7 +93,8 @@ def _manifest_path(skill_path: Path) -> Path:
 
 def _lock_path(skill_path: Path) -> Path:
     """Keep the lock outside directories that rollback may remove."""
-    return skill_path.parents[3] / f".{skill_path.parents[2].name}.{SKILL_NAME}.lock"
+    home = Path(os.path.abspath(skill_path.parents[2]))
+    return home.parent / f".{home.name}.{SKILL_NAME}.lock"
 
 
 def _read_manifest(path: Path) -> dict:
@@ -144,9 +149,6 @@ def repair_hermes_skill(profile: str, *, apply: bool = False) -> SkillRepair:
 
     if not isinstance(apply, bool):
         raise SkillConfigConflict("apply must be a boolean")
-    if (not isinstance(profile, str) or not re.fullmatch(r"[\w.-]*", profile)
-            or profile.endswith(".")):
-        raise SkillConfigConflict("invalid Hermes profile")
     install = HostInstall("", "hermes", "", "", profile=profile)
     (skill,) = _skill_paths(install)
     home = hermes_home()
@@ -227,8 +229,14 @@ def _check_repair_target(skill: Path, home: Path, root: Path) -> tuple[bytes, di
     directories = manifest.get("created_dirs")
     if not isinstance(directories, list):
         raise SkillConfigConflict(invalid)
-    if any(not isinstance(d, str) or Path(d) not in skill.parents for d in directories):
-        raise SkillConfigConflict(invalid)
+    # The Portal stores absolute paths, while an existing CLI receipt or HERMES_HOME
+    # can be relative. Normalize both sides without following links in the receipt.
+    parents = Path(os.path.abspath(skill)).parents
+    for directory in directories:
+        if not isinstance(directory, str) or not directory or "\x00" in directory:
+            raise SkillConfigConflict(invalid)
+        if Path(os.path.abspath(directory)) not in parents:
+            raise SkillConfigConflict(invalid)
     return skill.read_bytes(), manifest
 
 

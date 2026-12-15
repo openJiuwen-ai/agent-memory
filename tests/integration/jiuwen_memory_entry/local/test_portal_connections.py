@@ -621,15 +621,17 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
         assert not default_home.service_config.exists()
 
 
-def test_hermes_reconnect_after_explicit_skill_repair(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile", ["default", "team ops"])
+def test_hermes_reconnect_after_explicit_skill_repair(tmp_path, monkeypatch, profile):
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
     root = tmp_path / "JIUWEN_HERMES_HOME"
-    root.mkdir()
-    (root / "config.yaml").write_text("{}\n", encoding="utf-8")
-    skill = root / "skills" / "jiuwen-memory" / "SKILL.md"
-    key = ("hermes", "default")
+    target = root if profile == "default" else root / "profiles" / profile
+    target.mkdir(parents=True)
+    (target / "config.yaml").write_text("{}\n", encoding="utf-8")
+    skill = target / "skills" / "jiuwen-memory" / "SKILL.md"
+    key = ("hermes", profile)
     with running_http_portal(None, log_path=tmp_path / "hermes-repair.log") as browser:
         available = browser.perform("scan")[key]
         connected = browser.perform("connect", target=available["target"])[key]
@@ -646,7 +648,15 @@ def test_hermes_reconnect_after_explicit_skill_repair(tmp_path, monkeypatch):
         )[key]
         assert failed["issue"] == "skill_config_conflict"
         assert skill.read_bytes() == edited
-        assert cli.main(["repair-skill", "hermes", "--apply"]) == 0
+        # The Portal records absolute directories. The shell may address the same home
+        # relatively, including when the profile is a directory name with spaces.
+        with monkeypatch.context() as shell:
+            shell.chdir(tmp_path)
+            shell.setenv("JIUWEN_HERMES_HOME", root.name)
+            args = ["repair-skill", "hermes"]
+            if profile != "default":
+                args.extend(["--profile", profile])
+            assert cli.main([*args, "--apply"]) == 0
         retried = browser.perform("connect", target=failed["target"])[key]
         assert retried["status"] == "connected"
         assert skill.read_bytes() == original

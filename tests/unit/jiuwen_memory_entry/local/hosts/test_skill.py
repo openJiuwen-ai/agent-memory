@@ -131,7 +131,7 @@ def test_shared_skill_keeps_a_preexisting_parent_directory(tmp_path, monkeypatch
     assert skills.exists()
 
 
-@pytest.mark.parametrize("profile", ["", "work"])
+@pytest.mark.parametrize("profile", ["", "work", "team ops", "研发组 (A)"])
 def test_hermes_repair_preserves_notes_and_allows_reconnect(tmp_path, monkeypatch, profile):
     from jiuwen_memory_entry.local import cli
 
@@ -163,8 +163,32 @@ def test_hermes_repair_preserves_notes_and_allows_reconnect(tmp_path, monkeypatc
     assert backup.read_bytes() == changed
 
 
-@pytest.mark.parametrize("profile", ["..", "../other", "a/b", "a\\b", "C:other"])
-def test_repair_requires_one_profile_name(profile):
+@pytest.mark.parametrize("relative", ["hermes", "."])
+@pytest.mark.parametrize("relative_install", [False, True])
+def test_repair_accepts_equivalent_home_paths(tmp_path, monkeypatch, relative_install, relative):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / relative
+    absolute = str(root)
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", relative if relative_install else absolute)
+    install = _install("hermes-1234567890abcdef", "hermes")
+    skill = MemorySkillWriter.merge(install)[0].path
+    skill.write_bytes(b"curator notes")
+
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", absolute if relative_install else relative)
+    assert repair_hermes_skill("").modified
+    assert skill.read_bytes() == b"curator notes"
+    assert not list(root.glob("*.bak"))
+    repaired = repair_hermes_skill("", apply=True)
+    assert repaired.backup.read_bytes() == b"curator notes"
+    assert MemorySkillWriter.verify(install)
+
+
+@pytest.mark.parametrize("profile", [".", "..", "../other", "a/b", "a\\b", "C:other", "x\0y"])
+def test_install_and_repair_require_one_profile_name(tmp_path, monkeypatch, profile):
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
+    install = _install("hermes-1234567890abcdef", "hermes", profile=profile)
+    with pytest.raises(SkillConfigConflict, match="profile"):
+        MemorySkillWriter.merge(install)
     with pytest.raises(SkillConfigConflict, match="profile"):
         repair_hermes_skill(profile, apply=True)
 
@@ -261,6 +285,7 @@ def test_abbreviated_apply_never_changes_a_skill(tmp_path, monkeypatch, flag):
     {"schema_version": True}, {"schema_version": 1.0}, {"schema_version": 2},
     {"install_ids": []}, {"install_ids": [1]}, {"install_ids": ["codex-1"]},
     {"created_dirs": None}, {"created_dirs": [123]}, {"created_dirs": ["unrelated"]},
+    {"created_dirs": [""]}, {"created_dirs": ["bad\0path"]},
 ])
 def test_invalid_receipt_does_not_authorize_write(tmp_path, monkeypatch, patch):
     root = tmp_path / "hermes"
