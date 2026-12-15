@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
 from contextlib import ExitStack
 
@@ -14,6 +13,7 @@ from jiuwen_memory.common.errors import (
     UnsupportedCapabilityError,
     ValidationError,
 )
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security.space_roles import SpaceAction
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import (
@@ -181,7 +181,7 @@ class ProfileOpsMixin:
         consolidation_owner: Scope | None = None,
     ) -> bool:
         try:
-            context = asyncio.run(self._queries.permission_context_for_unit(unit.id, unit.scope))
+            context = run_coro_sync(self._queries.permission_context_for_unit(unit.id, unit.scope))
             self._authorize(
                 security, context.scope, Action.READ, "get", unit.id, context=context,
             )
@@ -214,7 +214,7 @@ class ProfileOpsMixin:
 
         def authorize_write(unit: MemoryUnit, retired: bool) -> None:
             self._ensure_space_writable(unit.scope)
-            context = asyncio.run(self._queries.permission_context_for_unit(unit.id, unit.scope))
+            context = run_coro_sync(self._queries.permission_context_for_unit(unit.id, unit.scope))
             action = Action.DELETE if retired else Action.UPDATE
             operation = "delete" if retired else "update"
             self._authorize(security, context.scope, action, operation, unit.id, context=context)

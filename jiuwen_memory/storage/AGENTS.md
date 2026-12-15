@@ -121,6 +121,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 
 4. **kv/fs 对 key/路径做命名空间隔离**  
    同一逻辑 key 在不同 scope 下是相互隔离的不同物理键。`KVStore.scan(scope, prefix)` 物理约束在该 scope 内，不跨 scope。
+   Redis 的普通扫描与迁移扫描共用 `_escape_redis_glob`，将完整 Scope 命名空间及 key 前缀按字面转义；普通扫描在 `MGET` 前校验完整字面前缀，禁止读取不匹配的 key。
    原始记录有界前缀扫描 `scan_prefix` 由 SQLite、内存实现，PrivacyKVStore 只转发。不能用全量 `scan` 后截断替代。
 
 5. **KV list 先过滤再分页**
@@ -439,6 +440,10 @@ DocumentIndexBuilder 委托 DomainStore，ShadowDedup 读取 shadow。文档模�
 更新替换记录而不原地修改，避免外部对象绕过锁改变查询快照。
 
 ### 时间投影
+
+SQLite KV 的 `scan` 与 `migration_records` 使用区分大小写的字面前缀比较；
+通过 `instr(key, ?) = 1` 保留 NUL 后的字符比较，不能依赖 TEXT `length` 截取前缀。
+不得使用裸 `LIKE`，避免 `%`、`_` 被解析为通配符或 ASCII 大小写混同。
 
 SQLite 影子索引的 temporal 列复用 common/time_utils.epoch_ms，与构建投影和真源过滤一致；缺值哨兵保持字段原有契约。
 

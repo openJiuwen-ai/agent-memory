@@ -1096,6 +1096,7 @@ const messages = {
   agentImportDaily: ["记忆日志", "Memory logs"],
   agentImportSessions: ["从历史对话提取记忆", "Extract memories from chat history"],
   agentImportSources: ["来源路径", "Source paths"],
+  agentImportDshShared: ["DSH 桌面版和 Web UI 共用此目录下的会话历史，只需导入一次。", "DSH Desktop and Web UI share the conversations in this directory. Import them once from either client."],
   agentImportEgress: [destinations => "导入时可能将数据发送到：" + destinations, destinations => "Import may send data to: " + destinations],
   agentImportTruncated: [n => `有 ${n} 处来源内容因读取限制未导入。`, n => `${n} source locations hit read limits and were omitted.`],
   agentImportCounts: [(a,u,i,s,f,p,n) => [a && `新增 ${a}`, u && `更新 ${u}`, i && `此前已处理 ${i}`,
@@ -2769,8 +2770,10 @@ function renderAgents() {
   setText($('agent-count'), count);
   const grid = $('agent-cards');
   const importing = activeAgentImport();
-  const source = clients.find(client => (client.import_target || client.target) === importing);
-  const sourceName = source ? agentDisplayName(source) : '';
+  const sources = importing
+    ? clients.filter(client => client.import_target === importing || client.target === importing) : [];
+  const sourceName = sources.length > 1 && sources[0].host === 'dsh'
+    ? 'DSH' : sources.length ? agentDisplayName(sources[0]) : '';
   const runningJob = agentState.import_jobs?.[importing];
   let status = '';
   if (importing) {
@@ -3118,7 +3121,9 @@ function updateAgentImportControls() {
 
 async function showAgentImport(client, name) {
   if (activeAgentImport()) return;
-  const selection = {target: client.import_target || client.target, host: client.host, options: null, inputs: [],
+  // Ask from the selected installation even if the saved scan names an older owner.
+  const origin = client.target || client.import_target;
+  const selection = {origin, target: origin, host: client.host, options: null, inputs: [],
     plan: null, job: null, sending: false, retryUnavailable: false};
   agentImportSelection = selection;
   setText($('agent-import-title'), msg('agentImportTitle', name));
@@ -3139,10 +3144,14 @@ async function loadAgentImportOptions(selection, selected) {
   showImportEgress([]);
   updateAgentImportControls();
   try {
-    const data = await request('agent_import', {action: 'options', install_id: selection.target});
+    const data = await request('agent_import', {action: 'options', install_id: selection.origin});
     if (agentImportSelection !== selection) return;
+    selection.target = data.import_target || selection.origin;
     selection.options = data;
     if (data.roots.length) {
+      if (selection.host === 'dsh') {
+        $('agent-import-sources').append(node('p', msg('agentImportDshShared'), 'muted'));
+      }
       $('agent-import-sources').append(node('p', msg('agentImportSources'), 'muted'));
       for (const root of data.roots) {
         $('agent-import-sources').append(node('p', root, 'agent-consent-meta'));

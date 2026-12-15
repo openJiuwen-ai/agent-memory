@@ -68,7 +68,7 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 | `managed_configuration.py` | `ManagedConfiguration`：通过可信宿主授权回调访问配置管理，不向页面暴露内核或存储 |
 | `personal_memory.py` | 按认证身份判定个人范围和历史记录归属，复用 MemoryAPI 做单条读取和检索候选限制；仅接受宿主附加的 Operator 管理视图属性放宽同组织范围发现 |
 | `collective.py` | SDK 和受信 HTTP 宿主的群体坐标绑定与子集验证 |
-| `memory_api_impl/collective_ops.py` | 结构化来源写入和成员治理的 PEP，读取成员事实后由 PDP 生成群体召回计划 |
+| `memory_api_impl/collective_ops.py` | 结构化来源写入和成员治理的 PEP；record_kind=daily + infer=False 的单源日记复用授权与写入流程，不调用抽取模型；读取成员事实后由 PDP 生成群体召回计划 |
 | `memory_api.py` | MemoryAPI 抽象接口：统一语义定义（add/batch_add/check_write/supports_video_ingest/prepare_video_ingest/submit_ingest/search/list/get/update/delete/evolve/read_md_file/edit_md_file/admin/inspect/trace/audit/grant/revoke/space 管理）；另有写入回执的进程内可信探测（`supports_operation_receipt` / `operation_receipt` / `receipt_evicted` / `receipt_epoch`），均为非抽象默认成员、不进传输契约 |
 | `memory_api_impl/` | 具体实现目录 |
 | `memory_api_impl/assembly.py` / `managed_assembly.py` | 公开装配及托管配置注入（含写入编排：执行器、per-user 锁、`WriteOrchestrator`，并在 `deployment.multi_instance=true` 配进程内锁时装配失败）：assemble 返回 MemoryAPI；assemble_runtime 返回 api/authenticate/start/start_background/close 句柄，并在创建 SDK 时设置进程共用的日志输出；assemble_server_runtime 增量提供安全组合与共享 audit。私有 Kernel 持有原始端口。close 先停止准入，再等待 watcher/摄入/调度任务结束；wait=False 由单个收尾线程完成屏障与资源释放，wait=True 等待并报告异常；共享所有者统一关闭 shadow 和安全依赖 |
@@ -146,7 +146,7 @@ API 边界保护路由预览、查询文本/上下文和批量回显；更新准
    空间成员/策略仍按既有空间治理轴和授予上界判断，不能用组织 ADMIN 取代空间事实。
 
 5. **写入同步/异步桥接**
-   `add` / `batch_add` 分别桥接对应协程入口；batch 在本层逐项归一化、鉴权、space 校验和审计后委托 Engine，默认按输入顺序返回 partial-success outcomes。
+   `add` / `batch_add` 分别桥接对应协程入口；batch 在本层逐项归一化、鉴权、space 校验和审计后委托 Engine，默认按输入顺序返回 partial-success outcomes。同步方法内的协程桥接统一用 `common.loop_runner.run_coro_sync`，不得再直接 `asyncio.run`；活动事件循环内由它改经独立守护线程桥接，`LoopRunner` 自有 loop 线程内则直接抛 `RuntimeError`（见 `common/AGENTS.md`）。
 
 6. **space 必须在 API 边界执行策略校验**
    `scope.require_space=true` 时，具体 target scope 缺少 `space` 的数据面/治理面操作必须在 `LocalMemoryAPI._authorize` 拒绝并记录 deny audit；`Scope()` 根管理面与 org 级 `list_spaces/create_space` 鉴权目标不受此策略影响。

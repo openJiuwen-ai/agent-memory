@@ -49,6 +49,11 @@ def _decode_scope_segment(segment: str) -> str:
     return "" if segment == "_" else segment
 
 
+def _escape_redis_glob(prefix: str) -> str:
+    """Escape Redis glob metacharacters for literal prefix matching."""
+    return re.sub(r"([\\*?\[\]])", r"\\\1", prefix)
+
+
 class RedisKVStore(KVStore, ConditionalKV):
     """Redis KV 后端；支持构造期 url/host 与运行时 ``kv_store.*`` 晚绑定。
 
@@ -287,7 +292,7 @@ class RedisKVStore(KVStore, ConditionalKV):
         if any(not isinstance(key, str) or not key.startswith(prefix) for key in pending):
             raise ValidationError("invalid migration cursor")
         initial = not after
-        pattern = re.sub(r"([\\*?\[\]])", r"\\\1", prefix) + "*"
+        pattern = _escape_redis_glob(prefix) + "*"
         while pending or initial or scan:
             if not pending:
                 with wrap_backend("redis bounded migration scan"):
@@ -356,8 +361,14 @@ class RedisKVStore(KVStore, ConditionalKV):
     def scan(self, scope: Scope, prefix: str = "") -> list[tuple[str, bytes]]:
         """扫描 ``scope`` 下全部 ``(key, value)``（可选 ``prefix`` 过滤）。"""
         ns = ":".join(scope_segments(scope)) + ":"  # 该 scope 的命名空间前缀
+        full_prefix = ns + prefix
+        pattern = _escape_redis_glob(full_prefix) + "*"
         with wrap_backend(f"redis scan {prefix!r}"):
-            keys = list(self.client.scan_iter(match=f"{ns}{prefix}*"))
+            keys = []
+            for raw in self.client.scan_iter(match=pattern):
+                key = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+                if key.startswith(full_prefix):
+                    keys.append(raw)
             values = self.client.mget(keys) if keys else []
         out: list[tuple[str, bytes]] = []
         for raw, value in zip(keys, values):

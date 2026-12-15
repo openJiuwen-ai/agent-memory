@@ -78,7 +78,7 @@ from jiuwen_memory.api import (
 
 ### 4. 异步内核 + 同步桥接
 
-引擎是异步的。`add_async` 是**不阻塞事件循环的真协程**，供 asyncio 宿主内的进程内 SDK 等需要在事件循环上调用的场景使用；同步 `add`（及 search/list/get/update/delete/evolve）是它的**同步桥接**——内部 `asyncio.run(...)` 包一层，供 CLI/脚本直接调用。一套语义两个入口，避免同步/异步双实现漂移。HTTP（每请求一线程）与 MCP（`asyncio.to_thread` 包住整次调用）已在入口隔离事件循环。
+引擎是异步的。`add_async` 是**不阻塞事件循环的真协程**，供 asyncio 宿主内的进程内 SDK 等需要在事件循环上调用的场景使用；同步 `add`（及 search/list/get/update/delete/evolve）是它的**同步桥接**——统一经 `common/loop_runner.run_coro_sync` 桥接协程（无活动 loop 时即 `asyncio.run`），供 CLI/脚本直接调用。一套语义两个入口，避免同步/异步双实现漂移。HTTP（每请求一线程）与 MCP（`asyncio.to_thread` 包住整次调用）已在入口隔离事件循环。活动 loop 内直接调同步入口不再抛 `RuntimeError`（Issue #378）：桥接在独立守护线程建一次性 loop 执行协程，调用线程阻塞等待；该 loop 在此期间停摆，异步宿主应优先用 `add_async` 或 `asyncio.to_thread`。例外是 `LoopRunner` 自有 loop 线程（调度器等后台协同 loop）：在其中调同步入口会直接抛 `RuntimeError` 而不是桥接——那类 loop 常是桥接协程的依赖方（`scheduler.submit` 的建树/中期转换任务要提交回它），占住它等待即双向死锁。
 
 `add_async` 不再直通引擎（control/F10 起）：API 前置步骤按 io → llm → io 的固定顺序经
 `BlockingExecutor` 移出事件循环——io 通道执行入参校验、审计完整性预检与判定上下文，llm 通道
@@ -493,7 +493,7 @@ count。
   legacy handler 只兼容状态展示，不新增取消动词；
   取消统一使用公开 job_cancel（HTTP / CLI / MCP / SDK）。
 
-- **同步方法不可在运行中的事件循环内调用**：`add`/`search`/… 内部 `asyncio.run`，在已有 event loop 的环境（如 async 框架内）须改用 `add_async` 等协程入口，否则 `asyncio.run` 报错。
+- **同步方法在活动事件循环内可用，但会阻塞该 loop**：`add`/`search`/… 内部走 `run_coro_sync`——无活动 loop 时等价 `asyncio.run`；活动 loop 内改在独立守护线程建一次性 loop 执行协程，调用线程同步等到协程结束，因此不再抛 `RuntimeError: asyncio.run() cannot be called from a running event loop`（Issue #378）。代价是该 loop 在此期间停摆，协程若依赖这个被占住的 loop 推进则互相等待；不设硬超时，避免在写入途中取消留下半写状态。异步调用方仍应优先 `add_async` 等协程入口或 `asyncio.to_thread`。`LoopRunner` 自有 loop 线程内例外，直接抛 `RuntimeError`；判定按「线程是否自有 loop」整体拒绝，不区分桥接协程是否真依赖该 loop（保守方向，避免同线程检查被桥接线程掩盖）。
 - **security 不下沉 = 下游信任 target**：鉴权只在接口层做一次，下游算子信任传入的 target scope；若未来出现「下游需二次校验」的场景，需要显式传递鉴权上下文。
 - **默认装配是本地 SQLite owner-only ACL**：`assemble()` 默认 `permission=sqlite(db_path=":memory:")`，owner 访问自己的 target scope 默认放行，同租户跨 scope 默认拒绝；测试或开发若要完全放行需显式装配 `allow_all`。
 - **管理面闸门粒度粗**：admin/全局 audit 统一走根 scope，尚无更细的「按策略键/按 layer」分权；待真实 RBAC 后端细化。

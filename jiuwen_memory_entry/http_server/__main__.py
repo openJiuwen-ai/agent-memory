@@ -813,11 +813,13 @@ class HttpServer(Server):
                                     body["history_import"] = True
                                     import_ids = []
                                     for client in body["clients"]:
-                                        install_id = (
-                                            client.get("import_target") or client["target"]
-                                        )
-                                        if client["status"] == "connected" and install_id:
-                                            import_ids.append(install_id)
+                                        if client["status"] != "connected":
+                                            continue
+                                        # A live DSH import can differ from the saved scan.
+                                        if client["target"]:
+                                            import_ids.append(client["target"])
+                                        if client.get("import_target"):
+                                            import_ids.append(client["import_target"])
                                     body["import_jobs"] = imports.latest_jobs(
                                         import_ids
                                     )

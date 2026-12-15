@@ -1693,7 +1693,7 @@ class _LocalAgentImportTarget:
                 token_path = home.installs_dir / current_id / "token"
                 try:
                     token = token_path.read_text(encoding="utf-8").strip()
-                except OSError:
+                except (OSError, UnicodeError):
                     return False
                 auth = store.resolve(token) if token else None
                 if (
@@ -1708,6 +1708,8 @@ class _LocalAgentImportTarget:
 
     @staticmethod
     def source_roots(home: MemoryHome, install):
+        from jiuwen_memory_entry.local.portal_catalog import ImportSources
+
         try:
             completed = subprocess.run(
                 [
@@ -1721,16 +1723,22 @@ class _LocalAgentImportTarget:
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return (), ()
+            return ImportSources()
         if completed.returncode:
-            return (), ()
+            return ImportSources()
         try:
-            roots, types = json.loads(completed.stdout)
+            result = json.loads(completed.stdout)
         except (TypeError, ValueError):
-            return (), ()
+            return ImportSources()
+        if not isinstance(result, dict):
+            return ImportSources()
+        roots, types = result.get("roots"), result.get("types")
+        profiles = result.get("dsh_profiles", [])
         if not isinstance(roots, list) or not isinstance(types, list):
-            return (), ()
-        return tuple(roots), tuple(types)
+            return ImportSources()
+        if not isinstance(profiles, list) or not all(isinstance(p, str) for p in profiles):
+            return ImportSources()
+        return ImportSources(tuple(roots), tuple(types), tuple(profiles))
 
 
 @dataclass(frozen=True)
