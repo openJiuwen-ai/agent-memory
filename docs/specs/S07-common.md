@@ -301,6 +301,13 @@ HTTP 返回 502。该限制不改变连接、限流、上游 5xx 的原重试分
 统一「超时不重试」——超时是确定性失败，重试只会把单次超时放大为 N×timeout；消费侧不得
 依赖具体 SDK 异常类名识别超时（换用其它合法 LLM 插件后同类超时必须同样被识别）。
 
+#### Core 文本模型与网关请求头
+
+现有 OpenAI 兼容后端和 DashScope 保留各自的入口。`agent_core` 通过 Core 客户端处理非流式文本消息。Anthropic Messages 仅接受系统、用户和助手文本，至少包含一条非系统消息。只有原始停止原因为 `end_turn` 或 `stop_sequence` 的非空文本才可交付。截断、拒答和缺失结束原因映射为响应错误。装配和扩展边界见 [F14](../features/common/F14-agent-core-llm.md)。
+
+可通过 `params.llm_headers_env` 给单个模型配置网关附加头。Core 负责过滤和合并。
+探活与业务请求走同一客户端创建路径。附加头不能由聊天参数覆盖，也不能随运行时地址切换而转发。
+
 ### Reranker（`reranker/base.py`）
 
 重排能力：cross-encoder 精排 + 可选语义去重/冲突消解（F10-llm-reranker）。

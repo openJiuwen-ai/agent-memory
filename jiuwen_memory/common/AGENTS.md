@@ -60,6 +60,7 @@
 | `feature_extractor/` | FeatureExtractor 插件目录 |
 | `llm/` | 请求级 ChatUsage 仅记录数量与结束原因。LLM 插件目录（`echo` / `openai` / `dashscope`）；托管配置源提供 `build_model` 时，具名 builder 在读取参数前交回当前完整快照构造，普通配置源沿用原装配路径 |
 | `reranker/` | Reranker 插件目录（`base.py` 契约：`rerank(query, units)` 入参为 `list[MemoryUnit]`，实现可消费 `unit.content/tier/temporal/tags/entities/provenance` 多字段；`rerank_texts` 为 str 兼容入口、`resolve` 为可选去重/冲突消解入口——`resolve(query, units, scores=None)`，`scores` 供调用方复用精排分避免二次打分，两者非抽象默认实现，另含 `RerankResolution`/`DuplicateGroup` 数据结构）。实现目录当前：`overlap` / `bge_reranker` / `api` / `llm`（F10，`llm_reranker.py`：LLM 打分 + 语义去重/冲突消解，裁决为确定性元数据规则、不靠 LLM 自由发挥；送 LLM 候选受条数上限 + 总字符预算约束，被截断候选只保留不丢） |
+| `llm/llm_impl/agent_core_llm.py` | `agent_core` 可选入口。通过 `llm/headers.py` 按实例读取和校验网关附加头 |
 | `audit/` | AuditLogger 插件目录；内存 / SQLite 后端实现 ChainedAuditStore；`protected_audit_logger.py` 的 `ProtectedAuditLogger` 把 record 委派审计完整性 provider、query 透传，并在构造时校验 provider chain store 与 logger 是同一对象；经内核显式装配，写链失败锁存 degraded，mutation 预检失闭，detail 在写入边界过滤 |
 | `security/protection/local_media.py` | `LocalMediaImports`：服务端落点 Scope 与本地媒体目录绑定，仅接绝对源路径；POSIX 校验配置根设备号/inode 并从根 dir_fd 逐段打开，每次暂存使用独立任务子目录，描述符通过显式上下文成对释放；空策略拒绝，不依赖 privacy，也不把身份下传给业务层。 |
 | `egress.py` | 出站数据去向声明与清单（F17 D9）：`declare(namespace, target, remote, sends, endpoint_param)` 登记组件；`EgressInventory.from_settings` 从 `memory_api` 生成报告，未声明组件一律显示 `unknown`，本地组件显示 `local`。实现位于各出站组件的注册模块末尾，S09 不变量 16 要求新增出站组件必须声明。内置构建/控制类组件由 `_BUILTIN_LOCAL`（命名空间 → 内置 target）集中登记为本地，只按 target 放行，同类别的第三方插件未声明时仍为 `unknown`；新增内置实现须同步补表。 |
@@ -268,6 +269,11 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
    `outbound_verify` 翻译，不在各实现里内联。缺证书回落系统 CA 而非报错，这是与
    storage 侧唯一的差异，详见
    [F05-model-service-ssl.md](../../docs/features/common/F05-model-service-ssl.md)。
+   `agent_core` 仅在选中后导入 Core。新增协议时扩展 `agent_core_llm._provider`，
+   将厂商消息转换交给 Core。单个请求不得覆盖宿主注册项或关闭宿主的连接池。
+   适配层遵守 [Core 文本模型 F14](../../docs/features/common/F14-agent-core-llm.md) 的边界。
+   附加头通过 `llm/headers.py` 读取，只使用实例参数中的环境变量名。网关地址变化须在
+   发送前重新校验。通过 Core 合并请求头，禁止把凭据放入业务参数或调试日志。
 10. SSL 相关的公共件只在 `_support.py` 实现一份：`as_bool` / `SslConfig` /
    `build_ssl_config` / `require_tls_scheme` / `require_ca_file` / `outbound_verify` /
    `read_ssl_config` / `reject_url_tls_params`。storage 层、lock 与 security 层均从此处
