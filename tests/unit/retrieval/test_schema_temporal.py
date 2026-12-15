@@ -173,6 +173,9 @@ class _FakeDomain:
             if unit_id in self.units and self.units[unit_id].scope == scope
         ]
 
+    def get_for_recall(self, scope: Scope, unit_ids: list[str]) -> list[MemoryUnit]:
+        return self.get(scope, unit_ids)
+
     def list(
         self,
         scope: Scope,

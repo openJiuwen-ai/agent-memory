@@ -26,10 +26,9 @@ from jiuwen_memory.common.errors import AgentMemoryError, BackendError, Validati
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.common.type_def.scope import SCOPE_DIMS
 
 logger = get_logger(__name__)
-
-SCOPE_DIMS = ("org", "space", "user", "agent", "session")
 
 DEFAULT_OUTBOUND_TIMEOUT_SECONDS = 300.0
 OUTBOUND_CONNECT_TIMEOUT_SECONDS = 5.0

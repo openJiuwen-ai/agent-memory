@@ -25,6 +25,14 @@ FilterExpr 以 `user_metadata.<key>` 表示用户字段，以 `system_metadata.<
 
 KV / PG / ES / Milvus / 内存后端沿用既有 `system_metadata.<key>` 编译器与真源复核；文档模式的 SQLite 影子索引在系统谓词列映射中增加可空 `system_metadata.message_role`（基于 `unit_json` 的 `json_extract`，不套 `COALESCE`，仅编译 `EQ`/`NE`/`IN`/`NOT_IN` 且在 `NE`/`NOT_IN` 时补 `IS NULL OR`，范围算子交后置复核）并纳入向量预过滤字段集，在 SQL `WHERE` 与 `vec0` 召回前直接生效，无需新建表。未写入 `message_role` 的记忆不含该键（真源复核视为 `None`），对 `EQ`/`IN` 不命中、对 `NE`/`NOT_IN` 命中（注：Milvus 既有 JSON 缺键过滤不命中 `!=`/`not in`）。因每条消息独立落为 1 条 `MemoryUnit`，命中指定角色消息时天然不泄露同轮其他角色原话。无查询词按角色列出最近消息同样走 `list(scope, filters={"system_metadata.message_role": ...})`。写入契约见 [S02](S02-memory-api.md#对话消息角色)，设计决策与验收见 [F16](../features/construction/F16-dialogue-message-roles.md)。
 
+## 检索作用域透传与物化口径
+
+检索层与存储层在作用域隔离上职责清晰：
+
+1. **检索层忠实透传调用方 `Scope`（不隐式改写）**：`Retriever`（`PipelineRetriever` / `MultimodalRetriever` / `SchemaTemporalPipelineExtension`）始终按调用方传入、且已通过 API 入口 PEP 鉴权的 `scope` 执行召回与物化，不在检索管线内部隐式放宽或改写 `scope`；跨主体空间级检索由上层调用方显式传入 `Scope(org, space)` 并接受标准入口 PEP 鉴权、审计与 Continuity `source_quarantine` 校验。
+2. **存储后端按 `scope_dims` 口径解释下传的 `Scope`**：非文档后端按各自 `scope_dims`/命名空间契约执行；SQLite 文档影子索引在召回与 `get_for_recall` 中默认执行四段等值（`org`/`space`/`user`/`agent`，仅放宽 `session`），**仅当收到的 `Scope` 为非空 `space` 且完整 `KERNEL_COORD_KEYS`（`user`/`agent`/`session`）全空**时对齐全库 `scope_dims` 按硬分区 `(org, space)` 放宽主体维（详见 S06）。
+3. **严格五维隔离的适用范围与物化边界**：公开点读 `DomainStore.get`、列表 `list`、写入去重 `ShadowDedup`（`strict_scope=True`）及空 `space` 下的全部召回均保持严格隔离。`DomainStore.get_for_recall` 为检索物化提供同口径批量回读（默认委托 `get`，`CompositeDomainStore` 在文档模式下走 `get_units(..., relax_session=True)`），检索层直接调用 `domain.get_for_recall`（不再 `getattr` 探测），统一覆盖 `RECALL_AND_GET_RANK`、`RECALL_GET_RANK`、`schema_temporal`（`SchemaTemporalReader.load_units`）及 `continuity.mode == "role"` 语义发现（回读后再经 `read(MemoryRef.of(unit))` 逐条做 PEP 与状态复核）；非文档模式 KV `UnitReader` 仍按完整五维分桶，若需跨维物化须另行扩展召回回传真实 Scope。
+
 ## 当前交付边界
 
 显式层级检索、祖先准入/MaxP、向下展开与共享预算已实现；ensure 和自动修复

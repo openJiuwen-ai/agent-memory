@@ -207,6 +207,8 @@ L0/L1 分层检索在 content（L2）之外，额外召回预生成的概要（L
 则下推结构状态、角色与闭区间条件。common 的 is_retrieval_candidate 在真源层复核。
 不得仅做返回后过滤，否则父节点会抢占普通叶的候选名额。
 
+12. 检索层忠实透传调用方传入的 `state.scope`，不在管线内部隐式改写 Scope（空间级跨主体召回由上层显式传入经入口 PEP 鉴权的 `Scope(org, space)`，底层存储解释口径见 S06）；检索物化回读（`RECALL_GET_RANK` / `schema_temporal`）直接调用公共契约 `DomainStore.get_for_recall`（不做 `getattr` 探测；文档模式全链路闭环，非文档模式 KV `UnitReader` 仍按五维分桶）。
+
 ### 显式层级召回
 
 - PipelineRetriever 保真传递 kind/role/span，不依赖自定义 Parser 识别新字段。

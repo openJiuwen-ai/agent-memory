@@ -45,6 +45,10 @@ class _RecordingStorage:
     def get(scope, unit_ids):
         return []
 
+    @staticmethod
+    def get_for_recall(scope, unit_ids):
+        return []
+
 
 class _ScriptedParser:
     def __init__(self, channels: list[RecallChannel]) -> None:

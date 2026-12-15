@@ -605,6 +605,12 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         self.validate_retrieval_pipeline(query.pipeline)
         return self._retrieval_pipelines.prepare(query)
 
+    async def get_for_recall(self, scope: Scope, unit_ids: list[str]) -> list[MemoryUnit]:
+        unique_ids = list(dict.fromkeys(unit_ids))
+        if not unique_ids:
+            return []
+        return list(self._domain_store.get_for_recall(scope, unique_ids))
+
     def candidate_scopes_for_mode(self, mode: EvolveMode) -> list[Scope]:
         return mode_candidate_scopes(mode, self._mode_evolvers, self.candidate_scopes)
 

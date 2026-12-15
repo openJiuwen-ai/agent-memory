@@ -712,6 +712,16 @@ class RoutingDomainStore(DomainStore):
     ) -> list[MemoryUnit]:
         return self._active_domain().get(scope, unit_ids, access=access, **kwargs)
 
+    def get_for_recall(
+        self,
+        scope: Scope,
+        unit_ids: list[str],
+        *,
+        access: StorageAccessContext | None = None,
+        **kwargs: Any,
+    ) -> list[MemoryUnit]:
+        return self._active_domain().get_for_recall(scope, unit_ids, access=access, **kwargs)
+
     def requested_shards(self, extensions: dict[str, Any] | None) -> frozenset[str] | None:
         """委托 active 数据面解析分片选择（逻辑分片 F09 D11）。"""
         return self._active_domain().requested_shards(extensions)

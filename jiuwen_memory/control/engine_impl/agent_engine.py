@@ -515,6 +515,22 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         self.validate_retrieval_pipeline(query.pipeline)
         return self._retrieval_pipelines.prepare(query)
 
+    async def get_for_recall(self, scope: Scope, unit_ids: list[str]) -> list[MemoryUnit]:
+        unique_ids = list(dict.fromkeys(unit_ids))
+        if not unique_ids:
+            return []
+        by_id = {
+            unit.id: unit
+            for unit in self._domain_store.get_for_recall(scope, unique_ids)
+        }
+        missing = [uid for uid in unique_ids if uid not in by_id]
+        store = self._experience_domain() if missing else None
+        if store is not None and store is not self._domain_store:
+            for unit in store.get_for_recall(scope, missing):
+                if unit.system_metadata.get("memory_type") in ISOLATED_MEMORY_TYPES:
+                    by_id[unit.id] = unit
+        return [by_id[uid] for uid in unique_ids if uid in by_id]
+
     def candidate_scopes_for_mode(self, mode: EvolveMode) -> list[Scope]:
         return mode_candidate_scopes(mode, self._mode_evolvers, self.candidate_scopes)
 

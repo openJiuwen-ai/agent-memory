@@ -67,6 +67,9 @@ class _FakeStorage:
     def get(self, scope, unit_ids):
         return [self._units[uid] for uid in unit_ids if uid in self._units]
 
+    def get_for_recall(self, scope, unit_ids):
+        return self.get(scope, unit_ids)
+
 
 class _ScriptedParser:
     @staticmethod
