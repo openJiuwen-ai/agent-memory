@@ -222,6 +222,10 @@ class RoutingKVStore(KVStore):
     def backend_info(self) -> tuple[str, str | None]:
         return self._active_store().backend_info()
 
+    @property
+    def max_value_bytes(self) -> int | None:
+        return self._active_store().max_value_bytes
+
     def coordination_key(self) -> tuple[str, str | int]:
         return self._active_store().coordination_key()
 
