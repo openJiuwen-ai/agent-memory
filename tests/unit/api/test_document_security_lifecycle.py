@@ -13,6 +13,7 @@ from jiuwen_memory.api import (
     FilterOp,
     MemoryPatch,
     MemoryUnit,
+    NotFoundError,
     PermissionDeniedError,
     Scope,
     Segment,
@@ -25,6 +26,7 @@ from jiuwen_memory.api import (
 from jiuwen_memory.construction.index_builder_impl.document_index_builder import (
     DocumentIndexBuilder,
 )
+from jiuwen_memory.storage.markdown_impl._md_path import collective_document_path
 from tests.support.scoped_authenticator import ScopedAuthenticator
 
 pytestmark = pytest.mark.unit
@@ -328,5 +330,102 @@ def test_public_api_deletes_shared_profile_by_cross_line_text(tmp_path):
         assert set(deleted) == {unit.id for unit in units}
         assert profile.read_text(encoding="utf8") == ""
         assert runtime.api.read_md_file(Context(scope=scope), "USER.md", security=security) == []
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("filename", ["USER.md", "MEMORY.md"])
+def test_public_document_delete_inside_running_event_loop(tmp_path, filename):
+    runtime = assemble_runtime(config=_doc_config(tmp_path, watch=False))
+    scope = Scope(org="acme", user="alice")
+    security = internal_context(ScopedAuthenticator(scope))
+    profile = filename == "USER.md"
+    relative = "USER.md" if profile else "memory/MEMORY.md"
+    unit = MemoryUnit(
+        id="loop-delete", scope=scope, segments=[Segment(content="loop fact")],
+        system_metadata={
+            "memory_class": "user_profile" if profile else "long_term_memory",
+            "md_filename": relative, "md_title": "Loop",
+        },
+    )
+    try:
+        # Seed the real document and index; invoke the public API from the caller's loop.
+        # pylint: disable-next=protected-access
+        runtime._kernel.storage.shadow_index().insert_units(scope, [unit])
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# Loop\nloop fact\n\n", encoding="utf8")
+
+        async def caller():
+            return runtime.api.delete_md_file(
+                Context(scope=scope), filename, "loop fact", security=security,
+            )
+
+        assert asyncio.run(caller()) == ["loop-delete"]
+        assert path.read_text(encoding="utf8") == ""
+        assert runtime.api.read_md_file(Context(scope=scope), filename, security=security) == []
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("engine", ["cloud", "agent"])
+@pytest.mark.parametrize("legacy_body, canonical_body, error", [
+    ("# First\nA\n\n# Second\nB\n\n", "# Facts\nA\nB\n\n", None),
+    ("# Facts\nA\nB\n\n", "# Facts\nA\nB\n\n", ValidationError),
+    ("# First\nA\n\n# Second\nB\n\n", "# Facts\nB\nA\n\n", NotFoundError),
+])
+def test_public_shared_delete_matches_complete_block_across_paths(
+    tmp_path, monkeypatch, legacy_body, canonical_body, error, engine,
+):
+    """Real Markdown and indexes distinguish contiguous text from scattered lines."""
+    config = _doc_config(tmp_path, watch=False)
+    config["engine"]["default"]["target"] = engine
+    runtime = assemble_runtime(config=config)
+    scope = Scope(org="acme", user="alice")
+    security = internal_context(ScopedAuthenticator(scope))
+    canonical = collective_document_path("team", "reviewers", project="repo")
+    legacy = collective_document_path("team", "reviewers")
+    paths = (canonical, legacy)
+    # Stub only trusted membership/path discovery; use real query, command and storage.
+    monkeypatch.setattr(runtime.api, "_collective_document_scope",
+                        lambda *_args, **_kwargs: (paths, [scope], None))
+    originals = dict(zip(paths, (canonical_body, legacy_body), strict=True))
+    units = [
+        MemoryUnit(
+            id=f"{prefix}-{index}", scope=scope, segments=[Segment(content=text)],
+            system_metadata={"memory_class": "long_term_memory", "md_filename": path,
+                             "md_title": "Facts"},
+        )
+        for prefix, path in zip(("canonical", "legacy"), paths, strict=True)
+        for index, text in enumerate(("A", "B"))
+    ]
+    try:
+        # Seed per-line indexes, as produced by document reads/watchdog synchronization.
+        # pylint: disable-next=protected-access
+        shadow = runtime._kernel.storage.shadow_index()
+        shadow.insert_units(scope, units)
+        for relative, content in originals.items():
+            document = tmp_path / relative
+            document.parent.mkdir(parents=True, exist_ok=True)
+            document.write_text(content, encoding="utf8")
+        context = Context(scope=scope, extensions={"collective_target": "team"})
+        if error:
+            with pytest.raises(error):
+                runtime.api.delete_md_file(context, "MEMORY.md", "A\nB", security=security)
+            assert {unit.id for unit in shadow.get_units(scope, [unit.id for unit in units])} == {
+                unit.id for unit in units
+            }
+            for relative, content in originals.items():
+                assert (tmp_path / relative).read_text(encoding="utf8") == content
+        else:
+            deleted = runtime.api.delete_md_file(
+                context, "MEMORY.md", "A\nB", security=security,
+            )
+            assert set(deleted) == {"canonical-0", "canonical-1"}
+            assert (tmp_path / canonical).read_text(encoding="utf8") == ""
+            assert (tmp_path / legacy).read_text(encoding="utf8") == legacy_body
+            assert {unit.id for unit in shadow.get_units(scope, [unit.id for unit in units])} == {
+                "legacy-0", "legacy-1",
+            }
     finally:
         runtime.close()

@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -18,6 +19,35 @@ from jiuwen_memory_entry.local.locks import (
 )
 
 pytestmark = pytest.mark.unit
+
+
+def _windows_process_sid():
+    import win32api
+    import win32con
+    import win32security
+
+    token = win32security.OpenProcessToken(
+        win32api.GetCurrentProcess(), win32con.TOKEN_QUERY,
+    )
+    try:
+        return win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+    finally:
+        token.Close()
+
+
+def _fake_windows_descriptor(owner, ace):
+    import win32security
+
+    acl = Mock()
+    acl.GetAceCount.return_value = 1
+    acl.GetAce.return_value = ace
+    descriptor = Mock()
+    descriptor.GetSecurityDescriptorOwner.return_value = owner
+    descriptor.GetSecurityDescriptorControl.return_value = (
+        win32security.SE_DACL_PROTECTED, 0,
+    )
+    descriptor.GetSecurityDescriptorDacl.return_value = acl
+    return descriptor
 
 
 def test_lock_is_exclusive_and_reusable(tmp_path) -> None:
@@ -73,3 +103,152 @@ def test_private_directory_rejects_other_users_bits(tmp_path) -> None:
     private = private_directory(tmp_path / "private")
     mode = stat.S_IMODE(private.lstat().st_mode)
     assert mode & 0o077 == 0, f"private directory is not private: {oct(mode)}"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS DACL repair")
+def test_private_directory_hardens_existing_windows_directory(tmp_path) -> None:
+    import ntsecuritycon
+    import win32security
+
+    directory = tmp_path / "inherited"
+    directory.mkdir()
+    insecure = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        "D:(A;;GA;;;WD)", 1,
+    )
+    win32security.SetNamedSecurityInfo(
+        str(directory),
+        win32security.SE_FILE_OBJECT,
+        win32security.DACL_SECURITY_INFORMATION
+        | win32security.UNPROTECTED_DACL_SECURITY_INFORMATION,
+        None,
+        None,
+        insecure.GetSecurityDescriptorDacl(),
+        None,
+    )
+
+    assert private_directory(directory) == directory
+
+    descriptor = win32security.GetNamedSecurityInfo(
+        str(directory),
+        win32security.SE_FILE_OBJECT,
+        win32security.OWNER_SECURITY_INFORMATION | win32security.DACL_SECURITY_INFORMATION,
+    )
+    owner = descriptor.GetSecurityDescriptorOwner()
+    acl = descriptor.GetSecurityDescriptorDacl()
+    control, _ = descriptor.GetSecurityDescriptorControl()
+    assert control & win32security.SE_DACL_PROTECTED
+    assert acl is not None and acl.GetAceCount() == 1
+    (ace_type, ace_flags), access_mask, trustee = acl.GetAce(0)
+    assert ace_type == win32security.ACCESS_ALLOWED_ACE_TYPE
+    assert ace_flags == (
+        win32security.OBJECT_INHERIT_ACE | win32security.CONTAINER_INHERIT_ACE
+    )
+    assert trustee == owner
+    mapped = win32security.MapGenericMask(
+        access_mask,
+        (
+            ntsecuritycon.FILE_GENERIC_READ,
+            ntsecuritycon.FILE_GENERIC_WRITE,
+            ntsecuritycon.FILE_GENERIC_EXECUTE,
+            ntsecuritycon.FILE_ALL_ACCESS,
+        ),
+    )
+    assert mapped & ntsecuritycon.FILE_ALL_ACCESS == ntsecuritycon.FILE_ALL_ACCESS
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows owner check")
+def test_private_directory_rejects_other_owner_before_dacl_write(tmp_path, monkeypatch):
+    import win32security
+
+    from jiuwen_memory_entry.portal import _windows_ipc
+
+    directory = tmp_path / "other-owner"
+    directory.mkdir()
+    current = win32security.ConvertSidToStringSid(_windows_process_sid())
+    other = win32security.ConvertStringSidToSid(
+        "S-1-1-0" if current != "S-1-1-0" else "S-1-5-18"
+    )
+    reads = 0
+    writes = 0
+    descriptor = Mock()
+    descriptor.GetSecurityDescriptorOwner.return_value = other
+
+    def read_security(*_):
+        nonlocal reads
+        reads += 1
+        return descriptor
+
+    def write_security(*_):
+        nonlocal writes
+        writes += 1
+
+    monkeypatch.setattr(_windows_ipc.win32security, "GetSecurityInfo", read_security)
+    monkeypatch.setattr(_windows_ipc.win32security, "SetSecurityInfo", write_security)
+
+    with pytest.raises(PermissionDeniedError):
+        _windows_ipc.private_directory(directory)
+
+    assert reads == 1
+    assert writes == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows private ACE validation")
+@pytest.mark.parametrize("ace_kind", ["read_only", "inherit_only", "object"])
+def test_private_directory_repairs_unsupported_private_ace(
+    tmp_path, monkeypatch, ace_kind,
+):
+    import ntsecuritycon
+    import win32security
+
+    from jiuwen_memory_entry.portal import _windows_ipc
+
+    directory = tmp_path / "unsupported-ace"
+    directory.mkdir()
+    owner = _windows_process_sid()
+    inherit = win32security.OBJECT_INHERIT_ACE | win32security.CONTAINER_INHERIT_ACE
+    if ace_kind == "read_only":
+        insecure_ace = (
+            (win32security.ACCESS_ALLOWED_ACE_TYPE, inherit),
+            ntsecuritycon.FILE_GENERIC_READ,
+            owner,
+        )
+    elif ace_kind == "inherit_only":
+        insecure_ace = (
+            (
+                win32security.ACCESS_ALLOWED_ACE_TYPE,
+                inherit | win32security.INHERIT_ONLY_ACE,
+            ),
+            ntsecuritycon.FILE_ALL_ACCESS,
+            owner,
+        )
+    else:
+        insecure_ace = (
+            win32security.ACCESS_ALLOWED_OBJECT_ACE_TYPE,
+            inherit,
+            0,
+            ntsecuritycon.FILE_ALL_ACCESS,
+            owner,
+        )
+    repaired_ace = (
+        (win32security.ACCESS_ALLOWED_ACE_TYPE, inherit),
+        ntsecuritycon.FILE_ALL_ACCESS,
+        owner,
+    )
+    descriptors = iter((
+        _fake_windows_descriptor(owner, insecure_ace),
+        _fake_windows_descriptor(owner, repaired_ace),
+    ))
+    writes = 0
+
+    def read_security(*_):
+        return next(descriptors)
+
+    def write_security(*_):
+        nonlocal writes
+        writes += 1
+
+    monkeypatch.setattr(_windows_ipc.win32security, "GetSecurityInfo", read_security)
+    monkeypatch.setattr(_windows_ipc.win32security, "SetSecurityInfo", write_security)
+
+    assert _windows_ipc.private_directory(directory) == directory
+    assert writes == 1

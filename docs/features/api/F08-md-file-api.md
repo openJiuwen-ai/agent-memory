@@ -270,3 +270,7 @@ agent-core 的 `ExternalMemoryRail` 是纯透传机制（从 provider 拿 schema
 共享文档删除在委托写入前校验跨当前／legacy 路径的唯一性；同路径的多行索引单元由存储层按物理块校验唯一性，群体文档不得因匹配多个 Scope 而静默只删其中一个。Team 删除允许只传 item_id，old_text 省略或为空白时按空串处理。MCP 工具注册与真实 HTTP 启动测试同步包含 memory_delete_md_file。
 
 2026-12-13：共享删除路由接受逐行索引承载的跨行正文，完整选择器仍由存储写窗口按实际块校验；正文唯一时允许手工更名的标题，重复正文才以标题辅助消歧。Work/Code schema 的 old_text 与 item_id 二选一，允许仅传 ID。
+
+2026-12-15：同步 delete_md_file 的普通文档与共享文档委托统一使用 run_coro_sync，在已有事件循环中调用时沿用公共同步 API 的线程桥接策略；回归覆盖 USER.md 与 MEMORY.md 两种公开调用。上游编辑授权和 Team daily 真实写入计数在基线同步时保留。
+
+文档删除在物理写入前沿用上游文档操作的完整归属闸门：目标正文行对应的 active/archived 索引须完整且均在授权 Scope 集合中，拒绝未知正文或同正文的未授权所有者，避免跨用户物理正文破坏。

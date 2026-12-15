@@ -213,3 +213,23 @@ def test_routing_store_manager_document_ports_follow_active() -> None:
     b.markdown.assert_called_once_with("default")
     cached_shadow.health()
     b.shadow_index.assert_called_once_with("default")
+
+
+@pytest.mark.parametrize("selector", [None, "A\nB"])
+def test_routed_document_read_preserves_block_filter_and_authorized_path(selector):
+    """Routing preserves optional selectors and the exact trusted document path."""
+    backend = MagicMock()
+    manager = MagicMock()
+    manager.domain_store.return_value = backend
+    cfg = DictConfigSource({"store_manager.active": "docs"})
+    storage = RoutingStoreManager(_router({"docs": manager}, cfg, default="docs"))
+    path = "memory/collective/projects/repo/teams/reviewers/MEMORY.md"
+    result = storage.domain_store().read_md_file(
+        _SCOPE, "MEMORY.md", body_contains=selector, team="reviewers", collective_path=path,
+    )
+    assert result is backend.read_md_file.return_value
+    backend.read_md_file.assert_called_once_with(
+        _SCOPE, "MEMORY.md", project="", line_range=None, access=None,
+        team="reviewers", collective_path=path,
+        **({"body_contains": selector} if selector is not None else {}),
+    )

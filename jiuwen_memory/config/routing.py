@@ -821,10 +821,16 @@ class RoutingDomainStore(DomainStore):
         *,
         project: str = "",
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
         access: StorageAccessContext | None = None,
+        team: str = "",
+        collective_path: str = "",
     ) -> list[MemoryUnit]:
         return self._active_domain().read_md_file(
-            scope, md_basename, project=project, line_range=line_range, access=access
+            scope, md_basename, project=project, line_range=line_range, access=access,
+            **({"body_contains": body_contains} if body_contains is not None else {}),
+            **({"team": team} if team else {}),
+            **({"collective_path": collective_path} if collective_path else {}),
         )
 
     def edit_md_file(

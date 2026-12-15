@@ -86,6 +86,7 @@ class MemoryQueryService:
         md_filename: str,
         *,
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
     ) -> list[MemoryUnit]:
         """薄包装：委托 ``MemoryEngine.read_md_file``（F08 md 文件级读接口）。
 
@@ -93,7 +94,10 @@ class MemoryQueryService:
         （:func:`project_from_context`），本端口不拆 Context。鉴权（READ）在 API 层
         PEP 完成后才进入本端口，与 ``get`` / ``list`` 的鉴权后委托模式一致。
         """
-        return await self._engine.read_md_file(context, md_filename, line_range=line_range)
+        return await self._engine.read_md_file(
+            context, md_filename, line_range=line_range,
+            **({"body_contains": body_contains} if body_contains is not None else {}),
+        )
 
     async def permission_contexts_for_update(
         self, selector: UpdateSelector

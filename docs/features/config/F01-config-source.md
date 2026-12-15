@@ -116,10 +116,13 @@
 | ---------------------------- | ---- | --- | -------------------------------------------------------------------- |
 | `prompts.extract.<name>`     | 长文本  | 已接线 | `<name>` 为 yml `prompts.extract` 段下的命名 key（如 `episodic`）；调用侧只传该 name |
 | `prompts.consolidate.<name>` | 长文本  | 已接线 | 巩固步                                                                  |
-| `prompts.reflect.<name>`     | 长文本  | 已接线 | 反思步                                                                  |
+| `prompts.reflect.<name>` | 长文本 | 已透传 | 默认反思步不查询，子类可按 key 取值 |
+| `prompts.abstract.default` | 长文本 | 已接线 | LLM 升华归纳 |
+| `prompts.appraise.{feedback,outcome,attribute}` | 长文本 | 已接线 | 经验评价 |
+| `prompts.forget.{actions,advice,targets,retry}` | 长文本 | 已接线 | 个人对话的动作识别、建议拆分、目标匹配及格式重试 |
 
-
-模式：`prompts.<phase>.<name>`，其中 `phase ∈ {extract, consolidate, reflect}`，`name` 由产品/yml 自由命名（非固定枚举）。**无 active。**
+键名采用 `prompts.<phase>.<name>`。动态策略的 `name` 由配置命名，其他用途使用表中固定键。
+各键可独立覆盖，不需要 `active`。`prompts.forget` 任一项未配置或留空时使用随包默认值，输出契约见 S05。
 
 说明：`prompts.extract` / `prompts.consolidate` 段是 **prompt 文本目录**（有哪些命名策略、全文是什么），**不是**「默认启用哪些策略」的开关表。本轮真正跑哪些 extract/consolidate 策略由**调用级 metadata** 决定，见 [决策 2.2](#决策-22extractconsolidate-策略选用调用级非-configsource)。
 

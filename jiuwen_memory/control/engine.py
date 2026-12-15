@@ -41,6 +41,7 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.construction import EvolveMode
 from jiuwen_memory.construction.index_builder import IndexBuilder
 from jiuwen_memory.construction.source_update import SourceUpdatePlan
+from jiuwen_memory.control.ingest_job import DialogueForgetSelector
 from jiuwen_memory.control.policy import PolicyManager
 from jiuwen_memory.control.types import (
     BackgroundJobAdmission,
@@ -83,6 +84,13 @@ class MemoryEngine(ControlOperator):
     """编排接口层各语义；本身不实现具体能力，驱动各层算子完成。"""
 
     supports_default_memory_consolidation = False
+
+    def supports_atomic_forget(self) -> bool:
+        """能否按完整快照原子提交一批对话遗忘目标。"""
+        return False
+
+    async def forget_if_unchanged(self, selector: DialogueForgetSelector) -> list[str]:
+        raise UnsupportedCapabilityError("dialogue_forget", "atomic_batch", type(self).__name__)
 
     def refresh_consolidated_units(self, units: list[MemoryUnit]) -> None:
         """Refresh retrieval projections after an atomic default-store consolidation."""
@@ -431,8 +439,11 @@ class MemoryEngine(ControlOperator):
         md_filename: str,
         *,
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
     ) -> list[MemoryUnit]:
         """异步协程：按 md 文件 basename + 行范围读 md 原文，返回命中的 MemoryUnit（F08）。
+
+        内部 ``body_contains`` 原样下推领域存储按实际完整块筛选，不能与行范围同用。
 
         文档模式专用接口（``CloudEngine`` / ``AgentEngine``）。入参形态与 :meth:`recall`
         一致——用 ``context: Context``：``context.scope`` 为鉴权轴（与 get/list 同一段鉴权），

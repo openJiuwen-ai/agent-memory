@@ -17,7 +17,7 @@ from enum import Enum
 from jiuwen_memory.common.errors import AgentMemoryError, UnsupportedCapabilityError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import CandidateGroup, HierarchyKind, MemoryUnit, Modality
-from jiuwen_memory.common.type_def.scope import ScopedUnitKey
+from jiuwen_memory.common.type_def.scope import Scope, ScopedUnitKey
 
 from .base import ConstructionOperator
 from .hierarchy_composer import (
@@ -26,6 +26,7 @@ from .hierarchy_composer import (
     HierarchyComposeResult,
     HierarchyIncrementalContext,
 )
+from .message_role import DialogueActions
 
 
 class EvolveMode(str, Enum):
@@ -127,10 +128,35 @@ class EvolverProducer(Factory):
     TOP_NAME = "evolver"
 
 
+@dataclass(frozen=True)
+class ForgetCapability:
+    """完整的对话遗忘协议。控制层只接收可选择、预记、清理和恢复的成套操作。"""
+
+    resolve_forget: Callable[[MemoryUnit, list[MemoryUnit]], list[str]]
+    stage_forget_context: Callable[[list[MemoryUnit]], None]
+    forget_context: Callable[[list[MemoryUnit]], None]
+    recover_forget_context: Callable[[Scope], None]
+
+    def __post_init__(self) -> None:
+        for name, operation in vars(self).items():
+            if not callable(operation):
+                raise UnsupportedCapabilityError("dialogue_forget", name, "Evolver")
+
+
 class Evolver(ConstructionOperator):
     def structured_modalities(self) -> frozenset[Modality]:
         """Declare structured inputs supported by the EXTRACT path."""
         return frozenset()
+
+    def prepare_dialogue(
+        self, units: list[MemoryUnit], dialogue: DialogueActions,
+    ) -> Callable[[list[MemoryUnit]], GroupedExtractResult] | None:
+        """抽取一次，返回按来源分段提交的操作。未支持此协议的实现走原入口。"""
+        return None
+
+    def forget_capability(self) -> ForgetCapability | None:
+        """未声明完整遗忘能力时保留原写入路径。"""
+        return None
 
     def configure_retention(self, guard) -> None:
         """Inject a trusted reference guard; failure must prevent automatic cleanup."""

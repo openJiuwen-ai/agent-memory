@@ -1061,6 +1061,7 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         md_filename: str,
         *,
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
     ) -> list[MemoryUnit]:
         """异步协程：委托 DomainStore.read_md_file（``asyncio.to_thread``），文档记忆 F08。
 
@@ -1075,6 +1076,7 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             md_filename,
             **document_options(context),
             line_range=line_range,
+            **({"body_contains": body_contains} if body_contains is not None else {}),
         )
 
     async def edit_md_file(

@@ -19,6 +19,7 @@ from jiuwen_memory.api.collective import (
     select_collective_coordinates,
 )
 from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError, ValidationError
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security import principal
 from jiuwen_memory.common.security.authorization.collective_read import diary_coordinates
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
@@ -90,7 +91,7 @@ class MdOpsMixin:
                 "USER.md", self._profile_scopes(read_scope), md_filename, line_range,
             )
         else:
-            units = asyncio.run(
+            units = run_coro_sync(
                 self._queries.read_md_file(
                     replace(context, scope=read_scope), md_filename, line_range=line_range
                 )
@@ -199,7 +200,7 @@ class MdOpsMixin:
                 ("USER.md",), self._profile_scopes(context.scope),
                 md_filename, old_text, new_text, security,
             )
-        units = asyncio.run(
+        units = run_coro_sync(
             self._commands.edit_md_file(context, md_filename, old_text, new_text)
         )
         self._log(identity, "edit_md_file", target_scope=context.scope, detail=auth)
@@ -250,7 +251,7 @@ class MdOpsMixin:
             for scope in scopes:
                 self._authorize(security, scope, Action.WRITE, "edit_md_file")
             target.extensions["_authorized_profile_scopes"] = scopes
-        units = asyncio.run(self._commands.edit_md_file(target, filename, old_text, new_text))
+        units = run_coro_sync(self._commands.edit_md_file(target, filename, old_text, new_text))
         self._log(security.auth.actor, "edit_md_file", target_scope=target.scope,
                   detail={"previous_unit": original.id, "document": path})
         return [_strip_transient_metadata(unit) for unit in units]
@@ -292,7 +293,7 @@ class MdOpsMixin:
                 ("USER.md",), self._profile_scopes(context.scope),
                 md_filename, old_text, item_id, security,
             )
-        deleted = asyncio.run(
+        deleted = run_coro_sync(
             self._commands.delete_md_file(context, md_filename, old_text, item_id)
         )
         self._log(identity, "delete_md_file", target_scope=context.scope, detail=auth)
@@ -301,31 +302,18 @@ class MdOpsMixin:
     def _delete_shared_document(
         self, paths, scopes, filename, old_text, item_id, security, *, visibility=None,
     ):
-        units = [
-            (path, unit)
-            for path in paths
-            for unit in self._collective_document_units(path, scopes, filename, None)
+        units = []
+        for path in paths:
+            path_units = self._collective_document_units(
+                path, scopes, filename, None,
+                **({"body_contains": old_text} if not item_id else {}),
+            )
+            for unit in path_units:
+                units.append((path, unit))
+        selected = [
+            (path, unit) for path, unit in units
+            if (not item_id or unit.id == item_id) and matches_memory_unit(unit, visibility)
         ]
-        if item_id:
-            selected = [
-                (path, unit) for path, unit in units
-                if unit.id == item_id and matches_memory_unit(unit, visibility)
-            ]
-        else:
-            selected = []
-            fragments = [line for line in old_text.splitlines() if line]
-            for path in paths:
-                visible = []
-                for candidate, unit in units:
-                    if candidate == path and matches_memory_unit(unit, visibility):
-                        visible.append(unit)
-                if not fragments or not all(
-                    any(fragment in unit.content for unit in visible) for fragment in fragments
-                ):
-                    continue
-                for unit in visible:
-                    if any(fragment in unit.content for fragment in fragments):
-                        selected.append((path, unit))
         if not selected:
             raise NotFoundError(message="No matching visible document memory")
         shared_profile = filename == "USER.md" and all(path == "USER.md" for path, _ in selected)
@@ -343,7 +331,7 @@ class MdOpsMixin:
             for scope in scopes:
                 self._authorize(security, scope, Action.DELETE, "delete_md_file")
             target.extensions["_authorized_profile_scopes"] = scopes
-        deleted = asyncio.run(
+        deleted = run_coro_sync(
             self._commands.delete_md_file(target, filename, old_text, item_id)
         )
         self._log(security.auth.actor, "delete_md_file", target_scope=target.scope,
@@ -424,15 +412,18 @@ class MdOpsMixin:
         paths = tuple(value for value in (path, legacy_path) if value)
         return paths, _unique_scopes(scopes), visibility
 
-    def _collective_document_units(self, path, scopes, filename, line_range):
+    def _collective_document_units(
+        self, path, scopes, filename, line_range, *, body_contains=None,
+    ):
         async def read():
             results = await asyncio.gather(*(
                 self._queries.read_md_file(
                     Context(scope=scope, extensions={"_authorized_collective_document": path}),
                     filename, line_range=line_range,
+                    **({"body_contains": body_contains} if body_contains is not None else {}),
                 )
                 for scope in scopes
             ))
             return list({unit.id: unit for units in results for unit in units}.values())
 
-        return asyncio.run(read())
+        return run_coro_sync(read())

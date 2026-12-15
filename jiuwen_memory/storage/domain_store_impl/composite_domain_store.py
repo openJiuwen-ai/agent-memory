@@ -23,7 +23,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -83,6 +83,7 @@ from jiuwen_memory.storage.markdown_impl._md_blocks import (
     collect_blocks_from_text,
     content_hash,
     document_line,
+    edited_block_hashes,
     memory_block_title,
 )
 from jiuwen_memory.storage.markdown_impl._md_path import (
@@ -1141,14 +1142,10 @@ class CompositeDomainStore(DomainStore):
         except NotFoundError:
             return None
 
+    @staticmethod
     @contextmanager
-    def _kv_consolidation_guard(self, scope, key, access) -> Iterator[None]:
-        if self._consolidation_refresh is None:
-            raise UnsupportedStorageCapabilityError("KV memory consolidation unavailable")
-        kv = self._kv()
-        identity = kv.coordination_key()
+    def _lock_kv_consolidation(kv, identity, key: str) -> Iterator[str]:
         suffix = hashlib.sha256(key.encode()).hexdigest()
-        prefix = f"/dreaming/consolidation/{suffix}"
         file_lock = (
             open_exclusive_writer_file(
                 Path(f"{identity[1]}.{suffix}.consolidation"), "Memory consolidation",
@@ -1160,6 +1157,21 @@ class CompositeDomainStore(DomainStore):
             resource_operation(f"consolidation:{identity}:{suffix}", writing=True),
             kv.bind_coordination(identity),
         ):
+            yield f"/dreaming/consolidation/{suffix}"
+
+    @contextmanager
+    def _kv_consolidation_guard(self, scope, key, access) -> Iterator[None]:
+        if self._consolidation_refresh is None:
+            raise UnsupportedStorageCapabilityError("KV memory consolidation unavailable")
+        kv = self._kv()
+        identity = kv.coordination_key()
+        with ExitStack() as locks:
+            version = '["clusters-v3", '
+            if key.startswith(version):
+                legacy_key = '["clusters-v2", ' + key.removeprefix(version)
+                legacy = locks.enter_context(self._lock_kv_consolidation(kv, identity, legacy_key))
+                self._repair_consolidated_indexes(scope, f"{legacy}/repair", access)
+            prefix = locks.enter_context(self._lock_kv_consolidation(kv, identity, key))
             stored = self._read_consolidation_record(scope, prefix, access)
             values = json.loads(stored) if stored is not None else {}
             revision = values.get("revision", 0)
@@ -1178,7 +1190,7 @@ class CompositeDomainStore(DomainStore):
             )
             token = self._consolidation_state.set(state)
             try:
-                self._repair_consolidated_indexes(scope, state, access)
+                self._repair_consolidated_indexes(scope, state.journal_key, access)
                 yield
                 if state.dirty:
                     data = json.dumps({
@@ -1260,13 +1272,13 @@ class CompositeDomainStore(DomainStore):
             return False
         if on_commit is not None:
             on_commit()
-        self._repair_consolidated_indexes(owner, state, access)
+        self._repair_consolidated_indexes(owner, state.journal_key, access)
         return True
 
     def _repair_consolidated_indexes(
-        self, owner: Scope, state: _KVConsolidationState, access: StorageAccessContext | None,
+        self, owner: Scope, journal_key: str, access: StorageAccessContext | None,
     ) -> None:
-        journal = self._read_consolidation_record(owner, state.journal_key, access)
+        journal = self._read_consolidation_record(owner, journal_key, access)
         if journal is None:
             return
         units = []
@@ -1276,7 +1288,7 @@ class CompositeDomainStore(DomainStore):
             units.extend(self.get(Scope(**coords), [identifier], access=access))
         if units and self._consolidation_refresh is not None:
             self._consolidation_refresh(units)
-        self._kv().compare_and_swap(owner, state.journal_key, journal, None, access=access)
+        self._kv().compare_and_swap(owner, journal_key, journal, None, access=access)
 
     def profile_snapshot(
         self, scope: Scope, *, document: str | None = None,
@@ -1378,6 +1390,7 @@ class CompositeDomainStore(DomainStore):
         *,
         project: str = "",
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
         access: StorageAccessContext | None = None,
         team: str = "",
         collective_path: str = "",
@@ -1386,6 +1399,8 @@ class CompositeDomainStore(DomainStore):
 
         ``read_content`` 读 md 切片 → ``collect_blocks_from_text`` 按块算 hash →
         ``find_unit_ids_by_content_hash``（scope 隔离）反查 → ``get_units`` 取完整 unit。
+        内部 ``body_contains`` 先按完整物理块筛选，不与行范围同用；筛选后的块首行
+        按真实标题处理，不把标题映射为其他块的正文索引。
         被行切片切断的不完整块 hash 匹配不上 shadow 完整块，自然跳过（F08 已知遗留 6）。
 
         ``line_range`` 切片起点不一定落在块边界，首行可能是上一块以 ``#`` 开头的正文行，
@@ -1404,7 +1419,23 @@ class CompositeDomainStore(DomainStore):
             **({"team": team} if team else {}),
             **({"collective_path": collective_path} if collective_path else {}),
         )
-        blocks = collect_blocks_from_text(text, first_line_is_title=False)
+        if body_contains is not None:
+            if line_range is not None:
+                raise ValidationError("Block selection requires the complete document")
+            selected_lines: list[str] = []
+            pending: list[str] = []
+            for line in [*text.splitlines(), ""]:
+                if line.strip():
+                    pending.append(line)
+                    continue
+                if pending:
+                    _, body = _split_block(pending)
+                    if body_contains in body:
+                        selected_lines.extend([*pending, ""])
+                    pending = []
+            text = "\n".join(selected_lines)
+        # Filtered text starts at a real block boundary; its heading is not content.
+        blocks = collect_blocks_from_text(text, first_line_is_title=body_contains is not None)
         unit_ids: list[str] = []
         for ch, _, _ in blocks:
             unit_ids.extend(shadow.find_unit_ids_by_content_hash(scope, ch))
@@ -1484,6 +1515,10 @@ class CompositeDomainStore(DomainStore):
             # edit 前旧全文快照（md 侧失败补偿用：shadow 同步失败时回写整个文件到编辑前
             # 字节态）。同一次读既算块 diff 又留快照，避免二次读文件。
             raw_old = md.read_content(scope, md_basename, **document_options)
+            self._require_document_edit_scope(
+                shadow, scope, rel_path, edited_block_hashes(raw_old, old_text),
+                profile_scopes=profile_scopes,
+            )
             # edit 前后全文块（含跨 scope），用于精确 diff：truly_inserted = new - old
             # 只含 edit 真正新增的块（不含跨 scope 已有块——其 hash 在 old_full 里），
             # 避免 list_units_by_md 跨 scope 导致当前 scope edit 误标/误插他 scope unit。
@@ -1555,6 +1590,28 @@ class CompositeDomainStore(DomainStore):
                     )
                 raise
             return shadow.get_units(scope, new_unit_ids)
+
+    @staticmethod
+    def _require_document_edit_scope(
+        shadow: DocumentShadowIndex, scope: Scope, path: str, affected: set[str],
+        *, profile_scopes: list[Scope] | None,
+    ) -> None:
+        """Check affected owners inside the document write window, before changing Markdown."""
+        rows: list[tuple[str, str]] = []
+        for state in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED):
+            for uid, block_hash in shadow.list_units_by_md(scope, path, lifecycle=state.value):
+                if block_hash in affected:
+                    rows.append((uid, block_hash))
+        identifiers = [uid for uid, _ in rows]
+        allowed: set[str] = set()
+        for owner in profile_scopes or [scope]:
+            allowed.update(unit.id for unit in shadow.get_units(owner, identifiers))
+        # A matching local hash alone is insufficient: another owner may share that body.
+        if affected != {block_hash for _, block_hash in rows} or any(
+            uid not in allowed for uid, _ in rows
+        ):
+            raise PermissionDeniedError("Document edit contains unowned or unauthorized blocks")
+
 
     def delete_md_file(
         self,
@@ -1697,6 +1754,11 @@ class CompositeDomainStore(DomainStore):
                 raise ValidationError("Experience memory cannot be deleted by document block")
             if is_collective_diary_path(rel_path) and owners:
                 self._require_diary_block(md, shadow, owners[0][1], text=raw_old)
+            # Apply the upstream ownership barrier before removing any physical text.
+            affected = {content_hash(line) for line in body.split("\n") if line}
+            self._require_document_edit_scope(
+                shadow, scope, rel_path, affected, profile_scopes=search_scopes,
+            )
             removed_ids: list[tuple[Scope, list[MemoryUnit]]] = []
             try:
                 if not md.remove_content(scope, rel_path, body, title=heading[2:] or None):

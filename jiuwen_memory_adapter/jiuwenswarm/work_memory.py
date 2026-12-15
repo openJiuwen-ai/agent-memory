@@ -394,6 +394,7 @@ class WorkMemoryScene:
         top_k = min(int(kwargs.get("top_k") or _DEFAULT_PREFETCH_TOP_K), _MAX_TOP_K)
         # rail 经 _resolve_project 传入 project；与 sync_turn / agent_memory_search 同口径。
         project = str(kwargs.get("project") or "").strip()
+        fallback_project = kwargs.get("fallback_project") or project
         try:
             logger.info(
                 "[AgentMemoryMemoryProvider] prefetch before search scope=%s top_k=%d",
@@ -410,9 +411,11 @@ class WorkMemoryScene:
                     ),
                     operation="work search",
                 ))
-                if project:
+                if fallback_project:
                     recalls.append(BaseDocumentScene.bounded_recall(
-                        context.client.read_md_file("MEMORY.md", context.scope, project=project),
+                        context.client.read_md_file(
+                            "MEMORY.md", context.scope, project=fallback_project,
+                        ),
                         operation="work project fallback",
                     ))
             (profile, overflow_profile), *results = await asyncio.gather(*recalls)

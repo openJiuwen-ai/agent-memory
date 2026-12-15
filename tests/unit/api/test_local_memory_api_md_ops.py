@@ -66,7 +66,7 @@ def test_shared_profile_edit_authorizes_and_forwards_all_agent_scopes(deny_sibli
             raise PermissionDeniedError("sibling denied")
 
     api = SimpleNamespace(
-        _collective_document_units=lambda *_args: originals,
+        _collective_document_units=lambda *_args, **_kwargs: originals,
         _authorize=authorize,
         _commands=SimpleNamespace(edit_md_file=edit),
         _log=lambda *_args, **_kwargs: None,
@@ -116,8 +116,12 @@ def test_shared_profile_delete_authorizes_and_forwards_all_agent_scopes(deny_sib
         if deny_sibling and scope == scopes[1]:
             raise PermissionDeniedError("sibling denied")
 
+    def read_units(*_args, body_contains=None):
+        return [unit for unit in originals
+                if body_contains is None or body_contains in unit.content]
+
     api = SimpleNamespace(
-        _collective_document_units=lambda *_args: originals,
+        _collective_document_units=read_units,
         _authorize=authorize,
         _commands=SimpleNamespace(delete_md_file=delete),
         _log=lambda *_args, **_kwargs: None,
@@ -595,7 +599,7 @@ def test_shared_delete_rejects_ambiguous_matches_before_writing(paths, contents)
              for index, content in enumerate(contents)]
     command = AsyncMock()
     api = SimpleNamespace(
-        _collective_document_units=lambda path, *_args: (
+        _collective_document_units=lambda path, *_args, **_kwargs: (
             units if len(paths) == 1 else [units[paths.index(path)]]
         ),
         _commands=SimpleNamespace(delete_md_file=command),
@@ -615,13 +619,13 @@ def test_shared_delete_defers_same_path_multiline_selection_to_store():
              for index, text in enumerate(["first fact", "second fact"])]
     command = AsyncMock(return_value=["0", "1"])
     api = SimpleNamespace(
-        _collective_document_units=lambda *_args: units,
+        _collective_document_units=lambda *_args, **_kwargs: units,
         _commands=SimpleNamespace(delete_md_file=command),
         _authorize=lambda *_args: None,
         _log=lambda *_args, **_kwargs: None,
     )
     assert MdOpsMixin._delete_shared_document(
-        api, ["USER.md"], [SCOPE], "USER.md", "fact", "",
+        api, ["USER.md"], [SCOPE], "USER.md", "first fact\nsecond fact", "",
         SimpleNamespace(auth=SimpleNamespace(actor="user")),
     ) == ["0", "1"]
     command.assert_awaited_once()

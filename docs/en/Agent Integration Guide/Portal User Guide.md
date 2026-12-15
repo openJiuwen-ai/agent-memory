@@ -121,7 +121,7 @@ The HTTP Portal supports both manual and scheduled connections for MCP memory re
 3. Select **Allow reading and preview**, review the counts and any listed processing services, then select **Confirm import**. The import writes to the current memory library and preserves the original client files.
 4. After closing the dialog, follow the running task in **Agent connections**. Open the same client's import dialog to see its last result and details, retry available failures, or extract conversations again when offered. A standard repeat import skips processed source items with existing results and picks up new or changed items.
 
-DSH imports conversations from the official Desktop and Web UI session source. Existing community `dsh-tui` configurations and credentials remain with their original installation. Portal keeps that client and its separate conversation storage outside the import workflow.
+DSH Desktop and Web UI share official conversations under the same configuration directory. You can import with only Web UI connected. If you connected both clients separately, select conversation history on either card and import once. Both cards show the same progress and results. Existing community `dsh-tui` configurations and credentials remain with their original installation. Portal keeps that client and its separate conversation storage outside the import workflow.
 
 ## View and manage memories
 

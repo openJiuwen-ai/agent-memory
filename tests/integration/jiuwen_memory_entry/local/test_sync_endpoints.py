@@ -31,6 +31,7 @@ def _local_only(service_config) -> None:
     settings = yaml.safe_load(service_config.read_text(encoding="utf-8"))
     api = settings["memory_api"]
     api["tokenizer"] = {"default": {"target": "whitespace"}}
+    api["shadow_index"]["default"]["params"]["tokenizer"] = "default"
     api["llm"] = {"default": "echo"}
     api["embedder"] = {
         "default": {"target": "hashing", "params": {"tokenizer": "default", "embedder_dim": 64}}

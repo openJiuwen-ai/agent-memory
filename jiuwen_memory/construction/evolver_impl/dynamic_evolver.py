@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """DynamicEvolver：EXTRACT 走动态 prompt 四步编排的 Evolver 实现。
 
-继承 :class:`OrchestratingEvolver`，通过覆盖 ``_evolve_extract`` 切换抽取路径：
+继承 :class:`OrchestratingEvolver`，通过覆盖 ``_commit_candidates`` 切换抽取路径：
 ``extract → consolidate(判定) → reflect → 落盘``。其他模式
 （含 HIERARCHY）继承父类行为。
 
@@ -58,7 +58,6 @@ from jiuwen_memory.construction.hierarchy_assembly import optional_hierarchy_com
 from jiuwen_memory.construction.index_builder import IndexBuilderProducer
 from jiuwen_memory.construction.message_role import (
     fence_role_content,
-    filter_effective_units,
     format_role_line,
     has_message_role,
     message_role_of,
@@ -94,9 +93,8 @@ class ConsolidateDecision:
 class DynamicEvolver(OrchestratingEvolver):
     """EXTRACT 走动态 prompt 四步编排的 Evolver。
 
-    构造参数在父类基础上新增 ``prompt_registry``（consolidate/reflect 步按 key 查
-    prompt）与 ``dedup_decisions``（按抽取策略名限定允许的去重结论，未列出的策略
-    四种都允许——经验 profile 用它把误判的「更新」挡在合并分支外，§2.2）。
+    与父类共享 ``prompt_registry``，额外提供 ``dedup_decisions`` 按抽取策略限定去重结论。
+    未列出的策略允许四种结论，经验 profile 用它把误判的「更新」挡在合并分支外（§2.2）。
     其余依赖（extractor/abstractor/associator/index_builder/kv/graph/dedup/llm/layer_annotator）
     与父类同构，由装配注入。
     """
@@ -108,48 +106,22 @@ class DynamicEvolver(OrchestratingEvolver):
         dedup_decisions: dict[str, set[DedupDecision]] | None = None,
         **kwargs,
     ) -> None:
-        super().__init__(*args, **kwargs)
-        self._prompts = prompt_registry or PromptRegistry()
+        super().__init__(*args, prompt_registry=prompt_registry, **kwargs)
         self._dedup_decisions = dict(dedup_decisions) if dedup_decisions else {}
 
-    def _evolve_extract(self, units: list[MemoryUnit]) -> EvolveResult:
-        """动态四步：extract → consolidate(判定) → reflect → 落盘。
-
-        procedural 路径仍走父类行为（不收集 context、不判定、直接落盘）——
-        procedural 语义是"把这轮做了什么记成一条 how-to"，无需动态判定。
-
-        评价算子的调用点在过程记忆的转交之后：带 ``procedural=true`` 的写入只经过
-        父类的调用点，本类的调用点只覆盖非 procedural 路径（经验请求恒非
-        procedural，§2.2）。准入评价在抽取之前，收尾在流程结束（含流程出错时以
-        ``None`` 调），与父类 `_evolve_extract` 的接法相同。
-        """
-        if self._is_procedural(units):
-            return super()._evolve_extract(units)
-
-        effective = filter_effective_units(units, procedural=False)
-        if not effective:
+    def _commit_candidates(self, state: ExtractState) -> EvolveResult:
+        """与父类共用抽取和评价，只替换非过程记忆的判定、反思及落盘。"""
+        if state.procedural:
+            return super()._commit_candidates(state)
+        if state.candidates:
+            self._prepare_extract_candidates(state)
+            state.candidates = self._route(state.sources, state.candidates)
+        if not state.candidates:
             return EvolveResult()
-        state = ExtractState(effective)
-        state.appraisal = self._appraise(state.sources)
-        if state.appraisal is not None and not state.appraisal.proceed:
-            return EvolveResult()
-        result = EvolveResult()
-        try:
-            self._prepare_extract_context(state)
-            state.candidates = self._extract_step(state.sources, state.context)
-            if state.candidates:
-                self._prepare_extract_candidates(state)
-                state.candidates = self._route(state.sources, state.candidates)
-            if state.candidates:
-                self._annotate_layers(state.candidates)
-                decisions = self._consolidate_step(state.candidates)
-                reflected = self._reflect_step(state.candidates, decisions)
-                result = self._persist_decisions(reflected, decisions)
-        except Exception:
-            self._finalize(state.sources, state.appraisal, None)
-            raise
-        self._finalize(state.sources, state.appraisal, result)
-        return result
+        self._annotate_layers(state.candidates)
+        decisions = self._consolidate_step(state.candidates)
+        reflected = self._reflect_step(state.candidates, decisions)
+        return self._persist_decisions(reflected, decisions)
 
     # ------------------------------------------------------------------
     # 抽取候选准备：在公共来源约束与巩固 prompt 之外携带反思 prompt
@@ -299,6 +271,8 @@ class DynamicEvolver(OrchestratingEvolver):
             )
             return DedupDecision.ADD, None, 0.0
         existing = _resolve_dedup_reference(payload.get("existing_id"), ref_units, "e")
+        if decision == DedupDecision.NOOP and not is_credential_unit(candidate):
+            existing = existing or self._validated_target(payload, ref_units, decision)
         score = (
             next((hit_score for hit_unit, hit_score in visible_hits if hit_unit is existing), 0.0)
             if existing is not None
@@ -467,7 +441,7 @@ def _parse_object(response: str) -> dict:
 
 @EvolverProducer.register("dynamic")
 def _build(config):
-    """装配 DynamicEvolver：复用 OrchestratingEvolver 的全部依赖，额外注入 PromptRegistry。
+    """装配 DynamicEvolver：复用 OrchestratingEvolver 的依赖及提示词注册表。
 
     prompts 从 ``ctx.globals["prompts"]`` 加载（yml 顶层 ``prompts`` 段）；
     ``config.get("prompts")`` 在 params 无 prompts 时回退 globals。
@@ -514,17 +488,6 @@ def _build(config):
                 ) from exc
         return parsed
 
-    prompts_data = config.get("prompts")
-    from jiuwen_memory.config.config_source import ConfigSourceProducer
-
-    # 与 build_kernel 注入的 default ConfigSource 共享，使 prompts.* 可运行时切换
-    config_source = ConfigSourceProducer.get_cached("default")
-    registry = (
-        PromptRegistry.from_dict(prompts_data, config_source=config_source)
-        if prompts_data
-        else PromptRegistry(config_source=config_source)
-    )
-
     hierarchy_index = IndexBuilderProducer.dep(config, "index_builder", default=ib_default)
     hierarchy_llm = LlmProducer.dep(config, default="echo")
     from jiuwen_memory.common.security.privacy.base import optional_privacy
@@ -548,7 +511,7 @@ def _build(config):
         recent_originals_limit=config.get("recent_originals_limit", 10),
         related_memories_top_k=config.get("related_memories_top_k", 10),
         curator=_opt_curator(config),
-        prompt_registry=registry,
+        prompt_registry=PromptRegistry.from_config(config),
         dedup_decisions=_parse_dedup_decisions(config.get("dedup_decisions")),
         dedup_medium_similarity=config.get("dedup_medium_similarity", 0.7),
         dedup_high_similarity=config.get("dedup_high_similarity", 1.0),

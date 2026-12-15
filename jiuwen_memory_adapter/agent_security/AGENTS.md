@@ -1,8 +1,8 @@
-# MindVault SDK
+# memoryVault
 
-MindVault SDK 是 agent 侧安全插件；下层认证、授权与脱敏统称 jiuwen 安全能力。
-分发名为 `MindVaultSDK`，导入路径为 `jiuwen_memory_adapter.agent_security`。
-当前 PR 仅提供 openJiuwen 适配，保留框架与记忆后端的独立扩展契约。
+memoryVault 是 agent 侧安全插件；下层认证、授权与脱敏统称 jiuwen 安全能力。
+分发名为 `memoryVault`，导入路径为 `jiuwen_memory_adapter.agent_security`。
+内置框架驱动为 openJiuwen。WorkSwarm 复用这个驱动，宿主接线归 `jiuwenswarm/`。
 用户入口为 README.md，接入示例在 examples/；稳定安全契约维护在现有 S10，
 设计决策维护在既有 F04。工作记录和逐次验收日志只放本地 security-plans。
 

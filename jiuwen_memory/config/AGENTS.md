@@ -10,6 +10,9 @@ RoutingDomainStore 的共享画像编辑通过 `edit_shared_profile` 委托当�
 活动插件未实现时保留可选契约的能力不支持错误，不回退普通编辑。
 共享文档删除通过 `delete_md_file` 转发 `collective_path` 和授权的 `profile_scopes`。
 
+
+RoutingDomainStore 的文档读取保留授权的 `collective_path`、团队坐标和内部 `body_contains` 块过滤，转发至当前活动数据面。未指定过滤时不向原读取实现附加该参数。
+
 ## 模块地图
 
 | 文件/目录 | 职责 |

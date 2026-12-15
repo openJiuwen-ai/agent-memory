@@ -18,6 +18,7 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.construction import EvolveMode
 from jiuwen_memory.construction.source_update import SourceUpdatePlan
 from jiuwen_memory.control.engine import MemoryEngine
+from jiuwen_memory.control.ingest_job import DialogueForgetSelector
 from jiuwen_memory.control.policy import PolicyManager
 from jiuwen_memory.control.types import (
     BackgroundJobAdmission,
@@ -212,6 +213,8 @@ class MemoryCommandService:
         return result
 
     async def delete(self, selector: DeleteSelector) -> list[str]:
+        if isinstance(selector, DialogueForgetSelector):
+            return await self._engine.forget_if_unchanged(selector)
         return await self._engine.delete(selector)
 
     async def edit_md_file(

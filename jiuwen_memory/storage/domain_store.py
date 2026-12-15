@@ -352,10 +352,15 @@ class DomainStore(ABC):
         *,
         project: str = "",
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
         access: StorageAccessContext | None = None,
         team: str = "",
+        collective_path: str = "",
     ) -> list[MemoryUnit]:
         """按 md 文件 basename + project + 行范围读 md 原文，返回命中的 MemoryUnit 列表（F08）。
+
+        内部 ``body_contains`` 仅匹配单个完整块的正文，不与 ``line_range`` 同用；
+        ``collective_path`` 是上层授权后的精确文档路径，不由公开读取参数直接透传。
 
         文档模式专用接口：经 ``MarkdownStore.read_content`` 读 md 切片 → 按块算
         ``content_hash`` → ``shadow_index.find_unit_ids_by_content_hash`` 反查 →

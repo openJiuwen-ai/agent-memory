@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from abc import abstractmethod
 
+from jiuwen_memory.common.errors import UnsupportedCapabilityError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import MemoryUnit
 
 from .base import ConstructionOperator
+from .message_role import DialogueActions
 
 
 class ClassifierProducer(Factory):
@@ -27,6 +29,16 @@ class ClassifierProducer(Factory):
 
 
 class Classifier(ConstructionOperator):
+    def supports_dialogue(self) -> bool:
+        """是否在原分类请求中一并识别对话动作。"""
+        return False
+
+    def classify_dialogue(
+        self, units: list[MemoryUnit], dialogue: DialogueActions,
+    ) -> list[MemoryUnit]:
+        """声明支持后必须实现，不能用普通分类结果代替动作识别。"""
+        raise UnsupportedCapabilityError("dialogue", "classify", type(self).__name__)
+
     @abstractmethod
     def classify(self, units: list[MemoryUnit]) -> list[MemoryUnit]:
         """为一批记忆单元打上 tier/主题/重要度等分类标签，返回更新后的单元。"""

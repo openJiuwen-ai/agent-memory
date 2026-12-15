@@ -255,3 +255,17 @@ def test_config_source_producer_registers_yaml_defaults_and_dict() -> None:
     register_config_sources()
     assert "yaml_defaults" in ConfigSourceProducer.known()
     assert "dict" in ConfigSourceProducer.known()
+
+
+@pytest.mark.parametrize("key", ["actions", "advice", "targets", "retry"])
+def test_forget_prompt_defaults_allow_partial_overrides(key: str) -> None:
+    from jiuwen_memory.construction.prompt_registry import PHASE_FORGET
+
+    registry = PromptRegistry({PHASE_EXTRACT: {"episodic": "other phase"}})
+    assert registry.get(PHASE_FORGET, key) is None
+    default = registry.get_or_default(PHASE_FORGET, key)
+    assert default.strip()
+    blank = PromptRegistry({PHASE_FORGET: {key: " "}})
+    assert blank.get_or_default(PHASE_FORGET, key) == default
+    configured = PromptRegistry({PHASE_FORGET: {key: "custom"}})
+    assert configured.get_or_default(PHASE_FORGET, key) == "custom"

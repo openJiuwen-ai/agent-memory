@@ -14,13 +14,16 @@ from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
 from jiuwen_memory_adapter.jiuwenswarm.memory_scenes import SCENE_FACTORIES, create_memory_scene
 from jiuwen_memory_adapter.jiuwenswarm.memory_tools import MAX_TOP_K
 from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
-    DREAMING_PROFILE_MAX_CHARS,
     SceneReadPort,
     search_items,
     unit_view,
     validated_units,
 )
-from jiuwen_memory_adapter.jiuwenswarm.scene_turn import ordinary_turn_batch, prefetch_scene_memories
+from jiuwen_memory_adapter.jiuwenswarm.scene_turn import (
+    ordinary_turn_batch,
+    prefetch_scene_memories,
+    prefetch_with_dreaming_documents,
+)
 from jiuwen_memory_entry.core.api_contract import invoke_api
 from jiuwen_memory_entry.local.hooks import RecallExecutor
 from jiuwen_memory_entry.local.profile import project_profile_context
@@ -116,16 +119,11 @@ class _LocalSceneReader(SceneReadPort):
         return [unit_view(unit) for unit in validated_units("read_md_file", units)]
 
 
-def read_dreaming_profile(api, security, scope: Scope) -> str:
-    actor = security.auth.actor
-    if not scope.user or (scope.org, scope.user) != (actor.org, actor.user):
-        return ""
-    profile_security = project_profile_context(security, scope.space)
-    if profile_security is None:
-        return ""
+def _read_dreaming_document(api, security, filename: str, *, project: str = "") -> str:
+    extensions = {"coords": {"project": project}} if project else {}
     snapshot = api.read_md_file(
-        Context(scope=profile_security.auth.actor), "user_profile.md",
-        whole_document=True, security=profile_security,
+        Context(scope=security.auth.actor, extensions=extensions), filename,
+        whole_document=True, security=security,
     )
     body = snapshot.get("body") if isinstance(snapshot, dict) else None
     return body if isinstance(body, str) else ""
@@ -147,29 +145,40 @@ def _context(scope, scene, client: SceneReadPort | None = None) -> MemorySceneCo
 
 async def recall_scene(
     api, security, bind_collective, scope, scene, query, *,
-    profile_executor: RecallExecutor, profile_timeout: float,
+    profile_executor: RecallExecutor, summary_executor: RecallExecutor, profile_timeout: float,
 ) -> str:
     client = _LocalSceneReader(api, security, bind_collective, scene.get("coordinates"))
-    name, project = scene["name"], scene.get("project", "")
+    name = scene["name"]
+    project = scene.get("project", "")
+    # Use the same scene project as ordinary writes.
     strategy = create_memory_scene(name, project)
     context = _context(scope, scene, client)
     if scene.get("background") or not query.strip():
         return await strategy.prefetch(context, query, project=project, background=True)
-    # The worker owns the blocking read, so closing this event loop never waits
-    # for a slow profile read after its budget has expired.
-    text, profile = await asyncio.gather(
-        prefetch_scene_memories(strategy, name, context, query, project=project),
-        asyncio.to_thread(
-            profile_executor.run,
-            partial(read_dreaming_profile, api, security, scope),
+    recall_options = {"project": project}
+    if name == "agent":
+        recall_options["fallback_project"] = project or scope.space
+    ordinary = prefetch_scene_memories(strategy, name, context, query, **recall_options)
+    actor = security.auth.actor
+    if (scope.org, scope.user) != (actor.org, actor.user):
+        return await ordinary
+    owner_security = project_profile_context(security, scope.space)
+    if owner_security is None:
+        return await ordinary
+
+    # Separate bounded pools let a slow summary leave the profile's slots available.
+    async def read(executor, filename, **options):
+        return await asyncio.to_thread(
+            executor.run,
+            partial(_read_dreaming_document, api, owner_security, filename, **options),
             profile_timeout,
-        ),
+        )
+
+    return await prefetch_with_dreaming_documents(
+        ordinary,
+        read(profile_executor, "user_profile.md"),
+        {"Project": read(summary_executor, "memory_summary.md", project=scope.space)},
     )
-    profile = (profile or "").strip()[:DREAMING_PROFILE_MAX_CHARS].rstrip()
-    if not profile:
-        return text
-    section = f"## Dreaming user profile\n{profile}"
-    return f"{text}\n\n{section}" if text else section
 
 
 def build_scene_write(scope, scene, prompt, answer, sources) -> tuple[str, dict]:

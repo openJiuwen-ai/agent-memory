@@ -22,46 +22,10 @@ from urllib.parse import urljoin
 import httpx
 import tiktoken
 
+from evaluation.longmemeval.runtime import effective_max_tokens
+from evaluation.longmemeval.runtime.file_lock import try_lock, unlock
+
 logger = logging.getLogger(__name__)
-
-try:  # Linux（SSH 原运行环境）
-    import fcntl
-except ImportError:  # Windows 本地冒烟
-    fcntl = None
-
-try:  # Windows 与 fcntl 等价的单字节非阻塞文件锁
-    import msvcrt
-except ImportError:
-    msvcrt = None
-
-
-def _try_lock(handle) -> bool:
-    if fcntl is not None:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            return False
-    if msvcrt is None:
-        raise RuntimeError("当前平台不支持文件锁")
-    handle.seek(0, os.SEEK_END)
-    if handle.tell() == 0:
-        handle.write("\0")
-        handle.flush()
-    handle.seek(0)
-    try:
-        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        return True
-    except OSError:
-        return False
-
-
-def _unlock(handle) -> None:
-    handle.seek(0)
-    if fcntl is not None:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    elif msvcrt is not None:
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 @contextmanager
@@ -76,10 +40,8 @@ def _global_file_semaphore(directory: str, slots: int):
     handle = None
     while handle is None:
         for index in range(slots):
-            candidate = open(
-                lock_dir / f"slot-{index}.lock", "a+", encoding="utf-8"
-            )
-            if not _try_lock(candidate):
+            candidate = (lock_dir / f"slot-{index}.lock").open("a+", encoding="utf-8")
+            if not try_lock(candidate):
                 candidate.close()
                 continue
             handle = candidate
@@ -89,7 +51,7 @@ def _global_file_semaphore(directory: str, slots: int):
     try:
         yield
     finally:
-        _unlock(handle)
+        unlock(handle)
         handle.close()
 
 
@@ -216,9 +178,12 @@ class State:
         with self._lock:
             self.sequence += 1
             row = {"sequence": self.sequence, "timestamp": time.time(), **payload}
-            self.audit_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.audit_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            try:
+                self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.audit_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            except OSError as exc:
+                logger.error("代理审计写入失败: %s", type(exc).__name__)
 
     def record(
         self,
@@ -498,6 +463,7 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "status": "ok",
+                    "instance_id": os.getenv("LONGMEMEVAL_PROXY_INSTANCE_ID"),
                     "upstream_model": self.server.upstream_model,
                     "disable_thinking": self.server.disable_thinking,
                     "reasoning_effort": self.server.reasoning_effort,
@@ -555,11 +521,8 @@ class Handler(BaseHTTPRequestHandler):
         category = _category(payload)
         payload["model"] = self.server.upstream_model
         if self.server.max_output_tokens > 0:
-            requested = payload.get("max_tokens")
-            payload["max_tokens"] = (
-                min(int(requested), self.server.max_output_tokens)
-                if requested
-                else self.server.max_output_tokens
+            payload["max_tokens"] = effective_max_tokens(
+                int(payload.get("max_tokens") or 0), self.server.max_output_tokens
             )
         if self.server.disable_thinking:
             payload["thinking"] = {"type": "disabled"}
