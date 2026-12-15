@@ -1479,6 +1479,32 @@ async function profileSummaryUpdateUsesExistingJobs() {
   assert.equal(button.disabled, false);
 }
 
+async function workBuddyAuthorizationSurvivesAutomaticConnectionRefresh() {
+  for (const variant of ['community', 'enterprise']) {
+    const client = {host:'workbuddy', variant, status:'available', found:true, target:'probe'};
+    const state = {availability:'ready', clients:[client], auto_connect:true,
+      scanned:true, busy:false, issues:[]};
+    const actions = [];
+    const page = setup((verb, body) => {
+      assert.equal(verb, 'agent_connections');
+      actions.push(body.action);
+      if (body.action === 'connect') Object.assign(client, {status:'connected', target:'install'});
+      return response(state);
+    });
+    await page.run("switchTab('agents')");
+    await page.get('agent-cards').children[0].children[1].onclick();
+    assert.equal(page.get('agent-consent-dialog').open, true);
+    assert.equal(page.get('agent-workbuddy-authorization').hidden, false);
+    assert.match(page.get('agent-workbuddy-authorization').textContent, /连接器管理页.*自定义连接器.*授权/);
+    assert.equal(actions.includes('connect'), false);
+    await page.run('loadAgents()');
+    assert.equal(page.get('agent-consent-dialog').open, true, 'status refresh must keep the WorkBuddy reminder open');
+    await page.get('agent-confirm-enable').onclick();
+    assert.equal(actions.filter(action => action === 'connect').length, 1);
+    assert.match(page.get('agent-cards').textContent, /自定义连接器/);
+  }
+}
+
 async function agentConnectionsUseConsentAndInstanceTargets() {
   const catalog = [
     ['codex',''], ['dsh','desktop'], ['dsh','web'],
@@ -2355,6 +2381,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await experiencesUseReadOnlyDetailAndBoundSession();
 
   await newLaunchReloadsExpiredDocument();
+  await workBuddyAuthorizationSurvivesAutomaticConnectionRefresh();
   await agentConnectionsUseConsentAndInstanceTargets();
   await dshWebImportsFromSharedDesktopTarget();
   await agentVerificationShowsTheResultInTheSelectedRow();

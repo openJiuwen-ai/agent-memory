@@ -850,9 +850,9 @@ ul.portrait-object-list li::before {
     </div>
   </form>
 </dialog>
-<dialog id="agent-consent-dialog" aria-labelledby="agent-consent-title" aria-describedby="agent-consent-copy">
+<dialog id="agent-consent-dialog" aria-labelledby="agent-consent-title" aria-describedby="agent-consent-copy agent-workbuddy-authorization">
   <div class="dialog-header"><h2 id="agent-consent-title"></h2><button id="close-agent-consent" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeDialog">×</button></div>
-  <div class="dialog-body"><p id="agent-consent-copy" class="muted"></p><p id="agent-destination" class="agent-consent-meta"></p></div>
+  <div class="dialog-body"><p id="agent-consent-copy" class="muted"></p><p id="agent-workbuddy-authorization" class="agent-consent-meta" hidden></p><p id="agent-destination" class="agent-consent-meta"></p></div>
   <div class="dialog-footer"><button id="agent-cancel-enable" class="pill-button" type="button" data-i18n="cancel">取消</button><button id="agent-confirm-enable" class="emphasis pill-button" type="button"></button></div>
 </dialog>
 <dialog id="agent-disconnect-dialog" aria-labelledby="agent-disconnect-title" aria-describedby="agent-disconnect-copy">
@@ -997,6 +997,7 @@ const messages = {
   agentUnsupported: ["当前记忆实例不支持 Agent 接入。", "This memory instance does not support Agent connections."],
   agentConnectTitle: [name => `将 ${name} 接入当前记忆实例？`, name => `Connect ${name} to this memory instance?`],
   agentConnectCopy: ["接入后，该客户端可以读写当前实例的记忆。自动接入仍由你单独开启。", "This client can read and write memories in this instance. You can enable automatic connections separately."],
+  agentWorkBuddyAuthorization: ["首次接入 WorkBuddy时，还需在 WorkBuddy 客户端 → 连接器管理页 → 右上角「自定义连接器」中授权并启用 Jiuwen Memory。若未完成授权，WorkBuddy 会拦截记忆工具，对话无法自动加载或写入记忆。", "After connecting WorkBuddy, open WorkBuddy → Connector Management → Custom Connector (top right) and authorize and enable Jiuwen Memory. WorkBuddy blocks the memory tools until authorization, so conversations cannot load or write memories yet."],
   agentDestination: [home => `接入目标为本机记忆服务（${home}）。`, home => `Clients will connect to the local memory service at ${home}.`],
   agentSetup: [(home, docs) => `首次接入将使用默认配置在 ${home} 创建本机记忆服务，客户端的记忆文档将保存在 ${docs}。`, (home, docs) => `First-time setup will create the local memory service with its default settings at ${home}. Clients will store their memory documents in ${docs}.`],
   agentConsentTitle: ["允许定期扫描并接入客户端？", "Allow periodic scans and automatic connections?"],
@@ -2682,6 +2683,9 @@ function agentCard(client, busy, importing) {
   head.append(sourceIcon(client.host), node('h3', name),
     node('span', msg(agentStatuses[client.status]), 'badge' + tone));
   card.append(head);
+  if (client.host === 'workbuddy' && (connected || client.status === 'unverified')) {
+    card.append(node('p', msg('agentWorkBuddyAuthorization'), 'agent-note'));
+  }
   if (connected || client.verify_target) {
     const actions = node('div', undefined, 'agent-actions');
     if (client.verify_target) {
@@ -2717,7 +2721,7 @@ function agentCard(client, busy, importing) {
     const label = connecting ? 'agentConnecting'
       : ({disconnected:'agentReconnect', failed:'agentRetryConnect'}[client.status] || 'agentConnect');
     const connect = button(msg(label),
-      () => agentState.availability === 'uninitialized'
+      () => client.host === 'workbuddy' || agentState.availability === 'uninitialized'
         ? showAgentConsent(client, rowKey) : loadAgents('connect', client.target, false, rowKey),
       'agent-btn');
     connect.disabled = busy;
@@ -2745,7 +2749,7 @@ function renderAgents() {
     : !canManage ? 'agentUnbound' : auto ? 'agentOnCopy' : scanned ? 'agentScannedCopy' : 'agentOffCopy';
   const policy = url ? joinText([msg(copy), msg('agentHttpTarget', url)], ' ') : msg(copy);
   setText($('agent-policy-copy'), policy);
-  if ((!canManage || auto || busy) && $('agent-consent-dialog').open) $('agent-consent-dialog').close();
+  if ((!canManage || (auto && !setupClient) || busy) && $('agent-consent-dialog').open) $('agent-consent-dialog').close();
   if ($('agent-consent-dialog').open) renderAgentConsent();
   $('agent-policy-actions').hidden = !canManage;
   const enabling = working && agentPending?.action === 'enable';
@@ -2885,10 +2889,16 @@ $('agent-scan').onclick = () => loadAgents('scan');
 $('agent-retry').onclick = () => { agentFailures = 0; return loadAgents(); };
 function renderAgentConsent() {
   const {service_home:home, document_root:docs, service_url:url} = agentState;
+  const workBuddyNeedsAuthorization = setupClient
+    ? setupClient.client.host === 'workbuddy'
+    : agentState.clients.some(client => client.host === 'workbuddy'
+      && ['available', 'disconnected', 'failed'].includes(client.status));
   const name = setupClient && (setupClient.client.label
     ? joinText([agentName(setupClient.client), setupClient.client.label], ' · ') : agentName(setupClient.client));
   setText($('agent-consent-title'), name ? msg('agentConnectTitle', name) : msg('agentConsentTitle'));
   setText($('agent-consent-copy'), msg(name ? 'agentConnectCopy' : url ? 'agentHttpConsent' : 'agentConsentCopy'));
+  setText($('agent-workbuddy-authorization'), workBuddyNeedsAuthorization ? msg('agentWorkBuddyAuthorization') : '');
+  $('agent-workbuddy-authorization').hidden = !workBuddyNeedsAuthorization;
   setText($('agent-confirm-enable'), msg(name ? 'agentConnect' : 'agentAllow'));
   const destination = url ? msg('agentHttpTarget', url)
     : docs ? msg('agentSetup', home, docs) : home ? msg('agentDestination', home) : '';
