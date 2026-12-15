@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
+from contextlib import ExitStack
 
 from jiuwen_memory.api.collective import Dimension, collective_coordinates
 from jiuwen_memory.common.errors import (
@@ -13,6 +13,7 @@ from jiuwen_memory.common.errors import (
     UnsupportedCapabilityError,
     ValidationError,
 )
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security.space_roles import SpaceAction
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import (
@@ -148,14 +149,14 @@ class ProfileOpsMixin:
     def _consolidate_units(
         self, scope: Scope, security: RequestSecurityContext,
         check_cancelled: Callable[[], None], groups: list[CandidateGroup] | None,
-        result: EvolveResult,
+        result: EvolveResult, run: ExitStack,
     ) -> None:
         access = self._profile_storage_access(security)
         for path, candidates in self._consolidation_targets(scope, security):
             check_cancelled()
             buckets = self._consolidation_buckets(scope, security, path, candidates)
             self._run_consolidation(
-                scope, security, check_cancelled, groups, path, buckets, access, result,
+                scope, security, check_cancelled, groups, path, buckets, access, result, run,
             )
 
     def _consolidation_buckets(self, scope, security, path, candidates) -> list[Scope]:
@@ -180,7 +181,7 @@ class ProfileOpsMixin:
         consolidation_owner: Scope | None = None,
     ) -> bool:
         try:
-            context = asyncio.run(self._queries.permission_context_for_unit(unit.id, unit.scope))
+            context = run_coro_sync(self._queries.permission_context_for_unit(unit.id, unit.scope))
             self._authorize(
                 security, context.scope, Action.READ, "get", unit.id, context=context,
             )
@@ -190,7 +191,7 @@ class ProfileOpsMixin:
         return True
 
     def _run_consolidation(
-        self, scope, security, check_cancelled, groups, path, buckets, access, result,
+        self, scope, security, check_cancelled, groups, path, buckets, access, result, run,
     ) -> None:
         def matches(unit: MemoryUnit) -> bool:
             metadata = unit.system_metadata
@@ -213,7 +214,7 @@ class ProfileOpsMixin:
 
         def authorize_write(unit: MemoryUnit, retired: bool) -> None:
             self._ensure_space_writable(unit.scope)
-            context = asyncio.run(self._queries.permission_context_for_unit(unit.id, unit.scope))
+            context = run_coro_sync(self._queries.permission_context_for_unit(unit.id, unit.scope))
             action = Action.DELETE if retired else Action.UPDATE
             operation = "delete" if retired else "update"
             self._authorize(security, context.scope, action, operation, unit.id, context=context)
@@ -227,10 +228,12 @@ class ProfileOpsMixin:
         document = path if isinstance(path, str) else None
         target = (path.kind, path.id) if isinstance(path, Dimension) else None
         operation = self._require_memory_consolidation()
+        progress_options = {"run": run} if operation.supports_deferred_progress else {}
         operation.consolidate_units(
             scope, buckets, document, matches, authorize_read, authorize_write,
             check_cancelled, access, groups, collective=target, result=result,
             replay_personal=self._document_mode and consolidation_owner is not None,
+            **progress_options,
         )
         if self._long_term_summary is not None and groups is None and buckets:
             coordinates = collective_document_target(document) if document else None
@@ -300,7 +303,11 @@ class ProfileOpsMixin:
         access = self._profile_storage_access(security)
         body, revision = self._require_profile().read(scope, access)
         self._log(security.auth.actor, "summary", target_scope=scope)
-        return {"body": body, "revision": revision}
+        body, keywords = profile_document.split_keywords(body)
+        result = {"body": body, "revision": revision}
+        if keywords:
+            result["keywords"] = keywords
+        return result
 
     def _read_long_term_summary(
         self, scope: Scope, documents: tuple[str, ...], *, security: RequestSecurityContext,
@@ -352,13 +359,15 @@ class ProfileOpsMixin:
                 security, scope, Action.WRITE, "summary", space_action=SpaceAction.UPDATE,
             )
 
-        self._consolidate_units(scope, security, check_cancelled, groups, result)
-        self._log_consolidation(scope, security, result)
-        if publish_profile:
+        with ExitStack() as run:
+            self._consolidate_units(scope, security, check_cancelled, groups, result, run)
+            self._log_consolidation(scope, security, result)
+            if publish_profile:
+                check_cancelled()
+                result.profile_path = self._summarize_profile(
+                    scope, security, check_cancelled, groups, result,
+                )
             check_cancelled()
-            result.profile_path = self._summarize_profile(
-                scope, security, check_cancelled, groups, result,
-            )
 
     def _summarize_profile(
         self, scope: Scope, security: RequestSecurityContext, check_cancelled: Callable[[], None],
@@ -387,7 +396,9 @@ class ProfileOpsMixin:
 
         path = summary.summary(
             scope, authorized, check_cancelled, access, groups,
-            authorize_read=lambda unit: self._can_read_summary_input(unit, security),
+            authorize_read=lambda unit: self._can_read_summary_input(
+                unit, security, consolidation_owner=scope,
+            ),
             on_publish=record_profile,
         )
         self._log(security.auth.actor, "summary", target_scope=scope)

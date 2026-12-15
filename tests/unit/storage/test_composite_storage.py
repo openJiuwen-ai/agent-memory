@@ -1091,3 +1091,26 @@ def test_authorized_kv_proxy_maps_compare_exchange_to_update_and_delete() -> Non
     assert proxy_kv.compare_exchange(scope, "/memory/u1", b"v2", None) is True
     assert security.recorded == [StorageAction.UPDATE, StorageAction.DELETE]
     assert kv.exists(scope, "/memory/u1") is False
+
+
+@pytest.mark.parametrize("explicit_owner", [True, False])
+def test_atomic_batch_authorizes_every_scope_before_writing(explicit_owner):
+    owner = Scope(org="acme", user="owner")
+    other = Scope(org="acme", user="other")
+
+    class DenyOther(StorageSecurity):
+        def authorize(self, access, scope, action, resource):
+            if scope == other and action is StorageAction.UPDATE:
+                raise PermissionDeniedError(action.value)
+
+    kv = InMemoryKVStore()
+    kv.insert(owner, "a", b"old")
+    kv.insert(other, "b", b"old")
+    proxy = make_storage(kv=kv, security=DenyOther()).kv()
+    writes = [(owner, "a", b"old", b"new"), (other, "b", b"old", b"new")]
+    with pytest.raises(PermissionDeniedError):
+        if explicit_owner:
+            proxy.compare_and_swap_many(owner, writes)
+        else:
+            proxy.compare_and_swap_many(writes)
+    assert kv.get(owner, "a") == kv.get(other, "b") == b"old"

@@ -1781,3 +1781,36 @@ def test_extractor_llm_preserves_exact_current_time_for_relative_window() -> Non
     assert result.start == now - timedelta(seconds=30)
     assert result.end == now
     assert result.precision == EventTimePrecision.DATETIME
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("2025年8月至2025年9月", {"aug", "sep"}),
+        ("9999年1月", {"jan"}),
+    ],
+)
+def test_auto_month_timeline_preserves_complete_range(text, expected):
+    class CalendarParser(_StaticParser):
+        def parse(self, query: RetrievalQuery) -> ParsedQuery:
+            start, end = parse_time(query.text)
+            return ParsedQuery(raw=query.text, time_from=start, time_to=end)
+
+    records = [
+        _property("aug", event_start="2025-08-05", precision="day"),
+        _property("sep", event_start="2025-09-05", precision="day"),
+        _property("oct", event_start="2025-10-01", precision="day"),
+        _property("jan", event_start="9999-01-05", precision="day"),
+    ]
+    domain = _FakeDomain(records, recalled_ids=[unit.id for unit in records])
+    retriever = PipelineRetriever(
+        CalendarParser(), RRFFuser(), _PlainDiscloser(), None,
+        domain_store=domain,
+        schema_temporal_extension=SchemaTemporalPipelineExtension(
+            TemporalEntitySelector(domain, auto_enabled=True), _PlainDiscloser()
+        ),
+    )
+    result = retriever.retrieve(_SCOPE, RetrievalQuery(text=text, top_k=4))
+    assert not result.errors
+    timeline = result.schema_temporal.entities[0].properties["occupation"]
+    assert {entry.unit_id for entry in timeline} == expected

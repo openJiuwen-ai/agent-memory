@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.control.jobs import Job, JobCancelledError
 from jiuwen_memory.control.scheduler_impl import async_timer_scheduler
@@ -42,6 +43,25 @@ def test_terminal_timer_history_is_bounded() -> None:
         assert len(scheduler._completed_ids) <= 3
     finally:
         scheduler.shutdown()
+
+
+def test_sync_submit_from_scheduler_loop_fails_fast_instead_of_deadlocking() -> None:
+    """Job 内调同步入口（evolve / add middle=true）不得把调度器 loop 卡死。"""
+    scheduler = AsyncTimerScheduler(tick_interval=1)
+    job = _RecordingJob(Scope(user="u1"))
+
+    async def on_scheduler_loop() -> None:
+        run_coro_sync(scheduler.submit(job, Channel.BACKGROUND))
+
+    try:
+        future = asyncio.run_coroutine_threadsafe(
+            on_scheduler_loop(), scheduler._runner.ensure_loop()
+        )
+        with pytest.raises(RuntimeError, match="LoopRunner loop thread"):
+            future.result(timeout=10)
+    finally:
+        # 不 wait：回归时 loop 已被卡死，等待会把测试一起挂住。
+        scheduler.shutdown(wait=False)
 
 
 class _RecordingJob(Job):

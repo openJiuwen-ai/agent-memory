@@ -40,7 +40,7 @@
 | `_support.py` | 跨层共用的小工具：配置值布尔归一（`as_bool`）、本地模型来源与 CPU fp16 降级解析（`resolve_model_source`/`resolve_effective_fp16`）、SSL 配置读取与装配期校验（`SslConfig`/`build_ssl_config`/`require_tls_scheme`/`require_ca_file`/`outbound_verify`/`read_ssl_config`/`reject_url_tls_params`）、scope 命名空间渲染（`SCOPE_DIMS`/`scope_segments`）、后端异常归一（`wrap_backend`）；storage、lock 与出站客户端共用，避免各写一份 |
 | `_import_support.py` | 导入容错样板的唯一归属地（`import_optional`/`import_required`/`import_required_attr`）：装配各 `*_impl` 包触发 `@Producer.register` 时逐个隔离可选依赖，单个缺失只让该插件缺席、不连坐同批其他插件、不阻断 `MemoryAPI` 构造。刻意与 `_support.py` 分家——后者讲配置值语义且连带 `type_def`/`Factory`/`errors`，本模块讲导入机制且**只依赖标准库**（51 个 `*_impl`/bootstrap 消费点各自 import 一次，自身须停在零项目依赖）；**不得**引入任何 `jiuwen_memory` 内部对象，以免装配期导入顺序反受各层先后影响。接入侧另有一份 `jiuwen_memory_entry/core/import_support.py`——Access 只允许依赖 `jiuwen_memory.api`（见 `tests/unit/api/test_access_api_boundary.py`），两侧不复用 |
 | `log/` | SDK 运行日志入口：`base.py` 的 `get_logger` 用于获取日志器，`setup_logging` 设置当前进程共用的 SDK 日志输出，接收 `agent_memory.*` 和 `jiuwen_memory.*` 两种名称。`privacy_filter.py` 同时提供安全故障诊断（独立 StreamHandler 直接 emit 到 stderr，不挂日志器、不经过业务 Handler，失败返回状态并防止递归）、脱敏过滤器及 `install_privacy_filter` / `redact_for_log` / `metadata_for_log` / `scope_for_log`。输出前先脱敏，`log_filters` 按业务/内置分别编译和应用正文正则，每个输出拿到单独的日志记录；不修改业务进程的全局日志器、业务对象或 API 响应，仍保留字段结构和经调用点确认的 MemoryUnit 技术 ID |
-| `time_utils.py` | 纯时间转换 as_utc/epoch_ms：无时区按 UTC，有时区保持实际时刻；不依赖服务器时区、不改写真源 |
+| `time_utils.py` | 共享绝对日期解析与 as_utc/epoch_ms；日期解析保留日/月粒度，转换时无时区按 UTC，有时区保持实际时刻；不依赖服务器时区 |
 | `plaintext.py` | 继承 BackendError 的内部非信封拒绝信号；不实现密码学算法或新增 API 错误结果值 |
 | `type_def/` | 核心数据类型定义目录 |
 | `type_def/memory.py` | MemoryUnit/Relation/Segment/Temporal/ContentLayers 等；MemoryUnit id 在完整 Scope 内唯一；KV key 前缀 `MEMORY_KEY_PREFIX`/`memory_key`（建索引记忆 `/memory/{id}`）。`ContentLayers`(l0/l1) 为分层披露标注，由 LayerAnnotator 对超阈 content 产出。`ImportanceCategory` 枚举（七个默认重要度类别，与 `MemoryTier` 正交）及 `system_metadata` 语义键常量 `ORIGIN_KEY` / `ORIGIN_ORIGINAL="original"` / `ORIGIN_INFER="inferred"` / `IMPORTANCE_KEY` / `MESSAGE_ROLE_KEY`（F16，同历史 `"role"` 均不向派生记忆传播） |
@@ -93,6 +93,10 @@ privacy_rule_ids / privacy_categories 诊断摘要，客户端不可赋值。私
 
 ## 行为铁律
 
+`type_def/memory.py` 的 `DIALOGUE_DUPLICATE_IDS` 和 `DIALOGUE_FORGET_IDS` 分别记录近期原文的
+重复目标和待核对的遗忘目标。两者均为个人对话近期原文专用的内核保留键，
+不允许从外部写入或随原文传播到派生记忆。沿用现有系统元数据列表编码。
+
 视频 ASR 另支持 `asr.token_plan` 同步 DashScope 协议，复用本地音轨分段，段长最多 290 秒；
 JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统一返回视频相对时间。
 有转写文字但无有效时间戳必须失败，不伪造覆盖全段的时间。旧 OpenAI 默认 600 秒分段不变，
@@ -117,6 +121,14 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
 - **意外退出后的关闭**：工作循环已关闭时，LoopRunner.close 仍须允许等待线程退出；只忽略检查与停止请求之间循环刚好关闭的 RuntimeError，其他停止错误必须透出。
 
 - **LoopRunner 显式释放**：持有者负责先完成业务任务收尾，再关闭 Runner；等待退出不能发生在所属线程内。关闭后不得通过查询或提交隐式重启线程。循环在工作线程内由标准库 `asyncio.Runner` 创建和释放，就绪信号覆盖初始化成功/失败；外层线程池上下文保证已进入的同步调用完成后线程才退出。
+
+- **run_coro_sync 桥接**：同步入口一律经它桥接协程，不再直接 `asyncio.run`。无活动
+  loop 时同线程走 `asyncio.run`（零额外线程）；活动 loop 时复制调用方 `contextvars`
+  上下文，在独立守护线程建一次性 loop 执行，调用线程阻塞等待，异常原样回传。不设
+  硬超时（写入途中取消会留半写状态）；协程依赖被占住的调用方 loop 时会互相等待，
+  异步宿主应改用协程入口或 `asyncio.to_thread`。`LoopRunner` 自有 loop 线程内改为
+  直接抛 `RuntimeError` 不桥接：那些 loop 是调度器/写入链路的后台宿主，阻塞它会与
+  需要提交回它的桥接协程双向死锁。
 
 1. **插件接口与实现严格分离**
    接口模块（`<plugin>/base.py`）定义抽象契约 + Producer 工厂类，零依赖实现。实现模块（`<plugin>/<plugin>_impl/*.py`）具体实现 + 尾部 `@XxxProducer.register("name")` 自注册。消费方只 import 接口层，不触达 `*_impl`。
@@ -182,6 +194,10 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
     每个输出使用单独的日志记录，字典、列表等
     标准容器分别复制；自定义业务对象仍可能共用，具体规则见 S02。业务处理器抛出的普通
     异常不能中断 SDK 操作，也不能阻止双路模式下 SDK 自己的输出。
+    SDK 自建的终端和文件处理器在格式化或写入失败时，由分发器在处理器锁外报告安全诊断。
+    `logging.raiseExceptions=False` 时，这两类处理器静默处理该错误。
+    首次装配保留的外部流处理器和启用的业务流处理器仅对 SDK 命名空间屏蔽标准库默认错误回显。
+    保留处理器身份、业务自定义错误回调以及共享处理器对其他命名空间的报错行为。
 
 ### Trusted 初始化本地约束
 

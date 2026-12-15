@@ -12,8 +12,10 @@ from abc import abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
 
+from jiuwen_memory.common.errors import UnsupportedCapabilityError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit, Scope
+from jiuwen_memory.storage.kv import KVStore
 
 from .base import ControlOperator
 
@@ -47,6 +49,16 @@ class LifecycleProducer(Factory):
 
 
 class LifecycleManager(ControlOperator):
+    def supports_atomic_forget(self, kv: KVStore) -> bool:
+        """只有与引擎共用真源且支持批量条件写的实现可启用。"""
+        return False
+
+    def forget_if_unchanged(
+        self, scope: Scope, snapshots: dict[str, bytes],
+    ) -> list[MemoryUnit]:
+        """仅当全部目标仍匹配时将其转为 FORGOTTEN，返回退索引所需的原单元。"""
+        raise UnsupportedCapabilityError("dialogue_forget", "atomic_batch", type(self).__name__)
+
     def configure_retention(self, guard) -> None:
         """Inject a trusted reference guard; failure must prevent automatic cleanup."""
         self._retention_guard = guard

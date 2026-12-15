@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-14 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -290,6 +290,12 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
   安装；记忆页只在该本机会话内改用目标安装的现有令牌、主体和项目范围，扫描与接入仍按独立
   Operator 身份授权。该绑定不改变聊天 Agent、安装令牌、其他浏览器会话或目标安装的角色，
   不能跨组织，也不能提升为 `ADMIN` 或 `ROOT`。
+- 绑定目标安装的本机 Operator 可以进行历史记忆导入，但导入管理器必须使用服务端验证后的目标
+  安装令牌、主体和项目范围；来源仍须为仍连接且凭据有效的本机安装。普通未绑定 Operator 会话
+  不取得历史导入能力，导入也不能改用 Local 默认用户、空间或聊天 Agent 权限。每次写入前
+  重新校验目标和来源连接状态、令牌主体及目标项目；撤权或断开后停止后续提交。导入状态、
+  授权和账本使用独立私有目录，不复用普通 Local 数据目录的权限判断。导入执行期间同时持有
+  来源和目标安装的同步锁；断开源或目标安装必须等待该锁释放。
 - `${data_dir}/maintenance/*.secret` 与令牌文件受同一系统账号文件权限保护，同样不防同账号
   冒充。它是一次性本地管理授权，不是跨用户认证因子。服务只接受普通 0600 文件并在变更前
   原子领取；`ensure-membership` 的已有空间路径不授予 manager，缺失空间可登记首个 owner；
@@ -848,7 +854,7 @@ PrivacyProtection 不处理浏览器证明或自行调用 Authorizer；调用方
 
 ## agent 侧敏感记忆使用与外发契约
 
-本节定义 MindVault SDK 的 agent 侧边界，不改变上述 SDK 认证、授权、脱敏及人类查看
+本节定义 memoryVault 的 agent 侧边界，不改变上述 SDK 认证、授权、脱敏及人类查看
 契约。使用说明见[插件 README](../../jiuwen_memory_adapter/agent_security/README.md)，
 设计决策见 [F04 §11](../features/common/F04-security-interfaces-and-encryption.md#11-agent-侧敏感记忆使用与外发管控)。
 
@@ -867,6 +873,40 @@ PrivacyProtection 不处理浏览器证明或自行调用 Authorizer；调用方
 `authorize(operation)`、`authorize_input(actor, hook, producer)`、
 `authorize_transfer(sender, recipient, snapshot)` 是独立授权端口，必须明确返回 `True`。
 批准外发不是 memory 使用授权、接收方授权或人类原文查看授权；这些权限不能互相替代。
+
+Swarm Work／Code 的受保护文本会话复用 openjiuwen 驱动。宿主在对话和审批请求上
+重新验证主体与会话；后台调用和调度必须同时匹配原生会话与本轮装配标识，才可进入
+安全上下文。嵌套回调按同一任务内的生命周期顺序恢复上下文。模型或工具准入失败时，
+必须中止原生回调链。原生审批答复只能消费当前会话待处理请求中登记的单一选择。
+个人版 Worker 的远程模型地址须使用 HTTPS，本地 HTTP 仅限回环地址。
+动态 MCP 的允许集合及连接来自可信宿主，发现时冻结工具身份、目标及输入 schema；
+执行只向该连接传递通过最终门禁的参数。自动召回仅可向上下文释放已登记来源的 SDK
+脱敏文本，审批与恢复都不能取回隐藏的记忆原文。
+Work／Code 安全装配绑定 Swarm 原生 DeepAgent，无法取得当前会话的原生实例时拒绝装配。
+父子消息须在执行或入队前绑定真实
+接收会话，继承记忆来源。记忆衍生的子 Agent 答复须经交付门禁后，才可进入父侧
+结果聚合及 transcript。普通记忆文本无额外风险时直接交付。未知的恢复状态不得
+作为新来源放行。
+个人版 Swarm 的管理请求必须重验 Swarm 登录会话及实例所有权。安装清单损坏或登录
+会话未解析时拒绝管理请求。Worker 装配不得覆盖既有 SDK 认证与授权配置。设置写入应检查当前
+修订号。公开读状态须区分期望开关、已应用开关及不可用，并以实际处理受保护会话的
+Worker 回执为依据。Worker 只有在回执写入成功后才可应用该状态，状态读写失败或回执
+所有权冲突时须暂停准入并重试。开关状态只参与新会话装配，已有会话的外发和审批不可借此改走其他
+执行路径。管理接口只返回明确列出的公开设置，排除模型凭据、认证会话及记忆内容。
+写入脱敏状态为管理接口的只读字段 `memory_write_redaction`。`configured` 表示记忆配置
+是否显式启用 `globals.privacy_enabled`，无法判定时为 `null`。`effective` 仅在已完成
+隐私保护装配且 Worker 回执仍有效时为 `true`，其余为 `null`。该字段不参与开关写入。
+个人版 Swarm 的临时设置 `credential_write_compatibility` 独立于使用保护及扫描策略，
+初始为开启。所有者通过 `plugin.memoryvault.credential_write_compatibility.set` 提交
+`enabled` 与此设置自身的 `revision`。Swarm Worker 启动时读取该设置。启用时只在
+Swarm 内置九问记忆 SDK 的正则写入配置中禁用 `credential.*` 规则，关闭时由原始配置
+装配。关闭前须处理原策略下保留的存量明文凭据，写入 Runtime 按当前规则检查历史记录。
+记忆隐私总开关、其他类别、只读召回 SDK 及远程 HTTP 写入端沿用各自的配置。
+所有者通过 `plugin.memoryvault.policy.set` 提交当前 `revision` 及完整 `policy`，与总开关
+共用修订号。策略包含布尔 `model`、`tools`、`agents` 及检测目录内类别的启用和分级。
+没有已保存策略时，初始分级为 S3 的类别默认关闭扫描。类别开关可显式启用。
+关闭模型使用时跳过九问记忆召回。工具和子 Agent 权限仅约束使用了九问记忆的上下文；
+关闭扫描类别不能移除可信记忆的来源或等级。审批选项由实际外发决定产生。
 
 ### 统一边界
 

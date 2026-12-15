@@ -244,8 +244,8 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
     def summarize(_model, messages, **_options):
         request = json.loads(messages[-1].content)
         if "未来仍值得查阅" in messages[0].content:
-            selected = [label for label, body in request.items() if body == "project"]
-            return json.dumps(selected)
+            body = "project" if "project" in request["memories"] else request["draft"]
+            return json.dumps({"summary": body})
         prompts.append(request)
         current = request["current_profile"]
         if not current.startswith("## 人物档案\n"):
@@ -303,6 +303,9 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
                 "collective_destination": "user_profile", "memory_class": "user_profile",
                 "shareable": True,
             })
+            add("notes", scope.user, "turn-5", {"project": "B", "memory_class": "daily_memory"})
+            add("private", scope.user, "turn-5", {"project": "B"})
+            add("coworker", scope.user, "turn-5", {"author_principal": "user:bob"})
             add("other", "bob", "turn-4")
             other_owner = ApiScope(org=scope.org, user="bob")
             with pytest.raises(PermissionDeniedError, match="owner identity"):
@@ -318,10 +321,14 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
             assert prompts.pop()["new_memories"] == ["preference"]
             assert profile_document.unpack(domain.profile_snapshot(scope))[1] == 0
             await evolve({"type": "fan_out", "child": {"type": "predicate"}})
-            assert set(prompts.pop()["new_memories"]) == {"role", "style", "preference", "project"}
+            expected = {
+                "role", "style", "preference", "[project=A]project", "[team=A]team",
+                "[project=B]notes", "[project=B]private",
+            }
+            assert set(prompts.pop()["new_memories"]) == expected
             assert profile_document.unpack(domain.profile_snapshot(scope))[1] == 0
             await evolve()
-            assert set(prompts[0]["new_memories"]) == {"role", "style", "preference", "project"}
+            assert set(prompts[0]["new_memories"]) == expected
             first_body, first_cursor = profile_document.unpack(domain.profile_snapshot(scope))
             assert "preference" in first_body
             assert first_cursor > 0
@@ -352,7 +359,7 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
                 assert read_user.await_count == search.await_count == 2
             text = await provider.prefetch("What should I remember?", project="A")
             assert "## Project long-term memory" in text
-            assert "# 长期记忆摘要\n\n- project" in text
+            assert "# 长期记忆摘要\n\nproject" in text
             text = await provider.prefetch("What should I remember?", project="B")
             assert "## Project long-term memory" not in text
             await evolve({"type": "ids", "unit_ids": ["preference"]})
@@ -1882,6 +1889,8 @@ def test_http_write_error_reaches_tool_and_preserves_breaker(
             result = json.loads(await provider.handle_tool_call(tool, {field: "A durable fact"}))
             if expected:
                 assert result == {"success": False, "error": expected}
+            elif scene == "team":
+                assert result == {"success": True, "written": 0, "status": "no_new_memory"}
             else:
                 assert result == {"success": True}
             assert client._consecutive_failures == failures

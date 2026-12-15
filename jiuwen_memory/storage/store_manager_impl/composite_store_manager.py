@@ -97,7 +97,11 @@ class _AuthorizedStoreProxy:
             return member
 
         if name == "compare_and_swap_many":
-            def compare_many(scope, writes, *, access=None):
+            def compare_many(scope, writes=None, *, access=None):
+                # 兼容 KVStore 的单参数批写及 DomainStore 显式传入归属域的调用。
+                if writes is None:
+                    writes = list(scope)
+                    scope = writes[0][0] if writes else Scope()
                 self._security.authorize(access, scope, StorageAction.UPDATE, self._resource)
                 for bucket, _, previous, _ in writes:
                     action = StorageAction.ADD if previous is None else StorageAction.UPDATE

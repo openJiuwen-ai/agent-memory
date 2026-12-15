@@ -573,6 +573,11 @@ ul.portrait-object-list li::before {
     .agent-consent-meta:empty { display:none; }
     .agent-import-types { display:grid; gap:12px; }
     .agent-import-choice { display:flex; align-items:center; gap:8px; width:fit-content; }
+    .agent-import-paths { max-height:100px; overflow:auto; white-space:pre-line; }
+    .agent-import-projects input[type=search] { margin:12px 0 8px; }
+    .agent-import-roots { max-height:190px; overflow:auto; margin:8px 0; }
+    .agent-import-roots .agent-import-choice { max-width:100%; cursor:pointer; overflow-wrap:anywhere; }
+    .agent-import-roots input { flex-shrink:0; }
     .agent-import-details { margin:4px 0 0 24px; }
     .agent-import-details .agent-import-choice + .agent-import-choice { margin-top:6px; }
     .agent-import-job { margin-top:10px; }
@@ -1069,6 +1074,15 @@ const messages = {
   agentImportDaily: ["记忆日志", "Memory logs"],
   agentImportSessions: ["从历史对话提取记忆", "Extract memories from chat history"],
   agentImportSources: ["来源路径", "Source paths"],
+  agentImportDshShared: ["DSH 桌面版和 Web UI 共用此目录下的会话历史，只需导入一次。", "DSH Desktop and Web UI share the conversations in this directory. Import them once from either client."],
+  agentImportUserRoot: ["包含用户记忆", "Include user memories"],
+  agentImportMoreProjects: [n => '另有 ' + n + ' 个项目', n => n + ' more project' + (n === 1 ? '' : 's')],
+  agentImportSelectedProjects: [(n,total) => '包含项目记忆（已选 ' + n + '/' + total + '）', (n,total) => 'Include project memories (' + n + '/' + total + ' selected)'],
+  agentImportProjectSearch: ["搜索项目名称或路径", "Search project names or paths"],
+  agentImportAllProjects: ["全选项目", "Select all projects"],
+  agentImportMatchedProjects: ["全选搜索结果", "Select all matches"],
+  agentImportNoProjects: ["没有匹配的项目", "No matching projects"],
+  agentImportChooseSource: ["请选择用户记忆或至少一个项目。", "Select user memories or at least one project."],
   agentImportEgress: [destinations => "导入时可能将数据发送到：" + destinations, destinations => "Import may send data to: " + destinations],
   agentImportTruncated: [n => `有 ${n} 处来源内容因读取限制未导入。`, n => `${n} source locations hit read limits and were omitted.`],
   agentImportCounts: [(a,u,i,s,f,p,n) => [a && `新增 ${a}`, u && `更新 ${u}`, i && `此前已处理 ${i}`,
@@ -1139,9 +1153,15 @@ const messages = {
   dreamingCorrectedCount: [count => `纠正了 ${count} 条`, count => `Corrected ${count} memories`],
   dreamingCloseDetail: ["关闭整理详情", "Close organization details"],
   dreamingDeferred: [count => `${count} 条暂缓`, count => `${count} deferred`],
-  dreamingFailed: ["本次整理未完成", "Organization did not finish"],
-  dreamingModelError: ["记忆模型未返回可用结果，整理未完成", "The memory model did not return a usable result"],
-  dreamingModelTimeout: ["记忆模型请求超时，整理未完成", "The memory model request timed out"],
+  dreamingFailed: ["本次整理未完成，请稍后重试", "Organization did not finish. Try again later."],
+  dreamingPermissionDenied: ["当前账号没有整理这些记忆的权限，请确认记忆归属或项目、团队权限", "You don't have permission to organize these memories. Check memory ownership or project and team permissions."],
+  dreamingValidationFailed: ["整理数据或模型返回的结果未通过校验，整理未完成", "The data or model output did not pass validation. Organization did not finish."],
+  dreamingModelError: ["记忆模型服务请求失败，请检查模型设置或稍后重试", "The memory model request failed. Check the model settings or try again later."],
+  dreamingModelTimeout: ["记忆模型请求超时，请稍后重试", "The memory model request timed out. Try again later."],
+  dreamingConflict: ["整理时检测到变更冲突，请稍后重试", "A conflict occurred during organization. Try again later."],
+  dreamingBackendError: ["记忆服务暂时不可用，请稍后重试", "The memory service is temporarily unavailable. Try again later."],
+  dreamingCancelled: ["本次整理已取消", "Organization was cancelled."],
+  dreamingResultPending: ["暂未收到整理结果，任务可能仍在运行，请稍后查看整理记录", "The result is still pending. Check the organization history later."],
   dreamingManual: ["手动整理", "Manual run"],
   dreamingAutomatic: ["自动整理", "Automatic run"],
   dreamingHistory: ["整理记录", "Organization history"],
@@ -1182,7 +1202,6 @@ const messages = {
   profileSummaryUpdating: ["正在根据新增记忆整理摘要…", "Updating the summary from new memories…"],
   profileSummaryUpdated: ["记忆摘要已更新。", "Memory summary updated."],
   profileSummaryUpdateError: ["无法更新记忆摘要，请重试。", "Could not update the memory summary. Try again."],
-  profileSummaryUpdateTimeout: ["暂未收到更新结果。请稍后查看摘要。", "The update result is still pending. Check the summary again later."],
   profileSummaryMarkdown: ["摘要正文（Markdown）", "Summary (Markdown)"],
   profileSummarySave: ["保存", "Save"],
   profileSummaryEmpty: ["还没有记忆摘要。你可以先补充想让助手记住的信息。", "No summary yet. You can add information you want the assistant to remember."],
@@ -1723,7 +1742,9 @@ async function request(action,payload={}) {
   const data=await response.json();
   if(!response.ok){
     let message=data.message||data.error||msg('requestFailed');
-    if(response.status===404&&['get','update','delete'].includes(action)){
+    if(['evolve','job_status'].includes(action)){
+      message=dreamingFailure({error_type:response.status===403?'PermissionDeniedError':data.error});
+    }else if(response.status===404&&['get','update','delete'].includes(action)){
       message=msg('recordUnavailable');
     }else if(response.status===409&&['update','delete'].includes(action)){
       message=msg('recordInactive');
@@ -2714,8 +2735,10 @@ function renderAgents() {
   setText($('agent-count'), count);
   const grid = $('agent-cards');
   const importing = activeAgentImport();
-  const source = clients.find(client => (client.import_target || client.target) === importing);
-  const sourceName = source ? agentDisplayName(source) : '';
+  const sources = importing
+    ? clients.filter(client => client.import_target === importing || client.target === importing) : [];
+  const sourceName = sources.length > 1 && sources[0].host === 'dsh'
+    ? 'DSH' : sources.length ? agentDisplayName(sources[0]) : '';
   const runningJob = agentState.import_jobs?.[importing];
   let status = '';
   if (importing) {
@@ -2861,17 +2884,105 @@ function showImportEgress(egress) {
     ? msg('agentImportEgress', services.join(', ')) : '');
 }
 
-function agentImportChoice(key, checked, onchange) {
+function agentImportChoice(caption, checked, onchange) {
   const input = node('input');
   input.type = 'checkbox';
   input.checked = checked;
   input.onchange = onchange;
   const label = node('label', undefined, 'agent-import-choice');
-  label.append(input, node('span', msg(key)));
-  return {input, label};
+  const text = node('span', caption);
+  label.append(input, text);
+  return {input, label, text};
 }
 
-function renderAgentImportTypes(selection, selected) {
+function renderAgentImportSources(selection, previous) {
+  const container = $('agent-import-sources');
+  const {roots, root_choices: choices} = selection.options;
+  container.append(node('p', msg('agentImportSources'), 'muted'));
+  if (!choices?.some(choice => choice.project)) {
+    for (const root of roots) container.append(node('p', root, 'agent-consent-meta'));
+    return;
+  }
+  const paths = node('p', undefined, 'agent-consent-meta agent-import-paths');
+  container.append(paths);
+  const details = node('details', undefined, 'agent-import-details agent-import-projects');
+  const summary = node('summary');
+  details.open = false;
+  details.append(summary);
+  const panel = node('div');
+  const list = node('div', undefined, 'agent-import-roots');
+  const empty = node('p', msg('agentImportNoProjects'), 'muted');
+  const projects = [];
+  const all = agentImportChoice(msg('agentImportAllProjects'), false, () => {
+    for (const {input, label} of projects) {
+      if (!label.hidden) input.checked = all.input.checked;
+    }
+    changed();
+  });
+  for (const {id, path, project} of choices) {
+    const name = path.split(/[\\/]/).at(-3);
+    const caption = project ? name || path : msg('agentImportUserRoot');
+    const choice = agentImportChoice(caption, previous ? previous.has(id) : true, changed);
+    choice.input.value = id;
+    choice.label.title = path;
+    choice.input.setAttribute('aria-description', path);
+    selection.rootInputs.push(choice.input);
+    if (project) {
+      projects.push({...choice, path: path.toLowerCase()});
+      list.append(choice.label);
+    } else {
+      panel.append(choice.label);
+    }
+  }
+  // Keep focusable controls out of the dialog until the section is opened.
+  details.ontoggle = () => {
+    if (!details.open) return;
+    details.ontoggle = null;
+    if (projects.length > 1) {
+      const search = node('input');
+      search.type = 'search';
+      setText(search, msg('agentImportProjectSearch'), 'placeholder');
+      setText(search, msg('agentImportProjectSearch'), 'aria-label');
+      search.oninput = () => {
+        const query = search.value.trim().toLowerCase();
+        for (const {path, label} of projects) label.hidden = !path.includes(query);
+        setText(all.text, msg(query ? 'agentImportMatchedProjects' : 'agentImportAllProjects'));
+        updateAll();
+      };
+      panel.append(search);
+    }
+    panel.append(all.label, list, empty);
+    details.append(panel);
+    updateAgentImportControls();
+  };
+
+  function updateAll() {
+    const visible = projects.filter(item => !item.label.hidden);
+    const count = visible.filter(item => item.input.checked).length;
+    all.label.hidden = !visible.length;
+    empty.hidden = visible.length > 0;
+    all.input.checked = count > 0 && count === visible.length;
+    all.input.indeterminate = count > 0 && count < visible.length;
+  }
+  function updateSelection() {
+    const selected = choices.filter((_, i) => selection.rootInputs[i].checked);
+    const count = selected.filter(item => item.project).length;
+    const first = selected[0]?.path || msg('agentImportChooseSource');
+    setText(paths, selected.length > 1
+      ? joinText([first, msg('agentImportMoreProjects', selected.length - 1)], ' · ') : first);
+    paths.title = selected.map(item => item.path).join('\n');
+    setText(summary, msg('agentImportSelectedProjects', count, projects.length));
+    updateAll();
+  }
+  function changed() {
+    updateSelection();
+    agentImportTypesChanged();
+  }
+  updateSelection();
+  return details;
+}
+
+function renderAgentImportTypes(selection, selected, projectOptions) {
   const container = $('agent-import-types');
   const available = selection.options.types;
   const existing = [
@@ -2881,7 +2992,7 @@ function renderAgentImportTypes(selection, selected) {
   ].filter(([type]) => available.includes(type));
   if (existing.length) {
     const group = node('div');
-    const master = agentImportChoice('agentImportExisting', true, agentImportTypesChanged);
+    const master = agentImportChoice(msg('agentImportExisting'), true, agentImportTypesChanged);
     group.append(master.label);
     if (existing.length === 1 && existing[0][0] === 'fact') {
       master.input.value = 'fact';
@@ -2891,7 +3002,7 @@ function renderAgentImportTypes(selection, selected) {
       const details = node('details', undefined, 'agent-import-details');
       details.append(node('summary', msg('agentImportDetails')));
       const children = existing.map(([type, key]) => {
-        const choice = agentImportChoice(key, !selected || selected.has(type), () => {
+        const choice = agentImportChoice(msg(key), !selected || selected.has(type), () => {
           master.input.checked = children.every(input => input.checked);
           master.input.indeterminate = !master.input.checked && children.some(input => input.checked);
           agentImportTypesChanged();
@@ -2910,10 +3021,11 @@ function renderAgentImportTypes(selection, selected) {
       selection.inputs.push(...children);
       group.append(details);
     }
+    if (projectOptions) group.append(projectOptions);
     container.append(group);
   }
   if (available.includes('session_turn')) {
-    const history = agentImportChoice('agentImportSessions', selected?.has('session_turn') || false,
+    const history = agentImportChoice(msg('agentImportSessions'), selected?.has('session_turn') || false,
       agentImportTypesChanged);
     history.input.value = 'session_turn';
     selection.inputs.push(history.input);
@@ -3052,8 +3164,10 @@ function updateAgentImportControls() {
     || !selectedAgentImportTypes(selection).includes('profile');
   const primary = agentImportPrimaryAction(selection);
   setText(submit, msg(primary));
+  const roots = selection?.rootInputs || [];
+  const noSource = roots.length > 0 && !roots.some(input => input.checked);
   submit.disabled = loading || primary === 'agentImportRunning' || (running && primary !== 'agentImportDone')
-    || (primary === 'agentImportPreview' && !selection?.inputs.some(input => input.checked));
+    || (primary === 'agentImportPreview' && (noSource || !selection?.inputs.some(input => input.checked)));
   for (const input of types.querySelectorAll('input')) {
     input.disabled = running || loading;
   }
@@ -3063,7 +3177,9 @@ function updateAgentImportControls() {
 
 async function showAgentImport(client, name) {
   if (activeAgentImport()) return;
-  const selection = {target: client.import_target || client.target, host: client.host, options: null, inputs: [],
+  // Ask from the selected installation even if the saved scan names an older owner.
+  const origin = client.target || client.import_target;
+  const selection = {origin, target: origin, host: client.host, options: null, inputs: [],
     plan: null, job: null, sending: false, retryUnavailable: false};
   agentImportSelection = selection;
   setText($('agent-import-title'), msg('agentImportTitle', name));
@@ -3075,6 +3191,9 @@ async function showAgentImport(client, name) {
 }
 
 async function loadAgentImportOptions(selection, selected) {
+  const previous = selection.rootInputs?.length
+    ? new Set(selection.rootInputs.filter(input => input.checked).map(input => input.value)) : null;
+  selection.rootInputs = [];
   selection.sending = true;
   selection.optionsFailed = false;
   selection.options = null;
@@ -3084,15 +3203,16 @@ async function loadAgentImportOptions(selection, selected) {
   showImportEgress([]);
   updateAgentImportControls();
   try {
-    const data = await request('agent_import', {action: 'options', install_id: selection.target});
+    const data = await request('agent_import', {action: 'options', install_id: selection.origin});
     if (agentImportSelection !== selection) return;
+    selection.target = data.import_target || selection.origin;
     selection.options = data;
     if (data.roots.length) {
-      $('agent-import-sources').append(node('p', msg('agentImportSources'), 'muted'));
-      for (const root of data.roots) {
-        $('agent-import-sources').append(node('p', root, 'agent-consent-meta'));
+      if (selection.host === 'dsh') {
+        $('agent-import-sources').append(node('p', msg('agentImportDshShared'), 'muted'));
       }
-      renderAgentImportTypes(selection, selected);
+      const projectOptions = renderAgentImportSources(selection, previous);
+      renderAgentImportTypes(selection, selected, projectOptions);
     }
     setText($('agent-import-summary'), selection.inputs.length ? '' : msg('agentImportNoSource'));
     showImportEgress(data.egress || []);
@@ -3137,8 +3257,10 @@ async function runAgentImport(reextract = null) {
   if (plan) renderAgents();
   try {
     if (!plan) {
+      const rootIds = selection.rootInputs.filter(input => input.checked).map(input => input.value);
       const result = await request('agent_import', {
         action: 'preview', install_id: selection.target, source_id: selection.options.source_id,
+        ...(!retry && selection.rootInputs.length ? {root_ids: rootIds} : {}),
         ...(retry ? {retry_job_id: selection.job.job_id} : reextract ? {reextract} : {types: selected}),
       });
       if (agentImportSelection !== selection) return;
@@ -3814,10 +3936,18 @@ let dreamingBusy = false;
 let dreamingRequest = 0;
 let dreamingRun = null;
 
+const dreamingErrors = new Map([
+  ['PermissionDeniedError', 'dreamingPermissionDenied'],
+  ['ValidationError', 'dreamingValidationFailed'],
+  ['LLMServiceError', 'dreamingModelError'],
+  ['LLMTimeoutError', 'dreamingModelTimeout'],
+  ['ConflictError', 'dreamingConflict'],
+  ['BackendError', 'dreamingBackendError'],
+]);
+
 function dreamingFailure(job) {
-  return msg({
-    LLMServiceError:'dreamingModelError', LLMTimeoutError:'dreamingModelTimeout',
-  }[job?.error_type] || 'dreamingFailed');
+  if(job?.status==='cancelled')return msg('dreamingCancelled');
+  return msg(dreamingErrors.get(job?.error_type) || 'dreamingFailed');
 }
 
 function renderDreamingActivity() {
@@ -3872,7 +4002,7 @@ async function performDreamingRun() {
     const job=await request('job_status',{job_id:jobId});
     if(job.status==='succeeded')return job;
     if(!['pending','running'].includes(job.status))throw portalError(dreamingFailure(job));
-    if(Date.now()>=deadline)throw portalError(msg('profileSummaryUpdateTimeout'));
+    if(Date.now()>=deadline)throw portalError(msg('dreamingResultPending'));
     await new Promise(resolve=>setTimeout(resolve,1000));
   }
 }
@@ -4054,24 +4184,6 @@ function renderProfileBody(root, body, level) {
   }
 }
 
-function profileKeywords(doc) {
-  const labels = [];
-  const terms = [];
-  for (const line of doc.lines.slice(doc.start)) {
-    const text = line.trim().replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '');
-    const label = /^(?:\*\*([^*]{2,20})\*\*|#{3,6}\s+(.{2,20})$|([^：:，。！？]{2,16})[：:])/.exec(text);
-    if (label) labels.push((label[1] || label[2] || label[3]).replace(/[：:]$/, '').trim());
-    terms.push(...text.match(/[A-Za-z][A-Za-z0-9+#.]*(?:[-_][A-Za-z0-9]+)+|[A-Z][A-Z0-9]{1,}|[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]*|[+#]+|\d+)+/g) || []);
-  }
-  const keywords = new Map();
-  for (const term of [...labels, ...terms]) {
-    if (term.length >= 2 && term.length <= 20 && !keywords.has(term.toLowerCase())) {
-    keywords.set(term.toLowerCase(), term);
-    }
-  }
-  return [...keywords.values()].slice(0, 7);
-}
-
 function renderProfileHero(doc = profileSummary && profileDocument(profileSummary.body)) {
   const hero = $('profile-summary-hero');
   hero.hidden = !doc;
@@ -4100,7 +4212,7 @@ function renderProfileHero(doc = profileSummary && profileDocument(profileSummar
   }
   hero.append(top);
 
-  const keywords = profileKeywords(doc);
+  const keywords = profileSummary?.keywords?.split(' | ') || [];
   if (keywords.length) {
     const pills = node('div', undefined, 'portrait-pills');
     setText(pills, msg('profilePortraitKeywords'), 'aria-label');

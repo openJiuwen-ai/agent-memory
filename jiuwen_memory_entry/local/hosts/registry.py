@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ _CODEX_MARKERS = ("config.toml", "auth.json", "sessions", "memories")
 _HERMES_MARKERS = ("memories", "config.yaml", "state.db")
 _WORKBUDDY_MARKERS = (
     "USER.md",
+    "MEMORY.md",
     "SOUL.md",
     "mcp.json",
     ".mcp.json",
@@ -37,7 +39,7 @@ _WORKBUDDY_MARKERS = (
 _LONG_TERM_TYPES = {
     "codex": ("fact",),
     "hermes": ("fact", "profile"),
-    "workbuddy": ("profile", "daily_log"),
+    "workbuddy": ("fact", "profile", "daily_log"),
 }
 _NO_USER_INSTANCE = {
     "config_root": "",
@@ -335,8 +337,39 @@ def workbuddy_homes() -> tuple[tuple[str, Path], ...]:
     return configured_workbuddy_homes()
 
 
+def _plain_directory(path: Path) -> bool:
+    """Exclude links and junctions, including those in parent directories."""
+    try:
+        return path.resolve(strict=True) == path.absolute() and path.is_dir()
+    except (OSError, RuntimeError):
+        return False
+
+
+def workbuddy_import_projects(home: Path, max_entries: int) -> tuple[str, ...]:
+    """Offer Community workspaces to the import dialog without granting file access."""
+    workspaces = []
+    for raw in os.environ.get("JIUWEN_WORKBUDDY_PROJECTS", "").split(os.pathsep):
+        path = Path(raw.strip())
+        if path.is_absolute():
+            workspaces.append(path)
+    # An installation pointing at a different user's config must not inherit
+    # the service account's default projects.
+    default = Path.home() / "WorkBuddy"
+    if home == Path.home() / ".workbuddy" and _plain_directory(default):
+        view = PathView([default], depth=0, max_entries=max_entries)
+        workspaces.extend(view.list_dir(default))
+
+    projects: dict[Path, None] = {}
+    for workspace in workspaces:
+        memory = workspace / ".workbuddy" / "memory"
+        if _plain_directory(memory):
+            projects[memory] = None
+    return tuple(str(path) for path in projects)
+
+
 def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
     from jiuwen_memory_entry.local.hosts import windows_desktop
+    from jiuwen_memory_entry.local.hosts.workbuddy import PERSONAL_DIR
 
     importable = _importable("workbuddy")
     editions = workbuddy_homes()
@@ -363,6 +396,13 @@ def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
                 )
                 if visible:
                     evidence.append(str(path))
+            if not evidence:
+                for child in view.list_dir(root):
+                    if PERSONAL_DIR.fullmatch(child.name) and view.is_dir(child):
+                        evidence.extend(
+                            str(child / name) for name in ("MEMORY.md", "USER.md")
+                            if view.is_file(child / name)
+                        )
         elif edition == "community":
             executable = windows_desktop.first_launch_executable("workbuddy", home)
             if executable:

@@ -21,6 +21,7 @@ unit_json + lifecycle 投影列，不碰 md）；非文档模式维持经注入�
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from jiuwen_memory.common.errors import (
@@ -176,6 +177,38 @@ class KVLifecycleManager(LifecycleManager):
             len(unit_ids),
             len(matches),
         )
+
+    def supports_atomic_forget(self, kv: KVStore) -> bool:
+        if self._domain_store is not None and self._domain_store.should_write_document():
+            return False
+        return self._kv is kv and kv.supports_atomic_batch
+
+    def forget_if_unchanged(
+        self, scope: Scope, snapshots: dict[str, bytes],
+    ) -> list[MemoryUnit]:
+        if not self.supports_atomic_forget(self._kv):
+            raise UnsupportedCapabilityError("dialogue_forget", "atomic_batch", "kv")
+        units, writes = [], []
+        for uid, snapshot in snapshots.items():
+            key = memory_key(uid)
+            try:
+                raw = self._kv.get(scope, key)
+            except NotFoundError as exc:
+                raise ConflictError("memory_unit", uid, message="Forget target removed") from exc
+            unit = load_memory_unit(raw, scope=scope, key=key)
+            if (
+                unit is None
+                or unit.lifecycle is not LifecycleState.ACTIVE
+                or dumps(unit) != snapshot
+            ):
+                raise ConflictError("memory_unit", uid, message="Forget target changed")
+            units.append(unit)
+            forgotten = replace(unit, lifecycle=LifecycleState.FORGOTTEN)
+            writes.append((scope, key, raw, dumps(forgotten)))
+        # 版本比较和写回在同一个后端原子操作中完成，任何冲突均不退索引。
+        if not self._kv.compare_and_swap_many(writes):
+            raise ConflictError(message="Forget targets changed during commit")
+        return units
 
     def supersede(self, scope: Scope, unit_id: str, invalid_at: datetime) -> MemoryUnit:
         doc_mode = self._domain_store is not None and self._domain_store.should_write_document()

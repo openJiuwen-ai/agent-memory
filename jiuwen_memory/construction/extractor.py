@@ -33,6 +33,10 @@ class Extractor(ConstructionOperator):
         """Declare supported structured normalizer outputs."""
         return frozenset()
 
+    def supports_dialogue(self, units: list[MemoryUnit]) -> bool:
+        """本批事实抽取是否同时支持返回对话动作，不额外调用模型。"""
+        return False
+
     @abstractmethod
     def extract(
         self,

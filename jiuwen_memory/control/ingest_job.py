@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+import hashlib
 from abc import abstractmethod
 from collections.abc import Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from threading import Event
 
@@ -18,8 +19,10 @@ from jiuwen_memory.common.ingest_cancellation import (
     check_ingest_cancelled as check_ingest_cancelled,
 )
 from jiuwen_memory.common.type_def import MemoryUnit, Scope
+from jiuwen_memory.common.type_def.memory_codec import dumps
 
 from .base import ControlOperator
+from .types import DeleteSelector, MemoryListResult
 
 INGEST_JOB_PREFIX = "ing_"
 IngestTask = Callable[[], list[MemoryUnit]]
@@ -35,6 +38,40 @@ class IngestCancellation:
 # Private execution context: never supplied through metadata or public write arguments.
 ingest_cancellation: ContextVar[IngestCancellation | None] = ContextVar(
     "ingest_cancellation", default=None
+)
+
+
+@dataclass
+class DialogueForgetSelector(DeleteSelector):
+    """仅用于授权对话遗忘。除正文外，锁定模型选中时的归属、状态与来源等整条快照。"""
+
+    snapshots: dict[str, bytes] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def for_targets(cls, scope: Scope, targets: list[MemoryUnit]) -> DialogueForgetSelector:
+        digests = {}
+        for unit in targets:
+            digests[unit.id] = hashlib.sha256(unit.content.encode("utf-8")).hexdigest()
+        return cls(
+            scope=scope,
+            unit_ids=list(digests),
+            expected_digests=digests,
+            snapshots={unit.id: dumps(unit) for unit in targets},
+        )
+
+
+@dataclass(frozen=True)
+class ForgetAccess:
+    """请求内绑定到一个 Scope 的授权操作，控制层不持有身份或鉴权器。"""
+
+    recent: Callable[[int], MemoryListResult]
+    search_ids: Callable[[str, int], list[str]]
+    get: Callable[[str], MemoryUnit]
+    delete: Callable[[DialogueForgetSelector, Callable[[], None]], list[str]]
+
+
+ingest_forget: ContextVar[Callable[[Scope], ForgetAccess] | None] = ContextVar(
+    "ingest_forget", default=None
 )
 
 

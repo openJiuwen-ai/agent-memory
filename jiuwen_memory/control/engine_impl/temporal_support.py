@@ -18,7 +18,9 @@ from datetime import UTC, datetime
 
 from jiuwen_memory.common.time_utils import as_utc
 from jiuwen_memory.common.type_def import MemoryUnit
+from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.common.type_def.memory_filter import matches_memory_unit
+from jiuwen_memory.control.ingest_job import DialogueForgetSelector
 from jiuwen_memory.control.types import DeleteSelector, UpdateSelector
 
 
@@ -55,6 +57,9 @@ def matches_delete_selector(unit: MemoryUnit, selector: DeleteSelector) -> bool:
     wanted_tags = set(selector.tags)
     if wanted_ids and unit.id not in wanted_ids:
         return False
+    if isinstance(selector, DialogueForgetSelector):
+        if selector.snapshots.get(unit.id) != dumps(unit):
+            return False
     expected = selector.expected_digests.get(unit.id)
     if expected is not None:
         digest = hashlib.sha256(unit.content.encode("utf-8")).hexdigest()

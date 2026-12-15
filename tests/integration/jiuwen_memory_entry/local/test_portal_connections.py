@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import re
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import time
 from contextlib import closing, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, replace
 from http.cookiejar import CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,22 +28,27 @@ import tomllib
 
 import pytest
 import yaml
+import zstandard
 
 from jiuwen_memory.api import LocalTokenStore, Role, Scope, issue_token, token_digest
 from jiuwen_memory_entry.local import cli
 from jiuwen_memory_entry.local.client import ServiceClient
-from jiuwen_memory_entry.local.discovery import live_discovery, service_env
+from jiuwen_memory_entry.local.discovery import ServiceUnavailable, live_discovery, service_env
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
+    Installation,
     InstanceRef,
     _load_install,
     _update_record,
+    _write_record,
+    disconnect,
     step_connector,
     step_install_id,
     step_token,
 )
 from jiuwen_memory_entry.local.portal_agents import operator_url
+from jiuwen_memory_entry.local.portal_catalog import save_snapshot
 from jiuwen_memory_entry.local.scan import (
     HOST_HOME_VARIABLES,
     SCAN_INTERVAL,
@@ -51,6 +57,7 @@ from jiuwen_memory_entry.local.scan import (
     probe_all,
     record_scan_start,
 )
+from jiuwen_memory_entry.local.sync.grant import new_grant
 from tests.integration.jiuwen_memory_entry.local.test_sync_endpoints import _local_only
 from tests.integration.portal.test_document_portal import (
     document_config,
@@ -67,6 +74,7 @@ def service(tmp_path, monkeypatch):
     home = MemoryHome(tmp_path / "memory")
     for variable in HOST_HOME_VARIABLES:
         monkeypatch.setenv(variable, str(tmp_path / variable))
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_PROJECTS", str(tmp_path / "workbuddy-project"))
     # Use the running Python by absolute path. No DSH CLI is installed in this fixture.
     monkeypatch.setenv("PATH", str(tmp_path))
     init_home(
@@ -279,6 +287,195 @@ class Browser:
             result = data
         assert result["issues"] == list(expected_issues)
         return {(c["host"], c["variant"]): c for c in result["clients"]}
+
+
+@dataclass(frozen=True)
+class TaskProject:
+    name: str
+    install: Installation
+    token: str
+    task_id: str = ""
+    marker: str = ""
+
+    @property
+    def scope(self):
+        return {"org": "local", "space": self.name}
+
+
+@dataclass(frozen=True)
+class TaskMemoryScenario:
+    home: MemoryHome
+    discovery: object
+    alpha: TaskProject
+    bravo: TaskProject
+
+
+def _create_task_project(home, discovery, admin, owner, name):
+    actor = Scope(org="local", user=f"{name}-member")
+    install = Installation(
+        f"jiuwenswarm-{name}",
+        "jiuwenswarm",
+        f"jiuwenswarm-{name}",
+        actor,
+        name,
+        state=STATE_CONNECTED,
+    )
+    _write_record(home, install)
+    token = step_token(home, install)
+    step_connector(home, install)
+
+    scope = {"org": "local", "space": name}
+    status, existing = admin.post("/v1/get_space", scope)
+    if status != 200:
+        status, existing = admin.post(
+            "/v1/create_space",
+            {"spec": {**scope, "owner": asdict(owner)}},
+        )
+    assert status == 200, existing
+    status, added = admin.post(
+        "/v1/add_space_member",
+        {
+            **scope,
+            "member": {"scope": asdict(actor), "content_role": "contributor"},
+        },
+    )
+    assert status == 200, added
+    return TaskProject(name=name, install=install, token=token)
+
+
+def _wait_for_service(client, scope):
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            status, _ = client.post("/v1/get_space", scope)
+        except (OSError, URLError, ServiceUnavailable):
+            status = 503
+        if status != 503:
+            break
+        assert time.monotonic() < deadline, "Local service did not finish reloading"
+        time.sleep(0.1)
+    assert status == 200
+
+
+def _write_task(discovery, project):
+    client = ServiceClient(discovery, project.token)
+    marker = f"marker of {project.name} {uuid4()}"
+    status, task = client.post(
+        "/v1/continuity_task",
+        {
+            "scope": project.scope,
+            "request": {
+                "operation": "create",
+                "request_id": f"create-{project.name}",
+                "title": f"{project.name} task",
+            },
+        },
+    )
+    assert status == 200, task
+    task_id = task.get("task_id")
+    revision = task.get("revision")
+    assert isinstance(task_id, str) and task_id
+    assert isinstance(revision, int)
+
+    status, bound = client.post(
+        "/v1/continuity_task",
+        {
+            "scope": project.scope,
+            "request": {
+                "operation": "bind",
+                "request_id": f"bind-{project.name}",
+                "task_id": task_id,
+                "expected_revision": revision,
+                "connector_id": project.install.connector_id,
+                "context_id": f"{project.name}-context",
+            },
+        },
+    )
+    assert status == 200, bound
+    task_body = bound.get("task")
+    assert isinstance(task_body, dict)
+    bindings = task_body.get("bindings")
+    assert isinstance(bindings, list) and bindings
+    binding = bindings[-1]
+    assert isinstance(binding, dict)
+    binding_id = binding.get("binding_id")
+    assert isinstance(binding_id, str) and binding_id
+
+    status, units = client.post(
+        "/v1/add",
+        {
+            "content": marker,
+            "scope": project.scope,
+            "continuity": {
+                "task_id": task_id,
+                "binding_id": binding_id,
+                "event_id": f"event-{project.name}",
+            },
+        },
+    )
+    assert status == 200, units
+    return replace(project, task_id=task_id, marker=marker)
+
+
+@pytest.fixture
+def task_memory_scenario(service):
+    home, discovery = service
+    owner = Scope(org="local", user="task-project-owner")
+    admin_token = issue_token()
+    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    try:
+        store.register("task-project-admin", token_digest(admin_token), owner, Role.ADMIN)
+    finally:
+        store.close()
+    admin = ServiceClient(discovery, admin_token)
+    alpha = _create_task_project(home, discovery, admin, owner, "alpha")
+    bravo = _create_task_project(home, discovery, admin, owner, "bravo")
+    ServiceClient(discovery, alpha.token).reload()
+    _wait_for_service(ServiceClient(discovery, alpha.token), alpha.scope)
+    return TaskMemoryScenario(
+        home=home,
+        discovery=discovery,
+        alpha=_write_task(discovery, alpha),
+        bravo=_write_task(discovery, bravo),
+    )
+
+
+def _target_browser(scenario, *, write_target=True):
+    browser = Browser(f"http://127.0.0.1:{scenario.discovery.port}")
+    install_id = scenario.alpha.install.install_id
+    target_url = operator_url(
+        scenario.home,
+        target_install_id=install_id,
+        agent="jiuwenswarm",
+    )
+    if write_target:
+        browser.bootstrap(target_url)
+        return browser
+    operator_token = (
+        scenario.home.run_dir / "portal-operator" / install_id / "token"
+    ).read_text(encoding="utf-8").strip()
+    status, launched = ServiceClient(scenario.discovery, operator_token).post(
+        "/portal/api/launch", {},
+    )
+    assert status == 200, launched
+    portal_url = launched.get("portal_url")
+    assert isinstance(portal_url, str)
+    browser.bootstrap(portal_url)
+    return browser
+
+
+def _wait_for_browser_status(browser, expected):
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            status, body = browser.call("task_memory_catalog", {})
+        except (OSError, URLError, ServiceUnavailable):
+            status, body = 503, {}
+        if status == expected:
+            return body
+        assert status in (502, 503), body
+        assert time.monotonic() < deadline, "Local service did not finish reloading"
+        time.sleep(0.1)
 
 
 @contextmanager
@@ -632,6 +829,100 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
         assert browser.call("list", personal_list(source="codex"))[1]["count"] == 3
 
 
+def test_http_portal_workbuddy_imports_only_memory_content(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    root = tmp_path / ".workbuddy"
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_HOME", str(root))
+    custom = root / "memory" / "another-project"
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_PROJECTS", str(custom))
+    other = custom / ".workbuddy" / "memory"
+    other.mkdir(parents=True)
+    (other / "MEMORY.md").write_text("- unselected project", encoding="utf-8")
+    account = root / "user-demo-personal"
+    account.mkdir()
+    (account / "MEMORY.md").write_text(
+        "# MEMORY.md - 用户长期记忆\n\n用户明确要求记住的偏好（按编号记录）：\n\n"
+        "- 用户最喜欢的小动物是猫咪。\n- 喜欢喝绿茶。\n- 使用 Python。\n- 用中文回答。",
+        encoding="utf-8",
+    )
+    (account / "USER.md").write_text(
+        '---\nsummary: "User profile record"\n---\n# USER.md - About Your Human\n- **Name:**\n'
+        "## Context\n- 用户从事软件开发。", encoding="utf-8",
+    )
+    workspace = tmp_path / "WorkBuddy" / "sample-project"
+    project = workspace / ".workbuddy" / "memory"
+    project.mkdir(parents=True)
+    (project / "MEMORY.md").write_text("- 本项目使用 FastAPI。", encoding="utf-8")
+    (project / "2026-12-14.md").write_text(
+        "- 今天完成了登录模块联调。",
+        encoding="utf-8",
+    )
+    archive = root / "memory" / "demo_memory.md"
+    profile = (
+        "# User Memory Profile\n> Version: 0\n\n## Memory Block\n\n偏好简短的答复。\n\n---\n"
+        '<!-- RAW_JSON_START\n{"uid":"demo"}\nRAW_JSON_END -->'
+    )
+    archive.write_text(profile, encoding="utf-8")
+    config = tmp_path / "portal.yml"
+    config.write_text("memory_api: {}\n", encoding="utf-8")
+    with running_http_portal(config) as browser:
+        key = ("workbuddy", "community")
+        card = browser.perform("scan")[key]
+        install_id = browser.perform("connect", target=card["target"])[key]["target"]
+
+        def request(action, **fields):
+            status, response = browser.call(
+                "agent_import", {"action": action, "install_id": install_id, **fields}
+            )
+            assert status == 200, response
+            return response
+
+        options = request("options")
+        assert set(options["types"]) == {"fact", "profile", "daily_log"}
+        assert options["roots"] == [str(root)]
+        choices = {row["path"]: row["id"] for row in options["root_choices"]}
+        assert set(choices) == {str(root), str(project), str(other)}
+        selection = {"source_id": options["source_id"], "types": options["types"]}
+
+        def confirm(preview, expected):
+            assert preview["added"] == expected, preview
+            job = request("apply", plan_id=preview["plan_id"])["job"]
+            deadline = time.monotonic() + 20
+            while job["state"] == "running":
+                assert time.monotonic() < deadline, job
+                time.sleep(0.05)
+                job = request("status", job_id=job["job_id"])["job"]
+            assert (job["state"], job["created_memories"]) == ("complete", expected), job
+
+        # Existing clients send no IDs. Discovery alone cannot extend their grants.
+        confirm(request("preview", **selection), 6)
+        project_only = request("preview", **selection, root_ids=[choices[str(project)]])
+        assert (project_only["added"], project_only["already_imported"]) == (2, 0)
+        selection["root_ids"] = [choices[str(root)], choices[str(project)]]
+        preview = request("preview", **selection)
+        assert preview["already_imported"] == 6
+        confirm(preview, 2)
+        status, result = browser.call("list", personal_list(source="workbuddy"))
+        assert status == 200 and result["count"] == 8, result
+        assert {memory_content(item) for item in result["items"]} == {
+            "用户最喜欢的小动物是猫咪。", "偏好简短的答复。", "用户从事软件开发。",
+            "喜欢喝绿茶。", "使用 Python。", "用中文回答。",
+            "本项目使用 FastAPI。", "今天完成了登录模块联调。",
+        }
+        archive.write_text(profile.replace("Version: 0", "Version: 1"), encoding="utf-8")
+        repeat = request("preview", **selection)
+        assert (repeat["added"], repeat["already_imported"]) == (0, 8), repeat
+        selection["root_ids"] = [choices[str(other)]]
+        confirm(request("preview", **selection), 1)
+        selection["root_ids"] = [choices[str(root)], choices[str(other)]]
+        combined = request("preview", **selection)
+        assert (combined["added"], combined["already_imported"]) == (0, 7), combined
+
+
 def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monkeypatch):
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:
@@ -652,6 +943,29 @@ def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monk
                 (3, "main", "assistant", "Got it.", 3.0),
             ])
 
+    _check_session_import(tmp_path, "hermes", "work", work / "state.db")
+
+
+def test_http_portal_imports_shared_dsh_sessions_from_web(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    root = tmp_path / "JIUWEN_DSH_HOME"
+    for profile in ("desktop", "web"):
+        (root / "profiles" / profile).mkdir(parents=True)
+    session = root / "sessions" / "project" / "session-one" / "session.v4.jsonl.zstd"
+    session.parent.mkdir(parents=True)
+    events = [
+        {"type": "user/message", "data": {"text": "I prefer tea.", "source": "user"}},
+        {"type": "assistant/message", "data": {"text": "Got it."}},
+        {"type": "turn/end"},
+    ]
+    raw = "\n".join(json.dumps(event) for event in events)
+    session.write_bytes(zstandard.ZstdCompressor().compress(raw.encode()))
+    _check_session_import(tmp_path, "dsh", "web", root)
+
+
+def _check_session_import(tmp_path, host, variant, source_path):
     prompts = []
     produce_memory = False
 
@@ -679,19 +993,23 @@ def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monk
 
     config = tmp_path / "portal.yml"
     with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
-        config.write_text(yaml.safe_dump({"memory_api": {
+        # Restarting the DSH Portal must retain both the ledger and the imported output.
+        memory = document_config(tmp_path / "documents") if host == "dsh" else {}
+        memory.setdefault("globals", {})["memory_consolidation"] = {"enabled": False}
+        memory.update({
             "llm": {"default": {"target": "openai", "params": {
                 "llm_base_url": f"http://127.0.0.1:{model.server_port}/v1",
-                "llm_model": "hermes-test", "llm_api_key": "local-test",
+                "llm_model": "session-test", "llm_api_key": "local-test",
             }}},
             "extractor": {"default": {"target": "agent_llm", "params": {"llm": "default"}}},
-        }}), encoding="utf-8")
+        })
+        config.write_text(yaml.safe_dump({"memory_api": memory}), encoding="utf-8")
         worker = Thread(target=model.serve_forever, daemon=True)
         worker.start()
         try:
             with running_http_portal(config) as browser:
-                card = browser.perform("scan")[("hermes", "work")]
-                card = browser.perform("connect", target=card["target"])[("hermes", "work")]
+                card = browser.perform("scan")[host, variant]
+                card = browser.perform("connect", target=card["target"])[host, variant]
                 install_id = card["target"]
 
                 def request(action, **payload):
@@ -711,7 +1029,7 @@ def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monk
                     return job
 
                 options = request("options")
-                assert options["roots"] == [str(work / "state.db")]
+                assert options["roots"] == [str(source_path)]
                 assert options["types"] == ["session_turn"]
                 selection = {"source_id": options["source_id"], "types": ["session_turn"]}
                 preview = request("preview", **selection)
@@ -738,11 +1056,19 @@ def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monk
                 assert any("I prefer tea." in prompt for prompt in prompts)
                 assert all("Default profile conversation" not in prompt for prompt in prompts)
                 assert all("Orphan reply" not in prompt for prompt in prompts)
-                status, memories = browser.call("list", personal_list(source="hermes"))
+                status, memories = browser.call("list", personal_list(source=host))
                 assert status == 200, memories
                 assert [memory_content(item) for item in memories["items"]] == [
                     "The user prefers tea."
                 ]
+                if host == "dsh":
+                    desktop = browser.perform("scan")["dsh", "desktop"]
+                    cards = browser.perform("connect", target=desktop["target"])
+                    desktop = cards["dsh", "desktop"]
+                    assert desktop["target"] != install_id
+                    assert desktop["import_target"] == install_id
+                    assert cards["dsh", "web"]["target"] == install_id
+                    assert browser.agents()["import_jobs"][install_id]["job_id"] == job["job_id"]
                 repeat = request("preview", **selection)
                 assert (repeat["added"], repeat["already_imported"]) == (0, 1), repeat
 
@@ -756,11 +1082,45 @@ def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monk
                     "complete", 0, 1,
                 ), job
                 assert len(prompts) == calls_before + 1
-                status, memories = browser.call("list", personal_list(source="hermes"))
+                status, memories = browser.call("list", personal_list(source=host))
                 assert status == 200, memories
                 assert [memory_content(item) for item in memories["items"]] == [
                     "The user prefers tea."
                 ]
+                port = urlsplit(browser.base).port
+            if host == "dsh":
+                # The last persisted scan predates the manual Desktop connection.
+                patch_file = source_path / "profiles" / "web" / "cordis.patch.yml"
+                patch = yaml.safe_load(patch_file.read_bytes())
+                env = patch[0]["insert"][0]["config"]["env"]
+                state = MemoryHome(Path(env["JIUWEN_MEMORY_HTTP_STATE"]))
+                web_ref = {"config_root": str(source_path), "profile": "web"}
+                save_snapshot(state, {
+                    "at": time.time_ns(), "instances": [{"host": "dsh", "instance": web_ref}],
+                })
+                log_path = tmp_path / "restart.log"
+                with running_http_portal(config, port=port, log_path=log_path) as app:
+                    clients = app.agents()["clients"]
+                    desk = next(c for c in clients if c["variant"] == "desktop")
+                    assert not desk["found"] and desk["status"] == "connected"
+                    code, options = app.call("agent_import", {
+                        "action": "options", "install_id": desk["target"],
+                    })
+                    assert code == 200 and options["import_target"] == install_id
+                    assert options["types"] == ["session_turn"]
+                    assert options["source_id"] == selection["source_id"]
+                    assert options["job"]["job_id"] == job["job_id"]
+                    code, repeated = app.call("agent_import", {
+                        "action": "preview", "install_id": options["import_target"], **selection,
+                    })
+                    assert code == 200 and repeated["already_imported"] == 1, repeated
+                    remaining = app.perform("disconnect", target=desk["target"])
+                    assert remaining["dsh", "web"]["status"] == "connected"
+                    code, result = app.call("agent_import", {
+                        "action": "options", "install_id": install_id,
+                    })
+                    assert code == 200 and result["types"] == ["session_turn"]
+                    assert result["job"]["job_id"] == job["job_id"]
         finally:
             model.shutdown()
             worker.join()
@@ -1181,8 +1541,6 @@ def test_bound_swarm_capture_reaches_project_documents_and_portal(
 
 
 def test_operator_portal_can_bind_an_installation_without_elevating_its_role(service):
-    from jiuwen_memory_entry.local.install import Installation, _write_record
-
     home, discovery = service
     actor = Scope(org="local", user="workswarm-owner")
     target = Installation(
@@ -1239,6 +1597,113 @@ def test_operator_portal_can_bind_an_installation_without_elevating_its_role(ser
     finally:
         store.close()
     assert browser.call("list", personal_list())[0] == 403
+
+
+def test_targeted_operator_task_memory_is_project_bound(task_memory_scenario):
+    scenario = task_memory_scenario
+    target = _target_browser(scenario, write_target=False)
+
+    status, catalog = target.call("task_memory_catalog", {})
+    assert status == 200, catalog
+    tasks = catalog.get("tasks")
+    assert isinstance(tasks, dict)
+    assert tasks.get("count") == 1
+    items = tasks.get("items")
+    assert isinstance(items, list)
+    assert {item.get("space") for item in items} == {"alpha"}
+
+    status, search = target.call(
+        "task_memory_catalog",
+        {"query": scenario.bravo.marker, "search_records": True},
+    )
+    assert status == 200, search
+    hits = search.get("record_hits")
+    assert isinstance(hits, dict)
+    assert hits.get("count") == 0
+    assert target.call(
+        "task_memory_records",
+        {"task_id": scenario.bravo.task_id, "space": scenario.bravo.name},
+    )[0] == 403
+
+    status, records = target.call(
+        "task_memory_records", {"task_id": scenario.alpha.task_id},
+    )
+    assert status == 200, records
+    assert records.get("memory_count") == 1
+    record_items = records.get("items")
+    assert isinstance(record_items, list) and record_items
+    record_key = record_items[0].get("record_key")
+    assert isinstance(record_key, str)
+    status, detail = target.call(
+        "task_memory_record",
+        {"task_id": scenario.alpha.task_id, "record_key": record_key},
+    )
+    assert status == 200, detail
+    assert scenario.alpha.marker in detail.get("content", "")
+
+    _update_record(scenario.home, scenario.alpha.install, project="bravo")
+    assert target.call("task_memory_catalog", {})[0] == 403
+
+
+def test_standalone_operator_task_memory_aggregates_projects(task_memory_scenario):
+    scenario = task_memory_scenario
+    standalone = Browser(f"http://127.0.0.1:{scenario.discovery.port}")
+    standalone.bootstrap(operator_url(scenario.home))
+
+    status, aggregate = standalone.call("task_memory_catalog", {})
+    assert status == 200, aggregate
+    tasks = aggregate.get("tasks")
+    assert isinstance(tasks, dict)
+    assert tasks.get("count") == 2
+    items = tasks.get("items")
+    assert isinstance(items, list)
+    assert {item.get("space") for item in items} == {"alpha", "bravo"}
+
+    status, search = standalone.call(
+        "task_memory_catalog",
+        {"query": scenario.bravo.marker, "search_records": True},
+    )
+    assert status == 200, search
+    hits = search.get("record_hits")
+    assert isinstance(hits, dict)
+    assert hits.get("count") == 1
+    hit_items = hits.get("items")
+    assert isinstance(hit_items, list) and hit_items
+    record_key = hit_items[0].get("record_key")
+    assert isinstance(record_key, str)
+
+    target = _target_browser(scenario)
+    assert target.call(
+        "task_memory_record",
+        {
+            "task_id": scenario.bravo.task_id,
+            "space": scenario.bravo.name,
+            "record_key": record_key,
+        },
+    )[0] == 403
+
+
+def test_targeted_operator_task_memory_requires_live_install(task_memory_scenario):
+    scenario = task_memory_scenario
+    target = _target_browser(scenario)
+
+    store = LocalTokenStore(str(scenario.home.data_dir / "tokens.db"))
+    try:
+        store.revoke(scenario.alpha.install.install_id)
+    finally:
+        store.close()
+    assert target.call("task_memory_catalog", {})[0] == 403
+
+    step_token(scenario.home, scenario.alpha.install)
+    assert target.call("task_memory_catalog", {})[0] == 200
+
+
+def test_targeted_operator_task_memory_rejects_disconnected_install(task_memory_scenario):
+    scenario = task_memory_scenario
+    target = _target_browser(scenario)
+
+    disconnect(scenario.home, scenario.alpha.install.install_id)
+    _wait_for_browser_status(target, 403)
 
 
 def test_operator_connects_dsh_web_added_after_default_cli_install(service, tmp_path, capsys):
@@ -1334,3 +1799,281 @@ def test_operator_and_background_scan_use_native_homes(service, tmp_path, monkey
     for key, path in expected.items():
         assert cards[key]["status"] == "connected", key
         assert cards[key]["target"] in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("host, edition", [("codex", ""), ("workbuddy", "community")])
+def test_operator_portal_imports_history_into_the_bound_installation(
+    service, tmp_path, host, edition,
+):
+    home, discovery = service
+    target = Installation(
+        "jiuwenswarm-import-target",
+        "jiuwenswarm",
+        "jiuwenswarm-import-target",
+        Scope(org="local", user="workswarm-import-owner"),
+        "default",
+        state=STATE_CONNECTED,
+    )
+    _write_record(home, target)
+    step_token(home, target)
+
+    if host == "workbuddy":
+        root = tmp_path / "JIUWEN_WORKBUDDY_HOME"
+        root.mkdir()
+        (root / "MEMORY.md").write_text("- Unselected user fact", encoding="utf-8")
+        source = tmp_path / "workbuddy-project" / ".workbuddy" / "memory" / "MEMORY.md"
+        source.parent.mkdir(parents=True)
+    else:
+        root = tmp_path / "JIUWEN_CODEX_HOME"
+        (root / "memories").mkdir(parents=True)
+        (root / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+        source = root / "memories" / "facts.md"
+    marker = f"local operator import {uuid4()}"
+    source.write_text(f"# Facts\n\n- {marker}\n", encoding="utf-8")
+    give_test_clients_membership(home, discovery, reader=target.actor)
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(
+        operator_url(home, target_install_id=target.install_id, agent="jiuwenswarm")
+    )
+    state = browser.agents()
+    assert state["availability"] == "ready"
+    assert state["history_import"] is True
+
+    cards = browser.perform("scan")
+    cards = browser.perform("connect", target=cards[host, edition]["target"])
+    assert cards[host, edition]["status"] == "connected"
+    source_id = cards[host, edition]["target"]
+
+    def import_request(action, **fields):
+        status, result = browser.call(
+            "agent_import", {"action": action, "install_id": source_id, **fields}
+        )
+        assert status == 200, result
+        return result
+
+    options = import_request("options")
+    assert options["roots"] == [str(root)]
+    assert "fact" in options["types"]
+    selection = {}
+    if host == "workbuddy":
+        project, = [choice for choice in options["root_choices"] if choice["project"]]
+        assert project["path"] == str(source.parent)
+        selection["root_ids"] = [project["id"]]
+    preview = import_request(
+        "preview", source_id=options["source_id"], types=["fact"], **selection,
+    )
+    assert preview["added"] == 1, preview
+    job = import_request("apply", plan_id=preview["plan_id"])["job"]
+    deadline = time.monotonic() + 20
+    while job["state"] == "running":
+        assert time.monotonic() < deadline, job
+        time.sleep(0.05)
+        job = import_request("status", job_id=job["job_id"])["job"]
+    assert (job["state"], job["added"], job["unprocessed"]) == ("complete", 1, 0), job
+
+    status, page = browser.call("list", personal_list(source=host))
+    assert status == 200, page
+    assert page["count"] == 1, page
+    item = page["items"][0]
+    assert marker in memory_content(item)
+    assert item["scope"] == {
+        "org": "local",
+        "space": "default",
+        "user": target.actor.user,
+        "agent": "jiuwenswarm",
+        "session": "",
+    }
+    assert item["system_metadata"]["source_app"] == host
+    assert marker in source.read_text(encoding="utf-8")
+
+    standalone = Browser(f"http://127.0.0.1:{discovery.port}")
+    standalone.bootstrap(operator_url(home))
+    assert not standalone.agents().get("history_import")
+    status, denied = standalone.call(
+        "agent_import", {"action": "options", "install_id": source_id}
+    )
+    assert status == 403, denied
+
+    _write_record(home, dataclasses.replace(target, state="disconnected"))
+    state = browser.agents()
+    assert state["availability"] == "ready"
+    assert "history_import" not in state
+
+
+def test_operator_import_preserves_cli_sync_policy(service, tmp_path):
+    home, discovery = service
+    target = Installation(
+        "jiuwenswarm-policy-target", "jiuwenswarm", "jiuwenswarm-policy-target",
+        Scope(org="local", user="policy-owner"), "default", state=STATE_CONNECTED,
+    )
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    (codex / "memories").mkdir(parents=True)
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    (codex / "memories" / "facts.md").write_text("# Facts\n\n- policy test\n", encoding="utf-8")
+    _write_record(home, target)
+    step_token(home, target)
+    give_test_clients_membership(home, discovery, reader=target.actor)
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(
+        operator_url(home, target_install_id=target.install_id, agent="jiuwenswarm")
+    )
+    cards = browser.perform("scan")
+    cards = browser.perform("connect", target=cards["codex", ""]["target"])
+    source_id = cards["codex", ""]["target"]
+    cli_grant = dataclasses.replace(
+        new_grant([str(codex)], types={"fact"}, target_space="default"),
+        interval=3600, mirror_deletes=True,
+    )
+    source = _load_install(home, source_id)
+    _update_record(home, source, sync=cli_grant.as_dict())
+    options = browser.call(
+        "agent_import", {"action": "options", "install_id": source_id},
+    )[1]
+    preview = browser.call("agent_import", {
+        "action": "preview", "install_id": source_id,
+        "source_id": options["source_id"], "types": ["fact"],
+    })[1]
+    job = browser.call("agent_import", {
+        "action": "apply", "install_id": source_id, "plan_id": preview["plan_id"],
+    })[1]["job"]
+    deadline = time.monotonic() + 20
+    while job["state"] == "running":
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+        job = browser.call("agent_import", {
+            "action": "status", "install_id": source_id, "job_id": job["job_id"],
+        })[1]["job"]
+    assert (job["state"], job["added"], job["unprocessed"]) == ("complete", 1, 0), job
+    assert _load_install(home, source_id).sync == cli_grant.as_dict()
+
+
+def test_operator_import_uses_saved_host_directory_after_service_start(
+    service, tmp_path, monkeypatch,
+):
+    home, discovery = service
+    target = Installation(
+        "jiuwenswarm-late-target", "jiuwenswarm", "jiuwenswarm-late-target",
+        Scope(org="local", user="late-owner"), "default", state=STATE_CONNECTED,
+    )
+    _write_record(home, target)
+    step_token(home, target)
+    codex = tmp_path / "late-codex"
+    (codex / "memories").mkdir(parents=True)
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    (codex / "memories" / "facts.md").write_text("# Facts\n\n- late root\n", encoding="utf-8")
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(codex))
+    dsh = tmp_path / "late-dsh"
+    for profile in ("desktop", "web"):
+        (dsh / "profiles" / profile).mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(dsh))
+    give_test_clients_membership(home, discovery, reader=target.actor)
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(
+        operator_url(home, target_install_id=target.install_id, agent="jiuwenswarm")
+    )
+    cards = browser.perform("scan")
+    cards = browser.perform("connect", target=cards["codex", ""]["target"])
+    source_id = cards["codex", ""]["target"]
+    status, options = browser.call(
+        "agent_import", {"action": "options", "install_id": source_id},
+    )
+    assert status == 200
+    assert options["roots"] == [str(codex)]
+    assert "fact" in options["types"]
+
+    cards = browser.perform("connect", target=cards["dsh", "web"]["target"])
+    web_id = cards["dsh", "web"]["target"]
+    status, options = browser.call("agent_import", {"action": "options", "install_id": web_id})
+    assert status == 200, options
+    assert options["roots"] == [str(dsh)]
+    assert options["types"] == ["session_turn"]
+    assert options["import_target"] == web_id
+
+    desktop = cards["dsh", "desktop"]
+    cards = browser.perform("connect", target=desktop["target"])
+    desk_id = cards["dsh", "desktop"]["target"]
+    assert desk_id != web_id
+    status, shared = browser.call("agent_import", {"action": "options", "install_id": desk_id})
+    assert status == 200, shared
+    status, web = browser.call("agent_import", {"action": "options", "install_id": web_id})
+    assert status == 200 and web == shared
+    assert shared["import_target"] == cards["dsh", "web"].get("import_target", web_id)
+    assert shared["types"] == ["session_turn"]
+
+    # Revocation can precede cleanup of the connected installation record.
+    former = shared["import_target"]
+    remaining = web_id if former == desk_id else desk_id
+    with closing(LocalTokenStore(str(home.data_dir / "tokens.db"))) as store:
+        store.revoke(former)
+    status, current = browser.call("agent_import", {"action": "options", "install_id": remaining})
+    assert status == 200 and current["import_target"] == remaining, current
+    assert current["types"] == ["session_turn"] and current["roots"] == [str(dsh)]
+    assert current["source_id"] != shared["source_id"]
+    assert browser.call("agent_import", {"action": "options", "install_id": former})[0] == 404
+
+
+def test_operator_import_grants_are_partitioned_by_target(service, tmp_path):
+    home, discovery = service
+    targets = (
+        Installation(
+            "jiuwenswarm-import-a", "jiuwenswarm", "jiuwenswarm-import-a",
+            Scope(org="local", user="import-a"), "default", state=STATE_CONNECTED,
+        ),
+        Installation(
+            "jiuwenswarm-import-b", "jiuwenswarm", "jiuwenswarm-import-b",
+            Scope(org="local", user="import-b"), "default", state=STATE_CONNECTED,
+        ),
+    )
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    (codex / "memories").mkdir(parents=True)
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    (codex / "memories" / "facts.md").write_text("# Facts\n\n- partitioned\n", encoding="utf-8")
+    for target in targets:
+        _write_record(home, target)
+        step_token(home, target)
+        give_test_clients_membership(home, discovery, reader=target.actor)
+
+    def portal(target):
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(
+            operator_url(home, target_install_id=target.install_id, agent=target.actor.user)
+        )
+        return browser
+
+    first = portal(targets[0])
+    cards = first.perform("scan")
+    cards = first.perform("connect", target=cards["codex", ""]["target"])
+    source_id = cards["codex", ""]["target"]
+    options = first.call(
+        "agent_import", {"action": "options", "install_id": source_id},
+    )[1]
+    preview = first.call("agent_import", {
+        "action": "preview", "install_id": source_id,
+        "source_id": options["source_id"], "types": ["fact"],
+    })[1]
+    job = first.call("agent_import", {
+        "action": "apply", "install_id": source_id, "plan_id": preview["plan_id"],
+    })[1]["job"]
+    deadline = time.monotonic() + 20
+    while job["state"] == "running":
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+        job = first.call("agent_import", {
+            "action": "status", "install_id": source_id, "job_id": job["job_id"],
+        })[1]["job"]
+    assert job["state"] == "complete"
+
+    second = portal(targets[1])
+    second_preview = second.call("agent_import", {
+        "action": "preview", "install_id": source_id,
+        "source_id": options["source_id"], "types": ["fact"],
+    })[1]
+    assert second_preview["added"] == 1
+    first_again = first.call("agent_import", {
+        "action": "preview", "install_id": source_id,
+        "source_id": options["source_id"], "types": ["fact"],
+    })[1]
+    assert first_again["already_imported"] == 1
