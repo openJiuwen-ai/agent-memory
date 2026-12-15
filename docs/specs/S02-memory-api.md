@@ -2349,7 +2349,11 @@ API 返回终端。普通 HTTP `/v1`、CLI 与 MCP 机器工具不注册这些�
 
 ## 群体文档入口
 
-`add` 与 `add_async` 通过 `system_metadata["sources"]` 接收瞬态来源对象数组。每段含 `id`、`role`（`user`、`agent` 或 `assistant`）和 `text`。带来源的调用使用空 `content`。来源与 `coords` 在入口校验，来源正文不存入条目。签名及 HTTP 顶层字段沿用原接口。
+`add` 与 `add_async` 通过 `system_metadata["sources"]` 接收瞬态来源对象数组。每段含 `id`、`role`（`user`、`agent` 或 `assistant`）和 `text`。带来源的调用使用空 `content`。来源与 `coords` 在入口校验，自动抽取的原始来源正文不直接存入条目。签名及 HTTP 顶层字段沿用原接口。
+
+默认群体来源仍使用 `infer=True` 抽取。显式日记允许 `system_metadata={"infer": false, "record_kind": "daily", "sources": [...]}`，仅接受一段不带 selection 的来源，role 仍为 user/agent/assistant。该路径不调用抽取模型，按来源观察日期为原文加 `[YYYY-MM-DD]` 锚点；无发生时间时取部署本地日期，锚点与日记文件日期落在同一日历日，不将计划改写为完成，不推测事件日期；显式 event_time 仍独立透传。必须具备宿主绑定项目及全部绑定维度的当前成员权；落点固定 project/daily_memory、不可分享，仍复用作者标记、去重和文档/索引写入。record_kind 是瞬态控制字段，不写入条目；其他值、infer=True 混用及自行注入 memory_class 均拒绝。
+
+返回仍为实际写入的 MemoryUnit 数组；空数组可以表示无候选或全部去重，不等于异常。Swarm 适配工具 team_memory_write 返回 success、written（实际返回条目数）与 status（written/no_new_memory）；no_new_memory 不保证某条目标事实已经存在，也不能作为新增成功的证据。审计及日志分别记录 sources、accepted、written、deduplicated 和成员/落点跳过计数。
 
 可信宿主为群体调用绑定项目、团队和 Group。写入可在 `system_metadata["coords"]` 请求子集，检索可用 `Context.extensions["coords"]` 收窄。显式跨空间检索继续使用 `extensions.spaces`，该键与群体调用互斥。
 
