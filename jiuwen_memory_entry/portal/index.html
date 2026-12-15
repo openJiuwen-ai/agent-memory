@@ -109,7 +109,7 @@
     .status-tabs button { min-height:26px; border:0; background:transparent; padding:2px 0; color:#666; }
     .status-tabs button[aria-pressed=true] { color:#191919; font-weight:600; }
     .status-tabs button + button::before { content:""; height:1em; width:1px; margin:0 8px 0 4px; background:#dedede; }
-    .list-tools { position:relative; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin:20px 0 26px; }
+    .list-tools { position:relative; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin:20px 0 26px; scroll-margin-top:20px; }
     .list-caption { font-size:12px; color:#666; margin-bottom:10px; }
     .list-count { padding:1px 8px; background:#eee; border-radius:3px; color:#333; font-size:12px; }
     .list-controls,.list-status { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
@@ -732,7 +732,7 @@ ul.portrait-object-list li::before {
     <p id="search-explanation" class="search-explanation" data-i18n="searchExplanation">输入问题后检索。来源筛选在结果数量限制之前生效。</p>
       <div><div><div class="list-caption" id="search-count" data-i18n="searchNotStarted">尚未开始检索</div><div id="search-list" class="memory-list"><div class="empty"><strong data-i18n="startWithQuestion">从一个问题开始</strong><span data-i18n="startWithQuestionHint">输入关键词或自然语言，验证当前实例的记忆检索。</span></div></div></div></div>
     </div><div id="browse-results">
-      <div class="list-tools" id="memory-toolbar">
+      <div class="list-tools" id="memory-toolbar" tabindex="-1">
         <div class="list-status">
           <div id="status-shortcuts" class="status-tabs" role="group" aria-label="快捷状态筛选" data-i18n-label="quickStatusFilters">
             <button type="button" data-status="*" aria-pressed="false" data-i18n="all">全部</button>
@@ -742,6 +742,10 @@ ul.portrait-object-list li::before {
             <button type="button" data-status="forgotten" aria-pressed="false" data-i18n="forgotten">已遗忘</button>
           </div>
           <span id="memory-count" class="list-count" role="status" data-i18n="loadingMemories">正在加载记忆…</span>
+          <div id="page-update" class="row small muted" hidden>
+            <span role="status" data-i18n="listUpdated">记忆列表已更新</span>
+            <button id="page-start" class="link" type="button" data-i18n="viewFromStart">从头查看</button>
+          </div>
         </div>
         <div class="list-controls">
           <label class="row small"><input id="select-page" type="checkbox"><span data-i18n="selectPage">选择本页</span></label>
@@ -769,7 +773,10 @@ ul.portrait-object-list li::before {
       </div>
       <div id="batch-bar" class="batch-bar" role="region" aria-label="所选记忆操作" hidden data-i18n-label="selectedMemoryActions"><strong id="batch-count"></strong><button id="copy-selected" type="button" data-i18n="copySelected">复制所选</button><button id="export-selected" type="button" data-i18n="exportMarkdown">导出 Markdown</button><button id="export-json" type="button" data-i18n="exportJson">导出 JSON</button><button id="forget-selected" type="button" class="danger" data-i18n="forgetSelected">遗忘所选</button><button id="clear-selection" type="button" class="quiet" data-i18n="clearSelection">取消选择</button></div>
       <div id="memory-list" class="memory-list" aria-label="记忆列表" data-i18n-label="memoryList"></div>
-      <div id="memory-pager" class="pager" hidden><div class="row page-size-group"><label for="page-size" style="margin:0" data-i18n="perPage">每页</label><select id="page-size"><option value="20" data-i18n="pageSize20">20 条</option><option value="50" data-i18n="pageSize50">50 条</option><option value="100" data-i18n="pageSize100">100 条</option></select></div><div class="row"><button id="previous" type="button" disabled data-i18n="previousPage">上一页</button><span id="page-info"></span><button id="next" type="button" disabled data-i18n="nextPage">下一页</button></div></div>
+      <div id="memory-pager" class="pager" hidden>
+        <div class="row page-size-group"><label for="page-size" style="margin:0" data-i18n="perPage">每页</label><select id="page-size"><option value="20" data-i18n="pageSize20">20 条</option><option value="50" data-i18n="pageSize50">50 条</option><option value="100" data-i18n="pageSize100">100 条</option></select></div>
+        <div class="row"><button id="previous" type="button" disabled data-i18n="previousPage">上一页</button><span id="page-info" aria-live="polite"></span><button id="next" type="button" disabled data-i18n="nextPage">下一页</button></div>
+      </div>
     </div></section>
 <section id="tasks" role="tabpanel" aria-labelledby="tab-tasks" hidden></section>
 <section id="agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
@@ -1435,10 +1442,11 @@ const messages = {
   filterCount: [n => `· ${n} 项筛选`, n => `· ${n} ${n === 1 ? 'filter' : 'filters'}`],
   listLoadFailed: ["加载失败", "Loading failed"],
   listUnavailable: ["无法加载记忆", "Could not load memories"],
-  reloadFirstPage: ["记忆在翻页期间发生变化，请重新加载第一页。", "Memories changed while paging. Reload the first page."],
+  listUpdated: ["记忆列表已更新", "Memory list updated"],
+  viewFromStart: ["从头查看", "View from start"],
+  listChanging: ["暂时无法获取完整的记忆列表，请重新加载。", "The complete memory list is temporarily unavailable. Reload to try again."],
   reload: ["重新加载", "Reload"],
   detailAfterList: ["列表加载成功后可查看详情", "Details are available once the list loads"],
-  listLoadError: [error => `无法加载记忆：${error}`, error => `Could not load memories: ${error}`],
   overviewLoadError: [error => `无法读取概览：${error}`, error => `Could not load the overview: ${error}`],
   overviewLoadFailed: ["数据读取失败，请刷新重试。", "Could not load the data. Refresh and try again."],
 
@@ -2202,23 +2210,38 @@ async function selectMemory(item,kind){
     emptyState(root,msg('detailFailed'),errorText(e),retry);
   }
 }
-async function loadMemories(reset=false){
+function memoryPageRequest(direction){
+  if(!direction)return {offset:0,snapshot:null};
+  if(isBoundExperience()){
+    return {offset:direction==='after'?offset+pageSize:Math.max(0,offset-pageSize)};
+  }
+  const edge=direction==='after'?rows.memories.at(-1):rows.memories[0];
+  const {scope,unit_id}=JSON.parse(edge.ref);
+  const key=[scope.org,scope.space,scope.user,scope.agent,scope.session,unit_id];
+  return {offset:0,page_anchor:{[direction]:key}};
+}
+async function loadMemories(reset=false,direction=null){
   $('dreaming-results').hidden=true;
   $('dreaming-changes').setAttribute('aria-expanded','false');
   const sequence=++memoryRequest;memoryLoading=true;$('memory-list').inert=true;$('memory-list').setAttribute('aria-busy','true');checked.clear();updateSelection();closeDetail();
   for(const b of document.querySelectorAll('[data-status]')){const active=b.dataset.status===$('lifecycle').value;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));}
   syncTopicShortcut();if(reset){offset=0;snapshot=null;}notifyMemoryView();
+  $('page-update').hidden=true;
   setText($('memory-count'),msg('loadingMemories'));$('previous').disabled=true;$('next').disabled=true;
   try{
     const {memoryClasses,memoryType}=topicPresets[memoryTopics[memoryView]];
+    const page=memoryPageRequest(direction);
     const data=await listMemories({
-      offset,limit:pageSize,lifecycle:selectionValue('lifecycle'),source:selectionValue('source'),
+      ...page,limit:pageSize,lifecycle:selectionValue('lifecycle'),source:selectionValue('source'),
       agent:selectionValue('agent'),project:selectionValue('project'),tier:selectionValue('tier'),
-      memory_class:memoryClasses??selectionValue('memory-class'),query:$('memory-filter').value.trim(),snapshot,
+      memory_class:memoryClasses??selectionValue('memory-class'),query:$('memory-filter').value.trim(),
       ...(memoryType?{memory_type:memoryType}:{}),
     });
     if(sequence!==memoryRequest)return;
     if(isBoundExperience())fillOptions('experience-category',(data.categories||[]).map(v=>[v,v]),msg('allClasses'));
+    offset=data.offset??page.offset;
+    $('page-update').hidden=!page.page_anchor||snapshot===data.snapshot||!data.count;
+    $('page-start').hidden=offset===0;
     total=data.count;snapshot=data.snapshot;checked.clear();cards('memory-list',data.items);
     const sourceOptions=(data.sources||[]).map(v=>[sourceOptionValue(v),v||msg('sourceUnknown')]);
     fillOptions('source',sourceOptions,msg('allApps'));
@@ -2232,23 +2255,28 @@ async function loadMemories(reset=false){
       const label=classLabels.get(v);
       return [v,label?joinText([label,v],' · '):v||msg('uncategorized')];
     }),msg('allClasses'));
-    setText($('memory-count'),msg('memoryCount',total));$('memory-pager').hidden=!total;$('page-info').textContent=`${total?offset+1:0}–${Math.min(offset+pageSize,total)} / ${total}`;
-    $('previous').disabled=offset===0;$('next').disabled=offset+pageSize>=total;
+    const end=offset+data.items.length;
+    setText($('memory-count'),msg('memoryCount',total));$('memory-pager').hidden=!total;$('page-info').textContent=`${total?offset+1:0}–${end} / ${total}`;
+    $('previous').disabled=offset===0;$('next').disabled=end>=total;
     const filterIds=['source','agent','project'];
     if(isBoundExperience())filterIds.push('experience-category');
     if(memoryView==='memories')filterIds.push('tier','memory-class');
     const activeFilters=filterIds.filter(id=>selectionValue(id)!==null).length+($('lifecycle').value!=='*'?1:0);
     setText($('filter-count'),activeFilters?msg('filterCount',activeFilters):'');
     syncTopicShortcut();updateSelection();
+    if(direction&&isMemoryView(activeTab)&&searchMode==='text'){
+      $('memory-toolbar').focus({preventScroll:true});
+      $('memory-toolbar').scrollIntoView?.({block:'start'});
+    }
     return true;
   }catch(e){
     if(sequence!==memoryRequest)return false;
     setText($('memory-count'),msg('listLoadFailed'));
     $('memory-pager').hidden=true;
     rows.memories=[];
-    emptyState($('memory-list'),msg('listUnavailable'),e.status===409?msg('reloadFirstPage'):errorText(e),button(msg('reload'),()=>loadMemories(true)));
+    const conflict=e.status===409&&e.code==='ConflictError';
+    emptyState($('memory-list'),msg('listUnavailable'),conflict?msg('listChanging'):errorText(e),button(msg('reload'),()=>loadMemories(true)));
     $('memory-detail').replaceChildren(node('div',msg('detailAfterList'),'detail-empty'));
-    notice(msg('listLoadError',errorText(e)),true);
     return false;
   }
   finally{if(sequence===memoryRequest){memoryLoading=false;$('memory-list').inert=false;$('memory-list').setAttribute('aria-busy','false');updateSelection();}}
@@ -3416,7 +3444,9 @@ $('mode-text').onclick=()=>setSearchMode('text');$('mode-semantic').onclick=()=>
 $('refresh').onclick=()=>{notice('');if(memoryView==='video'){notifyMemoryView();return;}return loadMemories(true);};for(const id of ['source','agent','project','tier','memory-class','lifecycle'])$(id).onchange=()=>{clearTimeout(filterTimer);notice('');loadMemories(true);};
 $('memory-filter').oninput=()=>{clearTimeout(filterTimer);if(memoryView==='video'){filterTimer=setTimeout(()=>notifyMemoryView(),250);return;}if(searchMode==='text')filterTimer=setTimeout(()=>loadMemories(true),250);else{++searchRequest;$('search-submit').disabled=false;setText($('search-count'),msg('queryChanged'));$('search-list').replaceChildren();closeDetail();}};
 $('reset-filters').onclick=async()=>{clearTimeout(filterTimer);for(const id of ['source','agent','project','tier','memory-class'])$(id).value='*';$('experience-category').value='*';$('lifecycle').value='active';$('memory-filter').value='';notice('');if(memoryView==='video'){notifyMemoryView();return;}await loadMemories(true);};
-$('previous').onclick=()=>{offset=Math.max(0,offset-pageSize);return loadMemories();};$('next').onclick=()=>{offset+=pageSize;return loadMemories();};
+$('previous').onclick=()=>loadMemories(false,'before');
+$('next').onclick=()=>loadMemories(false,'after');
+$('page-start').onclick=()=>loadMemories(true);
 $('open-add').onclick=openAdd;$('close-sources').onclick=()=>$('sources-dialog').close();
 $('close-memory-guide').onclick=()=>$('memory-guide').close();
 for(const id of ['close-memory-dialog','cancel-memory-dialog'])$(id).onclick=()=>{if(!mutationBusy)$('memory-dialog').close();};
