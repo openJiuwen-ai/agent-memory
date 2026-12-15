@@ -200,3 +200,20 @@ def test_run_coro_sync_bridges_active_loop_keeping_context_and_errors() -> None:
 
     assert asyncio.run(caller()) == "trace", "桥接线程须继承调用方 ContextVar，异常原样回传"
 
+
+def test_run_coro_sync_rejects_bridging_from_managed_loop_thread() -> None:
+    """自有 loop 线程内桥接会卡死依赖该 loop 的协程——必须 fail fast。"""
+
+    async def inner() -> None:
+        await asyncio.sleep(0)
+
+    async def caller() -> str:
+        run_coro_sync(inner())
+        return "bridged"
+
+    runner = LoopRunner(thread_name="agent-memory-loop-reject")
+    try:
+        with pytest.raises(RuntimeError, match="LoopRunner loop thread"):
+            runner.run(caller(), timeout=10)
+    finally:
+        runner.close()

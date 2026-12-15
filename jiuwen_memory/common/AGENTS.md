@@ -126,7 +126,9 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
   loop 时同线程走 `asyncio.run`（零额外线程）；活动 loop 时复制调用方 `contextvars`
   上下文，在独立守护线程建一次性 loop 执行，调用线程阻塞等待，异常原样回传。不设
   硬超时（写入途中取消会留半写状态）；协程依赖被占住的调用方 loop 时会互相等待，
-  异步宿主应改用协程入口或 `asyncio.to_thread`。
+  异步宿主应改用协程入口或 `asyncio.to_thread`。`LoopRunner` 自有 loop 线程内改为
+  直接抛 `RuntimeError` 不桥接：那些 loop 是调度器/写入链路的后台宿主，阻塞它会与
+  需要提交回它的桥接协程双向死锁。
 
 1. **插件接口与实现严格分离**
    接口模块（`<plugin>/base.py`）定义抽象契约 + Producer 工厂类，零依赖实现。实现模块（`<plugin>/<plugin>_impl/*.py`）具体实现 + 尾部 `@XxxProducer.register("name")` 自注册。消费方只 import 接口层，不触达 `*_impl`。

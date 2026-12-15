@@ -144,7 +144,7 @@ API 边界保护路由预览、查询文本/上下文和批量回显；更新准
    空间成员/策略仍按既有空间治理轴和授予上界判断，不能用组织 ADMIN 取代空间事实。
 
 5. **写入同步/异步桥接**
-   `add` / `batch_add` 分别桥接对应协程入口；batch 在本层逐项归一化、鉴权、space 校验和审计后委托 Engine，默认按输入顺序返回 partial-success outcomes。同步方法内的协程桥接统一用 `common.loop_runner.run_coro_sync`，不得再直接 `asyncio.run`（活动事件循环内会抛 `RuntimeError`，见 `common/AGENTS.md`）。
+   `add` / `batch_add` 分别桥接对应协程入口；batch 在本层逐项归一化、鉴权、space 校验和审计后委托 Engine，默认按输入顺序返回 partial-success outcomes。同步方法内的协程桥接统一用 `common.loop_runner.run_coro_sync`，不得再直接 `asyncio.run`；活动事件循环内由它改经独立守护线程桥接，`LoopRunner` 自有 loop 线程内则直接抛 `RuntimeError`（见 `common/AGENTS.md`）。
 
 6. **space 必须在 API 边界执行策略校验**
    `scope.require_space=true` 时，具体 target scope 缺少 `space` 的数据面/治理面操作必须在 `LocalMemoryAPI._authorize` 拒绝并记录 deny audit；`Scope()` 根管理面与 org 级 `list_spaces/create_space` 鉴权目标不受此策略影响。
