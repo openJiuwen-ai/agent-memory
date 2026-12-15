@@ -123,6 +123,7 @@ class InMemoryVectorStore(VectorStore):
                     id=rec.id,
                     score=score,
                     metadata=deepcopy(rec.metadata) if query.return_metadata else None,
+                    scope=scope,
                 ))
         scored.sort(key=lambda s: s.score, reverse=True)
         return scored[: query.top_k]
@@ -155,6 +156,7 @@ class InMemoryVectorStore(VectorStore):
                     id=rec.id,
                     score=sim,
                     metadata=deepcopy(rec.metadata) if fetch_meta else {},
+                    scope=scope,
                 )
             )
         scored.sort(key=lambda s: s.score, reverse=True)

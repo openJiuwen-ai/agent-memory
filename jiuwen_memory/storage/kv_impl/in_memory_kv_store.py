@@ -114,10 +114,33 @@ class InMemoryKVStore(KVStore, ConditionalKV):
                 raise NotFoundError("kv", key)
             return value
 
-    def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
+    def mget(
+        self, scope: Scope, keys: list[str], *, relax_session: bool = False
+    ) -> list[bytes]:
         # 按下标一一对应；不去重，重复 key 各下标独立返回。任一缺失即报
         # NotFoundError（与 get 一致），不在批量点读里静默省略。
         with self._lock:
+            if relax_session:
+                # 检索物化侧的跨 session 回读：org/space/user/agent 四段仍严格等值，
+                # session 段不参与匹配（与影子索引 get_units(relax_session=True) 同口径）。
+                namespace = _skey(scope)[:4]
+                hits: dict[str, bytes] = {}
+                for candidate in list(self._data):
+                    if candidate[:4] != namespace:
+                        continue
+                    for key in keys:
+                        if key in hits:
+                            continue
+                        value = self._live(candidate, key)
+                        if value is not None:
+                            hits[key] = value
+                out = []
+                for key in keys:
+                    value = hits.get(key)
+                    if value is None:
+                        raise NotFoundError("kv", key)
+                    out.append(value)
+                return out
             sk = _skey(scope)
             out: list[bytes] = []
             for key in keys:
@@ -126,6 +149,25 @@ class InMemoryKVStore(KVStore, ConditionalKV):
                     raise NotFoundError("kv", key)
                 out.append(value)
             return out
+
+    def mget_partial(self, scope: Scope, keys: list[str]) -> dict[str, bytes]:
+        unique = list(dict.fromkeys(keys))
+        if not unique:
+            return {}
+        # 常见路径仍走一次批量 mget（子类若包装 mget 统计/审计，不会被绕过）；
+        # 任一缺失时再按 key 取命中子集。
+        try:
+            return dict(zip(unique, self.mget(scope, unique), strict=True))
+        except NotFoundError:
+            pass
+        out: dict[str, bytes] = {}
+        with self._lock:
+            sk = _skey(scope)
+            for key in unique:
+                value = self._live(sk, key)
+                if value is not None:
+                    out[key] = value
+        return out
 
     def exists(self, scope: Scope, key: str) -> bool:
         with self._lock:

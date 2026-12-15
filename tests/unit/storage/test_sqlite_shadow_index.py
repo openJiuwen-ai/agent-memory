@@ -643,6 +643,7 @@ def test_search_fulltext_returns_ranked_hits(tmp_path) -> None:
 
     assert {h.id for h in hits} == {"u1", "u2"}
     assert all(isinstance(h, ScoredID) for h in hits)
+    assert all(h.scope == SCOPE for h in hits)
 
 
 def test_search_fulltext_recalls_when_query_has_unseen_token(tmp_path) -> None:

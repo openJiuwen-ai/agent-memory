@@ -7,7 +7,7 @@ import pytest
 from jiuwen_memory.common.embedder.embedder_impl.hashing_embedder import HashingEmbedder
 from jiuwen_memory.common.errors import BackendError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import WhitespaceTokenizer
-from jiuwen_memory.common.type_def import RetrievalPipeline, normalize
+from jiuwen_memory.common.type_def import RetrievalPipeline, Scope, normalize
 from jiuwen_memory.common.type_def.entity import (
     EntityOperation,
     EntityOpType,
@@ -134,6 +134,123 @@ def test_keyword_payload_entities_still_expand_and_filter_true_source(scope, uni
     )
     assert [h.unit_id for h in result] == ["seed", "related"]
     assert result[0].score == 4.0 and 0 < result[1].score < result[0].score
+
+
+class _CountingKVStore(InMemoryKVStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.get_calls = 0
+        self.partial_calls = 0
+        self.partial_scopes: list[Scope] = []
+        self.scopes_calls = 0
+
+    def get(self, scope, key):
+        self.get_calls += 1
+        return super().get(scope, key)
+
+    def mget_partial(self, scope, keys):
+        self.partial_calls += 1
+        self.partial_scopes.append(scope)
+        return super().mget_partial(scope, keys)
+
+    def scopes(self):
+        self.scopes_calls += 1
+        return super().scopes()
+
+
+class _SessionBroadcastingEntityStore:
+    """模拟 ES 在过滤维度为 ``None`` 时不追加 term：请求不带 session 也返回其它 session 的记录。
+
+    内存实体存储按完整五段 scope 分桶（``_scope_key``），复现不了这条路径；ES 的
+    ``_build_filters`` 对值为 ``None`` 的 ``session_id`` 跳过过滤，正是维护者指出的
+    跨 session 实体记录来源。这里只在实体索引边界复刻该行为。
+    """
+
+    def __init__(self, records: list[EntityRecord]) -> None:
+        self.records = list(records)
+
+    @staticmethod
+    def capabilities():
+        return frozenset()
+
+    def find_by_entity_text_hash(
+        self, scope, entity_text_hashes, *, filters, shards=None, limit=500
+    ):
+        hashes = set(entity_text_hashes)
+        return [
+            record
+            for record in self.records
+            if record.entity_text_hash in hashes and record.linked_memory_ids
+        ][:limit]
+
+
+def _sessionless(scope: Scope) -> Scope:
+    return Scope(org=scope.org, space=scope.space, user=scope.user, agent=scope.agent)
+
+
+def _in_session(scope: Scope, session: str) -> Scope:
+    return Scope(
+        org=scope.org, space=scope.space, user=scope.user, agent=scope.agent, session=session
+    )
+
+
+def _entity_expansion_world(scope, unit_factory, *, kv=None, linked_scopes=()):
+    """batch1 命中带实体明文，实体记录关联其它 session 写入的 unit。"""
+    store = _PayloadFulltextStore([
+        ScoredHit(id="seed-chunk", score=4.0, metadata={"unit_id": "seed", "entities": ["Alice"]})
+    ])
+    kv = kv if kv is not None else InMemoryKVStore()
+    records = []
+    for index, stored in enumerate(linked_scopes):
+        unit = unit_factory("related", "cross session", scope=stored)
+        kv.insert(stored, memory_key("related"), dumps(unit))
+        records.append(EntityRecord(
+            id=f"alice-{index}",
+            space_id=space_id_from_scope(stored),
+            entity_text="alice",
+            entity_type="PERSON",
+            linked_memory_ids=("seed", "related"),
+            filters=EntityStoreFilters.from_scope(stored),
+            entity_text_hash=hash_entity_text("alice"),
+        ))
+    manager = CompositeStoreManager(kv=kv, fulltext=store)
+    return KeywordRecaller(manager, entity_store=_SessionBroadcastingEntityStore(records))
+
+
+def test_keyword_entity_expansion_reads_candidate_from_its_write_scope(scope, unit_factory) -> None:
+    """请求不带 session 时，实体索引回带的其它 session 关联 unit 不能因请求 scope 点读落空。"""
+    stored = _in_session(scope, "s2")
+    recaller = _entity_expansion_world(scope, unit_factory, linked_scopes=(stored,))
+
+    result = recaller.recall(_sessionless(scope), ParsedQuery(raw="text"), 3)
+
+    assert [c.unit_id for c in result] == ["seed", "related"]
+    assert next(c for c in result if c.unit_id == "related").scope == stored
+
+
+def test_keyword_entity_expansion_batches_by_write_scope(scope, unit_factory) -> None:
+    """预筛按写入 scope 一次批读：不逐候选 get，也不枚举 scope。"""
+    stored = _in_session(scope, "s2")
+    kv = _CountingKVStore()
+    recaller = _entity_expansion_world(scope, unit_factory, kv=kv, linked_scopes=(stored,))
+
+    result = recaller.recall(_sessionless(scope), ParsedQuery(raw="text"), 3)
+
+    assert [c.unit_id for c in result] == ["seed", "related"]
+    assert kv.partial_calls == 1
+    assert kv.partial_scopes == [stored]
+    assert kv.get_calls == 0
+    assert kv.scopes_calls == 0
+
+
+def test_keyword_entity_expansion_does_not_guess_ambiguous_write_scope(scope, unit_factory) -> None:
+    """同一 unit 被两个 session 的实体记录关联时作用域不唯一，不猜也不返回。"""
+    first, second = _in_session(scope, "s2"), _in_session(scope, "s3")
+    recaller = _entity_expansion_world(scope, unit_factory, linked_scopes=(first, second))
+
+    result = recaller.recall(_sessionless(scope), ParsedQuery(raw="text"), 3)
+
+    assert [c.unit_id for c in result] == ["seed"]
 
 
 def test_fulltext_default_recall_is_optional_and_keyword_falls_back(scope) -> None:

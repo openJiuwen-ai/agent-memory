@@ -99,6 +99,45 @@ def _hit_id(hit: Any) -> str:
     return _logical_id(str(hit["id"]))
 
 
+def _hit_scope(hit: Any) -> Scope | None:
+    """命中行回带的写入侧 scope（``_SCOPE_FIELDS``）；缺失时为 None。"""
+    try:
+        entity = hit.get("entity") or {}
+    except AttributeError:
+        entity = {}
+
+    def value(name: str) -> Any:
+        try:
+            return entity.get(name)
+        except AttributeError:
+            return None
+
+    if all(value(name) is None for name in _SCOPE_FIELDS):
+        # 部分客户端把字段直接挂在 hit 上（无 entity 包装）。
+        def hit_value(name: str) -> Any:
+            try:
+                return hit.get(name)
+            except AttributeError:
+                return None
+
+        if all(hit_value(name) is None for name in _SCOPE_FIELDS):
+            return None
+        return Scope(
+            org=str(hit_value("scope_org") or ""),
+            space=str(hit_value("scope_space") or ""),
+            user=str(hit_value("scope_user") or ""),
+            agent=str(hit_value("scope_agent") or ""),
+            session=str(hit_value("scope_session") or ""),
+        )
+    return Scope(
+        org=str(value("scope_org") or ""),
+        space=str(value("scope_space") or ""),
+        user=str(value("scope_user") or ""),
+        agent=str(value("scope_agent") or ""),
+        session=str(value("scope_session") or ""),
+    )
+
+
 def _logical_id(physical_id: str) -> str:
     parts = physical_id.split(":", 5)
     return parts[-1] if len(parts) == 6 else physical_id
@@ -491,10 +530,15 @@ class MilvusVectorStore(VectorStore):
             op="milvus search",
             query=query,
             filter_expr=expr,
-            output_fields=["logical_id"],
+            output_fields=["logical_id", *_SCOPE_FIELDS],
         )
         hits = results[0] if results else []
-        return [ScoredID(id=_hit_id(hit), score=float(hit["distance"])) for hit in hits]
+        return [
+            ScoredID(
+                id=_hit_id(hit), score=float(hit["distance"]), scope=_hit_scope(hit)
+            )
+            for hit in hits
+        ]
 
     def search_batch(
         self, scope: Scope, queries: list[VectorQuery]
@@ -518,7 +562,7 @@ class MilvusVectorStore(VectorStore):
                     vectors=vectors,
                     top_k=top_k,
                     filter_expr=filter_expr,
-                    output_fields=["logical_id"],
+                    output_fields=["logical_id", *_SCOPE_FIELDS],
                 )
                 if results is None or len(results) != len(chunk_indices):
                     got = 0 if results is None else len(results)
@@ -528,7 +572,11 @@ class MilvusVectorStore(VectorStore):
                     )
                 for idx, hits in zip(chunk_indices, results):
                     out[idx] = [
-                        ScoredID(id=_hit_id(hit), score=float(hit["distance"]))
+                        ScoredID(
+                            id=_hit_id(hit),
+                            score=float(hit["distance"]),
+                            scope=_hit_scope(hit),
+                        )
                         for hit in hits
                     ]
         return out
@@ -551,7 +599,9 @@ class MilvusVectorStore(VectorStore):
                     unknown,
                 )
         expr = self._expr(scope, query.filters)
-        milvus_out = ["logical_id", "metadata"] if fetch_meta else ["logical_id"]
+        milvus_out = ["logical_id", *_SCOPE_FIELDS]
+        if fetch_meta:
+            milvus_out.append("metadata")
         results = self._search_with_not_loaded_retry(
             op="milvus recall",
             query=query,
@@ -572,6 +622,7 @@ class MilvusVectorStore(VectorStore):
                     id=_hit_id(hit),
                     score=float(hit["distance"]),
                     metadata=meta,
+                    scope=_hit_scope(hit),
                 )
             )
         return out

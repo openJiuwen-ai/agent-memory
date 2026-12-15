@@ -75,9 +75,9 @@ class RecordingKVStore(InMemoryKVStore):
         self.list_extensions = kwargs.get("extensions")
         return super().list(scope, **kwargs)
 
-    def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
+    def mget(self, scope: Scope, keys: list[str], **kwargs) -> list[bytes]:
         self.mget_batches.append(list(keys))
-        return super().mget(scope, keys)
+        return super().mget(scope, keys, **kwargs)
 
 
 def _unit(scope: Scope, unit_id: str, content: str = "content") -> MemoryUnit:

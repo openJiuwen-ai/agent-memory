@@ -16,8 +16,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from jiuwen_memory.common.type_def import RecallChannel, ScoredUnit
+from jiuwen_memory.common.type_def import RecallChannel, Scope, ScoredUnit
 from jiuwen_memory.storage.types import ScoredID
+
+
+def _scope_key(scope: Scope | None) -> tuple[str, ...] | None:
+    if scope is None:
+        return None
+    return (scope.org, scope.space, scope.user, scope.agent, scope.session)
 
 
 def aggregate_to_units(
@@ -25,12 +31,22 @@ def aggregate_to_units(
     records: Sequence[Any],  # VectorRecord / Document：任意带 .id 与 .metadata 的记录
     channel: RecallChannel,
 ) -> list[ScoredUnit]:
-    """把命中按 ``metadata['unit_id']`` 归并到 unit 粒度，同 unit 取 MaxP，按分降序。"""
+    """把命中按 ``metadata['unit_id']`` 归并到 unit 粒度，同 unit 取 MaxP，按分降序。
+
+    归并键是 ``(写入侧 Scope, unit_id)``：同一 unit_id 可能存在于不同 session，
+    两条命中是不同记录，不能因为 id 相同就压成一条。``scope`` 由存储端在命中行
+    上回带，供物化层精确回读真源。
+    """
     meta_by_id: dict[str, dict] = {r.id: getattr(r, "metadata", {}) or {} for r in records}
-    best: dict[str, float] = {}
+    best: dict[tuple[tuple[str, ...] | None, str], tuple[float, Scope | None]] = {}
     for hit in hits:
         uid = meta_by_id.get(hit.id, {}).get("unit_id") or hit.id
-        if hit.score > best.get(uid, float("-inf")):
-            best[uid] = hit.score
-    ranked = sorted(best.items(), key=lambda kv: kv[1], reverse=True)
-    return [ScoredUnit(unit_id=uid, score=score, channel=channel) for uid, score in ranked]
+        key = (_scope_key(hit.scope), uid)
+        previous = best.get(key)
+        if previous is None or hit.score > previous[0]:
+            best[key] = (hit.score, hit.scope)
+    ranked = sorted(best.items(), key=lambda item: item[1][0], reverse=True)
+    return [
+        ScoredUnit(unit_id=uid, score=score, channel=channel, scope=scope)
+        for (_, uid), (score, scope) in ranked
+    ]

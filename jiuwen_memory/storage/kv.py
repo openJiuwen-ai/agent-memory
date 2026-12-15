@@ -219,7 +219,9 @@ class KVStore(BaseStore):
         """读取 ``scope`` 下 ``key`` 的值；不存在时报缺失。"""
 
     @abstractmethod
-    def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
+    def mget(
+        self, scope: Scope, keys: list[str], *, relax_session: bool = False
+    ) -> list[bytes]:
         """批量读取 ``scope`` 下多个 ``key`` 的值。
 
         返回 ``list[bytes]`` 与 ``keys`` **按下标一一对应**；不去重，调用方可传重复
@@ -227,7 +229,42 @@ class KVStore(BaseStore):
         :meth:`get` 一致：任一 key 不存在即抛 :class:`~common.errors.NotFoundError`，
         不静默省略——批量点读不承担「索引↔真源短暂不一致」的兜底职责。省逐条 ``get``
         的接口往返是唯一目的；去重（如有需要）由调用方负责，不下沉到本接口。
+
+        ``relax_session=True`` 仅检索物化侧的**按 id 兜底**使用：org/space/user/agent
+        四段严格等值、session 段不参与匹配。召回主路径已改为候选携带写入侧 Scope、
+        按完整 Scope 分组走 :meth:`mget_partial` 精确批读（见
+        ``CompositeDomainStore._load_recall_units``）；仅当候选无法回带 scope 时才回退
+        到这里，且物化层只在作用域唯一时解析。其余维度仍严格等值；点查/列表等用户态
+        接口保持 ``False``。存储层若无法在不引入新身份的前提下跨 session 读，可按后端
+        能力实现或保持严格等值。
         """
+
+    def mget_partial(self, scope: Scope, keys: list[str]) -> dict[str, bytes]:
+        """内部批读：一次读取 ``scope`` 下多个 key，返回命中子集（缺失省略）。
+
+        仅供检索物化层使用，**不是** :meth:`mget` 的替代：``mget`` 的「任一缺失即报
+        ``NotFoundError``」契约保持不变，用户态批量点读仍走 ``mget``。物化层面对的是
+        「索引↔真源短暂不一致」，需要按写入侧 Scope 分组一次取回命中子集，不能因为
+        一条陈旧候选就把整批退化为逐候选点读。
+
+        默认实现先试一次批量 :meth:`mget`（保留第三方后端的批量往返），任一缺失
+        再逐 key ``get`` 兜底；内置后端覆写为单次查询/MGET。返回键为 ``keys`` 中的
+        原始键，不保证顺序。
+        """
+        unique = list(dict.fromkeys(keys))
+        if not unique:
+            return {}
+        try:
+            return dict(zip(unique, self.mget(scope, unique), strict=True))
+        except NotFoundError:
+            pass
+        out: dict[str, bytes] = {}
+        for key in unique:
+            try:
+                out[key] = self.get(scope, key)
+            except NotFoundError:
+                continue
+        return out
 
     @abstractmethod
     def exists(self, scope: Scope, key: str) -> bool:

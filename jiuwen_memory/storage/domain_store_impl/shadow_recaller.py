@@ -122,14 +122,27 @@ class ShadowRecaller(Recaller):
         一次性消除；同一 unit 两路都命中时贡献累加（多路一致更可信）。
         """
         k = 60
-        contrib: dict[str, float] = {}
+        contrib: dict[tuple[tuple[str, ...] | None, str], float] = {}
+        scope_by_key: dict[tuple[tuple[str, ...] | None, str], Scope | None] = {}
         for path in paths:
             for rank, sid in enumerate(path):
-                contrib[sid.id] = contrib.get(sid.id, 0.0) + 1.0 / (k + rank + 1)
+                scope = getattr(sid, "scope", None)
+                scope_key = (
+                    None if scope is None
+                    else (scope.org, scope.space, scope.user, scope.agent, scope.session)
+                )
+                key = (scope_key, sid.id)
+                contrib[key] = contrib.get(key, 0.0) + 1.0 / (k + rank + 1)
+                scope_by_key.setdefault(key, scope)
         ranked = sorted(contrib.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
         return [
-            ScoredUnit(unit_id=uid, score=score, channel=RecallChannel.DOCUMENT)
-            for uid, score in ranked
+            ScoredUnit(
+                unit_id=key[1],
+                score=score,
+                channel=RecallChannel.DOCUMENT,
+                scope=scope_by_key[key],
+            )
+            for key, score in ranked
         ]
 
     # ------------------------------------------------------------------

@@ -1734,7 +1734,8 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
             params = (match_expr, *sys_params, *scope_params, k)
             rows = _fetch_search_rows(
                 conn,
-                f"SELECT m.unit_id, bm25(memory_fts) AS score "
+                f"SELECT m.unit_id, bm25(memory_fts) AS score, "
+                f'm.org, m.space, m."user", m.agent, m.session '
                 f"FROM memory_fts JOIN memory_unit m ON m.rowid = memory_fts.rowid "
                 f"WHERE memory_fts MATCH ? "
                 f"{sys_where}{scope_where} "
@@ -1744,7 +1745,9 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         # 按 score 升序取 top_k（bm25 是负值，越小越相关 → 升序后最相关在前，取前 k 个）
         merged = list(rows)
         merged.sort(key=lambda r: r[1])
-        return [ScoredID(id=r[0], score=r[1]) for r in merged[:k]]
+        return [
+            _scored_id(row) for row in merged[:k]
+        ]
 
     def search_vector(self, scope: Scope, query: VectorQuery) -> list[ScoredID]:
         """sqlite-vec KNN 向量召回。project 谓词经 ``_compile_system_filters`` 编译下推
@@ -1803,7 +1806,8 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                 params = (qblob, *sys_params, *scope_params, k)
                 rows = _fetch_search_rows(
                     conn,
-                    f"SELECT m.unit_id, vec_distance_l2(v.embedding, ?) AS score "
+                    f"SELECT m.unit_id, vec_distance_l2(v.embedding, ?) AS score, "
+                    f'm.org, m.space, m."user", m.agent, m.session '
                     f"FROM memory_unit m CROSS JOIN memory_vec v ON v.rowid = m.rowid "
                     f"WHERE 1=1 {sys_where}{scope_where} ORDER BY score LIMIT ?",
                     params,
@@ -1812,7 +1816,8 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                 # 过采样兜底（post-filter 召回不足风险，§4.4.3）。
                 oversample = k * _DEFAULT_OVERSAMPLE
                 rows = conn.execute(
-                    f"SELECT m.unit_id, v.distance AS score "
+                    f"SELECT m.unit_id, v.distance AS score, "
+                    f'm.org, m.space, m."user", m.agent, m.session '
                     f"FROM memory_vec v JOIN memory_unit m ON m.rowid = v.rowid "
                     f"WHERE v.embedding MATCH ? AND k = ? "
                     f"{sys_where}{scope_where} "
@@ -1823,7 +1828,25 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         # distance 越小越相关；升序取 top_k
         merged.sort(key=lambda r: r[1])
         # vec0 distance 是距离（越小越相关），转 ScoredID 时取负让"越大越相关"口径统一
-        return [ScoredID(id=r[0], score=-r[1]) for r in merged[:k]]
+        return [
+            ScoredID(id=row[0], score=-row[1], scope=_scope_from_row(row))
+            for row in merged[:k]
+        ]
+
+
+def _scope_from_row(row: tuple) -> Scope:
+    """行尾五列为命中记录的写入侧 scope（org/space/user/agent/session）。"""
+    return Scope(
+        org=str(row[2] or ""),
+        space=str(row[3] or ""),
+        user=str(row[4] or ""),
+        agent=str(row[5] or ""),
+        session=str(row[6] or ""),
+    )
+
+
+def _scored_id(row: tuple) -> ScoredID:
+    return ScoredID(id=row[0], score=row[1], scope=_scope_from_row(row))
 
 
 def _fetch_search_rows(conn: sqlite3.Connection, sql: str, params: tuple) -> list[tuple]:

@@ -2117,54 +2117,142 @@ class CompositeDomainStore(DomainStore):
                 skills.append(unit)
         return skills
 
+    @staticmethod
+    def _scope_key(scope: Scope | None) -> tuple[str, str, str, str, str] | None:
+        if scope is None:
+            return None
+        return (scope.org, scope.space, scope.user, scope.agent, scope.session)
+
+    def _read_units_exact(self, scope: Scope, unit_ids: list[str]) -> dict[str, MemoryUnit]:
+        """按完整 Scope 批读真源，返回命中子集（缺失省略）。
+
+        文档模式走影子索引 ``get_units``（缺失在 SQL 层自然省略）；非文档模式走
+        ``KVStore.mget_partial``。两者都是一次批量查询，**不会**因为一条 id 缺失
+        退化为逐候选点读。
+        """
+        unique = list(dict.fromkeys(unit_ids))
+        if not unique:
+            return {}
+        if self.should_write_document():
+            shadow = self._raw_shadow_index()
+            by_id = {
+                unit.id: unit
+                for unit in shadow.get_units(scope, unique)
+                if self._in_document_partition(unit)
+            }
+            if self._experience_partition == "experience":
+                by_id.update({
+                    unit.id: unit for unit in self._get_kv_skills(scope, unique, by_id)
+                })
+            return by_id
+        kv = self._kv()
+        keys = [memory_key(uid) for uid in unique]
+        raws = kv.mget_partial(scope, keys)
+        by_id: dict[str, MemoryUnit] = {}
+        for unit_id, key in zip(unique, keys, strict=True):
+            raw = raws.get(key)
+            if raw is None:
+                continue
+            unit = load_memory_unit(raw, scope=scope, key=key)
+            if unit is not None:
+                by_id[unit_id] = unit
+        return by_id
+
+    def _materialization_scopes(self, scope: Scope) -> list[Scope]:
+        """枚举与 ``scope`` 同身份的写入 Scope，供无法回带 scope 的旧候选解析。
+
+        只在候选自身没有写入侧 Scope、且请求未指定 session 时调用；每批一次。
+        """
+        identity = (scope.org, scope.space, scope.user, scope.agent)
+        scopes = (
+            self._raw_shadow_index().scopes()
+            if self.should_write_document()
+            else self._kv().scopes()
+        )
+        matched: list[Scope] = []
+        for candidate in scopes:
+            if (
+                candidate.org,
+                candidate.space,
+                candidate.user,
+                candidate.agent,
+            ) == identity:
+                matched.append(candidate)
+        return matched
+
+    def _read_units_unscoped(self, scope: Scope, unit_ids: list[str]) -> dict[str, MemoryUnit]:
+        """按同身份的多个写入 Scope 精确批读；同 id 命中多个 scope 时不猜。
+
+        返回只包含**作用域唯一**的 id——这是旧索引/第三方召回器未回带 scope 时的
+        兜底：宁可报 ``MemoryUnit not found``，也不把另一条同 id 记录的正文附上去。
+        """
+        unique = list(dict.fromkeys(unit_ids))
+        if not unique:
+            return {}
+        hits: dict[str, list[MemoryUnit]] = {}
+        for candidate in self._materialization_scopes(scope):
+            for unit_id, unit in self._read_units_exact(candidate, unique).items():
+                hits.setdefault(unit_id, []).append(unit)
+        return {
+            unit_id: units[0]
+            for unit_id, units in hits.items()
+            if len(units) == 1
+        }
+
+    def _load_recall_units(
+        self, scope: Scope, requested: list[tuple[str, Scope | None]]
+    ) -> dict[tuple[tuple[str, str, str, str, str] | None, str], MemoryUnit]:
+        """按候选的写入侧 Scope 分组批读真源。
+
+        已知写入 Scope 的候选按完整 Scope 分组，每组一次 ``_read_units_exact``；
+        未回带 scope 的旧候选退到同身份枚举，且只在作用域唯一时解析。物化结果以
+        ``(scope, unit_id)`` 为键——同一 unit_id 在不同 session 下是两条记录。
+        """
+        grouped: dict[tuple[str, str, str, str, str], tuple[Scope, list[str]]] = {}
+        unscoped: list[str] = []
+        for unit_id, write_scope in requested:
+            if write_scope is None:
+                unscoped.append(unit_id)
+                continue
+            key = (
+                write_scope.org,
+                write_scope.space,
+                write_scope.user,
+                write_scope.agent,
+                write_scope.session,
+            )
+            if key not in grouped:
+                grouped[key] = (write_scope, [])
+            grouped[key][1].append(unit_id)
+
+        loaded: dict[tuple[tuple[str, str, str, str, str] | None, str], MemoryUnit] = {}
+        for key, (group_scope, unit_ids) in grouped.items():
+            for unit_id, unit in self._read_units_exact(group_scope, unit_ids).items():
+                loaded[(key, unit_id)] = unit
+        for unit_id, unit in self._read_units_unscoped(scope, unscoped).items():
+            loaded[(None, unit_id)] = unit
+        return loaded
+
     def _get_units(
         self, scope: Scope, unit_ids: list[str], *, relax_session: bool = False
     ) -> list[MemoryUnit]:
         """批量点读真源：按输入顺序返回，缺失 id 省略，重复 id 各自返回。
 
-        文档模式（``write_document=true``）走影子索引 ``shadow.get_units``——
-        真源已从 KV 切到 ``md``+``shadow``，KV 不再持有 MemoryUnit。``shadow.get_units``
-        契约即「缺失省略、按输入顺序保序」，与 KV 路径的语义对齐（§5.6 S2）。
+        文档模式（``write_document=true``）走影子索引，真源已从 KV 切到
+        ``md``+``shadow``；非文档模式走 ``KVStore.mget_partial``。两条路径都按
+        完整 Scope 一次批读、缺失省略。
 
-        非文档模式走 KV：``mget`` 不去重且任一 key 缺失即抛 ``NotFoundError``
-        （见 :meth:`KVStore.mget`），故去重与「索引↔真源短暂不一致」的兜底
-        都由本方法承担。影子索引路径无此问题——缺失 id 在 SQL 层自然省略。
-
-        ``relax_session=True`` 仅检索物化侧使用：召回放宽了 session 等值（四段），
-        物化回读须同口径放 session 等值，否则跨 session 命中的 unit 拉不到。
+        ``relax_session=True`` 仅用于按 id 的检索物化兜底：请求未给 session 时，
+        枚举同身份的写入 Scope 并逐 Scope 精确批读；同 id 命中多个 Scope 时视为
+        不可解析而省略。召回主路径不再走这里——它按候选携带的写入 Scope 分组
+        批读，见 ``_load_recall_units``。
         """
         if not unit_ids:
             return []
-        if self.should_write_document():
-            shadow = self._raw_shadow_index()
-            by_id = {
-                unit.id: unit
-                for unit in shadow.get_units(scope, unit_ids, relax_session=relax_session)
-                if self._in_document_partition(unit)
-            }
-            if self._experience_partition == "experience":
-                by_id.update({
-                    unit.id: unit for unit in self._get_kv_skills(scope, unit_ids, by_id)
-                })
-            # shadow.get_units 按 IN 查询返回唯一行，对重复 id 复用同一份 unit 对象，
-            # 与 KV 路径「重复 id 各自返回」行为一致（召回物化侧已 seen 去重，实际无重复）。
-            return [by_id[uid] for uid in unit_ids if uid in by_id]
-        kv = self._kv()
-        unique = list(dict.fromkeys(unit_ids))
-        try:
-            loaded = list(zip(unique, kv.mget(scope, [memory_key(uid) for uid in unique])))
-        except NotFoundError:
-            loaded = []
-            for unit_id in unique:
-                try:
-                    loaded.append((unit_id, kv.get(scope, memory_key(unit_id))))
-                except NotFoundError:
-                    continue
-        by_id: dict[str, MemoryUnit] = {}
-        for unit_id, raw in loaded:
-            unit = load_memory_unit(raw, scope=scope, key=memory_key(unit_id))
-            if unit is not None:
-                by_id[unit_id] = unit
+        if relax_session and not scope.session:
+            by_id = self._read_units_unscoped(scope, unit_ids)
+        else:
+            by_id = self._read_units_exact(scope, unit_ids)
         return [by_id[unit_id] for unit_id in unit_ids if unit_id in by_id]
 
     def _recall(
@@ -2257,20 +2345,23 @@ class CompositeDomainStore(DomainStore):
         recalled = self._recall(
             scope, query, channels=channels, recall_limit=recall_limit
         )
-        unit_ids: list[str] = []
-        seen: set[str] = set()
+        requested: list[tuple[str, Scope | None]] = []
+        seen: set[tuple[tuple[str, str, str, str, str] | None, str]] = set()
         for batch in recalled.batches:
             for candidate in batch.candidates:
-                if candidate.unit_id not in seen:
-                    seen.add(candidate.unit_id)
-                    unit_ids.append(candidate.unit_id)
-        units = {unit.id: unit for unit in self._get_units(scope, unit_ids, relax_session=True)}
+                write_scope = self._candidate_write_scope(scope, candidate)
+                key = (self._scope_key(write_scope), candidate.unit_id)
+                if key not in seen:
+                    seen.add(key)
+                    requested.append((candidate.unit_id, write_scope))
+        units = self._load_recall_units(scope, requested)
         batches = []
         errors = list(recalled.errors)
         for batch in recalled.batches:
             candidates = []
             for candidate in batch.candidates:
-                unit = units.get(candidate.unit_id)
+                write_scope = self._candidate_write_scope(scope, candidate)
+                unit = units.get((self._scope_key(write_scope), candidate.unit_id))
                 if unit is None:
                     errors.append(
                         ChannelError(
@@ -2286,6 +2377,19 @@ class CompositeDomainStore(DomainStore):
                 )
             batches.append(RecallBatch(batch.channel, batch.source, candidates))
         return RecallResult(batches=batches, errors=errors)
+
+    def _candidate_write_scope(
+        self, scope: Scope, candidate: ScoredUnit
+    ) -> Scope | None:
+        """候选的写入侧 Scope；无法回带的旧候选在显式 session 下退回请求 Scope。
+
+        请求未指定 session 时返回 ``None``，交给同身份枚举且只在作用域唯一时解析。
+        """
+        if candidate.scope is not None:
+            return candidate.scope
+        if scope.session:
+            return scope
+        return None
 
 
 def _passes(unit: MemoryUnit, query: ParsedQuery) -> bool:

@@ -48,7 +48,9 @@ def test_entity_expansion_falls_back_to_legacy_hash(monkeypatch) -> None:
     monkeypatch.setattr(recaller, "_entity_store", store, raising=False)
     monkeypatch.setattr(recaller, "_kv", object(), raising=False)
 
-    monkeypatch.setattr(keyword_recaller, "load_units", lambda *_args: [SimpleNamespace(id="u2")])
+    monkeypatch.setattr(
+        recaller, "_load_entity_candidates", lambda *_args: {"u2": SimpleNamespace(id="u2")}
+    )
     monkeypatch.setattr(keyword_recaller, "is_retrieval_candidate", lambda *_args, **_kwargs: True)
     query = SimpleNamespace(
         as_of=None,
@@ -102,7 +104,7 @@ def test_legacy_lookup_failure_keeps_the_new_key_hits(monkeypatch) -> None:
     monkeypatch.setattr(recaller, "_kv", object(), raising=False)
 
     monkeypatch.setattr(
-        keyword_recaller, "load_units", lambda *_args: [SimpleNamespace(id="u2")]
+        recaller, "_load_entity_candidates", lambda *_args: {"u2": SimpleNamespace(id="u2")}
     )
     monkeypatch.setattr(keyword_recaller, "is_retrieval_candidate", lambda *_args, **_kwargs: True)
     query = SimpleNamespace(

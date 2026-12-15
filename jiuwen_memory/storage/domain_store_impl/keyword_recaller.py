@@ -22,7 +22,14 @@ from jiuwen_memory.common.errors import UnsupportedStorageCapabilityError
 from jiuwen_memory.common.log import get_logger, scope_for_log
 from jiuwen_memory.common.plaintext import PlaintextDataError
 from jiuwen_memory.common.trace import TraceLevel, trace_event
-from jiuwen_memory.common.type_def import ParsedQuery, RecallChannel, Scope, ScoredUnit
+from jiuwen_memory.common.type_def import (
+    MemoryUnit,
+    ParsedQuery,
+    RecallChannel,
+    Scope,
+    ScoredUnit,
+    memory_key,
+)
 from jiuwen_memory.common.type_def.entity import (
     EntityStoreFilters,
     hash_entity_text,
@@ -33,7 +40,7 @@ from jiuwen_memory.common.type_def.scope import space_id_from_scope
 from jiuwen_memory.storage.capability import StoreCapability
 from jiuwen_memory.storage.entity_store import EntityStore
 from jiuwen_memory.storage.fulltext import FulltextStore
-from jiuwen_memory.storage.kv import load_units
+from jiuwen_memory.storage.kv import load_memory_unit
 from jiuwen_memory.storage.shard_search import parse_shards
 from jiuwen_memory.storage.store_manager import (
     StoreManager,
@@ -47,9 +54,9 @@ from .unit_aggregation import aggregate_to_units
 
 logger = get_logger(__name__)
 
-# batch 2（实体关联扩展）候选数硬上限，也是点读真源的次数上限：反查拿到
-# 的候选先按 IDF 相关性预筛到这个数，再点读做生产过滤，把 storage.get 的 IO
-# 从"反查拉回的全部 id（最坏上千）"压到 ≤ 本上限。
+# batch 2（实体关联扩展）候选数硬上限，也是批读真源的 key 数上限：反查拿到
+# 的候选先按 IDF 相关性预筛到这个数，再按写入 Scope 分组批读做生产过滤，把
+# 真源读取从"反查拉回的全部 id（最坏上千）"压到 ≤ 本上限、每次调用一个 Scope。
 _ENTITY_EXPANSION_TOP_K = 20
 
 
@@ -92,6 +99,46 @@ class KeywordRecaller(Recaller):
     def _entity_list_limit(hash_count: int) -> int:
         """hash→实体记录的 list 上限。按 hash 数给余量，但封顶防过大。"""
         return max(hash_count * 2, 50)
+
+    def _load_entity_candidates(
+        self, candidate_ids: list[str], scope_by_uid: dict[str, Scope | None]
+    ) -> dict[str, MemoryUnit]:
+        """按实体记录回带的写入 Scope 分组批读候选真源（命中子集，缺失省略）。
+
+        请求不带 session 时，实体索引会返回其它 session 的实体记录（后端对值为
+        ``None`` 的过滤维度不追加 term）；若仍用请求 scope 点读，这些跨 session
+        的关联 unit 会在预筛阶段被判缺失而丢掉，候选回带的写入 Scope 也就用不上。
+        这里按记录的写入 Scope 分组，每组一次 ``KVStore.mget_partial`` 精确批读，
+        与物化层 ``_load_recall_units`` 同口径：不逐候选点读、不枚举 scope。
+        同一 unit 被多个 Scope 关联时作用域不唯一，视为未命中，不猜。
+        """
+        grouped: dict[tuple[str, str, str, str, str], tuple[Scope, list[str]]] = {}
+        for uid in candidate_ids:
+            write_scope = scope_by_uid.get(uid)
+            if write_scope is None:
+                continue
+            key = (
+                write_scope.org,
+                write_scope.space,
+                write_scope.user,
+                write_scope.agent,
+                write_scope.session,
+            )
+            if key not in grouped:
+                grouped[key] = (write_scope, [])
+            grouped[key][1].append(uid)
+        units: dict[str, MemoryUnit] = {}
+        for write_scope, uids in grouped.values():
+            keys = [memory_key(uid) for uid in uids]
+            raws = self._kv.mget_partial(write_scope, keys)
+            for uid, key in zip(uids, keys, strict=True):
+                raw = raws.get(key)
+                if raw is None:
+                    continue
+                unit = load_memory_unit(raw, scope=write_scope, key=key)
+                if unit is not None:
+                    units[uid] = unit
+        return units
 
     @staticmethod
     def _merge_maxp(batch1: list[ScoredUnit], batch2: list[ScoredUnit]) -> list[ScoredUnit]:
@@ -200,14 +247,15 @@ class KeywordRecaller(Recaller):
         idf(df)=1/log(1+df)。
 
         生产过滤先于 top_k（S04:40 不变量）：entity_store 只存 unit_id，无
-        lifecycle/time/scalar，无法反查时下推过滤。但点读真源可后移——先按 IDF
-        相关性预筛到 _ENTITY_EXPANSION_TOP_K（纯内存，无 IO），再点读这 ≤N 个
-        真源做 is_retrieval_candidate 过滤。预筛的是相关性、非有效性；有效性过滤
-        仍守在召回契约 top_k 之前。反查拉回的全部 id（最坏上千）→ 点读压到 ≤N。
+        lifecycle/time/scalar，无法反查时下推过滤。但真源读取可后移——先按 IDF
+        相关性预筛到 _ENTITY_EXPANSION_TOP_K（纯内存，无 IO），再按实体记录回带的
+        写入 Scope 分组批读这 ≤N 个真源做 is_retrieval_candidate 过滤。预筛的是
+        相关性、非有效性；有效性过滤仍守在召回契约 top_k 之前。反查拉回的全部 id
+        （最坏上千）→ 批读 key 数压到 ≤N，调用次数只为涉及的写入 Scope 数。
 
         无效候选（SUPERSEDED/expired/不满足 scalar_filters）若挤进预筛 N，过滤
         后被剔，名单缩水但仍守 top_k 契约——这是容量与假阴性的折中：N=20 让
-        高频实体的海量候选先被 IDF 压相关分排到 N 外，再点读，IO 与召回质量平衡。
+        高频实体的海量候选先被 IDF 压相关分排到 N 外，再批读，IO 与召回质量平衡。
         """
         if self._entity_store is None or self._kv is None:
             return []
@@ -282,15 +330,32 @@ class KeywordRecaller(Recaller):
         # （实体固有属性，不因 batch1 命中浮动）。batch1 已命中 id 不扩展（MaxP 归并）。
         batch1_ids = {u.unit_id for u in batch1}
         raw_contrib: dict[str, float] = defaultdict(float)
+        scope_by_uid: dict[str, Scope | None] = {}
         for er in entity_records:
             df = len(er.linked_memory_ids)
             if df <= 0:
                 continue
+            # 实体记录自带写入侧过滤维度；用它还原关联 unit 的完整 Scope，
+            # 供预筛批量读取与物化层精确回读。记录缺某维时退回请求 scope 的
+            # 同名维度（旧记录可能只写了部分过滤字段），不能用空串顶掉请求值。
+            # 同一 unit 若被不同 scope 的实体记录关联，置 None 交由物化层按
+            # 「作用域唯一」解析，不猜。
+            record_scope = Scope(
+                org=scope.org,
+                space=scope.space,
+                user=er.filters.actor_id or scope.user,
+                agent=er.filters.assistant_id or scope.agent,
+                session=er.filters.session_id or scope.session,
+            )
             weight = 1.0 / math.log(1.0 + df)  # idf(df): df=1→1.44, df=10→0.42, df=1000→0.145
             for uid in er.linked_memory_ids:
                 if uid in batch1_ids:
                     continue
                 raw_contrib[uid] += weight
+                if uid in scope_by_uid and scope_by_uid[uid] != record_scope:
+                    scope_by_uid[uid] = None
+                else:
+                    scope_by_uid.setdefault(uid, record_scope)
         if not raw_contrib:
             return []
 
@@ -306,16 +371,13 @@ class KeywordRecaller(Recaller):
         # 严格不压过 batch1 最高分。max==anchor（batch1<3 时 max×0.5=anchor）退化为 cap=2.0。
         cap = (max(scores) / anchor) if scores and anchor > 0 else 1.0
 
-        # 按 raw 相关分预筛到 _ENTITY_EXPANSION_TOP_K（纯内存，无 IO），再点读真源
-        # 做生产过滤。点读量从"反查全部 id"压到 ≤ N=20。
+        # 按 raw 相关分预筛到 _ENTITY_EXPANSION_TOP_K（纯内存，无 IO），再按写入
+        # scope 分组批读真源做生产过滤。读取量从"反查全部 id"压到 ≤ N=20。
         ranked = sorted(raw_contrib.items(), key=lambda kv: kv[1], reverse=True)
         top_n = ranked[:_ENTITY_EXPANSION_TOP_K]
         candidate_ids = [uid for uid, _ in top_n]
 
-        units = {
-            u.id: u
-            for u in load_units(self._kv, scope, candidate_ids)
-        }
+        units = self._load_entity_candidates(candidate_ids, scope_by_uid)
         eligible: list[tuple[str, float]] = []
         for uid, raw in top_n:
             if uid not in units:
@@ -337,6 +399,7 @@ class KeywordRecaller(Recaller):
                 unit_id=uid,
                 score=anchor * boost,
                 channel=RecallChannel.KEYWORD,
+                scope=scope_by_uid.get(uid),
             ))
         batch2.sort(key=lambda u: u.score, reverse=True)
         return batch2
