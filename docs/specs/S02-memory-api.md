@@ -308,10 +308,14 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
-| `options` | 无 | `source_id`、可读取的 `roots` 和 `types`、数据去向 `egress`、最近一次 `job`。DSH 有可用来源时另返回实时解析的 `import_target`，`source_id` 和 `job` 均对应此安装 |
-| `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一 | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation` |
+| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`。DSH 有可用来源时另返回实时解析的 `import_target`，`source_id` 和 `job` 均对应此安装 |
+| `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation` |
 | `apply` | `plan_id` | `job`；重复确认返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前安装最近一次任务 |
+
+WorkBuddy 的 `options.types` 支持 `fact`（长期事实与经验）、`profile`（用户画像）和 `daily_log`（记忆日志）。长期记忆文件归入 `fact`，本地画像和已识别的画像缓存仅在选择 `profile` 后读取。历史会话不在该来源的导入范围内。
+
+WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 和项目标记 `project`。服务端按当前安装生成候选，`source_id` 覆盖整个候选集。预览只接受当前集合中非空、不重复的 ID 列表，不接受客户端路径。省略 `root_ids` 沿用原扫描范围 `roots`，不会附加新发现的工作区。候选集变化后使用旧 `source_id` 预览，或确认时已选来源失效，均返回 409。重试沿用原授权范围，不能另传 `root_ids`。
 
 预览计划有有效期，只可用于原安装、授权与写入范围。预览不保存或变更授权。`apply` 校验
 安装身份、数据去向和可用的私有导入目录后，保存按来源安装、目标安装与完整目标 Scope

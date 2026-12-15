@@ -67,6 +67,8 @@ class ScanResult:
     skipped: list[tuple[str, str]] = field(default_factory=list)
     # Source entries that still exist but only qualify for retaining legacy outputs.
     retained_items: set[tuple[str, ItemId]] = field(default_factory=set)
+    # Whole-file digests before splitting a personal USER.md, keyed by root and collection.
+    legacy_profile_digests: dict[tuple[str, str], str] = field(default_factory=dict)
 
 
 @dataclass

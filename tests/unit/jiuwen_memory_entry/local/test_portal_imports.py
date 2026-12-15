@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from functools import partial
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
@@ -29,6 +30,7 @@ from jiuwen_memory.api import (
 from jiuwen_memory.common.llm.llm_impl import openai_llm  # noqa: F401 - egress registration
 from jiuwen_memory_entry.core.error_response import error_response
 from jiuwen_memory_entry.local.home import MemoryHome
+from jiuwen_memory_entry.local.hosts.registry import workbuddy_import_projects
 from jiuwen_memory_entry.local.http_agents import AgentImportBusyError, HttpAgentTarget
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
@@ -171,6 +173,102 @@ class ImportScenario:
 @pytest.fixture
 def scenario(tmp_path, monkeypatch):
     return ImportScenario(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def workbuddy_sources(scenario, tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv("JIUWEN_WORKBUDDY_PROJECTS", raising=False)
+    root = tmp_path / ".workbuddy"
+    root.mkdir()
+    project = tmp_path / "WorkBuddy" / "example" / ".workbuddy" / "memory"
+    project.mkdir(parents=True)
+    extra = tmp_path / "explicit" / ".workbuddy" / "memory"
+    extra.mkdir(parents=True)
+    scenario.root = str(root)
+    scenario.install = replace(
+        scenario.install, host="workbuddy",
+        instance=InstanceRef("workbuddy", str(root), edition="community", scope="user"),
+    )
+    monkeypatch.setattr(
+        HttpAgentTarget, "source_roots",
+        lambda *_: ImportSources(
+            (str(root), str(extra)), ("fact", "daily_log"),
+            workbuddy_projects=workbuddy_import_projects(root, 10),
+        ),
+    )
+    return root, project, extra
+
+
+def test_workbuddy_only_grants_selected_roots_and_retries_that_subset(scenario, workbuddy_sources):
+    root, project, extra = workbuddy_sources
+    with scenario.endpoint() as imports:
+        options = scenario.request(imports, "options")
+        assert options["roots"] == [str(root), str(extra)]
+        choices = {row["path"]: row for row in options["root_choices"]}
+        assert not choices[str(root)]["project"]
+        assert choices[str(project)]["project"] and choices[str(extra)]["project"]
+        project_id = choices[str(project)]["id"]
+        for invalid in ([], None, project_id, [str(project)], [project_id, project_id], [{}]):
+            with pytest.raises(ValidationError):
+                scenario.preview(imports, types=["fact"], root_ids=invalid)
+        assert not scenario.scans
+        scenario.preview(imports, types=["fact"])
+        assert scenario.scans[-1][0].roots == (str(root), str(extra))
+        preview = scenario.preview(imports, types=["fact"], root_ids=[project_id])
+        assert scenario.scans[-1][0].roots == (str(project),)
+        assert not scenario.saved_grants
+        scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        assert scenario.saved_grants[-1].roots == (str(project),)
+        scenario.apply_report = SyncReport(unconfirmed=1)
+        scenario.workers.pop(0)()
+        (project.parents[2] / "later" / ".workbuddy" / "memory").mkdir(parents=True)
+        with pytest.raises(ValidationError):
+            scenario.preview(imports, retry_job_id=preview["plan_id"], root_ids=[project_id])
+        scenario.preview(imports, retry_job_id=preview["plan_id"])
+        assert scenario.scans[-1][0].roots == (str(project),)
+
+
+def test_disappearing_workbuddy_project_invalidates_preview_and_apply(scenario, workbuddy_sources):
+    _, project, _ = workbuddy_sources
+    with scenario.endpoint() as imports:
+        options = scenario.request(imports, "options")
+        project_id = next(c["id"] for c in options["root_choices"] if c["path"] == str(project))
+        fields = dict(source_id=options["source_id"], types=["daily_log"], root_ids=[project_id])
+        preview = scenario.request(imports, "preview", **fields)
+        project.rmdir()
+        with pytest.raises(ConflictError):
+            scenario.request(imports, "preview", **fields)
+        with pytest.raises(ConflictError):
+            scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        assert not scenario.saved_grants and not scenario.workers
+
+
+def test_other_hosts_reject_workbuddy_source_ids(scenario):
+    with scenario.endpoint() as imports:
+        assert "root_choices" not in scenario.request(imports, "options")
+        with pytest.raises(ValidationError):
+            scenario.preview(imports, types=["fact"], root_ids=["a" * 64])
+        assert not scenario.scans
+
+
+def test_workbuddy_discovery_only_offers_direct_or_configured_workspaces(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    default = tmp_path / "WorkBuddy" / "default"
+    nested = default / "nested"
+    custom = tmp_path / "custom"
+    for path in (default, nested, custom):
+        (path / ".workbuddy" / "memory").mkdir(parents=True)
+    monkeypatch.setenv(
+        "JIUWEN_WORKBUDDY_PROJECTS", os.pathsep.join([str(custom), str(custom), "relative"]),
+    )
+    configured = str(custom / ".workbuddy" / "memory")
+    assert workbuddy_import_projects(tmp_path / "other-home", 10) == (configured,)
+    home = tmp_path / ".workbuddy"
+    assert workbuddy_import_projects(home, 0) == (configured,)
+    assert workbuddy_import_projects(home, 10) == (
+        configured, str(default / ".workbuddy" / "memory"),
+    )
 
 
 def test_running_import_reports_busy_for_a_new_preview_or_confirmation(scenario):
