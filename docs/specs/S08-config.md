@@ -5,8 +5,8 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-12 |
-| 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
+| 最近一次修订日期 | 2026-12-15 |
+| 关联特性文档 | Anthropic 配置见 `docs/features/common/F13-anthropic-messages.md`；`docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
 
@@ -445,7 +445,7 @@ ConfigSource
 
 - 具名 LLM 的端点键由实例身份决定：`llm.default` → `llm.model` / `llm.api_key` /
   `llm.base_url`；`llm.<name>` → `llm.<name>.model` / `llm.<name>.api_key` /
-  `llm.<name>.base_url`。OpenAI 与 DashScope builder 在未显式配置 `config_namespace` 时
+  `llm.<name>.base_url`。OpenAI、DashScope 与 Anthropic builder 在未显式配置 `config_namespace` 时
   按实例名推导该命名空间；匿名内联实例仍使用 `llm.*`。显式 `config_namespace` 只可写在
   实例 `params` 中，必须是非空字符串，不从 `globals` 回退；投影与该实例的读取都使用这个
   有效命名空间，空白或非字符串在装配期失败。不得把它当作非 default 实例正常工作的前置条件。
@@ -458,7 +458,7 @@ ConfigSource
   `clustered` 和 `llm`。内置实现的 `params.llm` 引用具名 LLM，缺省为 `default`。
 - 文档画像通过 `globals.memory_consolidation.llm` 选择具名 LLM 或内联组件，缺省引用 `llm.default`。
 - 对某实现无意义的 key（如 hashing 的 `api_key`）消费方必须忽略，不得当作错误。
-- **消费约定**：OpenAI 兼容 Embedder/LLM、API Reranker 须在每次业务调用路径解析 `model`/`api_key`/`base_url`；连接型 Store 须在取客户端路径解析连接类 key；凭证或连接串变化时重建客户端。
+- **消费约定**：OpenAI 兼容 Embedder/LLM、Anthropic LLM、API Reranker 须在每次业务调用路径解析 `model`/`api_key`/`base_url`；连接型 Store 须在取客户端路径解析连接类 key；凭证或连接串变化时重建客户端。
 - PolicyManager 键（`scope.require_space`、lifecycle 目标等）**不是** ConfigSource key。
 
 ### 同实例晚绑定（优先）与多实例切换（次选）
