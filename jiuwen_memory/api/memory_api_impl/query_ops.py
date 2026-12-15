@@ -521,12 +521,22 @@ class QueryOpsMixin:
                 as_of=options.as_of,
             )
             discover_errors.extend(results.errors)
+            if not results.items:
+                return []
+            fetched_units = run_coro_sync(
+                self._queries.get_for_recall(
+                    scope, [item.unit_id for item in results.items]
+                )
+            )
+            recalled_units = {unit.id: unit for unit in fetched_units}
             units = []
             for item in results.items:
+                unit = recalled_units.get(item.unit_id)
+                if unit is None:
+                    continue
                 try:
-                    unit = self.get(item.unit_id, scope, security=security)
-                    read(MemoryRef.of(unit))
-                    units.append(unit)
+                    verified = read(MemoryRef.of(unit))
+                    units.append(verified)
                 except (PermissionDeniedError, ConflictError, NotFoundError):
                     continue
             return units

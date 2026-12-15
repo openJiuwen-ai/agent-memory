@@ -755,6 +755,17 @@ class CompositeDomainStore(DomainStore):
         self._authorize(access, scope, StorageAction.GET, "memory_unit")
         return self._get_units(scope, unit_ids)
 
+    def get_for_recall(
+        self,
+        scope: Scope,
+        unit_ids: list[str],
+        *,
+        access: StorageAccessContext | None = None,
+        **kwargs: Any,
+    ) -> list[MemoryUnit]:
+        self._authorize(access, scope, StorageAction.GET, "memory_unit")
+        return self._get_units(scope, unit_ids, relax_session=True)
+
     def list(
         self,
         scope: Scope,
@@ -2138,8 +2149,9 @@ class CompositeDomainStore(DomainStore):
         （见 :meth:`KVStore.mget`），故去重与「索引↔真源短暂不一致」的兜底
         都由本方法承担。影子索引路径无此问题——缺失 id 在 SQL 层自然省略。
 
-        ``relax_session=True`` 仅检索物化侧使用：召回放宽了 session 等值（四段），
-        物化回读须同口径放 session 等值，否则跨 session 命中的 unit 拉不到。
+        ``relax_session=True`` 仅检索物化侧使用：文档模式召回默认按四段严格等值
+        （放宽 ``session``），仅在非空 ``space`` 的纯空间 Scope 下按硬分区维放宽主体维；
+        物化回读须同口径，否则跨 session 或经 PEP 授权的纯空间召回命中的 unit 拉不到。
         """
         if not unit_ids:
             return []

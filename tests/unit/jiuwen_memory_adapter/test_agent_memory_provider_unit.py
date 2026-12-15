@@ -3833,11 +3833,14 @@ class TestCredentialIsolationAndProfileOverflow:
 
         class _MiniShadow:
             vec_enabled = False
+            supports_strict_scope = True
 
             def __init__(self, units):
                 self._map = {u.id: u for u in units}
+                self.strict_scopes = []
 
-            def search_fulltext(self, _scope, _query):
+            def search_fulltext(self, _scope, _query, *, strict_scope=False):
+                self.strict_scopes.append(strict_scope)
                 return [ScoredID(id=uid, score=-1.0) for uid in self._map]
 
             def get_units(self, _scope, unit_ids):
@@ -3889,6 +3892,7 @@ class TestCredentialIsolationAndProfileOverflow:
         assert [u.id for u, _ in vdedup.recall(other_normal)] == ["u-normal"]
         assert [u.id for u, _ in kdedup.recall(other_normal)] == ["u-normal"]
         assert [u.id for u, _ in sdedup.recall(other_normal)] == ["u-normal"]
+        assert storage.shadow_index().strict_scopes == [True]
         assert vdedup.recall(cred_unit) == []
         assert kdedup.recall(cred_unit) == []
         assert sdedup.recall(cred_unit) == []

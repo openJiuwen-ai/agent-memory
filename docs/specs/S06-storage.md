@@ -127,7 +127,7 @@ PostgreSQL JSONB 使用完整路径作 key；Elasticsearch 写入时展开为对
 13. **所有 Store 必须实现 `store_type()` 和 `health()`**：继承自 `BaseStore`。
 14. **多租户隔离默认依赖逻辑 scope 边界**：当前不要求物理分库/分 collection，但要求同一逻辑 key/id 在不同 scope 下严格命名空间隔离。
 15. **EncryptedKVStore 只装饰 KV，不实现算法**：写前加密、读后解密通过注入的 `CryptographyProvider` 完成；`list` 在解密后执行 MemoryUnit 过滤，不能把过滤下推到密文 raw KV。
-16. **space 是 scope 的硬分区维度**：`scope_segments(scope)` 使用 `org/space/user/agent/session` 五段；`scope_dims(scope)` 在 `org` 非空时即使 `space==""` 也下推 `space == ""`，避免空 space 查询跨到非空 space。
+16. **space 是 scope 的硬分区维度**：`scope_segments(scope)` 使用 `org/space/user/agent/session` 五段；`scope_dims(scope)` 在 `org` 非空时即使 `space==""` 也下推 `space == ""`，避免空 space 查询跨到非空 space。SQLite 文档影子索引（`SqliteDocumentShadowIndex`）的召回（`search_fulltext` / `search_vector`）与检索物化回读（`get_units(..., relax_session=True)`）默认维持严格四段等值（`org`/`space`/`user`/`agent`，仅放宽 `session`），**仅当传入非空 `space` 且完整 `KERNEL_COORD_KEYS`（`user`/`agent`/`session`）全空的纯空间 Scope**时按硬分区维（`org`/`space`）放宽主体维，杜绝空主体维或仅携带 `session` 绕过空间级授权门控造成跨用户越权；`DocumentShadowIndex.supports_strict_scope` 显式声明严格五维召回能力（缺省 `False`，`ShadowDedup` 在装配阶段校验并拒绝未声明支持的实现，避免运行期静默降级），写入去重传入 `strict_scope=True` 走完整五段等值与向量预过滤；点查（`relax_session=False`）、`find_unit_ids_by_content_hash` 与 `list_units` 仍维持严格五维等值隔离。
 17. **标识唯一性分层**：非空 Space id 在 Space 资源注册表中全局唯一；MemoryUnit 与常规 KV 记录以完整 Scope 内的 ID 定位。当前 SQLite 文档影子索引以 unit_id 为整库主键，写入时拒绝同库重复 ID。
 18. **SSL 声明即生效**：接外部后端的实现统一接受 `ssl_verify` / `ssl_ca_cert` 两个装配参数（默认关闭）。`ssl_verify` 只表示**是否校验服务端证书**，不负责开启加密——加密开关落在连接串上（`rediss://` / `https://` / `sslmode=`）。开启后不得静默降级：缺证书、连接串仍为明文、或连接串自带会覆盖本设置的 TLS 参数，一律在**装配阶段**报错。
 19. **KV 是层级真源**（已实现）：序列化 `MemoryUnit.hierarchy` 与 unit
@@ -306,7 +306,7 @@ globals，inline dict 拒绝），缺省 `"default"`。注意与跨切面开关�
 
 | 类别 | 接口 | 语义 |
 |---|---|---|
-| 领域操作 | `add/update(..., mode: IndexWriteMode = ALL)` / `delete(..., mode: IndexRemoveMode = HARD)` / `get` / `list` / `scopes` | 操作或枚举 MemoryUnit 真源；get 保序并省略缺失，list 返回 items 与 count |
+| 领域操作 | `add/update(..., mode: IndexWriteMode = ALL)` / `delete(..., mode: IndexRemoveMode = HARD)` / `get` / `get_for_recall` / `list` / `scopes` | 操作或枚举 MemoryUnit 真源；get 保序并省略缺失，get_for_recall 供检索物化按召回同口径批量回读（默认委托 get），list 返回 items 与 count |
 | 检索适配 | `preferred_retrieval_pipeline()` / `recall` / `recall_and_get` / `retrieve` | 供 Retriever 选择 recall/get/rank 三步的组合位置 |
 | 横切 | `security` / `health()` | 委托 manager 的统一授权与聚合健康检查 |
 
@@ -659,13 +659,14 @@ shadow 索引；同进程的写入、`edit_md_file` 及完整对账须在读取�
 契约见 F08-document-memory.md（§2 MarkdownStore / §3 影子索引 / §4 写入路径分流 / 决策四写失败
 补偿）。**scope 原生隔离**：影子索引 `memory_unit` 表加 org/space/user/agent/session 五列
 （对齐 KV 五段等值 WHERE），与 project+category 列隔离正交——project 是收窄维
-（`IN ['', value]`），scope 是身份隔离维（严格等值）。`list_units_by_md`（看门狗跨 scope
+（`IN ['', value]`），scope 是身份隔离维。`list_units_by_md`（看门狗跨 scope
 诊断）/`delete_units`（幂等按 unit_id）例外不限 scope。看门狗建新 unit 时按
 `latest_scope_by_md`（同 `list_units_by_md` 跨 scope 不限 WHERE 例外，`rowid DESC LIMIT 1`）
 在删除旧记录之前保存该 md 文件最新一条 unit 的 scope，供新增记录继承；文件全部正文被替换时仍保留原归属。无历史返 None 落空 Scope——修正补登 unit 落空 scope
-列、真实 scope 召回不可见的遗留。**召回放宽 session**：`search_fulltext`/`search_vector`
-的 scope WHERE 只对 org/space/user/agent 四段严格等值，不做 session 等值（记忆跨 session
-共享）；`get_units`/`list_units` 仍五段严格等值（点查/列表不放宽）——召回与点查/列表口径
+列、真实 scope 召回不可见的遗留。**召回与物化作用域口径**：`search_fulltext` /
+`search_vector` 与检索物化回读（`DomainStore.get_for_recall` → `get_units(..., relax_session=True)`）
+默认对 `org`/`space`/`user`/`agent` 四段严格等值（仅放宽 `session`），**仅当入参为非空 `space` 且完整 `KERNEL_COORD_KEYS`（`user`/`agent`/`session`）全空的纯空间 Scope**时按硬分区维（`org`/`space`）放宽主体维，防空主体维或仅 `session` 越权；普通向量召回保持 vec0 四倍过采样后过滤预算契约（不回落全表扫描，`ShadowRecaller` 全文路提供前置过滤互补），写入去重（`ShadowDedup`）要求实现声明 `supports_strict_scope=True` 并传 `strict_scope=True` 强制按完整五维前置预过滤；`DomainStore.get` / `get_units(..., relax_session=False)` /
+`find_unit_ids_by_content_hash` / `list_units` 仍五段严格等值（点查/列表不放宽）——召回与点查/列表口径
 不一致是有意为之的已知边界。
 
 **装配期降级**：embedder 未注入或 sqlite-vec 不可用时，shadow 降级为两表（`memory_unit` +
