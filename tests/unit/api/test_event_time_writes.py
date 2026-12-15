@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import yaml
 
-from jiuwen_memory.api import BatchWriteItem, Modality, Scope, assemble_runtime
+from jiuwen_memory.api import BatchWriteItem, Context, Modality, Scope, assemble_runtime
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.types import Role
@@ -59,6 +59,46 @@ def test_batch_item_event_time_overrides_batch_default(env):
     )
     actual_times = [outcome.units[0].temporal.t_event for outcome in result.outcomes]
     assert actual_times == [EVENT_TIME, OTHER_TIME]
+
+
+def test_search_bare_month_excludes_other_month(env):
+    api, project, security = env
+    august, september = api.batch_add(
+        [
+            BatchWriteItem(content="8月活动 团建 徒步", system_metadata={"infer": False}),
+            BatchWriteItem(content="9月活动 体检 运动", system_metadata={"infer": False}),
+        ],
+        project,
+        security=security,
+    ).outcomes
+    august_unit = august.units[0]
+    september_unit = september.units[0]
+    assert (august_unit.temporal.t_event.month, august_unit.temporal.t_event.day) == (8, 1)
+    assert (september_unit.temporal.t_event.month, september_unit.temporal.t_event.day) == (9, 1)
+
+    result = api.search("8月活动", Context(project), security=security)
+    assert {item.unit_id for item in result.items} == {august_unit.id}
+
+
+@pytest.mark.parametrize(
+    ("content", "query", "day"),
+    [
+        ("8月龄宝宝于9月12日体检", "9月12日体检", 12),
+        ("9月12日宝宝满8月龄体检", "8月龄体检", 12),
+        ("2025-2月 29，2026年9月7日团建", "2026年9月7日团建", 7),
+    ],
+)
+def test_search_skips_non_calendar_months(env, content, query, day):
+    api, project, security = env
+    result = api.batch_add(
+        [BatchWriteItem(content=content, system_metadata={"infer": False})],
+        project,
+        security=security,
+    )
+    unit = result.outcomes[0].units[0]
+    assert (unit.temporal.t_event.month, unit.temporal.t_event.day) == (9, day)
+    hits = api.search(query, Context(project), security=security)
+    assert {item.unit_id for item in hits.items} == {unit.id}
 
 
 def test_batch_event_time_is_independent_of_message_time(env):
@@ -126,3 +166,30 @@ def test_submit_ingest_passes_event_time_to_background_add(env, monkeypatch):
     units = submit.call_args.kwargs["task"]()
     assert units[0].temporal.t_event == EVENT_TIME
 
+
+@pytest.mark.parametrize("text", ["去年（8月）杭州团建", "去年：8月杭州团建"])
+def test_relative_month_punctuation_does_not_assign_current_year(env, text):
+    api, project, security = env
+    result = api.batch_add(
+        [BatchWriteItem(content=text, system_metadata={"infer": False})],
+        project,
+        security=security,
+    )
+    unit = result.outcomes[0].units[0]
+    assert unit.temporal.t_event is None
+    for query in (text, "去年8月杭州团建"):
+        hits = api.search(query, Context(project), security=security)
+        assert unit.id in {item.unit_id for item in hits.items}
+
+
+def test_month_after_invalid_month_filters_unrelated_search(env):
+    api, project, security = env
+    result = api.batch_add(
+        [BatchWriteItem(content="2026年13月，8月活动", system_metadata={"infer": False})],
+        project,
+        security=security,
+    )
+    unit = result.outcomes[0].units[0]
+    assert unit.temporal.t_event.month == 8
+    hits = api.search("9月活动", Context(project), security=security)
+    assert unit.id not in {item.unit_id for item in hits.items}
