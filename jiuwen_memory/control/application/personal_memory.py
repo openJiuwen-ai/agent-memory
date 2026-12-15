@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -28,6 +29,7 @@ from jiuwen_memory.common.type_def import (
     matches_memory_unit,
 )
 from jiuwen_memory.common.type_def.memory_filter import collective_destination_of
+from jiuwen_memory.common.type_def.scope import ScopedUnitKey, scoped_unit_key
 from jiuwen_memory.control.types import MemoryListResult
 from jiuwen_memory.retrieval.types import RetrievalResult, RetrievedItem
 
@@ -62,6 +64,7 @@ class PersonalPage:
     memory_classes: tuple[str, ...] = ()
     lifecycle_counts: dict[str, int] | None = None
     overview: PersonalOverview | None = None
+    offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -111,6 +114,36 @@ def _summarize_overview(units: Sequence[MemoryUnit], zone: ZoneInfo) -> Personal
     return PersonalOverview(start.isoformat(), daily_counts, dict(sources))
 
 
+def _parse_page_anchor(value: dict[str, list[str]]) -> tuple[str, ScopedUnitKey]:
+    if not isinstance(value, dict) or set(value) not in ({"before"}, {"after"}):
+        raise ValidationError("invalid personal page anchor direction")
+    direction, key = next(iter(value.items()))
+    if not isinstance(key, list) or len(key) != 6:
+        raise ValidationError("invalid personal page anchor key")
+    if not all(isinstance(part, str) for part in key) or not key[-1]:
+        raise ValidationError("invalid personal page anchor key")
+    return direction, ScopedUnitKey(*key)
+
+
+def _page_bounds(
+    units: list[MemoryUnit], anchor: tuple[str, ScopedUnitKey], limit: int,
+) -> tuple[int, int]:
+    # 只在已授权、已过滤的当前集合中定位。边界记录被移除时仍能按排序位置续读。
+    direction, boundary = anchor
+
+    def key(unit: MemoryUnit) -> ScopedUnitKey:
+        return scoped_unit_key(unit.scope, unit.id)
+
+    if direction == "before":
+        end = bisect_left(units, boundary, key=key)
+        return (max(0, end - limit), end) if end else (0, limit)
+    start = bisect_right(units, boundary, key=key)
+    if start == len(units):
+        # 末尾记录已全部移除，停留在现有列表的最后一页。
+        start = max(0, len(units) - limit)
+    return start, start + limit
+
+
 def list_personal(
     scopes: Sequence[Scope],
     read_page: Callable[[Scope, int, int], MemoryListResult],
@@ -119,6 +152,7 @@ def list_personal(
     limit: int = 100,
     source: str | None = None,
     snapshot: str | None = None,
+    page_anchor: dict[str, list[str]] | None = None,
     max_units: int = 10000,
     lifecycle: str | None = "active",
     agent: str | None = None,
@@ -131,7 +165,7 @@ def list_personal(
     include_lifecycle_counts: bool = False,
     overview_timezone: str | None = None,
 ) -> PersonalPage:
-    """聚合授权回调返回的条目；条目数超过上限或分页期间计数改变时拒绝。"""
+    """在授权结果上按快照分页，或按给定边界读取最新的相邻记录。"""
     valid_offset = type(offset) is int and offset >= 0
     valid_limit = type(limit) is int and 1 <= limit <= 100
     if not valid_offset or not valid_limit:
@@ -160,6 +194,9 @@ def list_personal(
         raise ValidationError("invalid collective destination")
     if snapshot is not None and not isinstance(snapshot, str):
         raise ValidationError("snapshot must be a string")
+    if page_anchor is not None and (offset or snapshot is not None):
+        raise ValidationError("personal page anchor cannot be combined with offset or snapshot")
+    anchor = _parse_page_anchor(page_anchor) if page_anchor is not None else None
     if offset and not snapshot:
         raise ValidationError("subsequent personal list pages require a snapshot")
     states = ("active", "superseded", "forgotten", "archived")
@@ -188,8 +225,8 @@ def list_personal(
         if any(scope_key(unit.scope) != key for unit in page.items):
             raise ValidationError("personal list item does not match its source scope")
         units.extend(with_memory_source(unit) for unit in page.items)
-    units.sort(key=lambda unit: (scope_key(unit.scope), unit.id))
-    identities = [(scope_key(unit.scope), unit.id) for unit in units]
+    units.sort(key=lambda unit: scoped_unit_key(unit.scope, unit.id))
+    identities = [scoped_unit_key(unit.scope, unit.id) for unit in units]
     if len(set(identities)) != len(identities):
         raise ConflictError(message="personal list changed during pagination")
     sources = tuple(sorted({memory_source(unit) for unit in units}))
@@ -246,9 +283,12 @@ def list_personal(
     token = hashlib.sha256(json.dumps(token_data, ensure_ascii=False).encode()).hexdigest()
     if snapshot is not None and snapshot != token:
         raise ConflictError(message="personal list changed; restart pagination")
+    end = offset + limit
+    if anchor is not None:
+        offset, end = _page_bounds(units, anchor, limit)
     return PersonalPage(
-        units[offset:offset + limit], len(units), token, sources, agents, projects, memory_classes,
-        lifecycle_counts, overview,
+        units[offset:end], len(units), token, sources, agents, projects, memory_classes,
+        lifecycle_counts, overview, offset=offset,
     )
 
 

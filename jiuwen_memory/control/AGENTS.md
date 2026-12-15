@@ -35,6 +35,8 @@ InMemoryEngine 限定个人对话入口。GroupedWriteMixin 消费原有分类�
 个人聚合辅助 `application/personal_memory.py` 在授权回调返回的完整条目集合上筛选来源、
 Agent、文档项目、生命周期、认知层级、记忆分类及正文／标签，再计算 count、snapshot 和分页；
 来源／Agent／项目／记忆分类选项仍来自过滤前的授权集合。不接收或构造客户端身份。
+默认分页校验 snapshot。可选边界分页在同一筛选结果中按完整 Scope 和记录 ID 定位，
+返回实际 offset，禁止与非零请求 offset 或 snapshot 混用。
 
 | 文件 | 职责 |
 |---|---|

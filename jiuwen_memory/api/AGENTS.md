@@ -19,6 +19,7 @@
 
 Portal 入口确定手动新增的范围和来源。实际写入由 `MemoryAPI.add` 执行授权。
 
+个人列表的可选 `page_anchor` 只传给聚合层定位，不能用于选择授权范围、身份或放宽作者过滤。
 个人列表的来源、Agent、文档项目、认知层级、记忆分类、生命周期及正文／标签子串筛选委托控制层在完整
 授权集合上执行后分页；过滤字段不改变授权。来源优先读 source_app，并可对历史记录从
 continuity_connector、author_agent 或 author_principal 的安装身份做兼容解析，不依赖
