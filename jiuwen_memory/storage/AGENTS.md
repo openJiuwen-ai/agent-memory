@@ -441,6 +441,7 @@ DocumentIndexBuilder 委托 DomainStore，ShadowDedup 读取 shadow。文档模�
 ### 时间投影
 
 SQLite KV 的 `scan` 与 `migration_records` 使用区分大小写的字面前缀比较；
+通过 `instr(key, ?) = 1` 保留 NUL 后的字符比较，不能依赖 TEXT `length` 截取前缀。
 不得使用裸 `LIKE`，避免 `%`、`_` 被解析为通配符或 ASCII 大小写混同。
 
 SQLite 影子索引的 temporal 列复用 common/time_utils.epoch_ms，与构建投影和真源过滤一致；缺值哨兵保持字段原有契约。

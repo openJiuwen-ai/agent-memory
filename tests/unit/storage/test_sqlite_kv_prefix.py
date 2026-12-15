@@ -24,6 +24,8 @@ def store():
         ("user_a/", "USER_A/"),
         ("路径/", "其他/"),
         ("user\\a/", "usera/"),
+        ("literal\x00part/", "literal\x00other/"),
+        ("\x00part/", "\x00other/"),
     ],
 )
 def test_scan_matches_literal_prefix(store, prefix, other):
@@ -33,6 +35,7 @@ def test_scan_matches_literal_prefix(store, prefix, other):
     store.insert(SCOPE, prefix + "expired", b"expired", ttl=-1)
     store.insert(Scope(org="other"), prefix + "foreign", b"foreign")
 
+    assert store.get(SCOPE, prefix + "item") == b"child"
     assert dict(store.scan(SCOPE, prefix)) == {prefix: b"exact", prefix + "item": b"child"}
 
 
