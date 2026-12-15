@@ -364,6 +364,14 @@ session 后，只有用命中行的真实 scope 回读，才不会把另一条�
 附到本候选上。无法回带 scope 的旧候选/第三方召回器走同身份 scope 枚举，且只在
 作用域唯一时解析；同 id 命中多个 scope 时报 `MissingMemoryUnit`，不猜。
 
+**实体扩展的预筛读取**：`KeywordRecaller` 的 L2 实体关联扩展在预筛阶段同样按实体记录
+还原的写入 Scope 分组，每组一次 `KVStore.mget_partial` 读取命中子集再做
+`is_retrieval_candidate` 过滤。请求不带 session 时，实体索引对值为 `None` 的过滤维度
+不追加 term（ES 的 `_build_filters` 即如此），会返回其它 session 的实体记录；若仍用
+请求 scope 精确点读，这些跨 session 关联 unit 在到达物化层之前就被判缺失丢掉。
+实体记录缺某一维时退回请求 scope 的同名维度；同一 unit 被不同 Scope 关联时不猜，
+预筛即视为未命中。该路径不放宽严格 `mget` 的「缺失即报错」契约。
+
 
 ### 共享读 helper（`kv.py::load_memory_unit` / `load_units` / `list_units`）
 
@@ -378,9 +386,10 @@ tuple[list[MemoryUnit], int]`：列表读的对称件——`kv.list` + 逐条 `l
 MemoryUnit 记录自然过滤），返回 `(items, count)`；过滤/计数/分页语义全部由 `KVStore.list`
 契约承担，helper 不做二次过滤。
 
-两者供 InMemoryEngine、Dedup._load_unit / Governor._find / Evolver 源读 / KeywordRecaller
-实体扩展等纯按 id 点读场景，以及 LifecycleManager sweep、EvolveJob/MiddleToLongJob
-候选拉取等 KV 专用列表场景共用。CloudEngine 的 MemoryUnit 点读、全量扫描和分页 list
+两者供 InMemoryEngine、Dedup._load_unit / Governor._find / Evolver 源读等纯按 id
+点读场景，以及 LifecycleManager sweep、EvolveJob/MiddleToLongJob 候选拉取等 KV
+专用列表场景共用（KeywordRecaller 实体扩展已改按写入 Scope 分组走 `mget_partial`）。
+CloudEngine 的 MemoryUnit 点读、全量扫描和分页 list
 改经 DomainStore 的 `get` / `list` / `scopes`，不再调用这些 helper。
 
 ### BaseStore（基类，`base.py`）
