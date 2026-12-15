@@ -16,7 +16,7 @@ from jiuwen_memory_entry.local.sync.readers import (
     _source,
     finish_scan,
     markdown_items,
-    since_epoch,
+    older_than,
 )
 
 
@@ -51,11 +51,10 @@ class CodexReader:
     def read(
         self, source: SourceFile, *, since: datetime | None = None
     ) -> Iterable[ImportItem]:
-        cutoff = since_epoch(since)
         if source.path.suffix == ".sqlite":
             return self._facts(source)
         if source.path.suffix == ".jsonl":
-            if cutoff is not None and source.mtime < cutoff:
+            if older_than(source.mtime, since):
                 return []
             return self._rollout(source)
         return markdown_items(
@@ -117,7 +116,6 @@ def _scan_codex(self, access, *, types, since, limit):
 
     result = ScanResult()
     count = 0
-    cutoff = since_epoch(since)
     for root in access.roots:
         db = root / "memories_1.sqlite"
         if db.is_file() and "fact" in types:
@@ -147,7 +145,7 @@ def _scan_codex(self, access, *, types, since, limit):
                     when = datetime.fromisoformat(str(updated)) if updated else None
                 except ValueError:
                     when = None
-                if cutoff is not None and when is not None and when.timestamp() < cutoff:
+                if when is not None and older_than(when, since):
                     result.complete[key] = False
                     continue
                 result.items.append(
@@ -190,7 +188,7 @@ def _scan_codex(self, access, *, types, since, limit):
                     result.complete[key] = False
                     continue
                 try:
-                    if cutoff is not None and path.stat().st_mtime < cutoff:
+                    if older_than(path.stat().st_mtime, since):
                         result.complete[key] = False
                         continue
                     text = access.open_text(path, kind="session_turn")

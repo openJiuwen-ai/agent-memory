@@ -23,7 +23,7 @@ from jiuwen_memory_entry.local.sync.readers import (
     _source,
     finish_scan,
     markdown_items,
-    since_epoch,
+    older_than,
 )
 
 
@@ -142,7 +142,6 @@ def _scan_hermes(access, *, types, since, limit):
 
     result = ScanResult()
     count = 0
-    mtime_cutoff = since_epoch(since)
     for root in access.roots:
         memories_only = root.name == "memories"
         directories = []
@@ -170,7 +169,7 @@ def _scan_hermes(access, *, types, since, limit):
                     result.complete[key] = False
                     continue
                 try:
-                    if mtime_cutoff is not None and path.stat().st_mtime < mtime_cutoff:
+                    if older_than(path.stat().st_mtime, since):
                         result.complete[key] = False
                         continue
                     items = scan_markdown(

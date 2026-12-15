@@ -429,3 +429,44 @@ def test_codex_stage1_fact_keeps_the_source_offset_in_occurred_at(tmp_path):
     )
     assert not after.items, "截止时间晚于该条时不应再导入"
     assert not after.complete[RangeKey(str(tmp_path), "fact")]
+
+
+def test_naive_since_before_1970_still_scans(tmp_path):
+    """Windows 上 datetime.timestamp() 对 1970 前的 naive 时间抛 OSError：--since 1960-01-01
+    这类无时区输入不能因此让整个扫描失败（文件按本地墙钟比较即可）。
+    """
+    since = datetime(1960, 1, 1)
+
+    root = tmp_path / "workbuddy"
+    daily = root / "memory" / "2026-01-02.md"
+    daily.parent.mkdir(parents=True)
+    daily.write_text("old enough", encoding="utf-8")
+    scanned = WorkBuddyReader().scan(
+        _access(root, {"daily_log"}), types=frozenset({"daily_log"}), since=since, limit=None,
+    )
+    assert [item.text for item in scanned.items] == ["old enough"]
+
+    codex = tmp_path / "codex"
+    (codex / "sessions").mkdir(parents=True)
+    (codex / "sessions" / "rollout-x.jsonl").write_text(_rollout_text(), encoding="utf-8")
+    reader = CodexReader()
+    source = next(iter(reader.discover(codex, sessions=True)))
+    assert len(list(reader.read(source, since=since))) == 1
+
+
+def test_naive_since_keeps_the_local_wall_clock_cutoff(tmp_path):
+    """无时区 --since 沿用本地墙钟语义：截止前 1 秒丢弃、截止后 1 秒纳入。"""
+    cutoff = datetime(2026, 1, 1, 12, 0)
+    root = tmp_path / "workbuddy"
+    stale = root / "memory" / "2026-01-01.md"
+    fresh = root / "memory" / "2026-01-02.md"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("stale note", encoding="utf-8")
+    fresh.write_text("fresh note", encoding="utf-8")
+    _set_mtime(stale, cutoff - timedelta(seconds=1))
+    _set_mtime(fresh, cutoff + timedelta(seconds=1))
+
+    result = WorkBuddyReader().scan(
+        _access(root, {"daily_log"}), types=frozenset({"daily_log"}), since=cutoff, limit=None,
+    )
+    assert [item.text for item in result.items] == ["fresh note"]

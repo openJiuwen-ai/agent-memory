@@ -44,11 +44,22 @@ class SourceReader(Protocol):
         ...
 
 
-def since_epoch(value: datetime | None) -> float | None:
-    """since 与文件 mtime、库内时间统一按 epoch 秒比较：naive 输入按本地时间解释（沿用 CLI
-    语义），带时区按真实时刻。折算成 naive 墙钟比较会在夏令时回拨时把先后顺序比反。
+def older_than(moment: float | datetime, since: datetime | None) -> bool:
+    """moment 是否早于增量截止时间 since。
+
+    naive since 按本地墙钟比较（沿用 CLI 语义）：`datetime.timestamp()` 在 Windows 上对
+    1970 年前的日期会抛 OSError，naive 截止时间不能走它。带时区的 since 按真实时刻比较，
+    否则夏令时回拨会把先后顺序比反。
     """
-    return None if value is None else value.timestamp()
+    if since is None:
+        return False
+    if since.tzinfo is not None:
+        epoch = moment.timestamp() if isinstance(moment, datetime) else moment
+        return epoch < since.timestamp()
+    wall = moment if isinstance(moment, datetime) else datetime.fromtimestamp(moment)
+    if wall.tzinfo is not None:
+        wall = wall.astimezone().replace(tzinfo=None)
+    return wall < since
 
 
 def finish_scan(access, result: ScanResult) -> ScanResult:
