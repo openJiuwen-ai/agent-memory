@@ -5,7 +5,7 @@
 | 项 | 值           |
 |---|-------------|
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-12-14 |
+| 最近一次修订日期 | 2026-12-15 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
@@ -298,6 +298,13 @@ HTTP 返回 502。该限制不改变连接、限流、上游 5xx 的原重试分
 （或内建 `TimeoutError` 子类）后抛出，原始异常挂 `__cause__` 保留定位信息。消费方据此
 统一「超时不重试」——超时是确定性失败，重试只会把单次超时放大为 N×timeout；消费侧不得
 依赖具体 SDK 异常类名识别超时（换用其它合法 LLM 插件后同类超时必须同样被识别）。
+
+#### Core 文本模型与网关请求头
+
+现有 OpenAI 兼容后端和 DashScope 保留各自的入口。`agent_core` 通过 Core 客户端处理非流式文本消息。Anthropic Messages 仅接受系统、用户和助手文本，至少包含一条非系统消息。只有原始停止原因为 `end_turn` 或 `stop_sequence` 的非空文本才可交付。截断、拒答和缺失结束原因映射为响应错误。装配和扩展边界见 [F14](../features/common/F14-agent-core-llm.md)。
+
+可通过 `params.llm_headers_env` 给单个模型配置网关附加头。Core 负责过滤和合并。
+探活与业务请求走同一客户端创建路径。附加头不能由聊天参数覆盖，也不能随运行时地址切换而转发。
 
 ### Reranker（`reranker/base.py`）
 
