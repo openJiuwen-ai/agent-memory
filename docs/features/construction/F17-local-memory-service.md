@@ -573,7 +573,7 @@ jiuwen-memory sync revoke <宿主> [--install ID]
 | `profile` 用户画像 | Hermes / WorkBuddy 的 `USER.md`、WorkBuddy 画像缓存的可见正文 | 包含，授权时单独提示含个人信息 | 按画像条目直接写入 |
 | `fact` 长期事实与经验 | Hermes 和 WorkBuddy 的 `MEMORY.md` 各条目、Codex `stage1_outputs.raw_memory`、`~/.codex/memories/` 与 `memories_v2/memory_summary.md` | 包含 | 已是整理过的事实，直接写入，不调用模型抽取 |
 | `daily_log` 每日日志 | WorkBuddy `.workbuddy/memory/<日期>.md` | 包含 | 写为日志类记忆，保留日期 |
-| 角色与行为设定 | WorkBuddy `SOUL.md` / `IDENTITY.md`、各宿主的 `AGENTS.md` | **不提供此类型** | 是给该宿主的指令，导入会影响其他 Agent |
+| 角色与行为设定 | WorkBuddy `SOUL.md` / `IDENTITY.md` / `BOOTSTRAP.md`、各宿主的 `AGENTS.md` | **不提供此类型** | 是给该宿主的指令，导入会影响其他 Agent |
 | `session_turn` 会话历史 | Codex rollout、DSH 会话、Hermes `state.db` | 不包含，需显式加入 | 经抽取写入，一条来源可能产生多条记忆；只取用户与助手可见文本，过滤规则同 D9 |
 
 - DSH 没有内置长期记忆，只能导入会话历史。v4 会话可能由连续追加的多个 zstd 帧组成，读取器跨帧解压并适配桌面版的 `data` 事件和旧版的 `payload` 事件。只读取真实用户发言与助手可见文本。未知格式、压缩帧未写完整或解压后超过 16 MiB 时，跳过对应文件并将扫描范围标为未完整。
@@ -824,7 +824,7 @@ JiuwenSwarm 启用本机模式时经 `init`、`connect` 完成装配，并使用
 | 所有宿主默认开启 hook | DSH、Hermes 需安装代码插件，Hermes 还会替换用户现有的记忆插件；WorkBuddy 事件未核实。只对配置级且已核实的 Codex 默认开启，见 D14 |
 | 所有宿主只用插件接入 | 每家插件接口不同且随版本变化，维护成本高；MCP 一套接法覆盖所有宿主，见 D14 |
 | 扫描宿主私有会话日志作为默认采集 | 格式私有易变，权限、轮转、重复采集成本高（调研 3.5）；改为显式授权后的只读同步，会话历史默认不导入，见 D15 |
-| 同步时导入宿主的角色与行为设定文件 | `SOUL.md`、`IDENTITY.md`、`AGENTS.md` 是给该宿主的指令，导入后会被其他 Agent 召回并当作事实或指令 |
+| 同步时导入宿主的角色与行为设定文件 | `SOUL.md`、`IDENTITY.md`、`BOOTSTRAP.md`、`AGENTS.md` 是给该宿主的指令，导入后会被其他 Agent 召回并当作事实或指令 |
 | 源端删除即同步删除本端记忆 | 宿主可能因容量上限或整理而删除条目，自动删除会丢失仍有价值的记忆；默认只报告，`--mirror-deletes` 显式开启 |
 | 按"本次没读到"判定源端已删除 | `--since`、`--limit`、读取失败、未知格式、中断、目录暂时不可访问都会让条目缺席，可能误删整个来源；只有完整扫描成功的范围才判删，见 D15 |
 | 只按宿主名选择安装 | 同一宿主可能有多个 profile、版本或作用域，按名取第一条会选错凭据与配置；多实例时必须显式指定，见 D14 |
