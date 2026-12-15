@@ -573,6 +573,11 @@ ul.portrait-object-list li::before {
     .agent-consent-meta:empty { display:none; }
     .agent-import-types { display:grid; gap:12px; }
     .agent-import-choice { display:flex; align-items:center; gap:8px; width:fit-content; }
+    .agent-import-paths { max-height:100px; overflow:auto; white-space:pre-line; }
+    .agent-import-projects input[type=search] { margin:12px 0 8px; }
+    .agent-import-roots { max-height:190px; overflow:auto; margin:8px 0; }
+    .agent-import-roots .agent-import-choice { max-width:100%; cursor:pointer; overflow-wrap:anywhere; }
+    .agent-import-roots input { flex-shrink:0; }
     .agent-import-details { margin:4px 0 0 24px; }
     .agent-import-details .agent-import-choice + .agent-import-choice { margin-top:6px; }
     .agent-import-job { margin-top:10px; }
@@ -1070,6 +1075,14 @@ const messages = {
   agentImportSessions: ["从历史对话提取记忆", "Extract memories from chat history"],
   agentImportSources: ["来源路径", "Source paths"],
   agentImportDshShared: ["DSH 桌面版和 Web UI 共用此目录下的会话历史，只需导入一次。", "DSH Desktop and Web UI share the conversations in this directory. Import them once from either client."],
+  agentImportUserRoot: ["包含用户记忆", "Include user memories"],
+  agentImportMoreProjects: [n => '另有 ' + n + ' 个项目', n => n + ' more project' + (n === 1 ? '' : 's')],
+  agentImportSelectedProjects: [(n,total) => '包含项目记忆（已选 ' + n + '/' + total + '）', (n,total) => 'Include project memories (' + n + '/' + total + ' selected)'],
+  agentImportProjectSearch: ["搜索项目名称或路径", "Search project names or paths"],
+  agentImportAllProjects: ["全选项目", "Select all projects"],
+  agentImportMatchedProjects: ["全选搜索结果", "Select all matches"],
+  agentImportNoProjects: ["没有匹配的项目", "No matching projects"],
+  agentImportChooseSource: ["请选择用户记忆或至少一个项目。", "Select user memories or at least one project."],
   agentImportEgress: [destinations => "导入时可能将数据发送到：" + destinations, destinations => "Import may send data to: " + destinations],
   agentImportTruncated: [n => `有 ${n} 处来源内容因读取限制未导入。`, n => `${n} source locations hit read limits and were omitted.`],
   agentImportCounts: [(a,u,i,s,f,p,n) => [a && `新增 ${a}`, u && `更新 ${u}`, i && `此前已处理 ${i}`,
@@ -2883,17 +2896,105 @@ function showImportEgress(egress) {
     ? msg('agentImportEgress', services.join(', ')) : '');
 }
 
-function agentImportChoice(key, checked, onchange) {
+function agentImportChoice(caption, checked, onchange) {
   const input = node('input');
   input.type = 'checkbox';
   input.checked = checked;
   input.onchange = onchange;
   const label = node('label', undefined, 'agent-import-choice');
-  label.append(input, node('span', msg(key)));
-  return {input, label};
+  const text = node('span', caption);
+  label.append(input, text);
+  return {input, label, text};
 }
 
-function renderAgentImportTypes(selection, selected) {
+function renderAgentImportSources(selection, previous) {
+  const container = $('agent-import-sources');
+  const {roots, root_choices: choices} = selection.options;
+  container.append(node('p', msg('agentImportSources'), 'muted'));
+  if (!choices?.some(choice => choice.project)) {
+    for (const root of roots) container.append(node('p', root, 'agent-consent-meta'));
+    return;
+  }
+  const paths = node('p', undefined, 'agent-consent-meta agent-import-paths');
+  container.append(paths);
+  const details = node('details', undefined, 'agent-import-details agent-import-projects');
+  const summary = node('summary');
+  details.open = false;
+  details.append(summary);
+  const panel = node('div');
+  const list = node('div', undefined, 'agent-import-roots');
+  const empty = node('p', msg('agentImportNoProjects'), 'muted');
+  const projects = [];
+  const all = agentImportChoice(msg('agentImportAllProjects'), false, () => {
+    for (const {input, label} of projects) {
+      if (!label.hidden) input.checked = all.input.checked;
+    }
+    changed();
+  });
+  for (const {id, path, project} of choices) {
+    const name = path.split(/[\\/]/).at(-3);
+    const caption = project ? name || path : msg('agentImportUserRoot');
+    const choice = agentImportChoice(caption, previous ? previous.has(id) : true, changed);
+    choice.input.value = id;
+    choice.label.title = path;
+    choice.input.setAttribute('aria-description', path);
+    selection.rootInputs.push(choice.input);
+    if (project) {
+      projects.push({...choice, path: path.toLowerCase()});
+      list.append(choice.label);
+    } else {
+      panel.append(choice.label);
+    }
+  }
+  // Keep focusable controls out of the dialog until the section is opened.
+  details.ontoggle = () => {
+    if (!details.open) return;
+    details.ontoggle = null;
+    if (projects.length > 1) {
+      const search = node('input');
+      search.type = 'search';
+      setText(search, msg('agentImportProjectSearch'), 'placeholder');
+      setText(search, msg('agentImportProjectSearch'), 'aria-label');
+      search.oninput = () => {
+        const query = search.value.trim().toLowerCase();
+        for (const {path, label} of projects) label.hidden = !path.includes(query);
+        setText(all.text, msg(query ? 'agentImportMatchedProjects' : 'agentImportAllProjects'));
+        updateAll();
+      };
+      panel.append(search);
+    }
+    panel.append(all.label, list, empty);
+    details.append(panel);
+    updateAgentImportControls();
+  };
+
+  function updateAll() {
+    const visible = projects.filter(item => !item.label.hidden);
+    const count = visible.filter(item => item.input.checked).length;
+    all.label.hidden = !visible.length;
+    empty.hidden = visible.length > 0;
+    all.input.checked = count > 0 && count === visible.length;
+    all.input.indeterminate = count > 0 && count < visible.length;
+  }
+  function updateSelection() {
+    const selected = choices.filter((_, i) => selection.rootInputs[i].checked);
+    const count = selected.filter(item => item.project).length;
+    const first = selected[0]?.path || msg('agentImportChooseSource');
+    setText(paths, selected.length > 1
+      ? joinText([first, msg('agentImportMoreProjects', selected.length - 1)], ' · ') : first);
+    paths.title = selected.map(item => item.path).join('\n');
+    setText(summary, msg('agentImportSelectedProjects', count, projects.length));
+    updateAll();
+  }
+  function changed() {
+    updateSelection();
+    agentImportTypesChanged();
+  }
+  updateSelection();
+  return details;
+}
+
+function renderAgentImportTypes(selection, selected, projectOptions) {
   const container = $('agent-import-types');
   const available = selection.options.types;
   const existing = [
@@ -2903,7 +3004,7 @@ function renderAgentImportTypes(selection, selected) {
   ].filter(([type]) => available.includes(type));
   if (existing.length) {
     const group = node('div');
-    const master = agentImportChoice('agentImportExisting', true, agentImportTypesChanged);
+    const master = agentImportChoice(msg('agentImportExisting'), true, agentImportTypesChanged);
     group.append(master.label);
     if (existing.length === 1 && existing[0][0] === 'fact') {
       master.input.value = 'fact';
@@ -2913,7 +3014,7 @@ function renderAgentImportTypes(selection, selected) {
       const details = node('details', undefined, 'agent-import-details');
       details.append(node('summary', msg('agentImportDetails')));
       const children = existing.map(([type, key]) => {
-        const choice = agentImportChoice(key, !selected || selected.has(type), () => {
+        const choice = agentImportChoice(msg(key), !selected || selected.has(type), () => {
           master.input.checked = children.every(input => input.checked);
           master.input.indeterminate = !master.input.checked && children.some(input => input.checked);
           agentImportTypesChanged();
@@ -2932,10 +3033,11 @@ function renderAgentImportTypes(selection, selected) {
       selection.inputs.push(...children);
       group.append(details);
     }
+    if (projectOptions) group.append(projectOptions);
     container.append(group);
   }
   if (available.includes('session_turn')) {
-    const history = agentImportChoice('agentImportSessions', selected?.has('session_turn') || false,
+    const history = agentImportChoice(msg('agentImportSessions'), selected?.has('session_turn') || false,
       agentImportTypesChanged);
     history.input.value = 'session_turn';
     selection.inputs.push(history.input);
@@ -3074,8 +3176,10 @@ function updateAgentImportControls() {
     || !selectedAgentImportTypes(selection).includes('profile');
   const primary = agentImportPrimaryAction(selection);
   setText(submit, msg(primary));
+  const roots = selection?.rootInputs || [];
+  const noSource = roots.length > 0 && !roots.some(input => input.checked);
   submit.disabled = loading || primary === 'agentImportRunning' || (running && primary !== 'agentImportDone')
-    || (primary === 'agentImportPreview' && !selection?.inputs.some(input => input.checked));
+    || (primary === 'agentImportPreview' && (noSource || !selection?.inputs.some(input => input.checked)));
   for (const input of types.querySelectorAll('input')) {
     input.disabled = running || loading;
   }
@@ -3099,6 +3203,9 @@ async function showAgentImport(client, name) {
 }
 
 async function loadAgentImportOptions(selection, selected) {
+  const previous = selection.rootInputs?.length
+    ? new Set(selection.rootInputs.filter(input => input.checked).map(input => input.value)) : null;
+  selection.rootInputs = [];
   selection.sending = true;
   selection.optionsFailed = false;
   selection.options = null;
@@ -3116,11 +3223,8 @@ async function loadAgentImportOptions(selection, selected) {
       if (selection.host === 'dsh') {
         $('agent-import-sources').append(node('p', msg('agentImportDshShared'), 'muted'));
       }
-      $('agent-import-sources').append(node('p', msg('agentImportSources'), 'muted'));
-      for (const root of data.roots) {
-        $('agent-import-sources').append(node('p', root, 'agent-consent-meta'));
-      }
-      renderAgentImportTypes(selection, selected);
+      const projectOptions = renderAgentImportSources(selection, previous);
+      renderAgentImportTypes(selection, selected, projectOptions);
     }
     setText($('agent-import-summary'), selection.inputs.length ? '' : msg('agentImportNoSource'));
     showImportEgress(data.egress || []);
@@ -3165,8 +3269,10 @@ async function runAgentImport(reextract = null) {
   if (plan) renderAgents();
   try {
     if (!plan) {
+      const rootIds = selection.rootInputs.filter(input => input.checked).map(input => input.value);
       const result = await request('agent_import', {
         action: 'preview', install_id: selection.target, source_id: selection.options.source_id,
+        ...(!retry && selection.rootInputs.length ? {root_ids: rootIds} : {}),
         ...(retry ? {retry_job_id: selection.job.job_id} : reextract ? {reextract} : {types: selected}),
       });
       if (agentImportSelection !== selection) return;

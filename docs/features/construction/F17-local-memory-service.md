@@ -56,7 +56,7 @@
 | Codex | 旧版 `~/.codex/memories_1.sqlite` 的 `stage1_outputs.raw_memory` 与 `~/.codex/memories/*.md`；新版 `~/.codex/memories_v2/memory_summary.md` 整合摘要 | `~/.codex/sessions/年/月/日/rollout-*.jsonl`，用户与助手消息在 `response_item`（`type=message`），本轮最终回答也见 `event_msg` 的 `task_complete.last_agent_message` | 本机确认两种记忆布局 |
 | DSH | **无内置长期记忆** | `~/.dsh/sessions/<工作区>/session-*/session.v4.jsonl.zstd`：zstd 压缩、带格式版本（当前 v4）的事件流 | 本机 0.2.2-rc.1 实查结构 |
 | Hermes | `~/.hermes/memories/MEMORY.md`（环境事实与经验）、`USER.md`（用户画像）；每个 profile 另有 `~/.hermes/profiles/<名>/memories/` | `~/.hermes/state.db`（SQLite） | 官方文档摘要 |
-| WorkBuddy | `~/.workbuddy/USER.md`（用户信息）、`SOUL.md` / `IDENTITY.md`（行为与角色设定）；项目内 `.workbuddy/memory/<日期>.md` 每日日志；企业版可能在 `~/.codebuddy/memories/<项目>/` | 未知 | 社区文章，来源互相矛盾 |
+| WorkBuddy | 用户目录 `MEMORY.md`（长期事实）、`USER.md`（用户画像）、`memory/*_memory.md`（画像缓存）；项目记忆目录下的 `MEMORY.md` 和日期日志 | 不支持导入 | 社区版 5.11.3 安装包与 #428 样例，其他版本待客户端实测 |
 
 JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写入该 SDK 配置的数据目录；改为 Local Provider 后，则使用 Local 服务自己的数据目录，两者默认不是同一份存储。需要延续 SDK 中已有的个人记忆、任务和绑定时，必须显式迁移，见 D12。
 
@@ -588,8 +588,8 @@ jiuwen-memory sync revoke <宿主> [--install ID]
 
 | 类型 | 来源举例 | 默认授权 | 写入方式 |
 |---|---|---|---|
-| `profile` 用户画像 | Hermes / WorkBuddy 的 `USER.md` | 包含，授权时单独提示含个人信息 | 写为用户画像类记忆 |
-| `fact` 长期事实与经验 | Hermes `MEMORY.md` 各条目、Codex `stage1_outputs.raw_memory`、`~/.codex/memories/` 与 `memories_v2/memory_summary.md` | 包含 | 已是整理过的事实，直接写入，不调用模型抽取 |
+| `profile` 用户画像 | Hermes / WorkBuddy 的 `USER.md`、WorkBuddy 画像缓存的可见正文 | 包含，授权时单独提示含个人信息 | 按画像条目直接写入 |
+| `fact` 长期事实与经验 | Hermes 和 WorkBuddy 的 `MEMORY.md` 各条目、Codex `stage1_outputs.raw_memory`、`~/.codex/memories/` 与 `memories_v2/memory_summary.md` | 包含 | 已是整理过的事实，直接写入，不调用模型抽取 |
 | `daily_log` 每日日志 | WorkBuddy `.workbuddy/memory/<日期>.md` | 包含 | 写为日志类记忆，保留日期 |
 | 角色与行为设定 | WorkBuddy `SOUL.md` / `IDENTITY.md`、各宿主的 `AGENTS.md` | **不提供此类型** | 是给该宿主的指令，导入会影响其他 Agent |
 | `session_turn` 会话历史 | Codex rollout、DSH 会话、Hermes `state.db` | 不包含，需显式加入 | 经抽取写入，一条来源可能产生多条记忆；只取用户与助手可见文本，过滤规则同 D9 |
@@ -754,7 +754,7 @@ jiuwen-memory scan revoke
 | Codex | `JIUWEN_CODEX_HOME` > `CODEX_HOME` > `~/.codex` | 单实例 | 长期记忆、会话 | 待实测（自带记忆默认关闭，开关位于 `config.toml`） |
 | DSH | `JIUWEN_DSH_HOME` > `DSH_HOME` > `~/.dsh`，以及 `desktop`、`web` 中实际存在的 profile；Windows 首次启动前 desktop 可由有效安装证据形成候选 | 每个 profile 一个实例；首次启动候选对应 desktop | 会话（无内置长期记忆） | 不涉及 |
 | Hermes | `JIUWEN_HERMES_HOME` > `HERMES_HOME` > Windows `%LOCALAPPDATA%\hermes` > `~/.hermes`，以及 `profiles/<名>/` | 每个 profile 一个实例 | `MEMORY.md`、`USER.md`；发现对应 `state.db` 后可选会话 | 待实测（内置记忆配置项） |
-| WorkBuddy | 社区版 `JIUWEN_WORKBUDDY_HOME` > `WORKBUDDY_CONFIG_DIR` > `~/.workbuddy`；企业版 `JIUWEN_CODEBUDDY_HOME` > `~/.codebuddy`。项目日志位于用户追加目录下的 `.workbuddy/memory/` 或 `.codebuddy/memory/` | 每个 edition 一个用户级实例；显式项目级接入按 edition + project root 独立识别 | `USER.md` 等长期记忆、项目每日日志；会话不支持 | 待实测（能否单独关闭未知） |
+| WorkBuddy | 社区版 `JIUWEN_WORKBUDDY_HOME` > `WORKBUDDY_CONFIG_DIR` > `~/.workbuddy`；企业版 `JIUWEN_CODEBUDDY_HOME` > `~/.codebuddy`。项目记忆位于工作区的 `.workbuddy/memory/` 或 `.codebuddy/memory/` | 每个 edition 一个用户级实例；显式项目级接入按 edition + project root 独立识别 | `MEMORY.md` 长期事实、`USER.md` 与画像缓存、记忆日志；会话不支持 | 待实测（能否单独关闭未知） |
 
 - 每家的特征文件声明在宿主注册表中，以选定版本的实测结果定稿。只有目录且没有受支持的安装证据时标为"疑似"：列出供用户判断，不自动接入。
 - **Hermes 根实例**：探测到的 `profile=default` 是根实例，接入时写根 `config.yaml`（`profiles/default/config.yaml` 不是它的配置），避免默认实例与命名 profile 的配置目录混用。
@@ -1095,7 +1095,12 @@ D15 当前实现与设计核对结果：
 - USER 旧账本迁移：升级前只同步过整份 `USER.md`（`:file` 来源行）的安装，首次全量扫描出现按条目的新项时，旧 `:file` 行按替换处理，旧引用进入待清理并按统一删除条件清理，不依赖 `--mirror-deletes`；旧行不会阻塞判删或与新条目长期并存。
 - 判删：`--mirror-deletes` 下，`--since` / `--limit`、文件读取失败、未知格式、中断、来源根暂时不可访问，均不删除任何记忆；完整扫描后缺席超过一半时要求确认；导入后被人工编辑过的输出不被删除也不被替换。
 - SQLite 读取：宿主持有写事务时，读取器在 2 秒内返回一致快照或报告该范围跳过，不阻塞宿主。
-- 每家读取器用实测样例覆盖：Hermes `MEMORY.md` / `USER.md` 与 profile 目录；WorkBuddy `USER.md` 与每日日志，且 `SOUL.md`、`IDENTITY.md` 不被导入；Codex `memories_1.sqlite` 与 rollout；DSH v4 会话可读、未知版本跳过并报告。
+- 每家读取器用实测样例覆盖：Hermes `MEMORY.md` / `USER.md` 与 profile 目录；WorkBuddy `MEMORY.md`、`USER.md`、画像缓存与每日日志，且 `SOUL.md`、`IDENTITY.md` 不被导入；Codex `memories_1.sqlite` 与 rollout；DSH v4 会话可读、未知版本跳过并报告。
+- WorkBuddy 社区版 5.11.3 的用户文件可位于安装数据目录的 `user-<ID>-personal/` 下。单账号按文件优先读取该目录，缺失时兼容旧版根目录文件。保留包含账号目录的相对路径作为逻辑集合，缓存仅匹配相同 ID。不能从多个个人目录的时间戳推断登录身份，因此遇到多个个人目录时跳过账号数据并报告扫描不完整。项目数据仍需单独授权项目目录。
+- 固定个人 HTTP Portal 与绑定目标安装的本机 Operator Portal 共用 WorkBuddy 来源探测，后者在独立进程中使用已保存的宿主目录。保留扫描授权中已有的项目。社区版使用默认用户目录时，额外在条目预算内列举 `~/WorkBuddy` 的直接子目录。服务端还可用 `JIUWEN_WORKBUDDY_PROJECTS` 指定社区版工作区绝对路径，按 `os.pathsep` 分隔。仅提供有普通 `.workbuddy/memory` 目录的候选，跳过链接和联接点。此发现过程不读取记忆正文，也不向自动接入追加目录。通过服务端候选 ID 选择来源，避免由浏览器指定任意本机路径。
+- 验证覆盖先导入用户目录 6 条，再勾选项目新增 1 条长期事实和 1 条日期日志，回读共 8 条。未选项目不参与导入，重复预览新增 0 条。项目位于用户目录下时，以项目记忆目录作为来源根，用户目录递归扫描跳过嵌套项目。仅选项目与同时选择用户和项目之间切换，未改动的项目条目不重复导入。
+- 单一个人目录中的 `USER.md` 仅在整份正文摘要与同一安装、授权、来源根和目标空间下的旧整文件记录一致时，才可接续旧画像。按旧版口径在过滤模板及拆分前比对，不凭目录数量推断账号归属。完整扫描且所有新条目处理成功后才释放旧引用，后续清理仍受统一删除条件约束。无法确认时保留旧记录。
+- WorkBuddy 的画像缓存同时包含可见正文和原始账户数据。按文件名区分画像授权，在 Markdown 切分和计算摘要前仅提取 `Memory Block` 正文，避免把更新时间、版本号和 JSON 备份写成记忆。空画像、空白模板不产生新条目，仅刷新缓存时间或版本不应触发重导。旧版导入的缓存碎片不做批量清理，手动导入继续保留缺席来源。
 - 导入的记忆带 `source_app`、来源根与稳定条目标识，其他已连接 Agent 可在目标空间召回；原作者只作为声称作者保存。
 - 单条写入失败不影响其他条目；只有确认未产生写入的失败在下次同步自动重试，结果未知的失败进入恢复规则或 `unconfirmed`，不自动重写。
 - 复用既有单元：先经 MCP 手工写入一条记忆，再导入相同内容（内核去重复用了该单元），之后撤销导入并选择删除，原记忆仍可读；`--mirror-deletes` 判删、替换清理与崩溃恢复对它同样只解除关联。

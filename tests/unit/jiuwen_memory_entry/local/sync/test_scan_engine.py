@@ -18,12 +18,13 @@ from jiuwen_memory.api import (
 from jiuwen_memory_entry.local.capture_filter import CONTEXT_CLOSE, CONTEXT_OPEN
 from jiuwen_memory_entry.local.sync.access import SourceAccess
 from jiuwen_memory_entry.local.sync.engine import SyncEngine
-from jiuwen_memory_entry.local.sync.grant import new_grant
+from jiuwen_memory_entry.local.sync.grant import change_grant, new_grant
 from jiuwen_memory_entry.local.sync.ledger import SourceRow, SyncLedger
 from jiuwen_memory_entry.local.sync.model import ImportItem, ItemId, RangeKey, ScanResult
 from jiuwen_memory_entry.local.sync.plan import PlanChanged, SyncPlan
 from jiuwen_memory_entry.local.sync.readers import split_markdown
 from jiuwen_memory_entry.local.sync.readers.hermes import HermesReader
+from jiuwen_memory_entry.local.sync.readers.workbuddy import WorkBuddyReader
 
 pytestmark = pytest.mark.unit
 
@@ -609,17 +610,18 @@ def test_sync_ignores_reflowed_context(tmp_path):
     ledger.close()
 
 
-def test_reflow_only_profile_entry_does_not_block_legacy_migration(tmp_path):
+@pytest.mark.parametrize("collection", ["p:USER", "USER.md"])
+def test_reflow_only_profile_entry_does_not_block_legacy_migration(tmp_path, collection):
     ledger = SyncLedger(tmp_path / "l.db")
     api = API()
     root = str(tmp_path)
     grant = new_grant([root], types={"profile"}, target_space="init")
     item = ImportItem(
-        item_id=ItemId("profile", "p:USER", "u1"),
+        item_id=ItemId("profile", collection, "u1"),
         text=f"{CONTEXT_OPEN}reflowed recall{CONTEXT_CLOSE}",
         root=root,
     )
-    legacy_key = f"{grant.grant_id}|{grant.target_space}|{root}|profile|p:USER|file"
+    legacy_key = f"{grant.grant_id}|{grant.target_space}|{root}|profile|{collection}|file"
     ledger.upsert("i", legacy_key, ["oldunit"], "olddigest", 0.0)
     result = ScanResult(items=[item], complete={RangeKey(root, "profile"): True})
     report = SyncEngine(api, ledger).run_scan(
@@ -664,6 +666,113 @@ class DedupAPI(API):
 
 def _security():
     return SimpleNamespace(auth=SimpleNamespace(actor=Scope(org="o", user="u")))
+
+
+@pytest.mark.parametrize(
+    "scenario", ["moved", "different", "multiple", "limited", "incomplete", "failed", "retained"]
+)
+def test_workbuddy_migrates_only_verified_personal_profile(tmp_path, scenario, monkeypatch):
+    root = tmp_path / ".workbuddy"
+    personal = root / "user-a-personal"
+    personal.mkdir(parents=True)
+    text = "# USER.md - About Your Human\n- **Name:** An\n- **City:** Shenzhen"
+    install = _install()
+    install.host = "workbuddy"
+    grant = new_grant([str(root)], types={"profile"}, target_space="init")
+    if scenario == "different":
+        grant = change_grant(grant, mirror_deletes=True)
+    old_id = ItemId("profile", "USER.md", "file")
+    old_key = f"{grant.grant_id}|init|{root}|{old_id}"
+    previous = ScanResult(
+        items=[ImportItem(item_id=old_id, root=str(root), text=text)],
+        complete={RangeKey(str(root), "profile"): True},
+    )
+    api = DedupAPI({})
+    with closing(SyncLedger(tmp_path / "ledger.db")) as ledger:
+        engine = SyncEngine(api, ledger, check_target_outputs=True, isolate_unconfirmed=True)
+        first = engine.run_scan(_security(), install, Reader(previous), Access(), grant)
+        assert first.added == 1
+        if scenario == "multiple":
+            (root / "user-b-personal").mkdir()
+        if scenario == "incomplete":
+            (root / "memory").mkdir()
+            (root / "memory" / "a_memory.md").write_text("broken", encoding="utf-8")
+        current = text.replace("An", "Bob") if scenario == "different" else text
+        (personal / "USER.md").write_text(current, encoding="utf-8")
+
+        def scan(**options):
+            return engine.run_scan(
+                _security(), install, WorkBuddyReader(), SourceAccess(grant), grant, **options
+            )
+
+        preview = scan(dry_run=True)
+        assert ledger.get("i", old_key) and not api.deleted
+        if scenario == "retained":
+            monkeypatch.setattr(api, "supports_conditional_delete", lambda: False)
+        if scenario == "failed":
+            add = api.add
+
+            def fail_second(value, scope, **kwargs):
+                if "Shenzhen" in value:
+                    raise RuntimeError("write failed")
+                return add(value, scope, **kwargs)
+
+            monkeypatch.setattr(api, "add", fail_second)
+            partial = scan()
+            assert partial.added == 1 and partial.unconfirmed == 1
+            assert scan().blocked == 1
+            assert ledger.get("i", old_key) and ledger.get_output("u0").refcount == 1
+            assert not api.deleted
+            return
+        report = scan(limit=1) if scenario == "limited" else scan()
+        assert not report.failed
+        if scenario not in {"moved", "retained"}:
+            assert ledger.get("i", old_key) and ledger.get_output("u0").refcount == 1
+            assert not api.deleted and not ledger.pending_for_space("init")
+            return
+        assert len(preview.pending) == report.added == 2
+        assert all("|profile|user-a-personal/USER.md|" in key for key in preview.pending)
+        assert ledger.get("i", old_key) is None
+        assert ledger.get_source("i", str(root), str(old_id), "init") is None
+        if scenario == "retained":
+            assert not api.deleted
+            assert ledger.get_output("u0").refcount == 0
+            assert [row.unit_id for row in ledger.pending_for_space("init")] == ["u0"]
+            return
+        assert api.deleted == ["u0"]
+        assert scan().skipped == 2 and api.deleted == ["u0"]
+
+
+@pytest.mark.parametrize("parent", ["projects", "memory"])
+def test_workbuddy_nested_project_keeps_identity_when_switching_roots(tmp_path, parent):
+    home = tmp_path / ".workbuddy"
+    project = home / parent / "demo" / ".workbuddy" / "memory"
+    project.mkdir(parents=True)
+    (project / "MEMORY.md").write_text("- use FastAPI", encoding="utf-8")
+    install = _install()
+    install.host = "workbuddy"
+    only = new_grant([str(project)], types={"fact"}, target_space="init")
+    both = change_grant(only, roots=(str(home), str(project)))
+    user = change_grant(only, roots=(str(home),))
+    api = DedupAPI({})
+    with closing(SyncLedger(tmp_path / "ledger.db")) as ledger:
+        engine = SyncEngine(api, ledger, check_target_outputs=True, isolate_unconfirmed=True)
+
+        def scan(grant, **options):
+            return engine.run_scan(
+                _security(), install, WorkBuddyReader(), SourceAccess(grant), grant, **options
+            )
+
+        assert not scan(user, dry_run=True).writes
+        assert scan(only).added == 1
+        assert not scan(both, dry_run=True).pending
+        assert scan(both).skipped == 1
+        assert not scan(only, dry_run=True).pending
+        assert api.synced == ["use FastAPI"]
+        (home / "MEMORY.md").write_text("- use FastAPI", encoding="utf-8")
+        report = scan(both)
+        assert (report.added, report.skipped) == (1, 1)
+        assert {row.root for row in ledger.sources_for_install("i")} == {str(home), str(project)}
 
 
 def _source_key(grant, inner):

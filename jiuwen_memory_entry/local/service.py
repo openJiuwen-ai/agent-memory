@@ -1734,11 +1734,11 @@ class _LocalAgentImportTarget:
             return ImportSources()
         roots, types = result.get("roots"), result.get("types")
         profiles = result.get("dsh_profiles", [])
-        if not isinstance(roots, list) or not isinstance(types, list):
-            return ImportSources()
-        if not isinstance(profiles, list) or not all(isinstance(p, str) for p in profiles):
-            return ImportSources()
-        return ImportSources(tuple(roots), tuple(types), tuple(profiles))
+        projects = result.get("workbuddy_projects", [])
+        for values in (roots, types, profiles, projects):
+            if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+                return ImportSources()
+        return ImportSources(tuple(roots), tuple(types), tuple(profiles), tuple(projects))
 
 
 @dataclass(frozen=True)
