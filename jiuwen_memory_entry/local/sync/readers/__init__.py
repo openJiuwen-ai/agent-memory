@@ -46,7 +46,8 @@ class SourceReader(Protocol):
 
 def since_epoch(value: datetime | None) -> float | None:
     """since 与文件 mtime、库内时间统一按 epoch 秒比较：naive 输入按本地时间解释（沿用 CLI
-    语义），带时区按真实时刻。折算成 naive 墙钟比较会在夏令时回拨时把先后顺序比反。"""
+    语义），带时区按真实时刻。折算成 naive 墙钟比较会在夏令时回拨时把先后顺序比反。
+    """
     return None if value is None else value.timestamp()
 
 
