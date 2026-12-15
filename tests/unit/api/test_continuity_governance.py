@@ -1296,6 +1296,58 @@ def test_list_filters_quarantined_source_without_failing_the_page(tmp_path):
         runtime.close()
 
 
+def test_list_without_continuity_filters_before_pagination(tmp_path, monkeypatch):
+    runtime, api, project, owner, _ops, config = _runtime(tmp_path)
+    workbuddy = Scope(**config["globals"]["continuity_connectors"]["workbuddy"]["actor"])
+    try:
+        task = api.continuity_task(
+            project, TaskRequest("create", "create"), security=_security(owner)
+        )
+        task = api.continuity_task(
+            project,
+            TaskRequest(
+                "bind",
+                "bind",
+                task["task_id"],
+                task["revision"],
+                connector_id="workbuddy",
+                context_id="session",
+            ),
+            security=_security(owner),
+        )
+        binding_id = task["task"]["bindings"][-1]["binding_id"]
+        ordinary = []
+        for index in range(3):
+            ordinary.append(
+                api.add(f"ordinary {index}", project, security=_security(owner))[0].content
+            )
+            if index < 2:
+                api.add(
+                    f"continuity {index}",
+                    project,
+                    security=_security(workbuddy),
+                    continuity=ContinuityWrite(
+                        task["task_id"], binding_id, f"event-{index}",
+                    ),
+                )
+
+        monkeypatch.setattr(api, "_continuity", None)
+        monkeypatch.setattr(api, "_continuity_connectors", {})
+
+        first = api.list(project, security=_security(owner), offset=0, limit=2)
+        second = api.list(project, security=_security(owner), offset=2, limit=2)
+        contents = [unit.content for unit in (*first.items, *second.items)]
+
+        assert first.count == 3
+        assert second.count == 3
+        assert len(first.items) == 2
+        assert len(second.items) == 1
+        assert sorted(contents) == sorted(ordinary)
+        assert not any(content.startswith("continuity ") for content in contents)
+    finally:
+        runtime.close()
+
+
 def test_list_drops_entries_whose_dependency_evidence_changed(tmp_path, monkeypatch):
     """`list` must not hand back a conclusion `get` already refuses to read."""
     runtime, api, project, owner, ops, config = _runtime(tmp_path)

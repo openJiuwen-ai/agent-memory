@@ -93,7 +93,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 标题和块间分隔符同样参与检查；未登记正文及跨授权范围的同正文副本拒绝编辑。
 
 
-- 画像读写与增量输入都经过 DomainStore 统一授权。影子索引声明增量能力后才装配画像；新增记忆和正文更正进入后续窗口，来源按用户范围归集。长期摘要在同一文件原子保存正文和来源引用，读取时复核条目。
+- 画像读写与增量输入都经过 DomainStore 统一授权。影子索引声明增量能力后才装配画像；新增记忆和正文更正进入后续窗口，来源按用户范围归集，不按项目名或共享标记预筛项目和团队记忆，排除明确属于其他作者的条目。长期摘要正文与来源校验信息分别保存在 Markdown 和影子库，读取时复核条目。
 - 默认本地用户的 Dreaming 画像存放于文档根下的 `memory/dreaming/user_profile.md`。其他用户范围通过摘要使用各自的子目录。看门狗跳过当前和旧版画像路径，画像正文及其游标由画像流程共同维护。
 
 - **显式维护能力**：内置 KV 通过公开 migration_identity、原子 compare_exchange 和声明过的有界 migration_records 迭代支持受控维护，不回退全量 scan。内存 KV 的读写、枚举和 CAS 在实例方法内持有同一把锁，过期清理也在锁内；SQLite 的 insert/CAS 在取得实例锁和数据库写锁后检查状态与到期时间，冲突插入不覆盖。EncryptedKV 的扫描/迁移能力不用于正常读取，保留到期语义且不复活扫描后消失的记录。缺少可靠枚举/CAS 时明确不支持。
@@ -121,6 +121,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 
 4. **kv/fs 对 key/路径做命名空间隔离**  
    同一逻辑 key 在不同 scope 下是相互隔离的不同物理键。`KVStore.scan(scope, prefix)` 物理约束在该 scope 内，不跨 scope。
+   Redis 的普通扫描与迁移扫描共用 `_escape_redis_glob`，将完整 Scope 命名空间及 key 前缀按字面转义；普通扫描在 `MGET` 前校验完整字面前缀，禁止读取不匹配的 key。
    原始记录有界前缀扫描 `scan_prefix` 由 SQLite、内存实现，PrivacyKVStore 只转发。不能用全量 `scan` 后截断替代。
 
 5. **KV list 先过滤再分页**

@@ -195,24 +195,19 @@ class _ContinuityConnectorPolicy:
 
 class ContinuityOpsMixin:
     def _source_available(self, scope, connector) -> bool:
-        """A connector's source is available only if enabled AND not quarantined."""
+        """A marked source is available only when continuity can verify its governance."""
         if not connector:
             return True
         if scope is None:
             # Merged results without a trusted per-item Scope cannot be checked against
             # scope-local quarantine state; never infer it from user metadata.
             return False
-        enabled = self._continuity_connectors.get(connector, {}).get(
-            "enabled", connector in self._continuity_connectors
-        )
-        if not enabled:
+        configured = self._continuity_connectors.get(connector)
+        if configured is not None and not configured.get("enabled", True):
             return False
-        if (
-            self._continuity is not None
-            and self._continuity.source_quarantine(scope, connector) is not None
-        ):
+        if self._continuity is None:
             return False
-        return True
+        return self._continuity.source_quarantine(scope, connector) is None
 
     def _guard_continuity_snapshot(self, unit, security):
         """Recheck explicit dependencies on every public snapshot read, even if disabled."""

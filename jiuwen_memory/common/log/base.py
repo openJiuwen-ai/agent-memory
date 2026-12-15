@@ -6,10 +6,12 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 import threading
 from collections import UserList, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MethodType
 from typing import Any
 
 from jiuwen_memory.common.errors import ValidationError
@@ -368,6 +370,39 @@ class _DispatchHandler(logging.Handler):
         del record
 
 
+def _raise_builtin_output_error(record: logging.LogRecord) -> None:
+    """将 emit 捕获的异常交回分发器，由它在处理器锁外生成安全诊断。"""
+    error = sys.exception()
+    if logging.raiseExceptions and error is not None:
+        raise error
+
+
+class _BuiltinStreamHandler(logging.StreamHandler):
+    """SDK 自建的终端输出。"""
+
+    handleError = staticmethod(_raise_builtin_output_error)
+
+
+class _BuiltinFileHandler(logging.FileHandler):
+    """SDK 自建的文件输出。"""
+
+    handleError = staticmethod(_raise_builtin_output_error)
+
+
+def _external_stream_error(handler: logging.StreamHandler, record: logging.LogRecord) -> None:
+    """外部流可能由多个日志器共享，仅抑制 SDK 记录的标准库报错块。"""
+    if record.name.partition(".")[0] not in _SDK_LOG_ROOTS:
+        logging.Handler.handleError(handler, record)
+
+
+def _protect_external_stream(handler: logging.Handler) -> None:
+    """保留处理器身份和自定义错误回调，避免重复安装。"""
+    if not isinstance(handler, logging.StreamHandler):
+        return
+    if type(handler).handleError is logging.Handler.handleError:
+        vars(handler).setdefault("handleError", MethodType(_external_stream_error, handler))
+
+
 def _build_handlers(
     settings: _LogSettings,
     business_handler: logging.Handler | None,
@@ -388,7 +423,7 @@ def _build_handlers(
             destinations.append((business_handler, filters["business"]))
 
         if settings.output in {"builtin", "both"}:
-            stream_handler = logging.StreamHandler()
+            stream_handler = _BuiltinStreamHandler()
             stream_handler.setLevel(settings.level)
             stream_handler.setFormatter(formatter)
             install_privacy_filter(stream_handler)
@@ -397,7 +432,7 @@ def _build_handlers(
 
             if settings.log_file:
                 os.makedirs(os.path.dirname(settings.log_file) or ".", exist_ok=True)
-                file_handler = logging.FileHandler(settings.log_file, encoding="utf-8")
+                file_handler = _BuiltinFileHandler(settings.log_file, encoding="utf-8")
                 owned_handlers.append(file_handler)
                 file_handler.setLevel(settings.level)
                 file_handler.setFormatter(formatter)
@@ -533,6 +568,11 @@ def setup_logging(config=None, *, log_handler: logging.Handler | None = None) ->
                 settings, log_handler, compiled_filters
             )
             snapshots = _install_router(router, settings.level)
+            for logger, _, _ in snapshots:
+                for handler in logger.handlers:
+                    _protect_external_stream(handler)
+            if log_handler is not None and settings.output in {"business", "both"}:
+                _protect_external_stream(log_handler)
             _LOGGING_STATE = _LoggingState(settings, log_handler, router, owned_handlers)
         except BaseException:
             if snapshots and router is not None:

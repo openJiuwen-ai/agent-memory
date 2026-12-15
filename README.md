@@ -30,12 +30,14 @@
 
 openJiuwen **agent-memory** (also known as Jiuwen Memory) is an open-source long-term memory system for AI agents, delivering persistent, searchable, and self-evolving memory across sessions. Whether used with local coding agents or custom AI applications, it integrates cleanly without framework lock-in.
 
+https://github.com/user-attachments/assets/81e0cf17-dd00-42b5-9a57-9948f9b6b265
+
 ### Key Highlights
 
 - **Multiple Integration Surfaces**: Offers a local CLI and Web Portal, standard **MCP** integration, an in-process **Python SDK**, and an **HTTP API** — all backed by a unified `MemoryAPI`.
 - **Hybrid Retrieval & Self-Evolving Memory**: Combines raw text, keyword (BM25), vector, and Markdown document memory with hybrid recall, reranking, and continuous extraction, conflict resolution, and decay.
 - **Modular, Configurable Pipeline**: Both memory construction and retrieval run on a composable pipeline. Swap embedding models, LLM extractors, rerankers, and storage backends (In-Memory, SQLite, Redis, Milvus, Elasticsearch, PostgreSQL, or Neo4j) via YAML configuration without changing application code.
-- **Multi-Tenant Isolation & Governance**: Enforces `org + space` scope isolation, retrieval trajectory tracing, and audit logs, with [MindVault](jiuwen_memory_adapter/agent_security/README.md) available for sensitive-memory egress control.
+- **Multi-Tenant Isolation & Governance**: Enforces `org + space` scope isolation, retrieval trajectory tracing, and audit logs, with [memoryVault](jiuwen_memory_adapter/agent_security/README.md) available for sensitive-memory use and egress control in managed openJiuwen agents and [WorkSwarm Work and Code sessions](jiuwen_memory_adapter/jiuwenswarm/README.md).
 
 ---
 
@@ -279,11 +281,12 @@ To run LoCoMo instead, set `benchmark: locomo` in `evaluation/config.yml` and re
 
 ## Contributing
 
-Contributions are welcome via Issues and Pull Requests:
+Contributions are welcome via open feature tasks, Issues, and Pull Requests:
 
-- Report bugs or request features in [GitHub Issues](https://github.com/openJiuwen-ai/agent-memory/issues)
-- Submit [pull requests](https://github.com/openJiuwen-ai/agent-memory/pulls) targeting the **`mem2.0`** branch (first-time contributors must sign the [CLA](https://gitcode.com/openJiuwen/community/blob/main/cla/cla%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md))
-- Review [AGENTS.md](AGENTS.md) and the [openJiuwen Contribution Guide](https://www.openjiuwen.com/contribute) before submitting
+- **Open Feature Call**: Browse and claim community-open features and tasks in [Open Feature Call #817](https://github.com/openJiuwen-ai/agent-memory/issues/817)
+- **Bug Reports & Ideas**: [GitHub Issues](https://github.com/openJiuwen-ai/agent-memory/issues)
+- **Pull Requests**: Submit [pull requests](https://github.com/openJiuwen-ai/agent-memory/pulls) targeting the **`mem2.0`** branch (first-time contributors must sign the [CLA](https://gitcode.com/openJiuwen/community/blob/main/cla/cla%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md))
+- **Guidelines**: Review [AGENTS.md](AGENTS.md) and the [openJiuwen Contribution Guide](https://www.openjiuwen.com/contribute) before submitting
 
 ---
 
@@ -297,7 +300,7 @@ Official channels for discussions, issue feedback, and collaboration:
 - **X (Twitter)**: [Jiuwen Memory (@jiuwenmemory)](https://x.com/jiuwenmemory)
 - **Reddit**: [u/openJiuwen](https://www.reddit.com/user/openJiuwen/)
 - **DEV Community**: [dev.to/openjiuwen](https://dev.to/openjiuwen)
-- **Email**: [contact@openjiuwen.com](mailto:contact@openjiuwen.com)
+- **Email**: [jiuwenmemory@outlook.com](mailto:jiuwenmemory@outlook.com)
 <!-- Reserved for additional multi-platform official accounts -->
 
 ---

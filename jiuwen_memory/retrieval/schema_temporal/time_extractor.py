@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 
 from jiuwen_memory.common.llm.base import LLM
+from jiuwen_memory.common.time_utils import YEAR_MONTH_RANGE
 
 from .model import EventTimePrecision
 
@@ -173,12 +174,7 @@ def _rule_based(text: str, now: datetime) -> ExtractedTimeWindow:
 
 
 def _absolute_range(text: str) -> ExtractedTimeWindow:
-    range_match = re.search(
-        r"(?P<sy>\d{4})\s*年(?:\s*(?P<sm>\d{1,2})\s*月)?"
-        r"\s*(?:至|到|—|-|~|～)\s*"
-        r"(?P<ey>\d{4})\s*年(?:\s*(?P<em>\d{1,2})\s*月)?",
-        text,
-    )
+    range_match = YEAR_MONTH_RANGE.search(text)
     if range_match:
         try:
             start = _month_or_year_start(range_match.group("sy"), range_match.group("sm"))

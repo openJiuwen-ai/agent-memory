@@ -1,6 +1,7 @@
 """Real Markdown/shadow storage, SDK plugin, local browser authentication and HTTP calls."""
 
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -285,7 +286,7 @@ def test_http_profile_prefetch_is_owner_bound(tmp_path, built_component):
             )
             store.add(owner, [unit])
         summary = LongTermMemorySummary(store, lambda: SimpleNamespace(
-            chat=lambda messages: json.dumps(list(json.loads(messages[-1].content))),
+            chat=lambda messages: _summary_reply(json.loads(messages[-1].content)),
         ))
         personal = Scope(org=owner.org, user=owner.user)
         summary.summarize_documents(
@@ -442,7 +443,7 @@ def test_trusted_http_prefetch_reads_bound_team_summary(tmp_path, built_componen
             system_metadata=collective_landing_metadata("team", team, shareable=True),
         )])
         summary = LongTermMemorySummary(store, lambda: SimpleNamespace(
-            chat=lambda _: '["1"]',
+            chat=lambda _: json.dumps({"summary": rule}),
         ))
         summary.summarize_documents(
             owner, [owner], collective_document_path("team", team),
@@ -1090,7 +1091,7 @@ def test_profile_skips_document_store_without_summary_support(
 
     monkeypatch.setattr(SqliteDocumentShadowIndex, "supports_profile_inputs", False)
     monkeypatch.setattr(
-        EchoLLM, "chat", lambda *_args, **_kwargs: '["1"]',
+        EchoLLM, "chat", lambda *_args, **_kwargs: '{"summary":"喜欢吃苹果。"}',
     )
     security = internal_context(build_dev_authenticator())
     owner = security.auth.actor
@@ -1125,7 +1126,7 @@ def test_profile_skips_document_store_without_summary_support(
         assert "profile_path" not in job.detail
         assert job.detail["summary_paths"] == ["memory/memory_summary.md"]
         summary = (tmp_path / "memory" / "memory_summary.md").read_text(encoding="utf-8")
-        assert summary.startswith("# 长期记忆摘要\n\n- ")
+        assert summary.startswith("# 长期记忆摘要\n\n")
         assert "<!--" not in summary
         assert not (tmp_path / "memory" / ".memory_summary.meta.json").exists()
         assert not (tmp_path / "memory" / ".memory_summary.lock").exists()
@@ -1157,7 +1158,7 @@ def test_long_term_summary_rechecks_selected_memory_before_publish(
                 [unit] = store.get(owner, ["a"])
                 unit.segments[0].content = "持续使用青苹果"
                 store.update(owner, [unit])
-                return '["1"]'
+                return '{"summary":"喜欢吃苹果。"}'
             return "记录长期偏好。"
 
         monkeypatch.setattr(EchoLLM, "chat", respond)
@@ -1188,7 +1189,8 @@ def test_portal_profile_summary_reads_and_edits_existing_dreaming_document(
     owner = security.auth.actor
     path = tmp_path / profile_document.relative_path(owner)
     path.parent.mkdir(parents=True)
-    path.write_text(profile_document.pack("## 用户偏好\n- 先给结论。\n", 7), encoding="utf-8")
+    initial_text = "## 用户偏好\n- 先给结论。\n\n<!-- keywords: 结论优先 | 中文交流 -->\n"
+    path.write_text(profile_document.pack(initial_text, 7), encoding="utf-8")
     runtime = assemble_runtime(config=document_config(tmp_path))
     try:
         portal = start_portal(runtime, security_provider=lambda: security)
@@ -1207,6 +1209,7 @@ def test_portal_profile_summary_reads_and_edits_existing_dreaming_document(
             assert browser.call("dreaming-activity", {"scope": {"user": "other"}})[0] == 400
             status, initial = browser.call("profile_summary", {})
             assert status == 200 and initial["body"] == "## 用户偏好\n- 先给结论。\n"
+            assert initial["keywords"] == "结论优先 | 中文交流"
             assert browser.call("profile-summary", {"scope": {"user": "other"}})[0] == 400
             with pytest.raises(PermissionDeniedError):
                 runtime.api.read_md_file(
@@ -1225,7 +1228,7 @@ def test_portal_profile_summary_reads_and_edits_existing_dreaming_document(
                 )
             assert browser.call("profile-summary-edit", {"body": "new", "revision": None})[0] == 400
             status, saved = browser.call("profile_summary_edit", {
-                "body": "## 个人偏好与协作方式\n- 回答用中文。\n",
+                "body": "## 个人偏好与协作方式\n回答用中文。\n",
                 "revision": initial["revision"],
             })
             assert status == 200
@@ -1664,7 +1667,7 @@ def test_memory_consolidation_discovers_same_id_updates_and_archives_duplicates(
         if "new_memories" in request:
             return "## 水果\n" + "\n".join(request["new_memories"])
         if "未来仍值得查阅" in messages[0].content:
-            return json.dumps(list(request))
+            return _summary_reply(request)
         return json.dumps({
             "decisions": [{**pair, "action": "keep"} for pair in request["pairs"]],
         })
@@ -1730,6 +1733,7 @@ def test_default_kv_dreaming_updates_memory_units_without_a_profile(
     from jiuwen_memory.common.type_def import LifecycleState, MemoryTier, MemoryUnit, Segment
     from jiuwen_memory.control.engine import MemoryEngine
     from jiuwen_memory.control.types import MemoryPatch, UpdateMode
+    from jiuwen_memory.storage.store_manager import StoreManager
 
     security = internal_context(build_dev_authenticator())
     owner = security.auth.actor
@@ -1810,6 +1814,18 @@ def test_default_kv_dreaming_updates_memory_units_without_a_profile(
             assert detail["retry_requires_reconciliation"] == "true"
             assert store.get(owner, ["d"])[0].lifecycle is LifecycleState.ARCHIVED
 
+        def repair_key(version):
+            target = ["personal", owner.org, owner.space, owner.user]
+            key = json.dumps([version, target], ensure_ascii=False)
+            digest = hashlib.sha256(key.encode()).hexdigest()
+            return f"/dreaming/consolidation/{digest}/repair"
+
+        kv_store = built_component(StoreManager).kv()
+        v3 = repair_key("clusters-v3")
+        v2 = repair_key("clusters-v2")
+        journal = kv_store.get(owner, v3)
+        assert kv_store.compare_and_swap(owner, v3, journal, None)
+        assert kv_store.compare_and_swap(owner, v2, None, journal)
         repaired = []
 
         def observe_refresh(units):
@@ -1837,7 +1853,7 @@ def test_dreaming_reuses_persisted_clusters_and_moves_an_edited_member(
     owner = security.auth.actor
     config = document_config(tmp_path)
     key = json.dumps(
-        ["clusters-v2", ["personal", owner.org, owner.space, owner.user]], ensure_ascii=False,
+        ["clusters-v3", ["personal", owner.org, owner.space, owner.user]], ensure_ascii=False,
     )
 
     attempts = 0
@@ -1848,7 +1864,7 @@ def test_dreaming_reuses_persisted_clusters_and_moves_an_edited_member(
         if "new_memories" in payload:
             return "## 偏好\n" + "\n".join(payload["new_memories"])
         if "未来仍值得查阅" in messages[0].content:
-            return '[]'
+            return '{"summary":""}'
         assert "max_tokens" not in options
         attempts += 1
         if attempts == 1:
@@ -1971,8 +1987,9 @@ def test_personal_dreaming_replays_owned_private_collective_records(
     bucket = replace(owner, agent="main_agent")
     other = replace(bucket, user="another-user")
     security = new_request_context(AuthContext(actor=owner, role=Role.USER), surface=surface)
-    key = json.dumps(["clusters-v2", ["personal", owner.org, owner.space, owner.user]])
-    old_cursor = json.dumps([key, [owner.org, owner.space, owner.user]])
+    target = ["personal", owner.org, owner.space, owner.user]
+    key = json.dumps(["clusters-v3", target])
+    old_cursor = json.dumps([json.dumps(["clusters-v2", target]), target[1:], "owner-replay"])
 
     with closing(assemble_runtime(config=document_config(tmp_path))) as runtime:
         store = built_component(MemoryEngine).document_store
@@ -2007,9 +2024,9 @@ def test_personal_dreaming_replays_owned_private_collective_records(
             time.sleep(0.01)
 
         assert job.status.value == "succeeded", job.detail
-        assert job.detail["archived_ids"] == ["team-b"]
+        assert set(job.detail["archived_ids"]) == {"team-b", "project-b"}
         members = store.consolidation_members(owner, [bucket, other], key)
-        assert {member.unit_id for member in members} == {"team-a", "project-a", "project-b"}
+        assert {member.unit_id for member in members} == {"team-a", "project-a"}
         [wrong] = store.get(bucket, ["wrong-author"])
         [unrelated] = store.get(other, ["other-owner"])
         assert wrong.lifecycle is unrelated.lifecycle is LifecycleState.ACTIVE
@@ -2050,9 +2067,10 @@ def test_memory_consolidation_uses_only_bound_collective_memory(
         if "未来仍值得查阅" in messages[0].content:
             candidates = json.loads(messages[-1].content)
             reviews.append(candidates)
-            return json.dumps([
-                label for label, body in candidates.items() if "今天下午" not in body
-            ])
+            candidates["memories"] = [
+                body for body in candidates["memories"] if "今天下午" not in body
+            ]
+            return _summary_reply(candidates)
         if "核对一组" in messages[0].content:
             return '{"decisions": []}'
         return "长期偏好已经核对。"
@@ -2143,7 +2161,7 @@ def test_memory_consolidation_uses_only_bound_collective_memory(
                 body = (tmp_path / path).read_text(encoding="utf-8")
                 key = PurePosixPath(path).parent.name
                 assert (tmp_path / path).with_name("MEMORY.md").exists()
-                assert body.startswith("# 长期记忆摘要\n\n- ") and key in body
+                assert body.startswith("# 长期记忆摘要\n\n") and key in body
                 assert "今天下午" not in body and "another-team" not in body
                 assert all(other not in body for other in binding.values() if other != key)
             project_summary = PurePosixPath(collective_document_path(
@@ -2215,7 +2233,7 @@ def test_dreaming_partitions_daily_memory_and_summarizes_owned_documents(
         if "new_memories" in payload:
             return "## 画像\n保留用户确认的信息。"
         if "未来仍值得查阅" in messages[0].content:
-            return json.dumps(list(payload))
+            return _summary_reply(payload)
         return '{"decisions": []}'
 
     monkeypatch.setattr(EchoLLM, "chat", respond)
@@ -2331,7 +2349,7 @@ def test_consolidation_same_id_in_different_sessions(
             })
         if "new_memories" in payload:
             return "## 偏好\n- 喜欢水果"
-        return json.dumps(list(payload))
+        return _summary_reply(payload)
 
     monkeypatch.setattr(EchoLLM, "chat", respond)
     with closing(assemble_runtime(config=config)) as runtime:
@@ -2396,7 +2414,7 @@ def test_consolidation_cancellation_keeps_already_committed_results(
             if stage == "in_profile":
                 cancel.set()
             return "## 偏好\n- 喜欢吃苹果"
-        return json.dumps(list(payload))
+        return _summary_reply(payload)
 
     monkeypatch.setattr(EvolveJob, "check_cancelled", check)
     monkeypatch.setattr(EchoLLM, "chat", respond)
@@ -2450,6 +2468,78 @@ def test_consolidation_cancellation_keeps_already_committed_results(
         assert all((tmp_path / path).exists() for path in expected_paths)
 
 
+@pytest.mark.parametrize("stage", ["summary", "profile"])
+def test_dreaming_failure_preserves_consolidation_window(
+    tmp_path, monkeypatch, built_component, stage,
+):
+    from jiuwen_memory.api import EvolveMode, assemble_runtime
+    from jiuwen_memory.common.errors import LLMTimeoutError
+    from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
+    from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
+    from jiuwen_memory.control.engine import MemoryEngine
+
+    security = internal_context(build_dev_authenticator())
+    owner = security.auth.actor
+    failing = True
+
+    def respond(_model, messages, **_kwargs):
+        payload = json.loads(messages[-1].content)
+        profile = "new_memories" in payload
+        if failing and stage == ("profile" if profile else "summary"):
+            raise LLMTimeoutError("model gateway timed out")
+        if profile:
+            return "## 偏好\n- 喜欢用表格"
+        if "memories" in payload:
+            return json.dumps({"summary": " ".join(payload["memories"])})
+        return json.dumps(list(payload))
+
+    monkeypatch.setattr(EchoLLM, "chat", respond)
+    with closing(assemble_runtime(config=document_config(tmp_path))) as runtime:
+        store = built_component(MemoryEngine).document_store
+        units = []
+        for identifier, body, memory_class in (
+            ("fact", "喜欢吃苹果", "long_term_memory"),
+            ("profile-input", "喜欢用表格", "user_profile"),
+        ):
+            units.append(MemoryUnit(
+                id=identifier, scope=owner, tier=MemoryTier.SEMANTIC,
+                segments=[Segment(content=body)], system_metadata={"memory_class": memory_class},
+            ))
+        store.add(owner, units)
+        page = store.consolidation_page
+        windows = []
+        advance = store.advance_consolidation
+        advances = []
+
+        def record_window(*args, **kwargs):
+            through, units = page(*args, **kwargs)
+            windows.append((through, [unit.id for unit in units]))
+            return through, units
+
+        def record_advance(scope, buckets, key, through, *, access):
+            advance(scope, buckets, key, through, access=access)
+            advances.append(through)
+
+        monkeypatch.setattr(store, "consolidation_page", record_window)
+        monkeypatch.setattr(store, "advance_consolidation", record_advance)
+
+        def dream():
+            job_id = runtime.api.evolve(owner, EvolveMode.MEMORY_CONSOLIDATE, security=security)
+            return _wait_for_memory_consolidation(runtime.api, job_id, owner, security)
+
+        failed = dream()
+        assert failed.status.value == "failed", failed.detail
+        assert failed.detail["error_type"] == "LLMTimeoutError"
+        assert "fact" in windows[0][1]
+        assert not advances
+
+        failing = False
+        retried = dream()
+        assert retried.status.value == "succeeded", retried.detail
+        assert windows[1] == windows[0]
+        assert advances == [windows[0][0]]
+
+
 def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
     tmp_path, monkeypatch, built_component,
 ):
@@ -2469,7 +2559,10 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
     calls = []
 
     class Consolidation(MemoryConsolidationOperator):
-        def consolidate_units(self, scope, *args, result, **kwargs):
+        def consolidate_units(
+            self, scope, buckets, document, matches, authorize_read, authorize_write,
+            check_cancelled, access, groups, *, collective=None, result, replay_personal=False,
+        ):
             calls.append(("consolidation", scope))
             return result
 
@@ -2511,3 +2604,7 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
             assert job.status.value == "succeeded", job.detail
             assert job.detail["profile_path"]
             assert calls == [("consolidation", owner), ("summary", owner), ("profile", owner)]
+
+
+def _summary_reply(payload):
+    return json.dumps({"summary": " ".join([payload["draft"], *payload["memories"]]).strip()})

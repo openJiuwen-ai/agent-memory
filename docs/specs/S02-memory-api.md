@@ -251,6 +251,7 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 浏览器使用同源 JSON POST。页面通过会话获取认证身份，使用 Scope 和记录 ID 定位已有
 记录。服务端按当前身份检查记录归属和权限，历史记录缺少用户标识时还会核对作者。
 普通 HTTP 客户端继续使用原认证、请求和返回格式。
+本地 Swarm 安装会话的画像读写、手动整理和整理状态查询使用服务端核实的安装项目及其用户。
 
 | 页面操作 | HTTP 路径 | 请求内容 | 主要响应字段 |
 |---|---|---|---|
@@ -285,7 +286,7 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 
 #### 任务记忆
 
-三个任务入口只接受已认证的同源 Portal 会话。HTTP 用 `http.portal_task_space` 绑定空间；本机服务优先读取已认证安装的固定项目。SDK 宿主通过 `launch_url(task_space=...)` 绑定，SDK Provider 可配置 `portal.task_space`。组织取自认证身份；共享 Portal 固定使用签发链接的 Provider。浏览器不能指定 Scope、凭据或实例。没有空间绑定或运行时未提供任务能力时，目录返回 `available: false` 与 `space_unbound` 或 `task_memory_unsupported`；权限错误仍正常返回。本机 Operator 未绑定任务空间时聚合当前组织已登记的全部空间，任务和正文命中增加 `space` 字段；空间超过 1000 个时目录返回 `space_budget_exceeded`，不静默返回部分空间。
+三个任务入口只接受已认证的同源 Portal 会话。HTTP 用 `http.portal_task_space` 绑定空间；本机服务优先读取已认证安装的固定项目。SDK 宿主通过 `launch_url(task_space=...)` 绑定，SDK Provider 可配置 `portal.task_space`。组织取自认证身份；共享 Portal 固定使用签发链接的 Provider。浏览器不能指定 Scope、凭据或实例。绑定目标安装的本机 Operator 会在会话签发时固化安装项目，并在每次任务请求复核安装连接状态、令牌、主体和项目；任一不一致返回 403，不把已打开页签静默切换到重新连接后的新项目。没有空间绑定或运行时未提供任务能力时，目录返回 `available: false` 与 `space_unbound` 或 `task_memory_unsupported`；权限错误仍正常返回。仅真正未绑定目标的独立 Operator 聚合当前组织已登记的全部空间，任务和正文命中增加 `space` 字段；空间超过 1000 个时目录返回 `space_budget_exceeded`，不静默返回部分空间。
 
 目录默认只读摘要，按不区分大小写的子串匹配标题、描述，按标题和 ID 排序。非空关键词且 `search_records: true` 时，另外在符合状态筛选的任务中搜索获授权的记忆正文；完整任务 ID 始终直接点查摘要并应用状态筛选，状态计数为 `null`。其他查询的状态计数基于空间内可见任务。
 
@@ -297,7 +298,11 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 
 #### 第三方 Agent 历史记忆导入
 
-固定个人 HTTP Portal 提供浏览器专用 `POST /v1/agent_import`。接口要求当前个人管理会话及本机回环访问。请求使用已接入卡片的 `install_id`；服务端决定来源目录和目标范围。管理会话的 `agent_connections` 状态附带 `history_import` 及按安装标识索引的 `import_jobs`。
+固定个人 HTTP Portal，以及绑定了已连接目标安装的本机 Operator Portal，提供浏览器专用
+`POST /v1/agent_import`。接口要求当前管理会话及本机回环访问。请求使用已接入卡片的
+`install_id`；服务端决定来源目录和目标范围。本机 Operator 的导入身份和写入范围必须来自
+入口绑定的目标安装，普通未绑定 Operator 会话不开放该能力。管理会话的
+`agent_connections` 状态附带 `history_import` 及按安装标识索引的 `import_jobs`。
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
@@ -306,7 +311,15 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 | `apply` | `plan_id` | `job`；重复确认返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前安装最近一次任务 |
 
-预览计划有有效期，只可用于原安装、授权与写入范围。预览不保存或变更同步授权。`apply` 校验安装快照与数据去向后保存授权并启动任务，启动前的冲突返回 409。后台复核发现来源或数据去向变化时，任务置为 `changed`，上次实际导入记录仍可查询。任务还可处于 `running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`state`、`started_at` 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、`unprocessed`、`truncated`。
+预览计划有有效期，只可用于原安装、授权与写入范围。预览不保存或变更授权。`apply` 校验
+安装身份、数据去向和可用的私有导入目录后，保存按来源安装、目标安装与完整目标 Scope
+分区的 Portal 授权并启动任务；该授权不覆盖 CLI 定时同步授权。启动前的冲突返回 409。
+执行期间同时持有来源与目标安装的同步锁，断开任一方会被拒绝；每次提交前重新校验两边的
+连接状态、令牌主体及目标项目范围。撤销或断开后保留已完成结果并停止后续写入。后台复核
+发现来源或数据去向变化时，任务置为 `changed`，上次实际导入记录仍可查询。任务还可处于
+`running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`state`、`started_at`
+及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
+`unprocessed`、`truncated`。
 
 候选抽取阶段发生模型服务错误或超时，且可以确认派生记忆尚未提交时，条目计入 `failed`，用户可重新预览并确认导入。`unconfirmed` 计入写入结果无法核实的来源条目，包括因历史写入结果未知而暂停重试的选中条目。正常写入中的条目仍计入 `unprocessed`。其他符合条件的条目仍可预览和导入。
 
@@ -497,6 +510,16 @@ SDK 分发器处理记录期间，同一线程产生的嵌套 SDK 记录会跳�
 不包含日志正文、异常消息或源码内容。正则匹配、准备匹配正文时抛出的普通异常同样
 按输出隔离；未配置规则的输出不需要为匹配提前生成正文。故障提示直接写入 `stderr`，
 不受正文正则过滤。
+
+SDK 自建的终端和文件处理器格式化或写入失败时，各自跳过该次输出。
+默认向 `stderr` 报告上述故障提示，省略原始日志模板和参数；应用设置
+`logging.raiseExceptions=False` 时静默处理。
+
+首次装配时，SDK 对以下外部 `StreamHandler`（含 `FileHandler`）的标准库默认错误回显做保护：
+已经挂在 `agent_memory` 或 `jiuwen_memory` 根日志器上的处理器，以及通过 `log_handler`
+启用的业务处理器。它们处理这两个命名空间的记录时，跳过标准库的错误报文和参数转储。
+共享同一处理器的其他命名空间仍按原方式报错。业务自定义的 `handleError` 和装配后新挂接
+的处理器由应用负责。处理器对象、过滤器和关闭责任保持原有约定。
 
 脱敏本身抛出普通异常时，不能确认记录已安全处理，因此丢弃整条记录，不交给 SDK 管理的任何输出。
 SDK 只向 `stderr` 写安全故障提示，不让日志异常中断调用；源日志器上的脱敏 Filter 和
@@ -1354,7 +1377,7 @@ def read_md_file(
 
 `user_profile.md` 使用 `whole_document=True` 读取。Context 使用明确的本人
 `Scope(org, space, user)`，行范围和 Context 扩展须留空。返回 `{"body": ..., "revision": ...}`，
-未生成时两个字段均为空。该路径不经块索引。
+未生成时两个字段均为空。有效的末行关键词注释从正文中分离，作为可选字段 `keywords` 返回，词间以 ` | ` 分隔。该路径不经块索引。
 
 普通文件读改的 `md_filename` 仅接受非空 basename；`coords.project` 和团队键仅接受
 单个路径分量。拒绝 `.`、`..`、路径分隔符、盘符及控制字符，非法输入返回 `ValidationError`，
@@ -2336,7 +2359,11 @@ API 返回终端。普通 HTTP `/v1`、CLI 与 MCP 机器工具不注册这些�
 
 ## 群体文档入口
 
-`add` 与 `add_async` 通过 `system_metadata["sources"]` 接收瞬态来源对象数组。每段含 `id`、`role`（`user`、`agent` 或 `assistant`）和 `text`。带来源的调用使用空 `content`。来源与 `coords` 在入口校验，来源正文不存入条目。签名及 HTTP 顶层字段沿用原接口。
+`add` 与 `add_async` 通过 `system_metadata["sources"]` 接收瞬态来源对象数组。每段含 `id`、`role`（`user`、`agent` 或 `assistant`）和 `text`。带来源的调用使用空 `content`。来源与 `coords` 在入口校验，自动抽取的原始来源正文不直接存入条目。签名及 HTTP 顶层字段沿用原接口。
+
+默认群体来源仍使用 `infer=True` 抽取。显式日记允许 `system_metadata={"infer": false, "record_kind": "daily", "sources": [...]}`，仅接受一段不带 selection 的来源，role 仍为 user/agent/assistant。该路径不调用抽取模型，按来源观察日期为原文加 `[YYYY-MM-DD]` 锚点；无发生时间时取部署本地日期，锚点与日记文件日期落在同一日历日，不将计划改写为完成，不推测事件日期；显式 event_time 仍独立透传。必须具备宿主绑定项目及全部绑定维度的当前成员权；落点固定 project/daily_memory、不可分享，仍复用作者标记、去重和文档/索引写入。record_kind 是瞬态控制字段，不写入条目；其他值、infer=True 混用及自行注入 memory_class 均拒绝。
+
+返回仍为实际写入的 MemoryUnit 数组；空数组可以表示无候选或全部去重，不等于异常。Swarm 适配工具 team_memory_write 返回 success、written（实际返回条目数）与 status（written/no_new_memory）；no_new_memory 不保证某条目标事实已经存在，也不能作为新增成功的证据。审计及日志分别记录 sources、accepted、written、deduplicated 和成员/落点跳过计数。
 
 可信宿主为群体调用绑定项目、团队和 Group。写入可在 `system_metadata["coords"]` 请求子集，检索可用 `Context.extensions["coords"]` 收窄。显式跨空间检索继续使用 `extensions.spaces`，该键与群体调用互斥。
 

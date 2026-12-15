@@ -40,7 +40,7 @@
 | `_support.py` | 跨层共用的小工具：配置值布尔归一（`as_bool`）、本地模型来源与 CPU fp16 降级解析（`resolve_model_source`/`resolve_effective_fp16`）、SSL 配置读取与装配期校验（`SslConfig`/`build_ssl_config`/`require_tls_scheme`/`require_ca_file`/`outbound_verify`/`read_ssl_config`/`reject_url_tls_params`）、scope 命名空间渲染（`SCOPE_NAMESPACE_VERSION="v2"`/`SCOPE_DIMS`/`scope_segments`/`decode_scope_segment`/`scope_namespace`/`scope_path_parts`/`scope_namespace_key`：段单射，`%`、`/`、`:` 可逆转义、空维占 `_`，维度取值不可作路径分量时抛 `ValidationError`；版本分量隔离旧编码，路径型后端段尾加 8 位取值指纹，图/融合按段长前缀拼接）、后端异常归一（`wrap_backend`）；storage、lock 与出站客户端共用，避免各写一份 |
 | `_import_support.py` | 导入容错样板的唯一归属地（`import_optional`/`import_required`/`import_required_attr`）：装配各 `*_impl` 包触发 `@Producer.register` 时逐个隔离可选依赖，单个缺失只让该插件缺席、不连坐同批其他插件、不阻断 `MemoryAPI` 构造。刻意与 `_support.py` 分家——后者讲配置值语义且连带 `type_def`/`Factory`/`errors`，本模块讲导入机制且**只依赖标准库**（51 个 `*_impl`/bootstrap 消费点各自 import 一次，自身须停在零项目依赖）；**不得**引入任何 `jiuwen_memory` 内部对象，以免装配期导入顺序反受各层先后影响。接入侧另有一份 `jiuwen_memory_entry/core/import_support.py`——Access 只允许依赖 `jiuwen_memory.api`（见 `tests/unit/api/test_access_api_boundary.py`），两侧不复用 |
 | `log/` | SDK 运行日志入口：`base.py` 的 `get_logger` 用于获取日志器，`setup_logging` 设置当前进程共用的 SDK 日志输出，接收 `agent_memory.*` 和 `jiuwen_memory.*` 两种名称。`privacy_filter.py` 同时提供安全故障诊断（独立 StreamHandler 直接 emit 到 stderr，不挂日志器、不经过业务 Handler，失败返回状态并防止递归）、脱敏过滤器及 `install_privacy_filter` / `redact_for_log` / `metadata_for_log` / `scope_for_log`。输出前先脱敏，`log_filters` 按业务/内置分别编译和应用正文正则，每个输出拿到单独的日志记录；不修改业务进程的全局日志器、业务对象或 API 响应，仍保留字段结构和经调用点确认的 MemoryUnit 技术 ID |
-| `time_utils.py` | 纯时间转换 as_utc/epoch_ms：无时区按 UTC，有时区保持实际时刻；不依赖服务器时区、不改写真源 |
+| `time_utils.py` | 共享绝对日期解析与 as_utc/epoch_ms；日期解析保留日/月粒度，转换时无时区按 UTC，有时区保持实际时刻；不依赖服务器时区 |
 | `plaintext.py` | 继承 BackendError 的内部非信封拒绝信号；不实现密码学算法或新增 API 错误结果值 |
 | `type_def/` | 核心数据类型定义目录 |
 | `type_def/memory.py` | MemoryUnit/Relation/Segment/Temporal/ContentLayers 等；MemoryUnit id 在完整 Scope 内唯一；KV key 前缀 `MEMORY_KEY_PREFIX`/`memory_key`（建索引记忆 `/memory/{id}`）。`ContentLayers`(l0/l1) 为分层披露标注，由 LayerAnnotator 对超阈 content 产出。`ImportanceCategory` 枚举（七个默认重要度类别，与 `MemoryTier` 正交）及 `system_metadata` 语义键常量 `ORIGIN_KEY` / `ORIGIN_ORIGINAL="original"` / `ORIGIN_INFER="inferred"` / `IMPORTANCE_KEY` / `MESSAGE_ROLE_KEY`（F16，同历史 `"role"` 均不向派生记忆传播） |
@@ -186,6 +186,10 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
     每个输出使用单独的日志记录，字典、列表等
     标准容器分别复制；自定义业务对象仍可能共用，具体规则见 S02。业务处理器抛出的普通
     异常不能中断 SDK 操作，也不能阻止双路模式下 SDK 自己的输出。
+    SDK 自建的终端和文件处理器在格式化或写入失败时，由分发器在处理器锁外报告安全诊断。
+    `logging.raiseExceptions=False` 时，这两类处理器静默处理该错误。
+    首次装配保留的外部流处理器和启用的业务流处理器仅对 SDK 命名空间屏蔽标准库默认错误回显。
+    保留处理器身份、业务自定义错误回调以及共享处理器对其他命名空间的报错行为。
 
 ### Trusted 初始化本地约束
 

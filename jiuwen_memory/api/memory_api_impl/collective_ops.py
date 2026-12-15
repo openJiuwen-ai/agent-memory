@@ -127,20 +127,33 @@ class CollectiveOpsMixin:
         bound = self._require_collective_subject(scope, security, Action.WRITE, "add")
         options = dict(system_metadata or {})
         coordinates = select_collective_coordinates(bound, options.pop("coords", None))
-        if options.keys() - {"infer", "shareable", "pipeline", "source_app"}:
+        if options.keys() - {"infer", "shareable", "pipeline", "source_app", "record_kind"}:
             raise ValidationError("unsupported collective add system metadata")
+        record_kind = options.pop("record_kind", None)
+        if record_kind is not None and record_kind != "daily":
+            raise ValidationError("collective record_kind must be daily")
         source_app = options.get("source_app", "")
         if not isinstance(source_app, str):
             raise ValidationError("source_app must be a string")
         if options.get("pipeline", "collective_turn") != "collective_turn":
             raise ValidationError("collective add requires the collective_turn pipeline")
-        if str(options.get("infer", True)).lower() != "true":
+        infer = str(options.get("infer", True)).lower()
+        if record_kind == "daily" and infer != "false":
+            raise ValidationError("explicit daily records require infer=False")
+        if record_kind is None and infer != "true":
             raise ValidationError("collective add requires infer=True")
         shareable = options.get("shareable")
         if "shareable" in options and not isinstance(shareable, bool):
             raise ValidationError("shareable must be a boolean")
         if not isinstance(sources, (list, tuple)) or not 0 < len(sources) <= 64:
             raise ValidationError("collective sources must contain between 1 and 64 segments")
+        daily_plain_source = (
+            len(sources) == 1
+            and isinstance(sources[0], Mapping)
+            and "selection" not in sources[0]
+        )
+        if record_kind == "daily" and not daily_plain_source:
+            raise ValidationError("explicit daily records require one plain source")
         source_time = occurred_at if isinstance(occurred_at, datetime) else None
         if isinstance(source_time, datetime) and source_time.utcoffset() is None:
             source_time = source_time.replace(tzinfo=UTC)
@@ -197,6 +210,13 @@ class CollectiveOpsMixin:
         current = set(dimensions_of(scope, coordinates))
         active = current.intersection(members.active_dimensions(scope))
         destinations = {dimension.kind: dimension.id for dimension in active}
+        if record_kind == "daily" and (
+            "project" not in destinations
+            or not set(dimensions_of(scope, bound)).issubset(members.active_dimensions(scope))
+        ):
+            raise PermissionDeniedError(
+                "daily records require active membership in the bound context"
+            )
         profile = collective_profile_scope(scope, security)
         if shareable is not False:
             if scope.agent and scope.agent != "main_agent":
@@ -211,13 +231,29 @@ class CollectiveOpsMixin:
                 security.request_id, len(segments), len(destinations),
             )
             return []
-        token = set_request_id(security.request_id)
-        try:
-            candidates = await self._run_blocking(
-                ExecutorLane.LLM, self._collective_extractor, segments, destinations,
+        if record_kind == "daily":
+            # Keep relative wording anchored without inventing an event date or completion.
+            # Prefer the source's own calendar day; without an occurred_at, use the
+            # deployment's local day so the anchor matches the daily file's date suffix.
+            anchor = (
+                source_time.date().isoformat()
+                if source_time is not None
+                else datetime.now(UTC).astimezone().date().isoformat()
             )
-        finally:
-            reset_request_id(token)
+            candidates = [MemoryUnit(
+                segments=[Segment(content=f"[{anchor}] {unit.content}")],
+                system_metadata={
+                    "collective_destination": "project", "memory_class": "daily_memory",
+                },
+            ) for unit in segments]
+        else:
+            token = set_request_id(security.request_id)
+            try:
+                candidates = await self._run_blocking(
+                    ExecutorLane.LLM, self._collective_extractor, segments, destinations,
+                )
+            finally:
+                reset_request_id(token)
         author = (
             self._resource_principal(security, Action.WRITE, scope)
             if security.auth.delegation_id else scope
@@ -269,7 +305,11 @@ class CollectiveOpsMixin:
                 system_metadata=metadata, user_metadata=user_metadata,
                 occurred_at=occurred_at, event_time=candidate_event_time,
             ))
-        self._log(security.auth.actor, "add", target_scope=scope, detail=auth)
+        self._log(security.auth.actor, "add", target_scope=scope, detail={
+            **auth, "sources": str(len(segments)), "accepted": str(len(candidates)),
+            "written": str(len(written)), "deduplicated": str(deduplicated),
+            "skipped_member": str(skipped_member), "skipped_destination": str(skipped_destination),
+        })
         _logger.info(
             "Collective add request_id=%s accepted=%d written=%d deduplicated=%d "
             "skipped_member=%d skipped_destination=%d",
