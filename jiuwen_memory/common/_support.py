@@ -7,7 +7,8 @@ CA 路径。故 ``ssl_verify=true`` 时**不强制**要求证书——缺证书�
 storage 侧缺证书直接报错（云厂商一律私有 CA，缺证书必然失败）。两处矩阵的差异见
 docs/features/common/F05-model-service-ssl.md。
 
-``SCOPE_DIMS`` / ``scope_segments`` / ``wrap_backend`` / ``read_ssl_config`` /
+``SCOPE_DIMS`` / ``scope_segments`` / ``scope_namespace`` / ``scope_path_parts`` /
+``scope_namespace_key`` / ``wrap_backend`` / ``read_ssl_config`` /
 ``reject_url_tls_params`` 原在 ``storage/_support.py``，因 ``common`` 不能反向依赖
 ``storage`` 而下沉至此（``common/lock`` 与各存储后端共用）；``storage/_support.py``
 继续再导出，原有 import 路径不变。
@@ -15,6 +16,7 @@ docs/features/common/F05-model-service-ssl.md。
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 from collections.abc import Iterator
@@ -306,7 +308,12 @@ def reject_url_tls_params(value: Any, *, backend: str, param: str) -> None:
 # -- scope 命名空间与后端异常归一 ------------------------------------------------ #
 
 
+#: scope 段编码的版本。段渲染规则再变必须换版本：旧版本数据落在旧命名空间分量之下，
+#: 新代码既不读取也不枚举，避免可逆转义把历史键解释成另一个 scope（issue #374 检视）。
+SCOPE_NAMESPACE_VERSION = "v2"
+
 _SCOPE_ESCAPES = str.maketrans({"%": "%25", "/": "%2F", ":": "%3A"})
+_FINGERPRINT_LEN = 8
 
 
 def _scope_segment(dim: str, value: str) -> str:
@@ -348,6 +355,42 @@ def scope_segments(scope: Scope) -> list[str]:
     ``ValidationError``。
     """
     return [_scope_segment(dim, getattr(scope, dim)) for dim in SCOPE_DIMS]
+
+
+def _scope_fingerprint(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:_FINGERPRINT_LEN]
+
+
+def scope_namespace(scope: Scope) -> str:
+    """拼接型后端（KV / 全文 / 向量 / 锁）的物理命名空间前缀：版本分量 + 定长五段。
+
+    版本分量让新编码与历史有损编码落在互不相交的前缀下：升级后旧键既读不到，也不会被
+    ``scopes()`` 枚举成错误归属（issue #374 检视）。
+    """
+    return f"{SCOPE_NAMESPACE_VERSION}:{':'.join(scope_segments(scope))}"
+
+
+def scope_path_parts(scope: Scope) -> tuple[str, ...]:
+    """路径型后端（本地 FS）的命名空间分量：版本目录 + 五段（每段带取值指纹）。
+
+    大小写不敏感的文件系统（Windows / macOS 默认）会把 ``Acme`` 与 ``acme`` 折成同一
+    目录，段校验管不到这一点；段尾指纹是原始取值的 sha256 前缀，让两者在文件系统的
+    比较规则下仍互不相同（Unicode 归一折叠同理）。
+    """
+    parts = [SCOPE_NAMESPACE_VERSION]
+    for dim in SCOPE_DIMS:
+        value = getattr(scope, dim)
+        parts.append(f"{_scope_segment(dim, value)}-{_scope_fingerprint(value or '')}")
+    return tuple(parts)
+
+
+def scope_namespace_key(scope: Scope) -> str:
+    """图 / 融合后端的整组命名空间：按段长前缀拼接 :func:`scope_path_parts`。
+
+    ``"_".join`` 会让 ``(org="a_b", space="c")`` 与 ``(org="a", space="b_c")`` 拼出同一个
+    namespace 并复用同一图实例——段内本来就允许 ``_``；段长前缀让段边界不可折叠。
+    """
+    return "".join(f"{len(part)}-{part}" for part in scope_path_parts(scope))
 
 
 @contextmanager

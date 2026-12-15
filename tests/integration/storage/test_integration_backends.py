@@ -15,7 +15,7 @@ from jiuwen_memory.common.errors import NotFoundError
 from jiuwen_memory.common.type_def import (
     Scope,
 )
-from jiuwen_memory.storage._support import scope_segments
+from jiuwen_memory.storage._support import scope_namespace
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
 from tests.integration.storage.fixtures import make_redis_test_store
 
@@ -39,7 +39,7 @@ def kv(redis_store: RedisKVStore):
     """为每个用例创建独立 Scope，并在结束后清理该命名空间。"""
     scope = Scope(org="itest", user=uuid.uuid4().hex)
     yield redis_store, scope
-    prefix = ":".join(scope_segments(scope)) + ":*"
+    prefix = scope_namespace(scope) + ":*"
     for key in redis_store.client.scan_iter(match=prefix):
         redis_store.client.delete(key)
 

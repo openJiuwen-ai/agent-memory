@@ -214,7 +214,7 @@ SQLite grant 旧表必须先增加 `grantor_space/grantee_space` 列，再创建
 
 - `Scope` 增加 `space` 字段，`MemoryUnit` codec 升级到 `_v=3`，读取 `_v<3` 四段 scope 时把 `space` 补为空字符串。
 - `space` 为 keyword-only 字段，保留旧的 `Scope(org, user, agent, session)` 位置参数语义。
-- `scope_segments(scope)` 输出 `org/space/user/agent/session` 五段；KV、FS、Graph、Fusion 等命名空间型后端按五段精确隔离。
+- `scope_segments(scope)` 输出 `org/space/user/agent/session` 五段；KV、FS、Graph、Fusion 等命名空间型后端按五段精确隔离（物理命名空间另带版本分量，FS 段尾加取值指纹、图/融合按段长前缀拼接，见决策 11）。
 - `scope_dims(scope)` 在 `org` 已给出时固定下推 `space == ""`，防止空 space 查询跨到其他 space；Vector / Fulltext 后端记录并过滤 `space`。
 - SQLite KV、SQLite Permission、SQLite Audit 支持旧表轻量迁移，旧数据进入空 space 兼容域。
 - `PermissionManager.check` 先要求同 `org + space`，再按 `principal_path`（默认 `user_agent`，可通过 `PermissionContext.metadata["principal_path"]="agent_user"` 覆盖）判断 owner-cover；显式 grant 可跨 space 授权。
@@ -507,14 +507,35 @@ offboarding 逻辑。
 共用同一物理目录——跨 space 甚至跨租户可读写对方数据；`.`/`..` 更会让 `Path.resolve` 折到
 root 之外。
 
-- 段渲染改为单射：`%`/`/`/`:` 可逆转义为 `%25`/`%2F`/`%3A`，空维仍占 `_`（故真实取值 `_`
-  被拒绝），`decode_scope_segment` 负责还原（Redis `scopes()` 枚举依赖它）。
-- 其余会被路径规则折叠的取值（`.`/`..`、尾随点、首尾空白、反斜杠、NUL）直接抛
+- 段渲染单射的最终形态：产物仍是定长五段（`org/space/user/agent/session`，空维度占 `_`，
+  故真实取值 `_` 被拒绝），`%`/`/`/`:` 可逆转义为 `%25`/`%2F`/`%3A`，
+  `decode_scope_segment` 是其逆运算（含空维 `_` 还原，Redis `scopes()` 枚举依赖它）。
+  其余会被路径规则折叠的取值（`.`/`..`、尾随点、首尾空白、反斜杠、NUL）直接抛
   `ValidationError`：这类取值没有可迁移的旧数据语义，转义只会留下第二个真源。
-- 校验放在渲染层而非写入边界：`Scope` 也是读参数，读路径拿不到“是否已入库”，只有渲染点
-  能同时覆盖 FS/KV/lock 与 SDK/HTTP 构造出来的 scope。
-- 已知影响：历史目录名按旧的有损规则生成（`a/b` 落在 `a_b`），与真实取值 `a_b` 的历史数据
-  本就混在同一目录，无法自动判定归属；升级需按新段名重命名或清空重建。
+- 校验放在渲染层而非写入边界：`Scope` 也是读参数，读路径拿不到「是否已入库」，写入边界
+  拦不住 SDK/HTTP 手工构造出来、只用于读的 scope；只有渲染点能同时覆盖 FS/KV/lock。
+- 命名空间带版本分量 `SCOPE_NAMESPACE_VERSION="v2"`，三种派生各自成形：`scope_namespace`
+  输出 `v2:<五段>`（KV/全文/向量/锁的键前缀）；`scope_path_parts` 输出 `v2` 版本目录 +
+  带指纹的五段（本地 FS 的 base 目录）；`scope_namespace_key` 输出段长前缀拼接（图/融合的
+  namespace）。旧编码（`/`、`:` 有损替换为 `_`、`%` 原样保留）写下的键与目录不带版本分量，
+  全部落在旧命名空间下。
+- 为什么不做有损兼容读取：旧编码本身不是单射，同一个旧目录可能同时承载 `a/b` 与 `a_b`
+  两个 scope 的数据，任何「按旧规则读回」都在替历史数据猜归属——猜错就是把 A 租户的内容
+  交给 B。版本分量的代价是升级后历史数据不可见、`scopes()` 也不枚举它们，必须先离线
+  重命名/迁移或清空重建；换来的是新旧编码绝不互相解释，宁可少读不可错读。同理不在写入
+  边界做版本判断：版本是命名空间的属性，不是某一次写入的策略。
+- 大小写不敏感文件系统的指纹：Windows / macOS 默认把 `Acme` 与 `acme` 折成同一目录，
+  Unicode 归一也会让不同码点同形折叠，段级校验管不到文件系统的比较规则。`scope_path_parts`
+  在每段尾部追加原始取值的 sha256 前 8 位十六进制，让两者在折叠规则下仍互不相同。代价是
+  路径可读性下降、目录名变长（每段多 9 个字符），物理路径不再是「人眼可读的 scope 名」；
+  排障时先去掉段尾 `-` + 8 位指纹，再用 `decode_scope_segment` 还原取值。
+- 图与融合后端按段长前缀拼接：`_` 拼接五段不是单射——段内本来就允许 `_`，
+  `(org="a_b", space="c")` 与 `(org="a", space="b_c")` 会拼出同一个 namespace 并复用同一图
+  实例。`scope_namespace_key` 用 `<len>-<part>` 连写（`3-abc2-de` 形式），段内的 `_` 不再
+  能折叠段边界。
+- 已知遗留：旧命名空间下的数据不会自动迁移，升级依赖运维侧离线重命名/迁移或清空重建；
+  版本分量的隔离在「`org` 恰好等于版本 token 且 key 含分隔符」这类构造下理论上有交叠，
+  实际不可达。
 
 ## 已知遗留
 

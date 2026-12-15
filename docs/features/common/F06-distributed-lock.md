@@ -113,14 +113,15 @@ class LockProvider(ABC):
 ### 四、锁键与粒度
 
 ```
-am:lock:v1:{org}:{space}:{user}:{agent}:{session}:{name}
+am:lock:v1:v2:{org}:{space}:{user}:{agent}:{session}:{name}
 ```
 
-五段 scope 定长渲染，空维度以 `_` 占位，段内的 `/` 与 `:` 替换掉——与 KV/FS 命名空间
-同一套规则，复用 `scope_segments`。
+五段 scope 定长渲染，空维度以 `_` 占位，段内的 `/`、`:`、`%` 可逆转义（不复用 KV 的
+`scope_segments` 裸拼，而是 `scope_namespace` 整段前缀，含版本分量 `v2`）——与 KV/FS
+命名空间同一套段规则。
 
-`am:lock:v1:` 前缀必须保留：KV 数据键是裸的五段命名空间，锁与数据共用一个 Redis 库时
-会撞键。`v1` 供将来键结构变更时并存过渡。
+`am:lock:v1:` 前缀必须保留：锁键与 KV 数据键共用一个 Redis 库时会撞键。`v1` 供将来锁
+键结构变更时并存过渡；scope 侧另有 `v2` 版本分量，随存储命名空间一起演进。
 
 **粒度由调用方决定，本组件不预设**。要用户级互斥就传一个 `agent` / `session` 置空的
 `Scope`；要更细的区分维度就写进 `name`。这条写进 `acquire` 的 docstring——粒度是业务
@@ -220,6 +221,7 @@ security 共同引用），把以下内容下沉到 `jiuwen_memory/common/_suppo
 |---|---|
 | `SCOPE_DIMS` | 原 `_DIMS`，五维元组 |
 | `scope_segments` | scope 定长五段渲染 |
+| `scope_namespace` | 版本化命名空间前缀（`v2` + 五段），锁键用它拼 `scope` 段 |
 | `wrap_backend` | 后端异常归一为 `BackendError` |
 | `read_ssl_config` | 组件 `params` 下的 `ssl_verify` / `ssl_ca_cert` 读取与校验 |
 | `reject_url_tls_params` | 连接串自带 `ssl_*` 查询参数的拦截 |

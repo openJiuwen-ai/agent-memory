@@ -42,7 +42,13 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_clause_value
 from jiuwen_memory.storage.vector import VectorProducer
 
-from .._support import preload_backend, read_ssl_config, scope_dims, scope_segments, wrap_backend
+from .._support import (
+    preload_backend,
+    read_ssl_config,
+    scope_dims,
+    scope_namespace,
+    wrap_backend,
+)
 from ..base import StoreType
 from ..capability import StoreCapability
 from ..types import ScoredHit, ScoredID, VectorQuery, VectorRecord
@@ -290,7 +296,7 @@ class MilvusVectorStore(VectorStore):
     # --------------------------------------------------------------- 序列化
     @staticmethod
     def _physical_id(scope: Scope, logical_id: str) -> str:
-        return ":".join((*scope_segments(scope), logical_id))
+        return f"{scope_namespace(scope)}:{logical_id}"
 
     @staticmethod
     def _to_record(row: dict[str, Any]) -> VectorRecord:

@@ -1,8 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """LocalFSStore — 基于本地文件系统的 :class:`~storage.fs.FSStore` 实现。
 
-原模态资产/原始负载落在 ``root/<scope 五段>/`` 下，``ref`` 即相对该 scope 子目录
-的逻辑路径（``insert`` 的 ``key`` 直接作为 ``ref`` 返回）；后续 ``get/stat/delete``
+原模态资产/原始负载落在 ``root/v2/<scope 五段带取值指纹>/`` 下（版本目录隔离旧编码数据，
+段尾指纹让大小写不敏感的文件系统仍区分 ``Acme`` / ``acme``），``ref`` 即相对该 scope
+子目录的逻辑路径（``insert`` 的 ``key`` 直接作为 ``ref`` 返回）；后续 ``get/stat/delete``
 凭 ``(scope, ref)`` 还原物理路径，故同一逻辑 ``key`` 在不同 scope 下天然隔离。
 """
 
@@ -24,10 +25,20 @@ from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.fs import FsProducer
 
-from .._support import scope_segments, wrap_backend
+from .._support import scope_path_parts, wrap_backend
 from ..base import StoreType
 from ..fs import FSStore
 from ..types import FileStat
+
+
+def _plain(path: Path) -> str:
+    """越界比较用的规范形态：抹平 Windows 长路径前缀与大小写。
+
+    ``Path.resolve`` 在并发建目录时会在 ``\\\\?\\`` 长路径形式与普通形式间来回切换，
+    直接比较 Path 会把同一目录判成不同位置（并发 insert 的 UT 必现误判）。
+    """
+    text = os.path.normcase(os.path.abspath(os.fspath(path)))
+    return text[4:] if text.startswith("\\\\?\\") else text
 
 
 class LocalFSStore(FSStore):
@@ -59,9 +70,9 @@ class LocalFSStore(FSStore):
             raise HealthCheckError(f"storage root not a directory: {root}")
 
     def object_id(self, scope: Scope, key_or_ref: str, *, for_insert: bool = False) -> str:
-        base = self._resolved_root().joinpath(*scope_segments(scope)).resolve()
-        relative = self._path(scope, key_or_ref).relative_to(base)
-        return os.path.normcase(str(relative)).replace(os.sep, "/")
+        base = self._resolved_root().joinpath(*scope_path_parts(scope)).resolve()
+        relative = os.path.relpath(_plain(self._path(scope, key_or_ref)), _plain(base))
+        return relative.replace(os.sep, "/")
 
     def insert(self, scope: Scope, key: str, data: BinaryIO) -> str:
         path = self._path(scope, key)
@@ -134,9 +145,10 @@ class LocalFSStore(FSStore):
 
     def _path(self, scope: Scope, ref: str) -> Path:
         """把 ``(scope, ref)`` 解析为 ``root`` 下的绝对路径，并阻断目录穿越。"""
-        base = self._resolved_root().joinpath(*scope_segments(scope))
+        base = self._resolved_root().joinpath(*scope_path_parts(scope)).resolve()
         target = (base / ref).resolve()
-        if target != base and base.resolve() not in target.parents:
+        base_text, target_text = _plain(base), _plain(target)
+        if target_text != base_text and not target_text.startswith(base_text + os.sep):
             raise ValidationError(f"ref escapes scope root: {ref!r}")
         return target
 

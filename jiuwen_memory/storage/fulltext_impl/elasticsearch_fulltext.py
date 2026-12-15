@@ -45,7 +45,7 @@ from .._support import (
     read_ssl_config,
     require_tls_scheme,
     scope_dims,
-    scope_segments,
+    scope_namespace,
     wrap_backend,
 )
 from ..base import StoreType
@@ -133,7 +133,7 @@ class ElasticsearchFulltextStore(FulltextStore):
 
     @staticmethod
     def _doc_id(scope: Scope, logical_id: str) -> str:
-        return ":".join((*scope_segments(scope), logical_id))
+        return f"{scope_namespace(scope)}:{logical_id}"
 
     @staticmethod
     def _logical_id(doc_id: str) -> str:

@@ -1,19 +1,29 @@
 from __future__ import annotations
 
 from io import BytesIO
+from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
 
 from jiuwen_memory.common.errors import NotFoundError, ValidationError
 from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import WhitespaceTokenizer
 from jiuwen_memory.common.type_def import Scope
-from jiuwen_memory.storage._support import decode_scope_segment, scope_dims, scope_segments
+from jiuwen_memory.storage._support import (
+    SCOPE_NAMESPACE_VERSION,
+    decode_scope_segment,
+    scope_dims,
+    scope_namespace,
+    scope_namespace_key,
+    scope_path_parts,
+    scope_segments,
+)
 from jiuwen_memory.storage.fs_impl.in_memory_fs_store import InMemoryFSStore
 from jiuwen_memory.storage.fs_impl.local_fs import LocalFSStore
 from jiuwen_memory.storage.fulltext_impl.in_memory_fulltext_store import InMemoryFulltextStore
 from jiuwen_memory.storage.fusion_impl.in_memory_fusion_store import InMemoryFusionStore
 from jiuwen_memory.storage.graph_impl.in_memory_graph_store import InMemoryGraphStore
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
 from jiuwen_memory.storage.types import (
     Document,
@@ -114,6 +124,69 @@ def test_local_fs_escaped_segments_never_collide(tmp_path) -> None:
         assert fh.read() == b"slash"
     with store.get(underscore, "asset") as fh:
         assert fh.read() == b"underscore"
+
+
+def test_scope_namespace_is_versioned_away_from_the_old_encoding() -> None:
+    """新命名空间带版本分量：旧有损编码写下的键/目录永不被新代码当成自己的数据。"""
+    assert scope_namespace(_SPACE_A).startswith(f"{SCOPE_NAMESPACE_VERSION}:")
+    assert scope_namespace(_SPACE_A) != ":".join(scope_segments(_SPACE_A))
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ({"org": "a_b", "space": "c"}, {"org": "a", "space": "b_c"}),
+        ({"org": "a", "space": "b_c"}, {"org": "a_b", "space": "c"}),
+        ({"org": "a", "user": "b_c"}, {"org": "a_b", "user": "c"}),
+    ],
+)
+def test_scope_namespace_key_keeps_segment_boundaries(
+    left: dict[str, str], right: dict[str, str]
+) -> None:
+    """图/融合后端用整组命名空间做实例键，``_`` 拼接会让不同段边界撞成同一个。"""
+    assert scope_namespace_key(Scope(**left)) != scope_namespace_key(Scope(**right))
+
+
+def test_scope_path_parts_stay_distinct_under_case_insensitive_comparison() -> None:
+    """大小写不敏感的文件系统按折叠后的名字比较，段尾指纹必须让两者仍然不同。"""
+    upper = [part.casefold() for part in scope_path_parts(Scope(org="Acme"))]
+    lower = [part.casefold() for part in scope_path_parts(Scope(org="acme"))]
+    assert upper != lower
+
+
+def test_local_fs_never_reads_data_written_under_the_old_namespace(tmp_path) -> None:
+    """旧命名空间的数据不参与读取：升级后必须迁移或重建，不能靠猜归属读回来。"""
+    root = tmp_path / "memfs"
+    legacy = root.joinpath(*scope_segments(_SPACE_A))
+    legacy.mkdir(parents=True)
+    (legacy / "asset").write_bytes(b"legacy")
+    store = LocalFSStore(root=str(root))
+
+    with pytest.raises(NotFoundError):
+        store.get(_SPACE_A, "asset")
+
+
+def test_local_fs_isolates_scopes_that_differ_only_in_case(tmp_path) -> None:
+    """仅大小写不同的两个 org 在大小写不敏感文件系统上也不得共用目录。"""
+    store = LocalFSStore(root=str(tmp_path / "memfs"))
+    upper, lower = Scope(org="Acme"), Scope(org="acme")
+
+    store.insert(upper, "asset", BytesIO(b"upper"))
+    with pytest.raises(NotFoundError):
+        store.get(lower, "asset")
+
+
+def test_redis_scopes_ignores_keys_from_the_old_encoding() -> None:
+    """Redis ``scopes()`` 只枚举当前版本前缀，历史键既不读也不错算归属。"""
+    store = RedisKVStore(url="redis://example.invalid:6379/0")
+    current = f"{scope_namespace(_SPACE_A)}:/memory/1".encode()
+    legacy = f"{':'.join(scope_segments(_SPACE_A))}:/memory/2".encode()
+    client = Mock(scan_iter=Mock(return_value=[current, legacy]))
+
+    with patch.object(RedisKVStore, "client", new_callable=PropertyMock) as connection:
+        connection.return_value = client
+        assert store.scopes() == [_SPACE_A]
+    assert client.scan_iter.call_args.kwargs == {"match": f"{SCOPE_NAMESPACE_VERSION}:*"}
 
 
 def test_in_memory_kv_isolates_same_key_by_space() -> None:

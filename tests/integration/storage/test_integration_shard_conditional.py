@@ -21,7 +21,7 @@ from dataclasses import replace
 
 import pytest
 
-from jiuwen_memory.common._support import scope_segments
+from jiuwen_memory.common._support import scope_namespace
 from jiuwen_memory.common.errors import BackendError, ConflictError
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.kv_impl.encrypted_kv_store import EncryptedKVStore
@@ -209,7 +209,7 @@ def test_atomic_batch_write_exception_rolls_back(store, atomic_batch_keys):
         finally:
             execute(f"ALTER TABLE {table} DROP CONSTRAINT reject_batch_value")
     else:
-        key = ":".join((*scope_segments(second), "shared"))
+        key = f"{scope_namespace(second)}:shared"
         store.client.rpush(key, b"wrong type")
         with pytest.raises(BackendError):
             store.compare_and_swap_many([

@@ -195,7 +195,7 @@ await engine.write(
 
 **落点**：`MiddleToLongJob.run()` 内部用 [`LockProvider.guard`](../../features/common/F06-distributed-lock.md) 围栏临界区。锁是 scheduler 驱动的 Job 工作的围栏，不是 write 路径的围栏——`_write_middle_path` 只 submit Job 不重复抽取，无需在 write 路径加锁。
 
-**锁键**：`am:lock:v1:{org}:{space}:{user}:{agent}:{session}:middle_to_long`——scope 级，同 scope 任意时刻只有一个实例进入临界区。粒度选择 scope 级而非 unit 级：list 路径本身无锁仍可能双读，unit 级锁需二次去重且 `to_thread` 调 sync `KV.scan` 在锁外仍存在；scope 级锁实现最简、开销最小（Job 不高频），同 scope 串行完全可接受。
+**锁键**：`am:lock:v1:v2:{org}:{space}:{user}:{agent}:{session}:middle_to_long`（`v2` 为 scope 命名空间版本分量）——scope 级，同 scope 任意时刻只有一个实例进入临界区。粒度选择 scope 级而非 unit 级：list 路径本身无锁仍可能双读，unit 级锁需二次去重且 `to_thread` 调 sync `KV.scan` 在锁外仍存在；scope 级锁实现最简、开销最小（Job 不高频），同 scope 串行完全可接受。
 
 **注入策略**：`MiddleToLongJob.__init__` / `MiddleToLongJobSpec` 新增 `lock: LockProvider | None = None`（末位，可选）。`_build_middle_to_long_job_spec` 用 `config.params.get("lock")` 探测：有配置才调 `LockProducer.dep(config)`，无配置直接 None。**不调 `dep` 即不触发 F06 文档里 "LockProducer 不设默认实现、缺配置报错" 的强约束**——单实例 / 本地开发无需配 `lock` 段，行为与引入锁前完全一致。
 

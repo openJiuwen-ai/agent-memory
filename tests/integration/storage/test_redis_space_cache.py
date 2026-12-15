@@ -18,7 +18,7 @@ from jiuwen_memory.common.type_def import MemoryUnit, Scope
 from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.control.space_impl.kv_space_manager import KVSpaceManager, _info_to_bytes
 from jiuwen_memory.control.types import SpaceInfo, SpacePatch, SpaceSpec, SpaceStatus
-from jiuwen_memory.storage._support import scope_segments
+from jiuwen_memory.storage._support import scope_namespace
 from jiuwen_memory.storage.kv_impl import redis_kv, redis_space_cache
 from jiuwen_memory.storage.store_manager_impl.composite_store_manager import CompositeStoreManager
 from tests.integration.storage.fixtures import ControlledRedisStore, ControlledSpaceCache
@@ -31,7 +31,7 @@ OPS = internal_context(ScopedAuthenticator(Scope(org="system", user="ops"), role
 
 
 def redis_key(scope, key):
-    return ":".join((*scope_segments(scope), key))
+    return f"{scope_namespace(scope)}:{key}"
 
 
 @pytest.fixture
@@ -80,9 +80,9 @@ def api(store, monkeypatch):
 def test_only_read_commands_and_existing_acl(store):
     db = store.client
     blob = metadata()
-    db.set("org:room:_:_:_:/space/info", blob)
-    db.set("org:room:bob:_:_:/messages/ttl", b"ok", ex=3600)
-    deadline = db.pexpiretime("org:room:bob:_:_:/messages/ttl")
+    db.set(redis_key(ROOM, "/space/info"), blob)
+    db.set(redis_key(USER, "/messages/ttl"), b"ok", ex=3600)
+    deadline = db.pexpiretime(redis_key(USER, "/messages/ttl"))
     foreign = {f"__jiuwen_space_v1__/{k}": b"foreign"
                for k in ("before", "permanent", "ttl0", "ttl1")}
     db.mset(foreign)
@@ -102,7 +102,7 @@ def test_only_read_commands_and_existing_acl(store):
         assert db.info("persistence")["rdb_changes_since_last_save"] == changes
         assert db.mget(list(foreign)) == list(foreign.values())
         assert not db.exists("_:_:_:_:_:/spaces/by-id/cm9vbQ")
-        assert db.pexpiretime("org:room:bob:_:_:/messages/ttl") == deadline
+        assert db.pexpiretime(redis_key(USER, "/messages/ttl")) == deadline
 
         # Existing write ACL allows SET, denies Lua and accounting read commands.
         db.execute_command("ACL", "SETUSER", username, "+set", "-pttl")
@@ -129,11 +129,11 @@ def test_live_permanent_and_daily_expiring_usage(store):
     with pytest.raises(ConflictError):
         store.create_if_absent(USER, "/memory/empty", b"unexpected")
     assert cache.usage("org", "room") == (1, 1, len(blob) + 8)
-    deadline = store.client.pexpiretime("org:room:bob:_:_:/messages/short")
+    deadline = store.client.pexpiretime(redis_key(USER, "/messages/short"))
     assert store.compare_exchange(USER, "/messages/short", b"msg", b"new")
-    assert store.client.pexpiretime("org:room:bob:_:_:/messages/short") == deadline
+    assert store.client.pexpiretime(redis_key(USER, "/messages/short")) == deadline
     store.update(USER, "/memory/empty", b"temporary", ttl=1000)
-    store.client.pexpireat("org:room:bob:_:_:/messages/short", 1)
+    store.client.pexpireat(redis_key(USER, "/messages/short"), 1)
     cache.refresh()
     assert cache.usage("org", "room") == (0, 1, len(blob) + 3)
     cache.expire_sample()
