@@ -176,7 +176,7 @@ class LockProvider(ABC):
 
     @staticmethod
     def build_key(scope: Scope, name: str) -> str:
-        """拼锁键：``am:lock:v1:v2:{org}:{space}:{user}:{agent}:{session}:{name}``。
+        """拼锁键：``am:lock:v1:v2/:{org}:{space}:{user}:{agent}:{session}:{name}``。
 
         **粒度由调用方决定，本组件不预设**：要用户级互斥就传一个 ``agent`` /
         ``session`` 置空的 ``Scope``，要更细的区分维度就写进 ``name``。粒度是业务

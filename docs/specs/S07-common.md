@@ -360,7 +360,7 @@ opt-in 的 `audit_integrity` 能力（见上文安全域契约表），经 `Prot
 
 | 方法 | 签名 | 语义 |
 |------|------|------|
-| `build_key` | `(scope: Scope, name: str) -> str` | 拼锁键 `am:lock:v1:v2:{五段 scope}:{name}`（`v2` 为 scope 命名空间版本分量）；`name` 为空报 `ValidationError` |
+| `build_key` | `(scope: Scope, name: str) -> str` | 拼锁键 `am:lock:v1:v2/:{五段 scope}:{name}`（`v2/` 为 scope 命名空间版本分量，含 `/` 以与旧编码键空间结构上不相交）；`name` 为空报 `ValidationError` |
 | `acquire` | `(scope, name, *, lease_ms=None, wait_timeout_ms=None) -> LockHandle` | 有界等待获取；超时抛 `LockTimeoutError`，`wait_timeout_ms=0` 表示只试一次 |
 | `release` | `(handle: LockHandle) -> None` | 按 token 做 CAS 释放；重入时只递减计数 |
 | `renew` | `(handle, *, lease_ms=None) -> bool` | 按 token 做 CAS 续期；`False` 表示已失去持有权 |

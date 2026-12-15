@@ -109,7 +109,7 @@ def test_memory_builder_applies_lease_and_timeout(monkeypatch) -> None:
 
 def test_key_renders_five_segments_with_placeholder() -> None:
     key = InMemoryLockProvider.build_key(_SCOPE, "write")
-    assert key == f"{KEY_PREFIX}:v2:acme:prod:u1:_:_:write"
+    assert key == f"{KEY_PREFIX}:v2/:acme:prod:u1:_:_:write"
 
 
 def test_key_prefix_separates_locks_from_kv_namespace() -> None:
@@ -119,7 +119,7 @@ def test_key_prefix_separates_locks_from_kv_namespace() -> None:
 
 def test_key_escapes_separators_in_scope_values() -> None:
     key = InMemoryLockProvider.build_key(Scope(org="a/b", user="c:d"), "write")
-    assert key == f"{KEY_PREFIX}:v2:a%2Fb:_:c%3Ad:_:_:write"
+    assert key == f"{KEY_PREFIX}:v2/:a%2Fb:_:c%3Ad:_:_:write"
 
 
 def test_key_granularity_is_the_callers_choice() -> None:
@@ -498,7 +498,7 @@ def test_redis_acquire_uses_set_nx_px(monkeypatch) -> None:
 
     assert fake.set_calls == [
         {
-            "key": f"{KEY_PREFIX}:v2:acme:prod:u1:_:_:write",
+            "key": f"{KEY_PREFIX}:v2/:acme:prod:u1:_:_:write",
             "value": handle.token,
             "nx": True,
             "px": 30_000,
@@ -545,7 +545,7 @@ def test_redis_health_pings(monkeypatch) -> None:
 
 def test_redis_acquire_times_out_when_held(monkeypatch) -> None:
     provider, fake = _redis_provider(monkeypatch)
-    fake.store[f"{KEY_PREFIX}:v2:acme:prod:u1:_:_:write"] = "someone-else"
+    fake.store[f"{KEY_PREFIX}:v2/:acme:prod:u1:_:_:write"] = "someone-else"
 
     with pytest.raises(LockTimeoutError):
         asyncio.run(provider.acquire(_SCOPE, "write", wait_timeout_ms=0))

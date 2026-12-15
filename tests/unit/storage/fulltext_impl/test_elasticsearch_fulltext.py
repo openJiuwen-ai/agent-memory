@@ -167,7 +167,10 @@ def test_existing_index_gets_array_marker_mapping(monkeypatch: pytest.MonkeyPatc
     assert client.indices.created is None
     assert client.indices.updated == {
         "index": "memory_l0",
-        "properties": {"metadata_array_fields": {"type": "keyword"}},
+        "properties": {
+            "metadata_array_fields": {"type": "keyword"},
+            "scope_version": {"type": "keyword"},
+        },
     }
 
 
@@ -191,7 +194,10 @@ def test_concurrent_index_creation_tolerates_already_exists(
     assert client.indices.created is None
     assert client.indices.updated == {
         "index": "memory_l0",
-        "properties": {"metadata_array_fields": {"type": "keyword"}},
+        "properties": {
+            "metadata_array_fields": {"type": "keyword"},
+            "scope_version": {"type": "keyword"},
+        },
     }
 
 

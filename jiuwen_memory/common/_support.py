@@ -308,9 +308,14 @@ def reject_url_tls_params(value: Any, *, backend: str, param: str) -> None:
 # -- scope 命名空间与后端异常归一 ------------------------------------------------ #
 
 
-#: scope 段编码的版本。段渲染规则再变必须换版本：旧版本数据落在旧命名空间分量之下，
+#: scope 命名空间版本。段渲染规则再变必须换版本：旧数据落在旧命名空间分量之下，
 #: 新代码既不读取也不枚举，避免可逆转义把历史键解释成另一个 scope（issue #374 检视）。
-SCOPE_NAMESPACE_VERSION = "v2"
+#:
+#: token 里的 ``/`` 是隔离的一部分，不是装饰：旧编码把五段里的 ``/`` 一律替换成 ``_``，
+#: 故任何合法历史键的第一段都不含 ``/``。只用 ``v2`` 时 ``org="v2"`` 的历史键恰好长成
+#: ``v2:<space>:...``，``scopes()`` 会把旧数据算到别的 scope 头上、新版本点读也可能命中
+#: 旧键；带 ``/`` 后新旧键空间结构上不相交。
+SCOPE_NAMESPACE_VERSION = "v2/"
 
 _SCOPE_ESCAPES = str.maketrans({"%": "%25", "/": "%2F", ":": "%3A"})
 _FINGERPRINT_LEN = 8
@@ -374,8 +379,9 @@ def scope_namespace_logical_id(physical_id: str) -> str:
     """``scope_namespace`` 的逆：剥离版本分量与五段 scope，还原逻辑 ID。
 
     ``:`` 可在逻辑 ID 内出现，故按已知段数切分而非取最后一段。旧有损编码的物理 ID
-    （无版本分量，仍是五段 scope + 逻辑 ID）照样还原——历史文档只做回退读取，不参与
-    枚举；认不出的形状原样返回，猜一个只会把记录算到别的 scope 头上。
+    （无版本分量，仍是五段 scope + 逻辑 ID）也能还原——这里只解释形状，不据此把记录算进
+    当前版本；新旧版本由各后端的查询侧版本过滤隔离。认不出的形状原样返回，猜一个只会把
+    记录算到别的 scope 头上。
     """
     parts = physical_id.split(":", len(SCOPE_DIMS) + 1)
     if len(parts) == len(SCOPE_DIMS) + 2 and parts[0] == SCOPE_NAMESPACE_VERSION:
@@ -392,7 +398,7 @@ def scope_path_parts(scope: Scope) -> tuple[str, ...]:
     目录，段校验管不到这一点；段尾指纹是原始取值的 sha256 前缀，让两者在文件系统的
     比较规则下仍互不相同（Unicode 归一折叠同理）。
     """
-    parts = [SCOPE_NAMESPACE_VERSION]
+    parts = [SCOPE_NAMESPACE_VERSION.removesuffix("/")]  # 目录分量不能含路径分隔符
     for dim in SCOPE_DIMS:
         value = getattr(scope, dim)
         parts.append(f"{_scope_segment(dim, value)}-{_scope_fingerprint(value or '')}")

@@ -408,14 +408,16 @@ class RedisKVStore(KVStore, ConditionalKV):
 
         只扫当前编码版本前缀下的键：旧版本有损编码写下的键既不属于任何新编码 scope，
         也解释不出真实归属，枚举它们只会把历史数据算到别的 scope 头上（隔离不迁移）。
+        版本分量按完整 token 比对，不只看前缀——``org`` 恰好等于版本 token 的合法历史键
+        必须仍被排除（token 含 ``/``，旧段渲染不会产出它）。
         """
         seen: set[tuple[str, str, str, str, str]] = set()
         with wrap_backend("redis scopes"):
             for raw in self.client.scan_iter(match=f"{SCOPE_NAMESPACE_VERSION}:*"):
                 k = raw.decode("utf-8") if isinstance(raw, bytes) else raw
                 parts = k.split(":", 6)
-                if len(parts) < 7:  # 不足「版本分量 + 5 段 scope + key」
-                    continue
+                if len(parts) < 7 or parts[0] != SCOPE_NAMESPACE_VERSION:
+                    continue  # 不足「版本分量 + 5 段 scope + key」，或不是本版本写的
                 seen.add(tuple(parts[1:6]))
         # 还原定长五段：占位 ``_`` 还原为空维度、转义还原为原字符（与 scope_segments 互逆）
         scopes = []

@@ -43,6 +43,7 @@ from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_
 from jiuwen_memory.storage.vector import VectorProducer
 
 from .._support import (
+    SCOPE_NAMESPACE_VERSION,
     preload_backend,
     read_ssl_config,
     scope_dims,
@@ -957,7 +958,16 @@ class MilvusVectorStore(VectorStore):
         return " && ".join(f'scope_{dim} == {_lit(val)}' for dim, val in scope_dims(scope))
 
     def _expr(self, scope: Scope, filters: FilterExpr | None) -> str:
-        parts = [self._scope_expr(scope)] if scope_dims(scope) else []
+        """scope + 用户过滤，外加编码版本。
+
+        旧集合里的旧物理 id 不属于当前版本：只按 ``scope_*`` 过滤会让搜索命中它们，而点读
+        与删除按新物理 id 定位、原地删不到——搜得到却读不到、删不掉。版本前缀让搜索、点读、
+        删除共用同一版本策略；token 含 ``/``，旧编码的物理 id 首段不可能含 ``/``，``like``
+        因此不会把历史行算进当前版本。
+        """
+        parts = [f"id like {_lit(SCOPE_NAMESPACE_VERSION + '%')}"]
+        if scope_dims(scope):
+            parts.append(self._scope_expr(scope))
         compiled = self._compile_filter(filters)
         if compiled:
             parts.append(compiled)

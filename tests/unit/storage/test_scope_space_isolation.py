@@ -136,6 +136,55 @@ def test_scope_namespace_is_versioned_away_from_the_old_encoding() -> None:
     assert scope_namespace(_SPACE_A) != ":".join(scope_segments(_SPACE_A))
 
 
+def test_namespace_version_is_structurally_disjoint_from_legal_old_keys() -> None:
+    """``org="v2"`` 的合法历史键不能长成新格式：版本 token 含 ``/``，旧段渲染不会产出它。
+
+    只比 ``v2`` 前缀时，历史键 ``v2:<space>:...`` 恰好符合新格式；``scopes()`` 枚举与
+    新版本点读都可能把它当成当前数据，历史记录就被算到别的 scope 头上。
+    """
+    legacy_scope = Scope(org="v2", space="acme", user="u", agent="a", session="s")
+    legacy_key = ":".join((*scope_segments(legacy_scope), "ses:/memory/1"))
+    colliding_scope = Scope(org="acme", space="u", user="a", agent="s", session="ses")
+
+    with_bare_token = ":".join(("v2", *scope_segments(colliding_scope), "/memory/1"))
+    assert with_bare_token == legacy_key, "裸 v2 版本分量与合法历史键重合（被本用例修复的缺陷）"
+    assert not legacy_key.startswith(f"{SCOPE_NAMESPACE_VERSION}:")
+    assert getattr(RedisKVStore, "_namespaced")(colliding_scope, "/memory/1") != legacy_key
+
+
+def test_redis_scopes_ignores_legal_old_keys_whose_org_is_the_version_token() -> None:
+    """旧键首段是合法 org ``v2`` 时不算新命名空间；枚举按完整版本分量判定。"""
+    store = RedisKVStore(url="redis://example.invalid:6379/0")
+    legacy_scope = Scope(org="v2", space="acme", user="alice", agent="a", session="s")
+    legacy = (":".join((*scope_segments(legacy_scope), "/memory:1"))).encode()
+    client = Mock(scan_iter=Mock(return_value=[legacy]))
+
+    with patch.object(RedisKVStore, "client", new_callable=PropertyMock) as connection:
+        connection.return_value = client
+        assert store.scopes() == []
+    assert client.scan_iter.call_args.kwargs == {"match": f"{SCOPE_NAMESPACE_VERSION}:*"}
+
+
+def test_es_records_and_queries_carry_the_namespace_version() -> None:
+    """ES 文档带版本字段、查询按版本过滤：旧索引文档（无该字段）搜得到却读不到的问题被消除。"""
+    store = ElasticsearchFulltextStore(index="memory_versioned")
+    source = getattr(store, "_source")(_SPACE_A, Document(id="d1", text="alpha"))
+    filters = getattr(store, "_scope_filters")(_SPACE_A)
+
+    assert source["scope_version"] == SCOPE_NAMESPACE_VERSION
+    assert {"term": {"scope_version": SCOPE_NAMESPACE_VERSION}} in filters
+
+
+def test_milvus_expressions_pin_the_namespace_version() -> None:
+    """Milvus 搜索/点读/删除共用同一版本过滤：旧集合里的旧物理 ID 一律不命中。"""
+    store = MilvusVectorStore(dim=4)
+    expected = f'id like "{SCOPE_NAMESPACE_VERSION}%"'
+
+    assert expected in getattr(store, "_expr")(_SPACE_A, None)
+    assert expected in getattr(store, "_expr")(Scope(), None)  # 根 scope 也要带版本
+
+
+
 def test_physical_ids_round_trip_back_to_the_logical_id() -> None:
     """物理 ID 带版本分量后是七段：逆变换按已知段数切分，不能只剩 session 段 + 逻辑 ID。"""
     logical_id = "memory_unit:1"  # 逻辑 ID 自身可含 ``:``，不能被当成段边界

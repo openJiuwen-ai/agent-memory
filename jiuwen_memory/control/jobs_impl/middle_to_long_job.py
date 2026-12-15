@@ -85,7 +85,7 @@ Output Data
 _MAX_RETRIES = 3
 
 #: scope 级锁键末段——同 scope 任意时刻只有一个实例跑 MiddleToLongJob.run。
-#: 锁键最终形如 ``am:lock:v1:v2:{scope 五段}:middle_to_long``。
+#: 锁键最终形如 ``am:lock:v1:v2/:{scope 五段}:middle_to_long``。
 _LOCK_NAME = "middle_to_long"
 
 

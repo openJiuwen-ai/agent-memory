@@ -41,6 +41,7 @@ from jiuwen_memory.storage.fulltext import FulltextProducer
 
 from .._es_client import build_es_client, resolve_api_style, verify_client_major_version
 from .._support import (
+    SCOPE_NAMESPACE_VERSION,
     preload_backend,
     read_ssl_config,
     require_tls_scheme,
@@ -524,6 +525,7 @@ class ElasticsearchFulltextStore(FulltextStore):
                             else {"type": "text"}
                         ),
                         "logical_id": {"type": "keyword"},
+                        "scope_version": {"type": "keyword"},
                         "scope": {
                             "properties": {
                                 "org": {"type": "keyword"},
@@ -552,7 +554,10 @@ class ElasticsearchFulltextStore(FulltextStore):
         # 严格的 EQ / CONTAINS 语义。
         self._client.indices.put_mapping(
             index=self._index,
-            properties={_METADATA_ARRAY_FIELDS: {"type": "keyword"}},
+            properties={
+                _METADATA_ARRAY_FIELDS: {"type": "keyword"},
+                "scope_version": {"type": "keyword"},
+            },
         )
 
     def _source(self, scope: Scope, doc: Document) -> dict[str, Any]:
@@ -566,6 +571,7 @@ class ElasticsearchFulltextStore(FulltextStore):
         return {
             "logical_id": doc.id,
             self._text_field: doc.text,
+            "scope_version": SCOPE_NAMESPACE_VERSION,
             "scope": self._scope_dict(scope),
             "metadata": metadata,
             _METADATA_ARRAY_FIELDS: [
@@ -599,7 +605,15 @@ class ElasticsearchFulltextStore(FulltextStore):
         )
 
     def _scope_filters(self, scope: Scope) -> list[dict[str, Any]]:
-        return [{"term": {f"scope.{dim}": val}} for dim, val in scope_dims(scope)]
+        """scope 过滤 + 编码版本。
+
+        旧索引里的文档没有 ``scope_version``，只按 ``scope.*`` 过滤会让它们继续被搜索命中，
+        但点读/删除按新物理 ``_id`` 定位、永远碰不到它们——搜得到却读不到、删不掉。
+        版本字段让所有查询路径与物理 ``_id`` 使用同一版本策略：旧文档一律不命中。
+        """
+        filters = [{"term": {f"scope.{dim}": val}} for dim, val in scope_dims(scope)]
+        filters.append({"term": {"scope_version": SCOPE_NAMESPACE_VERSION}})
+        return filters
 
     def _missing_ids(self, scope: Scope, ids: list[str]) -> list[str]:
         physical_to_logical = {self._doc_id(scope, doc_id): doc_id for doc_id in ids}
