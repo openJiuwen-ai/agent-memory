@@ -1389,6 +1389,7 @@ async function dreamingChangesShowOnlyActualMemoryChanges() {
 }
 
 async function dreamingExplainsSubmissionAndJobFailures() {
+  let poll;
   let denied = true;
   let job = null;
   const page = setup(async action => {
@@ -1399,6 +1400,7 @@ async function dreamingExplainsSubmissionAndJobFailures() {
     assert.equal(action, 'job_status');
     return response(job);
   }, undefined, {
+    timers: {clearTimeout, setTimeout(callback, ms) { poll = {callback, ms}; }},
     dreamingHandler: async () => response({available:true, latest:job}),
   });
   const button = page.get('run-dreaming');
@@ -1431,14 +1433,25 @@ async function dreamingExplainsSubmissionAndJobFailures() {
 
   job = {status:'running'};
   page.run('let dreamingTestNow = 0; Date.now = () => (dreamingTestNow += 120000);');
-  await button.onclick();
-  assert.match(notice.textContent, /任务可能仍在运行/);
+  const slowRun = button.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(button.disabled, true);
+  assert.equal(poll.ms, 15000);
+  assert.match(activity.textContent, /整理仍在进行.*自动刷新/);
+  job = {status:'succeeded'};
+  poll.callback();
+  await slowRun;
+  assert.equal(page.run('snapshot'), 's');
+  assert.equal(button.disabled, false);
   assert.doesNotMatch(activity.textContent, /未完成|已取消/);
 }
 
 async function profileSummaryUpdateUsesExistingJobs() {
   let body = '';
+  let poll;
+  let keywords = '';
   let nextStatus = 'succeeded';
+  let profileUpdated = false;
   const actions = [];
   const page = setup(async (action, payload) => {
     actions.push(action);
@@ -1448,10 +1461,11 @@ async function profileSummaryUpdateUsesExistingJobs() {
     }
     assert.equal(action, 'job_status');
     assert.deepEqual(payload, {job_id:'summary-job'});
-    if (nextStatus === 'succeeded') body = '先给结论。';
-    return response({status:nextStatus});
+    if (nextStatus === 'succeeded') body ||= '先给结论。';
+    return response({status:nextStatus, profile_updated:profileUpdated});
   }, undefined, {
-    profileHandler: async () => response({available:true, body, revision:'summary'}),
+    timers: {clearTimeout, setTimeout(callback, ms) { poll = {callback, ms}; }},
+    profileHandler: async () => response({available:true, body, keywords, revision:'summary'}),
     dreamingHandler: async action => {
       actions.push(action);
       return response({jobs: [], changes: []});
@@ -1476,6 +1490,35 @@ async function profileSummaryUpdateUsesExistingJobs() {
   await button.onclick();
   assert.equal(page.get('profile-summary-body').children[1].textContent, '先给结论。');
   assert.match(page.get('profile-summary-status').textContent, /请重试/);
+  assert.equal(button.disabled, false);
+
+  profileUpdated = true;
+  body = '出行优先坐高铁。';
+  keywords = '高铁';
+  await button.onclick();
+  assert.equal(page.get('profile-summary-body').children[1].textContent, body);
+  assert.match(page.get('profile-summary-hero').textContent, /高铁/);
+  assert.match(page.get('profile-summary-status').textContent, /画像已更新.*整理.*未.*完成/);
+  assert.equal(button.disabled, false);
+
+  actions.length = 0;
+  page.run('let summaryNow = 0; Date.now = () => (summaryNow += 120000);');
+  nextStatus = 'running';
+  const slowUpdate = button.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(poll.ms, 15000);
+  assert.equal(button.disabled, true);
+  assert.match(page.get('profile-summary-status').textContent, /整理仍在进行.*自动刷新/);
+  await button.onclick();
+  nextStatus = 'succeeded';
+  body = '你平时骑自行车上班。';
+  keywords = '自行车通勤';
+  poll.callback();
+  await slowUpdate;
+  assert.deepEqual(actions, ['evolve', 'job_status', 'job_status', 'dreaming_activity']);
+  assert.equal(page.get('profile-summary-body').children[1].textContent, body);
+  assert.match(page.get('profile-summary-hero').textContent, /自行车通勤/);
+  assert.match(page.get('profile-summary-status').textContent, /已更新/);
   assert.equal(button.disabled, false);
 }
 

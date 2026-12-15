@@ -6,9 +6,13 @@ import re
 from collections.abc import Callable, Sequence
 
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
+from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import ChatMessage
 from jiuwen_memory.config.context import ComponentConfig
+from jiuwen_memory.construction.llm_retry import ReplyCheck, call_llm_with_retry
 from jiuwen_memory.construction.profile_merge import ProfileMerge, ProfileMergeProducer
+
+logger = get_logger(__name__)
 
 _SYSTEM = """# 任务
 
@@ -124,13 +128,17 @@ class LLMProfileMerge(ProfileMerge):
         )
 
     def merge(self, current_profile: str, new_memories: Sequence[str]) -> str:
-        return self._llm().chat([
+        messages = [
             ChatMessage(role="system", content=_SYSTEM),
             ChatMessage(role="user", content=json.dumps(
                 {"current_profile": current_profile, "new_memories": list(new_memories)},
                 ensure_ascii=False,
             )),
-        ])
+        ]
+        return call_llm_with_retry(
+            self._llm().chat, messages, max_attempts=2, backoff_ms=250, logger=logger,
+            label="user_profile", reply_check=ReplyCheck(str.strip, "personal", len(new_memories)),
+        )
 
 
 @ProfileMergeProducer.register("llm")

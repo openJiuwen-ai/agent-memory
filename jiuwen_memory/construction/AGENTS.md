@@ -66,10 +66,10 @@ recover_forget_context 和抽取前读取历史时，均按写入方真源核对
 | `index_builder_impl/document_index_builder.py` | document target：通过 DomainStore 写入 Markdown/shadow；不依赖某个 SQLite/Markdown 实现类 |
 | `evolver_impl/` | Evolver 实现目录（orchestrating=legacy / dynamic=动态 prompt 四步（可配 `dedup_decisions` 按抽取策略限定允许的去重结论）/ schema_orchestrating=Source-first Schema 属性抽取 + `batch_persist.py` 轻量纯 ADD 批内缓冲与 peer 复核池）；前两者共享 Appraiser/Curator 可选装配。`orchestrating_evolver.py` 定义每次调用独立的 `ExtractState` 及上下文、抽取、候选准备、整理、归纳、产物准备与持久化阶段；主方法显式编排路由、分层和判定 |
 | `profile_merge.py` / `profile_merge_impl/` | 画像合并算子契约及默认 LLM 实现；接收已授权的文本和可用的项目、团队来源标记，区分本人偏好与群体约定，不访问文档和游标 |
-| `dreaming.py` | 普通记忆巩固和目录长期摘要的算子与 Producer 契约 |
-| `evolver_impl/memory_consolidation.py` | 默认巩固算子，负责增量分页、持久簇归组、候选判定和条件写回，按完整 Scope 与 ID 定位条目，按归属、共享边界和日记日期分区，独立校验写回条件；通过调用方的执行边界在整轮成功后确认增量进度 |
+| `dreaming.py` | 普通记忆巩固和目录长期摘要的算子与 Producer 契约，独立任务的有序并发执行，嵌套任务复用同一线程池并在当前线程执行一个子批次 |
+| `evolver_impl/memory_consolidation.py` | 默认巩固算子，负责增量分页、持久簇归组、候选判定和条件写回，按完整 Scope 与 ID 定位条目，按归属、共享边界和日记日期分区，独立校验写回条件；通过调用方的执行边界在条目阶段成功后确认增量进度 |
 | `evolver_impl/user_profile_summary.py` | 按用户范围增量合并画像，校验通过后发布正文和游标 |
-| `evolver_impl/long_term_memory_summary.py` | 默认长期摘要算子，按目标目录分批综合正文，非空摘要复核全部输入的完整 Scope 与 ID |
+| `evolver_impl/long_term_memory_summary.py` | 默认长期摘要算子，每个 Scope 一次读取完整来源快照，按目标目录分批综合正文，个人和项目仅新增时复用已核验的旧摘要，增量结果为 `NO_MEMORY` 时保留旧正文并更新来源，来源扫描不完整时停止发布，非空摘要复核全部输入的完整 Scope 与 ID |
 | `evolver_impl/schema_update.py` | Schema source/property 对应、模式动作和提交前修订检查；记忆写入只调用 IndexBuilder，注入 KV 仅用于读取，不保存恢复记录 |
 | `evolver_impl/conflict_consolidator.py` | `CONFLICT_CONSOLIDATE` 的规划器：按 `(schema_entity_id, schema_property_name)` 成簇，两段 LLM 产出无副作用的 `ConsolidatePlan`；不落盘 |
 | `evolver_impl/temporal_validity.py` | UPDATE/SUPERSEDE 的时间护栏纯函数；只以显式 aware `t_message` 排陈述先后，已有 valid-time 区间独立校验 |
@@ -148,7 +148,7 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
 - `llm_retry.call_llm_with_retry` 对超时和 `LLMServiceError.retryable=False` 直接抛出，
   空响应在一次调用内共用一次重试机会，遇到其他错误不重置；耗尽后保留原异常，
   置 `retryable=False` 并提示自动重试已结束。所有重试仍受原有总尝试次数及退避
-  预算约束，不按 SDK 异常类型分流。
+  预算约束，不按 SDK 异常类型分流。可选 ReplyCheck 将文本解析和调用统计纳入同一重试预算。
 - 经验抽取、评价、整理通过 `experience.call_experience_llm` 将调用和 JSON 解析
   纳入同一重试预算，不嵌套重试循环。仅抽取的 `allow_empty=True` 将有 choice 的
   空正文视为无候选；缺失 choices、评价和整理的空正文仍是服务错误。
@@ -402,7 +402,7 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
 ### 普通记忆巩固与摘要
 
 `EvolveJob` 把已绑定授权的操作交给配置选中的 Evolver，内置 Evolver 执行该操作。
-API 绑定范围并编排巩固、目录长期摘要与可用的个人画像。巩固与长期摘要算子分别由
+API 绑定授权范围，控制层按先巩固再生成文档的顺序执行。巩固与长期摘要算子分别由
 Producer 选型，在每次真源提交或文档发布后登记任务结果。取消或普通异常时回传此前已提交的变更。
 
 ### TIME 分组与摘要

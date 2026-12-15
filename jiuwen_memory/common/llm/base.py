@@ -9,10 +9,24 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 from ..base import Plugin
 from ..factory.factory import Factory
 from ..type_def import ChatMessage
+
+
+@dataclass
+class ChatUsage:
+    """Optional, request-local counters. Never retain prompt or response content."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    finish_reason: str | None = None
+
+
+chat_usage: ContextVar[ChatUsage | None] = ContextVar("chat_usage", default=None)
 
 
 class LlmProducer(Factory):

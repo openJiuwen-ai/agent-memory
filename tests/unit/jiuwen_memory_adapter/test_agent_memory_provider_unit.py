@@ -244,8 +244,7 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
     def summarize(_model, messages, **_options):
         request = json.loads(messages[-1].content)
         if "未来仍值得查阅" in messages[0].content:
-            body = "project" if "project" in request["memories"] else request["draft"]
-            return json.dumps({"summary": body})
+            return "project" if "project" in request["memories"] else "NO_MEMORY"
         prompts.append(request)
         current = request["current_profile"]
         if not current.startswith("## 人物档案\n"):

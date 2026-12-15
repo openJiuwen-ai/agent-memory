@@ -58,7 +58,7 @@
 | `tokenizer/` | Tokenizer 插件目录 |
 | `normalizer/` | Normalizer 插件目录（passthrough / routing / video）；passthrough 只接已是 UTF-8 文本的 TEXT/CODE，DOCUMENT 需专用解析器；`ensure_normalizer_supports` 是共用模态能力门禁；`structured_modalities()` 声明哪些模态的规约结果是结构化中间产物（video 声明 VIDEO，routing 按分派汇总，其余缺省空集），接入层据此跳过预切分；视频 ASR 支持 OpenAI transcription 与 DashScope filetrans；内置视频文件读取统一经过 LocalMediaImports 准入及私有副本 |
 | `feature_extractor/` | FeatureExtractor 插件目录 |
-| `llm/` | LLM 插件目录（`echo` / `openai` / `dashscope`）；托管配置源提供 `build_model` 时，具名 builder 在读取参数前交回当前完整快照构造，普通配置源沿用原装配路径 |
+| `llm/` | 请求级 ChatUsage 仅记录数量与结束原因。LLM 插件目录（`echo` / `openai` / `dashscope`）；托管配置源提供 `build_model` 时，具名 builder 在读取参数前交回当前完整快照构造，普通配置源沿用原装配路径 |
 | `reranker/` | Reranker 插件目录（`base.py` 契约：`rerank(query, units)` 入参为 `list[MemoryUnit]`，实现可消费 `unit.content/tier/temporal/tags/entities/provenance` 多字段；`rerank_texts` 为 str 兼容入口、`resolve` 为可选去重/冲突消解入口——`resolve(query, units, scores=None)`，`scores` 供调用方复用精排分避免二次打分，两者非抽象默认实现，另含 `RerankResolution`/`DuplicateGroup` 数据结构）。实现目录当前：`overlap` / `bge_reranker` / `api` / `llm`（F10，`llm_reranker.py`：LLM 打分 + 语义去重/冲突消解，裁决为确定性元数据规则、不靠 LLM 自由发挥；送 LLM 候选受条数上限 + 总字符预算约束，被截断候选只保留不丢） |
 | `audit/` | AuditLogger 插件目录；内存 / SQLite 后端实现 ChainedAuditStore；`protected_audit_logger.py` 的 `ProtectedAuditLogger` 把 record 委派审计完整性 provider、query 透传，并在构造时校验 provider chain store 与 logger 是同一对象；经内核显式装配，写链失败锁存 degraded，mutation 预检失闭，detail 在写入边界过滤 |
 | `security/protection/local_media.py` | `LocalMediaImports`：服务端落点 Scope 与本地媒体目录绑定，仅接绝对源路径；POSIX 校验配置根设备号/inode 并从根 dir_fd 逐段打开，每次暂存使用独立任务子目录，描述符通过显式上下文成对释放；空策略拒绝，不依赖 privacy，也不把身份下传给业务层。 |
