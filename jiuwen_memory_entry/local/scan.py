@@ -520,6 +520,7 @@ class ConnectOutcome:
     state: str
     message: str = ""
     issue: str = ""
+    preserved_modified_skill: bool = False
 
 
 @contextmanager
@@ -628,6 +629,7 @@ def _connect_one(
     A disconnect that lands while the connection is being made still wins: the
     fresh connection is undone again.
     """
+    from jiuwen_memory_entry.local.hosts.registry import HOSTS
     from jiuwen_memory_entry.local.install import (
         DEFAULT_CAPTURE,
         STATE_DISCONNECTED,
@@ -635,7 +637,6 @@ def _connect_one(
         connect,
         covered_instances,
     )
-    from jiuwen_memory_entry.local.hosts.registry import HOSTS
 
     key = instance_key(result.host, result.instance)
     if result.state != "found":
@@ -647,8 +648,13 @@ def _connect_one(
             key, result.host, install_id,
             "skipped" if reason == "connected" else "dismissed", message,
         )
+    preserve_skill = selected and result.host == "hermes"
     if http is not None:
-        connected = http.connect(home, result)
+        connected = (
+            http.connect(home, result, preserve_modified_skill=True)
+            if preserve_skill
+            else http.connect(home, result)
+        )
     else:
         options = {}
         if selected and result.instance.get("config_root"):
@@ -661,6 +667,8 @@ def _connect_one(
             )
             if previous:
                 options["reconnect_id"] = previous.install_id
+        if preserve_skill:
+            options["preserve_modified_skill"] = True
         resumable = any(_same_instance(install, result) for install in installs)
         connected = connect(
             home,
@@ -680,7 +688,13 @@ def _connect_one(
             **options,
         )
     outcome = ConnectOutcome(
-        key, result.host, connected.install_id, connected.state, connected.message, connected.issue
+        key,
+        result.host,
+        connected.install_id,
+        connected.state,
+        connected.message,
+        connected.issue,
+        getattr(connected, "preserved_modified_skill", False),
     )
     if connected.state == "complete" and key in _dismissed_keys(home):
         return _disconnect_again(home, outcome, http=http)

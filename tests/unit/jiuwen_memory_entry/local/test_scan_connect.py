@@ -705,6 +705,33 @@ def test_connect_results_requires_the_scan_grant(tmp_path, monkeypatch):
     assert load_scan_grant(memory) == ScanGrant(), "refusing writes nothing"
 
 
+def test_only_selected_hermes_connect_allows_preserving_modified_skill(home, monkeypatch):
+    calls = []
+
+    def connect(_home, host, **options):
+        calls.append((host, options))
+        return install_module.ConnectResult(
+            "hermes-0123456789abcdef",
+            "complete",
+            preserved_modified_skill="preserve_modified_skill" in options,
+        )
+
+    monkeypatch.setattr(install_module, "connect", connect)
+    hermes = _found("hermes", {"config_root": "/home/me/.hermes", "profile": "work"})
+
+    selected, = connect_results(home, [hermes], selected=True)
+    background, = connect_results(
+        home,
+        [_found("hermes", {"config_root": "/home/me/.hermes", "profile": "other"})],
+        background=True,
+    )
+
+    assert selected.preserved_modified_skill
+    assert calls[0][1]["preserve_modified_skill"] is True
+    assert not background.preserved_modified_skill
+    assert "preserve_modified_skill" not in calls[1][1]
+
+
 def test_revoked_grant_connects_nothing(tmp_path, home, monkeypatch):
     save_scan_grant(home, change_scan_grant(load_scan_grant(home), allowed=False))
     fake = _Connect()
