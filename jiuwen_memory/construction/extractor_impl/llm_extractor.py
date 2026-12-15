@@ -86,6 +86,7 @@ from jiuwen_memory.construction.common import (
 from jiuwen_memory.construction.dedup import is_credential_unit
 from jiuwen_memory.construction.llm_retry import call_llm_with_retry
 from jiuwen_memory.construction.message_role import (
+    DialogueRecheck,
     InvalidDialogueAction,
     fence_role_content,
     filter_effective_units,
@@ -1164,7 +1165,10 @@ class ExtractorImpl(Extractor):
         trace_event(type(self).__name__, "extraction_items", lambda: {"items": items},
                     level=TraceLevel.DEBUG)
         if dialogue:
-            items = dialogue.separate(items, references)
+            items = dialogue.separate(
+                items, references,
+                recheck=DialogueRecheck(system_prompt, self._prompts, self._call_llm_with_retry),
+            )
         if use_batch_references:
             items = _resolve_batch_source_ids(items, units)
         candidates = self.build_candidates(items, units)

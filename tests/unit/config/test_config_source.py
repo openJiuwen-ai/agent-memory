@@ -257,7 +257,7 @@ def test_config_source_producer_registers_yaml_defaults_and_dict() -> None:
     assert "dict" in ConfigSourceProducer.known()
 
 
-@pytest.mark.parametrize("key", ["actions", "advice", "targets", "retry"])
+@pytest.mark.parametrize("key", ["actions", "advice", "targets", "retry", "recheck"])
 def test_forget_prompt_defaults_allow_partial_overrides(key: str) -> None:
     from jiuwen_memory.construction.prompt_registry import PHASE_FORGET
 

@@ -26,7 +26,7 @@ from .hierarchy_composer import (
     HierarchyComposeResult,
     HierarchyIncrementalContext,
 )
-from .message_role import DialogueActions
+from .message_role import DialogueActions, PendingAcknowledgements
 
 
 class EvolveMode(str, Enum):
@@ -136,10 +136,12 @@ class ForgetCapability:
     stage_forget_context: Callable[[list[MemoryUnit]], None]
     forget_context: Callable[[list[MemoryUnit]], None]
     recover_forget_context: Callable[[Scope], None]
+    pending: PendingAcknowledgements | None = None
 
     def __post_init__(self) -> None:
-        for name, operation in vars(self).items():
-            if not callable(operation):
+        for name in ("resolve_forget", "stage_forget_context", "forget_context",
+                     "recover_forget_context"):
+            if not callable(getattr(self, name)):
                 raise UnsupportedCapabilityError("dialogue_forget", name, "Evolver")
 
 

@@ -159,6 +159,7 @@ from jiuwen_memory.construction.index_builder import IndexBuilder, IndexBuilderP
 from jiuwen_memory.construction.layer_annotator import LayerAnnotator, LayerAnnotatorProducer
 from jiuwen_memory.construction.message_role import (
     DialogueActions,
+    PendingAcknowledgements,
     fence_role_content,
     filter_effective_units,
     format_role_line,
@@ -1928,6 +1929,7 @@ class OrchestratingEvolver(Evolver):
         return ForgetCapability(
             self.resolve_forget, self.stage_forget_context,
             self.forget_context, self.recover_forget_context,
+            pending=PendingAcknowledgements(self._message_store),
         )
 
     @staticmethod

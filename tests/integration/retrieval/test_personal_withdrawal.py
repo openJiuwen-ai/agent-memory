@@ -192,11 +192,125 @@ def test_withdrawal_is_ordered_and_not_a_permanent_ban(api):
 
 def test_acknowledgement_keeps_unrelated_text_and_cannot_delete(api):
     old, = write(api, "我喜欢红茶", "user")
+    responses(api, [[forget("fountain pen")]])
+    assert not write(api, WITHDRAW, "user")
     calls = responses(api, [[acknowledge("好的，我已经移除了。")]])
     rest, = write(api, "好的，我已经移除了。今天适合散步。", "assistant")
     assert rest.content == "今天适合散步。"
     assert lifecycle(api, old) == LifecycleState.ACTIVE
     assert not calls
+
+
+@pytest.mark.parametrize("infer", [True, False])
+@pytest.mark.parametrize("prefix", ["[assistant]: ", ""])
+def test_unlinked_confirmation_preserves_complete_message(api, infer, prefix):
+    text = prefix + "Understood. " + GENERAL
+    normal = {"source_id": 1, "tier": "semantic", "confidence": 1, "content": GENERAL}
+    seen = responses(api, [[acknowledge("Understood.")], [normal]])
+    stored, = write(api, text, "assistant", infer=infer)
+    assert stored.content == (GENERAL if infer else text)
+    if infer:
+        assert [u.content for u in owner_messages(get_evolver(api))] == [text]
+    model = classifier_model(api)
+    assert model.chat.call_count == 2 and not seen
+    assert "Eligible assistant sources: none" in model.chat.call_args_list[0].args[0][0].content
+    assert "Reconsider ONLY" in model.chat.call_args.args[0][0].content
+
+
+@pytest.mark.parametrize("infer", [True, False])
+def test_malformed_linked_ack_is_never_reinterpreted_as_a_fact(api, infer):
+    old, = write(api, ADVICE, "assistant")
+    responses(api, [[forget("fountain pen")], [acknowledge(ACK)], [acknowledge(ACK)]],
+              targets=[ADVICE])
+    assert not write(api, WITHDRAW, "user", infer=infer)
+    with pytest.raises(ValidationError, match="acknowledgement_prefix_mismatch") as info:
+        write(api, "[assistant]: " + ACK, "assistant", infer=infer)
+    assert "offset=13" in str(info.value) and "fountain" not in str(info.value)
+    assert classifier_model(api).chat.call_count == 2
+    assert lifecycle(api, old) == LifecycleState.FORGOTTEN
+    assert not owner_messages(get_evolver(api))
+    # A failed check must not consume the pending acknowledgement.
+    assert not write(api, ACK, "assistant", infer=infer)
+    assert classifier_model(api).chat.call_count == 3
+
+
+@pytest.mark.parametrize("other", [Scope(org=OWNER.org, user="another"), OWNER])
+def test_pending_request_is_scoped_and_consumed_once(api, other):
+    normal = {"source_id": 1, "tier": "semantic"}
+    responses(api, [
+        [forget("fountain pen")], [acknowledge("OK.")], [normal],
+        [acknowledge(ACK)], [acknowledge("OK.")], [normal],
+    ])
+    assert not write(api, WITHDRAW, "user")
+    # 本地个人对话以系统元数据区分会话，Scope.session 非空会在写入鉴权被拒绝。
+    other_reply, = api.add(
+        "OK.", other,
+        system_metadata={"role": "assistant", "session_id": "other" if other == OWNER else ""},
+        security=internal_context(ScopedAuthenticator(other, role=Role.USER)),
+    )
+    assert other_reply.content == "OK."
+    assert not write(api, ACK, "assistant")
+    assert write(api, "OK.", "assistant")[0].content == "OK."
+    assert classifier_model(api).chat.call_count == 6
+
+
+@pytest.mark.parametrize("infer", [True, False])
+def test_batch_correlates_by_input_order_without_replaying_forget(api, infer):
+    from jiuwen_memory.control.types import BatchWriteItem
+
+    old, = write(api, ADVICE, "assistant")
+    seen = responses(api, [[
+        {**acknowledge(ACK), "source_id": 2}, forget("fountain pen"),
+    ]], targets=[ADVICE])
+    result = api.batch_add(
+        [BatchWriteItem(content=text, system_metadata={"role": role, "infer": infer})
+         for text, role in [(WITHDRAW, "user"), (ACK, "assistant")]],
+        scope=OWNER, security=internal_context(ScopedAuthenticator(OWNER)),
+        system_metadata={"merge_extract": True},
+    )
+    assert all(not outcome.error and not outcome.units for outcome in result.outcomes)
+    assert classifier_model(api).chat.call_count == len(seen) == 1
+    assert lifecycle(api, old) == LifecycleState.FORGOTTEN
+
+
+@pytest.mark.parametrize("corrected", [[acknowledge("OK.")], [forget("pen")],
+                                       [{"source_id": 2, "content": "wrong", "confidence": 1}]])
+def test_unlinked_recheck_cannot_introduce_actions_or_foreign_sources(api, corrected):
+    old, = write(api, ADVICE, "assistant")
+    seen = responses(api, [[acknowledge("OK.")], corrected], targets=[ADVICE])
+    with pytest.raises(ValidationError, match="unresolved_acknowledgement"):
+        write(api, "OK. " + GENERAL, "assistant", infer=True)
+    assert classifier_model(api).chat.call_count == 2 and not seen
+    assert lifecycle(api, old) == LifecycleState.ACTIVE
+    assert not owner_messages(get_evolver(api))
+
+
+@pytest.mark.parametrize("infer", [True, False])
+@pytest.mark.parametrize("resolved", [True, False])
+def test_correction_is_confined_to_unlinked_assistant_in_mixed_batch(api, infer, resolved):
+    from jiuwen_memory.control.types import BatchWriteItem
+
+    reply = "[assistant]: Understood. " + GENERAL
+    control = {**acknowledge("Understood."), "source_id": 2}
+    fact = {"source_id": 1, "tier": "semantic", "confidence": 1, "content": ADVICE}
+    corrected = {**fact, "source_id": 2, "content": GENERAL}
+    seen = responses(api, [[fact, control], [corrected if resolved else control]])
+    result = api.batch_add(
+        [BatchWriteItem(content=text, system_metadata={"role": role, "infer": infer})
+         for text, role in [(ADVICE, "user"), (reply, "assistant")]],
+        scope=OWNER, security=internal_context(ScopedAuthenticator(OWNER)),
+        system_metadata={"merge_extract": True}, continue_on_error=True,
+    )
+    user, assistant = result.outcomes
+    assert user.units[0].content == ADVICE and not user.error
+    if resolved:
+        assert assistant.units[0].content == (GENERAL if infer else reply)
+    else:
+        assert assistant.error_type == "InvalidDialogueAction" and not assistant.units
+    model = classifier_model(api)
+    assert model.chat.call_count == 2 and not seen
+    retry = model.chat.call_args.args[0][-1].content
+    assert ADVICE not in retry and json.loads(retry)[0]["content"] == reply
 
 
 def test_semantic_resolution_uses_local_references_and_separates_contexts(api):
@@ -357,6 +471,9 @@ def test_forget_state_survives_reopening_sqlite(tmp_path):
     reopened = assemble_server_runtime(config=config)
     try:
         assert lifecycle(reopened.api, old) == LifecycleState.FORGOTTEN
+        responses(reopened.api, [[acknowledge(ACK)]])
+        assert not write(reopened.api, ACK, "assistant", infer=True)
+        assert classifier_model(reopened.api).chat.call_count == 1
     finally:
         reopened.close()
 

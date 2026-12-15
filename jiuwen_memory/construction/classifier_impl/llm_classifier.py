@@ -46,7 +46,11 @@ from jiuwen_memory.construction.common import (
     validate_llm_attempt_policy,
 )
 from jiuwen_memory.construction.llm_retry import call_llm_with_retry
-from jiuwen_memory.construction.message_role import DialogueActions, InvalidDialogueAction
+from jiuwen_memory.construction.message_role import (
+    DialogueActions,
+    DialogueRecheck,
+    InvalidDialogueAction,
+)
 from jiuwen_memory.construction.prompt_guard import truncate_unit_content
 from jiuwen_memory.construction.prompt_registry import PromptRegistry
 
@@ -211,7 +215,7 @@ class LLMClassifier(Classifier):
                 for key, unit in required.items():
                     if (key not in classified and unit.id not in dialogue.subjects
                             and unit.id not in dialogue.acknowledgements):
-                        dialogue.failures[unit.id] = LLMServiceError(response_error=True)
+                        dialogue.failures.setdefault(unit.id, LLMServiceError(response_error=True))
         # 未判出类别的（批次失败 / LLM 漏条）补 default 类别值，保证新原文都有起始重要度
         for unit in accepted:
             fill_missing_importance(unit, None, self._importance_category_map)
@@ -246,7 +250,10 @@ class LLMClassifier(Classifier):
             return set()
         items = self._parse_response(response)
         if dialogue and required:
-            items = dialogue.separate(items, required)
+            items = dialogue.separate(
+                items, required,
+                recheck=DialogueRecheck(system_prompt, self._prompts, self._call_llm_with_retry),
+            )
 
         classified: set[str] = set()
         seen: set[str] = set()

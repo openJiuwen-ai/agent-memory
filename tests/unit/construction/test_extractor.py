@@ -1269,7 +1269,6 @@ def test_extract_dialogue_controls_use_verbatim_sources_and_batch_references():
     ("user", 2, "forget", "通勤"),
     ("user", True, "forget", "通勤"),
     ("user", "stored-uuid", "forget", "通勤"),
-    ("assistant", 1, "acknowledge", "通勤"),
 ])
 def test_reject_unverified_dialogue_actions(role, ref, action, text):
     unit = create_test_unit("stored-uuid", "骑车通勤")
@@ -1281,6 +1280,25 @@ def test_reject_unverified_dialogue_actions(role, ref, action, text):
     with pytest.raises(ValidationError):
         extractor.extract([unit], context=ExtractContext(dialogue=dialogue))
     assert not dialogue.subjects and not dialogue.acknowledgements
+
+
+@pytest.mark.unit
+def test_acknowledgement_in_middle_fails_only_its_source():
+    reply = create_test_unit("reply", "骑车通勤")
+    reply.system_metadata["message_role"] = "assistant"
+    other = create_test_unit("other", "周三出发")
+    other.system_metadata["message_role"] = "user"
+    dialogue = DialogueActions({u.id: u for u in [reply, other]}, pending={reply.id})
+    extractor = _make_extractor([json.dumps([
+        {"source_id": 1, "action": "acknowledge", "text": "通勤"},
+        {"source_id": 1, "content": "骑车通勤", "confidence": 1},
+        {"source_id": 2, "content": "周三出发", "confidence": 1},
+    ])])
+    units = extractor.extract([reply, other], context=ExtractContext(dialogue=dialogue))
+    assert [u.content for u in units] == ["周三出发"]
+    assert isinstance(dialogue.failures[reply.id], ValidationError)
+    assert "acknowledgement_prefix_mismatch" in str(dialogue.failures[reply.id])
+    assert not dialogue.acknowledgements and private(extractor, "_llm").call_count == 1
 
 
 @pytest.mark.unit

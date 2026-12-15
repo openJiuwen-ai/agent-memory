@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-12-14 |
+| 最近一次修订日期 | 2026-12-15 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
 | 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/construction/F19-dedup-batch-vector-search-and-build.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
@@ -693,7 +693,14 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 历史参考项不能作为指令。动态策略逐次校验原始对象和实际展示的正文，动作提示和响应解析
 共用本次完整来源表。动作不生成事实，混合回复的事实需有剩余正文中的逐字证据。
 `prepare_dialogue` 返回按来源提交原文和候选的操作，未启用时返回 None 并沿用原流程。
-只对有完整候选的遗忘请求发起目标匹配，普通对话和确认均不增加模型请求。
+只对有完整候选的遗忘请求发起目标匹配。正常对话与已关联的确认沿用一次模型请求。
+动作关联以授权的完整来源输入顺序为准。助手只有紧随同一会话内已验证的用户遗忘请求，
+才能确认。批内先收集用户动作，再验证确认，响应顺序不影响归属。跨次写入使用 S03 的待确认标记。
+确认须逐字匹配原文去除前导空白后的开头，正文内的角色标签也要保留。前缀不符时按来源报错，
+不将该回复作为普通事实重放。无法验证来源、角色或遗忘对象的控制项仍拒绝整个子批。
+没有关联请求却返回确认时，每个异常子批至多追加一次复核。仅提交对应助手来源，保留原引用，
+只接受这些来源的普通项，替换其初次结果。仍含动作、越界引用或解析失败时隔离复核来源。
+普通抽取仍可返回合法空数组，直写仍须得到有效分类。
 
 直写时，参与语义动作识别的每个完整来源须返回有效 `tier` 或通过校验的动作。
 超时、模型异常、无效 JSON、空数组或漏项导致无法判断时，通过 `DialogueActions.failures`
@@ -705,7 +712,8 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 
 个人对话使用 `prompts.forget` 下的固定键，缺失或空白时按键回退到
 `jiuwen_memory/construction/prompts.yaml`。`actions` 追加到抽取或分类请求，`{roles}`
-替换为当前批次允许的来源与角色，其他 JSON 花括号原样保留。动作项与事实共用响应数组，
+替换为当前批次允许的来源与角色，`{links}` 说明待确认的助手或要求同批先有遗忘动作的用户引用。
+`recheck` 中的 `{sources}` 为复核的助手引用列表。其他 JSON 花括号原样保留。动作项与事实共用响应数组，
 包含 `source_id`、`action`（`forget` 或 `acknowledge`）和逐字 `text`。
 `advice` 供普通 LLM 抽取拆分助手建议。`targets` 要求返回含 `targets` 短引用数组的对象，
 `retry` 仅在首次目标校验失败后追加。覆盖提示词不改变来源和目标的校验规则。

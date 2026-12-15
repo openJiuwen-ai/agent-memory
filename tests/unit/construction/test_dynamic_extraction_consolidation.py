@@ -201,6 +201,22 @@ def test_dynamic_action_needs_whole_source(monkeypatch, role, action, prefix, su
     assert not dialogue.subjects and not dialogue.acknowledgements
 
 
+def test_dynamic_rechecks_unlinked_ack_using_real_source_id():
+    source = _unit("reply", "[assistant]: OK. Meet on Tuesday.", {
+        "message_role": "assistant", "_extract_prompt_default": "rules",
+    })
+    llm = _ScriptedLLM([
+        json.dumps([{"source_id": "reply", "action": "acknowledge", "text": "OK."}]),
+        json.dumps([{"source_id": "reply", "content": "Meet on Tuesday.", "confidence": 1}]),
+    ])
+    dialogue = DialogueActions({source.id: source})
+    extractor = DynamicLLMExtractor(llm, _FallbackExtractor())
+    result = extractor.extract([source], context=ExtractContext(dialogue=dialogue))
+    assert [u.content for u in result] == ["Meet on Tuesday."]
+    assert not dialogue.acknowledgements and len(llm.messages) == 2
+    assert '["reply"]' in llm.messages[-1][0].content
+
+
 def test_dynamic_action_accepts_original_at_content_limit():
     content = "Forget my bike".ljust(CONTENT_MAX_UNIT_CHARS, ".")
     source = _unit("exact", content, {"message_role": "user", "_extract_prompt_default": "rules"})
