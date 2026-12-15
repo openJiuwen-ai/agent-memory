@@ -42,8 +42,10 @@ def test_host_skill_is_installed_and_removed(
     assert skill.is_file()
     content = skill.read_text(encoding="utf-8")
     assert "name: jiuwen-memory" in content
-    assert "用户提出要开发、创建、实现、修复或规划一项具体工作" in content
-    assert "即使用户没有明确提到记忆" in content
+    assert "每轮开始时" in content
+    assert "用户偏好" in content
+    assert "可重复使用经验" in content
+    assert "项目知识" in content
     assert writer.verify(install)
     assert entries[0].layer == "skill"
     assert writer.rollback(install, entries) == []
