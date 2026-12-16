@@ -214,7 +214,7 @@ SQLite grant 旧表必须先增加 `grantor_space/grantee_space` 列，再创建
 
 - `Scope` 增加 `space` 字段，`MemoryUnit` codec 升级到 `_v=3`，读取 `_v<3` 四段 scope 时把 `space` 补为空字符串。
 - `space` 为 keyword-only 字段，保留旧的 `Scope(org, user, agent, session)` 位置参数语义。
-- `scope_segments(scope)` 输出 `org/space/user/agent/session` 五段；KV、FS、Graph、Fusion 等命名空间型后端按五段精确隔离。
+- `scope_segments(scope)` 输出 `org/space/user/agent/session` 五段；KV、FS、Graph、Fusion 等命名空间型后端按五段精确隔离（物理命名空间另带版本分量，FS/图/融合用完整 scope 的 SHA-256 摘要作有界标识，见决策 11）。
 - `scope_dims(scope)` 在 `org` 已给出时固定下推 `space == ""`，防止空 space 查询跨到其他 space；Vector / Fulltext 后端记录并过滤 `space`。
 - SQLite KV、SQLite Permission、SQLite Audit 支持旧表轻量迁移，旧数据进入空 space 兼容域。
 - `PermissionManager.check` 先要求同 `org + space`，再按 `principal_path`（默认 `user_agent`，可通过 `PermissionContext.metadata["principal_path"]="agent_user"` 覆盖）判断 owner-cover；显式 grant 可跨 space 授权。
@@ -499,6 +499,66 @@ metadata，并与返回内容来自同一次分页读取。
 
 两个 Engine 对非空 Space 的责任边界必须明确，避免本地最小实现逐步复制云侧隔离、治理和
 offboarding 逻辑。
+
+### 决策 11：scope 取值到命名空间段必须单射（issue #374）
+
+`scope_segments` 是 kv/fs/graph/fusion/lock 共用的唯一渲染点，段直接进物理目录与 key 前缀。
+此前 `org`/`space` 里的 `/`、`:` 被替换成 `_`，于是 `Scope(org="a/b")` 与 `Scope(org="a_b")`
+共用同一物理目录——跨 space 甚至跨租户可读写对方数据；`.`/`..` 更会让 `Path.resolve` 折到
+root 之外。
+
+- 段渲染单射的最终形态：产物仍是定长五段（`org/space/user/agent/session`，空维度占 `_`，
+  故真实取值 `_` 被拒绝），`%`/`/`/`:` 可逆转义为 `%25`/`%2F`/`%3A`，
+  `decode_scope_segment` 是其逆运算（含空维 `_` 还原，Redis `scopes()` 枚举依赖它）。
+  其余会被路径规则折叠的取值（`.`/`..`、尾随点、首尾空白、反斜杠、NUL）直接抛
+  `ValidationError`：这类取值没有可迁移的旧数据语义，转义只会留下第二个真源。
+- 校验放在渲染层而非写入边界：`Scope` 也是读参数，读路径拿不到「是否已入库」，写入边界
+  拦不住 SDK/HTTP 手工构造出来、只用于读的 scope；只有渲染点能同时覆盖 FS/KV/lock。
+- 命名空间带版本分量 `SCOPE_NAMESPACE_VERSION="v2/"`，三种派生各自成形：`scope_namespace`
+  输出 `v2/:<五段>`（KV/全文/向量/锁的键前缀）；`scope_path_parts` 输出 `v2` 版本目录
+  （目录分量去掉 `/`）+ 完整 scope 的 SHA-256 摘要（本地 FS 的 base 目录）；
+  `scope_namespace_key` 按段长前缀拼接同一组分量（图/融合的 namespace）。token 里的 `/`
+  是隔离的一部分，不是装饰：旧编码把
+  五段里的 `/` 一律替换成 `_`，任何合法历史键的第一段都不含 `/`，因此 `v2/:...` 与历史键
+  空间结构上不相交。只用 `v2` 不够——`org="v2"` 的历史键 `v2:<space>:...` 恰好符合新格式，
+  `scopes()` 会把旧数据算到别的 scope 头上、新版本点读也可能命中旧键。旧编码（`/`、`:`
+  有损替换为 `_`、`%` 原样保留）写下的键与目录不带该 token，全部落在旧命名空间下。
+- 文档型后端必须让搜索与点读、删除共用同一版本策略：ES 文档写入 `scope_version` 字段，
+  `search` / `recall` / `record_ids_for_units` 都带该字段的 `term` 过滤，旧索引文档（无该
+  字段）不再被搜索命中；Milvus 的过滤表达式统一附带 `id like "v2/%"`，搜索、点读、删除、
+  搬迁枚举都走同一版本。否则复用原索引/集合升级后会出现「搜得到、按 ID 读不到也删不掉」：
+  搜索按 `scope.*` 命中旧记录，点读/删除按新物理 ID 定位不到旧记录，删除还静默成功。
+- 为什么不做有损兼容读取：旧编码本身不是单射，同一个旧目录可能同时承载 `a/b` 与 `a_b`
+  两个 scope 的数据，任何「按旧规则读回」都在替历史数据猜归属——猜错就是把 A 租户的内容
+  交给 B。版本分量的代价是升级后历史数据不可见、`scopes()` 也不枚举它们，必须先离线
+  重命名/迁移或清空重建；换来的是新旧编码绝不互相解释，宁可少读不可错读。同理不在写入
+  边界做版本判断：版本是命名空间的属性，不是某一次写入的策略。
+- 大小写不敏感文件系统的有界物理标识：Windows / macOS 默认把 `Acme` 与 `acme` 折成同一
+  目录，Unicode 归一也会让不同码点同形折叠，段级校验管不到文件系统的比较规则。
+  `scope_path_parts` 不把可读段拼进目录名，而是对完整 `scope_namespace`（版本分量 +
+  单射五段）取完整 SHA-256，输出 `v2` 版本目录 + 64 位小写十六进制摘要目录名。摘要目录名
+  恒为 64 字节，远低于常见文件系统 255 字节的单分量上限，不截断也不依赖短指纹；大小写
+  折叠与 Unicode 归一不会让不同摘要变成同一目录，跨租户碰撞只剩 SHA-256 的 256 位抗碰撞
+  强度。不得改用截断前缀 + 32 位指纹：截断前缀相同的不同 scope 只需约 2^16 量级尝试即可
+  构造指纹碰撞并共用目录。代价是目录名不可读、不可反解，排障时需从逻辑 scope 重算摘要定位
+  目录；不要再把目录名剥离后缀后交给 `decode_scope_segment`。
+- 图与融合后端复用同一完整 scope 摘要：`scope_namespace_key` 仍按段长前缀拼接
+  `scope_path_parts` 的版本目录与摘要（`<len>-<part>` 形式），`_` 拼接会折叠段边界的问题
+  不再存在；不同 scope 的差异由全长摘要保留，不再只依赖 32 位短指纹。
+- Milvus 主键长度预算按新编码的最坏情况计算：`scope_namespace` 含 `v2/:` 版本前缀、五段
+  各最多 `3 × scope_field_max_length`（`%`/`/`/`:` 单字符转义后膨胀为 3 字符）以及段间
+  分隔符，逻辑 ID 前还要再加一个 `:` 与 `id_max_length`；共用
+  `scope_namespace_max_length(scope_field_max_length) + 1 + id_max_length`（默认 256/512
+  时为 4361，旧预算 1797 不够）。新建集合按此建 `id` VARCHAR 主键上限；旧版本按旧预算
+  建好的集合不能假设可原地扩容，复用前须离线迁移到新集合或删除重建，否则边界长度物理 ID
+  的 `insert`/`upsert` 会因主键超长失败。旧集合里的历史行同样需随旧命名空间离线清理。
+- ES 物理 `_id` 有 512 字节硬上限，重建索引不会放宽：完整 `v2/:<五段>:<逻辑 ID>` 超限时
+  改用 `v2/h:<原始完整 ID 的 sha256>`（与正常格式前缀不相交），物理 ID 仍确定性且跨 scope
+  隔离；逻辑 ID 统一从文档 `_source.logical_id` 读取（`record_ids_for_units` 也拉该字段），
+  读取路径不得从摘要反解。
+- 已知遗留：旧命名空间下的数据不会自动迁移，升级依赖运维侧离线重命名/迁移或清空重建。
+  ES/Milvus 复用原索引/集合时，旧文档/旧向量行在版本过滤下不可见，但也不会被自动清理，
+  需要随旧命名空间一起离线删除；否则它们会持续占用配额与索引空间。
 
 ## 已知遗留
 

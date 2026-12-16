@@ -44,6 +44,7 @@ from jiuwen_memory.construction.index_builder_impl.document_index_builder import
     DocumentIndexBuilder,
 )
 from jiuwen_memory.construction.index_builder_impl.skill_file_output import SkillFileOutput
+from jiuwen_memory.storage.markdown_impl._md_blocks import collect_md_blocks
 from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
 from jiuwen_memory.storage.store_manager import StoreManager
 from jiuwen_memory.storage.watchdog_impl.local_watchdog import LocalWatchdog
@@ -348,7 +349,8 @@ def test_watchdog_resanitizes_external_changes_before_indexing_after_restart(tmp
         raw = path.parent / "ordinary" / "MEMORY.md"
         raw.parent.mkdir()
         raw.write_text("# Ordinary\nordinary text 13900139002\n\n", encoding="utf-8")
-        assert watchdogs[0].reconcile_all() == 2
+        # 仅有可信快照的文档变更了记忆索引，无主文件只脱敏并隔离。
+        assert watchdogs[0].reconcile_all() == 1
         assert "13900139002" not in raw.read_text(encoding="utf-8")
         assert "13900139001" not in path.read_text(encoding="utf-8")
         assert watchdogs[0].reconcile_all() == 0
@@ -843,6 +845,58 @@ def test_experience_external_edit_preserves_owner_and_sanitizes_sidecar(tmp_path
             runtime.api.read_agent_original(unit.id, target, security=security(), **args)
         original = runtime.api.read_agent_original(unit.id, target, security=authorized, **args)
         assert original == "Call 13900139002"
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("mode", ["unowned", "mixed", "recovery"])
+def test_unowned_legacy_block_is_masked_without_adoption(tmp_path, mode):
+    root = tmp_path / "documents"
+    path = root / "memory" / "MEMORY.md"
+    path.parent.mkdir(parents=True)
+    source = ""
+    expected = []
+    if mode != "unowned":
+        runtime = assemble_server_runtime(config=document_config(root))
+        try:
+            owned, = runtime.api.add("current", SCOPE, security=security())
+            expected.append(owned.id)
+            source = path.read_text("utf-8")
+        finally:
+            runtime.close()
+    path.write_text("# old\nlegacy 13900139002\n\n" + source, "utf-8")
+
+    components = []
+    with Factory.observe_builds(components.append):
+        runtime = assemble_server_runtime(config=settings(tmp_path))
+    try:
+        wd = next(obj for obj in components if isinstance(obj, LocalWatchdog))
+        shadow = next(obj for obj in components if isinstance(obj, SqliteDocumentShadowIndex))
+        name = path.relative_to(root).as_posix()
+        if mode == "recovery":
+            # Registration failed before the first authenticated write. No hash is known yet.
+            shadow.set_pending_watchdog_paths({name})
+        else:
+            legacy = MemoryUnit(
+                id="legacy", scope=Scope(), segments=[Segment(content="legacy 13900139002")],
+                provenance=["watchdog_sync"], system_metadata={"md_filename": name},
+            )
+            shadow.insert_units(Scope(), [legacy])
+        assert wd.reconcile_all() == 0
+        assert "13900139002" not in path.read_text("utf-8")
+        assert shadow.protected_document(name) is None
+        masked_hash = collect_md_blocks(str(path))[0][0]
+        assert shadow.unowned_hashes_by_md(SCOPE, name) == {masked_hash}
+        assert [uid for uid, _ in shadow.list_units_by_md(SCOPE, name)] == expected
+        # Only the title changes. The body is already known to the quarantine table.
+        body = path.read_text("utf-8").partition("\n")[2]
+        path.write_text("# Call 13900139002\n" + body, "utf-8")
+        assert wd.reconcile_all() == 0
+        assert "13900139002" not in path.read_text("utf-8"), "known hash skipped title masking"
+        assert shadow.unowned_hashes_by_md(SCOPE, name) == {masked_hash}
+        assert wd.reconcile_all() == 0
+        with pytest.raises(ValidationError, match="Legacy Markdown blocks do not match"):
+            runtime.api.add("another", SCOPE, security=security())
     finally:
         runtime.close()
 

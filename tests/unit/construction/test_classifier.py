@@ -11,6 +11,8 @@ LLMClassifier 重写为纯 LLM tier+tags 抽取后，测试覆盖：
 import hashlib
 import json
 import logging
+import threading
+from unittest.mock import Mock
 
 import pytest
 
@@ -25,6 +27,7 @@ from jiuwen_memory.common.type_def import (
     Temporal,
 )
 from jiuwen_memory.construction.base import OperatorType
+from jiuwen_memory.construction.classifier_impl import llm_classifier
 from jiuwen_memory.construction.classifier_impl.keyword_classifier import KeywordClassifier
 from jiuwen_memory.construction.classifier_impl.llm_classifier import LLMClassifier
 from tests.unit.construction.fixtures import MockLLM
@@ -66,6 +69,78 @@ def _make_classifier(llm_responses: list[str] | None = None) -> LLMClassifier:
 def _classify_response(items: list[dict]) -> str:
     """构造 LLM 返回的 JSON 数组字符串。"""
     return json.dumps(items)
+
+
+@pytest.mark.parametrize(("fields", "category", "tier", "credential"), [
+    ({}, "user_profile", MemoryTier.SEMANTIC, False),
+    ({"memory_class": "daily_memory", "tier": "semantic"},
+     "daily_memory", MemoryTier.EPISODIC, False),
+    ({"memory_class": "long_term_memory", "tier": "procedural"},
+     "long_term_memory", MemoryTier.PROCEDURAL, False),
+    ({"project_fact": True}, "long_term_memory", MemoryTier.SEMANTIC, False),
+    ({"is_credential": "True"}, "long_term_memory", MemoryTier.SEMANTIC, True),
+    ({"memory_class": "daily_memory", "is_credential": True},
+     "long_term_memory", MemoryTier.SEMANTIC, True),
+    ({"is_credential": True, "tier": None, "memory_class": "invalid"},
+     "long_term_memory", MemoryTier.SEMANTIC, True),
+    ({"is_credential": None}, "long_term_memory", MemoryTier.SEMANTIC, False),
+    ({"project_fact": "unknown"}, "long_term_memory", MemoryTier.SEMANTIC, False),
+    ({"memory_class": "../../USER.md"}, "long_term_memory", MemoryTier.SEMANTIC, False),
+    ({"tier": "invalid"}, "long_term_memory", MemoryTier.SEMANTIC, False),
+])
+def test_direct_document_classification_enforces_boundaries(fields, category, tier, credential):
+    original = "original content"
+    unit = _make_unit(content=original)
+    unit.system_metadata.update(project="source", importance="0.75", author_principal="user:alice")
+    response = _classify_response([{
+        "source_id": 1, "tier": "episodic", "tags": ["demo"], "memory_class": "user_profile",
+        "is_credential": False, "project_fact": False, "content": "rewrite", "project": "other",
+        "author_principal": "user:bob", "md_filename": "path.md", **fields,
+    }])
+    model = MockLLM(responses=[response])
+    LLMClassifier(model, classify_memory_class=True).classify([unit])
+    assert unit.content == original and unit.tier is tier
+    assert unit.scope == Scope(org="test", user="alice")
+    assert unit.system_metadata == {
+        "author_principal": "user:alice", "importance": "0.75", "memory_class": category,
+        "project": "" if category == "user_profile" else "source",
+        **({"is_credential": "true"} if credential else {}),
+    }
+
+
+@pytest.mark.parametrize("reply", ["invalid", "[]", '[{"source_id":2,"tier":"semantic"}]'])
+def test_direct_malformed_reply_keeps_original_with_fallback(reply):
+    unit = _make_unit()
+    LLMClassifier(MockLLM(responses=[reply]), classify_memory_class=True).classify([unit])
+    assert unit.content == "x"
+    assert unit.system_metadata["memory_class"] == "long_term_memory"
+    assert unit.tier is MemoryTier.SEMANTIC
+    assert unit.system_metadata["importance"]
+
+
+def test_agent_credential_flag_wins_over_conflicting_duplicate_and_discards_model_tags():
+    unit = _make_unit()
+    item = {
+        "source_id": 1, "tier": "semantic", "tags": ["sensitive-value"],
+        "memory_class": "user_profile", "is_credential": False, "project_fact": False,
+    }
+    reply = _classify_response([item, {**item, "is_credential": True}])
+    LLMClassifier(MockLLM(responses=[reply]), classify_memory_class=True).classify([unit])
+    assert unit.system_metadata["memory_class"] == "long_term_memory"
+    assert unit.system_metadata["is_credential"] == "true"
+    assert not unit.tags
+
+
+def test_ordinary_classifier_ignores_document_fields():
+    unit = _make_unit()
+    response = _classify_response([{
+        "source_id": 1, "tier": "episodic", "memory_class": "user_profile",
+        "is_credential": True, "project_fact": False,
+    }])
+    _make_classifier([response]).classify([unit])
+    assert unit.tier is MemoryTier.EPISODIC
+    assert "is_credential" not in unit.system_metadata
+    assert "memory_class" not in unit.system_metadata
 
 
 # ---------------------------------------------------------------------------
@@ -270,6 +345,85 @@ class _FlakyThenSuccessLLM(MockLLM):
             self._call_count += 1
             raise ValueError("transient llm error")
         return super().chat(messages, **options)
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), ValueError("service unavailable")])
+def test_direct_classification_never_retries_failed_request(error):
+    llm = _FailingLLM(error)
+    unit = _make_unit()
+    LLMClassifier(llm, classify_memory_class=True).classify([unit])
+    assert llm.call_count == 1
+    assert unit.tier is MemoryTier.SEMANTIC
+    assert unit.system_metadata["memory_class"] == "long_term_memory"
+
+
+def test_direct_classification_shares_one_budget_across_batches(monkeypatch):
+    from types import SimpleNamespace
+
+    model = MockLLM(responses=["[]"])
+    chat = Mock(wraps=model.chat)
+    monkeypatch.setattr(model, "chat", chat)
+    clock = SimpleNamespace(monotonic=lambda: model.call_count * 10.0)
+    monkeypatch.setattr(llm_classifier, "time", clock)
+    units = [_make_unit(str(index)) for index in range(25)]
+    LLMClassifier(model, classify_memory_class=True).classify(units)
+    assert [call.kwargs["timeout"] for call in chat.call_args_list] == pytest.approx([15, 5])
+    assert all(unit.system_metadata["memory_class"] == "long_term_memory" for unit in units)
+
+
+def test_direct_classification_releases_slot_if_worker_cannot_start(monkeypatch):
+    monkeypatch.setattr(llm_classifier, "_AGENT_CLASSIFY_SLOTS", threading.BoundedSemaphore(1))
+    model = MockLLM(responses=["[]"])
+    classifier = LLMClassifier(model, classify_memory_class=True)
+    unit = _make_unit()
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", Mock(side_effect=RuntimeError("no threads")))
+        classifier.classify([unit])
+    assert unit.system_metadata["memory_class"] == "long_term_memory"
+    assert model.call_count == 0
+    classifier.classify([_make_unit()])
+    assert model.call_count == 1
+
+
+def test_direct_timeout_discards_late_response_and_limits_outstanding_calls(monkeypatch):
+    release = threading.Event()
+    workers = []
+    reply = _classify_response([{
+        "source_id": 1, "tier": "semantic", "tags": ["late"], "memory_class": "user_profile",
+        "is_credential": False, "project_fact": False,
+    }])
+
+    def blocked_chat(messages, **options):
+        workers.append(threading.current_thread())
+        release.wait(3)
+        return reply
+
+    monkeypatch.setattr(llm_classifier, "_AGENT_CLASSIFY_SECONDS", 0.2)
+    monkeypatch.setattr(llm_classifier, "_AGENT_CLASSIFY_SLOTS", threading.BoundedSemaphore(1))
+    model = MockLLM()
+    chat = Mock(side_effect=blocked_chat)
+    monkeypatch.setattr(model, "chat", chat)
+    classifier = LLMClassifier(model, classify_memory_class=True)
+    units = [_make_unit(str(index)) for index in range(11)]
+    try:
+        classifier.classify(units)
+        assert len(workers) == 1 and workers[0].is_alive()
+        assert all(unit.system_metadata["memory_class"] == "long_term_memory" for unit in units)
+        saturated = _make_unit("saturated")
+        classifier.classify([saturated])
+        assert saturated.system_metadata["memory_class"] == "long_term_memory"
+        chat.assert_called_once()
+    finally:
+        release.set()
+        for worker in workers:
+            if worker is not threading.current_thread():
+                worker.join(timeout=3)
+    assert not workers[0].is_alive()
+    assert units[0].system_metadata["memory_class"] == "long_term_memory"
+    assert not units[0].tags
+    recovered = _make_unit("recovered")
+    classifier.classify([recovered])
+    assert recovered.system_metadata["memory_class"] == "user_profile"
 
 
 def test_large_content_prompt_is_truncated_not_full():
@@ -557,16 +711,22 @@ def test_category_prompt_switch_reads_globals_via_assembly(enabled, expected):
     assert extractor._importance_category_prompt_enabled is expected
 
 
-def test_echo_llm_skips_json_parse_warning_and_fills_default_importance(caplog):
-    """Default EchoLLM echoes user_text verbatim; skip JSON warning while preserving default importance."""
+@pytest.mark.parametrize("direct", [False, True])
+def test_echo_llm_skips_json_parse_warning_and_fills_default_importance(caplog, direct):
+    """EchoLLM echoes user_text. Skip JSON warnings and preserve default importance."""
     from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
 
-    clf = LLMClassifier(llm=EchoLLM(), max_attempts=1, retry_backoff_ms=10)
+    clf = LLMClassifier(
+        llm=EchoLLM(), max_attempts=1, retry_backoff_ms=10, classify_memory_class=direct,
+    )
     unit = _make_unit("u-echo", "用户今天去了公园")
-    with caplog.at_level(logging.WARNING, logger="jiuwen_memory.construction.classifier_impl.llm_classifier"):
+    with caplog.at_level(
+        logging.WARNING, logger="jiuwen_memory.construction.classifier_impl.llm_classifier",
+    ):
         result = clf.classify([unit])
 
-    assert result[0].tier == MemoryTier.EPISODIC
+    assert result[0].tier == (MemoryTier.SEMANTIC if direct else MemoryTier.EPISODIC)
+    assert result[0].system_metadata.get("memory_class") == ("long_term_memory" if direct else None)
     assert result[0].tags == []
     assert "importance" in result[0].system_metadata
     assert "cannot parse LLM response as JSON" not in caplog.text

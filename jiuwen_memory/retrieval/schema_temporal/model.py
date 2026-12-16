@@ -14,6 +14,7 @@ from jiuwen_memory.common.schema_property import (
     schema_entity_fallback_key,
     schema_property_entity_id,
 )
+from jiuwen_memory.common.time_utils import calendar_label_date, local_calendar_boundary
 from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit
 
 
@@ -149,17 +150,13 @@ class SchemaPropertyEntry:
     lifecycle: LifecycleState
     supersedes: str = ""
     provenance: tuple[str, ...] = ()
+    calendar_date: str = ""
 
     @classmethod
     def from_unit(cls, unit: MemoryUnit) -> SchemaPropertyEntry:
         metadata = unit.system_metadata
         event_time = _aware(unit.temporal.t_event)
-        precision = _event_precision(
-            metadata.get("schema_event_precision")
-            or getattr(unit.temporal, "t_event_precision", None)
-        )
-        if precision is EventTimePrecision.UNKNOWN and event_time is not None:
-            precision = EventTimePrecision.DATETIME
+        precision = event_precision_from_unit(unit)
         event_start = _parse_datetime(
             metadata.get("schema_event_start") or getattr(unit.temporal, "t_event_start", None)
         )
@@ -169,6 +166,18 @@ class SchemaPropertyEntry:
         )
         if event_end is None:
             event_end = _exclusive_end(event_start, precision)
+        calendar_date = ""
+        # Older DAY properties used two UTC midnights as calendar labels.
+        # Convert only that encoding, never a DATETIME or a custom interval.
+        is_day = precision is EventTimePrecision.DAY
+        if is_day and event_start is not None:
+            original = metadata.get("schema_event_date")
+            calendar_date = calendar_label_date(event_start, original).isoformat()
+        if is_day and event_start is not None and event_end is not None:
+            start, event_end = _day_boundaries(event_start, event_end)
+            if event_time == event_start:
+                event_time = start
+            event_start = start
         return cls(
             unit_id=unit.id,
             entity_id=_unit_entity_id(unit),
@@ -178,6 +187,7 @@ class SchemaPropertyEntry:
             event_precision=precision,
             event_start=event_start,
             event_end=event_end,
+            calendar_date=calendar_date,
             message_time=_aware(unit.temporal.t_message),
             ingest_time=_aware(unit.temporal.t_ingest),
             valid_from=_aware(unit.temporal.t_valid),
@@ -197,6 +207,7 @@ class SchemaPropertyEntry:
             "event_precision": self.event_precision.value,
             "event_start": _iso(self.event_start),
             "event_end": _iso(self.event_end),
+            **({"calendar_date": self.calendar_date} if self.calendar_date else {}),
             "message_time": _iso(self.message_time),
             "ingest_time": _iso(self.ingest_time),
             "valid_from": _iso(self.valid_from),
@@ -217,6 +228,7 @@ class SchemaPropertyEntry:
             event_precision=_event_precision(data.get("event_precision")),
             event_start=_parse_datetime(data.get("event_start")),
             event_end=_parse_datetime(data.get("event_end")),
+            calendar_date=str(data.get("calendar_date") or ""),
             message_time=_parse_datetime(data.get("message_time")),
             ingest_time=_parse_datetime(data.get("ingest_time")),
             valid_from=_parse_datetime(data.get("valid_from")),
@@ -787,6 +799,23 @@ def _parse_datetime(value: object) -> datetime | None:
         return _aware(datetime.fromisoformat(normalized))
     except ValueError:
         return None
+
+
+def _day_boundaries(start: datetime, end: datetime) -> tuple[datetime, datetime]:
+    if start.time() == datetime.min.time() and end - start == timedelta(days=1):
+        return local_calendar_boundary(start), local_calendar_boundary(end)
+    return start, end
+
+
+def event_precision_from_unit(unit: MemoryUnit) -> EventTimePrecision:
+    """Resolve the same event precision for direct reranking and timeline assembly."""
+    precision = _event_precision(
+        unit.system_metadata.get("schema_event_precision")
+        or getattr(unit.temporal, "t_event_precision", None)
+    )
+    if precision is EventTimePrecision.UNKNOWN and unit.temporal.t_event is not None:
+        return EventTimePrecision.DATETIME
+    return precision
 
 
 def _event_precision(value: object) -> EventTimePrecision:

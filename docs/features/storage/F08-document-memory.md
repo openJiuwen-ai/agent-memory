@@ -93,7 +93,12 @@ md 与影子索引的关系是**单向分工**而非互为镜像：召回走影�
 | `memory_fts` | FTS5 倒排（普通 FTS5 表自存 token 串，非 external content） |
 | `memory_vec` | sqlite-vec `vec0` 向量表（仅完整模式建） |
 
-**降级机制**：`embedder` 与 `sqlite_vec`（deploy extras 软依赖）均可选。完整模式（embedder 注入 + sqlite_vec 可加载）三表全建；降级模式只建前两表，`search_vector` 返回空列表不抛错——上层检索编排照常运行，只是向量召回缺一路。`vec_enabled` 依赖运行期 `sqlite_vec.load` 结果，连接建立前返回 False，消费方应在已建连接的路径读取而非装配期探测。
+**向量降级**。连接建立时加载 sqlite-vec，只有扩展与 embedder 都可用才生成新向量并
+启用向量召回。降级时全文检索和全量存储仍可用，`search_vector` 返回空列表。
+SQLite 会复用删除后的行号，所以已有 `memory_vec` 时，即使没有 embedder 也尝试加载
+扩展以清理旧投影。扩展不可用时，删除记忆或改变正文会在同一事务将行号写入
+`memory_vec_pending_delete`。下次加载扩展成功后，开放连接前原子清除旧投影和待删行号。
+清理不依赖当前行号是否又有记忆，也不为降级期间的写入自动补算向量。
 
 **db_path 派生优先级**：`shadow_index.db_path` 显式配置 > `{markdown_store.root}/memory/.shadow/shadow.db` 派生 > 构造期 fallback。第 2 级让 db 自动跟随 markdown 根目录——用户只配一处 root，影子索引物理伴生在 `memory/` 子目录下（root 顶层只留 `USER.md`）。
 
@@ -101,7 +106,7 @@ md 与影子索引的关系是**单向分工**而非互为镜像：召回走影�
 
 - `insert_units`：unit_id 已存在抛 `ConflictError`；同事务写全量 + FTS5 + vec0。
 - `update_units`：id 不存在抛 `NotFoundError`；**shadow 侧**按 `content_hash` 变化判定投影重建——content 改（OVERWRITE）→ 重建倒排 + 向量；只改状态字段（纯 lifecycle 流转，SUPERSEDE/FORGOTTEN/ARCHIVED）→ 只覆写 `unit_json`（投影列 lifecycle 等无论 hash 是否变都覆写，谓词下推依赖）。注意此行描述的是 shadow 侧投影重建判定，与决策四 `update` 表里 md 侧分流（content 变→`replace_content` 改块；隐藏态 SUPERSEDED/FORGOTTEN→`remove_content` 删旧块，ARCHIVED 保留）是两侧各自行为，不要混读为「md 也不动」（谓词下推依赖）。重建走 DELETE + INSERT 而非原地 UPDATE（vec0 无 UPDATE 语义，FTS5 原地行为依赖实现版本）。**投影列空兜底守卫**：coords 是 TRANSIENT 键（dumps 剥除），读回的 unit 永远没有 coords → `_project_of` 落 default；若不守卫，任何 read-modify-write 循环（SUPERSEDE / dedup / LifecycleManager）都会把原 project 重置为 default，下次按 project 隔离召回即丢失。project / md_filename / category 取到兜底值时保留旧列值。**守卫值回填 `unit.system_metadata`**：守卫只把旧值兜进投影列局部变量还不够——`dumps(unit)` 序列化的 `unit_json` 会丢键，`get_units` 读回不带键 → 下一轮 read-modify-write 的 `old` 也不带键（传染性丢失）。`md_filename` 守卫后回填进 `unit.system_metadata[MD_FILENAME_KEY]`（落盘键，不在 TRANSIENT 集合），让 `unit_json` 与投影列一致、读回带键、根除传染；就地 mutate 入参 unit（与 `md.write` 回填同款模式），composite update 因与 shadow 同引用、shadow 在 md 调用之前执行而能从 `unit.system_metadata` 取到。
-- `delete_units`：幂等（缺失静默跳过），同事务显式删三表（rowid 关联无级联）。**幂等按 unit_id 不限 scope**（看门狗删、补偿回滚删依赖跨 scope 幂等），是 scope 原生隔离的幂等语义例外。
+- `delete_units`：幂等（缺失静默跳过），同事务删除主行、全文投影并使向量失效（rowid 关联无级联）。**幂等按 unit_id 不限 scope**（看门狗删、补偿回滚删依赖跨 scope 幂等），是 scope 原生隔离的幂等语义例外。
 - `get_units`：缺失 id 省略不抛错（服务召回物化，命中 id 中途被删应跳过而非整批失败），按输入顺序保序返回。默认 `relax_session=False` 按 scope 严格五段等值隔离（不跨 scope 返回）；检索物化侧（`DomainStore.get_for_recall`）显式传 `relax_session=True` 时，与召回同口径——默认四段严格等值（放宽 `session`），仅在非空 `space` 且 `KERNEL_COORD_KEYS`（`user`/`agent`/`session`）全空的纯空间 Scope 下按硬分区维放宽主体维。
 - `list_units`：拉该 scope 的 `(unit_id, unit_json bytes)`，过滤/排序/分页交上层复用 `list_memory_entries`（与 KV `scan→list` 同构）。**按 scope 原生隔离**（对齐 KV scan 按 scope 物理约束）。`list_units_by_md`（看门狗诊断用）例外不限 scope。
 
@@ -116,6 +121,11 @@ project 谓词取自 `query.filters` 里的 `system_metadata.project`（上层 c
 FTS5 细节：tokenize 用 `unicode61`——写入前已用注入 tokenizer（jieba）预分词成空格分隔 token 串，unicode61 按空格切分即还原 token；查询侧同样先分词再 MATCH，且 token 间用 **OR 连接**（FTS5 空格是隐式 AND，自然语言查询带疑问词/停用词会让整条 0 命中）。向量召回是 post-filter：按 `k * _DEFAULT_OVERSAMPLE` 过采样兜底召回不足（project 隔离度高时 post-filter 召回不足，§4.4.3）。
 
 ### 四、写入路径分流：`CompositeDomainStore` 文档分支
+
+个人文档导入的 `daily_log` 以读取器提供的 `occurred_at` 写入 `t_message`，
+由来源日选择日志文件。比如 `2025-03-12.md` 中计划 3 月 20 日交付的条目仍进
+`2025-03-12.md`，事件时间独立保留。日期缺失或非法时沿用写入日。
+只有经校验的日志导入采用该规则，普通日记和群体日记继续沿用各自的选日方式。
 
 `should_write_document()` 为 true 时，领域方法整体切到文档路径（互斥分支，非叠加）：
 
@@ -195,21 +205,63 @@ FTS5 细节：tokenize 用 `unicode61`——写入前已用注入 tokenizer（ji
   正文从文件中消失时，只会删除对应的有效记录，历史记录仍保留。插入前用该文件全部
   已知正文判重，已纠正、遗忘或归档的正文留在文件里时也不会重新生效。
 - **按块结构解析**（`collect_blocks_from_text` 统一口径）：块间空行切块、每块首行（标题）跳过、正文行算 sha256，正文行**不判 `#` 前缀**——`#1 里程碑` 等 `#` 开头的合法正文与标题行文本不可区分，靠块结构区分（标题是块首行、正文在块内首行之后），否则这类正文被误当标题跳过、同文件任意手改时被连坐删除（issue #264 的 `#1 里程碑` 连坐删除场景）。前提即决策四的单行约束。**首块首行不总落在块边界**：`read_md_file` 传 `line_range` 切片，切片首行可能是上一块以 `#` 开头的正文行——`collect_blocks_from_text` 的 ``first_line_is_title`` 参数供切片调用方声明首行角色（`read_md_file` 传 `False`：宁可把可能是标题的首行多算成正文、hash 反查落空是空集无害，也不漏算正文行致 unit 被误判「待删」）；首块之后的块落在空行切出的真实块边界，首行恢复按标题处理。
-- **debounce 按文件分键**：`_watch_timers` 按 md_filename 各持一个 timer——单一 timer 时 B 文件的事件会 cancel 掉 A 文件待执行的同步，而 A 无新事件不会再补（纯事件驱动），改动永久丢失。
+- **按文件防抖**。定时器以 `watchdog_path_key` 合并同文件事件，读写保留原始路径。
+  删除回调在文档锁内检查文件是否存在，避免将仅改大小写或删除后重建的文件当成已删除。
 - **初始宽限期**：启动后延迟 1s 置 `watcher_initialized`，避开 Observer 刚起时对存量文件的初始扫描风暴（存量 md 是写入流程产物，不是「用户手改」）。
 - **写窗口推迟**：见决策四。`_do_sync` 里轮询当前根目录与索引的 `write_window_open(root, shadow_key)`，工作线程再获取资源锁并复查关闭代次。
 - **unit_id 策略**：用户改某行 content → 旧 hash 消失 + 新 hash 出现 → 删旧 unit + 建新 unit（**新 uuid**），不保留旧 id（F07 §12.9 风险 5 当前版本策略——改行即断版本链，见已知遗留）。新建 unit 的缺省元数据：tier=SEMANTIC、t_ingest=now、provenance=`["watchdog_sync"]`、project 与 memory_class 从 md 路径反推（统一收口 `markdown_impl/_md_path.py`，看门狗与 `edit_md_file` 兜底共用：project 取 `memory/{project}/...` 第二段，`memory/MEMORY.md`、`memory/daily_memory/日期.md`、`USER.md` 等无 project 落空串；memory_class 按 `daily_memory/` → daily_memory、`MEMORY.md` → long_term_memory、`USER.md` → user_profile）。
-- **scope 继承**：必须在删除旧记录之前读取并保存该文件归属，防止唯一正文或全部正文被手改后因历史清空而落入空 Scope；这不改变多 Scope 共用文件的既有近似规则。新建 unit 的 scope 由 `latest_scope_by_md`（按 md_filename 查该文件最新一条 unit 的 scope，`rowid DESC LIMIT 1`，不限 scope WHERE 对齐 `list_units_by_md` 跨 scope 诊断例外）继承——md 文件不编码 org/space/user/agent/session，按同文件最新归属近似；无历史（该 md 文件首次补登）返 None 落看门狗构造期空 Scope 保持现行为。这修正 scope 原生隔离下补登 unit 落空 scope 列、真实 scope 召回不可见的遗留（补登 unit 落真实 scope 列后，真实 scope 的 get/list/search 能拉到它）。
-- **监听目录**：`{root}` 递归（root 顶层 `USER.md` 与 `memory/` 子树均在监听内；`_MdFileHandler` 按文件名白名单过滤，只认三类记忆文件——`USER.md` / `MEMORY.md` / `YYYY-MM-DD.md` 日期文件名（`_is_watched_md`），`memory/.shadow/shadow.db` 等非 md 及 `notes.md`/`README.md` 等非记忆 md 均不误触发）；目录尚不存在时先 `makedirs` 再监听（不能 schedule 不存在的目录）。
+- **归属继承**。普通文档先取同文件最近写入且组织非空的归属，再删除旧行。能定位唯一被替换条目时优先继承该条目，保留已有凭据分类规则。没有有效历史时仅可回退到显式配置的有效 Scope。默认装配的空 Scope 只用于跨范围对账。
+- **监听目录**。递归监听根目录下的 `USER.md`、`MEMORY.md`、日期文件以及固定路径的 `EXPERIENCE.md`。经验文档、群体日记和派生文档分别沿用专用规则。
 
-**特殊场景与已知限制**（根因：看门狗按 content_hash 集合 diff，content_hash 不可唯一身份标识一个 md 块）：diff 的 `old_by_hash` 是 `content_hash → unit_id` 字典（同 hash 后者覆盖前者只留一个 id）、`collect_blocks_from_text` 用 `seen` 去重（同 content 第二次出现直接跳过）、diff 是纯集合差集 `old_set − new_set` / `new_set − old_set`。这让「重复 content」类手改失真：
+**重装与无主正文（#465）**
 
-- **用户手动新增与已有 content 相同的块**：新增行算出的 content_hash 已在 `old_hash_set` 里 → `seen` 去重时直接跳过（不进 `new_pairs`）→ `to_insert_pairs` 为空，看门狗**不建新 unit**。md 文件多了一块、影子索引没对应行——但看门狗的对账基准恰恰是 content_hash，hash 相同即对账「通过」，看门狗**发现不了这个漂移**。
-- **用户手动删除一个与别处 content 重复的块**：md 里原本有两块相同 content（历史遗留或上条的产物），删其一 → 新 `seen` 集合里该 hash 仍存在（另一块保留）→ `old_hash_set − new_hash_set` 为空，看门狗**不删影子索引**。md 少了一块、影子索引多留一条幽灵 unit。
-- **用户改某行 content，改后恰好与另一行相同**：旧 hash 消失（那个唯一 content）→ 进 `to_delete`；新 hash 已在集合里 → `seen` 跳过、不进 `to_insert`。看门狗**删旧 unit 但不建新 unit**——影子索引净少一条，md 却仍保留改后的行。
-- **块粘连 / 块首前手加正文 → 原标题沉中产出幽灵 unit**（按块结构解析的代价面）：块首行是标题、块内其余行是正文，靠「块结构」判定而非「`#` 前缀」判定。用户删掉块间空行（两块粘连为一）或在块首标题行之前手加一行正文后，原标题行会沉到块中间、成为「块内首行之后」的正文行，被按正文算 sha256 建 unit——看门狗会为 `# title` 这类标题原文建出幽灵 unit（可被 search 召回且不自愈，除非用户把空行改回去）。这是「宁可产生脏数据、绝不静默漏删用户正文」取舍的固有代价（方向正确、非缺陷），与上方 content 重复类失真是两回事，一并在此记档。彻底闭环同上方——md 块引入 unit_id 锚点后按锚点 reconcile。
+本机服务的数据目录和 Markdown 目录可以独立保留。重装后，新安装身份不能证明旧正文的归属。
+启动和增量对账只在 shadow 中保存无主块的相对路径及正文 hash，不为这些块创建记忆。
+这样新客户端向同一文件追加时不会自动认领旧内容，也无需给普通文档增加随每次写入更新的 sidecar。
+同次保存中若有无主 hash 消失，无法区分手改和追加，未知新正文全部继续隔离，即使同时删除了
+其他已归属块。隔离记录随对应正文完全消失而移除，停机期间删除整个文件也会清理。
+显式导入相同正文时保留原隔离记录，避免删除导入项后把磁盘残留副本重新补登。
+Windows 上同一文件的历史路径、磁盘路径和删除事件可能仅大小写或分隔符不同。
+对账时合并这些路径下的已归属记录和无主摘要，避免把已有记忆误隔离或在删除时遗漏条目。
+停机删除巡检每个文件只处理一次。原始路径保留项目名的大小写，受保护文档仍使用原快照。
+Windows 上的 `user.md` 和 `Daily_Memory` 按标准名称识别。项目过滤区分大小写，
+因此当目录名只改变了大小写时，补登记忆沿用同一归属的历史项目拼写，确保原项目仍能召回。
+Windows 上群体项目日记只把扩展名从 `.md` 改为 `.MD` 后，外部编辑仍保留旧条目。
+能确认归属的新正文按同一项目的私有日记补登。
 
-content 重复类三者的共同后果：md 与影子索引漂移，但看门狗的 content_hash 集合 diff 算法对这类漂移「天然失明」。根因与「写失败补偿的残留风险」（补偿按 content 首次匹配误删）同源——均源于 md 块无稳定 unit_id 锚点、按 content_hash/content 隐式身份标识。彻底闭环需引入 `<!-- id:{unit_id} -->` 锚点，让看门狗对账从「content_hash 集合 diff」改为「按 unit_id reconcile」（见后续演进），消除重复 content 的失真与版本链断裂。
+启动先清理历史污染。仅迁移普通监听文件中五列及反序列化 Scope 均为空、来源恰为
+`["watchdog_sync"]` 的 active 条目。无法解码、已有受保护快照、经验、技能和群体日记
+不迁移。清理每批最多删除 500 条。驱动提供连接参数上限时，批量还受该上限约束。
+缺少 `getlimit` 或对应常量的 pysqlite3 沿用 500 条。登记无主摘要和所有批次的索引
+删除共用一个事务，任一批失败均整体回滚。清理本身不改 Markdown。
+
+看门狗要求影子索引声明 `supports_unowned_blocks`。对账失败时，`watchdog_pending_reconcile`
+只记录失败的路径，避免下次启动把故障期间写入的身份当作旧正文的归属。迁移或枚举失败时
+登记根目录 `.`，暂停事件同步并报告不健康。单文件失败时继续处理其他文件。失败范围无法
+持久化时终止启动。下次对账只对失败范围内的未知正文强制隔离，跳过隐私自动接管。
+恢复成功后清除对应记录。正常无变化启动不写故障表。
+
+| 场景 | 普通模式 | 隐私保护模式 |
+|---|---|---|
+| 发现无主旧块 | 保留原文，登记摘要 | 禁止自动接管，必要时脱敏回写并登记脱敏后的摘要 |
+| 新客户端写入同一文件 | 允许认证写入，只索引新记忆 | 未建立快照且旧块无法唯一匹配时拒绝写入 |
+| 再次启动 | 未改动的无主正文不重复索引 | 预检仍检查脱敏，无变化时不重复回写 |
+
+验收使用 Codex 读取器和真实 `SyncEngine`，目标分别为 Swarm 用户和 Codex Agent。
+对空库和已有空归属污染的库分别重导一条相同正文和一条新正文。未选择的旧正文仍隔离。
+在相同授权和生命周期下核对个人列表、检索和 shadow，重启后同一账本应跳过重复导入。
+
+**重复正文的限制**。对账先统计磁盘份数，再按正文 hash 去重。若同一正文有无主记录和
+active 记录，磁盘份数至少应为 active 条数加一。两份 A 中一份改成 B 时，无法判断被改的是
+哪一份，B 继续隔离。两份 A 均保留时，另行追加的 C 仍可按原规则补登。副本不足期间，
+后续未知新增也会保守隔离。只保存无主摘要，不记录无主副本总数，无法识别超过这个下限的
+副本减少。缺少稳定的块标识时，同正文副本不能逐一关联到记忆。
+
+- 用户手动复制已知正文不会新建记忆。删除其中一份，只要该正文还在，便保留对应的 active 行。
+- 用户把一条正文改成已知正文时，旧 hash 完全消失则删除所有匹配的 active 行，保留历史版本，
+  新 hash 已存在时不会重复建索引。
+
+- **块粘连 / 块首前手加正文 → 原标题沉中产出幽灵 unit**（按块结构解析的代价面）：块首行是标题、块内其余行是正文，靠「块结构」判定而非「`#` 前缀」判定。用户删掉块间空行（两块粘连为一）或在块首标题行之前手加一行正文后，原标题行会沉到块中间、成为「块内首行之后」的正文行，被按正文算 sha256 建 unit——看门狗会为 `# title` 这类标题原文建出幽灵 unit（可被 search 召回且不自愈，除非用户把空行改回去）。这是「宁可产生脏数据、绝不静默漏删用户正文」取舍的固有代价（方向正确、非缺陷），与上方 content 重复类失真是两回事，一并在此记档。要逐块辨别身份，需要给 Markdown 块引入稳定标识。
 
 默认看门狗通过 StoreManager 获取默认影子索引和 Markdown 端口，使用晚绑定后的
 `MarkdownStore.root` 作为监听目录。即使影子索引显式指定了 `db_path`，缺少默认 Markdown
@@ -290,7 +342,7 @@ JiuwenSwarm 的内置文档配置将 `root` 显式设为 `.`，保留其原有�
 
 ## 后续演进
 
-- **看门狗 pause/resume**（watchdog-watch-document-switch 待办）：算法不幂等，暂停窗口内的变更靠下一轮事件补扫，需设计重扫描机制。
+- **看门狗 pause/resume**（watchdog-watch-document-switch 待办）：恢复监听时可复用启动对账，补齐暂停期间的文件变更。
 - **`MemoryRuntime` 协议面推广**（F07 §12.10）：SDK 面 `assemble_runtime` + `start_background` 已落地，venv 侧旧版 provider（0.1.17 identity=/metadata= 旧契约）与新 API 不兼容，端到端装配缺口见 doc-memory-e2e-assembly-gap 记录。
 - **文档记忆对外 add 端点**：SDK 侧文档记忆覆盖与凭证注入缺口（e2e-doc-memory-sdk-config-gaps 记录）。
 - **md 块 unit_id 锚点 + 看门狗 reconcile**：当前补偿按 content 匹配（受重复 content 误删限制）且无兜底。引入 `<!-- id:{unit_id} -->` 锚点后，补偿与看门狗对账均可按 unit_id 精确命中，消除重复 content 误匹配、保留版本链，同时让看门狗从「新 UUID 回灌」改为「按 unit_id reconcile」。

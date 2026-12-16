@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -23,6 +23,7 @@ VERBS = frozenset(
 class ContinuityClient:
     _verbs = VERBS
     _prefix = "/v1"
+    _local_mcp = False
 
     def __init__(self, base_url: str, api_key: str, *, transport=None, trust_env=True):
         url = urlsplit(base_url)
@@ -49,7 +50,12 @@ class ContinuityClient:
         if verb not in self._verbs:
             raise ValueError("unsupported continuity operation")
         try:
-            response = self._http.post(f"{self._prefix}/{verb}", json=payload)
+            options = {}
+            if self._local_mcp and verb == "add":
+                if payload.keys() == {"content", "scope", "system_metadata"}:
+                    options["headers"] = {"X-Jiuwen-Local-MCP": "add"}
+            endpoint = urljoin(f"{self._prefix}/", verb)
+            response = self._http.post(endpoint, json=payload, **options)
             if response.status_code >= 400:
                 return _error_result(response)
             response.raise_for_status()
@@ -63,6 +69,12 @@ class ContinuityClient:
 
     def close(self):
         self._http.close()
+
+
+class _LocalAgentClient(ContinuityClient):
+    """Opt in only for the installed bridge's ordinary, fixed-scope add."""
+
+    _local_mcp = True
 
 
 class PortalAgentClient(ContinuityClient):

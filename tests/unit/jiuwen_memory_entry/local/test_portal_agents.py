@@ -14,6 +14,7 @@ from jiuwen_memory_entry.local.hosts.codex import CodexMcpWriter
 from jiuwen_memory_entry.local.hosts.dsh import DshMcpWriter
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
+    HostWriteResult,
     Installation,
     InstanceRef,
     _entry_record,
@@ -30,10 +31,17 @@ from jiuwen_memory_entry.local.portal_catalog import (
 )
 from jiuwen_memory_entry.local.scan import (
     HOST_HOME_VARIABLES,
+    SCAN_IGNORE_RESTORE_FAILED,
+    SCAN_RUNTIME_SAVE_FAILED,
+    ProbeResult,
     ScanGrant,
+    ScanIgnoreSnapshot,
+    dismiss_instance,
     instance_key,
+    load_scan_grant,
     save_scan_grant,
 )
+from tests.unit.jiuwen_memory_entry.local.fixtures import connect_double
 
 pytestmark = pytest.mark.unit
 
@@ -119,21 +127,29 @@ def test_disconnection_reconnects_only_the_selected_profile(home, monkeypatch, t
         instance=InstanceRef("hermes", str(root), profile="one"),
     )
     _write_record(home, old)
+    dismiss_instance(home, "hermes", {"config_root": str(root), "profile": "one"})
     snapshot = portal_agents.run_action(home, "scan", "")["snapshot"]
     cards = {c["variant"]: c for c in client_cards(snapshot, [old]) if c["host"] == "hermes"}
     assert cards["one"]["status"] == "disconnected" and cards["two"]["status"] == "available"
-    calls = []
 
-    def connect(_home, host, **options):
-        calls.append((host, options))
-        return install.ConnectResult("new-one", "complete", "connected")
+    def instance_for(_host, options):
+        profile = options.get("profile")
+        assert isinstance(profile, str)
+        return {"config_root": str(root), "profile": profile}
 
-    monkeypatch.setattr(install, "connect", connect)
+    fake_connect, calls = connect_double(
+        home, instance=instance_for, install_id="new-one", require_snapshot=True
+    )
+    monkeypatch.setattr(install, "connect", fake_connect)
     assert not portal_agents.run_action(home, "connect", cards["one"]["target"])["issues"]
     ((host, options),) = calls
-    assert host == "hermes" and options["profile"] == "one" and options["hooks"] is None
-    assert not portal_agents.load_scan_grant(home).allowed
-    assert portal_agents.load_scan_grant(home).included == (
+    assert host == "hermes" and options.get("profile") == "one"
+    assert options.get("hooks") is None
+    assert options.get("restore_scan") is True
+    grant = portal_agents.load_scan_grant(home)
+    assert not grant.allowed
+    assert grant.dismissed == ()
+    assert grant.included == (
         instance_key("hermes", {"config_root": str(root), "profile": "one"}),
     )
     (root / "profiles" / "two" / "config.yaml").unlink()
@@ -141,6 +157,49 @@ def test_disconnection_reconnects_only_the_selected_profile(home, monkeypatch, t
         "target_changed"
     ]
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("state", ["incomplete", "aborted"])
+def test_failed_portal_connect_keeps_the_dismissal(home, monkeypatch, tmp_path, state):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    profile = root / "profiles" / "one"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").touch()
+    instance = {"config_root": str(root.resolve()), "profile": "one"}
+    dismiss_instance(home, "hermes", instance)
+    before = load_scan_grant(home)
+    monkeypatch.setattr(
+        install, "connect", lambda *_args, **_kwargs: install.ConnectResult("hermes-1", state)
+    )
+
+    result = portal_agents.run_action(home, "connect", probe_target("hermes", instance))
+
+    assert result["issues"] == ["connect_failed:hermes"]
+    assert load_scan_grant(home) == before, (
+        "a failed or cancelled Portal connect changes no scan state"
+    )
+
+
+@pytest.mark.parametrize("reason", [SCAN_IGNORE_RESTORE_FAILED, SCAN_RUNTIME_SAVE_FAILED])
+def test_partial_portal_connect_reports_the_scan_state_failure(
+    home, monkeypatch, tmp_path, reason
+):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    profile = root / "profiles" / "one"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").touch()
+    instance = {"config_root": str(root.resolve()), "profile": "one"}
+    monkeypatch.setattr(
+        install,
+        "connect",
+        lambda *_args, **_kwargs: install.ConnectResult(
+            "hermes-1", "partial", issue=reason, message="scan state failed"
+        ),
+    )
+
+    result = portal_agents.run_action(home, "connect", probe_target("hermes", instance))
+
+    assert result["issues"] == [f"scan_state_failed:hermes:{reason}"]
 
 
 def test_install_in_another_root_cannot_capture_a_new_connection(home, tmp_path, monkeypatch):
@@ -203,6 +262,120 @@ def test_snapshot_accepts_new_fields_and_skips_only_unusable_instances(home):
     path = home.run_dir / "agent-discovery.json"
     path.write_text(json.dumps({"at": True, "instances": []}), encoding="utf-8")
     assert read_snapshot(home) == {}
+
+
+def _http_hermes_connect_case(tmp_path, monkeypatch):
+    state_home = MemoryHome(tmp_path / "http-state")
+    http = http_agents.HttpAgentTarget(8137, Scope(org="local", user="tester"))
+    http.prepare_home(state_home)
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(root))
+    monkeypatch.setattr(
+        http_agents, "step_hosts", lambda *_args, **_kwargs: HostWriteResult([])
+    )
+    instance = {"config_root": str(root.resolve()), "profile": "default"}
+    key = instance_key("hermes", instance)
+    save_scan_grant(state_home, ScanGrant(dismissed=(key,)))
+    result = ProbeResult(
+        host="hermes",
+        instance=instance,
+        evidence=(str(root),),
+        memory_roots=(str(root),),
+        importable=("fact",),
+        state="found",
+    )
+    return state_home, http, key, result
+
+
+def test_http_explicit_connect_restores_the_scan_state(tmp_path, monkeypatch):
+    state_home, http, key, result = _http_hermes_connect_case(tmp_path, monkeypatch)
+
+    connected = http.connect(state_home, result, restore_scan=True)
+
+    assert connected.state == "complete"
+    stored = _load_install(state_home, connected.install_id)
+    assert stored is not None and stored.state == STATE_CONNECTED
+    grant = load_scan_grant(state_home)
+    assert grant.dismissed == ()
+    assert key in grant.included
+
+
+def test_http_explicit_connect_restore_failure_keeps_the_installation(
+    tmp_path, monkeypatch
+):
+    state_home, http, key, result = _http_hermes_connect_case(tmp_path, monkeypatch)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("scan.json is not writable")
+
+    monkeypatch.setattr("jiuwen_memory_entry.local.scan.save_scan_grant", fail)
+
+    connected = http.connect(state_home, result, restore_scan=True)
+
+    assert connected.state == "partial"
+    assert connected.issue == SCAN_IGNORE_RESTORE_FAILED
+    assert "scan include" in connected.message
+    stored = _load_install(state_home, connected.install_id)
+    assert stored is not None and stored.state == STATE_CONNECTED
+    assert load_scan_grant(state_home).dismissed == (key,)
+
+
+def test_http_explicit_connect_reuses_the_provided_scan_snapshot(tmp_path, monkeypatch):
+    state_home, http, key, result = _http_hermes_connect_case(tmp_path, monkeypatch)
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("HTTP connect must not take a second scan snapshot")
+
+    monkeypatch.setattr(http_agents, "scan_ignore_snapshot", fail)
+
+    connected = http.connect(
+        state_home,
+        result,
+        restore_scan=True,
+        ignored_before=ScanIgnoreSnapshot(),
+    )
+
+    assert connected.state == "complete"
+    assert load_scan_grant(state_home).dismissed == (key,)
+
+
+def test_portal_http_connect_receives_the_pre_connect_snapshot(home, tmp_path):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    profile = root / "profiles" / "one"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").touch()
+    instance = {"config_root": str(root.resolve()), "profile": "one"}
+    seen = []
+
+    class FakeHttp:
+        @staticmethod
+        def prepare_home(home):
+            pass
+
+        @staticmethod
+        def connect(
+            home,
+            result,
+            *,
+            preserve_modified_skill=False,
+            restore_scan=False,
+            ignored_before=None,
+        ):
+            seen.append((restore_scan, ignored_before, preserve_modified_skill))
+            return install.ConnectResult("hermes-1", "complete", message="ok")
+
+    result = portal_agents.run_action(
+        home,
+        "connect",
+        probe_target("hermes", instance),
+        FakeHttp(),
+    )
+
+    assert result["issues"] == []
+    ((restore_scan, ignored_before, preserve_modified_skill),) = seen
+    assert restore_scan is True
+    assert isinstance(ignored_before, ScanIgnoreSnapshot)
+    assert preserve_modified_skill is True
 
 
 def test_failed_http_reconnect_persists_mcp_only_policy(tmp_path, monkeypatch):

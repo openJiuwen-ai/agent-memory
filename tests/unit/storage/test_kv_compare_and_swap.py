@@ -10,7 +10,7 @@ from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
 
-from jiuwen_memory.common._support import scope_segments
+from jiuwen_memory.common._support import scope_namespace
 from jiuwen_memory.common.errors import BackendError, ValidationError
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage._privacy_kv import PrivacyKVStore
@@ -187,8 +187,8 @@ def test_redis_atomic_batch_uses_one_script_and_distinguishes_absent_from_empty(
         assert count == 2
         assert script.index("redis.call('GET'") < script.index("redis.call('SET'")
         assert arguments[:count] == (
-            ":".join((*scope_segments(SCOPE), "shared")),
-            ":".join((*scope_segments(other), "shared")),
+            f"{scope_namespace(SCOPE)}:shared",
+            f"{scope_namespace(other)}:shared",
         )
         assert arguments[0] != arguments[1]
         assert arguments[count:] == ("absent", b"", b"", "present", b"", b"replace")

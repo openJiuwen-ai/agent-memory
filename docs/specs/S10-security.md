@@ -305,6 +305,12 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
 
 ### MCP 凭据载体
 
+Local 桥的普通写入标志只用于区分请求形态。服务器须核对已认证的非委托安装令牌、
+当前连接状态、主体、宿主及固定项目，再绑定分类来源。HTTP Portal 使用安装凭据认证
+后的专有入口。授权同步只在来源读取和授权校验后绑定种类。业务载荷不能设置可信上下文。
+普通第三方 Hook 对纯项目画像的自动注入还须限定当前作者，按完整 Scope 复核读取权限，
+并排除凭据。共享空间的主动检索权限不变。
+
 - stdio 从进程环境变量 `AGENT_MEMORY_API_KEY` 读取 API Key；空值仍交给 Authenticator
   决定，DEV 可用，API_KEY 模式拒绝。
 - Streamable HTTP 逐请求读取 `Authorization: Bearer <key>`（兼容 `X-API-Key`）及 trusted

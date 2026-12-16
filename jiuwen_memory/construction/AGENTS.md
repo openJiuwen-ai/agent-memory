@@ -44,6 +44,7 @@ recover_forget_context 和抽取前读取历史时，均按写入方真源核对
 | `common.py` | 构建层共享工具：LLM 尝试策略、派生 metadata 继承、F12 重要度（`parse_importance` / 类别查表 `importance_category_map_from_config` / `inferred_attribution` / `fill_missing_importance` / `merge_importance_max` / prompt 类别段）、向量索引文本投影 `project_vector_text` 与公开投影契约 `VectorProjectionSpec`（`PROCEDURAL` 优先取 `searchable_text`，由索引构建与 `VectorDedup` 同批内存复核共用并在编排层核对等价），以及 F01 模型可见短引用协议的唯一实现（`batch_source_table` 批内序号表 / `is_ordinal_reference` 序号校验 `[1-9]\d*` / `strip_batch_reference_shell` `[ID: ...]` 去壳；分类、路由、普通抽取与去重 cN/eN 校验共用，不得在各算子内复刻） |
 | `message_role.py` | 对话消息角色公共辅助（F16）：`message_role_of`（优先 `MESSAGE_ROLE_KEY`，只读兼容旧 `"role"`）、`filter_effective_units`（普通跳 `system`/`developer`，过程记忆仅跳 `system`）、`format_role_line` 与 `(as_utc(t_ingest), unit.id)` 保序键 |
 | `classifier.py` | Classifier 接口：多维分类（认知角色/主题/重要度） |
+| `document_classification.py` | 个人文档原文的来源映射与模型分类结果约束，保留正文和 Scope |
 | `prompt_strategy.py` | 动态抽取/巩固/反思 prompt metadata 的解析与传递（key 透传） |
 | `prompt_registry.py` | PromptRegistry：从 yml `prompts` 段加载命名 prompt，按 phase+key 查询，支持 ConfigSource 运行时覆盖 |
 | `prompts.yaml` | 随包发布的个人对话遗忘提示词默认值 |
@@ -60,6 +61,7 @@ recover_forget_context 和抽取前读取历史时，均按写入方真源核对
 | `abstractor_impl/` | Abstractor 实现目录（concat / llm / skill：技能归纳——类别+相似度+capability 分组、可靠成功与效用等草稿条件；独立复现数量用于自动试用（repro_unit 按落点解析为 user/trajectory）、逐组一次模型、技能名/脱敏/命令覆盖三项校验，草稿与来源经验同空间且 `dedup_products=False`（v3 §2.5），见 F10；llm 实现另支持 `prompts.abstract.default` 整段替换内置三路 system prompt，见 F18） |
 | `associator_impl/` | Associator 实现目录（keyword / llm） |
 | `classifier_impl/` | Classifier 实现目录（keyword / llm） |
+| `router_impl/` | `LLMRouter` 判定空间归属，个人文档的原文分类不经过空间路由 |
 | `index_builder_impl/` | IndexBuilder 实现目录（forward / fulltext / hybrid / unified / vector / entity + 共享 `_index_ops.py`）。**IndexBuilder 是记忆写入的唯一入口**：`hybrid`（默认 target）纯编排，组合 forward / fulltext / vector / entity 四个子 builder；`unified` 全部写委托 DomainStore 领域接口（`add`/`update`/`delete`，`mode` 原样透传，不触碰任何底层端口），构建侧完成两件事——(a) `vector_enabled` 时按 VectorIndexBuilder 同管线（Chunker 切片 → 共享 Embedder 逐 chunk embed，经 `_index_ops.vectorize_unit` 与 vector builder 共用实现）回填 `MemoryUnit.vectors`（`list[ChunkVector]`）随本体下传（一体化数据面实现消费该字段自建 chunk 级向量索引，CompositeDomainStore 仅随本体落盘）；(b) 把 `index_metadata` 的过滤投影字段（`content_layer`/`t_valid`/`t_event`/`t_invalid` 哨兵与 epoch 毫秒）直接补进 `unit.system_metadata`，一体化后端从 `system_metadata`/`user_metadata` 直接读取建索引、无需 `index_metadata` 投影下传；`forward` 只交付记忆本体（正排 KV），`fulltext`/`vector`/`entity` 只建各自的检索索引，**不交付记忆本体**，作为独立 target 使用时写路径无人写本体。`_index_ops.py` 承载 fulltext / vector 共享的投影与流水线（metadata 投影、scope 分组、端口解析、全文文档构造、向量切片-embed-写库、L0/L1 分层建删），unified 复用其 scope 分组与 `vectorize_unit` 切片-embed 单元管线。另提供分片装配守卫 `require_forward_index_when_sharded`（分片部署的归属由 KV insert 创建，只写派生索引的构建器 fulltext / vector 在装配期直接拒绝并提示改用 forward / hybrid / unified）。写接口用 `IndexWriteMode`（`ALL`/`FORWARD_ONLY`/`RETRIEVAL_ONLY`）表达写入范围，`remove` 用 `IndexRemoveMode`（`SOFT`/`HARD`）表达删除语义：`SOFT` 只移出检索索引、本体保留且 get/list 可读；`HARD` 物理删除。vector/fulltext 各扩展 L0/L1 分层索引（独立 store 分表，store None 跳过），详见 F01-memory-layer |
 | `layer_annotator_impl/` | LayerAnnotator 实现目录（keyword / llm）；evolver 抽取后调用，对超阈 content 标注 L0/L1 |
 | `dedup_impl/` | Dedup 实现目录（vector / keyword / shadow / project_team + 批量上下文与 KV 批量读取辅助 `batch_context.py`）；shadow 显式选配，读取文档机器真源 |
@@ -141,6 +143,10 @@ prompt_guard 对受保护 unit 的内容分批保留原子引用，过小的正�
 
 - 长期摘要可选取有保护修订的脱敏正文，仍排除 `is_credential=true`。发布前重新校验
   输入版本和授权，禁止把此例外扩展到合并或覆盖。技能文件只创建新文件，不能覆盖用户编辑。
+- Schema 抽取单独保留 DAY 的原始自然日。Property Merge 按自然日匹配更新和删除，兼容历史 UTC 零点标签，保留显式时刻的精度。
+
+- 已知文档来源不调用分类模型。仅专用 `agent_direct` 分类器同时判定文档类别、项目事实和凭据，标签与认知层级沿用原请求。模型输出不能指定作者、Scope 或文件路径。
+- `agent_direct` 的模型调用须限制并发并共享等待预算。后台线程只请求模型，只有等待方可以应用按时返回的分类结果。
 
 Orchestrating 的 `_commit_candidates` 在路由后、去重及落盘前调用 `_filter_edited_profiles`；
 Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执行同一复核，

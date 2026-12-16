@@ -1,7 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """具体后端实现共用的小工具：scope 过滤派生，及从 common 再导出的公共件。
 
-异常归一（``wrap_backend``）、scope 命名空间渲染（``scope_segments``）与 SSL 配置
+异常归一（``wrap_backend``）、scope 命名空间渲染（``scope_segments`` 及其版本化派生
+``scope_namespace`` / ``scope_path_parts`` / ``scope_namespace_key``）与 SSL 配置
 读取校验（``read_ssl_config`` / ``reject_url_tls_params``）已下沉到
 ``common/_support.py``——``common/lock`` 也要用，而 common 不能反向依赖 storage。
 此处保留再导出，各后端 import 路径不变。
@@ -19,12 +20,19 @@ from jiuwen_memory.common._import_support import import_required
 # pylint: disable=unused-import
 from jiuwen_memory.common._support import (  # noqa: F401
     SCOPE_DIMS,
+    SCOPE_NAMESPACE_VERSION,
     SslConfig,
     as_bool,
     build_ssl_config,
+    decode_scope_segment,
     read_ssl_config,
     reject_url_tls_params,
     require_tls_scheme,
+    scope_namespace,
+    scope_namespace_key,
+    scope_namespace_logical_id,
+    scope_namespace_max_length,
+    scope_path_parts,
     scope_segments,
     wrap_backend,
 )

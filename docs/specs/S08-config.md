@@ -211,6 +211,11 @@ API Key 在受保护凭据存储中保存，普通覆盖只保留引用；空输
 
 ## 不变量
 
+Local 与 HTTP 个人文档模板在 `classifier.agent_direct` 显式选择 `llm: default`
+及 `classify_memory_class: true`，复用该服务具名模型的连接与配置更新。
+仅该具名实例的局部参数能启用文档分类，不能由全局默认值或外部 pipeline 参数启用。
+缺少专用配置或该实例的局部开关未设为布尔真值时不为原文增加模型调用。
+
 1. **默认可运行**：未注入自定义 `ConfigSource` 时，行为等价于当前 `defaults.py` + 可选用户 YAML 合并后的装配结果。
 2. **A/B 两层分离**：更换 `ConfigSource` 实现类或增减预装配组件属于装配/重建（A）；在已注入来源上 `fetch` 取值属于运行时（B）。
 3. **注册 ≠ 预装配**：Producer 已注册的 target 不等于进程内已有实例；运行时 `*.active` 只能指向装配期已创建的具名实例。

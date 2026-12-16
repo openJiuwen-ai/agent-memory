@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from jiuwen_memory.common.embedder.base import Embedder
 from jiuwen_memory.common.llm.base import LLM
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.time_utils import as_utc
+from jiuwen_memory.common.time_utils import as_utc, calendar_label_date
 from jiuwen_memory.common.type_def import (
     SYSTEM_T_VALID_KEY,
     LifecycleState,
@@ -432,10 +432,13 @@ def _same_event(target: MemoryUnit, source: MemoryUnit) -> bool:
 
 
 def _event_key(unit: MemoryUnit) -> str:
-    if unit.temporal.t_event is not None:
-        return unit.temporal.t_event.isoformat()
     metadata = unit.system_metadata
     precision = str(metadata.get("schema_event_precision") or "")
+    if unit.temporal.t_event is not None:
+        if precision == "day":
+            day = calendar_label_date(unit.temporal.t_event, metadata.get("schema_event_date"))
+            return f"day:{day.isoformat()}"
+        return unit.temporal.t_event.isoformat()
     start = str(metadata.get("schema_event_start") or "")
     end = str(metadata.get("schema_event_end") or "")
     return f"{precision}:{start}:{end}" if precision and start and end else ""

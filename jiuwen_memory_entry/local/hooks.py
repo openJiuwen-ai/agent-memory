@@ -26,12 +26,14 @@ from jiuwen_memory.api import (
     Context,
     ContinuityRecovery,
     ContinuityWrite,
+    LifecycleState,
     MemoryRef,
     PermissionDeniedError,
     Scope,
     TaskRequest,
     ValidationError,
     WriteIncompleteError,
+    read_personal_record,
 )
 from jiuwen_memory_entry.local.capture_filter import (
     build_turn_content,
@@ -40,9 +42,11 @@ from jiuwen_memory_entry.local.capture_filter import (
 )
 from jiuwen_memory_entry.local.turns import (
     Operation,
+    PendingTurn,
     Selection,
     TurnKey,
     TurnStore,
+    scene_route,
 )
 
 RECALL_TIMEOUT_SECONDS = 2.0
@@ -91,7 +95,7 @@ class HookScene(Protocol):
     def parse_scene(self, value: object) -> dict:
         ...
 
-    def validate_scene_project(self, scene: dict, project: str) -> None:
+    def resolve_recall_project(self, scene: dict) -> str:
         ...
 
     def scene_scope(self, actor: Scope, project: str, scene: dict) -> Scope:
@@ -165,6 +169,7 @@ class CaptureRequest:
     answer: str
     project: str | None = None
     sources: list[dict] | None = None
+    scene_route: str | None = None
 
 
 @dataclass
@@ -248,8 +253,16 @@ class RecallExecutor:
 
         thread = threading.Thread(target=copy_context().run, args=(target,), daemon=True)
         with self._lock:
+            if self._closed:
+                self._slots.release()
+                return None
             self._active.add(thread)
-        thread.start()
+            try:
+                thread.start()
+            except RuntimeError:
+                self._active.discard(thread)
+                self._slots.release()
+                return None
         return _PendingRecall(thread, box)
 
     def run(self, function, timeout: float):
@@ -481,7 +494,7 @@ class HookService:
                     task_id,
                     binding_id,
                     request.prompt,
-                    injected=injected,
+                    injected=injected, scene=request.scene,
                 )
             return RecallResult("ok", view=view)
         if len(matches) > 1:
@@ -523,7 +536,19 @@ class HookService:
             # globally remove unrelated text from the assistant's answer.
             injected = (safe_text,) if safe_text else ()
         else:
+            deadline = time.monotonic() + self._timeout
+            profiles = None
+            if self._policy.host and self._policy.host != "jiuwenswarm":
+                profiles = self._profile_executor.start(
+                    lambda: self._project_profiles(security, project, request, deadline),
+                )
             view = self._search(security, scope, request, task_id=None, ordinary=True)
+            if profiles is not None and view is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                entries = profiles.wait(min(PROFILE_RECALL_TIMEOUT_SECONDS, remaining))
+                view = self._merge_task_profile(
+                    view, entries, top_k=request.top_k or self._default_top_k,
+                )
             injected = tuple(
                 item.get("content", "") for item in (view or {}).get("items", [])
                 if isinstance(item, dict)
@@ -541,6 +566,51 @@ class HookService:
             notice="this turn may be saved as ordinary memory" if self._policy.capture == "all"
             else "this session is not bound to a task; this turn will not be saved",
         )
+
+    def _project_profiles(self, security, project: str, request: RecallRequest, deadline: float):
+        """Supplement ordinary recall only with this install's pure project-scope profiles."""
+        actor = security.auth.actor
+        if actor != self._policy.actor or actor.org != self._policy.org:
+            return []
+        if not (actor.user or actor.agent) or security.auth.delegation_id:
+            return []
+        if project not in self._policy.projects:
+            return []
+        scope = Scope(org=actor.org, space=project)
+        author = f"user:{actor.user}" if actor.user else f"agent:{actor.agent}"
+        filters = {
+            "system_metadata.author_principal": author,
+            "system_metadata.memory_class": "user_profile",
+            "system_metadata.is_credential": {"ne": "true"},
+        }
+        # Document search may span sessions. Restrict top-k to IDs read from the exact
+        # project scope, then recheck the current authorization and record before injection.
+        page = self._api.list(scope, security=security, filters=filters, limit=10000)
+        ids = {unit.id for unit in page.items if unit.scope == scope}
+        if not ids or time.monotonic() >= deadline:
+            return []
+        result = self._api.search(
+            request.prompt, Context(scope, {"coords": {"project": project}}), security=security,
+            top_k=request.top_k or self._default_top_k,
+            filters={**filters, "unit_id": {"in": sorted(ids)}},
+        )
+        entries = []
+        for hit in result.items:
+            if time.monotonic() >= deadline:
+                break
+            if hit.unit_id not in ids:
+                continue
+            unit = read_personal_record(self._api, scope, hit.unit_id, security=security)
+            if unit.scope != scope or unit.lifecycle is not LifecycleState.ACTIVE:
+                continue
+            metadata = unit.system_metadata
+            if (
+                metadata.get("author_principal") == author
+                and metadata.get("memory_class") == "user_profile"
+                and str(metadata.get("is_credential")).strip().lower() != "true"
+            ):
+                entries.append({"unit_id": unit.id, "score": hit.score, "content": unit.content})
+        return entries
 
     def _start_task_profile(
         self, security, project: str, request: RecallRequest,
@@ -566,7 +636,9 @@ class HookService:
             return None
 
     @staticmethod
-    def _merge_task_profile(view: dict, entries: list[dict] | None) -> dict:
+    def _merge_task_profile(
+        view: dict, entries: list[dict] | None, *, top_k: int | None = None,
+    ) -> dict:
         """Return a trimmed view copy enriched with deduplicated user profile entries."""
         if not entries:
             return view
@@ -601,6 +673,9 @@ class HookService:
             added = True
         if not added:
             return view
+        if top_k is not None:
+            merged_items.sort(key=lambda item: item.get("score") or 0, reverse=True)
+            merged_items = merged_items[:top_k]
         return _trim_view({**view, "items": merged_items})
 
     def _ordinary_scope(self, project: str, scene: dict | None) -> Scope:
@@ -682,6 +757,25 @@ class HookService:
                 return self._capture(security, request)
         return self._capture(security, request)
 
+    @staticmethod
+    def _capture_route(
+        supplied: str | None, pending: PendingTurn | None, existing: Operation | None,
+    ) -> str:
+        if existing:
+            expected = existing.scene_route
+        elif pending is None:
+            return ""
+        elif pending.task_id and not pending.scene and not pending.route_required:
+            # Explicit bind can create a task pending without an initial scene recall.
+            return supplied or ""
+        else:
+            expected = scene_route(pending.scene)
+        if pending and pending.route_required and not supplied:
+            raise ConflictError("turn", message="ambiguous capture requires a scene route")
+        if supplied is not None and supplied != expected:
+            raise ConflictError("turn", message="capture does not match the recalled scene")
+        return expected
+
     def _capture(self, security, request: CaptureRequest) -> CaptureResult:
         recall = RecallRequest(
             host_session_id=request.host_session_id, turn_id=request.turn_id,
@@ -695,6 +789,7 @@ class HookService:
         )
         pending = self._turns.get_pending(key)
         existing = self._turns.get_operation(key)
+        route = self._capture_route(request.scene_route, pending, existing)
         # The host's Stop payload usually has no prompt: use the text recall saved.
         prompt = request.prompt.strip() or (pending.user_text if pending else "")
         content = build_turn_content(
@@ -747,6 +842,7 @@ class HookService:
             digest=digest,
             status="prepared",
             request=frozen,
+            scene_route=route,
             created_at=time.time(),
             request_expires_at=time.time() + 7 * 24 * 60 * 60,
             association_until=time.time() + 30 * 24 * 60 * 60,
@@ -761,6 +857,8 @@ class HookService:
                 reason="operation record could not be written; nothing was submitted",
                 next_actions=["retry this turn later"],
             )
+        if created.scene_route != route:
+            raise ConflictError("turn", message="another scene already captured this turn")
         if created.local_op_id != operation.local_op_id:
             return self._replay(security, created, digest)
         return self._advance(security, created)
@@ -1308,7 +1406,11 @@ class HookService:
             base_kwargs["duty"] = request.duty
 
         def search(target: Scope):
-            extensions = {"coords": {"project": target.space}} if target.space else {}
+            # The task stays in the installation space. Only document recall uses scene coordinates.
+            project = target.space
+            if task_id and request.scene:
+                project = self._require_scene().resolve_recall_project(request.scene)
+            extensions = {"coords": {"project": project}} if project else {}
             filters = dict(base_filters)
             if target.space and target == Scope(org=target.org, space=target.space):
                 filters["system_metadata.memory_class"] = {

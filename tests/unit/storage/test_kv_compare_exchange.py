@@ -77,12 +77,13 @@ def test_sqlite_compare_exchange_preserves_exact_expiry_across_connections(tmp_p
     [
         ("alice", True),
         ("alice_1", True),
-        ("alice:1", False),
-        ("alice/1", False),
+        ("alice:1", True),
+        ("alice/1", True),
+        ("..", False),
         ("_", False),
     ],
 )
-def test_redis_maintenance_refuses_lossy_scope_interpretation_without_connecting(user, supported):
+def test_redis_maintenance_scope_interpretation_requires_renderable_scope(user, supported):
     from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
 
     store = RedisKVStore()

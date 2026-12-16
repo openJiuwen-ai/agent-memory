@@ -199,15 +199,16 @@ class TeamMemoryScene(BaseDocumentScene):
                 top_k=limit,
                 filters=self._filter(target, project),
             )
+            ordinary_project = project or self.project
             if target in (None, "", "project") and self._can_recall_ordinary_project(
-                context, project
+                context, ordinary_project
             ):
                 primary, ordinary = await asyncio.gather(
                     collective_search,
                     self._search_ordinary_project(
                         context,
                         prepared,
-                        project,
+                        ordinary_project,
                         top_k=limit,
                         exclude_credentials=False,
                     ),
@@ -332,10 +333,11 @@ class TeamMemoryScene(BaseDocumentScene):
                     "system_metadata.is_credential": {"ne": "true"},
                 },
             )))
-            if self._can_recall_ordinary_project(context, project):
+            ordinary_project = project or self.project
+            if self._can_recall_ordinary_project(context, ordinary_project):
                 recalls.append(self.bounded_recall(
                     self._search_ordinary_project(
-                        context, query, project, top_k=5, exclude_credentials=True,
+                        context, query, ordinary_project, top_k=5, exclude_credentials=True,
                     ),
                     operation="search ordinary project",
                 ))

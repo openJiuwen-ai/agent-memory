@@ -24,13 +24,14 @@ from jiuwen_memory.storage.domain_store import DomainStore
 from jiuwen_memory.storage.fulltext import FulltextStore
 from jiuwen_memory.storage.vector import VectorStore
 
-from .formatter import SchemaTemporalFormatter
+from .formatter import SchemaTemporalFormatter, format_event_label
 from .model import (
     EventTimePrecision,
     SchemaShrinkDiagnostics,
     SchemaTemporalQuery,
     SchemaTemporalResult,
     TemporalEntity,
+    event_precision_from_unit,
 )
 from .query import resolve_temporal_query
 from .reader import PropertyIdLookup, PropertyIdLookupBatch, SchemaTemporalReader
@@ -289,7 +290,7 @@ class SchemaTemporalSearcher:
             )
             return hits, 0, type(exc).__name__
         rescored = {
-            hit.unit_id: replace(hit, score=score)
+            hit.unit_id: replace(hit, candidate=replace(hit.candidate, score=score))
             for hit, score in zip(rerankable, scores, strict=True)
         }
         prior = {hit.unit_id: hit.score for hit in hits}
@@ -369,7 +370,9 @@ def _property_rerank_document(unit: MemoryUnit) -> str:
     event_time = _metadata_datetime(metadata.get("schema_event_start"))
     event_time = event_time or unit.temporal.t_event
     if event_time is not None:
-        fields.append(f"Event time: {event_time.isoformat()}")
+        precision = event_precision_from_unit(unit)
+        original = metadata.get("schema_event_date")
+        fields.append(f"Event time: {format_event_label(event_time, precision, original)}")
     elif unit.temporal.t_message is not None:
         fields.append(f"Source message time: {unit.temporal.t_message.isoformat()}")
     return "\n".join(fields)

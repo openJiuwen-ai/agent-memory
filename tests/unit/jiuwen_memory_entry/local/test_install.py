@@ -19,10 +19,17 @@ from jiuwen_memory_entry.local import cli
 from jiuwen_memory_entry.local import discovery as discovery_module
 from jiuwen_memory_entry.local import install as install_module
 from jiuwen_memory_entry.local import maintenance as maintenance_module
+from jiuwen_memory_entry.local import scan as scan_module
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexMcpWriter
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.install import connect, disconnect
+from jiuwen_memory_entry.local.scan import (
+    SCAN_IGNORE_RESTORE_FAILED,
+    ScanIgnoreSnapshot,
+    instance_key,
+    load_scan_grant,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -740,3 +747,122 @@ def test_reconnect_with_hooks_off_removes_previous_hook_layer(home, tmp_path):
     assert not (tmp_path / "codex/hooks.json").exists()
     assert (tmp_path / "codex/config.toml").exists()
     assert disconnect(home, first.install_id) == []
+
+
+def test_cli_reconnect_restores_the_disconnected_instance(home, tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
+    assert cli.main(["connect", "hermes", "--home", str(home.root), "--yes"]) == 0
+    first = install_module._find_install(home, "hermes")
+    assert first is not None
+    install_module.disconnect(home, first.install_id)
+    key = instance_key("hermes", asdict(install_module.install_instance_ref(first)))
+    assert load_scan_grant(home).dismissed == (key,)
+
+    assert cli.main(["connect", "hermes", "--home", str(home.root), "--yes"]) == 0
+
+    stored = install_module._find_install(home, "hermes")
+    assert stored is not None and stored.state == "connected"
+    grant = load_scan_grant(home)
+    assert grant.dismissed == ()
+    assert key in grant.included
+
+
+def test_scan_state_restore_failure_is_reported_after_host_connect(
+    home, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
+    connected = connect(home, "hermes", confirm=lambda _: True)
+    assert connected.state == "complete"
+    first = install_module._load_install(home, connected.install_id)
+    assert first is not None
+    install_module.disconnect(home, first.install_id)
+    key = instance_key("hermes", asdict(install_module.install_instance_ref(first)))
+    assert load_scan_grant(home).dismissed == (key,)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("scan.json is not writable")
+
+    monkeypatch.setattr(scan_module, "restore_after_connect", fail)
+
+    result = connect(home, "hermes", confirm=lambda _: True, restore_scan=True)
+
+    assert (result.state, result.issue) == ("partial", SCAN_IGNORE_RESTORE_FAILED)
+    assert "scan state could not be restored" in result.message
+    assert "scan include" in result.message
+    stored = install_module._load_install(home, first.install_id)
+    assert stored is not None and stored.state == "connected"
+    assert load_scan_grant(home).dismissed == (key,)
+
+
+def test_connect_reuses_the_provided_scan_snapshot(home, tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
+    connected = connect(home, "hermes", confirm=lambda _: True)
+    assert connected.state == "complete"
+    first = install_module._load_install(home, connected.install_id)
+    assert first is not None
+    install_module.disconnect(home, first.install_id)
+    key = instance_key("hermes", asdict(install_module.install_instance_ref(first)))
+    assert load_scan_grant(home).dismissed == (key,)
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("connect must not take a second scan snapshot")
+
+    monkeypatch.setattr(scan_module, "scan_ignore_snapshot", fail)
+
+    result = connect(
+        home,
+        "hermes",
+        confirm=lambda _: True,
+        restore_scan=True,
+        ignored_before=ScanIgnoreSnapshot(),
+    )
+
+    assert result.state == "complete"
+    assert load_scan_grant(home).dismissed == (key,), "the caller snapshot decides what to restore"
+
+
+def test_disconnect_waits_for_connect_restore_and_wins(home, tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
+    connected = connect(home, "hermes", confirm=lambda _: True)
+    assert connected.state == "complete"
+    first = install_module._load_install(home, connected.install_id)
+    assert first is not None
+    install_module.disconnect(home, first.install_id)
+    key = instance_key("hermes", asdict(install_module.install_instance_ref(first)))
+    assert load_scan_grant(home).dismissed == (key,)
+
+    restore_started = threading.Event()
+    release = threading.Event()
+    original = scan_module.restore_after_connect
+
+    def blocked(_home, install, **kwargs):
+        restore_started.set()
+        assert release.wait(10)
+        original(_home, install, **kwargs)
+
+    monkeypatch.setattr(scan_module, "restore_after_connect", blocked)
+    result = {}
+
+    def reconnect():
+        result["connect"] = cli.main(
+            ["connect", "hermes", "--home", str(home.root), "--yes"]
+        )
+
+    worker = threading.Thread(target=reconnect)
+    worker.start()
+    assert restore_started.wait(10)
+    disconnector = threading.Thread(
+        target=install_module.disconnect, args=(home, first.install_id)
+    )
+    disconnector.start()
+    disconnector.join(0.3)
+    assert disconnector.is_alive(), "disconnect must wait for the connect instance lock"
+    release.set()
+    worker.join(10)
+    disconnector.join(10)
+
+    assert not worker.is_alive() and not disconnector.is_alive()
+    assert result.get("connect") == 0
+    stored = install_module._load_install(home, first.install_id)
+    assert stored is not None and stored.state == "disconnected"
+    assert load_scan_grant(home).dismissed == (key,)

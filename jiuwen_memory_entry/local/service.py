@@ -15,6 +15,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -54,6 +55,7 @@ from jiuwen_memory_entry.core.auth_middleware import (  # noqa: E402
     authenticated,
     credentials_from_headers,
 )
+from jiuwen_memory_entry.core.document_writes import bind_document_write  # noqa: E402
 from jiuwen_memory_entry.core.profiles import load_config  # noqa: E402
 from jiuwen_memory_entry.http_server.__main__ import (  # noqa: E402
     DreamingRestoreError,
@@ -297,6 +299,34 @@ class _LocalHttpServer(HttpServer):
         service = self._service
 
         class Handler(base):
+            @staticmethod
+            def _bind_direct_add(security, payload, headers):
+                if headers.get("X-Jiuwen-Local-MCP") != "add":
+                    return security
+                # The header selects the shape, never the identity or destination.
+                if security.auth.auth_method != "local_token" or security.auth.delegation_id:
+                    raise PermissionDeniedError(message="an installation token is required")
+                policy = service.install_policy(security)
+                install = _load_install(service.home, policy.install_id)
+                host = HOSTS.get(policy.host)
+                if install is None or install.state != STATE_CONNECTED:
+                    raise PermissionDeniedError(message="invalid MCP installation")
+                if host is None or host.collective_memory or install.host != policy.host:
+                    raise PermissionDeniedError(message="invalid MCP installation")
+                if install.actor != security.auth.actor or install.actor.org != policy.org:
+                    raise PermissionDeniedError(message="invalid MCP installation")
+                if not install.project or install.project != policy.fixed_project:
+                    raise PermissionDeniedError(message="invalid MCP installation")
+                required = {"content", "scope", "system_metadata"}
+                if not isinstance(payload, dict) or payload.keys() != required:
+                    raise ValidationError("invalid installed MCP add")
+                if (
+                    payload["scope"] != {"org": policy.org, "space": install.project}
+                    or payload["system_metadata"] != {"source_app": install.host}
+                ):
+                    raise ValidationError("invalid installed MCP add")
+                return bind_document_write(security, "agent")
+
             def handle_one_request(self) -> None:
                 service.touch()
                 with service.in_flight():
@@ -2133,7 +2163,6 @@ class LocalService:
                 if body.get("project") not in (None, "", project):
                     raise PermissionDeniedError("Hook scene is outside the installed project")
                 scene = scene_backend.parse_scene(body["scene"])
-                scene_backend.validate_scene_project(scene, project)
             result = hook.recall(
                 security,
                 RecallRequest(
@@ -2158,6 +2187,11 @@ class LocalService:
         sources = body.get("sources")
         if sources is not None and not _valid_turn_sources(sources):
             raise ValidationError("invalid Hook turn sources")
+        route = body.get("scene_route")
+        if route is not None and (
+            not isinstance(route, str) or not re.fullmatch("[0-9a-f]{64}", route)
+        ):
+            raise ValidationError("invalid Hook scene route")
         result = hook.capture(
             security,
             CaptureRequest(
@@ -2167,6 +2201,7 @@ class LocalService:
                 answer=answer,
                 project=body.get("project"),
                 sources=sources,
+                scene_route=route,
             ),
         )
         if result.status == "committed":

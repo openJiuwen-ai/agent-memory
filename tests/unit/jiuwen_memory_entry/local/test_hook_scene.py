@@ -35,7 +35,8 @@ class _ProfileApi:
     def read_md_file(self, context, filename, *, whole_document, security):
         self.reads.append((context, filename, whole_document, security.auth.actor))
         if filename == "memory_summary.md":
-            return {"body": self.summaries.get(context.extensions["coords"]["project"], "")}
+            project = context.extensions.get("coords", {}).get("project", "")
+            return {"body": self.summaries.get(project, "")}
         if self.failure is not None:
             raise self.failure
         if self.release is not None:
@@ -56,7 +57,7 @@ def _recall_scene_fixture(monkeypatch):
 
     monkeypatch.setattr(hook_scene, "prefetch_scene_memories", prefetch)
     scope = Scope(org="local", space="selected-project", user="swarm-install", agent="expert")
-    scene = {"name": "agent", "project": "selected-project"}
+    scene = {"name": "agent", "project": "repo-a"}
 
     def recall(api, *, timeout=0.5, top_k=None):
         with (
@@ -100,30 +101,33 @@ def test_scene_recall_includes_profile_from_the_installed_project(recall_scene):
 
 def test_scene_recall_includes_only_the_current_project_summary(recall_scene):
     api = _ProfileApi(summaries={
-        "selected-project": "ship on Fridays",
-        "other-project": "ship on Mondays",
+        "repo-a": "ship on Fridays",
+        "selected-project": "wrong space fallback",
+        "repo-b": "ship on Mondays",
     })
 
     result = recall_scene(api)
 
     assert "## Project long-term memory\nship on Fridays" in result
     assert "ship on Mondays" not in result
+    assert "wrong space fallback" not in result
     assert "## Dreaming user profile\nprefers concise answers" in result
     [(context, _, whole_document, actor)] = [
         read for read in api.reads if read[1] == "memory_summary.md"
     ]
     assert whole_document and context.scope == actor
-    assert context.extensions == {"coords": {"project": "selected-project"}}
+    assert context.scope.space == "selected-project"
+    assert context.extensions == {"coords": {"project": "repo-a"}}
 
 
 @pytest.mark.parametrize("has_hits", [True, False])
-def test_local_work_recalls_both_dreaming_documents_and_uses_memory_as_fallback(
+def test_unprojected_work_reads_root_summary_without_install_project_fallback(
     monkeypatch, has_hits,
 ):
     actor = Scope(org="local", user="swarm-install")
     security = internal_context(ScopedAuthenticator(actor))
     scope = Scope(org="local", space="selected-project", user=actor.user)
-    api = _ProfileApi(summaries={scope.space: "ship on Fridays"})
+    api = _ProfileApi(summaries={"": "ship on Fridays", scope.space: "wrong summary"})
     reads = []
     searches = []
 
@@ -164,12 +168,13 @@ def test_local_work_recalls_both_dreaming_documents_and_uses_memory_as_fallback(
     assert len(space_searches) == 1
     assert space_searches[0]["context"]["scope"]["space"] == scope.space
     assert space_searches[0]["context"]["extensions"] == {"coords": {"project": scope.space}}
-    assert sorted(reads) == [("MEMORY.md", scope.space), ("USER.md", "")]
+    assert reads == [("USER.md", "")]
+    assert "wrong summary" not in result
     assert "USER preferences" in result
-    assert "## Project long-term memory\nship on Fridays" in result
+    assert "## Personal long-term memory\nship on Fridays" in result
     assert "## Dreaming user profile\nprefers concise answers" in result
     assert ("matching project fact" in result) == has_hits
-    assert ("fallback project fact" in result) != has_hits
+    assert "fallback project fact" not in result
 
 
 def test_profile_read_error_preserves_scene_recall(recall_scene):
@@ -181,7 +186,7 @@ def test_profile_read_error_preserves_scene_recall(recall_scene):
 
 def test_profile_timeout_preserves_project_summary(recall_scene):
     api = _ProfileApi(
-        release=threading.Event(), summaries={"selected-project": "ship on Fridays"},
+        release=threading.Event(), summaries={"repo-a": "ship on Fridays"},
     )
     result = recall_scene(api, timeout=0.05)
 
@@ -202,13 +207,36 @@ def test_scene_recall_truncates_profile(recall_scene):
     assert recall_scene(api).split("## Dreaming user profile\n")[1] == "x" * 2000
 
 
-def test_scene_project_must_match_install_project():
-    scene = hook_scene.parse_scene({"name": "agent", "project": "other-project"})
+@pytest.mark.parametrize(("name", "project"), [
+    ("agent", "repo-a"), ("agent", "repo-b"), ("agent", ""),
+    ("code", "中文.a-1"), ("code", "界" * 85),
+    ("code", "repo-a"), ("code", "repo-b"), ("code", "default"),
+])
+def test_ordinary_project_routes_writes_inside_install_space(name, project):
+    scene = hook_scene.parse_scene({"name": name, "project": project})
+    scope = hook_scene.scene_scope(Scope(org="local", user="u"), "installed-project", scene)
+    assert scope.space == "installed-project"
+    verb, payload = hook_scene.build_scene_write(scope, scene, "query", "answer", None)
+    assert verb == "batch_add"
+    assert payload["system_metadata"].get("project", "") == project
 
-    with pytest.raises(ValidationError, match="scene.project"):
-        hook_scene.validate_scene_project(scene, "installed-project")
 
-    hook_scene.validate_scene_project({"name": "agent", "project": ""}, "installed-project")
+@pytest.mark.parametrize("project", ["..", ".", "../a", "a/b", r"a\b", "C:drive", "x\0", " ",
+    "MEMORY.md", "Memory_Summary.md", "long_term_memory.md", "VIDEO.md", "MEDIA.md",
+    "CON", "nul.txt", "COM0", "LPT9.foo", "a\x7f", "界" * 86,
+    "dreaming", "DREAMING", "x\x85", "x\ud800", "a" * 256,
+])
+def test_unsafe_business_project_is_rejected(project):
+    with pytest.raises(ValidationError, match="project"):
+        hook_scene.parse_scene({"name": "agent", "project": project})
+
+
+def test_team_scene_cannot_claim_another_collective_project():
+    with pytest.raises(ValidationError, match="project"):
+        hook_scene.parse_scene({
+            "name": "team", "project": "repo-a",
+            "coordinates": {"team": "team-1", "project": "repo-b"},
+        })
 
 
 def test_start_task_profile_reads_user_md_and_dreaming_and_filters_credentials(monkeypatch):
@@ -403,7 +431,8 @@ def test_scene_recall_explicit_project_space_supplement_forwards_top_k_and_dedup
     api = _ProfileApi(body="", summaries={})
     seen_space_payloads = []
 
-    async def fake_prefetch(*_args, **_kwargs):
+    async def fake_prefetch(*_args, **kwargs):
+        assert kwargs["project"] == "repo-b"
         return "## AgentMemory Memory\n- personal note"
 
     def invoke(_api, verb, payload, _security):
@@ -434,7 +463,7 @@ def test_scene_recall_explicit_project_space_supplement_forwards_top_k_and_dedup
             security,
             SceneRecallQuery(
                 scope=scope,
-                scene={"name": "agent", "project": "proj-a"},
+                scene={"name": "agent", "project": "repo-b"},
                 query="milestone",
                 top_k=8,
             ),

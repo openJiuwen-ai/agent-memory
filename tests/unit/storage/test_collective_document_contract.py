@@ -82,7 +82,7 @@ def test_collective_path_round_trip(kind, key, path):
 
 def test_collective_agent_memory_class_matches_write_and_document_recovery(tmp_path):
     agent = "pkg:Coder"
-    scope = Scope(agent=agent)
+    scope = Scope(org="local", agent=agent)
     path = collective_document_path("agent", agent)
     metadata = collective_landing_metadata("agent", agent)
     document = tmp_path / path

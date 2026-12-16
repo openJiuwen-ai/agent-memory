@@ -1,6 +1,6 @@
 """影子索引的 SQLite + sqlite-vec 实现（支持降级）。
 
-一个 sqlite 文件承载三张表
+一个 sqlite 文件承载三张主要数据表及辅助表
 
 - ``memory_unit``：全量 + 按 key 查（普通表，``unit_id`` TEXT 主键 + ``unit_json`` BLOB）
 - ``memory_fts``：FTS5 倒排表（普通 FTS5 表，自存 token 串），
@@ -9,7 +9,7 @@
 
 三表同库、同连接、同事务写入，靠 ``unit_id`` / 隐式 ``rowid`` 关联。
 
-**降级机制**）：``embedder`` 与 ``sqlite_vec`` 均为可选依赖。
+**降级机制**：``embedder`` 与 ``sqlite_vec`` 均为可选依赖。
 
 - **完整模式**（embedder 注入 + sqlite_vec 可加载）：三表全建，``insert_units`` 写全量+倒排+向量，
   ``search_fulltext``/``search_vector`` 均可用。
@@ -20,7 +20,8 @@
 连接管理对齐 :class:`~storage.kv_impl.sqlite_kv_store.SQLiteKVStore`。与 KVStore 的差异：
 ``sqlite_vec`` 是运行时加载扩展，完整模式下 ``_ensure_conn`` 在 ``connect`` 后、建表前
 ``enable_load_extension(True) + sqlite_vec.load(conn)``，且连接重开时每次都要重新 load
-（否则查 vec0 报 ``no such module: vec0``）。降级模式下跳过此步。
+（否则查 vec0 报 ``no such module: vec0``）。已有向量表时，即使缺少 embedder 也尝试加载扩展
+以清除失效投影。扩展不可用时，同事务登记待删行号，扩展恢复后先清理再开放连接。
 """
 
 from __future__ import annotations
@@ -70,6 +71,13 @@ from jiuwen_memory.common.type_def.scope import (
 from jiuwen_memory.config.encryption import AtRestLocation
 from jiuwen_memory.storage._support import SCOPE_DIMS
 from jiuwen_memory.storage.base import StoreType
+from jiuwen_memory.storage.markdown_impl import experience_blocks, profile_document
+from jiuwen_memory.storage.markdown_impl._md_path import (
+    _FILE_NAME_TO_CLASS,
+    COLLECTIVE_DOCUMENT_ROOT,
+    is_diary_filename,
+    watchdog_path_key,
+)
 from jiuwen_memory.storage.security import StorageAccessContext
 from jiuwen_memory.storage.shadow import DocumentShadowIndex, ProtectedDocument, ShadowIndexProducer
 from jiuwen_memory.storage.sync_gate import (
@@ -85,6 +93,12 @@ _DEFAULT_CLASS = (
 )
 # memory_unit.lifecycle 默认值（= LifecycleState.ACTIVE.value，绝大多数 unit 是 ACTIVE）
 _DEFAULT_LIFECYCLE = "active"
+_SQLITE_IN_BATCH = 500
+_INDEXED_MD_NAMES = "SELECT DISTINCT md_filename FROM memory_unit WHERE md_filename <> ''"
+_INSERT_UNOWNED = (
+    "INSERT INTO watchdog_unowned_block(md_filename, content_hash) VALUES (?, ?) "
+    "ON CONFLICT(md_filename, content_hash) DO NOTHING"
+)
 _MEMORY_TYPE_SQL = (
     "COALESCE(json_extract(CAST(unit_json AS TEXT), '$.system_metadata.memory_type'), '')"
 )
@@ -226,6 +240,14 @@ CREATE TABLE IF NOT EXISTS protected_document (
     snapshot TEXT NOT NULL,
     unit_ids TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS watchdog_unowned_block (
+    md_filename TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    PRIMARY KEY (md_filename, content_hash)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS watchdog_pending_reconcile (
+    path TEXT PRIMARY KEY
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_md_filename ON memory_unit(md_filename);
 CREATE INDEX IF NOT EXISTS idx_project_category ON memory_unit(project, category);
 CREATE INDEX IF NOT EXISTS idx_scope ON memory_unit(org, space, "user", agent, session);
@@ -525,6 +547,16 @@ def _ensure_system_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE memory_unit ADD COLUMN session TEXT NOT NULL DEFAULT ''")
 
 
+def _ordinary_watchdog_path(path: str) -> bool:
+    """只迁移普通文档。群体目录的全部日期文件均由专用规则处理。"""
+    if path == experience_blocks.DOCUMENT_PATH or profile_document.is_derived_document(path):
+        return False
+    name = path.rsplit("/", 1)[-1]
+    return name in _FILE_NAME_TO_CLASS or (
+        is_diary_filename(name) and not path.startswith(f"{COLLECTIVE_DOCUMENT_ROOT}/")
+    )
+
+
 def _ensure_private_scope_index(conn: sqlite3.Connection) -> None:
     def current():
         row = conn.execute(
@@ -578,21 +610,21 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         # 装配期从 build params 跨 namespace 读到的 markdown_store.root（供 db_path 派生）。
         # 运行时 _resolved_db_path 优先查 config_source 晚绑定的 markdown root，查不到回退此值。
         self._fallback_markdown_root = markdown_root
-        # sqlite_vec 模块句柄；None 表示不可用（降级模式）。构造期尝试导入，运行期 load
-        # 失败时也会置 None（_ensure_conn 内 try）。embedder 为 None 时直接降级，不导入。
         self._sqlite_vec = _try_import_sqlite_vec() if embedder is not None else None
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._conn_path: str | None = None
-        # 运行期标记：连接建立后 sqlite_vec.load 是否成功。load 失败 → 降级（即使模块能导入）。
-        self._vec_loaded = False
+        self._md_aliases: dict[str, list[str]] = {}
+        self._md_alias_version: tuple[int, int] | None = None
+        self._vec_ext_loaded = False
+        self._vec_enabled = False
 
     # -- 降级判定 ------------------------------------------------------------ #
 
     @property
     def vec_enabled(self) -> bool:
-        """向量召回是否可用（完整模式）。False 表示降级模式（无 memory_vec 表）。"""
-        return self._embedder is not None and self._sqlite_vec is not None and self._vec_loaded
+        """是否可以生成新向量并执行向量召回。历史向量清理独立于该能力。"""
+        return self._vec_enabled
 
     @property
     def supports_strict_scope(self) -> bool:
@@ -685,30 +717,36 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         if parent and not os.path.isdir(parent):
             os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self._vec_enabled = False
+        try:
+            self._initialize_connection(conn)
+        except Exception:
+            conn.close()
+            raise
         self._conn = conn
         self._conn_path = path
+        self._md_alias_version = None
+        return conn
 
-        # 尝试加载 sqlite_vec（完整模式）；失败则降级（不建 memory_vec 表）。
-        # embedder 为 None 时 _sqlite_vec 已是 None，直接降级，连 load 都不试。
-        vec_dim: int | None = None
-        self._vec_loaded = False
-        if self._sqlite_vec is not None and self._embedder is not None:
+    def _initialize_connection(self, conn: sqlite3.Connection) -> None:
+        existing_vec = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='memory_vec'"
+        ).fetchone()
+        if self._embedder is None:
+            self._sqlite_vec = _try_import_sqlite_vec() if existing_vec else None
+        vec_dim = None
+        self._vec_ext_loaded = False
+        if self._sqlite_vec is not None:
             try:
                 conn.enable_load_extension(True)
                 self._sqlite_vec.load(conn)
-                self._vec_loaded = True
-                vec_dim = self._embedder.dimension()
+                self._vec_ext_loaded = True
+                if self._embedder is not None:
+                    vec_dim = self._embedder.dimension()
             except Exception as exc:
-                # load 失败（环境不支持 vec0 扩展）→ 降级，只建两表。
-                # 打 warning 让降级可观测——与 _build 读 markdown_store 失败同口径，
-                # 避免「插件缺失静默吞掉」无迹可查（否则向量召回缺一路无从定位）。
                 logger.warning(
-                    "sqlite_vec load failed, vector recall disabled (degraded mode): %s",
-                    exc,
+                    "sqlite_vec load failed, vector recall disabled (degraded mode): %s", exc,
                 )
-                self._vec_loaded = False
-                vec_dim = None
-        # _build_schema(vec_dim=None) 时跳过 memory_vec DDL；executescript 一次跑完
         conn.executescript(_build_schema(vec_dim))
         # 迁移：旧表缺 lifecycle/t_valid/t_invalid/t_event 投影列时幂等补齐
         # （文档记忆根设计实现期演进）。
@@ -717,7 +755,26 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         # Upgrade an existing cursor before the first post-upgrade memory edit.
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='profile_input'").fetchone():
             self._upgrade_profile_update_trigger(conn)
-        return conn
+        if existing_vec or vec_dim is not None:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS memory_vec_pending_delete(rowid INTEGER PRIMARY KEY)"
+            )
+            if self._vec_ext_loaded:
+                self._drain_pending_vectors(conn)
+        self._vec_enabled = vec_dim is not None
+
+    @staticmethod
+    def _drain_pending_vectors(conn: sqlite3.Connection) -> None:
+        if not conn.execute("SELECT 1 FROM memory_vec_pending_delete LIMIT 1").fetchone():
+            return
+        # 子查询不占用绑定参数。旧 rowid 可能已被降级期间的新记忆复用。
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "DELETE FROM memory_vec WHERE rowid IN "
+                "(SELECT rowid FROM memory_vec_pending_delete)"
+            )
+            conn.execute("DELETE FROM memory_vec_pending_delete")
 
     def _require_conn(self) -> sqlite3.Connection:
         conn = self._conn
@@ -849,10 +906,30 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         row = cls._protected_row(conn, path)
         return ProtectedDocument(row[1], tuple(json.loads(row[2]))) if row else None
 
+    def _indexed_md_aliases(self, conn: sqlite3.Connection) -> dict[str, list[str]]:
+        """Windows 对账复用不同路径的原始拼写，避免每查一份日记就重扫全部文件名。"""
+        # total_changes 跟踪本连接写入，data_version 跟踪其他连接的提交。
+        version = conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0]
+        if version != self._md_alias_version:
+            aliases: dict[str, list[str]] = {}
+            for (name,) in conn.execute(_INDEXED_MD_NAMES):
+                aliases.setdefault(watchdog_path_key(name), []).append(name)
+            self._md_aliases = aliases
+            self._md_alias_version = version
+        return self._md_aliases
+
+    def _md_filename_clause(self, conn: sqlite3.Connection, path: str) -> tuple[str, list[str]]:
+        if not path or os.path.normcase("A") == "A":
+            return "md_filename = ?", [path]
+        names = self._indexed_md_aliases(conn).get(watchdog_path_key(path), [path])
+        return f"md_filename IN ({','.join('?' for _ in names)})", names.copy()
+
     def document_units(self, path: str) -> list[MemoryUnit]:
         with self._lock:
-            rows = self._ensure_conn().execute(
-                "SELECT unit_json FROM memory_unit WHERE md_filename=? ORDER BY rowid", (path,),
+            conn = self._ensure_conn()
+            where, params = self._md_filename_clause(conn, path)
+            rows = conn.execute(
+                f"SELECT unit_json FROM memory_unit WHERE {where} ORDER BY rowid", params,
             ).fetchall()
             return [loads(row[0]) for row in rows]
 
@@ -1198,9 +1275,8 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
             (rowid, fts_content),
         )
 
-        # vec0 重建：仅完整模式（降级模式无 memory_vec 表，vec_enabled=False，跳过）。
+        self._invalidate_vectors(conn, [rowid])
         if self.vec_enabled:
-            conn.execute("DELETE FROM memory_vec WHERE rowid=?", (rowid,))
             vec = self._embedder.embed([content])[0]
             conn.execute(
                 "INSERT INTO memory_vec (rowid, embedding) VALUES (?,?)",
@@ -1221,9 +1297,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         ``scope`` 不参与过滤——幂等删除按 ``unit_id`` 不限 scope（看门狗删、补偿回滚删
         依赖跨 scope 幂等）。影子索引其余方法已加 scope 原生隔离，本方法是幂等语义例外。
 
-        **降级模式守卫**：``memory_fts`` 降级/完整模式都建（两表模式），无守卫；``memory_vec``
-        仅完整模式建（``vec_enabled=True`` 才有表），降级模式 ``DELETE FROM memory_vec`` 会
-        报「no such table」，故 ``vec_enabled`` 守卫跳过。
+        降级时仍须使旧向量失效，避免 rowid 复用后错误关联新记忆。
         """
         with self._lock:
             conn = self._ensure_conn()
@@ -1239,8 +1313,30 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                 raise
 
     def _delete_rows(self, conn: sqlite3.Connection, unit_ids: list[str]) -> None:
-        if not unit_ids:
-            return
+        # 各批共用调用方事务，避免一次 IN 超过 SQLite 绑定参数上限。
+        # pysqlite3 可能未暴露连接限制接口，沿用保守批量。
+        batch_size = _SQLITE_IN_BATCH
+        if hasattr(conn, "getlimit") and hasattr(sqlite3, "SQLITE_LIMIT_VARIABLE_NUMBER"):
+            limit = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+            batch_size = max(1, min(batch_size, limit))
+        for start in range(0, len(unit_ids), batch_size):
+            self._delete_batch(conn, unit_ids[start:start + batch_size])
+
+    def _invalidate_vectors(self, conn: sqlite3.Connection, rowids: list[int]) -> None:
+        if not self.vec_enabled:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='memory_vec'").fetchone():
+                return
+        if self._vec_ext_loaded:
+            placeholders = ",".join("?" for _ in rowids)
+            conn.execute(f"DELETE FROM memory_vec WHERE rowid IN ({placeholders})", rowids)
+        else:
+            conn.executemany(
+                "INSERT OR IGNORE INTO memory_vec_pending_delete(rowid) VALUES (?)",
+                ((rowid,) for rowid in rowids),
+            )
+            logger.warning("sqlite_vec unavailable, deferred deletion of %d vector(s)", len(rowids))
+
+    def _delete_batch(self, conn: sqlite3.Connection, unit_ids: list[str]) -> None:
         placeholders = ",".join("?" for _ in unit_ids)
         # 先查存在的 rowid（幂等：只删存在的 id，缺失静默跳过）。
         rows = conn.execute(
@@ -1254,11 +1350,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                 f"DELETE FROM memory_fts WHERE rowid IN ({rowid_ph})",
                 tuple(rowids),
             )
-            if self.vec_enabled:
-                conn.execute(
-                    f"DELETE FROM memory_vec WHERE rowid IN ({rowid_ph})",
-                    tuple(rowids),
-                )
+            self._invalidate_vectors(conn, rowids)
             conn.execute(
                 f"DELETE FROM memory_unit WHERE unit_id IN ({placeholders})",
                 tuple(unit_ids),
@@ -1707,21 +1799,21 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         （旧文件可能仍有已归档或遗忘的块，须命中历史行避免重插 active，见
         ``LocalWatchdog._sync_one``）。None 不过滤（跨 scope 诊断原行为）。
 
-        无 ``md_filename`` 参数校验——空串/None 由 SQL 自然返空（``md_filename`` 列
-        写入侧由 ``_md_filename_of`` 兜底，不会存空串，故空串查询必返空，无需特判）。
+        Windows 合并同一文件的全部路径拼写，区分大小写的平台直接按原始路径等值查询。
         """
-        sql = "SELECT unit_id, content_hash FROM memory_unit WHERE md_filename = ?"
-        params: list[str] = [md_filename]
-        if lifecycle is not None:
-            sql += " AND lifecycle = ?"
-            params.append(lifecycle)
         with self._lock:
             conn = self._ensure_conn()
-            rows = conn.execute(sql, params).fetchall()
+            where, params = self._md_filename_clause(conn, md_filename)
+            if lifecycle is not None:
+                where += " AND lifecycle = ?"
+                params.append(lifecycle)
+            rows = conn.execute(
+                f"SELECT unit_id, content_hash FROM memory_unit WHERE {where}", params,
+            ).fetchall()
         return [(uid, ch) for uid, ch in rows]
 
     def list_md_filenames(self, scope: Scope) -> list[str]:
-        """Distinct md files registered in the shadow index (watchdog startup reconcile).
+        """Include unowned-only files so downtime deletions also clear their hashes.
 
         Cross-scope like ``list_units_by_md``: the md layout groups files by
         memory_class/project, not by scope, so a single file can hold units from
@@ -1729,14 +1821,90 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         """
         with self._lock:
             conn = self._ensure_conn()
+            unowned = "SELECT DISTINCT md_filename FROM watchdog_unowned_block"
+            if os.path.normcase("A") == "A":
+                return [name for (name,) in conn.execute(f"{_INDEXED_MD_NAMES} UNION {unowned}")]
+            names = {key: paths[0] for key, paths in self._indexed_md_aliases(conn).items()}
+            for (name,) in conn.execute(unowned):
+                names.setdefault(watchdog_path_key(name), name)
+        return list(names.values())
+
+    supports_unowned_blocks = True
+
+    def pending_watchdog_paths(self) -> set[str]:
+        with self._lock:
+            rows = self._ensure_conn().execute("SELECT path FROM watchdog_pending_reconcile")
+            return {path for (path,) in rows}
+
+    def set_pending_watchdog_paths(self, paths: set[str]) -> None:
+        with self._lock, self._ensure_conn() as conn:
+            conn.execute("BEGIN")
+            conn.execute("DELETE FROM watchdog_pending_reconcile")
+            conn.executemany(
+                "INSERT INTO watchdog_pending_reconcile(path) VALUES (?)",
+                ((path,) for path in paths),
+            )
+
+    def unowned_hashes_by_md(self, scope: Scope, md_filename: str) -> set[str]:
+        with self._lock:
+            rows = self._ensure_conn().execute(
+                "SELECT content_hash FROM watchdog_unowned_block WHERE md_filename=?",
+                (watchdog_path_key(md_filename),),
+            )
+            return {digest for (digest,) in rows}
+
+    def update_unowned_hashes_by_md(
+        self, scope: Scope, md_filename: str, *, add: set[str], remove: set[str],
+    ) -> None:
+        if not add and not remove:
+            return
+        path = watchdog_path_key(md_filename)
+        with self._lock, self._ensure_conn() as conn:
+            conn.execute("BEGIN")
+            conn.executemany(
+                "DELETE FROM watchdog_unowned_block WHERE md_filename=? AND content_hash=?",
+                ((path, digest) for digest in remove),
+            )
+            conn.executemany(_INSERT_UNOWNED, ((path, digest) for digest in add))
+
+    def quarantine_empty_watchdog_units(self) -> int:
+        """在文档资源锁内迁移旧看门狗生成的无主记录，不修改 Markdown。"""
+        with self._lock:
+            conn = self._ensure_conn()
             rows = conn.execute(
-                "SELECT DISTINCT md_filename FROM memory_unit "
-                "WHERE md_filename IS NOT NULL AND md_filename <> ''"
-            ).fetchall()
-        return [name for (name,) in rows]
+                "SELECT unit_id, md_filename, content_hash, unit_json FROM memory_unit "
+                "WHERE org='' AND space='' AND \"user\"='' AND agent='' AND session='' "
+                "AND lifecycle='active' AND md_filename<>'' AND content_hash<>''"
+            )
+            pending: dict[str, tuple[str, str]] = {}
+            for uid, name, digest, raw in rows:
+                path = watchdog_path_key(name)
+                if not _ordinary_watchdog_path(path):
+                    continue
+                # 旧表补列时默认空串，必须以序列化条目复核实际归属和来源。
+                try:
+                    unit = loads(raw)
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    unit = None
+                if unit is None:
+                    logger.warning("Watchdog quarantine skipped an undecodable record in %s", path)
+                    continue
+                if unit.scope != Scope() or unit.provenance != ["watchdog_sync"]:
+                    continue
+                if unit.system_metadata.get("memory_type") in ("experience", "skill"):
+                    continue
+                if self._protected_document(conn, path) is None:
+                    pending[uid] = (path, digest)
+            if not pending:
+                return 0
+            with conn:
+                conn.execute("BEGIN")
+                conn.executemany(_INSERT_UNOWNED, pending.values())
+                self._delete_rows(conn, list(pending))
+            return len(pending)
 
     def latest_scope_by_md(self, scope: Scope, md_filename: str) -> Scope | None:
-        """按 ``md_filename`` 查最新一条 unit 的 scope（rowid DESC LIMIT 1），无历史返 None。
+        """按文件查最近插入且 org 非空的 Scope，无有效历史返 None。
 
         供看门狗建新 unit 时继承 scope（md 文件不编码 org/space/user/agent/session，按同文件
         最新归属近似）。不限 scope WHERE（看门狗跨 scope 取该文件最新归属，与
@@ -1748,15 +1916,28 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         """
         with self._lock:
             conn = self._ensure_conn()
+            where, params = self._md_filename_clause(conn, md_filename)
             row = conn.execute(
                 'SELECT org, space, "user", agent, session FROM memory_unit '
-                "WHERE md_filename=? ORDER BY rowid DESC LIMIT 1",
-                (md_filename,),
+                f"WHERE {where} AND org <> '' ORDER BY rowid DESC LIMIT 1",
+                params,
             ).fetchone()
         if row is None:
             return None
         org, space, user, agent, session = row
         return Scope(org=org, space=space, user=user, agent=agent, session=session)
+
+    def latest_project_by_md(self, scope: Scope, md_filename: str) -> str:
+        with self._lock:
+            conn = self._ensure_conn()
+            where, params = self._md_filename_clause(conn, md_filename)
+            scope_where, scope_params = _scope_clause(scope, SCOPE_DIMS)
+            row = conn.execute(
+                f"SELECT project FROM memory_unit WHERE {where}{scope_where} "
+                "ORDER BY rowid DESC LIMIT 1",
+                (*params, *scope_params),
+            ).fetchone()
+        return row[0] if row else ""
 
     def scopes(
         self, *, memory_type: str | None = None, exclude_memory_type: bool = False,
@@ -1874,10 +2055,10 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         **降级模式**（``vec_enabled=False``）：返回空列表，不抛错——让上层检索编排照常运行，
         只是向量召回缺一路（倒排召回仍可用）。
         """
-        if not self.vec_enabled:
-            return []
         with self._lock:
             conn = self._ensure_conn()
+            if not self.vec_enabled:
+                return []
             # 系统前置谓词（unit_id/lifecycle/t_valid/t_invalid/t_event/project）统一编译下推
             # （与 search_fulltext 同口径，见 _compile_system_filters）。
             sys_sql, sys_params = _compile_system_filters(query.filters)

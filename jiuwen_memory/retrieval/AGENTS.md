@@ -194,6 +194,7 @@ L0/L1 分层检索在 content（L2）之外，额外召回预生成的概要（L
    不将整个 Scope 平铺到候选。
 
 9. 查询时间边界的 epoch 投影复用 common/time_utils.epoch_ms；真源时间比较复用 as_utc。
+   内容压缩识别本地零点对应的日期前缀，仅剥离同日冗余文本，保留真源时间。
 11. `Selector.select` 不原地修改入参（存储后端返回的可能是缓存中的同一对象）；
    改写条目（如经验条目的 usage_ref）必须换条目副本，`PipelineRetriever` 接线处
    据此重建 units 字典，副本才能进披露与返回结果。Selector 不依赖 construction

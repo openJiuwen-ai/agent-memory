@@ -52,12 +52,14 @@ Agent、文档项目、生命周期、认知层级、记忆分类及正文／标
 | `write_orchestrator.py` | `WriteOrchestrator` 编排契约 + `WriteTask` + `WriteOrchestratorProducer`（配置段 `write`）：位于命令服务与引擎之间，只做分组/切批/并发/加锁，不鉴权、不审计、不调模型 |
 | `engine_impl/retrieval_pipelines.py` | 具名完整 Retriever 与固定类型范围的装配、纯查询约束与选择；跨流程共享同一 QueryParser |
 | `pipeline.py` | `MemoryPipeline` 抽象接口——按记忆类型选择构建/查询 profile |
-| `lifecycle.py` | `LifecycleManager` 接口——状态流转（transition）与到期清扫（sweep） |
-| `governance.py` | `Governor` 接口——检视/血缘回溯/审计查询 |
-| `permission.py` | `PermissionManager` 历史兼容接口——不参与生产请求授权 |
+| `executor_impl/` | 按泳道执行阻塞调用的线程池实现 |
+| `lifecycle.py` / `lifecycle_impl/` | `LifecycleManager` 接口与实现，负责状态流转（transition）与到期清扫（sweep） |
+| `governance.py` / `governance_impl/` | `Governor` 接口与实现，负责检视、血缘回溯和审计查询 |
+| `permission.py` / `permission_impl/` | `PermissionManager` 历史兼容接口与实现，不参与生产请求授权 |
+| `membership_impl/` | 基于 KV 的成员关系解析 |
 | `scheduler.py` | `Scheduler` 接口——hot/background 双通道演进调度；`supports_recurring` 周期能力、`link_child` 父子任务观测关联、`RecurringJobStoppedError` 永久停摆信号、`validate_shutdown` 关闭上下文校验、`shutdown` 优雅关闭 |
 | `ingest_job.py` | `IngestJobController` 接口、任务数据类型与 Producer；任务私有取消上下文及 Engine 检查点——长耗时摄入任务管理 |
-| `policy.py` | `PolicyManager` 接口——运行时可变策略读写 |
+| `policy.py` / `policy_impl/` | `PolicyManager` 接口与实现，负责运行时可变策略读写 |
 | `space.py` | `SpaceManager` 接口——space 创建/读取/列表/更新/归档/`begin_delete`/删除/导出/用量/策略/成员 |
 | `collective/` | 群体记忆的控制层纯逻辑子包，三个模块均非算子（无 Producer 注册、不访问存储与模型），不由 `bootstrap` 触发注册。`routing.py`：结论直写路径的归属判定调用，API 层传入成品 `RouteContext`（含已鉴权候选集）与 `Router` 实例，本模块调 `route_batch` 并归一结果，存在的理由是分层边界——判定由构建层承担、判定输入由 API 层的鉴权点构造，二者之间的调用不能落在 API 层（S02「不调用构建」）。`write_targets.py`：写入候选空间集合的渲染、排序、截断与取交，收 `can_write` 回调而不收 `identity`。`cross_space_recall.py`：跨空间召回的取数上界摊配、扇出与轮转合并，收 `recall` 回调与 API 层判权后给出的空间目标（含逐空间谓词）；使用 `retrieval/cross_space.py` 合并，并将选中的物化根交给 `retrieval/expansion.py` 统一收尾；不持有引擎、不依赖检索实现；空间级扇出失败与判权剔除分两路交回，不并进 `merged.errors`。三者共同形态是「裁决留 PEP，裁决之后的机械换算与 I/O 编排落本层」，上下之间经回调或成品数据衔接。带实现的模块收在子包而不放顶层，见「文件关系」第一条 |
 | `application/` | 按用例划分的 typed application ports，四个服务及个人聚合辅助模块均非算子（无 Producer、不执行 PEP、不接收 `identity`）。`command.py`：`MemoryCommandService` 包装 Engine 的 write/batch_write/update/delete/evolve/evolve_v2/start_background_jobs，并提供 `batch_write_aligned` / `collect_batch_result` 做鉴权后的下标回填。`query.py`：`MemoryQueryService` 包装 recall/list/get/get_for_recall、候选范围枚举与鉴权元数据读取；调用方须先做可信上下文预检。`space_lifecycle.py`：`SpaceLifecycleService` 先 `begin_delete` 标 `DELETING`，再 purge + `SpaceManager.delete` + `deleted_counts` 汇总；第二步失败抛 `PartialFailureError`，重试入口仍是 `delete_space`。`governance_service.py`：`GovernanceService` 包装 Governor 的 inspect/trace/audit。`personal_memory.py`：使用上游授权回调聚合绑定范围列表和检索结果，限制聚合规模并检测分页变更。`source_attribution.py`：集中历史本地安装来源格式的兼容解析和 Portal 快照来源补入，不证明安装身份、不执行鉴权；新接入应显式写入 `source_app`。由已注入的算子组成，不引入 Service Locator；SDK/HTTP/MCP 经 `LocalMemoryAPI` 共用。带实现的模块收在子包而不放顶层，见「文件关系」第一条 |
@@ -147,6 +149,12 @@ Agent、文档项目、生命周期、认知层级、记忆分类及正文／标
 - **BACKGROUND**：离线异步——重的抽取/升华/重索引提交到这条，不阻塞主链路
 
 `MemoryEngine.write` 返回时 background 任务尚未完成；`evolve` 显式触发时返回任务 id，通过 `Scheduler.status` 查询进度。
+
+## 与其他子目录的边界
+
+个人文档写入由 `api/` 验证来源和权限。`AgentEngine` 在规约后交给 `construction/`
+对已知来源的全部分片做确定性归类，已安装 Agent 的主动直写仅选专用 `agent_direct`
+实例。两者都跳过默认分类器，不向构建层传入认证身份。文件落点由 `storage/` 确定。
 
 ## write 路径调用级开关（infer / procedural）
 

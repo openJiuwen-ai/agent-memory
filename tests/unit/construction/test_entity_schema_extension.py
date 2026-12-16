@@ -1435,6 +1435,7 @@ def test_day_property_excludes_adjacent_dates(monkeypatch, offset):
     for day in ("2026-05-20", "2026-05-21", "2026-05-22"):
         source = _dated_source(day, day, f"Alice visited hospital on {day}")
         units.extend(_extract_relative_property([source], source.content, day))
+        assert units[-1].system_metadata["schema_event_date"] == day
 
     start, end = parse_time("2026年5月21日")
     assert start == datetime(2026, 5, 21, tzinfo=zone).astimezone(UTC)

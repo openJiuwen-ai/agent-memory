@@ -11,7 +11,11 @@ import httpx
 import pytest
 
 from jiuwen_memory_adapter.continuity import tool_schemas
-from jiuwen_memory_adapter.continuity.client import ContinuityClient
+from jiuwen_memory_adapter.continuity.client import (
+    ContinuityClient,
+    PortalAgentClient,
+    _LocalAgentClient,
+)
 from jiuwen_memory_adapter.continuity.mcp import (
     _apply_local_scope,
     _check_task_operation,
@@ -163,6 +167,29 @@ def _client(handler):
     return ContinuityClient(
         "http://127.0.0.1:1", "token", transport=httpx.MockTransport(handler)
     )
+
+
+@pytest.mark.parametrize("client_type", [ContinuityClient, _LocalAgentClient, PortalAgentClient])
+def test_only_local_ordinary_add_marks_the_request(client_type):
+    seen = []
+
+    def record(request):
+        seen.append(request.headers.get("X-Jiuwen-Local-MCP"))
+        return httpx.Response(200, json={})
+
+    client = client_type("http://127.0.0.1:1", "token", transport=httpx.MockTransport(record))
+    try:
+        payload = _apply_local_scope(
+            "agent_memory_add", {"content": "x"}, LOCAL_SCOPE, local_source="dsh",
+        )
+        client.call("add", payload)
+        client.call("add", {**payload, "continuity": {"task_id": "t"}})
+        client.call("search", {"query": "x"})
+        client.call("add", {"content": "x"})
+    finally:
+        client.close()
+    expected = "add" if client_type is _LocalAgentClient else None
+    assert seen == [expected, None, None, None]
 
 
 def test_409_receipt_fields_are_passed_through():
