@@ -9,6 +9,7 @@ verbatim, and rollback only removes entries this tool wrote.
 from __future__ import annotations
 
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -47,6 +48,7 @@ class HostInstall:
     project_root: str = ""
     memory_home: str = ""
     http_url: str = ""
+    previous_install_id: str = ""
 
     def mcp_server(self) -> dict:
         """The managed stdio launch settings shared by host writers and verification."""
@@ -86,6 +88,61 @@ class HostInstall:
             or (sys.executable if self.host in {"codex", "dsh"} else "python"),
         }
         return entry == legacy
+
+    def orphaned_local_install(self, install_id: object) -> bool:
+        """Recognize a removed installation in this same Local service directory."""
+        if self.http_url or not self.memory_home or not isinstance(install_id, str):
+            return False
+        if install_id == self.install_id or not re.fullmatch(
+            rf"{re.escape(self.host)}-[0-9a-f]{{16}}", install_id
+        ):
+            return False
+        root = Path(self.memory_home)
+        if not root.is_absolute() or not root.is_dir():
+            return False
+        try:
+            (root / "installs" / install_id).lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return False
+
+    def stale_mcp_install_id(self, entry: object) -> str:
+        """Allow reconnecting a standard Local bridge left by a removed install.
+
+        This is a merge-only recovery check. Rollback ownership remains exact.
+        """
+        if not isinstance(entry, dict) or set(entry) != {"command", "args", "env"}:
+            return ""
+        if entry.get("args") != ["-m", "jiuwen_memory_adapter.continuity.mcp"]:
+            return ""
+        env = entry.get("env")
+        if not isinstance(env, dict) or set(env) != {
+            "JIUWEN_MEMORY_INSTALL", "JIUWEN_MEMORY_HOME"
+        }:
+            return ""
+        install_id = env.get("JIUWEN_MEMORY_INSTALL")
+        if not isinstance(install_id, str) or not self.orphaned_local_install(install_id):
+            return ""
+        old_home = env.get("JIUWEN_MEMORY_HOME")
+        command = entry.get("command")
+        if not isinstance(old_home, str) or not isinstance(command, str):
+            return ""
+        if not Path(old_home).is_absolute() or not Path(command).is_absolute():
+            return ""
+        if not re.fullmatch(
+            r"(?:python(?:\d+(?:\.\d+)*)?w?|workswarm|jiuwenswarm)(?:\.exe)?",
+            Path(command).name,
+            re.IGNORECASE,
+        ):
+            return ""
+        try:
+            if Path(old_home).resolve() != Path(self.memory_home).resolve():
+                return ""
+        except (OSError, RuntimeError, ValueError):
+            return ""
+        return install_id
 
 
 class HostConfigConflict(ValueError):
