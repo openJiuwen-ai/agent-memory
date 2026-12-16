@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
+import openai
 import pytest
 
 from jiuwen_memory.common.base import PluginType
 from jiuwen_memory.common.bootstrap import register_plugins
 from jiuwen_memory.common.embedder.base import Embedder
-from jiuwen_memory.common.errors import ValidationError
+from jiuwen_memory.common.errors import LLMServiceError, RateLimitedError, ValidationError
 from jiuwen_memory.common.feature_extractor.base import FeatureExtractor
 from jiuwen_memory.common.llm.base import LLM
+from jiuwen_memory.common.llm.llm_impl.dashscope_llm import DashScopeLLM
+from jiuwen_memory.common.llm.llm_impl.openai_llm import OpenAILLM
 from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import WhitespaceTokenizer
 from jiuwen_memory.common.type_def import ChatMessage, Entity, FeatureSet
 from jiuwen_memory.common.type_def.filter import FilterClause, FilterOp
@@ -23,6 +26,7 @@ from jiuwen_memory.retrieval.query_parser import QueryParserProducer
 from jiuwen_memory.retrieval.query_parser_impl import simple_query_parser
 from jiuwen_memory.retrieval.query_parser_impl.simple_query_parser import SimpleQueryParser
 from jiuwen_memory.retrieval.types import RecallChannel, RetrievalQuery
+from tests.unit.jiuwen_memory_entry.fixtures import upstream_api_error
 
 pytestmark = pytest.mark.unit
 
@@ -352,6 +356,71 @@ def test_rewrite_falls_back_without_application_retry() -> None:
     assert parsed.tokens == ["hello", "world"], "fallback 后信号应基于 raw query"
     assert parsed.rewrite_status == "fallback", "LLM 异常时状态应为 fallback"
     assert parsed.rewrite_fallback_reason == "llm_error", "异常原因应为 llm_error"
+
+
+def test_rewrite_propagates_upstream_rate_limit() -> None:
+    error = upstream_api_error()
+    llm = _RecordingLLM(error=error)
+    parser = SimpleQueryParser(WhitespaceTokenizer(), llm=llm, rewrite_enabled=True)
+
+    with pytest.raises(openai.RateLimitError) as caught:
+        parser.parse(RetrievalQuery(text="hello world"))
+
+    assert caught.value is error, "限流异常应原样传给入口层"
+    assert llm.calls == 1, "限流时不应在 Parser 中重试"
+
+
+@pytest.mark.parametrize("llm_class", [OpenAILLM, DashScopeLLM])
+@pytest.mark.parametrize("upstream_status", [429, 500])
+def test_rewrite_handles_real_backend_service_errors(
+    monkeypatch, llm_class: type[OpenAILLM], upstream_status: int,
+) -> None:
+    error = upstream_api_error(upstream_status)
+    llm = llm_class(api_key="test-key")
+    attempts = 0
+
+    def fail(**_options: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise error
+
+    monkeypatch.setattr(llm.client.chat.completions, "create", fail)
+    parser = SimpleQueryParser(WhitespaceTokenizer(), llm=llm, rewrite_enabled=True)
+    try:
+        if upstream_status == 429:
+            with pytest.raises(RateLimitedError) as caught:
+                parser.parse(RetrievalQuery(text="hello world"))
+            assert isinstance(caught.value.__cause__, LLMServiceError)
+            assert caught.value.__cause__.upstream_status == 429
+        else:
+            parsed = parser.parse(RetrievalQuery(text="hello world"))
+            assert parsed.rewritten == "hello world"
+            assert parsed.rewrite_status == "fallback"
+            assert parsed.rewrite_fallback_reason == "llm_error"
+        assert attempts == 1, "解析器不应对模型服务错误新增重试"
+    finally:
+        llm.close()
+
+
+@pytest.mark.parametrize("error_type", [openai.RateLimitError, RuntimeError])
+def test_query_embedding_failure_policy(monkeypatch, error_type: type[Exception]) -> None:
+    error = upstream_api_error() if error_type is openai.RateLimitError else RuntimeError("offline")
+    embedder = _RecordingEmbedder()
+    parser = SimpleQueryParser(WhitespaceTokenizer(), embedder)
+
+    def fail(_text: str) -> list[float]:
+        raise error
+
+    monkeypatch.setattr(embedder, "embed_query", fail)
+    if isinstance(error, openai.RateLimitError):
+        with pytest.raises(openai.RateLimitError) as caught:
+            parser.parse(RetrievalQuery(text="hello world"))
+        assert caught.value is error, "向量服务限流应原样传给入口层"
+    else:
+        parsed = parser.parse(RetrievalQuery(text="hello world"))
+        assert parsed.vector == [], "普通向量化故障应保留词法召回"
+        assert RecallChannel.KEYWORD in parsed.channels
+        assert RecallChannel.VECTOR not in parsed.channels
 
 
 def test_rewrite_rejects_invalid_json() -> None:

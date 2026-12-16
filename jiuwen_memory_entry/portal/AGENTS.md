@@ -19,6 +19,8 @@
 
 ## 行为铁律
 
+`hosting.py` 的错误映射对 SDK `RateLimitError` 和领域 `RateLimitedError` 复用公共限流文案，不回传上游详情；嵌入式与共享 Portal 的 429 JSON 响应均携带 `Retry-After: 1`。
+
 DSH 导入选项始终从原卡片的 `target` 请求，旧共享安装缺少该字段时使用卡片的 `import_target`。后续预览、确认和进度查询使用选项返回的实时 `import_target`。导入弹窗说明同目录会话共享，历史对话仍由用户主动勾选。验证和断开保留各自的卡片目标。
 
 Agent 接入页对主动重接 Hermes 时保留的已修改技能只显示信息提示；MCP 连接成功不表示该技能已升级。
