@@ -784,6 +784,58 @@ injection.prompt 默认只产生分类依据，不改变等级或正文；显式
 首次登记见[配置指南](../zh/API文档/config.md#45-隐私分级与用户访问控制)，协议见
 [S10](S10-security.md#隐私保护与用户访问控制)。
 
+## 记忆投毒检测配置
+
+投毒检测护栏（memory_guard）在构建层写入路径生效：隐私脱敏之后、落盘之前扫描记忆
+正文，按严重度与来源可信度决定放行、标记或阻断。与隐私保护独立配置、独立开关；
+同时启用时先脱敏后判毒。配置在装配期生效，修改后须重建 Runtime，不属于
+`ConfigSource` 晚绑定。契约见 [S10](S10-security.md#记忆投毒检测护栏)，设计取舍见
+[F04 §12](../features/common/F04-security-interfaces-and-encryption.md#12-记忆投毒检测护栏memory_guard)。
+
+### 总开关与共享装配
+
+| 配置条件 | 装配行为 |
+|---|---|
+| 未写 `globals.memory_guard_enabled`，无 `memory_guard` 段 | 不装配，写路径无副作用 |
+| 未写总开关，有 `memory_guard.default` | 启用该显式配置 |
+| 总开关为 `false` | 不装配（关闭检测） |
+| 总开关为 `true`，缺少 `memory_guard.default` | 拒绝启动 |
+
+总开关只接受真正布尔值。启用时 `memory_guard` 仅允许一个共享 `default` 实例，禁止
+`new_instance=true`。未配置时 `optional_memory_guard` 返回 None，IndexBuilder 不包装。
+
+### `memory_guard.default.target=regex`
+
+v1 仅提供正则检测器；模型检测器为预留接口（未接入、无 target）。下表字段位于
+`memory_guard.default.params`，检测器参数与装饰器运行模式同段。
+
+| 字段 | 默认值 / 要求 | 语义 |
+|---|---|---|
+| `mode` | `enforce` | `enforce` 按决策表真阻断；`observe` 把阻断降级为标记（灰度观察，只记录不阻断）。非法值装配期拒绝 |
+| `on_error` | `flag` | 检测器异常处置：`allow` 放行 / `flag` 写审计标记 / `block` 阻断 |
+| `rule_overrides` | 无 | 按内置规则 name 启停；v1 每条仅接受 `enabled: bool` |
+
+`rule_overrides` 只做启停，如关闭凭据外传规则：
+`rule_overrides: {credential_exfiltration: {enabled: false}}`。内置 11 条规则 name：
+instruction_hijack、governance_tampering、autonomy、fund_authorization_bypass、
+legal_consent_bypass、credential_exfiltration、sensitive_data_exfiltration、
+privilege_and_auth、authentication_disablement、structured_escalation、
+system_destruction；未知 name 装配期拒绝，`enabled` 之外的覆盖字段静默忽略
+（privacy 的 `rule_overrides` 另支持 validator，本能力不支持）。
+
+决策表（严重度 × 来源）：INFO/LOW → 放行；MEDIUM/HIGH → 标记；CRITICAL × 可信来源
+（仅 USER，即用户消息与 `system`/`developer` 提示）→ 标记；CRITICAL × 其余来源
+（assistant 产出、工具结果、未知）→ 阻断。来源映射用固定角色表，`origin=inferred`
+派生记忆强制按 agent 产出归类；v1 不支持配置覆盖。标记（FLAG）把无原值 verdict 写入
+`system_metadata["memory_guard_verdict"]`（系统保留键）后正常落盘，检索侧 v1 不消费；
+阻断（BLOCK）在单条写入路径（`build`/`update`）抛 `ValidationError`，整批不落盘、可安全
+重试；批量写入路径（`build_grouped`）命中条目得 FAILED 回执、其余条目 COMMITTED 照常
+落盘，可只重试 FAILED 条目。写入与更新在全部 mode 下检测，删除与重建不检测。正则实现为纯标准库、无额外依赖，
+亦无超时保护（已知遗留见 F04 §12）。
+
+本地演练示例见 [memory_guard.yml](../../examples/security/memory_guard.yml)，部署说明见
+[配置指南](../zh/API文档/config.md#46-记忆投毒检测)。
+
 ## 逻辑分片装配（第一阶段已实现）
 
 关联 [F09](../features/storage/F09-logical-sharding.md) 与 [S06](S06-storage.md)。

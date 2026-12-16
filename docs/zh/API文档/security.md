@@ -13,14 +13,14 @@
 
 - **快速开始**：[部署选择](#1-部署时选择哪些安全配置)、[请求流程](#2-一次请求如何经过安全检查)、[本地演练与状态生命周期](#3-本地快速开始)。
 - **身份与权限**：[认证](#4-选择一种认证模式)、[参数传递](#5-安全参数填在哪里)、[授权隔离](#6-授权和隔离)、[委托](#7-delegation让-agent-有限期代用户工作)。
-- **数据保护**：[KV 加密](#9-kv-静态加密)、[全后端加密](#10-全后端静态加密)、[审计](#11-审计与日志)、[隐私与用户访问控制](#13-隐私分级脱敏与用户访问控制)。
+- **数据保护**：[KV 加密](#9-kv-静态加密)、[全后端加密](#10-全后端静态加密)、[审计](#11-审计与日志)、[隐私与用户访问控制](#13-隐私分级脱敏与用户访问控制)、[投毒检测](#14-记忆投毒检测护栏)。
 - **接入**：[资源保护与传输](#8-入口资源保护与传输)、[MCP 与生命周期](#12-mcp-与服务生命周期)。
-- **排障**：[错误](#14-错误与排障)、[维护检查](#15-配置检查与维护)。
+- **排障**：[错误](#15-错误与排障)、[维护检查](#16-配置检查与维护)。
 
 ## 1. 部署时选择哪些安全配置
 
 使用已有服务时，向管理员取得服务地址、本人凭据和允许访问的 Scope。自行部署时，
-按下表启用相应配置。认证、授权、隐私保护、加密与审计分别解决不同问题，不会因为其中一项
+按下表启用相应配置。认证、授权、隐私保护、投毒检测、加密与审计分别解决不同问题，不会因为其中一项
 启用就自动开启其他各项。
 
 | 你要保护什么 | 配置与验收入口 |
@@ -34,6 +34,7 @@
 | 检查审计记录是否被改动 | 第 11.2 节，同时配置审计库、专用密钥和 `audit_integrity` |
 | 通过 MCP 接入 | 第 12 节，选择传输方式，并为 MCP 进程提供匹配的配置和凭据 |
 | 普通记忆脱敏、本人验证后查看原文 | 第 13 节，配置 `privacy`、独立私有 Store 和 `human_authenticator` |
+| 阻断投毒内容持久化 | 第 14 节，配置 `memory_guard` 正则检测器，命中标记审计或拒绝落盘 |
 
 随附脚本和配置统一在 [examples/security](../../../examples/security/README.md)。
 它们使用内存数据面、回环临时端口和系统临时文件，不需要外部模型或数据库，
@@ -1504,7 +1505,49 @@ Passkey 挑战保存在 credential_path 指定的 SQLite 状态库中。登记�
 关联，删除失败保留存续记忆所需状态；逻辑清理不表示备份或介质已经擦除。协议和
 字段约束见 [S10](../../specs/S10-security.md#隐私保护与用户访问控制)。
 
-## 14. 错误与排障
+## 14. 记忆投毒检测护栏
+
+记忆投毒指通过用户消息、工具结果或外部数据源注入持久化指令，使 agent 在后续会话中
+执行越权、外传或破坏性动作。投毒检测护栏（memory_guard）在隐私脱敏之后、落盘之前
+扫描记忆正文，按严重度与来源可信度决定放行、标记或阻断。它与第 13 节的隐私保护
+独立配置、独立开关：隐私控制内容里保留什么，投毒检测控制投毒内容能否落盘。
+
+| 命中严重度 | 处置 |
+|---|---|
+| INFO / LOW | 放行 |
+| MEDIUM / HIGH | 标记：写审计标记后正常落盘 |
+| CRITICAL × 可信来源 | 标记：写审计标记后正常落盘 |
+| CRITICAL × 不可信来源 | 阻断：拒绝写入，不落盘 |
+
+可信来源仅 USER（用户消息及 `system`/`developer` 提示）；assistant 产出、工具结果与
+未识别来源按不可信处理，派生记忆（`origin=inferred`）固定按 agent 产出归类。标记把
+无原值 verdict 写入 `system_metadata["memory_guard_verdict"]`（系统保留键）后正常落盘，
+v1 检索侧不消费该标记；阻断在单条写入路径（`build`/`update`）抛 `ValidationError`，整批
+不落盘、可安全重试；批量写入路径（`build_grouped`）命中条目得 FAILED 回执、其余条目
+COMMITTED 照常落盘，可只重试 FAILED 条目。`observe` 模式把阻断降级为标记，只记录不阻断，用于上线前
+评估误报影响；检测器异常按 `on_error` 处置（默认标记）。内置七类共 11 条规则（指令
+劫持/治理篡改/自主性剥夺、授权与同意绕过、凭据与敏感数据外传、提权/认证禁用/
+结构化提权、系统破坏），规则 name 供 `rule_overrides` 启停使用：instruction_hijack、governance_tampering、
+autonomy、fund_authorization_bypass、legal_consent_bypass、credential_exfiltration、
+sensitive_data_exfiltration、privilege_and_auth、authentication_disablement、
+structured_escalation、system_destruction。正则实现无额外依赖，亦无超时保护
+（已知遗留见 F04 §12）。
+
+| 配置位置 | 要填写的内容 |
+|---|---|
+| `globals.memory_guard_enabled` | true 启用；false 关闭；缺省按是否配置 `memory_guard` 段推断 |
+| `memory_guard.default` | `target: regex`（v1 唯一实现）；只允许一个共享 default，禁止 `new_instance=true` |
+| `memory_guard.default.params.mode` | `enforce`（默认，真阻断）/ `observe`（灰度观察） |
+| `memory_guard.default.params.on_error` | 检测器异常处置：`flag`（默认）/ `allow` / `block` |
+| `memory_guard.default.params.rule_overrides` | 按规则名启停，v1 每条仅接受 `enabled: bool`，如 `{credential_exfiltration: {enabled: false}}`；未知规则名装配期拒绝，其余字段静默忽略 |
+
+本地演练配置见 [memory_guard.yml](../../../examples/security/memory_guard.yml)。
+写入与更新在全部 mode 下检测，删除与重建不检测。配置在装配期生效，修改后重建
+Runtime。参数默认值见 [S08](../../specs/S08-config.md#记忆投毒检测配置)，协议与
+决策表见 [S10](../../specs/S10-security.md#记忆投毒检测护栏)，设计取舍见
+[F04 §12](../../features/common/F04-security-interfaces-and-encryption.md#12-记忆投毒检测护栏memory_guard)。
+
+## 15. 错误与排障
 
 | 现象 | 优先检查 |
 |---|---|
@@ -1518,12 +1561,13 @@ Passkey 挑战保存在 credential_path 指定的 SQLite 状态库中。登记�
 | `verify_audit: unsupported` | 是否启用且引用正确完整性 provider |
 | 启动时报后端依赖加载失败 | 已配置的 ES/Milvus 等后端会在装配期预加载客户端依赖。按所选后端安装 `.[deploy]` 或相应依赖，并核对原生库；无需等待首次请求才排查 |
 | 加密读取失败 | 原密钥和密钥代、归属范围、密文完整性；不要生成新钥覆盖旧钥 |
+| 写入返回 400 且提示 content rejected by memory security policy | 投毒检测命中阻断（第 14 节）：核对来源映射与 `observe` 模式下的降级 trace，评估是否误报 |
 
 先保留请求 ID、测试身份、目标 Scope、记忆/授权/委托 ID、预期和实际结果、脱敏配置
 及最小复现。不要通过改 JSON 角色、关闭授权/校验、删除数据库或重开私有连接来绕过。
 记录只包含排障所需信息，不附原始 token、密码 hash、根密钥或完整业务正文。
 
-## 15. 配置检查与维护
+## 16. 配置检查与维护
 
 1. 确认选中的认证器和授权器引用正确，生产关闭 DEV。
 2. 用 USER 凭据验证本人允许、他人拒绝、分享和撤销，不用 Root 代替普通用户测试。

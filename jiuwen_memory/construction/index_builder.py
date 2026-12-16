@@ -197,30 +197,59 @@ class IndexBuilderProducer(Factory):
         config = ComponentConfig(params=dict(params or {}), ctx=ctx, target=target, name=name)
         from jiuwen_memory.common.security.privacy.base import optional_privacy
         from jiuwen_memory.construction.privacy_index_builder import PrivacyIndexBuilder
+        from jiuwen_memory.common.errors import ValidationError
+        from jiuwen_memory.common.security.memory_guard.base import (
+            GuardMode,
+            MemoryGuardProducer,
+            optional_memory_guard,
+        )
+        from jiuwen_memory.construction.memory_guard_index_builder import MemoryGuardIndexBuilder
 
         privacy = optional_privacy(config)
         if target == "document":
             # The document truth store prepares only the units it protects.
             privacy = None
+        guard = optional_memory_guard(config)
+
+        # mode 是装饰器（处置层）参数，非检测器参数；guard 装配后读一次并校验。
+        guard_mode = GuardMode.ENFORCE
+        if guard is not None:
+            spec = config.ctx.namespaces[MemoryGuardProducer.TOP_NAME]["default"]
+            raw_mode = spec.params.get("mode", "enforce")
+            if raw_mode not in (GuardMode.ENFORCE, GuardMode.OBSERVE):
+                raise ValidationError(
+                    f"memory_guard mode must be 'enforce' or 'observe', got {raw_mode!r}"
+                )
+            guard_mode = GuardMode(raw_mode)
+
+        def _wrap_with_security(builder: IndexBuilder) -> IndexBuilder:
+            # wrap 顺序（内→外）：Concrete ← Schema(可选) ← MemoryGuard ← Privacy(最外层)
+            # 执行顺序（外→内）：privacy.prepare(脱敏) → memory_guard.scan(判毒) → Concrete(落盘)
+            # 后 wrap 的是最外层（returned builder），其 build() 最先执行。
+            if guard is not None:
+                builder = MemoryGuardIndexBuilder(builder, guard, mode=guard_mode)  # 先 wrap（内层，后执行 scan）
+            if privacy is not None:
+                builder = PrivacyIndexBuilder(builder, privacy)  # 后 wrap（最外层，先执行 prepare）
+            return builder
         if not as_bool(config.get("schema_enabled"), default=False):
-            return PrivacyIndexBuilder(builder, privacy) if privacy else builder
+            return _wrap_with_security(builder)
 
         from jiuwen_memory.storage._schema_property_index import SchemaPropertyIndex
         from jiuwen_memory.storage.store_manager import StoreManagerProducer, resolve_name
 
         if isinstance(builder, SchemaPropertyIndexingBuilder):
-            return PrivacyIndexBuilder(builder, privacy) if privacy else builder
+            return _wrap_with_security(builder)
         manager = StoreManagerProducer.resolve(config)
         kv_name = resolve_name(config, "kv_store")
         if not manager.has_kv(kv_name):
             # A unified/custom data plane may intentionally expose no KV port.
             # Retrieval then uses its compatible DomainStore scope fallback.
-            return PrivacyIndexBuilder(builder, privacy) if privacy else builder
+            return _wrap_with_security(builder)
         builder = SchemaPropertyIndexingBuilder(
             builder,
             SchemaPropertyIndex(manager.kv(kv_name)),
         )
-        return PrivacyIndexBuilder(builder, privacy) if privacy else builder
+        return _wrap_with_security(builder)
 
 
 class IndexBuilder(ConstructionOperator):

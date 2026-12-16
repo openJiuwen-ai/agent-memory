@@ -846,6 +846,11 @@ PrivacyProtection 和 HumanAuthenticator 是独立安全横切契约，不加入
 (0, limit] 内；默认切分行为不变。隐私能力据此保留完整引用，不承载认证或授权状态。
 完整契约、控制总开关、保留配置及故障语义统一见 S10/S08；实现地图维护在对应模块 AGENTS.md。
 
+记忆投毒检测护栏（memory_guard）同属独立安全横切契约，配置命名空间为 `memory_guard`，
+安全 bootstrap 在配置解析前注册；当前唯一实现是正则检测器，未来 `memory-poisoning-detector`
+模型经同一 Producer 接口接入。完整契约、决策表、不变量见 S10 记忆投毒检测护栏，
+设计决策与取舍见 F04 §12。
+
 ## 视频语义标签
 
 视频规约包络增加单值 `category`：knowledge/life/entertainment/other。文本模型在同一次标签请求中返回 `{"tags":[...],"category":"life"}`，不额外发送媒体或新增推理请求。旧字符串数组响应仍兼容；缺失、非法分类或生成失败归入 other。构建侧将初始分类复制到每条 CLM/ELM 的 `system_metadata.video_category`，不修改来源对象；资源级人工分类由视频资源服务独立维护，见 S02。
