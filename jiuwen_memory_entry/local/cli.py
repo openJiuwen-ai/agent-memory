@@ -835,6 +835,25 @@ def _run_sync(args) -> int:
         _err(f"sync failed: HTTP {status} {report.get('error', '')}")
         return 1
     _out(json.dumps(report, ensure_ascii=False))
+    # A preview may still have eligible writes. Recovery during apply can also
+    # confirm a previously blocked item, so decide from the final report.
+    if not body.get("dry_run") and report.get("unconfirmed"):
+        summary = "Some writes are still unconfirmed."
+        if getattr(args, "from_scan", False):
+            summary = (
+                f"{install.install_id} connected and sync authorized. "
+                f"{report.get('added', 0)} added, {report.get('updated', 0)} updated, "
+                f"{report.get('unconfirmed')} unconfirmed."
+            )
+        target = f"{args.host} --install {install.install_id}"
+        if args.home:
+            target += f' --home "{home.root}"'
+        _err(
+            f"{summary} "
+            f"Run `jiuwen-memory sync status {target}` to inspect them "
+            f"or `jiuwen-memory sync recheck {target}` to check for receipts."
+        )
+        return 1
     return 1 if report.get("failed") else 0
 
 
@@ -1275,7 +1294,7 @@ def _scan_sync_prompts(home: MemoryHome, chosen, outcomes) -> bool:
                 f"`jiuwen-memory sync run --install {outcome.install_id}` later to write it"
             )
             continue
-        if _run_sync(argparse.Namespace(**run_fields, dry_run=False)) != 0:
+        if _run_sync(argparse.Namespace(**run_fields, dry_run=False, from_scan=True)) != 0:
             granted = False
     return granted
 

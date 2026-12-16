@@ -543,6 +543,10 @@ class SourceRow:
     def key(self) -> tuple[str, str, str, str]:
         return (self.install_id, self.root, self.item_id, self.target_space)
 
+    @property
+    def needs_confirmation(self) -> bool:
+        return self.state in {"writing", "unconfirmed"}
+
 
 @dataclass
 class OutputRow:

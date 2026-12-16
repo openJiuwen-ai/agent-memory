@@ -120,7 +120,7 @@ def _summary(report: SyncReport) -> dict:
         "processed_sessions_with_output": report.processed_sessions_with_output,
         "skipped": report.skipped - report.already_imported - report.previously_without_output,
         "failed": len(report.failed),
-        "unconfirmed": report.unconfirmed + report.blocked,
+        "unconfirmed": report.total_unconfirmed,
         "truncated": len(set(report.truncated)),
     }
 
@@ -800,7 +800,7 @@ class PortalAgentImports:
                 expected_grant=preview.grant, plan=preview.plan,
                 retry_writes=preview.retry_writes, reextract=preview.reextract,
             )
-            needs_review = report.failed or report.unconfirmed or report.blocked
+            needs_review = report.failed or report.total_unconfirmed
             state = "partial" if needs_review else "complete"
             summary = self._finish_job(job_id, state, report)
             logger.info(
