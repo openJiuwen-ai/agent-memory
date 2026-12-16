@@ -21,7 +21,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from jiuwen_memory.api import ConflictError, ValidationError
-from jiuwen_memory_entry.local.client import ServiceClient  # noqa: F401  (re-export)
+from jiuwen_memory_entry.local.client import SYNC_REQUEST_TIMEOUT, ServiceClient
 from jiuwen_memory_entry.local.discovery import (
     ServiceUnavailable,
     clear_discovery,
@@ -740,7 +740,7 @@ def _run_sync(args) -> int:
                 return 1
             _out(json.dumps(result, ensure_ascii=False))
             return 0
-        status, result = client.post("/local/sync/recover", {})
+        status, result = client.post("/local/sync/recover", {}, timeout=SYNC_REQUEST_TIMEOUT)
         if status != 200:
             _err(f"sync recheck failed: HTTP {status} {result.get('error', '')}")
             return 1
@@ -776,7 +776,8 @@ def _run_sync(args) -> int:
             return 1
         if preview.get("plan_id"):
             body["plan_id"] = preview["plan_id"]
-    status, report = client.post("/local/sync", body)
+    timeout = None if body.get("dry_run") else SYNC_REQUEST_TIMEOUT
+    status, report = client.post("/local/sync", body, timeout=timeout)
     if status != 200:
         _err(f"sync failed: HTTP {status} {report.get('error', '')}")
         return 1

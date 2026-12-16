@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 from jiuwen_memory.api import (
+    ConflictError,
     DeleteSelector,
     LifecycleState,
     LLMServiceError,
@@ -102,16 +103,12 @@ class ScanSyncMixin:
         report = SyncReport()
         lock = None
         if install_lock and self.lock_path is not None:
-            try:
-                lock = file_lock(
-                    self.lock_path,
-                    timeout=0.05,
-                    conflict_message="sync already running for this install",
-                )
-                lock.__enter__()
-            except Exception:
-                report.failed.append(("", "同步进行中"))
-                return report
+            lock = file_lock(
+                self.lock_path,
+                timeout=0.05,
+                conflict_message="sync already running for this install",
+            )
+            lock.__enter__()
         try:
             if not self.grant_still_valid(grant):
                 report.failed.append(("", "SyncAuthorizationChanged"))
@@ -140,6 +137,8 @@ class ScanSyncMixin:
                         install_id=install.install_id,
                         pending_prefix=f"{grant.grant_id}|{grant.target_space}|",
                     )
+                except ConflictError:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - never scan after a failed recovery
                     report.failed.append(("", f"recovery: {type(exc).__name__}"))
                     return report
