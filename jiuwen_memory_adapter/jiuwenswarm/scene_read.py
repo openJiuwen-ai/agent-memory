@@ -21,7 +21,26 @@ class SceneReadPort(Protocol):
         ...
 
     async def search(
-        self, query: str, scope: Any, *, top_k: int = 10, filters: dict | None = None,
+        self,
+        query: str,
+        scope: Any,
+        *,
+        top_k: int = 10,
+        filters: dict | None = None,
+    ) -> list[dict]:
+        ...
+
+    def supports_project_shared_search(self) -> bool:
+        """Whether this client can request private and shared project scopes."""
+        ...
+
+    async def search_project_shared(
+        self,
+        query: str,
+        scope: Any,
+        *,
+        top_k: int = 10,
+        filters: dict | None = None,
     ) -> list[dict]:
         ...
 

@@ -276,6 +276,7 @@ class WorkMemoryScene:
         # 显式检索不过滤 tier（§6.2-F）：LLM 主动检索允许命中 EPISODIC 原文。
         items = await BaseDocumentScene.search_project_memory(
             context, query, top_k=top_k, filters=filters, project=project,
+            include_project_shared=True,
         )
         if not items:
             logger.info(
@@ -405,8 +406,13 @@ class WorkMemoryScene:
             recalls = [self._prefetch_profile(context, "" if background else search_query)]
             if not background:
                 recalls.append(BaseDocumentScene.bounded_recall(
-                    context.client.search(
-                        search_query, context.scope, top_k=top_k, filters=_recall_filters(project),
+                    BaseDocumentScene.search_memory_client(
+                        context.client,
+                        search_query,
+                        context.scope,
+                        top_k=top_k,
+                        filters=_recall_filters(project),
+                        include_project_shared=True,
                     ),
                     operation="work search",
                 ))

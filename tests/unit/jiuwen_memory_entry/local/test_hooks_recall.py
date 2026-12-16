@@ -83,7 +83,13 @@ def _service(tmp_path, api, **options):
         org="local",
         actor=options.get("actor"),
     )
-    return HookService(api, store, policy, scene_backend=options.get("scene_backend")), store
+    return HookService(
+        api,
+        store,
+        policy,
+        scene_backend=options.get("scene_backend"),
+        shared_project_recall_allowed=options.get("shared_project_recall_allowed"),
+    ), store
 
 
 def _request(**overrides):
@@ -163,6 +169,35 @@ def test_scene_recall_keeps_rendered_view_as_one_injected_block(tmp_path, monkey
     answer = "OK, that is correct. The answer is 1."
     assert clean_answer(answer, injected=pending.injected) == answer
     assert clean_answer(rendered, injected=pending.injected) == ""
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_scene_recall_enables_shared_scope_only_when_service_allows_it(
+    tmp_path, monkeypatch, allowed,
+):
+    from jiuwen_memory_entry.local.hosts import swarm_hook_scene as hook_scene
+
+    enabled = []
+
+    async def fake_recall_scene(_api, _security, _request, recall_options):
+        enabled.append(recall_options.shared_project)
+        return ""
+
+    monkeypatch.setattr(hook_scene, "recall_scene", fake_recall_scene)
+    service, _ = _service(
+        tmp_path,
+        FakeApi(),
+        scene_backend=hook_scene,
+        shared_project_recall_allowed=lambda _security, _scope: allowed,
+    )
+    scene = {
+        "name": "code", "project": "p1", "agent": "main_agent", "session": "",
+        "coordinates": {}, "background": False,
+    }
+
+    service.recall(None, _request(scene=scene))
+
+    assert enabled == [allowed]
 
 
 def test_capture_all_does_not_treat_unresolved_binding_as_unbound(tmp_path):

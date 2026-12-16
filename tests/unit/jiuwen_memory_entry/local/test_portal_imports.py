@@ -158,10 +158,12 @@ class ImportScenario:
         return f"{grant.grant_id}|{grant.target_space}|{self.root}|{item_id}"
 
     @contextmanager
-    def endpoint(self, *, authorize=lambda *_: True, activity=None, target=None):
+    def endpoint(
+        self, *, authorize=lambda *_: True, activity=None, target=None, **options,
+    ):
         imports = PortalAgentImports(
             self.home, target or self.target, SimpleNamespace(receipt_epoch="test"), authorize,
-            memory_settings=self.settings, activity=activity,
+            memory_settings=self.settings, activity=activity, **options,
         )
         try:
             yield imports
@@ -303,6 +305,145 @@ def test_queued_import_allows_preview_but_rejects_same_install_duplicate(scenari
         payload = {"action": "disconnect", "target": scenario.install.install_id}
         with pytest.raises(AgentImportBusyError):
             connections.request(payload, None)
+
+
+def test_shared_import_requires_confirmation_after_readers_change(scenario):
+    readers = [{"scope": {"user": "reader-one"}, "content_role": "contributor"}]
+    shared = Scope(org="local", space="default")
+    with scenario.endpoint(
+        shared_scope=shared,
+        readers=lambda _security: list(readers),
+    ) as imports:
+        options = scenario.request(imports, "options")
+        assert options["target"] == {"org": "local", "space": "default"}
+        assert options["readers"] == readers
+        preview = scenario.preview(imports, types=["fact"])
+        assert preview["target"] == options["target"]
+
+        readers.append({"scope": {"user": "reader-two"}, "content_role": "viewer"})
+        with pytest.raises(ConflictError, match="readers changed"):
+            scenario.request(imports, "apply", plan_id=preview["plan_id"])
+
+
+def test_shared_import_reprompts_after_readers_change(scenario):
+    readers = [{"scope": {"user": "reader-one"}, "content_role": "contributor"}]
+    with scenario.endpoint(
+        shared_scope=Scope(org="local", space="default"),
+        readers=lambda _security: list(readers),
+    ) as imports:
+        scenario.home.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(scenario.home.data_dir, 0o700)
+        first = scenario.preview(imports, types=["fact"])
+        scenario.request(imports, "apply", plan_id=first["plan_id"])
+        scenario.workers.pop(0)()
+        original_scan = scenario.scan
+
+        def checked_scan(
+            security, install, reader, access, grant, *, dry_run, plan, retry_writes,
+        ):
+            assert scenario.engine_options["grant_check"](grant)
+            return original_scan(
+                security, install, reader, access, grant,
+                dry_run=dry_run, plan=plan, retry_writes=retry_writes,
+            )
+
+        scenario.scan = checked_scan
+        readers.append({"scope": {"user": "reader-two"}, "content_role": "viewer"})
+        second = scenario.preview(imports, types=["fact"])
+        assert second["plan_id"]
+        assert second["readers"] == readers
+        scenario.request(imports, "apply", plan_id=second["plan_id"])
+        scenario.workers.pop(0)()
+
+        job = scenario.request(imports, "status", job_id=second["plan_id"])["job"]
+        assert job["state"] == "complete"
+        assert len(scenario.saved_grants) == 2
+        assert scenario.saved_grants[-1].version > scenario.saved_grants[0].version
+
+
+def test_shared_import_rejects_a_source_installation_from_another_project(scenario):
+    with scenario.endpoint(
+        shared_scope=Scope(org="local", space="other-project"),
+        readers=lambda _security: [],
+    ) as imports:
+        with pytest.raises(PermissionDeniedError, match="outside the import project"):
+            scenario.request(imports, "options")
+
+
+def test_shared_import_grant_rechecks_the_source_project(scenario):
+    shared = Scope(org="local", space="default")
+    with scenario.endpoint(
+        shared_scope=shared,
+        readers=lambda _security: [],
+    ) as imports:
+        scenario.preview(imports, types=["fact"])
+        grant_check = scenario.engine_options["grant_check"]
+        assert grant_check(None)
+
+        scenario.install = replace(scenario.install, project="other-project")
+
+        assert not grant_check(None)
+
+
+def test_shared_import_marks_authorization_change_as_changed(scenario):
+    readers = []
+    with scenario.endpoint(
+        shared_scope=Scope(org="local", space="default"),
+        readers=lambda _security: list(readers),
+    ) as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        scenario.home.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(scenario.home.data_dir, 0o700)
+        scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        original_scan = scenario.scan
+
+        def scan(security, install, reader, access, grant, *, dry_run, plan, retry_writes):
+            if not dry_run:
+                assert not scenario.engine_options["grant_check"](grant)
+                return SyncReport(failed=[("", "SyncAuthorizationChanged")])
+            return original_scan(
+                security, install, reader, access, grant,
+                dry_run=dry_run, plan=plan, retry_writes=retry_writes,
+            )
+
+        scenario.scan = scan
+        readers.append({"scope": {"user": "new-reader"}, "content_role": "viewer"})
+        scenario.workers.pop(0)()
+
+        job = scenario.request(imports, "status", job_id=preview["plan_id"])["job"]
+        assert job["state"] == "changed"
+        assert scenario.request(imports, "options")["job"] is None
+
+
+def test_shared_retry_preview_rejects_missing_ledger(scenario):
+    with scenario.endpoint(
+        shared_scope=Scope(org="local", space="default"),
+        readers=lambda _security: [],
+    ) as imports:
+        options = scenario.request(imports, "options")
+        preview = scenario.request(
+            imports,
+            "preview",
+            source_id=options["source_id"],
+            types=["fact"],
+        )
+        scenario.home.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(scenario.home.data_dir, 0o700)
+        scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        scenario.apply_report = SyncReport(unconfirmed=1)
+        scenario.workers.pop(0)()
+
+        ledger = scenario.home.data_dir / "local_sync.db"
+        assert ledger.is_file()
+        ledger.unlink()
+
+        with pytest.raises(ConflictError, match="result changed"):
+            scenario.request(
+                imports,
+                "preview",
+                source_id=options["source_id"],
+                retry_job_id=preview["plan_id"],
+            )
 
 
 def test_shared_import_activity_queues_a_second_target_manager(scenario):
@@ -1070,6 +1211,10 @@ def test_shared_dsh_install_offers_the_official_session_source(scenario, monkeyp
 @pytest.mark.parametrize(("fields", "message"), [
     ({"action": "unknown"}, "unknown Agent import action"),
     ({"action": "options", "roots": ["override"]}, "unexpected Agent import fields"),
+    ({"action": "options", "target": {"org": "other", "space": "other"}}, "unexpected"),
+    ({"action": "options", "scope": {"org": "other"}}, "unexpected"),
+    ({"action": "options", "security": "caller"}, "unexpected"),
+    ({"action": "options", "write_security": "caller"}, "unexpected"),
 ])
 def test_import_rejects_invalid_request_before_scanning(scenario, fields, message):
     with scenario.endpoint() as imports, pytest.raises(ValidationError, match=message):

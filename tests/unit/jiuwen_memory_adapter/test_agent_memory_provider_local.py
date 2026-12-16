@@ -10,11 +10,11 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from jiuwen_memory.api import Scope
+from jiuwen_memory.api import SHARED_PROJECT_SEARCH_HEADER, Scope
 from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import (
+    _LOCAL_TASK_TOOL,
     AgentMemoryClientError,
     AgentMemoryMemoryProvider,
-    _LOCAL_TASK_TOOL,
     _LocalClient,
 )
 
@@ -116,6 +116,21 @@ def test_scope_payload_is_the_sdk_five_dimension_mapping():
         "agent": "a1",
         "session": "s1",
     }
+
+
+def test_local_search_marks_only_the_scene_project_shared_read(monkeypatch):
+    client = _client()
+    post = AsyncMock(return_value={"items": []})
+    monkeypatch.setattr(client, "_post_verb", post)
+
+    asyncio.run(
+        client.search_project_shared(
+            "shared fact",
+            Scope(org="local", space="proj", user="u1"),
+        )
+    )
+
+    assert post.call_args.kwargs["request_headers"][SHARED_PROJECT_SEARCH_HEADER] == "1"
 
 
 def test_prefetch_sends_project_duty_and_top_k():

@@ -256,6 +256,10 @@ class HttpServer(Server):
             return None
         return imports, security, write_scope
 
+    def invoke_memory_request(self, verb, payload, security, *, headers=None):
+        """Dispatch one authenticated public API request."""
+        return invoke_api(self.api, verb, payload, security)
+
     def portal_task_scope(self, security):
         actor = security.auth.actor
         space = self._portal_task_space
@@ -857,7 +861,9 @@ class HttpServer(Server):
                                 )
                             elif verb == "add":
                                 security = self._bind_direct_add(security, payload, self.headers)
-                            body = invoke_api(srv.api, verb, payload, security)
+                            body = srv.invoke_memory_request(
+                                verb, payload, security, headers=self.headers
+                            )
                         if verb != _PROFILE_PREFETCH_VERB:
                             srv.register_profile_owner(security)
                         self.send(200, body, request_id=security.request_id)

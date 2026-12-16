@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
 
@@ -14,6 +14,29 @@ RECALL_TIMEOUT = 5.0
 DEFAULT_INJECT_MAX_ITEMS = 20
 DEFAULT_INJECT_MAX_CHARS = 2000
 _IS_CREDENTIAL_FILTER_FIELD = "system_metadata.is_credential"
+
+
+@runtime_checkable
+class ProjectSharedSearchClient(Protocol):
+    def supports_project_shared_search(self) -> bool:
+        ...
+
+    async def search_project_shared(
+        self,
+        query: str,
+        scope: Any,
+        *,
+        top_k: int = 10,
+        filters: dict | None = None,
+    ) -> list[dict]:
+        ...
+
+
+def supports_project_shared_search(client: object) -> bool:
+    return (
+        isinstance(client, ProjectSharedSearchClient)
+        and client.supports_project_shared_search() is True
+    )
 
 
 def is_credential_true_value(value: object) -> bool:
@@ -119,6 +142,23 @@ class BaseDocumentScene:
         """Use the host-bound project for every turn."""
         return self.project
 
+    @staticmethod
+    async def search_memory_client(
+        client,
+        query,
+        scope,
+        *,
+        top_k,
+        filters,
+        include_project_shared=False,
+    ):
+        """Use the explicit shared read capability declared by the client."""
+        if include_project_shared and supports_project_shared_search(client):
+            return await client.search_project_shared(
+                query, scope, top_k=top_k, filters=filters,
+            )
+        return await client.search(query, scope, top_k=top_k, filters=filters)
+
     @classmethod
     async def search_project_memory(
         cls,
@@ -128,6 +168,7 @@ class BaseDocumentScene:
         top_k,
         filters,
         project,
+        include_project_shared=False,
     ):
         """Keep ordinary search semantics while adding an authenticated project recall."""
         exclude_credentials = _excludes_credentials(filters)
@@ -138,11 +179,13 @@ class BaseDocumentScene:
             top_k=top_k,
             exclude_credentials=exclude_credentials,
         )
-        ordinary = context.client.search(
+        ordinary = cls.search_memory_client(
+            context.client,
             query,
             context.scope,
             top_k=top_k,
             filters=filters,
+            include_project_shared=include_project_shared,
         )
         if supplement is None:
             hits = await ordinary

@@ -134,6 +134,7 @@ from jiuwen_memory.control.write_orchestrator import WriteOrchestratorProducer
 from jiuwen_memory.ingest.bootstrap import register_ingestors
 from jiuwen_memory.retrieval.bootstrap import register_operators
 from jiuwen_memory.storage.bootstrap import register_backends
+from jiuwen_memory.storage.capability import StoreCapability, capabilities_of
 from jiuwen_memory.storage.domain_store import DomainStoreProducer
 from jiuwen_memory.storage.kv import KvProducer, KVStore
 from jiuwen_memory.storage.store_manager import (
@@ -152,6 +153,19 @@ from .space_maintenance import SpaceMaintenancePort
 logger = get_logger(__name__)
 
 AUTO_SECURITY_RUNTIME = object()
+
+
+def _supports_project_shared_memory(storage, document_mode: bool) -> bool:
+    if (
+        not document_mode
+        or not storage.has_markdown()
+        or not storage.has_shadow_index()
+    ):
+        return False
+    return all(
+        StoreCapability.PROJECT_SHARED_MEMORY in capabilities_of(port)
+        for port in (storage.markdown(), storage.shadow_index())
+    )
 
 
 def _prepare_document_dreaming(
@@ -1309,6 +1323,7 @@ def _assemble_kernel(
         from jiuwen_memory.construction.index_builder_impl.skill_file_output import SkillFileOutput
 
         agent_skills = SkillFileOutput(**experience.params["skill_files"])
+    project_shared_memory = _supports_project_shared_memory(storage, document_mode)
     api = LocalMemoryAPI(
         agent_skills=agent_skills,
         agent_view_ports=agent_view_ports,
@@ -1345,6 +1360,7 @@ def _assemble_kernel(
         # 是同一实例内不出现两份表，跨实例的一致由本处的配置写法决定。
         router=optional_router(root),
         document_mode=document_mode,
+        project_shared_memory=project_shared_memory,
         collective_members=collective_members,
         collective_dedup=collective_dedup,
         collective_extractor=collective_extractor,

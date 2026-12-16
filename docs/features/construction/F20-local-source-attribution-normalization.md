@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 日期 | 2026-12-11 |
-| 影响范围 | jiuwen_memory/api/memory_api_impl/{continuity_ops,local_support,query_ops}.py，jiuwen_memory/api/personal_memory.py，jiuwen_memory/control/application/{personal_memory,source_attribution}.py，jiuwen_memory_adapter/continuity/mcp.py，jiuwen_memory_entry/local/{hooks,install}.py，docs/specs/S02-memory-api.md，docs/specs/S11-cross-agent-continuity.md |
+| 影响范围 | jiuwen_memory/api/memory_api_impl/{continuity_ops,local_support,personal_memory,query_ops}.py，jiuwen_memory/control/application/{personal_memory,source_attribution}.py，jiuwen_memory_adapter/continuity/mcp.py，jiuwen_memory_entry/local/{hooks,install}.py，docs/specs/S02-memory-api.md，docs/specs/S11-cross-agent-continuity.md |
 | 测试基线 | 来源归因、个人聚合、MCP 桥和普通轮次定向测试通过；改动文件 ruff（既有 E501 除外）与 git diff --check 通过 |
 | Refs | #419 |
 

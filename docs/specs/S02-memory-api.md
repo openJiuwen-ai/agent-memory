@@ -126,6 +126,11 @@ Portal 可以用 project-only Scope 打开共享视图：入口校验通过后�
 其他作者记录纳入结果。浏览器 payload 中伪造 `personal.space` 不能放宽作者过滤；
 未绑定或绑定完整个人 Scope 的 Portal 保持原个人视图。
 
+已认证的 Portal `get` 另可读取由自己项目绑定指向的共享记录：仅当 Scope 的组织和
+空间匹配该绑定，且 `user/agent/session` 均为空时，省略个人作者过滤并继续调用
+`MemoryAPI.get` 做记录读权校验。该规则不改变列表、搜索或任何写入口，也不改变
+`personal_scope_binding` 对其他调用的作者约束。
+
 发现前先校验可信请求身份，随后逐范围判权。个人范围有用户标识时只选择本人；已有
 共享范围中的记录还须具有可验证的作者归属。不能确认属于当前用户的记录不自动纳入。
 这条规则不赋予 Portal 共享管理权限。
@@ -326,14 +331,17 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 固定个人 HTTP Portal，以及绑定了已连接目标安装的本机 Operator Portal，提供浏览器专用
 `POST /v1/agent_import`。接口要求当前管理会话及本机回环访问。请求使用已接入卡片的
 `install_id`；服务端决定来源目录和目标范围。本机 Operator 的导入身份和写入范围必须来自
-入口绑定的目标安装，普通未绑定 Operator 会话不开放该能力。管理会话的
-`agent_connections` 状态附带 `history_import`、按安装标识索引的 `import_jobs` 以及当前目标
-范围内的 `import_tasks`。
+入口绑定的目标安装，普通未绑定 Operator 会话使用 Local 默认空间。声明项目共享记忆能力的
+Operator Portal 将历史导入目标项目共享
+`Scope(org, space, user="", agent="", session="")`，保留来源应用且文档 `project` 为空。
+Operator 只做授权、预览、成员快照和出站清单；确认后由服务端加载来源安装的有效令牌执行
+标准写入、回执恢复和清理。管理会话的 `agent_connections` 状态附带 `history_import`、
+按安装标识索引的 `import_jobs` 以及当前目标范围内的 `import_tasks`。
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
-| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`。DSH 有可用来源时另返回实时解析的 `import_target`，`source_id` 和 `job` 均对应此安装 |
-| `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation` |
+| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`。DSH 有可用来源时另返回实时解析的 `import_target`，`source_id` 和 `job` 均对应此安装；共享导入另返回目标 `target`、当前可读成员 `readers` 与 `profile_warning` |
+| `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation`；共享导入另返回目标 |
 | `apply` | `plan_id` | `job`；重复确认返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前安装最近一次任务 |
 
@@ -344,10 +352,15 @@ WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 
 预览计划有有效期，只可用于原安装、授权与写入范围。预览不保存或变更授权。`apply` 校验
 安装身份、数据去向和可用的私有导入目录后，保存按来源安装、目标安装与完整目标 Scope
 分区的 Portal 授权并启动任务；该授权不覆盖 CLI 定时同步授权。启动前的冲突返回 409。
-执行期间同时持有来源与目标安装的同步锁，断开任一方会被拒绝；每次提交前重新校验两边的
-连接状态、令牌主体及目标项目范围。撤销或断开后保留已完成结果并停止后续写入。后台复核
-发现来源或数据去向变化时，任务置为 `changed`，上次实际导入记录仍可查询。任务还可处于
-`queued`、`running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`install_id`、`state`、`started_at`
+共享导入在确认前展示目标空间和当时可读成员，快照进入导入授权，成员或目标变化使原确认失效
+并要求重新预览；快照只作授权展示，后续可见性仍由空间当前权限决定。未确认计划不跨入口复用。
+共享输出引用使用 `data/local_sync.db`，Portal 来源以稳定命名空间独立登记，和 CLI 共用输出
+引用及实际空间锁；任务、预览和授权仍由各 Portal 保存。执行期间同时持有来源与目标安装的
+同步锁，断开任一方会被拒绝；每次提交前继续复核连接状态、令牌主体、目标项目、可读成员和有效
+授权，并在同一账本检查其他入口的未确认操作与引用，清理仍走原条件删除流程。撤销或断开后保留
+已完成结果并停止后续写入。后台复核发现来源、成员、目标或数据去向变化时，任务置为 `changed`，
+上次实际导入记录仍可查询。任务还可处于 `queued`、`running`、`complete`、`partial`、
+`interrupted`。任务返回 `job_id`、`install_id`、`state`、`started_at`
 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
 `unprocessed`、`truncated`。
 

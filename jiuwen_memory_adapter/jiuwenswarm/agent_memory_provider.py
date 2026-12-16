@@ -2391,6 +2391,10 @@ class _AgentMemoryClient:
     _bound_collective_coordinates: dict[str, str] | None = None
     request_identity: object | None = None
 
+    @staticmethod
+    def supports_project_shared_search() -> bool:
+        return False
+
     def bind_collective_coordinates(self, coordinates: dict[str, str]) -> None:
         self._bound_collective_coordinates = dict(coordinates)
 
@@ -3244,6 +3248,13 @@ class _HttpClient(_AgentMemoryClient):
             return {"status": "unknown", "error": "transport_unavailable"}
 
     async def search(self, query, scope, *, top_k=10, filters=None) -> list[dict[str, Any]]:
+        return await self._search_with_headers(
+            query, scope, top_k=top_k, filters=filters, headers=self._request_headers()
+        )
+
+    async def _search_with_headers(
+        self, query, scope, *, top_k, filters, headers,
+    ) -> list[dict[str, Any]]:
         """混合检索。响应键是 ``items``（不是旧契约的 ``hits``）。"""
         payload: dict[str, Any] = {
             "query": query,
@@ -3262,7 +3273,7 @@ class _HttpClient(_AgentMemoryClient):
         data = await self._post_verb(
             "search", payload,
             raise_on_error=True,
-            request_headers=self._request_headers(),
+            request_headers=headers,
         )
         return search_items(data)
 
@@ -4165,7 +4176,9 @@ class _InProcessClient(_AgentMemoryClient):
         )
 
     @track_memory_operation
-    async def search(self, query, scope, *, top_k=10, filters=None) -> list[dict[str, Any]]:
+    async def search(
+        self, query, scope, *, top_k=10, filters=None,
+    ) -> list[dict[str, Any]]:
         api_scope = self._to_api_scope(scope)
         try:
             result = await asyncio.to_thread(
@@ -4638,6 +4651,23 @@ class _LocalClient(_HttpClient):
             if http is None or not self._is_initialized:
                 raise connect_error
             return await http.post(path, **kwargs)
+
+    def supports_project_shared_search(self) -> bool:
+        return True
+
+    async def search_project_shared(self, query, scope, *, top_k=10, filters=None):
+        from jiuwen_memory.api import SHARED_PROJECT_SEARCH_HEADER
+
+        return await self._search_with_headers(
+            query,
+            scope,
+            top_k=top_k,
+            filters=filters,
+            headers={
+                **self._request_headers(),
+                SHARED_PROJECT_SEARCH_HEADER: "1",
+            },
+        )
 
     def _scope_payload(self, scope) -> dict[str, Any]:
         if self._actor:

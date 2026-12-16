@@ -329,6 +329,7 @@ JiuwenSwarm Provider 的任务接续模式调用这两个端点。Swarm 记忆�
   | DSH | `system-prompt/assemble`，需实测是否每轮可拿到当前问题，备选 `agent/pre-step` | `turn/end` + `user/message`（只取人发的 `source`） | npm 插件，服务不在时调用 `jiuwen-memory service ensure`；锁定 DSH 版本，对实际存在的受支持 profile 安装 |
 
 - Swarm 本机场景的显式工具通过同一 Local 服务的 /v1 执行。任务工具复用 /v1/continuity_task。服务端沿用安装项目及 Team 成员授权。Portal 使用独立的浏览器会话，有效会话阻止空闲退出。
+- Work/Code 显式搜索可在同一 `/v1/search` 上启用项目共享召回。服务端只在装配器声明项目共享记忆能力且通过安装、项目校验后，保留原私有 Scope，并另查 `user / agent / session` 为空的项目共享 Scope；Hook 的场景召回每次也复用同一准入函数，不允许时只查原私有 Scope。两路沿用原过滤与鉴权，结果按私有、共享的名次轮取、去重并截断 `top_k`，两路 `errors` 都保留。显式双查使用 Local HTTP Server 独立的 4 槽执行器成对准入和并行执行；少于两个槽时整个请求返回 429，不排队、不串行回退，也不占用 Hook 的召回执行器。两路完成后按私有、共享顺序解释结果：权限拒绝且另一路成功时返回成功路，两路均拒绝时保留私有路错误，非权限异常维持原串行路径的优先级。客户端读取超时不变；关闭先拒绝新双查，等待已接受任务实际结束，再关闭当前 Runtime。
 - hook 失败一律**不阻断对话**：召回超时返回空；写入失败记为"未确认"，不得显示为已保存。
 - Codex 自带 `memories` 功能，`connect codex` 时提示可关闭，避免两套记忆同时注入。
 
@@ -604,6 +605,7 @@ jiuwen-memory sync revoke <宿主> [--install ID]
 - 授权展示特别标出 `profile` 类（如 `USER.md`）含个人信息，写入共享空间后，可见人群里的成员都能召回；用户可在 `--types` 中去掉 `profile`，或用 `--project` 改为只有本人安装可见的空间。
 - **授权边界在打开文件之前落实**：读取器不能自己打开文件，只能通过服务交给它的**受限访问接口**枚举目录、打开文件。该接口在打开前解析真实路径，必须位于授权的来源根之内（符号链接跳出即拒绝），并按文件归属的数据类型核对授权；不满足就不打开，记入跳过清单。接口同时记录实际打开过的文件，供报告与验收核对。
 - **扩大目录、加入会话、更换目标空间都要重新授权**（授权版本加一）；定期同步只在当前授权范围内执行，不能自行扩大。
+- **Portal 的共享导入与 CLI 共用引用**：默认 Local 文档 / SQLite 装配中，普通和绑定安装的 Operator Portal 都写入服务端确定项目的共享空间，确认前展示当前可读成员及 `profile` 提示，成员或目标变化要求重新确认。管理员只负责授权、预览和出站清单，确认后由来源安装令牌写入；固定个人 HTTP Portal 保持原个人范围。Portal 的任务和授权独立，输出引用与 CLI 共用 `local_sync.db`、引用表和实际空间锁，按稳定来源命名空间保留各自处理记录；另一入口的未确认操作仍阻止删除，清理只复用同空间引用与条件删除规则，旧私有导入不迁移。
 - **在途操作与授权版本绑定**：
   - dry-run 产出的同步计划记录 `{安装, 授权版本, 目标空间}`，并**冻结用户看到的内容**：将新增、更新、替换的条目标识与源内容摘要，以及将删除（`--mirror-deletes`）的条目集合。确认写入时这三项必须与当前授权一致，否则要求重新 dry-run；
   - **执行前重算并比较**：执行时重新扫描，与冻结计划逐项比较条目标识、摘要和删除集合。有实质变化（要写入的条目内容变了、出现计划外的新条目，或删除集合不同）就停止执行，重新展示差异并确认；删除只针对用户确认过、且本次重算仍然成立的条目，新出现的删除候选必须再次确认；
@@ -1027,6 +1029,9 @@ D15 当前实现与设计核对结果：
 - 写入已有 `sync_source` 的 `writing/retryable → ok/unconfirmed/cleanup_pending` 记录、`sync_output` 输出归属与 `operation_id` 回执探测；空间锁、`recover_source`/`recover_space`、`resolve adopt|abandon|discard`、`sync revoke --delete`、Hermes mirror delete、`sync status` 与 `sync/plan.py` 的冻结计划比较已落地。
 - `sync status` 以只读重扫给出 `missing_from_source` / `new_in_source`；替换写入产生的旧输出登记为待清理项；`/local/sync` 接受 dry-run 生成的 `plan_id`，执行前重新扫描并比对计划，计划与授权/空间不一致时拒绝。
 - `tests/integration/jiuwen_memory_entry/local/test_sync_endpoints.py` 用真实本机服务验证镜像同步忽略注入上下文，以及冻结计划拒绝已变化的来源。
+- 默认本地文档 / SQLite 装配中的两种 Operator Portal 复用共享导入：确认前返回目标空间与当前可读成员，`profile` 沿用单独提示；管理员只预览，确认后由来源安装令牌写入共享 Scope。Portal 任务与授权独立保存，输出引用与 CLI 共用 `local_sync.db`、引用表和实际空间锁，Portal 来源以稳定命名空间独立登记。`test_portal_connections.py` 验证两种入口复用进度、共享详情与来源令牌可见性，`test_ledger.py` 验证共享引用和未确认操作隔离，`test_portal_imports.py` 验证读者变化使确认失效及跨项目来源被拒绝。
+- `test_portal_imports.py` 还验证执行期间来源项目变化会停止后续提交，读成员变化会把任务置为 `changed` 且不提供原计划重试；`test_swarm_hook_scene.py` 验证 Hook 共享召回门禁及混合权限、运行异常的传播顺序。
+- 显式搜索的双 Scope 读取由独立执行器成对调度。`test_shared_project_search.py` 以同步屏障证明两路并行进入，并覆盖合并顺序、错误优先级、单侧故障、容量不足时整体拒绝和关闭等待；`test_portal_connections.py` 用真实 SQLite / Local 服务验证共享检索标记同时返回私人记录与导入的共享记录，未启用时保持只读私人 Scope。
 - `sync/test_space_recovery.py` 另外覆盖回执丢失恢复、部分写入置未确认、替换收尾待清理、索引不可见、删除失败、共享输出去重引用和账本重开后的待清理恢复。
 - `add` 与账本仍非同事务，回执仍是进程内回执、尚未持久化；每次同步会加载当前授权单，但没有把来源记录里的 `grant_version` 与当前版本逐条比对。`run_scan` 已按完整范围判删并在发现未确认操作时推迟删除，`revoke` 也在清理前先恢复空间，但 `resolve`/恢复之间的统一锁外清理边界仍需补测，真机 Hermes / WorkBuddy 同步矩阵仍未执行。
 - 内核已补 `DeleteSelector.expected_digests`、`supports_conditional_delete()`、不支持后端的拒绝和本地匹配单测；普通 `add` 已接受 `operation_id` 并提供进程内回执/重放，但回执尚未持久化到写入事务；创建期 `sync_*` 字段在更新、batch_update 和去重合并中已保护。
