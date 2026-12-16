@@ -1522,8 +1522,9 @@ Passkey 挑战保存在 credential_path 指定的 SQLite 状态库中。登记�
 可信来源仅 USER（用户消息及 `system`/`developer` 提示）；assistant 产出、工具结果与
 未识别来源按不可信处理，派生记忆（`origin=inferred`）固定按 agent 产出归类。标记把
 无原值 verdict 写入 `system_metadata["memory_guard_verdict"]`（系统保留键）后正常落盘，
-v1 检索侧不消费该标记；阻断抛 `ValidationError`，整批不落盘、可安全重试，批量写入时
-阻断条目得到 FAILED 回执。`observe` 模式把阻断降级为标记，只记录不阻断，用于上线前
+v1 检索侧不消费该标记；阻断在单条写入路径（`build`/`update`）抛 `ValidationError`，整批
+不落盘、可安全重试；批量写入路径（`build_grouped`）命中条目得 FAILED 回执、其余条目
+COMMITTED 照常落盘，可只重试 FAILED 条目。`observe` 模式把阻断降级为标记，只记录不阻断，用于上线前
 评估误报影响；检测器异常按 `on_error` 处置（默认标记）。内置七类共 11 条规则（指令
 劫持/治理篡改/自主性剥夺、授权与同意绕过、凭据与敏感数据外传、提权/认证禁用/
 结构化提权、系统破坏），规则 name 供 `rule_overrides` 启停使用：instruction_hijack、governance_tampering、

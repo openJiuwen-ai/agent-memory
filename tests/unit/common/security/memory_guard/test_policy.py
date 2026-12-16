@@ -30,11 +30,11 @@ _ALL_SOURCES = [
     GuardSourceClass.UNKNOWN,
 ]
 _TRUSTED = {GuardSourceClass.USER}
-_UNTRUSTED = {
+_UNTRUSTED = [
     GuardSourceClass.AGENT_AUTHORED,
     GuardSourceClass.EXTERNAL_TOOL,
     GuardSourceClass.UNKNOWN,
-}
+]
 
 
 @pytest.mark.parametrize("src", _ALL_SOURCES)

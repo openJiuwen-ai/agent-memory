@@ -8,6 +8,7 @@ from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.security.memory_guard.base import (
     SEVERITY_SCORE,
     GuardAction,
+    GuardRule,
     GuardSeverity,
     GuardSourceClass,
     GuardVerdict,
@@ -34,6 +35,13 @@ from jiuwen_memory.common.security.memory_guard.memory_guard_impl.rules import (
 logger = get_logger(__name__)
 
 
+def _rule_applies(rule: GuardRule, source_class: GuardSourceClass) -> bool:
+    """Rule-level source gating: enabled and (no gate or source class matches)."""
+    return rule.enabled and (
+        rule.source_classes is None or source_class in rule.source_classes
+    )
+
+
 class RegexMemoryGuard(MemoryGuard):
     """Regex detector with rule-level source gating and fail-open on error."""
 
@@ -58,11 +66,7 @@ class RegexMemoryGuard(MemoryGuard):
             applicable = [
                 (rule, slots)
                 for rule, slots in self._compiled_rules
-                if rule.enabled
-                and (
-                    rule.source_classes is None
-                    or source_class in rule.source_classes
-                )
+                if _rule_applies(rule, source_class)
             ]
             findings, max_sev = evaluate_all(applicable, content)
         except Exception as exc:  # fail-open fallback

@@ -828,8 +828,9 @@ system_destruction；未知 name 装配期拒绝，`enabled` 之外的覆盖字�
 （assistant 产出、工具结果、未知）→ 阻断。来源映射用固定角色表，`origin=inferred`
 派生记忆强制按 agent 产出归类；v1 不支持配置覆盖。标记（FLAG）把无原值 verdict 写入
 `system_metadata["memory_guard_verdict"]`（系统保留键）后正常落盘，检索侧 v1 不消费；
-阻断（BLOCK）抛 `ValidationError`，整批不落盘、可安全重试，批量写入时阻断条目得 FAILED
-回执。写入与更新在全部 mode 下检测，删除与重建不检测。正则实现为纯标准库、无额外依赖，
+阻断（BLOCK）在单条写入路径（`build`/`update`）抛 `ValidationError`，整批不落盘、可安全
+重试；批量写入路径（`build_grouped`）命中条目得 FAILED 回执、其余条目 COMMITTED 照常
+落盘，可只重试 FAILED 条目。写入与更新在全部 mode 下检测，删除与重建不检测。正则实现为纯标准库、无额外依赖，
 亦无超时保护（已知遗留见 F04 §12）。
 
 本地演练示例见 [memory_guard.yml](../../examples/security/memory_guard.yml)，部署说明见

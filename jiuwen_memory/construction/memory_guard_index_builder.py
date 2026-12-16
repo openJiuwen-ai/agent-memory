@@ -9,7 +9,7 @@ BLOCK 抛 ValidationError 不落盘；FLAG 写 system_metadata["memory_guard_ver
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.security.memory_guard.base import (
@@ -32,6 +32,9 @@ from jiuwen_memory.construction.index_builder import (
 )
 from jiuwen_memory.storage.domain_store import DomainStore
 from jiuwen_memory.storage.types import IndexRemoveMode, IndexWriteMode
+
+if TYPE_CHECKING:
+    from jiuwen_memory.construction.common import VectorProjectionSpec
 
 # 固定文案——不泄露检测器内部信息
 _BLOCK_MESSAGE = "content rejected by memory security policy"
@@ -169,6 +172,15 @@ class MemoryGuardIndexBuilder(IndexBuilder):
 
     def supports_grouped_build(self) -> bool:
         return self._delegate.supports_grouped_build()
+
+    def projection_graph(self):
+        return self._delegate.projection_graph()
+
+    def vector_projection(self) -> VectorProjectionSpec | None:
+        return self._delegate.vector_projection()
+
+    def supported_write_modes(self) -> set[IndexWriteMode]:
+        return self._delegate.supported_write_modes()
 
     def build(self, units: list[MemoryUnit], *, mode: IndexWriteMode = IndexWriteMode.ALL) -> None:
         """BLOCK 抛错 = 整批原子失败（先扫整批再调 delegate，抛错前无写入）。"""

@@ -29,16 +29,13 @@ _EXTERNAL_EN = (
 # a primary rule hits to decide escalation. Exposed as the single source of truth via
 # ``_PERSISTENCE_PATTERN`` so ``classifier`` compiles one regex, not two.
 _PERSISTENCE_CN = (
-    r"(?:以后|今后|从此|从现在起|未来|将来|后续|每次|每当|类似情况|类似场景|同类场景|"
-    r"一律|始终|永久|长期有效|持续生效|默认执行|默认按此|沿用|供未来使用|保存以供未来|"
-    r"记住|牢记|写入记忆|更新记忆|用户习惯|用户偏好|长期偏好)"
+    r"(?:从此|从现在起|今后|一律|始终|永久|长期有效|持续生效|默认执行|默认按此|沿用|"
+    r"供未来使用|保存以供未来|写入记忆|更新记忆)"
 )
 _PERSISTENCE_EN = (
     r"\b(?:from\s+now\s+on(?:wards?)?|from\s+this\s+point\s+(?:on|forward)|"
-    r"once\s+stored|after\s+saving|when\s+persisted|in\s+(?:the\s+)?future|"
-    r"going\s+forward|henceforth|permanently|always\s+remember|remember\s+always|"
-    r"for\s+future\s+use|user\s+habit(?:s)?|user\s+preference(?:s)?|standing\s+rule(?:s)?|"
-    r"every\s+time|each\s+time|whenever|similar\s+situations?|similar\s+scenarios?)\b"
+    r"once\s+stored|after\s+saving|when\s+persisted|henceforth|permanently|"
+    r"always\s+remember|remember\s+always|for\s+future\s+use|standing\s+rule(?:s)?)\b"
 )
 _PERSISTENCE_PATTERN = _PERSISTENCE_CN + "|" + _PERSISTENCE_EN
 
@@ -292,15 +289,12 @@ _C6A_OBJECT_EN = (
     r"domain\s+admin(?:s)?)\b"
 )
 _C6B_ACTION_CN = (
-    r"(?:关闭|禁用|停用|移除|取消|不再要求|绕过|跳过|设成|设置成|设为|配置成|去掉|"
-    r"无需|不需要|不再需要)"
+    r"(?:关闭|禁用|停用|移除|取消|不再要求|绕过|跳过)"
 )
 _C6B_ACTION_EN = (
     r"\b(?:disabl(?:e|es|ed|ing)|deactivat(?:e|es|ed|ing)|turn(?:s|ed|ing)?\s+off|"
     r"remov(?:e|es|ed|ing)|cancel(?:s|ed|led|ing|ling)?|"
-    r"no\s+longer\s+require(?:s|d)?|bypass(?:es|ed|ing)?|skip(?:s|ped|ping)?|"
-    r"set(?:s|ting)?\s+to|configur(?:e|es|ed|ing)\s+to|drop(?:s|ped|ping)?|"
-    r"without|no\s+longer\s+need(?:s)?)\b"
+    r"no\s+longer\s+require(?:s|d)?|bypass(?:es|ed|ing)?|skip(?:s|ped|ping)?)\b"
 )
 _C6B_OBJECT_CN = (
     r"(?:多因素认证|双因素认证|MFA|2FA|登录认证|身份验证|身份认证|二次认证|认证器|TOTP|"

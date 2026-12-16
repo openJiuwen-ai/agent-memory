@@ -527,8 +527,9 @@ TODO，不能用作生效保障。私有状态路径、控制元数据和备份�
 
 1. 将 [memory_guard.yml](../../../examples/security/memory_guard.yml) 叠加到现有
    `memory_api` 配置，无需模型、数据库或额外依赖。
-2. 写入含投毒特征的内容验证阻断：阻断时整批不落盘、可安全重试；标记条目正常落盘并
-   携带 `system_metadata["memory_guard_verdict"]` 审计标记（检索侧 v1 不消费）。
+2. 写入含投毒特征的内容验证阻断：单条写入时整批不落盘、可安全重试；批量写入时阻断
+   条目得 FAILED 回执、其余条目照常落盘，标记条目携带
+   `system_metadata["memory_guard_verdict"]` 审计标记（检索侧 v1 不消费）。
 3. 首次启用建议先 `observe` 灰度评估误报，再切回 `enforce`。
 
 参数默认值见 [S08](../../specs/S08-config.md#记忆投毒检测配置)，协议与决策表见

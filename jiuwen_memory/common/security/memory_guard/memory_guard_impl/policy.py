@@ -38,7 +38,7 @@ def fail_open_action(on_error: str) -> tuple[GuardAction, GuardSeverity]:
 
 def validate_on_error(on_error: str) -> str:
     """Validate ``on_error`` (allow/flag/block); raise ``ValidationError`` otherwise."""
-    if on_error not in _ON_ERROR_VALUES:
+    if not isinstance(on_error, str) or on_error not in _ON_ERROR_VALUES:
         from jiuwen_memory.common.errors import ValidationError
 
         raise ValidationError(
