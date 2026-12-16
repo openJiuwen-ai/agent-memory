@@ -40,7 +40,7 @@ def _plain(path: Path) -> str:
     """
     text = os.path.normcase(os.path.abspath(os.fspath(path)))
     if text.startswith("\\\\?\\unc\\"):
-        return "\\\\" + text[8:]
+        return os.path.join("\\\\", text[8:])
     return text[4:] if text.startswith("\\\\?\\") else text
 
 
