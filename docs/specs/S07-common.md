@@ -5,7 +5,7 @@
 | 项 | 值           |
 |---|-------------|
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-12-15 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
@@ -36,6 +36,9 @@ true 仅表示格式可识别，仍须 decrypt 认证；false 表示拒绝非信
 未经授权的记录身份。
 
 ## Metadata 领域模型契约
+
+`_direct_kind` 是内核保留的瞬态键，限定为文档原文写入的内部来源。
+它不作为用户字段、索引投影、序列化内容、回执或返回值传播。
 
 `MetadataValueType = str | int | float | bool | None | list[str]`。`MemoryUnit` 和
 `RawPayload` 只提供 `system_metadata` / `user_metadata`，不提供混合 `metadata`。codec `_v=4`

@@ -62,9 +62,11 @@ from jiuwen_memory.common.type_def import (
     RawPayload,
     Scope,
 )
+from jiuwen_memory.common.type_def.memory import DIRECT_KIND_KEY
 from jiuwen_memory.config.document_flag import resolve_index_builder_default
 from jiuwen_memory.construction import EvolveMode
 from jiuwen_memory.construction.classifier import Classifier, ClassifierProducer
+from jiuwen_memory.construction.document_classification import DocumentClassification
 from jiuwen_memory.construction.evolver import (
     Evolver,
     EvolverProducer,
@@ -262,6 +264,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         *,
         kv: KVStore,
         classifier: Classifier | None = None,
+        document_classification: DocumentClassification | None = None,
         pipeline: MemoryPipeline | None = None,
         job_factory: JobFactory | None = None,
         retrieval_pipelines: dict[str, Retriever | RetrievalPipelineBinding] | None = None,
@@ -282,6 +285,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         # classifier 可选：infer=false（默认路径）时给原文打 tier+tags；
         # None 时跳过（原文 tier 保持 EPISODIC 默认，向后兼容）。
         self._classifier = classifier
+        self._document_classification = document_classification or DocumentClassification()
         self._job_factory = job_factory
         self._executor = executor
         self._signals = WriteSignals()
@@ -386,6 +390,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         # - 缺省：原始落 /memory/ + 建索引，不自动提交演进（由调用方显式 evolve() 触发）。
         # agent 场景无 procedural（过程记忆汇总）与 middle（中期缓冲）路径。
         meta = dict(item.system_metadata or {})
+        direct_kind = meta.pop(DIRECT_KIND_KEY, None)
 
         def _is_true(key: str) -> bool:
             return str(meta.get(key, "")).strip().lower() == "true"
@@ -440,16 +445,20 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             "units": len(units), "modality": item.source.value, "path": legacy_path_name(path),
         })
         binding = video_binding or self._write_binding(units)
+        classifier = binding.classifier if binding is not None else self._classifier
+        direct_text = direct_kind and not infer and item.source == Modality.TEXT
+        if meta.get("collective_destination"):
+            classifier = None
+        elif direct_text and not meta.get("memory_type") and not meta.get("pipeline"):
+            if self._domain_store.should_write_document():
+                classifier = self._document_classification.prepare(units, direct_kind)
         return PreparedWrite(
             item=item,
             units=units,
             path=path,
             evolver=binding.evolver if binding is not None else self._evolver,
             index_builder=binding.index_builder if binding is not None else self._index,
-            classifier=(
-                None if meta.get("collective_destination")
-                else (binding.classifier if binding is not None else self._classifier)
-            ),
+            classifier=classifier,
             binding=binding,
             extra={"meta": meta, "infer": infer},
         )
@@ -1216,6 +1225,7 @@ def _build(config):
         retrieval_pipelines=retrieval_pipelines,
         mode_evolvers=build_mode_evolvers(config),
         classifier=_opt_classifier(),
+        document_classification=DocumentClassification.from_config(config),
         pipeline=_opt_pipeline(),
         job_factory=_opt_job_factory(),
         executor=executor_from_config(config),

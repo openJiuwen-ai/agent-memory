@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import datetime
 import os
+import posixpath
 import stat
 import tempfile
 import threading
@@ -38,6 +39,7 @@ from jiuwen_memory.common.type_def import (
     Modality,
     Scope,
 )
+from jiuwen_memory.common.type_def.memory import DIRECT_KIND_KEY
 from jiuwen_memory.config.binding import resolve_connection_url
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.markdown import MarkdownProducer, MarkdownStore
@@ -666,17 +668,17 @@ class LocalMarkdownStore(MarkdownStore):
 
         # long_term_memory / daily_memory：无 project（空串）时落 memory 根下
         # （跨项目可见），有 project 时进 project 子目录。
-        if not project:
-            if sub == "daily_memory":
-                date = datetime.date.today().isoformat()
-                return f"memory/daily_memory/{date}.md"
-            return f"memory/{sub}"
-
+        base = posixpath.join("memory", project)
         if sub == "daily_memory":
-            date = datetime.date.today().isoformat()
-            return f"memory/{project}/daily_memory/{date}.md"
-        # long_term_memory
-        return f"memory/{project}/{sub}"
+            # A source file's day is independent of any event mentioned in its text.
+            message_time = unit.temporal.t_message
+            day = (
+                message_time.date()
+                if metadata.get(DIRECT_KIND_KEY) == "daily_log" and message_time is not None
+                else datetime.date.today()
+            )
+            return posixpath.join(base, "daily_memory", f"{day.isoformat()}.md")
+        return posixpath.join(base, sub)
 
     @staticmethod
     def _resolved_memory_class(metadata: dict) -> str:

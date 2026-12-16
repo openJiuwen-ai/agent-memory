@@ -19,8 +19,10 @@ from jiuwen_memory.api import (
     LLMTimeoutError,
     MemoryUnit,
     NotFoundError,
+    RequestSecurityContext,
     Scope,
 )
+from jiuwen_memory_entry.core.document_writes import bind_document_write
 from jiuwen_memory_entry.local.capture_filter import strip_context_blocks
 from jiuwen_memory_entry.local.locks import file_lock
 from jiuwen_memory_entry.local.sync.ledger import (
@@ -846,13 +848,15 @@ def _add_sync(
     the receipt key, so a lost response can be resolved by ``operation_receipt``.
     """
     metadata = _sync_metadata(item, digest, source_key, host)
+    if isinstance(security, RequestSecurityContext) and item.kind in (
+        "profile", "fact", "daily_log",
+    ):
+        security = bind_document_write(security, item.kind)
     if op_id:
         metadata["sync_created_by"] = op_id
         if item.kind != "session_turn":
-            # Direct writes produce one unit whose content is the source text. Session
-            # extraction produces derived units with different content, so the ledger
-            # records each output's own initial digest instead of stamping the source
-            # digest onto units it does not describe.
+            # This digest identifies the source. The ledger independently hashes
+            # each actual output, including when the ingestor splits long text.
             metadata["sync_initial_digest"] = digest
     return api.add(
         text,

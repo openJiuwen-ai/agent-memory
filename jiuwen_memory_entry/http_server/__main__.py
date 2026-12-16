@@ -489,6 +489,11 @@ class HttpServer(Server):
         class Handler(BaseHTTPRequestHandler):
             timeout = _READ_TIMEOUT
 
+            @staticmethod
+            def _bind_direct_add(security, payload, headers):
+                """Only Local has an installed MCP bridge on the ordinary add endpoint."""
+                return security
+
             @contextmanager
             def portal_video_context(self, request_id, *, writing):
                 if not srv.portal_enabled or not self._portal_origin_allowed(
@@ -850,6 +855,8 @@ class HttpServer(Server):
                                 security = srv.bind_request_collective(
                                     security, credentials, coordinates, verb, payload,
                                 )
+                            elif verb == "add":
+                                security = self._bind_direct_add(security, payload, self.headers)
                             body = invoke_api(srv.api, verb, payload, security)
                         if verb != _PROFILE_PREFETCH_VERB:
                             srv.register_profile_owner(security)

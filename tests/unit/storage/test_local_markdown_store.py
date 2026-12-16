@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -91,6 +92,31 @@ def test_md_path_for_daily_memory_uses_daily_file() -> None:
     unit = _unit("u1", "x", {MEMORY_CLASS_KEY: "daily_memory", COORDS_KEY: {"project": "p1"}})
     today = datetime.date.today().isoformat()
     assert store._md_path(unit) == f"memory/p1/daily_memory/{today}.md"
+
+
+@pytest.mark.parametrize("project", ["", "p1"])
+def test_only_authorized_imports_select_the_source_calendar_day(tmp_path, project):
+    store = _store(tmp_path)
+    metadata = {
+        MEMORY_CLASS_KEY: "daily_memory", "project": project,
+        "source_key": "daily_log|2001-02-03.md|item", "sync_created_by": "operation",
+    }
+    source_time = datetime.datetime.fromisoformat("2001-02-03T00:00:00+08:00")
+    imported = {**metadata, "_direct_kind": "daily_log"}
+    ordinary = _unit("ordinary", "ordinary", metadata)
+    dated = _unit("dated", "dated", imported)
+    undated = _unit("undated", "undated", imported)
+    for unit in (ordinary, dated, undated):
+        unit.temporal.t_event = datetime.datetime(2001, 5, 6, tzinfo=datetime.UTC)
+    ordinary.temporal.t_message = dated.temporal.t_message = source_time
+    store.write(SCOPE, [ordinary, dated, undated])
+    directory = PurePosixPath("memory", project, "daily_memory")
+    current = directory / f"{datetime.date.today()}.md"
+    original = directory / "2001-02-03.md"
+    assert ordinary.system_metadata[MD_FILENAME_KEY] == current.as_posix()
+    assert dated.system_metadata[MD_FILENAME_KEY] == original.as_posix()
+    assert undated.system_metadata[MD_FILENAME_KEY] == current.as_posix()
+    assert (tmp_path / original).is_file() and (tmp_path / current).is_file()
 
 
 def test_md_path_defaults_missing_class_and_project() -> None:

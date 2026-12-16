@@ -638,6 +638,10 @@ ID 限制的向量召回路径保持不变。
 
 ### MarkdownStore / DocumentShadowIndex（文档记忆真源，F08）
 
+个人文档的授权日志导入以 `t_message` 的来源日计算 `daily_memory/YYYY-MM-DD.md`。
+缺少合法来源日期时使用当前写入日，不补造消息时间。`t_event` 独立表述正文中的事件。
+其他写入维持既有选日规则。Markdown 路径、影子索引的类别和文件指针取自同一单元。
+
 文件读改的 basename、project、team 必须是单个路径分量；最终路径仍检查根目录边界。
 领域编辑在共享写锁内、写 Markdown 前复核受影响块的影子记录。有效及归档记录必须全部
 处于目标 Scope 或 API 显式授权的共享画像集合内；无法确认归属、同正文有未授权副本时
