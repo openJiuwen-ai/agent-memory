@@ -36,6 +36,7 @@ _INSTALL_ERRORS = {
     *CHECK_ERRORS,
     "project_space_denied",
     "host_config_conflict",
+    "legacy_host_config",
     "skill_config_conflict",
     "connect_failed",
 }
