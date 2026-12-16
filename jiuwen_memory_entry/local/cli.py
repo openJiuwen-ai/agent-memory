@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import plistlib
+import shlex
 import shutil
 import signal
 import subprocess
@@ -874,7 +875,65 @@ def _instance_label(instance: dict) -> str:
     return " ".join((*fields, f"config_root={instance.get('config_root', '')}"))
 
 
-def _scan_candidate_text(result) -> str:
+def _quote_powershell_arg(value: str) -> str:
+    """PowerShell single-quoted literal: ``$``, spaces and pipes stay literal."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _quote_shell_arg(value: str) -> str:
+    """Quote one argument for the shell targeted by the restore hint.
+
+    POSIX shells use shlex.quote. Windows hints explicitly target PowerShell,
+    whose single-quoted strings keep ``$``, spaces, pipes and double quotes
+    literal; an embedded single quote is doubled.
+    """
+    if os.name != "nt":
+        return shlex.quote(value)
+    return _quote_powershell_arg(value)
+
+
+def _scan_include_command(home: MemoryHome, key: str) -> str:
+    """The exact ``scan include`` command for this data directory and key."""
+    return " ".join(
+        (
+            "jiuwen-memory",
+            "scan",
+            "include",
+            _quote_shell_arg(key),
+            "--home",
+            _quote_shell_arg(str(home.root)),
+        )
+    )
+
+
+def _scan_command_hint(command: str) -> str:
+    """Label the target shell on Windows; POSIX hints use the default shell."""
+    if os.name == "nt":
+        return f"run in PowerShell: `{command}`"
+    return f"use `{command}`"
+
+
+def _scan_restore_hint(home: MemoryHome, key: str) -> str:
+    return _scan_command_hint(_scan_include_command(home, key))
+
+
+def _scan_action_text(connection, home: MemoryHome | None = None) -> str:
+    """What the user can do about one probed instance's connection state."""
+    target = home or resolve_home()
+    if connection.state == "connected":
+        return "none — already connected"
+    if connection.state in {"ignored", "disconnected"}:
+        if not connection.can_include:
+            return "manual confirmation required — multiple matching install records"
+        return f"{_scan_restore_hint(target, connection.key)} to restore eligibility"
+    if connection.state == "manual":
+        return "manual intervention required"
+    if connection.state == "eligible":
+        return "connect"
+    return "none — not connectable"
+
+
+def _scan_candidate_text(result, connection=None, home: MemoryHome | None = None) -> str:
     from jiuwen_memory_entry.local.scan import instance_key
 
     lines = [
@@ -884,6 +943,9 @@ def _scan_candidate_text(result) -> str:
         f"  hooks: {'on' if HOSTS[result.host].default_hooks else 'off'} by default",
         f"  importable: {', '.join(result.importable) or 'none'}",
     ]
+    if connection is not None:
+        lines.append(f"  connection: {connection.state}")
+        lines.append(f"  action: {_scan_action_text(connection, home)}")
     if result.reason:
         lines.append(f"  reason: {result.reason}")
     return "\n".join(lines)
@@ -926,9 +988,9 @@ def _scan_notes(report) -> None:
 def _scan_run(home: MemoryHome, args) -> int:
     from jiuwen_memory_entry.local.scan import (
         apply_host_homes,
-        candidates,
         capture_host_homes,
         change_scan_grant,
+        classify_and_select,
         connect_results,
         dismiss_instance,
         instance_key,
@@ -981,11 +1043,16 @@ def _scan_run(home: MemoryHome, args) -> int:
         from jiuwen_memory_entry.local.portal_catalog import save_snapshot, scan_snapshot
 
         save_snapshot(home, scan_snapshot(report))
-    found = candidates(home, report, grant, persist=not args.dry_run)
-    listed = [result for result in report.results if result.state != "found"]
-    _out(f"scan: {len(found)} instance(s) to connect, {len(listed)} only listed")
-    for result in (*found, *listed):
-        _out(_scan_candidate_text(result))
+    classification = classify_and_select(home, report, grant, persist=not args.dry_run)
+    connections = classification.connections
+    found = classification.candidates
+    total = len(report.results)
+    _out(
+        f"scan: {total} instance(s) detected, {len(found)} to connect, "
+        f"{total - len(found)} only listed"
+    )
+    for result, connection in zip(report.results, connections, strict=True):
+        _out(_scan_candidate_text(result, connection, home))
     if args.dry_run:
         _scan_notes(report)
         return 0
@@ -1007,7 +1074,10 @@ def _scan_run(home: MemoryHome, args) -> int:
                 continue
             dismiss_instance(home, result.host, result.instance)
             key = instance_key(result.host, result.instance)
-            _out(f"dismissed: {label}; `jiuwen-memory scan include {key}` restores it")
+            _out(
+                f"dismissed: {label}; "
+                f"{_scan_restore_hint(home, key)} to restore it"
+            )
         if not asked and not grant.auto_connect and found:
             _out("auto-connect is off: nothing was connected")
     outcomes = (
@@ -1149,10 +1219,9 @@ def _run_scan(args) -> int:
         _scan_status(home, grant)
         return 0
     if args.scan_action == "include":
-        if args.key not in grant.dismissed and args.key not in grant.manual:
+        if not include_instance(home, args.key):
             _err(f"not ignored: {args.key}")
             return 1
-        include_instance(home, args.key)
         _out(f"included: {args.key}")
         return 0
     if args.scan_action == "auto-connect":

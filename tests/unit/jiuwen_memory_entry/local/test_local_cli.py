@@ -622,7 +622,7 @@ def test_scan_dry_run_lists_without_connecting(tmp_path, monkeypatch, capsys):
     assert cli.main(argv) == 0
 
     output = capsys.readouterr().out
-    assert "scan: 1 instance(s) to connect, 1 only listed" in output
+    assert "scan: 2 instance(s) detected, 1 to connect, 1 only listed" in output
     assert "found: codex config_root=" in output
     assert f"  key: {instance_key('codex', {'config_root': str(tmp_path / 'codex')})}" in output
     assert f"  evidence: {tmp_path / 'codex' / 'config.toml'}" in output
@@ -823,7 +823,7 @@ def test_scan_reports_what_was_not_scanned(tmp_path, monkeypatch, capsys):
     assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 0
 
     output = capsys.readouterr().out
-    assert "scan: 0 instance(s) to connect, 0 only listed" in output
+    assert "scan: 0 instance(s) detected, 0 to connect, 0 only listed" in output
     assert "not fully scanned: /projects: depth limit reached" in output
     assert "skipped: /projects/locked: denied" in output
 
