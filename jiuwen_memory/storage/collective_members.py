@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, Protocol
@@ -15,6 +16,8 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.kv import KVStore
+
+logger = logging.getLogger(__name__)
 
 DimensionKind = Literal["project", "team", "group"]
 MemberStatus = Literal["active", "departed"]
@@ -85,17 +88,31 @@ class KVBackedMemberStore:
     def close(self) -> None:
         self._kv.close()
 
-    def _snapshot(self, home: Scope) -> tuple[bytes | None, dict]:
+    def _snapshot(self, home: Scope, *, strict: bool = False) -> tuple[bytes | None, dict]:
         try:
             raw = self._kv.get(home, self._KEY)
         except NotFoundError:
             return None, {}
-        return raw, json.loads(raw)
+        try:
+            snapshot = json.loads(raw)
+        except ValueError as exc:
+            if strict:
+                raise ConflictError("collective snapshot corrupt, refusing to overwrite") from exc
+            logger.warning("collective members snapshot corrupt for %s, using empty dict", home)
+            return raw, {}
+        if not isinstance(snapshot, dict):
+            if strict:
+                raise ConflictError(
+                    "collective snapshot is not a JSON object, refusing to overwrite",
+                ) from None
+            logger.warning("collective members snapshot is not a JSON object for %s, using empty dict", home)
+            return raw, {}
+        return raw, snapshot
 
     def _mutate(self, dimension: Dimension, update: Callable) -> object:
         home = Scope(org=dimension.org, space=dimension.space)
         for _ in range(16):
-            raw, snapshot = self._snapshot(home)
+            raw, snapshot = self._snapshot(home, strict=True)
             rosters = snapshot.setdefault("rosters", {})
             dimensions = rosters.setdefault(dimension.kind, {})
             current = self._decode(dimension, dimensions.get(dimension.id, []))
@@ -195,7 +212,7 @@ class KVBackedMemberStore:
         return self._decode(dimension, rows)
 
     def _memberships(self, caller: Scope):
-        _, snapshot = self._snapshot(Scope(org=caller.org, space=caller.space))
+        _, snapshot = self._snapshot(Scope(org=caller.org, space=caller.space), strict=True)
         subject = json.dumps((caller.user, caller.agent), separators=(",", ":"))
         rosters = snapshot.get("rosters", {})
         for kind, key in snapshot.get("active", {}).get(subject, []):
