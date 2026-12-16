@@ -19,6 +19,8 @@ from jiuwen_memory_entry.local import scan as scan_module
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.install import STATE_CONNECTED, Installation, InstanceRef
 from jiuwen_memory_entry.local.scan import (
+    SCAN_IGNORE_RESTORE_FAILED,
+    SCAN_RUNTIME_SAVE_FAILED,
     ConnectOutcome,
     ProbeResult,
     ScanGrant,
@@ -28,6 +30,7 @@ from jiuwen_memory_entry.local.scan import (
     save_scan_grant,
 )
 from jiuwen_memory_entry.local.sync.grant import SyncGrant, new_grant
+from tests.unit.jiuwen_memory_entry.local.fixtures import connect_double
 
 pytestmark = pytest.mark.unit
 
@@ -135,6 +138,68 @@ def test_connect_confirm_allows_non_interactive_capture_off(monkeypatch):
     assert task("anything") is False
     forced = cli._connect_confirm(SimpleNamespace(yes=True, capture="task"))
     assert forced("anything") is True
+
+
+def test_connect_success_clears_only_the_requested_profile_dismissal(tmp_path, monkeypatch):
+    home = _initialized(tmp_path)
+    root = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(root))
+    one = {"config_root": str(root.resolve()), "profile": "one"}
+    other = {"config_root": str(root.resolve()), "profile": "other"}
+    one_key, other_key = instance_key("hermes", one), instance_key("hermes", other)
+    save_scan_grant(
+        home,
+        replace(ScanGrant(allowed=True), dismissed=(one_key, other_key)),
+    )
+    fake_connect, calls = connect_double(home, instance=one, install_id="hermes-1")
+    monkeypatch.setattr(cli, "connect", fake_connect)
+
+    assert cli._run_connect(_connect_args(home, profile="one")) == 0
+
+    assert calls[0][1]["restore_scan"] is True
+    stored = install_module._load_install(home, "hermes-1")
+    assert stored is not None and stored.state == STATE_CONNECTED
+    grant = load_scan_grant(home)
+    assert grant.dismissed == (other_key,), "the other profile stays dismissed"
+    assert grant.included == (one_key,), "the connected profile is restored"
+
+
+@pytest.mark.parametrize("state", ["incomplete", "aborted"])
+def test_connect_failure_keeps_the_dismissal(tmp_path, monkeypatch, state):
+    home = _initialized(tmp_path)
+    root = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(root))
+    key = instance_key("hermes", {"config_root": str(root.resolve()), "profile": "one"})
+    grant = replace(ScanGrant(allowed=True), dismissed=(key,))
+    save_scan_grant(home, grant)
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda *_args, **_kwargs: install_module.ConnectResult("hermes-1", state),
+    )
+
+    assert cli._run_connect(_connect_args(home, profile="one")) == 1
+
+    assert load_scan_grant(home) == grant, "a failed or cancelled CLI connect changes no scan state"
+
+
+def test_connect_partial_reports_the_scan_state_failure(tmp_path, monkeypatch, capsys):
+    home = _initialized(tmp_path)
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setattr(
+        cli,
+        "connect",
+        lambda *_args, **_kwargs: install_module.ConnectResult(
+            "hermes-1", "partial", message="scan state failed",
+            issue=SCAN_IGNORE_RESTORE_FAILED,
+        ),
+    )
+
+    assert cli._run_connect(_connect_args(home)) == 1
+
+    output = capsys.readouterr().out
+    assert output.startswith("partial: install=hermes-1")
+    assert "scan state failed" in output
 
 
 def test_connect_does_not_preflight_ambiguous_live_records(tmp_path, monkeypatch):
@@ -255,6 +320,13 @@ def _initialized(tmp_path) -> MemoryHome:
     home = MemoryHome(tmp_path / "home")
     init_home(home, document_root=tmp_path / "docs", model=ModelSettings())
     return home
+
+
+def _connect_args(home, host="hermes", profile=""):
+    argv = ["connect", host, "--home", str(home.root), "--yes"]
+    if profile:
+        argv += ["--profile", profile]
+    return cli._build_parser().parse_args(argv)
 
 
 def _terminal(monkeypatch, answers: list[str]) -> list[str]:
@@ -750,6 +822,28 @@ def test_scan_sync_run_namespace_matches_parser(tmp_path, monkeypatch):
     )
     missing = set(vars(expected)) - set(vars(run_ns))
     assert not missing, f"scan 构造的 sync run Namespace 缺少字段: {missing}"
+
+
+def test_scan_sync_prompts_accepts_a_connect_whose_pending_state_failed(
+    tmp_path, monkeypatch
+):
+    home = _initialized(tmp_path)
+    result = _codex(tmp_path)
+    key = instance_key("codex", result.instance)
+    outcome = ConnectOutcome(
+        key,
+        "codex",
+        "codex-1",
+        "partial",
+        "scan runtime state could not be saved",
+        SCAN_RUNTIME_SAVE_FAILED,
+    )
+    seen = []
+    monkeypatch.setattr(cli, "_ask", lambda *args, **kwargs: True)
+    monkeypatch.setattr(cli, "_run_sync", lambda namespace: seen.append(namespace) or 0)
+
+    assert cli._scan_sync_prompts(home, [result], [outcome]) is True
+    assert any(namespace.sync_action == "grant" for namespace in seen)
 
 
 def test_scan_declined_sync_authorization_leaves_the_install_waiting(tmp_path, monkeypatch):

@@ -1680,6 +1680,17 @@ async function agentConnectionsUseConsentAndInstanceTargets() {
     'Codex 接入未完成。本机记忆服务拒绝了项目空间的接入请求（HTTP 403）。\nHermes 接入未完成。');
   page.get('language-toggle').onclick();
   assert.match(page.get('agent-message').textContent, /denied access to the project space \(HTTP 403\)/);
+  state.issues = ['scan_state_failed:hermes:scan_ignore_restore_failed'];
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-message').textContent,
+    /previous ignored state could not be cleared/i);
+  assert.match(page.get('agent-message').textContent, /scan include/);
+  state.issues = ['scan_state_failed:hermes:scan_runtime_save_failed'];
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-message').textContent,
+    /scan runtime state could not be saved/i);
+  assert.match(page.get('agent-message').textContent, /sync grant/);
+  assert.doesNotMatch(page.get('agent-message').textContent, /scan include/);
   state.issues = ['worker_timeout', 'connect_failed:codex:host_config_conflict'];
   await page.run('loadAgents()');
   assert.match(page.get('agent-message').textContent, /timed out/);

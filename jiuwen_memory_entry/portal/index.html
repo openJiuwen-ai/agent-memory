@@ -1118,6 +1118,9 @@ const messages = {
   agentKept: ["已断开。已由用户修改的配置项予以保留。", "Disconnected. Settings you edited were preserved."],
   agentFailed: ["操作未完成，请查看客户端状态后重试。", "The operation did not complete. Check the client status and try again."],
   agentConnectFailed: [host => `${host} 接入未完成。`, host => `Could not connect ${host}.`],
+  agentScanStateFailed: [host => `${host} 已接入，但扫描状态未能恢复。请检查扫描配置的写入权限后重试。`, host => `${host} is connected, but its scan state could not be restored. Check write permission for the scan configuration and try again.`],
+  agentScanIgnoreRestoreFailed: [host => `${host} 已接入，但旧的忽略状态未能清除。请检查扫描配置的写入权限，恢复后使用 jiuwen-memory scan include 清除该实例的忽略状态。`, host => `${host} is connected, but its previous ignored state could not be cleared. Check write permission for the scan configuration, then run jiuwen-memory scan include to clear this instance’s ignored state.`],
+  agentScanRuntimeSaveFailed: [host => `${host} 已接入，但扫描运行状态未能保存。请检查扫描配置的写入权限；如需导入该客户端已有记忆，请使用 jiuwen-memory sync grant 授权同步。`, host => `${host} is connected, but its scan runtime state could not be saved. Check write permission for the scan configuration; to import its existing memory, authorize sync with jiuwen-memory sync grant.`],
   agentProjectSpaceDenied: [host => `${host} 接入未完成。本机记忆服务拒绝了项目空间的接入请求（HTTP 403）。`, host => `Could not connect ${host}. The local memory service denied access to the project space (HTTP 403).`],
   agentMcpMissing: [host => `${host} 的接入环境缺少 Python 包 mcp。请在客户端配置指定的 Python 环境中更新 JiuwenMemory 后重试。`, host => `The Python environment configured for ${host} is missing the mcp package. Update JiuwenMemory in that environment and try again.`],
   agentVerifierMissing: [host => `验证 ${host} 所用的本机服务环境缺少 Python 包 mcp。请更新该环境中的 JiuwenMemory 后重试。`, host => `The local service verifying ${host} is missing the mcp package. Update JiuwenMemory in the service environment and try again.`],
@@ -2842,6 +2845,14 @@ function renderAgents() {
       const [, host, reason] = issue.split(':');
       if (clients.some(c => c.host === host && c.issue === reason && reason)) return '';
       return agentFailure(agentName({host}), reason);
+    }
+    if (issue.startsWith('scan_state_failed:')) {
+      const [, host, reason] = issue.split(':');
+      const key = {
+        scan_ignore_restore_failed:'agentScanIgnoreRestoreFailed',
+        scan_runtime_save_failed:'agentScanRuntimeSaveFailed',
+      }[reason] || 'agentScanStateFailed';
+      return msg(key, agentName({host}));
     }
     return msg({target_changed:'agentChanged', kept_changes:'agentKept',
       kept_modified_skill:'agentModifiedSkillKept', worker_timeout:'agentWorkerTimeout',

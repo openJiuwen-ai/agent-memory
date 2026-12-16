@@ -1,0 +1,68 @@
+"""Shared local Agent test helpers."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+
+from jiuwen_memory.api import Scope
+from jiuwen_memory_entry.local.install import (
+    STATE_CONNECTED,
+    ConnectResult,
+    Installation,
+    InstanceRef,
+    _write_record,
+)
+from jiuwen_memory_entry.local.scan import restore_after_connect, scan_ignore_snapshot
+
+
+def connect_double(
+    home,
+    *,
+    instance: dict | Callable[[str, Mapping[str, object]], dict],
+    install_id: str = "hermes-1",
+    state: str = "complete",
+    during: Callable[[str, Mapping[str, object]], None] | None = None,
+    require_snapshot: bool = False,
+):
+    """Return a connect double and its recorded calls.
+
+    The double persists a connected install record and runs the production scan
+    restoration against the caller's snapshot. Portal/scan explicit paths must pass
+    ``ignored_before``; CLI direct connects let the lower connect take its own
+    snapshot, so those callers leave ``require_snapshot`` false.
+    """
+    calls = []
+
+    def fake_connect(_home, host, **options):
+        calls.append((host, options))
+        ignored_before = options.get("ignored_before")
+        if ignored_before is None:
+            if require_snapshot:
+                raise AssertionError("explicit connect must reuse the caller's scan snapshot")
+            ignored_before = scan_ignore_snapshot(home)
+        if during is not None:
+            during(host, options)
+        if state == "complete":
+            chosen = instance(host, options) if callable(instance) else instance
+            ref = InstanceRef(host, **chosen)
+            install = Installation(
+                install_id=install_id,
+                host=host,
+                connector_id=install_id,
+                actor=Scope(org="local", agent=install_id),
+                project="default",
+                state=STATE_CONNECTED,
+                profile=ref.profile,
+                edition=ref.edition,
+                instance=ref,
+            )
+            _write_record(home, install)
+            if options.get("restore_scan"):
+                restore_after_connect(
+                    home,
+                    install,
+                    ignored_before=ignored_before,
+                )
+        return ConnectResult(install_id, state, message=state)
+
+    return fake_connect, calls

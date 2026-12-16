@@ -20,7 +20,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -49,6 +49,9 @@ HOST_HOME_VARIABLES = (
     "JIUWEN_CODEBUDDY_HOME",
 )
 FAILED_OUTCOMES = frozenset({"incomplete", "aborted"})
+SCAN_STATE_FAILED = "scan_state_failed"
+SCAN_IGNORE_RESTORE_FAILED = "scan_ignore_restore_failed"
+SCAN_RUNTIME_SAVE_FAILED = "scan_runtime_save_failed"
 EXCLUDED_DIRS = frozenset(
     {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target"}
 )
@@ -103,6 +106,18 @@ class ScanGrant:
             "manual": list(self.manual),
             "included": list(self.included),
         }
+
+
+@dataclass(frozen=True)
+class ScanIgnoreSnapshot:
+    """Ignored scan entries captured before one explicit connect starts."""
+
+    dismissed: frozenset[str] = frozenset()
+    manual: frozenset[str] = frozenset()
+
+    @classmethod
+    def from_grant(cls, grant: ScanGrant) -> ScanIgnoreSnapshot:
+        return cls(frozenset(grant.dismissed), frozenset(grant.manual))
 
 
 def _anchor_dirs(dirs: Iterable[str]) -> tuple[str, ...]:
@@ -508,10 +523,13 @@ def probe_all(grant: ScanGrant) -> ScanReport:
 class ConnectOutcome:
     """What became of one scanned instance in a batch connect.
 
-    ``state`` is ``complete`` / ``incomplete`` / ``aborted`` as reported by
-    ``install.connect``. ``skipped`` (already connected), ``dismissed`` (the user
-    ignored it) and ``unavailable`` (found, but it cannot be connected) mean
-    nothing was attempted and ``install_id`` is empty.
+    ``state`` is ``complete`` / ``partial`` / ``incomplete`` / ``aborted`` as
+    reported by ``install.connect``. ``partial`` means the host connection is
+    complete but restoring or recording its scan state failed; ``issue`` names the
+    specific failure (``scan_ignore_restore_failed`` or ``scan_runtime_save_failed``).
+    ``skipped`` (already connected), ``dismissed`` (the user ignored it) and
+    ``unavailable`` (found, but it cannot be connected) mean nothing was attempted
+    and ``install_id`` is empty.
     """
 
     key: str
@@ -792,6 +810,37 @@ def _connect_one(
         state = "unavailable" if result.state == "unavailable" else "skipped"
         return ConnectOutcome(key, result.host, "", state, result.reason)
     reason, install_id, message = _blocking_reason(installs, result, grant)
+    ignored_before_connect = ScanIgnoreSnapshot.from_grant(grant)
+    stale_ignore = key in grant.dismissed or key in grant.manual
+    restore_connected = selected and reason == "connected" and stale_ignore
+    if selected and reason in {"ignored", "manual", "disconnected"}:
+        trial_grant = replace(
+            grant,
+            **_cleared_ignore_fields(
+                grant,
+                dismissed_keys=(key,),
+                manual_keys=(key,),
+                include_keys=(key,),
+            ),
+        )
+        reason, install_id, message = _blocking_reason(installs, result, trial_grant)
+        if reason == "connected":
+            restore_connected = True
+    if restore_connected:
+        try:
+            _restore_ignored_state(home, (key,), ignored_before_connect)
+        except Exception as exc:  # noqa: BLE001 - the host is already connected
+            failure = (
+                "the instance is already connected, but its scan state could not be "
+                f"restored: {type(exc).__name__}: {exc}"
+            )
+            return ConnectOutcome(
+                key, result.host, install_id, "partial", failure,
+                SCAN_IGNORE_RESTORE_FAILED,
+            )
+        return ConnectOutcome(
+            key, result.host, install_id, "skipped", message
+        )
     if reason:
         return ConnectOutcome(
             key, result.host, install_id,
@@ -799,10 +848,12 @@ def _connect_one(
         )
     preserve_skill = selected and result.host == "hermes"
     if http is not None:
-        connected = (
-            http.connect(home, result, preserve_modified_skill=True)
-            if preserve_skill
-            else http.connect(home, result)
+        connected = http.connect(
+            home,
+            result,
+            preserve_modified_skill=preserve_skill,
+            restore_scan=selected,
+            ignored_before=ignored_before_connect if selected else None,
         )
     else:
         options = {}
@@ -834,6 +885,8 @@ def _connect_one(
                 else None
             ),
             confirm=confirm,
+            restore_scan=selected,
+            ignored_before=ignored_before_connect if selected else None,
             **options,
         )
     outcome = ConnectOutcome(
@@ -845,7 +898,13 @@ def _connect_one(
         connected.issue,
         getattr(connected, "preserved_modified_skill", False),
     )
-    if connected.state == "complete" and key in _dismissed_keys(home):
+    dismissed_now = key in _dismissed_keys(home)
+    dismissed_during_connect = (
+        dismissed_now and key not in ignored_before_connect.dismissed
+    )
+    if dismissed_now and connected.state == "complete":
+        return _disconnect_again(home, outcome, http=http)
+    if dismissed_during_connect and connected.state == "partial":
         return _disconnect_again(home, outcome, http=http)
     return outcome
 
@@ -910,7 +969,7 @@ def _record_outcomes(
         failures = dict(grant.failures)
         manual = list(grant.manual)
         for outcome in outcomes:
-            if outcome.state == "complete":
+            if outcome.state in {"complete", "partial"}:
                 failures.pop(outcome.key, None)
                 if offer_sync and outcome.install_id and outcome.install_id not in pending:
                     if _waits_for_sync(offered.get(outcome.key)):
@@ -966,11 +1025,6 @@ def connect_results(
                     outcomes.append(ConnectOutcome(key, result.host, "", "skipped", reason))
                     continue
                 installs = _installs(home)
-                if selected and result.state == "found":
-                    previous = _blocking_reason(installs, result, grant)[0]
-                    if previous in {"ignored", "disconnected"}:
-                        include_instance(home, key, disconnected=previous == "disconnected")
-                        grant = load_scan_grant(home)
                 outcomes.append(
                     _connect_one(
                         home, result, installs, grant, confirm,
@@ -981,7 +1035,23 @@ def connect_results(
             outcomes.append(
                 ConnectOutcome(key, result.host, "", "incomplete", f"{type(exc).__name__}: {exc}")
             )
-    _record_outcomes(home, results, outcomes, background=background, offer_sync=http is None)
+    try:
+        _record_outcomes(home, results, outcomes, background=background, offer_sync=http is None)
+    except Exception as exc:  # noqa: BLE001 - the host connections already succeeded
+        note = f"scan state could not be saved: {type(exc).__name__}: {exc}"
+        for index, outcome in enumerate(outcomes):
+            if outcome.state not in {"complete", "partial", "incomplete", "aborted"}:
+                continue
+            message = f"{outcome.message}; {note}" if outcome.message else note
+            if outcome.state in {"complete", "partial"}:
+                outcomes[index] = replace(
+                    outcome,
+                    state="partial",
+                    issue=outcome.issue or SCAN_RUNTIME_SAVE_FAILED,
+                    message=message,
+                )
+            else:
+                outcomes[index] = replace(outcome, message=message)
     return outcomes
 
 
@@ -1026,6 +1096,75 @@ def dismiss_instance(home: MemoryHome, host: str, instance: dict) -> None:
     _dismiss(home, (instance_key(host, instance),))
 
 
+def _cleared_ignore_fields(
+    grant: ScanGrant,
+    *,
+    dismissed_keys: Iterable[str] = (),
+    manual_keys: Iterable[str] = (),
+    include_keys: Iterable[str] = (),
+) -> dict[str, tuple[str, ...]]:
+    """State fields after clearing named ignored entries and remembering an include."""
+    dismissed = set(dismissed_keys)
+    manual = set(manual_keys)
+    included = list(grant.included)
+    for key in include_keys:
+        if key not in included:
+            included.append(key)
+    return {
+        "dismissed": tuple(item for item in grant.dismissed if item not in dismissed),
+        "manual": tuple(item for item in grant.manual if item not in manual),
+        "included": tuple(included),
+    }
+
+
+def scan_ignore_snapshot(home: MemoryHome) -> ScanIgnoreSnapshot:
+    """Dismissed and manual keys before a connect, used to restore only those entries."""
+    return ScanIgnoreSnapshot.from_grant(load_scan_grant(home))
+
+
+def _restore_ignored_state(
+    home: MemoryHome,
+    keys: Sequence[str],
+    ignored_before: ScanIgnoreSnapshot,
+) -> None:
+    """Clear only ignored entries that existed before the explicit connect.
+
+    One grant lock, one read-modify-write and one save cover every named key.
+    """
+    ordered = tuple(dict.fromkeys(keys))
+    if not ordered:
+        return
+    with _writable_grant_lock(home):
+        grant = load_scan_grant(home)
+        clear_dismissed = tuple(
+            key for key in ordered if key in ignored_before.dismissed and key in grant.dismissed
+        )
+        clear_manual = tuple(
+            key for key in ordered if key in ignored_before.manual and key in grant.manual
+        )
+        if not clear_dismissed and not clear_manual:
+            return
+        cleared = set(clear_dismissed) | set(clear_manual)
+        remaining = (set(grant.dismissed) - set(clear_dismissed)) | (
+            set(grant.manual) - set(clear_manual)
+        )
+        include_keys = tuple(
+            key for key in ordered if key in cleared and key not in remaining
+        )
+        save_scan_grant(
+            home,
+            change_scan_grant(
+                grant,
+                **_cleared_ignore_fields(
+                    grant,
+                    dismissed_keys=clear_dismissed,
+                    manual_keys=clear_manual,
+                    include_keys=include_keys,
+                ),
+            ),
+        )
+
+
 def include_instance(
     home: MemoryHome, key: str, *, disconnected: bool = False
 ) -> bool:
@@ -1054,12 +1193,39 @@ def include_instance(
             home,
             change_scan_grant(
                 grant,
-                dismissed=tuple(item for item in grant.dismissed if item != key),
-                manual=tuple(item for item in grant.manual if item != key),
-                included=included,
+                **_cleared_ignore_fields(
+                    grant,
+                    dismissed_keys=(key,),
+                    manual_keys=(key,),
+                    include_keys=(key,),
+                ),
             ),
         )
         return True
+
+
+def restore_after_connect(
+    home: MemoryHome,
+    install: Installation,
+    *,
+    ignored_before: ScanIgnoreSnapshot,
+) -> None:
+    """Clear stale ignores for the exact instances an explicit connect covered.
+
+    Only ignored entries present before the connect started are cleared, so an
+    ignore added while the connection is being made stays in force. Background
+    auto-connect never calls this, and one grant update covers every covered key.
+    """
+    from jiuwen_memory_entry.local.install import STATE_CONNECTED, covered_instances
+
+    if install.state != STATE_CONNECTED:
+        return
+    keys = [
+        instance_key(ref.kind, asdict(ref))
+        for ref in covered_instances(install)
+        if ref.config_root
+    ]
+    _restore_ignored_state(home, keys, ignored_before)
 
 
 def resolve_pending_sync(home: MemoryHome, install_id: str) -> None:

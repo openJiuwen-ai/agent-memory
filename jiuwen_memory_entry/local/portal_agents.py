@@ -52,6 +52,7 @@ from jiuwen_memory_entry.local.scan import (
     NATIVE_HOST_HOMES,
     SCAN_CHECK_EVERY,
     SCAN_FIRST_DELAY,
+    SCAN_STATE_FAILED,
     _installs,
     apply_host_homes,
     candidates,
@@ -367,6 +368,10 @@ def run_action(
     for outcome in outcomes:
         if outcome.preserved_modified_skill:
             issues.append("kept_modified_skill")
+        if outcome.state == "partial":
+            reason = outcome.issue or SCAN_STATE_FAILED
+            issues.append(f"{SCAN_STATE_FAILED}:{outcome.host}:{reason}")
+            continue
         if outcome.state not in {"incomplete", "aborted", "unavailable"}:
             continue
         if outcome.issue == "target_changed":
