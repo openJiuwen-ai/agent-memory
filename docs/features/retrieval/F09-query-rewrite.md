@@ -91,7 +91,9 @@ LLM 必须只返回一个 JSON 对象：
 | 显式 `rewritten: null` | `rewritten=""`，跳过召回 | `no_intent` |
 | 缺字段、空串、数组、数字、bool、非法 JSON | 回退 sanitized raw | `fallback` |
 | 改写结果超过 `max(512, len(sanitized raw))` | 回退 sanitized raw | `fallback` / `output_too_long` |
-| LLM 调用异常 | 回退 sanitized raw | `fallback` / `llm_error` |
+| 普通 LLM 调用异常 | 回退 sanitized raw | `fallback` / `llm_error` |
+| OpenAI SDK `RateLimitError` | 原样传播至入口层 | 不产出解析结果 |
+| 改写后端 `LLMServiceError` 且 `upstream_status == 429` | 转为领域 `RateLimitedError` 传至入口层 | 不产出解析结果 |
 
 解析器接受完整 Markdown code fence 包裹的 JSON，但不从普通文本中恢复散落的 JSON，也不接受数组或额外任务输出。长度上限取 `max(512, sanitized raw 长度)`：短 query 允许必要扩展，长 query 不因固定阈值被误伤。
 
@@ -110,6 +112,8 @@ LLM 必须只返回一个 JSON 对象：
 - rewrite 与实体抽取不互斥：实体抽取在改写结果上运行，得到的实体只作为图召回种子，不参与权限判定。
 - 跨空间与多模态路径会多次进入基础检索分支；每次 `parser.parse` 至多一次 LLM 改写调用，但不承诺一个外部请求全局只调用一次。
 - QueryParser 不设置任务级 `max_tokens`，也不新增应用层重试；`llm_max_tokens`、`llm_max_retries` 继续由 OpenAI/DashScope 等共享 LLM 后端统一配置。
+- 改写模型返回 OpenAI SDK `RateLimitError` 时向入口传播；真实后端包装为 `LLMServiceError` 且 `upstream_status == 429` 时，在改写捕获点转为领域 `RateLimitedError`。查询向量化同样传播 SDK 限流异常，跨空间扇出继续传播这两类限流，保持 S02 的 429 退避契约。其他改写故障仍回退 sanitized raw，其他向量化故障仍保留词法召回。
+- SDK/shared Portal 也保留限流类别和退避头，并复用公共固定文案；避免其独立错误映射将查询限流误报为内部故障。回归通过真实会话、查询向量化与共享传输验证 429，不在响应中返回上游详情。
 
 ### 可观测性
 

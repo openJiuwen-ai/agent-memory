@@ -620,6 +620,68 @@ class Browser:
 
 
 @requires_shared_portal
+@pytest.mark.parametrize("shared", [False, True])
+def test_sdk_portal_search_returns_rate_limit_with_retry_after(tmp_path, shared):
+    from jiuwen_memory.common.embedder.embedder_impl.hashing_embedder import HashingEmbedder
+    from tests.unit.jiuwen_memory_entry.fixtures import upstream_api_error
+
+    auth = build_dev_authenticator()
+    if shared:
+        options = {"config_dict": document_config(tmp_path)}
+    else:
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps({"engine": {"default": "cloud"}}), encoding="utf-8")
+        options = {"config_path": str(config_path)}
+
+    async def run():
+        provider = AgentMemoryMemoryProvider(
+            **options, security_provider=lambda: internal_context(auth),
+        )
+        try:
+            await provider.initialize()
+            provider.runtime.api.add(
+                "coffee memory", Scope(org="local", user="developer"),
+                security=internal_context(auth),
+            )
+            link = await provider.open_portal()
+            assert link, provider.portal_status
+            browser = await asyncio.to_thread(Browser, link)
+            assert browser.shared is shared
+            payload = personal_search("coffee")
+            status, result = await asyncio.to_thread(browser.call, "search", payload)
+            assert status == 200 and result["items"], result
+            request = Request(
+                urljoin(browser.origin, "/v1/search"), json.dumps(payload).encode(),
+                headers={
+                    "Origin": browser.origin, "Content-Type": "application/json",
+                    "X-Memory-Portal-Browser": "1", **browser.headers,
+                },
+            )
+            with patch.object(
+                HashingEmbedder, "embed_query", side_effect=upstream_api_error(),
+            ) as embed:
+                with pytest.raises(HTTPError) as caught:
+                    await asyncio.to_thread(browser.opener.open, request, timeout=5)
+                with caught.value as response:
+                    assert response.code == 429
+                    assert response.headers["Retry-After"] == "1"
+                    assert json.load(response) == {
+                        "error": "RateLimitError",
+                        "message": "too many requests",
+                        "retryable": True,
+                    }
+                assert embed.call_count == 1, "Portal 搜索应实际调用查询向量化且不在解析器中重试"
+            with await asyncio.to_thread(browser.opener.open, request, timeout=5) as response:
+                assert response.status == 200
+                assert "Retry-After" not in response.headers
+                assert json.load(response)["items"]
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(run())
+
+
+@requires_shared_portal
 @pytest.mark.parametrize("write_document", [False, True])
 def test_sdk_portal_reads_experiences_from_the_provider_space(tmp_path, write_document):
     from jiuwen_memory.common.experience import ReproductionEvent, UtilityStore

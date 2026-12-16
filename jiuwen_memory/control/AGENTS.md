@@ -103,6 +103,7 @@ Agent、文档项目、生命周期、认知层级、记忆分类及正文／标
   绕过已声明的具名默认实例，应汇总记录装配告警。JobFactory 经具名查找，沿用其独立装配路径。
 
 - **明文拒绝不可合并成部分成功**：跨空间 recall 的 gather 结果遇到 PlaintextDataError 必须继续传播至 API，不只记录通道错误后返回空结果。
+- `collective/cross_space_recall.py` 的 gather 结果处理原样传播 OpenAI SDK `RateLimitError` 和领域 `RateLimitedError`，其他空间的成功结果不能覆盖限流异常。
 
 - **提交循环分支一致**：AsyncTimerScheduler.submit 以当前运行循环是否为所属循环决定直接提交或跨线程提交；同线程异循环显式拒绝，不允许落入未初始化 future 的路径。等待关闭不设整体期限，自定义 Job 须能正常结束或在执行边界响应取消，外部调用配置超时。
 

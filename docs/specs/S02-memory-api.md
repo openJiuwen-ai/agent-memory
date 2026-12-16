@@ -731,6 +731,10 @@ HTTP 与本地 CLI 保留 OpenAI SDK `RateLimitError` 类型，错误体的 `err
 `RateLimitError`，不转换为 `InternalError` 或领域 `RateLimitedError`。消息使用上表固定
 文案，不回传上游错误详情；HTTP 沿用 `Retry-After: 1`，不透传供应商的重试头。
 其他未映射 SDK 异常仍按未预期异常处理。本契约不增加自动重试或修改现有重试配置。
+查询改写后端已包装为 `LLMServiceError` 且 `upstream_status == 429` 的限流，由解析器转换为
+领域 `RateLimitedError`，沿用其 429 错误体和退避头；单空间与跨空间搜索遵循相同规则。
+SDK/shared Portal 的搜索限流同样保留错误类别，返回固定 `message` 和 `retryable=true`，
+携带 `Retry-After: 1`；共享传输只转交脱敏错误体，不暴露供应商响应详情。
 
 ## 范围 / 边界
 
