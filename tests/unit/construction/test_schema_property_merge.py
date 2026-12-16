@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
+import pytest
+
+from jiuwen_memory.common import time_utils
 from jiuwen_memory.common.type_def import (
     LifecycleState,
     MemoryTier,
@@ -135,6 +139,42 @@ def test_explicit_delete_archives_matching_property_through_index_builder() -> N
     assert index.updated[0][0].lifecycle is LifecycleState.ARCHIVED
     assert index.updated[0][1] is IndexWriteMode.FORWARD_ONLY
     assert index.removed[0][1] is IndexRemoveMode.SOFT
+
+
+@pytest.mark.parametrize("skipped_midnight", [False, True])
+def test_legacy_day_matches_local_update_and_delete_only_for_same_day(
+    monkeypatch, skipped_midnight,
+) -> None:
+    zone = ZoneInfo("America/Santiago") if skipped_midnight else timezone(timedelta(hours=8))
+    monkeypatch.setattr(time_utils, "local_calendar_date", lambda dt: dt.astimezone(zone).date())
+    kv = MemoryKVStore()
+    old = _property("old", "Alice", entity_id="e", event_time=datetime(2024, 9, 8, tzinfo=UTC))
+    old.system_metadata["schema_event_precision"] = "day"
+    kv.insert(old.scope, memory_key(old.id), dumps(old))
+    planner = SchemaPropertyMergePlanner(
+        kv=kv,
+        embedder=_Embedder(),
+        llm=_LLM({
+            "new": [{"id": "n1", "op": "update", "target": "p1", "value": "Engineer"}],
+            "existing": [],
+            "archive": ["p1"],
+        }),
+        merge_enabled=True,
+    )
+    start = datetime(2024, 9, 8, tzinfo=zone, fold=1).astimezone(UTC)
+    incoming = _property("new", "Alice", entity_id="e", event_time=start)
+    incoming.system_metadata["schema_event_precision"] = "day"
+    if skipped_midnight:
+        incoming.system_metadata["schema_event_date"] = "2024-09-08"
+    assert len(planner.plan([incoming]).updates) == 1
+    incoming.system_metadata["schema_property_operation"] = "delete"
+    assert [unit.id for unit in planner.plan([incoming]).archives] == ["old"]
+    incoming.temporal.t_event = start + timedelta(days=1)
+    incoming.system_metadata["schema_event_date"] = "2024-09-09"
+    assert not planner.plan([incoming]).archives
+    incoming.temporal.t_event = old.temporal.t_event
+    incoming.system_metadata["schema_event_precision"] = "datetime"
+    assert not planner.plan([incoming]).archives
 
 
 def test_same_event_update_creates_replacement_and_supersedes_old() -> None:

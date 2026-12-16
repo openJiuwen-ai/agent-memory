@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -28,6 +28,7 @@ from jiuwen_memory.retrieval.content_packer import (
     PackStrategy,
     to_pack_strategy,
 )
+from jiuwen_memory.retrieval.content_packer_impl import adaptive_content_packer
 from jiuwen_memory.retrieval.content_packer_impl.adaptive_content_packer import (
     AdaptiveContentPacker,
     estimate_bpe_tokens,
@@ -268,6 +269,35 @@ def test_role_compact_abbreviates_roles_strips_same_day_prefix_and_preserves_nou
     assert out[0].unit.layers.l0 == ""
     # 未发生改写的条目（u3）直接复用原对象及其缓存层。
     assert out[3] is cands[3]
+
+
+@pytest.mark.parametrize("offset", [8, -5, 0], ids=["UTC+8", "UTC-5", "UTC"])
+def test_role_compact_uses_local_midnight_for_date_prefix(
+    monkeypatch: pytest.MonkeyPatch, offset: int,
+) -> None:
+    zone = timezone(timedelta(hours=offset))
+    monkeypatch.setattr(
+        adaptive_content_packer, "local_calendar_date", lambda dt: dt.astimezone(zone).date()
+    )
+    monkeypatch.setattr(
+        adaptive_content_packer, "local_calendar_boundary",
+        lambda dt: dt.replace(tzinfo=zone).astimezone(UTC),
+    )
+    midnight = datetime(2024, 9, 1, tzinfo=zone).astimezone(UTC)
+    candidates = [
+        _cand("a", "On 2024-09-01, Alice joined.", 0.9, t_event=midnight),
+        _cand("b", "On 2024-08-31, Bob joined.", 0.8, t_event=midnight),
+        # 西五区此时仍是 8 月 31 日。显式时刻沿用原日期，不能误删前缀。
+        _cand(
+            "c", "On 2024-08-31, Carol joined.", 0.7, t_event=datetime(2024, 9, 1, 2, tzinfo=UTC)
+        ),
+    ]
+    packed, _ = AdaptiveContentPacker(
+        budget_ratio=1.0, strategy=PackStrategy.ROLE_COMPACT
+    ).pack_with_detail(ParsedQuery(raw="q"), candidates)
+    assert packed[0].unit.content == "Alice joined."
+    assert packed[1].unit.content == "On 2024-08-31, Bob joined."
+    assert packed[2].unit.content == "On 2024-08-31, Carol joined."
 
 
 def test_date_only_and_pure_stopword_entries_never_become_empty_or_drag_head() -> None:

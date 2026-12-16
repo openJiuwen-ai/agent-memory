@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/retrieval/ |
-| 最近一次修订日期 | 2026-12-15 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md、docs/features/construction/F04-cc-memory-compat.md、docs/features/construction/F05-construction-spec-multimodal-design.md、docs/features/construction/F16-dialogue-message-roles.md、docs/features/retrieval/F02-retrieval-threshold-topk-design.md、docs/features/retrieval/F03-metadata-filtering.md、docs/features/retrieval/F04-score-max-fusion.md、docs/features/retrieval/F05-storage-retrieval-pipelines.md、docs/features/retrieval/F08-schema-temporal-entity.md、docs/features/retrieval/F09-query-rewrite.md、docs/features/retrieval/F11-recency-importance-secondary-rank.md、docs/features/retrieval/F14-experience-retrieval.md、docs/features/retrieval/F15-content-pack.md、docs/features/common/F01-memory-layer.md、docs/features/common/F08-memory-tree.md、docs/features/common/F10-llm-reranker.md、docs/features/storage/F06-composite-recaller-assembly.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md |
 
@@ -480,7 +480,11 @@ metadata 比较保留 JSON 原生类型。查询侧不做 string / number / bool
 月粒度的绝对日期（如「8月」「2026年8月」）使用 `[月初, 次月月初)`，日粒度使用
 `[当日零点, 次日零点)`。直存侧使用同一解析规则，月粒度的事件时间锚定月初。完整年月范围由自动时序检索解析，主解析器不截取首月。
 年月范围的起点与排他终点分别按部署本地零点换算为 UTC。仅自动规则查询的实体时间线对年、月精度的
-UTC 零点标签按同一日历解释，保留原始存储值、显式查询时刻和日精度记录的实际边界。
+UTC 零点标签按同一日历解释，保留原始存储值和显式查询时刻。
+组装实体时间线时，将旧 DAY 属性的连续两个 UTC 零点分别解释为部署本地日界，
+仅在查询视图转换。DAY 的可选 `calendar_date` 保留换算前的自然日，优先取 `schema_event_date`。
+直达 Property 重排与实体投影按原始年、月、日精度输出日历标签，
+保留 DATETIME 的完整时刻。普通内容压缩在事件对应本地零点时按本地日期匹配英文日期前缀。
 
 属性问（多大/几岁/爱好/是谁/住址/名字/生日/年龄…）即便含时间词也清空
 `time_from/to` 不下推——属性问不是事件时间检索，误下推会放大 `t_event=None`
