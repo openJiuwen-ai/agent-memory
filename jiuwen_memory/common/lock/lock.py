@@ -26,7 +26,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum
 
-from .._support import scope_segments
+from .._support import scope_namespace
 from ..errors import AgentMemoryError, ValidationError
 from ..factory.factory import Factory
 from ..log import get_logger, redact_for_log
@@ -176,7 +176,7 @@ class LockProvider(ABC):
 
     @staticmethod
     def build_key(scope: Scope, name: str) -> str:
-        """拼锁键：``am:lock:v1:{org}:{space}:{user}:{agent}:{session}:{name}``。
+        """拼锁键：``am:lock:v1:v2/:{org}:{space}:{user}:{agent}:{session}:{name}``。
 
         **粒度由调用方决定，本组件不预设**：要用户级互斥就传一个 ``agent`` /
         ``session`` 置空的 ``Scope``，要更细的区分维度就写进 ``name``。粒度是业务
@@ -190,7 +190,7 @@ class LockProvider(ABC):
             raise ValidationError(
                 "锁名 name 不能为空——它是锁键的末段，用于区分同一 scope 下的不同锁"
             )
-        return ":".join((KEY_PREFIX, *scope_segments(scope), text))
+        return ":".join((KEY_PREFIX, scope_namespace(scope), text))
 
     # -- 获取与释放 ----------------------------------------------------------- #
 

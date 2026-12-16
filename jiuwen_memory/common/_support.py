@@ -7,7 +7,8 @@ CA 路径。故 ``ssl_verify=true`` 时**不强制**要求证书——缺证书�
 storage 侧缺证书直接报错（云厂商一律私有 CA，缺证书必然失败）。两处矩阵的差异见
 docs/features/common/F05-model-service-ssl.md。
 
-``SCOPE_DIMS`` / ``scope_segments`` / ``wrap_backend`` / ``read_ssl_config`` /
+``SCOPE_DIMS`` / ``scope_segments`` / ``scope_namespace`` / ``scope_path_parts`` /
+``scope_namespace_key`` / ``wrap_backend`` / ``read_ssl_config`` /
 ``reject_url_tls_params`` 原在 ``storage/_support.py``，因 ``common`` 不能反向依赖
 ``storage`` 而下沉至此（``common/lock`` 与各存储后端共用）；``storage/_support.py``
 继续再导出，原有 import 路径不变。
@@ -15,6 +16,7 @@ docs/features/common/F05-model-service-ssl.md。
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 from collections.abc import Iterator
@@ -305,13 +307,129 @@ def reject_url_tls_params(value: Any, *, backend: str, param: str) -> None:
 # -- scope 命名空间与后端异常归一 ------------------------------------------------ #
 
 
+#: scope 命名空间版本。段渲染规则再变必须换版本：旧数据落在旧命名空间分量之下，
+#: 新代码既不读取也不枚举，避免可逆转义把历史键解释成另一个 scope（issue #374 检视）。
+#:
+#: token 里的 ``/`` 是隔离的一部分，不是装饰：旧编码把五段里的 ``/`` 一律替换成 ``_``，
+#: 故任何合法历史键的第一段都不含 ``/``。只用 ``v2`` 时 ``org="v2"`` 的历史键恰好长成
+#: ``v2:<space>:...``，``scopes()`` 会把旧数据算到别的 scope 头上、新版本点读也可能命中
+#: 旧键；带 ``/`` 后新旧键空间结构上不相交。
+SCOPE_NAMESPACE_VERSION = "v2/"
+
+_SCOPE_ESCAPES = str.maketrans({"%": "%25", "/": "%2F", ":": "%3A"})
+_SCOPE_ESCAPE_MAX_WIDTH = max(len(item) for item in _SCOPE_ESCAPES.values())
+
+
+def _scope_segment(dim: str, value: str) -> str:
+    """渲染单个 scope 维度为命名空间分量；取值到段必须单射，不安全的取值一律拒绝。
+
+    段直接拼进 KV key / FS 路径 / 图 namespace。``%`` / ``/`` / ``:`` 做可逆转义：把
+    ``/``、``:`` 换成 ``_`` 会让 ``a/b`` 与 ``a_b`` 落到同一目录，跨 space 甚至跨 org
+    共用物理路径（issue #374）。空维度占 ``_``，故真实取值 ``_`` 被拒绝。
+
+    其余取值原样输出，但会被路径规则折叠的取值拒绝而非转义：``.`` / ``..`` 会被
+    ``Path.resolve`` 折掉，反斜杠与 NUL 在 Windows 上按路径处理，首尾空白与尾随点在 Windows
+    建目录时被剥掉——都会让两个不同的 scope 折叠成同一目录或越出 FS root。
+    """
+    segment = (value or "_").translate(_SCOPE_ESCAPES)
+    # ``.`` / ``..`` 自身以点结尾，已被尾随点判据覆盖，不单列
+    if (
+        segment != segment.strip().rstrip(".")
+        or value == "_"  # 与空维度占位 ``_`` 冲突
+        or any(char in segment for char in ("\\", "\x00"))
+    ):
+        raise ValidationError(f"invalid scope segment {dim}={value!r}")
+    return segment
+
+
+def decode_scope_segment(segment: str) -> str:
+    """``_scope_segment`` 的逆：把段还原成维度取值（占位 ``_`` 还原为空维度）。"""
+    if segment == "_":
+        return ""
+    for escaped, raw in (("%2F", "/"), ("%3A", ":"), ("%25", "%")):
+        segment = segment.replace(escaped, raw)
+    return segment
+
+
 def scope_segments(scope: Scope) -> list[str]:
     """把 scope 渲染为定长五段（空维度用 ``_`` 占位），供 kv/fs/lock 做命名空间隔离。
 
     定长且占位可避免不同 scope 折叠到同一命名空间（如 ``org`` 空与 ``user`` 空
-    错位拼接）；各段把路径分隔符替换掉以防越界。
+    错位拼接）；各段单射（分隔符可逆转义，见 ``_scope_segment``），路径不安全的取值抛
+    ``ValidationError``。
     """
-    return [(getattr(scope, dim) or "_").replace("/", "_").replace(":", "_") for dim in SCOPE_DIMS]
+    return [_scope_segment(dim, getattr(scope, dim)) for dim in SCOPE_DIMS]
+
+
+def scope_namespace(scope: Scope) -> str:
+    """拼接型后端（KV / 全文 / 向量 / 锁）的物理命名空间前缀：版本分量 + 定长五段。
+
+    版本分量让新编码与历史有损编码落在互不相交的前缀下：升级后旧键既读不到，也不会被
+    ``scopes()`` 枚举成错误归属（issue #374 检视）。
+    """
+    return f"{SCOPE_NAMESPACE_VERSION}:{':'.join(scope_segments(scope))}"
+
+
+def scope_namespace_max_length(scope_field_max_length: int) -> int:
+    """``scope_namespace`` 在每维取值不超上限时的最长输出：按最坏转义膨胀计算。
+
+    转义把单个 ``%`` / ``/`` / ``:`` 变成 3 个字符，五段各按
+    ``_SCOPE_ESCAPE_MAX_WIDTH × scope_field_max_length`` 预留，再加版本分量、冒号分隔与
+    首个分隔符。建 VARCHAR 主键上限的后端必须按此预算，不能沿用旧编码的线性长度。
+    """
+    segment_len = max(1, _SCOPE_ESCAPE_MAX_WIDTH * scope_field_max_length)
+    return (
+        len(SCOPE_NAMESPACE_VERSION)
+        + 1
+        + len(SCOPE_DIMS) * segment_len
+        + len(SCOPE_DIMS)
+        - 1
+    )
+
+
+def scope_namespace_logical_id(physical_id: str) -> str:
+    """``scope_namespace`` 的逆：剥离版本分量与五段 scope，还原逻辑 ID。
+
+    ``:`` 可在逻辑 ID 内出现，故按已知段数切分而非取最后一段。旧有损编码的物理 ID
+    （无版本分量，仍是五段 scope + 逻辑 ID）也能还原——这里只解释形状，不据此把记录算进
+    当前版本；新旧版本由各后端的查询侧版本过滤隔离。认不出的形状原样返回，猜一个只会把
+    记录算到别的 scope 头上。
+    """
+    prefix = f"{SCOPE_NAMESPACE_VERSION}:"
+    if physical_id.startswith(prefix):
+        parts = physical_id[len(prefix):].split(":", len(SCOPE_DIMS))
+        return parts[-1] if len(parts) == len(SCOPE_DIMS) + 1 else physical_id
+    if "/" in physical_id.split(":", 1)[0]:
+        # 其他版本前缀（含 ``/``）与摘要型 ID 都不属于旧有损编码。
+        return physical_id
+    parts = physical_id.split(":", len(SCOPE_DIMS))
+    return parts[-1] if len(parts) == len(SCOPE_DIMS) + 1 else physical_id
+
+
+def scope_path_parts(scope: Scope) -> tuple[str, ...]:
+    """路径型后端（本地 FS）的命名空间分量：版本目录 + 完整 scope 的 SHA-256 摘要。
+
+    大小写不敏感的文件系统（Windows / macOS 默认）会把 ``Acme`` 与 ``acme`` 折成同一
+    目录，Unicode 归一也会让不同码点同形折叠，段校验管不到这一点。只截取段前缀再拼
+    8 位十六进制指纹时，截断前缀相同的不同 scope 仅靠 32 位指纹区分，可被构造碰撞并
+    共用目录。这里改为对 :func:`scope_namespace`（版本 + 单射五段）取完整 SHA-256，
+    目录名恒为 64 位十六进制（64 字节），既不截断也不依赖短指纹。代价是目录名不可反解，
+    排障时需从逻辑 scope 重算摘要。
+    """
+    digest = hashlib.sha256(
+        scope_namespace(scope).encode("utf-8", "surrogatepass")
+    ).hexdigest()
+    return (SCOPE_NAMESPACE_VERSION.removesuffix("/"), digest)
+
+
+def scope_namespace_key(scope: Scope) -> str:
+    """图 / 融合后端的整组命名空间：按段长前缀拼接 :func:`scope_path_parts`。
+
+    分量来自完整 scope 摘要，不同 scope 的差异不会因短指纹截断而丢失；段长前缀进一步
+    让拼接可无歧义解析（``"_".join`` 会让 ``(org="a_b", space="c")`` 与
+    ``(org="a", space="b_c")`` 拼出同一个 namespace 并复用同一图实例）。
+    """
+    return "".join(f"{len(part)}-{part}" for part in scope_path_parts(scope))
 
 
 @contextmanager

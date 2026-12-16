@@ -44,7 +44,16 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_clause_value
 from jiuwen_memory.storage.vector import VectorProducer
 
-from .._support import preload_backend, read_ssl_config, scope_dims, scope_segments, wrap_backend
+from .._support import (
+    SCOPE_NAMESPACE_VERSION,
+    preload_backend,
+    read_ssl_config,
+    scope_dims,
+    scope_namespace,
+    scope_namespace_logical_id,
+    scope_namespace_max_length,
+    wrap_backend,
+)
 from ..base import StoreType
 from ..capability import StoreCapability
 from ..types import ScoredHit, ScoredID, VectorQuery, VectorRecord
@@ -102,9 +111,7 @@ def _hit_id(hit: Any) -> str:
     return _logical_id(str(hit["id"]))
 
 
-def _logical_id(physical_id: str) -> str:
-    parts = physical_id.split(":", 5)
-    return parts[-1] if len(parts) == 6 else physical_id
+_logical_id = scope_namespace_logical_id
 
 
 def _is_collection_not_loaded(exc: Exception) -> bool:
@@ -236,7 +243,11 @@ class MilvusVectorStore(VectorStore):
         self._consistency = consistency_level
         self._scope_len = scope_field_max_length
         self._id_len = id_max_length
-        self._physical_id_len = id_max_length + 5 * (scope_field_max_length + 1)
+        # 主键是 ``scope_namespace(scope):logical_id``，长度按新编码的最坏转义膨胀预留；
+        # 旧预算不含 ``v2/:`` 与 ``%``/``/``/``:`` 的三倍膨胀，边界值会超长。
+        self._physical_id_len = (
+            scope_namespace_max_length(scope_field_max_length) + 1 + id_max_length
+        )
         self._options = options
         self._client: Any = None
         self._client_uri: str | None = None
@@ -285,7 +296,7 @@ class MilvusVectorStore(VectorStore):
     # --------------------------------------------------------------- 序列化
     @staticmethod
     def _physical_id(scope: Scope, logical_id: str) -> str:
-        return ":".join((*scope_segments(scope), logical_id))
+        return f"{scope_namespace(scope)}:{logical_id}"
 
     @staticmethod
     def _to_record(row: dict[str, Any]) -> VectorRecord:
@@ -954,7 +965,16 @@ class MilvusVectorStore(VectorStore):
         return " && ".join(f'scope_{dim} == {_lit(val)}' for dim, val in scope_dims(scope))
 
     def _expr(self, scope: Scope, filters: FilterExpr | None) -> str:
-        parts = [self._scope_expr(scope)] if scope_dims(scope) else []
+        """scope + 用户过滤，外加编码版本。
+
+        旧集合里的旧物理 id 不属于当前版本：只按 ``scope_*`` 过滤会让搜索命中它们，而点读
+        与删除按新物理 id 定位、原地删不到——搜得到却读不到、删不掉。版本前缀让搜索、点读、
+        删除共用同一版本策略；token 含 ``/``，旧编码的物理 id 首段不可能含 ``/``，``like``
+        因此不会把历史行算进当前版本。
+        """
+        parts = [f"id like {_lit(SCOPE_NAMESPACE_VERSION + '%')}"]
+        if scope_dims(scope):
+            parts.append(self._scope_expr(scope))
         compiled = self._compile_filter(filters)
         if compiled:
             parts.append(compiled)

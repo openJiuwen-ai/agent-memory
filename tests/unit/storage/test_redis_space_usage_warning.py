@@ -15,6 +15,7 @@ import pytest
 
 from jiuwen_memory.common.type_def import MemoryUnit, Scope
 from jiuwen_memory.common.type_def.memory_codec import dumps
+from jiuwen_memory.storage._support import scope_namespace
 from jiuwen_memory.storage.kv_impl.redis_space_cache import RedisSpaceReader
 
 pytestmark = pytest.mark.unit
@@ -61,18 +62,22 @@ def _reader(data: dict[bytes, bytes]) -> RedisSpaceReader:
     return RedisSpaceReader(client=lambda: _FakeRedis(data), batch_size=3, cache=None)
 
 
+def _key(scope: Scope, logical_key: str) -> bytes:
+    return f"{scope_namespace(scope)}:{logical_key}".encode()
+
+
 def test_ambiguous_bucket_warns_about_unverified_records(warnings) -> None:
-    scope = Scope(org="org", space="/", user="u")
+    scope = Scope(org="org", user="u")
     owned = dumps(MemoryUnit(id="owned", scope=scope))
-    foreign = dumps(MemoryUnit(id="foreign", scope=Scope(org="org", user="u")))
+    foreign = dumps(MemoryUnit(id="foreign", scope=Scope(org="org", space="/", user="u")))
     reader = _reader(
         {
-            b"org:_:u:_:_:/messages/owned": owned,
-            b"org:_:u:_:_:/messages/foreign": foreign,
+            _key(scope, "/messages/owned"): owned,
+            _key(scope, "/messages/foreign"): foreign,
         }
     )
 
-    row = reader.usage("org", "/")
+    row = reader.usage("org", "")
 
     assert row == (0, 1, len(owned)), "未验证归属记录不得计入用量"
     matches = [m for m in warnings.messages if WARN_TEXT in m]
@@ -80,11 +85,11 @@ def test_ambiguous_bucket_warns_about_unverified_records(warnings) -> None:
 
 
 def test_verified_records_do_not_warn(warnings) -> None:
-    scope = Scope(org="org", space="/", user="u")
+    scope = Scope(org="org", user="u")
     owned = dumps(MemoryUnit(id="owned", scope=scope))
-    reader = _reader({b"org:_:u:_:_:/messages/owned": owned})
+    reader = _reader({_key(scope, "/messages/owned"): owned})
 
-    row = reader.usage("org", "/")
+    row = reader.usage("org", "")
 
     assert row == (0, 1, len(owned)), "已验证记录计入用量"
     assert not [m for m in warnings.messages if WARN_TEXT in m], "全部记录已验证时不应告警"
@@ -93,7 +98,7 @@ def test_verified_records_do_not_warn(warnings) -> None:
 def test_literal_underscore_name_is_not_an_ambiguous_bucket(warnings) -> None:
     scope = Scope(org="org", space="team_ops", user="u")
     owned = dumps(MemoryUnit(id="owned", scope=scope))
-    reader = _reader({b"org:team_ops:u:_:_:/messages/owned": owned})
+    reader = _reader({_key(scope, "/messages/owned"): owned})
 
     row = reader.usage("org", "team_ops")
 
