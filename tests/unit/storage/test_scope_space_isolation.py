@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from io import BytesIO
 from unittest.mock import Mock, PropertyMock, patch
@@ -261,18 +262,22 @@ def test_scope_namespace_key_keeps_segment_boundaries(
 
 
 def test_scope_path_parts_stay_distinct_under_case_insensitive_comparison() -> None:
-    """大小写不敏感的文件系统按折叠后的名字比较，段尾指纹必须让两者仍然不同。"""
+    """大小写不敏感的文件系统按折叠后的名字比较，全量摘要必须让两者仍然不同。"""
     upper = [part.casefold() for part in scope_path_parts(Scope(org="Acme"))]
     lower = [part.casefold() for part in scope_path_parts(Scope(org="acme"))]
     assert upper != lower
 
 
 def test_scope_path_parts_fit_filesystem_component_limit(tmp_path) -> None:
-    """250 字节 ASCII 段加 9 字节指纹会超过 255 字节目录名上限，必须截断前缀。"""
+    """目录名用完整 scope 的 64 位摘要，恒有界且不能只靠 32 位短指纹区分。"""
     long_value = "a" * 250
     scope = Scope(org=long_value)
-    assert all(len(part.encode("utf-8")) <= 255 for part in scope_path_parts(scope))
-    assert scope_path_parts(scope) != scope_path_parts(Scope(org=long_value[:-1] + "b"))
+    parts = scope_path_parts(scope)
+    assert all(len(part.encode("utf-8")) <= 255 for part in parts)
+    assert len(parts) == 2
+    assert len(parts[1]) == 64
+    assert parts[1] == hashlib.sha256(scope_namespace(scope).encode("utf-8")).hexdigest()
+    assert parts != scope_path_parts(Scope(org=long_value[:-1] + "b"))
     multibyte = Scope(org="界" * 100)
     assert all(len(part.encode("utf-8")) <= 255 for part in scope_path_parts(multibyte))
 

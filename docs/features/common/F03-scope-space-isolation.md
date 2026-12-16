@@ -214,7 +214,7 @@ SQLite grant 旧表必须先增加 `grantor_space/grantee_space` 列，再创建
 
 - `Scope` 增加 `space` 字段，`MemoryUnit` codec 升级到 `_v=3`，读取 `_v<3` 四段 scope 时把 `space` 补为空字符串。
 - `space` 为 keyword-only 字段，保留旧的 `Scope(org, user, agent, session)` 位置参数语义。
-- `scope_segments(scope)` 输出 `org/space/user/agent/session` 五段；KV、FS、Graph、Fusion 等命名空间型后端按五段精确隔离（物理命名空间另带版本分量，FS 段尾加取值指纹、图/融合按段长前缀拼接，见决策 11）。
+- `scope_segments(scope)` 输出 `org/space/user/agent/session` 五段；KV、FS、Graph、Fusion 等命名空间型后端按五段精确隔离（物理命名空间另带版本分量，FS/图/融合用完整 scope 的 SHA-256 摘要作有界标识，见决策 11）。
 - `scope_dims(scope)` 在 `org` 已给出时固定下推 `space == ""`，防止空 space 查询跨到其他 space；Vector / Fulltext 后端记录并过滤 `space`。
 - SQLite KV、SQLite Permission、SQLite Audit 支持旧表轻量迁移，旧数据进入空 space 兼容域。
 - `PermissionManager.check` 先要求同 `org + space`，再按 `principal_path`（默认 `user_agent`，可通过 `PermissionContext.metadata["principal_path"]="agent_user"` 覆盖）判断 owner-cover；显式 grant 可跨 space 授权。
@@ -516,8 +516,9 @@ root 之外。
   拦不住 SDK/HTTP 手工构造出来、只用于读的 scope；只有渲染点能同时覆盖 FS/KV/lock。
 - 命名空间带版本分量 `SCOPE_NAMESPACE_VERSION="v2/"`，三种派生各自成形：`scope_namespace`
   输出 `v2/:<五段>`（KV/全文/向量/锁的键前缀）；`scope_path_parts` 输出 `v2` 版本目录
-  （目录分量去掉 `/`）+ 带指纹的五段（本地 FS 的 base 目录）；`scope_namespace_key` 输出
-  段长前缀拼接（图/融合的 namespace）。token 里的 `/` 是隔离的一部分，不是装饰：旧编码把
+  （目录分量去掉 `/`）+ 完整 scope 的 SHA-256 摘要（本地 FS 的 base 目录）；
+  `scope_namespace_key` 按段长前缀拼接同一组分量（图/融合的 namespace）。token 里的 `/`
+  是隔离的一部分，不是装饰：旧编码把
   五段里的 `/` 一律替换成 `_`，任何合法历史键的第一段都不含 `/`，因此 `v2/:...` 与历史键
   空间结构上不相交。只用 `v2` 不够——`org="v2"` 的历史键 `v2:<space>:...` 恰好符合新格式，
   `scopes()` 会把旧数据算到别的 scope 头上、新版本点读也可能命中旧键。旧编码（`/`、`:`
@@ -532,17 +533,18 @@ root 之外。
   交给 B。版本分量的代价是升级后历史数据不可见、`scopes()` 也不枚举它们，必须先离线
   重命名/迁移或清空重建；换来的是新旧编码绝不互相解释，宁可少读不可错读。同理不在写入
   边界做版本判断：版本是命名空间的属性，不是某一次写入的策略。
-- 大小写不敏感文件系统的指纹：Windows / macOS 默认把 `Acme` 与 `acme` 折成同一目录，
-  Unicode 归一也会让不同码点同形折叠，段级校验管不到文件系统的比较规则。`scope_path_parts`
-  在每段尾部追加原始取值的 sha256 前 8 位十六进制，让两者在折叠规则下仍互不相同。代价是
-  路径可读性下降、目录名变长（每段多 9 个字符），物理路径不再是「人眼可读的 scope 名」；
-  排障时先去掉段尾 `-` + 8 位指纹，再用 `decode_scope_segment` 还原取值。为保证目录名不超
-  常见文件系统 255 字节的单分量上限，转义段先按 UTF-8 字节截到 246 字节再拼指纹；被截断
-  的值仍由完整原值的指纹区分，但目录名只能还原出前缀。
-- 图与融合后端按段长前缀拼接：`_` 拼接五段不是单射——段内本来就允许 `_`，
-  `(org="a_b", space="c")` 与 `(org="a", space="b_c")` 会拼出同一个 namespace 并复用同一图
-  实例。`scope_namespace_key` 用 `<len>-<part>` 连写（`3-abc2-de` 形式），段内的 `_` 不再
-  能折叠段边界。
+- 大小写不敏感文件系统的有界物理标识：Windows / macOS 默认把 `Acme` 与 `acme` 折成同一
+  目录，Unicode 归一也会让不同码点同形折叠，段级校验管不到文件系统的比较规则。
+  `scope_path_parts` 不把可读段拼进目录名，而是对完整 `scope_namespace`（版本分量 +
+  单射五段）取完整 SHA-256，输出 `v2` 版本目录 + 64 位小写十六进制摘要目录名。摘要目录名
+  恒为 64 字节，远低于常见文件系统 255 字节的单分量上限，不截断也不依赖短指纹；大小写
+  折叠与 Unicode 归一不会让不同摘要变成同一目录，跨租户碰撞只剩 SHA-256 的 256 位抗碰撞
+  强度。不得改用截断前缀 + 32 位指纹：截断前缀相同的不同 scope 只需约 2^16 量级尝试即可
+  构造指纹碰撞并共用目录。代价是目录名不可读、不可反解，排障时需从逻辑 scope 重算摘要定位
+  目录；不要再把目录名剥离后缀后交给 `decode_scope_segment`。
+- 图与融合后端复用同一完整 scope 摘要：`scope_namespace_key` 仍按段长前缀拼接
+  `scope_path_parts` 的版本目录与摘要（`<len>-<part>` 形式），`_` 拼接会折叠段边界的问题
+  不再存在；不同 scope 的差异由全长摘要保留，不再只依赖 32 位短指纹。
 - Milvus 主键长度预算按新编码的最坏情况计算：`scope_namespace` 含 `v2/:` 版本前缀、五段
   各最多 `3 × scope_field_max_length`（`%`/`/`/`:` 单字符转义后膨胀为 3 字符）以及段间
   分隔符，逻辑 ID 前还要再加一个 `:` 与 `id_max_length`；共用

@@ -318,10 +318,6 @@ SCOPE_NAMESPACE_VERSION = "v2/"
 
 _SCOPE_ESCAPES = str.maketrans({"%": "%25", "/": "%2F", ":": "%3A"})
 _SCOPE_ESCAPE_MAX_WIDTH = max(len(item) for item in _SCOPE_ESCAPES.values())
-_FINGERPRINT_LEN = 8
-# 常见文件系统（ext4/APFS/NTFS）单路径分量上限 255 字节；指纹后缀占 ``-`` + 8 位十六进制。
-_PATH_COMPONENT_MAX_BYTES = 255
-_PATH_PREFIX_MAX_BYTES = _PATH_COMPONENT_MAX_BYTES - 1 - _FINGERPRINT_LEN
 
 
 def _scope_segment(dim: str, value: str) -> str:
@@ -363,18 +359,6 @@ def scope_segments(scope: Scope) -> list[str]:
     ``ValidationError``。
     """
     return [_scope_segment(dim, getattr(scope, dim)) for dim in SCOPE_DIMS]
-
-
-def _scope_fingerprint(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:_FINGERPRINT_LEN]
-
-
-def _truncate_utf8(text: str, max_bytes: int) -> str:
-    """按 UTF-8 字节截断，不切断多字节字符。"""
-    raw = text.encode("utf-8", "surrogatepass")
-    if len(raw) <= max_bytes:
-        return text
-    return raw[:max_bytes].decode("utf-8", "ignore")
 
 
 def scope_namespace(scope: Scope) -> str:
@@ -420,27 +404,27 @@ def scope_namespace_logical_id(physical_id: str) -> str:
 
 
 def scope_path_parts(scope: Scope) -> tuple[str, ...]:
-    """路径型后端（本地 FS）的命名空间分量：版本目录 + 五段（每段带取值指纹）。
+    """路径型后端（本地 FS）的命名空间分量：版本目录 + 完整 scope 的 SHA-256 摘要。
 
     大小写不敏感的文件系统（Windows / macOS 默认）会把 ``Acme`` 与 ``acme`` 折成同一
-    目录，段校验管不到这一点；段尾指纹是原始取值的 sha256 前缀，让两者在文件系统的
-    比较规则下仍互不相同（Unicode 归一折叠同理）。转义后的段先按 UTF-8 字节截到
-    246 字节再拼指纹，保证整个目录名不超过 255 字节的单分量上限；被截断的值仍由完整
-    原值的指纹区分，只是目录名不再能完整解码回原值。
+    目录，Unicode 归一也会让不同码点同形折叠，段校验管不到这一点。只截取段前缀再拼
+    8 位十六进制指纹时，截断前缀相同的不同 scope 仅靠 32 位指纹区分，可被构造碰撞并
+    共用目录。这里改为对 :func:`scope_namespace`（版本 + 单射五段）取完整 SHA-256，
+    目录名恒为 64 位十六进制（64 字节），既不截断也不依赖短指纹。代价是目录名不可反解，
+    排障时需从逻辑 scope 重算摘要。
     """
-    parts = [SCOPE_NAMESPACE_VERSION.removesuffix("/")]  # 目录分量不能含路径分隔符
-    for dim in SCOPE_DIMS:
-        value = getattr(scope, dim)
-        segment = _truncate_utf8(_scope_segment(dim, value), _PATH_PREFIX_MAX_BYTES)
-        parts.append(f"{segment}-{_scope_fingerprint(value or '')}")
-    return tuple(parts)
+    digest = hashlib.sha256(
+        scope_namespace(scope).encode("utf-8", "surrogatepass")
+    ).hexdigest()
+    return (SCOPE_NAMESPACE_VERSION.removesuffix("/"), digest)
 
 
 def scope_namespace_key(scope: Scope) -> str:
     """图 / 融合后端的整组命名空间：按段长前缀拼接 :func:`scope_path_parts`。
 
-    ``"_".join`` 会让 ``(org="a_b", space="c")`` 与 ``(org="a", space="b_c")`` 拼出同一个
-    namespace 并复用同一图实例——段内本来就允许 ``_``；段长前缀让段边界不可折叠。
+    分量来自完整 scope 摘要，不同 scope 的差异不会因短指纹截断而丢失；段长前缀进一步
+    让拼接可无歧义解析（``"_".join`` 会让 ``(org="a_b", space="c")`` 与
+    ``(org="a", space="b_c")`` 拼出同一个 namespace 并复用同一图实例）。
     """
     return "".join(f"{len(part)}-{part}" for part in scope_path_parts(scope))
 

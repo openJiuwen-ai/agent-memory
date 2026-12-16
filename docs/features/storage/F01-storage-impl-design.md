@@ -29,7 +29,7 @@
 
 | 范式 | 工具 | 适用 | 语义 |
 |---|---|---|---|
-| **版本化定长命名空间** | `scope_namespace` / `scope_path_parts` / `scope_namespace_key`（段渲染底层是 `scope_segments`） | kv / es / vector / lock（`v2/` + 五段）；fs（`v2` 目录 + 带取值指纹的五段）；graph / fusion-graph（段长前缀拼接） | scope 折成 `org/space/user/agent/session` 定长五段（空维用 `_` 占位，`%`、`/`、`:` 可逆转义），再带版本分量拼进 key/路径/namespace；FS 目录名单段截到 ≤255 字节，ES 超长物理 `_id` 改存摘要（≤512 字节，逻辑 ID 从 `_source.logical_id` 取）；旧版本编码的键不读也不枚举，不同 scope 互不可见，**精确匹配**该 scope；ES 查询带 `scope_version`、Milvus 过滤带 `id like "v2/%"`，搜索与点读/删除同版本 |
+| **版本化定长命名空间** | `scope_namespace` / `scope_path_parts` / `scope_namespace_key`（段渲染底层是 `scope_segments`） | kv / es / vector / lock（`v2/` + 五段）；fs（`v2` 目录 + 完整 scope 的 SHA-256 摘要）；graph / fusion-graph（按段长前缀拼接同一摘要） | scope 折成 `org/space/user/agent/session` 定长五段（空维用 `_` 占位，`%`、`/`、`:` 可逆转义），再带版本分量拼进 key/路径/namespace；FS 目录名固定为完整 scope 的 64 字节 SHA-256 摘要（不截断、不依赖短指纹），ES 超长物理 `_id` 改存摘要（≤512 字节，逻辑 ID 从 `_source.logical_id` 取）；旧版本编码的键不读也不枚举，不同 scope 互不可见，**精确匹配**该 scope；ES 查询带 `scope_version`、Milvus 过滤带 `id like "v2/%"`，搜索与点读/删除同版本 |
 | **维度等值过滤** | `scope_dims(scope)` | vector / fulltext（检索型后端） | 对非空维度施加等值约束；`org` 非空时即便 `space==""` 也下推 `space == ""`，避免空 space 查询跨到其他 space |
 
 ---

@@ -1,8 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """LocalFSStore — 基于本地文件系统的 :class:`~storage.fs.FSStore` 实现。
 
-原模态资产/原始负载落在 ``root/v2/<scope 五段带取值指纹>/`` 下（版本目录隔离旧编码数据，
-段尾指纹让大小写不敏感的文件系统仍区分 ``Acme`` / ``acme``），``ref`` 即相对该 scope
+原模态资产/原始负载落在 ``root/v2/<完整 scope 的 SHA-256 摘要>/`` 下（版本目录隔离旧编码
+数据，摘要让大小写不敏感的文件系统仍区分 ``Acme`` / ``acme``），``ref`` 即相对该 scope
 子目录的逻辑路径（``insert`` 的 ``key`` 直接作为 ``ref`` 返回）；后续 ``get/stat/delete``
 凭 ``(scope, ref)`` 还原物理路径，故同一逻辑 ``key`` 在不同 scope 下天然隔离。
 """
