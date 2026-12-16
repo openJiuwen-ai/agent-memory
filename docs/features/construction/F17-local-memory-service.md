@@ -246,9 +246,11 @@ JiuwenSwarm Provider 的任务接续模式调用这两个端点。Swarm 记忆�
 
 **recall**
 
-- 入参：`{host_session_id, turn_id, prompt, project?, selection?, duty?, top_k?}`。
+- 入参：`{host_session_id, turn_id, prompt, project?, scene?, selection?, duty?, top_k?}`。
+- JiuwenSwarm 的 Work、Code 和 Team 在请求级 `project` 传安装授权的空间。普通轮次在 `scene.project` 传业务项目键。它用于普通项目记忆的过滤、文档和长期摘要路由，画像仍按安装空间和用户读取。Work 空键表示无业务项目，读取无项目根摘要，不用安装空间名兜底读取项目文档。任务空间补充召回独立保留。Code 和 Team 要求非空目录名。Team 优先采用宿主绑定的群体项目。缺失时仅对允许补召的主 Agent 使用构造项目检索普通记忆，不增加群体读写权限。群体抽取只允许写入有成员资格的目标，未命中任何合法目标时可能成功返回空引用。若提供 `scene.coordinates.project`，必须与业务项目键一致，群体授权仍按可信成员关系检查。Local 场景 Hook 返回非 200 时记录操作和状态码，不记录提示词或响应正文。
+- 例如安装空间为 `default`、当前仓库为 `repo-a` 时，recall 传 `project=default` 与 `scene.project=repo-a`。capture 传 `project=default` 和 `scene_route` 摘要，服务从同一轮的待处理记录恢复场景。相同轮次改换业务项目或团队会返回 409，换项目需使用新轮次。绑定后任务进度仍从 `default` 召回，任务视图中的普通文档按 `repo-a` 检索。升级时先更新本机服务再更新 Provider，旧服务会拒绝两个项目键不同的场景。
 - **目标项目**按以下顺序确定，服务对结果做项目授权校验：
-  1. 宿主显式传入 `project`（JiuwenSwarm 的 Rail 已传项目 Scope）；
+  1. 宿主显式传入请求级 `project`；
   2. 未传时，若该安装在 `connect` 时**固定了唯一项目**，用它；
   3. 连接可用多个项目且未指定时，不猜测：返回"需要选择项目"，本轮不召回任务背景、不建待写记录。
   任务查找、待写记录与操作记录的键都包含项目：`{连接, 项目, 宿主会话, turn_id}`，同一会话 ID 在不同项目下互不影响。

@@ -705,7 +705,8 @@ def test_team_project_diary_and_document_fallback():
     asyncio.run(run())
 
 
-def test_team_main_agent_bidirectional_project_recall_and_expert_isolation():
+@pytest.mark.parametrize("coordinates", [{"project": "repo", "team": "stable"}, {"team": "stable"}])
+def test_team_main_agent_bidirectional_project_recall_and_expert_isolation(coordinates):
     async def run():
         ordinary_calls: list[dict] = []
 
@@ -720,12 +721,14 @@ def test_team_main_agent_bidirectional_project_recall_and_expert_isolation():
                 return [{"content": "team project fact", "score": 0.8}]
 
             async def read_md_file(self, filename, _scope, **kwargs):
+                if "project" not in coordinates:
+                    assert kwargs.get("target") != "project"
                 assert "project" not in kwargs, "must not read ordinary MEMORY.md from TeamScene"
                 return [{"content": f"team doc {filename}"}] if filename == "USER.md" else []
 
         client = _BidirectionalClient()
-        client.bind_collective_coordinates({"project": "repo", "team": "stable"})
-        scene = TeamMemoryScene("repo")
+        client.bind_collective_coordinates(coordinates)
+        scene = TeamMemoryScene("fallback" if "project" in coordinates else "repo")
 
         main_ctx = MemorySceneContext(
             client=client,
@@ -734,7 +737,7 @@ def test_team_main_agent_bidirectional_project_recall_and_expert_isolation():
             video_enabled=lambda: False,
             continuity_enabled=False,
             continuity_mode="",
-            collective={"project": "repo", "team": "stable"},
+            collective=coordinates,
         )
         prefetched = await scene.prefetch(main_ctx, "query")
         assert "single-agent project fact" in prefetched

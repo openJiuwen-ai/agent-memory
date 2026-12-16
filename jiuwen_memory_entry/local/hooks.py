@@ -42,9 +42,11 @@ from jiuwen_memory_entry.local.capture_filter import (
 )
 from jiuwen_memory_entry.local.turns import (
     Operation,
+    PendingTurn,
     Selection,
     TurnKey,
     TurnStore,
+    scene_route,
 )
 
 RECALL_TIMEOUT_SECONDS = 2.0
@@ -93,7 +95,7 @@ class HookScene(Protocol):
     def parse_scene(self, value: object) -> dict:
         ...
 
-    def validate_scene_project(self, scene: dict, project: str) -> None:
+    def resolve_recall_project(self, scene: dict) -> str:
         ...
 
     def scene_scope(self, actor: Scope, project: str, scene: dict) -> Scope:
@@ -167,6 +169,7 @@ class CaptureRequest:
     answer: str
     project: str | None = None
     sources: list[dict] | None = None
+    scene_route: str | None = None
 
 
 @dataclass
@@ -491,7 +494,7 @@ class HookService:
                     task_id,
                     binding_id,
                     request.prompt,
-                    injected=injected,
+                    injected=injected, scene=request.scene,
                 )
             return RecallResult("ok", view=view)
         if len(matches) > 1:
@@ -754,6 +757,25 @@ class HookService:
                 return self._capture(security, request)
         return self._capture(security, request)
 
+    @staticmethod
+    def _capture_route(
+        supplied: str | None, pending: PendingTurn | None, existing: Operation | None,
+    ) -> str:
+        if existing:
+            expected = existing.scene_route
+        elif pending is None:
+            return ""
+        elif pending.task_id and not pending.scene and not pending.route_required:
+            # Explicit bind can create a task pending without an initial scene recall.
+            return supplied or ""
+        else:
+            expected = scene_route(pending.scene)
+        if pending and pending.route_required and not supplied:
+            raise ConflictError("turn", message="ambiguous capture requires a scene route")
+        if supplied is not None and supplied != expected:
+            raise ConflictError("turn", message="capture does not match the recalled scene")
+        return expected
+
     def _capture(self, security, request: CaptureRequest) -> CaptureResult:
         recall = RecallRequest(
             host_session_id=request.host_session_id, turn_id=request.turn_id,
@@ -767,6 +789,7 @@ class HookService:
         )
         pending = self._turns.get_pending(key)
         existing = self._turns.get_operation(key)
+        route = self._capture_route(request.scene_route, pending, existing)
         # The host's Stop payload usually has no prompt: use the text recall saved.
         prompt = request.prompt.strip() or (pending.user_text if pending else "")
         content = build_turn_content(
@@ -819,6 +842,7 @@ class HookService:
             digest=digest,
             status="prepared",
             request=frozen,
+            scene_route=route,
             created_at=time.time(),
             request_expires_at=time.time() + 7 * 24 * 60 * 60,
             association_until=time.time() + 30 * 24 * 60 * 60,
@@ -833,6 +857,8 @@ class HookService:
                 reason="operation record could not be written; nothing was submitted",
                 next_actions=["retry this turn later"],
             )
+        if created.scene_route != route:
+            raise ConflictError("turn", message="another scene already captured this turn")
         if created.local_op_id != operation.local_op_id:
             return self._replay(security, created, digest)
         return self._advance(security, created)
@@ -1380,7 +1406,11 @@ class HookService:
             base_kwargs["duty"] = request.duty
 
         def search(target: Scope):
-            extensions = {"coords": {"project": target.space}} if target.space else {}
+            # The task stays in the installation space. Only document recall uses scene coordinates.
+            project = target.space
+            if task_id and request.scene:
+                project = self._require_scene().resolve_recall_project(request.scene)
+            extensions = {"coords": {"project": project}} if project else {}
             filters = dict(base_filters)
             if target.space and target == Scope(org=target.org, space=target.space):
                 filters["system_metadata.memory_class"] = {

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -39,6 +40,13 @@ from jiuwen_memory_entry.local.hooks import (
 )
 from jiuwen_memory_entry.local.profile import project_profile_context
 
+# Ordinary project names are raw directories under memory/, unlike encoded collective keys.
+_RESERVED_PROJECT_NAMES = {
+    "daily_memory", "dreaming", "team_memory", "teams", ".shadow",
+    "memory.md", "memory_summary.md", "long_term_memory.md", "video.md", "media.md",
+}
+_WINDOWS_DEVICE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]) *(?:\.|$)", re.I)
+
 
 def parse_scene(value: object) -> dict:
     """Validate the ordinary Swarm scene carried by a recall request."""
@@ -55,13 +63,27 @@ def parse_scene(value: object) -> dict:
     coordinates = value.get("coordinates", {})
     if not _valid_coordinates(coordinates, name):
         raise ValidationError("invalid Hook scene coordinates")
+    project = value.get("project", "")
+    if not project and name != "agent":
+        raise ValidationError("scene.project is required for document memory")
+    if project and not _valid_project_directory(project):
+        raise ValidationError("invalid scene.project directory name")
+    if coordinates.get("project", project) != project:
+        raise ValidationError("scene.project must match the collective project")
     return dict(value)
 
 
-def validate_scene_project(scene: dict, project: str) -> None:
-    """Require scene routing metadata to stay within the install's project."""
-    if scene.get("project", "") not in ("", project):
-        raise ValidationError("scene.project is outside the installed project")
+def _valid_project_directory(project: str) -> bool:
+    """Check that a business project fits in one portable directory component."""
+    if project != project.strip() or project.endswith("."):
+        return False
+    if any(c in '/\\:*?"<>|' or ord(c) < 32 or 0x7F <= ord(c) <= 0x9F for c in project):
+        return False
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in project):
+        return False
+    if _WINDOWS_DEVICE.match(project) or project.casefold() in _RESERVED_PROJECT_NAMES:
+        return False
+    return len(project.encode("utf-8")) <= 255
 
 
 def _valid_coordinates(coordinates: object, name: str) -> bool:
@@ -138,6 +160,10 @@ def _read_dreaming_document(api, security, filename: str, *, project: str = "") 
     )
     body = snapshot.get("body") if isinstance(snapshot, dict) else None
     return body if isinstance(body, str) else ""
+
+
+def resolve_recall_project(scene: dict) -> str:
+    return scene.get("project", "")
 
 
 def scene_scope(actor: Scope, project: str, scene: dict) -> Scope:
@@ -246,8 +272,6 @@ async def recall_scene(
     recall_options: dict[str, object] = {"project": project}
     if request.top_k is not None:
         recall_options["top_k"] = effective_top_k
-    if name == "agent":
-        recall_options["fallback_project"] = project or scope.space
     ordinary = prefetch_scene_memories(strategy, name, context, query, **recall_options)
     if name != "team" and not scene.get("coordinates"):
         ordinary = _recall_with_project_space(
@@ -271,7 +295,9 @@ async def recall_scene(
     return await prefetch_with_dreaming_documents(
         ordinary,
         read(options.profile_executor, "user_profile.md"),
-        {"Project": read(options.summary_executor, "memory_summary.md", project=scope.space)},
+        {"Project" if project else "Personal": read(
+            options.summary_executor, "memory_summary.md", project=project,
+        )},
     )
 
 

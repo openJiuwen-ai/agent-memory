@@ -1737,6 +1737,17 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         )
         return result
 
+    def _local_hook_scene(self, kwargs: dict) -> dict:
+        coordinates = self._collective_coordinates if self._scene_name == "team" else {}
+        return {
+            "name": self._scene_name,
+            "project": coordinates.get("project") or self._scene.resolve_project(kwargs),
+            "agent": self._agent_id,
+            "session": self.bound_scope().session,
+            "coordinates": coordinates,
+            "background": bool(kwargs.get("background")),
+        }
+
     async def prefetch(self, query: str, **kwargs: Any) -> str:
         """返 Markdown 字符串，Rail 包 ``<memory-context>`` 注入提示词。"""
         if self._connection == "local":
@@ -1746,28 +1757,14 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             session_id = (
                 kwargs.get("host_session_id") or kwargs.get("session_id") or self._session_id
             )
-            # Local scene hooks resolve the connected project before validating
-            # the scene binding. Team scenes can carry a project even when the
-            # local install serves several projects, so forward that bound value
-            # at the request level as well as inside scene metadata.
-            project = ""
-            if self._local_scene:
-                project = self._scene.resolve_project(kwargs) or ""
             scene_options = {}
             if self._local_scene:
                 if not self._initialized:
                     return ""
                 self._schedule_skill_sync()
-                scene_options["scene"] = {
-                    "name": self._scene_name,
-                    "project": self._scene.resolve_project(kwargs),
-                    "agent": self._agent_id,
-                    "session": self.bound_scope().session,
-                    "coordinates": (
-                        self._collective_coordinates if self._scene_name == "team" else {}
-                    ),
-                    "background": bool(kwargs.get("background")),
-                }
+                # The Hook targets the installation space. The scene routes business memory.
+                project = self._client.installed_project
+                scene_options["scene"] = self._local_hook_scene(kwargs)
             else:
                 session_id = session_id or scope.get("user", "")
                 project = str(kwargs.get("project") or scope.get("space", ""))
@@ -1896,9 +1893,12 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 raise RuntimeError("local provider not initialized")
             scene_options = {}
             if self._local_scene:
+                from jiuwen_memory_entry.local.turns import scene_route
+
                 sources = kwargs.get("sources") if self._scene_name == "team" else None
                 scene_options = {
-                    "scene_project": self._scene.resolve_project(kwargs),
+                    "is_scene": True,
+                    "scene_route": scene_route(self._local_hook_scene(kwargs)),
                     "sources": sources,
                 }
                 if sources:
@@ -1916,7 +1916,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                     kwargs.get("host_session_id") or kwargs.get("session_id") or self._session_id
                 ),
                 project=(
-                    self._scene.resolve_project(kwargs) or ""
+                    self._client.installed_project
                     if self._local_scene else str(kwargs.get("project") or "")
                 ),
                 **(
@@ -4725,6 +4725,10 @@ class _LocalClient(_HttpClient):
         return await self.continuity_call("continuity_task", {"scope": scope, "request": task})
 
     @property
+    def installed_project(self) -> str:
+        return self._project
+
+    @property
     def collective_owner(self) -> tuple[str, str, str]:
         return self._actor.get("org", ""), self._project, self._actor.get("user", "")
 
@@ -4805,6 +4809,7 @@ class _LocalClient(_HttpClient):
         )
         if status != 200:
             if scene is not None:
+                logger.warning("Local Hook recall failed (HTTP %s)", status)
                 return ""
             return json.dumps(
                 {"items": [], "gaps": [{"code": "local_unavailable", "blocking": False}],
@@ -4824,12 +4829,13 @@ class _LocalClient(_HttpClient):
 
     async def sync_turn_local(
         self, user_msg: str, assistant_msg: str, *, event_id: str = "", session_id: str = "",
-        project: str = "", scene_project: str | None = None, sources: list[dict] | None = None,
+        project: str = "", is_scene: bool = False, sources: list[dict] | None = None,
+        scene_route: str = "",
         request_model: dict[str, str] | None = None,
     ) -> dict | None:
         host_session_id = session_id or self._install_id
         event_id = event_id.strip()
-        if scene_project is not None and not event_id:
+        if is_scene and not event_id:
             logger.info("[continuity.local.no_turn] scene capture requires a stable event_id")
             return {"status": "not_written", "reason": "scene capture requires a stable event_id"}
         turn_id = event_id or self._turn_id
@@ -4844,13 +4850,15 @@ class _LocalClient(_HttpClient):
                 "prompt": user_msg,
                 "answer": assistant_msg,
                 **({"project": project} if project else {}),
+                **({"scene_route": scene_route} if scene_route else {}),
                 **({"sources": sources} if sources is not None else {}),
                 **({"request_model": request_model} if request_model is not None else {}),
             },
         )
-        if scene_project is None:
+        if not is_scene:
             self._turn_id = ""
         if status != 200:
+            logger.warning("Local Hook capture failed (HTTP %s)", status)
             return {"status": "unconfirmed", "reason": f"HTTP {status}"}
         return body
 

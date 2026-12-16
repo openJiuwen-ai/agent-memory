@@ -15,6 +15,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -2162,7 +2163,6 @@ class LocalService:
                 if body.get("project") not in (None, "", project):
                     raise PermissionDeniedError("Hook scene is outside the installed project")
                 scene = scene_backend.parse_scene(body["scene"])
-                scene_backend.validate_scene_project(scene, project)
             result = hook.recall(
                 security,
                 RecallRequest(
@@ -2187,6 +2187,11 @@ class LocalService:
         sources = body.get("sources")
         if sources is not None and not _valid_turn_sources(sources):
             raise ValidationError("invalid Hook turn sources")
+        route = body.get("scene_route")
+        if route is not None and (
+            not isinstance(route, str) or not re.fullmatch("[0-9a-f]{64}", route)
+        ):
+            raise ValidationError("invalid Hook scene route")
         result = hook.capture(
             security,
             CaptureRequest(
@@ -2196,6 +2201,7 @@ class LocalService:
                 answer=answer,
                 project=body.get("project"),
                 sources=sources,
+                scene_route=route,
             ),
         )
         if result.status == "committed":

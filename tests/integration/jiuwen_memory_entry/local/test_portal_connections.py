@@ -58,6 +58,7 @@ from jiuwen_memory_entry.local.scan import (
     record_scan_start,
 )
 from jiuwen_memory_entry.local.sync.grant import new_grant
+from jiuwen_memory_entry.local.turns import TurnKey, TurnStore, scene_route
 from tests.integration.jiuwen_memory_entry.local.test_sync_endpoints import _local_only
 from tests.integration.portal.test_document_portal import (
     document_config,
@@ -419,7 +420,10 @@ def _write_task(discovery, project):
 
 @pytest.fixture
 def task_memory_scenario(service):
-    home, discovery = service
+    return _task_scenario(*service)
+
+
+def _task_scenario(home, discovery, *, team=False):
     owner = Scope(org="local", user="task-project-owner")
     admin_token = issue_token()
     store = LocalTokenStore(str(home.data_dir / "tokens.db"))
@@ -432,12 +436,151 @@ def task_memory_scenario(service):
     bravo = _create_task_project(home, discovery, admin, owner, "bravo")
     ServiceClient(discovery, alpha.token).reload()
     _wait_for_service(ServiceClient(discovery, alpha.token), alpha.scope)
+    if team:
+        for kind, key in (("project", "repo-a"), ("team", "team-1")):
+            status, result = admin.post("/v1/init_collective_dimension", {
+                "dimension": {**alpha.scope, "kind": kind, "id": key},
+                "members": [{"scope": {**alpha.scope, "user": "alpha-member",
+                                       "agent": "main_agent"}, "role": "manager"}],
+            })
+            assert status == 200, result
     return TaskMemoryScenario(
         home=home,
         discovery=discovery,
         alpha=_write_task(discovery, alpha),
         bravo=_write_task(discovery, bravo),
     )
+
+
+@pytest.fixture
+def swarm_scenario(tmp_path, monkeypatch):
+    from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
+    from jiuwen_memory_entry.local.service import LocalService
+
+    def extract(_self, messages, **_options):
+        prompt = messages[-1].content
+        if not isinstance(prompt, str) or "orchidprotocol" not in prompt:
+            return "[]"
+        marker = "orchidprotocolcode" if "orchidprotocolcode" in prompt else "orchidprotocol"
+        if '"source_segments"' in prompt:
+            source = json.loads(prompt)["source_segments"][0]
+            return json.dumps([{
+                "source_id": source["id"], "destination": "project", "kind": "experience",
+                "evidence": "orchidprotocol", "content": "orchidprotocol team fact",
+            }])
+        match = re.search(r"\[ID:\s*([^\]]+)\]", prompt)
+        if not match:
+            return "[]"
+        return json.dumps([{
+            "source_id": match[1], "target": "fact", "tier": "semantic",
+            "content": f"{marker} project fact", "title": "Protocol",
+            "memory_class": "long_term_memory", "confidence": 1.0, "project_fact": True,
+        }])
+
+    monkeypatch.setattr(EchoLLM, "chat", extract)
+    home = MemoryHome(tmp_path / "memory")
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(home.root))
+    for variable in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(variable, str(tmp_path / variable))
+    init_home(home, document_root=tmp_path / "documents", model=ModelSettings(
+        llm_base_url="http://127.0.0.1:1/v1", llm_model="offline",
+    ))
+    _local_only(home.service_config)
+    config = yaml.safe_load(home.service_config.read_text(encoding="utf-8"))
+    del config["memory_api"]["extractor"]
+    home.service_config.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    service = LocalService(home)
+    thread = Thread(target=service.serve, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 30
+        while not live_discovery(home) and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        discovery = live_discovery(home)
+        assert discovery is not None
+        yield _task_scenario(home, discovery, team=True)
+    finally:
+        service.request_stop()
+        thread.join(60)
+        assert not thread.is_alive()
+
+
+def test_swarm_hook_business_project_does_not_select_install_space(swarm_scenario):
+    scenario = swarm_scenario
+    install = scenario.alpha.install
+    client = ServiceClient(scenario.discovery, scenario.alpha.token)
+    turns = TurnStore(scenario.home.data_dir / "local_turns.db")
+    for name in ("agent", "code", "team"):
+        scene = {"name": name, "project": "repo-a", "agent": "main_agent"}
+        if name == "team":
+            scene["coordinates"] = {"project": "repo-a", "team": "team-1"}
+        marker = "orchidprotocolcode" if name == "code" else "orchidprotocol"
+        turn = {"host_session_id": "ordinary", "turn_id": name, "prompt": marker}
+        if name != "agent":
+            empty = {"name": name, "project": ""}
+            if name == "team":
+                empty["coordinates"] = {"team": "team-1"}
+            status, _ = client.post(
+                "/local/hook/recall", {**turn, "project": "alpha", "scene": empty},
+            )
+            assert status == 400
+        status, _ = client.post("/local/hook/recall", {**turn, "project": "bravo", "scene": scene})
+        assert status == 403
+        status, _ = client.post("/local/hook/recall", {**turn, "project": "alpha", "scene": scene})
+        assert status == 200
+        key = TurnKey(install.connector_id, "alpha", "ordinary", name)
+        assert turns.get_pending(key).scene == scene
+        status, _ = client.post("/local/hook/capture", {**turn, "project": "bravo", "answer": "a"})
+        assert status == 400
+        assert turns.get_pending(key).scene == scene
+        recall = {**turn, "project": "alpha", "scene": scene}
+        assert client.post("/local/hook/recall", recall)[0] == 200
+        other = {**scene, "project": "repo-b"}
+        if name == "team":
+            other["coordinates"] = {"project": "repo-b", "team": "team-1"}
+        assert client.post("/local/hook/recall", {**recall, "scene": other})[0] == 409
+        assert turns.get_pending(key).scene == scene
+        capture = {**turn, "project": "alpha", "answer": "answer"}
+        assert client.post("/local/hook/capture", capture)[0] == 409
+        capture["scene_route"] = scene_route(scene)
+        if name == "team":
+            capture["sources"] = [{"id": "1", "role": "user", "text": turn["prompt"]}]
+        status, written = client.post("/local/hook/capture", capture)
+        assert status == 200 and written["status"] == "committed", written
+        assert turns.get_operation(key).key.project == "alpha"
+        assert written["refs"], written
+        status, replay = client.post("/local/hook/capture", capture)
+        assert status == 200 and replay["local_op_id"] == written["local_op_id"]
+        assert client.post("/local/hook/capture", {
+            **capture, "scene_route": scene_route(other),
+        })[0] == 409
+        assert client.post("/local/hook/recall", {**recall, "scene": other})[0] == 409
+        status, same = client.post("/local/hook/recall", {**recall, "turn_id": name + "-same"})
+        assert status == 200 and marker in same["view"]["text"], same
+        root = scenario.home.root.parent / "documents" / "memory"
+        if name == "team":
+            doc = root / "team_memory" / "projects" / "repo-a" / "MEMORY.md"
+            expected = "orchidprotocol team fact"
+        else:
+            doc = root / "repo-a" / "MEMORY.md"
+            expected = f"{marker} project fact"
+        assert doc.read_text(encoding="utf-8").count(expected) == 1
+        if name != "team":
+            status, different = client.post("/local/hook/recall", {
+                **recall, "turn_id": name + "-other", "scene": other,
+            })
+            assert status == 200 and "orchidprotocol" not in different["view"]["text"]
+    unauthorized = {**scene, "agent": "outsider"}
+    denied_turn = {**turn, "turn_id": "denied", "project": "alpha"}
+    status, _ = client.post("/local/hook/recall", {**denied_turn, "scene": unauthorized})
+    assert status == 200
+    status, denied = client.post("/local/hook/capture", {
+        **capture, **denied_turn, "scene_route": scene_route(unauthorized),
+    })
+    # Collective extraction filters unauthorized destinations but can still write personal facts.
+    assert status == 200 and denied["refs"] == [], denied
+    assert doc.read_text(encoding="utf-8").count(expected) == 1
+    turns.close()
 
 
 def _target_browser(scenario, *, write_target=True):
