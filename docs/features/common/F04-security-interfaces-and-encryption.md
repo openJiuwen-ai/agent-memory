@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-12-15 |
+| 日期 | 2026-12-16 |
 | 影响范围 | `jiuwen_memory/common/security/`、API PEP、各接入形态、存储加密及相关模块规约 |
 | 验证范围 | 安全契约、第三方替换、故障、生命周期及各接入面业务回归；见「验证要求」 |
 | 规范契约 | [S10 安全横切契约](../../specs/S10-security.md)、[S02 记忆接口层](../../specs/S02-memory-api.md)、[S07 公共组件层](../../specs/S07-common.md)、[S06 存储层](../../specs/S06-storage.md) |
@@ -602,7 +602,9 @@ Root API Key、主体 API Key 与 Encryption Root Key 必须用独立随机值�
 
 LocalKeyProvider 默认 create_key_file=false。缺少有效密钥源时启动拒绝，不静默生成
 无人管理的新根密钥；本地开发显式启用才创建。POSIX 文件收权到 0600；Windows 用
-DACL 去掉继承和无关显式授权，只保留服务账号。配置脱敏不改变实际业务配置值。
+DACL 去掉继承和无关显式授权，只保留服务账号。两次 `icacls` 调用均使用
+`CREATE_NO_WINDOW`，避免后台加载密钥时弹出控制台窗口；权限设置失败仍拒绝继续。
+配置脱敏不改变实际业务配置值。
 
 本地多代轮换在锁内读取同一代 KeyRef/根密钥快照，旧代保留在进程内；新随机根密钥
 不持久化。进程重启后轮换写出的新代密文可能不可读，因此不能把 local.rotate 宣称为

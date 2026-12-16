@@ -764,6 +764,7 @@ def _restrict_windows_acl(path: Path) -> None:
         text=True,
         encoding="locale",
         check=False,
+        creationflags=subprocess.CREATE_NO_WINDOW,
     )
     if result.returncode != 0:
         raise BackendError(f"failed to reset key file permissions: {path}")
@@ -779,6 +780,7 @@ def _restrict_windows_acl(path: Path) -> None:
         text=True,
         encoding="locale",
         check=False,
+        creationflags=subprocess.CREATE_NO_WINDOW,
     )
     if result.returncode != 0:
         raise BackendError(f"failed to set key file permissions: {path}")

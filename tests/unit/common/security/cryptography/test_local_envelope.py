@@ -7,6 +7,7 @@ import stat
 import struct
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -133,7 +134,14 @@ def test_windows_restrict_strips_preexisting_world_ace(tmp_path) -> None:
     _grant_everyone_read(key_file)
 
     provider = LocalKeyProvider(key_file=str(key_file), create_key_file=True)
-    provider.health()  # 触发 _load_or_create_root_key -> 文件已存在 -> _restrict_file_mode
+    with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+        provider.health()
+
+    assert run.call_count == 2
+    assert all(
+        call.kwargs["creationflags"] == subprocess.CREATE_NO_WINDOW
+        for call in run.call_args_list
+    )
 
     # 预置的 Everyone 显式 ACE 必须被清除，只留当前账号一条 (F) 且继承关闭。
     _assert_windows_private(key_file)
