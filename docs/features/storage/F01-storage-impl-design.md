@@ -29,7 +29,7 @@
 
 | 范式 | 工具 | 适用 | 语义 |
 |---|---|---|---|
-| **版本化定长命名空间** | `scope_namespace` / `scope_path_parts` / `scope_namespace_key`（段渲染底层是 `scope_segments`） | kv / es / vector / lock（`v2/` + 五段）；fs（`v2` 目录 + 带取值指纹的五段）；graph / fusion-graph（段长前缀拼接） | scope 折成 `org/space/user/agent/session` 定长五段（空维用 `_` 占位，`%`、`/`、`:` 可逆转义），再带版本分量拼进 key/路径/namespace；旧版本编码的键不读也不枚举，不同 scope 互不可见，**精确匹配**该 scope；ES 查询带 `scope_version`、Milvus 过滤带 `id like "v2/%"`，搜索与点读/删除同版本 |
+| **版本化定长命名空间** | `scope_namespace` / `scope_path_parts` / `scope_namespace_key`（段渲染底层是 `scope_segments`） | kv / es / vector / lock（`v2/` + 五段）；fs（`v2` 目录 + 带取值指纹的五段）；graph / fusion-graph（段长前缀拼接） | scope 折成 `org/space/user/agent/session` 定长五段（空维用 `_` 占位，`%`、`/`、`:` 可逆转义），再带版本分量拼进 key/路径/namespace；FS 目录名单段截到 ≤255 字节，ES 超长物理 `_id` 改存摘要（≤512 字节，逻辑 ID 从 `_source.logical_id` 取）；旧版本编码的键不读也不枚举，不同 scope 互不可见，**精确匹配**该 scope；ES 查询带 `scope_version`、Milvus 过滤带 `id like "v2/%"`，搜索与点读/删除同版本 |
 | **维度等值过滤** | `scope_dims(scope)` | vector / fulltext（检索型后端） | 对非空维度施加等值约束；`org` 非空时即便 `space==""` 也下推 `space == ""`，避免空 space 查询跨到其他 space |
 
 ---
@@ -92,7 +92,7 @@
 | target | 类 | 后端 | 必填参数 | 可选参数（默认） | 隔离 | 关键语义 |
 |---|---|---|---|---|---|---|
 | `memory` | `InMemoryFulltextStore` | 进程内词重叠计分 | — | 依赖 `tokenizer`（`dep`，缺省 `whitespace`） | scope 折五段命名空间键 | 分词复用注入的 `Tokenizer`（与构建侧同实例=同词表）；`score`=命中词数/文档词数模拟 BM25；降序 top-k |
-| `elasticsearch` | `ElasticsearchFulltextStore` | Elasticsearch（`elasticsearch-py` 8.x，配置工厂装配期预加载依赖，客户端惰性连接） | `hosts` | `index`(`agent_memory_fulltext`)/`username`+`password` 或 `api_key`/`text_field`(`text`)/`refresh`(`false`) | scope 落文档 `scope.{dim}` 嵌套 keyword，`term` 过滤非空维 | 首次连接 `_ensure_index`：`metadata.*` 字符串**动态映射为 keyword**（精确等值/集合/包含；text 分析器会拆词小写化导致匹配不上），数值/布尔动态推断支持 range；`insert`=bulk `create`（409→`ConflictError`），`update` 先 `mget(..., source=False)` 查缺→`NotFoundError` 再 bulk `index`，`delete`=bulk `delete` 按物理 `_id` 精确删（实时可见，scope 隔离由 `_doc_id` 五段编码保证）；`refresh: wait_for` 让写入对随后 search 立即可见；`search` 与 `recall` 共用索引实际 analyzer 分词、停用词过滤及 OR term + scope/filters 查询并按需裁剪 `_source`（`search` 仅拉 `logical_id`，`recall` 仅在请求 `metadata` 时加拉 `metadata` 并拍平嵌套命名空间，不回传正文），`score`=BM25 `_score` |
+| `elasticsearch` | `ElasticsearchFulltextStore` | Elasticsearch（`elasticsearch-py` 8.x，配置工厂装配期预加载依赖，客户端惰性连接） | `hosts` | `index`(`agent_memory_fulltext`)/`username`+`password` 或 `api_key`/`text_field`(`text`)/`refresh`(`false`) | scope 落文档 `scope.{dim}` 嵌套 keyword，`term` 过滤非空维 | 首次连接 `_ensure_index`：`metadata.*` 字符串**动态映射为 keyword**（精确等值/集合/包含；text 分析器会拆词小写化导致匹配不上），数值/布尔动态推断支持 range；`insert`=bulk `create`（409→`ConflictError`），`update` 先 `mget(..., source=False)` 查缺→`NotFoundError` 再 bulk `index`，`delete`=bulk `delete` 按物理 `_id` 精确删（实时可见，scope 隔离由 `_doc_id` 编码保证；完整物理 ID 超 512 字节时改用 `v2/h:<sha256>`，逻辑 ID 从 `_source.logical_id` 取）；`refresh: wait_for` 让写入对随后 search 立即可见；`search` 与 `recall` 共用索引实际 analyzer 分词、停用词过滤及 OR term + scope/filters 查询并按需裁剪 `_source`（`search` 仅拉 `logical_id`，`recall` 仅在请求 `metadata` 时加拉 `metadata` 并拍平嵌套命名空间，不回传正文），`score`=BM25 `_score` |
 
 #### openGauss BM25 全文后端（2026-11-19）
 

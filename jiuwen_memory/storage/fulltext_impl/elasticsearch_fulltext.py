@@ -16,6 +16,7 @@ CRUD，``search`` 走 ``match`` 关键词检索（BM25）。``scope`` 为方法�
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 from jiuwen_memory.common.errors import (
@@ -60,6 +61,10 @@ logger = get_logger(__name__)
 
 _RANGE_OPS = {FilterOp.GT: "gt", FilterOp.GTE: "gte", FilterOp.LT: "lt", FilterOp.LTE: "lte"}
 _METADATA_ARRAY_FIELDS = "metadata_array_fields"
+
+#: ES 对物理 ``_id`` 的硬上限（UTF-8 字节）。超长物理 ID 写入会被拒绝，重建索引不会放宽。
+_ES_DOC_ID_MAX_BYTES = 512
+_ES_DOC_ID_HASH_PREFIX = f"{SCOPE_NAMESPACE_VERSION}h:"
 
 
 #: ``record_ids_for_units`` 的分页大小与上限（不超过 ES 默认 max_result_window）。
@@ -135,7 +140,17 @@ class ElasticsearchFulltextStore(FulltextStore):
 
     @staticmethod
     def _doc_id(scope: Scope, logical_id: str) -> str:
-        return f"{scope_namespace(scope)}:{logical_id}"
+        """生成不超过 512 字节的物理 ``_id``；超长时改存全量 SHA-256 摘要。
+
+        scope 与逻辑 ID 的原始长度组合原本就可达 ES 上限，新编码再加 ``v2/:`` 前缀与
+        转义膨胀就会越界。摘要由完整原始 ID 计算，稳定且保持跨 scope 隔离；逻辑 ID 仍
+        由文档 ``_source.logical_id`` 给出，读取路径不得依赖从摘要反解。
+        """
+        raw = f"{scope_namespace(scope)}:{logical_id}"
+        encoded = raw.encode("utf-8", "surrogatepass")
+        if len(encoded) <= _ES_DOC_ID_MAX_BYTES:
+            return raw
+        return f"{_ES_DOC_ID_HASH_PREFIX}{hashlib.sha256(encoded).hexdigest()}"
 
     @staticmethod
     def _logical_id(doc_id: str) -> str:
@@ -248,14 +263,16 @@ class ElasticsearchFulltextStore(FulltextStore):
                     from_=offset,
                     size=page,
                     sort=["_doc"],
-                    source=["metadata.unit_id"],
+                    source=["metadata.unit_id", "logical_id"],
                 )
                 hits = resp.get("hits", {}).get("hits", [])
                 for hit in hits:
-                    metadata = (hit.get("_source") or {}).get("metadata") or {}
+                    src = hit.get("_source") or {}
+                    metadata = src.get("metadata") or {}
                     unit_id = metadata.get("unit_id")
                     if isinstance(unit_id, str):
-                        out.setdefault(unit_id, []).append(self._logical_id(hit["_id"]))
+                        logical_id = src.get("logical_id") or self._logical_id(hit["_id"])
+                        out.setdefault(unit_id, []).append(logical_id)
                 if len(hits) < page:
                     return out
                 offset += page

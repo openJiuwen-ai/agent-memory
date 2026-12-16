@@ -37,6 +37,9 @@ class _FakeIndices:
     def put_mapping(self, **kwargs) -> None:
         self.updated = kwargs
 
+    def refresh(self, *, index: str) -> None:
+        self.refreshed = index
+
     def analyze(self, **kwargs) -> dict:
         self.analyzed = kwargs
         return {"tokens": [{"token": token} for token in self.analyze_tokens]}
@@ -105,9 +108,16 @@ class _FakeClient:
             projected = dict(hit)
             raw_source = hit.get("_source")
             if isinstance(source_filter, list) and isinstance(raw_source, dict):
-                projected["_source"] = {
-                    key: value for key, value in raw_source.items() if key in source_filter
-                }
+                kept: dict = {}
+                for key in source_filter:
+                    if key in raw_source:
+                        kept[key] = raw_source[key]
+                        continue
+                    head, _, child = key.partition(".")
+                    nested = raw_source.get(head)
+                    if child and isinstance(nested, dict) and child in nested:
+                        kept.setdefault(head, {})[child] = nested[child]
+                projected["_source"] = kept
             elif source_filter is False:
                 projected.pop("_source", None)
             hits.append(projected)
@@ -394,6 +404,31 @@ def test_search_prunes_source_to_logical_id(monkeypatch: pytest.MonkeyPatch) -> 
     ]
     assert client.searches[0]["source"] == ["logical_id"]
     assert client.mget_calls == []
+
+
+def test_record_ids_for_units_uses_source_logical_id_for_hashed_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """超长物理 ID 改用摘要后无法反解，记录查找必须从 ``_source.logical_id`` 取逻辑 ID。"""
+    client = _FakeClient()
+    store = _store_with_fake_client(monkeypatch, client)
+    scope = Scope(org="a" * 495)
+    logical_id = "d" * 6
+    store.insert(
+        scope,
+        [Document(id=logical_id, text="coffee", metadata={"unit_id": "u1"})],
+    )
+    physical_id = next(iter(client.documents))
+    assert len(physical_id.encode("utf-8")) <= 512
+    client.search_hits = [
+        {
+            "_id": physical_id,
+            "_source": {"logical_id": logical_id, "metadata": {"unit_id": "u1"}},
+        }
+    ]
+
+    assert store.record_ids_for_units(scope, ["u1"]) == {"u1": [logical_id]}
+    assert client.searches[0]["source"] == ["metadata.unit_id", "logical_id"]
 
 
 def test_recall_with_metadata_prunes_source_and_flattens_metadata(

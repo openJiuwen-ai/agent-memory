@@ -319,6 +319,9 @@ SCOPE_NAMESPACE_VERSION = "v2/"
 _SCOPE_ESCAPES = str.maketrans({"%": "%25", "/": "%2F", ":": "%3A"})
 _SCOPE_ESCAPE_MAX_WIDTH = max(len(item) for item in _SCOPE_ESCAPES.values())
 _FINGERPRINT_LEN = 8
+# 常见文件系统（ext4/APFS/NTFS）单路径分量上限 255 字节；指纹后缀占 ``-`` + 8 位十六进制。
+_PATH_COMPONENT_MAX_BYTES = 255
+_PATH_PREFIX_MAX_BYTES = _PATH_COMPONENT_MAX_BYTES - 1 - _FINGERPRINT_LEN
 
 
 def _scope_segment(dim: str, value: str) -> str:
@@ -364,6 +367,14 @@ def scope_segments(scope: Scope) -> list[str]:
 
 def _scope_fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:_FINGERPRINT_LEN]
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """按 UTF-8 字节截断，不切断多字节字符。"""
+    raw = text.encode("utf-8", "surrogatepass")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", "ignore")
 
 
 def scope_namespace(scope: Scope) -> str:
@@ -413,12 +424,15 @@ def scope_path_parts(scope: Scope) -> tuple[str, ...]:
 
     大小写不敏感的文件系统（Windows / macOS 默认）会把 ``Acme`` 与 ``acme`` 折成同一
     目录，段校验管不到这一点；段尾指纹是原始取值的 sha256 前缀，让两者在文件系统的
-    比较规则下仍互不相同（Unicode 归一折叠同理）。
+    比较规则下仍互不相同（Unicode 归一折叠同理）。转义后的段先按 UTF-8 字节截到
+    246 字节再拼指纹，保证整个目录名不超过 255 字节的单分量上限；被截断的值仍由完整
+    原值的指纹区分，只是目录名不再能完整解码回原值。
     """
     parts = [SCOPE_NAMESPACE_VERSION.removesuffix("/")]  # 目录分量不能含路径分隔符
     for dim in SCOPE_DIMS:
         value = getattr(scope, dim)
-        parts.append(f"{_scope_segment(dim, value)}-{_scope_fingerprint(value or '')}")
+        segment = _truncate_utf8(_scope_segment(dim, value), _PATH_PREFIX_MAX_BYTES)
+        parts.append(f"{segment}-{_scope_fingerprint(value or '')}")
     return tuple(parts)
 
 

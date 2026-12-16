@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from io import BytesIO
 from unittest.mock import Mock, PropertyMock, patch
 
@@ -197,6 +198,23 @@ def test_physical_ids_round_trip_back_to_the_logical_id() -> None:
     assert getattr(milvus_vector, "_logical_id")(milvus_id) == logical_id
 
 
+def test_es_doc_id_stays_within_the_512_byte_limit() -> None:
+    """旧编码 510 字节的物理 ID 加版本前缀会超过 ES ``_id`` 512 字节上限。"""
+    scope = Scope(org="a" * 495)
+    logical_id = "d" * 6
+    legacy = ":".join((*scope_segments(scope), logical_id))
+    assert len(legacy.encode("utf-8")) == 510
+
+    doc_id = getattr(ElasticsearchFulltextStore, "_doc_id")(scope, logical_id)
+
+    assert len(doc_id.encode("utf-8")) <= 512
+    assert doc_id != f"{scope_namespace(scope)}:{logical_id}"
+    assert doc_id == getattr(ElasticsearchFulltextStore, "_doc_id")(scope, logical_id)
+    assert doc_id != getattr(ElasticsearchFulltextStore, "_doc_id")(
+        Scope(org="a" * 494 + "b"), logical_id
+    )
+
+
 def test_milvus_primary_key_budget_covers_escaped_max_length() -> None:
     """建表上限必须容纳版本前缀、五段最坏转义与满长逻辑 ID，旧预算不够。"""
     scope_len, id_len = 8, 16
@@ -247,6 +265,22 @@ def test_scope_path_parts_stay_distinct_under_case_insensitive_comparison() -> N
     upper = [part.casefold() for part in scope_path_parts(Scope(org="Acme"))]
     lower = [part.casefold() for part in scope_path_parts(Scope(org="acme"))]
     assert upper != lower
+
+
+def test_scope_path_parts_fit_filesystem_component_limit(tmp_path) -> None:
+    """250 字节 ASCII 段加 9 字节指纹会超过 255 字节目录名上限，必须截断前缀。"""
+    long_value = "a" * 250
+    scope = Scope(org=long_value)
+    assert all(len(part.encode("utf-8")) <= 255 for part in scope_path_parts(scope))
+    assert scope_path_parts(scope) != scope_path_parts(Scope(org=long_value[:-1] + "b"))
+    multibyte = Scope(org="界" * 100)
+    assert all(len(part.encode("utf-8")) <= 255 for part in scope_path_parts(multibyte))
+
+    if os.name != "nt":  # Windows 另有 MAX_PATH 总长限制，组件上限由上面的字节断言覆盖
+        store = LocalFSStore(root=str(tmp_path / "memfs"))
+        store.insert(scope, "asset", BytesIO(b"long"))
+        with store.get(scope, "asset") as fh:
+            assert fh.read() == b"long"
 
 
 def test_local_fs_never_reads_data_written_under_the_old_namespace(tmp_path) -> None:
