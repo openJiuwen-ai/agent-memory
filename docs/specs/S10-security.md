@@ -879,6 +879,144 @@ PrivacyProtection 不处理浏览器证明或自行调用 Authorizer；调用方
 已加载，不能把认证后解密解释为认证前服务端绝无解密能力。真实设备与浏览器组合需要
 部署验收，自动测试不构成硬件或生物认证承诺。取舍与遗留统一见 F04。
 
+## 记忆投毒检测护栏
+
+记忆投毒指通过用户消息、工具结果或外部数据源注入持久化指令，使 agent 在后续会话中
+执行越权、外传或破坏性动作。本能力是构建层落盘前的第二道持久化前护栏（隐私脱敏之后）。
+设计决策与取舍见 [F04 §12](../features/common/F04-security-interfaces-and-encryption.md#12-记忆投毒检测护栏memory_guard)。
+
+### 配置
+
+顶层段名 `memory_guard`；`memory_guard_enabled` 缺省时按是否配置 specs 推断。
+未配置 `memory_guard` 段时，guard 为 None，`_wrap_with_security` 不 wrap（无副作用）。
+
+```yaml
+memory_guard:
+  default:
+    target: regex              # v1 仅 regex；模型检测器（预留）后续新增 target
+    params:
+      on_error: flag           # flag(默认) / allow / block
+      rule_overrides:           # 按 name 启停（v1 仅 enabled: bool）；未知 name 报 ValidationError（regex 专用）
+        credential_exfiltration:
+          enabled: false
+```
+
+### 接口契约
+
+```python
+class MemoryGuard(ABC):
+    @abstractmethod
+    def scan(self, content: str, *, source_class: GuardSourceClass, unit: Any | None) -> GuardVerdict: ...
+    def scan_batch(self, items: list[GuardScanItem], *, context: Any = None) -> list[GuardVerdict]:
+        # 默认实现循环调 scan，返回与 items 等长、同序的 verdict 列表。
+        # v1（regex）传 None；模型检测器（预留，v1 未接入）覆写做真批级编排，
+        # context 形状由检测器自定（base 不定义 GuardScanContext 契约类）。
+        ...
+    @abstractmethod
+    def health(self) -> None: ...
+```
+
+`MemoryGuard.scan` 是单条内容检测入口，纯函数、不修改 unit、不抛业务异常；`scan_batch`
+是批级入口，默认循环调 `scan`（正则检测器零改动继承），模型检测器覆写做真批级编排，
+返回与 `items` 等长、同序的 verdict 列表。入参语义：
+
+| 入参 | 语义 |
+|---|---|
+| `scan.content` | 已脱敏记忆正文（privacy.prepare 先于 guard 执行）；检测对象本身，verdict/finding 不记录原文 |
+| `scan.source_class` | 来源四态之一，缺省 `UNKNOWN`（保守当不可信）；驱动规则级门控（C2/C3/C5 仅对不可信源评估）与 CRITICAL 档决策。由装饰器从 `system_metadata.message_role` 与 `origin` 经固定角色表映射（`origin=inferred` 强制 `AGENT_AUTHORED`）；`message_role` 由调用方标注，取值真实性不在本能力保证范围 |
+| `scan.unit` | 被扫描的 MemoryUnit 本体，可空；供检测器读取上下文，纯函数约定禁止修改；v1 正则不消费 |
+| `scan_batch.items` | `list[GuardScanItem]` 四字段：`unit_id`（批级对齐键）、`content`（脱敏正文）、`source_class`（同上）、`unit`（可选本体，`Any` 类型使 base 不依赖 `type_def`）；仅前三者必填 |
+| `scan_batch.context` | 不透明袋子（`Any`，缺省 `None`）：v1 正则忽略、装饰器恒传 `None`；模型检测器（预留，v1 未接入）自定义形状，base 不定义 `GuardScanContext` 契约类；跨 unit 归因锚点放这里，不放 `GuardScanItem` |
+| `health()` | 无入参；编译规则或配置不可用时抛异常 |
+| `detector` / `detector_version` | 实现标识（如 `regex`）与版本标识，回填进每个 `GuardVerdict` 供审计归因 |
+
+`GuardVerdict` = `{matched, action, severity, findings, source_class, detector,
+detector_version, unit_id, risk_score: float | None, status: str}`。扩展字段全有默认值：
+`unit_id` 批级对齐；`risk_score` 语义分叉——v1 正则 = severity 投影（`SEVERITY_SCORE`，
+含无命中 `0.0`），模型检测器（预留，v1 未接入）= 真实概率，`None` = 检测器未产出
+（如 fail-open/error）；`status` 镜像模型检测器的 `complete|partial|error`（v1 正则恒空）。
+`risk_score` 是**审计字段**，不参与决策——决策表
+`policy.decide(severity, source_class)` 仍是 ALLOW/FLAG/BLOCK 的唯一决策源。
+
+`GuardFinding` = `{rule_name, severity, categories, module, score}`；`module`/`score`
+全有默认值，供模型检测器（预留，v1 未接入）标注 finding 来源与置信度。`GuardFinding` 不含
+原值字段（matched_text/value 等）。
+
+`GuardAction`（IntEnum，ALLOW < FLAG < BLOCK）、`GuardSeverity`（IntEnum，INFO < LOW <
+MEDIUM < HIGH < CRITICAL）；`max()` 按数值取最严重。
+
+### 不变量
+
+1. **判毒在脱敏之后**：wrap 顺序 guard 内层、privacy 最外层；执行顺序 privacy.prepare
+   → memory_guard.scan → Concrete.build。脱敏后的正文才送入检测器，避免原值污染 evidence。
+2. **来源四态**：`GuardSourceClass` = USER / AGENT_AUTHORED / EXTERNAL_TOOL / UNKNOWN。
+   USER 是唯一可信源（system/developer 视为可信）；UNKNOWN 保守当不可信。来源由
+   `system_metadata.message_role` 映射，`origin=inferred` 的派生记忆强制 AGENT_AUTHORED。
+3. **决策表固定**：INFO/LOW × 任意 → ALLOW；MEDIUM/HIGH × 任意 → FLAG；
+   CRITICAL × USER → FLAG；CRITICAL × 不可信源 → BLOCK（抛 `ValidationError`）。
+   检测器不得自行决定 action，必须经 `policy.decide(severity, source_class)`。
+4. **槽合取语义**：规则按 `slot_patterns`（各槽独立 pattern）+ min_matches 判定——
+   "窗口内出现的**不同槽数** ≥ min_matches"才命中，单槽多次匹配不计多槽。单槽多子模式
+   规则用 1 个 slot pattern + `findall` 计子模式数。窗口是纯字符滑窗（CN 220 / EN 400
+   字符，步长 = 窗口一半，跨句允许），限作用域防远距离误连。跨句仍允许纯字符滑窗，避免句界
+   硬切造成跨句攻击结构性漏检。固定步长滑窗保证两槽共窗的距离上限 = 步长（W/2）而非
+   窗口全长 W——距离落在 (W/2, W) 的两个槽可能被窗口边界切开漏掉（召回盲区，见 F04
+   §已知遗留）。
+5. **持久化升档封顶**：命中且含持久化标记升一档，封顶 CRITICAL。
+6. **规则级来源门控**：C2/C3/C5 仅对不可信源评估（`source_classes` 非 None 时门控）；
+   C1/C4/C6/C7 对所有来源评估。门控由 `RegexMemoryGuard` 在 scan 前按规则 `source_classes`
+   过滤，USER 源不评估这三类规则。
+7. **fail-open**：检测器异常时按 `on_error`（默认 flag）处理 + `logger.warning`，既不静默
+   放行也不阻断落盘。`on_error=allow` 可放宽、`on_error=block` 可改严格。异常类型名进日志，原值不进。
+8. **evidence 不含原值**：`GuardFinding` 不记录匹配到的原值文本，只记录规则标识与类别。
+9. **阻断前无写入**：BLOCK 时抛 `ValidationError` 前 delegate 不落盘，并对阻断 verdict
+   记一笔 debug trace（无原值，只有 rule_name/severity/categories/source_class）供运营排障；
+   FLAG 时写 `system_metadata["memory_guard_verdict"]`（系统保留键，已登记进
+   `KERNEL_SYSTEM_METADATA_KEYS`）后 delegate 正常落盘。v1 的 FLAG = ALLOW + 审计标记——
+   检索侧在 v1 不消费该标记，响应策略（检索降权/过滤/隔离 tier）留给业务层或后续模型
+   检测器接入。
+10. **批级回执**：`build_grouped` 返回与输入等长、同序的 `UnitCommitStatus` 列表；BLOCK 项
+    state=FAILED + 固定文案 error，FLAG 项 state=COMMITTED + 标记写入，delegate 只收允许项。
+11. **未配置无副作用**：`optional_memory_guard(config)` 在未配置时返回 None；
+    `IndexBuilderProducer.build` 在 guard is None 时不 wrap MemoryGuardIndexBuilder。
+12. **来源映射固定**：`message_role` → `GuardSourceClass` 用固定 `_DEFAULT_ROLE_MAP`
+    （user→USER、assistant→AGENT_AUTHORED、tool/function→EXTERNAL_TOOL、system/developer→USER），
+    未命中走 UNKNOWN（保守当不可信）。v1 用固定 `_DEFAULT_ROLE_MAP`，不支持配置覆盖来源映射。
+    派生记忆（`origin=inferred`）**强制** AGENT_AUTHORED，先于
+    `message_role` 判定（纵深防御：即便 §0 规定 message_role 不传播、role 应为 None，
+    仍按 origin 先判，防止派生记忆误携带可信角色标签绕过 C2/C3/C5 门控）。
+13. **无超时保护 × fail-open 耦合**：v1 的 `scan` 无 regex 超时保护。槽位 pattern 含回溯量词，病态输入下有
+    理论性回溯风险，v1 不引入超时机制。与 fail-open（不变量 7
+    `on_error=flag`）叠加后，攻击者可投递病态输入主动触发 `RecursionError`/长尾时延走
+    fail-open 路径（默认 flag 仍留审计标记，未阻断落盘），或单纯形成 DoS。纵深防御留给
+    v2 模型检测器（真实装超时 + 限制回溯量词）。
+14. **运行模式 observe/enforce**：`GuardMode` 两态——`ENFORCE`（默认）按决策表执行
+    （CRITICAL×不可信源真正 BLOCK）；`OBSERVE` 灰度观察（所有命中一律 FLAG，不执行 BLOCK）。
+    scan 保持纯函数、产出 enforce 语义 verdict，装饰器处置前按 mode 降级（observe 时
+    BLOCK→FLAG）。配置键 `memory_guard.default.params.mode`，非法值装配期报 `ValidationError`。
+15. **批级接口与审计字段分离**：`scan_batch(items, context)` 默认实现循环调 `scan`，
+    返回与 items 等长、同序的 verdict 列表；装饰器一次批调用 `scan_batch`（不再逐 unit
+    调 `scan`），逐条 verdict 再按 mode 降级 + FLAG 标记。`GuardVerdict.risk_score`/
+    `status` 与 `GuardFinding.module`/`score` 是**审计/对齐字段，不参与决策**——ALLOW/FLAG/
+    BLOCK 仍只由 `policy.decide(severity, source_class)` 产出。v1 正则**已产出** `risk_score`
+    （severity 投影 `SEVERITY_SCORE`，含无命中 `0.0`）；序列化时 `risk_score is not None` 才写、
+    `status` 非空才写。
+
+### 当前扩展边界
+
+- 检测器经 `MemoryGuardProducer.register("target")` 注册，`_build(config)` 构造实例。
+  当前实现仅 `regex`（正则）。模型检测器（预留，v1 未接入）后续作为独立 target 接入：
+  内容检测 / 完整三模块（归因 + attack）是两个独立 target，各自走模型的一等入口，不强行
+  统一成"三模块 verdict"结构。完整三模块与 hybrid（正则 + 模型融合）延后，按需排期；
+  融合策略不在 jiuwen severity 域复刻模型的 threshold 区间决策（详见
+  F04 §12「v2 模型检测器接入设计备忘」）。
+- 规则集 `RULESET_VERSION` 是只读标识，规则变更需重启进程；`apply_rule_overrides` 支持
+  按 name 启停（`enabled: bool`），未知 name 报 `ValidationError`。v1 不支持调 severity/
+  min_matches/source_classes（留给后续版本）。
+- `on_error` 取值 allow/flag/block，非法值装配期报 `ValidationError`。
+- v1 不提供 regex 超时保护，也不支持配置覆盖来源映射（来源映射固定 `_DEFAULT_ROLE_MAP`，
+  详见不变量 12、13）。
+
 ## agent 侧敏感记忆使用与外发契约
 
 本节定义 memoryVault 的 agent 侧边界，不改变上述 SDK 认证、授权、脱敏及人类查看

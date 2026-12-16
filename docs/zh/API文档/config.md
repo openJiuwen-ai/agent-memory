@@ -510,6 +510,30 @@ TODO，不能用作生效保障。私有状态路径、控制元数据和备份�
 真实设备和浏览器组合需要联调。参数默认值见 [S08](../../specs/S08-config.md#隐私配置)，
 完整协议与信任边界见 [S10](../../specs/S10-security.md#隐私保护与用户访问控制)。
 
+### 4.6 记忆投毒检测
+
+投毒检测护栏在隐私脱敏之后、落盘之前扫描记忆正文，按严重度与来源可信度决定放行、
+标记或阻断，防止注入的持久化指令随记忆落盘。它与 4.5 节的隐私保护独立配置、独立
+开关：隐私控制内容里保留什么，投毒检测控制投毒内容能否落盘。
+
+`globals.memory_guard_enabled` 控制启停，缺省按是否配置 `memory_guard` 段推断。
+`memory_guard.default.target` v1 仅支持 `regex`（正则检测器，纯标准库实现、无额外
+依赖），模型检测器为预留接口。`params.mode` 选 `enforce`（默认，真阻断）或
+`observe`（灰度观察，阻断降级为标记，用于上线前评估误报影响）；`params.on_error`
+控制检测器异常处置（`flag` 默认 / `allow` / `block`）；`params.rule_overrides` 按
+规则名启停规则，v1 每条仅接受 `enabled: bool`，如
+`{credential_exfiltration: {enabled: false}}`；未知规则名装配期拒绝，完整规则名
+清单见 [S08](../../specs/S08-config.md#记忆投毒检测配置)。
+
+1. 将 [memory_guard.yml](../../../examples/security/memory_guard.yml) 叠加到现有
+   `memory_api` 配置，无需模型、数据库或额外依赖。
+2. 写入含投毒特征的内容验证阻断：阻断时整批不落盘、可安全重试；标记条目正常落盘并
+   携带 `system_metadata["memory_guard_verdict"]` 审计标记（检索侧 v1 不消费）。
+3. 首次启用建议先 `observe` 灰度评估误报，再切回 `enforce`。
+
+参数默认值见 [S08](../../specs/S08-config.md#记忆投毒检测配置)，协议与决策表见
+[S10](../../specs/S10-security.md#记忆投毒检测护栏)。
+
 ## 5. 具名实例结构
 
 ### 5.1 完整形式
