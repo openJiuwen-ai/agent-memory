@@ -1683,6 +1683,9 @@ async function agentConnectionsUseConsentAndInstanceTargets() {
   await page.run('loadAgents()');
   assert.match(page.get('agent-message').textContent, /timed out/);
   assert.match(page.get('agent-message').textContent, /same name/);
+  state.issues = ['kept_modified_skill'];
+  await page.run('loadAgents()');
+  assert.equal(page.get('agent-message').textContent, 'Connected to Hermes; your modified skill was preserved.');
   state.issues = [];
   assert.match(grid.textContent, /WorkBuddyNot found/);
   assert.doesNotMatch(grid.textContent, /MCP|Hook|automatic recall/i);
