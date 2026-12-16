@@ -25,7 +25,7 @@ from jiuwen_memory_adapter.jiuwenswarm.security_install import (
 _GET = "plugin.memoryvault.get"
 _SET = "plugin.memoryvault.set"
 _SET_POLICY = "plugin.memoryvault.policy.set"
-_SET_CREDENTIAL_WRITE = "plugin.memoryvault.credential_write_compatibility.set"
+
 
 
 def _same_origin(ws, configured):
@@ -129,8 +129,9 @@ class MemoryVaultApplication(ApplicationPluginExtension):
                         )
                         result["memory_write_redaction"] = {
                             "configured": configured,
-                            # A live Worker only publishes after opening the privacy-enabled SDK.
-                            "effective": True if result["configuration"] is not None else None,
+                            # A healthy read Worker does not prove which configuration the
+                            # independent native writer loaded.
+                            "effective": None,
                         }
                         await channel.send_response(ws, req_id, ok=True, payload=result)
                         return
@@ -151,11 +152,6 @@ class MemoryVaultApplication(ApplicationPluginExtension):
         channel.register_method(
             _SET_POLICY, handler(SwarmProtectionStore.set_policy, "policy"), local_only=True,
         )
-        channel.register_method(
-            _SET_CREDENTIAL_WRITE,
-            handler(SwarmProtectionStore.set_credential_write_compatibility),
-            local_only=True,
-        )
 
 
 class MemoryVaultWorker(ApplicationPluginExtension):
@@ -168,19 +164,11 @@ class MemoryVaultWorker(ApplicationPluginExtension):
             guard_unavailable_worker,
             start_installed_worker,
         )
-        from jiuwen_memory_adapter.jiuwenswarm.security_write import (
-            install_swarm_sdk_write_compatibility,
-        )
-
         infra = swarm_infra_dir()
         state_path = infra / "memoryvault" / "control.sqlite3"
         async with AsyncExitStack() as stack:
             try:
                 settings = read_installation(infra)
-                store = await asyncio.to_thread(SwarmProtectionStore, state_path)
-                compatibility = await asyncio.to_thread(store.credential_write_compatibility)
-                if compatibility["enabled"]:
-                    stack.callback(install_swarm_sdk_write_compatibility())
                 stack.push_async_callback(await start_installed_worker(settings))
             except Exception as exc:
                 reason = (

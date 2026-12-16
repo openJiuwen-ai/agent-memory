@@ -80,6 +80,10 @@ find 上下文参数成对校验，语义候选不代表选定任务或拥有来
 
 ### 隐私与用户访问控制能力
 
+`render_agent` 按已授权片段等级及 `reveal` 决定还原范围，校验已存清单、版本及正文摘要。
+`credential_fields` 只为已授权执行器核验并提取指定凭据和可选邮箱。默认实现拒绝还原。
+人类的一次性快照与 Agent 专用读取不共享认证状态。
+
 `security/privacy/base.py` 定义独立的 PrivacyProtection/PrivacyProducer；
 `privacy/privacy_impl/` 按规则目录、静态分类、等级体系和写入决策分层；
 `regex.py` 承担现有保护边界的适配、内存不透明引用暂存及关联校验。服务端生成

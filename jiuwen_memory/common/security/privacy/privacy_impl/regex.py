@@ -13,8 +13,8 @@ import json
 import secrets
 import threading
 import time
-from collections.abc import Callable
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -66,6 +66,22 @@ _RESERVED = {LEVEL_KEY, REVISION_KEY, MESSAGE_REVISION_KEY, RULES_KEY, CATEGORIE
 _MATCH_BUDGET: ContextVar[tuple[object, float] | None] = ContextVar(
     "privacy_match_budget", default=None
 )
+
+
+@dataclass(frozen=True)
+class _StagedFragment:
+    created: float
+    reference: FragmentReference
+    owner: str
+    credential: bool = False
+
+
+@dataclass
+class _FragmentIndex:
+    """One lazy lookup per snapshot. Restrictions never grant token ownership."""
+
+    known: set[str] | None = None
+    restricted: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -145,6 +161,13 @@ def _digest(unit: MemoryUnit) -> str:
     return hashlib.sha256(_json(values).encode()).hexdigest()
 
 
+def _decode_manifest(snapshot: PrivacySnapshot) -> dict:
+    manifest = json.loads(snapshot.value)
+    if manifest["digest"] != snapshot.digest:
+        raise ValidationError("privacy reference manifest mismatch")
+    return manifest
+
+
 class RegexPrivacy(PrivacyProtection):
     @contextmanager
     def _matching_scope(self):
@@ -173,7 +196,9 @@ class RegexPrivacy(PrivacyProtection):
         staging_ttl: int = 300,
         staging_limit: int = 10000,
         regex_timeout: float = 2.0,
+        document_video: bool = False,
     ) -> None:
+        self._document_video = document_video
         try:
             import regex as bounded_regex
         except ImportError as exc:
@@ -210,7 +235,7 @@ class RegexPrivacy(PrivacyProtection):
                 self._store.close()
             raise
         self._ttl, self._limit = staging_ttl, staging_limit
-        self._pending: dict[tuple[str, str], tuple[float, FragmentReference, str]] = {}
+        self._pending: dict[tuple[str, str], _StagedFragment] = {}
         self._disclosures = DisclosureSnapshots()
         self._lock = threading.RLock()
 
@@ -259,7 +284,8 @@ class RegexPrivacy(PrivacyProtection):
         self._store.health()
 
     def _matches(
-        self, text: str, *, evidence: dict[str, set[str]] | None = None
+        self, text: str, *, evidence: dict[str, set[str]] | None = None,
+        credential_spans: set[tuple[int, int]] | None = None,
     ) -> list[tuple[int, int, str]]:
         budget = _MATCH_BUDGET.get()
         deadline = (budget[1] if budget and budget[0] is self
@@ -272,7 +298,19 @@ class RegexPrivacy(PrivacyProtection):
         if evidence is not None:
             evidence[RULES_KEY].update(mark.matched_rules)
             evidence[CATEGORIES_KEY].update(mark.categories)
-        return [(hit.start, hit.end, hit.level) for hit in self._classifier.merge(hits)]
+        merged = self._classifier.merge(hits)
+        if credential_spans is not None:
+            credential_spans.update(
+                (hit.start, hit.end) for hit in merged
+                if any(c.startswith("credential.") for c in hit.categories)
+            )
+            # Keep account emails paired with credentials in the same protected text
+            # out of ordinary S2 projections, including copies in summaries.
+            if credential_spans:
+                credential_spans.update(
+                    (hit.start, hit.end) for hit in merged if "pii.email" in hit.categories
+                )
+        return [(hit.start, hit.end, hit.level) for hit in merged]
 
     def _mask(
         self, text: str, scope: Scope | None, detected: set[str], owner: str = "", label: str = "",
@@ -283,10 +321,11 @@ class RegexPrivacy(PrivacyProtection):
             raise ValidationError("malformed privacy placeholder")
         offset = len(label) + 1 if label else 0
         labeled = label + "=" + text if label else text
+        credentials = set()
+        spans = self._matches(labeled, evidence=evidence, credential_spans=credentials)
         matches = [
             (max(0, start - offset), end - offset, level)
-            for start, end, level in self._matches(labeled, evidence=evidence)
-            if end > offset
+            for start, end, level in spans if end > offset
         ]
         plain_matches = set(self._matches(text, evidence=evidence)) if label else set()
         if label and any(match not in plain_matches for match in matches):
@@ -311,7 +350,7 @@ class RegexPrivacy(PrivacyProtection):
                     self._pending = {
                         key: value
                         for key, value in self._pending.items()
-                        if now - value[0] <= self._ttl
+                        if now - value.created <= self._ttl
                     }
                     if len(self._pending) >= self._limit:
                         raise ValidationError("privacy staging capacity exceeded")
@@ -322,7 +361,10 @@ class RegexPrivacy(PrivacyProtection):
                             raise ValidationError("privacy staging operation is closed")
                         captured.tokens.add((namespace, token))
                         captured = captured.parent
-                    self._pending[(namespace, token)] = (now, fragment, owner)
+                    self._pending[(namespace, token)] = _StagedFragment(
+                        now, fragment, owner,
+                        credential=bool(credentials) if label else (start, end) in credentials,
+                    )
                 result.append(token)
             cursor = end
         result.append(text[cursor:])
@@ -415,9 +457,13 @@ class RegexPrivacy(PrivacyProtection):
 
     def prepare(self, unit: MemoryUnit) -> None:
         with self._matching_scope():
-            if unit.assets or any(
+            video_only = bool(unit.segments) and all(
+                segment.source == Modality.VIDEO for segment in unit.segments
+            )
+            video = video_only and self._document_video
+            if not video and (unit.assets or any(
                 segment.source not in {Modality.TEXT, Modality.CODE} for segment in unit.segments
-            ):
+            )):
                 raise ValidationError("privacy currently supports TEXT/CODE without assets")
             before_texts = _json(_texts(unit))
             detected: set[str] = set()
@@ -430,7 +476,16 @@ class RegexPrivacy(PrivacyProtection):
                 return self._mask(text, unit.scope, detected, unit.id, label, evidence)
 
             for segment in unit.segments:
-                segment.content = protect(segment.content)
+                if video and segment.content.lstrip().startswith("{"):
+                    # The raw video envelope is JSON. Preserve its structure and numeric times.
+                    try:
+                        data = json.loads(segment.content)
+                    except json.JSONDecodeError:
+                        segment.content = protect(segment.content)
+                    else:
+                        segment.content = _json(_walk(data, protect))
+                else:
+                    segment.content = protect(segment.content)
             unit.layers.l0, unit.layers.l1 = protect(unit.layers.l0), protect(unit.layers.l1)
             unit.tags = _walk(unit.tags, protect)
             unit.entities = _walk(unit.entities, protect)
@@ -454,26 +509,38 @@ class RegexPrivacy(PrivacyProtection):
             # Index-only builders must reject foreign references too, without
             # publishing a manifest or replacing a truth snapshot.
             with self._lock:
-                references = {}
+                references = _FragmentIndex()
                 for token in {match.group() for match in TOKEN.finditer(_json(_texts(unit)))}:
                     self._fragment(unit, token, references)
 
-    def _fragment(self, unit: MemoryUnit, token: str, references: dict) -> FragmentReference:
-        namespace = _scope(unit.scope)
+    def _restricted_tokens(self, scope: Scope, manifest: dict) -> set[str]:
+        if "credentials" in manifest:
+            return set(manifest["credentials"])
+        # Older stores did not distinguish an account paired with a credential.
+        # Carry that uncertainty forward only on the inherited tokens, never on
+        # new text or independently classified records.
+        tokens = manifest["tokens"]
+        if any(self._store.reference(scope, token).level == "S3" for token in tokens):
+            return set(tokens)
+        return set(manifest.get("unconfirmed_sources", ()))
+
+    def _fragment(
+        self, unit: MemoryUnit, token: str, index: _FragmentIndex,
+    ) -> FragmentReference:
         owners = {unit.id, unit.source_ref, unit.supersedes, *unit.provenance} - {""}
-        staged = self._pending.get((namespace, token))
-        if staged and time.monotonic() - staged[0] <= self._ttl and staged[2] in owners:
-            return staged[1]
-        sources = [prefix + "/" + uid for uid in owners for prefix in ("memory", "message")]
-        if "tokens" not in references:
-            references["tokens"] = set()
-            for snapshot in self._store.search(unit.scope, sources):
-                # Manifest reads authenticate metadata, never sensitive fragment values.
-                manifest = json.loads(snapshot.value)
-                if manifest["digest"] != snapshot.digest:
-                    raise ValidationError("privacy reference manifest mismatch")
-                references["tokens"].update(manifest["tokens"])
-        if token in references["tokens"]:
+        staged = self._pending.get((_scope(unit.scope), token))
+        if staged and time.monotonic() - staged.created <= self._ttl and staged.owner in owners:
+            if staged.credential:
+                index.restricted.add(token)
+            return staged.reference
+        if index.known is None:
+            index.known = set()
+            keys = [prefix + "/" + uid for uid in owners for prefix in ("memory", "message")]
+            for row in self._store.search(unit.scope, keys):
+                manifest = _decode_manifest(row)
+                index.known.update(manifest["tokens"])
+                index.restricted.update(self._restricted_tokens(unit.scope, manifest))
+        if token in index.known:
             try:
                 return self._store.reference(unit.scope, token)
             except NotFoundError:
@@ -489,14 +556,18 @@ class RegexPrivacy(PrivacyProtection):
         with self._lock:
             now = time.monotonic()
             pending = {
-                key: value for key, value in self._pending.items() if now - value[0] <= self._ttl
+                key: value
+                for key, value in self._pending.items()
+                if now - value.created <= self._ttl
             }
             if len(pending) + len(tokens) > self._limit:
                 raise ValidationError("privacy staging capacity exceeded")
-            references = {}
+            references = _FragmentIndex()
             fragments = [(token, self._fragment(unit, token, references)) for token in tokens]
             for token, fragment in fragments:
-                pending[(_scope(target), token)] = (now, fragment, unit.id)
+                pending[(_scope(target), token)] = _StagedFragment(
+                    now, fragment, unit.id, credential=token in references.restricted,
+                )
                 captured = _STAGING.get()
                 while captured is not None and captured.provider is self:
                     if captured.closed:
@@ -536,9 +607,7 @@ class RegexPrivacy(PrivacyProtection):
             except NotFoundError:
                 existing = None
             if existing and existing.digest == digest:
-                authenticated = json.loads(existing.value)
-                if authenticated["digest"] != digest:
-                    raise ValidationError("privacy reference manifest mismatch")
+                authenticated = _decode_manifest(existing)
                 if authenticated["tokens"] == tokens:
                     key = REVISION_KEY if channel == "memory" else MESSAGE_REVISION_KEY
                     unit.system_metadata[key] = existing.revision
@@ -547,7 +616,7 @@ class RegexPrivacy(PrivacyProtection):
                         levels | {unit.system_metadata[LEVEL_KEY]}
                     )
                     return
-            references = {}
+            references = _FragmentIndex()
             fragments = {token: self._fragment(unit, token, references) for token in tokens}
             positions = {token: [] for token in tokens}
             for index, segment in enumerate(unit.segments):
@@ -559,9 +628,15 @@ class RegexPrivacy(PrivacyProtection):
                             "end": match.end(),
                         }
                     )
+            # Bind restrictions to the protected token itself. A future read never
+            # needs to find a deleted parent or enumerate unrelated credentials.
+            restricted = sorted(references.restricted.intersection(tokens))
             manifest = PrivacySnapshot(
                 record_id, revision, digest,
-                _json({"tokens": tokens, "digest": digest, "segments": positions}).encode(),
+                _json({
+                    "tokens": tokens, "digest": digest, "segments": positions,
+                    "credentials": restricted,
+                }).encode(),
             )
             if existing is None:
                 self._store.insert(unit.scope, manifest, fragments)
@@ -601,6 +676,13 @@ class RegexPrivacy(PrivacyProtection):
                 return
             if snapshot.digest == _digest(unit):
                 unit.system_metadata[REVISION_KEY] = snapshot.revision
+                if LEVEL_KEY not in unit.system_metadata:
+                    # File-backed artifacts retain their manifest outside the Markdown.
+                    levels = {
+                        self._store.reference(unit.scope, token).level
+                        for token in self._manifest(unit)["tokens"]
+                    }
+                    unit.system_metadata[LEVEL_KEY] = self._strongest(levels)
 
     def write(
         self,
@@ -610,6 +692,28 @@ class RegexPrivacy(PrivacyProtection):
         *,
         channel: str = "memory",
     ) -> None:
+        with self._writing(unit, read, channel=channel):
+            commit(unit)
+
+    def write_batch(
+        self,
+        units: list[MemoryUnit],
+        commit: Callable[[], None],
+        read: Callable[[MemoryUnit], MemoryUnit | None],
+    ) -> None:
+        with ExitStack() as pending:
+            for unit in units:
+                pending.enter_context(self._writing(unit, lambda unit=unit: read(unit)))
+            commit()
+
+    @contextmanager
+    def _writing(
+        self,
+        unit: MemoryUnit,
+        read: Callable[[], MemoryUnit | None],
+        *,
+        channel: str = "memory",
+    ) -> Iterator[None]:
         """Keep encrypted recovery bindings until the truth write's outcome is known.
 
         The lock serializes this provider's truth mutations and private collection.
@@ -621,7 +725,7 @@ class RegexPrivacy(PrivacyProtection):
             self._store.checkpoint(unit.scope, record_id)
             try:
                 self.persist(unit, channel=channel)
-                commit(unit)
+                yield
             except BaseException:
                 try:
                     current = read()
@@ -699,34 +803,110 @@ class RegexPrivacy(PrivacyProtection):
                 raise ValidationError("memory changed; request a new human verification")
             return HumanViewContent(snapshot.id, self.render(snapshot))
 
+    def credential_slots(self, unit: MemoryUnit) -> tuple[int, ...]:
+        """Only authenticated, current S3 spans may be presented as references."""
+        self.validate_existing(unit)
+        with self._lock, self._store.transaction(unit.scope):
+            manifest = self._manifest(unit)
+            level = self.levels.get("S3")
+            if level is None or not level.reveal:
+                return ()
+            candidates = set(manifest.get("credentials", manifest["tokens"]))
+            slots = []
+            for index, match in enumerate(TOKEN.finditer(unit.content)):
+                token = match.group()
+                if token in candidates and self._store.reference(unit.scope, token).level == "S3":
+                    slots.append(index)
+            return tuple(slots)
+
+    def credential_fields(
+        self, unit: MemoryUnit, slot: int, account_slot: int | None,
+    ) -> tuple[str, str | None]:
+        """Resolve only pinned fields. Never render the full record for an executor."""
+        self.validate_existing(unit)
+        matches = list(TOKEN.finditer(unit.content))
+        with self._lock, self._store.transaction(unit.scope):
+            manifest = self._manifest(unit)["tokens"]
+
+            def resolve_field(index, level, category):
+                if type(index) is not int or not 0 <= index < len(matches):
+                    raise ValidationError("invalid credential field")
+                match = matches[index]
+                token = match.group()
+                if (
+                    token not in manifest or self._store.reference(unit.scope, token).level != level
+                    or not self.levels[level].reveal
+                ):
+                    raise ValidationError("credential field unavailable")
+                value = self._store.get_fragment(unit.scope, token).decode("utf-8")
+                # A unit can mix unrelated S3 data with credentials. Verify the selected
+                # span itself using current rules, without opening adjacent fragments.
+                text = unit.content[:match.start()] + value + unit.content[match.end():]
+                hits = self._classifier.detect(
+                    text, deadline=time.monotonic() + self._regex_timeout, capacity=self._limit,
+                    protected=[m.span() for m in TOKEN.finditer(text)],
+                )
+                if not any(
+                    hit.start == match.start() and hit.end == match.start() + len(value)
+                    and hit.level == level and any(c.startswith(category) for c in hit.categories)
+                    for hit in hits
+                ):
+                    raise ValidationError("credential field type mismatch")
+                return value
+
+            account = None
+            if account_slot is not None:
+                account = resolve_field(account_slot, "S2", "pii.email")
+            return resolve_field(slot, "S3", "credential."), account
+
+    def render_agent(
+        self, unit: MemoryUnit, levels: frozenset[str], *,
+        protect_credentials: bool = False,
+    ) -> str:
+        self.validate_existing(unit)
+        return self._render_levels(unit, levels, protect_credentials=protect_credentials)
+
     def render(self, unit: MemoryUnit) -> str:
+        return self._render_levels(unit, None)
+
+    def _manifest(self, unit: MemoryUnit) -> dict:
+        rows = self._store.search(
+            unit.scope, ["memory/" + unit.id],
+            revision=unit.system_metadata.get(REVISION_KEY, ""),
+        )
+        if not rows or rows[0].digest != _digest(unit):
+            raise ValidationError("privacy snapshot is no longer available")
+        return _decode_manifest(rows[0])
+
+    def _render_levels(
+        self, unit: MemoryUnit, levels: frozenset[str] | None,
+        *, protect_credentials: bool = False,
+    ) -> str:
         # The human disclosure boundary (including its dedicated engine return
         # path) owns proof/PEP checks. Ordinary query paths never call this method.
         with self._lock, self._store.transaction(unit.scope):
-            rows = self._store.search(
-                unit.scope, ["memory/" + unit.id],
-                revision=unit.system_metadata.get(REVISION_KEY, ""),
-            )
-            if not rows or rows[0].digest != _digest(unit):
-                raise ValidationError("privacy snapshot is no longer available")
-            manifest = json.loads(rows[0].value)
-            if manifest["digest"] != _digest(unit):
-                raise ValidationError("privacy snapshot mismatch")
             values = {}
+            manifest = self._manifest(unit)
+            excluded = self._restricted_tokens(unit.scope, manifest) if protect_credentials else ()
             for token in manifest["tokens"]:
+                if token in excluded:
+                    continue
                 try:
                     fragment = self._store.reference(unit.scope, token)
                 except NotFoundError as exc:
                     raise ValidationError("privacy fragment is no longer available") from exc
                 if fragment.level not in self.levels:
                     raise ValidationError("privacy fragment is no longer available")
-                if self.levels[fragment.level].reveal:
+                permitted = levels is None or fragment.level in levels
+                if permitted and self.levels[fragment.level].reveal and token in unit.content:
                     values[token] = self._store.get_fragment(unit.scope, token).decode("utf-8")
             return TOKEN.sub(lambda match: values.get(match.group(), match.group()), unit.content)
 
 
 @PrivacyProducer.register("regex")
 def _build(config):
+    from jiuwen_memory.config.document_flag import should_write_document
+
     if config.get("llm_enabled", False):
         raise ValidationError("privacy LLM classification is not implemented")
     return RegexPrivacy(
@@ -739,4 +919,5 @@ def _build(config):
         staging_ttl=int(config.get("staging_ttl", 300)),
         staging_limit=int(config.get("staging_limit", 10000)),
         regex_timeout=config.get("regex_timeout", 2.0),
+        document_video=should_write_document(config.get("write_document")),
     )

@@ -150,6 +150,7 @@ class LocalWatchdog(Watchdog):
         loop: asyncio.AbstractEventLoop | None = None,
         debounce_ms: int = _DEFAULT_DEBOUNCE_MS,
     ) -> None:
+        self._protected = None
         self._shadow = shadow
         self._markdown_root = markdown_root
         self._scope = scope
@@ -482,6 +483,14 @@ class LocalWatchdog(Watchdog):
         (superseded/archived/forgotten) do not count as drift by themselves.
         Existing collective diaries only have new blocks to recover.
         """
+        if self._protected_path(md_filename):
+            if self._protected is None:
+                return False
+            snapshot = self._shadow.protected_document(md_filename)
+            md = self._protected.markdown
+            if not snapshot.text and md.matches_protected_text(md_filename, None):
+                return False
+            return not md.matches_protected_text(md_filename, snapshot.text)
         resolved_path = _resolve_in_root(self._markdown_root, md_filename)
         if resolved_path is None:
             logger.warning(
@@ -524,6 +533,9 @@ class LocalWatchdog(Watchdog):
         real_root, real_path = pair
         return os.path.relpath(real_path, real_root).replace("\\", "/")
 
+    def bind_protection(self, protection):
+        self._protected = protection
+
     def _sync_experience(self, path: str, deleted: bool) -> bool:
         source = ""
         absolute = _resolve_in_root(self._markdown_root, path)
@@ -534,10 +546,43 @@ class LocalWatchdog(Watchdog):
                 source = handle.read()
         units = {} if deleted else experience_blocks.read_document(path, Path(absolute), source)
         scope = next((unit.scope for unit in units.values()), self._scope)
+        if self._protected is not None and not deleted:
+            prior = {unit.id: unit for unit in self._shadow.document_units(path)}
+            changed = []
+            for uid, item in units.items():
+                previous = prior.get(uid)
+                if previous is None or previous.scope != item.scope:
+                    raise ValueError("Unverified experience owner")
+                # The editor may change prose, never the trusted sidecar identity/metadata.
+                body = item.content
+                units[uid] = previous
+                if body != previous.content or not previous.system_metadata.get("privacy_revision"):
+                    previous.segments[0].content = body
+                    previous.vectors.clear()
+                    changed.append(previous)
+
+            def commit():
+                if Path(absolute).read_text(encoding="utf-8") != source:
+                    raise ValueError("Experience changed during synchronization")
+                experience_blocks.write_document(
+                    Path(absolute), source, before, units.values(),
+                )
+                self._shadow.sync_experience_document(scope, path, units)
+
+            before = self._shadow.document_units(path)
+            if changed or len(before) != len(units):
+                self._protected.write_special(changed, commit)
+            return True
         self._shadow.sync_experience_document(scope, path, units)
         if not deleted:
             experience_blocks.refresh_metadata(Path(absolute), source, units.values())
         return True
+
+    def _protected_path(self, path: str) -> bool:
+        return (
+            getattr(self._shadow, "supports_protected_documents", False) is True
+            and self._shadow.protected_document(path) is not None
+        )
 
     def _sync_one(self, md_filename: str, deleted: bool) -> bool:
         """单文件 unit 粒度增量同步（F07 §12.3 流程）。
@@ -557,6 +602,10 @@ class LocalWatchdog(Watchdog):
         insert 侧用全集 hash 扣除——旧版本遗留或用户重新写入的历史块仍可由历史行识别，
         避免同步将其重新插为 active 单元。
         """
+        if self._protected_path(md_filename):
+            if self._protected is None:
+                return False
+            return self._protected.sync_external(md_filename, self._build_unit)
         if md_filename == experience_blocks.DOCUMENT_PATH:
             return self._sync_experience(md_filename, deleted)
         if profile_document.is_derived_document(md_filename):
@@ -568,6 +617,9 @@ class LocalWatchdog(Watchdog):
             and not collective_diary
         ):
             return False
+        if self._protected is not None and not deleted and not collective_diary:
+            if self._protected.adopt_external(md_filename, self._build_unit):
+                return True
         scope = self._scope
         # ① 旧 unit 全集（含 content_hash）——insert 侧「已知块」扣除基准。用全集而非
         #    active：用全集识别旧版本遗留或重新写入的历史块，跳过 insert。
@@ -601,7 +653,23 @@ class LocalWatchdog(Watchdog):
                 )
                 return False
             if os.path.isfile(resolved_path):
-                blocks = collect_md_blocks(resolved_path, deduplicate=not collective_diary)
+                if self._protected is None:
+                    blocks = collect_md_blocks(resolved_path, deduplicate=not collective_diary)
+                else:
+                    # No verified owner/manifest yet. Never index a second, unchecked disk read.
+                    from jiuwen_memory.storage.markdown_impl._md_blocks import (
+                        collect_blocks_from_text,
+                    )
+
+                    md = self._protected.markdown
+                    source = md.read_protected_text(md_filename)
+                    if source is None:
+                        return False
+                    cleaned = re.sub(r"\[JW-PRIVATE:[0-9a-f]{48}\]", "[PRIVATE]", source)
+                    masked = self._protected.privacy.preview_echo(cleaned)
+                    if masked != source:
+                        md.replace_protected_text(md_filename, source, masked)
+                    blocks = collect_blocks_from_text(masked, deduplicate=not collective_diary)
                 new_pairs = [(h, c) for h, c, _ in blocks]
                 new_hash_set = {h for h, _ in new_pairs}
 
@@ -807,9 +875,17 @@ def _build(config):
     # scope：看门狗跨 scope 诊断——list_units_by_md 不限 scope（见该方法注释），
     # 影子索引其余方法已加 scope 原生隔离；看门狗用空 Scope 占位走不限 scope 的诊断路径。
     scope = Scope()
-    return LocalWatchdog(
+    watchdog = LocalWatchdog(
         shadow=shadow,
         markdown_root=markdown_root,
         scope=scope,
         debounce_ms=debounce_ms,
     )
+    from jiuwen_memory.common.security.privacy.base import optional_privacy
+
+    privacy = optional_privacy(config)
+    if privacy is not None:
+        from jiuwen_memory.storage.domain_store_impl.protected_documents import ProtectedDocuments
+
+        watchdog.bind_protection(ProtectedDocuments(storage.markdown(), shadow, privacy))
+    return watchdog

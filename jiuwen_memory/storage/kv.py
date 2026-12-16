@@ -69,8 +69,11 @@ class KvProducer(Factory):
         from jiuwen_memory.config.context import ComponentConfig
         from jiuwen_memory.storage._privacy_kv import PrivacyKVStore
 
-        privacy = optional_privacy(ComponentConfig(dict(params or {}), ctx, target, name))
-        return PrivacyKVStore(store, privacy) if privacy is not None else store
+        config = ComponentConfig(dict(params or {}), ctx, target, name)
+        privacy = optional_privacy(config)
+        if privacy is None:
+            return store
+        return PrivacyKVStore(store, privacy)
 
     @classmethod
     def build_named(cls, name, ctx):

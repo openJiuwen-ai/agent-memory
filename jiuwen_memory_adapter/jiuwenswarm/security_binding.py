@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Mapping
 from contextlib import aclosing, asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -14,6 +15,15 @@ from ..agent_security.memory import SdkMemoryReader
 from ..agent_security.results import text_result
 from ..agent_security.runtime import SecurityDenied, encode_payload
 from .security_delivery import stream_native_rounds
+from .security_memory_tools import (
+    ACTIONS,
+    NATIVE_TOOLS,
+    READS,
+    ReadToolProjection,
+    credential_notice,
+    execute_action,
+    team_views,
+)
 from .security_messages import SwarmMessageGate
 from .security_rail import SWARM_RAIL_CALLBACKS, JiuwenSecurityRail
 
@@ -29,10 +39,131 @@ def _json_value(value):
     return value
 
 
+class _NativeProvider:
+    """WorkSwarm 0.2.10 has no public rail provider or tool ownership API.
+
+    Keep its version-specific layout here. Never replace another session's provider.
+    """
+
+    def __init__(self, rail, *, coding):
+        provider = getattr(rail, "_provider", None)
+        if provider is None or isinstance(provider, _NativeProvider):
+            raise SecurityDenied("记忆 Rail 不可用或已被其他会话占用")
+        self.rail = rail
+        self._native = provider
+        self._coding = coding
+        setattr(rail, "_provider", self)
+
+    def __getattr__(self, name):
+        return getattr(self._native, name)
+
+    async def prefetch(self, *_args, **_kwargs):
+        return ""
+
+    def attached(self):
+        return getattr(self.rail, "_provider", None) is self
+
+    def restore(self):
+        if self.attached():
+            setattr(self.rail, "_provider", self._native)
+
+    def reset_context(self, agent):
+        if not self.attached():
+            raise SecurityDenied("受保护记忆预取已被替换")
+        if self._coding:
+            # One provider, but a separate context per Code agent.
+            owner = getattr(self.rail, "_owners").get(id(agent))
+            if owner is not None:
+                owner.context = None
+        else:
+            if not hasattr(self.rail, "_prefetch_cache"):
+                raise SecurityDenied("原生记忆缓存不可用")
+            setattr(self.rail, "_prefetch_cache", None)
+
+    def resolve(self, name, project, reader, actor):
+        from openjiuwen.harness.rails.memory.jiuwen_team_memory_rail import JiuwenTeamMemoryRail
+
+        team = isinstance(self.rail, JiuwenTeamMemoryRail)
+        if name.startswith("team_memory_") != team:
+            raise SecurityDenied("原生记忆工具场景不匹配")
+        scope = self._native.bound_scope()
+        if scope.org != actor.tenant_id or scope.user != actor.user_id:
+            raise SecurityDenied("原生记忆工具与会话主体不匹配")
+        principal = [scope.org, scope.space, scope.user, scope.agent, scope.session]
+        if team:
+            context = getattr(self._native, "_scene_context")()
+            if not context.team or not context.member:
+                raise SecurityDenied("缺少团队成员身份")
+            reader.confirm_scope(actor, scope)
+            principal.extend((context.team, context.member, context.collective))
+        return self._native, project, encode_payload(principal)
+
+    def tool_project(self, ctx, name, card, agent):
+        if not self.attached():
+            raise SecurityDenied("记忆工具来源已改变")
+        if self._coding:
+            owner = getattr(self.rail, "_owner")(ctx)
+            if owner and owner.tools.get(name) is card:
+                scene = getattr(self._native, "_scene", None)
+                project = "" if name.startswith("team_memory_") else getattr(scene, "project", None)
+                if isinstance(project, str):
+                    return project
+        elif getattr(self.rail, "_owned_tool_cards").get(name) is card:
+            return getattr(self.rail, "_resolve_project_from_agent")(agent) or ""
+        return None
+
+
+def _memory_context(reader, actor, query, top_k):
+    # Swarm wraps the user input in a localized JSON envelope. Never select skills
+    # from a later tool result, reminder, or model-generated continuation.
+    if query.startswith(("You receive a new message:", "你收到一条消息：")):
+        try:
+            envelope, _ = json.JSONDecoder().raw_decode(query[query.index("{"):])
+        except ValueError:
+            return ""
+        if (
+            not isinstance(envelope, dict) or envelope.get("type") != "user input"
+            or not isinstance(envelope.get("content"), str)
+        ):
+            return ""
+        query = envelope["content"]
+    documents = [("summary", "user_profile.md"), ("summary", "memory_summary.md")]
+    # Only the user's explicit slash command selects a skill, never generated text.
+    skill = re.match(r"^\s*/([a-z0-9][a-z0-9-]{0,63})(?=\s|$)", query)
+    if skill:
+        documents.append(("skill", skill[1]))
+        query = query[skill.end():].strip()
+    views = []
+    if query:
+        views.extend(reader.search(query, actor, top_k=top_k))
+        # Ordinary search excludes experience. Never widen the authenticated
+        # user's scope to an organisation or a shared experience space.
+        views.extend(reader.search(query, actor, top_k=top_k, experience_category=""))
+    for kind, name in documents:
+        view = reader.artifact(actor, kind, name)
+        if view is not None:
+            views.append(view)
+    # Keep line boundaries explicit. A JSON-escaped newline after a masked password
+    # can otherwise be mistaken for an additional password suffix by the wire scanner.
+    notice = credential_notice(views)
+    return (notice + "\n" if notice else "") + encode_payload([
+        {
+            "content": view.content.splitlines() if "\n" in view.content else view.content,
+            "abstract": view.abstract, "overview": view.overview,
+        } for view in views
+    ]) if views else ""
+
+
 class SwarmSessionBinding:
     """一份装配绑定一个已认证会话，由可信宿主在每轮调用时进入。"""
 
-    def __init__(self, plugin, actor, *, recall_memory=True):
+    def __init__(
+        self, plugin, actor, *, recall_memory=True, credentials=None, allow_read_tool=None,
+    ):
+        self._reads = ReadToolProjection(allow_read_tool)
+        self._credentials = credentials
+        self._native_providers: dict[int, _NativeProvider] = {}
+        self._reader = None
         if plugin.config.framework != "openjiuwen" or plugin.owner_for(actor) != actor:
             raise SecurityDenied("Swarm 接线需要 openjiuwen 和已登记的会话所有者")
         self._plugin, self._actor = plugin, actor
@@ -99,7 +230,10 @@ class SwarmSessionBinding:
             raise SecurityDenied("Swarm 原生模型未通过安全装配")
         self._native, self._session = agent, session
         self._product_model = model
+        self._plugin.llm.tool_projection = self._reads.apply
         self._product = SwarmMessageGate(self._plugin, self._actor)
+        self._reader = reader
+        self._scope_memory(agent)
         self._rails = (self._memory_rail(reader), *self._execution_rails())
         await self._scope_prompt_suggestions(agent)
         agent.deep_config.model = model
@@ -110,6 +244,30 @@ class SwarmSessionBinding:
             agent, session, configure=self._configure_child,
         )
         self._validate_agent(agent)
+
+    def _scope_memory(self, agent):
+        from openjiuwen.harness.rails import JiuwenMemoryCodingRail, JiuwenMemoryRail
+
+        for rail in agent.configured_rails():
+            if not isinstance(rail, (JiuwenMemoryRail, JiuwenMemoryCodingRail)):
+                continue
+            proxy = self._native_providers.get(id(rail))
+            if proxy is None:
+                proxy = _NativeProvider(rail, coding=isinstance(rail, JiuwenMemoryCodingRail))
+                self._native_providers[id(rail)] = proxy
+            proxy.reset_context(agent)
+
+    def _memory_tool(self, ctx, name):
+        card = ctx.agent.ability_manager.get(name)
+        if card is None or ctx.inputs.tool_name != name:
+            raise SecurityDenied("记忆工具未登记")
+        if name in READS and not self._reads.allowed():
+            raise SecurityDenied("记忆使用已关闭")
+        for proxy in self._native_providers.values():
+            project = proxy.tool_project(ctx, name, card, self._native)
+            if project is not None:
+                return proxy, project
+        raise SecurityDenied("记忆工具未登记")
 
     async def _scope_prompt_suggestions(self, agent):
         from jiuwenswarm.agents.harness.common.recommendation.prompt_suggestion import (
@@ -136,13 +294,17 @@ class SwarmSessionBinding:
         host = self._plugin.runtime_context
         child.deep_config.model = self._product_model
         child.react_agent.set_llm(self._product_model)
+        self._scope_memory(child)
         await self._scope_prompt_suggestions(child)
         for rail in (
             self._plugin.llm.create_binding(),
             JiuwenSecurityRail(
                 host.results,
                 admit_model=lambda ctx: ctx.agent.get_llm() is self._product_model,
-                admit_tool=lambda ctx: not self._product.has_memory(actor),
+                admit_tool=lambda ctx: (
+                    ctx.inputs.tool_name not in NATIVE_TOOLS
+                    and not self._product.has_memory(actor)
+                ),
                 current=self._plugin.current_run,
                 inspect_results=lambda: self._product.has_memory(actor),
             ),
@@ -166,6 +328,8 @@ class SwarmSessionBinding:
             raise SecurityDenied(invalid_config)
         if any(rail not in installed for rail in self._rails):
             raise SecurityDenied(invalid_config)
+        if any(not proxy.attached() for proxy in self._native_providers.values()):
+            raise SecurityDenied("受保护记忆预取已被替换")
         for rail in installed:
             if rail in self._rails:
                 continue
@@ -182,6 +346,7 @@ class SwarmSessionBinding:
         try:
             yield run
         finally:
+            self._reads.clear()
             self._active = None
             self._plugin.leave_run(token)
 
@@ -378,13 +543,10 @@ class SwarmSessionBinding:
                 run = current()
                 if not recall_memory:
                     return ""
-                views = await asyncio.to_thread(reader.search, query, run.actor, top_k=top_k)
+                context = await asyncio.to_thread(_memory_context, reader, run.actor, query, top_k)
                 if current() is not run:
                     raise SecurityDenied("自动召回运行已改变")
-                return encode_payload([
-                    {"content": view.content, "abstract": view.abstract, "overview": view.overview}
-                    for view in views
-                ]) if views else ""
+                return context
 
             @staticmethod
             async def sync_turn(user_msg, assistant_msg, **kwargs):
@@ -393,6 +555,63 @@ class SwarmSessionBinding:
 
         return ExternalMemoryRail(
             ReadOnlyProvider(), user_id=self._actor.user_id, session_id=self._actor.session_id
+        )
+
+    async def _native_memory_call(self, ctx):
+        from .memory_tools import parse_line_range
+
+        name = ctx.inputs.tool_name
+        if name not in NATIVE_TOOLS:
+            return None
+        kind = READS.get(name)
+        run = self._current()
+        proxy, project = self._memory_tool(ctx, name)
+        args = ctx.inputs.tool_args
+        if isinstance(args, str):
+            args = json.loads(args)
+        if not has_exact_type(args, dict):
+            raise SecurityDenied("原生记忆参数无效")
+        if args.get("project") and args["project"] != project:
+            raise SecurityDenied("禁止由模型指定其他项目")
+
+        def resolve():
+            if self._current() is not run or self._memory_tool(ctx, name) != (proxy, project):
+                raise SecurityDenied("原生记忆绑定已改变")
+            return proxy.resolve(name, project, self._reader, run.actor)
+
+        reader = self._reader
+        if name in ACTIONS:
+            return await execute_action(self._plugin, run, name, args, resolve)
+        if name.startswith("team_memory_"):
+            views = await team_views(reader, run.actor, name, args, resolve)
+        elif kind == "search":
+            views = await asyncio.to_thread(
+                reader.search, args["query"], run.actor, top_k=args.get("top_k") or 10,
+                project=project,
+            )
+        elif kind == "experience":
+            views = await asyncio.to_thread(
+                reader.search, args["query"], run.actor, top_k=5,
+                experience_category=args.get("category", ""),
+            )
+        elif kind == "profile":
+            profile = await asyncio.to_thread(
+                reader.artifact, run.actor, "summary", "user_profile.md",
+            )
+            views = await asyncio.to_thread(reader.document, run.actor, "USER.md")
+            if profile:
+                views = (*views, profile)
+        else:
+            filename = args["md_filename"]
+            views = await asyncio.to_thread(
+                reader.document, run.actor, filename,
+                project="" if filename == "USER.md" else project,
+                line_range=parse_line_range(args),
+            )
+        if self._current() is not run or self._memory_tool(ctx, name) != (proxy, project):
+            raise SecurityDenied("记忆读取轮次或授权已改变")
+        return self._reads.record(
+            run.actor, ctx.inputs.tool_call.id, name, views, self._reader.masked_content,
         )
 
     def _execution_rails(self):
@@ -427,6 +646,7 @@ class SwarmSessionBinding:
             self._plugin.execution.create_binding(),
             JiuwenSecurityRail(
                 host.results, admit_tool=admit_tool, current=self._current, admit_model=admit_model,
+                memory_call=self._native_memory_call if self._product is not None else None,
                 inspect_results=lambda: self._product is None
                 or self._product.has_memory(self._current().actor),
             ),
@@ -461,7 +681,14 @@ class SwarmSessionBinding:
             client = self._clients.get(name)
             if client is None:
                 raise SecurityDenied("MCP 工具已经卸载")
-            result = await client.call_tool(remote_name, arguments=_json_value(arguments))
+            values = _json_value(arguments)
+            if "[JW-CRED:" in encode_payload(values):
+                if self._credentials is None:
+                    raise SecurityDenied("当前 MCP 没有可信凭据执行端")
+                return await self._credentials.send_tool(
+                    self._current().actor, client, binding, values,
+                )
+            result = await client.call_tool(remote_name, arguments=values)
             if not isinstance(result, CallToolResult) or result.isError:
                 raise SecurityDenied("MCP 调用未成功")
             if any(not isinstance(item, TextContent) for item in result.content):
@@ -570,6 +797,8 @@ class SwarmSessionBinding:
         self._closed = True
         self._clients.clear()
         async with self._turn_lock:
+            if self._credentials:
+                await self._credentials.aclose()
             for name in tuple(self._installed):
                 self._unregister_mcp(name)
             if self._session is not None:
@@ -577,3 +806,6 @@ class SwarmSessionBinding:
                     await self._native.stop()
                 finally:
                     self._session = None
+                    for proxy in self._native_providers.values():
+                        proxy.restore()
+                    self._native_providers.clear()

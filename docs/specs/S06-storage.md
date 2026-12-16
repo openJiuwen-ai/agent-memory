@@ -5,12 +5,15 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-15 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
 ## Markdown 块更新契约
 
 领域存储通过 `profile_unavailable_reason` 声明画像能力，空字符串表示可用。`profile_snapshot` 和 `publish_profile` 对目标用户分别执行 GET 和 UPDATE，迁移旧文件同样要求 UPDATE。`profile_input_window` 和 `profile_inputs` 按 GET 授权，读取正文还需逐来源范围授权。所有操作继承认证主体的 `StorageAccessContext`。
+隐私文档模式支持整文档摘要和文档巩固。带有效保护修订的脱敏正文可用于生成摘要，
+巩固合并仍排除带隐私分级的条目。摘要发布前按 Scope 批量复核输入，只有同范围且
+版本与权限仍有效的来源才能向摘要传递可还原的片段引用。
 影子索引通过 `supports_profile_inputs` 声明增量能力，提供 `profile_input_high_watermark`、`profile_input_owner_scopes` 和 `profile_input_page`。正文、生命周期、有效期或类别的修改产生新序号。SQLite 增量读取发现已跨过的生效或过期时间时也产生序号。画像正文仅保存在 Markdown 中。普通条目巩固按任务目标和来源 Scope 分别记录进度。个人文档任务升级本人选材权限时使用独立游标按批重扫，复用同一目标的持久簇。文档影子索引按任务目标保存持久簇成员，按当前批次的分区或簇读取，复核正文摘要、生命周期、有效期和授权 Scope。共享文档在分页截断前按文档路径过滤。SQLite 使用每目标的独占写锁协调条目巩固阶段，版本在短事实修改前及成员提交时复核。确认条目进度并释放锁后再生成文档。条目硬删除或换文档时剔除旧成员。提交保持条目 ID、Scope 和文档路径，先在文档写窗口内比较送判快照，待改写或移除的块可唯一定位时才写回。
 画像增量读取和显式候选共用画像输入判定，排除 `system_metadata.is_credential` 标记为真的记忆。
 
@@ -891,7 +894,7 @@ SQLite 的固定 Registry 路径通过独立锁文件排他：POSIX 非阻塞 fl
 |---|---|
 | 脱敏占位符 | `[JW-PRIVATE:<48 位小写十六进制随机标识>]`，不编码原值，不构成访问凭据 |
 | 敏感片段 | AEAD 绑定来源完整 Scope、token、等级、用途 `privacy-fragment`；加密上下文版本为 1 |
-| 引用清单 | AEAD 绑定目标完整 Scope、`<memory/message>/<unit_id>:<revision>`、用途 `privacy-manifest`；主体包含 token 集合、指纹与段位置 |
+| 引用清单 | AEAD 绑定目标完整 Scope、`<memory/message>/<unit_id>:<revision>`、用途 `privacy-manifest`；主体包含 token 集合、指纹、段位置及仅限制原文交付的 `credentials` 片段集合 |
 | 修订标识 | `privacy_revision` 与 `privacy_message_revision` 分别服务正式记忆和原始消息，由服务端生成 |
 | 内容指纹 | 覆盖段正文、L0/L1、标签、实体、用户元数据及事实文本；不含索引构建追加的技术性 system_metadata |
 
@@ -923,7 +926,27 @@ privacy_rule_ids / privacy_categories 只保存有限分类依据，不包含原
 原文展示，分级自动硬删仍是 TODO。指纹和清单校验不替代查看时的正常资源判权。
 清理针对逻辑记录和引用，不声明备份、数据库日志或存储介质已经完成可验证擦除。
 
-原文精确检索、旧库自动迁移、文档/文件监听路径及分级 TTL/cloud/share 执行未提供。
+隐私文档模式需要声明保护能力的 Markdown 和 shadow 端口。SQLite 的受保护快照保存
+Markdown 文本和按块顺序排列的现行单位 ID。Scope 仍由影子条目判定。个人与团队
+文本的写入和编辑在发布前生成完整策略处理后的快照，编辑要求保留块数量及标题、单行正文的
+存储结构。`CompositeDomainStore.add` 在隐私文档模式下要求文本块（含代码）与经验、
+视频等专用记录分批提交。混合批次在准备私有状态、写文件或更新索引前抛出 `ValidationError`，
+与输入顺序和目标文件是否相同无关。批量新增文本先准备所有块的私有状态，再一起发布
+Markdown 和 shadow。文件替换
+使用临时文件和原子重命名。发布中任一文件失败时，shadow 事务
+回滚，已替换且未被再次修改的文件按旧快照恢复。现行 ID、已取代版本及其索引在同一
+shadow 事务内提交。加密片段使用既有清单检查点和真源回读恢复，跨后端及崩溃不提供
+全局事务。文件不匹配时拒绝文档读取及追加或编辑，并保留已提交的 shadow 条目供检索。
+受保护和普通文档可共用根目录。监听在受保护文件同步前核对已提交块标识，先脱敏后发布文件及索引。
+外部首次编辑旧文件时，只有索引能确认单一用户、单一活动文本块且无混合归属，才能按
+既有范围升级为可还原文档。无法确认归属的外部内容只生成不可逆脱敏预览。
+通过 API 转换旧文本文件时，先匹配旧文件中的块与索引，再按原 ID、Scope 和版本关系更新；
+无法唯一匹配时拒绝转换。受保护更新、巩固及删除同时维护快照和索引，
+硬删除的私有引用在真源确认后回收。
+
+`publish_profile` 在写锁内执行 `verify_inputs`，从返回的已复核同 Scope 条目继承允许的引用。
+画像游标、摘要来源头与正文分开处理，技能只创建新文件，视频和经验沿用独立文档格式。
+原文精确检索及分级 TTL/cloud/share 执行未提供。
 完整披露契约见 [S10](S10-security.md#隐私保护与用户访问控制)。
 
 ## 逻辑分片能力协议（第一阶段已实现）
@@ -1179,6 +1202,8 @@ Swarm 内置 SDK 的经验文档模式将可用技能直接写入宿主技能库
 失效授权集合内的全部旧副本，并保证失败时不留下部分更新。默认实现抛
 `UnsupportedStorageCapabilityError`，不降级为单 Scope 编辑。RoutingDomainStore 委托
 活动数据面的同名契约。普通 `edit_md_file` 的原参数保持不变，Engine 不额外传实现私有参数。
+受保护文档按已提交快照中的块 ID 定位唯一匹配并核对原 Scope，旧 USER.md 条目的编辑失效标记
+随同新版本提交。
 
 ## 本机视频资源台账
 

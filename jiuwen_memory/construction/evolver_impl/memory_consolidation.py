@@ -80,7 +80,7 @@ effective_at 须返回后者正文中逐字出现的带时区 ISO 8601 生效时
 
 
 
-def eligible(unit: MemoryUnit) -> bool:
+def eligible(unit: MemoryUnit, *, for_summary: bool = False) -> bool:
     metadata = unit.system_metadata
     if not passes_lifecycle(unit, None):
         return False
@@ -94,8 +94,14 @@ def eligible(unit: MemoryUnit) -> bool:
         return False
     if normalize_is_credential_value(metadata.get("is_credential")) == "true":
         return False
-    if metadata.get("privacy_level") not in (None, "", "0", 0):
-        return False
+    level = metadata.get("privacy_level")
+    if level not in (None, "", "0", 0):
+        # Summaries may use masked text with a revision. Merging remains restricted.
+        if (
+            not for_summary or level not in ("S1", "S2", "S3")
+            or not metadata.get("privacy_revision")
+        ):
+            return False
     if len(unit.segments) != 1 or unit.source not in {Modality.TEXT, Modality.DOCUMENT}:
         return False
     return not unit.assets and 0 < len(unit.content.strip()) <= _MAX_CONTENT

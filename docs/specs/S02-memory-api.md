@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-15 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -380,6 +380,32 @@ Portal 的「更新摘要」复用 `/v1/evolve` 和 `/v1/job_status`。浏览器
 本人在原实例的画像任务状态。
 
 HTTP Provider 通过只读的 `POST /v1/profile-summary-prefetch` 预取摘要。它使用普通 HTTP 认证，接收空 JSON 对象，按认证主体的组织、空间和用户读取本人正文，返回 `{"body": "..."}` 并禁用响应缓存。该请求不启动画像生成或登记；缺少摘要时正文为空。页面编辑仍走原有 Portal 入口。
+
+隐私保护文档模式下，个人和团队的文本 `add`、`batch_add`、文本 `submit_ingest`
+以及 `edit_md_file` 沿用既有认证及授权。受控编辑定位后检查完整受影响块；受保护
+正文的 `update`、`batch_update` 和 `evolve` 修改同步提交文件、索引和保护修订。
+`delete` 和 `delete_space` 在删除确认后撤销私有引用。普通 `read_md_file` 只返回
+当前授权 Scope 的可见条目，受保护文件与快照不一致时拒绝读取；`get` 和 `search`
+继续读取已提交的索引版本。视频派生文字、经验、技能和整文档摘要保留各自格式并保护文本。
+`get_agent_artifact(context, kind, name, security=...)` 只返回经校验的脱敏
+`(MemoryUnit, 文档修订)`。`summary` 接受个人画像或长期摘要文件名，`skill` 接受技能名。
+没有可用的受保护快照时返回 `None`，认证、权限或清单校验失败时拒绝读取。
+Agent 专用原文读取入口均显式传入 `security`、当前 `revision` 和非空 `levels: frozenset[str]`。
+`read_agent_original(unit_id, scope, ...)` 使用普通 get 的资源判权和 `privacy_revision`。
+`read_agent_summary(context, filename, ...)` 只接受个人画像或长期摘要的整文档修订。
+`read_agent_skill(name, scope, ...)` 只读配置技能库中的规范技能名，修订为当前脱敏正文的
+UTF-8 SHA-256。三者仅返回授权正文，未装配授权时拒绝。人类查看沿用独立用户访问控制，
+见 [S10](S10-security.md#隐私保护与用户访问控制)。
+
+`api.credential_slots(unit_id, scope, revision=..., security=...)` 只在装配执行端时可用。
+核对认证本人、个人 Scope、当前可读记忆、ACTIVE 状态和隐私修订后，返回该正文中
+可申请使用的 S3 片段序号元组。按占位符出现顺序从 0 编号，不解密片段，不构成使用授权。
+
+`await api.use_credential(ticket, security=...)` 是单独的进程内执行入口，返回 `None`。
+可信宿主通过 `assemble_server_runtime(claim_credential=...)` 绑定一次性消费端口。
+领取结果 `CredentialUse` 包含 Scope、记忆 ID、隐私修订、S3 凭据片段序号、可选的
+S2 邮箱片段序号和可信异步执行器。调用者不能传入执行器、地址或片段选择器。
+未装配、非本人、委托、授权失效或记录不匹配均拒绝。此接口不注册成 HTTP、MCP 或模型工具。
 
 SDK 插件默认启动本地页面服务，`portal.enabled` 可关闭它。`portal.port=0` 时自动分配
 端口。重复初始化会复用原实例和监听。端口冲突时，记忆实例继续运行，`portal_status`

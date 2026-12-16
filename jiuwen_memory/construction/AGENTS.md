@@ -139,6 +139,9 @@ prompt_guard 对受保护 unit 的内容分批保留原子引用，过小的正�
 
 ## 行为铁律
 
+- 长期摘要可选取有保护修订的脱敏正文，仍排除 `is_credential=true`。发布前重新校验
+  输入版本和授权，禁止把此例外扩展到合并或覆盖。技能文件只创建新文件，不能覆盖用户编辑。
+
 Orchestrating 的 `_commit_candidates` 在路由后、去重及落盘前调用 `_filter_edited_profiles`；
 Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执行同一复核，
 通过写入方绑定的 DomainStore 在同一共享画像范围（org/space/user/session）查询
