@@ -297,7 +297,7 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 
 再次对已连接的具体 profile DSH 实例执行 `connect` 时复用原安装记录和令牌，并重新执行幂等配置验证与缺失修复；不创建第二条安装，也不轮换已有令牌。活动旧共享记录不执行修复或迁移，返回 `connect_failed:dsh:host_config_conflict`，由用户显式断开后重新接入具体 profile。托管条目被用户修改或归属不明时返回 `connect_failed:dsh:host_config_conflict` 并保留原文件。表单或 CLI 显式传入不同接入参数时不把 `connect` 当作策略修改入口，返回未应用原因并保持现有连接不变。
 
-卡片上的 `import_target` 来自扫描快照或安装记录，供展示进度时关联批次。请求 `options` 时使用所选卡片的 `target`，缺省时使用该卡片的 `import_target`。服务端从同根已发现、已验证且凭据有效的连接中选择来源。若返回 `import_target`，该次导入的预览、确认和批次查询都使用此标识。来源安装的凭据失效时，可从其他有效连接重新获取选项，不继承原安装的授权和账本。请求指定的来源安装已断开或凭据失效时返回 404。预览或确认时若该安装仍有效但共享来源的归属或路径发生变化，返回 409 并要求重新获取选项和预览。
+卡片上的 `import_target` 是供任务关联和历史导入使用的来源键，不依赖接入状态；`history_importable` 表示最近扫描是否同时发现历史根与可导入类型，页面只在它为真时显示导入入口。来源键由宿主与规范化后的探测实例字段生成；WorkBuddy 项目作用域安装复用同 edition 的用户级历史来源。请求 `options` 时使用该键；预览、确认和状态查询继续使用它。来源未接入或已断开时仍可预览和导入。每次请求重新探测来源，路径或可选范围变化时返回 409，调用方重新获取选项和预览。
 
 接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。同名宿主配置已被占用或编辑时返回 `connect_failed:<host>:host_config_conflict`。
 
@@ -328,40 +328,42 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 #### 第三方 Agent 历史记忆导入
 
 固定个人 HTTP Portal，以及绑定了已连接目标安装的本机 Operator Portal，提供浏览器专用
-`POST /v1/agent_import`。接口要求当前管理会话及本机回环访问。请求使用已接入卡片的
-`install_id`；服务端决定来源目录和目标范围。本机 Operator 的导入身份和写入范围必须来自
+`POST /v1/agent_import`。接口要求当前管理会话及本机回环访问。请求使用来源卡片的
+`source_key`（发现卡片的 `import_target`，不依赖接入状态）；服务端决定来源目录和目标范围。本机 Operator 的导入身份和写入范围必须来自
 入口绑定的目标安装，普通未绑定 Operator 会话不开放该能力。管理会话的
-`agent_connections` 状态附带 `history_import`、按安装标识索引的 `import_jobs` 以及当前目标
-范围内的 `import_tasks`。
+`agent_connections` 状态附带 `history_import`、按来源键索引的 `import_jobs` 以及当前目标
+范围内的 `import_tasks`。同一目录下的 DSH profile 共用一个来源键。
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
-| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`。DSH 有可用来源时另返回实时解析的 `import_target`，`source_id` 和 `job` 均对应此安装 |
+| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job` |
 | `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation` |
 | `apply` | `plan_id` | `job`；重复确认返回同一任务 |
-| `status` | 可选 `job_id` | `job`；省略时查询当前安装最近一次任务 |
+| `status` | 可选 `job_id` | `job`；省略时查询当前来源最近一次任务 |
 
 WorkBuddy 的 `options.types` 支持 `fact`（长期事实与经验）、`profile`（用户画像）和 `daily_log`（记忆日志）。长期记忆文件归入 `fact`，本地画像和已识别的画像缓存仅在选择 `profile` 后读取。历史会话不在该来源的导入范围内。
 
-WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 和项目标记 `project`。服务端按当前安装生成候选，`source_id` 覆盖整个候选集。预览只接受当前集合中非空、不重复的 ID 列表，不接受客户端路径。省略 `root_ids` 沿用原扫描范围 `roots`，不会附加新发现的工作区。候选集变化后使用旧 `source_id` 预览，或确认时已选来源失效，均返回 409。重试沿用原授权范围，不能另传 `root_ids`。
+WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 和项目标记 `project`。服务端按当前来源生成候选，`source_id` 覆盖整个候选集。预览只接受当前集合中非空、不重复的 ID 列表，不接受客户端路径。省略 `root_ids` 沿用原扫描范围 `roots`，不会附加新发现的工作区。候选集变化后使用旧 `source_id` 预览，或确认时已选来源失效，均返回 409。重试沿用原授权范围，不能另传 `root_ids`。
 
-预览计划有有效期，只可用于原安装、授权与写入范围。预览不保存或变更授权。`apply` 校验
-安装身份、数据去向和可用的私有导入目录后，保存按来源安装、目标安装与完整目标 Scope
+预览计划有有效期，只可用于原来源、授权与写入范围。预览不保存或变更授权。`apply` 校验
+来源、数据去向和可用的私有导入目录后，保存按来源键、目标安装与完整目标 Scope
 分区的 Portal 授权并启动任务；该授权不覆盖 CLI 定时同步授权。启动前的冲突返回 409。
-执行期间同时持有来源与目标安装的同步锁，断开任一方会被拒绝；每次提交前重新校验两边的
-连接状态、令牌主体及目标项目范围。撤销或断开后保留已完成结果并停止后续写入。后台复核
+执行期间与 CLI 同步共用按来源身份选择的执行锁，防止两套账本并发抽取同一历史。每次提交前复核导入授权和目标权限。断开第三方接入不会取消导入，
+Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_deferred` 标明待执行；连接流程先校验状态响应的 `instance_nonce` 与 discovery 一致，再跳过旧运行时的连接状态并用 discovery 端口完成宿主配置。若 Portal 请求断开正在使用的写入目标，先等待该目标的任务，
+然后撤销目标凭据；外部直接撤销目标授权仍会停止后续写入。后台复核
 发现来源或数据去向变化时，任务置为 `changed`，上次实际导入记录仍可查询。任务还可处于
 `queued`、`running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`install_id`、`state`、`started_at`
 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
 `unprocessed`、`truncated`。
 
-同一服务一次只执行一个导入，确认后的任务进入 FIFO。其他来源仍可预览并排队；同一来源安装
+同一服务一次只执行一个导入，确认后的任务进入 FIFO。其他来源仍可预览并排队；同一来源键
 与目标范围已有待办时拒绝重复确认，同一 `plan_id` 重放返回已有批次。入队即创建 `queued`
 批次，执行时才更新 `started_at`，进度只统计该次执行开始的账本记录。轮到任务前重新核对
-来源安装与授权、目标范围、来源归属和去向；撤权或目标失效置为 `interrupted`，来源范围或
+来源范围和授权、目标范围、来源归属及去向；目标撤权或失效置为 `interrupted`，来源范围或
 去向变化置为 `changed`。进程重启不能恢复已确认计划的内存上下文，未执行的 `queued` 批次
-置为 `interrupted`，等待用户重新预览确认；运行中批次继续按账本核对。热重载关闭旧运行时
-时先在共享队列锁内中断所有目标的排队批次，再等待正在执行的批次退出。
+置为 `interrupted`，等待用户重新预览确认；运行中批次继续按账本核对。Portal 请求断开会
+设置待执行热重载；服务等待共享 FIFO 队列全部清空后才关闭旧运行时，并用 `reload_deferred`
+明确返回等待状态。进程退出仍沿用关闭规则，不等待热重载。
 
 绑定当前目标范围的 `agent_connections` 状态可返回有限数量的 `import_tasks`，依次列出正在执行、
 按 FIFO 排序的排队及按开始时间倒序排列的最近结束批次，序号只按当前目标计算。它不包含其他
@@ -372,7 +374,7 @@ WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 
 
 批次进度中的 `processed` 是本次计划内已有处理结果的条目数，包含失败和本批次写入结果未知的条目。`processed` 与 `unprocessed` 合计为本次计划条目数。
 
-`retry_job_id` 仅可以引用当前安装最近一次 `partial` 或 `interrupted` 批次。重试计划使用现有授权，只纳入该批次中仍可重试且源摘要未变化的条目。原批次未记录数据去向或数据去向已变化时，`retry_requires_confirmation` 为真，Portal 提示重新确认。新批次的 `retryable` 为已确认可重试的来源条目数，`created_memories` 为账本能确认由该批次新建的去重记忆单元数。两者独立于来源条目计数，旧记录可能没有这些字段。
+`retry_job_id` 仅可以引用当前来源最近一次 `partial` 或 `interrupted` 批次。重试计划使用现有授权，只纳入该批次中仍可重试且源摘要未变化的条目。原批次未记录数据去向或数据去向已变化时，`retry_requires_confirmation` 为真，Portal 提示重新确认。新批次的 `retryable` 为已确认可重试的来源条目数，`created_memories` 为账本能确认由该批次新建的去重记忆单元数。两者独立于来源条目计数，旧记录可能没有这些字段。
 
 对于账本已提交且摘要相同的来源条目，预览会在原写入范围内核对输出。已有任一可读取输出时计入 `already_imported`，包括已遗忘或被替代的记录。已记录的输出全部确认不存在时计入 `added`。目标查询失败时计入 `failed`。确认时重新核对目标输出，待写入集合变化时任务进入 `changed`。
 
@@ -380,9 +382,10 @@ WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 
 
 对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。
 
-同一 HTTP 服务只执行一个导入任务；不同来源安装或目标范围可继续预览并确认排队，同一来源
-安装与目标范围的重复确认返回 HTTP 409 和 `AgentImportBusyError`。待办占用来源或目标安装时
-仍拒绝断开。对已创建批次的重复 `apply` 返回已有任务。未选中的来源类型不参与预览问题统计。
+同一 HTTP 服务一次只执行一个导入任务；不同来源或目标范围可继续预览并确认排队，同一来源
+与目标范围的重复确认返回 HTTP 409 和 `AgentImportBusyError`。断开来源或无关 Agent 不等待
+导入；断开当前写入目标时保留其待办，等该目标的任务全部结束后再撤销凭据。对已创建批次的
+重复 `apply` 返回已有任务。未选中的来源类型不参与预览问题统计。
 
 Hermes 的 `roots` 可以包含同一 profile 下的 `memories/` 和单独的 `state.db` 文件。只有发现该 profile 的会话数据库时，`types` 才包含 `session_turn`，用户需显式选择此类型后才会读取会话。
 

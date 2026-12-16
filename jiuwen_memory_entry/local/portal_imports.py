@@ -13,7 +13,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
@@ -27,13 +27,8 @@ from jiuwen_memory.api import (
     ValidationError,
 )
 from jiuwen_memory_entry.local.http_agents import AgentImportBusyError
-from jiuwen_memory_entry.local.install import (
-    STATE_CONNECTED,
-    Installation,
-    _load_install,
-    install_instance_ref,
-)
-from jiuwen_memory_entry.local.locks import file_lock, private_directory
+from jiuwen_memory_entry.local.locks import file_lock, private_directory, source_sync_lock_path
+from jiuwen_memory_entry.local.portal_catalog import ImportSource
 from jiuwen_memory_entry.local.sync.access import SourceAccess
 from jiuwen_memory_entry.local.sync.engine import SyncEngine
 from jiuwen_memory_entry.local.sync.grant import SyncGrant, change_grant, new_grant
@@ -48,7 +43,7 @@ _PLAN_TTL = 600
 _MAX_PLANS = 32
 _MAX_QUEUED = 20
 _SOURCE_CHANGED = "Agent import source changed; reopen import options"
-_INSTALL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
+_SOURCE_KEY = re.compile(r"[a-f0-9]{64}")
 _PLAN_ID = re.compile(r"[a-f0-9]{32}")
 _REQUEST_FIELDS = {
     "options": set(),
@@ -81,7 +76,6 @@ class _Preview:
     egress: list[dict]
     retry_writes: dict[str, str] | None = None
     reextract: str | None = None
-    installation: Installation | None = None
     prior_grant: SyncGrant | None = None
 
 
@@ -89,12 +83,12 @@ def _fingerprint(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def _root_choices(install, sources) -> dict[str, str]:
-    if install.host != "workbuddy" or not sources.roots or not sources.types:
+def _root_choices(sources: ImportSource) -> dict[str, str]:
+    if sources.host != "workbuddy" or not sources.roots or not sources.types:
         return {}
     choices = {}
     for root in (*sources.roots, *sources.workbuddy_projects):
-        choices[_fingerprint([install.install_id, root])] = root
+        choices[_fingerprint([sources.install_id, root])] = root
     return choices
 
 
@@ -148,27 +142,35 @@ class PortalImportActivity:
 
     def __init__(self):
         self.lock = threading.RLock()
+        self._changed = threading.Condition(self.lock)
         self._queue: deque[_ImportTask] = deque()
         self._current: _ImportTask | None = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="portal-import")
         self._closed = False
         self._drain_pending = False
+        self.reload_pending = False
+        self._disconnecting: set[str] = set()
 
     def close(self):
         with self.lock:
             if self._closed:
                 return
             self._closed = True
+            self._changed.notify_all()
         self._executor.shutdown(wait=True, cancel_futures=True)
 
     def enqueue(self, task: _ImportTask):
         with self.lock:
-            if not self._accepts(task.install_id, task.target):
+            if (
+                not self._accepts(task.install_id, task.target)
+                or task.target_install_id in self._disconnecting
+            ):
                 raise AgentImportBusyError()
             self._queue.append(task)
             submit = not self._drain_pending
             if submit:
                 self._drain_pending = True
+            self._changed.notify_all()
         if submit:
             self._executor.submit(self._drain)
 
@@ -177,7 +179,9 @@ class PortalImportActivity:
             return self._accepts(install_id, target)
 
     def _accepts(self, install_id: str, target: str) -> bool:
-        if self._closed or len(self._queue) >= _MAX_QUEUED:
+        if (
+            self._closed or self.reload_pending or len(self._queue) >= _MAX_QUEUED
+        ):
             return False
         tasks = (() if self._current is None else (self._current,)) + tuple(self._queue)
         return not any(
@@ -206,13 +210,31 @@ class PortalImportActivity:
                 position += 1
         return None
 
-    def check_install(self, install_id: str) -> bool:
+    def busy(self) -> bool:
         with self.lock:
-            tasks = (() if self._current is None else (self._current,)) + tuple(self._queue)
-            return any(
-                install_id in {task.install_id, task.target_install_id}
-                for task in tasks
-            )
+            return self._current is not None or bool(self._queue)
+
+    def disconnecting(self, install_id: str | None) -> bool:
+        with self.lock:
+            return bool(install_id and install_id in self._disconnecting)
+
+    def _target_busy(self, install_id: str) -> bool:
+        tasks = (() if self._current is None else (self._current,)) + tuple(self._queue)
+        return any(task.target_install_id == install_id for task in tasks)
+
+    @contextmanager
+    def before_disconnect(self, install_id: str):
+        with self.lock:
+            self._disconnecting.add(install_id)
+        try:
+            with self.lock:
+                while self._target_busy(install_id):
+                    self._changed.wait()
+            yield
+        finally:
+            with self.lock:
+                self._disconnecting.discard(install_id)
+                self._changed.notify_all()
 
     def stop_target(self, target: str) -> tuple[list[_ImportTask], _ImportTask | None]:
         with self.lock:
@@ -224,6 +246,7 @@ class PortalImportActivity:
                 if self._current is not None and self._current.target == target
                 else None
             )
+            self._changed.notify_all()
             return stopped, current
 
     def prepare_close(self, managers):
@@ -253,13 +276,14 @@ class PortalImportActivity:
                 with self.lock:
                     if self._current is task:
                         self._current = None
+                    self._changed.notify_all()
                 task.done.set()
 
 
 class PortalAgentImports:
     def __init__(
         self, home, target, api, authorize, *, memory_settings=None, configuration=None,
-        activity=None,
+        configuration_security=None, activity=None,
     ):
         self._home = home
         self._http = target
@@ -273,6 +297,7 @@ class PortalAgentImports:
         self._authorize = authorize
         self._memory_settings = memory_settings
         self._configuration = configuration
+        self._configuration_security = configuration_security
         self._db = home.data_dir / "portal-import" / "local_sync.db"
         self._activity = activity or PortalImportActivity()
         self._owns_activity = activity is None
@@ -322,10 +347,6 @@ class PortalAgentImports:
     def matches_scope(self, write_scope) -> bool:
         return write_scope is None or write_scope == self._scope
 
-    def check_disconnect(self, install_id: str) -> None:
-        if self._activity.check_install(install_id):
-            raise AgentImportBusyError()
-
     def request(self, payload, security, write_scope):
         if not self.matches_scope(write_scope):
             raise PermissionDeniedError(message="Portal is bound to a different memory scope")
@@ -334,43 +355,36 @@ class PortalAgentImports:
         action = payload.get("action")
         if not isinstance(action, str) or action not in _REQUEST_FIELDS:
             raise ValidationError("unknown Agent import action")
-        if payload.keys() - ({"action", "install_id"} | _REQUEST_FIELDS[action]):
+        if payload.keys() - ({"action", "source_key"} | _REQUEST_FIELDS[action]):
             raise ValidationError("unexpected Agent import fields")
         operation = "read" if action in {"options", "status"} else "write"
         if not self._authorize(security, operation):
             raise PermissionDeniedError(message="Agent import access denied")
-        install_id = payload.get("install_id", "")
-        if not isinstance(install_id, str) or not _INSTALL_ID.fullmatch(install_id):
-            raise ValidationError("expected an Agent installation ID")
+        key = payload.get("source_key", "")
+        if not isinstance(key, str) or not _SOURCE_KEY.fullmatch(key):
+            raise ValidationError("expected a history source key")
         if action == "status":
             job_id = payload.get("job_id")
             if job_id is not None and (
                 not isinstance(job_id, str) or not _PLAN_ID.fullmatch(job_id)
             ):
                 raise ValidationError("invalid Agent import job ID")
-            job = self._job(install_id, job_id)
+            job = self._job(key, job_id)
             if job_id is not None and job is None:
                 raise NotFoundError(message="Agent import job not found")
             return {"job": self._job_view(job)}
         if action == "apply":
-            return self._apply(install_id, payload.get("plan_id"), security)
-        install = self._installation(install_id)
-        sources = self._http.source_roots(self._home, install)
-        target = install_id
-        if install.host == "dsh" and sources.roots:
-            target = sources.dsh_owner(self._home, install, self._http.installation_active)
-            if not target:
-                raise ConflictError(message=_SOURCE_CHANGED)
-        roots, types = sources.roots, sources.types
-        choices = _root_choices(install, sources)
-        inventory = [target, roots, types]
-        if choices:
-            inventory.append(choices)
-        source_id = _fingerprint(inventory)
-        if action == "options":
-            return self._options(install, sources, target, security, source_id, choices)
-        if target != install_id:
+            return self._apply(key, payload.get("plan_id"), security)
+        sources = self._http.source_roots(self._home, key)
+        if sources is None:
+            if action == "options":
+                return {"roots": [], "types": [], "job": self._job(key)}
             raise ConflictError(message=_SOURCE_CHANGED)
+        roots, types = sources.roots, sources.types
+        choices = _root_choices(sources)
+        source_id = _fingerprint([key, roots, types, choices])
+        if action == "options":
+            return self._options(sources, security, source_id, choices)
         if payload.get("source_id") != source_id:
             raise ConflictError(message=_SOURCE_CHANGED)
         if "retry_job_id" in payload:
@@ -381,7 +395,7 @@ class PortalAgentImports:
             ):
                 raise ValidationError("expected an Agent import job ID for retry")
             available = tuple(choices.values()) if choices else roots
-            return self._retry_preview(install, available, types, job_id, security)
+            return self._retry_preview(sources, available, types, job_id, security)
         if "root_ids" in payload:
             roots = _select_roots(payload, choices)
         if "reextract" in payload:
@@ -393,7 +407,7 @@ class PortalAgentImports:
             ):
                 raise ValidationError("expected an available conversation re-extraction mode")
             return self._preview(
-                install, roots, frozenset({"session_turn"}), security, reextract=mode,
+                sources, roots, frozenset({"session_turn"}), security, reextract=mode,
             )
         requested = payload.get("types")
         valid_selection = (
@@ -402,10 +416,10 @@ class PortalAgentImports:
         )
         if not valid_selection or not roots:
             raise ValidationError("select supported Agent memory types")
-        return self._preview(install, roots, frozenset(requested), security)
+        return self._preview(sources, roots, frozenset(requested), security)
 
-    def job_snapshot(self, install_ids, *, limit=20) -> tuple[dict, list[dict]]:
-        ids = tuple(set(install_ids))
+    def job_snapshot(self, source_keys, *, limit=20) -> tuple[dict, list[dict]]:
+        ids = tuple(set(source_keys))
         if not ids or not self._db.is_file():
             return {}, []
         with closing(self._open_db()) as db:
@@ -445,37 +459,20 @@ class PortalAgentImports:
             ]
             return latest, recent
 
-    def latest_jobs(self, install_ids) -> dict:
-        return self.job_snapshot(install_ids)[0]
+    def latest_jobs(self, source_keys) -> dict:
+        return self.job_snapshot(source_keys)[0]
 
-    def recent_jobs(self, install_ids, *, limit=20) -> list[dict]:
-        return self.job_snapshot(install_ids, limit=limit)[1]
+    def recent_jobs(self, source_keys, *, limit=20) -> list[dict]:
+        return self.job_snapshot(source_keys, limit=limit)[1]
 
-    def _installation(self, install_id):
-        install = _load_install(self._home, install_id)
-        message = "connected Agent installation not found"
-        if install is None or install.state != STATE_CONNECTED or install.host not in READERS:
-            raise NotFoundError(message=message)
-        if not self._http.installation_active(self._home, install_id):
-            raise NotFoundError(message=message)
-        return install
-
-    def _options(self, install, sources, target, security, source_id, choices):
-        # Only options may switch to the live owner. Preview and apply pin that ID.
-        if target != install.install_id:
-            owner = self._installation(target)
-            root = install_instance_ref(install).config_root
-            if owner.host != "dsh" or install_instance_ref(owner).config_root != root:
-                raise ConflictError(message=_SOURCE_CHANGED)
+    def _options(self, sources, security, source_id, choices):
         options = {
             "source_id": source_id,
             "roots": list(sources.roots),
             "types": list(sources.types),
             "egress": self._egress(security),
-            "job": self._job(target, include_changed=False),
+            "job": self._job(sources.install_id, include_changed=False),
         }
-        if install.host == "dsh" and sources.roots:
-            options["import_target"] = target
         if choices:
             options["root_choices"] = [
                 {"id": key, "path": path, "project": path != sources.roots[0]}
@@ -486,7 +483,9 @@ class PortalAgentImports:
     def _egress(self, security):
         settings = deepcopy(self._memory_settings or {})
         if self._configuration is not None:
-            fields = self._configuration.read(security=security)["fields"]
+            fields = self._configuration.read(
+                security=self._configuration_security or security,
+            )["fields"]
             for field in fields:
                 if not field.get("effective_known"):
                     continue
@@ -590,7 +589,7 @@ class PortalAgentImports:
                 self._plans.pop(next(iter(self._plans)))
             self._plans[plan.plan_id] = _Preview(
                 plan, grant, frozenset(report.replacements), summary, egress,
-                retry_writes=retry_writes, reextract=reextract, installation=install,
+                retry_writes=retry_writes, reextract=reextract,
                 prior_grant=current,
             )
         response = {"plan_id": plan.plan_id, "egress": egress, **summary}
@@ -598,59 +597,48 @@ class PortalAgentImports:
             response["retry_requires_confirmation"] = prior_egress != _fingerprint(egress)
         return response
 
-    def _pending_install(self, install_id, preview):
-        if self._closed:
+    def _check_pending(self, source_key, preview):
+        if self._closed or self._activity.reload_pending:
             raise ConflictError(message="Agent import service is closing")
+        target_install_id = self._http.target_install_id
+        if self._activity.disconnecting(target_install_id):
+            raise ConflictError(message="Agent import destination is disconnecting")
         if (
-            preview is None or preview.plan.install_id != install_id
+            preview is None or preview.plan.install_id != source_key
             or time.time() - preview.plan.created_at > _PLAN_TTL
         ):
             raise ConflictError(message="Agent import plan expired; preview again")
-        install = self._installation(install_id)
-        if not self._same_source(install, preview.installation):
-            raise ConflictError(message="Agent import authorization changed; preview again")
-        return install
 
-    def _apply(self, install_id, plan_id, security):
+    def _apply(self, source_key, plan_id, security):
         if not isinstance(plan_id, str) or not _PLAN_ID.fullmatch(plan_id):
             raise ValidationError("invalid Agent import plan ID")
-        # A Local probe waits for a subprocess. Never hold the shared activity
-        # lock across it, and don't probe for a replayed or expired plan.
+        # Resolve the source outside the activity lock: Local probes use a subprocess.
         with self._lock:
-            previous = self._job(install_id, plan_id)
+            previous = self._job(source_key, plan_id)
             if previous is not None:
                 return {"job": self._job_view(previous)}
             preview = self._plans.get(plan_id)
-            install = self._pending_install(install_id, preview)
-            recheck = install.host in {"dsh", "workbuddy"}
-            if not recheck:
-                self._start_import(install, preview, security)
-        if recheck:
-            return self._confirm_sources(install, preview, security)
-        return {"job": self._job_view(self._job(install_id, plan_id))}
-
-    def _confirm_sources(self, install, preview, security):
-        install_id = install.install_id
-        plan_id = preview.plan.plan_id
-        sources = self._http.source_roots(self._home, install)
+            self._check_pending(source_key, preview)
+        sources = self._http.source_roots(self._home, source_key)
+        if sources is None:
+            raise ConflictError(message=_SOURCE_CHANGED)
         with self._lock:
-            previous = self._job(install_id, plan_id)
+            previous = self._job(source_key, plan_id)
             if previous is not None:
                 return {"job": self._job_view(previous)}
             if self._plans.get(plan_id) is not preview:
                 raise ConflictError(message="Agent import plan expired; preview again")
-            install = self._pending_install(install_id, preview)
-            if install.host == "dsh":
-                owner = sources.dsh_owner(self._home, install, self._http.installation_active)
-                if owner != install_id or sources.roots != preview.grant.roots:
-                    raise ConflictError(message=_SOURCE_CHANGED)
-            else:
-                choices = _root_choices(install, sources)
-                roots_available = set(preview.grant.roots).issubset(choices.values())
-                if not roots_available or not preview.grant.types.issubset(sources.types):
-                    raise ConflictError(message=_SOURCE_CHANGED)
-            self._start_import(install, preview, security)
-        return {"job": self._job_view(self._job(install_id, plan_id))}
+            self._check_pending(source_key, preview)
+            choices = _root_choices(sources) if sources.host == "workbuddy" else {}
+            available = choices.values() if choices else sources.roots
+            if not set(preview.grant.roots).issubset(available):
+                raise ConflictError(message=_SOURCE_CHANGED)
+            if not preview.grant.types.issubset(sources.types):
+                raise ConflictError(message=_SOURCE_CHANGED)
+            if not self._authorize(security, "write"):
+                raise PermissionDeniedError(message="Agent import access denied")
+            self._start_import(sources, preview, security)
+        return {"job": self._job_view(self._job(source_key, plan_id))}
 
     def _job_view(self, job):
         if job is None:
@@ -665,8 +653,15 @@ class PortalAgentImports:
         plan_id = preview.plan.plan_id
         if preview.egress != self._egress(security):
             raise ConflictError(message="Agent import destinations changed; preview again")
-        if not self._activity.accepts(install_id, self._target):
-            raise AgentImportBusyError()
+        target_install_id = self._http.target_install_id or None
+        with self._lock:
+            self._check_pending(install_id, preview)
+            if (
+                self._activity.disconnecting(target_install_id)
+            ):
+                raise ConflictError(message="Agent import destination is disconnecting")
+            if not self._activity.accepts(install_id, self._target):
+                raise AgentImportBusyError()
         self._create_job(preview, state="queued")
         try:
             self._save_grant(install_id, preview.grant, expected=preview.prior_grant)
@@ -679,45 +674,21 @@ class PortalAgentImports:
                 plan_id=plan_id,
                 install_id=install_id,
                 target=self._target,
-                target_install_id=self._http.target_install_id or None,
+                target_install_id=target_install_id,
                 run=partial(self._execute_queued, install, preview, security),
             ))
         except RuntimeError:
             self._finish_job(plan_id, "interrupted")
             raise
 
-    @staticmethod
-    def _same_source(current, install):
-        if current is None or current.state != STATE_CONNECTED:
-            return False
-        if current.host != install.host or current.instance != install.instance:
-            return False
-        return current.actor == install.actor
-
-    def _grant_matches(self, install, expected_grant):
-        current = _load_install(self._home, install.install_id)
-        source_ok = self._same_source(current, install)
-        stored_ok = self._load_grant(install.install_id) == expected_grant
-        installation_ok = self._http.installation_active(self._home, install.install_id)
-        matched = source_ok and stored_ok and installation_ok
-        if not matched:
-            logger.debug(
-                "Agent import grant rejected: source=%s stored=%s installation=%s",
-                source_ok, stored_ok, installation_ok,
-            )
-        return matched
-
     def _run(
-        self, install, grant, security, *, expected_grant=None, plan=None,
+        self, install: ImportSource, grant, security, *, expected_grant=None, plan=None,
         retry_writes=None, reextract=None,
     ):
         reading = plan is None
         with ExitStack() as stack:
             target_install_id = self._http.target_install_id
-            if (
-                not reading and target_install_id
-                and target_install_id != install.install_id
-            ):
+            if not reading and target_install_id:
                 stack.enter_context(file_lock(
                     self._home.installs_dir / target_install_id / "sync.lock",
                     timeout=0.05,
@@ -730,9 +701,11 @@ class PortalAgentImports:
                     check_target_outputs=True, isolate_unconfirmed=True,
                     retry_writes=retry_writes, reextract=reextract,
                     lock_path=(None if reading else
-                               self._home.installs_dir / install.install_id / "sync.lock"),
+                               self._db.parent / f"{install.install_id}.lock"),
                     grant_check=lambda _current: (
-                        not self._closed and self._grant_matches(install, expected_grant)
+                        not self._closed
+                        and self._load_grant(install.install_id) == expected_grant
+                        and self._authorize(security, "read" if reading else "write")
                     ),
                 )
                 manual_grant = replace(
@@ -743,6 +716,9 @@ class PortalAgentImports:
                     security, install, READERS[install.host](),
                     SourceAccess(manual_grant, skip_truncated=True),
                     manual_grant, dry_run=reading, plan=plan,
+                    source_lock_path=(
+                        None if reading else source_sync_lock_path(self._home, install.install_id)
+                    ),
                 )
 
     def _execute_queued(self, install, preview, security):
@@ -754,24 +730,18 @@ class PortalAgentImports:
             if not self._authorize(security, "write"):
                 self._finish_job(job_id, "interrupted")
                 return
-            current = self._installation(install.install_id)
-            if not self._same_source(current, preview.installation):
-                raise PlanChanged("import installation changed while queued")
-            if not self._grant_matches(install, preview.grant):
+            if self._load_grant(install.install_id) != preview.grant:
                 raise PlanChanged("import authorization changed while queued")
-            if install.host in {"dsh", "workbuddy"}:
-                sources = self._http.source_roots(self._home, install)
-                if install.host == "dsh":
-                    owner = sources.dsh_owner(
-                        self._home, install, self._http.installation_active,
-                    )
-                    if owner != install.install_id or sources.roots != preview.grant.roots:
-                        raise PlanChanged(_SOURCE_CHANGED)
-                else:
-                    choices = _root_choices(install, sources)
-                    roots_available = set(preview.grant.roots).issubset(choices.values())
-                    if not roots_available or not preview.grant.types.issubset(sources.types):
-                        raise PlanChanged(_SOURCE_CHANGED)
+            sources = self._http.source_roots(self._home, install.install_id)
+            if sources is None:
+                raise PlanChanged(_SOURCE_CHANGED)
+            choices = _root_choices(sources) if sources.host == "workbuddy" else {}
+            available = choices.values() if choices else sources.roots
+            if (
+                not set(preview.grant.roots).issubset(available)
+                or not preview.grant.types.issubset(sources.types)
+            ):
+                raise PlanChanged(_SOURCE_CHANGED)
             if preview.egress != self._egress(security):
                 raise PlanChanged("import data destinations changed")
             self._mark_job_running(job_id)

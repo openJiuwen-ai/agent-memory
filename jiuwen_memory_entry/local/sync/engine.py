@@ -101,16 +101,31 @@ class ScanSyncMixin:
         limit: int | None = None,
         install_lock: bool = True,
         plan: SyncPlan | None = None,
+        source_lock_path: Path | None = None,
     ) -> SyncReport:
         report = SyncReport()
-        lock = None
-        if install_lock and self.lock_path is not None:
-            lock = file_lock(
-                self.lock_path,
-                timeout=0.05,
-                conflict_message="sync already running for this install",
-            )
-            lock.__enter__()
+        locks = []
+        try:
+            if install_lock and self.lock_path is not None:
+                lock = file_lock(
+                    self.lock_path,
+                    timeout=0.05,
+                    conflict_message="sync already running for this install",
+                )
+                lock.__enter__()
+                locks.append(lock)
+            if not dry_run and source_lock_path is not None:
+                source_lock = file_lock(
+                    source_lock_path,
+                    timeout=0.05,
+                    conflict_message="sync already running for this source",
+                )
+                source_lock.__enter__()
+                locks.append(source_lock)
+        except BaseException:
+            for lock in reversed(locks):
+                lock.__exit__(None, None, None)
+            raise
         try:
             if not self.grant_still_valid(grant):
                 report.failed.append(("", "SyncAuthorizationChanged"))
@@ -179,7 +194,7 @@ class ScanSyncMixin:
                     dry_run=dry_run, since=since, limit=limit, target_presence=target_presence,
                 )
         finally:
-            if lock is not None:
+            for lock in reversed(locks):
                 lock.__exit__(None, None, None)
 
     def _run_scan(

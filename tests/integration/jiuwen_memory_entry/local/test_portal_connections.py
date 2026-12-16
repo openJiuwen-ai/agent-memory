@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, replace
 from http.cookiejar import CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
@@ -993,7 +993,7 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
 
     def import_request(browser, action, **fields):
         status, response = browser.call(
-            "agent_import", {"action": action, "install_id": install_id, **fields}
+            "agent_import", {"action": action, "source_key": source_key, **fields}
         )
         assert status == 200, response
         return response
@@ -1009,6 +1009,7 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
     with running_http_portal(config) as browser:
         assert Browser(browser.base).post("/v1/agent_import", {"action": "options"})[0] == 404
         card = browser.perform("scan")["codex", ""]
+        source_key = card["import_target"]
         card = browser.perform("connect", target=card["target"])["codex", ""]
         install_id = card["target"]
         assert browser.agents()["history_import"]
@@ -1049,9 +1050,10 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
         assert status == 200 and found["items"], found
         repeat = import_request(browser, "preview", **selection)
         assert (repeat["added"], repeat["already_imported"]) == (0, 2), repeat
-        assert browser.agents()["import_jobs"][install_id]["job_id"] == job["job_id"]
-        task = browser.agents()["import_tasks"][0]
-        assert (task["job_id"], task["install_id"]) == (job["job_id"], install_id)
+        agents = browser.agents()
+        assert agents["import_jobs"][source_key]["job_id"] == job["job_id"]
+        task = agents["import_tasks"][0]
+        assert (task["job_id"], task["install_id"]) == (job["job_id"], source_key)
         if not durable:
             imported = next(
                 item for item in result["items"] if "mint tea" in memory_content(item)
@@ -1128,11 +1130,11 @@ def test_http_portal_workbuddy_imports_only_memory_content(tmp_path, monkeypatch
     with running_http_portal(config) as browser:
         key = ("workbuddy", "community")
         card = browser.perform("scan")[key]
-        install_id = browser.perform("connect", target=card["target"])[key]["target"]
+        source_key = card["import_target"]
 
         def request(action, **fields):
             status, response = browser.call(
-                "agent_import", {"action": action, "install_id": install_id, **fields}
+                "agent_import", {"action": action, "source_key": source_key, **fields}
             )
             assert status == 200, response
             return response
@@ -1267,10 +1269,11 @@ def _check_session_import(tmp_path, host, variant, source_path):
                 card = browser.perform("scan")[host, variant]
                 card = browser.perform("connect", target=card["target"])[host, variant]
                 install_id = card["target"]
+                source_key = card["import_target"]
 
                 def request(action, **payload):
                     status, result = browser.call("agent_import", {
-                        "action": action, "install_id": install_id, **payload,
+                        "action": action, "source_key": source_key, **payload,
                     })
                     assert status == 200, result
                     return result
@@ -1322,10 +1325,11 @@ def _check_session_import(tmp_path, host, variant, source_path):
                     cards = browser.perform("connect", target=desktop["target"])
                     desktop = cards["dsh", "desktop"]
                     assert desktop["target"] != install_id
-                    assert desktop["import_target"] == install_id
+                    assert desktop["import_target"] == source_key
                     assert cards["dsh", "web"]["target"] == install_id
-                    assert browser.agents()["import_jobs"][install_id]["job_id"] == job["job_id"]
-                    assert browser.agents()["import_tasks"][0]["job_id"] == job["job_id"]
+                    agents = browser.agents()
+                    assert agents["import_jobs"][source_key]["job_id"] == job["job_id"]
+                    assert agents["import_tasks"][0]["job_id"] == job["job_id"]
                 repeat = request("preview", **selection)
                 assert (repeat["added"], repeat["already_imported"]) == (0, 1), repeat
 
@@ -1361,20 +1365,20 @@ def _check_session_import(tmp_path, host, variant, source_path):
                     desk = next(c for c in clients if c["variant"] == "desktop")
                     assert not desk["found"] and desk["status"] == "connected"
                     code, options = app.call("agent_import", {
-                        "action": "options", "install_id": desk["target"],
+                        "action": "options", "source_key": desk["import_target"],
                     })
-                    assert code == 200 and options["import_target"] == install_id
+                    assert code == 200 and desk["import_target"] == source_key
                     assert options["types"] == ["session_turn"]
                     assert options["source_id"] == selection["source_id"]
                     assert options["job"]["job_id"] == job["job_id"]
                     code, repeated = app.call("agent_import", {
-                        "action": "preview", "install_id": options["import_target"], **selection,
+                        "action": "preview", "source_key": source_key, **selection,
                     })
                     assert code == 200 and repeated["already_imported"] == 1, repeated
                     remaining = app.perform("disconnect", target=desk["target"])
                     assert remaining["dsh", "web"]["status"] == "connected"
                     code, result = app.call("agent_import", {
-                        "action": "options", "install_id": install_id,
+                        "action": "options", "source_key": source_key,
                     })
                     assert code == 200 and result["types"] == ["session_turn"]
                     assert result["job"]["job_id"] == job["job_id"]
@@ -2209,13 +2213,12 @@ def test_operator_portal_imports_history_into_the_bound_installation(
     assert state["history_import"] is True
 
     cards = browser.perform("scan")
-    cards = browser.perform("connect", target=cards[host, edition]["target"])
-    assert cards[host, edition]["status"] == "connected"
-    source_id = cards[host, edition]["target"]
+    assert cards[host, edition]["status"] == "available"
+    source_key = cards[host, edition]["import_target"]
 
     def import_request(action, **fields):
         status, result = browser.call(
-            "agent_import", {"action": action, "install_id": source_id, **fields}
+            "agent_import", {"action": action, "source_key": source_key, **fields}
         )
         assert status == 200, result
         return result
@@ -2254,12 +2257,13 @@ def test_operator_portal_imports_history_into_the_bound_installation(
     }
     assert item["system_metadata"]["source_app"] == host
     assert marker in source.read_text(encoding="utf-8")
+    assert browser.perform("scan")[host, edition]["status"] == "available"
 
     standalone = Browser(f"http://127.0.0.1:{discovery.port}")
     standalone.bootstrap(operator_url(home))
     assert not standalone.agents().get("history_import")
     status, denied = standalone.call(
-        "agent_import", {"action": "options", "install_id": source_id}
+        "agent_import", {"action": "options", "source_key": source_key}
     )
     assert status == 403, denied
 
@@ -2290,6 +2294,7 @@ def test_operator_import_preserves_cli_sync_policy(service, tmp_path):
     cards = browser.perform("scan")
     cards = browser.perform("connect", target=cards["codex", ""]["target"])
     source_id = cards["codex", ""]["target"]
+    source_key = cards["codex", ""]["import_target"]
     cli_grant = dataclasses.replace(
         new_grant([str(codex)], types={"fact"}, target_space="default"),
         interval=3600, mirror_deletes=True,
@@ -2297,24 +2302,281 @@ def test_operator_import_preserves_cli_sync_policy(service, tmp_path):
     source = _load_install(home, source_id)
     _update_record(home, source, sync=cli_grant.as_dict())
     options = browser.call(
-        "agent_import", {"action": "options", "install_id": source_id},
+        "agent_import", {"action": "options", "source_key": source_key},
     )[1]
     preview = browser.call("agent_import", {
-        "action": "preview", "install_id": source_id,
+        "action": "preview", "source_key": source_key,
         "source_id": options["source_id"], "types": ["fact"],
     })[1]
     job = browser.call("agent_import", {
-        "action": "apply", "install_id": source_id, "plan_id": preview["plan_id"],
+        "action": "apply", "source_key": source_key, "plan_id": preview["plan_id"],
     })[1]["job"]
     deadline = time.monotonic() + 20
     while job["state"] in {"queued", "running"}:
         assert time.monotonic() < deadline
         time.sleep(0.05)
         job = browser.call("agent_import", {
-            "action": "status", "install_id": source_id, "job_id": job["job_id"],
+            "action": "status", "source_key": source_key, "job_id": job["job_id"],
         })[1]["job"]
     assert (job["state"], job["added"], job["unprocessed"]) == ("complete", 1, 0), job
     assert _load_install(home, source_id).sync == cli_grant.as_dict()
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("disconnect_host", ["desktop", "web", "destination"])
+def test_local_portal_disconnect_does_not_stop_history_import(
+    tmp_path, monkeypatch, disconnect_host,
+):
+    entered, release = Event(), Event()
+
+    class Model(BaseHTTPRequestHandler):
+        def handle_post(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            prompt = data["messages"][-1]["content"]
+            source = re.search(r"(?m)^\[ID: ([^\]\r\n]+)\]", prompt)
+            marker = re.search(r"history-import-case-(\d+)", prompt)
+            candidates = []
+            if source and marker:
+                entered.set()
+                if not release.wait(30):
+                    self.send_error(504)
+                    return
+                candidates.append({
+                    "source_id": source[1], "target": "fact", "tier": "semantic",
+                    "memory_class": "long_term_memory", "confidence": 0.95,
+                    "content": f"Verified import item {marker[1]}.", "tags": ["test"],
+                })
+            raw = json.dumps({"choices": [{"message": {"content": json.dumps(candidates)}}]})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(raw.encode())
+
+    setattr(Model, "do_POST", Model.handle_post)
+
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    dsh = tmp_path / "JIUWEN_DSH_HOME"
+    for variant in ("desktop", "web"):
+        (dsh / "profiles" / variant).mkdir(parents=True)
+    for index in range(4):
+        source = dsh / "sessions" / "project" / f"session-{index}" / "session.v4.jsonl.zstd"
+        source.parent.mkdir(parents=True)
+        events = [
+            {"type": "user/message", "data": {
+                "text": f"history-import-case-{index} prefers tea.", "source": "user",
+            }},
+            {"type": "assistant/message", "data": {"text": "Got it."}},
+            {"type": "turn/end"},
+        ]
+        raw = "\n".join(map(json.dumps, events))
+        source.write_bytes(zstandard.ZstdCompressor().compress(raw.encode()))
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    codex.mkdir()
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    hermes = tmp_path / "JIUWEN_HERMES_HOME" / "profiles" / "work"
+    hermes.mkdir(parents=True)
+    (hermes / "config.yaml").write_text("model: keep\n", encoding="utf-8")
+
+    home = MemoryHome(tmp_path / "memory")
+    owner = Scope(org="local", user="import-owner")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
+        model_url = f"http://127.0.0.1:{model.server_port}/v1"
+        init_home(home, document_root=tmp_path / "documents", model=ModelSettings(
+            llm_base_url=model_url, llm_model="local-test",
+            embedder_base_url="http://127.0.0.1:1/v1", embedder_model="offline",
+        ))
+        _local_only(home.service_config)
+        settings = yaml.safe_load(home.service_config.read_text(encoding="utf-8"))
+        settings["memory_api"].update({
+            "llm": {"default": {"target": "openai", "params": {
+                "llm_base_url": model_url, "llm_model": "local-test", "llm_api_key": "local-test",
+            }}},
+            "extractor": {"default": {"target": "agent_llm", "params": {"llm": "default"}}},
+        })
+        settings["memory_api"]["globals"]["memory_consolidation"] = {"enabled": False}
+        home.service_config.write_text(yaml.safe_dump(settings), encoding="utf-8")
+        thread = Thread(target=model.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with running_service(home, tmp_path / "resident.log") as discovery:
+                give_test_clients_membership(home, discovery, reader=owner)
+                base = f"http://127.0.0.1:{discovery.port}"
+                operator = Browser(base)
+                operator.bootstrap(operator_url(home))
+                cards = operator.perform("scan")
+                for key in (("codex", ""), ("dsh", "desktop"), ("dsh", "web")):
+                    cards = operator.perform("connect", target=cards[key]["target"])
+                    assert cards[key]["status"] == "connected"
+                destination = cards["codex", ""]["target"]
+                # The destination role is personal. Keep the real Codex connection
+                # and change only its test identity so its card can disconnect it.
+                install = replace(_load_install(home, destination), actor=owner)
+                _write_record(home, install)
+                step_token(home, install)
+                source_key = cards["dsh", "desktop"]["import_target"]
+                assert cards["dsh", "web"]["import_target"] == source_key
+                is_destination = disconnect_host == "destination"
+                key = ("codex", "") if is_destination else ("dsh", disconnect_host)
+                reader = Browser(base)
+                reader.bootstrap(operator_url(home, target_install_id=destination))
+                destination_token = (
+                    home.installs_dir / destination / "token"
+                ).read_text(encoding="utf-8").strip()
+                reload_generation = ServiceClient(discovery, destination_token).status()[
+                    "reload_generation"
+                ]
+                hermes_target = ""
+
+                def request(action, **fields):
+                    return reader.call("agent_import", {
+                        "action": action, "source_key": source_key, **fields,
+                    })
+
+                try:
+                    code, options = request("options")
+                    assert code == 200, options
+                    selection = {"source_id": options["source_id"], "types": ["session_turn"]}
+                    code, preview = request("preview", **selection)
+                    assert code == 200 and preview["added"] == 4, preview
+                    code, result = request("apply", plan_id=preview["plan_id"])
+                    assert code == 200, result
+                    assert entered.wait(10)
+                    job_id = result["job"]["job_id"]
+                    if is_destination:
+                        assert reader.agents("disconnect", target=destination)["busy"]
+                    else:
+                        cards = reader.perform("disconnect", target=cards[key]["target"])
+                        assert cards[key]["status"] == "disconnected"
+                        if disconnect_host == "desktop":
+                            cards = reader.perform(
+                                "connect", target=cards["hermes", "work"]["target"],
+                            )
+                            assert cards["hermes", "work"]["status"] == "connected"
+                            hermes_target = cards["hermes", "work"]["target"]
+                            assert not release.is_set()
+                    active = reader.agents()["import_jobs"][source_key]
+                    assert (active["job_id"], active["state"], active["unprocessed"]) == (
+                        job_id, "running", 4,
+                    )
+                finally:
+                    release.set()
+
+                def wait_for_agents(browser, matches):
+                    deadline = time.monotonic() + 20
+                    while time.monotonic() < deadline:
+                        try:
+                            status, state = browser.call("agent_connections", {"action": "status"})
+                        except (OSError, URLError):
+                            status, state = 503, {}
+                        if status == 200 and matches(state):
+                            return state
+                        assert status in (200, 503), state
+                        time.sleep(0.1)
+                    raise AssertionError("Portal did not report the completed operation")
+
+                if is_destination:
+                    wait_for_agents(operator, lambda state: not state["busy"] and any(
+                        client["host"] == "codex" and client["status"] == "disconnected"
+                        for client in state["clients"]
+                    ))
+                    ledger = home.data_dir / "portal-import" / "local_sync.db"
+                    with closing(sqlite3.connect(ledger)) as db:
+                        state, summary = db.execute(
+                            "SELECT state, summary FROM portal_import_job WHERE id=?", (job_id,),
+                        ).fetchone()
+                    assert state == "complete"
+                    assert json.loads(summary)["created_memories"] == 4
+                    assert request("status", job_id=job_id)[0] == 403
+                else:
+                    final = wait_for_agents(reader, lambda state: (
+                        state["import_jobs"][source_key]["state"] != "running"
+                    ))["import_jobs"][source_key]
+                    assert (final["state"], final["unprocessed"], final["created_memories"]) == (
+                        "complete", 0, 4,
+                    ), final
+                    if disconnect_host == "desktop":
+                        token = (
+                            home.installs_dir / hermes_target / "token"
+                        ).read_text(encoding="utf-8").strip()
+                        client = ServiceClient(discovery, token)
+                        deadline = time.monotonic() + 20
+                        while time.monotonic() < deadline:
+                            try:
+                                status = client.status()
+                            except ServiceUnavailable:
+                                time.sleep(0.1)
+                                continue
+                            if (
+                                status["reload_generation"] > reload_generation
+                                and not status["reloading"]
+                                and not status["reload_deferred"]
+                            ):
+                                break
+                            time.sleep(0.1)
+                        else:
+                            pytest.fail("deferred reload did not run after the import completed")
+                    code, rows = reader.call("list", personal_list(source="dsh"))
+                    assert code == 200 and rows["count"] == 4, rows
+        finally:
+            model.shutdown()
+            thread.join()
+
+
+def test_operator_import_uses_saved_host_directory_after_service_start(
+    service, tmp_path, monkeypatch,
+):
+    home, discovery = service
+    target = Installation(
+        "jiuwenswarm-late-target", "jiuwenswarm", "jiuwenswarm-late-target",
+        Scope(org="local", user="late-owner"), "default", state=STATE_CONNECTED,
+    )
+    _write_record(home, target)
+    step_token(home, target)
+    codex = tmp_path / "late-codex"
+    (codex / "memories").mkdir(parents=True)
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    (codex / "memories" / "facts.md").write_text("# Facts\n\n- late root\n", encoding="utf-8")
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(codex))
+    dsh = tmp_path / "late-dsh"
+    for profile in ("desktop", "web"):
+        (dsh / "profiles" / profile).mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(dsh))
+    give_test_clients_membership(home, discovery, reader=target.actor)
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(
+        operator_url(home, target_install_id=target.install_id, agent="jiuwenswarm")
+    )
+    cards = browser.perform("scan")
+    source_key = cards["codex", ""]["import_target"]
+    status, options = browser.call(
+        "agent_import", {"action": "options", "source_key": source_key},
+    )
+    assert status == 200
+    assert options["roots"] == [str(codex)]
+    assert "fact" in options["types"]
+
+    cards = browser.perform("connect", target=cards["dsh", "web"]["target"])
+    web_id = cards["dsh", "web"]["target"]
+    dsh_key = cards["dsh", "web"]["import_target"]
+    status, options = browser.call("agent_import", {"action": "options", "source_key": dsh_key})
+    assert status == 200, options
+    assert options["roots"] == [str(dsh)]
+    assert options["types"] == ["session_turn"]
+
+    desktop = cards["dsh", "desktop"]
+    cards = browser.perform("connect", target=desktop["target"])
+    desk_id = cards["dsh", "desktop"]["target"]
+    assert desk_id != web_id
+    assert cards["dsh", "desktop"]["import_target"] == dsh_key
+    assert cards["dsh", "web"]["import_target"] == dsh_key
+    cards = browser.perform("disconnect", target=web_id)
+    assert cards["dsh", "web"]["status"] == "disconnected"
+    assert cards["dsh", "web"]["import_target"] == dsh_key
+    status, current = browser.call("agent_import", {"action": "options", "source_key": dsh_key})
+    assert status == 200 and current == options, current
 
 
 def test_operator_import_grants_are_partitioned_by_target(service, tmp_path):
@@ -2347,35 +2609,34 @@ def test_operator_import_grants_are_partitioned_by_target(service, tmp_path):
 
     first = portal(targets[0])
     cards = first.perform("scan")
-    cards = first.perform("connect", target=cards["codex", ""]["target"])
-    source_id = cards["codex", ""]["target"]
+    source_key = cards["codex", ""]["import_target"]
     options = first.call(
-        "agent_import", {"action": "options", "install_id": source_id},
+        "agent_import", {"action": "options", "source_key": source_key},
     )[1]
     preview = first.call("agent_import", {
-        "action": "preview", "install_id": source_id,
+        "action": "preview", "source_key": source_key,
         "source_id": options["source_id"], "types": ["fact"],
     })[1]
     job = first.call("agent_import", {
-        "action": "apply", "install_id": source_id, "plan_id": preview["plan_id"],
+        "action": "apply", "source_key": source_key, "plan_id": preview["plan_id"],
     })[1]["job"]
     deadline = time.monotonic() + 20
     while job["state"] in {"queued", "running"}:
         assert time.monotonic() < deadline
         time.sleep(0.05)
         job = first.call("agent_import", {
-            "action": "status", "install_id": source_id, "job_id": job["job_id"],
+            "action": "status", "source_key": source_key, "job_id": job["job_id"],
         })[1]["job"]
     assert job["state"] == "complete"
 
     second = portal(targets[1])
     second_preview = second.call("agent_import", {
-        "action": "preview", "install_id": source_id,
+        "action": "preview", "source_key": source_key,
         "source_id": options["source_id"], "types": ["fact"],
     })[1]
     assert second_preview["added"] == 1
     first_again = first.call("agent_import", {
-        "action": "preview", "install_id": source_id,
+        "action": "preview", "source_key": source_key,
         "source_id": options["source_id"], "types": ["fact"],
     })[1]
     assert first_again["already_imported"] == 1

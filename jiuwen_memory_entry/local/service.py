@@ -78,8 +78,10 @@ from jiuwen_memory_entry.local.install import (  # noqa: E402
     _install_dir,
     _load_install,
     _read_record,
+    covered_instances,
     effective_capture,
 )
+from jiuwen_memory_entry.local.locks import source_sync_lock_path  # noqa: E402
 from jiuwen_memory_entry.local.maintenance import claim_secret  # noqa: E402
 from jiuwen_memory_entry.local.profile import project_profile_context  # noqa: E402
 from jiuwen_memory_entry.local.scan import (  # noqa: E402
@@ -672,6 +674,7 @@ class _LocalHttpServer(HttpServer):
                         "protocol": discovery.PROTOCOL_VERSION,
                         "detached": self._service.detached,
                         "reloading": self._service.reloading,
+                        "reload_deferred": self._service.reload_deferred(),
                         "reload_generation": self._service.reload_generation,
                         "actor": {
                             name: getattr(security.auth.actor, name)
@@ -973,6 +976,7 @@ class _LocalHttpServer(HttpServer):
                             since=since,
                             limit=int(body["limit"]) if body.get("limit") else None,
                             plan=plan,
+                            source_lock_path=self._service.sync_source_lock_path(install),
                         )
                     except PlanChanged as exc:
                         handler.send(
@@ -1515,6 +1519,7 @@ class _LocalHttpServer(HttpServer):
                             grant,
                             limit=1,
                             install_lock=False,
+                            source_lock_path=self._service.sync_source_lock_path(install),
                         )
                     if report.failed or report.truncated:
                         reason = (
@@ -1723,45 +1728,38 @@ class _LocalAgentImportTarget:
     def prepare_home(_home: MemoryHome) -> None:
         return None
 
-    def installation_active(self, home: MemoryHome, install_id: str) -> bool:
+    def installation_active(self, home: MemoryHome) -> bool:
+        install_id = self.target_install_id
+        install = _load_install(home, install_id)
+        if install is None or install.state != STATE_CONNECTED:
+            return False
+        if (install.actor.org, install.project, install.actor.user) != (
+            self.scope.org, self.scope.space, self.scope.user,
+        ):
+            return False
+        token_path = home.installs_dir / install_id / "token"
+        try:
+            token = token_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            return False
         store = LocalTokenStore(self.token_db)
         try:
-            for current_id in dict.fromkeys((self.target_install_id, install_id)):
-                install = _load_install(home, current_id)
-                if install is None or install.state != STATE_CONNECTED:
-                    return False
-                target_scope_changed = (
-                    self.scope.org != install.actor.org
-                    or self.scope.space != install.project
-                    or self.scope.user != install.actor.user
-                )
-                if current_id == self.target_install_id and target_scope_changed:
-                    return False
-                token_path = home.installs_dir / current_id / "token"
-                try:
-                    token = token_path.read_text(encoding="utf-8").strip()
-                except (OSError, UnicodeError):
-                    return False
-                auth = store.resolve(token) if token else None
-                if (
-                    auth is None
-                    or auth.actor != install.actor
-                    or store.install_for_digest(auth.credential_id) != current_id
-                ):
-                    return False
-            return True
+            auth = store.resolve(token) if token else None
+            return auth is not None and auth.actor == install.actor and (
+                store.install_for_digest(auth.credential_id) == install_id
+            )
         finally:
             store.close()
 
     @staticmethod
-    def source_roots(home: MemoryHome, install):
-        from jiuwen_memory_entry.local.portal_catalog import ImportSources
+    def source_roots(home: MemoryHome, source_key: str):
+        from jiuwen_memory_entry.local.portal_catalog import ImportSource
 
         try:
             completed = subprocess.run(
                 [
                     sys.executable, "-m", "jiuwen_memory_entry.local.portal_agents",
-                    str(home.root), "sources", install.install_id,
+                    str(home.root), "sources", source_key,
                 ],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -1770,22 +1768,24 @@ class _LocalAgentImportTarget:
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return ImportSources()
+            return None
         if completed.returncode:
-            return ImportSources()
+            return None
         try:
             result = json.loads(completed.stdout)
         except (TypeError, ValueError):
-            return ImportSources()
-        if not isinstance(result, dict):
-            return ImportSources()
+            return None
+        if not isinstance(result, dict) or result.get("install_id") != source_key:
+            return None
+        host = result.get("host")
+        if not isinstance(host, str) or host not in HOSTS:
+            return None
         roots, types = result.get("roots"), result.get("types")
-        profiles = result.get("dsh_profiles", [])
         projects = result.get("workbuddy_projects", [])
-        for values in (roots, types, profiles, projects):
+        for values in (roots, types, projects):
             if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
-                return ImportSources()
-        return ImportSources(tuple(roots), tuple(types), tuple(profiles), tuple(projects))
+                return None
+        return ImportSource(source_key, host, tuple(roots), tuple(types), tuple(projects))
 
 
 @dataclass(frozen=True)
@@ -1820,7 +1820,7 @@ class LocalService:
         self._portal_imports: dict[_PortalImportKey, object] = {}
         self.agent_connections = PortalAgentConnections(
             home, lambda security, _operation: is_operator(security, self.token_db()),
-            operator_homes=True, check_disconnect=self._check_portal_import_disconnect,
+            operator_homes=True, before_disconnect=self._portal_import_activity.before_disconnect,
         )
         self.nonce = secrets.token_hex(16)
         self._portal_sessions = BrowserSessions()
@@ -1903,7 +1903,7 @@ class LocalService:
             or target_security.auth.actor != install.actor
         ):
             return None
-        imports = self._portal_import_manager(policy.install_id, target_scope)
+        imports = self._portal_import_manager(policy.install_id, target_scope, security)
         return imports, target_security, target_scope
 
     @staticmethod
@@ -1917,7 +1917,9 @@ class LocalService:
             session=target_scope.session,
         )
 
-    def _portal_import_manager(self, install_id: str, target_scope: Scope):
+    def _portal_import_manager(
+        self, install_id: str, target_scope: Scope, operator: RequestSecurityContext,
+    ):
         from jiuwen_memory_entry.local.portal_imports import PortalAgentImports
 
         key = self._portal_import_key(install_id, target_scope)
@@ -1925,6 +1927,8 @@ class LocalService:
             current = self._portal_imports.get(key)
             if current is not None:
                 return current
+
+            target = _LocalAgentImportTarget(target_scope, self.token_db(), install_id)
 
             def authorize(current_security, operation):
                 auth = getattr(current_security, "auth", None)
@@ -1940,17 +1944,7 @@ class LocalService:
                     policy = self._install_policy(current_security)
                 except (AgentMemoryError, OSError, ValueError):
                     return False
-                fresh = _load_install(self.home, policy.install_id)
-                return bool(
-                    policy.install_id == install_id
-                    and fresh is not None
-                    and fresh.state == STATE_CONNECTED
-                    and auth.actor == fresh.actor
-                )
-
-            target = _LocalAgentImportTarget(
-                target_scope, self.token_db(), install_id,
-            )
+                return policy.install_id == install_id and target.installation_active(self.home)
             configuration = self._server.configuration if self._server is not None else None
             imports = PortalAgentImports(
                 self.home,
@@ -1959,16 +1953,11 @@ class LocalService:
                 authorize,
                 memory_settings=self._settings.get("memory_api"),
                 configuration=configuration,
+                configuration_security=operator,
                 activity=self._portal_import_activity,
             )
             self._portal_imports[key] = imports
             return imports
-
-    def _check_portal_import_disconnect(self, install_id: str) -> None:
-        with self._portal_import_lock:
-            managers = tuple(self._portal_imports.values())
-        for manager in managers:
-            manager.check_disconnect(install_id)
 
     def _close_portal_imports(self) -> None:
         with self._portal_import_lock:
@@ -1992,6 +1981,15 @@ class LocalService:
 
     def sync_lock_path(self, install_id: str) -> Path:
         return self.home.installs_dir / install_id / "sync.lock"
+
+    def sync_source_lock_path(self, install) -> Path | None:
+        """Return the execution lock shared with Portal imports of this history."""
+        from jiuwen_memory_entry.local.portal_catalog import import_target
+
+        keys = {
+            import_target(ref) for ref in covered_instances(install) if ref.config_root
+        }
+        return source_sync_lock_path(self.home, keys.pop()) if len(keys) == 1 else None
 
     def sync_grant_check(self, install, grant):
         from jiuwen_memory_entry.local.install import _load_install
@@ -2017,6 +2015,13 @@ class LocalService:
     @property
     def reload_generation(self) -> int:
         return self._reload_generation
+
+    def reload_deferred(self) -> bool:
+        with self._portal_import_activity.lock:
+            return bool(
+                self._portal_import_activity.reload_pending
+                and self._portal_import_activity.busy()
+            )
 
     def touch(self) -> None:
         with self._lock:
@@ -2050,10 +2055,12 @@ class LocalService:
             return len(self._leases)
 
     def request_reload(self) -> int:
-        with self._lock:
+        activity = self._portal_import_activity
+        with activity.lock, self._lock:
             self._reload_requested += 1
             target = self._reload_requested
-            self._reloading = True
+            activity.reload_pending = True
+            self._reloading = not activity.busy()
             self._reload.set()
         return target
 
@@ -2359,6 +2366,8 @@ class LocalService:
         scan_worker = self._scan_proc
         if self.agent_connections.busy or (scan_worker is not None and scan_worker.poll() is None):
             return False
+        if self._portal_import_activity.busy() or self._portal_import_activity.reload_pending:
+            return False
         if self._resident():
             return False
         server = self._server
@@ -2386,9 +2395,14 @@ class LocalService:
         thread.start()
         try:
             while not self._stop.is_set():
-                if self._reload.is_set():
-                    self._reload.clear()
-                    self._reloading = True
+                with self._portal_import_activity.lock:
+                    reload_ready = self._reload.is_set() and (
+                        not self._portal_import_activity.busy()
+                    )
+                    if reload_ready:
+                        self._reload.clear()
+                        self._reloading = True
+                if reload_ready:
                     self._drain()
                     return
                 if self.should_exit_idle():
@@ -2436,10 +2450,12 @@ class LocalService:
                 except BaseException:
                     self._close_cycle(httpd, server)
                     raise
-                self._reloading = False
                 # 新 runtime 已启动并可服务：把已完成代数推进到当前请求值，
                 # 覆盖窗口内合并的多次 reload 请求。
-                self._reload_generation = self._reload_requested
+                with self._portal_import_activity.lock:
+                    self._reload_generation = self._reload_requested
+                    self._portal_import_activity.reload_pending = self._reload.is_set()
+                    self._reloading = False
                 self._recall_executor = RecallExecutor()
                 self._profile_recall_executor = RecallExecutor(max_workers=2)
                 self._summary_recall_executor = RecallExecutor(max_workers=2)
