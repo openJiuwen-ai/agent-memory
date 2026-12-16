@@ -1122,3 +1122,60 @@ def test_sync_apply_failure_after_a_successful_preview_exits_nonzero(
     # 预览与最终报告都会打印，取最后一行：报告才是退出码的来源。
     report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert report["failed"] == [["codex:memories#0", "LLMTimeoutError"]]
+
+
+@pytest.mark.parametrize("action, extra, expected", [
+    ("run", ["--yes"], [("/local/sync", None), ("/local/sync", 120.0)]),
+    ("run", ["--dry-run"], [("/local/sync", None)]),
+    ("recheck", [], [("/local/sync/recover", 120.0)]),
+    ("status", [], [("/local/sync/status", None)]),
+])
+def test_sync_request_timeout_by_operation(tmp_path, monkeypatch, action, extra, expected):
+    home, install_id = _codex_sync_install(tmp_path)
+    calls = []
+
+    class Fake:
+        def __init__(self, discovery, token):
+            pass
+
+        @staticmethod
+        def post(path, _payload, *, timeout=None):
+            calls.append((path, timeout))
+            return 200, {"failed": [], "plan_id": "plan-1"}
+
+    monkeypatch.setattr(cli, "ServiceClient", Fake)
+    monkeypatch.setattr(cli, "live_discovery", lambda _home: object())
+    assert cli.main([
+        "sync", action, "codex", "--install", install_id, *extra,
+        "--home", str(home.root),
+    ]) == 0
+    assert calls == expected, "only sync writes and recheck need the longer timeout"
+
+
+def test_sync_timeout_is_not_automatically_retried(tmp_path, monkeypatch, capsys):
+    import io
+    import urllib.request
+
+    home, install_id = _codex_sync_install(tmp_path)
+    found = discovery_module.Discovery(1, 12345, 1, "test", str(home.root), 0.0)
+    calls = []
+
+    def urlopen(request, *, timeout):
+        payload = json.loads(request.data)
+        calls.append(timeout)
+        if payload.get("dry_run"):
+            response = io.BytesIO(b'{"failed": [], "plan_id": "plan-1"}')
+            response.status = 200
+            return response
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(cli, "live_discovery", lambda _home: found)
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    assert cli.main([
+        "sync", "run", "codex", "--install", install_id, "--yes", "--home", str(home.root),
+    ]) == 1
+    assert calls == [10.0, 120.0], "a timeout must not resubmit a possibly executed write"
+    error = capsys.readouterr().err
+    assert "timed out after 120s" in error
+    assert "sync status" in error and "may still be running" in error
+    assert "unreachable" not in error
