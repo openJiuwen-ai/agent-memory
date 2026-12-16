@@ -85,7 +85,7 @@ def test_startup_scan_only_schedules_canonical_experience_document(tmp_path):
 @pytest.mark.parametrize("deleted", [False, True])
 def test_watchdog_ignores_events_for_noncanonical_experience_document(tmp_path, path, deleted):
     loop = Mock()
-    watchdog = LocalWatchdog(Mock(), str(tmp_path), Scope(), loop=loop)
+    watchdog = LocalWatchdog(Mock(supports_unowned_blocks=True), str(tmp_path), Scope(), loop=loop)
     watchdog.schedule_sync(str(tmp_path / path), deleted=deleted)
     loop.call_soon_threadsafe.assert_not_called()
 

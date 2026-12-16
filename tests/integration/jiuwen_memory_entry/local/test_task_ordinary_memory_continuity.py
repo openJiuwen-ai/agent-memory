@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 import pytest
-import yaml
 
 from jiuwen_memory.api import (
     Context,
     ContinuityWrite,
-    LocalTokenStore,
     Role,
     Scope,
     TaskRequest,
-    issue_token,
-    token_digest,
 )
 from jiuwen_memory.api.memory_api_impl.assembly import assemble_runtime
 from jiuwen_memory.common.errors import PermissionDeniedError
@@ -22,7 +18,7 @@ from jiuwen_memory.common.security.types import Surface
 from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
 from jiuwen_memory.control.types import SpaceMember, SpaceSpec
 from jiuwen_memory.storage.store_manager import StoreManagerProducer
-from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
+from jiuwen_memory_entry.local.home import MemoryHome, init_home
 from jiuwen_memory_entry.local.hooks import (
     CaptureRequest,
     HookService,
@@ -31,57 +27,17 @@ from jiuwen_memory_entry.local.hooks import (
 )
 from jiuwen_memory_entry.local.hosts import swarm_hook_scene
 from jiuwen_memory_entry.local.turns import TurnStore
-
-pytestmark = pytest.mark.integration
-
-MODEL = ModelSettings(
-    llm_base_url="http://127.0.0.1:1/v1",
-    llm_model="offline",
-    llm_api_key_ref="env:OFFLINE_KEY",
-    embedder_base_url="http://127.0.0.1:1/v1",
-    embedder_model="offline",
-    embedder_api_key_ref="env:OFFLINE_KEY",
+from tests.integration.jiuwen_memory_entry.local.fixtures import (
+    MODEL,
+)
+from tests.integration.jiuwen_memory_entry.local.fixtures import (
+    make_security as _make_security,
+)
+from tests.integration.jiuwen_memory_entry.local.fixtures import (
+    offline_local_config as _offline_local_config,
 )
 
-
-def _offline_local_config(home: MemoryHome, actor: Scope) -> dict:
-    settings = yaml.safe_load(home.service_config.read_text(encoding="utf-8"))
-    api = settings["memory_api"]
-    api["globals"]["watch_document"] = False
-    api["globals"]["continuity_connectors"] = {
-        "jiuwenswarm-1": {
-            "actor": {
-                "org": actor.org,
-                "space": actor.space,
-                "user": actor.user,
-                "agent": actor.agent,
-                "session": actor.session,
-            },
-            "projects": ["proj-a", "proj-b"],
-            "enabled": True,
-            "source_app": "jiuwenswarm",
-        }
-    }
-    api["tokenizer"] = {"default": {"target": "whitespace"}}
-    api["shadow_index"]["default"]["params"]["tokenizer"] = "default"
-    api["llm"] = {"default": "echo"}
-    api["embedder"] = {
-        "default": {"target": "hashing", "params": {"tokenizer": "default", "embedder_dim": 64}}
-    }
-    api["extractor"] = {"default": {"target": "keyword", "params": {"tokenizer": "default"}}}
-    api["reranker"] = {"default": {"target": "overlap", "params": {"tokenizer": "default"}}}
-    return settings
-
-
-def _make_security(home: MemoryHome, actor: Scope, *, role: Role = Role.USER):
-    token = issue_token()
-    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
-    try:
-        store.register(f"test-{role.value}-{actor.user}", token_digest(token), actor, role)
-        auth = store.resolve(token)
-    finally:
-        store.close()
-    return new_request_context(auth, surface=Surface.HTTP)
+pytestmark = pytest.mark.integration
 
 
 def test_bound_task_and_ordinary_memories_interoperate_within_project_space(tmp_path):

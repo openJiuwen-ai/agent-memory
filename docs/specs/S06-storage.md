@@ -677,19 +677,54 @@ shadow 索引；同进程的写入、`edit_md_file` 及完整对账须在读取�
 补偿）。**scope 原生隔离**：影子索引 `memory_unit` 表加 org/space/user/agent/session 五列
 （对齐 KV 五段等值 WHERE），与 project+category 列隔离正交——project 是收窄维
 （`IN ['', value]`），scope 是身份隔离维。`list_units_by_md`（看门狗跨 scope
-诊断）/`delete_units`（幂等按 unit_id）例外不限 scope。看门狗建新 unit 时按
-`latest_scope_by_md`（同 `list_units_by_md` 跨 scope 不限 WHERE 例外，`rowid DESC LIMIT 1`）
-在删除旧记录之前保存该 md 文件最新一条 unit 的 scope，供新增记录继承；文件全部正文被替换时仍保留原归属。无历史返 None 落空 Scope——修正补登 unit 落空 scope
-列、真实 scope 召回不可见的遗留。**召回与物化作用域口径**：`search_fulltext` /
+诊断）/`delete_units`（幂等按 unit_id）例外不限 scope。
+
+普通文件对账在删除前用 `latest_scope_by_md` 跨范围查询该文件最近插入且 org 非空的
+Scope，无有效历史返回 None。可唯一定位的一对一替换优先继承原条目。当最终 Scope 缺少
+org、文件从对账失败中恢复，或有无主正文消失时，所有未知新增正文只登记为无主块。
+若同一正文既有 active 记录又有无主记录，磁盘份数不足 active 条数加一时也按此处理。
+正文完全消失时删除全部匹配的 active 条目。已知历史和无主正文都不自动补登。
+
+无主块只按相对路径（以 `/` 分隔）和正文 hash 持久化，不参与列表、召回或写入去重。
+Windows 上，`list_units_by_md`、`latest_scope_by_md` 和 `document_units` 按与无主块
+相同的规则匹配路径，忽略大小写和分隔符差异。生命周期过滤和最新归属选择覆盖同一文件的
+全部拼写。POSIX 上记忆条目仍按原路径精确查询。路径匹配不改写存储的文件名或项目名。
+Windows 普通文档按大小写不敏感的文件名和固定目录名识别类别，项目名保留原拼写。
+单块替换优先读取原条目的项目名，其他补登使用 `latest_project_by_md(scope, md_filename)`
+查询同文件、同一完整五段 Scope 最近写入的项目名。无记录或后端未实现时返回空串。
+仅当项目名与路径推断值按平台规则等价时才沿用已存拼写，项目过滤仍精确匹配。
+
+`unowned_hashes_by_md(scope, md_filename)` 跨范围返回无主 hash 集合，
+`update_unowned_hashes_by_md(scope, md_filename, *, add, remove)` 原子增删该集合。
+显式写入相同正文保留隔离记录，直至文件中该正文完全消失。`list_md_filenames` 同时
+枚举有记忆或无主块的文件。同一文件只返回一次，优先保留记忆条目中的路径拼写。
+启动时在文档锁内调用 `quarantine_empty_watchdog_units()`，
+将确认属于旧看门狗的空归属普通 active 行转为无主块，同一事务分批删除原行及关联投影，
+返回移除条数。无法解码或已有受保护快照的记录不迁移。只更新隔离记录不计入同步文件数。
+
+`DocumentShadowIndex.supports_unowned_blocks` 默认关闭。启用 LocalWatchdog 必须在构造时
+确认该能力。后端须完整实现上述隔离查询、更新、文件枚举和迁移，以及下述故障恢复接口。
+未声明支持时，隔离及恢复方法抛出 `UnsupportedStorageCapabilityError`。
+声明支持却遗漏实现时，基类抛出 `NotImplementedError`，避免把缺失能力当作空结果。
+
+`pending_watchdog_paths()` 读取未完成对账的路径键，`set_pending_watchdog_paths(paths)`
+在文档锁内原子替换该集合。根路径 `.` 表示迁移或枚举失败，暂停事件同步且
+`health()` 抛出 `HealthCheckError`，下次完整对账保守处理所有现存文件。
+单文件失败只影响对应路径，其他文件继续对账。未核验文件不能触发隐私自动接管。
+恢复成功后清除相应记录。无法保存失败范围时，启动失败并释放监听器。
+实时事件与停机巡检共用路径键，删除事件在文档锁内复核磁盘，文件已存在时按现有内容同步。
+
+**召回与物化作用域口径**：`search_fulltext` /
 `search_vector` 与检索物化回读（`DomainStore.get_for_recall` → `get_units(..., relax_session=True)`）
 默认对 `org`/`space`/`user`/`agent` 四段严格等值（仅放宽 `session`），**仅当入参为非空 `space` 且完整 `KERNEL_COORD_KEYS`（`user`/`agent`/`session`）全空的纯空间 Scope**时按硬分区维（`org`/`space`）放宽主体维，防空主体维或仅 `session` 越权；普通向量召回保持 vec0 四倍过采样后过滤预算契约（不回落全表扫描，`ShadowRecaller` 全文路提供前置过滤互补），写入去重（`ShadowDedup`）要求实现声明 `supports_strict_scope=True` 并传 `strict_scope=True` 强制按完整五维前置预过滤；`DomainStore.get` / `get_units(..., relax_session=False)` /
 `find_unit_ids_by_content_hash` / `list_units` 仍五段严格等值（点查/列表不放宽）——召回与点查/列表口径
 不一致是有意为之的已知边界。
 
-**装配期降级**：embedder 未注入或 sqlite-vec 不可用时，shadow 降级为两表（`memory_unit` +
-`memory_fts`）模式——向量召回返空、倒排与全量存储照常（与 EntityStore 同属增强层降级，但
-shadow 是文档模式必需项而非可选增强，`write_document=true` 下不装配即数据面抛
-`UnsupportedStorageCapabilityError`）。
+**向量降级**。缺少 embedder 或 sqlite-vec 时，shadow 仍提供全量和全文检索，
+向量召回返回空列表。删除记忆和更新正文时仍要使历史向量失效。已有向量表但无法加载
+扩展时，同事务登记待删 rowid，扩展恢复后在连接可用前原子清理旧向量和待删记录。
+降级期间不生成新向量。文档模式仍要求装配 shadow，缺失时数据面抛出
+`UnsupportedStorageCapabilityError`。
 
 ## 数据结构
 
@@ -1186,6 +1221,7 @@ KV 是分片归属的唯一事实来源：只有分片 KV 在 `insert` 新的 `/
 群体长期文档使用 `memory/team_memory/{projects,teams,groups,agents}/{encoded_key}/MEMORY.md`。群体项目日记使用 `memory/team_memory/projects/{encoded_key}/daily_memory/YYYY-MM-DD.md`，普通项目日记使用 `memory/{project}/daily_memory/YYYY-MM-DD.md`。团队和 Group 目录键独立于项目。专家键中的冒号显示为下划线，字面下划线以百分号编码区分，原始专家身份可从规范路径反推。结构化落点标记和群体文档路径均可识别群体条目。已识别的群体条目若缺少布尔分享状态，按未分享处理。按已授权作者 scope 做内容哈希反查后精确核对文件名。通过 API 更新共享正文时，原条目所在 scope 是版本链的写入范围。
 
 群体项目日记继续按项目和日期共用 Markdown。project、team、group 和 shareable 由影子索引保留，正文文件无需额外标记。显式文档编辑沿用原条目的来源坐标。文件仍存在时，看门狗保留旧索引，仅在能确认同一用户归属时恢复手改的新正文，并清空 team 和 group。凭据分类按可能被改写的原条目保守继承。
+日期文件名在 Windows 上忽略扩展名大小写，在 POSIX 上仍要求小写 `.md`。
 
 不同来源坐标的独立新增可在同一群体日记文件中产生完全相同的正文块。对这些独立条目的改写、遗忘或删除要求正文块与有效索引条目能唯一对应。多个块匹配同一正文，或仅剩一个块但仍对应多个有效索引条目时，拒绝操作。若文件内已无该正文，授权的遗忘或删除可按目标 ID 清理其残留索引。
 
