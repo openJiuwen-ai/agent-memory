@@ -17,6 +17,7 @@ from jiuwen_memory_entry.local.hosts import (
     EntryRef,
     HostConfigConflict,
     HostInstall,
+    LegacyHostConfigConflict,
     atomic_host_text,
     configured_host_home,
 )
@@ -89,7 +90,14 @@ class HermesMcpWriter:
             if not isinstance(servers, dict):
                 raise ValueError(f"{path}: '{key}' is not an object")
             launch = install.mcp_server()
-            if SERVER in servers and not install.owned_mcp_server(servers[SERVER]):
+            previous_install_id = install.stale_mcp_install_id(servers.get(SERVER))
+            if (
+                SERVER in servers
+                and not install.owned_mcp_server(servers[SERVER])
+                and not previous_install_id
+            ):
+                if install.legacy_mcp_without_home(servers[SERVER]):
+                    raise LegacyHostConfigConflict()
                 raise HostConfigConflict(f"{path}: the existing jiuwen-memory server was modified")
             if servers.get(SERVER) != launch:
                 servers[SERVER] = launch
@@ -99,7 +107,12 @@ class HermesMcpWriter:
         return [
             EntryRef(
                 path=path, section=f"{key}.jiuwen-memory",
-                value={"install_id": install.install_id, "entry": launch}, raw=install.install_id,
+                value={
+                    "install_id": install.install_id,
+                    "entry": launch,
+                    **({"previous_install_id": previous_install_id} if previous_install_id else {}),
+                },
+                raw=install.install_id,
                 layer="mcp", created_file=created,
                 snapshots=(snapshot,),
             )

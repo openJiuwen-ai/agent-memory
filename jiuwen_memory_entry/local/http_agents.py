@@ -183,7 +183,7 @@ class HttpAgentTarget:
             elif isinstance(exc, SkillConfigConflict):
                 issue = "skill_config_conflict"
             elif isinstance(exc, HostConfigConflict):
-                issue = "host_config_conflict"
+                issue = exc.code
             else:
                 issue = "connect_failed"
             try:

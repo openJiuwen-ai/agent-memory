@@ -297,7 +297,17 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 
 接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。同名宿主配置已被占用或编辑时返回 `connect_failed:<host>:host_config_conflict`。
 
+本机 Codex、Hermes 的标准旧版 MCP 配置若只记录 `JIUWEN_MEMORY_INSTALL` 而没有服务目录，
+且不满足当前安装的精确归属检查，返回 `connect_failed:<host>:legacy_host_config`，卡片的 `issue`
+同为 `legacy_host_config`。Hermes 旧版裸 `python` 启动形式也属此类。此状态表示归属不明，
+不是可自动接管的失效安装；客户端须提供备份、核对原服务归属及手动补全目录和解释器路径的指引。
+确认原连接已废弃且属于当前服务后，用户可在宿主配置中补充真实 `JIUWEN_MEMORY_HOME` 与解释器
+绝对路径，再重新接入。不能以当前目录查不到旧 ID 作为跨服务认领依据。
+
 `issues` 同时可返回信息码 `kept_modified_skill`。它只出现在获准管理的用户主动对单个 Hermes 实例执行 `connect` 时：MCP 已重新配置并验证，而本工具管理的技能因内容摘要变化被保留。该码表示连接已经完成、技能内容和归属未升级，不是连接失败；调用方不得把它显示为错误。
+
+Codex 与 Hermes 的同名标准 Local MCP 配置若指向当前服务目录，且引用的旧安装目录已不存在，重新接入可将其替换为本次安装的桥接配置。仅认可生成的宿主安装 ID、标准启动参数和环境字段；保留其他服务目录、仍有安装目录及自定义配置的冲突行为。恢复不扩大断开或回滚的归属范围。恢复共享 Skill 时，仅将本次恢复确认失效的旧安装归属替换为当前安装；原有内容摘要校验、
+其他安装归属与每层失败恢复保持有效，避免断开最后一个有效安装后仍因失效归属保留 Skill。
 
 #### 任务记忆
 
@@ -317,7 +327,8 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 `POST /v1/agent_import`。接口要求当前管理会话及本机回环访问。请求使用已接入卡片的
 `install_id`；服务端决定来源目录和目标范围。本机 Operator 的导入身份和写入范围必须来自
 入口绑定的目标安装，普通未绑定 Operator 会话不开放该能力。管理会话的
-`agent_connections` 状态附带 `history_import` 及按安装标识索引的 `import_jobs`。
+`agent_connections` 状态附带 `history_import`、按安装标识索引的 `import_jobs` 以及当前目标
+范围内的 `import_tasks`。
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
@@ -336,9 +347,22 @@ WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 
 执行期间同时持有来源与目标安装的同步锁，断开任一方会被拒绝；每次提交前重新校验两边的
 连接状态、令牌主体及目标项目范围。撤销或断开后保留已完成结果并停止后续写入。后台复核
 发现来源或数据去向变化时，任务置为 `changed`，上次实际导入记录仍可查询。任务还可处于
-`running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`state`、`started_at`
+`queued`、`running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`install_id`、`state`、`started_at`
 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
 `unprocessed`、`truncated`。
+
+同一服务一次只执行一个导入，确认后的任务进入 FIFO。其他来源仍可预览并排队；同一来源安装
+与目标范围已有待办时拒绝重复确认，同一 `plan_id` 重放返回已有批次。入队即创建 `queued`
+批次，执行时才更新 `started_at`，进度只统计该次执行开始的账本记录。轮到任务前重新核对
+来源安装与授权、目标范围、来源归属和去向；撤权或目标失效置为 `interrupted`，来源范围或
+去向变化置为 `changed`。进程重启不能恢复已确认计划的内存上下文，未执行的 `queued` 批次
+置为 `interrupted`，等待用户重新预览确认；运行中批次继续按账本核对。热重载关闭旧运行时
+时先在共享队列锁内中断所有目标的排队批次，再等待正在执行的批次退出。
+
+绑定当前目标范围的 `agent_connections` 状态可返回有限数量的 `import_tasks`，依次列出正在执行、
+按 FIFO 排序的排队及按开始时间倒序排列的最近结束批次，序号只按当前目标计算。它不包含其他
+目标的任务或进度；全部待办不受历史数量上限截断，`import_jobs` 与 `import_tasks` 来自同一次
+状态快照。详情继续按 `job_id` 查询。
 
 候选抽取阶段发生模型服务错误或超时，且可以确认派生记忆尚未提交时，条目计入 `failed`，用户可重新预览并确认导入。`unconfirmed` 计入写入结果无法核实的来源条目，包括因历史写入结果未知而暂停重试的选中条目。正常写入中的条目仍计入 `unprocessed`。其他符合条件的条目仍可预览和导入。
 
@@ -352,7 +376,9 @@ WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 
 
 对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。
 
-同一 HTTP 服务只执行一个导入任务。已有任务运行时，新的 `preview`、`apply` 或针对同一安装的断开请求返回 HTTP 409 和 `AgentImportBusyError`。对已创建批次的重复 `apply` 仍返回已有任务。未选中的来源类型不参与预览问题统计。
+同一 HTTP 服务只执行一个导入任务；不同来源安装或目标范围可继续预览并确认排队，同一来源
+安装与目标范围的重复确认返回 HTTP 409 和 `AgentImportBusyError`。待办占用来源或目标安装时
+仍拒绝断开。对已创建批次的重复 `apply` 返回已有任务。未选中的来源类型不参与预览问题统计。
 
 Hermes 的 `roots` 可以包含同一 profile 下的 `memories/` 和单独的 `state.db` 文件。只有发现该 profile 的会话数据库时，`types` 才包含 `session_turn`，用户需显式选择此类型后才会读取会话。
 
@@ -759,6 +785,10 @@ HTTP 与本地 CLI 保留 OpenAI SDK `RateLimitError` 类型，错误体的 `err
 `RateLimitError`，不转换为 `InternalError` 或领域 `RateLimitedError`。消息使用上表固定
 文案，不回传上游错误详情；HTTP 沿用 `Retry-After: 1`，不透传供应商的重试头。
 其他未映射 SDK 异常仍按未预期异常处理。本契约不增加自动重试或修改现有重试配置。
+查询改写后端已包装为 `LLMServiceError` 且 `upstream_status == 429` 的限流，由解析器转换为
+领域 `RateLimitedError`，沿用其 429 错误体和退避头；单空间与跨空间搜索遵循相同规则。
+SDK/shared Portal 的搜索限流同样保留错误类别，返回固定 `message` 和 `retryable=true`，
+携带 `Retry-After: 1`；共享传输只转交脱敏错误体，不暴露供应商响应详情。
 
 ## 范围 / 边界
 

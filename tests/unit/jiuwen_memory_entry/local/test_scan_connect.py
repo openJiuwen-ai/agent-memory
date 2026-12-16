@@ -4,7 +4,12 @@ from __future__ import annotations
 
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 import builtins
+import json
 import os
+import shlex
+import shutil
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,6 +18,7 @@ import pytest
 from jiuwen_memory.api import ConflictError, Scope
 from jiuwen_memory_entry.local import cli
 from jiuwen_memory_entry.local import install as install_module
+from jiuwen_memory_entry.local import scan as scan_module
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
@@ -765,3 +771,593 @@ def test_disconnect_of_a_record_without_instance_writes_no_grant(tmp_path):
     assert not (data_home.root / "scan.json").exists(), (
         "a record from before instances were recorded has nothing to ignore"
     )
+
+
+def _initialized_home(tmp_path) -> MemoryHome:
+    home = MemoryHome(tmp_path / "memory")
+    init_home(home, document_root=tmp_path / "docs", model=ModelSettings())
+    save_scan_grant(home, ScanGrant(allowed=True))
+    return home
+
+
+def _restore_action(home: MemoryHome, key: str) -> str:
+    hint = cli._scan_command_hint(cli._scan_include_command(home, key))
+    return f"  action: {hint} to restore eligibility"
+
+
+def test_scan_run_lists_every_connection_state(tmp_path, monkeypatch, capsys):
+    home = _initialized_home(tmp_path)
+    new = _found("codex", {"config_root": str(tmp_path / "codex-new")})
+    connected = _found(
+        "hermes", {"config_root": str(tmp_path / "hermes"), "profile": "work"}
+    )
+    ignored = _found("dsh", {"config_root": str(tmp_path / "dsh-ignored")})
+    manual = _found(
+        "workbuddy",
+        {"config_root": str(tmp_path / "workbuddy"), "edition": "community"},
+    )
+    disconnected = _found("codex", {"config_root": str(tmp_path / "codex-old")})
+    suspected = replace(
+        _found("dsh", {"config_root": str(tmp_path / "dsh-suspected")}), state="suspected"
+    )
+    _record(home, "hermes", connected.instance, STATE_CONNECTED)
+    _record(home, "codex", disconnected.instance, STATE_DISCONNECTED)
+    save_scan_grant(
+        home,
+        replace(
+            load_scan_grant(home),
+            dismissed=(instance_key("dsh", ignored.instance),),
+            manual=(instance_key("workbuddy", manual.instance),),
+        ),
+    )
+    report = ScanReport(
+        [new, connected, ignored, manual, disconnected, suspected], [], []
+    )
+    monkeypatch.setattr(scan_module, "probe_all", lambda _grant: report)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    connects = []
+    monkeypatch.setattr(
+        scan_module,
+        "connect_results",
+        lambda *args, **kwargs: connects.append((args, kwargs)) or [],
+    )
+    before = (home.root / "scan.json").read_bytes()
+
+    assert cli.main(["scan", "run", "--yes", "--dry-run", "--home", str(home.root)]) == 0
+
+    output = capsys.readouterr().out
+    assert "scan: 6 instance(s) detected, 1 to connect, 5 only listed" in output
+    assert output.count("found: ") == 5, "探测状态仍是 found，不改成连接状态"
+    assert "  connection: eligible\n  action: connect" in output
+    assert "  connection: connected\n  action: none — already connected" in output
+    assert (
+        "  connection: ignored\n"
+        f"{_restore_action(home, instance_key('dsh', ignored.instance))}"
+    ) in output
+    assert (
+        "  connection: manual\n  action: manual intervention required" in output
+    )
+    assert (
+        "  connection: disconnected\n"
+        f"{_restore_action(home, instance_key('codex', disconnected.instance))}"
+    ) in output
+    assert (
+        "suspected: dsh config_root=" in output
+        and "  connection: unavailable\n  action: none — not connectable" in output
+    )
+    assert connects == [], "dry-run 不触发接入"
+    assert (home.root / "scan.json").read_bytes() == before, "dry-run 不改写授权文件"
+
+
+def test_scan_run_connects_only_candidates_but_lists_all(tmp_path, monkeypatch, capsys):
+    home = _initialized_home(tmp_path)
+    new = _found("codex", {"config_root": str(tmp_path / "codex-new")})
+    connected = _found(
+        "hermes", {"config_root": str(tmp_path / "hermes"), "profile": "work"}
+    )
+    ignored = _found("dsh", {"config_root": str(tmp_path / "dsh-ignored")})
+    _record(home, "hermes", connected.instance, STATE_CONNECTED)
+    save_scan_grant(
+        home,
+        replace(
+            load_scan_grant(home),
+            dismissed=(instance_key("dsh", ignored.instance),),
+        ),
+    )
+    report = ScanReport([new, connected, ignored], [], [])
+    monkeypatch.setattr(scan_module, "probe_all", lambda _grant: report)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    calls = []
+    monkeypatch.setattr(
+        scan_module,
+        "connect_results",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or [],
+    )
+
+    assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 0
+
+    output = capsys.readouterr().out
+    assert "scan: 3 instance(s) detected, 1 to connect, 2 only listed" in output
+    assert "found: hermes" in output and "found: dsh" in output
+    assert len(calls) == 1 and calls[0][0][1] == [new], (
+        "只有候选进入 connect_results，其余状态仅展示"
+    )
+
+
+def test_scan_shows_connected_when_an_earlier_dismissal_was_reconnected(
+    tmp_path, monkeypatch, capsys
+):
+    home = _initialized_home(tmp_path)
+    hermes = _found(
+        "hermes", {"config_root": str(tmp_path / "hermes"), "profile": "default"}
+    )
+    key = instance_key("hermes", hermes.instance)
+    _record(home, "hermes", hermes.instance, STATE_CONNECTED)
+    save_scan_grant(home, replace(load_scan_grant(home), dismissed=(key,)))
+    monkeypatch.setattr(scan_module, "probe_all", lambda _grant: ScanReport([hermes], [], []))
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    calls = []
+    monkeypatch.setattr(
+        scan_module,
+        "connect_results",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or [],
+    )
+
+    assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 0
+
+    output = capsys.readouterr().out
+    assert "scan: 1 instance(s) detected, 0 to connect, 1 only listed" in output
+    assert "found: hermes" in output
+    assert "  connection: connected\n  action: none — already connected" in output
+    assert "connection: ignored" not in output
+    assert calls == []
+    assert load_scan_grant(home).dismissed == (key,), (
+        "展示 connected 不改变 dismissed 的接入资格记录"
+    )
+
+
+def test_scan_include_command_quotes_key_and_home(tmp_path, monkeypatch, capsys):
+    home = MemoryHome(tmp_path / "memory home 'custom'")
+    init_home(home, document_root=tmp_path / "docs", model=ModelSettings())
+    save_scan_grant(home, ScanGrant(allowed=True))
+    instance = {
+        "config_root": str(tmp_path / 'host "one"'),
+        "profile": "work space's",
+    }
+    key = instance_key("hermes", instance)
+    save_scan_grant(home, replace(load_scan_grant(home), dismissed=(key,)))
+    result = _found("hermes", instance)
+    monkeypatch.setattr(scan_module, "probe_all", lambda _grant: ScanReport([result], [], []))
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+
+    assert cli.main(["scan", "run", "--yes", "--dry-run", "--home", str(home.root)]) == 0
+
+    output = capsys.readouterr().out
+    command = cli._scan_include_command(home, key)
+    assert _restore_action(home, key) in output
+    assert f"--home {cli._quote_shell_arg(str(home.root))}" in command
+    if os.name != "nt":
+        assert shlex.split(command) == [
+            "jiuwen-memory",
+            "scan",
+            "include",
+            key,
+            "--home",
+            str(home.root),
+        ], "命令按 shell 引用后仍保留完整 key 与自定义 home"
+
+
+def test_powershell_quote_format_is_literal(tmp_path, monkeypatch):
+    """只有文本级断言；真实 PowerShell 的 argv 由解释器测试覆盖。"""
+    monkeypatch.setattr(cli.os, "name", "nt")
+    assert cli._quote_shell_arg("a|b c") == "'a|b c'"
+    assert cli._quote_shell_arg('a"b') == '\'a"b\''
+    assert cli._quote_shell_arg("$HOME it's") == "'$HOME it''s'"
+    home = MemoryHome(tmp_path / "memory home")
+    key = "hermes|/homes/me/$HOME|work 'one'|||"
+    command = cli._scan_include_command(home, key)
+    assert command == (
+        "jiuwen-memory scan include "
+        f"{cli._quote_powershell_arg(key)} --home "
+        f"{cli._quote_powershell_arg(str(home.root))}"
+    )
+    connection = scan_module.InstanceConnection(key, "ignored", can_include=True)
+    assert "PowerShell" in cli._scan_action_text(connection, home)
+
+
+def test_powershell_receives_generated_include_arguments(tmp_path, monkeypatch):
+    interpreter = None
+    for name in ("pwsh", "powershell"):
+        interpreter = shutil.which(name)
+        if interpreter:
+            break
+    if interpreter is None:
+        pytest.skip(
+            "PowerShell is not installed; real argument delivery cannot be verified here"
+        )
+    home = MemoryHome(tmp_path / "memory home")
+    key = "hermes|/homes/me/$HOME \"two\"|work 'one'|||"
+    with monkeypatch.context() as context:
+        context.setattr(cli.os, "name", "nt")
+        command = cli._scan_include_command(home, key)
+    prefix, separator, arguments = command.partition(" ")
+    assert (prefix, separator) == ("jiuwen-memory", " "), (
+        "生成命令必须以 jiuwen-memory 开头"
+    )
+    echo = tmp_path / "echo_args.py"
+    echo.write_text(
+        "import json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    invocation = (
+        f"& {cli._quote_powershell_arg(sys.executable)} "
+        f"{cli._quote_powershell_arg(str(echo))} {arguments}"
+    )
+    result = subprocess.run(
+        [interpreter, "-NoProfile", "-NonInteractive", "-Command", invocation],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [
+        "scan",
+        "include",
+        key,
+        "--home",
+        str(home.root),
+    ], "PowerShell 直接调用外部 Python 时收到的 argv 必须与生成命令一致"
+
+
+def test_dry_run_disconnected_hint_recovers_via_include(tmp_path, monkeypatch, capsys):
+    home = _initialized_home(tmp_path)
+    codex = _found("codex", {"config_root": str(tmp_path / "codex-old")})
+    key = instance_key("codex", codex.instance)
+    _record(home, "codex", codex.instance, STATE_DISCONNECTED)
+    report = ScanReport([codex], [], [])
+    monkeypatch.setattr(scan_module, "probe_all", lambda _grant: report)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    before = (home.root / "scan.json").read_bytes()
+
+    assert cli.main(["scan", "run", "--yes", "--dry-run", "--home", str(home.root)]) == 0
+
+    output = capsys.readouterr().out
+    assert "  connection: disconnected" in output
+    command = cli._scan_include_command(home, key)
+    assert _restore_action(home, key) in output
+    assert (home.root / "scan.json").read_bytes() == before, "dry-run 不改写授权文件"
+    argv = (
+        ["scan", "include", key, "--home", str(home.root)]
+        if os.name == "nt"
+        else shlex.split(command)[1:]
+    )
+    assert cli.main(argv) == 0, "提示中的恢复命令应当可执行"
+    grant = load_scan_grant(home)
+    assert key in grant.included
+    assert scan_module.classify_results(home, report, grant)[0].state == "eligible"
+    assert candidates(home, report, grant, persist=False) == [codex]
+
+
+def test_dry_run_legacy_disconnected_record_recovers_via_include(
+    tmp_path, monkeypatch, capsys
+):
+    home = _initialized_home(tmp_path)
+    instance = {"config_root": str(tmp_path / "codex-old"), "profile": "work"}
+    codex = _found("codex", instance)
+    key = instance_key("codex", instance)
+    install_module._write_record(
+        home,
+        Installation(
+            install_id="codex-legacy",
+            host="codex",
+            connector_id="codex-legacy",
+            actor=Scope(org="local", agent="codex"),
+            project="default",
+            state=STATE_DISCONNECTED,
+            profile="work",
+            edition="",
+            instance=None,
+            entries=[{"path": str(tmp_path / "codex-old" / "config.toml")}],
+        ),
+    )
+    report = ScanReport([codex], [], [])
+    monkeypatch.setattr(scan_module, "probe_all", lambda _grant: report)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    before = (home.root / "scan.json").read_bytes()
+
+    assert cli.main(["scan", "run", "--yes", "--dry-run", "--home", str(home.root)]) == 0
+
+    output = capsys.readouterr().out
+    assert "  connection: disconnected" in output
+    assert _restore_action(home, key) in output
+    assert (home.root / "scan.json").read_bytes() == before, "dry-run 不改写授权文件"
+    command = cli._scan_include_command(home, key)
+    argv = (
+        ["scan", "include", key, "--home", str(home.root)]
+        if os.name == "nt"
+        else shlex.split(command)[1:]
+    )
+    assert cli.main(argv) == 0, "旧记录的完整探测 key 也应可恢复"
+    grant = load_scan_grant(home)
+    assert key in grant.included
+    assert scan_module.classify_results(home, report, grant)[0].state == "eligible"
+
+
+def test_include_rejects_an_ambiguous_legacy_disconnect(tmp_path):
+    home = _initialized_home(tmp_path)
+    codex = _found("codex", {"config_root": str(tmp_path / "codex-old")})
+    key = instance_key("codex", codex.instance)
+    for install_id in ("codex-old-1", "codex-old-2"):
+        install_module._write_record(
+            home,
+            Installation(
+                install_id=install_id,
+                host="codex",
+                connector_id=install_id,
+                actor=Scope(org="local", agent="codex"),
+                project="default",
+                state=STATE_DISCONNECTED,
+                instance=None,
+                entries=[{"path": str(tmp_path / "codex-old" / "config.toml")}],
+            ),
+        )
+    report = ScanReport([codex], [], [])
+
+    connection = scan_module.classify_results(home, report, load_scan_grant(home))[0]
+
+    assert connection.state == "disconnected"
+    assert connection.can_include is False, "多个旧记录都能匹配时不得猜测"
+    action = cli._scan_action_text(connection, home)
+    assert "manual confirmation required" in action
+    assert "multiple matching install records" in action
+    assert "scan run" not in action, "不得把完整扫描当作记录断开的隐式步骤"
+    assert include_instance(home, key) is False
+    assert load_scan_grant(home).included == ()
+
+
+def test_dry_run_ambiguous_disconnect_does_not_suggest_full_scan(
+    tmp_path, monkeypatch, capsys
+):
+    home = _initialized_home(tmp_path)
+    legacy = _found("codex", {"config_root": str(tmp_path / "codex-old")})
+    new = _found("hermes", {"config_root": str(tmp_path / "hermes-new")})
+    for install_id in ("codex-old-1", "codex-old-2"):
+        install_module._write_record(
+            home,
+            Installation(
+                install_id=install_id,
+                host="codex",
+                connector_id=install_id,
+                actor=Scope(org="local", agent="codex"),
+                project="default",
+                state=STATE_DISCONNECTED,
+                instance=None,
+                entries=[{"path": str(tmp_path / "codex-old" / "config.toml")}],
+            ),
+        )
+    report = ScanReport([legacy, new], [], [])
+    monkeypatch.setattr(scan_module, "probe_all", lambda _grant: report)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    connects = []
+    monkeypatch.setattr(
+        scan_module,
+        "connect_results",
+        lambda *args, **kwargs: connects.append((args, kwargs)) or [],
+    )
+    before = (home.root / "scan.json").read_bytes()
+
+    assert cli.main(["scan", "run", "--yes", "--dry-run", "--home", str(home.root)]) == 0
+
+    output = capsys.readouterr().out
+    assert "scan: 2 instance(s) detected, 1 to connect, 1 only listed" in output
+    assert "  connection: eligible\n  action: connect" in output
+    assert "manual confirmation required" in output
+    assert "multiple matching install records" in output
+    assert "scan run" not in output, "不得引导执行可能接入其他实例的完整扫描"
+    assert "record the disconnect" not in output
+    assert connects == []
+    assert (home.root / "scan.json").read_bytes() == before
+
+
+def test_normal_scan_keeps_ambiguous_disconnect_for_manual_confirmation(
+    tmp_path, monkeypatch, capsys
+):
+    home = _initialized_home(tmp_path)
+    codex = _found("codex", {"config_root": str(tmp_path / "codex-old")})
+    key = instance_key("codex", codex.instance)
+    for install_id in ("codex-old-1", "codex-old-2"):
+        install_module._write_record(
+            home,
+            Installation(
+                install_id=install_id,
+                host="codex",
+                connector_id=install_id,
+                actor=Scope(org="local", agent="codex"),
+                project="default",
+                state=STATE_DISCONNECTED,
+                instance=None,
+                entries=[{"path": str(tmp_path / "codex-old" / "config.toml")}],
+            ),
+        )
+    report = ScanReport([codex], [], [])
+    monkeypatch.setattr(scan_module, "probe_all", lambda _grant: report)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    connects = []
+    monkeypatch.setattr(
+        scan_module,
+        "connect_results",
+        lambda *args, **kwargs: connects.append((args, kwargs)) or [],
+    )
+
+    assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 0
+
+    first = capsys.readouterr().out
+    assert "  connection: disconnected" in first
+    assert "manual confirmation required" in first
+    assert key not in load_scan_grant(home).dismissed, (
+        "歧义断开不得自动写成用户忽略"
+    )
+    assert connects == []
+
+    assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 0
+
+    second = capsys.readouterr().out
+    assert "  connection: disconnected" in second
+    assert "manual confirmation required" in second
+    assert "scan include" not in second
+    assert cli.main(["scan", "include", key, "--home", str(home.root)]) == 1
+    assert "not ignored" in capsys.readouterr().err
+    assert include_instance(home, key) is False
+    assert key not in load_scan_grant(home).included
+
+
+def test_already_dismissed_ambiguous_disconnect_still_requires_confirmation(
+    tmp_path, monkeypatch, capsys
+):
+    home = _initialized_home(tmp_path)
+    codex = _found("codex", {"config_root": str(tmp_path / "codex-old")})
+    key = instance_key("codex", codex.instance)
+    for install_id in ("codex-old-1", "codex-old-2"):
+        install_module._write_record(
+            home,
+            Installation(
+                install_id=install_id,
+                host="codex",
+                connector_id=install_id,
+                actor=Scope(org="local", agent="codex"),
+                project="default",
+                state=STATE_DISCONNECTED,
+                instance=None,
+                entries=[{"path": str(tmp_path / "codex-old" / "config.toml")}],
+            ),
+        )
+    save_scan_grant(home, replace(load_scan_grant(home), dismissed=(key,)))
+    report = ScanReport([codex], [], [])
+    monkeypatch.setattr(scan_module, "probe_all", lambda _grant: report)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+
+    assert cli.main(["scan", "run", "--yes", "--dry-run", "--home", str(home.root)]) == 0
+
+    connection = scan_module.classify_results(home, report, load_scan_grant(home))[0]
+    output = capsys.readouterr().out
+    assert connection.state == "ignored"
+    assert connection.can_include is False, "旧 dismissed 不得绕过歧义检查"
+    assert "  connection: ignored" in output
+    assert "manual confirmation required" in output
+    assert "scan include" not in output
+    assert include_instance(home, key) is False
+    assert load_scan_grant(home).dismissed == (key,)
+
+
+def _write_legacy_disconnect(home: MemoryHome, install_id: str, config_root: Path) -> None:
+    install_module._write_record(
+        home,
+        Installation(
+            install_id=install_id,
+            host="codex",
+            connector_id=install_id,
+            actor=Scope(org="local", agent="codex"),
+            project="default",
+            state=STATE_DISCONNECTED,
+            instance=None,
+            entries=[{"path": str(config_root / "config.toml")}],
+        ),
+    )
+
+
+def test_pipe_path_unique_disconnect_can_be_included(
+    tmp_path, monkeypatch, capsys
+):
+    home = _initialized_home(tmp_path)
+    root = tmp_path / "agents|work" / "codex"
+    codex = _found("codex", {"config_root": str(root)})
+    key = instance_key("codex", codex.instance)
+    _record(home, "codex", codex.instance, STATE_DISCONNECTED)
+    report = ScanReport([codex], [], [])
+    monkeypatch.setattr(scan_module, "probe_all", lambda _grant: report)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+
+    assert cli.main(["scan", "run", "--yes", "--dry-run", "--home", str(home.root)]) == 0
+
+    output = capsys.readouterr().out
+    assert "  connection: disconnected" in output
+    assert _restore_action(home, key) in output
+    command = cli._scan_include_command(home, key)
+    argv = (
+        ["scan", "include", key, "--home", str(home.root)]
+        if os.name == "nt"
+        else shlex.split(command)[1:]
+    )
+    assert cli.main(argv) == 0, "含 | 的路径经 shell 引用后应能恢复"
+    grant = load_scan_grant(home)
+    assert key in grant.included
+    assert scan_module.classify_results(home, report, grant)[0].state == "eligible"
+
+
+def test_pipe_path_ambiguous_disconnect_stays_manual_after_normal_scan(
+    tmp_path, monkeypatch, capsys
+):
+    home = _initialized_home(tmp_path)
+    root = tmp_path / "agents|work" / "codex"
+    codex = _found("codex", {"config_root": str(root)})
+    key = instance_key("codex", codex.instance)
+    for install_id in ("codex-old-1", "codex-old-2"):
+        _write_legacy_disconnect(home, install_id, root)
+    report = ScanReport([codex], [], [])
+    monkeypatch.setattr(scan_module, "probe_all", lambda _grant: report)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    connects = []
+    monkeypatch.setattr(
+        scan_module,
+        "connect_results",
+        lambda *args, **kwargs: connects.append((args, kwargs)) or [],
+    )
+
+    assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 0
+
+    first = capsys.readouterr().out
+    assert "manual confirmation required" in first
+    assert key not in load_scan_grant(home).dismissed
+    assert connects == []
+
+    assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 0
+
+    second = capsys.readouterr().out
+    assert "manual confirmation required" in second
+    assert "scan include" not in second
+    assert cli.main(["scan", "include", key, "--home", str(home.root)]) == 1
+    assert "not ignored" in capsys.readouterr().err
+    assert include_instance(home, key) is False
+
+
+@pytest.mark.parametrize("field", ["dismissed", "manual"])
+def test_pipe_path_ambiguous_disconnect_rejects_legacy_marker(
+    tmp_path, field, capsys
+):
+    home = _initialized_home(tmp_path)
+    root = tmp_path / "agents|work" / "codex"
+    codex = _found("codex", {"config_root": str(root)})
+    key = instance_key("codex", codex.instance)
+    for install_id in ("codex-old-1", "codex-old-2"):
+        _write_legacy_disconnect(home, install_id, root)
+    save_scan_grant(home, replace(load_scan_grant(home), **{field: (key,)}))
+    before = (home.root / "scan.json").read_bytes()
+
+    assert cli.main(["scan", "include", key, "--home", str(home.root)]) == 1
+    assert "not ignored" in capsys.readouterr().err
+    assert (home.root / "scan.json").read_bytes() == before, "拒绝时授权文件不变"
+    assert include_instance(home, key) is False
+
+
+def test_pipe_path_user_dismissed_without_disconnect_restores(tmp_path):
+    home = _initialized_home(tmp_path)
+    root = tmp_path / "agents|work" / "codex"
+    key = instance_key("codex", {"config_root": str(root)})
+    save_scan_grant(home, replace(load_scan_grant(home), dismissed=(key,)))
+
+    assert cli.main(["scan", "include", key, "--home", str(home.root)]) == 0
+
+    grant = load_scan_grant(home)
+    assert key not in grant.dismissed
+    assert key in grant.included

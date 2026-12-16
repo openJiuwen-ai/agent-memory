@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import time
 from collections import defaultdict
+from threading import RLock
 from typing import BinaryIO
 
 from jiuwen_memory.common.errors import ConflictError, NotFoundError, ValidationError
@@ -45,6 +46,7 @@ class InMemoryFSStore(FSStore):
 
     def __init__(self) -> None:
         self._data: dict[_ScopeKey, dict[str, _Blob]] = defaultdict(dict)
+        self._lock = RLock()
 
     def store_type(self) -> StoreType:
         return StoreType.FS
@@ -61,42 +63,49 @@ class InMemoryFSStore(FSStore):
 
     def insert(self, scope: Scope, key: str, data: BinaryIO) -> str:
         ref = _ref(scope, key)
-        bucket = self._data[_skey(scope)]
-        if ref in bucket:
-            raise ConflictError("file", ref)
-        bucket[ref] = _Blob(data.read(), time.time())
+        with self._lock:
+            bucket = self._data[_skey(scope)]
+            if ref in bucket:
+                raise ConflictError("file", ref)
+            payload = data.read()
+            bucket[ref] = _Blob(payload, time.time())
         return ref
 
     def update(self, scope: Scope, ref: str, data: BinaryIO) -> str:
-        bucket = self._data[_skey(scope)]
-        if ref not in bucket:
-            raise NotFoundError("file", ref)
-        blob = bucket[ref]
-        blob.data = data.read()
-        blob.updated_at = time.time()
+        with self._lock:
+            bucket = self._data[_skey(scope)]
+            if ref not in bucket:
+                raise NotFoundError("file", ref)
+            payload = data.read()
+            blob = bucket[ref]
+            blob.data = payload
+            blob.updated_at = time.time()
         return ref
 
     def delete(self, scope: Scope, ref: str) -> None:
-        self._data[_skey(scope)].pop(ref, None)
+        with self._lock:
+            self._data[_skey(scope)].pop(ref, None)
 
     def get(self, scope: Scope, ref: str) -> BinaryIO:
-        bucket = self._data[_skey(scope)]
-        if ref not in bucket:
-            raise NotFoundError("file", ref)
-        return io.BytesIO(bucket[ref].data)
+        with self._lock:
+            bucket = self._data[_skey(scope)]
+            if ref not in bucket:
+                raise NotFoundError("file", ref)
+            return io.BytesIO(bucket[ref].data)
 
     def stat(self, scope: Scope, ref: str) -> FileStat:
-        bucket = self._data[_skey(scope)]
-        if ref not in bucket:
-            raise NotFoundError("file", ref)
-        blob = bucket[ref]
-        return FileStat(
-            ref=ref,
-            size=len(blob.data),
-            content_type="application/octet-stream",
-            created_at=blob.created_at,
-            updated_at=blob.updated_at,
-        )
+        with self._lock:
+            bucket = self._data[_skey(scope)]
+            if ref not in bucket:
+                raise NotFoundError("file", ref)
+            blob = bucket[ref]
+            return FileStat(
+                ref=ref,
+                size=len(blob.data),
+                content_type="application/octet-stream",
+                created_at=blob.created_at,
+                updated_at=blob.updated_at,
+            )
 
 
 # -- 注册到 FsProducer（实现自注册，新增无需改 producer/build_kernel） -------- #

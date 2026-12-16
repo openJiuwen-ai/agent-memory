@@ -806,6 +806,11 @@ def step_hosts(
             else:
                 raise ValidationError(f"{install.host} MCP configuration did not verify")
         checkpoint(pending)
+        for entry in pending:
+            if entry.layer == "mcp" and isinstance(entry.value, dict):
+                previous_install_id = entry.value.get("previous_install_id")
+                if host_install.orphaned_local_install(previous_install_id):
+                    host_install = replace(host_install, previous_install_id=previous_install_id)
         pending = []
         if spec.skill_writer is not None:
             skill = spec.skill_writer()
@@ -1042,7 +1047,7 @@ def connect(
         if isinstance(exc, SkillConfigConflict):
             issue = "skill_config_conflict"
         elif isinstance(exc, HostConfigConflict):
-            issue = "host_config_conflict"
+            issue = exc.code
         if install is not None and (confirmed or not was_connected):
             # A pre-confirmation failure on a live reconnect changed nothing; rewriting
             # its state to installing would make a later cancel take the cleanup path
@@ -1344,6 +1349,17 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
     except OSError:
         interpreter = ""
     ref = install_instance_ref(install)
+    previous_install_id = ""
+    for entry in install.entries:
+        if entry.get("layer") != "mcp":
+            continue
+        value = entry.get("value")
+        if not isinstance(value, dict):
+            continue
+        candidate = value.get("previous_install_id")
+        if isinstance(candidate, str) and candidate:
+            previous_install_id = candidate
+            break
     return HostInstall(
         install_id=install.install_id,
         host=install.host,
@@ -1352,6 +1368,7 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
         interpreter=interpreter,
         memory_home=str(home.root.resolve()),
         http_url=http_url,
+        previous_install_id=previous_install_id,
         profile=install.profile or (ref.profile if ref.profile != "default" else ""),
         edition=ref.edition,
         scope=ref.scope,

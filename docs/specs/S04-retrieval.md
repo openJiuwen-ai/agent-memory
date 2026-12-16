@@ -439,7 +439,11 @@ depth=0 保持既有 Discloser 行为。预算截断记录 `budget_exhausted`。
 上下文最多保留最近 5 项、8192 字符尾部。非空字符串驱动软召回信号与 Reranker 精排；
 显式 null 表示当前消息明确无检索意图，产出空软信号并在 Retriever 进入 DomainStore
 前短路。Reranker 使用 `ParsedQuery.rewritten`；关闭或 fallback 时该值即 sanitized raw。
-缺字段、空串、非法 JSON、超长输出或模型异常回退 sanitized raw。
+缺字段、空串、非法 JSON、超长输出或普通模型异常回退 sanitized raw。
+改写模型或查询向量化抛出 OpenAI SDK `RateLimitError` 时，Parser 原样传播该异常；
+改写后端已包装为 `LLMServiceError` 且 `upstream_status == 429` 的限流转换为领域
+`RateLimitedError`。单空间与跨空间搜索均由入口按 S02 的 429 契约返回；
+其他查询向量化异常仍允许词法召回继续执行。
 `rewritten` 的字符级上限是 `max(512, len(sanitized raw))`；QueryParser 不设置任务级
 `max_tokens`，由 LLM 后端的 `llm_max_tokens` 统一控制。硬过滤、`as_of` 和
 event-time 窗仍来自调用方输入与 raw 文本。`parse` 轨迹用

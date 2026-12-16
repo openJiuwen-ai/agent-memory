@@ -13,6 +13,8 @@
 ## 明文拒绝的传播边界
 
 跨空间 recall 的部分失败容错不吞掉 PlaintextDataError：该内部拒绝信号继续传至 API，不能把明文拒绝包装成成功空结果或仅有通道警告。独立维护不进入控制层后台任务。
+召回扇出收到 OpenAI SDK `RateLimitError` 或领域 `RateLimitedError` 时也继续传播至入口，
+不合并成部分成功；普通后端故障仍返回空间级失败项。
 
 ## Schema source 更新准备契约
 
