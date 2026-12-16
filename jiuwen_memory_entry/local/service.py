@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from jiuwen_memory_entry.local.client import ServiceClient  # noqa: F401  (re-export convenience)
+from jiuwen_memory_entry.local.client import SYNC_REQUEST_TIMEOUT, ServiceClient
 from jiuwen_memory_entry.local.home import MemoryHome, resolve_home
 
 _src = Path(__file__).resolve().parents[2]
@@ -910,12 +910,17 @@ class _LocalHttpServer(HttpServer):
                     from datetime import datetime
 
                     since = datetime.fromisoformat(str(body["since"]))
-                ledger = SyncLedger(self._service.home.data_dir / "local_sync.db")
+                dry_run = bool(body.get("dry_run", False))
+                ledger = SyncLedger(
+                    self._service.home.data_dir / "local_sync.db", read_only=dry_run
+                )
                 try:
                     engine = SyncEngine(
                         self._service.api,
                         ledger,
-                        lock_path=self._service.sync_lock_path(install.install_id),
+                        lock_path=(
+                            None if dry_run else self._service.sync_lock_path(install.install_id)
+                        ),
                         receipt_epoch=self._service.api.receipt_epoch,
                         grant_check=self._service.sync_grant_check(install, grant),
                     )
@@ -934,7 +939,7 @@ class _LocalHttpServer(HttpServer):
                             reader,
                             SourceAccess(grant),
                             grant,
-                            dry_run=bool(body.get("dry_run", False)),
+                            dry_run=dry_run,
                             since=since,
                             limit=int(body["limit"]) if body.get("limit") else None,
                             plan=plan,
@@ -961,6 +966,8 @@ class _LocalHttpServer(HttpServer):
                     )
                     report.plan_id = plan.plan_id
                 handler.send(200, report.as_dict(), request_id=security.request_id)
+        except ConflictError as exc:
+            handler.send(409, {"error": str(exc)}, request_id=request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
         except (ValueError, TypeError) as exc:
@@ -1016,6 +1023,8 @@ class _LocalHttpServer(HttpServer):
                 finally:
                     ledger.close()
                 handler.send(200, {"changed": changed}, request_id=security.request_id)
+        except ConflictError as exc:
+            handler.send(409, {"error": str(exc)}, request_id=request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
         except (ValueError, TypeError) as exc:
@@ -1061,6 +1070,8 @@ class _LocalHttpServer(HttpServer):
                 finally:
                     ledger.close()
                 handler.send(200, asdict(report), request_id=security.request_id)
+        except ConflictError as exc:
+            handler.send(409, {"error": str(exc)}, request_id=request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
         except Exception as exc:  # noqa: BLE001
@@ -1254,6 +1265,8 @@ class _LocalHttpServer(HttpServer):
                     {"deleted": deleted, "retained": retained},
                     request_id=security.request_id,
                 )
+        except ConflictError as exc:
+            handler.send(409, {"error": str(exc)}, request_id=request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
         except Exception as exc:  # noqa: BLE001
@@ -1510,6 +1523,8 @@ class _LocalHttpServer(HttpServer):
                     )
                 finally:
                     ledger.close()
+        except ConflictError as exc:
+            handler.send(409, {"error": str(exc), "conflict": True}, request_id=request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
         except (ValueError, TypeError) as exc:
@@ -2463,7 +2478,8 @@ class LocalService:
                         status, preview = client.post("/local/sync", {"dry_run": True})
                         if status == 200 and preview.get("plan_id"):
                             client.post(
-                                "/local/sync", {"plan_id": preview["plan_id"]}
+                                "/local/sync", {"plan_id": preview["plan_id"]},
+                                timeout=SYNC_REQUEST_TIMEOUT,
                             )
                     except Exception:  # noqa: BLE001 - next interval retries
                         continue
