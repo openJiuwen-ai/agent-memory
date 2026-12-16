@@ -14,6 +14,7 @@ from jiuwen_memory.api import Scope
 from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import (
     AgentMemoryClientError,
     AgentMemoryMemoryProvider,
+    _LOCAL_TASK_TOOL,
     _LocalClient,
 )
 
@@ -668,6 +669,53 @@ def test_local_bind_tool_posts_the_current_host_turn(monkeypatch):
     assert json.loads(result)["status"] == "switched"
     local_post.assert_awaited_once_with("/local/hook/bind-task", {
         "host_session_id": "conversation-1", "turn_id": "turn-1", "task_id": "task-b",
+    })
+
+
+def test_local_bind_without_task_id_fails_as_before(monkeypatch):
+    provider = AgentMemoryMemoryProvider(connection="local", install_id="swarm-1")
+    provider._client = client = _client()
+    provider._initialized = True
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+    local_post = AsyncMock(return_value=(400, {"message": "task_id is required"}))
+    monkeypatch.setattr(client, "_local_post", local_post)
+
+    result = asyncio.run(provider.handle_tool_call(
+        "agent_memory_continuity_task",
+        {"request": {"operation": "bind"}},
+        host_session_id="conversation-1",
+    ))
+
+    assert json.loads(result) == {"success": False, "error": "task_id is required"}
+    local_post.assert_awaited_once_with("/local/hook/bind-task", {
+        "host_session_id": "conversation-1", "turn_id": "", "task_id": "",
+    })
+
+
+def test_local_bind_ignores_extra_request_arguments(monkeypatch):
+    provider = AgentMemoryMemoryProvider(connection="local", install_id="swarm-1")
+    provider._client = client = _client()
+    provider._initialized = True
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+    local_post = AsyncMock(return_value=(200, {"status": "switched", "task_id": "task-b"}))
+    monkeypatch.setattr(client, "_local_post", local_post)
+
+    request_schema = _LOCAL_TASK_TOOL["parameters"]["properties"]["request"]
+    assert request_schema["additionalProperties"] is True
+
+    result = asyncio.run(provider.handle_tool_call(
+        "agent_memory_continuity_task",
+        {"request": {"operation": "bind", "task_id": "task-b", "usage": "extra"}},
+        host_session_id="conversation-1",
+    ))
+
+    assert json.loads(result) == {"status": "switched", "task_id": "task-b"}
+    local_post.assert_awaited_once_with("/local/hook/bind-task", {
+        "host_session_id": "conversation-1", "turn_id": "", "task_id": "task-b",
     })
 
 
