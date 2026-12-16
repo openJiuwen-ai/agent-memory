@@ -11,6 +11,7 @@ assert.doesNotMatch(html, /id="tab-search"/);
 assert.doesNotMatch(html, /id="semantic-search"/);
 assert.match(html, /id="mode-semantic"/);
 assert.match(html, /id="tab-overview" class="active"[^>]*aria-selected="true"/);
+assert.match(html, /id="agent-import-tasks"[^>]*role="status"[^>]*aria-live="polite"/);
 assert.match(html, /id="memories"[^>]* hidden>/);
 assert.doesNotMatch(html, /id="(?:breadcrumb-current|data-sources|connection-state|connection-dot)"/);
 assert.doesNotMatch(html, /id="(?:settings-runtime|instance-info|settings-instance-hint)"/);
@@ -1503,6 +1504,7 @@ async function dreamingChangesShowOnlyActualMemoryChanges() {
 }
 
 async function dreamingExplainsSubmissionAndJobFailures() {
+  let poll;
   let denied = true;
   let job = null;
   const page = setup(async action => {
@@ -1513,6 +1515,7 @@ async function dreamingExplainsSubmissionAndJobFailures() {
     assert.equal(action, 'job_status');
     return response(job);
   }, undefined, {
+    timers: {clearTimeout, setTimeout(callback, ms) { poll = {callback, ms}; }},
     dreamingHandler: async () => response({available:true, latest:job}),
   });
   const button = page.get('run-dreaming');
@@ -1545,14 +1548,25 @@ async function dreamingExplainsSubmissionAndJobFailures() {
 
   job = {status:'running'};
   page.run('let dreamingTestNow = 0; Date.now = () => (dreamingTestNow += 120000);');
-  await button.onclick();
-  assert.match(notice.textContent, /任务可能仍在运行/);
+  const slowRun = button.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(button.disabled, true);
+  assert.equal(poll.ms, 15000);
+  assert.match(activity.textContent, /整理仍在进行.*自动刷新/);
+  job = {status:'succeeded'};
+  poll.callback();
+  await slowRun;
+  assert.equal(page.run('snapshot'), 's');
+  assert.equal(button.disabled, false);
   assert.doesNotMatch(activity.textContent, /未完成|已取消/);
 }
 
 async function profileSummaryUpdateUsesExistingJobs() {
   let body = '';
+  let poll;
+  let keywords = '';
   let nextStatus = 'succeeded';
+  let profileUpdated = false;
   const actions = [];
   const page = setup(async (action, payload) => {
     actions.push(action);
@@ -1562,10 +1576,11 @@ async function profileSummaryUpdateUsesExistingJobs() {
     }
     assert.equal(action, 'job_status');
     assert.deepEqual(payload, {job_id:'summary-job'});
-    if (nextStatus === 'succeeded') body = '先给结论。';
-    return response({status:nextStatus});
+    if (nextStatus === 'succeeded') body ||= '先给结论。';
+    return response({status:nextStatus, profile_updated:profileUpdated});
   }, undefined, {
-    profileHandler: async () => response({available:true, body, revision:'summary'}),
+    timers: {clearTimeout, setTimeout(callback, ms) { poll = {callback, ms}; }},
+    profileHandler: async () => response({available:true, body, keywords, revision:'summary'}),
     dreamingHandler: async action => {
       actions.push(action);
       return response({jobs: [], changes: []});
@@ -1591,6 +1606,61 @@ async function profileSummaryUpdateUsesExistingJobs() {
   assert.equal(page.get('profile-summary-body').children[1].textContent, '先给结论。');
   assert.match(page.get('profile-summary-status').textContent, /请重试/);
   assert.equal(button.disabled, false);
+
+  profileUpdated = true;
+  body = '出行优先坐高铁。';
+  keywords = '高铁';
+  await button.onclick();
+  assert.equal(page.get('profile-summary-body').children[1].textContent, body);
+  assert.match(page.get('profile-summary-hero').textContent, /高铁/);
+  assert.match(page.get('profile-summary-status').textContent, /画像已更新.*整理.*未.*完成/);
+  assert.equal(button.disabled, false);
+
+  actions.length = 0;
+  page.run('let summaryNow = 0; Date.now = () => (summaryNow += 120000);');
+  nextStatus = 'running';
+  const slowUpdate = button.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(poll.ms, 15000);
+  assert.equal(button.disabled, true);
+  assert.match(page.get('profile-summary-status').textContent, /整理仍在进行.*自动刷新/);
+  await button.onclick();
+  nextStatus = 'succeeded';
+  body = '你平时骑自行车上班。';
+  keywords = '自行车通勤';
+  poll.callback();
+  await slowUpdate;
+  assert.deepEqual(actions, ['evolve', 'job_status', 'job_status', 'dreaming_activity']);
+  assert.equal(page.get('profile-summary-body').children[1].textContent, body);
+  assert.match(page.get('profile-summary-hero').textContent, /自行车通勤/);
+  assert.match(page.get('profile-summary-status').textContent, /已更新/);
+  assert.equal(button.disabled, false);
+}
+
+async function workBuddyAuthorizationSurvivesAutomaticConnectionRefresh() {
+  for (const variant of ['community', 'enterprise']) {
+    const client = {host:'workbuddy', variant, status:'available', found:true, target:'probe'};
+    const state = {availability:'ready', clients:[client], auto_connect:true,
+      scanned:true, busy:false, issues:[]};
+    const actions = [];
+    const page = setup((verb, body) => {
+      assert.equal(verb, 'agent_connections');
+      actions.push(body.action);
+      if (body.action === 'connect') Object.assign(client, {status:'connected', target:'install'});
+      return response(state);
+    });
+    await page.run("switchTab('agents')");
+    await page.get('agent-cards').children[0].children[1].onclick();
+    assert.equal(page.get('agent-consent-dialog').open, true);
+    assert.equal(page.get('agent-workbuddy-authorization').hidden, false);
+    assert.match(page.get('agent-workbuddy-authorization').textContent, /连接器管理页.*自定义连接器.*授权/);
+    assert.equal(actions.includes('connect'), false);
+    await page.run('loadAgents()');
+    assert.equal(page.get('agent-consent-dialog').open, true, 'status refresh must keep the WorkBuddy reminder open');
+    await page.get('agent-confirm-enable').onclick();
+    assert.equal(actions.filter(action => action === 'connect').length, 1);
+    assert.match(page.get('agent-cards').textContent, /自定义连接器/);
+  }
 }
 
 async function agentConnectionsUseConsentAndInstanceTargets() {
@@ -1724,10 +1794,24 @@ async function agentConnectionsUseConsentAndInstanceTargets() {
     'Codex 接入未完成。本机记忆服务拒绝了项目空间的接入请求（HTTP 403）。\nHermes 接入未完成。');
   page.get('language-toggle').onclick();
   assert.match(page.get('agent-message').textContent, /denied access to the project space \(HTTP 403\)/);
+  state.issues = ['scan_state_failed:hermes:scan_ignore_restore_failed'];
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-message').textContent,
+    /previous ignored state could not be cleared/i);
+  assert.match(page.get('agent-message').textContent, /scan include/);
+  state.issues = ['scan_state_failed:hermes:scan_runtime_save_failed'];
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-message').textContent,
+    /scan runtime state could not be saved/i);
+  assert.match(page.get('agent-message').textContent, /sync grant/);
+  assert.doesNotMatch(page.get('agent-message').textContent, /scan include/);
   state.issues = ['worker_timeout', 'connect_failed:codex:host_config_conflict'];
   await page.run('loadAgents()');
   assert.match(page.get('agent-message').textContent, /timed out/);
   assert.match(page.get('agent-message').textContent, /same name/);
+  state.issues = ['kept_modified_skill'];
+  await page.run('loadAgents()');
+  assert.equal(page.get('agent-message').textContent, 'Connected to Hermes; your modified skill was preserved.');
   state.issues = [];
   assert.match(grid.textContent, /WorkBuddyNot found/);
   assert.doesNotMatch(grid.textContent, /MCP|Hook|automatic recall/i);
@@ -2350,7 +2434,7 @@ async function agentImportGroupsExistingMemoryTypesUnderDetails() {
   assert.deepEqual(previews[2], ['session_turn']);
 }
 
-async function agentImportDisablesAllCardsWhileAnotherImportRuns() {
+async function agentImportShowsBusyBeforeStatusRefresh() {
   const clients = [
     {host:'codex', variant:'', status:'connected', found:true, target:'codex-import'},
     {host:'dsh', variant:'desktop', status:'connected', found:true, target:'dsh-import'},
@@ -2359,13 +2443,76 @@ async function agentImportDisablesAllCardsWhileAnotherImportRuns() {
     availability:'ready', clients, scanned:true, busy:false, issues:[],
     history_import:true, import_jobs:{},
   };
+  let releaseRefresh;
+  let holdRefresh = false;
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') {
+      if (holdRefresh) {
+        return new Promise(resolve => { releaseRefresh = () => resolve(response(state)); });
+      }
+      return response(state);
+    }
+    assert.equal(verb, 'agent_import');
+    assert.equal(body.install_id, 'dsh-import');
+    if (body.action === 'options') {
+      return response({roots:['dsh'], types:['session_turn'], source_id:'source'});
+    }
+    if (body.action === 'preview') {
+      return response({plan_id:'a'.repeat(32), added:1, updated:0, egress:[]});
+    }
+    assert.equal(body.action, 'apply');
+    holdRefresh = true;
+    return response({error:'AgentImportBusyError'}, false, 409);
+  });
+  await page.run("switchTab('agents')");
+
+  const buttons = page.get('agent-cards').children.map(row =>
+    row.children.flatMap(child => child.children).find(child => child.textContent === '导入历史记忆'));
+  await buttons[1].onclick();
+  const choices = page.get('agent-import-types');
+  assert.deepEqual(choices.children.map(child => child.textContent), ['从历史对话提取记忆']);
+  const check = choices.querySelector('input');
+  check.checked = true;
+  check.onchange();
+  const submit = page.get('submit-agent-import');
+  await submit.onclick();
+  assert.equal(submit.textContent, '确认导入');
+
+  await submit.onclick();
+  assert.match(page.get('agent-import-error').textContent, /有记忆正在导入，请等待当前任务完成/);
+  assert.equal(submit.textContent, '确认导入', 'a busy response keeps the preview plan');
+  assert.equal(submit.disabled, false, 'the dialog stops waiting without the status refresh');
+  assert.ok(releaseRefresh, 'the status refresh runs in the background');
+
+  releaseRefresh();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.match(page.get('agent-import-error').textContent, /请等待当前任务完成/);
+  assert.equal(page.get('agent-import-status').hidden, true,
+    'an empty target-scoped list does not clear the global busy result');
+}
+
+async function agentImportQueuesAnotherSourceWhileOneRuns() {
+  const clients = [
+    {host:'codex', variant:'', status:'connected', found:true, target:'codex-import'},
+    {host:'dsh', variant:'desktop', status:'connected', found:true, target:'dsh-import'},
+  ];
+  const running = {
+    job_id:'c'.repeat(32), install_id:'codex-import', state:'running', processed:3, unprocessed:2,
+  };
+  const queued = {
+    job_id:'b'.repeat(32), install_id:'dsh-import', state:'queued', queue_position:2,
+    processed:0, unprocessed:4,
+  };
+  const state = {
+    availability:'ready', clients, scanned:true, busy:false, issues:[],
+    history_import:true, import_jobs:{'codex-import':running},
+    import_tasks:[running],
+  };
   let poll;
   const timers = {
     setTimeout(callback) { poll = callback; return callback; },
     clearTimeout() { poll = null; },
-  };
-  const job = {
-    state:'running', added:0, updated:0, already_imported:0, skipped:0, failed:0, unconfirmed:0,
   };
   const page = setup((verb, body) => {
     if (verb === 'agent_connections') return response(state);
@@ -2374,41 +2521,54 @@ async function agentImportDisablesAllCardsWhileAnotherImportRuns() {
     if (body.action === 'options') {
       return response({roots:['dsh'], types:['session_turn'], source_id:'source'});
     }
-    assert.equal(body.action, 'preview');
-    state.import_jobs['codex-import'] = job;
-    return response({error:'AgentImportBusyError', message:'another Agent import is running'}, false, 409);
+    if (body.action === 'preview') {
+      return response({plan_id:queued.job_id, added:4, updated:0, egress:[]});
+    }
+    assert.equal(body.action, 'apply');
+    state.import_tasks = [running, queued];
+    return response({job:queued});
   }, undefined, {timers});
   await page.run("switchTab('agents')");
 
-  const buttons = () => page.get('agent-cards').children.map(row =>
+  const buttons = page.get('agent-cards').children.map(row =>
     row.children.flatMap(child => child.children).find(child => child.textContent === '导入历史记忆'));
-  const disconnectButtons = () => page.get('agent-cards').children.map(row =>
-    row.children.flatMap(child => child.children).find(child => child.textContent === '断开接入'));
-  assert.deepEqual(buttons().map(button => button.disabled), [false, false]);
-  await buttons()[1].onclick();
-  const choices = page.get('agent-import-types');
-  assert.deepEqual(choices.children.map(child => child.textContent), ['从历史对话提取记忆']);
-  const check = choices.querySelector('input');
-  assert.equal(check.checked, false);
-  assert.equal(page.get('submit-agent-import').disabled, true);
+  assert.deepEqual(buttons.map(button => button.disabled), [false, false]);
+  await buttons[1].onclick();
+  const check = page.get('agent-import-types').querySelector('input');
   check.checked = true;
   check.onchange();
   const submit = page.get('submit-agent-import');
-  assert.equal(submit.disabled, false);
   await submit.onclick();
-  assert.deepEqual(buttons().map(button => button.disabled), [true, true]);
-  assert.deepEqual(disconnectButtons().map(button => button.disabled), [true, false]);
-  assert.match(page.get('agent-import-status-message').textContent, /正在导入 Codex 的记忆/);
-  assert.match(page.get('agent-import-wait').textContent, /请等待当前任务完成/);
-  assert.equal(page.get('agent-import-error').textContent, '');
-  assert.equal(submit.disabled, true);
+  await submit.onclick();
 
-  state.import_jobs['codex-import'] = {...job, job_id:'codex-job', state:'complete', added:1};
+  const tasks = page.get('agent-import-tasks');
+  assert.equal(tasks.hidden, false);
+  assert.equal(tasks.children.length, 2);
+  assert.match(tasks.children[0].textContent, /Codex.*已处理 3 项，待处理 2 项/);
+  assert.match(tasks.children[1].textContent, /DSH.*排队中 · 第 2 位/);
+  assert.equal(submit.textContent, '排队中');
+  assert.equal(submit.disabled, true);
+  assert.equal(page.get('agent-import-job').hidden, true, 'a queued batch has no result details');
+
+  const completed = {...queued, state:'complete', processed:4, unprocessed:0, created_memories:4};
+  state.import_jobs = {'dsh-import':{...queued, state:'running', queue_position:1}};
+  state.import_tasks = [completed];
   await poll();
-  assert.deepEqual(buttons().map(button => button.disabled), [false, false]);
-  assert.equal(page.get('agent-import-status').hidden, true);
-  assert.equal(page.get('agent-import-wait').hidden, true);
-  assert.equal(submit.disabled, false);
+  assert.match(page.get('agent-import-summary').textContent, /已导入 4 条记忆/);
+  assert.equal(poll, null, 'the last completed task stops polling');
+  page.run("setText($('agent-import-summary'), '新的预览提示')");
+  await page.run('loadAgents()');
+  assert.equal(page.get('agent-import-summary').textContent, '新的预览提示',
+    'polling must not replace a preview with an already finished selected batch');
+
+  page.get('agent-import-dialog').close();
+  state.import_jobs = {'dsh-import':{...queued, state:'running', queue_position:1}};
+  state.import_tasks = [
+    {...running, state:'complete', processed:5, unprocessed:0, created_memories:4},
+    {...queued, state:'running', processed:1, unprocessed:3, queue_position:1},
+  ];
+  await page.run('loadAgents()');
+  assert.match(page.get('agent-import-tasks').children[1].textContent, /正在导入 DSH.*已处理 1/);
 }
 
 async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
@@ -2443,23 +2603,26 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await submit.onclick();
   page.get('close-agent-import').onclick();
   assert.equal(page.get('agent-import-dialog').open, false);
-  const status = page.get('agent-import-status-message');
+  const task = () => page.get('agent-import-tasks').children[0];
   const name = partial ? 'DSH 桌面版' : 'DSH';
-  assert.equal(status.textContent, `正在导入 ${name} 的记忆，已处理 0 项，待处理 10 项。`);
+  assert.equal(page.get('agent-import-status-message').textContent, '导入任务');
+  assert.match(task().textContent, new RegExp(name));
+  assert.match(task().textContent, /正在导入.*已处理 0 项，待处理 10 项/);
 
   Object.assign(state.import_jobs.dsh, {processed:3, unprocessed:7, unconfirmed:1, added:2});
   await poll();
-  assert.match(status.textContent, /已处理 3 项，待处理 7 项/);
+  assert.match(task().textContent, /已处理 3 项，待处理 7 项/);
   Object.assign(state.import_jobs.dsh, partial
     ? {state:'partial', processed:9, unprocessed:1, added:4, updated:2, failed:1,
       unconfirmed:1, without_output:1, already_imported:3, created_memories:8}
     : {state:'complete', processed:10, unprocessed:0, added:9, updated:1,
       unconfirmed:0, already_imported:3, created_memories:12});
   await poll();
-  assert.equal(page.get('agent-import-status').hidden, true);
-  assert.equal(status.textContent, '');
+  assert.equal(page.get('agent-import-status').hidden, false);
+  assert.match(task().textContent, partial ? /导入未全部完成/ : /导入完成/);
   await page.run("switchTab('agents')");
-  assert.equal(page.get('agent-import-status').hidden, true);
+  assert.match(page.get('agent-import-tasks').children[0].textContent, partial
+    ? /导入未全部完成/ : /导入完成/);
 }
 
 (async () => {
@@ -2469,6 +2632,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await experiencesUseReadOnlyDetailAndBoundSession();
 
   await newLaunchReloadsExpiredDocument();
+  await workBuddyAuthorizationSurvivesAutomaticConnectionRefresh();
   await agentConnectionsUseConsentAndInstanceTargets();
   await dshWebImportsFromSharedDesktopTarget();
   await agentVerificationShowsTheResultInTheSelectedRow();
@@ -2481,7 +2645,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   for (const action of ['preview', 'apply']) await agentImportRetryConflictReturnsToSelection(action);
   await agentImportGroupsExistingMemoryTypesUnderDetails();
   await workBuddySelectsProjectRootsBeforePreview();
-  await agentImportDisablesAllCardsWhileAnotherImportRuns();
+  await agentImportShowsBusyBeforeStatusRefresh();
+  await agentImportQueuesAnotherSourceWhileOneRuns();
   await agentImportKeepsShowingDshProgressAfterClosingDialog(false);
   await agentImportKeepsShowingDshProgressAfterClosingDialog(true);
   await languageSwitchKeepsFiltersAndResults();

@@ -1037,11 +1037,14 @@ def _project_event_time(value: str) -> tuple[datetime | None, dict[str, str]]:
         else:
             end = start + timedelta(microseconds=1)
     event = start if precision in {"day", "datetime"} else None
-    return event, {
+    metadata = {
         "schema_event_precision": precision,
         "schema_event_start": start.isoformat(),
         "schema_event_end": end.isoformat(),
     }
+    if precision == "day":
+        metadata["schema_event_date"] = text
+    return event, metadata
 
 
 def _parse_complete_event_time(value: str) -> datetime | None:

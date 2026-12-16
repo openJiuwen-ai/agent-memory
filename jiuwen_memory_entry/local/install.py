@@ -16,6 +16,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from jiuwen_memory.api import (
     ConflictError,
@@ -45,6 +46,9 @@ from jiuwen_memory_entry.local.maintenance import ensure_membership
 from jiuwen_memory_entry.local.mcp_check import VERIFIED, BridgeCheckError, check_bridge
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from jiuwen_memory_entry.local.scan import ScanIgnoreSnapshot
 
 CAPTURES = ("off", "task", "all")
 DEFAULT_CAPTURE = "task"
@@ -181,6 +185,13 @@ class ConnectResult:
     failed_step: int | None = None
     message: str = ""
     issue: str = ""
+    preserved_modified_skill: bool = False
+
+
+@dataclass(frozen=True)
+class HostWriteResult:
+    entries: list[EntryRef]
+    preserved_modified_skill: bool = False
 
 
 def _settings(home: MemoryHome) -> dict:
@@ -763,8 +774,12 @@ def _undo_pending_layer(
 
 
 def step_hosts(
-    home: MemoryHome, install: Installation, *, http_url: str = ""
-) -> list[EntryRef]:
+    home: MemoryHome,
+    install: Installation,
+    *,
+    http_url: str = "",
+    preserve_modified_skill: bool = False,
+) -> HostWriteResult:
     """Checkpoint host ownership per layer so failure and retry can undo only our changes."""
     host_install = _host_install(home, install, http_url=http_url)
     spec = HOSTS[install.host]
@@ -773,6 +788,7 @@ def step_hosts(
     previous = [_entry_from_record(item) for item in install.entries]
     recorded = list(previous)
     pending: list[EntryRef] = []
+    preserved_modified_skill = False
 
     def checkpoint(updates: list[EntryRef]) -> None:
         nonlocal recorded
@@ -794,11 +810,21 @@ def step_hosts(
             else:
                 raise ValidationError(f"{install.host} MCP configuration did not verify")
         checkpoint(pending)
+        for entry in pending:
+            if entry.layer == "mcp" and isinstance(entry.value, dict):
+                previous_install_id = entry.value.get("previous_install_id")
+                if host_install.orphaned_local_install(previous_install_id):
+                    host_install = replace(host_install, previous_install_id=previous_install_id)
         pending = []
         if spec.skill_writer is not None:
             skill = spec.skill_writer()
-            pending = list(skill.merge(host_install))
-            if not skill.verify(host_install):
+            if preserve_modified_skill and install.host == "hermes":
+                result = skill.merge_result(host_install, preserve_modified=True)
+                pending = list(result.entries)
+                preserved_modified_skill = result.preserved_modified
+            else:
+                pending = list(skill.merge(host_install))
+            if not preserved_modified_skill and not skill.verify(host_install):
                 raise SkillConfigConflict(
                     f"{install.host} skill installation did not verify"
                 )
@@ -847,7 +873,56 @@ def step_hosts(
             except Exception as cleanup_error:
                 exc.add_note(f"host checkpoint restoration failed: {cleanup_error!r}")
         raise
-    return recorded
+    return HostWriteResult(recorded, preserved_modified_skill)
+
+
+def complete_connect_result(
+    home: MemoryHome,
+    install: Installation,
+    *,
+    ignored_before: ScanIgnoreSnapshot | None = None,
+    message: str = "",
+    preserved_modified_skill: bool = False,
+) -> ConnectResult:
+    """Build the final result after the host connection succeeded.
+
+    A scan-state restore failure is reported as a partial result rather than
+    turning the whole connect into a failure.
+    """
+    if ignored_before is None:
+        return ConnectResult(
+            install.install_id,
+            "complete",
+            message=message,
+            preserved_modified_skill=preserved_modified_skill,
+        )
+    from jiuwen_memory_entry.local.scan import (
+        SCAN_IGNORE_RESTORE_FAILED,
+        restore_after_connect,
+    )
+
+    try:
+        restore_after_connect(home, install, ignored_before=ignored_before)
+    except Exception as exc:  # noqa: BLE001 - the host connection already succeeded
+        note = (
+            "the host is connected, but its scan state could not be restored: "
+            f"{type(exc).__name__}: {exc}; run `jiuwen-memory scan include <instance>` "
+            "to clear the stale dismissal"
+        )
+        message = f"{message}; {note}" if message else note
+        return ConnectResult(
+            install.install_id,
+            "partial",
+            message=message,
+            issue=SCAN_IGNORE_RESTORE_FAILED,
+            preserved_modified_skill=preserved_modified_skill,
+        )
+    return ConnectResult(
+        install.install_id,
+        "complete",
+        message=message,
+        preserved_modified_skill=preserved_modified_skill,
+    )
 
 
 def connect(
@@ -868,6 +943,9 @@ def connect(
     write_host_config: bool = True,
     repair_token: bool = False,
     host_config_lock=None,
+    preserve_modified_skill: bool = False,
+    restore_scan: bool = False,
+    ignored_before: ScanIgnoreSnapshot | None = None,
 ) -> ConnectResult:
     """Run D5 steps 0–6; every step is idempotent and re-runnable."""
     settings = _settings(home)
@@ -876,6 +954,7 @@ def connect(
     was_connected = False
     confirmed = False
     takeover_note = ""
+    ignored_snapshot = ignored_before if restore_scan else None
     locks = ExitStack()
     try:
         host_spec = HOSTS[host]
@@ -890,6 +969,10 @@ def connect(
         if host == "dsh" and instance.profile == "default":
             targets = tuple(replace(instance, profile=name) for name in host_spec.variants)
         locks.enter_context(lock_instances(home, targets))
+        if restore_scan and ignored_snapshot is None:
+            from jiuwen_memory_entry.local.scan import scan_ignore_snapshot
+
+            ignored_snapshot = scan_ignore_snapshot(home)
         if expected_root and Path(instance.config_root) != Path(expected_root):
             raise ValidationError("host configuration directory changed. Scan again.")
         install = step_install_id(
@@ -991,9 +1074,16 @@ def connect(
         status = step_status(home, install, token, discovery)
         if write_host_config:
             with host_config_lock() if host_config_lock is not None else nullcontext():
-                entries = step_hosts(home, install)
+                host_written = (
+                    step_hosts(home, install, preserve_modified_skill=True)
+                    if preserve_modified_skill
+                    else step_hosts(home, install)
+                )
+            entries = host_written.entries
+            preserved_skill = host_written.preserved_modified_skill
         else:
             entries = ()
+            preserved_skill = False
         install = _update_record(
             home, install,
             state=STATE_CONNECTED,
@@ -1006,17 +1096,19 @@ def connect(
         message = f"connected {host}; service on port {status.get('port', discovery.port)}"
         if takeover_note:
             message += f"; {takeover_note}"
-        return ConnectResult(
-            install_id=install.install_id,
-            state="complete",
+        return complete_connect_result(
+            home,
+            install,
+            ignored_before=ignored_snapshot,
             message=message,
+            preserved_modified_skill=preserved_skill,
         )
     except Exception as exc:  # noqa: BLE001 - reported as "incomplete, retry"
         issue = exc.code if isinstance(exc, (BridgeCheckError, ProjectSpaceDenied)) else ""
         if isinstance(exc, SkillConfigConflict):
             issue = "skill_config_conflict"
         elif isinstance(exc, HostConfigConflict):
-            issue = "host_config_conflict"
+            issue = exc.code
         if install is not None and (confirmed or not was_connected):
             # A pre-confirmation failure on a live reconnect changed nothing; rewriting
             # its state to installing would make a later cancel take the cleanup path
@@ -1318,6 +1410,17 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
     except OSError:
         interpreter = ""
     ref = install_instance_ref(install)
+    previous_install_id = ""
+    for entry in install.entries:
+        if entry.get("layer") != "mcp":
+            continue
+        value = entry.get("value")
+        if not isinstance(value, dict):
+            continue
+        candidate = value.get("previous_install_id")
+        if isinstance(candidate, str) and candidate:
+            previous_install_id = candidate
+            break
     return HostInstall(
         install_id=install.install_id,
         host=install.host,
@@ -1326,6 +1429,7 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
         interpreter=interpreter,
         memory_home=str(home.root.resolve()),
         http_url=http_url,
+        previous_install_id=previous_install_id,
         profile=install.profile or (ref.profile if ref.profile != "default" else ""),
         edition=ref.edition,
         scope=ref.scope,

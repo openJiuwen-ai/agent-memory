@@ -24,6 +24,7 @@ def test_late_nonshared_models_use_entire_applied_snapshot(
             "target": target, "new_instance": True,
             "params": {
                 "llm_model": "old", "llm_api_key": "old-synthetic-key", "llm_max_tokens": 23,
+                "llm_context_window": 8192,
             },
         }}},
         store=SQLiteOverlayStore(tmp_path / "config.db"),
@@ -42,6 +43,8 @@ def test_late_nonshared_models_use_entire_applied_snapshot(
         first, second = resolve(), resolve()
         assert first is not second, "new_instance must still produce distinct handles"
         for handle in (first, second):
+            assert handle.context_window == 8192
+            assert handle.output_token_limit == 71
             assert handle.chat([ChatMessage(role="user", content="hello")]) == "new"
             client = clients[0][-1]
             assert client.settings["api_key"] == "new-synthetic-key"

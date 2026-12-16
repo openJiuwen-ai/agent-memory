@@ -87,8 +87,11 @@ class MdOpsMixin:
         read_scope = self._md_read_scope(context, md_filename, security)
         auth = self._authorize(security, read_scope, Action.READ, "read_md_file")
         if self._shared_profile(read_scope, md_filename) and read_scope == context.scope:
+            authorized_scopes = self._authorized_read_profile_scopes(
+                security, read_scope, relax_session=not read_scope.session,
+            )
             units = self._collective_document_units(
-                "USER.md", self._profile_scopes(read_scope), md_filename, line_range,
+                "USER.md", authorized_scopes, md_filename, line_range,
             )
         else:
             units = run_coro_sync(
@@ -212,13 +215,39 @@ class MdOpsMixin:
             and filename == "USER.md" and bool(scope.user)
         )
 
-    def _profile_scopes(self, scope: Scope) -> list[Scope]:
-        home = (scope.org, scope.space, scope.user, scope.session)
-        scopes = [
-            item for item in self._queries.candidate_scopes()
-            if (item.org, item.space, item.user, item.session) == home
-        ]
+    def _profile_scopes(
+        self, scope: Scope, *, relax_session: bool = False,
+    ) -> list[Scope]:
+        home = (scope.org, scope.space, scope.user)
+        scopes: list[Scope] = []
+        for item in self._queries.candidate_scopes():
+            if (item.org, item.space, item.user) != home:
+                continue
+            if not relax_session and item.session != scope.session:
+                continue
+            scopes.append(item)
         return _unique_scopes([scope, replace(scope, agent=""), *scopes])
+
+    def _authorized_read_profile_scopes(
+        self,
+        security: RequestSecurityContext,
+        scope: Scope,
+        *,
+        relax_session: bool = False,
+    ) -> list[Scope]:
+        """仅保留经 PEP 逐一放行 ``Action.READ`` 的共享画像展开 Scope，防跨 agent/session 越权。"""
+        candidates = self._profile_scopes(scope, relax_session=relax_session)
+        allowed: list[Scope] = []
+        for candidate in candidates:
+            if candidate == scope:
+                allowed.append(candidate)
+                continue
+            try:
+                self._authorize(security, candidate, Action.READ, "read_md_file")
+            except PermissionDeniedError:
+                continue
+            allowed.append(candidate)
+        return allowed
 
     def _edit_shared_document(
         self, paths, scopes, filename, old_text, new_text, security, *, visibility=None,
@@ -372,7 +401,16 @@ class MdOpsMixin:
             profile = collective_profile_scope(scope, security)
             if profile is None:
                 raise ValidationError("Invalid collective document target or filename")
-            scopes = self._profile_scopes(scope) if scope.user else [profile]
+            if scope.user:
+                scopes = (
+                    self._authorized_read_profile_scopes(
+                        security, scope, relax_session=not scope.session,
+                    )
+                    if action == Action.READ
+                    else self._profile_scopes(scope)
+                )
+            else:
+                scopes = [profile]
             path = "USER.md"
         elif target == "agent" and has_stable_agent:
             if filename != "MEMORY.md":

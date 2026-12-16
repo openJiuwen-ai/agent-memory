@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-12 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
@@ -141,6 +141,7 @@ HTTP 只在安全配置声明固定个人身份，或宿主显式启用配置管
 
 - target、llm_model、llm_base_url、llm_api_key；
 - llm_temperature、llm_max_tokens、llm_timeout、llm_max_retries；
+- OpenAI 和 DashScope 的静态参数 `llm_context_window` 为可选正整数，表示输入与输出合计的上下文窗口。长期摘要优先使用模型窗口，缺失时取摘要组件 `params.context_window`（默认 32768）。长期摘要输出预留取模型上限（缺失时 4096）、16384 和窗口一半的最小值。降低上限时同步限制该次请求的 max_tokens，不修改共享模型配置。
 - DashScope 的 enable_thinking。
 
 字段键使用 llm.<name>.target 或 llm.<name>.params.<parameter>。保留实例的配置命名
@@ -209,6 +210,11 @@ API Key 在受保护凭据存储中保存，普通覆盖只保留引用；空输
 加密、密钥文件和部署保护边界见 S10 与既有 common/F04。
 
 ## 不变量
+
+Local 与 HTTP 个人文档模板在 `classifier.agent_direct` 显式选择 `llm: default`
+及 `classify_memory_class: true`，复用该服务具名模型的连接与配置更新。
+仅该具名实例的局部参数能启用文档分类，不能由全局默认值或外部 pipeline 参数启用。
+缺少专用配置或该实例的局部开关未设为布尔真值时不为原文增加模型调用。
 
 1. **默认可运行**：未注入自定义 `ConfigSource` 时，行为等价于当前 `defaults.py` + 可选用户 YAML 合并后的装配结果。
 2. **A/B 两层分离**：更换 `ConfigSource` 实现类或增减预装配组件属于装配/重建（A）；在已注入来源上 `fetch` 取值属于运行时（B）。
@@ -673,9 +679,20 @@ normalizer:
 | 总开关为 `true`，缺少 `privacy.default` | 拒绝启动 |
 
 总开关只接受真正布尔值。启用时 `privacy` 仅允许一个共享 `default` 实例，禁止
-`new_instance=true`。没有人机认证器仍可脱敏写入及召回，但不能查看原文。开启前检查
-已装配逻辑 KV 中的 `/memory/`、`/messages/`；未迁移语料、文档模式和文件监听组合拒绝
-启动，不在普通读请求里改写旧数据。
+`new_instance=true`。没有人机认证器仍可脱敏写入及召回，但不能进行人类原文查看。开启前检查
+已装配逻辑 KV 中的 `/memory/`、`/messages/` 及已受保护的文档记录。文档模式允许
+既有普通 shadow 文档按原流程使用，新增视频消息中的文本按规则保护。同时启用 `globals.write_document`
+时使用 local Markdown 和 SQLite shadow，根目录和数据库位置固定于装配配置。
+`watch_document=true` 启动文件监听，对受保护文件的外部修改在索引同步前重新脱敏。
+`agent_read_policy` 为受信任的运行时装配回调，不接受 YAML 或模型自报权限。
+memoryVault 新安装默认启用使用保护、`read_enabled`、`read_s2` 和 `credential_use`，
+默认关闭 `read_s3`。关闭原文读取时同时清除两个等级授权。四个出口 `model`、`tools`、
+`responses`、`agents` 各自控制记忆使用，S2、S3 策略默认 `continue`。升级保留用户
+已有设置，旧策略缺少的原文读取和凭据使用授权保持关闭，缺失的外发策略沿用 `ask`。
+安装不接收记忆 ID、片段序号和目标之间的静态映射。凭据使用仍须逐次批准实际目标，
+仅在受信任的工具执行端或已限定模型目标的认证头中注入。具体要求见 [S10](S10-security.md)。
+常驻宿主继续按
+既有配置调度 Dreaming，正文更新按目标快照决定是否走受保护提交。
 
 ### `privacy.default.target=regex`
 

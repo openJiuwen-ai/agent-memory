@@ -8,6 +8,7 @@ import pytest
 
 from jiuwen_memory.common.errors import ConflictError, ValidationError
 from jiuwen_memory.common.type_def import Scope, memory_key
+from jiuwen_memory.storage._support import scope_namespace
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
@@ -88,7 +89,7 @@ def test_sqlite_insert_checks_existence_without_loading_the_old_blob(
 
 def test_redis_resume_preserves_unvisited_scan_keys_after_clear(monkeypatch):
     scope = Scope(org="o", space="s", user="u", agent="a", session="z")
-    prefix = "o:s:u:a:z:"
+    prefix = scope_namespace(scope) + ":"
     keys = [prefix + memory_key(str(index)) for index in range(5)]
     values = {key: b"value" for key in keys}
     values[keys[2]] = b"oversized"
@@ -97,7 +98,7 @@ def test_redis_resume_preserves_unvisited_scan_keys_after_clear(monkeypatch):
         @staticmethod
         def scan(cursor, *, match, count):
             assert count == 64
-            assert match == "o:s:u:a:z:/memory/*"
+            assert match == f"{prefix}/memory/*"
             return (1, keys[:3]) if cursor == 0 else (0, keys[3:])
 
         @staticmethod

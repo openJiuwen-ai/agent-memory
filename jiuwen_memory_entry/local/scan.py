@@ -20,7 +20,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -49,6 +49,9 @@ HOST_HOME_VARIABLES = (
     "JIUWEN_CODEBUDDY_HOME",
 )
 FAILED_OUTCOMES = frozenset({"incomplete", "aborted"})
+SCAN_STATE_FAILED = "scan_state_failed"
+SCAN_IGNORE_RESTORE_FAILED = "scan_ignore_restore_failed"
+SCAN_RUNTIME_SAVE_FAILED = "scan_runtime_save_failed"
 EXCLUDED_DIRS = frozenset(
     {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target"}
 )
@@ -103,6 +106,18 @@ class ScanGrant:
             "manual": list(self.manual),
             "included": list(self.included),
         }
+
+
+@dataclass(frozen=True)
+class ScanIgnoreSnapshot:
+    """Ignored scan entries captured before one explicit connect starts."""
+
+    dismissed: frozenset[str] = frozenset()
+    manual: frozenset[str] = frozenset()
+
+    @classmethod
+    def from_grant(cls, grant: ScanGrant) -> ScanIgnoreSnapshot:
+        return cls(frozenset(grant.dismissed), frozenset(grant.manual))
 
 
 def _anchor_dirs(dirs: Iterable[str]) -> tuple[str, ...]:
@@ -508,10 +523,13 @@ def probe_all(grant: ScanGrant) -> ScanReport:
 class ConnectOutcome:
     """What became of one scanned instance in a batch connect.
 
-    ``state`` is ``complete`` / ``incomplete`` / ``aborted`` as reported by
-    ``install.connect``. ``skipped`` (already connected), ``dismissed`` (the user
-    ignored it) and ``unavailable`` (found, but it cannot be connected) mean
-    nothing was attempted and ``install_id`` is empty.
+    ``state`` is ``complete`` / ``partial`` / ``incomplete`` / ``aborted`` as
+    reported by ``install.connect``. ``partial`` means the host connection is
+    complete but restoring or recording its scan state failed; ``issue`` names the
+    specific failure (``scan_ignore_restore_failed`` or ``scan_runtime_save_failed``).
+    ``skipped`` (already connected), ``dismissed`` (the user ignored it) and
+    ``unavailable`` (found, but it cannot be connected) mean nothing was attempted
+    and ``install_id`` is empty.
     """
 
     key: str
@@ -520,6 +538,7 @@ class ConnectOutcome:
     state: str
     message: str = ""
     issue: str = ""
+    preserved_modified_skill: bool = False
 
 
 @contextmanager
@@ -547,16 +566,86 @@ def _installs(home: MemoryHome) -> list[Installation]:
     return found
 
 
-def _same_instance(install: Installation, result: ProbeResult) -> bool:
-    """Whether the install covers this particular probed instance."""
+def _matches_instance(
+    install: Installation, host: str, instance: Mapping[str, str]
+) -> bool:
+    """Whether an install record covers this host/instance probe."""
     from jiuwen_memory_entry.local.install import InstanceRef, covered_instances
 
-    if install.host != result.host:
+    if install.host != host:
         return False
     found = InstanceRef(
-        result.host, **{name: result.instance.get(name, "") for name in INSTANCE_FIELDS}
+        host, **{name: instance.get(name, "") for name in INSTANCE_FIELDS}
     )
     return any(ref.matches(found) for ref in covered_instances(install))
+
+
+def _matching_installs(
+    installs: Sequence[Installation], host: str, instance: Mapping[str, str]
+) -> list[Installation]:
+    return [install for install in installs if _matches_instance(install, host, instance)]
+
+
+def _disconnected_match(
+    installs: Sequence[Installation], host: str, instance: Mapping[str, str]
+) -> bool:
+    """Whether exactly one install record matches and that record is disconnected.
+
+    Multiple matching records are ambiguous — an old record with missing fields
+    can match several instances — so include must not guess.
+    """
+    from jiuwen_memory_entry.local.install import STATE_DISCONNECTED
+
+    matching = _matching_installs(installs, host, instance)
+    return len(matching) == 1 and matching[0].state == STATE_DISCONNECTED
+
+
+def _ambiguous_disconnect(
+    installs: Sequence[Installation], host: str, instance: Mapping[str, str]
+) -> bool:
+    """Whether disconnected records exist but cannot be resolved to one install."""
+    from jiuwen_memory_entry.local.install import STATE_DISCONNECTED
+
+    matching = _matching_installs(installs, host, instance)
+    return len(matching) != 1 and any(
+        install.state == STATE_DISCONNECTED for install in matching
+    )
+
+
+def _covered_instance_keys(install: Installation) -> frozenset[str]:
+    """Keys of the install's covered instances, built from structured records."""
+    from jiuwen_memory_entry.local.install import covered_instances
+
+    return frozenset(
+        instance_key(
+            ref.kind, {name: getattr(ref, name) for name in INSTANCE_FIELDS}
+        )
+        for ref in covered_instances(install)
+    )
+
+
+def _key_disconnect_state(
+    installs: Sequence[Installation], key: str
+) -> tuple[bool, bool]:
+    """``(ambiguous, disconnected_ok)`` for an opaque persisted instance key.
+
+    Keys are compared as whole strings against keys derived from structured
+    install records; fields must not be recovered by splitting on ``|`` because
+    POSIX paths may contain it.
+    """
+    from jiuwen_memory_entry.local.install import STATE_DISCONNECTED
+
+    matching = [install for install in installs if key in _covered_instance_keys(install)]
+    ambiguous = len(matching) != 1 and any(
+        install.state == STATE_DISCONNECTED for install in matching
+    )
+    disconnected_ok = len(matching) == 1 and matching[0].state == STATE_DISCONNECTED
+    return ambiguous, disconnected_ok
+
+
+def _same_instance(install: Installation, result: ProbeResult) -> bool:
+    """Whether the install covers this particular probed instance."""
+    return _matches_instance(install, result.host, result.instance)
 
 
 def _blocking_reason(
@@ -565,24 +654,145 @@ def _blocking_reason(
     """Why ``result`` must not be connected: ``(reason, install id, message)``.
 
     The reason is empty when it may be connected; otherwise ``ignored``,
-    ``connected`` or ``disconnected``. A connected record wins over a
-    disconnected one for the same instance, and a disconnected one only counts
-    for an instance the user has not included again since.
+    ``manual``, ``connected`` or ``disconnected``. A connected record wins over
+    an ignored or disconnected one for the same instance, and a disconnected one
+    only counts for an instance the user has not included again since.
     """
     from jiuwen_memory_entry.local.install import STATE_CONNECTED, STATE_DISCONNECTED
 
     key = instance_key(result.host, result.instance)
-    if key in grant.dismissed or key in grant.manual:
-        return "ignored", "", "ignored by the user"
     matching = [install for install in installs if _same_instance(install, result)]
     for install in matching:
         if install.state == STATE_CONNECTED:
             return "connected", install.install_id, "already connected"
+    if key in grant.dismissed:
+        return "ignored", "", "ignored by the user"
+    if key in grant.manual:
+        return "manual", "", "needs manual action after repeated failures"
     if key not in grant.included:
         for install in matching:
             if install.state == STATE_DISCONNECTED:
                 return "disconnected", "", "disconnected by the user earlier"
     return "", "", ""
+
+
+def _install_health(installs: Sequence[Installation]) -> tuple[str, str, str]:
+    """Return ``(status, issue, install_id)`` for a live or failed attempt."""
+    from jiuwen_memory_entry.local.install import STATE_CONNECTED, STATE_INSTALLING
+    from jiuwen_memory_entry.local.mcp_check import VERIFIED
+
+    for install in installs:
+        if install.state == STATE_CONNECTED:
+            if install.mcp_check and install.mcp_check != VERIFIED:
+                return "failed", install.mcp_check, install.install_id
+            status = "connected" if install.mcp_check == VERIFIED else "unverified"
+            return status, "", install.install_id
+    for install in installs:
+        if install.state == STATE_INSTALLING and install.mcp_check not in {"", VERIFIED}:
+            return "failed", install.mcp_check, install.install_id
+    return "", "", ""
+
+
+@dataclass(frozen=True)
+class InstanceConnection:
+    """Read-only state of one probed instance in the saved connection state.
+
+    ``state`` is ``eligible`` when a scan may connect it, otherwise
+    ``connected`` / ``ignored`` / ``manual`` / ``disconnected``; instances the
+    probe did not confirm as ``found`` are ``unavailable``.
+    """
+
+    key: str
+    state: Literal[
+        "eligible", "connected", "ignored", "manual", "disconnected", "unavailable"
+    ]
+    install_id: str = ""
+    reason: str = ""
+    can_include: bool = False
+    install_status: str = ""
+    install_issue: str = ""
+
+
+def _classify_result(
+    installs: Sequence[Installation], result: ProbeResult, grant: ScanGrant
+) -> InstanceConnection:
+    key = instance_key(result.host, result.instance)
+    if result.state != "found":
+        return InstanceConnection(key, "unavailable", reason=result.reason)
+    reason, install_id, message = _blocking_reason(installs, result, grant)
+    state = {
+        "connected": "connected",
+        "ignored": "ignored",
+        "manual": "manual",
+        "disconnected": "disconnected",
+    }.get(reason, "eligible")
+    ambiguous = _ambiguous_disconnect(installs, result.host, result.instance)
+    can_include = (
+        state in {"ignored", "manual"} and not ambiguous
+    ) or (
+        state == "disconnected"
+        and _disconnected_match(installs, result.host, result.instance)
+    )
+    matching = _matching_installs(installs, result.host, result.instance)
+    install_status, install_issue, health_id = _install_health(matching)
+    return InstanceConnection(
+        key,
+        state,
+        install_id or health_id,
+        message,
+        can_include,
+        install_status,
+        install_issue,
+    )
+
+
+def _classify_report(
+    installs: Sequence[Installation], report: ScanReport, grant: ScanGrant
+) -> list[InstanceConnection]:
+    return [_classify_result(installs, result, grant) for result in report.results]
+
+
+def classify_results(
+    home: MemoryHome, report: ScanReport, grant: ScanGrant
+) -> list[InstanceConnection]:
+    """Connection state of every probe result, in report order.
+
+    This is read-only, and the same classification decides what
+    :func:`candidates` may connect; listing never widens what is connected.
+    """
+    return _classify_report(_installs(home), report, grant)
+
+
+@dataclass(frozen=True)
+class ScanClassification:
+    """One classification snapshot shared by scan display and candidate selection."""
+
+    connections: list[InstanceConnection]
+    candidates: list[ProbeResult]
+
+
+def classify_and_select(
+    home: MemoryHome, report: ScanReport, grant: ScanGrant, *, persist: bool = True
+) -> ScanClassification:
+    """Classify every result and choose candidates from the same snapshot.
+
+    Display and counts read the returned classification once; execution-time
+    checks still re-read the grant and installs per instance in
+    :func:`connect_results`.
+    """
+    installs = _installs(home)
+    connections = _classify_report(installs, report, grant)
+    chosen: list[ProbeResult] = []
+    lapsed: list[str] = []
+    for result, connection in zip(report.results, connections, strict=True):
+        if connection.state == "disconnected":
+            if connection.can_include:
+                lapsed.append(connection.key)
+        elif connection.state == "eligible":
+            chosen.append(result)
+    if persist:
+        _dismiss(home, lapsed)
+    return ScanClassification(connections, chosen)
 
 
 def candidates(
@@ -596,20 +806,7 @@ def candidates(
     overrides that decision. With ``persist=False`` the result is the same but
     nothing is written: a dry run must not record dismissals.
     """
-    installs = _installs(home)
-    chosen: list[ProbeResult] = []
-    lapsed: list[str] = []
-    for result in report.results:
-        if result.state != "found":
-            continue
-        reason, _install_id, _message = _blocking_reason(installs, result, grant)
-        if reason == "disconnected":
-            lapsed.append(instance_key(result.host, result.instance))
-        elif not reason:
-            chosen.append(result)
-    if persist:
-        _dismiss(home, lapsed)
-    return chosen
+    return classify_and_select(home, report, grant, persist=persist).candidates
 
 
 def _connect_one(
@@ -620,6 +817,7 @@ def _connect_one(
     confirm: Callable[[str], bool] | None,
     *,
     selected: bool = False,
+    allow_excluded: bool = False,
     http: HttpAgentTarget | None = None,
     background: bool = False,
 ) -> ConnectOutcome:
@@ -628,6 +826,7 @@ def _connect_one(
     A disconnect that lands while the connection is being made still wins: the
     fresh connection is undone again.
     """
+    from jiuwen_memory_entry.local.hosts.registry import HOSTS
     from jiuwen_memory_entry.local.install import (
         DEFAULT_CAPTURE,
         STATE_DISCONNECTED,
@@ -635,23 +834,61 @@ def _connect_one(
         connect,
         covered_instances,
     )
-    from jiuwen_memory_entry.local.hosts.registry import HOSTS
 
     key = instance_key(result.host, result.instance)
     if result.state != "found":
         state = "unavailable" if result.state == "unavailable" else "skipped"
         return ConnectOutcome(key, result.host, "", state, result.reason)
     reason, install_id, message = _blocking_reason(installs, result, grant)
+    explicit = selected or allow_excluded
+    ignored_before_connect = ScanIgnoreSnapshot.from_grant(grant)
+    stale_ignore = key in grant.dismissed or key in grant.manual
+    restore_connected = explicit and reason == "connected" and stale_ignore
+    if explicit and reason in {"ignored", "manual", "disconnected"}:
+        trial_grant = replace(
+            grant,
+            **_cleared_ignore_fields(
+                grant,
+                dismissed_keys=(key,),
+                manual_keys=(key,),
+                include_keys=(key,),
+            ),
+        )
+        reason, install_id, message = _blocking_reason(installs, result, trial_grant)
+        if reason == "connected":
+            restore_connected = True
+    if restore_connected:
+        try:
+            _restore_ignored_state(home, (key,), ignored_before_connect)
+        except Exception as exc:  # noqa: BLE001 - the host is already connected
+            failure = (
+                "the instance is already connected, but its scan state could not be "
+                f"restored: {type(exc).__name__}: {exc}"
+            )
+            return ConnectOutcome(
+                key, result.host, install_id, "partial", failure,
+                SCAN_IGNORE_RESTORE_FAILED,
+            )
+        return ConnectOutcome(
+            key, result.host, install_id, "skipped", message
+        )
     if reason:
         return ConnectOutcome(
             key, result.host, install_id,
             "skipped" if reason == "connected" else "dismissed", message,
         )
+    preserve_skill = explicit and result.host == "hermes"
     if http is not None:
-        connected = http.connect(home, result)
+        connected = http.connect(
+            home,
+            result,
+            preserve_modified_skill=preserve_skill,
+            restore_scan=explicit,
+            ignored_before=ignored_before_connect if explicit else None,
+        )
     else:
         options = {}
-        if selected and result.instance.get("config_root"):
+        if explicit and result.instance.get("config_root"):
             ref = InstanceRef(result.host, **result.instance)
             options["expected_root"] = ref.config_root
             previous = max(
@@ -661,6 +898,8 @@ def _connect_one(
             )
             if previous:
                 options["reconnect_id"] = previous.install_id
+        if preserve_skill:
+            options["preserve_modified_skill"] = True
         resumable = any(_same_instance(install, result) for install in installs)
         connected = connect(
             home,
@@ -677,12 +916,26 @@ def _connect_one(
                 else None
             ),
             confirm=confirm,
+            restore_scan=explicit,
+            ignored_before=ignored_before_connect if explicit else None,
             **options,
         )
     outcome = ConnectOutcome(
-        key, result.host, connected.install_id, connected.state, connected.message, connected.issue
+        key,
+        result.host,
+        connected.install_id,
+        connected.state,
+        connected.message,
+        connected.issue,
+        getattr(connected, "preserved_modified_skill", False),
     )
-    if connected.state == "complete" and key in _dismissed_keys(home):
+    dismissed_now = key in _dismissed_keys(home)
+    dismissed_during_connect = (
+        dismissed_now and key not in ignored_before_connect.dismissed
+    )
+    if dismissed_now and connected.state == "complete":
+        return _disconnect_again(home, outcome, http=http)
+    if dismissed_during_connect and connected.state == "partial":
         return _disconnect_again(home, outcome, http=http)
     return outcome
 
@@ -747,7 +1000,7 @@ def _record_outcomes(
         failures = dict(grant.failures)
         manual = list(grant.manual)
         for outcome in outcomes:
-            if outcome.state == "complete":
+            if outcome.state in {"complete", "partial"}:
                 failures.pop(outcome.key, None)
                 if offer_sync and outcome.install_id and outcome.install_id not in pending:
                     if _waits_for_sync(offered.get(outcome.key)):
@@ -774,6 +1027,7 @@ def connect_results(
     confirm: Callable[[str], bool] | None = None,
     background: bool = False,
     selected: bool = False,
+    allow_excluded: bool = False,
     http: HttpAgentTarget | None = None,
 ) -> list[ConnectOutcome]:
     """Connect scanned instances one by one; one failure never stops the rest.
@@ -783,9 +1037,15 @@ def connect_results(
     decision the user made while the scan was running wins: without the scan
     grant nothing more is connected, and an unattended run also stops once
     auto-connect is turned off.
+
+    ``allow_excluded`` implements a foreground CLI user's explicit choice to
+    retry one of those excluded instances. It still requires the scan grant,
+    keeps the exclusion during the attempt, and lifts it only after success.
     """
     if selected and (background or len(results) != 1):
         raise ValueError("one-time connection requires a single explicitly selected instance")
+    if allow_excluded and (background or selected):
+        raise ValueError("excluded instances may only be chosen explicitly in a foreground scan")
     outcomes: list[ConnectOutcome] = []
     for result in results:
         key = instance_key(result.host, result.instance)
@@ -803,22 +1063,39 @@ def connect_results(
                     outcomes.append(ConnectOutcome(key, result.host, "", "skipped", reason))
                     continue
                 installs = _installs(home)
-                if selected and result.state == "found":
+                if allow_excluded and result.state == "found":
                     previous = _blocking_reason(installs, result, grant)[0]
-                    if previous in {"ignored", "disconnected"}:
-                        include_instance(home, key, disconnected=previous == "disconnected")
+                    if previous == "disconnected" and key not in grant.dismissed:
+                        dismiss_instance(home, result.host, result.instance)
                         grant = load_scan_grant(home)
                 outcomes.append(
                     _connect_one(
                         home, result, installs, grant, confirm,
-                        selected=selected, http=http, background=background,
+                        selected=selected, allow_excluded=allow_excluded,
+                        http=http, background=background,
                     )
                 )
         except Exception as exc:
             outcomes.append(
                 ConnectOutcome(key, result.host, "", "incomplete", f"{type(exc).__name__}: {exc}")
             )
-    _record_outcomes(home, results, outcomes, background=background, offer_sync=http is None)
+    try:
+        _record_outcomes(home, results, outcomes, background=background, offer_sync=http is None)
+    except Exception as exc:  # noqa: BLE001 - the host connections already succeeded
+        note = f"scan state could not be saved: {type(exc).__name__}: {exc}"
+        for index, outcome in enumerate(outcomes):
+            if outcome.state not in {"complete", "partial", "incomplete", "aborted"}:
+                continue
+            message = f"{outcome.message}; {note}" if outcome.message else note
+            if outcome.state in {"complete", "partial"}:
+                outcomes[index] = replace(
+                    outcome,
+                    state="partial",
+                    issue=outcome.issue or SCAN_RUNTIME_SAVE_FAILED,
+                    message=message,
+                )
+            else:
+                outcomes[index] = replace(outcome, message=message)
     return outcomes
 
 
@@ -863,26 +1140,136 @@ def dismiss_instance(home: MemoryHome, host: str, instance: dict) -> None:
     _dismiss(home, (instance_key(host, instance),))
 
 
-def include_instance(home: MemoryHome, key: str, *, disconnected: bool = False) -> None:
-    """Make an ignored instance — dismissed or needing manual action — eligible again.
+def _cleared_ignore_fields(
+    grant: ScanGrant,
+    *,
+    dismissed_keys: Iterable[str] = (),
+    manual_keys: Iterable[str] = (),
+    include_keys: Iterable[str] = (),
+) -> dict[str, tuple[str, ...]]:
+    """State fields after clearing named ignored entries and remembering an include."""
+    dismissed = set(dismissed_keys)
+    manual = set(manual_keys)
+    included = list(grant.included)
+    for key in include_keys:
+        if key not in included:
+            included.append(key)
+    return {
+        "dismissed": tuple(item for item in grant.dismissed if item not in dismissed),
+        "manual": tuple(item for item in grant.manual if item not in manual),
+        "included": tuple(included),
+    }
 
-    The key is remembered as included, so an install the user disconnected
-    earlier does not count as ignoring the instance on the next scan.
+
+def scan_ignore_snapshot(home: MemoryHome) -> ScanIgnoreSnapshot:
+    """Dismissed and manual keys before a connect, used to restore only those entries."""
+    return ScanIgnoreSnapshot.from_grant(load_scan_grant(home))
+
+
+def _restore_ignored_state(
+    home: MemoryHome,
+    keys: Sequence[str],
+    ignored_before: ScanIgnoreSnapshot,
+) -> None:
+    """Clear only ignored entries that existed before the explicit connect.
+
+    One grant lock, one read-modify-write and one save cover every named key.
     """
+    ordered = tuple(dict.fromkeys(keys))
+    if not ordered:
+        return
     with _writable_grant_lock(home):
         grant = load_scan_grant(home)
-        if not disconnected and key not in grant.dismissed and key not in grant.manual:
+        clear_dismissed = tuple(
+            key for key in ordered if key in ignored_before.dismissed and key in grant.dismissed
+        )
+        clear_manual = tuple(
+            key for key in ordered if key in ignored_before.manual and key in grant.manual
+        )
+        if not clear_dismissed and not clear_manual:
             return
-        included = grant.included if key in grant.included else (*grant.included, key)
+        cleared = set(clear_dismissed) | set(clear_manual)
+        remaining = (set(grant.dismissed) - set(clear_dismissed)) | (
+            set(grant.manual) - set(clear_manual)
+        )
+        include_keys = tuple(
+            key for key in ordered if key in cleared and key not in remaining
+        )
         save_scan_grant(
             home,
             change_scan_grant(
                 grant,
-                dismissed=tuple(item for item in grant.dismissed if item != key),
-                manual=tuple(item for item in grant.manual if item != key),
-                included=included,
+                **_cleared_ignore_fields(
+                    grant,
+                    dismissed_keys=clear_dismissed,
+                    manual_keys=clear_manual,
+                    include_keys=include_keys,
+                ),
             ),
         )
+
+
+def include_instance(
+    home: MemoryHome, key: str, *, disconnected: bool = False
+) -> bool:
+    """Make an ignored or disconnected instance eligible again.
+
+    The key is remembered as included, so an install the user disconnected
+    earlier does not count as ignoring the instance on the next scan. Besides
+    ``dismissed``/``manual`` keys, a key matching exactly one real disconnected
+    install record — under the same covered-instance matching scan uses — is
+    accepted even before a scan has recorded the dismissal. Ambiguous matches
+    are refused even when the key is already ignored or the caller passes
+    ``disconnected`` from the explicit reconnect path, so an auto-written
+    dismissal cannot bypass manual confirmation. Unknown keys change nothing
+    and return ``False``.
+    """
+    with _writable_grant_lock(home):
+        grant = load_scan_grant(home)
+        ignored = key in grant.dismissed or key in grant.manual
+        ambiguous, disconnected_ok = _key_disconnect_state(_installs(home), key)
+        if ambiguous or (not ignored and not disconnected_ok):
+            return False
+        included = grant.included if key in grant.included else (*grant.included, key)
+        if not ignored and included == grant.included:
+            return True
+        save_scan_grant(
+            home,
+            change_scan_grant(
+                grant,
+                **_cleared_ignore_fields(
+                    grant,
+                    dismissed_keys=(key,),
+                    manual_keys=(key,),
+                    include_keys=(key,),
+                ),
+            ),
+        )
+        return True
+
+
+def restore_after_connect(
+    home: MemoryHome,
+    install: Installation,
+    *,
+    ignored_before: ScanIgnoreSnapshot,
+) -> None:
+    """Clear stale ignores for the exact instances an explicit connect covered.
+
+    Only ignored entries present before the connect started are cleared, so an
+    ignore added while the connection is being made stays in force. Background
+    auto-connect never calls this, and one grant update covers every covered key.
+    """
+    from jiuwen_memory_entry.local.install import STATE_CONNECTED, covered_instances
+
+    if install.state != STATE_CONNECTED:
+        return
+    keys = [
+        instance_key(ref.kind, asdict(ref))
+        for ref in covered_instances(install)
+        if ref.config_root
+    ]
+    _restore_ignored_state(home, keys, ignored_before)
 
 
 def resolve_pending_sync(home: MemoryHome, install_id: str) -> None:

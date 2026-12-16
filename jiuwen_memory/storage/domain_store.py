@@ -96,7 +96,7 @@ class DomainStore(ABC):
     def publish_profile(
         self, scope: Scope, text: str, previous_text: str | None, *,
         document: str | None = None, access: StorageAccessContext | None = None,
-        verify_inputs: Callable[[], None] | None = None,
+        verify_inputs: Callable[[], list[MemoryUnit] | None] | None = None,
     ) -> bool:
         raise UnsupportedStorageCapabilityError(self.profile_unavailable_reason)
 
@@ -256,6 +256,17 @@ class DomainStore(ABC):
         **kwargs: Any,
     ) -> list[MemoryUnit]:
         ...
+
+    def get_for_recall(
+        self,
+        scope: Scope,
+        unit_ids: list[str],
+        *,
+        access: StorageAccessContext | None = None,
+        **kwargs: Any,
+    ) -> list[MemoryUnit]:
+        """检索物化同口径批量回读：默认委托 ``get``，文档存储覆写为召回同口径。"""
+        return self.get(scope, unit_ids, access=access, **kwargs)
 
     def requested_shards(self, extensions: dict[str, Any] | None) -> frozenset[str] | None:
         """解析 ``extensions["shards"]``；未指定返回 ``None``。

@@ -6,6 +6,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
@@ -24,6 +25,8 @@ from jiuwen_memory.common.trace.trace import (
     trace_annotate,
     trace_span,
 )
+
+current_job_id = ContextVar("current_job_id", default="-")
 
 
 @dataclass
@@ -165,5 +168,9 @@ def background_trace(
     if runtime is None:
         # 未装配的独立执行器仍必须屏蔽触发请求，不继承其默认 collector。
         runtime = TraceRuntime(noop_collector())
-    with runtime.job(scope, job_id, job_type, parent_job_id):
-        yield
+    token = current_job_id.set(job_id)
+    try:
+        with runtime.job(scope, job_id, job_type, parent_job_id):
+            yield
+    finally:
+        current_job_id.reset(token)

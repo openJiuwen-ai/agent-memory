@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeVar
 
 from jiuwen_memory.common.errors import (
+    AgentMemoryError,
     BackendError,
     ConflictError,
     HealthCheckError,
@@ -42,7 +44,16 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_clause_value
 from jiuwen_memory.storage.vector import VectorProducer
 
-from .._support import preload_backend, read_ssl_config, scope_dims, scope_segments, wrap_backend
+from .._support import (
+    SCOPE_NAMESPACE_VERSION,
+    preload_backend,
+    read_ssl_config,
+    scope_dims,
+    scope_namespace,
+    scope_namespace_logical_id,
+    scope_namespace_max_length,
+    wrap_backend,
+)
 from ..base import StoreType
 from ..capability import StoreCapability
 from ..types import ScoredHit, ScoredID, VectorQuery, VectorRecord
@@ -57,6 +68,7 @@ _SCOPE_FIELDS = (
 )
 
 logger = get_logger(__name__)
+_T = TypeVar("_T")
 _CMP_OPS = {
     FilterOp.EQ: "==",
     FilterOp.GT: ">",
@@ -99,31 +111,25 @@ def _hit_id(hit: Any) -> str:
     return _logical_id(str(hit["id"]))
 
 
-def _logical_id(physical_id: str) -> str:
-    parts = physical_id.split(":", 5)
-    return parts[-1] if len(parts) == 6 else physical_id
+_logical_id = scope_namespace_logical_id
 
 
 def _is_collection_not_loaded(exc: Exception) -> bool:
     """判断 Milvus 异常是否为集合尚未载入（code=101）。"""
-    if getattr(exc, "code", None) == 101:
-        return True
+    code = getattr(exc, "code", None)
+    if code not in (None, 0, 1, 65535):
+        return code == 101
     msg = str(exc).lower()
-    return "not loaded" in msg or "code=101" in msg
+    if "partition not loaded" in msg or re.search(r"\bcode=201\b", msg):
+        return False
+    return "collection not loaded" in msg or bool(re.search(r"\bcode=101\b", msg))
 
 
-def _is_connection_lost(exc: Exception) -> bool:
-    """判断 Milvus 异常是否为连接关闭/别名丢失（ConnectionNotExistException）。"""
-    return "should create connection first" in str(exc).lower()
-
-
-def _is_not_loaded(exc: Exception) -> bool:
-    """Check if a Milvus exception indicates collection not loaded or connection lost.
-
-    两类可自愈故障：code=101 (collection not loaded) 或
-    ConnectionNotExistException (connection closed/lost, e.g. shared alias removed)。
-    """
-    return _is_collection_not_loaded(exc) or _is_connection_lost(exc)
+def _is_connection_lost(exc: Exception, *, match_message: bool = True) -> bool:
+    """非幂等写入只认 SDK 取连接时抛出的明确异常，其他调用兼容旧版消息。"""
+    return type(exc).__name__ == "ConnectionNotExistException" or (
+        match_message and "should create connection first" in str(exc).lower()
+    )
 
 
 _INDEX_NOT_EXIST_CODE = 700
@@ -237,37 +243,36 @@ class MilvusVectorStore(VectorStore):
         self._consistency = consistency_level
         self._scope_len = scope_field_max_length
         self._id_len = id_max_length
-        self._physical_id_len = id_max_length + 5 * (scope_field_max_length + 1)
+        # 主键是 ``scope_namespace(scope):logical_id``，长度按新编码的最坏转义膨胀预留；
+        # 旧预算不含 ``v2/:`` 与 ``%``/``/``/``:`` 的三倍膨胀，边界值会超长。
+        self._physical_id_len = (
+            scope_namespace_max_length(scope_field_max_length) + 1 + id_max_length
+        )
         self._options = options
         self._client: Any = None
         self._client_uri: str | None = None
-        # 建连互斥：并发首访会各自 MilvusClient(...) 建连，后者的连接被前者
-        # 覆盖后未关闭即泄漏 gRPC channel；同时 ensure 竞态。
+        self._load_epoch = 0  # 同一 client 上已成功完成的原地重载次数
+        # 客户端和晚绑定 URI 在同一把锁内检查、发布和失效，避免切库时读到错配的连接。
         self._connect_lock = threading.Lock()
 
     @property
     def client(self) -> Any:
-        uri = self._resolved_uri()
-        if self._client is not None and self._client_uri == uri:
-            return self._client
-        try:
-            from pymilvus import MilvusClient
-        except ImportError as exc:
-            raise BackendError(
-                "pymilvus client not installed (pip install pymilvus)"
-            ) from exc
         with self._connect_lock:
-            # 双检：等锁期间另一线程可能已完成建连 + ensure。
+            uri = self._resolved_uri()
             if self._client is not None and self._client_uri == uri:
                 return self._client
+            try:
+                from pymilvus import MilvusClient
+            except ImportError as exc:
+                raise BackendError(
+                    "pymilvus client not installed (pip install pymilvus)"
+                ) from exc
             with wrap_backend("milvus connect"):
                 kwargs: dict[str, Any] = dict(self._options)
                 if self._token:
                     kwargs["token"] = self._token
                 client = MilvusClient(uri=uri, **kwargs)
-            # ensure 全程走局部 client，成功后才发布缓存：发布前快路径不会把
-            # 「尚未 ensure」的连接发给其他线程，失败也不产生共享状态回滚，
-            # 与 _recover_connection 的缓存清空互不踩踏。
+            # 仅在集合就绪后发布新连接，失败时只关闭尚未发布的局部客户端。
             try:
                 with wrap_backend("milvus connect"):
                     self._ensure_collection(client)
@@ -282,15 +287,16 @@ class MilvusVectorStore(VectorStore):
                         )
                 raise
             self._client, self._client_uri = client, uri
-        # 返回本线程已 ensure 成功的局部 client：锁外复查共享缓存存在窄竞态，
-        # 窗口内被 _recover_connection 清空会返回 None，调用方 client.search(...)
-        # 将抛裸 AttributeError 而非归一化的 BackendError。
-        return client
+            return client
+
+    def _client_and_epoch(self) -> tuple[Any, int]:
+        # client 惰性建连时会获取 _connect_lock。恢复时再在锁内复核身份和重载次数。
+        return self.client, self._load_epoch
 
     # --------------------------------------------------------------- 序列化
     @staticmethod
     def _physical_id(scope: Scope, logical_id: str) -> str:
-        return ":".join((*scope_segments(scope), logical_id))
+        return f"{scope_namespace(scope)}:{logical_id}"
 
     @staticmethod
     def _to_record(row: dict[str, Any]) -> VectorRecord:
@@ -381,15 +387,17 @@ class MilvusVectorStore(VectorStore):
         scope_expr = self._expr(scope, None)
         if scope_expr:
             expr = f"({expr}) && ({scope_expr})"
-        with wrap_backend(f"milvus record lookup {len(unit_ids)} units"):
-            rows = self.client.query(
+        rows = self._call_with_recovery(
+            f"milvus record lookup {len(unit_ids)} units",
+            lambda client: client.query(
                 self._collection,
                 filter=expr,
                 output_fields=["logical_id", "metadata"],
                 # 搬迁随后会清理源分片：查漏即丢记录，这里不跟随部署配置的较弱一致性。
                 consistency_level="Strong",
                 limit=_RECORD_LOOKUP_LIMIT,
-            )
+            ),
+        )
         if len(rows) >= _RECORD_LOOKUP_LIMIT:
             raise BackendError(
                 f"record lookup for {len(unit_ids)} unit(s) reached the Milvus query limit "
@@ -418,51 +426,66 @@ class MilvusVectorStore(VectorStore):
 
     def health(self) -> None:
         try:
-            self.client.list_collections()
+            self._call_with_recovery(
+                "milvus health", lambda client: client.list_collections(), allow_not_loaded=False
+            )
         except Exception as exc:
             raise HealthCheckError(f"milvus health failed: {exc}") from exc
 
     def insert(self, scope: Scope, records: list[VectorRecord]) -> None:
-        if not records:
-            return
-        existing = self._existing_ids(scope, [r.id for r in records])
-        if existing:
-            raise ConflictError(entity="vector", key=next(iter(existing)))
-        with wrap_backend("milvus insert"):
-            self.client.insert(self._collection, data=[self._row(scope, r) for r in records])
+        self._insert(scope, records)
 
     def insert_for_relocation(
         self, scope: Scope, records: list[VectorRecord]
     ) -> None:
-        """搬迁复制用强一致预检：弱一致下重复调用不会产生同主键重复行。"""
+        """搬迁复制始终使用强一致预检，包括恢复后的再次预检。"""
+        self._insert(scope, records, consistency="Strong")
+
+    def _insert(
+        self, scope: Scope, records: list[VectorRecord], *, consistency: str | None = None
+    ) -> None:
         if not records:
             return
-        existing = self._existing_ids(
-            scope, [r.id for r in records], consistency="Strong"
-        )
-        if existing:
-            raise ConflictError(entity="vector", key=next(iter(existing)))
-        with wrap_backend("milvus insert"):
-            self.client.insert(
-                self._collection, data=[self._row(scope, r) for r in records]
-            )
+        ids = [r.id for r in records]
+
+        def attempt(client: Any) -> None:
+            existing = self._existing_ids_on(client, scope, ids, consistency=consistency)
+            if existing:
+                raise ConflictError(entity="vector", key=next(iter(existing)))
+            rows = [self._row(scope, r) for r in records]
+            try:
+                client.insert(self._collection, data=rows)
+            except Exception as exc:
+                # insert 不按主键去重，只有明确在发包前丢失别名才允许重放。
+                if _is_connection_lost(exc, match_message=False):
+                    raise
+                raise BackendError(f"milvus insert: {exc}") from exc
+
+        self._call_with_recovery("milvus insert", attempt)
 
     def update(self, scope: Scope, records: list[VectorRecord]) -> None:
         if not records:
             return
         ids = [r.id for r in records]
-        missing = set(ids) - self._existing_ids(scope, ids)
-        if missing:
-            raise NotFoundError(entity="vector", key=next(iter(missing)))
-        with wrap_backend("milvus update"):
-            self.client.upsert(self._collection, data=[self._row(scope, r) for r in records])
+
+        def attempt(client: Any) -> None:
+            missing = set(ids) - self._existing_ids_on(client, scope, ids)
+            if missing:
+                raise NotFoundError(entity="vector", key=next(iter(missing)))
+            client.upsert(self._collection, data=[self._row(scope, r) for r in records])
+
+        self._call_with_recovery("milvus update", attempt)
 
     def upsert(self, scope: Scope, records: list[VectorRecord]) -> None:
-        """幂等覆盖写入：直接走 Milvus 原生 ``upsert``，省去 ``_existing_ids`` 查重。"""
+        """幂等覆盖写入：直接走 Milvus 原生 ``upsert``，无需预读。"""
         if not records:
             return
-        with wrap_backend("milvus upsert"):
-            self.client.upsert(self._collection, data=[self._row(scope, r) for r in records])
+        self._call_with_recovery(
+            "milvus upsert",
+            lambda client: client.upsert(
+                self._collection, data=[self._row(scope, r) for r in records]
+            ),
+        )
 
     def delete(self, scope: Scope, ids: list[str]) -> None:
         if not ids:
@@ -470,8 +493,9 @@ class MilvusVectorStore(VectorStore):
         items = ", ".join(_lit(self._physical_id(scope, i)) for i in ids)
         expr = self._expr(scope, None)
         filter_ = f"id in [{items}]" + (f" && {expr}" if expr else "")
-        with wrap_backend("milvus delete"):
-            self.client.delete(self._collection, filter=filter_)  # scope 内幂等删除
+        self._call_with_recovery(
+            "milvus delete", lambda client: client.delete(self._collection, filter=filter_)
+        )
 
     def get(self, scope: Scope, ids: list[str]) -> list[VectorRecord]:
         return self._get(scope, ids, self._consistency)
@@ -487,9 +511,10 @@ class MilvusVectorStore(VectorStore):
 
     def search(self, scope: Scope, query: VectorQuery) -> list[ScoredID]:
         expr = self._expr(scope, query.filters)
-        results = self._search_with_not_loaded_retry(
+        results = self._search_vectors(
             op="milvus search",
-            query=query,
+            vectors=[query.vector],
+            top_k=query.top_k,
             filter_expr=expr,
             output_fields=["logical_id"],
         )
@@ -513,7 +538,7 @@ class MilvusVectorStore(VectorStore):
                 end = start + _MILVUS_SEARCH_BATCH_MAX_NQ
                 chunk_indices = indices[start:end]
                 vectors = [queries[i].vector for i in chunk_indices]
-                results = self._search_vectors_with_not_loaded_retry(
+                results = self._search_vectors(
                     op="milvus search_batch",
                     vectors=vectors,
                     top_k=top_k,
@@ -552,9 +577,10 @@ class MilvusVectorStore(VectorStore):
                 )
         expr = self._expr(scope, query.filters)
         milvus_out = ["logical_id", "metadata"] if fetch_meta else ["logical_id"]
-        results = self._search_with_not_loaded_retry(
+        results = self._search_vectors(
             op="milvus recall",
-            query=query,
+            vectors=[query.vector],
+            top_k=query.top_k,
             filter_expr=expr,
             output_fields=milvus_out,
         )
@@ -591,39 +617,81 @@ class MilvusVectorStore(VectorStore):
         items = ", ".join(_lit(self._physical_id(scope, i)) for i in ids)
         expr = self._expr(scope, None)
         filter_ = f"id in [{items}]" + (f" && {expr}" if expr else "")
-        with wrap_backend("milvus get"):
-            rows = self.client.query(
+        rows = self._call_with_recovery(
+            "milvus get",
+            lambda client: client.query(
                 self._collection,
                 filter=filter_,
                 output_fields=["id", "logical_id", "vector", *_SCOPE_FIELDS, "metadata"],
                 consistency_level=consistency,
-            )
+            ),
+        )
         return [self._to_record(row) for row in rows]
 
+    def _call_with_recovery(
+        self,
+        op: str,
+        call: Callable[[Any], _T],
+        *,
+        allow_not_loaded: bool = True,
+    ) -> _T:
+        """以一次业务操作为重试单元，在异常归一化之前识别 SDK 故障。"""
+        with wrap_backend(op):
+            # 只有首次 101 因并发恢复跳过重载时才进入第二轮，避免漏掉后一次卸载。
+            for attempt in range(2):
+                client, epoch = self._client_and_epoch()
+                try:
+                    return call(client)
+                except AgentMemoryError:
+                    raise
+                except Exception as exc:
+                    if _is_connection_lost(exc):
+                        if attempt > 0:
+                            raise exc
+                        self._recover_connection(op, client)
+                        break
+                    if not allow_not_loaded or not _is_collection_not_loaded(exc):
+                        raise exc
+                    if self._reload_collection(op, client, epoch):
+                        break
+            # 最后一次调用不再触发恢复。
+            return call(self.client)
+
     def _recover_connection(self, op: str, failed: Any) -> None:
-        """统一恢复：仅当共享缓存仍指向调用方确认失效的连接时才清空重建。"""
-        logger.warning(
-            "MilvusVectorStore: %s failed with not-loaded/connection-lost, "
-            "reconnecting and ensuring collection %s",
-            op,
-            self._collection,
-        )
-        # 缓存写入统一收敛到 _connect_lock 内：property 的建连与这里的清空
-        # 是仅有的两个写入口，避免恢复路径与在建线程互踩共享状态。
+        """只作废本次失败的客户端，不关闭其他实例可能共用的 SDK 别名。"""
         with self._connect_lock:
             if self._client is not failed:
-                # 缓存已不是本次失败的那个连接：并发恢复时他人刚发布了新
-                # client（或正在重建），让位复用其成果——无条件清空会丢弃
-                # 新 client 且无 close，泄漏 gRPC channel。
                 return
             self._client = None
             self._client_uri = None
-        # 清空与重建不必同临界区：清空后缓存为 None，其余恢复者经 is 比较
-        # 自然让位；重建走 property 双检，并发下只建一个连接。
-        # 不可把 self.client 放进上面的锁内——Lock 不可重入，会死锁。
-        _ = self.client  # 触发重建 + ensure_collection
+        logger.warning("MilvusVectorStore: %s reconnecting for %s", op, self._collection)
+        # Lock 不可重入，释放后再取连接。
+        _ = self.client
 
-    def _search_vectors_with_not_loaded_retry(
+    def _reload_collection(self, op: str, client: Any, epoch: int) -> bool:
+        """重载集合或作废连接后返回 True，因客户端或重载次数已变化而跳过时返回 False。"""
+        with self._connect_lock:
+            if self._client is not client or self._load_epoch != epoch:
+                return False
+            if self._resolved_uri() == self._client_uri:
+                logger.warning(
+                    "MilvusVectorStore: %s reloading collection %s", op, self._collection
+                )
+                try:
+                    self._load_existing_collection(client, time.monotonic() + self._load_timeout)
+                except Exception as exc:
+                    if not _is_connection_lost(exc):
+                        raise
+                else:
+                    self._load_epoch += 1
+                    return True
+            # URI 已切换或重载时别名丢失。先让等锁的线程跳过旧连接，重试时再取新连接。
+            self._client = None
+            self._client_uri = None
+        logger.warning("MilvusVectorStore: %s reconnecting for %s", op, self._collection)
+        return True
+
+    def _search_vectors(
         self,
         *,
         op: str,
@@ -632,77 +700,18 @@ class MilvusVectorStore(VectorStore):
         filter_expr: str,
         output_fields: list[str],
     ) -> Any:
-        """执行一次单/多向量 milvus search；撞 code=101 / 连接丢失则重建后重试一次。"""
-        client = self.client
-        try:
-            with wrap_backend(op):
-                return client.search(
-                    self._collection,
-                    data=vectors,
-                    limit=top_k,
-                    filter=filter_expr,
-                    output_fields=output_fields,
-                    search_params={"metric_type": self._metric_type},
-                    consistency_level=self._consistency,
-                )
-        except Exception as exc:
-            if not _is_not_loaded(exc):
-                raise
-            self._recover_connection(op, client)
-            client = self.client
-            with wrap_backend(op):
-                return client.search(
-                    self._collection,
-                    data=vectors,
-                    limit=top_k,
-                    filter=filter_expr,
-                    output_fields=output_fields,
-                    search_params={"metric_type": self._metric_type},
-                    consistency_level=self._consistency,
-                )
-
-    def _search_with_not_loaded_retry(
-        self,
-        *,
-        op: str,
-        query: VectorQuery,
-        filter_expr: str,
-        output_fields: list[str],
-    ) -> Any:
-        """执行一次单向量 milvus search；撞 code=101 / 连接丢失则重建后重试一次。"""
-        return self._search_vectors_with_not_loaded_retry(
-            op=op,
-            vectors=[query.vector],
-            top_k=query.top_k,
-            filter_expr=filter_expr,
-            output_fields=output_fields,
+        return self._call_with_recovery(
+            op,
+            lambda client: client.search(
+                self._collection,
+                data=vectors,
+                limit=top_k,
+                filter=filter_expr,
+                output_fields=output_fields,
+                search_params={"metric_type": self._metric_type},
+                consistency_level=self._consistency,
+            ),
         )
-
-    def _query_with_not_loaded_retry(
-        self,
-        *,
-        filter_: str,
-        output_fields: list[str] | None = None,
-        consistency: str | None = None,
-    ) -> Any:
-        """执行一次 milvus query；撞 code=101 / 连接丢失则重建后重试一次。"""
-        client = self.client
-        kwargs: dict[str, Any] = {
-            "filter": filter_,
-            "consistency_level": consistency or self._consistency,
-        }
-        if output_fields is not None:
-            kwargs["output_fields"] = output_fields
-        try:
-            with wrap_backend("milvus query"):
-                return client.query(self._collection, **kwargs)
-        except Exception as exc:
-            if not _is_not_loaded(exc):
-                raise
-            self._recover_connection("milvus query", client)
-            client = self.client
-            with wrap_backend("milvus query"):
-                return client.query(self._collection, **kwargs)
 
     def _wait_for_load_complete(self, client: Any, *, deadline: float) -> None:
         """Poll load state until the collection is fully loaded or the shared deadline elapses."""
@@ -922,50 +931,63 @@ class MilvusVectorStore(VectorStore):
             )
             self._create_vector_index(client, deadline)
             self._load_collection_async(client, deadline)
+            self._wait_for_load_complete(client, deadline=deadline)
         else:
-            # 已有集合先沿用直接装载路径，不额外要求 IndexDetail 权限；仅在收到明确
-            # 缺索引错误时，再按 field_name="vector" 检查：无向量索引则补建，已有未完成
-            # 向量索引（如首轮建索引超时后重试）则等待其构建就绪，再重试装载一次。
-            try:
-                self._load_collection_async(client, deadline)
-            except Exception as exc:
-                if not _is_missing_index_error(exc):
-                    raise
-                vector_indexes = self._vector_indexes(client, deadline)
-                if vector_indexes:
-                    self._wait_for_index_complete(
-                        client,
-                        deadline=deadline,
-                        index_name=vector_indexes[0],
-                    )
-                elif (
-                    callable(getattr(client, "prepare_index_params", None))
-                    and callable(getattr(client, "create_index", None))
-                ):
-                    self._create_vector_index(client, deadline)
-                else:
-                    raise exc
-                self._load_collection_async(client, deadline)
+            self._load_existing_collection(client, deadline)
+
+    def _load_existing_collection(self, client: Any, deadline: float) -> None:
+        # 已有集合先沿用直接装载路径，不额外要求 IndexDetail 权限；仅在收到明确
+        # 缺索引错误时，再按 field_name="vector" 检查：无向量索引则补建，已有未完成
+        # 向量索引（如首轮建索引超时后重试）则等待其构建就绪，再重试装载一次。
+        try:
+            self._load_collection_async(client, deadline)
+        except Exception as exc:
+            if not _is_missing_index_error(exc):
+                raise
+            vector_indexes = self._vector_indexes(client, deadline)
+            if vector_indexes:
+                self._wait_for_index_complete(
+                    client,
+                    deadline=deadline,
+                    index_name=vector_indexes[0],
+                )
+            elif (
+                callable(getattr(client, "prepare_index_params", None))
+                and callable(getattr(client, "create_index", None))
+            ):
+                self._create_vector_index(client, deadline)
+            else:
+                raise exc
+            self._load_collection_async(client, deadline)
         self._wait_for_load_complete(client, deadline=deadline)
 
     def _scope_expr(self, scope: Scope) -> str:
         return " && ".join(f'scope_{dim} == {_lit(val)}' for dim, val in scope_dims(scope))
 
     def _expr(self, scope: Scope, filters: FilterExpr | None) -> str:
-        parts = [self._scope_expr(scope)] if scope_dims(scope) else []
+        """scope + 用户过滤，外加编码版本。
+
+        旧集合里的旧物理 id 不属于当前版本：只按 ``scope_*`` 过滤会让搜索命中它们，而点读
+        与删除按新物理 id 定位、原地删不到——搜得到却读不到、删不掉。版本前缀让搜索、点读、
+        删除共用同一版本策略；token 含 ``/``，旧编码的物理 id 首段不可能含 ``/``，``like``
+        因此不会把历史行算进当前版本。
+        """
+        parts = [f"id like {_lit(SCOPE_NAMESPACE_VERSION + '%')}"]
+        if scope_dims(scope):
+            parts.append(self._scope_expr(scope))
         compiled = self._compile_filter(filters)
         if compiled:
             parts.append(compiled)
         return " && ".join(p for p in parts if p)
 
-    def _existing_ids(
-        self, scope: Scope, ids: list[str], *, consistency: str | None = None
+    def _existing_ids_on(
+        self, client: Any, scope: Scope, ids: list[str], *, consistency: str | None = None
     ) -> set[str]:
-        physical_ids = [self._physical_id(scope, rec_id) for rec_id in ids]
-        items = ", ".join(_lit(i) for i in physical_ids)
-        filter_ = f"id in [{items}]"
-        rows = self._query_with_not_loaded_retry(
-            filter_=filter_, consistency=consistency
+        items = ", ".join(_lit(self._physical_id(scope, rec_id)) for rec_id in ids)
+        rows = client.query(
+            self._collection,
+            filter=f"id in [{items}]",
+            consistency_level=consistency or self._consistency,
         )
         return {row["logical_id"] for row in rows}
 

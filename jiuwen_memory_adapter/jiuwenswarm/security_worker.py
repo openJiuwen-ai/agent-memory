@@ -8,16 +8,20 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from urllib.parse import urlsplit
 
-from ..agent_security import Actor, EgressPolicy, LlmTarget, SecurityPlugin, TargetRule
+from ..agent_security import Actor, LlmTarget, SecurityPlugin, TargetRule
 from ..agent_security.backend_jiuwen import JiuwenMemoryBackend
 from ..agent_security.backends import MemoryBackendRegistry
+from ..agent_security.credentials import CredentialDispatcher
 from ..agent_security.hooks import Hook
 from ..agent_security.inspection import TextInspection
 from ..agent_security.llm import chat_endpoint, normalize_llm_endpoint
 from ..agent_security.runtime import SecurityDenied
 from .security_control import SwarmProtectionStore
-from .security_install import load_memory_config
+from .security_credentials import SwarmCredentials, credential_session
+from .security_install import load_memory_config, swarm_infra_dir
+from .security_memory_tools import ACTIONS, MEMORY_TARGET
 from .security_messages import MEMORY_PROVIDER
+from .security_policy import SwarmEgressPolicy
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -50,9 +54,9 @@ async def _http_streams(endpoint):
 
     async with (
         httpx.AsyncClient(follow_redirects=False, trust_env=False) as http,
-        streamable_http_client(endpoint, http_client=http) as (read, write, _),
+        streamable_http_client(endpoint, http_client=http) as (read, write, session_id),
     ):
-        yield read, write
+        yield read, write, session_id
 
 
 class _McpConnection:
@@ -67,10 +71,12 @@ class _McpConnection:
 
         try:
             async with (
-                self.streams() as (read, write),
+                self.streams() as (read, write, session_id),
                 ClientSession(read, write) as client,
             ):
-                await client.initialize()
+                negotiated = await client.initialize()
+                self.protocol = negotiated.protocolVersion
+                self.session_id = session_id
                 self.ready.set_result(client)
                 await self.stop.wait()
         except BaseException as exc:
@@ -131,7 +137,22 @@ def _swarm_model():
     return LlmTarget("swarm-model", provider, config.get("model_name"), endpoint), api_key
 
 
-def open_memory_runtime(path, scope):
+def _read_grant(store, owner):
+    def grant(security, target):
+        actor = security.auth.actor
+        if actor != owner or not actor.user or security.auth.delegation_id:
+            return frozenset()
+        if (actor.org, actor.user) != (target.org, target.user):
+            return frozenset()
+        enabled, _, policy = store.snapshot()
+        return policy.original_levels if enabled else frozenset()
+
+    return grant
+
+
+def open_memory_runtime(
+    path, scope, *, control=None, dispatcher=None,
+):
     """Validate the backend configuration and open the SDK for the authenticated owner."""
     config = load_memory_config(path)
     settings = config.get("globals") if isinstance(config, dict) else None
@@ -163,7 +184,10 @@ def open_memory_runtime(path, scope):
     }}}
     config["grant_store"] = {"default": {"target": "memory"}}
     config["delegation_store"] = {"default": {"target": "memory"}}
-    runtime = assemble_server_runtime(config=config)
+    runtime = assemble_server_runtime(
+        claim_credential=dispatcher.claim if dispatcher is not None else None,
+        config=config, agent_read_policy=_read_grant(control, scope) if control else None,
+    )
     try:
         register_trusted_principal(runtime.security_runtime.authenticator, scope)
     except BaseException:
@@ -182,14 +206,17 @@ async def start_installed_worker(settings):
 
     owner = settings["owner"]
     scope = Scope(org="local", user=owner)
+    dispatcher = CredentialDispatcher()
     target, model_key = _swarm_model()
     endpoints = resolve_mcp_endpoints(settings["mcp"], get_config_yaml_mcp_servers())
     ports = AsyncExitStack()
     clients = {}
     identity = secrets.token_hex(16)
     try:
+        control = SwarmProtectionStore(swarm_infra_dir() / "memoryvault" / "control.sqlite3")
         runtime, key = await asyncio.to_thread(
-            open_memory_runtime, settings["memory_config"], scope,
+            open_memory_runtime, settings["memory_config"], scope, control=control,
+            dispatcher=dispatcher,
         )
         ports.callback(runtime.close)
         memory_creds = Credentials(api_key=key, headers={
@@ -218,11 +245,23 @@ async def start_installed_worker(settings):
             async with asyncio.timeout(10):
                 return await asyncio.shield(clients[name].ready)
 
+        def current_endpoint(name):
+            return resolve_mcp_endpoints([name], get_config_yaml_mcp_servers())[name]
+
+        def memory_security():
+            return runtime.authenticate(memory_creds)
+
         async def open_session(actor, _mode, notify, *, policy):
             allowed = {target.target_id, "current-user", *endpoints}
+            if MEMORY_TARGET in allowed:
+                raise SecurityDenied("原生记忆目标与已有目标冲突")
+            allowed.add(MEMORY_TARGET)
             agent_targets = {f"agent:{actor.agent_id}", "agent:swarm-subagent"}
             if allowed.intersection(agent_targets):
                 raise SecurityDenied("Swarm MCP 名称与子 Agent 保留目标冲突")
+
+            def is_main(who):
+                return who.agent_id == actor.agent_id and plugin.owner_for(who) == who
 
             def has_memory_reference(snapshot):
                 return any(ref.provider == MEMORY_PROVIDER for ref in snapshot.references)
@@ -234,11 +273,12 @@ async def start_installed_worker(settings):
                     and (policy.agents or not has_memory_reference(snapshot))
                 )
 
-            scanner = policy.inspector()
+            scanner = policy.inspector(protect_originals=bool(policy.original_levels))
+            reader_scanner = policy.inspector(protect_originals=True)
             backend_registry = MemoryBackendRegistry()
             backend_registry.register(
                 "jiuwen", lambda context, **options: JiuwenMemoryBackend(
-                    replace(context, inspector=scanner), **options,
+                    replace(context, inspector=reader_scanner), **options,
                 ),
             )
 
@@ -251,34 +291,65 @@ async def start_installed_worker(settings):
             def authorize(op):
                 if op.actor.user_id != owner or op.target not in (allowed | agent_targets):
                     return False
-                if op.hook == Hook.BEFORE_TOOL_CALL and not policy.tools:
-                    return not has_memory_source(op.actor)
-                return True
+                if "[JW-CRED:" in op.payload_json:
+                    if op.hook == Hook.BEFORE_TOOL_CALL:
+                        if op.target not in endpoints:
+                            return False
+                    elif op.hook not in {Hook.BEFORE_LLM_CALL, Hook.BEFORE_AGENT_MESSAGE}:
+                        return False
+                if not has_memory_source(op.actor):
+                    return True
+                enabled, _, live = control.snapshot()
+                if not enabled or policy != live:
+                    return False
+                return policy.permits_use(op.hook, op.source_level)
 
             plugin = SecurityPlugin(
                 {"framework": "openjiuwen", "memory_backend": "jiuwen"},
                 inspector=_MemoryEgressInspector(scanner, used_memory),
                 backend_registry=backend_registry,
                 targets=[target],
-                policy=EgressPolicy([
-                    *(TargetRule(name) for name in sorted(allowed)),
+                policy=SwarmEgressPolicy([
+                    *(TargetRule(name) for name in sorted(allowed - {MEMORY_TARGET})),
+                    TargetRule(
+                        MEMORY_TARGET, hooks=frozenset({Hook.BEFORE_TOOL_CALL}),
+                        actions=frozenset(ACTIONS),
+                    ),
                     *(TargetRule(name, hooks=frozenset({Hook.BEFORE_AGENT_MESSAGE}))
                       for name in sorted(agent_targets)),
-                ]),
+                ], policy, is_main),
                 authorize=authorize,
                 authorize_input=lambda who, _hook, _source: who.user_id == owner,
                 authorize_transfer=allow_transfer, notify=notify,
             )
             try:
+                service = credential_session(
+                    plugin, control, policy, scope=scope, api=runtime.api,
+                    authenticate=memory_security, dispatcher=dispatcher, provider=MEMORY_PROVIDER,
+                )
+                credentials = SwarmCredentials(
+                    service, clients, endpoints, current_endpoint=current_endpoint,
+                )
+                plugin.llm.credential_sender = credentials.send_model
                 backend = plugin.connect_memory_backend(
                     api=runtime.api, provider=MEMORY_PROVIDER, scope_for=lambda _: scope,
-                    security_for=lambda _: runtime.authenticate(memory_creds),
-                    authorize_use=lambda who, *_: policy.model and who.user_id == owner,
+                    security_for=lambda _: memory_security(),
+                    authorize_use=lambda who, *_: who.user_id == owner,
+                    credential_view=service.view,
+                    original_levels_for=lambda who: (
+                        policy.original_levels if is_main(who) else frozenset()
+                    ),
                     protected_source_levels_for=lambda _: frozenset({"S2", "S3"}),
                 )
+
+                def allow_read_tool():
+                    enabled, _, live = control.snapshot()
+                    return enabled and policy.tools and policy.model and live == policy
+
                 return SwarmSessionPorts(
                     plugin, plugin.model(target.target_id, api_key=model_key), backend.reader,
-                    recall_memory=policy.model,
+                    recall_memory=policy.model, credentials=credentials,
+                    allow_read_tool=allow_read_tool,
                 )
             except BaseException:
                 await plugin.aclose()

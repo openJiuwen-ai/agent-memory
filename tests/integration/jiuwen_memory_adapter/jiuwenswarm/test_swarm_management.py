@@ -93,8 +93,8 @@ def test_swarm_installed_management_uses_owner_login(tmp_path, monkeypatch, part
         response = client.get(entry["entry_url"])
         assert response.status_code == 200 and 'role="switch"' in response.text
         assert "<h1>memoryVault</h1>" in response.text
-        assert response.text.count('role="switch"') == 2
-        assert "凭据写入兼容模式" in response.text
+        assert "原文读取" in response.text and 'id="read-settings"' in response.text
+        assert "凭据写入兼容模式" not in response.text
         assert "敏感记忆使用保护" in response.text and "记忆写入脱敏" in response.text
         assert "记忆使用与扫描策略" in response.text and "敏感记忆扫描" in response.text
         assert rpc(client, "get", {})["code"] == "FORBIDDEN"
@@ -105,23 +105,9 @@ def test_swarm_installed_management_uses_owner_login(tmp_path, monkeypatch, part
         initial = rpc(client, "get", {}, cookie=owner.session_id)["payload"]
         assert initial["status"] == "unavailable"
         assert initial["memory_write_redaction"] == {"configured": False, "effective": None}
-        assert initial["credential_write_compatibility"] == {"enabled": True, "revision": 0}
+        assert "credential_write_compatibility" not in initial
         assert "synthetic-config-secret" not in repr(initial)
         assert memory_config.name not in repr(initial)
-        compatibility_method = "credential_write_compatibility.set"
-        request = {"enabled": False, "revision": 0}
-        assert rpc(client, compatibility_method, request,
-                   cookie=other.session_id)["code"] == "FORBIDDEN"
-        assert rpc(client, compatibility_method, {**request, "enabled": 0},
-                   cookie=owner.session_id)["code"] == "BAD_REQUEST"
-        changed_compat = rpc(client, compatibility_method, request,
-                             cookie=owner.session_id)["payload"]
-        assert changed_compat == {
-            **initial, "credential_write_compatibility": {"enabled": False, "revision": 1},
-        }
-        assert rpc(client, compatibility_method, request,
-                   cookie=owner.session_id)["code"] == "STATE_CONFLICT"
-
         memory_config.write_text("globals: {privacy_enabled: true}\n", encoding="utf-8")
         configured = rpc(client, "get", {}, cookie=owner.session_id)["payload"]
         assert configured["memory_write_redaction"] == {"configured": True, "effective": None}
@@ -143,7 +129,7 @@ def test_swarm_installed_management_uses_owner_login(tmp_path, monkeypatch, part
         assert active["status"] == "enabled" and active["effective"] is True
         assert credential.id_token not in repr(active) and owner.session_id not in repr(active)
         assert active["configuration"]["memory_backend"] == "jiuwen"
-        assert active["memory_write_redaction"] == {"configured": True, "effective": True}
+        assert active["memory_write_redaction"] == {"configured": True, "effective": None}
 
         rpc(client, "set", {"enabled": False, "revision": 1}, cookie=owner.session_id)
         store.publish("worker", store.desired())
@@ -154,7 +140,7 @@ def test_swarm_installed_management_uses_owner_login(tmp_path, monkeypatch, part
 
         memory_config.write_text("globals: {privacy_enabled: false}\n", encoding="utf-8")
         changed = rpc(client, "get", {}, cookie=owner.session_id)["payload"]
-        assert changed["memory_write_redaction"] == {"configured": False, "effective": True}
+        assert changed["memory_write_redaction"] == {"configured": False, "effective": None}
         store.release("worker")
         memory_config.write_text("globals: [", encoding="utf-8")
         invalid = rpc(client, "get", {}, cookie=owner.session_id)["payload"]
@@ -162,7 +148,7 @@ def test_swarm_installed_management_uses_owner_login(tmp_path, monkeypatch, part
         policy = invalid["policy"]
         assert policy["model"] and policy["tools"] and policy["agents"]
         assert {entry["id"] for entry in invalid["categories"]} == set(policy["categories"])
-        assert policy["categories"]["credential.labeled"] == {"enabled": False, "level": "S3"}
+        assert policy["categories"]["credential.labeled"] == {"enabled": True, "level": "S3"}
         policy["tools"] = False
         policy["agents"] = False
         policy["categories"]["pii.phone_cn"] = {"enabled": False, "level": "S3"}
@@ -176,6 +162,15 @@ def test_swarm_installed_management_uses_owner_login(tmp_path, monkeypatch, part
         stale = rpc(client, "policy.set", params, cookie=owner.session_id)
         assert stale["code"] == "STATE_CONFLICT"
         assert store.snapshot()[2].mapping() == policy
+        for master, s2, s3 in ((True, True, True), (False, True, True), (True, False, False)):
+            policy.update(read_enabled=master, read_s2=s2, read_s3=s3, credential_use=True)
+            params = {"policy": policy, "revision": saved["revision"]}
+            saved = rpc(client, "policy.set", params, cookie=owner.session_id)["payload"]
+            policy = saved["policy"]
+            assert policy["read_s2"] is (master and s2)
+            assert policy["read_s3"] is (master and s3)
+            assert policy["credential_use"] and not policy["tools"]
+            assert store.snapshot()[2].mapping() == policy
         assert client.get(entry["entry_url"]).status_code == 200
         auth.remove(owner.session_id)
         assert rpc(client, "set", {"enabled": True, "revision": saved["revision"]},
@@ -254,3 +249,51 @@ def test_swarm_worker_validates_authenticated_model_address(monkeypatch, base, e
     else:
         target, key = resolve()
         assert target.endpoint == endpoint and key == "fixture"
+
+
+def test_worker_runtime_authenticates_the_owner_and_rechecks_live_grants(tmp_path):
+    import yaml
+
+    from jiuwen_memory.api import Credentials, PermissionDeniedError, Scope
+    from jiuwen_memory_adapter.jiuwenswarm.security_control import SwarmProtectionStore
+    from jiuwen_memory_adapter.jiuwenswarm.security_worker import open_memory_runtime
+    from tests.integration.security.test_document_write_privacy import settings
+
+    scope = Scope(org="local", user="owner")
+    path = tmp_path / "memory.yaml"
+    config = settings(tmp_path)
+    config.pop("human_authenticator", None)
+    config.pop("permission", None)
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    store = SwarmProtectionStore(tmp_path / "protection.db")
+    store.set_enabled(True, 0)
+    runtime, key = open_memory_runtime(path, scope, control=store)
+    try:
+        headers = {"x-org-id": "local", "x-principal-type": "user", "x-principal-id": "owner"}
+        ctx = runtime.authenticate(Credentials(api_key=key, headers=headers))
+        unit, = runtime.api.add("密码：SyntheticDemoOnly_402", scope, security=ctx)
+
+        def read():
+            return runtime.api.read_agent_original(
+                unit.id, scope, revision=unit.system_metadata["privacy_revision"],
+                security=ctx, levels=frozenset({"S3"}),
+            )
+
+        with pytest.raises(PermissionDeniedError):
+            read()
+        policy = store.snapshot()[2].mapping()
+        policy.update(read_enabled=True, read_s3=True, credential_use=False)
+        store.set_policy(policy, 1)
+        assert "SyntheticDemoOnly_402" in read()
+        assert "SyntheticDemoOnly_402" not in runtime.api.get(unit.id, scope, security=ctx).content
+        policy.update(read_enabled=False, credential_use=True)
+        store.set_policy(policy, 2)
+        with pytest.raises(PermissionDeniedError):
+            read()
+        policy = store.snapshot()[2].mapping()
+        policy["read_enabled"] = True
+        store.set_policy(policy, 3)
+        with pytest.raises(PermissionDeniedError):
+            read()
+    finally:
+        runtime.close()

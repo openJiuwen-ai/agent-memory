@@ -338,7 +338,9 @@ ROUTE_CTX_KEY = "route_ctx"
 # 取出时由剥离机制兜住不落盘。
 COORDS_KEY = "coords"
 
-TRANSIENT_SYSTEM_METADATA_KEYS = frozenset({ROUTE_CTX_KEY, COORDS_KEY})
+# 仅由 API 从已验证的文档写入上下文生成，供原文分类和导入日志选日。
+DIRECT_KIND_KEY = "_direct_kind"
+TRANSIENT_SYSTEM_METADATA_KEYS = frozenset({ROUTE_CTX_KEY, COORDS_KEY, DIRECT_KIND_KEY})
 
 # 归属判定命中的类别名，落条目 system_metadata（见 KERNEL_SYSTEM_METADATA_KEYS 内的同名项）。
 # 文档记忆（F08）复用此值作 md 文件分流依据：memory_class → md 路径映射（F08 §3）。
@@ -382,6 +384,7 @@ KERNEL_SYSTEM_METADATA_KEYS = frozenset(
     {
         # 调用级写入开关（F10）：由写入边界解释后剥离，绝不允许作为普通系统元数据落盘。
         "merge_extract",
+        DIRECT_KIND_KEY,
         "consolidation_sources",
         DIALOGUE_DUPLICATE_IDS,
         DIALOGUE_FORGET_IDS,

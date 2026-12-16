@@ -10,9 +10,11 @@ from datetime import UTC, datetime, timedelta, timezone
 from threading import Lock
 from time import perf_counter, sleep
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
+from jiuwen_memory.common import time_utils
 from jiuwen_memory.common.type_def import (
     ChannelError,
     FilterOp,
@@ -49,8 +51,11 @@ from jiuwen_memory.retrieval.schema_temporal import (
     SchemaTimeExtractor,
     TemporalEntityAssembler,
     TemporalEntitySelector,
+    model,
+    searcher,
     time_extractor,
 )
+from jiuwen_memory.retrieval.schema_temporal.formatter import SchemaTemporalFormatter
 from jiuwen_memory.retrieval.schema_temporal.pipeline import SchemaTemporalPipelineExtension
 from jiuwen_memory.retrieval.schema_temporal.query import resolve_temporal_query
 from jiuwen_memory.retrieval.schema_temporal.recall import SchemaDualPathRecaller
@@ -172,6 +177,9 @@ class _FakeDomain:
             for unit_id in unit_ids
             if unit_id in self.units and self.units[unit_id].scope == scope
         ]
+
+    def get_for_recall(self, scope: Scope, unit_ids: list[str]) -> list[MemoryUnit]:
+        return self.get(scope, unit_ids)
 
     def list(
         self,
@@ -1873,6 +1881,72 @@ def test_auto_relative_calendar_uses_deployment_timezone(monkeypatch, offset, lo
     today = resolve_temporal_query(None, ParsedQuery(raw="today"), auto_enabled=True)
     selected = entity.select(today.query)
     assert [entry.unit_id for entry in selected["occupation"]] == ["0"]
+
+
+@pytest.mark.parametrize("offset", [8, -5, 0, None], ids=["east", "west", "utc", "santiago"])
+def test_calendar_labels_and_legacy_day_selection(monkeypatch, offset):
+    zone = ZoneInfo("America/Santiago") if offset is None else timezone(timedelta(hours=offset))
+    day = "2024-09-08"
+
+    def boundary(value):
+        # Santiago skipped midnight. Simulate platforms resolving it to 23:00 the day before.
+        return value.replace(tzinfo=zone, fold=1).astimezone(UTC)
+
+    monkeypatch.setattr(time_utils, "local_calendar_boundary", boundary)
+    monkeypatch.setattr(model, "local_calendar_boundary", boundary)
+    monkeypatch.setattr(searcher, "local_calendar_boundary", boundary)
+    monkeypatch.setattr(time_utils, "local_calendar_date", lambda dt: dt.astimezone(zone).date())
+    start = boundary(_dt(day))
+    end = boundary(_dt("2024-09-09"))
+    if offset is None:
+        assert start.astimezone(zone).date().isoformat() == "2024-09-07"
+    old = _property("old", event_start=day, event_end="2024-09-09", precision="day")
+    new = _property(
+        "new", event_start=start.isoformat(), event_end=end.isoformat(), precision="day",
+    )
+    assert time_utils.calendar_label_date(start).isoformat() == day
+    new.system_metadata["schema_event_date"] = day
+    entity = TemporalEntityAssembler().assemble("entity-alice", [old, new])
+    assert len(entity.values_in_range(start, end)["occupation"]) == 2
+    assert not entity.values_in_range(end, end + timedelta(days=1))
+    assert not entity.values_in_range(start - timedelta(days=1), start)
+    assert old.temporal.t_event == _dt(day)
+    formatter = SchemaTemporalFormatter()
+    assert formatter.format_entity(entity).count(f"- {day}: ") == 2
+    for entry in entity.properties["occupation"]:
+        assert model.SchemaPropertyEntry.from_dict(entry.to_dict()).calendar_date == day
+
+    records = [
+        new,
+        _property("year", event_start="2024-01-01", precision="year"),
+        _property("month", event_start="2024-09-01", precision="month"),
+        _property("instant", event_start=f"{day}T12:00:00", precision="datetime"),
+    ]
+    new.system_metadata["schema_event_precision"] = EventTimePrecision.DAY
+    documents = []
+
+    class RecordingReranker:
+        @staticmethod
+        def rerank_texts(query: str, texts: list[str]) -> list[float]:
+            documents.extend(texts)
+            return [0.75] * len(texts)
+
+    domain = _FakeDomain(records, recalled_ids=[unit.id for unit in records])
+    engine = searcher.SchemaTemporalSearcher(
+        domain, auto_enabled=True, property_reranker=RecordingReranker(),
+        direct_property_rerank_enabled=True,
+    )
+    parsed = ParsedQuery(raw=day, time_from=start, time_to=end)
+    result = engine.search(_SCOPE, parsed, None)
+    assert any(f"Event time: {day}" in doc.splitlines() for doc in documents)
+    assert result is not None and len(result.entities) == 1
+    assert result.direct_property_scores["new"] == 0.75
+    periods = TemporalEntityAssembler().assemble("entity-alice", records)
+    for view in (periods, result.entities[0]):
+        text = formatter.format_entity(view)
+        assert "- 2024: year" in text
+        assert "- 2024-09: month" in text
+        assert f"- {day}T12:00:00+00:00: instant" in text
 
 
 @pytest.mark.parametrize("offset", [8, -5])

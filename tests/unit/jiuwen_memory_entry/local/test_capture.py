@@ -17,13 +17,13 @@ from jiuwen_memory.api import (
     Scope,
     Segment,
 )
-from jiuwen_memory.common.errors import WriteIncompleteError
+from jiuwen_memory.common.errors import ConflictError, WriteIncompleteError
 from jiuwen_memory_entry.local.hooks import (
     CaptureRequest,
     HookService,
     InstallPolicy,
 )
-from jiuwen_memory_entry.local.turns import TurnKey, TurnStore
+from jiuwen_memory_entry.local.turns import TurnKey, TurnStore, scene_route
 
 pytestmark = pytest.mark.unit
 
@@ -792,7 +792,7 @@ def test_scene_capture_after_store_reopen_and_retry_without_sources(tmp_path):
     store = TurnStore(tmp_path / "turns.db")
     store.put_pending(KEY, "", "", "user question", injected=(), scene=TEAM_SCENE)
     store.close()
-    service, _ = _service(
+    service, reopened = _service(
         tmp_path, api, capture="all", scene_backend=hook_scene,
         bind_collective=_identity_bind_collective,
     )
@@ -807,6 +807,14 @@ def test_scene_capture_after_store_reopen_and_retry_without_sources(tmp_path):
     assert first.status == "committed", first.reason
     assert api.scene_adds[0][1]["sources"] == sources
 
+    reopened.delete_pending(KEY)
+    other = {**TEAM_SCENE, "coordinates": {"team": "team-2"}}
+    with pytest.raises(ConflictError):
+        reopened.put_pending(KEY, "", "", "question", scene=other)
+    with pytest.raises(ConflictError):
+        service.capture(None, CaptureRequest(
+            "s1", "t1", "user question", "the answer", scene_route=scene_route(other),
+        ))
     replay = service.capture(None, CaptureRequest("s1", "t1", "user question", "the answer"))
     assert replay.status == "committed", "a retry that no longer carries sources is the same turn"
     assert len(api.scene_adds) == 1

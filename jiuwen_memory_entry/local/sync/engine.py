@@ -12,14 +12,17 @@ from pathlib import Path
 from typing import Literal
 
 from jiuwen_memory.api import (
+    ConflictError,
     DeleteSelector,
     LifecycleState,
     LLMServiceError,
     LLMTimeoutError,
     MemoryUnit,
     NotFoundError,
+    RequestSecurityContext,
     Scope,
 )
+from jiuwen_memory_entry.core.document_writes import bind_document_write
 from jiuwen_memory_entry.local.capture_filter import strip_context_blocks
 from jiuwen_memory_entry.local.locks import file_lock
 from jiuwen_memory_entry.local.sync.ledger import (
@@ -102,16 +105,12 @@ class ScanSyncMixin:
         report = SyncReport()
         lock = None
         if install_lock and self.lock_path is not None:
-            try:
-                lock = file_lock(
-                    self.lock_path,
-                    timeout=0.05,
-                    conflict_message="sync already running for this install",
-                )
-                lock.__enter__()
-            except Exception:
-                report.failed.append(("", "同步进行中"))
-                return report
+            lock = file_lock(
+                self.lock_path,
+                timeout=0.05,
+                conflict_message="sync already running for this install",
+            )
+            lock.__enter__()
         try:
             if not self.grant_still_valid(grant):
                 report.failed.append(("", "SyncAuthorizationChanged"))
@@ -140,6 +139,8 @@ class ScanSyncMixin:
                         install_id=install.install_id,
                         pending_prefix=f"{grant.grant_id}|{grant.target_space}|",
                     )
+                except ConflictError:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - never scan after a failed recovery
                     report.failed.append(("", f"recovery: {type(exc).__name__}"))
                     return report
@@ -847,13 +848,15 @@ def _add_sync(
     the receipt key, so a lost response can be resolved by ``operation_receipt``.
     """
     metadata = _sync_metadata(item, digest, source_key, host)
+    if isinstance(security, RequestSecurityContext) and item.kind in (
+        "profile", "fact", "daily_log",
+    ):
+        security = bind_document_write(security, item.kind)
     if op_id:
         metadata["sync_created_by"] = op_id
         if item.kind != "session_turn":
-            # Direct writes produce one unit whose content is the source text. Session
-            # extraction produces derived units with different content, so the ledger
-            # records each output's own initial digest instead of stamping the source
-            # digest onto units it does not describe.
+            # This digest identifies the source. The ledger independently hashes
+            # each actual output, including when the ingestor splits long text.
             metadata["sync_initial_digest"] = digest
     return api.add(
         text,

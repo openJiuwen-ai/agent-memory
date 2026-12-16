@@ -5,7 +5,7 @@
 | 项 | 值           |
 |---|-------------|
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-12-14 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
@@ -36,6 +36,9 @@ true 仅表示格式可识别，仍须 decrypt 认证；false 表示拒绝非信
 未经授权的记录身份。
 
 ## Metadata 领域模型契约
+
+`_direct_kind` 是内核保留的瞬态键，限定为文档原文写入的内部来源。
+它不作为用户字段、索引投影、序列化内容、回执或返回值传播。
 
 `MetadataValueType = str | int | float | bool | None | list[str]`。`MemoryUnit` 和
 `RawPayload` 只提供 `system_metadata` / `user_metadata`，不提供混合 `metadata`。codec `_v=4`
@@ -254,6 +257,8 @@ passthrough。UTF-8 解码失败抛 `ValidationError`，不得泄漏为未归一
 
 ### LLM（`llm/base.py`）
 
+调用方可通过 `chat_usage` 在单次请求上下文中绑定 `ChatUsage`。OpenAI 兼容实现只回填服务提供的输入输出 token 数和白名单内的结束原因，缺失值为空，不改变 `chat` 返回文本的约定。后台任务通过 `current_job_id` 在独立上下文关联调用记录，结束时恢复上层上下文。
+
 大模型调用能力（vLLM 部署 / OpenAI 兼容 chat 后端）。
 
 | 方法 | 签名 | 语义 |
@@ -360,7 +365,7 @@ opt-in 的 `audit_integrity` 能力（见上文安全域契约表），经 `Prot
 
 | 方法 | 签名 | 语义 |
 |------|------|------|
-| `build_key` | `(scope: Scope, name: str) -> str` | 拼锁键 `am:lock:v1:{五段 scope}:{name}`；`name` 为空报 `ValidationError` |
+| `build_key` | `(scope: Scope, name: str) -> str` | 拼锁键 `am:lock:v1:v2/:{五段 scope}:{name}`（`v2/` 为 scope 命名空间版本分量，含 `/` 以与旧编码键空间结构上不相交）；`name` 为空报 `ValidationError` |
 | `acquire` | `(scope, name, *, lease_ms=None, wait_timeout_ms=None) -> LockHandle` | 有界等待获取；超时抛 `LockTimeoutError`，`wait_timeout_ms=0` 表示只试一次 |
 | `release` | `(handle: LockHandle) -> None` | 按 token 做 CAS 释放；重入时只递减计数 |
 | `renew` | `(handle, *, lease_ms=None) -> bool` | 按 token 做 CAS 续期；`False` 表示已失去持有权 |

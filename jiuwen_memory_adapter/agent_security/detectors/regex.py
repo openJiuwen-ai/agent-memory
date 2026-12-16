@@ -15,6 +15,7 @@ from .classifier import StaticPrivacyClassifier
 from .taxonomy import SensitiveTaxonomy
 
 # Existing SDK opaque token wire format, not an API or decryption capability.
+CREDENTIAL_REF = re.compile(r"\[JW-CRED:v1:[A-Za-z0-9_-]{32}\]")
 PRIVACY_TOKEN = re.compile(r"\[JW-PRIVATE:([a-f0-9]{48})\]")
 
 
@@ -100,6 +101,7 @@ class RegexTextInspector:
         value = prefix + text
         tokens = list(PRIVACY_TOKEN.finditer(value))
         protected = [m.span() for m in tokens]
+        protected.extend(m.span() for m in CREDENTIAL_REF.finditer(value))
         hits = self._classifier.detect(
             value,
             deadline=time.monotonic() + self._timeout,

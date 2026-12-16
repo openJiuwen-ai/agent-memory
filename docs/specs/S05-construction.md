@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-12-15 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
 | 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/construction/F19-dedup-batch-vector-search-and-build.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
@@ -46,16 +46,20 @@
   和授权语义等价，因此不据此放宽校验。
 - 普通文本与实体属性的提示词和相对日期校验按同一规则逐来源确定参考日：优先使用显式 observation_date；非零偏移的 t_message 保留来源日期，
   零偏移消息按该时刻换算部署本地日期；缺失或无时区消息使用当前部署本地日期。
-- 日精度实体属性保留 DAY，t_event 和区间起点使用本地零点，排他终点使用次日本地零点，分别换算为 UTC。
   不允许整批借用首条消息的日期。调用方不传消息时间时，不承诺自动解决陈述乱序。
   自定义 prompts.extract 应按各来源旁的 observation_date 解析相对时间，不能假定
   首个 observation_date 是整批共享日期；来源 ID 与日期一一对应。
+- 日精度实体属性保留 DAY，t_event 和区间起点使用本地零点，排他终点使用次日本地零点，分别换算为 UTC。
+  新写入的 DAY 属性以 `schema_event_date` 保存原始自然日（YYYY-MM-DD），用于标签和匹配，不参与区间比较。
+- 实体属性合并和带日期的删除按 DAY 自然日匹配，兼容历史 UTC 零点日期标签。DAY 与显式 DATETIME 分开匹配。
 
 ## Metadata 派生与索引契约
 
 单源派生复制 `user_metadata`；多源派生只保留所有来源都存在且值相等的字段。
 `system_metadata` 只保留相等的必要上下文，`infer` / `procedural` / `middle` / `message_role` / `role` / `is_credential` 不经 `inherited_system_metadata` 自动传播。
 凭据隔离契约（#313）：标记 `is_credential="true"` 的凭据在所有去重实现（`Dedup`）与演进编排（`Evolver`）中必须与普通记忆及 `user_profile` / `daily_memory` 隔离，仅允许凭据与凭据合并（`UPDATE` 时必须保留 `is_credential="true"`）；不做逐条凭据重判的派生抽取路径在任一源带凭据时必须显式保留 `is_credential="true"`，执行逐条重判的抽取路径按每条候选重新判定且不得盲目沿用源标记；`Evolver` 在整合抽象的公共编排边界必须统一排除凭据输入并在出口校验产物溯源，确保替换任意 `Abstractor` 插件均满足 S09 §7/§11 安全不退化；层次建树入口（含定时与增量建树）必须过滤未挂父凭据叶节点，且父节点构建在任一直接子节点带凭据时必须保守回写 `is_credential="true"`，防止经高层父节点绕过预取隔离。具体实现清单见 `jiuwen_memory/construction/AGENTS.md`。
+对逐条判定凭据的单 Agent 文档抽取，同批有效候选若来源相同且正文去掉首尾空白后逐字相同，任何一个凭据标记都要求只交付凭据版本。其他来源或不同正文仍按各自候选判定。
+
 IndexBuilder 以带命名空间的逻辑路径投影两类字段。
 
 ## 对话消息抽取与归因
@@ -386,6 +390,14 @@ portrait 三段文本，缺失或空白回退内置文本；产物契约（JSON 
 
 ### Classifier（`classifier.py`）
 
+个人文档的 `agent_direct` 分类器在同一批响应中读取 `memory_class`、`is_credential`
+和 `project_fact`。仅接受三类文档。用户画像取 semantic 且清空项目标签，日志取
+episodic，长期知识取 semantic 或 procedural。凭据标记优先于同一来源的其他分类，
+强制长期记忆并丢弃模型生成的标签。项目事实不能进入画像。缺项和模型失败保留原文，
+回落长期事实。所有原文分片共享模型等待预算。等待超时或并发名额用尽时同样降级，
+迟到的模型结果不得修改记忆单元。确定性归类沿用普通分类器的默认重要度配置。该扩展不改变
+默认分类提示或对话动作的错误契约。
+
 多维分类，为记忆单元打上分类标签。
 
 | 方法 | 签名 | 语义 |
@@ -655,7 +667,7 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 **EvolveMode**：
 - `EXTRACT` — 信息提取
 - `ASSOCIATE` — 关联分析
-- `MEMORY_CONSOLIDATE` — 执行一次已授权的长期条目巩固。判定以已落盘条目为输入，保留身份和落点，通过绑定的提交操作写回。普通短事实流程独立负责增量分页、按有效可读成员的簇中心归组和组内候选判定。聚类范围使用完整归属路径，日常记忆增加文档日期。选材接纳各 memory_class 以及除 ARCHIVAL 外各层级的合格条目。冷启动时，同批新条目完成归簇后可互为候选。候选先按正文匹配，再按向量相似度排序。模型每批只判断一个持久簇内的候选对，同一条变更的候选一次送完，优先合批共享旧条目的候选。控制层 EvolveJob 执行 API 绑定的巩固操作。算子通过可选的 `run` 执行边界延迟确认条目进度，待本轮条目巩固、长期摘要及适用的画像更新均成功后提交。失效证据仅用于复核旧画像。文档个人任务返回受影响的条目 ID 及已生成的画像路径。默认索引返回条目变更；文档任务也返回生成的摘要路径。
+- `MEMORY_CONSOLIDATE` — 执行一次已授权的长期条目巩固。判定以已落盘条目为输入，保留身份和落点，通过绑定的提交操作写回。普通短事实流程独立负责增量分页、按有效可读成员的簇中心归组和组内候选判定。聚类范围使用完整归属路径，日常记忆增加文档日期。选材接纳各 memory_class 以及除 ARCHIVAL 外各层级的合格条目。冷启动时，同批新条目完成归簇后可互为候选。候选先按正文匹配，再按向量相似度排序。模型每批只判断一个持久簇内的候选对，同一条变更的候选一次送完，优先合批共享旧条目的候选。控制层 EvolveJob 执行 API 绑定的巩固操作。算子通过可选的 `run` 执行边界延迟确认条目进度，所有目标条目写回成功后即提交，独立于后续摘要和画像。失效证据仅用于复核旧画像。文档个人任务返回受影响的条目 ID 及已生成的画像路径。默认索引返回条目变更；文档任务也返回生成的摘要路径。
 
 普通记忆巩固和目录长期摘要分别由 `MemoryConsolidationProducer` 和 `LongTermSummaryProducer`
 装配。API 绑定权限与执行范围，Job 经选中的 Evolver 执行已授权操作。缺少绑定时构建失败。
@@ -668,7 +680,7 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 `hashing` 实现，使用 256 维和默认空白分词。该设置仅控制 KV 巩固的聚类向量。切换具名实例时，巩固从现有
 真源重新分页建簇，并先处理未完成的索引修复。
 
-画像文档编排按同一用户选择已授权的增量输入，允许跨项目、团队、Agent 和会话，并负责分批、校验输出和原子发布。目录长期摘要按授权目标归集候选，模型按读者范围逐批合并本轮草稿和记忆，返回 JSON 对象的字符串字段 `summary` 作为完整段落正文。非空摘要按完整 Scope 和 ID 复核全部输入。合并策略通过
+画像文档编排按同一用户选择已授权的增量输入，允许跨项目、团队、Agent 和会话，并负责分批、校验输出和原子发布。默认实现中，同簇和跨簇的独立批次均可并发判定，依赖相同条目的批次按原顺序复核，调用线程按序写回。全部目标完成写回后，个人画像与各目录摘要可并发生成。每轮同时最多执行三次内置模型调用，包含分批综合。目录长期摘要按授权目标归集候选。个人和项目摘要仅在旧来源均仍授权、版本未变、提示词一致且只有新增时合并旧正文与新增材料。来源减少、变更或无法核实时重新综合当前授权材料。按上下文窗口扣除提示词、消息封装及输出预留，能容纳时只调用一次，超出时并发分批后逐层综合。模型直接返回 Markdown 正文，仅当没有可保留内容时返回 `NO_MEMORY`。仅新增时收到该结果，保留已核验的旧正文并按当前输入更新来源和缓存。非空摘要按完整 Scope 和 ID 复核全部输入。合并策略通过
 `ProfileMerge.merge(current_profile, new_memories)` 返回完整 Markdown 正文。策略可通过 `needs_refresh(current_profile)` 请求在无新增证据时重排已有正文，采用同一校验和原子发布流程。策略接收的
 材料已经过授权，无须访问存储、任务游标或请求身份。使用
 `globals.memory_consolidation.profile_merge` 引用顶层 `profile_merge` 具名组件，或提供

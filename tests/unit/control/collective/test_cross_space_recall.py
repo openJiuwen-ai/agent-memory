@@ -12,10 +12,12 @@ import inspect
 
 import pytest
 
+from jiuwen_memory.common.errors import RateLimitedError
 from jiuwen_memory.common.type_def import FilterClause, FilterOp, Scope, iter_clauses
 from jiuwen_memory.control import collective
 from jiuwen_memory.retrieval.cross_space import TOTAL_FETCH_CAP
 from jiuwen_memory.retrieval.types import RetrievalQuery, RetrievalResult, RetrievedItem
+from tests.unit.jiuwen_memory_entry.fixtures import upstream_api_error
 
 pytestmark = pytest.mark.unit
 
@@ -154,6 +156,19 @@ def test_one_failing_space_does_not_fail_the_whole_call() -> None:
         (PROJECT_SPACE, "RuntimeError")
     ]
     assert failures[0].channel.value == "space"
+
+
+@pytest.mark.parametrize("rate_limit", [upstream_api_error(), RateLimitedError("busy")])
+def test_rate_limit_is_propagated_even_when_another_space_succeeds(rate_limit: Exception) -> None:
+    async def recall(scope: Scope, _query: RetrievalQuery) -> RetrievalResult:
+        if scope.space == PROJECT_SPACE:
+            raise rate_limit
+        return _result("a0")
+
+    with pytest.raises(type(rate_limit)) as caught:
+        _run([_target(ALICE_SPACE), _target(PROJECT_SPACE)], recall=recall)
+
+    assert caught.value is rate_limit, "限流应原样向入口传播，不能合并成部分成功"
 
 
 def test_a_fan_out_failure_is_returned_apart_from_the_merged_errors() -> None:

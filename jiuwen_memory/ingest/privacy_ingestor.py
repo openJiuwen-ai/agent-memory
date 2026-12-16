@@ -1,13 +1,16 @@
 """Validate supported inputs and retain classification without masking trusted processing."""
 
 from jiuwen_memory.common.security.privacy.base import PrivacyProtection
-from jiuwen_memory.common.type_def import MemoryUnit, RawPayload
+from jiuwen_memory.common.type_def import MemoryUnit, Modality, RawPayload
 from jiuwen_memory.ingest.ingestor import Ingestor
 
 
 class PrivacyIngestor(Ingestor):
-    def __init__(self, delegate: Ingestor, privacy: PrivacyProtection) -> None:
+    def __init__(
+        self, delegate: Ingestor, privacy: PrivacyProtection, *, allow_media: bool = False,
+    ) -> None:
         self._delegate, self._privacy = delegate, privacy
+        self._allow_media = allow_media
 
     def operator_type(self):
         return self._delegate.operator_type()
@@ -18,7 +21,12 @@ class PrivacyIngestor(Ingestor):
 
     def ingest(self, payloads: list[RawPayload]) -> list[MemoryUnit]:
         with self._privacy.staging_scope(retain_on_success=True):
-            classified = [self._privacy.ingress(payload) for payload in payloads]
+            classified = [
+                payload
+                if self._allow_media and payload.modality == Modality.VIDEO
+                else self._privacy.ingress(payload)
+                for payload in payloads
+            ]
             units = self._delegate.ingest(classified)
             for unit in units:
                 self._privacy.inherit_classification(unit, classified)

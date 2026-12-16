@@ -104,6 +104,7 @@ memory_api:
     collective_turn: {target: team_llm, params: *fact_params}
   classifier:
     default: llm
+    agent_direct: {target: llm, params: {llm: default, classify_memory_class: true}}
   constructor:
     default: {target: document, params: {domain_store: default}}
   dedup:

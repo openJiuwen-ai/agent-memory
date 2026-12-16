@@ -63,6 +63,26 @@ def local_calendar_boundary(value: datetime) -> datetime:
             return wall.replace(tzinfo=UTC)
 
 
+def calendar_label_date(value: datetime, original: object = None) -> date:
+    """Prefer the original calendar label over a potentially lossy midnight conversion."""
+    if isinstance(original, str):
+        try:
+            return date.fromisoformat(original)
+        except ValueError:
+            pass
+    instant = as_utc(value)
+    if instant.time() == datetime.min.time():
+        return instant.date()
+    day = local_calendar_date(instant)
+    # Older local-midnight records lack the label. A DST gap can map the next
+    # midnight back into this evening. Only advance on an exact boundary match.
+    if day < date.max:
+        following = day + timedelta(days=1)
+        if local_calendar_boundary(datetime.combine(following, datetime.min.time())) == instant:
+            return following
+    return day
+
+
 def _standard_zone() -> timezone:
     """平台无法提供历史偏移时，使用部署进程的标准时差。"""
     return timezone(-timedelta(seconds=time.timezone))

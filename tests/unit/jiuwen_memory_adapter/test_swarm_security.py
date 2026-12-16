@@ -1,7 +1,9 @@
 """Pure memoryVault configuration, policy and control tests."""
 
 import asyncio
+import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -73,24 +75,57 @@ def test_swarm_detector_skips_disabled_categories_and_uses_configured_level():
     assert "13800138000" in inspected.redacted and "test@example.com" not in inspected.redacted
 
 
-def test_swarm_defaults_disable_s3_scanning_and_preserve_explicit_settings(tmp_path):
+def test_swarm_defaults_allow_only_s2_and_preserve_explicit_settings(tmp_path):
     store = swarm_control.SwarmProtectionStore(tmp_path / "control.sqlite3")
     settings = store.public()["policy"]
     categories = settings["categories"]
     s3 = [entry for entry in categories.values() if entry["level"] == "S3"]
-    assert s3 and not any(entry["enabled"] for entry in s3)
+    assert s3 and categories["credential.labeled"]["enabled"]
+    assert store.snapshot()[2].original_levels == {"S2"} and settings["credential_use"]
     assert categories["pii.email"] == {"enabled": True, "level": "S2"}
 
     text = "密码：SwarmFixtureOnly_42"
     initial = store.snapshot()[2].inspector().inspect(text)
-    assert initial.categories == () and initial.redacted == text
+    assert initial.categories == ("credential.labeled",) and initial.redacted != text
 
-    categories["credential.labeled"]["enabled"] = True
+    categories["credential.labeled"]["enabled"] = False
+    settings["credential_use"] = False
     store.set_policy(settings, 0)
     reopened = swarm_control.SwarmProtectionStore(tmp_path / "control.sqlite3")
+    assert not reopened.snapshot()[2].credential_use
     configured = reopened.snapshot()[2].inspector().inspect(text)
-    assert configured.categories == ("credential.labeled",) and configured.level_id == "S3"
-    assert "SwarmFixtureOnly_42" not in configured.redacted
+    assert configured.categories == () and configured.redacted == text
+
+
+def test_upgrade_preserves_swarm_policy_without_legacy_write_exemption(tmp_path):
+    path = tmp_path / "control.sqlite3"
+    categories = SwarmPolicySettings.defaults().mapping()["categories"]
+    for entry in categories.values():
+        if entry["level"] == "S3":
+            entry["enabled"] = False
+    legacy = {"model": True, "tools": False, "agents": False, "categories": categories}
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript("""
+            CREATE TABLE desired (id INTEGER PRIMARY KEY, enabled INTEGER, revision INTEGER);
+            INSERT INTO desired VALUES (1, 1, 7);
+            CREATE TABLE policy_settings (id INTEGER PRIMARY KEY, value TEXT);
+            CREATE TABLE credential_write_compatibility (
+                id INTEGER PRIMARY KEY, enabled INTEGER, revision INTEGER
+            );
+            INSERT INTO credential_write_compatibility VALUES (1, 1, 2);
+        """)
+        conn.execute("INSERT INTO policy_settings VALUES (1, ?)", (json.dumps(legacy),))
+
+    store = swarm_control.SwarmProtectionStore(path)
+    enabled, revision, policy = store.snapshot()
+    assert enabled and revision == 7
+    assert policy.mapping() == dict(
+        legacy, read_enabled=False, read_s2=False, read_s3=False, credential_use=False,
+        responses=True, **dict.fromkeys(security_policy.STRATEGIES, "ask"),
+    )
+    assert "credential_write_compatibility" not in store.public()
+    store.set_policy(policy.mapping(), revision)
+    assert swarm_control.SwarmProtectionStore(path).snapshot() == (True, 8, policy)
 
 
 def test_swarm_unknown_category_identified_during_control_setup(tmp_path, monkeypatch):
@@ -194,3 +229,23 @@ def test_swarm_memory_rejects_invalid_privacy_configuration(tmp_path, settings):
     config.write_text(settings, encoding="utf-8")
     with pytest.raises(SecurityDenied):
         security_worker.open_memory_runtime(config, None)
+
+
+def test_read_and_use_permissions_are_independent():
+    from jiuwen_memory_adapter.agent_security.hooks import Hook
+
+    raw = SwarmPolicySettings.defaults().mapping()
+    raw.update(read_enabled=True, read_s2=True, read_s3=True, model=False, credential_use=False)
+    policy = SwarmPolicySettings.parse(raw)
+    assert policy.original_levels == {"S2", "S3"}
+    assert not policy.permits_use(Hook.BEFORE_LLM_CALL, "S2")
+    assert policy.permits_use(Hook.BEFORE_TOOL_CALL, "S2")
+    # A masked S3 source is not an instruction to inject a credential.
+    assert policy.permits_use(Hook.BEFORE_TOOL_CALL, "S3") and not policy.credential_use
+    raw.update(read_enabled=False, model=True, credential_use=True)
+    policy = SwarmPolicySettings.parse(raw)
+    assert not policy.original_levels
+    assert policy.permits_use(Hook.BEFORE_TOOL_CALL, "S3")
+    assert policy.permits_use(Hook.BEFORE_LLM_CALL, "S2")
+    raw.update(tools=False)
+    assert not SwarmPolicySettings.parse(raw).permits_use(Hook.BEFORE_TOOL_CALL, "S3")

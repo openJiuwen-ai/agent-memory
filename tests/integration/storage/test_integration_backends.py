@@ -15,7 +15,7 @@ from jiuwen_memory.common.errors import NotFoundError
 from jiuwen_memory.common.type_def import (
     Scope,
 )
-from jiuwen_memory.storage._support import scope_segments
+from jiuwen_memory.storage._support import scope_namespace, scope_segments
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
 from tests.integration.storage.fixtures import make_redis_test_store
 
@@ -39,7 +39,7 @@ def kv(redis_store: RedisKVStore):
     """为每个用例创建独立 Scope，并在结束后清理该命名空间。"""
     scope = Scope(org="itest", user=uuid.uuid4().hex)
     yield redis_store, scope
-    prefix = ":".join(scope_segments(scope)) + ":*"
+    prefix = scope_namespace(scope) + ":*"
     for key in redis_store.client.scan_iter(match=prefix):
         redis_store.client.delete(key)
 
@@ -90,6 +90,22 @@ def test_kv_scope_isolation(kv):
         assert store.get(other, "shared") == b"theirs"  # 互不影响
     finally:
         store.delete(other, "shared")
+
+
+def test_legacy_key_whose_org_is_the_version_token_stays_invisible(redis_store):
+    """升级前的合法键（org="v2"、逻辑键含 ":"）不能被枚举成别的 scope，也不能被点读。"""
+    unique = uuid.uuid4().hex
+    legacy_scope = Scope(org="v2", space=unique, user="u", agent="a", session="s")
+    legacy_key = ":".join((*scope_segments(legacy_scope), "/memory:legacy"))
+    client = redis_store.client
+    client.set(legacy_key, b"legacy")
+    try:
+        # 裸 "v2" 版本分量会把历史键解析成 org=unique 的幽灵 scope
+        assert unique not in {scope.org for scope in redis_store.scopes()}
+        with pytest.raises(NotFoundError):
+            redis_store.get(legacy_scope, "/memory:legacy")
+    finally:
+        client.delete(legacy_key)
 
 
 def test_redis_bounded_maintenance_iteration_and_resume(kv):

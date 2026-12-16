@@ -31,9 +31,12 @@ from jiuwen_memory.storage.kv import KvProducer
 from jiuwen_memory.storage.migration import MigrationRecord, opaque_location
 
 from .._support import (
+    SCOPE_NAMESPACE_VERSION,
+    decode_scope_segment,
     read_ssl_config,
     reject_url_tls_params,
     require_tls_scheme,
+    scope_namespace,
     scope_segments,
     wrap_backend,
 )
@@ -43,10 +46,6 @@ from ..kv import ConditionalKV, KVStore
 from ..types import KVMemoryListResult
 from .memory_list import list_memory_entries
 from .redis_space_cache import RedisSpaceCache, RedisSpaceReader
-
-
-def _decode_scope_segment(segment: str) -> str:
-    return "" if segment == "_" else segment
 
 
 def _escape_redis_glob(prefix: str) -> str:
@@ -136,7 +135,7 @@ class RedisKVStore(KVStore, ConditionalKV):
 
     @staticmethod
     def _namespaced(scope: Scope, key: str) -> str:
-        return ":".join((*scope_segments(scope), key))
+        return f"{scope_namespace(scope)}:{key}"
 
     @staticmethod
     def _px(ttl: float) -> int | None:
@@ -155,8 +154,13 @@ class RedisKVStore(KVStore, ConditionalKV):
         return opaque_location("redis", self._client_key())
 
     def migration_scope_supported(self, scope: Scope) -> bool:
+        """段可逆，故只有取值本身不能渲染（``..``、NUL 等）时才无法解释该 scope。"""
+        try:
+            segments = scope_segments(scope)
+        except ValidationError:
+            return False
         values = (scope.org, scope.space, scope.user, scope.agent, scope.session)
-        return tuple(_decode_scope_segment(part) for part in scope_segments(scope)) == values
+        return tuple(decode_scope_segment(part) for part in segments) == values
 
     def health(self) -> None:
         """对 Redis 执行 ``PING``；失败抛 :class:`HealthCheckError`。"""
@@ -281,7 +285,7 @@ class RedisKVStore(KVStore, ConditionalKV):
     def migration_records(
         self, scope: Scope, *, after: str = "", max_value_bytes: int = 134217728
     ) -> Iterator[MigrationRecord]:
-        namespace = ":".join(scope_segments(scope)) + ":"
+        namespace = f"{scope_namespace(scope)}:"
         prefix = namespace + MEMORY_KEY_PREFIX
         state = json.loads(after) if after else {"scan": 0, "pending": []}
         scan, pending = state["scan"], state["pending"]
@@ -360,7 +364,7 @@ class RedisKVStore(KVStore, ConditionalKV):
 
     def scan(self, scope: Scope, prefix: str = "") -> list[tuple[str, bytes]]:
         """扫描 ``scope`` 下全部 ``(key, value)``（可选 ``prefix`` 过滤）。"""
-        ns = ":".join(scope_segments(scope)) + ":"  # 该 scope 的命名空间前缀
+        ns = f"{scope_namespace(scope)}:"  # 该 scope 的命名空间前缀
         full_prefix = ns + prefix
         pattern = _escape_redis_glob(full_prefix) + "*"
         with wrap_backend(f"redis scan {prefix!r}"):
@@ -400,25 +404,31 @@ class RedisKVStore(KVStore, ConditionalKV):
         )
 
     def scopes(self) -> list[Scope]:
-        """枚举本存储中已用过的全部 scope（命名空间）。"""
+        """枚举本存储中已用过的全部 scope（命名空间）。
+
+        只扫当前编码版本前缀下的键：旧版本有损编码写下的键既不属于任何新编码 scope，
+        也解释不出真实归属，枚举它们只会把历史数据算到别的 scope 头上（隔离不迁移）。
+        版本分量按完整 token 比对，不只看前缀——``org`` 恰好等于版本 token 的合法历史键
+        必须仍被排除（token 含 ``/``，旧段渲染不会产出它）。
+        """
         seen: set[tuple[str, str, str, str, str]] = set()
         with wrap_backend("redis scopes"):
-            for raw in self.client.scan_iter(match="*"):
+            for raw in self.client.scan_iter(match=f"{SCOPE_NAMESPACE_VERSION}:*"):
                 k = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-                parts = k.split(":", 5)
-                if len(parts) < 6:  # 非本存储写入的键（不足 5 段 scope + key）
-                    continue
-                seen.add(tuple(parts[:5]))
-        # 还原定长五段：``_`` 占位还原为空维度（与 scope_segments 互逆）
+                parts = k.split(":", 6)
+                if len(parts) < 7 or parts[0] != SCOPE_NAMESPACE_VERSION:
+                    continue  # 不足「版本分量 + 5 段 scope + key」，或不是本版本写的
+                seen.add(tuple(parts[1:6]))
+        # 还原定长五段：占位 ``_`` 还原为空维度、转义还原为原字符（与 scope_segments 互逆）
         scopes = []
         for segments in seen:
             scopes.append(
                 Scope(
-                    org=_decode_scope_segment(segments[0]),
-                    space=_decode_scope_segment(segments[1]),
-                    user=_decode_scope_segment(segments[2]),
-                    agent=_decode_scope_segment(segments[3]),
-                    session=_decode_scope_segment(segments[4]),
+                    org=decode_scope_segment(segments[0]),
+                    space=decode_scope_segment(segments[1]),
+                    user=decode_scope_segment(segments[2]),
+                    agent=decode_scope_segment(segments[3]),
+                    session=decode_scope_segment(segments[4]),
                 )
             )
         return scopes

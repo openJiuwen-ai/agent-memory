@@ -23,7 +23,7 @@ import json
 import re
 import sys
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -244,8 +244,7 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
     def summarize(_model, messages, **_options):
         request = json.loads(messages[-1].content)
         if "未来仍值得查阅" in messages[0].content:
-            body = "project" if "project" in request["memories"] else request["draft"]
-            return json.dumps({"summary": body})
+            return "project" if "project" in request["memories"] else "NO_MEMORY"
         prompts.append(request)
         current = request["current_profile"]
         if not current.startswith("## 人物档案\n"):
@@ -3226,8 +3225,12 @@ class TestExperienceJobs:
 
 
 def test_experience_document_sync_from_markdown(tmp_path):
+    from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import (
+        WhitespaceTokenizer,
+    )
     from jiuwen_memory.common.type_def import MemoryUnit, Scope, Segment
     from jiuwen_memory.storage.markdown_impl.local_markdown_store import LocalMarkdownStore
+    from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
     from jiuwen_memory.storage.watchdog_impl.local_watchdog import LocalWatchdog
 
     scope = Scope(org="org/../one", space="support")
@@ -3241,24 +3244,19 @@ def test_experience_document_sync_from_markdown(tmp_path):
     file = tmp_path / path
     assert file.is_file()
 
-    class Shadow:
-        def __init__(self):
-            self.units: dict[str, MemoryUnit] = {}
-
-        def sync_experience_document(self, scope, path, units):
-            self.units = units
-
-    shadow = Shadow()
-    watcher = LocalWatchdog(markdown_root=str(tmp_path), shadow=shadow, scope=Scope())
-    assert watcher._sync_one(path, False)
-    assert shadow.units[unit.id].content == "First\nstep"
-    file.write_text(file.read_text(encoding="utf-8").replace("First", "Revised"), encoding="utf-8")
-    assert watcher._sync_one(path, False)
-    restored = shadow.units[unit.id]
-    assert (restored.scope, restored.content) == (scope, "Revised\nstep")
-    assert restored.system_metadata["category"] == "other"
-    assert watcher._sync_one(path, True)
-    assert not shadow.units
+    with closing(SqliteDocumentShadowIndex(":memory:", tokenizer=WhitespaceTokenizer())) as shadow:
+        watcher = LocalWatchdog(markdown_root=str(tmp_path), shadow=shadow, scope=Scope())
+        assert watcher._sync_one(path, False)
+        assert shadow.get_units(scope, [unit.id])[0].content == "First\nstep"
+        edited = file.read_text(encoding="utf-8").replace("First", "Revised")
+        file.write_text(edited, encoding="utf-8")
+        assert watcher._sync_one(path, False)
+        restored, = shadow.get_units(scope, [unit.id])
+        assert (restored.scope, restored.content) == (scope, "Revised\nstep")
+        assert restored.system_metadata["category"] == "other"
+        file.unlink()
+        assert watcher._sync_one(path, True)
+        assert not shadow.document_units(path)
 
 
 class TestCredentialIsolationAndProfileOverflow:
@@ -3834,11 +3832,14 @@ class TestCredentialIsolationAndProfileOverflow:
 
         class _MiniShadow:
             vec_enabled = False
+            supports_strict_scope = True
 
             def __init__(self, units):
                 self._map = {u.id: u for u in units}
+                self.strict_scopes = []
 
-            def search_fulltext(self, _scope, _query):
+            def search_fulltext(self, _scope, _query, *, strict_scope=False):
+                self.strict_scopes.append(strict_scope)
                 return [ScoredID(id=uid, score=-1.0) for uid in self._map]
 
             def get_units(self, _scope, unit_ids):
@@ -3890,6 +3891,7 @@ class TestCredentialIsolationAndProfileOverflow:
         assert [u.id for u, _ in vdedup.recall(other_normal)] == ["u-normal"]
         assert [u.id for u, _ in kdedup.recall(other_normal)] == ["u-normal"]
         assert [u.id for u, _ in sdedup.recall(other_normal)] == ["u-normal"]
+        assert storage.shadow_index().strict_scopes == [True]
         assert vdedup.recall(cred_unit) == []
         assert kdedup.recall(cred_unit) == []
         assert sdedup.recall(cred_unit) == []

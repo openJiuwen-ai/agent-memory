@@ -69,6 +69,24 @@ def seed_dev_management_space(api: MemoryAPI, *, owner: Scope | None = None) -> 
     api.create_space(SpaceSpec(org="local", space="managed", owner=owner), security=security)
 
 
+def space_search_config(*, rewrite_enabled: bool = False) -> dict[str, Any]:
+    """真实空间判权与 cloud 引擎；可选启用 OpenAI 查询改写。"""
+    config = fixed_dev_management_config(None)
+    memory = config["memory_api"]
+    components = (
+        "ingestor", "index_builder", "retriever", "kv_store", "scheduler", "evolver", "lifecycle",
+    )
+    memory["engine"] = {
+        "default": {"target": "cloud", "params": dict.fromkeys(components, "default")},
+    }
+    if rewrite_enabled:
+        memory["globals"] = {"rewrite_enabled": True}
+        memory["llm"] = {
+            "default": {"target": "openai", "params": {"llm_api_key": "test-key"}},
+        }
+    return config
+
+
 def upstream_api_error(status: int = 429) -> openai.APIStatusError:
     error_types = {
         429: openai.RateLimitError,

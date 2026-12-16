@@ -2,6 +2,7 @@
 """Use an explicitly dedicated empty Redis logical DB via SPACE_QUERY_TEST_REDIS_URL."""
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 import threading
@@ -18,7 +19,7 @@ from jiuwen_memory.common.type_def import MemoryUnit, Scope
 from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.control.space_impl.kv_space_manager import KVSpaceManager, _info_to_bytes
 from jiuwen_memory.control.types import SpaceInfo, SpacePatch, SpaceSpec, SpaceStatus
-from jiuwen_memory.storage._support import scope_segments
+from jiuwen_memory.storage._support import scope_namespace
 from jiuwen_memory.storage.kv_impl import redis_kv, redis_space_cache
 from jiuwen_memory.storage.store_manager_impl.composite_store_manager import CompositeStoreManager
 from tests.integration.storage.fixtures import ControlledRedisStore, ControlledSpaceCache
@@ -31,7 +32,7 @@ OPS = internal_context(ScopedAuthenticator(Scope(org="system", user="ops"), role
 
 
 def redis_key(scope, key):
-    return ":".join((*scope_segments(scope), key))
+    return f"{scope_namespace(scope)}:{key}"
 
 
 @pytest.fixture
@@ -60,6 +61,37 @@ def metadata(space="room", org="org"):
     return _info_to_bytes(SpaceInfo(org=org, space=space, display_name=space))
 
 
+class _SpaceUsageWarnings(logging.Handler):
+    """Collect the space usage scan's warnings as records, independent of any output stream."""
+
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+    def read(self):
+        """Return the messages collected so far and clear them."""
+        messages, self.messages = self.messages, []
+        return "\n".join(messages)
+
+
+@pytest.fixture
+def ownership_warnings():
+    # The SDK routes this logger through its own handler, which the kernel builds while the
+    # ``api`` fixture runs; that handler's stderr is closed once fixture setup ends, so the
+    # warning is neither on the captured stderr nor on the root logger (no propagation).
+    logger = logging.getLogger(redis_space_cache.__name__)
+    handler = _SpaceUsageWarnings()
+    logger.addHandler(handler)
+    try:
+        yield handler
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+
 @pytest.fixture
 def api(store, monkeypatch):
     # Tests decide when the worker gets a turn; public API, auth and KV are real.
@@ -80,9 +112,9 @@ def api(store, monkeypatch):
 def test_only_read_commands_and_existing_acl(store):
     db = store.client
     blob = metadata()
-    db.set("org:room:_:_:_:/space/info", blob)
-    db.set("org:room:bob:_:_:/messages/ttl", b"ok", ex=3600)
-    deadline = db.pexpiretime("org:room:bob:_:_:/messages/ttl")
+    db.set(redis_key(ROOM, "/space/info"), blob)
+    db.set(redis_key(USER, "/messages/ttl"), b"ok", ex=3600)
+    deadline = db.pexpiretime(redis_key(USER, "/messages/ttl"))
     foreign = {f"__jiuwen_space_v1__/{k}": b"foreign"
                for k in ("before", "permanent", "ttl0", "ttl1")}
     db.mset(foreign)
@@ -102,7 +134,7 @@ def test_only_read_commands_and_existing_acl(store):
         assert db.info("persistence")["rdb_changes_since_last_save"] == changes
         assert db.mget(list(foreign)) == list(foreign.values())
         assert not db.exists("_:_:_:_:_:/spaces/by-id/cm9vbQ")
-        assert db.pexpiretime("org:room:bob:_:_:/messages/ttl") == deadline
+        assert db.pexpiretime(redis_key(USER, "/messages/ttl")) == deadline
 
         # Existing write ACL allows SET, denies Lua and accounting read commands.
         db.execute_command("ACL", "SETUSER", username, "+set", "-pttl")
@@ -129,11 +161,11 @@ def test_live_permanent_and_daily_expiring_usage(store):
     with pytest.raises(ConflictError):
         store.create_if_absent(USER, "/memory/empty", b"unexpected")
     assert cache.usage("org", "room") == (1, 1, len(blob) + 8)
-    deadline = store.client.pexpiretime("org:room:bob:_:_:/messages/short")
+    deadline = store.client.pexpiretime(redis_key(USER, "/messages/short"))
     assert store.compare_exchange(USER, "/messages/short", b"msg", b"new")
-    assert store.client.pexpiretime("org:room:bob:_:_:/messages/short") == deadline
+    assert store.client.pexpiretime(redis_key(USER, "/messages/short")) == deadline
     store.update(USER, "/memory/empty", b"temporary", ttl=1000)
-    store.client.pexpireat("org:room:bob:_:_:/messages/short", 1)
+    store.client.pexpireat(redis_key(USER, "/messages/short"), 1)
     cache.refresh()
     assert cache.usage("org", "room") == (0, 1, len(blob) + 3)
     cache.expire_sample()
@@ -762,7 +794,7 @@ def test_expired_concurrent_usage_shares_one_scan_and_fences_writes(store, monke
 
 @pytest.mark.parametrize("store", [True, False], indirect=True)
 @pytest.mark.parametrize("name", ["_", "/"])
-def test_ambiguous_bucket_counts_only_proven_records(capfd, api, store, name):
+def test_ambiguous_bucket_counts_only_proven_records(ownership_warnings, api, store, name):
     org_level = Scope(org="org")
     room = Scope(org="org", space=name)
     user = Scope(org="org", space=name, user="u")
@@ -785,9 +817,11 @@ def test_ambiguous_bucket_counts_only_proven_records(capfd, api, store, name):
             0, 1, base + len(owned)
         )
 
-    capfd.readouterr()
+    ownership_warnings.read()
     expected()
-    assert "without verified space ownership" in capfd.readouterr().err
+    assert "without verified space ownership" in ownership_warnings.read(), (
+        "unproven records in an ambiguous bucket must be reported once"
+    )
     if cache is not None:
         cache.refresh()
         assert cache.usage("org", name) == (0, 1, base + len(owned))
@@ -825,7 +859,9 @@ def test_shared_prefix_ttl_and_read_only_refresh(store):
 
 @pytest.mark.parametrize("store", [True, False], indirect=True)
 @pytest.mark.parametrize(("org", "name"), [("acme", "team_ops"), ("org_ops", "team-ops")])
-def test_literal_underscore_keeps_legacy_trajectory_usage(capfd, api, store, org, name):
+def test_literal_underscore_keeps_legacy_trajectory_usage(
+    ownership_warnings, api, store, org, name
+):
     from datetime import UTC, datetime, timedelta
 
     from jiuwen_memory.common.type_def import trajectory_key
@@ -867,11 +903,15 @@ def test_literal_underscore_keeps_legacy_trajectory_usage(capfd, api, store, org
     assert usage() == (0, 1, expected + 6)
     store.delete(user, "/messages/legacy")
     assert usage() == (0, 0, expected)
-    assert "without verified space ownership" not in capfd.readouterr().err
+    assert "without verified space ownership" not in ownership_warnings.read(), (
+        "a literal underscore space name is not an ambiguous bucket"
+    )
 
 
 @pytest.mark.parametrize("store", [True, False], indirect=True)
-def test_nonempty_alias_only_counts_verified_records_and_preserves_delete_scope(capfd, api, store):
+def test_nonempty_alias_only_counts_verified_records_and_preserves_delete_scope(
+    ownership_warnings, api, store
+):
     historical = Scope(org="org", space="dept_sales", user="u")
     real = Scope(org="org", space="dept/sales", user="u")
     other = dumps(MemoryUnit(id="other", scope=historical))
@@ -886,9 +926,11 @@ def test_nonempty_alias_only_counts_verified_records_and_preserves_delete_scope(
         row = api.space_usage("org", real.space, security=OPS)
         assert (row.message_count, row.storage_bytes) == (1, len(info_bytes) + len(payload))
 
-    capfd.readouterr()
+    ownership_warnings.read()
     check(own)
-    assert "without verified space ownership" in capfd.readouterr().err
+    assert "without verified space ownership" in ownership_warnings.read(), (
+        "records of the historical alias scope must be reported as skipped"
+    )
     cache = store.cache
     if cache is not None:
         cache.refresh()

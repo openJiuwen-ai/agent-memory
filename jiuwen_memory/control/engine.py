@@ -24,6 +24,7 @@ from datetime import datetime
 
 from jiuwen_memory.common.errors import (
     AgentMemoryError,
+    NotFoundError,
     UnsupportedCapabilityError,
     ValidationError,
 )
@@ -198,6 +199,16 @@ class MemoryEngine(ControlOperator):
         """按配置收窄查询，保留调用方输入。"""
         self.validate_retrieval_pipeline(query.pipeline)
         return query
+
+    async def get_for_recall(self, scope: Scope, unit_ids: list[str]) -> list[MemoryUnit]:
+        """按召回同口径批量回读记忆单元（缺失静默跳过）；默认逐条委托 ``get``。"""
+        units: list[MemoryUnit] = []
+        for unit_id in dict.fromkeys(unit_ids):
+            try:
+                units.append(await self.get(unit_id, scope))
+            except NotFoundError:
+                continue
+        return units
 
     @abstractmethod
     async def recall(self, scope: Scope, query: RetrievalQuery) -> RetrievalResult:

@@ -19,7 +19,11 @@ from urllib.parse import urlsplit
 import httpx
 
 from jiuwen_memory_adapter.continuity import tool_schemas
-from jiuwen_memory_adapter.continuity.client import ContinuityClient, PortalAgentClient
+from jiuwen_memory_adapter.continuity.client import (
+    ContinuityClient,
+    PortalAgentClient,
+    _LocalAgentClient,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +97,11 @@ class _LocalConnection:
         old = self._continuity
         base_url = f"http://127.0.0.1:{discovery.port}"
         service = ServiceClient(discovery, token)
-        continuity = ContinuityClient(base_url, token, trust_env=False)
+        client_type = (
+            _LocalAgentClient
+            if self.source_app and self.source_app != "jiuwenswarm" else ContinuityClient
+        )
+        continuity = client_type(base_url, token, trust_env=False)
         self.discovery = discovery
         self.token = token
         self.base_url = base_url

@@ -424,6 +424,83 @@ def test_sync_one_does_not_physically_delete_superseded_row(tmp_path) -> None:
     assert wd._shadow.get_units(SCOPE, ["u-superseded"])[0].lifecycle == LifecycleState.SUPERSEDED
 
 
+def test_sync_removes_all_active_copies_of_missing_body(tmp_path):
+    wd = _watchdog(tmp_path)
+    try:
+        units = [
+            wd._build_unit("USER.md", "duplicate", Scope(org="org", user=user))
+            for user in ("a", "b", "c")
+        ]
+        units[-1].lifecycle = LifecycleState.ARCHIVED
+        wd._shadow.insert_units(SCOPE, units)
+        assert wd._sync_one("USER.md", True)
+        assert wd._shadow.list_units_by_md(SCOPE, "USER.md") == [
+            (units[-1].id, content_hash("duplicate"))
+        ]
+    finally:
+        wd._shadow.close()
+
+
+def test_single_replacement_cannot_reuse_empty_owner(tmp_path):
+    wd = _watchdog(tmp_path)
+    try:
+        old = wd._build_unit("USER.md", "old", Scope())
+        wd._shadow.insert_units(Scope(), [old])
+        (tmp_path / "USER.md").write_text("# title\nnew\n", encoding="utf-8")
+        assert wd._sync_one("USER.md", False)
+        assert wd._shadow.list_units_by_md(SCOPE, "USER.md") == []
+        assert wd._shadow.unowned_hashes_by_md(SCOPE, "USER.md") == {content_hash("new")}
+    finally:
+        wd._shadow.close()
+
+
+def test_reimport_does_not_revive_legacy_copy_or_block_other_edits(tmp_path):
+    wd = _watchdog(tmp_path)
+    shadow = wd._shadow
+    path = tmp_path / "USER.md"
+    try:
+        old = wd._build_unit(path.name, "legacy", Scope())
+        copy = wd._build_unit(path.name, "legacy", SCOPE)
+        real = wd._build_unit(path.name, "owned", SCOPE)
+        shadow.insert_units(Scope(), [old])
+        legacy = "# old\nlegacy\n\n"
+        path.write_text(legacy, encoding="utf-8")
+        wd.reconcile_all()
+        shadow.insert_units(SCOPE, [copy, real])
+        path.write_text(legacy * 2 + "# fact\nedited\n\n", encoding="utf-8")
+        assert wd._sync_one(path.name, False)
+        shadow.delete_units(SCOPE, [copy.id])
+        path.write_text(legacy + "# fact\nedited\n\n", encoding="utf-8")
+        assert not wd._sync_one(path.name, False)
+        assert [h for _, h in shadow.list_units_by_md(SCOPE, path.name)] == [
+            content_hash("edited")
+        ]
+        assert shadow.unowned_hashes_by_md(SCOPE, path.name) == {content_hash("legacy")}
+    finally:
+        shadow.close()
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_overlapping_unowned_copy_edit_or_independent_append(tmp_path, copies):
+    wd = _watchdog(tmp_path)
+    shadow = wd._shadow
+    path = tmp_path / "USER.md"
+    try:
+        shadow.update_unowned_hashes_by_md(
+            SCOPE, path.name, add={content_hash("same")}, remove=set(),
+        )
+        shadow.insert_units(SCOPE, [wd._build_unit(path.name, "same", SCOPE)])
+        path.write_text("# old\nsame\n\n" * copies + "# next\nother\n\n", encoding="utf-8")
+        assert wd.reconcile_all() == (1 if copies == 2 else 0)
+        owned = {unit.content for unit in shadow.document_units(path.name)}
+        assert owned == ({"same", "other"} if copies == 2 else {"same"})
+        unowned = shadow.unowned_hashes_by_md(SCOPE, path.name)
+        assert (content_hash("other") in unowned) == (copies == 1)
+        assert wd.reconcile_all() == 0
+    finally:
+        shadow.close()
+
+
 def test_sync_one_noop_when_in_sync(tmp_path) -> None:
     """md 与索引一致时无事可做，不产生额外 insert/delete。"""
     wd = _watchdog(tmp_path)
@@ -588,6 +665,25 @@ def test_stop_skips_sync_waiting_for_shared_resource(tmp_path, monkeypatch):
         stop.result(timeout=2)
     assert not called.is_set(), "closed watchdog accessed its dependencies"
     assert watcher._active_syncs == 0
+
+
+def test_collective_diary_does_not_recover_from_owner_without_org(tmp_path):
+    name = "memory/team_memory/projects/repo/daily_memory/2026-12-05.md"
+    diary = tmp_path / name
+    diary.parent.mkdir(parents=True)
+    diary.write_text("# Old\noriginal\n\n# New\naddition\n\n", encoding="utf-8")
+    watcher = _watchdog(tmp_path)
+    owner = Scope(user="owner")
+    try:
+        original = watcher._build_unit(name, "original", owner)
+        watcher._shadow.insert_units(owner, [original])
+        assert watcher.reconcile_all() == 0
+        assert watcher._shadow.list_units_by_md(owner, name) == [
+            (original.id, content_hash("original"))
+        ]
+        assert not watcher._shadow.unowned_hashes_by_md(owner, name)
+    finally:
+        watcher._shadow.close()
 
 
 def test_team_manual_edit_preserves_partition(tmp_path, monkeypatch):

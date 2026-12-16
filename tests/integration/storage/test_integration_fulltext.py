@@ -28,6 +28,7 @@ from jiuwen_memory.common.type_def import (
     Scope,
 )
 from jiuwen_memory.storage._es_client import verify_client_major_version
+from jiuwen_memory.storage._support import scope_segments
 from jiuwen_memory.storage.fulltext_impl.elasticsearch_fulltext import ElasticsearchFulltextStore
 from jiuwen_memory.storage.types import Document, TextQuery
 from tests.support.whitebox import private
@@ -249,6 +250,35 @@ def test_ft_scope_hierarchical_containment(ft):
 
     assert _ids(store.search(org_only, TextQuery(text="report"))) == {"a", "b"}
     assert _ids(store.search(org_u1, TextQuery(text="report"))) == {"a"}
+
+
+def test_ft_ignores_documents_from_the_old_id_encoding(ft):
+    """复用原索引升级：旧物理 _id 文档不被搜索命中，也不被新 ID 点读（不再搜得到读不到）。"""
+    store, scope = ft
+    index = private(store, "_index")
+    legacy_id = ":".join((*scope_segments(scope), "legacy-document"))
+    store.client.bulk(
+        operations=[
+            {"index": {"_index": index, "_id": legacy_id}},
+            {
+                "logical_id": "legacy-document",
+                "text": "legacy coffee",
+                "scope": {
+                    "org": scope.org,
+                    "space": scope.space,
+                    "user": scope.user,
+                    "agent": scope.agent,
+                    "session": scope.session,
+                },
+                "metadata": {"unit_id": "legacy-unit"},
+            },
+        ],
+        refresh="wait_for",
+    )
+    store.insert(scope, [Document(id="fresh", text="legacy coffee")])
+
+    assert _ids(store.search(scope, TextQuery(text="coffee"))) == {"fresh"}
+    assert store.get(scope, ["legacy-document"]) == []
 
 
 # --------------------------------------------------------------- 元数据过滤

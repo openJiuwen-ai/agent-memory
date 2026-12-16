@@ -167,7 +167,69 @@ def create_http_client(adapter, *, backend=None, auth_headers=None, target_ids=N
             async with adapter.arequest(snapshot[0], body) as selected:
                 approved = selected_request(snapshot, selected)
                 operation = adapter.wire_operation()
-                response = await self.inner.handle_async_request(approved)
+                authorization = approved.headers.get("authorization", "")
+                if "[JW-CRED:" in authorization:
+                    if (
+                        not authorization.startswith("Bearer [JW-CRED:")
+                        or adapter.credential_sender is None or len(target_ids) != 1
+                    ):
+                        raise SecurityDenied("推理凭据需要唯一的可信认证目标")
+                    if adapter.results is None:
+                        raise SecurityDenied("凭据请求必须启用结果检查")
+                    actual = adapter.targets.get((str(approved.url), selected["model"]))
+                    if actual is None or actual.target_id != operation.target:
+                        raise SecurityDenied("凭据请求与实际模型不一致")
+
+                    async def send(value):
+                        if adapter.current_call().context.actor != operation.actor:
+                            raise SecurityDenied("凭据请求主体已改变")
+                        approved.headers["authorization"] = "Bearer " + value
+                        try:
+                            return await self._send_checked(approved, value)
+                        finally:
+                            del approved.headers["authorization"]
+
+                    response = await adapter.credential_sender(
+                        authorization.removeprefix("Bearer "), actual, operation, send,
+                    )
+                else:
+                    response = await self.inner.handle_async_request(approved)
+            return await self._release(response, operation)
+
+        async def _send_checked(self, request, forbidden):
+            from .llm_response import (
+                ResponseBuffer,
+                completion_from_sse,
+                parse_json,
+                response_headers,
+                safe_error,
+            )
+
+            response = await self.inner.handle_async_request(request)
+            try:
+                status = response.status_code
+                if not 200 <= status < 300:
+                    return httpx.Response(status, content=safe_error())
+                headers = response_headers(response)
+                buffer = ResponseBuffer(response.headers.get("content-encoding", "identity"))
+                async for chunk in response.stream:
+                    buffer.add(chunk)
+                text = buffer.finish()
+                streaming = headers["content-type"] == "text/event-stream"
+                body = completion_from_sse(text) if streaming else parse_json(text)
+                decoded = [encode_payload(body)]
+                for choice in body["choices"]:
+                    for call in choice["message"].get("tool_calls") or []:
+                        decoded.append(encode_payload(parse_json(call["function"]["arguments"])))
+                if any(forbidden in value for value in decoded):
+                    raise SecurityDenied("模型响应包含认证值")
+                return httpx.Response(
+                    status, headers=headers, stream=httpx.ByteStream(text.encode()),
+                )
+            finally:
+                await response.aclose()
+
+        async def _release(self, response, operation):
             if adapter.results is None:
                 return response
             try:

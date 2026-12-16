@@ -44,6 +44,28 @@ class SourceReader(Protocol):
         ...
 
 
+def older_than(moment: float | datetime, since: datetime | None) -> bool:
+    """moment 是否早于增量截止时间 since。
+
+    naive since 按本地墙钟比较（沿用 CLI 语义）：`datetime.timestamp()` 在 Windows 上对
+    1970 年前的日期会抛 OSError，naive 截止时间不能走它。带时区的 since 按真实时刻比较，
+    否则夏令时回拨会把先后顺序比反。
+    """
+    if since is None:
+        return False
+    if since.tzinfo is not None:
+        when = moment if isinstance(moment, datetime) else datetime.fromtimestamp(
+            moment, tz=since.tzinfo
+        )
+        if when.tzinfo is None:
+            when = when.astimezone()
+        return when < since
+    wall = moment if isinstance(moment, datetime) else datetime.fromtimestamp(moment)
+    if wall.tzinfo is not None:
+        wall = wall.astimezone().replace(tzinfo=None)
+    return wall < since
+
+
 def finish_scan(access, result: ScanResult) -> ScanResult:
     if access.truncated:
         for key in result.complete:

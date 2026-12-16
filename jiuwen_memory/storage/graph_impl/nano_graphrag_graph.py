@@ -44,7 +44,7 @@ from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.capability import StoreCapability
 from jiuwen_memory.storage.graph import GraphProducer
 
-from .._support import scope_segments, wrap_backend
+from .._support import scope_namespace_key, wrap_backend
 from ..base import StoreType
 from ..graph import GraphStore
 from ..shard_search import graph_node_allowed, graph_shard_filter
@@ -342,7 +342,7 @@ class NanoGraphRAGGraphStore(GraphStore):
         return self._loop.run_until_complete(coro)
 
     def _namespace(self, scope: Scope) -> str:
-        return f"{self._prefix}-" + "_".join(scope_segments(scope))
+        return f"{self._prefix}-" + scope_namespace_key(scope)
 
     def _store(self, scope: Scope) -> Any:
         working_dir = self._resolved_working_dir()

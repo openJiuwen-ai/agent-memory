@@ -65,6 +65,7 @@ class DashScopeLLM(OpenAILLM):
         ssl_ca_cert: str | None = None,
         config_source=None,
         config_namespace: str = "llm",
+        context_window: int | None = None,
     ) -> None:
         super().__init__(
             model_name=model_name,
@@ -72,6 +73,7 @@ class DashScopeLLM(OpenAILLM):
             api_key=api_key,
             default_temperature=default_temperature,
             default_max_tokens=default_max_tokens,
+            context_window=context_window,
             timeout=timeout,
             max_retries=max_retries,
             ssl_verify=ssl_verify,
@@ -114,6 +116,7 @@ def _build(config):
         api_key=config.get("llm_api_key") or "",
         default_temperature=config.get("llm_temperature", 0.0),
         default_max_tokens=config.get("llm_max_tokens", 4096),
+        context_window=config.get("llm_context_window"),
         timeout=call_policy.timeout,
         max_retries=call_policy.max_retries,
         enable_thinking=_parse_enable_thinking(config.get("enable_thinking", False)),

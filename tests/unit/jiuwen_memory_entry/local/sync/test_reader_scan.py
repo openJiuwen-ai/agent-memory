@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import time
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -476,3 +478,186 @@ def test_unselected_memory_file_never_affects_scan(tmp_path, reader, types, sele
     assert after == before
     assert not after.skipped
     assert access.opened == [str(path)]
+
+
+def _rollout_text() -> str:
+    events = [
+        {"type": "response_item", "payload": {
+            "type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "hi"}],
+        }},
+        {"type": "response_item", "payload": {
+            "type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "hello"}],
+        }},
+    ]
+    return "\n".join(json.dumps(event) for event in events)
+
+
+@pytest.mark.parametrize("since_text", ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+08:00"])
+def test_aware_since_is_accepted_by_read_and_scan(tmp_path, since_text):
+    """Issue #380: 带时区的 --since 不应把增量扫描打成 TypeError 失败。"""
+    cutoff = datetime.fromisoformat(since_text)
+    codex = tmp_path / "codex"
+    (codex / "sessions").mkdir(parents=True)
+    (codex / "sessions" / "rollout-x.jsonl").write_text(_rollout_text(), encoding="utf-8")
+    reader = CodexReader()
+    source = next(iter(reader.discover(codex, sessions=True)))
+    assert len(list(reader.read(source, since=cutoff))) == 1
+    scanned = reader.scan(
+        _access(codex, {"session_turn"}), types=frozenset({"session_turn"}),
+        since=cutoff, limit=None,
+    )
+    assert [item.kind for item in scanned.items] == ["session_turn"]
+
+    workbuddy = tmp_path / "workbuddy"
+    daily = workbuddy / "memory" / "2026-01-02.md"
+    daily.parent.mkdir(parents=True)
+    daily.write_text("daily note", encoding="utf-8")
+    workbuddy_scan = WorkBuddyReader().scan(
+        _access(workbuddy, {"daily_log"}), types=frozenset({"daily_log"}),
+        since=cutoff, limit=None,
+    )
+    assert [item.text for item in workbuddy_scan.items] == ["daily note"]
+
+    hermes = _hermes_tree(tmp_path)
+    hermes_scan = HermesReader().scan(
+        _access(hermes, {"fact"}), types=frozenset({"fact"}), since=cutoff, limit=None,
+    )
+    assert hermes_scan.items and all(
+        str(hermes) in item.text for item in hermes_scan.items
+    ), "带时区的 since 不应让已授权目录里的记忆文件整体丢失"
+
+
+def _set_mtime(path: Path, moment: datetime) -> None:
+    stamp = moment.timestamp()
+    os.utime(path, (stamp, stamp))
+
+
+@pytest.mark.parametrize("since_text", ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+08:00"])
+def test_scan_cutoff_holds_on_both_sides_of_the_file_mtime(tmp_path, since_text):
+    """--since 的截止点按真实时刻判定：截止前 1 秒丢弃、截止后 1 秒纳入。"""
+    cutoff = datetime.fromisoformat(since_text)
+    root = tmp_path / "workbuddy"
+    stale = root / "memory" / "2025-12-31.md"
+    fresh = root / "memory" / "2026-01-02.md"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("stale note", encoding="utf-8")
+    fresh.write_text("fresh note", encoding="utf-8")
+    _set_mtime(stale, cutoff - timedelta(seconds=1))
+    _set_mtime(fresh, cutoff + timedelta(seconds=1))
+
+    result = WorkBuddyReader().scan(
+        _access(root, {"daily_log"}), types=frozenset({"daily_log"}), since=cutoff, limit=None,
+    )
+    assert [item.text for item in result.items] == ["fresh note"]
+    assert not result.complete[RangeKey(str(root), "daily_log")], (
+        "被 --since 过滤的范围不算完整扫描，判删必须跳过"
+    )
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="switching TZ needs time.tzset")
+def test_dst_fallback_file_after_the_cutoff_is_not_dropped(tmp_path):
+    """夏令时回拨：墙钟 01:15 EST 比截止 01:45 EDT 晚 30 分钟，按墙钟比较会被误过滤。"""
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = "America/New_York"
+    time.tzset()
+    try:
+        cutoff = datetime.fromisoformat("2026-11-01T01:45:00-04:00")
+        later = datetime.fromisoformat("2026-11-01T01:15:00-05:00")
+        assert cutoff < later, "回拨后的墙钟 01:15 实际晚于 01:45"
+        root = tmp_path / "workbuddy"
+        path = root / "memory" / "2026-11-01.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("after the cutoff", encoding="utf-8")
+        _set_mtime(path, later)
+
+        result = WorkBuddyReader().scan(
+            _access(root, {"daily_log"}), types=frozenset({"daily_log"}),
+            since=cutoff, limit=None,
+        )
+        assert [item.text for item in result.items] == ["after the cutoff"]
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
+
+
+def test_codex_stage1_fact_keeps_the_source_offset_in_occurred_at(tmp_path):
+    """occurred_at 保留源端偏移：同一记录不因导入机器的时区得到不同消息时间。"""
+    database = tmp_path / "memories_1.sqlite"
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE stage1_outputs "
+            "(thread_id TEXT, source_updated_at TEXT, raw_memory TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO stage1_outputs VALUES "
+            "('t1', '2026-01-02T03:04:05+08:00', 'fact one')"
+        )
+    occurred = datetime.fromisoformat("2026-01-02T03:04:05+08:00")
+
+    kept = CodexReader().scan(
+        _access(tmp_path, {"fact"}), types=frozenset({"fact"}), since=None, limit=None,
+    )
+    assert [item.text for item in kept.items] == ["fact one"]
+    assert kept.items[0].occurred_at == occurred
+    assert kept.items[0].occurred_at.utcoffset() == occurred.utcoffset(), (
+        "带偏移的源端时间不能被折算成本地 naive 时间"
+    )
+
+    inside = CodexReader().scan(
+        _access(tmp_path, {"fact"}), types=frozenset({"fact"}),
+        since=occurred - timedelta(seconds=1), limit=None,
+    )
+    assert [item.text for item in inside.items] == ["fact one"]
+
+    after = CodexReader().scan(
+        _access(tmp_path, {"fact"}), types=frozenset({"fact"}),
+        since=occurred + timedelta(seconds=1), limit=None,
+    )
+    assert not after.items, "截止时间晚于该条时不应再导入"
+    assert not after.complete[RangeKey(str(tmp_path), "fact")]
+
+
+def test_naive_since_before_1970_still_scans(tmp_path):
+    """Windows 上 datetime.timestamp() 对 1970 前的 naive 时间抛 OSError：--since 1960-01-01
+    这类无时区输入不能因此让整个扫描失败（文件按本地墙钟比较即可）。
+    """
+    since = datetime(1960, 1, 1)
+
+    root = tmp_path / "workbuddy"
+    daily = root / "memory" / "2026-01-02.md"
+    daily.parent.mkdir(parents=True)
+    daily.write_text("old enough", encoding="utf-8")
+    scanned = WorkBuddyReader().scan(
+        _access(root, {"daily_log"}), types=frozenset({"daily_log"}), since=since, limit=None,
+    )
+    assert [item.text for item in scanned.items] == ["old enough"]
+
+    codex = tmp_path / "codex"
+    (codex / "sessions").mkdir(parents=True)
+    (codex / "sessions" / "rollout-x.jsonl").write_text(_rollout_text(), encoding="utf-8")
+    reader = CodexReader()
+    source = next(iter(reader.discover(codex, sessions=True)))
+    assert len(list(reader.read(source, since=since))) == 1
+
+
+def test_naive_since_keeps_the_local_wall_clock_cutoff(tmp_path):
+    """无时区 --since 沿用本地墙钟语义：截止前 1 秒丢弃、截止后 1 秒纳入。"""
+    cutoff = datetime(2026, 1, 1, 12, 0)
+    root = tmp_path / "workbuddy"
+    stale = root / "memory" / "2026-01-01.md"
+    fresh = root / "memory" / "2026-01-02.md"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("stale note", encoding="utf-8")
+    fresh.write_text("fresh note", encoding="utf-8")
+    _set_mtime(stale, cutoff - timedelta(seconds=1))
+    _set_mtime(fresh, cutoff + timedelta(seconds=1))
+
+    result = WorkBuddyReader().scan(
+        _access(root, {"daily_log"}), types=frozenset({"daily_log"}), since=cutoff, limit=None,
+    )
+    assert [item.text for item in result.items] == ["fresh note"]

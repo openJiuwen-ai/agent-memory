@@ -19,13 +19,19 @@ from time import monotonic
 from jiuwen_memory.common.errors import ConflictError, NotFoundError
 from jiuwen_memory.common.log import scope_for_log
 from jiuwen_memory.common.type_def import Scope
-from jiuwen_memory.storage._support import scope_segments, wrap_backend
+from jiuwen_memory.storage._support import (
+    SCOPE_NAMESPACE_VERSION,
+    scope_segments,
+    wrap_backend,
+)
 from jiuwen_memory.storage.space_queries import UsageRow, belongs_to_space, metadata_owner
 
 log = logging.getLogger(__name__)
 DAY = 86400
 BACKFILL_INTERVAL = 300
 META = b":_:_:_:/space/info"
+# 命名空间版本分量：只统计当前编码版本的键，旧版本有损编码的键不参与目录与用量。
+_VERSION_PREFIX = SCOPE_NAMESPACE_VERSION.encode() + b":"
 Group = tuple[bytes, bytes]
 _HEADER = struct.Struct(">Ii")
 _ABSENT = -1
@@ -54,7 +60,7 @@ def _add(row, logical, count, size):
 def _owned_size(name, raw, owner):
     if not isinstance(raw, bytes):
         return _UNATTRIBUTED
-    _, _, user, agent, session, key = name.split(b":", 5)
+    _, _, _, user, agent, session, key = name.split(b":", 6)
     try:
         logical = key.decode()
     except UnicodeDecodeError:
@@ -74,7 +80,7 @@ def _samples(db, keys, *, ttl_only, shared_owners, skipped):
     selected = [k for k, ttl in zip(keys, deadlines, strict=True)
                 if ttl >= 0 or (ttl == -1 and not ttl_only)]
     for key in selected:
-        if shared_owners and tuple(key.split(b":", 2)[:2]) in shared_owners:
+        if shared_owners and tuple(key.split(b":", 3)[1:3]) in shared_owners:
             pipe.get(key)
         else:
             pipe.strlen(key)
@@ -88,7 +94,7 @@ def _samples(db, keys, *, ttl_only, shared_owners, skipped):
                     raise size
             elif size is not None:
                 if isinstance(size, bytes):
-                    group = tuple(key.split(b":", 2)[:2])
+                    group = tuple(key.split(b":", 3)[1:3])
                     size = _owned_size(key, size, shared_owners[group])
                     if size == _UNATTRIBUTED:
                         skipped.add(group)
@@ -101,16 +107,16 @@ def _write_image(
     db, name: bytes, literal_owner: bool
 ) -> tuple[int, tuple[str, str] | None]:
     """Inspect the existing business key in one round trip, using only reads."""
-    org, space, tail = name.split(b":", 2)
+    _, org, space, tail = name.split(b":", 3)
     group = org, space
     read_owner = not literal_owner and _has_underscore(group)
-    read_value = read_owner and name.split(b":", 5)[5].startswith(_OWNER_PREFIXES)
+    read_value = read_owner and name.split(b":", 6)[6].startswith(_OWNER_PREFIXES)
     if b"_" in group and not read_value:
         return _UNATTRIBUTED, None
     pipe = db.pipeline(transaction=False)
     pipe.pttl(name)
     if read_owner and tail != META[1:]:
-        pipe.get(org + b":" + space + META)
+        pipe.get(_VERSION_PREFIX + org + b":" + space + META)
     if read_value:
         pipe.get(name)
     else:
@@ -170,7 +176,7 @@ class _Partitions:
                 length, size = _HEADER.unpack(header)
                 unique[f.read(length)] = size
             for key, size in unique.items():
-                org, space, _, _, _, logical = key.split(b":", 5)
+                _, org, space, _, _, _, logical = key.split(b":", 6)
                 if size < _ABSENT:
                     _add(ttl[org, space], logical, 1, -size - 2)
                 elif key not in before:
@@ -178,7 +184,7 @@ class _Partitions:
         # A concurrent delete can make a key disappear from SCAN completely.
         for key, size in before.items():
             if size >= 0:
-                org, space, _, _, _, logical = key.split(b":", 5)
+                _, org, space, _, _, _, logical = key.split(b":", 6)
                 _add(perm[org, space], logical, 1, size)
         return perm, ttl
 
@@ -318,7 +324,8 @@ class RedisSpaceCache:
             return None
 
     def metadata(self, org: str) -> list[bytes] | None:
-        prefix = scope_segments(Scope(org=org))[0].encode()
+        segment = scope_segments(Scope(org=org))[0].encode()
+        prefix = _VERSION_PREFIX + segment
         with self._lock:
             if self._directory is None:
                 return None
@@ -327,7 +334,7 @@ class RedisSpaceCache:
         with self._lock:
             if self._directory is None:
                 return None
-            keys = [prefix + b":" + name + META for name in self._directory.get(prefix, ())]
+            keys = [prefix + b":" + name + META for name in self._directory.get(segment, ())]
             db = self._stamp[0]
         try:
             values = []
@@ -424,7 +431,7 @@ class RedisSpaceCache:
         except (AttributeError, TypeError, UnicodeError):
             yield
             return
-        org, space, tail = name.split(b":", 2)
+        _, org, space, tail = name.split(b":", 3)
         group = org, space
         metadata = tail == META[1:]
         with self._key_writer(name):
@@ -464,7 +471,7 @@ class RedisSpaceCache:
                     after, new_owner = (-2 if ttl > 0 else len(value)), None
                 else:
                     after, new_owner = _write_image(db, name, literal)
-                logical = name.split(b":", 5)[5]
+                logical = name.split(b":", 6)[6]
                 with self._lock:
                     # A request following this write must not join an earlier Redis scan.
                     self._live_reads.pop(group, None)
@@ -540,11 +547,11 @@ class RedisSpaceCache:
                     gen = self._generation
                     self._directory_changes = {}
                 found = set()
-                for page in self._pages(db, b"*:*" + META, gen):
+                for page in self._pages(db, _VERSION_PREFIX + b"*:*" + META, gen):
                     for key in page:
-                        parts = key.split(b":", 2)
-                        if len(parts) == 3 and parts[2] == META[1:]:
-                            found.add((parts[0], parts[1]))
+                        parts = key.split(b":", 3)
+                        if len(parts) == 4 and parts[3] == META[1:]:
+                            found.add((parts[1], parts[2]))
                 with self._barrier():
                     self._check(gen)
                     changes = self._directory_changes
@@ -583,20 +590,23 @@ class RedisSpaceCache:
                     owners = {}
                     for offset in range(0, len(aliases), self._batch):
                         batch = aliases[offset:offset + self._batch]
-                        raw = db.mget([org + b":" + space + META for org, space in batch])
+                        raw = db.mget([_VERSION_PREFIX + org + b":" + space + META
+                                       for org, space in batch])
                         owners.update(zip(batch, map(metadata_owner, raw), strict=True))
                     shared = {group: owner for group, owner in owners.items()
                               if not _literal_owner(group, owner)}
                     skipped = set()
-                    pages = self._pages(db, b"*:*:*:*:*:*", gen) if groups else ()
+                    pages = (
+                        self._pages(db, _VERSION_PREFIX + b"*:*:*:*:*:*", gen) if groups else ()
+                    )
                     for page in pages:
                         initial, sampled = [], []
                         for key in page:
-                            org, space, _ = key.split(b":", 2)
+                            _, org, space, _ = key.split(b":", 3)
                             group = org, space
                             if group not in groups:
                                 continue
-                            if group in shared and not key.split(b":", 5)[5].startswith(
+                            if group in shared and not key.split(b":", 6)[6].startswith(
                                 _OWNER_PREFIXES
                             ):
                                 skipped.add(group)
@@ -690,7 +700,7 @@ class RedisSpaceReader:
             rows = self._cache.metadata(org)
             if rows is not None:
                 return rows
-        prefix = scope_segments(Scope(org=org))[0].encode() + b":"
+        prefix = _VERSION_PREFIX + scope_segments(Scope(org=org))[0].encode() + b":"
         with wrap_backend("redis space directory"):
             db = self._client()
             rows = []
@@ -698,7 +708,7 @@ class RedisSpaceReader:
                 # A nested business key may have the same suffix.
                 pipe = db.pipeline(transaction=False)
                 for key in page:
-                    if key.split(b":", 2)[2] == META[1:]:
+                    if key.split(b":", 3)[3] == META[1:]:
                         pipe.get(key)
                 rows.extend(value for value in pipe.execute() if value is not None)
             return rows
@@ -714,7 +724,7 @@ class RedisSpaceReader:
         logical_scope = Scope(org=org, space=space)
         first, second, *_ = scope_segments(logical_scope)
         group = first.encode(), second.encode()
-        prefix = b":".join(group)
+        prefix = _VERSION_PREFIX + b":".join(group)
         shared = _has_underscore(group)
         owner = org, space
         row = _zero()
@@ -734,7 +744,7 @@ class RedisSpaceReader:
                     if shared and _owned_size(key, raw, owner) == _UNATTRIBUTED:
                         skipped = True
                         continue
-                    _add(row, key.split(b":", 5)[5], 1, len(raw))
+                    _add(row, key.split(b":", 6)[6], 1, len(raw))
         if skipped:
             log.warning("Redis space usage skipped records without verified space ownership; "
                         "scope=%s", scope_for_log(logical_scope))

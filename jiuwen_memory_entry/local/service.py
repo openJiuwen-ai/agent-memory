@@ -15,6 +15,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -27,7 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from jiuwen_memory_entry.local.client import ServiceClient  # noqa: F401  (re-export convenience)
+from jiuwen_memory_entry.local.client import SYNC_REQUEST_TIMEOUT, ServiceClient
 from jiuwen_memory_entry.local.home import MemoryHome, resolve_home
 
 _src = Path(__file__).resolve().parents[2]
@@ -54,6 +55,7 @@ from jiuwen_memory_entry.core.auth_middleware import (  # noqa: E402
     authenticated,
     credentials_from_headers,
 )
+from jiuwen_memory_entry.core.document_writes import bind_document_write  # noqa: E402
 from jiuwen_memory_entry.core.profiles import load_config  # noqa: E402
 from jiuwen_memory_entry.http_server.__main__ import (  # noqa: E402
     DreamingRestoreError,
@@ -297,6 +299,34 @@ class _LocalHttpServer(HttpServer):
         service = self._service
 
         class Handler(base):
+            @staticmethod
+            def _bind_direct_add(security, payload, headers):
+                if headers.get("X-Jiuwen-Local-MCP") != "add":
+                    return security
+                # The header selects the shape, never the identity or destination.
+                if security.auth.auth_method != "local_token" or security.auth.delegation_id:
+                    raise PermissionDeniedError(message="an installation token is required")
+                policy = service.install_policy(security)
+                install = _load_install(service.home, policy.install_id)
+                host = HOSTS.get(policy.host)
+                if install is None or install.state != STATE_CONNECTED:
+                    raise PermissionDeniedError(message="invalid MCP installation")
+                if host is None or host.collective_memory or install.host != policy.host:
+                    raise PermissionDeniedError(message="invalid MCP installation")
+                if install.actor != security.auth.actor or install.actor.org != policy.org:
+                    raise PermissionDeniedError(message="invalid MCP installation")
+                if not install.project or install.project != policy.fixed_project:
+                    raise PermissionDeniedError(message="invalid MCP installation")
+                required = {"content", "scope", "system_metadata"}
+                if not isinstance(payload, dict) or payload.keys() != required:
+                    raise ValidationError("invalid installed MCP add")
+                if (
+                    payload["scope"] != {"org": policy.org, "space": install.project}
+                    or payload["system_metadata"] != {"source_app": install.host}
+                ):
+                    raise ValidationError("invalid installed MCP add")
+                return bind_document_write(security, "agent")
+
             def handle_one_request(self) -> None:
                 service.touch()
                 with service.in_flight():
@@ -910,12 +940,17 @@ class _LocalHttpServer(HttpServer):
                     from datetime import datetime
 
                     since = datetime.fromisoformat(str(body["since"]))
-                ledger = SyncLedger(self._service.home.data_dir / "local_sync.db")
+                dry_run = bool(body.get("dry_run", False))
+                ledger = SyncLedger(
+                    self._service.home.data_dir / "local_sync.db", read_only=dry_run
+                )
                 try:
                     engine = SyncEngine(
                         self._service.api,
                         ledger,
-                        lock_path=self._service.sync_lock_path(install.install_id),
+                        lock_path=(
+                            None if dry_run else self._service.sync_lock_path(install.install_id)
+                        ),
                         receipt_epoch=self._service.api.receipt_epoch,
                         grant_check=self._service.sync_grant_check(install, grant),
                     )
@@ -934,7 +969,7 @@ class _LocalHttpServer(HttpServer):
                             reader,
                             SourceAccess(grant),
                             grant,
-                            dry_run=bool(body.get("dry_run", False)),
+                            dry_run=dry_run,
                             since=since,
                             limit=int(body["limit"]) if body.get("limit") else None,
                             plan=plan,
@@ -961,6 +996,8 @@ class _LocalHttpServer(HttpServer):
                     )
                     report.plan_id = plan.plan_id
                 handler.send(200, report.as_dict(), request_id=security.request_id)
+        except ConflictError as exc:
+            handler.send(409, {"error": str(exc)}, request_id=request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
         except (ValueError, TypeError) as exc:
@@ -1016,6 +1053,8 @@ class _LocalHttpServer(HttpServer):
                 finally:
                     ledger.close()
                 handler.send(200, {"changed": changed}, request_id=security.request_id)
+        except ConflictError as exc:
+            handler.send(409, {"error": str(exc)}, request_id=request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
         except (ValueError, TypeError) as exc:
@@ -1061,6 +1100,8 @@ class _LocalHttpServer(HttpServer):
                 finally:
                     ledger.close()
                 handler.send(200, asdict(report), request_id=security.request_id)
+        except ConflictError as exc:
+            handler.send(409, {"error": str(exc)}, request_id=request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
         except Exception as exc:  # noqa: BLE001
@@ -1254,6 +1295,8 @@ class _LocalHttpServer(HttpServer):
                     {"deleted": deleted, "retained": retained},
                     request_id=security.request_id,
                 )
+        except ConflictError as exc:
+            handler.send(409, {"error": str(exc)}, request_id=request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
         except Exception as exc:  # noqa: BLE001
@@ -1510,6 +1553,8 @@ class _LocalHttpServer(HttpServer):
                     )
                 finally:
                     ledger.close()
+        except ConflictError as exc:
+            handler.send(409, {"error": str(exc), "conflict": True}, request_id=request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
         except (ValueError, TypeError) as exc:
@@ -1803,6 +1848,7 @@ class LocalService:
         self._recall_executor: RecallExecutor | None = None
         self._profile_recall_executor: RecallExecutor | None = None
         self._summary_recall_executor: RecallExecutor | None = None
+        self._space_recall_executor: RecallExecutor | None = None
         self._sync_stop: threading.Event | None = None
         self._sync_thread: threading.Thread | None = None
         self._sync_last: dict[str, float] = {}
@@ -1927,9 +1973,9 @@ class LocalService:
     def _close_portal_imports(self) -> None:
         with self._portal_import_lock:
             managers = tuple(self._portal_imports.values())
+            prepared = self._portal_import_activity.prepare_close(managers)
             self._portal_imports.clear()
-        for manager in managers:
-            manager.close()
+        self._portal_import_activity.finish_close(prepared)
 
     def recover_space_admin(self, org: str, space: str, actor: Scope) -> None:
         maintenance = self._space_maintenance
@@ -2076,6 +2122,7 @@ class LocalService:
             executor=self._recall_executor,
             profile_executor=self._profile_recall_executor,
             summary_executor=self._summary_recall_executor,
+            space_executor=self._space_recall_executor,
             bind_collective=getattr(server, "bind_request_collective", None),
             scene_backend=scene_backend,
             classify_task_document=getattr(server, "classify_task_document", None),
@@ -2116,7 +2163,6 @@ class LocalService:
                 if body.get("project") not in (None, "", project):
                     raise PermissionDeniedError("Hook scene is outside the installed project")
                 scene = scene_backend.parse_scene(body["scene"])
-                scene_backend.validate_scene_project(scene, project)
             result = hook.recall(
                 security,
                 RecallRequest(
@@ -2141,6 +2187,11 @@ class LocalService:
         sources = body.get("sources")
         if sources is not None and not _valid_turn_sources(sources):
             raise ValidationError("invalid Hook turn sources")
+        route = body.get("scene_route")
+        if route is not None and (
+            not isinstance(route, str) or not re.fullmatch("[0-9a-f]{64}", route)
+        ):
+            raise ValidationError("invalid Hook scene route")
         result = hook.capture(
             security,
             CaptureRequest(
@@ -2150,6 +2201,7 @@ class LocalService:
                 answer=answer,
                 project=body.get("project"),
                 sources=sources,
+                scene_route=route,
             ),
         )
         if result.status == "committed":
@@ -2391,6 +2443,7 @@ class LocalService:
                 self._recall_executor = RecallExecutor()
                 self._profile_recall_executor = RecallExecutor(max_workers=2)
                 self._summary_recall_executor = RecallExecutor(max_workers=2)
+                self._space_recall_executor = RecallExecutor(max_workers=2)
                 self._start_recovery()
                 self._start_sync_scheduler()
                 self._start_scan_scheduler()
@@ -2400,6 +2453,7 @@ class LocalService:
                     self._close_cycle(httpd, server)
         finally:
             self._close_portal_imports()
+            self._portal_import_activity.close()
             self._scan_proc = None
             discovery.clear_discovery(self.home, nonce=self.nonce)
             self._portal_sessions.close()
@@ -2433,13 +2487,16 @@ class LocalService:
 
     def _start_sync_scheduler(self) -> None:
         self._sync_stop = threading.Event()
+        stop = self._sync_stop
 
         def run() -> None:
-            while not self._sync_stop.wait(5.0):
+            while not stop.wait(5.0):
                 found = discovery.live_discovery(self.home)
                 if found is None:
                     continue
                 for record in self.home.installs_dir.glob("*/install.json"):
+                    if stop.is_set():
+                        return
                     data = _read_record(record)
                     sync = data.get("sync") if isinstance(data.get("sync"), dict) else {}
                     interval = int(sync.get("interval", 0) or 0)
@@ -2454,13 +2511,18 @@ class LocalService:
                         token = token_path.read_text(encoding="utf-8").strip()
                     except OSError:
                         continue
+                    if stop.is_set():
+                        return
                     self._sync_last[install_id] = time.time()
                     try:
                         client = ServiceClient(found, token)
                         status, preview = client.post("/local/sync", {"dry_run": True})
+                        if stop.is_set():
+                            return
                         if status == 200 and preview.get("plan_id"):
                             client.post(
-                                "/local/sync", {"plan_id": preview["plan_id"]}
+                                "/local/sync", {"plan_id": preview["plan_id"]},
+                                timeout=SYNC_REQUEST_TIMEOUT,
                             )
                     except Exception:  # noqa: BLE001 - next interval retries
                         continue
@@ -2604,6 +2666,9 @@ class LocalService:
         if self._summary_recall_executor is not None:
             self._summary_recall_executor.close()
             self._summary_recall_executor = None
+        if self._space_recall_executor is not None:
+            self._space_recall_executor.close()
+            self._space_recall_executor = None
         if self._turns is not None:
             self._turns.close()
             self._turns = None

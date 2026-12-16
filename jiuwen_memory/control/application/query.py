@@ -70,6 +70,9 @@ class MemoryQueryService:
     ) -> MemoryUnit:
         return await self._engine.get(unit_id, scope, as_of)
 
+    async def get_for_recall(self, scope: Scope, unit_ids: list[str]) -> list[MemoryUnit]:
+        return await self._engine.get_for_recall(scope, unit_ids)
+
     async def permission_context_for_unit(
         self, unit_id: str, scope: Scope
     ) -> PermissionContext:

@@ -183,6 +183,11 @@ class ShadowDedup(Dedup):
                 "但注入的 StoreManager 无 shadow 端口"
             )
         self._shadow: DocumentShadowIndex = storage.shadow_index(shadow_name)
+        if not self._shadow.supports_strict_scope:
+            raise RuntimeError(
+                "ShadowDedup 要求注入的 DocumentShadowIndex 声明 supports_strict_scope=True，"
+                "以确保写入去重在 top-k 截断前执行五维精确 Scope 隔离"
+            )
         self._embedder = embedder
 
     def operator_type(self) -> OperatorType:
@@ -228,7 +233,10 @@ class ShadowDedup(Dedup):
                     top_k=self._top_k,
                     filters=recall_filter,
                 ),
+                strict_scope=True,
             )
+        except TypeError:
+            raise
         except Exception as exc:
             logger.warning(
                 "ShadowDedup: search_fulltext failed for %s: %s",
@@ -243,7 +251,10 @@ class ShadowDedup(Dedup):
                         top_k=self._top_k,
                         filters=recall_filter,
                     ),
+                    strict_scope=True,
                 )
+            except TypeError:
+                raise
             except Exception as exc:
                 logger.warning(
                     "ShadowDedup: search_vector failed for %s: %s",

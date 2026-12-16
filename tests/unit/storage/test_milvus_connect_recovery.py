@@ -8,14 +8,23 @@ import sys
 import threading
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
-from jiuwen_memory.common.errors import BackendError, ValidationError
+from jiuwen_memory.common.errors import (
+    BackendError,
+    ConflictError,
+    HealthCheckError,
+    NotFoundError,
+    ValidationError,
+)
 from jiuwen_memory.common.type_def import Scope
-from jiuwen_memory.storage.types import VectorRecord
+from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
+from jiuwen_memory.storage.types import VectorQuery, VectorRecord
 from jiuwen_memory.storage.vector_impl import milvus_vector as milvus_module
 from jiuwen_memory.storage.vector_impl.milvus_vector import MilvusVectorStore
 
@@ -60,7 +69,7 @@ def _is_plain_int(value: Any) -> bool:
 def _assert_connect_lock_released(store: MilvusVectorStore) -> None:
     lock = vars(store)["_connect_lock"]
     acquired = lock.acquire(blocking=False)
-    assert acquired is True, "_connect_lock must be released after failed initialization"
+    assert acquired is True, "_connect_lock must be released after initialization or reload fails"
     lock.release()
 
 
@@ -168,7 +177,7 @@ class _FakeClusterClient:
     state: _ClusterState
 
     def __init__(self, uri: str, **kwargs: Any) -> None:
-        _ = (uri, kwargs)
+        self.uri = uri
         self.closed = False
         self._conn = _FakeClusterConn(type(self).state)
         type(self).state.clients.append(self)
@@ -327,7 +336,7 @@ def test_failed_ensure_closes_new_connection(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_concurrent_first_access_creates_single_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    """并发首访在锁内双检：只建一个连接，后到者复用，不泄漏 gRPC channel。"""
+    """并发首访只建一个连接，后到者复用，不泄漏 gRPC channel。"""
     _install_fake_pymilvus(monkeypatch, _SlowConnectClient)
     _SlowConnectClient.instances = []
     store = _store()
@@ -711,3 +720,358 @@ def test_base_exception_during_ensure_closes_unpublished_client(
     assert len(state.clients) == 1 and state.clients[0].closed is True
     assert vars(store)["_client"] is None
     _assert_connect_lock_released(store)
+
+
+# ------------------------------------------------ Issue #473 运行期恢复
+
+_RECORD = VectorRecord(id="r1", vector=[1.0, 0.0, 0.0, 0.0])
+
+
+class ConnectionNotExistException(RuntimeError):
+    """模拟 SDK 的别名丢失异常，不依赖报错文本。"""
+
+
+class _NotLoaded(RuntimeError):
+    code = 101
+
+
+def _runtime_cluster(monkeypatch: pytest.MonkeyPatch) -> tuple[_ClusterState, type]:
+    state = _ClusterState(has_collection=True, indexes={"vector": ["vector"]})
+    client_cls = _make_cluster_client(state)
+    _install_fake_pymilvus(monkeypatch, client_cls)
+    return state, client_cls
+
+
+def test_upsert_recovers_lost_alias_without_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    """write_034：首次写入后共享别名被关闭，下一次写入自行重连并等待集合就绪。"""
+    state, client_cls = _runtime_cluster(monkeypatch)
+    client_cls.query = Mock()
+    client_cls.upsert = Mock()
+    store = _store()
+    store.upsert(_SCOPE, [_RECORD])
+    old = store.client
+    old.upsert = Mock(side_effect=ConnectionNotExistException())
+    state.calls.clear()
+
+    store.upsert(_SCOPE, [_RECORD])
+
+    assert len(state.clients) == 2 and store.client is state.clients[1]
+    steps = [name for name, _ in state.calls]
+    assert steps == ["has_collection", "load_collection", "get_load_state"]
+    old.upsert.assert_called_once()
+    assert client_cls.upsert.call_count == 2
+    assert client_cls.upsert.call_args == old.upsert.call_args
+    client_cls.query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure, disconnect_on_reload, client_count",
+    [(ConnectionNotExistException, False, 2), (_NotLoaded, False, 1), (_NotLoaded, True, 2)],
+)
+def test_concurrent_upserts_share_one_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: type[Exception],
+    disconnect_on_reload: bool,
+    client_count: int,
+) -> None:
+    state, client_cls = _runtime_cluster(monkeypatch)
+    barrier = threading.Barrier(4)
+    completed: list[Any] = []
+
+    def upsert(client: Any, collection_name: str, **kwargs: Any) -> None:
+        # 所有线程在同一次恢复开始前均已命中失效状态。
+        if not state.calls:
+            barrier.wait(timeout=5)
+            raise failure()
+        completed.append(client)
+
+    client_cls.upsert = upsert
+    store = _store()
+    old = store.client
+    if disconnect_on_reload:
+        old.load_collection = Mock(side_effect=ConnectionNotExistException())
+    state.calls.clear()
+    with ThreadPoolExecutor(max_workers=barrier.parties) as pool:
+        tasks = [pool.submit(store.upsert, _SCOPE, [_RECORD]) for _ in range(barrier.parties)]
+        for task in tasks:
+            task.result()
+
+    assert len(state.clients) == client_count
+    assert completed == [state.clients[-1]] * barrier.parties
+    if disconnect_on_reload:
+        old.load_collection.assert_called_once()
+    assert [name for name, _ in state.calls].count("load_collection") == 1
+
+
+def test_delayed_upsert_recovers_second_unload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 已发起写入，B 完成首次重载，随后集合再次卸载，A 仍可自行恢复。"""
+    state, client = _runtime_cluster(monkeypatch)
+    store = _store()
+    original = store.client
+    state.calls.clear()
+    started, resume = threading.Event(), threading.Event()
+    unloads = 0
+
+    def reloads() -> int:
+        return sum(name == "load_collection" for name, _ in state.calls)
+
+    def upsert(*args: Any, **kwargs: Any) -> None:
+        if not started.is_set():
+            started.set()
+            assert resume.wait(timeout=5)
+        if reloads() < unloads:
+            raise _NotLoaded()
+
+    client.upsert = Mock(side_effect=upsert)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delayed = pool.submit(store.upsert, _SCOPE, [_RECORD])
+        try:
+            assert started.wait(timeout=5)
+            unloads += 1
+            store.upsert(_SCOPE, [_RECORD])
+            assert reloads() == 1
+            unloads += 1
+        finally:
+            resume.set()
+        delayed.result(timeout=5)
+
+    assert reloads() == 2 and state.clients == [original]
+    assert client.upsert.call_count == 5  # B 两次，A 让位重试后再次遇到 101，重载后成功。
+
+
+def test_interrupted_reload_releases_lock_without_advancing_epoch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    store = _store()
+    old = store.client
+    client.upsert = Mock(side_effect=_NotLoaded())
+    state.load_timeout_error = KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        store.upsert(_SCOPE, [_RECORD])
+
+    _assert_connect_lock_released(store)
+    assert store.client is old and vars(store)["_load_epoch"] == 0
+    client.upsert.assert_called_once()
+
+
+@pytest.mark.parametrize("relocation", [False, True])
+def test_insert_reloads_during_precheck_only(
+    monkeypatch: pytest.MonkeyPatch, relocation: bool,
+) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    client.query = Mock(side_effect=[_NotLoaded(), []])
+    store = _store(consistency_level="Eventually")
+    insert = store.insert_for_relocation if relocation else store.insert
+    insert(_SCOPE, [_RECORD])
+
+    expected = "Strong" if relocation else "Eventually"
+    assert [c.kwargs["consistency_level"] for c in client.query.call_args_list] == [expected] * 2
+    assert len(state.inserted) == 1 and len(state.clients) == 1
+    assert [name for name, _ in state.calls].count("load_collection") == 2
+
+
+def test_insert_rechecks_conflict_after_alias_loss(monkeypatch: pytest.MonkeyPatch) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    client.query = Mock(side_effect=[[], [{"logical_id": _RECORD.id}]])
+    client.insert = Mock(side_effect=ConnectionNotExistException())
+    with pytest.raises(ConflictError):
+        _store().insert(_SCOPE, [_RECORD])
+    assert len(state.clients) == 2 and client.query.call_count == 2
+    client.insert.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _NotLoaded(),
+        TimeoutError("response timeout after commit"),
+        RuntimeError("should create connection first"),
+    ],
+)
+def test_insert_never_replays_uncertain_write(
+    monkeypatch: pytest.MonkeyPatch, error: Exception,
+) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    client.query = Mock(return_value=[])
+    client.insert = Mock(side_effect=error)
+    with pytest.raises(BackendError) as caught:
+        _store().insert(_SCOPE, [_RECORD])
+    assert caught.value.__cause__ is error
+    client.query.assert_called_once()
+    client.insert.assert_called_once()
+    assert [name for name, _ in state.calls].count("load_collection") == 1
+
+
+@pytest.mark.parametrize("switch_uri", [False, True])
+def test_update_rechecks_missing_after_reload(
+    monkeypatch: pytest.MonkeyPatch, switch_uri: bool,
+) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    config = DictConfigSource()
+    store = _store(config_source=config)
+    client.query = Mock(side_effect=[[{"logical_id": _RECORD.id}], []])
+
+    def fail_write(*args: Any, **kwargs: Any) -> None:
+        if switch_uri:
+            config.put("vector_store.uri", "http://other:19530")
+        raise _NotLoaded()
+
+    client.upsert = Mock(side_effect=fail_write)
+    with pytest.raises(NotFoundError):
+        store.update(_SCOPE, [_RECORD])
+    assert len(state.clients) == (2 if switch_uri else 1)
+    if switch_uri:
+        assert state.clients[-1].uri == "http://other:19530"
+    assert [name for name, _ in state.calls].count("load_collection") == 2
+    assert client.query.call_count == 2
+    client.upsert.assert_called_once()
+
+
+@pytest.mark.parametrize("method", ["get", "get_for_relocation", "record_ids_for_units"])
+def test_read_retries_with_original_consistency(
+    monkeypatch: pytest.MonkeyPatch, method: str,
+) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    row = {"logical_id": "r1", "metadata": {"unit_id": "u1"}, "vector": _RECORD.vector}
+    client.query = Mock(side_effect=[_NotLoaded(), [row]])
+    store = _store(consistency_level="Eventually")
+    if method == "record_ids_for_units":
+        assert store.record_ids_for_units(_SCOPE, ["u1"]) == {"u1": ["r1"]}
+    else:
+        assert getattr(store, method)(_SCOPE, ["r1"])[0].id == "r1"
+    first, second = client.query.call_args_list
+    assert first == second and len(state.clients) == 1
+    assert second.kwargs["consistency_level"] == ("Eventually" if method == "get" else "Strong")
+
+
+@pytest.mark.parametrize("method", ["search", "search_batch", "recall"])
+def test_search_reconnects_on_alias_loss(monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    hits = [[{"entity": {"logical_id": _RECORD.id}, "distance": 1.0}]]
+    client.search = Mock(side_effect=[ConnectionNotExistException(), hits])
+    store = _store()
+    query = VectorQuery(vector=_RECORD.vector, top_k=1)
+    if method == "search_batch":
+        result = store.search_batch(_SCOPE, [query])[0]
+    else:
+        result = getattr(store, method)(_SCOPE, query)
+    assert result[0].id == _RECORD.id and len(state.clients) == 2
+    first, second = client.search.call_args_list
+    assert first == second
+
+
+def test_delete_reconnects_if_alias_lost_during_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    state.load_errors = [None, ConnectionNotExistException()]
+    client.delete = Mock(side_effect=[_NotLoaded(), None])
+    _store().delete(_SCOPE, [_RECORD.id])
+    first, second = client.delete.call_args_list
+    assert first == second and len(state.clients) == 2
+    assert [name for name, _ in state.calls].count("load_collection") == 3
+
+
+class _MilvusError(RuntimeError):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@pytest.mark.parametrize("code", [0, 1, 65535])
+def test_generic_code_allows_collection_not_loaded_message(
+    monkeypatch: pytest.MonkeyPatch, code: int, caplog: pytest.LogCaptureFixture,
+) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    client.upsert = Mock(side_effect=[_MilvusError(code, "collection not loaded"), None])
+    _store().upsert(_SCOPE, [_RECORD])
+    assert len(state.clients) == 1 and client.upsert.call_count == 2
+    assert [name for name, _ in state.calls].count("load_collection") == 2
+    assert "milvus upsert reloading collection" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _MilvusError(100, "collection not loaded"),
+        _MilvusError(201, "collection not loaded"),
+        _MilvusError(1010, "collection not loaded"),
+        RuntimeError("code=1010"),
+        RuntimeError("code=201 partition not loaded"),
+        PermissionError("permission denied"),
+        TimeoutError("DEADLINE_EXCEEDED"),
+    ],
+)
+def test_nonrecoverable_errors_do_not_reload(
+    monkeypatch: pytest.MonkeyPatch, error: Exception,
+) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    client.upsert = Mock(side_effect=error)
+    with pytest.raises(BackendError) as caught:
+        _store().upsert(_SCOPE, [_RECORD])
+    assert caught.value.__cause__ is error
+    client.upsert.assert_called_once()
+    assert [name for name, _ in state.calls].count("load_collection") == 1
+
+
+@pytest.mark.parametrize("retry_error", [_NotLoaded(), ConnectionNotExistException()])
+def test_completed_reload_allows_only_one_retry(
+    monkeypatch: pytest.MonkeyPatch, retry_error: Exception,
+) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    client.upsert = Mock(side_effect=[_NotLoaded(), retry_error])
+    with pytest.raises(BackendError) as caught:
+        _store().upsert(_SCOPE, [_RECORD])
+    assert caught.value.__cause__ is retry_error
+    assert client.upsert.call_count == 2 and len(state.clients) == 1
+
+
+@pytest.mark.parametrize(
+    "retry_error, new_client_calls",
+    [(_NotLoaded(), 2), (ConnectionNotExistException(), 1), (TimeoutError("timeout"), 1)],
+)
+def test_skipped_reload_allows_one_extra_attempt_only_for_101(
+    monkeypatch: pytest.MonkeyPatch, retry_error: Exception, new_client_calls: int,
+) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    config = DictConfigSource()
+    store = _store(config_source=config)
+
+    def fail_on_old_client(*args: Any, **kwargs: Any) -> None:
+        config.put("vector_store.uri", "http://other:19530")
+        _ = store.client  # 旧请求返回 101 前，另一请求已切换客户端。
+        raise _NotLoaded()
+
+    store.client.upsert = fail_on_old_client
+    client.upsert = Mock(side_effect=retry_error)
+    with pytest.raises(BackendError) as caught:
+        store.upsert(_SCOPE, [_RECORD])
+    assert caught.value.__cause__ is retry_error
+    assert len(state.clients) == 2 and client.upsert.call_count == new_client_calls
+    assert [name for name, _ in state.calls].count("load_collection") == 1 + new_client_calls
+
+
+def test_health_recovers_alias_and_drops_failed_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    failures = [RuntimeError("should create connection first"), [], ConnectionNotExistException()]
+    client.list_collections = Mock(side_effect=failures)
+    store = _store()
+    assert store.health() is None
+    assert len(state.clients) == 2 and client.list_collections.call_count == 2
+
+    state.has_collection_error = TimeoutError("unreachable")
+    with pytest.raises(HealthCheckError, match="unreachable"):
+        store.health()
+    assert vars(store)["_client"] is None and state.clients[-1].closed
+
+
+@pytest.mark.parametrize("error", [TimeoutError("unreachable"), _NotLoaded()])
+def test_health_retries_only_alias_loss(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    state, client = _runtime_cluster(monkeypatch)
+    client.list_collections = Mock(side_effect=error)
+    store = _store()
+    with pytest.raises(HealthCheckError):
+        store.health()
+    client.list_collections.assert_called_once()
+    assert vars(store)["_client"] is state.clients[0]
+    assert [name for name, _ in state.calls].count("load_collection") == 1

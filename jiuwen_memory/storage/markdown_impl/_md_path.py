@@ -41,6 +41,16 @@ _FILE_NAME_TO_CLASS: dict[str, str] = {
 _DEFAULT_CLASS = "long_term_memory"
 
 
+def watchdog_path_key(path: str) -> str:
+    """对账用的相对路径键。Windows 忽略大小写，文件名保留监听白名单的拼写。"""
+    normalized = os.path.normcase(path).replace("\\", "/")
+    parent, separator, name = normalized.rpartition("/")
+    for filename in _FILE_NAME_TO_CLASS:
+        if name == os.path.normcase(filename):
+            return parent + separator + filename
+    return normalized
+
+
 def project_from_md_path(md_filename: str) -> str:
     """从 md 相对路径反推 project（F08 §3 路径规则）。
 
@@ -58,7 +68,11 @@ def project_from_md_path(md_filename: str) -> str:
     if team:
         return team_project(team)
     parts = md_filename.replace("\\", "/").split("/")
-    if len(parts) >= 3 and parts[0] == "memory" and parts[1] != "daily_memory":
+    if (
+        len(parts) >= 3
+        and os.path.normcase(parts[0]) == "memory"
+        and os.path.normcase(parts[1]) != "daily_memory"
+    ):
         return parts[1]
     return _DEFAULT_PROJECT
 
@@ -76,7 +90,7 @@ def class_from_md_path(md_filename: str) -> str:
         return _class_from_collective_destination(target[0])
     if team_from_md_path(md_filename):
         return "team_memory"
-    normalized = md_filename.replace("\\", "/")
+    normalized = watchdog_path_key(md_filename)
     if "daily_memory/" in normalized:
         return "daily_memory"
     base = os.path.basename(normalized)
@@ -126,6 +140,8 @@ def collective_landing_metadata(
 
 
 def is_diary_filename(filename: str) -> bool:
+    """按平台大小写规则识别日期文件名，保留调用方的原始路径和项目坐标。"""
+    filename = os.path.normcase(filename)
     if not filename.endswith(".md"):
         return False
     try:

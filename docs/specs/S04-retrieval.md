@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/retrieval/ |
-| 最近一次修订日期 | 2026-12-15 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md、docs/features/construction/F04-cc-memory-compat.md、docs/features/construction/F05-construction-spec-multimodal-design.md、docs/features/construction/F16-dialogue-message-roles.md、docs/features/retrieval/F02-retrieval-threshold-topk-design.md、docs/features/retrieval/F03-metadata-filtering.md、docs/features/retrieval/F04-score-max-fusion.md、docs/features/retrieval/F05-storage-retrieval-pipelines.md、docs/features/retrieval/F08-schema-temporal-entity.md、docs/features/retrieval/F09-query-rewrite.md、docs/features/retrieval/F11-recency-importance-secondary-rank.md、docs/features/retrieval/F14-experience-retrieval.md、docs/features/retrieval/F15-content-pack.md、docs/features/common/F01-memory-layer.md、docs/features/common/F08-memory-tree.md、docs/features/common/F10-llm-reranker.md、docs/features/storage/F06-composite-recaller-assembly.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md |
 
@@ -24,6 +24,14 @@ FilterExpr 以 `user_metadata.<key>` 表示用户字段，以 `system_metadata.<
 按对话消息角色检索不新增接口参数或检索旁路，直接复用标准过滤路径 `filters={"system_metadata.message_role": ...}`（或对应 `FilterClause`），完整复用混合检索（向量 + BM25）、重排、阈值、渐进式披露、逻辑分片、跨空间检索、权限隔离、隐私脱敏与 `as_of` 时间回溯；`RetrievedItem` 返回结构不变。按角色召回原话适用于写入后进入主索引的原文路径（直写原文、中期 `WORKING` 原文归档前、Schema `source_evidence` 原文）；普通/动态路径的纯 `infer=true` 写入沿用既有语义，原文不建索引且派生事实剥离 `message_role`。
 
 KV / PG / ES / Milvus / 内存后端沿用既有 `system_metadata.<key>` 编译器与真源复核；文档模式的 SQLite 影子索引在系统谓词列映射中增加可空 `system_metadata.message_role`（基于 `unit_json` 的 `json_extract`，不套 `COALESCE`，仅编译 `EQ`/`NE`/`IN`/`NOT_IN` 且在 `NE`/`NOT_IN` 时补 `IS NULL OR`，范围算子交后置复核）并纳入向量预过滤字段集，在 SQL `WHERE` 与 `vec0` 召回前直接生效，无需新建表。未写入 `message_role` 的记忆不含该键（真源复核视为 `None`），对 `EQ`/`IN` 不命中、对 `NE`/`NOT_IN` 命中（注：Milvus 既有 JSON 缺键过滤不命中 `!=`/`not in`）。因每条消息独立落为 1 条 `MemoryUnit`，命中指定角色消息时天然不泄露同轮其他角色原话。无查询词按角色列出最近消息同样走 `list(scope, filters={"system_metadata.message_role": ...})`。写入契约见 [S02](S02-memory-api.md#对话消息角色)，设计决策与验收见 [F16](../features/construction/F16-dialogue-message-roles.md)。
+
+## 检索作用域透传与物化口径
+
+检索层与存储层在作用域隔离上职责清晰：
+
+1. **检索层忠实透传调用方 `Scope`（不隐式改写）**：`Retriever`（`PipelineRetriever` / `MultimodalRetriever` / `SchemaTemporalPipelineExtension`）始终按调用方传入、且已通过 API 入口 PEP 鉴权的 `scope` 执行召回与物化，不在检索管线内部隐式放宽或改写 `scope`；跨主体空间级检索由上层调用方显式传入 `Scope(org, space)` 并接受标准入口 PEP 鉴权、审计与 Continuity `source_quarantine` 校验。
+2. **存储后端按 `scope_dims` 口径解释下传的 `Scope`**：非文档后端按各自 `scope_dims`/命名空间契约执行；SQLite 文档影子索引在召回与 `get_for_recall` 中默认执行四段等值（`org`/`space`/`user`/`agent`，仅放宽 `session`），**仅当收到的 `Scope` 为非空 `space` 且完整 `KERNEL_COORD_KEYS`（`user`/`agent`/`session`）全空**时对齐全库 `scope_dims` 按硬分区 `(org, space)` 放宽主体维（详见 S06）。
+3. **严格五维隔离的适用范围与物化边界**：公开点读 `DomainStore.get`、列表 `list`、写入去重 `ShadowDedup`（`strict_scope=True`）及空 `space` 下的全部召回均保持严格隔离。`DomainStore.get_for_recall` 为检索物化提供同口径批量回读（默认委托 `get`，`CompositeDomainStore` 在文档模式下走 `get_units(..., relax_session=True)`），检索层直接调用 `domain.get_for_recall`（不再 `getattr` 探测），统一覆盖 `RECALL_AND_GET_RANK`、`RECALL_GET_RANK`、`schema_temporal`（`SchemaTemporalReader.load_units`）及 `continuity.mode == "role"` 语义发现（回读后再经 `read(MemoryRef.of(unit))` 逐条做 PEP 与状态复核）；非文档模式 KV `UnitReader` 仍按完整五维分桶，若需跨维物化须另行扩展召回回传真实 Scope。
 
 ## 当前交付边界
 
@@ -431,7 +439,11 @@ depth=0 保持既有 Discloser 行为。预算截断记录 `budget_exhausted`。
 上下文最多保留最近 5 项、8192 字符尾部。非空字符串驱动软召回信号与 Reranker 精排；
 显式 null 表示当前消息明确无检索意图，产出空软信号并在 Retriever 进入 DomainStore
 前短路。Reranker 使用 `ParsedQuery.rewritten`；关闭或 fallback 时该值即 sanitized raw。
-缺字段、空串、非法 JSON、超长输出或模型异常回退 sanitized raw。
+缺字段、空串、非法 JSON、超长输出或普通模型异常回退 sanitized raw。
+改写模型或查询向量化抛出 OpenAI SDK `RateLimitError` 时，Parser 原样传播该异常；
+改写后端已包装为 `LLMServiceError` 且 `upstream_status == 429` 的限流转换为领域
+`RateLimitedError`。单空间与跨空间搜索均由入口按 S02 的 429 契约返回；
+其他查询向量化异常仍允许词法召回继续执行。
 `rewritten` 的字符级上限是 `max(512, len(sanitized raw))`；QueryParser 不设置任务级
 `max_tokens`，由 LLM 后端的 `llm_max_tokens` 统一控制。硬过滤、`as_of` 和
 event-time 窗仍来自调用方输入与 raw 文本。`parse` 轨迹用
@@ -472,7 +484,11 @@ metadata 比较保留 JSON 原生类型。查询侧不做 string / number / bool
 月粒度的绝对日期（如「8月」「2026年8月」）使用 `[月初, 次月月初)`，日粒度使用
 `[当日零点, 次日零点)`。直存侧使用同一解析规则，月粒度的事件时间锚定月初。完整年月范围由自动时序检索解析，主解析器不截取首月。
 年月范围的起点与排他终点分别按部署本地零点换算为 UTC。仅自动规则查询的实体时间线对年、月精度的
-UTC 零点标签按同一日历解释，保留原始存储值、显式查询时刻和日精度记录的实际边界。
+UTC 零点标签按同一日历解释，保留原始存储值和显式查询时刻。
+组装实体时间线时，将旧 DAY 属性的连续两个 UTC 零点分别解释为部署本地日界，
+仅在查询视图转换。DAY 的可选 `calendar_date` 保留换算前的自然日，优先取 `schema_event_date`。
+直达 Property 重排与实体投影按原始年、月、日精度输出日历标签，
+保留 DATETIME 的完整时刻。普通内容压缩在事件对应本地零点时按本地日期匹配英文日期前缀。
 
 属性问（多大/几岁/爱好/是谁/住址/名字/生日/年龄…）即便含时间词也清空
 `time_from/to` 不下推——属性问不是事件时间检索，误下推会放大 `t_event=None`

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 
@@ -19,6 +20,8 @@ class SwarmSessionPorts:
     model: object
     reader: object
     recall_memory: bool = True
+    credentials: object | None = None
+    allow_read_tool: Callable[[], bool] | None = None
 
 
 @dataclass
@@ -88,13 +91,20 @@ class _Dialogue:
 
 
 def _approval_event(public):
+    credential = public.get("credential_use") is True
     return {
         "event_type": "chat.ask_user_question",
         "request_id": public["approval_id"],
         "source": "ask_user_interrupt",
         "questions": [{
-            "header": "敏感信息外发审批",
-            "question": f"是否允许本次操作向目标 {public['target']} 发送内容？",
+            "header": "凭据使用审批" if credential else "敏感信息外发审批",
+            "question": (
+                public["message"] if credential
+                else (
+                    f"是否允许本次操作向目标 {public['target']} 发送内容？\n"
+                    "可在 mV → 记忆使用与扫描策略 → 外发控制 中调整默认处理方式，减少任务中断。"
+                )
+            ),
             "options": public["options"],
             "multi_select": False,
         }],
@@ -150,7 +160,10 @@ class _Dialogues:
             binding = None
             try:
                 actor = plugin.new_session(identity)
-                binding = SwarmSessionBinding(plugin, actor, recall_memory=ports.recall_memory)
+                binding = SwarmSessionBinding(
+                    plugin, actor, recall_memory=ports.recall_memory, credentials=ports.credentials,
+                    allow_read_tool=ports.allow_read_tool,
+                )
                 await binding.attach_product_agent(
                     agent, session, reader=ports.reader, model=ports.model,
                 )

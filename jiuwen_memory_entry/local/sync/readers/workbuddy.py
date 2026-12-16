@@ -23,6 +23,7 @@ from jiuwen_memory_entry.local.sync.readers import (
     _source,
     finish_scan,
     markdown_items,
+    older_than,
     scan_markdown,
 )
 
@@ -237,11 +238,9 @@ class WorkBuddyReader:
                 key = RangeKey(str(root), kind)
                 result.complete.setdefault(key, True)
                 try:
-                    if since is not None:
-                        modified = datetime.fromtimestamp(path.stat().st_mtime, tz=since.tzinfo)
-                        if modified < since:
-                            result.complete[key] = False
-                            continue
+                    if older_than(path.stat().st_mtime, since):
+                        result.complete[key] = False
+                        continue
                     if limit is not None and len(result.items) >= limit:
                         result.complete[key] = False
                         continue

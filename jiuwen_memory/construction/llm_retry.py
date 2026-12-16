@@ -14,10 +14,17 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
-from typing import Any, TypeVar
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from threading import Lock
+from typing import Any, Generic, TypeVar
 
-from jiuwen_memory.common.errors import LLMServiceError, LLMTimeoutError
+from jiuwen_memory.common.errors import LLMServiceError, LLMTimeoutError, ValidationError
+from jiuwen_memory.common.llm.base import ChatUsage, chat_usage
+from jiuwen_memory.common.log import get_logger
+from jiuwen_memory.common.trace.runtime import current_job_id
 
 _T = TypeVar("_T")
 
@@ -31,22 +38,47 @@ def is_timeout_error(exc: BaseException) -> bool:
     return isinstance(exc, LLMTimeoutError) or isinstance(exc, TimeoutError)
 
 
+@dataclass(frozen=True)
+class ReplyCheck(Generic[_T]):
+    """Optional text validation and diagnostics within the original retry budget."""
+
+    parse: Callable[[str], _T]
+    target: str
+    memory_count: int
+    batch: str = ""
+
+
 def call_llm_with_retry(
-    chat: Callable[..., _T],
+    chat: Callable[..., Any],
     messages: list,
     *,
     max_attempts: int,
     backoff_ms: int,
     logger: logging.Logger,
     label: str,
+    reply_check: ReplyCheck[_T] | None = None,
     **options: Any,
 ) -> _T:
     """执行模型调用（可含解析）：超时及确定性错误直接抛出，其余按预算重试。"""
     last_exc: Exception | None = None
     empty_response_retries = 0
+    batch = reply_check.batch if reply_check else ""
+    record = _record_call.get() if reply_check else None
     for attempt in range(max_attempts):
+        if record:
+            batch = record(batch, attempt)
         try:
-            return chat(messages, **options)
+            if reply_check is None:
+                return chat(messages, **options)
+            with _attempt(logger, label, reply_check, batch, messages, attempt) as usage:
+                reply = chat(messages, **options)
+                if not reply or not reply.strip():
+                    raise LLMServiceError(empty_response=True, empty_content=True)
+                if usage.finish_reason == "content_filter":
+                    raise LLMServiceError(response_error=True)
+                if usage.finish_reason == "length":
+                    raise ValidationError("Incomplete model response")
+                return reply_check.parse(reply)
         except Exception as exc:
             if is_timeout_error(exc):
                 raise
@@ -67,7 +99,71 @@ def call_llm_with_retry(
                 attempt + 1,
                 wait,
             )
-            time.sleep(wait)
+        time.sleep(wait)
     if last_exc is not None:
         raise last_exc
     raise RuntimeError(f"{label}: LLM call did not execute")
+
+
+_record_call: ContextVar[Callable[[str, int], str] | None] = ContextVar("record_call", default=None)
+
+
+@contextmanager
+def track_llm_calls(name: str, check_cancelled: Callable[[], None]) -> Iterator[None]:
+    started = time.monotonic()
+    calls = retries = unnumbered = 0
+    lock = Lock()
+
+    def record(batch: str, attempt: int) -> str:
+        nonlocal calls, retries, unnumbered
+        check_cancelled()
+        with lock:
+            calls += 1
+            retries += int(attempt > 0)
+            if not batch:
+                unnumbered += 1
+            return batch or str(unnumbered)
+
+    token = _record_call.set(record)
+    success = False
+    try:
+        yield
+        success = True
+    finally:
+        _record_call.reset(token)
+        get_logger(__name__).info(
+            "job_id=%s phase=%s duration_ms=%d calls=%d retries=%d success=%s",
+            current_job_id.get(), name, (time.monotonic() - started) * 1000,
+            calls, retries, success,
+        )
+
+
+@contextmanager
+def _attempt(
+    logger: logging.Logger, label: str, check: ReplyCheck, batch: str,
+    messages: list, attempt: int,
+) -> Iterator[ChatUsage]:
+    usage = ChatUsage()
+    token = chat_usage.set(usage)
+    started = time.monotonic()
+    error = "-"
+    try:
+        yield usage
+    except Exception as exc:
+        error = type(exc).__name__
+        if isinstance(exc, LLMServiceError):
+            if exc.empty_response:
+                error = "empty_content" if exc.empty_content else "empty_choices"
+            elif exc.upstream_status:
+                error = f"http_{exc.upstream_status}"
+        raise
+    finally:
+        chat_usage.reset(token)
+        logger.info(
+            "job_id=%s stage=%s target=%s batch=%s memory_count=%d "
+            "input_tokens=%s output_tokens=%s input_chars=%d "
+            "duration_ms=%d finish_reason=%s retry_count=%d error_type=%s",
+            current_job_id.get(), label, check.target, batch or "1", check.memory_count,
+            usage.input_tokens, usage.output_tokens, sum(len(m.content) for m in messages),
+            (time.monotonic() - started) * 1000, usage.finish_reason, attempt, error,
+        )

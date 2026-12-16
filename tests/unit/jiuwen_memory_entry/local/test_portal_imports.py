@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -48,7 +49,11 @@ from jiuwen_memory_entry.local.portal_catalog import (
     import_sources,
     scan_snapshot,
 )
-from jiuwen_memory_entry.local.portal_imports import PortalAgentImports, PortalImportActivity
+from jiuwen_memory_entry.local.portal_imports import (
+    PortalAgentImports,
+    PortalImportActivity,
+    _ImportTask,
+)
 from jiuwen_memory_entry.local.scan import ProbeResult, ScanReport
 from jiuwen_memory_entry.local.service import _LocalAgentImportTarget
 from jiuwen_memory_entry.local.sync.ledger import OutputRow, SourceRow, SyncLedger
@@ -77,6 +82,7 @@ class ImportScenario:
         self.preview_counts = {}
         self.saved_grants = []
         self.grants = {}
+        self.installs = {}
         self.scans = []
         self.workers = []
         self.engine_options = {}
@@ -114,7 +120,9 @@ class ImportScenario:
             store.revoke(install_id)
 
     def load_install(self, _home, install_id):
-        return self.install if install_id == self.install.install_id else None
+        if install_id == self.install.install_id:
+            return self.install
+        return self.installs.get(install_id)
 
     def load_grant(self, install_id):
         return self.grants.get(install_id)
@@ -166,7 +174,7 @@ class ImportScenario:
         }, None, None)
 
     def preview(self, endpoint, **fields):
-        options = self.request(endpoint, "options")
+        options = self.request(endpoint, "options", install_id=fields.get("install_id"))
         return self.request(endpoint, "preview", source_id=options["source_id"], **fields)
 
 
@@ -271,18 +279,18 @@ def test_workbuddy_discovery_only_offers_direct_or_configured_workspaces(tmp_pat
     )
 
 
-def test_running_import_reports_busy_for_a_new_preview_or_confirmation(scenario):
+def test_queued_import_allows_preview_but_rejects_same_install_duplicate(scenario):
     target = replace(scenario.target, target_install_id="jiuwenswarm-target")
     with scenario.endpoint(target=target) as imports:
         first = scenario.preview(imports, types=["fact"])
-        scenario.request(imports, "apply", plan_id=first["plan_id"])
+        job = scenario.request(imports, "apply", plan_id=first["plan_id"])["job"]
+        assert job["state"] == "queued"
 
+        second = scenario.preview(imports, types=["fact"])
         with pytest.raises(AgentImportBusyError) as caught:
-            scenario.preview(imports, types=["fact"])
+            scenario.request(imports, "apply", plan_id=second["plan_id"])
         status, body, _ = error_response(caught.value)
         assert (status, body["error"]) == (409, "AgentImportBusyError")
-        with pytest.raises(AgentImportBusyError):
-            scenario.request(imports, "apply", install_id="another-install", plan_id="a" * 32)
         with pytest.raises(AgentImportBusyError):
             imports.check_disconnect(scenario.install.install_id)
         with pytest.raises(AgentImportBusyError):
@@ -297,7 +305,7 @@ def test_running_import_reports_busy_for_a_new_preview_or_confirmation(scenario)
             connections.request(payload, None)
 
 
-def test_shared_import_activity_blocks_a_second_target_manager(scenario):
+def test_shared_import_activity_queues_a_second_target_manager(scenario):
     activity = PortalImportActivity()
     second_target = replace(
         scenario.target,
@@ -309,14 +317,16 @@ def test_shared_import_activity_blocks_a_second_target_manager(scenario):
     ):
         preview = scenario.preview(first, types=["fact"])
         scenario.request(first, "apply", plan_id=preview["plan_id"])
+        second_preview = scenario.preview(second, types=["fact"])
+        second_job = scenario.request(second, "apply", plan_id=second_preview["plan_id"])["job"]
 
-        with pytest.raises(AgentImportBusyError):
-            scenario.preview(second, types=["fact"])
+        assert second_job["state"] == "queued"
+        assert scenario.request(second, "status")["job"]["queue_position"] == 1
         with pytest.raises(AgentImportBusyError):
             second.check_disconnect(scenario.install.install_id)
 
 
-def test_shared_activity_keeps_same_scope_job_running(scenario):
+def test_shared_activity_keeps_same_scope_job_queued(scenario):
     activity = PortalImportActivity()
     with (
         scenario.endpoint(activity=activity) as first,
@@ -326,7 +336,42 @@ def test_shared_activity_keeps_same_scope_job_running(scenario):
         scenario.request(first, "apply", plan_id=preview["plan_id"])
 
         job = second.latest_jobs([scenario.install.install_id])[scenario.install.install_id]
-        assert job["state"] == "running"
+        assert job["state"] == "queued"
+
+
+def test_activity_submits_only_one_drain_while_pending(monkeypatch):
+    submitted = []
+
+    class Executor:
+        def __init__(self, **_):
+            pass
+
+        @staticmethod
+        def submit(drain):
+            submitted.append(drain)
+
+        @staticmethod
+        def shutdown(**_):
+            pass
+
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.portal_imports.ThreadPoolExecutor",
+        Executor,
+    )
+    activity = PortalImportActivity()
+    try:
+        for index in range(3):
+            activity.enqueue(_ImportTask(
+                plan_id=f"{index + 1:032x}",
+                install_id=f"install-{index}",
+                target="target",
+                target_install_id=None,
+                run=lambda: None,
+            ))
+    finally:
+        activity.close()
+
+    assert len(submitted) == 1
 
 
 def test_same_scope_installations_use_distinct_job_partitions(scenario):
@@ -342,8 +387,285 @@ def test_same_scope_installations_use_distinct_job_partitions(scenario):
 
         assert first.latest_jobs([scenario.install.install_id])[scenario.install.install_id][
             "state"
-        ] == "running"
+        ] == "queued"
         assert second.latest_jobs([scenario.install.install_id]) == {}
+        assert second.recent_jobs([scenario.install.install_id]) == []
+
+
+def test_shared_activity_runs_queued_imports_in_order(scenario, monkeypatch):
+    activity = PortalImportActivity()
+    queued = []
+    for install_id in ("hermes-first", "hermes-second"):
+        installed = replace(scenario.install, install_id=install_id, host="hermes")
+        scenario.installs[installed.install_id] = installed
+        scenario.register_token(installed.install_id)
+        queued.append(installed)
+    entered = Event()
+    release = Event()
+    order = []
+    scan = scenario.scan
+
+    def paused_scan(*args, **kwargs):
+        if not kwargs["dry_run"]:
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(10)
+            order.append(args[1].install_id)
+        return scan(*args, **kwargs)
+
+    with (
+        scenario.endpoint(activity=activity) as imports,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        first = scenario.preview(imports, types=["fact"])
+        first_job = scenario.request(imports, "apply", plan_id=first["plan_id"])["job"]
+        monkeypatch.setattr(scenario, "scan", paused_scan)
+        worker = pool.submit(scenario.workers.pop(0))
+        assert entered.wait(5)
+        jobs = []
+        for position, installed in enumerate(queued, 2):
+            preview = scenario.preview(imports, install_id=installed.install_id, types=["fact"])
+            job = scenario.request(
+                imports, "apply", install_id=installed.install_id, plan_id=preview["plan_id"],
+            )["job"]
+            assert (job["state"], job["queue_position"]) == ("queued", position)
+            jobs.append(job)
+            time.sleep(0.01)
+        latest, tasks = imports.job_snapshot(
+            [scenario.install.install_id, *(item.install_id for item in queued)],
+            limit=1,
+        )
+        assert [
+            (item["state"], item["install_id"], item["queue_position"]) for item in tasks[:3]
+        ] == [
+            ("running", scenario.install.install_id, 1),
+            ("queued", queued[0].install_id, 2),
+            ("queued", queued[1].install_id, 3),
+        ]
+        assert {
+            install_id: job["state"] for install_id, job in latest.items()
+        } == {
+            scenario.install.install_id: "running",
+            queued[0].install_id: "queued",
+            queued[1].install_id: "queued",
+        }
+        release.set()
+        worker.result(timeout=5)
+
+        first_job = scenario.request(imports, "status", job_id=first_job["job_id"])["job"]
+        queued_jobs = [
+            scenario.request(
+                imports, "status", install_id=installed.install_id, job_id=job["job_id"],
+            )["job"]
+            for installed, job in zip(queued, jobs, strict=True)
+        ]
+        assert [first_job["state"], *(job["state"] for job in queued_jobs)] == ["complete"] * 3
+        assert order == [scenario.install.install_id, *(item.install_id for item in queued)]
+
+
+def test_reload_close_waits_for_running_import_and_interrupts_queued(scenario, monkeypatch):
+    activity = PortalImportActivity()
+    queued = replace(scenario.install, install_id="hermes-wait", host="hermes")
+    scenario.installs[queued.install_id] = queued
+    scenario.register_token(queued.install_id)
+    entered = Event()
+    release = Event()
+    scan = scenario.scan
+
+    def paused_scan(*args, **kwargs):
+        if not kwargs["dry_run"]:
+            entered.set()
+            assert release.wait(10)
+        return scan(*args, **kwargs)
+
+    with (
+        scenario.endpoint(activity=activity) as imports,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        monkeypatch.setattr(scenario, "scan", paused_scan)
+        first = scenario.preview(imports, types=["fact"])
+        job = scenario.request(imports, "apply", plan_id=first["plan_id"])["job"]
+        worker = pool.submit(scenario.workers.pop(0))
+        assert entered.wait(5)
+
+        other = scenario.preview(imports, install_id=queued.install_id, types=["fact"])
+        pending = scenario.request(
+            imports, "apply", install_id=queued.install_id, plan_id=other["plan_id"],
+        )["job"]
+        close_future = pool.submit(imports.close)
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            pending = scenario.request(
+                imports, "status", install_id=queued.install_id, job_id=pending["job_id"],
+            )["job"]
+            if pending["state"] == "interrupted":
+                break
+            time.sleep(0.01)
+        assert pending["state"] == "interrupted"
+        assert not close_future.done(), "reload close must wait for the running import"
+
+        release.set()
+        worker.result(timeout=5)
+        close_future.result(timeout=5)
+        assert scenario.request(imports, "status", job_id=job["job_id"])["job"]["state"] in {
+            "complete", "partial", "interrupted",
+        }
+
+
+def test_reload_stops_all_targets_before_waiting(scenario, monkeypatch):
+    activity = PortalImportActivity()
+    queued = replace(scenario.install, install_id="hermes-other", host="hermes")
+    scenario.installs[queued.install_id] = queued
+    scenario.register_token(queued.install_id)
+    other_target = replace(
+        scenario.target,
+        write_scope=Scope(org="local", space="other-target", user="owner", agent="main"),
+    )
+    entered = Event()
+    release = Event()
+    started = []
+    scan = scenario.scan
+
+    def paused_scan(*args, **kwargs):
+        if not kwargs["dry_run"]:
+            started.append(args[1].install_id)
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(10)
+        return scan(*args, **kwargs)
+
+    with (
+        scenario.endpoint(activity=activity) as first,
+        scenario.endpoint(activity=activity, target=other_target) as second,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        monkeypatch.setattr(scenario, "scan", paused_scan)
+        preview = scenario.preview(first, types=["fact"])
+        scenario.request(first, "apply", plan_id=preview["plan_id"])
+        worker = pool.submit(scenario.workers.pop(0))
+        assert entered.wait(5)
+
+        other = scenario.preview(second, install_id=queued.install_id, types=["fact"])
+        pending = scenario.request(
+            second, "apply", install_id=queued.install_id, plan_id=other["plan_id"],
+        )["job"]
+        prepared = activity.prepare_close((first, second))
+        close_future = pool.submit(activity.finish_close, prepared)
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            pending = scenario.request(
+                second, "status", install_id=queued.install_id, job_id=pending["job_id"],
+            )["job"]
+            if pending["state"] == "interrupted":
+                break
+            time.sleep(0.01)
+        assert pending["state"] == "interrupted"
+        assert not close_future.done()
+
+        release.set()
+        worker.result(timeout=5)
+        close_future.result(timeout=5)
+        assert started == [scenario.install.install_id]
+
+
+def test_failed_import_task_does_not_stop_queue():
+    activity = PortalImportActivity()
+    entered = Event()
+    release = Event()
+    second_ran = Event()
+    third_ran = Event()
+    order = []
+
+    def first():
+        entered.set()
+        assert release.wait(5)
+        order.append("first")
+        raise RuntimeError("task storage failed")
+
+    def second():
+        order.append("second")
+        second_ran.set()
+
+    def third():
+        order.append("third")
+        third_ran.set()
+
+    def task(plan_id, install_id, run):
+        return _ImportTask(plan_id, install_id, "target", None, run)
+
+    try:
+        activity.enqueue(task("a" * 32, "first", first))
+        assert entered.wait(5)
+        activity.enqueue(task("b" * 32, "second", second))
+        release.set()
+        assert second_ran.wait(5)
+        activity.enqueue(task("c" * 32, "third", third))
+        assert third_ran.wait(5)
+        assert order == ["first", "second", "third"]
+    finally:
+        activity.close()
+
+
+def test_manager_restart_interrupts_queued_import_without_running_it(scenario):
+    with scenario.endpoint() as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        job = scenario.request(imports, "apply", plan_id=preview["plan_id"])["job"]
+        assert job["state"] == "queued"
+
+    with scenario.endpoint() as resumed:
+        job = scenario.request(resumed, "status", job_id=job["job_id"])["job"]
+        assert (job["state"], job["unprocessed"]) == ("interrupted", 1)
+
+
+@pytest.mark.parametrize("change,expected", [
+    ("revoke", "interrupted"),
+    ("egress", "changed"),
+])
+def test_queued_import_rechecks_when_turn_arrives(scenario, monkeypatch, change, expected):
+    activity = PortalImportActivity()
+    second = replace(scenario.install, install_id="hermes-import", host="hermes")
+    scenario.installs[second.install_id] = second
+    scenario.register_token(second.install_id)
+    entered = Event()
+    release = Event()
+    scan = scenario.scan
+
+    def paused_scan(*args, **kwargs):
+        if not kwargs["dry_run"] and not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return scan(*args, **kwargs)
+
+    with (
+        scenario.endpoint(activity=activity) as imports,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        first = scenario.preview(imports, types=["fact"])
+        scenario.request(imports, "apply", plan_id=first["plan_id"])
+        monkeypatch.setattr(scenario, "scan", paused_scan)
+        worker = pool.submit(scenario.workers.pop(0))
+        assert entered.wait(5)
+        second_preview = scenario.preview(
+            imports, install_id=second.install_id, types=["fact"],
+        )
+        second_job = scenario.request(
+            imports, "apply", install_id=second.install_id, plan_id=second_preview["plan_id"],
+        )["job"]
+        if change == "revoke":
+            scenario.revoke_token(second.install_id)
+        else:
+            scenario.settings["llm"]["default"]["params"]["llm_base_url"] = (
+                "https://changed.example/v1"
+            )
+        release.set()
+        worker.result(timeout=5)
+
+        job = scenario.request(
+            imports, "status", install_id=second.install_id, job_id=second_job["job_id"],
+        )["job"]
+        assert job["state"] == expected
 
 
 def test_import_holds_source_and_target_sync_locks(scenario, monkeypatch):
@@ -645,6 +967,20 @@ def test_slow_dsh_probe_allows_other_targets_and_serializes_commit(
     scenario, dsh_sources, monkeypatch, same_plan,
 ):
     activity = PortalImportActivity()
+    grants = {}
+    saved = []
+
+    def load_grant(manager, install_id):
+        return grants.get((manager, install_id))
+
+    def save_grant(manager, install_id, grant, *, expected):
+        key = (manager, install_id)
+        assert grants.get(key) == expected
+        saved.append(grant)
+        grants[key] = grant
+
+    monkeypatch.setattr(PortalAgentImports, "_load_grant", load_grant)
+    monkeypatch.setattr(PortalAgentImports, "_save_grant", save_grant)
     entered = Event()
     release = Event()
     target = replace(scenario.target, target_install_id="other")
@@ -678,9 +1014,10 @@ def test_slow_dsh_probe_allows_other_targets_and_serializes_commit(
         if same_plan:
             assert first.result(timeout=5) == second
         else:
-            with pytest.raises(AgentImportBusyError):
-                first.result(timeout=5)
-        assert len(scenario.workers) == len(scenario.saved_grants) == 1
+            first_job = first.result(timeout=5)["job"]
+            other_job = scenario.request(other, "status")["job"]
+            assert (first_job["state"], other_job["state"]) == ("queued", "queued")
+        assert len(saved) == (1 if same_plan else 2)
 
 
 @pytest.mark.parametrize("change", ["revoke", "disconnect", "expire", "owner", "close"])
@@ -792,11 +1129,17 @@ def test_import_restart_distinguishes_completed_failed_unconfirmed_and_unprocess
         preview = scenario.preview(imports, types=["fact"])
         grant, _ = scenario.scans[-1]
         keys = {marker: scenario.key(grant, f"fact|memory|{marker}") for marker in "abcde"}
+        plan_id = preview["plan_id"]
+        scenario.request(imports, "apply", plan_id=plan_id)
+        with sqlite3.connect(scenario.ledger_path) as db:
+            db.execute(
+                "UPDATE portal_import_job SET state='running', started_at=? WHERE id=?",
+                (time.time(), plan_id),
+            )
         with closing(SyncLedger(scenario.ledger_path)) as ledger:
             # The older results have the same digest but belong to an earlier import.
             ledger.upsert(install_id, keys["b"], ["old-unit"], "b", 1.0)
             ledger.upsert(install_id, keys["c"], ["old-unit"], "c", 1.0)
-            scenario.request(imports, "apply", plan_id=preview["plan_id"])
             ledger.upsert(install_id, keys["a"], ["first-unit"], "a", time.time())
             ledger.upsert(install_id, keys["e"], [], "e", time.time())
             ledger.put_source(SourceRow(
@@ -821,7 +1164,7 @@ def test_import_restart_distinguishes_completed_failed_unconfirmed_and_unprocess
         assert running["processed"] == 3
 
     with scenario.endpoint() as resumed:
-        job = scenario.request(resumed, "status", job_id=preview["plan_id"])["job"]
+        job = scenario.request(resumed, "status", job_id=plan_id)["job"]
         assert job["state"] == "interrupted", job
         assert (job["added"], job["failed"], job["unconfirmed"], job["unprocessed"]) == (
             1, 1, 3, 1,
@@ -832,7 +1175,7 @@ def test_import_restart_distinguishes_completed_failed_unconfirmed_and_unprocess
         )
         with closing(SyncLedger(scenario.ledger_path)) as ledger:
             ledger.upsert(install_id, keys["c"], ["later-unit"], "c", time.time())
-        assert scenario.request(resumed, "status", job_id=preview["plan_id"])["job"] == job
+        assert scenario.request(resumed, "status", job_id=plan_id)["job"] == job
 
 
 def test_retry_preview_is_limited_to_safe_failures_from_that_batch(scenario):
@@ -841,6 +1184,8 @@ def test_retry_preview_is_limited_to_safe_failures_from_that_batch(scenario):
         first = scenario.preview(imports, types=["session_turn"])
         scenario.request(imports, "apply", plan_id=first["plan_id"])
         grant = scenario.saved_grants[-1]
+        scenario.apply_report = SyncReport(unconfirmed=1)
+        scenario.workers.pop(0)()
         with closing(SyncLedger(scenario.ledger_path)) as ledger:
             outcomes = (
                 ("failed", "retryable"), ("unknown", "unconfirmed"), ("unrelated", "retryable"),
@@ -851,8 +1196,6 @@ def test_retry_preview_is_limited_to_safe_failures_from_that_batch(scenario):
                     grant.target_space, name, op_id=name, grant_id=grant.grant_id,
                     grant_version=grant.version, state=state, last_seen=time.time(),
                 ))
-        scenario.apply_report = SyncReport(unconfirmed=1)
-        scenario.workers.pop(0)()
         stale = scenario.preview(imports, types=["session_turn"])
         scenario.request(imports, "apply", plan_id=stale["plan_id"])
         scenario.apply_error = PlanChanged("test source changed")
