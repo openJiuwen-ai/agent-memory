@@ -335,12 +335,33 @@ def test_overlap_respects_remaining_budget_instead_of_dropping_all():
 
 
 def test_overlap_with_whitespace_only_segment_preserves_exact_slice():
-    """含纯空白被丢弃片段时，下一 chunk 的 start/end 偏移不因截断而错位。"""
-    text = ("A" * 90) + "\n\n" + " \n\n" + ("B" * 5) + "\n\n" + ("C" * 90)
-    chunker = RecursiveChunker(chunk_size_chars=100, overlap_chars=64, min_chunk_chars=10)
-    chunks = chunker.chunk(text, unit_id="u1")
+    """含纯空白被丢弃片段时，overlap 回溯不跨空白缺口，确保 text[start:end] == chunk.text。"""
+    # 场景 1：30+30+20 后紧跟 3 字符纯空白缺口再接 60 字符新片段，剩余预算 40 本可容纳 20，
+    # 但因存在空白缺口必须停止回溯，避免 [60:143] 跨过被丢弃的纯空白。
+    p1 = "A" * 28 + "\n\n"
+    p2 = "B" * 28 + "\n\n"
+    p3 = "C" * 18 + "\n\n"
+    gap = " \n\n"
+    p4 = "D" * 60
+    text_gap_before_next = p1 + p2 + p3 + gap + p4
+    chunker = RecursiveChunker(chunk_size_chars=100, overlap_chars=60, min_chunk_chars=10)
+    chunks = chunker.chunk(text_gap_before_next, unit_id="u1")
 
     assert len(chunks) == 2
-    assert all(len(c.text) <= 100 for c in chunks)
-    assert chunks[1].text == "C" * 90
-    assert text[chunks[1].start:chunks[1].end] == chunks[1].text
+    assert chunks[1].start == len(p1 + p2 + p3 + gap)
+    assert chunks[1].end == len(text_gap_before_next)
+    assert chunks[1].text == p4
+    assert text_gap_before_next[chunks[1].start:chunks[1].end] == chunks[1].text
+
+    # 场景 2：空白缺口在前、尾部仍有与下一片段连续的 20 字符片段，应保留连续重叠并在缺口处停止。
+    q1 = "A" * 38 + "\n\n"
+    q2 = "B" * 18 + "\n\n"
+    q3 = "C" * 18 + "\n\n"
+    q4 = "D" * 45
+    text_gap_mid = q1 + gap + q2 + q3 + q4
+    chunks_mid = chunker.chunk(text_gap_mid, unit_id="u2")
+
+    assert len(chunks_mid) == 2
+    assert chunks_mid[1].text == q2 + q3 + q4
+    assert chunks_mid[1].start < chunks_mid[0].end
+    assert text_gap_mid[chunks_mid[1].start:chunks_mid[1].end] == chunks_mid[1].text
