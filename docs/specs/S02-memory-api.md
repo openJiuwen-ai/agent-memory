@@ -291,7 +291,11 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 
 每张卡有 `host`、`variant`、`status`、`found`、`hooks` 与服务端解析的 `target`。同名实例可带 `label` 区分。已接入且开启钩子的 Codex 还返回 `capture`。状态为 `unscanned`、`missing`、`available`、`unverified`、`connected`、`failed` 或 `disconnected`。`available` 表示已发现可配置的客户端。`connected` 表示上次接入或验证已完成握手并列出记忆读写工具。`unverified` 表示既有安装尚无验证记录。`failed` 卡片的 `issue` 说明失败原因。有 `verify_target` 的记录支持原位验证，共享安装可共用此值，单独断开的 `target` 仍为空。首次接入检查失败时，可使用扫描目标重试接入。扫描、接入和验证可以返回 `busy: true`，页面随后通过 `status` 读取结果。接入和验证核对客户端当前配置目录。断开核对安装记录并清理该记录指向的原目录。目标已失效时返回 `target_changed`。单次扫描、接入和验证均不授予定期扫描权限。
 
-DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web UI。同一配置根下分别接入的两个客户端共用一个来源安装，验证和断开仍使用各自的标识。只接入 Web UI 时可直接导入同根官方会话。历史安装覆盖多个 profile 时仍限制单卡断开，同一共享安装只在一张卡片返回 `import_target`。
+DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web UI。接入归属以规范化配置根和具体 profile 为单位；不同配置根的同名 profile 是不同实例，各有一张卡片。同一配置根下分别接入的两个客户端使用各自的安装，验证和断开使用各自的标识。只接入 Web UI 时可直接导入同根官方会话。旧 `profile=default` 共享记录不再作为具体 profile 的有效归属：仍占用 profile 的活动记录按冲突卡处理，用户须使用现有断开命令清理旧 ID 后分别接入；无残留且已断开的旧记录不占用 profile，也不参与重新接入。
+
+同一 DSH 实例存在活动的旧共享记录、多条 `connected`/`installing` 记录、断开记录仍保留安装条目，或存在多条可复用断开记录时，服务端在当前管理会话已获准读取该实例状态的前提下合并为一张冲突卡并返回 `conflict: true`、`install_ids`，状态为 `failed`，`issue` 为 `host_config_conflict`。此时 `target` 必须为 `null`，不得返回 `verify_target` 或 `import_target`；`install_ids` 只列出该实例的相关安装标识，不含令牌或其他凭据。客户端必须在 `conflict: true` 时隐藏接入、验证、断开和导入操作，提示用户先核对并清理冲突记录；不得从这些标识中自行选择一条继续操作。
+
+再次对已连接的具体 profile DSH 实例执行 `connect` 时复用原安装记录和令牌，并重新执行幂等配置验证与缺失修复；不创建第二条安装，也不轮换已有令牌。活动旧共享记录不执行修复或迁移，返回 `connect_failed:dsh:host_config_conflict`，由用户显式断开后重新接入具体 profile。托管条目被用户修改或归属不明时返回 `connect_failed:dsh:host_config_conflict` 并保留原文件。表单或 CLI 显式传入不同接入参数时不把 `connect` 当作策略修改入口，返回未应用原因并保持现有连接不变。
 
 卡片上的 `import_target` 来自扫描快照或安装记录，供展示进度时关联批次。请求 `options` 时使用所选卡片的 `target`，缺省时使用该卡片的 `import_target`。服务端从同根已发现、已验证且凭据有效的连接中选择来源。若返回 `import_target`，该次导入的预览、确认和批次查询都使用此标识。来源安装的凭据失效时，可从其他有效连接重新获取选项，不继承原安装的授权和账本。请求指定的来源安装已断开或凭据失效时返回 404。预览或确认时若该安装仍有效但共享来源的归属或路径发生变化，返回 409 并要求重新获取选项和预览。
 

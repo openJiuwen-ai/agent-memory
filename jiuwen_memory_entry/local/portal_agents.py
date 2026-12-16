@@ -371,6 +371,8 @@ def run_action(
         if outcome.state == "partial":
             reason = outcome.issue or SCAN_STATE_FAILED
             issues.append(f"{SCAN_STATE_FAILED}:{outcome.host}:{reason}")
+        if outcome.state == "conflict":
+            issues.append(f"connect_failed:{outcome.host}:host_config_conflict")
             continue
         if outcome.state not in {"incomplete", "aborted", "unavailable"}:
             continue

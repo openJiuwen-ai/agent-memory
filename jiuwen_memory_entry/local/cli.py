@@ -19,6 +19,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from copy import copy
 from pathlib import Path
 
 from jiuwen_memory.api import ConflictError, ValidationError
@@ -327,14 +328,63 @@ def _connect_parser(parser: argparse.ArgumentParser) -> None:
 
 
 def _run_connect(args) -> int:
-    from jiuwen_memory_entry.local.install import (
-        InstanceRef,
-        select_installation,
-    )
-
     home = _home(args)
     if not home.service_config.exists():
         return _not_initialized(home)
+    if args.host == "dsh" and args.profile in {"", "default"}:
+        from jiuwen_memory_entry.local.hosts.dsh import profile_names
+        from jiuwen_memory_entry.local.scan import (
+            ProbeResult,
+            _blocking_reason,
+            _installs,
+            load_scan_grant,
+        )
+
+        profiles = profile_names()
+        if not profiles:
+            _err("no connectable DSH profiles found")
+            return 1
+        failed = False
+        for profile in profiles:
+            one = copy(args)
+            one.profile = profile
+            detected = HOSTS["dsh"].instance(
+                profile=profile,
+                edition=args.edition,
+                scope=args.scope,
+                project_root=args.project_root,
+            )
+            result = ProbeResult(
+                host="dsh",
+                instance=detected,
+                evidence=(),
+                memory_roots=(),
+                importable=(),
+                state="found",
+            )
+            reason, install_id, message = _blocking_reason(
+                _installs(home), result, load_scan_grant(home)
+            )
+            if reason in {"ignored", "manual", "disconnected", "conflict"}:
+                _out(_dsh_connect_skipped_text(profile, reason, install_id, message))
+                failed = failed or reason == "conflict"
+                continue
+            failed = _connect_one(one, home, update_scan=False) != 0 or failed
+        return 1 if failed else 0
+    return _connect_one(args, home)
+
+
+def _dsh_connect_skipped_text(
+    profile: str, reason: str, install_id: str, message: str
+) -> str:
+    label = "conflict" if reason == "conflict" else "skipped"
+    install = f" install={install_id}" if install_id else ""
+    return f"{label}: dsh profile={profile}{install} ({message})".strip()
+
+
+def _connect_one(args, home: MemoryHome, *, update_scan: bool = True) -> int:
+    from jiuwen_memory_entry.local.install import InstanceRef, select_installation
+
     if args.hooks is True:
         from jiuwen_memory_entry.local.hosts import CAPABILITIES
 
@@ -369,9 +419,10 @@ def _run_connect(args) -> int:
         scope=args.scope,
         project_root=args.project_root,
         confirm=_connect_confirm(args),
-        restore_scan=True,
+        restore_scan=update_scan,
     )
-    _out(f"{result.state}: install={result.install_id} {result.message}".strip())
+    where = f" profile={args.profile}" if args.host == "dsh" else ""
+    _out(f"{result.state}: install={result.install_id}{where} {result.message}".strip())
     return 0 if result.state == "complete" else 1
 
 
@@ -921,6 +972,8 @@ def _scan_restore_hint(home: MemoryHome, key: str) -> str:
 def _scan_action_text(connection, home: MemoryHome | None = None) -> str:
     """What the user can do about one probed instance's connection state."""
     target = home or resolve_home()
+    if connection.state == "conflict":
+        return f"resolve conflicting installations before connecting ({connection.reason})"
     if connection.state == "connected":
         return "none — already connected"
     if connection.state in {"ignored", "disconnected"}:
@@ -1001,7 +1054,7 @@ def _scan_run(home: MemoryHome, args) -> int:
         connect_results,
         load_scan_grant,
         probe_all,
-        save_scan_grant,
+        update_scan_grant,
     )
 
     grant = load_scan_grant(home)
@@ -1034,12 +1087,33 @@ def _scan_run(home: MemoryHome, args) -> int:
         if persisted != grant.host_homes:
             changes["host_homes"] = persisted
     if changes:
-        grant = change_scan_grant(grant, **changes)
         # 预览只借用内存里的临时授权扫这一次，不回写授权单：`--dry-run --add-dir` /
         # `--depth` 和首次预览的同意都只在本次生效（F17 D16「--dry-run 只列结果，
         # 不改写授权单」）。否则预览过的范围会被默认开启的 auto_connect 后台接入。
-        if not args.dry_run:
-            save_scan_grant(home, grant)
+        if args.dry_run:
+            grant = change_scan_grant(grant, **changes)
+        else:
+            def apply_latest(current):
+                updates = {}
+                if current.extra_dirs != grant.extra_dirs or current.depth != grant.depth:
+                    raise ValidationError(
+                        "scan settings changed while awaiting confirmation; run scan again"
+                    )
+                if args.add_dir or args.remove_dir:
+                    updates["extra_dirs"] = _scan_extra_dirs(
+                        current, args.add_dir, args.remove_dir
+                    )
+                if args.depth is not None:
+                    updates["depth"] = args.depth
+                if "allowed" in changes:
+                    updates["allowed"] = True
+                if "host_homes" in changes:
+                    updates["host_homes"] = {
+                        **current.host_homes, **capture_host_homes()
+                    }
+                return change_scan_grant(current, **updates)
+
+            grant = update_scan_grant(home, apply_latest)
     if args.background:
         apply_host_homes(grant)
     report = probe_all(grant)
@@ -1235,7 +1309,7 @@ def _run_scan(args) -> int:
         change_scan_grant,
         include_instance,
         load_scan_grant,
-        save_scan_grant,
+        update_scan_grant,
     )
 
     home = _home(args)
@@ -1254,12 +1328,15 @@ def _run_scan(args) -> int:
         _out(f"included: {args.key}")
         return 0
     if args.scan_action == "auto-connect":
-        save_scan_grant(home, change_scan_grant(grant, auto_connect=args.state == "on"))
+        update_scan_grant(
+            home, lambda current: change_scan_grant(
+                current, auto_connect=args.state == "on"
+            )
+        )
         _out(f"auto-connect: {args.state}")
         return 0
     if args.scan_action == "revoke":
-        if grant.allowed:
-            save_scan_grant(home, change_scan_grant(grant, allowed=False))
+        update_scan_grant(home, lambda current: change_scan_grant(current, allowed=False))
         _out(
             "scan revoked: no more scanning or auto-connecting; "
             "existing installs and sync grants are unchanged"

@@ -853,6 +853,62 @@ def test_dsh_web_uses_one_import_target_per_home(scenario, monkeypatch):
         assert scenario.request(imports, "options")["types"] == []
 
 
+def test_dsh_import_normalizes_probe_roots_before_comparison(monkeypatch, tmp_path):
+    from jiuwen_memory_entry.local.hosts.dsh import canonical_config_root
+
+    root = tmp_path / "dsh"
+    root.mkdir()
+    root_key = canonical_config_root(str(root))
+    alias = str(root / "missing" / "..")
+    desktop = Installation(
+        "desktop",
+        "dsh",
+        "desktop",
+        Scope(org="local", user="desktop"),
+        "default",
+        state=STATE_CONNECTED,
+        mcp_check="verified",
+        created_at=1,
+        instance=InstanceRef("dsh", root_key, profile="desktop"),
+    )
+    web = replace(
+        desktop,
+        install_id="web",
+        connector_id="web",
+        created_at=2,
+        instance=InstanceRef("dsh", root_key, profile="web"),
+    )
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.portal_catalog._installs",
+        lambda _home: [desktop, web],
+    )
+    probes = [
+        ProbeResult(
+            "dsh",
+            {"config_root": alias, "profile": "desktop"},
+            (),
+            (alias,),
+            ("session_turn",),
+            "found",
+        ),
+        ProbeResult(
+            "dsh",
+            {"config_root": root_key, "profile": "web"},
+            (),
+            (),
+            (),
+            "found",
+        ),
+    ]
+
+    sources = import_sources(web, ScanReport(probes, [], []))
+
+    assert sources.roots == (root_key,)
+    assert sources.dsh_owner(
+        tmp_path / "home", web, lambda _home, _install_id: True
+    ) == "desktop"
+
+
 @pytest.mark.parametrize("saved_profiles", [("desktop",), ("web",), ()])
 def test_dsh_import_options_resolve_live_owner_after_partial_scan(
     scenario, monkeypatch, saved_profiles,

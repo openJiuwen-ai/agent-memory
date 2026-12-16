@@ -250,6 +250,99 @@ def test_connect_does_not_preflight_ambiguous_live_records(tmp_path, monkeypatch
     assert seen == [None], "connect owns instance selection and policy inheritance"
 
 
+def test_connect_dsh_expands_default_to_each_concrete_profile(tmp_path, monkeypatch):
+    home = _initialized(tmp_path)
+    seen = []
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.hosts.dsh.profile_names", lambda: ("desktop", "web")
+    )
+
+    def fake_connect(_home, host, **options):
+        seen.append((host, options["profile"]))
+        return install_module.ConnectResult(
+            f"{host}-{options['profile']}", "complete", options["profile"]
+        )
+
+    monkeypatch.setattr(cli, "connect", fake_connect)
+    args = argparse.Namespace(
+        host="dsh", home=str(home.root), capture=None, project=None, org=None, hooks=None,
+        profile="", edition="", scope="", project_root="", yes=True,
+    )
+
+    assert cli._run_connect(args) == 0
+    assert seen == [("dsh", "desktop"), ("dsh", "web")]
+    assert args.profile == ""
+
+
+def test_connect_dsh_without_profiles_does_not_connect(tmp_path, monkeypatch):
+    home = _initialized(tmp_path)
+    called = []
+    monkeypatch.setattr("jiuwen_memory_entry.local.hosts.dsh.profile_names", lambda: ())
+    monkeypatch.setattr(cli, "connect", lambda *args, **kwargs: called.append(True))
+    args = argparse.Namespace(
+        host="dsh", home=str(home.root), capture=None, project=None, org=None, hooks=None,
+        profile="default", edition="", scope="", project_root="", yes=True,
+    )
+
+    assert cli._run_connect(args) == 1
+    assert called == []
+
+
+@pytest.mark.parametrize("field", ["dismissed", "manual"])
+def test_connect_dsh_default_respects_existing_scan_decisions(tmp_path, monkeypatch, field):
+    home = _initialized(tmp_path)
+    root = tmp_path / "dsh"
+    root.mkdir()
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    key = instance_key("dsh", {"config_root": str(root.resolve()), "profile": "desktop"})
+    save_scan_grant(home, replace(ScanGrant(allowed=True), **{field: (key,)}))
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.hosts.dsh.profile_names", lambda: ("desktop", "web")
+    )
+    seen = []
+
+    def fake_connect(_home, host, **options):
+        seen.append((host, options["profile"]))
+        return install_module.ConnectResult(f"{host}-{options['profile']}", "complete")
+
+    monkeypatch.setattr(cli, "connect", fake_connect)
+    args = argparse.Namespace(
+        host="dsh", home=str(home.root), capture=None, project=None, org=None, hooks=None,
+        profile="default", edition="", scope="", project_root="", yes=True,
+    )
+
+    assert cli._run_connect(args) == 0
+    assert seen == [("dsh", "web")]
+    stored = load_scan_grant(home)
+    assert getattr(stored, field) == (key,)
+    assert stored.included == ()
+
+
+def test_connect_dsh_explicit_profile_clears_existing_scan_decision(tmp_path, monkeypatch):
+    home = _initialized(tmp_path)
+    root = tmp_path / "dsh"
+    root.mkdir()
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    key = instance_key("dsh", {"config_root": str(root.resolve()), "profile": "desktop"})
+    save_scan_grant(home, ScanGrant(allowed=True, dismissed=(key,)))
+    fake_connect, calls = connect_double(
+        home,
+        instance={"config_root": str(root.resolve()), "profile": "desktop"},
+        install_id="dsh-desktop",
+    )
+    monkeypatch.setattr(cli, "connect", fake_connect)
+    args = argparse.Namespace(
+        host="dsh", home=str(home.root), capture=None, project=None, org=None, hooks=None,
+        profile="desktop", edition="", scope="", project_root="", yes=True,
+    )
+
+    assert cli._run_connect(args) == 0
+    assert calls[0][1]["restore_scan"] is True
+    stored = load_scan_grant(home)
+    assert stored.dismissed == ()
+    assert stored.included == (key,)
+
+
 def test_op_show_uses_the_authenticated_service(tmp_path, monkeypatch, capsys):
     home = MemoryHome(tmp_path / "home")
     (home.installs_dir / "other").mkdir(parents=True)
@@ -709,7 +802,7 @@ def test_scan_declined_instance_is_only_skipped_for_this_run(tmp_path, monkeypat
     ], "the confirmed one-run-only semantics leave the instance to background auto-connect"
 
 
-def test_scan_lists_both_profiles_from_one_shared_dsh_install(
+def test_scan_lists_active_shared_dsh_as_conflict_for_both_profiles(
     tmp_path, monkeypatch, capsys
 ):
     home = _initialized(tmp_path)
@@ -749,7 +842,7 @@ def test_scan_lists_both_profiles_from_one_shared_dsh_install(
     output = capsys.readouterr().out
     assert "scan: 2 instance(s) detected, 0 to connect, 2 only listed" in output
     assert output.count("found: dsh ") == 2
-    assert output.count("  connection: connected") == 2
+    assert output.count("  connection: conflict") == 2
     assert output.count(f"  install: {install_id}") == 2
     assert "profile=desktop" in output and "profile=web" in output
     assert connects == []
@@ -915,6 +1008,46 @@ def test_scan_dry_run_lists_without_connecting(tmp_path, monkeypatch, capsys):
     assert "suspected: hermes profile=default config_root=" in output
     assert "  hooks: off by default" in output
     assert connects == [], "a dry run lists only"
+
+
+def test_scan_lists_registered_dsh_status_and_conflicts(tmp_path, monkeypatch, capsys):
+    home = _initialized(tmp_path)
+    root = str(tmp_path / "dsh")
+    instance = {"config_root": root, "profile": "desktop"}
+    result = ProbeResult(
+        host="dsh",
+        instance=instance,
+        evidence=(str(tmp_path / "dsh/profiles/desktop/cordis.patch.yml"),),
+        memory_roots=(root,),
+        importable=("session_turn",),
+        state="found",
+    )
+    _probe(monkeypatch, result)
+    install_module._write_record(
+        home,
+        Installation(
+            "dsh-connected", "dsh", "dsh-connected", Scope(org="local"),
+            "default", state=STATE_CONNECTED, instance=InstanceRef("dsh", **instance),
+        ),
+    )
+
+    assert cli.main(["scan", "run", "--yes", "--dry-run", "--home", str(home.root)]) == 0
+    output = capsys.readouterr().out
+    assert "scan: 1 instance(s) detected, 0 to connect, 1 only listed" in output
+    assert "  connection: connected" in output
+    assert "  action: none — already connected" in output
+
+    install_module._write_record(
+        home,
+        Installation(
+            "dsh-second", "dsh", "dsh-second", Scope(org="local"),
+            "default", state=STATE_CONNECTED, instance=InstanceRef("dsh", **instance),
+        ),
+    )
+    assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 0
+    output = capsys.readouterr().out
+    assert "  connection: conflict" in output
+    assert "dsh-connected, dsh-second" in output
 
 
 def test_scan_run_dry_run_leaves_grant_unchanged(tmp_path, monkeypatch):

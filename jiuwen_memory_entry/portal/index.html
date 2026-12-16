@@ -1130,6 +1130,7 @@ const messages = {
   agentBridgeHandshake: [host => `${host} 的记忆工具未能完成初始化或返回读写工具。请检查接入环境后重试。`, host => `The memory tools for ${host} could not initialize or list the read and write tools. Check the client environment and try again.`],
   agentHostConflict: [host => `${host} 的同名配置已存在或已被修改。请核对后重新接入。`, host => `An entry with the same name already exists or was edited in ${host}. Check it before reconnecting.`],
   agentLegacyHostConflict: [host => `${host} 的旧版记忆配置未记录服务目录，无法确认归属。请先备份配置并核对原服务记录；仅在确认旧连接已废弃且属于当前服务后，补充 JIUWEN_MEMORY_HOME 和解释器绝对路径再重新接入。请保留其他服务的连接和记忆数据。`, host => `The legacy memory entry in ${host} has no service directory, so its ownership cannot be verified. Back up the configuration and check the original service records. Only if this abandoned entry belongs to the current service, add its absolute JIUWEN_MEMORY_HOME and interpreter path, then reconnect. Keep other services' connections and memory data.`],
+  agentConflict: [(host, ids) => `${host} 有多条接入记录或保留了未清理的配置（${ids}）。请核对并清理冲突记录后再接入。`, (host, ids) => `${host} has conflicting installations or retained configuration (${ids}). Review and remove the conflicting records before connecting.`],
   agentWorkerTimeout: ['操作超时。请重新扫描，查看各客户端的当前状态。', 'The operation timed out. Scan again to check each client’s current state.'],
   agentOperatorHomes: ['无法读取本机客户端目录设置。请重新运行 jiuwen-memory portal 并打开新的管理链接。', 'The client directory settings could not be read. Run jiuwen-memory portal again and open the new management link.'],
   agentBridgeConfig: [host => `${host} 当前的客户端配置与这条接入记录不一致。请核对配置，或断开后重新接入。`, host => `The current configuration for ${host} differs from this installation. Check the settings or disconnect and reconnect.`],
@@ -2721,6 +2722,10 @@ function agentCard(client, busy) {
   head.append(sourceIcon(client.host), node('h3', name),
     node('span', msg(agentStatuses[client.status]), 'badge' + tone));
   card.append(head);
+  if (client.conflict) {
+    card.append(node('p', msg('agentConflict', name, (client.install_ids || []).join(', ')), 'agent-issue'));
+    return card;
+  }
   if (client.host === 'workbuddy' && (connected || client.status === 'unverified')) {
     card.append(node('p', msg('agentWorkBuddyAuthorization'), 'agent-note'));
   }

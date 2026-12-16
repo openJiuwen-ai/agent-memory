@@ -36,6 +36,7 @@ from jiuwen_memory_entry.local.scan import (
     ProbeResult,
     ScanGrant,
     ScanIgnoreSnapshot,
+    ScanReport,
     dismiss_instance,
     instance_key,
     load_scan_grant,
@@ -511,7 +512,7 @@ def test_status_checks_access_before_reading_local_state(home, tmp_path):
         portal_agents.portal_action({"action": "connect", "target": "anything", "path": "override"})
 
 
-def test_legacy_shared_dsh_install_cannot_disconnect_a_sibling():
+def test_legacy_shared_dsh_install_is_reported_as_conflict():
     both = Installation(
         "old-dsh",
         "dsh",
@@ -522,13 +523,99 @@ def test_legacy_shared_dsh_install_cannot_disconnect_a_sibling():
         instance=InstanceRef("dsh", "/dsh"),
     )
     cards = [c for c in client_cards({}, [both]) if c["host"] == "dsh"]
-    assert [(c["variant"], c["status"], c["target"], c["verify_target"]) for c in cards] == [
-        ("desktop", "unverified", None, "old-dsh"),
-        ("web", "unverified", None, "old-dsh"),
+    assert [(c["variant"], c["conflict"], c["target"]) for c in cards] == [
+        ("desktop", True, None),
+        ("web", True, None),
+    ]
+    assert all(c["install_ids"] == ["old-dsh"] for c in cards)
+    assert all("verify_target" not in c for c in cards)
+
+
+def test_dsh_conflict_is_one_card_without_an_action_target():
+    root = "/dsh"
+    records = [
+        Installation(
+            install_id=install_id,
+            host="dsh",
+            connector_id=install_id,
+            actor=Scope(org="local", agent=install_id),
+            project="default",
+            state=STATE_CONNECTED,
+            instance=InstanceRef("dsh", root, profile="desktop"),
+        )
+        for install_id in ("dsh-one", "dsh-two")
+    ]
+    snapshot = {
+        "at": 1,
+        "instances": [{
+            "host": "dsh",
+            "instance": {"config_root": root, "profile": "desktop"},
+        }],
+    }
+
+    cards = [card for card in client_cards(snapshot, records) if card["host"] == "dsh"]
+
+    desktop = [card for card in cards if card["variant"] == "desktop"]
+    assert len(desktop) == 1
+    assert desktop[0]["conflict"] is True
+    assert desktop[0]["target"] is None and "verify_target" not in desktop[0]
+    assert set(desktop[0]["install_ids"]) == {"dsh-one", "dsh-two"}
+
+
+def test_dsh_cards_keep_different_config_roots_separate():
+    roots = ("/dsh-a", "/dsh-b")
+    snapshot = {
+        "at": 1,
+        "instances": [
+            {
+                "host": "dsh",
+                "instance": {"config_root": root, "profile": "desktop"},
+            }
+            for root in roots
+        ],
+    }
+
+    desktop = [
+        card for card in client_cards(snapshot, [])
+        if card["host"] == "dsh" and card["variant"] == "desktop"
     ]
 
+    assert len(desktop) == 2
+    assert {card["label"] for card in desktop} == {"dsh-a", "dsh-b"}
+    assert len({card["target"] for card in desktop}) == 2
 
-def test_catalog_hides_legacy_dsh_terminal_without_splitting_its_install():
+
+def test_portal_reports_conflict_when_a_dsh_card_becomes_stale(home, monkeypatch):
+    instance = {"config_root": "/dsh", "profile": "desktop"}
+    for install_id in ("dsh-one", "dsh-two"):
+        _write_record(
+            home,
+            Installation(
+                install_id=install_id,
+                host="dsh",
+                connector_id=install_id,
+                actor=Scope(org="local", agent=install_id),
+                project="default",
+                state=STATE_CONNECTED,
+                instance=InstanceRef("dsh", **instance),
+            ),
+        )
+    result = ProbeResult(
+        host="dsh",
+        instance=instance,
+        evidence=(),
+        memory_roots=(),
+        importable=(),
+        state="found",
+    )
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _grant: ScanReport([result], [], []))
+
+    response = portal_agents.run_action(home, "connect", probe_target("dsh", instance))
+
+    assert response["issues"] == ["connect_failed:dsh:host_config_conflict"]
+
+
+def test_catalog_reports_active_legacy_shared_as_conflict():
     old = Installation(
         "old-dsh", "dsh", "old-dsh", Scope(org="local", agent="dsh"), "default",
         state=STATE_CONNECTED, instance=InstanceRef("dsh", "/dsh"),
@@ -544,11 +631,13 @@ def test_catalog_hides_legacy_dsh_terminal_without_splitting_its_install():
     cards = [c for c in client_cards(snapshot, [old, terminal]) if c["host"] == "dsh"]
 
     assert [(c["variant"], c["status"], c["target"]) for c in cards] == [
-        ("desktop", "unverified", None),
+        ("desktop", "failed", None),
         ("web", "missing", None),
     ]
-    assert cards[0]["verify_target"] == "old-dsh"
-    assert cards[0]["import_target"] == "old-dsh"
+    assert cards[0]["conflict"] is True
+    assert cards[0]["install_ids"] == ["old-dsh"]
+    assert "verify_target" not in cards[0]
+    assert "import_target" not in cards[0]
     assert "import_target" not in cards[1]
 
 
@@ -718,7 +807,7 @@ def test_legacy_record_uses_recorded_config_path_and_does_not_claim_other_roots(
     assert [c["status"] for c in codex] == ["available", "available"]
 
 
-def test_legacy_dsh_single_profile_remains_independent_after_disconnect(tmp_path):
+def test_disconnected_legacy_dsh_does_not_block_available_profiles(tmp_path):
     path = tmp_path / "profiles/desktop/cordis.patch.yml"
     old = Installation("old", "dsh", "old", Scope(org="local"), "default",
                        state=STATE_CONNECTED, entries=[{"path": str(path)}])
@@ -731,4 +820,5 @@ def test_legacy_dsh_single_profile_remains_independent_after_disconnect(tmp_path
         for p in ("desktop", "web")
     ]}
     rows = [c for c in client_cards(snapshot, [removed]) if c["host"] == "dsh"]
-    assert [row["status"] for row in rows] == ["disconnected", "available"]
+    assert [row["status"] for row in rows] == ["available", "available"]
+    assert all(row["target"] for row in rows)

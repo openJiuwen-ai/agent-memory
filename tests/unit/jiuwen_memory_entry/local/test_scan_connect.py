@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -406,7 +407,9 @@ def test_other_instance_of_the_same_host_is_still_a_candidate(home, connect, tmp
     assert connect_results(home, report.results)[0].state == "complete"
 
 
-def test_default_dsh_install_covers_both_scanned_profiles(home, connect, tmp_path):
+def test_active_legacy_shared_dsh_install_is_conflict_for_both_profiles(
+    home, connect, tmp_path
+):
     home_dir = str(tmp_path / "dsh")
     install_id = _record(
         home,
@@ -422,9 +425,155 @@ def test_default_dsh_install_covers_both_scanned_profiles(home, connect, tmp_pat
     assert candidates(home, report, ScanGrant(allowed=True)) == []
     outcomes = connect_results(home, report.results)
 
-    assert [outcome.state for outcome in outcomes] == ["skipped", "skipped"]
-    assert [outcome.install_id for outcome in outcomes] == [install_id, install_id]
+    assert [outcome.state for outcome in outcomes] == ["conflict", "conflict"]
+    assert all(install_id in outcome.message for outcome in outcomes)
     assert connect.calls == []
+
+
+def test_legacy_shared_dsh_installing_record_cannot_resume(home, connect, tmp_path):
+    root = str(tmp_path / "dsh")
+    install_id = _record(
+        home,
+        "dsh",
+        {"config_root": root, "profile": "default"},
+        STATE_INSTALLING,
+    )
+    report = _report(
+        _found("dsh", {"config_root": root, "profile": "desktop"}),
+        _found("dsh", {"config_root": root, "profile": "web"}),
+    )
+
+    assert candidates(home, report, ScanGrant(allowed=True)) == []
+    outcomes = connect_results(home, report.results)
+
+    assert [(item.state, item.install_id) for item in outcomes] == [
+        ("conflict", ""),
+        ("conflict", ""),
+    ]
+    assert all(install_id in item.message for item in outcomes)
+    assert connect.calls == []
+
+
+def test_overlapping_dsh_records_are_reported_without_connecting(home, connect, tmp_path):
+    root = str(tmp_path / "dsh")
+    instance = {"config_root": root, "profile": "desktop"}
+    ids = []
+    for install_id in ("dsh-first", "dsh-second"):
+        install_module._write_record(
+            home,
+            Installation(
+                install_id=install_id,
+                host="dsh",
+                connector_id=install_id,
+                actor=Scope(org="local", agent=install_id),
+                project="default",
+                state=STATE_CONNECTED,
+                instance=InstanceRef("dsh", **instance),
+            ),
+        )
+        ids.append(install_id)
+    report = _report(_found("dsh", instance))
+
+    assert candidates(home, report, ScanGrant(allowed=True)) == []
+    (outcome,) = connect_results(home, report.results, selected=True)
+
+    assert outcome.state == "conflict"
+    assert set(outcome.message.split(": ", 1)[1].split(", ")) == set(ids)
+    assert connect.calls == []
+
+
+def test_dsh_disconnect_retained_entry_cannot_be_reconnected(home, connect, tmp_path):
+    instance = {"config_root": str(tmp_path / "dsh"), "profile": "desktop"}
+    (home.installs_dir / "dsh-record").mkdir(parents=True)
+    install_module._write_record(
+        home,
+        Installation(
+            install_id="dsh-record",
+            host="dsh",
+            connector_id="dsh-record",
+            actor=Scope(org="local", agent="dsh"),
+            project="default",
+            state=STATE_DISCONNECTED,
+            instance=InstanceRef("dsh", **instance),
+            entries=[{"path": str(tmp_path / "dsh/profiles/desktop/cordis.patch.yml")}],
+        ),
+    )
+
+    (outcome,) = connect_results(
+        home, _report(_found("dsh", instance)).results, selected=True
+    )
+
+    assert outcome.state == "conflict"
+    assert connect.calls == []
+
+
+def test_selected_dsh_reconnect_clears_dismissed_after_success(home, monkeypatch, tmp_path):
+    instance = {"config_root": str(tmp_path / "dsh"), "profile": "desktop"}
+    install_id = _record(home, "dsh", instance, STATE_DISCONNECTED)
+    dismiss_instance(home, "dsh", instance)
+    key = instance_key("dsh", instance)
+    assert load_scan_grant(home).dismissed == (key,)
+    fake_connect, calls = connect_double(
+        home, instance=instance, install_id=install_id, require_snapshot=True
+    )
+    monkeypatch.setattr(install_module, "connect", fake_connect)
+
+    (outcome,) = connect_results(
+        home, _report(_found("dsh", instance)).results, selected=True
+    )
+
+    assert outcome.state == "complete"
+    assert calls[0][1]["reconnect_id"] == install_id
+    assert calls[0][1]["restore_scan"] is True
+    stored = load_scan_grant(home)
+    assert stored.dismissed == ()
+    assert stored.included == (key,)
+
+
+def test_dsh_path_alias_matches_recorded_instance(tmp_path):
+    from jiuwen_memory_entry.local.install import install_instance_ref
+
+    if os.name == "nt":
+        pytest.skip("symlink creation is privilege-dependent on Windows")
+    real = tmp_path / "real-dsh"
+    real.mkdir()
+    alias = tmp_path / "alias-dsh"
+    alias.symlink_to(real, target_is_directory=True)
+    recorded = Installation(
+        "dsh-record",
+        "dsh",
+        "dsh-record",
+        Scope(org="local"),
+        "default",
+        instance=InstanceRef("dsh", str(real), profile="desktop"),
+    )
+    assert install_instance_ref(recorded).config_root == str(real.resolve())
+    assert instance_key("dsh", {"config_root": str(alias), "profile": "desktop"}) == (
+        instance_key("dsh", {"config_root": str(real), "profile": "desktop"})
+    )
+
+
+def test_legacy_dsh_scan_key_uses_the_normalized_instance(home, tmp_path):
+    if os.name == "nt":
+        pytest.skip("symlink creation is privilege-dependent on Windows")
+    real = tmp_path / "real-dsh"
+    real.mkdir()
+    alias = tmp_path / "alias-dsh"
+    alias.symlink_to(real, target_is_directory=True)
+    canonical = instance_key("dsh", {"config_root": str(real), "profile": "desktop"})
+    legacy = f"dsh|{alias}|desktop|||"
+    data = ScanGrant(allowed=True).as_dict()
+    data["dismissed"] = [legacy]
+    (home.root / "scan.json").write_text(json.dumps(data), encoding="utf-8")
+
+    result = _found("dsh", {"config_root": str(real), "profile": "desktop"})
+    assert candidates(home, _report(result), load_scan_grant(home)) == []
+    assert load_scan_grant(home).dismissed == (canonical,)
+
+    assert include_instance(home, legacy)
+    stored = load_scan_grant(home)
+    assert stored.dismissed == ()
+    assert stored.included == (canonical,)
 
 
 def test_other_edition_of_the_same_host_is_still_a_candidate(home, connect, tmp_path):
@@ -528,6 +677,112 @@ def test_background_instance_lock_contention_does_not_count_as_a_failure(
     (outcome,) = connect_results(home, [result], selected=True)
     assert outcome.state == "incomplete"
     assert connect.calls == []
+
+
+def test_dsh_outcome_lock_contention_is_reported_as_partial(
+    home, monkeypatch, tmp_path
+):
+    instance = {"config_root": str(tmp_path / "dsh"), "profile": "desktop"}
+    fake_connect, _calls = connect_double(home, instance=instance)
+    monkeypatch.setattr(install_module, "connect", fake_connect)
+    acquisitions = 0
+
+    @contextmanager
+    def lock_after_connect(_home, _key):
+        nonlocal acquisitions
+        acquisitions += 1
+        if acquisitions == 2:
+            raise ConflictError("client is already being updated")
+        yield
+
+    monkeypatch.setattr("jiuwen_memory_entry.local.scan.instance_lock", lock_after_connect)
+
+    (outcome,) = connect_results(home, [_found("dsh", instance)])
+
+    assert outcome.state == "partial"
+    assert outcome.issue == "scan_runtime_save_failed"
+    assert "another operation is updating this client" in outcome.message
+    assert load_scan_grant(home).pending_sync == ()
+
+
+def test_background_dsh_installing_failure_counts_until_manual(
+    home, monkeypatch, tmp_path
+):
+    instance = {"config_root": str(tmp_path / "dsh"), "profile": "desktop"}
+    key = instance_key("dsh", instance)
+    install_id = "dsh-failing"
+    calls = []
+
+    def failing_connect(_home, host, **_options):
+        calls.append(host)
+        install = install_module._load_install(home, install_id)
+        if install is None:
+            install_module._write_record(
+                home,
+                Installation(
+                    install_id=install_id,
+                    host="dsh",
+                    connector_id=install_id,
+                    actor=Scope(org="local", agent=install_id),
+                    project="default",
+                    state=STATE_INSTALLING,
+                    instance=InstanceRef("dsh", **instance),
+                ),
+            )
+        return install_module.ConnectResult(
+            install_id, "incomplete", message="invalid patch"
+        )
+
+    monkeypatch.setattr(install_module, "connect", failing_connect)
+    report = [_found("dsh", instance)]
+
+    connect_results(home, report, background=True)
+    assert load_scan_grant(home).failures == {key: 1}
+    connect_results(home, report, background=True)
+    assert load_scan_grant(home).failures == {key: 2}
+    connect_results(home, report, background=True)
+    stored = load_scan_grant(home)
+    assert stored.failures == {}
+    assert stored.manual == (key,)
+
+    (outcome,) = connect_results(home, report, background=True)
+    assert outcome.state == "dismissed"
+    assert calls == ["dsh", "dsh", "dsh"]
+
+
+def test_background_dsh_failure_does_not_count_another_installing_install(
+    home, monkeypatch, tmp_path
+):
+    instance = {"config_root": str(tmp_path / "dsh"), "profile": "desktop"}
+    key = instance_key("dsh", instance)
+    install_module._write_record(
+        home,
+        Installation(
+            install_id="dsh-other",
+            host="dsh",
+            connector_id="dsh-other",
+            actor=Scope(org="local", agent="dsh-other"),
+            project="default",
+            state=STATE_INSTALLING,
+            instance=InstanceRef("dsh", **instance),
+        ),
+    )
+    monkeypatch.setattr(
+        install_module,
+        "connect",
+        lambda *_args, **_kwargs: install_module.ConnectResult(
+            "dsh-attempt", "incomplete", message="invalid patch"
+        ),
+    )
+
+    (outcome,) = connect_results(
+        home, [_found("dsh", instance)], background=True
+    )
+
+    assert outcome.state == "incomplete"
+    stored = load_scan_grant(home)
+    assert stored.failures == {}
+    assert key not in stored.manual
 
 
 def test_interactive_failure_is_not_counted(home, connect, tmp_path):
