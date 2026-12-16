@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-15 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -296,6 +296,12 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 卡片上的 `import_target` 来自扫描快照或安装记录，供展示进度时关联批次。请求 `options` 时使用所选卡片的 `target`，缺省时使用该卡片的 `import_target`。服务端从同根已发现、已验证且凭据有效的连接中选择来源。若返回 `import_target`，该次导入的预览、确认和批次查询都使用此标识。来源安装的凭据失效时，可从其他有效连接重新获取选项，不继承原安装的授权和账本。请求指定的来源安装已断开或凭据失效时返回 404。预览或确认时若该安装仍有效但共享来源的归属或路径发生变化，返回 409 并要求重新获取选项和预览。
 
 接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。同名宿主配置已被占用或编辑时返回 `connect_failed:<host>:host_config_conflict`。
+
+Codex 与 Hermes 的同名标准 Local MCP 配置若指向当前服务目录，且引用的旧安装目录已不存在，
+重新接入可将其替换为本次安装的桥接配置。仅认可生成的宿主安装 ID、标准启动参数和环境字段；
+保留其他服务目录、仍有安装目录及自定义配置的冲突行为。恢复不扩大断开或回滚的归属范围。
+恢复共享 Skill 时，仅将本次恢复确认失效的旧安装归属替换为当前安装；原有内容摘要校验、
+其他安装归属与每层失败恢复保持有效，避免断开最后一个有效安装后仍因失效归属保留 Skill。
 
 #### 任务记忆
 

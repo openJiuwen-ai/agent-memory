@@ -187,6 +187,10 @@ class MemorySkillWriter:
                 install_ids = [
                     str(item) for item in manifest.get("install_ids", []) if str(item)
                 ]
+                if install.orphaned_local_install(install.previous_install_id):
+                    install_ids = [
+                        item for item in install_ids if item != install.previous_install_id
+                    ]
                 if install.install_id not in install_ids:
                     install_ids.append(install.install_id)
                 manifest_dirs = tuple(
