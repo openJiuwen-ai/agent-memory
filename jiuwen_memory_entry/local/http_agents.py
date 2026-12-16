@@ -26,6 +26,7 @@ from jiuwen_memory_entry.local.install import (
     _install_dir,
     _load_install,
     _update_record,
+    complete_connect_result,
     covered_instances,
     finish_disconnect,
     host_directory_matches,
@@ -35,7 +36,11 @@ from jiuwen_memory_entry.local.install import (
 )
 from jiuwen_memory_entry.local.locks import acquire_file_lock, private_directory, release_file_lock
 from jiuwen_memory_entry.local.mcp_check import VERIFIED, BridgeCheckError
-from jiuwen_memory_entry.local.scan import _installs
+from jiuwen_memory_entry.local.scan import (
+    ScanIgnoreSnapshot,
+    _installs,
+    scan_ignore_snapshot,
+)
 
 MCP_ROUTE = "/portal/agent-mcp/"
 
@@ -127,18 +132,33 @@ class HttpAgentTarget:
         result,
         *,
         preserve_modified_skill: bool = False,
+        restore_scan: bool = False,
+        ignored_before: ScanIgnoreSnapshot | None = None,
     ) -> ConnectResult:
         """Connect to this HTTP runtime while the scanner holds the instance lock."""
         ref = InstanceRef(result.host, **result.instance)
         if not host_directory_matches(ref):
             return ConnectResult("", "unavailable", issue="target_changed")
         return self._connect_locked(
-            home, ref, preserve_modified_skill=preserve_modified_skill
+            home,
+            ref,
+            preserve_modified_skill=preserve_modified_skill,
+            restore_scan=restore_scan,
+            ignored_before=ignored_before,
         )
 
     def _connect_locked(
-        self, home, ref, *, preserve_modified_skill: bool = False
+        self,
+        home,
+        ref,
+        *,
+        preserve_modified_skill: bool = False,
+        restore_scan: bool = False,
+        ignored_before: ScanIgnoreSnapshot | None = None,
     ):
+        ignored_snapshot = ignored_before if restore_scan else None
+        if restore_scan and ignored_snapshot is None:
+            ignored_snapshot = scan_ignore_snapshot(home)
         previous = max(
             (record for record in _installs(home)
              if record.state == STATE_DISCONNECTED and covered_instances(record) == (ref,)),
@@ -151,7 +171,11 @@ class HttpAgentTarget:
             reconnect_id=previous.install_id if previous else "",
         )
         if install.state == STATE_CONNECTED:
-            return ConnectResult(install.install_id, "complete")
+            return complete_connect_result(
+                home,
+                install,
+                ignored_before=ignored_snapshot,
+            )
         if install.hooks:
             install = _update_record(home, install, hooks=False)
         token = issue_token()
@@ -172,7 +196,7 @@ class HttpAgentTarget:
             )
             entries = host_written.entries
             preserved_skill = host_written.preserved_modified_skill
-            _update_record(
+            install = _update_record(
                 home, install, state=STATE_CONNECTED, mcp_check=VERIFIED,
                 entries=[_entry_record(entry) for entry in entries],
             )
@@ -209,9 +233,10 @@ class HttpAgentTarget:
                     tokens.revoke(install.install_id)
             finally:
                 tokens.close()
-        return ConnectResult(
-            install.install_id,
-            "complete",
+        return complete_connect_result(
+            home,
+            install,
+            ignored_before=ignored_snapshot,
             preserved_modified_skill=preserved_skill,
         )
 

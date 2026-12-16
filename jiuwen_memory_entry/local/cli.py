@@ -369,6 +369,7 @@ def _run_connect(args) -> int:
         scope=args.scope,
         project_root=args.project_root,
         confirm=_connect_confirm(args),
+        restore_scan=True,
     )
     _out(f"{result.state}: install={result.install_id} {result.message}".strip())
     return 0 if result.state == "complete" else 1
@@ -1093,7 +1094,7 @@ def _scan_run(home: MemoryHome, args) -> int:
         if outcome.message:
             text += f" ({outcome.message})"
         _out(text)
-        failed = failed or outcome.state in {"incomplete", "aborted"}
+        failed = failed or outcome.state in {"incomplete", "aborted", "partial"}
     if not args.background:
         failed = not _scan_sync_prompts(home, chosen, outcomes) or failed
     _scan_notes(report)
@@ -1107,12 +1108,17 @@ def _scan_sync_prompts(home: MemoryHome, chosen, outcomes) -> bool:
     and the grant flow shows what would be read and where it goes. Sessions are
     left out by default, as in ``sync grant``.
     """
-    from jiuwen_memory_entry.local.scan import instance_key
+    from jiuwen_memory_entry.local.scan import (
+        SCAN_RUNTIME_SAVE_FAILED,
+        instance_key,
+    )
 
     by_key = {instance_key(result.host, result.instance): result for result in chosen}
     granted = True
     for outcome in outcomes:
-        if outcome.state != "complete":
+        if outcome.state != "complete" and not (
+            outcome.state == "partial" and outcome.issue == SCAN_RUNTIME_SAVE_FAILED
+        ):
             continue
         result = by_key.get(outcome.key)
         if result is None:

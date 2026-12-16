@@ -29,6 +29,8 @@ from jiuwen_memory_entry.local.install import (
 )
 from jiuwen_memory_entry.local.scan import (
     MANUAL_AFTER_FAILURES,
+    SCAN_IGNORE_RESTORE_FAILED,
+    SCAN_RUNTIME_SAVE_FAILED,
     ConnectOutcome,
     ProbeResult,
     ScanGrant,
@@ -42,8 +44,11 @@ from jiuwen_memory_entry.local.scan import (
     instance_key,
     load_scan_grant,
     resolve_pending_sync,
+    restore_after_connect,
     save_scan_grant,
+    scan_ignore_snapshot,
 )
+from tests.unit.jiuwen_memory_entry.local.fixtures import connect_double
 
 pytestmark = pytest.mark.unit
 
@@ -747,6 +752,302 @@ def test_revoked_grant_connects_nothing(tmp_path, home, monkeypatch):
 
     assert outcome.state == "skipped"
     assert fake.calls == []
+
+
+def test_explicit_connect_restores_only_the_selected_instance(home, monkeypatch, tmp_path):
+    root = str(tmp_path / "hermes")
+    one = {"config_root": root, "profile": "one"}
+    other = {"config_root": root, "profile": "other"}
+    one_key, other_key = instance_key("hermes", one), instance_key("hermes", other)
+    save_scan_grant(
+        home,
+        replace(ScanGrant(allowed=True), dismissed=(one_key, other_key)),
+    )
+    fake_connect, calls = connect_double(home, instance=one, require_snapshot=True)
+    monkeypatch.setattr(install_module, "connect", fake_connect)
+
+    (outcome,) = connect_results(home, [_found("hermes", one)], selected=True)
+
+    assert outcome.state == "complete"
+    assert calls[0][1]["restore_scan"] is True
+    grant = load_scan_grant(home)
+    assert grant.dismissed == (other_key,), (
+        "only the instance the user explicitly connected is restored"
+    )
+    assert grant.included == (one_key,), "the explicit connect is the remembered decision"
+
+
+def test_explicit_connect_uses_the_normalized_install_record(home, monkeypatch, tmp_path):
+    root = tmp_path / "hermes"
+    canonical = {"config_root": str(root.resolve()), "profile": "one"}
+    requested = {"config_root": str(root / "sub" / ".."), "profile": "one"}
+    key = instance_key("hermes", canonical)
+    assert instance_key("hermes", requested) != key, "the request is not normalized"
+    save_scan_grant(home, replace(ScanGrant(allowed=True), dismissed=(key,)))
+    fake_connect, _calls = connect_double(home, instance=canonical, require_snapshot=True)
+    monkeypatch.setattr(install_module, "connect", fake_connect)
+
+    (outcome,) = connect_results(home, [_found("hermes", requested)], selected=True)
+
+    assert outcome.state == "complete"
+    grant = load_scan_grant(home)
+    assert grant.dismissed == (), "the normalized install record, not the request, is used"
+    assert grant.included == (key,)
+
+
+def test_explicit_connect_skips_a_connected_instance_with_stale_dismissal(
+    home, connect, tmp_path
+):
+    instance = {"config_root": str(tmp_path / "hermes"), "profile": "one"}
+    key = instance_key("hermes", instance)
+    _record(home, "hermes", instance, STATE_CONNECTED)
+    save_scan_grant(home, replace(ScanGrant(allowed=True), dismissed=(key,)))
+
+    (outcome,) = connect_results(home, [_found("hermes", instance)], selected=True)
+
+    assert outcome.state == "skipped"
+    assert connect.calls == [], "an already connected instance is reused, not installed again"
+    grant = load_scan_grant(home)
+    assert grant.dismissed == ()
+    assert grant.included == (key,)
+
+
+def test_explicit_connect_clears_manual_state(home, monkeypatch, tmp_path):
+    instance = {"config_root": str(tmp_path / "hermes"), "profile": "one"}
+    key = instance_key("hermes", instance)
+    save_scan_grant(home, replace(ScanGrant(allowed=True), manual=(key,)))
+    fake_connect, _calls = connect_double(home, instance=instance, require_snapshot=True)
+    monkeypatch.setattr(install_module, "connect", fake_connect)
+
+    (outcome,) = connect_results(home, [_found("hermes", instance)], selected=True)
+
+    assert outcome.state == "complete"
+    grant = load_scan_grant(home)
+    assert grant.manual == (), "a successful explicit connect leaves needs-manual-action"
+    assert grant.included == (key,)
+
+
+def test_restore_after_connect_covers_every_profile_of_a_shared_install(home, monkeypatch):
+    root = "/homes/me/.dsh"
+    install = Installation(
+        install_id="dsh-1",
+        host="dsh",
+        connector_id="dsh-1",
+        actor=Scope(org="local", agent="dsh-1"),
+        project="default",
+        state=STATE_CONNECTED,
+        instance=InstanceRef("dsh", root),
+    )
+    desktop = instance_key("dsh", {"config_root": root, "profile": "desktop"})
+    web = instance_key("dsh", {"config_root": root, "profile": "web"})
+    other = instance_key("hermes", {"config_root": root, "profile": "one"})
+    save_scan_grant(
+        home,
+        replace(ScanGrant(allowed=True), dismissed=(desktop, web, other)),
+    )
+    ignored_before = scan_ignore_snapshot(home)
+    saves = []
+    original = scan_module.save_scan_grant
+
+    def counting_save(state_home, grant):
+        saves.append(grant.version)
+        original(state_home, grant)
+
+    monkeypatch.setattr(scan_module, "save_scan_grant", counting_save)
+
+    restore_after_connect(
+        home,
+        install,
+        ignored_before=ignored_before,
+    )
+
+    assert len(saves) == 1, "one grant update covers every covered profile"
+    grant = load_scan_grant(home)
+    assert set(grant.dismissed) == {other}
+    assert set(grant.included) == {desktop, web}
+
+
+def test_restore_after_connect_keeps_ignores_added_after_the_snapshot(home):
+    root = str(home.root / "hermes")
+    one = {"config_root": root, "profile": "one"}
+    two = {"config_root": root, "profile": "two"}
+    one_key, two_key = instance_key("hermes", one), instance_key("hermes", two)
+    install = Installation(
+        install_id="hermes-1",
+        host="hermes",
+        connector_id="hermes-1",
+        actor=Scope(org="local", agent="hermes-1"),
+        project="default",
+        state=STATE_CONNECTED,
+        instance=InstanceRef("hermes", root, profile="one"),
+    )
+    save_scan_grant(home, replace(ScanGrant(allowed=True), dismissed=(one_key,)))
+    ignored_before = scan_ignore_snapshot(home)
+    dismiss_instance(home, "hermes", two)
+
+    restore_after_connect(
+        home,
+        install,
+        ignored_before=ignored_before,
+    )
+
+    grant = load_scan_grant(home)
+    assert grant.dismissed == (two_key,)
+    assert one_key in grant.included
+    assert two_key not in grant.included
+
+
+@pytest.mark.parametrize("state", ["incomplete", "aborted"])
+def test_explicit_connect_failure_keeps_the_dismissal(home, connect, tmp_path, state):
+    work = {"config_root": str(tmp_path / "hermes"), "profile": "work"}
+    key = instance_key("hermes", work)
+    save_scan_grant(home, replace(ScanGrant(allowed=True), dismissed=(key,)))
+    connect.script = [state]
+
+    (outcome,) = connect_results(home, [_found("hermes", work)], selected=True)
+
+    assert outcome.state == state
+    grant = load_scan_grant(home)
+    assert grant.dismissed == (key,), "a failed or cancelled connect does not clear the dismissal"
+    assert grant.included == ()
+
+
+@pytest.mark.parametrize("state", ["complete", "partial"])
+def test_scan_state_write_failure_keeps_the_connect_result(
+    home, connect, monkeypatch, tmp_path, state
+):
+    work = {"config_root": str(tmp_path / "hermes"), "profile": "work"}
+    connect.script = [state]
+
+    def fail(*_args, **_kwargs):
+        raise OSError("unwritable")
+
+    monkeypatch.setattr("jiuwen_memory_entry.local.scan.save_scan_grant", fail)
+
+    outcomes = connect_results(home, [_found("hermes", work)], selected=True)
+
+    assert len(outcomes) == 1
+    outcome = outcomes[0]
+    assert outcome.install_id == "hermes-1", "the completed host connection is preserved"
+    assert outcome.state == "partial", "a failed scan-state write is a partial failure"
+    assert outcome.issue == SCAN_RUNTIME_SAVE_FAILED
+    assert "scan state could not be saved" in outcome.message
+    assert "unwritable" in outcome.message
+
+
+def test_connected_instance_restore_failure_preserves_install_id(
+    home, connect, monkeypatch, tmp_path
+):
+    instance = {"config_root": str(tmp_path / "hermes"), "profile": "one"}
+    key = instance_key("hermes", instance)
+    install_id = _record(home, "hermes", instance, STATE_CONNECTED)
+    save_scan_grant(home, replace(ScanGrant(allowed=True), dismissed=(key,)))
+
+    def fail(*_args, **_kwargs):
+        raise OSError("unwritable")
+
+    monkeypatch.setattr(scan_module, "save_scan_grant", fail)
+
+    (outcome,) = connect_results(home, [_found("hermes", instance)], selected=True)
+
+    assert connect.calls == []
+    assert outcome.state == "partial"
+    assert outcome.install_id == install_id
+    assert outcome.issue == SCAN_IGNORE_RESTORE_FAILED
+    assert "OSError" in outcome.message
+    assert "unwritable" in outcome.message
+    assert load_scan_grant(home).dismissed == (key,)
+
+
+def test_background_connect_does_not_restore_scan_state(home, connect, tmp_path):
+    instance = {"config_root": str(tmp_path / "codex")}
+
+    (outcome,) = connect_results(home, [_found("codex", instance)], background=True)
+
+    assert outcome.state == "complete"
+    assert connect.calls[0][1]["restore_scan"] is False
+
+
+def test_disconnect_landing_during_explicit_connect_wins(home, monkeypatch, tmp_path):
+    codex = {"config_root": str(tmp_path / "codex")}
+    undone = []
+
+    def during(host, _options):
+        dismiss_instance(home, host, codex)
+
+    fake_connect, _calls = connect_double(
+        home, instance=codex, install_id="codex-1", during=during, require_snapshot=True
+    )
+
+    def disconnect(_home, install_id):
+        undone.append(install_id)
+        return []
+
+    monkeypatch.setattr(install_module, "connect", fake_connect)
+    monkeypatch.setattr(install_module, "disconnect", disconnect)
+
+    (outcome,) = connect_results(home, [_found("codex", codex)], selected=True)
+
+    assert undone == ["codex-1"], "a disconnect that lands during the connect still wins"
+    assert outcome.state == "dismissed"
+
+
+def test_partial_connect_still_undoes_a_new_disconnect(home, monkeypatch, tmp_path):
+    codex = {"config_root": str(tmp_path / "codex")}
+    undone = []
+
+    def connect_partial(_home, host, **options):
+        assert options.get("ignored_before") is not None
+        dismiss_instance(home, host, codex)
+        return install_module.ConnectResult(
+            "codex-1",
+            "partial",
+            message="scan state restore failed",
+            issue=SCAN_IGNORE_RESTORE_FAILED,
+        )
+
+    def disconnect(_home, install_id):
+        undone.append(install_id)
+        return []
+
+    monkeypatch.setattr(install_module, "connect", connect_partial)
+    monkeypatch.setattr(install_module, "disconnect", disconnect)
+
+    (outcome,) = connect_results(home, [_found("codex", codex)], selected=True)
+
+    assert undone == ["codex-1"], "a dismiss during a partial connect is still honored"
+    assert outcome.state == "dismissed"
+
+
+def test_partial_connect_keeps_a_preexisting_dismissed_connection(
+    home, monkeypatch, tmp_path
+):
+    codex = {"config_root": str(tmp_path / "codex")}
+    key = instance_key("codex", codex)
+    save_scan_grant(home, replace(load_scan_grant(home), dismissed=(key,)))
+    undone = []
+
+    def connect_partial(_home, _host, **_options):
+        return install_module.ConnectResult(
+            "codex-1",
+            "partial",
+            message="scan state restore failed",
+            issue=SCAN_IGNORE_RESTORE_FAILED,
+        )
+
+    def disconnect(_home, install_id):
+        undone.append(install_id)
+        return []
+
+    monkeypatch.setattr(install_module, "connect", connect_partial)
+    monkeypatch.setattr(install_module, "disconnect", disconnect)
+
+    (outcome,) = connect_results(home, [_found("codex", codex)], selected=True)
+
+    assert undone == [], "a partial connect does not roll back its completed host connection"
+    assert outcome.state == "partial"
+    assert outcome.issue == SCAN_IGNORE_RESTORE_FAILED
+    assert load_scan_grant(home).dismissed == (key,)
 
 
 def test_disconnect_dismisses_the_instance(tmp_path, home):
