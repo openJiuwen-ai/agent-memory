@@ -6,7 +6,7 @@
 | --- | --- |
 | 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-11 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
@@ -416,6 +416,22 @@ Swarm 的安装策略由插件开关控制。接入时省略 `--capture` 或传�
   capture 与宿主记忆同步在入账前用 `strip_context_blocks` 剥除完整标记块、未闭合块（至文本末尾）与
   孤立闭标记，宿主原样记下的注入内容不会被写回或导入（F17 D16 第 7 节）。三个内置适配器
   （Codex、Hermes、DSH）各自定义同名常量，一致性由单测核对。
+
+### 本机宿主同步的预览与并发
+
+- `POST /local/sync` 的 `dry_run=true` 仅在已授权来源范围内读取并生成冻结计划，
+  不创建或修改持久同步账本，不因安装同步锁或目标空间写锁被占用而拒绝预览。
+- 实际同步、`POST /local/sync/recover`、`POST /local/sync/resolve`、
+  `POST /local/sync/mirror` 和 `POST /local/sync/revoke` 保留写入互斥。
+  同步锁忙返回 HTTP 409，`error` 说明已有同步操作；不归类为 HTTP 500。
+  镜像新增与删除的锁忙响应同时保留 `conflict: true`。
+- 锁忙的同步请求保留原计划供后续重试；重试仍须核对授权版本及来源内容，
+  计划变化时要求重新预览，不能直接应用旧预览。
+
+- CLI 实际同步、定时同步写入及 `sync recheck` 的 HTTP 等待时间为 120 秒；
+  预览和状态查询沿用 10 秒默认值。该值是客户端网络等待时间，不是服务端任务截止时间。
+  等待超时不取消已开始的处理，也不代表没有写入；客户端应明确提示并引导先查看状态，
+  不因单次请求超时自动重发同一写入。
 
 ## Adapter 接入契约
 

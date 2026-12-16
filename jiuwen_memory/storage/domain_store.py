@@ -96,7 +96,7 @@ class DomainStore(ABC):
     def publish_profile(
         self, scope: Scope, text: str, previous_text: str | None, *,
         document: str | None = None, access: StorageAccessContext | None = None,
-        verify_inputs: Callable[[], None] | None = None,
+        verify_inputs: Callable[[], list[MemoryUnit] | None] | None = None,
     ) -> bool:
         raise UnsupportedStorageCapabilityError(self.profile_unavailable_reason)
 

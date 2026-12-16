@@ -1,6 +1,6 @@
 # Security 安全功能使用指南
 
-最近一次修订日期：2026-11-12
+最近一次修订日期：2026-11-25
 
 适用版本：面向 0.2.2 的安全能力，当前以包含 PR #406 的 `mem2.0` 代码为准。
 
@@ -1101,12 +1101,51 @@ HTTP 客户端逐请求发送自己的 Bearer，不回退到服务进程的客�
 `allow` 是直接写入豁免，内容可以进入普通索引和响应。`redact` 把敏感片段替换为
 `[JW-PRIVATE:随机标识]`，片段独立加密保存；普通召回使用脱敏版本。`reveal=true`
 表示允许经人的验证和资源授权后还原，并不免除认证；设为 false 时，相应片段在人的
-查看结果中也保留占位符。未配置人机认证器时仍可脱敏写入和检索，不能查看原文。
+查看结果中也保留占位符。未配置人机认证器时仍可脱敏写入和检索，不能通过人类查看入口取得原文。
 
 可信规约、分类、抽取、摘要及去重可以使用本次输入原文；最终 MemoryUnit 在生成
 持久化索引前保护，原始消息落盘也使用保护副本。此能力不隔离处理插件、LLM、
 Embedder 及其外部服务对本次原文的访问。当前支持内联 TEXT/CODE；旧明文语料需先
-受控迁移，文档模式、URI、资产和文件监听组合暂不支持。
+受控迁移，URI 和原模态资产暂不支持。
+
+同时启用 `globals.write_document: true` 和 `globals.privacy_enabled: true` 时，使用
+local Markdown 和 SQLite shadow。个人与团队文本的新增、批量新增、文本摄入及受控
+编辑按分级规则落盘。更新和 Dreaming 改写已受保护的块时仍执行脱敏，普通读取和
+召回返回已提交的脱敏内容。需要原文时使用本节的用户访问控制。
+
+文档模式还保护视频转写、字幕及摘要文字、经验条目、技能文件、Dreaming 长期摘要和用户画像。
+原始媒体文件不会被改写。启用 `watch_document` 后，外部编辑 USER.md、MEMORY.md、
+日记和已有的经验条目时，监听器在更新索引前重新脱敏。外部保存与同步之间存在明文窗口。
+需要在首次落盘前保护内容时，请使用 `add` 或 `edit_md_file`。
+
+首次受控新增、覆盖或编辑既有普通文本文件时，
+服务在文件块与索引中的记忆能唯一匹配的情况下转换该文件。遇到冲突时保留旧文档，
+需先核对索引和文件。删除和空间删除会清理已删除记忆的私有引用。
+
+#### Agent 授权读取
+
+普通 `get`、`search`、`read_md_file` 不自动还原。可信 Python 宿主装配
+`assemble_server_runtime(agent_read_policy=...)` 后，可用 `read_agent_original` 读取
+当前记忆正文，用 `read_agent_summary` 读取个人摘要，用 `read_agent_skill` 读取已发布技能。
+读取技能和摘要前，调用 `get_agent_artifact(context, kind, name, security=security)`
+取得脱敏内容和当前文件修订。`kind` 对应 `skill` 或 `summary`。用于登录或模型认证的
+专用片段在派生摘要中同样保持隐藏。
+回调应根据认证主体及实际目标范围查询授权，默认返回空集合。不得把回调或解密接口注册成
+模型工具。每次读取均需传入当前版本、认证上下文及授权等级，调用方不得记录返回原文。
+
+```python
+unit = runtime.api.get(unit_id, scope, security=security)
+text = runtime.api.read_agent_original(
+    unit.id, unit.scope,
+    revision=unit.system_metadata["privacy_revision"],
+    levels=frozenset({"S2"}), security=security,
+)
+```
+
+仅授权 S2 时，密码等 S3 片段仍为占位符。只需登录或推理鉴权时，可保持原文读取关闭。
+可信宿主按目标绑定凭据，经用户当次确认后，通过 `use_credential` 的一次性票据在
+执行时使用。此入口不返回明文，不将凭据放入模型消息。WorkSwarm 的配置方法见
+[memoryVault 设置](../../../jiuwen_memory_adapter/jiuwenswarm/README.md#swarm-workcode-敏感记忆管控)。
 
 ### 13.1 选择配置与后端
 

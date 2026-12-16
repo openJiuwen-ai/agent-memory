@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from tomllib import loads as load_toml
 
@@ -11,10 +12,11 @@ from jiuwen_memory_entry.local.hosts import (
     EntryRef,
     HostConfigConflict,
     HostInstall,
+    LegacyHostConfigConflict,
     atomic_host_text,
     configured_host_home,
 )
-from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text
+from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text, restore_snapshots
 from jiuwen_memory_entry.local.locks import file_lock
 
 EVENTS = ("UserPromptSubmit", "Stop")
@@ -86,10 +88,15 @@ class CodexWriter:
 
     def merge(self, install: HostInstall) -> list[EntryRef]:
         mcp, added = self._merge_mcp(install)
+        previous_install_id = (mcp.value or {}).get("previous_install_id")
+        if install.orphaned_local_install(previous_install_id):
+            install = replace(install, previous_install_id=previous_install_id)
         try:
             return [*CodexHookWriter.merge(install), mcp]
         except Exception:
-            if added:
+            if previous_install_id:
+                restore_snapshots(list(mcp.snapshots))
+            elif added:
                 self.rollback_mcp(install, [mcp])
             raise
 
@@ -120,7 +127,14 @@ class CodexWriter:
                 raise HostConfigConflict("Codex mcp_servers is not a table")
             launch = install.mcp_server()
             current = servers.get("jiuwen-memory")
-            if current is not None and not install.owned_mcp_server(current):
+            previous_install_id = install.stale_mcp_install_id(current)
+            if (
+                current is not None
+                and not install.owned_mcp_server(current)
+                and not previous_install_id
+            ):
+                if install.legacy_mcp_without_home(current):
+                    raise LegacyHostConfigConflict()
                 raise HostConfigConflict("Codex already has a different jiuwen-memory server")
             if current != launch:
                 if current is None:
@@ -153,6 +167,7 @@ class CodexWriter:
                 "install_id": install.install_id,
                 "entry": launch,
                 "new_parent": new_parent,
+                **({"previous_install_id": previous_install_id} if previous_install_id else {}),
             },
             snapshots=(snapshot,),
         )
@@ -260,6 +275,14 @@ class CodexHookWriter:
                 bucket = hooks.setdefault(event, [])
                 if not isinstance(bucket, list):
                     raise ValueError(f"{path}: hooks.{event} is not a list")
+                if install.orphaned_local_install(install.previous_install_id):
+                    previous = {
+                        "type": "command",
+                        "command": _command(
+                            replace(install, install_id=install.previous_install_id), event
+                        ),
+                    }
+                    bucket[:] = [item for item in bucket if item != previous]
                 command = _command(install, event)
                 entry = {"type": "command", "command": command}
                 if entry not in bucket:

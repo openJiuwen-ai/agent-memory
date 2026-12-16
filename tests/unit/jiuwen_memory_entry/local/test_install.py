@@ -8,7 +8,7 @@ import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -126,6 +126,41 @@ def home(tmp_path, monkeypatch) -> MemoryHome:
 
 def _hooks(tmp_path) -> dict:
     return json.loads((tmp_path / "codex" / "hooks.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("host", ["codex", "hermes"])
+def test_ambiguous_legacy_config_reports_a_specific_migration_issue(home, tmp_path, monkeypatch, host):
+    import sys
+
+    import tomlkit
+
+    from jiuwen_memory_entry.local.portal_catalog import client_cards
+
+    host_home = tmp_path / host
+    host_home.mkdir()
+    monkeypatch.setenv(f"JIUWEN_{host.upper()}_HOME", str(host_home))
+    config = host_home / ("config.toml" if host == "codex" else "config.yaml")
+    entry = {
+        "command": sys.executable if host == "codex" else "python",
+        "args": ["-m", "jiuwen_memory_adapter.continuity.mcp"],
+        "env": {"JIUWEN_MEMORY_INSTALL": f"{host}-0000000000000000"},
+    }
+    data = {"mcp_servers": {"jiuwen-memory": entry}}
+    config.write_text(
+        tomlkit.dumps(data) if host == "codex" else yaml.safe_dump(data), encoding="utf-8",
+    )
+    before = config.read_bytes()
+
+    result = connect(home, host, hooks=False)
+
+    assert result.state == "incomplete" and result.issue == "legacy_host_config"
+    assert "JIUWEN_MEMORY_HOME" in result.message
+    assert config.read_bytes() == before
+    stored = install_module.select_install(home, host, install_id=result.install_id)
+    assert stored.mcp_check == "legacy_host_config"
+    snapshot = {"instances": [{"host": host, "instance": asdict(stored.instance)}]}
+    cards = [card for card in client_cards(snapshot, [stored]) if card["host"] == host]
+    assert any(card["status"] == "failed" and card["issue"] == result.issue for card in cards)
 
 
 def test_swarm_cli_defaults_to_plugin_controlled_capture(home, monkeypatch):
@@ -373,6 +408,73 @@ def test_connect_and_disconnect_preserve_latest_sync_policy(home, monkeypatch):
     assert disconnect(home, result.install_id) == []
     record = json.loads(path.read_text(encoding="utf-8"))
     assert (record["state"], record["sync"]["interval"]) == ("disconnected", 120)
+
+
+def test_hermes_reconnect_keeps_modified_skill_and_rechecks_mcp(home, tmp_path, monkeypatch):
+    hermes = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes))
+    bridge_checks = []
+    monkeypatch.setattr(
+        install_module,
+        "check_bridge",
+        lambda host_install, _run_dir: bridge_checks.append(host_install.install_id),
+    )
+    first = connect(home, "hermes", hooks=False)
+    assert first.state == "complete", first.message
+    old_token = (home.installs_dir / first.install_id / "token").read_text().strip()
+    skill = hermes / "skills" / "jiuwen-memory" / "SKILL.md"
+    manifest = skill.with_name(".jiuwen-memory.json")
+    skill.write_bytes(skill.read_bytes() + b"\ncurator note\n")
+    skill_before, manifest_before = skill.read_bytes(), manifest.read_bytes()
+
+    def configured_server():
+        config_path = hermes / "config.yaml"
+        if not config_path.exists():
+            return None
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        return (config.get("mcp_servers") or {}).get("jiuwen-memory")
+
+    kept = disconnect(home, first.install_id)
+
+    assert len(kept) == 1 and kept[0].layer == "skill"
+    assert configured_server() is None
+    assert skill.read_bytes() == skill_before
+    assert manifest.read_bytes() == manifest_before
+    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    assert store.resolve(old_token) is None
+    store.close()
+
+    second = connect(home, "hermes", hooks=False, preserve_modified_skill=True)
+
+    assert second.state == "complete", second.message
+    assert second.install_id == first.install_id
+    assert second.preserved_modified_skill
+    assert configured_server()["env"]["JIUWEN_MEMORY_INSTALL"] == (
+        first.install_id
+    )
+    new_token = (home.installs_dir / second.install_id / "token").read_text().strip()
+    assert new_token != old_token
+    assert skill.read_bytes() == skill_before
+    assert manifest.read_bytes() == manifest_before
+    assert bridge_checks == [first.install_id, first.install_id]
+
+    kept = disconnect(home, second.install_id)
+
+    assert len(kept) == 1 and kept[0].layer == "skill"
+    assert configured_server() is None
+    assert skill.read_bytes() == skill_before
+    assert manifest.read_bytes() == manifest_before
+
+    (hermes / "config.yaml").write_text(
+        yaml.safe_dump({"mcp_servers": {"jiuwen-memory": {"command": "other-server"}}}),
+        encoding="utf-8",
+    )
+    failed = connect(home, "hermes", hooks=False, preserve_modified_skill=True)
+
+    assert failed.state == "incomplete"
+    assert failed.issue == "host_config_conflict"
+    assert skill.read_bytes() == skill_before
+    assert manifest.read_bytes() == manifest_before
 
 
 def test_concurrent_connects_keep_both_connections(home, tmp_path, monkeypatch):

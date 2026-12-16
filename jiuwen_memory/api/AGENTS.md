@@ -77,6 +77,7 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 | `memory_api_impl/local_memory_api.py` | LocalMemoryAPI facade：构造、属性，公开方法由 mixin 提供 |
 | `memory_api_impl/local_support.py` | 入口校验（含 F16 `message_role`/`role` 格式、与 `continuity` 互斥及更新 patch 拒绝）、过滤/谓词、空间投影等无状态辅助函数，以及私有可信预检目标值对象；不扩充公共接口 |
 | `memory_api_impl/pep_ops.py` | PepOpsMixin：空间事实、`_authorize`、审计、`check_write`、`check_configuration_access` |
+| `memory_api_impl/agent_view_ops.py` | AgentViewPorts 在内核构造时固定宿主读取策略和一次性凭据领取端口。credential_slots 只向已认证本人提供可引用的片段序号。AgentViewOpsMixin 复用资源读取判权并额外检查可信等级授权、当前版本和片段绑定。use_credential 仅消费可信宿主签发的一次性执行计划 |
 | `memory_api_impl/human_view_ops.py` | HumanViewOpsMixin：可选 begin_human_view/finish_human_view 安全入口；Runtime 适配器转发到 API，API 内执行认证并经 Engine 返回用户访问正文 |
 | `memory_api_impl/write_ops.py` | WriteOpsMixin：add/batch 与落点解析，鉴权后走 CommandService；`system_metadata.merge_extract` 在此剥离并校验，调用级开关与部署级开关取逻辑与，不进入 MemoryUnit；`add_async` 的 `@privacy_operation` / `@traced` 覆盖路由、鉴权与写入整段操作，三者经注入执行器分别走 llm / io 泳道 |
 | `memory_api_impl/query_ops.py` | QueryOpsMixin：search/list/get/update/delete/evolve/batch_update，鉴权后走 Query/Command；无路由文档模式的 search 在 API 层把 project 坐标折算为收窄谓词；个人模式逐范围授权读取；Schema 更新对 Command 返回的计划逐项鉴权后提交；evolve 的 dreaming 三态分发委托 `DreamingCoordinator`；batch_update 编排唯一真源在此层——`engine.permission_contexts_for_update(selector)` 取候选鉴权后逐条走单条 update 的 prepare→鉴权→commit 链路（引擎不提供整批方法），`selector.limit`/参数 `limit` 统一正整数校验，逐条模式 limit 只做下界承诺不截断候选集 |
@@ -91,7 +92,10 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 可供 HTTP 接入组合；begin/finish 统一转发到 MemoryAPI 的可选用户访问控制方法，
 不加入普通机器方法目录，也不向 SDK/MCP 暴露还原参数。
 assembly 为处理、KV、构建及用户访问控制装配同一 PrivacyProtection，并绑定最终 AuditLogger。
-启用前检查已有 KV 记忆的保护标记及策略；未迁移明文、文档模式或文件监听组合明确拒绝。
+启用前检查已有 KV 与文档 shadow 中的保护标记及策略。文档模式区分普通文档和已提交
+的保护快照。个人及团队文本写入及受控编辑经过文档保护提交。监听器在写入影子索引前再次保护外部修改。
+get_agent_artifact 先验证技能或个人摘要的归属、当前内容和清单，仅交付脱敏快照和版本。
+Agent 专用读取授权仅由可信 Runtime 注入。人机认证、普通读取和 Agent 披露互不扩大权限。
 API 边界保护路由预览、查询文本/上下文和批量回显；更新准备只校验并保留分级，允许
 可信构建处理使用原文，落盘边界统一保护。用户访问控制 begin 和 finish
 均复用既有 get PEP，分别检查初次请求身份与认证后人的身份。HTTP 传入延迟执行的

@@ -15,7 +15,10 @@ from __future__ import annotations
 import json
 import re
 
+from openai import RateLimitError
+
 from jiuwen_memory.common.embedder.base import Embedder, EmbedderProducer
+from jiuwen_memory.common.errors import LLMServiceError, RateLimitedError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.feature_extractor.base import FeatureExtractor, FeatureExtractorProducer
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
@@ -160,7 +163,7 @@ class SimpleQueryParser(QueryParser):
         return None
 
     def _rewrite_query(self, text: str, context_text: str) -> tuple[str, str, str]:
-        """一次性调用 LLM 改写；失败时回退 sanitized raw 并给出 fallback 原因。"""
+        """一次性调用 LLM 改写；限流向上传播，普通失败回退 sanitized raw。"""
         if not self._rewrite_enabled or self._llm is None:
             return text, "off", ""
         try:
@@ -178,7 +181,11 @@ class SimpleQueryParser(QueryParser):
                 response,
                 max_chars=max(_REWRITE_BASE_CHAR_LIMIT, len(text)),
             )
+        except RateLimitError:
+            raise
         except Exception as exc:
+            if isinstance(exc, LLMServiceError) and exc.upstream_status == 429:
+                raise RateLimitedError("too many requests") from exc
             reason = exc.reason if isinstance(exc, _RewriteOutputError) else "llm_error"
             logger.warning("Query rewrite fallback: %s", reason)
             return text, "fallback", reason
@@ -223,6 +230,8 @@ class SimpleQueryParser(QueryParser):
         if self._embedder is not None:
             try:
                 vector = self._embedder.embed_query(rewritten)
+            except RateLimitError:
+                raise
             except Exception as exc:  # noqa: BLE001 — lexical recall remains available.
                 logger.warning(
                     "Query embedding failed; continuing with lexical retrieval: error_type=%s",

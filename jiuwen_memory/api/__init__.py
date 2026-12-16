@@ -208,6 +208,7 @@ from .memory_api_impl import (
     assemble_runtime,
     assemble_server_runtime,
 )
+from .memory_api_impl.agent_view_ops import CredentialUse
 from .memory_api_impl.assembly import (
     _prepare_document_dreaming as _prepare_document_dreaming,
 )
@@ -336,6 +337,7 @@ __all__ = [
     "AuditEvent",
     "Grant",
     "Action",
+    "CredentialUse",
     "Credentials",
     "RequestSecurityContext",
     "SECRET_PARAM_KEYS",

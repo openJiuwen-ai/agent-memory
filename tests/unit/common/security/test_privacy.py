@@ -14,6 +14,7 @@ from jiuwen_memory.common.security.cryptography.cryptography_impl.local_envelope
 from jiuwen_memory.common.security.privacy.privacy_impl.regex import RegexPrivacy
 from jiuwen_memory.common.type_def import MemoryUnit, RawPayload, Scope, Segment
 from jiuwen_memory.common.type_def.memory import ContentLayers, TreeFact, TreeMemoryData
+from jiuwen_memory.storage.privacy import encrypted_sqlite_privacy_store
 from tests.support.privacy import assert_staging_unavailable
 
 pytestmark = pytest.mark.unit
@@ -97,6 +98,99 @@ def test_overwrite_invalidates_old_view_and_reuses_unchanged_snapshot(privacy):
     assert privacy.render(unit) == TEXT + "，今天更新"
 
 
+def test_missing_credential_only_blocks_its_inherited_fragments(privacy, privacy_factory):
+    secret = "邮箱 fixture@example.com 密码：SyntheticOnly_42"
+    bound = protected_unit(privacy, uid="login", text=secret)
+    other_text = "备用：13900139002"
+    other = protected_unit(privacy, uid="other", text=other_text)
+    summary = MemoryUnit(
+        id="summary", scope=SCOPE, provenance=[bound.id, other.id],
+        segments=[Segment(content=bound.content + "；" + other.content)],
+    )
+    privacy.persist(summary)
+    live = protected_unit(privacy, uid="live", text=secret)
+    levels = frozenset({"S2", "S3"})
+    expected = bound.content + "；" + other_text
+    assert privacy.render_agent(summary, levels, protect_credentials=True) == expected
+
+    privacy.discard(SCOPE, [bound.id])
+    privacy.close()
+    reopened = privacy_factory()
+    assert reopened.render_agent(live, levels, protect_credentials=True) == live.content
+    assert reopened.render_agent(other, levels, protect_credentials=True) == other_text
+    assert reopened.render_agent(summary, levels, protect_credentials=True) == expected
+    assert reopened.render(summary) == secret + "；" + other_text
+
+    profile = MemoryUnit(
+        id="profile", scope=SCOPE, provenance=[summary.id],
+        segments=[Segment(content=summary.content)],
+    )
+    reopened.persist(profile)
+    reopened.discard(SCOPE, [summary.id])
+    assert reopened.render_agent(profile, levels, protect_credentials=True) == expected
+
+
+@pytest.fixture
+def legacy_derivative(tmp_path, privacy_crypto):
+    store = encrypted_sqlite_privacy_store(privacy_crypto, str(tmp_path / "legacy.sqlite"))
+    privacy = RegexPrivacy(store=store)
+    try:
+        source = protected_unit(privacy)
+        derived = replace(copy.deepcopy(source), id="legacy", provenance=[source.id])
+        privacy.persist(derived)
+        snapshot = store.get(SCOPE, "memory/legacy")
+        legacy = json.loads(snapshot.value)
+        legacy.pop("credentials", None)
+        fragments = {token: store.reference(SCOPE, token) for token in legacy["tokens"]}
+        store.update(SCOPE, replace(snapshot, value=json.dumps(legacy).encode()), fragments)
+        yield privacy, source, derived
+    finally:
+        privacy.close()
+        store.close()
+
+
+def test_legacy_manifest_with_missing_parent_keeps_placeholders(legacy_derivative):
+    privacy, source, derived = legacy_derivative
+    privacy.discard(SCOPE, [source.id])
+    levels = frozenset({"S2", "S3"})
+    actual = privacy.render_agent(derived, levels, protect_credentials=True)
+    assert actual == derived.content
+    assert privacy.render_agent(derived, levels) == TEXT
+
+
+@pytest.mark.parametrize("relocate", [False, True])
+def test_legacy_update_preserves_unknown_credential_origin(legacy_derivative, relocate):
+    privacy, source, derived = legacy_derivative
+    levels = frozenset({"S2", "S3"})
+    privacy.discard(SCOPE, [source.id])
+    masked = derived.content
+    assert privacy.render_agent(derived, levels, protect_credentials=True) == masked
+
+    extra = "，备用电话：13900139002"
+    derived.segments[0].content += extra
+    privacy.persist(derived)
+    assert privacy.render_agent(derived, levels, protect_credentials=True) == masked + extra
+    assert privacy.render(derived) == TEXT + extra
+
+    derived.provenance.clear()
+    derived.segments[0].content += "。"
+    privacy.persist(derived)
+    expected = masked + extra + "。"
+    assert privacy.render_agent(derived, levels, protect_credentials=True) == expected
+
+    profile = MemoryUnit(
+        id="profile", scope=SCOPE, provenance=[derived.id],
+        segments=[Segment(content=derived.content)],
+    )
+    if relocate:
+        target = replace(SCOPE, space="project")
+        privacy.relocate(profile, target)
+        profile.scope = target
+    privacy.persist(profile)
+    privacy.discard(SCOPE, [derived.id])
+    assert privacy.render_agent(profile, levels, protect_credentials=True) == expected
+
+
 def test_derived_binding_survives_source_deletion_and_restart(
     privacy, privacy_state, privacy_factory
 ):
@@ -109,6 +203,39 @@ def test_derived_binding_survives_source_deletion_and_restart(
     assert privacy.render(derived) == TEXT
     privacy.discard(SCOPE, [derived.id])
     assert privacy_state.execute("SELECT COUNT(*) FROM fragments").fetchone()[0] == 0
+
+
+def test_dynamic_credential_restriction_follows_old_sources(legacy_derivative):
+    privacy, source, derived = legacy_derivative
+    privacy.discard(SCOPE, [source.id])
+    # Derive directly without saving the old record to upgrade its manifest first.
+    profile = MemoryUnit(
+        id="profile", scope=SCOPE, provenance=[derived.id],
+        segments=[Segment(content=derived.content + "，备用电话：13900139002")],
+    )
+    privacy.persist(profile)
+    privacy.discard(SCOPE, [derived.id])
+    levels = frozenset({"S2", "S3"})
+    visible = privacy.render_agent(profile, levels, protect_credentials=True)
+    assert "private-demo-value" not in visible and "[JW-PRIVATE:" in visible
+    assert "13900139002" in visible
+    assert privacy.render(profile) == TEXT + "，备用电话：13900139002"
+
+
+def test_restricted_account_and_password_survive_relocation(privacy):
+    text = "邮箱 fixture@example.com 密码：SyntheticOnly_42"
+    unit = protected_unit(privacy, text=text)
+    assert privacy.credential_slots(unit) == (1,)
+    target = replace(SCOPE, space="project")
+    profile = MemoryUnit(
+        id="profile", scope=SCOPE, provenance=[unit.id], segments=[Segment(content=unit.content)],
+    )
+    privacy.relocate(profile, target)
+    profile.scope = target
+    privacy.persist(profile)
+    levels = frozenset({"S2", "S3"})
+    assert privacy.render_agent(profile, levels, protect_credentials=True) == profile.content
+    assert privacy.render(profile) == text
 
 
 def test_unrelated_unit_cannot_attach_existing_placeholder(privacy, privacy_factory):
@@ -182,7 +309,8 @@ def test_staging_expiry_fails_closed(privacy_factory, monkeypatch):
 def test_trusted_routing_copies_ciphertext_without_decrypting_fragments(
     privacy, monkeypatch, privacy_crypto, privacy_factory
 ):
-    source = protected_unit(privacy)
+    secret = "邮箱 fixture@example.com 密码：SyntheticOnly_42"
+    source = protected_unit(privacy, text=secret)
     privacy.close()
     privacy = privacy_factory()
     derived = replace(copy.deepcopy(source), id="derived", provenance=[source.id])
@@ -198,9 +326,13 @@ def test_trusted_routing_copies_ciphertext_without_decrypting_fragments(
     privacy.relocate(derived, target)
     derived.scope = target
     privacy.persist(derived)
-    assert "privacy-fragment" not in purposes
     privacy.discard(SCOPE, [source.id])
-    assert privacy.render(derived) == TEXT
+    masked = privacy.render_agent(
+        derived, frozenset({"S2", "S3"}), protect_credentials=True,
+    )
+    assert masked == derived.content
+    assert "privacy-fragment" not in purposes
+    assert privacy.render(derived) == secret
     assert "privacy-fragment" in purposes
 
 

@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-15 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
@@ -674,9 +674,20 @@ normalizer:
 | 总开关为 `true`，缺少 `privacy.default` | 拒绝启动 |
 
 总开关只接受真正布尔值。启用时 `privacy` 仅允许一个共享 `default` 实例，禁止
-`new_instance=true`。没有人机认证器仍可脱敏写入及召回，但不能查看原文。开启前检查
-已装配逻辑 KV 中的 `/memory/`、`/messages/`；未迁移语料、文档模式和文件监听组合拒绝
-启动，不在普通读请求里改写旧数据。
+`new_instance=true`。没有人机认证器仍可脱敏写入及召回，但不能进行人类原文查看。开启前检查
+已装配逻辑 KV 中的 `/memory/`、`/messages/` 及已受保护的文档记录。文档模式允许
+既有普通 shadow 文档按原流程使用，新增视频消息中的文本按规则保护。同时启用 `globals.write_document`
+时使用 local Markdown 和 SQLite shadow，根目录和数据库位置固定于装配配置。
+`watch_document=true` 启动文件监听，对受保护文件的外部修改在索引同步前重新脱敏。
+`agent_read_policy` 为受信任的运行时装配回调，不接受 YAML 或模型自报权限。
+memoryVault 新安装默认启用使用保护、`read_enabled`、`read_s2` 和 `credential_use`，
+默认关闭 `read_s3`。关闭原文读取时同时清除两个等级授权。四个出口 `model`、`tools`、
+`responses`、`agents` 各自控制记忆使用，S2、S3 策略默认 `continue`。升级保留用户
+已有设置，旧策略缺少的原文读取和凭据使用授权保持关闭，缺失的外发策略沿用 `ask`。
+安装不接收记忆 ID、片段序号和目标之间的静态映射。凭据使用仍须逐次批准实际目标，
+仅在受信任的工具执行端或已限定模型目标的认证头中注入。具体要求见 [S10](S10-security.md)。
+常驻宿主继续按
+既有配置调度 Dreaming，正文更新按目标快照决定是否走受保护提交。
 
 ### `privacy.default.target=regex`
 

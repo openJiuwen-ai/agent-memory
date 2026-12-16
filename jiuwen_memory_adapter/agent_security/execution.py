@@ -44,6 +44,7 @@ class _Execution:
     operation: object = field(repr=False)
     request: object
     revision: str
+    selected_json: str = field(repr=False)
     consumed: bool = False
 
 
@@ -207,12 +208,13 @@ class ExecutionAdapter(ABC):
                     self._cancel(previous)
                     raise SecurityDenied("最终请求已改变或调用已结束")
                 # 同一原生 continuation 重放准备步骤，只复用相同最终请求。
-                self.guard.prepare(operation)
+                if previous.request is not None:
+                    self.guard.prepare(operation)
                 return previous
             if len(self._entries) >= self.capacity:
                 raise SecurityDenied("执行容量已满，请轮换会话实例")
-            pending = self.guard.prepare(operation)
-            entry = _Execution(operation, pending, self.guard.revision)
+            pending, selected = self.guard.plan(operation)
+            entry = _Execution(operation, pending, self.guard.revision, selected)
             self._entries[key] = entry
             return entry
 
@@ -243,7 +245,7 @@ class ExecutionAdapter(ABC):
                 )
                 selected = self.guard.claim(entry.request, current)
             else:
-                selected = entry.operation.payload
+                selected = json.loads(entry.selected_json)
             entry.consumed = True
             return _freeze(selected)
 

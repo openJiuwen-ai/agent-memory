@@ -17,7 +17,9 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from openai.resources.chat.completions import Completions
 
+from jiuwen_memory.common.embedder.embedder_impl.hashing_embedder import HashingEmbedder
 from jiuwen_memory.common.errors import (
     AgentMemoryError,
     AuthenticationError,
@@ -45,6 +47,7 @@ from jiuwen_memory.common.security.types import (
     get_current,
 )
 from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.control import SpaceSpec
 from jiuwen_memory.control.application.query import MemoryQueryService
 from jiuwen_memory.control.permission import PermissionProducer
 from jiuwen_memory.control.permission_impl.allow_all_permission_manager import (
@@ -62,6 +65,7 @@ from tests.unit.jiuwen_memory_entry.fixtures import (
     DEV_MANAGEMENT_CASES,
     fixed_dev_management_config,
     seed_dev_management_space,
+    space_search_config,
     upstream_api_error,
 )
 
@@ -1463,6 +1467,88 @@ def test_http_unexpected_error_is_generic_and_not_retryable(http_endpoint) -> No
     assert headers["x-request-id"] == body["request_id"]
     assert "secret-token" not in json.dumps(body)
     assert "secret-password" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("http_endpoint", [[space_search_config()]], indirect=True)
+@pytest.mark.parametrize("cross_space", [False, True])
+def test_http_search_propagates_query_embedding_rate_limit(
+    http_endpoint, monkeypatch, cross_space: bool,
+) -> None:
+    base_url, server = http_endpoint
+    error = upstream_api_error()
+    attempts = 0
+
+    def rate_limited(_embedder: HashingEmbedder, _text: str) -> list[float]:
+        nonlocal attempts
+        attempts += 1
+        raise error
+
+    monkeypatch.setattr(HashingEmbedder, "embed_query", rate_limited)
+    payload = {"context": {"scope": {"org": "acme", "user": "alice"}}, "query": "x"}
+    if cross_space:
+        security = internal_context(
+            ScopedAuthenticator(Scope(org="acme", user="ops"), role=Role.ROOT)
+        )
+        for space in ("first", "second"):
+            server.api.create_space(
+                SpaceSpec(org="acme", space=space, owner=Scope(org="acme", user="alice")),
+                security=security,
+            )
+        payload["context"]["extensions"] = {"spaces": ["first", "second"]}
+    status, body, headers = _request_with_headers(
+        base_url, "/v1/search", json.dumps(payload).encode()
+    )
+
+    assert status == 429, body
+    assert attempts == (2 if cross_space else 1), "各空间应调用一次查询向量化且不在解析器中重试"
+    assert body == {
+        "error": "RateLimitError",
+        "message": "too many requests",
+        "retryable": True,
+        "request_id": headers["x-request-id"],
+    }
+    assert headers["retry-after"] == "1"
+    assert "provider-private-detail" not in json.dumps(body)
+
+
+@pytest.mark.parametrize(
+    "http_endpoint",
+    [[space_search_config(rewrite_enabled=True)]],
+    indirect=True,
+)
+@pytest.mark.parametrize("cross_space", [False, True])
+def test_http_search_propagates_wrapped_rewrite_rate_limit(
+    http_endpoint, monkeypatch, cross_space: bool,
+) -> None:
+    base_url, server = http_endpoint
+    create = Mock(side_effect=upstream_api_error())
+    monkeypatch.setattr(Completions, "create", create)
+    payload = {"context": {"scope": {"org": "acme", "user": "alice"}}, "query": "x"}
+    if cross_space:
+        security = internal_context(
+            ScopedAuthenticator(Scope(org="acme", user="ops"), role=Role.ROOT)
+        )
+        for space in ("first", "second"):
+            server.api.create_space(
+                SpaceSpec(org="acme", space=space, owner=Scope(org="acme", user="alice")),
+                security=security,
+            )
+        payload["context"]["extensions"] = {"spaces": ["first", "second"]}
+
+    status, body, headers = _request_with_headers(
+        base_url, "/v1/search", json.dumps(payload).encode()
+    )
+
+    assert status == 429, body
+    assert create.call_count == (2 if cross_space else 1)
+    assert body == {
+        "error": "RateLimitedError",
+        "message": "too many requests",
+        "retryable": True,
+        "request_id": headers["x-request-id"],
+    }
+    assert headers["retry-after"] == "1"
+    assert "provider-private-detail" not in json.dumps(body)
 
 
 @pytest.mark.parametrize("method", ["add", "search"])

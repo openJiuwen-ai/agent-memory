@@ -81,8 +81,9 @@ from jiuwen_memory.common.security.types import (
 )
 from jiuwen_memory.common.trace import TraceCollector, configure_default
 from jiuwen_memory.common.trace.runtime import TraceRuntime, bind_trace, build_trace_runtime
-from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.common.type_def import MD_FILENAME_KEY, LifecycleState, Modality, Scope
 from jiuwen_memory.common.type_def.continuity import ContinuityWrite
+from jiuwen_memory.common.type_def.memory_codec import loads
 from jiuwen_memory.config import Config
 from jiuwen_memory.config.config_source import ConfigSource, ConfigSourceProducer
 from jiuwen_memory.config.config_source_impl import register_config_sources
@@ -144,6 +145,7 @@ from jiuwen_memory.storage.watchdog import Watchdog, WatchdogProducer
 
 from ..access_security import _build_security_runtime
 from ..memory_api import MemoryAPI
+from .agent_view_ops import AgentViewPorts, CredentialUse
 from .local_memory_api import LocalMemoryAPI
 from .space_maintenance import SpaceMaintenancePort
 
@@ -953,6 +955,7 @@ def _build_kernel(
     consolidation_ready: Callable[[Scope], Awaitable[bool]] | None = None,
     managed_plan: Any = None,
     log_handler: logging.Handler | None = None,
+    agent_view_ports: AgentViewPorts = AgentViewPorts(),
 ) -> _Kernel:
     """把配置装配成内部内核（api + 真源）。各组件经引用自取依赖、缺省随调用点给出。
 
@@ -976,7 +979,7 @@ def _build_kernel(
             lifecycle.failure_cleanup.append(managed_plan.close)
         kernel = _assemble_kernel(
             policies, kv, ctx, config, managed_plan=managed_plan, log_handler=log_handler,
-            consolidation_ready=consolidation_ready,
+            consolidation_ready=consolidation_ready, agent_view_ports=agent_view_ports,
         )
         if managed_plan is not None:
             managed_plan.validate_version()
@@ -1072,6 +1075,7 @@ def _assemble_kernel(
     consolidation_ready: Callable[[Scope], Awaitable[bool]] | None = None,
     managed_plan: Any = None,
     log_handler: logging.Handler | None = None,
+    agent_view_ports: AgentViewPorts = AgentViewPorts(),
 ) -> _Kernel:
     """在创建观察作用域内解析依赖，失败由外层按本次拥有关系回滚。"""
 
@@ -1299,7 +1303,15 @@ def _assemble_kernel(
                 raise ValidationError(
                     "long_term_summary target must implement its operator contract",
                 )
+    agent_skills = None
+    experience = ctx.namespaces.get("constructor", {}).get("experience")
+    if privacy is not None and experience and experience.params.get("skill_files"):
+        from jiuwen_memory.construction.index_builder_impl.skill_file_output import SkillFileOutput
+
+        agent_skills = SkillFileOutput(**experience.params["skill_files"])
     api = LocalMemoryAPI(
+        agent_skills=agent_skills,
+        agent_view_ports=agent_view_ports,
         engine=engine,
         permission=permission,
         scheduler=scheduler,
@@ -1380,8 +1392,7 @@ def _assemble_kernel(
     watch_doc = resolve_watch_document(root.get(WATCH_DOCUMENT_KEY, True))
     if has_shadow and watch_doc:
         watchdog = WatchdogProducer.dep(root, default="watchdog")
-    # "文档看门狗是否启用"的唯一决策点：shadow 端口缺失或 watch_document 关闭
-    # 都会让 assembled=False，此时 md 手改不会被增量同步——出问题时据本日志定位。
+    # 文档监听器在写入 shadow 前按受保护快照重新检查外部变更。
     logger.info(
         "watchdog assembled=%s (shadow=%s, watch_doc=%s)",
         watchdog is not None,
@@ -1497,10 +1508,17 @@ def _merge_extract_default(ctx) -> bool:
 
 def _validate_privacy_namespace(storage, root, privacy) -> None:
     """Enabling protection must not silently expose a pre-existing plaintext corpus."""
-    from jiuwen_memory.common.type_def.memory_codec import loads
-
-    if storage.has_shadow_index() or as_bool(root.get("document_enabled"), default=False):
-        raise ValidationError("privacy does not yet support document mode or filesystem watchers")
+    document_mode = should_write_document(root.get(WRITE_DOCUMENT_KEY))
+    if document_mode:
+        domain = storage.domain_store(resolve_name(root, "domain_store"))
+        if not getattr(domain, "protects_document_writes", False):
+            raise ValidationError("Privacy requires a protected document domain")
+        names = {"default", *root.ctx.namespaces.get("shadow_index", {})}
+        for name in names:
+            if storage.has_shadow_index(name):
+                _validate_protected_shadow(storage.shadow_index(name), privacy)
+    elif storage.has_shadow_index() or as_bool(root.get("document_enabled"), default=False):
+        raise ValidationError("Privacy requires protected document mode when shadow is configured")
     names = {resolve_name(root, "kv_store"), *root.ctx.namespaces.get("kv_store", {})}
     for name in names:
         if not storage.has_kv(name):
@@ -1518,7 +1536,42 @@ def _validate_privacy_namespace(storage, root, privacy) -> None:
                     if unit is not None:
                         if unit.scope != scope:
                             raise ValidationError("privacy memory scope mismatch")
+                        video_message = channel == "message" and unit.source == Modality.VIDEO
+                        if (
+                            document_mode and video_message
+                            and "privacy_message_revision" not in unit.system_metadata
+                        ):
+                            continue
                         privacy.validate_existing(unit, channel=channel)
+
+
+def _validate_protected_shadow(shadow, privacy) -> None:
+    if not shadow.supports_protected_documents:
+        raise ValidationError("Privacy requires a protected shadow port")
+    snapshots = {}
+    for scope in shadow.scopes():
+        for uid, raw in shadow.list_units(scope):
+            unit = loads(raw)
+            if unit is None or unit.scope != scope or unit.id != uid:
+                raise ValidationError("Invalid protected shadow record")
+            path = unit.system_metadata.get(MD_FILENAME_KEY)
+            if not isinstance(path, str) or not path:
+                raise ValidationError("Privacy requires migration of existing Markdown memories")
+            if path not in snapshots:
+                snapshot = shadow.protected_document(path)
+                snapshots[path] = frozenset(snapshot.unit_ids) if snapshot else None
+            if snapshots[path] is None:
+                # Ordinary documents are admitted separately from protected snapshots.
+                if unit.system_metadata.get("privacy_revision"):
+                    if unit.source != Modality.VIDEO and unit.system_metadata.get(
+                        "memory_type"
+                    ) not in {"experience", "skill"}:
+                        raise ValidationError("Protected Markdown memory is missing its snapshot")
+                    privacy.validate_existing(unit)
+                continue
+            if unit.lifecycle == LifecycleState.ACTIVE and uid not in snapshots[path]:
+                raise ValidationError("Active Markdown memory is missing from its snapshot")
+            privacy.validate_existing(unit)
 
 
 def _reject_test_only_authorizer(authorizer: Authorizer, config: Config | None) -> None:
@@ -1711,6 +1764,8 @@ def assemble_server_runtime(
     *,
     security_runtime: Any = AUTO_SECURITY_RUNTIME,
     log_kv_backend: bool = False,
+    claim_credential: Callable[[str, RequestSecurityContext], CredentialUse] | None = None,
+    agent_read_policy: Callable[[RequestSecurityContext, Scope], frozenset[str]] | None = None,
 ) -> ServerRuntime:
     """装配 Server 门面，Access 无需访问 MemoryRuntime/API 的私有成员。
 
@@ -1719,7 +1774,10 @@ def assemble_server_runtime(
     生命周期；失败只关闭本次内核，不接管调用方注入对象。
     ``log_kv_backend`` 在装配成功时记录已解析的 KV 后端和可用的本地路径。
     """
-    kernel = _build_kernel(policies=policies, config=config)
+    ports = AgentViewPorts(
+        read_policy=agent_read_policy, claim_credential=claim_credential,
+    )
+    kernel = _build_kernel(policies=policies, config=config, agent_view_ports=ports)
     return _server_runtime_from_kernel(kernel, security_runtime, log_kv_backend=log_kv_backend)
 
 

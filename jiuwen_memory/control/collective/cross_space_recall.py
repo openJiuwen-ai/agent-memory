@@ -41,7 +41,9 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 
-from jiuwen_memory.common.errors import UnsupportedCapabilityError
+from openai import RateLimitError
+
+from jiuwen_memory.common.errors import RateLimitedError, UnsupportedCapabilityError
 from jiuwen_memory.common.log import get_logger, metadata_for_log, scope_for_log
 from jiuwen_memory.common.plaintext import PlaintextDataError
 from jiuwen_memory.common.type_def import ChannelError, FilterExpr, Scope, and_merge, iter_clauses
@@ -94,7 +96,7 @@ async def recall_spaces(
     确认检索器与存储客户端多线程共用安全），或由引擎层提供真正异步的 ``recall``。两者都属
     引擎层改动，本函数在其落地之前不声称并发收益。
 
-    **单个空间失败不使整次调用失败。** 跨空间检索的语义是「在能读的空间里找」，一个后端
+    **普通单空间失败不使整次调用失败。** 限流与明文拒绝继续向上传播；其他后端
     故障导致整次返回空，与「这些空间里没有内容」在调用方看来不可区分。失败空间产出一条
     ``ChannelError`` 进 ``space_failures``，其余空间照常返回。
     """
@@ -117,7 +119,7 @@ async def recall_spaces(
     failures: list[ChannelError] = []
     for target, key, outcome in zip(targets, priority, gathered):
         space = target.scope.space
-        if isinstance(outcome, PlaintextDataError):
+        if isinstance(outcome, (PlaintextDataError, RateLimitError, RateLimitedError)):
             raise outcome
         if isinstance(outcome, BaseException):
             failures.append(space_error(space, type(outcome).__name__, str(outcome)))

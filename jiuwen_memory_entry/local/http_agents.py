@@ -121,14 +121,24 @@ class HttpAgentTarget:
         home.root.parent.mkdir(parents=True, exist_ok=True)
         private_directory(home.root)
 
-    def connect(self, home: MemoryHome, result) -> ConnectResult:
+    def connect(
+        self,
+        home: MemoryHome,
+        result,
+        *,
+        preserve_modified_skill: bool = False,
+    ) -> ConnectResult:
         """Connect to this HTTP runtime while the scanner holds the instance lock."""
         ref = InstanceRef(result.host, **result.instance)
         if not host_directory_matches(ref):
             return ConnectResult("", "unavailable", issue="target_changed")
-        return self._connect_locked(home, ref)
+        return self._connect_locked(
+            home, ref, preserve_modified_skill=preserve_modified_skill
+        )
 
-    def _connect_locked(self, home, ref):
+    def _connect_locked(
+        self, home, ref, *, preserve_modified_skill: bool = False
+    ):
         previous = max(
             (record for record in _installs(home)
              if record.state == STATE_DISCONNECTED and covered_instances(record) == (ref,)),
@@ -150,7 +160,18 @@ class HttpAgentTarget:
         connected = False
         try:
             tokens.register(install.install_id, token_digest(token), self.owner, Role.USER)
-            entries = step_hosts(home, install, http_url=self.url)
+            host_written = (
+                step_hosts(
+                    home,
+                    install,
+                    http_url=self.url,
+                    preserve_modified_skill=True,
+                )
+                if preserve_modified_skill
+                else step_hosts(home, install, http_url=self.url)
+            )
+            entries = host_written.entries
+            preserved_skill = host_written.preserved_modified_skill
             _update_record(
                 home, install, state=STATE_CONNECTED, mcp_check=VERIFIED,
                 entries=[_entry_record(entry) for entry in entries],
@@ -162,7 +183,7 @@ class HttpAgentTarget:
             elif isinstance(exc, SkillConfigConflict):
                 issue = "skill_config_conflict"
             elif isinstance(exc, HostConfigConflict):
-                issue = "host_config_conflict"
+                issue = exc.code
             else:
                 issue = "connect_failed"
             try:
@@ -188,7 +209,11 @@ class HttpAgentTarget:
                     tokens.revoke(install.install_id)
             finally:
                 tokens.close()
-        return ConnectResult(install.install_id, "complete")
+        return ConnectResult(
+            install.install_id,
+            "complete",
+            preserved_modified_skill=preserved_skill,
+        )
 
     def disconnect(self, home, install_id):
         """Revoke this HTTP install and remove its recorded host configuration."""

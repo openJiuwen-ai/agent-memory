@@ -121,7 +121,7 @@ def test_milvus_upsert_skips_existing_ids_query_while_insert_preserves_conflict(
 
     store.upsert(scope, [rec1])
     store.upsert(scope, [rec1_v2])
-    assert client.query_calls == [], "Milvus upsert 不得触发 _existing_ids 查重"
+    assert client.query_calls == [], "Milvus upsert 不得预读查重"
     assert client.insert_calls == []
     assert len(client.upsert_calls) == 2
     stored = next(iter(client.rows.values()))

@@ -13,15 +13,19 @@ from threading import BoundedSemaphore, Lock, RLock, Thread
 from urllib.parse import urlsplit
 from weakref import ref
 
+from openai import RateLimitError
+
 from jiuwen_memory.api import (
     AgentMemoryError,
     PermissionDeniedError,
+    RateLimitedError,
     Scope,
     Surface,
     ValidationError,
     new_request_context,
 )
 from jiuwen_memory_entry.core.api_contract import CONFIG_VERBS
+from jiuwen_memory_entry.core.error_response import error_response
 from jiuwen_memory_entry.portal.requests import (
     BROWSER_VERBS,
     invoke_browser_api,
@@ -91,6 +95,9 @@ def runtime_request(
 
 
 def request_error(error):
+    if isinstance(error, (RateLimitError, RateLimitedError)):
+        status, body, _retry_after = error_response(error, error)
+        return status, body
     if isinstance(error, PermissionDeniedError):
         return 403, {"error": "PermissionDeniedError"}
     if isinstance(error, AgentMemoryError):
@@ -99,7 +106,6 @@ def request_error(error):
             "NotFoundError": 404,
             "ConflictError": 409,
             "AuthenticationError": 401,
-            "RateLimitedError": 429,
             "BackendError": 503,
             "TaskMemoryBudgetError": 422,
         }.get(kind, 400)
@@ -144,6 +150,8 @@ class _PortalServer:
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                if status == 429:
+                    self.send_header("Retry-After", "1")
                 if cookie:
                     self.send_header("Set-Cookie", cookie)
                 self.end_headers()

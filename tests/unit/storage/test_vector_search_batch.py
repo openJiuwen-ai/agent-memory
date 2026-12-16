@@ -165,14 +165,18 @@ def test_vector_store_base_defaults_and_impls_declare_similarity_metric() -> Non
 
 
 def test_milvus_search_batch_groups_chunks_retries_and_rejects_truncation() -> None:
-    """MilvusVectorStore.search_batch 按 (filter, top_k) 分组、128 分块、重连重试与截断报错。"""
+    """MilvusVectorStore.search_batch 按 (filter, top_k) 分组、128 分块、重载重试与截断报错。"""
     store = MilvusVectorStore(uri="http://localhost:19530", dim=2, metric_type="IP")
 
     class _FakeMilvusClient:
         def __init__(self) -> None:
             self.calls: list[dict[str, Any]] = []
+            self.loads = 0
             self.fail_not_loaded_once = False
             self.truncate_next = False
+
+        def load_collection(self, collection: str, **kwargs: Any) -> None:
+            self.loads += 1
 
         def search(
             self, collection: str, **kwargs: Any
@@ -234,18 +238,11 @@ def test_milvus_search_batch_groups_chunks_retries_and_rejects_truncation() -> N
     assert [c["nq"] for c in fake_client.calls] == [_MILVUS_SEARCH_BATCH_MAX_NQ, 5]
     assert many_res[-1][0].id == f"id-{_MILVUS_SEARCH_BATCH_MAX_NQ + 4}"
 
-    # 3) 遇 code=101 触发恢复重建并重试一次
+    # 3) 遇 code=101 在原连接上重载并重试一次
     fake_client.calls.clear()
     fake_client.fail_not_loaded_once = True
-    recovered: list[str] = []
-
-    def _fake_recover(op: str, failed: Any) -> None:
-        _ = failed
-        recovered.append(op)
-
-    store._recover_connection = _fake_recover  # type: ignore[method-assign]
     retried = store.search_batch(SCOPE, [q0, q2])
-    assert recovered == ["milvus search_batch"]
+    assert store.client is fake_client and fake_client.loads == 1
     assert [[h.id for h in row] for row in retried] == [["id-10"], ["id-30"]]
     assert len(fake_client.calls) == 2
 

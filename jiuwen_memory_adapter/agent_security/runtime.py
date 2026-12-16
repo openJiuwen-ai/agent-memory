@@ -229,6 +229,7 @@ class ApprovalRequest:
     choices: tuple[ApprovalChoice, ...]
     expires_at: float
     preview: Any = field(repr=False)
+    credential: bool = False
 
     def public(self) -> dict:
         labels = {
@@ -236,6 +237,12 @@ class ApprovalRequest:
             ApprovalChoice.ABORT: "2. 中止外发",
             ApprovalChoice.SEND_REDACTED: "3. 脱敏外发",
         }
+        credential = self.credential
+        if credential:
+            labels = {
+                ApprovalChoice.CONTINUE_ORIGINAL: "允许本次使用",
+                ApprovalChoice.ABORT: "拒绝使用",
+            }
         return {
             "schema_version": 1,
             "approval_id": self.approval_id,
@@ -245,9 +252,13 @@ class ApprovalRequest:
             "action": self.action,
             "level": self.level,
             "expires_at": self.expires_at,
-            "message": "本次外发包含敏感信息，请选择如何处理。",
+            "message": (
+                f"允许向 {self.target} 使用一次已保存的凭据吗？"
+                if credential else "本次外发包含敏感信息，请选择如何处理。"
+            ),
             "options": [{"value": str(c), "label": labels[c]} for c in self.choices],
-            "preview": json.loads(encode_payload(self.preview)),
+            **({"credential_use": True} if credential else {}),
+            "preview": None if credential else json.loads(encode_payload(self.preview)),
         }
 
 
@@ -293,7 +304,7 @@ class ApprovalBroker:
         )
         return hmac.new(self._secret, data.encode(), hashlib.sha256).hexdigest()
 
-    def prepare(self, operation, inspection, choices, revision):
+    def prepare(self, operation, inspection, choices, revision, *, credential=False):
         fingerprint = self._fingerprint(operation, revision)
         key = (operation.actor, operation.hook, operation.operation_id)
         with self._lock:
@@ -301,7 +312,7 @@ class ApprovalBroker:
                 raise SecurityDenied("审批服务已关闭")
             if key in self._operations:
                 entry = self._entry(self._operations[key])
-                if entry.fingerprint != fingerprint:
+                if entry.fingerprint != fingerprint or credential != entry.request.credential:
                     self._finish(entry, ApprovalState.INVALIDATED)
                     raise SecurityDenied("待审批操作已改变")
                 if entry.state not in {ApprovalState.WAITING, ApprovalState.DECIDED}:
@@ -321,6 +332,7 @@ class ApprovalBroker:
                 json.loads(inspection.redacted_json)
                 if inspection.redacted_json is not None
                 else None,
+                credential,
             )
             self._entries[request.approval_id] = _Entry(
                 operation, request, fingerprint, inspection.redacted_json
@@ -495,6 +507,14 @@ class EgressGuard:
         ).hexdigest()
 
     def prepare(self, operation: Operation) -> ApprovalRequest | None:
+        """Legacy callers can only act on unchanged payloads or interactive requests."""
+        request, selected = self.plan(operation)
+        if request is None and selected != operation.payload_json:
+            raise SecurityDenied("执行器未接入自动脱敏候选")
+        return request
+
+    def plan(self, operation: Operation) -> tuple[ApprovalRequest | None, str]:
+        """Freeze either an approval or an authorized candidate for the final send."""
         if (
             self.authorize(operation) is not True
             or operation.target not in self.policy.allowed_targets
@@ -515,7 +535,7 @@ class EgressGuard:
             inspection.level == operation.source_level == "S1"
             and inspection.redacted_json == operation.payload_json
         ):
-            return None
+            return None, operation.payload_json
         # 候选必须再次检查；脱敏不降低来源标签，也不赋予新的目的地权限。
         if inspection.redacted_json is not None:
             check = self.inspector.inspect(json.loads(inspection.redacted_json))
@@ -523,7 +543,29 @@ class EgressGuard:
                 choices = tuple(c for c in choices if c != ApprovalChoice.SEND_REDACTED)
         if choices == (ApprovalChoice.ABORT,):
             raise SecurityDenied("候选复检失败")
-        return self.broker.prepare(operation, inspection, choices, self.revision)
+        decide = getattr(self.policy, "automatic_choice", None)
+        choice = decide(operation, inspection) if decide else None
+        if choice is None:
+            request = self.broker.prepare(operation, inspection, choices, self.revision)
+            return request, operation.payload_json
+        return None, self._automatic_payload(choice, operation, inspection, choices)
+
+    def _automatic_payload(self, choice, operation, inspection, choices):
+        if choice == ApprovalChoice.CONTINUE_ORIGINAL:
+            if choice in choices:
+                return operation.payload_json
+            # Automatic continuation may use only the already rechecked alternative.
+            choice = ApprovalChoice.SEND_REDACTED
+        redacted = choice == ApprovalChoice.SEND_REDACTED and choice in choices
+        if self.audit is not None:
+            self.audit.emit(
+                actor=operation.actor, hook=operation.hook, operation_id=operation.operation_id,
+                target=operation.target, level=max(operation.source_level, inspection.level),
+                outcome="redacted" if redacted else "aborted",
+            )
+        if redacted and inspection.redacted_json is not None:
+            return inspection.redacted_json
+        raise SecurityDenied("外发策略中止或所选候选不可用")
 
     def claim(self, request: ApprovalRequest, operation: Operation):
         if (
@@ -536,9 +578,9 @@ class EgressGuard:
 
     async def gate(self, operation, *, present, refresh):
         """present 在原会话展示控制消息；refresh 从宿主重新取得当前操作事实。"""
-        request = self.prepare(operation)
+        request, selected = self.plan(operation)
         if request is None:
-            return operation.payload
+            return json.loads(selected)
         try:
             await present(request.public())
             await self.broker.wait(request.approval_id)

@@ -820,9 +820,10 @@ class HttpServer(Server):
                                             import_ids.append(client["target"])
                                         if client.get("import_target"):
                                             import_ids.append(client["import_target"])
-                                    body["import_jobs"] = imports.latest_jobs(
-                                        import_ids
-                                    )
+                                    (
+                                        body["import_jobs"],
+                                        body["import_tasks"],
+                                    ) = imports.job_snapshot(import_ids)
                         elif verb == _PROFILE_PREFETCH_VERB:
                             if payload != {}:
                                 raise ValidationError("profile prefetch requires an empty object")

@@ -99,11 +99,11 @@ class DeliveryAdapter:
             source_level=snapshot.level,
             source_version=snapshot.version,
         )
-        request = self.guard.prepare(operation)
+        request, selected = self.guard.plan(operation)
         if request is not None:
             with self._lock:
                 self._pending.add(request.approval_id)
-        return context, operation, request, self.guard.revision
+        return context, operation, request, self.guard.revision, selected
 
     def _audit(self, operation, outcome):
         if self.audit is not None:
@@ -148,7 +148,7 @@ class DeliveryAdapter:
     async def asend(self, *, host, hook, payload, send):
         request, operation, started = None, None, False
         try:
-            context, operation, request, revision = self._prepare(host, hook, payload)
+            context, operation, request, revision, candidate = self._prepare(host, hook, payload)
             self._audit(operation, "prepared")
             if request is not None:
                 result = self.present(request.public(), actor=operation.actor)
@@ -158,7 +158,7 @@ class DeliveryAdapter:
                 self._check(host, context, operation, revision)
                 selected = self.guard.claim(request, operation)
             else:
-                selected = operation.payload
+                selected = json.loads(candidate)
             async with self.sources.alease(context.actor, operation.source_version):
                 self._check(host, context, operation, revision)
                 await asyncio.to_thread(self._inherit, context)

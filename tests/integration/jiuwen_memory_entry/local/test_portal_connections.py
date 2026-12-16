@@ -513,6 +513,115 @@ def running_http_portal(config, *, port=None, host="127.0.0.1", log_path=None):
             _stop_process(server)
 
 
+@pytest.fixture(params=("local", "http"))
+def hermes_reconnect_portal(request, tmp_path, monkeypatch):
+    if request.param == "local":
+        home, discovery = request.getfixturevalue("service")
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(operator_url(home))
+        yield request.param, browser, home, discovery
+        return
+
+    default_home = MemoryHome(tmp_path / "resident-default")
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(default_home.root))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    config = tmp_path / "hermes-portal.yml"
+    memory = document_config(tmp_path / "documents")
+    memory["globals"]["memory_consolidation"] = {"enabled": False}
+    config.write_text(yaml.safe_dump({"memory_api": memory}), encoding="utf-8")
+    with running_http_portal(config) as browser:
+        yield request.param, browser, None, None
+
+
+@pytest.mark.timeout(180)
+def test_hermes_curated_skill_survives_real_portal_reconnect(
+    hermes_reconnect_portal, tmp_path
+):
+    portal_kind, browser, home, discovery = hermes_reconnect_portal
+    profile = tmp_path / "JIUWEN_HERMES_HOME" / "profiles" / "work"
+    profile.mkdir(parents=True)
+    config_path = profile / "config.yaml"
+    config_path.write_text("model: keep\n", encoding="utf-8")
+    skill = profile / "skills" / "jiuwen-memory" / "SKILL.md"
+    manifest = skill.with_name(".jiuwen-memory.json")
+
+    def mcp_launch():
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        return (config.get("mcp_servers") or {}).get("jiuwen-memory")
+
+    def token_active(token_db, token):
+        store = LocalTokenStore(str(token_db))
+        try:
+            return store.resolve(token) is not None
+        finally:
+            store.close()
+
+    cards = browser.perform("scan")
+    assert cards["hermes", "work"]["status"] == "available"
+    if home is not None:
+        give_test_clients_membership(home, discovery)
+
+    cards = browser.perform("connect", target=cards["hermes", "work"]["target"])
+    install_id = cards["hermes", "work"]["target"]
+    assert cards["hermes", "work"]["status"] == "connected"
+    assert mcp_launch()["env"]["JIUWEN_MEMORY_INSTALL"] == install_id
+    state_home = MemoryHome(Path(mcp_launch()["env"].get("JIUWEN_MEMORY_HTTP_STATE")
+                                 or mcp_launch()["env"]["JIUWEN_MEMORY_HOME"]))
+    token_db = (
+        state_home.root / "agent-tokens.db"
+        if portal_kind == "http"
+        else state_home.data_dir / "tokens.db"
+    )
+    token_path = state_home.installs_dir / install_id / "token"
+    old_token = token_path.read_text(encoding="utf-8").strip()
+    assert token_active(token_db, old_token)
+    assert skill.is_file() and manifest.is_file()
+
+    skill.write_bytes(skill.read_bytes() + b"\ncurator note\n")
+    skill_before, manifest_before = skill.read_bytes(), manifest.read_bytes()
+    cards = browser.perform(
+        "disconnect",
+        target=install_id,
+        expected_issues=("kept_changes",),
+    )
+    assert cards["hermes", "work"]["status"] == "disconnected"
+    assert mcp_launch() is None
+    assert not token_active(token_db, old_token)
+    assert skill.read_bytes() == skill_before
+    assert manifest.read_bytes() == manifest_before
+
+    cards = browser.perform(
+        "connect",
+        target=cards["hermes", "work"]["target"],
+        expected_issues=("kept_modified_skill",),
+    )
+    assert cards["hermes", "work"]["status"] == "connected"
+    assert cards["hermes", "work"]["target"] == install_id
+    assert mcp_launch()["env"]["JIUWEN_MEMORY_INSTALL"] == install_id
+    new_token = token_path.read_text(encoding="utf-8").strip()
+    assert new_token != old_token and token_active(token_db, new_token)
+    assert not token_active(token_db, old_token)
+    verified = browser.perform(
+        "verify",
+        target=cards["hermes", "work"]["verify_target"],
+    )["hermes", "work"]
+    assert verified["status"] == "connected"
+    assert skill.read_bytes() == skill_before
+    assert manifest.read_bytes() == manifest_before
+
+    cards = browser.perform(
+        "disconnect",
+        target=install_id,
+        expected_issues=("kept_changes",),
+    )
+    assert cards["hermes", "work"]["status"] == "disconnected"
+    assert mcp_launch() is None
+    assert not token_active(token_db, new_token)
+    assert skill.read_bytes() == skill_before
+    assert manifest.read_bytes() == manifest_before
+
+
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
 def test_http_portal_without_config_keeps_connection_after_restart(tmp_path, monkeypatch, host):
     if host == "::1":
@@ -746,7 +855,7 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
 
     def completed(browser, job):
         deadline = time.monotonic() + 20
-        while job["state"] == "running":
+        while job["state"] in {"queued", "running"}:
             assert time.monotonic() < deadline, job
             time.sleep(0.05)
             job = import_request(browser, "status", job_id=job["job_id"])["job"]
@@ -796,6 +905,8 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
         repeat = import_request(browser, "preview", **selection)
         assert (repeat["added"], repeat["already_imported"]) == (0, 2), repeat
         assert browser.agents()["import_jobs"][install_id]["job_id"] == job["job_id"]
+        task = browser.agents()["import_tasks"][0]
+        assert (task["job_id"], task["install_id"]) == (job["job_id"], install_id)
         if not durable:
             imported = next(
                 item for item in result["items"] if "mint tea" in memory_content(item)
@@ -892,7 +1003,7 @@ def test_http_portal_workbuddy_imports_only_memory_content(tmp_path, monkeypatch
             assert preview["added"] == expected, preview
             job = request("apply", plan_id=preview["plan_id"])["job"]
             deadline = time.monotonic() + 20
-            while job["state"] == "running":
+            while job["state"] in {"queued", "running"}:
                 assert time.monotonic() < deadline, job
                 time.sleep(0.05)
                 job = request("status", job_id=job["job_id"])["job"]
@@ -1022,7 +1133,7 @@ def _check_session_import(tmp_path, host, variant, source_path):
                 def apply_plan(plan_id):
                     job = request("apply", plan_id=plan_id)["job"]
                     deadline = time.monotonic() + 20
-                    while job["state"] == "running":
+                    while job["state"] in {"queued", "running"}:
                         assert time.monotonic() < deadline, job
                         time.sleep(0.05)
                         job = request("status", job_id=job["job_id"])["job"]
@@ -1069,6 +1180,7 @@ def _check_session_import(tmp_path, host, variant, source_path):
                     assert desktop["import_target"] == install_id
                     assert cards["dsh", "web"]["target"] == install_id
                     assert browser.agents()["import_jobs"][install_id]["job_id"] == job["job_id"]
+                    assert browser.agents()["import_tasks"][0]["job_id"] == job["job_id"]
                 repeat = request("preview", **selection)
                 assert (repeat["added"], repeat["already_imported"]) == (0, 1), repeat
 
@@ -1866,7 +1978,7 @@ def test_operator_portal_imports_history_into_the_bound_installation(
     assert preview["added"] == 1, preview
     job = import_request("apply", plan_id=preview["plan_id"])["job"]
     deadline = time.monotonic() + 20
-    while job["state"] == "running":
+    while job["state"] in {"queued", "running"}:
         assert time.monotonic() < deadline, job
         time.sleep(0.05)
         job = import_request("status", job_id=job["job_id"])["job"]
@@ -1939,7 +2051,7 @@ def test_operator_import_preserves_cli_sync_policy(service, tmp_path):
         "action": "apply", "install_id": source_id, "plan_id": preview["plan_id"],
     })[1]["job"]
     deadline = time.monotonic() + 20
-    while job["state"] == "running":
+    while job["state"] in {"queued", "running"}:
         assert time.monotonic() < deadline
         time.sleep(0.05)
         job = browser.call("agent_import", {
@@ -2058,7 +2170,7 @@ def test_operator_import_grants_are_partitioned_by_target(service, tmp_path):
         "action": "apply", "install_id": source_id, "plan_id": preview["plan_id"],
     })[1]["job"]
     deadline = time.monotonic() + 20
-    while job["state"] == "running":
+    while job["state"] in {"queued", "running"}:
         assert time.monotonic() < deadline
         time.sleep(0.05)
         job = first.call("agent_import", {
