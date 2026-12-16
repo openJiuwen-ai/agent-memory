@@ -395,12 +395,15 @@ def scope_namespace_logical_id(physical_id: str) -> str:
     当前版本；新旧版本由各后端的查询侧版本过滤隔离。认不出的形状原样返回，猜一个只会把
     记录算到别的 scope 头上。
     """
-    parts = physical_id.split(":", len(SCOPE_DIMS) + 1)
-    if len(parts) == len(SCOPE_DIMS) + 2 and parts[0] == SCOPE_NAMESPACE_VERSION:
-        return parts[-1]
-    if len(parts) == len(SCOPE_DIMS) + 1:  # 旧有损编码：五段 scope + 逻辑 ID
-        return parts[-1]
-    return physical_id
+    prefix = f"{SCOPE_NAMESPACE_VERSION}:"
+    if physical_id.startswith(prefix):
+        parts = physical_id[len(prefix):].split(":", len(SCOPE_DIMS))
+        return parts[-1] if len(parts) == len(SCOPE_DIMS) + 1 else physical_id
+    if "/" in physical_id.split(":", 1)[0]:
+        # 其他版本前缀（含 ``/``）与摘要型 ID 都不属于旧有损编码。
+        return physical_id
+    parts = physical_id.split(":", len(SCOPE_DIMS))
+    return parts[-1] if len(parts) == len(SCOPE_DIMS) + 1 else physical_id
 
 
 def scope_path_parts(scope: Scope) -> tuple[str, ...]:

@@ -39,6 +39,8 @@ def _plain(path: Path) -> str:
     直接比较 Path 会把同一目录判成不同位置（并发 insert 的 UT 必现误判）。
     """
     text = os.path.normcase(os.path.abspath(os.fspath(path)))
+    if text.startswith("\\\\?\\unc\\"):
+        return "\\\\" + text[8:]
     return text[4:] if text.startswith("\\\\?\\") else text
 
 

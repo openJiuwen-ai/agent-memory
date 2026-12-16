@@ -222,7 +222,7 @@ security 共同引用），把以下内容下沉到 `jiuwen_memory/common/_suppo
 |---|---|
 | `SCOPE_DIMS` | 原 `_DIMS`，五维元组 |
 | `scope_segments` | scope 定长五段渲染 |
-| `scope_namespace` | 版本化命名空间前缀（`v2` + 五段），锁键用它拼 `scope` 段 |
+| `scope_namespace` | 版本化命名空间前缀（`v2/:` + 五段），锁键用它拼 `scope` 段 |
 | `wrap_backend` | 后端异常归一为 `BackendError` |
 | `read_ssl_config` | 组件 `params` 下的 `ssl_verify` / `ssl_ca_cert` 读取与校验 |
 | `reject_url_tls_params` | 连接串自带 `ssl_*` 查询参数的拦截 |

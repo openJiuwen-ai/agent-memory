@@ -240,10 +240,25 @@ def test_milvus_primary_key_budget_covers_escaped_max_length() -> None:
 
 
 def test_logical_id_decodes_the_old_encoding_but_not_unknown_shapes() -> None:
-    """旧有损编码的物理 ID 仍可回退还原（历史文档只读不枚举）；认不出的形状原样返回。"""
-    legacy = ":".join((*scope_segments(_SPACE_A), "doc-1"))
-    assert scope_namespace_logical_id(legacy) == "doc-1"
-    assert scope_namespace_logical_id("v3:a:b:c:d:e:doc-1") == "v3:a:b:c:d:e:doc-1"
+    """旧有损编码的物理 ID（逻辑 ID 可含 ``:``）可回退；其他版本/摘要形状原样返回。"""
+    legacy = ":".join((*scope_segments(_SPACE_A), "doc:1"))
+    assert scope_namespace_logical_id(legacy) == "doc:1"
+    assert scope_namespace_logical_id("v3/:a:b:c:d:e:doc-1") == "v3/:a:b:c:d:e:doc-1"
+    assert scope_namespace_logical_id("v2/h:abc") == "v2/h:abc"
+    assert scope_namespace_logical_id("not-a-physical-id") == "not-a-physical-id"
+
+
+def test_local_fs_plain_normalizes_extended_unc_paths() -> None:
+    if os.name != "nt":
+        return
+    from pathlib import Path
+
+    from jiuwen_memory.storage.fs_impl import local_fs
+
+    plain = getattr(local_fs, "_plain")
+    assert plain(Path(r"\\?\UNC\server\share\file")) == plain(
+        Path(r"\\server\share\file")
+    )
 
 
 @pytest.mark.parametrize(
