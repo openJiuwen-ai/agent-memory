@@ -211,6 +211,8 @@ class LlmAdapter:
         self._calls = {}
         self._pending = set()
         self._cleanup = []
+        self.credential_sender = None
+        self.tool_projection = None
         self._native_provider = None
         self._lock = threading.RLock()
         self._closed = False
@@ -273,9 +275,10 @@ class LlmAdapter:
             raise SecurityDenied("当前模型主体或调用关联已改变")
         return call
 
-    def _prepare(self, endpoint, body):
-        call = self.current_call()
+    def _prepare(self, call, endpoint, body):
         payload = _chat_payload(body)
+        if self.tool_projection is not None:
+            self.tool_projection(call.context.actor, payload["messages"])
         target = self._targets.get((normalize_llm_endpoint(endpoint), payload["model"]))
         if target is None:
             call.stopped = True
@@ -297,7 +300,7 @@ class LlmAdapter:
             source_level=snapshot.level,
             source_version=snapshot.version,
         )
-        pending = self.guard.prepare(operation)
+        pending, selected = self.guard.plan(operation)
         if pending is not None:
             with self._lock:
                 self._pending.add(pending.approval_id)
@@ -308,7 +311,7 @@ class LlmAdapter:
             "protocol": target.protocol,
             "attempt": attempt,
         }
-        return call, operation, pending, public_target, self.guard.revision
+        return operation, pending, public_target, self.guard.revision, selected
 
     def _refresh(self, call, operation, revision):
         if self.current_call() is not call or revision != self.guard.revision:
@@ -360,9 +363,9 @@ class LlmAdapter:
         call, pending, sending, token = None, None, False, None
         try:
             call = self.current_call()
-            call, operation, pending, target, revision = self._prepare(endpoint, body)
+            operation, pending, target, revision, candidate = self._prepare(call, endpoint, body)
             if pending is None:
-                selected = operation.payload
+                selected = json.loads(candidate)
             else:
                 presented = self.present(self._public(pending, target))
                 if inspect.isawaitable(presented):

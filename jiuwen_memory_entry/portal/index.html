@@ -1012,6 +1012,7 @@ const messages = {
   agentMissing: ["未发现", "Not found"],
   agentAvailable: ["可接入", "Available"],
   agentConnected: ["已接入", "Connected"],
+  agentModifiedSkillKept: ["已接入 Hermes，保留了本地修改的技能。", "Connected to Hermes; your modified skill was preserved."],
   agentUnverified: ["待验证", "Needs verification"],
   agentCheckFailed: ["接入异常", "Connection failed"],
   agentVerify: ["验证连接", "Verify connection"],
@@ -2802,10 +2803,11 @@ function renderAgents() {
       if (clients.some(c => c.host === host && c.issue === reason && reason)) return '';
       return agentFailure(agentName({host}), reason);
     }
-    return msg({target_changed:'agentChanged', kept_changes:'agentKept', worker_timeout:'agentWorkerTimeout',
+    return msg({target_changed:'agentChanged', kept_changes:'agentKept',
+      kept_modified_skill:'agentModifiedSkillKept', worker_timeout:'agentWorkerTimeout',
       operator_homes_unavailable:'agentOperatorHomes', agent_import_busy:'agentImportBusy'}[issue] || 'agentFailed');
   }).filter(Boolean);
-  const hasError = issues.some(issue => issue !== 'kept_changes');
+  const hasError = issues.some(issue => !['kept_changes', 'kept_modified_skill'].includes(issue));
   agentFeedback(joinText(notes, '\n'), hasError ? 'error' : 'info');
 }
 

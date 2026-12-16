@@ -106,6 +106,43 @@ class MemoryAPI(ABC):
     可选的用户访问控制入口独立承接认证与终端响应，不属于机器工具目录。
     """
 
+    def read_agent_skill(
+        self, name: str, scope: Scope, *, revision: str, levels: frozenset[str],
+        security: RequestSecurityContext,
+    ) -> str:
+        """读取已配置技能目录中的当前版本。revision 为脱敏正文的 SHA-256。"""
+        raise ValidationError("agent skill disclosure unavailable")
+
+    def get_agent_artifact(
+        self, context: Context, kind: str, name: str, *, security: RequestSecurityContext,
+    ) -> tuple[MemoryUnit, str] | None:
+        """Return the verified masked artifact and its public document revision."""
+        raise ValidationError("agent artifact access unavailable")
+
+    def read_agent_summary(
+        self, context: Context, filename: str, *, revision: str, levels: frozenset[str],
+        security: RequestSecurityContext,
+    ) -> str:
+        """Read an authorized personal Dreaming artifact at its current revision."""
+        raise ValidationError("agent summary disclosure unavailable")
+
+    def credential_slots(
+        self, unit_id: str, scope: Scope, *, revision: str, security: RequestSecurityContext,
+    ) -> tuple[int, ...]:
+        """仅向已装配的受信任执行端返回当前正文中可引用的凭据序号。"""
+        raise ValidationError("credential discovery unavailable")
+
+    async def use_credential(self, ticket: str, *, security: RequestSecurityContext) -> None:
+        """消费宿主签发的一次性授权，只调用装配时登记的执行器。"""
+        raise ValidationError("credential execution unavailable")
+
+    def read_agent_original(
+        self, unit_id: str, scope: Scope, *, revision: str, levels: frozenset[str],
+        security: RequestSecurityContext,
+    ) -> str:
+        """仅在宿主授权范围内还原当前正文中的指定等级。不改变普通查询结果。"""
+        raise ValidationError("agent access to original content unavailable")
+
     def begin_human_view(
         self,
         payload: dict,

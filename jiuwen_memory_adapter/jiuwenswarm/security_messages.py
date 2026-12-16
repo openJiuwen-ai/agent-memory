@@ -17,6 +17,14 @@ MEMORY_PROVIDER = "swarm-memory"
 _NON_TEXT_SUBAGENTS = {"browser_agent", "cua_agent", "mobile_gui_agent"}
 
 
+def _require_text_agent(name, text):
+    if name not in _NON_TEXT_SUBAGENTS:
+        return
+    if isinstance(text, str) and "[JW-CRED:" in text:
+        raise SecurityDenied("无法核验此子 Agent 的最终页面和字段，暂不支持凭据代填")
+    raise SecurityDenied("此子 Agent 不支持受保护文本交付")
+
+
 @dataclass(frozen=True)
 class _PendingSpawn:
     name: str
@@ -174,7 +182,8 @@ class SwarmMessageGate:
         async def spawn_guarded(subagent_type, query, *, subagent_id=None, **kwargs):
             parent = self._plugin.current_run()
             if self.has_memory(parent.actor):
-                if subagent_type in _NON_TEXT_SUBAGENTS or kwargs.get("browser_capabilities"):
+                _require_text_agent(subagent_type, query)
+                if kwargs.get("browser_capabilities"):
                     raise SecurityDenied("此子 Agent 不支持受保护文本交付")
                 # Native status cards use these fields before the child's execution.
                 kwargs.update(display_name=None, role=None)
@@ -239,7 +248,8 @@ class SwarmMessageGate:
                 raise SecurityDenied("原生子 Agent 工具缺少文本参数")
             resume = str(inputs.get("resume_task_id") or "").strip()
             name = name.strip()
-            if not name or resume or name in _NON_TEXT_SUBAGENTS:
+            _require_text_agent(name, text)
+            if not name or resume:
                 raise SecurityDenied("此子 Agent 的任务输入不支持受保护文本交付")
             receipt = _PendingTask(name, parent, text, f"memoryVault task {uuid4().hex}")
             token = self._pending_child.set(receipt)

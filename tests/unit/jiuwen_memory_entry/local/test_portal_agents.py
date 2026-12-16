@@ -233,6 +233,60 @@ def test_failed_http_reconnect_persists_mcp_only_policy(tmp_path, monkeypatch):
     assert stored.hooks is False and stored.capture == "off"
 
 
+def test_http_hermes_reconnect_forwards_preserved_skill_result(tmp_path, monkeypatch):
+    home = MemoryHome(tmp_path / "http-state")
+    http = http_agents.HttpAgentTarget(8137, Scope(org="local", user="tester"))
+    http.prepare_home(home)
+    hermes = tmp_path / "JIUWEN_HERMES_HOME"
+    hermes.mkdir()
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes))
+    calls = []
+
+    def preserve_skill(_home, _install, *, http_url="", preserve_modified_skill=False):
+        calls.append((http_url, preserve_modified_skill))
+        return install.HostWriteResult(
+            [], preserved_modified_skill=preserve_modified_skill
+        )
+
+    monkeypatch.setattr(http_agents, "step_hosts", preserve_skill)
+    result = http.connect(
+        home,
+        SimpleNamespace(
+            host="hermes",
+            instance={"config_root": str(hermes.resolve()), "profile": "default"},
+        ),
+        preserve_modified_skill=True,
+    )
+
+    assert result.state == "complete", (result.issue, result.message)
+    assert result.preserved_modified_skill
+    assert calls == [(http.url, True)]
+
+
+def test_connect_reports_preserved_modified_skill_as_information(home, tmp_path, monkeypatch):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    root.mkdir()
+    (root / "config.yaml").write_text("model: test\n", encoding="utf-8")
+    snapshot = portal_agents.run_action(home, "scan", "")["snapshot"]
+    hermes = next(
+        card for card in client_cards(snapshot, [])
+        if card["host"] == "hermes" and card["target"]
+    )
+    monkeypatch.setattr(
+        install,
+        "connect",
+        lambda *_args, **_kwargs: install.ConnectResult(
+            "hermes-0123456789abcdef",
+            "complete",
+            preserved_modified_skill=True,
+        ),
+    )
+
+    result = portal_agents.run_action(home, "connect", hermes["target"])
+
+    assert result["issues"] == ["kept_modified_skill"]
+
+
 def test_catalog_selects_newest_failed_install(tmp_path):
     root = str(tmp_path)
     old = Installation(

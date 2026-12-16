@@ -365,6 +365,8 @@ def run_action(
     )
     issues = []
     for outcome in outcomes:
+        if outcome.preserved_modified_skill:
+            issues.append("kept_modified_skill")
         if outcome.state not in {"incomplete", "aborted", "unavailable"}:
             continue
         if outcome.issue == "target_changed":

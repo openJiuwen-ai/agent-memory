@@ -76,6 +76,7 @@
 - Hermes 历史会话授权到所选 profile 的 `state.db` 文件。会话读取用 `SourceAccess` 的只读事务，按会话 ID 配对消息，已授权的 `memories/` 根继续用于已有记忆。
 - 接管（`set_takeover`）只在 hook 开启、能力为 `supported`、宿主提供写入器且该安装同步已完成时才修改宿主配置；安装记录 `takeover` 保存原值，`disconnect`、关闭 hook、重连关闭 hook、`takeover off` 时恢复，用户改过的值保留。
 - 宿主配置只增不删：MCP、Skill、hook 分层写入，每层把 `merge + verify` 视为一个事务；verify 失败时按 merge 前文件快照恢复当前层，随后只清理该层本次新增的进程内插件/profile。MCP 验证成功后立即 checkpoint；CLI 后续层失败不撤销已成功层，保证已有 MCP/Skill 仍有断开清理记录；HTTP Portal 首次接入在后续层失败时按本次 checkpoint 快照恢复并清除条目，不能留下使用已撤销令牌的配置。Skill 的源、摘要、落盘和快照统一使用原始字节，避免 Windows 换行转换造成重连误判。合并写入保留其他工具条目，回滚只删本工具写的条目/本次写入且未被用户改动的字段，用户改过的保留并上报；安装身份包含 `config_root`，同一宿主不同配置根不得复用安装。DSH 记录实际覆盖的 profile，包含本次首次启动创建的 desktop；成功重连与原记录取并集，断开时只卸载这些 profile，本次创建的 desktop 仅在目录仍为空时删除；查询失败不得当成未安装。扫描、CLI 和 Portal 按配置根、profile、版别及项目定位实例，并按实际覆盖的实例取得同一组锁。
+- 只有 Portal 对单个 Hermes 实例的显式接入允许保留已被修改的受管技能：目标标准路径存在、清单格式和 Hermes 安装身份有效且实际摘要与清单不同，才可在本次接入跳过 Skill 层。技能和清单不改写、不更新归属；MCP 仍配置并验证，后续失败按原规则回滚。后台接入、无有效清单的同名技能和 MCP 冲突仍失败。
 - `migrate` 授权只来自旧配置或可信导出；无法确认主体时 `unverified` 并列出损失。目标 connector 必须在启用且覆盖目标项目的候选中与已确认 actor 唯一匹配，否则签发前报错；保留每个旧 connector 的 actor/project/enabled。用户存量任务记录迁移前 owner，事件样本按关联 task 补齐 owner，只读比较同一任务迁移前后 owner；未解析 owner 的 403 不算成功，必须有当前主体的读取后备探针；写入探针必须在独立验证任务中执行并检查 close 结果，核对失败恢复原 `service.yaml` 并留下 `service.yaml.failed`。`space recover-admin` 经运行中服务的空间组件维护接口执行，不写第二套存储，也不提升安装令牌。
 
 ## 与其他子目录的边界

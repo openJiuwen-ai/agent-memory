@@ -5,7 +5,8 @@ from types import MappingProxyType
 
 from openjiuwen.core.foundation.tool.schema import ToolOutput, ToolTimeoutResult
 from openjiuwen.core.runner.callback import AbortError
-from openjiuwen.core.single_agent.rail.base import AgentCallbackEvent, AgentRail
+from openjiuwen.core.single_agent.rail.base import AgentCallbackEvent
+from openjiuwen.harness.rails.interrupt.interrupt_base import BaseInterruptRail
 
 from ..agent_security.hooks import Hook
 from ..agent_security.runtime import SecurityDenied
@@ -18,12 +19,16 @@ SWARM_RAIL_CALLBACKS = MappingProxyType({
 })
 
 
-class JiuwenSecurityRail(AgentRail):
+class JiuwenSecurityRail(BaseInterruptRail):
     """Protect a DeepAgent with host-owned model, tool and source receipts."""
 
     priority = -1_000_000
 
-    def __init__(self, results, *, admit_model, admit_tool, current, inspect_results=None):
+    def __init__(
+        self, results, *, admit_model, admit_tool, current, inspect_results=None, memory_call=None,
+    ):
+        super().__init__()
+        self._memory_call = memory_call
         self._results = results
         self._admit_model = admit_model
         self._admit_tool = admit_tool
@@ -46,6 +51,14 @@ class JiuwenSecurityRail(AgentRail):
         self._require_admitted(self._admit_model, ctx, "模型")
 
     async def before_tool_call(self, ctx):
+        if self._memory_call is not None:
+            try:
+                view = await self._memory_call(ctx)
+                if view is not None:
+                    self._skip_tool(ctx, ctx.inputs.tool_call, view)
+                    return
+            except Exception:
+                raise AbortError("记忆操作未通过", cause=SecurityDenied("记忆检查未通过")) from None
         self._require_admitted(self._admit_tool, ctx, "工具")
 
     async def _message(self, message, hook, producer):
