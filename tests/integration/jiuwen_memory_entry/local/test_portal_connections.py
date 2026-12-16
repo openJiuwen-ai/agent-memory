@@ -53,9 +53,11 @@ from jiuwen_memory_entry.local.scan import (
     HOST_HOME_VARIABLES,
     SCAN_INTERVAL,
     ScanGrant,
+    instance_key,
     load_scan_grant,
     probe_all,
     record_scan_start,
+    save_scan_grant,
 )
 from jiuwen_memory_entry.local.sync.grant import new_grant
 from jiuwen_memory_entry.local.turns import TurnKey, TurnStore, scene_route
@@ -1663,6 +1665,66 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
     browser.perform("disconnect", target=enterprise_id)
     assert json.loads(enterprise_mcp.read_bytes()) == original
     assert fallback_mcp.read_bytes() == fallback_config
+
+
+def test_cli_scan_reconnects_a_portal_disconnected_agent(
+    service, tmp_path, monkeypatch, capsys
+):
+    home, discovery = service
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    codex.mkdir()
+    (codex / "config.toml").write_text('model = "fixture-offline"\n', encoding="utf-8")
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    assert cli.main(["portal", "--home", str(home.root)]) == 0
+    browser.bootstrap(capsys.readouterr().out.strip())
+    give_test_clients_membership(home, discovery)
+    cards = browser.perform("scan")
+    cards = browser.perform("connect", target=cards["codex", ""]["target"])
+    assert cards["codex", ""]["status"] == "connected"
+    codex_id = cards["codex", ""]["target"]
+
+    args = ["scan", "run", "--yes", "--dry-run", "--home", str(home.root)]
+    assert cli.main(args) == 0
+    output = capsys.readouterr().out
+    assert "scan: 1 instance(s) detected, 0 to connect, 1 only listed" in output
+    assert f"found: codex config_root={codex}" in output
+    assert "  connection: connected" in output
+    assert f"  install: {codex_id}" in output
+
+    cards = browser.perform("disconnect", target=codex_id)
+    assert cards["codex", ""]["status"] == "disconnected"
+    assert cli.main(args) == 0
+    output = capsys.readouterr().out
+    assert "scan: 1 instance(s) detected, 0 to connect, 1 only listed" in output
+    assert f"found: codex config_root={codex}" in output
+    assert "  connection: ignored" in output
+
+    save_scan_grant(home, ScanGrant(allowed=True, auto_connect=True))
+    hermes = tmp_path / "JIUWEN_HERMES_HOME"
+    hermes.mkdir()
+    (hermes / "config.yaml").write_text("model: offline\n", encoding="utf-8")
+    assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
+    capsys.readouterr()
+    codex_record = _load_install(home, codex_id)
+    assert codex_record is not None and codex_record.state == "disconnected"
+    hermes_records = []
+    for path in home.installs_dir.glob("*/install.json"):
+        record = _load_install(home, path.parent.name)
+        if record is not None and record.host == "hermes":
+            hermes_records.append(record)
+    assert [record.state for record in hermes_records] == ["connected"]
+
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+    assert cli.main(["scan", "run", "--home", str(home.root)]) == 0
+    capsys.readouterr()
+    reconnected = _load_install(home, codex_id)
+    assert reconnected is not None and reconnected.state == "connected"
+    grant = load_scan_grant(home)
+    codex_key = instance_key("codex", {"config_root": str(codex.resolve())})
+    assert codex_key not in grant.dismissed and codex_key in grant.included
+    cards = browser.perform("scan")
+    assert cards["codex", ""]["status"] == "connected"
 
 
 @pytest.fixture

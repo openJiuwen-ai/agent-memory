@@ -17,7 +17,12 @@ from jiuwen_memory_entry.local import discovery as discovery_module
 from jiuwen_memory_entry.local import install as install_module
 from jiuwen_memory_entry.local import scan as scan_module
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
-from jiuwen_memory_entry.local.install import STATE_CONNECTED, Installation, InstanceRef
+from jiuwen_memory_entry.local.install import (
+    STATE_CONNECTED,
+    STATE_INSTALLING,
+    Installation,
+    InstanceRef,
+)
 from jiuwen_memory_entry.local.scan import (
     SCAN_IGNORE_RESTORE_FAILED,
     SCAN_RUNTIME_SAVE_FAILED,
@@ -388,6 +393,24 @@ def _codex(tmp_path) -> ProbeResult:
     )
 
 
+def _record_install(home, result, state, *, mcp_check=""):
+    install_id = f"{result.host}-{state}"
+    install_module._write_record(
+        home,
+        Installation(
+            install_id=install_id,
+            host=result.host,
+            connector_id=install_id,
+            actor=Scope(org="local", agent=install_id),
+            project="default",
+            state=state,
+            instance=InstanceRef(result.host, **result.instance),
+            mcp_check=mcp_check,
+        ),
+    )
+    return install_id
+
+
 def _connected(key: str, install_id: str = "codex-1") -> ConnectOutcome:
     return ConnectOutcome(key, "codex", install_id, "complete", "connected codex")
 
@@ -606,7 +629,8 @@ def test_scan_background_with_auto_connect_off_only_lists(tmp_path, monkeypatch,
 
     assert connects == [], "with auto-connect off new instances are listed, not connected"
     output = capsys.readouterr().out
-    assert "found: codex" in output and "auto-connect is off" in output
+    assert "found: codex" in output
+    assert "  connection: eligible" in output and "auto-connect is off" in output
 
 
 def test_scan_yes_connects_candidates_without_a_terminal(tmp_path, monkeypatch):
@@ -658,7 +682,7 @@ def test_scan_with_auto_connect_off_connects_only_what_is_confirmed(tmp_path, mo
     assert connects == [((home, [result]), {"confirm": cli._auto_confirm, "background": False})]
 
 
-def test_scan_declined_instance_is_dismissed(tmp_path, monkeypatch, capsys):
+def test_scan_declined_instance_is_only_skipped_for_this_run(tmp_path, monkeypatch, capsys):
     home = _initialized(tmp_path)
     result = _codex(tmp_path)
     _probe(monkeypatch, result)
@@ -670,9 +694,198 @@ def test_scan_declined_instance_is_dismissed(tmp_path, monkeypatch, capsys):
     assert prompts == [f"connect codex config_root={tmp_path / 'codex'}? [Y/n] "], (
         "each found instance is offered once, default yes"
     )
-    assert load_scan_grant(home).dismissed == (instance_key("codex", result.instance),)
+    assert load_scan_grant(home).dismissed == (), "declining once is not a lasting dismissal"
     assert connects == [], "a declined instance is not connected"
-    assert "scan include" in capsys.readouterr().out, "the way back is printed"
+    output = capsys.readouterr().out
+    assert "not connected this time; automatic scans can connect it later" in output
+
+    assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
+
+    assert connects == [
+        (
+            (home, [result]),
+            {"confirm": cli._auto_confirm, "background": True},
+        )
+    ], "the confirmed one-run-only semantics leave the instance to background auto-connect"
+
+
+def test_scan_lists_both_profiles_from_one_shared_dsh_install(
+    tmp_path, monkeypatch, capsys
+):
+    home = _initialized(tmp_path)
+    root = tmp_path / "dsh"
+    install_id = "dsh-shared"
+    install_module._write_record(
+        home,
+        Installation(
+            install_id=install_id,
+            host="dsh",
+            connector_id=install_id,
+            actor=Scope(org="local", agent=install_id),
+            project="default",
+            state=STATE_CONNECTED,
+            instance=InstanceRef("dsh", str(root), profile="default"),
+            mcp_check="verified",
+        ),
+    )
+    results = [
+        ProbeResult(
+            host="dsh",
+            instance={"config_root": str(root), "profile": profile},
+            evidence=(str(root / "profiles" / profile),),
+            memory_roots=(),
+            importable=(),
+            state="found",
+        )
+        for profile in ("desktop", "web")
+    ]
+    save_scan_grant(home, replace(load_scan_grant(home), allowed=True))
+    _probe(monkeypatch, *results)
+    _no_terminal(monkeypatch)
+    connects = _record_connects(monkeypatch)
+
+    assert cli.main(["scan", "run", "--dry-run", "--home", str(home.root)]) == 0
+
+    output = capsys.readouterr().out
+    assert "scan: 2 instance(s) detected, 0 to connect, 2 only listed" in output
+    assert output.count("found: dsh ") == 2
+    assert output.count("  connection: connected") == 2
+    assert output.count(f"  install: {install_id}") == 2
+    assert "profile=desktop" in output and "profile=web" in output
+    assert connects == []
+
+
+def test_scan_lists_connected_and_disconnected_clients_without_writing(
+    tmp_path, monkeypatch, capsys
+):
+    home = _initialized(tmp_path)
+    codex = _codex(tmp_path)
+    hermes = ProbeResult(
+        host="hermes",
+        instance={"config_root": str(tmp_path / "hermes"), "profile": "default"},
+        evidence=(str(tmp_path / "hermes" / "config.yaml"),),
+        memory_roots=(str(tmp_path / "hermes"),),
+        importable=("fact",),
+        state="found",
+    )
+    install_id = _record_install(home, codex, STATE_CONNECTED, mcp_check="verified")
+    _record_install(home, hermes, install_module.STATE_DISCONNECTED)
+    hermes_key = instance_key("hermes", hermes.instance)
+    save_scan_grant(
+        home,
+        replace(load_scan_grant(home), allowed=True, dismissed=(hermes_key,)),
+    )
+    _probe(monkeypatch, codex, hermes)
+    _no_terminal(monkeypatch)
+    connects = _record_connects(monkeypatch)
+    before = (home.root / "scan.json").read_bytes()
+
+    assert cli.main(["scan", "run", "--dry-run", "--home", str(home.root)]) == 0
+
+    output = capsys.readouterr().out
+    assert "scan: 2 instance(s) detected, 0 to connect, 2 only listed" in output
+    assert f"found: codex config_root={tmp_path / 'codex'}" in output
+    assert "  connection: connected" in output
+    assert f"  install: {install_id}" in output
+    assert "  install_status: connected" in output
+    assert f"found: hermes profile=default config_root={tmp_path / 'hermes'}" in output
+    assert "  connection: ignored" in output
+    assert connects == [], "a scan preview changes neither connection state nor eligibility"
+    assert (home.root / "scan.json").read_bytes() == before
+
+
+def test_scan_explicitly_reconnects_excluded_instance(tmp_path, monkeypatch, capsys):
+    home = _initialized(tmp_path)
+    result = _codex(tmp_path)
+    key = instance_key("codex", result.instance)
+    _record_install(home, result, install_module.STATE_DISCONNECTED)
+    save_scan_grant(home, replace(load_scan_grant(home), allowed=True, dismissed=(key,)))
+    _probe(monkeypatch, result)
+    prompts = _terminal(monkeypatch, ["y"])
+    connects = _record_connects(monkeypatch)
+
+    assert cli.main(["scan", "run", "--home", str(home.root)]) == 0
+
+    label = f"codex config_root={tmp_path / 'codex'}"
+    assert prompts == [f"connect {label}? [y/N] "]
+    assert connects == [
+        (
+            (home, [result]),
+            {"confirm": cli._auto_confirm, "allow_excluded": True},
+        )
+    ]
+    assert "  connection: ignored" in capsys.readouterr().out
+
+
+def test_scan_prompts_to_retry_failed_restricted_instance(
+    tmp_path, monkeypatch, capsys
+):
+    home = _initialized(tmp_path)
+    result = _codex(tmp_path)
+    key = instance_key("codex", result.instance)
+    _record_install(
+        home,
+        result,
+        STATE_INSTALLING,
+        mcp_check="mcp_start_failed",
+    )
+    save_scan_grant(home, replace(load_scan_grant(home), allowed=True, dismissed=(key,)))
+    _probe(monkeypatch, result)
+    prompts = _terminal(monkeypatch, ["y"])
+    connects = _record_connects(monkeypatch)
+
+    assert cli.main(["scan", "run", "--home", str(home.root)]) == 0
+
+    label = f"codex config_root={tmp_path / 'codex'}"
+    assert prompts == [f"connect {label}? [y/N] "]
+    assert connects == [
+        (
+            (home, [result]),
+            {"confirm": cli._auto_confirm, "allow_excluded": True},
+        )
+    ]
+    output = capsys.readouterr().out
+    assert "  connection: ignored" in output
+    assert "  install_status: failed" in output
+    assert "  install_issue: mcp_start_failed" in output
+
+
+def test_scan_declining_excluded_instance_keeps_its_restriction(
+    tmp_path, monkeypatch, capsys
+):
+    home = _initialized(tmp_path)
+    result = _codex(tmp_path)
+    key = instance_key("codex", result.instance)
+    _record_install(home, result, install_module.STATE_DISCONNECTED)
+    grant = replace(load_scan_grant(home), allowed=True, dismissed=(key,))
+    save_scan_grant(home, grant)
+    _probe(monkeypatch, result)
+    prompts = _terminal(monkeypatch, ["n"])
+    connects = _record_connects(monkeypatch)
+
+    assert cli.main(["scan", "run", "--home", str(home.root)]) == 0
+
+    assert prompts == [f"connect codex config_root={tmp_path / 'codex'}? [y/N] "]
+    assert connects == []
+    assert load_scan_grant(home) == grant
+    assert "  connection: ignored" in capsys.readouterr().out
+
+
+def test_scan_without_terminal_does_not_reconnect_excluded_instance(
+    tmp_path, monkeypatch
+):
+    home = _initialized(tmp_path)
+    result = _codex(tmp_path)
+    key = instance_key("codex", result.instance)
+    _record_install(home, result, install_module.STATE_DISCONNECTED)
+    save_scan_grant(home, replace(load_scan_grant(home), allowed=True, dismissed=(key,)))
+    _probe(monkeypatch, result)
+    _no_terminal(monkeypatch)
+    connects = _record_connects(monkeypatch)
+
+    assert cli.main(["scan", "run", "--home", str(home.root)]) == 0
+
+    assert connects == [], "automatic and unattended runs keep respecting the old decision"
 
 
 def test_scan_dry_run_lists_without_connecting(tmp_path, monkeypatch, capsys):

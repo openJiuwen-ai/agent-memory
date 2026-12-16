@@ -168,6 +168,25 @@ def test_connected_instance_is_skipped(home, connect, tmp_path):
     assert connect.calls == [], "connect must not run again for a connected instance"
 
 
+def test_connected_instance_wins_over_an_old_exclusion(home, connect, tmp_path):
+    codex = {"config_root": str(tmp_path / "codex")}
+    install_id = _record(home, "codex", codex, STATE_CONNECTED)
+    save_scan_grant(
+        home,
+        replace(
+            load_scan_grant(home),
+            dismissed=(instance_key("codex", codex),),
+        ),
+    )
+
+    (outcome,) = connect_results(
+        home, [_found("codex", codex)], allow_excluded=True
+    )
+
+    assert (outcome.state, outcome.install_id) == ("skipped", install_id)
+    assert connect.calls == [], "a historical exclusion cannot cause a duplicate install"
+
+
 def test_disconnected_instance_is_dismissed_and_not_reconnected(home, connect, tmp_path):
     codex = {"config_root": str(tmp_path / "codex")}
     key = instance_key("codex", codex)
@@ -218,6 +237,149 @@ def test_dismissed_or_manual_instance_is_not_connected(home, connect, tmp_path):
     assert candidates(home, report, load_scan_grant(home)) == []
     assert connect_results(home, report.results)[0].state == "dismissed"
     assert connect.calls == [], "an ignored instance is only listed, never connected"
+
+
+def test_explicit_retry_keeps_exclusion_after_failure(home, connect, tmp_path):
+    codex = {"config_root": str(tmp_path / "codex")}
+    key = instance_key("codex", codex)
+    _record(home, "codex", codex, STATE_DISCONNECTED)
+    connect.script = ["incomplete"]
+
+    (outcome,) = connect_results(
+        home, [_found("codex", codex)], allow_excluded=True
+    )
+
+    assert outcome.state == "incomplete"
+    assert load_scan_grant(home).dismissed == (key,), (
+        "the retry protects the client before changing its install record"
+    )
+    assert candidates(home, _report(_found("codex", codex)), load_scan_grant(home)) == []
+
+
+def test_explicit_retry_restores_auto_connect_only_after_success(
+    home, monkeypatch, tmp_path
+):
+    codex = {"config_root": str(tmp_path / "codex")}
+    key = instance_key("codex", codex)
+    install_id = _record(home, "codex", codex, STATE_DISCONNECTED)
+    save_scan_grant(home, replace(load_scan_grant(home), dismissed=(key,)))
+    fake_connect, calls = connect_double(
+        home,
+        instance=codex,
+        install_id=install_id,
+        require_snapshot=True,
+    )
+    monkeypatch.setattr(install_module, "connect", fake_connect)
+
+    (outcome,) = connect_results(
+        home, [_found("codex", codex)], allow_excluded=True
+    )
+
+    assert outcome.state == "complete"
+    assert calls[0][1]["reconnect_id"] == install_id
+    assert calls[0][1]["restore_scan"] is True
+    grant = load_scan_grant(home)
+    assert key not in grant.dismissed and key in grant.included
+    assert scan_module.classify_results(
+        home, _report(_found("codex", codex)), grant
+    )[0].state == "connected"
+
+
+def test_explicit_retry_reports_partial_success_when_restriction_restore_fails(
+    home, monkeypatch, tmp_path
+):
+    codex = {"config_root": str(tmp_path / "codex")}
+    key = instance_key("codex", codex)
+    _record(home, "codex", codex, STATE_DISCONNECTED)
+    save_scan_grant(home, replace(load_scan_grant(home), dismissed=(key,)))
+    fake_connect, calls = connect_double(
+        home,
+        instance=codex,
+        install_id="codex-1",
+        state="partial",
+        require_snapshot=True,
+    )
+    monkeypatch.setattr(install_module, "connect", fake_connect)
+
+    (outcome,) = connect_results(
+        home, [_found("codex", codex)], allow_excluded=True
+    )
+
+    assert outcome.state == "partial"
+    assert calls[0][1]["restore_scan"] is True
+    grant = load_scan_grant(home)
+    assert key in grant.dismissed, "the failed cleanup must remain visible"
+    assert grant.pending_sync == ("codex-1",), "a live connection still awaits sync"
+
+
+def test_explicit_retry_keeps_manual_restriction_when_cancelled(home, connect, tmp_path):
+    codex = {"config_root": str(tmp_path / "codex")}
+    key = instance_key("codex", codex)
+    save_scan_grant(home, replace(load_scan_grant(home), manual=(key,)))
+    connect.script = ["aborted"]
+
+    (outcome,) = connect_results(
+        home, [_found("codex", codex)], allow_excluded=True
+    )
+
+    assert outcome.state == "aborted"
+    assert load_scan_grant(home).manual == (key,)
+    assert candidates(home, _report(_found("codex", codex)), load_scan_grant(home)) == []
+
+
+def test_explicit_retry_still_requires_the_scan_grant(
+    tmp_path, connect,
+):
+    home = MemoryHome(tmp_path / "memory")
+    _record(home, "codex", {"config_root": str(tmp_path / "codex")}, STATE_DISCONNECTED)
+
+    (outcome,) = connect_results(
+        home,
+        [_found("codex", {"config_root": str(tmp_path / "codex")})],
+        allow_excluded=True,
+    )
+
+    assert (outcome.state, outcome.message) == ("skipped", "scan is not allowed")
+    assert connect.calls == []
+    assert load_scan_grant(home) == ScanGrant()
+
+
+def test_explicit_retry_stops_after_scan_is_revoked(home, monkeypatch, tmp_path):
+    codex = {"config_root": str(tmp_path / "codex")}
+    hermes = {"config_root": str(tmp_path / "hermes")}
+    first, second = _found("codex", codex), _found("hermes", hermes)
+    save_scan_grant(
+        home,
+        replace(
+            load_scan_grant(home),
+            allowed=True,
+            dismissed=(
+                instance_key("codex", codex),
+                instance_key("hermes", hermes),
+            ),
+        ),
+    )
+
+    def revoke(_host, _options):
+        save_scan_grant(
+            home, change_scan_grant(load_scan_grant(home), allowed=False)
+        )
+
+    fake_connect, calls = connect_double(
+        home,
+        instance=codex,
+        install_id="codex-1",
+        during=revoke,
+        require_snapshot=True,
+    )
+    monkeypatch.setattr(install_module, "connect", fake_connect)
+
+    outcomes = connect_results(home, [first, second], allow_excluded=True)
+
+    assert [host for host, _options in calls] == ["codex"], (
+        "revoking scan permission stops the remaining retries"
+    )
+    assert outcomes[1].state == "skipped"
 
 
 def test_interrupted_install_is_resumed(home, connect, tmp_path):
@@ -716,7 +878,7 @@ def test_connect_results_requires_the_scan_grant(tmp_path, monkeypatch):
     assert load_scan_grant(memory) == ScanGrant(), "refusing writes nothing"
 
 
-def test_only_selected_hermes_connect_allows_preserving_modified_skill(home, monkeypatch):
+def test_explicit_hermes_reconnects_preserve_modified_skill(home, monkeypatch):
     calls = []
 
     def connect(_home, host, **options):
@@ -736,11 +898,14 @@ def test_only_selected_hermes_connect_allows_preserving_modified_skill(home, mon
         [_found("hermes", {"config_root": "/home/me/.hermes", "profile": "other"})],
         background=True,
     )
+    explicit, = connect_results(home, [hermes], allow_excluded=True)
 
     assert selected.preserved_modified_skill
     assert calls[0][1]["preserve_modified_skill"] is True
     assert not background.preserved_modified_skill
     assert "preserve_modified_skill" not in calls[1][1]
+    assert explicit.preserved_modified_skill
+    assert calls[2][1]["preserve_modified_skill"] is True
 
 
 def test_revoked_grant_connects_nothing(tmp_path, home, monkeypatch):
