@@ -36,6 +36,8 @@ fallback 仍来自真实 `MemoryUnit`。
    TemporalEntity 投影为一个实体级 `RetrievedItem`，其 Entity id 不得当作 MemoryUnit id
    点读。Source fallback 在最终投影后占用受控槽位并携带消息时间。
 7. **精度不造假**：year/month/day 使用半开区间，年/月不得补成虚构的具体日期。
+   组装时先保留 DAY 原始日期，再转换历史 UTC 零点区间，仅调整查询视图。
+   直达 Property 重排与实体投影共享日历标签格式，Shrinker 只使用属性名和值。
 8. **失败可降级**：Schema 时序支路失败时记录 TEMPORAL 通道错误，普通候选链路继续工作。
 9. **Property 直达召回可与普通召回并行**：parse 后立即提交 Property 直达召回 future，
    普通 pipeline 完成后（disclosure 后）join；Entity 路径仍后处理，Entity seed 仍依赖

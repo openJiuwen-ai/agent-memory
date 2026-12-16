@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.factory.factory import Factory
-from jiuwen_memory.common.time_utils import as_utc
+from jiuwen_memory.common.time_utils import as_utc, local_calendar_boundary, local_calendar_date
 from jiuwen_memory.common.type_def import (
     ContentLayers,
     MemoryUnit,
@@ -194,7 +194,11 @@ def _event_date_str(unit: MemoryUnit) -> str:
     t_event = getattr(temporal, "t_event", None) if temporal is not None else None
     if t_event is None:
         return ""
-    return t_event.strftime("%Y-%m-%d")
+    if t_event.utcoffset() is not None:
+        day = local_calendar_date(t_event)
+        if local_calendar_boundary(datetime.combine(day, datetime.min.time())) == t_event:
+            return day.isoformat()
+    return t_event.date().isoformat()
 
 
 def _strip_date_prefix(text: str, event_date: str) -> str:

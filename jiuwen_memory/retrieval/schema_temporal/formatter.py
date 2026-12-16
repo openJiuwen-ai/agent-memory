@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
+from jiuwen_memory.common.time_utils import calendar_label_date
+
 from .model import EventTimePrecision, SchemaPropertyEntry, TemporalEntity
 
 
@@ -49,10 +53,17 @@ def _format_time(entry: SchemaPropertyEntry) -> str:
         if entry.message_time is None:
             return "undated"
         return f"event time not stated; source message {entry.message_time.date().isoformat()}"
-    if entry.event_precision is EventTimePrecision.YEAR:
-        return f"{value.year:04d}"
-    if entry.event_precision is EventTimePrecision.MONTH:
-        return f"{value.year:04d}-{value.month:02d}"
-    if entry.event_precision is EventTimePrecision.DAY:
-        return value.date().isoformat()
+    return format_event_label(value, entry.event_precision, entry.calendar_date)
+
+
+def format_event_label(
+    value: datetime, precision: EventTimePrecision, original: object = None,
+) -> str:
+    """Share calendar labels between direct property reranking and entity projection."""
+    if precision == EventTimePrecision.YEAR:
+        return f"{calendar_label_date(value).year:04d}"
+    if precision == EventTimePrecision.MONTH:
+        return calendar_label_date(value).isoformat()[:7]
+    if precision == EventTimePrecision.DAY:
+        return calendar_label_date(value, original).isoformat()
     return value.isoformat()
