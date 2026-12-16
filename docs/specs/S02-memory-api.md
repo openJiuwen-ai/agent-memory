@@ -297,7 +297,17 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 
 接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。同名宿主配置已被占用或编辑时返回 `connect_failed:<host>:host_config_conflict`。
 
+本机 Codex、Hermes 的标准旧版 MCP 配置若只记录 `JIUWEN_MEMORY_INSTALL` 而没有服务目录，
+且不满足当前安装的精确归属检查，返回 `connect_failed:<host>:legacy_host_config`，卡片的 `issue`
+同为 `legacy_host_config`。Hermes 旧版裸 `python` 启动形式也属此类。此状态表示归属不明，
+不是可自动接管的失效安装；客户端须提供备份、核对原服务归属及手动补全目录和解释器路径的指引。
+确认原连接已废弃且属于当前服务后，用户可在宿主配置中补充真实 `JIUWEN_MEMORY_HOME` 与解释器
+绝对路径，再重新接入。不能以当前目录查不到旧 ID 作为跨服务认领依据。
+
 `issues` 同时可返回信息码 `kept_modified_skill`。它只出现在获准管理的用户主动对单个 Hermes 实例执行 `connect` 时：MCP 已重新配置并验证，而本工具管理的技能因内容摘要变化被保留。该码表示连接已经完成、技能内容和归属未升级，不是连接失败；调用方不得把它显示为错误。
+
+Codex 与 Hermes 的同名标准 Local MCP 配置若指向当前服务目录，且引用的旧安装目录已不存在，重新接入可将其替换为本次安装的桥接配置。仅认可生成的宿主安装 ID、标准启动参数和环境字段；保留其他服务目录、仍有安装目录及自定义配置的冲突行为。恢复不扩大断开或回滚的归属范围。恢复共享 Skill 时，仅将本次恢复确认失效的旧安装归属替换为当前安装；原有内容摘要校验、
+其他安装归属与每层失败恢复保持有效，避免断开最后一个有效安装后仍因失效归属保留 Skill。
 
 #### 任务记忆
 

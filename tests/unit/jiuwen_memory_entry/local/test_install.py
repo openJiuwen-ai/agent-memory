@@ -8,7 +8,7 @@ import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -126,6 +126,41 @@ def home(tmp_path, monkeypatch) -> MemoryHome:
 
 def _hooks(tmp_path) -> dict:
     return json.loads((tmp_path / "codex" / "hooks.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("host", ["codex", "hermes"])
+def test_ambiguous_legacy_config_reports_a_specific_migration_issue(home, tmp_path, monkeypatch, host):
+    import sys
+
+    import tomlkit
+
+    from jiuwen_memory_entry.local.portal_catalog import client_cards
+
+    host_home = tmp_path / host
+    host_home.mkdir()
+    monkeypatch.setenv(f"JIUWEN_{host.upper()}_HOME", str(host_home))
+    config = host_home / ("config.toml" if host == "codex" else "config.yaml")
+    entry = {
+        "command": sys.executable if host == "codex" else "python",
+        "args": ["-m", "jiuwen_memory_adapter.continuity.mcp"],
+        "env": {"JIUWEN_MEMORY_INSTALL": f"{host}-0000000000000000"},
+    }
+    data = {"mcp_servers": {"jiuwen-memory": entry}}
+    config.write_text(
+        tomlkit.dumps(data) if host == "codex" else yaml.safe_dump(data), encoding="utf-8",
+    )
+    before = config.read_bytes()
+
+    result = connect(home, host, hooks=False)
+
+    assert result.state == "incomplete" and result.issue == "legacy_host_config"
+    assert "JIUWEN_MEMORY_HOME" in result.message
+    assert config.read_bytes() == before
+    stored = install_module.select_install(home, host, install_id=result.install_id)
+    assert stored.mcp_check == "legacy_host_config"
+    snapshot = {"instances": [{"host": host, "instance": asdict(stored.instance)}]}
+    cards = [card for card in client_cards(snapshot, [stored]) if card["host"] == host]
+    assert any(card["status"] == "failed" and card["issue"] == result.issue for card in cards)
 
 
 def test_swarm_cli_defaults_to_plugin_controlled_capture(home, monkeypatch):
