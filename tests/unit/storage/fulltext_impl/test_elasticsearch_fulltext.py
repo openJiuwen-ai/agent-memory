@@ -24,6 +24,7 @@ class _FakeIndices:
         self.created: dict | None = None
         self.updated: dict | None = None
         self.analyzed: dict | None = None
+        self.refreshed: str | None = None
         self.analyze_tokens: list[str] = []
 
     def exists(self, *, index: str) -> bool:
