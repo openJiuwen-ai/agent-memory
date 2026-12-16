@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-15 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
@@ -463,6 +463,10 @@ ConfigSource
 - PolicyManager 键（`scope.require_space`、lifecycle 目标等）**不是** ConfigSource key。
 
 ### 同实例晚绑定（优先）与多实例切换（次选）
+
+`RoutingKVStore.auxiliary_key_max_chars` 取自当前绑定或活动的 KV。Schema 属性索引在
+一次 Scope 变更内通过 `bind_coordination` 绑定存储，在同一实例上选择成员键格式和执行写删。
+下次变更重新解析活动存储。该属性由后端提供，无需新增 YAML 配置。
 
 ```text
 优先——同实例晚绑定：

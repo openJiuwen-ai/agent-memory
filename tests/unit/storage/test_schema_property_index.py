@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -122,6 +124,185 @@ def test_index_is_scope_isolated_and_returns_stable_unique_ids() -> None:
 
     assert index.lookup(scope_a, "person:alice").unit_ids == ["property-1", "property-2"]
     assert index.lookup(scope_b, "person:alice").unit_ids == ["property-3"]
+
+
+@pytest.mark.parametrize("limit", [None, 175, 174, 165, 154])
+def test_membership_format_respects_store_limit(limit: int | None) -> None:
+    kv = InMemoryKVStore()
+    kv.auxiliary_key_max_chars = limit
+    index = SchemaPropertyIndex(kv, lookup_batch_threshold=1)
+    entity = "person:青岚"
+    unit = _property("属性" * 50, entity)
+    index.upsert([unit])
+    index.upsert([unit])
+    scope = unit.scope
+    entity_digest = hashlib.sha256(entity.encode()).hexdigest()
+    prefix = f"/schema/entity-properties/v1/entities/{entity_digest}/members/"
+    [(key, raw_id)] = kv.scan(scope, prefix)
+    digest = hashlib.sha256(unit.id.encode())
+    assert raw_id == unit.id.encode()
+    if limit is None or limit >= 175:
+        assert key == prefix + digest.hexdigest()
+        assert len(key) == 175
+    else:
+        assert len(key) == 154
+        leaf = key.removeprefix(prefix)
+        assert base64.urlsafe_b64decode(leaf + "=") == digest.digest()
+    assert index.lookup(scope, entity).unit_ids == [unit.id]
+    assert index.lookup_batch(scope, [entity, "other"])[entity].unit_ids == [unit.id]
+    updated = _property(unit.id, "person:bob")
+    index.upsert([updated])
+    assert not kv.scan(scope, prefix)
+    assert index.lookup(scope, "person:bob").unit_ids == [unit.id]
+    index.remove_with_scope(scope, [unit.id])
+    assert not kv.scan(scope, "/schema/entity-properties/v1/entities/")
+
+
+def test_limited_store_reopens_and_removes_without_probing_long_keys(tmp_path) -> None:
+    from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
+
+    class LimitedStore(SQLiteKVStore):
+        auxiliary_key_max_chars = 165
+
+        def exists(self, scope, key):
+            assert len(key) <= self.auxiliary_key_max_chars
+            return super().exists(scope, key)
+
+        def delete(self, scope, key):
+            assert len(key) <= self.auxiliary_key_max_chars
+            return super().delete(scope, key)
+
+    path = str(tmp_path / "properties.db")
+    unit = _property("persistent", "person:alice")
+    store = LimitedStore(path)
+    try:
+        SchemaPropertyIndex(store).upsert([unit])
+        assert max(len(key) for key, _ in store.scan(unit.scope, "/schema/")) == 154
+    finally:
+        store.close()
+
+    reopened = LimitedStore(path)
+    try:
+        index = SchemaPropertyIndex(reopened)
+        assert index.lookup(unit.scope, "person:alice").unit_ids == [unit.id]
+        index.remove([unit])
+        assert index.lookup(unit.scope, "person:alice").unit_ids == []
+        assert not reopened.scan(unit.scope, "/schema/entity-properties/v1/entities/")
+    finally:
+        reopened.close()
+
+
+def test_membership_too_short_key_limit_rejects_truncation() -> None:
+    kv = InMemoryKVStore()
+    kv.auxiliary_key_max_chars = 153
+    index = SchemaPropertyIndex(kv)
+    unit = _property("u1", "person:alice")
+    with pytest.raises(BackendError, match="key limit"):
+        index.upsert([unit])
+    assert not index.lookup(unit.scope, "person:alice").indexed
+    assert not kv.scan(unit.scope, "/schema/entity-properties/v1/entities/")
+
+
+@pytest.mark.parametrize("operation", ["remove", "move", "rollback", "forward_only"])
+@pytest.mark.parametrize("both", [False, True])
+def test_wide_store_cleans_existing_compact_membership(operation: str, both: bool) -> None:
+    kv = InMemoryKVStore()
+    index = SchemaPropertyIndex(kv, lookup_batch_threshold=1)
+    unit = _property("legacy-id", "person:alice")
+    scope = unit.scope
+    index.upsert([unit])
+    [(old, raw)] = kv.scan(scope, "/schema/entity-properties/v1/entities/")
+    prefix = old.rsplit("/", 1)[0] + "/"
+    leaf = base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode()
+    if not both:
+        kv.delete(scope, old)
+    kv.insert(scope, prefix + leaf, raw)
+    assert index.lookup(scope, "person:alice").unit_ids == [unit.id]
+    batch = index.lookup_batch(scope, ["person:alice", "other"])
+    assert batch["person:alice"].unit_ids == [unit.id]
+    if operation == "move":
+        index.upsert([_property(unit.id, "person:bob")])
+        assert index.lookup(scope, "person:bob").unit_ids == [unit.id]
+    elif operation == "rollback":
+        index.remove_with_scope(scope, [unit.id])
+    elif operation == "forward_only":
+        index.mark_forward_only([unit])
+    else:
+        index.remove([unit])
+    assert kv.scan(scope, prefix) == []
+    assert index.lookup(scope, "person:alice").unit_ids == []
+
+
+def test_unsupported_limit_preserves_existing_scope_on_repair() -> None:
+    kv = InMemoryKVStore()
+    index = SchemaPropertyIndex(kv)
+    unit = _property("u1", "person:alice")
+    index.upsert([unit])
+    index.mark_forward_only([_property("hidden", "person:bob")])
+    before = kv.scan(unit.scope, "/schema/")
+    kv.auxiliary_key_max_chars = 153
+    with pytest.raises(BackendError, match="key limit"):
+        index.repair_scope(unit.scope)
+    assert kv.scan(unit.scope, "/schema/") == before
+    index.invalidate_scope(unit.scope)
+    assert not index.lookup(unit.scope, "person:alice").indexed
+
+
+def test_active_kv_and_its_key_limit_stay_bound_during_write(privacy) -> None:
+    from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
+    from jiuwen_memory.config.routing import ActiveRouter, RoutingKVStore
+    from jiuwen_memory.storage._privacy_kv import PrivacyKVStore
+
+    config = DictConfigSource({"kv_store.active": "short"})
+
+    class SwitchOnWrite(InMemoryKVStore):
+        auxiliary_key_max_chars = 165
+
+        def insert(self, scope, key, value, ttl=0.0):
+            config.put("kv_store.active", "wide")
+            super().insert(scope, key, value, ttl)
+
+    short, wide = SwitchOnWrite(), InMemoryKVStore()
+    router = ActiveRouter(
+        namespace="kv_store",
+        instances={"short": short, "wide": wide},
+        config_source=config,
+        default_name="short",
+    )
+    index = SchemaPropertyIndex(PrivacyKVStore(RoutingKVStore(router), privacy))
+    unit = _property("u1", "person:alice")
+    index.upsert([unit])
+    assert SchemaPropertyIndex(short).lookup(unit.scope, "person:alice").unit_ids == [unit.id]
+    assert not wide.scan(unit.scope, "/schema/")
+    index.upsert([unit])
+    prefix = "/schema/entity-properties/v1/entities/"
+    for kv, length in [(short, 154), (wide, 175)]:
+        [(key, _)] = kv.scan(unit.scope, prefix)
+        assert len(key) == length
+
+
+def test_sharded_kv_uses_encrypted_passthrough_limit(privacy_crypto) -> None:
+    from jiuwen_memory.storage.kv_impl.encrypted_kv_store import EncryptedKVStore
+    from jiuwen_memory.storage.kv_impl.shard_routed_kv import ShardRoutedKVStore
+    from jiuwen_memory.storage.shard_routing import RuleBasedShardResolver
+
+    raw = InMemoryKVStore()
+    raw.auxiliary_key_max_chars = 165
+    store = ShardRoutedKVStore(
+        resolver=RuleBasedShardResolver(shards=["main"], default_shard="main", rules=[]),
+        passthrough=EncryptedKVStore(raw, privacy_crypto),
+        placement=InMemoryKVStore(),
+        shard_stores={"main": InMemoryKVStore()},
+    )
+    index = SchemaPropertyIndex(store)
+    unit = _property("u1", "person:alice")
+    index.upsert([unit])
+    [(key, ciphertext)] = raw.scan(unit.scope, "/schema/entity-properties/v1/entities/")
+    assert len(key) == 154
+    assert ciphertext != unit.id.encode()
+    assert index.lookup(unit.scope, "person:alice").unit_ids == [unit.id]
+    index.remove([unit])
+    assert not raw.exists(unit.scope, key)
 
 
 def test_upsert_moves_membership_when_entity_changes() -> None:

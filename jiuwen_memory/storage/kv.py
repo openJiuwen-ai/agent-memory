@@ -105,6 +105,9 @@ class MigrationVerificationError(BackendError):
 
 
 class KVStore(BaseStore):
+    # Maximum character count for auxiliary keys (outside /memory/).
+    # None keeps the historical format for stores without an advertised limit.
+    auxiliary_key_max_chars: int | None = None
     supports_atomic_batch = False
 
     def compare_and_swap_many(

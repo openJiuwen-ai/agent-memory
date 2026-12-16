@@ -28,6 +28,10 @@ class PrivacyKVStore(KVStore):
     def store_type(self):
         return self._delegate.store_type()
 
+    @property
+    def auxiliary_key_max_chars(self) -> int | None:
+        return self._delegate.auxiliary_key_max_chars
+
     def backend_info(self) -> tuple[str, str | None]:
         return self._delegate.backend_info()
 

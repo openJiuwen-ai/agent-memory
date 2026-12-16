@@ -219,6 +219,10 @@ class RoutingKVStore(KVStore):
         bound = self._bound_store.get()
         return bound if bound is not None else self._router.get()
 
+    @property
+    def auxiliary_key_max_chars(self) -> int | None:
+        return self._active_store().auxiliary_key_max_chars
+
     def backend_info(self) -> tuple[str, str | None]:
         return self._active_store().backend_info()
 

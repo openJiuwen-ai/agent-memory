@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-15 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
 ## Markdown 块更新契约
@@ -393,6 +393,15 @@ class BaseStore(ABC):
 ```
 
 ### KVStore（`kv.py`）
+
+`auxiliary_key_max_chars: int | None` 声明辅助键的字符上限，默认值为 `None`。
+Schema 实体属性索引在未声明上限或上限至少为 175 时继续写十六进制成员键。
+上限为 154 至 174 时，仅将单元 ID 的完整 SHA-256 摘要改用无填充 Base64url 编码。
+上限低于 154 时，索引在开始变更前报告错误，仍允许显式失效。该约定不改变
+`/memory/` 主记录键、Scope、实体前缀、指针、排除项和完成标记。
+
+扫描兼容两种末段并按单元 ID 去重。在可容纳两种格式的存储上，移除归属时还会检查并
+清理已有的短键。长度受限的存储只寻址短键。分片 KV 的辅助键上限由透传存储决定。
 
 键值存储，统一 CRUD + MemoryUnit 列表查询 + 范围枚举。
 

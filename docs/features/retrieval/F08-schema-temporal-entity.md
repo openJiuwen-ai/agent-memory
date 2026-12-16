@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 日期 | 2026-09-18 |
-| 影响范围 | `jiuwen_memory/construction/`、`jiuwen_memory/retrieval/`、`jiuwen_memory/storage/`、`jiuwen_memory/config/`、`docs/specs/S04-retrieval.md`、`docs/specs/S05-construction.md`、`docs/specs/S08-config.md` |
+| 影响范围 | `jiuwen_memory/construction/`、`jiuwen_memory/retrieval/`、`jiuwen_memory/storage/`、`jiuwen_memory/config/`、`docs/specs/S04-retrieval.md`、`docs/specs/S05-construction.md`、`docs/specs/S06-storage.md`、`docs/specs/S08-config.md` |
 | 测试基线 | `tests/unit/construction/test_entity_schema_extension.py`、`tests/unit/retrieval/test_schema_temporal.py`、`tests/unit/storage/test_schema_property_index.py` |
 
 ## 背景
@@ -159,7 +159,30 @@ Property 晚融合和邻居扩展可以使最终条目数超过该基准。
 - Schema 专用的第二套外部 Reranker（本期复用 Retriever 已装配实例）；
 - 将 TemporalEntity 存储为 MemoryUnit 或新的 Store 真源。
 
+### 8. Schema 属性索引的成员键
+
+原有 v1 成员键由 111 字符的实体前缀和 64 字符的单元摘要组成。当 KV 给辅助键
+预留的空间少于 175 字符时，写入会失败。后端可通过 `auxiliary_key_max_chars`
+声明上限，例如复合主键中只给辅助键预留 165 字符的实现可声明该值为 165。
+仅在辅助键长度受限时，将末段改用无填充 Base64url 编码，43 字符完整保留 SHA-256
+的 32 字节。总长度降到 154。未声明上限和可容纳原格式的后端继续使用原键。
+若上限低于 154，变更前拒绝写入，保留已有成员和排除项。
+
+单查与批查沿用实体前缀，并按单元 ID 去重。宽键存储删除或变更归属时，额外检查一次
+对应短键，仅在存在时清理。受限存储只读写可容纳的短键。动态路由在一次 Scope 变更期间
+绑定到同一 KV。隐私与加密包装转发辅助键上限，分片 KV 以辅助键所在的透传存储为准。
+
+旧版只按长键删除。曾使用过全局短键方案的宽键存储在回退前需检查短键和混合记录，
+停止旧写入程序并核实存量归属。新代码不会自动迁移未触及的历史记录。同一物理存储的
+键长上限应保持稳定。受限后端的回退版本也必须支持短键。长度边界、混合格式清理、
+重启读取和路由切换用例见 `tests/unit/storage/test_schema_property_index.py`。
+
 ## 拒绝的方案
+
+### 所有存储统一改写短键或截断摘要
+
+统一改写会让旧版在未受长度限制的后端漏删成员。截断摘要会减少保留的哈希位数。
+按后端能力选择完整编码可以保留原有宽键行为，也避免改变表结构。
 
 ### 持久化一个合成 TemporalEntity MemoryUnit
 
