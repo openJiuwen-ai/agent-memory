@@ -20,13 +20,16 @@ from unittest.mock import patch
 import pytest
 
 from jiuwen_memory.api import (
+    PERSONAL_OPERATOR_VIEW,
     ConflictError,
     LocalTokenStore,
     PermissionDeniedError,
     Role,
     Scope,
+    Surface,
     ValidationError,
     issue_token,
+    new_request_context,
     token_digest,
 )
 from jiuwen_memory.common.llm.llm_impl import openai_llm  # noqa: F401 - egress registration
@@ -58,6 +61,7 @@ from jiuwen_memory_entry.local.portal_imports import (
 )
 from jiuwen_memory_entry.local.scan import HOST_HOME_VARIABLES, ProbeResult, ScanReport
 from jiuwen_memory_entry.local.service import LocalService, _LocalAgentImportTarget
+from jiuwen_memory_entry.local.sync.grant import change_grant
 from jiuwen_memory_entry.local.sync.ledger import OutputRow, SourceRow, SyncLedger
 from jiuwen_memory_entry.local.sync.model import SyncReport
 from jiuwen_memory_entry.local.sync.plan import PlanChanged
@@ -172,10 +176,12 @@ class ImportScenario:
         return f"{grant.grant_id}|{grant.target_space}|{self.root}|{item_id}"
 
     @contextmanager
-    def endpoint(self, *, authorize=lambda *_: True, activity=None, target=None):
+    def endpoint(
+        self, *, authorize=lambda *_: True, activity=None, target=None, **options,
+    ):
         imports = PortalAgentImports(
             self.home, target or self.target, SimpleNamespace(receipt_epoch="test"), authorize,
-            memory_settings=self.settings, activity=activity,
+            memory_settings=self.settings, activity=activity, **options,
         )
         try:
             yield imports
@@ -326,6 +332,167 @@ def test_queued_import_allows_preview_but_rejects_same_install_duplicate(scenari
                 scenario.workers.pop()()
             task.result(timeout=5)
         assert disconnected.is_set()
+
+
+def test_shared_import_requires_confirmation_after_readers_change(scenario):
+    readers = [{"scope": {"user": "reader-one"}, "content_role": "contributor"}]
+    shared = Scope(org="local", space="default")
+    with scenario.endpoint(
+        shared_scope=shared,
+        readers=lambda _security: list(readers),
+    ) as imports:
+        options = scenario.request(imports, "options")
+        assert options["target"] == {"org": "local", "space": "default"}
+        assert options["readers"] == readers
+        preview = scenario.preview(imports, types=["fact"])
+        assert preview["target"] == options["target"]
+
+        readers.append({"scope": {"user": "reader-two"}, "content_role": "viewer"})
+        with pytest.raises(ConflictError, match="readers changed"):
+            scenario.request(imports, "apply", plan_id=preview["plan_id"])
+
+
+def test_shared_import_reprompts_after_readers_change(scenario):
+    readers = [{"scope": {"user": "reader-one"}, "content_role": "contributor"}]
+    with scenario.endpoint(
+        shared_scope=Scope(org="local", space="default"),
+        readers=lambda _security: list(readers),
+    ) as imports:
+        scenario.home.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(scenario.home.data_dir, 0o700)
+        first = scenario.preview(imports, types=["fact"])
+        scenario.request(imports, "apply", plan_id=first["plan_id"])
+        scenario.workers.pop(0)()
+        original_scan = scenario.scan
+
+        def checked_scan(
+            security, install, reader, access, grant, *, dry_run, plan, retry_writes,
+            source_lock_path,
+        ):
+            assert scenario.engine_options["grant_check"](grant)
+            return original_scan(
+                security, install, reader, access, grant,
+                dry_run=dry_run, plan=plan, retry_writes=retry_writes,
+                source_lock_path=source_lock_path,
+            )
+
+        scenario.scan = checked_scan
+        readers.append({"scope": {"user": "reader-two"}, "content_role": "viewer"})
+        second = scenario.preview(imports, types=["fact"])
+        assert second["plan_id"]
+        assert second["readers"] == readers
+        scenario.request(imports, "apply", plan_id=second["plan_id"])
+        scenario.workers.pop(0)()
+
+        job = scenario.request(imports, "status", job_id=second["plan_id"])["job"]
+        assert job["state"] == "complete"
+        assert len(scenario.saved_grants) == 2
+        assert scenario.saved_grants[-1].version > scenario.saved_grants[0].version
+
+
+def test_shared_import_marks_authorization_change_as_changed(scenario):
+    readers = []
+    with scenario.endpoint(
+        shared_scope=Scope(org="local", space="default"),
+        readers=lambda _security: list(readers),
+    ) as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        scenario.home.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(scenario.home.data_dir, 0o700)
+        scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        original_scan = scenario.scan
+
+        def scan(
+            security, install, reader, access, grant, *, dry_run, plan, retry_writes,
+            source_lock_path,
+        ):
+            if not dry_run:
+                assert not scenario.engine_options["grant_check"](grant)
+                return SyncReport(failed=[("", "SyncAuthorizationChanged")])
+            return original_scan(
+                security, install, reader, access, grant,
+                dry_run=dry_run, plan=plan, retry_writes=retry_writes,
+                source_lock_path=source_lock_path,
+            )
+
+        scenario.scan = scan
+        readers.append({"scope": {"user": "new-reader"}, "content_role": "viewer"})
+        scenario.workers.pop(0)()
+
+        job = scenario.request(imports, "status", job_id=preview["plan_id"])["job"]
+        assert job["state"] == "changed"
+        assert scenario.request(imports, "options")["job"] is None
+
+
+def test_shared_retry_preview_rejects_missing_ledger(scenario):
+    with scenario.endpoint(
+        shared_scope=Scope(org="local", space="default"),
+        readers=lambda _security: [],
+    ) as imports:
+        options = scenario.request(imports, "options")
+        preview = scenario.request(
+            imports,
+            "preview",
+            source_id=options["source_id"],
+            types=["fact"],
+        )
+        scenario.home.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(scenario.home.data_dir, 0o700)
+        scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        scenario.apply_report = SyncReport(unconfirmed=1)
+        scenario.workers.pop(0)()
+
+        ledger = scenario.home.data_dir / "local_sync.db"
+        assert ledger.is_file()
+        ledger.unlink()
+
+        with pytest.raises(ConflictError, match="result changed"):
+            scenario.request(
+                imports,
+                "preview",
+                source_id=options["source_id"],
+                retry_job_id=preview["plan_id"],
+            )
+
+
+@pytest.mark.parametrize("change", ["readers", "grant"])
+def test_shared_retry_cannot_replace_the_jobs_confirmed_grant(scenario, change):
+    members = [{"scope": {"user": "first"}, "content_role": "viewer"}]
+    mutate_readers = False
+
+    def readers(_security):
+        nonlocal mutate_readers
+        rows = list(members)
+        if change == "readers" and mutate_readers:
+            members.append({"scope": {"user": "second"}, "content_role": "viewer"})
+            mutate_readers = False
+        return rows
+
+    _prepare_shared_home(scenario.home)
+    with scenario.endpoint(
+        shared_scope=Scope(org="local", space="default"),
+        readers=readers,
+    ) as imports:
+        first = scenario.preview(imports, types=["session_turn"])
+        scenario.request(imports, "apply", plan_id=first["plan_id"])
+        scenario.apply_report = SyncReport(unconfirmed=1)
+        scenario.workers.pop(0)()
+        options = scenario.request(imports, "options")
+        payload = {"source_id": options["source_id"], "retry_job_id": first["plan_id"]}
+        unchanged = scenario.request(imports, "preview", **payload)
+        assert unchanged["retry_requires_confirmation"] is False
+        assert unchanged["readers"] == members
+
+        if change == "grant":
+            scenario.grants[scenario.source_key] = change_grant(
+                scenario.saved_grants[-1], types={"fact", "session_turn"},
+            )
+        else:
+            mutate_readers = True
+
+        error = "readers changed" if change == "readers" else "authorization changed"
+        with pytest.raises(ConflictError, match=error):
+            scenario.request(imports, "preview", **payload)
 
 
 def test_shared_import_activity_queues_a_second_target_manager(scenario):
@@ -755,7 +922,23 @@ def _write_registered_install(home, install_id, actor, token_db):
     return install
 
 
-@pytest.mark.parametrize("invalidate", ["revoke", "disconnect", "project"])
+def _prepare_shared_home(home):
+    home.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(home.data_dir, 0o700)
+
+
+def _installation_security(home, install_id, *, request_id=None):
+    token = (home.installs_dir / install_id / "token").read_text(encoding="utf-8")
+    with closing(LocalTokenStore(str(home.data_dir / "tokens.db"))) as store:
+        auth = store.resolve(token)
+    assert auth is not None
+    return new_request_context(
+        auth, surface=Surface.HTTP, request_id=request_id,
+        attributes={"request_marker": request_id} if request_id else None,
+    )
+
+
+@pytest.mark.parametrize("invalidate", ["revoke", "disconnect", "project", "rotation"])
 def test_local_target_revalidates_binding_on_each_check(tmp_path, invalidate):
     home = MemoryHome(tmp_path / "service")
     home.data_dir.mkdir(parents=True, exist_ok=True)
@@ -766,16 +949,106 @@ def test_local_target_revalidates_binding_on_each_check(tmp_path, invalidate):
     validator = _LocalAgentImportTarget(
         replace(target.actor, space=target.project), str(token_db), target.install_id,
     )
+    approved = _installation_security(home, target.install_id)
 
-    assert validator.installation_active(home)
+    assert validator.installation_active(home, approved)
     if invalidate == "revoke":
         with closing(LocalTokenStore(str(token_db))) as store:
             store.revoke(target.install_id)
     elif invalidate == "disconnect":
         _write_record(home, replace(target, state=STATE_DISCONNECTED))
+    elif invalidate == "rotation":
+        _write_registered_install(home, target.install_id, target.actor, token_db)
+        assert validator.installation_active(
+            home, _installation_security(home, target.install_id),
+        )
     else:
         _write_record(home, replace(target, project="changed"))
-    assert not validator.installation_active(home)
+    assert not validator.installation_active(home, approved)
+
+
+def test_cached_import_manager_uses_current_operator_and_writes_as_target(scenario, monkeypatch):
+    home = scenario.home
+    _prepare_shared_home(home)
+    token_db = home.data_dir / "tokens.db"
+    target = _write_registered_install(home, "jiuwenswarm-target", scenario.target.owner, token_db)
+    operator_id = f"portal-operator:{target.install_id}"
+    operator_actor = Scope(org="local", user="portal-operator")
+    reads, configurations, writes = [], [], []
+
+    def open_operator(request_id):
+        token = issue_token()
+        with closing(LocalTokenStore(str(token_db))) as store:
+            store.register(operator_id, token_digest(token), operator_actor, Role.USER)
+            auth = store.resolve(token)
+        assert auth is not None
+        return new_request_context(
+            auth, surface=Surface.HTTP, request_id=request_id,
+            attributes={"request_marker": request_id},
+        )
+
+    def list_members(_org, _space, *, security):
+        reads.append(security)
+        return []
+
+    def read_configuration(*, security):
+        configurations.append(security)
+        return {"fields": []}
+
+    original_scan = scenario.scan
+
+    def capture_scan(security, *args, **kwargs):
+        if not kwargs["dry_run"]:
+            writes.append(security)
+        return original_scan(security, *args, **kwargs)
+
+    scenario.scan = capture_scan
+    service = LocalService(home)
+    monkeypatch.setattr(service, "_server", SimpleNamespace(
+        configuration=SimpleNamespace(read=read_configuration),
+        api=SimpleNamespace(
+            list_space_members=list_members,
+            supports_project_shared_memory=lambda: True,
+            receipt_epoch="test",
+        ),
+    ))
+    monkeypatch.setattr(_LocalAgentImportTarget, "source_roots", staticmethod(
+        lambda _home, key: scenario.sources.get(key),
+    ))
+    first = open_operator("first")
+    manager, write_security, scope = service.agent_import_binding(first, None)
+    base = {"source_key": scenario.source_key}
+    options = manager.request(
+        {**base, "action": "options"}, write_security, scope, management_security=first,
+    )
+    assert reads[-1].request_id == "first"
+    assert configurations[-1] is first
+
+    second = open_operator("second")
+    assert service.agent_import_binding(first, None) is None
+    same_manager, write_security, scope = service.agent_import_binding(second, None)
+    assert same_manager is manager
+    reads.clear()
+    configurations.clear()
+
+    preview = manager.request(
+        {**base, "action": "preview", "source_id": options["source_id"], "types": ["fact"]},
+        write_security, scope, management_security=second,
+    )
+    manager.request(
+        {**base, "action": "apply", "plan_id": preview["plan_id"]},
+        write_security, scope, management_security=second,
+    )
+    scenario.workers.pop(0)()
+    assert reads and {entry.request_id for entry in reads} == {"second"}
+    assert all(entry.auth.credential_id == second.auth.credential_id for entry in reads)
+    assert all(entry.attributes["request_marker"] == "second" for entry in reads)
+    assert all(entry.auth.role is Role.ROOT for entry in reads)
+    assert configurations and all(entry is second for entry in configurations)
+    assert writes == [write_security]
+    assert write_security.auth.actor == target.actor and write_security.auth.role is Role.USER
+    assert PERSONAL_OPERATOR_VIEW not in write_security.attributes
+    manager.close()
 
 
 def test_local_import_uses_saved_operator_homes_for_stable_sources(tmp_path, monkeypatch):
@@ -1071,6 +1344,10 @@ def test_dsh_apply_rechecks_state_after_probe(scenario, dsh_sources, monkeypatch
 @pytest.mark.parametrize(("fields", "message"), [
     ({"action": "unknown"}, "unknown Agent import action"),
     ({"action": "options", "roots": ["override"]}, "unexpected Agent import fields"),
+    ({"action": "options", "target": {"org": "other", "space": "other"}}, "unexpected"),
+    ({"action": "options", "scope": {"org": "other"}}, "unexpected"),
+    ({"action": "options", "security": "caller"}, "unexpected"),
+    ({"action": "options", "write_security": "caller"}, "unexpected"),
 ])
 def test_import_rejects_invalid_request_before_scanning(scenario, fields, message):
     with scenario.endpoint() as imports, pytest.raises(ValidationError, match=message):

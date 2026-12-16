@@ -9,7 +9,31 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-_TABLES = """
+PORTAL_LEDGER_NAMESPACE = "portal"
+
+
+def ledger_install_id(namespace: str, install_id: str) -> str:
+    """Return the stored ledger identity for one import source namespace."""
+    if not namespace or install_id.startswith(f"{namespace}:"):
+        return install_id
+    return f"{namespace}:{install_id}"
+
+
+def install_id_without_namespace(install_id: str) -> str:
+    namespace, separator, value = install_id.partition(":")
+    return value if separator and namespace == PORTAL_LEDGER_NAMESPACE else install_id
+
+
+_PENDING_TABLE = """
+CREATE TABLE IF NOT EXISTS sync_pending (
+    unit_id TEXT NOT NULL, target_space TEXT NOT NULL, source_key TEXT NOT NULL,
+    reason TEXT NOT NULL, blocked_by_op TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL, namespace TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (namespace, unit_id, target_space, source_key)
+);
+"""
+
+_TABLES = f"""
 CREATE TABLE IF NOT EXISTS sync_source (
     install_id TEXT NOT NULL, root TEXT NOT NULL, item_id TEXT NOT NULL,
     target_space TEXT NOT NULL, digest TEXT NOT NULL, op_id TEXT NOT NULL,
@@ -22,14 +46,9 @@ CREATE TABLE IF NOT EXISTS sync_output (
     unit_id TEXT NOT NULL PRIMARY KEY, target_space TEXT NOT NULL, origin TEXT NOT NULL,
     created_by_op TEXT NOT NULL, initial_digest TEXT NOT NULL,
     protected INTEGER NOT NULL DEFAULT 0, refcount INTEGER NOT NULL DEFAULT 0,
-    retained_reason TEXT NOT NULL DEFAULT ''
+    retained_reason TEXT NOT NULL DEFAULT '', namespace TEXT NOT NULL DEFAULT ''
 );
-CREATE TABLE IF NOT EXISTS sync_pending (
-    unit_id TEXT NOT NULL, target_space TEXT NOT NULL, source_key TEXT NOT NULL,
-    reason TEXT NOT NULL, blocked_by_op TEXT NOT NULL DEFAULT '',
-    created_at REAL NOT NULL,
-    PRIMARY KEY (unit_id, target_space, source_key)
-);
+{_PENDING_TABLE}
 CREATE TABLE IF NOT EXISTS sync_ref (
     source_key TEXT NOT NULL, unit_id TEXT NOT NULL,
     PRIMARY KEY (source_key, unit_id)
@@ -60,8 +79,11 @@ class LedgerRow:
 
 
 class SyncLedger:
-    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
+    def __init__(
+        self, path: str | Path, *, read_only: bool = False, namespace: str = "",
+    ) -> None:
         self.path = Path(path)
+        self._namespace = namespace
         self._lock = threading.Lock()
         if read_only:
             if self.path.is_file():
@@ -76,14 +98,91 @@ class SyncLedger:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        with self._lock, self._conn:
-            self._conn.executescript(_TABLES)
-            self._conn.execute(_TABLE)
-            self._backfill_refs_locked()
-            self._conn.execute(
-                "UPDATE sync_output SET protected=0, retained_reason='' "
-                "WHERE protected=1 AND retained_reason='conditional delete unsupported'"
+        try:
+            with self._lock, self._conn:
+                self._conn.executescript("BEGIN IMMEDIATE;\n" + _TABLES)
+                self._conn.execute(_TABLE)
+                self._ensure_pending_namespace()
+                self._ensure_output_namespace()
+                self._backfill_refs_locked()
+                self._conn.execute(
+                    "UPDATE sync_output SET protected=0, retained_reason='' "
+                    "WHERE protected=1 AND retained_reason='conditional delete unsupported'"
+                )
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _stored_install(self, install_id: str) -> str:
+        return ledger_install_id(self._namespace, install_id)
+
+    def _pending_has_namespace(self) -> bool:
+        return any(
+            row[1] == "namespace"
+            for row in self._conn.execute("PRAGMA table_info(sync_pending)")
+        )
+
+    def _ensure_pending_namespace(self) -> None:
+        if self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_pending_legacy'"
+        ).fetchone():
+            raise sqlite3.DatabaseError(
+                "incomplete sync_pending migration: sync_pending_legacy exists"
             )
+        if self._pending_has_namespace():
+            return
+        self._conn.execute("ALTER TABLE sync_pending RENAME TO sync_pending_legacy")
+        self._conn.execute(_PENDING_TABLE)
+        self._conn.execute(
+            "INSERT INTO sync_pending "
+            "(unit_id, target_space, source_key, reason, blocked_by_op, created_at, namespace) "
+            "SELECT unit_id, target_space, source_key, reason, blocked_by_op, created_at, '' "
+            "FROM sync_pending_legacy"
+        )
+        self._conn.execute("DROP TABLE sync_pending_legacy")
+
+    def _ensure_output_namespace(self) -> None:
+        if self._output_has_namespace():
+            return
+        self._conn.execute(
+            "ALTER TABLE sync_output ADD COLUMN namespace TEXT NOT NULL DEFAULT ''"
+        )
+
+    def _output_has_namespace(self) -> bool:
+        return any(
+            row[1] == "namespace"
+            for row in self._conn.execute("PRAGMA table_info(sync_output)")
+        )
+
+    def _source_namespace_predicate(
+        self, column: str = "install_id",
+    ) -> tuple[str, tuple[str, ...]]:
+        if self._namespace:
+            return f"AND {column} LIKE ?", (f"{self._namespace}:%",)
+        return f"AND {column} NOT LIKE ?", (f"{PORTAL_LEDGER_NAMESPACE}:%",)
+
+    @staticmethod
+    def _public_source(row: SourceRow) -> SourceRow:
+        row.install_id = install_id_without_namespace(row.install_id)
+        return row
+
+    def _stored_source(self, row: SourceRow) -> SourceRow:
+        return SourceRow(
+            self._stored_install(row.install_id),
+            row.root,
+            row.item_id,
+            row.target_space,
+            row.digest,
+            row.op_id,
+            row.intent,
+            list(row.old_refs),
+            list(row.refs),
+            list(row.pending_refs),
+            row.grant_id,
+            row.grant_version,
+            row.state,
+            row.last_seen,
+        )
 
     def _backfill_refs_locked(self) -> None:
         # Older ledgers tracked references only as a refcount; rebuild the exact
@@ -124,16 +223,17 @@ class SyncLedger:
         return source
 
     def get(self, install_id: str, source_key: str) -> LedgerRow | None:
+        stored_install = self._stored_install(install_id)
         with self._lock:
             row = self._conn.execute(
                 "SELECT install_id, source_key, unit_ids, digest, seen_at, state "
                 "FROM sync_ledger WHERE install_id = ? AND source_key = ?",
-                (install_id, source_key),
+                (stored_install, source_key),
             ).fetchone()
         if row is None:
             return None
         return LedgerRow(
-            install_id=row[0], source_key=row[1], unit_ids=json.loads(row[2]),
+            install_id=install_id, source_key=row[1], unit_ids=json.loads(row[2]),
             digest=row[3], seen_at=float(row[4]), state=row[5],
         )
 
@@ -141,6 +241,7 @@ class SyncLedger:
         self, install_id: str, source_key: str, unit_ids: list[str], digest: str,
         seen_at: float, state: Literal["ok", "pending"] = "ok",
     ) -> None:
+        stored_install = self._stored_install(install_id)
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO sync_ledger "
@@ -149,42 +250,47 @@ class SyncLedger:
                 "ON CONFLICT(install_id, source_key) DO UPDATE SET "
                 "unit_ids = excluded.unit_ids, digest = excluded.digest, "
                 "seen_at = excluded.seen_at, state = excluded.state",
-                (install_id, source_key, json.dumps(unit_ids), digest, seen_at, state),
+                (stored_install, source_key, json.dumps(unit_ids), digest, seen_at, state),
             )
 
     def touch(self, install_id: str, source_key: str, seen_at: float) -> None:
+        stored_install = self._stored_install(install_id)
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE sync_ledger SET seen_at = ? WHERE install_id = ? AND source_key = ?",
-                (seen_at, install_id, source_key),
+                (seen_at, stored_install, source_key),
             )
 
     def unseen(self, install_id: str, since: float) -> list[str]:
+        stored_install = self._stored_install(install_id)
         with self._lock:
             rows = self._conn.execute(
                 "SELECT source_key FROM sync_ledger WHERE install_id = ? AND seen_at < ?",
-                (install_id, since),
+                (stored_install, since),
             ).fetchall()
         return [row[0] for row in rows]
 
     def delete(self, install_id: str, source_key: str) -> None:
+        stored_install = self._stored_install(install_id)
         with self._lock, self._conn:
             self._conn.execute(
                 "DELETE FROM sync_ledger WHERE install_id = ? AND source_key = ?",
-                (install_id, source_key),
+                (stored_install, source_key),
             )
 
     def delete_source(
         self, install_id: str, root: str, item_id: str, target_space: str
     ) -> None:
+        stored_install = self._stored_install(install_id)
         with self._lock, self._conn:
             self._conn.execute(
                 "DELETE FROM sync_source WHERE install_id=? AND root=? AND item_id=? "
                 "AND target_space=?",
-                (install_id, root, item_id, target_space),
+                (stored_install, root, item_id, target_space),
             )
 
     def put_source(self, row: SourceRow) -> None:
+        row = self._stored_source(row)
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO sync_source VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
@@ -200,21 +306,22 @@ class SyncLedger:
     def get_source(
         self, install_id: str, root: str, item_id: str, target_space: str
     ) -> SourceRow | None:
+        stored_install = self._stored_install(install_id)
         with self._lock:
             row = self._conn.execute(
                 "SELECT install_id, root, item_id, target_space, digest, op_id, intent, "
                 "old_refs, refs, pending_refs, grant_id, grant_version, state, last_seen "
                 "FROM sync_source WHERE install_id=? AND root=? AND item_id=? "
                 "AND target_space=?",
-                (install_id, root, item_id, target_space),
+                (stored_install, root, item_id, target_space),
             ).fetchone()
         if row is None:
             return None
-        return SourceRow(
+        return self._public_source(SourceRow(
             row[0], row[1], row[2], row[3], row[4], row[5], row[6],
             json.loads(row[7]), json.loads(row[8]), json.loads(row[9]),
             row[10], int(row[11]), row[12], float(row[13]),
-        )
+        ))
 
     def mark_retained(self, unit_ids: list[str], reason: str) -> None:
         with self._lock, self._conn:
@@ -237,6 +344,7 @@ class SyncLedger:
         pending_op: str = "",
     ) -> None:
         """Atomically update references, source row and scan row after a recovery."""
+        row = self._stored_source(row)
         source_key = f"{row.grant_id}|{row.target_space}|{row.root}|{row.item_id}"
         old_key = old_key or source_key
         new_refs = set(refs)
@@ -256,14 +364,17 @@ class SyncLedger:
                         (unit_id,),
                     )
                 self._conn.execute(
-                    "DELETE FROM sync_pending WHERE unit_id=? AND source_key=?",
-                    (unit_id, old_key),
+                    "DELETE FROM sync_pending "
+                    "WHERE unit_id=? AND source_key=? AND namespace=?",
+                    (unit_id, old_key, self._namespace),
                 )
                 released.append(unit_id)
             if pending_reason:
                 for unit_id in released:
                     self._conn.execute(
-                        "INSERT OR REPLACE INTO sync_pending VALUES (?,?,?,?,?,?)",
+                        "INSERT OR REPLACE INTO sync_pending "
+                        "(unit_id, target_space, source_key, reason, blocked_by_op, "
+                        "created_at, namespace) VALUES (?,?,?,?,?,?,?)",
                         (
                             unit_id,
                             row.target_space,
@@ -271,6 +382,7 @@ class SyncLedger:
                             pending_reason,
                             pending_op,
                             seen_at,
+                            self._namespace,
                         ),
                     )
             for unit_id in refs:
@@ -305,15 +417,19 @@ class SyncLedger:
     def put_output(self, output: OutputRow) -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                "INSERT INTO sync_output VALUES (?,?,?,?,?,?,?,?) "
+                "INSERT INTO sync_output "
+                "(unit_id, target_space, origin, created_by_op, initial_digest, "
+                "protected, refcount, retained_reason, namespace) "
+                "VALUES (?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(unit_id) DO UPDATE SET target_space=excluded.target_space, "
                 "created_by_op=excluded.created_by_op, "
                 "initial_digest=excluded.initial_digest, protected=excluded.protected, "
-                "retained_reason=excluded.retained_reason",
+                "retained_reason=excluded.retained_reason, namespace=excluded.namespace",
                 (
                     output.unit_id, output.target_space, output.origin,
                     output.created_by_op, output.initial_digest,
                     int(output.protected), output.refcount, output.retained_reason,
+                    self._namespace,
                 ),
             )
 
@@ -359,8 +475,9 @@ class SyncLedger:
                         (unit_id,),
                     )
                 self._conn.execute(
-                    "DELETE FROM sync_pending WHERE unit_id=? AND source_key=?",
-                    (unit_id, key),
+                    "DELETE FROM sync_pending "
+                    "WHERE unit_id=? AND source_key=? AND namespace=?",
+                    (unit_id, key, self._namespace),
                 )
                 row = self._conn.execute(
                     "SELECT refcount FROM sync_output WHERE unit_id=?", (unit_id,)
@@ -380,51 +497,79 @@ class SyncLedger:
 
     def pending_for_space(self, space: str) -> list[PendingCleanup]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT unit_id, target_space, source_key, reason, blocked_by_op, "
-                "created_at FROM sync_pending WHERE target_space=? OR target_space=''",
-                (space,),
-            ).fetchall()
+            if self._pending_has_namespace():
+                rows = self._conn.execute(
+                    "SELECT unit_id, target_space, source_key, reason, blocked_by_op, "
+                    "created_at FROM sync_pending "
+                    "WHERE (target_space=? OR target_space='') AND namespace=?",
+                    (space, self._namespace),
+                ).fetchall()
+            elif self._namespace:
+                rows = []
+            else:
+                rows = self._conn.execute(
+                    "SELECT unit_id, target_space, source_key, reason, blocked_by_op, "
+                    "created_at FROM sync_pending WHERE target_space=? OR target_space=''",
+                    (space,),
+                ).fetchall()
         return [PendingCleanup(*row) for row in rows]
 
     def pending_cleanups(self, space: str) -> list[PendingCleanup]:
         return self.pending_for_space(space)
 
     def unconfirmed_ops(self, space: str) -> list[str]:
+        namespace_sql, namespace_args = self._source_namespace_predicate()
         with self._lock:
             rows = self._conn.execute(
                 "SELECT DISTINCT op_id FROM sync_source WHERE target_space=? "
-                "AND state IN ('writing','unconfirmed')",
-                (space,),
+                f"AND state IN ('writing','unconfirmed') {namespace_sql}",
+                (space, *namespace_args),
             ).fetchall()
         return [row[0] for row in rows]
 
+    def has_unconfirmed_ops(self, space: str) -> bool:
+        with self._lock:
+            return bool(self._conn.execute(
+                "SELECT 1 FROM sync_source WHERE target_space=? "
+                "AND state IN ('writing','unconfirmed') LIMIT 1",
+                (space,),
+            ).fetchone())
+
 
     def sources_by_op(self, op_id: str) -> list[SourceRow]:
+        namespace_sql, namespace_args = self._source_namespace_predicate()
         with self._lock:
             rows = self._conn.execute(
                 "SELECT install_id, root, item_id, target_space, digest, op_id, intent, "
                 "old_refs, refs, pending_refs, grant_id, grant_version, state, last_seen "
-                "FROM sync_source WHERE op_id=?",
-                (op_id,),
+                f"FROM sync_source WHERE op_id=? {namespace_sql}",
+                (op_id, *namespace_args),
             ).fetchall()
-        return [
-            SourceRow(
+        return [self._public_source(SourceRow(
                 row[0], row[1], row[2], row[3], row[4], row[5], row[6],
                 json.loads(row[7]), json.loads(row[8]), json.loads(row[9]),
                 row[10], int(row[11]), row[12], float(row[13]),
-            )
-            for row in rows
-        ]
+            )) for row in rows]
 
     def outputs_by_op(self, op_id: str) -> list[OutputRow]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT unit_id, target_space, origin, created_by_op, initial_digest, "
-                "protected, refcount, retained_reason FROM sync_output "
-                "WHERE created_by_op=?",
-                (op_id,),
-            ).fetchall()
+            if self._output_has_namespace():
+                rows = self._conn.execute(
+                    "SELECT unit_id, target_space, origin, created_by_op, initial_digest, "
+                    "protected, refcount, retained_reason FROM sync_output "
+                    "WHERE created_by_op=? AND namespace=?",
+                    (op_id, self._namespace),
+                ).fetchall()
+            else:
+                if self._namespace:
+                    rows = []
+                else:
+                    rows = self._conn.execute(
+                        "SELECT unit_id, target_space, origin, created_by_op, "
+                        "initial_digest, protected, refcount, retained_reason "
+                        "FROM sync_output WHERE created_by_op=?",
+                        (op_id,),
+                    ).fetchall()
         return [
             OutputRow(
                 row[0], row[1], row[2], row[3], row[4], bool(row[5]),
@@ -434,63 +579,59 @@ class SyncLedger:
         ]
 
     def sources_for_install(self, install_id: str) -> list[SourceRow]:
+        stored_install = self._stored_install(install_id)
         with self._lock:
             rows = self._conn.execute(
                 "SELECT install_id, root, item_id, target_space, digest, op_id, intent, "
                 "old_refs, refs, pending_refs, grant_id, grant_version, state, last_seen "
                 "FROM sync_source WHERE install_id=?",
-                (install_id,),
+                (stored_install,),
             ).fetchall()
-        return [
-            SourceRow(
+        return [self._public_source(SourceRow(
                 row[0], row[1], row[2], row[3], row[4], row[5], row[6],
                 json.loads(row[7]), json.loads(row[8]), json.loads(row[9]),
                 row[10], int(row[11]), row[12], float(row[13]),
-            )
-            for row in rows
-        ]
+            )) for row in rows]
 
     def sources_for_space(self, space: str) -> list[SourceRow]:
+        namespace_sql, namespace_args = self._source_namespace_predicate()
         with self._lock:
             rows = self._conn.execute(
                 "SELECT install_id, root, item_id, target_space, digest, op_id, intent, "
                 "old_refs, refs, pending_refs, grant_id, grant_version, state, last_seen "
-                "FROM sync_source WHERE target_space=?",
-                (space,),
+                f"FROM sync_source WHERE target_space=? {namespace_sql}",
+                (space, *namespace_args),
             ).fetchall()
-        return [
-            SourceRow(
+        return [self._public_source(SourceRow(
                 row[0], row[1], row[2], row[3], row[4], row[5], row[6],
                 json.loads(row[7]), json.loads(row[8]), json.loads(row[9]),
                 row[10], int(row[11]), row[12], float(row[13]),
-            )
-            for row in rows
-        ]
+            )) for row in rows]
 
     def sources_for_grant(self, grant_id: str) -> list[SourceRow]:
+        namespace_sql, namespace_args = self._source_namespace_predicate()
         with self._lock:
             rows = self._conn.execute(
                 "SELECT install_id, root, item_id, target_space, digest, op_id, intent, "
                 "old_refs, refs, pending_refs, grant_id, grant_version, state, last_seen "
-                "FROM sync_source WHERE grant_id=?",
-                (grant_id,),
+                f"FROM sync_source WHERE grant_id=? {namespace_sql}",
+                (grant_id, *namespace_args),
             ).fetchall()
-        return [
-            SourceRow(
+        return [self._public_source(SourceRow(
                 row[0], row[1], row[2], row[3], row[4], row[5], row[6],
                 json.loads(row[7]), json.loads(row[8]), json.loads(row[9]),
                 row[10], int(row[11]), row[12], float(row[13]),
-            )
-            for row in rows
-        ]
+            )) for row in rows]
 
     def put_pending(self, cleanup: PendingCleanup) -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                "INSERT OR REPLACE INTO sync_pending VALUES (?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO sync_pending "
+                "(unit_id, target_space, source_key, reason, blocked_by_op, "
+                "created_at, namespace) VALUES (?,?,?,?,?,?,?)",
                 (
                     cleanup.unit_id, cleanup.target_space, cleanup.source_key,
-                    cleanup.reason, cleanup.blocked_by_op, cleanup.created_at,
+                    cleanup.reason, cleanup.blocked_by_op, cleanup.created_at, self._namespace,
                 ),
             )
 
@@ -499,13 +640,14 @@ class SyncLedger:
             if source_key:
                 self._conn.execute(
                     "DELETE FROM sync_pending WHERE unit_id=? AND target_space=? "
-                    "AND source_key=?",
-                    (unit_id, target_space, source_key),
+                    "AND source_key=? AND namespace=?",
+                    (unit_id, target_space, source_key, self._namespace),
                 )
             else:
                 self._conn.execute(
-                    "DELETE FROM sync_pending WHERE unit_id=? AND target_space=?",
-                    (unit_id, target_space),
+                    "DELETE FROM sync_pending "
+                    "WHERE unit_id=? AND target_space=? AND namespace=?",
+                    (unit_id, target_space, self._namespace),
                 )
 
     def update_source_state(self, row: SourceRow, state: str) -> None:

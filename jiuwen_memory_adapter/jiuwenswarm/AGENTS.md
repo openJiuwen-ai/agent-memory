@@ -61,6 +61,7 @@
 - 普通进程内 SDK 和 HTTP 的前台预读经本人授权读取 Dreaming 画像，将非空正文作为独立小节追加到原有预读。画像读取失败或不可用时保留原结果。HTTP 画像请求不改变普通记忆读写的熔断状态。USER.md 与相关记忆召回继续沿用各场景策略。
 - Local Provider 的自动轮次走本机 Hook，显式工具走同一服务的 /v1。服务按安装令牌核验项目并执行 Team 权限检查。普通轮次由服务复用 Work/Code/Team 场景策略。Portal 使用短时启动凭据。
 - Local 场景的 recall 和 capture 请求级 project 均取安装空间。recall 的 scene.project 沿用 SDK/HTTP 的业务项目解析，Team 优先使用群体项目坐标，缺失时沿用构造项目。capture 只传 scene_route 摘要用于匹配，复用该轮已保存的场景。Team 构造项目回退仅用于普通项目补召，不得补入可信群体坐标。
+- Local Work/Code 的显式搜索和普通正文预取可以向本机服务声明同安装项目共享层查询。服务只在默认文档 / SQLite 装配中验证已连接安装和安装项目后，分别调用原有单 Scope 检索，再按各路名次轮流合并并去重；私有路保留文档 `project` 条件，共享路匹配空 `project`，其他过滤不变。业务项目仍通过 `scene.project` 进入文档坐标；画像溢出、Team 和通用客户端不启用共享双查，自动预取共用原有时限，跨 Scope 分数不直接比较。其他连接方式保持单 Scope。
 - Swarm 的本机 Team 成员管理通过 Provider 的公开 `local_collective_membership()` 取得安装归属和成员操作。Provider 持有并关闭底层连接，宿主在 Provider 的使用周期内调用成员操作。
 - Code/Team 分别继承 BaseDocumentScene，仅复用项目绑定、文档配置与超时保护；工具、Pipeline 和召回策略各自定义，Team 不继承 Code。
 - 普通 Coding/Team 在配置来源解析后覆盖 write_document=true；SDK 接续保留独立配置基准，不应用场景覆盖，HTTP 不应用本地 SDK 配置。

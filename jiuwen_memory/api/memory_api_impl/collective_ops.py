@@ -11,7 +11,6 @@ from jiuwen_memory.api.collective import (
     dimensions_of,
     select_collective_coordinates,
 )
-from jiuwen_memory.api.personal_memory import portal_owns_collective_scope
 from jiuwen_memory.common.errors import (
     PermissionDeniedError,
     UnsupportedCapabilityError,
@@ -64,6 +63,7 @@ from .local_support import (
     _type_isolation_clause,
     _with_author_marks,
 )
+from .personal_memory import portal_owns_collective_scope
 
 _logger = get_logger(__name__)
 

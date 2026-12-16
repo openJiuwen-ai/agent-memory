@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from jiuwen_memory.api import (
     MD_TITLE_KEY,
+    PERSONAL_OPERATOR_VIEW,
     PERSONAL_PROJECT_SPACE,
     ConflictError,
     Context,
@@ -20,6 +21,7 @@ from jiuwen_memory.api import (
     ValidationError,
     new_request_context,
     read_personal_record,
+    read_shared_project_record,
 )
 from jiuwen_memory_entry.core.api_contract import (
     CONFIG_VERBS,
@@ -569,6 +571,15 @@ def invoke_browser_api(
     if verb == "get":
         if "as_of" in payload:
             raise ValidationError("browser get requires an exact record")
+        shared_scope = not (scope.user or scope.agent or scope.session)
+        shared_binding = (
+            security.attributes.get(PERSONAL_PROJECT_SPACE) == scope.space
+            or security.attributes.get(PERSONAL_OPERATOR_VIEW) == "true"
+        )
+        if shared_scope and shared_binding:
+            return to_jsonable(
+                read_shared_project_record(api, scope, unit_id, security=security)
+            )
         return to_jsonable(read_personal_record(api, scope, unit_id, security=security))
     patch = arguments["patch"]
     if set(payload["patch"]) != {"content"}:

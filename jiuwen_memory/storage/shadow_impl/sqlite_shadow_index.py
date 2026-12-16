@@ -71,6 +71,7 @@ from jiuwen_memory.common.type_def.scope import (
 from jiuwen_memory.config.encryption import AtRestLocation
 from jiuwen_memory.storage._support import SCOPE_DIMS
 from jiuwen_memory.storage.base import StoreType
+from jiuwen_memory.storage.capability import StoreCapability
 from jiuwen_memory.storage.markdown_impl import experience_blocks, profile_document
 from jiuwen_memory.storage.markdown_impl._md_path import (
     _FILE_NAME_TO_CLASS,
@@ -618,6 +619,9 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         self._md_alias_version: tuple[int, int] | None = None
         self._vec_ext_loaded = False
         self._vec_enabled = False
+
+    def capabilities(self) -> frozenset[StoreCapability]:
+        return frozenset({StoreCapability.PROJECT_SHARED_MEMORY})
 
     # -- 降级判定 ------------------------------------------------------------ #
 

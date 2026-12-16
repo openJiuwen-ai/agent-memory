@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-16 |
+| 最近一次修订日期 | 2026-12-17 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
 ## Markdown 块更新契约
@@ -107,6 +107,15 @@ PostgreSQL JSONB 使用完整路径作 key；Elasticsearch 写入时展开为对
 - 不做索引构建逻辑（由 `jiuwen_memory/construction` 层负责）
 - 不实现具体后端（实现在 `*_impl/` 下，通过 Producer 注册）
 - 不解释或维护父子业务语义；通用 CRUD 不执行 hierarchy 级联
+
+### 项目共享存储能力
+
+`StoreCapability.PROJECT_SHARED_MEMORY` 表示文档存储能按空文档项目保存并读取项目共享
+`Scope(org, space)` 的记录。MarkdownStore 必须支持共享空间写入、文档读取及按空 `project`
+定位，ShadowIndex 必须支持相同范围、过滤和删除语义；两端各自声明能力，不能由一个端口的
+能力推断另一个端口。实际装配还须开启文档写入，缺任一端或关系型替代实现时保持原私人
+Scope 召回。权限检查、过滤、合并与能力查询的跨模块契约归 S02；本能力不改变 StoreManager
+能力枚举、存储健康或写锁规则。
 
 ## 不变量
 

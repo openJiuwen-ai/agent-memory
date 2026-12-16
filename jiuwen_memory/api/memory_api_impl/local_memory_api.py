@@ -119,6 +119,7 @@ class LocalMemoryAPI(
         authorizer: Authorizer | None = None,
         credential_registry: CredentialStatusRegistry | None = None,
         document_mode: bool = False,
+        project_shared_memory: bool = False,
         consolidation_ready: Callable[[Scope], Awaitable[bool]] | None = None,
         profile_summary: UserProfileSummary | None = None,
         long_term_summary: LongTermSummaryOperator | None = None,
@@ -191,6 +192,7 @@ class LocalMemoryAPI(
         # 文档模式检索可独立使用 project 坐标。
         self._router = router
         self._document_mode = document_mode
+        self._project_shared_memory = project_shared_memory
         self._collective_members = collective_members
         self._collective_dedup = collective_dedup
         self._collective_extractor = collective_extractor
@@ -234,6 +236,9 @@ class LocalMemoryAPI(
         # （见 WriteOpsMixin._authorize_experience_space）；own 时落点就是写入
         # 落点，已由现有逻辑校验，鉴权逻辑空过。
         self._experience_default_space = str(experience_default_space or "own").strip()
+
+    def supports_project_shared_memory(self) -> bool:
+        return self._project_shared_memory
 
     def space_maintenance_capability(self) -> SpaceMaintenancePort:
         """Build the maintenance port without exposing internal space components."""
