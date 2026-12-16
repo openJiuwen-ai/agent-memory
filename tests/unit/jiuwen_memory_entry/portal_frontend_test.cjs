@@ -1548,6 +1548,29 @@ async function workBuddyAuthorizationSurvivesAutomaticConnectionRefresh() {
   }
 }
 
+async function agentSkillConflictIdentifiesTheFileToCheck() {
+  const client = {host:'hermes', variant:'default', status:'failed', found:true,
+    target:'hermes-probe', issue:'skill_config_conflict'};
+  const state = {availability:'ready', clients:[client], scanned:true, busy:false,
+    issues:['connect_failed:hermes:skill_config_conflict']};
+  const page = setup(() => response(state));
+  await page.run("switchTab('agents')");
+  const cards = page.get('agent-cards');
+  const message = page.get('agent-message');
+  assert.match(cards.textContent, /Hermes.*jiuwen-memory.*备份.*SKILL\.md/);
+  assert.match(cards.textContent, /jiuwen-memory repair-skill hermes/);
+  assert.equal(message.textContent, '', 'the card already explains the conflict');
+  page.get('language-toggle').onclick();
+  assert.match(cards.textContent, /Hermes.*jiuwen-memory.*[Bb]ack up.*SKILL\.md/);
+  delete client.issue;
+  await page.run('loadAgents()');
+  assert.match(message.textContent, /Hermes.*jiuwen-memory.*SKILL\.md/);
+  assert.match(message.textContent, /repair-skill hermes/);
+  state.issues = ['connect_failed:codex:skill_config_conflict'];
+  await page.run('loadAgents()');
+  assert.doesNotMatch(message.textContent, /repair-skill hermes/);
+}
+
 async function agentConnectionsUseConsentAndInstanceTargets() {
   const catalog = [
     ['codex',''], ['dsh','desktop'], ['dsh','web'],
@@ -2426,6 +2449,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await newLaunchReloadsExpiredDocument();
   await workBuddyAuthorizationSurvivesAutomaticConnectionRefresh();
   await agentConnectionsUseConsentAndInstanceTargets();
+  await agentSkillConflictIdentifiesTheFileToCheck();
   await dshWebImportsFromSharedDesktopTarget();
   await agentVerificationShowsTheResultInTheSelectedRow();
   await agentRequestFailuresCanRetryWithoutLosingFeedback();

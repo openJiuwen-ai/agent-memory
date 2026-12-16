@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-12-09 |
+| 日期 | 2026-12-14 |
 | 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
 | 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
 | 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 9 项。完整真机矩阵见「验证」 |
@@ -495,6 +495,24 @@ WorkBuddy 的社区版与企业版按 edition 分开识别、接入和断开。�
 - 对"待实测"或"不支持"的能力，`--hooks`、`--sessions` 等返回"该宿主当前不支持此能力"与原因，退出码区别于失败；MCP 接入与已核实格式的记忆导入不受影响，可单独交付。
 - "待实测"改为"支持"的条件：选定一个可复核的宿主版本，留存脱敏的配置样例与事件或数据样例，并在真实宿主上通过验收——**宿主实际列出并调用了我们的工具**，或实际触发了 hook，而不只是配置文件写对了。
 - Hermes 插件提供的不同回调分别对应不同能力：`prefetch` 对应自动召回，`sync_turn` 对应自动采集，`on_memory_write`（内置记忆写入的镜像）对应 D15 的镜像同步。
+
+#### Hermes 技能冲突恢复
+
+Hermes 或使用者改动受管的 `SKILL.md` 后，重新接入仍拒绝静默覆盖。Portal 会提示
+检查文件。自动注记和手工修改无法可靠区分，故由用户选择是否恢复随包版本。
+
+在与客户端相同的 Hermes 环境下运行 `jiuwen-memory repair-skill hermes` 查看目标。
+命名配置在命令后附加 `--profile work`。名称含空格时加引号，例如 `--profile "team ops"`。
+接入和修复共用单级目录名校验。使用相对路径的 Hermes 环境时，先确认当前工作目录，
+确保解析后的路径与安装目录一致。确认目录后加
+`--apply`，先将原文件按字节备份到 Hermes 根目录的 `jiuwen-memory-*.md.bak`，
+再恢复随包技能。按输出核对备份，在原客户端重新接入。备份不会自动清理或参与技能发现。
+
+只接受当前格式的单一 Hermes 安装标识（`hermes-` 加 16 位小写十六进制字符）。
+不接受 `--apply` 的缩写。文件缺失、共享归属或清单异常时拒绝修复。
+备份后复核文件和清单。随包摘要未变时保留原清单，跨版本恢复时才更新摘要。
+命令不修改 `install.json`、令牌或 MCP 配置。修改后的重连、恢复失败、清单异常和
+命名配置均由 `test_skill.py` 验证。
 
 ### D15：宿主记忆同步
 

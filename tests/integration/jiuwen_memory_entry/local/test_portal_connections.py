@@ -622,6 +622,49 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
         assert not default_home.service_config.exists()
 
 
+@pytest.mark.parametrize("profile", ["default", "team ops"])
+def test_hermes_reconnect_after_explicit_skill_repair(tmp_path, monkeypatch, profile):
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    target = root if profile == "default" else root / "profiles" / profile
+    target.mkdir(parents=True)
+    (target / "config.yaml").write_text("{}\n", encoding="utf-8")
+    skill = target / "skills" / "jiuwen-memory" / "SKILL.md"
+    key = ("hermes", profile)
+    with running_http_portal(None, log_path=tmp_path / "hermes-repair.log") as browser:
+        available = browser.perform("scan")[key]
+        connected = browser.perform("connect", target=available["target"])[key]
+        assert connected["status"] == "connected"
+        original = skill.read_bytes()
+        edited = original + b"\n<!-- local note -->\n"
+        skill.write_bytes(edited)
+        disconnected = browser.perform(
+            "disconnect", target=connected["target"], expected_issues=["kept_changes"],
+        )[key]
+        failed = browser.perform(
+            "connect", target=disconnected["target"],
+            expected_issues=["connect_failed:hermes:skill_config_conflict"],
+        )[key]
+        assert failed["issue"] == "skill_config_conflict"
+        assert skill.read_bytes() == edited
+        # The Portal records absolute directories. The shell may address the same home
+        # relatively, including when the profile is a directory name with spaces.
+        with monkeypatch.context() as shell:
+            shell.chdir(tmp_path)
+            shell.setenv("JIUWEN_HERMES_HOME", root.name)
+            args = ["repair-skill", "hermes"]
+            if profile != "default":
+                args.extend(["--profile", profile])
+            assert cli.main([*args, "--apply"]) == 0
+        retried = browser.perform("connect", target=failed["target"])[key]
+        assert retried["status"] == "connected"
+        assert skill.read_bytes() == original
+        (backup,) = root.glob("*.md.bak")
+        assert backup.read_bytes() == edited
+
+
 def test_http_portal_failed_skill_removes_the_new_mcp_entry(tmp_path, monkeypatch):
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:

@@ -2,6 +2,8 @@
 
 ## 模块地图
 
+Hermes 技能冲突须保留用户改动。仅显式 `--apply` 可在安装锁内先备份再恢复，普通接入不得触发。
+
 | 文件 | 职责 |
 |---|---|
 | home.py | 数据目录解析（`JIUWEN_MEMORY_HOME` / `~/.jiuwen-memory`）、`MemoryHome` 路径、`init_home` 模板渲染（0600 原子写） |

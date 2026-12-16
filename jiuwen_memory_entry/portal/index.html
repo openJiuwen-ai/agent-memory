@@ -1118,6 +1118,14 @@ const messages = {
   agentBridgeTimeout: [host => `${host} 的记忆工具未在规定时间内响应，请重试。`, host => `The memory tools for ${host} timed out. Try again.`],
   agentBridgeHandshake: [host => `${host} 的记忆工具未能完成初始化或返回读写工具。请检查接入环境后重试。`, host => `The memory tools for ${host} could not initialize or list the read and write tools. Check the client environment and try again.`],
   agentHostConflict: [host => `${host} 的同名配置已存在或已被修改。请核对后重新接入。`, host => `An entry with the same name already exists or was edited in ${host}. Check it before reconnecting.`],
+  agentSkillConflict: [
+    host => `未能为 ${host} 安装 jiuwen-memory 技能。如有同名技能，请先备份并检查其 SKILL.md，核对本地改动后重新接入。`,
+    host => `Could not connect ${host} because the jiuwen-memory skill failed to install. Back up any existing SKILL.md for this skill and review local changes before reconnecting.`,
+  ],
+  agentHermesRepair: [
+    "可运行 jiuwen-memory repair-skill hermes 检查。非默认配置请加 --profile 和配置名。",
+    "Run jiuwen-memory repair-skill hermes to inspect it. For a named profile, add --profile and its name.",
+  ],
   agentWorkerTimeout: ['操作超时。请重新扫描，查看各客户端的当前状态。', 'The operation timed out. Scan again to check each client’s current state.'],
   agentOperatorHomes: ['无法读取本机客户端目录设置。请重新运行 jiuwen-memory portal 并打开新的管理链接。', 'The client directory settings could not be read. Run jiuwen-memory portal again and open the new management link.'],
   agentBridgeConfig: [host => `${host} 当前的客户端配置与这条接入记录不一致。请核对配置，或断开后重新接入。`, host => `The current configuration for ${host} differs from this installation. Check the settings or disconnect and reconnect.`],
@@ -2609,8 +2617,12 @@ const agentStatuses = {
   unverified:'agentUnverified', failed:'agentCheckFailed',
 };
 
-function agentFailure(host, issue) {
+function agentFailure(host, issue, kind) {
+  if (issue === 'skill_config_conflict' && kind === 'hermes') {
+    return joinText([msg('agentSkillConflict',host),msg('agentHermesRepair')],' ');
+  }
   const key = {
+    skill_config_conflict:'agentSkillConflict',
     host_config_conflict:'agentHostConflict', project_space_denied:'agentProjectSpaceDenied', mcp_missing:'agentMcpMissing',
     mcp_verifier_missing:'agentVerifierMissing', mcp_start_failed:'agentBridgeStart',
     mcp_service_failed:'agentBridgeService', mcp_timeout:'agentBridgeTimeout',
@@ -2729,7 +2741,7 @@ function agentCard(client, busy, importing) {
     connect.disabled = busy;
     card.append(connect);
   }
-  let issue = !checking && client.issue ? agentFailure(name, client.issue) : null;
+  let issue = !checking && client.issue ? agentFailure(name, client.issue, client.host) : null;
   if (!issue && verification === 'unknown') issue = msg('agentVerifyUnknown');
   if (issue || (verification === 'passed' && connected)) {
     const result = node('p', issue || msg('agentVerified'), issue ? 'agent-issue' : 'agent-verified');
@@ -2800,7 +2812,7 @@ function renderAgents() {
     if (issue.startsWith('connect_failed:')) {
       const [, host, reason] = issue.split(':');
       if (clients.some(c => c.host === host && c.issue === reason && reason)) return '';
-      return agentFailure(agentName({host}), reason);
+      return agentFailure(agentName({host}), reason, host);
     }
     return msg({target_changed:'agentChanged', kept_changes:'agentKept', worker_timeout:'agentWorkerTimeout',
       operator_homes_unavailable:'agentOperatorHomes', agent_import_busy:'agentImportBusy'}[issue] || 'agentFailed');
