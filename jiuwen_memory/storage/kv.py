@@ -139,6 +139,9 @@ class MigrationVerificationError(BackendError):
 
 
 class KVStore(BaseStore):
+    # Maximum character count for auxiliary keys (outside /memory/).
+    # None keeps the historical format for stores without an advertised limit.
+    auxiliary_key_max_chars: int | None = None
     supports_atomic_batch = False
 
     #: 单个 value 的物理上限（字节）；``None`` 表示后端不设上限。
