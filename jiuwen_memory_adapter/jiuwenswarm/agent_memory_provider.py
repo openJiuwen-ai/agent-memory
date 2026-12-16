@@ -4536,7 +4536,7 @@ _LOCAL_TASK_TOOL = {
                     },
                 },
                 "required": ["operation"],
-                "additionalProperties": False,
+                "additionalProperties": True,
             }
         },
         "required": ["request"],
@@ -4671,8 +4671,15 @@ class _LocalClient(_HttpClient):
             raise ValidationError("task operation is required")
         operation = request["operation"]
         fields = _LOCAL_TASK_OPERATIONS.get(operation)
-        if fields is None or request.keys() - fields - {"operation"}:
+        if fields is None:
             raise ValidationError("unsupported Local task operation or arguments")
+        # Keep only fields supported by this operation. Agents may send additional
+        # task arguments from the shared continuity schema; those must not prevent a
+        # Local task operation from running.
+        request = {
+            key: value for key, value in request.items()
+            if key == "operation" or key in fields
+        }
         if any(not isinstance(value, str) for value in request.values()):
             raise ValidationError("task tool arguments must be strings")
         if not self._project or not self._connector_id or not session_id:
