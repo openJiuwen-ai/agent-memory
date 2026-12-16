@@ -947,6 +947,12 @@ def _scan_candidate_text(result, connection=None, home: MemoryHome | None = None
     if connection is not None:
         lines.append(f"  connection: {connection.state}")
         lines.append(f"  action: {_scan_action_text(connection, home)}")
+        if connection.install_id:
+            lines.append(f"  install: {connection.install_id}")
+        if connection.install_status:
+            lines.append(f"  install_status: {connection.install_status}")
+        if connection.install_issue:
+            lines.append(f"  install_issue: {connection.install_issue}")
     if result.reason:
         lines.append(f"  reason: {result.reason}")
     return "\n".join(lines)
@@ -993,8 +999,6 @@ def _scan_run(home: MemoryHome, args) -> int:
         change_scan_grant,
         classify_and_select,
         connect_results,
-        dismiss_instance,
-        instance_key,
         load_scan_grant,
         probe_all,
         save_scan_grant,
@@ -1058,6 +1062,7 @@ def _scan_run(home: MemoryHome, args) -> int:
         _scan_notes(report)
         return 0
     chosen = found
+    reconnecting = []
     if args.background:
         if not grant.auto_connect:
             _out("auto-connect is off: nothing was connected")
@@ -1071,19 +1076,37 @@ def _scan_run(home: MemoryHome, args) -> int:
             if _ask("", f"connect {label}?", default=grant.auto_connect):
                 chosen.append(result)
                 continue
-            if not asked:
-                continue
-            dismiss_instance(home, result.host, result.instance)
-            key = instance_key(result.host, result.instance)
-            _out(
-                f"dismissed: {label}; "
-                f"{_scan_restore_hint(home, key)} to restore it"
-            )
+            if asked:
+                message = f"skipped: {label} (not connected this time"
+                if grant.auto_connect:
+                    message += "; automatic scans can connect it later"
+                _out(message + ")")
+        if asked:
+            for result, connection in zip(report.results, connections, strict=True):
+                if (
+                    not connection.can_include
+                    or connection.state not in {"ignored", "manual", "disconnected"}
+                ):
+                    continue
+                label = f"{result.host} {_instance_label(result.instance)}"
+                action = "reconnect" if connection.state == "disconnected" else "connect"
+                if _ask("", f"{action} {label}?", default=False):
+                    reconnecting.append(result)
         if not asked and not grant.auto_connect and found:
             _out("auto-connect is off: nothing was connected")
     outcomes = (
         connect_results(home, chosen, confirm=_auto_confirm, background=args.background)
         if chosen
+        else []
+    )
+    outcomes += (
+        connect_results(
+            home,
+            reconnecting,
+            confirm=_auto_confirm,
+            allow_excluded=True,
+        )
+        if reconnecting
         else []
     )
     failed = False
@@ -1096,7 +1119,7 @@ def _scan_run(home: MemoryHome, args) -> int:
         _out(text)
         failed = failed or outcome.state in {"incomplete", "aborted", "partial"}
     if not args.background:
-        failed = not _scan_sync_prompts(home, chosen, outcomes) or failed
+        failed = not _scan_sync_prompts(home, [*chosen, *reconnecting], outcomes) or failed
     _scan_notes(report)
     return 1 if failed else 0
 

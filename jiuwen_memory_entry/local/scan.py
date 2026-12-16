@@ -676,6 +676,23 @@ def _blocking_reason(
     return "", "", ""
 
 
+def _install_health(installs: Sequence[Installation]) -> tuple[str, str, str]:
+    """Return ``(status, issue, install_id)`` for a live or failed attempt."""
+    from jiuwen_memory_entry.local.install import STATE_CONNECTED, STATE_INSTALLING
+    from jiuwen_memory_entry.local.mcp_check import VERIFIED
+
+    for install in installs:
+        if install.state == STATE_CONNECTED:
+            if install.mcp_check and install.mcp_check != VERIFIED:
+                return "failed", install.mcp_check, install.install_id
+            status = "connected" if install.mcp_check == VERIFIED else "unverified"
+            return status, "", install.install_id
+    for install in installs:
+        if install.state == STATE_INSTALLING and install.mcp_check not in {"", VERIFIED}:
+            return "failed", install.mcp_check, install.install_id
+    return "", "", ""
+
+
 @dataclass(frozen=True)
 class InstanceConnection:
     """Read-only state of one probed instance in the saved connection state.
@@ -692,6 +709,8 @@ class InstanceConnection:
     install_id: str = ""
     reason: str = ""
     can_include: bool = False
+    install_status: str = ""
+    install_issue: str = ""
 
 
 def _classify_result(
@@ -714,7 +733,17 @@ def _classify_result(
         state == "disconnected"
         and _disconnected_match(installs, result.host, result.instance)
     )
-    return InstanceConnection(key, state, install_id, message, can_include)
+    matching = _matching_installs(installs, result.host, result.instance)
+    install_status, install_issue, health_id = _install_health(matching)
+    return InstanceConnection(
+        key,
+        state,
+        install_id or health_id,
+        message,
+        can_include,
+        install_status,
+        install_issue,
+    )
 
 
 def _classify_report(
@@ -788,6 +817,7 @@ def _connect_one(
     confirm: Callable[[str], bool] | None,
     *,
     selected: bool = False,
+    allow_excluded: bool = False,
     http: HttpAgentTarget | None = None,
     background: bool = False,
 ) -> ConnectOutcome:
@@ -810,10 +840,11 @@ def _connect_one(
         state = "unavailable" if result.state == "unavailable" else "skipped"
         return ConnectOutcome(key, result.host, "", state, result.reason)
     reason, install_id, message = _blocking_reason(installs, result, grant)
+    explicit = selected or allow_excluded
     ignored_before_connect = ScanIgnoreSnapshot.from_grant(grant)
     stale_ignore = key in grant.dismissed or key in grant.manual
-    restore_connected = selected and reason == "connected" and stale_ignore
-    if selected and reason in {"ignored", "manual", "disconnected"}:
+    restore_connected = explicit and reason == "connected" and stale_ignore
+    if explicit and reason in {"ignored", "manual", "disconnected"}:
         trial_grant = replace(
             grant,
             **_cleared_ignore_fields(
@@ -846,18 +877,18 @@ def _connect_one(
             key, result.host, install_id,
             "skipped" if reason == "connected" else "dismissed", message,
         )
-    preserve_skill = selected and result.host == "hermes"
+    preserve_skill = explicit and result.host == "hermes"
     if http is not None:
         connected = http.connect(
             home,
             result,
             preserve_modified_skill=preserve_skill,
-            restore_scan=selected,
-            ignored_before=ignored_before_connect if selected else None,
+            restore_scan=explicit,
+            ignored_before=ignored_before_connect if explicit else None,
         )
     else:
         options = {}
-        if selected and result.instance.get("config_root"):
+        if explicit and result.instance.get("config_root"):
             ref = InstanceRef(result.host, **result.instance)
             options["expected_root"] = ref.config_root
             previous = max(
@@ -885,8 +916,8 @@ def _connect_one(
                 else None
             ),
             confirm=confirm,
-            restore_scan=selected,
-            ignored_before=ignored_before_connect if selected else None,
+            restore_scan=explicit,
+            ignored_before=ignored_before_connect if explicit else None,
             **options,
         )
     outcome = ConnectOutcome(
@@ -996,6 +1027,7 @@ def connect_results(
     confirm: Callable[[str], bool] | None = None,
     background: bool = False,
     selected: bool = False,
+    allow_excluded: bool = False,
     http: HttpAgentTarget | None = None,
 ) -> list[ConnectOutcome]:
     """Connect scanned instances one by one; one failure never stops the rest.
@@ -1005,9 +1037,15 @@ def connect_results(
     decision the user made while the scan was running wins: without the scan
     grant nothing more is connected, and an unattended run also stops once
     auto-connect is turned off.
+
+    ``allow_excluded`` implements a foreground CLI user's explicit choice to
+    retry one of those excluded instances. It still requires the scan grant,
+    keeps the exclusion during the attempt, and lifts it only after success.
     """
     if selected and (background or len(results) != 1):
         raise ValueError("one-time connection requires a single explicitly selected instance")
+    if allow_excluded and (background or selected):
+        raise ValueError("excluded instances may only be chosen explicitly in a foreground scan")
     outcomes: list[ConnectOutcome] = []
     for result in results:
         key = instance_key(result.host, result.instance)
@@ -1025,10 +1063,16 @@ def connect_results(
                     outcomes.append(ConnectOutcome(key, result.host, "", "skipped", reason))
                     continue
                 installs = _installs(home)
+                if allow_excluded and result.state == "found":
+                    previous = _blocking_reason(installs, result, grant)[0]
+                    if previous == "disconnected" and key not in grant.dismissed:
+                        dismiss_instance(home, result.host, result.instance)
+                        grant = load_scan_grant(home)
                 outcomes.append(
                     _connect_one(
                         home, result, installs, grant, confirm,
-                        selected=selected, http=http, background=background,
+                        selected=selected, allow_excluded=allow_excluded,
+                        http=http, background=background,
                     )
                 )
         except Exception as exc:
