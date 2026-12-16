@@ -547,16 +547,86 @@ def _installs(home: MemoryHome) -> list[Installation]:
     return found
 
 
-def _same_instance(install: Installation, result: ProbeResult) -> bool:
-    """Whether the install covers this particular probed instance."""
+def _matches_instance(
+    install: Installation, host: str, instance: Mapping[str, str]
+) -> bool:
+    """Whether an install record covers this host/instance probe."""
     from jiuwen_memory_entry.local.install import InstanceRef, covered_instances
 
-    if install.host != result.host:
+    if install.host != host:
         return False
     found = InstanceRef(
-        result.host, **{name: result.instance.get(name, "") for name in INSTANCE_FIELDS}
+        host, **{name: instance.get(name, "") for name in INSTANCE_FIELDS}
     )
     return any(ref.matches(found) for ref in covered_instances(install))
+
+
+def _matching_installs(
+    installs: Sequence[Installation], host: str, instance: Mapping[str, str]
+) -> list[Installation]:
+    return [install for install in installs if _matches_instance(install, host, instance)]
+
+
+def _disconnected_match(
+    installs: Sequence[Installation], host: str, instance: Mapping[str, str]
+) -> bool:
+    """Whether exactly one install record matches and that record is disconnected.
+
+    Multiple matching records are ambiguous — an old record with missing fields
+    can match several instances — so include must not guess.
+    """
+    from jiuwen_memory_entry.local.install import STATE_DISCONNECTED
+
+    matching = _matching_installs(installs, host, instance)
+    return len(matching) == 1 and matching[0].state == STATE_DISCONNECTED
+
+
+def _ambiguous_disconnect(
+    installs: Sequence[Installation], host: str, instance: Mapping[str, str]
+) -> bool:
+    """Whether disconnected records exist but cannot be resolved to one install."""
+    from jiuwen_memory_entry.local.install import STATE_DISCONNECTED
+
+    matching = _matching_installs(installs, host, instance)
+    return len(matching) != 1 and any(
+        install.state == STATE_DISCONNECTED for install in matching
+    )
+
+
+def _covered_instance_keys(install: Installation) -> frozenset[str]:
+    """Keys of the install's covered instances, built from structured records."""
+    from jiuwen_memory_entry.local.install import covered_instances
+
+    return frozenset(
+        instance_key(
+            ref.kind, {name: getattr(ref, name) for name in INSTANCE_FIELDS}
+        )
+        for ref in covered_instances(install)
+    )
+
+
+def _key_disconnect_state(
+    installs: Sequence[Installation], key: str
+) -> tuple[bool, bool]:
+    """``(ambiguous, disconnected_ok)`` for an opaque persisted instance key.
+
+    Keys are compared as whole strings against keys derived from structured
+    install records; fields must not be recovered by splitting on ``|`` because
+    POSIX paths may contain it.
+    """
+    from jiuwen_memory_entry.local.install import STATE_DISCONNECTED
+
+    matching = [install for install in installs if key in _covered_instance_keys(install)]
+    ambiguous = len(matching) != 1 and any(
+        install.state == STATE_DISCONNECTED for install in matching
+    )
+    disconnected_ok = len(matching) == 1 and matching[0].state == STATE_DISCONNECTED
+    return ambiguous, disconnected_ok
+
+
+def _same_instance(install: Installation, result: ProbeResult) -> bool:
+    """Whether the install covers this particular probed instance."""
+    return _matches_instance(install, result.host, result.instance)
 
 
 def _blocking_reason(
@@ -565,24 +635,116 @@ def _blocking_reason(
     """Why ``result`` must not be connected: ``(reason, install id, message)``.
 
     The reason is empty when it may be connected; otherwise ``ignored``,
-    ``connected`` or ``disconnected``. A connected record wins over a
-    disconnected one for the same instance, and a disconnected one only counts
-    for an instance the user has not included again since.
+    ``manual``, ``connected`` or ``disconnected``. A connected record wins over
+    an ignored or disconnected one for the same instance, and a disconnected one
+    only counts for an instance the user has not included again since.
     """
     from jiuwen_memory_entry.local.install import STATE_CONNECTED, STATE_DISCONNECTED
 
     key = instance_key(result.host, result.instance)
-    if key in grant.dismissed or key in grant.manual:
-        return "ignored", "", "ignored by the user"
     matching = [install for install in installs if _same_instance(install, result)]
     for install in matching:
         if install.state == STATE_CONNECTED:
             return "connected", install.install_id, "already connected"
+    if key in grant.dismissed:
+        return "ignored", "", "ignored by the user"
+    if key in grant.manual:
+        return "manual", "", "needs manual action after repeated failures"
     if key not in grant.included:
         for install in matching:
             if install.state == STATE_DISCONNECTED:
                 return "disconnected", "", "disconnected by the user earlier"
     return "", "", ""
+
+
+@dataclass(frozen=True)
+class InstanceConnection:
+    """Read-only state of one probed instance in the saved connection state.
+
+    ``state`` is ``eligible`` when a scan may connect it, otherwise
+    ``connected`` / ``ignored`` / ``manual`` / ``disconnected``; instances the
+    probe did not confirm as ``found`` are ``unavailable``.
+    """
+
+    key: str
+    state: Literal[
+        "eligible", "connected", "ignored", "manual", "disconnected", "unavailable"
+    ]
+    install_id: str = ""
+    reason: str = ""
+    can_include: bool = False
+
+
+def _classify_result(
+    installs: Sequence[Installation], result: ProbeResult, grant: ScanGrant
+) -> InstanceConnection:
+    key = instance_key(result.host, result.instance)
+    if result.state != "found":
+        return InstanceConnection(key, "unavailable", reason=result.reason)
+    reason, install_id, message = _blocking_reason(installs, result, grant)
+    state = {
+        "connected": "connected",
+        "ignored": "ignored",
+        "manual": "manual",
+        "disconnected": "disconnected",
+    }.get(reason, "eligible")
+    ambiguous = _ambiguous_disconnect(installs, result.host, result.instance)
+    can_include = (
+        state in {"ignored", "manual"} and not ambiguous
+    ) or (
+        state == "disconnected"
+        and _disconnected_match(installs, result.host, result.instance)
+    )
+    return InstanceConnection(key, state, install_id, message, can_include)
+
+
+def _classify_report(
+    installs: Sequence[Installation], report: ScanReport, grant: ScanGrant
+) -> list[InstanceConnection]:
+    return [_classify_result(installs, result, grant) for result in report.results]
+
+
+def classify_results(
+    home: MemoryHome, report: ScanReport, grant: ScanGrant
+) -> list[InstanceConnection]:
+    """Connection state of every probe result, in report order.
+
+    This is read-only, and the same classification decides what
+    :func:`candidates` may connect; listing never widens what is connected.
+    """
+    return _classify_report(_installs(home), report, grant)
+
+
+@dataclass(frozen=True)
+class ScanClassification:
+    """One classification snapshot shared by scan display and candidate selection."""
+
+    connections: list[InstanceConnection]
+    candidates: list[ProbeResult]
+
+
+def classify_and_select(
+    home: MemoryHome, report: ScanReport, grant: ScanGrant, *, persist: bool = True
+) -> ScanClassification:
+    """Classify every result and choose candidates from the same snapshot.
+
+    Display and counts read the returned classification once; execution-time
+    checks still re-read the grant and installs per instance in
+    :func:`connect_results`.
+    """
+    installs = _installs(home)
+    connections = _classify_report(installs, report, grant)
+    chosen: list[ProbeResult] = []
+    lapsed: list[str] = []
+    for result, connection in zip(report.results, connections, strict=True):
+        if connection.state == "disconnected":
+            if connection.can_include:
+                lapsed.append(connection.key)
+        elif connection.state == "eligible":
+            chosen.append(result)
+    if persist:
+        _dismiss(home, lapsed)
+    return ScanClassification(connections, chosen)
 
 
 def candidates(
@@ -596,20 +758,7 @@ def candidates(
     overrides that decision. With ``persist=False`` the result is the same but
     nothing is written: a dry run must not record dismissals.
     """
-    installs = _installs(home)
-    chosen: list[ProbeResult] = []
-    lapsed: list[str] = []
-    for result in report.results:
-        if result.state != "found":
-            continue
-        reason, _install_id, _message = _blocking_reason(installs, result, grant)
-        if reason == "disconnected":
-            lapsed.append(instance_key(result.host, result.instance))
-        elif not reason:
-            chosen.append(result)
-    if persist:
-        _dismiss(home, lapsed)
-    return chosen
+    return classify_and_select(home, report, grant, persist=persist).candidates
 
 
 def _connect_one(
@@ -628,6 +777,7 @@ def _connect_one(
     A disconnect that lands while the connection is being made still wins: the
     fresh connection is undone again.
     """
+    from jiuwen_memory_entry.local.hosts.registry import HOSTS
     from jiuwen_memory_entry.local.install import (
         DEFAULT_CAPTURE,
         STATE_DISCONNECTED,
@@ -635,7 +785,6 @@ def _connect_one(
         connect,
         covered_instances,
     )
-    from jiuwen_memory_entry.local.hosts.registry import HOSTS
 
     key = instance_key(result.host, result.instance)
     if result.state != "found":
@@ -863,17 +1012,30 @@ def dismiss_instance(home: MemoryHome, host: str, instance: dict) -> None:
     _dismiss(home, (instance_key(host, instance),))
 
 
-def include_instance(home: MemoryHome, key: str, *, disconnected: bool = False) -> None:
-    """Make an ignored instance — dismissed or needing manual action — eligible again.
+def include_instance(
+    home: MemoryHome, key: str, *, disconnected: bool = False
+) -> bool:
+    """Make an ignored or disconnected instance eligible again.
 
     The key is remembered as included, so an install the user disconnected
-    earlier does not count as ignoring the instance on the next scan.
+    earlier does not count as ignoring the instance on the next scan. Besides
+    ``dismissed``/``manual`` keys, a key matching exactly one real disconnected
+    install record — under the same covered-instance matching scan uses — is
+    accepted even before a scan has recorded the dismissal. Ambiguous matches
+    are refused even when the key is already ignored or the caller passes
+    ``disconnected`` from the explicit reconnect path, so an auto-written
+    dismissal cannot bypass manual confirmation. Unknown keys change nothing
+    and return ``False``.
     """
     with _writable_grant_lock(home):
         grant = load_scan_grant(home)
-        if not disconnected and key not in grant.dismissed and key not in grant.manual:
-            return
+        ignored = key in grant.dismissed or key in grant.manual
+        ambiguous, disconnected_ok = _key_disconnect_state(_installs(home), key)
+        if ambiguous or (not ignored and not disconnected_ok):
+            return False
         included = grant.included if key in grant.included else (*grant.included, key)
+        if not ignored and included == grant.included:
+            return True
         save_scan_grant(
             home,
             change_scan_grant(
@@ -883,6 +1045,7 @@ def include_instance(home: MemoryHome, key: str, *, disconnected: bool = False) 
                 included=included,
             ),
         )
+        return True
 
 
 def resolve_pending_sync(home: MemoryHome, install_id: str) -> None:

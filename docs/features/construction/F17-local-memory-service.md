@@ -695,7 +695,7 @@ jiuwen-memory sync revoke <宿主> [--install ID]
 jiuwen-memory init                       # 初始化完成后询问是否授权扫描与接入（默认"是"）
 jiuwen-memory scan [--add-dir <目录>...] [--remove-dir <目录>...] [--depth N] [--dry-run]
 jiuwen-memory scan status
-jiuwen-memory scan include <实例>        # 把"已忽略"的实例恢复为可自动接入
+jiuwen-memory scan include <实例>        # 把"已忽略"或"已断开"的实例恢复为可自动接入
 jiuwen-memory scan auto-connect on|off
 jiuwen-memory scan revoke
 ```
@@ -718,7 +718,7 @@ jiuwen-memory scan revoke
 - **首次扫描**：结果一次性列出每个实例的宿主、实例（profile、版本、作用域）、命中的特征路径、接入将修改的配置文件、hook 默认值与可导入类型；用户可取消勾选个别实例，确认后批量接入。接入按 D14 的默认值：MCP 全部开启，hook 只有配置级且已核实的宿主默认开启，需要安装代码插件的 hook 不随扫描开启。
 - **逐个同步授权**：每个实例接入后进入 D15 第 1 节的同步授权确认（来源根、数据类型、目标空间及可见人群、`profile` 个人信息提示、出站清单），可逐个跳过；确认后先 dry-run，再确认写入。会话类（`session_turn`）默认不勾选，与 D15 一致。
 - **之后自动接入**：服务启动时和此后每 24 小时在相同授权范围内重新扫描一次。`auto_connect` 默认开启，随首次扫描授权一起确认；新出现的实例按上面的默认值自动接入，并在 `status` 中报告。自动接入**不**自动开启同步授权：该安装记为"待授权同步"，在 `status`、下一次交互式 CLI 命令与 MCP 工具说明中提示用户确认。
-- **用户意愿优先**：用户断开或在扫描时取消勾选的实例记入「已忽略」。后续扫描继续跳过它。`scan include` 可恢复其自动接入资格，Portal 的「重新接入」可显式恢复并接入所选实例。页面交互见 [F01 个人记忆 Portal](../entry/F01-personal-memory-portal.md)。
+- **用户意愿优先**：用户断开或在扫描时取消勾选的实例记入「已忽略」。后续扫描继续跳过它。`scan include` 可恢复其自动接入资格，Portal 的「重新接入」可显式恢复并接入所选实例。页面交互见 [F01 个人记忆 Portal](../entry/F01-personal-memory-portal.md)。扫描输出把展示集合与接入集合分离：遍历全部探测结果，保留 `found` 作为探测状态，并为每个实例额外输出 `connection`（`eligible` / `connected` / `ignored` / `manual` / `disconnected` / `unavailable`）与 `action`；只有 `candidates` 返回的候选进入接入与确认。已忽略、已断开或需手动处理的实例仍会展示，但不会因重新出现在列表里而自动接入；已接入的实例显示为 `connected`，不重复接入；非 `found` 结果也继续展示。汇总按探测总数、候选数与仅展示数报告。恢复提示携带实际 `--home` 并按平台引用 key 与路径：POSIX 使用 shell 引用，Windows 明确面向 PowerShell 并按单引号字面量引用。`scan include` 除已忽略/需手动处理外，也接受按与扫描相同的 covered-instance 匹配语义核验到唯一真实 disconnected 安装记录的 key（不要求先写入 `dismissed`），未知 key 与歧义匹配均拒绝；旧记录无法唯一匹配时提示人工确认多个匹配安装，不把完整扫描当作隐式恢复步骤；普通扫描不把歧义断开自动写成已忽略，已写入的 dismissed 也仍需人工确认。展示状态与候选选择读同一份分类快照，接入执行阶段仍逐个实时复查授权与安装记录。
 - **后台扫描与 Portal 使用相同的宿主目录。** 前台扫描将已指定的目录以 `JIUWEN_*_HOME` 为键写入 `scan.json` 的 `host_homes`。`jiuwen-memory portal` 向工作进程传递打开管理链接时指定的目录。Codex、DSH、Hermes 和 WorkBuddy 社区版分别接受 `CODEX_HOME`、`DSH_HOME`、`HERMES_HOME` 和 `WORKBUDDY_CONFIG_DIR`。同时设置时优先使用对应的 `JIUWEN_*_HOME`。后台子进程仅在当前环境未指定目录时使用授权单的值。`--dry-run` 只列出结果。
 - `scan revoke` 撤销持久扫描授权并停止定期扫描和自动接入。Portal 仍可由用户发起单次扫描或逐个接入。已有安装与同步授权分别用 `disconnect`、`sync revoke` 处理。
 
