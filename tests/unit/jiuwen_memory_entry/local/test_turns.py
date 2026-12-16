@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import os
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 
+from jiuwen_memory.common.errors import ConflictError
 from jiuwen_memory_entry.local.turns import Selection, TurnKey, TurnStore
 
 pytestmark = pytest.mark.unit
@@ -27,6 +31,48 @@ def test_pending_is_created_once_and_returned(tmp_path):
     assert store.put_pending(KEY, "task-b", "binding-b", "second") is False
     pending = store.get_pending(KEY)
     assert pending.task_id == "task-a" and pending.user_text == "first"
+
+
+def test_only_one_scene_can_claim_a_turn_across_connections(tmp_path):
+    path = tmp_path / "turns.db"
+    stores = [TurnStore(path), TurnStore(path)]
+
+    def claim(index):
+        scene = {"name": "agent", "project": f"repo-{index}"}
+        try:
+            assert stores[index].put_pending(KEY, "", "", "question", scene=scene)
+            return True
+        except ConflictError:
+            return False
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(claim, [0, 1]))
+        assert results.count(True) == 1
+        scene = stores[0].get_pending(KEY).scene
+        assert scene["project"] == f"repo-{results.index(True)}"
+        assert not stores[1].put_pending(KEY, "", "", "retry", scene=scene)
+        with pytest.raises(ConflictError):
+            stores[1].put_pending(KEY, "", "", "other", scene={**scene, "name": "code"})
+    finally:
+        for store in stores:
+            store.close()
+
+
+def test_upgrade_keeps_active_turns_and_reopens_safely(tmp_path):
+    path = tmp_path / "turns.db"
+    store = TurnStore(path)
+    scene = {"name": "code", "project": "repo"}
+    store.put_pending(KEY, "", "", "question", scene=scene)
+    store.close()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("ALTER TABLE pending_turn DROP COLUMN route_required")
+        conn.execute("ALTER TABLE turn_operation DROP COLUMN scene_route")
+    for _ in range(2):
+        store = TurnStore(path)
+        pending = store.get_pending(KEY)
+        assert pending.scene == scene and not pending.route_required
+        store.close()
 
 
 def test_pending_expires(tmp_path):

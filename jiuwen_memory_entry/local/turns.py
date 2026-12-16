@@ -8,6 +8,7 @@ task cannot overwrite each other's turns.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -16,6 +17,8 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+from jiuwen_memory.api import ConflictError
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending_turn (
@@ -29,6 +32,7 @@ CREATE TABLE IF NOT EXISTS pending_turn (
     injected         TEXT NOT NULL DEFAULT '[]',
     scene            TEXT NOT NULL DEFAULT '{}',
     expires_at       REAL NOT NULL,
+    route_required   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (connector, project, host_session_id, turn_id)
 );
 CREATE TABLE IF NOT EXISTS turn_operation (
@@ -49,6 +53,7 @@ CREATE TABLE IF NOT EXISTS turn_operation (
     created_at       REAL NOT NULL,
     request_expires_at REAL NOT NULL,
     association_until REAL NOT NULL,
+    scene_route      TEXT NOT NULL DEFAULT '',
     UNIQUE (connector, project, host_session_id, turn_id)
 );
 CREATE TABLE IF NOT EXISTS task_selection (
@@ -61,6 +66,15 @@ CREATE TABLE IF NOT EXISTS task_selection (
     PRIMARY KEY (connector, project, host_session_id)
 );
 """
+
+
+def scene_route(scene: dict | None) -> str:
+    """Match capture to the frozen scene without accepting routing instructions on capture."""
+    if not scene:
+        return ""
+    identity = {k: v for k, v in scene.items() if v and k != "background"}
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -80,6 +94,7 @@ class PendingTurn:
     expires_at: float
     injected: tuple[str, ...] = ()
     scene: dict | None = None
+    route_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -100,6 +115,7 @@ class Operation:
     created_at: float = 0.0
     request_expires_at: float = 0.0
     association_until: float = 0.0
+    scene_route: str = ""
 
 
 @dataclass(frozen=True)
@@ -129,6 +145,16 @@ class TurnStore:
             if "scene" not in columns:
                 self._conn.execute("ALTER TABLE pending_turn ADD COLUMN scene TEXT DEFAULT '{}'")
 
+            if "route_required" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE pending_turn ADD COLUMN route_required INTEGER NOT NULL DEFAULT 0"
+                )
+            operations = self._conn.execute("PRAGMA table_info(turn_operation)")
+            if "scene_route" not in {row[1] for row in operations}:
+                self._conn.execute(
+                    "ALTER TABLE turn_operation ADD COLUMN scene_route TEXT NOT NULL DEFAULT ''"
+                )
+
     def put_pending(
         self,
         key: TurnKey,
@@ -142,12 +168,23 @@ class TurnStore:
     ) -> bool:
         """Atomically create this turn's pending record; an existing live record wins."""
         now = self._clock()
+        identity = (key.connector, key.project, key.host_session_id, key.turn_id)
+        route = scene_route(scene)
         with self._lock, self._conn:
             self._conn.execute(
                 "DELETE FROM pending_turn WHERE connector = ? AND project = ? "
                 "AND host_session_id = ? AND turn_id = ? AND expires_at <= ?",
                 (key.connector, key.project, key.host_session_id, key.turn_id, now),
             )
+            # The DELETE above acquires the SQLite write lock across connections.
+            operation = self._conn.execute(
+                "SELECT task_id, binding_id, scene_route FROM turn_operation WHERE connector = ? "
+                "AND project = ? AND host_session_id = ? AND turn_id = ?", identity,
+            ).fetchone()
+            if operation is not None:
+                if (route or operation[2]) and operation != (task_id, binding_id, route):
+                    raise ConflictError("turn", message="turn already committed to another route")
+                return False
             cursor = self._conn.execute(
                 "INSERT OR IGNORE INTO pending_turn "
                 "(connector, project, host_session_id, turn_id, task_id, binding_id, "
@@ -165,7 +202,23 @@ class TurnStore:
                     now + ttl,
                 ),
             )
-            return cursor.rowcount > 0
+            if cursor.rowcount:
+                return True
+            previous = self._conn.execute(
+                "SELECT task_id, binding_id, scene FROM pending_turn WHERE connector = ? "
+                "AND project = ? AND host_session_id = ? AND turn_id = ?", identity,
+            ).fetchone()
+            old_route = scene_route(json.loads(previous[2] or "{}"))
+            if not (route or old_route):
+                return False
+            if previous[:2] == (task_id, binding_id) and old_route == route:
+                return False
+            self._conn.execute(
+                "UPDATE pending_turn SET route_required = 1 WHERE connector = ? AND project = ? "
+                "AND host_session_id = ? AND turn_id = ?", identity,
+            )
+        # Commit the guard before surfacing the conflict to legacy callers.
+        raise ConflictError("turn", message="turn already reserved for another scene or task")
 
     def purge_expired(self, now: float | None = None) -> int:
         """Actually delete expired pending rows; hiding them leaves the text on disk."""
@@ -213,8 +266,8 @@ class TurnStore:
     def get_pending(self, key: TurnKey) -> PendingTurn | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT task_id, binding_id, user_text, expires_at, injected, scene "
-                "FROM pending_turn "
+                "SELECT task_id, binding_id, user_text, expires_at, injected, scene, "
+                "route_required FROM pending_turn "
                 "WHERE connector = ? AND project = ? AND host_session_id = ? AND turn_id = ? "
                 "AND expires_at > ?",
                 (
@@ -235,6 +288,7 @@ class TurnStore:
             expires_at=row[3],
             injected=tuple(json.loads(row[4] or "[]")),
             scene=json.loads(row[5] or "{}") or None,
+            route_required=bool(row[6]),
         )
 
     def set_selection(self, selection: Selection) -> None:
@@ -277,8 +331,8 @@ class TurnStore:
                 "INSERT OR IGNORE INTO turn_operation "
                 "(local_op_id, connector, project, host_session_id, turn_id, install_id, "
                 "actor, task_id, binding_id, event_id, digest, status, receipt, request, "
-                "created_at, request_expires_at, association_until) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "created_at, request_expires_at, association_until, scene_route) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     operation.local_op_id,
                     operation.key.connector,
@@ -301,6 +355,7 @@ class TurnStore:
                     operation.created_at,
                     operation.request_expires_at,
                     operation.association_until,
+                    operation.scene_route,
                 ),
             )
         existing = self.get_operation(operation.key)
@@ -380,7 +435,7 @@ class TurnStore:
         (
             local_op_id, connector, project, host_session_id, turn_id, install_id, actor,
             task_id, binding_id, event_id, digest, status, receipt, request, created_at,
-            request_expires_at, association_until,
+            request_expires_at, association_until, route,
         ) = row
         return Operation(
             local_op_id=local_op_id,
@@ -397,6 +452,7 @@ class TurnStore:
             created_at=created_at,
             request_expires_at=request_expires_at,
             association_until=association_until,
+            scene_route=route,
         )
 
     def close(self) -> None:

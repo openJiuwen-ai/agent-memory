@@ -24,13 +24,14 @@
 | capture_filter.py | 注入记忆剔除与答案截断；召回注入标记常量与 `strip_context_blocks`（同步入账前也调用） |
 | scan.py | 本机 Agent 扫描与自动接入（D16）：`ScanGrant`（`scan.json`，0600，`scan_grant_lock` 下读改写）、限定用户目录访问范围的 `PathView`、Windows 桌面产品探测 `hosts/windows_desktop.py`、`ProbeResult`、`probe_all`、`candidates`/`connect_results`、忽略与恢复、待授权同步 |
 | hooks.py | 项目解析、绑定选择、recall 预算、按绑定分流任务和普通轮次、capture 冻结与回放、回显鉴权、retry |
-| hook_scene.py | 复用 Swarm 场景策略，在服务进程内调用现有数据接口 |
+| hosts/swarm_hook_scene.py | 复用 Swarm 场景策略，在服务进程内调用现有数据接口 |
 | recovery.py | 后台推进非终态操作（经安装令牌走服务自身 `/local/hook/retry`） |
 | migrate.py | `plan_migration`/`apply_migration`/`recover_admin`（D12） |
 
 ## 行为铁律
 
 - 普通第三方 MCP 直写须由服务核验安装、主体、宿主与固定项目。`sync/engine.py` 仅从已授权的 `ImportItem.kind` 绑定来源，`session_turn` 仍走抽取。纯项目画像由普通第三方 Hook 在独立的有界查询中按作者和完整 Scope 复核，不能放宽共享查询的排除条件。
+- 同一 TurnKey 的场景、任务与绑定在 SQLite 写事务中校验。冲突不覆盖原 pending，后续 capture 必须匹配原场景摘要。显式任务绑定仍可通过 assign_pending_task 更新任务。已写操作保留摘要，原始请求过期后仍可核对重试。
 
 - WorkBuddy 在打开文件前按来源区分授权。用户及已授权项目记忆目录的 `MEMORY.md` 属于 `fact`，`USER.md` 和 `*_memory.md` / `*_memery.md` 画像缓存属于 `profile`，记忆日志属于 `daily_log`。默认模板、缓存版本、时间与原始 JSON 不参与记忆切分和摘要。
 - WorkBuddy 的安装根与个人文件目录分开处理。存在唯一 `user-<ID>-personal` 时优先读取其中的用户文件，按文件回退到旧版根目录，画像缓存按账号 ID 匹配。多个个人目录时不可自行合并账号，跳过账号数据并将相关范围标记为不完整。
@@ -66,8 +67,9 @@
 - 令牌摘要为准、令牌文件为准：`installs/<id>/token` 是唯一凭据来源；安装记录只是进度缓存，任何一步可安全重跑。
 - `connect` 的 capture/project 与 connector 写入是确认后的候选策略：确认前只生成临时安装/令牌，不更新安装记录或 connector；已连接安装取消重连时保持原连接、原令牌与原策略不变。确认前任何异常也不得把已连接安装改成 `installing`，否则下次取消会误删原连接。
 - 安装令牌主体只带身份（org + user/agent），space/session 必须为空；项目是每次调用的 target 维度。唯一例外是 `migrate` 用 `allow_scope=True` 登记已核实的完整旧主体，否则 owner 指纹与原绑定无法匹配。
-- 普通 Swarm 会话 Hook 在召回预算内独立读取画像和已验证项目的长期摘要，并在非 team 场景下经独立有界 `RecallExecutor` 并发通过标准 API 入口显式补查 `Scope(org, space)`（`coords.project` 收窄、排除凭据/`team_memory`/`user_profile`、受 `profile_timeout` 限宽且无权限或超时自动降级，Runtime 关闭前统一 drain）以合入同项目空间任务记忆；绑定任务的 Swarm 会话 Hook 通过 `HookScene.start_task_profile` 将非凭据 `USER.md`（team 场景经 `bind_collective` 走 `collective_target="profile"`）与 Dreaming `user_profile.md` 分别提交至独立有界执行器并与 `_search` **并发**执行（不经 `asyncio.run`、共用同一 2 秒召回截止时间、任一路超时保留另一路结果、主检索超时时以零额外等待收割已完成的画像并返回降级视图、启动异常就地降级为无画像而不冒泡破坏召回、不原地修改 `view["items"]`），去重追加进任务视图并纳入 `injected` 写回过滤（后台轮次跳过）。
-- Hook `_search` 在任务与普通路径统一排除 `is_credential="true"` 并在 `space` 非空时经 `coords.project` 下推当前项目收窄，查询纯空间 `Scope(org, space)` 时额外排除 `team_memory` 与 `user_profile`（避免多成员空间跨用户泄露个人画像）；`_trim_view` 严格守住 16 KiB（`VIEW_BYTE_LIMIT`）字节上限——超限时按三段优先级裁剪：先裁诊断与结构辅助字段（`trajectory` → `view_meta` → `paths`），再从尾部裁剪 `items`（常规超预算时完整保留通道 `errors` 与业务 `gaps`），仅当 `items` 清空后仍超限时才依次裁剪 `errors` → 非 `budget_exhausted` `gaps` → 兜底最小视图。
+- 普通 Swarm 会话 Hook 按请求级 project 校验安装空间，在召回预算内独立读取空间内用户画像和 scene.project 的业务项目摘要。Work 空项目读取根摘要，不用空间名兜底读取项目文档，任务空间补充召回独立保留。绑定任务后仅普通文档检索使用 scene.project，任务作用域不变，无场景宿主沿用空间名。场景解析负责项目键安全和 Team 坐标一致性，不得用业务项目覆盖授权空间。
+- 普通 Swarm 会话 Hook 在非 team 场景下经独立有界 `RecallExecutor` 并发通过标准 API 入口显式补查 `Scope(org, space)`（`coords.project` 收窄、排除凭据/`team_memory`/`user_profile`、受 `profile_timeout` 限宽且无权限或超时自动降级，Runtime 关闭前统一 drain）以合入同项目空间任务记忆；绑定任务的 Swarm 会话 Hook 通过 `HookScene.start_task_profile` 将非凭据 `USER.md`（team 场景经 `bind_collective` 走 `collective_target="profile"`）与 Dreaming `user_profile.md` 分别提交至独立有界执行器并与 `_search` **并发**执行（不经 `asyncio.run`、共用同一 2 秒召回截止时间、任一路超时保留另一路结果、主检索超时时以零额外等待收割已完成的画像并返回降级视图、启动异常就地降级为无画像而不冒泡破坏召回、不原地修改 `view["items"]`），去重追加进任务视图并纳入 `injected` 写回过滤（后台轮次跳过）。
+- Hook `_search` 在任务与普通路径统一排除 `is_credential="true"` 。有场景的绑定任务由 `HookScene.resolve_recall_project` 提供普通文档的项目坐标，空键不下推；无场景时沿用空间名，查询纯空间 `Scope(org, space)` 时额外排除 `team_memory` 与 `user_profile`（避免多成员空间跨用户泄露个人画像）；`_trim_view` 严格守住 16 KiB（`VIEW_BYTE_LIMIT`）字节上限——超限时按三段优先级裁剪：先裁诊断与结构辅助字段（`trajectory` → `view_meta` → `paths`），再从尾部裁剪 `items`（常规超预算时完整保留通道 `errors` 与业务 `gaps`），仅当 `items` 清空后仍超限时才依次裁剪 `errors` → 非 `budget_exhausted` `gaps` → 兜底最小视图。
 
 - recall 不能阻塞宿主：2 秒超时、16 KiB 预算、失败返回空视图；慢搜索进入有界执行器（并发上限 + Runtime 关闭前 drain），超时只结束等待，不无限起线程。capture 以回答摘要识别同一轮，不依赖已过期的 pending；同轮回答不同返回 `conflict`，永不写第二次。
 - JiuwenSwarm 绑定轮次使用安装宿主标识和已校验项目作为来源及文档坐标。文档分类只选择日常或长期记忆，结果在首次写入前随请求持久化，恢复沿用。

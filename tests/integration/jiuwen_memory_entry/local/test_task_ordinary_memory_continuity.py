@@ -598,10 +598,8 @@ def test_role_view_discovers_ordinary_memories_under_project_space(tmp_path):
         runtime.close(wait=True)
 
 
-def test_workswarm_ordinary_hook_write_recalled_by_task_hook_across_agent_and_session(
-    tmp_path, monkeypatch,
-):
-    """端到端验收：WorkSwarm 普通 Hook 写入 → 绑定任务换 Agent/Session 预取召回，且反向互通。"""
+@pytest.fixture
+def swarm_hooks(tmp_path, monkeypatch):
     import json
 
     from jiuwen_memory.common.llm.base import LlmProducer
@@ -704,155 +702,204 @@ def test_workswarm_ordinary_hook_write_recalled_by_task_hook_across_agent_and_se
                 scene_backend=swarm_hook_scene,
             )
 
-            # 1. WorkSwarm 普通未绑定会话（agent_a / sess_ord_a）通过真实 Hook 写入 proj-a 普通记忆
-            scene_ord_a = {
-                "name": "agent",
-                "project": "proj-a",
-                "agent": "agent_a",
-                "session": "sess_ord_a",
-                "coordinates": {},
-                "background": False,
-            }
-            pre_a = hooks.recall(
-                user_sec,
-                RecallRequest(
-                    host_session_id="sess_ord_a",
-                    turn_id="turn-a1",
-                    prompt="nebula storage uses postgres16 and concise tables",
-                    project="proj-a",
-                    scene=scene_ord_a,
-                ),
-            )
-            assert pre_a.status == "unbound"
-            cap_a = hooks.capture(
-                user_sec,
-                CaptureRequest(
-                    host_session_id="sess_ord_a",
-                    turn_id="turn-a1",
-                    prompt="nebula storage uses postgres16 and concise tables",
-                    answer="Noted nebula daily progress and postgres16 storage rule.",
-                    project="proj-a",
-                ),
-            )
-            assert cap_a.status == "committed", f"普通 Hook 写入应成功，实际：{cap_a}"
-
-            # 同理在 proj-b 写入另一项目记忆，用于验证跨项目硬隔离
-            scene_ord_b = {
-                "name": "agent",
-                "project": "proj-b",
-                "agent": "agent_a",
-                "session": "sess_ord_b",
-                "coordinates": {},
-                "background": False,
-            }
-            hooks.recall(
-                user_sec,
-                RecallRequest(
-                    host_session_id="sess_ord_b",
-                    turn_id="turn-b1",
-                    prompt="proj-b nebula gamma-secret architecture",
-                    project="proj-b",
-                    scene=scene_ord_b,
-                ),
-            )
-            cap_b = hooks.capture(
-                user_sec,
-                CaptureRequest(
-                    host_session_id="sess_ord_b",
-                    turn_id="turn-b1",
-                    prompt="proj-b nebula gamma-secret architecture",
-                    answer="Recorded proj-b gamma-secret architecture.",
-                    project="proj-b",
-                ),
-            )
-            assert cap_b.status == "committed", f"proj-b 普通 Hook 写入应成功，实际：{cap_b}"
-
-            # 2. 在 proj-a 创建并绑定任务到切换后的新 Agent/Session（agent_b / sess_task_b）
-            project_a = Scope(org="local", space="proj-a")
-            created = api.continuity_task(
-                project_a,
-                TaskRequest(
-                    "create",
-                    request_id="req-create-hook-e2e",
-                    title="Nebula review",
-                    description="Check storage and progress",
-                ),
-                security=user_sec,
-            )
-            task_id = created["task_id"]
-            bound = api.continuity_task(
-                project_a,
-                TaskRequest(
-                    "bind",
-                    request_id="req-bind-hook-e2e",
-                    task_id=task_id,
-                    expected_revision=created["revision"],
-                    connector_id="jiuwenswarm-1",
-                    context_id="sess_task_b",
-                ),
-                security=user_sec,
-            )
-            binding_id = bound["task"]["bindings"][0]["binding_id"]
-            api.add(
-                "nebula task rollout freeze window Friday",
-                project_a,
-                security=user_sec,
-                continuity=ContinuityWrite(
-                    task_id=task_id, binding_id=binding_id, event_id="evt-nebula-1"
-                ),
-            )
-
-            # 3. 切换 Agent/Session 后通过真实任务 Hook 执行预取
-            scene_task_b = {
-                "name": "agent",
-                "project": "proj-a",
-                "agent": "agent_b",
-                "session": "sess_task_b",
-                "coordinates": {},
-                "background": False,
-            }
-            recalled = hooks.recall(
-                user_sec,
-                RecallRequest(
-                    host_session_id="sess_task_b",
-                    turn_id="turn-task-1",
-                    prompt="nebula daily progress postgres16 storage",
-                    project="proj-a",
-                    top_k=10,
-                    scene=scene_task_b,
-                ),
-            )
-            assert recalled.status == "ok"
-            contents = [item["content"] for item in recalled.view["items"]]
-
-            # 4. 验证 daily_memory、long_term_memory 与 USER.md 画像全部召回
-            assert any("nebula daily progress checkpoint recorded via hook" in c for c in contents)
-            assert any("nebula long term storage requires postgres16" in c for c in contents)
-            assert any("nebula user prefers concise table answers" in c for c in contents)
-            assert all("gamma-secret" not in c for c in contents), "跨项目 proj-b 记忆严禁泄露"
-            assert all("sk-live-9999" not in c for c in contents), "凭据记忆严禁在任务预取中泄露"
-
-            # 5. 反向验证：普通未绑定 WorkSwarm Hook 也能召回任务记忆且不泄露凭据/跨项目记忆
-            ordinary_after = hooks.recall(
-                user_sec,
-                RecallRequest(
-                    host_session_id="sess_ord_a",
-                    turn_id="turn-a2",
-                    prompt="nebula task rollout freeze window",
-                    project="proj-a",
-                    top_k=10,
-                    scene=scene_ord_a,
-                ),
-            )
-            assert ordinary_after.status == "unbound"
-            ordinary_text = ordinary_after.view["text"]
-            assert "nebula task rollout freeze window Friday" in ordinary_text
-            assert "gamma-secret" not in ordinary_text
-            assert "sk-live-9999" not in ordinary_text
+            yield hooks, user_sec, api
         finally:
             turns.close()
     finally:
         runtime.close(wait=True)
+
+
+@pytest.mark.parametrize(("business_project", "second_space"), [
+    ("proj-a", "proj-b"), ("repo-a", "proj-a"), ("", "proj-a"),
+])
+def test_workswarm_ordinary_hook_write_recalled_by_task_hook_across_agent_and_session(
+    swarm_hooks, business_project, second_space,
+):
+    """端到端验收：WorkSwarm 普通 Hook 写入 → 绑定任务换 Agent/Session 预取召回，且反向互通。"""
+    hooks, user_sec, api = swarm_hooks
+    # 1. WorkSwarm 普通未绑定会话（agent_a / sess_ord_a）通过真实 Hook 写入 proj-a 普通记忆
+    scene_ord_a = {
+        "name": "agent",
+        "project": business_project,
+        "agent": "agent_a",
+        "session": "sess_ord_a",
+        "coordinates": {},
+        "background": False,
+    }
+    pre_a = hooks.recall(
+        user_sec,
+        RecallRequest(
+            host_session_id="sess_ord_a",
+            turn_id="turn-a1",
+            prompt="nebula storage uses postgres16 and concise tables",
+            project="proj-a",
+            scene=scene_ord_a,
+        ),
+    )
+    assert pre_a.status == "unbound"
+    cap_a = hooks.capture(
+        user_sec,
+        CaptureRequest(
+            host_session_id="sess_ord_a",
+            turn_id="turn-a1",
+            prompt="nebula storage uses postgres16 and concise tables",
+            answer="Noted nebula daily progress and postgres16 storage rule.",
+            project="proj-a",
+        ),
+    )
+    assert cap_a.status == "committed", f"普通 Hook 写入应成功，实际：{cap_a}"
+
+    # 既覆盖跨安装空间隔离，也覆盖同一空间内不同业务项目的隔离。
+    scene_ord_b = {
+        "name": "agent",
+        "project": "repo-b",
+        "agent": "agent_a",
+        "session": "sess_ord_b",
+        "coordinates": {},
+        "background": False,
+    }
+    hooks.recall(
+        user_sec,
+        RecallRequest(
+            host_session_id="sess_ord_b",
+            turn_id="turn-b1",
+            prompt="proj-b nebula gamma-secret architecture",
+            project=second_space,
+            scene=scene_ord_b,
+        ),
+    )
+    cap_b = hooks.capture(
+        user_sec,
+        CaptureRequest(
+            host_session_id="sess_ord_b",
+            turn_id="turn-b1",
+            prompt="proj-b nebula gamma-secret architecture",
+            answer="Recorded proj-b gamma-secret architecture.",
+            project=second_space,
+        ),
+    )
+    assert cap_b.status == "committed", f"proj-b 普通 Hook 写入应成功，实际：{cap_b}"
+
+    # 2. 在 proj-a 创建并绑定任务到切换后的新 Agent/Session（agent_b / sess_task_b）
+    project_a = Scope(org="local", space="proj-a")
+    created = api.continuity_task(
+        project_a,
+        TaskRequest(
+            "create",
+            request_id="req-create-hook-e2e",
+            title="Nebula review",
+            description="Check storage and progress",
+        ),
+        security=user_sec,
+    )
+    task_id = created["task_id"]
+    bound = api.continuity_task(
+        project_a,
+        TaskRequest(
+            "bind",
+            request_id="req-bind-hook-e2e",
+            task_id=task_id,
+            expected_revision=created["revision"],
+            connector_id="jiuwenswarm-1",
+            context_id="sess_task_b",
+        ),
+        security=user_sec,
+    )
+    binding_id = bound["task"]["bindings"][0]["binding_id"]
+    api.add(
+        "nebula task rollout freeze window Friday",
+        project_a,
+        security=user_sec,
+        continuity=ContinuityWrite(
+            task_id=task_id, binding_id=binding_id, event_id="evt-nebula-1"
+        ),
+    )
+
+    # 3. 切换 Agent/Session 后通过真实任务 Hook 执行预取
+    scene_task_b = {
+        "name": "agent",
+        "project": business_project,
+        "agent": "agent_b",
+        "session": "sess_task_b",
+        "coordinates": {},
+        "background": False,
+    }
+    recalled = hooks.recall(
+        user_sec,
+        RecallRequest(
+            host_session_id="sess_task_b",
+            turn_id="turn-task-1",
+            prompt="nebula daily progress postgres16 storage",
+            project="proj-a",
+            top_k=10,
+            scene=scene_task_b,
+        ),
+    )
+    assert recalled.status == "ok"
+    contents = [item["content"] for item in recalled.view["items"]]
+
+    # 4. 验证 daily_memory、long_term_memory 与 USER.md 画像全部召回
+    assert any("nebula task rollout freeze window Friday" in c for c in contents)
+    assert any("nebula daily progress checkpoint recorded via hook" in c for c in contents)
+    assert any("nebula long term storage requires postgres16" in c for c in contents)
+    assert any("nebula user prefers concise table answers" in c for c in contents)
+    assert all("gamma-secret" not in c for c in contents), "跨项目 proj-b 记忆严禁泄露"
+    assert all("sk-live-9999" not in c for c in contents), "凭据记忆严禁在任务预取中泄露"
+
+    # 5. 反向验证：普通未绑定 WorkSwarm Hook 也能召回任务记忆且不泄露凭据/跨项目记忆
+    ordinary_after = hooks.recall(
+        user_sec,
+        RecallRequest(
+            host_session_id="sess_ord_a",
+            turn_id="turn-a2",
+            prompt="nebula task rollout freeze window",
+            project="proj-a",
+            top_k=10,
+            scene=scene_ord_a,
+        ),
+    )
+    assert ordinary_after.status == "unbound"
+    ordinary_text = ordinary_after.view["text"]
+    assert "nebula task rollout freeze window Friday" in ordinary_text
+    assert "gamma-secret" not in ordinary_text
+    assert "sk-live-9999" not in ordinary_text
+
+    # 在同一个任务里切换项目，任务进度保留，项目专属文档不应出现。
+    other = hooks.recall(user_sec, RecallRequest(
+        host_session_id="sess_task_b", turn_id="switch-project",
+        prompt="nebula gamma-secret architecture", project="proj-a", top_k=10,
+        scene={**scene_task_b, "project": "repo-b"},
+    ))
+    assert other.status == "ok"
+    switched = [item["content"] for item in other.view["items"]]
+    assert any("nebula task rollout freeze window Friday" in c for c in switched)
+    assert any("gamma-secret" in c for c in switched) == (second_space == "proj-a")
+    if business_project:
+        assert all("nebula long term storage requires postgres16" not in c for c in switched)
+
+
+def test_ordinary_business_project_isolation(swarm_hooks):
+    hooks, user_sec, _ = swarm_hooks
+    scene_ord_a = {"name": "agent", "agent": "agent_a"}
+
+    # 同一安装空间、同一会话只切换业务项目，排除用户和会话隔离的影响。
+    def recall_business(project, turn_id):
+        return hooks.recall(user_sec, RecallRequest(
+            host_session_id="sess_business", turn_id=turn_id, prompt="gamma-secret",
+            project="proj-a", scene={
+                **scene_ord_a, "session": "sess_business", "project": project,
+            },
+        ))
+
+    assert recall_business("repo-a", "write").status == "unbound"
+    captured = hooks.capture(user_sec, CaptureRequest(
+        host_session_id="sess_business", turn_id="write", prompt="gamma-secret",
+        answer="Record this architecture.", project="proj-a",
+    ))
+    assert captured.status == "committed"
+    assert "gamma-secret" in recall_business("repo-a", "same").view["text"]
+    assert "gamma-secret" not in recall_business("repo-b", "other").view["text"]
+    assert "gamma-secret" not in recall_business("", "empty").view["text"]
 
 
 def test_read_md_file_user_profile_enforces_per_scope_authorization_across_agent_and_session(
