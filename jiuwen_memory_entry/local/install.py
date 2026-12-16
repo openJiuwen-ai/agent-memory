@@ -806,6 +806,11 @@ def step_hosts(
             else:
                 raise ValidationError(f"{install.host} MCP configuration did not verify")
         checkpoint(pending)
+        for entry in pending:
+            if entry.layer == "mcp" and isinstance(entry.value, dict):
+                previous_install_id = entry.value.get("previous_install_id")
+                if host_install.orphaned_local_install(previous_install_id):
+                    host_install = replace(host_install, previous_install_id=previous_install_id)
         pending = []
         if spec.skill_writer is not None:
             skill = spec.skill_writer()
@@ -1344,6 +1349,14 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
     except OSError:
         interpreter = ""
     ref = install_instance_ref(install)
+    previous_install_id = next((
+        entry["value"]["previous_install_id"]
+        for entry in install.entries
+        if entry.get("layer") == "mcp"
+        and isinstance(entry.get("value"), dict)
+        and isinstance(entry["value"].get("previous_install_id"), str)
+        and entry["value"]["previous_install_id"]
+    ), "")
     return HostInstall(
         install_id=install.install_id,
         host=install.host,
@@ -1352,6 +1365,7 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
         interpreter=interpreter,
         memory_home=str(home.root.resolve()),
         http_url=http_url,
+        previous_install_id=previous_install_id,
         profile=install.profile or (ref.profile if ref.profile != "default" else ""),
         edition=ref.edition,
         scope=ref.scope,
