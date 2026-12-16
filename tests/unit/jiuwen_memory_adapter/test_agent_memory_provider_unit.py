@@ -23,7 +23,7 @@ import json
 import re
 import sys
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -3225,8 +3225,12 @@ class TestExperienceJobs:
 
 
 def test_experience_document_sync_from_markdown(tmp_path):
+    from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import (
+        WhitespaceTokenizer,
+    )
     from jiuwen_memory.common.type_def import MemoryUnit, Scope, Segment
     from jiuwen_memory.storage.markdown_impl.local_markdown_store import LocalMarkdownStore
+    from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
     from jiuwen_memory.storage.watchdog_impl.local_watchdog import LocalWatchdog
 
     scope = Scope(org="org/../one", space="support")
@@ -3240,24 +3244,19 @@ def test_experience_document_sync_from_markdown(tmp_path):
     file = tmp_path / path
     assert file.is_file()
 
-    class Shadow:
-        def __init__(self):
-            self.units: dict[str, MemoryUnit] = {}
-
-        def sync_experience_document(self, scope, path, units):
-            self.units = units
-
-    shadow = Shadow()
-    watcher = LocalWatchdog(markdown_root=str(tmp_path), shadow=shadow, scope=Scope())
-    assert watcher._sync_one(path, False)
-    assert shadow.units[unit.id].content == "First\nstep"
-    file.write_text(file.read_text(encoding="utf-8").replace("First", "Revised"), encoding="utf-8")
-    assert watcher._sync_one(path, False)
-    restored = shadow.units[unit.id]
-    assert (restored.scope, restored.content) == (scope, "Revised\nstep")
-    assert restored.system_metadata["category"] == "other"
-    assert watcher._sync_one(path, True)
-    assert not shadow.units
+    with closing(SqliteDocumentShadowIndex(":memory:", tokenizer=WhitespaceTokenizer())) as shadow:
+        watcher = LocalWatchdog(markdown_root=str(tmp_path), shadow=shadow, scope=Scope())
+        assert watcher._sync_one(path, False)
+        assert shadow.get_units(scope, [unit.id])[0].content == "First\nstep"
+        edited = file.read_text(encoding="utf-8").replace("First", "Revised")
+        file.write_text(edited, encoding="utf-8")
+        assert watcher._sync_one(path, False)
+        restored, = shadow.get_units(scope, [unit.id])
+        assert (restored.scope, restored.content) == (scope, "Revised\nstep")
+        assert restored.system_metadata["category"] == "other"
+        file.unlink()
+        assert watcher._sync_one(path, True)
+        assert not shadow.document_units(path)
 
 
 class TestCredentialIsolationAndProfileOverflow:

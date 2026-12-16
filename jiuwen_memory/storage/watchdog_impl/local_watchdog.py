@@ -35,7 +35,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from jiuwen_memory.common.errors import ValidationError
+from jiuwen_memory.common.errors import HealthCheckError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import (
@@ -52,7 +52,10 @@ from jiuwen_memory.common.type_def import (
 )
 from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_value
 from jiuwen_memory.storage.markdown_impl import experience_blocks, profile_document
-from jiuwen_memory.storage.markdown_impl._md_blocks import collect_md_blocks
+from jiuwen_memory.storage.markdown_impl._md_blocks import (
+    collect_blocks_from_text,
+    collect_md_blocks,
+)
 from jiuwen_memory.storage.markdown_impl._md_path import (
     _FILE_NAME_TO_CLASS,
     COLLECTIVE_DOCUMENT_ROOT,
@@ -62,6 +65,7 @@ from jiuwen_memory.storage.markdown_impl._md_path import (
     is_collective_diary_path,
     is_diary_filename,
     team_from_md_path,
+    watchdog_path_key,
 )
 from jiuwen_memory.storage.markdown_impl._md_path import (
     class_from_md_path as _class_from_md_path,
@@ -105,9 +109,10 @@ def _is_watched_md(path: str) -> bool:
     非 ``.md``（如 shadow.db）也在此自然排除。
     """
     base = os.path.basename(path.replace("\\", "/"))
-    if base == experience_blocks.FILE_NAME or base in _FILE_NAME_TO_CLASS:
+    if base == experience_blocks.FILE_NAME:
         return True
-    return _DAILY_NAME_RE.match(base) is not None
+    base = watchdog_path_key(base)
+    return base in _FILE_NAME_TO_CLASS or _DAILY_NAME_RE.match(base) is not None
 
 
 def _realpath_in_root(markdown_root: str, abs_path: str) -> tuple[str, str] | None:
@@ -150,6 +155,8 @@ class LocalWatchdog(Watchdog):
         loop: asyncio.AbstractEventLoop | None = None,
         debounce_ms: int = _DEFAULT_DEBOUNCE_MS,
     ) -> None:
+        if getattr(shadow, "supports_unowned_blocks", False) is not True:
+            raise ValidationError("LocalWatchdog requires shadow.supports_unowned_blocks=True")
         self._protected = None
         self._shadow = shadow
         self._markdown_root = markdown_root
@@ -166,6 +173,8 @@ class LocalWatchdog(Watchdog):
         self._sync_condition = threading.Condition()
         self._active_syncs = 0
         self._generation = 0
+        self._migration_failed = False
+        self._unreconciled_files: set[str] = set()
 
     # -- Watchdog 契约 ------------------------------------------------------- #
 
@@ -261,13 +270,17 @@ class LocalWatchdog(Watchdog):
         self._observer.start()
 
         # 启动对账：停机期间的新增/修改/删除先补进影子索引，再开事件准入。
-        # 对账失败不阻止监听（与事件路径一致：告警后继续），下一次手改仍会触发同步。
+        # 全局迁移失败时保持监听，但在完整对账恢复前禁止处理事件。
         try:
             reconciled = self.reconcile_all()
             if reconciled:
                 logger.info("LocalWatchdog: startup reconcile synced %d file(s)", reconciled)
-        except Exception as exc:
-            logger.warning("LocalWatchdog: startup reconcile failed: %s", exc)
+        except HealthCheckError as exc:
+            logger.warning("LocalWatchdog: startup reconcile failed: %s", exc.__cause__ or exc)
+        except Exception:
+            # 连失败范围都无法持久化，不能允许新写入跨过本次启动。
+            self.stop()
+            raise
 
         # 延迟置 initialized：避开初始扫描风暴（lite 用 call_later(1.0)）
         self._watcher_initialized = False
@@ -301,12 +314,12 @@ class LocalWatchdog(Watchdog):
         logger.info("LocalWatchdog stopped")
 
     def health(self) -> None:
-        from jiuwen_memory.common.errors import HealthCheckError
-
         if self._observer is None and not self._closed:
             raise HealthCheckError("LocalWatchdog not started")
         if self._closed:
             raise HealthCheckError("LocalWatchdog is closed")
+        if self._migration_failed:
+            raise HealthCheckError("LocalWatchdog startup reconcile failed")
         return None
 
     # -- 内部：Observer 线程 → 主循环 桥接 ----------------------------------- #
@@ -358,19 +371,17 @@ class LocalWatchdog(Watchdog):
         """
         if self._closed:
             return
-        old = self._watch_timers.get(md_filename)
+        key = watchdog_path_key(md_filename)
+        old = self._watch_timers.get(key)
         if old is not None:
             old.cancel()
-        self._watch_timers[md_filename] = self._loop.call_later(
+        self._watch_timers[key] = self._loop.call_later(
             self._debounce, self._fire_sync, md_filename, deleted
         )
 
     def _fire_sync(self, md_filename: str, deleted: bool) -> None:
         """debounce 到期：起异步同步任务（清掉该文件的 timer 槽位）。"""
-        # 只清自己的槽位：dict.get 防御「timer 触发前被 _arm_timer 重排又恰好
-        # 是同一句柄」之外的错位（stop 后残留句柄触发时 _closed 已挡）。
-        if self._watch_timers.get(md_filename) is not None:
-            del self._watch_timers[md_filename]
+        self._watch_timers.pop(watchdog_path_key(md_filename), None)
         if self._closed:
             return
         asyncio.create_task(self._do_sync(md_filename, deleted))
@@ -433,7 +444,16 @@ class LocalWatchdog(Watchdog):
                 with self._sync_condition:
                     if self._closed or generation != self._generation:
                         return
-                self._sync_one(md_filename, deleted)
+                key = watchdog_path_key(md_filename)
+                recovering = key in self._unreconciled_files
+                try:
+                    self._sync_one(md_filename, deleted)
+                except Exception:
+                    self._unreconciled_files.add(key)
+                    raise
+                finally:
+                    if recovering != (key in self._unreconciled_files):
+                        self._shadow.set_pending_watchdog_paths(self._unreconciled_files)
         finally:
             with self._sync_condition:
                 self._active_syncs -= 1
@@ -447,40 +467,74 @@ class LocalWatchdog(Watchdog):
         Covers edits made while no process was watching: new files, changed files and
         files deleted during downtime. Only files that actually drifted reach
         :meth:`_sync_one`, so an unchanged tree costs one hash comparison per file and
-        triggers no writes. Returns the number of files synchronized.
+        triggers no writes. Count files with memory changes, not quarantine-only updates.
         """
         if not os.path.isdir(self._markdown_root):
             return 0
-        synced = 0
-        present: set[str] = set()
-        for root, _dirs, files in os.walk(self._markdown_root):
+        try:
+            return self._reconcile_tree()
+        except Exception as exc:
+            self._migration_failed = True
+            with document_operation(self._markdown_root, self._shadow.write_lock_key):
+                self._shadow.set_pending_watchdog_paths({"."})
+            raise HealthCheckError("LocalWatchdog startup reconcile failed") from exc
+
+    def _reconcile_tree(self) -> int:
+        with document_operation(self._markdown_root, self._shadow.write_lock_key):
+            cleaned = self._shadow.quarantine_empty_watchdog_units()
+            registered = self._shadow.list_md_filenames(self._scope)
+            present = self._watched_files()
+            pending = self._shadow.pending_watchdog_paths()
+            # 故障窗口中可能已有新身份写入，不能据此认领未对账的旧正文。
+            if self._migration_failed or "." in pending:
+                self._unreconciled_files = set(present)
+            else:
+                self._unreconciled_files = present.keys() & (pending | self._unreconciled_files)
+            self._migration_failed = False
+        if cleaned:
+            logger.info("LocalWatchdog: quarantined %d legacy unowned unit(s)", cleaned)
+        synced = sum(self._reconcile_file(rel, deleted=False) for rel in present.values())
+        for rel in registered:
+            if watchdog_path_key(rel) not in present and _is_watched_md(rel):
+                synced += self._reconcile_file(rel, deleted=True)
+        with document_operation(self._markdown_root, self._shadow.write_lock_key):
+            if pending != self._unreconciled_files:
+                self._shadow.set_pending_watchdog_paths(self._unreconciled_files)
+        return synced
+
+    def _watched_files(self) -> dict[str, str]:
+        def fail_walk(error: OSError) -> None:
+            # 目录读取失败不能当作子树已删除。
+            raise error
+
+        present = {}
+        for root, _dirs, files in os.walk(self._markdown_root, onerror=fail_walk):
             for name in files:
                 rel = self._to_rel_path(os.path.join(root, name))
-                if rel is None or not _is_watched_md(rel):
-                    continue
-                present.add(rel)
-                with document_operation(self._markdown_root, self._shadow.write_lock_key):
-                    if not self._has_drift(rel):
-                        continue
-                    self._sync_one(rel, deleted=False)
-                synced += 1
-        # Files the index still knows but the user deleted while the watchdog was down.
-        for rel in self._shadow.list_md_filenames(self._scope):
-            if rel in present or not _is_watched_md(rel):
-                continue
+                if rel is not None and _is_watched_md(rel):
+                    present[watchdog_path_key(rel)] = rel
+        return present
+
+    def _reconcile_file(self, rel: str, *, deleted: bool) -> bool:
+        key = watchdog_path_key(rel)
+        try:
             with document_operation(self._markdown_root, self._shadow.write_lock_key):
-                if not self._has_drift(rel):
-                    continue
-                self._sync_one(rel, deleted=True)
-            synced += 1
-        return synced
+                changed = self._has_drift(rel) and self._sync_one(rel, deleted=deleted)
+                self._unreconciled_files.discard(key)
+                return changed
+        except Exception as exc:
+            self._unreconciled_files.add(key)
+            logger.warning("LocalWatchdog: reconcile failed for %s: %s", rel, exc)
+        return False
 
     def _has_drift(self, md_filename: str) -> bool:
         """Whether one md file disagrees with the shadow index (cheap pre-check).
 
         Mirrors ``_sync_one``'s two-sided baseline: active rows missing a block mean a
-        delete, file blocks the index never saw mean an insert. History rows
-        (superseded/archived/forgotten) do not count as drift by themselves.
+        delete, missing unowned blocks require pruning, and unseen blocks need
+        ownership checks. History rows do not count as drift by themselves.
+        Without a protected snapshot, privacy mode also checks titles and bodies
+        for masking even when all body hashes are known.
         Existing collective diaries only have new blocks to recover.
         """
         if self._protected_path(md_filename):
@@ -504,12 +558,31 @@ class LocalWatchdog(Watchdog):
             self._scope, md_filename, lifecycle=LifecycleState.ACTIVE.value
         )
         active_hashes = {ch for _, ch in active_pairs}
+        unowned = self._shadow.unowned_hashes_by_md(self._scope, md_filename)
         if not os.path.isfile(resolved_path):
-            return bool(active_hashes)
-        new_hashes = {h for h, _, _ in collect_md_blocks(resolved_path)}
+            return bool(active_hashes or unowned)
+        if self._protected is not None and md_filename != experience_blocks.DOCUMENT_PATH:
+            # 已知正文或标题仍可能含明文。预检只读取一次，以同一份文本检查脱敏和差异。
+            source = self._protected.markdown.read_protected_text(md_filename)
+            if source is None:
+                return bool(active_hashes or unowned)
+            if self._preview_external(source) != source:
+                return True
+            blocks = collect_blocks_from_text(source)
+        else:
+            blocks = collect_md_blocks(resolved_path)
+        new_hashes = {h for h, _, _ in blocks}
         if is_collective_diary_path(md_filename):
             return bool(new_hashes - known_hashes)
-        return bool(active_hashes - new_hashes or new_hashes - known_hashes)
+        return bool(
+            active_hashes - new_hashes
+            or unowned - new_hashes
+            or new_hashes - known_hashes - unowned
+        )
+
+    def _preview_external(self, source: str) -> str:
+        cleaned = re.sub(r"\[JW-PRIVATE:[0-9a-f]{48}\]", "[PRIVATE]", source)
+        return self._protected.privacy.preview_echo(cleaned)
 
     # -- 内部：同步逻辑（在 to_thread 线程跑） ------------------------------- #
 
@@ -594,7 +667,7 @@ class LocalWatchdog(Watchdog):
         ③ 读 md 按块算 new (content_hash, content) list（删除事件时 new 为空）
         ④ diff：
            old_hash(active) - new_hash → delete_units(对应 unit_id)
-           new_hash - known_hash(全集) → insert_units(新建 unit，步骤 3 缺省元数据 + content 原文)
+           new_hash - known_hash(全集) - 无主摘要 → 确认归属后补登或继续隔离
 
         两侧基准分开（不同口径对称设计，缺一不可）：delete 侧只认 active 行——
         superseded/archived/forgotten 历史版本（SUPERSEDE/治理后保留，md 已删旧块、shadow
@@ -602,6 +675,16 @@ class LocalWatchdog(Watchdog):
         insert 侧用全集 hash 扣除——旧版本遗留或用户重新写入的历史块仍可由历史行识别，
         避免同步将其重新插为 active 单元。
         """
+        if self._migration_failed:
+            logger.warning("LocalWatchdog: reconcile required before syncing %s", md_filename)
+            return False
+        if deleted:
+            # 删除事件可能早于同路径重建或仅更改大小写的重命名。以锁内磁盘状态为准。
+            path = _resolve_in_root(self._markdown_root, md_filename)
+            if path is None:
+                return False
+            if os.path.isfile(path):
+                deleted = False
         if self._protected_path(md_filename):
             if self._protected is None:
                 return False
@@ -617,14 +700,20 @@ class LocalWatchdog(Watchdog):
             and not collective_diary
         ):
             return False
-        if self._protected is not None and not deleted and not collective_diary:
+        scope = self._scope
+        unowned = (
+            set() if collective_diary else self._shadow.unowned_hashes_by_md(scope, md_filename)
+        )
+        key = watchdog_path_key(md_filename)
+        recovering = key in self._unreconciled_files and not collective_diary
+        can_adopt = not deleted and not collective_diary and not unowned
+        if self._protected is not None and can_adopt and not recovering:
             if self._protected.adopt_external(md_filename, self._build_unit):
                 return True
-        scope = self._scope
         # ① 旧 unit 全集（含 content_hash）——insert 侧「已知块」扣除基准。用全集而非
         #    active：用全集识别旧版本遗留或重新写入的历史块，跳过 insert。
         all_pairs = self._shadow.list_units_by_md(scope, md_filename)
-        known_hash_set = {ch for _, ch in all_pairs}
+        known_hash_set = {ch for _, ch in all_pairs} | unowned
 
         # ② 旧 unit（仅 active 行）——delete 侧「现存块」基准。只认 active，排除
         #    superseded/archived/forgotten 历史版本（md 已删旧块、shadow 留行做版本链
@@ -632,18 +721,15 @@ class LocalWatchdog(Watchdog):
         old_pairs = self._shadow.list_units_by_md(
             scope, md_filename, lifecycle=LifecycleState.ACTIVE.value
         )
-        old_by_hash: dict[str, str] = {}
-        for unit_id, ch in old_pairs:
-            old_by_hash[ch] = unit_id
-        old_hash_set = set(old_by_hash.keys())
+        active_counts = Counter(ch for _, ch in old_pairs)
+        old_hash_set = set(active_counts)
 
         # ② 新 (content_hash, content) list（按块结构解析 md，保留 content 原文供建 unit）。
         # collect_md_blocks 返回三元组 (hash, content, block_index)，看门狗只取前两元
         # （block_index 供 DomainStore._supersede_shadow_for_md 跨块对齐用，看门狗「删旧建新」
         # 不按位置继承、不需要 block_index）。口径为块结构解析（跳过块首标题行、正文行
-        # 不判 # 前缀、sha256、保序去重），定义在共享 _md_blocks（与 edit_md_file 同口径）。
-        new_pairs: list[tuple[str, str]] = []  # (hash, content) 保序、去重
-        new_hash_set: set[str] = set()
+        # 不判 # 前缀、sha256），先计数，再按正文去重。
+        new_pairs: list[tuple[str, str]] = []
         if not deleted:
             resolved_path = _resolve_in_root(self._markdown_root, md_filename)
             if resolved_path is None:
@@ -654,45 +740,32 @@ class LocalWatchdog(Watchdog):
                 return False
             if os.path.isfile(resolved_path):
                 if self._protected is None:
-                    blocks = collect_md_blocks(resolved_path, deduplicate=not collective_diary)
+                    blocks = collect_md_blocks(resolved_path, deduplicate=False)
                 else:
                     # No verified owner/manifest yet. Never index a second, unchecked disk read.
-                    from jiuwen_memory.storage.markdown_impl._md_blocks import (
-                        collect_blocks_from_text,
-                    )
-
                     md = self._protected.markdown
                     source = md.read_protected_text(md_filename)
                     if source is None:
                         return False
-                    cleaned = re.sub(r"\[JW-PRIVATE:[0-9a-f]{48}\]", "[PRIVATE]", source)
-                    masked = self._protected.privacy.preview_echo(cleaned)
+                    masked = self._preview_external(source)
                     if masked != source:
                         md.replace_protected_text(md_filename, source, masked)
-                    blocks = collect_blocks_from_text(masked, deduplicate=not collective_diary)
+                    blocks = collect_blocks_from_text(masked, deduplicate=False)
                 new_pairs = [(h, c) for h, c, _ in blocks]
-                new_hash_set = {h for h, _ in new_pairs}
 
         # ④ diff
+        new_counts = Counter(ch for ch, _ in new_pairs)
+        new_hash_set = set(new_counts)
         to_delete = old_hash_set - new_hash_set
-        to_insert_pairs = [(h, c) for h, c in new_pairs if h not in known_hash_set]
+        unowned_removed = unowned - new_hash_set
+        to_insert_pairs = [(h, c) for h, c in dict(new_pairs).items() if h not in known_hash_set]
         if collective_diary:
             # A shared file identifies its owner. Only an explicit edit identifies the old unit.
             if not deleted:
                 to_delete.clear()
-            new_counts = Counter(ch for ch, _ in new_pairs)
             to_insert_pairs = [(h, c) for h, c in to_insert_pairs if new_counts[h] == 1]
 
-        if not to_delete and not to_insert_pairs:
-            logger.debug("LocalWatchdog: no drift, skip sync %s", md_filename)
-            return False  # md 与索引一致，无需同步
-
-        logger.debug(
-            "LocalWatchdog: diff %s to_delete=%d to_insert=%d",
-            md_filename,
-            len(to_delete),
-            len(to_insert_pairs),
-        )
+        del_ids = [uid for uid, ch in old_pairs if ch in to_delete]
 
         # Capture ownership and replaced-block classification before deleting old rows.
         insert_scope = self._scope
@@ -700,6 +773,7 @@ class LocalWatchdog(Watchdog):
             insert_scope = self._shadow.latest_scope_by_md(scope, md_filename) or self._scope
 
         replaced_units: list[MemoryUnit] = []
+        predecessor = None
         all_loaded = True
         if collective_diary and to_insert_pairs:
             visible_pairs = old_pairs + self._shadow.list_units_by_md(
@@ -709,18 +783,49 @@ class LocalWatchdog(Watchdog):
                 [uid for uid, _ in (visible_pairs or all_pairs)], scope,
             )
             homes = {(unit.scope.org, unit.scope.space, unit.scope.user) for unit in owners}
-            if not all_loaded or len(homes) != 1 or not owners[0].scope.user:
+            if not all_loaded or len(homes) != 1:
                 return False
             insert_scope = owners[0].scope
+            if not insert_scope.user or not insert_scope.org:
+                return False
             old_counts = Counter(ch for _, ch in visible_pairs)
             missing_ids = {uid for uid, ch in visible_pairs if new_counts[ch] < old_counts[ch]}
             replaced_units = [unit for unit in owners if unit.id in missing_ids]
         elif to_delete and to_insert_pairs:
-            replaced_ids = [uid for uid, ch in old_pairs if ch in to_delete]
-            replaced_units, all_loaded = self._load_units_for_sync(replaced_ids, insert_scope)
+            replaced_units, all_loaded = self._load_units_for_sync(del_ids, insert_scope)
             single_replacement = len(to_delete) == 1 and len(to_insert_pairs) == 1
             if all_loaded and single_replacement and len(replaced_units) == 1:
-                insert_scope = replaced_units[0].scope
+                predecessor = replaced_units[0]
+                insert_scope = predecessor.scope
+
+        # 同正文显式重导后，磁盘至少应有每条 active 各一份和一份无主副本。
+        # 数量不足时无法确定被改写的是哪一份。
+        overlap_missing = any(
+            new_counts[h] <= active_counts[h] for h in unowned & old_hash_set
+        )
+        ambiguous = recovering or bool(unowned_removed) or overlap_missing
+        unowned_added: set[str] = set()
+        if to_insert_pairs and (ambiguous or not insert_scope.org):
+            unowned_added = {ch for ch, _ in to_insert_pairs}
+            to_insert_pairs = []
+        if unowned_added or unowned_removed:
+            self._shadow.update_unowned_hashes_by_md(
+                scope, md_filename, add=unowned_added, remove=unowned_removed,
+            )
+            if unowned_added:
+                logger.warning(
+                    "LocalWatchdog: quarantined %d unowned block(s) in %s",
+                    len(unowned_added), md_filename,
+                )
+        self._unreconciled_files.discard(key)
+        if not del_ids and not to_insert_pairs:
+            return False
+
+        # 在删除前确定项目拼写，同一次补登的所有新块共用这次查询。
+        project = (
+            self._project_for_sync(md_filename, insert_scope, predecessor)
+            if to_insert_pairs else None
+        )
         inherit_credential = (not all_loaded) or any(
             normalize_is_credential_value(
                 (unit.system_metadata or {}).get("is_credential")
@@ -730,10 +835,7 @@ class LocalWatchdog(Watchdog):
         )
 
         # delete 分支
-        if to_delete:
-            del_ids = [old_by_hash[h] for h in to_delete]
-            if collective_diary:
-                del_ids = [uid for uid, ch in old_pairs if ch in to_delete]
+        if del_ids:
             self._shadow.delete_units(scope, del_ids)
             logger.info(
                 "LocalWatchdog: deleted %d unit(s) from %s (md changed/removed)",
@@ -746,7 +848,7 @@ class LocalWatchdog(Watchdog):
             # 普通文档 1 对 1 替换时沿用旧块 scope，其余从该文件最新条目继承。
             # 群体日记只恢复归属可确认的新块；凭据分类按可能被替换的旧块保守继承。
             units = [
-                self._build_unit(md_filename, content, insert_scope)
+                self._build_unit(md_filename, content, insert_scope, project=project)
                 for _, content in to_insert_pairs
             ]
             if inherit_credential:
@@ -797,19 +899,38 @@ class LocalWatchdog(Watchdog):
         loaded = [found[uid] for uid in target_ids if uid in found]
         return loaded, len(found) == len(target_ids)
 
-    def _build_unit(self, md_filename: str, content: str, scope: Scope) -> MemoryUnit:
+    def _project_for_sync(
+        self, md_filename: str, scope: Scope, predecessor: MemoryUnit | None = None,
+    ) -> str:
+        """Windows 文件路径忽略大小写，项目过滤仍要求精确匹配已存拼写。"""
+        project = _project_from_md_path(md_filename)
+        if not project or os.path.normcase("A") == "A":
+            return project
+        previous = (
+            predecessor.system_metadata.get("project")
+            if predecessor is not None
+            else self._shadow.latest_project_by_md(scope, md_filename)
+        )
+        if isinstance(previous, str) and os.path.normcase(previous) == os.path.normcase(project):
+            return previous
+        return project
+
+    def _build_unit(
+        self, md_filename: str, content: str, scope: Scope, *, project: str | None = None,
+    ) -> MemoryUnit:
         """建新 MemoryUnit（文档记忆根设计 §12.6 缺省元数据）。
 
         缺省值：
-        - scope：由调用方传入（继承自 ``latest_scope_by_md`` 或默认空 Scope，见 _sync_one）
-        - scope.project（coords）：从 md 路径反推
+        - scope：由调用方在确认归属后传入，空 Scope 仅用于跨范围诊断
+        - project（coords）：从 md 路径反推，Windows 上保留等价历史项目的拼写
         - category(memory_class)：从 md 路径反推（USER.md→user_profile 等）
         - tier：SEMANTIC（与抽取产出的语义记忆一致）
         - temporal：t_ingest=now，其余 None
         - provenance：标记 "watchdog_sync"
         - md_filename：回填进 system_metadata（影子索引 insert_units 从此读）
         """
-        project = _project_from_md_path(md_filename)
+        if project is None:
+            project = self._project_for_sync(md_filename, scope)
         memory_class = _class_from_md_path(md_filename)
         collective = collective_document_target(md_filename)
         collective_metadata = {}

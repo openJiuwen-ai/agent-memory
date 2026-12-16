@@ -18,6 +18,7 @@ from abc import abstractmethod
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from typing import Never
 
 from jiuwen_memory.common.errors import UnsupportedStorageCapabilityError
 from jiuwen_memory.common.factory.factory import Factory
@@ -220,7 +221,7 @@ class DocumentShadowIndex(BaseStore):
         """
 
     def list_md_filenames(self, scope: Scope) -> list[str]:
-        """Distinct ``md_filename`` values registered in the shadow index.
+        """Distinct paths with indexed units or unowned Markdown blocks.
 
         Startup reconcile needs the files the index believes in, including ones the
         user deleted while the watchdog was down. Same diagnostic exception as
@@ -228,16 +229,59 @@ class DocumentShadowIndex(BaseStore):
         ``scope`` is accepted for symmetry but does not narrow the result.
         Default: empty list (safe close for implementations without reconcile).
         """
+        _ = self
         return []
+
+    @property
+    def supports_unowned_blocks(self) -> bool:
+        """是否支持看门狗无主正文的持久化、枚举和历史迁移。"""
+        _ = self
+        return False
+
+    def _unowned_blocks_unavailable(self) -> Never:
+        if self.supports_unowned_blocks:
+            raise NotImplementedError(
+                f"{type(self).__name__} declares unowned block support but lacks this operation"
+            )
+        raise UnsupportedStorageCapabilityError(
+            f"{type(self).__name__} does not support unowned document blocks"
+        )
+
+    def unowned_hashes_by_md(self, scope: Scope, md_filename: str) -> set[str]:
+        """按文件返回未确认归属的正文摘要，仅供跨 Scope 对账。"""
+        return self._unowned_blocks_unavailable()
+
+    def update_unowned_hashes_by_md(
+        self, scope: Scope, md_filename: str, *, add: set[str], remove: set[str],
+    ) -> None:
+        """原子更新无主正文集合。无法持久化时不能把隔离报告为成功。"""
+        self._unowned_blocks_unavailable()
+
+    def quarantine_empty_watchdog_units(self) -> int:
+        """将存量空归属的普通看门狗记录转为无主摘要，返回移除的记忆条数。"""
+        return self._unowned_blocks_unavailable()
+
+    def pending_watchdog_paths(self) -> set[str]:
+        """读取上次对账失败的相对路径，根目录 . 表示全局失败。"""
+        return self._unowned_blocks_unavailable()
+
+    def set_pending_watchdog_paths(self, paths: set[str]) -> None:
+        """原子替换待恢复路径，避免重启后把未核验正文当作新增。"""
+        self._unowned_blocks_unavailable()
 
     @abstractmethod
     def latest_scope_by_md(self, scope: Scope, md_filename: str) -> Scope | None:
-        """按 ``md_filename`` 查该文件最新一条 unit 的 scope，无历史返 None。
+        """按 ``md_filename`` 查该文件最新一条 org 非空的 unit 的 scope。
 
         供看门狗建新 unit 时继承 scope（md 文件不编码 scope，按同文件最新归属近似）。
         不限 scope WHERE（对齐 ``list_units_by_md`` 的看门狗跨 scope 诊断例外）。
-        排序口径 rowid DESC（最近插入）；无历史返 None。
+        排序口径 rowid DESC（最近插入）；无有效历史返 None。
         """
+
+    def latest_project_by_md(self, scope: Scope, md_filename: str) -> str:
+        """返回同文件、同一完整 Scope 最近写入的项目名。无历史或未实现时返回空串。"""
+        _ = self
+        return ""
 
     @abstractmethod
     def search_fulltext(

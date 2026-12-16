@@ -17,6 +17,9 @@ from __future__ import annotations
 
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 import hashlib
+import ntpath
+import os
+import posixpath
 import sqlite3
 import struct
 from contextlib import closing
@@ -27,7 +30,12 @@ from unittest.mock import Mock
 import pytest
 
 from jiuwen_memory.common.embedder.embedder_impl.hashing_embedder import HashingEmbedder
-from jiuwen_memory.common.errors import ConflictError, NotFoundError, ValidationError
+from jiuwen_memory.common.errors import (
+    ConflictError,
+    NotFoundError,
+    UnsupportedStorageCapabilityError,
+    ValidationError,
+)
 from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import (
     WhitespaceTokenizer,
 )
@@ -48,6 +56,7 @@ from jiuwen_memory.common.type_def import (
 )
 from jiuwen_memory.common.type_def.filter import and_merge
 from jiuwen_memory.storage.shadow import DocumentShadowIndex
+from jiuwen_memory.storage.shadow_impl import sqlite_shadow_index
 from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import (
     SqliteDocumentShadowIndex,
     _build_schema,
@@ -431,8 +440,6 @@ def test_existing_profile_index_tracks_edit_before_first_summary_after_restart(t
 
 
 def test_profile_revisits_start_and_end_without_an_edit_after_restart(tmp_path, monkeypatch):
-    from jiuwen_memory.storage.shadow_impl import sqlite_shadow_index
-
     class Clock(datetime):
         current = datetime(2026, 12, 7, tzinfo=UTC)
 
@@ -691,7 +698,7 @@ def test_health_and_close(tmp_path) -> None:
 # -- 契约默认值与降级可观测性 ------------------------------------------------ #
 
 
-def test_document_shadow_index_vec_enabled_defaults_to_false() -> None:
+def test_document_shadow_index_defaults_for_minimal_implementation() -> None:
     """契约（shadow.py）默认安全关闭：不覆盖 ``vec_enabled`` 的实现默认 False（降级），
     调用方据此区分「能力不可用」与「零召回」——而非靠 ``search_vector`` 空结果反推。
     """
@@ -730,7 +737,35 @@ def test_document_shadow_index_vec_enabled_defaults_to_false() -> None:
         def health(self):
             pass
 
-    assert _MinimalShadow().vec_enabled is False
+    from jiuwen_memory.storage.watchdog_impl.local_watchdog import LocalWatchdog
+
+    shadow = _MinimalShadow()
+    assert shadow.vec_enabled is False
+    assert shadow.supports_unowned_blocks is False
+    assert shadow.latest_project_by_md(SCOPE, "USER.md") == ""
+    with pytest.raises(UnsupportedStorageCapabilityError):
+        shadow.unowned_hashes_by_md(SCOPE, "USER.md")
+    with pytest.raises(UnsupportedStorageCapabilityError):
+        shadow.quarantine_empty_watchdog_units()
+    with pytest.raises(UnsupportedStorageCapabilityError):
+        shadow.update_unowned_hashes_by_md(SCOPE, "USER.md", add={"hash"}, remove=set())
+    with pytest.raises(UnsupportedStorageCapabilityError):
+        shadow.pending_watchdog_paths()
+    with pytest.raises(UnsupportedStorageCapabilityError):
+        shadow.set_pending_watchdog_paths(set())
+    with pytest.raises(ValidationError, match="supports_unowned_blocks"):
+        LocalWatchdog(shadow, ".", SCOPE)
+
+    class _IncompleteShadow(_MinimalShadow):
+        supports_unowned_blocks = True
+
+    incomplete = _IncompleteShadow()
+    with pytest.raises(NotImplementedError):
+        incomplete.unowned_hashes_by_md(SCOPE, "USER.md")
+    with pytest.raises(NotImplementedError):
+        incomplete.quarantine_empty_watchdog_units()
+    with pytest.raises(NotImplementedError):
+        incomplete.pending_watchdog_paths()
 
 
 def test_vec_load_failure_logs_warning(tmp_path, caplog, monkeypatch) -> None:
@@ -1119,8 +1154,165 @@ def test_latest_scope_by_md_returns_latest_scope(tmp_path) -> None:
     md = "MEMORY.md"
     store.insert_units(scope_a, [_unit_with_md("u1", "alpha", scope_a, md)])
     store.insert_units(scope_b, [_unit_with_md("u2", "beta", scope_b, md)])
+    store.insert_units(Scope(), [_unit_with_md("u3", "legacy", Scope(), md)])
     result = store.latest_scope_by_md(Scope(), md)
-    assert result == scope_b  # rowid DESC → 后插入的 u2
+    assert result == scope_b  # 最新的有效归属仍为 u2
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_md_aliases_follow_commits_from_another_connection(tmp_path, monkeypatch, windows):
+    path = "memory/PröjA/MEMORY.md"
+    alias = "memory/pröja/MEMORY.md"
+    newer = Scope(org="acme", user="newer")
+    with closing(_store(tmp_path)) as reader, closing(_store(tmp_path)) as writer:
+        monkeypatch.setattr(os.path, "normcase", ntpath.normcase if windows else posixpath.normcase)
+        original = _unit_with_md("a", "original", SCOPE, path)
+        original.system_metadata["project"] = "PröjA"
+        reader.insert_units(SCOPE, [original])
+        assert reader.latest_scope_by_md(SCOPE, path) == SCOPE
+        writer.insert_units(newer, [_unit_with_md("b", "extra", newer, alias)])
+        assert reader.latest_scope_by_md(SCOPE, path) == (newer if windows else SCOPE)
+        assert reader.latest_project_by_md(SCOPE, path) == "PröjA"
+        ids = {uid for uid, _ in reader.list_units_by_md(SCOPE, path, lifecycle="active")}
+        assert ids == ({"a", "b"} if windows else {"a"})
+        assert len(reader.list_md_filenames(SCOPE)) == (1 if windows else 2)
+        writer.delete_units(newer, ["b"])
+        assert reader.list_md_filenames(SCOPE) == [path]
+        assert reader.latest_scope_by_md(SCOPE, path) == SCOPE
+
+
+def test_quarantine_only_unowned_active_watchdog_rows(tmp_path):
+    scope = Scope()
+    paths = {
+        "broken": "USER.md",
+        "legacy": r"memory\project\MEMORY.md",
+        "other": "USER.md",
+        "migrated": "USER.md",
+        "protected": "memory/MEMORY.md",
+        "skill": "USER.md",
+        "retired": "USER.md",
+        "diary": "memory/team_memory/projects/p/daily_memory/2026-12-01.md",
+        "noncanonical": "memory/team_memory/2026-12-01.md",
+        "unwatched": "notes.md",
+        "experience": "memory/experience/EXPERIENCE.md",
+    }
+    rows = {uid: _unit_with_md(uid, uid, scope, path) for uid, path in paths.items()}
+    for uid, unit in rows.items():
+        if uid != "other":
+            unit.provenance = ["watchdog_sync"]
+    rows["migrated"].scope = SCOPE
+    rows["skill"].system_metadata["memory_type"] = "skill"
+    with closing(_store(tmp_path)) as store:
+        store.insert_units(scope, list(rows.values()))
+        conn = store._ensure_conn()
+        conn.execute("UPDATE memory_unit SET org='', user='' WHERE unit_id='migrated'")
+        conn.execute("UPDATE memory_unit SET lifecycle='archived' WHERE unit_id='retired'")
+        conn.execute("UPDATE memory_unit SET unit_json=? WHERE unit_id='broken'", (b'{"id":"x"}',))
+        conn.execute(
+            "INSERT INTO protected_document VALUES (?, '', '[]')", (paths["protected"],)
+        )
+        assert store.quarantine_empty_watchdog_units() == 1
+        assert store.quarantine_empty_watchdog_units() == 0
+        assert store.unowned_hashes_by_md(scope, "memory/project/MEMORY.md") == {
+            _content_hash("legacy")
+        }
+        assert {uid for uid, _ in store.list_units(scope)} == paths.keys() - {"legacy"}
+        assert conn.execute("SELECT count(*) FROM memory_fts").fetchone()[0] == len(paths) - 1
+
+
+@pytest.mark.parametrize("limit", [999, 64])
+def test_quarantine_batches_large_deletes_in_one_transaction(tmp_path, limit, monkeypatch):
+    scope = Scope()
+    units = [_unit_with_md(str(i), f"legacy {i}", scope, "USER.md") for i in range(1001)]
+    for unit in units:
+        unit.provenance = ["watchdog_sync"]
+    with closing(_store(tmp_path)) as store:
+        store.insert_units(scope, units)
+        conn = store._ensure_conn()
+        batch_size = min(limit, sqlite_shadow_index._SQLITE_IN_BATCH)
+        if hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_VARIABLE_NUMBER"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+        else:
+            monkeypatch.setattr(sqlite_shadow_index, "_SQLITE_IN_BATCH", batch_size)
+        # 只跟踪每批的行号查询，避免把触发器重复报告的 DELETE 计入批数。
+        batches = []
+
+        def trace_batch(sql):
+            if sql.startswith("SELECT rowid FROM memory_unit WHERE unit_id IN"):
+                batches.append(sql)
+
+        conn.set_trace_callback(trace_batch)
+        expected_batches = (len(units) + batch_size - 1) // batch_size
+        conn.execute(
+            "CREATE TEMP TRIGGER reject_last BEFORE DELETE ON memory_unit "
+            "WHEN (SELECT count(*) FROM memory_unit)=1 "
+            "BEGIN SELECT RAISE(ABORT, 'last batch'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="last batch"):
+            store.quarantine_empty_watchdog_units()
+        assert len(batches) == expected_batches
+        assert not store.unowned_hashes_by_md(scope, "USER.md")
+        assert len(store.list_units(scope)) == len(units)
+        assert conn.execute("SELECT count(*) FROM memory_fts").fetchone()[0] == len(units)
+        conn.execute("DROP TRIGGER reject_last")
+        batches.clear()
+        assert store.quarantine_empty_watchdog_units() == len(units)
+        assert len(batches) == expected_batches
+        assert len(store.unowned_hashes_by_md(scope, "USER.md")) == len(units)
+        assert not store.list_units(scope)
+        assert conn.execute("SELECT count(*) FROM memory_fts").fetchone()[0] == 0
+        assert store.quarantine_empty_watchdog_units() == 0
+
+
+@pytest.mark.parametrize("extension_available", [True, False])
+def test_degraded_quarantine_and_edit_invalidate_old_vectors(
+    tmp_path, monkeypatch, extension_available,
+):
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    tokenizer = WhitespaceTokenizer()
+    embedder = HashingEmbedder(tokenizer, dim=32)
+    path = str(tmp_path / "shadow.db")
+    legacy = _unit_with_md("ghost", "legacy", Scope(), "USER.md")
+    legacy.provenance = ["watchdog_sync"]
+    with closing(SqliteDocumentShadowIndex(path, embedder=embedder, tokenizer=tokenizer)) as full:
+        full.insert_units(SCOPE, [_unit("edit", "before"), legacy])
+        if not full.vec_enabled:
+            pytest.skip("requires loadable sqlite_vec")
+
+    def fail_load(_conn):
+        raise RuntimeError("unavailable")
+
+    with monkeypatch.context() as patch, closing(_store(tmp_path)) as degraded:
+        if not extension_available:
+            patch.setattr(sqlite_vec, "load", fail_load)
+        conn = degraded._ensure_conn()
+        assert not degraded.vec_enabled
+        conn.execute(
+            "CREATE TEMP TRIGGER reject_delete BEFORE DELETE ON memory_unit "
+            "BEGIN SELECT RAISE(ABORT, 'rollback'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="rollback"):
+            degraded.quarantine_empty_watchdog_units()
+        assert not degraded.unowned_hashes_by_md(SCOPE, "USER.md")
+        if extension_available:
+            assert conn.execute("SELECT count(*) FROM memory_vec").fetchone() == (2,)
+        else:
+            assert conn.execute("SELECT count(*) FROM memory_vec_pending_delete").fetchone() == (0,)
+        conn.execute("DROP TRIGGER reject_delete")
+        assert degraded.quarantine_empty_watchdog_units() == 1
+        degraded.update_units(SCOPE, [_unit("edit", "after")])
+        if extension_available:
+            assert conn.execute("SELECT count(*) FROM memory_vec").fetchone() == (0,)
+        else:
+            assert conn.execute("SELECT count(*) FROM memory_vec_pending_delete").fetchone() == (2,)
+            degraded.insert_units(SCOPE, [_unit("reuse", "other")])
+
+    with closing(SqliteDocumentShadowIndex(path, embedder=embedder, tokenizer=tokenizer)) as full:
+        full.health()
+        query = VectorQuery(vector=embedder.embed(["legacy"])[0], top_k=5)
+        assert not full.search_vector(SCOPE, query)
+        full.insert_units(SCOPE, [_unit("fresh", "fresh")])
+        assert [hit.id for hit in full.search_vector(SCOPE, query)] == ["fresh"]
 
 
 def test_latest_scope_by_md_no_history_returns_none(tmp_path) -> None:
@@ -1221,8 +1413,6 @@ def test_explicit_ids_filter_before_candidate_truncation(tmp_path, channel, id_f
 
 
 def test_search_handles_sqlite_driver_without_limit_methods(tmp_path, monkeypatch):
-    from jiuwen_memory.storage.shadow_impl import sqlite_shadow_index
-
     connection = Mock(
         spec_set=["execute", "executescript", "close"],
         wraps=sqlite3.connect(":memory:", isolation_level=None),
@@ -1236,6 +1426,8 @@ def test_search_handles_sqlite_driver_without_limit_methods(tmp_path, monkeypatc
     try:
         store.insert_units(SCOPE, [_unit("own", "ocean")])
         assert [hit.id for hit in store.search_fulltext(SCOPE, query)] == ["own"]
+        store.delete_units(SCOPE, ["own"])
+        assert not store.search_fulltext(SCOPE, query)
         connection.execute.side_effect = sqlite3.OperationalError("too many SQL variables")
         with pytest.raises(ValidationError, match="SQLite parameter limit"):
             store.search_fulltext(SCOPE, query)
