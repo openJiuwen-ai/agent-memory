@@ -38,7 +38,7 @@ from jiuwen_memory_entry.local.scan import (
     save_scan_grant,
 )
 from jiuwen_memory_entry.local.sync.grant import SyncGrant, new_grant
-from tests.unit.jiuwen_memory_entry.local.fixtures import connect_double
+from tests.unit.jiuwen_memory_entry.local.fixtures import connect_double, probe_programs
 
 pytestmark = pytest.mark.unit
 
@@ -678,6 +678,7 @@ def test_scan_changes_directory_only_in_background_process(
 
 
 def test_background_scan_uses_persisted_host_homes(tmp_path, monkeypatch):
+    probe_programs(tmp_path, monkeypatch)
     home = _initialized(tmp_path)
     save_scan_grant(home, ScanGrant(allowed=True))
     user_home = tmp_path / "user"
@@ -703,6 +704,7 @@ def test_background_scan_uses_persisted_host_homes(tmp_path, monkeypatch):
     monkeypatch.delenv("JIUWEN_CODEX_HOME")
     assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
 
+    assert len(connects) == 2, "foreground and background scans must each connect the found client"
     _args, _kwargs = connects[-1]
     results = _args[1]
     codex = [result for result in results if result.host == "codex"]

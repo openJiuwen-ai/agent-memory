@@ -847,6 +847,9 @@ jiuwen-memory scan revoke
 - 确认接入后，WorkBuddy 只写所选 edition 用户目录中的 `mcp.json` 和 Skill；DSH 写对应 profile 的 `cordis.patch.yml`，用 `insert` 新增一条由 DSH 内置 MCP 客户端加载的记忆连接，并写共享 Skill。首次创建 desktop 后，断开时只在该目录仍为空时清理它；宿主已生成其他文件则保留。`web` 在首次使用 Web UI 后可由下一次扫描单独发现。
 - **WorkBuddy 项目日志并入对应 edition 的用户级安装**：项目里的 `.workbuddy/memory/` 加入社区版来源根，`.codebuddy/memory/` 加入企业版来源根。不为每个项目新建项目作用域安装，也不往项目里写 `.workbuddy/memory`。
 
+- Portal 扫描完成后，已有安装若不在本次发现快照中，卡片降为 `unverified`；进程重启后持久化快照仅作历史展示，在本进程完成扫描或验证前保持待验证。Codex、Hermes 配置目录不能单独证明程序仍安装，须从 PATH、标准用户脚本目录或 Hermes 自身的 `bin` 中发现匹配命令（支持 `hermes`、`hermes-agent`）。DSH 桌面版在 Windows 上须由安装登记解析到桌面程序才为 `found`，仅有 CLI 不能证明桌面版仍安装；macOS/Linux 没有此安装登记接口，已有 desktop profile 保持按配置痕迹判定 `found`，因此这些平台暂不据此确认桌面版卸载。DSH 的 web profile 在各平台均要求 CLI 可用。WorkBuddy 社区版和 CodeBuddy 企业版在 Windows 上须有有效安装登记，并用 `dataFolderName` 清单确认版别。未满足对应平台安装证据要求的残留配置标为 `suspected`，不能接入。
+- 用户点击“验证连接”时，宿主探测结果同时刷新当前 Portal 进程的发现快照，成功、握手失败与宿主未发现三个分支均返回快照。重启后直接验证或重新安装后验证，无需再单独扫描；卸载后验证也会将旧的已接入状态降为待验证，提示未发现客户端并保留接入配置。
+
 **5. 插件化**
 
 - 宿主注册表的 `HostSpec` 新增 `probe(view) -> list[ProbeResult]`：`view` 是受限遍历接口；`ProbeResult` 含宿主名、实例（与 D14 的 `instance` 同结构）、命中的特征路径、记忆来源根、可导入类型（必须是能力表中"支持"的类型）与状态（已发现 / 疑似 / 已发现但无法接入）。

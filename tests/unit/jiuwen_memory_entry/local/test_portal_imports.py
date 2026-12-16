@@ -61,6 +61,7 @@ from jiuwen_memory_entry.local.service import LocalService, _LocalAgentImportTar
 from jiuwen_memory_entry.local.sync.ledger import OutputRow, SourceRow, SyncLedger
 from jiuwen_memory_entry.local.sync.model import SyncReport
 from jiuwen_memory_entry.local.sync.plan import PlanChanged
+from tests.unit.jiuwen_memory_entry.local.fixtures import probe_programs
 
 pytestmark = pytest.mark.unit
 
@@ -778,6 +779,7 @@ def test_local_target_revalidates_binding_on_each_check(tmp_path, invalidate):
 
 
 def test_local_import_uses_saved_operator_homes_for_stable_sources(tmp_path, monkeypatch):
+    probe_programs(tmp_path, monkeypatch)
     home = MemoryHome(tmp_path / "service")
     home.data_dir.mkdir(parents=True)
     token_db = home.data_dir / "tokens.db"

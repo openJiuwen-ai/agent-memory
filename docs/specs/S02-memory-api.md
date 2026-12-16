@@ -289,7 +289,9 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 
 `scan` 对客户端配置只读，由获准管理 Agent 的用户主动发起，授权仅限本次操作。后端能够根据本机安装信息确定首次配置位置时，也可返回 `available`。创建客户端配置属于用户选择的单卡接入或已获授权的自动接入。
 
-每张卡有 `host`、`variant`、`status`、`found`、`hooks` 与服务端解析的 `target`。同名实例可带 `label` 区分。已接入且开启钩子的 Codex 还返回 `capture`。状态为 `unscanned`、`missing`、`available`、`unverified`、`connected`、`failed` 或 `disconnected`。`available` 表示已发现可配置的客户端。`connected` 表示上次接入或验证已完成握手并列出记忆读写工具。`unverified` 表示既有安装尚无验证记录。`failed` 卡片的 `issue` 说明失败原因。有 `verify_target` 的记录支持原位验证，共享安装可共用此值，单独断开的 `target` 仍为空。首次接入检查失败时，可使用扫描目标重试接入。扫描、接入和验证可以返回 `busy: true`，页面随后通过 `status` 读取结果。接入和验证核对客户端当前配置目录。断开核对安装记录并清理该记录指向的原目录。目标已失效时返回 `target_changed`。单次扫描、接入和验证均不授予定期扫描权限。
+`verify` 先重新探测宿主，并在验证成功、握手失败或宿主未发现时返回本次发现快照，供当前 Portal 进程同步刷新卡片状态。验证未发现对应实例时返回 `host_not_found:<install_id>`，保留接入记录与配置；用户可主动断开接入。不需要先单独执行扫描，也不因此开启定期扫描授权。
+
+每张卡有 `host`、`variant`、`status`、`found`、`hooks` 与服务端解析的 `target`。同名实例可带 `label` 区分。已接入且开启钩子的 Codex 还返回 `capture`。状态为 `unscanned`、`missing`、`available`、`unverified`、`connected`、`failed` 或 `disconnected`。`available` 表示已发现可配置的客户端。`connected` 表示上次接入或验证已完成握手并列出记忆读写工具，且本次服务进程内的扫描仍发现对应宿主实例；扫描完成后，安装记录未出现在发现快照中时显示 `unverified`。重启服务后，磁盘上的发现快照仅作历史展示，既有安装在本进程完成新扫描前显示 `unverified`。`unverified` 也表示既有安装尚无验证记录。`failed` 卡片的 `issue` 说明失败原因。有 `verify_target` 的记录支持原位验证，共享安装可共用此值，单独断开的 `target` 仍为空。首次接入检查失败时，可使用扫描目标重试接入。扫描、接入和验证可以返回 `busy: true`，页面随后通过 `status` 读取结果。接入和验证核对客户端当前配置目录。断开核对安装记录并清理该记录指向的原目录。目标已失效时返回 `target_changed`。单次扫描、接入和验证均不授予定期扫描权限。
 
 DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web UI。接入归属以规范化配置根和具体 profile 为单位；不同配置根的同名 profile 是不同实例，各有一张卡片。同一配置根下分别接入的两个客户端使用各自的安装，验证和断开使用各自的标识。只接入 Web UI 时可直接导入同根官方会话。旧 `profile=default` 共享记录不再作为具体 profile 的有效归属：仍占用 profile 的活动记录按冲突卡处理，用户须使用现有断开命令清理旧 ID 后分别接入；无残留且已断开的旧记录不占用 profile，也不参与重新接入。
 

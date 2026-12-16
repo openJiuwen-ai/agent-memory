@@ -32,6 +32,7 @@ from jiuwen_memory_entry.local.scan import (
 from jiuwen_memory_entry.local.sync.access import SourceAccess
 from jiuwen_memory_entry.local.sync.grant import new_grant
 from jiuwen_memory_entry.local.sync.readers.workbuddy import WorkBuddyReader
+from tests.unit.jiuwen_memory_entry.local.fixtures import probe_programs
 
 pytestmark = pytest.mark.unit
 
@@ -77,7 +78,7 @@ def homes(tmp_path, monkeypatch) -> _Homes:
         monkeypatch.setenv(variable, str(getattr(fake, attribute)))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    monkeypatch.setattr(shutil, "which", lambda command: "/usr/bin/dsh")
+    probe_programs(tmp_path, monkeypatch)
     return fake
 
 
@@ -100,6 +101,15 @@ def _installed(homes: _Homes) -> None:
     (homes.hermes / "memories").mkdir(parents=True)
     _touch(homes.workbuddy / "USER.md")
     _touch(homes.codebuddy / "mcp.json")
+
+
+def _no_host_programs(monkeypatch) -> None:
+    """Make uninstall and leftover-config probes independent of the test machine."""
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+
+    monkeypatch.setattr(shutil, "which", lambda command: None)
+    monkeypatch.setattr(windows_desktop, "first_launch_executable", lambda host, directory: None)
+    monkeypatch.setattr(windows_desktop, "winreg", None)
 
 
 def _host(report: ScanReport, host: str) -> list:
@@ -268,14 +278,20 @@ def test_dsh_sessions_belong_to_one_instance(homes):
 
 
 def test_dsh_shared_sessions_note_keeps_missing_cli_reason(homes, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+
+    _no_host_programs(monkeypatch)
+    monkeypatch.setattr(windows_desktop, "winreg", object())
     (homes.dsh / "profiles" / "desktop").mkdir(parents=True)
     (homes.dsh / "profiles" / "web").mkdir(parents=True)
-    monkeypatch.setattr(shutil, "which", lambda command: None)
     owner, later = _host(probe_all(_ALLOWED), "dsh")
-    assert {result.state for result in (owner, later)} == {"found"}, (
-        "MCP config access does not depend on the optional hook CLI"
+    assert {result.state for result in (owner, later)} == {"suspected"}, (
+        "profile config without its desktop program or CLI is not installation evidence"
     )
-    assert owner.reason == "dsh command not found; hook installation is unavailable"
+    assert owner.reason == (
+        "DSH desktop executable not found; profile may be left after uninstall; "
+        "dsh command not found; hook installation is unavailable"
+    )
     assert later.reason == (
         "dsh command not found; hook installation is unavailable; "
         "sessions are shared with profile desktop"
@@ -299,7 +315,8 @@ def test_workbuddy_directories_are_independent_instances(homes):
     assert enterprise.evidence == (str((homes.codebuddy / ".mcp.json").resolve()),)
 
 
-def test_directory_without_markers_is_suspected(homes):
+def test_directory_without_markers_is_suspected(homes, monkeypatch):
+    _no_host_programs(monkeypatch)
     for _variable, attribute in _HOST_HOMES:
         getattr(homes, attribute).mkdir()
     report = probe_all(_ALLOWED)
@@ -312,22 +329,80 @@ def test_directory_without_markers_is_suspected(homes):
     assert {result.state for result in report.results} == {"suspected"}, (
         "a bare directory is not evidence enough to connect"
     )
-    assert all(not result.reason for result in report.results), (
-        "suspected results carry no failure reason"
-    )
     (codex,) = _host(report, "codex")
-    assert codex.evidence == (str(homes.codex.resolve()),), "evidence is the bare directory itself"
+    assert codex.reason == "codex command not found; existing files may be left after uninstall"
+    (hermes,) = _host(report, "hermes")
+    assert hermes.reason == "hermes command not found; existing files may be left after uninstall"
     (dsh,) = _host(report, "dsh")
+    assert dsh.reason == "", "a bare DSH home has no profile-specific finding to explain"
+    assert all(not result.reason for result in _host(report, "workbuddy"))
+    assert codex.evidence == (), "a bare Codex directory is not installation evidence"
     assert dsh.instance["profile"] == "default"
 
 
-def test_dsh_without_command_still_supports_mcp_probe(homes, monkeypatch):
+def test_dsh_desktop_without_installation_is_suspected(homes, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+
+    _no_host_programs(monkeypatch)
+    monkeypatch.setattr(windows_desktop, "winreg", object())
     (homes.dsh / "profiles" / "desktop").mkdir(parents=True)
-    monkeypatch.setattr(shutil, "which", lambda command: None)
     (result,) = _host(probe_all(_ALLOWED), "dsh")
-    assert result.state == "found"
-    assert result.reason == "dsh command not found; hook installation is unavailable"
+    assert result.state == "suspected"
+    assert result.reason == (
+        "DSH desktop executable not found; profile may be left after uninstall; "
+        "dsh command not found; hook installation is unavailable"
+    )
     assert result.instance["profile"] == "desktop"
+
+
+@pytest.mark.parametrize("windows", [True, False])
+@pytest.mark.parametrize("cli_available", [True, False])
+@pytest.mark.parametrize("desktop_available", [True, False])
+def test_dsh_platform_evidence_controls_candidates_and_connected_cards(
+    homes, monkeypatch, windows, cli_available, desktop_available
+):
+    from jiuwen_memory.api import Scope
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+    from jiuwen_memory_entry.local.install import STATE_CONNECTED, Installation, InstanceRef
+    from jiuwen_memory_entry.local.mcp_check import VERIFIED
+    from jiuwen_memory_entry.local.portal_catalog import client_cards, scan_snapshot
+    from jiuwen_memory_entry.local.scan import candidates
+
+    _no_host_programs(monkeypatch)
+    monkeypatch.setattr(windows_desktop, "winreg", object() if windows else None)
+    launcher = homes.root / "programs" / "dsh.exe"
+    monkeypatch.setattr(
+        shutil, "which", lambda name: str(launcher) if name == "dsh" and cli_available else None,
+    )
+    monkeypatch.setattr(
+        windows_desktop, "first_launch_executable",
+        lambda host, directory: launcher if host == "dsh" and desktop_available else None,
+    )
+    for profile in ("desktop", "web"):
+        (homes.dsh / "profiles" / profile).mkdir(parents=True)
+    report = probe_all(_ALLOWED)
+    desktop, web = _host(report, "dsh")
+    found = not windows or desktop_available
+
+    assert desktop.state == ("found" if found else "suspected")
+    assert ("DSH desktop executable not found" in desktop.reason) == (not found)
+    assert web.state == ("found" if cli_available else "suspected")
+    selected = candidates(MemoryHome(homes.root / "memory"), report, _ALLOWED)
+    expected_profiles = set()
+    if found:
+        expected_profiles.add("desktop")
+    if cli_available:
+        expected_profiles.add("web")
+    assert {result.instance["profile"] for result in selected} == expected_profiles
+
+    install = Installation(
+        "dsh-test", "dsh", "dsh-test", Scope(org="local", agent="dsh-test"), "default",
+        state=STATE_CONNECTED, mcp_check=VERIFIED,
+        instance=InstanceRef("dsh", str(homes.dsh.resolve()), profile="desktop"),
+    )
+    cards = client_cards(scan_snapshot(report), [install], scan_current=True)
+    card = next(card for card in cards if card["host"] == "dsh" and card["variant"] == "desktop")
+    assert card["status"] == ("connected" if found else "unverified")
 
 
 def test_dsh_first_launch_is_connectable_without_creating_the_profile(homes, monkeypatch):
@@ -477,11 +552,12 @@ def test_workbuddy_new_install_files_are_valid_evidence(homes):
 def test_workbuddy_first_launch_is_connectable_without_creating_files(homes, monkeypatch):
     from jiuwen_memory_entry.local.hosts import windows_desktop
 
+    monkeypatch.setattr(windows_desktop, "winreg", object())
     executable = homes.root / "Program Files" / "WorkBuddy" / "WorkBuddy.exe"
     monkeypatch.setattr(
         windows_desktop,
         "first_launch_executable",
-        lambda host, home: executable,
+        lambda host, home: executable if host == "workbuddy" else None,
     )
 
     (result,) = _host(probe_all(_ALLOWED), "workbuddy")

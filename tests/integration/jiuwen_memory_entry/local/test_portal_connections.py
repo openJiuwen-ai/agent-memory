@@ -756,6 +756,16 @@ def running_http_portal(config, *, port=None, host="127.0.0.1", log_path=None):
 
 @pytest.fixture(params=("local", "http"))
 def hermes_reconnect_portal(request, tmp_path, monkeypatch):
+    # Discovery runs in service/worker subprocesses, so provide launcher evidence on disk.
+    launcher = tmp_path / "JIUWEN_HERMES_HOME" / "bin" / (
+        "hermes.cmd" if os.name == "nt" else "hermes"
+    )
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text(
+        "@echo off\nexit /b 0\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o700)
     if request.param == "local":
         home, discovery = request.getfixturevalue("service")
         browser = Browser(f"http://127.0.0.1:{discovery.port}")
