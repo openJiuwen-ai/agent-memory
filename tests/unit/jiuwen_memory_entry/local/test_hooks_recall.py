@@ -4,12 +4,20 @@ from __future__ import annotations
 
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 import threading
+from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from jiuwen_memory.api import Scope
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory_entry.local.hooks import HookService, InstallPolicy, RecallRequest
+from jiuwen_memory_entry.local.hooks import (
+    HookService,
+    InstallPolicy,
+    RecallExecutor,
+    RecallRequest,
+)
 from jiuwen_memory_entry.local.turns import Selection, TurnKey, TurnStore
 
 pytestmark = pytest.mark.unit
@@ -290,9 +298,69 @@ def test_slow_search_does_not_block_past_the_budget(tmp_path):
     assert elapsed < 0.4, "recall waited for the slow search to finish"
 
 
-def test_recall_executor_bounds_slow_workers_and_drains():
-    from jiuwen_memory_entry.local.hooks import RecallExecutor
+def test_ordinary_recall_preserves_project_results_on_profile_timeout():
+    actor = Scope(org="local", agent="dsh-1")
+    security = SimpleNamespace(auth=SimpleNamespace(actor=actor, delegation_id=""))
+    policy = InstallPolicy("id", "dsh-1", "off", "p1", ("p1",), "local", actor, "dsh")
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
 
+    class SlowProfileApi(FakeApi):
+        @staticmethod
+        def list(scope, *, security, filters, limit):
+            started.set()
+            release.wait(3)
+            finished.set()
+            return SimpleNamespace(items=[])
+
+    with closing(RecallExecutor()) as executor:
+        hook = HookService(
+            SlowProfileApi(), None, policy, executor=executor, profile_executor=executor,
+            timeout=0.2,
+        )
+        try:
+            result = hook.recall(security, _request())
+            assert started.is_set() and not finished.is_set()
+            assert [item["content"] for item in result.view["items"]] == ["hello"]
+        finally:
+            release.set()
+
+
+def test_ordinary_profile_start_failure_preserves_recall_and_releases_slot(monkeypatch):
+    actor = Scope(org="local", agent="dsh-1")
+    policy = InstallPolicy("id", "dsh-1", "off", "p1", ("p1",), "local", actor, "dsh")
+    start = threading.Thread.start
+
+    def fail_first(thread):
+        monkeypatch.setattr(threading.Thread, "start", start)
+        raise RuntimeError("cannot start worker")
+
+    with closing(RecallExecutor(max_workers=1)) as executor:
+        hook = HookService(FakeApi(), None, policy, executor=executor, profile_executor=executor)
+        monkeypatch.setattr(threading.Thread, "start", fail_first)
+        result = hook.recall(None, _request())
+        assert [item["content"] for item in result.view["items"]] == ["hello"]
+
+
+def test_ordinary_profile_merge_deduplicates_and_preserves_source_view():
+    actor = Scope(org="local", agent="dsh-1")
+    policy = InstallPolicy("id", "dsh-1", "off", "p1", ("p1",), "local", actor, "dsh")
+    view = View([SimpleNamespace(unit_id="known", score=0.2, content="original")])
+    profiles = Mock(spec=RecallExecutor)
+    profiles.start.return_value.wait.return_value = [
+        {"unit_id": "duplicate", "score": 0.9, "content": "original"},
+        {"unit_id": "known", "score": 0.9, "content": "old"},
+        {"unit_id": "own", "score": 0.8, "content": "profile"},
+        {"unit_id": "extra", "score": 0.1, "content": "other"},
+    ]
+    hook = HookService(FakeApi(view=view), None, policy, profile_executor=profiles)
+    result = hook.recall(None, _request(top_k=2))
+    assert [item["unit_id"] for item in result.view["items"]] == ["own", "known"]
+    assert [item.unit_id for item in view.items] == ["known"]
+
+
+def test_recall_executor_bounds_slow_workers_and_drains():
     executor = RecallExecutor(max_workers=1)
     gate = threading.Event()
     assert executor.run(lambda: gate.wait(1), 0.01) is None
@@ -551,8 +619,6 @@ def test_merge_task_profile_trim_view_respects_byte_limit_and_deduplicates_budge
 def test_bound_task_recall_timeout_preserves_completed_profile_without_extra_wait(tmp_path):
     """主检索超时返回 None 时，应零额外等待收割已完成的画像并返回降级视图。"""
     import time
-
-    from jiuwen_memory_entry.local.hooks import RecallExecutor
 
     class _SlowSearchApi(FakeApi):
         def search(self, *args, **kwargs):

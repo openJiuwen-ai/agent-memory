@@ -176,6 +176,7 @@ memory_api:
     default: {target: keyword, params: {feature_extractor: default}}
   classifier:
     default: llm
+    agent_direct: {target: llm, params: {llm: default, classify_memory_class: true}}
   constructor:
     default: {target: document, params: {domain_store: default}}
   dedup:

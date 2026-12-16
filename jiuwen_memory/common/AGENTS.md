@@ -97,6 +97,8 @@ privacy_rule_ids / privacy_categories 诊断摘要，客户端不可赋值。私
 
 ## 行为铁律
 
+- `type_def/memory.py` 中 `DIRECT_KIND_KEY` 同时属于内核保留键和瞬态键。文档原文分类消费后不进入索引、编码或回执。
+
 `type_def/memory.py` 的 `DIALOGUE_DUPLICATE_IDS` 和 `DIALOGUE_FORGET_IDS` 分别记录近期原文的
 重复目标和待核对的遗忘目标。两者均为个人对话近期原文专用的内核保留键，
 不允许从外部写入或随原文传播到派生记忆。沿用现有系统元数据列表编码。

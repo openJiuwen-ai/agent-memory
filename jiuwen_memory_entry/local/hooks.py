@@ -26,12 +26,14 @@ from jiuwen_memory.api import (
     Context,
     ContinuityRecovery,
     ContinuityWrite,
+    LifecycleState,
     MemoryRef,
     PermissionDeniedError,
     Scope,
     TaskRequest,
     ValidationError,
     WriteIncompleteError,
+    read_personal_record,
 )
 from jiuwen_memory_entry.local.capture_filter import (
     build_turn_content,
@@ -248,8 +250,16 @@ class RecallExecutor:
 
         thread = threading.Thread(target=copy_context().run, args=(target,), daemon=True)
         with self._lock:
+            if self._closed:
+                self._slots.release()
+                return None
             self._active.add(thread)
-        thread.start()
+            try:
+                thread.start()
+            except RuntimeError:
+                self._active.discard(thread)
+                self._slots.release()
+                return None
         return _PendingRecall(thread, box)
 
     def run(self, function, timeout: float):
@@ -523,7 +533,19 @@ class HookService:
             # globally remove unrelated text from the assistant's answer.
             injected = (safe_text,) if safe_text else ()
         else:
+            deadline = time.monotonic() + self._timeout
+            profiles = None
+            if self._policy.host and self._policy.host != "jiuwenswarm":
+                profiles = self._profile_executor.start(
+                    lambda: self._project_profiles(security, project, request, deadline),
+                )
             view = self._search(security, scope, request, task_id=None, ordinary=True)
+            if profiles is not None and view is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                entries = profiles.wait(min(PROFILE_RECALL_TIMEOUT_SECONDS, remaining))
+                view = self._merge_task_profile(
+                    view, entries, top_k=request.top_k or self._default_top_k,
+                )
             injected = tuple(
                 item.get("content", "") for item in (view or {}).get("items", [])
                 if isinstance(item, dict)
@@ -541,6 +563,51 @@ class HookService:
             notice="this turn may be saved as ordinary memory" if self._policy.capture == "all"
             else "this session is not bound to a task; this turn will not be saved",
         )
+
+    def _project_profiles(self, security, project: str, request: RecallRequest, deadline: float):
+        """Supplement ordinary recall only with this install's pure project-scope profiles."""
+        actor = security.auth.actor
+        if actor != self._policy.actor or actor.org != self._policy.org:
+            return []
+        if not (actor.user or actor.agent) or security.auth.delegation_id:
+            return []
+        if project not in self._policy.projects:
+            return []
+        scope = Scope(org=actor.org, space=project)
+        author = f"user:{actor.user}" if actor.user else f"agent:{actor.agent}"
+        filters = {
+            "system_metadata.author_principal": author,
+            "system_metadata.memory_class": "user_profile",
+            "system_metadata.is_credential": {"ne": "true"},
+        }
+        # Document search may span sessions. Restrict top-k to IDs read from the exact
+        # project scope, then recheck the current authorization and record before injection.
+        page = self._api.list(scope, security=security, filters=filters, limit=10000)
+        ids = {unit.id for unit in page.items if unit.scope == scope}
+        if not ids or time.monotonic() >= deadline:
+            return []
+        result = self._api.search(
+            request.prompt, Context(scope, {"coords": {"project": project}}), security=security,
+            top_k=request.top_k or self._default_top_k,
+            filters={**filters, "unit_id": {"in": sorted(ids)}},
+        )
+        entries = []
+        for hit in result.items:
+            if time.monotonic() >= deadline:
+                break
+            if hit.unit_id not in ids:
+                continue
+            unit = read_personal_record(self._api, scope, hit.unit_id, security=security)
+            if unit.scope != scope or unit.lifecycle is not LifecycleState.ACTIVE:
+                continue
+            metadata = unit.system_metadata
+            if (
+                metadata.get("author_principal") == author
+                and metadata.get("memory_class") == "user_profile"
+                and str(metadata.get("is_credential")).strip().lower() != "true"
+            ):
+                entries.append({"unit_id": unit.id, "score": hit.score, "content": unit.content})
+        return entries
 
     def _start_task_profile(
         self, security, project: str, request: RecallRequest,
@@ -566,7 +633,9 @@ class HookService:
             return None
 
     @staticmethod
-    def _merge_task_profile(view: dict, entries: list[dict] | None) -> dict:
+    def _merge_task_profile(
+        view: dict, entries: list[dict] | None, *, top_k: int | None = None,
+    ) -> dict:
         """Return a trimmed view copy enriched with deduplicated user profile entries."""
         if not entries:
             return view
@@ -601,6 +670,9 @@ class HookService:
             added = True
         if not added:
             return view
+        if top_k is not None:
+            merged_items.sort(key=lambda item: item.get("score") or 0, reverse=True)
+            merged_items = merged_items[:top_k]
         return _trim_view({**view, "items": merged_items})
 
     def _ordinary_scope(self, project: str, scene: dict | None) -> Scope:

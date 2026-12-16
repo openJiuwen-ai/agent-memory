@@ -42,6 +42,7 @@ from jiuwen_memory.common.type_def import (
     Scope,
 )
 from jiuwen_memory.common.type_def.continuity import ContinuityWrite
+from jiuwen_memory.common.type_def.memory import DIRECT_KIND_KEY
 from jiuwen_memory.construction.router import (
     RouteContext,
     RouteDecision,
@@ -543,6 +544,15 @@ class WriteOpsMixin:
             system_metadata,
         )
         write_started = datetime.now(UTC)
+        # Entry points bind the source only after checking the grant/installation.
+        # Caller-supplied source keys and operation receipts never select a classifier.
+        kind = security.attributes.get("document.direct_kind")
+        direct_text = (
+            kind in {"profile", "fact", "daily_log", "agent"}
+            and source == Modality.TEXT and not continuity_metadata
+        )
+        if direct_text and self._document_mode and not self._routing_enabled():
+            system_metadata = {**(system_metadata or {}), DIRECT_KIND_KEY: kind}
         archive = self.video_resources if source == Modality.VIDEO else None
         archive_id = None
         if archive is not None:
@@ -576,6 +586,8 @@ class WriteOpsMixin:
             if archive_id is not None:
                 await self._finish_video_archive(archive, archive_id, target, security, failed=True)
             raise
+        for unit in units:
+            _strip_transient_metadata(unit)
         outputs = tuple(
             {
                 "unit_id": unit.id,
@@ -604,7 +616,7 @@ class WriteOpsMixin:
         )
         if archive_id is not None:
             await self._finish_video_archive(archive, archive_id, target, security, units)
-        return [_strip_transient_metadata(unit) for unit in units]
+        return units
 
     # -- 写入回执：单条与批量共用 ---------------------------------------------------
 

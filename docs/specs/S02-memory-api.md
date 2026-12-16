@@ -639,6 +639,11 @@ API 只为本人绑定当前 Scope 的授权读取和删除回调，委托控制
 
 ## Metadata 公共 API 契约
 
+文档模式中，已验证的安装桥与授权同步可为单次 `add` 绑定内部来源。API 完成上下文、
+保留字段、路由与写权限检查后才传递分类意图。外部 `system_metadata` 禁止写入
+`_direct_kind`、`memory_class`、`is_credential` 和作者字段。`source_app`、来源键、
+同步摘要和操作 ID 都不能触发分类。公开参数及回执结构保持不变。
+
 接入来源标记约定：`system_metadata.source_app` 是展示与筛选标签，不是可信身份或授权
 依据。Local connector 写入 `source_app=<host>`；continuity 单条和批量写入从已认证
 connector 补充该字段。接入装配和宿主适配器必须显式提供 `source_app`；本地 MCP
