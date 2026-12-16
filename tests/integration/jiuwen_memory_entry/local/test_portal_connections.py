@@ -855,7 +855,7 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
 
     def completed(browser, job):
         deadline = time.monotonic() + 20
-        while job["state"] == "running":
+        while job["state"] in {"queued", "running"}:
             assert time.monotonic() < deadline, job
             time.sleep(0.05)
             job = import_request(browser, "status", job_id=job["job_id"])["job"]
@@ -905,6 +905,8 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
         repeat = import_request(browser, "preview", **selection)
         assert (repeat["added"], repeat["already_imported"]) == (0, 2), repeat
         assert browser.agents()["import_jobs"][install_id]["job_id"] == job["job_id"]
+        task = browser.agents()["import_tasks"][0]
+        assert (task["job_id"], task["install_id"]) == (job["job_id"], install_id)
         if not durable:
             imported = next(
                 item for item in result["items"] if "mint tea" in memory_content(item)
@@ -1001,7 +1003,7 @@ def test_http_portal_workbuddy_imports_only_memory_content(tmp_path, monkeypatch
             assert preview["added"] == expected, preview
             job = request("apply", plan_id=preview["plan_id"])["job"]
             deadline = time.monotonic() + 20
-            while job["state"] == "running":
+            while job["state"] in {"queued", "running"}:
                 assert time.monotonic() < deadline, job
                 time.sleep(0.05)
                 job = request("status", job_id=job["job_id"])["job"]
@@ -1131,7 +1133,7 @@ def _check_session_import(tmp_path, host, variant, source_path):
                 def apply_plan(plan_id):
                     job = request("apply", plan_id=plan_id)["job"]
                     deadline = time.monotonic() + 20
-                    while job["state"] == "running":
+                    while job["state"] in {"queued", "running"}:
                         assert time.monotonic() < deadline, job
                         time.sleep(0.05)
                         job = request("status", job_id=job["job_id"])["job"]
@@ -1178,6 +1180,7 @@ def _check_session_import(tmp_path, host, variant, source_path):
                     assert desktop["import_target"] == install_id
                     assert cards["dsh", "web"]["target"] == install_id
                     assert browser.agents()["import_jobs"][install_id]["job_id"] == job["job_id"]
+                    assert browser.agents()["import_tasks"][0]["job_id"] == job["job_id"]
                 repeat = request("preview", **selection)
                 assert (repeat["added"], repeat["already_imported"]) == (0, 1), repeat
 
@@ -1975,7 +1978,7 @@ def test_operator_portal_imports_history_into_the_bound_installation(
     assert preview["added"] == 1, preview
     job = import_request("apply", plan_id=preview["plan_id"])["job"]
     deadline = time.monotonic() + 20
-    while job["state"] == "running":
+    while job["state"] in {"queued", "running"}:
         assert time.monotonic() < deadline, job
         time.sleep(0.05)
         job = import_request("status", job_id=job["job_id"])["job"]
@@ -2048,7 +2051,7 @@ def test_operator_import_preserves_cli_sync_policy(service, tmp_path):
         "action": "apply", "install_id": source_id, "plan_id": preview["plan_id"],
     })[1]["job"]
     deadline = time.monotonic() + 20
-    while job["state"] == "running":
+    while job["state"] in {"queued", "running"}:
         assert time.monotonic() < deadline
         time.sleep(0.05)
         job = browser.call("agent_import", {
@@ -2167,7 +2170,7 @@ def test_operator_import_grants_are_partitioned_by_target(service, tmp_path):
         "action": "apply", "install_id": source_id, "plan_id": preview["plan_id"],
     })[1]["job"]
     deadline = time.monotonic() + 20
-    while job["state"] == "running":
+    while job["state"] in {"queued", "running"}:
         assert time.monotonic() < deadline
         time.sleep(0.05)
         job = first.call("agent_import", {

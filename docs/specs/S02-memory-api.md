@@ -327,7 +327,8 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 `POST /v1/agent_import`。接口要求当前管理会话及本机回环访问。请求使用已接入卡片的
 `install_id`；服务端决定来源目录和目标范围。本机 Operator 的导入身份和写入范围必须来自
 入口绑定的目标安装，普通未绑定 Operator 会话不开放该能力。管理会话的
-`agent_connections` 状态附带 `history_import` 及按安装标识索引的 `import_jobs`。
+`agent_connections` 状态附带 `history_import`、按安装标识索引的 `import_jobs` 以及当前目标
+范围内的 `import_tasks`。
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
@@ -346,9 +347,22 @@ WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 
 执行期间同时持有来源与目标安装的同步锁，断开任一方会被拒绝；每次提交前重新校验两边的
 连接状态、令牌主体及目标项目范围。撤销或断开后保留已完成结果并停止后续写入。后台复核
 发现来源或数据去向变化时，任务置为 `changed`，上次实际导入记录仍可查询。任务还可处于
-`running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`state`、`started_at`
+`queued`、`running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`install_id`、`state`、`started_at`
 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
 `unprocessed`、`truncated`。
+
+同一服务一次只执行一个导入，确认后的任务进入 FIFO。其他来源仍可预览并排队；同一来源安装
+与目标范围已有待办时拒绝重复确认，同一 `plan_id` 重放返回已有批次。入队即创建 `queued`
+批次，执行时才更新 `started_at`，进度只统计该次执行开始的账本记录。轮到任务前重新核对
+来源安装与授权、目标范围、来源归属和去向；撤权或目标失效置为 `interrupted`，来源范围或
+去向变化置为 `changed`。进程重启不能恢复已确认计划的内存上下文，未执行的 `queued` 批次
+置为 `interrupted`，等待用户重新预览确认；运行中批次继续按账本核对。热重载关闭旧运行时
+时先在共享队列锁内中断所有目标的排队批次，再等待正在执行的批次退出。
+
+绑定当前目标范围的 `agent_connections` 状态可返回有限数量的 `import_tasks`，依次列出正在执行、
+按 FIFO 排序的排队及按开始时间倒序排列的最近结束批次，序号只按当前目标计算。它不包含其他
+目标的任务或进度；全部待办不受历史数量上限截断，`import_jobs` 与 `import_tasks` 来自同一次
+状态快照。详情继续按 `job_id` 查询。
 
 候选抽取阶段发生模型服务错误或超时，且可以确认派生记忆尚未提交时，条目计入 `failed`，用户可重新预览并确认导入。`unconfirmed` 计入写入结果无法核实的来源条目，包括因历史写入结果未知而暂停重试的选中条目。正常写入中的条目仍计入 `unprocessed`。其他符合条件的条目仍可预览和导入。
 
@@ -362,7 +376,9 @@ WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 
 
 对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。
 
-同一 HTTP 服务只执行一个导入任务。已有任务运行时，新的 `preview`、`apply` 或针对同一安装的断开请求返回 HTTP 409 和 `AgentImportBusyError`。对已创建批次的重复 `apply` 仍返回已有任务。未选中的来源类型不参与预览问题统计。
+同一 HTTP 服务只执行一个导入任务；不同来源安装或目标范围可继续预览并确认排队，同一来源
+安装与目标范围的重复确认返回 HTTP 409 和 `AgentImportBusyError`。待办占用来源或目标安装时
+仍拒绝断开。对已创建批次的重复 `apply` 返回已有任务。未选中的来源类型不参与预览问题统计。
 
 Hermes 的 `roots` 可以包含同一 profile 下的 `memories/` 和单独的 `state.db` 文件。只有发现该 profile 的会话数据库时，`types` 才包含 `session_turn`，用户需显式选择此类型后才会读取会话。
 

@@ -562,6 +562,8 @@ ul.portrait-object-list li::before {
     .agent-card .source-icon { width:28px; height:28px; }
     .agent-card > button,.agent-card > .agent-actions { grid-column:2; grid-row:1; justify-self:end; }
     .agent-actions { display:flex; align-items:center; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
+    .agent-import-tasks { display:grid; gap:6px; margin-top:8px; }
+    .agent-import-task { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 12px; font-size:13px; }
     .agent-btn { min-height:30px; padding:4px 12px; font-size:13px; border-radius:6px; white-space:nowrap; }
     .agent-btn.quiet.danger:not(:disabled):hover { background:#fff0ee; border-color:#f1d0cb; }
     .agent-issue,.agent-verified,.agent-note { grid-column:1/-1; margin:6px 0 0 38px; font-size:12px; line-height:1.6; }
@@ -792,7 +794,10 @@ ul.portrait-object-list li::before {
     </div>
   </section>
   <div id="agent-message" class="notice" role="status" aria-live="polite"></div>
-  <div id="agent-import-status" class="notice info" hidden><span id="agent-import-status-message" role="status"></span></div>
+  <div id="agent-import-status" class="notice info" hidden>
+    <span id="agent-import-status-message" role="status"></span>
+    <div id="agent-import-tasks" class="agent-import-tasks" role="status" aria-live="polite" hidden></div>
+  </div>
   <div class="agent-section-title">
     <h2 data-i18n="agentCatalog">支持的客户端</h2>
     <div class="row">
@@ -1061,6 +1066,9 @@ const messages = {
   agentImportOptionsFailed: ["暂时无法读取导入选项。", "Import options are temporarily unavailable."],
   agentImportReloadOptions: ["重新加载选项", "Reload import options"],
   agentImportRunning: ["正在导入", "Importing"],
+  agentImportQueued: ["排队中", "Queued"],
+  agentImportTasks: ["导入任务", "Import tasks"],
+  agentImportQueuePosition: [n => `排队中 · 第 ${n || 1} 位`, n => `Queued · position ${n || 1}`],
   agentImportProgress: [
     (name, done, remaining) => `${name ? `正在导入 ${name} 的记忆` : '正在导入'}，已处理 ${done} 项，待处理 ${remaining} 项。`,
     (name, done, remaining) => `${name ? `Importing memories from ${name}` : 'Importing'}. ${done} processed, ${remaining} remaining.`,
@@ -1070,7 +1078,6 @@ const messages = {
     name => name ? `正在导入 ${name} 的记忆，请等待当前任务完成。` : "有记忆正在导入，请等待当前任务完成。",
     name => name ? `Importing memories from ${name}. Wait for this import to finish.` : "A memory import is running. Wait for it to finish.",
   ],
-  agentImportTryAgain: ["刚才有其他记忆正在导入，请再试一次。", "Another memory import was running. Try again."],
   agentImportComplete: ["导入完成", "Import complete"],
   agentImportPartial: ["导入未全部完成", "Import incomplete"],
   agentImportInterrupted: ["导入中断", "Import interrupted"],
@@ -2652,9 +2659,29 @@ function agentRowKey(client) {
   return `${client.verify_target || client.target}:${client.variant}`;
 }
 
-function activeAgentImport() {
-  return agentImportApplying || Object.keys(agentState?.import_jobs || {})
-    .find(target => agentState.import_jobs[target].state === 'running');
+function agentImportRows() {
+  if (Array.isArray(agentState?.import_tasks) && agentState.import_tasks.length) {
+    return agentState.import_tasks;
+  }
+  return Object.values(agentState?.import_jobs || {});
+}
+
+function agentImportLatest(target) {
+  if (Array.isArray(agentState?.import_tasks) && agentState.import_tasks.length) {
+    return agentState.import_tasks.find(job => job.install_id === target);
+  }
+  return agentState?.import_jobs?.[target];
+}
+
+function agentImportForTarget(target) {
+  return agentImportRows().find(job =>
+    job.install_id === target && ['queued', 'running'].includes(job.state));
+}
+
+function activeAgentImport(target = null) {
+  if (agentImportApplying && (!target || agentImportApplying === target)) return agentImportApplying;
+  return agentImportRows().find(job =>
+    job.state === 'running' && (!target || job.install_id === target))?.install_id || null;
 }
 
 function agentImportProgress(job, name = '') {
@@ -2665,14 +2692,17 @@ function agentImportProgress(job, name = '') {
 
 function agentImportJobLabel(job) {
   return msg({
-    running: 'agentImportRunning', complete: 'agentImportComplete',
+    queued: 'agentImportQueued', running: 'agentImportRunning', complete: 'agentImportComplete',
     partial: 'agentImportPartial', interrupted: 'agentImportInterrupted',
     changed: 'agentImportChanged',
   }[job.state] || 'agentImportInterrupted');
 }
 
-function agentCard(client, busy, importing) {
+function agentCard(client, busy) {
   const name = agentDisplayName(client);
+  const importing = agentImportRows().find(job =>
+    ['queued', 'running'].includes(job.state)
+    && [client.target, client.import_target].includes(job.install_id));
   const card = node('article', undefined, 'agent-card');
   const head = node('div', undefined, 'row');
   const connected = client.status === 'connected';
@@ -2704,7 +2734,7 @@ function agentCard(client, busy, importing) {
     if (connected && agentState.history_import && (client.import_target || client.target)) {
       const importButton = button(msg('agentImport'),
         () => showAgentImport(client, name), 'agent-btn');
-      importButton.disabled = busy || !!importing;
+      importButton.disabled = busy;
       actions.append(importButton);
     }
     if (client.target) {
@@ -2716,7 +2746,7 @@ function agentCard(client, busy, importing) {
         showDialog('agent-disconnect-dialog');
         $('agent-cancel-disconnect').focus();
       }, 'agent-btn quiet danger');
-      remove.disabled = busy || importing === client.target;
+      remove.disabled = busy || !!importing;
       actions.append(remove);
     }
     if (actions.children.length) card.append(actions);
@@ -2771,26 +2801,34 @@ function renderAgents() {
     ? msg('agentTotal', clients.length, connected) : msg('agentSupported', clients.length);
   setText($('agent-count'), count);
   const grid = $('agent-cards');
-  const importing = activeAgentImport();
-  const sources = importing
-    ? clients.filter(client => client.import_target === importing || client.target === importing) : [];
-  const sourceName = sources.length > 1 && sources[0].host === 'dsh'
-    ? 'DSH' : sources.length ? agentDisplayName(sources[0]) : '';
-  const runningJob = agentState.import_jobs?.[importing];
-  let status = '';
-  if (importing) {
-    status = runningJob?.state === 'running' && runningJob.unprocessed != null
-      ? agentImportProgress(runningJob, sourceName) : msg('agentImportBusy', sourceName);
-  }
-  $('agent-import-status').hidden = !importing;
+  const importTasks = agentImportRows();
+  const taskList = $('agent-import-tasks');
+  taskList.replaceChildren(...importTasks.map(job => {
+    const sources = clients.filter(client =>
+      client.import_target === job.install_id || client.target === job.install_id);
+    const sourceName = sources.length > 1 && sources[0].host === 'dsh'
+      ? 'DSH' : sources.length ? agentDisplayName(sources[0]) : '';
+    const status = job.state === 'queued'
+      ? msg('agentImportQueuePosition', job.queue_position)
+      : job.state === 'running' && job.unprocessed != null
+        ? agentImportProgress(job, sourceName) : agentImportJobLabel(job);
+    const row = node('div', undefined, 'agent-import-task');
+    row.append(node('span', sourceName || job.install_id));
+    row.append(node('span', status));
+    return row;
+  }));
+  taskList.hidden = !importTasks.length;
+  $('agent-import-status').hidden = !importTasks.length;
   const statusMessage = $('agent-import-status-message');
-  if (statusMessage.textContent !== textOf(status)) setText(statusMessage, status);
-  grid.replaceChildren(...clients.map(client => agentCard(client, working, importing)));
-  $('agent-confirm-disconnect').disabled = !!importing && importing === disconnectTarget;
+  const statusTitle = importTasks.length ? msg('agentImportTasks') : '';
+  if (statusMessage.textContent !== textOf(statusTitle)) setText(statusMessage, statusTitle);
+  grid.replaceChildren(...clients.map(client => agentCard(client, working)));
+  $('agent-confirm-disconnect').disabled = !!agentImportForTarget(disconnectTarget);
   if ($('agent-import-dialog').open) {
     const selection = agentImportSelection;
-    const job = agentState.import_jobs?.[selection?.target];
-    if (job && selection?.job?.job_id === job.job_id && selection.job.state === 'running') {
+    const job = agentImportLatest(selection?.target);
+    if (job && selection?.job?.job_id === job.job_id
+        && ['queued', 'running'].includes(selection.job.state)) {
       showAgentImportResult(selection, job);
     }
     updateAgentImportControls();
@@ -2849,7 +2887,7 @@ async function loadAgents(action = 'status', target = null, initialize = false, 
       agentPending = null;
     }
     renderAgents();
-    if (data.busy || Object.values(data.import_jobs || {}).some(job => job.state === 'running')) {
+    if (data.busy || agentImportRows().some(job => ['queued', 'running'].includes(job.state))) {
       agentPoll = setTimeout(() => loadAgents(), 800);
     }
     return true;
@@ -3087,7 +3125,7 @@ function clearAgentImportPreview(selection) {
 
 function agentImportTypesChanged() {
   const selection = agentImportSelection;
-  if (!selection || selection.sending || activeAgentImport()) return;
+  if (!selection || selection.sending || activeAgentImport(selection.target)) return;
   clearAgentImportPreview(selection);
   showImportEgress(selection.options.egress || []);
   setText($('agent-import-error'), '');
@@ -3100,7 +3138,7 @@ function showAgentImportDetails(result, host, historical = false, offerReextract
   if (selection) selection.detailActions = [];
   const container = $('agent-import-job');
   container.replaceChildren();
-  container.hidden = !result || result.state === 'running';
+  container.hidden = !result || ['queued', 'running'].includes(result.state);
   if (container.hidden) return;
   const details = node('details');
   const label = historical
@@ -3133,7 +3171,10 @@ function showAgentImportDetails(result, host, historical = false, offerReextract
   }
   if (historical && canRetryAgentImport(result) && selection.staleJobId !== result.job_id) {
     action(msg('agentImportRetry'), () => {
-      if (selection !== agentImportSelection || selection.sending || activeAgentImport()) return;
+      if (
+        selection !== agentImportSelection || selection.sending
+        || activeAgentImport(selection.target)
+      ) return;
       showAgentImportResult(selection, result);
       updateAgentImportControls();
       return $('submit-agent-import').onclick();
@@ -3163,6 +3204,7 @@ function canReextractEmptySessions(selection) {
 
 function agentImportPrimaryAction(selection) {
   if (selection?.plan) return selection.reextractPlan ? 'agentImportReextractConfirm' : 'agentImportApply';
+  if (selection?.job?.state === 'queued') return 'agentImportQueued';
   if (selection?.job?.state === 'running') return 'agentImportRunning';
   if (selection?.job?.state === 'changed' || selection?.optionsFailed) return 'agentImportReloadOptions';
   if (selection?.job) {
@@ -3173,7 +3215,9 @@ function agentImportPrimaryAction(selection) {
 
 function showAgentImportResult(selection, job) {
   selection.job = job;
-  if (job.state === 'running') {
+  if (job.state === 'queued') {
+    setText($('agent-import-summary'), msg('agentImportQueuePosition', job.queue_position));
+  } else if (job.state === 'running') {
     const progress = agentImportProgress(job);
     if ($('agent-import-summary').textContent !== textOf(progress)) {
       setText($('agent-import-summary'), progress);
@@ -3194,9 +3238,13 @@ function showAgentImportResult(selection, job) {
 function updateAgentImportControls() {
   const selection = agentImportSelection;
   const types = $('agent-import-types');
-  const running = !!activeAgentImport();
+  const running = !!activeAgentImport(selection?.target);
   const waiting = $('agent-import-wait');
-  waiting.hidden = !running || !!(selection?.sending || selection?.job);
+  if (running && selection?.busyNotice) {
+    selection.busyNotice = false;
+    setText($('agent-import-error'), '');
+  }
+  waiting.hidden = !running || !!(selection?.sending || selection?.job || selection?.busyNotice);
   setText(waiting, waiting.hidden ? '' : msg('agentImportBusy'));
   const submit = $('submit-agent-import');
   const job = selection?.job;
@@ -3210,7 +3258,8 @@ function updateAgentImportControls() {
   setText(submit, msg(primary));
   const roots = selection?.rootInputs || [];
   const noSource = roots.length > 0 && !roots.some(input => input.checked);
-  submit.disabled = loading || primary === 'agentImportRunning' || (running && primary !== 'agentImportDone')
+  submit.disabled = loading || ['agentImportQueued', 'agentImportRunning'].includes(primary)
+    || (running && primary !== 'agentImportDone')
     || (primary === 'agentImportPreview' && (noSource || !selection?.inputs.some(input => input.checked)));
   for (const input of types.querySelectorAll('input')) {
     input.disabled = running || loading;
@@ -3220,11 +3269,10 @@ function updateAgentImportControls() {
 }
 
 async function showAgentImport(client, name) {
-  if (activeAgentImport()) return;
   // Ask from the selected installation even if the saved scan names an older owner.
   const origin = client.target || client.import_target;
   const selection = {origin, target: origin, host: client.host, options: null, inputs: [],
-    plan: null, job: null, sending: false, retryUnavailable: false};
+    plan: null, job: null, sending: false, retryUnavailable: false, busyNotice: false};
   agentImportSelection = selection;
   setText($('agent-import-title'), msg('agentImportTitle', name));
   setText($('agent-import-error'), '');
@@ -3295,6 +3343,7 @@ async function runAgentImport(reextract = null) {
   if (reextract) selection.plan = null;
   let plan = selection.plan;
   selection.sending = true;
+  selection.busyNotice = false;
   if (plan) agentImportApplying = selection.target;
   setText($('agent-import-error'), '');
   updateAgentImportControls();
@@ -3351,10 +3400,12 @@ async function runAgentImport(reextract = null) {
   } catch (error) {
     if (error.code === 'AgentImportBusyError') {
       if (plan) agentImportApplying = null;
-      await loadAgents();
-      if (agentImportSelection === selection && !activeAgentImport()) {
-        setText($('agent-import-error'), msg('agentImportTryAgain'));
+      if (agentImportSelection === selection) {
+        selection.busyNotice = true;
+        setText($('agent-import-error'), msg('agentImportBusy'));
+        updateAgentImportControls();
       }
+      void loadAgents();
       return;
     }
     if (agentImportSelection !== selection) return;
@@ -3397,7 +3448,7 @@ for (const id of ['agent-cancel-disconnect', 'close-agent-disconnect']) {
   $(id).onclick = () => $('agent-disconnect-dialog').close();
 }
 $('agent-confirm-disconnect').onclick = () => {
-  if (activeAgentImport() === disconnectTarget) return;
+  if (agentImportForTarget(disconnectTarget)) return;
   $('agent-disconnect-dialog').close();
   return loadAgents('disconnect', disconnectTarget, false, disconnectRow);
 };
