@@ -41,6 +41,25 @@ def dsh_home() -> Path:
     return Path(configured).expanduser() if configured else Path.home() / ".dsh"
 
 
+def canonical_config_root(root: str) -> str:
+    """Return the path identity used by records, probe results and instance locks."""
+    path = Path(root).expanduser()
+    try:
+        path = path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        path = path.absolute()
+    return os.path.normcase(str(path))
+
+
+def profile_names() -> tuple[str, ...]:
+    """Profiles that the MCP writer can install without creating a missing web profile."""
+    base = dsh_home() / "profiles"
+    found = tuple(name for name in PROFILES if (base / name).is_dir())
+    if not found and desktop_first_launch(dsh_home()):
+        return ("desktop",)
+    return found
+
+
 def desktop_first_launch(home: Path) -> Path | None:
     directory = home / "profiles" / "desktop"
     try:
@@ -348,6 +367,33 @@ class DshMcpWriter:
             },
         }
 
+    @staticmethod
+    def _check_owner(data: list, install: HostInstall) -> None:
+        """Allow only one exact Jiuwen Memory MCP entry in the profile patch."""
+        items = []
+        for patch in data:
+            if not isinstance(patch, dict):
+                continue
+            items.append(patch)
+            inserted = patch.get("insert")
+            if isinstance(inserted, list):
+                items.extend(item for item in inserted if isinstance(item, dict))
+        matches = []
+        for item in items:
+            if item.get("name") != MCP_PLUGIN:
+                continue
+            config = item.get("config")
+            if not isinstance(config, dict):
+                continue
+            if config.get("serverName") != "jiuwen-memory":
+                continue
+            matches.append(item)
+        plugin_id = f"jiuwen-memory-{install.install_id[:8]}"
+        if any(item.get("id") != plugin_id or not _owned_plugin(item, install) for item in matches):
+            raise HostConfigConflict("another Jiuwen Memory entry already uses this DSH profile")
+        if len(matches) > 1:
+            raise HostConfigConflict("multiple Jiuwen Memory entries use this DSH profile")
+
     def merge(self, install: HostInstall) -> list[EntryRef]:
         files = self._profile_files(install.profile)
         lock_path = dsh_home() / "jiuwen-memory-mcp"
@@ -386,6 +432,7 @@ class DshMcpWriter:
             data = []
         if not isinstance(data, list):
             raise ValueError(f"{path}: DSH patch must be a list of plugin entries")
+        self._check_owner(data, install)
         plugin = self._entry(install)
         our_id = plugin["id"]
         patches = _without_plugin(data, install, merging=True)

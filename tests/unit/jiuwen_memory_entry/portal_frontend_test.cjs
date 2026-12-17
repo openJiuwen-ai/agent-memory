@@ -1729,6 +1729,26 @@ async function agentConnectionsUseConsentAndInstanceTargets() {
   assert.match(grid.textContent, /DSH Web UIAwaiting scan/);
 }
 
+async function conflictingDshCardShowsNoActions() {
+  const client = {
+    host:'dsh', variant:'desktop', status:'failed', found:true, conflict:true,
+    install_ids:['dsh-one', 'dsh-two'], issue:'host_config_conflict', target:null,
+  };
+  const state = {
+    availability:'ready', clients:[client], auto_connect:false, scanned:true,
+    busy:false, issues:[],
+  };
+  const page = setup(() => response(state));
+
+  await page.run("switchTab('agents')");
+
+  const card = page.get('agent-cards').children[0];
+  assert.match(card.textContent, /dsh-one, dsh-two/);
+  assert.equal(card.children.some(child => child.tag === 'button'), false);
+  assert.equal(card.children.some(child => child.className === 'agent-actions'), false);
+  assert.equal(card.children[1].className, 'agent-issue');
+}
+
 async function dshWebImportsFromSharedDesktopTarget() {
   const client = {host:'dsh', variant:'web', status:'connected', found:false, target:'web',
     verify_target:'web'};
@@ -2525,6 +2545,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await newLaunchReloadsExpiredDocument();
   await workBuddyAuthorizationSurvivesAutomaticConnectionRefresh();
   await agentConnectionsUseConsentAndInstanceTargets();
+  await conflictingDshCardShowsNoActions();
   await dshWebImportsFromSharedDesktopTarget();
   await agentVerificationShowsTheResultInTheSelectedRow();
   await agentRequestFailuresCanRetryWithoutLosingFeedback();

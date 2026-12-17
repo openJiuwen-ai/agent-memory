@@ -2071,6 +2071,57 @@ def test_operator_connects_dsh_web_added_after_default_cli_install(service, tmp_
     assert (desktop / "cordis.patch.yml").read_bytes() == desktop_patch
 
 
+def test_dsh_portal_profiles_are_not_reinstalled_by_default_cli_connect(service):
+    home, discovery = service
+    root = Path(os.environ["JIUWEN_DSH_HOME"])
+    for profile in ("desktop", "web"):
+        directory = root / "profiles" / profile
+        directory.mkdir(parents=True)
+        (directory / "cordis.yml").write_text("[]\n", encoding="utf-8")
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(operator_url(home))
+    cards = browser.perform("scan")
+    cards = browser.perform("connect", target=cards["dsh", "desktop"]["target"])
+    cards = browser.perform("connect", target=cards["dsh", "web"]["target"])
+    assert cards["dsh", "desktop"]["status"] == "connected"
+    assert cards["dsh", "web"]["status"] == "connected"
+    desktop_id = cards["dsh", "desktop"]["target"]
+    cards = browser.perform("disconnect", target=desktop_id)
+    assert cards["dsh", "desktop"]["status"] == "disconnected"
+    cards = browser.perform("connect", target=cards["dsh", "desktop"]["target"])
+    assert cards["dsh", "desktop"]["status"] == "connected"
+    assert cards["dsh", "desktop"]["target"] == desktop_id
+
+    records = list(home.installs_dir.glob("*/install.json"))
+    assert len(records) == 2
+    before = {
+        record.parent.name: (
+            record.read_bytes(),
+            record.with_name("token").read_bytes(),
+        )
+        for record in records
+    }
+    patches = {
+        profile: (root / "profiles" / profile / "cordis.patch.yml").read_bytes()
+        for profile in ("desktop", "web")
+    }
+
+    assert cli.main(["connect", "dsh", "--yes", "--home", str(home.root)]) == 0
+
+    assert {
+        record.parent.name: (
+            record.read_bytes(),
+            record.with_name("token").read_bytes(),
+        )
+        for record in home.installs_dir.glob("*/install.json")
+    } == before
+    assert {
+        profile: (root / "profiles" / profile / "cordis.patch.yml").read_bytes()
+        for profile in ("desktop", "web")
+    } == patches
+
+
 def test_operator_and_background_scan_use_native_homes(service, tmp_path, monkeypatch, capsys):
     home, discovery = service
     codex, hermes = tmp_path / "native-codex", tmp_path / "native-hermes"

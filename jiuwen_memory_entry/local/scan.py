@@ -89,7 +89,13 @@ class ScanGrant:
     def __post_init__(self) -> None:
         object.__setattr__(self, "extra_dirs", _anchor_dirs(self.extra_dirs))
         object.__setattr__(self, "host_homes", _host_homes(self.host_homes))
-        object.__setattr__(self, "failures", dict(self.failures))
+        for name in ("dismissed", "manual", "included"):
+            object.__setattr__(self, name, _decision_keys(getattr(self, name)))
+        object.__setattr__(
+            self,
+            "failures",
+            {_canonical_decision_key(str(key)): value for key, value in self.failures.items()},
+        )
 
     def as_dict(self) -> dict:
         return {
@@ -200,7 +206,24 @@ def _grant_from_dict(data: object) -> ScanGrant:
 
 def instance_key(host: str, instance: dict) -> str:
     """Stable key of one host instance: host plus the instance fields in fixed order."""
-    return "|".join((host, *(str(instance.get(name) or "") for name in INSTANCE_FIELDS)))
+    from jiuwen_memory_entry.local.install import canonical_instance
+
+    normalized = canonical_instance(host, instance)
+    return "|".join((host, *(getattr(normalized, name) for name in INSTANCE_FIELDS)))
+
+
+def _canonical_decision_key(key: str) -> str:
+    """Normalize historical DSH instance keys without changing other bookkeeping."""
+    if not key.startswith("dsh|"):
+        return key
+    fields = key.removeprefix("dsh|").rsplit("|", len(INSTANCE_FIELDS) - 1)
+    if len(fields) != len(INSTANCE_FIELDS):
+        return key
+    return instance_key("dsh", dict(zip(INSTANCE_FIELDS, fields, strict=True)))
+
+
+def _decision_keys(keys: Iterable[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(_canonical_decision_key(key) for key in keys))
 
 
 def _grant_path(home: MemoryHome) -> Path:
@@ -266,6 +289,18 @@ def save_scan_grant(home: MemoryHome, grant: ScanGrant) -> None:
     text = json.dumps(grant.as_dict(), indent=2) + "\n"
     with scan_grant_lock(home):
         _write_private(path, text)
+
+
+def update_scan_grant(
+    home: MemoryHome, update: Callable[[ScanGrant], ScanGrant]
+) -> ScanGrant:
+    """Apply one complete command update to the latest scan grant."""
+    with scan_grant_lock(home):
+        current = load_scan_grant(home)
+        updated = update(current)
+        if updated != current:
+            save_scan_grant(home, updated)
+        return updated
 
 
 def scan_due(last: float | None, now: float, interval: float = SCAN_INTERVAL) -> bool:
@@ -570,12 +605,12 @@ def _matches_instance(
     install: Installation, host: str, instance: Mapping[str, str]
 ) -> bool:
     """Whether an install record covers this host/instance probe."""
-    from jiuwen_memory_entry.local.install import InstanceRef, covered_instances
+    from jiuwen_memory_entry.local.install import canonical_instance, covered_instances
 
     if install.host != host:
         return False
-    found = InstanceRef(
-        host, **{name: instance.get(name, "") for name in INSTANCE_FIELDS}
+    found = canonical_instance(
+        host, {name: str(instance.get(name, "")) for name in INSTANCE_FIELDS}
     )
     return any(ref.matches(found) for ref in covered_instances(install))
 
@@ -649,18 +684,39 @@ def _same_instance(install: Installation, result: ProbeResult) -> bool:
 
 
 def _blocking_reason(
-    installs: Sequence[Installation], result: ProbeResult, grant: ScanGrant
+    installs: Sequence[Installation],
+    result: ProbeResult,
+    grant: ScanGrant,
+    *,
+    allow_dsh_reconnect: bool = False,
 ) -> tuple[str, str, str]:
     """Why ``result`` must not be connected: ``(reason, install id, message)``.
 
     The reason is empty when it may be connected; otherwise ``ignored``,
-    ``manual``, ``connected`` or ``disconnected``. A connected record wins over
-    an ignored or disconnected one for the same instance, and a disconnected one
-    only counts for an instance the user has not included again since.
+    ``manual``, ``connected``, ``conflict`` or ``disconnected``. A connected
+    record wins over an ignored or disconnected one for the same instance, and a
+    disconnected one only counts for an instance the user has not included again
+    since. Explicit DSH reconnect keeps ownership checks but bypasses the old
+    scan decision until success.
     """
-    from jiuwen_memory_entry.local.install import STATE_CONNECTED, STATE_DISCONNECTED
+    from jiuwen_memory_entry.local.install import (
+        STATE_CONNECTED,
+        STATE_DISCONNECTED,
+        canonical_instance,
+        dsh_profile_ownership,
+    )
 
     key = instance_key(result.host, result.instance)
+    if result.host == "dsh" and result.instance.get("profile") in {"desktop", "web"}:
+        status = dsh_profile_ownership(
+            installs, canonical_instance(result.host, result.instance)
+        )
+        if status.state == "conflict":
+            return "conflict", "", "conflicting installations: " + ", ".join(status.install_ids)
+        if status.state == "connected":
+            return "connected", status.install_id, "already connected"
+        if allow_dsh_reconnect:
+            return "", "", ""
     matching = [install for install in installs if _same_instance(install, result)]
     for install in matching:
         if install.state == STATE_CONNECTED:
@@ -704,7 +760,8 @@ class InstanceConnection:
 
     key: str
     state: Literal[
-        "eligible", "connected", "ignored", "manual", "disconnected", "unavailable"
+        "eligible", "connected", "ignored", "manual", "disconnected", "conflict",
+        "unavailable",
     ]
     install_id: str = ""
     reason: str = ""
@@ -725,6 +782,7 @@ def _classify_result(
         "ignored": "ignored",
         "manual": "manual",
         "disconnected": "disconnected",
+        "conflict": "conflict",
     }.get(reason, "eligible")
     ambiguous = _ambiguous_disconnect(installs, result.host, result.instance)
     can_include = (
@@ -839,8 +897,13 @@ def _connect_one(
     if result.state != "found":
         state = "unavailable" if result.state == "unavailable" else "skipped"
         return ConnectOutcome(key, result.host, "", state, result.reason)
-    reason, install_id, message = _blocking_reason(installs, result, grant)
     explicit = selected or allow_excluded
+    reason, install_id, message = _blocking_reason(
+        installs,
+        result,
+        grant,
+        allow_dsh_reconnect=explicit and result.host == "dsh",
+    )
     ignored_before_connect = ScanIgnoreSnapshot.from_grant(grant)
     stale_ignore = key in grant.dismissed or key in grant.manual
     restore_connected = explicit and reason == "connected" and stale_ignore
@@ -873,9 +936,13 @@ def _connect_one(
             key, result.host, install_id, "skipped", message
         )
     if reason:
+        state = {
+            "connected": "skipped",
+            "conflict": "conflict",
+        }.get(reason, "dismissed")
         return ConnectOutcome(
             key, result.host, install_id,
-            "skipped" if reason == "connected" else "dismissed", message,
+            state, message,
         )
     preserve_skill = explicit and result.host == "hermes"
     if http is not None:
@@ -986,38 +1053,104 @@ def _record_outcomes(
     *,
     background: bool,
     offer_sync: bool = True,
-) -> None:
+) -> list[ConnectOutcome]:
     """Fold the outcomes into the grant's runtime state; the version does not move.
 
     A connected instance that has memory to import waits for sync authorization.
     In an unattended run every failure counts; three in a row move the instance
     to ``manual`` and reset its count, a success resets it as well.
     """
+    outcomes = list(outcomes)
     offered = {instance_key(result.host, result.instance): result for result in results}
-    with _writable_grant_lock(home):
-        grant = load_scan_grant(home)
-        pending = list(grant.pending_sync)
-        failures = dict(grant.failures)
-        manual = list(grant.manual)
-        for outcome in outcomes:
-            if outcome.state in {"complete", "partial"}:
-                failures.pop(outcome.key, None)
-                if offer_sync and outcome.install_id and outcome.install_id not in pending:
-                    if _waits_for_sync(offered.get(outcome.key)):
-                        pending.append(outcome.install_id)
-            elif background and outcome.state in FAILED_OUTCOMES:
-                count = failures.get(outcome.key, 0) + 1
-                if count >= MANUAL_AFTER_FAILURES:
-                    failures.pop(outcome.key, None)
-                    if outcome.key not in manual:
-                        manual.append(outcome.key)
-                else:
-                    failures[outcome.key] = count
-        updated = replace(
-            grant, pending_sync=tuple(pending), failures=failures, manual=tuple(manual)
+    dsh_keys = sorted({
+        outcome.key
+        for outcome in outcomes
+        if outcome.host == "dsh" and outcome.key in offered
+    })
+    if dsh_keys:
+        from jiuwen_memory_entry.local.install import (
+            canonical_instance,
+            dsh_profile_status,
         )
-        if updated != grant:
-            save_scan_grant(home, updated)
+
+    with ExitStack() as locks:
+        locked_dsh = set()
+        unlocked_dsh = set()
+        for key in dsh_keys:
+            try:
+                locks.enter_context(instance_lock(home, key))
+            except ConflictError:
+                unlocked_dsh.add(key)
+                continue
+            locked_dsh.add(key)
+        with _writable_grant_lock(home):
+            grant = load_scan_grant(home)
+            pending = list(grant.pending_sync)
+            failures = dict(grant.failures)
+            manual = list(grant.manual)
+            for outcome in outcomes:
+                offered_result = offered.get(outcome.key)
+                if outcome.host == "dsh":
+                    if offered_result is None or outcome.key not in locked_dsh:
+                        continue
+                    current_dsh = dsh_profile_status(
+                        home,
+                        canonical_instance("dsh", offered_result.instance),
+                        installs=_installs(home),
+                    )
+                    if outcome.state in {"complete", "partial"}:
+                        if (
+                            current_dsh.state != "connected"
+                            or current_dsh.install_id != outcome.install_id
+                        ):
+                            continue
+                    elif background and outcome.state in FAILED_OUTCOMES:
+                        if current_dsh.state in {"connected", "conflict"}:
+                            continue
+                        if current_dsh.state == "installing":
+                            if (
+                                not outcome.install_id
+                                or current_dsh.install_id != outcome.install_id
+                            ):
+                                continue
+                    else:
+                        continue
+                if outcome.state in {"complete", "partial"}:
+                    failures.pop(outcome.key, None)
+                    if offer_sync and outcome.install_id and outcome.install_id not in pending:
+                        if _waits_for_sync(offered.get(outcome.key)):
+                            pending.append(outcome.install_id)
+                elif background and outcome.state in FAILED_OUTCOMES:
+                    count = failures.get(outcome.key, 0) + 1
+                    if count >= MANUAL_AFTER_FAILURES:
+                        failures.pop(outcome.key, None)
+                        if outcome.key not in manual:
+                            manual.append(outcome.key)
+                    else:
+                        failures[outcome.key] = count
+            updated = replace(
+                grant, pending_sync=tuple(pending), failures=failures, manual=tuple(manual)
+            )
+            if updated != grant:
+                save_scan_grant(home, updated)
+    if unlocked_dsh:
+        note = "scan state could not be saved: another operation is updating this client"
+        for index, outcome in enumerate(outcomes):
+            if outcome.host != "dsh" or outcome.key not in unlocked_dsh:
+                continue
+            if outcome.state not in {"complete", "partial", "incomplete", "aborted"}:
+                continue
+            message = f"{outcome.message}; {note}" if outcome.message else note
+            if outcome.state in {"complete", "partial"}:
+                outcomes[index] = replace(
+                    outcome,
+                    state="partial",
+                    issue=outcome.issue or SCAN_RUNTIME_SAVE_FAILED,
+                    message=message,
+                )
+            else:
+                outcomes[index] = replace(outcome, message=message)
+    return outcomes
 
 
 def connect_results(
@@ -1080,7 +1213,9 @@ def connect_results(
                 ConnectOutcome(key, result.host, "", "incomplete", f"{type(exc).__name__}: {exc}")
             )
     try:
-        _record_outcomes(home, results, outcomes, background=background, offer_sync=http is None)
+        outcomes = _record_outcomes(
+            home, results, outcomes, background=background, offer_sync=http is None
+        )
     except Exception as exc:  # noqa: BLE001 - the host connections already succeeded
         note = f"scan state could not be saved: {type(exc).__name__}: {exc}"
         for index, outcome in enumerate(outcomes):
@@ -1121,9 +1256,10 @@ def instance_lock(home: MemoryHome, key: str):
 
 def _dismiss(home: MemoryHome, keys: Iterable[str]) -> None:
     """Remember instance keys as ignored; keys already ignored change nothing."""
+    normalized = tuple(dict.fromkeys(_canonical_decision_key(key) for key in keys))
     with _writable_grant_lock(home):
         grant = load_scan_grant(home)
-        added = tuple(key for key in keys if key not in grant.dismissed)
+        added = tuple(key for key in normalized if key not in grant.dismissed)
         if added:
             save_scan_grant(
                 home,
@@ -1224,28 +1360,30 @@ def include_instance(
     dismissal cannot bypass manual confirmation. Unknown keys change nothing
     and return ``False``.
     """
-    with _writable_grant_lock(home):
-        grant = load_scan_grant(home)
-        ignored = key in grant.dismissed or key in grant.manual
-        ambiguous, disconnected_ok = _key_disconnect_state(_installs(home), key)
-        if ambiguous or (not ignored and not disconnected_ok):
-            return False
-        included = grant.included if key in grant.included else (*grant.included, key)
-        if not ignored and included == grant.included:
-            return True
-        save_scan_grant(
-            home,
-            change_scan_grant(
-                grant,
-                **_cleared_ignore_fields(
+    key = _canonical_decision_key(key)
+    with instance_lock(home, key):
+        with _writable_grant_lock(home):
+            grant = load_scan_grant(home)
+            ignored = key in grant.dismissed or key in grant.manual
+            ambiguous, disconnected_ok = _key_disconnect_state(_installs(home), key)
+            if ambiguous or (not ignored and not disconnected_ok):
+                return False
+            included = grant.included if key in grant.included else (*grant.included, key)
+            if not ignored and included == grant.included:
+                return True
+            save_scan_grant(
+                home,
+                change_scan_grant(
                     grant,
-                    dismissed_keys=(key,),
-                    manual_keys=(key,),
-                    include_keys=(key,),
+                    **_cleared_ignore_fields(
+                        grant,
+                        dismissed_keys=(key,),
+                        manual_keys=(key,),
+                        include_keys=(key,),
+                    ),
                 ),
-            ),
-        )
-        return True
+            )
+            return True
 
 
 def restore_after_connect(
