@@ -1480,9 +1480,7 @@ def test_sync_grant_stops_the_pending_sync_reminder(tmp_path, monkeypatch, capsy
     assert SyncGrant.from_dict(stored).roots == (str(source.resolve()),)
 
 
-def _codex_sync_install(tmp_path):
-    """一个已授权 sync 的 Codex 安装，作为 `sync run` 的端到端前提。"""
-    home = _initialized(tmp_path)
+def _connect_codex(home, tmp_path):
     install_id = "codex-1"
     source = tmp_path / "codex" / "memories"
     source.mkdir(parents=True)
@@ -1499,6 +1497,13 @@ def _codex_sync_install(tmp_path):
         ),
     )
     (home.installs_dir / install_id / "token").write_text("token\n", encoding="utf-8")
+    return install_id, source
+
+
+def _codex_sync_install(tmp_path):
+    """一个已授权 sync 的 Codex 安装，作为 `sync run` 的端到端前提。"""
+    home = _initialized(tmp_path)
+    install_id, source = _connect_codex(home, tmp_path)
     install_module.set_sync_grant(
         home, install_id, new_grant([str(source)], types={"fact"}, target_space="default"),
     )
@@ -1619,3 +1624,64 @@ def test_sync_timeout_is_not_automatically_retried(tmp_path, monkeypatch, capsys
     assert "timed out after 120s" in error
     assert "sync status" in error and "may still be running" in error
     assert "unreachable" not in error
+
+
+def test_scan_distinguishes_connection_from_unconfirmed_import(tmp_path, monkeypatch, capsys):
+    home = _initialized(tmp_path)
+    result = _codex(tmp_path)
+    key = instance_key("codex", result.instance)
+    _probe(monkeypatch, result)
+
+    def connect(scan_home, chosen, **kwargs):
+        assert chosen == [result]
+        install_id, _ = _connect_codex(scan_home, tmp_path)
+        return [_connected(key, install_id)]
+
+    monkeypatch.setattr(scan_module, "connect_results", connect)
+    monkeypatch.setattr(cli, "live_discovery", lambda _home: argparse.Namespace(port=0))
+    monkeypatch.setattr(cli.ServiceClient, "egress", lambda client: [])
+    _terminal(monkeypatch, ["", "y", "y", "y"])
+
+    def post(_client, path, payload, *, timeout=None):
+        assert path == "/local/sync"
+        plan_id = "p" if payload.get("dry_run") else ""
+        return 200, {"plan_id": plan_id, "added": 1, "failed": [], "unconfirmed": 1}
+
+    monkeypatch.setattr(cli.ServiceClient, "post", post)
+    assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 1
+    captured = capsys.readouterr()
+    assert "codex-1 connected and sync authorized" in captured.err
+    assert "1 added, 0 updated, 1 unconfirmed" in captured.err
+    assert "sync status" in captured.err and "sync recheck" in captured.err
+
+
+@pytest.mark.parametrize("remaining", [0, 1])
+def test_sync_applies_eligible_items_and_checks_final_unconfirmed_count(
+    tmp_path, monkeypatch, capsys, remaining,
+):
+    home, install_id = _codex_sync_install(tmp_path)
+    calls = []
+
+    def post(_client, path, payload, *, timeout=None):
+        assert path == "/local/sync"
+        calls.append(payload)
+        if payload["dry_run"]:
+            return 200, {"plan_id": "p", "added": 1, "failed": [], "unconfirmed": 1}
+        assert payload["plan_id"] == "p"
+        return 200, {"plan_id": "", "added": 1, "failed": [], "unconfirmed": remaining}
+
+    monkeypatch.setattr(cli, "live_discovery", lambda _home: argparse.Namespace(port=0))
+    monkeypatch.setattr(cli.ServiceClient, "post", post)
+    argv = ["sync", "run", "codex", "--install", install_id, "--home", str(home.root)]
+    assert cli.main([*argv, "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["unconfirmed"] == 1
+    assert cli.main([*argv, "--yes"]) == remaining
+    assert [call["dry_run"] for call in calls] == [True, True, False]
+    captured = capsys.readouterr()
+    assert "connected and sync authorized" not in captured.err
+    for command in ("status", "recheck"):
+        hint = f'jiuwen-memory sync {command} codex --install {install_id} --home "{home.root}"'
+        assert (hint in captured.err) is bool(remaining)
+    preview, applied = map(json.loads, captured.out.splitlines())
+    assert preview["unconfirmed"] == 1
+    assert applied["added"] == 1 and applied["unconfirmed"] == remaining

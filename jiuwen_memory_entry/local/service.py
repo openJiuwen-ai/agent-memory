@@ -956,6 +956,7 @@ class _LocalHttpServer(HttpServer):
                         ),
                         receipt_epoch=self._service.api.receipt_epoch,
                         grant_check=self._service.sync_grant_check(install, grant),
+                        isolate_unconfirmed=True,
                     )
                     reader = reader_factory()
                     if not hasattr(reader, "scan"):
@@ -1093,6 +1094,7 @@ class _LocalHttpServer(HttpServer):
                         lock_path=self._service.sync_lock_path(install.install_id),
                         receipt_epoch=self._service.api.receipt_epoch,
                         grant_check=self._service.sync_grant_check(install, grant),
+                        isolate_unconfirmed=True,
                     )
                     report = engine.recover_space(
                         security,
@@ -1155,13 +1157,6 @@ class _LocalHttpServer(HttpServer):
                             current_keys = set(report.writes)
                 try:
                     space = grant.target_space if grant is not None else ""
-                    ops = []
-                    for op in ledger.unconfirmed_ops(space) if space else []:
-                        if any(
-                            source.install_id == install.install_id
-                            for source in ledger.sources_by_op(op)
-                        ):
-                            ops.append(op)
                     prefix = f"{grant.grant_id}|{space}|" if grant is not None else ""
                     pending = [
                         row
@@ -1172,6 +1167,12 @@ class _LocalHttpServer(HttpServer):
                         source for source in ledger.sources_for_install(install.install_id)
                         if source.target_space == space
                     ]
+                    # Only disclose the presence of other installations' operations.
+                    ops = ledger.unconfirmed_ops(space) if space else []
+                    own_ops = {}
+                    for source in sources:
+                        if source.needs_confirmation:
+                            own_ops.setdefault(source.op_id, []).append(source)
                     unconfirmed = [
                         {
                             "op": op,
@@ -1184,10 +1185,11 @@ class _LocalHttpServer(HttpServer):
                                     "refs": source.refs,
                                     "pending_refs": source.pending_refs,
                                 }
-                                for source in ledger.sources_by_op(op)
+                                for source in own_ops.get(op, ())
                             ],
                         }
                         for op in ops
+                        if op in own_ops
                     ]
                 finally:
                     ledger.close()
@@ -1206,6 +1208,7 @@ class _LocalHttpServer(HttpServer):
                     {
                         "grant": install.sync or {},
                         "unconfirmed": unconfirmed,
+                        "other_install_unconfirmed": any(op not in own_ops for op in ops),
                         "pending_cleanups": len(pending),
                         "retained": sorted({row.unit_id for row in pending}),
                         "missing_from_source": [
@@ -1423,6 +1426,16 @@ class _LocalHttpServer(HttpServer):
                             and fresh_grant.target_space == grant.target_space
                         )
 
+                    def unconfirmed_conflict() -> None:
+                        handler.send(
+                            409,
+                            {
+                                "error": "unconfirmed sync operation requires recovery",
+                                "conflict": True,
+                            },
+                            request_id=request_id,
+                        )
+
                     if action == "delete":
                         with file_lock(
                             self._service.sync_lock_path(install.install_id),
@@ -1446,6 +1459,10 @@ class _LocalHttpServer(HttpServer):
                                     str(item_id),
                                     grant.target_space,
                                 )
+                                # Forgetting the source would let a later scan repeat the write.
+                                if source is not None and source.needs_confirmation:
+                                    unconfirmed_conflict()
+                                    return
                                 unit_ids = list(row.unit_ids) if row else []
                                 if source is not None:
                                     unit_ids.extend(source.refs)
@@ -1498,6 +1515,7 @@ class _LocalHttpServer(HttpServer):
                         lock_path=self._service.sync_lock_path(install.install_id),
                         receipt_epoch=self._service.api.receipt_epoch,
                         grant_check=lambda _grant: current_grant(),
+                        isolate_unconfirmed=True,
                     )
                     with file_lock(
                         self._service.sync_lock_path(install.install_id),
@@ -1521,6 +1539,9 @@ class _LocalHttpServer(HttpServer):
                             install_lock=False,
                             source_lock_path=self._service.sync_source_lock_path(install),
                         )
+                    if report.total_unconfirmed:
+                        unconfirmed_conflict()
+                        return
                     if report.failed or report.truncated:
                         reason = (
                             report.failed[0][1]

@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-12-16 |
+| 日期 | 2026-12-17 |
 | 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
 | 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
 | 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 9 项。完整真机矩阵见「验证」 |
@@ -606,7 +606,10 @@ jiuwen-memory sync revoke <宿主> [--install ID]
 - **扩大目录、加入会话、更换目标空间都要重新授权**（授权版本加一）；定期同步只在当前授权范围内执行，不能自行扩大。
 - **在途操作与授权版本绑定**：
   - dry-run 产出的同步计划记录 `{安装, 授权版本, 目标空间}`，并**冻结用户看到的内容**：将新增、更新、替换的条目标识与源内容摘要，以及将删除（`--mirror-deletes`）的条目集合。确认写入时这三项必须与当前授权一致，否则要求重新 dry-run；
-  - **执行前重算并比较**：执行时重新扫描，与冻结计划逐项比较条目标识、摘要和删除集合。有实质变化（要写入的条目内容变了、出现计划外的新条目，或删除集合不同）就停止执行，重新展示差异并确认；删除只针对用户确认过、且本次重算仍然成立的条目，新出现的删除候选必须再次确认；
+  - **执行前重算并比较**：执行时重新扫描，与冻结计划逐项比较条目标识、摘要和删除候选。写入内容或范围变化、删除候选变化、无法复核原有删除候选时，停止执行并要求重新预览。
+  - 如果预览时已批准的来源在执行前出现未确认写入，仍用本次扫描的正文按预览规则计算摘要。来源标识与摘要均匹配时，只跳过该来源，继续其余已批准写入。账本中的旧摘要不能证明当前正文未变，也不能只按跳过条数放宽计划比较，否则可能掩盖来源消失或正文变化。
+  - 如果预览后同一空间出现未确认操作，完整扫描仍须核对原计划中的删除候选。候选和写入均未变化时，继续已确认的写入，保留待删输出及其引用。暂缓的候选只用于核对，不能据此执行删除。恢复后若出现预览中没有的删除，必须重新确认。
+  - 回执核对可能让原先跳过的来源变得可写，也可能解除镜像删除限制。涉及这些情况时，在空间锁内复核实际待写和待删范围。已确认写入且内容相同的条目无需重复导入，新增的写入或删除必须重新预览。
   - 执行时在**开始读取前**和**每次提交前**核对授权版本；版本变化（撤销、扩大、换空间）后，尚未提交的批次全部停止，已提交的保留并如实报告；
   - 定期同步也在服务内部先做 dry-run 再提交计划，只是不向用户弹确认；提交前仍核对授权版本，撤权后不再提交。Hermes 镜像写入不经 dry-run，按授权单中已授权的策略独立执行，提交前同样核对授权版本。定期同步只有在授权时明确开启了镜像删除，才执行判删。
 - `sync revoke`：撤销授权（授权版本加一）并停止定期同步；已导入的记忆默认保留。
@@ -748,8 +751,10 @@ jiuwen-memory sync revoke <宿主> [--install ID]
 
 **未确认操作的处理**
 
-- **推迟的清理持久保存**：每个被推迟的删除写入"待清理项"表——单元 ID、所属来源记录、原本的清理原因（替换 / 判删 / 撤权 / 部分产物 / 丢弃）、阻塞它的操作 ID。"只解除关联、单元保留"的输出在输出记录上标为"已保留"并写明原因。两者都能随时查回，阻塞解除后据此继续，不依赖重新扫描。
-- `sync status` 列出：每个 `unconfirmed` 操作（来源、空间、发生时间、已发现的本批产物）、被它阻塞的空间与待清理项数量，以及"已保留"的单元。
+- **按来源隔离写入，按空间保护删除**（#468）。CLI 同步与 Portal 导入采用同一规则。某一轮会话写入结果未知时，跳过这轮，继续导入其他轮次和其他宿主的记忆。整批停止会让无关记忆无法导入，直接重试又可能重复写入。不同来源可能复用同一输出，因此空间内仍有未确认操作时，任何安装都不能据此删除输出。
+- **推迟的清理持久保存**。已解除引用但尚不能删除的输出保留为待清理项，记录单元 ID、所属来源、清理原因和已知的阻塞操作 ID。阻塞解除后可据此继续清理。决定长期保留的输出另行标记并记录原因。
+- **只报告实际推迟的清理**。当前授权已有待清理项，或开启镜像删除且完整扫描发现源条目缺失、有输出可清理时，才报告清理推迟。镜像判删受阻时保留引用，下次扫描重新判定。仅有其他安装的未确认操作不能让正常导入显示为读取截断。
+- `sync status` 提供本安装的未确认操作、待清理数量和保留的输出。对同一空间的其他安装，只提示是否存在未确认操作，避免泄露其来源和操作细节。报告字段及退出码见 [S09](../../specs/S09-plugin-development.md)。
 - `sync recheck`：重新执行空间级恢复的核对（例如后端恢复后，回执或权威查询变得可用）。能确认的操作按正常规则完成，阻塞随之解除。
 - 仍无法确认时，用户用 `sync resolve` 对单个操作做安全的人工收尾，三种动作：
 
@@ -1026,7 +1031,8 @@ D15 当前实现与设计核对结果：
 - 已有 `SyncGrant` / `SourceAccess`、稳定 `ItemId`、按“来源根 × 类型”的 `ScanResult` 和四家读取器的 `scan()`；`/local/sync` 只走 `run_scan`，旧 `discover/read` 与 `SyncEngine.run/_run` 已删除。读取器扫描路径经 `SourceAccess`，不直接 `open()` / `sqlite3.connect()`。
 - 写入已有 `sync_source` 的 `writing/retryable → ok/unconfirmed/cleanup_pending` 记录、`sync_output` 输出归属与 `operation_id` 回执探测；空间锁、`recover_source`/`recover_space`、`resolve adopt|abandon|discard`、`sync revoke --delete`、Hermes mirror delete、`sync status` 与 `sync/plan.py` 的冻结计划比较已落地。
 - `sync status` 以只读重扫给出 `missing_from_source` / `new_in_source`；替换写入产生的旧输出登记为待清理项；`/local/sync` 接受 dry-run 生成的 `plan_id`，执行前重新扫描并比对计划，计划与授权/空间不一致时拒绝。
-- `tests/integration/jiuwen_memory_entry/local/test_sync_endpoints.py` 用真实本机服务验证镜像同步忽略注入上下文，以及冻结计划拒绝已变化的来源。
+- `tests/integration/jiuwen_memory_entry/local/test_sync_endpoints.py` 用真实本机服务验证镜像同步忽略注入上下文、冻结计划拒绝已变化的来源。#468 增加临时 Hermes 文件和 DSH 压缩会话，通过 CLI 验证同空间跨安装同步、同安装逐条隔离、读回与恢复。预览后其他安装出现未确认操作时，验证正常写入可读回、旧输出仍在，解除暂缓后可重新预览删除。
+- 同一安装预览两条事实后，其中一条变为未确认，执行原计划仅写入并读回另一条，保留未确认记录。同步引擎测试覆盖完整计划和仅含待写条目的计划，验证受阻条目或其他条目正文变化、来源消失及新增操作仍会阻止执行。
 - `sync/test_space_recovery.py` 另外覆盖回执丢失恢复、部分写入置未确认、替换收尾待清理、索引不可见、删除失败、共享输出去重引用和账本重开后的待清理恢复。
 - `add` 与账本仍非同事务，回执仍是进程内回执、尚未持久化；每次同步会加载当前授权单，但没有把来源记录里的 `grant_version` 与当前版本逐条比对。`run_scan` 已按完整范围判删并在发现未确认操作时推迟删除，`revoke` 也在清理前先恢复空间，但 `resolve`/恢复之间的统一锁外清理边界仍需补测，真机 Hermes / WorkBuddy 同步矩阵仍未执行。
 - 内核已补 `DeleteSelector.expected_digests`、`supports_conditional_delete()`、不支持后端的拒绝和本地匹配单测；普通 `add` 已接受 `operation_id` 并提供进程内回执/重放，但回执尚未持久化到写入事务；创建期 `sync_*` 字段在更新、batch_update 和去重合并中已保护。
@@ -1187,6 +1193,7 @@ D15 当前实现与设计核对结果：
 - WorkBuddy 的画像缓存同时包含可见正文和原始账户数据。按文件名区分画像授权，在 Markdown 切分和计算摘要前仅提取 `Memory Block` 正文，避免把更新时间、版本号和 JSON 备份写成记忆。空画像、空白模板不产生新条目，仅刷新缓存时间或版本不应触发重导。旧版导入的缓存碎片不做批量清理，手动导入继续保留缺席来源。
 - 导入的记忆带 `source_app`、来源根与稳定条目标识，其他已连接 Agent 可在目标空间召回；原作者只作为声称作者保存。
 - 单条写入失败不影响其他条目；只有确认未产生写入的失败在下次同步自动重试，结果未知的失败进入恢复规则或 `unconfirmed`，不自动重写。
+- 同空间内留有 DSH 旧会话的未确认写入时，Hermes 可正常同步事实。DSH 再次同步跳过该轮并写入其余轮次，命令行报告未确认数量并以非零状态退出。再次预览无重复新增，其他安装看不到该轮的操作详情。镜像写入和删除均不得覆盖或移除尚未确认的来源。
 - 复用既有单元：先经 MCP 手工写入一条记忆，再导入相同内容（内核去重复用了该单元），之后撤销导入并选择删除，原记忆仍可读；`--mirror-deletes` 判删、替换清理与崩溃恢复对它同样只解除关联。
 - 共享输出的并发：B 停在"已复用单元 U、尚未登记引用"，同时让 A 解除 U 的最后一个已登记引用并清理；B 登记完成后，U 仍可读，引用数为 1。
 - 替换回执恢复：`USER.md` 从 A 改成 B，在拿到内核回执、尚未写本地账本处中断；重启后按回执登记 B 并进入 `cleanup_pending`，A 按统一删除条件清理，最终只剩 B。
