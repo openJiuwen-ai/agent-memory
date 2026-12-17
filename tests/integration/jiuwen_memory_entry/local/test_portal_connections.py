@@ -73,11 +73,17 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(autouse=True)
-def isolated_agent_path(tmp_path, monkeypatch):
+def isolated_agent_path(tmp_path, monkeypatch, request):
     # Parent, resident service and scan worker all use the same temporary launchers.
     monkeypatch.setenv("PATH", str(tmp_path))
     prefix = f"JiuwenMemoryTest-{uuid4()}"
     monkeypatch.setenv("JIUWEN_TEST_INSTALL_PREFIX", prefix)
+    if request.node.name == (
+        "test_dsh_portal_profiles_are_not_reinstalled_by_default_cli_connect"
+    ):
+        # This compatibility test exercises both DSH profiles; make the CLI
+        # installation evidence explicit so the web profile is connectable.
+        agent_launcher(tmp_path, "dsh")
     yield
     if os.name == "nt":
         import winreg
