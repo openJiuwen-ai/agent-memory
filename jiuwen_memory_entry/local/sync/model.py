@@ -79,6 +79,7 @@ class SyncReport:
     deleted_in_source: list[str] = field(default_factory=list)
     failed: list[tuple[str, str]] = field(default_factory=list)
     truncated: list[str] = field(default_factory=list)
+    truncated_sources: set[str] = field(default_factory=set)
     unrecognized: bool = False
     writes: dict[str, str] = field(default_factory=dict)
     deletes: set[str] = field(default_factory=set)
@@ -101,6 +102,11 @@ class SyncReport:
     def total_unconfirmed(self) -> int:
         """Count both newly uncertain writes and sources skipped before writing."""
         return self.unconfirmed + self.blocked
+
+    def record_source_truncations(self, sources) -> None:
+        items = tuple(sources)
+        self.truncated.extend(items)
+        self.truncated_sources.update(items)
 
     def as_dict(self) -> dict:
         return {

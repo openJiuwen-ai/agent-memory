@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 _PLAN_TTL = 600
 _MAX_PLANS = 32
 _MAX_QUEUED = 20
+_TRUNCATED_SOURCES_KEY = "_truncated_sources"
 _SOURCE_CHANGED = "Agent import source changed; reopen import options"
 _SOURCE_KEY = re.compile(r"[a-f0-9]{64}")
 _PLAN_ID = re.compile(r"[a-f0-9]{32}")
@@ -74,6 +75,7 @@ class _Preview:
     replacements: frozenset[str]
     summary: dict
     egress: list[dict]
+    truncated_sources: frozenset[str]
     retry_writes: dict[str, str] | None = None
     reextract: str | None = None
     prior_grant: SyncGrant | None = None
@@ -566,7 +568,7 @@ class PortalAgentImports:
             grant = change_grant(current, roots=roots, types=types)
         else:
             grant = current
-        report = self._run(
+        report, _ = self._run(
             install, grant, security, expected_grant=current,
             retry_writes=retry_writes, reextract=reextract,
         )
@@ -589,6 +591,7 @@ class PortalAgentImports:
                 self._plans.pop(next(iter(self._plans)))
             self._plans[plan.plan_id] = _Preview(
                 plan, grant, frozenset(report.replacements), summary, egress,
+                frozenset(report.truncated_sources),
                 retry_writes=retry_writes, reextract=reextract,
                 prior_grant=current,
             )
@@ -686,6 +689,18 @@ class PortalAgentImports:
         retry_writes=None, reextract=None,
     ):
         reading = plan is None
+        stopped_by_close = False
+
+        def grant_check(_current):
+            nonlocal stopped_by_close
+            if self._closed:
+                stopped_by_close = True
+                return False
+            return (
+                self._load_grant(install.install_id) == expected_grant
+                and self._authorize(security, "read" if reading else "write")
+            )
+
         with ExitStack() as stack:
             target_install_id = self._http.target_install_id
             if not reading and target_install_id:
@@ -702,17 +717,13 @@ class PortalAgentImports:
                     retry_writes=retry_writes, reextract=reextract,
                     lock_path=(None if reading else
                                self._db.parent / f"{install.install_id}.lock"),
-                    grant_check=lambda _current: (
-                        not self._closed
-                        and self._load_grant(install.install_id) == expected_grant
-                        and self._authorize(security, "read" if reading else "write")
-                    ),
+                    grant_check=grant_check,
                 )
                 manual_grant = replace(
                     grant, mirror_deletes=False,
                     types=frozenset({"session_turn"}) if reextract is not None else grant.types,
                 )
-                return engine.run_scan(
+                report = engine.run_scan(
                     security, install, READERS[install.host](),
                     SourceAccess(manual_grant, skip_truncated=True),
                     manual_grant, dry_run=reading, plan=plan,
@@ -720,6 +731,7 @@ class PortalAgentImports:
                         None if reading else source_sync_lock_path(self._home, install.install_id)
                     ),
                 )
+                return report, stopped_by_close
 
     def _execute_queued(self, install, preview, security):
         job_id = preview.plan.plan_id
@@ -765,11 +777,14 @@ class PortalAgentImports:
                 return
             if preview.egress != self._egress(security):
                 raise PlanChanged("import data destinations changed")
-            report = self._run(
+            report, stopped_by_close = self._run(
                 install, preview.grant, security,
                 expected_grant=preview.grant, plan=preview.plan,
                 retry_writes=preview.retry_writes, reextract=preview.reextract,
             )
+            if stopped_by_close:
+                self._finish_stopped_job(job_id, report)
+                return
             needs_review = report.failed or report.total_unconfirmed
             state = "partial" if needs_review else "complete"
             summary = self._finish_job(job_id, state, report)
@@ -798,6 +813,7 @@ class PortalAgentImports:
         summary = {
             **preview.summary, "added": 0, "updated": 0, "unprocessed": len(manifest),
             "egress_fingerprint": _fingerprint(preview.egress),
+            _TRUNCATED_SOURCES_KEY: sorted(preview.truncated_sources),
         }
         with closing(self._open_db()) as db, db:
             db.execute(_JOBS_TABLE)
@@ -860,6 +876,11 @@ class PortalAgentImports:
             if updated.rowcount != 1:
                 raise ConflictError(message="Agent import job is no longer queued")
 
+    def _finish_stopped_job(self, job_id, report):
+        with closing(self._open_db()) as db, db:
+            row = db.execute("SELECT * FROM portal_import_job WHERE id=?", (job_id,)).fetchone()
+            return self._save_stopped_result(db, row, report)
+
     @staticmethod
     def _save_result(db, row, state, report=None):
         stored = json.loads(row["summary"])
@@ -879,6 +900,26 @@ class PortalAgentImports:
         db.execute(
             "UPDATE portal_import_job SET state=?, summary=? WHERE id=?",
             (state, json.dumps(summary), row["id"]),
+        )
+        return summary
+
+    @staticmethod
+    def _save_stopped_result(db, row, report):
+        stored = json.loads(row["summary"])
+        truncated_sources = (
+            set(stored.get(_TRUNCATED_SOURCES_KEY, ())) | set(report.truncated_sources)
+        )
+        summary = {
+            **stored,
+            _TRUNCATED_SOURCES_KEY: sorted(truncated_sources),
+            "truncated": len(truncated_sources),
+        }
+        counts = _progress(db, row, row["target"], row["install_id"])
+        counts["unconfirmed"] += max(stored["unconfirmed"], report.blocked)
+        summary.update(counts)
+        db.execute(
+            "UPDATE portal_import_job SET state=?, summary=? WHERE id=?",
+            ("interrupted", json.dumps(summary), row["id"]),
         )
         return summary
 
@@ -904,6 +945,7 @@ def _jobs_exist(db):
 def _job_result(db, row):
     summary = json.loads(row["summary"])
     summary.pop("egress_fingerprint", None)
+    summary.pop(_TRUNCATED_SOURCES_KEY, None)
     if row["state"] == "running":
         counts = _progress(db, row, row["target"], row["install_id"], running=True)
         counts["unconfirmed"] += summary["unconfirmed"]

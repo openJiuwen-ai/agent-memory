@@ -96,6 +96,7 @@ class ImportScenario:
         self.engine_options = {}
         self.apply_error = None
         self.apply_report = SyncReport()
+        self.apply_scan = None
         self.target.prepare_home(self.home)
         self.register_token(self.install.install_id)
         monkeypatch.setattr(
@@ -155,6 +156,8 @@ class ImportScenario:
             self.engine_options["source_lock_path"] = source_lock_path
             if self.apply_error is not None:
                 raise self.apply_error
+            if self.apply_scan is not None:
+                return self.apply_scan(grant)
             return self.apply_report
         self.scans.append((grant, retry_writes))
         pending = retry_writes
@@ -1172,6 +1175,166 @@ def test_import_restart_distinguishes_completed_failed_unconfirmed_and_unprocess
         with closing(SyncLedger(scenario.ledger_path)) as ledger:
             ledger.upsert(install_id, keys["c"], ["later-unit"], "c", time.time())
         assert scenario.request(resumed, "status", job_id=plan_id)["job"] == job
+
+
+def test_service_shutdown_keeps_only_confirmed_retryable_failures(scenario):
+    install_id = scenario.source_key
+    scenario.item_ids = (
+        "fact|memory|done",
+        "fact|memory|failed",
+        "fact|memory|writing",
+        "fact|memory|unstarted",
+    )
+
+    with scenario.endpoint() as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        assert preview["truncated"] == 0
+        grant, _ = scenario.scans[-1]
+        keys = {
+            name: scenario.key(grant, f"fact|memory|{name}")
+            for name in ("done", "failed", "writing", "unstarted")
+        }
+
+        def stop_after_progress(current_grant):
+            now = time.time()
+            with closing(SyncLedger(scenario.ledger_path)) as ledger:
+                ledger.upsert(install_id, keys["done"], ["done-unit"], "done", now)
+                for name, state in (("failed", "retryable"), ("writing", "writing")):
+                    ledger.put_source(SourceRow(
+                        install_id, scenario.root, f"fact|memory|{name}",
+                        current_grant.target_space, name, op_id=name,
+                        grant_id=current_grant.grant_id,
+                        grant_version=current_grant.version,
+                        state=state, last_seen=now,
+                    ))
+            imports.prepare_close()
+            assert scenario.engine_options["grant_check"](current_grant) is False
+            return SyncReport(
+                added=1,
+                failed=[("", "SyncAuthorizationChanged")],
+                truncated=["source exceeds read limit", "sync authorization changed"],
+                truncated_sources={"source exceeds read limit"},
+            )
+
+        scenario.apply_scan = stop_after_progress
+        scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        scenario.workers.pop(0)()
+        job = scenario.request(imports, "status", job_id=preview["plan_id"])["job"]
+
+        assert job["state"] == "interrupted"
+        assert (job["added"], job["failed"], job["unconfirmed"], job["unprocessed"]) == (
+            1, 1, 1, 1,
+        )
+        assert (job["processed"], job["truncated"], job["retryable"]) == (3, 1, 1)
+
+    scenario.apply_scan = None
+    with scenario.endpoint() as resumed:
+        retry = scenario.preview(resumed, retry_job_id=preview["plan_id"])
+        assert retry["added"] == 1
+        assert scenario.scans[-1][1] == {keys["failed"]: "failed"}
+
+
+def test_service_shutdown_does_not_count_report_only_failure(scenario):
+    scenario.item_ids = ("fact|memory|unstarted",)
+
+    with scenario.endpoint() as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        assert preview["truncated"] == 0
+        grant, _ = scenario.scans[-1]
+        key = scenario.key(grant, "fact|memory|unstarted")
+
+        def stop_with_unrecorded_failure(_current_grant):
+            imports.prepare_close()
+            assert scenario.engine_options["grant_check"](grant) is False
+            return SyncReport(
+                failed=[(key, "TimeoutError"), ("", "SyncAuthorizationChanged")],
+                truncated=["source exceeds read limit", "sync authorization changed"],
+                truncated_sources={"source exceeds read limit"},
+            )
+
+        scenario.apply_scan = stop_with_unrecorded_failure
+        scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        scenario.workers.pop(0)()
+        job = scenario.request(imports, "status", job_id=preview["plan_id"])["job"]
+
+        assert job["state"] == "interrupted"
+        assert (job["failed"], job["retryable"], job["processed"]) == (0, 0, 0)
+        assert (job["unprocessed"], job["truncated"]) == (1, 1)
+
+
+@pytest.mark.parametrize("report_blocked", [0, 1])
+def test_service_shutdown_preserves_preview_blocked_without_double_counting(
+    scenario, report_blocked,
+):
+    scenario.item_ids = ("fact|memory|unstarted",)
+    scenario.preview_counts = {"blocked": 1}
+
+    with scenario.endpoint() as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        assert preview["unconfirmed"] == 1
+        grant, _ = scenario.scans[-1]
+
+        def stop_with_unconfirmed(_current_grant):
+            imports.prepare_close()
+            assert scenario.engine_options["grant_check"](grant) is False
+            return SyncReport(blocked=report_blocked)
+
+        scenario.apply_scan = stop_with_unconfirmed
+        scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        scenario.workers.pop(0)()
+        job = scenario.request(imports, "status", job_id=preview["plan_id"])["job"]
+
+        assert job["state"] == "interrupted"
+        assert job["unconfirmed"] == 1
+
+
+@pytest.mark.parametrize(
+    ("preview_sources", "execution_sources", "expected"),
+    [
+        ((), (), 0),
+        (("source-a",), (), 1),
+        (("source-a",), ("source-a",), 1),
+        (("source-a",), ("source-b",), 2),
+        (("source-a", "source-b"), ("source-b", "source-c"), 3),
+    ],
+    ids=[
+        "neither",
+        "preview-only",
+        "same-source",
+        "different-source",
+        "overlap",
+    ],
+)
+def test_service_shutdown_preserves_preview_truncation_without_double_counting(
+    scenario, preview_sources, execution_sources, expected,
+):
+    scenario.item_ids = ("fact|memory|unstarted",)
+    scenario.preview_counts = {
+        "truncated": list(preview_sources),
+        "truncated_sources": set(preview_sources),
+    }
+
+    with scenario.endpoint() as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        assert preview["truncated"] == len(set(preview_sources))
+        grant, _ = scenario.scans[-1]
+
+        def stop_with_truncation(_current_grant):
+            imports.prepare_close()
+            assert scenario.engine_options["grant_check"](grant) is False
+            return SyncReport(
+                truncated=[*execution_sources, "sync authorization changed"],
+                truncated_sources=set(execution_sources),
+            )
+
+        scenario.apply_scan = stop_with_truncation
+        scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        scenario.workers.pop(0)()
+        job = scenario.request(imports, "status", job_id=preview["plan_id"])["job"]
+
+        assert job["state"] == "interrupted"
+        assert job["truncated"] == expected
+        assert "_truncated_sources" not in job
 
 
 def test_retry_preview_is_limited_to_safe_failures_from_that_batch(scenario):

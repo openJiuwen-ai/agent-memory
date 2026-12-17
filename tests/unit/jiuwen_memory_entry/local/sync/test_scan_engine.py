@@ -491,6 +491,39 @@ def test_scan_defers_delete_when_another_op_is_unconfirmed(tmp_path):
     ledger.close()
 
 
+@pytest.mark.parametrize("outcome", ["error", "authorization", "unconfirmed"])
+def test_scan_keeps_source_truncation_when_recovery_returns_early(
+    tmp_path, monkeypatch, outcome,
+):
+    grant = new_grant([str(tmp_path)], types={"fact"}, target_space="init")
+    access = SimpleNamespace(truncated=["file exceeds 2 MiB"])
+
+    def recover_space(*_args, **_kwargs):
+        if outcome == "error":
+            raise RuntimeError("recovery failed")
+        return SimpleNamespace(
+            authorization_changed=outcome == "authorization",
+            unconfirmed=["pending"] if outcome == "unconfirmed" else [],
+        )
+
+    with closing(SyncLedger(tmp_path / "l.db")) as ledger:
+        engine = SyncEngine(API(), ledger)
+        monkeypatch.setattr(engine, "recover_space", recover_space)
+        report = engine.run_scan(
+            None, _install(), Reader(ScanResult()), access, grant,
+        )
+
+    assert "file exceeds 2 MiB" in report.truncated
+    assert report.truncated_sources == {"file exceeds 2 MiB"}
+    if outcome == "error":
+        assert report.failed == [("", "recovery: RuntimeError")]
+    elif outcome == "authorization":
+        assert report.failed == [("", "SyncAuthorizationChanged")]
+    else:
+        assert report.unconfirmed == 1
+        assert "sync deferred: unconfirmed operation requires recovery" in report.truncated
+
+
 @pytest.mark.parametrize("failure", [
     LLMTimeoutError("extract timeout", during_extraction=True),
     LLMServiceError(429, during_extraction=True),
