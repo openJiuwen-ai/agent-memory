@@ -72,6 +72,51 @@ from tests.integration.portal.test_document_portal import (
 pytestmark = pytest.mark.integration
 
 
+@pytest.fixture(autouse=True)
+def isolated_agent_path(tmp_path, monkeypatch):
+    # Parent, resident service and scan worker all use the same temporary launchers.
+    monkeypatch.setenv("PATH", str(tmp_path))
+    prefix = f"JiuwenMemoryTest-{uuid4()}"
+    monkeypatch.setenv("JIUWEN_TEST_INSTALL_PREFIX", prefix)
+    yield
+    if os.name == "nt":
+        import winreg
+
+        for host in ("dsh", "workbuddy", "codebuddy"):
+            key = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{prefix}-{host}"
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+            except FileNotFoundError:
+                pass
+
+
+def agent_launcher(tmp_path, host):
+    launcher = tmp_path / (f"{host}.cmd" if os.name == "nt" else host)
+    launcher.write_text(
+        "@echo off\nexit /b 0\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o700)
+    products = {"dsh": "DeepSeek Harness", "workbuddy": "WorkBuddy", "codebuddy": "CodeBuddy"}
+    if os.name == "nt" and host in products:
+        import winreg
+
+        product = products[host]
+        directory = tmp_path / "programs" / host
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{product}.exe").write_bytes(b"test-only desktop installation evidence")
+        if host != "dsh":
+            manifest = directory / "resources/app.asar.unpacked/cli/product.json"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text(json.dumps({"dataFolderName": f".{host}"}), encoding="utf-8")
+        prefix = os.environ["JIUWEN_TEST_INSTALL_PREFIX"]
+        key = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{prefix}-{host}"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as registration:
+            winreg.SetValueEx(registration, "DisplayName", 0, winreg.REG_SZ, product)
+            winreg.SetValueEx(registration, "InstallLocation", 0, winreg.REG_SZ, str(directory))
+    return launcher
+
+
 @pytest.fixture
 def service(tmp_path, monkeypatch):
     home = MemoryHome(tmp_path / "memory")
@@ -875,6 +920,7 @@ def test_hermes_curated_skill_survives_real_portal_reconnect(
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
 def test_http_portal_without_config_keeps_connection_after_restart(tmp_path, monkeypatch, host):
+    agent_launcher(tmp_path, "codex")
     if host == "::1":
         try:
             with socket.socket(socket.AF_INET6) as sock:
@@ -885,8 +931,8 @@ def test_http_portal_without_config_keeps_connection_after_restart(tmp_path, mon
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "state"))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
-    (tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop" / "cordis.patch.yml").mkdir(parents=True)
-    (tmp_path / "JIUWEN_WORKBUDDY_HOME" / "mcp.json").mkdir(parents=True)
+    for name in ("JIUWEN_DSH_HOME", "JIUWEN_WORKBUDDY_HOME", "JIUWEN_CODEBUDDY_HOME"):
+        (tmp_path / name).touch()
     config = tmp_path / "JIUWEN_CODEX_HOME" / "config.toml"
     config.parent.mkdir()
     config.write_text('model = "keep"\n', encoding="utf-8")
@@ -905,13 +951,14 @@ def test_http_portal_without_config_keeps_connection_after_restart(tmp_path, mon
         status = browser.agents()
         assert status["auto_connect"]
         codex = next(row for row in status["clients"] if row["host"] == "codex")
-        assert (codex["target"], codex["status"]) == (connected["target"], "connected")
+        assert (codex["target"], codex["status"]) == (connected["target"], "unverified")
         verified = browser.perform("verify", target=codex["verify_target"])["codex", ""]
         assert verified["status"] == "connected"
         assert config.read_text(encoding="utf-8") == original
 
 
 def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
+    agent_launcher(tmp_path, "codex")
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -983,6 +1030,7 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
 
 
 def test_http_portal_failed_skill_removes_the_new_mcp_entry(tmp_path, monkeypatch):
+    agent_launcher(tmp_path, "codex")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
@@ -1010,6 +1058,8 @@ def test_http_portal_failed_skill_removes_the_new_mcp_entry(tmp_path, monkeypatc
 
 
 def test_http_portal_attributes_writes_to_the_authenticated_host(tmp_path, monkeypatch):
+    agent_launcher(tmp_path, "codex")
+    agent_launcher(tmp_path, "dsh")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
@@ -1080,6 +1130,7 @@ def test_http_portal_attributes_writes_to_the_authenticated_host(tmp_path, monke
 def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
     tmp_path, monkeypatch, durable,
 ):
+    agent_launcher(tmp_path, "codex")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
@@ -1194,6 +1245,7 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
 
 
 def test_http_portal_workbuddy_imports_only_memory_content(tmp_path, monkeypatch):
+    agent_launcher(tmp_path, "workbuddy")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
@@ -1288,6 +1340,7 @@ def test_http_portal_workbuddy_imports_only_memory_content(tmp_path, monkeypatch
 
 
 def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monkeypatch):
+    agent_launcher(tmp_path, "hermes")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
@@ -1311,6 +1364,7 @@ def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monk
 
 
 def test_http_portal_imports_shared_dsh_sessions_from_web(tmp_path, monkeypatch):
+    agent_launcher(tmp_path, "dsh")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
@@ -1469,7 +1523,7 @@ def _check_session_import(tmp_path, host, variant, source_path):
                 with running_http_portal(config, port=port, log_path=log_path) as app:
                     clients = app.agents()["clients"]
                     desk = next(c for c in clients if c["variant"] == "desktop")
-                    assert not desk["found"] and desk["status"] == "connected"
+                    assert not desk["found"] and desk["status"] == "unverified"
                     code, options = app.call("agent_import", {
                         "action": "options", "source_key": desk["import_target"],
                     })
@@ -1482,7 +1536,11 @@ def _check_session_import(tmp_path, host, variant, source_path):
                     })
                     assert code == 200 and repeated["already_imported"] == 1, repeated
                     remaining = app.perform("disconnect", target=desk["target"])
-                    assert remaining["dsh", "web"]["status"] == "connected"
+                    assert remaining["dsh", "web"]["status"] == "unverified"
+                    verified = app.perform(
+                        "verify", target=remaining["dsh", "web"]["verify_target"],
+                    )
+                    assert verified["dsh", "web"]["status"] == "connected"
                     code, result = app.call("agent_import", {
                         "action": "options", "source_key": source_key,
                     })
@@ -1494,13 +1552,14 @@ def _check_session_import(tmp_path, host, variant, source_path):
 
 
 def test_http_portal_auto_connect_resumes_on_the_same_instance(tmp_path, monkeypatch):
+    agent_launcher(tmp_path, "codex")
     default_home = MemoryHome(tmp_path / "resident-default")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(default_home.root))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
     # Keep installed desktop products out of this isolated test.
-    (tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop" / "cordis.patch.yml").mkdir(parents=True)
-    (tmp_path / "JIUWEN_WORKBUDDY_HOME" / "mcp.json").mkdir(parents=True)
+    for name in ("JIUWEN_DSH_HOME", "JIUWEN_WORKBUDDY_HOME", "JIUWEN_CODEBUDDY_HOME"):
+        (tmp_path / name).touch()
     config = tmp_path / "auto.yml"
     memory = document_config(tmp_path / "memory")
     # The fixture force-stops the server, so isolate the Agent schedule from Dreaming's lease.
@@ -1520,6 +1579,7 @@ def test_http_portal_auto_connect_resumes_on_the_same_instance(tmp_path, monkeyp
         port = urlsplit(browser.base).port
         browser.perform("disconnect", target=selected["target"])
     hermes = tmp_path / "JIUWEN_HERMES_HOME" / "config.yaml"
+    agent_launcher(tmp_path, "hermes")
     hermes.parent.mkdir()
     hermes.write_text("model: keep\n", encoding="utf-8")
     record_scan_start(state, time.time() - SCAN_INTERVAL - 1)
@@ -1579,6 +1639,7 @@ def give_test_clients_membership(home, discovery, *, reader=None):
 
 
 def test_codex_mcp_writes_only_to_the_portal_that_connected_it(service, tmp_path, monkeypatch):
+    agent_launcher(tmp_path, "codex")
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -1660,6 +1721,8 @@ def test_codex_mcp_writes_only_to_the_portal_that_connected_it(service, tmp_path
 
 @pytest.mark.timeout(120)
 def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_path, capsys):
+    agent_launcher(tmp_path, "codex")
+    agent_launcher(tmp_path, "hermes")
     home, discovery = service
     base = f"http://127.0.0.1:{discovery.port}"
     browser = Browser(base)
@@ -1688,7 +1751,7 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
     cards = browser.perform("scan")
     assert not load_scan_grant(home).allowed
     assert not (home.run_dir / "agent-discovery.json").exists()
-    assert cards["hermes", "default"]["status"] == "missing"
+    assert cards["hermes", "default"]["status"] == "available"
     assert cards["hermes", "work"]["status"] == "available"
     assert not (tmp_path / "JIUWEN_DSH_HOME").exists()
 
@@ -1717,8 +1780,9 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
     assert (home.installs_dir / install_id / "token").read_text().strip() != token
     assert Browser(base).post("/portal/api/launch", None, Authorization=f"Bearer {token}")[0] == 401
     profiles = tmp_path / "JIUWEN_DSH_HOME" / "profiles"
-    dsh = tmp_path / ("dsh.cmd" if os.name == "nt" else "dsh")
-    dsh.touch(mode=0o755)
+    agent_launcher(tmp_path, "dsh")
+    agent_launcher(tmp_path, "workbuddy")
+    agent_launcher(tmp_path, "codebuddy")
     for profile in ("desktop", "dsh-tui", "web"):
         (profiles / profile).mkdir(parents=True)
         (profiles / profile / "cordis.yml").write_text("[]\n", encoding="utf-8")
@@ -1780,6 +1844,9 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
 def test_cli_scan_reconnects_a_portal_disconnected_agent(
     service, tmp_path, monkeypatch, capsys
 ):
+    agent_launcher(tmp_path, "codex")
+    for name in ("JIUWEN_DSH_HOME", "JIUWEN_WORKBUDDY_HOME", "JIUWEN_CODEBUDDY_HOME"):
+        (tmp_path / name).touch()
     home, discovery = service
     codex = tmp_path / "JIUWEN_CODEX_HOME"
     codex.mkdir()
@@ -1811,6 +1878,7 @@ def test_cli_scan_reconnects_a_portal_disconnected_agent(
 
     save_scan_grant(home, ScanGrant(allowed=True, auto_connect=True))
     hermes = tmp_path / "JIUWEN_HERMES_HOME"
+    agent_launcher(tmp_path, "hermes")
     hermes.mkdir()
     (hermes / "config.yaml").write_text("model: offline\n", encoding="utf-8")
     assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
@@ -2134,6 +2202,7 @@ def test_targeted_operator_task_memory_rejects_disconnected_install(task_memory_
 
 
 def test_operator_connects_dsh_web_added_after_default_cli_install(service, tmp_path, capsys):
+    agent_launcher(tmp_path, "dsh")
     home, discovery = service
     profiles = tmp_path / "JIUWEN_DSH_HOME" / "profiles"
     desktop = profiles / "desktop"
@@ -2233,6 +2302,10 @@ def test_dsh_portal_profiles_are_not_reinstalled_by_default_cli_connect(service)
 
 
 def test_operator_and_background_scan_use_native_homes(service, tmp_path, monkeypatch, capsys):
+    agent_launcher(tmp_path, "codex")
+    agent_launcher(tmp_path, "hermes")
+    agent_launcher(tmp_path, "dsh")
+    agent_launcher(tmp_path, "workbuddy")
     home, discovery = service
     codex, hermes = tmp_path / "native-codex", tmp_path / "native-hermes"
     dsh, workbuddy = tmp_path / "native-dsh", tmp_path / "native-workbuddy"
@@ -2265,7 +2338,10 @@ def test_operator_and_background_scan_use_native_homes(service, tmp_path, monkey
     cli_home = ["--home", str(home.root)]
     assert cli.main(["scan", "auto-connect", "off", *cli_home]) == 0
     assert cli.main(["scan", "run", "--yes", *cli_home]) == 0
-    assert cli.main(["scan", "auto-connect", "on", *cli_home]) == 0
+    # With automatic connections disabled, listing must not connect clients.
+    # Explicit CLI connections still use the native homes selected by this shell.
+    for host, _variant in expected:
+        assert cli.main(["connect", host, "--yes", *cli_home]) == 0
     result = subprocess.run(
         [sys.executable, "-m", "jiuwen_memory_entry.local.cli", "scan", "run",
          "--background", *cli_home],
@@ -2273,6 +2349,8 @@ def test_operator_and_background_scan_use_native_homes(service, tmp_path, monkey
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
+    for path in expected.values():
+        assert str(path.parent).encode() in result.stdout
     cards = browser.perform("scan")
     for key, path in expected.items():
         assert cards[key]["status"] == "connected", key
@@ -2296,12 +2374,14 @@ def test_operator_portal_imports_history_into_the_bound_installation(
     step_token(home, target)
 
     if host == "workbuddy":
+        agent_launcher(tmp_path, "workbuddy")
         root = tmp_path / "JIUWEN_WORKBUDDY_HOME"
         root.mkdir()
         (root / "MEMORY.md").write_text("- Unselected user fact", encoding="utf-8")
         source = tmp_path / "workbuddy-project" / ".workbuddy" / "memory" / "MEMORY.md"
         source.parent.mkdir(parents=True)
     else:
+        agent_launcher(tmp_path, "codex")
         root = tmp_path / "JIUWEN_CODEX_HOME"
         (root / "memories").mkdir(parents=True)
         (root / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
@@ -2380,6 +2460,7 @@ def test_operator_portal_imports_history_into_the_bound_installation(
 
 
 def test_operator_import_preserves_cli_sync_policy(service, tmp_path):
+    agent_launcher(tmp_path, "codex")
     home, discovery = service
     target = Installation(
         "jiuwenswarm-policy-target", "jiuwenswarm", "jiuwenswarm-policy-target",
@@ -2686,6 +2767,7 @@ def test_operator_import_uses_saved_host_directory_after_service_start(
 
 
 def test_operator_import_grants_are_partitioned_by_target(service, tmp_path):
+    agent_launcher(tmp_path, "codex")
     home, discovery = service
     targets = (
         Installation(

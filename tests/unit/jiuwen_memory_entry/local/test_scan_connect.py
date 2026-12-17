@@ -1697,7 +1697,13 @@ def test_powershell_receives_generated_include_arguments(tmp_path, monkeypatch):
             "PowerShell is not installed; real argument delivery cannot be verified here"
         )
     home = MemoryHome(tmp_path / "memory home")
-    key = "hermes|/homes/me/$HOME \"two\"|work 'one'|||"
+    # Use a real host path: Windows forbids double quotes in directory names.
+    # POSIX still covers double quotes, while both platforms cover dollars and spaces.
+    directory = tmp_path / ('$HOME "two"' if os.name != "nt" else "$HOME two")
+    directory.mkdir()
+    key = scan_module.instance_key("hermes", {
+        "config_root": str(directory), "profile": "work 'one'",
+    })
     with monkeypatch.context() as context:
         context.setattr(cli.os, "name", "nt")
         command = cli._scan_include_command(home, key)

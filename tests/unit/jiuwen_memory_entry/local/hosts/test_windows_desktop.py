@@ -2,6 +2,8 @@
 """First-launch discovery uses installed product metadata and never creates a profile."""
 
 import json
+import shutil
+import sysconfig
 from contextlib import nullcontext
 from pathlib import Path, PureWindowsPath
 
@@ -59,6 +61,11 @@ class InstalledApps:
 
 @pytest.fixture(params=['"{exe}", 0', '"{exe},0"'])
 def desktop_releases(tmp_path, monkeypatch, request):
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setattr(sysconfig, "get_path", lambda *args: None)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    for variable in ("APPDATA", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / variable))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
     directory = tmp_path / "Program Files" / "DeepSeek Harness"
@@ -105,9 +112,8 @@ def test_scan_before_and_after_first_connection(tmp_path, desktop_releases, monk
     assert (wb / "mcp.json").is_file()
     assert dsh_entries
     assert wb_entries
-    with monkeypatch.context() as warm:
-        warm.setattr(windows_desktop, "_registrations", lambda *_: pytest.fail("config exists"))
-        assert [r.instance for r in probe_all(allowed).results] == [r.instance for r in found]
+    # Existing configuration still requires live installation evidence after uninstall fixes.
+    assert [r.instance for r in probe_all(allowed).results] == [r.instance for r in found]
 
 
 @pytest.mark.parametrize(

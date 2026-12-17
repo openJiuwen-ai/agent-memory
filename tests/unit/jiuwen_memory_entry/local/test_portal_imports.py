@@ -1124,7 +1124,8 @@ def test_import_restart_distinguishes_completed_failed_unconfirmed_and_unprocess
     install_id = scenario.source_key
     scenario.item_ids = tuple(f"fact|memory|{marker}" for marker in "abcde")
     scenario.preview_counts = dict(blocked=2, skipped=2, previously_without_output=2)
-    scenario.ledger_path.parent.mkdir(parents=True, mode=0o700)
+    # Let the private-directory helper assign the ledger directory's Windows owner.
+    scenario.ledger_path.parent.parent.mkdir(parents=True, exist_ok=True)
     private_directory(scenario.ledger_path.parent)
     with scenario.endpoint() as imports:
         preview = scenario.preview(imports, types=["fact"])
