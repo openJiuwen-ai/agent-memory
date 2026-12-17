@@ -169,7 +169,7 @@ Ingestor 本身不访问 PolicyManager。Engine 在 hierarchy.enabled 关闭或�
 业务偏移只来自显式时间运算，不得附加服务器时区偏移。比较和索引转换统一遵守 S07：
 无时区时间按 UTC 解释，有时区时间保持实际时刻，均不改写真源。
 
-显式事件时间：RawPayload.event_time 优先写入所有输出分片的 t_event，无显式值继续使用正文日期推断；Ingestor 不解析 continuity_envelope。Engine 在写入前保障显式时间投影，不因替换摄入插件丢失。RawPayload.occurred_at 保持消息时间语义，映射 t_message。
+显式事件时间：RawPayload.event_time 优先写入所有输出分片的 t_event，无显式值继续使用正文日期推断；正文日期推导时在 system_metadata 写内核保留标记 `t_event_from_content="true"`（不向派生传播、拒绝调用方伪造），供 update 仅对正文推导的时间锚重推导。Ingestor 不解析 continuity_envelope。Engine 在写入前保障显式时间投影，不因替换摄入插件丢失。RawPayload.occurred_at 保持消息时间语义，映射 t_message。
 
 ## 可选隐私保护
 

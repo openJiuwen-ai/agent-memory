@@ -27,6 +27,7 @@ from jiuwen_memory.common.time_utils import (
 )
 from jiuwen_memory.common.type_def import (
     MESSAGE_ROLE_KEY,
+    SYSTEM_T_EVENT_FROM_CONTENT_KEY,
     SYSTEM_T_VALID_KEY,
     LifecycleState,
     MemoryUnit,
@@ -90,11 +91,16 @@ def apply_memory_patch(old: MemoryUnit, patch: MemoryPatch) -> MemoryUnit:
         # 置于 system_metadata.update 之后，防止内部绕过 API 校验直调时把旧/新角色键写回。
         new.system_metadata.pop(MESSAGE_ROLE_KEY, None)
         new.system_metadata.pop("role", None)
-        # 正文改写后事件时间锚随新内容重推导（与 SimpleIngestor 共用 first_absolute_date 规则）。
-        date_hit = first_absolute_date(new.content, datetime.now(UTC).astimezone())
-        new.temporal.t_event = (
-            local_calendar_boundary(date_hit) if date_hit is not None else None
-        )
+        # 仅正文推导的 t_event 随新正文重推导；显式 event_time / 抽取器 / schema 产出的
+        # 时间锚保留原值，避免改正文时被正文里的日期误改或清空（同步保留来源标记）。
+        if old.system_metadata.get(SYSTEM_T_EVENT_FROM_CONTENT_KEY) == "true":
+            new.system_metadata[SYSTEM_T_EVENT_FROM_CONTENT_KEY] = "true"
+            date_hit = first_absolute_date(new.content, datetime.now(UTC).astimezone())
+            new.temporal.t_event = (
+                local_calendar_boundary(date_hit) if date_hit is not None else None
+            )
+        else:
+            new.system_metadata.pop(SYSTEM_T_EVENT_FROM_CONTENT_KEY, None)
     if patch.user_metadata is not None:
         new.user_metadata.update(patch.user_metadata)
     if patch.t_valid is not None:

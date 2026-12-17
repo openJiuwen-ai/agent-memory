@@ -122,9 +122,16 @@ Schema 属性有精度标记。旧 DAY 以连续两个 UTC 零点表达一天，
 
 ## 更新正文时重推导（issue #493）
 
+- 写入侧由正文绝对日期推导 `t_event` 时，Ingestor 在 `system_metadata` 写入内核标记
+  `t_event_from_content="true"`（内核保留键、不向派生传播、拒绝调用方经入参伪造）；
+  显式 `event_time`、抽取器/LLM/schema 产出及无标记的存量条目不带该标记。
 - `update` 的 `content` 实质改写（`patch.content != old.content`，`OVERWRITE` 与 `SUPERSEDE` 共用）
-  在 control `apply_memory_patch` 中按与写入侧相同的 `first_absolute_date` + `local_calendar_boundary`
-  从新正文重推导 `temporal.t_event`（无日期置空），避免旧月份时间锚与新内容自相矛盾导致
-  新月份查询被时间窗排除、旧月份查询误导性命中。仅改非正文字段或等值正文不改变 `t_event`。
-- 拒绝的方案：在 update 管线重跑 LLM 抽取/分类（成本高且与直存正文推导规则不一致）；保留旧
-  `t_event` 仅在新正文含日期时覆盖（正文删日期后仍留下过期时间锚）。
+  在 control `apply_memory_patch` 中只对带该标记的条目按与写入侧相同的
+  `first_absolute_date` + `local_calendar_boundary` 从新正文重推导 `temporal.t_event`
+  （无日期置空），避免旧月份时间锚与新内容自相矛盾导致新月份查询被时间窗排除、旧月份查询
+  误导性命中；显式 `event_time` 或抽取器/LLM/schema 给出的时间锚保留原值。仅改非正文字段或
+  等值正文不改变 `t_event`。
+- 拒绝的方案：无条件用新正文日期覆盖 `t_event`（仅修正文的条目会被正文里的日期误改或清空
+  显式/抽取事件时间，且 `MemoryPatch` 无法回填 `event_time`）；在 update 管线重跑 LLM
+  抽取/分类（成本高且与直存正文推导规则不一致）；保留旧 `t_event` 仅在新正文含日期时覆盖
+  （正文删日期后仍留下过期时间锚）。

@@ -285,3 +285,28 @@ def test_update_overwrite_rederives_event_time_from_new_content(env):
     assert unit.id not in {item.unit_id for item in june.items}, (
         "按旧月份查询不应再命中改期后的条目"
     )
+
+
+@pytest.mark.parametrize("mode", [UpdateMode.OVERWRITE, UpdateMode.SUPERSEDE])
+def test_update_keeps_explicit_event_time_when_content_mentions_date(env, mode):
+    api, project, security = env
+    unit = api.batch_add(
+        [
+            BatchWriteItem(
+                content="会议讨论8月项目",
+                event_time=EVENT_TIME,
+                system_metadata={"infer": False},
+            )
+        ],
+        project,
+        security=security,
+    ).outcomes[0].units[0]
+    assert unit.temporal.t_event == EVENT_TIME
+
+    updated = api.update(
+        unit.id,
+        project,
+        MemoryPatch(content="会议讨论8月项目计划", mode=mode),
+        security=security,
+    )
+    assert updated.temporal.t_event == EVENT_TIME, "显式 event_time 不应被正文日期覆盖"

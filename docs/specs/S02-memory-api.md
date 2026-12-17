@@ -1312,7 +1312,7 @@ def update(
 ```
 
 修正记忆：鉴权 UPDATE→委托 Engine。`MemoryPatch` 仅非 None 字段生效：`content` / `tier` / `tags`（整体替换）/ `system_metadata`（合并）/ `user_metadata`（合并）/ `t_valid` / `t_invalid` / `mode`。
-`content` 实质改写（与旧正文不等）时按 `common.time_utils` 正文绝对日期规则重推导 `temporal.t_event`（新正文无日期则置空），旧正文的时间锚不再保留；仅改非正文字段或等值传入原正文时保持原 `t_event`。
+`content` 实质改写（与旧正文不等）时，仅对写入侧由正文日期推导 `t_event` 的条目（`system_metadata` 含内核保留标记 `t_event_from_content="true"`）按 `common.time_utils` 正文绝对日期规则重推导 `temporal.t_event`（新正文无日期则置空）；显式 `event_time`、抽取器/LLM/schema 产出的时间锚保留原值；仅改非正文字段或等值传入原正文时保持原 `t_event`。
 
 目标记录必须处于 `LifecycleState.ACTIVE`：对已 `SUPERSEDED`、`ARCHIVED` 或 `FORGOTTEN` 的记录调用 `update`（无论 `SUPERSEDE` 还是 `OVERWRITE`）在任何写入之前拒绝并抛 `ConflictError`（HTTP 409），避免从历史版本分叉出多个并存的 `ACTIVE` 现行版本或篡改已退役记录。调用方收到冲突后，可通过 `get(unit_id, scope, as_of=now)` 或刷新 `list`/`search` 取得当前有效的最新版本并重新发起修改。
 
