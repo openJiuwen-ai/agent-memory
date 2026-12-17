@@ -21,6 +21,7 @@ from jiuwen_memory_adapter.continuity.client import (
 from jiuwen_memory_adapter.continuity.mcp import (
     _apply_local_scope,
     _check_task_operation,
+    _create_server,
     schemas_for,
 )
 
@@ -155,13 +156,13 @@ def test_local_schemas_hide_scope_and_describe_the_installation():
         assert "managed automatically" in schemas[name]["description"]
 
 
-def test_local_add_distinguishes_task_events_from_ordinary_writes():
+def test_scoped_add_distinguishes_task_events_from_ordinary_writes():
     add = next(
-        tool for tool in schemas_for("local", local_scope=LOCAL_SCOPE)
+        tool for tool in tool_schemas(include_io=True)
         if tool["name"] == "agent_memory_add"
     )
     validator = Draft202012Validator(add["parameters"])
-    content = {"content": "Verified the migration"}
+    content = {"content": "Verified the migration", "scope": LOCAL_SCOPE}
     ids = {"task_id": "t", "binding_id": "b", "event_id": "e"}
     validator.validate(content)
     validator.validate({**content, "continuity": ids})
@@ -171,7 +172,9 @@ def test_local_add_distinguishes_task_events_from_ordinary_writes():
         assert not validator.is_valid({**content, "continuity": incomplete}), field
 
 
-def test_local_task_event_preserves_ids_and_bypasses_ordinary_write():
+def test_local_mcp_rejects_invalid_task_events_before_http():
+    from mcp.shared.memory import create_connected_server_and_client_session
+
     content = {"content": "Verified the migration"}
     ids = {"task_id": "t", "binding_id": "b", "event_id": "e"}
     sent = []
@@ -181,10 +184,23 @@ def test_local_task_event_preserves_ids_and_bypasses_ordinary_write():
         return httpx.Response(200, json={})
 
     client = _LocalAgentClient("http://127.0.0.1:1", "token", transport=httpx.MockTransport(record))
+    local = SimpleNamespace(default_scope=LOCAL_SCOPE, source_app="dsh")
+
+    async def exercise():
+        server = _create_server(client, "local", local)
+        async with create_connected_server_and_client_session(server) as session:
+            invalid = [None, {}, *({**ids, field: " \t"} for field in ids)]
+            for value in invalid:
+                result = await session.call_tool(
+                    "agent_memory_add", {**content, "continuity": value}
+                )
+                assert result.isError
+            assert not sent
+            for args in (content, {**content, "continuity": ids}):
+                assert not (await session.call_tool("agent_memory_add", args)).isError
+
     try:
-        for args in (content, {**content, "continuity": ids}):
-            payload = _apply_local_scope("agent_memory_add", args, LOCAL_SCOPE, local_source="dsh")
-            client.call("add", payload)
+        asyncio.run(exercise())
     finally:
         client.close()
     ordinary = {**content, "scope": LOCAL_SCOPE, "system_metadata": {"source_app": "dsh"}}

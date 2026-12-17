@@ -258,19 +258,16 @@ def _io_schema(verb: str, description: str, *, local: bool = False) -> dict:
                     "Use a different event_id for each event and reuse it for retries."
                 ),
                 "properties": {
-                    "task_id": {"type": "string"},
-                    "binding_id": {"type": "string"},
-                    "event_id": {"type": "string"},
+                    "task_id": {"type": "string", "pattern": r"\S"},
+                    "binding_id": {"type": "string", "pattern": r"\S"},
+                    "event_id": {"type": "string", "pattern": r"\S"},
                 },
                 "required": ["task_id", "binding_id", "event_id"],
                 "additionalProperties": False,
             },
         }
         required = ["content"]
-        if local:
-            for identifier in properties["continuity"]["properties"].values():
-                identifier["pattern"] = r"\S"
-        else:
+        if not local:
             properties["scope"] = scope
             required.append("scope")
     else:
