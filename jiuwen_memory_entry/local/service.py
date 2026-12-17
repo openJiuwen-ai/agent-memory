@@ -377,6 +377,8 @@ class _LocalHttpServer(HttpServer):
                     return srv.local_sync_recover(self)
                 if path == "/local/sync/status":
                     return srv.local_sync_status(self)
+                if path == "/local/sync/task":
+                    return srv.local_sync_task(self)
                 if path == "/local/sync/revoke":
                     return srv.local_sync_revoke(self)
                 if path in {
@@ -447,6 +449,9 @@ class _LocalHttpServer(HttpServer):
 
     def local_sync_status(self, handler) -> None:
         self._local_sync_status(handler)
+
+    def local_sync_task(self, handler) -> None:
+        self._local_sync_task(handler)
 
     def local_sync_revoke(self, handler) -> None:
         self._local_sync_revoke(handler)
@@ -866,6 +871,8 @@ class _LocalHttpServer(HttpServer):
             )
 
     def _local_sync(self, handler) -> None:
+        from jiuwen_memory_entry.local.sync.tasks import SyncTaskError
+
         request_id = self._request_id()
         try:
             with self._security(handler, request_id) as security:
@@ -885,6 +892,15 @@ class _LocalHttpServer(HttpServer):
                 if grant is None or grant.revoked or not grant.roots:
                     handler.send(403, {"error": "SyncNotAllowed"}, request_id=request_id)
                     return
+                dry_run = bool(body.get("dry_run", False))
+                task_id = body.get("task_id")
+                if not dry_run and task_id is not None:
+                    existing = self._service.sync_tasks.existing(
+                        task_id, install.install_id, str(body.get("plan_id") or ""),
+                    )
+                    if existing is not None:
+                        handler.send(202, existing, request_id=security.request_id)
+                        return
                 forbidden = {"dir", "project", "sessions", "types", "mirror_deletes", "roots"}
                 if forbidden & set(body):
                     handler.send(
@@ -944,7 +960,27 @@ class _LocalHttpServer(HttpServer):
                     from datetime import datetime
 
                     since = datetime.fromisoformat(str(body["since"]))
-                dry_run = bool(body.get("dry_run", False))
+                limit = int(body["limit"]) if body.get("limit") else None
+                if not dry_run and task_id is not None:
+                    if self._service.reloading:
+                        handler.send(503, {"error": "Reloading"}, request_id=request_id)
+                        return
+                    try:
+                        self.register_profile_owner(security)
+                        task = self._service.sync_tasks.submit(
+                            task_id,
+                            install.install_id,
+                            plan.plan_id,
+                            lambda progress: self._service.run_sync_task(
+                                security, install, grant, plan, since=since, limit=limit,
+                                progress_callback=progress,
+                            ),
+                        )
+                    except SyncTaskError as exc:
+                        handler.send(409, {"error": str(exc)}, request_id=request_id)
+                        return
+                    handler.send(202, task, request_id=security.request_id)
+                    return
                 ledger = SyncLedger(
                     self._service.home.data_dir / "local_sync.db", read_only=dry_run
                 )
@@ -976,7 +1012,7 @@ class _LocalHttpServer(HttpServer):
                             grant,
                             dry_run=dry_run,
                             since=since,
-                            limit=int(body["limit"]) if body.get("limit") else None,
+                            limit=limit,
                             plan=plan,
                             source_lock_path=self._service.sync_source_lock_path(install),
                         )
@@ -1002,7 +1038,7 @@ class _LocalHttpServer(HttpServer):
                     )
                     report.plan_id = plan.plan_id
                 handler.send(200, report.as_dict(), request_id=security.request_id)
-        except ConflictError as exc:
+        except (ConflictError, SyncTaskError) as exc:
             handler.send(409, {"error": str(exc)}, request_id=request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
@@ -1227,6 +1263,30 @@ class _LocalHttpServer(HttpServer):
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
         except Exception as exc:  # noqa: BLE001
             logger.exception("sync status failed")
+            handler.send(500, {"error": type(exc).__name__}, request_id=request_id)
+
+    def _local_sync_task(self, handler) -> None:
+        request_id = self._request_id()
+        try:
+            with self._security(handler, request_id) as security:
+                body = self._json_body(handler)
+                if body is None:
+                    return
+                if set(body) != {"task_id"} or not isinstance(body.get("task_id"), str):
+                    handler.send(400, {"error": "task_id is required"}, request_id=request_id)
+                    return
+                policy = self._service.install_policy(security)
+                task = self._service.sync_tasks.get(body["task_id"], policy.install_id)
+                if task is None:
+                    handler.send(404, {"error": "NotFound"}, request_id=request_id)
+                    return
+                handler.send(200, task, request_id=security.request_id)
+        except AuthenticationError:
+            handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
+        except ValidationError as exc:
+            handler.send(403, {"error": str(exc)}, request_id=request_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("sync task status failed")
             handler.send(500, {"error": type(exc).__name__}, request_id=request_id)
 
     def _local_sync_revoke(self, handler) -> None:
@@ -1836,8 +1896,12 @@ class LocalService:
     ) -> None:
         from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, is_operator
         from jiuwen_memory_entry.local.portal_imports import PortalImportActivity
+        from jiuwen_memory_entry.local.sync.tasks import SyncTaskManager, SyncTaskStore
 
         self.home = home
+        self._sync_tasks = SyncTaskManager(
+            SyncTaskStore(home.data_dir / "local_sync_tasks.db")
+        )
         self._portal_import_lock = threading.Lock()
         self._portal_import_activity = PortalImportActivity()
         self._portal_imports: dict[_PortalImportKey, object] = {}
@@ -2014,22 +2078,123 @@ class LocalService:
         }
         return source_sync_lock_path(self.home, keys.pop()) if len(keys) == 1 else None
 
-    def sync_grant_check(self, install, grant):
+    def sync_credentials_valid(self, security, install_id: str) -> bool:
+        """Revalidate the accepted credential against the current token registry."""
+        token = (self.home.installs_dir / install_id / "token").read_text(
+            encoding="utf-8",
+        ).strip()
+        store = LocalTokenStore(self.token_db())
+        try:
+            current = store.resolve(token)
+        finally:
+            store.close()
+        if current is None:
+            return False
+        if (
+            current.credential_id != security.auth.credential_id
+            or current.actor != security.auth.actor
+            or current.role != security.auth.role
+        ):
+            return False
+        return (
+            current.auth_method == security.auth.auth_method == "local_token"
+            and not security.auth.delegation_id
+        )
+
+    def sync_grant_check(self, install, grant, *, security=None):
         from jiuwen_memory_entry.local.install import _load_install
         from jiuwen_memory_entry.local.sync.grant import SyncGrant
 
         def check(_current=None) -> bool:
             fresh = _load_install(self.home, install.install_id)
             fresh_grant = SyncGrant.from_dict(fresh.sync or {}) if fresh else None
-            return bool(
-                fresh_grant is not None
-                and not fresh_grant.revoked
-                and fresh_grant.grant_id == grant.grant_id
+            if fresh is None:
+                return False
+            if fresh.state != STATE_CONNECTED or fresh.actor != install.actor:
+                return False
+            if security is not None and not self.sync_credentials_valid(
+                security, install.install_id,
+            ):
+                return False
+            if fresh_grant is None or fresh_grant.revoked:
+                return False
+            return (
+                fresh_grant.grant_id == grant.grant_id
                 and fresh_grant.version == grant.version
                 and fresh_grant.target_space == grant.target_space
             )
 
         return check
+
+    @property
+    def sync_tasks(self):
+        return self._sync_tasks
+
+    def run_sync_task(
+        self, security, install, grant, plan, *, since=None, limit=None,
+        progress_callback=None,
+    ):
+        """Run an accepted sync after revalidating its installation and grant."""
+        from jiuwen_memory_entry.local.install import _load_install
+        from jiuwen_memory_entry.local.sync.access import SourceAccess
+        from jiuwen_memory_entry.local.sync.engine import SyncEngine
+        from jiuwen_memory_entry.local.sync.grant import SyncGrant
+        from jiuwen_memory_entry.local.sync.ledger import SyncLedger
+        from jiuwen_memory_entry.local.sync.plan import PLANS
+        from jiuwen_memory_entry.local.sync.readers import READERS
+
+        consume_plan = True
+        try:
+            if not self.sync_credentials_valid(security, install.install_id):
+                return {"failed": [["", "SyncAuthorizationChanged"]]}
+            policy = self._install_policy(security)
+            fresh = _load_install(self.home, install.install_id)
+            fresh_grant = SyncGrant.from_dict(fresh.sync or {}) if fresh else None
+            if policy.install_id != install.install_id or fresh is None:
+                return {"failed": [["", "SyncAuthorizationChanged"]]}
+            if fresh.state != STATE_CONNECTED or fresh.actor != install.actor:
+                return {"failed": [["", "SyncAuthorizationChanged"]]}
+            if fresh_grant is None or fresh_grant.revoked or fresh_grant != grant:
+                return {"failed": [["", "SyncAuthorizationChanged"]]}
+            current_plan = PLANS.get(plan.plan_id)
+            if current_plan is None or current_plan != plan:
+                return {"failed": [["", "SyncPlanExpired"]]}
+            if self.api is None:
+                raise RuntimeError("memory runtime is unavailable")
+            ledger = SyncLedger(self.home.data_dir / "local_sync.db")
+            try:
+                engine = SyncEngine(
+                    self.api,
+                    ledger,
+                    lock_path=self.sync_lock_path(install.install_id),
+                    receipt_epoch=self.api.receipt_epoch,
+                    grant_check=self.sync_grant_check(install, grant, security=security),
+                    isolate_unconfirmed=True,
+                )
+                reader_factory = READERS.get(install.host)
+                if reader_factory is None:
+                    return {"failed": [["", "SyncReaderUnavailable"]]}
+                report = engine.run_scan(
+                    security,
+                    install,
+                    reader_factory(),
+                    SourceAccess(grant),
+                    grant,
+                    since=since,
+                    limit=limit,
+                    plan=plan,
+                    source_lock_path=self.sync_source_lock_path(install),
+                    progress_callback=progress_callback,
+                )
+                return report.as_dict()
+            finally:
+                ledger.close()
+        except ConflictError:
+            consume_plan = False
+            raise
+        finally:
+            if consume_plan:
+                PLANS.pop(plan.plan_id)
 
     @property
     def reloading(self) -> bool:
@@ -2411,6 +2576,8 @@ class LocalService:
             return False
         if self._in_flight:
             return False
+        if self._sync_tasks.active:
+            return False
         with self._lock:
             idle_for = self._clock() - self._idle_since
         return idle_for >= IDLE_EXIT_SECONDS
@@ -2481,6 +2648,7 @@ class LocalService:
                 except BaseException:
                     self._close_cycle(httpd, server)
                     raise
+                self._sync_tasks.start()
                 # 新 runtime 已启动并可服务：把已完成代数推进到当前请求值，
                 # 覆盖窗口内合并的多次 reload 请求。
                 with self._portal_import_activity.lock:
@@ -2501,6 +2669,7 @@ class LocalService:
         finally:
             self._close_portal_imports()
             self._portal_import_activity.close()
+            self._sync_tasks.close()
             self._scan_proc = None
             discovery.clear_discovery(self.home, nonce=self.nonce)
             self._portal_sessions.close()
@@ -2560,17 +2729,24 @@ class LocalService:
                         continue
                     if stop.is_set():
                         return
-                    self._sync_last[install_id] = time.time()
                     try:
                         client = ServiceClient(found, token)
                         status, preview = client.post("/local/sync", {"dry_run": True})
                         if stop.is_set():
                             return
                         if status == 200 and preview.get("plan_id"):
-                            client.post(
-                                "/local/sync", {"plan_id": preview["plan_id"]},
-                                timeout=SYNC_REQUEST_TIMEOUT,
-                            )
+                            # A lost response may have followed successful writes; do
+                            # not retry such an unknown outcome on the next 5s tick.
+                            try:
+                                status, _report = client.post(
+                                    "/local/sync", {"plan_id": preview["plan_id"]},
+                                    timeout=SYNC_REQUEST_TIMEOUT,
+                                )
+                            except discovery.ServiceUnavailable:
+                                self._sync_last[install_id] = time.time()
+                                raise
+                            if status == 200:
+                                self._sync_last[install_id] = time.time()
                     except Exception:  # noqa: BLE001 - next interval retries
                         continue
 
@@ -2700,6 +2876,7 @@ class LocalService:
 
     def _close_cycle(self, httpd, server) -> None:
         # Stop the runtime's background workers before its API/TurnStore are closed.
+        self._sync_tasks.pause()
         self._stop_recovery()
         self._stop_sync_scheduler()
         self._stop_scan_scheduler()

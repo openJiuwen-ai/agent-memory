@@ -8,9 +8,9 @@
 | service_template.yaml | 服务配置模板：文档模式 + SQLite 固定路径 + `local_token` + 接续策略开启 |
 | locks.py | 私有目录与跨进程文件锁；Portal 与本机服务共用 |
 | discovery.py | 发现文件 `run/service.json`、无认证据活、`ensure_service` 拉起（POSIX/Windows/Linux） |
-| service.py | 常驻进程：`/local/*` 路由、租约、上次监听端口复用、reload 保端口与 nonce、空闲退出、hook recall/capture/retry、后台恢复；Portal 模型设置写入 service.yaml 旁的版本化私有覆盖库 |
-| client.py | `ServiceClient`（status/health/lease/release/reload/post）；同步长请求共用 `SYNC_REQUEST_TIMEOUT`，调用时传入 `post(timeout=...)`，不改变默认查询等待时间 |
-| cli.py | `init`（交互终端完成后询问扫描授权）/ `portal` / `service` / `connect` / `disconnect` / `hook` / `hooks` / `sync` / `scan` / `takeover` / `migrate` / `space` / `op` 子命令 |
+| service.py | 常驻进程：`/local/*` 路由、租约、上次监听端口复用、reload 保端口与 nonce、空闲退出、hook recall/capture/retry、后台恢复和同步任务生命周期；Portal 模型设置写入 service.yaml 旁的版本化私有覆盖库 |
+| client.py | `ServiceClient`（status/health/lease/release/reload/post）；同步恢复长请求共用 `SYNC_REQUEST_TIMEOUT`，调用时传入 `post(timeout=...)`，不改变默认查询等待时间 |
+| cli.py | `init`（交互终端完成后询问扫描授权）/ `portal` / `service` / `connect` / `disconnect` / `hook` / `hooks` / `sync`（提交后台任务并轮询结果）/ `scan` / `takeover` / `migrate` / `space` / `op` 子命令 |
 | portal_catalog.py | 从宿主注册表、扫描快照和安装记录生成客户端卡片，按实例关联接入目标 |
 | portal_agents.py | 本机管理链接、浏览器操作、HTTP 定期扫描及独立安装进程 |
 | portal_imports.py | 固定个人 HTTP Portal 与目标安装 Operator Portal 的历史记忆导入，校验来源授权及范围，保存批次状态，以同步账本核对中断结果 |
@@ -19,7 +19,7 @@
 | mcp_check.py | 以宿主配置的解释器和安装身份启动 stdio 桥，完成握手并检查记忆工具列表 |
 | install.py | `connect`/`disconnect` 步骤 0–6：安装 ID、令牌、连接登记、空间成员、reload、状态核对、宿主配置合并 |
 | hosts/ | 宿主注册表 `registry.HOSTS`：每个宿主声明 `CAPABILITIES`、MCP/Skill/hook 写入器、hook 默认值、`syncable`/`native_hooks`/`manual_ok` 与实例探测；`MCP_WRITERS`/`HOOK_WRITERS`/`HOOK_DEFAULTS`/`SYNC_HOSTS`/`HOOK_HOSTS` 均由注册表派生。安装/CLI 只消费注册表，新增宿主不需要改安装分支。当前宿主：Codex、DSH、Hermes、WorkBuddy、JiuwenSwarm（原生、不可同步、手动落地） |
-| sync/ | 宿主记忆同步：`grant.py` 授权单、`access.py` 受限只读访问、`model.py` 稳定 `ItemId`/`ScanResult`、`ledger.py` 来源/输出/待清理三表、`engine.py` 写入与判删、`space.py` 空间锁/恢复、`plan.py` 冻结计划、`readers/` 四家宿主读取器 |
+| sync/ | 宿主记忆同步：`grant.py` 授权单、`access.py` 受限只读访问、`model.py` 稳定 `ItemId`/`ScanResult`、`ledger.py` 来源/输出/待清理三表、`engine.py` 写入与判删、`space.py` 空间锁/恢复、`plan.py` 冻结计划、`tasks.py` 持久化后台任务与受限 worker、`readers/` 四家宿主读取器 |
 | turns.py | 每轮待写记录、任务选择、操作记录（冻结请求/回执/状态/保留期） |
 | capture_filter.py | 注入记忆剔除与答案截断；召回注入标记常量与 `strip_context_blocks`（同步入账前也调用） |
 | scan.py | 本机 Agent 扫描与自动接入（D16）：`ScanGrant`（`scan.json`，0600，`scan_grant_lock` 下读改写）、限定用户目录访问范围的 `PathView`、Windows 桌面产品探测 `hosts/windows_desktop.py`、`ProbeResult`、`probe_all`、`candidates`/`connect_results`、忽略与恢复、待授权同步 |
@@ -82,7 +82,7 @@
 - 恢复经安装自己的令牌走正常 PEP；不得用系统身份或跳过授权直接写。令牌缺失或 401/403 时只做内核只读回执核对：partial/unknown 在撤权后转 `stopped`，并保留原回执的 operation_id/refs；网络异常、409、5xx 是临时失败，只刷新只读回执并下轮重试，绝不能转终态。每次 Runtime 装配单独持有恢复线程的停止事件，关闭 TurnStore 前先停线程并 join。操作推进锁按操作 ID 进程级共享，只在终态（committed/rejected/stopped/expired）释放；非终态锁保留到操作终态。推进/重放前先查内核回执：已提交不重写；partial/unknown 按 `retry_action` 在仍有权时推进，权限失效则停止。
 - `connect`/`migrate` 对 `service.yaml` 与安装记录的读改写必须持同一文件锁；`service stop` 必须先探活并比对 `instance_nonce`，过期发现文件只清理不 kill。
 - 每轮定时同步线程持有独立的停止事件，服务重载不能让旧线程使用新一轮事件。停止后在下一安装及后续请求前退出；已发出的 HTTP 请求不强制取消，返回后不再继续调度。
-- CLI 同步预览使用只读 `SyncLedger` 且不申请安装锁或空间写锁，不创建持久账本。实际同步、恢复、人工处理、镜像写入/删除和撤销清理仍保留写锁；安装锁或空间锁忙时传播 `ConflictError`，对应 HTTP 入口返回 409。锁忙不消耗冻结计划，重试时继续复核来源和授权。
+- CLI 同步预览使用只读 `SyncLedger` 且不申请安装锁或空间写锁，不创建持久账本。实际 CLI 同步由 `/local/sync` 显式接收幂等 task ID 后返回 202，未传 task ID 保留同步 HTTP 200/409 协议。服务线程池执行后台任务，`/local/sync/task` 只允许原安装令牌查询其任务；状态和来源条目处理进度（包括跳过、受阻与失败，不代表成功写入数量）写入私有 `local_sync_tasks.db`。CLI 等待任务终态，也可用 `sync task <host> <task-id>` 恢复轮询。worker 开始及逐项写入边界重新核验安装、当前凭据撤销/轮换状态和完整同步授权；重复 task ID 必须匹配安装及 plan ID，计划消费后合法重提仍返回原任务。服务重载先停止受理并取消排队任务、等待运行任务结束，再关闭 Runtime；进程异常退出后遗留的 queued/running 任务标为 interrupted，禁止自动重放。实际同步、恢复、人工处理、镜像写入/删除和撤销清理仍保留写锁；安装锁、来源锁或空间锁忙时传播 `ConflictError`：同步入口返回 HTTP 409，已返回 202 的任务以 failed/ConflictError 和 result.retryable=true 报告。锁忙不消耗冻结计划，新 task ID 可复用原 plan ID，重试时继续复核来源和授权；PlanChanged 要求重新预览。
 - 同步先授权后读文件：`SyncGrant` 固定来源根、类型、目标空间、镜像删除与授权版本；读取器只经 `SourceAccess` 打开文件，路径必须解析在授权根内，类型必须已授权；`/local/sync` 不接受请求体自行扩大范围。`sync` 的账本身份包含来源根与目标空间；`sync_source` 记录 `writing/retryable/ok/unconfirmed/cleanup_pending`，`sync_output`/`sync_ref` 记录输出归属与逐来源引用；`space_lock` 串行化同一空间的写入/清理，`recover_source`/`recover_space` 只读判定后统一解除引用并删除（仅支持原子条件删除时可删，否则保留并记录原因），`cleanup_pending` 只做幂等收尾、不重复登记回执引用；`resolve` 才落人工终态。判删只在完整扫描的范围内进行，不能按整个安装推断源端删除。同步写入只走内核标准 `add`：归属键 `sync_created_by` / `sync_initial_digest` 与其他来源键一样放进 `system_metadata`，不另设端口；恢复时先查 `supports_operation_receipt()` 再探测 `operation_receipt` / `receipt_evicted`，不得按 `hasattr` 猜内核有没有回执能力。
 - 完整同步计划和 Portal 待写计划复核时，预览后受阻的已批准条目仍按当前扫描正文复算摘要。该摘要仅用于比对，不能加入待写列表。来源缺失或正文变化时仍拒绝执行。
 - CLI 手动同步、定期同步、镜像写入和 Portal 导入共用 `SyncEngine` 的 `isolate_unconfirmed`。按安装、来源根、条目标识和目标空间隔离 `writing/unconfirmed`，保留原记录，其他来源继续处理。状态查询仍需识别源中存在的受阻条目。恢复后在空间锁内复核可能变化的待写和镜像删除范围，不能执行预览外的操作。同一空间有结果未知的写入时推迟破坏性清理，只有当前授权确有清理受阻才标记 `deletion_deferred`。暂缓时仍要核对原计划中的删除候选，范围和内容未变的写入继续执行，待删输出及引用保留。

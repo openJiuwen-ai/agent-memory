@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import time
+import uuid
 from contextlib import closing
 
 import pytest
@@ -392,7 +393,12 @@ def test_sync_cli_isolates_unconfirmed_turns_in_shared_space(sync_home, capsys):
     args = ["sync", "run", host, "--install", install_id, "--home", str(home.root)]
     blocked = int(host == "dsh")
     assert cli.main([*args, "--yes"]) == blocked
-    preview, applied = map(json.loads, capsys.readouterr().out.splitlines())
+    reports = [
+        json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")
+    ]
+    preview, task = reports
+    applied = task["result"]
+    assert task["state"] == ("partial" if blocked else "completed")
     assert preview["plan_id"] and not applied["plan_id"]
     for report in (preview, applied):
         assert report["added"] == 1 and report["failed"] == []
@@ -452,3 +458,94 @@ def test_mirror_keeps_unconfirmed_source_and_accepts_unrelated_writes(sync_home)
     with closing(SyncLedger(db, read_only=True)) as ledger:
         assert ledger.get_source(*old.key) == old
         assert not ledger.pending_for_space(PROJECT)
+
+
+def _wait_task(client, task_id) -> dict:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        status, task = client.post("/local/sync/task", {"task_id": task_id})
+        assert status == 200, task
+        if task["state"] not in {"queued", "running"}:
+            return task
+        time.sleep(0.01)
+    raise AssertionError("accepted sync task did not finish")
+
+
+def test_background_sync_replay_validates_plan_and_install_even_after_completion(sync_home):
+    home, _token, source = sync_home
+    client = _sync_client(sync_home)
+    status, preview = client.post("/local/sync", {"dry_run": True})
+    assert status == 200, preview
+    payload = {"plan_id": preview["plan_id"], "task_id": uuid.uuid4().hex}
+    status, accepted = client.post("/local/sync", payload)
+    assert status == 202 and accepted["task_id"] == payload["task_id"], accepted
+    task = _wait_task(client, payload["task_id"])
+    assert task["state"] == "completed" and task["result"]["added"] == 1, task
+    status, replay = client.post("/local/sync", payload)
+    assert status == 202 and replay == task, replay
+    status, rejected = client.post("/local/sync", {**payload, "plan_id": "different"})
+    assert status == 409 and "already in use" in rejected["error"], rejected
+    status, consumed = client.post("/local/sync", {"plan_id": preview["plan_id"]})
+    assert status == 400 and "expired" in consumed["error"], consumed
+
+    # Another valid install must neither query nor replay the first install's task.
+    other_token = issue_token()
+    other_id = "codex-other"
+    directory = home.installs_dir / other_id
+    directory.mkdir()
+    original = home.installs_dir / "codex-sync" / "install.json"
+    record = json.loads(original.read_text(encoding="utf-8"))
+    record.update(install_id=other_id, connector_id=other_id)
+    record["actor"]["agent"] = other_id
+    (directory / "install.json").write_text(json.dumps(record), encoding="utf-8")
+    with closing(LocalTokenStore(str(home.data_dir / "tokens.db"))) as store:
+        store.register(
+            other_id, token_digest(other_token), Scope(org=ORG, agent=other_id), Role.ADMIN,
+        )
+    other = ServiceClient(client.discovery, other_token)
+    assert other.post("/local/sync/task", {"task_id": payload["task_id"]})[0] == 404
+    assert other.post("/local/sync", payload)[0] == 409
+    with closing(SyncLedger(home.data_dir / "local_sync.db", read_only=True)) as ledger:
+        assert len(ledger.sources_for_install("codex-sync")) == 1
+
+
+@pytest.mark.parametrize("lock_kind", ["install", "space"])
+def test_background_lock_conflict_can_retry_the_same_plan(sync_home, lock_kind):
+    home, _token, _source = sync_home
+    client = _sync_client(sync_home)
+    status, preview = client.post("/local/sync", {"dry_run": True})
+    assert status == 200, preview
+    lock = (
+        file_lock(home.installs_dir / "codex-sync" / "sync.lock") if lock_kind == "install"
+        else space_lock(PROJECT, home.data_dir)
+    )
+    payload = {"plan_id": preview["plan_id"], "task_id": uuid.uuid4().hex}
+    with lock:
+        status, accepted = client.post("/local/sync", payload)
+        assert status == 202, accepted
+        failed = _wait_task(client, payload["task_id"])
+        assert failed["state"] == "failed" and failed["error"] == "ConflictError", failed
+        assert failed["result"]["retryable"] is True
+    retry = {**payload, "task_id": uuid.uuid4().hex}
+    status, accepted = client.post("/local/sync", retry)
+    assert status == 202, accepted
+    task = _wait_task(client, retry["task_id"])
+    assert task["state"] == "completed" and task["result"]["added"] == 1, task
+
+
+def test_background_changed_source_requires_a_new_preview(sync_home):
+    _home, _token, source = sync_home
+    client = _sync_client(sync_home)
+    status, preview = client.post("/local/sync", {"dry_run": True})
+    assert status == 200, preview
+    (source / "memories" / "MEMORY.md").write_text("- different fact\n", encoding="utf-8")
+    task_id = uuid.uuid4().hex
+    status, accepted = client.post("/local/sync", {
+        "plan_id": preview["plan_id"], "task_id": task_id,
+    })
+    assert status == 202, accepted
+    task = _wait_task(client, task_id)
+    assert task["state"] == "failed" and task["error"] == "PlanChanged", task
+    assert task["result"]["changed"] and not task["result"]["retryable"]
+    status, items = client.post("/v1/list", {"scope": {"org": ORG, "space": PROJECT}})
+    assert status == 200 and not items["items"], items

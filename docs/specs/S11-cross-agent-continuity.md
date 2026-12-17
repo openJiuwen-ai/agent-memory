@@ -435,15 +435,33 @@ Swarm 的安装策略由插件开关控制。接入时省略 `--capture` 或传�
   不创建或修改持久同步账本，不因安装同步锁或目标空间写锁被占用而拒绝预览。
 - 实际同步、`POST /local/sync/recover`、`POST /local/sync/resolve`、
   `POST /local/sync/mirror` 和 `POST /local/sync/revoke` 保留写入互斥。
+  未传 `task_id` 的实际同步保留原协议：正常完成返回 HTTP 200 和同步报告，
   同步锁忙返回 HTTP 409，`error` 说明已有同步操作；不归类为 HTTP 500。
   镜像新增与删除的锁忙响应同时保留 `conflict: true`。
-- 锁忙的同步请求保留原计划供后续重试；重试仍须核对授权版本及来源内容，
-  计划变化时要求重新预览，不能直接应用旧预览。
+- 显式提供 `task_id`（32 位小写十六进制串）的实际同步使用后台任务，持久化后返回
+  HTTP 202。提交期间的容量不足、同安装已有活动任务、任务身份冲突返回 HTTP 409。
+  同一 task ID 必须绑定相同安装和 plan ID；合法重复提交仅返回原任务，原计划已消费
+  时也可返回。不同安装不得查询或重用其他安装的任务结果。
+- `POST /local/sync/task` 仅接受 `task_id`，由原安装凭据查询。任务状态为 `queued`、
+  `running`、`completed`、`partial`、`failed` 或 `interrupted`，结果和进度持久化。
+  worker 开始和逐项写入边界复核当前凭据（含撤销、轮换和主体）、安装状态及同步授权。
+  进度以实际处理的来源条目计数，包括跳过、受阻和失败条目，不代表成功写入数；
+  扫描完成前仅报告 `phase=scanning`，之后报告 `phase=processing_sources` 和实际总数。
+- 安装锁、来源锁或空间锁忙的同步请求保留原计划供后续重试。已返回 202 的任务
+  以 `failed`、`error=ConflictError`、`result.retryable=true` 报告，锁释放后可以新 task ID
+  复用原 plan ID。重试仍须核对授权版本及来源内容；来源变化以 `error=PlanChanged`、
+  `result.changed=true`、`result.retryable=false` 要求重新预览。成功执行会消费计划，
+  合法重提同一任务不会重新写入。
 
-- CLI 实际同步、定时同步写入及 `sync recheck` 的 HTTP 等待时间为 120 秒；
-  预览和状态查询沿用 10 秒默认值。该值是客户端网络等待时间，不是服务端任务截止时间。
+- 新版 CLI 提交后台任务并轮询到终态；中断等待后可用 `sync task <host> <task-id>` 恢复查询。
+  提交、预览和状态查询沿用 10 秒默认 HTTP 等待；定时同步保留同步入口，
+  定时写入和 `sync recheck` 使用 120 秒。该值是网络等待时间，不是服务端任务截止时间。
   等待超时不取消已开始的处理，也不代表没有写入；客户端应明确提示并引导先查看状态，
   不因单次请求超时自动重发同一写入。
+- 定时同步明确被拒绝时不更新本周期执行时间，下一次调度检查可以重试；网络超时的
+  受理结果未知，保留周期等待，不能把它当作未写入立即重发。
+- 服务重载停止受理并等待运行任务结束后再释放 Runtime；进程重启将遗留活动任务
+  标为 `interrupted`，禁止自动重放。
 
 ## Adapter 接入契约
 

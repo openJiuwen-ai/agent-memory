@@ -575,12 +575,22 @@ WorkBuddy 的社区版与企业版按 edition 分开识别、接入和断开。�
 
 ### D15：宿主记忆同步
 
-- CLI 实际同步、`sync recheck` 和定时同步写入使用 120 秒 HTTP 请求等待时间；
-  预览、状态查询仍使用 10 秒默认值。同步可能串行执行多次抽取与写入，
-  单独延长长请求等待可减少过早超时，不扩大只读查询等待或写锁等待。
-- 请求超时只表示客户端结束等待，服务端可能继续执行，不能据此认定未写入或自动重发。
-  应先用 `sync status` 查看账本状态，必要时用 `sync recheck` 核对回执。
-  120 秒仍不能保证任意批量都完成；后台任务提交与进度查询留待后续改造。
+- CLI 实际同步显式传入 task ID 后以后台任务执行：`/local/sync` 校验冻结计划后持久化任务并返回 202，
+  worker 在服务 Runtime 内执行整批写入，`/local/sync/task` 按原安装令牌返回排队/运行/终态和
+  来源条目处理进度（含跳过、受阻和失败，不代表成功写入数，不按计划数量比例换算）。
+  CLI 默认轮询到终态；用户中断等待后可用 `sync task <宿主> <task-id>` 继续查询。
+  任务结果写在私有 `local_sync_tasks.db`，服务重载会停止新任务、取消尚未开始的任务并等待运行任务；
+  进程异常退出留下的 queued/running 记录标记为 interrupted，绝不自动重放。
+- 未传 task ID 的请求保留原有同步 HTTP 200/409 协议，供旧调用方和定时同步使用，
+  避免后台任务容量限制导致原调度器静默漏跑。明确拒绝的请求不记为本周期已执行。
+- 重复 task ID 必须匹配原安装与 plan ID，冲突返回 409；合法重提在计划已消费后仍返回原任务。
+  worker 开始及逐项写入前复核原凭据是否仍有效，撤销、轮换或授权变化拒绝写入。
+  已受理任务遇锁忙时报告可重试的 ConflictError，保留原计划，新 task ID 可重试原 plan ID；
+  来源变化则报告 PlanChanged 并要求重新预览。
+- 预览、状态查询仍使用 10 秒默认 HTTP 等待时间，`sync recheck` 使用 120 秒等待时间。
+  任务提交超时仍可能产生“是否已受理”未知结果，因此 CLI 在提交前显示 task ID，按该 ID 查询即可；
+  不能据客户端断开认定未写入或自动重发。interrupted 或结果未知时先核对任务状态和账本，
+  必要时用 `sync recheck` 检查回执后再决定是否重试。
 
 指定宿主目录后，把宿主自己保存的记忆导入 agent memory；可反复执行，在崩溃和并发下结果一致。
 
@@ -590,6 +600,7 @@ WorkBuddy 的社区版与企业版按 edition 分开识别、接入和断开。�
 jiuwen-memory sync grant  <宿主> [--install ID] --dir <目录>... [--types profile,fact,daily_log] [--sessions] [--project <空间>]
 jiuwen-memory sync        <宿主> [--install ID] [--dry-run] [--since 日期] [--limit N] [--mirror-deletes]
 jiuwen-memory sync status <宿主> [--install ID]
+jiuwen-memory sync task   <宿主> <task-id> [--install ID]
 jiuwen-memory sync recheck <宿主> [--install ID] [--op 操作ID]
 jiuwen-memory sync resolve <宿主> [--install ID] --op 操作ID --action adopt|abandon|discard
 jiuwen-memory sync revoke <宿主> [--install ID]
