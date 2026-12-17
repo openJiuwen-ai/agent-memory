@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-16 |
+| 最近一次修订日期 | 2026-12-17 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -459,6 +459,10 @@ verify_audit 的参数、授权、专用 guard、尝试审计及资源上限见 
 
 samples 的每项为上述 Proof 字段；返回体不含事件正文、密钥、凭据或 ok 字段。
 缺外部可信锚点无法识别整库回退到合法前缀；本地密钥轮换状态不跨重启持久化。
+
+## 受信宿主恢复已签发的普通用户密钥
+
+`InMemoryKeyStore.restore_user_key(actor, api_key)` 仅供受信宿主在启动时恢复已核对的本地用户凭据。它校验单一组织内的用户身份和密钥格式，复用签发时的 Argon2id 注册路径，固定角色为 USER。重复指纹（含已撤销记录）、角色冲突、agent 身份或包含资源维度的身份均拒绝。该方法不对远程调用开放，不修改 `PrincipalKeyStore` 抽象契约。
 
 ## Trusted 主体公开初始化
 

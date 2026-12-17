@@ -2,7 +2,9 @@
 
 使用 docker compose 将 agent-memory 接入真实后端，作为常驻 HTTP 服务运行。
 
-本目录维护三套相互独立的部署文件：
+JiuwenSwarm 企业版部署到 Kubernetes 时，见 [独立 HTTP 镜像](../../docker/jiuwenswarm-ee/README.md)。
+
+本目录维护三套相互独立的 Compose 部署文件：
 
 | 模式 | Compose | 镜像 | 配置 | 环境变量示例 |
 |---|---|---|---|---|
