@@ -251,8 +251,15 @@ class Browser:
             b"" if body is None else json.dumps(body).encode(),
             {"Content-Type": "application/json", "Origin": self.base, **headers},
         )
+        # Local may start a source probe for options, preview and apply (DSH/WorkBuddy).
+        # Keep status polling and unrelated requests on the short timeout.
+        probes_sources = (
+            route == "/v1/agent_import"
+            and isinstance(body, dict)
+            and body.get("action") in ("options", "preview", "apply")
+        )
         try:
-            with self.opener.open(request, timeout=5) as response:
+            with self.opener.open(request, timeout=30 if probes_sources else 5) as response:
                 return response.status, json.load(response)
         except HTTPError as response:
             with response:

@@ -73,6 +73,15 @@ pytestmark = pytest.mark.unit
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _start_http_thread(httpd: ThreadingHTTPServer) -> threading.Thread:
+    # Keep real requests, but avoid waiting for the default 500 ms poll on every shutdown.
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True,
+    )
+    thread.start()
+    return thread
+
+
 class _Authenticator:
     def __init__(
         self,
@@ -226,8 +235,7 @@ def fixture_http_endpoint(request):
     layers = [OFFLINE, *getattr(request, "param", [])]
     server = HttpServer.build(load_config(layers), security_runtime=runtime)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls())
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    thread = _start_http_thread(httpd)
     try:
         yield f"http://127.0.0.1:{httpd.server_port}", server
     finally:
@@ -241,8 +249,7 @@ def fixture_http_endpoint(request):
 def http_endpoint_without_security_runtime():
     server = HttpServer.build(load_config([OFFLINE]))
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls())
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    thread = _start_http_thread(httpd)
     try:
         yield f"http://127.0.0.1:{httpd.server_port}", server
     finally:
@@ -256,8 +263,7 @@ def http_endpoint_without_security_runtime():
 def dev_http_endpoint():
     server = HttpServer.build(load_config([OFFLINE]), security_runtime=build_dev_security_runtime())
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls())
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    thread = _start_http_thread(httpd)
     try:
         yield f"http://127.0.0.1:{httpd.server_port}", server
     finally:
@@ -331,8 +337,7 @@ def http_endpoint_with_recording_permission():
     )
     server = HttpServer.build(config, security_runtime=runtime)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls())
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    thread = _start_http_thread(httpd)
     try:
         yield f"http://127.0.0.1:{httpd.server_port}", server
     finally:
@@ -359,8 +364,7 @@ def http_endpoint_with_denying_permission():
     )
     server = HttpServer.build(config, security_runtime=runtime)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls())
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    thread = _start_http_thread(httpd)
     try:
         yield f"http://127.0.0.1:{httpd.server_port}", server
     finally:
@@ -666,8 +670,7 @@ def test_fixed_dev_scope_boundary_requires_explicit_root(role, scope) -> None:
         )
     server = HttpServer.build(with_local_dev_security(load_config(layers)))
     with ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls()) as httpd:
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
+        thread = _start_http_thread(httpd)
         base_url = f"http://127.0.0.1:{httpd.server_port}"
         try:
             for method, payload in (
@@ -706,8 +709,7 @@ def test_fixed_dev_management_role_boundaries(role) -> None:
     server = HttpServer.build(config)
     seed_dev_management_space(server.api)
     with ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls()) as httpd:
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
+        thread = _start_http_thread(httpd)
         try:
             for method, payload, allowed_roles in DEV_MANAGEMENT_CASES:
                 status, body, _ = _request(
@@ -904,8 +906,7 @@ def test_mapped_dev_keeps_real_permission_checks_and_request_identity() -> None:
     assert "security" not in (original.settings.get("memory_api") or {})
     server = HttpServer.build(config)
     with ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls()) as httpd:
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
+        thread = _start_http_thread(httpd)
         url = f"http://127.0.0.1:{httpd.server_port}"
         payload = {"content": "user one memory", "scope": {"org": "local", "user": "u1"}}
         try:
@@ -1742,8 +1743,7 @@ def test_personal_http_portal_targets_its_bound_listener(tmp_path, monkeypatch, 
     config = with_local_dev_security(load_config([OFFLINE, {"http": http}]))
     server = HttpServer.build(config)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls())
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    thread = _start_http_thread(httpd)
     base_url = f"http://127.0.0.1:{httpd.server_port}"
     try:
         code, grant, _ = _request(base_url, "/portal/api/launch", b"{}", headers={
@@ -2028,8 +2028,7 @@ def test_portal_save_config_retries_latest_saved_version(tmp_path, monkeypatch):
     )
     server = HttpServer(load_config([OFFLINE]), runtime, runtime.security_runtime)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls())
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    thread = _start_http_thread(httpd)
     base_url = f"http://127.0.0.1:{httpd.server_port}"
     headers = {"Origin": base_url, "Content-Type": "application/json"}
     changes = {"version": 0, "changes": {"llm.default.params.llm_model": "after"}}
@@ -2242,8 +2241,7 @@ def test_default_personal_server_http_configuration_without_new_path(tmp_path):
     config = with_local_dev_security(load_config([{"memory_api": memory}]))
     server = HttpServer.build(config)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls())
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    thread = _start_http_thread(httpd)
     base_url = f"http://127.0.0.1:{httpd.server_port}"
     headers = {"Origin": base_url, "Content-Type": "application/json"}
     try:
@@ -2339,8 +2337,7 @@ def test_file_based_personal_server_config_persists_across_restart(tmp_path):
     )
     server = HttpServer.build(config)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls())
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    thread = _start_http_thread(httpd)
     base_url = f"http://127.0.0.1:{httpd.server_port}"
     headers = {"Content-Type": "application/json"}
     try:

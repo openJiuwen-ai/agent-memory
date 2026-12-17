@@ -77,6 +77,13 @@ LongMemEval 的断点属于评测编排，保持在 `evaluation/` 内。检索�
 - **Markers**：`@pytest.mark.unit`（快速确定性）、`@pytest.mark.integration`（跨组件，可能跳过）。
 - **运行**：`pytest`（全量）；`pytest -m unit`（仅单测）；`pytest tests/unit/retrieval/`（按模块）。
 
+### 单测耗时与隔离
+
+- 新增或修改单测时，用 `pytest -m unit --durations=20 <测试路径>` 检查慢项。分别看 setup、call 和 teardown，并关注参数化用例重复装配的累计开销。单条合计超过 1 秒时，优先消除无关开销；确需保留时在 PR 中说明原因和实测耗时。
+- 只隔离与断言无关的依赖。例如，验证 SDK 读写时可替换 Portal 启动操作，保留配置装配、鉴权和读写链路。验证进程、协议、文件锁或并发行为时保留对应的真实边界。
+- 用事件或可控时钟驱动状态变化，避免靠固定休眠或等待生产超时来推进测试。保留有界等待、退出断言和资源清理。
+- 不得通过删减断言、跳过用例或弱化安全检查来提速。将用例移入集成测试前，确认对应场景仍由 CI 执行。
+
 ## 代码风格
 
 - **类型注解**：使用 PEP 585 内置泛型（`list[X]`、`dict[K, V]`）和 PEP 604 联合类型（`X | Y`、`X | None`）；禁止从 `typing` 导入 `List` / `Dict` / `Set` / `Optional` / `Union` / `Tuple` 等已被内置语法替代的别名。`Callable`、`Awaitable`、`Mapping`、`Sequence`、`Iterator` 等抽象基类从 `collections.abc` 导入（UP035 强制）；仅 `TYPE_CHECKING`、`Any` 等无等价物的仍从 `typing` 导入。由 ruff `UP` 规则集强制（`UP042` StrEnum 迁移除外，见 `pyproject.toml`）。
