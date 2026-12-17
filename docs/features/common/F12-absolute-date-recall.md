@@ -5,9 +5,9 @@
 | 项 | 值 |
 |---|---|
 | 日期 | 2026-10-24 |
-| 影响范围 | `jiuwen_memory/common/time_utils.py`（共享日期解析，保留日/月粒度）、`jiuwen_memory/retrieval/query_parser_impl/time_parse.py`（查询侧回退）、`jiuwen_memory/ingest/ingestor_impl/simple_ingestor.py`（写入侧 `t_event`） |
+| 影响范围 | `jiuwen_memory/common/time_utils.py`（共享日期解析，保留日/月粒度）、`jiuwen_memory/retrieval/query_parser_impl/time_parse.py`（查询侧回退）、`jiuwen_memory/ingest/ingestor_impl/simple_ingestor.py`（写入侧 `t_event`）、`jiuwen_memory/control/engine_impl/update_support.py`（更新正文时重推导 `t_event`） |
 | 测试基线 | TDD 新增用例全绿；全量 unit 失败集合与干净 HEAD 基线一致（既有测试隔离 flakiness，零新增） |
-| Refs | issue #252（查"6月8日"无法命中记忆里的"6月8日"）、AGENTS.md 约束「歧义情况默认归档」 |
+| Refs | issue #252（查"6月8日"无法命中记忆里的"6月8日"）、issue #493（OVERWRITE 不重推导 `t_event`）、AGENTS.md 约束「歧义情况默认归档」 |
 
 ## 背景
 
@@ -119,3 +119,12 @@ Schema 属性有精度标记。旧 DAY 以连续两个 UTC 零点表达一天，
 - 自动时序解析将「2025年8月至2025年9月」解释为本地 8 月 1 日零点至 10 月 1 日零点（不含）。
   两端分别换算，避免误收 7 月 31 日或 10 月 1 日的日精度记录。年、月属性仍以 UTC 零点
   标记年月，自动规则检索时换算为本地日界，显式查询仍按调用方时刻过滤，避免修改存量数据和属性去重键。
+
+## 更新正文时重推导（issue #493）
+
+- `update` 的 `content` 实质改写（`patch.content != old.content`，`OVERWRITE` 与 `SUPERSEDE` 共用）
+  在 control `apply_memory_patch` 中按与写入侧相同的 `first_absolute_date` + `local_calendar_boundary`
+  从新正文重推导 `temporal.t_event`（无日期置空），避免旧月份时间锚与新内容自相矛盾导致
+  新月份查询被时间窗排除、旧月份查询误导性命中。仅改非正文字段或等值正文不改变 `t_event`。
+- 拒绝的方案：在 update 管线重跑 LLM 抽取/分类（成本高且与直存正文推导规则不一致）；保留旧
+  `t_event` 仅在新正文含日期时覆盖（正文删日期后仍留下过期时间锚）。

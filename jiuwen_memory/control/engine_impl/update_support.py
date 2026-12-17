@@ -15,12 +15,16 @@ import copy
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from jiuwen_memory.common.errors import ConflictError, NotFoundError, ValidationError
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.time_utils import as_utc
+from jiuwen_memory.common.time_utils import (
+    as_utc,
+    first_absolute_date,
+    local_calendar_boundary,
+)
 from jiuwen_memory.common.type_def import (
     MESSAGE_ROLE_KEY,
     SYSTEM_T_VALID_KEY,
@@ -86,6 +90,11 @@ def apply_memory_patch(old: MemoryUnit, patch: MemoryPatch) -> MemoryUnit:
         # 置于 system_metadata.update 之后，防止内部绕过 API 校验直调时把旧/新角色键写回。
         new.system_metadata.pop(MESSAGE_ROLE_KEY, None)
         new.system_metadata.pop("role", None)
+        # 正文改写后事件时间锚随新内容重推导（与 SimpleIngestor 共用 first_absolute_date 规则）。
+        date_hit = first_absolute_date(new.content, datetime.now(UTC).astimezone())
+        new.temporal.t_event = (
+            local_calendar_boundary(date_hit) if date_hit is not None else None
+        )
     if patch.user_metadata is not None:
         new.user_metadata.update(patch.user_metadata)
     if patch.t_valid is not None:

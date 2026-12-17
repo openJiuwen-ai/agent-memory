@@ -8,7 +8,15 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import yaml
 
-from jiuwen_memory.api import BatchWriteItem, Context, Modality, Scope, assemble_runtime
+from jiuwen_memory.api import (
+    BatchWriteItem,
+    Context,
+    MemoryPatch,
+    Modality,
+    Scope,
+    UpdateMode,
+    assemble_runtime,
+)
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.types import Role
@@ -250,3 +258,30 @@ def test_pre_epoch_date_write_and_search(env, day):
     assert start == unit.temporal.t_event < end
     hits = api.search(content, Context(project), security=security)
     assert {item.unit_id for item in hits.items} == {unit.id}
+
+
+def test_update_overwrite_rederives_event_time_from_new_content(env):
+    api, project, security = env
+    unit = api.batch_add(
+        [BatchWriteItem(content="项目deadline是6月", system_metadata={"infer": False})],
+        project,
+        security=security,
+    ).outcomes[0].units[0]
+    assert unit.temporal.t_event.astimezone().month == 6
+
+    updated = api.update(
+        unit.id,
+        project,
+        MemoryPatch(content="项目deadline改为8月", mode=UpdateMode.OVERWRITE),
+        security=security,
+    )
+    assert updated.id == unit.id
+    assert updated.temporal.t_event.astimezone().month == 8, (
+        "OVERWRITE 改写月份后 t_event 应随新内容重推导"
+    )
+    august = api.search("8月", Context(project), security=security)
+    assert {item.unit_id for item in august.items} == {unit.id}, "按新月份查询应命中改期后的条目"
+    june = api.search("6月", Context(project), security=security)
+    assert unit.id not in {item.unit_id for item in june.items}, (
+        "按旧月份查询不应再命中改期后的条目"
+    )
