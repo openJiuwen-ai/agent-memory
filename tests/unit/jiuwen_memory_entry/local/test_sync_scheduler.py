@@ -2,6 +2,7 @@
 
 import threading
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -119,7 +120,11 @@ def test_sync_scheduler_stops_after_in_flight_request(tmp_path, monkeypatch, pha
     old_thread = threads[0]
     try:
         assert entered.wait(2.0), "old scheduler did not reach the blocked request"
-        service_module.LocalService._stop_sync_scheduler(instance)
+        # The request cannot finish before release. Simulate only the expired join,
+        # then restore the real join for the worker-exit assertion and cleanup.
+        with patch.object(old_thread, "join", return_value=None) as blocked_join:
+            service_module.LocalService._stop_sync_scheduler(instance)
+            blocked_join.assert_called_once_with(timeout=5.0)
         assert old_thread.is_alive(), "request should remain blocked after bounded shutdown"
         if restart:
             instance._sync_last.clear()
