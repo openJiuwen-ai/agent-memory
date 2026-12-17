@@ -6,6 +6,7 @@ from __future__ import annotations
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
@@ -251,9 +252,14 @@ def test_swarm_completion_recovers_close_without_rewriting_final_memory(tmp_path
     store.close()
 
 
-def test_swarm_close_permission_denial_preserves_committed_memory_and_stops(tmp_path):
+@pytest.mark.parametrize("deny_read", [False, True])
+def test_swarm_close_permission_denial_preserves_committed_memory_and_stops(
+    tmp_path, deny_read,
+):
     api = TaskApi()
     api.deny_close = "task-a"
+    api.deny_get = deny_read
+    api.receipt = SimpleNamespace(operation_id="kernel-op")
     service, store = _service(tmp_path, api, host="jiuwenswarm")
     _pending(store)
     service.complete_swarm_task(None, "p1", "s1", "task-a", "t1", "all deliverables done")
@@ -263,6 +269,8 @@ def test_swarm_close_permission_denial_preserves_committed_memory_and_stops(tmp_
 
     assert result.status == "stopped"
     assert "final memory was saved" in result.reason
+    assert bool(result.refs) is not deny_read
+    assert result.operation_id == ("" if deny_read else "kernel-op")
     assert operation.status == "stopped"
     assert operation.request is None
     assert operation.receipt["status"] == "committed"
@@ -270,9 +278,28 @@ def test_swarm_close_permission_denial_preserves_committed_memory_and_stops(tmp_
     assert api.tasks["task-a"]["state"] == "open"
     assert len(api.adds) == 1
     assert api.mutations == []
+    assert operation.receipt["operation_id"] == "kernel-op"
 
+    replayed = _capture(service)
+    assert replayed.status == "stopped"
+    assert replayed.reason == result.reason
+    assert bool(replayed.refs) is not deny_read
+    assert replayed.operation_id == ("" if deny_read else "kernel-op")
     retried = service.retry(None, operation.local_op_id)
     assert retried.status == "stopped"
+    assert retried.reason == result.reason
+    assert bool(retried.refs) is not deny_read
+    assert retried.operation_id == ("" if deny_read else "kernel-op")
+    assert len(api.adds) == 1
+    assert api.mutations == []
+
+    if deny_read:
+        api.deny_get = False
+        readable_replay = _capture(service)
+        assert readable_replay.status == "stopped"
+        assert readable_replay.refs
+        assert readable_replay.operation_id == "kernel-op"
+    assert _capture(service, answer="different answer").status == "conflict"
     assert len(api.adds) == 1
     assert api.mutations == []
     store.close()
@@ -754,16 +781,45 @@ def test_stopped_record_releases_the_lock(tmp_path):
 
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
-    # A stopped record whose request was already cleaned up: advancing cannot write and
-    # returns a non-terminal CaptureResult, but the record itself is terminal.
+    # A stopped record whose request was already cleaned up stays stopped on retry.
     service._turns.update_operation(op_id, status="stopped", request=None)
     before = len(api.adds)
     hooks._operation_lock(op_id)
-    service.retry(None, op_id)
+    result = service.retry(None, op_id)
+    assert result.status == "stopped"
+    assert result.reason == "operation was stopped"
+    assert "final memory was saved" not in result.reason
     assert len(api.adds) == before
     assert op_id not in hooks._OPERATION_LOCKS, (
         "a stopped record is terminal for locking even though no CaptureResult says so"
     )
+
+
+def test_partial_write_stopped_after_permission_loss_does_not_claim_commit(tmp_path):
+    api = FakeApi()
+    service, op_id = _frozen_partial(tmp_path, api)
+    refs = [{"unit_id": "u1", "scope": {"org": "local", "space": "p1"}}]
+    api.receipt = SimpleNamespace(
+        status="partial", operation_id="kernel-key", refs=refs,
+        retry_action="retry_original_write",
+    )
+    api.fail = PermissionDeniedError("write permission revoked")
+    api.deny_get = True
+
+    result = service.retry(None, op_id)
+    operation = service._turns.get_operation_by_id(op_id)
+    write_attempts = len(api.adds)
+
+    assert result.status == "stopped"
+    assert "final memory was saved" not in result.reason
+    assert result.refs == [] and result.operation_id == ""
+    assert operation.status == "stopped"
+    assert operation.receipt["refs"] == refs
+
+    replay = service.retry(None, op_id)
+    assert replay.status == "stopped"
+    assert replay.reason == result.reason
+    assert len(api.adds) == write_attempts
 
 
 def test_stop_without_prompt_uses_the_recall_user_text(tmp_path):

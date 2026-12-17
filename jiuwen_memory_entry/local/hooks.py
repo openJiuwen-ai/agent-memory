@@ -1022,7 +1022,9 @@ class HookService:
         lock = _operation_lock(operation.local_op_id)
         with lock:
             current = self._turns.get_operation_by_id(operation.local_op_id) or operation
-            if current.status == "committed":
+            if current.status == "stopped":
+                result = self._stopped_result(security, current)
+            elif current.status == "committed":
                 receipt = current.receipt or {}
                 refs, operation_id = self._echo(
                     security,
@@ -1273,6 +1275,11 @@ class HookService:
                 "completion_status": "permission_denied",
                 "completion_error": "PermissionDeniedError",
                 "task_state": "open" if task_was_open else "unknown",
+                "stop_reason": (
+                    "final memory was saved, but task completion was denied; task remains open"
+                    if task_was_open else
+                    "final memory was saved, but permission denied task status verification"
+                ),
             }
             self._turns.update_operation(
                 operation.local_op_id,
@@ -1280,18 +1287,7 @@ class HookService:
                 receipt=stopped_receipt,
                 request=None,
             )
-            return CaptureResult(
-                "stopped",
-                local_op_id=operation.local_op_id,
-                event_id=operation.event_id,
-                refs=list(receipt.get("refs") or []),
-                operation_id=str(receipt.get("operation_id", "")),
-                reason=(
-                    "final memory was saved, but task completion was denied; task remains open"
-                    if task_was_open else
-                    "final memory was saved, but permission denied task status verification"
-                ),
-            )
+            return self._stopped_result(security, operation, stopped_receipt)
         except Exception as exc:  # noqa: BLE001 - recovery retries closure, never the memory write
             self._turns.update_operation(
                 operation.local_op_id, status="partial", receipt=receipt,
@@ -1325,19 +1321,8 @@ class HookService:
         if operation.install_id != self._policy.install_id:
             raise ValidationError("the operation belongs to another install")
         if operation.status == "stopped":
-            receipt = operation.receipt or {}
             _forget_operation_lock(local_op_id)
-            return CaptureResult(
-                "stopped",
-                local_op_id=local_op_id,
-                refs=list(receipt.get("refs") or []),
-                operation_id=str(receipt.get("operation_id", "")),
-                reason=(
-                    "final memory was saved, but task completion was denied; task remains open"
-                    if receipt.get("task_state") == "open"
-                    else "final memory was saved, but permission denied task status verification"
-                ),
-            )
+            return self._stopped_result(security, operation)
         if operation.status == "rejected":
             return CaptureResult(
                 "rejected", local_op_id=local_op_id, reason="the frozen write was rejected"
@@ -1432,6 +1417,33 @@ class HookService:
                 return [], ""
         return refs, operation_id
 
+    def _stopped_result(
+        self, security, operation: Operation, receipt: dict | None = None
+    ) -> CaptureResult:
+        receipt = receipt or operation.receipt or {}
+        refs, operation_id = self._echo(
+            security,
+            list(receipt.get("refs") or []),
+            str(receipt.get("operation_id", "")),
+        )
+        task_completion_denied = (
+            receipt.get("completion_status") == "permission_denied"
+            and receipt.get("status") == "committed"
+        )
+        reason = (
+            str(receipt.get("stop_reason") or "task completion was denied after memory commit")
+            if task_completion_denied else
+            str(receipt.get("stop_reason") or "operation was stopped")
+        )
+        return CaptureResult(
+            "stopped",
+            local_op_id=operation.local_op_id,
+            event_id=operation.event_id,
+            refs=refs,
+            operation_id=operation_id,
+            reason=reason,
+        )
+
     def _retry_from_receipt(
         self,
         security,
@@ -1474,16 +1486,12 @@ class HookService:
                     "refs": refs,
                     "retry_action": retry_action,
                     "reason": type(exc).__name__,
+                    "stop_reason": "write permission is no longer valid; only receipt checks remain",
                 },
             )
             _forget_operation_lock(operation.local_op_id)
-            return CaptureResult(
-                "stopped",
-                local_op_id=operation.local_op_id,
-                refs=refs,
-                operation_id=operation_id,
-                reason="write permission is no longer valid; only receipt checks remain",
-            )
+            stopped = self._turns.get_operation_by_id(operation.local_op_id) or operation
+            return self._stopped_result(security, stopped)
 
     @staticmethod
     def _nonterminal(operation: Operation, reason: str) -> CaptureResult:

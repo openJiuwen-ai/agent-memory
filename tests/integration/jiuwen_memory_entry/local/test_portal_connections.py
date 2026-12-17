@@ -2565,6 +2565,15 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                         time.sleep(0.1)
                     raise AssertionError("Portal did not report the completed operation")
 
+                def call_after_reload(browser, action, payload):
+                    deadline = time.monotonic() + 20
+                    while time.monotonic() < deadline:
+                        status, body = browser.call(action, payload)
+                        if status != 503 or body.get("error") != "Reloading":
+                            return status, body
+                        time.sleep(0.1)
+                    return status, body
+
                 if is_destination:
                     wait_for_agents(operator, lambda state: not state["busy"] and any(
                         client["host"] == "codex" and client["status"] == "disconnected"
@@ -2606,7 +2615,9 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                             time.sleep(0.1)
                         else:
                             pytest.fail("deferred reload did not run after the import completed")
-                    code, rows = reader.call("list", personal_list(source="dsh"))
+                    code, rows = call_after_reload(
+                        reader, "list", personal_list(source="dsh"),
+                    )
                     assert code == 200 and rows["count"] == 4, rows
         finally:
             model.shutdown()
