@@ -142,11 +142,16 @@ def test_unusable_registration_cannot_offer_workbuddy(tmp_path, desktop_releases
     assert not any(r.host == "workbuddy" for r in probe_all(ScanGrant(allowed=True)).results)
 
 
-def test_existing_web_and_registered_desktop_are_separate(tmp_path, desktop_releases):
+def test_existing_web_and_registered_desktop_are_separate(tmp_path, desktop_releases, monkeypatch):
+    # The web profile requires CLI installation evidence in addition to its directory.
+    launcher = tmp_path / "dsh.exe"
+    launcher.touch()
+    monkeypatch.setattr(shutil, "which", lambda name: str(launcher) if name == "dsh" else None)
     root = tmp_path / "JIUWEN_DSH_HOME" / "profiles"
     (root / "web").mkdir(parents=True)
     results = [r for r in probe_all(ScanGrant(allowed=True)).results if r.host == "dsh"]
     assert {r.instance["profile"] for r in results} == {"desktop", "web"}
+    assert all(r.state == "found" for r in results)
     assert not (root / "desktop").exists()
     assert [r.instance["profile"] for r in results if r.memory_roots] == ["web"]
 
