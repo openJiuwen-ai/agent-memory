@@ -96,6 +96,16 @@ class _AuthorizedStoreProxy:
         }:
             return member
 
+        if name == "mget_for_recall":
+            def recall_read(scope, keys, *, access=None):
+                def authorize_owner(owner):
+                    self._security.authorize(access, owner, StorageAction.GET, self._resource)
+
+                authorize_owner(scope)
+                return member(scope, keys, authorize_owner=authorize_owner)
+
+            return recall_read
+
         if name == "compare_and_swap_many":
             def compare_many(scope, writes=None, *, access=None):
                 # 兼容 KVStore 的单参数批写及 DomainStore 显式传入归属域的调用。
@@ -174,7 +184,7 @@ def _action_for_store_method(
     if name in {"search", "search_batch", "recall", "seed_ids", "incident_edges", "locate"}:
         return StorageAction.SEARCH
     if name in {
-        "get", "mget", "exists", "scan", "list", "stat",
+        "get", "mget", "mget_for_recall", "exists", "scan", "list", "stat",
         "profile_input_high_watermark", "profile_input_owner_scopes", "profile_input_page",
         "consolidation_vectors", "consolidation_members", "consolidation_cluster_revision",
         "summary_headers",

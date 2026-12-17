@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
-from jiuwen_memory.common.errors import BackendError, NotFoundError, ValidationError
+from jiuwen_memory.common.errors import (
+    BackendError,
+    NotFoundError,
+    PermissionDeniedError,
+    ValidationError,
+)
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.security.cryptography import CryptographyProducer, CryptographyProvider
 from jiuwen_memory.common.security.types import CryptoContext
@@ -74,6 +80,35 @@ def _kv(
 
 def _aad_payload(aad: bytes) -> dict:
     return json.loads(aad.decode("utf-8"))
+
+
+def test_recall_mget_decrypts_using_stored_scope() -> None:
+    kv, raw, encryption = _kv()
+    query_scope = Scope(org="acme", user="alice")
+    owner = replace(query_scope, session="s-1")
+    key = memory_key("one")
+    kv.insert(owner, key, b"session memory")
+    kv.insert(replace(owner, user="bob"), key, b"foreign memory")
+
+    assert kv.mget_for_recall(query_scope, [key, memory_key("missing"), key]) == [
+        (owner, key, b"session memory"),
+    ], "AAD 应绑定落盘 Scope，不能使用不带 session 的查询 Scope 解密"
+    assert len(encryption.decrypt_calls) == 1
+    assert raw.get(owner, key) != b"session memory"
+
+
+def test_recall_owner_denial_precedes_decryption() -> None:
+    kv, _, encryption = _kv()
+    owner = Scope(org="acme", user="alice", session="private")
+    kv.insert(owner, memory_key("one"), b"secret")
+
+    def deny(scope):
+        assert scope == owner
+        raise PermissionDeniedError("private session")
+
+    with pytest.raises(PermissionDeniedError):
+        kv.mget_for_recall(replace(owner, session=""), [memory_key("one")], authorize_owner=deny)
+    assert not encryption.decrypt_calls, "拒绝实际 Scope 时不能解密正文"
 
 
 def test_encrypted_kv_compares_plaintext_and_changes_ciphertext_atomically() -> None:
