@@ -223,8 +223,6 @@ def test_swarm_completion_requires_the_selected_turn(tmp_path, target, session, 
 
 
 def test_swarm_completion_recovers_close_without_rewriting_final_memory(tmp_path):
-    from types import SimpleNamespace
-
     api = TaskApi()
     service, store = _service(tmp_path, api)
     _pending(store)
@@ -633,8 +631,6 @@ def _frozen_partial(tmp_path, api):
 
 
 def test_retry_uses_committed_receipt_without_writing(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     before = len(api.adds)
@@ -649,8 +645,6 @@ def test_retry_uses_committed_receipt_without_writing(tmp_path):
 
 
 def test_retry_reports_a_non_terminal_receipt_without_writing(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     before = len(api.adds)
@@ -688,8 +682,6 @@ def test_operation_lock_is_shared_across_hook_services(tmp_path):
 
 
 def test_capture_replay_consults_the_receipt_before_writing(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     before = len(api.adds)
@@ -734,8 +726,6 @@ def test_non_terminal_operation_keeps_its_lock(tmp_path):
 
 
 def test_terminal_receipt_releases_the_lock(tmp_path):
-    from types import SimpleNamespace
-
     from jiuwen_memory_entry.local import hooks
 
     api = FakeApi()
@@ -748,8 +738,6 @@ def test_terminal_receipt_releases_the_lock(tmp_path):
 
 
 def test_non_terminal_receipt_hides_refs_without_read_permission(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     api.deny_get = True
@@ -765,8 +753,6 @@ def test_non_terminal_receipt_hides_refs_without_read_permission(tmp_path):
 
 
 def test_non_terminal_receipt_echoes_refs_with_read_permission(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     refs = [{"unit_id": "u1", "scope": {"org": "local", "space": "p1"}}]
@@ -857,8 +843,6 @@ def test_purge_expired_removes_the_rows(tmp_path):
 
 
 def test_committed_operation_id_is_stable(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     api.receipt = SimpleNamespace(
         status="committed", operation_id="kernel-key", refs=[], retry_action=""
@@ -875,8 +859,6 @@ def test_committed_operation_id_is_stable(tmp_path):
 
 
 def test_partial_retry_action_replays_the_original_write(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     api.fail = None
@@ -891,8 +873,6 @@ def test_partial_retry_action_replays_the_original_write(tmp_path):
 
 
 def test_recover_then_retry_runs_recover_before_writing(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     api.fail = None
@@ -905,8 +885,6 @@ def test_recover_then_retry_runs_recover_before_writing(tmp_path):
 
 
 def test_permission_loss_stops_the_operation(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     api.receipt = SimpleNamespace(
