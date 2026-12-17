@@ -2044,6 +2044,15 @@ async function agentImportRequiresPreviewBeforeWriting(changedEgress = false) {
 }
 
 async function agentReextractsPreviouslyEmptyConversations(host, confirmedCount = 3) {
+  let expireNotice;
+  const timers = {
+    setTimeout(callback, delay) {
+      assert.equal(delay, 10000);
+      expireNotice = callback;
+      return callback;
+    },
+    clearTimeout,
+  };
   const client = {host, variant:'', status:'connected', found:true, target:`${host}-install`,
     import_target:`${host}-import`, history_importable:true};
   const actions = [];
@@ -2063,7 +2072,7 @@ async function agentReextractsPreviouslyEmptyConversations(host, confirmedCount 
     const job = {job_id:'reextract', state:'complete', without_output:confirmedCount, created_memories:0};
     state.import_jobs[client.import_target] = job;
     return response({job});
-  });
+  }, undefined, {timers});
   await page.run("switchTab('agents')");
   await page.get('agent-cards').children[0].children.flatMap(child => child.children)
     .find(child => child.textContent === '导入历史记忆').onclick();
@@ -2086,6 +2095,9 @@ async function agentReextractsPreviouslyEmptyConversations(host, confirmedCount 
     ['options', undefined], ['preview', undefined], ['preview', 'without_output'],
     ['apply', 'reextract'],
   ]);
+  assert.equal(page.get('agent-import-status').hidden, false);
+  expireNotice();
+  assert.equal(page.get('agent-import-status').hidden, true);
   assert.equal(page.get('agent-import-summary').textContent, '没有新增记忆。');
   assert.ok(page.get('agent-import-job').textContent.includes(`本次处理了 ${confirmedCount} 项，未生成新记忆`));
 }
@@ -2430,6 +2442,144 @@ async function agentImportShowsBusyBeforeStatusRefresh() {
     'an empty target-scoped list does not clear the global busy result');
 }
 
+async function agentStartupDoesNotReplayOldFailures() {
+  const failure = 'connect_failed:hermes';
+  const state = {availability:'ready', scanned:true, clients:[], busy:true, issues:[failure]};
+  let poll, expire;
+  const timers = {
+    setTimeout(callback, delay) {
+      if (delay === 10000) expire = callback;
+      else poll = callback;
+      return callback;
+    },
+    clearTimeout(callback) {
+      if (poll === callback) poll = null;
+      if (expire === callback) expire = null;
+    },
+  };
+  let grantFailed = true;
+  const page = setup((verb, body) => {
+    if (body.action === 'scan') throw new TypeError('Request interrupted');
+    if (body.action === 'enable' && grantFailed) return response({}, false, 500);
+    return response({...state});
+  }, undefined, {timers});
+  const message = page.get('agent-message');
+  await page.run("switchTab('agents')");
+  state.busy = false;
+  await poll();
+  assert.equal(message.textContent, '', 'a rejected operation can leave the previous issues intact');
+
+  await page.get('agent-scan').onclick();
+  await poll();
+  assert.equal(message.textContent, '', 'retrying status cannot confirm that a worker started');
+
+  page.get('agent-enable').onclick();
+  await page.get('agent-confirm-enable').onclick();
+  await poll();
+  assert.equal(message.textContent, '', 'a failed grant can leave the previous issues intact');
+
+  grantFailed = false;
+  page.get('agent-enable').onclick();
+  await page.get('agent-confirm-enable').onclick();
+  assert.match(message.textContent, /Hermes 接入未完成/, 'a fast auto-connect may fail identically');
+  expire();
+  assert.equal(message.textContent, '');
+
+  state.busy = true;
+  state.issues = [];
+  await page.run('loadAgents()');
+  state.busy = false;
+  state.issues = [failure];
+  await poll();
+  assert.match(message.textContent, /Hermes 接入未完成/, 'a cleared failure can recur after a worker finishes');
+}
+
+async function agentNoticesExpireWithoutLosingProgress() {
+  const scheduled = new Map();
+  const timers = {
+    setTimeout(callback, delay) {
+      scheduled.set(callback, delay);
+      return callback;
+    },
+    clearTimeout(callback) { scheduled.delete(callback); },
+  };
+  const expire = () => {
+    for (const [callback, delay] of [...scheduled]) {
+      if (delay !== 10000) continue;
+      scheduled.delete(callback);
+      callback();
+    }
+  };
+  const failed = 'connect_failed:hermes';
+  const old = {job_id:'old', install_id:'dsh', state:'complete'};
+  const running = {job_id:'new', install_id:'dsh', state:'running', processed:1, unprocessed:2};
+  const queued = {job_id:'next', install_id:'codex', state:'queued', queue_position:1};
+  const state = {
+    availability:'ready', scanned:true, busy:false, issues:[failed], import_tasks:[running, queued, old],
+    clients:[{host:'hermes', status:'available', found:true, target:'hermes'}],
+  };
+  let unavailable = false;
+  const page = setup(() => unavailable ? response({}, false, 403) : response(state), undefined, {timers});
+  await page.run("switchTab('agents')");
+  const tasks = page.get('agent-import-tasks');
+  const message = page.get('agent-message');
+  assert.equal(tasks.children.length, 2, 'initial history is not a new completion');
+  assert.equal(message.textContent, '', 'do not replay the last operation on page load');
+  const connect = () => page.get('agent-cards').children[0].children.at(-1).onclick();
+  await connect();
+  assert.match(message.textContent, /Hermes 接入未完成/);
+  state.import_tasks = [{...running, state:'complete'}, queued, old];
+  state.issues = [failed, 'worker_timeout'];
+  await page.run('loadAgents()');
+  assert.match(tasks.textContent, /导入完成/);
+  const beforePoll = [...scheduled.keys()].filter(key => scheduled.get(key) === 10000);
+  await page.run('loadAgents()');
+  assert.deepEqual([...scheduled.keys()].filter(key => scheduled.get(key) === 10000), beforePoll);
+  expire();
+  assert.equal(tasks.children.length, 1);
+  assert.match(tasks.textContent, /排队中/);
+  assert.doesNotMatch(message.textContent, /Hermes/);
+  assert.match(message.textContent, /操作超时/);
+  assert.ok([...scheduled.values()].includes(800), 'the queue is still polled');
+  await page.run("switchTab('overview')");
+  await page.run("switchTab('agents')");
+  assert.doesNotMatch(message.textContent, /Hermes/);
+  assert.equal(tasks.children.length, 1);
+  state.issues = [failed];
+  await connect();
+  assert.match(message.textContent, /Hermes 接入未完成/, 'a new attempt can fail identically');
+  state.import_tasks = [{...queued, state:'interrupted'}, old];
+  await page.run('loadAgents()');
+  assert.equal(tasks.children.length, 1);
+  expire();
+  assert.equal(message.textContent, '');
+  assert.equal(page.get('agent-import-status').hidden, true);
+  assert.equal(scheduled.size, 0);
+
+  state.busy = true;
+  state.issues = [];
+  await connect();
+  state.busy = false;
+  state.issues = ['connect_failed:hermes:project_space_denied', 'connect_failed:codex:legacy_host_config'];
+  state.import_tasks = [];
+  state.import_jobs = {dsh:{...running, job_id:'retry', state:'partial'}, codex:{...queued, state:'running'}};
+  await page.run('loadAgents()');
+  assert.match(message.textContent, /HTTP 403/);
+  assert.equal(tasks.children.length, 2);
+  expire();
+  assert.equal(tasks.children.length, 1);
+  assert.match(tasks.textContent, /codex/);
+  assert.doesNotMatch(message.textContent, /HTTP 403/);
+  assert.match(message.textContent, /JIUWEN_MEMORY_HOME/);
+  state.issues = [failed];
+  await connect();
+  unavailable = true;
+  await page.run('loadAgents()');
+  expire();
+  assert.equal(message.textContent, page.run("textOf(msg('agentUnavailable'))"),
+    'expiring a prior failure must not overwrite a newer request error');
+}
+
 async function agentImportQueuesAnotherSourceWhileOneRuns() {
   const clients = [
     {host:'codex', variant:'', status:'connected', found:true, target:'codex-import',
@@ -2451,8 +2601,11 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
   };
   let poll;
   const timers = {
-    setTimeout(callback) { poll = callback; return callback; },
-    clearTimeout() { poll = null; },
+    setTimeout(callback, delay) {
+      if (delay === 800) poll = callback;
+      return callback;
+    },
+    clearTimeout(callback) { if (poll === callback) poll = null; },
   };
   const page = setup((verb, body) => {
     if (verb === 'agent_connections') return response(state);
@@ -2508,7 +2661,9 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
     {...queued, state:'running', processed:1, unprocessed:3, queue_position:1},
   ];
   await page.run('loadAgents()');
-  assert.match(page.get('agent-import-tasks').children[1].textContent, /正在导入 DSH.*已处理 1/);
+  const progress = page.get('agent-import-tasks').children[1];
+  assert.equal(progress.children[0].textContent, 'DSH 桌面版');
+  assert.equal(progress.children[1].textContent, '正在导入，已处理 1 项，待处理 3 项。');
 }
 
 async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
@@ -2590,6 +2745,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await agentImportGroupsExistingMemoryTypesUnderDetails();
   await workBuddySelectsProjectRootsBeforePreview();
   await agentImportShowsBusyBeforeStatusRefresh();
+  await agentStartupDoesNotReplayOldFailures();
+  await agentNoticesExpireWithoutLosingProgress();
   await agentImportQueuesAnotherSourceWhileOneRuns();
   await agentImportKeepsShowingDshProgressAfterClosingDialog(false);
   await agentImportKeepsShowingDshProgressAfterClosingDialog(true);

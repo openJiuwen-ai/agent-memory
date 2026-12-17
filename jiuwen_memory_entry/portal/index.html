@@ -562,8 +562,10 @@ ul.portrait-object-list li::before {
     .agent-card .source-icon { width:28px; height:28px; }
     .agent-card > button,.agent-card > .agent-actions { grid-column:2; grid-row:1; justify-self:end; }
     .agent-actions { display:flex; align-items:center; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
-    .agent-import-tasks { display:grid; gap:6px; margin-top:8px; }
-    .agent-import-task { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 12px; font-size:13px; }
+    #agent-import-status { white-space:normal; padding-block:10px; }
+    #agent-import-status-message { font-weight:600; }
+    .agent-import-tasks { display:grid; gap:4px; margin-top:6px; }
+    .agent-import-task { display:flex; flex-wrap:wrap; gap:2px 12px; }
     .agent-btn { min-height:30px; padding:4px 12px; font-size:13px; border-radius:6px; white-space:nowrap; }
     .agent-btn.quiet.danger:not(:disabled):hover { background:#fff0ee; border-color:#f1d0cb; }
     .agent-issue,.agent-verified,.agent-note { grid-column:1/-1; margin:6px 0 0 38px; font-size:12px; line-height:1.6; }
@@ -1069,8 +1071,8 @@ const messages = {
   agentImportTasks: ["导入任务", "Import tasks"],
   agentImportQueuePosition: [n => `排队中 · 第 ${n || 1} 位`, n => `Queued · position ${n || 1}`],
   agentImportProgress: [
-    (name, done, remaining) => `${name ? `正在导入 ${name} 的记忆` : '正在导入'}，已处理 ${done} 项，待处理 ${remaining} 项。`,
-    (name, done, remaining) => `${name ? `Importing memories from ${name}` : 'Importing'}. ${done} processed, ${remaining} remaining.`,
+    (done, remaining) => `正在导入，已处理 ${done} 项，待处理 ${remaining} 项。`,
+    (done, remaining) => `Importing. ${done} processed, ${remaining} remaining.`,
   ],
   agentImportBackground: ["关闭弹窗后，导入会在后台继续。", "Import continues in the background if you close this dialog."],
   agentImportBusy: [
@@ -2621,15 +2623,18 @@ const agentStatuses = {
   unverified:'agentUnverified', failed:'agentCheckFailed',
 };
 
-function agentFailure(host, issue) {
-  const key = {
+function agentFailureKey(issue) {
+  return {
     host_config_conflict:'agentHostConflict', project_space_denied:'agentProjectSpaceDenied', mcp_missing:'agentMcpMissing',
     legacy_host_config:'agentLegacyHostConflict',
     mcp_verifier_missing:'agentVerifierMissing', mcp_start_failed:'agentBridgeStart',
     mcp_service_failed:'agentBridgeService', mcp_timeout:'agentBridgeTimeout',
     mcp_handshake_failed:'agentBridgeHandshake', mcp_config_changed:'agentBridgeConfig',
   }[issue] || 'agentConnectFailed';
-  return msg(key, host);
+}
+
+function agentFailure(host, issue) {
+  return msg(agentFailureKey(issue), host);
 }
 
 function agentName(client) {
@@ -2649,7 +2654,50 @@ function agentDisplayName(client) {
   return joinText([name, client.label], ' · ');
 }
 
-function agentFeedback(message, tone = 'info') {
+const agentNoticeDuration = 10000;
+const importResultTimers = new Map();
+const connectionFailureTimers = new Map();
+let showingAgentIssues = false;
+
+// The first snapshot contains history. Keep expired keys until they leave the snapshot
+// so polling cannot restart their timers.
+function syncAgentNotices(timers, keys, initial, refresh) {
+  for (const [key, timer] of timers) {
+    if (keys.has(key)) continue;
+    clearTimeout(timer);
+    timers.delete(key);
+  }
+  for (const key of keys) {
+    if (timers.has(key)) continue;
+    const timer = initial ? null : setTimeout(() => {
+      timers.set(key, null);
+      refresh();
+    }, agentNoticeDuration);
+    timers.set(key, timer);
+  }
+}
+
+function updateAgentNotices(initial, action) {
+  const finished = agentImportRows().filter(job => !['queued', 'running'].includes(job.state));
+  syncAgentNotices(importResultTimers, new Set(finished.map(job => job.job_id)), initial, renderAgentImportTasks);
+  const failures = new Set(agentState.issues.filter(issue => {
+    if (!issue.startsWith('connect_failed:')) return false;
+    const reason = issue.split(':')[2];
+    return ['agentConnectFailed', 'agentProjectSpaceDenied'].includes(agentFailureKey(reason));
+  }));
+  // Only a direct result can confirm a fast retry without an intervening empty issues list.
+  if (!agentState.busy && ['connect', 'enable', 'verify'].includes(action)) {
+    for (const timer of connectionFailureTimers.values()) clearTimeout(timer);
+    connectionFailureTimers.clear();
+  }
+  // During target validation a busy snapshot can still contain the previous worker's issues.
+  syncAgentNotices(connectionFailureTimers, failures, initial || agentState.busy, () => {
+    if (showingAgentIssues) renderAgentIssues();
+  });
+}
+
+function agentFeedback(message, tone = 'info', fromIssues = false) {
+  showingAgentIssues = fromIssues;
   const el = $('agent-message');
   setText(el, message);
   el.classList.toggle('error', tone === 'error');
@@ -2686,10 +2734,10 @@ function activeAgentImport(target = null) {
     job.state === 'running' && (!target || job.install_id === target))?.install_id || null;
 }
 
-function agentImportProgress(job, name = '') {
+function agentImportProgress(job) {
   const processed = job.processed ?? ((job.added || 0) + (job.updated || 0)
     + (job.without_output || 0) + (job.failed || 0));
-  return msg('agentImportProgress', name, processed, job.unprocessed || 0);
+  return msg('agentImportProgress', processed, job.unprocessed || 0);
 }
 
 function agentImportJobLabel(job) {
@@ -2782,7 +2830,7 @@ function agentCard(client, busy) {
 
 function renderAgents() {
   if (!agentState) return;
-  const {availability, clients, auto_connect:auto, scanned, busy, issues, service_url:url} = agentState;
+  const {availability, clients, auto_connect:auto, scanned, busy, service_url:url} = agentState;
   const canManage = availability === 'ready' || (availability === 'uninitialized' && !!agentState.document_root);
   const working = busy || agentSending;
   const policyBadge = $('agent-policy-state');
@@ -2809,26 +2857,7 @@ function renderAgents() {
     ? msg('agentTotal', clients.length, connected) : msg('agentSupported', clients.length);
   setText($('agent-count'), count);
   const grid = $('agent-cards');
-  const importTasks = agentImportRows();
-  const taskList = $('agent-import-tasks');
-  taskList.replaceChildren(...importTasks.map(job => {
-    const sources = clients.filter(client => client.import_target === job.install_id);
-    const sourceName = sources.length > 1 && sources[0].host === 'dsh'
-      ? 'DSH' : sources.length ? agentDisplayName(sources[0]) : '';
-    const status = job.state === 'queued'
-      ? msg('agentImportQueuePosition', job.queue_position)
-      : job.state === 'running' && job.unprocessed != null
-        ? agentImportProgress(job, sourceName) : agentImportJobLabel(job);
-    const row = node('div', undefined, 'agent-import-task');
-    row.append(node('span', sourceName || job.install_id));
-    row.append(node('span', status));
-    return row;
-  }));
-  taskList.hidden = !importTasks.length;
-  $('agent-import-status').hidden = !importTasks.length;
-  const statusMessage = $('agent-import-status-message');
-  const statusTitle = importTasks.length ? msg('agentImportTasks') : '';
-  if (statusMessage.textContent !== textOf(statusTitle)) setText(statusMessage, statusTitle);
+  renderAgentImportTasks();
   grid.replaceChildren(...clients.map(client => agentCard(client, working)));
   if ($('agent-import-dialog').open) {
     const selection = agentImportSelection;
@@ -2843,6 +2872,36 @@ function renderAgents() {
     // Keep feedback inline on the active button; only show a neutral banner for untracked background work.
     return agentFeedback(agentPending ? '' : msg('agentWorking'), 'info');
   }
+  renderAgentIssues();
+}
+
+function renderAgentImportTasks() {
+  const {clients} = agentState;
+  const importTasks = agentImportRows().filter(job => importResultTimers.get(job.job_id) !== null);
+  const taskList = $('agent-import-tasks');
+  taskList.replaceChildren(...importTasks.map(job => {
+    const sources = clients.filter(client => client.import_target === job.install_id);
+    const sourceName = sources.length > 1 && sources[0].host === 'dsh'
+      ? 'DSH' : sources.length ? agentDisplayName(sources[0]) : '';
+    const status = job.state === 'queued'
+      ? msg('agentImportQueuePosition', job.queue_position)
+      : job.state === 'running' && job.unprocessed != null
+        ? agentImportProgress(job) : agentImportJobLabel(job);
+    const row = node('div', undefined, 'agent-import-task');
+    row.append(node('span', sourceName || job.install_id));
+    row.append(node('span', status));
+    return row;
+  }));
+  taskList.hidden = !importTasks.length;
+  $('agent-import-status').hidden = !importTasks.length;
+  const statusMessage = $('agent-import-status-message');
+  const statusTitle = importTasks.length ? msg('agentImportTasks') : '';
+  if (statusMessage.textContent !== textOf(statusTitle)) setText(statusMessage, statusTitle);
+}
+
+function renderAgentIssues() {
+  const {clients} = agentState;
+  const issues = agentState.issues.filter(issue => connectionFailureTimers.get(issue) !== null);
   const notes = issues.map(issue => {
     if (issue.startsWith('connect_failed:')) {
       const [, host, reason] = issue.split(':');
@@ -2862,7 +2921,7 @@ function renderAgents() {
       operator_homes_unavailable:'agentOperatorHomes', agent_import_busy:'agentImportBusy'}[issue] || 'agentFailed');
   }).filter(Boolean);
   const hasError = issues.some(issue => !['kept_changes', 'kept_modified_skill'].includes(issue));
-  agentFeedback(joinText(notes, '\n'), hasError ? 'error' : 'info');
+  agentFeedback(joinText(notes, '\n'), hasError ? 'error' : 'info', true);
 }
 
 async function loadAgents(action = 'status', target = null, initialize = false, rowKey = null) {
@@ -2886,10 +2945,12 @@ async function loadAgents(action = 'status', target = null, initialize = false, 
     if (initialize) body.initialize = true;
     const data = await request('agent_connections', body);
     if (sequence !== agentRequest || activeTab !== 'agents') return false;
+    const initial = !agentState;
     agentState = {
       ...data,
       clients: data.clients.filter(client => !(client.host === 'workbuddy' && client.variant === 'enterprise')),
     };
+    updateAgentNotices(initial, action);
     agentFailures = 0;
     agentSending = false;
     if (!data.busy) {
