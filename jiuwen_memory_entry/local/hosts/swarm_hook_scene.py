@@ -269,15 +269,15 @@ def _merge_project_space_hits(ordinary: str, scene_name: str, hits: list[dict]) 
 
 
 def _search_project_space_sync(
-    api, security, scope: Scope, query: str, top_k: int,
+    api, security, scope: Scope, query: str, top_k: int, *, project: str,
 ) -> list[dict]:
-    """Explicitly search ``Scope(org, space)`` through normal API PEP for project task memories."""
+    """Search the installed space through API PEP, narrowed by the scene's business project."""
     project_scope = Scope(org=scope.org, space=scope.space)
     payload = {
         "query": query,
         "context": {
             "scope": asdict(project_scope),
-            "extensions": {"coords": {"project": scope.space}},
+            "extensions": {"coords": {"project": project}} if project else {},
         },
         "top_k": min(max(1, int(top_k)), MAX_TOP_K),
         "disclosure": "l2",
@@ -304,7 +304,10 @@ async def _recall_with_project_space(
         return await ordinary_recall
     hits_task = asyncio.to_thread(
         options.space_executor.run,
-        partial(_search_project_space_sync, api, security, scope, request.query, top_k),
+        partial(
+            _search_project_space_sync, api, security, scope, request.query, top_k,
+            project=resolve_recall_project(request.scene),
+        ),
         options.profile_timeout,
     )
     ordinary, hits = await asyncio.gather(ordinary_recall, hits_task)
