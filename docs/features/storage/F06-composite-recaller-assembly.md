@@ -121,3 +121,15 @@
   也从 `store_manager.<inst>.params` 再下移到 `params.domain_stores.<name>`。
   本文拒绝方案里的「让 recaller 不再依赖 Storage（改注入裸端口）」仍然成立且未被采纳——
   E 组走的是相反方向：不是把 recaller 从 storage 摘出去，而是把它收进来。
+
+### 2026-12-06 增量：可选 multi-channel QMD recaller
+
+`CompositeDomainStore.for_manager` 在上述基础装配之后增加默认关闭的 opt-in 分支：
+`domain_stores.<name>.multi_channel_qmd_enabled=true` 时追加一个
+`multi_channel_qmd_recaller` 选择键，缺省 target 为 `multi_channel_qmd`；未开启时
+既有召回列表与七个基础 `*_recaller` 选择键的行为不变。该 recaller 返回
+`RecallChannel.QMD`，参数与过滤边界见 S06。
+
+此分支位于非文档 Composite 数据面的组装路径；文档模式在 shadow / graph 装配后提前
+返回，不会仅因该开关而追加 QMD recaller。本文原有「默认同步组装七路」及验证数字
+只对应当时的基础装配，不改写为包含本可选实现。

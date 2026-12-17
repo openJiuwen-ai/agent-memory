@@ -7,6 +7,7 @@ from abc import abstractmethod
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from time import perf_counter
+from typing import Any
 from uuid import uuid4
 
 from jiuwen_memory.common.log import get_logger
@@ -123,6 +124,9 @@ class RetrieveState:
     items: list[RetrievedItem] = field(default_factory=list)
     result: RetrievalResult | None = None
     property_recall: Future | None = None
+    # multi-channel 请求局部算法状态；普通 pipeline 保持 None。
+    # Request-local multi-channel algorithm state; None for the ordinary pipeline.
+    multi_channel_state: Any = None
 
     @classmethod
     def start(cls, scope: Scope, query: RetrievalQuery) -> RetrieveState:

@@ -1,4 +1,4 @@
-"""Recall channel tests for keyword, vector, and graph recall."""
+"""Recall channel tests and QMD-private point loading."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import pytest
 from jiuwen_memory.common.embedder.embedder_impl.hashing_embedder import HashingEmbedder
 from jiuwen_memory.common.errors import BackendError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import WhitespaceTokenizer
-from jiuwen_memory.common.type_def import RetrievalPipeline, normalize
+from jiuwen_memory.common.type_def import RetrievalPipeline, Scope, normalize
 from jiuwen_memory.common.type_def.entity import (
     EntityOperation,
     EntityOpType,
@@ -27,6 +27,9 @@ from jiuwen_memory.retrieval.types import ParsedQuery, RecallChannel, RetrievalQ
 from jiuwen_memory.storage.domain_store_impl import CompositeDomainStore
 from jiuwen_memory.storage.domain_store_impl.graph_recaller import GraphRecaller
 from jiuwen_memory.storage.domain_store_impl.keyword_recaller import KeywordRecaller
+from jiuwen_memory.storage.domain_store_impl.multi_channel_qmd_recaller import (
+    _load_qmd_units,
+)
 from jiuwen_memory.storage.domain_store_impl.vector_recaller import VectorRecaller
 from jiuwen_memory.storage.entity_impl.in_memory_entity_store import InMemoryEntityStore
 from jiuwen_memory.storage.fulltext_impl.in_memory_fulltext_store import InMemoryFulltextStore
@@ -87,6 +90,54 @@ class _PayloadFulltextStore(InMemoryFulltextStore):
 
     def get(self, scope, ids):
         pytest.fail("payload recall must not call get")
+
+
+class _QmdCountingKV(InMemoryKVStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.get_calls = 0
+        self.mget_calls = 0
+
+    def get(self, scope: Scope, key: str) -> bytes:
+        self.get_calls += 1
+        return super().get(scope, key)
+
+    def mget(self, scope: Scope, keys: list[str]) -> list[bytes]:
+        self.mget_calls += 1
+        return super().mget(scope, keys)
+
+
+def test_qmd_loader_splits_missing_batch_and_skips_bad_record(scope, unit_factory) -> None:
+    kv = _QmdCountingKV()
+    for uid in ("u1", "u2", "u3"):
+        kv.insert(scope, memory_key(uid), dumps(unit_factory(uid, uid, scope=scope)))
+    kv.insert(scope, memory_key("bad"), "中文".encode("gbk"))
+
+    units = _load_qmd_units(kv, scope, ["u3", "missing", "bad", "u1"])
+
+    assert [unit.id for unit in units] == ["u3", "u1"], "缺失和坏记录省略，顺序保持不变"
+    assert kv.get_calls == 0, "QMD 私有 loader 不应退化为逐条 GET"
+    assert kv.mget_calls > 1, "缺失区间通过二分后的有界 MGET 重读"
+
+
+def test_qmd_loader_chunks_ids_and_preserves_duplicates(
+    monkeypatch: pytest.MonkeyPatch, scope, unit_factory,
+) -> None:
+    monkeypatch.setattr(
+        "jiuwen_memory.storage.domain_store_impl.multi_channel_qmd_recaller."
+        "_QMD_MGET_CHUNK",
+        2,
+    )
+    kv = _QmdCountingKV()
+    for uid in ("u1", "u2", "u3"):
+        kv.insert(scope, memory_key(uid), dumps(unit_factory(uid, uid, scope=scope)))
+
+    units = _load_qmd_units(kv, scope, ["u1", "u2", "u3", "u1"])
+
+    assert [unit.id for unit in units] == ["u1", "u2", "u3", "u1"], "重复 ID 不去重"
+    assert kv.mget_calls == 2, "每 2 个 ID 一批"
+    assert _load_qmd_units(kv, scope, []) == []
+    assert kv.mget_calls == 2, "空输入不访问 KV"
 
 
 def test_keyword_payload_recall_preserves_maxp_and_query(scope) -> None:
