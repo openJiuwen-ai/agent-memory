@@ -469,6 +469,10 @@ ConfigSource
 
 ### 同实例晚绑定（优先）与多实例切换（次选）
 
+`RoutingKVStore.auxiliary_key_max_chars` 取自当前绑定或活动的 KV。Schema 属性索引在
+一次 Scope 变更内通过 `bind_coordination` 绑定存储，在同一实例上选择成员键格式和执行写删。
+下次变更重新解析活动存储。该属性由后端提供，无需新增 YAML 配置。
+
 ```text
 优先——同实例晚绑定：
   装配期仅预装一套 embedder.default → target: openai

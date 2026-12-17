@@ -128,6 +128,10 @@ class EncryptedKVStore(KVStore, ConditionalKV):
     def security(self) -> StoreSecurity:
         return self._store_security
 
+    @property
+    def auxiliary_key_max_chars(self) -> int | None:
+        return self._raw.auxiliary_key_max_chars
+
     def backend_info(self) -> tuple[str, str | None]:
         return self._raw.backend_info()
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import threading
@@ -248,7 +249,7 @@ class SchemaPropertyIndex:
         先写修复标记再删 watermark：删除失败时标记仍在，读侧不会信任旧索引。
         """
 
-        with self._scope_lock(scope):
+        with self._scope_lock(scope, validate_keys=False):
             self._put(scope, _SCOPE_REPAIR_KEY, b"1")
             self._begin_mutation(scope)
 
@@ -335,7 +336,7 @@ class SchemaPropertyIndex:
     ) -> None:
         self._put(
             scope,
-            _membership_key(identity.entity_key, unit_id),
+            _membership_key(identity.entity_key, unit_id, compact=self._compact_memberships()),
             unit_id.encode("utf-8"),
         )
         self._put(scope, _pointer_key(unit_id), _encode_pointer(identity, unit_id))
@@ -420,7 +421,19 @@ class SchemaPropertyIndex:
         identity: SchemaPropertyIdentity,
         unit_id: str,
     ) -> None:
-        self._kv.delete(scope, _membership_key(identity.entity_key, unit_id))
+        compact = self._compact_memberships()
+        key = _membership_key(identity.entity_key, unit_id, compact=compact)
+        self._kv.delete(scope, key)
+        if not compact:
+            # A previous writer may have used compact leaves even on wide stores.
+            # Never send an overlong legacy key to a constrained store.
+            short = _membership_key(identity.entity_key, unit_id, compact=True)
+            if self._kv.exists(scope, short):
+                self._kv.delete(scope, short)
+
+    def _compact_memberships(self) -> bool:
+        limit = self._kv.auxiliary_key_max_chars
+        return limit is not None and limit < _HEX_MEMBER_LENGTH
 
     def _put(self, scope: Scope, key: str, value: bytes) -> None:
         """Implement idempotent upsert through the common KV CRUD contract."""
@@ -434,13 +447,18 @@ class SchemaPropertyIndex:
                 self._kv.update(scope, key, value)
 
     @contextmanager
-    def _scope_lock(self, scope: Scope):
+    def _scope_lock(self, scope: Scope, *, validate_keys: bool = True):
         key = (id(self._kv), *_scope_key(scope))
         with _LOCKS_GUARD:
             entry = _LOCKS.setdefault(key, _ScopeLockEntry(threading.RLock()))
             entry.users += 1
         try:
-            with entry.lock:
+            # Pin the selected KV for the whole mutation, including capability lookup.
+            with entry.lock, self._kv.bind_coordination(self._kv.coordination_key()):
+                if validate_keys:
+                    limit = self._kv.auxiliary_key_max_chars
+                    if limit is not None and limit < _COMPACT_MEMBER_LENGTH:
+                        raise BackendError("KV key limit is too small for schema membership")
                 yield
         finally:
             with _LOCKS_GUARD:
@@ -484,8 +502,17 @@ def _membership_entity_digest(membership_key: str) -> str | None:
     return entity_digest
 
 
-def _membership_key(entity_key: str, unit_id: str) -> str:
-    return f"{_membership_prefix(entity_key)}{_digest(unit_id)}"
+def _membership_key(entity_key: str, unit_id: str, *, compact: bool = False) -> str:
+    prefix = _membership_prefix(entity_key)
+    if not compact:
+        return prefix + _digest(unit_id)
+    digest = hashlib.sha256(unit_id.encode("utf-8")).digest()
+    return prefix + base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+# Both key segments are fixed-width digests regardless of the input text.
+_HEX_MEMBER_LENGTH = len(_membership_key("", ""))
+_COMPACT_MEMBER_LENGTH = len(_membership_key("", "", compact=True))
 
 
 def _pointer_key(unit_id: str) -> str:

@@ -92,6 +92,7 @@ RoutingDomainStore 的文档读取保留授权的 `collective_path`、团队坐�
    EncryptedKV 支持显式 opt-in；统一开关开启时由 manager 装配保护全部 KV/FS。启用加密时：
    `RoutingKVStore` 挂在 encrypted 的 raw，禁止把 Routing 包在加密层外面（见 F01 §2.1.5 / S08）。
    未启用加密时，`RoutingKVStore` 可直接作为 `kv_store.default`。
+   `auxiliary_key_max_chars` 与 CRUD 使用相同的绑定实例，未绑定时随当前活动存储解析。
 
 10. **全后端静态加密是装配期开关**
     `globals.storage_encryption_enabled` 默认 false，严格接受 bool 或 true/false 字符串。
