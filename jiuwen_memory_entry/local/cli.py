@@ -234,7 +234,9 @@ def _install(home: MemoryHome) -> int:
             interpreter = Path(recorded)
     except OSError:
         pass
-    arguments = [str(interpreter), "-m", "jiuwen_memory_entry.local.service", str(home.root)]
+    arguments = [
+        str(interpreter), "-m", "jiuwen_memory_entry.local.service", str(home.root.absolute())
+    ]
     if sys.platform == "darwin":
         path = Path.home() / "Library" / "LaunchAgents" / "com.jiuwen.memory.plist"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1335,6 +1337,8 @@ def _run_scan(args) -> int:
     if not home.service_config.exists():
         return _not_initialized(home)
     if args.scan_action == "run":
+        if __name__ == "__main__" and args.background:
+            home = home.enter_background_directory(worker=True)
         return _scan_run(home, args)
     grant = load_scan_grant(home)
     if args.scan_action == "status":

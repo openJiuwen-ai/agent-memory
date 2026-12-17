@@ -96,10 +96,10 @@ def service(tmp_path, monkeypatch):
 
 
 @contextmanager
-def running_service(home, log):
+def running_service(home, log, *, command=None):
     with log.open("wb") as output:
         process = subprocess.Popen(
-            [sys.executable, "-m", "jiuwen_memory_entry.local.service", str(home.root)],
+            command or [sys.executable, "-m", "jiuwen_memory_entry.local.service", str(home.root)],
             stdin=subprocess.DEVNULL,
             stdout=output,
             stderr=subprocess.STDOUT,
@@ -125,6 +125,95 @@ def _stop_process(process):
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
+
+
+@pytest.mark.parametrize("frozen", [False, True], ids=["source", "frozen"])
+def test_service_releases_host_directory_while_serving(tmp_path, monkeypatch, frozen):
+    home = MemoryHome(tmp_path / "memory")
+    host = tmp_path / ".jiuwenswarm"
+    host.mkdir()
+    for variable in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(variable, str(tmp_path / variable))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    init_home(
+        home, document_root=tmp_path / "documents",
+        model=ModelSettings(llm_base_url="http://127.0.0.1:1/v1", llm_model="offline"),
+    )
+    _local_only(home.service_config)
+    # Keep dependencies on PYTHONPATH but require the source launcher's workers
+    # to find the package themselves after leaving the original working directory.
+    source = Path(__file__).resolve().parents[4]
+    paths = os.getenv("PYTHONPATH", "").split(os.pathsep)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(
+        p for p in paths if p and Path(p).resolve() != source
+    ))
+    (home.root / "jiuwen_memory_entry.py").write_text(
+        "raise RuntimeError('imported from writable data directory')", encoding="utf-8"
+    )
+    # Mirror the launcher's chdir and -m dispatch, then run the real service.
+    bootstrap = (
+        "import os, runpy, sys\n"
+        "if os.name == 'nt': import pywintypes\n"
+        "sys.path[0] = sys.argv.pop(1)\n"
+        "os.chdir(sys.argv.pop(1))\n"
+        "if sys.argv.pop(1) == 'frozen': sys.frozen = True\n"
+        "runpy.run_module('jiuwen_memory_entry.local.service', run_name='__main__')"
+    )
+    mode = "frozen" if frozen else "source"
+    relative_home = os.path.relpath(home.root, host)
+    command = [sys.executable, "-c", bootstrap, str(source), str(host), mode, relative_home]
+    with running_service(home, tmp_path / "service.log", command=command) as discovery:
+        cwd = Path(f"/proc/{discovery.pid}/cwd")
+        if cwd.exists():
+            assert cwd.samefile(home.root), "service did not enter the memory home"
+        renamed = host.rename(tmp_path / "swarm.bak")
+        renamed.rmdir()
+        assert live_discovery(home) == discovery, "service changed after releasing host cwd"
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(operator_url(home))
+        status, result = browser.call("list", personal_list())
+        assert status == 200, result
+        if not frozen:
+            browser.perform("scan")
+        assert not host.exists(), "Portal access recreated the host directory"
+
+
+def test_service_scan_worker_runs_from_memory_home(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local import service as service_module
+
+    host = tmp_path / "starter"
+    host.mkdir()
+    home = MemoryHome(tmp_path / "memory")
+    init_home(home, document_root=tmp_path / "docs", model=ModelSettings())
+    monkeypatch.chdir(host)
+    child = home.enter_background_directory()
+    host.rmdir()
+    (child.root / "jiuwen_memory_entry.py").write_text(
+        "raise RuntimeError('loaded a module from the data directory')", encoding="utf-8"
+    )
+    # Start the scheduled worker without granting it access to any real clients.
+    monkeypatch.setattr(service_module, "load_scan_grant", lambda _: ScanGrant(allowed=True))
+    launch = subprocess.Popen
+    workers = []
+
+    def capture_worker(*args, **kwargs):
+        worker = launch(*args, **kwargs)
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(subprocess, "Popen", capture_worker)
+    resident = service_module.LocalService(child)
+    try:
+        assert resident.scan_tick(time.time()), "scheduled scan did not start"
+        (process,) = workers
+        code = process.wait(timeout=60)
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                _stop_process(worker)
+    log = (child.data_dir / "scan.log").read_text(encoding="utf-8", errors="replace")
+    assert code == 0 and "scan is not allowed" in log, log
+    assert not host.exists(), "background worker recreated the original working directory"
 
 
 def test_operator_portal_manages_memories_from_all_agents(service):

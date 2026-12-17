@@ -227,7 +227,7 @@ def _launch(
         _service_interpreter(home),
         "-m",
         "jiuwen_memory_entry.local.service",
-        str(home.root),
+        str(home.root.absolute()),
     ]
     env = service_env(home)
     env[_DETACHED_ENV] = detached

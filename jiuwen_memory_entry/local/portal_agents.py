@@ -446,7 +446,7 @@ class PortalAgentConnections:
             return True
 
     def _env(self):
-        env = os.environ.copy()
+        env = self.home.worker_env()
         if self.operator_homes:
             try:
                 homes = json.loads(
@@ -643,5 +643,8 @@ if __name__ == "__main__":
         http = HttpAgentTarget(int(port), Scope(**json.loads(owner)), host)
     if operation not in _WORKER_ACTIONS:
         raise SystemExit(2)
-    result = run_action(MemoryHome(Path(directory)), operation, selection, http)
+    worker_home = MemoryHome(Path(directory))
+    if http is None:
+        worker_home = worker_home.enter_background_directory(worker=True)
+    result = run_action(worker_home, operation, selection, http)
     sys.stdout.buffer.write(json.dumps(result).encode())

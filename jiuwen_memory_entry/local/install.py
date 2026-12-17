@@ -310,7 +310,7 @@ def _token_db(home: MemoryHome, settings: dict) -> str:
         .get("params", {})
     )
     path = str(params.get("db_path", "")).strip()
-    return path or str(home.data_dir / "tokens.db")
+    return home.storage_path(path) if path else str(home.data_dir / "tokens.db")
 
 
 def _install_dir(home: MemoryHome, install_id: str) -> Path:

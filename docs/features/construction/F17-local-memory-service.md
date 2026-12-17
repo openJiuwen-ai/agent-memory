@@ -214,6 +214,7 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
 - 所有客户端（JiuwenSwarm Provider、MCP 桥、Codex hook、DSH 插件、命令行）共用同一段拉起逻辑：读发现文件并探活 → 失败则取 `run/start.lock` → 再探活 → 仍失败则用固定解释器拉起服务子进程 → 等待就绪（超时按加载模型的耗时设，远长于 Portal 的 10 秒）。多个客户端并发只会起一个服务。
 - 已建立的本地连接遇到 `ConnectError` / `ConnectTimeout` 时重新读取发现文件和安装令牌，重建客户端后重试一次。只重试“连接尚未建立”的错误；已经发出的请求超时不重试，避免写入结果未知时重复提交。JiuwenSwarm Provider 与 continuity MCP 桥使用同一规则。
 - POSIX 服务在新会话中启动，Linux 有 systemd 时优先使用 `systemd-run --user`。Windows 优先选用 `pythonw.exe`，以 `DETACHED_PROCESS` 脱离父控制台，并用 `CREATE_BREAKAWAY_FROM_JOB` 申请脱离父 Job。系统拒绝 breakaway 时，以 `DETACHED_PROCESS` 重试。
+- 独立本机服务在各平台使用自己的记忆数据目录作为工作目录。打包启动器可能在分发 `-m` 前再次切换目录，Windows 还会锁定进程当前目录，因此在独立入口完成切换。进程内调用和前台命令保留调用者的工作目录。服务重载、定期扫描和本机 Portal 接入进程沿用原有相对存储路径的解析基准。普通 Python 子进程显式使用服务代码所在路径，避免从可写数据目录加载同名模块。若存储本身位于宿主目录内，仍可能因实际文件或监听句柄而占用该目录。服务退出条件沿用 D7。
 - 解释器固定为安装时的环境（推荐 `uv tool install JiuwenMemory[local]`），不随拉起方的 `sys.executable` 变化。
 - `service.json` 带协议版本：客户端版本不匹配时，服务空闲则重启为新版本，否则报错提示。
 
