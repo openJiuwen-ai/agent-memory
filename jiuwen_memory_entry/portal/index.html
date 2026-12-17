@@ -561,7 +561,8 @@ ul.portrait-object-list li::before {
     .agent-card .badge { flex:none; }
     .agent-card .source-icon { width:28px; height:28px; }
     .agent-card > button,.agent-card > .agent-actions { grid-column:2; grid-row:1; justify-self:end; }
-    .agent-actions { display:flex; align-items:center; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
+    .agent-actions { display:flex; align-items:center; flex-wrap:wrap; justify-content:flex-end; gap:12px; }
+    .agent-actions > button { flex:0 0 auto; }
     #agent-import-status { white-space:normal; padding-block:10px; }
     #agent-import-status-message { font-weight:600; }
     .agent-import-tasks { display:grid; gap:4px; margin-top:6px; }
@@ -588,7 +589,7 @@ ul.portrait-object-list li::before {
     .agent-import-job .agent-note { margin-left:0; }
     @media(max-width:600px) {
       .agent-card { column-gap:10px; padding:12px 14px; }
-      .agent-card > .agent-actions { grid-column:1/-1; grid-row:2; justify-self:start; margin:8px 0 0 38px; }
+      .agent-card > .agent-actions { grid-column:1/-1; grid-row:2; justify-self:start; max-width:calc(100% - 38px); margin:8px 0 0 38px; }
     }
 </style><link rel="stylesheet" href="/portal/video.css"><link rel="stylesheet" href="/portal/task_memory.css"></head>
 <body><main id="session-expired" class="notice error" role="alert" hidden data-i18n="sessionExpired">访问会话已失效，请从应用重新打开记忆管理。</main><div id="portal-shell" class="app-shell"><aside class="module-sidebar"><div class="brand"><strong data-i18n="brand">记忆管理</strong></div><nav role="tablist" aria-label="页面导航" aria-orientation="vertical" data-i18n-label="pageNavigation"><button id="tab-overview" class="active" data-tab="overview" role="tab" aria-selected="true" aria-controls="overview" tabindex="0"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span data-i18n="overview">记忆概览</span></button>
@@ -2775,8 +2776,9 @@ function agentCard(client, busy) {
   }
   const canImport = agentState.history_import && client.history_importable === true
     && !!client.import_target;
+  let actions = null;
   if (connected || client.verify_target || canImport) {
-    const actions = node('div', undefined, 'agent-actions');
+    actions = node('div', undefined, 'agent-actions');
     if (client.verify_target) {
       const verify = button(msg(checking ? 'agentVerifying' : 'agentVerify'), () => {
         agentVerifications.set(rowKey, 'checking');
@@ -2817,7 +2819,7 @@ function agentCard(client, busy) {
         ? showAgentConsent(client, rowKey) : loadAgents('connect', client.target, false, rowKey),
       'agent-btn');
     connect.disabled = busy;
-    card.append(connect);
+    (actions || card).append(connect);
   }
   let issue = !checking && client.issue ? agentFailure(name, client.issue) : null;
   if (!issue && verification === 'unknown') issue = msg('agentVerifyUnknown');

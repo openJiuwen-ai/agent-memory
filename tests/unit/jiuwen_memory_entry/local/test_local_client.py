@@ -65,3 +65,19 @@ def test_connection_refusal_keeps_connection_error(client, monkeypatch):
     with pytest.raises(ServiceUnavailable, match="unreachable") as caught:
         client.post("/local/sync", {}, timeout=120.0)
     assert "may still be running" not in str(caught.value)
+
+
+def test_task_submission_timeout_identifies_the_task_without_resubmission(client, monkeypatch):
+    calls = []
+    task_id = "a" * 32
+
+    def urlopen(request, **kwargs):
+        calls.append(request)
+        raise TimeoutError("lost response")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(ServiceUnavailable) as caught:
+        client.post("/local/sync", {"task_id": task_id, "plan_id": "p"})
+    assert task_id in str(caught.value) and "sync task" in str(caught.value)
+    assert "may still be running" in str(caught.value)
+    assert len(calls) == 1, "a lost acceptance response must never resubmit the write"

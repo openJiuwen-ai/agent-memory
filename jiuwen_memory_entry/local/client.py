@@ -136,8 +136,16 @@ class ServiceClient:
                     and not (payload or {}).get("dry_run")
                 ):
                     message += (
-                        "; sync may still be running. Check `jiuwen-memory sync status` "
-                        "before retrying; a timeout does not mean no data was written"
+                        "; sync may still be running; a timeout does not mean "
+                        "no data was written"
                     )
+                    task_id = (payload or {}).get("task_id")
+                    if path == "/local/sync" and task_id:
+                        message += (
+                            f". Query task {task_id} with "
+                            "`jiuwen-memory sync task <host> <task-id>` before retrying"
+                        )
+                    else:
+                        message += ". Check `jiuwen-memory sync status` before retrying"
                 raise ServiceUnavailable(message) from exc
             raise ServiceUnavailable(f"memory service is unreachable: {exc}") from exc

@@ -95,6 +95,34 @@ def test_scan_writes_and_skips_repeat(tmp_path):
     ledger.close()
 
 
+@pytest.mark.parametrize("existing,new", [(9, 1), (5, 0), (0, 0)])
+def test_progress_counts_processed_sources_including_unchanged_items(tmp_path, existing, new):
+    api = API()
+    grant = new_grant([str(tmp_path)], types={"fact"}, target_space="init")
+    items = [
+        ImportItem(item_id=ItemId("fact", "MEMORY", str(index)), text=f"fact {index}")
+        for index in range(existing + new)
+    ]
+    progress = []
+    with closing(SyncLedger(tmp_path / "ledger.db")) as ledger:
+        engine = SyncEngine(api, ledger)
+        engine.run_scan(
+            None, _install(), Reader(ScanResult(items=items[:existing])), Access(), grant,
+        )
+
+        def report(done, total):
+            progress.append((done, total))
+            if done == existing:
+                assert len(api.added) == existing, "skipped sources have not written new outputs"
+
+        result = engine.run_scan(
+            None, _install(), Reader(ScanResult(items=items)), Access(), grant,
+            progress_callback=report,
+        )
+    assert (result.added, result.skipped) == (new, existing)
+    assert progress == [(index, existing + new) for index in range(existing + new + 1)]
+
+
 def test_source_lock_blocks_another_ledger_from_reading_the_same_history(tmp_path):
     entered, release = Event(), Event()
     reads = []

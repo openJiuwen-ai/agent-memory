@@ -2675,11 +2675,15 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                 def call_after_reload(browser, action, payload):
                     deadline = time.monotonic() + 20
                     while time.monotonic() < deadline:
-                        status, body = browser.call(action, payload)
+                        try:
+                            status, body = browser.call(action, payload)
+                        except (OSError, URLError):
+                            time.sleep(0.1)
+                            continue
                         if status != 503 or body.get("error") != "Reloading":
                             return status, body
                         time.sleep(0.1)
-                    return status, body
+                    raise AssertionError("Portal could not list imported memories after reload")
 
                 if is_destination:
                     wait_for_agents(operator, lambda state: not state["busy"] and any(

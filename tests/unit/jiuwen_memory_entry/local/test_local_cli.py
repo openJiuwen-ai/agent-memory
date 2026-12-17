@@ -1361,7 +1361,7 @@ def test_scan_status_lists_the_grant(tmp_path, monkeypatch, capsys):
     assert f"{tmp_path / 'projects'} (user-added)" in output
     assert "depth: 4" in output and "auto-connect: on" in output
     assert f"dismissed: {key}" in output
-    assert "needs manual action: dsh|/homes/me/.dsh|desktop|||" in output
+    assert f"needs manual action: {load_scan_grant(home).manual[0]}" in output
     assert "waiting for sync authorization:" in output
     assert "  codex-1 (no install record)" in output
 
@@ -1608,8 +1608,12 @@ def test_sync_apply_failure_after_a_successful_preview_exits_nonzero(
         @staticmethod
         def post(path, payload, **kwargs):
             calls.append(payload)
+            if path == "/local/sync/task":
+                return 200, {"state": "partial", "result": {
+                    "failed": [["codex:memories#0", "LLMTimeoutError"]], "plan_id": "",
+                }}
             if payload.get("plan_id"):
-                return 200, {"failed": [["codex:memories#0", "LLMTimeoutError"]], "plan_id": ""}
+                return 202, {"state": "queued", "task_id": payload["task_id"]}
             return 200, {"failed": [], "plan_id": "plan-1"}
 
     monkeypatch.setattr(cli, "ServiceClient", Fake)
@@ -1618,17 +1622,18 @@ def test_sync_apply_failure_after_a_successful_preview_exits_nonzero(
         "sync", "run", "codex", "--install", install_id, "--yes", "--home", str(home.root),
     ]
     assert cli.main(argv) == 1, "apply 阶段的 failed 也要让 sync 非零退出"
-    assert [payload["dry_run"] for payload in calls] == [True, False], (
+    assert [payload["dry_run"] for payload in calls[:2]] == [True, False], (
         "先只读预览、再带着 plan_id 执行"
     )
     assert calls[1]["plan_id"] == "plan-1"
     # 预览与最终报告都会打印，取最后一行：报告才是退出码的来源。
     report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
-    assert report["failed"] == [["codex:memories#0", "LLMTimeoutError"]]
+    assert report["result"]["failed"] == [["codex:memories#0", "LLMTimeoutError"]]
 
 
 @pytest.mark.parametrize("action, extra, expected", [
-    ("run", ["--yes"], [("/local/sync", None), ("/local/sync", 120.0)]),
+    ("run", ["--yes"], [("/local/sync", None), ("/local/sync", None),
+                         ("/local/sync/task", None)]),
     ("run", ["--dry-run"], [("/local/sync", None)]),
     ("recheck", [], [("/local/sync/recover", 120.0)]),
     ("status", [], [("/local/sync/status", None)]),
@@ -1644,6 +1649,10 @@ def test_sync_request_timeout_by_operation(tmp_path, monkeypatch, action, extra,
         @staticmethod
         def post(path, _payload, *, timeout=None):
             calls.append((path, timeout))
+            if path == "/local/sync/task":
+                return 200, {"state": "completed", "result": {"failed": []}}
+            if _payload.get("task_id"):
+                return 202, {"state": "queued"}
             return 200, {"failed": [], "plan_id": "plan-1"}
 
     monkeypatch.setattr(cli, "ServiceClient", Fake)
@@ -1652,7 +1661,7 @@ def test_sync_request_timeout_by_operation(tmp_path, monkeypatch, action, extra,
         "sync", action, "codex", "--install", install_id, *extra,
         "--home", str(home.root),
     ]) == 0
-    assert calls == expected, "only sync writes and recheck need the longer timeout"
+    assert calls == expected, "only recovery retains the longer timeout"
 
 
 def test_sync_timeout_is_not_automatically_retried(tmp_path, monkeypatch, capsys):
@@ -1662,6 +1671,7 @@ def test_sync_timeout_is_not_automatically_retried(tmp_path, monkeypatch, capsys
     home, install_id = _codex_sync_install(tmp_path)
     found = discovery_module.Discovery(1, 12345, 1, "test", str(home.root), 0.0)
     calls = []
+    submissions = []
 
     def urlopen(request, *, timeout):
         payload = json.loads(request.data)
@@ -1670,6 +1680,12 @@ def test_sync_timeout_is_not_automatically_retried(tmp_path, monkeypatch, capsys
             response = io.BytesIO(b'{"failed": [], "plan_id": "plan-1"}')
             response.status = 200
             return response
+        if request.full_url.endswith("/local/sync/task"):
+            assert payload["task_id"] == submissions[0]["task_id"]
+            response = io.BytesIO(b'{"state":"completed","result":{"added":1}}')
+            response.status = 200
+            return response
+        submissions.append(payload)
         raise TimeoutError("timed out")
 
     monkeypatch.setattr(cli, "live_discovery", lambda _home: found)
@@ -1677,11 +1693,19 @@ def test_sync_timeout_is_not_automatically_retried(tmp_path, monkeypatch, capsys
     assert cli.main([
         "sync", "run", "codex", "--install", install_id, "--yes", "--home", str(home.root),
     ]) == 1
-    assert calls == [10.0, 120.0], "a timeout must not resubmit a possibly executed write"
+    assert calls == [10.0, 10.0], "a timeout must not resubmit a possibly executed write"
     error = capsys.readouterr().err
-    assert "timed out after 120s" in error
-    assert "sync status" in error and "may still be running" in error
+    assert "timed out after 10s" in error
+    assert "sync task" in error and "may still be running" in error
     assert "unreachable" not in error
+    assert len(submissions) == 1
+    task_id = submissions[0]["task_id"]
+    assert task_id in error
+    assert cli.main([
+        "sync", "task", "codex", task_id, "--install", install_id, "--home", str(home.root),
+    ]) == 0
+    assert len(submissions) == 1, "resume must query the original task without submitting a write"
+    assert json.loads(capsys.readouterr().out)["result"]["added"] == 1
 
 
 def test_scan_distinguishes_connection_from_unconfirmed_import(tmp_path, monkeypatch, capsys):
@@ -1701,9 +1725,14 @@ def test_scan_distinguishes_connection_from_unconfirmed_import(tmp_path, monkeyp
     _terminal(monkeypatch, ["", "y", "y", "y"])
 
     def post(_client, path, payload, *, timeout=None):
+        if path == "/local/sync/task":
+            return 200, {"state": "partial", "result": {
+                "plan_id": "", "added": 1, "failed": [], "unconfirmed": 1,
+            }}
         assert path == "/local/sync"
-        plan_id = "p" if payload.get("dry_run") else ""
-        return 200, {"plan_id": plan_id, "added": 1, "failed": [], "unconfirmed": 1}
+        if payload.get("task_id"):
+            return 202, {"state": "queued"}
+        return 200, {"plan_id": "p", "added": 1, "failed": [], "unconfirmed": 1}
 
     monkeypatch.setattr(cli.ServiceClient, "post", post)
     assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 1
@@ -1721,12 +1750,17 @@ def test_sync_applies_eligible_items_and_checks_final_unconfirmed_count(
     calls = []
 
     def post(_client, path, payload, *, timeout=None):
+        if path == "/local/sync/task":
+            return 200, {
+                "state": "partial" if remaining else "completed",
+                "result": {"plan_id": "", "added": 1, "failed": [], "unconfirmed": remaining},
+            }
         assert path == "/local/sync"
         calls.append(payload)
         if payload["dry_run"]:
             return 200, {"plan_id": "p", "added": 1, "failed": [], "unconfirmed": 1}
         assert payload["plan_id"] == "p"
-        return 200, {"plan_id": "", "added": 1, "failed": [], "unconfirmed": remaining}
+        return 202, {"state": "queued", "task_id": payload["task_id"]}
 
     monkeypatch.setattr(cli, "live_discovery", lambda _home: argparse.Namespace(port=0))
     monkeypatch.setattr(cli.ServiceClient, "post", post)
@@ -1740,6 +1774,39 @@ def test_sync_applies_eligible_items_and_checks_final_unconfirmed_count(
     for command in ("status", "recheck"):
         hint = f'jiuwen-memory sync {command} codex --install {install_id} --home "{home.root}"'
         assert (hint in captured.err) is bool(remaining)
-    preview, applied = map(json.loads, captured.out.splitlines())
+    reports = [json.loads(line) for line in captured.out.splitlines() if line.startswith("{")]
+    preview, task = reports
+    applied = task["result"]
     assert preview["unconfirmed"] == 1
     assert applied["added"] == 1 and applied["unconfirmed"] == remaining
+
+
+@pytest.mark.parametrize("state,exit_code", [
+    ("completed", 0), ("partial", 1), ("failed", 1), ("interrupted", 1),
+])
+def test_sync_task_resumes_polling_and_returns_terminal_exit_code(
+    tmp_path, monkeypatch, capsys, state, exit_code,
+):
+    home, install_id = _codex_sync_install(tmp_path)
+    replies = iter([
+        {"state": "queued"},
+        {"state": "running", "progress": {"completed": 90, "total": 100}},
+        {"state": state, "result": {"added": 10}},
+    ])
+    calls = []
+
+    def post(client, path, payload, **kwargs):
+        calls.append((path, payload))
+        assert path == "/local/sync/task", "resuming must never resubmit writes"
+        return 200, next(replies)
+
+    monkeypatch.setattr(cli, "live_discovery", lambda home: SimpleNamespace(port=0))
+    monkeypatch.setattr(cli.ServiceClient, "post", post)
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    assert cli.main([
+        "sync", "task", "codex", "a" * 32, "--install", install_id, "--home", str(home.root),
+    ]) == exit_code
+    assert len(calls) == 3
+    output = capsys.readouterr().out
+    assert "90/100 sources processed" in output
+    assert json.loads(output.splitlines()[-1])["state"] == state
