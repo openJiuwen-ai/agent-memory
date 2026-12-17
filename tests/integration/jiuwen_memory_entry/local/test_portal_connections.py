@@ -2550,6 +2550,9 @@ def test_local_portal_disconnect_does_not_stop_history_import(
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
     monkeypatch.setenv("PATH", str(tmp_path))
+    agent_launcher(tmp_path, "codex")
+    agent_launcher(tmp_path, "dsh")
+    agent_launcher(tmp_path, "hermes")
     dsh = tmp_path / "JIUWEN_DSH_HOME"
     for variant in ("desktop", "web"):
         (dsh / "profiles" / variant).mkdir(parents=True)
@@ -2720,6 +2723,8 @@ def test_local_portal_disconnect_does_not_stop_history_import(
 def test_operator_import_uses_saved_host_directory_after_service_start(
     service, tmp_path, monkeypatch,
 ):
+    agent_launcher(tmp_path, "codex")
+    agent_launcher(tmp_path, "dsh")
     home, discovery = service
     target = Installation(
         "jiuwenswarm-late-target", "jiuwenswarm", "jiuwenswarm-late-target",
@@ -2756,7 +2761,9 @@ def test_operator_import_uses_saved_host_directory_after_service_start(
     dsh_key = cards["dsh", "web"]["import_target"]
     status, options = browser.call("agent_import", {"action": "options", "source_key": dsh_key})
     assert status == 200, options
-    assert options["roots"] == [str(dsh)]
+    assert [os.path.normcase(root) for root in options["roots"]] == [
+        os.path.normcase(str(dsh))
+    ]
     assert options["types"] == ["session_turn"]
 
     desktop = cards["dsh", "desktop"]

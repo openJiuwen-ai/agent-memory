@@ -308,29 +308,36 @@ def _probe_dsh(view: PathView) -> list[ProbeResult]:
     desktop_executable = desktop_first_launch(home)
     check_desktop_program = windows_desktop.winreg is not None
     missing = bool(directories) and dsh_command is None
-    results: list[ProbeResult] = []
-    for index, directory in enumerate(directories):
-        later = index > 0
-        profile = directory.name
+
+    def installed(profile: str) -> bool:
         if profile == "desktop":
-            installed = not check_desktop_program or desktop_executable is not None
-        else:
-            installed = dsh_command is not None
+            return not check_desktop_program or desktop_executable is not None
+        return dsh_command is not None
+
+    first_found = next(
+        (directory.name for directory in directories if installed(directory.name)), ""
+    )
+    session_profile = first_found or (directories[0].name if directories else "")
+    results: list[ProbeResult] = []
+    for directory in directories:
+        profile = directory.name
+        found = installed(profile)
+        owns_sessions = bool(first_found) and profile == first_found
         reasons = ["dsh command not found; hook installation is unavailable"] if missing else []
         if profile == "desktop" and check_desktop_program and desktop_executable is None:
             reasons.insert(
                 0, "DSH desktop executable not found; profile may be left after uninstall"
             )
-        if later:
-            reasons.append(f"sessions are shared with profile {directories[0].name}")
+        if session_profile and profile != session_profile:
+            reasons.append(f"sessions are shared with profile {session_profile}")
         results.append(
             ProbeResult(
                 host="dsh",
                 instance=_dsh_instance(profile=profile),
                 evidence=(str(directory.resolve()),),
-                memory_roots=() if later else (str(home.resolve()),),
-                importable=() if later else importable,
-                state="found" if installed else "suspected",
+                memory_roots=(str(home.resolve()),) if owns_sessions else (),
+                importable=importable if owns_sessions else (),
+                state="found" if found else "suspected",
                 reason="; ".join(reasons),
             )
         )

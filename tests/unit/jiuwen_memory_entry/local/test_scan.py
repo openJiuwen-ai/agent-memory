@@ -277,6 +277,40 @@ def test_dsh_sessions_belong_to_one_instance(homes):
     assert later.reason == "sessions are shared with profile desktop"
 
 
+def test_dsh_web_owns_shared_sessions_when_desktop_is_residual(homes, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+    from jiuwen_memory_entry.local.install import InstanceRef
+    from jiuwen_memory_entry.local.portal_catalog import import_sources, import_target
+
+    _no_host_programs(monkeypatch)
+    monkeypatch.setattr(windows_desktop, "winreg", object())
+    dsh_cli = homes.root / "programs" / "dsh.exe"
+    monkeypatch.setattr(
+        shutil, "which", lambda command: str(dsh_cli) if command == "dsh" else None,
+    )
+    desktop_dir = homes.dsh / "profiles" / "desktop"
+    web_dir = homes.dsh / "profiles" / "web"
+    desktop_dir.mkdir(parents=True)
+    web_dir.mkdir(parents=True)
+
+    report = probe_all(_ALLOWED)
+    desktop, web = _host(report, "dsh")
+    assert desktop.state == "suspected"
+    assert desktop.memory_roots == desktop.importable == ()
+    assert web.state == "found"
+    assert web.memory_roots == (str(homes.dsh.resolve()),)
+    assert web.importable == ("session_turn",)
+    source_key = import_target(
+        InstanceRef("dsh", str(homes.dsh.resolve()), profile="web")
+    )
+    source = import_sources(source_key, report)
+    assert source is not None
+    assert len(source.roots) == 1
+    expected_root = os.path.normcase(str(homes.dsh.resolve()))
+    assert os.path.normcase(source.roots[0]) == expected_root
+    assert source.types == ("session_turn",)
+
+
 def test_dsh_shared_sessions_note_keeps_missing_cli_reason(homes, monkeypatch):
     from jiuwen_memory_entry.local.hosts import windows_desktop
 
