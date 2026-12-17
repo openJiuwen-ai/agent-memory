@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from jiuwen_memory.common.errors import ConflictError, NotFoundError
@@ -369,6 +369,56 @@ class PostgresKVStore(PgStoreBase, KVStore, ConditionalKV):
             if key not in values:
                 raise NotFoundError(entity="key", key=key)
         return [values[key] for key in keys]
+
+    def mget_for_recall(
+        self, scope: Scope, keys: list[str], *,
+        authorize_owner: Callable[[Scope], None] | None = None,
+    ) -> list[tuple[Scope, str, bytes]]:
+        if not keys:
+            return []
+        clause, params = pg_scope_clause(scope, exact=False)
+        if authorize_owner is not None:
+            # Discover coordinates only; never fetch plaintext before owner authorization.
+            with wrap_backend("postgres recall owners"):
+                owners = self._fetch_all(
+                    "SELECT DISTINCT scope_org, scope_space, scope_user, "
+                    "scope_agent, scope_session "
+                    f"FROM {self._table_ref} WHERE {clause or 'TRUE'} AND key = ANY(%s) "
+                    "AND (expires_at IS NULL OR expires_at > "
+                    "extract(epoch from clock_timestamp()))",
+                    (*params, list(dict.fromkeys(keys))),
+                )
+            result = []
+            for row in owners:
+                owner = Scope(org=row[0], space=row[1], user=row[2], agent=row[3], session=row[4])
+                authorize_owner(owner)
+                # Exact reads prevent a newly inserted, unauthorized owner entering the batch.
+                result.extend(self._recall_exact_values(owner, keys))
+            return result
+        statement = f"""
+            SELECT scope_org, scope_space, scope_user, scope_agent, scope_session, key, value
+            FROM {self._table_ref}
+            WHERE {clause or 'TRUE'}
+              AND key = ANY(%s)
+              AND (expires_at IS NULL OR expires_at > extract(epoch from clock_timestamp()))
+        """
+        with wrap_backend(f"postgres recall mget {len(keys)} keys"):
+            rows = self._fetch_all(statement, (*params, list(dict.fromkeys(keys))))
+        return [
+            (Scope(org=row[0], space=row[1], user=row[2], agent=row[3], session=row[4]),
+             str(row[5]), bytes(row[6]))
+            for row in rows
+        ]
+
+    def _recall_exact_values(self, scope: Scope, keys: list[str]) -> list[tuple[Scope, str, bytes]]:
+        clause, params = pg_scope_clause(scope, exact=True)
+        with wrap_backend("postgres exact recall values"):
+            rows = self._fetch_all(
+                f"SELECT key, value FROM {self._table_ref} WHERE {clause} AND key = ANY(%s) "
+                "AND (expires_at IS NULL OR expires_at > extract(epoch from clock_timestamp()))",
+                (*params, list(dict.fromkeys(keys))),
+            )
+        return [(scope, str(key), bytes(value)) for key, value in rows]
 
     def exists(self, scope: Scope, key: str) -> bool:
         clause, params = pg_scope_clause(scope, exact=True)

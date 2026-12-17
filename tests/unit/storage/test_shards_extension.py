@@ -117,6 +117,18 @@ def test_get_in_shards_requires_shards() -> None:
         domain.get_in_shards(SCOPE, ["u1"], frozenset())
 
 
+def test_get_in_shards_keeps_exact_scope_with_duplicate_id_in_other_session() -> None:
+    _, domain, _ = build_stack()
+    other_scope = replace(SCOPE, session="other-session")
+    other = replace(unit("u1", tier=MemoryTier.WORKING), scope=other_scope)
+    domain.add(other_scope, [other])
+
+    result = domain.get_in_shards(SCOPE, ["u1", "missing"], frozenset({"profile"}))
+    assert result.found == [unit("u1")], "另一会话未选分片的同 ID 不能干扰精确点查"
+    assert result.missing_ids == ["missing"]
+    assert result.excluded_ids == []
+
+
 def test_get_in_shards_rejects_unknown_shard_names() -> None:
     """拼写错误的分片名必须报错，不能伪装成「记忆不在目标分片」。"""
     kv, domain, _ = build_stack()

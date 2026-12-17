@@ -6,14 +6,27 @@ import asyncio
 import os
 import time
 import uuid
+from dataclasses import replace
 
 import pytest
 
-from jiuwen_memory.common.errors import ConflictError, NotFoundError
-from jiuwen_memory.common.type_def import FilterClause, FilterGroup, FilterLogic, FilterOp, Scope
+from jiuwen_memory.common.errors import ConflictError, NotFoundError, PermissionDeniedError
+from jiuwen_memory.common.type_def import (
+    FilterClause,
+    FilterGroup,
+    FilterLogic,
+    FilterOp,
+    MemoryUnit,
+    Scope,
+    Segment,
+    memory_key,
+)
+from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.storage.kv_impl.postgres_kv import PostgresKVStore
+from jiuwen_memory.storage.security import StorageSecurity
 from jiuwen_memory.storage.types import VectorQuery, VectorRecord
 from jiuwen_memory.storage.vector_impl.pgvector_vector import PgVectorStore
+from tests.conftest import make_storage
 
 pytestmark = pytest.mark.integration
 
@@ -57,6 +70,48 @@ def test_postgres_bounded_maintenance_iteration_and_resume(pg_kv):
     remaining = list(store.migration_records(scope, after=first.cursor, max_value_bytes=16))
     assert len(remaining) == 135
     assert remaining[-1].key == "/memory/oversized" and remaining[-1].value is None
+
+
+def test_postgres_cross_session_recall_materializes_only_scoped_live_truth(pg_kv):
+    store, query_scope = pg_kv
+    owner = replace(query_scope, session="s-1")
+    unit = MemoryUnit(id="one", scope=owner, segments=[Segment(content="session memory")])
+    store.insert(owner, memory_key("one"), dumps(unit))
+    store.insert(owner, memory_key("expired"), dumps(replace(unit, id="expired")), ttl=0.01)
+    for axis in ("org", "space", "user"):
+        foreign_scope = replace(owner, **{axis: "foreign"})
+        store.insert(foreign_scope, memory_key("one"), dumps(replace(unit, scope=foreign_scope)))
+    domain = make_storage(kv=store).domain_store()
+    time.sleep(0.05)
+
+    assert domain.get_for_recall(query_scope, ["missing", "expired", "one", "one"]) == [
+        unit, unit,
+    ], "PostgreSQL 物化须下推候选键、Scope 和 TTL，不能跨用户或空间取同 ID"
+    assert domain.get(query_scope, ["one"]) == []
+    assert domain.get(owner, ["one"]) == [unit]
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_postgres_recall_checks_actual_owner_permission(pg_kv, allowed):
+    store, query_scope = pg_kv
+    owner = replace(query_scope, session="private")
+    unit = MemoryUnit(id="one", scope=owner, segments=[Segment(content="private memory")])
+    store.insert(owner, memory_key("one"), dumps(unit))
+    checked = []
+
+    class SessionSecurity(StorageSecurity):
+        def authorize(self, access, scope, action, resource):
+            checked.append(scope)
+            if scope == owner and not allowed:
+                raise PermissionDeniedError("private session")
+
+    domain = make_storage(kv=store, security=SessionSecurity()).domain_store()
+    if allowed:
+        assert domain.get_for_recall(query_scope, ["one"]) == [unit]
+    else:
+        with pytest.raises(PermissionDeniedError):
+            domain.get_for_recall(query_scope, ["one"])
+    assert query_scope in checked and owner in checked
 
 
 def _drop_schema(store, schema: str) -> None:
@@ -123,8 +178,6 @@ def test_postgres_kv_core_semantics(pg_kv) -> None:
 
 
 def test_postgres_conditional_private_state_and_recovery(pg_kv, privacy_crypto):
-    from dataclasses import replace
-
     from jiuwen_memory.storage.privacy_impl import EncryptedPrivacyStore, KVPrivacyStore
     from tests.unit.storage.test_kv_compare_and_swap import (
         test_cas_distinguishes_absent_empty_mismatch_update_and_delete as cas_contract,

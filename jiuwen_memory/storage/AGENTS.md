@@ -139,6 +139,18 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
    `CompositeDomainStore.list` 在文档模式下只读取 `shadow.list_units`，不合并 KV；
    即使同时装配 KV 端口，记忆列表、点读与文档更新/删除仍使用同一文档真源。
 
+   非文档检索物化由 `get_for_recall` / `recall_and_get` / `retrieve` 共用
+   `KVStore.mget_for_recall`，按 `scope_dims` 与检索型索引同口径读取候选键；
+   普通 `get` / `mget` / `list` 仍严格匹配五维。默认兼容实现先筛命名空间再按候选键
+   精确点读，PostgreSQL 下推 Scope、键集合与 TTL，不全表扫描正文。
+   回读保留实际 Scope，EncryptedKV 用实际 Scope 解密，PrivacyKV 转发同一读取路径；
+   数据面核验存储归属及 ID，多 Scope 同 ID 的歧义候选省略，不任取一份正文。
+   该路径保留请求 Scope 的 GET 授权，授权代理注入同一 access 的实际归属校验，
+   实际 Scope 授权成功后才读取或解密正文，拒绝须抛权限错误；不要求全局 ADMIN。
+   PostgreSQL 先读取候选坐标，再按已获准的完整 Scope 精确取值，禁止重新展开 Scope。
+   非文档 `get_in_shards` 按定位时的完整 Scope 精确回读，其他会话未选分片的同 ID
+   不参与该次点查；文档模式保持已有影子索引回读语义。
+
 6. **检索型 Store 的 search 物理约束在 scope 内**
    `FulltextStore.search(scope, query)` / `VectorStore.search(scope, query)` / `GraphStore.search(scope, query)` 绝不跨 scope 返回。
 

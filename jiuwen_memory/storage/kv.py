@@ -17,7 +17,7 @@ Space offboarding，MemoryUnit 的过滤、计数和分页则由独立 list 契�
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -31,7 +31,9 @@ from jiuwen_memory.common.log import get_logger, metadata_for_log, scope_for_log
 from jiuwen_memory.common.type_def import MEMORY_KEY_PREFIX, FilterExpr, MemoryUnit, Scope
 from jiuwen_memory.common.type_def.memory import memory_key
 from jiuwen_memory.common.type_def.memory_codec import MemoryCodecVersionError, loads
+from jiuwen_memory.common.type_def.scope import SCOPE_DIMS
 
+from ._support import scope_dims
 from .base import BaseStore
 from .migration import MigrationRecord
 from .space_queries import SpaceQueries
@@ -231,6 +233,43 @@ class KVStore(BaseStore):
         不静默省略——批量点读不承担「索引↔真源短暂不一致」的兜底职责。省逐条 ``get``
         的接口往返是唯一目的；去重（如有需要）由调用方负责，不下沉到本接口。
         """
+
+    def mget_for_recall(
+        self, scope: Scope, keys: list[str], *,
+        authorize_owner: Callable[[Scope], None] | None = None,
+    ) -> list[tuple[Scope, str, bytes]]:
+        """Read recall candidates under ``scope_dims(scope)``, retaining their owners.
+
+        Missing/expired keys are omitted. Each (full Scope, key) occurs once;
+        ordering is unspecified. Ordinary ``get``/``mget`` remain exact reads.
+        The compatibility implementation enumerates namespaces, filters them before
+        reading values, then uses exact reads (including wrappers' TTL/AAD/routing).
+        Backends may push the same predicates and requested keys down to storage.
+        When provided, authorize_owner must succeed before reading each owner's
+        values (or decrypting them). Authorization failures propagate.
+        """
+        if not keys:
+            return []
+        unique = list(dict.fromkeys(keys))
+        dims = scope_dims(scope)
+        owners = [scope] if len(dims) == len(SCOPE_DIMS) else self.scopes()
+        result: list[tuple[Scope, str, bytes]] = []
+        for owner in owners:
+            if not all(getattr(owner, dim) == value for dim, value in dims):
+                continue
+            if authorize_owner is not None:
+                authorize_owner(owner)
+            try:
+                values = self.mget(owner, unique)
+            except NotFoundError:
+                for key in unique:
+                    try:
+                        result.append((owner, key, self.get(owner, key)))
+                    except NotFoundError:
+                        continue
+            else:
+                result.extend((owner, key, value) for key, value in zip(unique, values))
+        return result
 
     @abstractmethod
     def exists(self, scope: Scope, key: str) -> bool:

@@ -13,6 +13,25 @@ SCOPE = Scope(org="o", user="alice")
 TEXT = "联系我：13800138000，api_key=private-demo-value"
 
 
+def test_privacy_kv_recall_keeps_protected_truth_and_original_scope(privacy):
+    from jiuwen_memory.common.type_def import memory_key
+    from jiuwen_memory.common.type_def.memory_codec import dumps
+    from jiuwen_memory.storage._privacy_kv import PrivacyKVStore
+    from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+    from tests.conftest import make_storage
+
+    store = PrivacyKVStore(InMemoryKVStore(), privacy)
+    owner = replace(SCOPE, session="s-1")
+    unit = MemoryUnit(id="one", scope=owner, segments=[Segment(TEXT)])
+    store.insert(owner, memory_key(unit.id), dumps(unit))
+
+    result = make_storage(kv=store).domain_store().get_for_recall(SCOPE, [unit.id])
+
+    assert len(result) == 1 and result[0].scope == owner
+    assert "private-demo-value" not in result[0].content
+    assert privacy.render(result[0]) == TEXT
+
+
 def test_privacy_kv_pins_late_bound_sqlite_path(privacy, tmp_path):
     from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
     from jiuwen_memory.storage._privacy_kv import PrivacyKVStore
