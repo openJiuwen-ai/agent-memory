@@ -1536,6 +1536,11 @@ async function workBuddyAuthorizationSurvivesAutomaticConnectionRefresh() {
       return response(state);
     });
     await page.run("switchTab('agents')");
+    if (variant === 'enterprise') {
+      assert.equal(page.get('agent-cards').children.length, 0);
+      assert.equal(page.get('agent-count').textContent, '已发现 0 个 · 已接入 0 个');
+      continue;
+    }
     await page.get('agent-cards').children[0].children[1].onclick();
     assert.equal(page.get('agent-consent-dialog').open, true);
     assert.equal(page.get('agent-workbuddy-authorization').hidden, false);
@@ -2249,7 +2254,7 @@ async function workBuddySelectsProjectRootsBeforePreview() {
 
 async function agentImportGroupsExistingMemoryTypesUnderDetails() {
   const clients = [
-    {host:'workbuddy', variant:'enterprise', status:'connected', found:true, target:'workbuddy'},
+    {host:'workbuddy', variant:'community', status:'connected', found:true, target:'workbuddy'},
     {host:'hermes', variant:'default', status:'connected', found:true, target:'hermes'},
   ];
   const supported = {workbuddy:['profile', 'daily_log'], hermes:['fact', 'profile', 'session_turn']};
