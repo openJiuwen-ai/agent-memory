@@ -174,6 +174,55 @@ def test_local_close_rejects_ambiguous_turns_without_host_identity():
     assert client._service.calls[-1][1]["turn_id"] == "turn-1"
 
 
+def test_local_scene_recall_without_event_id_is_not_tracked():
+    client = _client()
+    asyncio.run(client.prefetch_local(
+        "question", project="default", duty="general", top_k=10,
+        session_id="s1", scene={"name": "agent"},
+    ))
+    assert client._active_turns == {}
+
+
+def test_local_generated_non_scene_turn_replaces_unmatchable_previous_turn():
+    client = _client()
+
+    async def recall_twice():
+        await client.prefetch_local(
+            "first", project="default", duty="general", top_k=10, session_id="s1",
+        )
+        first_turn = client._turn_id
+        await client.prefetch_local(
+            "second", project="default", duty="general", top_k=10, session_id="s1",
+        )
+        return first_turn
+
+    first_turn = asyncio.run(recall_twice())
+    assert set(client._active_turns["s1"]) == {client._turn_id}
+    assert first_turn not in client._active_turns["s1"]
+
+
+def test_local_expired_active_turn_does_not_block_task_operation():
+    import time
+
+    client = _client()
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+
+    async def run():
+        await client.prefetch_local(
+            "question", project="default", duty="general", top_k=10,
+            session_id="s1", event_id="orphaned-turn", scene={"name": "agent"},
+        )
+        client._active_turns["s1"]["orphaned-turn"] -= client._ACTIVE_TURN_TTL_SECONDS + 1
+        client._active_turns["s1"]["another-turn"] = time.monotonic()
+        client._service.respond(200, {"status": "completion_pending"})
+        await client.task_for_session({"operation": "close", "task_id": "a"}, "s1")
+
+    asyncio.run(run())
+    assert client._service.calls[-1][1]["turn_id"] == "another-turn"
+
+
 def test_local_completed_turn_is_not_reused_for_later_tool_calls():
     client = _client()
     asyncio.run(client.prefetch_local(

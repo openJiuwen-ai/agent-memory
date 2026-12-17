@@ -138,6 +138,7 @@ class TaskApi(FakeApi):
         }
         self.mutations = []
         self.deny_unbind = ""
+        self.deny_close = ""
 
     def continuity_task(self, scope, request, *, security):
         if request.operation == "find":
@@ -158,6 +159,8 @@ class TaskApi(FakeApi):
             assert request.expected_revision == target["revision"]
             if request.operation == "unbind" and request.task_id == self.deny_unbind:
                 raise PermissionDeniedError("unbind")
+            if request.operation == "close" and request.task_id == self.deny_close:
+                raise PermissionDeniedError("close")
             self.mutations.append((request.operation, request.task_id))
             target["revision"] += 1
             if request.operation == "bind":
@@ -240,12 +243,38 @@ def test_swarm_completion_recovers_close_without_rewriting_final_memory(tmp_path
     assert operation.status == "partial" and operation.request["task_completion"]
     api.receipt = SimpleNamespace(**operation.receipt)
     store.close()
-
     api.continuity_task = original
     resumed, store = _service(tmp_path, api)
     assert resumed.retry(None, operation.local_op_id).status == "committed"
     assert api.tasks["task-a"]["state"] == "closed"
     assert len(api.adds) == 1
+    store.close()
+
+
+def test_swarm_close_permission_denial_preserves_committed_memory_and_stops(tmp_path):
+    api = TaskApi()
+    api.deny_close = "task-a"
+    service, store = _service(tmp_path, api, host="jiuwenswarm")
+    _pending(store)
+    service.complete_swarm_task(None, "p1", "s1", "task-a", "t1", "all deliverables done")
+
+    result = _capture(service)
+    operation = store.get_operation(KEY)
+
+    assert result.status == "stopped"
+    assert "final memory was saved" in result.reason
+    assert operation.status == "stopped"
+    assert operation.request is None
+    assert operation.receipt["status"] == "committed"
+    assert operation.receipt["completion_status"] == "permission_denied"
+    assert api.tasks["task-a"]["state"] == "open"
+    assert len(api.adds) == 1
+    assert api.mutations == []
+
+    retried = service.retry(None, operation.local_op_id)
+    assert retried.status == "stopped"
+    assert len(api.adds) == 1
+    assert api.mutations == []
     store.close()
 
 

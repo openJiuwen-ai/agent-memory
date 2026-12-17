@@ -4564,6 +4564,9 @@ class _LocalClient(_HttpClient):
     Scene requests use the installed principal and project returned by the service.
     """
 
+    _ACTIVE_TURN_TTL_SECONDS = 30 * 60
+    _ACTIVE_TURNS_PER_SESSION = 32
+
     def __init__(self, install_id: str) -> None:
         base_url = "http://127.0.0.1:0"  # 占位：真实端口在 initialize() 里由发现文件解析
         super().__init__(base_url)
@@ -4571,7 +4574,7 @@ class _LocalClient(_HttpClient):
         self._lease_id = f"{install_id}:{uuid.uuid4().hex}"
         self._service = None
         self._turn_id = ""
-        self._active_turns: dict[str, set[str]] = {}
+        self._active_turns: dict[str, dict[str, float]] = {}
         self._actor: dict[str, str] = {}
         self._project = ""
         self._connector_id = ""
@@ -4700,7 +4703,7 @@ class _LocalClient(_HttpClient):
         task = {key: value.strip() for key, value in request.items()}
         if operation in {"bind", "close"}:
             if not turn_id:
-                active = self._active_turns.get(session_id, set())
+                active = self._active_turns_for(session_id)
                 if len(active) > 1:
                     raise ValidationError("multiple active memory turns; host_turn_id is required")
                 if active:
@@ -4812,8 +4815,11 @@ class _LocalClient(_HttpClient):
         scene: dict | None = None,
     ) -> str:
         host_session_id = session_id or self._install_id
-        turn_id = event_id.strip() or uuid.uuid4().hex
+        stable_event_id = event_id.strip()
+        turn_id = stable_event_id or uuid.uuid4().hex
         if scene is None:
+            if not stable_event_id and self._turn_id:
+                self._forget_active_turn(host_session_id, self._turn_id)
             self._turn_id = turn_id
         status, body = await self._local_post(
             "/local/hook/recall",
@@ -4836,9 +4842,10 @@ class _LocalClient(_HttpClient):
                  "paths": [], "errors": []},
                 ensure_ascii=False,
             )
-        # Background recall has no pending capture and cannot identify a host turn.
-        if not (scene or {}).get("background"):
-            self._active_turns.setdefault(host_session_id, set()).add(turn_id)
+        # Track only turn IDs capture can later name. Scene recalls require the host's
+        # stable event_id; a generated fallback ID cannot be matched by scene capture.
+        if not (scene or {}).get("background") and (stable_event_id or scene is None):
+            self._remember_active_turn(host_session_id, turn_id)
         view = body.get("view") or {}
         if body.get("candidates"):
             return json.dumps(body, ensure_ascii=False)
@@ -4865,11 +4872,7 @@ class _LocalClient(_HttpClient):
         if not turn_id:
             logger.info("[continuity.local.no_turn] no stable turn id; turn not written")
             return None
-        active = self._active_turns.get(host_session_id)
-        if active is not None:
-            active.discard(turn_id)
-            if not active:
-                self._active_turns.pop(host_session_id, None)
+        self._forget_active_turn(host_session_id, turn_id)
         status, body = await self._local_post(
             "/local/hook/capture",
             {
@@ -4902,3 +4905,31 @@ class _LocalClient(_HttpClient):
         self._service = None
         self._active_turns.clear()
         await super().close()
+
+    def _active_turns_for(self, session_id: str) -> dict[str, float]:
+        active = self._active_turns.get(session_id)
+        if not active:
+            return {}
+        cutoff = time.monotonic() - self._ACTIVE_TURN_TTL_SECONDS
+        for turn_id, created_at in list(active.items()):
+            if created_at <= cutoff:
+                active.pop(turn_id, None)
+        if not active:
+            self._active_turns.pop(session_id, None)
+            return {}
+        return active
+
+    def _remember_active_turn(self, session_id: str, turn_id: str) -> None:
+        active = self._active_turns_for(session_id)
+        active[turn_id] = time.monotonic()
+        if len(active) > self._ACTIVE_TURNS_PER_SESSION:
+            oldest = sorted(active, key=active.get)[:len(active) - self._ACTIVE_TURNS_PER_SESSION]
+            for expired_id in oldest:
+                active.pop(expired_id, None)
+        self._active_turns[session_id] = active
+
+    def _forget_active_turn(self, session_id: str, turn_id: str) -> None:
+        active = self._active_turns_for(session_id)
+        active.pop(turn_id, None)
+        if not active:
+            self._active_turns.pop(session_id, None)

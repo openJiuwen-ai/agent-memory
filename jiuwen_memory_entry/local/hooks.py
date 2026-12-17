@@ -176,7 +176,7 @@ class CaptureRequest:
 class CaptureResult:
     status: Literal[
         "committed", "partial", "unknown", "rejected", "conflict", "not_written",
-        "unconfirmed",
+        "unconfirmed", "stopped",
     ]
     local_op_id: str = ""
     event_id: str = ""
@@ -1252,11 +1252,13 @@ class HookService:
         if completion is None:
             return None
         scope = Scope(org=self._policy.org, space=operation.key.project)
+        task_was_open = False
         try:
             current = self._api.continuity_task(
                 scope, TaskRequest("get", task_id=operation.task_id), security=security,
             )
             if current["state"] != "closed":
+                task_was_open = True
                 self._api.continuity_task(
                     scope,
                     TaskRequest(
@@ -1266,7 +1268,30 @@ class HookService:
                     security=security,
                 )
         except PermissionDeniedError:
-            raise
+            stopped_receipt = {
+                **receipt,
+                "completion_status": "permission_denied",
+                "completion_error": "PermissionDeniedError",
+                "task_state": "open" if task_was_open else "unknown",
+            }
+            self._turns.update_operation(
+                operation.local_op_id,
+                status="stopped",
+                receipt=stopped_receipt,
+                request=None,
+            )
+            return CaptureResult(
+                "stopped",
+                local_op_id=operation.local_op_id,
+                event_id=operation.event_id,
+                refs=list(receipt.get("refs") or []),
+                operation_id=str(receipt.get("operation_id", "")),
+                reason=(
+                    "final memory was saved, but task completion was denied; task remains open"
+                    if task_was_open else
+                    "final memory was saved, but permission denied task status verification"
+                ),
+            )
         except Exception as exc:  # noqa: BLE001 - recovery retries closure, never the memory write
             self._turns.update_operation(
                 operation.local_op_id, status="partial", receipt=receipt,
@@ -1299,6 +1324,20 @@ class HookService:
             raise ValidationError("unknown operation")
         if operation.install_id != self._policy.install_id:
             raise ValidationError("the operation belongs to another install")
+        if operation.status == "stopped":
+            receipt = operation.receipt or {}
+            _forget_operation_lock(local_op_id)
+            return CaptureResult(
+                "stopped",
+                local_op_id=local_op_id,
+                refs=list(receipt.get("refs") or []),
+                operation_id=str(receipt.get("operation_id", "")),
+                reason=(
+                    "final memory was saved, but task completion was denied; task remains open"
+                    if receipt.get("task_state") == "open"
+                    else "final memory was saved, but permission denied task status verification"
+                ),
+            )
         if operation.status == "rejected":
             return CaptureResult(
                 "rejected", local_op_id=local_op_id, reason="the frozen write was rejected"
