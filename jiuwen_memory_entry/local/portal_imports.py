@@ -452,12 +452,12 @@ class PortalAgentImports:
             raise ValidationError("expected a history source key")
         if action in {"status", "stop"}:
             job_id = payload.get("job_id")
-            if (action == "stop" or job_id is not None) and (
-                not isinstance(job_id, str) or not _PLAN_ID.fullmatch(job_id)
-            ):
+            if action == "status" and job_id is None:
+                return {"job": self._job_view(self._job(key))}
+            if not isinstance(job_id, str) or not _PLAN_ID.fullmatch(job_id):
                 raise ValidationError("invalid Agent import job ID")
             job = self._job(key, job_id)
-            if job_id is not None and job is None:
+            if job is None:
                 raise NotFoundError(message="Agent import job not found")
             if action == "stop" and job["state"] in {"queued", "running"}:
                 self._activity.stop_job(job_id, partial(self._finish_job, job_id, "interrupted"))

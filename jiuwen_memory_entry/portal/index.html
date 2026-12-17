@@ -2896,18 +2896,25 @@ function renderAgents() {
   renderAgentIssues();
 }
 
-function updateAgentImportStop(control, job) {
+function agentImportDialogJob() {
+  const selection = agentImportSelection;
+  return selection && (selection.job ?? agentImportForTarget(selection.target));
+}
+
+function updateAgentImportStop(control, job, sourceName) {
   control.hidden = !agentState?.history_import || !['queued', 'running'].includes(job?.state);
   if (control.hidden) return;
   control.disabled = !!job.stop_requested || stoppingAgentImports.has(job.job_id);
-  setText(control, msg(control.disabled ? 'agentImportStopping' : 'agentImportStop'));
+  const label = msg(control.disabled ? 'agentImportStopping' : 'agentImportStop');
+  setText(control, label);
+  if (sourceName) setText(control, joinText([label, sourceName], ' '), 'aria-label');
   control.onclick = () => stopAgentImport(job);
 }
 
 async function stopAgentImport(job) {
   if (job.stop_requested || stoppingAgentImports.has(job.job_id)) return;
   stoppingAgentImports.add(job.job_id);
-  const inDialog = () => agentImportSelection?.job?.job_id === job.job_id;
+  const inDialog = () => agentImportDialogJob()?.job_id === job.job_id;
   if (inDialog()) setText($('agent-import-error'), '');
   renderAgents();
   let failed = false;
@@ -2941,11 +2948,8 @@ function renderAgentImportTasks() {
     row.append(node('span', sourceName || job.install_id));
     row.append(node('span', status));
     const stop = button('', null, 'agent-btn quiet danger');
-    updateAgentImportStop(stop, job);
-    if (!stop.hidden) {
-      setText(stop, joinText([msg('agentImportStop'), sourceName || job.install_id], ' '), 'aria-label');
-      row.append(stop);
-    }
+    updateAgentImportStop(stop, job, sourceName || job.install_id);
+    if (!stop.hidden) row.append(stop);
     return row;
   }));
   taskList.hidden = !importTasks.length;
@@ -3407,7 +3411,7 @@ function updateAgentImportControls() {
   $('agent-import-options').hidden = !!job;
   $('agent-import-egress').hidden = !!job && !selection.plan;
   $('cancel-agent-import').hidden = !!job && !selection.plan;
-  updateAgentImportStop($('stop-agent-import'), job);
+  updateAgentImportStop($('stop-agent-import'), agentImportDialogJob());
   $('agent-import-profile-notice').hidden = !selection || (selection.plan && selection.reextractPlan)
     || !selectedAgentImportTypes(selection).includes('profile');
   const primary = agentImportPrimaryAction(selection);
@@ -3464,6 +3468,10 @@ async function loadAgentImportOptions(selection, selected) {
     setText($('agent-import-summary'), selection.inputs.length ? '' : msg('agentImportNoSource'));
     showImportEgress(data.egress || []);
     showAgentImportDetails(data.job, selection.host, true);
+    // An import started in another tab may not be in the last status snapshot.
+    if (['queued', 'running'].includes(data.job?.state) && !agentImportForTarget(selection.target)) {
+      await loadAgents();
+    }
   } catch (error) {
     if (agentImportSelection !== selection) return;
     selection.optionsFailed = true;
