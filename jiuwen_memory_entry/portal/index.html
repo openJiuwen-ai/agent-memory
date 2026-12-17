@@ -1025,6 +1025,7 @@ const messages = {
   agentVerifying: ["正在验证…", "Verifying…"],
   agentVerified: ["连接验证通过", "Connection verified"],
   agentVerifyUnknown: ["未能确认本次验证结果，请重试。", "Could not confirm the result of this check. Try again."],
+  agentHostNotFound: ["当前未发现此客户端，可能已卸载。现有接入配置仍保留；如需清理，请点击“断开接入”。", "This client was not found and may have been uninstalled. Its connection settings are still saved; click Disconnect to remove them."],
   agentRetryConnect: ["重试接入", "Retry connection"],
   agentDisconnected: ["已断开", "Disconnected"],
   agentConnect: ["接入", "Connect"],
@@ -2825,6 +2826,11 @@ function agentCard(client, busy) {
     result.setAttribute('role', 'status');
     card.append(result);
   }
+  if (verification === 'missing') {
+    const result = node('p', msg('agentHostNotFound'), 'agent-issue');
+    result.setAttribute('role', 'status');
+    card.append(result);
+  }
   return card;
 }
 
@@ -2903,6 +2909,7 @@ function renderAgentIssues() {
   const {clients} = agentState;
   const issues = agentState.issues.filter(issue => connectionFailureTimers.get(issue) !== null);
   const notes = issues.map(issue => {
+    if (issue.startsWith('host_not_found:')) return '';
     if (issue.startsWith('connect_failed:')) {
       const [, host, reason] = issue.split(':');
       if (clients.some(c => c.host === host && c.issue === reason && reason)) return '';
@@ -2920,7 +2927,8 @@ function renderAgentIssues() {
       kept_modified_skill:'agentModifiedSkillKept', worker_timeout:'agentWorkerTimeout',
       operator_homes_unavailable:'agentOperatorHomes', agent_import_busy:'agentImportBusy'}[issue] || 'agentFailed');
   }).filter(Boolean);
-  const hasError = issues.some(issue => !['kept_changes', 'kept_modified_skill'].includes(issue));
+  const hasError = issues.some(issue => !['kept_changes', 'kept_modified_skill'].includes(issue)
+    && !issue.startsWith('host_not_found:'));
   agentFeedback(joinText(notes, '\n'), hasError ? 'error' : 'info', true);
 }
 
@@ -2956,7 +2964,10 @@ async function loadAgents(action = 'status', target = null, initialize = false, 
     if (!data.busy) {
       if (agentPending?.action === 'verify' && agentVerifications.get(agentPending.row) === 'checking') {
         const checked = data.clients.find(client => agentRowKey(client) === agentPending.row);
-        if (checked?.issue) agentVerifications.delete(agentPending.row);
+        if (checked && data.issues.includes(`host_not_found:${checked.verify_target}`)) {
+          agentVerifications.set(agentPending.row, 'missing');
+        }
+        else if (checked?.issue) agentVerifications.delete(agentPending.row);
         else agentVerifications.set(
           agentPending.row,
           checked?.status === 'connected' && data.issues.length === 0 ? 'passed' : 'unknown',

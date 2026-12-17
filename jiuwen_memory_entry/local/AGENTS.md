@@ -93,6 +93,9 @@
 - 只有 Portal 对单个 Hermes 实例的显式接入允许保留已被修改的受管技能：目标标准路径存在、清单格式和 Hermes 安装身份有效且实际摘要与清单不同，才可在本次接入跳过 Skill 层。技能和清单不改写、不更新归属；MCP 仍配置并验证，后续失败按原规则回滚。后台接入、无有效清单的同名技能和 MCP 冲突仍失败。
 - `migrate` 授权只来自旧配置或可信导出；无法确认主体时 `unverified` 并列出损失。目标 connector 必须在启用且覆盖目标项目的候选中与已确认 actor 唯一匹配，否则签发前报错；保留每个旧 connector 的 actor/project/enabled。用户存量任务记录迁移前 owner，事件样本按关联 task 补齐 owner，只读比较同一任务迁移前后 owner；未解析 owner 的 403 不算成功，必须有当前主体的读取后备探针；写入探针必须在独立验证任务中执行并检查 close 结果，核对失败恢复原 `service.yaml` 并留下 `service.yaml.failed`。`space recover-admin` 经运行中服务的空间组件维护接口执行，不写第二套存储，也不提升安装令牌。
 
+- DSH 探测的平台证据补充：Windows 的 `desktop` profile 需由注册信息确认桌面程序；macOS/Linux 无此注册信息时，已有 desktop profile 仍按配置痕迹判为 `found`。所有平台的 `web` profile 都要求可找到 DSH 命令；命令缺失时仅把配置残留标为 `suspected`。WorkBuddy 社区版在 Windows 还需安装登记指向有效程序。未授权时 `probe_all` 返回空，探测仍须遵守 `PathView` 条目预算，dry-run 不写入扫描授权。
+- Portal 的 `verify` 在宿主探测后始终返回本次扫描快照，包括宿主未发现和 MCP 验证失败的结果；Portal 据此刷新卡片，避免成功验证仍显示待验证或卸载后沿用旧的已接入状态。验证不自动断开连接，也不开启定期扫描授权。
+
 ## 与其他子目录的边界
 
 内核（`jiuwen_memory/`）拥有授权、接续真源、存储与审计；本目录只做进程、发现、安装、hook 编排与迁移，不实现第二套授权。
