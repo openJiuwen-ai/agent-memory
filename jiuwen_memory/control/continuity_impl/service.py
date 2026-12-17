@@ -411,7 +411,10 @@ class ContinuityService(Continuity):
         ``admin_manage_tasks``); it replaces the owner equality but keeps the connector
         checks, so a manager cannot bind an unconfigured connector.
         """
-        if record["owner"] == owner or managing:
+        explicit_close_binding = (
+            request.operation == "close" and bool(request.binding_id) and not managing
+        )
+        if (record["owner"] == owner or managing) and not explicit_close_binding:
             if request.operation == "bind" and not record.get("receipts", {}).get(
                 request.request_id
             ):

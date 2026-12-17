@@ -384,6 +384,7 @@ class _LocalHttpServer(HttpServer):
                     "/local/hook/capture",
                     "/local/hook/retry",
                     "/local/hook/bind-task",
+                    "/local/hook/complete-task",
                 }:
                     return srv.local_hook(self)
                 if service.reloading:
@@ -2161,11 +2162,14 @@ class LocalService:
             return 200, self._capture_payload(
                 hook.retry(security, str(body.get("local_op_id", "")))
             )
-        if path.endswith("/bind-task"):
+        if path.endswith(("/bind-task", "/complete-task")):
             if policy.host != "jiuwenswarm":
                 raise PermissionDeniedError("a connected JiuwenSwarm installation is required")
             project, _, _ = server.scene_install(security, policy=policy)
             allowed_fields = {"host_session_id", "task_id", "turn_id"}
+            completing = path.endswith("/complete-task")
+            if completing:
+                allowed_fields.add("reason")
             has_extra_fields = bool(body.keys() - allowed_fields)
             values_are_strings = all(isinstance(value, str) for value in body.values())
             if has_extra_fields or not values_are_strings:
@@ -2174,6 +2178,11 @@ class LocalService:
             task_id = body.get("task_id", "")
             if not host_session_id.strip() or not task_id.strip():
                 raise ValidationError("invalid Swarm task binding request")
+            if completing:
+                return 200, hook.complete_swarm_task(
+                    security, project, host_session_id.strip(), task_id.strip(),
+                    body.get("turn_id", "").strip(), body.get("reason", "").strip(),
+                )
             return 200, hook.bind_swarm_task(
                 security, project, host_session_id.strip(), task_id.strip(),
                 body.get("turn_id", "").strip(),

@@ -165,11 +165,112 @@ class TaskApi(FakeApi):
                     "binding_id": f"binding-{len(self.mutations)}", "active": True,
                     "connector_id": request.connector_id, "context_id": request.context_id,
                 })
+            elif request.operation == "close":
+                target["state"] = "closed"
             else:
-                binding = next(b for b in target["bindings"] if b["binding_id"] == request.binding_id)
+                binding = next(
+                    b for b in target["bindings"] if b["binding_id"] == request.binding_id
+                )
                 binding["active"] = False
         view = deepcopy(target)
         return view if request.operation == "get" else {"task": view}
+
+
+def test_swarm_completion_writes_final_memory_before_close_and_replays(tmp_path):
+    api = TaskApi()
+    service, store = _service(tmp_path, api, host="jiuwenswarm")
+    _pending(store)
+    result = service.complete_swarm_task(None, "p1", "s1", "task-a", "t1", "用户确认任务已完成")
+    assert result["status"] == "completion_pending"
+    assert result["success"] is True
+    assert result["message"] == "已提交完成，系统将在本轮对话结束后自动更新任务状态。"
+    assert "state" not in result, "acceptance is a receipt, not an obsolete task-state snapshot"
+    assert api.tasks["task-a"]["state"] == "open"
+    assert store.get_pending(KEY).completion_reason == "用户确认任务已完成"
+    original = api.continuity_task
+
+    def task_request(scope, request, **kwargs):
+        if request.operation == "close":
+            assert len(api.adds) == 1
+            assert "该任务已完成" in api.adds[0][0]
+            assert request.binding_id == "b1"
+        return original(scope, request, **kwargs)
+
+    api.continuity_task = task_request
+    assert _capture(service, answer="该任务已完成").status == "committed"
+    assert api.tasks["task-a"]["state"] == "closed"
+    assert _capture(service, answer="该任务已完成").status == "committed"
+    assert len(api.adds) == 1
+    assert api.mutations == [("close", "task-a")]
+    store.close()
+
+
+@pytest.mark.parametrize("target,session,turn", [
+    ("task-b", "s1", "t1"), ("task-a", "other", "t1"), ("task-a", "s1", "other"),
+])
+def test_swarm_completion_requires_the_selected_turn(tmp_path, target, session, turn):
+    api = TaskApi()
+    service, store = _service(tmp_path, api)
+    _pending(store)
+    with pytest.raises(ConflictError):
+        service.complete_swarm_task(None, "p1", session, target, turn, "done")
+    assert not api.mutations
+    store.close()
+
+
+def test_swarm_completion_recovers_close_without_rewriting_final_memory(tmp_path):
+    from types import SimpleNamespace
+
+    api = TaskApi()
+    service, store = _service(tmp_path, api)
+    _pending(store)
+    service.complete_swarm_task(None, "p1", "s1", "task-a", "t1", "all deliverables done")
+    original = api.continuity_task
+
+    def unavailable(scope, request, **kwargs):
+        if request.operation == "close":
+            raise ConflictError("task", message="concurrent revision changed")
+        return original(scope, request, **kwargs)
+
+    api.continuity_task = unavailable
+    result = _capture(service)
+    assert result.status == "unconfirmed"
+    assert api.tasks["task-a"]["state"] == "open"
+    operation = store.get_operation(KEY)
+    assert operation.status == "partial" and operation.request["task_completion"]
+    api.receipt = SimpleNamespace(**operation.receipt)
+    store.close()
+
+    api.continuity_task = original
+    resumed, store = _service(tmp_path, api)
+    assert resumed.retry(None, operation.local_op_id).status == "committed"
+    assert api.tasks["task-a"]["state"] == "closed"
+    assert len(api.adds) == 1
+    store.close()
+
+
+def test_swarm_cannot_switch_task_after_requesting_completion(tmp_path):
+    api = TaskApi()
+    service, store = _service(tmp_path, api)
+    _pending(store)
+    service.complete_swarm_task(None, "p1", "s1", "task-a", "t1", "done")
+    with pytest.raises(ConflictError, match="completion is pending"):
+        service.bind_swarm_task(None, "p1", "s1", "task-b", "t1")
+    assert not api.mutations
+    store.close()
+
+
+def test_swarm_failed_final_memory_write_keeps_task_open(tmp_path):
+    api = TaskApi()
+    service, store = _service(tmp_path, api)
+    _pending(store)
+    service.complete_swarm_task(None, "p1", "s1", "task-a", "t1", "done")
+    api.fail = RuntimeError("storage unavailable")
+    assert _capture(service).status == "unconfirmed"
+    assert api.tasks["task-a"]["state"] == "open"
+    assert not api.mutations
+    assert store.get_operation(KEY).request["task_completion"]
+    store.close()
 
 
 def test_swarm_switch_routes_current_turn_to_new_task_and_rebind_is_idempotent(tmp_path):
@@ -177,8 +278,8 @@ def test_swarm_switch_routes_current_turn_to_new_task_and_rebind_is_idempotent(t
     service, store = _service(tmp_path, api)
     _pending(store)
 
-    switched = service.bind_swarm_task(None, KEY.project, KEY.host_session_id, "task-b", KEY.turn_id)
-    repeated = service.bind_swarm_task(None, KEY.project, KEY.host_session_id, "task-b", KEY.turn_id)
+    switched = service.bind_swarm_task(None, "p1", "s1", "task-b", "t1")
+    repeated = service.bind_swarm_task(None, "p1", "s1", "task-b", "t1")
 
     assert switched["status"] == "switched"
     assert repeated["status"] == "already_bound"

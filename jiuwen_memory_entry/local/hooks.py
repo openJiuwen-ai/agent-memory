@@ -325,6 +325,30 @@ class HookService:
             raise ValidationError("Hook scenes are not supported by this installation")
         return self._scene_backend
 
+    def complete_swarm_task(
+        self, security, project: str, session_id: str, task_id: str, turn_id: str, reason: str,
+    ) -> dict:
+        """Save completion intent; capture commits the final memory before closing."""
+        if not turn_id or self._policy.capture not in {"task", "all"}:
+            raise ValidationError("task completion requires a captured host turn")
+        key = TurnKey(self._policy.connector_id, project, session_id, turn_id)
+        with _swarm_task_lock(self._policy.connector_id, session_id):
+            pending = self._turns.get_pending(key)
+            if pending is None or pending.task_id != task_id:
+                raise ConflictError(
+                    "task", message="bind the task in this turn before completing it",
+                )
+            invalid = self._binding_invalid(security, project, pending)
+            if invalid:
+                raise ConflictError("task", message=invalid)
+            self._turns.request_task_completion(key, task_id, reason or "Task completed")
+        return {
+            "success": True,
+            "status": "completion_pending",
+            "task_id": task_id,
+            "message": "已提交完成，系统将在本轮对话结束后自动更新任务状态。",
+        }
+
     def bind_swarm_task(
         self, security, project: str, session_id: str, task_id: str, turn_id: str,
     ) -> dict:
@@ -363,6 +387,9 @@ class HookService:
             return change("bind", target, connector_id=connector, context_id=session_id)
 
         with _swarm_task_lock(connector, session_id):
+            pending = self._turns.get_pending(key)
+            if pending is not None and pending.completion_reason is not None:
+                raise ConflictError("turn", message="task completion is pending for this turn")
             if turn_id and self._turns.get_operation(key):
                 raise ConflictError("turn", message="this turn already started writing memory")
             task = get(task_id)
@@ -823,6 +850,11 @@ class HookService:
                 "event_id": self._event_id(key),
                 "digest": digest,
             }
+            if pending.completion_reason is not None:
+                frozen["task_completion"] = {
+                    "request_id": "complete-" + self._event_id(key),
+                    "reason": pending.completion_reason,
+                }
             if self._policy.host == "jiuwenswarm" and self._write_captured_task_document:
                 frozen["system_metadata"] = {"source_app": self._policy.host, "project": project}
         else:
@@ -1200,6 +1232,9 @@ class HookService:
             "event_id": operation.event_id,
             "refs": refs,
         }
+        completion = self._finish_task_completion(security, operation, receipt)
+        if completion is not None:
+            return completion
         self._turns.update_operation(
             operation.local_op_id, status="committed", receipt=receipt, request=None
         )
@@ -1211,6 +1246,33 @@ class HookService:
             refs=visible,
             operation_id=operation_id,
         )
+
+    def _finish_task_completion(self, security, operation, receipt) -> CaptureResult | None:
+        completion = (operation.request or {}).get("task_completion")
+        if completion is None:
+            return None
+        scope = Scope(org=self._policy.org, space=operation.key.project)
+        try:
+            current = self._api.continuity_task(
+                scope, TaskRequest("get", task_id=operation.task_id), security=security,
+            )
+            if current["state"] != "closed":
+                self._api.continuity_task(
+                    scope,
+                    TaskRequest(
+                        "close", task_id=operation.task_id, binding_id=operation.binding_id,
+                        expected_revision=current["revision"], **completion,
+                    ),
+                    security=security,
+                )
+        except PermissionDeniedError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - recovery retries closure, never the memory write
+            self._turns.update_operation(
+                operation.local_op_id, status="partial", receipt=receipt,
+            )
+            return self._nonterminal(operation, f"task completion pending: {type(exc).__name__}")
+        return None
 
     def _kernel_operation_id(self, operation: Operation) -> str:
         project = str((operation.request or {}).get("project", ""))
@@ -1270,6 +1332,11 @@ class HookService:
         operation_id = str(getattr(receipt, "operation_id", ""))
         retry_action = str(getattr(receipt, "retry_action", ""))
         if status == "committed":
+            completion = self._finish_task_completion(security, operation, {
+                "status": "committed", "operation_id": operation_id, "refs": refs,
+            })
+            if completion is not None:
+                return completion
             self._turns.update_operation(
                 operation.local_op_id,
                 status="committed",

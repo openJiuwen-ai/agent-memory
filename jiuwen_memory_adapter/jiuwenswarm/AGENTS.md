@@ -88,6 +88,8 @@
 - HTTP 工具与角色模式沿用既有入口；SDK continuity 暴露任务/恢复工具，日常读写由 prefetch/sync_turn 或 continuity_request 执行。
 - 进程内 Portal 启动授权在签发时固定 Provider key；省略时只允许唯一已注册来源，多来源必须显式选择。请求拒绝空 key，来源注销后不能转用其他 Provider；未知或已注销 key 不得签发新链接。
 - SDK 的 `portal.task_space` 绑定只读任务页，独立于个人写入范围；HTTP 的任务空间由服务端配置。
+- Local 任务工具提供 `close`：用户确认整体任务完成或上下文明确整体交付完成时，携带宿主会话和轮次调用 `complete-task`。`completion_pending` 表示已登记意图，最终状态由本轮记忆回写后提交的任务真源决定，不把记忆正文中的完成描述当作状态。
+- Local 客户端仅记录成功的非后台 recall 的活动轮次，按宿主会话隔离；后台召回不创建待回写记录，不得新增活动轮次，也不得移除同 ID 的前台活动轮次。bind/close 缺少宿主显式轮次时，只能复用该会话唯一的活动轮次，多轮并行时拒绝猜测。回写发起后移除对应活动轮次，后续工具不得复用已结束轮次。任务错误同时识别服务响应的 `message` 与 `error`，避免把具体校验原因隐藏为 HTTP 状态码。
 - continuity 调试日志使用 `[continuity.*]` 标记，记录操作、Session/task/binding/event 身份、条数、缺口和耗时；不记录正文、查询描述或凭证。Provider 沿用宿主 logger 名，sdk_runtime 使用本模块 logger，由宿主按需转发。
 
 ## 与其他子目录的边界

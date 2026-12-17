@@ -221,6 +221,41 @@ def test_close_still_owner_only_with_self_bind(runtime_factory):
         )
 
 
+def test_owner_explicit_close_binding_is_rechecked_at_commit(runtime_factory):
+    api = _bootstrap(runtime_factory(self_bind=True))
+    _member(api, SWARM)
+    security = _security(SWARM)
+    task = _task(api, security)
+    bound = _bind(api, security, task, "jiuwenswarm")
+    binding = bound["task"]["bindings"][0]["binding_id"]
+    close = TaskRequest(
+        "close", "owner-close", task["task_id"], bound["revision"], binding_id=binding,
+    )
+    # Revoke after the caller read the binding, before the close reaches the Registry lock.
+    api.continuity_task(
+        PROJECT, TaskRequest("unbind", "revoke", task["task_id"], bound["revision"],
+                             binding_id=binding), security=security,
+    )
+    with pytest.raises(PermissionDeniedError):
+        api.continuity_task(PROJECT, close, security=security)
+    assert api.continuity_read_task(PROJECT, task["task_id"], security=security).state == "open"
+
+
+def test_owner_cannot_use_another_connectors_binding_for_explicit_close(runtime_factory):
+    api = _bootstrap(runtime_factory(self_bind=True))
+    _member(api, SWARM)
+    security = _security(SWARM)
+    task = _task(api, security)
+    bound = _bind(api, security, task, "hermes")
+    with pytest.raises(PermissionDeniedError):
+        api.continuity_task(
+            PROJECT, TaskRequest(
+                "close", "borrowed", task["task_id"], bound["revision"],
+                binding_id=bound["task"]["bindings"][0]["binding_id"],
+            ), security=security,
+        )
+
+
 def test_admin_manages_without_write(runtime_factory):
     api = _bootstrap(runtime_factory(admin_manage_tasks=True))
     _member(api, ADMIN, content=SpaceContentRole.NONE, governance=SpaceGovernanceRole.MANAGER)
