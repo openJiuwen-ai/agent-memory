@@ -106,8 +106,11 @@ def tool_schemas(
                 "add",
                 "content",
                 str,
-                "Write one memory entry. With continuity {task_id, binding_id, event_id} the "
-                "write joins that task; a 409 receipt keeps operation_id/refs/status so an "
+                "Content alone saves ordinary memory, even after creating or binding a task. "
+                "For task progress, decisions or results, pass continuity with task_id, "
+                "your active binding_id and a stable event_id. Use agent_memory_continuity_task "
+                "to check the binding first. Never fall back to a content-only write when "
+                "saving a task event. A 409 receipt keeps operation_id/refs/status so an "
                 "unknown result can be recovered instead of rewritten."
                 + local_scope_notice,
             )
@@ -250,6 +253,10 @@ def _io_schema(verb: str, description: str, *, local: bool = False) -> dict:
             "content": {"type": "string"},
             "continuity": {
                 "type": "object",
+                "description": (
+                    "Required for task memory. Omit only for ordinary memory. "
+                    "Use a different event_id for each event and reuse it for retries."
+                ),
                 "properties": {
                     "task_id": {"type": "string"},
                     "binding_id": {"type": "string"},
@@ -260,7 +267,10 @@ def _io_schema(verb: str, description: str, *, local: bool = False) -> dict:
             },
         }
         required = ["content"]
-        if not local:
+        if local:
+            for identifier in properties["continuity"]["properties"].values():
+                identifier["pattern"] = r"\S"
+        else:
             properties["scope"] = scope
             required.append("scope")
     else:

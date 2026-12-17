@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
+from jsonschema import Draft202012Validator
 
 from jiuwen_memory_adapter.continuity import tool_schemas
 from jiuwen_memory_adapter.continuity.client import (
@@ -151,6 +153,42 @@ def test_local_schemas_hide_scope_and_describe_the_installation():
             "org=local, space=hook-project" in schemas[name]["description"]
         ), schemas[name]["description"]
         assert "managed automatically" in schemas[name]["description"]
+
+
+def test_local_add_distinguishes_task_events_from_ordinary_writes():
+    add = next(
+        tool for tool in schemas_for("local", local_scope=LOCAL_SCOPE)
+        if tool["name"] == "agent_memory_add"
+    )
+    validator = Draft202012Validator(add["parameters"])
+    content = {"content": "Verified the migration"}
+    ids = {"task_id": "t", "binding_id": "b", "event_id": "e"}
+    validator.validate(content)
+    validator.validate({**content, "continuity": ids})
+    assert not validator.is_valid({**content, **ids})
+    for field in ids:
+        incomplete = {**ids, field: " "}
+        assert not validator.is_valid({**content, "continuity": incomplete}), field
+
+
+def test_local_task_event_preserves_ids_and_bypasses_ordinary_write():
+    content = {"content": "Verified the migration"}
+    ids = {"task_id": "t", "binding_id": "b", "event_id": "e"}
+    sent = []
+
+    def record(request):
+        sent.append((json.loads(request.content), request.headers.get("X-Jiuwen-Local-MCP")))
+        return httpx.Response(200, json={})
+
+    client = _LocalAgentClient("http://127.0.0.1:1", "token", transport=httpx.MockTransport(record))
+    try:
+        for args in (content, {**content, "continuity": ids}):
+            payload = _apply_local_scope("agent_memory_add", args, LOCAL_SCOPE, local_source="dsh")
+            client.call("add", payload)
+    finally:
+        client.close()
+    ordinary = {**content, "scope": LOCAL_SCOPE, "system_metadata": {"source_app": "dsh"}}
+    assert sent == [(ordinary, "add"), ({**ordinary, "continuity": ids}, None)]
 
 
 def test_local_scope_is_injected_without_mutating_arguments():
