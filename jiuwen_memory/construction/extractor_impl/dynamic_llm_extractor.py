@@ -23,6 +23,7 @@ from jiuwen_memory.construction.common import (
     importance_category_map_from_config,
     importance_category_prompt_enabled_from_config,
     reject_deprecated_llm_attempt_keys,
+    strip_batch_reference_shell,
 )
 from jiuwen_memory.construction.extractor import Extractor, ExtractorProducer
 from jiuwen_memory.construction.message_role import (
@@ -250,6 +251,12 @@ class DynamicLLMExtractor(Extractor):
         items = self._helper.parse_llm_response(response)
         if dialogue:
             items = dialogue.separate(items, dialogue.sources)
+        items = [
+            {**item, "source_id": strip_batch_reference_shell(str(item["source_id"]))}
+            if isinstance(item, dict) and isinstance(item.get("source_id"), (int, str))
+            else item
+            for item in items
+        ]
         candidates = self._helper.build_candidates(items, sources)
         for candidate in candidates:
             candidate.metadata[EXTRACTION_STRATEGY_KEY] = strategy

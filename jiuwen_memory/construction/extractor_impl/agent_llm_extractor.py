@@ -35,7 +35,7 @@ from jiuwen_memory.construction.common import (
 from jiuwen_memory.construction.message_role import message_role_of
 
 from ..base import ExtractContext
-from ..common import reject_deprecated_llm_attempt_keys, strip_batch_reference_shell
+from ..common import reject_deprecated_llm_attempt_keys
 from ..extractor import ExtractorProducer
 from .llm_extractor import (
     _DEFAULT_EXTRACT_BATCH_SIZE,
@@ -183,9 +183,10 @@ false（绝不写进 "user_profile"），避免无关会话开场自动注入、
 同一行还有个人信息时，分成独立条目，个人信息的 "project_fact" 为 false。
 
 字段：
-- "source_id"："[ID: ...]" 标记中的裸 UUID，不带外壳、不带引号。若 Stage 1 将本批中\
-用户提问与助手交付整合为同一条 "daily_memory"，填入直接承载核心结论或主要事实的那\
-一行 UUID；仅针对纯背景上文提出、在本批没有任何新内容的旧事不再重新抽取。"user_profile" \
+- "source_id"："[ID: n]" 标记中的批内整数。一个输入块可以包含多行，块内所有条目都使用\
+该块的 n，绝不填写文本行号。若 Stage 1 将本批中用户提问与助手交付整合为同一条 \
+"daily_memory"，填入直接承载核心结论或主要事实的那一块 n；仅针对纯背景上文提出、在本批\
+没有任何新内容的旧事不再重新抽取。"user_profile" \
 及 target="preference" 必须引用 user 行的 source_id，绝不取自 assistant 行。
 - "memory_class"：条目的归属类别，三选一（两阶段漏斗）：
   "daily_memory"——单轮完整事项记录与近期动态（第一阶段基础记录）：完整保留主体、\
@@ -213,7 +214,7 @@ false（绝不写进 "user_profile"），避免无关会话开场自动注入、
 
 输出 schema：
 [{
-  "source_id": "32049cd0-5f7c-419f-928f-503b24318f7c",
+  "source_id": 1,
   "target": "fact" | "event" | "preference" | "context" | "structured_record" | "artifact",
   "memory_class": "user_profile" | "long_term_memory" | "daily_memory",
   "project_fact": true | false,
@@ -397,10 +398,11 @@ line to "long_term_memory". Put personal details from the same source in separat
 "project_fact" set to false.
 
 Fields:
-- "source_id": the bare UUID from the "[ID: ...]" marker, no wrapper or quotes. Where Stage 1
-integrates a user request and assistant deliverable in this batch into one "daily_memory"
-item, use the UUID of the line carrying the finalized outcome or core fact; a matter that only
-appeared in prior context without new facts in this batch is not re-extracted.
+- "source_id": the integer from the "[ID: n]" marker. One input block may contain multiple
+lines, and every item from that block uses the block's n; never use the text line number. Where
+Stage 1 integrates a user request and assistant deliverable in this batch into one
+"daily_memory" item, use the n of the block carrying the finalized outcome or core fact; a
+matter that only appeared in prior context without new facts in this batch is not re-extracted.
 "user_profile" and target="preference" MUST use a user line's source_id, never an assistant's.
 - "memory_class": the ownership class of the item, one of three (two-stage funnel):
   "daily_memory" - complete turn-level record and near-term activity (Stage 1 baseline):
@@ -437,7 +439,7 @@ repeating words already central to the content.
 
 Output schema:
 [{
-  "source_id": "32049cd0-5f7c-419f-928f-503b24318f7c",
+  "source_id": 1,
   "target": "fact" | "event" | "preference" | "context" | "structured_record" | "artifact",
   "memory_class": "user_profile" | "long_term_memory" | "daily_memory",
   "project_fact": true | false,
@@ -682,13 +684,15 @@ class AgentLlmExtractor(ExtractorImpl):
        Router 判定的一次独立 LLM 调用，F09）。
     """
 
-    BATCH_SOURCE_REFERENCES = False
-
     def __init__(self, language: str = "cn", **kwargs: object) -> None:
         super().__init__(**kwargs)
         lang = language if language in _PROMPT_PROFILES else "cn"
         for attr, value in _PROMPT_PROFILES[lang].items():
             setattr(self, attr, value)
+
+    def supports_dialogue(self, units: list[MemoryUnit]) -> bool:
+        """Agent 抽取不承载对话动作响应协议。"""
+        return False
 
     @staticmethod
     def _preserves_source_credential() -> bool:
@@ -757,8 +761,8 @@ class AgentLlmExtractor(ExtractorImpl):
             if not isinstance(item, dict):
                 scoped_items.append(item)
                 continue
-            source_id = strip_batch_reference_shell(str(item.get("source_id", "")))
-            source = sources.get(source_id)
+            source_id = item.get("source_id")
+            source = sources.get(source_id) if isinstance(source_id, str) else None
             source_role = message_role_of(source).casefold() if source else ""
             if source_role in _NON_USER_PROFILE_ROLES:
                 memory_class = str(item.get("memory_class", "") or "").strip()

@@ -32,7 +32,11 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.common.type_def.chat import ChatMessage
 from jiuwen_memory.common.type_def.memory import MEMORY_KEY_PREFIX, Segment
 from jiuwen_memory.common.type_def.memory_codec import loads
-from jiuwen_memory.construction.common import merge_unit_tags
+from jiuwen_memory.construction.common import (
+    build_prompt_id_map,
+    merge_unit_tags,
+    resolve_prompt_id,
+)
 from jiuwen_memory.construction.schema_prompts import (
     CONFLICT_ACTION_PLANNING_PROMPT,
     CONFLICT_RELATION_DETECTION_PROMPT,
@@ -134,11 +138,10 @@ class ConflictConsolidator:
 
         for cluster in clusters:
             kept, superseded = self._dedup_exact(cluster)
-            # 确定性去重（content 完全相同）与 LLM 无关，总是生效。
-            result.retire.extend(superseded)
             cluster.memories = kept
             if len(cluster.memories) < self._min_cluster_size:
                 # 去重后不足两条 → 无需 LLM，该簇已处理完毕。
+                result.retire.extend(superseded)
                 result.processed_unit_ids.update(unit.id for unit in kept)
                 continue
 
@@ -146,29 +149,28 @@ class ConflictConsolidator:
             local = ConsolidatePlan(run_id=result.run_id)
             ordered_memories, id_to_ref, ref_to_id = self._cluster_refs(cluster)
             groups = self._detect_relations(cluster, ordered_memories, id_to_ref, ref_to_id)
-            if groups is None:
-                logger.warning(
-                    "ConflictConsolidator: cluster (%s, %s) relation detection failed; "
-                    "leave unmarked for retry",
-                    cluster.entity_id[:8],
-                    cluster.property_name,
-                )
-                continue
-            failed = False
-            for group in groups:
+            failure_stage = "relation detection" if groups is None else ""
+            for group in groups or []:
                 actions = self._plan_actions(cluster, group, id_to_ref)
-                if actions is None:
-                    failed = True
+                group_refs = {id_to_ref[unit_id]: unit_id for unit_id in group.memory_ids}
+                if actions is None or not self._apply_actions_to_plan(
+                    cluster, actions, local, ref_to_id=group_refs,
+                ):
+                    failure_stage = "action planning"
                     break
-                self._apply_actions_to_plan(cluster, actions, local, ref_to_id=ref_to_id)
-            if failed:
+            if failure_stage:
+                # Do not retire the only unmarked evidence and accidentally settle the cluster.
+                if not self._is_settled(cluster):
+                    result.retire.extend(superseded)
                 logger.warning(
-                    "ConflictConsolidator: cluster (%s, %s) action planning failed; "
+                    "ConflictConsolidator: cluster (%s, %s) %s failed; "
                     "leave unmarked for retry",
                     cluster.entity_id[:8],
                     cluster.property_name,
+                    failure_stage,
                 )
                 continue
+            result.retire.extend(superseded)
             result.additions.extend(local.additions)
             result.replacements.extend(local.replacements)
             result.retire.extend(local.retire)
@@ -320,24 +322,17 @@ class ConflictConsolidator:
             cluster.memories,
             key=lambda unit: (_effective_time(unit) or epoch, unit.content),
         )
-        id_to_ref: dict[str, str] = {}
-        ref_to_id: dict[str, str] = {}
-        for index, unit in enumerate(ordered, start=1):
-            ref = f"mem{index}"
-            id_to_ref[unit.id] = ref
-            ref_to_id[ref] = unit.id
+        id_to_ref, ref_to_id = build_prompt_id_map(ordered, prefix="mem")
         return ordered, id_to_ref, ref_to_id
 
     def _detect_relations(
         self,
         cluster: Cluster,
-        ordered_memories: list[MemoryUnit] | None = None,
-        id_to_ref: dict[str, str] | None = None,
-        ref_to_id: dict[str, str] | None = None,
+        ordered_memories: list[MemoryUnit],
+        id_to_ref: dict[str, str],
+        ref_to_id: dict[str, str],
     ) -> list[IssueGroup] | None:
         """返回 issue group 列表；``None`` 表示本次调用/解析失败（簇应留待重试）。"""
-        if ordered_memories is None or id_to_ref is None or ref_to_id is None:
-            ordered_memories, id_to_ref, ref_to_id = self._cluster_refs(cluster)
         prompt = CONFLICT_RELATION_DETECTION_PROMPT.format(
             entity_name=cluster.entity_name or "unknown",
             property_name=cluster.property_name,
@@ -360,11 +355,9 @@ class ConflictConsolidator:
         self,
         cluster: Cluster,
         group: IssueGroup,
-        id_to_ref: dict[str, str] | None = None,
+        id_to_ref: dict[str, str],
     ) -> list[dict] | None:
         """返回动作列表；``None`` 表示本次调用/解析失败（簇应留待重试）。"""
-        if id_to_ref is None:
-            _, id_to_ref, _ = self._cluster_refs(cluster)
         prompt = CONFLICT_ACTION_PLANNING_PROMPT.format(
             issue_type=group.issue_type,
             context=self._group_context(cluster, group, id_to_ref),
@@ -390,14 +383,10 @@ class ConflictConsolidator:
         actions: list[dict],
         plan: ConsolidatePlan,
         *,
-        ref_to_id: dict[str, str] | None = None,
-    ) -> None:
+        ref_to_id: dict[str, str],
+    ) -> bool:
+        """Apply actions to the cluster-local plan, returning False on invalid actions."""
         by_id = {unit.id: unit for unit in cluster.memories}
-        refs = ref_to_id or {}
-
-        def _resolve_id(raw_value: object) -> str:
-            text = str(raw_value or "").strip()
-            return refs.get(text, text)
 
         # 跨 issue group 共享已退役集合：同一条记忆可能被 LLM#1 划进多个 group，
         # 后续 group 的 update/merge/archive 不得再以已退役对象为目标或来源，
@@ -413,53 +402,58 @@ class ConflictConsolidator:
         for action in actions:
             action_type = str(action.get("type") or "").strip().lower()
             if action_type not in _ACTION_TYPES:
-                continue
+                return False
             if action_type == "create":
-                content = str(action.get("content") or "").strip()
-                evidence = _valid_ids(action.get("evidence_unit_ids"), by_id, ref_to_id=refs)
-                if not content or not evidence:
-                    continue
+                content = action.get("content")
+                evidence = _resolve_ids(action.get("evidence_unit_ids"), ref_to_id)
+                if not evidence or not isinstance(content, str) or not content.strip():
+                    return False
                 plan.additions.append(
-                    _make_property_unit(cluster, content, evidence)
+                    _make_property_unit(by_id[evidence[0]], content.strip(), evidence)
                 )
             elif action_type == "merge":
-                content = str(action.get("target_content") or "").strip()
-                sources = [
-                    by_id[i]
-                    for i in _valid_ids(action.get("source_unit_ids"), by_id, ref_to_id=refs)
-                ]
-                if not content or len(sources) < 2:
-                    continue
+                content = action.get("target_content")
+                source_ids = _resolve_ids(action.get("source_unit_ids"), ref_to_id)
+                if source_ids is None or len(source_ids) < 2:
+                    return False
+                if not isinstance(content, str) or not content.strip():
+                    return False
+                sources = [by_id[unit_id] for unit_id in source_ids]
                 if any(source.id in retired for source in sources):
                     continue
                 for source in sources:
                     _retire(source)
                 plan.additions.append(
                     _make_property_unit(
-                        cluster,
-                        content,
+                        sources[0],
+                        content.strip(),
                         [source.id for source in sources],
                         supersedes=[source.id for source in sources],
                     )
                 )
-            elif action_type == "update":
-                content = str(action.get("content") or "").strip()
-                target = by_id.get(_resolve_id(action.get("unit_id")))
-                if not content or target is None or target.id in retired:
+            else:
+                target_id = resolve_prompt_id(action.get("unit_id"), ref_to_id)
+                if target_id is None:
+                    return False
+                target = by_id[target_id]
+                if target.id in retired:
                     continue
+                if action_type == "archive":
+                    _retire(target)
+                    continue
+                content = action.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    return False
                 _retire(target)
                 plan.replacements.append(
                     _make_property_unit(
-                        cluster,
-                        content,
-                        [target.id, *target.provenance],
+                        target,
+                        content.strip(),
+                        [target.id],
                         supersedes=target.id,
                     )
                 )
-            else:  # archive
-                target = by_id.get(_resolve_id(action.get("unit_id")))
-                if target is not None and target.id not in retired:
-                    _retire(target)
+        return True
 
     # ------------------------------------------------------------------
     # 上下文构造
@@ -484,21 +478,19 @@ class ConflictConsolidator:
     def _cluster_context(
         cls,
         cluster: Cluster,
-        ordered_memories: list[MemoryUnit] | None = None,
-        id_to_ref: dict[str, str] | None = None,
+        ordered_memories: list[MemoryUnit],
+        id_to_ref: dict[str, str],
     ) -> str:
-        memories = ordered_memories if ordered_memories is not None else cluster.memories
-        refs = id_to_ref or {}
         lines = [
             f"entity_name: {cluster.entity_name or 'unknown'}",
             f"entity_type: {cluster.entity_type or 'unknown'}",
             f"property_name: {cluster.property_name}",
-            f"memory_count: {len(memories)}",
+            f"memory_count: {len(ordered_memories)}",
             "",
         ]
-        for index, unit in enumerate(memories, 1):
+        for index, unit in enumerate(ordered_memories, 1):
             lines.append(
-                f"[{index}] memory_id={refs.get(unit.id, unit.id)} "
+                f"[{index}] memory_id={id_to_ref[unit.id]} "
                 f"{cls._format_time_fields(unit)} "
                 f"content: {unit.content}"
             )
@@ -509,10 +501,9 @@ class ConflictConsolidator:
         cls,
         cluster: Cluster,
         group: IssueGroup,
-        id_to_ref: dict[str, str] | None = None,
+        id_to_ref: dict[str, str],
     ) -> str:
         by_id = {unit.id: unit for unit in cluster.memories}
-        refs = id_to_ref or {}
         lines = [
             f"entity_name: {cluster.entity_name or 'unknown'}",
             f"property_name: {cluster.property_name}",
@@ -526,7 +517,7 @@ class ConflictConsolidator:
                 continue
             hint = group.value_hints.get(memory_id, "")
             lines.append(
-                f"- memory_id={refs.get(unit.id, unit.id)} "
+                f"- memory_id={id_to_ref[unit.id]} "
                 f"{cls._format_time_fields(unit)} "
                 f"value_hint: {hint} content: {unit.content}"
             )
@@ -539,15 +530,14 @@ class ConflictConsolidator:
 
 
 def _make_property_unit(
-    cluster: Cluster,
+    representative: MemoryUnit,
     content: str,
     evidence_ids: list[str],
     *,
     supersedes: str | list[str] = "",
 ) -> MemoryUnit:
-    """构造新的 ACTIVE 属性记忆，**继承簇的 (entity_id, property_name) 归属键**。"""
+    """构造新的 ACTIVE 属性记忆，从动作已验证的来源继承归属与元数据。"""
 
-    representative = cluster.memories[0]
     unit = copy.deepcopy(representative)
     unit.id = str(uuid.uuid4())
     # 内容已改写：清空旧单元的派生字段（L0/L1 摘要、向量）与上一轮的幂等标记，
@@ -582,7 +572,7 @@ def _parse_issue_groups(
     response: str,
     valid_ids: set[str],
     *,
-    ref_to_id: dict[str, str] | None = None,
+    ref_to_id: dict[str, str],
 ) -> list[IssueGroup] | None:
     """解析关系检测响应；``None`` = 响应不可解析/结构非法（该簇留待重试）。"""
     payload = _load_json_object(response)
@@ -591,24 +581,25 @@ def _parse_issue_groups(
     raw_groups = payload.get("issue_groups")
     if not isinstance(raw_groups, list):
         return None
-    refs = ref_to_id or {}
     groups: list[IssueGroup] = []
     for raw in raw_groups:
         if not isinstance(raw, dict):
-            continue
-        memory_ids = _valid_ids(raw.get("memory_ids"), None, ref_to_id=refs)
-        memory_ids = [mid for mid in memory_ids if mid in valid_ids]
-        if len(memory_ids) < 2:
-            continue
+            return None
+        memory_ids = _resolve_ids(raw.get("memory_ids"), ref_to_id)
+        if memory_ids is None or len(memory_ids) < 2:
+            return None
+        if not valid_ids.issuperset(memory_ids):
+            return None
         issue_type = str(raw.get("issue_type") or "").strip().lower()
         if issue_type not in _ISSUE_TYPES:
-            continue
+            return None
         value_hints = raw.get("value_hints")
-        hints = (
-            {refs.get(str(k).strip(), str(k).strip()): str(v) for k, v in value_hints.items()}
-            if isinstance(value_hints, dict)
-            else {}
-        )
+        hints: dict[str, str] = {}
+        if isinstance(value_hints, dict):
+            for key, value in value_hints.items():
+                unit_id = resolve_prompt_id(key, ref_to_id)
+                if unit_id in memory_ids:
+                    hints[unit_id] = str(value)
         groups.append(
             IssueGroup(
                 issue_type=issue_type,
@@ -627,9 +618,9 @@ def _parse_actions(response: str) -> list[dict] | None:
     if payload is None:
         return None
     raw_actions = payload.get("actions")
-    if not isinstance(raw_actions, list):
+    if not isinstance(raw_actions, list) or not all(isinstance(row, dict) for row in raw_actions):
         return None
-    return [action for action in raw_actions if isinstance(action, dict)]
+    return raw_actions
 
 
 def _load_unit(raw) -> MemoryUnit | None:
@@ -653,25 +644,16 @@ def _load_json_object(response: str) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _valid_ids(
-    values: object,
-    by_id: dict[str, MemoryUnit] | None,
-    *,
-    ref_to_id: dict[str, str] | None = None,
-) -> list[str]:
+def _resolve_ids(values: object, ref_to_id: dict[str, str]) -> list[str] | None:
     if not isinstance(values, list):
-        return []
-    refs = ref_to_id or {}
+        return None
     result: list[str] = []
     for value in values:
-        text = str(value or "").strip()
-        resolved = refs.get(text, text)
-        if not resolved or resolved in result:
-            continue
-        if by_id is not None and resolved not in by_id:
-            continue
+        resolved = resolve_prompt_id(value, ref_to_id)
+        if resolved is None:
+            return None
         result.append(resolved)
-    return result
+    return list(dict.fromkeys(result))
 
 
 def _content_hash(content: str) -> str:
