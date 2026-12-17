@@ -11,6 +11,69 @@ from jiuwen_memory.retrieval.types import RetrievalResult, RetrievedItem
 pytestmark = pytest.mark.unit
 
 
+def test_anchor_tracks_filtered_neighbors_across_writes_and_removed_boundary():
+    """新增和删除记录后仍按筛选结果中的完整地址定位相邻页。"""
+    a, b = Scope(org="o", user="u", session="a"), Scope(org="o", user="u", session="b")
+    a_ids = ["2", "4", "6"]
+    b_ids = ["4", "8"]
+    records = {a.session: a_ids, b.session: b_ids}
+
+    def read(scope, offset, limit):
+        unit_ids = records.get(scope.session)
+        assert unit_ids is not None, "unexpected session in personal page read"
+        items = [
+            MemoryUnit(id=uid, scope=scope, system_metadata={"source_app": "app"})
+            for uid in unit_ids
+        ]
+        items.append(MemoryUnit(id="5", scope=scope))
+        end = offset + limit
+        return MemoryListResult(items[offset:end], len(items))
+
+    def page(**kwargs):
+        return list_personal([b, a], read, limit=2, source="app", **kwargs)
+
+    first = page()
+    assert [item.id for item in first.items] == ["2", "4"]
+    boundary = ["o", "", "u", "", "a", "4"]
+    a_ids.extend(["1", "7"])
+    following = page(page_anchor={"after": boundary})
+    assert following.snapshot != first.snapshot
+    assert (following.offset, following.count) == (3, 7)
+    assert [item.id for item in following.items] == ["6", "7"]
+    a_ids.remove("4")
+    assert page(page_anchor={"after": boundary}).items == following.items
+    previous = page(page_anchor={"before": ["o", "", "u", "", "a", "2"]})
+    assert previous.offset == 0 and [u.id for u in previous.items] == ["1"]
+    other_scope = page(page_anchor={"after": ["o", "", "u", "", "a", "7"]})
+    assert [(u.scope, u.id) for u in other_scope.items] == [(b, "4"), (b, "8")]
+    b_ids.clear()
+    last = page(page_anchor={"after": ["o", "", "u", "", "a", "7"]})
+    assert last.offset == 2 and [u.id for u in last.items] == ["6", "7"]
+    a_ids.clear()
+    empty = page(page_anchor={"before": boundary})
+    assert empty.offset == empty.count == 0 and not empty.items
+
+
+@pytest.mark.parametrize("anchor", [
+    {}, "bad", {"next": ["a"] * 6}, {"before": [], "after": []}, {"after": ["a"]},
+    {"before": ["a"] * 5 + [None]}, {"after": ["a"] * 5 + [""]},
+])
+def test_anchor_rejects_malformed_keys(anchor):
+    """拒绝方向、维度或记录 ID 错误的锚点。"""
+    with pytest.raises(ValidationError, match="anchor"):
+        list_personal([], None, page_anchor=anchor)
+
+
+def test_anchor_is_distinct_from_snapshot_paging():
+    """两种分页模式独立校验，偏移分页仍需要快照。"""
+    anchor = {"after": ["a"] * 6}
+    for options in ({"snapshot": "stale"}, {"offset": 1}):
+        with pytest.raises(ValidationError, match="anchor"):
+            list_personal([], None, page_anchor=anchor, **options)
+    with pytest.raises(ValidationError, match="require a snapshot"):
+        list_personal([], None, offset=1)
+
+
 def test_list_source_filter_and_stale_page():
     a, b = Scope(org="a", user="u"), Scope(org="b", user="u")
     units = [
@@ -31,6 +94,28 @@ def test_list_source_filter_and_stale_page():
         list_personal([a, b], read, offset=1, snapshot=page.snapshot)
     with pytest.raises(UnsupportedCapabilityError):
         list_personal([a, b], read, max_units=1)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"continuity_connector": "hermes-0123456789abcdef"},
+        {"author_agent": "hermes-0123456789abcdef"},
+        {"author_principal": "agent:hermes-0123456789abcdef"},
+        {"author_principal": "user:hermes-0123456789abcdef"},
+    ],
+)
+def test_list_resolves_installation_identity_as_source(metadata):
+    scope = Scope(org="local", user="owner")
+    unit = MemoryUnit(id="continuity", scope=scope, system_metadata=metadata)
+
+    def read(_scope, offset, limit):
+        items = [unit]
+        return MemoryListResult(items[offset:offset + limit], len(items))
+
+    page = list_personal([scope], read, source="hermes")
+    assert page.sources == ("hermes",)
+    assert page.items[0].system_metadata["source_app"] == "hermes"
 
 
 def test_list_combines_agent_project_and_content_tag_filters_before_paging():

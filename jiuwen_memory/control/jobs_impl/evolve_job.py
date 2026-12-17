@@ -16,11 +16,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
 from jiuwen_memory.common.type_def import CandidateOutcome, MemoryUnit, Scope
 from jiuwen_memory.construction import EvolveMode, Evolver, EvolveResult
+from jiuwen_memory.construction.dreaming import parallel
+from jiuwen_memory.construction.llm_retry import track_llm_calls
 from jiuwen_memory.construction.message_role import has_message_role, ingest_sort_key
 from jiuwen_memory.control.jobs import Job, JobCancelledError
 from jiuwen_memory.control.scheduler import RecurringJobStoppedError
@@ -29,6 +32,31 @@ from jiuwen_memory.storage.kv import KVStore
 from jiuwen_memory.storage.store_manager import StoreManagerProducer, resolve_name
 
 from .candidate_resolver import CandidateResolver, PredicateResolver
+
+
+def run_consolidation(
+    consolidate: Callable[[ExitStack], list[Callable[[], list[str]]]],
+    profile: Callable[[], str | None] | None,
+    check_cancelled: Callable[[], None],
+    result: EvolveResult,
+) -> None:
+    """Run authorized operations, draining workers before the progress guards exit."""
+    # Commit the input window only after every target has finished writing.
+    with track_llm_calls("consolidation", check_cancelled), ExitStack() as run:
+        tasks = consolidate(run)
+        check_cancelled()
+    if profile is not None:
+        def update_profile() -> list[str]:
+            check_cancelled()
+            result.profile_path = profile()
+            return []
+
+        tasks.append(update_profile)
+    with track_llm_calls("documents", check_cancelled):
+        paths = parallel(lambda task: task(), tasks)
+        # After success also include unchanged cache hits in stable target order.
+        result.summary_paths[:] = [path for group in paths for path in group]
+        check_cancelled()
 
 
 class EvolveJob(Job):

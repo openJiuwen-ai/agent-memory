@@ -1276,7 +1276,7 @@ def _materialize_recalled(
             if candidate.unit_id not in seen:
                 seen.add(candidate.unit_id)
                 unit_ids.append(candidate.unit_id)
-    units = {unit.id: unit for unit in domain.get(scope, unit_ids)}
+    units = {unit.id: unit for unit in domain.get_for_recall(scope, unit_ids)}
     batches: list[RecallBatch[ScoredMemoryUnit]] = []
     errors = list(recalled.errors)
     for batch in recalled.batches:

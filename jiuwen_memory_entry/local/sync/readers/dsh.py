@@ -13,7 +13,7 @@ import zstandard
 from jiuwen_memory_entry.local.hosts.dsh import dsh_home
 from jiuwen_memory_entry.local.sync.access import AccessDenied
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
-from jiuwen_memory_entry.local.sync.readers import _source, finish_scan
+from jiuwen_memory_entry.local.sync.readers import _source, finish_scan, older_than
 
 _VERSION = re.compile(r"session\.v(\d+)\.jsonl\.zstd$")
 _MAX_SESSION_BYTES = 16 * 1024 * 1024
@@ -156,7 +156,7 @@ def _scan_dsh(access, *, types, since, limit):
                 result.skipped.append((str(path), "unsupported DSH session version"))
                 continue
             try:
-                if since is not None and datetime.fromtimestamp(path.stat().st_mtime) < since:
+                if older_than(path.stat().st_mtime, since):
                     result.complete[key] = False
                     continue
                 truncated_before = len(access.truncated)

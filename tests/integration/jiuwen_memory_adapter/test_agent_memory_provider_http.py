@@ -459,6 +459,76 @@ def test_http_work_code_profile_scope_sync_and_restart(memory_http_url, monkeypa
 
 
 @pytest.mark.parametrize("memory_http_url", ["document"], indirect=True)
+def test_http_delete_md_file_removes_whole_memory(memory_http_url, monkeypatch):
+    """agent-memory #379：Work 会话删除共享画像 USER.md 的一条整记忆；Code 会话删除项目记忆。"""
+    from jiuwen_memory.construction.extractor_impl.keyword_extractor import KeywordExtractor
+
+    original = KeywordExtractor.extract
+
+    def classify(self, units, **kwargs):
+        derived = original(self, units, **kwargs)
+        for unit in derived:
+            if unit.content.startswith("User prefers"):
+                unit.system_metadata["memory_class"] = "user_profile"
+        return derived
+
+    monkeypatch.setattr(KeywordExtractor, "extract", classify)
+
+    async def run():
+        def providers(scene, project):
+            return AgentMemoryMemoryProvider(
+                base_url=memory_http_url, scene=scene, project=project, agent_id="delete-agent",
+            )
+
+        work = providers("agent", "delete-repo")
+        await work.initialize(user_id="delete-user", scope_id="tenant", session_id="")
+        code = providers("code", "delete-repo")
+        await code.initialize(user_id="delete-user", scope_id="tenant", session_id="")
+        prefix = "agent_memory_coding_memory_"
+
+        async def call(provider, tool, args):
+            return json.loads(await provider.handle_tool_call(tool, args))
+
+        try:
+            for fact in ("User prefers concise answers", "User prefers amber lamps",
+                         "User prefers tea"):
+                assert await call(code, prefix + "write", {"content": fact}) == {"success": True}
+            before = await call(work, "agent_memory_read_md_file", {"md_filename": "USER.md"})
+            assert len(before["blocks"]) == 3
+
+            deleted = await call(work, "agent_memory_delete_md_file", {
+                "md_filename": "USER.md", "old_text": "amber lamps",
+            })
+            assert deleted["success"] is True and deleted["count"] == 1, deleted
+            after = await call(work, "agent_memory_read_md_file", {"md_filename": "USER.md"})
+            assert [block["memory"] for block in after["blocks"]] == [
+                "User prefers concise answers", "User prefers tea",
+            ]
+            assert "amber lamps" not in await work.prefetch("amber lamps concise tea")
+
+            missing = await call(work, "agent_memory_delete_md_file", {
+                "md_filename": "USER.md", "old_text": "no such memory",
+            })
+            assert missing["success"] is False and "rejected" in missing["error"], missing
+
+            assert await call(code, prefix + "write", {"content": "Repository uses Cedar7319"}) == {
+                "success": True,
+            }
+            removed = await call(code, prefix + "delete", {
+                "md_filename": "MEMORY.md", "old_text": "Cedar7319",
+            })
+            assert removed["success"] is True and removed["count"] == 1, removed
+            remaining = await call(code, prefix + "read", {"md_filename": "MEMORY.md"})
+            assert "Cedar7319" not in json.dumps(remaining)
+            assert "Cedar7319" not in await code.prefetch("Cedar7319")
+        finally:
+            await work.shutdown()
+            await code.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("memory_http_url", ["document"], indirect=True)
 def test_http_denied_scope_does_not_claim_write_and_recovers(memory_http_url):
     """The real server denies a target outside its authenticated USER boundary."""
     async def run():
@@ -665,8 +735,22 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
                     "team_memory_write", {"content": "Remember this team decision"},
                 ))
                 assert outcome["success"] is expected, outcome
+                if expected:
+                    assert outcome["written"] == 0 and outcome["status"] == "no_new_memory"
                 if not expected:
                     assert "HTTP 503" in outcome["error"] and model_reply not in outcome["error"]
+
+            # Even an unavailable/broken extractor cannot discard an explicit daily record.
+            daily_args = {"content": "今晚8点进行项目回归验证", "kind": "daily"}
+            recorded = json.loads(await leader.handle_tool_call("team_memory_write", daily_args))
+            assert recorded == {"success": True, "written": 1, "status": "written"}
+            duplicate = json.loads(await leader.handle_tool_call("team_memory_write", daily_args))
+            assert duplicate == {"success": True, "written": 0, "status": "no_new_memory"}
+            monkeypatch.setattr(EchoLLM, "chat", chat)
+            daily_hits = json.loads(await leader.handle_tool_call("team_memory_search", {
+                "query": daily_args["content"], "target": "project",
+            }))
+            assert any(daily_args["content"] in hit["content"] for hit in daily_hits["hits"])
 
             from tests.integration.portal.test_document_portal import (
                 Browser,
@@ -688,8 +772,9 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
                 memory_class="daily_memory", collective_destination="project",
             )
             status, page = browser.call("list", diary_filter)
-            assert status == 200 and page["count"] == 1, page
-            [diary_unit] = page["items"]
+            assert status == 200 and page["count"] == 2, page
+            diary_unit = next(unit for unit in page["items"]
+                              if client._content_view(unit) == "Rollback drill finished on Tuesday")
             status, corrected = browser.call("update", {
                 **record_target(diary_unit),
                 "patch": {"content": "Rollback drill finished on Wednesday"},

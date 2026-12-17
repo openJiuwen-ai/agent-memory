@@ -502,15 +502,14 @@ def test_public_maintenance_rejects_invalid_dual_principal_identity(
 
 @pytest.mark.parametrize("operation", ["inspect", "migrate", "clear"])
 @pytest.mark.parametrize("use_input", [False, True])
-def test_lossy_scope_is_rejected_for_scan_and_import(tmp_path, monkeypatch, operation, use_input):
-    from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
-
-    # Exercise the real Redis lossless-scope contract with a local durable backend.
-    target = replace(ALICE, user="alice:agent")
+def test_unrepresentable_scope_is_rejected_for_scan_and_import(
+    tmp_path, monkeypatch, operation, use_input
+):
+    # 后端声明无法表达该 scope 时，维护工具必须在写入前拒绝（真实 Redis 契约见
+    # test_redis_maintenance_scope_interpretation_requires_renderable_scope）
+    target = ALICE
     raw = seed(tmp_path, target)
-    monkeypatch.setattr(
-        SQLiteKVStore, "migration_scope_supported", RedisKVStore.migration_scope_supported
-    )
+    monkeypatch.setattr(SQLiteKVStore, "migration_scope_supported", lambda self, scope: False)
     result = migrate_plaintext_memories(
         [raw] if use_input else None,
         config=configuration(tmp_path),

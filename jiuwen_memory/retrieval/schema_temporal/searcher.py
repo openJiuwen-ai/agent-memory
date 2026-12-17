@@ -12,6 +12,7 @@ from datetime import datetime
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.plaintext import PlaintextDataError
 from jiuwen_memory.common.reranker.base import Reranker
+from jiuwen_memory.common.time_utils import local_calendar_boundary
 from jiuwen_memory.common.type_def import (
     ChannelError,
     FilterExpr,
@@ -23,17 +24,20 @@ from jiuwen_memory.storage.domain_store import DomainStore
 from jiuwen_memory.storage.fulltext import FulltextStore
 from jiuwen_memory.storage.vector import VectorStore
 
-from .formatter import SchemaTemporalFormatter
+from .formatter import SchemaTemporalFormatter, format_event_label
 from .model import (
+    EventTimePrecision,
     SchemaShrinkDiagnostics,
     SchemaTemporalQuery,
     SchemaTemporalResult,
     TemporalEntity,
+    event_precision_from_unit,
 )
 from .query import resolve_temporal_query
 from .reader import PropertyIdLookup, PropertyIdLookupBatch, SchemaTemporalReader
 from .recall import SchemaDualPathRecaller, SchemaPropertyRecallHit
 from .shrink import SchemaTemporalShrinker
+from .time_extractor import TemporalIntentSource
 
 logger = get_logger(__name__)
 
@@ -243,6 +247,8 @@ class SchemaTemporalSearcher:
             full_entities,
             extension_step=self._extension_step,
         )
+        if plan.source is TemporalIntentSource.RULE:
+            result.entities = [_calendar_view(entity) for entity in result.entities]
         result = _apply_event_filter(result, plan.query)
         _synchronize_direct_diagnostics(result, direct_ids, direct_scores, neighbor_ids)
         final_reranked, final_error = self._rerank_final_entities(result, parsed)
@@ -284,7 +290,7 @@ class SchemaTemporalSearcher:
             )
             return hits, 0, type(exc).__name__
         rescored = {
-            hit.unit_id: replace(hit, score=score)
+            hit.unit_id: replace(hit, candidate=replace(hit.candidate, score=score))
             for hit, score in zip(rerankable, scores, strict=True)
         }
         prior = {hit.unit_id: hit.score for hit in hits}
@@ -364,7 +370,9 @@ def _property_rerank_document(unit: MemoryUnit) -> str:
     event_time = _metadata_datetime(metadata.get("schema_event_start"))
     event_time = event_time or unit.temporal.t_event
     if event_time is not None:
-        fields.append(f"Event time: {event_time.isoformat()}")
+        precision = event_precision_from_unit(unit)
+        original = metadata.get("schema_event_date")
+        fields.append(f"Event time: {format_event_label(event_time, precision, original)}")
     elif unit.temporal.t_message is not None:
         fields.append(f"Source message time: {unit.temporal.t_message.isoformat()}")
     return "\n".join(fields)
@@ -480,6 +488,27 @@ def _extend_same_property_timelines(
                     target.add(neighbour)
                     added.add(neighbour.unit_id)
     return added
+
+
+def _period_boundary(value: datetime | None) -> datetime | None:
+    """Only reinterpret canonical UTC period labels, preserving explicit instants."""
+    if value is None or value.day != 1 or value.time() != datetime.min.time():
+        return value
+    return local_calendar_boundary(value)
+
+
+def _calendar_view(entity: TemporalEntity) -> TemporalEntity:
+    """Read stored month/year labels on the same calendar as the inferred query."""
+    view = entity.copy()
+    for timeline in view.properties.values():
+        for index, entry in enumerate(timeline):
+            if entry.event_precision in {EventTimePrecision.MONTH, EventTimePrecision.YEAR}:
+                timeline[index] = replace(
+                    entry,
+                    event_start=_period_boundary(entry.event_start),
+                    event_end=_period_boundary(entry.event_end),
+                )
+    return view
 
 
 def _apply_event_filter(

@@ -15,6 +15,7 @@ from jiuwen_memory.common.type_def import (
     normalize,
 )
 from jiuwen_memory.storage._pg import compile_pg_filter, pg_scope_clause
+from jiuwen_memory.storage._support import SCOPE_NAMESPACE_VERSION
 from jiuwen_memory.storage.fulltext_impl.elasticsearch_fulltext import ElasticsearchFulltextStore
 from jiuwen_memory.storage.types import Document, TextQuery, VectorQuery
 from jiuwen_memory.storage.vector_impl.milvus_vector import MilvusVectorStore
@@ -94,13 +95,17 @@ def _milvus_filter(filters, scope: Scope | None = None) -> str:
         scope or Scope(),
         VectorQuery(vector=[1.0, 0.0, 0.0], filters=filters),
     )
-    return store.recording_client.last_filter
+    # 命名空间版本守卫由 test_milvus_expressions_pin_the_namespace_version 单独覆盖，
+    # 这里只比较过滤条件本身的编译结果。
+    return store.recording_client.last_filter.removeprefix(
+        f'id like "{SCOPE_NAMESPACE_VERSION}%" && '
+    )
 
 
 def _elasticsearch_filter(filters):
     store = ElasticsearchStoreHarness()
     store.search(Scope(), TextQuery(text="query", filters=filters))
-    return store.recording_client.last_query["bool"]["filter"][0]
+    return store.recording_client.last_query["bool"]["filter"][-1]
 
 
 def _es_scalar_match(field: str, value_query: dict) -> dict:

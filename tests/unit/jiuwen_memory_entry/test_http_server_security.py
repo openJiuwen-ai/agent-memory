@@ -17,7 +17,9 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from openai.resources.chat.completions import Completions
 
+from jiuwen_memory.common.embedder.embedder_impl.hashing_embedder import HashingEmbedder
 from jiuwen_memory.common.errors import (
     AgentMemoryError,
     AuthenticationError,
@@ -45,6 +47,7 @@ from jiuwen_memory.common.security.types import (
     get_current,
 )
 from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.control import SpaceSpec
 from jiuwen_memory.control.application.query import MemoryQueryService
 from jiuwen_memory.control.permission import PermissionProducer
 from jiuwen_memory.control.permission_impl.allow_all_permission_manager import (
@@ -62,6 +65,7 @@ from tests.unit.jiuwen_memory_entry.fixtures import (
     DEV_MANAGEMENT_CASES,
     fixed_dev_management_config,
     seed_dev_management_space,
+    space_search_config,
     upstream_api_error,
 )
 
@@ -1465,6 +1469,88 @@ def test_http_unexpected_error_is_generic_and_not_retryable(http_endpoint) -> No
     assert "secret-password" not in json.dumps(body)
 
 
+@pytest.mark.parametrize("http_endpoint", [[space_search_config()]], indirect=True)
+@pytest.mark.parametrize("cross_space", [False, True])
+def test_http_search_propagates_query_embedding_rate_limit(
+    http_endpoint, monkeypatch, cross_space: bool,
+) -> None:
+    base_url, server = http_endpoint
+    error = upstream_api_error()
+    attempts = 0
+
+    def rate_limited(_embedder: HashingEmbedder, _text: str) -> list[float]:
+        nonlocal attempts
+        attempts += 1
+        raise error
+
+    monkeypatch.setattr(HashingEmbedder, "embed_query", rate_limited)
+    payload = {"context": {"scope": {"org": "acme", "user": "alice"}}, "query": "x"}
+    if cross_space:
+        security = internal_context(
+            ScopedAuthenticator(Scope(org="acme", user="ops"), role=Role.ROOT)
+        )
+        for space in ("first", "second"):
+            server.api.create_space(
+                SpaceSpec(org="acme", space=space, owner=Scope(org="acme", user="alice")),
+                security=security,
+            )
+        payload["context"]["extensions"] = {"spaces": ["first", "second"]}
+    status, body, headers = _request_with_headers(
+        base_url, "/v1/search", json.dumps(payload).encode()
+    )
+
+    assert status == 429, body
+    assert attempts == (2 if cross_space else 1), "各空间应调用一次查询向量化且不在解析器中重试"
+    assert body == {
+        "error": "RateLimitError",
+        "message": "too many requests",
+        "retryable": True,
+        "request_id": headers["x-request-id"],
+    }
+    assert headers["retry-after"] == "1"
+    assert "provider-private-detail" not in json.dumps(body)
+
+
+@pytest.mark.parametrize(
+    "http_endpoint",
+    [[space_search_config(rewrite_enabled=True)]],
+    indirect=True,
+)
+@pytest.mark.parametrize("cross_space", [False, True])
+def test_http_search_propagates_wrapped_rewrite_rate_limit(
+    http_endpoint, monkeypatch, cross_space: bool,
+) -> None:
+    base_url, server = http_endpoint
+    create = Mock(side_effect=upstream_api_error())
+    monkeypatch.setattr(Completions, "create", create)
+    payload = {"context": {"scope": {"org": "acme", "user": "alice"}}, "query": "x"}
+    if cross_space:
+        security = internal_context(
+            ScopedAuthenticator(Scope(org="acme", user="ops"), role=Role.ROOT)
+        )
+        for space in ("first", "second"):
+            server.api.create_space(
+                SpaceSpec(org="acme", space=space, owner=Scope(org="acme", user="alice")),
+                security=security,
+            )
+        payload["context"]["extensions"] = {"spaces": ["first", "second"]}
+
+    status, body, headers = _request_with_headers(
+        base_url, "/v1/search", json.dumps(payload).encode()
+    )
+
+    assert status == 429, body
+    assert create.call_count == (2 if cross_space else 1)
+    assert body == {
+        "error": "RateLimitedError",
+        "message": "too many requests",
+        "retryable": True,
+        "request_id": headers["x-request-id"],
+    }
+    assert headers["retry-after"] == "1"
+    assert "provider-private-detail" not in json.dumps(body)
+
+
 @pytest.mark.parametrize("method", ["add", "search"])
 @pytest.mark.parametrize("upstream_status", [429, 400, 500])
 def test_http_upstream_error_response(http_endpoint, method: str, upstream_status: int) -> None:
@@ -1710,6 +1796,42 @@ def test_portal_session_rejects_changed_authenticated_identity(http_endpoint):
     assert browser.call("list", personal_list())[0] == 200
     server.security_runtime.authenticator.actor.user = "bob"
     assert browser.call("list", personal_list())[0] == 401
+
+
+def test_portal_continues_after_visible_edge_during_import(dev_http_endpoint):
+    """同一批新增记忆令旧快照失效，浏览器仍可从已读记录继续翻页。"""
+    from tests.integration.portal.test_document_portal import Browser, personal_list
+
+    base_url, _ = dev_http_endpoint
+    status, launch, _ = _request(
+        base_url, "/portal/api/launch", b"{}", key=None,
+        headers={"Origin": base_url, "Content-Type": "application/json"},
+    )
+    assert status == 200
+    browser = Browser(launch["portal_url"])
+
+    def add(agent):
+        payload = {
+            "content": f"imported memory from {agent}",
+            "scope": {"org": "local", "user": "developer", "agent": agent},
+        }
+        add_status, _, _ = _request(base_url, "/v1/add", json.dumps(payload).encode(), key=None)
+        assert add_status == 200
+
+    add("b")
+    add("c")
+    status, first = browser.call("list", {**personal_list(), "limit": 1})
+    assert status == 200 and first["count"] == 2 and first["offset"] == 0
+    edge = first["items"][0]
+    anchor = ["local", "", "developer", "b", "", edge["id"]]
+    add("a")
+    stale = personal_list(snapshot=first["snapshot"])
+    assert browser.call("list", {**stale, "offset": 1})[0] == 409
+    page = personal_list(page_anchor={"after": anchor})
+    status, following = browser.call("list", {**page, "limit": 1})
+    assert status == 200 and following["count"] == 3 and following["offset"] == 2
+    assert following["items"][0]["scope"]["agent"] == "c"
+    assert following["snapshot"] != first["snapshot"]
 
 
 def test_portal_real_write_list_search_and_detail(dev_http_endpoint):

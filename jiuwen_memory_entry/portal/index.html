@@ -109,7 +109,7 @@
     .status-tabs button { min-height:26px; border:0; background:transparent; padding:2px 0; color:#666; }
     .status-tabs button[aria-pressed=true] { color:#191919; font-weight:600; }
     .status-tabs button + button::before { content:""; height:1em; width:1px; margin:0 8px 0 4px; background:#dedede; }
-    .list-tools { position:relative; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin:20px 0 26px; }
+    .list-tools { position:relative; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin:20px 0 26px; scroll-margin-top:20px; }
     .list-caption { font-size:12px; color:#666; margin-bottom:10px; }
     .list-count { padding:1px 8px; background:#eee; border-radius:3px; color:#333; font-size:12px; }
     .list-controls,.list-status { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
@@ -562,6 +562,8 @@ ul.portrait-object-list li::before {
     .agent-card .source-icon { width:28px; height:28px; }
     .agent-card > button,.agent-card > .agent-actions { grid-column:2; grid-row:1; justify-self:end; }
     .agent-actions { display:flex; align-items:center; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
+    .agent-import-tasks { display:grid; gap:6px; margin-top:8px; }
+    .agent-import-task { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 12px; font-size:13px; }
     .agent-btn { min-height:30px; padding:4px 12px; font-size:13px; border-radius:6px; white-space:nowrap; }
     .agent-btn.quiet.danger:not(:disabled):hover { background:#fff0ee; border-color:#f1d0cb; }
     .agent-issue,.agent-verified,.agent-note { grid-column:1/-1; margin:6px 0 0 38px; font-size:12px; line-height:1.6; }
@@ -573,6 +575,11 @@ ul.portrait-object-list li::before {
     .agent-consent-meta:empty { display:none; }
     .agent-import-types { display:grid; gap:12px; }
     .agent-import-choice { display:flex; align-items:center; gap:8px; width:fit-content; }
+    .agent-import-paths { max-height:100px; overflow:auto; white-space:pre-line; }
+    .agent-import-projects input[type=search] { margin:12px 0 8px; }
+    .agent-import-roots { max-height:190px; overflow:auto; margin:8px 0; }
+    .agent-import-roots .agent-import-choice { max-width:100%; cursor:pointer; overflow-wrap:anywhere; }
+    .agent-import-roots input { flex-shrink:0; }
     .agent-import-details { margin:4px 0 0 24px; }
     .agent-import-details .agent-import-choice + .agent-import-choice { margin-top:6px; }
     .agent-import-job { margin-top:10px; }
@@ -727,7 +734,7 @@ ul.portrait-object-list li::before {
     <p id="search-explanation" class="search-explanation" data-i18n="searchExplanation">输入问题后检索。来源筛选在结果数量限制之前生效。</p>
       <div><div><div class="list-caption" id="search-count" data-i18n="searchNotStarted">尚未开始检索</div><div id="search-list" class="memory-list"><div class="empty"><strong data-i18n="startWithQuestion">从一个问题开始</strong><span data-i18n="startWithQuestionHint">输入关键词或自然语言，验证当前实例的记忆检索。</span></div></div></div></div>
     </div><div id="browse-results">
-      <div class="list-tools" id="memory-toolbar">
+      <div class="list-tools" id="memory-toolbar" tabindex="-1">
         <div class="list-status">
           <div id="status-shortcuts" class="status-tabs" role="group" aria-label="快捷状态筛选" data-i18n-label="quickStatusFilters">
             <button type="button" data-status="*" aria-pressed="false" data-i18n="all">全部</button>
@@ -737,6 +744,10 @@ ul.portrait-object-list li::before {
             <button type="button" data-status="forgotten" aria-pressed="false" data-i18n="forgotten">已遗忘</button>
           </div>
           <span id="memory-count" class="list-count" role="status" data-i18n="loadingMemories">正在加载记忆…</span>
+          <div id="page-update" class="row small muted" hidden>
+            <span role="status" data-i18n="listUpdated">记忆列表已更新</span>
+            <button id="page-start" class="link" type="button" data-i18n="viewFromStart">从头查看</button>
+          </div>
         </div>
         <div class="list-controls">
           <label class="row small"><input id="select-page" type="checkbox"><span data-i18n="selectPage">选择本页</span></label>
@@ -764,7 +775,10 @@ ul.portrait-object-list li::before {
       </div>
       <div id="batch-bar" class="batch-bar" role="region" aria-label="所选记忆操作" hidden data-i18n-label="selectedMemoryActions"><strong id="batch-count"></strong><button id="copy-selected" type="button" data-i18n="copySelected">复制所选</button><button id="export-selected" type="button" data-i18n="exportMarkdown">导出 Markdown</button><button id="export-json" type="button" data-i18n="exportJson">导出 JSON</button><button id="forget-selected" type="button" class="danger" data-i18n="forgetSelected">遗忘所选</button><button id="clear-selection" type="button" class="quiet" data-i18n="clearSelection">取消选择</button></div>
       <div id="memory-list" class="memory-list" aria-label="记忆列表" data-i18n-label="memoryList"></div>
-      <div id="memory-pager" class="pager" hidden><div class="row page-size-group"><label for="page-size" style="margin:0" data-i18n="perPage">每页</label><select id="page-size"><option value="20" data-i18n="pageSize20">20 条</option><option value="50" data-i18n="pageSize50">50 条</option><option value="100" data-i18n="pageSize100">100 条</option></select></div><div class="row"><button id="previous" type="button" disabled data-i18n="previousPage">上一页</button><span id="page-info"></span><button id="next" type="button" disabled data-i18n="nextPage">下一页</button></div></div>
+      <div id="memory-pager" class="pager" hidden>
+        <div class="row page-size-group"><label for="page-size" style="margin:0" data-i18n="perPage">每页</label><select id="page-size"><option value="20" data-i18n="pageSize20">20 条</option><option value="50" data-i18n="pageSize50">50 条</option><option value="100" data-i18n="pageSize100">100 条</option></select></div>
+        <div class="row"><button id="previous" type="button" disabled data-i18n="previousPage">上一页</button><span id="page-info" aria-live="polite"></span><button id="next" type="button" disabled data-i18n="nextPage">下一页</button></div>
+      </div>
     </div></section>
 <section id="tasks" role="tabpanel" aria-labelledby="tab-tasks" hidden></section>
 <section id="agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
@@ -780,7 +794,10 @@ ul.portrait-object-list li::before {
     </div>
   </section>
   <div id="agent-message" class="notice" role="status" aria-live="polite"></div>
-  <div id="agent-import-status" class="notice info" hidden><span id="agent-import-status-message" role="status"></span></div>
+  <div id="agent-import-status" class="notice info" hidden>
+    <span id="agent-import-status-message" role="status"></span>
+    <div id="agent-import-tasks" class="agent-import-tasks" role="status" aria-live="polite" hidden></div>
+  </div>
   <div class="agent-section-title">
     <h2 data-i18n="agentCatalog">支持的客户端</h2>
     <div class="row">
@@ -838,9 +855,9 @@ ul.portrait-object-list li::before {
     </div>
   </form>
 </dialog>
-<dialog id="agent-consent-dialog" aria-labelledby="agent-consent-title" aria-describedby="agent-consent-copy">
+<dialog id="agent-consent-dialog" aria-labelledby="agent-consent-title" aria-describedby="agent-consent-copy agent-workbuddy-authorization">
   <div class="dialog-header"><h2 id="agent-consent-title"></h2><button id="close-agent-consent" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeDialog">×</button></div>
-  <div class="dialog-body"><p id="agent-consent-copy" class="muted"></p><p id="agent-destination" class="agent-consent-meta"></p></div>
+  <div class="dialog-body"><p id="agent-consent-copy" class="muted"></p><p id="agent-workbuddy-authorization" class="agent-consent-meta" hidden></p><p id="agent-destination" class="agent-consent-meta"></p></div>
   <div class="dialog-footer"><button id="agent-cancel-enable" class="pill-button" type="button" data-i18n="cancel">取消</button><button id="agent-confirm-enable" class="emphasis pill-button" type="button"></button></div>
 </dialog>
 <dialog id="agent-disconnect-dialog" aria-labelledby="agent-disconnect-title" aria-describedby="agent-disconnect-copy">
@@ -985,6 +1002,7 @@ const messages = {
   agentUnsupported: ["当前记忆实例不支持 Agent 接入。", "This memory instance does not support Agent connections."],
   agentConnectTitle: [name => `将 ${name} 接入当前记忆实例？`, name => `Connect ${name} to this memory instance?`],
   agentConnectCopy: ["接入后，该客户端可以读写当前实例的记忆。自动接入仍由你单独开启。", "This client can read and write memories in this instance. You can enable automatic connections separately."],
+  agentWorkBuddyAuthorization: ["首次接入 WorkBuddy时，还需在 WorkBuddy 客户端 → 连接器管理页 → 右上角「自定义连接器」中授权并启用 Jiuwen Memory。若未完成授权，WorkBuddy 会拦截记忆工具，对话无法自动加载或写入记忆。", "After connecting WorkBuddy, open WorkBuddy → Connector Management → Custom Connector (top right) and authorize and enable Jiuwen Memory. WorkBuddy blocks the memory tools until authorization, so conversations cannot load or write memories yet."],
   agentDestination: [home => `接入目标为本机记忆服务（${home}）。`, home => `Clients will connect to the local memory service at ${home}.`],
   agentSetup: [(home, docs) => `首次接入将使用默认配置在 ${home} 创建本机记忆服务，客户端的记忆文档将保存在 ${docs}。`, (home, docs) => `First-time setup will create the local memory service with its default settings at ${home}. Clients will store their memory documents in ${docs}.`],
   agentConsentTitle: ["允许定期扫描并接入客户端？", "Allow periodic scans and automatic connections?"],
@@ -994,11 +1012,11 @@ const messages = {
   agentDesktop: ["DSH 桌面版", "DSH Desktop"],
   agentWeb: ["DSH Web UI", "DSH Web UI"],
   agentCommunity: ["WorkBuddy 社区版", "WorkBuddy Community"],
-  agentEnterprise: ["WorkBuddy 企业版", "WorkBuddy Enterprise"],
   agentPending: ["待扫描", "Awaiting scan"],
   agentMissing: ["未发现", "Not found"],
   agentAvailable: ["可接入", "Available"],
   agentConnected: ["已接入", "Connected"],
+  agentModifiedSkillKept: ["已接入 Hermes，保留了本地修改的技能。", "Connected to Hermes; your modified skill was preserved."],
   agentUnverified: ["待验证", "Needs verification"],
   agentCheckFailed: ["接入异常", "Connection failed"],
   agentVerify: ["验证连接", "Verify connection"],
@@ -1047,6 +1065,9 @@ const messages = {
   agentImportOptionsFailed: ["暂时无法读取导入选项。", "Import options are temporarily unavailable."],
   agentImportReloadOptions: ["重新加载选项", "Reload import options"],
   agentImportRunning: ["正在导入", "Importing"],
+  agentImportQueued: ["排队中", "Queued"],
+  agentImportTasks: ["导入任务", "Import tasks"],
+  agentImportQueuePosition: [n => `排队中 · 第 ${n || 1} 位`, n => `Queued · position ${n || 1}`],
   agentImportProgress: [
     (name, done, remaining) => `${name ? `正在导入 ${name} 的记忆` : '正在导入'}，已处理 ${done} 项，待处理 ${remaining} 项。`,
     (name, done, remaining) => `${name ? `Importing memories from ${name}` : 'Importing'}. ${done} processed, ${remaining} remaining.`,
@@ -1056,7 +1077,6 @@ const messages = {
     name => name ? `正在导入 ${name} 的记忆，请等待当前任务完成。` : "有记忆正在导入，请等待当前任务完成。",
     name => name ? `Importing memories from ${name}. Wait for this import to finish.` : "A memory import is running. Wait for it to finish.",
   ],
-  agentImportTryAgain: ["刚才有其他记忆正在导入，请再试一次。", "Another memory import was running. Try again."],
   agentImportComplete: ["导入完成", "Import complete"],
   agentImportPartial: ["导入未全部完成", "Import incomplete"],
   agentImportInterrupted: ["导入中断", "Import interrupted"],
@@ -1069,6 +1089,15 @@ const messages = {
   agentImportDaily: ["记忆日志", "Memory logs"],
   agentImportSessions: ["从历史对话提取记忆", "Extract memories from chat history"],
   agentImportSources: ["来源路径", "Source paths"],
+  agentImportDshShared: ["DSH 桌面版和 Web UI 共用此目录下的会话历史，只需导入一次。", "DSH Desktop and Web UI share the conversations in this directory. Import them once from either client."],
+  agentImportUserRoot: ["包含用户记忆", "Include user memories"],
+  agentImportMoreProjects: [n => '另有 ' + n + ' 个项目', n => n + ' more project' + (n === 1 ? '' : 's')],
+  agentImportSelectedProjects: [(n,total) => '包含项目记忆（已选 ' + n + '/' + total + '）', (n,total) => 'Include project memories (' + n + '/' + total + ' selected)'],
+  agentImportProjectSearch: ["搜索项目名称或路径", "Search project names or paths"],
+  agentImportAllProjects: ["全选项目", "Select all projects"],
+  agentImportMatchedProjects: ["全选搜索结果", "Select all matches"],
+  agentImportNoProjects: ["没有匹配的项目", "No matching projects"],
+  agentImportChooseSource: ["请选择用户记忆或至少一个项目。", "Select user memories or at least one project."],
   agentImportEgress: [destinations => "导入时可能将数据发送到：" + destinations, destinations => "Import may send data to: " + destinations],
   agentImportTruncated: [n => `有 ${n} 处来源内容因读取限制未导入。`, n => `${n} source locations hit read limits and were omitted.`],
   agentImportCounts: [(a,u,i,s,f,p,n) => [a && `新增 ${a}`, u && `更新 ${u}`, i && `此前已处理 ${i}`,
@@ -1088,6 +1117,9 @@ const messages = {
   agentKept: ["已断开。已由用户修改的配置项予以保留。", "Disconnected. Settings you edited were preserved."],
   agentFailed: ["操作未完成，请查看客户端状态后重试。", "The operation did not complete. Check the client status and try again."],
   agentConnectFailed: [host => `${host} 接入未完成。`, host => `Could not connect ${host}.`],
+  agentScanStateFailed: [host => `${host} 已接入，但扫描状态未能恢复。请检查扫描配置的写入权限后重试。`, host => `${host} is connected, but its scan state could not be restored. Check write permission for the scan configuration and try again.`],
+  agentScanIgnoreRestoreFailed: [host => `${host} 已接入，但旧的忽略状态未能清除。请检查扫描配置的写入权限，恢复后使用 jiuwen-memory scan include 清除该实例的忽略状态。`, host => `${host} is connected, but its previous ignored state could not be cleared. Check write permission for the scan configuration, then run jiuwen-memory scan include to clear this instance’s ignored state.`],
+  agentScanRuntimeSaveFailed: [host => `${host} 已接入，但扫描运行状态未能保存。请检查扫描配置的写入权限；如需导入该客户端已有记忆，请使用 jiuwen-memory sync grant 授权同步。`, host => `${host} is connected, but its scan runtime state could not be saved. Check write permission for the scan configuration; to import its existing memory, authorize sync with jiuwen-memory sync grant.`],
   agentProjectSpaceDenied: [host => `${host} 接入未完成。本机记忆服务拒绝了项目空间的接入请求（HTTP 403）。`, host => `Could not connect ${host}. The local memory service denied access to the project space (HTTP 403).`],
   agentMcpMissing: [host => `${host} 的接入环境缺少 Python 包 mcp。请在客户端配置指定的 Python 环境中更新 JiuwenMemory 后重试。`, host => `The Python environment configured for ${host} is missing the mcp package. Update JiuwenMemory in that environment and try again.`],
   agentVerifierMissing: [host => `验证 ${host} 所用的本机服务环境缺少 Python 包 mcp。请更新该环境中的 JiuwenMemory 后重试。`, host => `The local service verifying ${host} is missing the mcp package. Update JiuwenMemory in the service environment and try again.`],
@@ -1096,6 +1128,8 @@ const messages = {
   agentBridgeTimeout: [host => `${host} 的记忆工具未在规定时间内响应，请重试。`, host => `The memory tools for ${host} timed out. Try again.`],
   agentBridgeHandshake: [host => `${host} 的记忆工具未能完成初始化或返回读写工具。请检查接入环境后重试。`, host => `The memory tools for ${host} could not initialize or list the read and write tools. Check the client environment and try again.`],
   agentHostConflict: [host => `${host} 的同名配置已存在或已被修改。请核对后重新接入。`, host => `An entry with the same name already exists or was edited in ${host}. Check it before reconnecting.`],
+  agentLegacyHostConflict: [host => `${host} 的旧版记忆配置未记录服务目录，无法确认归属。请先备份配置并核对原服务记录；仅在确认旧连接已废弃且属于当前服务后，补充 JIUWEN_MEMORY_HOME 和解释器绝对路径再重新接入。请保留其他服务的连接和记忆数据。`, host => `The legacy memory entry in ${host} has no service directory, so its ownership cannot be verified. Back up the configuration and check the original service records. Only if this abandoned entry belongs to the current service, add its absolute JIUWEN_MEMORY_HOME and interpreter path, then reconnect. Keep other services' connections and memory data.`],
+  agentConflict: [(host, ids) => `${host} 有多条接入记录或保留了未清理的配置（${ids}）。请核对并清理冲突记录后再接入。`, (host, ids) => `${host} has conflicting installations or retained configuration (${ids}). Review and remove the conflicting records before connecting.`],
   agentWorkerTimeout: ['操作超时。请重新扫描，查看各客户端的当前状态。', 'The operation timed out. Scan again to check each client’s current state.'],
   agentOperatorHomes: ['无法读取本机客户端目录设置。请重新运行 jiuwen-memory portal 并打开新的管理链接。', 'The client directory settings could not be read. Run jiuwen-memory portal again and open the new management link.'],
   agentBridgeConfig: [host => `${host} 当前的客户端配置与这条接入记录不一致。请核对配置，或断开后重新接入。`, host => `The current configuration for ${host} differs from this installation. Check the settings or disconnect and reconnect.`],
@@ -1139,9 +1173,15 @@ const messages = {
   dreamingCorrectedCount: [count => `纠正了 ${count} 条`, count => `Corrected ${count} memories`],
   dreamingCloseDetail: ["关闭整理详情", "Close organization details"],
   dreamingDeferred: [count => `${count} 条暂缓`, count => `${count} deferred`],
-  dreamingFailed: ["本次整理未完成", "Organization did not finish"],
-  dreamingModelError: ["记忆模型未返回可用结果，整理未完成", "The memory model did not return a usable result"],
-  dreamingModelTimeout: ["记忆模型请求超时，整理未完成", "The memory model request timed out"],
+  dreamingFailed: ["本次整理未完成，请稍后重试", "Organization did not finish. Try again later."],
+  dreamingPermissionDenied: ["当前账号没有整理这些记忆的权限，请确认记忆归属或项目、团队权限", "You don't have permission to organize these memories. Check memory ownership or project and team permissions."],
+  dreamingValidationFailed: ["整理数据或模型返回的结果未通过校验，整理未完成", "The data or model output did not pass validation. Organization did not finish."],
+  dreamingModelError: ["记忆模型服务请求失败，请检查模型设置或稍后重试", "The memory model request failed. Check the model settings or try again later."],
+  dreamingModelTimeout: ["记忆模型请求超时，请稍后重试", "The memory model request timed out. Try again later."],
+  dreamingConflict: ["整理时检测到变更冲突，请稍后重试", "A conflict occurred during organization. Try again later."],
+  dreamingBackendError: ["记忆服务暂时不可用，请稍后重试", "The memory service is temporarily unavailable. Try again later."],
+  dreamingCancelled: ["本次整理已取消", "Organization was cancelled."],
+  dreamingResultPending: ["整理仍在进行，完成后将自动刷新记忆列表。", "Still organizing memories. The list will refresh automatically when ready."],
   dreamingManual: ["手动整理", "Manual run"],
   dreamingAutomatic: ["自动整理", "Automatic run"],
   dreamingHistory: ["整理记录", "Organization history"],
@@ -1181,8 +1221,9 @@ const messages = {
   profileSummaryUpdate: ["更新摘要", "Update summary"],
   profileSummaryUpdating: ["正在根据新增记忆整理摘要…", "Updating the summary from new memories…"],
   profileSummaryUpdated: ["记忆摘要已更新。", "Memory summary updated."],
+  profileSummaryPending: ["整理仍在进行，完成后将自动刷新摘要。", "Still organizing memories. The summary will refresh automatically when ready."],
+  profileSummaryPartial: ["个人画像已更新，但本次整理未全部完成。", "Your profile was updated, but memory organization did not finish."],
   profileSummaryUpdateError: ["无法更新记忆摘要，请重试。", "Could not update the memory summary. Try again."],
-  profileSummaryUpdateTimeout: ["暂未收到更新结果。请稍后查看摘要。", "The update result is still pending. Check the summary again later."],
   profileSummaryMarkdown: ["摘要正文（Markdown）", "Summary (Markdown)"],
   profileSummarySave: ["保存", "Save"],
   profileSummaryEmpty: ["还没有记忆摘要。你可以先补充想让助手记住的信息。", "No summary yet. You can add information you want the assistant to remember."],
@@ -1416,10 +1457,11 @@ const messages = {
   filterCount: [n => `· ${n} 项筛选`, n => `· ${n} ${n === 1 ? 'filter' : 'filters'}`],
   listLoadFailed: ["加载失败", "Loading failed"],
   listUnavailable: ["无法加载记忆", "Could not load memories"],
-  reloadFirstPage: ["记忆在翻页期间发生变化，请重新加载第一页。", "Memories changed while paging. Reload the first page."],
+  listUpdated: ["记忆列表已更新", "Memory list updated"],
+  viewFromStart: ["从头查看", "View from start"],
+  listChanging: ["暂时无法获取完整的记忆列表，请重新加载。", "The complete memory list is temporarily unavailable. Reload to try again."],
   reload: ["重新加载", "Reload"],
   detailAfterList: ["列表加载成功后可查看详情", "Details are available once the list loads"],
-  listLoadError: [error => `无法加载记忆：${error}`, error => `Could not load memories: ${error}`],
   overviewLoadError: [error => `无法读取概览：${error}`, error => `Could not load the overview: ${error}`],
   overviewLoadFailed: ["数据读取失败，请刷新重试。", "Could not load the data. Refresh and try again."],
 
@@ -1723,7 +1765,9 @@ async function request(action,payload={}) {
   const data=await response.json();
   if(!response.ok){
     let message=data.message||data.error||msg('requestFailed');
-    if(response.status===404&&['get','update','delete'].includes(action)){
+    if(['evolve','job_status'].includes(action)){
+      message=dreamingFailure({error_type:response.status===403?'PermissionDeniedError':data.error});
+    }else if(response.status===404&&['get','update','delete'].includes(action)){
       message=msg('recordUnavailable');
     }else if(response.status===409&&['update','delete'].includes(action)){
       message=msg('recordInactive');
@@ -2181,23 +2225,38 @@ async function selectMemory(item,kind){
     emptyState(root,msg('detailFailed'),errorText(e),retry);
   }
 }
-async function loadMemories(reset=false){
+function memoryPageRequest(direction){
+  if(!direction)return {offset:0,snapshot:null};
+  if(isBoundExperience()){
+    return {offset:direction==='after'?offset+pageSize:Math.max(0,offset-pageSize)};
+  }
+  const edge=direction==='after'?rows.memories.at(-1):rows.memories[0];
+  const {scope,unit_id}=JSON.parse(edge.ref);
+  const key=[scope.org,scope.space,scope.user,scope.agent,scope.session,unit_id];
+  return {offset:0,page_anchor:{[direction]:key}};
+}
+async function loadMemories(reset=false,direction=null){
   $('dreaming-results').hidden=true;
   $('dreaming-changes').setAttribute('aria-expanded','false');
   const sequence=++memoryRequest;memoryLoading=true;$('memory-list').inert=true;$('memory-list').setAttribute('aria-busy','true');checked.clear();updateSelection();closeDetail();
   for(const b of document.querySelectorAll('[data-status]')){const active=b.dataset.status===$('lifecycle').value;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));}
   syncTopicShortcut();if(reset){offset=0;snapshot=null;}notifyMemoryView();
+  $('page-update').hidden=true;
   setText($('memory-count'),msg('loadingMemories'));$('previous').disabled=true;$('next').disabled=true;
   try{
     const {memoryClasses,memoryType}=topicPresets[memoryTopics[memoryView]];
+    const page=memoryPageRequest(direction);
     const data=await listMemories({
-      offset,limit:pageSize,lifecycle:selectionValue('lifecycle'),source:selectionValue('source'),
+      ...page,limit:pageSize,lifecycle:selectionValue('lifecycle'),source:selectionValue('source'),
       agent:selectionValue('agent'),project:selectionValue('project'),tier:selectionValue('tier'),
-      memory_class:memoryClasses??selectionValue('memory-class'),query:$('memory-filter').value.trim(),snapshot,
+      memory_class:memoryClasses??selectionValue('memory-class'),query:$('memory-filter').value.trim(),
       ...(memoryType?{memory_type:memoryType}:{}),
     });
     if(sequence!==memoryRequest)return;
     if(isBoundExperience())fillOptions('experience-category',(data.categories||[]).map(v=>[v,v]),msg('allClasses'));
+    offset=data.offset??page.offset;
+    $('page-update').hidden=!page.page_anchor||snapshot===data.snapshot||!data.count;
+    $('page-start').hidden=offset===0;
     total=data.count;snapshot=data.snapshot;checked.clear();cards('memory-list',data.items);
     const sourceOptions=(data.sources||[]).map(v=>[sourceOptionValue(v),v||msg('sourceUnknown')]);
     fillOptions('source',sourceOptions,msg('allApps'));
@@ -2211,23 +2270,28 @@ async function loadMemories(reset=false){
       const label=classLabels.get(v);
       return [v,label?joinText([label,v],' · '):v||msg('uncategorized')];
     }),msg('allClasses'));
-    setText($('memory-count'),msg('memoryCount',total));$('memory-pager').hidden=!total;$('page-info').textContent=`${total?offset+1:0}–${Math.min(offset+pageSize,total)} / ${total}`;
-    $('previous').disabled=offset===0;$('next').disabled=offset+pageSize>=total;
+    const end=offset+data.items.length;
+    setText($('memory-count'),msg('memoryCount',total));$('memory-pager').hidden=!total;$('page-info').textContent=`${total?offset+1:0}–${end} / ${total}`;
+    $('previous').disabled=offset===0;$('next').disabled=end>=total;
     const filterIds=['source','agent','project'];
     if(isBoundExperience())filterIds.push('experience-category');
     if(memoryView==='memories')filterIds.push('tier','memory-class');
     const activeFilters=filterIds.filter(id=>selectionValue(id)!==null).length+($('lifecycle').value!=='*'?1:0);
     setText($('filter-count'),activeFilters?msg('filterCount',activeFilters):'');
     syncTopicShortcut();updateSelection();
+    if(direction&&isMemoryView(activeTab)&&searchMode==='text'){
+      $('memory-toolbar').focus({preventScroll:true});
+      $('memory-toolbar').scrollIntoView?.({block:'start'});
+    }
     return true;
   }catch(e){
     if(sequence!==memoryRequest)return false;
     setText($('memory-count'),msg('listLoadFailed'));
     $('memory-pager').hidden=true;
     rows.memories=[];
-    emptyState($('memory-list'),msg('listUnavailable'),e.status===409?msg('reloadFirstPage'):errorText(e),button(msg('reload'),()=>loadMemories(true)));
+    const conflict=e.status===409&&e.code==='ConflictError';
+    emptyState($('memory-list'),msg('listUnavailable'),conflict?msg('listChanging'):errorText(e),button(msg('reload'),()=>loadMemories(true)));
     $('memory-detail').replaceChildren(node('div',msg('detailAfterList'),'detail-empty'));
-    notice(msg('listLoadError',errorText(e)),true);
     return false;
   }
   finally{if(sequence===memoryRequest){memoryLoading=false;$('memory-list').inert=false;$('memory-list').setAttribute('aria-busy','false');updateSelection();}}
@@ -2560,6 +2624,7 @@ const agentStatuses = {
 function agentFailure(host, issue) {
   const key = {
     host_config_conflict:'agentHostConflict', project_space_denied:'agentProjectSpaceDenied', mcp_missing:'agentMcpMissing',
+    legacy_host_config:'agentLegacyHostConflict',
     mcp_verifier_missing:'agentVerifierMissing', mcp_start_failed:'agentBridgeStart',
     mcp_service_failed:'agentBridgeService', mcp_timeout:'agentBridgeTimeout',
     mcp_handshake_failed:'agentBridgeHandshake', mcp_config_changed:'agentBridgeConfig',
@@ -2573,7 +2638,6 @@ function agentName(client) {
   if (host === 'dsh' && variant === 'desktop') return msg('agentDesktop');
   if (host === 'dsh' && variant === 'web') return msg('agentWeb');
   if (host === 'workbuddy' && variant === 'community') return msg('agentCommunity');
-  if (host === 'workbuddy' && variant === 'enterprise') return msg('agentEnterprise');
   const brand = {dsh:'DSH', hermes:'Hermes', workbuddy:'WorkBuddy'}[host] || host;
   return variant && variant !== 'default' ? brand + ' · ' + variant : brand;
 }
@@ -2597,9 +2661,29 @@ function agentRowKey(client) {
   return `${client.verify_target || client.target}:${client.variant}`;
 }
 
-function activeAgentImport() {
-  return agentImportApplying || Object.keys(agentState?.import_jobs || {})
-    .find(target => agentState.import_jobs[target].state === 'running');
+function agentImportRows() {
+  if (Array.isArray(agentState?.import_tasks) && agentState.import_tasks.length) {
+    return agentState.import_tasks;
+  }
+  return Object.values(agentState?.import_jobs || {});
+}
+
+function agentImportLatest(target) {
+  if (Array.isArray(agentState?.import_tasks) && agentState.import_tasks.length) {
+    return agentState.import_tasks.find(job => job.install_id === target);
+  }
+  return agentState?.import_jobs?.[target];
+}
+
+function agentImportForTarget(target) {
+  return agentImportRows().find(job =>
+    job.install_id === target && ['queued', 'running'].includes(job.state));
+}
+
+function activeAgentImport(target = null) {
+  if (agentImportApplying && (!target || agentImportApplying === target)) return agentImportApplying;
+  return agentImportRows().find(job =>
+    job.state === 'running' && (!target || job.install_id === target))?.install_id || null;
 }
 
 function agentImportProgress(job, name = '') {
@@ -2610,14 +2694,17 @@ function agentImportProgress(job, name = '') {
 
 function agentImportJobLabel(job) {
   return msg({
-    running: 'agentImportRunning', complete: 'agentImportComplete',
+    queued: 'agentImportQueued', running: 'agentImportRunning', complete: 'agentImportComplete',
     partial: 'agentImportPartial', interrupted: 'agentImportInterrupted',
     changed: 'agentImportChanged',
   }[job.state] || 'agentImportInterrupted');
 }
 
-function agentCard(client, busy, importing) {
+function agentCard(client, busy) {
   const name = agentDisplayName(client);
+  const importing = agentImportRows().find(job =>
+    ['queued', 'running'].includes(job.state)
+    && [client.target, client.import_target].includes(job.install_id));
   const card = node('article', undefined, 'agent-card');
   const head = node('div', undefined, 'row');
   const connected = client.status === 'connected';
@@ -2633,6 +2720,13 @@ function agentCard(client, busy, importing) {
   head.append(sourceIcon(client.host), node('h3', name),
     node('span', msg(agentStatuses[client.status]), 'badge' + tone));
   card.append(head);
+  if (client.conflict) {
+    card.append(node('p', msg('agentConflict', name, (client.install_ids || []).join(', ')), 'agent-issue'));
+    return card;
+  }
+  if (client.host === 'workbuddy' && (connected || client.status === 'unverified')) {
+    card.append(node('p', msg('agentWorkBuddyAuthorization'), 'agent-note'));
+  }
   if (connected || client.verify_target) {
     const actions = node('div', undefined, 'agent-actions');
     if (client.verify_target) {
@@ -2646,7 +2740,7 @@ function agentCard(client, busy, importing) {
     if (connected && agentState.history_import && (client.import_target || client.target)) {
       const importButton = button(msg('agentImport'),
         () => showAgentImport(client, name), 'agent-btn');
-      importButton.disabled = busy || !!importing;
+      importButton.disabled = busy;
       actions.append(importButton);
     }
     if (client.target) {
@@ -2658,7 +2752,7 @@ function agentCard(client, busy, importing) {
         showDialog('agent-disconnect-dialog');
         $('agent-cancel-disconnect').focus();
       }, 'agent-btn quiet danger');
-      remove.disabled = busy || importing === client.target;
+      remove.disabled = busy || !!importing;
       actions.append(remove);
     }
     if (actions.children.length) card.append(actions);
@@ -2668,7 +2762,7 @@ function agentCard(client, busy, importing) {
     const label = connecting ? 'agentConnecting'
       : ({disconnected:'agentReconnect', failed:'agentRetryConnect'}[client.status] || 'agentConnect');
     const connect = button(msg(label),
-      () => agentState.availability === 'uninitialized'
+      () => client.host === 'workbuddy' || agentState.availability === 'uninitialized'
         ? showAgentConsent(client, rowKey) : loadAgents('connect', client.target, false, rowKey),
       'agent-btn');
     connect.disabled = busy;
@@ -2696,7 +2790,7 @@ function renderAgents() {
     : !canManage ? 'agentUnbound' : auto ? 'agentOnCopy' : scanned ? 'agentScannedCopy' : 'agentOffCopy';
   const policy = url ? joinText([msg(copy), msg('agentHttpTarget', url)], ' ') : msg(copy);
   setText($('agent-policy-copy'), policy);
-  if ((!canManage || auto || busy) && $('agent-consent-dialog').open) $('agent-consent-dialog').close();
+  if ((!canManage || (auto && !setupClient) || busy) && $('agent-consent-dialog').open) $('agent-consent-dialog').close();
   if ($('agent-consent-dialog').open) renderAgentConsent();
   $('agent-policy-actions').hidden = !canManage;
   const enabling = working && agentPending?.action === 'enable';
@@ -2713,24 +2807,34 @@ function renderAgents() {
     ? msg('agentTotal', clients.length, connected) : msg('agentSupported', clients.length);
   setText($('agent-count'), count);
   const grid = $('agent-cards');
-  const importing = activeAgentImport();
-  const source = clients.find(client => (client.import_target || client.target) === importing);
-  const sourceName = source ? agentDisplayName(source) : '';
-  const runningJob = agentState.import_jobs?.[importing];
-  let status = '';
-  if (importing) {
-    status = runningJob?.state === 'running' && runningJob.unprocessed != null
-      ? agentImportProgress(runningJob, sourceName) : msg('agentImportBusy', sourceName);
-  }
-  $('agent-import-status').hidden = !importing;
+  const importTasks = agentImportRows();
+  const taskList = $('agent-import-tasks');
+  taskList.replaceChildren(...importTasks.map(job => {
+    const sources = clients.filter(client =>
+      client.import_target === job.install_id || client.target === job.install_id);
+    const sourceName = sources.length > 1 && sources[0].host === 'dsh'
+      ? 'DSH' : sources.length ? agentDisplayName(sources[0]) : '';
+    const status = job.state === 'queued'
+      ? msg('agentImportQueuePosition', job.queue_position)
+      : job.state === 'running' && job.unprocessed != null
+        ? agentImportProgress(job, sourceName) : agentImportJobLabel(job);
+    const row = node('div', undefined, 'agent-import-task');
+    row.append(node('span', sourceName || job.install_id));
+    row.append(node('span', status));
+    return row;
+  }));
+  taskList.hidden = !importTasks.length;
+  $('agent-import-status').hidden = !importTasks.length;
   const statusMessage = $('agent-import-status-message');
-  if (statusMessage.textContent !== textOf(status)) setText(statusMessage, status);
-  grid.replaceChildren(...clients.map(client => agentCard(client, working, importing)));
-  $('agent-confirm-disconnect').disabled = !!importing && importing === disconnectTarget;
+  const statusTitle = importTasks.length ? msg('agentImportTasks') : '';
+  if (statusMessage.textContent !== textOf(statusTitle)) setText(statusMessage, statusTitle);
+  grid.replaceChildren(...clients.map(client => agentCard(client, working)));
+  $('agent-confirm-disconnect').disabled = !!agentImportForTarget(disconnectTarget);
   if ($('agent-import-dialog').open) {
     const selection = agentImportSelection;
-    const job = agentState.import_jobs?.[selection?.target];
-    if (job && selection?.job?.job_id === job.job_id && selection.job.state === 'running') {
+    const job = agentImportLatest(selection?.target);
+    if (job && selection?.job?.job_id === job.job_id
+        && ['queued', 'running'].includes(selection.job.state)) {
       showAgentImportResult(selection, job);
     }
     updateAgentImportControls();
@@ -2745,10 +2849,19 @@ function renderAgents() {
       if (clients.some(c => c.host === host && c.issue === reason && reason)) return '';
       return agentFailure(agentName({host}), reason);
     }
-    return msg({target_changed:'agentChanged', kept_changes:'agentKept', worker_timeout:'agentWorkerTimeout',
+    if (issue.startsWith('scan_state_failed:')) {
+      const [, host, reason] = issue.split(':');
+      const key = {
+        scan_ignore_restore_failed:'agentScanIgnoreRestoreFailed',
+        scan_runtime_save_failed:'agentScanRuntimeSaveFailed',
+      }[reason] || 'agentScanStateFailed';
+      return msg(key, agentName({host}));
+    }
+    return msg({target_changed:'agentChanged', kept_changes:'agentKept',
+      kept_modified_skill:'agentModifiedSkillKept', worker_timeout:'agentWorkerTimeout',
       operator_homes_unavailable:'agentOperatorHomes', agent_import_busy:'agentImportBusy'}[issue] || 'agentFailed');
   }).filter(Boolean);
-  const hasError = issues.some(issue => issue !== 'kept_changes');
+  const hasError = issues.some(issue => !['kept_changes', 'kept_modified_skill'].includes(issue));
   agentFeedback(joinText(notes, '\n'), hasError ? 'error' : 'info');
 }
 
@@ -2773,7 +2886,10 @@ async function loadAgents(action = 'status', target = null, initialize = false, 
     if (initialize) body.initialize = true;
     const data = await request('agent_connections', body);
     if (sequence !== agentRequest || activeTab !== 'agents') return false;
-    agentState = data;
+    agentState = {
+      ...data,
+      clients: data.clients.filter(client => !(client.host === 'workbuddy' && client.variant === 'enterprise')),
+    };
     agentFailures = 0;
     agentSending = false;
     if (!data.busy) {
@@ -2788,7 +2904,7 @@ async function loadAgents(action = 'status', target = null, initialize = false, 
       agentPending = null;
     }
     renderAgents();
-    if (data.busy || Object.values(data.import_jobs || {}).some(job => job.state === 'running')) {
+    if (data.busy || agentImportRows().some(job => ['queued', 'running'].includes(job.state))) {
       agentPoll = setTimeout(() => loadAgents(), 800);
     }
     return true;
@@ -2834,10 +2950,16 @@ $('agent-scan').onclick = () => loadAgents('scan');
 $('agent-retry').onclick = () => { agentFailures = 0; return loadAgents(); };
 function renderAgentConsent() {
   const {service_home:home, document_root:docs, service_url:url} = agentState;
+  const workBuddyNeedsAuthorization = setupClient
+    ? setupClient.client.host === 'workbuddy'
+    : agentState.clients.some(client => client.host === 'workbuddy'
+      && ['available', 'disconnected', 'failed'].includes(client.status));
   const name = setupClient && (setupClient.client.label
     ? joinText([agentName(setupClient.client), setupClient.client.label], ' · ') : agentName(setupClient.client));
   setText($('agent-consent-title'), name ? msg('agentConnectTitle', name) : msg('agentConsentTitle'));
   setText($('agent-consent-copy'), msg(name ? 'agentConnectCopy' : url ? 'agentHttpConsent' : 'agentConsentCopy'));
+  setText($('agent-workbuddy-authorization'), workBuddyNeedsAuthorization ? msg('agentWorkBuddyAuthorization') : '');
+  $('agent-workbuddy-authorization').hidden = !workBuddyNeedsAuthorization;
   setText($('agent-confirm-enable'), msg(name ? 'agentConnect' : 'agentAllow'));
   const destination = url ? msg('agentHttpTarget', url)
     : docs ? msg('agentSetup', home, docs) : home ? msg('agentDestination', home) : '';
@@ -2861,17 +2983,105 @@ function showImportEgress(egress) {
     ? msg('agentImportEgress', services.join(', ')) : '');
 }
 
-function agentImportChoice(key, checked, onchange) {
+function agentImportChoice(caption, checked, onchange) {
   const input = node('input');
   input.type = 'checkbox';
   input.checked = checked;
   input.onchange = onchange;
   const label = node('label', undefined, 'agent-import-choice');
-  label.append(input, node('span', msg(key)));
-  return {input, label};
+  const text = node('span', caption);
+  label.append(input, text);
+  return {input, label, text};
 }
 
-function renderAgentImportTypes(selection, selected) {
+function renderAgentImportSources(selection, previous) {
+  const container = $('agent-import-sources');
+  const {roots, root_choices: choices} = selection.options;
+  container.append(node('p', msg('agentImportSources'), 'muted'));
+  if (!choices?.some(choice => choice.project)) {
+    for (const root of roots) container.append(node('p', root, 'agent-consent-meta'));
+    return;
+  }
+  const paths = node('p', undefined, 'agent-consent-meta agent-import-paths');
+  container.append(paths);
+  const details = node('details', undefined, 'agent-import-details agent-import-projects');
+  const summary = node('summary');
+  details.open = false;
+  details.append(summary);
+  const panel = node('div');
+  const list = node('div', undefined, 'agent-import-roots');
+  const empty = node('p', msg('agentImportNoProjects'), 'muted');
+  const projects = [];
+  const all = agentImportChoice(msg('agentImportAllProjects'), false, () => {
+    for (const {input, label} of projects) {
+      if (!label.hidden) input.checked = all.input.checked;
+    }
+    changed();
+  });
+  for (const {id, path, project} of choices) {
+    const name = path.split(/[\\/]/).at(-3);
+    const caption = project ? name || path : msg('agentImportUserRoot');
+    const choice = agentImportChoice(caption, previous ? previous.has(id) : true, changed);
+    choice.input.value = id;
+    choice.label.title = path;
+    choice.input.setAttribute('aria-description', path);
+    selection.rootInputs.push(choice.input);
+    if (project) {
+      projects.push({...choice, path: path.toLowerCase()});
+      list.append(choice.label);
+    } else {
+      panel.append(choice.label);
+    }
+  }
+  // Keep focusable controls out of the dialog until the section is opened.
+  details.ontoggle = () => {
+    if (!details.open) return;
+    details.ontoggle = null;
+    if (projects.length > 1) {
+      const search = node('input');
+      search.type = 'search';
+      setText(search, msg('agentImportProjectSearch'), 'placeholder');
+      setText(search, msg('agentImportProjectSearch'), 'aria-label');
+      search.oninput = () => {
+        const query = search.value.trim().toLowerCase();
+        for (const {path, label} of projects) label.hidden = !path.includes(query);
+        setText(all.text, msg(query ? 'agentImportMatchedProjects' : 'agentImportAllProjects'));
+        updateAll();
+      };
+      panel.append(search);
+    }
+    panel.append(all.label, list, empty);
+    details.append(panel);
+    updateAgentImportControls();
+  };
+
+  function updateAll() {
+    const visible = projects.filter(item => !item.label.hidden);
+    const count = visible.filter(item => item.input.checked).length;
+    all.label.hidden = !visible.length;
+    empty.hidden = visible.length > 0;
+    all.input.checked = count > 0 && count === visible.length;
+    all.input.indeterminate = count > 0 && count < visible.length;
+  }
+  function updateSelection() {
+    const selected = choices.filter((_, i) => selection.rootInputs[i].checked);
+    const count = selected.filter(item => item.project).length;
+    const first = selected[0]?.path || msg('agentImportChooseSource');
+    setText(paths, selected.length > 1
+      ? joinText([first, msg('agentImportMoreProjects', selected.length - 1)], ' · ') : first);
+    paths.title = selected.map(item => item.path).join('\n');
+    setText(summary, msg('agentImportSelectedProjects', count, projects.length));
+    updateAll();
+  }
+  function changed() {
+    updateSelection();
+    agentImportTypesChanged();
+  }
+  updateSelection();
+  return details;
+}
+
+function renderAgentImportTypes(selection, selected, projectOptions) {
   const container = $('agent-import-types');
   const available = selection.options.types;
   const existing = [
@@ -2881,7 +3091,7 @@ function renderAgentImportTypes(selection, selected) {
   ].filter(([type]) => available.includes(type));
   if (existing.length) {
     const group = node('div');
-    const master = agentImportChoice('agentImportExisting', true, agentImportTypesChanged);
+    const master = agentImportChoice(msg('agentImportExisting'), true, agentImportTypesChanged);
     group.append(master.label);
     if (existing.length === 1 && existing[0][0] === 'fact') {
       master.input.value = 'fact';
@@ -2891,7 +3101,7 @@ function renderAgentImportTypes(selection, selected) {
       const details = node('details', undefined, 'agent-import-details');
       details.append(node('summary', msg('agentImportDetails')));
       const children = existing.map(([type, key]) => {
-        const choice = agentImportChoice(key, !selected || selected.has(type), () => {
+        const choice = agentImportChoice(msg(key), !selected || selected.has(type), () => {
           master.input.checked = children.every(input => input.checked);
           master.input.indeterminate = !master.input.checked && children.some(input => input.checked);
           agentImportTypesChanged();
@@ -2910,10 +3120,11 @@ function renderAgentImportTypes(selection, selected) {
       selection.inputs.push(...children);
       group.append(details);
     }
+    if (projectOptions) group.append(projectOptions);
     container.append(group);
   }
   if (available.includes('session_turn')) {
-    const history = agentImportChoice('agentImportSessions', selected?.has('session_turn') || false,
+    const history = agentImportChoice(msg('agentImportSessions'), selected?.has('session_turn') || false,
       agentImportTypesChanged);
     history.input.value = 'session_turn';
     selection.inputs.push(history.input);
@@ -2931,7 +3142,7 @@ function clearAgentImportPreview(selection) {
 
 function agentImportTypesChanged() {
   const selection = agentImportSelection;
-  if (!selection || selection.sending || activeAgentImport()) return;
+  if (!selection || selection.sending || activeAgentImport(selection.target)) return;
   clearAgentImportPreview(selection);
   showImportEgress(selection.options.egress || []);
   setText($('agent-import-error'), '');
@@ -2944,7 +3155,7 @@ function showAgentImportDetails(result, host, historical = false, offerReextract
   if (selection) selection.detailActions = [];
   const container = $('agent-import-job');
   container.replaceChildren();
-  container.hidden = !result || result.state === 'running';
+  container.hidden = !result || ['queued', 'running'].includes(result.state);
   if (container.hidden) return;
   const details = node('details');
   const label = historical
@@ -2977,7 +3188,10 @@ function showAgentImportDetails(result, host, historical = false, offerReextract
   }
   if (historical && canRetryAgentImport(result) && selection.staleJobId !== result.job_id) {
     action(msg('agentImportRetry'), () => {
-      if (selection !== agentImportSelection || selection.sending || activeAgentImport()) return;
+      if (
+        selection !== agentImportSelection || selection.sending
+        || activeAgentImport(selection.target)
+      ) return;
       showAgentImportResult(selection, result);
       updateAgentImportControls();
       return $('submit-agent-import').onclick();
@@ -3007,6 +3221,7 @@ function canReextractEmptySessions(selection) {
 
 function agentImportPrimaryAction(selection) {
   if (selection?.plan) return selection.reextractPlan ? 'agentImportReextractConfirm' : 'agentImportApply';
+  if (selection?.job?.state === 'queued') return 'agentImportQueued';
   if (selection?.job?.state === 'running') return 'agentImportRunning';
   if (selection?.job?.state === 'changed' || selection?.optionsFailed) return 'agentImportReloadOptions';
   if (selection?.job) {
@@ -3017,7 +3232,9 @@ function agentImportPrimaryAction(selection) {
 
 function showAgentImportResult(selection, job) {
   selection.job = job;
-  if (job.state === 'running') {
+  if (job.state === 'queued') {
+    setText($('agent-import-summary'), msg('agentImportQueuePosition', job.queue_position));
+  } else if (job.state === 'running') {
     const progress = agentImportProgress(job);
     if ($('agent-import-summary').textContent !== textOf(progress)) {
       setText($('agent-import-summary'), progress);
@@ -3038,9 +3255,13 @@ function showAgentImportResult(selection, job) {
 function updateAgentImportControls() {
   const selection = agentImportSelection;
   const types = $('agent-import-types');
-  const running = !!activeAgentImport();
+  const running = !!activeAgentImport(selection?.target);
   const waiting = $('agent-import-wait');
-  waiting.hidden = !running || !!(selection?.sending || selection?.job);
+  if (running && selection?.busyNotice) {
+    selection.busyNotice = false;
+    setText($('agent-import-error'), '');
+  }
+  waiting.hidden = !running || !!(selection?.sending || selection?.job || selection?.busyNotice);
   setText(waiting, waiting.hidden ? '' : msg('agentImportBusy'));
   const submit = $('submit-agent-import');
   const job = selection?.job;
@@ -3052,8 +3273,11 @@ function updateAgentImportControls() {
     || !selectedAgentImportTypes(selection).includes('profile');
   const primary = agentImportPrimaryAction(selection);
   setText(submit, msg(primary));
-  submit.disabled = loading || primary === 'agentImportRunning' || (running && primary !== 'agentImportDone')
-    || (primary === 'agentImportPreview' && !selection?.inputs.some(input => input.checked));
+  const roots = selection?.rootInputs || [];
+  const noSource = roots.length > 0 && !roots.some(input => input.checked);
+  submit.disabled = loading || ['agentImportQueued', 'agentImportRunning'].includes(primary)
+    || (running && primary !== 'agentImportDone')
+    || (primary === 'agentImportPreview' && (noSource || !selection?.inputs.some(input => input.checked)));
   for (const input of types.querySelectorAll('input')) {
     input.disabled = running || loading;
   }
@@ -3062,9 +3286,10 @@ function updateAgentImportControls() {
 }
 
 async function showAgentImport(client, name) {
-  if (activeAgentImport()) return;
-  const selection = {target: client.import_target || client.target, host: client.host, options: null, inputs: [],
-    plan: null, job: null, sending: false, retryUnavailable: false};
+  // Ask from the selected installation even if the saved scan names an older owner.
+  const origin = client.target || client.import_target;
+  const selection = {origin, target: origin, host: client.host, options: null, inputs: [],
+    plan: null, job: null, sending: false, retryUnavailable: false, busyNotice: false};
   agentImportSelection = selection;
   setText($('agent-import-title'), msg('agentImportTitle', name));
   setText($('agent-import-error'), '');
@@ -3075,6 +3300,9 @@ async function showAgentImport(client, name) {
 }
 
 async function loadAgentImportOptions(selection, selected) {
+  const previous = selection.rootInputs?.length
+    ? new Set(selection.rootInputs.filter(input => input.checked).map(input => input.value)) : null;
+  selection.rootInputs = [];
   selection.sending = true;
   selection.optionsFailed = false;
   selection.options = null;
@@ -3084,15 +3312,16 @@ async function loadAgentImportOptions(selection, selected) {
   showImportEgress([]);
   updateAgentImportControls();
   try {
-    const data = await request('agent_import', {action: 'options', install_id: selection.target});
+    const data = await request('agent_import', {action: 'options', install_id: selection.origin});
     if (agentImportSelection !== selection) return;
+    selection.target = data.import_target || selection.origin;
     selection.options = data;
     if (data.roots.length) {
-      $('agent-import-sources').append(node('p', msg('agentImportSources'), 'muted'));
-      for (const root of data.roots) {
-        $('agent-import-sources').append(node('p', root, 'agent-consent-meta'));
+      if (selection.host === 'dsh') {
+        $('agent-import-sources').append(node('p', msg('agentImportDshShared'), 'muted'));
       }
-      renderAgentImportTypes(selection, selected);
+      const projectOptions = renderAgentImportSources(selection, previous);
+      renderAgentImportTypes(selection, selected, projectOptions);
     }
     setText($('agent-import-summary'), selection.inputs.length ? '' : msg('agentImportNoSource'));
     showImportEgress(data.egress || []);
@@ -3131,14 +3360,17 @@ async function runAgentImport(reextract = null) {
   if (reextract) selection.plan = null;
   let plan = selection.plan;
   selection.sending = true;
+  selection.busyNotice = false;
   if (plan) agentImportApplying = selection.target;
   setText($('agent-import-error'), '');
   updateAgentImportControls();
   if (plan) renderAgents();
   try {
     if (!plan) {
+      const rootIds = selection.rootInputs.filter(input => input.checked).map(input => input.value);
       const result = await request('agent_import', {
         action: 'preview', install_id: selection.target, source_id: selection.options.source_id,
+        ...(!retry && selection.rootInputs.length ? {root_ids: rootIds} : {}),
         ...(retry ? {retry_job_id: selection.job.job_id} : reextract ? {reextract} : {types: selected}),
       });
       if (agentImportSelection !== selection) return;
@@ -3185,10 +3417,12 @@ async function runAgentImport(reextract = null) {
   } catch (error) {
     if (error.code === 'AgentImportBusyError') {
       if (plan) agentImportApplying = null;
-      await loadAgents();
-      if (agentImportSelection === selection && !activeAgentImport()) {
-        setText($('agent-import-error'), msg('agentImportTryAgain'));
+      if (agentImportSelection === selection) {
+        selection.busyNotice = true;
+        setText($('agent-import-error'), msg('agentImportBusy'));
+        updateAgentImportControls();
       }
+      void loadAgents();
       return;
     }
     if (agentImportSelection !== selection) return;
@@ -3231,7 +3465,7 @@ for (const id of ['agent-cancel-disconnect', 'close-agent-disconnect']) {
   $(id).onclick = () => $('agent-disconnect-dialog').close();
 }
 $('agent-confirm-disconnect').onclick = () => {
-  if (activeAgentImport() === disconnectTarget) return;
+  if (agentImportForTarget(disconnectTarget)) return;
   $('agent-disconnect-dialog').close();
   return loadAgents('disconnect', disconnectTarget, false, disconnectRow);
 };
@@ -3294,7 +3528,9 @@ $('mode-text').onclick=()=>setSearchMode('text');$('mode-semantic').onclick=()=>
 $('refresh').onclick=()=>{notice('');if(memoryView==='video'){notifyMemoryView();return;}return loadMemories(true);};for(const id of ['source','agent','project','tier','memory-class','lifecycle'])$(id).onchange=()=>{clearTimeout(filterTimer);notice('');loadMemories(true);};
 $('memory-filter').oninput=()=>{clearTimeout(filterTimer);if(memoryView==='video'){filterTimer=setTimeout(()=>notifyMemoryView(),250);return;}if(searchMode==='text')filterTimer=setTimeout(()=>loadMemories(true),250);else{++searchRequest;$('search-submit').disabled=false;setText($('search-count'),msg('queryChanged'));$('search-list').replaceChildren();closeDetail();}};
 $('reset-filters').onclick=async()=>{clearTimeout(filterTimer);for(const id of ['source','agent','project','tier','memory-class'])$(id).value='*';$('experience-category').value='*';$('lifecycle').value='active';$('memory-filter').value='';notice('');if(memoryView==='video'){notifyMemoryView();return;}await loadMemories(true);};
-$('previous').onclick=()=>{offset=Math.max(0,offset-pageSize);return loadMemories();};$('next').onclick=()=>{offset+=pageSize;return loadMemories();};
+$('previous').onclick=()=>loadMemories(false,'before');
+$('next').onclick=()=>loadMemories(false,'after');
+$('page-start').onclick=()=>loadMemories(true);
 $('open-add').onclick=openAdd;$('close-sources').onclick=()=>$('sources-dialog').close();
 $('close-memory-guide').onclick=()=>$('memory-guide').close();
 for(const id of ['close-memory-dialog','cancel-memory-dialog'])$(id).onclick=()=>{if(!mutationBusy)$('memory-dialog').close();};
@@ -3814,10 +4050,18 @@ let dreamingBusy = false;
 let dreamingRequest = 0;
 let dreamingRun = null;
 
+const dreamingErrors = new Map([
+  ['PermissionDeniedError', 'dreamingPermissionDenied'],
+  ['ValidationError', 'dreamingValidationFailed'],
+  ['LLMServiceError', 'dreamingModelError'],
+  ['LLMTimeoutError', 'dreamingModelTimeout'],
+  ['ConflictError', 'dreamingConflict'],
+  ['BackendError', 'dreamingBackendError'],
+]);
+
 function dreamingFailure(job) {
-  return msg({
-    LLMServiceError:'dreamingModelError', LLMTimeoutError:'dreamingModelTimeout',
-  }[job?.error_type] || 'dreamingFailed');
+  if(job?.status==='cancelled')return msg('dreamingCancelled');
+  return msg(dreamingErrors.get(job?.error_type) || 'dreamingFailed');
 }
 
 function renderDreamingActivity() {
@@ -3870,10 +4114,13 @@ async function performDreamingRun() {
   const deadline=Date.now()+120000;
   while(true){
     const job=await request('job_status',{job_id:jobId});
-    if(job.status==='succeeded')return job;
-    if(!['pending','running'].includes(job.status))throw portalError(dreamingFailure(job));
-    if(Date.now()>=deadline)throw portalError(msg('profileSummaryUpdateTimeout'));
-    await new Promise(resolve=>setTimeout(resolve,1000));
+    if(!['pending','running'].includes(job.status))return job;
+    const pending = Date.now() >= deadline;
+    if (pending) {
+      if (dreamingBusy) setText($('dreaming-status'), msg('dreamingResultPending'));
+      if (profileUpdating) setText($('profile-summary-status'), msg('profileSummaryPending'));
+    }
+    await new Promise(resolve => setTimeout(resolve, pending ? 15000 : 1000));
   }
 }
 
@@ -3882,7 +4129,9 @@ $('run-dreaming').onclick=async()=>{
   dreamingBusy=true;
   renderDreamingActivity();
   try{
-    await requestDreamingRun();
+    const job = await requestDreamingRun();
+    if (job.profile_updated) await loadProfileSummary();
+    if (job.status !== 'succeeded') throw portalError(dreamingFailure(job));
     await loadMemories(true);
   }catch(error){
     notice(errorText(error),true);
@@ -4054,24 +4303,6 @@ function renderProfileBody(root, body, level) {
   }
 }
 
-function profileKeywords(doc) {
-  const labels = [];
-  const terms = [];
-  for (const line of doc.lines.slice(doc.start)) {
-    const text = line.trim().replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '');
-    const label = /^(?:\*\*([^*]{2,20})\*\*|#{3,6}\s+(.{2,20})$|([^：:，。！？]{2,16})[：:])/.exec(text);
-    if (label) labels.push((label[1] || label[2] || label[3]).replace(/[：:]$/, '').trim());
-    terms.push(...text.match(/[A-Za-z][A-Za-z0-9+#.]*(?:[-_][A-Za-z0-9]+)+|[A-Z][A-Z0-9]{1,}|[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]*|[+#]+|\d+)+/g) || []);
-  }
-  const keywords = new Map();
-  for (const term of [...labels, ...terms]) {
-    if (term.length >= 2 && term.length <= 20 && !keywords.has(term.toLowerCase())) {
-    keywords.set(term.toLowerCase(), term);
-    }
-  }
-  return [...keywords.values()].slice(0, 7);
-}
-
 function renderProfileHero(doc = profileSummary && profileDocument(profileSummary.body)) {
   const hero = $('profile-summary-hero');
   hero.hidden = !doc;
@@ -4100,7 +4331,7 @@ function renderProfileHero(doc = profileSummary && profileDocument(profileSummar
   }
   hero.append(top);
 
-  const keywords = profileKeywords(doc);
+  const keywords = profileSummary?.keywords?.split(' | ') || [];
   if (keywords.length) {
     const pills = node('div', undefined, 'portrait-pills');
     setText(pills, msg('profilePortraitKeywords'), 'aria-label');
@@ -4294,22 +4525,30 @@ $('update-profile-summary').onclick = async () => {
   const status = $('profile-summary-status');
   if (!profileSummary || update.disabled || profileEditorOpen) return;
 
-  const previousBody = profileSummary.body;
+  const previous = profileSummary;
   ++profileSummaryRequest;
   update.disabled = true;
   profileEditButtons.forEach(edit => { edit.disabled = true; });
   profileUpdating = true;
   setText(status, '');
   renderProfileFooter();
+  let job;
   try {
-    await requestDreamingRun();
+    job = await requestDreamingRun();
+    if (job.status !== 'succeeded' && !job.profile_updated) {
+      setText(status, msg('profileSummaryUpdateError'));
+      return;
+    }
     const result = await request('profile_summary');
     showProfileSummary(result);
-    if (result.available && result.body !== previousBody) {
+    if (!result.available) return;
+    if (job.status !== 'succeeded') {
+      setText(status, msg('profileSummaryPartial'));
+    } else if (result.body !== previous.body || result.keywords !== previous.keywords) {
       setText(status, msg('profileSummaryUpdated'));
     }
   } catch {
-    setText(status, msg('profileSummaryUpdateError'));
+    setText(status, msg(job ? 'profileSummaryLoadError' : 'profileSummaryUpdateError'));
   } finally {
     update.disabled = false;
     profileEditButtons.forEach(edit => { edit.disabled = false; });

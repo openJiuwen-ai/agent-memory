@@ -105,6 +105,7 @@ def test_watchdog_rebuilds_from_body_and_metadata(tmp_path):
     document.write_text("- Edited by the user\n\n", encoding="utf-8")
     shadow = Mock()
     watchdog = SimpleNamespace(
+        _protected=None,
         _markdown_root=str(tmp_path), _scope=Scope(org="fallback"), _shadow=shadow,
         _sync_gate=SimpleNamespace(
             snapshot_version=lambda: 0, commit_sync=lambda _: nullcontext(True),
@@ -132,6 +133,7 @@ def test_removing_markdown_list_item_also_removes_search_hit(tmp_path):
     document = tmp_path / path
     shadow = _store(tmp_path)
     watchdog = SimpleNamespace(
+        _protected=None,
         _markdown_root=str(tmp_path), _scope=first.scope, _shadow=shadow,
     )
     try:

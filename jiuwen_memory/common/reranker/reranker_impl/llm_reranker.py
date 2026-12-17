@@ -31,6 +31,7 @@ from jiuwen_memory.common.reranker.base import (
     RerankerProducer,
     RerankResolution,
 )
+from jiuwen_memory.common.time_utils import as_utc
 from jiuwen_memory.common.tokenizer import Tokenizer
 from jiuwen_memory.common.tokenizer.base import TokenizerProducer
 from jiuwen_memory.common.type_def import ChatMessage, MemoryTier, MemoryUnit
@@ -187,12 +188,16 @@ def conflict_winner(left: MemoryUnit, right: MemoryUnit) -> int:
     相关性 score 不参与——它是「与查询相关度」而非「真伪度」。
     """
     te_l, te_r = left.temporal.t_event, right.temporal.t_event
-    if te_l is not None and te_r is not None and te_l != te_r:
-        return 0 if te_l > te_r else 1
+    if te_l is not None and te_r is not None:
+        te_l, te_r = as_utc(te_l), as_utc(te_r)
+        if te_l != te_r:
+            return 0 if te_l > te_r else 1
     if te_l is None and te_r is None:
         ti_l, ti_r = left.temporal.t_ingest, right.temporal.t_ingest
-        if ti_l is not None and ti_r is not None and ti_l != ti_r:
-            return 0 if ti_l > ti_r else 1
+        if ti_l is not None and ti_r is not None:
+            ti_l, ti_r = as_utc(ti_l), as_utc(ti_r)
+            if ti_l != ti_r:
+                return 0 if ti_l > ti_r else 1
         if ti_l is not None and ti_r is None:
             return 0
         if ti_l is None and ti_r is not None:

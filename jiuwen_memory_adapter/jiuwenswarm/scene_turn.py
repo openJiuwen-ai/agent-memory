@@ -2,10 +2,15 @@
 """Prepare ordinary Swarm turns across memory transports."""
 
 import asyncio
+from collections.abc import Awaitable
 from typing import Any
 
-from jiuwen_memory_adapter.jiuwenswarm.base_document_scene import BaseDocumentScene, is_credential_item
+from jiuwen_memory_adapter.jiuwenswarm.base_document_scene import (
+    BaseDocumentScene,
+    is_credential_item,
+)
 from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
+from jiuwen_memory_adapter.jiuwenswarm.scene_read import DREAMING_PROFILE_MAX_CHARS
 
 
 async def prefetch_scene_memories(
@@ -47,6 +52,28 @@ async def prefetch_scene_memories(
         block = "## Project memory\n" + "\n".join(shared)
         return "\n\n".join(text for text in (ordinary, block) if text)
     return "\n\n".join(text for text in (ordinary, "\n".join(shared)) if text)
+
+
+async def prefetch_with_dreaming_documents(
+    ordinary_recall: Awaitable[str],
+    profile_read: Awaitable[str | None],
+    summary_reads: dict[str, Awaitable[str | None]],
+) -> str:
+    """Append available Dreaming documents using the same budgets and headings."""
+    ordinary, profile, *summaries = await asyncio.gather(
+        ordinary_recall, profile_read, *summary_reads.values(),
+    )
+    sections = [ordinary] if ordinary else []
+    documents = {
+        f"{title} long-term memory": body
+        for title, body in zip(summary_reads, summaries, strict=True)
+    }
+    documents["Dreaming user profile"] = profile
+    for heading, content in documents.items():
+        body = (content or "").strip()[:DREAMING_PROFILE_MAX_CHARS].rstrip()
+        if body:
+            sections.append(f"## {heading}\n{body}")
+    return "\n\n".join(sections)
 
 
 def ordinary_turn_batch(scene, context: MemorySceneContext, prompt: str, answer: str, options):

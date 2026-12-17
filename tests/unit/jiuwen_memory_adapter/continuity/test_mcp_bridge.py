@@ -11,7 +11,11 @@ import httpx
 import pytest
 
 from jiuwen_memory_adapter.continuity import tool_schemas
-from jiuwen_memory_adapter.continuity.client import ContinuityClient
+from jiuwen_memory_adapter.continuity.client import (
+    ContinuityClient,
+    PortalAgentClient,
+    _LocalAgentClient,
+)
 from jiuwen_memory_adapter.continuity.mcp import (
     _apply_local_scope,
     _check_task_operation,
@@ -117,6 +121,21 @@ def test_local_scope_is_injected_without_mutating_arguments():
     assert search_arguments == {"query": "remember"}
 
 
+def test_local_add_injects_installation_source():
+    result = _apply_local_scope(
+        "agent_memory_add",
+        {"content": "remember this"},
+        LOCAL_SCOPE,
+        local_source="codex",
+    )
+
+    assert result == {
+        "content": "remember this",
+        "scope": LOCAL_SCOPE,
+        "system_metadata": {"source_app": "codex"},
+    }
+
+
 def test_local_scope_rejects_caller_supplied_scope_and_search_context():
     with pytest.raises(ValueError, match="scope is managed automatically"):
         _apply_local_scope(
@@ -150,6 +169,29 @@ def _client(handler):
     )
 
 
+@pytest.mark.parametrize("client_type", [ContinuityClient, _LocalAgentClient, PortalAgentClient])
+def test_only_local_ordinary_add_marks_the_request(client_type):
+    seen = []
+
+    def record(request):
+        seen.append(request.headers.get("X-Jiuwen-Local-MCP"))
+        return httpx.Response(200, json={})
+
+    client = client_type("http://127.0.0.1:1", "token", transport=httpx.MockTransport(record))
+    try:
+        payload = _apply_local_scope(
+            "agent_memory_add", {"content": "x"}, LOCAL_SCOPE, local_source="dsh",
+        )
+        client.call("add", payload)
+        client.call("add", {**payload, "continuity": {"task_id": "t"}})
+        client.call("search", {"query": "x"})
+        client.call("add", {"content": "x"})
+    finally:
+        client.close()
+    expected = "add" if client_type is _LocalAgentClient else None
+    assert seen == [expected, None, None, None]
+
+
 def test_409_receipt_fields_are_passed_through():
     body = {
         "error": "WriteIncompleteError",
@@ -174,6 +216,18 @@ def test_conflict_without_receipt_stays_rejected():
 def test_add_accepts_a_top_level_array_response():
     client = _client(lambda request: httpx.Response(200, json=[{"id": "u1"}]))
     assert client.call("add", {"content": "x"}) == [{"id": "u1"}]
+
+
+def test_connect_failure_can_be_raised_for_safe_local_retry():
+    def transport(request):
+        raise httpx.ConnectError("service moved", request=request)
+
+    client = _client(transport)
+    with pytest.raises(httpx.ConnectError):
+        client.call("search", {"query": "x"}, raise_on_connect_error=True)
+    assert client.call("search", {"query": "x"}) == {
+        "status": "unknown", "error": "transport_unavailable",
+    }
 
 
 def test_remote_mode_tool_list_is_unchanged():

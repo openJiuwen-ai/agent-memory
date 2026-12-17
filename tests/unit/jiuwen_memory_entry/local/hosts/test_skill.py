@@ -42,8 +42,10 @@ def test_host_skill_is_installed_and_removed(
     assert skill.is_file()
     content = skill.read_text(encoding="utf-8")
     assert "name: jiuwen-memory" in content
-    assert "用户提出要开发、创建、实现、修复或规划一项具体工作" in content
-    assert "即使用户没有明确提到记忆" in content
+    assert "每轮开始时" in content
+    assert "用户偏好" in content
+    assert "可重复使用经验" in content
+    assert "项目知识" in content
     assert writer.verify(install)
     assert entries[0].layer == "skill"
     assert writer.rollback(install, entries) == []
@@ -137,6 +139,49 @@ def test_user_modified_skill_is_not_overwritten_or_deleted(tmp_path, monkeypatch
         writer.merge(install)
     assert writer.rollback(install, entries) == entries
     assert "user change" in path.read_text(encoding="utf-8")
+
+
+def test_hermes_modified_skill_is_preserved_for_explicit_reconnect(tmp_path, monkeypatch):
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(home))
+    install = _install("hermes-0123456789abcdef", "hermes", profile="work")
+    writer = MemorySkillWriter()
+    skill = writer.merge(install)[0].path
+    skill.write_bytes(skill.read_bytes() + b"\ncurator note\n")
+    manifest = skill.with_name(".jiuwen-memory.json")
+    skill_before, manifest_before = skill.read_bytes(), manifest.read_bytes()
+
+    result = writer.merge_result(install, preserve_modified=True)
+
+    assert result.entries == []
+    assert result.preserved_modified
+    assert skill.read_bytes() == skill_before
+    assert manifest.read_bytes() == manifest_before
+    assert not (home / "skills" / "jiuwen-memory" / "SKILL.md").exists()
+    with pytest.raises(ValueError, match="not managed"):
+        writer.merge(install)
+
+
+@pytest.mark.parametrize("manifest_change", ["missing", "invalid"])
+def test_hermes_reconnect_does_not_preserve_without_a_valid_manifest(
+    tmp_path, monkeypatch, manifest_change
+):
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(home))
+    install = _install("hermes-0123456789abcdef", "hermes")
+    writer = MemorySkillWriter()
+    skill = writer.merge(install)[0].path
+    skill.write_bytes(skill.read_bytes() + b"\ncurator note\n")
+    manifest = skill.with_name(".jiuwen-memory.json")
+    if manifest_change == "missing":
+        manifest.unlink()
+    else:
+        manifest.write_text('{"schema_version": 2, "install_ids": []}', encoding="utf-8")
+    skill_before = skill.read_bytes()
+
+    with pytest.raises(ValueError, match="not managed"):
+        writer.merge_result(install, preserve_modified=True)
+    assert skill.read_bytes() == skill_before
 
 
 def test_existing_unmanaged_skill_is_never_overwritten(tmp_path, monkeypatch):

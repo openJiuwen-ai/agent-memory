@@ -14,10 +14,12 @@ edit 走继承式 SUPERSEDE（元数据继承 + supersedes 版本链 + 旧版标
 from __future__ import annotations
 
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
+from dataclasses import replace
+
 import pytest
 
 from jiuwen_memory.common.bootstrap import register_plugins
-from jiuwen_memory.common.errors import ValidationError
+from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.type_def import (
     COORDS_KEY,
     MD_FILENAME_KEY,
@@ -208,10 +210,6 @@ def test_profile_edit_supersedes_all_duplicate_versions_in_own_scope(tmp_path) -
         system_metadata={**metadata, "md_filename": "USER.md"},
     )
     ds._raw_shadow_index().insert_units(SCOPE, [duplicate])
-    other = Scope(org="acme", user="u2")
-    other_unit = MemoryUnit(id="other", scope=other, segments=[Segment(content=duplicate.content)],
-                            system_metadata={**metadata, "md_filename": "USER.md"})
-    ds._raw_shadow_index().insert_units(other, [other_unit])
 
     (updated,) = ds.edit_md_file(SCOPE, "USER.md", "呼伦贝尔", "克拉玛依")
 
@@ -221,7 +219,6 @@ def test_profile_edit_supersedes_all_duplicate_versions_in_own_scope(tmp_path) -
                for unit in ds.get(SCOPE, ["old1", "old2"]))
     assert all(unit.temporal.t_invalid is not None
                for unit in ds.get(SCOPE, ["old1", "old2"]))
-    assert ds.get(other, ["other"])[0].lifecycle is LifecycleState.ACTIVE
 
 
 def test_profile_edit_inherits_active_metadata_instead_of_later_history(tmp_path) -> None:
@@ -246,8 +243,6 @@ def test_profile_edit_inherits_active_metadata_instead_of_later_history(tmp_path
 
 @pytest.mark.parametrize("fail_update", [False, True])
 def test_authorized_profile_edit_updates_all_agents_atomically(tmp_path, monkeypatch, fail_update):
-    from dataclasses import replace
-
     ds = _build_doc_store(tmp_path)
     sibling = replace(SCOPE, agent="a2")
     metadata = {MEMORY_CLASS_KEY: "user_profile", "md_filename": "USER.md"}
@@ -285,8 +280,6 @@ def test_authorized_profile_edit_updates_all_agents_atomically(tmp_path, monkeyp
 
 @pytest.mark.parametrize("axis", ["org", "space", "user", "session"])
 def test_shared_profile_edit_rejects_unrelated_scope(tmp_path, axis):
-    from dataclasses import replace
-
     ds = _build_doc_store(tmp_path)
     _write_unit(ds, "old", "用户住在上海。", metadata={MEMORY_CLASS_KEY: "user_profile"})
     unrelated = replace(SCOPE, **{axis: "another"})
@@ -515,8 +508,6 @@ def test_edit_md_file_rolls_back_on_shadow_failure(tmp_path, monkeypatch) -> Non
     仍 ACTIVE）——应删除刚插的新 unit + md 回写旧全文，且同一 old_text 可重试
     （检视意见 P1：修复前 md 已改、shadow 残留、重试因 old_text 消失报 NotFoundError）。
     """
-    from dataclasses import replace
-
     ds = _build_doc_store(tmp_path)
     _write_unit(ds, "u1", "hello world")
     shadow = ds._raw_shadow_index()
@@ -613,3 +604,277 @@ def test_edit_md_file_rolls_back_on_shadow_failure(tmp_path, monkeypatch) -> Non
     assert "Revised legacy wording" in legacy_file.read_text(encoding="utf8")
     new_units = ds.edit_md_file(SCOPE, "MEMORY.md", "hello world", "hello NEW", project="")
     assert new_units[0].segments[0].content == "hello NEW"
+
+
+@pytest.mark.parametrize("axis", ["user", "space", "agent"])
+@pytest.mark.parametrize("old_text", [
+    "private fact", "# victim", "own fact\n\n# victim\nprivate fact", "\n\n# victim",
+])
+def test_edit_rejects_foreign_blocks_before_writing(tmp_path, monkeypatch, axis, old_text):
+    ds = _build_doc_store(tmp_path)
+    other = replace(SCOPE, **{axis: "other"})
+    _write_unit(ds, "own", "own fact", metadata={MD_TITLE_KEY: "own", "project": "p"})
+    _write_unit(ds, "victim", "private fact", scope=other,
+                metadata={MD_TITLE_KEY: "victim", "project": "p"})
+    document = tmp_path / "memory/p/MEMORY.md"
+    before = document.read_bytes()
+    shadow = ds._raw_shadow_index()
+    rows = shadow.list_units_by_md(SCOPE, "memory/p/MEMORY.md")
+
+    def unexpected_write(*_args, **_kwargs):
+        pytest.fail("Unauthorized edit reached the Markdown writer")
+
+    monkeypatch.setattr(ds._raw_markdown(), "edit_content", unexpected_write)
+    with pytest.raises(PermissionDeniedError):
+        ds.edit_md_file(SCOPE, "MEMORY.md", old_text, "changed", project="p")
+    assert document.read_bytes() == before
+    assert shadow.list_units_by_md(SCOPE, "memory/p/MEMORY.md") == rows
+    assert ds.get(other, ["victim"])[0].lifecycle is LifecycleState.ACTIVE
+
+
+@pytest.mark.parametrize("foreign_duplicate", [False, True])
+def test_edit_rejects_unknown_or_ambiguous_ownership(tmp_path, foreign_duplicate):
+    ds = _build_doc_store(tmp_path)
+    _write_unit(ds, "own", "known fact", metadata={MEMORY_CLASS_KEY: "user_profile"})
+    profile = tmp_path / "USER.md"
+    if foreign_duplicate:
+        other = Scope(org="acme", user="another")
+        ds._raw_shadow_index().insert_units(other, [MemoryUnit(
+            id="other", scope=other, segments=[Segment(content="known fact")],
+            system_metadata={MEMORY_CLASS_KEY: "user_profile", "md_filename": "USER.md"},
+        )])
+        old_text = "known fact"
+    else:
+        profile.write_text(profile.read_text(encoding="utf-8") + "# manual\nunknown fact\n\n",
+                           encoding="utf-8")
+        old_text = "unknown fact"
+    before = profile.read_bytes()
+    with pytest.raises(PermissionDeniedError):
+        ds.edit_md_file(SCOPE, "USER.md", old_text, "changed")
+    assert profile.read_bytes() == before
+    assert ds.get(SCOPE, ["own"])[0].lifecycle is LifecycleState.ACTIVE
+
+
+# -- delete_md_file（整块遗忘，不保留继任版本）-------------------------------- #
+
+
+def test_delete_md_file_removes_block_with_title_and_shadow(tmp_path) -> None:
+    """issue #379：删除整条记忆 = md 块（含标题）+ shadow unit 同步删除，不留继任版本。"""
+    ds = _build_doc_store(tmp_path)
+    _write_unit(ds, "u1", "用户居住在呼伦贝尔", metadata={
+        MEMORY_CLASS_KEY: "user_profile", MD_TITLE_KEY: "居住城市", "md_filename": "USER.md",
+    })
+    _write_unit(ds, "u2", "用户喜欢喝咖啡", metadata={
+        MEMORY_CLASS_KEY: "user_profile", MD_TITLE_KEY: "口味偏好", "md_filename": "USER.md",
+    })
+    profile = tmp_path / "USER.md"
+    assert profile.read_text(encoding="utf8").count("\n\n") == 2
+
+    assert ds.delete_md_file(SCOPE, "USER.md", "呼伦贝尔") == ["u1"]
+
+    text = profile.read_text(encoding="utf8")
+    assert "呼伦贝尔" not in text and "居住城市" not in text, text
+    assert text == "# 口味偏好\n用户喜欢喝咖啡\n\n"
+    shadow = ds._raw_shadow_index()
+    assert shadow.get_units(SCOPE, ["u1"]) == []
+    assert shadow.get_units(SCOPE, ["u2"])[0].lifecycle is LifecycleState.ACTIVE
+    # 删到只剩一条再删一条：允许删空（edit 的「必须保留非空块」校验不适用于整块遗忘）。
+    assert ds.delete_md_file(SCOPE, "USER.md", "咖啡", item_id="u2") == ["u2"]
+    assert profile.read_text(encoding="utf8") == ""
+
+
+def test_delete_md_file_shared_profile_removes_block_backed_by_other_agent(tmp_path) -> None:
+    """共享画像：块由兄弟 agent scope 的 unit 承载时，经授权的 profile_scopes 一并删除。"""
+    ds = _build_doc_store(tmp_path)
+    sibling = Scope(org="acme", user="u1", agent="other_agent")
+    metadata = {
+        MEMORY_CLASS_KEY: "user_profile", MD_TITLE_KEY: "居住城市", "md_filename": "USER.md",
+    }
+    _write_unit(ds, "u1", "用户居住在呼伦贝尔", metadata=metadata)
+    _write_unit(ds, "u2", "用户喜欢喝咖啡", scope=sibling, metadata={
+        MEMORY_CLASS_KEY: "user_profile", MD_TITLE_KEY: "口味偏好", "md_filename": "USER.md",
+    })
+
+    with pytest.raises(ValidationError, match="original scope"):
+        ds.delete_md_file(
+            SCOPE, "USER.md", "咖啡", collective_path="USER.md", profile_scopes=[sibling],
+        )
+    deleted = ds.delete_md_file(
+        SCOPE, "USER.md", "咖啡", collective_path="USER.md", profile_scopes=[SCOPE, sibling],
+    )
+    assert deleted == ["u2"]
+    assert (tmp_path / "USER.md").read_text(encoding="utf8") == "# 居住城市\n用户居住在呼伦贝尔\n\n"
+
+
+def test_delete_md_file_duplicate_body_requires_item_id(tmp_path) -> None:
+    """内容重复的多条记忆：old_text 命中多块时拒绝，按 item_id 才能删指定的一条。"""
+    ds = _build_doc_store(tmp_path)
+    metadata = {
+        MEMORY_CLASS_KEY: "user_profile", MD_TITLE_KEY: "旧城市", "md_filename": "USER.md",
+    }
+    _write_unit(ds, "u1", "用户居住在呼伦贝尔", metadata=metadata)
+    _write_unit(ds, "u2", "用户喜欢喝咖啡", metadata={
+        MEMORY_CLASS_KEY: "user_profile", MD_TITLE_KEY: "口味偏好", "md_filename": "USER.md",
+    })
+    _write_unit(ds, "u3", "用户居住在呼伦贝尔", metadata={
+        MEMORY_CLASS_KEY: "user_profile", MD_TITLE_KEY: "新城市", "md_filename": "USER.md",
+    })
+    profile = tmp_path / "USER.md"
+    before = profile.read_text(encoding="utf8")
+
+    with pytest.raises(ValidationError, match="matches 2 memory blocks"):
+        ds.delete_md_file(SCOPE, "USER.md", "呼伦贝尔")
+    with pytest.raises(NotFoundError, match="not found"):
+        ds.delete_md_file(SCOPE, "USER.md", "不存在的记忆")
+    with pytest.raises(ValidationError, match="requires old_text or item_id"):
+        ds.delete_md_file(SCOPE, "USER.md", "")
+    with pytest.raises(NotFoundError):
+        ds.delete_md_file(SCOPE, "USER.md", "呼伦贝尔", item_id="missing")
+    assert profile.read_text(encoding="utf8") == before
+
+    assert ds.delete_md_file(SCOPE, "USER.md", "", item_id="u3") == ["u3"]
+    shadow = ds._raw_shadow_index()
+    assert shadow.get_units(SCOPE, ["u3"]) == []
+    assert shadow.get_units(SCOPE, ["u1"])[0].lifecycle is LifecycleState.ACTIVE
+    assert profile.read_text(encoding="utf8").count("呼伦贝尔") == 1
+    assert "# 旧城市\n" in profile.read_text(encoding="utf8")
+    assert "# 新城市\n" not in profile.read_text(encoding="utf8")
+
+
+@pytest.mark.parametrize("by_id", [False, True])
+def test_delete_md_file_multiline_block_removes_all_shadow_rows(tmp_path, by_id):
+    ds = _build_doc_store(tmp_path)
+    for uid, text in (("u1", "first fact"), ("u2", "second fact")):
+        _write_unit(ds, uid, text, metadata={
+            MEMORY_CLASS_KEY: "user_profile", MD_TITLE_KEY: "Facts", "md_filename": "USER.md",
+        })
+    profile = tmp_path / "USER.md"
+    profile.write_text("# Facts\nfirst fact\nsecond fact\n\n", encoding="utf8")
+
+    deleted = ds.delete_md_file(
+        SCOPE, "USER.md", "" if by_id else "first fact", item_id="u2" if by_id else "",
+    )
+    assert set(deleted) == {"u1", "u2"}
+    assert profile.read_text(encoding="utf8") == ""
+    assert ds._raw_shadow_index().get_units(SCOPE, ["u1", "u2"]) == []
+
+
+def test_delete_md_file_cannot_remove_another_scope_block(tmp_path):
+    ds = _build_doc_store(tmp_path)
+    victim = Scope(org="acme", user="victim")
+    _write_unit(ds, "private", "private fact", scope=victim)
+    path = tmp_path / "memory" / "MEMORY.md"
+    before = path.read_text(encoding="utf8")
+    with pytest.raises(NotFoundError, match="No matching active memory"):
+        ds.delete_md_file(SCOPE, "MEMORY.md", "private fact")
+    assert path.read_text(encoding="utf8") == before
+    assert ds._raw_shadow_index().get_units(victim, ["private"])[0].content == "private fact"
+
+
+def test_delete_md_file_rejects_non_document_mode(tmp_path) -> None:
+    """非文档模式（write_document=false）→ ValidationError。"""
+    sb.register_backends()
+    register_plugins()
+    StoreManagerProducer.reset_all()
+    ctx = AssemblyContext.from_dict(
+        {
+            "globals": {"write_document": False},
+            "kv_store": {"default": "memory"},
+            "store_manager": {
+                "default": {
+                    "target": "composite",
+                    "params": {"domain_stores": {"default": {"kv_store": "default"}}},
+                }
+            },
+        }
+    )
+    ds = StoreManagerProducer.build_named("default", ctx).domain_store("default")
+    with pytest.raises(ValidationError, match="document mode"):
+        ds.delete_md_file(SCOPE, "MEMORY.md", "anything")
+
+
+def test_delete_md_file_rolls_back_md_on_shadow_failure(tmp_path, monkeypatch) -> None:
+    ds = _build_doc_store(tmp_path)
+    _write_unit(ds, "u1", "rollback wording", metadata={
+        MEMORY_CLASS_KEY: "long_term_memory", MD_TITLE_KEY: "Title", "md_filename": "MEMORY.md",
+    })
+    path = tmp_path / "memory" / "MEMORY.md"
+    before = path.read_text(encoding="utf8")
+    shadow = ds._raw_shadow_index()
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("injected delete failure")
+
+    with monkeypatch.context() as changes:
+        changes.setattr(shadow, "delete_units", _boom)
+        with pytest.raises(RuntimeError, match="injected"):
+            ds.delete_md_file(SCOPE, "MEMORY.md", "rollback")
+    assert path.read_text(encoding="utf8") == before
+    assert shadow.get_units(SCOPE, ["u1"])[0].lifecycle is LifecycleState.ACTIVE
+
+
+@pytest.mark.parametrize("by_id", [False, True])
+def test_delete_unique_body_after_manual_title_change(tmp_path, by_id):
+    ds = _build_doc_store(tmp_path)
+    _write_unit(ds, "renamed", "unique fact", metadata={
+        MEMORY_CLASS_KEY: "user_profile", MD_TITLE_KEY: "Old title", "md_filename": "USER.md",
+    })
+    profile = tmp_path / "USER.md"
+    profile.write_text("# New title\nunique fact\n\n", encoding="utf8")
+    assert ds.read_md_file(SCOPE, "USER.md")[0].id == "renamed"
+    assert ds.delete_md_file(
+        SCOPE, "USER.md", "" if by_id else "unique fact", item_id="renamed" if by_id else "",
+    ) == ["renamed"]
+    assert profile.read_text(encoding="utf8") == ""
+    assert ds.get(SCOPE, ["renamed"]) == []
+
+
+@pytest.mark.parametrize("foreign_duplicate", [False, True])
+def test_delete_rejects_unknown_or_foreign_shadow_ownership(tmp_path, foreign_duplicate):
+    ds = _build_doc_store(tmp_path)
+    _write_unit(ds, "own", "known fact", metadata={MEMORY_CLASS_KEY: "user_profile"})
+    profile = tmp_path / "USER.md"
+    if foreign_duplicate:
+        other = Scope(org="acme", user="another")
+        ds._raw_shadow_index().insert_units(other, [MemoryUnit(
+            id="foreign", scope=other, segments=[Segment(content="known fact")],
+            system_metadata={MEMORY_CLASS_KEY: "user_profile", "md_filename": "USER.md"},
+        )])
+    else:
+        profile.write_text("# Mixed\nknown fact\nunknown fact\n\n", encoding="utf8")
+    before = profile.read_bytes()
+    with pytest.raises(PermissionDeniedError):
+        ds.delete_md_file(SCOPE, "USER.md", "known fact")
+    assert profile.read_bytes() == before
+    assert ds.get(SCOPE, ["own"])[0].content == "known fact"
+    if foreign_duplicate:
+        assert ds.get(other, ["foreign"])[0].content == "known fact"
+
+
+@pytest.mark.parametrize("selector, expected", [
+    ("first fact\nsecond fact", {"first", "second"}),
+    ("A\nB", set()),
+    (None, {"first", "second", "separate-a", "separate-b", "heading-alias"}),
+])
+def test_read_md_file_filters_actual_blocks_before_index_lookup(tmp_path, selector, expected):
+    """An internal full-text selector cannot concatenate separate Markdown blocks."""
+    store = _build_doc_store(tmp_path)
+    _write_unit(store, "first", "first fact")
+    _write_unit(store, "second", "second fact")
+    _write_unit(store, "separate-a", "A")
+    _write_unit(store, "separate-b", "B")
+    _write_unit(store, "heading-alias", "# Facts")
+    (tmp_path / "memory/MEMORY.md").write_text(
+        "# Facts\nfirst fact\nsecond fact\n\n# One\nA\n\n# Two\nB\n\n"
+        "# Other\n# Facts\n\n", encoding="utf8",
+    )
+    matching_units = store.read_md_file(SCOPE, "MEMORY.md", body_contains=selector)
+    assert {unit.id for unit in matching_units} == expected
+
+
+def test_read_md_file_rejects_block_filter_with_line_range(tmp_path):
+    """Full-block selection requires a complete file rather than an arbitrary slice."""
+    store = _build_doc_store(tmp_path)
+    _write_unit(store, "fact", "A\nB")
+    with pytest.raises(ValidationError, match="complete document"):
+        store.read_md_file(SCOPE, "MEMORY.md", body_contains="A\nB", line_range=(1, 2))

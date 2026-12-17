@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_kernel
+from jiuwen_memory.common import time_utils
 from jiuwen_memory.common.base import PluginType
 from jiuwen_memory.common.errors import NotFoundError, ValidationError
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
@@ -24,6 +25,7 @@ from jiuwen_memory.common.type_def import (
     EntityStoreFilters,
     MemoryTier,
     MemoryUnit,
+    ParsedQuery,
     Scope,
     Segment,
     Temporal,
@@ -38,6 +40,7 @@ from jiuwen_memory.construction.evolver_impl.schema_orchestrating_evolver import
     SchemaOrchestratingEvolver,
 )
 from jiuwen_memory.construction.evolver_impl.schema_property_merge import SchemaPropertyMergePlan
+from jiuwen_memory.construction.extractor_impl import entity_schema_extractor
 from jiuwen_memory.construction.extractor_impl.entity_schema_extractor import (
     EntitySchemaExtractor,
     InvalidSchemaExtractionError,
@@ -48,6 +51,13 @@ from jiuwen_memory.construction.index_builder_impl.entity_index_builder import E
 from jiuwen_memory.construction.schema_prompts import (
     ENTITY_GENERATION_PROMPT,
     SCHEMA_SELECTION_FOR_GENERATION_PROMPT,
+)
+from jiuwen_memory.retrieval.query_parser_impl.time_parse import parse_time
+from jiuwen_memory.retrieval.schema_temporal import (
+    EventTimePrecision,
+    TemporalEntityAssembler,
+    resolve_temporal_query,
+    time_extractor,
 )
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.entity_store import EntityStore
@@ -431,7 +441,7 @@ def test_partial_event_time_uses_half_open_metadata_interval(
 
 def test_undated_property_content_carries_source_message_date_without_event_time() -> None:
     source = _source()
-    source.temporal = Temporal(t_message=datetime(2023, 8, 4, tzinfo=UTC))
+    source.temporal = Temporal(t_message=datetime(2023, 8, 4).astimezone(UTC))
     response = _property_response(source.id)
     extractor = EntitySchemaExtractor(
         llm=_ConstantResponseLLM(response),
@@ -450,7 +460,8 @@ def test_undated_property_content_carries_source_message_date_without_event_time
 
 def _dated_source(unit_id: str, date: str, content: str) -> MemoryUnit:
     source = _source(unit_id)
-    source.temporal = Temporal(t_message=datetime.fromisoformat(date).replace(tzinfo=UTC))
+    # The fixture specifies a deployment calendar date, not midnight in UTC.
+    source.temporal = Temporal(t_message=datetime.fromisoformat(date).astimezone(UTC))
     source.segments = [Segment(content=f"speaker=Alice: {content}")]
     return source
 
@@ -515,7 +526,7 @@ def test_specific_relative_time_preserves_supported_precision(
 
     assert unit.source_ref == source.id
     assert unit.temporal.t_event == (
-        datetime.fromisoformat(expected_day).replace(tzinfo=UTC)
+        datetime.fromisoformat(expected_day).astimezone(UTC)
         if expected_day else None
     )
     if expected_day is None:
@@ -551,7 +562,7 @@ def test_week_accepts_source_supported_date_across_month_boundary(
 
     unit = _extract_relative_property([source], value, event_date)[0]
 
-    assert unit.temporal.t_event == datetime.fromisoformat(event_date).replace(tzinfo=UTC)
+    assert unit.temporal.t_event == datetime.fromisoformat(event_date).astimezone(UTC)
 
 
 @pytest.mark.parametrize(
@@ -565,7 +576,7 @@ def test_last_weekend_accepts_either_weekend_day(phrase: str, event_date: str) -
 
     unit = _extract_relative_property([source], value, event_date)[0]
 
-    assert unit.temporal.t_event == datetime.fromisoformat(event_date).replace(tzinfo=UTC)
+    assert unit.temporal.t_event == datetime.fromisoformat(event_date).astimezone(UTC)
 
 
 def test_last_weekend_rejects_a_weekday() -> None:
@@ -584,7 +595,7 @@ def test_next_weekend_uses_following_calendar_week() -> None:
         [source], "On 2023-07-22 (下周末), Alice will visit hospital", "2023-07-22"
     )[0]
 
-    assert unit.temporal.t_event == datetime(2023, 7, 22, tzinfo=UTC)
+    assert unit.temporal.t_event == datetime(2023, 7, 22).astimezone(UTC)
 
 
 def test_week_rejects_month_conflicting_with_source_date() -> None:
@@ -796,7 +807,7 @@ def test_each_property_becomes_one_unit_and_named_speaker_owns_it() -> None:
 
 
 def test_property_units_write_origin_inferred_and_table_importance() -> None:
-    """重要度 F12：属性记忆是派生记忆——origin=inferred、重要度按 default 类别查表（覆盖源继承值）。"""
+    """F12：属性记忆 origin=inferred，重要度按 default 类别查表，覆盖源继承值。"""
     response = json.dumps(
         {
             "entities": [
@@ -1406,3 +1417,76 @@ def test_schema_enabled_assembly_runs_source_first_property_extraction(monkeypat
     entity_key = property_unit.system_metadata["schema_entity_key"]
     assert entity_key == property_unit.system_metadata["schema_entity_id"]
     assert property_unit.system_metadata["schema_entity_resolution"] == "create"
+
+
+@pytest.mark.parametrize("offset", [8, -5])
+def test_day_property_excludes_adjacent_dates(monkeypatch, offset):
+    zone = timezone(timedelta(hours=offset))
+
+    class LocalClock(datetime):
+        def astimezone(self, tz=None):
+            value = self if self.tzinfo else self.replace(tzinfo=zone)
+            return datetime.astimezone(value, tz or zone)
+
+    monkeypatch.setattr(time_utils, "datetime", LocalClock)
+    monkeypatch.setattr(entity_schema_extractor, "datetime", LocalClock)
+    monkeypatch.setattr(time_extractor, "datetime", LocalClock)
+    units = []
+    for day in ("2026-05-20", "2026-05-21", "2026-05-22"):
+        source = _dated_source(day, day, f"Alice visited hospital on {day}")
+        units.extend(_extract_relative_property([source], source.content, day))
+        assert units[-1].system_metadata["schema_event_date"] == day
+
+    start, end = parse_time("2026年5月21日")
+    assert start == datetime(2026, 5, 21, tzinfo=zone).astimezone(UTC)
+    assert [unit.id for unit in units if start <= unit.temporal.t_event < end] == [units[1].id]
+    entity_key = units[0].system_metadata["schema_entity_key"]
+    entity = TemporalEntityAssembler().assemble(entity_key, units)
+    matches = entity.values_in_range(start, end)
+    entries = [entry for timeline in matches.values() for entry in timeline]
+    assert [entry.unit_id for entry in entries] == [units[1].id]
+    assert entries[0].event_precision is EventTimePrecision.DAY
+    assert (entries[0].event_start, entries[0].event_end) == (start, end)
+    for text in ("May 21, 2026", "21 May 2026"):
+        assert parse_time(text) == (None, None)
+        plan = resolve_temporal_query(None, ParsedQuery(raw=text), auto_enabled=True)
+        assert plan.precision is EventTimePrecision.DAY
+        assert (plan.query.event_from, plan.query.event_to) == (start, end)
+        selected = entity.select(plan.query)
+        assert [entry.unit_id for group in selected.values() for entry in group] == [units[1].id]
+
+
+@pytest.mark.parametrize(
+    ("offset", "stamp", "expected"),
+    [
+        (8, "2026-12-07T20:00:00Z", "2026-12-08"),
+        (-5, "2026-12-09T02:00:00Z", "2026-12-08"),
+        (-5, "2026-12-08T04:00:00+08:00", "2026-12-08"),
+    ],
+)
+def test_schema_today_uses_source_calendar_for_prompt_and_validation(
+    offset, stamp, expected,
+):
+    zone = timezone(timedelta(hours=offset))
+
+    class LocalClock(datetime):
+        def astimezone(self, tz=None):
+            return super().astimezone(tz or zone)
+
+    source = _dated_source("today", expected, "今天去了医院")
+    original = LocalClock.fromisoformat(stamp)
+    source.temporal.t_message = original
+    response = json.loads(_property_response(source.id, property_name="default_property"))
+    response["entities"][0]["properties"][0].update(
+        value=f"On {expected} (今天), Alice visited hospital", time=expected,
+    )
+    llm = _CapturingResponseLLM(json.dumps(response))
+    extractor = EntitySchemaExtractor(llm=llm, schema=_catalog(), validation_attempts=1)
+    unit, = extractor.extract([source])
+    assert f"[message_time={expected}]" in llm.messages[-1].content
+    assert unit.temporal.t_event == datetime.fromisoformat(expected).astimezone(UTC)
+    assert unit.temporal.t_message == original
+    with pytest.raises(InvalidSchemaExtractionError):
+        _extract_relative_property(
+            [source], "On 2026-12-07 (今天), Alice visited hospital", "2026-12-07"
+        )

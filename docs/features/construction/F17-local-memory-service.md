@@ -4,13 +4,57 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-12-09 |
+| 日期 | 2026-12-16 |
 | 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
 | 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
 | 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 9 项。完整真机矩阵见「验证」 |
 | Refs | 待定 |
 
 ## 背景
+
+### 重置服务目录后的客户端重连修复（2026-12-16）
+
+记忆服务重新初始化后，Codex 和 Hermes 的宿主配置可能仍引用已移除的旧安装 ID。
+原合并逻辑仅接受当前安装生成的精确配置，因此将本产品遗留的标准 MCP 配置判为同名冲突，
+即使重新扫描和重试也无法恢复。旧解释器还可能来自已经替换的桌面包或临时虚拟环境。
+
+恢复仅覆盖相同 Local 服务目录、旧安装目录确实不存在且启动形态完全为标准本地桥接的配置。
+不以服务名相同作为覆盖依据；其他服务目录、HTTP 连接、仍存在的安装目录和带自定义字段的
+配置继续报冲突。新配置仍先通过正常 MCP 握手，再写入并核对宿主文件。每层合并保留既有快照事务，
+回滚继续按实际写入内容精确判断归属。
+
+MCP 层将旧安装 ID 存为恢复元数据，供后续重试继承。Codex 开启 hook 时只移除与该 ID 对应的
+标准回调，避免新安装接入后仍执行旧令牌的命令；用户自定义回调继续保留。
+共享 Skill 的归属清单也沿用该恢复元数据，在内容摘要核验和文件锁内移除这一失效旧 ID 并登记
+当前安装。其他安装归属继续保留，合并或验证失败仍按原有快照恢复清单。仅增加新 ID 会使已移除
+安装永久占用 Skill，导致最后一个有效安装断开后无法卸载；因此不采用只追加归属的恢复方式。
+本次按用户要求只修改代码和阅读差异，未执行测试或修改本机接入配置，验收由用户后续进行。
+
+#### 未记录服务目录的旧版配置迁移
+
+历史写入代码确认旧版 Codex 的 `env` 只有 `JIUWEN_MEMORY_INSTALL`；Hermes 也只写该字段，
+解释器未指定时还会使用裸 `python`。因此上述自动恢复不能代表所有旧版重装都可直接重连。
+这些配置未记录原服务目录，缺少旧安装目录只说明当前服务内没有该 ID，不能证明它不属于另一服务。
+
+`owned_mcp_server()` 与 `stale_mcp_install_id()` 的适用身份不同：前者仅认可当前安装 ID 的精确
+配置或其旧版形态；后者要将另一旧安装 ID 替换为当前 ID，须额外确认原服务目录及绝对启动路径。
+因此，不带 `JIUWEN_MEMORY_HOME` 或使用裸解释器命令的旧版条目不在自动恢复范围内；
+当前安装的旧形态兼容不构成对其他安装的归属证据。两处 docstring 已明确这一边界。
+
+冲突时将标准旧形态区分为 `legacy_host_config`，沿 CLI 结果、安装记录和 Portal 卡片传递，
+Portal 提供中英文迁移提示。归属不明时保留所有宿主文件，拒绝按默认目录或裸 `python` 猜测原服务。
+没有增加跳过归属检查的覆盖开关，也不在后台扫描中自动清理旧 MCP、hook 或 Skill。
+
+迁移步骤：
+
+1. 备份 Codex 的 `config.toml`、`hooks.json` 及技能归属清单，或 Hermes 的对应 profile 配置和技能归属清单，记录旧 MCP 条目的安装 ID。
+2. 根据原服务安装记录、服务目录备份和原启动环境确认该 ID 的实际归属。若另一服务仍在使用它，应在原服务中正常断开；无法确认时保留配置，不将当前目录强行标记为原目录。
+3. 仅在确认旧连接已废弃、实际属于当前 Local 服务目录，且原 `installs/<旧 ID>` 已被移除时，在同一 MCP 条目的 `env` 中补充 `JIUWEN_MEMORY_HOME`，值为该服务目录的绝对路径。将 `command` 指向已安装 JiuwenMemory 的 Python 或受支持桌面后端的绝对路径；保留原安装 ID 与标准桥接参数。不要删除安装目录来满足恢复条件。
+4. 重新接入。正常恢复仍核验目录、启动形态及旧安装是否存在；成功后将 MCP 更新为当前安装，并仅清理该旧 ID 的标准 hook 和 Skill 归属。其他服务或有效安装继续受保护。
+
+回归用例已补充带目录恢复、无目录明确提示、Hermes 裸 `python` 及用户核实后补全配置的迁移、
+其他目录/有效旧安装/HTTP/自定义配置拒绝覆盖，以及 hook 和 Skill 的定向归属清理。
+新增安装层用例核对专门错误码进入记录和 Portal 卡片。本轮未执行这些测试，也未改动本机客户端配置。
 
 ### 现状与痛点
 
@@ -56,7 +100,7 @@
 | Codex | 旧版 `~/.codex/memories_1.sqlite` 的 `stage1_outputs.raw_memory` 与 `~/.codex/memories/*.md`；新版 `~/.codex/memories_v2/memory_summary.md` 整合摘要 | `~/.codex/sessions/年/月/日/rollout-*.jsonl`，用户与助手消息在 `response_item`（`type=message`），本轮最终回答也见 `event_msg` 的 `task_complete.last_agent_message` | 本机确认两种记忆布局 |
 | DSH | **无内置长期记忆** | `~/.dsh/sessions/<工作区>/session-*/session.v4.jsonl.zstd`：zstd 压缩、带格式版本（当前 v4）的事件流 | 本机 0.2.2-rc.1 实查结构 |
 | Hermes | `~/.hermes/memories/MEMORY.md`（环境事实与经验）、`USER.md`（用户画像）；每个 profile 另有 `~/.hermes/profiles/<名>/memories/` | `~/.hermes/state.db`（SQLite） | 官方文档摘要 |
-| WorkBuddy | `~/.workbuddy/USER.md`（用户信息）、`SOUL.md` / `IDENTITY.md`（行为与角色设定）；项目内 `.workbuddy/memory/<日期>.md` 每日日志；企业版可能在 `~/.codebuddy/memories/<项目>/` | 未知 | 社区文章，来源互相矛盾 |
+| WorkBuddy | 用户目录 `MEMORY.md`（长期事实）、`USER.md`（用户画像）、`memory/*_memory.md`（画像缓存）；项目记忆目录下的 `MEMORY.md` 和日期日志 | 不支持导入 | 社区版 5.11.3 安装包与 #428 样例，其他版本待客户端实测 |
 
 JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写入该 SDK 配置的数据目录；改为 Local Provider 后，则使用 Local 服务自己的数据目录，两者默认不是同一份存储。需要延续 SDK 中已有的个人记忆、任务和绑定时，必须显式迁移，见 D12。
 
@@ -89,7 +133,8 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
 
   ```
   service.yaml   服务独占配置：模型端点与密钥引用、文档目录、全部持久存储
-  run/           start.lock、service.json（pid、端口、协议版本、启动时间），目录权限 0700
+  run/           start.lock、service.json（pid、端口、协议版本、启动时间）、
+                 preferred-port（上次成功监听的端口），目录权限 0700
   installs/      每个宿主安装一份：令牌文件、安装记录（写了哪些宿主配置）
   data/          SQLite（KV、Registry、权限、审计、证据图）与影子索引
   ```
@@ -99,7 +144,7 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
 
 ### D2：本机传输用 loopback HTTP + 发现文件
 
-- 服务复用现有 `HttpServer`（`/v1/<方法名>`、Portal 路由、认证中间件、有界线程池），绑定 `127.0.0.1:0`，实际端口写入 `run/service.json`。
+- 服务复用现有 `HttpServer`（`/v1/<方法名>`、Portal 路由、认证中间件、有界线程池）。首次启动绑定 `127.0.0.1:0`；启动成功后记录实际端口，此后优先复用 `run/preferred-port` 中的上次监听端口，端口已被占用时回退到 `127.0.0.1:0`。实际端口写入 `run/service.json`，发现文件始终是客户端解析地址的唯一入口。
 - 客户端读发现文件后用现有 `_HttpClient` / `ContinuityClient` 连接；团队部署只是把发现文件换成显式 HTTPS 地址。
 - Unix 套接字和命名管道不作为首版传输。Portal 面向浏览器，本来就要开端口；命名管道需要两端都自写 HTTP 层。
 - 启动锁、私有目录校验从 `portal/shared.py` 与 `_posix_ipc.py` / `_windows_ipc.py` 抽成公共模块，Portal 与本服务共用一份。
@@ -142,9 +187,10 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
   5. 经 `GET /local/status` 用该令牌确认：服务已识别该主体、连接已启用、空间授权已生效；
   6. 对可扫描的客户端，用即将写入的解释器、参数和安装环境启动 stdio 桥，完成 MCP 握手并确认返回 `agent_memory_search` 与 `agent_memory_add`。随后按 MCP、Skill、hook 三层依次合并写入宿主配置，每层回读成功就立即记录归属。MCP SDK 与共享 Skill 资产随基础包安装。
 - 安装记录只是进度缓存，**不是真相来源**：重跑时每一步都以实际状态为准，即使某步的副作用已经发生、进度还没记上，也能识别并接着做。`disconnect` 同样按安装 ID 查找并清理所有副作用，不依赖安装记录是否完整。
-- 只有第 6 步的 MCP 与 Skill 层全部写入并回读成功，才报告"连接完成"；可选的 hook 层失败时，已经验证成功的 MCP/Skill 仍保留归属记录，后续 `disconnect` 可以清理，连接结果返回"未完成，可重试"。
+- 只有第 6 步的 MCP 与本次需要写入的 Skill 层全部写入并回读成功，才报告"连接完成"；显式重接时保留已修改的受管 Hermes 技能属于下文规定的例外。可选的 hook 层失败时，已经验证成功的 MCP/Skill 仍保留归属记录，后续 `disconnect` 可以清理，连接结果返回"未完成，可重试"。
 - 合并写入是硬要求：例如用户 `~/.codex/hooks.json` 已有其他工具注册的 8 个事件，不得覆盖。
 - 写入 MCP、Skill 和 Hook 配置后分别保存条目归属。每层以 `merge + verify` 为事务：验证失败先恢复该层写入前的文件快照，再只清理本次新增的 DSH profile 或 Hermes plugin 等进程内副作用；不能用条目回滚代替快照恢复，以免重连时删除原配置。MCP 验证成功立即 checkpoint，后续层失败时只撤回当前失败层。已有连接只在本次检查确认异常时更新验证结果。断开按 Skill/Hook 后 MCP 的顺序按原路径清理。配置文件已经删除视为清理完成，用户改过的条目予以保留。DSH 的插件卸载和查询也使用原安装目录。
+- Portal 显式重新接入单个 Hermes 实例时，有效的受管 Skill 清单和不同的实际摘要只用于确认“用户或宿主改过技能”。本次跳过 Skill 写入并保留原字节和归属，继续配置、验证 MCP；用户主动选择不能放行无有效清单的同名技能或 MCP 冲突，后台扫描也不启用该保留分支。页面提示技能被保留，不能把 MCP 可用表述为技能已升级。
 - 接入和断开写回安装记录时，在安装设置锁内重读记录并更新本次涉及的字段，保留期间修改的同步策略和授权。
 - Codex 按 TOML 键识别服务。WorkBuddy 对 JSONC 只改目标成员，保留相邻注释；旧记录缺少配置快照时，按原启动命令、参数与安装身份核对。写回已有配置文件时保留 POSIX 权限。
 - 并发保护：安装记录的创建与 `service.yaml` 的读改写共用同一文件锁，两个宿主（或同一宿主重复）同时 `connect` 不会丢连接或产生两个安装。安装记录、扫描快照与扫描授权使用各自唯一的临时文件原子发布。Windows 遇到短暂的文件共享冲突时限时重试。
@@ -166,6 +212,7 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
 ### D6：自动拉起与进程脱离
 
 - 所有客户端（JiuwenSwarm Provider、MCP 桥、Codex hook、DSH 插件、命令行）共用同一段拉起逻辑：读发现文件并探活 → 失败则取 `run/start.lock` → 再探活 → 仍失败则用固定解释器拉起服务子进程 → 等待就绪（超时按加载模型的耗时设，远长于 Portal 的 10 秒）。多个客户端并发只会起一个服务。
+- 已建立的本地连接遇到 `ConnectError` / `ConnectTimeout` 时重新读取发现文件和安装令牌，重建客户端后重试一次。只重试“连接尚未建立”的错误；已经发出的请求超时不重试，避免写入结果未知时重复提交。JiuwenSwarm Provider 与 continuity MCP 桥使用同一规则。
 - POSIX 服务在新会话中启动，Linux 有 systemd 时优先使用 `systemd-run --user`。Windows 优先选用 `pythonw.exe`，以 `DETACHED_PROCESS` 脱离父控制台，并用 `CREATE_BREAKAWAY_FROM_JOB` 申请脱离父 Job。系统拒绝 breakaway 时，以 `DETACHED_PROCESS` 重试。
 - 解释器固定为安装时的环境（推荐 `uv tool install JiuwenMemory[local]`），不随拉起方的 `sys.executable` 变化。
 - `service.json` 带协议版本：客户端版本不匹配时，服务空闲则重启为新版本，否则报错提示。
@@ -199,9 +246,11 @@ JiuwenSwarm Provider 的任务接续模式调用这两个端点。Swarm 记忆�
 
 **recall**
 
-- 入参：`{host_session_id, turn_id, prompt, project?, selection?, duty?, top_k?}`。
+- 入参：`{host_session_id, turn_id, prompt, project?, scene?, selection?, duty?, top_k?}`。
+- JiuwenSwarm 的 Work、Code 和 Team 在请求级 `project` 传安装授权的空间。普通轮次在 `scene.project` 传业务项目键。它用于普通项目记忆的过滤、文档和长期摘要路由，画像仍按安装空间和用户读取。Work 空键表示无业务项目，读取无项目根摘要，不用安装空间名兜底读取项目文档。任务空间补充召回独立保留。Code 和 Team 要求非空目录名。Team 优先采用宿主绑定的群体项目。缺失时仅对允许补召的主 Agent 使用构造项目检索普通记忆，不增加群体读写权限。群体抽取只允许写入有成员资格的目标，未命中任何合法目标时可能成功返回空引用。若提供 `scene.coordinates.project`，必须与业务项目键一致，群体授权仍按可信成员关系检查。Local 场景 Hook 返回非 200 时记录操作和状态码，不记录提示词或响应正文。
+- 例如安装空间为 `default`、当前仓库为 `repo-a` 时，recall 传 `project=default` 与 `scene.project=repo-a`。capture 传 `project=default` 和 `scene_route` 摘要，服务从同一轮的待处理记录恢复场景。相同轮次改换业务项目或团队会返回 409，换项目需使用新轮次。绑定后任务进度仍从 `default` 召回，任务视图中的普通文档按 `repo-a` 检索。升级时先更新本机服务再更新 Provider，旧服务会拒绝两个项目键不同的场景。
 - **目标项目**按以下顺序确定，服务对结果做项目授权校验：
-  1. 宿主显式传入 `project`（JiuwenSwarm 的 Rail 已传项目 Scope）；
+  1. 宿主显式传入请求级 `project`；
   2. 未传时，若该安装在 `connect` 时**固定了唯一项目**，用它；
   3. 连接可用多个项目且未指定时，不猜测：返回"需要选择项目"，本轮不召回任务背景、不建待写记录。
   任务查找、待写记录与操作记录的键都包含项目：`{连接, 项目, 宿主会话, turn_id}`，同一会话 ID 在不同项目下互不影响。
@@ -317,6 +366,26 @@ Team 场景把一轮问答作为 `system_metadata.sources` 交给内核的 colle
 - 第三类单独提示：召回会把记忆内容带进宿主的模型请求。
 
 ### D10：MCP 桥补齐
+
+第三方 Agent 调用 `agent_memory_add` 写入原文，工具参数和响应结构保持不变。
+HTTP Portal 使用已认证安装的专用入口。Local 桥仅给无任务的普通写入附加内部请求标志，
+服务重新校验连接状态、安装令牌对应的主体、固定项目和宿主。标志不授予写权限。
+旧桥、普通 SDK、浏览器手写、任务及 Swarm 场景仍走原路径。
+
+两套个人文档模板为 `classifier.agent_direct` 显式绑定服务的具名模型。
+鉴权通过后，服务将主动写入的原文分片发送到配置的模型端点，在同一次请求中
+判定文档类别、认知层级与主题。分类发生在持久化脱敏之前，数据去向见 D9。
+每批最多 10 个分片，所有批次共享 15 秒模型等待预算，分类器每批只尝试一次。
+请求向模型传递剩余超时，写入方同时按截止时间停止等待。即使模型忽略超时，
+后台线程也只接收分类消息并返回响应，不能修改记忆单元。迟到的结果直接丢弃。
+每个进程最多同时执行 8 个此类请求，超时后仍在运行的请求直到退出才释放名额。
+名额用尽时立即降级，不排队。该预算不包含其他写入步骤，如索引和落盘。
+
+年龄、稳定偏好等属于 `user_profile`，短期事件属于 `daily_memory`，项目事实不能进入画像。
+判为凭据的内容归入 `long_term_memory` 并标记隔离，忽略模型生成的标签。
+缺少专用配置或局部开关未开启时跳过分类请求。模型回显、请求失败或缺失有效分类时
+同样保留原文，按长期事实写入。模型不能指定正文、作者、项目或文件路径。
+主动写入不经过会话抽取，避免改写原文或因抽取为空丢失信息。
 
 - `continuity/mcp.py` 按安装配置选择目标。由 HTTP Portal 写入的配置带有明确的 HTTP 地址和凭据目录。由常驻服务写入的配置带有服务数据目录和安装 ID，桥接器据此发现该服务。独立配置的 `AGENT_MEMORY_URL` 仍用于已有远程模式。
 - MCP 按连接模式生成工具清单。常驻服务模式在接续工具之外提供 `add` 和 `search`，HTTP Portal 模式只提供当前实例的 `add` 和 `search`，显式远程模式沿用原有工具。HTTP 客户端保留 409 回执中的 `operation_id`、`status`、`refs` 和 `retry_action`。
@@ -496,6 +565,13 @@ WorkBuddy 的社区版与企业版按 edition 分开识别、接入和断开。�
 
 ### D15：宿主记忆同步
 
+- CLI 实际同步、`sync recheck` 和定时同步写入使用 120 秒 HTTP 请求等待时间；
+  预览、状态查询仍使用 10 秒默认值。同步可能串行执行多次抽取与写入，
+  单独延长长请求等待可减少过早超时，不扩大只读查询等待或写锁等待。
+- 请求超时只表示客户端结束等待，服务端可能继续执行，不能据此认定未写入或自动重发。
+  应先用 `sync status` 查看账本状态，必要时用 `sync recheck` 核对回执。
+  120 秒仍不能保证任意批量都完成；后台任务提交与进度查询留待后续改造。
+
 指定宿主目录后，把宿主自己保存的记忆导入 agent memory；可反复执行，在崩溃和并发下结果一致。
 
 **用法**
@@ -523,6 +599,8 @@ jiuwen-memory sync revoke <宿主> [--install ID]
 
 - 固定顺序：**展示来源范围、数据类型、目标空间及可见人群 → 用户授权读取 → 本地 dry-run → 用户确认写入**。dry-run 在授权之后，因为它本身就要读文件。
 - **dry-run 只做本地工作**：读取、过滤、与账本比对，报告将新增、更新、替换、跳过、可判删的条数；**不调用 Embedder 或 LLM，不写入**。
+  - CLI 预览使用只读账本，不创建持久账本、不竞争安装或空间写锁，允许在其他同步进行时查看预计变化。实际执行仍在锁内复核来源和授权。
+  - 不采用延长写锁等待来解决预览冲突：预览不需要写入互斥，等待会将只读操作拖入长时间同步。实际写入、恢复、人工处理、镜像写入/删除及撤销清理的锁忙返回 HTTP 409，并保留冻结计划供稍后重试；锁等待仍保持快速失败。
 - 授权展示特别标出 `profile` 类（如 `USER.md`）含个人信息，写入共享空间后，可见人群里的成员都能召回；用户可在 `--types` 中去掉 `profile`，或用 `--project` 改为只有本人安装可见的空间。
 - **授权边界在打开文件之前落实**：读取器不能自己打开文件，只能通过服务交给它的**受限访问接口**枚举目录、打开文件。该接口在打开前解析真实路径，必须位于授权的来源根之内（符号链接跳出即拒绝），并按文件归属的数据类型核对授权；不满足就不打开，记入跳过清单。接口同时记录实际打开过的文件，供报告与验收核对。
 - **扩大目录、加入会话、更换目标空间都要重新授权**（授权版本加一）；定期同步只在当前授权范围内执行，不能自行扩大。
@@ -568,11 +646,31 @@ jiuwen-memory sync revoke <宿主> [--install ID]
 
 | 类型 | 来源举例 | 默认授权 | 写入方式 |
 |---|---|---|---|
-| `profile` 用户画像 | Hermes / WorkBuddy 的 `USER.md` | 包含，授权时单独提示含个人信息 | 写为用户画像类记忆 |
-| `fact` 长期事实与经验 | Hermes `MEMORY.md` 各条目、Codex `stage1_outputs.raw_memory`、`~/.codex/memories/` 与 `memories_v2/memory_summary.md` | 包含 | 已是整理过的事实，直接写入，不调用模型抽取 |
+| `profile` 用户画像 | Hermes / WorkBuddy 的 `USER.md`、WorkBuddy 画像缓存的可见正文 | 包含，授权时单独提示含个人信息 | 按画像条目直接写入 |
+| `fact` 长期事实与经验 | Hermes 和 WorkBuddy 的 `MEMORY.md` 各条目、Codex `stage1_outputs.raw_memory`、`~/.codex/memories/` 与 `memories_v2/memory_summary.md` | 包含 | 已是整理过的事实，直接写入，不调用模型抽取 |
 | `daily_log` 每日日志 | WorkBuddy `.workbuddy/memory/<日期>.md` | 包含 | 写为日志类记忆，保留日期 |
-| 角色与行为设定 | WorkBuddy `SOUL.md` / `IDENTITY.md`、各宿主的 `AGENTS.md` | **不提供此类型** | 是给该宿主的指令，导入会影响其他 Agent |
+| 角色与行为设定 | WorkBuddy `SOUL.md` / `IDENTITY.md` / `BOOTSTRAP.md`、各宿主的 `AGENTS.md` | **不提供此类型** | 是给该宿主的指令，导入会影响其他 Agent |
 | `session_turn` 会话历史 | Codex rollout、DSH 会话、Hermes `state.db` | 不包含，需显式加入 | 经抽取写入，一条来源可能产生多条记忆；只取用户与助手可见文本，过滤规则同 D9 |
+
+授权同步和 Hermes 镜像使用读取器确定的类型。个人文档模式对每个原文分片执行下表，
+跳过分类模型。确定性归类沿用普通分类器的默认重要度配置。来源标签和同步回执字段
+只用于展示与对账。
+
+| 读取类型 | 文档类别 | 认知层级 | 文档路径 |
+|---|---|---|---|
+| `profile` | `user_profile` | semantic | `USER.md` |
+| `fact` | `long_term_memory` | semantic，已有 procedural 保留 | `memory/[项目/]MEMORY.md` |
+| `daily_log` | `daily_memory` | episodic | `memory/[项目/]daily_memory/YYYY-MM-DD.md` |
+
+日志优先采用读取器解析的合法来源日。缺少合法来源日时使用写入日，不虚构消息时间。
+正文中的事件时间独立保留。来源摘要描述整条来源，账本按实际输出分别记录初始摘要，
+回执恢复时保留所有分片的 ID。规则只用于新写入，不扫描或重分类已写入的记录。
+
+保留原授权范围可维持重导、预览和删除的定位。普通第三方 Hook 继续从共享项目查询中
+排除画像，另在同一召回时限内补查当前作者写在纯项目 Scope 的非凭据画像。
+候选按完整 Scope、作者和类别过滤，检索后按原 Scope 复核个人归属和读取权限，
+再与普通结果去重、排序并按 `top_k` 和 16 KiB 限制裁剪。超时或无权时保留普通结果。
+用户已授权的共享空间主动检索权限不变。
 
 - DSH 没有内置长期记忆，只能导入会话历史。v4 会话可能由连续追加的多个 zstd 帧组成，读取器跨帧解压并适配桌面版的 `data` 事件和旧版的 `payload` 事件。只读取真实用户发言与助手可见文本。未知格式、压缩帧未写完整或解压后超过 16 MiB 时，跳过对应文件并将扫描范围标为未完整。
 - Hermes 只读打开所选 profile 的 `state.db`，按 `session_id` 分组，兼容 `timestamp` 和 `created_at`。轮次以该数据库内首条用户消息的行 ID 定位，追加助手答复仍属于同一轮。读取可见的问答正文，略过工具事件、旁听输入和压缩摘要。无法识别的数据库结构记为未完整扫描。
@@ -693,7 +791,7 @@ jiuwen-memory sync revoke <宿主> [--install ID]
 jiuwen-memory init                       # 初始化完成后询问是否授权扫描与接入（默认"是"）
 jiuwen-memory scan [--add-dir <目录>...] [--remove-dir <目录>...] [--depth N] [--dry-run]
 jiuwen-memory scan status
-jiuwen-memory scan include <实例>        # 把"已忽略"的实例恢复为可自动接入
+jiuwen-memory scan include <实例>        # 把"已忽略"或"已断开"的实例恢复为可自动接入
 jiuwen-memory scan auto-connect on|off
 jiuwen-memory scan revoke
 ```
@@ -713,10 +811,10 @@ jiuwen-memory scan revoke
 **2. 触发与默认行为**
 
 - **安装后询问**：`init` 在交互终端完成后询问是否授权扫描与接入，展示将查看的用户目录、Windows 安装登记和产品清单（如适用）、发现后会自动接入、以后新出现的实例也会自动接入，默认"是"。非交互环境不扫描，只输出提示命令：无人确认不能当作同意。
-- **首次扫描**：结果一次性列出每个实例的宿主、实例（profile、版本、作用域）、命中的特征路径、接入将修改的配置文件、hook 默认值与可导入类型；用户可取消勾选个别实例，确认后批量接入。接入按 D14 的默认值：MCP 全部开启，hook 只有配置级且已核实的宿主默认开启，需要安装代码插件的 hook 不随扫描开启。
+- **首次扫描**：结果一次性列出每个实例的宿主、实例（profile、版本、作用域）、连接状态、命中的特征路径、hook 默认值与可导入类型；用户可跳过个别实例，确认后批量接入。接入按 D14 的默认值：MCP 全部开启，hook 只有配置级且已核实的宿主默认开启，需要安装代码插件的 hook 不随扫描开启。
 - **逐个同步授权**：每个实例接入后进入 D15 第 1 节的同步授权确认（来源根、数据类型、目标空间及可见人群、`profile` 个人信息提示、出站清单），可逐个跳过；确认后先 dry-run，再确认写入。会话类（`session_turn`）默认不勾选，与 D15 一致。
 - **之后自动接入**：服务启动时和此后每 24 小时在相同授权范围内重新扫描一次。`auto_connect` 默认开启，随首次扫描授权一起确认；新出现的实例按上面的默认值自动接入，并在 `status` 中报告。自动接入**不**自动开启同步授权：该安装记为"待授权同步"，在 `status`、下一次交互式 CLI 命令与 MCP 工具说明中提示用户确认。
-- **用户意愿优先**：用户断开或在扫描时取消勾选的实例记入「已忽略」。后续扫描继续跳过它。`scan include` 可恢复其自动接入资格，Portal 的「重新接入」可显式恢复并接入所选实例。页面交互见 [F01 个人记忆 Portal](../entry/F01-personal-memory-portal.md)。
+- **用户意愿优先**：前台扫描保留已接入、未接入、主动断开和自动接入需人工处理的实例。交互中跳过只影响本轮，不写 `dismissed`；断开或连续自动接入失败会限制后台自动接入。`scan include` 可恢复自动接入资格；显式 `connect`、前台扫描对受限实例的手动确认和 Portal 的「重新接入」会显式恢复并接入所选实例，失败或取消保留原记录。显式接入只清除接入前已有的忽略状态；同一次显式接入在入口采集一次忽略快照并向下复用（CLI 由 `connect` 入口采集，Portal 复用扫描侧快照，后台接入不采集），接入期间新产生的忽略状态保留并撤销本次连接，后台扫描不恢复。扫描状态恢复或运行状态保存失败不回滚已完成的宿主接入，按部分失败报告，并分别以忽略恢复失败、运行状态保存失败提示对应恢复方式。页面交互见 [F01 个人记忆 Portal](../entry/F01-personal-memory-portal.md)。扫描输出把展示集合与接入集合分离：遍历全部探测结果，保留 `found` 作为探测状态，并为每个实例额外输出 `connection`（`eligible` / `connected` / `ignored` / `manual` / `disconnected` / `unavailable`）与 `action`；只有 `candidates` 返回的候选进入自动接入与确认。已忽略、已断开或需手动处理的实例仍会展示，但不会因重新出现在列表里而自动接入；已接入的实例显示为 `connected`，不重复接入；非 `found` 结果也继续展示。汇总按探测总数、候选数与仅展示数报告。恢复提示携带实际 `--home` 并按平台引用 key 与路径：POSIX 使用 shell 引用，Windows 明确面向 PowerShell 并按单引号字面量引用。`scan include` 除已忽略/需手动处理外，也接受按与扫描相同的 covered-instance 匹配语义核验到唯一真实 disconnected 安装记录的 key（不要求先写入 `dismissed`），未知 key 与歧义匹配均拒绝；旧记录无法唯一匹配时提示人工确认多个匹配安装，不把完整扫描当作隐式恢复步骤；普通扫描不把歧义断开自动写成已忽略，已写入的 dismissed 也仍需人工确认。展示状态与候选选择读同一份分类快照，接入执行阶段仍逐个实时复查授权与安装记录。
 - **后台扫描与 Portal 使用相同的宿主目录。** 前台扫描将已指定的目录以 `JIUWEN_*_HOME` 为键写入 `scan.json` 的 `host_homes`。`jiuwen-memory portal` 向工作进程传递打开管理链接时指定的目录。Codex、DSH、Hermes 和 WorkBuddy 社区版分别接受 `CODEX_HOME`、`DSH_HOME`、`HERMES_HOME` 和 `WORKBUDDY_CONFIG_DIR`。同时设置时优先使用对应的 `JIUWEN_*_HOME`。后台子进程仅在当前环境未指定目录时使用授权单的值。`--dry-run` 只列出结果。
 - `scan revoke` 撤销持久扫描授权并停止定期扫描和自动接入。Portal 仍可由用户发起单次扫描或逐个接入。已有安装与同步授权分别用 `disconnect`、`sync revoke` 处理。
 
@@ -734,7 +832,7 @@ jiuwen-memory scan revoke
 | Codex | `JIUWEN_CODEX_HOME` > `CODEX_HOME` > `~/.codex` | 单实例 | 长期记忆、会话 | 待实测（自带记忆默认关闭，开关位于 `config.toml`） |
 | DSH | `JIUWEN_DSH_HOME` > `DSH_HOME` > `~/.dsh`，以及 `desktop`、`web` 中实际存在的 profile；Windows 首次启动前 desktop 可由有效安装证据形成候选 | 每个 profile 一个实例；首次启动候选对应 desktop | 会话（无内置长期记忆） | 不涉及 |
 | Hermes | `JIUWEN_HERMES_HOME` > `HERMES_HOME` > Windows `%LOCALAPPDATA%\hermes` > `~/.hermes`，以及 `profiles/<名>/` | 每个 profile 一个实例 | `MEMORY.md`、`USER.md`；发现对应 `state.db` 后可选会话 | 待实测（内置记忆配置项） |
-| WorkBuddy | 社区版 `JIUWEN_WORKBUDDY_HOME` > `WORKBUDDY_CONFIG_DIR` > `~/.workbuddy`；企业版 `JIUWEN_CODEBUDDY_HOME` > `~/.codebuddy`。项目日志位于用户追加目录下的 `.workbuddy/memory/` 或 `.codebuddy/memory/` | 每个 edition 一个用户级实例；显式项目级接入按 edition + project root 独立识别 | `USER.md` 等长期记忆、项目每日日志；会话不支持 | 待实测（能否单独关闭未知） |
+| WorkBuddy | 社区版 `JIUWEN_WORKBUDDY_HOME` > `WORKBUDDY_CONFIG_DIR` > `~/.workbuddy`；企业版 `JIUWEN_CODEBUDDY_HOME` > `~/.codebuddy`。项目记忆位于工作区的 `.workbuddy/memory/` 或 `.codebuddy/memory/` | 每个 edition 一个用户级实例；显式项目级接入按 edition + project root 独立识别 | `MEMORY.md` 长期事实、`USER.md` 与画像缓存、记忆日志；会话不支持 | 待实测（能否单独关闭未知） |
 
 - 每家的特征文件声明在宿主注册表中，以选定版本的实测结果定稿。只有目录且没有受支持的安装证据时标为"疑似"：列出供用户判断，不自动接入。
 - **Hermes 根实例**：探测到的 `profile=default` 是根实例，接入时写根 `config.yaml`（`profiles/default/config.yaml` 不是它的配置），避免默认实例与命名 profile 的配置目录混用。
@@ -822,7 +920,7 @@ JiuwenSwarm 启用本机模式时经 `init`、`connect` 完成装配，并使用
 | 所有宿主默认开启 hook | DSH、Hermes 需安装代码插件，Hermes 还会替换用户现有的记忆插件；WorkBuddy 事件未核实。只对配置级且已核实的 Codex 默认开启，见 D14 |
 | 所有宿主只用插件接入 | 每家插件接口不同且随版本变化，维护成本高；MCP 一套接法覆盖所有宿主，见 D14 |
 | 扫描宿主私有会话日志作为默认采集 | 格式私有易变，权限、轮转、重复采集成本高（调研 3.5）；改为显式授权后的只读同步，会话历史默认不导入，见 D15 |
-| 同步时导入宿主的角色与行为设定文件 | `SOUL.md`、`IDENTITY.md`、`AGENTS.md` 是给该宿主的指令，导入后会被其他 Agent 召回并当作事实或指令 |
+| 同步时导入宿主的角色与行为设定文件 | `SOUL.md`、`IDENTITY.md`、`BOOTSTRAP.md`、`AGENTS.md` 是给该宿主的指令，导入后会被其他 Agent 召回并当作事实或指令 |
 | 源端删除即同步删除本端记忆 | 宿主可能因容量上限或整理而删除条目，自动删除会丢失仍有价值的记忆；默认只报告，`--mirror-deletes` 显式开启 |
 | 按"本次没读到"判定源端已删除 | `--since`、`--limit`、读取失败、未知格式、中断、目录暂时不可访问都会让条目缺席，可能误删整个来源；只有完整扫描成功的范围才判删，见 D15 |
 | 只按宿主名选择安装 | 同一宿主可能有多个 profile、版本或作用域，按名取第一条会选错凭据与配置；多实例时必须显式指定，见 D14 |
@@ -880,7 +978,7 @@ JiuwenSwarm 启用本机模式时经 `init`、`connect` 完成装配，并使用
 | 扫描时读取用户配置或会话内容判别宿主 | 发现客户端只需要配置路径或已知产品的安装信息。读取记忆内容属于同步授权，见 D16 |
 | 发现后自动开启同步 | 宿主记忆含个人画像，写入共享空间后成员都能召回；自动接入后仍须逐个确认同步授权，见 D16 |
 | 非交互环境默认同意扫描 | 无人确认不能当作授权；非交互只输出提示命令，见 D16 |
-| 重新扫描时接回用户断开的实例 | 违背用户意愿；断开或取消勾选的实例记入已忽略，见 D16 |
+| 重新扫描时自动接回用户断开的实例 | 违背用户意愿；断开实例仍被自动接入过滤，前台明确确认才可重连，见 D16 |
 | WorkBuddy 每个项目新建项目作用域安装 | 要往代码仓库写 `.mcp.json`，可能被提交；项目日志改为用户级安装的来源根，见 D16 |
 | 默认关闭宿主自带记忆 | 三家宿主默认只有 MCP，模型不调用工具时会什么都记不住；服务不在线时宿主失去本地兜底；后台自动接入时用户难以察觉。改为满足条件时由用户手动选择接管，见 D16 |
 | 按文本相似度识别回流并去重 | 无法区分改写的回流与用户真实的新记忆，误判会吞掉新记忆；只对标记块与正文完全相同的回流处理，见 D16 |
@@ -911,7 +1009,7 @@ D16（授权后扫描本机 Agent 并自动接入）当前实现：
 |---|---|---|
 | 扫描授权、用户目录遍历与 Windows 安装识别 | `local/scan.py`（`ScanGrant`/`scan.json`、`scan_grant_lock`、`PathView`、`ProbeResult`、`probe_all`）及 `hosts/windows_desktop.py` | `test_scan.py`、`hosts/test_windows_desktop.py` |
 | 四家识别 | `local/hosts/registry.py` 的 `_probe_codex`/`_probe_dsh`/`_probe_hermes`/`_probe_workbuddy`；Hermes 来源为各实例自己的 `memories/` 和 `state.db` 文件，DSH 会话只归第一个 profile，WorkBuddy 项目日志只挂一个用户级实例；`detect_workbuddy(edition=...)` 按版本识别 | `test_scan.py`、`sync/test_reader_scan.py`、`hosts/test_workbuddy.py` |
-| 批量接入与命令 | `scan.py` 的 `candidates`/`connect_results`/`dismiss_instance`/`include_instance`/`resolve_pending_sync`；`cli.py` 的 `scan run|status|include|auto-connect|revoke`、`init` 询问、待授权同步提示；`disconnect` 记入已忽略并移出待授权同步 | `test_scan_connect.py`、`test_local_cli.py` |
+| 批量接入与命令 | `scan.py` 的 `classify_results`/`classify_and_select`/`candidates`/`connect_results`/`dismiss_instance`/`include_instance`/`restore_after_connect`/`resolve_pending_sync`；`cli.py` 的 `scan run|status|include|auto-connect|revoke`、`init` 询问、待授权同步提示；显式接入成功后恢复对应实例，`disconnect` 记入已忽略并移出待授权同步 | `test_scan_connect.py`、`test_local_cli.py` |
 | 定期扫描 | 常驻服务调度 `jiuwen-memory scan run --background`。独立 HTTP Portal 调度绑定当前实例的接入工作进程。两者共用 `scan.py` 的周期判定，各自记录 `data/scan.last` | `test_scan_scheduler.py`、`test_portal_connections.py` |
 | 注入标记与回流 | `capture_filter.py`（`CONTEXT_OPEN/CLOSE`、`strip_context_blocks`）、三家适配器包裹并中和标记、`sync/engine.py` 入账前剥除、镜像纯标记内容返回 `ignored` | `test_capture_filter.py`、`sync/test_scan_engine.py`、适配器测试、`test_sync_endpoints.py` |
 | 由 agent memory 接管 | `hosts/__init__.py` 的 `TakeoverWriter` 与能力列 `takeover`；`install.py` 的 `set_takeover` 与断开、关闭 hook、重连关闭 hook 时恢复；`cli.py` 的 `takeover on|off|status` | `test_takeover.py` |
@@ -945,6 +1043,11 @@ D15 当前实现与设计核对结果：
 - DSH Hook 写入调用 `dsh plugin --profile … add/list` 并以宿主列表判定连接完成；MCP 与 Skill 不依赖该命令。CI 无 DSH 宿主，固定 profile 集合的真机载荷实测仍未执行。
 
 ## 验证
+
+原文分类回归见 `tests/integration/jiuwen_memory_entry/local/test_document_classification.py`
+及 `tests/unit/construction/test_classifier.py`。覆盖两套模板、Markdown 和影子索引、
+多来源导入、重复执行、回执恢复、模型异常、来源伪造和同空间多主体 Hook。
+自动化以固定模型回复验证装配、分类处理和落盘。在线模型语义质量需用实际部署验证。
 
 实现时按下列项验收；当前均未执行。
 
@@ -1071,11 +1174,17 @@ D15 当前实现与设计核对结果：
 - 多输出：一条会话来源抽取出多条记忆时，账本记下全部输出；该来源内容变化后，旧输出全部被替换。
 - 崩溃（本版默认后端）：一条会话来源写出部分产物后 kill 服务，重启后已有产物保留、该来源状态为 `unconfirmed`、模型抽取调用次数不增加；一条会产生多个单元的确定性直写来源（如 `USER.md` 的多个条目）部分写入后 kill，产物满足统一删除条件时清理后整批重写，结果与一次写入相同；替换时新输出已提交、旧输出未删完即 kill，重启后继续删除旧输出，不重写新输出；部分写入的单元被人工编辑过时置为未确认、不删除；存储不支持精确元数据查询时置为未确认且不重写。
 - 并发：手动同步、定期同步与 Hermes 镜像同时处理同一来源，最终每条来源只有一组输出。
+- 同步预览并发：分别占用安装锁和空间锁时，预览仍成功且不产生持久账本或记忆写入；实际同步、恢复与人工处理返回 409。释放锁后原计划可以重新校验并执行，重复预览不产生重复写入；来源变化仍拒绝旧计划。镜像新增与删除分别验证安装锁、空间锁占用时返回 409 且保留 `conflict: true`；撤销清理验证空间锁占用时返回 409。失败不改变已有记忆，释放锁后可重新执行。
 - Hermes 镜像：同一条 `MEMORY.md` / `USER.md` 条目先经 `on_memory_write` 镜像、再经文件扫描读到，账本只有一条记录、只写入一次。
 - USER 旧账本迁移：升级前只同步过整份 `USER.md`（`:file` 来源行）的安装，首次全量扫描出现按条目的新项时，旧 `:file` 行按替换处理，旧引用进入待清理并按统一删除条件清理，不依赖 `--mirror-deletes`；旧行不会阻塞判删或与新条目长期并存。
 - 判删：`--mirror-deletes` 下，`--since` / `--limit`、文件读取失败、未知格式、中断、来源根暂时不可访问，均不删除任何记忆；完整扫描后缺席超过一半时要求确认；导入后被人工编辑过的输出不被删除也不被替换。
 - SQLite 读取：宿主持有写事务时，读取器在 2 秒内返回一致快照或报告该范围跳过，不阻塞宿主。
-- 每家读取器用实测样例覆盖：Hermes `MEMORY.md` / `USER.md` 与 profile 目录；WorkBuddy `USER.md` 与每日日志，且 `SOUL.md`、`IDENTITY.md` 不被导入；Codex `memories_1.sqlite` 与 rollout；DSH v4 会话可读、未知版本跳过并报告。
+- 每家读取器用实测样例覆盖：Hermes `MEMORY.md` / `USER.md` 与 profile 目录；WorkBuddy `MEMORY.md`、`USER.md`、画像缓存与每日日志，且 `SOUL.md`、`IDENTITY.md` 不被导入；Codex `memories_1.sqlite` 与 rollout；DSH v4 会话可读、未知版本跳过并报告。
+- WorkBuddy 社区版 5.11.3 的用户文件可位于安装数据目录的 `user-<ID>-personal/` 下。单账号按文件优先读取该目录，缺失时兼容旧版根目录文件。保留包含账号目录的相对路径作为逻辑集合，缓存仅匹配相同 ID。不能从多个个人目录的时间戳推断登录身份，因此遇到多个个人目录时跳过账号数据并报告扫描不完整。项目数据仍需单独授权项目目录。
+- 固定个人 HTTP Portal 与绑定目标安装的本机 Operator Portal 共用 WorkBuddy 来源探测，后者在独立进程中使用已保存的宿主目录。保留扫描授权中已有的项目。社区版使用默认用户目录时，额外在条目预算内列举 `~/WorkBuddy` 的直接子目录。服务端还可用 `JIUWEN_WORKBUDDY_PROJECTS` 指定社区版工作区绝对路径，按 `os.pathsep` 分隔。仅提供有普通 `.workbuddy/memory` 目录的候选，跳过链接和联接点。此发现过程不读取记忆正文，也不向自动接入追加目录。通过服务端候选 ID 选择来源，避免由浏览器指定任意本机路径。
+- 验证覆盖先导入用户目录 6 条，再勾选项目新增 1 条长期事实和 1 条日期日志，回读共 8 条。未选项目不参与导入，重复预览新增 0 条。项目位于用户目录下时，以项目记忆目录作为来源根，用户目录递归扫描跳过嵌套项目。仅选项目与同时选择用户和项目之间切换，未改动的项目条目不重复导入。
+- 单一个人目录中的 `USER.md` 仅在整份正文摘要与同一安装、授权、来源根和目标空间下的旧整文件记录一致时，才可接续旧画像。按旧版口径在过滤模板及拆分前比对，不凭目录数量推断账号归属。完整扫描且所有新条目处理成功后才释放旧引用，后续清理仍受统一删除条件约束。无法确认时保留旧记录。
+- WorkBuddy 的画像缓存同时包含可见正文和原始账户数据。按文件名区分画像授权，在 Markdown 切分和计算摘要前仅提取 `Memory Block` 正文，避免把更新时间、版本号和 JSON 备份写成记忆。空画像、空白模板不产生新条目，仅刷新缓存时间或版本不应触发重导。旧版导入的缓存碎片不做批量清理，手动导入继续保留缺席来源。
 - 导入的记忆带 `source_app`、来源根与稳定条目标识，其他已连接 Agent 可在目标空间召回；原作者只作为声称作者保存。
 - 单条写入失败不影响其他条目；只有确认未产生写入的失败在下次同步自动重试，结果未知的失败进入恢复规则或 `unconfirmed`，不自动重写。
 - 复用既有单元：先经 MCP 手工写入一条记忆，再导入相同内容（内核去重复用了该单元），之后撤销导入并选择删除，原记忆仍可读；`--mirror-deletes` 判删、替换清理与崩溃恢复对它同样只解除关联。
@@ -1099,6 +1208,10 @@ D15 当前实现与设计核对结果：
 
 **本机 Agent 扫描与自动接入（D16）**
 
+DSH 接入按配置根和具体 profile（`desktop`/`web`）归属。CLI `connect dsh` 省略 `--profile` 或传 `default` 时枚举当前可接入 profile，逐个走与 Portal 单卡相同的安装流程；不再创建覆盖多个 profile 的共享 `default` 记录。已有单个具体 profile 的有效接入时，显式重跑继续复用原安装 ID 和令牌执行幂等配置验证与缺失修复，不跳过 `merge + verify`；显式参数变化不应用，用户修改或归属不明的条目报冲突而不覆盖。旧共享 `default` 记录不再作为具体 profile 的有效归属或修复目标：仍处于 connected/installing 且占用 profile 时报告冲突，由用户显式断开旧 ID 后再分别接入；entries 为空的 clean disconnected 记录只保留为惰性历史，不参与占用、重连或 ID 复用，也不自动删除或改写。已有扫描授权中的 DSH 实例键按同一规范化规则比较和更新，不批量改写历史安装记录和探测快照。CLI 前台扫描列出已接入、已断开、残留和冲突状态，后台扫描跳过冲突且不将其累计为自动安装失败。Portal 对同一规范化实例只生成一张卡片；重叠占用、未清理条目或多条断开历史不给单卡接入、断开或导入目标，仅显示涉及安装 ID 供核对。
+
+MCP 写入沿用 DSH 根目录文件锁，在锁内读取补丁并检查 flat、`insert` 两种形态的同名 `jiuwen-memory` 项。只允许空位或可确认属于本次安装的单条项；其他安装、归属不明或重复项在修改文件前报宿主配置冲突。跨服务争用中的失败方可以按既有安装流程留下未完成记录，但不得形成第二条已连接安装。工具只保证共用该锁路径的写入器，不覆盖旧版本并行写入和外部编辑器。
+
 - 安装后询问：交互终端执行 `init`，完成后出现扫描授权询问，默认"是"；非交互环境执行 `init` 不扫描，只输出提示命令。
 - 扫描保持客户端配置原状。首次启动前的回归覆盖升级、缺少版本号、安装项标识变更和不同 Windows 注册表视图。安装程序已移除或 WorkBuddy 清单指向其他版别时，该安装不能作为对应桌面客户端的识别依据。
 - 2026-12-02 在 Windows 的空用户配置目录中，经 Portal 扫描并逐个接入。DSH 桌面版 0.2.2-rc.5 的 profile 初始化保留了预写补丁，随后桌面宿主请求并收到 `agent_memory_search` 与 `agent_memory_add`。WorkBuddy 社区版 5.11.3 的内置运行时使用桌面启动环境，从用户目录读取 `mcp.json` 并列出了相同的工具。两次验收均采用无窗口方式。
@@ -1107,7 +1220,7 @@ D15 当前实现与设计核对结果：
 - hook 默认值：扫描接入后只有 Codex 的 hook 开启，DSH、Hermes 不安装代码插件。
 - 同步不自动开启：自动接入后各安装均为"待授权同步"，在用户确认前不读取任何记忆文件；确认后先 dry-run 再写入。
 - 新实例自动接入：新建一个 Hermes profile，下一次周期扫描后自动接入并在 `status` 中报告；`auto-connect off` 后不再自动接入，只列出。
-- 尊重断开：`disconnect` 一个实例后周期扫描不再接回，通过 `scan include` 或在 Portal 选择「重新接入」后可恢复；断开与后台扫描同时发生时，实例最终保持断开。
+- 尊重断开：`disconnect` 一个实例后周期扫描不再接回，通过 `scan include`、对同一实例显式 `connect` 成功或在 Portal 选择「重新接入」后可恢复；接入只清理接入前遗留的忽略状态，接入期间新产生的忽略状态保留并撤销本次连接；断开与后台扫描同时发生时，实例最终保持断开。
 - 扫描边界：用户追加的目录中有跳出该目录的符号链接、`node_modules`、超过深度上限的层级，均不被进入，报告"未扫完"；macOS 上追加"文稿"目录且系统拒绝访问时报告跳过。
 - 回流不导入：hook 召回注入的标记块被宿主原样写进其自带记忆文件后，再次同步不新增单元；去掉标记、正文与空间中他人创建的单元完全相同的条目只登记引用，不新写，撤销同步并选择删除时该单元保留。
 - 自带记忆提示：未选择接管时，agent memory 不修改宿主的自带记忆设置。

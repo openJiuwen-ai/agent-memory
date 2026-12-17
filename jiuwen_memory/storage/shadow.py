@@ -15,7 +15,10 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from collections.abc import Callable
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from typing import Never
 
 from jiuwen_memory.common.errors import UnsupportedStorageCapabilityError
 from jiuwen_memory.common.factory.factory import Factory
@@ -35,6 +38,14 @@ class ShadowIndexProducer(Factory):
     """
 
     TOP_NAME = "shadow_index"
+
+
+@dataclass(frozen=True)
+class ProtectedDocument:
+    """Committed protected Markdown and its ordered shadow block identities."""
+
+    text: str
+    unit_ids: tuple[str, ...]
 
 
 class DocumentShadowIndex(BaseStore):
@@ -115,6 +126,30 @@ class DocumentShadowIndex(BaseStore):
         """
         return f"shadow-instance:{id(self)}"
 
+    @property
+    def supports_protected_documents(self) -> bool:
+        return False
+
+    def protected_document(self, path: str) -> ProtectedDocument | None:
+        raise NotImplementedError
+
+    def document_units(self, path: str) -> list[MemoryUnit]:
+        """Return authoritative rows for an offline or locked document conversion."""
+        raise NotImplementedError
+
+    def commit_protected_documents(
+        self,
+        changes: dict[str, tuple[ProtectedDocument | None, ProtectedDocument]],
+        inserted: list[MemoryUnit],
+        superseded: list[MemoryUnit],
+        publish: Callable[[], AbstractContextManager[None]],
+        *,
+        deleted: list[MemoryUnit] | None = None,
+        ordinary_updates: list[MemoryUnit] | None = None,
+    ) -> None:
+        """Publish file views and commit protected snapshots with their shadow rows."""
+        raise NotImplementedError
+
     @abstractmethod
     def insert_units(self, scope: Scope, units: list[MemoryUnit]) -> None:
         """存全量 ``MemoryUnit``（``memory_codec.dumps`` 序列化为 ``unit_json``），
@@ -127,8 +162,10 @@ class DocumentShadowIndex(BaseStore):
     ) -> list[MemoryUnit]:
         """按 ``unit_id`` 点查全量 ``MemoryUnit``（从 ``unit_json`` 列反序列化）。缺失 id 省略。
 
-        ``relax_session=True`` 放 session 段等值（仅检索物化侧），与
-        ``search_fulltext``/``search_vector`` 的召回放宽口径对齐，加载跨 session 命中的 unit。
+        ``relax_session=True`` 仅检索物化侧使用，与 ``search_fulltext``/``search_vector``
+        共用召回 Scope 口径（默认 ``org``/``space``/``user``/``agent`` 四段严格等值、
+        仅放宽 ``session``；仅非空 ``space`` 且 ``KERNEL_COORD_KEYS`` 全空的纯空间 Scope
+        按硬分区维放宽主体维），确保跨 session 或经 PEP 授权的纯空间召回命中的 unit 能正常回读。
         """
 
     @abstractmethod
@@ -184,7 +221,7 @@ class DocumentShadowIndex(BaseStore):
         """
 
     def list_md_filenames(self, scope: Scope) -> list[str]:
-        """Distinct ``md_filename`` values registered in the shadow index.
+        """Distinct paths with indexed units or unowned Markdown blocks.
 
         Startup reconcile needs the files the index believes in, including ones the
         user deleted while the watchdog was down. Same diagnostic exception as
@@ -192,19 +229,64 @@ class DocumentShadowIndex(BaseStore):
         ``scope`` is accepted for symmetry but does not narrow the result.
         Default: empty list (safe close for implementations without reconcile).
         """
+        _ = self
         return []
+
+    @property
+    def supports_unowned_blocks(self) -> bool:
+        """是否支持看门狗无主正文的持久化、枚举和历史迁移。"""
+        _ = self
+        return False
+
+    def _unowned_blocks_unavailable(self) -> Never:
+        if self.supports_unowned_blocks:
+            raise NotImplementedError(
+                f"{type(self).__name__} declares unowned block support but lacks this operation"
+            )
+        raise UnsupportedStorageCapabilityError(
+            f"{type(self).__name__} does not support unowned document blocks"
+        )
+
+    def unowned_hashes_by_md(self, scope: Scope, md_filename: str) -> set[str]:
+        """按文件返回未确认归属的正文摘要，仅供跨 Scope 对账。"""
+        return self._unowned_blocks_unavailable()
+
+    def update_unowned_hashes_by_md(
+        self, scope: Scope, md_filename: str, *, add: set[str], remove: set[str],
+    ) -> None:
+        """原子更新无主正文集合。无法持久化时不能把隔离报告为成功。"""
+        self._unowned_blocks_unavailable()
+
+    def quarantine_empty_watchdog_units(self) -> int:
+        """将存量空归属的普通看门狗记录转为无主摘要，返回移除的记忆条数。"""
+        return self._unowned_blocks_unavailable()
+
+    def pending_watchdog_paths(self) -> set[str]:
+        """读取上次对账失败的相对路径，根目录 . 表示全局失败。"""
+        return self._unowned_blocks_unavailable()
+
+    def set_pending_watchdog_paths(self, paths: set[str]) -> None:
+        """原子替换待恢复路径，避免重启后把未核验正文当作新增。"""
+        self._unowned_blocks_unavailable()
 
     @abstractmethod
     def latest_scope_by_md(self, scope: Scope, md_filename: str) -> Scope | None:
-        """按 ``md_filename`` 查该文件最新一条 unit 的 scope，无历史返 None。
+        """按 ``md_filename`` 查该文件最新一条 org 非空的 unit 的 scope。
 
         供看门狗建新 unit 时继承 scope（md 文件不编码 scope，按同文件最新归属近似）。
         不限 scope WHERE（对齐 ``list_units_by_md`` 的看门狗跨 scope 诊断例外）。
-        排序口径 rowid DESC（最近插入）；无历史返 None。
+        排序口径 rowid DESC（最近插入）；无有效历史返 None。
         """
 
+    def latest_project_by_md(self, scope: Scope, md_filename: str) -> str:
+        """返回同文件、同一完整 Scope 最近写入的项目名。无历史或未实现时返回空串。"""
+        _ = self
+        return ""
+
     @abstractmethod
-    def search_fulltext(self, scope: Scope, query: TextQuery) -> list[ScoredID]:
+    def search_fulltext(
+        self, scope: Scope, query: TextQuery, *, strict_scope: bool = False
+    ) -> list[ScoredID]:
         """FTS5 倒排检索，BM25 排序，返回 top-k ``(unit_id, score)``。
 
         单批按 ``project`` 过滤下推（路径甲：召回只看 project 过滤条件，不再按
@@ -212,15 +294,20 @@ class DocumentShadowIndex(BaseStore):
         里的 ``system_metadata.project`` 谓词，命中空串行（跨项目可见）+ 本项目行。
         ``category`` 维度不在召回 SQL 过滤；若需按类别收窄，上层应通过 ``query.filters``
         显式传 category 谓词（F08 §5 路径甲）。
+
+        ``strict_scope=True`` 供写入去重等严格隔离路径使用，按完整五维 Scope 精确等值过滤，
+        在 top-k 截断前排除其他 Scope 候选。
         """
 
     @abstractmethod
-    def search_vector(self, scope: Scope, query: VectorQuery) -> list[ScoredID]:
+    def search_vector(
+        self, scope: Scope, query: VectorQuery, *, strict_scope: bool = False
+    ) -> list[ScoredID]:
         """sqlite-vec KNN 检索，返回 top-k ``(unit_id, score)``。
 
         单批按 ``project`` 过滤下推（路径甲：与 :meth:`search_fulltext` 同口径，只看
         project 过滤条件，不再按 category 分批）。vec0 是 post-filter，project 隔离度
-        高时召回不足由实现侧过采样兜底。
+        高时召回不足由实现侧过采样兜底。``strict_scope=True`` 时按完整五维 Scope 精确过滤。
 
         降级协议：``vec_enabled`` 为 False 时返回空列表且不抛错——调用方应先查
         ``vec_enabled`` 区分「能力不可用」与「零召回」，而非仅凭空结果推断。
@@ -234,6 +321,16 @@ class DocumentShadowIndex(BaseStore):
         ``search_vector`` 返回空列表且不抛错。调用方应先查 ``vec_enabled`` 区分
         「能力不可用」与「零召回」。缺省 False（安全关闭），完整模式实现覆盖为 True。
         """
+        return False
+
+    @property
+    def supports_strict_scope(self) -> bool:
+        """是否支持 ``search_fulltext`` / ``search_vector`` 的 ``strict_scope=True`` 五维隔离。
+
+        缺省 False（安全关闭）：未显式声明支持该契约的旧实现会在装配期由去重组件拒绝，
+        避免运行期因 ``TypeError`` 被降级吞掉而导致写入去重静默失效。
+        """
+        _ = self
         return False
 
     def scopes(

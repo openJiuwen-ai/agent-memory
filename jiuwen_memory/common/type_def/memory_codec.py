@@ -49,6 +49,14 @@ logger = get_logger(__name__)
 _V = 4
 
 
+class MemoryCodecVersionError(ValueError):
+    """A MemoryUnit was written by a schema version that needs explicit migration.
+
+    This is deliberately not one of the "malformed record" errors: silently
+    skipping such a row would hide data that must be migrated.
+    """
+
+
 def _dt(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
@@ -273,7 +281,7 @@ def loads(raw: bytes) -> MemoryUnit | None:
         return None
     version = payload.get("_v", 1)  # 据此分流破坏性变更
     if version < 4:
-        raise ValueError(
+        raise MemoryCodecVersionError(
             "MemoryUnit codec version < 4 uses mixed metadata; run the explicit metadata "
             "migration before loading it"
         )

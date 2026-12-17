@@ -35,7 +35,7 @@ from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.fusion import FusionProducer
 
-from .._support import preload_backend, scope_segments, wrap_backend
+from .._support import preload_backend, scope_namespace_key, wrap_backend
 from ..base import StoreType
 from ..fusion import FusionStore
 from ..graph_impl.nano_graphrag_graph import _networkx_storage_cls, networkx_graph
@@ -199,7 +199,7 @@ class MilvusGraphFusionStore(FusionStore):
         if self._active_working_dir != working_dir:
             self._graphs.clear()
             self._active_working_dir = working_dir
-        ns = f"{self._prefix}-" + "_".join(scope_segments(scope))
+        ns = f"{self._prefix}-" + scope_namespace_key(scope)
         storage = self._graphs.get(ns)
         if storage is None:
             cls = _networkx_storage_cls()

@@ -43,6 +43,11 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.config.active import resolve_active_name
 from jiuwen_memory.config.config_source import ConfigSource
 from jiuwen_memory.storage.base import StoreType
+from jiuwen_memory.storage.capability import (
+    StoreCapability,
+    capabilities_of,
+    require_capability,
+)
 from jiuwen_memory.storage.domain_store import DomainStore
 from jiuwen_memory.storage.entity_store import EntityStore
 from jiuwen_memory.storage.fs import FSStore
@@ -72,7 +77,7 @@ from jiuwen_memory.storage.types import (
     VectorQuery,
     VectorRecord,
 )
-from jiuwen_memory.storage.vector import VectorStore
+from jiuwen_memory.storage.vector import VectorStore, resolve_search_batch
 
 T = TypeVar("T")
 
@@ -126,6 +131,10 @@ class ActiveRouter(Generic[T]):
             default=self._default_name,
         )
         return self._instances[name]
+
+    def instances(self) -> tuple[T, ...]:
+        """返回装配期预装的全部实例快照（供包装门面计算生命周期内稳定的能力交集）。"""
+        return tuple(self._instances.values())
 
 
 class RoutingEmbedder(Embedder):
@@ -276,17 +285,31 @@ class RoutingKVStore(KVStore):
         return self._active_store().scopes()
 
 
+_ROUTED_VECTOR_CAPABILITIES = frozenset({StoreCapability.BATCH_SEARCH})
+
+
 class RoutingVectorStore(VectorStore):
     """VectorStore 门面：每次 CRUD / search / recall 委托当前 ``vector_store.active``。"""
 
     def __init__(self, router: ActiveRouter[VectorStore]) -> None:
         self._router = router
+        # S09 §6：能力集合在实例生命周期内必须保持稳定，不随 active 切换动态增减。
+        # 取全部预装实例能力交集并与本门面已委托的能力白名单求交。
+        all_caps = [capabilities_of(inst) for inst in router.instances()]
+        self._stable_capabilities = (
+            frozenset.intersection(*all_caps) & _ROUTED_VECTOR_CAPABILITIES
+            if all_caps
+            else frozenset()
+        )
 
     def store_type(self) -> StoreType:
         return self._router.get().store_type()
 
     def health(self) -> None:
         self._router.get().health()
+
+    def capabilities(self) -> frozenset[StoreCapability]:
+        return self._stable_capabilities
 
     def insert(self, scope: Scope, records: list[VectorRecord]) -> None:
         self._router.get().insert(scope, records)
@@ -306,6 +329,14 @@ class RoutingVectorStore(VectorStore):
     def search(self, scope: Scope, query: VectorQuery) -> list[ScoredID]:
         return self._router.get().search(scope, query)
 
+    def search_batch(
+        self, scope: Scope, queries: list[VectorQuery]
+    ) -> list[list[ScoredID]]:
+        require_capability(self, StoreCapability.BATCH_SEARCH, role="routed vector")
+        target = self._router.get()
+        require_capability(target, StoreCapability.BATCH_SEARCH, role="routed vector")
+        return resolve_search_batch(target)(scope, queries)
+
     def recall(
         self,
         scope: Scope,
@@ -316,6 +347,9 @@ class RoutingVectorStore(VectorStore):
 
     def score_higher_is_better(self) -> bool:
         return self._router.get().score_higher_is_better()
+
+    def similarity_metric(self) -> str | None:
+        return self._router.get().similarity_metric()
 
 
 class RoutingFulltextStore(FulltextStore):
@@ -678,6 +712,16 @@ class RoutingDomainStore(DomainStore):
     ) -> list[MemoryUnit]:
         return self._active_domain().get(scope, unit_ids, access=access, **kwargs)
 
+    def get_for_recall(
+        self,
+        scope: Scope,
+        unit_ids: list[str],
+        *,
+        access: StorageAccessContext | None = None,
+        **kwargs: Any,
+    ) -> list[MemoryUnit]:
+        return self._active_domain().get_for_recall(scope, unit_ids, access=access, **kwargs)
+
     def requested_shards(self, extensions: dict[str, Any] | None) -> frozenset[str] | None:
         """委托 active 数据面解析分片选择（逻辑分片 F09 D11）。"""
         return self._active_domain().requested_shards(extensions)
@@ -787,10 +831,16 @@ class RoutingDomainStore(DomainStore):
         *,
         project: str = "",
         line_range: tuple[int, int] | None = None,
+        body_contains: str | None = None,
         access: StorageAccessContext | None = None,
+        team: str = "",
+        collective_path: str = "",
     ) -> list[MemoryUnit]:
         return self._active_domain().read_md_file(
-            scope, md_basename, project=project, line_range=line_range, access=access
+            scope, md_basename, project=project, line_range=line_range, access=access,
+            **({"body_contains": body_contains} if body_contains is not None else {}),
+            **({"team": team} if team else {}),
+            **({"collective_path": collective_path} if collective_path else {}),
         )
 
     def edit_md_file(
@@ -805,6 +855,24 @@ class RoutingDomainStore(DomainStore):
     ) -> list[MemoryUnit]:
         return self._active_domain().edit_md_file(
             scope, md_basename, old_text, new_text, project=project, access=access
+        )
+
+    def delete_md_file(
+        self,
+        scope: Scope,
+        md_basename: str,
+        old_text: str = "",
+        item_id: str = "",
+        *,
+        project: str = "",
+        access: StorageAccessContext | None = None,
+        team: str = "",
+        collective_path: str = "",
+        profile_scopes: list[Scope] | None = None,
+    ) -> list[str]:
+        return self._active_domain().delete_md_file(
+            scope, md_basename, old_text, item_id, project=project, team=team,
+            access=access, collective_path=collective_path, profile_scopes=profile_scopes,
         )
 
     def edit_shared_profile(

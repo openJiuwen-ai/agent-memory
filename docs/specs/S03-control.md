@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/control/ |
-| 最近一次修订日期 | 2026-12-09 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F10-batch-update-api.md |
 | 规划中的变更 | 群体记忆与空间治理（含契约与决策）见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)；本文描述当前形态 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F03-control-pipeline-routing.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/control/F06-middle-term-memory.md，docs/features/control/F08-engine-job-builder-alignment.md，docs/features/construction/F13-dreaming.md，docs/features/common/F08-memory-tree.md，docs/features/common/F03-scope-space-isolation.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/storage/F07-storage-manager-domain-store-split.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
@@ -13,6 +13,8 @@
 ## 明文拒绝的传播边界
 
 跨空间 recall 的部分失败容错不吞掉 PlaintextDataError：该内部拒绝信号继续传至 API，不能把明文拒绝包装成成功空结果或仅有通道警告。独立维护不进入控制层后台任务。
+召回扇出收到 OpenAI SDK `RateLimitError` 或领域 `RateLimitedError` 时也继续传播至入口，
+不合并成部分成功；普通后端故障仍返回空间级失败项。
 
 ## Schema source 更新准备契约
 
@@ -33,6 +35,11 @@ evolver。同步模型/存储工作在工作线程调用；Engine 不实现抽�
 [F08](../features/construction/F08-entity-schema-extension.md)。
 
 ## Metadata 编排契约
+
+个人文档的原文写入由 AgentEngine 在规约后选择分类方式。可信的 `profile`、`fact`
+和 `daily_log` 按来源设置每个分片并跳过默认分类器。已验证的 Agent 主动写入仅用
+专用分类器。无该配置时沿用长期事实的确定性归类。普通 pipeline、会话抽取、任务、
+群体和经验写入沿用各自路径。分类不改变 Scope、正文或写入次数。
 
 `MemoryEngine.write` 分别接收两个命名空。引擎控制流、pipeline 路由、权限上下文
 和内部状态只读 `system_metadata`；`user_metadata` 只透传给领域对象、索引和返回链路。
@@ -414,6 +421,8 @@ delegate，避免调用方理解授权记录应落在哪个后端。路由值只
 `JobInfo.detail` 与取消异常的 detail 由字符串键和 JSON 值组成。巩固的归档 ID、暂缓 ID、
 摘要路径和变更记录使用数组。原有计数及通用演进 ID 字段继续沿用字符串格式。
 周期任务的 `last_run_detail` 为以上结构序列化后的 JSON 字符串。取消回执仅将实际发布或条目提交计入部分写入。
+
+普通记忆巩固沿用 EvolveJob 和 API 绑定的授权操作。控制层先完成所有目标的条目判定与写回，成功后才调度目录摘要和个人画像。各阶段内置模型调用最多三个并发，同一组目标与嵌套批次共享工作线程。条目阶段在锁内确认进度，释放锁后再生成文档。条目阶段失败或取消时不确认进度，文档阶段失败不回退条目进度。
 
 **周期取消边界**：父定时器取消或永久停摆后，其既有排队实例和已关联派生任务在执行边界检查共享取消信号，转为 CANCELLED；不得继续开始新的演进桶。EvolveJob 在候选解析前、每桶派发前以及工作线程实际调用 Evolver 前检查，运行中同步调用可以结束。同步调用返回后必须先合并 `EvolveResult` 再响应取消；此时 CANCELLED 的 `JobInfo.detail` 保留变更 ID，并以 `partial_write`、`completed_groups`、`retry_requires_reconciliation` 明示部分写入与人工/上层核对要求。取消不会终止同 scope 的消费循环或影响无关任务。注销后重新注册以持久化 `generation` 隔离旧代驱动；注册状态为 `CANCEL_REQUESTED` 时不得产生新演进，恢复只收口、不重提。协调器不得在短状态锁内调用阻塞式 `Scheduler.cancel/status/submit`。该机制不是存储写入 fencing，检查与同步调用之间不提供跨实例原子性。
 
@@ -920,3 +929,23 @@ MemoryAPI 返回用户终端；不把原文附加到 MemoryUnit、普通 get/rec
 视频资源服务经 VideoResourceProducer 注册和配置装配；资源端口定义模型设置、更新及发布协议，具体后台线程、图片与持久化实现不进入公共契约。构建归属装配上下文，不在不同宿主之间隐式共享。
 
 资源插件提供独立装配端口：prepare 在规约装配前准备配置并声明是否启用，build 在依赖就绪后交付服务。默认本地目录推导与导入根处理只属于 local 插件；其他实现无需配置本地归档目录。
+
+## 个人对话的显式遗忘
+
+本地引擎校验个人文本的认证作者与消息角色。单条和批量写入复用原有抽取或分类批次，
+按来源角色校验动作，不按角色另发请求。合并抽取仅执行一次，分段提交不重复抽取。
+用户遗忘指令划分提交边界，等前段落盘后才读取同一完整 Scope 下本人的有效记忆并选择目标。
+`ingest_forget` 由 API 绑定请求内的授权操作工厂，按 Scope 提供 `ForgetAccess` 的近期读取、
+检索 ID、按 ID 读取和删除回调。身份与鉴权不下沉，回调不进公开元数据。
+控制层先查询 Evolver 的完整遗忘能力，直写还需分类器声明支持对话动作。未声明时继续原写入。
+识别到遗忘请求后，在查询候选前先恢复该 Scope 内已生效的原文清理，空候选也不能跳过恢复。
+控制层决定候选窗口、补充检索及筛选条件，调用 Evolver 选择目标并复核内容、归属及状态。
+补充检索失败或结果降级时停止本次遗忘，不使用部分候选选择目标。
+内部 `DialogueForgetSelector` 携带正文摘要与候选快照。鉴权对象必须与所有目标的快照一致。
+删除回调在所有 DELETE 鉴权与审计预检通过后、变更真源前执行准备操作，失败则不删除。
+仅支持原子遗忘的引擎可执行 `forget_if_unchanged`。生命周期管理器按完整快照一次性将
+同一 Scope 的全部目标从 ACTIVE 改为 FORGOTTEN，提交成功后才退索引。冲突时整批不写。
+再按实际删除回执清理原文。部分提交或回执丢失时，按同一 Scope 的真源状态逐目标恢复。
+目标退出默认召回，真源保留 FORGOTTEN。控制层按真实来源 ID 处理直写分类和合批抽取
+反馈的识别错误。失败来源只返回错误，不保存原文、不进入索引，也不触发遗忘。
+指令和助手确认片段不进入普通构建，同源独立记忆及后续新增记忆分别按自身生命周期处理。

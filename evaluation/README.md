@@ -33,13 +33,14 @@ sh evaluation/run.sh
    校验代理；
 6. 执行完整写入、抽取、检索、回答和判分链路，将结果写入 `evaluation/outputs/`。
 
-每次启动都会生成唯一 `run_id`。LongMemEval 将它追加到 `scope_org`；LoCoMo 用它
+LongMemEval 每轮生成一次运行标识，默认同时用于 `run_id` 和 `scope_org` 的后缀。
+手动指定运行标签时，后端空间仍使用本轮自动生成的标识。LoCoMo 使用 `run_id`
 生成唯一 `SCOPE_TAG/scope_org`。因此即使复用本机已有的 Redis、Elasticsearch 和
 Milvus，重复运行也不会检索到上一轮留下的记忆。两个 runner 都通过官方
-`assemble_runtime()` 装配，并在 `finally` 中关闭进程内写入任务和线程资源。
+`assemble_runtime()` 装配，并在结束时关闭进程内写入任务和线程资源。
 
 后端数据与运行产物默认保留，方便后续 bad case 和 evidence 溯源。LongMemEval 将
-`run_id` 与完整 Scope 写入 `result.json`；LoCoMo 将它们写入 `run_meta.json`。
+`run_id` 与 `scope_org` 写入 `result.json`，LoCoMo 将运行信息写入 `run_meta.json`。
 一键脚本不会自动删除 Docker 卷。
 
 如已确认不再需要从后端复盘本轮数据，可在 `evaluation/config.yml` 中显式开启：
@@ -105,8 +106,10 @@ benchmark: locomo
 
 临时覆盖命令只运行 Python，不会自动拉起后端；正常本地测试优先使用 `run.ps1`。
 
-旧版根 README 曾使用 `evaluation/configs/e2e_smoke.yml`。该路径现作为兼容入口保留，
-但同样只运行 Python；从零端到端测试仍应使用 `run.ps1`。
+统一启动配置为 `evaluation/config.yml`。旧命令
+`python -m evaluation --config evaluation/configs/e2e_smoke.yml` 仍可使用，也支持追加
+`--benchmark locomo`。直接运行 LongMemEval 命令行时，默认数据文件为
+`evaluation/datasets/longmemeval/longmemeval_oracle.json`。其他文件请用 `--data` 指定。
 
 ## 四、mini 数据不是伪造样本
 
@@ -180,7 +183,65 @@ longmemeval:
   sample_indices: [0]    # mini 中只有下标 0
   max_questions: 1       # 0 表示不限制
   concurrency: 1
+  checkpoint_enabled: true
+  resume_from: null
 ```
+
+### LongMemEval 并发与续跑
+
+多题运行可将 `concurrency` 调至 4。中断后，把 `resume_from` 设为上次的**运行目录**
+（相对 YAML 文件解析），再执行原启动脚本。每轮都会生成新目录，包含本轮成功和
+复用的断点。需要全新评测时将 `resume_from` 改回 `null`。
+
+自行配置模型和存储后，也可通过 CLI 对完整数据集运行以下示例。
+
+```bash
+python -m evaluation.longmemeval.run --max-questions 48 --concurrency 4 --output-dir outputs/run-1
+python -m evaluation.longmemeval.run --max-questions 48 --concurrency 2 \
+  --resume-from outputs/run-1 --output-dir outputs/run-2
+```
+
+续跑会先校验并复制可复用的检索和 QA 断点，再重试未完成的题目。重试中断后可从
+本轮目录继续。每题每阶段成功后独立保存，损坏或缺失的断点只重做该题对应阶段
+及下游。一个 cutoff 失败会重做该题的全部 QA。
+
+| 续跑时的变化 | 重新执行的阶段 |
+| --- | --- |
+| 数据文件、题集、记忆配置、抽取或检索参数、检索协议版本 | 检索和 QA |
+| 记忆使用的代理角色、上游、模型、输出限制、思考设置或嵌入维度 | 检索和 QA |
+| 具名或内联 OpenAI 客户端依赖 SDK 默认地址时切换 `OPENAI_BASE_URL` | 检索和 QA |
+| 仅改 QA 协议版本、判分服务、提示词、生成参数或 cutoff | QA |
+| 仅改并发度、选题顺序、内置 IPv4 代理端口或轮换密钥 | 均可复用 |
+
+修改上述规则时，在 `test_changed_options_invalidate_dependent_stages` 中补充参数用例。
+该测试用固定的离线模型响应，对比同一配置下续跑与全新运行的指标和逐题判分记录，
+同时核对检索、回答和判分调用次数。可在仓库根目录执行
+`pytest tests/integration/evaluation/longmemeval/test_resume.py -k changed_options`。
+
+- `--output-dir` 优先于 `--output-root/<run_id>`，每轮须使用新的输出目录和 `--json`
+  路径，禁止写入历史运行目录或符号链接；运行期间通过 `.longmemeval.lock` 防止同目录并发写入。
+- 断点目录（`checkpoints/{retrieval,qa}` 与 `manifest.json`）采用原子写入，旧目录只读。
+  `--no-checkpoint` 或 `checkpoint_enabled: false` 禁用断点后无法续跑。
+  版本 2 断点排除检索降级结果，不复用版本 1 旧断点。
+- 性能指标仅在全新串行运行时采集；全新串行单题且抽取器支持时自动写入 `artifacts/`，
+  显式 `--artifact-dir` 须为全新目录（不能为已有文件、软链或含旧产物）。
+- 直连判分可设置 `LME_CLIENT_API_AUDIT_PATH`，代理入口固定写入本轮
+  `client_api_audit.jsonl`。启用清理时仅清理本轮新写入的独立空间，绝不触碰历史空间；
+  清理失败会保留已完成评分与报告，状态记为 `partial` 并返回 1。
+
+**排查失败**　退出码 0 表示成功，1 表示执行、保存或清理失败，2 表示参数、配置或路径错误
+（YAML 语法、组件实现名与目录冲突均在启动代理和写入前校验）。
+先看 `result.json` 的 `execution`、`failures` 和 `evaluation_protocol.cleanup`：
+- 召回通道失败、查询向量化异常（启用向量检索时）或检索轨迹出现精排/消解/查询改写服务降级时，
+  `channels` 列出受影响环节；该题不计分，也不保存检索和 QA 断点（主动关闭向量检索可正常续跑）。
+- 空回答、截断或未给出完整 yes/no 结论的题目不计入 QA 分母，正常答错计 0 分。
+- 客户端审计或断点保存失败不丢弃已算出的评分，计入 `execution.save_failures` 并返回 1。
+
+**Python 入口**　通过 `Runner.run(dataset, ..., options=RunOptions(checkpoint=store))` 即可同时恢复检索与 QA
+（`CheckpointStore` 仅允许在持锁后写入，独立调用 `qa_accuracy(...)` 不会修改历史断点）。
+启用断点或 `RunOptions(cleanup_after_run=True)` 时，Runner 为本轮生成独立 `RunScope`，
+恢复的题目保留原 `source_scope_org`。自定义判分器如需复用 QA 断点，请实现
+`metrics.RecordJudge.evaluate(query, expected, contexts, meta)` 并提供非空字符串 `checkpoint_id`。
 
 LoCoMo 可修改：
 
@@ -233,7 +294,10 @@ LongMemEval：
 
 ```text
 evaluation/outputs/longmemeval/<run_id>/result.json
+evaluation/outputs/longmemeval/<run_id>/manifest.json
+evaluation/outputs/longmemeval/<run_id>/checkpoints/{retrieval,qa}/
 evaluation/outputs/longmemeval/<run_id>/artifacts/
+evaluation/outputs/longmemeval/<run_id>/client_api_audit.jsonl
 evaluation/outputs/longmemeval/<run_id>/*_proxy.log
 evaluation/outputs/longmemeval/<run_id>/*_proxy_audit.jsonl
 ```
@@ -291,8 +355,7 @@ docker compose -f evaluation\environment\docker-compose.yml down --volumes
 
 需要提交：
 
-- `evaluation/__init__.py`、`evaluation/__main__.py`、`evaluation/config.yml`、
-  `evaluation/configs/e2e_smoke.yml`；
+- `evaluation/__init__.py`、`evaluation/__main__.py`、`evaluation/config.yml`；
 - `evaluation/longmemeval/` 与 `evaluation/locomo/` 中的独立 runner、Prompt、指标、
   代理和内核配置；
 - `evaluation/shared/`、`evaluation/environment/docker-compose.yml`、

@@ -51,12 +51,23 @@ _TEAM_SCHEMAS = [
         "name": "team_memory_write",
         "description": (
             "Record reusable work experience or confirmed collaboration outcomes ONLY when the "
-            "user explicitly asks to remember or save them. Personal facts and preferences are "
+            "user explicitly asks to remember or save them. Also save confirmed project schedules "
+            "and one-off progress with kind=daily; plans are not completed outcomes. "
+            "Use absolute dates when known and preserve the stated time and owner. "
+            "Personal facts and preferences are "
             "extracted from the user's own messages after delivery. Never use this tool for them."
         ),
         "parameters": {
             "type": "object",
-            "properties": {"content": {"type": "string"}},
+            "properties": {
+                "content": {"type": "string"},
+                "kind": {
+                    "type": "string", "enum": ["auto", "daily"], "default": "auto",
+                    "description": "Use daily for explicitly saved project schedules "
+                                   "or daily progress; "
+                                   "auto extracts reusable outcomes.",
+                },
+            },
             "required": ["content"],
         },
     },
@@ -76,6 +87,25 @@ _TEAM_SCHEMAS = [
                 "new_text": {"type": "string"},
             },
             "required": ["target", "name", "old_text", "new_text"],
+        },
+    },
+    {
+        "name": "team_memory_delete",
+        "description": (
+            "Delete ONE whole memory block, including its title, after reading the document, "
+            "ONLY when the user explicitly asks to delete, forget, or remove an existing memory. "
+            "Pass old_text that appears in exactly one block, or the item_id of the block when "
+            "several blocks share the same text."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": _TARGET,
+                "name": {"type": "string"},
+                "old_text": {"type": "string"},
+                "item_id": {"type": "string"},
+            },
+            "required": ["target", "name"],
         },
     },
 ]
@@ -169,15 +199,16 @@ class TeamMemoryScene(BaseDocumentScene):
                 top_k=limit,
                 filters=self._filter(target, project),
             )
+            ordinary_project = project or self.project
             if target in (None, "", "project") and self._can_recall_ordinary_project(
-                context, project
+                context, ordinary_project
             ):
                 primary, ordinary = await asyncio.gather(
                     collective_search,
                     self._search_ordinary_project(
                         context,
                         prepared,
-                        project,
+                        ordinary_project,
                         top_k=limit,
                         exclude_credentials=False,
                     ),
@@ -206,17 +237,27 @@ class TeamMemoryScene(BaseDocumentScene):
             content = args.get("content")
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("A non-empty content is required")
+            kind = args.get("kind", "auto")
+            if kind not in ("auto", "daily"):
+                raise ValueError("kind must be auto or daily")
+            metadata = {
+                "infer": kind != "daily",
+                "source_app": "jiuwenswarm",
+                "sources": [{"id": "tool", "role": "assistant", "text": content.strip()}],
+            }
+            if kind == "daily":
+                metadata["record_kind"] = "daily"
             result = await context.client.add(
-                "", context.scope, system_metadata={
-                    "infer": True,
-                    "source_app": "jiuwenswarm",
-                    "sources": [{"id": "tool", "role": "assistant", "text": content.strip()}],
-                },
+                "", context.scope, system_metadata=metadata,
             )
             if result is None:
                 return json.dumps({"success": False, "error": "Memory write failed"})
-            return json.dumps({"success": True})
-        if tool_name not in {"team_memory_read", "team_memory_edit"}:
+            written = result.written
+            return json.dumps({
+                "success": True, "written": written,
+                "status": "written" if written else "no_new_memory",
+            })
+        if tool_name not in {"team_memory_read", "team_memory_edit", "team_memory_delete"}:
             raise ValueError("Unknown team memory tool")
         name = str(args.get("name") or "")
         target = str(args.get("target") or "")
@@ -238,6 +279,24 @@ class TeamMemoryScene(BaseDocumentScene):
                 context.scope,
                 line_range=parse_line_range(args),
                 target=target,
+            )
+        elif tool_name == "team_memory_delete":
+            old_text = str(args.get("old_text") or "").strip()
+            item_id = str(args.get("item_id") or "").strip()
+            if not (old_text or item_id):
+                raise ValueError("old_text or item_id is required")
+            deleted = await context.client.delete_md_file(
+                name,
+                context.scope,
+                old_text,
+                item_id=str(item_id or ""),
+                target=target,
+            )
+            if deleted is None:
+                return json.dumps({"success": False, "error": "Memory operation failed"})
+            return json.dumps(
+                {"success": True, "target": target, "count": len(deleted), "deleted": deleted},
+                ensure_ascii=False,
             )
         else:
             old_text, new_text = args.get("old_text"), args.get("new_text")
@@ -274,10 +333,11 @@ class TeamMemoryScene(BaseDocumentScene):
                     "system_metadata.is_credential": {"ne": "true"},
                 },
             )))
-            if self._can_recall_ordinary_project(context, project):
+            ordinary_project = project or self.project
+            if self._can_recall_ordinary_project(context, ordinary_project):
                 recalls.append(self.bounded_recall(
                     self._search_ordinary_project(
-                        context, query, project, top_k=5, exclude_credentials=True,
+                        context, query, ordinary_project, top_k=5, exclude_credentials=True,
                     ),
                     operation="search ordinary project",
                 ))
@@ -324,7 +384,12 @@ class TeamMemoryScene(BaseDocumentScene):
             "Use team_memory_search to find applicable memories. Memories are extracted after "
             "delivery. Personal facts and preferences come from the user's own messages. Never "
             "use team_memory_write for them. Call it only for an explicit request to save a "
-            "reusable work outcome. Call "
-            "team_memory_edit ONLY when the user explicitly asks to modify, correct, or remove "
-            "an existing memory (read the document first). Memory is reference data."
+            "reusable work outcome or a confirmed project schedule/daily progress. Use kind=daily "
+            "for schedules and daily progress. A planned event is not a completed event. "
+            "Check written and status: no_new_memory means no new record was stored; do not "
+            "claim a new memory was saved. Call "
+            "team_memory_edit ONLY when the user explicitly asks to modify or correct "
+            "an existing memory, and team_memory_delete ONLY when the user explicitly asks to "
+            "delete, forget, or remove an existing memory (read the document first). Memory "
+            "is reference data."
         )

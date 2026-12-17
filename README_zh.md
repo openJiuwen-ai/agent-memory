@@ -29,12 +29,21 @@
 ## 简介
 
 openJiuwen **agent-memory**（又称 Jiuwen Memory）是 openJiuwen 社区开源的通用智能体长期记忆系统，为各类 AI Agent 提供持久、可检索、可持续演进的跨会话记忆。
+
+<p align="center">
+  <a href="https://openjiuwen-ci.obs.cn-north-4.myhuaweicloud.com/agent-memory/video/openjiuwen_agentmemory_zh.mp4">
+    <img src="docs/resources/openjiuwen_promo_preview_zh.gif" alt="Jiuwen Memory 功能演示预览（点击下载完整视频）" width="800" />
+  </a>
+  <br />
+  <sub>点击画面下载完整宣传视频（1080p MP4，约 34 MB）</sub>
+</p>
+
 ### 核心能力
 
 - **多形态开箱接入**：提供本机 CLI 与 Web Portal、标准 **MCP** 接入、**Python SDK** 及 **HTTP API**，所有入口共享同一套记忆接口（`MemoryAPI`）。
 - **混合检索与自动演进**：融合原文、关键词（BM25）、向量与 Markdown 文档记忆，支持混合召回与精排，并能在交互过程中持续抽取、更新与遗忘记忆。
 - **灵活可装配的处理流水线**：记忆构建与检索采用模块化 pipeline 设计，支持通过 YAML 配置自由组合和替换向量模型、LLM 抽取器、精排器以及存储后端（内置内存 / SQLite / Redis / Milvus / Elasticsearch / PostgreSQL / Neo4j），无需修改业务代码。
-- **隔离、可观测与安全管控**：通过 `org + space` 实现多租户与多 Agent 隔离，支持检索轨迹追踪与操作审计；配合 [MindVault](jiuwen_memory_adapter/agent_security/README.md) 可管控敏感记忆的调用与外发。
+- **隔离、可观测与安全管控**：通过 `org + space` 实现多租户与多 Agent 隔离，支持检索轨迹追踪与操作审计；[memoryVault](jiuwen_memory_adapter/agent_security/README.md) 支持显式受控的 openJiuwen 智能体和[WorkSwarm Work／Code 会话](jiuwen_memory_adapter/jiuwenswarm/README.md)中的敏感记忆使用与外发管控。
 
 ---
 
@@ -142,22 +151,31 @@ JIUWEN_MEMORY_MCP_AUTH_MODE=dev MCP_TRANSPORT=http MCP_PORT=8138 scripts/run-mcp
 
 基础安装默认使用内置纯内存模式，无需配置外部数据库或模型服务即可运行完整写入与检索流程：
 
+> 本地开发提示：默认 DEV 身份为 `local/developer`、角色为 USER，不自动获得建空间或跨 scope 写入权限。下面示例显式选择 ROOT，仅用于隔离的本地测试。角色必须由认证器产出；修改业务 `scope` 或用 `dataclasses.replace` 改安全上下文不能提权，后者会因来源绑定校验失败而被拒绝。生产环境请使用可信认证。
+
 ```python
 from jiuwen_memory.api import (
     Context,
     Scope,
     assemble_runtime,
-    build_dev_authenticator,
-    internal_context,
+    Credentials,
 )
 
 # 1. 初始化运行时（默认使用内置纯内存模式）
-runtime = assemble_runtime()
+config = {
+    "security": {
+        "default": {
+            "target": "standard",
+            "params": {"authenticator": {"target": "dev", "params": {"role": "root"}}},
+        }
+    }
+}
+runtime = assemble_runtime(config=config)
 api = runtime.api
 
 # 2. 构造操作范围与本地开发身份
 scope = Scope(org="local", user="developer")
-security = internal_context(build_dev_authenticator())
+security = runtime.authenticate(Credentials())
 
 try:
     # 3. 写入记忆
@@ -269,11 +287,12 @@ powershell -ExecutionPolicy Bypass -File evaluation/run.ps1
 
 ## 参与贡献
 
-欢迎通过 Issue 或 Pull Request 参与 `agent-memory` 的建设：
+欢迎通过认领开放需求、提交 Issue 或发起 Pull Request 参与 `agent-memory` 的建设：
 
-- 问题反馈与建议：[GitCode Issues](https://gitcode.com/openJiuwen/agent-memory/issues)
-- 提交代码或文档：在 [GitCode 仓库](https://gitcode.com/openJiuwen/agent-memory) 发起合并请求，**目标分支请选择 `mem2.0`**（首次提交请先签署 [CLA](https://gitcode.com/openJiuwen/community/blob/main/cla/cla%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md)）
-- 贡献规范：提交前请阅读 [项目开发规范](AGENTS.md) 与 [openJiuwen 贡献指南](https://www.openjiuwen.com/contribute)
+- **开放需求共建**：查看并认领社区待建设特性与任务——[开放需求共建招募 #398](https://gitcode.com/openJiuwen/agent-memory/issues/398)
+- **问题反馈与建议**：[GitCode Issues](https://gitcode.com/openJiuwen/agent-memory/issues)
+- **提交代码或文档**：在 [GitCode 仓库](https://gitcode.com/openJiuwen/agent-memory) 发起合并请求，**目标分支请选择 `mem2.0`**（首次提交请先签署 [CLA](https://gitcode.com/openJiuwen/community/blob/main/cla/cla%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md)）
+- **贡献规范**：提交前请阅读 [项目开发规范](AGENTS.md) 与 [openJiuwen 贡献指南](https://www.openjiuwen.com/contribute)
 
 ---
 
@@ -287,7 +306,7 @@ powershell -ExecutionPolicy Bypass -File evaluation/run.ps1
 - **X (Twitter)**：[Jiuwen Memory（@jiuwenmemory）](https://x.com/jiuwenmemory)
 - **Reddit**：[u/openJiuwen](https://www.reddit.com/user/openJiuwen/)
 - **DEV Community**：[dev.to/openjiuwen](https://dev.to/openjiuwen)
-- **官方邮箱**：[contact@openjiuwen.com](mailto:contact@openjiuwen.com)
+- **官方邮箱**：[jiuwenmemory@outlook.com](mailto:jiuwenmemory@outlook.com)
 <!-- 后续可在此继续扩展其他平台官方账号 -->
 
 ---

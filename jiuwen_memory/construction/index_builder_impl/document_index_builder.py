@@ -38,8 +38,9 @@
 
 from __future__ import annotations
 
-from jiuwen_memory.common.errors import UnsupportedStorageCapabilityError
+from jiuwen_memory.common.errors import UnsupportedStorageCapabilityError, ValidationError
 from jiuwen_memory.common.log import get_logger
+from jiuwen_memory.common.security.privacy.base import privacy_enabled
 from jiuwen_memory.common.type_def import MemoryUnit
 from jiuwen_memory.construction.base import OperatorType
 from jiuwen_memory.construction.index_builder import IndexBuilder, IndexBuilderProducer
@@ -94,7 +95,11 @@ class DocumentIndexBuilder(IndexBuilder):
         for unit in units:
             is_skill = unit.system_metadata.get("memory_type") == "skill"
             if is_skill and self._skill_files is not None:
-                self._skill_files.write(unit)
+                publish = getattr(self._domain, "publish_skill", None)
+                if publish is None:
+                    self._skill_files.write(unit)
+                else:
+                    publish(unit, self._skill_files.write)
             elif is_skill and self._skill_index_builder:
                 self._skill_index_builder.build([unit], mode=mode)
             else:
@@ -139,10 +144,11 @@ class DocumentIndexBuilder(IndexBuilder):
 @IndexBuilderProducer.register("document")
 def _build(config):
     skill_files = config.params.get("skill_files")
+    domain = StoreManagerProducer.resolve(config).domain_store(resolve_name(config, "domain_store"))
+    if privacy_enabled(config) and not getattr(domain, "protects_document_writes", False):
+        raise ValidationError("Every document write pipeline must support privacy")
     return DocumentIndexBuilder(
-        StoreManagerProducer.resolve(config).domain_store(
-            resolve_name(config, "domain_store")
-        ),
+        domain,
         skill_index_builder=(
             IndexBuilderProducer.dep(config, "skill_index_builder", default="hybrid")
             if skill_files is None and "skill_index_builder" in config.params else None

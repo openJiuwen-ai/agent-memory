@@ -19,13 +19,20 @@
 
 Portal 入口确定手动新增的范围和来源。实际写入由 `MemoryAPI.add` 执行授权。
 
+个人列表的可选 `page_anchor` 只传给聚合层定位，不能用于选择授权范围、身份或放宽作者过滤。
 个人列表的来源、Agent、文档项目、认知层级、记忆分类、生命周期及正文／标签子串筛选委托控制层在完整
-授权集合上执行后分页；过滤字段不改变授权。Agent 使用 scope.agent，文档项目使用
+授权集合上执行后分页；过滤字段不改变授权。来源优先读 source_app，并可对历史记录从
+continuity_connector、author_agent 或 author_principal 的安装身份做兼容解析，不依赖
+当前 connector 登记；格式匹配不是身份证明，也不从当前应用或任意 Agent 名称猜测。
+Agent 使用 scope.agent，文档项目使用
 system_metadata.project（缺失时回退 coords.project）；选项来自完整授权集合，不从当前页或应用名猜测。
 memory_class 读取 system_metadata.memory_class，支持自定义分类和未分类；tier 使用完整
 MemoryTier 枚举，两者独立，不把 archival 层级和 archived 生命周期混为一谈。
 个人全量检索显式组合全部项目谓词（含缺失项目的旧 KV 记录），来源／作者谓词仍以 AND
-约束，普通 MemoryAPI.search 的默认项目范围不变，不直接访问影子索引或改全局策略。
+约束；来源按与列表相同的记录解析规则识别，只有精确命中来源的记录计入 10000 上限，
+再以 unit_id 收窄召回候选。新写入的来源由接入装配显式提供，普通 MemoryAPI.write
+不按 Agent ID 格式推断。普通 MemoryAPI.search 的默认项目范围不变，不直接访问影子
+索引或改全局策略。
 每个检索子查询先通过 MemoryAPI.list 取得精确绑定 Scope 且满足来源／作者条件的
 已授权 ID 集合，并以
 unit_id IN 在召回截断前收窄，避免文档跨 session 召回与严格点查口径冲突；候选总量
@@ -41,7 +48,16 @@ HTTP 和 SDK 使用 `open_config_overlay` 定位配置库。文件路径由可�
 USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐个 WRITE 鉴权后
 注入内部 `_authorized_profile_scopes`；外部传入该键时拒绝，边界以 S02 为准。
 
+
+共享文档删除通过内部查询端口的 `body_contains` 按实际 Markdown 块筛选候选路径，接口层不读取原始文件。跨行正文不得拆成索引行拼接判断；最终定位仍由存储写窗口复核。
+
 ## 模块地图
+
+个人对话的显式遗忘由 write_ops.py 为非委托用户绑定当前 Scope 的 `ForgetAccess`。
+读取和删除回调分别经过 list/search/get 与 delete 的 PEP 和审计。写入授权不能替代删除授权。
+补充检索报告通道错误时终止本次遗忘。内部原子遗忘能力与公开条件删除能力分开校验。
+公开删除与内部删除共用 query_ops.py 的鉴权和审计流程。内部准备回调在全部鉴权和审计预检
+通过后、真源删除前执行。候选选择、调用 Evolver 和清理上下文由控制层编排，接口层不接收 Evolver。
 
 `runtime_configuration.py` 提供公开的 `sdk_continuity_runtime_identity` 配置检查辅助，
 只返回规范 Registry 路径与有效配置摘要；不构造 runtime、Store 或锁，不暴露 Config/SecretValue。
@@ -52,19 +68,20 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 | `__init__.py` | Access 唯一公共导入面：重导出 Core API 所需类型、异常、装配函数、Trusted 初始化、SDK 本地视频导入预检与日志脱敏辅助函数；`assemble` 和 `assemble_runtime` 可用具名参数 `log_handler` 传入业务日志处理器；一次性维护工具用 `assemble_maintenance_ports` |
 | `access_security.py` | 公开安全装配辅助。提供 dev Authenticator 与 `register_trusted_principal`，Trusted 初始化委派实际认证器。私有 `_build_security_runtime` 从同一装配上下文选择并检查 Runtime，公开 mapping helper 复用它。`fixed_personal_owner` 沿用 Runtime 选择规则并读取插件声明 |
 | `managed_configuration.py` | `ManagedConfiguration`：通过可信宿主授权回调访问配置管理，不向页面暴露内核或存储 |
-| `personal_memory.py` | 按认证身份判定个人范围和历史记录归属，复用 MemoryAPI 做单条读取和检索候选限制 |
+| `personal_memory.py` | 按认证身份判定个人范围和历史记录归属，复用 MemoryAPI 做单条读取和检索候选限制；仅接受宿主附加的 Operator 管理视图属性放宽同组织范围发现 |
 | `collective.py` | SDK 和受信 HTTP 宿主的群体坐标绑定与子集验证 |
-| `memory_api_impl/collective_ops.py` | 结构化来源写入和成员治理的 PEP，读取成员事实后由 PDP 生成群体召回计划 |
+| `memory_api_impl/collective_ops.py` | 结构化来源写入和成员治理的 PEP；record_kind=daily + infer=False 的单源日记复用授权与写入流程，不调用抽取模型；读取成员事实后由 PDP 生成群体召回计划 |
 | `memory_api.py` | MemoryAPI 抽象接口：统一语义定义（add/batch_add/check_write/supports_video_ingest/prepare_video_ingest/submit_ingest/search/list/get/update/delete/evolve/read_md_file/edit_md_file/admin/inspect/trace/audit/grant/revoke/space 管理）；另有写入回执的进程内可信探测（`supports_operation_receipt` / `operation_receipt` / `receipt_evicted` / `receipt_epoch`），均为非抽象默认成员、不进传输契约 |
 | `memory_api_impl/` | 具体实现目录 |
 | `memory_api_impl/assembly.py` / `managed_assembly.py` | 公开装配及托管配置注入（含写入编排：执行器、per-user 锁、`WriteOrchestrator`，并在 `deployment.multi_instance=true` 配进程内锁时装配失败）：assemble 返回 MemoryAPI；assemble_runtime 返回 api/authenticate/start/start_background/close 句柄，并在创建 SDK 时设置进程共用的日志输出；assemble_server_runtime 增量提供安全组合与共享 audit。私有 Kernel 持有原始端口。close 先停止准入，再等待 watcher/摄入/调度任务结束；wait=False 由单个收尾线程完成屏障与资源释放，wait=True 等待并报告异常；共享所有者统一关闭 shadow 和安全依赖 |
 | `memory_api_impl/local_memory_api.py` | LocalMemoryAPI facade：构造、属性，公开方法由 mixin 提供 |
 | `memory_api_impl/local_support.py` | 入口校验（含 F16 `message_role`/`role` 格式、与 `continuity` 互斥及更新 patch 拒绝）、过滤/谓词、空间投影等无状态辅助函数，以及私有可信预检目标值对象；不扩充公共接口 |
 | `memory_api_impl/pep_ops.py` | PepOpsMixin：空间事实、`_authorize`、审计、`check_write`、`check_configuration_access` |
+| `memory_api_impl/agent_view_ops.py` | AgentViewPorts 在内核构造时固定宿主读取策略和一次性凭据领取端口。credential_slots 只向已认证本人提供可引用的片段序号。AgentViewOpsMixin 复用资源读取判权并额外检查可信等级授权、当前版本和片段绑定。use_credential 仅消费可信宿主签发的一次性执行计划 |
 | `memory_api_impl/human_view_ops.py` | HumanViewOpsMixin：可选 begin_human_view/finish_human_view 安全入口；Runtime 适配器转发到 API，API 内执行认证并经 Engine 返回用户访问正文 |
 | `memory_api_impl/write_ops.py` | WriteOpsMixin：add/batch 与落点解析，鉴权后走 CommandService；`system_metadata.merge_extract` 在此剥离并校验，调用级开关与部署级开关取逻辑与，不进入 MemoryUnit；`add_async` 的 `@privacy_operation` / `@traced` 覆盖路由、鉴权与写入整段操作，三者经注入执行器分别走 llm / io 泳道 |
 | `memory_api_impl/query_ops.py` | QueryOpsMixin：search/list/get/update/delete/evolve/batch_update，鉴权后走 Query/Command；无路由文档模式的 search 在 API 层把 project 坐标折算为收窄谓词；个人模式逐范围授权读取；Schema 更新对 Command 返回的计划逐项鉴权后提交；evolve 的 dreaming 三态分发委托 `DreamingCoordinator`；batch_update 编排唯一真源在此层——`engine.permission_contexts_for_update(selector)` 取候选鉴权后逐条走单条 update 的 prepare→鉴权→commit 链路（引擎不提供整批方法），`selector.limit`/参数 `limit` 统一正整数校验，逐条模式 limit 只做下界承诺不截断候选集 |
-| `memory_api_impl/profile_ops.py` | ProfileOpsMixin：Dreaming 用户画像、个人及共享目录摘要的鉴权、整文档读写和生成回调；读写经 MdOpsMixin 的公开 Markdown 入口。 |
+| `memory_api_impl/profile_ops.py` | ProfileOpsMixin：Dreaming 用户画像、个人及共享目录摘要的鉴权、整文档读写和生成回调；读写经 MdOpsMixin 的公开 Markdown 入口。条目进度确认后才并发生成目录摘要和画像。个人画像逐条校验来源，复用本人项目和团队非日记条目的巩固授权。 |
 | `memory_api_impl/md_ops.py` | MdOpsMixin（F08）：`read_md_file` / `edit_md_file`，经 Engine 窄端口委托（非经 `_commands.write`/`_queries.get`）。鉴权对齐 `get`（READ 单段）/ `add`（WRITE 单段，edit 走继承式 SUPERSEDE 本质是写新记忆，D5）；`read_md_file` 的鉴权与审计 target 是折算后的空间级反查 scope（与写入侧对落点判权对称，空 space 不绕过空间轴判权），折算不出退回 raw scope 时判权/审计/反查三轴同轴；project 解析在 Engine 层 `project_from_context`，本层不拆 Context。返回前剥瞬态键（coords 等是路径解析依据，不是条目属性）。`edit_md_file` 经 `_ensure_space_writable`（与 `add` 同，装配空间级判定时由 `ENTRY_RULES` 登记 `edit_md_file` 触发状态校验） |
 | `memory_api_impl/dreaming.py` | DreamingCoordinator + DreamingDriverJob：dreaming 编排（PEP 边界）——leader-only 注册、`CANCEL_REQUESTED` 持久化幂等注销、generation 隔离旧代 Driver、生命周期操作串行与短状态锁分离、按 leader 任期缓存恢复结果、每 tick 持续授权（`created_by` 复验）、fan-out 逐桶裁决；Coordinator 只持鉴权、提交、调度、注册表、Engine 候选 scope 枚举窄端口，不反向持有完整 API；驱动 Job 每 tick 经 `commands.evolve` 提交一次性 EvolveJob |
 | `memory_api_impl/admin_ops.py` | AdminOpsMixin：`submit_ingest`、任务、admin、治理、verify_audit、grant/revoke |
@@ -75,7 +92,10 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 可供 HTTP 接入组合；begin/finish 统一转发到 MemoryAPI 的可选用户访问控制方法，
 不加入普通机器方法目录，也不向 SDK/MCP 暴露还原参数。
 assembly 为处理、KV、构建及用户访问控制装配同一 PrivacyProtection，并绑定最终 AuditLogger。
-启用前检查已有 KV 记忆的保护标记及策略；未迁移明文、文档模式或文件监听组合明确拒绝。
+启用前检查已有 KV 与文档 shadow 中的保护标记及策略。文档模式区分普通文档和已提交
+的保护快照。个人及团队文本写入及受控编辑经过文档保护提交。监听器在写入影子索引前再次保护外部修改。
+get_agent_artifact 先验证技能或个人摘要的归属、当前内容和清单，仅交付脱敏快照和版本。
+Agent 专用读取授权仅由可信 Runtime 注入。人机认证、普通读取和 Agent 披露互不扩大权限。
 API 边界保护路由预览、查询文本/上下文和批量回显；更新准备只校验并保留分级，允许
 可信构建处理使用原文，落盘边界统一保护。用户访问控制 begin 和 finish
 均复用既有 get PEP，分别检查初次请求身份与认证后人的身份。HTTP 传入延迟执行的
@@ -86,6 +106,8 @@ API 边界保护路由预览、查询文本/上下文和批量回显；更新准
 拒绝重复绑定；还原回调只在 API 对象内部接线，不纳入 MemoryAPI 契约或机器路由。
 
 ## 行为铁律
+
+- `write_ops.py` 只在个人文档单条写入完成身份与权限校验后读取系统绑定的 `document.direct_kind`。禁止通过来源标签、同步归属键或用户参数选择原文分类。回执和返回结果均剥除瞬态键。
 
 - **个人空间经验点读**：以条目真源及返回快照的类型、作者和空间判权。成员表为空且只登记
   一个用户归属主体时，该用户本人可 `get` 本空间的系统经验。此例外仅适用于点读。
@@ -132,7 +154,7 @@ API 边界保护路由预览、查询文本/上下文和批量回显；更新准
    空间成员/策略仍按既有空间治理轴和授予上界判断，不能用组织 ADMIN 取代空间事实。
 
 5. **写入同步/异步桥接**
-   `add` / `batch_add` 分别桥接对应协程入口；batch 在本层逐项归一化、鉴权、space 校验和审计后委托 Engine，默认按输入顺序返回 partial-success outcomes。
+   `add` / `batch_add` 分别桥接对应协程入口；batch 在本层逐项归一化、鉴权、space 校验和审计后委托 Engine，默认按输入顺序返回 partial-success outcomes。同步方法内的协程桥接统一用 `common.loop_runner.run_coro_sync`，不得再直接 `asyncio.run`；活动事件循环内由它改经独立守护线程桥接，`LoopRunner` 自有 loop 线程内则直接抛 `RuntimeError`（见 `common/AGENTS.md`）。
 
 6. **space 必须在 API 边界执行策略校验**
    `scope.require_space=true` 时，具体 target scope 缺少 `space` 的数据面/治理面操作必须在 `LocalMemoryAPI._authorize` 拒绝并记录 deny audit；`Scope()` 根管理面与 org 级 `list_spaces/create_space` 鉴权目标不受此策略影响。

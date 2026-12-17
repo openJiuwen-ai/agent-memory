@@ -9,6 +9,7 @@ verbatim, and rollback only removes entries this tool wrote.
 from __future__ import annotations
 
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -47,6 +48,7 @@ class HostInstall:
     project_root: str = ""
     memory_home: str = ""
     http_url: str = ""
+    previous_install_id: str = ""
 
     def mcp_server(self) -> dict:
         """The managed stdio launch settings shared by host writers and verification."""
@@ -73,7 +75,11 @@ class HostInstall:
         )
 
     def owned_mcp_server(self, entry: object, snapshot: dict | None = None) -> bool:
-        """Match the exact launch entry we wrote, also for records predating snapshots."""
+        """Match an exact entry for this installation, including its legacy shape.
+
+        Without a snapshot, both shapes must carry this installation's ID. Accepting
+        its home-less legacy entry does not establish ownership of a different ID.
+        """
         if snapshot is not None:
             return entry == snapshot
         launch = self.mcp_server()
@@ -87,9 +93,116 @@ class HostInstall:
         }
         return entry == legacy
 
+    def orphaned_local_install(self, install_id: object) -> bool:
+        """Recognize a removed installation in this same Local service directory."""
+        if self.http_url or not self.memory_home or not isinstance(install_id, str):
+            return False
+        if install_id == self.install_id or not re.fullmatch(
+            rf"{re.escape(self.host)}-[0-9a-f]{{16}}", install_id
+        ):
+            return False
+        root = Path(self.memory_home)
+        if not root.is_absolute() or not root.is_dir():
+            return False
+        try:
+            (root / "installs" / install_id).lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return False
+
+    def stale_mcp_install_id(self, entry: object) -> str:
+        """Allow reconnecting a standard Local bridge left by a removed install.
+
+        Unlike owned_mcp_server, this replaces a different installation ID. Recovery
+        requires an explicit matching JIUWEN_MEMORY_HOME and an absolute recognized
+        executable path. Home-less legacy entries and bare commands are outside this
+        automatic recovery contract, even if the old ID is absent here. Recognized
+        home-less entries instead receive migration guidance through
+        legacy_mcp_without_home; users must verify ownership before updating them.
+
+        This check only permits merge recovery. Rollback ownership remains exact.
+        """
+        if not isinstance(entry, dict) or set(entry) != {"command", "args", "env"}:
+            return ""
+        if entry.get("args") != ["-m", "jiuwen_memory_adapter.continuity.mcp"]:
+            return ""
+        env = entry.get("env")
+        if not isinstance(env, dict) or set(env) != {
+            "JIUWEN_MEMORY_INSTALL", "JIUWEN_MEMORY_HOME"
+        }:
+            return ""
+        install_id = env.get("JIUWEN_MEMORY_INSTALL")
+        if not isinstance(install_id, str) or not self.orphaned_local_install(install_id):
+            return ""
+        old_home = env.get("JIUWEN_MEMORY_HOME")
+        command = entry.get("command")
+        if not isinstance(old_home, str) or not isinstance(command, str):
+            return ""
+        if not Path(old_home).is_absolute() or not Path(command).is_absolute():
+            return ""
+        if not re.fullmatch(
+            r"(?:python(?:\d+(?:\.\d+)*)?w?|workswarm|jiuwenswarm)(?:\.exe)?",
+            Path(command).name,
+            re.IGNORECASE,
+        ):
+            return ""
+        try:
+            if Path(old_home).resolve() != Path(self.memory_home).resolve():
+                return ""
+        except (OSError, RuntimeError, ValueError):
+            return ""
+        return install_id
+
+    def legacy_mcp_without_home(self, entry: object) -> bool:
+        """Recognize an ambiguous old bridge for guidance, never for takeover."""
+        if self.http_url or not isinstance(entry, dict):
+            return False
+        if set(entry) != {"command", "args", "env"}:
+            return False
+        if entry.get("args") != ["-m", "jiuwen_memory_adapter.continuity.mcp"]:
+            return False
+        env = entry.get("env")
+        if not isinstance(env, dict) or set(env) != {"JIUWEN_MEMORY_INSTALL"}:
+            return False
+        install_id = env.get("JIUWEN_MEMORY_INSTALL")
+        if not isinstance(install_id, str) or not re.fullmatch(
+            rf"{re.escape(self.host)}-[0-9a-f]{{16}}", install_id
+        ):
+            return False
+        command = entry.get("command")
+        if not isinstance(command, str):
+            return False
+        if self.host == "hermes" and command == "python":
+            return True
+        return Path(command).is_absolute() and bool(re.fullmatch(
+            r"(?:python(?:\d+(?:\.\d+)*)?w?|workswarm|jiuwenswarm)(?:\.exe)?",
+            Path(command).name,
+            re.IGNORECASE,
+        ))
+
 
 class HostConfigConflict(ValueError):
     """A named host entry already belongs to the user or has been edited."""
+
+    code = "host_config_conflict"
+
+
+class LegacyHostConfigConflict(HostConfigConflict):
+    """An old bridge lacks the service directory needed to establish ownership."""
+
+    code = "legacy_host_config"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The legacy jiuwen-memory MCP entry has no JIUWEN_MEMORY_HOME; its service "
+            "directory cannot be verified. Back up the host configuration and check the "
+            "original service records or backups. Only after confirming this abandoned "
+            "entry belongs to the current Local service, add its absolute JIUWEN_MEMORY_HOME "
+            "and an absolute bridge interpreter path, then reconnect. Keep entries belonging "
+            "to other services and do not delete memory data or installation directories."
+        )
 
 
 class SkillConfigConflict(HostConfigConflict):

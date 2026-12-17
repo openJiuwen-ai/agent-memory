@@ -28,6 +28,7 @@ from jiuwen_memory_entry.core.api_contract import (
     parse_request,
     to_jsonable,
 )
+from jiuwen_memory_entry.core.document_writes import bind_document_write
 from jiuwen_memory_entry.portal.task_memory import TASK_MEMORY_VERBS, read_task_memory
 
 _PROFILE_SUMMARY_ALIASES = {
@@ -330,8 +331,8 @@ def invoke_agent_mcp(api, verb, payload, security, *, source_app: str, write_sco
         return {"status": "ok"}
     if verb == "add" and isinstance(payload, dict) and payload.keys() == {"content"}:
         return invoke_browser_api(
-            api, "add", {**payload, "scope": {}}, security=security, source_app=source_app,
-            write_scope=write_scope,
+            api, "add", {**payload, "scope": {}}, security=bind_document_write(security, "agent"),
+            source_app=source_app, write_scope=write_scope,
         )
     if verb == "search" and isinstance(payload, dict) and payload.keys() == {"query"}:
         return invoke_browser_api(

@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
+from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL, author_match
 from jiuwen_memory.common.time_utils import as_utc
 from jiuwen_memory.common.type_def import (
     FanOutCandidate,
@@ -22,9 +23,11 @@ from jiuwen_memory.common.type_def import (
     MemoryUnit,
     PredicateCandidate,
     Scope,
+    Segment,
 )
 from jiuwen_memory.common.type_def.memory_filter import (
     IS_CREDENTIAL_FILTER_FIELD,
+    is_collective_diary,
     matches_memory_unit,
 )
 from jiuwen_memory.common.type_def.retrieval_filter import passes_lifecycle
@@ -46,6 +49,25 @@ _LOCAL_OWNER = Scope(org="__default__", user="__default__")
 _LOCAL_PATH = f"{DIRECTORY}/{BASENAME}"
 _PATH = re.compile(rf"{DIRECTORY}/[0-9a-f]{{64}}/{re.escape(BASENAME)}")
 _LEGACY_PATH = re.compile(rf"users/[0-9a-f]{{64}}/{DIRECTORY}/{re.escape(BASENAME)}")
+
+
+def split_keywords(body: str) -> tuple[str, str]:
+    """Read optional trailing metadata without requiring it for profile publication."""
+    text, _, last = body.rstrip().rpartition("\n")
+    if not re.match(r"^\s*<!--\s*keywords\b", last, re.IGNORECASE):
+        return body, ""
+    match = re.fullmatch(r"\s*<!--\s*keywords:\s*([^<>]+?)\s*-->", last, re.IGNORECASE)
+    cleaned = text.rstrip() + "\n" if text.strip() else ""
+    if not match:
+        _, close, remainder = last.partition("-->")
+        if close and remainder.strip():
+            prefix = f"{text}\n" if text else ""
+            return f"{prefix}{remainder}\n", ""
+        return cleaned, ""
+    terms = [term.strip() for term in match[1].split("|")]
+    if len(terms) > 6 or any(not 2 <= len(term) <= 20 or term.isdecimal() for term in terms):
+        return cleaned, ""
+    return cleaned, " | ".join(dict.fromkeys(terms))
 
 
 def profile_id(scope: Scope) -> str:
@@ -76,29 +98,22 @@ def candidates(scope: Scope) -> FanOutCandidate:
 
 
 def accepts_input(unit: MemoryUnit) -> bool:
-    """Accept personal memories and explicitly shareable cross-context evidence."""
+    """Use owner evidence across contexts, subject to per-unit read authorization."""
     metadata = unit.system_metadata
-    destination = metadata.get("collective_destination")
-    if destination in {"project", "team", "agent"}:
-        return metadata.get("shareable") is True and metadata.get("memory_class") != "daily_memory"
-    path = str(metadata.get("md_filename", "")).replace("\\", "/")
-    if path.startswith(("memory/team_memory/", "memory/teams/")):
+    author = metadata.get(AUTHOR_PRINCIPAL)
+    if author is not None and not author_match(unit.scope, author):
         return False
-    if destination:
+    if is_collective_diary(metadata):
+        return False
+    destination = metadata.get("collective_destination")
+    if destination == "user_profile":
         return (
-            destination == "user_profile"
-            and metadata.get("memory_class") == "user_profile"
+            metadata.get("memory_class") == "user_profile"
             and metadata.get("shareable") is True
             and not unit.scope.agent
             and not unit.scope.session
         )
-    if metadata.get("team") or metadata.get("group"):
-        return False
-    if metadata.get("memory_class") == "user_profile":
-        return True
-    return metadata.get("memory_scene") != "team" and metadata.get("project") in (
-        None, "", "default",
-    )
+    return destination in (None, "", "project", "team", "agent")
 
 
 def _matches_input(unit: MemoryUnit, filters: FilterExpr) -> bool:
@@ -245,6 +260,17 @@ def read_summary(path: Path, load_headers: Callable[[], dict[str, str]]) -> str 
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     header = load_headers().get(digest) or _legacy_summary_headers(path).get(digest)
     return header + body if isinstance(header, str) and _SUMMARY_HEADER.fullmatch(header) else body
+
+
+def split_summary(text: str) -> tuple[str, str]:
+    """Protect only the body. Cursor and revision evidence are not model text."""
+    match = _CURSOR.match(text) or _SUMMARY_HEADER.match(text)
+    return (match[0], text[match.end():]) if match else ("", text)
+
+
+def summary_unit(scope: Scope, relative: str, body: str) -> MemoryUnit:
+    identifier = "dreaming-" + hashlib.sha256(relative.encode()).hexdigest()
+    return MemoryUnit(id=identifier, scope=scope, segments=[Segment(content=body)])
 
 
 def replace_summary(

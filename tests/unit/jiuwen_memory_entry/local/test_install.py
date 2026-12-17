@@ -8,7 +8,7 @@ import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -19,10 +19,17 @@ from jiuwen_memory_entry.local import cli
 from jiuwen_memory_entry.local import discovery as discovery_module
 from jiuwen_memory_entry.local import install as install_module
 from jiuwen_memory_entry.local import maintenance as maintenance_module
+from jiuwen_memory_entry.local import scan as scan_module
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexMcpWriter
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.install import connect, disconnect
+from jiuwen_memory_entry.local.scan import (
+    SCAN_IGNORE_RESTORE_FAILED,
+    ScanIgnoreSnapshot,
+    instance_key,
+    load_scan_grant,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -128,6 +135,43 @@ def _hooks(tmp_path) -> dict:
     return json.loads((tmp_path / "codex" / "hooks.json").read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("host", ["codex", "hermes"])
+def test_ambiguous_legacy_config_reports_a_specific_migration_issue(
+    home, tmp_path, monkeypatch, host
+):
+    import sys
+
+    import tomlkit
+
+    from jiuwen_memory_entry.local.portal_catalog import client_cards
+
+    host_home = tmp_path / host
+    host_home.mkdir()
+    monkeypatch.setenv(f"JIUWEN_{host.upper()}_HOME", str(host_home))
+    config = host_home / ("config.toml" if host == "codex" else "config.yaml")
+    entry = {
+        "command": sys.executable if host == "codex" else "python",
+        "args": ["-m", "jiuwen_memory_adapter.continuity.mcp"],
+        "env": {"JIUWEN_MEMORY_INSTALL": f"{host}-0000000000000000"},
+    }
+    data = {"mcp_servers": {"jiuwen-memory": entry}}
+    config.write_text(
+        tomlkit.dumps(data) if host == "codex" else yaml.safe_dump(data), encoding="utf-8",
+    )
+    before = config.read_bytes()
+
+    result = connect(home, host, hooks=False)
+
+    assert result.state == "incomplete" and result.issue == "legacy_host_config"
+    assert "JIUWEN_MEMORY_HOME" in result.message
+    assert config.read_bytes() == before
+    stored = install_module.select_install(home, host, install_id=result.install_id)
+    assert stored.mcp_check == "legacy_host_config"
+    snapshot = {"instances": [{"host": host, "instance": asdict(stored.instance)}]}
+    cards = [card for card in client_cards(snapshot, [stored]) if card["host"] == host]
+    assert any(card["status"] == "failed" and card["issue"] == result.issue for card in cards)
+
+
 def test_swarm_cli_defaults_to_plugin_controlled_capture(home, monkeypatch):
     monkeypatch.delenv("JIUWEN_SWARM_CONFIG", raising=False)
 
@@ -156,6 +200,230 @@ def test_new_host_selects_capture_and_install_identity_through_registry(home, mo
     assert connect(
         home, host, capture="task", write_host_config=False,
     ).state == "incomplete"
+
+
+def test_connected_dsh_profile_rejects_policy_change_without_rewriting(
+    home, tmp_path, monkeypatch
+):
+    root = tmp_path / "dsh"
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    install_id = "dsh-0123456789abcdef"
+    install_module._write_record(
+        home,
+        install_module.Installation(
+            install_id=install_id,
+            host="dsh",
+            connector_id=install_id,
+            actor=Scope(org="local", agent=install_id),
+            project="default",
+            state=install_module.STATE_CONNECTED,
+            capture="task",
+            instance=install_module.InstanceRef("dsh", str(root), profile="desktop"),
+        ),
+    )
+
+    result = connect(home, "dsh", profile="desktop", capture="off")
+
+    assert result.state == "incomplete"
+    assert "requested capture not applied" in result.message
+    assert install_module._load_install(home, install_id).capture == "task"
+    assert FakeClient.calls == []
+
+
+def test_connected_dsh_reconnect_repairs_missing_mcp_with_same_token(
+    home, tmp_path, monkeypatch
+):
+    root = tmp_path / "dsh"
+    (root / "profiles" / "desktop").mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+
+    first = connect(home, "dsh", profile="desktop", confirm=lambda _text: True)
+
+    assert first.state == "complete", first.message
+    patch = root / "profiles" / "desktop" / "cordis.patch.yml"
+    token_path = home.installs_dir / first.install_id / "token"
+    token = token_path.read_bytes()
+    assert patch.is_file()
+    current = install_module._load_install(home, first.install_id)
+    install_module._update_record(home, current, mcp_check="mcp_missing")
+    patch.unlink()
+
+    second = connect(home, "dsh", profile="desktop", confirm=lambda _text: True)
+
+    assert second.state == "complete", second.message
+    assert second.install_id == first.install_id
+    assert patch.is_file()
+    assert token_path.read_bytes() == token
+    assert len(list(home.installs_dir.glob("*/install.json"))) == 1
+    assert install_module._load_install(home, first.install_id).mcp_check == "verified"
+
+
+def test_connected_dsh_reconnect_reports_modified_mcp_without_rewriting(
+    home, tmp_path, monkeypatch
+):
+    root = tmp_path / "dsh"
+    (root / "profiles" / "desktop").mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    first = connect(home, "dsh", profile="desktop", confirm=lambda _text: True)
+    patch = root / "profiles" / "desktop" / "cordis.patch.yml"
+    data = yaml.safe_load(patch.read_text(encoding="utf-8"))
+    data[0]["insert"][0]["config"]["args"] = ["-m", "other_module"]
+    patch.write_text(yaml.safe_dump(data), encoding="utf-8")
+    before = patch.read_bytes()
+    token = (home.installs_dir / first.install_id / "token").read_bytes()
+
+    second = connect(home, "dsh", profile="desktop", confirm=lambda _text: True)
+
+    assert second.state == "incomplete"
+    assert second.issue == "host_config_conflict"
+    assert patch.read_bytes() == before
+    assert (home.installs_dir / first.install_id / "token").read_bytes() == token
+    assert len(list(home.installs_dir.glob("*/install.json"))) == 1
+
+
+def _legacy_shared_dsh(home, root, monkeypatch):
+    from jiuwen_memory_entry.local.hosts.dsh import DshMcpWriter
+
+    for profile in ("desktop", "web"):
+        (root / "profiles" / profile).mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    install_id = "dsh-0123456789abcdef"
+    legacy = install_module.Installation(
+        install_id=install_id,
+        host="dsh",
+        connector_id=install_id,
+        actor=Scope(org="local", agent=install_id),
+        project="default",
+        state=install_module.STATE_CONNECTED,
+        mcp_check="verified",
+        hooks=False,
+        profile="default",
+    )
+    install_module._write_record(home, legacy)
+    written = DshMcpWriter().merge(install_module._host_install(home, legacy))
+    legacy = install_module._update_record(
+        home, legacy, entries=[install_module._entry_record(entry) for entry in written]
+    )
+    install_module.step_token(home, legacy)
+    install_module.step_connector(home, legacy)
+    return legacy
+
+
+def test_connect_rejects_active_legacy_shared_dsh_without_migrating(
+    home, tmp_path, monkeypatch
+):
+    legacy = _legacy_shared_dsh(home, tmp_path / "dsh", monkeypatch)
+    before = install_module._record_path(home, legacy.install_id).read_bytes()
+    token_path = home.installs_dir / legacy.install_id / "token"
+    token = token_path.read_bytes()
+
+    result = connect(home, "dsh", profile="desktop", confirm=lambda _text: True)
+
+    assert result.state == "incomplete"
+    assert "conflicting DSH installations" in result.message
+    assert len(list(home.installs_dir.glob("*/install.json"))) == 1
+    assert install_module._record_path(home, legacy.install_id).read_bytes() == before
+    assert token_path.read_bytes() == token
+
+
+def test_disconnected_legacy_shared_dsh_does_not_block_profile_reconnect(
+    home, tmp_path, monkeypatch
+):
+    legacy = _legacy_shared_dsh(home, tmp_path / "dsh", monkeypatch)
+    disconnect(home, legacy.install_id)
+    stored = install_module._load_install(home, legacy.install_id)
+    assert stored.state == install_module.STATE_DISCONNECTED
+    assert stored.entries == []
+    assert set(stored.disconnected_profiles) == {"desktop", "web"}
+
+    desktop = connect(home, "dsh", profile="desktop", confirm=lambda _text: True)
+    web = connect(home, "dsh", profile="web", confirm=lambda _text: True)
+
+    assert desktop.state == web.state == "complete"
+    assert len({legacy.install_id, desktop.install_id, web.install_id}) == 3
+    assert len(list(home.installs_dir.glob("*/install.json"))) == 3
+    retained = install_module._load_install(home, legacy.install_id)
+    assert retained.state == install_module.STATE_DISCONNECTED
+    assert retained.entries == []
+
+    root = tmp_path / "dsh"
+    for profile, install_id in (
+        ("desktop", desktop.install_id),
+        ("web", web.install_id),
+    ):
+        patch = root / "profiles" / profile / "cordis.patch.yml"
+        assert install_id in patch.read_text(encoding="utf-8")
+
+
+def test_default_connect_rejects_legacy_shared_dsh_without_migrating(
+    home, tmp_path, monkeypatch
+):
+    from jiuwen_memory_entry.local.hosts.dsh import DshMcpWriter
+
+    legacy = _legacy_shared_dsh(home, tmp_path / "dsh", monkeypatch)
+    token_path = home.installs_dir / legacy.install_id / "token"
+    token = token_path.read_bytes()
+    assert {ref.profile for ref in install_module.covered_instances(legacy)} == {
+        "desktop",
+        "web",
+    }
+
+    assert cli.main(["connect", "dsh", "--yes", "--home", str(home.root)]) == 1
+
+    records = list(home.installs_dir.glob("*/install.json"))
+    assert len(records) == 1
+    stored = install_module._load_install(home, legacy.install_id)
+    assert install_module.install_instance_ref(stored).profile == "default"
+    assert {ref.profile for ref in install_module.covered_instances(stored)} == {
+        "desktop",
+        "web",
+    }
+    assert token_path.read_bytes() == token
+    host_install = install_module._host_install(home, stored)
+    for profile in ("desktop", "web"):
+        assert DshMcpWriter().verify(replace(host_install, profile=profile))
+
+
+def test_dsh_conflicting_records_fail_before_install_side_effects(home, tmp_path, monkeypatch):
+    root = tmp_path / "dsh"
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    for install_id in ("dsh-first", "dsh-second"):
+        install_module._write_record(
+            home,
+            install_module.Installation(
+                install_id=install_id,
+                host="dsh",
+                connector_id=install_id,
+                actor=Scope(org="local", agent=install_id),
+                project="default",
+                state=install_module.STATE_CONNECTED,
+                instance=install_module.InstanceRef("dsh", str(root), profile="web"),
+            ),
+        )
+    assert install_module.dsh_profile_status(
+        home, install_module.InstanceRef("dsh", str(root), profile="web")
+    ).state == "conflict"
+
+    result = connect(home, "dsh", profile="web")
+
+    assert result.state == "incomplete"
+    assert "conflicting DSH installations" in result.message
+    assert FakeClient.calls == []
+    assert len(list(home.installs_dir.glob("*/install.json"))) == 2
+
+
+def test_dsh_host_directory_accepts_a_path_alias(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("symlink creation is privilege-dependent on Windows")
+    real = tmp_path / "real-dsh"
+    real.mkdir()
+    alias = tmp_path / "alias-dsh"
+    alias.symlink_to(real, target_is_directory=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(real))
+
+    assert install_module.host_directory_matches(
+        install_module.InstanceRef("dsh", str(alias), profile="desktop")
+    )
 
 
 @pytest.mark.parametrize("capture", ["off", "task"])
@@ -204,6 +472,7 @@ def test_connect_merges_host_entries_and_registers_connector(home, tmp_path):
     digest = hashlib.sha256(result.install_id.encode("utf-8")).hexdigest()[:16]
     assert actor["agent"] == f"codex-{digest}"
     assert connectors[result.install_id]["projects"] == ["default"]
+    assert connectors[result.install_id]["source_app"] == "codex"
 
 
 def test_bridge_failure_leaves_host_untouched_and_retry_reuses_id(home, tmp_path, monkeypatch):
@@ -374,6 +643,73 @@ def test_connect_and_disconnect_preserve_latest_sync_policy(home, monkeypatch):
     assert (record["state"], record["sync"]["interval"]) == ("disconnected", 120)
 
 
+def test_hermes_reconnect_keeps_modified_skill_and_rechecks_mcp(home, tmp_path, monkeypatch):
+    hermes = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes))
+    bridge_checks = []
+    monkeypatch.setattr(
+        install_module,
+        "check_bridge",
+        lambda host_install, _run_dir: bridge_checks.append(host_install.install_id),
+    )
+    first = connect(home, "hermes", hooks=False)
+    assert first.state == "complete", first.message
+    old_token = (home.installs_dir / first.install_id / "token").read_text().strip()
+    skill = hermes / "skills" / "jiuwen-memory" / "SKILL.md"
+    manifest = skill.with_name(".jiuwen-memory.json")
+    skill.write_bytes(skill.read_bytes() + b"\ncurator note\n")
+    skill_before, manifest_before = skill.read_bytes(), manifest.read_bytes()
+
+    def configured_server():
+        config_path = hermes / "config.yaml"
+        if not config_path.exists():
+            return None
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        return (config.get("mcp_servers") or {}).get("jiuwen-memory")
+
+    kept = disconnect(home, first.install_id)
+
+    assert len(kept) == 1 and kept[0].layer == "skill"
+    assert configured_server() is None
+    assert skill.read_bytes() == skill_before
+    assert manifest.read_bytes() == manifest_before
+    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    assert store.resolve(old_token) is None
+    store.close()
+
+    second = connect(home, "hermes", hooks=False, preserve_modified_skill=True)
+
+    assert second.state == "complete", second.message
+    assert second.install_id == first.install_id
+    assert second.preserved_modified_skill
+    assert configured_server()["env"]["JIUWEN_MEMORY_INSTALL"] == (
+        first.install_id
+    )
+    new_token = (home.installs_dir / second.install_id / "token").read_text().strip()
+    assert new_token != old_token
+    assert skill.read_bytes() == skill_before
+    assert manifest.read_bytes() == manifest_before
+    assert bridge_checks == [first.install_id, first.install_id]
+
+    kept = disconnect(home, second.install_id)
+
+    assert len(kept) == 1 and kept[0].layer == "skill"
+    assert configured_server() is None
+    assert skill.read_bytes() == skill_before
+    assert manifest.read_bytes() == manifest_before
+
+    (hermes / "config.yaml").write_text(
+        yaml.safe_dump({"mcp_servers": {"jiuwen-memory": {"command": "other-server"}}}),
+        encoding="utf-8",
+    )
+    failed = connect(home, "hermes", hooks=False, preserve_modified_skill=True)
+
+    assert failed.state == "incomplete"
+    assert failed.issue == "host_config_conflict"
+    assert skill.read_bytes() == skill_before
+    assert manifest.read_bytes() == manifest_before
+
+
 def test_concurrent_connects_keep_both_connections(home, tmp_path, monkeypatch):
     from jiuwen_memory_entry.local.hosts.dsh import DshHookWriter, DshMcpWriter
 
@@ -387,7 +723,12 @@ def test_concurrent_connects_keep_both_connections(home, tmp_path, monkeypatch):
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(
             pool.map(
-                lambda host: connect(home, host, confirm=lambda _text: True),
+                lambda host: connect(
+                    home,
+                    host,
+                    profile="desktop" if host == "dsh" else "",
+                    confirm=lambda _text: True,
+                ),
                 ("codex", "dsh"),
             )
         )
@@ -637,3 +978,122 @@ def test_reconnect_with_hooks_off_removes_previous_hook_layer(home, tmp_path):
     assert not (tmp_path / "codex/hooks.json").exists()
     assert (tmp_path / "codex/config.toml").exists()
     assert disconnect(home, first.install_id) == []
+
+
+def test_cli_reconnect_restores_the_disconnected_instance(home, tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
+    assert cli.main(["connect", "hermes", "--home", str(home.root), "--yes"]) == 0
+    first = install_module._find_install(home, "hermes")
+    assert first is not None
+    install_module.disconnect(home, first.install_id)
+    key = instance_key("hermes", asdict(install_module.install_instance_ref(first)))
+    assert load_scan_grant(home).dismissed == (key,)
+
+    assert cli.main(["connect", "hermes", "--home", str(home.root), "--yes"]) == 0
+
+    stored = install_module._find_install(home, "hermes")
+    assert stored is not None and stored.state == "connected"
+    grant = load_scan_grant(home)
+    assert grant.dismissed == ()
+    assert key in grant.included
+
+
+def test_scan_state_restore_failure_is_reported_after_host_connect(
+    home, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
+    connected = connect(home, "hermes", confirm=lambda _: True)
+    assert connected.state == "complete"
+    first = install_module._load_install(home, connected.install_id)
+    assert first is not None
+    install_module.disconnect(home, first.install_id)
+    key = instance_key("hermes", asdict(install_module.install_instance_ref(first)))
+    assert load_scan_grant(home).dismissed == (key,)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("scan.json is not writable")
+
+    monkeypatch.setattr(scan_module, "restore_after_connect", fail)
+
+    result = connect(home, "hermes", confirm=lambda _: True, restore_scan=True)
+
+    assert (result.state, result.issue) == ("partial", SCAN_IGNORE_RESTORE_FAILED)
+    assert "scan state could not be restored" in result.message
+    assert "scan include" in result.message
+    stored = install_module._load_install(home, first.install_id)
+    assert stored is not None and stored.state == "connected"
+    assert load_scan_grant(home).dismissed == (key,)
+
+
+def test_connect_reuses_the_provided_scan_snapshot(home, tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
+    connected = connect(home, "hermes", confirm=lambda _: True)
+    assert connected.state == "complete"
+    first = install_module._load_install(home, connected.install_id)
+    assert first is not None
+    install_module.disconnect(home, first.install_id)
+    key = instance_key("hermes", asdict(install_module.install_instance_ref(first)))
+    assert load_scan_grant(home).dismissed == (key,)
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("connect must not take a second scan snapshot")
+
+    monkeypatch.setattr(scan_module, "scan_ignore_snapshot", fail)
+
+    result = connect(
+        home,
+        "hermes",
+        confirm=lambda _: True,
+        restore_scan=True,
+        ignored_before=ScanIgnoreSnapshot(),
+    )
+
+    assert result.state == "complete"
+    assert load_scan_grant(home).dismissed == (key,), "the caller snapshot decides what to restore"
+
+
+def test_disconnect_waits_for_connect_restore_and_wins(home, tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
+    connected = connect(home, "hermes", confirm=lambda _: True)
+    assert connected.state == "complete"
+    first = install_module._load_install(home, connected.install_id)
+    assert first is not None
+    install_module.disconnect(home, first.install_id)
+    key = instance_key("hermes", asdict(install_module.install_instance_ref(first)))
+    assert load_scan_grant(home).dismissed == (key,)
+
+    restore_started = threading.Event()
+    release = threading.Event()
+    original = scan_module.restore_after_connect
+
+    def blocked(_home, install, **kwargs):
+        restore_started.set()
+        assert release.wait(10)
+        original(_home, install, **kwargs)
+
+    monkeypatch.setattr(scan_module, "restore_after_connect", blocked)
+    result = {}
+
+    def reconnect():
+        result["connect"] = cli.main(
+            ["connect", "hermes", "--home", str(home.root), "--yes"]
+        )
+
+    worker = threading.Thread(target=reconnect)
+    worker.start()
+    assert restore_started.wait(10)
+    disconnector = threading.Thread(
+        target=install_module.disconnect, args=(home, first.install_id)
+    )
+    disconnector.start()
+    disconnector.join(0.3)
+    assert disconnector.is_alive(), "disconnect must wait for the connect instance lock"
+    release.set()
+    worker.join(10)
+    disconnector.join(10)
+
+    assert not worker.is_alive() and not disconnector.is_alive()
+    assert result.get("connect") == 0
+    stored = install_module._load_install(home, first.install_id)
+    assert stored is not None and stored.state == "disconnected"
+    assert load_scan_grant(home).dismissed == (key,)

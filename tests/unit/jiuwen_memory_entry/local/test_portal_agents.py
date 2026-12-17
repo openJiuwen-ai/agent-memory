@@ -14,6 +14,7 @@ from jiuwen_memory_entry.local.hosts.codex import CodexMcpWriter
 from jiuwen_memory_entry.local.hosts.dsh import DshMcpWriter
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
+    HostWriteResult,
     Installation,
     InstanceRef,
     _entry_record,
@@ -30,10 +31,18 @@ from jiuwen_memory_entry.local.portal_catalog import (
 )
 from jiuwen_memory_entry.local.scan import (
     HOST_HOME_VARIABLES,
+    SCAN_IGNORE_RESTORE_FAILED,
+    SCAN_RUNTIME_SAVE_FAILED,
+    ProbeResult,
     ScanGrant,
+    ScanIgnoreSnapshot,
+    ScanReport,
+    dismiss_instance,
     instance_key,
+    load_scan_grant,
     save_scan_grant,
 )
+from tests.unit.jiuwen_memory_entry.local.fixtures import connect_double
 
 pytestmark = pytest.mark.unit
 
@@ -119,21 +128,29 @@ def test_disconnection_reconnects_only_the_selected_profile(home, monkeypatch, t
         instance=InstanceRef("hermes", str(root), profile="one"),
     )
     _write_record(home, old)
+    dismiss_instance(home, "hermes", {"config_root": str(root), "profile": "one"})
     snapshot = portal_agents.run_action(home, "scan", "")["snapshot"]
     cards = {c["variant"]: c for c in client_cards(snapshot, [old]) if c["host"] == "hermes"}
     assert cards["one"]["status"] == "disconnected" and cards["two"]["status"] == "available"
-    calls = []
 
-    def connect(_home, host, **options):
-        calls.append((host, options))
-        return install.ConnectResult("new-one", "complete", "connected")
+    def instance_for(_host, options):
+        profile = options.get("profile")
+        assert isinstance(profile, str)
+        return {"config_root": str(root), "profile": profile}
 
-    monkeypatch.setattr(install, "connect", connect)
+    fake_connect, calls = connect_double(
+        home, instance=instance_for, install_id="new-one", require_snapshot=True
+    )
+    monkeypatch.setattr(install, "connect", fake_connect)
     assert not portal_agents.run_action(home, "connect", cards["one"]["target"])["issues"]
     ((host, options),) = calls
-    assert host == "hermes" and options["profile"] == "one" and options["hooks"] is None
-    assert not portal_agents.load_scan_grant(home).allowed
-    assert portal_agents.load_scan_grant(home).included == (
+    assert host == "hermes" and options.get("profile") == "one"
+    assert options.get("hooks") is None
+    assert options.get("restore_scan") is True
+    grant = portal_agents.load_scan_grant(home)
+    assert not grant.allowed
+    assert grant.dismissed == ()
+    assert grant.included == (
         instance_key("hermes", {"config_root": str(root), "profile": "one"}),
     )
     (root / "profiles" / "two" / "config.yaml").unlink()
@@ -141,6 +158,49 @@ def test_disconnection_reconnects_only_the_selected_profile(home, monkeypatch, t
         "target_changed"
     ]
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("state", ["incomplete", "aborted"])
+def test_failed_portal_connect_keeps_the_dismissal(home, monkeypatch, tmp_path, state):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    profile = root / "profiles" / "one"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").touch()
+    instance = {"config_root": str(root.resolve()), "profile": "one"}
+    dismiss_instance(home, "hermes", instance)
+    before = load_scan_grant(home)
+    monkeypatch.setattr(
+        install, "connect", lambda *_args, **_kwargs: install.ConnectResult("hermes-1", state)
+    )
+
+    result = portal_agents.run_action(home, "connect", probe_target("hermes", instance))
+
+    assert result["issues"] == ["connect_failed:hermes"]
+    assert load_scan_grant(home) == before, (
+        "a failed or cancelled Portal connect changes no scan state"
+    )
+
+
+@pytest.mark.parametrize("reason", [SCAN_IGNORE_RESTORE_FAILED, SCAN_RUNTIME_SAVE_FAILED])
+def test_partial_portal_connect_reports_the_scan_state_failure(
+    home, monkeypatch, tmp_path, reason
+):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    profile = root / "profiles" / "one"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").touch()
+    instance = {"config_root": str(root.resolve()), "profile": "one"}
+    monkeypatch.setattr(
+        install,
+        "connect",
+        lambda *_args, **_kwargs: install.ConnectResult(
+            "hermes-1", "partial", issue=reason, message="scan state failed"
+        ),
+    )
+
+    result = portal_agents.run_action(home, "connect", probe_target("hermes", instance))
+
+    assert result["issues"] == [f"scan_state_failed:hermes:{reason}"]
 
 
 def test_install_in_another_root_cannot_capture_a_new_connection(home, tmp_path, monkeypatch):
@@ -205,6 +265,120 @@ def test_snapshot_accepts_new_fields_and_skips_only_unusable_instances(home):
     assert read_snapshot(home) == {}
 
 
+def _http_hermes_connect_case(tmp_path, monkeypatch):
+    state_home = MemoryHome(tmp_path / "http-state")
+    http = http_agents.HttpAgentTarget(8137, Scope(org="local", user="tester"))
+    http.prepare_home(state_home)
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(root))
+    monkeypatch.setattr(
+        http_agents, "step_hosts", lambda *_args, **_kwargs: HostWriteResult([])
+    )
+    instance = {"config_root": str(root.resolve()), "profile": "default"}
+    key = instance_key("hermes", instance)
+    save_scan_grant(state_home, ScanGrant(dismissed=(key,)))
+    result = ProbeResult(
+        host="hermes",
+        instance=instance,
+        evidence=(str(root),),
+        memory_roots=(str(root),),
+        importable=("fact",),
+        state="found",
+    )
+    return state_home, http, key, result
+
+
+def test_http_explicit_connect_restores_the_scan_state(tmp_path, monkeypatch):
+    state_home, http, key, result = _http_hermes_connect_case(tmp_path, monkeypatch)
+
+    connected = http.connect(state_home, result, restore_scan=True)
+
+    assert connected.state == "complete"
+    stored = _load_install(state_home, connected.install_id)
+    assert stored is not None and stored.state == STATE_CONNECTED
+    grant = load_scan_grant(state_home)
+    assert grant.dismissed == ()
+    assert key in grant.included
+
+
+def test_http_explicit_connect_restore_failure_keeps_the_installation(
+    tmp_path, monkeypatch
+):
+    state_home, http, key, result = _http_hermes_connect_case(tmp_path, monkeypatch)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("scan.json is not writable")
+
+    monkeypatch.setattr("jiuwen_memory_entry.local.scan.save_scan_grant", fail)
+
+    connected = http.connect(state_home, result, restore_scan=True)
+
+    assert connected.state == "partial"
+    assert connected.issue == SCAN_IGNORE_RESTORE_FAILED
+    assert "scan include" in connected.message
+    stored = _load_install(state_home, connected.install_id)
+    assert stored is not None and stored.state == STATE_CONNECTED
+    assert load_scan_grant(state_home).dismissed == (key,)
+
+
+def test_http_explicit_connect_reuses_the_provided_scan_snapshot(tmp_path, monkeypatch):
+    state_home, http, key, result = _http_hermes_connect_case(tmp_path, monkeypatch)
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("HTTP connect must not take a second scan snapshot")
+
+    monkeypatch.setattr(http_agents, "scan_ignore_snapshot", fail)
+
+    connected = http.connect(
+        state_home,
+        result,
+        restore_scan=True,
+        ignored_before=ScanIgnoreSnapshot(),
+    )
+
+    assert connected.state == "complete"
+    assert load_scan_grant(state_home).dismissed == (key,)
+
+
+def test_portal_http_connect_receives_the_pre_connect_snapshot(home, tmp_path):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    profile = root / "profiles" / "one"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").touch()
+    instance = {"config_root": str(root.resolve()), "profile": "one"}
+    seen = []
+
+    class FakeHttp:
+        @staticmethod
+        def prepare_home(home):
+            pass
+
+        @staticmethod
+        def connect(
+            home,
+            result,
+            *,
+            preserve_modified_skill=False,
+            restore_scan=False,
+            ignored_before=None,
+        ):
+            seen.append((restore_scan, ignored_before, preserve_modified_skill))
+            return install.ConnectResult("hermes-1", "complete", message="ok")
+
+    result = portal_agents.run_action(
+        home,
+        "connect",
+        probe_target("hermes", instance),
+        FakeHttp(),
+    )
+
+    assert result["issues"] == []
+    ((restore_scan, ignored_before, preserve_modified_skill),) = seen
+    assert restore_scan is True
+    assert isinstance(ignored_before, ScanIgnoreSnapshot)
+    assert preserve_modified_skill is True
+
+
 def test_failed_http_reconnect_persists_mcp_only_policy(tmp_path, monkeypatch):
     home = MemoryHome(tmp_path / "http-state")
     http = http_agents.HttpAgentTarget(8137, Scope(org="local", user="tester"))
@@ -231,6 +405,60 @@ def test_failed_http_reconnect_persists_mcp_only_policy(tmp_path, monkeypatch):
     stored = _load_install(home, previous.install_id)
     assert stored is not None and stored.mcp_check == "mcp_missing"
     assert stored.hooks is False and stored.capture == "off"
+
+
+def test_http_hermes_reconnect_forwards_preserved_skill_result(tmp_path, monkeypatch):
+    home = MemoryHome(tmp_path / "http-state")
+    http = http_agents.HttpAgentTarget(8137, Scope(org="local", user="tester"))
+    http.prepare_home(home)
+    hermes = tmp_path / "JIUWEN_HERMES_HOME"
+    hermes.mkdir()
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes))
+    calls = []
+
+    def preserve_skill(_home, _install, *, http_url="", preserve_modified_skill=False):
+        calls.append((http_url, preserve_modified_skill))
+        return install.HostWriteResult(
+            [], preserved_modified_skill=preserve_modified_skill
+        )
+
+    monkeypatch.setattr(http_agents, "step_hosts", preserve_skill)
+    result = http.connect(
+        home,
+        SimpleNamespace(
+            host="hermes",
+            instance={"config_root": str(hermes.resolve()), "profile": "default"},
+        ),
+        preserve_modified_skill=True,
+    )
+
+    assert result.state == "complete", (result.issue, result.message)
+    assert result.preserved_modified_skill
+    assert calls == [(http.url, True)]
+
+
+def test_connect_reports_preserved_modified_skill_as_information(home, tmp_path, monkeypatch):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    root.mkdir()
+    (root / "config.yaml").write_text("model: test\n", encoding="utf-8")
+    snapshot = portal_agents.run_action(home, "scan", "")["snapshot"]
+    hermes = next(
+        card for card in client_cards(snapshot, [])
+        if card["host"] == "hermes" and card["target"]
+    )
+    monkeypatch.setattr(
+        install,
+        "connect",
+        lambda *_args, **_kwargs: install.ConnectResult(
+            "hermes-0123456789abcdef",
+            "complete",
+            preserved_modified_skill=True,
+        ),
+    )
+
+    result = portal_agents.run_action(home, "connect", hermes["target"])
+
+    assert result["issues"] == ["kept_modified_skill"]
 
 
 def test_catalog_selects_newest_failed_install(tmp_path):
@@ -284,7 +512,7 @@ def test_status_checks_access_before_reading_local_state(home, tmp_path):
         portal_agents.portal_action({"action": "connect", "target": "anything", "path": "override"})
 
 
-def test_legacy_shared_dsh_install_cannot_disconnect_a_sibling():
+def test_legacy_shared_dsh_install_is_reported_as_conflict():
     both = Installation(
         "old-dsh",
         "dsh",
@@ -295,13 +523,99 @@ def test_legacy_shared_dsh_install_cannot_disconnect_a_sibling():
         instance=InstanceRef("dsh", "/dsh"),
     )
     cards = [c for c in client_cards({}, [both]) if c["host"] == "dsh"]
-    assert [(c["variant"], c["status"], c["target"], c["verify_target"]) for c in cards] == [
-        ("desktop", "unverified", None, "old-dsh"),
-        ("web", "unverified", None, "old-dsh"),
+    assert [(c["variant"], c["conflict"], c["target"]) for c in cards] == [
+        ("desktop", True, None),
+        ("web", True, None),
+    ]
+    assert all(c["install_ids"] == ["old-dsh"] for c in cards)
+    assert all("verify_target" not in c for c in cards)
+
+
+def test_dsh_conflict_is_one_card_without_an_action_target():
+    root = "/dsh"
+    records = [
+        Installation(
+            install_id=install_id,
+            host="dsh",
+            connector_id=install_id,
+            actor=Scope(org="local", agent=install_id),
+            project="default",
+            state=STATE_CONNECTED,
+            instance=InstanceRef("dsh", root, profile="desktop"),
+        )
+        for install_id in ("dsh-one", "dsh-two")
+    ]
+    snapshot = {
+        "at": 1,
+        "instances": [{
+            "host": "dsh",
+            "instance": {"config_root": root, "profile": "desktop"},
+        }],
+    }
+
+    cards = [card for card in client_cards(snapshot, records) if card["host"] == "dsh"]
+
+    desktop = [card for card in cards if card["variant"] == "desktop"]
+    assert len(desktop) == 1
+    assert desktop[0]["conflict"] is True
+    assert desktop[0]["target"] is None and "verify_target" not in desktop[0]
+    assert set(desktop[0]["install_ids"]) == {"dsh-one", "dsh-two"}
+
+
+def test_dsh_cards_keep_different_config_roots_separate():
+    roots = ("/dsh-a", "/dsh-b")
+    snapshot = {
+        "at": 1,
+        "instances": [
+            {
+                "host": "dsh",
+                "instance": {"config_root": root, "profile": "desktop"},
+            }
+            for root in roots
+        ],
+    }
+
+    desktop = [
+        card for card in client_cards(snapshot, [])
+        if card["host"] == "dsh" and card["variant"] == "desktop"
     ]
 
+    assert len(desktop) == 2
+    assert {card["label"] for card in desktop} == {"dsh-a", "dsh-b"}
+    assert len({card["target"] for card in desktop}) == 2
 
-def test_catalog_hides_legacy_dsh_terminal_without_splitting_its_install():
+
+def test_portal_reports_conflict_when_a_dsh_card_becomes_stale(home, monkeypatch):
+    instance = {"config_root": "/dsh", "profile": "desktop"}
+    for install_id in ("dsh-one", "dsh-two"):
+        _write_record(
+            home,
+            Installation(
+                install_id=install_id,
+                host="dsh",
+                connector_id=install_id,
+                actor=Scope(org="local", agent=install_id),
+                project="default",
+                state=STATE_CONNECTED,
+                instance=InstanceRef("dsh", **instance),
+            ),
+        )
+    result = ProbeResult(
+        host="dsh",
+        instance=instance,
+        evidence=(),
+        memory_roots=(),
+        importable=(),
+        state="found",
+    )
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _grant: ScanReport([result], [], []))
+
+    response = portal_agents.run_action(home, "connect", probe_target("dsh", instance))
+
+    assert response["issues"] == ["connect_failed:dsh:host_config_conflict"]
+
+
+def test_catalog_reports_active_legacy_shared_as_conflict():
     old = Installation(
         "old-dsh", "dsh", "old-dsh", Scope(org="local", agent="dsh"), "default",
         state=STATE_CONNECTED, instance=InstanceRef("dsh", "/dsh"),
@@ -317,11 +631,13 @@ def test_catalog_hides_legacy_dsh_terminal_without_splitting_its_install():
     cards = [c for c in client_cards(snapshot, [old, terminal]) if c["host"] == "dsh"]
 
     assert [(c["variant"], c["status"], c["target"]) for c in cards] == [
-        ("desktop", "unverified", None),
+        ("desktop", "failed", None),
         ("web", "missing", None),
     ]
-    assert cards[0]["verify_target"] == "old-dsh"
-    assert cards[0]["import_target"] == "old-dsh"
+    assert cards[0]["conflict"] is True
+    assert cards[0]["install_ids"] == ["old-dsh"]
+    assert "verify_target" not in cards[0]
+    assert "import_target" not in cards[0]
     assert "import_target" not in cards[1]
 
 
@@ -491,7 +807,7 @@ def test_legacy_record_uses_recorded_config_path_and_does_not_claim_other_roots(
     assert [c["status"] for c in codex] == ["available", "available"]
 
 
-def test_legacy_dsh_single_profile_remains_independent_after_disconnect(tmp_path):
+def test_disconnected_legacy_dsh_does_not_block_available_profiles(tmp_path):
     path = tmp_path / "profiles/desktop/cordis.patch.yml"
     old = Installation("old", "dsh", "old", Scope(org="local"), "default",
                        state=STATE_CONNECTED, entries=[{"path": str(path)}])
@@ -504,4 +820,5 @@ def test_legacy_dsh_single_profile_remains_independent_after_disconnect(tmp_path
         for p in ("desktop", "web")
     ]}
     rows = [c for c in client_cards(snapshot, [removed]) if c["host"] == "dsh"]
-    assert [row["status"] for row in rows] == ["disconnected", "available"]
+    assert [row["status"] for row in rows] == ["available", "available"]
+    assert all(row["target"] for row in rows)

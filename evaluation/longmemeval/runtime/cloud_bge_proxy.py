@@ -5,13 +5,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 
 class State:
@@ -22,7 +26,6 @@ class State:
         self.dimension = args.dimension
         self.timeout = args.timeout
         self.audit = Path(args.audit_jsonl)
-        self.audit.parent.mkdir(parents=True, exist_ok=True)
         self.sem = threading.Semaphore(args.max_concurrency)
         self.lock = threading.Lock()
         self.metrics = {
@@ -39,8 +42,12 @@ class State:
     def record(self, event: dict) -> None:
         payload = {"ts": time.time(), **event}
         with self.lock:
-            with self.audit.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            try:
+                self.audit.parent.mkdir(parents=True, exist_ok=True)
+                with self.audit.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            except OSError as exc:
+                logger.error("代理审计写入失败: %s", type(exc).__name__)
 
     def bump(self, key: str, amount: int = 1) -> None:
         with self.lock:
@@ -75,6 +82,7 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
+                    "instance_id": os.getenv("LONGMEMEVAL_PROXY_INSTANCE_ID"),
                     "backend": "openai-compatible-cloud-embedding",
                     "model": self.state.model,
                     "dimension": self.state.dimension,

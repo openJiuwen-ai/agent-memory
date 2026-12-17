@@ -74,7 +74,7 @@ def test_registered_scene_uses_existing_provider_pipeline(tmp_path, monkeypatch)
             await provider.initialize(
                 user_id="user", scope_id="org", agent_id="reviewer", session_id="",
             )
-            assert len(provider.get_tool_schemas()) == 4
+            assert len(provider.get_tool_schemas()) == 5
             assert "Coding memory" in provider.system_prompt_block()
             result = json.loads(await provider.handle_tool_call(
                 TOOL_PREFIX + "write", {"content": "review fact"},
@@ -105,3 +105,11 @@ def test_scene_tool_schemas_are_not_shared(scene):
 def test_unknown_scene_does_not_use_work_defaults():
     with pytest.raises(ValueError, match="Unknown memory scene"):
         AgentMemoryMemoryProvider(scene="unknown")
+
+
+def test_delete_schema_allows_item_id_without_old_text():
+    from jiuwen_memory_adapter.jiuwenswarm.memory_tools import DELETE_MD_SCHEMA
+
+    assert DELETE_MD_SCHEMA["parameters"]["required"] == ["md_filename"]
+    assert "item_id" in DELETE_MD_SCHEMA["parameters"]["properties"]
+    assert "old_text or item_id" in DELETE_MD_SCHEMA["description"]

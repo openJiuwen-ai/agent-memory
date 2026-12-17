@@ -9,6 +9,17 @@ import urllib.request
 
 from jiuwen_memory_entry.local.discovery import Discovery, ServiceUnavailable
 
+SYNC_REQUEST_TIMEOUT = 120.0
+
+
+def is_connection_refused(error: BaseException) -> bool:
+    """Return whether an error chain represents a refused connection attempt."""
+    while isinstance(error, BaseException):
+        if isinstance(error, ConnectionRefusedError):
+            return True
+        error = getattr(error, "reason", None) or error.__cause__
+    return False
+
 
 class ServiceClient:
     """Bearer-token client bound to one discovery entry."""
@@ -105,8 +116,9 @@ class ServiceClient:
         request = urllib.request.Request(
             self._base + path, data=data, headers=headers, method=method
         )
+        request_timeout = self._timeout if timeout is None else timeout
         try:
-            with urllib.request.urlopen(request, timeout=timeout or self._timeout) as response:
+            with urllib.request.urlopen(request, timeout=request_timeout) as response:
                 raw = response.read()
                 return response.status, (json.loads(raw) if raw else {})
         except urllib.error.HTTPError as exc:
@@ -117,4 +129,15 @@ class ServiceClient:
                 body = {}
             return exc.code, body
         except (OSError, ValueError) as exc:
+            if isinstance(getattr(exc, "reason", exc), TimeoutError):
+                message = f"memory service request timed out after {request_timeout:g}s"
+                if (
+                    path in {"/local/sync", "/local/sync/recover"}
+                    and not (payload or {}).get("dry_run")
+                ):
+                    message += (
+                        "; sync may still be running. Check `jiuwen-memory sync status` "
+                        "before retrying; a timeout does not mean no data was written"
+                    )
+                raise ServiceUnavailable(message) from exc
             raise ServiceUnavailable(f"memory service is unreachable: {exc}") from exc

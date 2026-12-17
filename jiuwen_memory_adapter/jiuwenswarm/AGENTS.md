@@ -2,6 +2,14 @@
 
 ## 模块地图
 
+- `extension.py` 和 `security_install.py` 安装个人版 WorkSwarm 应用扩展。
+  `security_control.py` 与 `security_policy.py` 维护所有者设置、版本及 Worker 回执。
+  `security_host.py`、`security_worker.py` 和 `security_binding.py` 装配原生 Work 与 Code 会话。
+  security_credentials.py 复核实际 MCP 接收方和模型认证目标，调用通用凭据服务。
+  `security_memory_tools.py` 管理原生读写、团队、视频工具的权限边界和安全回执。
+  `ReadToolProjection` 在单轮内按主体和调用 ID 关联脱敏回执与授权内容，仅在模型请求副本中替换。
+  `security_rail.py`、`security_messages.py` 与 `security_delivery.py` 负责调用、消息和回复边界。
+
 | 文件 | 职责 |
 |---|---|
 | agent_memory_provider.py | Provider、HTTP/普通 SDK 客户端、共享 SDK continuity 客户端、本机服务客户端 `_LocalClient`；continuity_request 校验 DTO 并注入可信上下文 |
@@ -16,10 +24,34 @@
 
 ## 行为铁律
 
+- Swarm 侧栏显示 mV，设置页显示 memoryVault。写入脱敏状态只读展示记忆配置，Worker 回执只证明使用保护状态。会话使用保护开关只更新本地期望状态。
+- 新安装开启保护、原文读取、S2 和专用凭据使用，关闭 S3 原文读取。四个出口按 S2、S3
+  独立配置，默认自动继续。原样发送未获准时仅可改发允许且复检通过的脱敏候选。
+  升级不扩大已有授权，缺失策略的旧配置保留逐次审批。
+- 策略和使用保护开关共用修订号。新会话取 Worker 已应用的策略快照，已有会话保留原快照，原文读取、外发和凭据使用还要检查当前权限。
+- memoryVault 使用 WorkSwarm 0.2.10 的 Gateway 解析配置和扩展目录。管理页和 Worker 共用实例的 `infra/memoryvault`。
+- Gateway 拒绝损坏安装清单和无有效所有者会话的管理请求。Worker 保留记忆后端既有安全配置，遇到装配冲突时拒绝启动受保护路径。
+- 控制库初始化校验检测类别的展示标签、分组和默认分级。
+- 0.2.10 原生 JiuwenMemoryRail 和 JiuwenMemoryCodingRail 仅在受保护会话内代理预取。
+  版本相关的 Provider 绑定、缓存清理与工具归属核验集中在 `_NativeProvider`。
+  Code 主子 Agent 共享 Provider，分别核验工具注册和缓存，保留原生写入和
+  生命周期，退出时恢复。原生记忆读取需验证注册卡和实时策略，不能绕过 SDK 来源登记。
+  个人画像、长期摘要和显式选择的技能均复用文档版本校验。
+  主动读取的授权正文只能在本轮模型请求副本中匹配工具名、调用 ID、主体及脱敏结果后使用。
+  写入与视频工具须固定路由，复核原生 Provider 和真实参数。团队工具还要求成员与 SDK 范围匹配。
+- 短期凭据引用只在已签发的召回批次提示一次，不修改全局提示词。原生 MCP 普通调用沿用原通道。
+  只写密码字段和推理认证头在最终发送处逐次复核并注入，未核验的浏览器、脚本等路径拒绝还原。
+- 读取开关关闭时清除 S2、S3 授权，重开不得恢复。凭据使用和工具权限不授予原文读取权。
+- 工具和模型鉴权各自核验真实目标，单次审批。不得将秘密写入普通工具参数或模型消息。
+  主 Agent 才能请求显式原文授权。子 Agent 可接收获准转发的正文，来源继承不授予原文读取权限。
+  来源登记与最终发送都要重新核验，审批卡只展示脱敏预览。
+  配置页不改变九问记忆写入策略，原生 Provider 与受保护会话的只读接线分开维护。
+
 - 内置 SDK 的经验文档模式直接输出 `skills_dir/distilled/<skill_name>/SKILL.md`，保留现有同名技能，不启动发布清单同步。HTTP 与其余仍使用技能清单的模式同步时，仅更新或清理带当前空间来源标记且正文摘要未变的文件。
 
 - 经验检索不按 experience_capabilities 或 tier 排除条件动作；该清单只用于非空时的技能同步筛选。空间授权及经验类型、类别过滤保持生效。
 
+- Team 显式工具支持 kind=daily，提交 infer=False、record_kind=daily 的单源项目日记；auto 和自动回写保留抽取。工具回执包含 written 和 status，零新增为 no_new_memory，不能向用户宣称新增成功；客户端计数来自完整返回数组，不能用首条 ID 估算。
 - Team 自动回写和主动提炼通过 add 的 `system_metadata["sources"]` 提交材料。用户原文、派单和交付均由宿主标记来源。
 - 普通 Work/Coding/Team 后台 `sync_turn` 捕获写入异常、记录警告并返回，不自动重试；面向 LLM 的显式读写工具统一返回 `{"success": true, ...}`（含 0 抽取/去重或 0 命中检索）或 `{"success": false, "error": "<安全原因>"}`，不再暴露 `stored`/`item_id`；HTTP/SDK 检索失败抛出异常，显式工具返回失败；普通 SDK 未开启文档模式时跳过群体项目补查；预取按来源独立降级；视频和 continuity 工具的调用错误带 `success: false`，作业状态、接续回执与未注册内部工具保留原格式；任务取消继续向上传播。
 - 6 个显式写入/编辑工具（`agent_memory_conclude`、`agent_memory_edit_md_file`、`agent_memory_coding_memory_write`、`agent_memory_coding_memory_edit`、`team_memory_write`、`team_memory_edit`）的工具描述与场景系统提示词统一约束为“仅在用户明确要求记住/保存或修改/更正/删除时调用”，常规对话与团队交付依赖后台自动抽取，避免主动调用双写。
@@ -28,6 +60,7 @@
 - 普通 Work/Coding 按场景策略执行；文档模式且已启用 Dreaming 的 SDK 会话可通过宿主共享 Runtime 登记个人任务。接续预取与回写保持优先，SDK 接续只注册任务/恢复工具，不将文档工具交给接续客户端。
 - 普通进程内 SDK 和 HTTP 的前台预读经本人授权读取 Dreaming 画像，将非空正文作为独立小节追加到原有预读。画像读取失败或不可用时保留原结果。HTTP 画像请求不改变普通记忆读写的熔断状态。USER.md 与相关记忆召回继续沿用各场景策略。
 - Local Provider 的自动轮次走本机 Hook，显式工具走同一服务的 /v1。服务按安装令牌核验项目并执行 Team 权限检查。普通轮次由服务复用 Work/Code/Team 场景策略。Portal 使用短时启动凭据。
+- Local 场景的 recall 和 capture 请求级 project 均取安装空间。recall 的 scene.project 沿用 SDK/HTTP 的业务项目解析，Team 优先使用群体项目坐标，缺失时沿用构造项目。capture 只传 scene_route 摘要用于匹配，复用该轮已保存的场景。Team 构造项目回退仅用于普通项目补召，不得补入可信群体坐标。
 - Swarm 的本机 Team 成员管理通过 Provider 的公开 `local_collective_membership()` 取得安装归属和成员操作。Provider 持有并关闭底层连接，宿主在 Provider 的使用周期内调用成员操作。
 - Code/Team 分别继承 BaseDocumentScene，仅复用项目绑定、文档配置与超时保护；工具、Pipeline 和召回策略各自定义，Team 不继承 Code。
 - 普通 Coding/Team 在配置来源解析后覆盖 write_document=true；SDK 接续保留独立配置基准，不应用场景覆盖，HTTP 不应用本地 SDK 配置。
@@ -59,7 +92,14 @@
 
 ## 与其他子目录的边界
 
-本机连接模式（F17）：`connection="local"` 的 `_LocalClient` 经 `ensure_service` 发现本机服务，读取 `installs/<install_id>/token`。场景客户端按服务登记的安装主体和项目构造数据请求。本机客户端的 `prefetch` 调 `/local/hook/recall`，`sync_turn` 调 `/local/hook/capture`；轮次标识优先使用 `event_id`，否则由 `prefetch` 生成并在 `sync_turn` 复用，两者皆无时跳过写入。租约随 Provider 生命周期获取和释放，服务独立运行。`export_actor()` 返回 `bound_scope()` 五维，供 `migrate jiuwenswarm --actor-from-host` 使用。本机模式不注册视频工具。
+本机连接模式（F17）：`connection="local"` 的 `_LocalClient` 经 `ensure_service` 发现本机服务，读取 `installs/<install_id>/token`。场景客户端按服务登记的安装主体和项目构造数据请求。本机客户端的 `prefetch` 调 `/local/hook/recall`，`sync_turn` 调 `/local/hook/capture`；轮次标识优先使用 `event_id`，否则由 `prefetch` 生成并在 `sync_turn` 复用，两者皆无时跳过写入。租约随 Provider 生命周期获取和释放，服务独立运行。连接建立失败时客户端重新发现服务并重建 HTTP/Service 客户端后重试一次；已发出的请求超时不重试。`export_actor()` 返回 `bound_scope()` 五维，供 `migrate jiuwenswarm --actor-from-host` 使用。本机模式不注册视频工具。
+
+Work／Code 安全接线复用已安装的 memoryVault，身份和轮次绑定、MCP 连接及扩展生命周期由 Swarm 宿主负责。
+安全 Rail 必须挂载到 Swarm 管理的会话 DeepAgent 上，缺少原生实例时拒绝装配。
+扩展保留原生子 Agent 配置。受保护子消息在入队或原生执行前
+确认最终候选，结果批准后才交给原生聚合器。装配时拒绝无法复核来源的旧会话。
+
+Work 普通会话在 SDK、HTTP 和 Local Hook 共用场景召回、Dreaming 文档注入顺序和正文预算。各接入层负责已鉴权的整文档读取和独立超时。
 
 MemoryAPI 执行授权和任务操作；Adapter 不维护任务目录或业务任务映射，也不为单个 Session 关闭共享内核。
 JiuwenSwarm 的 ContinuityRail、用户候选确认和 metadata.json 激活指针属于上游宿主。

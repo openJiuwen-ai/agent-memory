@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
+from jiuwen_memory.common import time_utils
+from jiuwen_memory.retrieval.query_parser_impl import time_parse
 from jiuwen_memory.retrieval.query_parser_impl.time_parse import parse_time
 
 pytestmark = pytest.mark.unit
@@ -18,6 +20,42 @@ def test_yesterday_returns_day_bounds() -> None:
 
     assert lo == datetime(2026, 6, 15, tzinfo=UTC)
     assert hi == datetime(2026, 6, 16, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("query", "local_day", "expected_start", "expected_end"),
+    [
+        ("本周", (2026, 8, 31), (2026, 8, 30, 16), None),
+        ("上周", (2026, 8, 31), (2026, 8, 23, 16), (2026, 8, 30, 16)),
+        ("本月", (2026, 9, 1), (2026, 8, 31, 16), None),
+        ("上月", (2026, 9, 1), (2026, 7, 31, 16), (2026, 8, 31, 16)),
+        ("今年", (2026, 1, 1), (2025, 12, 31, 16), None),
+        ("去年", (2026, 1, 1), (2024, 12, 31, 16), (2025, 12, 31, 16)),
+        ("今年1月", (2026, 1, 1), (2025, 12, 31, 16), (2026, 1, 31, 16)),
+        ("1月1日会议", (2026, 1, 1), (2025, 12, 31, 16), (2026, 1, 1, 16)),
+        ("最近1天", (2026, 1, 1), (2025, 12, 30, 20), None),
+    ],
+)
+def test_relative_calendar_uses_local_boundaries_before_utc_rollover(
+    monkeypatch, query, local_day, expected_start, expected_end,
+) -> None:
+    local_zone = timezone(timedelta(hours=8))
+    clock_utc = datetime(*local_day, 4, tzinfo=local_zone).astimezone(UTC)
+
+    class LocalClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock_utc.timestamp(), tz or local_zone)
+
+        def astimezone(self, tz=None):
+            value = self.replace(tzinfo=local_zone) if self.tzinfo is None else self
+            return datetime.astimezone(value, tz or local_zone)
+
+    monkeypatch.setattr(time_parse, "datetime", LocalClock)
+    monkeypatch.setattr(time_utils, "datetime", LocalClock)
+    start, end = parse_time(query)
+    assert start == datetime(*expected_start, tzinfo=UTC)
+    assert end == (datetime(*expected_end, tzinfo=UTC) if expected_end else clock_utc)
 
 
 def test_recent_n_days_window_ends_now() -> None:
@@ -200,3 +238,45 @@ def test_out_of_range_month_falls_back_to_year_rule(
 ) -> None:
     """月份不在 1..12 时不构造单月窗，回落到原有「今年/去年」整年语义。"""
     assert parse_time(text, now=NOW) == (start, end)
+
+
+@pytest.mark.parametrize(
+    ("query", "start", "end"),
+    [
+        ("8月活动", (2026, 8, 1), (2026, 9, 1)),
+        ("8月日本旅行", (2026, 8, 1), (2026, 9, 1)),
+        ("2026年8月日报", (2026, 8, 1), (2026, 9, 1)),
+        ("12月活动", (2026, 12, 1), (2027, 1, 1)),
+        ("去年8月活动", (2025, 8, 1), (2025, 9, 1)),
+        ("8月8日活动", (2026, 8, 8), (2026, 8, 9)),
+    ],
+)
+def test_absolute_month_uses_full_month_window(query, start, end) -> None:
+    assert parse_time(query, now=NOW) == (
+        datetime(*start, tzinfo=UTC),
+        datetime(*end, tzinfo=UTC),
+    )
+
+
+def test_month_window_overflow_returns_no_window() -> None:
+    assert parse_time("9999年12月活动", now=NOW) == (None, None)
+
+
+def test_month_age_does_not_filter_events() -> None:
+    assert parse_time("8月龄体检", now=NOW) == (None, None)
+
+
+def test_skip_invalid_mixed_date_before_valid_day() -> None:
+    assert parse_time("2025-2月 29，2026年9月7日团建", now=NOW) == (
+        datetime(2026, 9, 7, tzinfo=UTC),
+        datetime(2026, 9, 8, tzinfo=UTC),
+    )
+
+
+def test_invalid_complete_date_does_not_become_month_window() -> None:
+    assert parse_time("2026年8月，32日团建", now=NOW) == (None, None)
+
+
+@pytest.mark.parametrize("text", ["去年（8月）杭州团建", "去年：8月杭州团建"])
+def test_punctuated_relative_month(text):
+    assert parse_time(text, now=NOW) == parse_time("去年8月杭州团建", now=NOW)

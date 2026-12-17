@@ -10,21 +10,27 @@ from unittest.mock import Mock
 import pytest
 
 from jiuwen_memory.api import (
+    PERSONAL_OPERATOR_VIEW,
+    BatchWriteItem,
     ContinuityWrite,
     Scope,
     TaskRequest,
     assemble_runtime,
     internal_context,
+    new_request_context,
 )
 from jiuwen_memory.common.security.types import Role
 from jiuwen_memory.common.type_def.continuity import MemoryRef
 from jiuwen_memory.config import Config
+from jiuwen_memory.control import SpaceSpec
 from jiuwen_memory_entry.core.profiles import Config as ServerConfig
 from jiuwen_memory_entry.http_server.__main__ import HttpServer
 from jiuwen_memory_entry.portal.hosting import start_portal
 from jiuwen_memory_entry.portal.shared import SharedPortalHandle, SharedPortalLocation
+from jiuwen_memory_entry.portal.task_memory import read_task_memory
 from tests.integration.portal.test_document_portal import Browser, requires_shared_portal
 from tests.integration.portal.test_shared_sdk_portal import sdk_config
+from tests.support.observed_config import ObservedConfig
 from tests.support.scoped_authenticator import ScopedAuthenticator
 
 pytestmark = pytest.mark.integration
@@ -33,17 +39,31 @@ OWNER = Scope(org="demo", user="owner")
 
 
 @pytest.fixture
-def tasks_runtime(tmp_path):
-    config = sdk_config(tmp_path)
-    config["globals"]["continuity_connectors"] = {
-        "codex": {"actor": asdict(OWNER), "projects": [SPACE.space], "enabled": True},
+def tasks_runtime_state(tmp_path):
+    config_data = sdk_config(tmp_path)
+    config_data["globals"]["continuity_connectors"] = {
+        "codex": {
+            "actor": asdict(OWNER),
+            "projects": [SPACE.space],
+            "enabled": True,
+            "source_app": "codex",
+        },
     }
-    runtime = assemble_runtime(config=Config.from_dict(config))
+    config = ObservedConfig(config_data)
+    runtime = assemble_runtime(config=config)
+    assert config.context_value is not None
+    connectors = config.context_value.globals["continuity_connectors"]
     security = internal_context(ScopedAuthenticator(OWNER, role=Role.ROOT))
     try:
-        yield runtime, security
+        yield runtime, security, connectors
     finally:
         runtime.close()
+
+
+@pytest.fixture
+def tasks_runtime(tasks_runtime_state):
+    runtime, security, _ = tasks_runtime_state
+    yield runtime, security
 
 
 def create_tasks(api, security):
@@ -61,10 +81,11 @@ def create_tasks(api, security):
     )
     binding = bind["task"]["bindings"][0]["binding_id"]
     for index in range(2):
-        api.add(
+        unit, = api.add(
             f"Verify keyboard support {index}", SPACE, security=security,
             continuity=ContinuityWrite(task_id, binding, str(index)),
         )
+        assert unit.system_metadata["source_app"] == "codex"
     unit, = api.add("Record validation passed", SPACE, security=security)
     closed = api.continuity_task(
         SPACE,
@@ -76,6 +97,161 @@ def create_tasks(api, security):
         security=security,
     )
     return task_id, closed["task_id"]
+
+
+def test_operator_task_memory_aggregates_all_spaces(tasks_runtime):
+    runtime, security = tasks_runtime
+    runtime.api.create_space(SpaceSpec(org=SPACE.org, space=SPACE.space), security=security)
+    create_tasks(runtime.api, security)
+    other = Scope(org=SPACE.org, space="operator-other")
+    runtime.api.create_space(SpaceSpec(org=other.org, space=other.space), security=security)
+    other_task = runtime.api.continuity_task(
+        other, TaskRequest("create", "other", title="Other calculator"),
+        security=security,
+    )
+    operator = new_request_context(
+        security.auth, surface=security.surface, peer=security.peer,
+        request_id=security.request_id,
+        attributes={PERSONAL_OPERATOR_VIEW: "true"},
+    )
+
+    catalog = read_task_memory(
+        runtime.api, "task_memory_catalog", {}, operator, None,
+    )
+    assert catalog["available"] is True
+    assert catalog["tasks"]["count"] == 3
+    assert {task["space"] for task in catalog["tasks"]["items"]} == {
+        SPACE.space, other.space,
+    }
+
+    records = read_task_memory(
+        runtime.api, "task_memory_records", {
+            "task_id": other_task["task_id"], "space": other.space,
+        },
+        operator, None,
+    )
+    assert records["task"]["task_id"] == other_task["task_id"]
+
+
+def test_task_records_keep_history_after_connector_is_removed(tasks_runtime_state):
+    runtime, security, connectors = tasks_runtime_state
+    connector = "hermes-0123456789abcdef"
+    connectors[connector] = {
+        "actor": asdict(OWNER),
+        "projects": [SPACE.space],
+        "enabled": True,
+    }
+    task = runtime.api.continuity_task(
+        SPACE, TaskRequest("create", "disconnected-history", title="Calculator history"),
+        security=security,
+    )
+    binding_ids = {}
+    for name in ("codex", connector):
+        task = runtime.api.continuity_task(
+            SPACE,
+            TaskRequest(
+                "bind", f"bind-{name}", task["task_id"], task["revision"],
+                connector_id=name, context_id=f"context-{name}",
+            ),
+            security=security,
+        )
+        binding_ids[name] = task["task"]["bindings"][-1]["binding_id"]
+    for name, content in (
+        ("codex", "Codex background"),
+        (connector, "Hermes background"),
+    ):
+        runtime.api.add(
+            content,
+            SPACE,
+            security=security,
+            continuity=ContinuityWrite(task["task_id"], binding_ids[name], content),
+        )
+
+    connectors.pop(connector)
+    operator = new_request_context(
+        security.auth,
+        surface=security.surface,
+        peer=security.peer,
+        request_id=security.request_id,
+        attributes={PERSONAL_OPERATOR_VIEW: "true"},
+    )
+    records = read_task_memory(
+        runtime.api,
+        "task_memory_records",
+        {"task_id": task["task_id"], "space": SPACE.space},
+        operator,
+        None,
+    )
+
+    assert records["memory_count"] == 2
+    assert records["source_count"] == 2
+    assert {item["source"]["label"] for item in records["items"]} == {"Codex", "Hermes"}
+
+
+def test_continuity_batch_add_uses_connector_source_app(tasks_runtime):
+    runtime, security = tasks_runtime
+    task = runtime.api.continuity_task(
+        SPACE, TaskRequest("create", "batch-source", title="Batch source"),
+        security=security,
+    )
+    bind = runtime.api.continuity_task(
+        SPACE,
+        TaskRequest(
+            "bind", "batch-bind", task["task_id"], task["revision"],
+            connector_id="codex", context_id="batch-context",
+        ),
+        security=security,
+    )
+    binding_id = bind["task"]["bindings"][0]["binding_id"]
+
+    result = runtime.api.batch_add(
+        [BatchWriteItem(
+            content="Batch continuity memory",
+            scope=SPACE,
+            continuity=ContinuityWrite(task["task_id"], binding_id, "batch-event"),
+        )],
+        SPACE,
+        security=security,
+    )
+
+    assert not result.outcomes[0].error
+    assert result.outcomes[0].units[0].system_metadata["source_app"] == "codex"
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_continuity_source_attribution_does_not_change_event_identity(tasks_runtime, batch):
+    runtime, security = tasks_runtime
+    task = runtime.api.continuity_task(
+        SPACE, TaskRequest("create", "retry-source", title="Retry source"),
+        security=security,
+    )
+    bind = runtime.api.continuity_task(
+        SPACE,
+        TaskRequest(
+            "bind", "retry-bind", task["task_id"], task["revision"],
+            connector_id="codex", context_id="retry-context",
+        ),
+        security=security,
+    )
+    binding_id = bind["task"]["bindings"][0]["binding_id"]
+    continuity = ContinuityWrite(task["task_id"], binding_id, "retry-event")
+
+    def write():
+        if batch:
+            result = runtime.api.batch_add(
+                [BatchWriteItem(content="Retry memory", scope=SPACE, continuity=continuity)],
+                SPACE,
+                security=security,
+            )
+            assert not result.outcomes[0].error
+            return result.outcomes[0].units
+        return runtime.api.add("Retry memory", SPACE, security=security, continuity=continuity)
+
+    first = write()
+    second = write()
+
+    assert [unit.id for unit in second] == [unit.id for unit in first]
+    assert second[0].system_metadata["source_app"] == "codex"
 
 
 @contextmanager

@@ -24,7 +24,8 @@
 Normalizer 使用原文，输出不脱敏、不创建片段密文。实际保护交给构建/存储写入边界。
 SimpleIngestor 对非结构化规约结果通过共享 PrivacyProtection.split_input 保留原文中的敏感跨度，单个跨度
 超过正数上限时拒绝；不丢字、不扩大上限。未启用隐私时继续使用原段落切分。
-规约器声明的结构化中间产物和同步提炼的文本经验轨迹完整交付下游，不进入字符预切分；隐私入口的模态与资产准入保持不变。
+规约器声明的结构化中间产物和同步提炼的文本经验轨迹完整交付下游，不进入字符预切分。
+启用文档写入时，视频载荷仍进入原有视频规约和原样存储流程。
 
 ## 行为铁律
 
@@ -105,4 +106,4 @@ SimpleIngestor 对非结构化规约结果通过共享 PrivacyProtection.split_i
 
 11. 叶区间比较复用 common/time_utils.as_utc；补齐与解析保留输入时间表示。
 
-SimpleIngestor 将 payload.event_time 优先写入所有分片的 t_event；不解析接续信封；普通 payload.occurred_at 仍写 t_message；并经模块级带锁单调 UTC 时钟保证同进程跨实例与超长分片的 `t_ingest` 严格递增（F16）。
+SimpleIngestor 优先写入 payload.event_time，正文提取的日期按部署本地零点换算为 UTC；所有分片继承同一 t_event；不解析接续信封；普通 payload.occurred_at 仍写 t_message；并经模块级带锁单调 UTC 时钟保证同进程跨实例与超长分片的 `t_ingest` 严格递增（F16）。

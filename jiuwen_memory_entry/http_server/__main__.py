@@ -249,12 +249,22 @@ class HttpServer(Server):
         """Return the configured Agent write scope for its bound Portal owner."""
         return self._http_agent_write_scope if owner == self._http_agent_owner else None
 
+    def portal_agent_import_binding(self, security, write_scope):
+        """Return the import manager and the identity it may use for this Portal."""
+        imports = self.agent_imports
+        if imports is None or not imports.matches_scope(write_scope):
+            return None
+        return imports, security, write_scope
+
     def portal_task_scope(self, security):
         actor = security.auth.actor
         space = self._portal_task_space
         if space and actor.space in ("", space):
             return _api_module.Scope(org=actor.org, space=space)
         return None
+
+    def browser_memory_context(self, verb, security, write_scope, task_memory_scope):
+        return security, write_scope
 
     def agent_manager(self, address):
         """Return the Agent manager for this server's listening address, if configured."""
@@ -478,6 +488,11 @@ class HttpServer(Server):
 
         class Handler(BaseHTTPRequestHandler):
             timeout = _READ_TIMEOUT
+
+            @staticmethod
+            def _bind_direct_add(security, payload, headers):
+                """Only Local has an installed MCP bridge on the ordinary add endpoint."""
+                return security
 
             @contextmanager
             def portal_video_context(self, request_id, *, writing):
@@ -769,12 +784,23 @@ class HttpServer(Server):
                                     raise PermissionDeniedError(message="local browser required")
                                 manager = srv.agent_manager(self.server.server_address)
                             if verb == AGENT_IMPORT_VERB:
-                                if manager is None or manager.http is None:
+                                binding = srv.portal_agent_import_binding(
+                                    security, write_scope,
+                                )
+                                if manager is None or binding is None:
                                     raise PermissionDeniedError(
                                         message="Agent import is unavailable",
                                     )
-                                body = srv.agent_imports.request(payload, security, write_scope)
+                                imports, import_security, import_scope = binding
+                                body = imports.request(payload, import_security, import_scope)
                             else:
+                                if verb != "agent_connections":
+                                    security, write_scope = srv.browser_memory_context(
+                                        verb,
+                                        security,
+                                        write_scope,
+                                        task_memory_scope,
+                                    )
                                 body = invoke_browser_api(
                                     srv.api, verb, payload, configuration=srv.configuration,
                                     security=security, write_scope=write_scope,
@@ -782,22 +808,27 @@ class HttpServer(Server):
                                     agent_connections=manager,
                                     task_memory_scope=task_memory_scope,
                                 )
-                                if verb == "agent_connections" and manager and manager.http:
-                                    body["history_import"] = bool(
-                                        body["availability"] == "ready"
-                                        and srv.agent_imports.matches_scope(write_scope)
-                                    )
-                                    if body["history_import"]:
-                                        import_ids = []
-                                        for client in body["clients"]:
-                                            install_id = (
-                                                client.get("import_target") or client["target"]
-                                            )
-                                            if client["status"] == "connected" and install_id:
-                                                import_ids.append(install_id)
-                                        body["import_jobs"] = srv.agent_imports.latest_jobs(
-                                            import_ids
-                                        )
+                                binding = (
+                                    srv.portal_agent_import_binding(security, write_scope)
+                                    if verb == "agent_connections" and manager
+                                    else None
+                                )
+                                if binding is not None and body["availability"] == "ready":
+                                    imports, _, _ = binding
+                                    body["history_import"] = True
+                                    import_ids = []
+                                    for client in body["clients"]:
+                                        if client["status"] != "connected":
+                                            continue
+                                        # A live DSH import can differ from the saved scan.
+                                        if client["target"]:
+                                            import_ids.append(client["target"])
+                                        if client.get("import_target"):
+                                            import_ids.append(client["import_target"])
+                                    (
+                                        body["import_jobs"],
+                                        body["import_tasks"],
+                                    ) = imports.job_snapshot(import_ids)
                         elif verb == _PROFILE_PREFETCH_VERB:
                             if payload != {}:
                                 raise ValidationError("profile prefetch requires an empty object")
@@ -824,6 +855,8 @@ class HttpServer(Server):
                                 security = srv.bind_request_collective(
                                     security, credentials, coordinates, verb, payload,
                                 )
+                            elif verb == "add":
+                                security = self._bind_direct_add(security, payload, self.headers)
                             body = invoke_api(srv.api, verb, payload, security)
                         if verb != _PROFILE_PREFETCH_VERB:
                             srv.register_profile_owner(security)
@@ -924,7 +957,7 @@ class HttpServer(Server):
                 portal_route = path == "/portal" or self.path.startswith("/portal/api/")
                 verb = path.removeprefix("/v1/")
                 private_route = path.startswith("/local/hook/") or verb in CONFIG_VERBS or verb in {
-                    _PROFILE_PREFETCH_VERB, "read_md_file", "edit_md_file",
+                    _PROFILE_PREFETCH_VERB, "read_md_file", "edit_md_file", "delete_md_file",
                 }
                 if portal_route or self._uses_portal_session() or private_route:
                     self.send_header("Cache-Control", "no-store")

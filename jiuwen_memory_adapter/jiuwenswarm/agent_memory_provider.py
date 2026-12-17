@@ -124,17 +124,17 @@ from jiuwen_memory_adapter.jiuwenswarm.memory_tools import MAX_TOP_K as _MAX_TOP
 from jiuwen_memory_adapter.jiuwenswarm.memory_tools import parse_line_range
 from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import configure_document_pipelines
 from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
-    DREAMING_PROFILE_MAX_CHARS,
+    AgentMemoryClientError as AgentMemoryClientError,
+)
+from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
     search_items,
     unit_view,
     validated_units,
 )
-from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
-    AgentMemoryClientError as AgentMemoryClientError,
-)
 from jiuwen_memory_adapter.jiuwenswarm.scene_turn import (
     ordinary_turn_batch,
     prefetch_scene_memories,
+    prefetch_with_dreaming_documents,
 )
 from jiuwen_memory_adapter.jiuwenswarm.sdk_runtime import OperationWaitTimeout
 from jiuwen_memory_adapter.jiuwenswarm.work_memory import (
@@ -1653,6 +1653,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                     }
                 )
 
+            if isinstance(self._client, _LocalClient):
+                args = self._client.resolve_document_tool_args(tool_name, args)
             return await self._scene.handle_tool_call(self._scene_context(), tool_name, args)
         except Exception as exc:
             logger.warning(
@@ -1735,6 +1737,17 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         )
         return result
 
+    def _local_hook_scene(self, kwargs: dict) -> dict:
+        coordinates = self._collective_coordinates if self._scene_name == "team" else {}
+        return {
+            "name": self._scene_name,
+            "project": coordinates.get("project") or self._scene.resolve_project(kwargs),
+            "agent": self._agent_id,
+            "session": self.bound_scope().session,
+            "coordinates": coordinates,
+            "background": bool(kwargs.get("background")),
+        }
+
     async def prefetch(self, query: str, **kwargs: Any) -> str:
         """返 Markdown 字符串，Rail 包 ``<memory-context>`` 注入提示词。"""
         if self._connection == "local":
@@ -1744,28 +1757,14 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             session_id = (
                 kwargs.get("host_session_id") or kwargs.get("session_id") or self._session_id
             )
-            # Local scene hooks resolve the connected project before validating
-            # the scene binding. Team scenes can carry a project even when the
-            # local install serves several projects, so forward that bound value
-            # at the request level as well as inside scene metadata.
-            project = ""
-            if self._local_scene:
-                project = self._scene.resolve_project(kwargs) or ""
             scene_options = {}
             if self._local_scene:
                 if not self._initialized:
                     return ""
                 self._schedule_skill_sync()
-                scene_options["scene"] = {
-                    "name": self._scene_name,
-                    "project": self._scene.resolve_project(kwargs),
-                    "agent": self._agent_id,
-                    "session": self.bound_scope().session,
-                    "coordinates": (
-                        self._collective_coordinates if self._scene_name == "team" else {}
-                    ),
-                    "background": bool(kwargs.get("background")),
-                }
+                # The Hook targets the installation space. The scene routes business memory.
+                project = self._client.installed_project
+                scene_options["scene"] = self._local_hook_scene(kwargs)
             else:
                 session_id = session_id or scope.get("user", "")
                 project = str(kwargs.get("project") or scope.get("space", ""))
@@ -1847,21 +1846,15 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             summaries["Team"] = ("team", "")
         if not summaries and not (collective_project or collective_team):
             summaries["Personal"] = ("", "")
-        long_term_reads = [
-            context.client.prefetch_long_term_summary(context.scope, target, name, coordinates)
-            for target, name in summaries.values()
-        ]
-        ordinary, profile, *long_term = await asyncio.gather(
+        return await prefetch_with_dreaming_documents(
             ordinary_recall, context.client.prefetch_dreaming_profile(context.scope),
-            *long_term_reads,
+            {
+                title: context.client.prefetch_long_term_summary(
+                    context.scope, target, name, coordinates,
+                )
+                for title, (target, name) in summaries.items()
+            },
         )
-        sections = [ordinary] if ordinary else []
-        for title, body in zip(summaries, long_term, strict=True):
-            if body:
-                sections.append(f"## {title} long-term memory\n{body}")
-        if profile:
-            sections.append("## Dreaming user profile\n" + profile)
-        return "\n\n".join(sections)
 
     def _schedule_skill_sync(self) -> None:
         if (
@@ -1900,9 +1893,12 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 raise RuntimeError("local provider not initialized")
             scene_options = {}
             if self._local_scene:
+                from jiuwen_memory_entry.local.turns import scene_route
+
                 sources = kwargs.get("sources") if self._scene_name == "team" else None
                 scene_options = {
-                    "scene_project": self._scene.resolve_project(kwargs),
+                    "is_scene": True,
+                    "scene_route": scene_route(self._local_hook_scene(kwargs)),
                     "sources": sources,
                 }
                 if sources:
@@ -1920,7 +1916,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                     kwargs.get("host_session_id") or kwargs.get("session_id") or self._session_id
                 ),
                 project=(
-                    self._scene.resolve_project(kwargs) or ""
+                    self._client.installed_project
                     if self._local_scene else str(kwargs.get("project") or "")
                 ),
                 **(
@@ -2362,11 +2358,14 @@ class _AddResult:
     产空或派生记忆全量 dedup 是**合法结果**，不能与失败混淆（§6.2-A）。
     写锁超时与 HTTP 写入故障通过 AgentMemoryClientError 透出；未分类的 SDK
     写入故障返回 None。
+    ``written`` 是完整返回数组中的条目数，零表示本次没有新增条目；不能据此
+    区分抽取零候选和全部去重，也不能推断目标事实已经存在。
     """
 
     item_id: str | None
     content: str = ""
     tier: str = ""
+    written: int = 0
 
 
 class AgentMemoryTransportError(RuntimeError):
@@ -2489,7 +2488,7 @@ class _AgentMemoryClient:
         except Exception as exc:
             logger.warning("Dreaming document prefetch failed: %s", type(exc).__name__)
             return ""
-        return body.strip()[:DREAMING_PROFILE_MAX_CHARS].rstrip()
+        return body
 
     async def _read_dreaming_profile(self, scope: _Scope) -> str:
         raise NotImplementedError
@@ -2526,6 +2525,23 @@ class _AgentMemoryClient:
         """md 文件内唯一替换，返回受影响的**新** unit 列表（md文件接口 F08）。
 
         传输失败 → None；业务错误（old_text 不存在/不唯一、非文档模式）向上抛。
+        """
+        raise NotImplementedError
+
+    async def delete_md_file(
+        self,
+        md_filename: str,
+        scope,
+        old_text: str = "",
+        item_id: str = "",
+        *,
+        project: str = "",
+        team: str = "",
+        target=None,
+    ) -> list[str] | None:
+        """md 文件内删除一个记忆块，返回被删除的 unit_id 列表（md文件接口 F08）。
+
+        传输失败 → None；业务错误（old_text 未命中/命中多块、非文档模式）向上抛。
         """
         raise NotImplementedError
 
@@ -2772,6 +2788,9 @@ class _HttpClient(_AgentMemoryClient):
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
 
+    async def _post(self, path: str, **kwargs: Any):
+        return await self._http.post(path, **kwargs)
+
     async def initialize(self) -> None:
         if not self._base_url:
             raise ValueError("AgentMemory HTTP base_url is required.")
@@ -2858,8 +2877,8 @@ class _HttpClient(_AgentMemoryClient):
         """提交记忆请求。默认降级，可按调用方需求透出分类错误。
 
         熔断开启或未初始化 → 直接 None（``raise_on_error=True`` 时抛错）。默认将传输
-        失败记入熔断器并返回 None；启用错误透传的调用方自行决定工具返回或后台日志，
-        不重试请求。
+        失败记入熔断器并返回 None；本地连接建立失败会先刷新服务地址再安全重试，
+        已发送请求后的超时不重试。
 
         4xx 是**业务拒绝**而非服务不可用：``raise_on_client_error=True`` 的调用方
         （显式工具）抛:class:`AgentMemoryClientError` 把服务端错误信息透出给
@@ -2880,7 +2899,7 @@ class _HttpClient(_AgentMemoryClient):
 
         path, body = self._memory_request(verb, payload)
         try:
-            resp = await self._http.post(
+            resp = await self._post(
                 path,
                 json=body,
                 **({"headers": request_headers} if request_headers else {}),
@@ -2910,11 +2929,20 @@ class _HttpClient(_AgentMemoryClient):
                     raise AgentMemoryClientError(_WRITE_LOCK_TIMEOUT_MESSAGE)
                 if raise_on_error and 400 <= resp.status_code < 500:
                     reason = ""
-                    if verb == "edit_md_file":
+                    if verb in {"edit_md_file", "delete_md_file"}:
                         if error_body.get("error") == "NotFoundError":
-                            reason = " (document or old_text not found)"
+                            reason = (
+                                " (document or memory block not found)"
+                                if verb == "delete_md_file"
+                                else " (document or old_text not found)"
+                            )
                         elif str(error_body.get("message", "")).startswith("old_text not unique"):
                             reason = " (old_text not unique)"
+                    if verb == "delete_md_file" and not reason and isinstance(
+                        error_body.get("message"), str
+                    ):
+                        # 删除的定位失败原因（命中多块需传 item_id 等）要透给 LLM 才能自我纠正。
+                        reason = f" ({error_body['message'][:200]})"
                     raise AgentMemoryClientError(
                         f"{path} rejected: HTTP {resp.status_code}{reason}."
                     )
@@ -3083,6 +3111,7 @@ class _HttpClient(_AgentMemoryClient):
             item_id=unit.get("id"),
             content=self._content_view(unit),
             tier=unit.get("tier", ""),
+            written=len(units),
         )
 
     async def batch_add(
@@ -3130,6 +3159,7 @@ class _HttpClient(_AgentMemoryClient):
             return None
         succeeded = 0
         first_unit: dict[str, Any] | None = None
+        written = 0
         for idx, outcome in enumerate(outcomes):
             if not isinstance(outcome, Mapping):
                 logger.warning(
@@ -3146,6 +3176,7 @@ class _HttpClient(_AgentMemoryClient):
                 )
                 continue
             succeeded += 1
+            written += len(outcome.get("units") or [])
             if first_unit is None and isinstance(outcome.get("units"), list):
                 first_unit = next(
                     (c for c in outcome["units"] if isinstance(c, dict)), None
@@ -3158,6 +3189,7 @@ class _HttpClient(_AgentMemoryClient):
             item_id=first_unit.get("id"),
             content=self._content_view(first_unit),
             tier=first_unit.get("tier", ""),
+            written=written,
         )
 
     async def continuity_call(self, verb: str, payload: dict) -> dict:
@@ -3179,7 +3211,7 @@ class _HttpClient(_AgentMemoryClient):
         }:
             raise ValueError("unsupported continuity operation")
         try:
-            response = await self._http.post(f"/v1/{verb}", json=payload, timeout=120.0)
+            response = await self._post(f"/v1/{verb}", json=payload, timeout=120.0)
             if response.status_code == 409:
                 body = response.json()
                 if not isinstance(body, dict):
@@ -3361,6 +3393,38 @@ class _HttpClient(_AgentMemoryClient):
         )
         return [unit_view(unit) for unit in validated_units("edit_md_file", units)]
 
+    async def delete_md_file(  # pylint: disable=too-many-arguments
+        self, md_filename, scope, old_text="", item_id="", *, project="", team="", target=None
+    ) -> list[str] | None:
+        """md 文件内删除一个记忆块（md文件接口 F08）。响应是被删 unit_id 的顶层数组。
+
+        4xx（old_text 未命中/命中多块、非文档模式）抛 :class:`AgentMemoryClientError`
+        透出；写请求超时标记结果未知。
+        """
+        payload: dict[str, Any] = {
+            "context": (
+                {"scope": self._request_scope(scope), "extensions": {"collective_target": target}}
+                if self._request_coordinates() is not None
+                else self._context_payload(scope, project, team=team)
+            ),
+            "md_filename": md_filename,
+            "old_text": old_text,
+            "item_id": item_id,
+        }
+        logger.info(
+            "[AgentMemoryMemoryProvider/http] delete_md_file file=%s project=%s old_len=%d",
+            md_filename,
+            metadata_for_log(project or ""),
+            len(old_text),
+        )
+        deleted = await self._post_verb(
+            "delete_md_file", payload, write=True, raise_on_error=True,
+            request_headers=self._request_headers(),
+        )
+        if not isinstance(deleted, list) or not all(isinstance(item, str) for item in deleted):
+            raise AgentMemoryClientError("Memory delete_md_file returned an invalid response.")
+        return deleted
+
     async def evolve_extract(self, scope) -> None:
         """触发批量 EXTRACT。响应是裸 job_id 字符串（无信封）。"""
         payload = {"scope": self._scope_payload(scope), "mode": "extract"}
@@ -3378,7 +3442,7 @@ class _HttpClient(_AgentMemoryClient):
             payload["write_target"] = {name: mapped[name] for name in ("space", "agent", "session")}
         if experience_space is not None:
             payload["experience_space"] = experience_space
-        response = await self._http.post(
+        response = await self._post(
             f"{self._base_url}/portal/api/launch",
             json=payload,
             headers={"Origin": self._base_url},
@@ -4024,6 +4088,7 @@ class _InProcessClient(_AgentMemoryClient):
             item_id=unit.id,
             content=unit.content,
             tier=getattr(getattr(unit, "tier", None), "value", ""),
+            written=len(units),
         )
 
     async def batch_add(
@@ -4074,6 +4139,7 @@ class _InProcessClient(_AgentMemoryClient):
             return None
         succeeded = 0
         first_unit = None
+        written = 0
         for idx, outcome in enumerate(outcomes):
             if getattr(outcome, "error", ""):
                 logger.warning(
@@ -4084,6 +4150,7 @@ class _InProcessClient(_AgentMemoryClient):
                 )
                 continue
             succeeded += 1
+            written += len(getattr(outcome, "units", None) or [])
             if first_unit is None and getattr(outcome, "units", None):
                 first_unit = outcome.units[0]
         if succeeded == 0:
@@ -4094,6 +4161,7 @@ class _InProcessClient(_AgentMemoryClient):
             item_id=first_unit.id,
             content=first_unit.content,
             tier=getattr(getattr(first_unit, "tier", None), "value", ""),
+            written=written,
         )
 
     @track_memory_operation
@@ -4251,6 +4319,27 @@ class _InProcessClient(_AgentMemoryClient):
             }
             for unit in units
         ]
+
+    @track_memory_operation
+    async def delete_md_file(  # pylint: disable=too-many-arguments
+        self, md_filename, scope, old_text="", item_id="", *, project="", team="", target=None
+    ) -> list[str] | None:
+        api_scope = self._to_api_scope(scope)
+        context = (
+            Context(scope=api_scope, extensions={"collective_target": target})
+            if self._request_coordinates() is not None
+            else self._md_context(api_scope, project, team=team)
+        )
+        # delete_md_file 同步方法（to_thread）；old_text 未命中/命中多块抛
+        # NotFoundError/ValidationError，向上透出。
+        return await asyncio.to_thread(
+            self._api.delete_md_file,
+            context,
+            md_filename,
+            old_text,
+            item_id=item_id,
+            security=self._request_security(),
+        )
 
     async def evolve_extract(self, scope) -> None:
         api_scope = self._to_api_scope(scope)
@@ -4447,7 +4536,7 @@ _LOCAL_TASK_TOOL = {
                     },
                 },
                 "required": ["operation"],
-                "additionalProperties": False,
+                "additionalProperties": True,
             }
         },
         "required": ["request"],
@@ -4476,30 +4565,79 @@ class _LocalClient(_HttpClient):
         self._project = ""
         self._connector_id = ""
         self.portal_available = False
+        self._connect_lock = asyncio.Lock()
         # 由 base 建立；在 __init__ 里重申初值，避免 initialize/close 之外首次赋值
         self._base_url = base_url
         self._is_initialized = False
 
+    def resolve_document_tool_args(self, tool_name: str, args: dict) -> dict:
+        if tool_name not in {"agent_memory_read_md_file", "agent_memory_edit_md_file"}:
+            return args
+        if args.get("md_filename") == "MEMORY.md" and args.get("project") is None:
+            return {**args, "project": self._project}
+        return args
+
     async def initialize(self) -> None:
+        await self._connect_local()
+
+    async def _connect_local(self, expected_http=None) -> None:
+        async with self._connect_lock:
+            if expected_http is not None and self._http is not expected_http:
+                return
+            await self._connect_local_locked()
+
+    async def _connect_local_locked(self) -> None:
         from jiuwen_memory_entry.local.client import ServiceClient
         from jiuwen_memory_entry.local.discovery import ensure_service
         from jiuwen_memory_entry.local.home import resolve_home
 
-        if self._http is not None:
-            await super().close()
+        old_http = self._http
         home = resolve_home()
         token_path = home.installs_dir / self._install_id / "token"
         token = (await asyncio.to_thread(token_path.read_text, encoding="utf-8")).strip()
         discovery = await asyncio.to_thread(ensure_service, home)
+        service = ServiceClient(discovery, token)
+        status = await asyncio.to_thread(service.status)
         self._base_url = f"http://127.0.0.1:{discovery.port}"
-        self._service = ServiceClient(discovery, token)
-        status = await asyncio.to_thread(self._service.status)
+        self._service = service
         self._actor = status["actor"]
         self._project = status["project"]
         self._connector_id = status.get("connector_id", "")
         self._api_key = token
-        await super().initialize()
+        await _HttpClient.initialize(self)
         self.collective_document = bool(status.get("collective_document"))
+        if old_http is not None and old_http is not self._http:
+            try:
+                await old_http.aclose()
+            except Exception as exc:
+                logger.debug("[AgentMemoryMemoryProvider/local] old http close failed: %s", exc)
+
+    async def _post(self, path: str, **kwargs: Any):
+        import httpx
+
+        http = self._http
+        if http is None or not self._is_initialized:
+            request = httpx.Request("POST", httpx.URL(self._base_url).copy_with(path=path))
+            raise httpx.ConnectError(
+                "local memory client is not initialized", request=request,
+            )
+        try:
+            return await http.post(path, **kwargs)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as connect_error:
+            try:
+                await self._connect_local(http)
+            except Exception as exc:
+                logger.warning(
+                    "[AgentMemoryMemoryProvider/local] reconnect failed before retrying %s: %s",
+                    path,
+                    type(exc).__name__,
+                    exc_info=True,
+                )
+                raise connect_error from exc
+            http = self._http
+            if http is None or not self._is_initialized:
+                raise connect_error
+            return await http.post(path, **kwargs)
 
     def _scope_payload(self, scope) -> dict[str, Any]:
         if self._actor:
@@ -4533,8 +4671,15 @@ class _LocalClient(_HttpClient):
             raise ValidationError("task operation is required")
         operation = request["operation"]
         fields = _LOCAL_TASK_OPERATIONS.get(operation)
-        if fields is None or request.keys() - fields - {"operation"}:
+        if fields is None:
             raise ValidationError("unsupported Local task operation or arguments")
+        # Keep only fields supported by this operation. Agents may send additional
+        # task arguments from the shared continuity schema; those must not prevent a
+        # Local task operation from running.
+        request = {
+            key: value for key, value in request.items()
+            if key == "operation" or key in fields
+        }
         if any(not isinstance(value, str) for value in request.values()):
             raise ValidationError("task tool arguments must be strings")
         if not self._project or not self._connector_id or not session_id:
@@ -4544,10 +4689,14 @@ class _LocalClient(_HttpClient):
         task = {key: value.strip() for key, value in request.items()}
         if operation == "bind":
             status, body = await self._local_post("/local/hook/bind-task", {
-                "host_session_id": session_id, "turn_id": turn_id, "task_id": task.get("task_id", ""),
+                "host_session_id": session_id,
+                "turn_id": turn_id,
+                "task_id": task.get("task_id", ""),
             })
             if status != 200:
-                raise AgentMemoryClientError(body.get("message") or f"Could not bind task (HTTP {status})")
+                raise AgentMemoryClientError(
+                    body.get("message") or f"Could not bind task (HTTP {status})",
+                )
             return body
         if operation == "find" and not task.get("query"):
             task.update(context)
@@ -4576,6 +4725,10 @@ class _LocalClient(_HttpClient):
         return await self.continuity_call("continuity_task", {"scope": scope, "request": task})
 
     @property
+    def installed_project(self) -> str:
+        return self._project
+
+    @property
     def collective_owner(self) -> tuple[str, str, str]:
         return self._actor.get("org", ""), self._project, self._actor.get("user", "")
 
@@ -4593,9 +4746,39 @@ class _LocalClient(_HttpClient):
         return result
 
     async def _local_post(self, path: str, payload: dict) -> tuple[int, dict]:
+        from jiuwen_memory_entry.local.client import is_connection_refused
+        from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
         if self._service is None:
             return 503, {}
-        return await asyncio.to_thread(self._service.post, path, payload)
+        try:
+            return await asyncio.to_thread(self._service.post, path, payload)
+        except (OSError, ServiceUnavailable) as exc:
+            if not is_connection_refused(exc):
+                raise
+            try:
+                await self._connect_local()
+            except Exception as reconnect_error:
+                logger.warning(
+                    "[AgentMemoryMemoryProvider/local] reconnect failed before retrying %s: %s",
+                    path,
+                    type(reconnect_error).__name__,
+                    exc_info=True,
+                )
+                return 503, {}
+            if self._service is None:
+                return 503, {}
+            try:
+                return await asyncio.to_thread(self._service.post, path, payload)
+            except (OSError, ServiceUnavailable) as retry_error:
+                if not is_connection_refused(retry_error):
+                    raise
+                logger.warning(
+                    "[AgentMemoryMemoryProvider/local] retry still refused for %s: %s",
+                    path,
+                    type(retry_error).__name__,
+                )
+                return 503, {}
 
     async def prefetch_local(
         self,
@@ -4626,6 +4809,7 @@ class _LocalClient(_HttpClient):
         )
         if status != 200:
             if scene is not None:
+                logger.warning("Local Hook recall failed (HTTP %s)", status)
                 return ""
             return json.dumps(
                 {"items": [], "gaps": [{"code": "local_unavailable", "blocking": False}],
@@ -4645,12 +4829,13 @@ class _LocalClient(_HttpClient):
 
     async def sync_turn_local(
         self, user_msg: str, assistant_msg: str, *, event_id: str = "", session_id: str = "",
-        project: str = "", scene_project: str | None = None, sources: list[dict] | None = None,
+        project: str = "", is_scene: bool = False, sources: list[dict] | None = None,
+        scene_route: str = "",
         request_model: dict[str, str] | None = None,
     ) -> dict | None:
         host_session_id = session_id or self._install_id
         event_id = event_id.strip()
-        if scene_project is not None and not event_id:
+        if is_scene and not event_id:
             logger.info("[continuity.local.no_turn] scene capture requires a stable event_id")
             return {"status": "not_written", "reason": "scene capture requires a stable event_id"}
         turn_id = event_id or self._turn_id
@@ -4665,13 +4850,15 @@ class _LocalClient(_HttpClient):
                 "prompt": user_msg,
                 "answer": assistant_msg,
                 **({"project": project} if project else {}),
+                **({"scene_route": scene_route} if scene_route else {}),
                 **({"sources": sources} if sources is not None else {}),
                 **({"request_model": request_model} if request_model is not None else {}),
             },
         )
-        if scene_project is None:
+        if not is_scene:
             self._turn_id = ""
         if status != 200:
+            logger.warning("Local Hook capture failed (HTTP %s)", status)
             return {"status": "unconfirmed", "reason": f"HTTP {status}"}
         return body
 

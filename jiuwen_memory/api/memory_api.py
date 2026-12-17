@@ -106,6 +106,43 @@ class MemoryAPI(ABC):
     可选的用户访问控制入口独立承接认证与终端响应，不属于机器工具目录。
     """
 
+    def read_agent_skill(
+        self, name: str, scope: Scope, *, revision: str, levels: frozenset[str],
+        security: RequestSecurityContext,
+    ) -> str:
+        """读取已配置技能目录中的当前版本。revision 为脱敏正文的 SHA-256。"""
+        raise ValidationError("agent skill disclosure unavailable")
+
+    def get_agent_artifact(
+        self, context: Context, kind: str, name: str, *, security: RequestSecurityContext,
+    ) -> tuple[MemoryUnit, str] | None:
+        """Return the verified masked artifact and its public document revision."""
+        raise ValidationError("agent artifact access unavailable")
+
+    def read_agent_summary(
+        self, context: Context, filename: str, *, revision: str, levels: frozenset[str],
+        security: RequestSecurityContext,
+    ) -> str:
+        """Read an authorized personal Dreaming artifact at its current revision."""
+        raise ValidationError("agent summary disclosure unavailable")
+
+    def credential_slots(
+        self, unit_id: str, scope: Scope, *, revision: str, security: RequestSecurityContext,
+    ) -> tuple[int, ...]:
+        """仅向已装配的受信任执行端返回当前正文中可引用的凭据序号。"""
+        raise ValidationError("credential discovery unavailable")
+
+    async def use_credential(self, ticket: str, *, security: RequestSecurityContext) -> None:
+        """消费宿主签发的一次性授权，只调用装配时登记的执行器。"""
+        raise ValidationError("credential execution unavailable")
+
+    def read_agent_original(
+        self, unit_id: str, scope: Scope, *, revision: str, levels: frozenset[str],
+        security: RequestSecurityContext,
+    ) -> str:
+        """仅在宿主授权范围内还原当前正文中的指定等级。不改变普通查询结果。"""
+        raise ValidationError("agent access to original content unavailable")
+
     def begin_human_view(
         self,
         payload: dict,
@@ -553,6 +590,30 @@ class MemoryAPI(ABC):
 
         传入 ``revision`` 则按版本替换本人的 Dreaming ``user_profile.md`` 全文。
         ``old_text`` 传空字符串，``new_text`` 为新正文；返回正文和新版本。
+        """
+
+    @abstractmethod
+    def delete_md_file(
+        self,
+        context: Context,
+        md_filename: str,
+        old_text: str = "",
+        *,
+        security: RequestSecurityContext,
+        item_id: str = "",
+    ) -> list[str]:
+        """按 ``md_filename`` 删除一个完整的记忆块（标题随块删除），返回被删除的 unit_id。
+
+        定位方式二选一：``old_text`` 须恰好出现在文件的一个记忆块内（未命中抛
+        :class:`~common.errors.NotFoundError`，命中多个块抛
+        :class:`~common.errors.ValidationError`）；或传 :meth:`read_md_file` 返回的
+        ``item_id`` 指定承载该块的 unit。与 :meth:`edit_md_file` 的差别：edit 是继承式
+        SUPERSEDE（旧块换成新块），本方法直接删除且不保留继任版本，用于「忘记某条
+        记忆」。
+
+        本层据 ``context.scope`` 鉴权 ``DELETE``（单段，与 :meth:`delete` 同口径）。
+        USER.md 共享画像与群体文档沿用 ``edit_md_file`` 的多 scope 授权口径。
+        仅文档模式可用。
         """
 
     @abstractmethod

@@ -14,6 +14,7 @@ from jiuwen_memory.api import Scope
 from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import (
     AgentMemoryClientError,
     AgentMemoryMemoryProvider,
+    _LOCAL_TASK_TOOL,
     _LocalClient,
 )
 
@@ -24,11 +25,14 @@ class FakeService:
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
         self.leases = set()
-        self.response = (200, {"view": {"items": [{"unit_id": "u1"}]}})
+        self.response = [200, {"view": {"items": [{"unit_id": "u1"}]}}]
+
+    def respond(self, status, body):
+        self.response[:] = (status, body)
 
     def post(self, path, payload, **kwargs):
         self.calls.append((path, payload))
-        return self.response
+        return tuple(self.response)
 
     def lease(self, install_id):
         self.leases.add(install_id)
@@ -42,6 +46,37 @@ def _client():
     client._service = FakeService()
     client._is_initialized = True
     return client
+
+
+@pytest.mark.parametrize("verb", ["read_md_file", "edit_md_file"])
+@pytest.mark.parametrize(("filename", "project", "expected"), [
+    ("MEMORY.md", None, "installed-project"),
+    ("MEMORY.md", "", ""),
+    ("MEMORY.md", "explicit-project", "explicit-project"),
+    ("USER.md", None, ""),
+])
+def test_local_memory_document_defaults_to_installed_project(
+    monkeypatch, filename, project, expected, verb,
+):
+    client = _client()
+    client._project = "installed-project"
+    post = AsyncMock(return_value=[])
+    monkeypatch.setattr(client, "_post_verb", post)
+    provider = AgentMemoryMemoryProvider(connection="local", install_id="swarm-1")
+    provider._client = client
+    provider._initialized = True
+    args = {"md_filename": filename}
+    if project is not None:
+        args["project"] = project
+    if verb == "edit_md_file":
+        args.update(old_text="old", new_text="new")
+
+    result = asyncio.run(provider.handle_tool_call(f"agent_memory_{verb}", args))
+
+    assert json.loads(result)["success"], result
+    called_verb, payload = post.call_args.args
+    assert called_verb == verb
+    assert payload["context"].get("extensions", {}).get("coords", {}).get("project", "") == expected
 
 
 @pytest.mark.parametrize("user,document,initialized", [
@@ -140,7 +175,7 @@ def test_scene_turn_without_a_session_id_uses_the_install_id():
             "q", project="p", duty="general", top_k=10, event_id="t1", scene=scene
         )
     )
-    asyncio.run(client.sync_turn_local("user", "assistant", event_id="t1", scene_project="p"))
+    asyncio.run(client.sync_turn_local("user", "assistant", event_id="t1", is_scene=True))
 
     assert [payload["host_session_id"] for _, payload in client._service.calls] == [
         "swarm-1", "swarm-1",
@@ -149,7 +184,7 @@ def test_scene_turn_without_a_session_id_uses_the_install_id():
 
 def test_service_error_degrades_to_an_empty_view():
     client = _client()
-    client._service.response = (503, {})
+    client._service.respond(503, {})
     text = asyncio.run(client.prefetch_local("q", project="p", duty="general", top_k=10))
     view = json.loads(text)
     assert view["items"] == []
@@ -177,6 +212,239 @@ def test_local_connection_requires_install_id():
         AgentMemoryMemoryProvider(connection="local", install_id="i", base_url="http://x")
     with pytest.raises(ValueError):
         AgentMemoryMemoryProvider(connection="telnet")
+
+
+def test_local_client_reconnects_before_retrying_connect_failure():
+    client = _LocalClient("codex-1")
+    client._is_initialized = True
+    first = AsyncMock()
+    first.post.side_effect = httpx.ConnectError(
+        "service moved", request=httpx.Request("POST", "http://127.0.0.1:1/v1/search"),
+    )
+    second = AsyncMock()
+    second.post.return_value = httpx.Response(200, json={"items": []})
+    client._http = first
+
+    async def reconnect(expected_http):
+        assert expected_http is first
+        client._http = second
+
+    client._connect_local = AsyncMock(side_effect=reconnect)
+    response = asyncio.run(client._post("/v1/search", json={}))
+
+    assert response.status_code == 200
+    client._connect_local.assert_awaited_once()
+    first.post.assert_awaited_once()
+    second.post.assert_awaited_once()
+
+
+def test_local_client_concurrent_connect_failures_refresh_once():
+    client = _LocalClient("codex-1")
+    client._is_initialized = True
+
+    class NewClient:
+        async def post(self, *args, **kwargs):
+            return httpx.Response(200, json={"items": []})
+
+        async def aclose(self):
+            pass
+
+    refreshed = NewClient()
+
+    async def reconnect():
+        client._http = refreshed
+
+    client._connect_local_locked = AsyncMock(side_effect=reconnect)
+
+    async def round_trip():
+        arrived = 0
+        all_arrived = asyncio.Event()
+
+        class OldClient:
+            async def post(self, *args, **kwargs):
+                nonlocal arrived
+                arrived += 1
+                if arrived == 2:
+                    all_arrived.set()
+                await all_arrived.wait()
+                request = httpx.Request("POST", "http://127.0.0.1:1/v1/search")
+                raise httpx.ConnectError("service moved", request=request)
+
+            async def aclose(self):
+                pass
+
+        client._http = OldClient()
+        return await asyncio.gather(
+            client._post("/v1/search", json={}),
+            client._post("/v1/search", json={}),
+        )
+
+    responses = asyncio.run(round_trip())
+
+    assert [response.status_code for response in responses] == [200, 200]
+    client._connect_local_locked.assert_awaited_once()
+
+
+def test_local_client_reconnect_failure_degrades_continuity_call():
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+    client._is_initialized = True
+    client._http = AsyncMock()
+    client._http.post.side_effect = httpx.ConnectError(
+        "service stopped", request=httpx.Request("POST", "http://127.0.0.1:1/v1/search"),
+    )
+
+    async def fail_reconnect(expected_http):
+        client._http = None
+        client._is_initialized = False
+        raise ServiceUnavailable("memory service is unavailable")
+
+    client._connect_local = AsyncMock(side_effect=fail_reconnect)
+
+    for _ in range(2):
+        result = asyncio.run(client.continuity_call("search", {"query": "q"}))
+        assert result == {"status": "unknown", "error": "transport_unavailable"}
+    client._connect_local.assert_awaited_once()
+
+
+def test_local_reconnect_failure_keeps_existing_http_client(monkeypatch):
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+    old_http = AsyncMock()
+    client._http = old_http
+    client._is_initialized = True
+
+    def fail_home():
+        raise ServiceUnavailable("home unavailable")
+
+    monkeypatch.setattr("jiuwen_memory_entry.local.home.resolve_home", fail_home)
+
+    with pytest.raises(ServiceUnavailable, match="home unavailable"):
+        asyncio.run(client._connect_local())
+
+    assert client._http is old_http
+    assert client._is_initialized is True
+    old_http.aclose.assert_not_awaited()
+
+
+def test_local_service_call_reconnects_after_service_unavailable():
+    from urllib.error import URLError
+
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+
+    class MovedService:
+        @staticmethod
+        def post(path, payload):
+            raise ServiceUnavailable("service moved") from URLError(
+                ConnectionRefusedError("connection refused")
+            )
+
+    class CurrentService:
+        @staticmethod
+        def post(path, payload):
+            return 200, {"path": path, "payload": payload}
+
+    client._service = MovedService()
+
+    async def reconnect():
+        client._service = CurrentService()
+
+    client._connect_local = AsyncMock(side_effect=reconnect)
+    response = asyncio.run(client._local_post("/local/hook/recall", {"query": "q"}))
+
+    assert response == (200, {"path": "/local/hook/recall", "payload": {"query": "q"}})
+    client._connect_local.assert_awaited_once()
+
+
+def test_local_service_call_degrades_when_reconnect_fails():
+    from urllib.error import URLError
+
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+
+    class RefusedService:
+        @staticmethod
+        def post(path, payload):
+            raise ServiceUnavailable("service moved") from URLError(
+                ConnectionRefusedError("connection refused")
+            )
+
+    client._service = RefusedService()
+    client._connect_local = AsyncMock(side_effect=FileNotFoundError("token removed"))
+
+    result = asyncio.run(client._local_post("/local/hook/recall", {"query": "q"}))
+
+    assert result == (503, {})
+    client._connect_local.assert_awaited_once()
+
+
+def test_local_service_call_degrades_when_retry_is_still_refused():
+    from urllib.error import URLError
+
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+
+    class RefusedService:
+        @staticmethod
+        def post(path, payload):
+            raise ServiceUnavailable("service moved") from URLError(
+                ConnectionRefusedError("connection refused")
+            )
+
+    client._service = RefusedService()
+    client._connect_local = AsyncMock()
+
+    result = asyncio.run(client._local_post("/local/hook/recall", {"query": "q"}))
+
+    assert result == (503, {})
+    client._connect_local.assert_awaited_once()
+
+
+def test_local_service_call_does_not_retry_a_read_timeout():
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+
+    class TimedOutService:
+        @staticmethod
+        def post(path, payload):
+            raise ServiceUnavailable("memory service timed out") from TimeoutError(
+                "read timed out"
+            )
+
+    client._service = TimedOutService()
+    client._connect_local = AsyncMock()
+
+    with pytest.raises(ServiceUnavailable, match="timed out"):
+        asyncio.run(client._local_post("/local/hook/capture", {"turn_id": "t1"}))
+    client._connect_local.assert_not_awaited()
+
+
+def test_local_service_call_does_not_retry_a_malformed_response():
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    client = _LocalClient("codex-1")
+
+    class MalformedService:
+        @staticmethod
+        def post(path, payload):
+            try:
+                raise ValueError("invalid response JSON")
+            except ValueError as exc:
+                raise ServiceUnavailable("memory service returned invalid JSON") from exc
+
+    client._service = MalformedService()
+    client._connect_local = AsyncMock()
+
+    with pytest.raises(ServiceUnavailable, match="invalid JSON"):
+        asyncio.run(client._local_post("/local/hook/capture", {"turn_id": "t1"}))
+    client._connect_local.assert_not_awaited()
 
 
 class FakeLocal:
@@ -237,22 +505,35 @@ def test_provider_sync_turn_delegates_and_shutdown_releases():
     assert provider._client is None
 
 
-def test_local_scene_uses_hooks_for_recall_and_capture():
+@pytest.mark.parametrize(("scene", "project_options", "coordinates"), [
+    ("agent", {}, {}),
+    ("code", {"project": "repo"}, {}),
+    ("team", {"project": "constructor"}, {"team": "team-1", "project": "repo"}),
+    ("team", {"project": "repo"}, {"team": "team-1"}),
+])
+@pytest.mark.parametrize("installed", ["default", "custom", "repo"])
+def test_local_scene_uses_hooks_for_recall_and_capture(
+    scene, installed, project_options, coordinates,
+):
     provider = AgentMemoryMemoryProvider(
-        connection="local", install_id="swarm-1", local_scene=True, scene="code", project="repo",
+        connection="local", install_id="swarm-1", local_scene=True, scene=scene,
+        collective_coordinates=coordinates.copy(), **project_options,
     )
     provider._client = client = _client()
+    client._project = installed
     provider._initialized = True
     provider._session_id = "s1"
 
+    runtime = "repo" if scene == "agent" else "runtime"
+
     async def round_trip():
-        client._service.response = (200, {"view": {"text": "project memory"}})
+        client._service.respond(200, {"view": {"text": "project memory"}})
         assert await provider.prefetch(
-            "question", project="repo", event_id="native-turn",
+            "question", project=runtime, event_id="native-turn",
         ) == "project memory"
-        client._service.response = (200, {"status": "committed"})
+        client._service.respond(200, {"status": "committed"})
         assert await provider.sync_turn(
-            "question", "answer", project="repo", event_id="native-turn",
+            "question", "answer", project=runtime, event_id="native-turn",
         ) == {
             "status": "committed"
         }
@@ -260,13 +541,28 @@ def test_local_scene_uses_hooks_for_recall_and_capture():
     asyncio.run(round_trip())
     (recall_path, recall), (capture_path, capture) = client._service.calls
     assert (recall_path, capture_path) == ("/local/hook/recall", "/local/hook/capture")
-    assert recall["scene"]["name"] == "code"
+    assert recall["scene"]["name"] == scene
+    assert recall["scene"]["coordinates"] == coordinates
     assert recall["scene"]["project"] == "repo"
-    assert recall["project"] == "repo"
-    assert capture["project"] == "repo"
+    assert recall["project"] == capture["project"] == installed
+    assert "scene" not in capture
+    assert capture["scene_route"]
     assert recall["host_session_id"] == capture["host_session_id"] == "s1"
     assert recall["turn_id"] == capture["turn_id"]
     assert "continuity" not in capture
+
+
+def test_local_scene_failed_recall_logs_status_without_prompt(caplog):
+    client = _client()
+    client._service.respond(400, {"error": "private prompt"})
+    result = asyncio.run(client.prefetch_local(
+        "private prompt", project="alpha", duty=None, top_k=5, scene={"name": "team"},
+    ))
+    assert result == ""
+    assert "recall" in caplog.text and "400" in caplog.text
+    asyncio.run(client.sync_turn_local("private prompt", "answer", event_id="t1", is_scene=True))
+    assert "capture" in caplog.text
+    assert "private prompt" not in caplog.text
 
 
 def test_local_scene_repeated_prompts_can_complete_in_reverse_order():
@@ -280,7 +576,7 @@ def test_local_scene_repeated_prompts_can_complete_in_reverse_order():
             )
         for event_id in ("second", "first"):
             await client.sync_turn_local(
-                "q", f"answer-{event_id}", scene_project="p", session_id="s1", event_id=event_id,
+                "q", f"answer-{event_id}", is_scene=True, session_id="s1", event_id=event_id,
             )
 
     asyncio.run(round_trip())
@@ -304,7 +600,7 @@ def test_local_scene_capture_survives_many_recalls_and_client_recreation():
                 event_id=f"turn-{index}", session_id="s1",
             )
         await replacement.sync_turn_local(
-            "same question", "original answer", scene_project="p", project="p",
+            "same question", "original answer", is_scene=True, project="p",
             event_id="turn-0", session_id="s1",
         )
 
@@ -327,7 +623,7 @@ def test_local_scene_without_event_id_recalls_but_does_not_guess_capture():
                 scene={"project": "p"}, session_id="s1",
             )
         return await client.sync_turn_local(
-            "same question", "answer", scene_project="p", project="p", session_id="s1",
+            "same question", "answer", is_scene=True, project="p", session_id="s1",
         )
 
     assert asyncio.run(round_trip()) == {
@@ -401,6 +697,53 @@ def test_local_bind_tool_posts_the_current_host_turn(monkeypatch):
     assert json.loads(result)["status"] == "switched"
     local_post.assert_awaited_once_with("/local/hook/bind-task", {
         "host_session_id": "conversation-1", "turn_id": "turn-1", "task_id": "task-b",
+    })
+
+
+def test_local_bind_without_task_id_fails_as_before(monkeypatch):
+    provider = AgentMemoryMemoryProvider(connection="local", install_id="swarm-1")
+    provider._client = client = _client()
+    provider._initialized = True
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+    local_post = AsyncMock(return_value=(400, {"message": "task_id is required"}))
+    monkeypatch.setattr(client, "_local_post", local_post)
+
+    result = asyncio.run(provider.handle_tool_call(
+        "agent_memory_continuity_task",
+        {"request": {"operation": "bind"}},
+        host_session_id="conversation-1",
+    ))
+
+    assert json.loads(result) == {"success": False, "error": "task_id is required"}
+    local_post.assert_awaited_once_with("/local/hook/bind-task", {
+        "host_session_id": "conversation-1", "turn_id": "", "task_id": "",
+    })
+
+
+def test_local_bind_ignores_extra_request_arguments(monkeypatch):
+    provider = AgentMemoryMemoryProvider(connection="local", install_id="swarm-1")
+    provider._client = client = _client()
+    provider._initialized = True
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+    local_post = AsyncMock(return_value=(200, {"status": "switched", "task_id": "task-b"}))
+    monkeypatch.setattr(client, "_local_post", local_post)
+
+    request_schema = _LOCAL_TASK_TOOL["parameters"]["properties"]["request"]
+    assert request_schema["additionalProperties"] is True
+
+    result = asyncio.run(provider.handle_tool_call(
+        "agent_memory_continuity_task",
+        {"request": {"operation": "bind", "task_id": "task-b", "usage": "extra"}},
+        host_session_id="conversation-1",
+    ))
+
+    assert json.loads(result) == {"status": "switched", "task_id": "task-b"}
+    local_post.assert_awaited_once_with("/local/hook/bind-task", {
+        "host_session_id": "conversation-1", "turn_id": "", "task_id": "task-b",
     })
 
 

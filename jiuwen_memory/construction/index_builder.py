@@ -29,6 +29,7 @@ from .base import ConstructionOperator, OperatorType
 logger = get_logger(__name__)
 
 if TYPE_CHECKING:
+    from jiuwen_memory.construction.common import VectorProjectionSpec
     from jiuwen_memory.storage._schema_property_index import SchemaPropertyIndex
     from jiuwen_memory.storage.domain_store import DomainStore
 
@@ -198,6 +199,9 @@ class IndexBuilderProducer(Factory):
         from jiuwen_memory.construction.privacy_index_builder import PrivacyIndexBuilder
 
         privacy = optional_privacy(config)
+        if target == "document":
+            # The document truth store prepares only the units it protects.
+            privacy = None
         if not as_bool(config.get("schema_enabled"), default=False):
             return PrivacyIndexBuilder(builder, privacy) if privacy else builder
 
@@ -305,6 +309,11 @@ class IndexBuilder(ConstructionOperator):
 
     def projection_graph(self):
         """Return the injected graph dependency for graph-only projection, otherwise None."""
+        return None
+
+    def vector_projection(self) -> VectorProjectionSpec | None:
+        """公开向量投影契约：返回本构建器写向量索引时使用的投影依赖，不支持或未知时返回 None。"""
+        _ = self
         return None
 
     def supported_write_modes(self) -> set[IndexWriteMode]:
@@ -494,6 +503,9 @@ class SchemaPropertyIndexingBuilder(IndexBuilder):
 
     def projection_graph(self):
         return self._delegate.projection_graph()
+
+    def vector_projection(self) -> VectorProjectionSpec | None:
+        return self._delegate.vector_projection()
 
     def supported_write_modes(self) -> set[IndexWriteMode]:
         return self._delegate.supported_write_modes()

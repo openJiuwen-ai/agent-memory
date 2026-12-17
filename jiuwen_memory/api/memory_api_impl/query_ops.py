@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 from collections.abc import Awaitable, Callable
@@ -20,6 +19,7 @@ from jiuwen_memory.api.collective import (
     select_collective_coordinates,
 )
 from jiuwen_memory.api.personal_memory import (
+    PERSONAL_OPERATOR_VIEW,
     PERSONAL_PROJECT_SPACE,
     PersonalScopeBinding,
     personal_scope_binding,
@@ -38,6 +38,7 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.experience import UtilityStore
 from jiuwen_memory.common.log import get_logger, metadata_for_log, redact_for_log
+from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.plaintext import PlaintextDataError
 from jiuwen_memory.common.security import principal, space_predicates
 from jiuwen_memory.common.security.authorization.collective_read import (
@@ -93,6 +94,7 @@ from jiuwen_memory.control.evolution.validation import (
     validate_evolve_options,
     validate_evolve_request,
 )
+from jiuwen_memory.control.ingest_job import DialogueForgetSelector
 from jiuwen_memory.control.pipeline import route_value_of
 from jiuwen_memory.control.types import (
     BackgroundJobStartResult,
@@ -141,6 +143,7 @@ logger = get_logger("jiuwen_memory.api.memory_api_impl.local_memory_api")
 _CONSOLIDATION_FACT_KEYS = frozenset(
     {"schema_entity_id", "schema_property_name", "schema_property_operation"}
 )
+_LIST_FILTER_BATCH = 500
 
 
 def _reject_collective_coordinate_change(unit: MemoryUnit, patch: MemoryPatch) -> None:
@@ -414,7 +417,7 @@ class QueryOpsMixin:
         )
         if system_clauses:
             rq.filters = and_merge(rq.filters, system_clauses)
-        result = asyncio.run(self._queries.recall(context.scope, rq))
+        result = run_coro_sync(self._queries.recall(context.scope, rq))
         self._log(identity, "search", target_scope=context.scope, detail=auth)
         return self._guard_continuity_search(result, scope=context.scope)
 
@@ -520,12 +523,22 @@ class QueryOpsMixin:
                 as_of=options.as_of,
             )
             discover_errors.extend(results.errors)
+            if not results.items:
+                return []
+            fetched_units = run_coro_sync(
+                self._queries.get_for_recall(
+                    scope, [item.unit_id for item in results.items]
+                )
+            )
+            recalled_units = {unit.id: unit for unit in fetched_units}
             units = []
             for item in results.items:
+                unit = recalled_units.get(item.unit_id)
+                if unit is None:
+                    continue
                 try:
-                    unit = self.get(item.unit_id, scope, security=security)
-                    read(MemoryRef.of(unit))
-                    units.append(unit)
+                    verified = read(MemoryRef.of(unit))
+                    units.append(verified)
                 except (PermissionDeniedError, ConflictError, NotFoundError):
                     continue
             return units
@@ -748,7 +761,7 @@ class QueryOpsMixin:
                 item_scopes[id(item)] = target_scope
             return self._guard_continuity_search(result, scope=target_scope)
 
-        merged, failures = asyncio.run(collective.recall_spaces(
+        merged, failures = run_coro_sync(collective.recall_spaces(
             targets, query, top_k=query.top_k, recall=guarded_recall, bucket=bucket,
         ))
         return self._guard_continuity_search(merged, item_scopes=item_scopes), failures
@@ -805,9 +818,10 @@ class QueryOpsMixin:
             security, _TrustedRequestTarget(Action.READ, "personal_scope_discovery", identity)
         )
         principal.require_principal(identity)
+        operator_view = security.attributes.get(PERSONAL_OPERATOR_VIEW) == "true"
         eligible: list[PersonalScopeBinding] = []
         for scope in self._queries.candidate_scopes():
-            binding = personal_scope_binding(identity, scope)
+            binding = personal_scope_binding(identity, scope, operator_view=operator_view)
             if binding is not None:
                 eligible.append(deepcopy(binding))
         return eligible
@@ -859,7 +873,7 @@ class QueryOpsMixin:
             valid_selection = isinstance(selection, dict) and selection.keys() <= {
                 "source", "agent", "project", "query", "tier", "memory_class", "memory_type",
                 "lifecycle",
-                "snapshot", "include_lifecycle_counts", "overview_timezone",
+                "snapshot", "page_anchor", "include_lifecycle_counts", "overview_timezone",
                 "collective_destination", "team_label",
                 "space",
             }
@@ -908,6 +922,10 @@ class QueryOpsMixin:
         skip_unavailable_scope: bool = False,
     ) -> MemoryListResult:
         identity = security.auth.actor
+        if offset < 0:
+            raise ValidationError("offset must be >= 0")
+        if limit <= 0:
+            raise ValidationError("limit must be > 0")
         normalized_extensions = extensions if extensions is not None else {}
         normalized_filters = normalize(filters)
         permission_contexts = _list_permission_contexts(
@@ -990,7 +1008,19 @@ class QueryOpsMixin:
                     )
                 ],
             )
-        result, unit_contexts = asyncio.run(
+        if self._continuity is None:
+            return self._list_scope_without_continuity(
+                scope,
+                security=security,
+                offset=offset,
+                limit=limit,
+                memory_types=memory_types,
+                extensions=normalized_extensions,
+                filters=effective_filters,
+                identity=identity,
+                auth=auth,
+            )
+        result, unit_contexts = run_coro_sync(
             self._queries.list_with_permission_contexts(
                 scope,
                 offset=offset,
@@ -1046,6 +1076,75 @@ class QueryOpsMixin:
             result.count = max(0, result.count - (len(result.items) - len(visible)))
             result.items = visible
         return result
+
+    def _list_scope_without_continuity(
+        self,
+        scope,
+        *,
+        security,
+        offset,
+        limit,
+        memory_types,
+        extensions,
+        filters,
+        identity,
+        auth,
+    ) -> MemoryListResult:
+        """Apply caller pagination after continuity visibility and compute its exact count.
+
+        Without continuity there is no store-level predicate for a missing connector mapping,
+        so scan in bounded batches instead of filtering only the already-paged slice.
+        """
+        scan_offset = 0
+        visible_count = 0
+        page_items = []
+        total = 0
+        while True:
+            result, unit_contexts = run_coro_sync(
+                self._queries.list_with_permission_contexts(
+                    scope,
+                    offset=scan_offset,
+                    limit=_LIST_FILTER_BATCH,
+                    memory_types=memory_types,
+                    extensions=extensions,
+                    filters=filters,
+                )
+            )
+            total = result.count
+            if not result.items:
+                break
+            for unit, permission_context in zip(result.items, unit_contexts):
+                try:
+                    self._guard_continuity_snapshot(unit, security)
+                except AgentMemoryError:
+                    continue
+                auth = self._authorize(
+                    security,
+                    permission_context.scope,
+                    Action.READ,
+                    "list",
+                    permission_context.unit_id,
+                    context=permission_context,
+                    carry_author_marks=False,
+                )
+                if offset <= visible_count < offset + limit:
+                    page_items.append(unit)
+                visible_count += 1
+            next_offset = scan_offset + len(result.items)
+            if next_offset <= scan_offset or next_offset >= total:
+                break
+            scan_offset = next_offset
+        self._log(
+            identity,
+            "list",
+            target_scope=scope,
+            detail={
+                **auth,
+                "count": str(visible_count),
+                "page_count": str(len(page_items)),
+            },
+        )
+        return MemoryListResult(items=page_items, count=visible_count)
 
     def experience_task_sources(self, unit_id, scope, *, security):
         """Disclose only the current user's authorized session and task references."""
@@ -1140,7 +1239,9 @@ class QueryOpsMixin:
             unit_id,
             context=_unit_lookup_permission_context(unit_id, scope),
         )
-        permission_context = asyncio.run(self._queries.permission_context_for_unit(unit_id, scope))
+        permission_context = run_coro_sync(
+            self._queries.permission_context_for_unit(unit_id, scope)
+        )
         # 第二段的目标取条目真源 scope，不沿用入参（群体记忆 F07「条目级入口分两段鉴权」）：
         # 它是「判定第 8 步不会命中」的两个前置条件之一，与「回填后条目 scope 只有两维」
         # 各兜一重，两条的失效方向相反。沿用入参即把两重约束落在同一个取值上。
@@ -1153,7 +1254,7 @@ class QueryOpsMixin:
             unit_id,
             context=permission_context,
         )
-        unit = asyncio.run(self._queries.get(unit_id, scope, as_of))
+        unit = run_coro_sync(self._queries.get(unit_id, scope, as_of))
         # as_of 可选中不同版本；即使 ID 不变，也必须按实际返回快照再次判权。
         # 保留请求 ID 的前置检查，不能借版本链跳过请求条目的访问边界。
         auth = self._authorize(
@@ -1188,11 +1289,11 @@ class QueryOpsMixin:
         """
         patch = _clear_consolidation_marks(patch)
         self._ensure_space_writable(scope)
-        before = asyncio.run(self._queries.get(unit_id, scope, None))
+        before = run_coro_sync(self._queries.get(unit_id, scope, None))
         _reject_collective_coordinate_change(before, patch)
         plan = None
         if self._commands.requires_update_preparation(before, patch):
-            plan = asyncio.run(self._commands.prepare_update(unit_id, scope, patch))
+            plan = run_coro_sync(self._commands.prepare_update(unit_id, scope, patch))
         if plan is not None:
             for action, context in self._commands.update_permission_contexts(plan):
                 self._authorize(
@@ -1203,9 +1304,9 @@ class QueryOpsMixin:
                     context.unit_id,
                     context=context,
                 )
-            unit = asyncio.run(self._commands.commit_update(plan))
+            unit = run_coro_sync(self._commands.commit_update(plan))
         else:
-            unit = asyncio.run(self._commands.update(unit_id, scope, patch))
+            unit = run_coro_sync(self._commands.update(unit_id, scope, patch))
         return unit
 
     @privacy_operation
@@ -1235,7 +1336,9 @@ class QueryOpsMixin:
             unit_id,
             context=_unit_lookup_permission_context(unit_id, scope),
         )
-        permission_context = asyncio.run(self._queries.permission_context_for_unit(unit_id, scope))
+        permission_context = run_coro_sync(
+            self._queries.permission_context_for_unit(unit_id, scope)
+        )
         # 第二段的目标取条目真源 scope，理由同 get。随后的 _ensure_space_writable 仍取
         # 入参 scope——它校验的是本次写入落点所在空间，与鉴权目标是两件事。
         auth = self._authorize(
@@ -1249,7 +1352,7 @@ class QueryOpsMixin:
         self._ensure_space_writable(scope)
         # mutation 前审计完整性预检与故障隔离（R3，计划 §9.3）。
         self._ensure_audit_integrity_healthy()
-        before = asyncio.run(self._queries.get(unit_id, scope, None))
+        before = run_coro_sync(self._queries.get(unit_id, scope, None))
         self._guard_collective_unit(before, security)
         _reject_collective_coordinate_change(before, patch)
         _reject_memory_type_transition(before, patch.system_metadata)
@@ -1277,7 +1380,7 @@ class QueryOpsMixin:
         patch = _clear_consolidation_marks(patch)
         plan = None
         if self._commands.requires_update_preparation(before, patch):
-            plan = asyncio.run(self._commands.prepare_update(unit_id, scope, patch))
+            plan = run_coro_sync(self._commands.prepare_update(unit_id, scope, patch))
         if plan is not None:
             for action, context in self._commands.update_permission_contexts(plan):
                 self._authorize(
@@ -1288,11 +1391,11 @@ class QueryOpsMixin:
                     context.unit_id,
                     context=context,
                 )
-            unit = asyncio.run(self._commands.commit_update(plan))
+            unit = run_coro_sync(self._commands.commit_update(plan))
         else:
-            unit = asyncio.run(self._commands.update(unit_id, scope, patch))
+            unit = run_coro_sync(self._commands.update(unit_id, scope, patch))
         if self._privacy is not None:
-            unit = asyncio.run(self._queries.get(unit.id, unit.scope, None))
+            unit = run_coro_sync(self._queries.get(unit.id, unit.scope, None))
         update_detail = {}
         if plan is not None:
             affected_unit_ids = []
@@ -1375,7 +1478,7 @@ class QueryOpsMixin:
                 "batch_update",
                 context=selector_context,
             )
-        contexts = asyncio.run(self._queries.permission_contexts_for_update(selector))
+        contexts = run_coro_sync(self._queries.permission_contexts_for_update(selector))
         auth: dict[str, str] = {}
         if not contexts:
             auth = self._authorize(
@@ -1398,7 +1501,7 @@ class QueryOpsMixin:
                 )
                 if is_collective_metadata(permission_context.metadata):
                     # The permission snapshot stringifies metadata. Use the original boolean.
-                    unit = asyncio.run(self._queries.get(
+                    unit = run_coro_sync(self._queries.get(
                         permission_context.unit_id, permission_context.scope, None,
                     ))
                     self._guard_collective_unit(unit, security)
@@ -1529,7 +1632,22 @@ class QueryOpsMixin:
         return BatchUpdateResult(outcomes=outcomes)
 
     def delete(self, selector: DeleteSelector, *, security: RequestSecurityContext) -> list[str]:
-        if selector.expected_digests and not self.supports_conditional_delete():
+        if isinstance(selector, DialogueForgetSelector):
+            raise ValidationError("Dialogue forget requires an authorized write request")
+        return self._delete_with_preflight(selector, security=security)
+
+    def _delete_with_preflight(
+        self, selector: DeleteSelector, *, security: RequestSecurityContext,
+        before_commit: Callable[[], None] | None = None,
+    ) -> list[str]:
+        """共用公开删除的鉴权和审计，内部准备操作只能在全部预检通过后执行。"""
+        if before_commit is not None:
+            if (
+                not isinstance(selector, DialogueForgetSelector)
+                or not self._engine.supports_atomic_forget()
+            ):
+                raise UnsupportedCapabilityError("dialogue_forget", "atomic_batch", "backend")
+        elif selector.expected_digests and not self.supports_conditional_delete():
             raise UnsupportedCapabilityError(
                 "conditional_delete",
                 "expected_digests",
@@ -1560,7 +1678,11 @@ class QueryOpsMixin:
                 "delete",
                 context=selector_context,
             )
-        contexts = asyncio.run(self._queries.permission_contexts_for_delete(selector))
+        contexts = run_coro_sync(self._queries.permission_contexts_for_delete(selector))
+        if before_commit is not None:
+            context_ids = {ctx.unit_id for ctx in contexts}
+            if context_ids != set(selector.unit_ids):
+                raise ConflictError(message="Forget targets changed before authorization")
         if not contexts:
             auth = self._authorize(
                 security,
@@ -1582,14 +1704,16 @@ class QueryOpsMixin:
                 )
                 if is_collective_metadata(permission_context.metadata):
                     # The permission snapshot stringifies metadata. Use the original boolean.
-                    unit = asyncio.run(self._queries.get(
+                    unit = run_coro_sync(self._queries.get(
                         permission_context.unit_id, permission_context.scope, None,
                     ))
                     self._guard_collective_unit(unit, security)
                 auth.update(unit_auth)
         # mutation 前审计完整性预检与故障隔离（R3，计划 §9.3）。
         self._ensure_audit_integrity_healthy()
-        deleted = asyncio.run(self._commands.delete(selector))
+        if before_commit is not None:
+            before_commit()
+        deleted = run_coro_sync(self._commands.delete(selector))
         if self._privacy is not None:
             # IndexBuilder covers normal removals; this also revokes raw-message
             # records removed by a direct purge path.
@@ -1627,7 +1751,7 @@ class QueryOpsMixin:
         else:
             options = replace(options, hierarchy_options=None, reuse_existing=False)
         self._ensure_audit_integrity_healthy()
-        job_id = asyncio.run(self._commands.evolve_v2(scope, options))
+        job_id = run_coro_sync(self._commands.evolve_v2(scope, options))
         self._log(security.auth.actor, "evolve", target_scope=scope,
                   detail={**auth, "job_id": job_id})
         return job_id
@@ -1773,7 +1897,7 @@ class QueryOpsMixin:
             return job_id
         # 立即执行：fan-out 候选源先逐桶裁决（获准桶 / 拒绝桶标签），再走纯执行链。
         buckets, denied = self._dreaming.authorize_fan_out(security, scope, candidate, mode)
-        job_id = asyncio.run(
+        job_id = run_coro_sync(
             self._dreaming.submit_evolve(
                 scope=scope,
                 mode=mode,

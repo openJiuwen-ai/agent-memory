@@ -7,14 +7,31 @@ import pytest
 from jiuwen_memory.api import (
     PERSONAL_PROJECT_SPACE,
     Credentials,
+    RateLimitedError,
     Scope,
     Surface,
     build_dev_authenticator,
     new_request_context,
 )
+from jiuwen_memory_entry.portal.hosting import request_error
 from jiuwen_memory_entry.portal.requests import invoke_agent_mcp, invoke_browser_api
+from tests.unit.jiuwen_memory_entry.fixtures import upstream_api_error
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [
+        (upstream_api_error(), "RateLimitError"),
+        (RateLimitedError("provider-private-detail"), "RateLimitedError"),
+    ],
+)
+def test_portal_rate_limit_errors_use_the_fixed_public_response(error, kind):
+    status, body = request_error(error)
+
+    assert status == 429
+    assert body == {"error": kind, "message": "too many requests", "retryable": True}
 
 
 def test_project_bound_portal_search_uses_the_verified_space():

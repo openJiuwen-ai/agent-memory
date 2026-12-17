@@ -1,9 +1,9 @@
 /** Isolated headless browser; never reads the user's browser profile. */
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
-const { chromium } = await import(pathToFileURL(process.env.MINDVAULT_PLAYWRIGHT));
+const { chromium } = await import(pathToFileURL(process.env.MEMORYVAULT_PLAYWRIGHT));
 const [url, choice] = process.argv.slice(2);
-const browser = await chromium.launch({ executablePath: process.env.MINDVAULT_BROWSER, headless: true });
+const browser = await chromium.launch({ executablePath: process.env.MEMORYVAULT_BROWSER, headless: true });
 try {
   const context = await browser.newContext();
   await context.addCookies([{ name: "owner", value: "valid", url, httpOnly: true, sameSite: "Strict" }]);

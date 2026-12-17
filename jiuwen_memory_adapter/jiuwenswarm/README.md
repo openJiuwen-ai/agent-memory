@@ -217,3 +217,240 @@ Provider 重建后仍可凭同一标识匹配服务端未过期的待写记录�
 Provider 退出只释放租约，
 不关闭服务。迁移旧 SDK 数据用 `jiuwen-memory migrate jiuwenswarm --config <旧配置>`，需要精确
 主体时加 `--actor-from-host <export_actor() 导出的 JSON>`。
+
+## Swarm Work／Code 敏感记忆管控
+
+### 读取与使用分别设置
+
+在 **mV → 敏感记忆使用保护 → 记忆使用与扫描策略** 配置。下列设置只管理九问记忆。
+不带记忆来源的正常聊天和工具操作不受这些开关限制。
+
+| 设置 | 默认值 | 生效条件与结果 |
+|---|---|---|
+| 敏感记忆使用保护 | 开 | 新会话接入 memoryVault。关闭后清除原文读取授权 |
+| 允许 Agent 读取敏感原文 | 开 | 关闭后只读脱敏内容，清除并禁用 S2、S3 授权。再开启时两项均保持关闭 |
+| S2 个人隐私 | 开 | 后端授权后，主 Agent 可以读取手机号等 S2 片段 |
+| S3 高敏信息 | 关 | 可授权读取其他 S3 片段。受保护的凭据不进入模型上下文 |
+| 模型请求 | 开 | 允许将记忆用于推理。关闭后跳过自动召回，不影响无记忆的对话 |
+| 工具调用 | 开 | 允许已有记忆来源的会话使用受控工具 |
+| 回复用户 | 开 | 允许将记忆用于原会话的最终回复 |
+| 子 Agent 通信 | 开 | 允许受控派发和回传。子 Agent 不继承主 Agent 的原文读取权限 |
+| 凭据使用 | 开 | 允许用短期引用申请使用凭据，每次实际执行都要审批 |
+
+**新安装的八项外发策略默认自动继续。** 例如，获准读取的手机号可以随请求直接发送给
+已登记的模型。希望先确认时，在「外发控制」将「模型请求」的 S2 选为「每次询问」。
+希望模型始终看不到手机号时，关闭 S2 原文读取。升级保留原有开关，旧版未设置策略的出口沿用逐次询问。
+
+每个出口都能分别选择 S2、S3 的处理方式。关闭「允许使用」后，对应的处理方式不可选。
+
+| 方式 | 结果 |
+|---|---|
+| 自动继续 | 优先原样发送已获准的内容。原样发送未获准时，改发复检通过的脱敏稿。两者均不可用时中止 |
+| 每次询问 | 在原会话显示审批卡，只提供当前权限允许的操作 |
+| 自动脱敏 | 发送复检通过的脱敏内容，无法安全替换时停止 |
+| 自动中止 | 阻止本次发送或执行 |
+
+同一请求涉及多个等级时采用来源与实际内容中的最高等级。自动处理不跳过目标和权限检查。
+例如，请求同时含有明文密码和手机号且不能原样发送时，插件使用整份脱敏稿，两个值都会被遮盖。
+
+一条记忆同时包含电话和密码时，单独授权 S2 仍会隐藏密码。读取权限受后端资源权限、
+等级的 `reveal` 和当前版本约束。审批卡的「继续外发」只发送已获准读取的当前候选。
+「脱敏外发」使用插件复检后的文本。「中止外发」取消本次操作。凭据使用另有一张审批卡。
+扫描页面的分级只影响使用阶段。SDK 标记的等级不能降低，读取时始终检查凭据，保护历史明文。
+若本地检测器无法从还原结果重建相同的脱敏候选，插件只交付脱敏文本。
+WorkSwarm 0.2.10 没有通用的 Agent 发消息前 Rail 回调。子 Agent 策略覆盖插件已装配的
+派发、追发和回传路径，不覆盖其他通信渠道。只有主 Agent 可以从记忆中读取授权原文。
+例如主 Agent 可以转发获准的手机号。若选择脱敏外发，子 Agent 只能收到 `[PRIVATE]`，
+不能凭继承的来源取回号码。受保护的子 Agent 不开放独立的原生记忆检索工具。
+
+### Work 和 Code 如何读取不同类型的记忆
+
+- 对话分别检索当前所有者的普通记忆和经验，覆盖视频转写、字幕和摘要等入库文字。
+  插件不自动扩大到团队共享经验空间。还会读取当前用户的
+  `user_profile.md`、`memory_summary.md`。例如输入 `/support-call 联系客户`
+  会额外加载已发布到本机技能库的 `distilled/support-call/SKILL.md`。
+  技能名只从用户本轮指令解析。无权访问或文件已变更时不会按旧授权发送。
+- 原生记忆 Rail 继续负责写入。保护开启后，同一会话只执行一次受控预取。
+  原生检索、读文件、查看画像等工具也通过受控读取器交付，需同时允许模型和工具使用记忆。
+  工具历史保留脱敏视图。插件在实际模型请求中按当轮工具调用和来源复核原文授权。
+  写入和编辑复用原生 Provider，文档位置和替换目标不能随审批更改。视频提交和状态查询
+  只在原生 Provider 提供该能力时可用，文件、任务权限由后端校验。个人版不会借用个人身份
+  读取团队文档。团队版宿主的安装和会话接入需要单独验证。
+- 受保护的凭据及同段配对邮箱即使被摘要引用也保持隐藏。普通外发批准不授予凭据使用权。
+
+### 让模型使用凭据而不读取原文
+
+新安装默认开启凭据使用，关闭 S3 原文读取。升级保留已有设置，旧版未配置凭据使用时
+仍保持关闭。无需填写记忆 ID、版本、片段序号或登录地址。
+
+例如，用户说“用我保存的凭据解锁回访系统”。自动召回或主动检索命中可用凭据时，
+主 Agent 拿到形如 `[JW-CRED:v1:…]` 的短期引用。当批结果只提示一次
+“以下凭据引用可直接作为工具参数使用，执行时由系统自动替换。”
+用户手写相似字符串不会签发引用。普通召回、只含脱敏文本的结果和全局提示词均不增加说明。
+
+1. 选择可信的 MCP 服务并加入本实例允许列表。只有明确作为凭据最终接收方的服务才适合
+   处理秘密。工具应只接收一个字符串字段，声明 `writeOnly: true` 和 `format: password`。
+   例如下列工具的 `inputSchema` 可以接收完整引用。
+
+   ```json
+   {
+     "type": "object",
+     "properties": {"password": {"type": "string", "writeOnly": true, "format": "password"}},
+     "required": ["password"]
+   }
+   ```
+
+2. Agent 原样传递引用。原会话的“凭据使用审批”卡显示实际工具、服务地址及字段，
+   只能选择**允许本次使用**或**拒绝使用**。普通外发的自动继续、脱敏和审批都不能替代它。
+3. 执行前再次检查当前会话、权限、记忆版本、服务地址和工具参数。只有在发出这次
+   `tools/call` 请求时才填入真值。服务须返回标准 JSON 成功回执。Agent 只获得
+   `{"status":"completed"}`，收不到服务响应正文。此状态表示工具调用成功，不判断第三方登录态。
+
+**支持范围**
+
+- 同一会话可使用多条记忆和多个片段。每个引用最多有效 10 分钟，过期或记忆更新后请重新召回。
+  当前每次调用仅还原一个字段。拒绝、撤权、目标改变或无法核验时不会注入。收到请求后的
+  行为由目标服务负责，不应批准会转发给其他模型、记录明文或接收方不明的服务。
+- 模型认证只接受可信宿主在限定单一目标的请求客户端中显式提供的 Bearer 引用。
+  每次实际发送均需单独审批，包括重试。普通 Work／Code 使用原有 Swarm 密钥，
+  插件不会从对话或记忆列表自动挑选推理密钥。
+- 受控文本子 Agent 可按通信权限接收引用。WorkSwarm 0.2.10 的浏览器子 Agent
+  无法在当前接线核验最终页面和字段，暂不支持凭据代填。普通无引用业务沿用原有流程。
+  插件不添加登录工具、取回原文的工具或网页自动化脚本。
+
+### 自定义装配
+
+在 AgentServer 启动时、创建 Work／Code adapter 前安装宿主接线。
+
+```python
+from jiuwen_memory_adapter.jiuwenswarm.security_host import (
+    SwarmSessionPorts,
+    install_swarm_work_code,
+)
+
+install_swarm_work_code(authenticate=authenticate, open_session=open_session, mcp_for=mcp_for)
+```
+
+- `authenticate(request, mode)` 返回绑定原生会话 ID 的可信 `Actor`。每次对话和审批答复
+  都调用此端口，`mode` 使用 Swarm 的 `"agent"`（Work）或 `"code"`。身份来自服务端认证。
+- `open_session(actor, mode, notify)` 返回 `SwarmSessionPorts(plugin, model, reader)`。
+  每个会话创建独立插件，模型和公开 SDK 安全读取器均由该实例创建。
+  `reader` 可取自 `plugin.connect_memory_backend(...).reader`。创建插件时将 `notify`
+  传入，使待审批请求能唤醒原会话。
+- `mcp_for(actor, mode, names)` 按宿主授权将本轮选中的名字解析为已连接的
+  `(server_name, policy_target, ClientSession)`。插件复核发现结果和最终参数，连接由宿主管理。
+
+使用 Swarm 的 harness 驱动和本地记忆模式，自动召回来自插件的安全读取器。
+原生 Work／Code 文本入口使用 `chat.send` 和 `chat.ask_user_question`，审批仍走原会话。
+Worker 在 Swarm 为 Work／Code 会话创建的原生 DeepAgent 上挂载 Rail，并复用该 Agent
+的工具、子 Agent 声明及后台调度。Work／Code 装配要求取得当前会话的原生 DeepAgent。
+普通工具和原生子 Agent 沿用各模式的配置。出现
+九问记忆来源时，只有已装配的文本 MCP 和子 Agent 路径可接收记忆衍生内容。
+Swarm 的覆盖范围以本节为准，`plugin.coverage()` 描述 `plugin.agent(...)` 的托管路径。
+自动写回、多模态载荷和旧会话来源重建需要单独接线和验收。
+
+| memoryVault 钩子 | Swarm 接入点 |
+|---|---|
+| `BEFORE_LLM_CALL` / `AFTER_LLM_CALL` | `JiuwenSecurityRail` 的 `before_model_call` / `after_model_call` 与模型 transport |
+| `BEFORE_TOOL_CALL` / `AFTER_TOOL_CALL` | `JiuwenSecurityRail` 的 `before_tool_call` / `after_tool_call` 与工具执行包装 |
+| `BEFORE_MEMORY_EXPORT` | SDK 安全读取器交付 |
+| `ON_LLM_STREAM_CHUNK` | 模型 transport 的流释放 |
+| `BEFORE_AGENT_RESPONSE` | Worker 向原会话交付最终回复 |
+| `BEFORE_AGENT_MESSAGE` | 持久子 Agent 派发、追发、回传，以及文本 `TaskTool` 派发和回传 |
+
+已有的 `react.subagent_runtime.enabled` 继续选择 Swarm 的子 Agent 运行方式。
+背景队列只接收批准后的文本，子 Agent 的输出在进入父 Agent 或 transcript 之前受控。
+派发和回传分别按记忆来源与实际内容判定。选用「每次询问」时，审批卡在原会话显示。
+运行时发生重建后，需要新建会话登记可信来源。
+
+要复验，在同一个 Python 环境安装记忆 SDK、插件和 Swarm 运行依赖。源码基线为
+[WorkSwarm 0.2.10 发布分支](https://github.com/openJiuwen-ai/jiuwenswarm/tree/releases/0.2.10)，
+已验证提交 [`e8064cb`](https://github.com/openJiuwen-ai/jiuwenswarm/tree/e8064cb5dd47e49bb933c0cde7a465d77f5a1cbe)，
+使用该提交锁定的 agent-core、Agent Gateway 和 E2A。
+从仓库根目录执行：
+
+```bash
+python -m pytest -rs tests/integration/jiuwen_memory_adapter/jiuwenswarm/test_jiuwenswarm_binding.py
+```
+
+检查 Work 和 Code 的用例均执行且通过。它们走 Swarm 原生会话 API，核对已挂载的
+`JiuwenMemoryRail` 与追加的 `JiuwenSecurityRail` 同属一个 DeepAgent 实例。用例使用真实 SDK、
+本地 MCP 与回环 HTTP 模型协议端。通用授权用例验证原文交付及继续、中止、脱敏三种外发结果。
+凭据用例见 `test_credential_use.py`，通过原生 Worker 和设置页核验凭据逐次审批、
+MCP 实际收件及回显隔离。用例使用合成数据，无需真实账号和模型密钥。
+
+### 安装到个人版 Swarm
+
+使用个人单机版 WorkSwarm `0.2.10`。
+Gateway 和常驻 AgentServer Worker 从同一实例的数据目录加载 Application Plugin，
+并从各自的 Python 环境导入本插件和支持公开脱敏视图的 jiuwen memory。
+使用本地记忆模式及 harness 驱动。默认对话模型须配置为 API Key 鉴权的 OpenAI
+Chat Completions；仅支持该默认模型，登录模型和自定义模型请求头不在当前范围内。
+远程模型地址必须使用 HTTPS，本地联调可对 `localhost`、`127.0.0.1` 或 `::1` 使用 HTTP。
+
+1. 正常初始化 Swarm 实例并登录所有者账号。从其已登录状态接口
+   `GET /api/v1/auth/status` 取得该账号的 `userId`。记下该实例数据目录，以及打开
+   Swarm 的实际网页来源（协议、主机和端口）。`localhost` 和 `127.0.0.1` 是不同来源。
+2. 准备已启用 `globals.privacy_enabled: true`、默认使用 `regex` 的 jiuwen memory
+   配置文件，保留存储和脱敏配置。该文件用于此实例所有者的 SDK 读取。认证与授权由
+   Worker 装配。配置包含 `security`、`authenticator`、`key_store`、`authorizer`、
+   `grant_store` 或 `delegation_store` 段时，Worker 会报告冲突并拒绝装配。
+   如果要验收工具外发，在 Swarm 的 `mcp.servers` 中登记启用的 Streamable HTTP 服务。
+   勾选此工具之前，还需在安装命令中用 `--mcp` 明确授权其服务名。
+3. 退出这个 Swarm 实例及其常驻 Worker。在本仓库根目录使用 Swarm 的 Python 环境安装
+   九问记忆与 memoryVault，然后运行扩展安装命令。
+
+   升级已安装的评审版时，先卸载旧的独立安全插件分发包，将旧扩展移出 Gateway 的搜索目录。
+   如果已有需要保留的保护设置，将原状态目录整体迁移到 `infra/memoryvault` 再安装。
+
+   ```bash
+   python -m pip install ".[security]" ./jiuwen_memory_adapter/agent_security
+   ```
+
+   安装器将管理页和 Worker 扩展放入 Gateway 为该实例解析的 `application_plugins/memoryvault`，
+   WorkSwarm 0.2.10 可将该目录解析到实例根目录或 `domain` 分区。Gateway 和 Worker 共用实例的
+   `infra/memoryvault`，用于保存安装配置和保护状态。
+
+```powershell
+python -m jiuwen_memory_adapter.jiuwenswarm.security_install `
+  --data-dir 'C:/path/to/.jiuwenswarm' `
+  --owner '从 Swarm 登录状态取得的 userId' `
+  --origin 'http://127.0.0.1:5173' `
+  --memory-config 'C:/path/to/jiuwen-memory.yaml'
+```
+
+4. 用 Swarm 原有方式启动。Python 环境的标准命令为
+   `python -m jiuwenswarm.start_services all`。打开启动提示中的 Web 地址，然后用
+   同一个所有者账号进入工作区左侧栏的 **mV**，打开 memoryVault 设置页。若首次启动有
+   模型配置引导，完成或跳过引导后再点击。Gateway 和 Worker
+   会自行加载扩展，无需单独运行 Worker 启动脚本。若实例启用了扩展允许名单，
+   将清单名称 `memoryVault` 加入名单后重启。
+5. 新安装默认开启「敏感记忆使用保护」。打开页面，确认配置摘要出现，状态为「新会话保护已生效」。
+   「记忆写入脱敏」只读展示所选九问记忆配置的 `privacy_enabled`。读取 Worker 的
+   在线状态无法证明独立写入端已应用配置。可写入一条合成样本检查实际文件和读取结果。
+   旧的凭据明文写入兼容选项已移除。写入端也要打开九问记忆的隐私保护，使用同一份
+   记忆库、片段库和密钥。既有明文数据需另行迁移。
+   展开「记忆使用与扫描策略」，按需设置原文读取、外发和扫描类别。保存后新建会话。
+   关闭读取权限会阻止后续授权和外发，已经发送的内容无法收回。
+   已选中的动态 MCP 工具由插件包装后直接出现在 Swarm 的工具列表中，发送前会检查记忆策略。
+   打开使用保护开关后等到「新会话保护已生效」再新建会话。若始终显示
+   「AgentServer 未回报保护状态」，查看隔离实例的 Worker 日志是否出现
+   `memoryVault protection mounted in resident Swarm Worker`，并核对默认模型、
+   记忆配置、允许名单和 Worker 是否已随重启替换。若 Worker 加载了扩展但装配失败，
+   已开启保护的实例会拒绝继续处理 Work／Code 请求，修复配置后重启。
+6. 通过九问记忆保存一条合成敏感记忆。将待测出口和子 Agent 通信的对应等级设为「每次询问」，
+   再在 **Work** 和 **Code** 分别新建文本会话，
+   请求召回该记忆。检查原会话审批、模拟模型收到的实际文本，以及原始值是否被遮盖。
+   用包含子任务的请求验收两张消息审批卡，分别检查中止时对应接收端无消息入站。
+7. 在管理页关闭保护，再新建 Work／Code 会话确认返回原生路径。已有会话保留绑定，
+   使用过记忆的待审批操作在执行前重新检查授权。重新打开保护后需要重新授权原文等级。
+
+保护状态以 Worker 回执为准，扩展清单的 `enabled` 仅表示页面可打开。状态库暂时无法
+读写，或上一个 Worker 的回执仍有效时，当前 Worker 暂停准入并定期重试。设置页使用
+Swarm 登录 Cookie，复用实例所有者身份，不回显模型密钥或 SDK 私有配置。
+首版允许列表只支持无自定义认证头的 Streamable HTTP MCP，远程地址使用 HTTPS，
+回环验收可用 HTTP。原生记忆工具仍可按权限写入，插件不自动写回。
+
+本地验收使用发布分支源码、标准启动命令和原生 Web 会话，登录使用隔离的测试会话。
+冻结桌面安装包须单独验证内置 Python 环境是否能加载独立插件 wheel、读取用户扩展目录并
+导入所需依赖。

@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Install local Agent clients against an already-running HTTP Portal instance."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from jiuwen_memory.api import (
@@ -26,6 +26,7 @@ from jiuwen_memory_entry.local.install import (
     _install_dir,
     _load_install,
     _update_record,
+    complete_connect_result,
     covered_instances,
     finish_disconnect,
     host_directory_matches,
@@ -35,7 +36,11 @@ from jiuwen_memory_entry.local.install import (
 )
 from jiuwen_memory_entry.local.locks import acquire_file_lock, private_directory, release_file_lock
 from jiuwen_memory_entry.local.mcp_check import VERIFIED, BridgeCheckError
-from jiuwen_memory_entry.local.scan import _installs
+from jiuwen_memory_entry.local.scan import (
+    ScanIgnoreSnapshot,
+    _installs,
+    scan_ignore_snapshot,
+)
 
 MCP_ROUTE = "/portal/agent-mcp/"
 
@@ -52,6 +57,7 @@ class HttpAgentTarget:
     owner: Scope
     host: str = "127.0.0.1"
     write_scope: Scope | None = None
+    target_install_id: str = ""
 
     @property
     def memory_scope(self) -> Scope:
@@ -91,7 +97,12 @@ class HttpAgentTarget:
         token_path = _install_dir(home, install_id) / "token"
         if not (token_path.is_file() and self._db(home).is_file()):
             return False
-        token = token_path.read_text(encoding="utf-8").strip()
+        try:
+            token = token_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            return False
+        if not token:
+            return False
         tokens = LocalTokenStore(str(self._db(home)))
         try:
             auth = tokens.resolve(token)
@@ -102,19 +113,52 @@ class HttpAgentTarget:
             tokens.close()
 
     @staticmethod
+    def source_roots(home: MemoryHome, install):
+        from jiuwen_memory_entry.local.portal_catalog import import_sources
+        from jiuwen_memory_entry.local.scan import load_scan_grant, probe_all
+
+        grant = replace(load_scan_grant(home), allowed=True)
+        return import_sources(install, probe_all(grant), max_entries=grant.max_entries)
+
+    @staticmethod
     def prepare_home(home: MemoryHome) -> None:
         """Create the private install directory before any scan or install writes there."""
         home.root.parent.mkdir(parents=True, exist_ok=True)
         private_directory(home.root)
 
-    def connect(self, home: MemoryHome, result) -> ConnectResult:
+    def connect(
+        self,
+        home: MemoryHome,
+        result,
+        *,
+        preserve_modified_skill: bool = False,
+        restore_scan: bool = False,
+        ignored_before: ScanIgnoreSnapshot | None = None,
+    ) -> ConnectResult:
         """Connect to this HTTP runtime while the scanner holds the instance lock."""
         ref = InstanceRef(result.host, **result.instance)
         if not host_directory_matches(ref):
             return ConnectResult("", "unavailable", issue="target_changed")
-        return self._connect_locked(home, ref)
+        return self._connect_locked(
+            home,
+            ref,
+            preserve_modified_skill=preserve_modified_skill,
+            restore_scan=restore_scan,
+            ignored_before=ignored_before,
+        )
 
-    def _connect_locked(self, home, ref):
+    def _connect_locked(
+        self,
+        home,
+        ref,
+        *,
+        preserve_modified_skill: bool = False,
+        restore_scan: bool = False,
+        ignored_before: ScanIgnoreSnapshot | None = None,
+    ):
+        ignored_snapshot = ignored_before if restore_scan else None
+        if restore_scan and ignored_snapshot is None:
+            ignored_snapshot = scan_ignore_snapshot(home)
         previous = max(
             (record for record in _installs(home)
              if record.state == STATE_DISCONNECTED and covered_instances(record) == (ref,)),
@@ -127,7 +171,11 @@ class HttpAgentTarget:
             reconnect_id=previous.install_id if previous else "",
         )
         if install.state == STATE_CONNECTED:
-            return ConnectResult(install.install_id, "complete")
+            return complete_connect_result(
+                home,
+                install,
+                ignored_before=ignored_snapshot,
+            )
         if install.hooks:
             install = _update_record(home, install, hooks=False)
         token = issue_token()
@@ -136,8 +184,19 @@ class HttpAgentTarget:
         connected = False
         try:
             tokens.register(install.install_id, token_digest(token), self.owner, Role.USER)
-            entries = step_hosts(home, install, http_url=self.url)
-            _update_record(
+            host_written = (
+                step_hosts(
+                    home,
+                    install,
+                    http_url=self.url,
+                    preserve_modified_skill=True,
+                )
+                if preserve_modified_skill
+                else step_hosts(home, install, http_url=self.url)
+            )
+            entries = host_written.entries
+            preserved_skill = host_written.preserved_modified_skill
+            install = _update_record(
                 home, install, state=STATE_CONNECTED, mcp_check=VERIFIED,
                 entries=[_entry_record(entry) for entry in entries],
             )
@@ -148,7 +207,7 @@ class HttpAgentTarget:
             elif isinstance(exc, SkillConfigConflict):
                 issue = "skill_config_conflict"
             elif isinstance(exc, HostConfigConflict):
-                issue = "host_config_conflict"
+                issue = exc.code
             else:
                 issue = "connect_failed"
             try:
@@ -174,7 +233,12 @@ class HttpAgentTarget:
                     tokens.revoke(install.install_id)
             finally:
                 tokens.close()
-        return ConnectResult(install.install_id, "complete")
+        return complete_connect_result(
+            home,
+            install,
+            ignored_before=ignored_snapshot,
+            preserved_modified_skill=preserved_skill,
+        )
 
     def disconnect(self, home, install_id):
         """Revoke this HTTP install and remove its recorded host configuration."""

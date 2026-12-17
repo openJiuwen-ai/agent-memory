@@ -235,8 +235,9 @@ class SQLiteKVStore(KVStore):
         while True:
             with self._lock:
                 keys = self._ensure_conn().execute(
-                    f"SELECT key FROM kv WHERE {clause} AND key LIKE ? AND key>? "
-                    "ORDER BY key LIMIT 64", (*params, MEMORY_KEY_PREFIX + "%", after),
+                    f"SELECT key FROM kv WHERE {clause} AND instr(key, ?) = 1 "
+                    "AND key>? ORDER BY key LIMIT 64",
+                    (*params, MEMORY_KEY_PREFIX, after),
                 ).fetchall()
             if not keys:
                 return
@@ -392,9 +393,10 @@ class SQLiteKVStore(KVStore):
             conn = self._ensure_conn()
             rows = conn.execute(
                 'SELECT key, value FROM kv WHERE org=? AND space=? AND "user"=? '
-                "AND agent=? AND session=? AND key LIKE ? "
+                "AND agent=? AND session=? AND instr(key, ?) = 1 "
                 "AND (expires_at IS NULL OR expires_at > ?)",
-                (scope.org, scope.space, scope.user, scope.agent, scope.session, prefix + "%", now),
+                (scope.org, scope.space, scope.user, scope.agent, scope.session,
+                 prefix, now),
             ).fetchall()
         return [(key, bytes(value)) for key, value in rows]
 

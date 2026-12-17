@@ -34,10 +34,16 @@ class IngestorProducer(Factory):
         ingestor = super().build(target, params, ctx, name=name)
         from jiuwen_memory.common.security.privacy.base import optional_privacy
         from jiuwen_memory.config.context import ComponentConfig
+        from jiuwen_memory.config.document_flag import should_write_document
         from jiuwen_memory.ingest.privacy_ingestor import PrivacyIngestor
 
-        privacy = optional_privacy(ComponentConfig(dict(params or {}), ctx, target, name))
-        return PrivacyIngestor(ingestor, privacy) if privacy is not None else ingestor
+        config = ComponentConfig(dict(params or {}), ctx, target, name)
+        privacy = optional_privacy(config)
+        if privacy is None:
+            return ingestor
+        return PrivacyIngestor(
+            ingestor, privacy, allow_media=should_write_document(config.get("write_document")),
+        )
 
 
 class Ingestor(IngestOperator):

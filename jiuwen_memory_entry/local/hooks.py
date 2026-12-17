@@ -26,12 +26,14 @@ from jiuwen_memory.api import (
     Context,
     ContinuityRecovery,
     ContinuityWrite,
+    LifecycleState,
     MemoryRef,
     PermissionDeniedError,
     Scope,
     TaskRequest,
     ValidationError,
     WriteIncompleteError,
+    read_personal_record,
 )
 from jiuwen_memory_entry.local.capture_filter import (
     build_turn_content,
@@ -40,9 +42,11 @@ from jiuwen_memory_entry.local.capture_filter import (
 )
 from jiuwen_memory_entry.local.turns import (
     Operation,
+    PendingTurn,
     Selection,
     TurnKey,
     TurnStore,
+    scene_route,
 )
 
 RECALL_TIMEOUT_SECONDS = 2.0
@@ -55,22 +59,60 @@ _OPERATION_LOCKS: dict[str, threading.Lock] = {}
 _OPERATION_LOCKS_GUARD = threading.Lock()
 
 
+@dataclass(frozen=True)
+class TaskProfileOptions:
+    """Bounded execution options for enriching bound-task recall with user profile."""
+
+    profile_executor: RecallExecutor
+    dreaming_executor: RecallExecutor
+    bind_collective: Callable | None = None
+
+
+@dataclass(frozen=True)
+class SceneRecallQuery:
+    """Target scope, scene payload, and prompt for ordinary Swarm scene recall."""
+
+    scope: Scope
+    scene: dict
+    query: str
+    top_k: int | None = None
+
+
+@dataclass(frozen=True)
+class SceneRecallOptions:
+    """Bounded execution options for ordinary Swarm scene recall."""
+
+    profile_executor: RecallExecutor
+    summary_executor: RecallExecutor
+    space_executor: RecallExecutor
+    profile_timeout: float
+    bind_collective: Callable | None = None
+
+
 class HookScene(Protocol):
     """Host-supplied strategy for scene payloads and ordinary turn memory."""
 
     def parse_scene(self, value: object) -> dict:
         ...
 
-    def validate_scene_project(self, scene: dict, project: str) -> None:
+    def resolve_recall_project(self, scene: dict) -> str:
         ...
 
     def scene_scope(self, actor: Scope, project: str, scene: dict) -> Scope:
         ...
 
     async def recall_scene(
-        self, api, security, bind_collective, scope, scene, query, *,
-        profile_executor: RecallExecutor, profile_timeout: float,
+        self,
+        api,
+        security,
+        request: SceneRecallQuery,
+        options: SceneRecallOptions,
     ) -> str:
+        ...
+
+    def start_task_profile(
+        self, api, security, scope: Scope, scene: dict, options: TaskProfileOptions,
+    ) -> Callable[[float], list[dict]]:
         ...
 
     def build_scene_write(self, scope, scene, prompt, answer, sources) -> tuple[str, dict]:
@@ -127,6 +169,7 @@ class CaptureRequest:
     answer: str
     project: str | None = None
     sources: list[dict] | None = None
+    scene_route: str | None = None
 
 
 @dataclass
@@ -165,6 +208,19 @@ def _jsonable(value):
     return value
 
 
+class _PendingRecall:
+    """In-flight bounded recall task whose wait can share a caller deadline."""
+
+    def __init__(self, thread: threading.Thread, box: dict) -> None:
+        self._thread = thread
+        self._box = box
+
+    def wait(self, timeout: float):
+        if timeout > 0:
+            self._thread.join(timeout)
+        return None if self._thread.is_alive() else self._box.get("result")
+
+
 class RecallExecutor:
     """Bounded execution for recall search.
 
@@ -180,7 +236,7 @@ class RecallExecutor:
         self._closed = False
         self._drain_timeout = drain_timeout
 
-    def run(self, function, timeout: float):
+    def start(self, function) -> _PendingRecall | None:
         if self._closed or not self._slots.acquire(blocking=False):
             return None
         box: dict = {}
@@ -197,10 +253,21 @@ class RecallExecutor:
 
         thread = threading.Thread(target=copy_context().run, args=(target,), daemon=True)
         with self._lock:
+            if self._closed:
+                self._slots.release()
+                return None
             self._active.add(thread)
-        thread.start()
-        thread.join(timeout)
-        return None if thread.is_alive() else box.get("result")
+            try:
+                thread.start()
+            except RuntimeError:
+                self._active.discard(thread)
+                self._slots.release()
+                return None
+        return _PendingRecall(thread, box)
+
+    def run(self, function, timeout: float):
+        pending = self.start(function)
+        return None if pending is None else pending.wait(timeout)
 
     def close(self) -> None:
         self._closed = True
@@ -232,6 +299,8 @@ class HookService:
         timeout: float = RECALL_TIMEOUT_SECONDS,
         executor: RecallExecutor | None = None,
         profile_executor: RecallExecutor | None = None,
+        summary_executor: RecallExecutor | None = None,
+        space_executor: RecallExecutor | None = None,
         bind_collective=None,
         scene_backend: HookScene | None = None,
         classify_task_document: Callable[..., str] | None = None,
@@ -244,6 +313,8 @@ class HookService:
         self._timeout = timeout
         self._executor = executor or RecallExecutor()
         self._profile_executor = profile_executor or RecallExecutor(max_workers=2)
+        self._summary_executor = summary_executor or RecallExecutor(max_workers=2)
+        self._space_executor = space_executor or RecallExecutor(max_workers=2)
         self._bind_collective = bind_collective
         self._scene_backend = scene_backend
         self._classify_task_document = classify_task_document
@@ -254,14 +325,18 @@ class HookService:
             raise ValidationError("Hook scenes are not supported by this installation")
         return self._scene_backend
 
-    def bind_swarm_task(self, security, project: str, session_id: str, task_id: str, turn_id: str) -> dict:
+    def bind_swarm_task(
+        self, security, project: str, session_id: str, task_id: str, turn_id: str,
+    ) -> dict:
         """Select one task for this Swarm conversation using the normal task permissions."""
         scope = Scope(org=self._policy.org, space=project)
         connector = self._policy.connector_id
         key = TurnKey(connector, project, session_id, turn_id)
 
         def request(operation, **fields):
-            return self._api.continuity_task(scope, TaskRequest(operation, **fields), security=security)
+            return self._api.continuity_task(
+                scope, TaskRequest(operation, **fields), security=security,
+            )
 
         def active(task):
             binding_ids = []
@@ -311,7 +386,9 @@ class HookService:
                         removed.add(target)
                 if capture_turn:
                     if not self._turns.assign_pending_task(key, task_id, binding_id):
-                        raise ConflictError("turn", message="this turn already started writing memory")
+                        raise ConflictError(
+                            "turn", message="this turn already started writing memory",
+                        )
             except Exception:
                 # The registry commits each task separately. Restore the prior
                 # conversation links before removing a newly created one.
@@ -373,11 +450,35 @@ class HookService:
                         narrowed.append(task)
                 matches = narrowed or matches
 
-        top_k = request.top_k or self._default_top_k
         if len(matches) == 1:
             task_id = str(matches[0]["task_id"])
             binding_id = str(matches[0]["binding_id"])
-            view = self._search(security, scope, request, task_id=task_id, top_k=top_k)
+            deadline = time.monotonic() + self._timeout
+            profile_timeout = min(PROFILE_RECALL_TIMEOUT_SECONDS, self._timeout / 2)
+            collect_profile = self._start_task_profile(security, project, request)
+            view = self._search(security, scope, request, task_id=task_id)
+            if collect_profile is not None and (view is None or isinstance(view, dict)):
+                remaining = min(profile_timeout, max(0.0, deadline - time.monotonic()))
+                try:
+                    entries = collect_profile(time.monotonic() + remaining)
+                except Exception:  # noqa: BLE001 - profile failure preserves task recall view
+                    entries = []
+                if entries:
+                    base_view = (
+                        view
+                        if isinstance(view, dict)
+                        else {
+                            "items": [],
+                            "gaps": [
+                                {
+                                    "code": "search_timeout",
+                                    "message": "task recall timed out",
+                                    "blocking": False,
+                                }
+                            ],
+                        }
+                    )
+                    view = self._merge_task_profile(base_view, entries)
             if (
                 self._policy.capture in {"task", "all"}
                 and not (request.scene or {}).get("background")
@@ -393,7 +494,7 @@ class HookService:
                     task_id,
                     binding_id,
                     request.prompt,
-                    injected=injected,
+                    injected=injected, scene=request.scene,
                 )
             return RecallResult("ok", view=view)
         if len(matches) > 1:
@@ -402,18 +503,29 @@ class HookService:
                 candidates=[self._candidate(task) for task in matches],
                 notice="this session is bound to several tasks; choose one explicitly",
             )
-        return self._recall_ordinary(security, request, project, top_k, candidates)
+        return self._recall_ordinary(security, request, project, candidates)
 
-    def _recall_ordinary(self, security, request, project, top_k, candidates) -> RecallResult:
+    def _recall_ordinary(self, security, request, project, candidates) -> RecallResult:
         scope = self._ordinary_scope(project, request.scene)
         if request.scene:
             backend = self._require_scene()
             text = self._executor.run(
                 lambda: asyncio.run(backend.recall_scene(
-                    self._api, security, self._bind_collective,
-                    scope, request.scene, request.prompt,
-                    profile_executor=self._profile_executor,
-                    profile_timeout=min(PROFILE_RECALL_TIMEOUT_SECONDS, self._timeout / 2),
+                    self._api,
+                    security,
+                    SceneRecallQuery(
+                        scope=scope,
+                        scene=request.scene,
+                        query=request.prompt,
+                        top_k=request.top_k,
+                    ),
+                    SceneRecallOptions(
+                        profile_executor=self._profile_executor,
+                        summary_executor=self._summary_executor,
+                        profile_timeout=min(PROFILE_RECALL_TIMEOUT_SECONDS, self._timeout / 2),
+                        bind_collective=self._bind_collective,
+                        space_executor=self._space_executor,
+                    ),
                 )),
                 self._timeout,
             )
@@ -424,9 +536,19 @@ class HookService:
             # globally remove unrelated text from the assistant's answer.
             injected = (safe_text,) if safe_text else ()
         else:
-            view = self._search(
-                security, scope, request, task_id=None, top_k=top_k, ordinary=True,
-            )
+            deadline = time.monotonic() + self._timeout
+            profiles = None
+            if self._policy.host and self._policy.host != "jiuwenswarm":
+                profiles = self._profile_executor.start(
+                    lambda: self._project_profiles(security, project, request, deadline),
+                )
+            view = self._search(security, scope, request, task_id=None, ordinary=True)
+            if profiles is not None and view is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                entries = profiles.wait(min(PROFILE_RECALL_TIMEOUT_SECONDS, remaining))
+                view = self._merge_task_profile(
+                    view, entries, top_k=request.top_k or self._default_top_k,
+                )
             injected = tuple(
                 item.get("content", "") for item in (view or {}).get("items", [])
                 if isinstance(item, dict)
@@ -444,6 +566,117 @@ class HookService:
             notice="this turn may be saved as ordinary memory" if self._policy.capture == "all"
             else "this session is not bound to a task; this turn will not be saved",
         )
+
+    def _project_profiles(self, security, project: str, request: RecallRequest, deadline: float):
+        """Supplement ordinary recall only with this install's pure project-scope profiles."""
+        actor = security.auth.actor
+        if actor != self._policy.actor or actor.org != self._policy.org:
+            return []
+        if not (actor.user or actor.agent) or security.auth.delegation_id:
+            return []
+        if project not in self._policy.projects:
+            return []
+        scope = Scope(org=actor.org, space=project)
+        author = f"user:{actor.user}" if actor.user else f"agent:{actor.agent}"
+        filters = {
+            "system_metadata.author_principal": author,
+            "system_metadata.memory_class": "user_profile",
+            "system_metadata.is_credential": {"ne": "true"},
+        }
+        # Document search may span sessions. Restrict top-k to IDs read from the exact
+        # project scope, then recheck the current authorization and record before injection.
+        page = self._api.list(scope, security=security, filters=filters, limit=10000)
+        ids = {unit.id for unit in page.items if unit.scope == scope}
+        if not ids or time.monotonic() >= deadline:
+            return []
+        result = self._api.search(
+            request.prompt, Context(scope, {"coords": {"project": project}}), security=security,
+            top_k=request.top_k or self._default_top_k,
+            filters={**filters, "unit_id": {"in": sorted(ids)}},
+        )
+        entries = []
+        for hit in result.items:
+            if time.monotonic() >= deadline:
+                break
+            if hit.unit_id not in ids:
+                continue
+            unit = read_personal_record(self._api, scope, hit.unit_id, security=security)
+            if unit.scope != scope or unit.lifecycle is not LifecycleState.ACTIVE:
+                continue
+            metadata = unit.system_metadata
+            if (
+                metadata.get("author_principal") == author
+                and metadata.get("memory_class") == "user_profile"
+                and str(metadata.get("is_credential")).strip().lower() != "true"
+            ):
+                entries.append({"unit_id": unit.id, "score": hit.score, "content": unit.content})
+        return entries
+
+    def _start_task_profile(
+        self, security, project: str, request: RecallRequest,
+    ) -> Callable[[float], list[dict]] | None:
+        """Start non-credential USER.md and Dreaming reads on separate bounded executors."""
+        if (
+            self._scene_backend is None
+            or not request.scene
+            or request.scene.get("background")
+        ):
+            return None
+        try:
+            ordinary_scope = self._ordinary_scope(project, request.scene)
+            options = TaskProfileOptions(
+                profile_executor=self._profile_executor,
+                dreaming_executor=self._summary_executor,
+                bind_collective=self._bind_collective,
+            )
+            return self._scene_backend.start_task_profile(
+                self._api, security, ordinary_scope, request.scene, options
+            )
+        except Exception:  # noqa: BLE001 - hook recall degrades to no-profile rather than failing
+            return None
+
+    @staticmethod
+    def _merge_task_profile(
+        view: dict, entries: list[dict] | None, *, top_k: int | None = None,
+    ) -> dict:
+        """Return a trimmed view copy enriched with deduplicated user profile entries."""
+        if not entries:
+            return view
+        items = view.get("items")
+        if not isinstance(items, list):
+            return view
+        merged_items = list(items)
+        seen_ids = {
+            str(item.get("unit_id", ""))
+            for item in merged_items
+            if isinstance(item, dict) and item.get("unit_id")
+        }
+        seen_contents = {
+            str(item.get("content", "")).strip()
+            for item in merged_items
+            if isinstance(item, dict) and item.get("content")
+        }
+        added = False
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            unit_id = str(entry.get("unit_id", ""))
+            content = str(entry.get("content", "")).strip()
+            if not content or content in seen_contents:
+                continue
+            if unit_id and unit_id in seen_ids:
+                continue
+            if unit_id:
+                seen_ids.add(unit_id)
+            seen_contents.add(content)
+            merged_items.append(entry)
+            added = True
+        if not added:
+            return view
+        if top_k is not None:
+            merged_items.sort(key=lambda item: item.get("score") or 0, reverse=True)
+            merged_items = merged_items[:top_k]
+        return _trim_view({**view, "items": merged_items})
 
     def _ordinary_scope(self, project: str, scene: dict | None) -> Scope:
         actor = self._policy.actor or Scope(org=self._policy.org)
@@ -524,6 +757,25 @@ class HookService:
                 return self._capture(security, request)
         return self._capture(security, request)
 
+    @staticmethod
+    def _capture_route(
+        supplied: str | None, pending: PendingTurn | None, existing: Operation | None,
+    ) -> str:
+        if existing:
+            expected = existing.scene_route
+        elif pending is None:
+            return ""
+        elif pending.task_id and not pending.scene and not pending.route_required:
+            # Explicit bind can create a task pending without an initial scene recall.
+            return supplied or ""
+        else:
+            expected = scene_route(pending.scene)
+        if pending and pending.route_required and not supplied:
+            raise ConflictError("turn", message="ambiguous capture requires a scene route")
+        if supplied is not None and supplied != expected:
+            raise ConflictError("turn", message="capture does not match the recalled scene")
+        return expected
+
     def _capture(self, security, request: CaptureRequest) -> CaptureResult:
         recall = RecallRequest(
             host_session_id=request.host_session_id, turn_id=request.turn_id,
@@ -537,6 +789,7 @@ class HookService:
         )
         pending = self._turns.get_pending(key)
         existing = self._turns.get_operation(key)
+        route = self._capture_route(request.scene_route, pending, existing)
         # The host's Stop payload usually has no prompt: use the text recall saved.
         prompt = request.prompt.strip() or (pending.user_text if pending else "")
         content = build_turn_content(
@@ -589,6 +842,7 @@ class HookService:
             digest=digest,
             status="prepared",
             request=frozen,
+            scene_route=route,
             created_at=time.time(),
             request_expires_at=time.time() + 7 * 24 * 60 * 60,
             association_until=time.time() + 30 * 24 * 60 * 60,
@@ -603,6 +857,8 @@ class HookService:
                 reason="operation record could not be written; nothing was submitted",
                 next_actions=["retry this turn later"],
             )
+        if created.scene_route != route:
+            raise ConflictError("turn", message="another scene already captured this turn")
         if created.local_op_id != operation.local_op_id:
             return self._replay(security, created, digest)
         return self._advance(security, created)
@@ -626,7 +882,10 @@ class HookService:
                     {"content": prompt, "system_metadata": {"message_role": "user"}},
                     {"content": answer, "system_metadata": {"message_role": "assistant"}},
                 ],
-                "system_metadata": {"infer": True},
+                "system_metadata": {
+                    "infer": True,
+                    **({"source_app": self._policy.host} if self._policy.host else {}),
+                },
                 "tags": ["conversation"],
             }
         return {
@@ -1136,19 +1395,30 @@ class HookService:
                           if operation.task_id else []),
         )
 
-    def _search(self, security, scope: Scope, request: RecallRequest, *, task_id, top_k,
+    def _search(self, security, scope: Scope, request: RecallRequest, *, task_id=None,
                 ordinary: bool = False):
-        kwargs = {}
+        top_k = request.top_k or self._default_top_k
+        base_filters: dict[str, object] = {"system_metadata.is_credential": {"ne": "true"}}
+        base_kwargs: dict[str, object] = {}
         if task_id:
-            kwargs["task_id"] = task_id
+            base_kwargs["task_id"] = task_id
         if request.duty and not ordinary:
-            kwargs["duty"] = request.duty
-        if ordinary:
-            kwargs["filters"] = {"system_metadata.is_credential": {"ne": "true"}}
+            base_kwargs["duty"] = request.duty
 
-        def search(target):
+        def search(target: Scope):
+            # The task stays in the installation space. Only document recall uses scene coordinates.
+            project = target.space
+            if task_id and request.scene:
+                project = self._require_scene().resolve_recall_project(request.scene)
+            extensions = {"coords": {"project": project}} if project else {}
+            filters = dict(base_filters)
+            if target.space and target == Scope(org=target.org, space=target.space):
+                filters["system_metadata.memory_class"] = {
+                    "not_in": ["team_memory", "user_profile"]
+                }
             return _jsonable(self._api.search(
-                request.prompt, Context(target), security=security, top_k=top_k, **kwargs,
+                request.prompt, Context(target, extensions), security=security,
+                top_k=top_k, filters=filters, **base_kwargs,
             ))
 
         def recall():
@@ -1180,18 +1450,89 @@ class HookService:
         return _trim_view(result)
 
 
+_BUDGET_EXHAUSTED_GAP = {
+    "code": "budget_exhausted",
+    "message": "recall byte budget exhausted",
+    "blocking": False,
+}
+
+
+def _view_byte_size(view: dict) -> int:
+    return len(json.dumps(view, ensure_ascii=False).encode("utf-8"))
+
+
+def _with_budget_gap(gaps_value: object) -> list:
+    gaps = list(gaps_value) if isinstance(gaps_value, list) else []
+    has_budget_gap = any(
+        isinstance(gap, dict) and gap.get("code") == "budget_exhausted"
+        for gap in gaps
+    )
+    if not has_budget_gap:
+        gaps.append(dict(_BUDGET_EXHAUSTED_GAP))
+    return gaps
+
+
+def _pop_list_field_to_fit(trimmed: dict, key: str) -> bool:
+    values = trimmed.get(key)
+    if not isinstance(values, list):
+        return _view_byte_size(trimmed) <= VIEW_BYTE_LIMIT
+    copied = list(values)
+    trimmed[key] = copied
+    while copied and _view_byte_size(trimmed) > VIEW_BYTE_LIMIT:
+        copied.pop()
+    return _view_byte_size(trimmed) <= VIEW_BYTE_LIMIT
+
+
+def _trim_diagnostic_fields(trimmed: dict) -> bool:
+    if _view_byte_size(trimmed) <= VIEW_BYTE_LIMIT:
+        return True
+    for key in ("trajectory", "view_meta"):
+        if key in trimmed:
+            trimmed.pop(key)
+            if _view_byte_size(trimmed) <= VIEW_BYTE_LIMIT:
+                return True
+    return _pop_list_field_to_fit(trimmed, "paths")
+
+
+def _trim_alert_fields(trimmed: dict) -> bool:
+    if _pop_list_field_to_fit(trimmed, "errors"):
+        return True
+    gaps = trimmed.get("gaps")
+    if isinstance(gaps, list):
+        budget_gaps = [
+            gap for gap in gaps if isinstance(gap, dict) and gap.get("code") == "budget_exhausted"
+        ]
+        other_gaps = [
+            gap for gap in gaps
+            if not (isinstance(gap, dict) and gap.get("code") == "budget_exhausted")
+        ]
+        while other_gaps and _view_byte_size(trimmed) > VIEW_BYTE_LIMIT:
+            other_gaps.pop()
+            trimmed["gaps"] = [*other_gaps, *budget_gaps]
+    return _view_byte_size(trimmed) <= VIEW_BYTE_LIMIT
+
+
 def _trim_view(view: dict) -> dict:
-    encoded = json.dumps(view, ensure_ascii=False)
-    if len(encoded.encode("utf-8")) <= VIEW_BYTE_LIMIT:
+    if _view_byte_size(view) <= VIEW_BYTE_LIMIT:
         return view
+    gaps = _with_budget_gap(view.get("gaps"))
     items = view.get("items")
+    trimmed = {**view, "gaps": gaps}
     if isinstance(items, list):
-        while items and len(json.dumps(view, ensure_ascii=False).encode("utf-8")) > VIEW_BYTE_LIMIT:
-            items.pop()
-        gaps = view.setdefault("gaps", [])
-        if isinstance(gaps, list):
-            gaps.append(
-                {"code": "budget_exhausted", "message": "recall byte budget exhausted",
-                 "blocking": False}
-            )
-    return view
+        trimmed_items = list(items)
+        trimmed["items"] = trimmed_items
+    else:
+        trimmed_items = None
+    # 1. 先裁诊断与结构辅助字段，避免大 trajectory/view_meta/paths 挤掉高价值记忆
+    if _trim_diagnostic_fields(trimmed):
+        return trimmed
+    # 2. 再从尾部裁剪 items，常规超预算时完整保留通道 errors 与业务 gaps
+    if trimmed_items is not None:
+        while trimmed_items and _view_byte_size(trimmed) > VIEW_BYTE_LIMIT:
+            trimmed_items.pop()
+        if _view_byte_size(trimmed) <= VIEW_BYTE_LIMIT:
+            return trimmed
+    # 3. 仅当 items 清空后仍超限时，再裁剪 errors 与非 budget_exhausted gaps
+    if _trim_alert_fields(trimmed):
+        return trimmed
+    return {"items": [], "gaps": [dict(_BUDGET_EXHAUSTED_GAP)]}

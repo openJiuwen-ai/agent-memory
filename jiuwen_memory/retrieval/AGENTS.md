@@ -29,7 +29,7 @@
 | `retriever.py` | Retriever 接口与 Producer；完整链路入口及可选 query_parsers 依赖声明 |
 | `trace_projection.py` | 统一阶段记录到 TrajectoryStep 的有界投影、截断步骤与延迟展开记录；保留 detail 和原精度 cost_ms |
 | `staged_retriever.py` | StagedRetriever 抽象阶段与请求独占 RetrieveState / RetrieveRun；不提供 retrieve 编排；`RetrieveRun.record` 只写统一 trace 事件与独立投影字段 |
-| `query_parser_impl/` | QueryParser 实现目录（simple_query_parser / sanitize / time_parse） |
+| `query_parser_impl/` | QueryParser 实现目录（simple_query_parser / sanitize / time_parse，绝对日期复用 common 解析并按粒度生成时间窗） |
 | `fuser_impl/` | Fuser 实现目录（rrf【默认】/ weighted_rrf / score_max）+ `layered_merge` 分层归并前处理；`secondary_scorer/` 子目录是次级排序算子（`SecondaryScorer` 接口 + `default` 分带实现，非 Fuser） |
 | `discloser_impl/` | Discloser 实现目录（structured / truncating） |
 | `selector_impl/` | Selector 实现目录（experience：复现要求 → 排序分 → 探索名额 → 按能力分组；效用部件读 `common/experience.py`；`multi_channel_dual_stage_selector.py` 是请求局部 head/tail 两阶段选择器，注册名 `multi_channel_dual_stage`）|
@@ -81,7 +81,10 @@ L0/L1 分层检索在 content（L2）之外，额外召回预生成的概要（L
 
 ## 行为铁律
 
+绝对日期及相对日、周、月、年查询默认采用部署进程的本地日历，各边界分别换算为 UTC。自动时序检索回退识别的相对日历窗口、绝对日期和年月范围与自动查询的日、月、年精度属性共用部署本地日界。显式时序查询保留原始时间边界。
+
 - **明文拒绝不可降级**：扩展、rollup、多模态及 Schema Temporal 的容错分支必须继续传播 PlaintextDataError，由 API 返回明确错误，不吞成缺失节点或成功空结果。
+- `SimpleQueryParser` 的改写与查询向量化捕获点原样传播 OpenAI SDK `RateLimitError`；改写捕获点将 `upstream_status == 429` 的 `LLMServiceError` 转为领域 `RateLimitedError`。普通改写故障回退原 query，普通向量化故障保留词法召回。
 
 0. **metadata 过滤不跨命名空间**：`user_metadata.<key>` 和
    `system_metadata.<key>` 从对应真源字段复核，不 fallback。`RetrievedItem` 同时附带
@@ -191,6 +194,7 @@ L0/L1 分层检索在 content（L2）之外，额外召回预生成的概要（L
    不将整个 Scope 平铺到候选。
 
 9. 查询时间边界的 epoch 投影复用 common/time_utils.epoch_ms；真源时间比较复用 as_utc。
+   内容压缩识别本地零点对应的日期前缀，仅剥离同日冗余文本，保留真源时间。
 11. `Selector.select` 不原地修改入参（存储后端返回的可能是缓存中的同一对象）；
    改写条目（如经验条目的 usage_ref）必须换条目副本，`PipelineRetriever` 接线处
    据此重建 units 字典，副本才能进披露与返回结果。Selector 不依赖 construction
@@ -204,6 +208,8 @@ L0/L1 分层检索在 content（L2）之外，额外召回预生成的概要（L
 `predicate_builder.build_hierarchy_filters` 对无 kind 请求复用普通父隔离；显式 kind
 则下推结构状态、角色与闭区间条件。common 的 is_retrieval_candidate 在真源层复核。
 不得仅做返回后过滤，否则父节点会抢占普通叶的候选名额。
+
+12. 检索层忠实透传调用方传入的 `state.scope`，不在管线内部隐式改写 Scope（空间级跨主体召回由上层显式传入经入口 PEP 鉴权的 `Scope(org, space)`，底层存储解释口径见 S06）；检索物化回读（`RECALL_GET_RANK` / `schema_temporal`）直接调用公共契约 `DomainStore.get_for_recall`（不做 `getattr` 探测；文档模式全链路闭环，非文档模式 KV `UnitReader` 仍按五维分桶）。
 
 ### 显式层级召回
 

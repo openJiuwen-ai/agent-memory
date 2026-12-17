@@ -17,6 +17,9 @@ from __future__ import annotations
 
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 import hashlib
+import ntpath
+import os
+import posixpath
 import sqlite3
 import struct
 from contextlib import closing
@@ -27,7 +30,12 @@ from unittest.mock import Mock
 import pytest
 
 from jiuwen_memory.common.embedder.embedder_impl.hashing_embedder import HashingEmbedder
-from jiuwen_memory.common.errors import ConflictError, NotFoundError, ValidationError
+from jiuwen_memory.common.errors import (
+    ConflictError,
+    NotFoundError,
+    UnsupportedStorageCapabilityError,
+    ValidationError,
+)
 from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import (
     WhitespaceTokenizer,
 )
@@ -48,6 +56,7 @@ from jiuwen_memory.common.type_def import (
 )
 from jiuwen_memory.common.type_def.filter import and_merge
 from jiuwen_memory.storage.shadow import DocumentShadowIndex
+from jiuwen_memory.storage.shadow_impl import sqlite_shadow_index
 from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import (
     SqliteDocumentShadowIndex,
     _build_schema,
@@ -431,8 +440,6 @@ def test_existing_profile_index_tracks_edit_before_first_summary_after_restart(t
 
 
 def test_profile_revisits_start_and_end_without_an_edit_after_restart(tmp_path, monkeypatch):
-    from jiuwen_memory.storage.shadow_impl import sqlite_shadow_index
-
     class Clock(datetime):
         current = datetime(2026, 12, 7, tzinfo=UTC)
 
@@ -691,7 +698,7 @@ def test_health_and_close(tmp_path) -> None:
 # -- 契约默认值与降级可观测性 ------------------------------------------------ #
 
 
-def test_document_shadow_index_vec_enabled_defaults_to_false() -> None:
+def test_document_shadow_index_defaults_for_minimal_implementation() -> None:
     """契约（shadow.py）默认安全关闭：不覆盖 ``vec_enabled`` 的实现默认 False（降级），
     调用方据此区分「能力不可用」与「零召回」——而非靠 ``search_vector`` 空结果反推。
     """
@@ -730,7 +737,35 @@ def test_document_shadow_index_vec_enabled_defaults_to_false() -> None:
         def health(self):
             pass
 
-    assert _MinimalShadow().vec_enabled is False
+    from jiuwen_memory.storage.watchdog_impl.local_watchdog import LocalWatchdog
+
+    shadow = _MinimalShadow()
+    assert shadow.vec_enabled is False
+    assert shadow.supports_unowned_blocks is False
+    assert shadow.latest_project_by_md(SCOPE, "USER.md") == ""
+    with pytest.raises(UnsupportedStorageCapabilityError):
+        shadow.unowned_hashes_by_md(SCOPE, "USER.md")
+    with pytest.raises(UnsupportedStorageCapabilityError):
+        shadow.quarantine_empty_watchdog_units()
+    with pytest.raises(UnsupportedStorageCapabilityError):
+        shadow.update_unowned_hashes_by_md(SCOPE, "USER.md", add={"hash"}, remove=set())
+    with pytest.raises(UnsupportedStorageCapabilityError):
+        shadow.pending_watchdog_paths()
+    with pytest.raises(UnsupportedStorageCapabilityError):
+        shadow.set_pending_watchdog_paths(set())
+    with pytest.raises(ValidationError, match="supports_unowned_blocks"):
+        LocalWatchdog(shadow, ".", SCOPE)
+
+    class _IncompleteShadow(_MinimalShadow):
+        supports_unowned_blocks = True
+
+    incomplete = _IncompleteShadow()
+    with pytest.raises(NotImplementedError):
+        incomplete.unowned_hashes_by_md(SCOPE, "USER.md")
+    with pytest.raises(NotImplementedError):
+        incomplete.quarantine_empty_watchdog_units()
+    with pytest.raises(NotImplementedError):
+        incomplete.pending_watchdog_paths()
 
 
 def test_vec_load_failure_logs_warning(tmp_path, caplog, monkeypatch) -> None:
@@ -738,8 +773,6 @@ def test_vec_load_failure_logs_warning(tmp_path, caplog, monkeypatch) -> None:
     向量召回缺一路无从定位（建议 7 修复回归锁）。
     """
     import logging
-
-    from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import logger
 
     class _FakeVecModule:
         @staticmethod
@@ -751,12 +784,19 @@ def test_vec_load_failure_logs_warning(tmp_path, caplog, monkeypatch) -> None:
     store._embedder = object()
     store._sqlite_vec = _FakeVecModule()
 
-    logger.addHandler(caplog.handler)
+    # caplog 的 handler 只挂在 root 上；而 assemble 入口的 setup_logging 会把
+    # agent_memory 的 propagate 置 False（common/log/base.py 刻意阻断向上传播）。
+    # 同进程先跑过任一装配用例后，这里就经 root 捕获不到，断言随执行顺序变红。
+    # 把 handler 直接挂到产生记录的 logger，使本用例与全局传播状态无关。
+    module_logger = logging.getLogger(
+        "agent_memory.storage.shadow_impl.sqlite_shadow_index"
+    )
+    module_logger.addHandler(caplog.handler)
     try:
-        with caplog.at_level(logging.WARNING, logger=logger.name):
+        with caplog.at_level(logging.WARNING):
             store._ensure_conn()
     finally:
-        logger.removeHandler(caplog.handler)
+        module_logger.removeHandler(caplog.handler)
         store.close()
 
     assert store.vec_enabled is False
@@ -841,6 +881,183 @@ def test_search_fulltext_relaxes_session(tmp_path) -> None:
     assert [h.id for h in hits] == ["u1"]
     # 对照：get_units 仍按 session 等值 → s2 拉不到 s1 的 unit
     assert store.get_units(scope_s2, ["u1"]) == []
+
+
+def test_recall_and_relaxed_materialize_follow_scope_dims_hierarchy(tmp_path) -> None:
+    """仅非空 space 纯空间 Scope 放宽主体维，其余含主体维/空 space/strict_scope 严格隔离。"""
+    tokenizer = WhitespaceTokenizer()
+    embedder = HashingEmbedder(tokenizer=tokenizer, dim=16)
+    store = SqliteDocumentShadowIndex(
+        db_path=str(tmp_path / "shadow.db"),
+        tokenizer=tokenizer,
+        embedder=embedder,
+    )
+    project_scope = Scope(org="local", space="proj-a")
+    user_scope = Scope(org="local", space="proj-a", user="swarm-1", agent="main", session="s1")
+    other_agent = Scope(org="local", space="proj-a", user="swarm-1", agent="helper", session="s2")
+    codex_scope = Scope(org="local", space="proj-a", agent="codex-1")
+    other_space = Scope(org="local", space="proj-b", user="swarm-1", agent="main")
+    other_org = Scope(org="other", space="proj-a", user="swarm-1", agent="main")
+    try:
+        store.insert_units(project_scope, [_unit_scope("task-u", "alpha beta", project_scope)])
+        store.insert_units(user_scope, [_unit_scope("daily-u", "alpha beta", user_scope)])
+        store.insert_units(other_agent, [_unit_scope("helper-u", "alpha beta", other_agent)])
+        store.insert_units(codex_scope, [_unit_scope("codex-u", "alpha beta", codex_scope)])
+        store.insert_units(other_space, [_unit_scope("other-space-u", "alpha beta", other_space)])
+        store.insert_units(other_org, [_unit_scope("other-org-u", "alpha beta", other_org)])
+
+        # 1. 纯空间 Scope(org, space)：命中同项目空间所有 user/agent，严格隔离其他 space/org
+        ft_hits = store.search_fulltext(project_scope, TextQuery(text="alpha", top_k=10))
+        assert {h.id for h in ft_hits} == {"task-u", "daily-u", "helper-u", "codex-u"}
+
+        # 2. strict_scope=True：严格五维匹配（仅命中完全同 Scope 的 task-u）
+        strict_ft = store.search_fulltext(
+            project_scope, TextQuery(text="alpha", top_k=10), strict_scope=True
+        )
+        assert [h.id for h in strict_ft] == ["task-u"]
+
+        if store.vec_enabled:
+            vec = embedder.embed(["alpha beta"])[0]
+            # KNN 路径：纯空间 Scope 命中全部同空间主体，隔离其他 space/org
+            vec_hits = store.search_vector(project_scope, VectorQuery(vector=vec, top_k=10))
+            assert {h.id for h in vec_hits} == {"task-u", "daily-u", "helper-u", "codex-u"}
+            # 预过滤路径（带 category 谓词触发 prefilter SQL 分支）
+            prefilter_hits = store.search_vector(
+                project_scope,
+                VectorQuery(
+                    vector=vec,
+                    top_k=10,
+                    filters={"system_metadata.memory_class": {"eq": "long_term_memory"}},
+                ),
+            )
+            assert {h.id for h in prefilter_hits} == {"task-u", "daily-u", "helper-u", "codex-u"}
+            # strict_scope=True 在向量路径严格五维隔离
+            strict_vec = store.search_vector(
+                project_scope, VectorQuery(vector=vec, top_k=10), strict_scope=True
+            )
+            assert [h.id for h in strict_vec] == ["task-u"]
+            # 携带主体维时维持四段严格等值（不越权跨主体）
+            vec_exact_hits = store.search_vector(user_scope, VectorQuery(vector=vec, top_k=10))
+            assert {h.id for h in vec_exact_hits} == {"daily-u"}
+
+        # 3. 检索物化回读（relax_session=True）与召回同口径
+        materialized = store.get_units(
+            project_scope,
+            ["task-u", "daily-u", "helper-u", "codex-u", "other-space-u", "other-org-u"],
+            relax_session=True,
+        )
+        assert [u.id for u in materialized] == ["task-u", "daily-u", "helper-u", "codex-u"]
+
+        # 4. 含空主体维“空洞”的 Scope（仅 user 或仅 agent）必须走严格四段等值，不得越权跨主体
+        user_only = Scope(org="local", space="proj-a", user="swarm-1")
+        assert store.search_fulltext(user_only, TextQuery(text="alpha", top_k=10)) == []
+        agent_only = Scope(org="local", space="proj-a", agent="main")
+        assert store.search_fulltext(agent_only, TextQuery(text="alpha", top_k=10)) == []
+
+        # 5. 完整 user + agent：精确隔离同 user 下其他 agent
+        exact_agent_hits = store.search_fulltext(user_scope, TextQuery(text="alpha", top_k=10))
+        assert {h.id for h in exact_agent_hits} == {"daily-u"}
+
+        # 6. 普通点查（relax_session=False）与 list_units 仍保持严格 5 维隔离
+        assert [u.id for u in store.get_units(project_scope, ["task-u", "daily-u"])] == ["task-u"]
+        assert [uid for uid, _ in store.list_units(project_scope)] == ["task-u"]
+    finally:
+        store.close()
+
+
+def test_recall_scope_clause_reuses_scope_dims_and_keeps_hard_partitions() -> None:
+    """_recall_scope_clause 仅对非空 space 纯空间放宽主体维，其余走四段或五段严格等值。"""
+    # pylint: disable=protected-access
+    from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import _recall_scope_clause
+
+    # 空 space 严禁放宽主体维
+    sql_empty, params_empty = _recall_scope_clause(Scope())
+    assert sql_empty == ' AND "org"=? AND "space"=? AND "user"=? AND "agent"=?'
+    assert params_empty == ["", "", "", ""]
+
+    # 非空 space 且主体维全空：仅按硬分区维过滤
+    sql_space, params_space = _recall_scope_clause(Scope(org="local", space="proj-a"))
+    assert sql_space == ' AND "org"=? AND "space"=?'
+    assert params_space == ["local", "proj-a"]
+
+    # 携带任一主体维（含仅 user 或仅 agent 空洞）：严格四段等值
+    sql_user, params_user = _recall_scope_clause(
+        Scope(org="local", space="proj-a", user="alice", session="s1")
+    )
+    assert sql_user == ' AND "org"=? AND "space"=? AND "user"=? AND "agent"=?'
+    assert params_user == ["local", "proj-a", "alice", ""]
+
+    sql_agent, params_agent = _recall_scope_clause(
+        Scope(org="local", space="", user="", agent="bot-1", session="s1")
+    )
+    assert sql_agent == ' AND "org"=? AND "space"=? AND "user"=? AND "agent"=?'
+    assert params_agent == ["local", "", "", "bot-1"]
+
+    # strict_scope=True：完整五维严格等值
+    sql_strict, params_strict = _recall_scope_clause(
+        Scope(org="local", space="proj-a", session="s1"), strict_scope=True
+    )
+    assert sql_strict == ' AND "org"=? AND "space"=? AND "user"=? AND "agent"=? AND "session"=?'
+    assert params_strict == ["local", "proj-a", "", "", "s1"]
+
+
+def test_shadow_dedup_strict_scope_prevents_other_principals_crowding_top_k(tmp_path) -> None:
+    """P2 回归：ShadowDedup 在 Top-K 前严格五维隔离，不被其他主体相似记忆挤掉同 Scope 重复项。"""
+    from jiuwen_memory.construction.dedup_impl.shadow_dedup import ShadowDedup
+    from jiuwen_memory.storage.store_manager_impl.composite_store_manager import (
+        CompositeStoreManager,
+    )
+
+    tokenizer = WhitespaceTokenizer()
+    embedder = HashingEmbedder(tokenizer=tokenizer, dim=32)
+    store = SqliteDocumentShadowIndex(
+        db_path=str(tmp_path / "shadow.db"),
+        tokenizer=tokenizer,
+        embedder=embedder,
+    )
+    manager = CompositeStoreManager(shadow_index=store)
+    project_scope = Scope(org="local", space="proj-a")
+    try:
+        # 21 条其他主体近邻干扰记忆（超过 KNN 4 倍过采样 5 * 4 = 20），验证向量路也走严格预过滤
+        for idx in range(21):
+            other_scope = Scope(org="local", space="proj-a", user=f"user-{idx}", agent="main")
+            store.insert_units(
+                other_scope,
+                [
+                    _unit_scope(
+                        f"other-{idx}",
+                        "release checklist pipeline deployment verification",
+                        other_scope,
+                    )
+                ],
+            )
+        # 1 条同 Scope 的真实重复候选（略少一词，避免比干扰项分数更高）
+        store.insert_units(
+            project_scope,
+            [_unit_scope("same-scope-dup", "release checklist pipeline deployment", project_scope)],
+        )
+
+        # 1. 单独验证向量路径 strict_scope=True 在 21 条其他主体近邻下仍命中同 Scope 候选
+        if store.vec_enabled:
+            vec = embedder.embed(["release checklist pipeline deployment verification"])[0]
+            vec_hits = store.search_vector(
+                project_scope, VectorQuery(vector=vec, top_k=5), strict_scope=True
+            )
+            assert [hit.id for hit in vec_hits] == ["same-scope-dup"], (
+                "strict_scope=True 向量召回必须走预过滤，不得被 21 条其他主体近邻挤出 KNN 过采样"
+            )
+
+        # 2. 端到端验证 ShadowDedup 在 21 条其他主体近邻下仍命中同 Scope 重复候选
+        dedup = ShadowDedup(manager, embedder, top_k=5, min_similarity=0.5)
+        candidate = _unit_scope(
+            "incoming-u", "release checklist pipeline deployment verification", project_scope
+        )
+        hits = dedup.recall(candidate)
+        assert [unit.id for unit, _score in hits] == ["same-scope-dup"], (
+            "写入去重必须在 Top-K 截断前按严格 Scope 隔离，不被其他主体记忆挤掉真实重复项"
+        )
+    finally:
+        store.close()
 
 
 def test_list_units_by_md_does_not_filter_by_scope(tmp_path) -> None:
@@ -937,8 +1154,165 @@ def test_latest_scope_by_md_returns_latest_scope(tmp_path) -> None:
     md = "MEMORY.md"
     store.insert_units(scope_a, [_unit_with_md("u1", "alpha", scope_a, md)])
     store.insert_units(scope_b, [_unit_with_md("u2", "beta", scope_b, md)])
+    store.insert_units(Scope(), [_unit_with_md("u3", "legacy", Scope(), md)])
     result = store.latest_scope_by_md(Scope(), md)
-    assert result == scope_b  # rowid DESC → 后插入的 u2
+    assert result == scope_b  # 最新的有效归属仍为 u2
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_md_aliases_follow_commits_from_another_connection(tmp_path, monkeypatch, windows):
+    path = "memory/PröjA/MEMORY.md"
+    alias = "memory/pröja/MEMORY.md"
+    newer = Scope(org="acme", user="newer")
+    with closing(_store(tmp_path)) as reader, closing(_store(tmp_path)) as writer:
+        monkeypatch.setattr(os.path, "normcase", ntpath.normcase if windows else posixpath.normcase)
+        original = _unit_with_md("a", "original", SCOPE, path)
+        original.system_metadata["project"] = "PröjA"
+        reader.insert_units(SCOPE, [original])
+        assert reader.latest_scope_by_md(SCOPE, path) == SCOPE
+        writer.insert_units(newer, [_unit_with_md("b", "extra", newer, alias)])
+        assert reader.latest_scope_by_md(SCOPE, path) == (newer if windows else SCOPE)
+        assert reader.latest_project_by_md(SCOPE, path) == "PröjA"
+        ids = {uid for uid, _ in reader.list_units_by_md(SCOPE, path, lifecycle="active")}
+        assert ids == ({"a", "b"} if windows else {"a"})
+        assert len(reader.list_md_filenames(SCOPE)) == (1 if windows else 2)
+        writer.delete_units(newer, ["b"])
+        assert reader.list_md_filenames(SCOPE) == [path]
+        assert reader.latest_scope_by_md(SCOPE, path) == SCOPE
+
+
+def test_quarantine_only_unowned_active_watchdog_rows(tmp_path):
+    scope = Scope()
+    paths = {
+        "broken": "USER.md",
+        "legacy": r"memory\project\MEMORY.md",
+        "other": "USER.md",
+        "migrated": "USER.md",
+        "protected": "memory/MEMORY.md",
+        "skill": "USER.md",
+        "retired": "USER.md",
+        "diary": "memory/team_memory/projects/p/daily_memory/2026-12-01.md",
+        "noncanonical": "memory/team_memory/2026-12-01.md",
+        "unwatched": "notes.md",
+        "experience": "memory/experience/EXPERIENCE.md",
+    }
+    rows = {uid: _unit_with_md(uid, uid, scope, path) for uid, path in paths.items()}
+    for uid, unit in rows.items():
+        if uid != "other":
+            unit.provenance = ["watchdog_sync"]
+    rows["migrated"].scope = SCOPE
+    rows["skill"].system_metadata["memory_type"] = "skill"
+    with closing(_store(tmp_path)) as store:
+        store.insert_units(scope, list(rows.values()))
+        conn = store._ensure_conn()
+        conn.execute("UPDATE memory_unit SET org='', user='' WHERE unit_id='migrated'")
+        conn.execute("UPDATE memory_unit SET lifecycle='archived' WHERE unit_id='retired'")
+        conn.execute("UPDATE memory_unit SET unit_json=? WHERE unit_id='broken'", (b'{"id":"x"}',))
+        conn.execute(
+            "INSERT INTO protected_document VALUES (?, '', '[]')", (paths["protected"],)
+        )
+        assert store.quarantine_empty_watchdog_units() == 1
+        assert store.quarantine_empty_watchdog_units() == 0
+        assert store.unowned_hashes_by_md(scope, "memory/project/MEMORY.md") == {
+            _content_hash("legacy")
+        }
+        assert {uid for uid, _ in store.list_units(scope)} == paths.keys() - {"legacy"}
+        assert conn.execute("SELECT count(*) FROM memory_fts").fetchone()[0] == len(paths) - 1
+
+
+@pytest.mark.parametrize("limit", [999, 64])
+def test_quarantine_batches_large_deletes_in_one_transaction(tmp_path, limit, monkeypatch):
+    scope = Scope()
+    units = [_unit_with_md(str(i), f"legacy {i}", scope, "USER.md") for i in range(1001)]
+    for unit in units:
+        unit.provenance = ["watchdog_sync"]
+    with closing(_store(tmp_path)) as store:
+        store.insert_units(scope, units)
+        conn = store._ensure_conn()
+        batch_size = min(limit, sqlite_shadow_index._SQLITE_IN_BATCH)
+        if hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_VARIABLE_NUMBER"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+        else:
+            monkeypatch.setattr(sqlite_shadow_index, "_SQLITE_IN_BATCH", batch_size)
+        # 只跟踪每批的行号查询，避免把触发器重复报告的 DELETE 计入批数。
+        batches = []
+
+        def trace_batch(sql):
+            if sql.startswith("SELECT rowid FROM memory_unit WHERE unit_id IN"):
+                batches.append(sql)
+
+        conn.set_trace_callback(trace_batch)
+        expected_batches = (len(units) + batch_size - 1) // batch_size
+        conn.execute(
+            "CREATE TEMP TRIGGER reject_last BEFORE DELETE ON memory_unit "
+            "WHEN (SELECT count(*) FROM memory_unit)=1 "
+            "BEGIN SELECT RAISE(ABORT, 'last batch'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="last batch"):
+            store.quarantine_empty_watchdog_units()
+        assert len(batches) == expected_batches
+        assert not store.unowned_hashes_by_md(scope, "USER.md")
+        assert len(store.list_units(scope)) == len(units)
+        assert conn.execute("SELECT count(*) FROM memory_fts").fetchone()[0] == len(units)
+        conn.execute("DROP TRIGGER reject_last")
+        batches.clear()
+        assert store.quarantine_empty_watchdog_units() == len(units)
+        assert len(batches) == expected_batches
+        assert len(store.unowned_hashes_by_md(scope, "USER.md")) == len(units)
+        assert not store.list_units(scope)
+        assert conn.execute("SELECT count(*) FROM memory_fts").fetchone()[0] == 0
+        assert store.quarantine_empty_watchdog_units() == 0
+
+
+@pytest.mark.parametrize("extension_available", [True, False])
+def test_degraded_quarantine_and_edit_invalidate_old_vectors(
+    tmp_path, monkeypatch, extension_available,
+):
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    tokenizer = WhitespaceTokenizer()
+    embedder = HashingEmbedder(tokenizer, dim=32)
+    path = str(tmp_path / "shadow.db")
+    legacy = _unit_with_md("ghost", "legacy", Scope(), "USER.md")
+    legacy.provenance = ["watchdog_sync"]
+    with closing(SqliteDocumentShadowIndex(path, embedder=embedder, tokenizer=tokenizer)) as full:
+        full.insert_units(SCOPE, [_unit("edit", "before"), legacy])
+        if not full.vec_enabled:
+            pytest.skip("requires loadable sqlite_vec")
+
+    def fail_load(_conn):
+        raise RuntimeError("unavailable")
+
+    with monkeypatch.context() as patch, closing(_store(tmp_path)) as degraded:
+        if not extension_available:
+            patch.setattr(sqlite_vec, "load", fail_load)
+        conn = degraded._ensure_conn()
+        assert not degraded.vec_enabled
+        conn.execute(
+            "CREATE TEMP TRIGGER reject_delete BEFORE DELETE ON memory_unit "
+            "BEGIN SELECT RAISE(ABORT, 'rollback'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="rollback"):
+            degraded.quarantine_empty_watchdog_units()
+        assert not degraded.unowned_hashes_by_md(SCOPE, "USER.md")
+        if extension_available:
+            assert conn.execute("SELECT count(*) FROM memory_vec").fetchone() == (2,)
+        else:
+            assert conn.execute("SELECT count(*) FROM memory_vec_pending_delete").fetchone() == (0,)
+        conn.execute("DROP TRIGGER reject_delete")
+        assert degraded.quarantine_empty_watchdog_units() == 1
+        degraded.update_units(SCOPE, [_unit("edit", "after")])
+        if extension_available:
+            assert conn.execute("SELECT count(*) FROM memory_vec").fetchone() == (0,)
+        else:
+            assert conn.execute("SELECT count(*) FROM memory_vec_pending_delete").fetchone() == (2,)
+            degraded.insert_units(SCOPE, [_unit("reuse", "other")])
+
+    with closing(SqliteDocumentShadowIndex(path, embedder=embedder, tokenizer=tokenizer)) as full:
+        full.health()
+        query = VectorQuery(vector=embedder.embed(["legacy"])[0], top_k=5)
+        assert not full.search_vector(SCOPE, query)
+        full.insert_units(SCOPE, [_unit("fresh", "fresh")])
+        assert [hit.id for hit in full.search_vector(SCOPE, query)] == ["fresh"]
 
 
 def test_latest_scope_by_md_no_history_returns_none(tmp_path) -> None:
@@ -1039,8 +1413,6 @@ def test_explicit_ids_filter_before_candidate_truncation(tmp_path, channel, id_f
 
 
 def test_search_handles_sqlite_driver_without_limit_methods(tmp_path, monkeypatch):
-    from jiuwen_memory.storage.shadow_impl import sqlite_shadow_index
-
     connection = Mock(
         spec_set=["execute", "executescript", "close"],
         wraps=sqlite3.connect(":memory:", isolation_level=None),
@@ -1054,6 +1426,8 @@ def test_search_handles_sqlite_driver_without_limit_methods(tmp_path, monkeypatc
     try:
         store.insert_units(SCOPE, [_unit("own", "ocean")])
         assert [hit.id for hit in store.search_fulltext(SCOPE, query)] == ["own"]
+        store.delete_units(SCOPE, ["own"])
+        assert not store.search_fulltext(SCOPE, query)
         connection.execute.side_effect = sqlite3.OperationalError("too many SQL variables")
         with pytest.raises(ValidationError, match="SQLite parameter limit"):
             store.search_fulltext(SCOPE, query)
@@ -1260,5 +1634,215 @@ def test_team_conclusions_do_not_suppress_ordinary_dedup(tmp_path, kind):
             "collective_diary": {"collective-diary"},
         }[kind]
         assert {hit.id for hit in hits} == expected
+    finally:
+        store.close()
+
+
+def test_session_only_scope_does_not_relax_principals_in_fulltext_vector_and_materialization(
+    tmp_path,
+):
+    """P1 #1：仅携带 session 的 Scope 不得被误判为纯空间 Scope 而在全文/向量/物化路径泄露记忆。"""
+    tokenizer = WhitespaceTokenizer()
+    embedder = HashingEmbedder(tokenizer, dim=64)
+    store = SqliteDocumentShadowIndex(
+        str(tmp_path / "session_only.db"), tokenizer=tokenizer, embedder=embedder,
+    )
+    alice_scope = Scope(org="local", space="proj-a", user="alice", agent="bot", session="s0")
+    space_only_scope = Scope(org="local", space="proj-a", user="", agent="", session="s0")
+    session_only_query = Scope(org="local", space="proj-a", user="", agent="", session="s1")
+    pure_space_query = Scope(org="local", space="proj-a")
+    try:
+        alice_unit = _unit_scope(
+            "alice-u1", "nebula release architecture", alice_scope, {"project": "proj-a"},
+        )
+        anon_unit = _unit_scope(
+            "anon-u1", "nebula release architecture", space_only_scope, {"project": "proj-a"},
+        )
+        store.insert_units(alice_scope, [alice_unit])
+        store.insert_units(space_only_scope, [anon_unit])
+
+        project_filter = FilterClause("system_metadata.project", FilterOp.EQ, "proj-a")
+        ft_hits = store.search_fulltext(
+            session_only_query,
+            TextQuery(text="nebula release architecture", top_k=10, filters=project_filter),
+        )
+        assert [h.id for h in ft_hits] == ["anon-u1"], (
+            "仅携带 session 时只能跨 session 命中 user='' & agent=''，严禁放宽命中 alice 记忆"
+        )
+
+        if store.vec_enabled:
+            vec_hits = store.search_vector(
+                session_only_query,
+                VectorQuery(
+                    vector=embedder.embed(["nebula release architecture"])[0],
+                    top_k=10,
+                    filters=project_filter,
+                ),
+            )
+            assert [h.id for h in vec_hits] == ["anon-u1"]
+
+        mat = store.get_units(session_only_query, ["alice-u1", "anon-u1"], relax_session=True)
+        assert [u.id for u in mat] == ["anon-u1"], (
+            "物化回读 relax_session=True 对仅携带 session 的 Scope 亦不得放宽主体维"
+        )
+
+        # 对照：完整 KERNEL_COORD_KEYS 全空的纯空间 Scope 仍可按硬分区维命中同空间全部记忆
+        pure_ft = store.search_fulltext(
+            pure_space_query,
+            TextQuery(text="nebula release architecture", top_k=10, filters=project_filter),
+        )
+        assert {h.id for h in pure_ft} == {"alice-u1", "anon-u1"}
+    finally:
+        store.close()
+
+
+def test_shadow_dedup_rejects_legacy_shadow_index_without_strict_scope_capability():
+    """P1 #3：未声明 supports_strict_scope=True 的旧 ShadowIndex 必须在装配期报错，不得静默降级。"""
+    from jiuwen_memory.construction.dedup_impl.shadow_dedup import ShadowDedup
+
+    class _LegacyShadow(DocumentShadowIndex):
+        def store_type(self):
+            return None
+
+        def health(self) -> None:
+            return None
+
+        def insert_units(self, scope, units) -> None:
+            _ = (scope, units)
+
+        def get_units(self, scope, unit_ids, *, relax_session=False):
+            _ = (scope, unit_ids, relax_session)
+            return []
+
+        def find_unit_ids_by_content_hash(self, scope, content_hash):
+            _ = (scope, content_hash)
+            return []
+
+        def update_units(self, scope, units) -> None:
+            _ = (scope, units)
+
+        def delete_units(self, scope, unit_ids) -> None:
+            _ = (scope, unit_ids)
+
+        def list_units(self, scope):
+            _ = scope
+            return []
+
+        def list_units_by_md(self, scope, md_filename, *, lifecycle=None):
+            _ = (scope, md_filename, lifecycle)
+            return []
+
+        def latest_scope_by_md(self, scope, md_filename):
+            _ = (scope, md_filename)
+            return None
+
+        def search_fulltext(self, scope, query):  # pylint: disable=arguments-differ
+            _ = (scope, query)
+            return []
+
+        def search_vector(self, scope, query):  # pylint: disable=arguments-differ
+            _ = (scope, query)
+            return []
+
+    class _Storage:
+        def __init__(self, shadow):
+            self._shadow = shadow
+
+        @staticmethod
+        def has_shadow_index() -> bool:
+            return True
+
+        def shadow_index(self, _name: str = "default"):
+            return self._shadow
+
+    legacy = _LegacyShadow()
+    assert legacy.supports_strict_scope is False
+    embedder = HashingEmbedder(WhitespaceTokenizer(), dim=32)
+    with pytest.raises(RuntimeError, match="supports_strict_scope"):
+        ShadowDedup(_Storage(legacy), embedder)  # type: ignore[arg-type]
+
+
+def test_shadow_dedup_does_not_swallow_type_error_on_broken_strict_scope_plugin():
+    """P1 #3：错误声明 supports_strict_scope=True 却缺参数的插件不得被静默吞掉。"""
+    from jiuwen_memory.construction.dedup_impl.shadow_dedup import ShadowDedup
+
+    class _BrokenShadow:
+        vec_enabled = False
+        supports_strict_scope = True
+
+        @staticmethod
+        def search_fulltext(scope, query):
+            _ = (scope, query)
+            return []
+
+        @staticmethod
+        def get_units(scope, unit_ids):
+            _ = (scope, unit_ids)
+            return []
+
+    class _Storage:
+        @staticmethod
+        def has_shadow_index() -> bool:
+            return True
+
+        @staticmethod
+        def shadow_index(_name: str = "default"):
+            return _BrokenShadow()
+
+    dedup = ShadowDedup(
+        _Storage(), HashingEmbedder(WhitespaceTokenizer(), dim=32),  # type: ignore[arg-type]
+    )
+    with pytest.raises(TypeError):
+        dedup.recall(_unit("cand-1", "alpha beta"))
+
+
+def test_vector_strict_scope_survives_high_density_cross_project_interference(tmp_path):
+    """P2 #7：跨项目高密度向量干扰下，strict_scope=True 预过滤与全文召回均稳定命中本作用域目标。"""
+    pytest.importorskip("sqlite_vec")
+
+    tokenizer = WhitespaceTokenizer()
+    embedder = HashingEmbedder(tokenizer, dim=64)
+    store = SqliteDocumentShadowIndex(
+        str(tmp_path / "cross_proj_vec.db"), tokenizer=tokenizer, embedder=embedder,
+    )
+    target_scope = Scope(org="local", space="proj-a", user="u1", agent="a1", session="s1")
+    noise_scope = Scope(org="local", space="proj-other", user="u2", agent="a2", session="s2")
+    try:
+        noise_units = [
+            _unit_scope(
+                f"noise-{i}", "nebula vector target", noise_scope, {"project": "proj-other"}
+            )
+            for i in range(25)
+        ]
+        target_unit = _unit_scope(
+            "target-a",
+            "nebula vector target " + "context " * 15,
+            target_scope,
+            {"project": "proj-a"},
+        )
+        store.insert_units(noise_scope, noise_units)
+        store.insert_units(target_scope, [target_unit])
+        assert store.vec_enabled
+
+        vec_hits = store.search_vector(
+            target_scope,
+            VectorQuery(
+                vector=embedder.embed(["nebula vector target"])[0],
+                top_k=5,
+                filters=FilterClause("system_metadata.project", FilterOp.EQ, "proj-a"),
+            ),
+            strict_scope=True,
+        )
+        assert [h.id for h in vec_hits] == ["target-a"]
+
+        ft_hits = store.search_fulltext(
+            target_scope,
+            TextQuery(
+                text="nebula vector target",
+                top_k=5,
+                filters=FilterClause("system_metadata.project", FilterOp.EQ, "proj-a"),
+            ),
+        )
+        assert [h.id for h in ft_hits] == ["target-a"]
     finally:
         store.close()

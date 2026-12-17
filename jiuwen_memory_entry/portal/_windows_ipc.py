@@ -7,17 +7,17 @@ import hashlib
 import math
 import msvcrt
 import os
-import stat
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from ctypes import wintypes
 from functools import cache
 from pathlib import Path
 from struct import Struct
 from threading import Event
 
+import ntsecuritycon
 import pywintypes
 import win32api
 import win32con
@@ -35,23 +35,41 @@ _SECURITY_IDENTIFICATION = 0x00110000  # SECURITY_SQOS_PRESENT | SECURITY_IDENTI
 _CHUNK_SIZE = 64 * 1024
 _LENGTH = Struct("!I")
 _DISCONNECTED = (winerror.ERROR_BROKEN_PIPE, winerror.ERROR_NO_DATA)
+_DIRECTORY_SECURITY_INFO = (
+    win32security.OWNER_SECURITY_INFORMATION | win32security.DACL_SECURITY_INFORMATION
+)
+_PRIVATE_DACL_INFO = (
+    win32security.DACL_SECURITY_INFORMATION | win32security.PROTECTED_DACL_SECURITY_INFORMATION
+)
+_DIRECTORY_OPEN_FLAGS = (
+    win32con.FILE_FLAG_BACKUP_SEMANTICS | win32file.FILE_FLAG_OPEN_REPARSE_POINT
+)
+_DIRECTORY_SHARE = win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE
+_DIRECTORY_INHERIT_FLAGS = (
+    win32security.OBJECT_INHERIT_ACE | win32security.CONTAINER_INHERIT_ACE
+)
+_FILE_GENERIC_MAPPING = (
+    ntsecuritycon.FILE_GENERIC_READ,
+    ntsecuritycon.FILE_GENERIC_WRITE,
+    ntsecuritycon.FILE_GENERIC_EXECUTE,
+    ntsecuritycon.FILE_ALL_ACCESS,
+)
 _CANCEL_IO = ctypes.WinDLL("kernel32", use_last_error=True).CancelIoEx
 _CANCEL_IO.argtypes = (wintypes.HANDLE, wintypes.LPVOID)
 _CANCEL_IO.restype = wintypes.BOOL
 
 
 @cache
-def _owner_sid():
-    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
-    try:
-        user, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
-        return user
-    finally:
-        token.Close()
+def _current_user_sid():
+    process_token = win32security.OpenProcessToken(
+        win32api.GetCurrentProcess(), win32con.TOKEN_QUERY,
+    )
+    with closing(process_token) as token:
+        return win32security.GetTokenInformation(token, win32security.TokenUser)[0]
 
 
 def _private_attributes(*, directory=False):
-    owner = win32security.ConvertSidToStringSid(_owner_sid())
+    owner = win32security.ConvertSidToStringSid(_current_user_sid())
     inheritance = "OICI" if directory else ""
     attributes = pywintypes.SECURITY_ATTRIBUTES()
     attributes.bInheritHandle = False
@@ -74,26 +92,125 @@ def private_directory(path):
     except pywintypes.error as exc:
         if exc.winerror != winerror.ERROR_ALREADY_EXISTS:
             raise OSError(exc.winerror, exc.strerror) from exc
-    info = path.lstat()
-    reparse_point = info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    if not stat.S_ISDIR(info.st_mode) or reparse_point:
-        raise PermissionDeniedError(message="shared Portal directory must be private")
-    descriptor = win32security.GetNamedSecurityInfo(
-        str(path), win32security.SE_FILE_OBJECT,
-        win32security.OWNER_SECURITY_INFORMATION | win32security.DACL_SECURITY_INFORMATION,
-    )
+    try:
+        handle = win32file.CreateFile(
+            str(path),
+            win32con.READ_CONTROL | win32con.WRITE_DAC,
+            _DIRECTORY_SHARE,
+            None,
+            win32con.OPEN_EXISTING,
+            _DIRECTORY_OPEN_FLAGS,
+            None,
+        )
+    except pywintypes.error as exc:
+        raise PermissionDeniedError(
+            message="shared Portal directory must be private"
+        ) from exc
+    with closing(handle):
+        try:
+            info = win32file.GetFileInformationByHandle(handle)
+            attributes = info[0]
+            if (
+                not attributes & win32con.FILE_ATTRIBUTE_DIRECTORY
+                or attributes & win32con.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise PermissionDeniedError(
+                    message="shared Portal directory must be private"
+                )
+            owner = _current_user_sid()
+            descriptor = win32security.GetSecurityInfo(
+                handle, win32security.SE_FILE_OBJECT, _DIRECTORY_SECURITY_INFO,
+            )
+            if descriptor.GetSecurityDescriptorOwner() != owner:
+                raise PermissionDeniedError(
+                    message="shared Portal directory must be private"
+                )
+            if _is_private_descriptor(descriptor, owner):
+                return path
+
+            # Local data directories created with os.chmod(0o700) can still inherit
+            # a parent DACL on Windows. Repair the pinned directory only when needed.
+            private_descriptor = _private_attributes(directory=True).SECURITY_DESCRIPTOR
+            win32security.SetSecurityInfo(
+                handle,
+                win32security.SE_FILE_OBJECT,
+                _PRIVATE_DACL_INFO,
+                None,
+                None,
+                private_descriptor.GetSecurityDescriptorDacl(),
+                None,
+            )
+            descriptor = win32security.GetSecurityInfo(
+                handle, win32security.SE_FILE_OBJECT, _DIRECTORY_SECURITY_INFO,
+            )
+            if not _is_private_descriptor(descriptor, owner):
+                raise PermissionDeniedError(
+                    message="shared Portal directory must be private"
+                )
+            return path
+        except pywintypes.error as exc:
+            raise PermissionDeniedError(
+                message="shared Portal directory must be private"
+            ) from exc
+
+
+def _is_private_descriptor(descriptor, owner):
     acl = descriptor.GetSecurityDescriptorDacl()
-    owner = _owner_sid()
-    if descriptor.GetSecurityDescriptorOwner() != owner or acl is None or acl.GetAceCount() != 1:
-        raise PermissionDeniedError(message="shared Portal directory must be private")
-    (ace_type, _), _, trustee = acl.GetAce(0)
-    control, _ = descriptor.GetSecurityDescriptorControl()
     if (
-        trustee != owner or ace_type != win32security.ACCESS_ALLOWED_ACE_TYPE
-        or not control & win32security.SE_DACL_PROTECTED
+        descriptor.GetSecurityDescriptorOwner() != owner
+        or acl is None
+        or acl.GetAceCount() < 1
     ):
-        raise PermissionDeniedError(message="shared Portal directory must be private")
-    return path
+        return False
+    control, _ = descriptor.GetSecurityDescriptorControl()
+    if not control & win32security.SE_DACL_PROTECTED:
+        return False
+    directory_rights = 0
+    object_inherit_rights = 0
+    container_inherit_rights = 0
+    for index in range(acl.GetAceCount()):
+        parsed = _private_ace(acl.GetAce(index), owner)
+        if parsed is None:
+            return False
+        access_mask, ace_flags = parsed
+        if not ace_flags & win32security.INHERIT_ONLY_ACE:
+            directory_rights |= access_mask
+        if ace_flags & win32security.OBJECT_INHERIT_ACE:
+            object_inherit_rights |= access_mask
+        if ace_flags & win32security.CONTAINER_INHERIT_ACE:
+            container_inherit_rights |= access_mask
+    required = ntsecuritycon.FILE_ALL_ACCESS
+    return (
+        directory_rights & required == required
+        and object_inherit_rights & required == required
+        and container_inherit_rights & required == required
+    )
+
+
+def _private_ace(ace, owner):
+    try:
+        # Standard pywin32 ACE shape: ((ace_type, flags), access_mask, trustee).
+        if len(ace) != 3:
+            return None
+        header, access_mask, trustee = ace
+        if not isinstance(header, tuple) or len(header) != 2:
+            return None
+        ace_type, ace_flags = header
+        mapped_mask = win32security.MapGenericMask(
+            int(access_mask), _FILE_GENERIC_MAPPING,
+        )
+    except (IndexError, TypeError, ValueError, OverflowError):
+        return None
+    allowed_flags = _DIRECTORY_INHERIT_FLAGS | win32security.INHERIT_ONLY_ACE
+    if ace_type != win32security.ACCESS_ALLOWED_ACE_TYPE:
+        return None
+    if trustee != owner:
+        return None
+    if not isinstance(ace_flags, int):
+        return None
+    if ace_flags & ~allowed_flags:
+        return None
+    return mapped_mask, ace_flags
 
 
 def open_lock(path):
@@ -123,7 +240,7 @@ def child_start_options(_start_lock):
 
 
 def _pipe_name(path):
-    owner = win32security.ConvertSidToStringSid(_owner_sid())
+    owner = win32security.ConvertSidToStringSid(_current_user_sid())
     key = hashlib.sha256(f"{owner}\0{path}".encode()).hexdigest()
     return rf"\\.\pipe\jiuwen-memory-portal-{key}"
 
@@ -152,11 +269,17 @@ def listening(path, timeout):
 @contextmanager
 def _connect(path, deadline):
     name = _pipe_name(path)
+    access = win32con.GENERIC_READ | win32con.GENERIC_WRITE
+    flags = win32con.FILE_FLAG_OVERLAPPED | _SECURITY_IDENTIFICATION
     while True:
         try:
             handle = win32file.CreateFile(
-                name, win32con.GENERIC_READ | win32con.GENERIC_WRITE, 0, None,
-                win32con.OPEN_EXISTING, win32con.FILE_FLAG_OVERLAPPED | _SECURITY_IDENTIFICATION,
+                name,
+                access,
+                0,
+                None,
+                win32con.OPEN_EXISTING,
+                flags,
                 None,
             )
             break
@@ -173,7 +296,7 @@ def _connect(path, deadline):
         descriptor = win32security.GetSecurityInfo(
             handle, win32security.SE_KERNEL_OBJECT, win32security.OWNER_SECURITY_INFORMATION,
         )
-        if descriptor.GetSecurityDescriptorOwner() != _owner_sid():
+        if descriptor.GetSecurityDescriptorOwner() != _current_user_sid():
             raise PermissionError("shared Portal pipe is owned by another Windows account")
         yield handle
     finally:

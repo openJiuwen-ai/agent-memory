@@ -73,7 +73,7 @@ class UserProfileSummary:
         )
         if not self._store.publish_profile(scope, text, previous, access=access):
             raise ConflictError("user profile", profile_document.profile_id(scope))
-        return profile_document.unpack(text)[0], _revision(text)
+        return self.read(scope, access)
 
     def summary(
         self,
@@ -114,6 +114,13 @@ class UserProfileSummary:
                 "[已失效的记忆，仅用于复核旧画像。若当前还有有效依据，保留对应描述。]"
                 if withdrawn else ""
             )
+            metadata = unit.system_metadata
+            for key in ("project", "team", "group"):
+                value = metadata.get(key)
+                if value and not (key == "project" and value == "default"):
+                    label = re.sub(r"[\s\[\]]+", " ", str(value)).strip()[:128]
+                    if label:
+                        prefix += f"[{key}={label}]"
             chunk_size = _BATCH_CHARS - len(prefix)
             for offset in range(0, len(unit.content), chunk_size):
                 part = prefix + unit.content[offset:offset + chunk_size]
@@ -124,12 +131,19 @@ class UserProfileSummary:
                 batch.append(part)
                 length += len(part)
         refresh_only = not batch
-        if refresh_only and not self._merger.needs_refresh(body):
+        if refresh_only and not self._merger.needs_refresh(
+            profile_document.split_keywords(body)[0],
+        ):
             return profile_document.relative_path(scope) if previous is not None else None
         check_cancelled()
-        body = self._merge(body, batch)
-        if refresh_only and self._merger.needs_refresh(body):
-            raise ValidationError("Profile model returned an invalid revised Markdown structure")
+        try:
+            body = self._merge(body, batch)
+        except ValidationError:
+            if not refresh_only:
+                raise
+            return profile_document.relative_path(scope) if previous is not None else None
+        if refresh_only and self._merger.needs_refresh(profile_document.split_keywords(body)[0]):
+            return profile_document.relative_path(scope) if previous is not None else None
         check_cancelled()
         text = profile_document.pack(body, upper, wide_inputs=groups is None or wide_inputs)
         if not self._store.publish_profile(scope, text, previous, access=access):
@@ -160,7 +174,9 @@ class UserProfileSummary:
         return selected
 
     def _merge(self, profile: str, evidence: list[str]) -> str:
+        profile, _ = profile_document.split_keywords(profile)
         result = self._merger.merge(profile, evidence).strip()
+        result, keywords = profile_document.split_keywords(result)
         visible = re.sub(r"<!--.*?-->", "", result, flags=re.DOTALL)
         visible = re.sub(r"(?m)^\S[^\n]*\n[ \t]*(?:=+|-+)[ \t]*$", "", visible)
         for line in visible.splitlines():
@@ -172,4 +188,7 @@ class UserProfileSummary:
                 break
         else:
             raise ValidationError("Profile model returned no substantive Markdown body")
-        return result + "\n"
+        result = result.rstrip() + "\n"
+        if keywords:
+            result += f"\n<!-- keywords: {keywords} -->\n"
+        return result

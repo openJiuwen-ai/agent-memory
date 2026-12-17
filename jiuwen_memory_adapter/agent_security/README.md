@@ -1,6 +1,6 @@
-# MindVault SDK
+# memoryVault
 
-MindVault SDK 是可独立分发的 agent 侧安全插件。在 openJiuwen 智能体与 jiuwen memory
+memoryVault 是可独立分发的 agent 侧安全插件。在 openJiuwen 智能体与 jiuwen memory
 之间检查敏感记忆的使用，并在模型请求、工具执行和 agent 消息实际发出前执行外发管控。
 下层认证、授权、脱敏和人类原文查看统称 **jiuwen 安全能力**。
 
@@ -27,7 +27,7 @@ python -m pip install -e ".[security]"
 python -m pip install -e ./jiuwen_memory_adapter/agent_security
 ```
 
-根 `JiuwenMemory` wheel 排除本插件目录；只安装根包不会安装 `MindVaultSDK`。
+根 `JiuwenMemory` wheel 排除本插件目录；只安装根包不会安装 `memoryVault`。
 插件自身只强制依赖 `regex>=2024.11.6`，导入和配置解析不要求框架或记忆 SDK 已安装。
 实际运行还需要 openJiuwen 及其模型客户端依赖，浏览器宿主演示另需 ASGI server。
 
@@ -75,7 +75,7 @@ SDK 同步读取与检测内部在线程运行；宿主负责提供适合在线�
 这只是本地接入示例：报告工具只写本进程内存，不向外部业务系统发送报告。
 
 ```powershell
-$env:MINDVAULT_DEMO_API_KEY = "你的模型凭据"
+$env:MEMORYVAULT_DEMO_API_KEY = "你的模型凭据"
 python -m jiuwen_memory_adapter.agent_security.examples.openjiuwen_demo --endpoint https://your-host/v1/chat/completions --model your-model --provider your-provider
 ```
 
@@ -215,7 +215,13 @@ approval_app = create_approval_app(
 
 选择值为 `CONTINUE_ORIGINAL`、`ABORT`、`SEND_REDACTED`。固定模板直接呈现，
 不额外调用 LLM。策略可能移除某些选项；脱敏候选由插件生成并复检，实际执行用该候选。
-“继续外发”指当前 agent 已持有的候选，不会解密或还原 SDK 隐藏的记忆原文。
+“继续外发”只作用于当前候选，不会解密 SDK 隐藏的片段。
+[WorkSwarm 的读取设置](../jiuwenswarm/README.md#swarm-workcode-敏感记忆管控)可单独授权
+主 Agent 读取指定等级的原文。新装 WorkSwarm 默认允许 S2 读取，四个出口的 S2 和 S3
+策略默认自动继续。原样发送未获准时改发允许且复检通过的脱敏稿，没有安全候选则中止。
+只有选择「每次询问」才会弹出普通审批卡。专用凭据使用默认开启，
+S3 原文读取默认关闭。凭据按实际目标和字段逐次审批，仅在可信执行端注入，不向模型提供还原工具。
+其他宿主未装配授权时，读取器始终交付脱敏视图。
 替换只发生在登记的文本字段（如 LLM messages、工具或消息 body），不自动改写
 URL、身份、凭据或非文本参数；无法构造安全候选时不提供“脱敏外发”。
 
@@ -274,8 +280,8 @@ python -m pytest tests/unit/jiuwen_memory_adapter/agent_security tests/integrati
 ```powershell
 python -m pip install uvicorn
 # 使用已安装的 playwright-core；下面路径均替换为本机实际路径。
-$env:MINDVAULT_PLAYWRIGHT = "C:/path/to/playwright-core/index.mjs"
-$env:MINDVAULT_BROWSER = "C:/path/to/msedge.exe"
+$env:MEMORYVAULT_PLAYWRIGHT = "C:/path/to/playwright-core/index.mjs"
+$env:MEMORYVAULT_BROWSER = "C:/path/to/msedge.exe"
 python -m pytest tests/integration/jiuwen_memory_adapter/agent_security/test_browser_conversation.py --confcutdir=tests/integration/jiuwen_memory_adapter/agent_security -o addopts= -q
 ```
 

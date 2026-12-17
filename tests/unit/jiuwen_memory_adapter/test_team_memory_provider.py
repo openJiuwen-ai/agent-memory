@@ -341,7 +341,7 @@ def test_team_schemas_are_fresh_and_have_no_identity_arguments(scene):
     schemas = provider.get_tool_schemas()
     if scene == "team":
         assert {tool["name"] for tool in schemas} == {
-            "team_memory_" + action for action in ("read", "write", "edit", "search")
+            "team_memory_" + action for action in ("read", "write", "edit", "delete", "search")
         }
         for tool in schemas:
             assert (
@@ -595,7 +595,8 @@ async def _initialized_team_provider(team: str = "repo--" + "a" * 24):
         portal={"enabled": False},
     )
     client = SimpleNamespace(
-        initialize=AsyncMock(), add=AsyncMock(return_value=SimpleNamespace(item_id="saved")),
+        initialize=AsyncMock(),
+        add=AsyncMock(return_value=SimpleNamespace(item_id="saved", written=1)),
         bind_collective_coordinates=lambda _coordinates: None, is_unavailable=lambda: False,
     )
     with patch("agent_memory_provider._build_client", return_value=client):
@@ -610,7 +611,7 @@ def test_explicit_conclusion_uses_agent_source_and_bound_context():
             "content": "  confirmed fact  ",
         }))
         client.add.assert_awaited_once()
-        assert response == {"success": True}
+        assert response == {"success": True, "written": 1, "status": "written"}
         assert client.add.call_args.args[0] == ""
         options = client.add.call_args.kwargs
         assert options == {"system_metadata": {
@@ -704,7 +705,8 @@ def test_team_project_diary_and_document_fallback():
     asyncio.run(run())
 
 
-def test_team_main_agent_bidirectional_project_recall_and_expert_isolation():
+@pytest.mark.parametrize("coordinates", [{"project": "repo", "team": "stable"}, {"team": "stable"}])
+def test_team_main_agent_bidirectional_project_recall_and_expert_isolation(coordinates):
     async def run():
         ordinary_calls: list[dict] = []
 
@@ -719,12 +721,14 @@ def test_team_main_agent_bidirectional_project_recall_and_expert_isolation():
                 return [{"content": "team project fact", "score": 0.8}]
 
             async def read_md_file(self, filename, _scope, **kwargs):
+                if "project" not in coordinates:
+                    assert kwargs.get("target") != "project"
                 assert "project" not in kwargs, "must not read ordinary MEMORY.md from TeamScene"
                 return [{"content": f"team doc {filename}"}] if filename == "USER.md" else []
 
         client = _BidirectionalClient()
-        client.bind_collective_coordinates({"project": "repo", "team": "stable"})
-        scene = TeamMemoryScene("repo")
+        client.bind_collective_coordinates(coordinates)
+        scene = TeamMemoryScene("fallback" if "project" in coordinates else "repo")
 
         main_ctx = MemorySceneContext(
             client=client,
@@ -733,7 +737,7 @@ def test_team_main_agent_bidirectional_project_recall_and_expert_isolation():
             video_enabled=lambda: False,
             continuity_enabled=False,
             continuity_mode="",
-            collective={"project": "repo", "team": "stable"},
+            collective=coordinates,
         )
         prefetched = await scene.prefetch(main_ctx, "query")
         assert "single-agent project fact" in prefetched
@@ -823,4 +827,24 @@ def test_team_prefetch_enforces_tail_budget_and_explicit_write_prompts():
         assert "ONLY when the user explicitly asks" in schemas["team_memory_edit"]
         assert "ONLY when the user explicitly asks" in scene.system_prompt(ctx)
 
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("old_text", [None, "   "])
+def test_team_delete_accepts_item_id_without_old_text(old_text):
+    async def run():
+        provider, client = await _initialized_team_provider()
+        client.delete_md_file = AsyncMock(return_value=["chosen"])
+        client.close = AsyncMock()
+        args = {"target": "project", "name": "MEMORY.md", "item_id": "chosen"}
+        if old_text is not None:
+            args["old_text"] = old_text
+        try:
+            result = json.loads(await provider.handle_tool_call("team_memory_delete", args))
+            assert result["success"] is True
+            assert result["deleted"] == ["chosen"]
+            assert client.delete_md_file.call_args.args[2] == ""
+            assert client.delete_md_file.call_args.kwargs["item_id"] == "chosen"
+        finally:
+            await provider.shutdown()
     asyncio.run(run())

@@ -18,6 +18,7 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.construction import EvolveMode
 from jiuwen_memory.construction.source_update import SourceUpdatePlan
 from jiuwen_memory.control.engine import MemoryEngine
+from jiuwen_memory.control.ingest_job import DialogueForgetSelector
 from jiuwen_memory.control.policy import PolicyManager
 from jiuwen_memory.control.types import (
     BackgroundJobAdmission,
@@ -212,6 +213,8 @@ class MemoryCommandService:
         return result
 
     async def delete(self, selector: DeleteSelector) -> list[str]:
+        if isinstance(selector, DialogueForgetSelector):
+            return await self._engine.forget_if_unchanged(selector)
         return await self._engine.delete(selector)
 
     async def edit_md_file(
@@ -228,6 +231,16 @@ class MemoryCommandService:
         （project 解析在 Engine 层）。edit 走继承式 SUPERSEDE，语义对齐 ``add``（WRITE）。
         """
         return await self._engine.edit_md_file(context, md_filename, old_text, new_text)
+
+    async def delete_md_file(
+        self,
+        context: Context,
+        md_filename: str,
+        old_text: str = "",
+        item_id: str = "",
+    ) -> list[str]:
+        """薄包装：委托 ``MemoryEngine.delete_md_file``（F08 md 文件级删除接口）。"""
+        return await self._engine.delete_md_file(context, md_filename, old_text, item_id)
 
     async def evolve(
         self,

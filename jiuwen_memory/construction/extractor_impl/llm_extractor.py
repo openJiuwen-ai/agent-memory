@@ -45,18 +45,22 @@ NOOP/UPDATE）。
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 
+from jiuwen_memory.common.ingest_cancellation import IngestCancelled
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
 from jiuwen_memory.common.llm.json_response import strip_json_fence
+from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
 from jiuwen_memory.common.log import (
     get_logger,
     metadata_for_log,
     redact_for_log,
 )
+from jiuwen_memory.common.time_utils import local_calendar_boundary
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
 from jiuwen_memory.common.type_def import (
     MD_TITLE_KEY,
@@ -84,6 +88,7 @@ from jiuwen_memory.construction.common import (
 from jiuwen_memory.construction.dedup import is_credential_unit
 from jiuwen_memory.construction.llm_retry import call_llm_with_retry
 from jiuwen_memory.construction.message_role import (
+    InvalidDialogueAction,
     fence_role_content,
     filter_effective_units,
     format_role_line,
@@ -95,6 +100,7 @@ from jiuwen_memory.construction.prompt_guard import (
     CONTENT_MAX_UNIT_CHARS,
     chunk_unit,
 )
+from jiuwen_memory.construction.prompt_registry import PHASE_FORGET, PromptRegistry
 
 from ..base import ExtractContext, OperatorType
 from ..common import merge_unit_tags, parse_tags, validate_llm_attempt_policy
@@ -336,14 +342,17 @@ def _resolve_batch_source_ids(items: list, units: list[MemoryUnit]) -> list:
 def _parse_event_date(raw: str) -> datetime | None:
     """解析 LLM 输出的 event_date（ISO 8601）为 datetime；失败返回 None。
 
-    兼容带/不带时区、仅日期（YYYY-MM-DD）等形式。
+    仅日期按部署进程本地零点编码；带时间的值按原样解析。
     解析失败不阻断，返回 None；不继承来源消息的事件时间。
     """
     s = (raw or "").strip()
     if not s:
         return None
     try:
-        return datetime.fromisoformat(s)
+        parsed = datetime.fromisoformat(s)
+        if re.fullmatch(r"\d{4}-?\d{2}-?\d{2}", s):
+            return local_calendar_boundary(parsed)
+        return parsed
     except ValueError:
         logger.debug("Extractor._parse_event_date: cannot parse %r, fallback", s)
         return None
@@ -514,8 +523,10 @@ class ExtractorImpl(Extractor):
         extract_batch_size: int = _DEFAULT_EXTRACT_BATCH_SIZE,
         importance_category_map: dict[str, str] | None = None,
         importance_category_prompt_enabled: bool = False,
+        prompt_registry: PromptRegistry | None = None,
     ) -> None:
         self._llm = llm
+        self._prompts = prompt_registry or PromptRegistry()
         self._importance_category_map = importance_category_map
         self._importance_category_prompt_enabled = importance_category_prompt_enabled
         self._min_confidence = min_confidence
@@ -554,6 +565,9 @@ class ExtractorImpl(Extractor):
     def _strip_non_json(text: str) -> str:
         """去除 markdown fences 等噪声，提取 JSON 核心。"""
         return strip_json_fence(text)
+
+    def supports_dialogue(self, units: list[MemoryUnit]) -> bool:
+        return self.BATCH_SOURCE_REFERENCES and not isinstance(self._llm, EchoLLM)
 
     def operator_type(self) -> OperatorType:
         return OperatorType.EXTRACTOR
@@ -612,19 +626,26 @@ class ExtractorImpl(Extractor):
             return []
 
         # Phase 2: LLM 提取（按子批拼 prompt 逐批调用）。
-        # 子批之间隔离失败；若仍有合法候选则保留部分成功，否则显式抛出首个错误，
-        # 不能把完全失败伪装成模型明确返回 []。
+        # 对话抽取按原始来源反馈子批失败，不能把未识别的指令当作普通原文提交。
         # tier 与 tags 由 LLM 在此一并产出（同一 prompt），不再走 FeatureExtractor 富化。
         all_candidates: list[ExtractionCandidate] = []
         successful_batches = 0
-        failed_batches: list[tuple[int, int, Exception]] = []
+        failed_batches: list[Exception] = []
+        dialogue = context.dialogue if context and self.supports_dialogue(accepted) else None
+        failures_reported = True
         for start in range(0, len(accepted), self._extract_batch_size):
             end = start + self._extract_batch_size
             sub_batch = accepted[start:end]
             try:
                 batch_candidates = self._llm_extract_batch(sub_batch, context=context)
+            except (InvalidDialogueAction, IngestCancelled):
+                raise
             except Exception as exc:
-                failed_batches.append((start, len(sub_batch), exc))
+                failed_batches.append(exc)
+                if dialogue:
+                    dialogue.record_failure(sub_batch, exc)
+                if not dialogue or any(u.id not in dialogue.failures for u in sub_batch):
+                    failures_reported = False
                 logger.warning(
                     "Extractor: sub-batch failed and was skipped "
                     "(offset=%d, units=%d, error=%s: %s)",
@@ -637,8 +658,9 @@ class ExtractorImpl(Extractor):
             successful_batches += 1
             all_candidates.extend(batch_candidates)
 
-        if failed_batches and not all_candidates:
-            first_error = failed_batches[0][2]
+        # 成功子批可以只有动作或合法 []。失败均已逐项反馈时，不触发整批降级重放。
+        if failed_batches and not all_candidates and not (successful_batches and failures_reported):
+            first_error = failed_batches[0]
             logger.error(
                 "Extractor: no usable candidates after %d successful and %d failed "
                 "sub-batches; re-raising first error %s: %s",
@@ -665,7 +687,7 @@ class ExtractorImpl(Extractor):
 
         # Phase 3: 构建 MemoryUnit（tier/tags 取自 candidate，由 LLM 在 Phase 2 产出）
         # L0/L1 分层标注不由本算子负责——由 Evolver 抽取后委托 LayerAnnotator 生成。
-        result = self._build_units(all_candidates, accepted)
+        result = self.build_units(all_candidates, accepted)
         self._trace_results(result)
         return result
 
@@ -1093,6 +1115,9 @@ class ExtractorImpl(Extractor):
         context_block = _format_context_block(context, self.CONTEXT_SECTION_TEMPLATES)
         if context_block:
             user_text = user_text + "\n" + context_block
+        dialogue = context.dialogue if context and self.supports_dialogue(units) else None
+        if dialogue and any(message_role_of(u).casefold() == "assistant" for u in units):
+            user_text += "\n" + self._prompts.get_or_default(PHASE_FORGET, "advice")
         fidelity_mode = any(
             str(unit.system_metadata.get("extraction_fidelity_mode", "false")).strip().lower()
             in {"true", "1", "yes", "on"}
@@ -1110,6 +1135,9 @@ class ExtractorImpl(Extractor):
         )
         if has_role and self.ROLE_ATTRIBUTION_SUFFIX:
             system_prompt = self.ROLE_ATTRIBUTION_SUFFIX + "\n\n" + system_prompt
+        if dialogue:
+            references = batch_source_table(units)
+            system_prompt += dialogue.prompt(references, self._prompts)
         messages = [
             ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=user_text),
@@ -1140,6 +1168,8 @@ class ExtractorImpl(Extractor):
         )
         trace_event(type(self).__name__, "extraction_items", lambda: {"items": items},
                     level=TraceLevel.DEBUG)
+        if dialogue:
+            items = dialogue.separate(items, references)
         if use_batch_references:
             items = _resolve_batch_source_ids(items, units)
         candidates = self.build_candidates(items, units)
@@ -1172,6 +1202,13 @@ class ExtractorImpl(Extractor):
             max_tokens=max_tokens,
         )
 
+    @staticmethod
+    def _batch_dedup_key(
+        candidate: ExtractionCandidate, source: MemoryUnit, normalized: str,
+    ) -> tuple[str, ...]:
+        """普通抽取按来源和归一化正文去重。"""
+        return source.id, normalized
+
     def _build_units(
         self,
         candidates: list[ExtractionCandidate],
@@ -1188,7 +1225,7 @@ class ExtractorImpl(Extractor):
         source_map = {u.id: u for u in source_units}
 
         result = []
-        seen: set[tuple[str, str]] = set()
+        seen: set[tuple[str, ...]] = set()
         for c in candidates:
             source = source_map.get(c.source_unit_id)
             if source is None:
@@ -1204,7 +1241,8 @@ class ExtractorImpl(Extractor):
             statement = c.content.strip()
             if not statement:
                 continue
-            dedup_key = (source.id, " ".join(statement.split()).casefold())
+            normalized = " ".join(statement.split()).casefold()
+            dedup_key = self._batch_dedup_key(c, source, normalized)
             if dedup_key in seen:
                 continue
             seen.add(dedup_key)
@@ -1274,6 +1312,7 @@ class ExtractorImpl(Extractor):
 def _build(config):
     reject_deprecated_llm_attempt_keys(config, "extractor")
     return ExtractorImpl(
+        prompt_registry=PromptRegistry.from_config(config),
         llm=LlmProducer.dep(config, default="echo"),
         min_confidence=config.get("extractor_min_confidence", 0.5),
         max_attempts=config.get("extractor_max_attempts", 3),
