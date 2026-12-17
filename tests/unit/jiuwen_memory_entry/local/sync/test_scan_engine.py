@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-from contextlib import closing
+from contextlib import closing, contextmanager
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
 
 from jiuwen_memory.api import (
+    ConflictError,
     LLMServiceError,
     LLMTimeoutError,
     NotFoundError,
@@ -91,6 +93,93 @@ def test_scan_writes_and_skips_repeat(tmp_path):
     assert state[1] == '["u1"]'
     assert conn.execute("SELECT COUNT(*) FROM sync_output").fetchone()[0] == 1
     ledger.close()
+
+
+def test_source_lock_blocks_another_ledger_from_reading_the_same_history(tmp_path):
+    entered, release = Event(), Event()
+    reads = []
+    completed = []
+    errors = []
+
+    class BlockingReader(Reader):
+        def scan(self, access, *, types, since, limit):
+            reads.append("first")
+            entered.set()
+            assert release.wait(5)
+            return self.result
+
+    grant = new_grant([str(tmp_path)], types={"fact"}, target_space="shared")
+    result = ScanResult(
+        items=[ImportItem(item_id=ItemId("fact", "MEMORY", "a"), text="hello")],
+        complete={RangeKey(str(tmp_path), "fact"): True},
+    )
+    lock = tmp_path / "source-sync" / "same-source.lock"
+    lock.parent.mkdir()
+
+    def sync(ledger_path):
+        with closing(SyncLedger(ledger_path)) as ledger:
+            try:
+                return SyncEngine(API(), ledger).run_scan(
+                    None, _install(), BlockingReader(result), Access(), grant,
+                    source_lock_path=lock,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+                return None
+
+    first = Thread(target=lambda: completed.append(sync(tmp_path / "one.db")))
+    first.start()
+    try:
+        assert entered.wait(5)
+        second = sync(tmp_path / "two.db")
+        assert second is None
+        assert isinstance(errors.pop(), ConflictError)
+        assert reads == ["first"]
+    finally:
+        release.set()
+        first.join(timeout=5)
+    assert not first.is_alive() and errors == []
+    assert reads == ["first"]
+    assert completed[0].added == 1
+
+
+def test_source_lock_io_error_propagates(tmp_path, monkeypatch):
+    def fail_lock(*_args, **_kwargs):
+        raise OSError("source lock directory is not writable")
+
+    monkeypatch.setattr("jiuwen_memory_entry.local.sync.engine.file_lock", fail_lock)
+    grant = new_grant([str(tmp_path)], types={"fact"}, target_space="shared")
+    with closing(SyncLedger(tmp_path / "ledger.db")) as ledger:
+        with pytest.raises(OSError, match="not writable"):
+            SyncEngine(API(), ledger).run_scan(
+                None, _install(), Reader(ScanResult()), Access(), grant,
+                source_lock_path=tmp_path / "source.lock",
+            )
+
+
+def test_install_lock_is_acquired_before_source_lock(tmp_path, monkeypatch):
+    events = []
+
+    @contextmanager
+    def record_lock(path, **_kwargs):
+        label = "source" if path.name == "source.lock" else "install"
+        events.append(f"{label}:enter")
+        try:
+            yield
+        finally:
+            events.append(f"{label}:exit")
+
+    monkeypatch.setattr("jiuwen_memory_entry.local.sync.engine.file_lock", record_lock)
+    grant = new_grant([], types={"fact"}, target_space="shared")
+    with closing(SyncLedger(tmp_path / "ledger.db")) as ledger:
+        SyncEngine(API(), ledger, lock_path=tmp_path / "install.lock").run_scan(
+            None, _install(), Reader(ScanResult()), Access(), grant,
+            source_lock_path=tmp_path / "source.lock",
+        )
+
+    assert events == [
+        "install:enter", "source:enter", "source:exit", "install:exit",
+    ]
 
 
 def test_scan_accepts_a_successful_empty_extraction_without_receipts(tmp_path, monkeypatch):

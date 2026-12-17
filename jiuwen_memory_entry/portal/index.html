@@ -2702,9 +2702,6 @@ function agentImportJobLabel(job) {
 
 function agentCard(client, busy) {
   const name = agentDisplayName(client);
-  const importing = agentImportRows().find(job =>
-    ['queued', 'running'].includes(job.state)
-    && [client.target, client.import_target].includes(job.install_id));
   const card = node('article', undefined, 'agent-card');
   const head = node('div', undefined, 'row');
   const connected = client.status === 'connected';
@@ -2727,7 +2724,9 @@ function agentCard(client, busy) {
   if (client.host === 'workbuddy' && (connected || client.status === 'unverified')) {
     card.append(node('p', msg('agentWorkBuddyAuthorization'), 'agent-note'));
   }
-  if (connected || client.verify_target) {
+  const canImport = agentState.history_import && client.history_importable === true
+    && !!client.import_target;
+  if (connected || client.verify_target || canImport) {
     const actions = node('div', undefined, 'agent-actions');
     if (client.verify_target) {
       const verify = button(msg(checking ? 'agentVerifying' : 'agentVerify'), () => {
@@ -2737,13 +2736,13 @@ function agentCard(client, busy) {
       verify.disabled = busy;
       actions.append(verify);
     }
-    if (connected && agentState.history_import && (client.import_target || client.target)) {
+    if (canImport) {
       const importButton = button(msg('agentImport'),
         () => showAgentImport(client, name), 'agent-btn');
       importButton.disabled = busy;
       actions.append(importButton);
     }
-    if (client.target) {
+    if ((connected || client.verify_target) && client.target) {
       const removing = rowBusy && agentPending.action === 'disconnect';
       const remove = button(msg(removing ? 'agentDisconnecting' : 'agentDisconnect'), () => {
         disconnectTarget = client.target;
@@ -2752,12 +2751,15 @@ function agentCard(client, busy) {
         showDialog('agent-disconnect-dialog');
         $('agent-cancel-disconnect').focus();
       }, 'agent-btn quiet danger');
-      remove.disabled = busy || !!importing;
+      remove.disabled = busy;
       actions.append(remove);
     }
     if (actions.children.length) card.append(actions);
-    if (!client.target) card.append(node('p', msg('agentSharedInstall'), 'agent-note'));
-  } else if (available && client.target) {
+    if (client.verify_target && !client.target) {
+      card.append(node('p', msg('agentSharedInstall'), 'agent-note'));
+    }
+  }
+  if (available && client.target && !client.verify_target) {
     const connecting = rowBusy && agentPending.action === 'connect';
     const label = connecting ? 'agentConnecting'
       : ({disconnected:'agentReconnect', failed:'agentRetryConnect'}[client.status] || 'agentConnect');
@@ -2810,8 +2812,7 @@ function renderAgents() {
   const importTasks = agentImportRows();
   const taskList = $('agent-import-tasks');
   taskList.replaceChildren(...importTasks.map(job => {
-    const sources = clients.filter(client =>
-      client.import_target === job.install_id || client.target === job.install_id);
+    const sources = clients.filter(client => client.import_target === job.install_id);
     const sourceName = sources.length > 1 && sources[0].host === 'dsh'
       ? 'DSH' : sources.length ? agentDisplayName(sources[0]) : '';
     const status = job.state === 'queued'
@@ -2829,7 +2830,6 @@ function renderAgents() {
   const statusTitle = importTasks.length ? msg('agentImportTasks') : '';
   if (statusMessage.textContent !== textOf(statusTitle)) setText(statusMessage, statusTitle);
   grid.replaceChildren(...clients.map(client => agentCard(client, working)));
-  $('agent-confirm-disconnect').disabled = !!agentImportForTarget(disconnectTarget);
   if ($('agent-import-dialog').open) {
     const selection = agentImportSelection;
     const job = agentImportLatest(selection?.target);
@@ -3286,10 +3286,8 @@ function updateAgentImportControls() {
 }
 
 async function showAgentImport(client, name) {
-  // Ask from the selected installation even if the saved scan names an older owner.
-  const origin = client.target || client.import_target;
-  const selection = {origin, target: origin, host: client.host, options: null, inputs: [],
-    plan: null, job: null, sending: false, retryUnavailable: false, busyNotice: false};
+  const selection = {target: client.import_target, host: client.host, options: null, inputs: [],
+    plan: null, job: null, sending: false, retryUnavailable: false};
   agentImportSelection = selection;
   setText($('agent-import-title'), msg('agentImportTitle', name));
   setText($('agent-import-error'), '');
@@ -3312,9 +3310,8 @@ async function loadAgentImportOptions(selection, selected) {
   showImportEgress([]);
   updateAgentImportControls();
   try {
-    const data = await request('agent_import', {action: 'options', install_id: selection.origin});
+    const data = await request('agent_import', {action: 'options', source_key: selection.target});
     if (agentImportSelection !== selection) return;
-    selection.target = data.import_target || selection.origin;
     selection.options = data;
     if (data.roots.length) {
       if (selection.host === 'dsh') {
@@ -3369,7 +3366,7 @@ async function runAgentImport(reextract = null) {
     if (!plan) {
       const rootIds = selection.rootInputs.filter(input => input.checked).map(input => input.value);
       const result = await request('agent_import', {
-        action: 'preview', install_id: selection.target, source_id: selection.options.source_id,
+        action: 'preview', source_key: selection.target, source_id: selection.options.source_id,
         ...(!retry && selection.rootInputs.length ? {root_ids: rootIds} : {}),
         ...(retry ? {retry_job_id: selection.job.job_id} : reextract ? {reextract} : {types: selected}),
       });
@@ -3403,7 +3400,7 @@ async function runAgentImport(reextract = null) {
       renderAgents();
     }
     const {job} = await request('agent_import', {
-      action: 'apply', install_id: selection.target, plan_id: plan,
+      action: 'apply', source_key: selection.target, plan_id: plan,
     });
     selection.plan = null;
     selection.preview = null;
@@ -3465,7 +3462,6 @@ for (const id of ['agent-cancel-disconnect', 'close-agent-disconnect']) {
   $(id).onclick = () => $('agent-disconnect-dialog').close();
 }
 $('agent-confirm-disconnect').onclick = () => {
-  if (agentImportForTarget(disconnectTarget)) return;
   $('agent-disconnect-dialog').close();
   return loadAgents('disconnect', disconnectTarget, false, disconnectRow);
 };

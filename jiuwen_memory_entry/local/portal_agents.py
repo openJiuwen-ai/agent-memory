@@ -323,11 +323,9 @@ def run_action(
             value = operator_homes.get(name)
             if isinstance(value, str) and Path(value).is_absolute():
                 os.environ[name] = value
-        install = _load_install(home, target)
-        if install is None or install.state != STATE_CONNECTED:
-            return {"roots": [], "types": []}
         report = probe_all(replace(grant, allowed=True))
-        return asdict(import_sources(install, report, max_entries=grant.max_entries))
+        source = import_sources(target, report, max_entries=grant.max_entries)
+        return asdict(source) if source is not None else {}
     if action in {"disconnect", "verify"}:
         return _manage_install(home, action, target, http)
     if action == "enable":
@@ -389,13 +387,13 @@ def run_action(
 class PortalAgentConnections:
     def __init__(
         self, home: MemoryHome, authorize, *,
-        operator_homes=False, http: HttpAgentTarget | None = None, check_disconnect=None,
+        operator_homes=False, http: HttpAgentTarget | None = None, before_disconnect=None,
     ):
         self.home = home
         self.authorize = authorize
         self.operator_homes = operator_homes
         self.http = http
-        self._check_disconnect = check_disconnect
+        self._before_disconnect = before_disconnect
         self._lock = threading.Lock()
         self._policy_lock = threading.Lock()
         self._busy = False
@@ -479,7 +477,15 @@ class PortalAgentConnections:
         ]
         try:
             # A file avoids waiting on a hung child's inherited output pipe after timeout.
-            with tempfile.TemporaryFile() as output_file, tempfile.TemporaryFile() as errors:
+            disconnect_gate = (
+                self._before_disconnect(target)
+                if action == "disconnect" and self._before_disconnect else nullcontext()
+            )
+            with (
+                disconnect_gate,
+                tempfile.TemporaryFile() as output_file,
+                tempfile.TemporaryFile() as errors,
+            ):
                 try:
                     subprocess.run(
                         [
@@ -532,8 +538,6 @@ class PortalAgentConnections:
             raise PermissionDeniedError(message="local operator access required")
         if action == "status":
             return self._status()
-        if action == "disconnect" and self._check_disconnect is not None:
-            self._check_disconnect(target)
         if self.http and payload.get("initialize"):
             raise ValidationError("this HTTP instance is already running")
         # Keep policy changes ordered while allowing status polling during local I/O.

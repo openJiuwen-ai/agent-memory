@@ -183,6 +183,32 @@ def test_swarm_cli_defaults_to_plugin_controlled_capture(home, monkeypatch):
     assert "capture" not in json.loads(record.read_text(encoding="utf-8"))
 
 
+def test_connect_skips_status_from_old_runtime_when_reload_is_deferred(home, monkeypatch):
+    monkeypatch.setattr(install_module, "step_reload", lambda *_args: True)
+
+    def fail_status(*_args):
+        raise AssertionError("old runtime status must not be checked")
+
+    monkeypatch.setattr(install_module, "step_status", fail_status)
+
+    result = connect(home, "codex", hooks=False)
+
+    assert result.state == "complete"
+
+
+def test_connect_stops_before_host_write_when_service_instance_changes(home, monkeypatch):
+    def fail_reload(*_args):
+        raise ValidationError("service instance changed during connect")
+
+    monkeypatch.setattr(install_module, "step_reload", fail_reload)
+
+    result = connect(home, "codex", hooks=False)
+
+    assert result.state == "incomplete"
+    assert result.message == "service instance changed during connect"
+    assert not (Path(os.environ["JIUWEN_CODEX_HOME"]) / "config.toml").exists()
+
+
 def test_new_host_selects_capture_and_install_identity_through_registry(home, monkeypatch):
     host = "registered-host"
     monkeypatch.setitem(HOSTS, host, replace(

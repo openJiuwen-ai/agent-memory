@@ -301,7 +301,6 @@ class HttpServer(Server):
                 )
                 connections = PortalAgentConnections(
                     home, self._authorize_http_agents, http=target,
-                    check_disconnect=imports.check_disconnect,
                 )
                 self.agent_connections, self.agent_imports = connections, imports
                 connections.start_scan_schedule()
@@ -816,19 +815,15 @@ class HttpServer(Server):
                                 if binding is not None and body["availability"] == "ready":
                                     imports, _, _ = binding
                                     body["history_import"] = True
-                                    import_ids = []
-                                    for client in body["clients"]:
-                                        if client["status"] != "connected":
-                                            continue
-                                        # A live DSH import can differ from the saved scan.
-                                        if client["target"]:
-                                            import_ids.append(client["target"])
-                                        if client.get("import_target"):
-                                            import_ids.append(client["import_target"])
+                                    source_keys = [
+                                        client["import_target"]
+                                        for client in body["clients"]
+                                        if client.get("import_target")
+                                    ]
                                     (
                                         body["import_jobs"],
                                         body["import_tasks"],
-                                    ) = imports.job_snapshot(import_ids)
+                                    ) = imports.job_snapshot(source_keys)
                         elif verb == _PROFILE_PREFETCH_VERB:
                             if payload != {}:
                                 raise ValidationError("profile prefetch requires an empty object")

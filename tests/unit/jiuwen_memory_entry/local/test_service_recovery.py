@@ -65,3 +65,14 @@ def test_valid_portal_session_prevents_idle_exit(tmp_path, monkeypatch):
         assert service._should_exit_idle()
     finally:
         sessions.close()
+
+
+def test_pending_reload_prevents_idle_exit(tmp_path, monkeypatch):
+    service = LocalService(MemoryHome(tmp_path / "home"))
+    monkeypatch.setattr(service, "_clock", lambda: 700.0)
+    monkeypatch.setattr(service, "_idle_since", 0.0)
+    assert service._should_exit_idle()
+
+    service._portal_import_activity.reload_pending = True
+
+    assert not service._should_exit_idle()

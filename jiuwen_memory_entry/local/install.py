@@ -784,14 +784,15 @@ def _library(home: MemoryHome) -> list[tuple[Installation, str]]:
     return result
 
 
-def step_reload(home: MemoryHome, install: Installation, token: str, discovery) -> None:
+def step_reload(home: MemoryHome, install: Installation, token: str, discovery) -> bool:
     """Step 4: let the running service load the new connection.
 
     ``/local/reload`` answers with ``target_generation`` and we poll until the
     service reports a completed ``reload_generation`` at least that high. This
     closes the window where a status read still sees ``reloading=False`` before
     the serve loop flips it. An older service that omits ``reload_generation``
-    falls back to the previous ``reloading`` flag check.
+    falls back to the previous ``reloading`` flag check. Return whether the
+    service deferred reload until its import queue is empty.
     """
     body = ServiceClient(discovery, token).reload()
     target = body.get("target_generation") if isinstance(body, dict) else None
@@ -802,14 +803,22 @@ def step_reload(home: MemoryHome, install: Installation, token: str, discovery) 
         except Exception:
             time.sleep(0.2)
             continue
+        _check_status_instance(status, discovery)
+        if status.get("reload_deferred"):
+            return True
         generation = status.get("reload_generation")
         if target is not None and isinstance(generation, int):
             if generation >= target:
-                return
+                return False
         elif not status.get("reloading"):
-            return
+            return False
         time.sleep(0.2)
     raise ValidationError("service did not finish loading the new connection")
+
+
+def _check_status_instance(status: dict, discovery) -> None:
+    if status.get("instance_nonce") != discovery.instance_nonce:
+        raise ValidationError("service instance changed during connect")
 
 
 def _egress_rows(home: MemoryHome, install: Installation, token: str, discovery) -> list[dict]:
@@ -845,8 +854,7 @@ def step_status(home: MemoryHome, install: Installation, token: str, discovery) 
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.2)
-    if status.get("instance_nonce") != discovery.instance_nonce:
-        raise ValidationError("service instance changed during connect")
+    _check_status_instance(status, discovery)
     return status
 
 
@@ -1235,8 +1243,8 @@ def connect(
         )
         step_connector(home, install)
         _ensure_space(home, install, token, discovery)
-        step_reload(home, install, token, discovery)
-        status = step_status(home, install, token, discovery)
+        reload_deferred = step_reload(home, install, token, discovery)
+        status = {} if reload_deferred else step_status(home, install, token, discovery)
         if write_host_config:
             with host_config_lock() if host_config_lock is not None else nullcontext():
                 host_written = (

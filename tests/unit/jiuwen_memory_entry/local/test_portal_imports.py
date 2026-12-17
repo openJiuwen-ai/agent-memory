@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -21,7 +22,6 @@ import pytest
 from jiuwen_memory.api import (
     ConflictError,
     LocalTokenStore,
-    NotFoundError,
     PermissionDeniedError,
     Role,
     Scope,
@@ -43,11 +43,12 @@ from jiuwen_memory_entry.local.install import (
     disconnect,
 )
 from jiuwen_memory_entry.local.locks import file_lock, private_directory
-from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, run_action
+from jiuwen_memory_entry.local.portal_agents import run_action
 from jiuwen_memory_entry.local.portal_catalog import (
-    ImportSources,
+    ImportSource,
     client_cards,
     import_sources,
+    import_target,
     scan_snapshot,
 )
 from jiuwen_memory_entry.local.portal_imports import (
@@ -56,7 +57,7 @@ from jiuwen_memory_entry.local.portal_imports import (
     _ImportTask,
 )
 from jiuwen_memory_entry.local.scan import HOST_HOME_VARIABLES, ProbeResult, ScanReport
-from jiuwen_memory_entry.local.service import _LocalAgentImportTarget
+from jiuwen_memory_entry.local.service import LocalService, _LocalAgentImportTarget
 from jiuwen_memory_entry.local.sync.ledger import OutputRow, SourceRow, SyncLedger
 from jiuwen_memory_entry.local.sync.model import SyncReport
 from jiuwen_memory_entry.local.sync.plan import PlanChanged
@@ -76,6 +77,7 @@ class ImportScenario:
             "codex-import", "codex", "connector", self.target.owner, "default",
             state=STATE_CONNECTED, instance=InstanceRef("codex", self.root),
         )
+        self.source_key = import_target(self.install.instance)
         self.settings = {"llm": {"default": {"target": "openai", "params": {
             "llm_base_url": "https://model.example/v1",
         }}}}
@@ -84,6 +86,11 @@ class ImportScenario:
         self.saved_grants = []
         self.grants = {}
         self.installs = {}
+        self.sources = {
+            self.source_key: ImportSource(
+                self.source_key, self.install.host, (self.root,), ("fact", "session_turn"),
+            ),
+        }
         self.scans = []
         self.workers = []
         self.engine_options = {}
@@ -92,13 +99,9 @@ class ImportScenario:
         self.target.prepare_home(self.home)
         self.register_token(self.install.install_id)
         monkeypatch.setattr(
-            "jiuwen_memory_entry.local.portal_imports._load_install",
-            self.load_install,
-        )
-        monkeypatch.setattr(
             HttpAgentTarget,
             "source_roots",
-            lambda *_args: ImportSources((self.root,), ("fact", "session_turn")),
+            lambda _target, _home, key: self.sources.get(key),
         )
         monkeypatch.setattr(PortalAgentImports, "_load_grant", self.load_grant)
         monkeypatch.setattr(PortalAgentImports, "_save_grant", self.save_grant)
@@ -120,10 +123,12 @@ class ImportScenario:
         with closing(LocalTokenStore(str(self.home.root / "agent-tokens.db"))) as store:
             store.revoke(install_id)
 
-    def load_install(self, _home, install_id):
-        if install_id == self.install.install_id:
-            return self.install
-        return self.installs.get(install_id)
+    def add_source(self, label: str, host: str = "hermes") -> str:
+        key = hashlib.sha256(label.encode()).hexdigest()
+        self.sources[key] = ImportSource(
+            key, host, (f"{self.root}/{label}",), ("fact", "session_turn"),
+        )
+        return key
 
     def load_grant(self, install_id):
         return self.grants.get(install_id)
@@ -141,9 +146,13 @@ class ImportScenario:
         self.engine_options = _options
         return SimpleNamespace(run_scan=partial(self.scan, retry_writes=retry_writes))
 
-    def scan(self, _security, _install, _reader, _access, grant, *, dry_run, plan, retry_writes):
+    def scan(
+        self, _security, _install, _reader, _access, grant, *, dry_run, plan, retry_writes,
+        source_lock_path,
+    ):
         if not dry_run:
             assert plan is not None
+            self.engine_options["source_lock_path"] = source_lock_path
             if self.apply_error is not None:
                 raise self.apply_error
             return self.apply_report
@@ -169,13 +178,15 @@ class ImportScenario:
         finally:
             imports.close()
 
-    def request(self, endpoint, action, *, install_id=None, **fields):
+    def request(self, endpoint, action, *, source_key=None, **fields):
         return endpoint.request({
-            "action": action, "install_id": install_id or self.install.install_id, **fields,
+            "action": action, "source_key": source_key or self.source_key, **fields,
         }, None, None)
 
     def preview(self, endpoint, **fields):
-        options = self.request(endpoint, "options", install_id=fields.get("install_id"))
+        options = self.request(
+            endpoint, "options", source_key=fields.get("source_key"),
+        )
         return self.request(endpoint, "preview", source_id=options["source_id"], **fields)
 
 
@@ -201,7 +212,8 @@ def workbuddy_sources(scenario, tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         HttpAgentTarget, "source_roots",
-        lambda *_: ImportSources(
+        lambda *_: ImportSource(
+            scenario.source_key, "workbuddy",
             (str(root), str(extra)), ("fact", "daily_log"),
             workbuddy_projects=workbuddy_import_projects(root, 10),
         ),
@@ -282,7 +294,8 @@ def test_workbuddy_discovery_only_offers_direct_or_configured_workspaces(tmp_pat
 
 def test_queued_import_allows_preview_but_rejects_same_install_duplicate(scenario):
     target = replace(scenario.target, target_install_id="jiuwenswarm-target")
-    with scenario.endpoint(target=target) as imports:
+    activity = PortalImportActivity()
+    with scenario.endpoint(target=target, activity=activity) as imports:
         first = scenario.preview(imports, types=["fact"])
         job = scenario.request(imports, "apply", plan_id=first["plan_id"])["job"]
         assert job["state"] == "queued"
@@ -292,18 +305,23 @@ def test_queued_import_allows_preview_but_rejects_same_install_duplicate(scenari
             scenario.request(imports, "apply", plan_id=second["plan_id"])
         status, body, _ = error_response(caught.value)
         assert (status, body["error"]) == (409, "AgentImportBusyError")
-        with pytest.raises(AgentImportBusyError):
-            imports.check_disconnect(scenario.install.install_id)
-        with pytest.raises(AgentImportBusyError):
-            imports.check_disconnect("jiuwenswarm-target")
-        imports.check_disconnect("another-install")
-        connections = PortalAgentConnections(
-            scenario.home, lambda *_: True, http=scenario.target,
-            check_disconnect=imports.check_disconnect,
-        )
-        payload = {"action": "disconnect", "target": scenario.install.install_id}
-        with pytest.raises(AgentImportBusyError):
-            connections.request(payload, None)
+        with activity.before_disconnect(scenario.install.install_id):
+            assert scenario.request(imports, "status")["job"]["state"] == "queued"
+
+        disconnected = Event()
+
+        def disconnect_target():
+            with activity.before_disconnect("jiuwenswarm-target"):
+                disconnected.set()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(disconnect_target)
+            try:
+                assert not disconnected.wait(0.05)
+            finally:
+                scenario.workers.pop()()
+            task.result(timeout=5)
+        assert disconnected.is_set()
 
 
 def test_shared_import_activity_queues_a_second_target_manager(scenario):
@@ -323,8 +341,6 @@ def test_shared_import_activity_queues_a_second_target_manager(scenario):
 
         assert second_job["state"] == "queued"
         assert scenario.request(second, "status")["job"]["queue_position"] == 1
-        with pytest.raises(AgentImportBusyError):
-            second.check_disconnect(scenario.install.install_id)
 
 
 def test_shared_activity_keeps_same_scope_job_queued(scenario):
@@ -336,7 +352,7 @@ def test_shared_activity_keeps_same_scope_job_queued(scenario):
         preview = scenario.preview(first, types=["fact"])
         scenario.request(first, "apply", plan_id=preview["plan_id"])
 
-        job = second.latest_jobs([scenario.install.install_id])[scenario.install.install_id]
+        job = second.latest_jobs([scenario.source_key])[scenario.source_key]
         assert job["state"] == "queued"
 
 
@@ -386,21 +402,16 @@ def test_same_scope_installations_use_distinct_job_partitions(scenario):
         preview = scenario.preview(first, types=["fact"])
         scenario.request(first, "apply", plan_id=preview["plan_id"])
 
-        assert first.latest_jobs([scenario.install.install_id])[scenario.install.install_id][
+        assert first.latest_jobs([scenario.source_key])[scenario.source_key][
             "state"
         ] == "queued"
-        assert second.latest_jobs([scenario.install.install_id]) == {}
-        assert second.recent_jobs([scenario.install.install_id]) == []
+        assert second.latest_jobs([scenario.source_key]) == {}
+        assert second.recent_jobs([scenario.source_key]) == []
 
 
 def test_shared_activity_runs_queued_imports_in_order(scenario, monkeypatch):
     activity = PortalImportActivity()
-    queued = []
-    for install_id in ("hermes-first", "hermes-second"):
-        installed = replace(scenario.install, install_id=install_id, host="hermes")
-        scenario.installs[installed.install_id] = installed
-        scenario.register_token(installed.install_id)
-        queued.append(installed)
+    queued = [scenario.add_source("hermes-first"), scenario.add_source("hermes-second")]
     entered = Event()
     release = Event()
     order = []
@@ -424,31 +435,28 @@ def test_shared_activity_runs_queued_imports_in_order(scenario, monkeypatch):
         worker = pool.submit(scenario.workers.pop(0))
         assert entered.wait(5)
         jobs = []
-        for position, installed in enumerate(queued, 2):
-            preview = scenario.preview(imports, install_id=installed.install_id, types=["fact"])
+        for position, source_key in enumerate(queued, 2):
+            preview = scenario.preview(imports, source_key=source_key, types=["fact"])
             job = scenario.request(
-                imports, "apply", install_id=installed.install_id, plan_id=preview["plan_id"],
+                imports, "apply", source_key=source_key, plan_id=preview["plan_id"],
             )["job"]
             assert (job["state"], job["queue_position"]) == ("queued", position)
             jobs.append(job)
             time.sleep(0.01)
-        latest, tasks = imports.job_snapshot(
-            [scenario.install.install_id, *(item.install_id for item in queued)],
-            limit=1,
-        )
+        latest, tasks = imports.job_snapshot([scenario.source_key, *queued], limit=1)
         assert [
             (item["state"], item["install_id"], item["queue_position"]) for item in tasks[:3]
         ] == [
-            ("running", scenario.install.install_id, 1),
-            ("queued", queued[0].install_id, 2),
-            ("queued", queued[1].install_id, 3),
+            ("running", scenario.source_key, 1),
+            ("queued", queued[0], 2),
+            ("queued", queued[1], 3),
         ]
         assert {
-            install_id: job["state"] for install_id, job in latest.items()
+            source_key: job["state"] for source_key, job in latest.items()
         } == {
-            scenario.install.install_id: "running",
-            queued[0].install_id: "queued",
-            queued[1].install_id: "queued",
+            scenario.source_key: "running",
+            queued[0]: "queued",
+            queued[1]: "queued",
         }
         release.set()
         worker.result(timeout=5)
@@ -456,19 +464,17 @@ def test_shared_activity_runs_queued_imports_in_order(scenario, monkeypatch):
         first_job = scenario.request(imports, "status", job_id=first_job["job_id"])["job"]
         queued_jobs = [
             scenario.request(
-                imports, "status", install_id=installed.install_id, job_id=job["job_id"],
+                imports, "status", source_key=source_key, job_id=job["job_id"],
             )["job"]
-            for installed, job in zip(queued, jobs, strict=True)
+            for source_key, job in zip(queued, jobs, strict=True)
         ]
         assert [first_job["state"], *(job["state"] for job in queued_jobs)] == ["complete"] * 3
-        assert order == [scenario.install.install_id, *(item.install_id for item in queued)]
+        assert order == [scenario.source_key, *queued]
 
 
-def test_reload_close_waits_for_running_import_and_interrupts_queued(scenario, monkeypatch):
+def test_close_waits_for_running_import_and_interrupts_queued(scenario, monkeypatch):
     activity = PortalImportActivity()
-    queued = replace(scenario.install, install_id="hermes-wait", host="hermes")
-    scenario.installs[queued.install_id] = queued
-    scenario.register_token(queued.install_id)
+    queued = scenario.add_source("hermes-wait")
     entered = Event()
     release = Event()
     scan = scenario.scan
@@ -489,16 +495,16 @@ def test_reload_close_waits_for_running_import_and_interrupts_queued(scenario, m
         worker = pool.submit(scenario.workers.pop(0))
         assert entered.wait(5)
 
-        other = scenario.preview(imports, install_id=queued.install_id, types=["fact"])
+        other = scenario.preview(imports, source_key=queued, types=["fact"])
         pending = scenario.request(
-            imports, "apply", install_id=queued.install_id, plan_id=other["plan_id"],
+            imports, "apply", source_key=queued, plan_id=other["plan_id"],
         )["job"]
         close_future = pool.submit(imports.close)
 
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             pending = scenario.request(
-                imports, "status", install_id=queued.install_id, job_id=pending["job_id"],
+                imports, "status", source_key=queued, job_id=pending["job_id"],
             )["job"]
             if pending["state"] == "interrupted":
                 break
@@ -514,11 +520,9 @@ def test_reload_close_waits_for_running_import_and_interrupts_queued(scenario, m
         }
 
 
-def test_reload_stops_all_targets_before_waiting(scenario, monkeypatch):
+def test_close_stops_all_targets_before_waiting(scenario, monkeypatch):
     activity = PortalImportActivity()
-    queued = replace(scenario.install, install_id="hermes-other", host="hermes")
-    scenario.installs[queued.install_id] = queued
-    scenario.register_token(queued.install_id)
+    queued = scenario.add_source("hermes-other")
     other_target = replace(
         scenario.target,
         write_scope=Scope(org="local", space="other-target", user="owner", agent="main"),
@@ -547,9 +551,9 @@ def test_reload_stops_all_targets_before_waiting(scenario, monkeypatch):
         worker = pool.submit(scenario.workers.pop(0))
         assert entered.wait(5)
 
-        other = scenario.preview(second, install_id=queued.install_id, types=["fact"])
+        other = scenario.preview(second, source_key=queued, types=["fact"])
         pending = scenario.request(
-            second, "apply", install_id=queued.install_id, plan_id=other["plan_id"],
+            second, "apply", source_key=queued, plan_id=other["plan_id"],
         )["job"]
         prepared = activity.prepare_close((first, second))
         close_future = pool.submit(activity.finish_close, prepared)
@@ -557,7 +561,7 @@ def test_reload_stops_all_targets_before_waiting(scenario, monkeypatch):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             pending = scenario.request(
-                second, "status", install_id=queued.install_id, job_id=pending["job_id"],
+                second, "status", source_key=queued, job_id=pending["job_id"],
             )["job"]
             if pending["state"] == "interrupted":
                 break
@@ -568,7 +572,7 @@ def test_reload_stops_all_targets_before_waiting(scenario, monkeypatch):
         release.set()
         worker.result(timeout=5)
         close_future.result(timeout=5)
-        assert started == [scenario.install.install_id]
+        assert started == [scenario.source_key]
 
 
 def test_failed_import_task_does_not_stop_queue():
@@ -621,14 +625,13 @@ def test_manager_restart_interrupts_queued_import_without_running_it(scenario):
 
 
 @pytest.mark.parametrize("change,expected", [
-    ("revoke", "interrupted"),
+    ("authorize", "interrupted"),
     ("egress", "changed"),
 ])
 def test_queued_import_rechecks_when_turn_arrives(scenario, monkeypatch, change, expected):
     activity = PortalImportActivity()
-    second = replace(scenario.install, install_id="hermes-import", host="hermes")
-    scenario.installs[second.install_id] = second
-    scenario.register_token(second.install_id)
+    second = scenario.add_source("hermes-import")
+    target_active = True
     entered = Event()
     release = Event()
     scan = scenario.scan
@@ -639,8 +642,11 @@ def test_queued_import_rechecks_when_turn_arrives(scenario, monkeypatch, change,
             assert release.wait(10)
         return scan(*args, **kwargs)
 
+    def authorize(_security, operation):
+        return operation == "read" or target_active
+
     with (
-        scenario.endpoint(activity=activity) as imports,
+        scenario.endpoint(activity=activity, authorize=authorize) as imports,
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         first = scenario.preview(imports, types=["fact"])
@@ -649,13 +655,13 @@ def test_queued_import_rechecks_when_turn_arrives(scenario, monkeypatch, change,
         worker = pool.submit(scenario.workers.pop(0))
         assert entered.wait(5)
         second_preview = scenario.preview(
-            imports, install_id=second.install_id, types=["fact"],
+            imports, source_key=second, types=["fact"],
         )
         second_job = scenario.request(
-            imports, "apply", install_id=second.install_id, plan_id=second_preview["plan_id"],
+            imports, "apply", source_key=second, plan_id=second_preview["plan_id"],
         )["job"]
-        if change == "revoke":
-            scenario.revoke_token(second.install_id)
+        if change == "authorize":
+            target_active = False
         else:
             scenario.settings["llm"]["default"]["params"]["llm_base_url"] = (
                 "https://changed.example/v1"
@@ -664,7 +670,7 @@ def test_queued_import_rechecks_when_turn_arrives(scenario, monkeypatch, change,
         worker.result(timeout=5)
 
         job = scenario.request(
-            imports, "status", install_id=second.install_id, job_id=second_job["job_id"],
+            imports, "status", source_key=second, job_id=second_job["job_id"],
         )["job"]
         assert job["state"] == expected
 
@@ -686,8 +692,12 @@ def test_import_holds_source_and_target_sync_locks(scenario, monkeypatch):
 
     assert locked == ["jiuwenswarm-target"]
     assert scenario.engine_options["lock_path"] == (
-        scenario.home.installs_dir / scenario.install.install_id / "sync.lock"
+        scenario.ledger_path.parent / f"{scenario.source_key}.lock"
     )
+    cli_path = LocalService.sync_source_lock_path(
+        SimpleNamespace(home=scenario.home), scenario.install,
+    )
+    assert scenario.engine_options["source_lock_path"] == cli_path
 
 
 def test_disconnect_obeys_the_import_lock(tmp_path):
@@ -715,37 +725,13 @@ def test_import_storage_uses_a_dedicated_private_directory(scenario):
         assert mode & 0o077 == 0
 
 
-def test_import_grant_rechecks_source_installation(scenario, monkeypatch):
-    checks = 0
-
-    def installation_active(_target, _home, _install_id):
-        nonlocal checks
-        checks += 1
-        return True
-
-    monkeypatch.setattr(HttpAgentTarget, "installation_active", installation_active)
-
-    with scenario.endpoint() as imports:
-        scenario.preview(imports, types=["fact"])
-        grant_check = scenario.engine_options["grant_check"]
-        checks = 0
-        assert grant_check(object())
-        assert grant_check(object())
-
-    assert checks == 2
-
-
-def test_import_grant_rejects_an_inactive_source(scenario, monkeypatch):
+def test_import_checks_target_authorization_independently_of_source_token(scenario):
     active = True
-
-    def installation_active(_target, _home, _install_id):
-        return active
-
-    monkeypatch.setattr(HttpAgentTarget, "installation_active", installation_active)
-
-    with scenario.endpoint() as imports:
+    with scenario.endpoint(authorize=lambda *_: active) as imports:
         scenario.preview(imports, types=["fact"])
         grant_check = scenario.engine_options["grant_check"]
+        scenario.revoke_token(scenario.install.install_id)
+        assert grant_check(object())
         active = False
         assert not grant_check(object())
 
@@ -773,14 +759,11 @@ def test_local_target_revalidates_binding_on_each_check(tmp_path, invalidate):
     target = _write_registered_install(
         home, "jiuwenswarm-target", Scope(org="local", user="owner"), token_db,
     )
-    source = _write_registered_install(
-        home, "codex-source", Scope(org="local", user="source"), token_db,
-    )
     validator = _LocalAgentImportTarget(
         replace(target.actor, space=target.project), str(token_db), target.install_id,
     )
 
-    assert validator.installation_active(home, source.install_id)
+    assert validator.installation_active(home)
     if invalidate == "revoke":
         with closing(LocalTokenStore(str(token_db))) as store:
             store.revoke(target.install_id)
@@ -788,10 +771,10 @@ def test_local_target_revalidates_binding_on_each_check(tmp_path, invalidate):
         _write_record(home, replace(target, state=STATE_DISCONNECTED))
     else:
         _write_record(home, replace(target, project="changed"))
-    assert not validator.installation_active(home, source.install_id)
+    assert not validator.installation_active(home)
 
 
-def test_local_import_uses_saved_operator_homes_and_live_dsh_tokens(tmp_path, monkeypatch):
+def test_local_import_uses_saved_operator_homes_for_stable_sources(tmp_path, monkeypatch):
     home = MemoryHome(tmp_path / "service")
     home.data_dir.mkdir(parents=True)
     token_db = home.data_dir / "tokens.db"
@@ -816,11 +799,15 @@ def test_local_import_uses_saved_operator_homes_and_live_dsh_tokens(tmp_path, mo
             mcp_check="verified", created_at=order,
         ))
 
-    def probe(memory, install):
+    codex_key = import_target(InstanceRef("codex", str(codex)))
+    dsh_key = import_target(InstanceRef("dsh", str(dsh), profile="web"))
+
+    def probe(memory, source_key):
         # Run the real worker in process with the resident's stale environment.
         stale = {name: str(tmp_path / "stale" / name) for name in HOST_HOME_VARIABLES}
         with patch.dict(os.environ, stale):
-            return ImportSources(**run_action(memory, "sources", install.install_id))
+            result = run_action(memory, "sources", source_key)
+            return ImportSource(**result) if result else None
 
     monkeypatch.setattr(_LocalAgentImportTarget, "source_roots", staticmethod(probe))
     local = _LocalAgentImportTarget(
@@ -829,29 +816,22 @@ def test_local_import_uses_saved_operator_homes_and_live_dsh_tokens(tmp_path, mo
     imports = PortalAgentImports(home, local, None, lambda _, op: op == "read")
 
     def options(key):
-        return imports.request({"action": "options", "install_id": key}, None, None)
+        return imports.request({"action": "options", "source_key": key}, None, None)
 
     with closing(imports):
-        facts = options(target.install_id)
+        facts = options(codex_key)
         assert facts["roots"] == [str(codex)] and "fact" in facts["types"]
-        shared = options("desktop")
-        assert shared["import_target"] == "web"
-        assert shared == options("web")
+        shared = options(dsh_key)
         assert shared["roots"] == [str(dsh)] and shared["types"] == ["session_turn"]
 
         with closing(LocalTokenStore(str(token_db))) as store:
             store.revoke("web")
-        current = options("desktop")
-        assert current["import_target"] == "desktop"
-        assert current["roots"] == [str(dsh)] and current["types"] == ["session_turn"]
-        assert current["source_id"] != shared["source_id"]
-        with pytest.raises(NotFoundError):
-            options("web")
+        assert options(dsh_key) == shared
 
 
 def test_import_rejects_wrong_scope_and_unauthorized_operation(scenario):
     with scenario.endpoint(authorize=lambda _security, operation: operation == "read") as imports:
-        payload = {"action": "options", "install_id": scenario.install.install_id}
+        payload = {"action": "options", "source_key": scenario.source_key}
         with pytest.raises(PermissionDeniedError, match="different memory scope"):
             imports.request(payload, None, Scope(org="local", user="other"))
         assert scenario.request(imports, "options")["source_id"]
@@ -860,118 +840,7 @@ def test_import_rejects_wrong_scope_and_unauthorized_operation(scenario):
     assert not scenario.scans and not scenario.saved_grants
 
 
-def test_dsh_web_uses_one_import_target_per_home(scenario, monkeypatch):
-    root = scenario.root
-    scenario.install = replace(
-        scenario.install, host="dsh", instance=InstanceRef("dsh", root, profile="web"),
-        mcp_check="verified",
-    )
-    desktop = replace(
-        scenario.install, install_id="desktop",
-        instance=InstanceRef("dsh", root, profile="desktop"),
-    )
-    installs = [scenario.install]
-    owner = ProbeResult(
-        "dsh", {"config_root": root, "profile": "desktop"},
-        (), (root,), ("session_turn",), "found",
-    )
-    web = replace(owner, instance={"config_root": root, "profile": "web"},
-                  memory_roots=(), importable=())
-    report = ScanReport([owner, web], [], [])
-    monkeypatch.setattr("jiuwen_memory_entry.local.portal_catalog._installs", lambda _: installs)
-    monkeypatch.setattr(
-        HttpAgentTarget, "source_roots",
-        staticmethod(lambda home, install: import_sources(install, report)),
-    )
-    with scenario.endpoint() as imports:
-        preview = scenario.preview(imports, types=["session_turn"])
-        assert scenario.scans[-1][0].roots == (root,)
-        installs.append(desktop)
-        cards = client_cards(scan_snapshot(report), installs)
-        web_card = next(c for c in cards if c["variant"] == "web")
-        assert web_card["import_target"] == desktop.install_id
-        assert web_card["target"] == web_card["verify_target"] == scenario.install.install_id
-        restored = next(c for c in client_cards({}, installs) if c["variant"] == "web")
-        assert restored["import_target"] == desktop.install_id
-        assert scenario.request(imports, "options")["import_target"] == scenario.install.install_id
-        scenario.register_token(desktop.install_id)
-        with pytest.raises(ConflictError, match="source changed"):
-            scenario.request(imports, "apply", plan_id=preview["plan_id"])
-        assert not scenario.saved_grants and not scenario.workers
-
-        installs[1] = replace(desktop, mcp_check="mcp_config_changed")
-        assert scenario.request(imports, "options")["types"] == ["session_turn"]
-        installs.pop()
-        report.results.remove(web)
-        assert scenario.request(imports, "options")["roots"] == []
-        other = replace(
-            owner, instance={"config_root": "other", "profile": "desktop"},
-            memory_roots=("other",),
-        )
-        report.results[:] = [web, other]
-        assert scenario.request(imports, "options")["types"] == []
-
-
-def test_dsh_import_normalizes_probe_roots_before_comparison(monkeypatch, tmp_path):
-    from jiuwen_memory_entry.local.hosts.dsh import canonical_config_root
-
-    root = tmp_path / "dsh"
-    root.mkdir()
-    root_key = canonical_config_root(str(root))
-    alias = str(root / "missing" / "..")
-    desktop = Installation(
-        "desktop",
-        "dsh",
-        "desktop",
-        Scope(org="local", user="desktop"),
-        "default",
-        state=STATE_CONNECTED,
-        mcp_check="verified",
-        created_at=1,
-        instance=InstanceRef("dsh", root_key, profile="desktop"),
-    )
-    web = replace(
-        desktop,
-        install_id="web",
-        connector_id="web",
-        created_at=2,
-        instance=InstanceRef("dsh", root_key, profile="web"),
-    )
-    monkeypatch.setattr(
-        "jiuwen_memory_entry.local.portal_catalog._installs",
-        lambda _home: [desktop, web],
-    )
-    probes = [
-        ProbeResult(
-            "dsh",
-            {"config_root": alias, "profile": "desktop"},
-            (),
-            (alias,),
-            ("session_turn",),
-            "found",
-        ),
-        ProbeResult(
-            "dsh",
-            {"config_root": root_key, "profile": "web"},
-            (),
-            (),
-            (),
-            "found",
-        ),
-    ]
-
-    sources = import_sources(web, ScanReport(probes, [], []))
-
-    assert sources.roots == (root_key,)
-    assert sources.dsh_owner(
-        tmp_path / "home", web, lambda _home, _install_id: True
-    ) == "desktop"
-
-
-@pytest.mark.parametrize("saved_profiles", [("desktop",), ("web",), ()])
-def test_dsh_import_options_resolve_live_owner_after_partial_scan(
-    scenario, monkeypatch, saved_profiles,
-):
+def test_dsh_sources_use_one_key_per_root_regardless_of_connections(scenario):
     root = scenario.root
     web = replace(
         scenario.install, host="dsh", instance=InstanceRef("dsh", root, profile="web"),
@@ -981,100 +850,139 @@ def test_dsh_import_options_resolve_live_owner_after_partial_scan(
         web, install_id="desktop", instance=InstanceRef("dsh", root, profile="desktop"),
         created_at=1,
     )
-    installs = {web.install_id: web, desktop.install_id: desktop}
     first = ProbeResult(
         "dsh", {"config_root": root, "profile": "desktop"},
         (), (root,), ("session_turn",), "found",
     )
     second = replace(first, instance={"config_root": root, "profile": "web"})
     live = ScanReport([first, replace(second, memory_roots=(), importable=())], [], [])
-    saved = [r for r in live.results if r.instance["profile"] in saved_profiles]
-    snapshot = scan_snapshot(ScanReport(saved, [], []))
-    cards = client_cards(snapshot, list(installs.values()))
-    card = next(c for c in cards if c["variant"] == "web")
-    assert card["target"] == card["verify_target"] == web.install_id
-    assert not card.get("import_target")
-    monkeypatch.setattr("jiuwen_memory_entry.local.portal_catalog._installs",
-                        lambda _: list(installs.values()))
-    monkeypatch.setattr("jiuwen_memory_entry.local.portal_imports._load_install",
-                        lambda _, key: installs.get(key))
-    monkeypatch.setattr(
-        HttpAgentTarget, "source_roots",
-        staticmethod(lambda home, install: import_sources(install, live)),
-    )
-    with scenario.endpoint() as imports:
-        fallback = scenario.request(imports, "options", install_id=card["target"])
-        assert fallback["import_target"] == web.install_id
-        assert fallback["types"] == ["session_turn"]
-        assert fallback["roots"] == [root]
-        with pytest.raises(NotFoundError):
-            scenario.request(imports, "options", install_id=desktop.install_id)
-        scenario.register_token(desktop.install_id)
-        options = scenario.request(imports, "options", install_id=card["target"])
-        assert options["import_target"] == desktop.install_id
-        assert options["types"] == ["session_turn"]
-        assert options == scenario.request(imports, "options", install_id=desktop.install_id)
-        selection = {"source_id": options["source_id"], "types": ["session_turn"]}
-        with pytest.raises(ConflictError, match="source changed"):
-            scenario.request(imports, "preview", install_id=web.install_id, **selection)
-        preview = scenario.request(imports, "preview", install_id=desktop.install_id, **selection)
-        scenario.request(
-            imports, "apply", install_id=desktop.install_id, plan_id=preview["plan_id"],
-        )
-        assert set(scenario.grants) == {desktop.install_id}
+    key = import_target(InstanceRef("dsh", root, profile="desktop"))
+    for installs in ([], [web], [desktop, web], [replace(web, state=STATE_DISCONNECTED)]):
+        cards = client_cards(scan_snapshot(live), installs)
+        assert [c["import_target"] for c in cards if c["host"] == "dsh"] == [key, key]
+        assert all(c["history_importable"] for c in cards if c["host"] == "dsh")
+    source = ImportSource(key, "dsh", (root,), ("session_turn",))
+    assert import_sources(key, live) == source
+    assert import_sources(key, ScanReport([second], [], [])) == source
+    assert import_sources(key, ScanReport([], [], [])) is None
 
-        # An older installation record alone cannot own a profile that disappeared.
-        live.results[:] = [second]
-        remaining = scenario.request(imports, "options", install_id=web.install_id)
-        assert remaining["import_target"] == web.install_id
-        assert remaining["types"] == ["session_turn"]
-        assert remaining["source_id"] != options["source_id"]
+
+def test_dsh_import_normalizes_probe_roots_before_key_comparison(tmp_path):
+    from jiuwen_memory_entry.local.hosts.dsh import canonical_config_root
+
+    root = tmp_path / "dsh"
+    root.mkdir()
+    root_key = canonical_config_root(str(root))
+    alias = str(root / "missing" / "..")
+    key = import_target(InstanceRef("dsh", root_key, profile="desktop"))
+    result = ProbeResult(
+        "dsh",
+        {"config_root": alias, "profile": "desktop"},
+        (),
+        (alias,),
+        ("session_turn",),
+        "found",
+    )
+
+    assert import_target(InstanceRef("dsh", alias, profile="desktop")) == key
+    assert import_sources(key, ScanReport([result], [], [])) == ImportSource(
+        key,
+        "dsh",
+        (root_key,),
+        ("session_turn",),
+    )
+
+
+def test_project_workbuddy_install_uses_the_discovered_source_key(scenario):
+    project_install = replace(
+        scenario.install,
+        install_id="workbuddy-project",
+        host="workbuddy",
+        instance=InstanceRef(
+            "workbuddy",
+            scenario.root,
+            edition="community",
+            scope="project",
+            project_root="/workspace/example",
+        ),
+    )
+    report = ScanReport(
+        [
+            ProbeResult(
+                "workbuddy",
+                {
+                    "config_root": scenario.root,
+                    "edition": "community",
+                    "scope": "user",
+                    "project_root": "",
+                },
+                (),
+                (scenario.root,),
+                ("fact",),
+                "found",
+            ),
+        ],
+        [],
+        [],
+    )
+    discovered = InstanceRef(
+        "workbuddy",
+        scenario.root,
+        edition="community",
+        scope="user",
+    )
+    key = import_target(discovered)
+
+    cards = client_cards(scan_snapshot(report), [project_install])
+    installed = next(
+        card for card in cards
+        if card["host"] == "workbuddy" and card["target"] == "workbuddy-project"
+    )
+
+    assert installed["import_target"] == key
+    assert installed["history_importable"]
+    assert import_sources(key, report) == ImportSource(
+        key, "workbuddy", (scenario.root,), ("fact",),
+    )
+
+
+def test_source_without_importable_history_hides_import_entry():
+    report = ScanReport(
+        [
+            ProbeResult(
+                "workbuddy",
+                {
+                    "config_root": "/workspace/.workbuddy",
+                    "edition": "community",
+                    "scope": "user",
+                    "project_root": "",
+                },
+                ("/workspace/WorkBuddy.exe",),
+                (),
+                (),
+                "found",
+            ),
+        ],
+        [],
+        [],
+    )
+
+    card = next(
+        card for card in client_cards(scan_snapshot(report), [])
+        if card["host"] == "workbuddy" and card["found"]
+    )
+
+    assert card["import_target"] == import_target(
+        InstanceRef("workbuddy", "/workspace/.workbuddy", edition="community"),
+    )
+    assert not card["history_importable"]
 
 
 @pytest.fixture
 def dsh_sources(scenario, monkeypatch):
-    scenario.install = replace(
-        scenario.install, host="dsh", mcp_check="verified", created_at=2,
-        instance=InstanceRef("dsh", scenario.root, profile="web"),
-    )
-    desktop = replace(
-        scenario.install, install_id="desktop", created_at=1,
-        instance=InstanceRef("dsh", scenario.root, profile="desktop"),
-    )
-    sources = ImportSources((scenario.root,), ("session_turn",), ("desktop", "web"))
-    monkeypatch.setattr(
-        "jiuwen_memory_entry.local.portal_catalog._installs",
-        lambda _: [desktop, scenario.install],
-    )
-    monkeypatch.setattr(
-        "jiuwen_memory_entry.local.portal_imports._load_install",
-        lambda home, key: desktop if key == "desktop" else scenario.load_install(home, key),
-    )
+    sources = ImportSource(scenario.source_key, "dsh", (scenario.root,), ("session_turn",))
     monkeypatch.setattr(HttpAgentTarget, "source_roots", lambda *_: sources)
     return sources
-
-
-def test_revoked_dsh_owner_only_changes_on_new_options(scenario, dsh_sources):
-    scenario.register_token("desktop")
-    with scenario.endpoint() as imports:
-        options = scenario.request(imports, "options")
-        assert options["import_target"] == "desktop"
-        preview = scenario.request(
-            imports, "preview", install_id="desktop", source_id=options["source_id"],
-            types=["session_turn"],
-        )
-        scenario.revoke_token("desktop")
-        with pytest.raises(NotFoundError):
-            scenario.request(imports, "apply", install_id="desktop", plan_id=preview["plan_id"])
-        assert not scenario.saved_grants and not scenario.workers
-        remaining = scenario.request(imports, "options")
-        assert remaining["import_target"] == scenario.install.install_id
-        assert remaining["source_id"] != options["source_id"]
-        assert remaining["job"] is None
-        preview = scenario.preview(imports, types=["session_turn"])
-        scenario.request(imports, "apply", plan_id=preview["plan_id"])
-        assert set(scenario.grants) == {scenario.install.install_id}
-        assert len(scenario.workers) == 1
 
 
 @pytest.mark.parametrize("same_plan", [True, False])
@@ -1117,7 +1025,6 @@ def test_slow_dsh_probe_allows_other_targets_and_serializes_commit(
         first = pool.submit(apply_plan)
         try:
             assert entered.wait(5)
-            pool.submit(other.check_disconnect, "unrelated").result(timeout=5)
             if same_plan:
                 second = pool.submit(apply_plan).result(timeout=5)
             else:
@@ -1135,51 +1042,25 @@ def test_slow_dsh_probe_allows_other_targets_and_serializes_commit(
         assert len(saved) == (1 if same_plan else 2)
 
 
-@pytest.mark.parametrize("change", ["revoke", "disconnect", "expire", "owner", "close"])
+@pytest.mark.parametrize("change", ["source_gone", "expire", "close"])
 def test_dsh_apply_rechecks_state_after_probe(scenario, dsh_sources, monkeypatch, change):
     with scenario.endpoint() as imports:
         plan_id = scenario.preview(imports, types=["session_turn"])["plan_id"]
 
         def change_during_probe(*_):
-            if change == "revoke":
-                scenario.revoke_token(scenario.install.install_id)
-            elif change == "disconnect":
-                scenario.install = replace(scenario.install, state=STATE_DISCONNECTED)
-            elif change == "expire":
+            if change == "source_gone":
+                return None
+            if change == "expire":
                 monkeypatch.setattr("jiuwen_memory_entry.local.portal_imports._PLAN_TTL", -1)
-            elif change == "owner":
-                scenario.register_token("desktop")
             else:
                 imports.close()
             return dsh_sources
 
         monkeypatch.setattr(HttpAgentTarget, "source_roots", change_during_probe)
-        expected = NotFoundError if change in {"revoke", "disconnect"} else ConflictError
-        with pytest.raises(expected):
+        with pytest.raises(ConflictError):
             scenario.request(imports, "apply", plan_id=plan_id)
         assert not scenario.saved_grants and not scenario.workers
         assert not scenario.ledger_path.exists()
-
-
-def test_shared_dsh_install_offers_the_official_session_source(scenario, monkeypatch):
-    scenario.install = replace(
-        scenario.install, host="dsh", instance=InstanceRef("dsh", scenario.root, profile="default"),
-        entries=[{"value": {"profile": name}} for name in ("desktop", "web", "dsh-tui")],
-        mcp_check="verified",
-    )
-    monkeypatch.setattr("jiuwen_memory_entry.local.portal_catalog._installs",
-                        lambda _: [scenario.install])
-    monkeypatch.setattr(
-        HttpAgentTarget,
-        "source_roots",
-        lambda *_args: ImportSources(
-            (scenario.root,), ("session_turn",), ("desktop", "web"),
-        ),
-    )
-    with scenario.endpoint() as imports:
-        options = scenario.request(imports, "options")
-        assert options["roots"] == [scenario.root]
-        assert options["types"] == ["session_turn"]
 
 
 @pytest.mark.parametrize(("fields", "message"), [
@@ -1188,7 +1069,7 @@ def test_shared_dsh_install_offers_the_official_session_source(scenario, monkeyp
 ])
 def test_import_rejects_invalid_request_before_scanning(scenario, fields, message):
     with scenario.endpoint() as imports, pytest.raises(ValidationError, match=message):
-        imports.request({"install_id": scenario.install.install_id, **fields}, None, None)
+        imports.request({"source_key": scenario.source_key, **fields}, None, None)
     assert not scenario.scans and not scenario.ledger_path.exists()
 
 
@@ -1235,7 +1116,7 @@ def test_disconnect_worker_reports_busy_for_locked_install(scenario):
 
 
 def test_import_restart_distinguishes_completed_failed_unconfirmed_and_unprocessed(scenario):
-    install_id = scenario.install.install_id
+    install_id = scenario.source_key
     scenario.item_ids = tuple(f"fact|memory|{marker}" for marker in "abcde")
     scenario.preview_counts = dict(blocked=2, skipped=2, previously_without_output=2)
     scenario.ledger_path.parent.mkdir(parents=True, mode=0o700)
@@ -1307,7 +1188,7 @@ def test_retry_preview_is_limited_to_safe_failures_from_that_batch(scenario):
             )
             for name, state in outcomes:
                 ledger.put_source(SourceRow(
-                    scenario.install.install_id, scenario.root, f"session_turn|session|{name}",
+                    scenario.source_key, scenario.root, f"session_turn|session|{name}",
                     grant.target_space, name, op_id=name, grant_id=grant.grant_id,
                     grant_version=grant.version, state=state, last_seen=time.time(),
                 ))
@@ -1320,7 +1201,7 @@ def test_retry_preview_is_limited_to_safe_failures_from_that_batch(scenario):
         assert scenario.request(imports, "options")["job"]["job_id"] == first["plan_id"]
         scenario.preview(imports, types=["fact"])
         assert scenario.scans[-1][0].version == grant.version + 1
-        assert scenario.load_grant(scenario.install.install_id) == grant
+        assert scenario.load_grant(scenario.source_key) == grant
         result = scenario.preview(imports, retry_job_id=first["plan_id"])
         assert result["retry_requires_confirmation"] is False
         key = scenario.key(grant, "session_turn|session|failed")
