@@ -12,7 +12,7 @@ import json
 import logging
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -104,6 +104,19 @@ class Installation:
     disconnected_profiles: tuple[str, ...] = ()
 
 
+INSTANCE_FIELDS = ("config_root", "profile", "edition", "scope", "project_root")
+
+
+def canonical_instance(host: str, instance: dict) -> InstanceRef:
+    """Normalize DSH path identity before matching or deriving a lock key."""
+    fields = {name: str(instance.get(name, "")) for name in INSTANCE_FIELDS}
+    if host == "dsh" and fields["config_root"]:
+        from jiuwen_memory_entry.local.hosts.dsh import canonical_config_root
+
+        fields["config_root"] = canonical_config_root(fields["config_root"])
+    return InstanceRef(host, **fields)
+
+
 def install_instance_ref(install: Installation) -> InstanceRef:
     """Read the instance identity from current and older install records."""
     ref = install.instance or InstanceRef(install.host, "")
@@ -138,7 +151,7 @@ def install_instance_ref(install: Installation) -> InstanceRef:
             profile = profile or next(iter(hermes_profiles), "")
     if install.host == "hermes":
         profile = profile or "default"
-    return replace(
+    ref = replace(
         ref,
         kind=install.host,
         profile=profile,
@@ -146,6 +159,91 @@ def install_instance_ref(install: Installation) -> InstanceRef:
         config_root=root,
         scope=ref.scope or ("user" if install.host == "workbuddy" else ""),
     )
+    if install.host == "dsh" and root:
+        from jiuwen_memory_entry.local.hosts.dsh import canonical_config_root
+
+        ref = replace(ref, config_root=canonical_config_root(root))
+    return ref
+
+
+@dataclass(frozen=True)
+class DshProfileStatus:
+    """Ownership of one concrete DSH profile, independent of scan bookkeeping."""
+
+    state: str
+    install_ids: tuple[str, ...] = ()
+
+    @property
+    def install_id(self) -> str:
+        return self.install_ids[0] if len(self.install_ids) == 1 else ""
+
+
+def _all_installs(home: MemoryHome) -> list[Installation]:
+    if not home.installs_dir.is_dir():
+        return []
+    found = []
+    for record in sorted(home.installs_dir.glob("*/install.json")):
+        install = _load_install(home, record.parent.name)
+        if install is not None:
+            found.append(install)
+    return found
+
+
+def dsh_profile_status(
+    home: MemoryHome, instance: InstanceRef, *, installs: Sequence[Installation] | None = None,
+) -> DshProfileStatus:
+    """Return whether a concrete profile may be connected and by which record."""
+    known = _all_installs(home) if installs is None else installs
+    return dsh_profile_ownership(known, instance)
+
+
+def _is_legacy_dsh_identity(install: Installation) -> bool:
+    return install_instance_ref(install).profile not in HOSTS["dsh"].variants
+
+
+def _occupies_dsh_profile(install: Installation) -> bool:
+    if install.state != STATE_DISCONNECTED:
+        return True
+    if install.entries:
+        return True
+    return not _is_legacy_dsh_identity(install)
+
+
+def dsh_profile_ownership(
+    installs: Sequence[Installation], instance: InstanceRef,
+) -> DshProfileStatus:
+    """Apply the DSH ownership rules to an already-read installation list."""
+    if instance.kind != "dsh" or instance.profile not in HOSTS["dsh"].variants:
+        raise ValidationError("DSH ownership requires desktop or web")
+    ref = canonical_instance(instance.kind, asdict(instance))
+    matching = [
+        item for item in installs
+        if item.host == "dsh" and any(known.matches(ref) for known in covered_instances(item))
+    ]
+    matching = [item for item in matching if _occupies_dsh_profile(item)]
+    active = [
+        item for item in matching if item.state in {STATE_CONNECTED, STATE_INSTALLING}
+    ]
+    retained = [
+        item for item in matching if item.state == STATE_DISCONNECTED and item.entries
+    ]
+    disconnected = [item for item in matching if item.state == STATE_DISCONNECTED]
+    multiple_active = len(active) > 1
+    multiple_disconnected = not active and len(disconnected) > 1
+    if retained or multiple_active or multiple_disconnected:
+        records = {item.install_id: item for item in (*active, *retained, *disconnected)}
+        return DshProfileStatus("conflict", tuple(sorted(records)))
+    legacy_active = [item for item in active if _is_legacy_dsh_identity(item)]
+    if legacy_active:
+        return DshProfileStatus(
+            "conflict", tuple(sorted(item.install_id for item in legacy_active))
+        )
+    if active:
+        state = "connected" if active[0].state == STATE_CONNECTED else "installing"
+        return DshProfileStatus(state, (active[0].install_id,))
+    if disconnected:
+        return DshProfileStatus("disconnected", (disconnected[0].install_id,))
+    return DshProfileStatus("available")
 
 
 def covered_instances(install: Installation) -> tuple[InstanceRef, ...]:
@@ -175,6 +273,10 @@ def host_directory_matches(ref: InstanceRef) -> bool:
     current = HOSTS[ref.kind].instance(
         profile=ref.profile, edition=ref.edition, scope=ref.scope, project_root=ref.project_root,
     )
+    if ref.kind == "dsh":
+        return bool(ref.config_root) and canonical_instance("dsh", asdict(ref)).config_root == (
+            canonical_instance("dsh", current).config_root
+        )
     return bool(ref.config_root) and Path(current["config_root"]) == Path(ref.config_root)
 
 
@@ -208,7 +310,7 @@ def _token_db(home: MemoryHome, settings: dict) -> str:
         .get("params", {})
     )
     path = str(params.get("db_path", "")).strip()
-    return path or str(home.data_dir / "tokens.db")
+    return home.storage_path(path) if path else str(home.data_dir / "tokens.db")
 
 
 def _install_dir(home: MemoryHome, install_id: str) -> Path:
@@ -406,6 +508,8 @@ def step_install_id(
         raise ValidationError(f"unsupported host: {host}")
     if capture is not None:
         _validate_capture(host, capture)
+    if host == "dsh" and instance is not None:
+        instance = canonical_instance(host, asdict(instance))
     initial_hooks = HOSTS[host].default_hooks if hooks is None else hooks
 
     def is_disconnected_instance(previous: Installation | None) -> bool:
@@ -416,6 +520,23 @@ def step_install_id(
         return covered_instances(previous) == (instance,)
 
     with _settings_lock(home):
+        if host == "dsh" and instance is not None:
+            status = dsh_profile_status(home, instance, installs=_all_installs(home))
+            if status.state == "conflict":
+                raise ValidationError(
+                    "conflicting DSH installations: " + ", ".join(status.install_ids)
+                )
+            if status.state in {"connected", "installing"}:
+                current = _load_install(home, status.install_id)
+                if current is None:
+                    raise ValidationError("DSH installation record changed")
+                return current
+            if status.state == "disconnected":
+                if reconnect_id and reconnect_id != status.install_id:
+                    raise ValidationError("the disconnected DSH installation changed")
+                reconnect_id = status.install_id
+            elif reconnect_id:
+                raise ValidationError("the disconnected DSH installation changed")
         existing = select_installation(home, host, instance=instance)
         if existing is not None:
             # Reconnect must not mutate the live install before confirmation: the
@@ -663,14 +784,15 @@ def _library(home: MemoryHome) -> list[tuple[Installation, str]]:
     return result
 
 
-def step_reload(home: MemoryHome, install: Installation, token: str, discovery) -> None:
+def step_reload(home: MemoryHome, install: Installation, token: str, discovery) -> bool:
     """Step 4: let the running service load the new connection.
 
     ``/local/reload`` answers with ``target_generation`` and we poll until the
     service reports a completed ``reload_generation`` at least that high. This
     closes the window where a status read still sees ``reloading=False`` before
     the serve loop flips it. An older service that omits ``reload_generation``
-    falls back to the previous ``reloading`` flag check.
+    falls back to the previous ``reloading`` flag check. Return whether the
+    service deferred reload until its import queue is empty.
     """
     body = ServiceClient(discovery, token).reload()
     target = body.get("target_generation") if isinstance(body, dict) else None
@@ -681,14 +803,22 @@ def step_reload(home: MemoryHome, install: Installation, token: str, discovery) 
         except Exception:
             time.sleep(0.2)
             continue
+        _check_status_instance(status, discovery)
+        if status.get("reload_deferred"):
+            return True
         generation = status.get("reload_generation")
         if target is not None and isinstance(generation, int):
             if generation >= target:
-                return
+                return False
         elif not status.get("reloading"):
-            return
+            return False
         time.sleep(0.2)
     raise ValidationError("service did not finish loading the new connection")
+
+
+def _check_status_instance(status: dict, discovery) -> None:
+    if status.get("instance_nonce") != discovery.instance_nonce:
+        raise ValidationError("service instance changed during connect")
 
 
 def _egress_rows(home: MemoryHome, install: Installation, token: str, discovery) -> list[dict]:
@@ -724,8 +854,7 @@ def step_status(home: MemoryHome, install: Installation, token: str, discovery) 
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.2)
-    if status.get("instance_nonce") != discovery.instance_nonce:
-        raise ValidationError("service instance changed during connect")
+    _check_status_instance(status, discovery)
     return status
 
 
@@ -960,6 +1089,13 @@ def connect(
         host_spec = HOSTS[host]
         if host == "dsh" and profile not in {"", "default", *host_spec.variants}:
             raise ValidationError("DSH supports only the desktop and web profiles")
+        if host == "dsh" and profile in {"", "default"}:
+            raise ValidationError(
+                "DSH requires a concrete profile; use `jiuwen-memory connect dsh` to connect "
+                "all available profiles or pass --profile"
+            )
+        if capture is not None:
+            _validate_capture(host, capture)
         detected = host_spec.instance(
             profile=profile, edition=edition, scope=scope, project_root=project_root
         )
@@ -973,8 +1109,45 @@ def connect(
             from jiuwen_memory_entry.local.scan import scan_ignore_snapshot
 
             ignored_snapshot = scan_ignore_snapshot(home)
-        if expected_root and Path(instance.config_root) != Path(expected_root):
+        if expected_root and canonical_instance(host, asdict(instance)).config_root != (
+            canonical_instance(host, {"config_root": expected_root}).config_root
+        ):
             raise ValidationError("host configuration directory changed. Scan again.")
+        if host == "dsh":
+            status = dsh_profile_status(home, instance)
+            if status.state == "conflict":
+                raise ValidationError(
+                    "conflicting DSH installations: " + ", ".join(status.install_ids)
+                )
+            if status.state == "connected":
+                current = _load_install(home, status.install_id)
+                if current is None:
+                    raise ValidationError("DSH installation record changed")
+                changes = []
+                if org is not None and current.actor.org != org:
+                    changes.append("org")
+                if project is not None and current.project != project:
+                    changes.append("project")
+                if capture is not None and current.capture != effective_capture(host, capture):
+                    changes.append("capture")
+                if hooks is not None and current.hooks != hooks:
+                    changes.append("hooks")
+                if changes:
+                    return ConnectResult(
+                        current.install_id,
+                        "incomplete",
+                        message=(
+                            "already connected; requested "
+                            + ", ".join(changes)
+                            + " not applied"
+                        ),
+                    )
+            if status.state == "disconnected":
+                if reconnect_id and reconnect_id != status.install_id:
+                    raise ValidationError("the disconnected DSH installation changed")
+                reconnect_id = status.install_id
+            elif reconnect_id:
+                raise ValidationError("the disconnected DSH installation changed")
         install = step_install_id(
             home,
             host,
@@ -1070,8 +1243,8 @@ def connect(
         )
         step_connector(home, install)
         _ensure_space(home, install, token, discovery)
-        step_reload(home, install, token, discovery)
-        status = step_status(home, install, token, discovery)
+        reload_deferred = step_reload(home, install, token, discovery)
+        status = {} if reload_deferred else step_status(home, install, token, discovery)
         if write_host_config:
             with host_config_lock() if host_config_lock is not None else nullcontext():
                 host_written = (

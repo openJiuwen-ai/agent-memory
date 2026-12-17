@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from jiuwen_memory.api import ConflictError, ValidationError
@@ -22,6 +22,7 @@ _SERVICE_FILE_MODE = 0o600
 # The data directory holds plaintext memory content and the local turn store; keep the
 # tree owner-only so a default umask cannot make user prompts readable by others.
 _PRIVATE_DIR_MODE = 0o700
+_WORKER_BASE = "_JIUWEN_MEMORY_WORKER_CONFIG_BASE"
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,57 @@ class MemoryHome:
     """Layout of ``~/.jiuwen-memory`` (or ``JIUWEN_MEMORY_HOME``)."""
 
     root: Path
+    _startup_dir: Path | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def enter_background_directory(self, *, worker: bool = False) -> MemoryHome:
+        """Only standalone entry points may change the process-wide working directory."""
+        root = self.root.resolve()
+        if not root.is_dir():
+            return self  # Let the normal uninitialized-home diagnostic run.
+        # A frozen launcher may have changed cwd before dispatching -m. Workers
+        # must resolve relative storage settings against the same base as the service.
+        base = os.environ.pop(_WORKER_BASE, "") if worker else ""
+        home = MemoryHome(root, _startup_dir=Path(base) if os.path.isabs(base) else Path.cwd())
+        os.chdir(root)
+        return home
+
+    def worker_env(self) -> dict[str, str]:
+        """Keep the service's module and config roots when launching internal workers."""
+        env = os.environ.copy()
+        if self._startup_dir is None:
+            return env
+        env[_WORKER_BASE] = str(self._startup_dir)
+        if not getattr(sys, "frozen", False):
+            # python -m would otherwise search the writable data directory first.
+            env["PYTHONSAFEPATH"] = "1"
+            paths = [str(Path(__file__).resolve().parents[2])]
+            for path in env.get("PYTHONPATH", "").split(os.pathsep):
+                if path:
+                    paths.append(str(self._startup_dir / path))
+            env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(paths))
+        return env
+
+    def storage_path(self, value: str) -> str:
+        """Keep service.yaml storage paths anchored to their pre-chdir location."""
+        if self._startup_dir is None or not value or value == ":memory:":
+            return value
+        path = Path(value)
+        if path.is_absolute() or value.startswith(("file:", "~")):
+            return value
+        return str((self._startup_dir / path).resolve())
+
+    def bind_storage_paths(self, settings: dict) -> None:
+        """Rebase only the in-memory snapshot used to assemble the local service."""
+        if self._startup_dir is None:
+            return
+        for kind, group in settings.get("memory_api", {}).items():
+            if not isinstance(group, dict):
+                continue
+            key = "root" if kind == "markdown_store" else "db_path"
+            for spec in group.values():
+                params = spec.get("params") if isinstance(spec, dict) else None
+                if isinstance(params, dict) and isinstance(params.get(key), str):
+                    params[key] = self.storage_path(params[key])
 
     @property
     def service_config(self) -> Path:

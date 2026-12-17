@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from typing import Any
 
@@ -220,6 +220,16 @@ class EncryptedKVStore(KVStore, ConditionalKV):
         # 解密（与 list 同款逐项解密）。
         return [
             self._decrypt(scope, key, raw) for key, raw in zip(keys, self._raw.mget(scope, keys))
+        ]
+
+    def mget_for_recall(
+        self, scope: Scope, keys: list[str], *,
+        authorize_owner: Callable[[Scope], None] | None = None,
+    ) -> list[tuple[Scope, str, bytes]]:
+        records = self._raw.mget_for_recall(scope, keys, authorize_owner=authorize_owner)
+        return [
+            (owner, key, self._decrypt(owner, key, raw))
+            for owner, key, raw in records
         ]
 
     def exists(self, scope: Scope, key: str) -> bool:

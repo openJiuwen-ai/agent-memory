@@ -33,19 +33,19 @@ def test_collective_candidates_require_literal_human_evidence_for_profile():
                    system_metadata={"source_role": "assistant"}),
     ]
     candidates = parse_candidates(json.dumps([
-        {"content": "made-up preference", "source_id": "u", "evidence": "Prefer compact responses",
+        {"content": "made-up preference", "source_id": 1, "evidence": "Prefer compact responses",
          "destination": "user_profile", "kind": "user_fact",
          "title": "  Compact\nresponses  "},
-        {"content": "invented", "source_id": "a", "evidence": "Invented company name",
+        {"content": "invented", "source_id": 2, "evidence": "Invented company name",
          "destination": "user_profile", "kind": "user_fact"},
-        {"content": "made-up profile another way", "source_id": "a",
+        {"content": "made-up profile another way", "source_id": 2,
          "evidence": "Invented company name",
          "destination": "user_profile", "kind": "experience"},
-        {"content": "team decision", "source_id": "u", "evidence": "   ",
+        {"content": "team decision", "source_id": 1, "evidence": "   ",
          "destination": "team", "kind": "experience"},
-        {"content": "An unauthorized team diary", "source_id": "u",
+        {"content": "An unauthorized team diary", "source_id": 1,
          "evidence": "Prefer compact responses", "destination": "team", "kind": "daily"},
-    ]), sources, {"user_profile": "", "team": "team-1"})
+    ]), sources, {"user_profile": "", "team": "team-1"}, prompt_to_id={"1": "u", "2": "a"})
     assert [
         (item.content, item.system_metadata["collective_destination"]) for item in candidates
     ] == [("Prefer compact responses", "user_profile")]
@@ -61,9 +61,9 @@ def test_collective_user_selection_preserves_literal_answer_and_selected_meaning
         },
     )
     candidates = parse_candidates(json.dumps([{
-        "content": "The user runs a design studio", "source_id": "answer", "evidence": "A",
+        "content": "The user runs a design studio", "source_id": 1, "evidence": "A",
         "destination": "user_profile", "kind": "user_fact",
-    }]), [source], {"user_profile"})
+    }]), [source], {"user_profile"}, prompt_to_id={"1": source.id})
     [candidate] = candidates
     assert candidate.content == "Preferred handoff format? → A (PDF)"
 

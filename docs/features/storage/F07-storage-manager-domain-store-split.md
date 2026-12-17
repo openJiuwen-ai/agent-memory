@@ -318,3 +318,45 @@ manager params 的键，且默认数据面与命名数据面对 params/globals �
 回归覆盖默认/动态 Evolver、forward/hybrid/unified、跨库同 Scope 同 ID、标准 Producer
 拒绝不同门面以及省略重复配置后的正常替代。相同 KV 的不同门面仍按既有 S05 契约拒绝，
 错误信息说明如何使用写入侧绑定；这不是对底层物理数据源是否相同的推断。
+
+## 非文档检索物化的 Scope 对齐（issue #390）
+
+### 背景与决策
+
+非文档模式的检索型索引按层级 Scope 召回，物化却使用 KV 的五维精确 `mget`。
+例如以 `org=demo,user=alice` 查询时，索引能命中 `session=s-1` 的记忆，真源回读
+因 session 不同将其丢弃。本次修正既有检索行为，不增加产品功能或检索配置。
+
+`get_for_recall`、`recall_and_get` 和 `retrieve` 共用独立的 KV 检索批读，复用
+`scope_dims` 的非空维过滤以及空 space 硬分区。普通点读、列表、写改删保持五维等值。
+PostgreSQL 将 Scope、候选键和过期条件下推到 SQL；其他 KV 可复用兼容实现，先筛选
+已有命名空间，再精确批读候选键。此兼容路径不扫描正文，但开销随命名空间数量增长。
+批读保留实际归属，保证加密 AAD 与落盘 Scope 一致；隐私包装转发原读取路径。
+领域物化核验归属及 ID，保留输入顺序和重复项，跳过缺失、过期、坏数据与同 ID 多归属
+歧义，避免将另一份正文错误绑定给仅有 ID 的候选。授权保留请求 Scope 下的 GET，
+并在读取或解密正文前以同一 access 对实际归属逐项授权；拒绝传播权限错误。PostgreSQL
+先读候选坐标，再精确读取获准 Scope 的正文，避免并发新增归属绕过校验。
+非文档 get_in_shards 维持定位与回读的完整 Scope 一致，其他会话未选分片的同 ID
+不能触发该次点查的歧义过滤。
+
+### 拒绝的方案
+
+- 直接放宽 `get` / `mget`：会改变点查和治理写改删依赖的完整 Scope 隔离。
+- 只改 PostgreSQL 的 session 条件：无法修复其他后端、非空 agent 候选以及加密 AAD
+  对实际 Scope 的依赖，也无法覆盖所有检索流水线。
+- 拉取全量 MemoryUnit 再过滤：读取非候选正文，代价和数据暴露范围均超出本问题。
+- 同 ID 跨 Scope 时取首条：候选没有归属信息，不能证明取到的是真正命中记录；此次不
+  扩展召回载荷、融合身份和索引格式来处理此类歧义。
+
+### 验证与边界
+
+回归覆盖内存/SQLite 的跨 session 回读、显式五维约束、空 space 硬分区、缺失/过期/
+损坏/错绑记录、顺序与重复项、歧义 ID、GET 授权、三种检索流水线及加密 Scope/AAD。
+PostgreSQL 单测检查查询条件与返回归属，真实后端集成用例验证候选键、Scope、TTL 和
+普通点查隔离；无 `asyncpg` 或测试 DSN 的环境按既有测试规约跳过真实后端用例。
+
+2026-12-17 验证基线：存储与检索单测 `2536 passed, 21 skipped`，改动 Python 文件
+`ruff check --fix` / `ruff check` 通过。补装 `asyncpg` 后，在独立 Docker 实例
+PostgreSQL 16.14 / pgvector 0.8.3 上运行 PostgreSQL 后端集成测试，`16 passed`，
+无跳过，包含实际 session 归属授权允许/拒绝对照。回归同时覆盖授权前不读/不解密正文、
+access 保留，以及两个 Scope、两个分片同 ID 的精确点查。跨 session 用例使用正 TTL 并等待实际到期，不以负 TTL 模拟过期记录。

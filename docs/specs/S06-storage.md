@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-16 |
+| 最近一次修订日期 | 2026-12-17 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
 ## Markdown 块更新契约
@@ -107,6 +107,15 @@ PostgreSQL JSONB 使用完整路径作 key；Elasticsearch 写入时展开为对
 - 不做索引构建逻辑（由 `jiuwen_memory/construction` 层负责）
 - 不实现具体后端（实现在 `*_impl/` 下，通过 Producer 注册）
 - 不解释或维护父子业务语义；通用 CRUD 不执行 hierarchy 级联
+
+### 项目共享存储能力
+
+`StoreCapability.PROJECT_SHARED_MEMORY` 表示文档存储能按空文档项目保存并读取项目共享
+`Scope(org, space)` 的记录。MarkdownStore 必须支持共享空间写入、文档读取及按空 `project`
+定位，ShadowIndex 必须支持相同范围、过滤和删除语义；两端各自声明能力，不能由一个端口的
+能力推断另一个端口。实际装配还须开启文档写入，缺任一端或关系型替代实现时保持原私人
+Scope 召回。权限检查、过滤、合并与能力查询的跨模块契约归 S02；本能力不改变 StoreManager
+能力枚举、存储健康或写锁规则。
 
 ## 不变量
 
@@ -416,6 +425,7 @@ class BaseStore(ABC):
 | `delete` | `(scope, key) -> None` | 删除 scope 下的 key（幂等） |
 | `get` | `(scope, key) -> bytes` | 读取 scope 下 key 的值；不存在时报缺失 |
 | `mget` | `(scope, keys: list[str]) -> list[bytes]` | 批量读取 scope 下多个 key 的值；返回与 `keys` **按下标一一对应**。缺失语义与 `get` 一致：任一 key 不存在即抛 `NotFoundError`，不静默省略。一次召回省去逐条 `get` 的接口往返。**不去重、按位置返回**：调用方可传重复 key，各下标独立返回该 key 的值（语义同 Redis `MGET`）；重复 key 的去重由调用方负责，本接口不做 |
+| `mget_for_recall` | `(scope, keys: list[str], *, authorize_owner=None) -> list[tuple[Scope, str, bytes]]` | 仅检索物化使用，按 `scope_dims(scope)` 的层级包含语义读取候选键，返回完整落盘 Scope、逻辑 key 和值。缺失、过期键省略，每个完整 Scope 与 key 的组合仅返回一次，顺序不保证；空候选不访问后端。非空维等值，org 非空时空 space 仍是硬分区；显式 session 不放宽。普通 CRUD、mget 与 list 不受影响 |
 | `exists` | `(scope, key) -> bool` | 返回 scope 下 key 是否存在 |
 | `list` | `(scope, *, offset=0, limit=100, memory_types=None, filters=None, extensions=None) -> KVMemoryListResult` | 查询 `/memory/` MemoryUnit；先执行 `memory_types AND filters`，再精确计数、稳定排序和分页 |
 | `scan` | `(scope, prefix="") -> list[tuple[str, bytes]]` | 扫描完整 scope 下的全部 (key, value)，prefix 按区分大小写的字面前缀匹配，通配符不具有特殊语义；不得读取其他 scope 或不匹配前缀的值；顺序由实现定义 |
@@ -426,6 +436,18 @@ class BaseStore(ABC):
 | `compare_and_swap` | `(scope, key, expected: bytes \| None, value: bytes \| None) -> bool` | 原子比较并替换；expected=None 表示不存在，value=None 表示删除；不匹配返回 False，后端失败抛异常 |
 
 **ttl** 单位为秒（float），`0` 表示永不过期。
+
+非文档 `DomainStore.get_for_recall`、`recall_and_get` 和 `retrieve` 共用此检索批读，
+数据面按实际存储 Scope 解码并核验 MemoryUnit 的 Scope 与 ID，省略坏记录；恢复输入
+ID 的顺序与重复项。候选仅携带 ID，若同一 ID 对应查询范围内多个有效完整 Scope，
+省略该歧义候选，不能按后端返回顺序任取。文档模式继续使用影子索引的既有召回匹配语义。
+检索批读先按请求 Scope 执行 KV GET 授权，再通过 authorize_owner 回调核验实际归属，
+回调类型为 Callable[[Scope], None]，拒绝须传播权限异常；后端必须在读取或解密正文前
+完成归属校验，沿用请求的 access。PostgreSQL 可先读候选坐标，再按已授权完整 Scope
+精确回读，不能因并发插入引入未经授权的归属。非文档 get_in_shards 的定位与回读均按
+完整 Scope 精确匹配，不纳入其他会话的同 ID。兼容实现可以枚举命名空间后先按 Scope 筛选，
+仅精确点读选中命名空间内的候选键，不枚举其他范围的值，也不向调用者暴露全局枚举。
+加密包装必须以每条记录的完整落盘 Scope 和 key 解密，不能使用层级查询 Scope 构造 AAD。
 
 条件写按完整 Scope 隔离，过期值等同不存在，空 bytes 不等同不存在；成功替换清除
 TTL。未声明能力的后端拒绝调用，禁止用无锁 get/update 模拟原子性。加密包装层比较

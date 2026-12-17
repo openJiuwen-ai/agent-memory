@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,63 @@ def test_template_has_no_memory_backends(tmp_path):
             assert db_path != ":memory:", f"{namespace}.{name} uses a transient database"
     assert memory["kv_store"]["registry"]["params"]["fixed_path"] is True
     assert memory["continuity"]["default"]["params"]["registry_store"] == "registry"
+
+
+@pytest.mark.parametrize("frozen", [True, False])
+def test_service_preserves_relative_storage_on_reload(tmp_path, monkeypatch, frozen):
+    from jiuwen_memory_entry.local.install import InstanceRef, step_install_id, step_token
+    from jiuwen_memory_entry.local.swarm_model import load_service_settings
+
+    home, settings = _initialized(tmp_path)
+    host = tmp_path / "host"
+    host.mkdir()
+    memory = settings["memory_api"]
+    memory["authenticator"]["default"]["params"]["db_path"] = "private/tokens.db"
+    memory["markdown_store"]["default"]["params"]["root"] = "../docs"
+    original = yaml.safe_dump(settings)
+    home.service_config.write_text(original, encoding="utf-8")
+    monkeypatch.chdir(host)
+    monkeypatch.setattr(sys, "frozen", frozen, raising=False)
+    child = MemoryHome(Path("..") / home.root.name).enter_background_directory()
+    assert Path.cwd() == home.root, "child retained the launcher directory"
+    assert child.canonical == home.canonical, "discovery must keep the same home"
+    (host / "private").mkdir()
+    install = step_install_id(
+        child, "jiuwenswarm", capture=None, project="default", org="local",
+        instance=InstanceRef("jiuwenswarm", str(host)),
+    )
+    step_token(child, install)
+    assert (host / "private/tokens.db").is_file(), "wrong install DB"
+    for _ in range(2):
+        runtime = load_service_settings(child)["memory_api"]
+        assert runtime["kv_store"] == memory["kv_store"], "absolute DB paths changed"
+        token_db = runtime["authenticator"]["default"]["params"]["db_path"]
+        assert token_db == str(host / "private/tokens.db"), "service and installer disagree"
+        root = runtime["markdown_store"]["default"]["params"]["root"]
+        assert Path(root).resolve() == tmp_path / "docs", "document root changed on reload"
+    assert home.service_config.read_text(encoding="utf-8") == original, "config was rewritten"
+    monkeypatch.setenv("PYTHONPATH", "relative")
+    env = child.worker_env()
+    assert os.environ["PYTHONPATH"] == "relative", "parent environment was changed"
+    if frozen:
+        assert env["PYTHONPATH"] == "relative", "frozen interpreter manages its own modules"
+    else:
+        paths = env["PYTHONPATH"].split(os.pathsep)
+        assert str(host / "relative") in paths, "relative import path changed"
+        assert env["PYTHONSAFEPATH"] == "1", "worker should not import from the data directory"
+    monkeypatch.setattr(os, "environ", env)
+    worker = MemoryHome(home.root).enter_background_directory(worker=True)
+    step_token(worker, install)
+    assert not (home.root / "private/tokens.db").exists(), "worker created a second DB"
+
+
+def test_in_process_service_does_not_change_directory(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local import service
+
+    previous = Path.cwd()
+    monkeypatch.setattr(service.LocalService, "serve", lambda self: 0)
+    assert service.main([str(tmp_path)]) == 0, "in-process service failed"
+    assert Path.cwd() == previous, "in-process service changed the caller's directory"
 
 
 def test_template_passes_continuity_identity(tmp_path):

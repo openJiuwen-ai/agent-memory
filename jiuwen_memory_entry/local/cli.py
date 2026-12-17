@@ -17,8 +17,10 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from copy import copy
 from pathlib import Path
 
 from jiuwen_memory.api import ConflictError, ValidationError
@@ -233,7 +235,9 @@ def _install(home: MemoryHome) -> int:
             interpreter = Path(recorded)
     except OSError:
         pass
-    arguments = [str(interpreter), "-m", "jiuwen_memory_entry.local.service", str(home.root)]
+    arguments = [
+        str(interpreter), "-m", "jiuwen_memory_entry.local.service", str(home.root.absolute())
+    ]
     if sys.platform == "darwin":
         path = Path.home() / "Library" / "LaunchAgents" / "com.jiuwen.memory.plist"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -327,14 +331,63 @@ def _connect_parser(parser: argparse.ArgumentParser) -> None:
 
 
 def _run_connect(args) -> int:
-    from jiuwen_memory_entry.local.install import (
-        InstanceRef,
-        select_installation,
-    )
-
     home = _home(args)
     if not home.service_config.exists():
         return _not_initialized(home)
+    if args.host == "dsh" and args.profile in {"", "default"}:
+        from jiuwen_memory_entry.local.hosts.dsh import profile_names
+        from jiuwen_memory_entry.local.scan import (
+            ProbeResult,
+            _blocking_reason,
+            _installs,
+            load_scan_grant,
+        )
+
+        profiles = profile_names()
+        if not profiles:
+            _err("no connectable DSH profiles found")
+            return 1
+        failed = False
+        for profile in profiles:
+            one = copy(args)
+            one.profile = profile
+            detected = HOSTS["dsh"].instance(
+                profile=profile,
+                edition=args.edition,
+                scope=args.scope,
+                project_root=args.project_root,
+            )
+            result = ProbeResult(
+                host="dsh",
+                instance=detected,
+                evidence=(),
+                memory_roots=(),
+                importable=(),
+                state="found",
+            )
+            reason, install_id, message = _blocking_reason(
+                _installs(home), result, load_scan_grant(home)
+            )
+            if reason in {"ignored", "manual", "disconnected", "conflict"}:
+                _out(_dsh_connect_skipped_text(profile, reason, install_id, message))
+                failed = failed or reason == "conflict"
+                continue
+            failed = _connect_one(one, home, update_scan=False) != 0 or failed
+        return 1 if failed else 0
+    return _connect_one(args, home)
+
+
+def _dsh_connect_skipped_text(
+    profile: str, reason: str, install_id: str, message: str
+) -> str:
+    label = "conflict" if reason == "conflict" else "skipped"
+    install = f" install={install_id}" if install_id else ""
+    return f"{label}: dsh profile={profile}{install} ({message})".strip()
+
+
+def _connect_one(args, home: MemoryHome, *, update_scan: bool = True) -> int:
+    from jiuwen_memory_entry.local.install import InstanceRef, select_installation
+
     if args.hooks is True:
         from jiuwen_memory_entry.local.hosts import CAPABILITIES
 
@@ -369,9 +422,10 @@ def _run_connect(args) -> int:
         scope=args.scope,
         project_root=args.project_root,
         confirm=_connect_confirm(args),
-        restore_scan=True,
+        restore_scan=update_scan,
     )
-    _out(f"{result.state}: install={result.install_id} {result.message}".strip())
+    where = f" profile={args.profile}" if args.host == "dsh" else ""
+    _out(f"{result.state}: install={result.install_id}{where} {result.message}".strip())
     return 0 if result.state == "complete" else 1
 
 
@@ -570,6 +624,14 @@ def _sync_parser(parser: argparse.ArgumentParser) -> None:
     status.add_argument("--edition")
     status.add_argument("--scope")
     status.add_argument("--home")
+    task = actions.add_parser("task", help="poll one background sync task")
+    task.add_argument("host", choices=SYNC_HOSTS)
+    task.add_argument("task_id")
+    task.add_argument("--install")
+    task.add_argument("--profile")
+    task.add_argument("--edition")
+    task.add_argument("--scope")
+    task.add_argument("--home")
     for name in ("recheck",):
         action = actions.add_parser(name)
         action.add_argument("host", choices=SYNC_HOSTS)
@@ -664,6 +726,18 @@ def _run_sync(args) -> int:
                 return 0
         _out(json.dumps(install.sync or {}, ensure_ascii=False))
         return 0
+    if args.sync_action == "task":
+        discovery = live_discovery(home) or ensure_service(home, timeout=10.0)
+        token = (home.installs_dir / install.install_id / "token").read_text(
+            encoding="utf-8"
+        ).strip()
+        return _poll_sync_task(
+            ServiceClient(discovery, token),
+            args.task_id,
+            args.host,
+            install_id=install.install_id,
+            home_root=home.root,
+        )
     if args.sync_action == "schedule":
         if grant is None:
             _err("grant sync first")
@@ -778,13 +852,93 @@ def _run_sync(args) -> int:
             return 1
         if preview.get("plan_id"):
             body["plan_id"] = preview["plan_id"]
-    timeout = None if body.get("dry_run") else SYNC_REQUEST_TIMEOUT
-    status, report = client.post("/local/sync", body, timeout=timeout)
-    if status != 200:
-        _err(f"sync failed: HTTP {status} {report.get('error', '')}")
+    if body.get("dry_run"):
+        status, report = client.post("/local/sync", body)
+        if status != 200:
+            _err(f"sync preview failed: HTTP {status} {report.get('error', '')}")
+            return 1
+        _out(json.dumps(report, ensure_ascii=False))
+        return 1 if report.get("failed") else 0
+
+    task_id = uuid.uuid4().hex
+    body["task_id"] = task_id
+    _out(f"sync task: {args.host} {task_id}")
+    status, task = client.post("/local/sync", body)
+    if status != 202:
+        _err(f"sync task could not be queued: HTTP {status} {task.get('error', '')}")
         return 1
-    _out(json.dumps(report, ensure_ascii=False))
-    return 1 if report.get("failed") else 0
+    return _poll_sync_task(
+        client,
+        task_id,
+        args.host,
+        install_id=install.install_id,
+        home_root=home.root,
+        from_scan=getattr(args, "from_scan", False),
+    )
+
+
+def _poll_sync_task(
+    client: ServiceClient,
+    task_id: str,
+    host: str,
+    *,
+    install_id: str,
+    home_root: Path,
+    from_scan: bool = False,
+) -> int:
+    terminal = {"completed", "partial", "failed", "interrupted"}
+    last_progress = None
+    while True:
+        try:
+            status, task = client.post("/local/sync/task", {"task_id": task_id})
+        except ServiceUnavailable as exc:
+            _err(
+                f"could not poll sync task {task_id}: {exc}; resume with "
+                f"`jiuwen-memory sync task {host} {task_id}`"
+            )
+            return 1
+        if status != 200:
+            _err(
+                f"sync task {task_id} is not available: HTTP {status} "
+                f"{task.get('error', '')}; retry with "
+                f"`jiuwen-memory sync task {host} {task_id}`"
+            )
+            return 1
+        state = str(task.get("state", ""))
+        if state in terminal:
+            _out(json.dumps(task, ensure_ascii=False))
+            result = task.get("result") or {}
+            if result.get("unconfirmed"):
+                summary = "Some writes are still unconfirmed."
+                if from_scan:
+                    summary = (
+                        f"{install_id} connected and sync authorized. "
+                        f"{result.get('added', 0)} added, "
+                        f"{result.get('updated', 0)} updated, "
+                        f"{result.get('unconfirmed')} unconfirmed."
+                    )
+                target = f"{host} --install {install_id}"
+                target += f' --home "{home_root}"'
+                _err(
+                    f"{summary} "
+                    f"Run `jiuwen-memory sync status {target}` to inspect them "
+                    f"or `jiuwen-memory sync recheck {target}` to check for receipts."
+                )
+                return 1
+            return 0 if state == "completed" else 1
+        progress = task.get("progress") or {}
+        snapshot = (
+            state,
+            progress.get("completed"),
+            progress.get("total"),
+        )
+        if snapshot != last_progress:
+            suffix = ""
+            if progress.get("total") is not None:
+                suffix = f" {progress.get('completed', 0)}/{progress['total']} sources processed"
+            _out(f"sync task {task_id}: {state}{suffix}")
+            last_progress = snapshot
+        time.sleep(1.0)
 
 
 # -- scan -------------------------------------------------------------------- #
@@ -921,6 +1075,8 @@ def _scan_restore_hint(home: MemoryHome, key: str) -> str:
 def _scan_action_text(connection, home: MemoryHome | None = None) -> str:
     """What the user can do about one probed instance's connection state."""
     target = home or resolve_home()
+    if connection.state == "conflict":
+        return f"resolve conflicting installations before connecting ({connection.reason})"
     if connection.state == "connected":
         return "none — already connected"
     if connection.state in {"ignored", "disconnected"}:
@@ -1001,7 +1157,7 @@ def _scan_run(home: MemoryHome, args) -> int:
         connect_results,
         load_scan_grant,
         probe_all,
-        save_scan_grant,
+        update_scan_grant,
     )
 
     grant = load_scan_grant(home)
@@ -1034,12 +1190,33 @@ def _scan_run(home: MemoryHome, args) -> int:
         if persisted != grant.host_homes:
             changes["host_homes"] = persisted
     if changes:
-        grant = change_scan_grant(grant, **changes)
         # 预览只借用内存里的临时授权扫这一次，不回写授权单：`--dry-run --add-dir` /
         # `--depth` 和首次预览的同意都只在本次生效（F17 D16「--dry-run 只列结果，
         # 不改写授权单」）。否则预览过的范围会被默认开启的 auto_connect 后台接入。
-        if not args.dry_run:
-            save_scan_grant(home, grant)
+        if args.dry_run:
+            grant = change_scan_grant(grant, **changes)
+        else:
+            def apply_latest(current):
+                updates = {}
+                if current.extra_dirs != grant.extra_dirs or current.depth != grant.depth:
+                    raise ValidationError(
+                        "scan settings changed while awaiting confirmation; run scan again"
+                    )
+                if args.add_dir or args.remove_dir:
+                    updates["extra_dirs"] = _scan_extra_dirs(
+                        current, args.add_dir, args.remove_dir
+                    )
+                if args.depth is not None:
+                    updates["depth"] = args.depth
+                if "allowed" in changes:
+                    updates["allowed"] = True
+                if "host_homes" in changes:
+                    updates["host_homes"] = {
+                        **current.host_homes, **capture_host_homes()
+                    }
+                return change_scan_grant(current, **updates)
+
+            grant = update_scan_grant(home, apply_latest)
     if args.background:
         apply_host_homes(grant)
     report = probe_all(grant)
@@ -1201,7 +1378,7 @@ def _scan_sync_prompts(home: MemoryHome, chosen, outcomes) -> bool:
                 f"`jiuwen-memory sync run --install {outcome.install_id}` later to write it"
             )
             continue
-        if _run_sync(argparse.Namespace(**run_fields, dry_run=False)) != 0:
+        if _run_sync(argparse.Namespace(**run_fields, dry_run=False, from_scan=True)) != 0:
             granted = False
     return granted
 
@@ -1235,13 +1412,15 @@ def _run_scan(args) -> int:
         change_scan_grant,
         include_instance,
         load_scan_grant,
-        save_scan_grant,
+        update_scan_grant,
     )
 
     home = _home(args)
     if not home.service_config.exists():
         return _not_initialized(home)
     if args.scan_action == "run":
+        if __name__ == "__main__" and args.background:
+            home = home.enter_background_directory(worker=True)
         return _scan_run(home, args)
     grant = load_scan_grant(home)
     if args.scan_action == "status":
@@ -1254,12 +1433,15 @@ def _run_scan(args) -> int:
         _out(f"included: {args.key}")
         return 0
     if args.scan_action == "auto-connect":
-        save_scan_grant(home, change_scan_grant(grant, auto_connect=args.state == "on"))
+        update_scan_grant(
+            home, lambda current: change_scan_grant(
+                current, auto_connect=args.state == "on"
+            )
+        )
         _out(f"auto-connect: {args.state}")
         return 0
     if args.scan_action == "revoke":
-        if grant.allowed:
-            save_scan_grant(home, change_scan_grant(grant, allowed=False))
+        update_scan_grant(home, lambda current: change_scan_grant(current, allowed=False))
         _out(
             "scan revoked: no more scanning or auto-connecting; "
             "existing installs and sync grants are unchanged"
@@ -1589,7 +1771,7 @@ def main(argv: list[str] | None = None) -> int:
         len(raw) >= 2
         and raw[0] == "sync"
         and raw[1] not in {
-            "run", "status", "grant", "revoke", "recheck", "resolve", "schedule",
+            "run", "status", "task", "grant", "revoke", "recheck", "resolve", "schedule",
         }
     ):
         raw.insert(1, "run")

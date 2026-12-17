@@ -91,6 +91,42 @@ def test_unrelated_targeted_insert_with_same_id_is_a_conflict(tmp_path, monkeypa
     assert yaml.safe_load(path.read_text()) == [targeted]
 
 
+def test_another_installation_mcp_is_a_conflict_without_rewriting(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path))
+    profile = tmp_path / "profiles" / "web"
+    profile.mkdir(parents=True)
+    writer = DshMcpWriter()
+    existing = HostInstall("first-installation", "dsh", "c", "p", profile="web")
+    entries = writer.merge(existing)
+    path = profile / "cordis.patch.yml"
+    before = path.read_bytes()
+    second = HostInstall("second-installation", "dsh", "c", "p", profile="web")
+
+    with pytest.raises(HostConfigConflict, match="another Jiuwen Memory entry"):
+        writer.merge(second)
+
+    assert path.read_bytes() == before
+    assert writer.verify(existing)
+    writer.rollback(existing, entries)
+
+
+def test_same_installation_merge_remains_idempotent(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path))
+    profile = tmp_path / "profiles" / "web"
+    profile.mkdir(parents=True)
+    writer = DshMcpWriter()
+    install = HostInstall("same-installation", "dsh", "c", "p", profile="web")
+
+    first = writer.merge(install)
+    path = profile / "cordis.patch.yml"
+    first_bytes = path.read_bytes()
+    second = writer.merge(install)
+
+    assert path.read_bytes() == first_bytes
+    assert len(yaml.safe_load(path.read_bytes())[0]["insert"]) == 1
+    assert first[0].value["entry"] == second[0].value["entry"]
+
+
 def test_created_patch_file_is_removed_on_rollback(tmp_path, monkeypatch):
     monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path))
     profile = tmp_path / "profiles" / "web"

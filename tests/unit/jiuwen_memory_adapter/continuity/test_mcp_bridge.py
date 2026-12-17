@@ -72,11 +72,53 @@ def test_agent_may_not_unbind_another_binding():
         )
 
 
-def test_close_and_attach_stay_admin_only():
-    for operation in ("close", "attach"):
-        with pytest.raises(ValueError):
-            _run({"scope": {"org": "o", "space": "p"},
-                  "request": {"operation": operation, "task_id": "t"}})
+def test_attach_stays_unavailable_to_agents():
+    with pytest.raises(ValueError):
+        _run({"scope": {"org": "o", "space": "p"},
+              "request": {"operation": "attach", "task_id": "t"}})
+
+
+def test_agent_may_close_through_its_own_active_binding():
+    _run(
+        {"scope": LOCAL_SCOPE, "request": {
+            "operation": "close", "task_id": "t", "binding_id": "b1",
+            "request_id": "close-final", "expected_revision": 7, "reason": "delivered",
+        }},
+        bindings=[{"binding_id": "b1", "connector_id": "mine", "active": True}],
+    )
+
+
+@pytest.mark.parametrize("binding", [
+    {"binding_id": "b1", "connector_id": "other", "active": True},
+    {"binding_id": "b1", "connector_id": "mine", "active": False},
+    {"binding_id": "b1", "connector_id": "mine"},
+    {"binding_id": "b2", "connector_id": "mine", "active": True},
+])
+def test_agent_cannot_close_without_an_owned_active_binding(binding):
+    with pytest.raises(ValueError):
+        _run(
+            {"scope": LOCAL_SCOPE, "request": {
+                "operation": "close", "task_id": "t", "binding_id": "b1",
+            }}, bindings=[binding],
+        )
+
+
+def test_agent_cannot_close_without_specifying_a_binding():
+    with pytest.raises(ValueError):
+        _run({"scope": LOCAL_SCOPE, "request": {"operation": "close", "task_id": "t"}})
+
+
+@pytest.mark.parametrize("field,value", [
+    ("background", [{"unit_id": "unrelated"}]), ("title", "changed"),
+    ("description", "changed"), ("parent_task_id", "another-task"),
+])
+def test_agent_completion_cannot_smuggle_task_management_fields(field, value):
+    with pytest.raises(ValueError, match="metadata or background"):
+        _run(
+            {"scope": LOCAL_SCOPE, "request": {
+                "operation": "close", "task_id": "t", "binding_id": "b1", field: value,
+            }}, bindings=[{"binding_id": "b1", "connector_id": "mine", "active": True}],
+        )
 
 
 def test_tool_schemas_include_add_and_search():
@@ -91,6 +133,10 @@ def test_local_schemas_hide_scope_and_describe_the_installation():
         schema["name"]: schema
         for schema in schemas_for("local", local_scope=LOCAL_SCOPE)
     }
+    operation = schemas["agent_memory_continuity_task"]["parameters"]["properties"][
+        "request"
+    ]["properties"]["operation"]
+    assert set(operation["enum"]) == {"create", "get", "find", "bind", "unbind", "close"}
     assert "scope" not in schemas["agent_memory_add"]["parameters"]["properties"]
     assert "scope" not in schemas["agent_memory_continuity_task"]["parameters"]["properties"]
     assert "scope" not in schemas["agent_memory_continuity_relation"]["parameters"][
@@ -248,7 +294,8 @@ def test_remote_schemas_still_require_scope():
     assert schemas["agent_memory_continuity_recover"]["parameters"]["required"] == ["scope"]
 
 
-def test_unbind_lookup_failure_says_lookup_failed():
+@pytest.mark.parametrize("operation", ["unbind", "close"])
+def test_binding_lookup_failure_says_lookup_failed(operation):
     class BrokenClient:
         @staticmethod
         def call(verb, payload):
@@ -260,7 +307,7 @@ def test_unbind_lookup_failure_says_lookup_failed():
                 BrokenClient(),
                 LOCAL,
                 {"scope": {"org": "o", "space": "p"},
-                 "request": {"operation": "unbind", "task_id": "t", "binding_id": "b1"}},
+                 "request": {"operation": operation, "task_id": "t", "binding_id": "b1"}},
             )
         )
 

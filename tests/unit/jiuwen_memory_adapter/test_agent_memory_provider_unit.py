@@ -216,6 +216,9 @@ def _offline_in_process_config(tmp_path, monkeypatch):
         return cfg
 
     monkeypatch.setattr(_amp, "_agent_default_config", _offline)
+    # 保留 SDK 的托管配置和真实读写。直接禁用 Portal 会同时关闭配置管理。
+    # Portal 进程与会话生命周期由 tests/integration/portal/ 单独覆盖。
+    monkeypatch.setattr(AgentMemoryMemoryProvider, "_start_portal", AsyncMock(return_value=None))
     yield
 
 

@@ -41,7 +41,7 @@ recover_forget_context 和抽取前读取历史时，均按写入方真源核对
 | `curator.py` | Curator 接口：周期整理（CONSOLIDATE 与 EXPERIENCE_CONSOLIDATE 归纳之前 `curate`，返回参与归纳的条目）+ CuratorProducer 工厂；可选装配，不配置即不接线（同 Appraiser 形态） |
 | `abstractor.py` | Abstractor 接口：抽象与精炼/升华（高抽象粒度）；类属性 `dedup_products`（缺省 True）声明产物是否过语义去重，技能实现置 False |
 | `associator.py` | Associator 接口：关联分析（实体共指/因果链/引用关系） |
-| `common.py` | 构建层共享工具：LLM 尝试策略、派生 metadata 继承、F12 重要度（`parse_importance` / 类别查表 `importance_category_map_from_config` / `inferred_attribution` / `fill_missing_importance` / `merge_importance_max` / prompt 类别段）、向量索引文本投影 `project_vector_text` 与公开投影契约 `VectorProjectionSpec`（`PROCEDURAL` 优先取 `searchable_text`，由索引构建与 `VectorDedup` 同批内存复核共用并在编排层核对等价），以及 F01 模型可见短引用协议的唯一实现（`batch_source_table` 批内序号表 / `is_ordinal_reference` 序号校验 `[1-9]\d*` / `strip_batch_reference_shell` `[ID: ...]` 去壳；分类、路由、普通抽取与去重 cN/eN 校验共用，不得在各算子内复刻） |
+| `common.py` | 构建层共享工具：LLM 尝试策略、派生 metadata 继承、F12 重要度（`parse_importance` / 类别查表 `importance_category_map_from_config` / `inferred_attribution` / `fill_missing_importance` / `merge_importance_max` / prompt 类别段）、向量索引文本投影 `project_vector_text` 与公开投影契约 `VectorProjectionSpec`（`PROCEDURAL` 优先取 `searchable_text`，由索引构建与 `VectorDedup` 同批内存复核共用并在编排层核对等价），以及 F01 模型可见短引用协议的唯一实现：`build_prompt_id_map` 生成正反向短引用、`resolve_prompt_id` 统一宽容解析、`batch_source_table` 提供分类/路由的位置表、`is_ordinal_reference` / `strip_batch_reference_shell` 提供底层校验；各算子不得复刻映射或解析 |
 | `message_role.py` | 对话消息角色公共辅助（F16）：`message_role_of`（优先 `MESSAGE_ROLE_KEY`，只读兼容旧 `"role"`）、`filter_effective_units`（普通跳 `system`/`developer`，过程记忆仅跳 `system`）、`format_role_line` 与 `(as_utc(t_ingest), unit.id)` 保序键 |
 | `classifier.py` | Classifier 接口：多维分类（认知角色/主题/重要度） |
 | `document_classification.py` | 个人文档原文的来源映射与模型分类结果约束，保留正文和 Scope |
@@ -55,7 +55,7 @@ recover_forget_context 和抽取前读取历史时，均按写入方真源核对
 | `evolver.py` | Evolver 接口：抽取/关联/归纳/经验整理/属性冲突巩固/遗忘/显式建树；`EvolveMode` / `EvolveRequest` / `EvolveResult`；批量抽取能力由 `supports_grouped_extract()` / `evolve_grouped()` 声明，`GroupedExtractResult` 携带结果及来源，`ExtractNotCommittedError` 表示落盘前失败、可安全重放 |
 | `source_update.py` | 可选 Schema source 更新能力、完整抽取结果、请求内变更计划与严格实体写入上下文；不依赖 control |
 | `layer_annotator.py` | LayerAnnotator 接口：分层披露标注（L0/L1 写入 unit.layers）+ LayerAnnotatorProducer 工厂 |
-| `extractor_impl/` | Extractor 实现目录（keyword / llm / agent_llm / dynamic_llm / video_memory / team_llm，以及显式启用的 entity_schema 与 experience）；entity_schema 为 Property 产出稳定实体分组 key、Source 时间上下文与事件精度/区间（日精度使用部署本地日界）；video_memory 将视频规约结果转换为 CLM/ELM；`agent_llm` 是 `llm` 的 agent 方向版——继承管线与响应解析，使用独立的 UUID 来源引用协议（F01 批内短引用只覆盖普通 llm 抽取），prompt 指令面 user↔agent 场景重定向 + `extractor_language` cn/en 切换（输出契约恒英文），采用无冲突两阶段漏斗（先按独立主题/主体将用户目标约束与助手最终交付具体参数合并记入 `daily_memory`，再高门槛提炼 `user_profile` / `long_term_memory`，拿不准长期价值只留 `daily_memory`；子类 `build_candidates` / `_candidate_metadata` 负责 `project_fact`、`is_credential` 与跨项目 `project` 坐标收口，子类 `extract` 收口 `memory_class` 值域及 `user_profile`/凭据的 `EPISODIC → SEMANTIC` 层级，非法/缺失兜底 `long_term_memory`）；`team_llm` 同采用三档分流与两阶段指令（先产含归属主体与核心交付正文、去过程审计噪音的 `kind="daily"` 项目日记，跳过纯分工播报，未决裁决与局部个例禁止升格或过度泛化为 `experience`，严格单源连续原文 `evidence` 校验，并透传 `observation_date` 解析绝对时间及支持可选 `event_date` 回填 `t_event`） |
+| `extractor_impl/` | Extractor 实现目录（keyword / llm / agent_llm / dynamic_llm / video_memory / team_llm，以及显式启用的 entity_schema 与 experience）；entity_schema 为 Property 产出稳定实体分组 key、Source 时间上下文与事件精度/区间（日精度使用部署本地日界）；video_memory 将视频规约结果转换为 CLM/ELM；`agent_llm` 是 `llm` 的 agent 方向版——继承管线、响应解析与批内 `1..N` 来源协议，prompt 指令面 user↔agent 场景重定向 + `extractor_language` cn/en 切换（输出契约恒英文），采用无冲突两阶段漏斗（先按独立主题/主体将用户目标约束与助手最终交付具体参数合并记入 `daily_memory`，再高门槛提炼 `user_profile` / `long_term_memory`，拿不准长期价值只留 `daily_memory`；子类 `build_candidates` / `_candidate_metadata` 负责 `project_fact`、`is_credential` 与跨项目 `project` 坐标收口，子类 `extract` 收口 `memory_class` 值域及 `user_profile`/凭据的 `EPISODIC → SEMANTIC` 层级，非法/缺失兜底 `long_term_memory`）；`team_llm` 使用同一批内短引用映射，采用三档分流与两阶段指令（先产含归属主体与核心交付正文、去过程审计噪音的 `kind="daily"` 项目日记，跳过纯分工播报，未决裁决与局部个例禁止升格或过度泛化为 `experience`，严格单源连续原文 `evidence` 校验，并透传 `observation_date` 解析绝对时间及支持可选 `event_date` 回填 `t_event`） |
 | `appraiser_impl/` | Appraiser 实现目录（experience：轨迹沉淀八步中的 1-5 与 8 步；轨迹请求的 `context` 背景块校验（预定义字段 turn/started_at/ended_at/end_state/project/model/framework/extra 与 extra 的键数/键名/值约束，v3 §2.1）；第 5 步归因含技能识别——轨迹 `skill_tool` 调用在经验落点空间找同名已发布技能（v3 §2.5 技能与经验同空间），与取用过的经验同一次模型调用归因，见 F10；补报与反馈回填更新判定后补做——补报须与轨迹同一生产者（三主体维比对）、反馈回填按会话核对（session 相同且 turn 递增，只 gate 回填不 gate Pair P），按 `derived_ids` 补写复现事件、结论翻转时复用第 5 步重新归因，事件键带新修订号、聚合取最新一轮，见 F10） |
 | `curator_impl/` | Curator 实现目录（experience：经验空间周期整理——第 0 步按作者清除、聚合（`trajectory_spaces` 内的空间按轨迹数复现、不按作者限计，v3 §3.2）、退闲置/有害、合并删除（模型可选+簇级容错）、竞争淘汰、控规模、第 7 步技能维护（同空间的聚合回写/有害退休/试用转正/旧版取代，v3 §2.5）、类别重数；运行摘要条目 `memory_type=experience`；失败隔离见 F10） |
 | `abstractor_impl/` | Abstractor 实现目录（concat / llm / skill：技能归纳——类别+相似度+capability 分组、可靠成功与效用等草稿条件；独立复现数量用于自动试用（repro_unit 按落点解析为 user/trajectory）、逐组一次模型、技能名/脱敏/命令覆盖三项校验，草稿与来源经验同空间且 `dedup_products=False`（v3 §2.5），见 F10；llm 实现另支持 `prompts.abstract.default` 整段替换内置三路 system prompt，见 F18） |
@@ -181,11 +181,14 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
 
 3. **provenance 回指来源**
    派生记忆单元（Extractor/Abstractor 产出）的 `provenance` 字段记录由哪些 unit 演进而来，保证可重建、可审计回溯。
-   普通分类、路由和 LLM 抽取只在本次批内用 `1..N` 标记来源，响应解析先恢复真实
-   `MemoryUnit.id`；普通去重 prompt 用 `cN`/`eN`，批量 prompt 的全部已有命中共用唯一
-   `eN` 表，每个候选只可解析本块编号。正文中的 UUID 原样保留，短号不进入存储、Scope、
-   `source_ref`、`provenance` 或公开 API。抽取子类若使用自有 prompt/响应协议，必须将
-   `BATCH_SOURCE_REFERENCES` 设为 `False`；不得靠具体类名判断运行路径。
+   普通分类、路由、普通/Agent/Document Fact/Team 抽取只在本次批内用 `1..N` 标记来源，
+   响应解析先恢复真实 `MemoryUnit.id`；需要真实 UUID 的路径统一经 `build_prompt_id_map`
+   与 `resolve_prompt_id`，不得手写正反向表。普通/Agent/Document Fact 抽取在分批前排除
+   无法唯一回指真实来源的输入；事实与对话动作共享编号表，只有事实可做单来源越界回退。
+   冲突巩固动作只能解析当前问题组展示的短号，必需引用无效时不得提交模型计划或打完成标记。
+   普通去重 prompt 用 `cN`/`eN`，批量 prompt
+   的全部已有命中共用唯一 `eN` 表，每个候选只可解析本块编号。正文中的 UUID 原样保留，
+   短号不进入存储、Scope、`source_ref`、`provenance` 或公开 API。
 
 4. **构建与存储解耦**
    算子负责构建逻辑（生成索引投影：Chunk → VectorRecord/Document/Node，MemoryUnit → KV 记录），持久化由注入的 Store 承担。算子不依赖具体后端。正排与派生索引同此模式——`ForwardIndexBuilder` 写 `manager.kv()`，与 `FulltextIndexBuilder` 写 `manager.fulltext()` 同构；端口名可经 `params.<ns>_store` 具名选择。
@@ -217,7 +220,7 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
    该唯一命中；多命中缺省或 ID 非法时降级 ADD，禁止改用最高相似项。
    `DynamicEvolver` 与 `OrchestratingEvolver` 均在去重 prompt 中使用确定性短引用（`c1` / `e1..eN`），
    禁止将随机 `unit.id` 拼入 prompt，且 `DynamicEvolver` 的自定义 consolidate prompt 仍要求显式短引用 ID。
-   `LLMAbstractor`（`u1..uN`）、`LLMAssociator`（按首次出现顺序分配 `u1..uN`，替代按随机 UUID 排序）、`EntitySchemaExtractor`（`u1..uN`）、`SchemaEntityResolver`（`e1..eN` + 同分稳定断平）、`ConflictConsolidator`（按有效时间与内容排序分配 `mem1..memN`，有显式 `t_event`/`t_message` 时省略墙钟 `ingest_time`）与记忆树父摘要 `parent_enrichment`（`n1..nN`）同样使用确定性短编号并在解析端映射回真实 ID。
+   `LLMAbstractor`（`u1..uN`）、`LLMAssociator`（按首次出现顺序分配 `u1..uN`，替代按随机 UUID 排序）、`EntitySchemaExtractor`（`u1..uN`，使用公共映射函数）、`SchemaEntityResolver`（`e1..eN` + 同分稳定断平）、`ConflictConsolidator`（按有效时间与内容排序分配 `mem1..memN`，使用公共映射函数，有显式 `t_event`/`t_message` 时省略墙钟 `ingest_time`）与记忆树父摘要 `parent_enrichment`（`n1..nN`）同样使用确定性短编号并在解析端映射回真实 ID。
    `time_context()` 省略系统自动填充的默认入库/更新 `t_valid`（与 `t_ingest` 相等或带内核保留键 `t_valid_is_system_default`），
    仅保留显式业务有效期与 `t_invalid`；`VectorDedup`/`ShadowDedup`/`KeywordDedup` 同分命中按全部 prompt 渲染字段（内容/层/角色/消息时间/事件时间/显式有效期）稳定断平，
    保证 `dedup.single`、`dedup.batch` 与动态巩固 prompt 跨次运行完全确定。
@@ -467,7 +470,7 @@ forward、hybrid、unified 不再提供条件更新（原仅服务角色记忆�
 内置日志 sink 使用隐私标记；明细构造使用惰性 callable。
 
 文档场景按配置装配 DocumentFactExtractor 和 TeamLlmExtractor。Team 的日记抽取覆盖已确认安排和当日实际进展，单段 user/agent/assistant 来源即可，不要求已完成交付或长期价值，计划不得改写为已完成；显式 record_kind=daily 的日记由 API 确定性构造，不调用抽取器。Team 使用共同的 Extractor
-契约，从已授权的来源单元及落点上下文提炼候选；`TeamLlmExtractor` 区分长期写作/协作规则（`user_fact` 严格原文字面）与确认共识/角色分工（`experience`），兼容 `kind`/`label` 归一化及 `[ID: ...]` 剥壳；来源 ID 必须存在，证据必须是连续原文。模型响应无法解析或顶层不是数组时，按请求标识记录错误类别并报告抽取失败；合法空数组表示零候选。正常解析后记录请求标识、候选总数、接受数和丢弃原因计数（含超过上限的候选），无需记录正文和标题。通用 AgentLlmExtractor 与 ShadowDedup
+契约，从已授权的来源单元及落点上下文提炼候选；`TeamLlmExtractor` 区分长期写作/协作规则（`user_fact` 严格原文字面）与确认共识/角色分工（`experience`），兼容 `kind`/`label` 归一化及 `[ID: ...]` 剥壳；展示与解析共用本批短号映射，来源必须能还原为本批输入，证据必须是连续原文。模型响应无法解析或顶层不是数组时，按请求标识记录错误类别并报告抽取失败；合法空数组表示零候选。正常解析后记录请求标识、候选总数、接受数和丢弃原因计数（含超过上限的候选），无需记录正文和标题。通用 AgentLlmExtractor 与 ShadowDedup
 继续使用各自策略，Team 落点默认值由文档落点规则统一提供，详见 S05 和 [群体记忆 F12](../../docs/features/control/F12-collective-memory.md)。
 
 经验整理按实际经验输入分组，有新增有效经验或新增有害归因时运行；待处理作者清除也可触发。不以 curated_spaces 作白名单；新增空间的 repro_unit 在运行时解析。skill 默认关闭，旧逐空间配置仅兼容策略覆盖。

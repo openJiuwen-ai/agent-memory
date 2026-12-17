@@ -834,28 +834,32 @@ def test_workswarm_ordinary_hook_write_recalled_by_task_hook_across_agent_and_se
         assert all("nebula long term storage requires postgres16" not in c for c in switched)
 
 
-def test_ordinary_business_project_isolation(swarm_hooks):
+@pytest.mark.parametrize("stored_project", ["repo-a", "proj-a", "default"])
+def test_ordinary_business_project_isolation(swarm_hooks, stored_project):
     hooks, user_sec, _ = swarm_hooks
     scene_ord_a = {"name": "agent", "agent": "agent_a"}
 
     # 同一安装空间、同一会话只切换业务项目，排除用户和会话隔离的影响。
-    def recall_business(project, turn_id):
+    def recall_business(project, turn_id, agent="agent_a"):
         return hooks.recall(user_sec, RecallRequest(
             host_session_id="sess_business", turn_id=turn_id, prompt="gamma-secret",
             project="proj-a", scene={
-                **scene_ord_a, "session": "sess_business", "project": project,
+                **scene_ord_a, "agent": agent, "session": "sess_business", "project": project,
             },
         ))
 
-    assert recall_business("repo-a", "write").status == "unbound"
+    assert recall_business(stored_project, "write").status == "unbound"
     captured = hooks.capture(user_sec, CaptureRequest(
         host_session_id="sess_business", turn_id="write", prompt="gamma-secret",
         answer="Record this architecture.", project="proj-a",
     ))
     assert captured.status == "committed"
-    assert "gamma-secret" in recall_business("repo-a", "same").view["text"]
+    assert "gamma-secret" in recall_business(stored_project, "same").view["text"]
     assert "gamma-secret" not in recall_business("repo-b", "other").view["text"]
     assert "gamma-secret" not in recall_business("", "empty").view["text"]
+    assert "gamma-secret" in recall_business(
+        stored_project, "shared", agent="agent_b",
+    ).view["text"]
 
 
 def test_read_md_file_user_profile_enforces_per_scope_authorization_across_agent_and_session(

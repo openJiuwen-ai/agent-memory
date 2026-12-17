@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import sysconfig
 from collections.abc import Callable, Mapping
+from pathlib import Path
 
 from jiuwen_memory.api import Scope
 from jiuwen_memory_entry.local.install import (
@@ -13,6 +17,35 @@ from jiuwen_memory_entry.local.install import (
     _write_record,
 )
 from jiuwen_memory_entry.local.scan import restore_after_connect, scan_ignore_snapshot
+
+
+def probe_programs(tmp_path, monkeypatch):
+    """Model installed programs only for fake host homes, without machine discovery."""
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+
+    programs = tmp_path / "programs"
+    programs.mkdir(exist_ok=True)
+    launchers = {}
+    for host in ("codex", "hermes", "dsh"):
+        launcher = programs / f"{host}.exe"
+        launcher.touch()
+        launchers[host] = launcher
+
+    def which(command):
+        launcher = launchers.get(command)
+        root = os.environ.get(f"JIUWEN_{command.upper()}_HOME", "")
+        return str(launcher) if launcher and root and Path(root).is_dir() else None
+
+    def desktop(host, directory):
+        return launchers["dsh"] if host == "dsh" and directory.is_dir() else None
+
+    monkeypatch.setattr(shutil, "which", which)
+    monkeypatch.setattr(sysconfig, "get_path", lambda *args: None)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    for variable in ("APPDATA", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / variable))
+    monkeypatch.setattr(windows_desktop, "winreg", None)
+    monkeypatch.setattr(windows_desktop, "first_launch_executable", desktop)
 
 
 def connect_double(

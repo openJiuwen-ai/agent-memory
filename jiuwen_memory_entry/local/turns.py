@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS pending_turn (
     scene            TEXT NOT NULL DEFAULT '{}',
     expires_at       REAL NOT NULL,
     route_required   INTEGER NOT NULL DEFAULT 0,
+    completion_reason TEXT,
     PRIMARY KEY (connector, project, host_session_id, turn_id)
 );
 CREATE TABLE IF NOT EXISTS turn_operation (
@@ -95,6 +96,7 @@ class PendingTurn:
     injected: tuple[str, ...] = ()
     scene: dict | None = None
     route_required: bool = False
+    completion_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +151,8 @@ class TurnStore:
                 self._conn.execute(
                     "ALTER TABLE pending_turn ADD COLUMN route_required INTEGER NOT NULL DEFAULT 0"
                 )
+            if "completion_reason" not in columns:
+                self._conn.execute("ALTER TABLE pending_turn ADD COLUMN completion_reason TEXT")
             operations = self._conn.execute("PRAGMA table_info(turn_operation)")
             if "scene_route" not in {row[1] for row in operations}:
                 self._conn.execute(
@@ -263,11 +267,26 @@ class TurnStore:
                 (key.connector, key.project, key.host_session_id, key.turn_id),
             )
 
+    def request_task_completion(self, key: TurnKey, task_id: str, reason: str) -> None:
+        """Freeze completion intent on the selected turn before capture starts."""
+        identity = (key.connector, key.project, key.host_session_id, key.turn_id)
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "UPDATE pending_turn SET completion_reason = ? "
+                "WHERE connector = ? AND project = ? AND host_session_id = ? AND turn_id = ? "
+                "AND task_id = ? AND expires_at > ? AND NOT EXISTS "
+                "(SELECT 1 FROM turn_operation WHERE connector = ? AND project = ? "
+                "AND host_session_id = ? AND turn_id = ?)",
+                (reason, *identity, task_id, self._clock(), *identity),
+            )
+            if not cursor.rowcount:
+                raise ConflictError("turn", message="no pending task turn available for completion")
+
     def get_pending(self, key: TurnKey) -> PendingTurn | None:
         with self._lock:
             row = self._conn.execute(
                 "SELECT task_id, binding_id, user_text, expires_at, injected, scene, "
-                "route_required FROM pending_turn "
+                "route_required, completion_reason FROM pending_turn "
                 "WHERE connector = ? AND project = ? AND host_session_id = ? AND turn_id = ? "
                 "AND expires_at > ?",
                 (
@@ -289,6 +308,7 @@ class TurnStore:
             injected=tuple(json.loads(row[4] or "[]")),
             scene=json.loads(row[5] or "{}") or None,
             route_required=bool(row[6]),
+            completion_reason=row[7],
         )
 
     def set_selection(self, selection: Selection) -> None:

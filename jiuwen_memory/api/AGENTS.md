@@ -68,10 +68,11 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 | `__init__.py` | Access 唯一公共导入面：重导出 Core API 所需类型、异常、装配函数、Trusted 初始化、SDK 本地视频导入预检与日志脱敏辅助函数；`assemble` 和 `assemble_runtime` 可用具名参数 `log_handler` 传入业务日志处理器；一次性维护工具用 `assemble_maintenance_ports` |
 | `access_security.py` | 公开安全装配辅助。提供 dev Authenticator 与 `register_trusted_principal`，Trusted 初始化委派实际认证器。私有 `_build_security_runtime` 从同一装配上下文选择并检查 Runtime，公开 mapping helper 复用它。`fixed_personal_owner` 沿用 Runtime 选择规则并读取插件声明 |
 | `managed_configuration.py` | `ManagedConfiguration`：通过可信宿主授权回调访问配置管理，不向页面暴露内核或存储 |
-| `personal_memory.py` | 按认证身份判定个人范围和历史记录归属，复用 MemoryAPI 做单条读取和检索候选限制；仅接受宿主附加的 Operator 管理视图属性放宽同组织范围发现 |
+| `memory_api_impl/personal_memory.py` | 按认证身份判定个人范围和历史记录归属，复用 MemoryAPI 做单条读取和检索候选限制；仅接受宿主附加的 Operator 管理视图属性放宽同组织范围发现 |
+| `memory_api_impl/shared_project_memory.py` | 项目共享 Scope 与过滤器构造、跨 Scope 名次合并；仅由 Local 受信接入和服务装配使用，公共函数由 `api/__init__.py` 统一重导出 |
 | `collective.py` | SDK 和受信 HTTP 宿主的群体坐标绑定与子集验证 |
 | `memory_api_impl/collective_ops.py` | 结构化来源写入和成员治理的 PEP；record_kind=daily + infer=False 的单源日记复用授权与写入流程，不调用抽取模型；读取成员事实后由 PDP 生成群体召回计划 |
-| `memory_api.py` | MemoryAPI 抽象接口：统一语义定义（add/batch_add/check_write/supports_video_ingest/prepare_video_ingest/submit_ingest/search/list/get/update/delete/evolve/read_md_file/edit_md_file/admin/inspect/trace/audit/grant/revoke/space 管理）；另有写入回执的进程内可信探测（`supports_operation_receipt` / `operation_receipt` / `receipt_evicted` / `receipt_epoch`），均为非抽象默认成员、不进传输契约 |
+| `memory_api.py` | MemoryAPI 抽象接口：统一语义定义（add/batch_add/check_write/supports_video_ingest/prepare_video_ingest/submit_ingest/search/list/get/update/delete/evolve/read_md_file/edit_md_file/admin/inspect/trace/audit/grant/revoke/space 管理）；另有写入回执的进程内可信探测（`supports_operation_receipt` / `operation_receipt` / `receipt_evicted` / `receipt_epoch`）和项目共享记忆装配能力（`supports_project_shared_memory`），均为非抽象默认成员、不进传输契约 |
 | `memory_api_impl/` | 具体实现目录 |
 | `memory_api_impl/assembly.py` / `managed_assembly.py` | 公开装配及托管配置注入（含写入编排：执行器、per-user 锁、`WriteOrchestrator`，并在 `deployment.multi_instance=true` 配进程内锁时装配失败）：assemble 返回 MemoryAPI；assemble_runtime 返回 api/authenticate/start/start_background/close 句柄，并在创建 SDK 时设置进程共用的日志输出；assemble_server_runtime 增量提供安全组合与共享 audit。私有 Kernel 持有原始端口。close 先停止准入，再等待 watcher/摄入/调度任务结束；wait=False 由单个收尾线程完成屏障与资源释放，wait=True 等待并报告异常；共享所有者统一关闭 shadow 和安全依赖 |
 | `memory_api_impl/local_memory_api.py` | LocalMemoryAPI facade：构造、属性，公开方法由 mixin 提供 |
@@ -122,6 +123,7 @@ API 边界保护路由预览、查询文本/上下文和批量回显；更新准
   包装接线遵循同一装配作用域和上游资源所有权/失败回滚生命周期。
 
 - **同步写入回执与条件删除**：`add` / `batch_add`（及其 `_async`）的可选 `operation_id` 标识一次逻辑写入：单条一张回执，批量整批一张（与单条同表、同键空间、同上限，回执 `scope` 为批级 `scope`（org 为空时补为调用方 org），未给则为 `Scope(org=调用方 org)`）。回执按认证主体与 operation_id 隔离、再校验目标 scope，不能跨空间探测；重放判据为正文一致（批量按各项正文顺序），不一致或同 ID 在途返回 `ConflictError`，单条与批量不共用同一 ID；重放返回首次的实际结果、不重写、不重试被拒项；`outputs[].created` 以 `t_ingest` 与本次调用起点比较，不设容差窗口。MCP `memory_add`/`memory_add_async`/`memory_batch_add`/`memory_batch_add_async` 透传 `operation_id`，HTTP/CLI 不暴露该参数。回执探测是 `MemoryAPI` 上**声明的非抽象能力**（`supports_operation_receipt()` 为真时 `operation_receipt` / `receipt_evicted` / `receipt_epoch` 必然可调），ABC 默认 `False`，`WriteOpsMixin` 覆盖为 `True`（它持有回执表）——持有回执表的装配必须覆盖，否则同步引擎不会探测、丢响应的写入全部落 `unconfirmed`（`tests/unit/api/test_add_operation_receipt.py` 与 `tests/unit/jiuwen_memory_entry/local/sync/test_engine_real_receipt.py` 用真实装配锁住）；调用方先查能力再探测、不得按 `hasattr` 猜，且不进传输契约。创建归属键 `sync_created_by` / `sync_initial_digest` 由调用方经创建入口（add / batch_add 的批级与逐项 `system_metadata`）写入，`_reject_kernel_system_metadata(creation=True)` 只在创建边界放行；内核不据其判定，只在去重合并与 `update` 时保留，`update` / `batch_update` 改写它们返回 `ValidationError`；不为此另设写入端口。`DeleteSelector.expected_digests` 只在 `supports_conditional_delete()` 为真时可用，摘要比较与删除须同一事务；不支持的后端必须拒绝该参数。本机同步引擎在默认后端上先本地比较摘要，再走不带 `expected_digests` 的普通删除，并在文档中说明非原子窗口。
+- **项目共享记忆能力**：装配器消费成对文档端口声明的 `StoreCapability.PROJECT_SHARED_MEMORY` 并结合文档写入开关，结果固定为 `supports_project_shared_memory()`；Local Service、Hook 与检索门禁只读取该能力，不解析 Markdown / Shadow 的 target 名。未声明、仅一端声明或未开启文档写入均保持原私有 Scope 行为。
 - **关闭失败必须可观察**：Runtime 在变更状态前校验 Scheduler 关闭上下文，逐步隔离收尾错误。无法确认后台组件停止时不释放 leader 锁或存储；确认停止后，锁释放失败仍继续存储清理。等待关闭汇报单个异常或 ExceptionGroup，影子索引清理失败不得静默吞掉。
 
 0. **写入 metadata 明确分区**

@@ -115,6 +115,34 @@ def test_missing_token_falls_back_to_a_read_only_receipt_probe(home, monkeypatch
     assert store.get_operation_by_id(operation.local_op_id).status == "committed"
 
 
+@pytest.mark.parametrize("http_status,expected", [(503, "partial"), (403, "stopped")])
+def test_committed_memory_receipt_does_not_complete_pending_task_close(
+    home, monkeypatch, http_status, expected,
+):
+    from types import SimpleNamespace
+
+    class Unavailable(FakeClient):
+        def post(self, path, payload, **kwargs):
+            return http_status, {}
+
+    store = TurnStore(home.data_dir / "turns.db")
+    operation = _operation(store, 1, "partial")
+    operation = store.update_operation(operation.local_op_id, request={
+        **operation.request, "task_completion": {"request_id": "close-1", "reason": "done"},
+    })
+    monkeypatch.setattr("jiuwen_memory_entry.local.recovery.ServiceClient", Unavailable)
+    recovery = OperationRecovery(
+        home, lambda: object(), store,
+        receipt_probe=lambda _: SimpleNamespace(status="committed", operation_id="k", refs=[]),
+    )
+    recovery.run_once()
+    saved = store.get_operation_by_id(operation.local_op_id)
+    assert saved.status == expected
+    assert saved.request["task_completion"] == operation.request["task_completion"]
+    assert saved.receipt["operation_id"] == "k"
+    store.close()
+
+
 def test_revoked_token_stops_a_partial_operation(home, monkeypatch):
     from types import SimpleNamespace
 

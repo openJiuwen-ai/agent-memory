@@ -250,6 +250,28 @@ def test_failed_start_leaves_a_diagnosable_service_log(tmp_path, monkeypatch):
     assert str(log) in str(error.value)
 
 
+def test_launch_anchors_relative_home_without_changing_caller_cwd(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from jiuwen_memory_entry.local import discovery
+
+    home = _home(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    relative = MemoryHome(Path(home.root.name))
+    commands = []
+
+    def spawn(_home, command, _kwargs, detached, _allow_systemd):
+        commands.append(command)
+        return None, detached
+
+    monkeypatch.setattr(discovery, "_spawn", spawn)
+    ready = _discovery(home=str(home.root))
+    monkeypatch.setattr(discovery, "live_discovery", lambda _: ready if commands else None)
+    assert discovery.ensure_service(relative, timeout=5) == ready, "service was not discovered"
+    assert commands[0][-1] == str(home.root), "detached launcher must receive an absolute home"
+    assert Path.cwd() == tmp_path, "launching the service changed the host directory"
+
+
 def test_windows_service_prefers_pythonw(tmp_path, monkeypatch):
     from jiuwen_memory_entry.local import discovery as discovery_module
     from jiuwen_memory_entry.local.discovery import _service_interpreter

@@ -66,3 +66,8 @@ def file_lock(
 def release_file_lock(descriptor: int) -> None:
     """Release a descriptor returned by :func:`acquire_file_lock`."""
     _ipc.close_lock(descriptor)
+
+
+def source_sync_lock_path(home, source_key: str) -> Path:
+    """One execution lock for every importer of the same host history."""
+    return private_directory(home.data_dir / "source-sync") / f"{source_key}.lock"

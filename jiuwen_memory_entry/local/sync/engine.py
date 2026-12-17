@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -61,6 +62,19 @@ def _metadata(item: ImportItem, digest: str, source_key: str = "") -> dict[str, 
     return metadata
 
 
+def _writes_for_check(plan: SyncPlan, preview: SyncReport) -> dict[str, str]:
+    writes = preview.pending if plan.pending_only else preview.writes
+    return writes | preview.blocked_digests if preview.blocked_digests else writes
+
+
+def _deletes_for_check(plan: SyncPlan, preview: SyncReport) -> frozenset[str]:
+    # A space-wide hold can hide previously approved deletions. Compare the
+    # missing sources exactly, without adding them to the executable plan.
+    if plan.deletes and preview.deferred_candidates:
+        return preview.deferred_candidates
+    return frozenset(preview.deletes)
+
+
 class ScanSyncMixin:
     """Plan-compatible scan path: readers report items, this layer owns ledger writes."""
 
@@ -101,16 +115,32 @@ class ScanSyncMixin:
         limit: int | None = None,
         install_lock: bool = True,
         plan: SyncPlan | None = None,
+        source_lock_path: Path | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> SyncReport:
         report = SyncReport()
-        lock = None
-        if install_lock and self.lock_path is not None:
-            lock = file_lock(
-                self.lock_path,
-                timeout=0.05,
-                conflict_message="sync already running for this install",
-            )
-            lock.__enter__()
+        locks = []
+        try:
+            if install_lock and self.lock_path is not None:
+                lock = file_lock(
+                    self.lock_path,
+                    timeout=0.05,
+                    conflict_message="sync already running for this install",
+                )
+                lock.__enter__()
+                locks.append(lock)
+            if not dry_run and source_lock_path is not None:
+                source_lock = file_lock(
+                    source_lock_path,
+                    timeout=0.05,
+                    conflict_message="sync already running for this source",
+                )
+                source_lock.__enter__()
+                locks.append(source_lock)
+        except BaseException:
+            for lock in reversed(locks):
+                lock.__exit__(None, None, None)
+            raise
         try:
             if not self.grant_still_valid(grant):
                 report.failed.append(("", "SyncAuthorizationChanged"))
@@ -122,12 +152,24 @@ class ScanSyncMixin:
                 logger.warning("Sync source scan failed (%s)", type(exc).__name__)
                 report.failed.append(("", f"source scan: {type(exc).__name__}"))
                 return report
+            report.record_source_truncations(access.truncated)
             if plan is not None and not plan.pending_only:
                 preview = self._run_scan(
                     security, install, result, access, grant,
-                    dry_run=True, since=since, limit=limit,
+                    dry_run=True, since=since, limit=limit, verify_plan=plan,
                 )
-                diff_plan(plan, preview.writes, frozenset(preview.deletes))
+                diff_plan(
+                    plan, _writes_for_check(plan, preview), _deletes_for_check(plan, preview),
+                )
+                if self._isolate_unconfirmed and (preview.blocked or grant.mirror_deletes):
+                    # Recovery may unblock a changed source or make mirror deletion
+                    # possible. Recheck the eligible subset under the space lock just
+                    # like Portal, without weakening the CLI's full scan check above.
+                    plan = replace(
+                        plan, pending_only=True, writes=preview.pending,
+                        deletes=plan.deletes if grant.mirror_deletes else frozenset(),
+                        read_issues=preview.read_issues,
+                    )
             if not dry_run:
                 # A crash leaves an unconfirmed op in the ledger; replay it before a
                 # new scan can allocate another operation id and duplicate the write.
@@ -167,19 +209,23 @@ class ScanSyncMixin:
                     preview = self._run_scan(
                         security, install, result, access, grant,
                         dry_run=True, since=since, limit=limit, target_presence=target_presence,
+                        verify_plan=plan,
                     )
                     if preview.failed:
                         return preview
                     if plan.read_issues != preview.read_issues:
                         raise PlanChanged("import preview could not be verified")
-                    deletes = frozenset(preview.deletes) if grant.mirror_deletes else frozenset()
-                    diff_plan(plan, preview.pending, deletes)
+                    deletes = (
+                        _deletes_for_check(plan, preview) if grant.mirror_deletes else frozenset()
+                    )
+                    diff_plan(plan, _writes_for_check(plan, preview), deletes)
                 return self._run_scan(
                     security, install, result, access, grant,
                     dry_run=dry_run, since=since, limit=limit, target_presence=target_presence,
+                    progress_callback=progress_callback,
                 )
         finally:
-            if lock is not None:
+            for lock in reversed(locks):
                 lock.__exit__(None, None, None)
 
     def _run_scan(
@@ -194,13 +240,28 @@ class ScanSyncMixin:
         since: datetime | None = None,
         limit: int | None = None,
         target_presence: dict[str, MemoryUnit | None] | None = None,
+        verify_plan: SyncPlan | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> SyncReport:
         report = SyncReport()
+
+        def filtered_text(raw_text: str) -> str:
+            return strip_context_blocks(self.filter(raw_text)).strip()
+
+        def record_blocked(blocked_key: str, raw_text: str) -> None:
+            report.blocked += 1
+            # Only recheck previously approved sources. The ledger digest may
+            # describe an older write, so verify the current filtered text.
+            if verify_plan is not None and blocked_key in verify_plan.writes:
+                current_text = filtered_text(raw_text)
+                if current_text:
+                    report.blocked_digests[blocked_key] = _digest(current_text)
+
         run_start = _now()
         install_id = install.install_id
         actor = _install_actor(install)
         scope = self.target_scope(actor.org, grant.target_space)
-        report.truncated.extend(access.truncated)
+        report.record_source_truncations(access.truncated)
         report.skipped += len(result.skipped)
         report.read_issues = tuple(sorted({f"{path}: {reason}" for path, reason in result.skipped}))
         if not result.items and not result.complete:
@@ -210,7 +271,10 @@ class ScanSyncMixin:
         seen: set[str] = set()
         legacy_groups: dict[tuple[str, str], dict[str, object]] = {}
         blocked_profiles: set[tuple[str, str]] = set()
-        for item in result.items:
+        total_items = len(result.items)
+        for index, item in enumerate(result.items, 1):
+            if progress_callback is not None:
+                progress_callback(index - 1, total_items)
             item_id = item.item_id or item.frozen_item_id
             if self._reextract is not None and item_id.kind != "session_turn":
                 continue
@@ -219,10 +283,11 @@ class ScanSyncMixin:
             if self._isolate_unconfirmed or self._retry_writes is not None:
                 # The source identity is stable across grant and content changes.
                 source = self.ledger.get_source(install_id, root, str(item_id), grant.target_space)
-                if source is not None and source.state in {"writing", "unconfirmed"}:
+                if source is not None and source.needs_confirmation:
+                    seen.add(key)
                     if item_id.kind == "profile":
                         blocked_profiles.add((root, item_id.collection))
-                    report.blocked += 1
+                    record_blocked(key, item.text)
                     continue
                 if self._retry_writes is not None:
                     if (
@@ -272,7 +337,7 @@ class ScanSyncMixin:
                             "units": legacy_units,
                             "blocked": (
                                 self._isolate_unconfirmed and legacy_source is not None
-                                and legacy_source.state in {"writing", "unconfirmed"}
+                                and legacy_source.needs_confirmation
                             ),
                             "all": set(),
                             "ok": set(),
@@ -282,9 +347,10 @@ class ScanSyncMixin:
                 if group is not None:
                     group["all"].add(key)
                     if group["blocked"]:
-                        report.blocked += 1
+                        seen.add(key)
+                        record_blocked(key, item.text)
                         continue
-            text = strip_context_blocks(self.filter(item.text)).strip()
+            text = filtered_text(item.text)
             if not text:
                 report.skipped += 1
                 if group is not None:
@@ -503,6 +569,8 @@ class ScanSyncMixin:
                     self.ledger.put_source(pending_source)
                     report.unconfirmed += 1
                     report.unconfirmed_writes.append((key, type(exc).__name__))
+        if progress_callback is not None:
+            progress_callback(total_items, total_items)
         full_scan = since is None and limit is None
         if not dry_run and full_scan and not replaying:
             for (root, collection), group in legacy_groups.items():
@@ -523,10 +591,17 @@ class ScanSyncMixin:
                     list(group["units"]),
                 )
                 report.updated += 1
-        if self.ledger.unconfirmed_ops(grant.target_space):
-            report.truncated.append("deletion deferred: unconfirmed sync operation")
-            return report
-        if not dry_run:
+        # Unknown references protect the entire space. Report a deferral only
+        # for work this grant would actually clean up, never as a read truncation.
+        defer_deletes = self.ledger.has_unconfirmed_ops(grant.target_space)
+        if defer_deletes:
+            report.deletion_deferred = any(
+                row.source_key.startswith(prefix)
+                for row in self.ledger.pending_for_space(grant.target_space)
+            )
+            if not dry_run and (not grant.mirror_deletes or report.deletion_deferred):
+                return report
+        elif not dry_run:
             if not self.grant_still_valid(grant):
                 report.failed.append(("", "SyncAuthorizationChanged"))
                 report.truncated.append("sync authorization changed")
@@ -596,7 +671,17 @@ class ScanSyncMixin:
                 continue
             if source.item_id.split("|", 1)[0] not in grant.types:
                 continue
+            if defer_deletes and grant.mirror_deletes and not report.deletion_deferred:
+                row = self.ledger.get(install_id, source_key)
+                if source.refs or (row is not None and row.unit_ids):
+                    report.deletion_deferred = True
+                    if not dry_run:
+                        return report
             missing.append(source_key)
+        if defer_deletes:
+            if dry_run and len(missing) <= len(seen):
+                report.deferred_candidates = frozenset(missing)
+            return report
         if missing and len(missing) > len(seen):
             report.truncated.append("deletion deferred: more than half of the source is missing")
             return report
@@ -959,7 +1044,7 @@ def _record_empty_extraction(self, source: SourceRow) -> bool:
 def _recover_source(self, source: SourceRow, security=None) -> RecoveryVerdict:
     if source.state in {"prepared", "retryable"}:
         return RecoveryVerdict("resend")
-    if source.state in {"writing", "unconfirmed"}:
+    if source.needs_confirmation:
         probe_checked = False
         # 能力先声明再探测：supports_operation_receipt() 为真时三个回执成员必然可调。
         if source.op_id and self.api.supports_operation_receipt():
@@ -1060,7 +1145,7 @@ def _get_output(api, unit_id: str, scope: Scope, security):
 def _delete_outputs(self, security, unit_ids: list[str], *, space: str):
     deleted: list[str] = []
     retained: list[str] = []
-    if space and self.ledger.unconfirmed_ops(space):
+    if space and self.ledger.has_unconfirmed_ops(space):
         # Unknown references may exist anywhere in this space; no destructive
         # cleanup is safe until every operation is conclusive.
         return deleted, list(unit_ids)

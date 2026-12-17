@@ -136,7 +136,9 @@ def _hooks(tmp_path) -> dict:
 
 
 @pytest.mark.parametrize("host", ["codex", "hermes"])
-def test_ambiguous_legacy_config_reports_a_specific_migration_issue(home, tmp_path, monkeypatch, host):
+def test_ambiguous_legacy_config_reports_a_specific_migration_issue(
+    home, tmp_path, monkeypatch, host
+):
     import sys
 
     import tomlkit
@@ -181,6 +183,32 @@ def test_swarm_cli_defaults_to_plugin_controlled_capture(home, monkeypatch):
     assert "capture" not in json.loads(record.read_text(encoding="utf-8"))
 
 
+def test_connect_skips_status_from_old_runtime_when_reload_is_deferred(home, monkeypatch):
+    monkeypatch.setattr(install_module, "step_reload", lambda *_args: True)
+
+    def fail_status(*_args):
+        raise AssertionError("old runtime status must not be checked")
+
+    monkeypatch.setattr(install_module, "step_status", fail_status)
+
+    result = connect(home, "codex", hooks=False)
+
+    assert result.state == "complete"
+
+
+def test_connect_stops_before_host_write_when_service_instance_changes(home, monkeypatch):
+    def fail_reload(*_args):
+        raise ValidationError("service instance changed during connect")
+
+    monkeypatch.setattr(install_module, "step_reload", fail_reload)
+
+    result = connect(home, "codex", hooks=False)
+
+    assert result.state == "incomplete"
+    assert result.message == "service instance changed during connect"
+    assert not (Path(os.environ["JIUWEN_CODEX_HOME"]) / "config.toml").exists()
+
+
 def test_new_host_selects_capture_and_install_identity_through_registry(home, monkeypatch):
     host = "registered-host"
     monkeypatch.setitem(HOSTS, host, replace(
@@ -198,6 +226,230 @@ def test_new_host_selects_capture_and_install_identity_through_registry(home, mo
     assert connect(
         home, host, capture="task", write_host_config=False,
     ).state == "incomplete"
+
+
+def test_connected_dsh_profile_rejects_policy_change_without_rewriting(
+    home, tmp_path, monkeypatch
+):
+    root = tmp_path / "dsh"
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    install_id = "dsh-0123456789abcdef"
+    install_module._write_record(
+        home,
+        install_module.Installation(
+            install_id=install_id,
+            host="dsh",
+            connector_id=install_id,
+            actor=Scope(org="local", agent=install_id),
+            project="default",
+            state=install_module.STATE_CONNECTED,
+            capture="task",
+            instance=install_module.InstanceRef("dsh", str(root), profile="desktop"),
+        ),
+    )
+
+    result = connect(home, "dsh", profile="desktop", capture="off")
+
+    assert result.state == "incomplete"
+    assert "requested capture not applied" in result.message
+    assert install_module._load_install(home, install_id).capture == "task"
+    assert FakeClient.calls == []
+
+
+def test_connected_dsh_reconnect_repairs_missing_mcp_with_same_token(
+    home, tmp_path, monkeypatch
+):
+    root = tmp_path / "dsh"
+    (root / "profiles" / "desktop").mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+
+    first = connect(home, "dsh", profile="desktop", confirm=lambda _text: True)
+
+    assert first.state == "complete", first.message
+    patch = root / "profiles" / "desktop" / "cordis.patch.yml"
+    token_path = home.installs_dir / first.install_id / "token"
+    token = token_path.read_bytes()
+    assert patch.is_file()
+    current = install_module._load_install(home, first.install_id)
+    install_module._update_record(home, current, mcp_check="mcp_missing")
+    patch.unlink()
+
+    second = connect(home, "dsh", profile="desktop", confirm=lambda _text: True)
+
+    assert second.state == "complete", second.message
+    assert second.install_id == first.install_id
+    assert patch.is_file()
+    assert token_path.read_bytes() == token
+    assert len(list(home.installs_dir.glob("*/install.json"))) == 1
+    assert install_module._load_install(home, first.install_id).mcp_check == "verified"
+
+
+def test_connected_dsh_reconnect_reports_modified_mcp_without_rewriting(
+    home, tmp_path, monkeypatch
+):
+    root = tmp_path / "dsh"
+    (root / "profiles" / "desktop").mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    first = connect(home, "dsh", profile="desktop", confirm=lambda _text: True)
+    patch = root / "profiles" / "desktop" / "cordis.patch.yml"
+    data = yaml.safe_load(patch.read_text(encoding="utf-8"))
+    data[0]["insert"][0]["config"]["args"] = ["-m", "other_module"]
+    patch.write_text(yaml.safe_dump(data), encoding="utf-8")
+    before = patch.read_bytes()
+    token = (home.installs_dir / first.install_id / "token").read_bytes()
+
+    second = connect(home, "dsh", profile="desktop", confirm=lambda _text: True)
+
+    assert second.state == "incomplete"
+    assert second.issue == "host_config_conflict"
+    assert patch.read_bytes() == before
+    assert (home.installs_dir / first.install_id / "token").read_bytes() == token
+    assert len(list(home.installs_dir.glob("*/install.json"))) == 1
+
+
+def _legacy_shared_dsh(home, root, monkeypatch):
+    from jiuwen_memory_entry.local.hosts.dsh import DshMcpWriter
+
+    for profile in ("desktop", "web"):
+        (root / "profiles" / profile).mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    install_id = "dsh-0123456789abcdef"
+    legacy = install_module.Installation(
+        install_id=install_id,
+        host="dsh",
+        connector_id=install_id,
+        actor=Scope(org="local", agent=install_id),
+        project="default",
+        state=install_module.STATE_CONNECTED,
+        mcp_check="verified",
+        hooks=False,
+        profile="default",
+    )
+    install_module._write_record(home, legacy)
+    written = DshMcpWriter().merge(install_module._host_install(home, legacy))
+    legacy = install_module._update_record(
+        home, legacy, entries=[install_module._entry_record(entry) for entry in written]
+    )
+    install_module.step_token(home, legacy)
+    install_module.step_connector(home, legacy)
+    return legacy
+
+
+def test_connect_rejects_active_legacy_shared_dsh_without_migrating(
+    home, tmp_path, monkeypatch
+):
+    legacy = _legacy_shared_dsh(home, tmp_path / "dsh", monkeypatch)
+    before = install_module._record_path(home, legacy.install_id).read_bytes()
+    token_path = home.installs_dir / legacy.install_id / "token"
+    token = token_path.read_bytes()
+
+    result = connect(home, "dsh", profile="desktop", confirm=lambda _text: True)
+
+    assert result.state == "incomplete"
+    assert "conflicting DSH installations" in result.message
+    assert len(list(home.installs_dir.glob("*/install.json"))) == 1
+    assert install_module._record_path(home, legacy.install_id).read_bytes() == before
+    assert token_path.read_bytes() == token
+
+
+def test_disconnected_legacy_shared_dsh_does_not_block_profile_reconnect(
+    home, tmp_path, monkeypatch
+):
+    legacy = _legacy_shared_dsh(home, tmp_path / "dsh", monkeypatch)
+    disconnect(home, legacy.install_id)
+    stored = install_module._load_install(home, legacy.install_id)
+    assert stored.state == install_module.STATE_DISCONNECTED
+    assert stored.entries == []
+    assert set(stored.disconnected_profiles) == {"desktop", "web"}
+
+    desktop = connect(home, "dsh", profile="desktop", confirm=lambda _text: True)
+    web = connect(home, "dsh", profile="web", confirm=lambda _text: True)
+
+    assert desktop.state == web.state == "complete"
+    assert len({legacy.install_id, desktop.install_id, web.install_id}) == 3
+    assert len(list(home.installs_dir.glob("*/install.json"))) == 3
+    retained = install_module._load_install(home, legacy.install_id)
+    assert retained.state == install_module.STATE_DISCONNECTED
+    assert retained.entries == []
+
+    root = tmp_path / "dsh"
+    for profile, install_id in (
+        ("desktop", desktop.install_id),
+        ("web", web.install_id),
+    ):
+        patch = root / "profiles" / profile / "cordis.patch.yml"
+        assert install_id in patch.read_text(encoding="utf-8")
+
+
+def test_default_connect_rejects_legacy_shared_dsh_without_migrating(
+    home, tmp_path, monkeypatch
+):
+    from jiuwen_memory_entry.local.hosts.dsh import DshMcpWriter
+
+    legacy = _legacy_shared_dsh(home, tmp_path / "dsh", monkeypatch)
+    token_path = home.installs_dir / legacy.install_id / "token"
+    token = token_path.read_bytes()
+    assert {ref.profile for ref in install_module.covered_instances(legacy)} == {
+        "desktop",
+        "web",
+    }
+
+    assert cli.main(["connect", "dsh", "--yes", "--home", str(home.root)]) == 1
+
+    records = list(home.installs_dir.glob("*/install.json"))
+    assert len(records) == 1
+    stored = install_module._load_install(home, legacy.install_id)
+    assert install_module.install_instance_ref(stored).profile == "default"
+    assert {ref.profile for ref in install_module.covered_instances(stored)} == {
+        "desktop",
+        "web",
+    }
+    assert token_path.read_bytes() == token
+    host_install = install_module._host_install(home, stored)
+    for profile in ("desktop", "web"):
+        assert DshMcpWriter().verify(replace(host_install, profile=profile))
+
+
+def test_dsh_conflicting_records_fail_before_install_side_effects(home, tmp_path, monkeypatch):
+    root = tmp_path / "dsh"
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    for install_id in ("dsh-first", "dsh-second"):
+        install_module._write_record(
+            home,
+            install_module.Installation(
+                install_id=install_id,
+                host="dsh",
+                connector_id=install_id,
+                actor=Scope(org="local", agent=install_id),
+                project="default",
+                state=install_module.STATE_CONNECTED,
+                instance=install_module.InstanceRef("dsh", str(root), profile="web"),
+            ),
+        )
+    assert install_module.dsh_profile_status(
+        home, install_module.InstanceRef("dsh", str(root), profile="web")
+    ).state == "conflict"
+
+    result = connect(home, "dsh", profile="web")
+
+    assert result.state == "incomplete"
+    assert "conflicting DSH installations" in result.message
+    assert FakeClient.calls == []
+    assert len(list(home.installs_dir.glob("*/install.json"))) == 2
+
+
+def test_dsh_host_directory_accepts_a_path_alias(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("symlink creation is privilege-dependent on Windows")
+    real = tmp_path / "real-dsh"
+    real.mkdir()
+    alias = tmp_path / "alias-dsh"
+    alias.symlink_to(real, target_is_directory=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(real))
+
+    assert install_module.host_directory_matches(
+        install_module.InstanceRef("dsh", str(alias), profile="desktop")
+    )
 
 
 @pytest.mark.parametrize("capture", ["off", "task"])
@@ -497,7 +749,12 @@ def test_concurrent_connects_keep_both_connections(home, tmp_path, monkeypatch):
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(
             pool.map(
-                lambda host: connect(home, host, confirm=lambda _text: True),
+                lambda host: connect(
+                    home,
+                    host,
+                    profile="desktop" if host == "dsh" else "",
+                    confirm=lambda _text: True,
+                ),
                 ("codex", "dsh"),
             )
         )

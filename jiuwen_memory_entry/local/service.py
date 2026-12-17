@@ -24,8 +24,10 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Sequence
+from concurrent.futures import wait as wait_for_searches
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from copy import deepcopy
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from jiuwen_memory_entry.local.client import SYNC_REQUEST_TIMEOUT, ServiceClient
@@ -37,11 +39,13 @@ if str(_src) not in sys.path:
 
 from jiuwen_memory.api import (  # noqa: E402
     PERSONAL_OPERATOR_VIEW,
+    SHARED_PROJECT_SEARCH_HEADER,
     AgentMemoryError,
     AuthenticationError,
     ConflictError,
     LocalTokenStore,
     PermissionDeniedError,
+    RateLimitedError,
     RequestSecurityContext,
     Role,
     Scope,
@@ -49,8 +53,13 @@ from jiuwen_memory.api import (  # noqa: E402
     Surface,
     ValidationError,
     bind_collective_context,
+    collective_coordinates,
+    merge_ranked_results,
     new_request_context,
+    shared_project_filters,
+    shared_project_scope,
 )
+from jiuwen_memory_entry.core.api_contract import invoke_api, parse_request  # noqa: E402
 from jiuwen_memory_entry.core.auth_middleware import (  # noqa: E402
     authenticated,
     credentials_from_headers,
@@ -78,8 +87,10 @@ from jiuwen_memory_entry.local.install import (  # noqa: E402
     _install_dir,
     _load_install,
     _read_record,
+    covered_instances,
     effective_capture,
 )
+from jiuwen_memory_entry.local.locks import source_sync_lock_path  # noqa: E402
 from jiuwen_memory_entry.local.maintenance import claim_secret  # noqa: E402
 from jiuwen_memory_entry.local.profile import project_profile_context  # noqa: E402
 from jiuwen_memory_entry.local.scan import (  # noqa: E402
@@ -200,6 +211,77 @@ class _LocalHttpServer(HttpServer):
         self._service = service
         self.classify_task_document = getattr(runtime, "classify_task_document", None)
         self.write_captured_task_document = getattr(runtime, "write_captured_task_document", None)
+        self._search_recall_executor = RecallExecutor()
+
+    def close(self, *, wait=True):
+        self._search_recall_executor.close(wait=True)
+        super().close(wait=wait)
+
+    def invoke_memory_request(self, verb, payload, security, *, headers=None):
+        """Run the bounded project-shared read for a trusted Local Work/Code client."""
+        if (
+            verb != "search"
+            or headers is None
+            or headers.get(SHARED_PROJECT_SEARCH_HEADER) != "1"
+        ):
+            return super().invoke_memory_request(verb, payload, security, headers=headers)
+        arguments = parse_request("search", payload)
+        context = arguments["context"]
+        scope = context.scope
+        collective = (
+            isinstance(security, RequestSecurityContext)
+            and collective_coordinates(security) is not None
+        )
+        if (
+            context.extensions
+            or collective
+            or not self._service.shared_project_recall_allowed(security, scope)
+        ):
+            return super().invoke_memory_request(verb, payload, security, headers=headers)
+        shared_scope = shared_project_scope(scope)
+        shared_filters = shared_project_filters(
+            payload.get("filters"), replace_project=True,
+        )
+        if shared_scope is None or shared_filters is None:
+            return super().invoke_memory_request(verb, payload, security, headers=headers)
+        shared_payload = deepcopy(payload)
+        shared_payload["context"] = {**shared_payload["context"], "scope": asdict(shared_scope)}
+        shared_payload["filters"] = shared_filters
+        searches = self._search_recall_executor.try_submit_pair(
+            lambda: invoke_api(self.api, "search", payload, security),
+            lambda: invoke_api(self.api, "search", shared_payload, security),
+        )
+        if searches is None:
+            raise RateLimitedError("local project-shared search capacity exhausted")
+        private_future, shared_future = searches
+        wait_for_searches(searches)
+        private_error = None
+        shared_error = None
+        try:
+            private = private_future.result()
+        except PermissionDeniedError as exc:
+            private = None
+            private_error = exc
+        try:
+            shared = shared_future.result()
+        except PermissionDeniedError as exc:
+            shared = None
+            shared_error = exc
+        if private is None and shared is None:
+            raise private_error or shared_error
+        if private is None:
+            logger.warning(
+                "Project-shared recall fell back to shared scope after private scope was denied"
+            )
+            return shared
+        if shared is None:
+            return private
+        top_k = min(int(arguments.get("top_k") or 10), 100)
+        items = merge_ranked_results(
+            [private.get("items", []), shared.get("items", [])], top_k, id_key="unit_id"
+        )
+        errors = [*private.get("errors", []), *shared.get("errors", [])]
+        return {**private, "items": items, **({"errors": errors} if errors else {})}
 
     def browser_memory_context(self, verb, security, write_scope, task_memory_scope):
         """Bind target installations, then apply the local Operator management view."""
@@ -375,6 +457,8 @@ class _LocalHttpServer(HttpServer):
                     return srv.local_sync_recover(self)
                 if path == "/local/sync/status":
                     return srv.local_sync_status(self)
+                if path == "/local/sync/task":
+                    return srv.local_sync_task(self)
                 if path == "/local/sync/revoke":
                     return srv.local_sync_revoke(self)
                 if path in {
@@ -382,6 +466,7 @@ class _LocalHttpServer(HttpServer):
                     "/local/hook/capture",
                     "/local/hook/retry",
                     "/local/hook/bind-task",
+                    "/local/hook/complete-task",
                 }:
                     return srv.local_hook(self)
                 if service.reloading:
@@ -444,6 +529,9 @@ class _LocalHttpServer(HttpServer):
 
     def local_sync_status(self, handler) -> None:
         self._local_sync_status(handler)
+
+    def local_sync_task(self, handler) -> None:
+        self._local_sync_task(handler)
 
     def local_sync_revoke(self, handler) -> None:
         self._local_sync_revoke(handler)
@@ -533,7 +621,6 @@ class _LocalHttpServer(HttpServer):
             COLLECTIVE_MANAGEMENT_OPERATIONS,
             COLLECTIVE_MANAGER_ID,
         )
-        from jiuwen_memory_entry.core.api_contract import invoke_api
 
         request_id = self._request_id()
         try:
@@ -672,6 +759,7 @@ class _LocalHttpServer(HttpServer):
                         "protocol": discovery.PROTOCOL_VERSION,
                         "detached": self._service.detached,
                         "reloading": self._service.reloading,
+                        "reload_deferred": self._service.reload_deferred(),
                         "reload_generation": self._service.reload_generation,
                         "actor": {
                             name: getattr(security.auth.actor, name)
@@ -862,6 +950,8 @@ class _LocalHttpServer(HttpServer):
             )
 
     def _local_sync(self, handler) -> None:
+        from jiuwen_memory_entry.local.sync.tasks import SyncTaskError
+
         request_id = self._request_id()
         try:
             with self._security(handler, request_id) as security:
@@ -881,6 +971,15 @@ class _LocalHttpServer(HttpServer):
                 if grant is None or grant.revoked or not grant.roots:
                     handler.send(403, {"error": "SyncNotAllowed"}, request_id=request_id)
                     return
+                dry_run = bool(body.get("dry_run", False))
+                task_id = body.get("task_id")
+                if not dry_run and task_id is not None:
+                    existing = self._service.sync_tasks.existing(
+                        task_id, install.install_id, str(body.get("plan_id") or ""),
+                    )
+                    if existing is not None:
+                        handler.send(202, existing, request_id=security.request_id)
+                        return
                 forbidden = {"dir", "project", "sessions", "types", "mirror_deletes", "roots"}
                 if forbidden & set(body):
                     handler.send(
@@ -940,7 +1039,27 @@ class _LocalHttpServer(HttpServer):
                     from datetime import datetime
 
                     since = datetime.fromisoformat(str(body["since"]))
-                dry_run = bool(body.get("dry_run", False))
+                limit = int(body["limit"]) if body.get("limit") else None
+                if not dry_run and task_id is not None:
+                    if self._service.reloading:
+                        handler.send(503, {"error": "Reloading"}, request_id=request_id)
+                        return
+                    try:
+                        self.register_profile_owner(security)
+                        task = self._service.sync_tasks.submit(
+                            task_id,
+                            install.install_id,
+                            plan.plan_id,
+                            lambda progress: self._service.run_sync_task(
+                                security, install, grant, plan, since=since, limit=limit,
+                                progress_callback=progress,
+                            ),
+                        )
+                    except SyncTaskError as exc:
+                        handler.send(409, {"error": str(exc)}, request_id=request_id)
+                        return
+                    handler.send(202, task, request_id=security.request_id)
+                    return
                 ledger = SyncLedger(
                     self._service.home.data_dir / "local_sync.db", read_only=dry_run
                 )
@@ -953,6 +1072,7 @@ class _LocalHttpServer(HttpServer):
                         ),
                         receipt_epoch=self._service.api.receipt_epoch,
                         grant_check=self._service.sync_grant_check(install, grant),
+                        isolate_unconfirmed=True,
                     )
                     reader = reader_factory()
                     if not hasattr(reader, "scan"):
@@ -971,8 +1091,9 @@ class _LocalHttpServer(HttpServer):
                             grant,
                             dry_run=dry_run,
                             since=since,
-                            limit=int(body["limit"]) if body.get("limit") else None,
+                            limit=limit,
                             plan=plan,
+                            source_lock_path=self._service.sync_source_lock_path(install),
                         )
                     except PlanChanged as exc:
                         handler.send(
@@ -996,7 +1117,7 @@ class _LocalHttpServer(HttpServer):
                     )
                     report.plan_id = plan.plan_id
                 handler.send(200, report.as_dict(), request_id=security.request_id)
-        except ConflictError as exc:
+        except (ConflictError, SyncTaskError) as exc:
             handler.send(409, {"error": str(exc)}, request_id=request_id)
         except AuthenticationError:
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
@@ -1068,7 +1189,6 @@ class _LocalHttpServer(HttpServer):
         try:
             with self._security(handler, request_id) as security:
                 self._json_body(handler)
-                from dataclasses import asdict
 
                 from jiuwen_memory_entry.local.install import _load_install
                 from jiuwen_memory_entry.local.sync.engine import SyncEngine
@@ -1089,6 +1209,7 @@ class _LocalHttpServer(HttpServer):
                         lock_path=self._service.sync_lock_path(install.install_id),
                         receipt_epoch=self._service.api.receipt_epoch,
                         grant_check=self._service.sync_grant_check(install, grant),
+                        isolate_unconfirmed=True,
                     )
                     report = engine.recover_space(
                         security,
@@ -1151,13 +1272,6 @@ class _LocalHttpServer(HttpServer):
                             current_keys = set(report.writes)
                 try:
                     space = grant.target_space if grant is not None else ""
-                    ops = []
-                    for op in ledger.unconfirmed_ops(space) if space else []:
-                        if any(
-                            source.install_id == install.install_id
-                            for source in ledger.sources_by_op(op)
-                        ):
-                            ops.append(op)
                     prefix = f"{grant.grant_id}|{space}|" if grant is not None else ""
                     pending = [
                         row
@@ -1168,6 +1282,12 @@ class _LocalHttpServer(HttpServer):
                         source for source in ledger.sources_for_install(install.install_id)
                         if source.target_space == space
                     ]
+                    # Only disclose the presence of other installations' operations.
+                    ops = ledger.unconfirmed_ops(space) if space else []
+                    own_ops = {}
+                    for source in sources:
+                        if source.needs_confirmation:
+                            own_ops.setdefault(source.op_id, []).append(source)
                     unconfirmed = [
                         {
                             "op": op,
@@ -1180,10 +1300,11 @@ class _LocalHttpServer(HttpServer):
                                     "refs": source.refs,
                                     "pending_refs": source.pending_refs,
                                 }
-                                for source in ledger.sources_by_op(op)
+                                for source in own_ops.get(op, ())
                             ],
                         }
                         for op in ops
+                        if op in own_ops
                     ]
                 finally:
                     ledger.close()
@@ -1202,6 +1323,7 @@ class _LocalHttpServer(HttpServer):
                     {
                         "grant": install.sync or {},
                         "unconfirmed": unconfirmed,
+                        "other_install_unconfirmed": any(op not in own_ops for op in ops),
                         "pending_cleanups": len(pending),
                         "retained": sorted({row.unit_id for row in pending}),
                         "missing_from_source": [
@@ -1219,6 +1341,30 @@ class _LocalHttpServer(HttpServer):
             handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
         except Exception as exc:  # noqa: BLE001
             logger.exception("sync status failed")
+            handler.send(500, {"error": type(exc).__name__}, request_id=request_id)
+
+    def _local_sync_task(self, handler) -> None:
+        request_id = self._request_id()
+        try:
+            with self._security(handler, request_id) as security:
+                body = self._json_body(handler)
+                if body is None:
+                    return
+                if set(body) != {"task_id"} or not isinstance(body.get("task_id"), str):
+                    handler.send(400, {"error": "task_id is required"}, request_id=request_id)
+                    return
+                policy = self._service.install_policy(security)
+                task = self._service.sync_tasks.get(body["task_id"], policy.install_id)
+                if task is None:
+                    handler.send(404, {"error": "NotFound"}, request_id=request_id)
+                    return
+                handler.send(200, task, request_id=security.request_id)
+        except AuthenticationError:
+            handler.send(401, {"error": "AuthenticationError"}, request_id=request_id)
+        except ValidationError as exc:
+            handler.send(403, {"error": str(exc)}, request_id=request_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("sync task status failed")
             handler.send(500, {"error": type(exc).__name__}, request_id=request_id)
 
     def _local_sync_revoke(self, handler) -> None:
@@ -1419,6 +1565,16 @@ class _LocalHttpServer(HttpServer):
                             and fresh_grant.target_space == grant.target_space
                         )
 
+                    def unconfirmed_conflict() -> None:
+                        handler.send(
+                            409,
+                            {
+                                "error": "unconfirmed sync operation requires recovery",
+                                "conflict": True,
+                            },
+                            request_id=request_id,
+                        )
+
                     if action == "delete":
                         with file_lock(
                             self._service.sync_lock_path(install.install_id),
@@ -1442,6 +1598,10 @@ class _LocalHttpServer(HttpServer):
                                     str(item_id),
                                     grant.target_space,
                                 )
+                                # Forgetting the source would let a later scan repeat the write.
+                                if source is not None and source.needs_confirmation:
+                                    unconfirmed_conflict()
+                                    return
                                 unit_ids = list(row.unit_ids) if row else []
                                 if source is not None:
                                     unit_ids.extend(source.refs)
@@ -1494,6 +1654,7 @@ class _LocalHttpServer(HttpServer):
                         lock_path=self._service.sync_lock_path(install.install_id),
                         receipt_epoch=self._service.api.receipt_epoch,
                         grant_check=lambda _grant: current_grant(),
+                        isolate_unconfirmed=True,
                     )
                     with file_lock(
                         self._service.sync_lock_path(install.install_id),
@@ -1515,7 +1676,11 @@ class _LocalHttpServer(HttpServer):
                             grant,
                             limit=1,
                             install_lock=False,
+                            source_lock_path=self._service.sync_source_lock_path(install),
                         )
+                    if report.total_unconfirmed:
+                        unconfirmed_conflict()
+                        return
                     if report.failed or report.truncated:
                         reason = (
                             report.failed[0][1]
@@ -1723,46 +1888,44 @@ class _LocalAgentImportTarget:
     def prepare_home(_home: MemoryHome) -> None:
         return None
 
-    def installation_active(self, home: MemoryHome, install_id: str) -> bool:
+    def installation_active(self, home: MemoryHome, security: RequestSecurityContext) -> bool:
+        install_id = self.target_install_id
+        install = _load_install(home, install_id)
+        if install is None or install.state != STATE_CONNECTED:
+            return False
+        if (install.actor.org, install.project, install.actor.user) != (
+            self.scope.org, self.scope.space, self.scope.user,
+        ):
+            return False
+        token_path = home.installs_dir / install_id / "token"
+        try:
+            token = token_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            return False
         store = LocalTokenStore(self.token_db)
         try:
-            for current_id in dict.fromkeys((self.target_install_id, install_id)):
-                install = _load_install(home, current_id)
-                if install is None or install.state != STATE_CONNECTED:
-                    return False
-                target_scope_changed = (
-                    self.scope.org != install.actor.org
-                    or self.scope.space != install.project
-                    or self.scope.user != install.actor.user
-                )
-                if current_id == self.target_install_id and target_scope_changed:
-                    return False
-                token_path = home.installs_dir / current_id / "token"
-                try:
-                    token = token_path.read_text(encoding="utf-8").strip()
-                except (OSError, UnicodeError):
-                    return False
-                auth = store.resolve(token) if token else None
-                if (
-                    auth is None
-                    or auth.actor != install.actor
-                    or store.install_for_digest(auth.credential_id) != current_id
-                ):
-                    return False
-            return True
+            auth = store.resolve(token) if token else None
+            if auth is None or auth.actor != install.actor:
+                return False
+            return (
+                (auth.credential_id, auth.actor, auth.role)
+                == (security.auth.credential_id, security.auth.actor, security.auth.role)
+                and store.install_for_digest(auth.credential_id) == install_id
+            )
         finally:
             store.close()
 
     @staticmethod
-    def source_roots(home: MemoryHome, install):
-        from jiuwen_memory_entry.local.portal_catalog import ImportSources
+    def source_roots(home: MemoryHome, source_key: str):
+        from jiuwen_memory_entry.local.portal_catalog import ImportSource
 
         try:
             completed = subprocess.run(
                 [
                     sys.executable, "-m", "jiuwen_memory_entry.local.portal_agents",
-                    str(home.root), "sources", install.install_id,
+                    str(home.root), "sources", source_key,
                 ],
+                env=home.worker_env(),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
@@ -1770,22 +1933,24 @@ class _LocalAgentImportTarget:
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return ImportSources()
+            return None
         if completed.returncode:
-            return ImportSources()
+            return None
         try:
             result = json.loads(completed.stdout)
         except (TypeError, ValueError):
-            return ImportSources()
-        if not isinstance(result, dict):
-            return ImportSources()
+            return None
+        if not isinstance(result, dict) or result.get("install_id") != source_key:
+            return None
+        host = result.get("host")
+        if not isinstance(host, str) or host not in HOSTS:
+            return None
         roots, types = result.get("roots"), result.get("types")
-        profiles = result.get("dsh_profiles", [])
         projects = result.get("workbuddy_projects", [])
-        for values in (roots, types, profiles, projects):
+        for values in (roots, types, projects):
             if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
-                return ImportSources()
-        return ImportSources(tuple(roots), tuple(types), tuple(profiles), tuple(projects))
+                return None
+        return ImportSource(source_key, host, tuple(roots), tuple(types), tuple(projects))
 
 
 @dataclass(frozen=True)
@@ -1813,14 +1978,18 @@ class LocalService:
     ) -> None:
         from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, is_operator
         from jiuwen_memory_entry.local.portal_imports import PortalImportActivity
+        from jiuwen_memory_entry.local.sync.tasks import SyncTaskManager, SyncTaskStore
 
         self.home = home
+        self._sync_tasks = SyncTaskManager(
+            SyncTaskStore(home.data_dir / "local_sync_tasks.db")
+        )
         self._portal_import_lock = threading.Lock()
         self._portal_import_activity = PortalImportActivity()
         self._portal_imports: dict[_PortalImportKey, object] = {}
         self.agent_connections = PortalAgentConnections(
             home, lambda security, _operation: is_operator(security, self.token_db()),
-            operator_homes=True, check_disconnect=self._check_portal_import_disconnect,
+            operator_homes=True, before_disconnect=self._portal_import_activity.before_disconnect,
         )
         self.nonce = secrets.token_hex(16)
         self._portal_sessions = BrowserSessions()
@@ -1926,6 +2095,9 @@ class LocalService:
             if current is not None:
                 return current
 
+            target = _LocalAgentImportTarget(target_scope, self.token_db(), install_id)
+            project = Scope(org=target_scope.org, space=target_scope.space)
+
             def authorize(current_security, operation):
                 auth = getattr(current_security, "auth", None)
                 if operation not in {"read", "write"}:
@@ -1940,17 +2112,15 @@ class LocalService:
                     policy = self._install_policy(current_security)
                 except (AgentMemoryError, OSError, ValueError):
                     return False
-                fresh = _load_install(self.home, policy.install_id)
-                return bool(
-                    policy.install_id == install_id
-                    and fresh is not None
-                    and fresh.state == STATE_CONNECTED
-                    and auth.actor == fresh.actor
+                return policy.install_id == install_id and target.installation_active(
+                    self.home, current_security,
                 )
 
-            target = _LocalAgentImportTarget(
-                target_scope, self.token_db(), install_id,
-            )
+            def readers(operator):
+                return self._shared_space_readers(
+                    project, _operator_management_context(operator),
+                )
+
             configuration = self._server.configuration if self._server is not None else None
             imports = PortalAgentImports(
                 self.home,
@@ -1960,15 +2130,42 @@ class LocalService:
                 memory_settings=self._settings.get("memory_api"),
                 configuration=configuration,
                 activity=self._portal_import_activity,
+                shared_scope=project if self._supports_project_shared_memory() else None,
+                readers=readers,
             )
             self._portal_imports[key] = imports
             return imports
 
-    def _check_portal_import_disconnect(self, install_id: str) -> None:
-        with self._portal_import_lock:
-            managers = tuple(self._portal_imports.values())
-        for manager in managers:
-            manager.check_disconnect(install_id)
+    def _shared_space_readers(self, scope: Scope, security):
+        from datetime import UTC, datetime
+
+        members = self.api.list_space_members(
+            scope.org, scope.space, security=security
+        )
+        now = datetime.now(UTC)
+        rows = []
+        for member in members:
+            expires = member.expires_at
+            if expires is not None and expires.tzinfo is None:
+                expires = expires.replace(tzinfo=UTC)
+            if expires is not None and expires <= now:
+                continue
+            role = getattr(member.content_role, "value", str(member.content_role))
+            if role == "none":
+                continue
+            rows.append({
+                "scope": asdict(member.scope),
+                "content_role": role,
+            })
+        return sorted(
+            rows,
+            key=lambda row: (
+                row["scope"]["org"],
+                row["scope"]["space"],
+                row["scope"]["user"],
+                row["scope"]["agent"],
+            ),
+        )
 
     def _close_portal_imports(self) -> None:
         with self._portal_import_lock:
@@ -1993,22 +2190,132 @@ class LocalService:
     def sync_lock_path(self, install_id: str) -> Path:
         return self.home.installs_dir / install_id / "sync.lock"
 
-    def sync_grant_check(self, install, grant):
+    def sync_source_lock_path(self, install) -> Path | None:
+        """Return the execution lock shared with Portal imports of this history."""
+        from jiuwen_memory_entry.local.portal_catalog import import_target
+
+        keys = {
+            import_target(ref) for ref in covered_instances(install) if ref.config_root
+        }
+        return source_sync_lock_path(self.home, keys.pop()) if len(keys) == 1 else None
+
+    def sync_credentials_valid(self, security, install_id: str) -> bool:
+        """Revalidate the accepted credential against the current token registry."""
+        token = (self.home.installs_dir / install_id / "token").read_text(
+            encoding="utf-8",
+        ).strip()
+        store = LocalTokenStore(self.token_db())
+        try:
+            current = store.resolve(token)
+        finally:
+            store.close()
+        if current is None:
+            return False
+        if (
+            current.credential_id != security.auth.credential_id
+            or current.actor != security.auth.actor
+            or current.role != security.auth.role
+        ):
+            return False
+        return (
+            current.auth_method == security.auth.auth_method == "local_token"
+            and not security.auth.delegation_id
+        )
+
+    def sync_grant_check(self, install, grant, *, security=None):
         from jiuwen_memory_entry.local.install import _load_install
         from jiuwen_memory_entry.local.sync.grant import SyncGrant
 
         def check(_current=None) -> bool:
             fresh = _load_install(self.home, install.install_id)
             fresh_grant = SyncGrant.from_dict(fresh.sync or {}) if fresh else None
-            return bool(
-                fresh_grant is not None
-                and not fresh_grant.revoked
-                and fresh_grant.grant_id == grant.grant_id
+            if fresh is None:
+                return False
+            if fresh.state != STATE_CONNECTED or fresh.actor != install.actor:
+                return False
+            if security is not None and not self.sync_credentials_valid(
+                security, install.install_id,
+            ):
+                return False
+            if fresh_grant is None or fresh_grant.revoked:
+                return False
+            return (
+                fresh_grant.grant_id == grant.grant_id
                 and fresh_grant.version == grant.version
                 and fresh_grant.target_space == grant.target_space
             )
 
         return check
+
+    @property
+    def sync_tasks(self):
+        return self._sync_tasks
+
+    def run_sync_task(
+        self, security, install, grant, plan, *, since=None, limit=None,
+        progress_callback=None,
+    ):
+        """Run an accepted sync after revalidating its installation and grant."""
+        from jiuwen_memory_entry.local.install import _load_install
+        from jiuwen_memory_entry.local.sync.access import SourceAccess
+        from jiuwen_memory_entry.local.sync.engine import SyncEngine
+        from jiuwen_memory_entry.local.sync.grant import SyncGrant
+        from jiuwen_memory_entry.local.sync.ledger import SyncLedger
+        from jiuwen_memory_entry.local.sync.plan import PLANS
+        from jiuwen_memory_entry.local.sync.readers import READERS
+
+        consume_plan = True
+        try:
+            if not self.sync_credentials_valid(security, install.install_id):
+                return {"failed": [["", "SyncAuthorizationChanged"]]}
+            policy = self._install_policy(security)
+            fresh = _load_install(self.home, install.install_id)
+            fresh_grant = SyncGrant.from_dict(fresh.sync or {}) if fresh else None
+            if policy.install_id != install.install_id or fresh is None:
+                return {"failed": [["", "SyncAuthorizationChanged"]]}
+            if fresh.state != STATE_CONNECTED or fresh.actor != install.actor:
+                return {"failed": [["", "SyncAuthorizationChanged"]]}
+            if fresh_grant is None or fresh_grant.revoked or fresh_grant != grant:
+                return {"failed": [["", "SyncAuthorizationChanged"]]}
+            current_plan = PLANS.get(plan.plan_id)
+            if current_plan is None or current_plan != plan:
+                return {"failed": [["", "SyncPlanExpired"]]}
+            if self.api is None:
+                raise RuntimeError("memory runtime is unavailable")
+            ledger = SyncLedger(self.home.data_dir / "local_sync.db")
+            try:
+                engine = SyncEngine(
+                    self.api,
+                    ledger,
+                    lock_path=self.sync_lock_path(install.install_id),
+                    receipt_epoch=self.api.receipt_epoch,
+                    grant_check=self.sync_grant_check(install, grant, security=security),
+                    isolate_unconfirmed=True,
+                )
+                reader_factory = READERS.get(install.host)
+                if reader_factory is None:
+                    return {"failed": [["", "SyncReaderUnavailable"]]}
+                report = engine.run_scan(
+                    security,
+                    install,
+                    reader_factory(),
+                    SourceAccess(grant),
+                    grant,
+                    since=since,
+                    limit=limit,
+                    plan=plan,
+                    source_lock_path=self.sync_source_lock_path(install),
+                    progress_callback=progress_callback,
+                )
+                return report.as_dict()
+            finally:
+                ledger.close()
+        except ConflictError:
+            consume_plan = False
+            raise
+        finally:
+            if consume_plan:
+                PLANS.pop(plan.plan_id)
 
     @property
     def reloading(self) -> bool:
@@ -2017,6 +2324,13 @@ class LocalService:
     @property
     def reload_generation(self) -> int:
         return self._reload_generation
+
+    def reload_deferred(self) -> bool:
+        with self._portal_import_activity.lock:
+            return bool(
+                self._portal_import_activity.reload_pending
+                and self._portal_import_activity.busy()
+            )
 
     def touch(self) -> None:
         with self._lock:
@@ -2050,10 +2364,12 @@ class LocalService:
             return len(self._leases)
 
     def request_reload(self) -> int:
-        with self._lock:
+        activity = self._portal_import_activity
+        with activity.lock, self._lock:
             self._reload_requested += 1
             target = self._reload_requested
-            self._reloading = True
+            activity.reload_pending = True
+            self._reloading = not activity.busy()
             self._reload.set()
         return target
 
@@ -2125,6 +2441,7 @@ class LocalService:
             space_executor=self._space_recall_executor,
             bind_collective=getattr(server, "bind_request_collective", None),
             scene_backend=scene_backend,
+            shared_project_recall_allowed=self.shared_project_recall_allowed,
             classify_task_document=getattr(server, "classify_task_document", None),
             write_captured_task_document=getattr(server, "write_captured_task_document", None),
         )
@@ -2132,11 +2449,14 @@ class LocalService:
             return 200, self._capture_payload(
                 hook.retry(security, str(body.get("local_op_id", "")))
             )
-        if path.endswith("/bind-task"):
+        if path.endswith(("/bind-task", "/complete-task")):
             if policy.host != "jiuwenswarm":
                 raise PermissionDeniedError("a connected JiuwenSwarm installation is required")
             project, _, _ = server.scene_install(security, policy=policy)
             allowed_fields = {"host_session_id", "task_id", "turn_id"}
+            completing = path.endswith("/complete-task")
+            if completing:
+                allowed_fields.add("reason")
             has_extra_fields = bool(body.keys() - allowed_fields)
             values_are_strings = all(isinstance(value, str) for value in body.values())
             if has_extra_fields or not values_are_strings:
@@ -2145,6 +2465,11 @@ class LocalService:
             task_id = body.get("task_id", "")
             if not host_session_id.strip() or not task_id.strip():
                 raise ValidationError("invalid Swarm task binding request")
+            if completing:
+                return 200, hook.complete_swarm_task(
+                    security, project, host_session_id.strip(), task_id.strip(),
+                    body.get("turn_id", "").strip(), body.get("reason", "").strip(),
+                )
             return 200, hook.bind_swarm_task(
                 security, project, host_session_id.strip(), task_id.strip(),
                 body.get("turn_id", "").strip(),
@@ -2285,6 +2610,30 @@ class LocalService:
         record = _read_record(_install_dir(self.home, policy.install_id) / "install.json")
         return bool(record and record.get("state") == STATE_CONNECTED)
 
+    def shared_project_recall_allowed(self, security, scope: Scope) -> bool:
+        """Allow the extra shared read only when the assembly declares that capability."""
+        if not self._supports_project_shared_memory():
+            return False
+        try:
+            policy = self._install_policy(security)
+        except (AgentMemoryError, OSError, ValueError):
+            return False
+        install = _load_install(self.home, policy.install_id)
+        actor = security.auth.actor
+        return bool(
+            policy.host == "jiuwenswarm"
+            and install is not None
+            and install.state == STATE_CONNECTED
+            and actor == install.actor
+            and scope.org == actor.org
+            and scope.space == install.project
+            and scope.user == actor.user
+        )
+
+    def _supports_project_shared_memory(self) -> bool:
+        api = self.api
+        return api is not None and api.supports_project_shared_memory()
+
     def _assemble_runtime(self, config):
         memory = config.settings.get("memory_api")
         from jiuwen_memory.api import (
@@ -2359,6 +2708,8 @@ class LocalService:
         scan_worker = self._scan_proc
         if self.agent_connections.busy or (scan_worker is not None and scan_worker.poll() is None):
             return False
+        if self._portal_import_activity.busy() or self._portal_import_activity.reload_pending:
+            return False
         if self._resident():
             return False
         server = self._server
@@ -2370,6 +2721,8 @@ class LocalService:
         if scan_worker is not None and scan_worker.poll() is None:
             return False
         if self._in_flight:
+            return False
+        if self._sync_tasks.active:
             return False
         with self._lock:
             idle_for = self._clock() - self._idle_since
@@ -2386,9 +2739,14 @@ class LocalService:
         thread.start()
         try:
             while not self._stop.is_set():
-                if self._reload.is_set():
-                    self._reload.clear()
-                    self._reloading = True
+                with self._portal_import_activity.lock:
+                    reload_ready = self._reload.is_set() and (
+                        not self._portal_import_activity.busy()
+                    )
+                    if reload_ready:
+                        self._reload.clear()
+                        self._reloading = True
+                if reload_ready:
                     self._drain()
                     return
                 if self.should_exit_idle():
@@ -2436,10 +2794,13 @@ class LocalService:
                 except BaseException:
                     self._close_cycle(httpd, server)
                     raise
-                self._reloading = False
+                self._sync_tasks.start()
                 # 新 runtime 已启动并可服务：把已完成代数推进到当前请求值，
                 # 覆盖窗口内合并的多次 reload 请求。
-                self._reload_generation = self._reload_requested
+                with self._portal_import_activity.lock:
+                    self._reload_generation = self._reload_requested
+                    self._portal_import_activity.reload_pending = self._reload.is_set()
+                    self._reloading = False
                 self._recall_executor = RecallExecutor()
                 self._profile_recall_executor = RecallExecutor(max_workers=2)
                 self._summary_recall_executor = RecallExecutor(max_workers=2)
@@ -2454,6 +2815,7 @@ class LocalService:
         finally:
             self._close_portal_imports()
             self._portal_import_activity.close()
+            self._sync_tasks.close()
             self._scan_proc = None
             discovery.clear_discovery(self.home, nonce=self.nonce)
             self._portal_sessions.close()
@@ -2513,17 +2875,24 @@ class LocalService:
                         continue
                     if stop.is_set():
                         return
-                    self._sync_last[install_id] = time.time()
                     try:
                         client = ServiceClient(found, token)
                         status, preview = client.post("/local/sync", {"dry_run": True})
                         if stop.is_set():
                             return
                         if status == 200 and preview.get("plan_id"):
-                            client.post(
-                                "/local/sync", {"plan_id": preview["plan_id"]},
-                                timeout=SYNC_REQUEST_TIMEOUT,
-                            )
+                            # A lost response may have followed successful writes; do
+                            # not retry such an unknown outcome on the next 5s tick.
+                            try:
+                                status, _report = client.post(
+                                    "/local/sync", {"plan_id": preview["plan_id"]},
+                                    timeout=SYNC_REQUEST_TIMEOUT,
+                                )
+                            except discovery.ServiceUnavailable:
+                                self._sync_last[install_id] = time.time()
+                                raise
+                            if status == 200:
+                                self._sync_last[install_id] = time.time()
                     except Exception:  # noqa: BLE001 - next interval retries
                         continue
 
@@ -2613,7 +2982,7 @@ class LocalService:
                 stderr=log,
                 start_new_session=True,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                env=os.environ.copy(),
+                env=self.home.worker_env(),
             )
         finally:
             # Popen 已复制文件描述符，父进程即可关闭自己的句柄。
@@ -2653,6 +3022,7 @@ class LocalService:
 
     def _close_cycle(self, httpd, server) -> None:
         # Stop the runtime's background workers before its API/TurnStore are closed.
+        self._sync_tasks.pause()
         self._stop_recovery()
         self._stop_sync_scheduler()
         self._stop_scan_scheduler()
@@ -2696,6 +3066,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("home", nargs="?", help="data directory")
     args = parser.parse_args(argv)
     home = MemoryHome(Path(args.home).expanduser()) if args.home else resolve_home()
+    if __name__ == "__main__":
+        home = home.enter_background_directory()
     logging.basicConfig(level=logging.INFO)
     return LocalService(home).serve()
 

@@ -5,9 +5,12 @@ from __future__ import annotations
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 import argparse
 import json
+import plistlib
+import shlex
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -35,7 +38,7 @@ from jiuwen_memory_entry.local.scan import (
     save_scan_grant,
 )
 from jiuwen_memory_entry.local.sync.grant import SyncGrant, new_grant
-from tests.unit.jiuwen_memory_entry.local.fixtures import connect_double
+from tests.unit.jiuwen_memory_entry.local.fixtures import connect_double, probe_programs
 
 pytestmark = pytest.mark.unit
 
@@ -134,8 +137,6 @@ def test_egress_lookup_failure_is_silent(tmp_path, monkeypatch):
 
 
 def test_connect_confirm_allows_non_interactive_capture_off(monkeypatch):
-    from types import SimpleNamespace
-
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
     confirm = cli._connect_confirm(SimpleNamespace(yes=False, capture="off"))
     assert confirm("anything") is True
@@ -248,6 +249,99 @@ def test_connect_does_not_preflight_ambiguous_live_records(tmp_path, monkeypatch
 
     assert cli._run_connect(args) == 0
     assert seen == [None], "connect owns instance selection and policy inheritance"
+
+
+def test_connect_dsh_expands_default_to_each_concrete_profile(tmp_path, monkeypatch):
+    home = _initialized(tmp_path)
+    seen = []
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.hosts.dsh.profile_names", lambda: ("desktop", "web")
+    )
+
+    def fake_connect(_home, host, **options):
+        seen.append((host, options["profile"]))
+        return install_module.ConnectResult(
+            f"{host}-{options['profile']}", "complete", options["profile"]
+        )
+
+    monkeypatch.setattr(cli, "connect", fake_connect)
+    args = argparse.Namespace(
+        host="dsh", home=str(home.root), capture=None, project=None, org=None, hooks=None,
+        profile="", edition="", scope="", project_root="", yes=True,
+    )
+
+    assert cli._run_connect(args) == 0
+    assert seen == [("dsh", "desktop"), ("dsh", "web")]
+    assert args.profile == ""
+
+
+def test_connect_dsh_without_profiles_does_not_connect(tmp_path, monkeypatch):
+    home = _initialized(tmp_path)
+    called = []
+    monkeypatch.setattr("jiuwen_memory_entry.local.hosts.dsh.profile_names", lambda: ())
+    monkeypatch.setattr(cli, "connect", lambda *args, **kwargs: called.append(True))
+    args = argparse.Namespace(
+        host="dsh", home=str(home.root), capture=None, project=None, org=None, hooks=None,
+        profile="default", edition="", scope="", project_root="", yes=True,
+    )
+
+    assert cli._run_connect(args) == 1
+    assert called == []
+
+
+@pytest.mark.parametrize("field", ["dismissed", "manual"])
+def test_connect_dsh_default_respects_existing_scan_decisions(tmp_path, monkeypatch, field):
+    home = _initialized(tmp_path)
+    root = tmp_path / "dsh"
+    root.mkdir()
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    key = instance_key("dsh", {"config_root": str(root.resolve()), "profile": "desktop"})
+    save_scan_grant(home, replace(ScanGrant(allowed=True), **{field: (key,)}))
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.hosts.dsh.profile_names", lambda: ("desktop", "web")
+    )
+    seen = []
+
+    def fake_connect(_home, host, **options):
+        seen.append((host, options["profile"]))
+        return install_module.ConnectResult(f"{host}-{options['profile']}", "complete")
+
+    monkeypatch.setattr(cli, "connect", fake_connect)
+    args = argparse.Namespace(
+        host="dsh", home=str(home.root), capture=None, project=None, org=None, hooks=None,
+        profile="default", edition="", scope="", project_root="", yes=True,
+    )
+
+    assert cli._run_connect(args) == 0
+    assert seen == [("dsh", "web")]
+    stored = load_scan_grant(home)
+    assert getattr(stored, field) == (key,)
+    assert stored.included == ()
+
+
+def test_connect_dsh_explicit_profile_clears_existing_scan_decision(tmp_path, monkeypatch):
+    home = _initialized(tmp_path)
+    root = tmp_path / "dsh"
+    root.mkdir()
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    key = instance_key("dsh", {"config_root": str(root.resolve()), "profile": "desktop"})
+    save_scan_grant(home, ScanGrant(allowed=True, dismissed=(key,)))
+    fake_connect, calls = connect_double(
+        home,
+        instance={"config_root": str(root.resolve()), "profile": "desktop"},
+        install_id="dsh-desktop",
+    )
+    monkeypatch.setattr(cli, "connect", fake_connect)
+    args = argparse.Namespace(
+        host="dsh", home=str(home.root), capture=None, project=None, org=None, hooks=None,
+        profile="desktop", edition="", scope="", project_root="", yes=True,
+    )
+
+    assert cli._run_connect(args) == 0
+    assert calls[0][1]["restore_scan"] is True
+    stored = load_scan_grant(home)
+    assert stored.dismissed == ()
+    assert stored.included == (key,)
 
 
 def test_op_show_uses_the_authenticated_service(tmp_path, monkeypatch, capsys):
@@ -528,7 +622,63 @@ def test_scan_rejects_a_depth_below_one():
     assert cli._scan_depth("2") == 2
 
 
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_service_install_anchors_relative_home_before_login(tmp_path, monkeypatch, platform):
+    home = _initialized(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    context = SimpleNamespace(platform=platform, executable=sys.executable, stdin=sys.stdin)
+    monkeypatch.setattr(cli, "sys", context)
+    monkeypatch.setattr(cli.os, "getuid", lambda: 501, raising=False)
+    monkeypatch.setattr(cli, "_out", lambda message: None)
+    monkeypatch.setattr(cli, "_executable", lambda name: name)
+    monkeypatch.setattr(cli.subprocess, "run", lambda *args, **kwargs: None)
+    relative = MemoryHome(home.root.relative_to(tmp_path))
+    assert cli.main(["service", "install", "--home", str(relative.root)]) == 0, (
+        "login service setup failed"
+    )
+    if platform == "darwin":
+        path = tmp_path / "Library/LaunchAgents/com.jiuwen.memory.plist"
+        command = plistlib.loads(path.read_bytes())["ProgramArguments"]
+        assert command[-1] == str(home.root), "launchd would use the login directory"
+    else:
+        path = tmp_path / ".config/systemd/user/jiuwen-memory.service"
+        unit = path.read_text(encoding="utf-8")
+        start = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+        assert shlex.split(start.removeprefix("ExecStart="))[-1] == str(home.root), (
+            "systemd lost the configured home"
+        )
+
+
+@pytest.mark.parametrize(("standalone", "background"), [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize("frozen", [False, True])
+def test_scan_changes_directory_only_in_background_process(
+    tmp_path, monkeypatch, standalone, background, frozen,
+):
+    home = _initialized(tmp_path)
+    host = tmp_path / "host"
+    host.mkdir()
+    monkeypatch.chdir(host)
+    monkeypatch.setattr(sys, "frozen", frozen, raising=False)
+    if standalone:
+        monkeypatch.setattr(cli, "__name__", "__main__")
+    seen = []
+
+    def record_directory(_home, _args):
+        seen.append(Path.cwd())
+        return 0
+
+    monkeypatch.setattr(cli, "_scan_run", record_directory)
+    argv = ["scan", "run", "--home", str(home.root)]
+    if background:
+        argv.append("--background")
+    assert cli.main(argv) == 0, "scan dispatch failed"
+    expected = home.root if standalone and background else host
+    assert seen == [expected], "only the dedicated background scanner should leave the host"
+
+
 def test_background_scan_uses_persisted_host_homes(tmp_path, monkeypatch):
+    probe_programs(tmp_path, monkeypatch)
     home = _initialized(tmp_path)
     save_scan_grant(home, ScanGrant(allowed=True))
     user_home = tmp_path / "user"
@@ -554,6 +704,7 @@ def test_background_scan_uses_persisted_host_homes(tmp_path, monkeypatch):
     monkeypatch.delenv("JIUWEN_CODEX_HOME")
     assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
 
+    assert len(connects) == 2, "foreground and background scans must each connect the found client"
     _args, _kwargs = connects[-1]
     results = _args[1]
     codex = [result for result in results if result.host == "codex"]
@@ -709,7 +860,7 @@ def test_scan_declined_instance_is_only_skipped_for_this_run(tmp_path, monkeypat
     ], "the confirmed one-run-only semantics leave the instance to background auto-connect"
 
 
-def test_scan_lists_both_profiles_from_one_shared_dsh_install(
+def test_scan_lists_active_shared_dsh_as_conflict_for_both_profiles(
     tmp_path, monkeypatch, capsys
 ):
     home = _initialized(tmp_path)
@@ -749,7 +900,7 @@ def test_scan_lists_both_profiles_from_one_shared_dsh_install(
     output = capsys.readouterr().out
     assert "scan: 2 instance(s) detected, 0 to connect, 2 only listed" in output
     assert output.count("found: dsh ") == 2
-    assert output.count("  connection: connected") == 2
+    assert output.count("  connection: conflict") == 2
     assert output.count(f"  install: {install_id}") == 2
     assert "profile=desktop" in output and "profile=web" in output
     assert connects == []
@@ -915,6 +1066,46 @@ def test_scan_dry_run_lists_without_connecting(tmp_path, monkeypatch, capsys):
     assert "suspected: hermes profile=default config_root=" in output
     assert "  hooks: off by default" in output
     assert connects == [], "a dry run lists only"
+
+
+def test_scan_lists_registered_dsh_status_and_conflicts(tmp_path, monkeypatch, capsys):
+    home = _initialized(tmp_path)
+    root = str(tmp_path / "dsh")
+    instance = {"config_root": root, "profile": "desktop"}
+    result = ProbeResult(
+        host="dsh",
+        instance=instance,
+        evidence=(str(tmp_path / "dsh/profiles/desktop/cordis.patch.yml"),),
+        memory_roots=(root,),
+        importable=("session_turn",),
+        state="found",
+    )
+    _probe(monkeypatch, result)
+    install_module._write_record(
+        home,
+        Installation(
+            "dsh-connected", "dsh", "dsh-connected", Scope(org="local"),
+            "default", state=STATE_CONNECTED, instance=InstanceRef("dsh", **instance),
+        ),
+    )
+
+    assert cli.main(["scan", "run", "--yes", "--dry-run", "--home", str(home.root)]) == 0
+    output = capsys.readouterr().out
+    assert "scan: 1 instance(s) detected, 0 to connect, 1 only listed" in output
+    assert "  connection: connected" in output
+    assert "  action: none — already connected" in output
+
+    install_module._write_record(
+        home,
+        Installation(
+            "dsh-second", "dsh", "dsh-second", Scope(org="local"),
+            "default", state=STATE_CONNECTED, instance=InstanceRef("dsh", **instance),
+        ),
+    )
+    assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 0
+    output = capsys.readouterr().out
+    assert "  connection: conflict" in output
+    assert "dsh-connected, dsh-second" in output
 
 
 def test_scan_run_dry_run_leaves_grant_unchanged(tmp_path, monkeypatch):
@@ -1170,7 +1361,7 @@ def test_scan_status_lists_the_grant(tmp_path, monkeypatch, capsys):
     assert f"{tmp_path / 'projects'} (user-added)" in output
     assert "depth: 4" in output and "auto-connect: on" in output
     assert f"dismissed: {key}" in output
-    assert "needs manual action: dsh|/homes/me/.dsh|desktop|||" in output
+    assert f"needs manual action: {load_scan_grant(home).manual[0]}" in output
     assert "waiting for sync authorization:" in output
     assert "  codex-1 (no install record)" in output
 
@@ -1347,9 +1538,7 @@ def test_sync_grant_stops_the_pending_sync_reminder(tmp_path, monkeypatch, capsy
     assert SyncGrant.from_dict(stored).roots == (str(source.resolve()),)
 
 
-def _codex_sync_install(tmp_path):
-    """一个已授权 sync 的 Codex 安装，作为 `sync run` 的端到端前提。"""
-    home = _initialized(tmp_path)
+def _connect_codex(home, tmp_path):
     install_id = "codex-1"
     source = tmp_path / "codex" / "memories"
     source.mkdir(parents=True)
@@ -1366,6 +1555,13 @@ def _codex_sync_install(tmp_path):
         ),
     )
     (home.installs_dir / install_id / "token").write_text("token\n", encoding="utf-8")
+    return install_id, source
+
+
+def _codex_sync_install(tmp_path):
+    """一个已授权 sync 的 Codex 安装，作为 `sync run` 的端到端前提。"""
+    home = _initialized(tmp_path)
+    install_id, source = _connect_codex(home, tmp_path)
     install_module.set_sync_grant(
         home, install_id, new_grant([str(source)], types={"fact"}, target_space="default"),
     )
@@ -1412,8 +1608,12 @@ def test_sync_apply_failure_after_a_successful_preview_exits_nonzero(
         @staticmethod
         def post(path, payload, **kwargs):
             calls.append(payload)
+            if path == "/local/sync/task":
+                return 200, {"state": "partial", "result": {
+                    "failed": [["codex:memories#0", "LLMTimeoutError"]], "plan_id": "",
+                }}
             if payload.get("plan_id"):
-                return 200, {"failed": [["codex:memories#0", "LLMTimeoutError"]], "plan_id": ""}
+                return 202, {"state": "queued", "task_id": payload["task_id"]}
             return 200, {"failed": [], "plan_id": "plan-1"}
 
     monkeypatch.setattr(cli, "ServiceClient", Fake)
@@ -1422,17 +1622,18 @@ def test_sync_apply_failure_after_a_successful_preview_exits_nonzero(
         "sync", "run", "codex", "--install", install_id, "--yes", "--home", str(home.root),
     ]
     assert cli.main(argv) == 1, "apply 阶段的 failed 也要让 sync 非零退出"
-    assert [payload["dry_run"] for payload in calls] == [True, False], (
+    assert [payload["dry_run"] for payload in calls[:2]] == [True, False], (
         "先只读预览、再带着 plan_id 执行"
     )
     assert calls[1]["plan_id"] == "plan-1"
     # 预览与最终报告都会打印，取最后一行：报告才是退出码的来源。
     report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
-    assert report["failed"] == [["codex:memories#0", "LLMTimeoutError"]]
+    assert report["result"]["failed"] == [["codex:memories#0", "LLMTimeoutError"]]
 
 
 @pytest.mark.parametrize("action, extra, expected", [
-    ("run", ["--yes"], [("/local/sync", None), ("/local/sync", 120.0)]),
+    ("run", ["--yes"], [("/local/sync", None), ("/local/sync", None),
+                         ("/local/sync/task", None)]),
     ("run", ["--dry-run"], [("/local/sync", None)]),
     ("recheck", [], [("/local/sync/recover", 120.0)]),
     ("status", [], [("/local/sync/status", None)]),
@@ -1448,6 +1649,10 @@ def test_sync_request_timeout_by_operation(tmp_path, monkeypatch, action, extra,
         @staticmethod
         def post(path, _payload, *, timeout=None):
             calls.append((path, timeout))
+            if path == "/local/sync/task":
+                return 200, {"state": "completed", "result": {"failed": []}}
+            if _payload.get("task_id"):
+                return 202, {"state": "queued"}
             return 200, {"failed": [], "plan_id": "plan-1"}
 
     monkeypatch.setattr(cli, "ServiceClient", Fake)
@@ -1456,7 +1661,7 @@ def test_sync_request_timeout_by_operation(tmp_path, monkeypatch, action, extra,
         "sync", action, "codex", "--install", install_id, *extra,
         "--home", str(home.root),
     ]) == 0
-    assert calls == expected, "only sync writes and recheck need the longer timeout"
+    assert calls == expected, "only recovery retains the longer timeout"
 
 
 def test_sync_timeout_is_not_automatically_retried(tmp_path, monkeypatch, capsys):
@@ -1466,6 +1671,7 @@ def test_sync_timeout_is_not_automatically_retried(tmp_path, monkeypatch, capsys
     home, install_id = _codex_sync_install(tmp_path)
     found = discovery_module.Discovery(1, 12345, 1, "test", str(home.root), 0.0)
     calls = []
+    submissions = []
 
     def urlopen(request, *, timeout):
         payload = json.loads(request.data)
@@ -1474,6 +1680,12 @@ def test_sync_timeout_is_not_automatically_retried(tmp_path, monkeypatch, capsys
             response = io.BytesIO(b'{"failed": [], "plan_id": "plan-1"}')
             response.status = 200
             return response
+        if request.full_url.endswith("/local/sync/task"):
+            assert payload["task_id"] == submissions[0]["task_id"]
+            response = io.BytesIO(b'{"state":"completed","result":{"added":1}}')
+            response.status = 200
+            return response
+        submissions.append(payload)
         raise TimeoutError("timed out")
 
     monkeypatch.setattr(cli, "live_discovery", lambda _home: found)
@@ -1481,8 +1693,120 @@ def test_sync_timeout_is_not_automatically_retried(tmp_path, monkeypatch, capsys
     assert cli.main([
         "sync", "run", "codex", "--install", install_id, "--yes", "--home", str(home.root),
     ]) == 1
-    assert calls == [10.0, 120.0], "a timeout must not resubmit a possibly executed write"
+    assert calls == [10.0, 10.0], "a timeout must not resubmit a possibly executed write"
     error = capsys.readouterr().err
-    assert "timed out after 120s" in error
-    assert "sync status" in error and "may still be running" in error
+    assert "timed out after 10s" in error
+    assert "sync task" in error and "may still be running" in error
     assert "unreachable" not in error
+    assert len(submissions) == 1
+    task_id = submissions[0]["task_id"]
+    assert task_id in error
+    assert cli.main([
+        "sync", "task", "codex", task_id, "--install", install_id, "--home", str(home.root),
+    ]) == 0
+    assert len(submissions) == 1, "resume must query the original task without submitting a write"
+    assert json.loads(capsys.readouterr().out)["result"]["added"] == 1
+
+
+def test_scan_distinguishes_connection_from_unconfirmed_import(tmp_path, monkeypatch, capsys):
+    home = _initialized(tmp_path)
+    result = _codex(tmp_path)
+    key = instance_key("codex", result.instance)
+    _probe(monkeypatch, result)
+
+    def connect(scan_home, chosen, **kwargs):
+        assert chosen == [result]
+        install_id, _ = _connect_codex(scan_home, tmp_path)
+        return [_connected(key, install_id)]
+
+    monkeypatch.setattr(scan_module, "connect_results", connect)
+    monkeypatch.setattr(cli, "live_discovery", lambda _home: argparse.Namespace(port=0))
+    monkeypatch.setattr(cli.ServiceClient, "egress", lambda client: [])
+    _terminal(monkeypatch, ["", "y", "y", "y"])
+
+    def post(_client, path, payload, *, timeout=None):
+        if path == "/local/sync/task":
+            return 200, {"state": "partial", "result": {
+                "plan_id": "", "added": 1, "failed": [], "unconfirmed": 1,
+            }}
+        assert path == "/local/sync"
+        if payload.get("task_id"):
+            return 202, {"state": "queued"}
+        return 200, {"plan_id": "p", "added": 1, "failed": [], "unconfirmed": 1}
+
+    monkeypatch.setattr(cli.ServiceClient, "post", post)
+    assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 1
+    captured = capsys.readouterr()
+    assert "codex-1 connected and sync authorized" in captured.err
+    assert "1 added, 0 updated, 1 unconfirmed" in captured.err
+    assert "sync status" in captured.err and "sync recheck" in captured.err
+
+
+@pytest.mark.parametrize("remaining", [0, 1])
+def test_sync_applies_eligible_items_and_checks_final_unconfirmed_count(
+    tmp_path, monkeypatch, capsys, remaining,
+):
+    home, install_id = _codex_sync_install(tmp_path)
+    calls = []
+
+    def post(_client, path, payload, *, timeout=None):
+        if path == "/local/sync/task":
+            return 200, {
+                "state": "partial" if remaining else "completed",
+                "result": {"plan_id": "", "added": 1, "failed": [], "unconfirmed": remaining},
+            }
+        assert path == "/local/sync"
+        calls.append(payload)
+        if payload["dry_run"]:
+            return 200, {"plan_id": "p", "added": 1, "failed": [], "unconfirmed": 1}
+        assert payload["plan_id"] == "p"
+        return 202, {"state": "queued", "task_id": payload["task_id"]}
+
+    monkeypatch.setattr(cli, "live_discovery", lambda _home: argparse.Namespace(port=0))
+    monkeypatch.setattr(cli.ServiceClient, "post", post)
+    argv = ["sync", "run", "codex", "--install", install_id, "--home", str(home.root)]
+    assert cli.main([*argv, "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["unconfirmed"] == 1
+    assert cli.main([*argv, "--yes"]) == remaining
+    assert [call["dry_run"] for call in calls] == [True, True, False]
+    captured = capsys.readouterr()
+    assert "connected and sync authorized" not in captured.err
+    for command in ("status", "recheck"):
+        hint = f'jiuwen-memory sync {command} codex --install {install_id} --home "{home.root}"'
+        assert (hint in captured.err) is bool(remaining)
+    reports = [json.loads(line) for line in captured.out.splitlines() if line.startswith("{")]
+    preview, task = reports
+    applied = task["result"]
+    assert preview["unconfirmed"] == 1
+    assert applied["added"] == 1 and applied["unconfirmed"] == remaining
+
+
+@pytest.mark.parametrize("state,exit_code", [
+    ("completed", 0), ("partial", 1), ("failed", 1), ("interrupted", 1),
+])
+def test_sync_task_resumes_polling_and_returns_terminal_exit_code(
+    tmp_path, monkeypatch, capsys, state, exit_code,
+):
+    home, install_id = _codex_sync_install(tmp_path)
+    replies = iter([
+        {"state": "queued"},
+        {"state": "running", "progress": {"completed": 90, "total": 100}},
+        {"state": state, "result": {"added": 10}},
+    ])
+    calls = []
+
+    def post(client, path, payload, **kwargs):
+        calls.append((path, payload))
+        assert path == "/local/sync/task", "resuming must never resubmit writes"
+        return 200, next(replies)
+
+    monkeypatch.setattr(cli, "live_discovery", lambda home: SimpleNamespace(port=0))
+    monkeypatch.setattr(cli.ServiceClient, "post", post)
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    assert cli.main([
+        "sync", "task", "codex", "a" * 32, "--install", install_id, "--home", str(home.root),
+    ]) == exit_code
+    assert len(calls) == 3
+    output = capsys.readouterr().out
+    assert "90/100 sources processed" in output
+    assert json.loads(output.splitlines()[-1])["state"] == state

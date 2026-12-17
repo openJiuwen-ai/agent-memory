@@ -18,16 +18,17 @@ from jiuwen_memory_entry.local.install import (
     STATE_INSTALLING,
     Installation,
     InstanceRef,
+    canonical_instance,
     covered_instances,
+    dsh_profile_ownership,
     install_instance_ref,
 )
 from jiuwen_memory_entry.local.mcp_check import CHECK_ERRORS, VERIFIED
 from jiuwen_memory_entry.local.scan import (
     INSTANCE_FIELDS,
+    ProbeResult,
     ScanGrant,
     ScanReport,
-    _installs,
-    _same_instance,
     instance_key,
     scan_grant_lock,
 )
@@ -45,13 +46,18 @@ _SNAPSHOT = "agent-discovery.json"
 
 def scan_snapshot(report: ScanReport) -> dict:
     """Build a snapshot containing the instances a scan found."""
+    instances = []
+    for result in report.results:
+        if result.state != "found":
+            continue
+        instances.append({
+            "host": result.host,
+            "instance": result.instance,
+            "importable": bool(result.importable and result.memory_roots),
+        })
     return {
         "at": time.time_ns(),
-        "instances": [
-            {"host": result.host, "instance": result.instance}
-            for result in report.results
-            if result.state == "found"
-        ],
+        "instances": instances,
     }
 
 
@@ -90,86 +96,68 @@ def _variant(host: str, instance: dict) -> str:
     return ""
 
 
-def _dsh_import_targets(
-    installs: list[Installation], found: set[InstanceRef], *, active=None,
-) -> dict[str, str]:
-    """Keep the first connected installation as owner when another profile connects."""
-    candidates: dict[str, list[tuple[float, bool, str]]] = {}
-    for install in installs:
-        if install.host != "dsh" or install.state != STATE_CONNECTED:
-            continue
-        if install.mcp_check != VERIFIED:
-            continue
-        for ref in covered_instances(install):
-            if ref not in found or ref.profile not in HOSTS["dsh"].variants:
-                continue
-            if active is not None and not active(install.install_id):
-                continue
-            rank = (install.created_at, ref.profile != "desktop", install.install_id)
-            candidates.setdefault(ref.config_root, []).append(rank)
+def _source_instance(ref: InstanceRef) -> dict:
+    if ref.kind == "dsh":
+        return {"config_root": canonical_instance("dsh", asdict(ref)).config_root}
+    if ref.kind == "hermes":
+        return {"config_root": ref.config_root, "profile": ref.profile or "default"}
+    if ref.kind == "workbuddy":
+        return {
+            "config_root": ref.config_root,
+            "edition": ref.edition,
+            "scope": "user",
+            "project_root": "",
+        }
+    return asdict(ref)
 
-    targets = {}
-    for group in candidates.values():
-        owner = min(group)[2]
-        for _, _, install_id in group:
-            targets[install_id] = owner
-    return targets
+
+def import_target(ref: InstanceRef) -> str:
+    """Identify a history source independently of any connection record."""
+    return probe_target(ref.kind, _source_instance(ref))
+
+
+def _matches_import_source(result: ProbeResult, key: str) -> bool:
+    return (
+        result.state == "found"
+        and bool(result.memory_roots)
+        and result.importable
+        and import_target(InstanceRef(result.host, **result.instance)) == key
+    )
 
 
 @dataclass(frozen=True)
-class ImportSources:
-    """Paths and official profiles observed together by the host probe."""
+class ImportSource:
+    """A source resolved by the host probe, with its ledger key."""
 
-    roots: tuple[str, ...] = ()
-    types: tuple[str, ...] = ()
-    dsh_profiles: tuple[str, ...] = ()
+    install_id: str
+    host: str
+    roots: tuple[str, ...]
+    types: tuple[str, ...]
     workbuddy_projects: tuple[str, ...] = ()
-
-    def dsh_owner(self, home, install, installation_active) -> str:
-        """Choose a live source using the credentials of the calling Portal."""
-        root = install_instance_ref(install).config_root
-        if self.roots != (root,) or self.types != ("session_turn",):
-            return ""
-        found = {InstanceRef("dsh", root, profile=name) for name in self.dsh_profiles}
-        targets = _dsh_import_targets(
-            _installs(home), found, active=lambda key: installation_active(home, key),
-        )
-        return targets.get(install.install_id, "")
 
 
 def import_sources(
-    install: Installation, report: ScanReport, *, max_entries: int = ScanGrant.max_entries,
-) -> ImportSources:
-    """Resolve one official source for a connected client in the current host environment."""
-    found = [result for result in report.results if result.state == "found"]
-    matches = [result for result in found if _same_instance(install, result)]
-    profiles = []
-    if install.host == "dsh" and matches:
-        # The scanner assigns sessions to the first profile on disk, even if unconnected.
-        root = install_instance_ref(install).config_root
-        matches = []
-        for result in found:
-            if result.host != "dsh":
-                continue
-            ref = InstanceRef("dsh", **result.instance)
-            if ref.config_root != root or ref.profile not in HOSTS["dsh"].variants:
-                continue
-            profiles.append(ref.profile)
-            if result.memory_roots == (root,) and result.importable == ("session_turn",):
-                matches.append(result)
+    key: str, report: ScanReport, *, max_entries: int = ScanGrant.max_entries,
+) -> ImportSource | None:
+    """Resolve a browser source key against a fresh, bounded host scan."""
+    matches = [result for result in report.results if _matches_import_source(result, key)]
     if len(matches) != 1:
-        return ImportSources()
+        return None
     match = matches[0]
     projects = ()
-    # Discover optional workspaces in the probe's environment, outside the default grant.
-    if install.host == "workbuddy" and match.memory_roots and match.importable:
-        if match.instance.get("edition") == "community":
-            projects = workbuddy_import_projects(Path(match.memory_roots[0]), max_entries)
-    return ImportSources(match.memory_roots, match.importable, tuple(profiles), projects)
+    if match.host == "workbuddy" and match.instance.get("edition") == "community":
+        projects = workbuddy_import_projects(Path(match.memory_roots[0]), max_entries)
+    roots = match.memory_roots
+    if match.host == "dsh":
+        roots = tuple(
+            canonical_instance("dsh", {"config_root": item}).config_root for item in roots
+        )
+    return ImportSource(key, match.host, roots, match.importable, projects)
 
 
 def client_cards(
-    snapshot: dict, installs: list[Installation], grant: ScanGrant | None = None
+    snapshot: dict, installs: list[Installation], grant: ScanGrant | None = None, *,
+    scan_current: bool = True,
 ) -> list[dict]:
     """Combine discovery data and installations into the Portal client list."""
     grant = grant or ScanGrant()
@@ -179,6 +167,7 @@ def client_cards(
             for variant in spec.variants:
                 groups[(host, variant)] = []
     scannable = {host for host, _variant_name in groups}
+    importable_keys: set[str] = set()
     disconnected = []
     installed = []
     failed = []
@@ -204,18 +193,28 @@ def client_cards(
             label=label,
         )
 
-    def installed_card(install, variant, found):
-        ref = install_instance_ref(install)
+    def installed_card(install, variant, found, ref: InstanceRef | None = None):
+        ref = ref or install_instance_ref(install)
         result = card(
             install.host,
             variant,
             found=found,
-            status="connected" if install.mcp_check == VERIFIED else "unverified",
+            # A successful handshake is historical evidence. After a completed
+            # scan, an install record absent from discovery must not be presented
+            # as a currently connected host (for example, an uninstalled DSH
+            # whose profile directory remains on disk). A persisted snapshot from
+            # a previous process is historical too; require a scan in this process.
+            status=(
+                "unverified"
+                if not scan_current or (snapshot and not found)
+                else "connected" if install.mcp_check == VERIFIED else "unverified"
+            ),
             target=install.install_id,
             hooks=install.hooks,
             label=Path(ref.project_root or ref.config_root).name,
         )
         result["verify_target"] = install.install_id
+        result["import_target"] = import_target(ref)
         if install.mcp_check in _INSTALL_ERRORS:
             result.update(status="failed", issue=install.mcp_check)
         if install.host == "codex" and install.hooks:
@@ -239,11 +238,13 @@ def client_cards(
         if host == "dsh" and variant not in HOSTS[host].variants:
             continue
         rows = groups.setdefault((host, variant), [])
-        ref = InstanceRef(host, **instance)
+        ref = canonical_instance(host, instance) if host == "dsh" else InstanceRef(host, **instance)
+        if result.get("importable") is True:
+            importable_keys.add(import_target(ref))
         matches = [(i, known) for i, known in installed if known.matches(ref)]
         if matches:
             for install, known in matches:
-                rows.append(installed_card(install, variant, True))
+                rows.append(installed_card(install, variant, True, ref=known))
                 placed.add((install.install_id, known))
         else:
             was_removed = key in grant.dismissed or (
@@ -257,6 +258,7 @@ def client_cards(
                 target=probe_target(host, instance),
                 label=Path(ref.config_root).name,
             )
+            item["import_target"] = import_target(ref)
             failure = max(
                 (i for i in failed if any(r.matches(ref) for r in covered_instances(i))),
                 key=lambda i: i.created_at,
@@ -271,27 +273,85 @@ def client_cards(
             if install.host == "dsh" and variant not in HOSTS[install.host].variants:
                 continue
             groups.setdefault((install.host, variant), []).append(
-                installed_card(install, variant, False)
+                installed_card(install, variant, False, ref=ref)
             )
+    # DSH owns configuration per concrete profile. Collapse all evidence for the
+    # same normalized instance before exposing actions to the browser.
+    dsh_refs: dict[tuple[str, str], InstanceRef] = {}
+    for item in snapshot.get("instances", []):
+        if not isinstance(item, dict) or item.get("host") != "dsh":
+            continue
+        raw = item.get("instance")
+        if not isinstance(raw, dict):
+            continue
+        ref = canonical_instance("dsh", raw)
+        if ref.config_root and ref.profile in HOSTS["dsh"].variants:
+            dsh_refs[(ref.config_root, ref.profile)] = ref
+    for install in installs:
+        if install.host == "dsh":
+            for ref in covered_instances(install):
+                if ref.config_root and ref.profile in HOSTS["dsh"].variants:
+                    normalized = canonical_instance("dsh", asdict(ref))
+                    dsh_refs[(normalized.config_root, normalized.profile)] = normalized
+    dsh_cards: dict[str, list[dict]] = {}
+    for (root, variant), ref in dsh_refs.items():
+        status = dsh_profile_ownership(installs, ref)
+        found = False
+        for item in snapshot.get("instances", []):
+            if not isinstance(item, dict) or item.get("host") != "dsh":
+                continue
+            raw_instance = item.get("instance")
+            if not isinstance(raw_instance, dict):
+                continue
+            if canonical_instance("dsh", raw_instance).matches(ref):
+                found = True
+                break
+        if status.state == "conflict":
+            item = card(
+                "dsh", variant, found=found, status="failed",
+                target=None, label=Path(root).name,
+            )
+            item.update(
+                conflict=True, issue="host_config_conflict",
+                install_ids=list(status.install_ids),
+            )
+        elif status.state == "connected":
+            current = next(inst for inst in installs if inst.install_id == status.install_id)
+            item = installed_card(current, variant, found)
+            item["label"] = Path(root).name
+        elif status.state == "installing":
+            current = next(inst for inst in installs if inst.install_id == status.install_id)
+            item = card(
+                "dsh", variant, found=found, status="failed",
+                target=probe_target("dsh", asdict(ref)), label=Path(root).name,
+            )
+            item["issue"] = current.mcp_check or "connect_failed"
+            item["install_id"] = current.install_id
+        else:
+            item = card(
+                "dsh", variant, found=found,
+                status="disconnected" if status.state == "disconnected" else "available",
+                target=probe_target("dsh", asdict(ref)), label=Path(root).name,
+            )
+        if not item.get("conflict"):
+            item["import_target"] = import_target(ref)
+        dsh_cards.setdefault(variant, []).append(item)
     clients = []
     for (host, variant), rows in groups.items():
+        if host == "dsh":
+            dsh_rows = dsh_cards.get(variant, [])
+            if len(dsh_rows) == 1:
+                dsh_rows[0].pop("label", None)
+            clients.extend(dsh_rows or rows or [card(host, variant)])
+            continue
         if len(rows) == 1:
             rows[0].pop("label")
         clients.extend(rows or [card(host, variant)])
     linked = Counter(install.install_id for install, _ in installed)
-    # A persisted snapshot can predate a manual connection. This target is a hint
-    # for progress display. Import options resolve the owner from a live scan.
-    known_refs = {ref for _, ref in placed} if snapshot else {ref for _, ref in installed}
-    targets = _dsh_import_targets(installs, known_refs)
-    shared_imports = set()
     for client in clients:
         target = client["target"]
-        if linked[target] > 1:
+        if target and linked[target] > 1:
             # Revoking a shared legacy token would disconnect all of its profiles.
-            if client["host"] == "dsh" and target not in shared_imports:
-                client["import_target"] = targets.get(target, target)
-                shared_imports.add(target)
             client["target"] = None
-        elif target in targets and targets[target] != target:
-            client["import_target"] = targets[target]
+        client["history_importable"] = client.get("import_target") in importable_keys
     return clients

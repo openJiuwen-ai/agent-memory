@@ -14,8 +14,10 @@ from jiuwen_memory.api import (
     Scope,
     ViewBudget,
     read_personal_record,
+    read_shared_project_record,
 )
-from jiuwen_memory.api.personal_memory import (
+from jiuwen_memory.api.memory_api_impl.personal_memory import (
+    PERSONAL_OPERATOR_VIEW,
     PERSONAL_PROJECT_SPACE,
     PersonalScopeBinding,
     search_personal_records,
@@ -298,7 +300,7 @@ def test_personal_search_source_tolerates_visibility_filtered_pages(monkeypatch)
         )[0]
 
         monkeypatch.setattr(
-            "jiuwen_memory.api.personal_memory._SOURCE_SCAN_PAGE_SIZE", 1000,
+            "jiuwen_memory.api.memory_api_impl.personal_memory._SOURCE_SCAN_PAGE_SIZE", 1000,
         )
         listed = runtime.api.list(
             security=security, extensions={"personal": {"source": "dsh"}},
@@ -509,6 +511,75 @@ def test_project_bound_portal_reads_records_from_multiple_authors():
         assert {unit.content for unit in page.items} == {"first note", "second note"}
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("scope", "attributes", "allowed"),
+    [
+        (Scope(org="local", space="project"), {PERSONAL_PROJECT_SPACE: "project"}, True),
+        (Scope(org="local", space="project"), {PERSONAL_OPERATOR_VIEW: "true"}, True),
+        (Scope(org="outside", space="project"), {PERSONAL_PROJECT_SPACE: "project"}, False),
+        (Scope(org="local", space="project"), {PERSONAL_PROJECT_SPACE: "other"}, False),
+        (Scope(org="local", space="project"), {}, False),
+        (
+            Scope(org="local", space="project", user="caller"),
+            {PERSONAL_PROJECT_SPACE: "project"},
+            False,
+        ),
+        (
+            Scope(org="local", space="project", agent="agent"),
+            {PERSONAL_PROJECT_SPACE: "project"},
+            False,
+        ),
+        (
+            Scope(org="local", space="project", session="session"),
+            {PERSONAL_PROJECT_SPACE: "project"},
+            False,
+        ),
+        (Scope(org="outside", space="project"), {PERSONAL_OPERATOR_VIEW: "true"}, False),
+    ],
+)
+def test_shared_project_record_read_enforces_portal_binding(
+    scope, attributes, allowed,
+):
+    from jiuwen_memory.api import internal_context, new_request_context
+    from tests.support.scoped_authenticator import ScopedAuthenticator
+
+    actor = Scope(org="local", user="caller")
+    base = internal_context(ScopedAuthenticator(actor))
+    security = new_request_context(base.auth, surface=base.surface, attributes=attributes)
+    unit = MemoryUnit(id="shared", scope=scope, segments=[Segment(content="shared memory")])
+    api = Mock()
+    api.get.return_value = unit
+
+    if allowed:
+        assert read_shared_project_record(
+            api, scope, unit.id, security=security,
+        ).id == unit.id
+        api.get.assert_called_once_with(unit.id, scope, security=security)
+    else:
+        with pytest.raises(PermissionDeniedError, match="project shared binding"):
+            read_shared_project_record(api, scope, unit.id, security=security)
+        api.get.assert_not_called()
+
+
+def test_shared_project_record_read_propagates_memory_api_denial():
+    from jiuwen_memory.api import internal_context, new_request_context
+    from tests.support.scoped_authenticator import ScopedAuthenticator
+
+    actor = Scope(org="local", user="caller")
+    base = internal_context(ScopedAuthenticator(actor))
+    security = new_request_context(
+        base.auth,
+        surface=base.surface,
+        attributes={PERSONAL_PROJECT_SPACE: "project"},
+    )
+    scope = Scope(org="local", space="project")
+    api = Mock()
+    api.get.side_effect = PermissionDeniedError(message="record READ denied")
+
+    with pytest.raises(PermissionDeniedError, match="record READ denied"):
+        read_shared_project_record(api, scope, "shared", security=security)
 
 
 @pytest.mark.parametrize("count,items,error", [

@@ -54,6 +54,7 @@ from jiuwen_memory_entry.local.scan import (
     SCAN_FIRST_DELAY,
     SCAN_STATE_FAILED,
     _installs,
+    _same_instance,
     apply_host_homes,
     candidates,
     capture_host_homes,
@@ -285,10 +286,18 @@ def _manage_install(home, action, target, http=None):
             if not fresh or fresh.state != STATE_CONNECTED or covered_instances(fresh) != covered:
                 break
             if action == "verify":
+                grant = load_scan_grant(home)
+                report = probe_all(replace(grant, allowed=True))
+                snapshot = scan_snapshot(report)
+                if not any(
+                    result.state == "found" and _same_instance(fresh, result)
+                    for result in report.results
+                ):
+                    return {"snapshot": snapshot, "issues": [f"host_not_found:{fresh.install_id}"]}
                 issue = verify_connection(home, fresh, http_url=http.url if http else "")
                 if issue and issue != "target_changed":
                     issue = f"connect_failed:{fresh.host}:{issue}"
-                return {"issues": [issue] if issue else []}
+                return {"snapshot": snapshot, "issues": [issue] if issue else []}
             if not install_instance_ref(fresh).config_root or len(covered) != 1:
                 return {"issues": ["target_changed"]}
             try:
@@ -323,11 +332,9 @@ def run_action(
             value = operator_homes.get(name)
             if isinstance(value, str) and Path(value).is_absolute():
                 os.environ[name] = value
-        install = _load_install(home, target)
-        if install is None or install.state != STATE_CONNECTED:
-            return {"roots": [], "types": []}
         report = probe_all(replace(grant, allowed=True))
-        return asdict(import_sources(install, report, max_entries=grant.max_entries))
+        source = import_sources(target, report, max_entries=grant.max_entries)
+        return asdict(source) if source is not None else {}
     if action in {"disconnect", "verify"}:
         return _manage_install(home, action, target, http)
     if action == "enable":
@@ -371,6 +378,8 @@ def run_action(
         if outcome.state == "partial":
             reason = outcome.issue or SCAN_STATE_FAILED
             issues.append(f"{SCAN_STATE_FAILED}:{outcome.host}:{reason}")
+        if outcome.state == "conflict":
+            issues.append(f"connect_failed:{outcome.host}:host_config_conflict")
             continue
         if outcome.state not in {"incomplete", "aborted", "unavailable"}:
             continue
@@ -387,13 +396,13 @@ def run_action(
 class PortalAgentConnections:
     def __init__(
         self, home: MemoryHome, authorize, *,
-        operator_homes=False, http: HttpAgentTarget | None = None, check_disconnect=None,
+        operator_homes=False, http: HttpAgentTarget | None = None, before_disconnect=None,
     ):
         self.home = home
         self.authorize = authorize
         self.operator_homes = operator_homes
         self.http = http
-        self._check_disconnect = check_disconnect
+        self._before_disconnect = before_disconnect
         self._lock = threading.Lock()
         self._policy_lock = threading.Lock()
         self._busy = False
@@ -446,7 +455,7 @@ class PortalAgentConnections:
             return True
 
     def _env(self):
-        env = os.environ.copy()
+        env = self.home.worker_env()
         if self.operator_homes:
             try:
                 homes = json.loads(
@@ -477,7 +486,15 @@ class PortalAgentConnections:
         ]
         try:
             # A file avoids waiting on a hung child's inherited output pipe after timeout.
-            with tempfile.TemporaryFile() as output_file, tempfile.TemporaryFile() as errors:
+            disconnect_gate = (
+                self._before_disconnect(target)
+                if action == "disconnect" and self._before_disconnect else nullcontext()
+            )
+            with (
+                disconnect_gate,
+                tempfile.TemporaryFile() as output_file,
+                tempfile.TemporaryFile() as errors,
+            ):
                 try:
                     subprocess.run(
                         [
@@ -530,8 +547,6 @@ class PortalAgentConnections:
             raise PermissionDeniedError(message="local operator access required")
         if action == "status":
             return self._status()
-        if action == "disconnect" and self._check_disconnect is not None:
-            self._check_disconnect(target)
         if self.http and payload.get("initialize"):
             raise ValidationError("this HTTP instance is already running")
         # Keep policy changes ordered while allowing status polling during local I/O.
@@ -602,6 +617,7 @@ class PortalAgentConnections:
     def _status(self):
         with self._lock:
             snapshot, busy, issues = self._snapshot, self._busy, list(self._issues)
+            scanned_this_process = bool(snapshot)
         if self.http is None and not self.home.service_config.is_file():
             return {
                 **public_status("uninitialized"),
@@ -609,7 +625,7 @@ class PortalAgentConnections:
                 "document_root": str(default_document_root().resolve()),
                 "scanned": bool(snapshot),
                 "busy": busy,
-                "clients": client_cards(snapshot, []),
+                "clients": client_cards(snapshot, [], scan_current=scanned_this_process),
                 "issues": issues,
             }
         grant = load_scan_grant(self.home)
@@ -624,7 +640,9 @@ class PortalAgentConnections:
             scanned=bool(snapshot),
             auto_connect=grant.allowed and grant.auto_connect,
             busy=busy,
-            clients=client_cards(snapshot, _installs(self.home), grant),
+            clients=client_cards(
+                snapshot, _installs(self.home), grant, scan_current=scanned_this_process,
+            ),
             issues=issues,
         )
 
@@ -637,5 +655,8 @@ if __name__ == "__main__":
         http = HttpAgentTarget(int(port), Scope(**json.loads(owner)), host)
     if operation not in _WORKER_ACTIONS:
         raise SystemExit(2)
-    result = run_action(MemoryHome(Path(directory)), operation, selection, http)
+    worker_home = MemoryHome(Path(directory))
+    if http is None:
+        worker_home = worker_home.enter_background_directory(worker=True)
+    result = run_action(worker_home, operation, selection, http)
     sys.stdout.buffer.write(json.dumps(result).encode())

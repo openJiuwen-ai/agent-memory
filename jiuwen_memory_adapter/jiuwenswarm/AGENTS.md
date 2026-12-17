@@ -61,6 +61,7 @@
 - 普通进程内 SDK 和 HTTP 的前台预读经本人授权读取 Dreaming 画像，将非空正文作为独立小节追加到原有预读。画像读取失败或不可用时保留原结果。HTTP 画像请求不改变普通记忆读写的熔断状态。USER.md 与相关记忆召回继续沿用各场景策略。
 - Local Provider 的自动轮次走本机 Hook，显式工具走同一服务的 /v1。服务按安装令牌核验项目并执行 Team 权限检查。普通轮次由服务复用 Work/Code/Team 场景策略。Portal 使用短时启动凭据。
 - Local 场景的 recall 和 capture 请求级 project 均取安装空间。recall 的 scene.project 沿用 SDK/HTTP 的业务项目解析，Team 优先使用群体项目坐标，缺失时沿用构造项目。capture 只传 scene_route 摘要用于匹配，复用该轮已保存的场景。Team 构造项目回退仅用于普通项目补召，不得补入可信群体坐标。
+- Local Work/Code 的显式搜索和普通正文预取可以向本机服务声明同安装项目共享层查询。服务只在默认文档 / SQLite 装配中验证已连接安装和安装项目后，分别调用原有单 Scope 检索，再按各路名次轮流合并并去重；私有路保留文档 `project` 条件，共享路匹配空 `project`，其他过滤不变。业务项目仍通过 `scene.project` 进入文档坐标；画像溢出、Team 和通用客户端不启用共享双查，自动预取共用原有时限，跨 Scope 分数不直接比较。其他连接方式保持单 Scope。
 - Swarm 的本机 Team 成员管理通过 Provider 的公开 `local_collective_membership()` 取得安装归属和成员操作。Provider 持有并关闭底层连接，宿主在 Provider 的使用周期内调用成员操作。
 - Code/Team 分别继承 BaseDocumentScene，仅复用项目绑定、文档配置与超时保护；工具、Pipeline 和召回策略各自定义，Team 不继承 Code。
 - 普通 Coding/Team 在配置来源解析后覆盖 write_document=true；SDK 接续保留独立配置基准，不应用场景覆盖，HTTP 不应用本地 SDK 配置。
@@ -88,6 +89,9 @@
 - HTTP 工具与角色模式沿用既有入口；SDK continuity 暴露任务/恢复工具，日常读写由 prefetch/sync_turn 或 continuity_request 执行。
 - 进程内 Portal 启动授权在签发时固定 Provider key；省略时只允许唯一已注册来源，多来源必须显式选择。请求拒绝空 key，来源注销后不能转用其他 Provider；未知或已注销 key 不得签发新链接。
 - SDK 的 `portal.task_space` 绑定只读任务页，独立于个人写入范围；HTTP 的任务空间由服务端配置。
+- Local 任务工具提供 `close`：用户确认整体任务完成或上下文明确整体交付完成时，携带宿主会话和轮次调用 `complete-task`。`completion_pending` 表示已登记意图，最终状态由本轮记忆回写后提交的任务真源决定，不把记忆正文中的完成描述当作状态。
+- Local 客户端仅记录成功的非后台 recall 中可被 capture 对应的活动轮次：场景 recall 必须有宿主 `event_id`；非场景 recall 可复用保存的 `_turn_id`。后台召回不创建活动轮次，也不得移除同 ID 的前台轮次。活动轮次按会话隔离，30 分钟过期且每会话最多保留 32 个。bind/close 缺少宿主显式轮次时，只能复用该会话唯一的未过期活动轮次，多轮并行时拒绝猜测。回写发起后移除对应活动轮次，后续工具不得复用已结束轮次。任务错误同时识别服务响应的 `message` 与 `error`，避免把具体校验原因隐藏为 HTTP 状态码。
+- Swarm 完成流程在最终记忆写入成功但任务状态读取或 close 被权限拒绝时，保留已提交回执并将本地操作置为 `stopped` 终态；结果说明记忆已保存，并区分任务仍开放或状态无法确认。不得把该情况映射为 capture HTTP 403，也不得自动重试已停止操作。
 - continuity 调试日志使用 `[continuity.*]` 标记，记录操作、Session/task/binding/event 身份、条数、缺口和耗时；不记录正文、查询描述或凭证。Provider 沿用宿主 logger 名，sdk_runtime 使用本模块 logger，由宿主按需转发。
 
 ## 与其他子目录的边界

@@ -32,10 +32,12 @@ from jiuwen_memory.common.type_def import (
 )
 from jiuwen_memory.construction.base import ExtractContext, OperatorType
 from jiuwen_memory.construction.common import (
+    build_prompt_id_map,
     importance_category_map_from_config,
     inferred_attribution,
     merge_unit_tags,
     reject_deprecated_llm_attempt_keys,
+    resolve_prompt_id,
 )
 from jiuwen_memory.construction.dedup import is_credential_unit
 from jiuwen_memory.construction.entity_schema import EntitySchemaCatalog
@@ -188,14 +190,12 @@ class SchemaExtractionNormalizer:
         *,
         entity_schema: list[dict[str, Any]] | None = None,
         source_units: list[MemoryUnit] | None = None,
+        prompt_to_id: dict[str, str] | None = None,
         strict: bool = False,
     ) -> tuple[dict[str, Any], list[str]]:
         raw = copy.deepcopy(raw_memory)
         errors: list[str] = []
         source_map = {unit.id: unit for unit in source_units or []}
-        ref_to_source_id = {
-            f"u{index + 1}": unit.id for index, unit in enumerate(source_units or [])
-        }
 
         if strict and "entities" not in raw:
             return raw, ["entities must be explicitly present"]
@@ -321,7 +321,7 @@ class SchemaExtractionNormalizer:
                     source_ids = _normalize_property_source_ids(
                         prop.get("source_unit_ids"),
                         source_map,
-                        ref_to_source_id,
+                        prompt_to_id or {},
                     )
                     if isinstance(source_ids, str):
                         errors.append(f"entity {name!r} property {property_name!r} {source_ids}")
@@ -524,7 +524,8 @@ class EntitySchemaExtractor(Extractor):
         strict: bool = False,
         entity_names: list[str] | None = None,
     ) -> list[SchemaPropertyCandidate]:
-        source_text = _format_source_messages(units)
+        id_to_prompt, prompt_to_id = build_prompt_id_map(units, prefix="u")
+        source_text = _format_source_messages(units, id_to_prompt)
         context_block = _format_context_block(context)
         prompt = (
             _ENTITY_GENERATION_SYSTEM_PROMPT.replace(
@@ -579,13 +580,10 @@ class EntitySchemaExtractor(Extractor):
                     dialogue_timestamp,
                     entity_schema=entity_schema,
                     source_units=units,
+                    prompt_to_id=prompt_to_id,
                     strict=strict,
                 )
-                candidates, candidate_errors = self._build_candidates(
-                    normalized,
-                    units,
-                    resolve_source_refs=False,
-                )
+                candidates, candidate_errors = self._build_candidates(normalized, units)
                 last_errors = [*validation_errors, *candidate_errors]
                 if strict and (raw_memory.get("update_complete") is not True
                                or raw_memory.get("unresolved_retractions") != []):
@@ -627,15 +625,8 @@ class EntitySchemaExtractor(Extractor):
         self,
         raw_memory: dict[str, Any],
         units: list[MemoryUnit],
-        *,
-        resolve_source_refs: bool = True,
     ) -> tuple[list[SchemaPropertyCandidate], list[str]]:
         unit_map = {unit.id: unit for unit in units}
-        ref_to_unit_id = (
-            {f"u{index + 1}": unit.id for index, unit in enumerate(units)}
-            if resolve_source_refs
-            else {}
-        )
         candidates: list[SchemaPropertyCandidate] = []
         invalid_reasons: list[str] = []
 
@@ -650,16 +641,7 @@ class EntitySchemaExtractor(Extractor):
                 if not isinstance(prop, dict):
                     continue
                 property_name = str(prop.get("property_name") or "").strip()
-                explicit_sources = prop.get("source_unit_ids")
-                if isinstance(explicit_sources, list):
-                    mapped_sources = []
-                    for sid in explicit_sources:
-                        text = str(sid or "").strip()
-                        if text:
-                            mapped_sources.append(ref_to_unit_id.get(text, text))
-                    source_ids = _dedupe_strings(mapped_sources)
-                else:
-                    source_ids = []
+                source_ids = prop.get("source_unit_ids", [])
 
                 unknown_sources = [
                     source_id for source_id in source_ids if source_id not in unit_map
@@ -880,7 +862,7 @@ def _dialogue_timestamp(units: list[MemoryUnit]) -> str:
     return local_calendar_date(datetime.now(UTC)).isoformat()
 
 
-def _format_source_messages(units: list[MemoryUnit]) -> str:
+def _format_source_messages(units: list[MemoryUnit], id_to_prompt: dict[str, str]) -> str:
     """Render every source with its own message time and speaker context."""
 
     blocks: list[str] = []
@@ -890,7 +872,7 @@ def _format_source_messages(units: list[MemoryUnit]) -> str:
             "\n".join(
                 [
                     f"[message_index={index}]",
-                    f"[unit_id=u{index + 1}]",
+                    f"[unit_id={id_to_prompt[unit.id]}]",
                     f"[message_time={_source_message_time_text(unit) or 'unknown'}]",
                     f"[role={_source_role(unit) or 'unknown'}]",
                     f"[speaker={_source_speaker_name(unit) or 'unknown'}]",
@@ -983,22 +965,19 @@ def _scope_identity(unit: MemoryUnit) -> tuple[str, str, str, str, str]:
 def _normalize_property_source_ids(
     raw_source_ids: Any,
     source_map: dict[str, MemoryUnit],
-    ref_to_source_id: dict[str, str] | None = None,
+    prompt_to_id: dict[str, str],
 ) -> list[str] | str:
     if not isinstance(raw_source_ids, list):
         return "has invalid source_unit_ids: expected an array"
-    refs = ref_to_source_id or {}
     mapped: list[str] = []
-    for sid in raw_source_ids:
-        text = str(sid or "").strip()
-        if text:
-            mapped.append(refs.get(text, text))
-    source_ids = _dedupe_strings(mapped)
+    for reference in raw_source_ids:
+        source_id = resolve_prompt_id(reference, prompt_to_id)
+        if source_id is None or source_id not in source_map:
+            return f"has invalid source_unit_ids: unknown short reference {reference!r}"
+        mapped.append(source_id)
+    source_ids = list(dict.fromkeys(mapped))
     if not source_ids:
         return "has invalid source_unit_ids: at least one id is required"
-    unknown_sources = [source_id for source_id in source_ids if source_id not in source_map]
-    if unknown_sources:
-        return f"has invalid source_unit_ids: unknown={unknown_sources!r}"
     source_scopes = {_scope_identity(source_map[source_id]) for source_id in source_ids}
     if len(source_scopes) != 1:
         return "has invalid source_unit_ids: sources cross MemoryUnit scopes"
