@@ -344,7 +344,7 @@ def test_empty_schema_selection_skips_property_generation() -> None:
 
 def test_schema_selection_prompt_render_failure_falls_back_to_full_schema(monkeypatch) -> None:
     source = _source()
-    llm = _SequenceResponseLLM([_property_response(source.id)])
+    llm = _SequenceResponseLLM([_property_response("u1")])
     extractor = EntitySchemaExtractor(
         llm=llm,
         schema=_catalog(),
@@ -371,7 +371,7 @@ def test_schema_json_parser_requires_one_root_object() -> None:
 
 def test_rendered_entity_generation_prompt_has_no_escaped_json_braces() -> None:
     source = _source()
-    llm = _CapturingResponseLLM(_property_response(source.id))
+    llm = _CapturingResponseLLM(_property_response("u1"))
     extractor = EntitySchemaExtractor(llm=llm, schema=_catalog())
 
     units = extractor.extract([source])
@@ -417,7 +417,7 @@ def test_partial_event_time_uses_half_open_metadata_interval(
                             "property_name": "occupation",
                             "value": f"Alice became an engineer in {property_time}",
                             "time": property_time,
-                            "source_unit_ids": [source.id],
+                            "source_unit_ids": ["u1"],
                         }
                     ],
                 }
@@ -442,7 +442,7 @@ def test_partial_event_time_uses_half_open_metadata_interval(
 def test_undated_property_content_carries_source_message_date_without_event_time() -> None:
     source = _source()
     source.temporal = Temporal(t_message=datetime(2023, 8, 4).astimezone(UTC))
-    response = _property_response(source.id)
+    response = _property_response("u1")
     extractor = EntitySchemaExtractor(
         llm=_ConstantResponseLLM(response),
         schema=_catalog(),
@@ -469,12 +469,12 @@ def _dated_source(unit_id: str, date: str, content: str) -> MemoryUnit:
 def _extract_relative_property(
     sources: list[MemoryUnit], value: str, property_time: str
 ) -> list[MemoryUnit]:
-    response = json.loads(_property_response(sources[0].id, property_name="default_property"))
+    response = json.loads(_property_response("u1", property_name="default_property"))
     prop = response["entities"][0]["properties"][0]
     prop.update(
         value=value,
         time=property_time,
-        source_unit_ids=[source.id for source in sources],
+        source_unit_ids=[f"u{index}" for index in range(1, len(sources) + 1)],
     )
     extractor = EntitySchemaExtractor(
         llm=_ConstantResponseLLM(json.dumps(response)),
@@ -671,7 +671,7 @@ def test_relative_event_time_selects_the_supporting_primary_source() -> None:
                                 "at the festival"
                             ),
                             "time": "2023-02",
-                            "source_unit_ids": [early.id, supporting.id],
+                            "source_unit_ids": ["u1", "u2"],
                         }
                     ],
                 }
@@ -703,7 +703,7 @@ def test_inconsistent_property_time_is_rejected_instead_of_silently_repaired() -
                             "property_name": "default_property",
                             "value": "On 2023-08-03, Alice started a new job",
                             "time": "2022-08",
-                            "source_unit_ids": [source.id],
+                            "source_unit_ids": ["u1"],
                         }
                     ],
                 }
@@ -740,7 +740,7 @@ def test_schema_property_does_not_inherit_previous_schema_state() -> None:
                             "property_name": "occupation",
                             "value": "Alice is an engineer",
                             "time": "",
-                            "source_unit_ids": [source.id],
+                            "source_unit_ids": ["u1"],
                         }
                     ],
                 }
@@ -772,13 +772,13 @@ def test_each_property_becomes_one_unit_and_named_speaker_owns_it() -> None:
                             "property_name": "occupation",
                             "value": "User became an engineer in 2023-08",
                             "time": "2023-08",
-                            "source_unit_ids": ["source-1"],
+                            "source_unit_ids": ["u1"],
                         },
                         {
                             "property_name": "default_property",
                             "value": "User enjoys solving backend problems",
                             "time": "",
-                            "source_unit_ids": ["source-1"],
+                            "source_unit_ids": ["u1"],
                         },
                     ],
                 }
@@ -819,7 +819,7 @@ def test_property_units_write_origin_inferred_and_table_importance() -> None:
                             "property_name": "occupation",
                             "value": "User became an engineer in 2023-08",
                             "time": "2023-08",
-                            "source_unit_ids": ["source-1"],
+                            "source_unit_ids": ["u1"],
                         }
                     ],
                 }
@@ -844,8 +844,8 @@ def test_invalid_source_binding_is_corrected_inside_validation_retries() -> None
     source = _source()
     llm = _SequenceResponseLLM(
         [
-            _property_response("unknown-source"),
             _property_response(source.id),
+            _property_response("u1"),
         ]
     )
     extractor = EntitySchemaExtractor(llm=llm, schema=_catalog())
@@ -855,6 +855,27 @@ def test_invalid_source_binding_is_corrected_inside_validation_retries() -> None
     assert len(units) == 1
     assert units[0].provenance == [source.id]
     assert llm.call_count == 2
+
+
+@pytest.mark.parametrize("use_short_ref", [False, True])
+def test_source_update_requires_short_reference_even_for_its_only_source(use_short_ref):
+    source = _source()
+    response = json.loads(_property_response("u1" if use_short_ref else source.id))
+    response.update(update_complete=True, unresolved_retractions=[])
+    extractor = EntitySchemaExtractor(
+        llm=_ConstantResponseLLM(json.dumps(response)),
+        schema=_catalog(),
+        validation_attempts=1,
+    )
+
+    if not use_short_ref:
+        with pytest.raises(InvalidSchemaExtractionError, match="invalid source_unit_ids"):
+            extractor.extract_for_update(source)
+        return
+
+    [unit] = extractor.extract_for_update(source).properties
+    assert unit.source_ref == source.id
+    assert unit.provenance == [source.id]
 
 
 def test_valid_properties_survive_invalid_siblings_after_retries() -> None:
@@ -870,7 +891,7 @@ def test_valid_properties_survive_invalid_siblings_after_retries() -> None:
                             "property_name": "occupation",
                             "value": "Alice is an engineer",
                             "time": "",
-                            "source_unit_ids": [source.id],
+                            "source_unit_ids": ["u1"],
                         },
                         {
                             "property_name": "birthday",
@@ -897,8 +918,8 @@ def test_unsupported_entity_type_is_corrected_instead_of_retyped() -> None:
     source = _source()
     llm = _SequenceResponseLLM(
         [
-            _property_response(source.id, entity_type="unsupported-person"),
-            _property_response(source.id),
+            _property_response("u1", entity_type="unsupported-person"),
+            _property_response("u1"),
         ]
     )
     extractor = EntitySchemaExtractor(llm=llm, schema=_catalog())
@@ -1036,7 +1057,7 @@ def test_invalid_sources_after_all_retries_keep_only_source_memory() -> None:
 
 def test_unsupported_entity_type_after_all_retries_is_not_persisted() -> None:
     source = _source()
-    response = _property_response(source.id, entity_type="unsupported-person")
+    response = _property_response("u1", entity_type="unsupported-person")
     llm = _SequenceResponseLLM([response, response, response])
     extractor = EntitySchemaExtractor(llm=llm, schema=_catalog())
     evolver, storage, index = _evolver(extractor)
@@ -1052,7 +1073,7 @@ def test_unsupported_entity_type_after_all_retries_is_not_persisted() -> None:
 
 def test_unsupported_entity_type_without_source_first_raises() -> None:
     source = _source()
-    response = _property_response(source.id, entity_type="unsupported-person")
+    response = _property_response("u1", entity_type="unsupported-person")
     llm = _SequenceResponseLLM([response, response, response])
     extractor = EntitySchemaExtractor(llm=llm, schema=_catalog())
 
@@ -1476,7 +1497,7 @@ def test_schema_today_uses_source_calendar_for_prompt_and_validation(
     source = _dated_source("today", expected, "今天去了医院")
     original = LocalClock.fromisoformat(stamp)
     source.temporal.t_message = original
-    response = json.loads(_property_response(source.id, property_name="default_property"))
+    response = json.loads(_property_response("u1", property_name="default_property"))
     response["entities"][0]["properties"][0].update(
         value=f"On {expected} (今天), Alice visited hospital", time=expected,
     )

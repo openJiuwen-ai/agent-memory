@@ -25,6 +25,7 @@ _PRODUCTS = {
         "B7353D0F-D01C-4EC3-96A9-5CEA88358454",
         "E5979B74-105C-46B5-AED6-599C029B689D",
     )),
+    "codebuddy": ("CodeBuddy", ()),
 }
 
 
@@ -95,14 +96,14 @@ def _registered_paths(host: str) -> Iterator[Path]:
                 continue
 
 
-def _community_package(directory: Path) -> bool:
+def _edition_package(directory: Path, expected: str) -> bool:
     manifest = (directory / "resources/app.asar.unpacked/cli/product.json").resolve()
     if not manifest.is_relative_to(directory):
         return False
     with manifest.open("rb") as stream:
         product = json.load(stream)
     folder = product.get("dataFolderName") if isinstance(product, dict) else None
-    return isinstance(folder, str) and folder.casefold() == ".workbuddy"
+    return isinstance(folder, str) and folder.casefold() == expected
 
 
 def first_launch_executable(host: str, directory: Path) -> Path | None:
@@ -117,7 +118,8 @@ def first_launch_executable(host: str, directory: Path) -> Path | None:
         return None
     for exe in _registered_paths(host):
         try:
-            if host == "workbuddy" and not _community_package(exe.parent):
+            expected = {"workbuddy": ".workbuddy", "codebuddy": ".codebuddy"}.get(host)
+            if expected and not _edition_package(exe.parent, expected):
                 continue
             return exe
         except (OSError, ValueError, RuntimeError):

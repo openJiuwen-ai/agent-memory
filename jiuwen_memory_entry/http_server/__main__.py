@@ -256,6 +256,10 @@ class HttpServer(Server):
             return None
         return imports, security, write_scope
 
+    def invoke_memory_request(self, verb, payload, security, *, headers=None):
+        """Dispatch one authenticated public API request."""
+        return invoke_api(self.api, verb, payload, security)
+
     def portal_task_scope(self, security):
         actor = security.auth.actor
         space = self._portal_task_space
@@ -301,7 +305,6 @@ class HttpServer(Server):
                 )
                 connections = PortalAgentConnections(
                     home, self._authorize_http_agents, http=target,
-                    check_disconnect=imports.check_disconnect,
                 )
                 self.agent_connections, self.agent_imports = connections, imports
                 connections.start_scan_schedule()
@@ -792,7 +795,10 @@ class HttpServer(Server):
                                         message="Agent import is unavailable",
                                     )
                                 imports, import_security, import_scope = binding
-                                body = imports.request(payload, import_security, import_scope)
+                                body = imports.request(
+                                    payload, import_security, import_scope,
+                                    management_security=security,
+                                )
                             else:
                                 if verb != "agent_connections":
                                     security, write_scope = srv.browser_memory_context(
@@ -816,19 +822,15 @@ class HttpServer(Server):
                                 if binding is not None and body["availability"] == "ready":
                                     imports, _, _ = binding
                                     body["history_import"] = True
-                                    import_ids = []
-                                    for client in body["clients"]:
-                                        if client["status"] != "connected":
-                                            continue
-                                        # A live DSH import can differ from the saved scan.
-                                        if client["target"]:
-                                            import_ids.append(client["target"])
-                                        if client.get("import_target"):
-                                            import_ids.append(client["import_target"])
+                                    source_keys = [
+                                        client["import_target"]
+                                        for client in body["clients"]
+                                        if client.get("import_target")
+                                    ]
                                     (
                                         body["import_jobs"],
                                         body["import_tasks"],
-                                    ) = imports.job_snapshot(import_ids)
+                                    ) = imports.job_snapshot(source_keys)
                         elif verb == _PROFILE_PREFETCH_VERB:
                             if payload != {}:
                                 raise ValidationError("profile prefetch requires an empty object")
@@ -857,7 +859,9 @@ class HttpServer(Server):
                                 )
                             elif verb == "add":
                                 security = self._bind_direct_add(security, payload, self.headers)
-                            body = invoke_api(srv.api, verb, payload, security)
+                            body = srv.invoke_memory_request(
+                                verb, payload, security, headers=self.headers
+                            )
                         if verb != _PROFILE_PREFETCH_VERB:
                             srv.register_profile_owner(security)
                         self.send(200, body, request_id=security.request_id)

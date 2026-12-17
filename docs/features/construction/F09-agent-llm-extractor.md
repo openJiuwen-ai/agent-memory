@@ -4,9 +4,9 @@
 
 | 项 | 值 |
 |---|---|
-| 系统范围 | agent 方向（user↔agent 对话、以用户为中心）记忆提取；prompt 指令面中英文可配；抽取时同步判定 memory_class（三类归属类别）；抽取管线与输出契约不变 |
-| 日期 | 2026-10-12 |
-| 状态 | 已实现（2026-10-13 落地：前置改造 + agent_llm_extractor + 单测；2026-10-14 增强：prompt 精简为十条 + memory_class 抽取时同步判定 + md 落盘三类映射键，见 §4.3 / §5） |
+| 系统范围 | agent 方向（user↔agent 对话、以用户为中心）记忆提取；prompt 指令面中英文可配；抽取时同步判定 memory_class（三类归属类别）；抽取管线与字段名/枚举契约不变，`source_id` 改为批内整数 |
+| 日期 | 2026-12-17 |
+| 状态 | 已实现；将 `source_id` 从裸 UUID 切换为公共批内 `1..N` 映射，修复多行单块行号误引用，并闭合来源隔离与继承路径边界（#408） |
 | 关联模块 | `jiuwen_memory/construction/extractor_impl`（llm_extractor / agent_llm_extractor）、`jiuwen_memory/control/engine_impl/agent_engine.py`（对接消费方）、`jiuwen_memory/storage/markdown_impl/local_markdown_store.py`（md 落盘分流键联动，F08 §决策二） |
 | 适用调用面 | agent 方向部署（`extractor.target: agent_llm` 一行切换）；云侧基线 `llm` 不受影响 |
 | 参考 | agent-core_6760 `openjiuwen/harness/prompts/sections/memory.py`：双语常量对构造模式 + `MEMORY_PROMPT_EN` 的提取方向（用户与 agent 对话中关于用户的信息） |
@@ -344,9 +344,10 @@ Short-lived project items can be "daily_memory". Put personal details from the s
 in separate items with "project_fact" set to false.
 
 Fields:
-- "source_id": the bare UUID from the "[ID: ...]" marker, no wrapper or quotes - the
-line the item is about. Context may supply a referent or what an elliptical line
-answers, and never changes this id; a matter only the context raises is not an item.
+- "source_id": the integer from the "[ID: n]" marker. One input block may contain multiple
+lines; use the block's n, never the text line number. Context may supply a referent or what
+an elliptical line answers, and never changes this id; a matter only the context raises is
+not an item.
 - "memory_class": the ownership class of the item, one of three:
   "user_profile" - the user's stable profile: identity, preferences, habits, skills,
 long-term circumstances ("The user prefers written handovers over verbal ones").
@@ -372,7 +373,7 @@ repeating words already central to the content.
 
 Output schema:
 [{
-  "source_id": "32049cd0-5f7c-419f-928f-503b24318f7c",
+  "source_id": 1,
   "target": "fact" | "event" | "preference" | "context" | "structured_record" | "artifact",
   "memory_class": "user_profile" | "long_term_memory" | "daily_memory",
   "project_fact": true | false,
@@ -435,7 +436,7 @@ Output schema:
 - 项目事实：取值只对某个项目成立时，"project_fact" 为 true。终稿目录、项目专用账号、部署地址以及针对项目的事件或待办都属于项目事实，即使用户只说「这个项目」。例如「这个项目的论文终稿放在 /work/paper/final」归 "long_term_memory"，"project_fact" 为 true。短期项目事项可以归 "daily_memory"。同一行还有个人信息时，分成独立条目，个人信息的 "project_fact" 为 false。
 
 字段：
-- "source_id"："[ID: ...]" 标记中的裸 UUID，不带外壳、不带引号——即该条所述的行。上下文可提供指称对象或省略句所回应的内容，但绝不改变此 id；仅由上下文提出的事不是条目。
+- "source_id"："[ID: n]" 标记中的批内整数。一个输入块可包含多行，块内条目都使用该块的 n，绝不填写文本行号。上下文可提供指称对象或省略句所回应的内容，但绝不改变此 id；仅由上下文提出的事不是条目。
 - "memory_class"：条目的归属类别，三选一：
   "user_profile"——用户的稳定画像：身份、偏好、习惯、能力、长期处境（"用户偏好书面交接而非口头交接"）。
   "long_term_memory"——跨会话有长期价值的事实、决定与知识：项目与技术决策、用户谈到的关于世界与他人之事（"用户的项目选了杭州区域"）。
@@ -448,7 +449,7 @@ Output schema:
 
 输出 schema：
 [{
-  "source_id": "32049cd0-5f7c-419f-928f-503b24318f7c",
+  "source_id": 1,
   "target": "fact" | "event" | "preference" | "context" | "structured_record" | "artifact",
   "memory_class": "user_profile" | "long_term_memory" | "daily_memory",
   "project_fact": true | false,
@@ -466,7 +467,7 @@ Output schema:
 
 - 逐条对应英文版规则、字段说明和输出 schema，语义一一对应（比人际基线多的面：「以用户为中心」记录中心、「不记录」清单、memory_class 归属判定）；
 - 例子与英文版一一对应并本地化（杭州区域选型、证书轮换、Rust 重写词法分析器）——源文本将是中文，例子贴近真实输入形态比字面对应更有约束力；
-- `source_id` / `tier` / `memory_class` 枚举值 / JSON 骨架保持英文，基类 `build_candidates` 保留既有契约，子类 `AgentLlmExtractor` 覆写 `build_candidates` / `_candidate_metadata` 完成 `project_fact`、`is_credential` 与跨项目坐标收口；
+- `source_id` / `tier` / `memory_class` 枚举值 / JSON 骨架保持英文；`source_id` 指向 Prompt 中的输入块。展示与解析共用本批 `1..N` 编号表，经真实 ID 查回来源，空白或重复 ID 的输入在模型调用前隔离。Agent 与 Document Fact 的事实候选可在单来源批次内向唯一来源回退越界的正整数引用，并记录 `source_id_inferred=true`；二者不声明对话动作能力。基类 `build_candidates` 保留既有契约，子类 `AgentLlmExtractor` 覆写 `build_candidates` / `_candidate_metadata` 完成 `project_fact`、`is_credential` 与跨项目坐标收口；`DocumentFactExtractor` 继承这条路径，`TeamLlmExtractor` 使用同一类短引用规则但保留独立的来源与落点校验；
 - 其余四组模板（procedural prompt、fidelity suffix、context 参考段、observation_date 前缀）已同批落地双语对（`agent_llm_extractor.py`），结构同此不逐条列出。
 
 ### 4.3 memory_class：抽取时同步判定归属类别（2026-10-14 增强）

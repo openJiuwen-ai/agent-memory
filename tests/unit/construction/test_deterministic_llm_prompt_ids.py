@@ -206,8 +206,8 @@ def test_entity_schema_extractor_uses_short_unit_refs_and_maps_back() -> None:
     u_a = _unit("aaaa1111-0000-4000-8000-000000000001", "Alice works as a teacher")
     u_b = _unit("bbbb2222-0000-4000-8000-000000000002", "Alice works as a teacher")
 
-    formatted_a = _format_source_messages([u_a])
-    formatted_b = _format_source_messages([u_b])
+    formatted_a = _format_source_messages([u_a], {u_a.id: "u1"})
+    formatted_b = _format_source_messages([u_b], {u_b.id: "u1"})
     assert formatted_a == formatted_b
     assert "[unit_id=u1]" in formatted_a
     assert u_a.id not in formatted_a
@@ -234,7 +234,7 @@ def test_entity_schema_extractor_uses_short_unit_refs_and_maps_back() -> None:
                         "value": "Alice works as a teacher",
                         "time": "",
                         "operation": "set",
-                        "source_unit_ids": ["u1"],
+                        "source_unit_ids": [u_b.id],
                     }
                 ],
             }
@@ -287,20 +287,18 @@ def test_entity_schema_extractor_uses_short_unit_refs_and_maps_back() -> None:
     assert len(extracted) == 1
     assert extracted[0].source_unit_ids == ["u2"]
     assert "bob-real-id" not in full_llm.prompts[0]
+    assert '"source_unit_ids": ["u1"]' in full_llm.prompts[0]
 
-    # JSON null（None）在 source_unit_ids 中应按空值忽略，不得转成字面量 "None" 误拒
+    # A property must bind every supplied reference, without coercing null to a real ID.
     source_map = {u_b.id: u_b}
     ref_map = {"u1": u_b.id}
-    assert _normalize_property_source_ids(["u1", None, ""], source_map, ref_map) == [u_b.id]
+    assert _normalize_property_source_ids(["u1", None], source_map, ref_map) == (
+        "has invalid source_unit_ids: unknown short reference None"
+    )
     assert (
-        _normalize_property_source_ids([None], source_map, ref_map)
+        _normalize_property_source_ids([], source_map, ref_map)
         == "has invalid source_unit_ids: at least one id is required"
     )
-    raw_memory["entities"][0]["properties"][0]["source_unit_ids"] = ["u1", None]
-    # pylint: disable=protected-access
-    null_candidates, null_errors = extractor._build_candidates(raw_memory, [u_b])
-    assert null_errors == []
-    assert null_candidates[0].source_unit_ids == [u_b.id]
 
 
 def test_schema_entity_resolver_prompt_uses_short_entity_refs() -> None:

@@ -62,11 +62,24 @@ def tool_schemas(
             "continuity_task",
             "request",
             TaskRequest,
-            "Create/get/find/bind/unbind/attach/close task mappings. Mutations require stable "
+            (
+                "Create/get/find/bind/unbind/close task mappings. "
+                if local_default_scope is not None
+                else "Create/get/find/bind/unbind/attach/close task mappings. "
+            )
+            + "Mutations require stable "
             "request_id and expected_revision. Find checks connector_id/context_id first; "
             "if no exact match, optional query searches task title/description. Omit both "
             "context fields to search for another task. Confirm semantic candidates before bind. "
             "Bindings never grant source read permissions. "
+            "When the user confirms the whole task is completed or the context establishes "
+            "all deliverables are finished, save a concise final result with add using the "
+            "task's continuity IDs and confirm that write first. Then get the latest "
+            "revision and call close with your own active binding_id, expected_revision, "
+            "a stable request_id and a reason. Do not rely on a later automatic capture: "
+            "closed tasks reject new events. A substep or unbinding does not complete "
+            "the whole task. Local MCP cannot close tasks without an owned active binding "
+            "or attach background/manage other connections. "
             + (
                 "The host hook already injects background for each turn; query only when "
                 "you need more detail."
@@ -130,6 +143,10 @@ def tool_schemas(
             }
             required.append("scope")
         properties[arg] = _schema(dto)
+        if verb == "continuity_task" and local_default_scope is not None:
+            properties[arg]["properties"]["operation"]["enum"] = [
+                "create", "get", "find", "bind", "unbind", "close",
+            ]
         required.append(arg)
         if verb == "continuity_relation":
             properties["expected_revision"] = {"type": "integer", "minimum": 0}

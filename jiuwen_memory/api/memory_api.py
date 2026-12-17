@@ -649,6 +649,10 @@ class MemoryAPI(ABC):
         """Whether ``DeleteSelector.expected_digests`` is compared atomically."""
         return False
 
+    def supports_project_shared_memory(self) -> bool:
+        """Whether this assembly supports project-shared document import and recall."""
+        return False
+
     # -- 写入回执：进程内可信探测，不是数据面方法 ------------------------------------
     # 以下四个都是非抽象默认成员，因此不进 HTTP/CLI/MCP 的传输契约；只供可信宿主（本机
     # 同步引擎）在写入结果丢失后核对提交情况。能力经 supports_operation_receipt() 声明，

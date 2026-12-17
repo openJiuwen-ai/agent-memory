@@ -230,7 +230,8 @@ def test_exact_duplicate_is_retired() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_archive_action_retires_unit() -> None:
+@pytest.mark.parametrize("action_unit_id", ["mem1", "[ID: mem1]"])
+def test_archive_action_retires_unit(action_unit_id: str) -> None:
     kv = MemoryKVStore()
     units = [
         _property("m1", "E-jon", "occupation", "Jon is a banker"),
@@ -240,10 +241,18 @@ def test_archive_action_retires_unit() -> None:
     llm = _FakeLLM(
         relation={
             "issue_groups": [
-                {"issue_type": "conflict", "memory_ids": ["m1", "m2"], "confidence": "high"}
+                {
+                    "issue_type": "conflict",
+                    "memory_ids": ["mem1", "mem2"],
+                    "confidence": "high",
+                }
             ]
         },
-        action={"actions": [{"type": "archive", "unit_id": "m1", "reason": "superseded"}]},
+        action={
+            "actions": [
+                {"type": "archive", "unit_id": action_unit_id, "reason": "superseded"}
+            ]
+        },
     )
 
     plan = _consolidator(kv, llm).plan(units)
@@ -264,7 +273,7 @@ def test_merge_action_adds_consolidated_unit_and_retires_sources() -> None:
             "issue_groups": [
                 {
                     "issue_type": "complementary",
-                    "memory_ids": ["m1", "m2"],
+                    "memory_ids": ["mem1", "mem2"],
                     "confidence": "medium",
                 }
             ]
@@ -273,7 +282,7 @@ def test_merge_action_adds_consolidated_unit_and_retires_sources() -> None:
             "actions": [
                 {
                     "type": "merge",
-                    "source_unit_ids": ["m1", "m2"],
+                    "source_unit_ids": ["mem1", "mem2"],
                     "target_content": "Jon was a banker (2022) and left banking in 2023",
                 }
             ]
@@ -296,10 +305,7 @@ def test_merge_action_adds_consolidated_unit_and_retires_sources() -> None:
 def test_make_property_unit_clears_derived_fields() -> None:
     """内容改写后，旧单元的 L0/L1 摘要、向量与上一轮幂等标记不得被继承。"""
     from jiuwen_memory.common.type_def import ChunkVector
-    from jiuwen_memory.construction.evolver_impl.conflict_consolidator import (
-        Cluster,
-        _make_property_unit,
-    )
+    from jiuwen_memory.construction.evolver_impl.conflict_consolidator import _make_property_unit
 
     old = _property("m1", "E-jon", "occupation", "Jon is a banker")
     old.layers.l0 = "旧摘要"
@@ -307,9 +313,7 @@ def test_make_property_unit_clears_derived_fields() -> None:
     old.vectors = [ChunkVector(id="c1", seq=0, vector=[0.1, 0.2])]
     old.system_metadata["consolidation_run_id"] = "old-run"
     old.system_metadata["consolidation_done_at"] = "2026-01-01T00:00:00+00:00"
-    cluster = Cluster(entity_id="E-jon", property_name="occupation", memories=[old])
-
-    unit = _make_property_unit(cluster, "Jon is a teacher", ["m1"])
+    unit = _make_property_unit(old, "Jon is a teacher", ["m1"])
 
     assert unit.content == "Jon is a teacher"
     assert unit.layers.l0 == ""
@@ -329,12 +333,20 @@ def test_update_action_replaces_target_and_retires_old() -> None:
     llm = _FakeLLM(
         relation={
             "issue_groups": [
-                {"issue_type": "conflict", "memory_ids": ["m1", "m2"], "confidence": "high"}
+                {
+                    "issue_type": "conflict",
+                    "memory_ids": ["mem1", "mem2"],
+                    "confidence": "high",
+                }
             ]
         },
         action={
             "actions": [
-                {"type": "update", "unit_id": "m1", "content": "Jon is a senior banker in 2023"}
+                {
+                    "type": "update",
+                    "unit_id": "mem1",
+                    "content": "Jon is a senior banker in 2023",
+                }
             ]
         },
     )
@@ -344,6 +356,30 @@ def test_update_action_replaces_target_and_retires_old() -> None:
     assert len(plan.replacements) == 1
     assert plan.replacements[0].supersedes == "m1"
     assert {u.id for u in plan.retire} == {"m1"}
+
+
+def test_group_product_inherits_only_from_its_selected_evidence() -> None:
+    kv = MemoryKVStore()
+    units = [
+        _property("outside", "entity", "occupation", "A"),
+        _property("target", "entity", "occupation", "B"),
+        _property("peer", "entity", "occupation", "C"),
+    ]
+    units[0].provenance = ["outside-evidence"]
+    units[0].source_ref = "outside-evidence"
+    units[1].provenance = ["target-evidence"]
+    units[1].source_ref = "target-evidence"
+    _seed(kv, units)
+    llm = _FakeLLM(
+        relation={"issue_groups": [{"issue_type": "conflict", "memory_ids": ["mem2", "mem3"]}]},
+        action={"actions": [{"type": "update", "unit_id": "mem2", "content": "new value"}]},
+    )
+
+    [product] = _consolidator(kv, llm).plan(units).replacements
+
+    assert product.supersedes == "target"
+    assert product.source_ref == "target-evidence"
+    assert product.provenance == ["target", "target-evidence"]
 
 
 class _SequencedLLM:
@@ -373,8 +409,8 @@ def test_target_retired_by_earlier_group_is_not_reprocessed() -> None:
     llm = _SequencedLLM(
         relation={
             "issue_groups": [
-                {"issue_type": "near_duplicate", "memory_ids": ["m1", "m2"]},
-                {"issue_type": "conflict", "memory_ids": ["m1", "m3"]},
+                {"issue_type": "near_duplicate", "memory_ids": ["mem1", "mem3"]},
+                {"issue_type": "conflict", "memory_ids": ["mem1", "mem2"]},
             ]
         },
         action_sequence=[
@@ -382,14 +418,18 @@ def test_target_retired_by_earlier_group_is_not_reprocessed() -> None:
                 "actions": [
                     {
                         "type": "merge",
-                        "source_unit_ids": ["m1", "m2"],
+                        "source_unit_ids": ["mem1", "mem3"],
                         "target_content": "Jon left banking",
                     }
                 ]
             },
             {
                 "actions": [
-                    {"type": "update", "unit_id": "m1", "content": "Jon is a banker in 2024"}
+                    {
+                        "type": "update",
+                        "unit_id": "mem1",
+                        "content": "Jon is a banker in 2024",
+                    }
                 ]
             },
         ],
@@ -424,27 +464,89 @@ def test_llm_parse_failure_is_isolated() -> None:
     assert not plan.retire
 
 
-def test_issue_group_with_unknown_ids_is_ignored() -> None:
+@pytest.mark.parametrize("bad_reference", ["ghost", "m2"])
+def test_issue_group_with_invalid_reference_keeps_cluster_unprocessed(bad_reference) -> None:
     kv = MemoryKVStore()
     units = [
         _property("m1", "E-jon", "occupation", "Jon is a banker"),
         _property("m2", "E-jon", "occupation", "Jon left banking"),
     ]
     _seed(kv, units)
-    # 引用了不在簇内的 id，且有效 id 不足 2 条 → 该组被丢弃，不下发动作规划
     llm = _FakeLLM(
         relation={
             "issue_groups": [
-                {"issue_type": "conflict", "memory_ids": ["m1", "ghost"], "confidence": "high"}
+                {
+                    "issue_type": "conflict",
+                    "memory_ids": ["mem1", "mem2", bad_reference],
+                    "confidence": "high",
+                }
             ]
         },
-        action={"actions": [{"type": "archive", "unit_id": "m1"}]},
+        action={"actions": [{"type": "archive", "unit_id": "mem1"}]},
     )
 
     plan = _consolidator(kv, llm).plan(units)
 
     assert not plan.retire
+    assert not plan.processed_unit_ids
     assert llm.calls == 1  # 关系检测被调用，动作规划未触发
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"type": "archive", "unit_id": "m2"},
+        {"type": "update", "unit_id": "mem3", "content": "new value"},
+        {"type": "merge", "source_unit_ids": ["mem1", "mem2", "mem3"], "target_content": "merged"},
+        {"type": "create", "evidence_unit_ids": ["mem1", "unknown"], "content": "new value"},
+        {"type": "create", "evidence_unit_ids": ["mem2"], "content": ""},
+    ],
+)
+def test_invalid_action_discards_other_planned_actions(invalid) -> None:
+    kv = MemoryKVStore()
+    units = [
+        _property("m1", "entity", "occupation", "A"),
+        _property("m2", "entity", "occupation", "B"),
+        _property("m3", "entity", "occupation", "C"),
+    ]
+    _seed(kv, units)
+    llm = _FakeLLM(
+        relation={"issue_groups": [{"issue_type": "conflict", "memory_ids": ["mem1", "mem2"]}]},
+        action={"actions": [{"type": "archive", "unit_id": "mem1"}, invalid]},
+    )
+
+    plan = _consolidator(kv, llm).plan(units)
+
+    assert not plan.additions and not plan.replacements and not plan.retire
+    assert not plan.processed_unit_ids
+    assert llm.calls == 2
+
+
+def test_failed_cluster_keeps_unmarked_duplicate_until_model_succeeds() -> None:
+    kv = MemoryKVStore()
+    first = _property("a", "entity", "occupation", "same")
+    first.temporal.t_event = datetime(2026, 2, 1, tzinfo=UTC)
+    other = _property("b", "entity", "occupation", "different")
+    fresh = _property("fresh", "entity", "occupation", "same")
+    fresh.temporal.t_event = datetime(2026, 1, 1, tzinfo=UTC)
+    for unit in (first, other):
+        unit.system_metadata["consolidation_done_at"] = "previous-run"
+    _seed(kv, [first, other, fresh])
+    llm = _SequencedLLM(
+        relation={"issue_groups": [{"issue_type": "conflict", "memory_ids": ["mem1", "mem2"]}]},
+        action_sequence=[
+            {"actions": [{"type": "archive", "unit_id": "unknown"}]},
+            {"actions": []},
+        ],
+    )
+    consolidator = _consolidator(kv, llm)
+
+    failed = consolidator.plan([fresh])
+
+    assert not failed.retire and not failed.processed_unit_ids
+    succeeded = consolidator.plan([first])
+    assert [unit.id for unit in succeeded.retire] == ["fresh"]
+    assert succeeded.processed_unit_ids == {"a", "b"}
 
 
 # ---------------------------------------------------------------------------
@@ -481,9 +583,10 @@ def test_cluster_with_unmarked_memory_is_processed() -> None:
     _seed(kv, [marked, fresh])
     llm = _FakeLLM(relation={"issue_groups": []})
 
-    _consolidator(kv, llm).plan([marked, fresh])
+    plan = _consolidator(kv, llm).plan([marked, fresh])
 
-    assert llm.calls >= 1  # 关系检测被调用
+    assert plan.processed_unit_ids == {"m1", "m2"}
+    assert llm.calls == 1  # Empty relations are a successful decision.
 
 
 def test_empty_done_marker_is_not_settled() -> None:

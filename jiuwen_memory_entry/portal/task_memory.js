@@ -90,7 +90,8 @@
   }
 
   function statusBadge(value) {
-    return node('span', text(value === 'closed' ? 'closed' : 'open'), `badge task-status ${value}`);
+    return node('span', text(value === 'closed' ? 'closed' : 'open'),
+      `badge task-status ${value}${value === 'closed' ? ' green' : ''}`);
   }
 
   function sourceLabel(source) {

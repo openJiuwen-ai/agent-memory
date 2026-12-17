@@ -1,7 +1,8 @@
-"""Scheduled sync uses the same long write timeout as interactive sync."""
+"""Scheduled sync retains synchronous writes and retries explicit rejections."""
 
 import threading
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -47,6 +48,73 @@ def test_scheduled_sync_extends_only_the_write_timeout(tmp_path, monkeypatch):
     service_module.LocalService._start_sync_scheduler(instance)  # pylint: disable=protected-access
     targets[0]()
     assert calls == [({"dry_run": True}, None), ({"plan_id": "plan-1"}, 120.0)]
+
+
+@pytest.mark.parametrize("outcome", [200, 409, "timeout"])
+def test_three_installs_do_not_lose_a_cycle_when_one_submission_is_rejected(
+    tmp_path, monkeypatch, outcome,
+):
+    home = MemoryHome(tmp_path)
+    for install_id in ("codex-1", "codex-2", "codex-3"):
+        directory = home.installs_dir / install_id
+        directory.mkdir(parents=True)
+        (directory / "install.json").write_text(
+            '{"sync": {"allowed": true, "interval": 60}}', encoding="utf-8",
+        )
+        (directory / "token").write_text(install_id, encoding="utf-8")
+    attempts = {}
+    targets = []
+    tick_times = iter([1000.0, 1000.0, 1000.0, 1061.0, None])
+    snapshots = []
+    clock = SimpleNamespace(now=1000.0)
+    instance = SimpleNamespace(home=home, _sync_last={})
+
+    def wait(_seconds):
+        snapshots.append(dict(attempts))
+        next_tick = next(tick_times)
+        if next_tick is None:
+            return True
+        clock.now = next_tick
+        return False
+
+    class Client:
+        def __init__(self, discovery, token):
+            self.install_id = token
+
+        def post(self, path, payload, *, timeout=None):
+            assert path == "/local/sync" and "task_id" not in payload
+            if payload.get("dry_run"):
+                return 200, {"plan_id": self.install_id}
+            attempts[self.install_id] = attempts.get(self.install_id, 0) + 1
+            if self.install_id == "codex-3" and attempts[self.install_id] == 1 and outcome != 200:
+                if outcome == "timeout":
+                    raise service_module.discovery.ServiceUnavailable("request timed out")
+                return 409, {"error": "busy"}
+            return 200, {"added": 1}
+
+    monkeypatch.setattr(service_module, "ServiceClient", Client)
+    monkeypatch.setattr(service_module.discovery, "live_discovery", lambda home: object())
+    monkeypatch.setattr(service_module.time, "time", lambda: clock.now)
+    monkeypatch.setattr(service_module, "threading", SimpleNamespace(
+        Thread=lambda *, target, **kwargs: (
+            targets.append(target) or SimpleNamespace(start=lambda: None)
+        ),
+        Event=lambda: SimpleNamespace(wait=wait, is_set=lambda: False),
+    ))
+    # Exercise scheduler wiring with a controlled clock and tick source while
+    # preserving the HTTP submission boundary.
+    service_module.LocalService._start_sync_scheduler(instance)  # pylint: disable=protected-access
+    targets[0]()
+    first_cycle = {"codex-1": 1, "codex-2": 1, "codex-3": 1 + int(outcome == 409)}
+    next_cycle = {key: count + 1 for key, count in first_cycle.items()}
+    assert snapshots == [
+        {},
+        dict.fromkeys(first_cycle, 1),
+        first_cycle,
+        first_cycle,
+        next_cycle,
+    ], "only explicit rejections retry within a cycle; every install runs again after 60s"
+    assert attempts == next_cycle
 
 
 @pytest.mark.parametrize("phase", ["preview", "write"])
@@ -119,10 +187,13 @@ def test_sync_scheduler_stops_after_in_flight_request(tmp_path, monkeypatch, pha
     old_thread = threads[0]
     try:
         assert entered.wait(2.0), "old scheduler did not reach the blocked request"
-        service_module.LocalService._stop_sync_scheduler(instance)
+        # The request cannot finish before release. Simulate only the expired join,
+        # then restore the real join for the worker-exit assertion and cleanup.
+        with patch.object(old_thread, "join", return_value=None) as blocked_join:
+            service_module.LocalService._stop_sync_scheduler(instance)
+            blocked_join.assert_called_once_with(timeout=5.0)
         assert old_thread.is_alive(), "request should remain blocked after bounded shutdown"
         if restart:
-            instance._sync_last.clear()
             service_module.LocalService._start_sync_scheduler(instance)
             assert new_requested.wait(2.0), "new scheduler did not issue a request"
         release.set()

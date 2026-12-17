@@ -189,6 +189,7 @@ from .collective import (
     Dimension,
     Member,
     bind_collective_context,
+    collective_coordinates,
     dimensions_of,
 )
 from .managed_configuration import ManagedConfiguration
@@ -214,10 +215,17 @@ from .memory_api_impl.assembly import (
     _prepare_document_dreaming as _prepare_document_dreaming,
 )
 from .memory_api_impl.assembly import create_video_resources
-from .personal_memory import (
+from .memory_api_impl.personal_memory import (
     PERSONAL_OPERATOR_VIEW,
     PERSONAL_PROJECT_SPACE,
     read_personal_record,
+    read_shared_project_record,
+)
+from .memory_api_impl.shared_project_memory import (
+    SHARED_PROJECT_SEARCH_HEADER,
+    merge_ranked_results,
+    shared_project_filters,
+    shared_project_scope,
 )
 from .runtime_configuration import sdk_continuity_runtime_identity
 from .search_options import SearchOptions
@@ -235,6 +243,7 @@ __all__ = [
     "Dimension",
     "Member",
     "bind_collective_context",
+    "collective_coordinates",
     "dimensions_of",
     "sdk_continuity_runtime_identity",
     "LocalTokenStore",
@@ -245,6 +254,11 @@ __all__ = [
     "EgressRow",
     "ReceiptStatus",
     "read_personal_record",
+    "read_shared_project_record",
+    "SHARED_PROJECT_SEARCH_HEADER",
+    "merge_ranked_results",
+    "shared_project_filters",
+    "shared_project_scope",
     "PERSONAL_OPERATOR_VIEW",
     "PERSONAL_PROJECT_SPACE",
     "open_config_overlay",

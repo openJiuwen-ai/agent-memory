@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import sysconfig
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -218,25 +219,79 @@ def _recognized(
     )
 
 
+def _agent_executable(*names: str, extra_dirs: Sequence[Path] = ()) -> Path | None:
+    """Resolve agent launchers from PATH and standard per-user script bins.
+
+    Desktop-launched Swarm processes may not inherit PATH additions made by uv
+    or Python installers. Check their standard Windows shim directories too.
+    """
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return Path(found).resolve()
+
+    directories = [*extra_dirs, Path.home() / ".local" / "bin"]
+    for variable in ("APPDATA", "LOCALAPPDATA"):
+        value = os.environ.get(variable, "").strip()
+        if value:
+            base = Path(value).expanduser()
+            directories.extend((base / "uv" / "bin", base / "Python" / "Scripts"))
+    for scheme in ("nt_user", "nt"):
+        try:
+            scripts = sysconfig.get_path("scripts", scheme)
+        except (KeyError, ValueError):
+            scripts = None
+        if scripts:
+            directories.append(Path(scripts))
+
+    extensions = ("", ".exe", ".cmd", ".bat")
+    for directory in dict.fromkeys(directories):
+        for name in names:
+            for extension in extensions:
+                candidate = directory / f"{name}{extension}"
+                try:
+                    if candidate.is_file():
+                        return candidate.resolve()
+                except OSError:
+                    continue
+    return None
+
+
 def _probe_codex(view: PathView) -> list[ProbeResult]:
     from jiuwen_memory_entry.local.hosts.codex import codex_home
 
     home = codex_home()
     root = _visible_dir(view, home)
-    if root is None:
+    executable = _agent_executable("codex")
+    if root is None and executable is None:
         return []
+    markers = _present(view, home, _CODEX_MARKERS) if root is not None else ()
+    if executable is None:
+        return [
+            ProbeResult(
+                host="codex",
+                instance=_codex_instance(),
+                evidence=tuple(str(path) for path in markers),
+                memory_roots=(str(home.resolve()),),
+                importable=_importable("codex"),
+                state="suspected",
+                reason="codex command not found; existing files may be left after uninstall",
+            )
+        ]
     return [
-        _recognized(
-            "codex",
-            _codex_instance(),
-            root,
-            _importable("codex"),
-            _present(view, home, _CODEX_MARKERS),
+        ProbeResult(
+            host="codex",
+            instance=_codex_instance(),
+            evidence=(str(Path(executable).resolve()), *(str(path) for path in markers)),
+            memory_roots=(str(home.resolve()),),
+            importable=_importable("codex"),
+            state="found",
         )
     ]
 
 
 def _probe_dsh(view: PathView) -> list[ProbeResult]:
+    from jiuwen_memory_entry.local.hosts import windows_desktop
     from jiuwen_memory_entry.local.hosts.dsh import PROFILES, desktop_first_launch, dsh_home
 
     home = dsh_home()
@@ -249,35 +304,53 @@ def _probe_dsh(view: PathView) -> list[ProbeResult]:
         for directory in (home / "profiles" / profile for profile in PROFILES)
         if view.is_dir(directory) and _config_target(view, directory / "cordis.patch.yml")
     ]
-    missing = bool(directories) and shutil.which("dsh") is None
+    dsh_command = _agent_executable("dsh")
+    desktop_executable = desktop_first_launch(home)
+    check_desktop_program = windows_desktop.winreg is not None
+    missing = bool(directories) and dsh_command is None
+
+    def installed(profile: str) -> bool:
+        if profile == "desktop":
+            return not check_desktop_program or desktop_executable is not None
+        return dsh_command is not None
+
+    first_found = next(
+        (directory.name for directory in directories if installed(directory.name)), ""
+    )
+    session_profile = first_found or (directories[0].name if directories else "")
     results: list[ProbeResult] = []
-    for index, directory in enumerate(directories):
-        later = index > 0
+    for directory in directories:
+        profile = directory.name
+        found = installed(profile)
+        owns_sessions = bool(first_found) and profile == first_found
         reasons = ["dsh command not found; hook installation is unavailable"] if missing else []
-        if later:
-            reasons.append(f"sessions are shared with profile {directories[0].name}")
+        if profile == "desktop" and check_desktop_program and desktop_executable is None:
+            reasons.insert(
+                0, "DSH desktop executable not found; profile may be left after uninstall"
+            )
+        if session_profile and profile != session_profile:
+            reasons.append(f"sessions are shared with profile {session_profile}")
         results.append(
             ProbeResult(
                 host="dsh",
-                instance=_dsh_instance(profile=directory.name),
+                instance=_dsh_instance(profile=profile),
                 evidence=(str(directory.resolve()),),
-                memory_roots=() if later else (str(home.resolve()),),
-                importable=() if later else importable,
-                state="found",
+                memory_roots=(str(home.resolve()),) if owns_sessions else (),
+                importable=importable if owns_sessions else (),
+                state="found" if found else "suspected",
                 reason="; ".join(reasons),
             )
         )
     desktop = home / "profiles" / "desktop"
     if desktop not in directories and _config_target(view, desktop / "cordis.patch.yml"):
-        executable = desktop_first_launch(home)
-        if executable:
+        if desktop_executable:
             results.append(
                 _recognized(
                     "dsh",
                     _dsh_instance(profile="desktop"),
                     home,
                     (),
-                    (executable,),
+                    (desktop_executable,),
                     memory_roots=(),
                 )
             )
@@ -291,17 +364,29 @@ def _probe_hermes(view: PathView) -> list[ProbeResult]:
 
     home = hermes_home()
     root = _visible_dir(view, home)
-    if root is None:
+    executable = _agent_executable("hermes", "hermes-agent", extra_dirs=(home / "bin",))
+    if root is None and executable is None:
         return []
+    if root is None:
+        root = home.resolve()
     memory_roots, importable = _hermes_sources(view, root)
+    markers = _present(view, home, _HERMES_MARKERS) if view.within_roots(home) else ()
     results = [
-        _recognized(
-            "hermes",
-            _hermes_instance(),
-            root,
-            importable,
-            _present(view, home, _HERMES_MARKERS),
-            memory_roots,
+        ProbeResult(
+            host="hermes",
+            instance=_hermes_instance(),
+            evidence=(
+                (str(Path(executable).resolve()), *(str(path) for path in markers))
+                if executable is not None
+                else tuple(str(path) for path in markers)
+            ),
+            memory_roots=memory_roots,
+            importable=importable,
+            state="found" if executable is not None else "suspected",
+            reason=(
+                "hermes command not found; existing files may be left after uninstall"
+                if executable is None else ""
+            ),
         )
     ]
     profiles = root / "profiles"
@@ -322,7 +407,11 @@ def _probe_hermes(view: PathView) -> list[ProbeResult]:
                         evidence=tuple(str(path) for path in found),
                         memory_roots=memory_roots,
                         importable=importable,
-                        state="found",
+                        state="found" if executable is not None else "suspected",
+                        reason=(
+                            "hermes command not found; profile files may be left after uninstall"
+                            if executable is None else ""
+                        ),
                     )
                 )
     return results
@@ -385,6 +474,12 @@ def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
     results: list[ProbeResult] = []
     for edition, home in editions:
         root = _visible_dir(view, home)
+        product_host = {"community": "workbuddy", "enterprise": "codebuddy"}[edition]
+        registered_app = (
+            windows_desktop.first_launch_executable(product_host, home)
+            if windows_desktop.winreg is not None
+            else None
+        )
         evidence = []
         if root is not None:
             for name in _WORKBUDDY_MARKERS:
@@ -403,10 +498,11 @@ def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
                             str(child / name) for name in ("MEMORY.md", "USER.md")
                             if view.is_file(child / name)
                         )
-        elif edition == "community":
-            executable = windows_desktop.first_launch_executable("workbuddy", home)
-            if executable:
-                evidence.append(str(executable))
+        if registered_app is not None and not evidence:
+            evidence.append(str(registered_app))
+        registered_app_missing = (
+            windows_desktop.winreg is not None and registered_app is None
+        )
         if root is None and not evidence and not projects[edition]:
             continue
         first_launch = root is None and bool(evidence)
@@ -427,12 +523,15 @@ def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
                 evidence=tuple(evidence) or memory_roots,
                 memory_roots=memory_roots,
                 importable=importable if root is not None else (),
-                state="found" if evidence else "suspected",
+                state="found" if evidence and not registered_app_missing else "suspected",
                 reason=(
                     "first-launch configuration will be created on connect"
                     if first_launch
                     else (
-                        "project memory found but no user-level WorkBuddy"
+                        f"WorkBuddy {edition} executable not found; configuration may be left "
+                        "after uninstall"
+                        if registered_app_missing and evidence
+                        else "project memory found but no user-level WorkBuddy"
                         if projects[edition] and not evidence
                         else ""
                     )

@@ -35,7 +35,7 @@ from tests.unit.construction.fixtures import (
 # ---------------------------------------------------------------------------
 
 
-_EXTRACT_PROMPT_15419DC_SHA256 = "9c1ca7134e2e4f3c81c5885dd1ec742546c7a92ec62038c46d9e5752a9598116"
+_EXTRACT_PROMPT_15419DC_SHA256 = "c91e9505a7de80eb373554bdf1be1349e12cf125d653d057707b371ab92b9069"
 
 
 def _make_extractor(
@@ -824,11 +824,6 @@ def test_extract_binds_shell_number_and_rejects_bad_references():
                 "confidence": 1.0,
             },
             {
-                "source_id": 2,
-                "content": "out-of-range reference",
-                "confidence": 1.0,
-            },
-            {
                 "source_id": true_uuid,
                 "content": "legacy uuid reference",
                 "confidence": 1.0,
@@ -867,19 +862,85 @@ def test_extract_reject_reasons_keep_original_references():
             {"source_id": "01", "content": "leading zero", "confidence": 1.0},
             {"source_id": true_uuid, "content": "uuid", "confidence": 1.0},
             {"source_id": True, "content": "bool", "confidence": 1.0},
-            {"source_id": 2, "content": "out of range", "confidence": 1.0},
+            {"source_id": 4, "content": "out of range", "confidence": 1.0},
         ])
     ])
 
     with pytest.raises(InvalidExtractionCandidateError) as exc_info:
-        extractor.extract([create_test_unit("u1", "source")])
+        extractor.extract([
+            create_test_unit("u1", "source 1"),
+            create_test_unit("u2", "source 2"),
+            create_test_unit("u3", "source 3"),
+        ])
 
     message = str(exc_info.value)
     assert "source_id '0' is not a batch ordinal" in message
     assert "source_id '01' is not a batch ordinal" in message
     assert f"source_id '{true_uuid}' is not a batch ordinal" in message
     assert "source_id 'True' is not a batch ordinal" in message
-    assert "source_id '2' is not in the batch" in message
+    assert "source_id '4' is not in the batch" in message
+
+
+@pytest.mark.unit
+def test_extract_infers_the_only_source_for_multiline_block_line_numbers():
+    source = create_test_unit("u1", "\n".join(f"fact line {index}" for index in range(1, 8)))
+    items = [
+        {
+            "source_id": index,
+            "target": "fact",
+            "content": f"fact {fact} from line {index}",
+            "confidence": 1.0,
+        }
+        for index in range(1, 8)
+        for fact in range(1, 3 if index == 4 else 2)
+    ]
+    extractor = _make_extractor([json.dumps(items)])
+
+    result = extractor.extract([source])
+
+    assert len(result) == 8
+    assert all(unit.provenance == ["u1"] for unit in result)
+    assert all(unit.system_metadata.get("source_id_inferred") == "true" for unit in result[1:])
+    assert "source_id_inferred" not in result[0].system_metadata
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("batch_size", [1, 10])
+def test_extract_isolates_invalid_source_ids_before_batching(batch_size):
+    sources = [
+        create_test_unit("repeat", "first duplicate"),
+        create_test_unit(" ", "blank ID"),
+        create_test_unit("real-id", "valuable source"),
+        create_test_unit("repeat", "second duplicate"),
+    ]
+    sources[2].tags = ["only-valid-source"]
+    response = json.dumps([{"source_id": 1, "content": "retained fact", "confidence": 1}])
+    model = _RecordingLLM([response])
+    extractor = ExtractorImpl(model, extract_batch_size=batch_size)
+
+    [result] = extractor.extract(sources)
+
+    assert len(model.captured_messages) == 1
+    prompt = model.captured_messages[0][-1].content
+    assert "[ID: 1]" in prompt and "valuable source" in prompt
+    assert all(source.content not in prompt for source in (sources[0], sources[1], sources[3]))
+    assert result.provenance == ["real-id"]
+    assert result.source_ref == "real-id"
+    assert "only-valid-source" in result.tags
+
+
+@pytest.mark.unit
+def test_unresolved_short_reference_does_not_bind_to_literal_none_id():
+    response = json.dumps([
+        {"source_id": 9, "content": "unmatched item", "confidence": 1},
+        {"source_id": 2, "content": "valid item", "confidence": 1},
+    ])
+    sources = [create_test_unit("None", "first"), create_test_unit("valid-id", "second")]
+
+    [result] = _make_extractor([response]).extract(sources)
+
+    assert result.content == "valid item"
+    assert result.provenance == ["valid-id"]
 
 
 def test_extract_prompt_uses_batch_number_not_true_id():
@@ -892,6 +953,8 @@ def test_extract_prompt_uses_batch_number_not_true_id():
     assert "[ID: 1]" in user_text
     assert "u1" not in user_text
     assert '"source_id": 1' in system_text
+    assert "input block" in system_text
+    assert "never use the text line number" in system_text
     assert "32049cd0-5f7c-419f-928f-503b24318f7c" not in system_text + user_text
 
 

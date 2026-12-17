@@ -588,6 +588,7 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
     from jiuwen_memory.api import Scope
     from jiuwen_memory.api.collective import COLLECTIVE_MANAGER_ID, Dimension, Member
     from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
+    from jiuwen_memory.common.time_utils import local_calendar_date
 
     observation_dates = []
 
@@ -599,9 +600,15 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
         return json.dumps([
             {
                 "source_id": segment["id"],
-                "kind": "daily" if segment["id"] == "daily" else "experience",
-                "destination": {"daily": "project", "tool": "team"}.get(
-                    segment["id"], segment["id"],
+                "kind": "daily" if segment["text"].startswith("Rollback drill") else "experience",
+                "destination": {
+                    "ocean architecture": "team",
+                    "ocean project uses sqlite": "project",
+                    "Verify rollback snapshots": "agent",
+                    "Verify dated backups": "agent",
+                }.get(
+                    segment["text"],
+                    "project" if segment["text"].startswith("Rollback drill") else "team",
                 ),
                 "evidence": segment["text"], "content": segment["text"],
             }
@@ -714,7 +721,7 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
             assert sources["Verify the deployment checklist"] == "jiuwenswarm"
 
             event_time = "2020-01-02T00:00:00+00:00"
-            observed_before = datetime.now(UTC).date().isoformat()
+            observed_before = local_calendar_date(datetime.now(UTC)).isoformat()
             dated = await client._post_verb("add", {
                 "content": "",
                 "scope": client._request_scope(leader.bound_scope()),
@@ -725,7 +732,9 @@ def test_team_http_write_search_read_edit_isolation(memory_http_url, monkeypatch
                 },
             }, write=True, raise_on_error=True, request_headers=client._request_headers())
             assert dated[0]["temporal"]["t_event"] == event_time
-            assert observation_dates[-1] in {observed_before, datetime.now(UTC).date().isoformat()}
+            assert observation_dates[-1] in {
+                observed_before, local_calendar_date(datetime.now(UTC)).isoformat(),
+            }
 
             for model_reply, expected in (("[]", True), ("invalid model output", False)):
                 monkeypatch.setattr(

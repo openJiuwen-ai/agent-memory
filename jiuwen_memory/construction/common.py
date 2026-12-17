@@ -46,6 +46,7 @@ __all__ = [
     "ORIGIN_ORIGINAL",
     "ImportanceCategory",
     "VectorProjectionSpec",
+    "batch_source_table",
     "default_importance_for_category",
     "fill_missing_importance",
     "importance_category_map_from_config",
@@ -54,21 +55,22 @@ __all__ = [
     "inferred_attribution",
     "merge_importance_max",
     "merge_unit_tags",
-    "batch_source_table",
+    "build_prompt_id_map",
     "is_ordinal_reference",
     "parse_importance",
     "parse_importance_category",
     "parse_tags",
     "project_vector_text",
     "reject_deprecated_llm_attempt_keys",
+    "resolve_prompt_id",
     "validate_llm_attempt_policy",
     "strip_batch_reference_shell",
 ]
 
 # ---------------------------------------------------------------------------
-# 模型可见短引用协议（F01）：分类、路由、普通 LLM 抽取共用同一套
-# 「批内序号表 + 序号校验 + [ID: ...] 去壳」。协议见 F01「普通构建算子的
-# 模型可见短引用」；去重的 cN/eN 前缀引用复用同一个序号校验。
+# 模型可见短引用协议（F01）：位置表服务分类/路由，UUID 双向映射与宽容解析服务
+# 普通/Agent/Team 抽取、Entity Schema 和 Conflict Consolidator。协议见 F01
+# 「普通构建算子的模型可见短引用」；去重 cN/eN 复用同一个序号校验。
 # ---------------------------------------------------------------------------
 
 _BATCH_REFERENCE_SHELL_RE = re.compile(
@@ -97,11 +99,44 @@ def is_ordinal_reference(reference: str) -> bool:
 
 
 def batch_source_table(units: Sequence[MemoryUnit]) -> dict[str, MemoryUnit]:
-    """批内序号（``"1"`` 起始）到真实 unit 的编号表；分类/路由/抽取共用。
-
-    编号只在当前批的 prompt 与响应解析内有效，不进入存储身份或溯源字段。
-    """
+    """按输入位置构建批内序号到 unit 的映射，允许内部 ID 为空或重复。"""
     return {str(index): unit for index, unit in enumerate(units, start=1)}
+
+
+def build_prompt_id_map(
+    ids_or_units: Sequence[str | MemoryUnit],
+    prefix: str = "",
+) -> tuple[dict[str, str], dict[str, str]]:
+    """构建真实 ID 与当前 prompt 短引用的双向映射。
+
+    短引用只作用于当前 prompt 与响应解析，不进入存储身份或溯源字段。
+    """
+    if not isinstance(prefix, str):
+        raise ValidationError("prompt id prefix must be a string")
+    id_to_prompt: dict[str, str] = {}
+    prompt_to_id: dict[str, str] = {}
+    for index, item in enumerate(ids_or_units, start=1):
+        real_id = item.id if isinstance(item, MemoryUnit) else str(item).strip()
+        if not real_id.strip():
+            raise ValidationError("prompt id source must not be empty")
+        if real_id in id_to_prompt:
+            raise ValidationError(f"duplicate prompt id source: {real_id!r}")
+        prompt_id = f"{prefix}{index}"
+        id_to_prompt[real_id] = prompt_id
+        prompt_to_id[prompt_id] = real_id
+    return id_to_prompt, prompt_to_id
+
+
+def resolve_prompt_id(
+    raw: object,
+    prompt_to_id: Mapping[str, str],
+) -> str | None:
+    """归一模型返回的 prompt 短引用，并还原为真实 ID。"""
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        return None
+    reference = strip_batch_reference_shell(str(raw))
+    return prompt_to_id.get(reference)
+
 
 if TYPE_CHECKING:
     from jiuwen_memory.storage.kv import KVStore

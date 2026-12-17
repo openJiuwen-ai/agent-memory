@@ -79,6 +79,7 @@ class SyncReport:
     deleted_in_source: list[str] = field(default_factory=list)
     failed: list[tuple[str, str]] = field(default_factory=list)
     truncated: list[str] = field(default_factory=list)
+    truncated_sources: set[str] = field(default_factory=set)
     unrecognized: bool = False
     writes: dict[str, str] = field(default_factory=dict)
     deletes: set[str] = field(default_factory=set)
@@ -92,6 +93,20 @@ class SyncReport:
     unconfirmed: int = 0
     unconfirmed_writes: list[tuple[str, str]] = field(default_factory=list)
     blocked: int = 0
+    deletion_deferred: bool = False
+    # For frozen-plan comparison only. Neither collection authorizes an operation.
+    blocked_digests: dict[str, str] = field(default_factory=dict)
+    deferred_candidates: frozenset[str] = frozenset()
+
+    @property
+    def total_unconfirmed(self) -> int:
+        """Count both newly uncertain writes and sources skipped before writing."""
+        return self.unconfirmed + self.blocked
+
+    def record_source_truncations(self, sources) -> None:
+        items = tuple(sources)
+        self.truncated.extend(items)
+        self.truncated_sources.update(items)
 
     def as_dict(self) -> dict:
         return {
@@ -101,6 +116,9 @@ class SyncReport:
             "deleted_in_source": list(self.deleted_in_source),
             # The local sync protocol historically includes uncertain writes in this list.
             "failed": [list(item) for item in (*self.failed, *self.unconfirmed_writes)],
+            "unconfirmed": self.total_unconfirmed,
+            "blocked": self.blocked,
+            "deletion_deferred": self.deletion_deferred,
             "truncated": list(self.truncated),
             "unrecognized": self.unrecognized,
             "deletes": sorted(self.deletes),

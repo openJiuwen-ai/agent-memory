@@ -45,6 +45,8 @@ class StoreCapability(str, Enum):
     SHARD_RELOCATABLE = "shard_relocatable"
     #: 向量后端原生支持单次多向量批量检索（实现 BatchSearchableVectorStore 协议）
     BATCH_SEARCH = "batch_search"
+    #: 成对的文档/影子后端声明支持项目共享记忆的写入与过滤检索
+    PROJECT_SHARED_MEMORY = "project_shared_memory"
 
 
 def require_capability(

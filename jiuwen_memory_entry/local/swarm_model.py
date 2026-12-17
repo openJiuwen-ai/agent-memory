@@ -19,6 +19,7 @@ def load_service_settings(home):
     """Resolve the protected key from the same settings snapshot as its endpoint."""
     with _settings_lock(home):
         settings = load_layer(str(home.service_config))
+        home.bind_storage_paths(settings)
         reference = settings.get("local", {}).get(_REFERENCE)
         if reference is None:
             return settings

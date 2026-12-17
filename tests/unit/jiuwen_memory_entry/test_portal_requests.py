@@ -86,3 +86,58 @@ def test_installed_agent_search_uses_the_same_project_as_imports_and_new_writes(
     arguments = api.search.call_args.kwargs
     assert arguments["security"].attributes[PERSONAL_PROJECT_SPACE] == scope.space
     assert arguments["context"].extensions["personal"]["space"] == scope.space
+
+
+def test_unbound_portal_opens_its_own_two_dimensional_memory():
+    from jiuwen_memory.api import Action, Grant, assemble_runtime, internal_context
+    from jiuwen_memory.common.security.types import Role
+    from jiuwen_memory.config import Config
+    from tests.support.scoped_authenticator import ScopedAuthenticator
+
+    components = (
+        "ingestor", "retriever", "evolver", "index_builder", "classifier", "scheduler", "policy",
+    )
+    runtime = assemble_runtime(config=Config.from_dict({
+        "engine": {
+            "default": {
+                "target": "cloud",
+                "params": dict.fromkeys(components, "default"),
+            },
+        },
+    }))
+    actor = Scope(org="local", user="developer")
+    shared = Scope(org="local", space="project")
+    marker = "unbound Portal two-dimensional memory"
+    try:
+        root = internal_context(ScopedAuthenticator(actor, role=Role.ROOT))
+        runtime.api.grant(
+            Grant(grantor=shared, grantee=actor, actions=frozenset({Action.READ})),
+            security=root,
+        )
+        added = runtime.api.add(marker, shared, security=root)[0]
+        user = ScopedAuthenticator(actor, role=Role.USER).authenticate(Credentials(api_key=""))
+        portal = new_request_context(user, surface=Surface.HTTP, peer="127.0.0.1")
+
+        page = invoke_browser_api(
+            runtime.api, "list", {"extensions": {"personal": {}}}, security=portal,
+        )
+        assert [item["id"] for item in page["items"]] == [added.id]
+        item = page["items"][0]
+        assert item["scope"] == {
+            "org": "local",
+            "space": "project",
+            "user": "",
+            "agent": "",
+            "session": "",
+        }
+
+        detail = invoke_browser_api(
+            runtime.api,
+            "get",
+            {"scope": item["scope"], "unit_id": item["id"]},
+            security=portal,
+        )
+        assert detail["id"] == added.id
+        assert detail["segments"][0]["content"] == marker
+    finally:
+        runtime.close()

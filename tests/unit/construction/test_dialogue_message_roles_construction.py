@@ -315,7 +315,7 @@ def test_agent_and_document_fact_extractors_block_profile_and_preference_from_as
         [
             {
                 "content": "用户戒咖啡只喝绿茶",
-                "source_id": "u-asst",
+                "source_id": 2,
                 "tier": "semantic",
                 "memory_class": "USER_PROFILE",
                 "target": "fact",
@@ -324,7 +324,7 @@ def test_agent_and_document_fact_extractors_block_profile_and_preference_from_as
             },
             {
                 "content": "用户偏好高风险投资",
-                "source_id": "u-tool",
+                "source_id": 3,
                 "tier": "semantic",
                 "memory_class": "long_term_memory",
                 "target": "preference",
@@ -333,7 +333,7 @@ def test_agent_and_document_fact_extractors_block_profile_and_preference_from_as
             },
             {
                 "content": "助手已将服务部署到 10.0.0.5:8080",
-                "source_id": "u-asst",
+                "source_id": 2,
                 "tier": "episodic",
                 "memory_class": "long_term_memory",
                 "target": "event",
@@ -342,7 +342,7 @@ def test_agent_and_document_fact_extractors_block_profile_and_preference_from_as
             },
             {
                 "content": "用户喜欢蓝山咖啡",
-                "source_id": "u-user",
+                "source_id": 1,
                 "tier": "semantic",
                 "memory_class": "user_profile",
                 "target": "preference",
@@ -351,7 +351,7 @@ def test_agent_and_document_fact_extractors_block_profile_and_preference_from_as
             },
             {
                 "content": "无角色历史画像",
-                "source_id": "u-plain",
+                "source_id": 4,
                 "tier": "semantic",
                 "memory_class": "user_profile",
                 "target": "preference",
@@ -540,7 +540,7 @@ def test_schema_evolver_grouped_extract_and_select_schema_budget():
                             "value": "User dislikes Indian food",
                             "operation": "set",
                             "time": "",
-                            "source_unit_ids": ["u-usr"],
+                            "source_unit_ids": ["u2"],
                         }
                     ],
                 }
@@ -1197,12 +1197,12 @@ def test_entity_schema_extractor_fences_role_source_messages():
     )
     u_plain = _unit("u-plain", "plain content without role")
 
-    fenced = _format_source_messages([u_asst])
+    fenced = _format_source_messages([u_asst], {u_asst.id: "u1"})
     assert "[role=assistant]\n[speaker=unknown]\n<message_content>\n" in fenced
     assert r"<\/message_content" in fenced
     assert "</MESSAGE_CONTENT>" not in fenced
 
-    plain = _format_source_messages([u_plain])
+    plain = _format_source_messages([u_plain], {u_plain.id: "u1"})
     assert "<message_content>" not in plain
     assert plain.endswith("plain content without role")
 

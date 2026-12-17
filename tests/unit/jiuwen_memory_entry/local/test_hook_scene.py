@@ -167,7 +167,7 @@ def test_unprojected_work_reads_root_summary_without_install_project_fallback(
     assert "system_metadata.project" not in personal_searches[0]["filters"]
     assert len(space_searches) == 1
     assert space_searches[0]["context"]["scope"]["space"] == scope.space
-    assert space_searches[0]["context"]["extensions"] == {"coords": {"project": scope.space}}
+    assert space_searches[0]["context"]["extensions"] == {}
     assert reads == [("USER.md", "")]
     assert "wrong summary" not in result
     assert "USER preferences" in result
@@ -421,8 +421,9 @@ def test_start_task_profile_team_scene_uses_collective_profile_target(monkeypatc
     assert entries[0]["content"] == "prefers bullet summaries"
 
 
+@pytest.mark.parametrize("project", ["repo-b", "default", ""])
 def test_scene_recall_explicit_project_space_supplement_forwards_top_k_and_deduplicates(
-    monkeypatch,
+    monkeypatch, project,
 ):
     """普通 Swarm 场景应并发显式补查 Scope(org, space)，透传 top_k 并去重合并非凭据条目。"""
     actor = Scope(org="local", user="swarm-install")
@@ -432,7 +433,7 @@ def test_scene_recall_explicit_project_space_supplement_forwards_top_k_and_dedup
     seen_space_payloads = []
 
     async def fake_prefetch(*_args, **kwargs):
-        assert kwargs["project"] == "repo-b"
+        assert kwargs["project"] == project
         return "## AgentMemory Memory\n- personal note"
 
     def invoke(_api, verb, payload, _security):
@@ -463,7 +464,7 @@ def test_scene_recall_explicit_project_space_supplement_forwards_top_k_and_dedup
             security,
             SceneRecallQuery(
                 scope=scope,
-                scene={"name": "agent", "project": "repo-b"},
+                scene={"name": "agent", "project": project},
                 query="milestone",
                 top_k=8,
             ),
@@ -482,7 +483,9 @@ def test_scene_recall_explicit_project_space_supplement_forwards_top_k_and_dedup
     assert space_req["context"]["scope"] == {
         "org": "local", "space": "proj-a", "user": "", "agent": "", "session": "",
     }
-    assert space_req["context"]["extensions"] == {"coords": {"project": "proj-a"}}
+    assert space_req["context"]["extensions"] == (
+        {"coords": {"project": project}} if project else {}
+    )
     assert space_req["filters"] == {
         "system_metadata.is_credential": {"ne": "true"},
         "system_metadata.memory_class": {"not_in": ["team_memory", "user_profile"]},

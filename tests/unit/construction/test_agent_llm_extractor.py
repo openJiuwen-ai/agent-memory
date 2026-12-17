@@ -73,7 +73,7 @@ def _make(
 
 
 def _candidate_json(
-    unit_id: str = "u1", memory_class: str | None = "daily_memory", tier: str | None = None
+    source_id: int = 1, memory_class: str | None = "daily_memory", tier: str | None = None
 ) -> str:
     """带合法 source_id 的单条候选（走通解析与回绑）。
 
@@ -81,7 +81,7 @@ def _candidate_json(
     短期安排，与 prompt 里的 daily_memory 例句同款）。
     """
     item = {
-        "source_id": unit_id,
+        "source_id": source_id,
         "target": "fact",
         "content": "用户计划周五晚聚餐",
         "title": "聚餐安排",
@@ -118,6 +118,19 @@ def test_invalid_language_fallback_cn():
     assert ext.EXTRACT_SYSTEM_PROMPT is _EXTRACT_SYSTEM_PROMPT_CN, "非法 language 应回落 cn"
 
 
+@pytest.mark.parametrize(
+    "extractor_type",
+    [AgentLlmExtractor, DocumentFactExtractor, TeamLlmExtractor],
+)
+def test_non_dialogue_extractors_declare_no_dialogue_actions(
+    extractor_type: type[AgentLlmExtractor],
+):
+    """Agent 及其文档/团队子类不得意外启用对话动作路径。"""
+    extractor, _ = _make(extractor_type=extractor_type)
+
+    assert extractor.supports_dialogue([create_test_unit("u1", "遗忘这条")]) is False
+
+
 # ---------------------------------------------------------------------------
 # T-AL-04/05：场景重定向与输出契约
 # ---------------------------------------------------------------------------
@@ -143,11 +156,15 @@ def test_output_contract_fields_english_in_both():
     """输出契约恒英文：两版都含 source_id / tier / memory_class 枚举 / schema 骨架。"""
     for prompt in (_EXTRACT_SYSTEM_PROMPT_CN, _EXTRACT_SYSTEM_PROMPT_EN):
         assert '"source_id"' in prompt, "契约字段名恒英文"
+        assert '"source_id": 1' in prompt
+        assert "32049cd0-5f7c-419f-928f-503b24318f7c" not in prompt
         assert '"episodic" | "semantic" | "procedural"' in prompt, "tier 枚举值恒英文"
         assert (
             '"user_profile" | "long_term_memory" | "daily_memory"' in prompt
         ), "memory_class 枚举值恒英文"
         assert '"event_date"' in prompt, "schema 骨架恒英文"
+    assert "文本行号" in _EXTRACT_SYSTEM_PROMPT_CN
+    assert "text line number" in _EXTRACT_SYSTEM_PROMPT_EN
 
 
 def test_memory_class_described_in_prompts():
@@ -277,8 +294,8 @@ def test_credential_conflict_requires_same_source_and_exact_text():
         credential,
         {**credential, "content": "Sample a"},
         {**ordinary, "content": "Sample  A"},
-        {**ordinary, "source_id": "u2"},
-        {**credential, "source_id": "u2", "confidence": 0.1},
+        {**ordinary, "source_id": "2"},
+        {**credential, "source_id": "2", "confidence": 0.1},
     ]
     ext, _ = _make([json.dumps(items)])
 
@@ -588,6 +605,24 @@ def test_extract_contract_inherited_cn():
     assert sys_msg.content == (
         _EXTRACT_SYSTEM_PROMPT_CN + "\n" + importance_category_prompt(None, language="cn")
     ), "CN 装配态应发送 CN system prompt（末尾追加中文重要度类别段）"
+    user_msg = llm.calls[0][1]
+    assert "[ID: 1]" in user_msg.content
+    assert "u1" not in user_msg.content
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+def test_agent_and_document_infer_only_source_for_multiline_block(extractor_type):
+    [candidate] = json.loads(_candidate_json(source_id=2))
+    candidate["project_fact"] = False
+    extractor, _ = _make(responses=[json.dumps([candidate])], extractor_type=extractor_type)
+    source = create_test_unit("real-source", "周五聚餐\n参加人数：4")
+
+    [derived] = extractor.extract([source])
+
+    assert derived.source_ref == source.id
+    assert derived.provenance == [source.id]
+    assert derived.system_metadata["source_id_inferred"] == "true"
 
 
 @pytest.mark.parametrize(
@@ -739,15 +774,15 @@ def test_team_extractor_uses_authorized_destinations_in_one_model_request():
     assistant = create_test_unit("assistant", f"{assistant_guess} {agent_method}")
     assistant.system_metadata["source_role"] = "assistant"
     payload = [
-        {"content": team_responsibility, "source_id": "source", "evidence": team_responsibility,
+        {"content": team_responsibility, "source_id": 1, "evidence": team_responsibility,
          "kind": "user_fact", "destination": "team", "label": "member"},
-        {"content": "Generated preference", "source_id": "source", "evidence": user_preference,
+        {"content": "Generated preference", "source_id": 1, "evidence": user_preference,
          "kind": "user_fact", "destination": "user_profile"},
-        {"content": assistant_guess, "source_id": "assistant", "evidence": assistant_guess,
+        {"content": assistant_guess, "source_id": 2, "evidence": assistant_guess,
          "kind": "user_fact", "destination": "user_profile"},
-        {"content": agent_method, "title": "迁移检查", "source_id": "assistant",
+        {"content": agent_method, "title": "迁移检查", "source_id": 2,
          "evidence": agent_method, "kind": "experience", "destination": "agent", "label": "lesson"},
-        {"content": agent_method, "source_id": "assistant", "evidence": agent_method,
+        {"content": agent_method, "source_id": 2, "evidence": agent_method,
          "kind": "experience", "destination": "personal", "label": "lesson"},
     ]
     extractor, model = _make([json.dumps(payload)], extractor_type=TeamLlmExtractor)
@@ -776,6 +811,10 @@ def test_team_extractor_uses_authorized_destinations_in_one_model_request():
     request = json.loads(model.calls[0][-1].content)
     assert set(request["destinations"]) == {"team", "user_profile", "agent"}
     assert set(request["destination_descriptions"]) == {"team", "user_profile", "agent"}
+    assert [segment["id"] for segment in request["source_segments"]] == ["1", "2"]
+    serialized_segments = json.dumps(request["source_segments"])
+    assert '"id": "source"' not in serialized_segments
+    assert '"id": "assistant"' not in serialized_segments
 
 
 @pytest.mark.unit
@@ -784,7 +823,7 @@ def test_team_extractor_rejects_agent_destination_without_agent_landing():
     source = create_test_unit("source", content)
     source.system_metadata["source_role"] = "assistant"
     payload = [{
-        "content": content, "source_id": "source", "evidence": content,
+        "content": content, "source_id": 1, "evidence": content,
         "kind": "experience", "destination": "agent",
     }]
     extractor, model = _make([json.dumps(payload)], extractor_type=TeamLlmExtractor)

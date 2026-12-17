@@ -7,10 +7,9 @@
   Phase 3  构建 MemoryUnit — candidate → MemoryUnit(provenance=[source_id])
 
 Phase 2 采用批量提取策略：全部 unit 拼一个 prompt，每条带批内 ``[ID: N]`` 编号标记，
-LLM 在每个候选里输出该编号作 ``source_id``。解析端先把编号映射回真实 ``MemoryUnit.id``，
-再沿用既有候选校验与来源绑定。``strip_batch_reference_shell`` 兜底剥掉 LLM 误带的
-``[ID: ]`` 外壳（与分类/路由共用 ``construction.common`` 实现）；短编号只作用于本次
-prompt，不进入存储身份或溯源字段。
+LLM 在每个候选里输出该编号作 ``source_id``。解析端经 ``construction.common`` 的公共
+映射与容错解析先还原真实 ``MemoryUnit.id``，再沿用既有候选校验与来源绑定；短编号只
+作用于本次 prompt，不进入存储身份或溯源字段。
 
 tier 与 tags 均由 LLM 在抽取时一并产出（同一 prompt，不另调 LLM、不走 FeatureExtractor）：
 - ``tier``：候选认知角色，限定 ``episodic`` / ``semantic`` / ``procedural`` 三选一
@@ -47,6 +46,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -75,7 +75,7 @@ from jiuwen_memory.common.type_def import (
     inherited_user_metadata,
 )
 from jiuwen_memory.construction.common import (
-    batch_source_table,
+    build_prompt_id_map,
     importance_category_map_from_config,
     importance_category_prompt,
     importance_category_prompt_enabled_from_config,
@@ -83,6 +83,7 @@ from jiuwen_memory.construction.common import (
     is_ordinal_reference,
     parse_importance_category,
     reject_deprecated_llm_attempt_keys,
+    resolve_prompt_id,
     strip_batch_reference_shell,
 )
 from jiuwen_memory.construction.dedup import is_credential_unit
@@ -161,8 +162,8 @@ class ExtractionCandidate:
 _EXTRACT_SYSTEM_PROMPT = """\
 Output ONLY a JSON array. No explanation, no markdown fences.
 
-For each source line: resolve speaker and pronouns, resolve time against the observation
-date, decide what the line does, then extract items.
+For each source block: resolve speaker and pronouns, resolve time against the observation
+date, decide what the block does, then extract items.
 
 Rules:
 
@@ -230,7 +231,8 @@ Rules:
   set aside; return [] only when nothing is left.
 
 Fields:
-- "source_id": the integer from the "[ID: ...]" marker of the line the item is about.
+- "source_id": the integer from the "[ID: n]" marker of the input block the item is from.
+  Every line inside one input block uses that block's n; never use the text line number.
   Context may supply a referent or what an elliptical line answers, and never changes this
   id; a matter only the context raises is not an item.
 - "confidence": 1.0 stated outright, 0.7 directly entailed, 0.5 weakly suggested. Never
@@ -314,28 +316,32 @@ _SOURCE_PREFIX = """\
 _DEFAULT_EXTRACT_BATCH_SIZE = 10
 
 
-def _resolve_batch_source_ids(items: list, units: list[MemoryUnit]) -> list:
-    """将批内数字引用还原为真实来源 id，并保留原始引用供拒绝原因回显。
-
-    序号表、序号校验与 ``[ID: ...]`` 去壳与分类/路由共用（``construction.common``）。
-    布尔、零、前导零、越界和真实 UUID 都不解析，交给候选校验拒绝；解析不改变
-    模型返回的原始引用，便于区分协议违规与越界。
-    """
-    source_ids = {
-        reference: unit.id for reference, unit in batch_source_table(units).items()
-    }
+def _resolve_batch_source_ids(items: list, prompt_to_id: dict[str, str]) -> list:
+    """还原事实来源。单来源正整数越界时，使用唯一来源并标注推断。"""
+    single_source = len(prompt_to_id) == 1
     resolved: list[dict] = []
     for item in items:
         if not isinstance(item, dict):
             resolved.append({"source_id": None})
             continue
         raw = item.get("source_id")
-        if isinstance(raw, bool) or not isinstance(raw, (int, str)):
-            resolved.append({**item, "source_id": None, "source_reference": str(raw)})
-            continue
-        reference = strip_batch_reference_shell(str(raw))
-        source_id = source_ids.get(reference) if is_ordinal_reference(reference) else None
-        resolved.append({**item, "source_id": source_id, "source_reference": reference})
+        rendered_reference = str(raw)
+        reference = (
+            strip_batch_reference_shell(rendered_reference)
+            if not isinstance(raw, bool) and isinstance(raw, (int, str))
+            else None
+        )
+        source_id = resolve_prompt_id(raw, prompt_to_id)
+        ordinal_reference = reference is not None and is_ordinal_reference(reference)
+        inferred = source_id is None and single_source and ordinal_reference
+        if inferred:
+            source_id = prompt_to_id["1"]
+        resolved.append({
+            **item,
+            "source_id": source_id,
+            "source_reference": reference if reference is not None else rendered_reference,
+            "source_id_inferred": inferred,
+        })
     return resolved
 
 
@@ -511,8 +517,6 @@ class ExtractorImpl(Extractor):
     CONTEXT_SECTION_TEMPLATES: dict[str, str] = _CONTEXT_SECTION_TEMPLATES
     # 追加到 EXTRACT_SYSTEM_PROMPT 末尾的 importance_category 字段说明的语言（F10）
     IMPORTANCE_PROMPT_LANGUAGE: str = "en"
-    # 使用同一 prompt/响应协议的子类继承批内短引用；改用自有协议的子类显式关闭。
-    BATCH_SOURCE_REFERENCES: bool = True
 
     def __init__(
         self,
@@ -567,7 +571,7 @@ class ExtractorImpl(Extractor):
         return strip_json_fence(text)
 
     def supports_dialogue(self, units: list[MemoryUnit]) -> bool:
-        return self.BATCH_SOURCE_REFERENCES and not isinstance(self._llm, EchoLLM)
+        return not isinstance(self._llm, EchoLLM)
 
     def operator_type(self) -> OperatorType:
         return OperatorType.EXTRACTOR
@@ -632,6 +636,27 @@ class ExtractorImpl(Extractor):
         successful_batches = 0
         failed_batches: list[Exception] = []
         dialogue = context.dialogue if context and self.supports_dialogue(accepted) else None
+        # Phase 3 and grouped write receipts look up the original source by real ID.
+        id_counts = Counter(unit.id for unit in units)
+        valid_sources = []
+        rejected_sources = []
+        for unit in accepted:
+            if unit.id.strip() and id_counts[unit.id] == 1:
+                valid_sources.append(unit)
+            else:
+                rejected_sources.append(unit)
+        if rejected_sources:
+            error = InvalidExtractionCandidateError(
+                "Extraction sources require nonempty, unique IDs"
+            )
+            if dialogue:
+                dialogue.record_failure(rejected_sources, error)
+            if not valid_sources:
+                raise error
+            logger.warning(
+                "Extractor: skipping %d sources with empty or duplicate IDs", len(rejected_sources)
+            )
+            accepted = valid_sources
         failures_reported = True
         for start in range(0, len(accepted), self._extract_batch_size):
             end = start + self._extract_batch_size
@@ -736,8 +761,8 @@ class ExtractorImpl(Extractor):
                 continue
 
             reference = item.get("source_reference")
-            source_id = strip_batch_reference_shell(str(item.get("source_id", "")))
-            if source_id not in unit_map:
+            source_id = item.get("source_id")
+            if not isinstance(source_id, str) or source_id not in unit_map:
                 unmatched += 1
                 if reference is not None and not is_ordinal_reference(str(reference)):
                     invalid_reasons.append(
@@ -795,6 +820,9 @@ class ExtractorImpl(Extractor):
                 if self._importance_category_prompt_enabled
                 else ""
             )
+            metadata = dict(self._candidate_metadata(item, unit_map[source_id], memory_class))
+            if item.get("source_id_inferred") is True:
+                metadata["source_id_inferred"] = "true"
             candidates.append(ExtractionCandidate(
                 target=target,
                 content=content.strip(),
@@ -806,7 +834,7 @@ class ExtractorImpl(Extractor):
                 title=title,
                 tags=tags,
                 importance_category=importance_category,
-                metadata=self._candidate_metadata(item, unit_map[source_id], memory_class),
+                metadata=metadata,
             ))
             logger.info(
                 "Extractor: candidate — source_unit_id=%s tier=%s metadata=%s",
@@ -1098,18 +1126,12 @@ class ExtractorImpl(Extractor):
         from jiuwen_memory.common.type_def import ChatMessage
 
         # Each source keeps its own date and the extractor-specific prefix template.
-        # Extractors whose prompt still uses real source IDs opt out explicitly.
-        use_batch_references = self.BATCH_SOURCE_REFERENCES
-        source_labels = (
-            [str(index) for index, _unit in enumerate(units, start=1)]
-            if use_batch_references
-            else None
-        )
+        id_to_prompt, prompt_to_id = build_prompt_id_map(units)
         user_text = observation_sources(
             units,
             _SOURCE_PREFIX,
             date_prefix=self.OBSERVATION_DATE_PREFIX,
-            labels=source_labels,
+            labels=list(prompt_to_id),
         )
         # 追加 context 参考段（仅本轮 units 作提取来源，context 只供 LLM 参考）
         context_block = _format_context_block(context, self.CONTEXT_SECTION_TEMPLATES)
@@ -1136,7 +1158,7 @@ class ExtractorImpl(Extractor):
         if has_role and self.ROLE_ATTRIBUTION_SUFFIX:
             system_prompt = self.ROLE_ATTRIBUTION_SUFFIX + "\n\n" + system_prompt
         if dialogue:
-            references = batch_source_table(units)
+            references = {id_to_prompt[unit.id]: unit for unit in units}
             system_prompt += dialogue.prompt(references, self._prompts)
         messages = [
             ChatMessage(role="system", content=system_prompt),
@@ -1170,8 +1192,7 @@ class ExtractorImpl(Extractor):
                     level=TraceLevel.DEBUG)
         if dialogue:
             items = dialogue.separate(items, references)
-        if use_batch_references:
-            items = _resolve_batch_source_ids(items, units)
+        items = _resolve_batch_source_ids(items, prompt_to_id)
         candidates = self.build_candidates(items, units)
         trace_event(
             type(self).__name__,

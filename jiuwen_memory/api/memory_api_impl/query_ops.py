@@ -18,14 +18,6 @@ from jiuwen_memory.api.collective import (
     dimensions_of,
     select_collective_coordinates,
 )
-from jiuwen_memory.api.personal_memory import (
-    PERSONAL_OPERATOR_VIEW,
-    PERSONAL_PROJECT_SPACE,
-    PersonalScopeBinding,
-    personal_scope_binding,
-    portal_owns_collective_scope,
-    search_personal_records,
-)
 from jiuwen_memory.api.search_options import SearchOptions
 from jiuwen_memory.common.errors import (
     AgentMemoryError,
@@ -139,6 +131,14 @@ from .local_support import (
     _type_isolation_clause,
     _unit_lookup_permission_context,
     _unit_snapshot_permission_context,
+)
+from .personal_memory import (
+    PERSONAL_OPERATOR_VIEW,
+    PERSONAL_PROJECT_SPACE,
+    PersonalScopeBinding,
+    personal_scope_binding,
+    portal_owns_collective_scope,
+    search_personal_records,
 )
 
 logger = get_logger("jiuwen_memory.api.memory_api_impl.local_memory_api")
