@@ -2,12 +2,20 @@
 
 import json
 import logging
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
 from jiuwen_memory.common.errors import BackendError
 from jiuwen_memory.common.type_def import MD_TITLE_KEY, MemoryUnit, Segment
-from jiuwen_memory.construction.extractor_impl.team_llm_extractor import logger, parse_candidates
+from jiuwen_memory.construction.base import ExtractContext
+from jiuwen_memory.construction.extractor_impl import observation_time
+from jiuwen_memory.construction.extractor_impl.team_llm_extractor import (
+    TeamLlmExtractor,
+    logger,
+    parse_candidates,
+)
+from tests.unit.construction.fixtures import ScriptedLLM
 
 pytestmark = pytest.mark.unit
 
@@ -140,3 +148,25 @@ def test_parse_candidates_allows_holistic_daily_and_durable_experience_from_same
     assert parsed[1].system_metadata["collective_destination"] == "team"
     assert parsed[1].system_metadata["team_label"] == "decision"
     assert "memory_class" not in parsed[1].system_metadata
+
+
+def test_team_extraction_uses_local_observation_date_across_utc_midnight(monkeypatch):
+    local_zone = timezone(timedelta(hours=8))
+    instant = datetime(2026, 12, 16, 18, 35, 53, tzinfo=UTC)
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(instant.timestamp(), tz or local_zone)
+
+        def astimezone(self, tz=None):
+            return datetime.astimezone(self, tz or local_zone)
+
+    monkeypatch.setattr(observation_time, "datetime", FixedClock)
+    llm = ScriptedLLM(["[]"])
+    source = _source("source", "assistant", "Verify dated backups")
+    TeamLlmExtractor(llm=llm).extract(
+        [source], context=ExtractContext(collective_destinations={"team": "team-id"}),
+    )
+    payload = json.loads(llm.calls[0][-1].content)
+    assert payload["observation_date"] == "2026-12-17"
