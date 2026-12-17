@@ -61,6 +61,7 @@ from jiuwen_memory_entry.local.service import LocalService, _LocalAgentImportTar
 from jiuwen_memory_entry.local.sync.ledger import OutputRow, SourceRow, SyncLedger
 from jiuwen_memory_entry.local.sync.model import SyncReport
 from jiuwen_memory_entry.local.sync.plan import PlanChanged
+from tests.unit.jiuwen_memory_entry.local.fixtures import probe_programs
 
 pytestmark = pytest.mark.unit
 
@@ -778,6 +779,7 @@ def test_local_target_revalidates_binding_on_each_check(tmp_path, invalidate):
 
 
 def test_local_import_uses_saved_operator_homes_for_stable_sources(tmp_path, monkeypatch):
+    probe_programs(tmp_path, monkeypatch)
     home = MemoryHome(tmp_path / "service")
     home.data_dir.mkdir(parents=True)
     token_db = home.data_dir / "tokens.db"
@@ -1122,7 +1124,8 @@ def test_import_restart_distinguishes_completed_failed_unconfirmed_and_unprocess
     install_id = scenario.source_key
     scenario.item_ids = tuple(f"fact|memory|{marker}" for marker in "abcde")
     scenario.preview_counts = dict(blocked=2, skipped=2, previously_without_output=2)
-    scenario.ledger_path.parent.mkdir(parents=True, mode=0o700)
+    # Let the private-directory helper assign the ledger directory's Windows owner.
+    scenario.ledger_path.parent.parent.mkdir(parents=True, exist_ok=True)
     private_directory(scenario.ledger_path.parent)
     with scenario.endpoint() as imports:
         preview = scenario.preview(imports, types=["fact"])

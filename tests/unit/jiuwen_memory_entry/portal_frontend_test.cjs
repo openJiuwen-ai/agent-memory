@@ -255,9 +255,13 @@ async function taskMemoryKeepsSourceAndOpeningConsistent() {
 
   const script = fs.readFileSync(path.join(path.dirname(htmlPath),'task_memory.js'),'utf8');
   page.run(script.replace(/\}\)\(\);\s*$/, `
-    window.taskTest = {state, openTask, loadRecords, recordCard, openRecord, recordOpening,
+    window.taskTest = {state, openTask, loadRecords, recordCard, openRecord, recordOpening, statusBadge,
       source:()=>sourceSelect};
   })();`));
+  const completedBadge = page.run("window.taskTest.statusBadge('closed')");
+  assert.match(completedBadge.className, /\bgreen\b/);
+  assert.match(completedBadge.textContent, /已完成|Completed/);
+  assert.doesNotMatch(page.run("window.taskTest.statusBadge('open')").className, /\bgreen\b/);
   page.run("window.dispatchEvent(new CustomEvent('portal-memory-view',{detail:{view:'tasks'}}))");
   const flush = () => new Promise(resolve => setImmediate(resolve));
   await flush();
@@ -1928,6 +1932,35 @@ async function agentRequestFailuresCanRetryWithoutLosingFeedback() {
   assert.equal(page.get('agent-scan').hidden, false);
 }
 
+async function agentHistoryAndConnectShareOneActionBar(status) {
+  const client = {host:'codex', variant:'', status, found:true,
+    target:'codex-probe', import_target:'codex-history', history_importable:true};
+  const state = {availability:'ready', clients:[client], scanned:true, busy:false,
+    issues:[], history_import:true, import_jobs:{}};
+  const calls = [];
+  const page = setup((verb, body) => {
+    calls.push({verb, ...body});
+    if (verb === 'agent_connections') return response(state);
+    assert.equal(verb, 'agent_import');
+    assert.equal(body.action, 'options');
+    assert.equal(body.source_key, client.import_target);
+    return response({roots:['codex/memories'], types:['fact'], source_id:'source', egress:[]});
+  });
+  await page.run("switchTab('agents')");
+  const card = page.get('agent-cards').children[0];
+  assert.equal(card.children.length, 2, 'the heading and a single action bar occupy the grid');
+  const actions = card.children[1];
+  assert.equal(actions.className, 'agent-actions');
+  assert.deepEqual(actions.children.map(button => button.textContent),
+    ['导入历史记忆', status === 'disconnected' ? '重新接入' : '接入']);
+  await actions.children[0].onclick();
+  assert.equal(page.get('agent-import-dialog').open, true);
+  page.get('agent-import-dialog').close();
+  await actions.children[1].onclick();
+  assert.ok(calls.some(call => call.verb === 'agent_connections'
+    && call.action === 'connect' && call.target === client.target));
+}
+
 async function agentImportRequiresPreviewBeforeWriting(changedEgress = false) {
   const client = {host:'codex', variant:'', status:'connected', found:true,
     target:'codex-install', import_target:'codex-import', history_importable:true};
@@ -2736,6 +2769,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await unavailableHistoryDoesNotShowImportButton();
   await agentVerificationShowsTheResultInTheSelectedRow();
   await agentRequestFailuresCanRetryWithoutLosingFeedback();
+  for (const status of ['available', 'disconnected']) await agentHistoryAndConnectShareOneActionBar(status);
   await agentImportRequiresPreviewBeforeWriting();
   await agentImportRequiresPreviewBeforeWriting(true);
   for (const host of ['codex', 'dsh', 'hermes']) await agentReextractsPreviouslyEmptyConversations(host);

@@ -18,6 +18,7 @@
 ## 行为铁律
 
 - 不接收 security/identity，不执行 PEP；使用已判权读写回调及主体摘要。
+- 显式指定 `binding_id` 的非治理关闭请求在同一 Registry 提交锁内核验绑定归属、活跃状态和 connector 可用性，任务创建者也不能跳过；无绑定的 owner 管理关闭及管理员策略保持原有规则，已提交回执先于新变更准入条件重放。
 - 不直接写记忆正文或图；正文走写回调，图走注入的 IndexBuilder。只有任务/操作回执属于本模块直接管理的控制数据。
 - 真源先提交，再补图投影；unknown 不能按新事件重写。控制回执与修订同记录提交。事件回执的幂等摘要覆盖整个请求（正文、来源、资产、标签、metadata、时间），指纹同时写进 `continuity_envelope` 以便从落盘记录复算。幂等键只由 `event_key(connector, binding, event)` 计算，其他层不得复制该算法。
 - 批量写入顺序：`record_batch` 先把待写事件登记为 `status=unknown` 并落盘，**再**批量写正文，之后逐条转 `partial`、每任务追加一次背景并加一次修订号；已有回执的事件永不重写正文，无 refs 的停在 unknown 等 `recover`。

@@ -136,7 +136,7 @@ def test_private_directory_hardens_existing_windows_directory(tmp_path) -> None:
     import win32security
 
     directory = tmp_path / "inherited"
-    directory.mkdir()
+    private_directory(directory)
     insecure = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
         "D:(A;;GA;;;WD)", 1,
     )
@@ -357,7 +357,7 @@ def test_private_directory_accepts_real_multi_ace_windows_dacl(tmp_path, monkeyp
     from jiuwen_memory_entry.portal import _windows_ipc
 
     directory = tmp_path / "canonicalized"
-    directory.mkdir()
+    private_directory(directory)
     owner = _windows_process_sid()
     owner_sid = win32security.ConvertSidToStringSid(owner)
     descriptor = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(

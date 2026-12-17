@@ -156,7 +156,8 @@ def import_sources(
 
 
 def client_cards(
-    snapshot: dict, installs: list[Installation], grant: ScanGrant | None = None
+    snapshot: dict, installs: list[Installation], grant: ScanGrant | None = None, *,
+    scan_current: bool = True,
 ) -> list[dict]:
     """Combine discovery data and installations into the Portal client list."""
     grant = grant or ScanGrant()
@@ -198,7 +199,16 @@ def client_cards(
             install.host,
             variant,
             found=found,
-            status="connected" if install.mcp_check == VERIFIED else "unverified",
+            # A successful handshake is historical evidence. After a completed
+            # scan, an install record absent from discovery must not be presented
+            # as a currently connected host (for example, an uninstalled DSH
+            # whose profile directory remains on disk). A persisted snapshot from
+            # a previous process is historical too; require a scan in this process.
+            status=(
+                "unverified"
+                if not scan_current or (snapshot and not found)
+                else "connected" if install.mcp_check == VERIFIED else "unverified"
+            ),
             target=install.install_id,
             hooks=install.hooks,
             label=Path(ref.project_root or ref.config_root).name,

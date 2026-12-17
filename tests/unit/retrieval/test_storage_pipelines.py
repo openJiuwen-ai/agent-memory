@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -166,6 +167,27 @@ def _build_retriever(
         domain_store=domain_store,
     )
     return retriever, domain_store, kv, scope
+
+
+@pytest.mark.parametrize("pipeline", list(RetrievalPipeline))
+def test_all_storage_pipelines_materialize_cross_session_candidates(pipeline) -> None:
+    recallers = [
+        IdRecaller(RecallChannel.KEYWORD, "session-unit"),
+        IdRecaller(RecallChannel.VECTOR, "session-unit"),
+    ]
+    retriever, domain, _, scope = _build_retriever(pipeline, recallers)
+    owner = replace(scope, agent="other-agent", session="s-1")
+    domain.add(owner, [MemoryUnit(
+        id="session-unit", scope=owner, segments=[Segment(content="session memory")],
+    )])
+
+    result = retriever.retrieve(scope, RetrievalQuery(text="session memory", top_k=1))
+
+    assert [item.unit_id for item in result.items] == ["session-unit"], (
+        "三条流水线均须按召回范围物化跨 session 真源"
+    )
+    assert result.items[0].content == "session memory"
+    assert not domain.get(scope, ["session-unit"]), "普通点查不能读取其他完整 Scope"
 
 
 @pytest.mark.parametrize("pipeline", list(RetrievalPipeline))

@@ -54,6 +54,7 @@ from jiuwen_memory_entry.local.scan import (
     SCAN_FIRST_DELAY,
     SCAN_STATE_FAILED,
     _installs,
+    _same_instance,
     apply_host_homes,
     candidates,
     capture_host_homes,
@@ -285,10 +286,18 @@ def _manage_install(home, action, target, http=None):
             if not fresh or fresh.state != STATE_CONNECTED or covered_instances(fresh) != covered:
                 break
             if action == "verify":
+                grant = load_scan_grant(home)
+                report = probe_all(replace(grant, allowed=True))
+                snapshot = scan_snapshot(report)
+                if not any(
+                    result.state == "found" and _same_instance(fresh, result)
+                    for result in report.results
+                ):
+                    return {"snapshot": snapshot, "issues": [f"host_not_found:{fresh.install_id}"]}
                 issue = verify_connection(home, fresh, http_url=http.url if http else "")
                 if issue and issue != "target_changed":
                     issue = f"connect_failed:{fresh.host}:{issue}"
-                return {"issues": [issue] if issue else []}
+                return {"snapshot": snapshot, "issues": [issue] if issue else []}
             if not install_instance_ref(fresh).config_root or len(covered) != 1:
                 return {"issues": ["target_changed"]}
             try:
@@ -608,6 +617,7 @@ class PortalAgentConnections:
     def _status(self):
         with self._lock:
             snapshot, busy, issues = self._snapshot, self._busy, list(self._issues)
+            scanned_this_process = bool(snapshot)
         if self.http is None and not self.home.service_config.is_file():
             return {
                 **public_status("uninitialized"),
@@ -615,7 +625,7 @@ class PortalAgentConnections:
                 "document_root": str(default_document_root().resolve()),
                 "scanned": bool(snapshot),
                 "busy": busy,
-                "clients": client_cards(snapshot, []),
+                "clients": client_cards(snapshot, [], scan_current=scanned_this_process),
                 "issues": issues,
             }
         grant = load_scan_grant(self.home)
@@ -630,7 +640,9 @@ class PortalAgentConnections:
             scanned=bool(snapshot),
             auto_connect=grant.allowed and grant.auto_connect,
             busy=busy,
-            clients=client_cards(snapshot, _installs(self.home), grant),
+            clients=client_cards(
+                snapshot, _installs(self.home), grant, scan_current=scanned_this_process,
+            ),
             issues=issues,
         )
 

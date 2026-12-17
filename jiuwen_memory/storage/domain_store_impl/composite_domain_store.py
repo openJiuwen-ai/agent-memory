@@ -869,7 +869,7 @@ class CompositeDomainStore(DomainStore):
         **kwargs: Any,
     ) -> list[MemoryUnit]:
         self._authorize(access, scope, StorageAction.GET, "memory_unit")
-        return self._get_units(scope, unit_ids, relax_session=True)
+        return self._get_units(scope, unit_ids, relax_session=True, access=access)
 
     def list(
         self,
@@ -957,7 +957,7 @@ class CompositeDomainStore(DomainStore):
     ) -> RecallResult[ScoredMemoryUnit]:
         self._authorize(access, scope, StorageAction.SEARCH, "memory_unit")
         return self._recall_and_get(
-            scope, query, channels=channels, recall_limit=recall_limit
+            scope, query, channels=channels, recall_limit=recall_limit, access=access
         )
 
     def retrieve(
@@ -974,7 +974,7 @@ class CompositeDomainStore(DomainStore):
     ) -> RankedStorageResult:
         self._authorize(access, scope, StorageAction.SEARCH, "memory_unit")
         materialized = self._recall_and_get(
-            scope, query, channels=channels, recall_limit=recall_limit
+            scope, query, channels=channels, recall_limit=recall_limit, access=access
         )
         filtered: list[list[ScoredMemoryUnit]] = []
         for batch in materialized.batches:
@@ -2265,7 +2265,7 @@ class CompositeDomainStore(DomainStore):
                 selected_order.append(unit_id)
         units: dict[str, MemoryUnit] = {}
         for group in grouped.values():
-            for unit in self._get_units(scope, group, relax_session=True):
+            for unit in self._get_units(scope, group, relax_session=self.should_write_document()):
                 units[unit.id] = unit
         found: list[MemoryUnit] = []
         for unit_id in selected_order:
@@ -2297,7 +2297,8 @@ class CompositeDomainStore(DomainStore):
         return skills
 
     def _get_units(
-        self, scope: Scope, unit_ids: list[str], *, relax_session: bool = False
+        self, scope: Scope, unit_ids: list[str], *, relax_session: bool = False,
+        access: StorageAccessContext | None = None,
     ) -> list[MemoryUnit]:
         """批量点读真源：按输入顺序返回，缺失 id 省略，重复 id 各自返回。
 
@@ -2309,7 +2310,9 @@ class CompositeDomainStore(DomainStore):
         （见 :meth:`KVStore.mget`），故去重与「索引↔真源短暂不一致」的兜底
         都由本方法承担。影子索引路径无此问题——缺失 id 在 SQL 层自然省略。
 
-        ``relax_session=True`` 仅检索物化侧使用：文档模式召回默认按四段严格等值
+        ``relax_session=True`` 仅检索物化侧使用：非文档模式按 ``scope_dims``
+        与召回同口径回读，核验实际存储 Scope 和 id；同 id 多归属无法消歧时省略。
+        文档模式召回默认按四段严格等值
         （放宽 ``session``），仅在非空 ``space`` 的纯空间 Scope 下按硬分区维放宽主体维；
         物化回读须同口径，否则跨 session 或经 PEP 授权的纯空间召回命中的 unit 拉不到。
         """
@@ -2331,6 +2334,20 @@ class CompositeDomainStore(DomainStore):
             return [by_id[uid] for uid in unit_ids if uid in by_id]
         kv = self._kv()
         unique = list(dict.fromkeys(unit_ids))
+        if relax_session:
+            by_id: dict[str, MemoryUnit] = {}
+            ambiguous: set[str] = set()
+            for owner, key, raw in kv.mget_for_recall(
+                scope, [memory_key(uid) for uid in unique], access=access,
+            ):
+                unit_id = key.removeprefix(MEMORY_KEY_PREFIX)
+                unit = load_memory_unit(raw, scope=owner, key=key)
+                if unit is None or unit.scope != owner or unit.id != unit_id:
+                    continue
+                if unit_id in by_id:
+                    ambiguous.add(unit_id)
+                by_id[unit_id] = unit
+            return [by_id[uid] for uid in unit_ids if uid in by_id and uid not in ambiguous]
         try:
             loaded = list(zip(unique, kv.mget(scope, [memory_key(uid) for uid in unique])))
         except NotFoundError:
@@ -2433,6 +2450,7 @@ class CompositeDomainStore(DomainStore):
         *,
         channels: list[RecallChannel] | None,
         recall_limit: int,
+        access: StorageAccessContext | None = None,
     ) -> RecallResult[ScoredMemoryUnit]:
         recalled = self._recall(
             scope, query, channels=channels, recall_limit=recall_limit
@@ -2444,7 +2462,8 @@ class CompositeDomainStore(DomainStore):
                 if candidate.unit_id not in seen:
                     seen.add(candidate.unit_id)
                     unit_ids.append(candidate.unit_id)
-        units = {unit.id: unit for unit in self._get_units(scope, unit_ids, relax_session=True)}
+        loaded_units = self._get_units(scope, unit_ids, relax_session=True, access=access)
+        units = {unit.id: unit for unit in loaded_units}
         batches = []
         errors = list(recalled.errors)
         for batch in recalled.batches:

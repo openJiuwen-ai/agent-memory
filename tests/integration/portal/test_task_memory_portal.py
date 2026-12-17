@@ -1,5 +1,6 @@
 """Task memory through authenticated HTTP and SDK Portal browser sessions."""
 
+import asyncio
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from http.server import ThreadingHTTPServer
@@ -23,8 +24,12 @@ from jiuwen_memory.common.security.types import Role
 from jiuwen_memory.common.type_def.continuity import MemoryRef
 from jiuwen_memory.config import Config
 from jiuwen_memory.control import SpaceSpec
+from jiuwen_memory_adapter.continuity.client import ContinuityClient
+from jiuwen_memory_adapter.continuity.mcp import _apply_local_scope, _check_task_operation
 from jiuwen_memory_entry.core.profiles import Config as ServerConfig
 from jiuwen_memory_entry.http_server.__main__ import HttpServer
+from jiuwen_memory_entry.local.hooks import CaptureRequest, HookService, InstallPolicy
+from jiuwen_memory_entry.local.turns import TurnKey, TurnStore
 from jiuwen_memory_entry.portal.hosting import start_portal
 from jiuwen_memory_entry.portal.shared import SharedPortalHandle, SharedPortalLocation
 from jiuwen_memory_entry.portal.task_memory import read_task_memory
@@ -97,6 +102,118 @@ def create_tasks(api, security):
         security=security,
     )
     return task_id, closed["task_id"]
+
+
+def test_swarm_final_capture_updates_registry_and_portal_completed_filter(tasks_runtime, tmp_path):
+    runtime, security = tasks_runtime
+    api = runtime.api
+    api.create_space(SpaceSpec(org=SPACE.org, space=SPACE.space), security=security)
+    task = api.continuity_task(
+        SPACE, TaskRequest("create", "complete-article", title="智能家居系列文章"),
+        security=security,
+    )
+    task_id = task["task_id"]
+    bound = api.continuity_task(
+        SPACE, TaskRequest("bind", "article-session", task_id, task["revision"],
+                           connector_id="codex", context_id="article-session"),
+        security=security,
+    )
+    binding = bound["task"]["bindings"][0]["binding_id"]
+    key = TurnKey("codex", SPACE.space, "article-session", "final-turn")
+    policy = InstallPolicy(
+        "codex", "codex", "task", SPACE.space, (SPACE.space,), SPACE.org, OWNER,
+        host="jiuwenswarm",
+    )
+    portal_binding = SimpleNamespace(org=SPACE.org, space=SPACE.space)
+
+    def catalog(state):
+        return read_task_memory(
+            api, "task_memory_catalog", {"state": state}, security, portal_binding,
+        )
+
+    with ExitStack() as stack:
+        store = TurnStore(tmp_path / "completion-turns.db")
+        stack.callback(store.close)
+        service = HookService(api, store, policy)
+        store.put_pending(key, task_id, binding, "该任务已完成")
+        queued = service.complete_swarm_task(
+            security,
+            SPACE.space,
+            key.host_session_id,
+            task_id,
+            key.turn_id,
+            "用户确认全部文章已交付",
+        )
+        assert queued["status"] == "completion_pending"
+        assert catalog("open")["tasks"]["count"] == 1
+        result = service.capture(
+            security,
+            CaptureRequest(
+                key.host_session_id,
+                key.turn_id,
+                "该任务已完成",
+                "四篇文章已交付",
+                project=SPACE.space,
+            ),
+        )
+        assert result.status == "committed", result
+
+    saved = api.continuity_read_task_records(SPACE, task_id, security=security)
+    assert saved.task.state == "closed"
+    assert any("四篇文章已交付" in record.content for record in saved.records)
+    assert catalog("open")["tasks"]["count"] == 0
+    completed = catalog("closed")
+    assert completed["status_counts"] == {"all": 1, "open": 0, "closed": 1}
+    assert completed["tasks"]["items"][0]["task_id"] == task_id
+    assert api.continuity_task(
+        SPACE, TaskRequest("find", connector_id="codex", context_id=key.host_session_id),
+        security=security,
+    )["tasks"] == []
+
+
+def test_local_mcp_saves_final_result_before_close_and_updates_portal(tasks_runtime):
+    runtime, security = tasks_runtime
+    task_id, _closed_id = create_tasks(runtime.api, security)
+    local_scope = {"org": SPACE.org, "space": SPACE.space}
+    local = SimpleNamespace(connector_id="codex")
+    with http_portal(runtime) as origin:
+        client = ContinuityClient(origin, "test-installation", trust_env=False)
+        try:
+            current = client.call("continuity_task", {
+                "scope": local_scope, "request": {"operation": "get", "task_id": task_id},
+            })
+            binding_id = current["bindings"][0]["binding_id"]
+            saved = client.call("add", _apply_local_scope("agent_memory_add", {
+                "content": "All calculator deliverables verified and delivered",
+                "continuity": {"task_id": task_id, "binding_id": binding_id, "event_id": "final"},
+            }, local_scope, local_source="codex"))
+            assert "error" not in saved, saved
+            records = runtime.api.continuity_read_task_records(SPACE, task_id, security=security)
+            assert records.task.state == "open"
+            assert any(
+                "All calculator deliverables" in record.content for record in records.records
+            )
+            latest = client.call("continuity_task", {
+                "scope": local_scope, "request": {"operation": "get", "task_id": task_id},
+            })
+            assert latest["revision"] > current["revision"]
+            request = _apply_local_scope("agent_memory_continuity_task", {"request": {
+                "operation": "close", "request_id": "close-final", "task_id": task_id,
+                "binding_id": binding_id, "expected_revision": latest["revision"],
+                "reason": "All deliverables verified",
+            }}, local_scope)
+            asyncio.run(_check_task_operation(client, local, request))
+            closed = client.call("continuity_task", request)
+            assert closed["task"]["state"] == "closed", closed
+            replayed = client.call("continuity_task", request)
+            assert replayed["revision"] == closed["revision"]
+        finally:
+            client.close()
+
+    catalog = read_task_memory(runtime.api, "task_memory_catalog", {"state": "closed"}, security,
+                               SimpleNamespace(org=SPACE.org, space=SPACE.space))
+    assert catalog["status_counts"] == {"all": 2, "open": 0, "closed": 2}
+    assert task_id in {task["task_id"] for task in catalog["tasks"]["items"]}
 
 
 def test_operator_task_memory_aggregates_all_spaces(tasks_runtime):

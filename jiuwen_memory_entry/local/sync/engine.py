@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -115,6 +116,7 @@ class ScanSyncMixin:
         install_lock: bool = True,
         plan: SyncPlan | None = None,
         source_lock_path: Path | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> SyncReport:
         report = SyncReport()
         locks = []
@@ -220,6 +222,7 @@ class ScanSyncMixin:
                 return self._run_scan(
                     security, install, result, access, grant,
                     dry_run=dry_run, since=since, limit=limit, target_presence=target_presence,
+                    progress_callback=progress_callback,
                 )
         finally:
             for lock in reversed(locks):
@@ -238,6 +241,7 @@ class ScanSyncMixin:
         limit: int | None = None,
         target_presence: dict[str, MemoryUnit | None] | None = None,
         verify_plan: SyncPlan | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> SyncReport:
         report = SyncReport()
 
@@ -267,7 +271,10 @@ class ScanSyncMixin:
         seen: set[str] = set()
         legacy_groups: dict[tuple[str, str], dict[str, object]] = {}
         blocked_profiles: set[tuple[str, str]] = set()
-        for item in result.items:
+        total_items = len(result.items)
+        for index, item in enumerate(result.items, 1):
+            if progress_callback is not None:
+                progress_callback(index - 1, total_items)
             item_id = item.item_id or item.frozen_item_id
             if self._reextract is not None and item_id.kind != "session_turn":
                 continue
@@ -562,6 +569,8 @@ class ScanSyncMixin:
                     self.ledger.put_source(pending_source)
                     report.unconfirmed += 1
                     report.unconfirmed_writes.append((key, type(exc).__name__))
+        if progress_callback is not None:
+            progress_callback(total_items, total_items)
         full_scan = since is None and limit is None
         if not dry_run and full_scan and not replaying:
             for (root, collection), group in legacy_groups.items():

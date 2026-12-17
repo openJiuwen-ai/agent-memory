@@ -26,7 +26,6 @@
 }
 .task-card .task-metadata { margin-top: 8px; }
 .task-status { font-size: 12px; font-weight: 500; }
-.task-status.closed { color: var(--muted); }
 .task-summary p { margin-top: 8px !important; white-space: pre-wrap; }
 .task-metadata { color: var(--muted); font-size: 12px; }
 .task-metadata .source-icon { width: 17px; height: 17px; }

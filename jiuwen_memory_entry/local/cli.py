@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from copy import copy
@@ -623,6 +624,14 @@ def _sync_parser(parser: argparse.ArgumentParser) -> None:
     status.add_argument("--edition")
     status.add_argument("--scope")
     status.add_argument("--home")
+    task = actions.add_parser("task", help="poll one background sync task")
+    task.add_argument("host", choices=SYNC_HOSTS)
+    task.add_argument("task_id")
+    task.add_argument("--install")
+    task.add_argument("--profile")
+    task.add_argument("--edition")
+    task.add_argument("--scope")
+    task.add_argument("--home")
     for name in ("recheck",):
         action = actions.add_parser(name)
         action.add_argument("host", choices=SYNC_HOSTS)
@@ -717,6 +726,18 @@ def _run_sync(args) -> int:
                 return 0
         _out(json.dumps(install.sync or {}, ensure_ascii=False))
         return 0
+    if args.sync_action == "task":
+        discovery = live_discovery(home) or ensure_service(home, timeout=10.0)
+        token = (home.installs_dir / install.install_id / "token").read_text(
+            encoding="utf-8"
+        ).strip()
+        return _poll_sync_task(
+            ServiceClient(discovery, token),
+            args.task_id,
+            args.host,
+            install_id=install.install_id,
+            home_root=home.root,
+        )
     if args.sync_action == "schedule":
         if grant is None:
             _err("grant sync first")
@@ -831,32 +852,93 @@ def _run_sync(args) -> int:
             return 1
         if preview.get("plan_id"):
             body["plan_id"] = preview["plan_id"]
-    timeout = None if body.get("dry_run") else SYNC_REQUEST_TIMEOUT
-    status, report = client.post("/local/sync", body, timeout=timeout)
-    if status != 200:
-        _err(f"sync failed: HTTP {status} {report.get('error', '')}")
+    if body.get("dry_run"):
+        status, report = client.post("/local/sync", body)
+        if status != 200:
+            _err(f"sync preview failed: HTTP {status} {report.get('error', '')}")
+            return 1
+        _out(json.dumps(report, ensure_ascii=False))
+        return 1 if report.get("failed") else 0
+
+    task_id = uuid.uuid4().hex
+    body["task_id"] = task_id
+    _out(f"sync task: {args.host} {task_id}")
+    status, task = client.post("/local/sync", body)
+    if status != 202:
+        _err(f"sync task could not be queued: HTTP {status} {task.get('error', '')}")
         return 1
-    _out(json.dumps(report, ensure_ascii=False))
-    # A preview may still have eligible writes. Recovery during apply can also
-    # confirm a previously blocked item, so decide from the final report.
-    if not body.get("dry_run") and report.get("unconfirmed"):
-        summary = "Some writes are still unconfirmed."
-        if getattr(args, "from_scan", False):
-            summary = (
-                f"{install.install_id} connected and sync authorized. "
-                f"{report.get('added', 0)} added, {report.get('updated', 0)} updated, "
-                f"{report.get('unconfirmed')} unconfirmed."
+    return _poll_sync_task(
+        client,
+        task_id,
+        args.host,
+        install_id=install.install_id,
+        home_root=home.root,
+        from_scan=getattr(args, "from_scan", False),
+    )
+
+
+def _poll_sync_task(
+    client: ServiceClient,
+    task_id: str,
+    host: str,
+    *,
+    install_id: str,
+    home_root: Path,
+    from_scan: bool = False,
+) -> int:
+    terminal = {"completed", "partial", "failed", "interrupted"}
+    last_progress = None
+    while True:
+        try:
+            status, task = client.post("/local/sync/task", {"task_id": task_id})
+        except ServiceUnavailable as exc:
+            _err(
+                f"could not poll sync task {task_id}: {exc}; resume with "
+                f"`jiuwen-memory sync task {host} {task_id}`"
             )
-        target = f"{args.host} --install {install.install_id}"
-        if args.home:
-            target += f' --home "{home.root}"'
-        _err(
-            f"{summary} "
-            f"Run `jiuwen-memory sync status {target}` to inspect them "
-            f"or `jiuwen-memory sync recheck {target}` to check for receipts."
+            return 1
+        if status != 200:
+            _err(
+                f"sync task {task_id} is not available: HTTP {status} "
+                f"{task.get('error', '')}; retry with "
+                f"`jiuwen-memory sync task {host} {task_id}`"
+            )
+            return 1
+        state = str(task.get("state", ""))
+        if state in terminal:
+            _out(json.dumps(task, ensure_ascii=False))
+            result = task.get("result") or {}
+            if result.get("unconfirmed"):
+                summary = "Some writes are still unconfirmed."
+                if from_scan:
+                    summary = (
+                        f"{install_id} connected and sync authorized. "
+                        f"{result.get('added', 0)} added, "
+                        f"{result.get('updated', 0)} updated, "
+                        f"{result.get('unconfirmed')} unconfirmed."
+                    )
+                target = f"{host} --install {install_id}"
+                target += f' --home "{home_root}"'
+                _err(
+                    f"{summary} "
+                    f"Run `jiuwen-memory sync status {target}` to inspect them "
+                    f"or `jiuwen-memory sync recheck {target}` to check for receipts."
+                )
+                return 1
+            return 0 if state == "completed" else 1
+        progress = task.get("progress") or {}
+        snapshot = (
+            state,
+            progress.get("completed"),
+            progress.get("total"),
         )
-        return 1
-    return 1 if report.get("failed") else 0
+        if snapshot != last_progress:
+            suffix = ""
+            if progress.get("total") is not None:
+                suffix = f" {progress.get('completed', 0)}/{progress['total']} sources processed"
+            _out(f"sync task {task_id}: {state}{suffix}")
+            last_progress = snapshot
+        time.sleep(1.0)
 
 
 # -- scan -------------------------------------------------------------------- #
@@ -1689,7 +1771,7 @@ def main(argv: list[str] | None = None) -> int:
         len(raw) >= 2
         and raw[0] == "sync"
         and raw[1] not in {
-            "run", "status", "grant", "revoke", "recheck", "resolve", "schedule",
+            "run", "status", "task", "grant", "revoke", "recheck", "resolve", "schedule",
         }
     ):
         raw.insert(1, "run")
