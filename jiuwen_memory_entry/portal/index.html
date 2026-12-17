@@ -1012,7 +1012,6 @@ const messages = {
   agentDesktop: ["DSH 桌面版", "DSH Desktop"],
   agentWeb: ["DSH Web UI", "DSH Web UI"],
   agentCommunity: ["WorkBuddy 社区版", "WorkBuddy Community"],
-  agentEnterprise: ["WorkBuddy 企业版", "WorkBuddy Enterprise"],
   agentPending: ["待扫描", "Awaiting scan"],
   agentMissing: ["未发现", "Not found"],
   agentAvailable: ["可接入", "Available"],
@@ -2638,7 +2637,6 @@ function agentName(client) {
   if (host === 'dsh' && variant === 'desktop') return msg('agentDesktop');
   if (host === 'dsh' && variant === 'web') return msg('agentWeb');
   if (host === 'workbuddy' && variant === 'community') return msg('agentCommunity');
-  if (host === 'workbuddy' && variant === 'enterprise') return msg('agentEnterprise');
   const brand = {dsh:'DSH', hermes:'Hermes', workbuddy:'WorkBuddy'}[host] || host;
   return variant && variant !== 'default' ? brand + ' · ' + variant : brand;
 }
@@ -2883,7 +2881,10 @@ async function loadAgents(action = 'status', target = null, initialize = false, 
     if (initialize) body.initialize = true;
     const data = await request('agent_connections', body);
     if (sequence !== agentRequest || activeTab !== 'agents') return false;
-    agentState = data;
+    agentState = {
+      ...data,
+      clients: data.clients.filter(client => !(client.host === 'workbuddy' && client.variant === 'enterprise')),
+    };
     agentFailures = 0;
     agentSending = false;
     if (!data.busy) {

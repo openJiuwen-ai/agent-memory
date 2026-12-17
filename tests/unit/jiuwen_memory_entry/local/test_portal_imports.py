@@ -14,6 +14,7 @@ from functools import partial
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -54,7 +55,7 @@ from jiuwen_memory_entry.local.portal_imports import (
     PortalImportActivity,
     _ImportTask,
 )
-from jiuwen_memory_entry.local.scan import ProbeResult, ScanReport
+from jiuwen_memory_entry.local.scan import HOST_HOME_VARIABLES, ProbeResult, ScanReport
 from jiuwen_memory_entry.local.service import _LocalAgentImportTarget
 from jiuwen_memory_entry.local.sync.ledger import OutputRow, SourceRow, SyncLedger
 from jiuwen_memory_entry.local.sync.model import SyncReport
@@ -788,6 +789,64 @@ def test_local_target_revalidates_binding_on_each_check(tmp_path, invalidate):
     else:
         _write_record(home, replace(target, project="changed"))
     assert not validator.installation_active(home, source.install_id)
+
+
+def test_local_import_uses_saved_operator_homes_and_live_dsh_tokens(tmp_path, monkeypatch):
+    home = MemoryHome(tmp_path / "service")
+    home.data_dir.mkdir(parents=True)
+    token_db = home.data_dir / "tokens.db"
+    saved = {name: str(tmp_path / name) for name in HOST_HOME_VARIABLES}
+    codex = Path(saved["JIUWEN_CODEX_HOME"])
+    codex.mkdir()
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    dsh = Path(saved["JIUWEN_DSH_HOME"])
+    operator = home.run_dir / "portal-operator"
+    operator.mkdir(parents=True)
+    (operator / "host-homes.json").write_text(json.dumps(saved), encoding="utf-8")
+
+    owner = Scope(org="local", user="owner")
+    target = _write_registered_install(home, "codex-source", owner, token_db)
+    _write_record(home, replace(target, instance=InstanceRef("codex", str(codex))))
+    for order, profile in enumerate(("web", "desktop"), start=1):
+        (dsh / "profiles" / profile).mkdir(parents=True)
+        actor = Scope(org="local", user=profile)
+        source = _write_registered_install(home, profile, actor, token_db)
+        _write_record(home, replace(
+            source, host="dsh", instance=InstanceRef("dsh", str(dsh), profile=profile),
+            mcp_check="verified", created_at=order,
+        ))
+
+    def probe(memory, install):
+        # Run the real worker in process with the resident's stale environment.
+        stale = {name: str(tmp_path / "stale" / name) for name in HOST_HOME_VARIABLES}
+        with patch.dict(os.environ, stale):
+            return ImportSources(**run_action(memory, "sources", install.install_id))
+
+    monkeypatch.setattr(_LocalAgentImportTarget, "source_roots", staticmethod(probe))
+    local = _LocalAgentImportTarget(
+        replace(owner, space=target.project), str(token_db), target.install_id,
+    )
+    imports = PortalAgentImports(home, local, None, lambda _, op: op == "read")
+
+    def options(key):
+        return imports.request({"action": "options", "install_id": key}, None, None)
+
+    with closing(imports):
+        facts = options(target.install_id)
+        assert facts["roots"] == [str(codex)] and "fact" in facts["types"]
+        shared = options("desktop")
+        assert shared["import_target"] == "web"
+        assert shared == options("web")
+        assert shared["roots"] == [str(dsh)] and shared["types"] == ["session_turn"]
+
+        with closing(LocalTokenStore(str(token_db))) as store:
+            store.revoke("web")
+        current = options("desktop")
+        assert current["import_target"] == "desktop"
+        assert current["roots"] == [str(dsh)] and current["types"] == ["session_turn"]
+        assert current["source_id"] != shared["source_id"]
+        with pytest.raises(NotFoundError):
+            options("web")
 
 
 def test_import_rejects_wrong_scope_and_unauthorized_operation(scenario):
