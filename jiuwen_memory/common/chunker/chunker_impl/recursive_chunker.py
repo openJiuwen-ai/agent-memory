@@ -282,25 +282,22 @@ class RecursiveChunker(Chunker):
             if current_len + s_len > self._chunk_size and current:
                 groups.append(current)
 
-                # overlap 回溯：从当前组尾部取不超过 overlap_chars 的完整片段。
-                # 单个片段本身就超过 overlap 预算时不再纳入（overlap 是尽力而为，
-                # chunk_size 才是上限）；overlap_chars=0 表示不重叠。
+                # overlap 回溯：同时校验长度预算（min(overlap_chars, 下一块剩余预算)）
+                # 与原文偏移连续性，避免跨过被丢弃的纯空白片段导致 text[start:end] != chunk.text。
+                max_overlap = min(self._overlap, max(0, self._chunk_size - s_len))
                 overlap_splits: list[_Split] = []
                 overlap_chars = 0
+                expected_end = s.start
                 for prev_s in reversed(current):
                     prev_len = len(prev_s.text)
-                    if overlap_chars + prev_len > self._overlap:
+                    if prev_s.end != expected_end or overlap_chars + prev_len > max_overlap:
                         break
                     overlap_splits.insert(0, prev_s)
                     overlap_chars += prev_len
+                    expected_end = prev_s.start
 
-                # 下一组以 overlap 片段开头；若 overlap 会让新 chunk 超过
-                # chunk_size，则放弃 overlap，保证 chunk 不超限。
                 current = overlap_splits
                 current_len = overlap_chars
-                if current_len + s_len > self._chunk_size:
-                    current = []
-                    current_len = 0
 
             # 加入当前片段
             current.append(s)
