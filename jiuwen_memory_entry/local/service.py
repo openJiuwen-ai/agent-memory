@@ -1763,6 +1763,7 @@ class _LocalAgentImportTarget:
                     sys.executable, "-m", "jiuwen_memory_entry.local.portal_agents",
                     str(home.root), "sources", install.install_id,
                 ],
+                env=home.worker_env(),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
@@ -2613,7 +2614,7 @@ class LocalService:
                 stderr=log,
                 start_new_session=True,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                env=os.environ.copy(),
+                env=self.home.worker_env(),
             )
         finally:
             # Popen 已复制文件描述符，父进程即可关闭自己的句柄。
@@ -2696,6 +2697,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("home", nargs="?", help="data directory")
     args = parser.parse_args(argv)
     home = MemoryHome(Path(args.home).expanduser()) if args.home else resolve_home()
+    if __name__ == "__main__":
+        home = home.enter_background_directory()
     logging.basicConfig(level=logging.INFO)
     return LocalService(home).serve()
 

@@ -5,9 +5,12 @@ from __future__ import annotations
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 import argparse
 import json
+import plistlib
+import shlex
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -134,8 +137,6 @@ def test_egress_lookup_failure_is_silent(tmp_path, monkeypatch):
 
 
 def test_connect_confirm_allows_non_interactive_capture_off(monkeypatch):
-    from types import SimpleNamespace
-
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
     confirm = cli._connect_confirm(SimpleNamespace(yes=False, capture="off"))
     assert confirm("anything") is True
@@ -526,6 +527,61 @@ def test_scan_rejects_a_depth_below_one():
     with pytest.raises(argparse.ArgumentTypeError, match="at least 1"):
         cli._scan_depth("0")
     assert cli._scan_depth("2") == 2
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_service_install_anchors_relative_home_before_login(tmp_path, monkeypatch, platform):
+    home = _initialized(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    context = SimpleNamespace(platform=platform, executable=sys.executable, stdin=sys.stdin)
+    monkeypatch.setattr(cli, "sys", context)
+    monkeypatch.setattr(cli.os, "getuid", lambda: 501, raising=False)
+    monkeypatch.setattr(cli, "_out", lambda message: None)
+    monkeypatch.setattr(cli, "_executable", lambda name: name)
+    monkeypatch.setattr(cli.subprocess, "run", lambda *args, **kwargs: None)
+    relative = MemoryHome(home.root.relative_to(tmp_path))
+    assert cli.main(["service", "install", "--home", str(relative.root)]) == 0, (
+        "login service setup failed"
+    )
+    if platform == "darwin":
+        path = tmp_path / "Library/LaunchAgents/com.jiuwen.memory.plist"
+        command = plistlib.loads(path.read_bytes())["ProgramArguments"]
+        assert command[-1] == str(home.root), "launchd would use the login directory"
+    else:
+        path = tmp_path / ".config/systemd/user/jiuwen-memory.service"
+        unit = path.read_text(encoding="utf-8")
+        start = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+        assert shlex.split(start.removeprefix("ExecStart="))[-1] == str(home.root), (
+            "systemd lost the configured home"
+        )
+
+
+@pytest.mark.parametrize(("standalone", "background"), [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize("frozen", [False, True])
+def test_scan_changes_directory_only_in_background_process(
+    tmp_path, monkeypatch, standalone, background, frozen,
+):
+    home = _initialized(tmp_path)
+    host = tmp_path / "host"
+    host.mkdir()
+    monkeypatch.chdir(host)
+    monkeypatch.setattr(sys, "frozen", frozen, raising=False)
+    if standalone:
+        monkeypatch.setattr(cli, "__name__", "__main__")
+    seen = []
+
+    def record_directory(_home, _args):
+        seen.append(Path.cwd())
+        return 0
+
+    monkeypatch.setattr(cli, "_scan_run", record_directory)
+    argv = ["scan", "run", "--home", str(home.root)]
+    if background:
+        argv.append("--background")
+    assert cli.main(argv) == 0, "scan dispatch failed"
+    expected = home.root if standalone and background else host
+    assert seen == [expected], "only the dedicated background scanner should leave the host"
 
 
 def test_background_scan_uses_persisted_host_homes(tmp_path, monkeypatch):
