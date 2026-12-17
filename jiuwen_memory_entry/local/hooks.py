@@ -176,7 +176,7 @@ class CaptureRequest:
 class CaptureResult:
     status: Literal[
         "committed", "partial", "unknown", "rejected", "conflict", "not_written",
-        "unconfirmed",
+        "unconfirmed", "stopped",
     ]
     local_op_id: str = ""
     event_id: str = ""
@@ -325,6 +325,30 @@ class HookService:
             raise ValidationError("Hook scenes are not supported by this installation")
         return self._scene_backend
 
+    def complete_swarm_task(
+        self, security, project: str, session_id: str, task_id: str, turn_id: str, reason: str,
+    ) -> dict:
+        """Save completion intent; capture commits the final memory before closing."""
+        if not turn_id or self._policy.capture not in {"task", "all"}:
+            raise ValidationError("task completion requires a captured host turn")
+        key = TurnKey(self._policy.connector_id, project, session_id, turn_id)
+        with _swarm_task_lock(self._policy.connector_id, session_id):
+            pending = self._turns.get_pending(key)
+            if pending is None or pending.task_id != task_id:
+                raise ConflictError(
+                    "task", message="bind the task in this turn before completing it",
+                )
+            invalid = self._binding_invalid(security, project, pending)
+            if invalid:
+                raise ConflictError("task", message=invalid)
+            self._turns.request_task_completion(key, task_id, reason or "Task completed")
+        return {
+            "success": True,
+            "status": "completion_pending",
+            "task_id": task_id,
+            "message": "已提交完成，系统将在本轮对话结束后自动更新任务状态。",
+        }
+
     def bind_swarm_task(
         self, security, project: str, session_id: str, task_id: str, turn_id: str,
     ) -> dict:
@@ -363,6 +387,9 @@ class HookService:
             return change("bind", target, connector_id=connector, context_id=session_id)
 
         with _swarm_task_lock(connector, session_id):
+            pending = self._turns.get_pending(key)
+            if pending is not None and pending.completion_reason is not None:
+                raise ConflictError("turn", message="task completion is pending for this turn")
             if turn_id and self._turns.get_operation(key):
                 raise ConflictError("turn", message="this turn already started writing memory")
             task = get(task_id)
@@ -823,6 +850,11 @@ class HookService:
                 "event_id": self._event_id(key),
                 "digest": digest,
             }
+            if pending.completion_reason is not None:
+                frozen["task_completion"] = {
+                    "request_id": "complete-" + self._event_id(key),
+                    "reason": pending.completion_reason,
+                }
             if self._policy.host == "jiuwenswarm" and self._write_captured_task_document:
                 frozen["system_metadata"] = {"source_app": self._policy.host, "project": project}
         else:
@@ -990,7 +1022,9 @@ class HookService:
         lock = _operation_lock(operation.local_op_id)
         with lock:
             current = self._turns.get_operation_by_id(operation.local_op_id) or operation
-            if current.status == "committed":
+            if current.status == "stopped":
+                result = self._stopped_result(security, current)
+            elif current.status == "committed":
                 receipt = current.receipt or {}
                 refs, operation_id = self._echo(
                     security,
@@ -1200,6 +1234,9 @@ class HookService:
             "event_id": operation.event_id,
             "refs": refs,
         }
+        completion = self._finish_task_completion(security, operation, receipt)
+        if completion is not None:
+            return completion
         self._turns.update_operation(
             operation.local_op_id, status="committed", receipt=receipt, request=None
         )
@@ -1211,6 +1248,52 @@ class HookService:
             refs=visible,
             operation_id=operation_id,
         )
+
+    def _finish_task_completion(self, security, operation, receipt) -> CaptureResult | None:
+        completion = (operation.request or {}).get("task_completion")
+        if completion is None:
+            return None
+        scope = Scope(org=self._policy.org, space=operation.key.project)
+        task_was_open = False
+        try:
+            current = self._api.continuity_task(
+                scope, TaskRequest("get", task_id=operation.task_id), security=security,
+            )
+            if current["state"] != "closed":
+                task_was_open = True
+                self._api.continuity_task(
+                    scope,
+                    TaskRequest(
+                        "close", task_id=operation.task_id, binding_id=operation.binding_id,
+                        expected_revision=current["revision"], **completion,
+                    ),
+                    security=security,
+                )
+        except PermissionDeniedError:
+            stopped_receipt = {
+                **receipt,
+                "completion_status": "permission_denied",
+                "completion_error": "PermissionDeniedError",
+                "task_state": "open" if task_was_open else "unknown",
+                "stop_reason": (
+                    "final memory was saved, but task completion was denied; task remains open"
+                    if task_was_open else
+                    "final memory was saved, but permission denied task status verification"
+                ),
+            }
+            self._turns.update_operation(
+                operation.local_op_id,
+                status="stopped",
+                receipt=stopped_receipt,
+                request=None,
+            )
+            return self._stopped_result(security, operation, stopped_receipt)
+        except Exception as exc:  # noqa: BLE001 - recovery retries closure, never the memory write
+            self._turns.update_operation(
+                operation.local_op_id, status="partial", receipt=receipt,
+            )
+            return self._nonterminal(operation, f"task completion pending: {type(exc).__name__}")
+        return None
 
     def _kernel_operation_id(self, operation: Operation) -> str:
         project = str((operation.request or {}).get("project", ""))
@@ -1237,6 +1320,9 @@ class HookService:
             raise ValidationError("unknown operation")
         if operation.install_id != self._policy.install_id:
             raise ValidationError("the operation belongs to another install")
+        if operation.status == "stopped":
+            _forget_operation_lock(local_op_id)
+            return self._stopped_result(security, operation)
         if operation.status == "rejected":
             return CaptureResult(
                 "rejected", local_op_id=local_op_id, reason="the frozen write was rejected"
@@ -1270,6 +1356,11 @@ class HookService:
         operation_id = str(getattr(receipt, "operation_id", ""))
         retry_action = str(getattr(receipt, "retry_action", ""))
         if status == "committed":
+            completion = self._finish_task_completion(security, operation, {
+                "status": "committed", "operation_id": operation_id, "refs": refs,
+            })
+            if completion is not None:
+                return completion
             self._turns.update_operation(
                 operation.local_op_id,
                 status="committed",
@@ -1326,6 +1417,33 @@ class HookService:
                 return [], ""
         return refs, operation_id
 
+    def _stopped_result(
+        self, security, operation: Operation, receipt: dict | None = None
+    ) -> CaptureResult:
+        receipt = receipt or operation.receipt or {}
+        refs, operation_id = self._echo(
+            security,
+            list(receipt.get("refs") or []),
+            str(receipt.get("operation_id", "")),
+        )
+        task_completion_denied = (
+            receipt.get("completion_status") == "permission_denied"
+            and receipt.get("status") == "committed"
+        )
+        reason = (
+            str(receipt.get("stop_reason") or "task completion was denied after memory commit")
+            if task_completion_denied else
+            str(receipt.get("stop_reason") or "operation was stopped")
+        )
+        return CaptureResult(
+            "stopped",
+            local_op_id=operation.local_op_id,
+            event_id=operation.event_id,
+            refs=refs,
+            operation_id=operation_id,
+            reason=reason,
+        )
+
     def _retry_from_receipt(
         self,
         security,
@@ -1368,16 +1486,12 @@ class HookService:
                     "refs": refs,
                     "retry_action": retry_action,
                     "reason": type(exc).__name__,
+                    "stop_reason": "write permission is no longer valid; only receipt checks remain",
                 },
             )
             _forget_operation_lock(operation.local_op_id)
-            return CaptureResult(
-                "stopped",
-                local_op_id=operation.local_op_id,
-                refs=refs,
-                operation_id=operation_id,
-                reason="write permission is no longer valid; only receipt checks remain",
-            )
+            stopped = self._turns.get_operation_by_id(operation.local_op_id) or operation
+            return self._stopped_result(security, stopped)
 
     @staticmethod
     def _nonterminal(operation: Operation, reason: str) -> CaptureResult:

@@ -105,6 +105,10 @@ class OperationRecovery:
         status = str(getattr(receipt, "status", "unknown"))
         refs = list(getattr(receipt, "refs", None) or [])
         receipt_id = str(getattr(receipt, "operation_id", ""))
+        completion_pending = bool(operation.request.get("task_completion"))
+        if completion_pending and status == "committed":
+            # A committed memory receipt cannot confirm the later task mutation.
+            status = "partial"
         if permission_lost and status in {"partial", "unknown"}:
             # F17: a revoked credential cannot drive retry_action; stop and keep the
             # receipt so only status/refs remain queryable.

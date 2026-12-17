@@ -12,13 +12,43 @@ import pytest
 
 from jiuwen_memory.api import Scope
 from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import (
+    _LOCAL_TASK_TOOL,
     AgentMemoryClientError,
     AgentMemoryMemoryProvider,
-    _LOCAL_TASK_TOOL,
     _LocalClient,
 )
 
 pytestmark = pytest.mark.unit
+
+
+def test_local_task_tool_exposes_completion_to_the_host():
+    request = _LOCAL_TASK_TOOL["parameters"]["properties"]["request"]
+    assert set(request["properties"]["operation"]["enum"]) == {
+        "find", "get", "create", "bind", "unbind", "close",
+    }
+
+
+def test_local_close_tool_passes_completion_to_the_current_host_turn(monkeypatch):
+    provider = AgentMemoryMemoryProvider(connection="local", install_id="swarm-1")
+    provider._client = client = _client()
+    provider._initialized = True
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+    local_post = AsyncMock(return_value=(200, {"status": "completion_pending", "task_id": "a"}))
+    monkeypatch.setattr(client, "_local_post", local_post)
+
+    result = asyncio.run(provider.handle_tool_call(
+        "agent_memory_continuity_task",
+        {"request": {"operation": "close", "task_id": "a", "reason": "用户确认已完成"}},
+        host_session_id="conversation-1", host_turn_id="turn-1",
+    ))
+
+    assert json.loads(result)["status"] == "completion_pending"
+    local_post.assert_awaited_once_with("/local/hook/complete-task", {
+        "host_session_id": "conversation-1", "turn_id": "turn-1", "task_id": "a",
+        "reason": "用户确认已完成",
+    })
 
 
 class FakeService:
@@ -46,6 +76,183 @@ def _client():
     client._service = FakeService()
     client._is_initialized = True
     return client
+
+
+@pytest.mark.parametrize("operation", ["bind", "close"])
+def test_local_task_tool_recovers_the_unique_recalled_turn_for_its_session(operation):
+    client = _client()
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+
+    async def run():
+        for session_id, event_id in (("s1", "turn-1"), ("s2", "turn-2")):
+            await client.prefetch_local(
+                "question", project="default", duty="general", top_k=10,
+                session_id=session_id, event_id=event_id, scene={"name": "agent"},
+            )
+        client._service.respond(200, {"status": "completion_pending"})
+        return await client.task_for_session({"operation": operation, "task_id": "a"}, "s1")
+
+    asyncio.run(run())
+    path, payload = client._service.calls[-1]
+    assert path.endswith("/complete-task" if operation == "close" else "/bind-task")
+    assert payload["host_session_id"] == "s1"
+    assert payload["turn_id"] == "turn-1", "never substitute another session's newer turn"
+
+
+@pytest.mark.parametrize("operation", ["bind", "close"])
+@pytest.mark.parametrize("background_first", [True, False])
+def test_local_background_recall_does_not_block_current_task_turn(operation, background_first):
+    client = _client()
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+
+    async def run():
+        recalls = [("background-turn", True), ("current-turn", False)]
+        if not background_first:
+            recalls.reverse()
+        for event_id, background in recalls:
+            await client.prefetch_local(
+                "question", project="default", duty="general", top_k=10,
+                session_id="s1", event_id=event_id,
+                scene={"name": "agent", "background": background},
+            )
+        client._service.respond(200, {"status": "completion_pending"})
+        return await client.task_for_session({"operation": operation, "task_id": "a"}, "s1")
+
+    asyncio.run(run())
+    path, payload = client._service.calls[-1]
+    assert path.endswith("/complete-task" if operation == "close" else "/bind-task")
+    assert payload["turn_id"] == "current-turn"
+
+
+@pytest.mark.parametrize("operation", ["bind", "close"])
+def test_local_background_recall_preserves_the_same_foreground_turn(operation):
+    client = _client()
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+
+    async def run():
+        for background in (False, True):
+            await client.prefetch_local(
+                "question", project="default", duty="general", top_k=10,
+                session_id="s1", event_id="current-turn",
+                scene={"name": "agent", "background": background},
+            )
+        client._service.respond(200, {"status": "completion_pending"})
+        return await client.task_for_session({"operation": operation, "task_id": "a"}, "s1")
+
+    asyncio.run(run())
+    assert client._service.calls[-1][1]["turn_id"] == "current-turn"
+
+
+def test_local_close_rejects_ambiguous_turns_without_host_identity():
+    from jiuwen_memory.api import ValidationError
+
+    client = _client()
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+
+    async def run():
+        for event_id in ("turn-1", "turn-2"):
+            await client.prefetch_local(
+                "question", project="default", duty="general", top_k=10,
+                session_id="s1", event_id=event_id, scene={"name": "agent"},
+            )
+        with pytest.raises(ValidationError, match="multiple active memory turns"):
+            await client.task_for_session({"operation": "close", "task_id": "a"}, "s1")
+        assert len(client._service.calls) == 2, "ambiguous completion must not be submitted"
+        await client.task_for_session(
+            {"operation": "close", "task_id": "a"}, "s1", turn_id="turn-1",
+        )
+
+    asyncio.run(run())
+    assert client._service.calls[-1][1]["turn_id"] == "turn-1"
+
+
+def test_local_scene_recall_without_event_id_is_not_tracked():
+    client = _client()
+    asyncio.run(client.prefetch_local(
+        "question", project="default", duty="general", top_k=10,
+        session_id="s1", scene={"name": "agent"},
+    ))
+    assert client._active_turns == {}
+
+
+def test_local_generated_non_scene_turn_replaces_unmatchable_previous_turn():
+    client = _client()
+
+    async def recall_twice():
+        await client.prefetch_local(
+            "first", project="default", duty="general", top_k=10, session_id="s1",
+        )
+        first_turn = client._turn_id
+        await client.prefetch_local(
+            "second", project="default", duty="general", top_k=10, session_id="s1",
+        )
+        return first_turn
+
+    first_turn = asyncio.run(recall_twice())
+    assert set(client._active_turns["s1"]) == {client._turn_id}
+    assert first_turn not in client._active_turns["s1"]
+
+
+def test_local_expired_active_turn_does_not_block_task_operation():
+    import time
+
+    client = _client()
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+
+    async def run():
+        await client.prefetch_local(
+            "question", project="default", duty="general", top_k=10,
+            session_id="s1", event_id="orphaned-turn", scene={"name": "agent"},
+        )
+        client._active_turns["s1"]["orphaned-turn"] -= client._ACTIVE_TURN_TTL_SECONDS + 1
+        client._active_turns["s1"]["another-turn"] = time.monotonic()
+        client._service.respond(200, {"status": "completion_pending"})
+        await client.task_for_session({"operation": "close", "task_id": "a"}, "s1")
+
+    asyncio.run(run())
+    assert client._service.calls[-1][1]["turn_id"] == "another-turn"
+
+
+def test_local_completed_turn_is_not_reused_for_later_tool_calls():
+    client = _client()
+    asyncio.run(client.prefetch_local(
+        "question", project="default", duty="general", top_k=10,
+        session_id="s1", event_id="turn-1", scene={"name": "agent"},
+    ))
+    asyncio.run(client.sync_turn_local("question", "answer", session_id="s1",
+                                       event_id="turn-1", is_scene=True))
+    assert client._active_turns == {}, "finalized turns must not supply a later missing turn_id"
+
+
+def test_local_close_surfaces_service_validation_error(monkeypatch):
+    provider = AgentMemoryMemoryProvider(connection="local", install_id="swarm-1")
+    provider._client = client = _client()
+    provider._initialized = True
+    client._project = "default"
+    client._connector_id = "swarm-1"
+    client._actor = {"org": "local"}
+    local_post = AsyncMock(return_value=(
+        400, {"error": "task completion requires a captured host turn"},
+    ))
+    monkeypatch.setattr(client, "_local_post", local_post)
+
+    result = asyncio.run(provider.handle_tool_call(
+        "agent_memory_continuity_task", {"request": {"operation": "close", "task_id": "a"}},
+        host_session_id="s1",
+    ))
+    assert json.loads(result) == {
+        "success": False, "error": "task completion requires a captured host turn",
+    }
 
 
 @pytest.mark.parametrize("verb", ["read_md_file", "edit_md_file"])

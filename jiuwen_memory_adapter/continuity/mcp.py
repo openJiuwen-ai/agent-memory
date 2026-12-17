@@ -3,8 +3,8 @@
 Remote mode keeps the existing behaviour (``AGENT_MEMORY_URL`` + ``AGENT_MEMORY_API_KEY``).
 Local mode discovers the machine's service (starting it when needed), authenticates
 with the install token named by ``JIUWEN_MEMORY_INSTALL`` and keeps a lease alive so the
-service stays up while this host runs. Agent surfaces only get participation
-operations: task close, binding for other connectors and attach stay CLI/Portal-only.
+service stays up while this host runs. Agents may close tasks through their own
+active bindings; cross-connector binding management and attach remain unavailable.
 """
 
 import asyncio
@@ -27,7 +27,7 @@ from jiuwen_memory_adapter.continuity.client import (
 
 logger = logging.getLogger(__name__)
 
-_ADMIN_OPERATIONS = frozenset({"close", "attach"})
+_ADMIN_OPERATIONS = frozenset({"attach"})
 _LEASE_SECONDS = 20.0
 _SCOPE_TOOLS = frozenset({
     "agent_memory_add",
@@ -429,22 +429,26 @@ def _apply_local_scope(
 
 
 async def _check_task_operation(client, local, arguments: dict) -> None:
-    """Agents may bind/unbind their own connection, never manage another install's task."""
+    """Require an owned binding for task completion; retain other management limits."""
     request = arguments.get("request") if isinstance(arguments.get("request"), dict) else {}
     operation = str(request.get("operation", ""))
     if operation in _ADMIN_OPERATIONS or (
-        operation == "unbind" and not request.get("binding_id")
+        operation in {"unbind", "close"} and not request.get("binding_id")
     ):
         raise ValueError(
             f"operation {operation!r} is not available to agent surfaces; "
-            "use the jiuwen-memory CLI or Portal"
+            "attach is unavailable and unbind/close require your own binding_id"
         )
     own = getattr(local, "connector_id", "")
     if operation == "bind":
         if not own or request.get("connector_id") != own:
             raise ValueError("agents may only bind their own connection")
         return
-    if operation == "unbind":
+    if operation == "close":
+        for field in ("background", "title", "description", "parent_task_id"):
+            if request.get(field):
+                raise ValueError("task completion cannot change task metadata or background")
+    if operation in {"unbind", "close"}:
         scope = arguments.get("scope") or {}
         view = await asyncio.to_thread(
             client.call,
@@ -463,7 +467,15 @@ async def _check_task_operation(client, local, arguments: dict) -> None:
             if isinstance(item, dict)
         }
         if not own or connectors.get(str(request.get("binding_id", ""))) != own:
-            raise ValueError("agents may only unbind their own connection")
+            raise ValueError(f"agents may only {operation} through their own connection")
+        if operation == "close" and not any(
+            isinstance(item, dict)
+            and item.get("binding_id") == request.get("binding_id")
+            and item.get("connector_id") == own
+            and item.get("active") is True
+            for item in bindings
+        ):
+            raise ValueError("task completion requires your own active binding")
 
 
 if __name__ == "__main__":

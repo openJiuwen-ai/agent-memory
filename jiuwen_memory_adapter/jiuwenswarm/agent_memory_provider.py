@@ -4510,18 +4510,28 @@ _LOCAL_TASK_OPERATIONS = {
     "create": {"title", "description"},
     "bind": {"task_id"},
     "unbind": {"task_id"},
+    "close": {"task_id", "reason"},
 }
 
 _LOCAL_TASK_TOOL = {
     "name": "agent_memory_continuity_task",
     "description": (
-        "Find, view, create, bind or unbind tasks in the current memory project. "
+        "Find, view, create, bind, unbind or close tasks in the current memory project. "
         "Use find with query to search by description, or omit query for current bindings. "
         "When asked to continue a named task, find and verify the target, then bind it "
         "before doing the work. If the target is ambiguous, confirm it with the user. "
         "A successful bind keeps an existing binding to that task or replaces the "
         "conversation's previous task, and routes this turn's progress to the selected task. "
-        "Do not proceed on a failed bind. Unbind only when the user requests it."
+        "Do not proceed on a failed bind. Unbind only when the user requests it. "
+        "When the user says the task is completed, or the full task context establishes "
+        "completion, call close with task_id and a reason. Completing a substep alone does "
+        "not complete the whole task. Close saves this turn's final memory before marking "
+        "the task completed in the task registry and Portal. A completion_pending receipt "
+        "means the completion request was accepted successfully and will be applied after "
+        "this turn is saved. Acknowledge the accepted request and automatic update in the "
+        "user's language; do not describe this normal pending stage as a failure or "
+        "repeatedly emphasize that the task is still open. Do not claim the state was "
+        "already updated before this turn ends."
     ),
     "parameters": {
         "type": "object",
@@ -4532,7 +4542,7 @@ _LOCAL_TASK_TOOL = {
                     "operation": {"type": "string", "enum": list(_LOCAL_TASK_OPERATIONS)},
                     **{
                         field: {"type": "string"}
-                        for field in ("query", "task_id", "title", "description")
+                        for field in ("query", "task_id", "title", "description", "reason")
                     },
                 },
                 "required": ["operation"],
@@ -4554,6 +4564,9 @@ class _LocalClient(_HttpClient):
     Scene requests use the installed principal and project returned by the service.
     """
 
+    _ACTIVE_TURN_TTL_SECONDS = 30 * 60
+    _ACTIVE_TURNS_PER_SESSION = 32
+
     def __init__(self, install_id: str) -> None:
         base_url = "http://127.0.0.1:0"  # 占位：真实端口在 initialize() 里由发现文件解析
         super().__init__(base_url)
@@ -4561,6 +4574,7 @@ class _LocalClient(_HttpClient):
         self._lease_id = f"{install_id}:{uuid.uuid4().hex}"
         self._service = None
         self._turn_id = ""
+        self._active_turns: dict[str, dict[str, float]] = {}
         self._actor: dict[str, str] = {}
         self._project = ""
         self._connector_id = ""
@@ -4687,15 +4701,24 @@ class _LocalClient(_HttpClient):
         scope = {"org": self._actor["org"], "space": self._project}
         context = {"connector_id": self._connector_id, "context_id": session_id}
         task = {key: value.strip() for key, value in request.items()}
-        if operation == "bind":
-            status, body = await self._local_post("/local/hook/bind-task", {
+        if operation in {"bind", "close"}:
+            if not turn_id:
+                active = self._active_turns_for(session_id)
+                if len(active) > 1:
+                    raise ValidationError("multiple active memory turns; host_turn_id is required")
+                if active:
+                    turn_id = next(iter(active))
+            endpoint = "bind-task" if operation == "bind" else "complete-task"
+            status, body = await self._local_post(f"/local/hook/{endpoint}", {
                 "host_session_id": session_id,
                 "turn_id": turn_id,
                 "task_id": task.get("task_id", ""),
+                **({"reason": task.get("reason", "")} if operation == "close" else {}),
             })
             if status != 200:
                 raise AgentMemoryClientError(
-                    body.get("message") or f"Could not bind task (HTTP {status})",
+                    body.get("message") or body.get("error")
+                    or f"Could not {operation} task (HTTP {status})",
                 )
             return body
         if operation == "find" and not task.get("query"):
@@ -4792,8 +4815,11 @@ class _LocalClient(_HttpClient):
         scene: dict | None = None,
     ) -> str:
         host_session_id = session_id or self._install_id
-        turn_id = event_id.strip() or uuid.uuid4().hex
+        stable_event_id = event_id.strip()
+        turn_id = stable_event_id or uuid.uuid4().hex
         if scene is None:
+            if not stable_event_id and self._turn_id:
+                self._forget_active_turn(host_session_id, self._turn_id)
             self._turn_id = turn_id
         status, body = await self._local_post(
             "/local/hook/recall",
@@ -4816,6 +4842,10 @@ class _LocalClient(_HttpClient):
                  "paths": [], "errors": []},
                 ensure_ascii=False,
             )
+        # Track only turn IDs capture can later name. Scene recalls require the host's
+        # stable event_id; a generated fallback ID cannot be matched by scene capture.
+        if not (scene or {}).get("background") and (stable_event_id or scene is None):
+            self._remember_active_turn(host_session_id, turn_id)
         view = body.get("view") or {}
         if body.get("candidates"):
             return json.dumps(body, ensure_ascii=False)
@@ -4842,6 +4872,7 @@ class _LocalClient(_HttpClient):
         if not turn_id:
             logger.info("[continuity.local.no_turn] no stable turn id; turn not written")
             return None
+        self._forget_active_turn(host_session_id, turn_id)
         status, body = await self._local_post(
             "/local/hook/capture",
             {
@@ -4872,4 +4903,33 @@ class _LocalClient(_HttpClient):
 
     async def close(self) -> None:
         self._service = None
+        self._active_turns.clear()
         await super().close()
+
+    def _active_turns_for(self, session_id: str) -> dict[str, float]:
+        active = self._active_turns.get(session_id)
+        if not active:
+            return {}
+        cutoff = time.monotonic() - self._ACTIVE_TURN_TTL_SECONDS
+        for turn_id, created_at in list(active.items()):
+            if created_at <= cutoff:
+                active.pop(turn_id, None)
+        if not active:
+            self._active_turns.pop(session_id, None)
+            return {}
+        return active
+
+    def _remember_active_turn(self, session_id: str, turn_id: str) -> None:
+        active = self._active_turns_for(session_id)
+        active[turn_id] = time.monotonic()
+        if len(active) > self._ACTIVE_TURNS_PER_SESSION:
+            oldest = sorted(active, key=active.get)[:len(active) - self._ACTIVE_TURNS_PER_SESSION]
+            for expired_id in oldest:
+                active.pop(expired_id, None)
+        self._active_turns[session_id] = active
+
+    def _forget_active_turn(self, session_id: str, turn_id: str) -> None:
+        active = self._active_turns_for(session_id)
+        active.pop(turn_id, None)
+        if not active:
+            self._active_turns.pop(session_id, None)

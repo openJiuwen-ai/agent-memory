@@ -6,7 +6,7 @@
 | --- | --- |
 | 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-16 |
+| 最近一次修订日期 | 2026-12-17 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
@@ -396,9 +396,17 @@ Hook 的请求级 `project` 对应安装授权范围内的 `Scope.space`，用�
 
 Swarm 插件的普通场景保留 Work、Code 和 Team 策略。已认证的 `/local/status` 只返回当前请求身份及其安装项目；没有安装记录的受信凭据返回空项目。本机 Team 管理只允许已连接的 Swarm 项目所有者操作该项目中的团队成员，且不把管理权限授予长期安装令牌。其他宿主及通用 HTTP 接入不继承这项能力。
 
-Swarm 本机 Provider 使用同一安装令牌调用轮次 Hook 和显式 /v1 操作。任务工具复用 /v1/continuity_task，开放 find、get、create、bind、unbind，绑定请求的 context_id 与轮次 Hook 的 host_session_id 相同。Swarm 使用记忆插件启停自动轮次和显式工具。
+Swarm 本机 Provider 使用同一安装令牌调用轮次 Hook 和显式 /v1 操作。任务工具开放 find、get、create、bind、unbind、close。绑定请求的 context_id 与轮次 Hook 的 host_session_id 相同；绑定经 `/local/hook/bind-task` 同步选择本轮目标。Swarm 使用记忆插件启停自动轮次和显式工具。
+
+用户确认整体任务完成或完整上下文表明已完成时，宿主调用任务工具 `close`，经 `/local/hook/complete-task` 提交 `{host_session_id, turn_id, task_id, reason}`（reason 可省略）。服务仅接受当前安装项目、会话和轮次已绑定的任务，回执返回 `{success: true, status: completion_pending, task_id, message}`，说明完成请求已接受、将在本轮对话结束后自动更新状态，不携带易混淆的 `state=open` 快照。该回执不提前修改任务真源；正文提交后再关闭。文档分类只决定记忆类别，不判定完成状态。
+
+宿主工具执行可能与 recall 位于不同异步上下文。Local 客户端优先使用宿主显式提供的轮次；若工具上下文缺少轮次，只能从当前客户端已成功非后台 recall、尚未发起回写的该会话唯一活动轮次补取。后台召回不创建 pending，不新增活动轮次，也不移除同 ID 的前台活动轮次。多个候选时拒绝操作，不能取其他会话或最近历史轮次；回写发起后移除该活动记录。服务仍精确验证 pending 和绑定，不放宽校验。任务工具透传响应 `message` 或 `error` 中的安全错误原因，不把校验失败仅显示为 HTTP 400。
+
+完成意图与本轮 capture 请求一起持久化：正文提交成功后，经原主体的标准 `continuity_task(close)` 与当前修订号更新 Registry 为 closed；权限仍由内核判定。关闭失败保留非终态操作，恢复先核对已提交正文回执，再完成关闭，不重复正文写入。正文已提交的回执不能代替任务关闭结果。登记完成意图后该轮不得切换任务。Portal 的列表、详情、已完成筛选和计数读取同一任务真源，无独立状态副本。单个步骤完成不关闭整体任务。
 
 Swarm 的安装策略由插件开关控制。接入时省略 `--capture` 或传入 `all` 均使用该策略，`off` 和 `task` 返回校验错误。本机任务工具以 `{"success": false, "error": "…"}` 返回可展示的客户端错误，服务端的结构化回执保持原格式。
+
+第三方本机 MCP 的 `continuity_task(close)` 不再一律禁止，但必须指定当前安装连接自己的有效 `binding_id`，创建者也不能省略此条件。桥只读核对绑定，并拒绝随 close 夹带背景、标题、说明或父任务修改；`attach`、为其他连接 bind/unbind 仍不可用。提交继续使用安装固定项目、原身份、稳定 request_id 与 expected_revision，内核在 Registry 锁内重新校验显式绑定。MCP Agent 先用现有 add + continuity 写入最终任务结果并确认成功，再 get 最新修订后 close；partial/unknown 写入必须先恢复，不能先关闭。关闭后自动 Hook 不再向该任务补写新事件，Portal 直接读取相同 Registry 状态。
 
 - `TaskPolicy.self_bind`（模板 `memory_api.continuity.self_bind`）：连接可为**自己的连接名**
   `bind`，或移除自己连接上的绑定 `unbind`；为其他连接 bind/unbind 仍按 owner 规则拒绝。
@@ -509,7 +517,7 @@ Adapter 交付 UTF-8 JSONL：每行一个 [`ContinuityEvent`](#continuityevent�
 | 查询任务/绑定 | 按 task_id 或连接＋上下文读取有权查看的映射及当前修订 | 多个匹配不得默选；背景引用按源权限裁剪，不暴露其他项目绑定或私有来源 |
 | 解除绑定 | 软撤销映射，记录操作者、原因和修订，历史关联仍可审计 | 创建者可解除任意绑定；非创建者只能解除属于当前认证主体且在提交时仍活跃的绑定，不能夹带 background/标题/说明修改。解除不等于删除历史或撤销源记录授权 |
 | 关联已有记忆 | 将有权引用的 MemoryRef 挂到任务的背景清单，标注用途和范围 | 校验任务管理权和来源读取权；不复制正文、不改源 Scope，不授予他人读取权 |
-| 关闭任务 | 标记 closed，保留历史；新事件不能隐式重开 | 创建负责人可直接关闭；非创建者须携带自己在该任务上的有效 `binding_id`，不能借用他人的绑定，也不能夹带 background/标题/说明修改；绑定归属与活跃状态在提交时按同一任务记录判定，新的 close 还要求 connector 当前启用并覆盖项目，历史请求重放除外；均带 expected_revision |
+| 关闭任务 | 标记 closed，保留历史；新事件不能隐式重开 | 创建负责人可通过管理 API 无绑定关闭；非治理调用显式携带 binding_id 时（包括创建者）必须使用自己在该任务上的有效绑定，不能借用他人的绑定。非创建者还不能夹带 background/标题/说明修改；绑定归属与活跃状态在提交时按同一任务记录判定，新的显式绑定 close 还要求 connector 当前启用并覆盖项目，历史请求重放除外；均带 expected_revision。本机 MCP 始终要求自己有效的 binding_id，不开放无绑定管理关闭 |
 
 非创建者的 connector/绑定提交判定失败统一返回 `PermissionDeniedError`，不通过错误类型或文案暴露全局 connector 配置或绑定存在性。owner 保留未配置、停用、跨组织、未覆盖项目及绑定失效的细分错误用于排障。
 

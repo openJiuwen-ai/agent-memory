@@ -6,6 +6,7 @@ from __future__ import annotations
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
@@ -138,6 +139,7 @@ class TaskApi(FakeApi):
         }
         self.mutations = []
         self.deny_unbind = ""
+        self.deny_close = ""
 
     def continuity_task(self, scope, request, *, security):
         if request.operation == "find":
@@ -158,6 +160,8 @@ class TaskApi(FakeApi):
             assert request.expected_revision == target["revision"]
             if request.operation == "unbind" and request.task_id == self.deny_unbind:
                 raise PermissionDeniedError("unbind")
+            if request.operation == "close" and request.task_id == self.deny_close:
+                raise PermissionDeniedError("close")
             self.mutations.append((request.operation, request.task_id))
             target["revision"] += 1
             if request.operation == "bind":
@@ -165,11 +169,162 @@ class TaskApi(FakeApi):
                     "binding_id": f"binding-{len(self.mutations)}", "active": True,
                     "connector_id": request.connector_id, "context_id": request.context_id,
                 })
+            elif request.operation == "close":
+                target["state"] = "closed"
             else:
-                binding = next(b for b in target["bindings"] if b["binding_id"] == request.binding_id)
+                binding = next(
+                    b for b in target["bindings"] if b["binding_id"] == request.binding_id
+                )
                 binding["active"] = False
         view = deepcopy(target)
         return view if request.operation == "get" else {"task": view}
+
+
+def test_swarm_completion_writes_final_memory_before_close_and_replays(tmp_path):
+    api = TaskApi()
+    service, store = _service(tmp_path, api, host="jiuwenswarm")
+    _pending(store)
+    result = service.complete_swarm_task(None, "p1", "s1", "task-a", "t1", "用户确认任务已完成")
+    assert result["status"] == "completion_pending"
+    assert result["success"] is True
+    assert result["message"] == "已提交完成，系统将在本轮对话结束后自动更新任务状态。"
+    assert "state" not in result, "acceptance is a receipt, not an obsolete task-state snapshot"
+    assert api.tasks["task-a"]["state"] == "open"
+    assert store.get_pending(KEY).completion_reason == "用户确认任务已完成"
+    original = api.continuity_task
+
+    def task_request(scope, request, **kwargs):
+        if request.operation == "close":
+            assert len(api.adds) == 1
+            assert "该任务已完成" in api.adds[0][0]
+            assert request.binding_id == "b1"
+        return original(scope, request, **kwargs)
+
+    api.continuity_task = task_request
+    assert _capture(service, answer="该任务已完成").status == "committed"
+    assert api.tasks["task-a"]["state"] == "closed"
+    assert _capture(service, answer="该任务已完成").status == "committed"
+    assert len(api.adds) == 1
+    assert api.mutations == [("close", "task-a")]
+    store.close()
+
+
+@pytest.mark.parametrize("target,session,turn", [
+    ("task-b", "s1", "t1"), ("task-a", "other", "t1"), ("task-a", "s1", "other"),
+])
+def test_swarm_completion_requires_the_selected_turn(tmp_path, target, session, turn):
+    api = TaskApi()
+    service, store = _service(tmp_path, api)
+    _pending(store)
+    with pytest.raises(ConflictError):
+        service.complete_swarm_task(None, "p1", session, target, turn, "done")
+    assert not api.mutations
+    store.close()
+
+
+def test_swarm_completion_recovers_close_without_rewriting_final_memory(tmp_path):
+    api = TaskApi()
+    service, store = _service(tmp_path, api)
+    _pending(store)
+    service.complete_swarm_task(None, "p1", "s1", "task-a", "t1", "all deliverables done")
+    original = api.continuity_task
+
+    def unavailable(scope, request, **kwargs):
+        if request.operation == "close":
+            raise ConflictError("task", message="concurrent revision changed")
+        return original(scope, request, **kwargs)
+
+    api.continuity_task = unavailable
+    result = _capture(service)
+    assert result.status == "unconfirmed"
+    assert api.tasks["task-a"]["state"] == "open"
+    operation = store.get_operation(KEY)
+    assert operation.status == "partial" and operation.request["task_completion"]
+    api.receipt = SimpleNamespace(**operation.receipt)
+    store.close()
+    api.continuity_task = original
+    resumed, store = _service(tmp_path, api)
+    assert resumed.retry(None, operation.local_op_id).status == "committed"
+    assert api.tasks["task-a"]["state"] == "closed"
+    assert len(api.adds) == 1
+    store.close()
+
+
+@pytest.mark.parametrize("deny_read", [False, True])
+def test_swarm_close_permission_denial_preserves_committed_memory_and_stops(
+    tmp_path, deny_read,
+):
+    api = TaskApi()
+    api.deny_close = "task-a"
+    api.deny_get = deny_read
+    api.receipt = SimpleNamespace(operation_id="kernel-op")
+    service, store = _service(tmp_path, api, host="jiuwenswarm")
+    _pending(store)
+    service.complete_swarm_task(None, "p1", "s1", "task-a", "t1", "all deliverables done")
+
+    result = _capture(service)
+    operation = store.get_operation(KEY)
+
+    assert result.status == "stopped"
+    assert "final memory was saved" in result.reason
+    assert bool(result.refs) is not deny_read
+    assert result.operation_id == ("" if deny_read else "kernel-op")
+    assert operation.status == "stopped"
+    assert operation.request is None
+    assert operation.receipt["status"] == "committed"
+    assert operation.receipt["completion_status"] == "permission_denied"
+    assert api.tasks["task-a"]["state"] == "open"
+    assert len(api.adds) == 1
+    assert api.mutations == []
+    assert operation.receipt["operation_id"] == "kernel-op"
+
+    replayed = _capture(service)
+    assert replayed.status == "stopped"
+    assert replayed.reason == result.reason
+    assert bool(replayed.refs) is not deny_read
+    assert replayed.operation_id == ("" if deny_read else "kernel-op")
+    retried = service.retry(None, operation.local_op_id)
+    assert retried.status == "stopped"
+    assert retried.reason == result.reason
+    assert bool(retried.refs) is not deny_read
+    assert retried.operation_id == ("" if deny_read else "kernel-op")
+    assert len(api.adds) == 1
+    assert api.mutations == []
+
+    if deny_read:
+        api.deny_get = False
+        readable_replay = _capture(service)
+        assert readable_replay.status == "stopped"
+        assert readable_replay.refs
+        assert readable_replay.operation_id == "kernel-op"
+    assert _capture(service, answer="different answer").status == "conflict"
+    assert len(api.adds) == 1
+    assert api.mutations == []
+    store.close()
+
+
+def test_swarm_cannot_switch_task_after_requesting_completion(tmp_path):
+    api = TaskApi()
+    service, store = _service(tmp_path, api)
+    _pending(store)
+    service.complete_swarm_task(None, "p1", "s1", "task-a", "t1", "done")
+    with pytest.raises(ConflictError, match="completion is pending"):
+        service.bind_swarm_task(None, "p1", "s1", "task-b", "t1")
+    assert not api.mutations
+    store.close()
+
+
+def test_swarm_failed_final_memory_write_keeps_task_open(tmp_path):
+    api = TaskApi()
+    service, store = _service(tmp_path, api)
+    _pending(store)
+    service.complete_swarm_task(None, "p1", "s1", "task-a", "t1", "done")
+    api.fail = RuntimeError("storage unavailable")
+    assert _capture(service).status == "unconfirmed"
+    assert api.tasks["task-a"]["state"] == "open"
+    assert not api.mutations
+    assert store.get_operation(KEY).request["task_completion"]
+    store.close()
 
 
 def test_swarm_switch_routes_current_turn_to_new_task_and_rebind_is_idempotent(tmp_path):
@@ -177,8 +332,8 @@ def test_swarm_switch_routes_current_turn_to_new_task_and_rebind_is_idempotent(t
     service, store = _service(tmp_path, api)
     _pending(store)
 
-    switched = service.bind_swarm_task(None, KEY.project, KEY.host_session_id, "task-b", KEY.turn_id)
-    repeated = service.bind_swarm_task(None, KEY.project, KEY.host_session_id, "task-b", KEY.turn_id)
+    switched = service.bind_swarm_task(None, "p1", "s1", "task-b", "t1")
+    repeated = service.bind_swarm_task(None, "p1", "s1", "task-b", "t1")
 
     assert switched["status"] == "switched"
     assert repeated["status"] == "already_bound"
@@ -476,8 +631,6 @@ def _frozen_partial(tmp_path, api):
 
 
 def test_retry_uses_committed_receipt_without_writing(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     before = len(api.adds)
@@ -492,8 +645,6 @@ def test_retry_uses_committed_receipt_without_writing(tmp_path):
 
 
 def test_retry_reports_a_non_terminal_receipt_without_writing(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     before = len(api.adds)
@@ -531,8 +682,6 @@ def test_operation_lock_is_shared_across_hook_services(tmp_path):
 
 
 def test_capture_replay_consults_the_receipt_before_writing(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     before = len(api.adds)
@@ -577,8 +726,6 @@ def test_non_terminal_operation_keeps_its_lock(tmp_path):
 
 
 def test_terminal_receipt_releases_the_lock(tmp_path):
-    from types import SimpleNamespace
-
     from jiuwen_memory_entry.local import hooks
 
     api = FakeApi()
@@ -591,8 +738,6 @@ def test_terminal_receipt_releases_the_lock(tmp_path):
 
 
 def test_non_terminal_receipt_hides_refs_without_read_permission(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     api.deny_get = True
@@ -608,8 +753,6 @@ def test_non_terminal_receipt_hides_refs_without_read_permission(tmp_path):
 
 
 def test_non_terminal_receipt_echoes_refs_with_read_permission(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     refs = [{"unit_id": "u1", "scope": {"org": "local", "space": "p1"}}]
@@ -624,16 +767,45 @@ def test_stopped_record_releases_the_lock(tmp_path):
 
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
-    # A stopped record whose request was already cleaned up: advancing cannot write and
-    # returns a non-terminal CaptureResult, but the record itself is terminal.
+    # A stopped record whose request was already cleaned up stays stopped on retry.
     service._turns.update_operation(op_id, status="stopped", request=None)
     before = len(api.adds)
     hooks._operation_lock(op_id)
-    service.retry(None, op_id)
+    result = service.retry(None, op_id)
+    assert result.status == "stopped"
+    assert result.reason == "operation was stopped"
+    assert "final memory was saved" not in result.reason
     assert len(api.adds) == before
     assert op_id not in hooks._OPERATION_LOCKS, (
         "a stopped record is terminal for locking even though no CaptureResult says so"
     )
+
+
+def test_partial_write_stopped_after_permission_loss_does_not_claim_commit(tmp_path):
+    api = FakeApi()
+    service, op_id = _frozen_partial(tmp_path, api)
+    refs = [{"unit_id": "u1", "scope": {"org": "local", "space": "p1"}}]
+    api.receipt = SimpleNamespace(
+        status="partial", operation_id="kernel-key", refs=refs,
+        retry_action="retry_original_write",
+    )
+    api.fail = PermissionDeniedError("write permission revoked")
+    api.deny_get = True
+
+    result = service.retry(None, op_id)
+    operation = service._turns.get_operation_by_id(op_id)
+    write_attempts = len(api.adds)
+
+    assert result.status == "stopped"
+    assert "final memory was saved" not in result.reason
+    assert result.refs == [] and result.operation_id == ""
+    assert operation.status == "stopped"
+    assert operation.receipt["refs"] == refs
+
+    replay = service.retry(None, op_id)
+    assert replay.status == "stopped"
+    assert replay.reason == result.reason
+    assert len(api.adds) == write_attempts
 
 
 def test_stop_without_prompt_uses_the_recall_user_text(tmp_path):
@@ -671,8 +843,6 @@ def test_purge_expired_removes_the_rows(tmp_path):
 
 
 def test_committed_operation_id_is_stable(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     api.receipt = SimpleNamespace(
         status="committed", operation_id="kernel-key", refs=[], retry_action=""
@@ -689,8 +859,6 @@ def test_committed_operation_id_is_stable(tmp_path):
 
 
 def test_partial_retry_action_replays_the_original_write(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     api.fail = None
@@ -705,8 +873,6 @@ def test_partial_retry_action_replays_the_original_write(tmp_path):
 
 
 def test_recover_then_retry_runs_recover_before_writing(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     api.fail = None
@@ -719,8 +885,6 @@ def test_recover_then_retry_runs_recover_before_writing(tmp_path):
 
 
 def test_permission_loss_stops_the_operation(tmp_path):
-    from types import SimpleNamespace
-
     api = FakeApi()
     service, op_id = _frozen_partial(tmp_path, api)
     api.receipt = SimpleNamespace(

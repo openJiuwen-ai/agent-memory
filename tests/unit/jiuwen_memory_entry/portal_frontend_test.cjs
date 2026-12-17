@@ -255,9 +255,13 @@ async function taskMemoryKeepsSourceAndOpeningConsistent() {
 
   const script = fs.readFileSync(path.join(path.dirname(htmlPath),'task_memory.js'),'utf8');
   page.run(script.replace(/\}\)\(\);\s*$/, `
-    window.taskTest = {state, openTask, loadRecords, recordCard, openRecord, recordOpening,
+    window.taskTest = {state, openTask, loadRecords, recordCard, openRecord, recordOpening, statusBadge,
       source:()=>sourceSelect};
   })();`));
+  const completedBadge = page.run("window.taskTest.statusBadge('closed')");
+  assert.match(completedBadge.className, /\bgreen\b/);
+  assert.match(completedBadge.textContent, /已完成|Completed/);
+  assert.doesNotMatch(page.run("window.taskTest.statusBadge('open')").className, /\bgreen\b/);
   page.run("window.dispatchEvent(new CustomEvent('portal-memory-view',{detail:{view:'tasks'}}))");
   const flush = () => new Promise(resolve => setImmediate(resolve));
   await flush();
