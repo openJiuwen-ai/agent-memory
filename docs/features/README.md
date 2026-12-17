@@ -44,6 +44,7 @@
 | `F10` | [F10-llm-reranker](common/F10-llm-reranker.md) | LLM Reranker：语义去重与冲突消解 |
 | `F11` | [F11-new-trace](common/F11-new-trace.md) | Trace 统一追踪设计 |
 | `F12` | [F12-absolute-date-recall](common/F12-absolute-date-recall.md) | 绝对日期两侧共享规则：查询时间窗与写入事件时间（issue #252） |
+| `F13` | [可配置的 HTTPS JSON 向量化](common/F13-http-json-embedding.md) | 可配置的请求字段、响应路径与向量校验（issue #485） |
 
 ## config 配置源与路由（`docs/features/config/`）
 
