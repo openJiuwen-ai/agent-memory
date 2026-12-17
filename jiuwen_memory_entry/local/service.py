@@ -24,8 +24,10 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Sequence
+from concurrent.futures import wait as wait_for_searches
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from copy import deepcopy
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from jiuwen_memory_entry.local.client import SYNC_REQUEST_TIMEOUT, ServiceClient
@@ -37,11 +39,13 @@ if str(_src) not in sys.path:
 
 from jiuwen_memory.api import (  # noqa: E402
     PERSONAL_OPERATOR_VIEW,
+    SHARED_PROJECT_SEARCH_HEADER,
     AgentMemoryError,
     AuthenticationError,
     ConflictError,
     LocalTokenStore,
     PermissionDeniedError,
+    RateLimitedError,
     RequestSecurityContext,
     Role,
     Scope,
@@ -49,8 +53,13 @@ from jiuwen_memory.api import (  # noqa: E402
     Surface,
     ValidationError,
     bind_collective_context,
+    collective_coordinates,
+    merge_ranked_results,
     new_request_context,
+    shared_project_filters,
+    shared_project_scope,
 )
+from jiuwen_memory_entry.core.api_contract import invoke_api, parse_request  # noqa: E402
 from jiuwen_memory_entry.core.auth_middleware import (  # noqa: E402
     authenticated,
     credentials_from_headers,
@@ -202,6 +211,77 @@ class _LocalHttpServer(HttpServer):
         self._service = service
         self.classify_task_document = getattr(runtime, "classify_task_document", None)
         self.write_captured_task_document = getattr(runtime, "write_captured_task_document", None)
+        self._search_recall_executor = RecallExecutor()
+
+    def close(self, *, wait=True):
+        self._search_recall_executor.close(wait=True)
+        super().close(wait=wait)
+
+    def invoke_memory_request(self, verb, payload, security, *, headers=None):
+        """Run the bounded project-shared read for a trusted Local Work/Code client."""
+        if (
+            verb != "search"
+            or headers is None
+            or headers.get(SHARED_PROJECT_SEARCH_HEADER) != "1"
+        ):
+            return super().invoke_memory_request(verb, payload, security, headers=headers)
+        arguments = parse_request("search", payload)
+        context = arguments["context"]
+        scope = context.scope
+        collective = (
+            isinstance(security, RequestSecurityContext)
+            and collective_coordinates(security) is not None
+        )
+        if (
+            context.extensions
+            or collective
+            or not self._service.shared_project_recall_allowed(security, scope)
+        ):
+            return super().invoke_memory_request(verb, payload, security, headers=headers)
+        shared_scope = shared_project_scope(scope)
+        shared_filters = shared_project_filters(
+            payload.get("filters"), replace_project=True,
+        )
+        if shared_scope is None or shared_filters is None:
+            return super().invoke_memory_request(verb, payload, security, headers=headers)
+        shared_payload = deepcopy(payload)
+        shared_payload["context"] = {**shared_payload["context"], "scope": asdict(shared_scope)}
+        shared_payload["filters"] = shared_filters
+        searches = self._search_recall_executor.try_submit_pair(
+            lambda: invoke_api(self.api, "search", payload, security),
+            lambda: invoke_api(self.api, "search", shared_payload, security),
+        )
+        if searches is None:
+            raise RateLimitedError("local project-shared search capacity exhausted")
+        private_future, shared_future = searches
+        wait_for_searches(searches)
+        private_error = None
+        shared_error = None
+        try:
+            private = private_future.result()
+        except PermissionDeniedError as exc:
+            private = None
+            private_error = exc
+        try:
+            shared = shared_future.result()
+        except PermissionDeniedError as exc:
+            shared = None
+            shared_error = exc
+        if private is None and shared is None:
+            raise private_error or shared_error
+        if private is None:
+            logger.warning(
+                "Project-shared recall fell back to shared scope after private scope was denied"
+            )
+            return shared
+        if shared is None:
+            return private
+        top_k = min(int(arguments.get("top_k") or 10), 100)
+        items = merge_ranked_results(
+            [private.get("items", []), shared.get("items", [])], top_k, id_key="unit_id"
+        )
+        errors = [*private.get("errors", []), *shared.get("errors", [])]
+        return {**private, "items": items, **({"errors": errors} if errors else {})}
 
     def browser_memory_context(self, verb, security, write_scope, task_memory_scope):
         """Bind target installations, then apply the local Operator management view."""
@@ -541,7 +621,6 @@ class _LocalHttpServer(HttpServer):
             COLLECTIVE_MANAGEMENT_OPERATIONS,
             COLLECTIVE_MANAGER_ID,
         )
-        from jiuwen_memory_entry.core.api_contract import invoke_api
 
         request_id = self._request_id()
         try:
@@ -1110,7 +1189,6 @@ class _LocalHttpServer(HttpServer):
         try:
             with self._security(handler, request_id) as security:
                 self._json_body(handler)
-                from dataclasses import asdict
 
                 from jiuwen_memory_entry.local.install import _load_install
                 from jiuwen_memory_entry.local.sync.engine import SyncEngine
@@ -1810,7 +1888,7 @@ class _LocalAgentImportTarget:
     def prepare_home(_home: MemoryHome) -> None:
         return None
 
-    def installation_active(self, home: MemoryHome) -> bool:
+    def installation_active(self, home: MemoryHome, security: RequestSecurityContext) -> bool:
         install_id = self.target_install_id
         install = _load_install(home, install_id)
         if install is None or install.state != STATE_CONNECTED:
@@ -1827,8 +1905,12 @@ class _LocalAgentImportTarget:
         store = LocalTokenStore(self.token_db)
         try:
             auth = store.resolve(token) if token else None
-            return auth is not None and auth.actor == install.actor and (
-                store.install_for_digest(auth.credential_id) == install_id
+            if auth is None or auth.actor != install.actor:
+                return False
+            return (
+                (auth.credential_id, auth.actor, auth.role)
+                == (security.auth.credential_id, security.auth.actor, security.auth.role)
+                and store.install_for_digest(auth.credential_id) == install_id
             )
         finally:
             store.close()
@@ -1990,7 +2072,7 @@ class LocalService:
             or target_security.auth.actor != install.actor
         ):
             return None
-        imports = self._portal_import_manager(policy.install_id, target_scope, security)
+        imports = self._portal_import_manager(policy.install_id, target_scope)
         return imports, target_security, target_scope
 
     @staticmethod
@@ -2004,9 +2086,7 @@ class LocalService:
             session=target_scope.session,
         )
 
-    def _portal_import_manager(
-        self, install_id: str, target_scope: Scope, operator: RequestSecurityContext,
-    ):
+    def _portal_import_manager(self, install_id: str, target_scope: Scope):
         from jiuwen_memory_entry.local.portal_imports import PortalAgentImports
 
         key = self._portal_import_key(install_id, target_scope)
@@ -2016,6 +2096,7 @@ class LocalService:
                 return current
 
             target = _LocalAgentImportTarget(target_scope, self.token_db(), install_id)
+            project = Scope(org=target_scope.org, space=target_scope.space)
 
             def authorize(current_security, operation):
                 auth = getattr(current_security, "auth", None)
@@ -2031,7 +2112,15 @@ class LocalService:
                     policy = self._install_policy(current_security)
                 except (AgentMemoryError, OSError, ValueError):
                     return False
-                return policy.install_id == install_id and target.installation_active(self.home)
+                return policy.install_id == install_id and target.installation_active(
+                    self.home, current_security,
+                )
+
+            def readers(operator):
+                return self._shared_space_readers(
+                    project, _operator_management_context(operator),
+                )
+
             configuration = self._server.configuration if self._server is not None else None
             imports = PortalAgentImports(
                 self.home,
@@ -2040,11 +2129,43 @@ class LocalService:
                 authorize,
                 memory_settings=self._settings.get("memory_api"),
                 configuration=configuration,
-                configuration_security=operator,
                 activity=self._portal_import_activity,
+                shared_scope=project if self._supports_project_shared_memory() else None,
+                readers=readers,
             )
             self._portal_imports[key] = imports
             return imports
+
+    def _shared_space_readers(self, scope: Scope, security):
+        from datetime import UTC, datetime
+
+        members = self.api.list_space_members(
+            scope.org, scope.space, security=security
+        )
+        now = datetime.now(UTC)
+        rows = []
+        for member in members:
+            expires = member.expires_at
+            if expires is not None and expires.tzinfo is None:
+                expires = expires.replace(tzinfo=UTC)
+            if expires is not None and expires <= now:
+                continue
+            role = getattr(member.content_role, "value", str(member.content_role))
+            if role == "none":
+                continue
+            rows.append({
+                "scope": asdict(member.scope),
+                "content_role": role,
+            })
+        return sorted(
+            rows,
+            key=lambda row: (
+                row["scope"]["org"],
+                row["scope"]["space"],
+                row["scope"]["user"],
+                row["scope"]["agent"],
+            ),
+        )
 
     def _close_portal_imports(self) -> None:
         with self._portal_import_lock:
@@ -2320,6 +2441,7 @@ class LocalService:
             space_executor=self._space_recall_executor,
             bind_collective=getattr(server, "bind_request_collective", None),
             scene_backend=scene_backend,
+            shared_project_recall_allowed=self.shared_project_recall_allowed,
             classify_task_document=getattr(server, "classify_task_document", None),
             write_captured_task_document=getattr(server, "write_captured_task_document", None),
         )
@@ -2487,6 +2609,30 @@ class LocalService:
             return False
         record = _read_record(_install_dir(self.home, policy.install_id) / "install.json")
         return bool(record and record.get("state") == STATE_CONNECTED)
+
+    def shared_project_recall_allowed(self, security, scope: Scope) -> bool:
+        """Allow the extra shared read only when the assembly declares that capability."""
+        if not self._supports_project_shared_memory():
+            return False
+        try:
+            policy = self._install_policy(security)
+        except (AgentMemoryError, OSError, ValueError):
+            return False
+        install = _load_install(self.home, policy.install_id)
+        actor = security.auth.actor
+        return bool(
+            policy.host == "jiuwenswarm"
+            and install is not None
+            and install.state == STATE_CONNECTED
+            and actor == install.actor
+            and scope.org == actor.org
+            and scope.space == install.project
+            and scope.user == actor.user
+        )
+
+    def _supports_project_shared_memory(self) -> bool:
+        api = self.api
+        return api is not None and api.supports_project_shared_memory()
 
     def _assemble_runtime(self, config):
         memory = config.settings.get("memory_api")

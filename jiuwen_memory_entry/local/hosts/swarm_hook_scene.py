@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -12,7 +13,15 @@ from contextvars import ContextVar
 from dataclasses import asdict, replace
 from functools import partial
 
-from jiuwen_memory.api import Context, Scope, ValidationError
+from jiuwen_memory.api import (
+    Context,
+    PermissionDeniedError,
+    Scope,
+    ValidationError,
+    merge_ranked_results,
+    shared_project_filters,
+    shared_project_scope,
+)
 from jiuwen_memory_adapter.jiuwenswarm.base_document_scene import (
     is_credential_item,
     tail_within_budget,
@@ -39,6 +48,8 @@ from jiuwen_memory_entry.local.hooks import (
     TaskProfileOptions,
 )
 from jiuwen_memory_entry.local.profile import project_profile_context
+
+logger = logging.getLogger(__name__)
 
 # Ordinary project names are raw directories under memory/, unlike encoded collective keys.
 _RESERVED_PROJECT_NAMES = {
@@ -100,11 +111,12 @@ def _valid_coordinates(coordinates: object, name: str) -> bool:
 class _LocalSceneReader(SceneReadPort):
     """Read scene data through the resident API with request-local authorization."""
 
-    def __init__(self, api, security, bind_collective, coordinates):
+    def __init__(self, api, security, bind_collective, coordinates, *, shared_project):
         self._api = api
         self._security = security
         self._bind_collective = bind_collective
         self._coordinates = ContextVar("local_scene_coordinates", default=coordinates or None)
+        self._shared_project = shared_project
 
     @contextmanager
     def collective_request(self, coordinates: dict[str, str] | None):
@@ -124,7 +136,7 @@ class _LocalSceneReader(SceneReadPort):
             security = self._bind_collective(security, None, coordinates, verb, payload)
         return await asyncio.to_thread(invoke_api, self._api, verb, payload, security)
 
-    async def search(self, query, scope, *, top_k=10, filters=None):
+    async def _search_scope(self, query, scope, *, top_k=10, filters=None):
         payload = {
             "query": query,
             "context": {"scope": asdict(scope)},
@@ -134,6 +146,54 @@ class _LocalSceneReader(SceneReadPort):
         if filters:
             payload["filters"] = filters
         return search_items(await self._invoke("search", payload))
+
+    async def search(
+        self,
+        query,
+        scope,
+        *,
+        top_k=10,
+        filters=None,
+    ):
+        return await self._search_scope(query, scope, top_k=top_k, filters=filters)
+
+    def supports_project_shared_search(self) -> bool:
+        return self._shared_project
+
+    async def search_project_shared(self, query, scope, *, top_k=10, filters=None):
+        shared_scope = (
+            shared_project_scope(scope)
+            if self._shared_project and self._coordinates.get() is None
+            else None
+        )
+        shared_filters = (
+            shared_project_filters(filters, replace_project=True)
+            if shared_scope is not None else None
+        )
+        if shared_scope is None or shared_filters is None:
+            return await self._search_scope(query, scope, top_k=top_k, filters=filters)
+        primary, shared = await asyncio.gather(
+            self._search_scope(query, scope, top_k=top_k, filters=filters),
+            self._search_scope(query, shared_scope, top_k=top_k, filters=shared_filters),
+            return_exceptions=True,
+        )
+        rejected = (PermissionDeniedError,)
+        if isinstance(primary, BaseException) and not isinstance(primary, rejected):
+            raise primary
+        if isinstance(shared, BaseException) and not isinstance(shared, rejected):
+            raise shared
+        if isinstance(primary, rejected) and isinstance(shared, rejected):
+            raise primary
+        if isinstance(primary, rejected):
+            logger.warning(
+                "Project-shared recall continuing with shared scope after primary denial"
+            )
+            return shared
+        if isinstance(shared, rejected):
+            return primary
+        return merge_ranked_results(
+            [primary, shared], min(int(top_k or 10), MAX_TOP_K), id_key="item_id"
+        )
 
     async def read_md_file(
         self, md_filename, scope, *, project="", line_range=None, team="", target=None,
@@ -258,7 +318,10 @@ async def recall_scene(
     options: SceneRecallOptions,
 ) -> str:
     scope, scene, query = request.scope, request.scene, request.query
-    client = _LocalSceneReader(api, security, options.bind_collective, scene.get("coordinates"))
+    client = _LocalSceneReader(
+        api, security, options.bind_collective, scene.get("coordinates"),
+        shared_project=options.shared_project,
+    )
     name = scene["name"]
     project = scene.get("project", "")
     # Use the same scene project as ordinary writes.

@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import Future
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from enum import Enum
@@ -87,6 +88,7 @@ class SceneRecallOptions:
     space_executor: RecallExecutor
     profile_timeout: float
     bind_collective: Callable | None = None
+    shared_project: bool = False
 
 
 class HookScene(Protocol):
@@ -211,14 +213,14 @@ def _jsonable(value):
 class _PendingRecall:
     """In-flight bounded recall task whose wait can share a caller deadline."""
 
-    def __init__(self, thread: threading.Thread, box: dict) -> None:
-        self._thread = thread
-        self._box = box
+    def __init__(self, future: Future) -> None:
+        self._future = future
 
     def wait(self, timeout: float):
-        if timeout > 0:
-            self._thread.join(timeout)
-        return None if self._thread.is_alive() else self._box.get("result")
+        try:
+            return self._future.result(timeout=max(0.0, timeout))
+        except BaseException:  # noqa: BLE001 - recall never propagates to the host
+            return None
 
 
 class RecallExecutor:
@@ -236,47 +238,87 @@ class RecallExecutor:
         self._closed = False
         self._drain_timeout = drain_timeout
 
-    def start(self, function) -> _PendingRecall | None:
-        if self._closed or not self._slots.acquire(blocking=False):
-            return None
-        box: dict = {}
-
-        def target() -> None:
-            try:
-                box["result"] = function()
-            except Exception:  # noqa: BLE001 - recall never propagates to the host
-                pass
-            finally:
-                with self._lock:
-                    self._active.discard(thread)
-                self._slots.release()
-
-        thread = threading.Thread(target=copy_context().run, args=(target,), daemon=True)
+    def _submit(self, functions, *, defer_start_errors: bool = False):
         with self._lock:
             if self._closed:
-                self._slots.release()
                 return None
-            self._active.add(thread)
+            acquired = 0
+            for _ in functions:
+                if not self._slots.acquire(blocking=False):
+                    for _ in range(acquired):
+                        self._slots.release()
+                    return None
+                acquired += 1
+            futures = [Future() for _ in functions]
+            threads = []
             try:
-                thread.start()
-            except RuntimeError:
-                self._active.discard(thread)
-                self._slots.release()
-                return None
-        return _PendingRecall(thread, box)
+                for function, future in zip(functions, futures, strict=True):
+                    def target(function=function, future=future) -> None:
+                        failed = False
+                        outcome = None
+                        try:
+                            outcome = function()
+                        except BaseException as exc:  # noqa: BLE001 - transferred through Future
+                            failed = True
+                            outcome = exc
+                        finally:
+                            with self._lock:
+                                self._active.discard(threading.current_thread())
+                                self._slots.release()
+                        if failed:
+                            future.set_exception(outcome)
+                        else:
+                            future.set_result(outcome)
+
+                    threads.append(threading.Thread(
+                        target=copy_context().run,
+                        args=(target,),
+                        daemon=True,
+                    ))
+            except BaseException:
+                for _ in range(acquired):
+                    self._slots.release()
+                raise
+            for future, thread in zip(futures, threads, strict=True):
+                self._active.add(thread)
+                try:
+                    thread.start()
+                except BaseException as exc:
+                    self._active.discard(thread)
+                    self._slots.release()
+                    if defer_start_errors:
+                        future.set_exception(exc)
+                        continue
+                    if isinstance(exc, RuntimeError):
+                        return None
+                    raise
+            return futures
+
+    def start(self, function) -> _PendingRecall | None:
+        futures = self._submit((function,))
+        return None if futures is None else _PendingRecall(futures[0])
 
     def run(self, function, timeout: float):
         pending = self.start(function)
         return None if pending is None else pending.wait(timeout)
 
-    def close(self) -> None:
-        self._closed = True
+    def try_submit_pair(self, first, second) -> tuple[Future, Future] | None:
+        """Start both searches or neither and return their independent outcomes."""
+        futures = self._submit((first, second), defer_start_errors=True)
+        if futures is None:
+            return None
+        return futures[0], futures[1]
+
+    def close(self, *, wait: bool = False) -> None:
         with self._lock:
+            self._closed = True
             active = list(self._active)
-        deadline = time.monotonic() + self._drain_timeout
+        deadline = None if wait else time.monotonic() + self._drain_timeout
         for thread in active:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if thread is threading.current_thread():
+                continue
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
                 break
             thread.join(remaining)
 
@@ -303,6 +345,7 @@ class HookService:
         space_executor: RecallExecutor | None = None,
         bind_collective=None,
         scene_backend: HookScene | None = None,
+        shared_project_recall_allowed: Callable[[object, Scope], bool] | None = None,
         classify_task_document: Callable[..., str] | None = None,
         write_captured_task_document: Callable | None = None,
     ) -> None:
@@ -317,6 +360,7 @@ class HookService:
         self._space_executor = space_executor or RecallExecutor(max_workers=2)
         self._bind_collective = bind_collective
         self._scene_backend = scene_backend
+        self._shared_project_recall_allowed = shared_project_recall_allowed
         self._classify_task_document = classify_task_document
         self._write_captured_task_document = write_captured_task_document
 
@@ -536,6 +580,10 @@ class HookService:
         scope = self._ordinary_scope(project, request.scene)
         if request.scene:
             backend = self._require_scene()
+            shared_project = bool(
+                self._shared_project_recall_allowed is not None
+                and self._shared_project_recall_allowed(security, scope)
+            )
             text = self._executor.run(
                 lambda: asyncio.run(backend.recall_scene(
                     self._api,
@@ -552,6 +600,7 @@ class HookService:
                         profile_timeout=min(PROFILE_RECALL_TIMEOUT_SECONDS, self._timeout / 2),
                         bind_collective=self._bind_collective,
                         space_executor=self._space_executor,
+                        shared_project=shared_project,
                     ),
                 )),
                 self._timeout,
@@ -1486,7 +1535,9 @@ class HookService:
                     "refs": refs,
                     "retry_action": retry_action,
                     "reason": type(exc).__name__,
-                    "stop_reason": "write permission is no longer valid; only receipt checks remain",
+                    "stop_reason": (
+                        "write permission is no longer valid; only receipt checks remain"
+                    ),
                 },
             )
             _forget_operation_lock(operation.local_op_id)

@@ -108,6 +108,15 @@ PostgreSQL JSONB 使用完整路径作 key；Elasticsearch 写入时展开为对
 - 不实现具体后端（实现在 `*_impl/` 下，通过 Producer 注册）
 - 不解释或维护父子业务语义；通用 CRUD 不执行 hierarchy 级联
 
+### 项目共享存储能力
+
+`StoreCapability.PROJECT_SHARED_MEMORY` 表示文档存储能按空文档项目保存并读取项目共享
+`Scope(org, space)` 的记录。MarkdownStore 必须支持共享空间写入、文档读取及按空 `project`
+定位，ShadowIndex 必须支持相同范围、过滤和删除语义；两端各自声明能力，不能由一个端口的
+能力推断另一个端口。实际装配还须开启文档写入，缺任一端或关系型替代实现时保持原私人
+Scope 召回。权限检查、过滤、合并与能力查询的跨模块契约归 S02；本能力不改变 StoreManager
+能力枚举、存储健康或写锁规则。
+
 ## 不变量
 
 1. **scope 原生隔离**：`scope: Scope` 为每个 Store 方法的显式第一入参，不放进记录/查询结构体、也不编进 `metadata` / `filters`。

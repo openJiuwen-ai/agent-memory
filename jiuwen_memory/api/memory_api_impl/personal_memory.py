@@ -32,7 +32,7 @@ from jiuwen_memory.control.application.source_attribution import memory_source, 
 from jiuwen_memory.control.types import MemoryListResult
 from jiuwen_memory.retrieval.types import DisclosureLevel, RetrievalResult
 
-from .memory_api import MemoryAPI
+from ..memory_api import MemoryAPI
 
 _PERSONAL_PORTAL = "personal.portal"
 PERSONAL_PROJECT_SPACE = "personal.project_space"
@@ -107,6 +107,27 @@ def read_personal_record(
     if binding is None:
         raise PermissionDeniedError(message="scope is outside the personal binding")
     return with_memory_source(_read_bound_record(api, binding, unit_id, security))
+
+
+def read_shared_project_record(
+    api: MemoryAPI,
+    scope: Scope,
+    unit_id: str,
+    *,
+    security: RequestSecurityContext,
+) -> MemoryUnit:
+    """Read one project-shared record through an already-bound Portal session."""
+    principal.require_principal(security.auth.actor)
+    if not scope.org or not scope.space:
+        raise PermissionDeniedError(message="memory is outside the project shared binding")
+    if scope.user or scope.agent or scope.session:
+        raise PermissionDeniedError(message="memory is outside the project shared binding")
+    actor = security.auth.actor
+    project_bound = security.attributes.get(PERSONAL_PROJECT_SPACE) == scope.space
+    operator_view = security.attributes.get(PERSONAL_OPERATOR_VIEW) == "true"
+    if scope.org != actor.org or not (project_bound or operator_view):
+        raise PermissionDeniedError(message="memory is outside the project shared binding")
+    return with_memory_source(api.get(unit_id, scope, security=security))
 
 
 def search_personal_records(

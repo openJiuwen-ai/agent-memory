@@ -126,6 +126,11 @@ Portal 可以用 project-only Scope 打开共享视图：入口校验通过后�
 其他作者记录纳入结果。浏览器 payload 中伪造 `personal.space` 不能放宽作者过滤；
 未绑定或绑定完整个人 Scope 的 Portal 保持原个人视图。
 
+已认证的 Portal `get` 另可读取由自己项目绑定指向的共享记录：仅当 Scope 的组织和
+空间匹配该绑定，且 `user/agent/session` 均为空时，省略个人作者过滤并继续调用
+`MemoryAPI.get` 做记录读权校验。该规则不改变列表、搜索或任何写入口，也不改变
+`personal_scope_binding` 对其他调用的作者约束。
+
 发现前先校验可信请求身份，随后逐范围判权。个人范围有用户标识时只选择本人；已有
 共享范围中的记录还须具有可验证的作者归属。不能确认属于当前用户的记录不自动纳入。
 这条规则不赋予 Portal 共享管理权限。
@@ -335,11 +340,14 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 入口绑定的目标安装，普通未绑定 Operator 会话不开放该能力。管理会话的
 `agent_connections` 状态附带 `history_import`、按来源键索引的 `import_jobs` 以及当前目标
 范围内的 `import_tasks`。同一目录下的 DSH profile 共用一个来源键。
+声明项目共享记忆能力的 Local Operator Portal 将历史导入目标项目共享
+`Scope(org, space, user="", agent="", session="")`，保留来源应用且文档 `project` 为空；
+预览展示目标空间和当前可读成员，成员快照进入导入授权。
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
-| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job` |
-| `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation` |
+| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`；共享导入另返回目标 `target`、当前可读成员 `readers` 与 `profile_warning` |
+| `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation`；共享导入另返回目标 |
 | `apply` | `plan_id` | `job`；重复确认返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前来源最近一次任务 |
 
@@ -352,9 +360,13 @@ WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 
 分区的 Portal 授权并启动任务；该授权不覆盖 CLI 定时同步授权。启动前的冲突返回 409。
 执行期间与 CLI 同步共用按来源身份选择的执行锁，防止两套账本并发抽取同一历史。每次提交前复核导入授权和目标权限。断开第三方接入不会取消导入，
 Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_deferred` 标明待执行；连接流程先校验状态响应的 `instance_nonce` 与 discovery 一致，再跳过旧运行时的连接状态并用 discovery 端口完成宿主配置。若 Portal 请求断开正在使用的写入目标，先等待该目标的任务，
-然后撤销目标凭据；外部直接撤销目标授权仍会停止后续写入。后台复核
-发现来源或数据去向变化时，任务置为 `changed`，上次实际导入记录仍可查询。任务还可处于
-`queued`、`running`、`complete`、`partial`、`interrupted`。任务返回 `job_id`、`install_id`、`state`、`started_at`
+然后撤销目标凭据；外部直接撤销目标授权仍会停止后续写入。共享导入确认前展示目标空间和当时
+可读成员，成员或目标变化使原确认失效并要求重新预览；快照只作授权展示，后续可见性仍由空间
+当前权限决定。共享输出引用使用 `data/local_sync.db`，Portal 来源以稳定命名空间独立登记，
+和 CLI 共用输出引用及实际空间锁。每次提交前复核目标权限、可读成员和有效授权，并在同一账本
+检查其他入口的未确认操作与引用。后台复核发现来源、成员、目标或数据去向变化时，任务置为
+`changed`，上次实际导入记录仍可查询。任务还可处于 `queued`、`running`、`complete`、
+`partial`、`interrupted`。任务返回 `job_id`、`install_id`、`state`、`started_at`
 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
 `unprocessed`、`truncated`。
 
@@ -378,13 +390,32 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 
 服务正常关闭中断运行中批次时，任务进入 `interrupted`。已提交结果、账本确认的失败和写入结果未知分别保留为对应计数，尚未开始的条目计入 `unprocessed`；关闭控制信号本身不得增加 `failed` 或来源截断数，预览与执行扫描已经确认的来源截断仍须按来源标识合并去重，内部标识不进入任务响应。账本外已存在的写入结果未知继续保留，且不因预览与执行报告同时报告而重复计数。最终条目计数以批次账本为准，`retryable` 只包含账本确认可安全重试的条目。
 
-`retry_job_id` 仅可以引用当前来源最近一次 `partial` 或 `interrupted` 批次。重试计划使用现有授权，只纳入该批次中仍可重试且源摘要未变化的条目。原批次未记录数据去向或数据去向已变化时，`retry_requires_confirmation` 为真，Portal 提示重新确认。新批次的 `retryable` 为已确认可重试的来源条目数，`created_memories` 为账本能确认由该批次新建的去重记忆单元数。两者独立于来源条目计数，旧记录可能没有这些字段。
+`retry_job_id` 仅可以引用当前来源最近一次 `partial` 或 `interrupted` 批次。重试计划使用该批次已确认的授权和冻结读者快照，只纳入该批次中仍可重试且源摘要未变化的条目。读取候选前后授权或成员变化时返回 409，用户须重新普通预览，不能把新授权套用到旧批次。原批次未记录数据去向或数据去向已变化时，`retry_requires_confirmation` 为真，Portal 提示重新确认。新批次的 `retryable` 为已确认可重试的来源条目数，`created_memories` 为账本能确认由该批次新建的去重记忆单元数。两者独立于来源条目计数，旧记录可能没有这些字段。
 
 对于账本已提交且摘要相同的来源条目，预览会在原写入范围内核对输出。已有任一可读取输出时计入 `already_imported`，包括已遗忘或被替代的记录。已记录的输出全部确认不存在时计入 `added`。目标查询失败时计入 `failed`。确认时重新核对目标输出，待写入集合变化时任务进入 `changed`。
 
 历史会话已处理但没有记忆输出时，`previously_without_output` 记录预览时已处理的来源条目，`without_output` 记录本次任务处理完成的来源条目。这两项与 `already_imported` 和本次有输出的 `added`、`updated` 分开。来源内容变化后，普通预览可重新纳入该条目。
 
-对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。
+对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。Portal 仅在目标、完整可读成员及其角色、出站目的地和待处理条数均与已展示预览一致时，跳过无输出重抽的第二次确认；任一变化须展示并确认新计划。
+
+### 项目共享记忆能力与 Local 双 Scope 召回
+
+`MemoryAPI.supports_project_shared_memory()` 是非抽象能力查询，默认 `False`。装配器仅在文档写入
+开启且 Markdown 与 ShadowIndex **两个端口都声明** `StoreCapability.PROJECT_SHARED_MEMORY` 时返回
+`True`；仅一端声明或未开启文档写入保持原私人召回。能力只声明项目空间文档的导入与查询语义，
+不授予权限，不用于普通共享历史导入之外的其他入口。
+
+受信的 Local Work/Code Hook 可通过请求头 `X-Jiuwen-Project-Shared-Memory: 1` 对同一
+`POST /v1/search` 做双 Scope 召回。服务端同时核对回环接入、能力开关、已连接 Jiuwenswarm
+安装、凭据主体、项目及当前身份；不符合时只执行原私人 Scope 搜索，浏览器和聊天 Agent 不能
+用请求头获取其他范围。双查保留原私人 Scope 和原过滤条件，另查共享
+`Scope(org, space, user="", agent="", session="")`；共享查询将文档 `project` 过滤条件显式改为
+空串，其余过滤保留，不能静默放宽私人查询。两路沿用原鉴权，结果按私人、共享名次轮取并按
+`unit_id` 去重，截断到 `top_k`，不比较跨 Scope 分数。普通异常直接传播；单路权限拒绝且另一路
+成功时使用成功结果，私人路被拒并回退共享结果须告警，双路被拒保留私人错误。Local HTTP 双查
+使用独立的两路并发容量，容量不足返回 `429`，不串行重试。Hook 与 Adapter 遵循同一规则；
+显式共享召回关闭或未声明能力时不发出第二路查询，保持原排序和去重。请求已绑定 collective
+坐标时保持原本的单 Scope 路径，不申请双查容量。
 
 同一 HTTP 服务一次只执行一个导入任务；不同来源或目标范围可继续预览并确认排队，同一来源
 与目标范围的重复确认返回 HTTP 409 和 `AgentImportBusyError`。断开来源或无关 Agent 不等待

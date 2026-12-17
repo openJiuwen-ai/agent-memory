@@ -173,12 +173,15 @@ class CodingMemoryScene(BaseDocumentScene):
                 top_k=limit,
                 project=self.project,
                 filters=filters,
+                include_project_shared=True,
             )
-        items = await context.client.search(
+        items = await BaseDocumentScene.search_memory_client(
+            context.client,
             query,
             context.scope,
             top_k=limit,
             filters=filters,
+            include_project_shared=True,
         )
         if exclude_credentials:
             items = [item for item in items if not is_credential_item(item)]

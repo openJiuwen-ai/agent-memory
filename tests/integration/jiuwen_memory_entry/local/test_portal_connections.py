@@ -30,7 +30,14 @@ import pytest
 import yaml
 import zstandard
 
-from jiuwen_memory.api import LocalTokenStore, Role, Scope, issue_token, token_digest
+from jiuwen_memory.api import (
+    SHARED_PROJECT_SEARCH_HEADER,
+    LocalTokenStore,
+    Role,
+    Scope,
+    issue_token,
+    token_digest,
+)
 from jiuwen_memory_entry.local import cli
 from jiuwen_memory_entry.local.client import ServiceClient
 from jiuwen_memory_entry.local.discovery import ServiceUnavailable, live_discovery, service_env
@@ -2363,9 +2370,11 @@ def test_operator_and_background_scan_use_native_homes(service, tmp_path, monkey
         assert cards[key]["target"] in path.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("host, edition", [("codex", ""), ("workbuddy", "community")])
+@pytest.mark.parametrize("host, edition, writable", [
+    ("codex", "", True), ("workbuddy", "community", True), ("codex", "", False),
+])
 def test_operator_portal_imports_history_into_the_bound_installation(
-    service, tmp_path, host, edition,
+    service, tmp_path, host, edition, writable,
 ):
     home, discovery = service
     target = Installation(
@@ -2393,8 +2402,8 @@ def test_operator_portal_imports_history_into_the_bound_installation(
         (root / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
         source = root / "memories" / "facts.md"
     marker = f"local operator import {uuid4()}"
-    source.write_text(f"# Facts\n\n- {marker}\n", encoding="utf-8")
-    give_test_clients_membership(home, discovery, reader=target.actor)
+    source.write_text(f"# Facts\n\n- shared {marker}\n", encoding="utf-8")
+    give_test_clients_membership(home, discovery, reader=target.actor if writable else None)
 
     browser = Browser(f"http://127.0.0.1:{discovery.port}")
     browser.bootstrap(
@@ -2423,6 +2432,8 @@ def test_operator_portal_imports_history_into_the_bound_installation(
         project, = [choice for choice in options["root_choices"] if choice["project"]]
         assert project["path"] == str(source.parent)
         selection["root_ids"] = [project["id"]]
+    assert options["target"] == {"org": "local", "space": "default"}
+    assert options["readers"]
     preview = import_request(
         "preview", source_id=options["source_id"], types=["fact"], **selection,
     )
@@ -2433,6 +2444,12 @@ def test_operator_portal_imports_history_into_the_bound_installation(
         assert time.monotonic() < deadline, job
         time.sleep(0.05)
         job = import_request("status", job_id=job["job_id"])["job"]
+    if not writable:
+        assert job["state"] == "partial" and job["created_memories"] == 0, job
+        give_test_clients_membership(home, discovery, reader=target.actor)
+        status, page = browser.call("list", personal_list(source=host))
+        assert status == 200 and page["count"] == 0, page
+        return
     assert (job["state"], job["added"], job["unprocessed"]) == ("complete", 1, 0), job
 
     status, page = browser.call("list", personal_list(source=host))
@@ -2443,13 +2460,69 @@ def test_operator_portal_imports_history_into_the_bound_installation(
     assert item["scope"] == {
         "org": "local",
         "space": "default",
+        "user": "",
+        "agent": "",
+        "session": "",
+    }
+    assert item["system_metadata"]["source_app"] == host
+    assert item["system_metadata"]["author_principal"] == f"user:{target.actor.user}"
+    assert marker in source.read_text(encoding="utf-8")
+    assert browser.perform("scan")[host, edition]["status"] == "available"
+
+    status, detail = browser.call(
+        "get", {"scope": item["scope"], "unit_id": item["id"]},
+    )
+    assert status == 200, detail
+    assert marker in memory_content(detail)
+
+    target_token = (home.installs_dir / target.install_id / "token").read_text(
+        encoding="utf-8"
+    ).strip()
+    private_scope = {
+        "org": "local",
+        "space": "default",
         "user": target.actor.user,
         "agent": "jiuwenswarm",
         "session": "",
     }
-    assert item["system_metadata"]["source_app"] == host
-    assert marker in source.read_text(encoding="utf-8")
-    assert browser.perform("scan")[host, edition]["status"] == "available"
+    status, private_write = ServiceClient(discovery, target_token).post(
+        "/v1/add",
+        {
+            "content": f"private {marker}",
+            "scope": private_scope,
+            "system_metadata": {"project": "work-project"},
+        },
+    )
+    assert status == 200, private_write
+
+    def swarm_search(shared: bool):
+        headers = {
+            "Authorization": f"Bearer {target_token}",
+            "Content-Type": "application/json",
+        }
+        if shared:
+            headers[SHARED_PROJECT_SEARCH_HEADER] = "1"
+        request = Request(
+            f"http://127.0.0.1:{discovery.port}/v1/search",
+            data=json.dumps({
+                "query": marker,
+                "context": {"scope": private_scope},
+                "filters": {"system_metadata.project": {"eq": "work-project"}},
+                "top_k": 5,
+                "disclosure": "l2",
+            }).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with build_opener(ProxyHandler({})).open(request, timeout=10) as response:
+            return json.load(response)
+
+    private_hits = swarm_search(shared=False)["items"]
+    assert any(f"private {marker}" in str(item.get("content", "")) for item in private_hits)
+    assert all(f"shared {marker}" not in str(item.get("content", "")) for item in private_hits)
+    shared_hits = swarm_search(shared=True)["items"]
+    assert any(f"private {marker}" in str(item.get("content", "")) for item in shared_hits)
+    assert any(f"shared {marker}" in str(item.get("content", "")) for item in shared_hits)
 
     standalone = Browser(f"http://127.0.0.1:{discovery.port}")
     standalone.bootstrap(operator_url(home))
@@ -2794,7 +2867,7 @@ def test_operator_import_uses_saved_host_directory_after_service_start(
     assert status == 200 and current == options, current
 
 
-def test_operator_import_grants_are_partitioned_by_target(service, tmp_path):
+def test_operator_import_reuses_shared_project_progress_across_targets(service, tmp_path):
     agent_launcher(tmp_path, "codex")
     home, discovery = service
     targets = (
@@ -2850,7 +2923,7 @@ def test_operator_import_grants_are_partitioned_by_target(service, tmp_path):
         "action": "preview", "source_key": source_key,
         "source_id": options["source_id"], "types": ["fact"],
     })[1]
-    assert second_preview["added"] == 1
+    assert (second_preview["added"], second_preview["already_imported"]) == (0, 1)
     first_again = first.call("agent_import", {
         "action": "preview", "source_key": source_key,
         "source_id": options["source_id"], "types": ["fact"],

@@ -42,6 +42,7 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.common.type_def.memory import DIRECT_KIND_KEY
 from jiuwen_memory.config.binding import resolve_connection_url
 from jiuwen_memory.storage.base import StoreType
+from jiuwen_memory.storage.capability import StoreCapability
 from jiuwen_memory.storage.markdown import MarkdownProducer, MarkdownStore
 from jiuwen_memory.storage.markdown_impl import experience_blocks
 from jiuwen_memory.storage.markdown_impl._md_blocks import edited_document_text, memory_block_title
@@ -118,6 +119,9 @@ class LocalMarkdownStore(MarkdownStore):
 
     def store_type(self) -> StoreType:
         return StoreType.MARKDOWN
+
+    def capabilities(self) -> frozenset[StoreCapability]:
+        return frozenset({StoreCapability.PROJECT_SHARED_MEMORY})
 
     @property
     def root(self) -> str:

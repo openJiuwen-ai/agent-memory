@@ -593,7 +593,7 @@ class ScanSyncMixin:
                 report.updated += 1
         # Unknown references protect the entire space. Report a deferral only
         # for work this grant would actually clean up, never as a read truncation.
-        defer_deletes = bool(self.ledger.unconfirmed_ops(grant.target_space))
+        defer_deletes = self.ledger.has_unconfirmed_ops(grant.target_space)
         if defer_deletes:
             report.deletion_deferred = any(
                 row.source_key.startswith(prefix)
@@ -1145,7 +1145,7 @@ def _get_output(api, unit_id: str, scope: Scope, security):
 def _delete_outputs(self, security, unit_ids: list[str], *, space: str):
     deleted: list[str] = []
     retained: list[str] = []
-    if space and self.ledger.unconfirmed_ops(space):
+    if space and self.ledger.has_unconfirmed_ops(space):
         # Unknown references may exist anywhere in this space; no destructive
         # cleanup is safe until every operation is conclusive.
         return deleted, list(unit_ids)

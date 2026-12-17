@@ -873,6 +873,8 @@ ul.portrait-object-list li::before {
   <div class="dialog-body">
     <div id="agent-import-options">
       <p class="muted" data-i18n="agentImportDestination">导入到当前记忆库。原客户端文件保留。</p>
+      <div id="agent-import-target"></div>
+      <div id="agent-import-readers"></div>
       <div id="agent-import-sources"></div>
       <div id="agent-import-types" class="agent-import-types"></div>
       <p id="agent-import-profile-notice" class="muted" data-i18n="agentImportProfileNotice" hidden>本次选择包含用户画像，可能含个人信息。</p>
@@ -1102,6 +1104,9 @@ const messages = {
   agentImportMatchedProjects: ["全选搜索结果", "Select all matches"],
   agentImportNoProjects: ["没有匹配的项目", "No matching projects"],
   agentImportChooseSource: ["请选择用户记忆或至少一个项目。", "Select user memories or at least one project."],
+  agentImportSharedTarget: [(org, space) => `目标共享空间：${org} / ${space}`, (org, space) => `Shared destination: ${org} / ${space}`],
+  agentImportSharedReaders: [names => `当前可读成员：${names}`, names => `Current readers: ${names}`],
+  agentImportSharedNoReaders: ["当前可读成员：暂无已登记成员", "Current readers: no registered members"],
   agentImportEgress: [destinations => "导入时可能将数据发送到：" + destinations, destinations => "Import may send data to: " + destinations],
   agentImportTruncated: [n => `有 ${n} 处来源内容因读取限制未导入。`, n => `${n} source locations hit read limits and were omitted.`],
   agentImportCounts: [(a,u,i,s,f,p,n) => [a && `新增 ${a}`, u && `更新 ${u}`, i && `此前已处理 ${i}`,
@@ -3057,6 +3062,22 @@ function showImportEgress(egress) {
     ? msg('agentImportEgress', services.join(', ')) : '');
 }
 
+function showAgentImportShared(data) {
+  const target = data?.target;
+  const readers = data?.readers || [];
+  setText($('agent-import-target'), target
+    ? msg('agentImportSharedTarget', target.org, target.space) : '');
+  const names = readers.map(row => {
+    const scope = row.scope || {};
+    return scope.user || scope.agent || scope.org || '';
+  }).filter(Boolean);
+  setText($('agent-import-readers'), target
+    ? names.length
+      ? msg('agentImportSharedReaders', names.join(', '))
+      : msg('agentImportSharedNoReaders')
+    : '');
+}
+
 function agentImportChoice(caption, checked, onchange) {
   const input = node('input');
   input.type = 'checkbox';
@@ -3367,6 +3388,7 @@ async function showAgentImport(client, name) {
   setText($('agent-import-error'), '');
   setText($('agent-import-summary'), msg('agentWorking'));
   showAgentImportDetails(null);
+  showAgentImportShared(null);
   showDialog('agent-import-dialog');
   return loadAgentImportOptions(selection);
 }
@@ -3387,6 +3409,7 @@ async function loadAgentImportOptions(selection, selected) {
     const data = await request('agent_import', {action: 'options', source_key: selection.target});
     if (agentImportSelection !== selection) return;
     selection.options = data;
+    showAgentImportShared(data);
     if (data.roots.length) {
       if (selection.host === 'dsh') {
         $('agent-import-sources').append(node('p', msg('agentImportDshShared'), 'muted'));
@@ -3445,6 +3468,7 @@ async function runAgentImport(reextract = null) {
         ...(retry ? {retry_job_id: selection.job.job_id} : reextract ? {reextract} : {types: selected}),
       });
       if (agentImportSelection !== selection) return;
+      showAgentImportShared(result);
       const pending = (result.added || 0) + (result.updated || 0);
       if (!result.plan_id) {
         clearAgentImportPreview(selection);
@@ -3467,7 +3491,9 @@ async function runAgentImport(reextract = null) {
       if (retry && !pending) selection.retryUnavailable = true;
       const sameReextractScope = reextract === 'without_output'
         && pending === previousPreview.previously_without_output
-        && JSON.stringify(result.egress) === JSON.stringify(previousPreview.egress);
+        && JSON.stringify(result.egress) === JSON.stringify(previousPreview.egress)
+        && JSON.stringify(result.target) === JSON.stringify(previousPreview.target)
+        && JSON.stringify(result.readers) === JSON.stringify(previousPreview.readers);
       if (!selection.plan || !(sameReextractScope || (retry && result.retry_requires_confirmation === false))) return;
       plan = selection.plan;
       agentImportApplying = selection.target;

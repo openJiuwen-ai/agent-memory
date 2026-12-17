@@ -2076,7 +2076,7 @@ async function agentImportRequiresPreviewBeforeWriting(changedEgress = false) {
   assert.match(page.get('agent-import-job').children[0].children[0].textContent, /^上次导入/);
 }
 
-async function agentReextractsPreviouslyEmptyConversations(host, confirmedCount = 3) {
+async function agentReextractsPreviouslyEmptyConversations(host, change = '') {
   let expireNotice;
   const timers = {
     setTimeout(callback, delay) {
@@ -2089,6 +2089,18 @@ async function agentReextractsPreviouslyEmptyConversations(host, confirmedCount 
   const client = {host, variant:'', status:'connected', found:true, target:`${host}-install`,
     import_target:`${host}-import`, history_importable:true};
   const actions = [];
+  const confirmedCount = change === 'count' ? 4 : 3;
+  const original = {
+    target:{org:'local', space:'project'},
+    readers:[{scope:{user:'first'}, content_role:'viewer'}],
+    egress:[],
+  };
+  const revised = {...original};
+  if (change === 'target') revised.target = {org:'local', space:'other-project'};
+  if (change === 'reader') revised.readers = [...original.readers,
+    {scope:{user:'second'}, content_role:'viewer'}];
+  if (change === 'role') revised.readers = [{scope:{user:'first'}, content_role:'contributor'}];
+  if (change === 'egress') revised.egress = [{destination:'https://new-model.example'}];
   const state = {availability:'ready', clients:[client], scanned:true, busy:false, issues:[],
     history_import:true, import_jobs:{}};
   const page = setup((verb, body) => {
@@ -2099,9 +2111,9 @@ async function agentReextractsPreviouslyEmptyConversations(host, confirmedCount 
     }
     if (body.action === 'preview' && !body.reextract) {
       return response({plan_id:'initial', previously_without_output:3,
-        processed_sessions_with_output:1, egress:[]});
+        processed_sessions_with_output:1, ...original});
     }
-    if (body.action === 'preview') return response({plan_id:'reextract', added:confirmedCount, egress:[]});
+    if (body.action === 'preview') return response({plan_id:'reextract', added:confirmedCount, ...revised});
     const job = {job_id:'reextract', state:'complete', without_output:confirmedCount, created_memories:0};
     state.import_jobs[client.import_target] = job;
     return response({job});
@@ -2118,10 +2130,13 @@ async function agentReextractsPreviouslyEmptyConversations(host, confirmedCount 
   assert.equal(submit.textContent, '重新提取');
   assert.match(page.get('agent-import-job').textContent, /重新提取 1 段已有结果的对话/);
   await submit.onclick();
-  if (confirmedCount !== 3) {
+  if (change) {
     assert.equal(actions.at(-1).action, 'preview');
+    assert.equal(actions.some(body => body.action === 'apply'), false);
     assert.equal(submit.textContent, '确认重新提取');
     assert.equal(page.get('agent-import-summary').textContent, `将重新提取 ${confirmedCount} 段对话。`);
+    if (change === 'reader') assert.match(page.get('agent-import-readers').textContent, /second/);
+    if (change === 'target') assert.match(page.get('agent-import-target').textContent, /other-project/);
     await submit.onclick();
   }
   assert.deepEqual(actions.map(body => [body.action, body.reextract || body.plan_id]), [
@@ -2773,7 +2788,9 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await agentImportRequiresPreviewBeforeWriting();
   await agentImportRequiresPreviewBeforeWriting(true);
   for (const host of ['codex', 'dsh', 'hermes']) await agentReextractsPreviouslyEmptyConversations(host);
-  await agentReextractsPreviouslyEmptyConversations('hermes', 4);
+  for (const change of ['count', 'target', 'reader', 'role', 'egress']) {
+    await agentReextractsPreviouslyEmptyConversations('hermes', change);
+  }
   await agentImportClearsStalePreviewsAndConfirmsSavedReextraction();
   for (const action of ['preview', 'apply']) await agentImportRetryConflictReturnsToSelection(action);
   await agentImportGroupsExistingMemoryTypesUnderDetails();
