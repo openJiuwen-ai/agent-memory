@@ -1,0 +1,2 @@
+{"query_id": "q1", "must_include": ["M2"], "exclude": ["M4"]}
+{"query_id": "q2", "must_include": [], "exclude": ["M1", "M2", "M3", "M4"]}

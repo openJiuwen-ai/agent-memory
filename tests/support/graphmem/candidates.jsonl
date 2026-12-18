@@ -1,0 +1,2 @@
+{"query_id": "q1", "mode": "rules", "elapsed_ms": 1, "truncated": false, "fallback": null, "items": [{"node": "M2", "rank": 1, "score": 0.55, "strategy": "rules", "sources": ["M2"], "path": ["M1", "E1", "M2"]}]}
+{"query_id": "q2", "mode": "rules", "elapsed_ms": 0, "truncated": false, "fallback": null, "items": []}

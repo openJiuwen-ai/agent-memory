@@ -1,0 +1,21 @@
+{
+  "candidate_budget": 100,
+  "chunker": "unit",
+  "dataset": "synthetic",
+  "model": "fixed",
+  "profile": "rules.json",
+  "random_seed": 42,
+  "sha256": {
+    "baseline.json": "d63a548c927cbcbce2ba1c9d0915b0d285b16aeb5a652c68c1525ed58d11970a",
+    "candidates.jsonl": "836b5e91ee2becad198347a6725fbab8d57046f14a473f63ade12967e75afc73",
+    "edges.jsonl": "8b59c0ae86807b556eee60f5cfa92b92473189b66b9df8623ca8556f27389bb8",
+    "full.json": "affdffb37030a2e27c987c5abd230124b598a6a5daaa855b4f4eeec7f2c8e253",
+    "labels.jsonl": "aa2f3a665f6b6936e81143542979fdd48701bc70f0248fdb4815e30eb3dbb550",
+    "nodes.jsonl": "74ec8df92a67fd9e60931b50b26d936887b9d95e8811e066587778f903844c49",
+    "queries.jsonl": "4e661716799b3f08cd6c5f62fda654709c8b8d68753b05e038f07397b2fecff0",
+    "rules.json": "de4c9f0a3113603a7bcb7043945f07421201bed5e537420d59c8ae8945a16455",
+    "seeds.jsonl": "15c6a549ffde14552bea3beb59a23a437874bb398640a7a805b4ab40650613ba"
+  },
+  "split": "smoke",
+  "version": 1
+}

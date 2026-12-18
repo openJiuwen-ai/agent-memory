@@ -162,6 +162,18 @@ def _record_index_error(
         statuses[position] = replace(current, error=wrapped)
 
 
+def _maybe_wrap_unified_index(builder: IndexBuilder, config: Any) -> IndexBuilder:
+    """Opt-in unified memory index wrapper; disabled config returns the original object."""
+
+    from jiuwen_memory.construction.unified_index.assembly import (
+        maybe_wrap_index_builder,
+        resolve_unified_config,
+    )
+
+    unified = resolve_unified_config(config)
+    return maybe_wrap_index_builder(builder, config, unified)
+
+
 class IndexBuilderProducer(Factory):
     """IndexBuilder 的注册式工厂（与契约同处接口层，消费方只依赖接口即可取实例）。
 
@@ -203,24 +215,28 @@ class IndexBuilderProducer(Factory):
             # The document truth store prepares only the units it protects.
             privacy = None
         if not as_bool(config.get("schema_enabled"), default=False):
-            return PrivacyIndexBuilder(builder, privacy) if privacy else builder
+            builder = PrivacyIndexBuilder(builder, privacy) if privacy else builder
+            return _maybe_wrap_unified_index(builder, config)
 
         from jiuwen_memory.storage._schema_property_index import SchemaPropertyIndex
         from jiuwen_memory.storage.store_manager import StoreManagerProducer, resolve_name
 
         if isinstance(builder, SchemaPropertyIndexingBuilder):
-            return PrivacyIndexBuilder(builder, privacy) if privacy else builder
+            builder = PrivacyIndexBuilder(builder, privacy) if privacy else builder
+            return _maybe_wrap_unified_index(builder, config)
         manager = StoreManagerProducer.resolve(config)
         kv_name = resolve_name(config, "kv_store")
         if not manager.has_kv(kv_name):
             # A unified/custom data plane may intentionally expose no KV port.
             # Retrieval then uses its compatible DomainStore scope fallback.
-            return PrivacyIndexBuilder(builder, privacy) if privacy else builder
+            builder = PrivacyIndexBuilder(builder, privacy) if privacy else builder
+            return _maybe_wrap_unified_index(builder, config)
         builder = SchemaPropertyIndexingBuilder(
             builder,
             SchemaPropertyIndex(manager.kv(kv_name)),
         )
-        return PrivacyIndexBuilder(builder, privacy) if privacy else builder
+        builder = PrivacyIndexBuilder(builder, privacy) if privacy else builder
+        return _maybe_wrap_unified_index(builder, config)
 
 
 class IndexBuilder(ConstructionOperator):

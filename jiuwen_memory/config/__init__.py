@@ -20,6 +20,7 @@ from .config import Config
 from .config_source import ConfigSource, ConfigSourceProducer
 from .context import AssemblyContext, ComponentConfig, RawSpec
 from .defaults import default_context
+from .unified_memory_index import UnifiedIndexConfig, UnifiedMemoryIndexProducer
 
 __all__ = [
     "Config",
@@ -27,6 +28,8 @@ __all__ = [
     "ComponentConfig",
     "RawSpec",
     "default_context",
+    "UnifiedIndexConfig",
+    "UnifiedMemoryIndexProducer",
     "ConfigSource",
     "ConfigSourceProducer",
 ]

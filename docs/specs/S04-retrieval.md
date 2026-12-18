@@ -5,9 +5,9 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/retrieval/ |
-| 最近一次修订日期 | 2026-12-16 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
-| 关联特性文档 | docs/features/F01-system-spec-design.md、docs/features/construction/F04-cc-memory-compat.md、docs/features/construction/F05-construction-spec-multimodal-design.md、docs/features/construction/F16-dialogue-message-roles.md、docs/features/retrieval/F02-retrieval-threshold-topk-design.md、docs/features/retrieval/F03-metadata-filtering.md、docs/features/retrieval/F04-score-max-fusion.md、docs/features/retrieval/F05-storage-retrieval-pipelines.md、docs/features/retrieval/F08-schema-temporal-entity.md、docs/features/retrieval/F09-query-rewrite.md、docs/features/retrieval/F11-recency-importance-secondary-rank.md、docs/features/retrieval/F14-experience-retrieval.md、docs/features/retrieval/F15-content-pack.md、docs/features/common/F01-memory-layer.md、docs/features/common/F08-memory-tree.md、docs/features/common/F10-llm-reranker.md、docs/features/storage/F06-composite-recaller-assembly.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md |
+| 关联特性文档 | docs/features/F01-system-spec-design.md、docs/features/construction/F04-cc-memory-compat.md、docs/features/construction/F05-construction-spec-multimodal-design.md、docs/features/construction/F16-dialogue-message-roles.md、docs/features/retrieval/F02-retrieval-threshold-topk-design.md、docs/features/retrieval/F03-metadata-filtering.md、docs/features/retrieval/F04-score-max-fusion.md、docs/features/retrieval/F05-storage-retrieval-pipelines.md、docs/features/retrieval/F08-schema-temporal-entity.md、docs/features/retrieval/F09-query-rewrite.md、docs/features/retrieval/F11-recency-importance-secondary-rank.md、docs/features/retrieval/F14-experience-retrieval.md、docs/features/retrieval/F15-content-pack.md、docs/features/common/F01-memory-layer.md、docs/features/common/F08-memory-tree.md、docs/features/common/F10-llm-reranker.md、docs/features/storage/F06-composite-recaller-assembly.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，[统一记忆索引与关联检索](../features/retrieval/F16-unified-memory-index.md) |
 
 ## 明文拒绝的传播边界
 
@@ -884,3 +884,15 @@ source=query 时 name 为白名单公开名，source=profile 时为 profile 名�
 查询处理前按同一策略保护查询文本及 `query_context`。通过人的二次认证也不改变 RetrievalQuery、DisclosureLevel 或召回权限。
 原文恢复仅发生在独立用户界面，在正常资源判权后生成当次展示文本，不写回检索或 Agent 上下文。
 原值精确检索及通用原文 recall 不在本轮支持范围；能力与 allow 豁免边界见 S10。
+
+## 统一记忆索引检索流程
+
+显式启用 `unified_memory_index` 时，`PipelineRetriever` 在基础召回物化后、原 Fuser 前调用 `retrieval/unified_index` 具名流程：固定配置版本、索引代次与统一截止时间，生成基础/独立向量/固定种子，多个扩展策略独立产出候选，按统一记忆索引的融合规则合并为一次图通道并交原 Fuser/Reranker/Selector 精排一次。最终候选必须经原授权回读器复核权限、过滤、有效期与状态；未授权与不存在不可区分。普通查询不提供角色策略，不遍历角色专属边；关闭配置时流程不装配，旧链路行为与调用次数不变。
+
+扩展策略共享初始种子。每个策略对同一记忆保留最高分，策略内等分取 1，否则归一至 [0.05, 1]。跨策略按完整记忆引用取归一分最大值，合并证据及来源并保留各路贡献。规则扩展默认对共享实体与场景取较高基础分（`rules.score_mode=max`）；`additive` 对照模式将两项相加（0.55+0.30），时间项只对已有关系加分，无时间双命中分别为 0.55 与 0.85，单项命中不变。规则最多使用 6 个种子、每个父级与种子最多 8 个子引用；共享实体/场景两侧去除空白、空值与 `extracted`。直接父子记 1，命中关联摘要后最多再取一层并乘 0.95，严格预算下分别观测种子、回读与下钻。未获授权的角色关系不可用作中转节点。
+
+新增扩展策略与既有策略并存：`related_children` 从已授权种子读取时间树与会话树的子引用；`session_dense` 独立检索会话摘要/轮次向量；`session_hierarchy` 沿“会话摘要→轮次”返回同会话其他轮次；`session_graph` 仅在 `edges.session_pair` 允许时沿会话对边进入其他会话轮次。三路会话策略分别开关，均可独立运行或联合，不因某路空结果阻断其余策略，也不要求先命中会话树。`tree_order` 的 `tree_first`/`graph_first` 当前只改变执行顺序，仍消费同一批种子，不表示把前一策略结果串联为后一策略输入。显式分片请求不读取未分片索引，统一流程报告不适用且不产出图候选。
+
+`seed_policy=vector_then_keyword` 时，记忆种子必须先经授权回读并满足当前过滤与有效期，全部不可见后才回退关键词种子；无图快照或图内无记忆时，轻量模式通过授权倒排按最多 4 个词、每词 8 条取得邻居，不扫描全部正文；鉴权失败必须上抛，其他可选路失败只降级该路。回读、权限、有效期、删除与过滤对会话节点同样生效：会话摘要与轮次只是索引节点，不直接作为用户可见记忆返回，必须映射回可读的记忆单元；会话维度的放宽仅限同一主体，不扩大到跨主体或职责范围。
+
+`evidence.ordered_pack` 启用时，最终结果附带有序证据包：按原结果顺序、说话人与来源组织，在查询 token 预算内预留原生补充额度；同一证据多路命中只占一项。构建前重新核对必要来源，来源缺失、无权或正文已变化时拒绝宣称完整证据包（`complete=false`、`reason=source_changed`），预算截断时报告 `reason=budget`；普通检索仍可返回已复核的基础结果。显式分片请求不装配证据包。

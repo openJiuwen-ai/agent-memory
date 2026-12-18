@@ -126,6 +126,7 @@
 | `F13` | [F13-filter-governance-playbook](retrieval/F13-filter-governance-playbook.md) | filters 契约治理落地规范（团队执行版） |
 | `F14` | [F14-experience-retrieval](retrieval/F14-experience-retrieval.md) | 经验记忆检索与效用排序 |
 | `F15` | [F15-content-pack](retrieval/F15-content-pack.md) | Top-K 后置内容打包算子（ContentPacker） |
+| `F16` | [F16-unified-memory-index](retrieval/F16-unified-memory-index.md) | 统一记忆索引与关联检索设计 |
 
 ## storage 存储层（`docs/features/storage/`）
 

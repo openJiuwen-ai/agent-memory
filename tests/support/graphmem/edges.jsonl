@@ -1,0 +1,4 @@
+{"id": "R1", "src": "M1", "dst": "E1", "kind": "mentions", "direction": "forward", "origin": "fixture", "revision": 1, "status": "active", "weight": 1.0, "confidence": 1.0, "evidence": ["M1"], "valid_from": null, "valid_to": null}
+{"id": "R2", "src": "M2", "dst": "E1", "kind": "mentions", "direction": "forward", "origin": "fixture", "revision": 1, "status": "active", "weight": 1.0, "confidence": 1.0, "evidence": ["M2"], "valid_from": null, "valid_to": null}
+{"id": "R3", "src": "S", "dst": "M1", "kind": "parent_of", "direction": "forward", "origin": "fixture", "revision": 1, "status": "active", "weight": 1.0, "confidence": 1.0, "evidence": ["M1"], "valid_from": null, "valid_to": null}
+{"id": "R4", "src": "S", "dst": "M2", "kind": "parent_of", "direction": "forward", "origin": "fixture", "revision": 1, "status": "active", "weight": 1.0, "confidence": 1.0, "evidence": ["M2"], "valid_from": null, "valid_to": null}

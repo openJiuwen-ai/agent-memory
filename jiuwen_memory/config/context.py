@@ -260,7 +260,10 @@ def _parse_instance(top_name: str, inst_name: str, raw: Any) -> RawSpec:
         )
     target = raw.get("target")
     if not target:
-        raise ValidationError(f"{top_name}.{inst_name!r} 缺少 'target'（写实现名）")
+        if top_name == "unified_memory_index":
+            target = "config"
+        else:
+            raise ValidationError(f"{top_name}.{inst_name!r} 缺少 'target'（写实现名）")
     return RawSpec(
         target=str(target),
         params=_wrap_secrets(dict(raw.get("params", {}) or {})),

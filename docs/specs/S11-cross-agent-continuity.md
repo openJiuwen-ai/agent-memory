@@ -6,8 +6,8 @@
 | --- | --- |
 | 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-17 |
-| 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
+| 最近一次修订日期 | 2026-12-18 |
+| 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md)、[统一记忆索引与关联检索](../features/retrieval/F16-unified-memory-index.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
 ## 范围 / 边界
@@ -686,6 +686,14 @@ Provider/MCP Adapter 只负责注册、可信上下文、参数转换及结构�
 - `list`：不可用来源集合作为系统过滤谓词 `NOT system_metadata.continuity_connector IN {不可用连接}` 下推到 Engine，在分页与 `count` 之前生效，保证 `count`、`offset` / `limit` 一致；不得在取页后逐条抛 `PermissionDeniedError` 导致整页失败。
 - `get`：单条命中不可用来源时返回 `PermissionDeniedError`，不区分不存在与受限。
 - 隔离与解除即时生效，不改写正文，不删除关系；解除后恢复可见。
+
+## 统一记忆索引的会话视图边界
+
+统一记忆索引的会话摘要、轮次与会话对边（`session_summary`、`session_turn`、`session_pair`）是检索侧投影，不是接续任务、关系真源或职责视图路径。它们按完整 Scope、逻辑会话与轮次标识组织，不能创建用户可见记忆，不改变 `TaskRegistry`、`RelationRecord` 或来源治理的权威地位，也不构成跨 Agent 的确认关系。
+
+会话对边只表示同一主体下实体集合有交集的检索提示，权重为交集规模，不参与职责/关系路径判定，不向调用方暴露为 `RelationPath` 或 confirmed 状态。统一索引的会话策略仅在完整 Scope 与主体边界内放宽会话维度，不得借此跨越产品、连接、空间或职责授权，也不得把中间节点作为越权桥梁。角色关系与接续关系仍分别遵守本规约的端点可读、关系真源、职责策略与证据校验；普通查询或统一索引不应启用角色/接续关系。
+
+会话轮次与摘要必须映射回已授权回读的记忆单元，来源被删除、撤回、隔离或正文变化时旧轮次/摘要/会话对不能再提供旧证据；证据包与普通检索一样经过权限、状态和过滤复核。接续模式下的 `relation_expansion_disabled`、任务绑定、来源隔离与角色缺口语义不因统一索引启用而改变；统一索引不能替代任务背景、交接单或环境核实，也不承诺覆盖全部历史会话。MD 与 KV 只投影获准文档块与既有引用的会话语义，缺少轮次、许可或适配器能力时报告不适用，不建立额外对话库，不隐式开启批量、委托、隐私或多来源能力。
 
 ## 验证基线
 

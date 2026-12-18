@@ -5,9 +5,9 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
-| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
+| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md，[统一记忆索引与关联检索](../features/retrieval/F16-unified-memory-index.md) |
 ## Markdown 块更新契约
 
 领域存储通过 `profile_unavailable_reason` 声明画像能力，空字符串表示可用。`profile_snapshot` 和 `publish_profile` 对目标用户分别执行 GET 和 UPDATE，迁移旧文件同样要求 UPDATE。`profile_input_window` 和 `profile_inputs` 按 GET 授权，读取正文还需逐来源范围授权。所有操作继承认证主体的 `StorageAccessContext`。
@@ -1288,3 +1288,9 @@ Swarm 内置 SDK 的经验文档模式将可用技能直接写入宿主技能库
 ### 内部文档块筛选
 
 领域存储的 `read_md_file` 可接收内部关键字参数 `body_contains: str | None = None`。非 None 时仅返回实际 Markdown 单个块正文包含完整选择器的索引单元；不得将不同块的行拼接匹配。该参数不能与 `line_range` 同用，混用抛 `ValidationError`。仍执行读取授权、Scope、文档路径及生命周期过滤；共享删除的最终唯一性和归属在存储写窗口重新校验。普通读取默认行为不变，公开 MemoryAPI 不增加此参数。
+
+## 统一记忆索引关系端口
+
+`storage/relation_index.py` 定义 `RelationIndex`：按修订应用 `IndexDelta`（同版本同内容幂等、同版本不同内容冲突、低版本不覆盖新值/墓碑）并返回查询级只读 `GraphView`。实现包括内存、SQLite 与持久 KV 适配；SQLite 表随文档影子库落盘，KV 以边记录、两端邻接、来源反查与提交标记发布，缺失侧可修复，半写入不可见。关系索引不修改主记录，最终结果仍经 `DomainStore` 授权回读。
+
+关系端口同时承载记忆、实体、事件、来源、摘要、会话摘要（`session_summary`）与会话轮次（`session_turn`）节点，以及 `session_turn`、`session_pair` 等边；会话节点/边的修订、墓碑、代次、邻接、来源反查与向量存储与其他类型一致。`GraphView` 快照按查询 Scope 与截止时间物化：已删除/墓碑、超出有效期、不可见或越权的节点不进入节点、向量、动态关系与邻接访问；会话维度只对同一主体放宽，不允许跨主体或跨职责。会话摘要/轮次不是用户可见记忆，查询必须经 `DomainStore` 回读映射到可读单元。快照固定代次，后续写入与代次切换不影响已经物化的旧快照；重建/回滚保留代次隔离。KV 适配的提交标记、邻接与反查覆盖会话索引，缺失侧修复不得发布半写入或复活更低修订。

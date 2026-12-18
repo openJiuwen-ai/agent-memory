@@ -5,8 +5,8 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-16 |
-| 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
+| 最近一次修订日期 | 2026-12-18 |
+| 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)；[统一记忆索引与关联检索](../features/retrieval/F16-unified-memory-index.md) |
 
 ## Portal 视频与 Embedding 模型配置
 
@@ -879,3 +879,11 @@ POST 支持 `{version, models: {vision: {enabled: false}}}`，asr 同理；完�
 视频资源实现由 `video_resources` 命名空间声明（默认实例 target=local），以 `globals.video_resources` 选择具名实例（缺省 default）或内联 target/params。宿主工厂的可选 config 使用相同选择语义；目录、身份及准入配置只由可信宿主注入，不接收浏览器指定实现。未知实现拒绝装配，不降级为 local。
 
 资源插件提供独立装配端口：prepare 在规约装配前准备配置并声明是否启用，build 在依赖就绪后交付服务。默认本地目录推导与导入根处理只属于 local 插件；其他实现无需配置本地归档目录。
+
+## 统一记忆索引命名配置
+
+`unified_memory_index.<name>.params` 承载统一记忆索引配置（实例段可省略 `target`）。整体通过 `globals.unified_memory_index` 绑定到域（字符串全域或域到实例名映射）；未显式绑定时优先选用已声明的 `default`，无默认实例时不装配。显式引用不存在的实例报配置错误。绑定为 false 或实例 `enabled=false` 时不装配新链路。解析严格拒绝未知字段、错误类型、非有限数、无效枚举与空种子通道，保留解析后的不可变配置以 `fingerprint` 作为配置版本。实验覆盖不得从不受信入口注入模型、权限、存储或配置。
+
+启用后，`build`、`seeds`、`edges`、`expand` 分别选择构建能力、种子入口、可用关系及扩展策略。各组未覆盖的布尔项默认开启。禁用种子不撤销图关系，禁用策略不放宽访问控制。种子策略可选 union、vector_then_keyword、fixed。树和其他策略可并行或依次执行，执行顺序不代表把前一策略的结果作为后一策略的输入。
+
+完整模板新增并默认开启：`build.session_tree`（会话摘要/轮次）、`build.session_pairs`（跨会话对边）、`edges.session_pair`、`expand.related_children`、`expand.session_dense`、`expand.session_hierarchy`、`expand.session_graph`、`evidence.ordered_pack`；`rules.score_mode` 取 `max`（默认）或 `additive`。各项独立生效：关闭构建只停止新建，不跳过既有节点的删除、撤回与对账；关闭关系读取开关限制该类关系的遍历；关闭扩展策略仅移除该策略；关闭证据包不改变普通检索结果。`build.session_pairs` 控制是否新增会话对边，关闭后仍可读取尚有效的已有边。`expand.session_graph` 在 `edges.session_pair` 关闭或没有会话索引节点时报告不适用；有节点但没有匹配边时不能凭空产生跨会话候选。`rules.score_mode` 只影响规则策略的共享实体/场景基础分，不改变时间项、严格父子分或访问控制。适用条件按配置、数据和权限分别检查，禁止把权限当作实验开关。解析器继续拒绝未知字段、错误类型、非法枚举与非布尔开关值；新增字段进入配置指纹，修改后旧会话缓存与摘要属性按新指纹重建。

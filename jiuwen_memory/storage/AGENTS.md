@@ -37,6 +37,9 @@
 | `privacy.py` / `privacy_impl/` | PrivacyStore 私有状态契约及 Producer；KVPrivacyStore 以独立 KVStore 的原子条件写维护完整 Scope 状态，SQLitePrivacyStore 保留旧专用库兼容；EncryptedPrivacyStore 复用密码学能力保护片段和清单；安全模块独立持有，不进入管理面九类普通端口或 DomainStore 召回 |
 | `kv.py` | 支持原子批写的 KV 通过 compare_and_swap_many 比较全部旧值后一起写回。授权代理兼容直接传入写入列表及显式指定归属域两种调用，逐项校验权限。KVStore 接口：键值存储，统一 CRUD + MemoryUnit 列表查询 + 范围枚举；共享读 helper 三件——`load_memory_unit(raw, scope, key)` 解码隔离（坏字节记 warning 后返 `None`），`load_units(kv, scope, unit_ids)` 点读（缺失省略/保序/不去重/零过滤），`list_units(kv, scope, **list kwargs) -> (items, count)` 列表读（`kv.list` + 反序列化，过滤/计数/分页语义由 `KVStore.list` 契约承担）；另定义 `ConditionalKV` 能力契约（原子创建 / 整值条件替换与删除 / 批量部分读 / 存储侧时间 / 范围枚举） |
 | `vector.py` | VectorStore 接口：向量存储，统一 CRUD + 可选 `upsert` + ANN 检索 + 可选 `recall` + `score_higher_is_better`/`similarity_metric`（`"cosine"`/`"ip"`/`None`）量纲元信息；另定义可选 `BatchSearchableVectorStore(Protocol)` 及代理兼容解析辅助 `resolve_search_batch` 供声明 `StoreCapability.BATCH_SEARCH` 的原生批查后端实现 |
+| `relation_index.py` | 统一记忆索引关系端口：`RelationIndex` apply/snapshot、代次切换与高水位；查询级 `GraphView` 由快照物化，不在遍历中逐边远程读取 |
+| `relation_index_factory.py` | 按实际存储模式解析关系索引：文档模式落影子 SQLite 库，KV 模式落持久 KV 邻接，缺端口时显式降级为内存索引并告警 |
+| `relation_index_impl/` | 关系索引实现：`memory_relation_index.py`（固定图/测试）、`sqlite_relation_index.py`（影子库内节点/边/证据/向量/来源反查与代次）、`kv_relation_index.py`（边记录+两端邻接+提交标记，半写入不可见、`repair` 补侧）、`view.py`（完整引用与 Scope 可见性过滤、会话维度同主体放宽、截止时间/墓碑过滤、动态共享实体/场景、批量邻接/证据/加权图）；修订规则在 `_merge.py`：同版本同内容幂等、同版本异内容冲突、低版本不覆盖墓碑 |
 | `graph.py` | GraphStore 接口：属性图存储，节点与边统一 CRUD + 邻域遍历 |
 | `fulltext.py` | FulltextStore 接口：全文倒排索引存储，统一 CRUD + 关键词检索（BM25）+ 可选 recall payload；未实现默认抛 NotImplementedError |
 | `fusion.py` | FusionStore 接口：融合存储（向量+倒排+正排一体） |
