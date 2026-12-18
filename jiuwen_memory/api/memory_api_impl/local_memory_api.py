@@ -151,6 +151,7 @@ class LocalMemoryAPI(
             continuity_connectors if continuity_connectors is not None else {}
         )
         self._video_resources = None
+        self._idxmem = None
         self._engine = engine
         self._privacy = privacy
         self._agent_view_ports = agent_view_ports

@@ -373,7 +373,7 @@ class WriteOpsMixin:
                 user_metadata=user_metadata,
                 occurred_at=occurred_at,
             )
-        return await self._add_impl(
+        units = await self._add_impl(
             content,
             scope,
             source,
@@ -386,6 +386,12 @@ class WriteOpsMixin:
             event_time=event_time,
             operation_id=operation_id,
         )
+        if self._idxmem is not None and source == Modality.TEXT and (content or "").strip():
+            await asyncio.to_thread(
+                self._idxmem.record, scope, units, content, security, user_metadata or {},
+                occurred_at, operation_id, _truthy_metadata(system_metadata, "infer"),
+            )
+        return units
 
     @contextmanager
     def _bind_forget(self, security: RequestSecurityContext):

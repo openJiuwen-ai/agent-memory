@@ -121,6 +121,7 @@ from jiuwen_memory.storage.types import (
     ShardedGetResult,
 )
 
+from .graphmem_recaller import GraphMemRecaller
 from .protected_documents import ProtectedDocuments, is_protected_text_unit
 from .recaller import RecallerProducer
 
@@ -240,7 +241,20 @@ class CompositeDomainStore(DomainStore):
                 domain_store._protected_documents = ProtectedDocuments(
                     manager.markdown(), manager.shadow_index(), privacy,
                 )
-        domain_store.bind_recallers(_assemble_recallers(config, storage=manager))
+        graphmem = config.get("graphmem_enabled", False)
+        if not isinstance(graphmem, bool):
+            raise ValidationError("graphmem_enabled must be a boolean")
+        graphmem = graphmem or config.get("idxmem_enabled", False)
+        if graphmem and domain_store.should_write_document():
+            raise ValidationError("GraphMem requires a KV domain with keyword recall")
+        recallers = _assemble_recallers(config, storage=manager)
+        if graphmem:
+            keyword = next((r for r in recallers if r.channel() == RecallChannel.KEYWORD), None)
+            if keyword is None:
+                raise ValidationError("GraphMem requires a keyword recaller")
+            vector = next((r for r in recallers if r.channel() == RecallChannel.VECTOR), None)
+            recallers.append(GraphMemRecaller(domain_store, keyword, vector))
+        domain_store.bind_recallers(recallers)
         return domain_store
 
     @property
@@ -2389,6 +2403,9 @@ class CompositeDomainStore(DomainStore):
         ]
         # 先校验 shards 再判空：非法分片参数必须报错，不能因为恰好没有选中通道而被放行。
         shards = self.requested_shards(query.extensions)
+        if shards is not None:
+            # IdxMem is scope-local. Do not project unpartitioned edges into shard queries.
+            selected = [r for r in selected if not isinstance(r, GraphMemRecaller)]
         if not selected:
             return RecallResult()
         if shards is not None:
