@@ -137,6 +137,8 @@ root 装配同源 Runtime 不意味着把协议解析或认证执行塞入 Memor
 - HTTP / CLI / MCP 默认 required；未配置认证时 fail-closed，DEV 必须显式选择。
   不恢复 PR1 早期的隐式 DEV 或 `permission.default=allow_all` 兼容注入。
 
+单节点 JiuwenSwarm EE 镜像可在首次路由时为每个租户签发 USER 密钥。Runtime 只通过本机卷上的 Unix 套接字提交通信主体并接收状态，密钥经专用卷交付给只读挂载的 AgentServer。启动时由受信宿主核对文件指纹，调用 `restore_user_key` 重建用户验证信息。管理员密钥不进入共享卷。该功能只持久化安装卷中的租户凭据，未实现通用的持久化密钥库或跨重启的撤销记录。
+
 PrincipalKeyStore 的 memory 实现保存 Argon2id hash，不保存明文；SHA-256 fingerprint
 用于定位和凭据引用，不替代慢哈希验证。当前显式参数为 time_cost=4、memory_cost=128 MiB、
 parallelism=2、hash_len=32、salt_len=16；这是当前实现参数，不在本页宣称外部标准合规。
