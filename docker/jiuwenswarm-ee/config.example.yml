@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 # JiuwenSwarm EE / Agent Memory mem2.0
-# Fixed offline configuration. The startup hook supplies a per-container admin key.
+# Fixed offline configuration. Only use behind the AgentServer ingress policy.
 memory_api:
   globals:
     vector_enabled: true
@@ -193,6 +193,8 @@ memory_api:
       target: standard
       params:
         authenticator:
-          target: api_key
+          target: trusted
           params:
-            root_api_key: ''
+            # The EE entrypoint supplies the gateway key from the deployment Secret.
+            key_store:
+              target: memory

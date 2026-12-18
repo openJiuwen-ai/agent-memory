@@ -1,111 +1,136 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Provision EE tenant keys locally before AgentServer receives its first session."""
+"""Internal JiuwenSwarm endpoint. Only AgentServer Pods may reach this listener."""
 
-import hashlib
-import json
-import logging
+import hmac
 import os
-import socketserver
 import sys
-import threading
 from dataclasses import replace
-from pathlib import Path
-from tempfile import NamedTemporaryFile
+from urllib.parse import quote
 
-from jiuwen_memory.api import Scope
-from jiuwen_memory.common.security.authentication.authentication_impl.memory_key_store import (
-    InMemoryKeyStore,
+from jiuwen_memory.api import (
+    COLLECTIVE_MANAGER_ID,
+    Scope,
+    Surface,
+    new_request_context,
+    register_trusted_principal,
 )
-from jiuwen_memory.common.security.authentication.key_store import fingerprint
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.api.collective import COLLECTIVE_MANAGEMENT_OPERATIONS, normalize_collective_coordinates
+from jiuwen_memory.common.errors import AuthenticationError, PermissionDeniedError
+from jiuwen_memory.common.security.types import Credentials, Role
+from jiuwen_memory_entry.core.api_contract import parse_request
 from jiuwen_memory_entry.http_server.__main__ import OFFLINE, HttpServer, load_config, load_layer
 
-ROOT = Path("/run/memory-keys")
-KEYS = ROOT / "tenants"
-REGISTRY = ROOT / "registry"
-SOCKET = ROOT / "issuer/issue.sock"
+_MEMORY_VERBS = COLLECTIVE_MANAGEMENT_OPERATIONS | {
+    "add", "batch_add", "search", "get", "list", "evolve", "read_md_file",
+    "edit_md_file", "delete_md_file", "profile-summary-prefetch",
+}
 
 
-def tenant_scope(parts: list[str]) -> Scope:
-    """Use the same canonical identity as JiuwenSwarm's build_tenant_key."""
-    if not isinstance(parts, list) or len(parts) != 3 or not all(isinstance(s, str) for s in parts):
-        raise ValueError("Expected a tenant triple")
-    parts = [s.strip() for s in parts]
-    if any(not s or s == "default" or "::" in s or s.startswith(":") or s.endswith(":") for s in parts):
-        raise ValueError("Invalid tenant triple")
-    # MD5 is the existing routing identifier, never an authentication credential.
-    tenant = hashlib.md5("::".join(parts).encode(), usedforsecurity=False).hexdigest()
-    return Scope(org=parts[0], user=tenant)
+class AgentServerIdentity:
+    """Resolve a USER from the trusted upstream, independently of the target in the body."""
+
+    def __init__(self, trusted, verb: str, gateway_key: str):
+        self.gateway_key = gateway_key
+        self.trusted = trusted
+        self.verb = verb
+
+    def mode(self) -> str:
+        return self.trusted.mode()
+
+    def authenticate(self, credentials: Credentials):
+        # Verify the service before adding a dynamic user to the trusted registry.
+        if self.verb not in _MEMORY_VERBS or not self.gateway_key or not hmac.compare_digest(
+            self.gateway_key.encode(), credentials.api_key.encode(),
+        ):
+            raise AuthenticationError("Invalid internal request")
+        headers = credentials.headers
+        org = headers.get("x-org-id", "").strip()
+        user = headers.get("x-principal-id", "").strip()
+        space = headers.get("x-space-id", "").strip()
+        if headers.get("x-principal-type") != "user" or user == COLLECTIVE_MANAGER_ID:
+            raise AuthenticationError("Expected an AgentServer user")
+        if any(not part or part == "default" or len(part) > 256 for part in (org, user, space)):
+            raise AuthenticationError("Missing or invalid upstream identity")
+        # Registration is idempotent and cannot assign a role supplied by a caller.
+        register_trusted_principal(self.trusted, Scope(org=org, user=user), role="user")
+        auth = self.trusted.authenticate(credentials)
+        if auth.role is not Role.USER or auth.delegation_id:
+            raise AuthenticationError("Expected a direct user")
+        return replace(auth, actor=replace(auth.actor, space=space))
 
 
-def publish(path: Path, content: str) -> None:
-    """Publish only complete, owner-readable files on the single-writer volume."""
-    with NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as stream:
-        stream.write(content)
-    Path(stream.name).replace(path)
+def _check_coordinates(actor: Scope, coordinates: dict[str, str]) -> None:
+    # Collective dimensions do not include the user axis of the document Scope.
+    prefix = quote(actor.user, safe="") + ":"
+    if not coordinates or any(
+        kind not in ("project", "team") or not key.startswith(prefix) or key == prefix
+        for kind, key in coordinates.items()
+    ):
+        raise PermissionDeniedError("Collective dimension outside user scope")
 
 
-def restore_keys(store: InMemoryKeyStore) -> None:
-    """Restore USER verifiers before serving traffic, without issuing replacement keys."""
-    for directory in (KEYS, REGISTRY, SOCKET.parent):
-        directory.mkdir(mode=0o700, exist_ok=True)
-    for entry in REGISTRY.glob("*.json"):
-        org, digest = json.loads(entry.read_text(encoding="utf-8"))
-        key = (KEYS / entry.stem).read_text(encoding="ascii")
-        if fingerprint(key) != digest:
-            raise ValueError("Installed tenant credential does not match its registration")
-        store.restore_user_key(Scope(org=org, user=entry.stem), key)
+def _membership_context(security, verb, payload):
+    """Limit host management to the authenticated user's agents inside this Bot."""
+    actor = security.auth.actor
+    args = parse_request(verb, payload)
+    dimension = args.get("dimension")
+    if (
+        args.get("operator_scope") is not None or dimension is None
+        or (dimension.org, dimension.space) != (actor.org, actor.space)
+    ):
+        raise PermissionDeniedError("Invalid membership dimension")
+    _check_coordinates(actor, {dimension.kind: dimension.id})
+    members = args.get("members", ())
+    if any(m.role != "member" or m.status != "active" for m in members):
+        raise PermissionDeniedError("Only ordinary active members are supported")
+    for scope in [m.scope for m in members] + list(args.get("targets", ())):
+        if (
+            (scope.org, scope.space, scope.user) != (actor.org, actor.space, actor.user)
+            or not scope.agent or scope.session
+        ):
+            raise PermissionDeniedError("Member outside user scope")
+    # As in Local, only the host can select the restricted roster manager.
+    admin = replace(security.auth, actor=Scope(org=actor.org, user=COLLECTIVE_MANAGER_ID), role=Role.ADMIN)
+    return new_request_context(
+        admin, surface=Surface.INTERNAL, peer=security.peer, request_id=security.request_id,
+    )
 
 
-class Issuer(socketserver.UnixStreamServer):
-    """Serialize first use across Runtime replicas. Never return a credential."""
+class EnterpriseHttpServer(HttpServer):
+    """Use the standard trusted gateway and keep host policy at the EE boundary."""
 
-    request_queue_size = 64
+    def request_authenticator(self, verb):
+        return AgentServerIdentity(self.authenticator, verb, self.gateway_key)
 
-    def __init__(self, store: InMemoryKeyStore) -> None:
-        self.store = store
-        SOCKET.unlink(missing_ok=True)
-        super().__init__(str(SOCKET), socketserver.StreamRequestHandler)
+    def bind_request_collective(self, security, credentials, coordinates, verb, payload):
+        if verb in COLLECTIVE_MANAGEMENT_OPERATIONS:
+            raise PermissionDeniedError("Membership requests cannot bind document coordinates")
+        coordinates = normalize_collective_coordinates(coordinates)
+        _check_coordinates(security.auth.actor, coordinates)
+        return super().bind_request_collective(security, credentials, coordinates, verb, payload)
 
-    def ensure_key(self, actor: Scope) -> None:
-        path = KEYS / actor.user
-        if self.store.get_role(actor) is Role.USER and path.is_file():
-            return
-        entry = REGISTRY / f"{actor.user}.json"
-        if path.exists() or entry.exists():
-            raise ValueError("Inconsistent tenant key volume")
-        key = self.store.issue(actor, Role.USER)
-        publish(entry, json.dumps([actor.org, fingerprint(key)]))
-        publish(path, key)
-
-    def finish_request(self, request, client_address) -> None:
-        request.settimeout(2)
-        with request.makefile("rb") as stream:
-            message = stream.readline(4096)
-        if not message.endswith(b"\n"):
-            raise ValueError("Incomplete tenant request")
-        self.ensure_key(tenant_scope(json.loads(message)))
-        request.sendall(b"ok\n")
-
-    def handle_error(self, request, client_address) -> None:
-        logging.error("Could not provision an AgentServer tenant credential")
+    def invoke_memory_request(self, verb, payload, security, *, headers=None):
+        if verb in COLLECTIVE_MANAGEMENT_OPERATIONS:
+            security = _membership_context(security, verb, payload)
+        return super().invoke_memory_request(verb, payload, security, headers=headers)
 
 
 def main(config_path: str) -> None:
-    """Bind the local issuer to the actual HTTP authenticator's registry."""
     os.umask(0o077)
-    config = load_config([OFFLINE, load_layer(config_path)])
-    server = HttpServer.build(replace(config, config_paths=(config_path,)))
-    auth = server.authenticator
-    if auth.mode() != "api_key" or not isinstance(auth.key_store, InMemoryKeyStore):
-        raise ValueError("EE tenant keys require API key authentication with the memory store")
-    restore_keys(auth.key_store)
-    with Issuer(auth.key_store) as issuer:
-        threading.Thread(target=issuer.serve_forever, daemon=True).start()
-        try:
-            server.serve("0.0.0.0", 8137)
-        finally:
-            issuer.shutdown()
+    layer = load_layer(config_path)
+    authenticator = layer["memory_api"]["security"]["default"]["params"]["authenticator"]
+    key = os.environ.get("JIUWEN_MEMORY_API_KEY", "").strip()
+    if os.environ.get("JIUWEN_MEMORY_EE_INTERNAL") != "true" or not key:
+        raise ValueError("Internal EE memory requires an AgentServer gateway key")
+    if authenticator["target"] != "trusted":
+        raise ValueError("Internal EE memory requires trusted authentication")
+    # The Secret never enters the node override, rendered config or data volume.
+    authenticator["params"] = {"gateway_key": key, "key_store": {"target": "memory"}}
+    config = load_config([OFFLINE, layer])
+    server = EnterpriseHttpServer.build(replace(config, config_paths=(config_path,)))
+    server.gateway_key = key
+    server.portal_enabled = False
+    server.serve("0.0.0.0", 8137)
 
 
 if __name__ == "__main__":

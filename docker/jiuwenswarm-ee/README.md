@@ -15,32 +15,20 @@ docker build --build-arg BASE_IMAGE="$base" -f "$dir/Dockerfile" -t "$image" .
 bash "$dir/smoke.sh" "$image"
 ```
 
-冒烟脚本用临时 Docker 卷和离线后端验证工作目录、UID/GID 1000、健康检查、并发首次签发、匿名和跨租户请求被拒、文档读写、跨会话搜索、容器重建后的密钥复用与数据保留、外部配置覆盖与空文件回退。验证结束后删除本次创建的容器和卷。这个测试不访问真实模型。
+冒烟脚本验证服务健康、缺少身份和跨 Scope 的拒绝、跨会话召回、容器重建后的数据保留及配置覆盖。
 
-## 离线启动
+## 内网部署
 
-镜像自带 [config.example.yml](config.example.yml)。默认部署只需提供镜像与可写的数据卷。服务使用本地 `echo`、`keyword` 和 64 维 `hashing`，无需访问 Manager 或外部模型。适合验证记忆写入、关键词检索、跨会话召回及持久化。没有真实模型的语义抽取和语义向量检索能力。
+设置 `JIUWEN_MEMORY_EE_INTERNAL=true`，仅允许同命名空间的 AgentServer Pod 访问 TCP 8137。
+部署工具通过 Secret 向 AgentServer 主容器和 Agent Memory 注入相同的 `JIUWEN_MEMORY_API_KEY`，请勿向沙箱注入该密钥。部署前确认 CNI 执行 NetworkPolicy，限制 Pod 标签修改及其他入站规则。
+同一 Pod 的沙箱共享网络，必须另行限制沙箱出站访问。不要将此服务暴露到外部网络。
 
-容器以 `app` 用户在 `/app/agent-memory` 下执行 `start.sh`。启动时，`update_conf.py` 将配置写入 `config/config.yml`，文件权限为 `0600`。
+镜像内置 [config.example.yml](config.example.yml)，使用 `trusted`。启动时从环境绑定 `gateway_key`，未提供密钥则拒绝启动。
+非空的 `/tmp/agent-memory-config.yml` 原样覆盖默认配置，须选用 `trusted`，网关密钥由部署环境提供，不写入配置文件。配置为空时使用内置的
+`echo`、`keyword` 和 64 维 `hashing`，可验证显式写入和检索。自动抽取需要返回结构化结果的模型。
+数据卷挂载在 `/app/agent-memory/data`。旧版用户哈希名下的数据不会自动迁移。
 
-- 未挂载 `/tmp/agent-memory-config.yml` 或文件为空时，使用内置配置并生成随机管理密钥。每次启动都会重新生成，密钥不写入数据卷，也不分发给 AgentServer。
-- 挂载非空文件时，`update_conf.py` 检查 YAML 的 `memory_api` 为映射，然后原样复制整份文件，保留注释和自定义值。需自行提供完整的鉴权配置。文件不可读或格式错误时启动失败。
-- 企业版通过 `hostPath` 将 Pod 所在节点的同名文件只读挂载到容器。文件缺失时 Kubernetes 创建空文件。确保容器用户有读取权限，修改或移除配置后重建 Pod。
-
-HTTP 服务监听 `8137`，使用 `GET /healthz` 检查就绪状态。业务接口保持鉴权。仅在受信任的集群内网开放。独立运行时沿用原有鉴权配置。
-
-## 单节点企业版租户密钥
-
-Runtime 部署模板设置 `JIUWEN_MEMORY_ISSUE_TENANT_KEYS=true`，并将独立的持久卷挂到 `/run/memory-keys`。覆盖配置须使用 `api_key` 认证器和 `memory` 密钥库。无需安装前列出用户，也无需为记忆服务创建 Kubernetes Secret。
-
-1. 首次路由成功后，Runtime 通过卷内的 Unix 套接字 `issuer/issue.sock` 提交组织、Bot 和用户 ID。只返回处理状态，没有公开的 HTTP 签发接口。
-2. 单副本 Agent Memory 串行处理申请，按 JiuwenSwarm 的三元组规则计算 `tenant_key`。每个新租户只签发一把 USER 密钥，写入 `tenants/<tenant_key>`。重复申请复用原文件。AgentServer 以只读方式挂载密钥卷并使用对应文件访问 HTTP 服务。
-3. 重启时，服务根据 `registry/` 中的组织和指纹核对密钥文件并重建 Argon2id 验证信息。内置管理密钥随容器启动变化，租户密钥保持不变。缺少已登记的密钥或指纹不符时启动失败，请从可信备份恢复整卷。
-
-仅用于同节点并支持 Unix 套接字的文件系统。密钥卷包含所有租户的明文凭据，限制挂载权限并保护备份。Runtime 只挂载签发通道子目录。请勿将密钥卷挂给沙箱或写入记忆文档目录。该机制依赖 `full` 或 `routing` 模式的 Runtime 路由，`off` 模式无法为新租户触发签发。
-
-## 随企业版安装
-
-将镜像发布到集群可访问的仓库，或在节点预加载同名镜像。由安装包在 agent-runtime 的 `deploy/jiuwenswarm-ee/.env.custom` 中填写 `AGENT_MEMORY_IMAGE`，例如 `registry.example.org/jiuwenswarm-agent-memory:ee`。执行 `bash deploy.sh up` 即可随产品安装，也可以执行 `bash deploy.sh up agent-memory` 单独安装。
-
-单副本服务将 Markdown 文档和 SQLite 索引写入 `/app/agent-memory/data`，需使用支持文件锁的独立卷。Kubernetes 使用 UID/GID 和 `fsGroup` 1000，OpenShift 由 SCC 分配身份。请使用新的数据卷，已有其他模型生成的向量索引不能直接混用。
+AgentServer 使用 `Authorization: Bearer <gateway_key>` 验证服务身份。密钥不参与数据分区。
+AgentServer 从已认证的请求绑定组织、Bot、用户，分别发送 `X-Org-Id`、`X-Space-Id` 和
+`X-Principal-Id`，`X-Principal-Type` 固定为 `user`。入口只注册普通用户并绑定对应空间。
+请求体中的 Scope 仍受授权检查。通用 HTTP 入口不使用企业版动态注册逻辑。

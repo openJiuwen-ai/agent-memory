@@ -1,7 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Initialize the container-local JiuwenSwarm EE memory configuration."""
 
-import secrets
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -23,10 +22,7 @@ def _config_bytes() -> bytes:
         return content
 
     template = Path(__file__).with_name("config.example.yml")
-    config = yaml.safe_load(template.read_text(encoding="utf-8"))
-    security = config["memory_api"]["security"]["default"]
-    security["params"]["authenticator"]["params"]["root_api_key"] = secrets.token_hex(32)
-    return yaml.safe_dump(config, sort_keys=False).encode("utf-8")
+    return template.read_bytes()
 
 
 def main() -> None:
