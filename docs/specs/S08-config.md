@@ -5,8 +5,8 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-16 |
-| 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
+| 最近一次修订日期 | 2026-12-17 |
+| 关联特性文档 | [可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md)、`docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
 
@@ -464,6 +464,11 @@ ConfigSource
   `clustered` 和 `llm`。内置实现的 `params.llm` 引用具名 LLM，缺省为 `default`。
 - 文档画像通过 `globals.memory_consolidation.llm` 选择具名 LLM 或内联组件，缺省引用 `llm.default`。
 - 对某实现无意义的 key（如 hashing 的 `api_key`）消费方必须忽略，不得当作错误。
+- 向量化实现 `http_json` 按批解析完整 HTTPS 地址 `embedder_base_url`、凭据 `embedder_api_key` 和按需使用的 `embedder_model`。地址改变须重新装配。用 `embedder_dim` 校验维度。自定义 CA 配置 `embedder_ssl_verify: true` 和 `embedder_ssl_ca_cert`，默认使用系统信任库。实例的 `params` 支持以下配置，示例见[可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md)。
+  - `skip_tls_verify` 仅接受实例布尔值，默认 false。true 仅供受控测试，跳过证书链和主机名校验并发出警告，禁止同时设置非空 `embedder_ssl_ca_cert`。
+  - `api_key_header` 默认 X-API-Key，直接发送密钥原值。`headers` 只配置非敏感的固定请求头，禁止与鉴权头及传输层保留头冲突。
+  - `body` 配置非空字符串、数值或布尔常量。`fields` 指定动态值对应的顶层键名，默认仅有 `text: text`。显式配置时 text 必填，model 和 request_id 可选，后者逐条生成 UUID。键名不可重复或覆盖常量。
+  - `success` 可选，按 path 定位业务状态，与 equals 作类型和值的严格比较。`response.path` 默认空列表，表示整个响应。路径列表由对象键名和非负数组下标组成。布尔选项 decode_json_string、unwrap_single_row 默认为 false，开启时依次解析字符串中的 JSON 并解开单行向量数组。
 - **消费约定**：OpenAI 兼容 Embedder/LLM、API Reranker 须在每次业务调用路径解析 `model`/`api_key`/`base_url`；连接型 Store 须在取客户端路径解析连接类 key；凭证或连接串变化时重建客户端。
 - PolicyManager 键（`scope.require_space`、lifecycle 目标等）**不是** ConfigSource key。
 

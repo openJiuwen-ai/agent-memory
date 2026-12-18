@@ -12,5 +12,6 @@ from jiuwen_memory.common.embedder.base import EmbedderProducer
 import_optional(".hashing_embedder", __name__)
 import_optional(".bge_m3_embedder", __name__)
 import_optional(".openai_embedder", __name__)
+import_optional(".http_json_embedder", __name__)
 
 __all__ = ["EmbedderProducer"]
