@@ -415,6 +415,11 @@ class QueryOpsMixin:
         )
         if system_clauses:
             rq.filters = and_merge(rq.filters, system_clauses)
+        if self._idxmem is not None and "idxmem_candidates" not in rq.extensions:
+            if "shards" not in rq.extensions:
+                rq.extensions["idxmem_candidates"] = self._idxmem.candidates(
+                    context.scope, security, query,
+                )
         result = run_coro_sync(self._queries.recall(context.scope, rq))
         self._log(identity, "search", target_scope=context.scope, detail=auth)
         return self._guard_continuity_search(result, scope=context.scope)

@@ -1391,6 +1391,14 @@ def _assemble_kernel(
         executor=executor,
         merge_extract_default=_merge_extract_default(ctx),
     )
+    idxmem = ctx.globals.get("idxmem_enabled", False)
+    if not isinstance(idxmem, bool):
+        raise ValidationError("idxmem_enabled must be a boolean")
+    if idxmem:
+        factory = ctx.globals.get("idxmem_factory")
+        if document_mode or privacy is not None or not callable(factory):
+            raise ValidationError("IdxMem requires a KV profile and a trusted idxmem_factory")
+        api._idxmem = factory(api, kv_store)  # pylint: disable=protected-access
     api._video_embedding_configured = ctx.globals["_video_embedding_configured"]  # pylint: disable=protected-access
     if video_enabled:
         from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (

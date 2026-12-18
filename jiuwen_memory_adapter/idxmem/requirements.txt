@@ -1,0 +1,4 @@
+--no-index
+--only-binary=:all:
+--require-hashes
+idxmem==0.1.0 --hash=sha256:4a5fa3ca9dc3d1ab5d0aa2b97f79c207a97ddc4582b7274e9d6522b3e94a5c05

@@ -392,3 +392,5 @@ LocalMemoryAPI 的 add/add_async 与 batch_add 路径在鉴权后调用视频资
 视频支持查询和导入预检同时复核已装配视频资源服务的运行时启停状态；不从浏览器字段自述推断实际状态。
 
 视频资源宿主工厂与原生 Runtime 均经 VideoResourceProducer 配置装配；API 不直接构造 VideoLibrary。
+
+- IdxMem 由可信工厂绑定现有 KV。仅在授权后登记单条文本或补充查询候选，禁止覆盖 infer。

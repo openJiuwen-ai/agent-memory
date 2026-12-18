@@ -399,8 +399,9 @@ Milvus 向量后端的 `load_timeout`（默认 30s，须为有限正数）用于
     通过 `_collect_ports` 全量聚合九类 Store 命名空间中的已声明实例，不按 manager params
     的 Store 引用键选择或匿名新建端口；未声明某类 Store 即无该能力。兼容 Recaller 由
     manager 工厂按数据面配置（`vector_enabled`/
-    `graph_enabled`/`layers_index_enabled` 与 `*_recaller` 选择键）在构建期同步组装，装配错误
-    fail-fast。recaller builder 会经 `StoreManagerProducer.resolve` 回取本 manager，故工厂先
+    `graph_enabled`/`graphmem_enabled`/`layers_index_enabled` 与 `*_recaller` 选择键）在构建期同步组装，装配错误
+    fail-fast。GraphMem 仅在 KV 数据面显式启用时复用已装配的召回器和本域回读，
+    与原生图同属 GRAPH 通道，不介入写入。分片请求不选择未分片的 GraphMem。向量种子复核后为空时回退全文。IdxMem 候选也必须经授权回读和过滤。recaller builder 会经 `StoreManagerProducer.resolve` 回取本 manager，故工厂先
     预注册再组装打破循环依赖：具名构建用 `config.name` 预注册（recaller 命名空间下具名实例的
     `store_manager` 引用走 `build_named` 命中缓存），匿名构建无缓存键用合成名
     （`__anon_store_manager_{id}__`）预注册并把 manager 引用注入 recaller params（让 builder 内
@@ -542,3 +543,5 @@ Swarm 内置 SDK 文档模式的技能文件由文档构建器直接交给宿主
 `video_impl/video_resources.py` 是私有实现，提供本机资源 SQLite 事务和资源级非阻塞 OS 租约。清单记录视频资源与记忆 ID、图片版本和生命周期；记忆正文、标签仍以既有 MemoryUnit 真源为准。该本机媒体台账不是新增 StoreManager 端口，不代替 KV/Markdown 或检索索引。
 
 本机视频台账连接启用 WAL 与15000毫秒 busy_timeout；写事务仍由 SQLite 串行化。WAL 不提供无限并发或消除所有写锁等待，不改变跨进程资源租约。
+
+- 完整 IdxMem 复用 KV 的 /idxmem/v1/，按 Scope 原子发布。外部候选 ID 必须经过真源复核。
