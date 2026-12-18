@@ -30,7 +30,7 @@ COPY jiuwen_memory_entry ./jiuwen_memory_entry
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --upgrade pip \
     && pip install torch==2.12.1+cpu --extra-index-url https://download.pytorch.org/whl/cpu \
-    && pip install -e ".[embed,deploy]"
+    && pip install -e ".[embed,deploy,security]"
 
 ENV HF_HOME=/models \
     HF_ENDPOINT=https://huggingface.co
@@ -38,8 +38,10 @@ ENV HF_HOME=/models \
 # 调用层（HTTP surface）与脚本
 COPY scripts ./scripts
 
+RUN install -d -m 0700 /var/lib/agent-memory
+
 EXPOSE 8137
 
 # 配置经挂载卷提供（compose 把 ./config.yml 挂到 /config/config.yml）
-CMD ["python", "jiuwen_memory_entry/http_server/__main__.py", \
+CMD ["python", "-m", "jiuwen_memory_entry.http_server._compose", \
      "--host", "0.0.0.0", "--port", "8137", "/config/config.yml"]

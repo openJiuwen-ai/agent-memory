@@ -9,7 +9,7 @@
 #   cd deploy/docker/local
 #   ./download-models.sh            # 下载到 ../models/bge-m3 与 ../models/bge-reranker-v2-m3
 #
-# 目录已存在则跳过；删除对应目录可强制重新下载。
+# 重新执行会让 ModelScope 校验本地缓存并续传中断的下载。
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -30,15 +30,13 @@ fi
 
 download() {
   local repo="$1" dir="$2"
-  if [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
-    echo "[download-models] 已存在，跳过：$dir"
-    return
-  fi
+  # Let ModelScope reconcile its snapshot cache, including partially downloaded files.
   echo "[download-models] 下载 $repo → $dir"
   modelscope download --model "$repo" --local_dir "$dir"
 }
 
 download "BAAI/bge-m3"               "$EMBED_DIR"
 download "BAAI/bge-reranker-v2-m3"   "$RERANK_DIR"
+python3 verify_models.py "$DEST"
 
 echo "[download-models] 完成。local/.env 中 EMBED_MODEL=/models-local/bge-m3、RERANK_MODEL=/models-local/bge-reranker-v2-m3 即指向此处。"

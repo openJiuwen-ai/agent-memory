@@ -195,6 +195,22 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
   `AuthContext` 仍是纯数据值对象，不携带 Callable 或 Store 引用。唯一 PEP 必须通过与
   Authenticator 共用真源的 Registry 逐请求复核，使撤销前缓存的上下文立即失效。
 
+- **主体凭据持久化与本地运维**。SQLite 凭据记录保存完整 Scope，重启后仍有效，角色按
+  org/user/agent 登记。凭据操作限于单实例本地卷的同 UID 运维进程。进程用服务配置和密钥，
+  从标准输入验证 ROOT，签发拒绝 ROOT 角色。按主体列出完整作用域、角色、时间、状态和
+  指纹，只在签发结果审计成功后一次性交付明文。撤销对同一指纹幂等。
+  服务持有排他锁完成初始化，运维持有同一把锁只打开已初始化的库。审计模式、版本或
+  文件检查失败时拒绝操作。链式模式复验稳定快照，受保护追加失败只锁存于该记录器实例。
+  凭据库健康检查只读验证凭据表与角色表的必要列，不保证可写。SQLite 读写及提交失败
+  映射为 BackendError，输入校验和角色冲突仍保持原有语义。
+  已授权的运维操作通过同一 request_id 关联 authorization 和 outcome。签发两阶段均记录
+  target_role。decision 表示授权决定，结果以 status 为准，区分 completed、
+  invalid_credential_operation、invalid_key_fingerprint、credential_read_failed 和 commit_status_unknown。
+  操作与结果审计同时失败时保留原状态及可用指纹，并标记 outcome_audit_failed。
+  缺少审计、授权审计写失败或链不可验证时拒绝读取及变更。已确认提交但结果审计写失败时，
+  stdout 为空，stderr 返回指纹及 `committed_audit_outcome_failed_needs_revoke`
+  或 `revoked_audit_outcome_failed`。提交未知返回 `commit_status_unknown` 并要求核对。
+
 - **PR2 显式上下文**：`MemoryAPI`、dispatch、HTTP、MCP、CLI、插件和进程内调用都必须显式
   传递受控构造的 `RequestSecurityContext`。Handler 不得保留 `identity` / `acting_user` 或
   payload actor 兼容旁路；ContextVar 只用于日志与 trace。

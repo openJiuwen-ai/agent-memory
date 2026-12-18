@@ -1,6 +1,6 @@
 # Security 安全功能使用指南
 
-最近一次修订日期：2026-11-25
+最近一次修订日期：2026-12-15
 
 适用版本：面向 0.2.2 的安全能力，当前以包含 PR #406 的 `mem2.0` 代码为准。
 
@@ -259,8 +259,9 @@ python -m jiuwen_memory_entry.http_server examples/security/api-key.yml --host 1
 同一 KeyStore** 中调用 `issue(Scope(...), Role.USER)`，将一次返回的明文 Key
 通过受保护渠道交给用户。Key 是随机生成的，不由 Root Key 计算得到。
 
-目前没有 `/v1/issue_key`、CLI `issue_key` 或 MCP 签发工具；`issue` 本身也不检查
-管理员身份，Root 检查必须由管理集成执行。普通用户不需要执行签发代码。
+三套 Compose 部署使用 SQLite 持久化主体凭据。管理员以服务容器的默认 UID，
+通过[容器内运维流程](../../../deploy/delivery/OPERATIONS.md)验证 ROOT 并签发、盘点或撤销。
+凭据在重建容器后仍有效。普通调用方使用主体 Key 访问现有业务接口。
 
 直接运行随附完整示例，不需要在两个终端之间复制随机密钥：
 
@@ -273,8 +274,7 @@ Root 校验后签发独立 USER Key；该 Key 通过真实 HTTP 写入和读取 
 Root Scope 返回 403；最后关闭监听器。脚本自动选择回环临时端口，不与 8137 冲突。
 
 [api_key.py](../../../examples/security/api_key.py) 把受信管理端与测试客户端放在一个进程中，
-不打印密钥，不安装产品管理接口。正式部署需将签发集成进实际服务的启动或受信管理
-流程。凭据的内存与跨进程限制见第 6.2.4 节。
+示例通过服务端 KeyStore 演示直接签发。Compose 部署通过容器内运维进程签发与撤销。凭据的内存与跨进程限制见第 6.2.4 节。
 
 拿到管理员交付的普通用户 Key 后，客户端显式赋值：
 
@@ -595,7 +595,7 @@ python examples/security/grant_sdk.py
 
 | 存储对象 | 保存内容 | 当前默认与生命周期 |
 |---|---|---|
-| KeyStore | 主体身份、角色、Key 的验证材料与撤销状态 | 内置仅 `memory`；各进程独立，重启后原主体 Key 失效 |
+| KeyStore | 主体身份、角色、Key 的验证材料与撤销状态 | 内置 `memory`（重启失效）与 `sqlite`（落盘 0600，重启有效；单写方）；单实例容器内按主体盘点、签发及按指纹撤销 |
 | GrantStore | 授权 ID、资源范围、获权主体、动作、有效期与撤销状态 | 默认 `memory`；退出后记录丢失，可选择文件型 SQLite |
 | DelegationStore | 委托、动作、期限、凭据/session 绑定与撤销状态 | 默认 `memory`；退出后记录丢失，可选择文件型 SQLite |
 

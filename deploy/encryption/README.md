@@ -79,10 +79,16 @@ sudo python -m deploy.encryption.volume close --mountpoint /srv/agent-memory-enc
 | Milvus etcd 元信息与 MinIO 对象 | etcd-data / minio-data 的 encrypted binds |
 | PostgreSQL KV、pgvector、索引与 WAL | postgres-data 的 encrypted bind |
 | FS 原件、配置后的本地图与融合图 | application bind；FS 内容另有 ENC1 |
-| SQLite audit/permission（含 space_aware）、Grant/Delegation | application bind |
+| SQLite 主体凭据 path、audit/permission（含 space_aware）、Grant/Delegation | application bind |
 
 启动器按后端镜像的实际 UID 准备数据目录；命名用户通过禁用网络、替换 entrypoint 的 id
-命令解析，无法解析就拒绝；应用镜像按仓库 Dockerfile 的固定 UID 10001 准备。
+命令解析，无法解析就拒绝。加密 overlay 显式沿用发行镜像的应用 UID/GID：local、online
+为 0:0，postgres 为 10001:10001。应用数据根与模型缓存目录使用对应属主；
+启动器检查 Compose 最终生效的身份和挂载读写方式。
+控制目录与 Compose 文件归宿主 root，应用配置和主密钥以服务账号的 0600 文件只读挂入。
+升级旧布局时启动器校正应用挂载目录以及已有主密钥的属主，并保留密钥字节和原文件。
+已有 SQLite、模型凭据与业务文件沿用对应镜像创建它们时的 UID，启动器不会递归修改属主。
+之前自行变更过运行 UID 的部署需停写、备份并离线核对这些文件的权限再升级。
 启动器检查每个子目录及已有控制文件确实位于加密块设备上，普通目录、普通磁盘、NFS、
 非 ext4 文件系统、无 journal 的 ext4、外部或无法核查的 journal 和缺失工具均拒绝；
 它不自动格式化、挂载或解密后端数据库。应用的 StoreSecurity.enabled() 只表达应用
