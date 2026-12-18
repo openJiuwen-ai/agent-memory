@@ -8,7 +8,7 @@ from typing import Any
 
 from jiuwen_memory.common.trace import TraceLevel, capture_trace, trace_enabled, trace_event
 from jiuwen_memory.common.trace.trace import TraceCapture
-from jiuwen_memory.retrieval.types import RecallChannel, TrajectoryStep
+from jiuwen_memory.retrieval.types import RecallChannel, RetrievalResult, TrajectoryStep
 
 
 def trajectory_steps(capture: TraceCapture) -> list[TrajectoryStep]:
@@ -85,14 +85,22 @@ def capture_retrieval(fn: Callable) -> Callable:
         enabled = kwargs.get("with_trajectory", False)
         with capture_trace() if enabled else nullcontext() as capture:
             result = fn(*args, **kwargs)
-            if capture is not None and capture.dropped:
-                result.trajectory = [s for s in result.trajectory if s.stage != "trace_truncated"]
-                result.trajectory.append(
-                    TrajectoryStep(
-                        stage="trace_truncated",
-                        detail={"reason": "max_nodes", "dropped": str(capture.dropped)},
-                    )
+            if capture is None or not capture.dropped:
+                return result
+            # Personal search builds a separate summary. Let it handle missing plugin steps.
+            if not isinstance(result, RetrievalResult) or not isinstance(result.trajectory, list):
+                return result
+            steps = []
+            for step in result.trajectory:
+                if isinstance(step, TrajectoryStep) and step.stage != "trace_truncated":
+                    steps.append(step)
+            result.trajectory = steps
+            result.trajectory.append(
+                TrajectoryStep(
+                    stage="trace_truncated",
+                    detail={"reason": "max_nodes", "dropped": str(capture.dropped)},
                 )
+            )
             return result
 
     return wrapper

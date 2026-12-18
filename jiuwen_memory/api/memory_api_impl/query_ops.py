@@ -25,6 +25,7 @@ from jiuwen_memory.common.errors import (
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
+    StorageRetrievalError,
     UnsupportedCapabilityError,
     ValidationError,
 )
@@ -78,9 +79,11 @@ from jiuwen_memory.control import collective
 from jiuwen_memory.control.application.personal_memory import (
     PersonalPage,
     PersonalSearchResult,
+    TracedPersonalSearchResult,
     list_personal,
     scope_key,
 )
+from jiuwen_memory.control.application.personal_trace import PersonalTraceBuilder
 from jiuwen_memory.control.evolution.validation import (
     scope_contains,
     validate_evolve_options,
@@ -245,7 +248,9 @@ class QueryOpsMixin:
                 context.scope == Scope() and set(context.extensions) == {"personal"}
                 and valid_selection
             )
-            has_recall_options = filters is not None or as_of is not None or with_trajectory
+            has_recall_options = filters is not None or as_of is not None
+            if not isinstance(with_trajectory, bool):
+                raise ValidationError("with_trajectory must be a boolean")
             options = (
                 disclosure, hierarchy_kind, hierarchy_role, span_start, span_end, expand_depth,
                 rollup, task_id, anchor, duty, view_budget,
@@ -256,19 +261,37 @@ class QueryOpsMixin:
             )
             if not personal_only or has_recall_options or options != defaults:
                 raise ValidationError(
-                    "personal search only accepts a query, source, space and top_k"
+                    "personal search only accepts a query, source, space, top_k and with_trajectory"
                 )
             if not isinstance(query, str) or not query.strip():
                 raise ValidationError("query must be a non-empty string")
             shared_space = self._personal_space(selection.get("space"))
-            hits = search_personal_records(
-                self, self._personal_bindings(security, shared_space), query,
-                security=security, top_k=top_k, source=selection.get("source"),
-                read_scope=partial(self._list_scope, skip_unavailable_scope=True),
-                skip_candidate=lambda unit: self._requires_continuity_point_read(
-                    unit.system_metadata
-                ),
-            )
+            trace = PersonalTraceBuilder() if with_trajectory else None
+            try:
+                hits = search_personal_records(
+                    self, self._personal_bindings(security, shared_space), query,
+                    security=security, top_k=top_k, source=selection.get("source"),
+                    read_scope=partial(self._list_scope, skip_unavailable_scope=True),
+                    skip_candidate=lambda unit: self._requires_continuity_point_read(
+                        unit.system_metadata
+                    ),
+                    trace=trace,
+                )
+            except (BackendError, StorageRetrievalError) as exc:
+                # Only clone the two built-in errors. Subclasses have their own HTTP
+                # policies and constructors, and a provider may reuse the original.
+                if not trace or exc.__class__ not in (BackendError, StorageRetrievalError):
+                    raise
+                failure = (
+                    StorageRetrievalError(exc.errors)
+                    if isinstance(exc, StorageRetrievalError) else BackendError(*exc.args)
+                )
+                trace.attach_failure(failure)
+                raise failure from exc
+            if trace:
+                return TracedPersonalSearchResult(
+                    hits, scores_comparable=False, retrieval_trace=trace.finish(),
+                )
             return PersonalSearchResult(hits, scores_comparable=False)
         return self._search(
             query, context, SearchOptions(
