@@ -5,10 +5,10 @@
 | 项 | 值           |
 |---|-------------|
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-12-16 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
-| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
+| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md，[统一记忆索引与关联检索](../features/retrieval/F16-unified-memory-index.md) |
 
 ## 摄入协作取消
 
@@ -861,3 +861,11 @@ PrivacyProtection 和 HumanAuthenticator 是独立安全横切契约，不加入
 
 视频规约模型租约在进入时复核运行时启停标记，停用后新的 normalize 拒绝，旧租约不重新读取开关。
 启停发布与客户端发布复用关闭屏障；仅切换标记不创建客户端，宿主恢复禁用标记时不得绑定到不存在的共享目标。
+
+## 统一记忆索引公共类型
+
+`common/type_def/unified_index.py` 定义统一记忆索引公共类型：`NodeRef` 以完整 Scope、节点类型及 ID 确定身份，`EdgeRef` 以完整 Scope、关系生产者及 ID 确定身份；`NodeRecord`/`EdgeRecord`、`SourceChange`、`IndexDelta`、`ApplyResult`、`Seed`、`Candidate`、`QueryContext`、`EdgeQuery`/`EdgeBatch`、`ExpansionResult`、`ResolvedBatch` 与 `WeightedGraph` 跨 construction/storage/retrieval/control 共享。`common/type_def` 只依赖 `Scope`，不依赖具体存储、配置或模型实现；各策略端口以 Protocol 形式同处定义。
+
+修订号独立于身份。关系向量引用边，其他向量引用节点。不同作用域中相同的裸 ID 不得合并。证据引用描述候选的来源，不能充当访问凭证。
+
+统一类型还包含会话索引与证据包契约：`NodeKind` 增加 `session_summary`、`session_turn`，`EdgeKind` 增加 `session_turn`（摘要→轮次）与 `session_pair`（跨会话双向提示边）；`SessionTurnKey` 以五维 Scope、逻辑会话、`turn_id` 与修订标识轮次来源，`operation_id` 另记幂等操作，不参与节点身份。会话摘要/轮次的身份由主体、逻辑会话与 `turn_id` 确定，修订号独立递增；来源键中的修订只用于对账与旧缓存识别。`EvidencePack`/`EvidencePackItem` 保存有序证据项、说话人、来源引用、token 计数、预算、原生预留额度、`complete` 与 `reason`（如 `source_changed`、`budget`），并携带快照版本；证据包内容只来自已授权回读结果。所有公共类型只描述数据与端口，不携带访问权限；`Candidate` 的分数与来源不替代权限、有效期和过滤判断。

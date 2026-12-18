@@ -12,6 +12,7 @@ from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.type_def import (
     ChannelError,
     ChannelEvidence,
+    EvidencePack,
     FilterExpr,
     HierarchyKind,
     HierarchyRole,
@@ -203,6 +204,7 @@ class RetrievalResult:
     paths: list[ViewPath] = field(default_factory=list)  # 职责视图路径；普通检索为空
     gaps: list[ViewGap] = field(default_factory=list)  # 职责视图缺口；普通检索为空
     view_meta: dict | None = None  # 职责视图元信息；普通检索为 None
+    evidence_pack: EvidencePack | None = None  # 统一索引增强证据包；未启用时 None
 
 
 @dataclass

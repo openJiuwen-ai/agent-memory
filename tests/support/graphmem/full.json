@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "enabled": true,
+  "build": {
+    "source": true,
+    "entity": true,
+    "resolve_entity": true,
+    "event": true,
+    "resolve_event": true,
+    "infer_relation": true,
+    "associate": true,
+    "hierarchy": true,
+    "temporal": true,
+    "role_projection": true,
+    "stored": true,
+    "session_tree": true,
+    "session_pairs": true
+  },
+  "seeds": {
+    "keyword": true,
+    "memory": true,
+    "source": true,
+    "entity": true,
+    "event": true,
+    "relation": true,
+    "summary": true
+  },
+  "edges": {
+    "stored": true,
+    "shared_entity": true,
+    "scene": true,
+    "hierarchy": true,
+    "entity": true,
+    "event": true,
+    "semantic": true,
+    "temporal": true,
+    "evidence": true,
+    "role": true,
+    "session_pair": true
+  },
+  "expand": {
+    "source": true,
+    "rules": true,
+    "time_bonus": true,
+    "bfs": true,
+    "ppr": true,
+    "rollup": true,
+    "down": true,
+    "role_view": true,
+    "related_children": true,
+    "session_dense": true,
+    "session_hierarchy": true,
+    "session_graph": true
+  },
+  "seed_policy": "union",
+  "tree_order": "parallel",
+  "seed_k": {
+    "keyword": 20,
+    "memory": 20,
+    "source": 20,
+    "entity": 10,
+    "event": 10,
+    "relation": 20,
+    "summary": 10
+  },
+  "seed_weight": {
+    "keyword": 1.0,
+    "memory": 1.0,
+    "source": 1.0,
+    "entity": 0.8,
+    "event": 1.0,
+    "relation": 0.8,
+    "summary": 1.0
+  },
+  "ppr": {
+    "alpha": 0.85,
+    "iterations": 100,
+    "tolerance": 1e-08,
+    "bidirectional": true
+  },
+  "budget": {
+    "nodes": 2000,
+    "edges": 8000,
+    "fanout": 32,
+    "hops": 3,
+    "tree_depth": 1,
+    "candidates": 100,
+    "timeout_ms": 1500
+  },
+  "strict": true,
+  "evidence": {
+    "ordered_pack": true
+  },
+  "rules": {
+    "score_mode": "max"
+  }
+}

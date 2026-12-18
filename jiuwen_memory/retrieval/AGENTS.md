@@ -34,6 +34,7 @@
 | `discloser_impl/` | Discloser 实现目录（structured / truncating） |
 | `selector_impl/` | Selector 实现目录（experience：复现要求 → 排序分 → 探索名额 → 按能力分组；效用部件读 `common/experience.py`）|
 | `retriever_impl/` | Retriever 实现目录；pipeline 经 `StoreManagerProducer.resolve` 取全局 manager 并持其 `domain_store()`；multimodal 组合原生、CLM、ELM 三个过滤分支并执行 RRF 融合 |
+| `unified_index/` | 统一记忆索引检索流程：`seeds.py` 把基础召回/独立图向量/固定种子适配为种子（`vector_then_keyword` 先经授权回读过滤）；`strategies.py` 提供直接回溯、规则（max/additive、种子与子引用上限）、BFS、PPR、树（上卷+一层下钻）、角色视图、`related_children` 与会话 dense/hierarchy/graph 三路；`ppr.py` 批量只读图带重启传播；`resolver.py` 经原授权回读器复核后合并并上抛鉴权失败；`flow.py` 固定快照/预算、无图时授权关键词轻量回退、显式分片不适用、按 `tree_order` 执行、诊断只含可披露信息；`evidence.py` 在授权结果上构建有序证据包并复核来源变化与预算；`assembly.py` 仅在配置绑定当前域时装配。普通查询不提供角色策略，不遍历角色边；关闭配置时 `PipelineRetriever` 不装配本流程 |
 | `schema_temporal/` | 只读 Schema TemporalEntity 视图：双轴查询、实体/Property 双路、实体内裁剪、邻居扩展与最终 Source fallback；正式输出为每 Entity 一个结果 |
 | `bootstrap.py` | 统一触发所有检索算子注册 |
 

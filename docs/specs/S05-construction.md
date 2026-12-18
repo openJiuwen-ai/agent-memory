@@ -5,10 +5,10 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
-| 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/construction/F19-dedup-batch-vector-search-and-build.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
+| 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/construction/F19-dedup-batch-vector-search-and-build.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)、[统一记忆索引与关联检索](../features/retrieval/F16-unified-memory-index.md) |
 
 ## 乱序陈述的修改型决策契约
 
@@ -1144,3 +1144,12 @@ Team 具名抽取器实现同一 `Extractor` 契约。输入为本轮瞬态来�
 ## 群体日程抽取
 
 Team 的第一阶段 daily 候选包括已确认项目日程、计划及当日事实进展，单段 user/agent/assistant 来源足够，不依赖助手重述、已完成交付或跨任务价值。计划只表示安排成立，不能标为已经完成。抽取的证据和来源校验保持不变；裸确认、推测和明确不记忆内容继续排除。显式保存日记的确定性写入契约见 S02「群体文档入口」，不以降低模型采样温度替代可靠写入。
+
+
+## 统一记忆索引构建与会话维护
+
+`construction/unified_index` 在不改变原生写入含义的前提下维护关系索引投影。`UnifiedIndexPlanner` 把已提交记忆、实体、事件、时间树、角色关系、会话元数据与推断关系投影为节点、边、来源映射与向量；`UnifiedIndexCoordinator` 推导单调修订、幂等重放、更新/撤回删除与代次重建。索引失败只进入待重放队列并计入诊断，不把已确认的原生写入改成失败。关闭某项构建开关不触发等价替代抽取，也不删除其他类型的关系。
+
+记忆节点记录 `logical_session`、`turn_id`、`operation_id`、`revision`、`content_hash` 与 `allow_original_retention`，供会话维护与证据复核使用。`SessionIndexMaintainer` 只在 `build.session_tree` 启用时新建会话摘要与轮次节点；轮次来源键包含五维 Scope、逻辑会话、`turn_id`、修订与 `operation_id`。同一 `turn_id` 的多条记忆合并到同一轮次并保留全部单元引用；重复写入或重试不重复创建轮次或摘要。没有活跃记忆单元时不构造摘要；抽取拆分或改写后的轮次只有在具备原话保留许可时才保存原文，否则保留空文本并仍可映射回来源单元。摘要和轮次是索引内部节点，不是用户可见记忆，也不构成新的写入单元；其身份按主体、逻辑会话和 `turn_id` 确定，修订号独立递增，属性包含配置指纹与来源轮次修订，便于清空、重建与旧缓存失效。
+
+仅变更的会话及其涉及的会话对会被重建。`build.session_pairs` 启用时，同一主体下实体集合有交集的会话摘要之间建立双向 `session_pair` 边，权重记录交集大小；这是检索提示，不是已确认的业务关系或职责关系。会话对边随摘要删除、交集消失或重建而修订/撤回；关闭 `session_pairs` 停止新增，但仍对账并撤回已失效边。关闭 `build.session_tree` 停止新建摘要/轮次，但对既有节点的删除、撤回与对账仍执行。写入冲突后重新读取并最多有限次重试；发布使用索引当前代次，旧代次读者保持固定快照。代次重建在激活后刷新会话索引，失败保留旧代次与可重试报告。原生提交与索引登记分离，批量、委托、隐私与多来源能力不得由索引隐式开启。

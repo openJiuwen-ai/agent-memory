@@ -32,6 +32,7 @@
 |---|---|
 | `relations/legacy.py` | 旧关系到候选证据关系的显式纯函数映射；相似/共指不升级为证据 |
 | `relations/catalog.py` / `type_def/continuity.py` | 关系与职责启动目录、接续 DTO；职责与权限角色分离 |
+| `type_def/unified_index.py` | 统一记忆索引跨层类型与策略端口：完整 Scope 的 `NodeRef`/`EdgeRef`、节点/边/向量记录（含 `session_summary`/`session_turn` 节点与 `session_turn`/`session_pair` 边）、`SessionTurnKey`、`EvidencePack`/`EvidencePackItem`、`SourceChange`/`IndexDelta`/`ApplyResult`、`Seed`/`Candidate`/`QueryContext`、`EdgeQuery`/`EdgeBatch`/`EvidenceBatch`/`WeightedGraph`、`ExpansionResult`/`ResolvedBatch` 及 Protocol；只依赖 Scope，不反向依赖存储/检索/配置 |
 | `base.py` | Plugin 基类：所有共享插件的自描述契约 |
 | `bootstrap.py` | 统一触发各插件注册（per-layer bootstrap） |
 | `errors.py` | 自定义异常（含组件能力不匹配的 `UnsupportedCapabilityError`） |

@@ -12,12 +12,14 @@ storage 层工厂按配置装配）。
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from time import perf_counter
+from typing import Any
 
 from jiuwen_memory.common._support import as_bool
 from jiuwen_memory.common.errors import (
@@ -87,6 +89,8 @@ from jiuwen_memory.retrieval.types import (
     RetrievalQuery,
     RetrievalResult,
 )
+from jiuwen_memory.retrieval.unified_index.assembly import maybe_build_unified_flow
+from jiuwen_memory.retrieval.unified_index.evidence import EvidencePacker
 from jiuwen_memory.storage.domain_store import DomainStore
 from jiuwen_memory.storage.store_manager import StoreManagerProducer, resolve_name
 
@@ -178,6 +182,7 @@ class PipelineRetriever(StagedRetriever):
         # Top-K 后置内容打包（retrieval F15）：总开关默认关；开启时须注入 ContentPacker。
         content_pack_enabled: bool = False,
         content_packer: ContentPacker | None = None,
+        unified_flow: Any | None = None,
     ) -> None:
         self._parser = parser
         self._fuser = fuser
@@ -238,6 +243,7 @@ class PipelineRetriever(StagedRetriever):
             raise ValidationError("content_pack_enabled=true 但未注入 content_packer")
         self._content_pack_enabled = bool(content_pack_enabled)
         self._content_packer = content_packer
+        self._unified_flow = unified_flow
 
     @property
     def content_pack_enabled(self) -> bool:
@@ -323,8 +329,11 @@ class PipelineRetriever(StagedRetriever):
             if query.defer_expansion:
                 if state.result is None:
                     raise RuntimeError("expand must produce a result")
+                self._attach_evidence_pack(state, state.result)
                 return state.result
-        return self.finalize(state)
+        result = self.finalize(state)
+        self._attach_evidence_pack(state, result)
+        return result
 
     def validate(self, state: RetrieveState) -> None:
         query = state.query
@@ -510,6 +519,9 @@ class PipelineRetriever(StagedRetriever):
                 scope, parsed, channels=enabled, recall_limit=recall_k
             )
             materialized = _materialize_recalled(self._domain, scope, recalled, parsed)
+            self._add_unified_candidates(
+                scope, parsed, materialized, record_step
+            )
             fused = self._fuser.fuse(
                 parsed, [batch.candidates for batch in materialized.batches]
             )
@@ -519,6 +531,9 @@ class PipelineRetriever(StagedRetriever):
                 scope, parsed, channels=enabled, recall_limit=recall_k
             )
             materialized = _filter_materialized(materialized, parsed)
+            self._add_unified_candidates(
+                scope, parsed, materialized, record_step
+            )
             fused = self._fuser.fuse(
                 parsed, [batch.candidates for batch in materialized.batches]
             )
@@ -535,6 +550,7 @@ class PipelineRetriever(StagedRetriever):
             fused = [
                 candidate for candidate in ranked.candidates if _passes_recheck(candidate, parsed)
             ]
+            self._append_unified_candidates(scope, parsed, fused, record_step)
             errors = ranked.errors
 
         for error in errors:
@@ -587,6 +603,72 @@ class PipelineRetriever(StagedRetriever):
         }, level=TraceLevel.DEBUG)
         state.candidates, state.errors = fused, list(errors)
         state.property_recall = parallel_recall
+
+    def _attach_evidence_pack(self, state: RetrieveState, result: RetrievalResult) -> None:
+        flow = self._unified_flow
+        if flow is None or not getattr(flow.config, "evidence_ordered_pack", False):
+            return
+        parsed = state.parsed
+        extension = (getattr(parsed, "extensions", {}) or {}).get("unified_snapshot_version", "")
+        packer = EvidencePacker(flow.config)
+        result.evidence_pack = packer.build(
+            state.scope,
+            state.query,
+            list(state.final),
+            readback=lambda scope, ids: self._domain.get_for_recall(scope, ids),
+            snapshot_version=str(extension),
+        )
+
+    def _add_unified_candidates(
+        self, scope: Scope, parsed: ParsedQuery, materialized: RecallResult, record_step
+    ) -> None:
+        if self._unified_flow is None:
+            return
+        base = [candidate for batch in materialized.batches for candidate in batch.candidates]
+        t0 = perf_counter()
+        try:
+            outcome = self._unified_flow.expand(scope, parsed, base)
+        except Exception as exc:  # noqa: BLE001 - fallback keeps authorized base results
+            record_step(
+                "unified_expand", (perf_counter() - t0) * 1000.0, 0, RecallChannel.GRAPH,
+                detail={"actual_mode": "fallback", "fallback_reason": type(exc).__name__},
+            )
+            return
+        record_step(
+            "unified_expand", (perf_counter() - t0) * 1000.0,
+            len(outcome.candidates), RecallChannel.GRAPH,
+            detail=_unified_detail(outcome.diagnostics),
+        )
+        if outcome.candidates:
+            materialized.batches.append(
+                RecallBatch(RecallChannel.GRAPH, "unified", outcome.candidates)
+            )
+
+    def _append_unified_candidates(
+        self, scope: Scope, parsed: ParsedQuery, fused: list, record_step
+    ) -> None:
+        if self._unified_flow is None:
+            return
+        t0 = perf_counter()
+        try:
+            outcome = self._unified_flow.expand(scope, parsed, list(fused))
+        except Exception as exc:  # noqa: BLE001
+            record_step(
+                "unified_expand", (perf_counter() - t0) * 1000.0, 0, RecallChannel.GRAPH,
+                detail={"actual_mode": "fallback", "fallback_reason": type(exc).__name__},
+            )
+            return
+        record_step(
+            "unified_expand", (perf_counter() - t0) * 1000.0,
+            len(outcome.candidates), RecallChannel.GRAPH,
+            detail=_unified_detail(outcome.diagnostics),
+        )
+        seen = {candidate.unit_id for candidate in fused}
+        for candidate in outcome.candidates:
+            if candidate.unit_id in seen:
+                continue
+            seen.add(candidate.unit_id)
+            fused.append(candidate)
 
     def rerank(self, state: RetrieveState) -> None:
         query = state.query
@@ -1137,6 +1219,7 @@ def _build(config):
             if (content_pack_enabled or has_packer_cfg)
             else None
         ),
+        unified_flow=maybe_build_unified_flow(config, domain),
     )
     retriever.bind_expander(ExpanderProducer.build("default", {"domain_store": domain}, config.ctx))
     return retriever
@@ -1211,6 +1294,31 @@ def apply_threshold(
         "backfilled": str(backfilled),
         "out": str(len(kept)),
         "dropped": str(n_in - len(kept)),
+    }
+
+
+def _unified_detail(diagnostics: dict[str, Any]) -> dict[str, str]:
+    """Project only disclosure-safe diagnostics into the retrieval trajectory."""
+
+    def safe_json(value: Any) -> str:
+        try:
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            return "{}"
+
+    return {
+        "config_version": str(diagnostics.get("config_version", "")),
+        "generation": str(diagnostics.get("generation", "")),
+        "actual_mode": str(diagnostics.get("actual_mode", "")),
+        "status": str(diagnostics.get("status", "")),
+        "seed_total": str(diagnostics.get("seed_total", 0)),
+        "seed_channels": safe_json(diagnostics.get("seed_channels", {})),
+        "strategies": safe_json(diagnostics.get("strategies", {})),
+        "candidate_counts": safe_json(diagnostics.get("candidate_counts", {})),
+        "truncated": str(diagnostics.get("truncated", False)),
+        "fallback_reason": str(diagnostics.get("fallback_reason", "")),
+        "resolver": safe_json(diagnostics.get("resolver", {})),
+        "timeout": str(diagnostics.get("timeout", False)),
     }
 
 

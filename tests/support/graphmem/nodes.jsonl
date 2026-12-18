@@ -1,0 +1,7 @@
+{"key": "M1", "scope": {"org": "o", "space": "p", "user": "u", "agent": "bot", "session": "a"}, "kind": "memory", "id": "M1", "revision": 1, "text": "小张负责星河项目。", "sources": [], "entities": ["E2", "E1"], "valid_to": null}
+{"key": "M2", "scope": {"org": "o", "space": "p", "user": "u", "agent": "bot", "session": "b"}, "kind": "memory", "id": "M2", "revision": 1, "text": "星河项目在深圳交付。", "sources": [], "entities": ["E1"], "valid_to": null}
+{"key": "M3", "scope": {"org": "o", "space": "p", "user": "u", "agent": "bot", "session": "a"}, "kind": "memory", "id": "M3", "revision": 1, "text": "小张喜欢篮球。", "sources": [], "entities": ["E2"], "valid_to": null}
+{"key": "M4", "scope": {"org": "o", "space": "p", "user": "u", "agent": "bot", "session": "b"}, "kind": "memory", "id": "M4", "revision": 1, "text": "星河项目原计划在北京交付，计划已取消。", "sources": [], "entities": ["E1"], "valid_to": "2025-01-01T00:00:00Z"}
+{"key": "E1", "scope": {"org": "o", "space": "p", "user": "u", "agent": "bot", "session": "a"}, "kind": "entity", "id": "E1", "revision": 1, "text": "星河项目", "sources": ["M1", "M2"], "entities": [], "valid_to": null}
+{"key": "S", "scope": {"org": "o", "space": "p", "user": "u", "agent": "bot", "session": "a"}, "kind": "summary", "id": "S", "revision": 1, "text": "星河项目进展", "sources": ["M1", "M2"], "entities": [], "valid_to": null}
+{"key": "E2", "scope": {"org": "o", "space": "p", "user": "u", "agent": "bot", "session": "a"}, "kind": "entity", "id": "E2", "revision": 1, "text": "小张", "sources": ["M1", "M3"], "entities": [], "valid_to": null}
