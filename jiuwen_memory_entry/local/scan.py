@@ -888,7 +888,7 @@ def _connect_one(
     from jiuwen_memory_entry.local.install import (
         DEFAULT_CAPTURE,
         STATE_DISCONNECTED,
-        InstanceRef,
+        canonical_instance,
         connect,
         covered_instances,
     )
@@ -956,7 +956,7 @@ def _connect_one(
     else:
         options = {}
         if explicit and result.instance.get("config_root"):
-            ref = InstanceRef(result.host, **result.instance)
+            ref = canonical_instance(result.host, result.instance)
             options["expected_root"] = ref.config_root
             previous = max(
                 (i for i in installs

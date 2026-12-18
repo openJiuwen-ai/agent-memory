@@ -510,6 +510,8 @@ def test_dsh_disconnect_retained_entry_cannot_be_reconnected(home, connect, tmp_
 def test_selected_dsh_reconnect_clears_dismissed_after_success(home, monkeypatch, tmp_path):
     instance = {"config_root": str(tmp_path / "dsh"), "profile": "desktop"}
     install_id = _record(home, "dsh", instance, STATE_DISCONNECTED)
+    # Probe paths can differ from the spelling in a saved installation.
+    instance = {**instance, "config_root": str(tmp_path / "dsh" / "alias" / "..")}
     dismiss_instance(home, "dsh", instance)
     key = instance_key("dsh", instance)
     assert load_scan_grant(home).dismissed == (key,)

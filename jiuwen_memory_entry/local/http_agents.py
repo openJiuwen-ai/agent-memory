@@ -21,11 +21,11 @@ from jiuwen_memory_entry.local.install import (
     STATE_DISCONNECTED,
     STATE_INSTALLING,
     ConnectResult,
-    InstanceRef,
     _entry_record,
     _install_dir,
     _load_install,
     _update_record,
+    canonical_instance,
     complete_connect_result,
     covered_instances,
     finish_disconnect,
@@ -136,7 +136,7 @@ class HttpAgentTarget:
         ignored_before: ScanIgnoreSnapshot | None = None,
     ) -> ConnectResult:
         """Connect to this HTTP runtime while the scanner holds the instance lock."""
-        ref = InstanceRef(result.host, **result.instance)
+        ref = canonical_instance(result.host, result.instance)
         if not host_directory_matches(ref):
             return ConnectResult("", "unavailable", issue="target_changed")
         return self._connect_locked(
