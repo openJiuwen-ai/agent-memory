@@ -6,7 +6,7 @@ from collections.abc import Mapping
 
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
 from jiuwen_memory.common.security.request_context import new_request_context
-from jiuwen_memory.common.security.types import RequestSecurityContext, Surface
+from jiuwen_memory.common.security.types import RequestSecurityContext, Role, Surface
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.collective_members import Dimension, Member
 
@@ -29,6 +29,34 @@ def normalize_collective_coordinates(raw: Mapping[str, str]) -> dict[str, str]:
     return {kind: value.strip() for kind, value in raw.items() if value.strip()}
 
 
+def tenant_collective_host(security: RequestSecurityContext) -> bool:
+    """Recognize a server-attested tenant host, never a client principal header."""
+    auth = security.auth
+    return (
+        security.surface is Surface.HTTP and auth.role is Role.USER
+        and not auth.delegation_id and bool(auth.actor.user)
+        and security.attributes.get("collective.tenant") == auth.actor.user
+        and security.has_valid_origin()
+    )
+
+
+def check_tenant_coordinates(actor: Scope, coordinates: Mapping[str, str]) -> None:
+    """The dimension key includes org and space but has no user axis."""
+    prefix = f"ee_{actor.user}_"
+    if not coordinates or any(
+        kind not in ("project", "team") or not key.startswith(prefix) or key == prefix
+        for kind, key in coordinates.items()
+    ):
+        raise PermissionDeniedError("collective dimension outside tenant")
+
+
+def _trusted_host(security: RequestSecurityContext) -> bool:
+    return security.has_valid_origin() and (
+        security.surface is Surface.INTERNAL or security.auth.auth_method == "trusted"
+        or tenant_collective_host(security)
+    )
+
+
 def bind_collective_context(
     security: RequestSecurityContext,
     coordinates: Mapping[str, str],
@@ -36,16 +64,18 @@ def bind_collective_context(
     agent_profile: bool = False,
 ) -> RequestSecurityContext:
     """Attach host-confirmed dimensions to an already authenticated request."""
-    trusted = security.surface is Surface.INTERNAL or security.auth.auth_method == "trusted"
-    if not security.has_valid_origin() or not trusted:
+    if not _trusted_host(security):
         raise PermissionDeniedError("collective context requires a trusted host")
+    coordinates = normalize_collective_coordinates(coordinates)
+    if tenant_collective_host(security):
+        check_tenant_coordinates(security.auth.actor, coordinates)
     return new_request_context(
         security.auth,
         surface=security.surface,
         peer=security.peer,
         attributes={
             **security.attributes,
-            _ATTR: json.dumps(normalize_collective_coordinates(coordinates)),
+            _ATTR: json.dumps(coordinates),
             _AGENT_PROFILE_ATTR: "true" if agent_profile else "false",
         },
         request_id=security.request_id,
@@ -73,9 +103,7 @@ def collective_coordinates(security: RequestSecurityContext) -> dict[str, str] |
     value = security.attributes.get(_ATTR)
     if value is None:
         return None
-    if not security.has_valid_origin() or (
-        security.surface is not Surface.INTERNAL and security.auth.auth_method != "trusted"
-    ):
+    if not _trusted_host(security):
         raise PermissionDeniedError("collective context requires a trusted host")
     return normalize_collective_coordinates(json.loads(value))
 

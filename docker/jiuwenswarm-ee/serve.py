@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import socketserver
 import sys
 import threading
@@ -12,12 +13,14 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from jiuwen_memory.api import Scope
+from jiuwen_memory.api import Scope, Surface, new_request_context
+from jiuwen_memory.api.collective import COLLECTIVE_MANAGEMENT_OPERATIONS
+from jiuwen_memory.common.errors import PermissionDeniedError
 from jiuwen_memory.common.security.authentication.authentication_impl.memory_key_store import (
     InMemoryKeyStore,
 )
 from jiuwen_memory.common.security.authentication.key_store import fingerprint
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.types import RequestSecurityContext, Role
 from jiuwen_memory_entry.http_server.__main__ import OFFLINE, HttpServer, load_config, load_layer
 
 ROOT = Path("/run/memory-keys")
@@ -91,11 +94,55 @@ class Issuer(socketserver.UnixStreamServer):
         logging.error("Could not provision an AgentServer tenant credential")
 
 
+def tenant_host_context(security: RequestSecurityContext) -> RequestSecurityContext:
+    """Attest a local issuer registration after the HTTP authenticator verifies the key."""
+    auth = security.auth
+    actor = auth.actor
+    if not security.has_valid_origin() or security.surface is not Surface.HTTP:
+        raise PermissionDeniedError("authenticated HTTP request required")
+    if auth.auth_method != "api_key" or not auth.credential_status_required or not auth.credential_id:
+        raise PermissionDeniedError("registered API key required")
+    if auth.role is not Role.USER or auth.delegation_id:
+        raise PermissionDeniedError("direct tenant user required")
+    if not re.fullmatch("[0-9a-f]{32}", actor.user) or actor != Scope(org=actor.org, user=actor.user):
+        raise PermissionDeniedError("EE tenant identity required")
+    try:
+        entry = REGISTRY / f"{actor.user}.json"
+        registered = json.loads(entry.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PermissionDeniedError("EE tenant registration unavailable") from exc
+    if registered != [actor.org, auth.credential_id]:
+        raise PermissionDeniedError("EE tenant registration mismatch")
+    return new_request_context(
+        auth, surface=security.surface, peer=security.peer, request_id=security.request_id,
+        attributes={**security.attributes, "collective.tenant": actor.user},
+    )
+
+
+class EnterpriseHttpServer(HttpServer):
+    """Bind Team requests to the provisioned USER without impersonating an admin."""
+
+    def supports_collective_documents(self) -> bool:
+        return self.authenticator.mode() == "api_key" and getattr(self.api, "_document_mode", False)
+
+    def bind_request_collective(self, security, credentials, coordinates, verb, payload):
+        if verb in COLLECTIVE_MANAGEMENT_OPERATIONS:
+            raise PermissionDeniedError("membership requests cannot bind document coordinates")
+        return super().bind_request_collective(
+            tenant_host_context(security), credentials, coordinates, verb, payload,
+        )
+
+    def invoke_memory_request(self, verb, payload, security, *, headers=None):
+        if verb in COLLECTIVE_MANAGEMENT_OPERATIONS:
+            security = tenant_host_context(security)
+        return super().invoke_memory_request(verb, payload, security, headers=headers)
+
+
 def main(config_path: str) -> None:
     """Bind the local issuer to the actual HTTP authenticator's registry."""
     os.umask(0o077)
     config = load_config([OFFLINE, load_layer(config_path)])
-    server = HttpServer.build(replace(config, config_paths=(config_path,)))
+    server = EnterpriseHttpServer.build(replace(config, config_paths=(config_path,)))
     auth = server.authenticator
     if auth.mode() != "api_key" or not isinstance(auth.key_store, InMemoryKeyStore):
         raise ValueError("EE tenant keys require API key authentication with the memory store")
