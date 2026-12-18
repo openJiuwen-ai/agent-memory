@@ -43,6 +43,22 @@ class DictLocator:
         return ShardLocation(found=found, unlocated=frozenset(set(unit_ids) - set(found)))
 
 
+class MovingDictLocator(DictLocator):
+    """在固定映射上额外标记 moving id 的定位桩。"""
+
+    def __init__(self, mapping: dict[str, str], moving: set[str]) -> None:
+        super().__init__(mapping)
+        self.moving = frozenset(moving)
+
+    def locate(self, scope: Scope, unit_ids: list[str]) -> ShardLocation:
+        base = super().locate(scope, unit_ids)
+        return ShardLocation(
+            found=base.found,
+            unlocated=base.unlocated,
+            moving=frozenset(uid for uid in unit_ids if uid in self.moving),
+        )
+
+
 def resolver() -> RuleBasedShardResolver:
     return RuleBasedShardResolver(
         shards=list(SHARDS), default_shard="main", rules=[]
@@ -434,6 +450,39 @@ class TestSplitEntity:
         )
 
     @staticmethod
+    def test_link_excludes_moving_history_without_failing() -> None:
+        """P2：历史 id 处于 moving 时只影响模板，不得让整条 LINK 失败。"""
+        stores = {name: InMemoryEntityStore() for name in SHARDS}
+        routed = ShardRoutedEntityStore(
+            resolver=resolver(),
+            locator=MovingDictLocator(
+                {"u1": "profile", "u1b": "profile", "u2": "profile"}, {"u2"}
+            ),
+            mode="split",
+            stores=stores,
+        )
+        routed.ensure_index()
+
+        result = routed.execute_operations(
+            SCOPE,
+            [
+                EntityOperation(
+                    type=EntityOpType.LINK,
+                    record_id="e1",
+                    link_memory_ids=("u1b",),
+                    record=record("e1", ("u1", "u2")),
+                )
+            ],
+        )
+
+        assert result.successful_ids == ["e1"], result
+        assert not result.failed_ids, result
+        docs = stores["profile"].find_by_entity_text_hash(
+            SCOPE, (hash_entity_text("alice"),), filters=FILTERS
+        )
+        assert set(docs[0].linked_memory_ids) == {"u1", "u1b"}
+
+    @staticmethod
     def test_unlink_without_placement_fans_out() -> None:
         """TC-S4-9：记忆无归属时 UNLINK 仍幂等完成。"""
         routed, stores = split_store()
@@ -647,8 +696,102 @@ class _RecordingEntityStore(InMemoryEntityStore):
         )
 
 
+class _CapturingEntityStore(InMemoryEntityStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.operations: list[EntityOperation] = []
+
+    def execute_operations(self, scope, operations):
+        self.operations.extend(operations)
+        return super().execute_operations(scope, operations)
+
+
+class TestSharedMovingHistory:
+    """shared 普通 LINK 也要与 split 对齐：历史 moving 不阻塞新关联。"""
+
+    @staticmethod
+    def test_shared_link_excludes_moving_history_without_failing() -> None:
+        """F-1：历史 id 处于 moving 时，shared LINK 仍要落新关联且不报失败。"""
+        inner = _CapturingEntityStore()
+        locator = MovingDictLocator(
+            {"u1": "profile", "u1b": "profile", "u2": "working"}, set()
+        )
+        routed = ShardRoutedEntityStore(
+            resolver=resolver(),
+            locator=locator,
+            mode="shared",
+            inner=inner,
+        )
+        routed.ensure_index()
+        routed.execute_operations(
+            SCOPE,
+            [op(EntityOpType.INSERT, record=record("e1", ("u1", "u2")))],
+        )
+        inner.operations.clear()
+        # 建好历史关联后再让 u2 进入搬迁窗口。
+        locator.moving = frozenset({"u2"})
+
+        result = routed.execute_operations(
+            SCOPE,
+            [
+                EntityOperation(
+                    type=EntityOpType.LINK,
+                    record_id="e1",
+                    link_memory_ids=("u1b",),
+                    record=record("e1", ("u1", "u2")),
+                )
+            ],
+        )
+
+        assert result.successful_ids == ["e1"], result
+        assert not result.failed_ids, result
+        (link_op,) = inner.operations
+        assert link_op.record is not None
+        assert link_op.record.linked_memory_ids == ("u1", "u1b")
+        assert link_op.memory_shards == {"u1": "profile", "u1b": "profile"}
+        assert [item.id for item in inner.find_by_linked_memory_id(
+            SCOPE, "u1b", filters=FILTERS
+        )] == ["e1"]
+        found = routed.find_by_entity_text_hash(
+            SCOPE, (hash_entity_text("alice"),), filters=FILTERS
+        )
+        assert set(found[0].linked_memory_ids) == {"u1", "u2", "u1b"}
+
+
 class TestEntityRelocationCompleteness:
     """D16 修复：搬迁必须请求完整枚举，不能把限量查询当成完整集合。"""
+
+    @staticmethod
+    def test_relocation_template_carries_history_shard_mapping() -> None:
+        """P2：搬迁 LINK 的 upsert 模板要带历史关联的分片，不能只给搬迁 id。"""
+        inner = _CapturingEntityStore()
+        routed = ShardRoutedEntityStore(
+            resolver=resolver(),
+            locator=DictLocator({"u1": "profile", "u2": "main"}),
+            mode="shared",
+            inner=inner,
+        )
+        routed.ensure_index()
+        routed.execute_operations(
+            SCOPE,
+            [op(EntityOpType.INSERT, record=record("e1", ("u1", "u2")))],
+        )
+        inner.operations.clear()
+
+        routed.relocate_unit(SCOPE, "u1", "profile", "working")
+
+        (link_op,) = inner.operations
+        assert link_op.record is not None
+        assert link_op.record.linked_memory_ids == ("u1", "u2")
+        assert link_op.memory_shards == {"u1": "working", "u2": "main"}
+
+        # 文档缺失时按模板重建：合法的 InMemory inner 也要消费模板历史。
+        rebuilt = InMemoryEntityStore()
+        rebuilt.execute_operations(SCOPE, [link_op])
+        docs = rebuilt.find_by_entity_text_hash(
+            SCOPE, (hash_entity_text("alice"),), filters=FILTERS
+        )
+        assert docs[0].linked_memory_ids == ("u1", "u2")
 
     @staticmethod
     def test_relocation_requests_complete_enumeration() -> None:
