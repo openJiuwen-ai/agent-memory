@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from jiuwen_memory.common.bootstrap import register_plugins
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.llm.base import LlmProducer
+from jiuwen_memory.common.llm.headers import same_gateway
 from jiuwen_memory.config.context import AssemblyContext, ComponentConfig
 from jiuwen_memory.config.keys import resolve_instance_namespace
 
@@ -124,8 +125,15 @@ class ManagedFields:
     def keys(self) -> frozenset[str]:
         return frozenset(self.fields)
 
-    def readonly_reason(self, key: str) -> str:
+    def readonly_reason(self, key: str, proposed: Any = None) -> str:
         field = self.fields.get(key)
+        if field and field.parameter == "llm_base_url":
+            spec = self._context.lookup("llm", field.instance)
+            if spec.params.get("llm_headers_env"):
+                # Portal 只读；宿主必须提交完整端点，同址重新声明不算换址。
+                bound = spec.params.get("llm_base_url", self._context.globals.get("llm_base_url"))
+                if not isinstance(proposed, str) or not same_gateway(proposed, bound):
+                    return "附加请求头已绑定到启动地址，请在宿主配置中修改"
         if (
             field
             and field.instance in self._shared_names
@@ -138,8 +146,8 @@ class ManagedFields:
         """校验整个候选覆盖，调用方应在事务前调用并另外执行身份与宿主策略检查。"""
         if set(values) - self.keys:
             raise ValidationError("configuration contains an unsupported field")
-        if any(self.readonly_reason(key) for key in values):
-            raise ValidationError("configuration contains a shared LLM namespace field")
+        if any(self.readonly_reason(key, value) for key, value in values.items()):
+            raise ValidationError("configuration contains a read-only LLM field")
         targets = dict(self._targets)
         for key, value in values.items():
             field = self.fields.get(key)

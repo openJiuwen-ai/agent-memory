@@ -5,8 +5,8 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-16 |
-| 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
+| 最近一次修订日期 | 2026-12-18 |
+| 关联特性文档 | Anthropic 配置见 `docs/features/common/F13-anthropic-messages.md`；网关请求头见 `docs/features/common/F14-llm-request-headers.md`；`docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
 
@@ -144,6 +144,10 @@ HTTP 只在安全配置声明固定个人身份，或宿主显式启用配置管
 - OpenAI 和 DashScope 的静态参数 `llm_context_window` 为可选正整数，表示输入与输出合计的上下文窗口。长期摘要优先使用模型窗口，缺失时取摘要组件 `params.context_window`（默认 32768）。长期摘要输出预留取模型上限（缺失时 4096）、16384 和窗口一半的最小值。降低上限时同步限制该次请求的 max_tokens，不修改共享模型配置。
 - DashScope 的 enable_thinking。
 
+实例设置 `params.llm_headers_env` 时，Portal 对该实例的 `llm_base_url` 只读。
+保存模型时，即使需要补齐继承的连接字段，也不把该地址写入用户覆盖。
+宿主更新默认模型或指定请求级模型时，可提交同一网关的完整连接，不能更换网关地址。
+OpenAI 和 DashScope 比较地址时允许 SDK 补齐的末尾斜杠，路径前缀必须一致。
 字段键使用 llm.<name>.target 或 llm.<name>.params.<parameter>。保留实例的配置命名
 空间规则；多个实例共用名称、地址、Key 的命名空间时，不允许按单实例修改共享字段。
 模型地址须遵守已有 TLS 约束，并通过宿主提供的地址策略。拒绝未知键和非法值。
@@ -449,9 +453,14 @@ ConfigSource
 
 说明：
 
+- OpenAI、DashScope、Anthropic 的 `params.llm_headers_env` 指定保存附加请求头的环境变量名，
+  不从 globals 继承。装配时解析为 JSON 字符串键值对象，拒绝重复或保留字段。
+  Anthropic 支持仅由这些头鉴权，此时实例可用 `llm_api_key: ""` 覆盖全局 Key，
+  装配时拒绝静态凭据冲突，晚绑定注入新 Key 时再检查，互斥规则见 [S07](S07-common.md)。
+  非空头绑定到装配地址，轮换附加凭据或更换端点需重新装配。未设置时保持原行为。
 - 具名 LLM 的端点键由实例身份决定：`llm.default` → `llm.model` / `llm.api_key` /
   `llm.base_url`；`llm.<name>` → `llm.<name>.model` / `llm.<name>.api_key` /
-  `llm.<name>.base_url`。OpenAI 与 DashScope builder 在未显式配置 `config_namespace` 时
+  `llm.<name>.base_url`。OpenAI、DashScope 与 Anthropic builder 在未显式配置 `config_namespace` 时
   按实例名推导该命名空间；匿名内联实例仍使用 `llm.*`。显式 `config_namespace` 只可写在
   实例 `params` 中，必须是非空字符串，不从 `globals` 回退；投影与该实例的读取都使用这个
   有效命名空间，空白或非字符串在装配期失败。不得把它当作非 default 实例正常工作的前置条件。
@@ -464,7 +473,7 @@ ConfigSource
   `clustered` 和 `llm`。内置实现的 `params.llm` 引用具名 LLM，缺省为 `default`。
 - 文档画像通过 `globals.memory_consolidation.llm` 选择具名 LLM 或内联组件，缺省引用 `llm.default`。
 - 对某实现无意义的 key（如 hashing 的 `api_key`）消费方必须忽略，不得当作错误。
-- **消费约定**：OpenAI 兼容 Embedder/LLM、API Reranker 须在每次业务调用路径解析 `model`/`api_key`/`base_url`；连接型 Store 须在取客户端路径解析连接类 key；凭证或连接串变化时重建客户端。
+- **消费约定**：OpenAI 兼容 Embedder/LLM、Anthropic LLM、API Reranker 须在每次业务调用路径解析 `model`/`api_key`/`base_url`；连接型 Store 须在取客户端路径解析连接类 key；凭证或连接串变化时重建客户端。
 - PolicyManager 键（`scope.require_space`、lifecycle 目标等）**不是** ConfigSource key。
 
 ### 同实例晚绑定（优先）与多实例切换（次选）

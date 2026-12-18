@@ -24,6 +24,7 @@ from jiuwen_memory.common._support import (
     DEFAULT_OUTBOUND_TIMEOUT_SECONDS,
     OUTBOUND_CONNECT_TIMEOUT_SECONDS,
     outbound_verify,
+    parse_llm_https_url,
     read_outbound_call_policy,
     read_outbound_ssl,
     require_ca_file,
@@ -31,8 +32,14 @@ from jiuwen_memory.common._support import (
 )
 from jiuwen_memory.common.base import PluginType
 from jiuwen_memory.common.egress import declare
-from jiuwen_memory.common.errors import HealthCheckError, LLMServiceError, LLMTimeoutError
+from jiuwen_memory.common.errors import (
+    HealthCheckError,
+    LLMServiceError,
+    LLMTimeoutError,
+    ValidationError,
+)
 from jiuwen_memory.common.llm.base import LlmProducer, chat_usage
+from jiuwen_memory.common.llm.headers import read_llm_headers, same_gateway
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import ChatMessage
 
@@ -75,11 +82,15 @@ class OpenAILLM(LLM):
         config_source: ConfigSource | None = None,
         config_namespace: str = "llm",
         context_window: int | None = None,
+        _default_headers: dict[str, str] | None = None,
     ) -> None:
         if context_window is not None and (type(context_window) is not int or context_window <= 0):
             raise ValueError("llm_context_window must be a positive integer")
         self.context_window = context_window
         self._fallback_model = model_name
+        if _default_headers:
+            parse_llm_https_url(base_url)
+        self._default_headers = _default_headers
         self._default_temperature = default_temperature
         self._default_max_tokens = default_max_tokens
         self._fallback_api_key = api_key
@@ -121,12 +132,17 @@ class OpenAILLM(LLM):
                 }
                 if ep.base_url:
                     client_kwargs["base_url"] = ep.base_url
+                http_options = {}
+                if self._default_headers:
+                    if not same_gateway(ep.base_url, self._fallback_base_url):
+                        raise ValidationError("Reconfigure LLM headers before changing the gateway")
+                    client_kwargs["default_headers"] = self._default_headers
+                    # 跟随重定向时 HTTP 客户端不会自动剥离自定义凭据。
+                    http_options["follow_redirects"] = False
                 if self._ssl_verify:
-                    # 使用 SDK 提供的默认客户端，在注入信任锚的同时保留其
-                    # 连接池和重定向等默认参数；等待策略由客户端参数显式管理。
-                    client_kwargs["http_client"] = openai.DefaultHttpxClient(
-                        verify=outbound_verify(self._ssl_ca_cert)
-                    )
+                    http_options["verify"] = outbound_verify(self._ssl_ca_cert)
+                if http_options:
+                    client_kwargs["http_client"] = openai.DefaultHttpxClient(**http_options)
                 self._client = openai.OpenAI(**client_kwargs)
                 self._client_fingerprint = fingerprint
             return self._client
@@ -153,6 +169,8 @@ class OpenAILLM(LLM):
             create_kwargs.update(self._provider_request_options())
             self.client.chat.completions.create(**create_kwargs)
         except Exception as exc:
+            if self._default_headers:
+                raise HealthCheckError("LLM health check failed") from exc
             raise HealthCheckError(f"LLM health check failed: {exc}") from exc
 
     def chat(self, messages: list[ChatMessage], **options: object) -> str:
@@ -317,6 +335,7 @@ def _build(config):
         ssl_ca_cert=ssl.ca_cert,
         config_source=frozen,
         config_namespace=config_namespace,
+        _default_headers=read_llm_headers(config),
     )
 
 # F17 D9: data-destination declaration (registered when this module loads).
