@@ -6,10 +6,12 @@ from datetime import UTC, datetime
 
 from jiuwen_memory.api.collective import (
     COLLECTIVE_MANAGER_ID,
+    check_tenant_coordinates,
     collective_coordinates,
     collective_profile_scope,
     dimensions_of,
     select_collective_coordinates,
+    tenant_collective_host,
 )
 from jiuwen_memory.common.errors import (
     PermissionDeniedError,
@@ -341,6 +343,8 @@ class CollectiveOpsMixin:
         self._require_trusted_context(security, _TrustedRequestTarget(action, operation, scope))
         actor = security.auth.actor
         scope_error = "collective memory requires the authenticated subject's scope"
+        if tenant_collective_host(security) and (scope.space != actor.space or not scope.agent):
+            raise PermissionDeniedError(scope_error)
         if scope.org != actor.org or actor.space not in ("", scope.space) or scope.session:
             raise PermissionDeniedError(scope_error)
         identity_mismatch = (actor.user and scope.user != actor.user) or (
@@ -424,6 +428,8 @@ class CollectiveOpsMixin:
         operation: str,
         operator_scope: Scope | None = None,
         *,
+        members: Sequence[Member] = (),
+        targets: Sequence[Scope] = (),
         initialize: bool = False,
         read_only: bool = False,
     ) -> Scope | None:
@@ -433,6 +439,21 @@ class CollectiveOpsMixin:
         )
         actor = security.auth.actor
         auth = security.auth
+        if tenant_collective_host(security):
+            check_tenant_coordinates(actor, {dimension.kind: dimension.id})
+            subjects = [m.scope for m in members] + list(targets)
+            valid_dimension = (dimension.org, dimension.space) == (actor.org, actor.space)
+            ordinary = all(m.role == "member" and m.status == "active" for m in members)
+            own_agents = all(
+                (s.org, s.space, s.user) == (actor.org, actor.space, actor.user)
+                and s.agent and not s.session for s in subjects
+            )
+            if operator_scope is not None or not valid_dimension or not (ordinary and own_agents):
+                self._log(actor, operation, dimension.id, target_scope=target, decision="deny")
+                raise PermissionDeniedError(operation)
+            action = Action.READ if read_only else Action.WRITE
+            self._authorize(security, actor, action, operation, require_space=False)
+            return None
         admin = not auth.delegation_id and (
             auth.role is Role.ROOT or (auth.role is Role.ADMIN and actor.org == dimension.org)
         )
@@ -476,9 +497,13 @@ class CollectiveOpsMixin:
         operator_scope: Scope | None = None,
     ) -> tuple[Member, ...]:
         operation = "init_collective_dimension"
-        self._collective_operator(dimension, security, operation, operator_scope, initialize=True)
+        self._collective_operator(
+            dimension, security, operation, operator_scope, initialize=True, members=members,
+        )
         self._ensure_audit_integrity_healthy()
-        host_managed = security.auth.actor.user == COLLECTIVE_MANAGER_ID
+        host_managed = (
+            security.auth.actor.user == COLLECTIVE_MANAGER_ID or tenant_collective_host(security)
+        )
         enrolled = self._member_store().initialize(dimension, members, host_managed=host_managed)
         self._log(security.auth.actor, operation, dimension.id)
         return enrolled
@@ -492,7 +517,9 @@ class CollectiveOpsMixin:
         operator_scope: Scope | None = None,
     ) -> tuple[Member, ...]:
         operation = "add_collective_members"
-        operator = self._collective_operator(dimension, security, operation, operator_scope)
+        operator = self._collective_operator(
+            dimension, security, operation, operator_scope, members=members,
+        )
         self._ensure_audit_integrity_healthy()
         enrolled = self._member_store().upsert(dimension, members, operator=operator)
         self._log(security.auth.actor, operation, dimension.id)
@@ -509,7 +536,9 @@ class CollectiveOpsMixin:
         operation = "remove_collective_members"
         if dimension is None:
             return self._retire_collective_subjects(targets, security, operator_scope)
-        operator = self._collective_operator(dimension, security, operation, operator_scope)
+        operator = self._collective_operator(
+            dimension, security, operation, operator_scope, targets=targets,
+        )
         self._ensure_audit_integrity_healthy()
         removed = self._member_store().depart(dimension, targets, operator=operator)
         self._log(security.auth.actor, operation, dimension.id)

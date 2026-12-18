@@ -349,6 +349,14 @@ class HttpServer(Server):
         except RuntimeError as exc:
             raise DreamingRestoreError(str(exc)) from exc
 
+    def supports_collective_documents(self) -> bool:
+        """Advertise only transports that can authenticate a collective host."""
+        return (
+            self.authenticator is not None
+            and self.authenticator.mode() == "trusted"
+            and getattr(self.api, "_document_mode", False)
+        )
+
     def bind_request_collective(self, security, credentials, coordinates, verb, payload):
         from jiuwen_memory.api import bind_collective_context
 
@@ -572,12 +580,7 @@ class HttpServer(Server):
                         self.send_api_error("NotFound", request_id=request_id)
                 elif self.path.rstrip("/") == "/healthz":
                     body = {"status": "ok", "profile": srv.config.profile}
-                    authenticator = srv.authenticator
-                    if (
-                        authenticator is not None
-                        and authenticator.mode() == "trusted"
-                        and getattr(srv.api, "_document_mode", False)
-                    ):
+                    if srv.supports_collective_documents():
                         body["collective_document"] = True
                     self.send(200, body, request_id=request_id)
                 else:

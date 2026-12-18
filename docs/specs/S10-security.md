@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -469,6 +469,17 @@ samples 的每项为上述 Proof 字段；返回体不含事件正文、密钥�
 ## 受信宿主恢复已签发的普通用户密钥
 
 `InMemoryKeyStore.restore_user_key(actor, api_key)` 仅供受信宿主在启动时恢复已核对的本地用户凭据。它校验单一组织内的用户身份和密钥格式，复用签发时的 Argon2id 注册路径，固定角色为 USER。重复指纹（含已撤销记录）、角色冲突、agent 身份或包含资源维度的身份均拒绝。该方法不对远程调用开放，不修改 `PrincipalKeyStore` 抽象契约。
+
+## 企业版 HTTP 集体记忆
+
+仅企业版入口可在 HTTP API Key 认证通过后，对照本机签发登记中的组织、租户和凭据指纹，
+为未委托的 USER 请求添加受保护的租户标记。请求头声明的管理身份不授予权限。
+标记仅适用于当前请求，原主体、凭据撤销检查、来源和请求 ID 均保留。
+
+团队和项目维度限于本组织、空空间和 `ee_<tenant_key>_` 前缀下的非空标识。
+允许初始化、列举和增删本租户内的普通 Agent 成员，禁止指定操作人、创建管理员、
+按租户批量退组或使用会话身份。集体文档读写沿用成员校验与坐标子集限制。
+通用 HTTP 入口的 API Key 不获得上述宿主权限。
 
 ## Trusted 主体公开初始化
 
