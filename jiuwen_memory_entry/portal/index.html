@@ -1105,7 +1105,14 @@ const messages = {
   agentImportNoProjects: ["没有匹配的项目", "No matching projects"],
   agentImportChooseSource: ["请选择用户记忆或至少一个项目。", "Select user memories or at least one project."],
   agentImportSharedTarget: [(org, space) => `目标共享空间：${org} / ${space}`, (org, space) => `Shared destination: ${org} / ${space}`],
-  agentImportSharedReaders: [names => `当前可读成员：${names}`, names => `Current readers: ${names}`],
+  agentImportSharedReaders: [
+    (...names) => `当前可读成员：${names.join('、')}`,
+    (...names) => `Current readers: ${names.join(', ')}`,
+  ],
+  agentImportReaderInstances: [
+    (name, count) => `${name}（${count} 个实例）`,
+    (name, count) => `${name} (${count} instances)`,
+  ],
   agentImportSharedNoReaders: ["当前可读成员：暂无已登记成员", "Current readers: no registered members"],
   agentImportEgress: [destinations => "导入时可能将数据发送到：" + destinations, destinations => "Import may send data to: " + destinations],
   agentImportTruncated: [n => `有 ${n} 处来源内容因读取限制未导入。`, n => `${n} source locations hit read limits and were omitted.`],
@@ -2644,13 +2651,17 @@ function agentFailure(host, issue) {
   return msg(agentFailureKey(issue), host);
 }
 
+const agentBrands = {
+  codex:'Codex', dsh:'DSH', hermes:'Hermes', workbuddy:'WorkBuddy', jiuwenswarm:'WorkSwarm',
+};
+
 function agentName(client) {
   const {host, variant} = client;
-  if (host === 'codex') return 'Codex';
+  if (host === 'codex') return agentBrands.codex;
   if (host === 'dsh' && variant === 'desktop') return msg('agentDesktop');
   if (host === 'dsh' && variant === 'web') return msg('agentWeb');
   if (host === 'workbuddy' && variant === 'community') return msg('agentCommunity');
-  const brand = {dsh:'DSH', hermes:'Hermes', workbuddy:'WorkBuddy'}[host] || host;
+  const brand = Object.hasOwn(agentBrands, host) ? agentBrands[host] : host;
   return variant && variant !== 'default' ? brand + ' · ' + variant : brand;
 }
 
@@ -3062,18 +3073,38 @@ function showImportEgress(egress) {
     ? msg('agentImportEgress', services.join(', ')) : '');
 }
 
+function agentImportReaderNames(readers) {
+  const entries = [];
+  const installations = new Map();
+  for (const row of readers) {
+    const scope = row.scope || {};
+    const identity = scope.user || scope.agent || scope.org;
+    if (!identity) continue;
+    const host = (scope.user || scope.agent)?.match(/^(.+)-[0-9a-f]{16}$/)?.[1];
+    if (!host || !Object.hasOwn(agentBrands, host)) {
+      entries.push({name: identity, count: 1});
+      continue;
+    }
+    if (!installations.has(host)) {
+      const entry = {name: agentName({host}), count: 0};
+      installations.set(host, entry);
+      entries.push(entry);
+    }
+    installations.get(host).count++;
+  }
+  return entries.map(({name, count}) =>
+    count > 1 ? msg('agentImportReaderInstances', name, count) : name);
+}
+
 function showAgentImportShared(data) {
   const target = data?.target;
-  const readers = data?.readers || [];
   setText($('agent-import-target'), target
     ? msg('agentImportSharedTarget', target.org, target.space) : '');
-  const names = readers.map(row => {
-    const scope = row.scope || {};
-    return scope.user || scope.agent || scope.org || '';
-  }).filter(Boolean);
+  // Display groups never replace the full reader snapshot used for confirmation.
+  const names = agentImportReaderNames(data?.readers || []);
   setText($('agent-import-readers'), target
     ? names.length
-      ? msg('agentImportSharedReaders', names.join(', '))
+      ? msg('agentImportSharedReaders', ...names)
       : msg('agentImportSharedNoReaders')
     : '');
 }
