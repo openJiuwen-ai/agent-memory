@@ -1,8 +1,10 @@
 """Native conditional KV writes, including independent SQLite connections."""
 
 import asyncio
+import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from threading import Barrier
 from types import SimpleNamespace
@@ -11,7 +13,7 @@ from unittest.mock import Mock, PropertyMock, patch
 import pytest
 
 from jiuwen_memory.common._support import scope_namespace
-from jiuwen_memory.common.errors import BackendError, ValidationError
+from jiuwen_memory.common.errors import BackendError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage._privacy_kv import PrivacyKVStore
 from jiuwen_memory.storage.kv_impl.encrypted_kv_store import EncryptedKVStore
@@ -19,6 +21,8 @@ from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 from jiuwen_memory.storage.kv_impl.postgres_kv import PostgresKVStore
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
+from jiuwen_memory.storage.security import StorageAction, StorageSecurity
+from jiuwen_memory.storage.store_manager_impl import CompositeStoreManager
 
 pytestmark = pytest.mark.unit
 SCOPE = Scope(org="o", space="s", user="u", agent="a", session="x")
@@ -78,8 +82,6 @@ def test_cas_isolates_all_scope_dimensions(backend, dimension):
 
 
 def test_expired_values_compare_as_absent_and_success_clears_ttl(backend, monkeypatch):
-    import time
-
     start = time.time()
     monkeypatch.setattr(time, "time", lambda: start)
     backend.insert(SCOPE, "key", b"old", ttl=10)
@@ -88,6 +90,26 @@ def test_expired_values_compare_as_absent_and_success_clears_ttl(backend, monkey
     assert backend.compare_and_swap(SCOPE, "key", None, b"new")
     monkeypatch.setattr(time, "time", lambda: start + 1000)
     assert backend.get(SCOPE, "key") == b"new"
+
+
+def test_sqlite_absence_check_under_get_permission_leaves_expired_row(tmp_path, monkeypatch):
+    class ReadOnly(StorageSecurity):
+        def authorize(self, access, scope, action, resource):
+            if action is not StorageAction.GET:
+                raise PermissionDeniedError("write denied")
+
+    path = tmp_path / "cas.sqlite"
+    start = time.time()
+    store = SQLiteKVStore(str(path))
+    try:
+        store.insert(SCOPE, "key", b"old", ttl=10)
+        monkeypatch.setattr(time, "time", lambda: start + 11)
+        kv = CompositeStoreManager(kv=store, security=ReadOnly()).kv()
+        assert kv.compare_and_swap(SCOPE, "key", None, None)
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute("SELECT value FROM kv WHERE key='key'").fetchone() == (b"old",)
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize("sqlite", [False, True])
@@ -206,3 +228,91 @@ def test_redis_atomic_batch_uses_one_script_and_distinguishes_absent_from_empty(
         else:
             assert store.compare_and_swap_many(writes) is bool(reply)
     client.eval.assert_called_once()
+
+
+LEASE = "/ingest/leases/"
+
+
+def test_renew_mixed_leases(backend):
+    keys = [(SCOPE, LEASE + name) for name in ("short", "long", "permanent", "missing")]
+    for entry, ttl in zip(keys, (5, 100, 0), strict=False):
+        backend.insert(*entry, b"\x00opaque\xff", ttl=ttl)
+    assert backend.supports_lease_renewal()
+    assert backend.renew_leases(keys, ttl=30, deadline=time.monotonic() + 2) == [
+        "renewed", "renewed", "lost", "lost",
+    ]
+    assert 25 < backend.remaining_ttl(*keys[0]) <= 30
+    assert 95 < backend.remaining_ttl(*keys[1]) <= 100
+    assert backend.remaining_ttl(*keys[2]) == 0
+    assert not backend.exists(*keys[3])
+    assert all(backend.get(*entry) == b"\x00opaque\xff" for entry in keys[:3])
+
+
+def test_expired_lease_never_revives(backend, monkeypatch):
+    key = (SCOPE, LEASE + "old")
+    start = time.time()
+    monkeypatch.setattr(time, "time", lambda: start)
+    backend.insert(*key, b"old", ttl=10)
+    monkeypatch.setattr(time, "time", lambda: start + 10)
+    assert backend.renew_leases([key], ttl=30, deadline=time.monotonic() + 2) == ["lost"]
+    assert not backend.exists(*key)
+
+
+@pytest.mark.parametrize("dimension", ["org", "space", "user", "agent", "session"])
+def test_renew_duplicate_full_keys(backend, dimension):
+    key = LEASE + "one"
+    other = replace(SCOPE, **{dimension: "other"})
+    backend.insert(SCOPE, key, b"original", ttl=5)
+    keys = [(other, key), (SCOPE, key), (replace(SCOPE), key), (other, key)]
+    assert backend.renew_leases(keys, ttl=30, deadline=time.monotonic() + 2) == [
+        "lost", "renewed", "renewed", "lost",
+    ]
+
+
+def test_renew_rejects_invalid_batch_before_writes(backend):
+    key = (SCOPE, LEASE + "one")
+    backend.insert(*key, b"value", ttl=5)
+    deadline = time.monotonic() + 2
+    assert backend.renew_leases([], ttl=30, deadline=deadline) == []
+    for ttl in [0, -1, 0.0001, float("nan"), float("inf"), 1e100]:
+        with pytest.raises(ValidationError):
+            backend.renew_leases([key], ttl=ttl, deadline=deadline)
+    for foreign in [LEASE, "/memory/one", "/ingest/jobs/one"]:
+        with pytest.raises(ValidationError):
+            backend.renew_leases([key, (SCOPE, foreign)], ttl=30, deadline=deadline)
+    with pytest.raises(BackendError):
+        backend.renew_leases([key], ttl=30, deadline=time.monotonic() - 1)
+    assert backend.remaining_ttl(*key) <= 5
+
+
+def test_sqlite_lease_batch_without_returning_or_large_parameter_limit(tmp_path, monkeypatch):
+    path = tmp_path / "leases.db"
+    connect = sqlite3.connect
+    statements = []
+
+    def limited_connection(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        if hasattr(conn, "setlimit"):  # pysqlite3 only exposes the build-time limit.
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 34, 1))
+    monkeypatch.setattr(sqlite3, "connect", limited_connection)
+    with closing(SQLiteKVStore(str(path))) as store:
+        assert store.supports_lease_renewal()
+        assert not path.exists()
+        keys = [(SCOPE, LEASE + str(i)) for i in range(256)]
+        for entry in keys[::2]:
+            store.insert(*entry, b"value", ttl=5)
+        statements.clear()
+        assert store.renew_leases(keys, ttl=30, deadline=time.monotonic() + 2) == [
+            "renewed", "lost",
+        ] * 128
+        sql = [statement.strip().upper() for statement in statements]
+        assert sum(statement.startswith("UPDATE KV ") for statement in sql) == 1
+        assert all("RETURNING" not in statement and "JSON_" not in statement for statement in sql)
+        assert store.remaining_ttl(*keys[0]) > 5
+        assert store.renew_leases(keys[:2], ttl=30, deadline=time.monotonic() + 2) == [
+            "renewed", "lost",
+        ]

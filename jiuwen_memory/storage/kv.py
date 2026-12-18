@@ -16,15 +16,19 @@ Space offboarding，MemoryUnit 的过滤、计数和分页则由独立 list 契�
 
 from __future__ import annotations
 
+import math
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import StrEnum
 
 from jiuwen_memory.common.errors import (
     BackendError,
     NotFoundError,
     UnsupportedCapabilityError,
+    ValidationError,
 )
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import get_logger, metadata_for_log, scope_for_log
@@ -40,7 +44,36 @@ from .space_queries import SpaceQueries
 from .types import KVMemoryListResult
 
 logger = get_logger(__name__)
+# Per-call budget for background KV workers. Request threads keep driver defaults.
+kv_call_timeout: ContextVar[float | None] = ContextVar("kv_call_timeout", default=None)
 _PRIVATE_BUILD: ContextVar[bool] = ContextVar("private_kv_build", default=False)
+
+
+class LeaseRenewal(StrEnum):
+    RENEWED = "renewed"
+    LOST = "lost"
+    RETRY = "retry"
+    DENIED = "denied"
+
+
+def lease_remaining(deadline: float) -> float:
+    """Seconds left in the calling process's monotonic budget."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not math.isfinite(remaining):
+        raise BackendError("ingest lease renewal deadline exceeded")
+    return remaining
+
+
+def validate_lease_keys(keys: list[tuple[Scope, str]]) -> None:
+    prefix = "/ingest/leases/"
+    if any(not key.startswith(prefix) or key == prefix for _, key in keys):
+        raise ValidationError("only ingest lease keys may be renewed")
+
+
+def validate_lease_ttl(ttl: float) -> None:
+    # Redis Lua represents integer milliseconds exactly up to 2**53.
+    if not 0.001 <= ttl <= (2**53 - 1) / 1000:
+        raise ValidationError("lease TTL must be representable in positive milliseconds")
 
 
 def kv_config_source():
@@ -80,16 +113,12 @@ class KvProducer(Factory):
     @classmethod
     def build_named(cls, name, ctx):
         if _PRIVATE_BUILD.get():
-            from jiuwen_memory.common.errors import ValidationError
-
             raise ValidationError("private KV dependencies must be inline, outside public ports")
         return super().build_named(name, ctx)
 
     @classmethod
     def build_private(cls, config):
         """Build an isolated inline backend without recursively assembling PrivacyProtection."""
-        from jiuwen_memory.common.errors import ValidationError
-
         spec = config.params.get("kv_store")
         if not isinstance(spec, dict) or not isinstance(spec.get("target"), str):
             raise ValidationError("privacy KV requires an inline kv_store definition")
@@ -111,6 +140,18 @@ class MigrationVerificationError(BackendError):
 
 class KVStore(BaseStore):
     supports_atomic_batch = False
+
+    def supports_lease_renewal(self) -> bool:
+        return False
+
+    def renew_leases(
+        self, keys: list[tuple[Scope, str]], *, ttl: float, deadline: float,
+    ) -> list[LeaseRenewal]:
+        """Extend live ingest leases without changing values. Return one result per input.
+
+        deadline is absolute monotonic time. Unknown batch outcomes raise BackendError.
+        """
+        raise UnsupportedCapabilityError("renew_leases", "kv", "storage")
 
     def compare_and_swap_many(
         self, writes: list[tuple[Scope, str, bytes | None, bytes]],
@@ -176,6 +217,14 @@ class KVStore(BaseStore):
         """Fixed durable namespace with atomic single-record replacement (not CAS)."""
         return False
 
+    def supports_shared_records(self) -> bool:
+        """Whether independent processes can address records on the same configured resource.
+
+        An external KV can override this when it has no durable resource descriptor.
+        Deployment must still point all replicas at the same physical resource.
+        """
+        return self.resource_descriptor() is not None or self.persistent_atomic_records
+
     def claim_single_writer(self, namespace: str) -> None:
         """Hold an exclusive management writer claim until store.close(); fail if unsupported."""
         raise UnsupportedCapabilityError(
@@ -203,8 +252,6 @@ class KVStore(BaseStore):
         Return False on mismatch; backend failures must raise, never report success.
         This optional capability preserves compatibility with third-party plugins.
         """
-        from jiuwen_memory.common.errors import ValidationError
-
         raise ValidationError("KV backend does not support compare_and_swap")
 
     @abstractmethod
@@ -300,6 +347,10 @@ class KVStore(BaseStore):
     ) -> KVMemoryListResult:
         """查询 ``scope`` 下的 MemoryUnit，返回当前页条目和分页前匹配总数。"""
 
+    def supports_remaining_ttl(self) -> bool:
+        """Whether a None result from remaining_ttl means missing/expired, not unsupported."""
+        return False
+
     def remaining_ttl(self, scope: Scope, key: str) -> float | None:
         """返回 key 的剩余 TTL（秒），契约见下；默认实现不声明该能力。
 
@@ -319,6 +370,41 @@ class KVStore(BaseStore):
         scope 入参做全局 sweep/offboarding」的管理任务使用。目标治理/生命周期操作
         必须携带显式 Scope，不得仅按 id 借此跨 scope 猜测。顺序由实现定义。
         """
+
+
+class LeaseRenewingKVStore(KVStore):
+    """Shared input and ordering contract for native lease renewal backends."""
+
+    def supports_lease_renewal(self) -> bool:
+        return True
+
+    def renew_leases(
+        self, keys: list[tuple[Scope, str]], *, ttl: float, deadline: float,
+    ) -> list[LeaseRenewal]:
+        if not keys:
+            return []
+        validate_lease_keys(keys)
+        validate_lease_ttl(ttl)
+        positions = {}
+        unique = []
+        indices = []
+        for scope, key in keys:
+            identity = (scope.org, scope.space, scope.user, scope.agent, scope.session, key)
+            if identity not in positions:
+                positions[identity] = len(unique)
+                unique.append((scope, key))
+            indices.append(positions[identity])
+        lease_remaining(deadline)
+        outcomes = self._renew_leases(unique, ttl, deadline)
+        result = [outcomes[i] for i in indices]
+        lease_remaining(deadline)
+        return result
+
+    @abstractmethod
+    def _renew_leases(
+        self, keys: list[tuple[Scope, str]], ttl: float, deadline: float,
+    ) -> list[LeaseRenewal]:
+        """One physical batch with unique, validated lease keys."""
 
 
 class ConditionalKV(ABC):

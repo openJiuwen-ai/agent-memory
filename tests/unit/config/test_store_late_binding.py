@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import MagicMock
+from time import monotonic
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from jiuwen_memory.common.errors import BackendError, ValidationError
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
 from jiuwen_memory.config.routing import ActiveRouter, RoutingKVStore
+from jiuwen_memory.storage._privacy_kv import PrivacyKVStore
 from jiuwen_memory.storage.fs_impl.local_fs import LocalFSStore
+from jiuwen_memory.storage.kv import LeaseRenewal, kv_call_timeout
 from jiuwen_memory.storage.kv_impl.encrypted_kv_store import EncryptedKVStore
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+from jiuwen_memory.storage.kv_impl.postgres_kv import PostgresKVStore
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
 from jiuwen_memory.storage.security import StorageSecurity
@@ -60,6 +66,106 @@ def test_redis_kv_late_binds_host_port_when_no_url(monkeypatch: pytest.MonkeyPat
     store.health()
     assert created[-1]["host"] == "host-b"
     assert created[-1]["password"] == "pw-b"
+
+
+@pytest.mark.parametrize(
+    ("field", "first", "second"),
+    [
+        ("url", "redis://a/0", "redis://b/1"),
+        ("db", "0", "1"),
+        ("dsn", "postgresql://a/db", "postgresql://b/db"),
+    ],
+)
+def test_coordination_pins_live_connection_until_operation_ends(
+    monkeypatch, field, first, second,
+):
+    setting = f"kv_store.{field}"
+    config = DictConfigSource({setting: first})
+    if field == "dsn":
+        store = PostgresKVStore(dsn=first, config_source=config)
+        pools = [MagicMock(close=AsyncMock()), MagicMock(close=AsyncMock())]
+        monkeypatch.setattr(store, "_create_pool", AsyncMock(side_effect=pools))
+        connection = "pool"
+    else:
+        redis = MagicMock()
+        redis.Redis.side_effect = redis.Redis.from_url.side_effect = [MagicMock(), MagicMock()]
+        monkeypatch.setitem(sys.modules, "redis", redis)
+        store = RedisKVStore(config_source=config)
+        connection = "client"
+
+    key = store.coordination_key()
+    try:
+        with store.bind_coordination(key):
+            original = getattr(store, connection)
+            config.put(setting, second)
+            with store.bind_coordination(key):
+                assert getattr(store, connection) is original
+            assert store.coordination_key() == key
+        assert getattr(store, connection) is not original
+        with pytest.raises(BackendError, match="ingest job store changed"):
+            with store.bind_coordination(key):
+                pytest.fail("stale controller must not access the replacement database")
+    finally:
+        store.close()
+
+
+def test_redis_url_cannot_override_binary_mode(monkeypatch):
+    redis = MagicMock()
+    monkeypatch.setitem(sys.modules, "redis", redis)
+    url = "rediss://h/1?decode_responses=true&client_name=a%26b&decode%5Fresponses=false"
+    store = RedisKVStore(url=url)
+    try:
+        store.health()
+        redis.Redis.from_url.assert_called_once_with(
+            "rediss://h/1?client_name=a%26b", decode_responses=False,
+        )
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("url", ["redis://example.invalid/1?", "unix:///test.sock?db=1&"])
+def test_redis_background_timeout_caps_url_options_without_affecting_requests(url):
+    pytest.importorskip("redis")
+    store = RedisKVStore(url=url + "socket_timeout=60&socket_connect_timeout=1")
+    try:
+        foreground = store.client
+        token = kv_call_timeout.set(5)
+        try:
+            connection = store.client.connection_pool.make_connection()
+            assert connection.socket_timeout == 5
+            assert connection.socket_connect_timeout == 1
+            assert connection.db == 1
+        finally:
+            kv_call_timeout.reset(token)
+        assert store.client is foreground
+        assert foreground.connection_pool.connection_kwargs["socket_timeout"] == 60
+    finally:
+        store.close()
+
+
+def test_postgres_background_timeout_cancels_waiting_query(monkeypatch):
+    store = PostgresKVStore(dsn="postgresql://example.invalid/db")
+    pool = MagicMock(close=AsyncMock())
+    monkeypatch.setattr(store, "_create_pool", AsyncMock(return_value=pool))
+    cancelled = []
+
+    async def wait_for_slot():
+        try:
+            await asyncio.sleep(2)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    pool.acquire.return_value.__aenter__.side_effect = wait_for_slot
+    token = kv_call_timeout.set(0.05)
+    try:
+        with pytest.raises(BackendError) as error:
+            store.get(_SCOPE, "job")
+        assert isinstance(error.value.__cause__, TimeoutError)
+        assert cancelled, "the pool waiter must not outlive the timeout"
+    finally:
+        kv_call_timeout.reset(token)
+        store.close()
 
 
 def test_kv_backend_info_defaults_to_implementation_name() -> None:
@@ -342,3 +448,48 @@ def test_fusion_late_binds_uri_and_working_dir(
     cfg.put("fusion_store.working_dir", str(tmp_path / "fb"))
     g2 = getattr(store, "_graph")(_SCOPE)
     assert Path(g1.working_dir) != Path(g2.working_dir)
+
+
+def test_sqlite_literal_home_is_not_expanded_for_coordination(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cfg = DictConfigSource({"kv_store.db_path": "~/data.db"})
+    store = SQLiteKVStore(config_source=cfg)
+    try:
+        original = store.coordination_key()
+        store.insert(_SCOPE, "k", b"first")
+        literal = tmp_path / "~" / "data.db"
+        assert literal.exists()
+        cfg.put("kv_store.db_path", str(literal))
+        with store.bind_coordination(original):
+            assert store.get(_SCOPE, "k") == b"first"
+        other = Path.home() / "data.db"
+        cfg.put("kv_store.db_path", str(other))
+        with pytest.raises(BackendError, match="store changed"), store.bind_coordination(original):
+            pytest.fail("literal ~ and the home directory refer to different databases")
+        assert not other.exists()
+    finally:
+        store.close()
+
+
+def test_renew_keeps_ciphertext(privacy_crypto):
+    raw = InMemoryKVStore()
+    routed = RoutingKVStore(ActiveRouter(
+        namespace="kv_store", instances={"a": raw},
+        config_source=DictConfigSource({}), default_name="a",
+    ))
+    protected = PrivacyKVStore(EncryptedKVStore(routed, privacy_crypto), MagicMock())
+    store = CompositeStoreManager(kv=protected).kv()
+    assert store.supports_lease_renewal()
+    key = "/ingest/leases/job"
+    store.insert(_SCOPE, key, b"active", ttl=10)
+    value = raw.get(_SCOPE, key)
+    assert value != b"active"
+    assert store.renew_leases([(_SCOPE, key)], ttl=60, deadline=monotonic() + 2) == [
+        LeaseRenewal.RENEWED
+    ]
+    assert raw.remaining_ttl(_SCOPE, key) > 50
+    assert raw.get(_SCOPE, key) == value
+    assert store.get(_SCOPE, key) == b"active"
+    with pytest.raises(ValidationError):
+        protected.renew_leases([(_SCOPE, "/memory/id")], ttl=60, deadline=monotonic() + 2)

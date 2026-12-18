@@ -5,10 +5,11 @@ from contextvars import ContextVar
 
 from jiuwen_memory.common.errors import NotFoundError, ValidationError
 from jiuwen_memory.common.security.privacy.base import PrivacyProtection, privacy_operation
+from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.common.type_def.memory import MEMORY_KEY_PREFIX
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.common.type_def.raw import MESSAGES_KEY_PREFIX, messages_key
-from jiuwen_memory.storage.kv import KVStore
+from jiuwen_memory.storage.kv import KVStore, LeaseRenewal, validate_lease_keys
 
 _ACTIVE_KV: ContextVar[frozenset[tuple]] = ContextVar("privacy_kv_operation", default=frozenset())
 
@@ -47,8 +48,20 @@ class PrivacyKVStore(KVStore):
     def release_single_writer(self, namespace: str) -> None:
         self._delegate.release_single_writer(namespace)
 
+    def supports_shared_records(self) -> bool:
+        return self._delegate.supports_shared_records()
+
     def supports_compare_and_swap(self) -> bool:
         return self._delegate.supports_compare_and_swap()
+
+    def supports_lease_renewal(self) -> bool:
+        return self._delegate.supports_lease_renewal()
+
+    def renew_leases(
+        self, keys: list[tuple[Scope, str]], *, ttl: float, deadline: float
+    ) -> list[LeaseRenewal]:
+        validate_lease_keys(keys)
+        return self._delegate.renew_leases(keys, ttl=ttl, deadline=deadline)
 
     def compare_and_swap(self, scope, key, expected, value) -> bool:
         if key.startswith((MEMORY_KEY_PREFIX, MESSAGES_KEY_PREFIX)):
@@ -127,6 +140,12 @@ class PrivacyKVStore(KVStore):
 
     def mget_for_recall(self, scope, keys, *, authorize_owner=None):
         return self._delegate.mget_for_recall(scope, keys, authorize_owner=authorize_owner)
+
+    def supports_remaining_ttl(self) -> bool:
+        return self._delegate.supports_remaining_ttl()
+
+    def remaining_ttl(self, scope: Scope, key: str) -> float | None:
+        return self._delegate.remaining_ttl(scope, key)
 
     def exists(self, scope, key):
         return self._delegate.exists(scope, key)

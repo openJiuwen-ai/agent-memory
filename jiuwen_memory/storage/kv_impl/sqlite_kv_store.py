@@ -14,6 +14,7 @@ BLOB、``expires_at`` 为过期 Unix 秒（NULL 永不过期）。scope 各维�
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import threading
 import time
@@ -21,13 +22,21 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from jiuwen_memory.common.errors import ConflictError, NotFoundError
+from jiuwen_memory.common.errors import BackendError, ConflictError, NotFoundError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import MEMORY_KEY_PREFIX, FilterExpr, Scope
+from jiuwen_memory.storage._support import wrap_backend
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.capability import StoreCapability
-from jiuwen_memory.storage.kv import KvProducer, KVStore
+from jiuwen_memory.storage.kv import (
+    KvProducer,
+    LeaseRenewal,
+    LeaseRenewingKVStore,
+    kv_call_timeout,
+    lease_remaining,
+)
 from jiuwen_memory.storage.migration import MigrationRecord, opaque_location
 from jiuwen_memory.storage.sync_gate import open_exclusive_writer_file
 from jiuwen_memory.storage.types import KVMemoryListResult
@@ -44,7 +53,7 @@ CREATE TABLE IF NOT EXISTS kv (
 """
 
 
-class SQLiteKVStore(KVStore):
+class SQLiteKVStore(LeaseRenewingKVStore):
     """SQLite 落盘键值存储：scope 各维落列隔离，ttl 惰性过期。
 
     ``db_path`` 可经 ConfigSource ``kv_store.db_path`` 晚绑定；路径变化时关闭旧连接
@@ -69,7 +78,7 @@ class SQLiteKVStore(KVStore):
 
     @property
     def persistent_atomic_records(self) -> bool:
-        return self._config_source is None and self._fallback_db_path != ":memory:"
+        return self._config_source is None and self.resource_descriptor() is not None
 
     def claim_single_writer(self, namespace: str) -> None:
         import hashlib
@@ -104,10 +113,10 @@ class SQLiteKVStore(KVStore):
         return type(self).__name__, path or None
 
     def coordination_key(self) -> tuple[str, str | int]:
-        path = self._resolved_db_path()
-        if path in ("", ":memory:"):
+        descriptor = self.resource_descriptor()
+        if descriptor is None:
             return super().coordination_key()
-        return ("sqlite", str(Path(path).resolve()))
+        return ("sqlite", descriptor.removeprefix("sqlite://"))
 
     @contextmanager
     def bind_coordination(self, key: tuple[str, str | int]) -> Iterator[None]:
@@ -124,8 +133,17 @@ class SQLiteKVStore(KVStore):
     def resource_descriptor(self) -> str | None:
         path = self._resolved_db_path()
         if not path or path == ":memory:":
-            return None  # 进程内数据库没有跨重启稳定身份
-        return f"sqlite://{Path(path).expanduser().resolve()}"
+            return None
+        if str(path).startswith("file:"):
+            uri = urlsplit(str(path))
+            options = parse_qs(uri.query)
+            if (
+                unquote(uri.path) in ("", ":memory:")
+                or "memory" in options.get("mode", [])
+                or "memdb" in options.get("vfs", [])
+            ):
+                return None
+        return f"sqlite://{Path(path).resolve()}"
 
     def store_type(self) -> StoreType:
         return StoreType.KV
@@ -151,33 +169,43 @@ class SQLiteKVStore(KVStore):
     def supports_compare_and_swap() -> bool:
         return True
 
-    def compare_and_swap(self, scope, key, expected, value) -> bool:
-        from jiuwen_memory.storage._support import wrap_backend
+    def _renew_leases(self, keys, ttl, deadline) -> list[LeaseRenewal]:
+        identities = [(s.org, s.space, s.user, s.agent, s.session, key) for s, key in keys]
+        columns = 'org, space, "user", agent, session, key'
+        live = f"expires_at > ? AND ({columns}) IN (SELECT {columns} FROM temp.lease_batch)"
+        with self._write_transaction(deadline) as connection:
+            # Stage only unique keys on this connection, independent of the SQL variable limit.
+            connection.execute(f"CREATE TEMP TABLE IF NOT EXISTS lease_batch ({columns})")
+            connection.executemany("INSERT INTO temp.lease_batch VALUES (?,?,?,?,?,?)", identities)
+            # BEGIN IMMEDIATE excludes other writers. Both statements use the same cutoff.
+            now = time.time()
+            renewed = set(connection.execute(f"SELECT {columns} FROM kv WHERE {live}", (now,)))
+            connection.execute(
+                f"UPDATE kv SET expires_at = max(expires_at, ?) WHERE {live}", (now + ttl, now),
+            )
+            connection.execute("DELETE FROM temp.lease_batch")
+        return [LeaseRenewal.RENEWED if k in renewed else LeaseRenewal.LOST for k in identities]
 
-        with self._lock, wrap_backend("sqlite conditional update"):
-            conn = self._ensure_conn()
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                if self._live_value(scope, key) != expected:
-                    conn.rollback()
-                    return False
-                dimensions = (scope.org, scope.space, scope.user, scope.agent, scope.session, key)
-                if value is None:
-                    conn.execute(
-                        'DELETE FROM kv WHERE org=? AND space=? AND "user"=? '
-                        "AND agent=? AND session=? AND key=?", dimensions,
-                    )
-                else:
-                    conn.execute(
-                        'INSERT OR REPLACE INTO kv '
-                        '(org,space,"user",agent,session,key,value,expires_at) '
-                        "VALUES (?,?,?,?,?,?,?,NULL)", (*dimensions, value),
-                    )
-                conn.commit()
-                return True
-            except BaseException:
+    def compare_and_swap(self, scope, key, expected, value) -> bool:
+        if expected is None and value is None:
+            return self.remaining_ttl(scope, key) is None
+        with self._write_transaction() as conn:
+            if self._live_value(scope, key) != expected:
                 conn.rollback()
-                raise
+                return False
+            dimensions = (scope.org, scope.space, scope.user, scope.agent, scope.session, key)
+            if value is None:
+                conn.execute(
+                    'DELETE FROM kv WHERE org=? AND space=? AND "user"=? '
+                    "AND agent=? AND session=? AND key=?", dimensions,
+                )
+            else:
+                conn.execute(
+                    'INSERT OR REPLACE INTO kv '
+                    '(org,space,"user",agent,session,key,value,expires_at) '
+                    "VALUES (?,?,?,?,?,?,?,NULL)", (*dimensions, value),
+                )
+            return True
 
     supports_atomic_batch = True
 
@@ -254,7 +282,7 @@ class SQLiteKVStore(KVStore):
     ) -> bool:
         clause = ('org=? AND space=? AND "user"=? AND agent=? AND session=? '
                   'AND key=? AND value=? AND (expires_at IS NULL OR expires_at>?)')
-        with self._lock, self._write_transaction() as connection:
+        with self._write_transaction() as connection:
             # Both the instance lock and SQLite's cross-connection write lock are held.
             params = (scope.org, scope.space, scope.user, scope.agent, scope.session,
                       key, expected, time.time())
@@ -267,7 +295,7 @@ class SQLiteKVStore(KVStore):
             return cursor.rowcount == 1
 
     def insert(self, scope: Scope, key: str, value: bytes, ttl: float = 0.0) -> None:
-        with self._lock, self._write_transaction() as conn:
+        with self._write_transaction() as conn:
             identity = (scope.org, scope.space, scope.user, scope.agent, scope.session, key)
             clause = 'org=? AND space=? AND "user"=? AND agent=? AND session=? AND key=?'
             row = conn.execute(f"SELECT expires_at FROM kv WHERE {clause}", identity).fetchone()
@@ -291,41 +319,67 @@ class SQLiteKVStore(KVStore):
             )
 
     @contextmanager
-    def _write_transaction(self):
-        """Caller holds the instance lock; acquire SQLite's writer before checking state."""
-        connection = self._ensure_conn()
-        connection.execute("BEGIN IMMEDIATE")
+    def _locked_connection(
+        self, operation: str, deadline: float | None = None,
+    ) -> Iterator[tuple[sqlite3.Connection, float | None]]:
+        """Charge instance and SQLite lock waits to the same per-call budget."""
+        timeout = kv_call_timeout.get()
+        if deadline is None and timeout is not None:
+            deadline = time.monotonic() + timeout
+        wait = lease_remaining(deadline) if deadline is not None else -1
+        if not self._lock.acquire(timeout=wait):
+            raise BackendError(f"sqlite {operation} lock timeout")
         try:
-            yield connection
-            connection.commit()
-        except BaseException:
-            connection.rollback()
-            raise
+            with wrap_backend(f"sqlite {operation}"):
+                connection = self._ensure_conn(deadline)
+                previous = None
+                try:
+                    if deadline is not None:
+                        previous = connection.execute("PRAGMA busy_timeout").fetchone()[0]
+                        self._set_busy_timeout(connection, deadline)
+                    yield connection, deadline
+                finally:
+                    if previous is not None:
+                        connection.execute(f"PRAGMA busy_timeout={previous}")
+        finally:
+            self._lock.release()
+
+    @contextmanager
+    def _write_transaction(self, deadline: float | None = None) -> Iterator[sqlite3.Connection]:
+        with self._locked_connection("write transaction", deadline) as (connection, deadline):
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                if deadline is not None:
+                    self._set_busy_timeout(connection, deadline)
+                yield connection
+                if deadline is not None:
+                    self._set_busy_timeout(connection, deadline)
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+    @staticmethod
+    def _set_busy_timeout(conn: sqlite3.Connection, deadline: float) -> None:
+        millis = math.ceil(lease_remaining(deadline) * 1000)
+        conn.execute(f"PRAGMA busy_timeout={millis}")
 
     def update(self, scope: Scope, key: str, value: bytes, ttl: float = 0.0) -> None:
-        with self._lock:
-            self._ensure_conn()
-            if self._live_value(scope, key) is None:
-                raise NotFoundError("kv", key)
-            conn = self._require_conn()
-            conn.execute(
-                'INSERT OR REPLACE INTO kv (org,space,"user",agent,session,key,value,expires_at) '
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    scope.org,
-                    scope.space,
-                    scope.user,
-                    scope.agent,
-                    scope.session,
-                    key,
-                    value,
-                    self._expiry(ttl),
-                ),
+        with self._write_transaction() as conn:
+            # Sample expiry only after acquiring the cross-connection writer lock.
+            now = time.time()
+            cursor = conn.execute(
+                'UPDATE kv SET value=?, expires_at=? '
+                'WHERE org=? AND space=? AND "user"=? AND agent=? AND session=? '
+                'AND key=? AND (expires_at IS NULL OR expires_at>?)',
+                (value, now + ttl if ttl else None, scope.org, scope.space,
+                 scope.user, scope.agent, scope.session, key, now),
             )
+            if cursor.rowcount != 1:
+                raise NotFoundError("kv", key)
 
     def delete(self, scope: Scope, key: str) -> None:
-        with self._lock:
-            conn = self._ensure_conn()
+        with self._write_transaction() as conn:
             conn.execute(
                 'DELETE FROM kv WHERE org=? AND space=? AND "user"=? '
                 "AND agent=? AND session=? AND key=?",
@@ -333,9 +387,8 @@ class SQLiteKVStore(KVStore):
             )
 
     def get(self, scope: Scope, key: str) -> bytes:
-        with self._lock:
-            self._ensure_conn()
-            value = self._live_value(scope, key)
+        with self._locked_connection("get") as (_, deadline):
+            value = self._live_value(scope, key, deadline)
         if value is None:
             raise NotFoundError("kv", key)
         return value
@@ -366,19 +419,20 @@ class SQLiteKVStore(KVStore):
         return out
 
     def exists(self, scope: Scope, key: str) -> bool:
-        with self._lock:
-            self._ensure_conn()
-            return self._live_value(scope, key) is not None
+        with self._locked_connection("exists") as (_, deadline):
+            return self._live_value(scope, key, deadline) is not None
+
+    def supports_remaining_ttl(self) -> bool:
+        return True
 
     def remaining_ttl(self, scope: Scope, key: str) -> float | None:
-        now = time.time()
-        with self._lock:
-            conn = self._ensure_conn()
+        with self._locked_connection("remaining TTL") as (conn, _):
             row = conn.execute(
                 'SELECT expires_at FROM kv WHERE org=? AND space=? AND "user"=? '
                 "AND agent=? AND session=? AND key=?",
                 (scope.org, scope.space, scope.user, scope.agent, scope.session, key),
             ).fetchone()
+            now = time.time()
         if row is None:
             return None
         if row[0] is None:
@@ -464,9 +518,13 @@ class SQLiteKVStore(KVStore):
             field="db_path",
             fallback=self._fallback_db_path,
         )
-        return live or self._fallback_db_path
+        path = live or self._fallback_db_path
+        if not path or path == ":memory:" or str(path).startswith("file:"):
+            return path
+        # Bind and cache the very path we open, even if a configured symlink is retargeted.
+        return str(Path(path).resolve())
 
-    def _ensure_conn(self) -> sqlite3.Connection:
+    def _ensure_conn(self, deadline: float | None = None) -> sqlite3.Connection:
         """按当前 ``db_path`` 惰性打开连接；路径变化则重建。调用方须已持 ``_lock``。"""
         path = self._resolved_db_path()
         if self._conn is not None and self._conn_path == path:
@@ -477,11 +535,20 @@ class SQLiteKVStore(KVStore):
             self._conn_path = None
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        connection = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        try:
+            if deadline is not None:
+                previous = connection.execute("PRAGMA busy_timeout").fetchone()[0]
+                self._set_busy_timeout(connection, deadline)
+            self._migrate_schema(connection)
+            if deadline is not None:
+                connection.execute(f"PRAGMA busy_timeout={previous}")
+        except BaseException:
+            connection.close()
+            raise
+        self._conn = connection
         self._conn_path = path
-        self._conn.execute(_SCHEMA)
-        self._migrate_schema(self._conn)
-        return self._conn
+        return connection
 
     def _require_conn(self) -> sqlite3.Connection:
         """返回已打开连接；调用方须已持锁且刚调用过 ``_ensure_conn``。"""
@@ -494,7 +561,10 @@ class SQLiteKVStore(KVStore):
         columns = {
             row[1] for row in conn.execute("PRAGMA table_info(kv)").fetchall()
         }
-        if not columns or "space" in columns:
+        if not columns:
+            conn.execute(_SCHEMA)
+            return
+        if "space" in columns:
             return
         conn.execute("ALTER TABLE kv RENAME TO kv_legacy")
         conn.execute(_SCHEMA)
@@ -504,7 +574,9 @@ class SQLiteKVStore(KVStore):
         )
         conn.execute("DROP TABLE kv_legacy")
 
-    def _live_value(self, scope: Scope, key: str) -> bytes | None:
+    def _live_value(
+        self, scope: Scope, key: str, deadline: float | None = None,
+    ) -> bytes | None:
         """返回未过期的值；过期则惰性删除并返回 None（调用方持锁且已 ensure_conn）。"""
         conn = self._require_conn()
         row = conn.execute(
@@ -516,6 +588,8 @@ class SQLiteKVStore(KVStore):
             return None
         value, expires_at = row
         if expires_at is not None and expires_at <= time.time():
+            if deadline is not None:
+                self._set_busy_timeout(conn, deadline)
             conn.execute(
                 'DELETE FROM kv WHERE org=? AND space=? AND "user"=? '
                 "AND agent=? AND session=? AND key=? AND value=? AND expires_at=?",

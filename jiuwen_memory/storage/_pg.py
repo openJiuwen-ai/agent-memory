@@ -23,7 +23,7 @@ import logging
 import re
 import ssl
 import threading
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 from jiuwen_memory.common.errors import (
@@ -255,17 +255,33 @@ class PgStoreBase:
 
     @property
     def pool(self) -> Any:
+        return self._get_pool()
+
+    def _get_pool(self, remaining: Callable[[], float] | None = None) -> Any:
         dsn = self._resolved_dsn()
-        if self._pool is not None and self._pool_dsn == dsn:
-            return self._pool
-        with self._init_lock:
-            dsn = self._resolved_dsn()
+        # Read the pool and its DSN together, including during a concurrent switch.
+        if not self._init_lock.acquire(timeout=remaining() if remaining else -1):
+            raise BackendError("postgres pool initialization timed out")
+        try:
             if self._pool is not None and self._pool_dsn == dsn:
                 return self._pool
-            self._close_pool_unlocked()
-            self._pool = _LOOP.run(self._create_pool(dsn))
+            if remaining is None:
+                self._close_pool_unlocked()
+                self._pool = _LOOP.run(self._create_pool(dsn))
+            else:
+                # Never block a bounded operation draining a different live pool.
+                if self._pool is not None:
+                    raise BackendError("postgres pool target changed")
+
+                async def initialize():
+                    async with asyncio.timeout(remaining()):
+                        return await self._create_pool(dsn)
+
+                self._pool = _LOOP.run(initialize())
             self._pool_dsn = dsn
             return self._pool
+        finally:
+            self._init_lock.release()
 
     async def _create_pool(self, dsn: str) -> Any:
         try:
@@ -300,6 +316,10 @@ class PgStoreBase:
             )
             await self._ensure_schema(pool)
             return pool
+        except asyncio.CancelledError:
+            if pool is not None:
+                pool.terminate()
+            raise
         except AgentMemoryError:
             if pool is not None:
                 await pool.close()

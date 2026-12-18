@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from jiuwen_memory.common.embedder.base import Embedder
+from jiuwen_memory.common.ingest_cancellation import report_ingest_created
 from jiuwen_memory.common.llm.base import LLM
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.time_utils import as_utc, calendar_label_date
@@ -256,11 +257,13 @@ class SchemaPropertyMergeExecutor:
         result = SchemaPropertyMergeExecution()
         if plan.additions:
             self._index.build(plan.additions, mode=IndexWriteMode.ALL)
+            report_ingest_created(plan.additions)
             result.created_ids.extend(unit.id for unit in plan.additions)
             result.created_units.extend(plan.additions)
         for operation in plan.updates:
             replacement = _replacement(operation)
             self._index.build([replacement], mode=IndexWriteMode.ALL)
+            report_ingest_created([replacement])
             superseded = _retired(operation.target, LifecycleState.SUPERSEDED)
             superseded.system_metadata["property_merge_replaced_by"] = replacement.id
             self._index.update([superseded], mode=IndexWriteMode.FORWARD_ONLY)

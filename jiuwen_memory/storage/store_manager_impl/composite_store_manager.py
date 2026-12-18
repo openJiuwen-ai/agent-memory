@@ -26,7 +26,12 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from jiuwen_memory.common.errors import UnsupportedStorageCapabilityError, ValidationError
+from jiuwen_memory.common.errors import (
+    BackendError,
+    PermissionDeniedError,
+    UnsupportedStorageCapabilityError,
+    ValidationError,
+)
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import RetrievalPipeline, Scope
@@ -39,7 +44,7 @@ from jiuwen_memory.storage.fs import FsProducer, FSStore
 from jiuwen_memory.storage.fulltext import FulltextProducer, FulltextStore
 from jiuwen_memory.storage.fusion import FusionProducer, FusionStore
 from jiuwen_memory.storage.graph import GraphProducer, GraphStore
-from jiuwen_memory.storage.kv import KvProducer, KVStore
+from jiuwen_memory.storage.kv import KvProducer, KVStore, LeaseRenewal, lease_remaining
 from jiuwen_memory.storage.markdown import MarkdownProducer, MarkdownStore
 from jiuwen_memory.storage.security import (
     AllowAllStorageSecurity,
@@ -91,8 +96,11 @@ class _AuthorizedStoreProxy:
             "coordination_key",
             "bind_coordination",
             "supports_compare_and_swap",
+            "supports_lease_renewal",
             "score_higher_is_better",
             "similarity_metric",
+            "supports_shared_records",
+            "supports_remaining_ttl",
         }:
             return member
 
@@ -105,6 +113,48 @@ class _AuthorizedStoreProxy:
                 return member(scope, keys, authorize_owner=authorize_owner)
 
             return recall_read
+
+        if name == "renew_leases":
+            def renew_leases(
+                keys: list[tuple[Scope, str]], *, ttl: float, deadline: float, access=None
+            ) -> list[LeaseRenewal]:
+                if not keys:
+                    return []
+                admitted = []
+                positions = []
+                results = [LeaseRenewal.RETRY] * len(keys)
+                try:
+                    for index, (scope, key) in enumerate(keys):
+                        lease_remaining(deadline)
+                        try:
+                            self._security.authorize(
+                                access, scope, StorageAction.UPDATE, self._resource
+                            )
+                        except PermissionDeniedError:
+                            results[index] = LeaseRenewal.DENIED
+                            continue
+                        admitted.append((scope, key))
+                        positions.append(index)
+                    if not admitted:
+                        return results
+                    lease_remaining(deadline)
+                    renewed = member(admitted, ttl=ttl, deadline=deadline)
+                    lease_remaining(deadline)
+                    if len(renewed) != len(admitted):
+                        raise BackendError("invalid lease renewal result count")
+                except (BackendError, TimeoutError) as exc:
+                    # A transient failure must not turn an explicit denial into a retry.
+                    if LeaseRenewal.DENIED in results:
+                        logger.warning("partial lease renewal failure", exc_info=True)
+                        return results
+                    if isinstance(exc, TimeoutError):
+                        raise BackendError("lease renewal timed out") from exc
+                    raise
+                for index, result in zip(positions, renewed, strict=True):
+                    results[index] = result
+                return results
+
+            return renew_leases
 
         if name == "compare_and_swap_many":
             def compare_many(scope, writes=None, *, access=None):
@@ -122,7 +172,8 @@ class _AuthorizedStoreProxy:
 
         def authorized(*args: Any, **kwargs: Any) -> Any:
             access = kwargs.pop("access", None)
-            scope = args[0] if args and isinstance(args[0], Scope) else Scope()
+            candidate = args[0] if args else kwargs.get("scope")
+            scope = candidate if isinstance(candidate, Scope) else Scope()
             for action in _actions_for_store_method(name, args, kwargs):
                 self._security.authorize(access, scope, action, self._resource)
             return member(*args, **kwargs)
@@ -168,15 +219,16 @@ def _action_for_store_method(
         return StorageAction.UPDATE
     if name == "insert":
         return StorageAction.ADD
+    if name == "compare_and_swap":
+        fields = kwargs or {}
+        expected = args[2] if len(args) > 2 else fields.get("expected")
+        value = args[3] if len(args) > 3 else fields.get("value")
+        if expected is None:
+            return StorageAction.GET if value is None else StorageAction.ADD
+        return StorageAction.DELETE if value is None else StorageAction.UPDATE
     if name == "compare_exchange":
         replacement = args[3] if len(args) > 3 else (kwargs or {}).get("replacement")
         return StorageAction.DELETE if replacement is None else StorageAction.UPDATE
-    if name == "compare_and_swap":
-        replacement = args[3] if len(args) > 3 else (kwargs or {}).get("value")
-        if replacement is None:
-            return StorageAction.DELETE
-        expected = args[2] if len(args) > 2 else (kwargs or {}).get("expected")
-        return StorageAction.ADD if expected is None else StorageAction.UPDATE
     if name in {"update", "change_experience", "sync_experience_document"}:
         return StorageAction.UPDATE
     if name == "delete":
@@ -184,7 +236,7 @@ def _action_for_store_method(
     if name in {"search", "search_batch", "recall", "seed_ids", "incident_edges", "locate"}:
         return StorageAction.SEARCH
     if name in {
-        "get", "mget", "mget_for_recall", "exists", "scan", "list", "stat",
+        "get", "mget", "mget_for_recall", "exists", "remaining_ttl", "scan", "list", "stat",
         "profile_input_high_watermark", "profile_input_owner_scopes", "profile_input_page",
         "consolidation_vectors", "consolidation_members", "consolidation_cluster_revision",
         "summary_headers",
