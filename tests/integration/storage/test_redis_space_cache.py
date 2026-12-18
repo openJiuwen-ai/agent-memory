@@ -415,15 +415,15 @@ def test_independent_writes_and_idle_poll_do_not_wait_for_32_slow_keys(store, mo
     cache.refresh()
     ready = threading.Barrier(33)
     release = threading.Event()
-    write = store.client.set
+    write = type(store.client).set
 
-    def slow_writes(name, *args, **kwargs):
+    def slow_writes(client, name, *args, **kwargs):
         if "/memory/slow-" in name:
             ready.wait(timeout=10)
             assert release.wait(10)
-        return write(name, *args, **kwargs)
+        return write(client, name, *args, **kwargs)
 
-    monkeypatch.setattr(store.client, "set", slow_writes)
+    monkeypatch.setattr(type(store.client), "set", slow_writes)
     with ThreadPoolExecutor(max_workers=34) as pool:
         waiting = [pool.submit(store.insert, USER, f"/memory/slow-{i}", b"s") for i in range(32)]
         try:
@@ -980,13 +980,14 @@ def test_business_write_commands_and_results_with_and_without_cache(store, monke
         store.cache.refresh()
     db = store.client
     commands = []
-    execute = db.execute_command
+    execute = type(db).execute_command
 
-    def record(command, *args, **kwargs):
-        commands.append((command, args))
-        return execute(command, *args, **kwargs)
+    def record(client, command, *args, **kwargs):
+        if client.connection_pool is db.connection_pool:
+            commands.append((command, args))
+        return execute(client, command, *args, **kwargs)
 
-    monkeypatch.setattr(db, "execute_command", record)
+    monkeypatch.setattr(type(db), "execute_command", record)
     key = "/business"
     assert store.insert(USER, key, b"one", ttl=60) is None
     with pytest.raises(ConflictError):
@@ -1008,18 +1009,58 @@ def test_business_write_commands_and_results_with_and_without_cache(store, monke
     assert commands[2][1] == (name, b"three", "XX")
 
 
+@pytest.mark.parametrize(
+    "store", [{"space_query_index": False, "redis_lua": False}], indirect=True
+)
+def test_business_write_commands_no_lua_mode(store, monkeypatch):
+    """记录发送到真实连接的命令，核对整个业务序列及零脚本调用。"""
+    from jiuwen_memory.common.errors import NotFoundError
+
+    store.insert(ROOM, "/space/info", metadata())
+    commands = []
+    connection = store.client.connection_pool.connection_class
+    send = connection.send_command
+
+    def record(conn, command, *args, **kwargs):
+        commands.append(command.upper())
+        return send(conn, command, *args, **kwargs)
+
+    monkeypatch.setattr(connection, "send_command", record)
+
+    key = "/business"
+    assert store.insert(USER, key, b"one", ttl=60) is None
+    with pytest.raises(ConflictError):
+        store.insert(USER, key, b"two")
+    assert store.update(USER, key, b"three") is None
+    assert store.compare_and_swap(USER, key, b"two", None) is False
+    assert store.compare_and_swap(USER, key, b"three", b"four") is True
+    assert store.delete_if_value(USER, key, b"wrong") is False
+    assert store.delete(USER, key) is None
+    assert store.delete(USER, key) is None
+    with pytest.raises(NotFoundError):
+        store.update(USER, key, b"missing")
+
+    assert commands == [
+        "SET", "SET", "SET",
+        "WATCH", "GET", "UNWATCH",
+        "WATCH", "GET", "MULTI", "SET", "EXEC",
+        "WATCH", "GET", "UNWATCH",
+        "DEL", "DEL", "SET",
+    ]
+
+
 def test_first_build_overlapping_unobserved_write_reloads_baseline(store, monkeypatch):
     store.insert(ROOM, "/space/info", metadata())
     entered, resume = threading.Event(), threading.Event()
     db = store.client
-    original = db.set
+    original = type(db).set
 
     def pause_before_set(*args, **kwargs):
         entered.set()
         assert resume.wait(5)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(db, "set", pause_before_set)
+    monkeypatch.setattr(type(db), "set", pause_before_set)
     cache = store.cache
     reader = store.space_queries()
     with ThreadPoolExecutor() as pool:
