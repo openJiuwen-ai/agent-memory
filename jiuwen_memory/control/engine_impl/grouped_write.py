@@ -51,6 +51,8 @@ from jiuwen_memory.control.ingest_job import (
     DialogueForgetSelector,
     ForgetAccess,
     begin_ingest_write,
+    capture_ingest_receipts,
+    ingest_cancellation,
     ingest_forget,
     record_ingest_ids,
     record_ingest_units,
@@ -350,19 +352,29 @@ class GroupedWriteMixin:
         evolver = segment[0].evolver
 
         async def commit(fn, *args):
+            # 合并提取含候选生成和落盘两段，在 Evolver 的真实写入边界记账。
             try:
-                result = await self._run_blocking(_llm_lane(), fn, *args)
-            except (ExtractNotCommittedError, IngestCancelled):
+                with capture_ingest_receipts(grouped=grouped) as created_locally:
+                    result = await self._run_blocking(_llm_lane(), fn, *args)
+                extracted = _record_extract_result(
+                    segment, result.result if grouped else result, created_locally,
+                )
+            except ExtractNotCommittedError:
                 raise
             except Exception as exc:  # 提交入口已执行，无法确认整批的落盘状态。
+                if isinstance(exc, IngestCancelled) and exc.before_memory_commit:
+                    raise
                 if grouped:
+                    state = ingest_cancellation.get()
+                    if state is not None:
+                        # 插件可能没有调用提交钩子。此时只标风险，不重新检查取消或覆盖原异常。
+                        state.write_started = True
                     self.write_signals.record(
                         DegradeEvent.UNKNOWN_NO_REPLAY, scope=_segment_scope(segment),
                         batch_size=len(segment), reason=type(exc).__name__,
                     )
                 raise
-            record_ingest_ids((result.result if grouped else result).created_ids)
-            return result
+            return result if grouped else extracted
 
         if guard is None:
             if grouped:
@@ -489,8 +501,9 @@ class GroupedWriteMixin:
                     return
                 begin_ingest_write()
                 active = [u for entry in entries for u in entry.units]
-                grouped = await self._run_blocking(_llm_lane(), commit, active)
-                record_ingest_ids(grouped.result.created_ids)
+                with capture_ingest_receipts() as created_locally:
+                    grouped = await self._run_blocking(_llm_lane(), commit, active)
+                _record_extract_result(entries, grouped.result, created_locally)
                 _distribute(entries, positions, outcomes, active, grouped, self.write_signals)
                 self._trace_segment(entries, grouped.result, merged=merged)
             except Exception as exc:
@@ -768,6 +781,33 @@ def _forget_candidates(
             if uid not in units:
                 units[uid] = access.get(uid)
     return [u for u in units.values() if _eligible_forget_target(u, scope)]
+
+
+def _record_extract_result(
+    segment: list[PreparedWrite], result: EvolveResult, created_locally: dict[str, bool],
+) -> EvolveResult:
+    state = ingest_cancellation.get()
+    if state is None:
+        return result
+    # 旧插件可能只报告创建。修改既有记忆同样阻止重放，但不能计作新增 ID。
+    changed_fields = (
+        "updated_ids", "superseded_ids", "forgotten_ids", "archived_ids",
+        "document_published", "profile_updated", "consolidation_changes",
+    )
+    if any(getattr(result, field, None) for field in changed_fields):
+        state.write_started = True
+    if result.created_units:
+        record_ingest_units(result.created_units)
+    else:
+        # 跨域同名时只回读一次本次新建的本域记忆。无回执的旧式 ID 仍按输入域解释。
+        if created_locally:
+            ids = [
+                uid for uid in dict.fromkeys(result.created_ids) if created_locally.get(uid, True)
+            ]
+            if ids != result.created_ids:
+                result = replace(result, created_ids=ids)
+        record_ingest_ids(_segment_scope(segment), result.created_ids)
+    return result
 
 
 def _segment_scope(segment: list[PreparedWrite]) -> Scope | None:

@@ -3,25 +3,29 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+import asyncio
+import math
+from collections.abc import Callable, Coroutine, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from jiuwen_memory.common.errors import ConflictError, NotFoundError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import MEMORY_KEY_PREFIX, FilterExpr, Scope
-from jiuwen_memory.storage.kv import KvProducer
+from jiuwen_memory.storage.kv import KvProducer, kv_call_timeout
 from jiuwen_memory.storage.migration import MigrationRecord, opaque_location
 
 from .._pg import PgStoreBase, _quote_ident, pg_scope_clause
 from .._support import read_ssl_config, wrap_backend
 from ..base import StoreType
 from ..capability import StoreCapability
-from ..kv import ConditionalKV, KVStore
+from ..kv import ConditionalKV, LeaseRenewal, LeaseRenewingKVStore, lease_remaining
 from ..types import KVMemoryListResult
 from .memory_list import list_memory_entries
 
 
-class PostgresKVStore(PgStoreBase, KVStore, ConditionalKV):
+class PostgresKVStore(PgStoreBase, LeaseRenewingKVStore, ConditionalKV):
     """一张 PostgreSQL 表承载全部 scope 的 bytes 值与 TTL。
 
     同时实现 :class:`~storage.kv.ConditionalKV`（``INSERT ... ON CONFLICT``、
@@ -60,6 +64,83 @@ class PostgresKVStore(PgStoreBase, KVStore, ConditionalKV):
             config_namespace=config_namespace,
             config_dsn_field="dsn",
         )
+        self._bound_dsn: ContextVar[str | None] = ContextVar("postgres_kv_bound", default=None)
+
+    @staticmethod
+    def _run(coro: Coroutine[Any, Any, Any], timeout: float | None = None) -> Any:
+        budget = kv_call_timeout.get()
+        if budget is not None:
+            # Cancel the operation on the pool loop, including time spent acquiring a slot.
+            coro = asyncio.wait_for(coro, timeout=budget)
+        return PgStoreBase._run(coro, timeout)
+
+    def _resolved_dsn(self) -> str:
+        return self._bound_dsn.get() or super()._resolved_dsn()
+
+    def _renew_leases(self, keys, ttl, deadline) -> list[LeaseRenewal]:
+        identities = [(*self._scope_params(scope), key) for scope, key in keys]
+        columns = "scope_org, scope_space, scope_user, scope_agent, scope_session, key"
+        # Six arrays keep the parameter count independent of the number of jobs.
+        arrays = ", ".join(f"${i}::text[]" for i in range(1, 7))
+        predicate = f"({columns}) IN (SELECT * FROM unnest({arrays}))"
+        select = f"SELECT {columns} FROM {self._table_ref} WHERE {predicate}"
+        update = f"""
+            UPDATE {self._table_ref}
+            SET expires_at = greatest(
+                expires_at, extract(epoch from clock_timestamp()) + $7::float8
+            )
+            WHERE {predicate} AND expires_at > extract(epoch from clock_timestamp())
+            RETURNING {columns}
+        """
+
+        def remaining():
+            return lease_remaining(deadline)
+
+        async def renew(pool):
+            async with (
+                asyncio.timeout(remaining()),
+                pool.acquire(timeout=remaining()) as conn,
+                conn.transaction(isolation="read_committed"),
+            ):
+                millis = math.ceil(remaining() * 1000)
+                await conn.execute(f"SET LOCAL statement_timeout = {millis}", timeout=remaining())
+
+                async def fetch_keys(statement, records, *args):
+                    if not records:
+                        return set()
+                    rows = await conn.fetch(
+                        statement, *zip(*records, strict=True), *args, timeout=remaining(),
+                    )
+                    return {tuple(row) for row in rows}
+
+                locked = await fetch_keys(select + " FOR UPDATE SKIP LOCKED", identities)
+                renewed = await fetch_keys(update, locked, ttl)
+                # A row visible to a plain read may also be pending deletion. Only a
+                # committed, never-recreated job identity can make absence conclusive.
+                retry = await fetch_keys(select, set(identities) - locked)
+                remaining()
+            return [
+                LeaseRenewal.RENEWED if k in renewed else
+                LeaseRenewal.RETRY if k in retry else LeaseRenewal.LOST
+                for k in identities
+            ]
+
+        with wrap_backend("postgres lease renewal"):
+            pool = self._get_pool(remaining)
+            return self._run(renew(pool))
+
+    def coordination_key(self) -> tuple[str, str]:
+        kind, digest = self.migration_identity()
+        return kind, digest.hex()
+
+    @contextmanager
+    def bind_coordination(self, key: tuple[str, str | int]) -> Iterator[None]:
+        token = self._bound_dsn.set(self._resolved_dsn())
+        try:
+            with super().bind_coordination(key):
+                yield
+        finally:
+            self._bound_dsn.reset(token)
 
     # -- ConditionalKV（F09 D6）：整值比较的原子条件操作 ------------------------- #
 
@@ -116,6 +197,9 @@ class PostgresKVStore(PgStoreBase, KVStore, ConditionalKV):
             rows = self._fetch_all(statement, (*params, keys))
         return {str(row[0]): bytes(row[1]) for row in rows}
 
+    def supports_remaining_ttl(self) -> bool:
+        return True
+
     def remaining_ttl(self, scope: Scope, key: str) -> float | None:
         clause, params = pg_scope_clause(scope, exact=True)
         statement = f"""
@@ -164,7 +248,7 @@ class PostgresKVStore(PgStoreBase, KVStore, ConditionalKV):
             {StoreCapability.CONDITIONAL_KV, StoreCapability.RESOURCE_DESCRIPTOR}
         )
 
-    def migration_identity(self) -> object:
+    def migration_identity(self) -> tuple[str, bytes]:
         return opaque_location("postgres", self._resolved_dsn(), self._table_ref)
 
     def health(self) -> None:

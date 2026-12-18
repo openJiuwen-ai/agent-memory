@@ -105,7 +105,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 - 隐私保护文档模式下，Dreaming 整文档的正文单独保护，保留游标和来源证明，巩固改写受保护正文时通过脱敏提交路径。
 - 默认本地用户的 Dreaming 画像存放于文档根下的 `memory/dreaming/user_profile.md`。其他用户范围通过摘要使用各自的子目录。看门狗跳过当前和旧版画像路径，画像正文及其游标由画像流程共同维护。
 
-- **显式维护能力**：内置 KV 通过公开 migration_identity、原子 compare_exchange 和声明过的有界 migration_records 迭代支持受控维护，不回退全量 scan。内存 KV 的读写、枚举和 CAS 在实例方法内持有同一把锁，过期清理也在锁内；SQLite 的 insert/CAS 在取得实例锁和数据库写锁后检查状态与到期时间，冲突插入不覆盖。EncryptedKV 的扫描/迁移能力不用于正常读取，保留到期语义且不复活扫描后消失的记录。缺少可靠枚举/CAS 时明确不支持。
+- **显式维护能力**：内置 KV 通过公开 migration_identity、原子 compare_exchange 和声明过的有界 migration_records 迭代支持受控维护，不回退全量 scan。内存 KV 的读写、枚举和 CAS 在实例方法内持有同一把锁，过期清理也在锁内；SQLite 的 insert、update 和 CAS 在取得实例锁和数据库写锁后检查状态与到期时间；update 对缺失或已过期的键抛 NotFoundError，等待写锁的续租请求不能复活过期记录。EncryptedKV 的扫描/迁移能力不用于正常读取，保留到期语义且不复活扫描后消失的记录。缺少可靠枚举/CAS 时明确不支持。
 
 - **统一静态加密准入**：`StoreManagerProducer.resolve` 在开关开启时验证完整
   encryption_inventory，清单与公开端口须为同一对象。Composite manager 通过 Producer
@@ -238,8 +238,10 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 - **归属协议**：归属记录状态 `pending`/`active`/`cleaning`（F09 D16 另加 `moving`）+ 操作 token + 存储侧时间；
   数据只用原子创建写入，删除先占位再删数据、最后按 token 删归属；超期 `pending` 由
   `reconcile()` 在线清理，遗留 `cleaning` 只在 `include_cleaning=True`（维护窗口）清理。
-- **保留前缀** `/__shard_placement/`：外部 `insert/update/delete/get/exists` 一律
+- **保留前缀** `/__shard_placement/`：外部 `insert/update/delete/get/exists/compare_and_swap/remaining_ttl` 一律
   `ValidationError`；`scan`/`list`/`scopes` 不暴露控制记录。
+- **透传键协调**：分片 KV 的共享记录能力、CAS、TTL 查询与协调绑定由 passthrough 提供。
+  `/memory/` 沿用分片归属协议，通用 CAS 拒绝写入此前缀。
 - **加密分层**：`encrypted` 只包物理分片表 / passthrough / 归属存储，不再包
   `shard_routed` 包装层；`protect_ports` 跳过 `SHARD_ROUTED` 端口，并把受保护的具名依赖
   回绑进包装层（`rebind_dependencies`），避免二次加密与绕过保护。
@@ -377,6 +379,15 @@ Milvus 向量后端的 `load_timeout`（默认 30s，须为有限正数）用于
 4. KVStore 的 `ttl` 单位为秒（float），`0` 表示永不过期。`remaining_ttl` 契约：
    **永久记录返回 `0.0`；key 缺失、已过期但尚未物理删除、或后端无法给出剩余 TTL 一律返回
    `None`**。迁移 / 重新分区只在非 `None` 时写目标，避免把过期记录迁成永久副本。
+   声明 `supports_remaining_ttl()` 的后端把 `None` 用于缺失/过期，并在 TTL 读取时保留过期记录。
+   协调绑定固定路由端口与 SQLite 实际打开的路径、Redis 连接参数或 PostgreSQL DSN 和表。
+   摄入续租只走 `renew_leases`，按完整 Scope 和租约键逐项原子判活、延长到期时间，不写值。
+   授权代理逐项校验 UPDATE，明确拒绝的键不得下传。整轮共用单调时钟绝对期限。
+   Redis 和 PostgreSQL 复用物理资源摘要校验绑定。监控超时只作用于后台调用，Redis 使用
+   独立连接池，前后台都以 bytes 收发，URL 不能覆盖解码方式。PostgreSQL 在池所在事件循环上
+   取消超时的查询。SQLite 后台单键读取与过期清理共用本次调用的锁等待预算，退出前恢复
+   原 busy_timeout。SQLite 在获得写锁后判断到期，
+   过期租约不能恢复，且只检查缺失的 CAS 保留已过期的行。
    `backend_info()` 提供启动诊断。SQLite 返回解析后的路径，隐私、加密及动态路由包装转发到
    当前底层实例。分片路由涉及归属存储、分片和透传存储，返回路由后端名称和 `None` 路径。
 5. GraphStore 的 `seed_ids` 用于图召回时定位入口节点，匹配语义由后端定义（允许实现差异）；
@@ -509,7 +520,7 @@ CompositeStoreManager 实现该方法，返回显式绑定受管 KV 的领域门
 该门面仍执行 memory_unit 授权并通过受管 KV 代理读数，不借用默认数据面的真源端口、
 文档模式或召回配置，不注册或替换 manager 的具名数据面。
 
-KV 与 DomainStore 不提供 compare_and_swap / 条件更新（原仅服务角色记忆派生 updated，已随 updated 推迟一并删除，见 S06「原子条件更新」）；Registry 并发依赖单写者声明。
+KVStore 通过 supports_compare_and_swap 声明单键原子条件写能力；DomainStore 的领域更新契约独立，Registry 并发仍依赖单写者声明。参见 S06「原子条件更新」。
 
 SQLite Registry 单写声明使用固定路径旁的锁文件，POSIX 用非阻塞 flock，Windows 用
 msvcrt 非阻塞字节锁；重复写者返回 ConflictError，release/close 必须关闭持锁句柄。

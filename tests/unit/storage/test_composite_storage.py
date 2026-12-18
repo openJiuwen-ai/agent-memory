@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from time import monotonic
+
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 from typing import Any
 
 import pytest
 
 from jiuwen_memory.common.errors import (
+    BackendError,
     PermissionDeniedError,
     UnsupportedStorageCapabilityError,
     ValidationError,
@@ -32,7 +35,7 @@ from jiuwen_memory.config import AssemblyContext
 from jiuwen_memory.storage.bootstrap import register_backends
 from jiuwen_memory.storage.domain_store_impl import CompositeDomainStore
 from jiuwen_memory.storage.fulltext_impl.in_memory_fulltext_store import InMemoryFulltextStore
-from jiuwen_memory.storage.kv import KvProducer
+from jiuwen_memory.storage.kv import KvProducer, LeaseRenewal
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 from jiuwen_memory.storage.markdown_impl.local_markdown_store import LocalMarkdownStore
 from jiuwen_memory.storage.security import StorageAccessContext, StorageAction, StorageSecurity
@@ -1114,3 +1117,177 @@ def test_atomic_batch_authorizes_every_scope_before_writing(explicit_owner):
         else:
             proxy.compare_and_swap_many(writes)
     assert kv.get(owner, "a") == kv.get(other, "b") == b"old"
+
+
+def test_ingest_uses_only_tenant_crud_permissions():
+    from threading import Event
+
+    from jiuwen_memory.control.job_impl.ingest_job import InProcessIngestJobController
+
+    target = Scope(org="tenant", space="team", user="alice")
+    started, finish = Event(), Event()
+
+    class TenantPolicy(StorageSecurity):
+        def authorize(self, access, scope, action, resource):
+            if scope != target or action is StorageAction.ADMIN:
+                raise PermissionDeniedError(f"{scope.org}: {action.value}")
+
+    store = make_storage(kv=InMemoryKVStore(), security=TenantPolicy()).kv()
+    controller = InProcessIngestJobController(kv=store)
+
+    def work():
+        started.set()
+        assert finish.wait(5)
+        return []
+
+    try:
+        job = controller.submit(scope=target, payload_id="p", source_ref="s", task=work).job
+        assert started.wait(5)
+        assert controller.status(job.id, scope=target).status == "running"
+        controller.cancel(job.id, scope=target)
+    finally:
+        finish.set()
+        controller.close()
+    assert controller.status(job.id, scope=target).status == "cancelled"
+
+
+@pytest.mark.parametrize("keywords", [True, False])
+def test_authorized_kv_cas_classifies_conditional_crud(keywords):
+    scope = Scope(org="tenant", user="a")
+    operations = []
+
+    class Recorder(StorageSecurity):
+        def authorize(self, access, actual, action, resource):
+            assert actual == scope
+            operations.append(action)
+
+    store = make_storage(kv=InMemoryKVStore(), security=Recorder()).kv()
+    for expected, value in [(None, b"a"), (b"a", b"b"), (b"b", None), (None, None)]:
+        if keywords:
+            assert store.compare_and_swap(scope=scope, key="claim", expected=expected, value=value)
+        else:
+            assert store.compare_and_swap(scope, "claim", expected, value)
+    assert operations == [StorageAction.ADD, StorageAction.UPDATE, StorageAction.DELETE,
+                          StorageAction.GET]
+
+
+def test_ingest_race_loser_reuses_winner_when_cleanup_denied(monkeypatch):
+    from jiuwen_memory.control.job_impl.ingest_job import InProcessIngestJobController
+
+    class DenyDelete(StorageSecurity):
+        def authorize(self, access, scope, action, resource):
+            if action is StorageAction.DELETE:
+                raise PermissionDeniedError(action.value)
+
+    kv = make_storage(kv=InMemoryKVStore(), security=DenyDelete()).kv()
+    winner = InProcessIngestJobController(kv=kv)
+    loser = InProcessIngestJobController(kv=kv)
+    args = dict(scope=Scope(org="tenant", user="alice"), payload_id="p", source_ref="s")
+    claim = loser._shared.claim
+    executions = []
+
+    def publish_winner(job, previous):
+        winner.submit(**args, task=lambda: executions.append("winner") or [])
+        return claim(job, previous)
+
+    monkeypatch.setattr(loser._shared, "claim", publish_winner)
+    try:
+        result = loser.submit(**args, task=lambda: executions.append("loser") or [])
+        assert result.reused
+    finally:
+        winner.close()
+        loser.close()
+    assert executions == ["winner"]
+
+
+def test_renew_authorizes_each_scope(monkeypatch):
+    allowed = Scope(org="tenant", user="a", session="yes")
+    denied = Scope(org="tenant", user="a", session="no")
+    key = "/ingest/leases/shared-name"
+    raw = InMemoryKVStore()
+    for scope in (allowed, denied):
+        raw.insert(scope, key, b"original", ttl=30)
+    access = StorageAccessContext(actor=allowed)
+    checks = []
+
+    class Policy(StorageSecurity):
+        def authorize(self, context, scope, action, resource):
+            assert context is access and action is StorageAction.UPDATE
+            checks.append(scope)
+            if scope == denied:
+                raise PermissionDeniedError("denied")
+
+    store = make_storage(kv=raw, security=Policy()).kv()
+    assert store.supports_lease_renewal()
+    assert not checks
+    keys = [(denied, key), (allowed, key), (allowed, key + "2")]
+    results = store.renew_leases(keys, ttl=90, deadline=monotonic() + 2, access=access)
+    assert results == [LeaseRenewal.DENIED, LeaseRenewal.RENEWED, LeaseRenewal.LOST]
+    assert checks == [denied, allowed, allowed]
+    assert raw.remaining_ttl(allowed, key) > 80
+    assert raw.remaining_ttl(denied, key) <= 30
+    monkeypatch.setattr(raw, "renew_leases", lambda *a, **kw: pytest.fail("no admitted keys"))
+    assert store.renew_leases(keys[:1], ttl=90, deadline=monotonic() + 2, access=access) == [
+        LeaseRenewal.DENIED
+    ]
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "timeout", "late"])
+def test_renew_authorization_failure_does_not_reach_storage(monkeypatch, failure):
+    from jiuwen_memory.storage import kv
+
+    now = 0.0
+
+    class Policy(StorageSecurity):
+        def authorize(self, context, scope, action, resource):
+            nonlocal now
+            if failure == "unavailable":
+                raise BackendError("policy unavailable")
+            if failure == "timeout":
+                raise TimeoutError
+            now = 2.0
+
+    raw = InMemoryKVStore()
+    store = make_storage(kv=raw, security=Policy()).kv()
+    monkeypatch.setattr(raw, "renew_leases", lambda *a, **kw: pytest.fail("authorization failed"))
+    monkeypatch.setattr(kv.time, "monotonic", lambda: now)
+    with pytest.raises(BackendError):
+        store.renew_leases([(Scope(user="a"), "/ingest/leases/j")], ttl=30, deadline=1.0)
+
+
+@pytest.mark.parametrize("failure", ["late_denial", "policy", "timeout", "backend", "late_reply"])
+def test_renew_keeps_explicit_denials_when_other_results_are_unknown(monkeypatch, failure):
+    from jiuwen_memory.storage import kv
+
+    now = 0.0
+    keys = [(Scope(user=user), "/ingest/leases/j") for user in ("allowed", "denied", "other")]
+
+    class Policy(StorageSecurity):
+        def authorize(self, context, scope, action, resource):
+            nonlocal now
+            if scope.user == "denied":
+                if failure == "late_denial":
+                    now = 2.0
+                raise PermissionDeniedError("denied")
+            if scope.user == "other":
+                if failure == "policy":
+                    raise BackendError("policy unavailable")
+                if failure == "timeout":
+                    raise TimeoutError
+
+    def renew(admitted, **options):
+        nonlocal now
+        assert failure in {"backend", "late_reply"}
+        assert admitted == [keys[0], keys[2]]
+        if failure == "backend":
+            raise BackendError("storage unavailable")
+        now = 2.0
+        return [LeaseRenewal.RENEWED, LeaseRenewal.RENEWED]
+
+    raw = InMemoryKVStore()
+    store = make_storage(kv=raw, security=Policy()).kv()
+    monkeypatch.setattr(raw, "renew_leases", renew)
+    monkeypatch.setattr(kv.time, "monotonic", lambda: now)
+    assert store.renew_leases(keys, ttl=30, deadline=1.0) == [
+        LeaseRenewal.RETRY, LeaseRenewal.DENIED, LeaseRenewal.RETRY,
+    ]

@@ -13,10 +13,14 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from threading import Lock
 from typing import Any
+from urllib.parse import unquote_plus
 
 from jiuwen_memory.common.errors import (
     BackendError,
@@ -27,7 +31,7 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.type_def import MEMORY_KEY_PREFIX, FilterExpr, Scope
-from jiuwen_memory.storage.kv import KvProducer
+from jiuwen_memory.storage.kv import KvProducer, kv_call_timeout
 from jiuwen_memory.storage.migration import MigrationRecord, opaque_location
 
 from .._support import (
@@ -42,10 +46,13 @@ from .._support import (
 )
 from ..base import StoreType
 from ..capability import StoreCapability
-from ..kv import ConditionalKV, KVStore
+from ..kv import ConditionalKV, LeaseRenewal, LeaseRenewingKVStore, lease_remaining
 from ..types import KVMemoryListResult
 from .memory_list import list_memory_entries
 from .redis_space_cache import RedisSpaceCache, RedisSpaceReader
+
+_RENEWAL_DEADLINE: ContextVar[float | None] = ContextVar("redis_renewal_deadline", default=None)
+_MONITOR_TIMEOUT = 5.0
 
 
 def _escape_redis_glob(prefix: str) -> str:
@@ -53,7 +60,7 @@ def _escape_redis_glob(prefix: str) -> str:
     return re.sub(r"([\\*?\[\]])", r"\\\1", prefix)
 
 
-class RedisKVStore(KVStore, ConditionalKV):
+class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
     """Redis KV 后端；支持构造期 url/host 与运行时 ``kv_store.*`` 晚绑定。
 
     **部署形态：仅支持单机 / 主从（含 Sentinel 的普通客户端场景）**。客户端固定为
@@ -102,8 +109,10 @@ class RedisKVStore(KVStore, ConditionalKV):
             lambda: self.client, space_query_batch_size, self._space_cache
         )
         self._options = dict(options)
-        self._client: Any = None
-        self._client_fingerprint: object | None = None
+        self._bound_key: ContextVar[tuple | None] = ContextVar("redis_kv_bound", default=None)
+        self._client_lock = Lock()
+        # Background socket limits must not change the foreground connection pool.
+        self._clients: dict[bool, tuple[tuple, Any]] = {}
 
     @property
     def client(self) -> Any:
@@ -113,8 +122,25 @@ class RedisKVStore(KVStore, ConditionalKV):
         晚绑定；指纹变化时重建客户端。
         """
         key = self._client_key()
-        if self._client is not None and self._client_fingerprint == key:
-            return self._client
+        deadline = _RENEWAL_DEADLINE.get()
+        background = deadline is not None or kv_call_timeout.get() is not None
+        if not self._client_lock.acquire(timeout=lease_remaining(deadline) if deadline else -1):
+            raise BackendError("redis lease renewal client lock timeout")
+        try:
+            monitor = self._clients.get(True)
+            if monitor is not None and monitor[0] != key:
+                monitor[1].connection_pool.retire()
+                del self._clients[True]
+            cached = self._clients.get(background)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            client = self._create_client(key, _MONITOR_TIMEOUT if background else None)
+            self._clients[background] = (key, client)
+            return client
+        finally:
+            self._client_lock.release()
+
+    def _create_client(self, key: tuple, timeout: float | None) -> Any:
         try:
             import redis
         except ImportError as exc:  # 依赖缺失归一为后端不可用
@@ -122,19 +148,106 @@ class RedisKVStore(KVStore, ConditionalKV):
                 "redis client not installed (pip install redis)"
             ) from exc
         with wrap_backend("redis connect"):
+            options = dict(self._options, decode_responses=False)
             if key[0] == "url":
-                # url 里的 query 参数优先级高于此处 kwargs（redis-py 解析顺序所致）。
-                self._client = redis.Redis.from_url(
-                    key[1], decode_responses=False, **self._options
-                )
+                # redis-py gives URL parameters precedence, even the string "false".
+                # Keep the original URL for binding and preserve other options verbatim.
+                url, _, query = key[1].partition("#")[0].partition("?")
+                params = [
+                    item for item in query.split("&")
+                    if item and unquote_plus(item.partition("=")[0]) != "decode_responses"
+                ]
+                if params:
+                    url += "?" + "&".join(params)
+                if timeout is None:
+                    return redis.Redis.from_url(url, **options)
+                # Parse first so URL options cannot override the monitor's limits.
+                options.update(redis.connection.parse_url(url))
             else:
-                conn = self._resolved_host_conn()
-                self._client = redis.Redis(decode_responses=False, **conn)
-        self._client_fingerprint = key
-        return self._client
+                _, host, port, db, password = key
+                options.update(host=host, port=port, db=db, password=password)
+                if timeout is None:
+                    return redis.Redis(**options)
 
-    @staticmethod
-    def _namespaced(scope: Scope, key: str) -> str:
+            from redis.backoff import NoBackoff
+            from redis.retry import Retry
+
+            # The monitor owns retries. Bound each connect / socket wait.
+            options.update(retry=Retry(NoBackoff(), 0), retry_on_timeout=False)
+            for name in ("socket_timeout", "socket_connect_timeout"):
+                options[name] = min(options.get(name) or timeout, timeout)
+
+            class MonitorConnection(options.pop("connection_class", redis.Connection)):
+                """Only the exclusive borrower changes the live socket and driver limits."""
+
+                def apply_budget(self):
+                    deadline = _RENEWAL_DEADLINE.get()
+                    budget = lease_remaining(deadline) if deadline else kv_call_timeout.get()
+                    if budget is None:
+                        budget = timeout
+                    self.socket_connect_timeout = min(options["socket_connect_timeout"], budget)
+                    self.socket_timeout = min(options["socket_timeout"], budget)
+                    if self._sock is not None:
+                        self._sock.settimeout(self.socket_timeout)
+
+                def restore_timeouts(self):
+                    self.socket_connect_timeout = options["socket_connect_timeout"]
+                    self.socket_timeout = options["socket_timeout"]
+                    if self._sock is not None:
+                        self._sock.settimeout(self.socket_timeout)
+
+                def _connect(self):
+                    self.apply_budget()
+                    return super()._connect()
+
+                def send_packed_command(self, *args, **kwargs):
+                    self.apply_budget()
+                    return super().send_packed_command(*args, **kwargs)
+
+                def read_response(self, *args, **kwargs):
+                    try:
+                        self.apply_budget()
+                        return super().read_response(*args, **kwargs)
+                    except redis.exceptions.ResponseError:
+                        # Redis sent a complete reply. redis-py may handle it during
+                        # the handshake and still need to read the next reply.
+                        raise
+                    except BaseException:
+                        # The deadline can expire after send but before entering redis-py.
+                        self.disconnect()
+                        raise
+
+            class MonitorPool(redis.ConnectionPool):
+                retired = False
+
+                def retire(self):
+                    self.retired = True
+                    self.disconnect(inuse_connections=False)
+
+                def get_connection(self, *args, **kwargs):
+                    if self.retired:
+                        raise BackendError("redis monitor pool retired")
+                    return super().get_connection(*args, **kwargs)
+
+                def make_connection(self):
+                    connection = super().make_connection()
+                    # redis-py 5.0.0 resets Unix socket_timeout in its base initializer.
+                    connection.socket_timeout = self.connection_kwargs["socket_timeout"]
+                    return connection
+
+                def release(self, connection):
+                    connection.restore_timeouts()
+                    super().release(connection)
+                    if self.retired:
+                        self.disconnect(inuse_connections=False)
+
+            pool = MonitorPool(connection_class=MonitorConnection, **options)
+            return redis.Redis(connection_pool=pool)
+
+    @classmethod
+    def _namespaced(cls, scope: Scope, key: str) -> str:
+        if key.startswith("/ingest/") and not cls.migration_scope_supported(scope):
+            raise ValidationError("Redis cannot represent this ingest scope without aliasing")
         return f"{scope_namespace(scope)}:{key}"
 
     @staticmethod
@@ -150,10 +263,24 @@ class RedisKVStore(KVStore, ConditionalKV):
             {StoreCapability.CONDITIONAL_KV, StoreCapability.RESOURCE_DESCRIPTOR}
         )
 
-    def migration_identity(self) -> object:
+    def coordination_key(self) -> tuple[str, str]:
+        kind, digest = self.migration_identity()
+        return kind, digest.hex()
+
+    @contextmanager
+    def bind_coordination(self, key: tuple[str, str | int]) -> Iterator[None]:
+        token = self._bound_key.set(self._client_key())
+        try:
+            with super().bind_coordination(key):
+                yield
+        finally:
+            self._bound_key.reset(token)
+
+    def migration_identity(self) -> tuple[str, bytes]:
         return opaque_location("redis", self._client_key())
 
-    def migration_scope_supported(self, scope: Scope) -> bool:
+    @staticmethod
+    def migration_scope_supported(scope: Scope) -> bool:
         """段可逆，故只有取值本身不能渲染（``..``、NUL 等）时才无法解释该 scope。"""
         try:
             segments = scope_segments(scope)
@@ -178,11 +305,12 @@ class RedisKVStore(KVStore, ConditionalKV):
         """Release an owned client; assembly stops readers before closing dependencies."""
         if self._space_cache is not None:
             self._space_cache.close()
-        if self._client is not None:
-            with wrap_backend("redis close"):
-                self._client.close()
-            self._client = None
-            self._client_fingerprint = None
+        with self._client_lock, wrap_backend("redis close"):
+            for background, (_, client) in self._clients.items():
+                client.close()
+                if background:
+                    client.connection_pool.retire()
+            self._clients.clear()
 
     def _observe(self, scope, key, **known):
         if self._space_cache is None:
@@ -201,6 +329,31 @@ class RedisKVStore(KVStore, ConditionalKV):
     @staticmethod
     def supports_compare_and_swap() -> bool:
         return True
+
+    def _renew_leases(self, keys, ttl, deadline) -> list[LeaseRenewal]:
+        script = """
+        local target = tonumber(ARGV[1])
+        local results = {}
+        for i, key in ipairs(KEYS) do
+            local remaining = redis.call('PTTL', key)
+            if remaining <= 0 then
+                results[i] = 0
+            elseif remaining >= target then
+                results[i] = 1
+            else
+                results[i] = redis.call('PEXPIRE', key, ARGV[1])
+            end
+        end
+        return results
+        """
+        names = [self._namespaced(scope, key) for scope, key in keys]
+        token = _RENEWAL_DEADLINE.set(deadline)
+        try:
+            with wrap_backend("redis lease renewal"):
+                results = self.client.eval(script, len(names), *names, math.ceil(ttl * 1000))
+                return [LeaseRenewal.RENEWED if value else LeaseRenewal.LOST for value in results]
+        finally:
+            _RENEWAL_DEADLINE.reset(token)
 
     def compare_and_swap(self, scope, key, expected, value) -> bool:
         script = """
@@ -364,13 +517,18 @@ class RedisKVStore(KVStore, ConditionalKV):
 
     def scan(self, scope: Scope, prefix: str = "") -> list[tuple[str, bytes]]:
         """扫描 ``scope`` 下全部 ``(key, value)``（可选 ``prefix`` 过滤）。"""
-        ns = f"{scope_namespace(scope)}:"  # 该 scope 的命名空间前缀
-        full_prefix = ns + prefix
+        full_prefix = self._namespaced(scope, prefix)
+        ns = full_prefix.removesuffix(prefix)
+        # Broad scans still expose ordinary keys, but must filter aliased ingest
+        # records before MGET just like other foreign keys.
+        hide_ingest = "/ingest/".startswith(prefix) and not self.migration_scope_supported(scope)
         pattern = _escape_redis_glob(full_prefix) + "*"
         with wrap_backend(f"redis scan {prefix!r}"):
             keys = []
             for raw in self.client.scan_iter(match=pattern):
                 key = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+                if hide_ingest and key.startswith(f"{ns}/ingest/"):
+                    continue
                 if key.startswith(full_prefix):
                     keys.append(raw)
             values = self.client.mget(keys) if keys else []
@@ -512,6 +670,9 @@ class RedisKVStore(KVStore, ConditionalKV):
         conn = self._resolved_host_conn()
         return f"{conn.get('host')}:{conn.get('port')}/{conn.get('db')}"
 
+    def supports_remaining_ttl(self) -> bool:
+        return True
+
     def remaining_ttl(self, scope: Scope, key: str) -> float | None:
         name = self._namespaced(scope, key)
         with wrap_backend(f"redis ttl {key!r}"):
@@ -580,8 +741,11 @@ class RedisKVStore(KVStore, ConditionalKV):
             **self._options,
         }
 
-    def _client_key(self) -> object:
+    def _client_key(self) -> tuple:
         """当前连接指纹：有 url 用 url；否则用 host 四元组。"""
+        bound = self._bound_key.get()
+        if bound is not None:
+            return bound
         url = self._resolved_url()
         if url:
             return ("url", url)

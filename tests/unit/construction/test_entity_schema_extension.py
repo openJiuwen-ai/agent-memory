@@ -63,6 +63,7 @@ from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.entity_store import EntityStore
 from jiuwen_memory.storage.types import IndexWriteMode
 from tests.support.scoped_authenticator import ScopedAuthenticator
+from tests.unit.construction.fixtures import capture_created
 
 pytestmark = pytest.mark.unit
 
@@ -1020,6 +1021,39 @@ def _evolver(extractor, **options) -> tuple[SchemaOrchestratingEvolver, _Storage
     return evolver, storage, index
 
 
+def test_schema_second_source_fails(monkeypatch) -> None:
+    evolver, storage, index = _evolver(SimpleNamespace())
+    build = index.build
+
+    def fail_second(units):
+        if units[0].id == "two":
+            raise RuntimeError("second source")
+        build(units)
+
+    monkeypatch.setattr(index, "build", fail_second)
+    with capture_created() as created, pytest.raises(RuntimeError, match="second source"):
+        evolver.evolve_grouped([_source("one"), _source("two")])
+    assert list(storage.units) == ["one"]
+    assert created == [(Scope(org="org", user="user"), "one")]
+
+
+def test_schema_writeback_fails(monkeypatch) -> None:
+    source = _source()
+    prop = _source("prop")
+    prop.provenance = [source.id]
+    prop.system_metadata["schema_entity_name"] = "Alice"
+    evolver, storage, index = _evolver(SimpleNamespace(extract=lambda units, context: [prop]))
+
+    def fail_update(units, *, mode):
+        raise RuntimeError("source writeback")
+
+    monkeypatch.setattr(index, "update", fail_update)
+    with capture_created() as created, pytest.raises(RuntimeError, match="source writeback"):
+        evolver.evolve_grouped([source])
+    assert list(storage.units) == ["source-1", "prop"]
+    assert created == [(source.scope, "source-1"), (source.scope, "prop")]
+
+
 def test_schema_failure_keeps_searchable_source_memory() -> None:
     class FailingExtractor:
         @staticmethod
@@ -1029,9 +1063,9 @@ def test_schema_failure_keeps_searchable_source_memory() -> None:
 
     evolver, storage, index = _evolver(FailingExtractor())
     source = _source()
-    result = evolver.evolve([source], EvolveMode.EXTRACT)
+    created_ids = evolver.evolve([source], EvolveMode.EXTRACT).created_ids
 
-    assert result.created_ids == [source.id]
+    assert created_ids == [source.id]
     assert index.ids == [source.id]
     assert storage.units[source.id].system_metadata["schema_source_evidence"] is True
     assert storage.units[source.id].user_metadata == {"dataset": "test"}
@@ -1046,9 +1080,9 @@ def test_invalid_sources_after_all_retries_keep_only_source_memory() -> None:
     extractor = EntitySchemaExtractor(llm=llm, schema=_catalog())
     evolver, storage, index = _evolver(extractor)
 
-    result = evolver.evolve([source], EvolveMode.EXTRACT)
+    created_ids = evolver.evolve([source], EvolveMode.EXTRACT).created_ids
 
-    assert result.created_ids == [source.id]
+    assert created_ids == [source.id]
     assert set(storage.units) == {source.id}
     assert index.ids == [source.id]
     assert llm.call_count == 3
@@ -1062,9 +1096,9 @@ def test_unsupported_entity_type_after_all_retries_is_not_persisted() -> None:
     extractor = EntitySchemaExtractor(llm=llm, schema=_catalog())
     evolver, storage, index = _evolver(extractor)
 
-    result = evolver.evolve([source], EvolveMode.EXTRACT)
+    created_ids = evolver.evolve([source], EvolveMode.EXTRACT).created_ids
 
-    assert result.created_ids == [source.id]
+    assert created_ids == [source.id]
     assert set(storage.units) == {source.id}
     assert index.ids == [source.id]
     assert llm.call_count == 3
@@ -1105,9 +1139,9 @@ def test_schema_properties_are_added_without_ordinary_dedup() -> None:
             return [property_unit]
 
     evolver, storage, index = _evolver(SuccessfulExtractor())
-    result = evolver.evolve([source], EvolveMode.EXTRACT)
+    created_ids = evolver.evolve([source], EvolveMode.EXTRACT).created_ids
 
-    assert result.created_ids == [source.id, property_unit.id]
+    assert created_ids == [source.id, property_unit.id]
     assert set(storage.units) == {source.id, property_unit.id}
     assert index.ids == [source.id, property_unit.id]
     assert index.updated_ids == [source.id]
@@ -1177,9 +1211,9 @@ def test_delete_command_is_not_synced_to_entity_registry() -> None:
         schema_property_merge_planner=Planner(),
     )
 
-    result = evolver.evolve([source], EvolveMode.EXTRACT)
+    created_ids = evolver.evolve([source], EvolveMode.EXTRACT).created_ids
 
-    assert result.created_ids == [source.id, set_unit.id]
+    assert created_ids == [source.id, set_unit.id]
     assert set(storage.units) == {source.id, set_unit.id}
     assert resolver.synced_ids == [set_unit.id]
 
