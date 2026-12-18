@@ -351,14 +351,10 @@ def schemas_for(
     )
 
 
-async def run():
+def _create_server(client, mode, local):
     import mcp.types as types
     from mcp.server.lowlevel import Server
-    from mcp.server.stdio import stdio_server
 
-    client, mode, local = _connect()
-    if local is not None:
-        local.start()
     schemas = schemas_for(
         mode,
         hooks=bool(getattr(local, "hooks", False)) if local is not None else False,
@@ -379,7 +375,7 @@ async def run():
             for schema in schemas
         ]
 
-    @server.call_tool()
+    @server.call_tool(validate_input=True)
     async def call_tool(name, arguments):
         if name not in by_name:
             raise ValueError(f"unknown tool: {name}")
@@ -394,7 +390,17 @@ async def run():
         result = await asyncio.to_thread(client.call, verb, arguments)
         return [types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
 
+    return server
+
+
+async def run():
+    from mcp.server.stdio import stdio_server
+
+    client, mode, local = _connect()
     try:
+        if local is not None:
+            local.start()
+        server = _create_server(client, mode, local)
         async with stdio_server() as (read, write):
             await server.run(read, write, server.create_initialization_options())
     finally:
