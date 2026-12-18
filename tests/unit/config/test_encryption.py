@@ -96,6 +96,7 @@ def test_switch_rejects_invalid_values_instead_of_silent_plaintext(enabled):
         ("permission", "sqlite", {"db_path": "/encrypted/permission.db"}),
         ("permission", "space_aware", {"db_path": "/encrypted/permission.db"}),
         ("grant_store", "sqlite", {"db_path": "/encrypted/grants.db"}),
+        ("key_store", "sqlite", {"path": "/encrypted/principals.db"}),
         ("delegation_store", "sqlite", {"db_path": "/encrypted/delegations.db"}),
     ],
 )
@@ -201,6 +202,16 @@ def test_public_assembly_rejects_unprotected_authorization_database(namespace, t
     data[namespace] = {"default": {"target": "sqlite", "params": {"db_path": str(destination)}}}
     with pytest.raises(ValidationError, match="at_rest deployment declaration"):
         assemble_runtime(config=data)
+    assert not destination.exists()
+
+
+def test_inline_key_store_checks_volume_declaration_before_opening(tmp_path):
+    from jiuwen_memory.common.security.authentication.key_store import KeyStoreProducer
+
+    destination = tmp_path / "principals.db"
+    ctx = AssemblyContext.from_dict(_config())
+    with pytest.raises(ValidationError, match="at_rest deployment declaration"):
+        KeyStoreProducer.build("sqlite", {"path": str(destination)}, ctx)
     assert not destination.exists()
 
 

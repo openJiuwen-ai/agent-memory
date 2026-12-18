@@ -15,9 +15,10 @@ COPY pyproject.toml ./
 COPY jiuwen_memory ./jiuwen_memory
 COPY jiuwen_memory_entry ./jiuwen_memory_entry
 
+# [security] provides argon2-cffi for the api_key authenticator.
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --upgrade pip \
-    && pip install -e ".[deploy]"
+    && pip install -e ".[deploy,security]"
 
 COPY scripts ./scripts
 
@@ -25,9 +26,11 @@ RUN groupadd --gid 10001 agentmemory \
     && useradd --uid 10001 --gid agentmemory --create-home \
         --home-dir /home/agentmemory --shell /usr/sbin/nologin agentmemory
 
+RUN install -d -m 0700 -o 10001 -g 10001 /var/lib/agent-memory
+
 USER 10001:10001
 
 EXPOSE 8137
 
-CMD ["python", "jiuwen_memory_entry/http_server/__main__.py", \
+CMD ["python", "-m", "jiuwen_memory_entry.http_server._compose", \
      "--host", "0.0.0.0", "--port", "8137", "/config/config.yml"]
