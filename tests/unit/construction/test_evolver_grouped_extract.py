@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from jiuwen_memory.common.ingest_cancellation import IngestCancelled, ingest_before_memory_commit
 from jiuwen_memory.common.llm.base import LLM
 from jiuwen_memory.common.type_def import (
     MemoryUnit,
@@ -27,6 +28,7 @@ from jiuwen_memory.construction.index_builder_impl.forward_index_builder import 
 )
 from jiuwen_memory.storage.kv import KVStore
 from tests.conftest import make_storage
+from tests.unit.construction.fixtures import capture_created
 
 # 用例直接驱动内核私有入口（API/引擎/校验器），按仓库既有做法整文件豁免。
 # pylint: disable=protected-access
@@ -191,10 +193,11 @@ def test_extract_cannot_reintroduce_explicitly_edited_profile(
                        else OrchestratingEvolver)
     evolver._dedup_extract = dedup_enabled
 
-    result = evolver.evolve([_unit("src", f"将{old}改为{new}")], EvolveMode.EXTRACT)
+    source = _unit("src", f"将{old}改为{new}")
+    created_ids = evolver.evolve([source], EvolveMode.EXTRACT).created_ids
 
-    assert "replay" not in result.created_ids
-    assert "fresh" in result.created_ids
+    assert "replay" not in created_ids
+    assert "fresh" in created_ids
     assert {unit.content for unit in domain.read_md_file(_SCOPE, "USER.md")} == {
         new, "用户喜欢游泳。",
     }
@@ -228,13 +231,60 @@ def test_edited_profile_does_not_block_another_scope(tmp_path, axis) -> None:
     evolver = _evolver(InMemoryKVStore(), derived=[candidate], hits={},
                        builder=DocumentIndexBuilder(domain))
 
-    result = evolver.evolve([source], EvolveMode.EXTRACT)
+    created_ids = evolver.evolve([source], EvolveMode.EXTRACT).created_ids
 
     if axis == "agent":
-        assert "other" not in result.created_ids
+        assert "other" not in created_ids
     else:
-        assert "other" in result.created_ids
+        assert "other" in created_ids
     assert domain.get(_SCOPE, ["old"])[0].lifecycle.value == "superseded"
+
+
+def test_grouped_commit_finishes_and_returns_ids_after_late_ingest_cancel() -> None:
+    from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+
+    kv = InMemoryKVStore()
+    source = _unit("source", "two facts")
+    derived = [
+        _unit("first", "first independent fact", provenance=[source.id]),
+        _unit("second", "second independent fact", provenance=[source.id]),
+    ]
+    cancel_requested = False
+
+    class CommitThenCancel(ForwardIndexBuilder):
+        def build(self, units, *, mode=None):
+            nonlocal cancel_requested
+            super().build(units)
+            if any(unit.id == "first" for unit in units):
+                cancel_requested = True
+
+    def check_before_write():
+        if cancel_requested:
+            raise IngestCancelled("cancelled during commit")
+
+    evolver = _evolver(
+        kv, derived=derived, hits={}, builder=CommitThenCancel(make_storage(kv=kv)),
+    )
+    token = ingest_before_memory_commit.set(check_before_write)
+    try:
+        result = evolver.evolve_grouped([source])
+    finally:
+        ingest_before_memory_commit.reset(token)
+    assert cancel_requested
+    assert result.result.created_ids == ["first", "second"]
+
+
+def test_repairing_existing_candidate_does_not_report_creation() -> None:
+    from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+
+    kv = InMemoryKVStore()
+    candidate = _unit("existing", "fact", ["src"])
+    evolver = _evolver(kv, derived=[], hits={})
+    evolver._build_candidate(candidate)
+    with capture_created() as created:
+        evolver._build_candidate(candidate)
+        evolver._build_candidate(_unit("fresh", "new fact", ["src"]))
+    assert created == [(_SCOPE, "fresh")]
 
 
 def test_sources_cover_add_and_update() -> None:
@@ -266,8 +316,10 @@ def test_sources_cover_add_and_update() -> None:
         ),
     )
 
-    grouped = evolver.evolve_grouped([source])
+    with capture_created() as created:
+        grouped = evolver.evolve_grouped([source])
 
+    assert created == [(_SCOPE, "added-1")]
     assert grouped.result.created_ids == ["added-1"], "ADD 产出的派生记忆应落盘"
     assert grouped.result.updated_ids == ["existing-1"], "UPDATE 回写已有记忆 id"
     assert grouped.sources["added-1"] == ["src-1"], "ADD 的来源按 provenance 归属"

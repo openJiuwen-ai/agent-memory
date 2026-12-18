@@ -196,7 +196,9 @@ class Evolver(ConstructionOperator):
 
         默认实现明确不支持——调用方必须先查 :meth:`supports_grouped_extract`。
         抽取阶段失败时抛 :class:`ExtractNotCommittedError`（本批没有任何派生记忆落盘，
-        可安全重放）；落盘阶段的失败保留原异常。
+        可安全重放）；落盘阶段的失败保留原异常。摄入任务中，可在首次提交前调用
+        ``ingest_before_memory_commit`` 中的检查点，成功新建后通过
+        ``report_ingest_created`` 递交已确认的单元。未证明提交前取消的异常按可能写入处理。
         """
         raise UnsupportedCapabilityError(
             "grouped_extract",

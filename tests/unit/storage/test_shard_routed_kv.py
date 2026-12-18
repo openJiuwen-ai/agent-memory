@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import threading
+from time import monotonic
 
 import pytest
 
@@ -17,6 +18,7 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.common.type_def.filter import normalize
 from jiuwen_memory.common.type_def.memory import memory_key
 from jiuwen_memory.common.type_def.memory_codec import dumps
+from jiuwen_memory.storage.kv import LeaseRenewal
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 from jiuwen_memory.storage.kv_impl.shard_placement import (
     PlacementRecord,
@@ -446,9 +448,22 @@ def test_reserved_prefix_rejected() -> None:
         lambda: store.delete(SCOPE, key),
         lambda: store.get(SCOPE, key),
         lambda: store.exists(SCOPE, key),
+        lambda: store.remaining_ttl(SCOPE, key),
+        lambda: store.compare_and_swap(SCOPE, key, None, b"x"),
     ):
         with pytest.raises(ValidationError):
             operation()
+
+
+def test_shard_cas_cannot_bypass_memory_placement() -> None:
+    store, _, _ = make_store()
+    key = memory_key("u1")
+    value = dumps(unit("u1"))
+    with pytest.raises(ValidationError, match="sharded memory"):
+        store.compare_and_swap(SCOPE, key, None, value)
+    assert not store.exists(SCOPE, key)
+    store.insert(SCOPE, key, value)
+    assert store.get(SCOPE, key) == value
 
 
 def test_locator_partial_result() -> None:
@@ -609,3 +624,17 @@ def test_repartition_aborts_with_conflict_when_source_ttl_unknown(monkeypatch) -
     assert store.locate(SCOPE, ["u1"]).found == {"u1": "profile"}
     assert stores["profile"].exists(SCOPE, memory_key("u1"))
     assert not stores["working"].exists(SCOPE, memory_key("u1"))
+
+
+def test_renew_delegates_only_passthrough_leases():
+    store, shards, placement = make_store()
+    assert store.supports_lease_renewal()
+    key = "/ingest/leases/job"
+    store.insert(SCOPE, key, b"active", ttl=5)
+    assert store.renew_leases([(SCOPE, key)], ttl=30, deadline=monotonic() + 2) == [
+        LeaseRenewal.RENEWED
+    ]
+    assert store.remaining_ttl(SCOPE, key) > 20
+    assert not any(kv.exists(SCOPE, key) for kv in [placement, *shards.values()])
+    with pytest.raises(ValidationError):
+        store.renew_leases([(SCOPE, memory_key("bad"))], ttl=30, deadline=monotonic() + 2)

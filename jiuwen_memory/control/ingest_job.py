@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import hashlib
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import groupby
 from threading import Event
 
 from jiuwen_memory.common.factory.factory import Factory
@@ -17,6 +19,10 @@ from jiuwen_memory.common.ingest_cancellation import (
 )
 from jiuwen_memory.common.ingest_cancellation import (
     check_ingest_cancelled as check_ingest_cancelled,
+)
+from jiuwen_memory.common.ingest_cancellation import (
+    ingest_before_memory_commit,
+    ingest_on_memory_created,
 )
 from jiuwen_memory.common.type_def import MemoryUnit, Scope
 from jiuwen_memory.common.type_def.memory_codec import dumps
@@ -33,6 +39,7 @@ class IngestCancellation:
     requested: Event
     write_started: bool = False
     unit_ids: tuple[str, ...] = ()
+    scope: Scope | None = None
 
 
 # Private execution context: never supplied through metadata or public write arguments.
@@ -76,20 +83,55 @@ ingest_forget: ContextVar[Callable[[Scope], ForgetAccess] | None] = ContextVar(
 
 
 def begin_ingest_write() -> None:
-    check_ingest_cancelled()
+    try:
+        check_ingest_cancelled()
+    except IngestCancelled as exc:
+        exc.before_memory_commit = True
+        raise
     state = ingest_cancellation.get()
     if state is not None:
         state.write_started = True
 
 
 def record_ingest_units(units: list[MemoryUnit]) -> None:
-    record_ingest_ids([unit.id for unit in units])
+    if ingest_cancellation.get() is not None:
+        for scope, group in groupby(units, key=lambda unit: unit.scope):
+            record_ingest_ids(scope, [unit.id for unit in group])
 
 
-def record_ingest_ids(unit_ids: list[str]) -> None:
+def record_ingest_ids(scope: Scope | None, unit_ids: list[str]) -> None:
     state = ingest_cancellation.get()
-    if state is not None:
+    if state is None or not unit_ids:
+        return
+    # 路由可能改变派生记忆的落点。外域写入仍阻止重放，但不能公开在原任务的 ID 列表。
+    state.write_started = True
+    if state.scope is None or scope == state.scope:
         state.unit_ids = tuple(dict.fromkeys((*state.unit_ids, *unit_ids)))
+
+
+@contextmanager
+def capture_ingest_receipts(*, grouped: bool = False) -> Iterator[dict[str, bool]]:
+    """按本次提取的回执记录每个 ID 是否在任务域新建，供仅返回 ID 的插件回读。"""
+    created_locally: dict[str, bool] = {}
+    state = ingest_cancellation.get()
+    if state is None:
+        yield created_locally
+        return
+
+    def record(scope: Scope, unit_ids: list[str]) -> None:
+        local = state.scope is None or scope == state.scope
+        for uid in unit_ids:
+            created_locally[uid] = local or created_locally.get(uid, False)
+        record_ingest_ids(scope, unit_ids)
+
+    boundary = ingest_before_memory_commit.set(begin_ingest_write) if grouped else None
+    token = ingest_on_memory_created.set(record)
+    try:
+        yield created_locally
+    finally:
+        ingest_on_memory_created.reset(token)
+        if boundary is not None:
+            ingest_before_memory_commit.reset(boundary)
 
 
 @dataclass(frozen=True)

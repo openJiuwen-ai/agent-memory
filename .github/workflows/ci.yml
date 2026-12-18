@@ -54,6 +54,9 @@ jobs:
       - name: Run unit tests
         run: pytest -m unit
 
+      - name: Run cross-process ingest coordination tests
+        run: pytest tests/integration/control/test_ingest_replicas.py
+
 
   security-examples:
     name: security usage examples (py${{ matrix.python-version }})

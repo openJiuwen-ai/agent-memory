@@ -10,6 +10,8 @@ import hashlib
 import json
 import math
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from jiuwen_memory.common.audit.base import AuditLogger
 from jiuwen_memory.common.chunker.base import Chunker
@@ -17,6 +19,7 @@ from jiuwen_memory.common.chunker.chunker_impl.recursive_chunker import Recursiv
 from jiuwen_memory.common.embedder.base import Embedder
 from jiuwen_memory.common.errors import ConflictError, NotFoundError
 from jiuwen_memory.common.feature_extractor.base import FeatureExtractor
+from jiuwen_memory.common.ingest_cancellation import ingest_on_memory_created
 from jiuwen_memory.common.llm.base import LLM
 from jiuwen_memory.common.tokenizer.base import Tokenizer
 from jiuwen_memory.common.type_def import (
@@ -40,6 +43,22 @@ from jiuwen_memory.storage.fulltext import FulltextStore
 from jiuwen_memory.storage.kv import KVStore
 from jiuwen_memory.storage.types import Document, ScoredID, TextQuery, VectorQuery, VectorRecord
 from jiuwen_memory.storage.vector import VectorStore
+
+
+@contextmanager
+def capture_created() -> Iterator[list[tuple[Scope, str]]]:
+    """观察提取中的逐项新建回执，保留顺序、归属和重复项。"""
+    receipts: list[tuple[Scope, str]] = []
+
+    def record(scope, ids):
+        receipts.extend((scope, uid) for uid in ids)
+
+    token = ingest_on_memory_created.set(record)
+    try:
+        yield receipts
+    finally:
+        ingest_on_memory_created.reset(token)
+
 
 # ---------------------------------------------------------------------------
 # In-Memory Stores

@@ -268,6 +268,18 @@ Before deployment on a shared network or in production, at least:
   `deployment.multi_instance=true`. The in-process `memory` lock only protects a single
   instance, and assembly rejects "multi-instance declared with the memory lock"; if the lock
   backend is unavailable, infer writes fail closed instead of silently skipping the lock;
+- **Replicated asynchronous ingest** requires all replicas to share one task KV with atomic
+  conditional writes, TTL and conditional batch renewal. Custom plugins must implement
+  `supports_lease_renewal` and `renew_leases` as specified in S06. Verify submission, status,
+  renewal and cancellation across replicas at peak load. With a 30-second lease, a renewal
+  round that exceeds five seconds pauses new claims. Pending terminal updates still count
+  toward the combined worker and queue limit. SQLite lease renewal does not require the JSON1 extension.
+  For Redis ingest, check existing key ownership before upgrading. Scope fields containing
+  `:` or `/` or equal to `_` are rejected to prevent collisions. If Dreaming
+  is enabled, configure its cross-instance lock and standby mode. Before enabling the shared
+  ingest protocol, upgrading, or rolling back, stop admission, drain active queues, and confirm
+  durable terminal results before replacing replicas. Process exit and a successful `/healthz`
+  response do not confirm that ingest drained;
 - **merged extraction** is enabled by default (`deployment.merge_extract`, default `true`):
   infer writes in the same `(scope, stream_id)` batch are extracted in one call. To match
   per-item extraction exactly, set it to `false` in the deployment config, or pass

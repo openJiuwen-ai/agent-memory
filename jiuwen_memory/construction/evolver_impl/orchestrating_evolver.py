@@ -42,7 +42,12 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.experience import UtilityStore
-from jiuwen_memory.common.ingest_cancellation import IngestCancelled, check_ingest_cancelled
+from jiuwen_memory.common.ingest_cancellation import (
+    IngestCancelled,
+    check_ingest_cancelled,
+    ingest_before_memory_commit,
+    report_ingest_created,
+)
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
 from jiuwen_memory.common.llm.json_response import parse_json_response
 from jiuwen_memory.common.log import (
@@ -217,6 +222,9 @@ _DIALOGUE_DUPLICATES: ContextVar[dict[str, set[str] | None] | None] = ContextVar
 def _mark_persist_started() -> None:
     """标记本批已有派生记忆进入落盘阶段；此前失败才可安全重放。"""
     flag = _PERSIST_STARTED.get()
+    before_commit = ingest_before_memory_commit.get()
+    if before_commit is not None and (flag is None or not flag[0]):
+        before_commit()
     if flag is not None:
         flag[0] = True
 
@@ -618,6 +626,7 @@ class OrchestratingEvolver(Evolver):
         # 记忆写入只经 IndexBuilder：正排与派生索引由其统一编排。
         _mark_persist_started()
         self._index.build(units)
+        report_ingest_created(units)
         for unit in units:
             _record_source(unit.id, unit.provenance)
         return [u.id for u in units]
@@ -1431,6 +1440,7 @@ class OrchestratingEvolver(Evolver):
             return stored
         _mark_persist_started()
         self._index.build([candidate])
+        report_ingest_created([candidate])
         _record_source(candidate.id, candidate.provenance)
         return candidate
 
@@ -2234,7 +2244,8 @@ class OrchestratingEvolver(Evolver):
         try:
             try:
                 result = operation()
-            except IngestCancelled:
+            except IngestCancelled as exc:
+                exc.before_memory_commit = not started[0]
                 raise
             except Exception as exc:
                 if not started[0]:

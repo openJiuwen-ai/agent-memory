@@ -49,6 +49,8 @@ USER.md/MEMORY.md 单行正文变化时，可同步替换未显式编辑标题�
 
 ## 显式明文维护增量能力
 
+授权代理按 CAS 的预期值与新值选择存储动作。首次创建、覆写、删除与仅检查缺失分别要求 ADD、UPDATE、DELETE 和 GET。租约的剩余 TTL 查询使用目标 Scope 的 GET 权限。
+
 KVStore 增量提供非抽象 `compare_exchange(scope, key, expected, replacement) -> bool`：
 完整 Scope/key/value 原子匹配，保留原绝对到期时间；replacement=None 为比较删除。
 缺失、过期、变化返回 false，不创建记录。无法提供原子性时明确报不支持，禁止读后
@@ -432,8 +434,13 @@ class BaseStore(ABC):
 | `scan_prefix` | `(scope, prefix, *, limit) -> list[tuple[str, bytes]]` | 可选有界原始记录查询：同一完整 Scope 内按字面前缀匹配未过期键，最多读取 limit 条，不物化其余值；顺序不保证。非正上限返回空列表。未支持时明确拒绝 |
 | `scopes` | `() -> list[Scope]` | 枚举本存储中已用过的全部 scope |
 | `backend_info` | `() -> tuple[str, str \| None]` | 自描述当前生效的 KV 后端及可用的本地路径。默认使用实现类名。缺少可报告的单一本地路径时返回 `None`。该查询无需建立连接，返回值不含连接 URL 和凭据 |
+| `supports_shared_records` | `() -> bool` | 配置相同物理资源时，独立进程能否共享记录。缺省采用已有持久资源标识或持久原子记录声明；插件可显式覆盖。路由、加密与隐私包装沿用底层判断。部署仍需为各副本挂载同一文件或指定同一数据库。 |
 | `supports_compare_and_swap` | `() -> bool` | 可选原子条件写能力；默认 False，不增加第三方插件的必填抽象方法 |
 | `compare_and_swap` | `(scope, key, expected: bytes \| None, value: bytes \| None) -> bool` | 原子比较并替换；expected=None 表示不存在，value=None 表示删除；不匹配返回 False，后端失败抛异常 |
+| `supports_lease_renewal` | `() -> bool` | 可选的摄入批量条件续租能力，默认 False |
+| `renew_leases` | `(keys: list[tuple[Scope, str]], *, ttl: float, deadline: float) -> list[LeaseRenewal]` | 一个物理库的单轮续租，逐键原子判活并延长 TTL，按输入位置返回 |
+| `supports_remaining_ttl` | `() -> bool` | 声明支持读取剩余 TTL，默认 False。读取受支持的键不清理过期记录 |
+| `remaining_ttl` | `(scope, key) -> float \| None` | 剩余 TTL（秒），永久记录返回 0.0，缺失或过期返回 None，默认未实现也返回 None |
 
 **ttl** 单位为秒（float），`0` 表示永不过期。
 
@@ -453,6 +460,48 @@ ID 的顺序与重复项。候选仅携带 ID，若同一 ID 对应查询范围�
 TTL。未声明能力的后端拒绝调用，禁止用无锁 get/update 模拟原子性。加密包装层比较
 逻辑明文并在底层对原密文执行条件写，不得只比较明文后无条件覆盖。隐私业务 KV
 包装层拒绝对 `/memory/`、`/messages/` 使用此方法绕过正常保护流程；其他键透传。
+分片路由对透传键（如 `/ingest/*`）把共享记录能力、CAS、批量续租、TTL 查询和协调绑定委托
+给 passthrough。CAS 拒绝 `/memory/` 和 `/__shard_placement/`。分片路由层的 TTL
+查询只覆盖透传键，搬迁仍通过实际分片存储读取记忆 TTL。
+任务库协调绑定固定本次操作的路由端口与实际连接配置，包括 SQLite 路径、Redis URL 或
+主机参数、PostgreSQL DSN 和目标表。嵌套绑定沿用外层快照。后续操作发现连接指纹变化时
+拒绝旧绑定，须重新装配。协调标识不得暴露连接凭据。
+后台摄入监控可通过 `kv_call_timeout` 指定等待秒数。Redis 限制每次建连与套接字等待，
+PostgreSQL 限制从池中获取连接和执行查询的合计时间。前台调用保留原驱动配置。
+SQLite 在实例锁内完成 TTL 读取和过期判断，过期检查不发 DELETE；
+摄入相关的查询、存在性判断、删除与事务操作把 SQLite 驱动错误归一为 BackendError。
+SQLite 的缺失比较且无替换值只检查活跃记录，写锁内续租不恢复已过期记录。
+
+#### 摄入租约
+
+`renew_leases` 只接受 `/ingest/leases/<job_id>`。job_id 唯一且同一键不得重新起租。
+ttl 以秒计，须能表示为正毫秒。deadline 是调用进程的绝对单调时钟秒数，从调度、
+资源绑定、逐项 UPDATE 授权到锁等待、连接、执行和结果返回共享该预算。空输入返回空列表。
+按完整五维 Scope 和 key 去重并按原下标返回。单键结果可独立不同。
+
+| 结果 | 含义 |
+|---|---|
+| RENEWED | 带有效 TTL，在存储端原子延长到至少目标期限，保留更长的有效期，值和密文不变 |
+| LOST | 缺失、已过期或无 TTL，不创建、不复活 |
+| RETRY | 暂时无法确定，如遇 PostgreSQL 被跳过的可见行，不延长本地执行期限 |
+| DENIED | 该项被明确拒绝，授权代理不将它交给底层，其他获准项仍可续租 |
+
+授权服务异常、预算耗尽和提交结果未知等整批故障抛 BackendError。若故障前已有明确的
+授权拒绝，代理保留这些项的 DENIED，其余未确认项返回 RETRY 并记录故障。迟到结果
+不能延长本地期限，明确拒绝仍须停工。不能用逐键普通 update
+或全成全败的 compare_and_swap_many 代替。第三方插件可继承 LeaseRenewingKVStore 复用
+校验、去重与顺序还原，实现底层集合操作。未适配插件仍可用于单实例 CRUD。
+
+PostgreSQL 按主键跳过锁冲突行，锁后用数据库实时时钟判活。未锁中项通过普通快照查询
+区分可见与缺失。单节点 Redis 用 Lua 检查正 PTTL 后设置过期时间。Redis 的既有物理键
+会将 `:` 和 `/` 转为下划线，且空维度编码为 `_`。为防止跨域别名访问，`/ingest/` 键拒绝
+维度含上述分隔符或整段等于 `_` 的 Scope。升级前须核对历史归属，无法从旧键自动还原。
+SQLite 在同一写事务中用连接私有临时表暂存去重的租约键，取得实例锁和数据库写锁后，
+以同一时刻判活并批量更新，提交前清空临时键。后台 get、exists 和 remaining_ttl 的实例锁等待、
+数据库锁等待与可能触发的过期清理共用单次调用预算，操作结束恢复原 busy_timeout。
+Redis 前台和监控连接读取 KV 值均返回 bytes，忽略 URL 中的 decode_responses 参数。
+SQLite 资源标识按实际打开路径规范化，字面
+`~` 不展开。旧分片登记与实际路径冲突时拒绝自动重绑，须在维护窗口核对原文件及拓扑。
 
 #### EncryptedKVStore（`kv_impl/encrypted_kv_store.py`）
 

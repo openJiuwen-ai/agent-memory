@@ -21,10 +21,12 @@ from jiuwen_memory.common.type_def.memory import memory_key
 from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.construction.evolver_impl.schema_property_merge import (
     SchemaPropertyMergeExecutor,
+    SchemaPropertyMergePlan,
     SchemaPropertyMergePlanner,
+    SchemaPropertyMergeUpdate,
 )
 from jiuwen_memory.storage.types import IndexRemoveMode, IndexWriteMode
-from tests.unit.construction.fixtures import MemoryKVStore
+from tests.unit.construction.fixtures import MemoryKVStore, capture_created
 
 
 class _Embedder:
@@ -175,6 +177,27 @@ def test_legacy_day_matches_local_update_and_delete_only_for_same_day(
     incoming.temporal.t_event = old.temporal.t_event
     incoming.system_metadata["schema_event_precision"] = "datetime"
     assert not planner.plan([incoming]).archives
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", ["update", "remove"])
+def test_replacement_survives_retirement_failure(monkeypatch, failure) -> None:
+    index = _Index()
+    old = _property("old", "Alice", entity_id="alice")
+    new = _property("new", "Alice", entity_id="alice")
+    plan = SchemaPropertyMergePlan(
+        additions=[_property("extra", "Bob", entity_id="bob")],
+        updates=[SchemaPropertyMergeUpdate(old, "Alice became a manager", [new])],
+    )
+
+    def fail_retirement(units, *, mode):
+        raise RuntimeError("retirement failed")
+
+    monkeypatch.setattr(index, failure, fail_retirement)
+    with capture_created() as created, pytest.raises(RuntimeError, match="retirement failed"):
+        SchemaPropertyMergeExecutor(index).apply(plan)
+    assert [unit.id for unit in index.built] == ["extra", "new"]
+    assert created == [(old.scope, "extra"), (old.scope, "new")]
 
 
 def test_same_event_update_creates_replacement_and_supersedes_old() -> None:

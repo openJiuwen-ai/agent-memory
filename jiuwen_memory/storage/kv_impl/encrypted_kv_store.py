@@ -37,6 +37,7 @@ from jiuwen_memory.storage.kv import (
     ConditionalKV,
     KvProducer,
     KVStore,
+    LeaseRenewal,
     MigrationVerificationError,
 )
 from jiuwen_memory.storage.migration import MigrationRecord
@@ -156,8 +157,19 @@ class EncryptedKVStore(KVStore, ConditionalKV):
         self._raw.health()
         self._encryption.health()
 
+    def supports_shared_records(self) -> bool:
+        return self._raw.supports_shared_records()
+
     def supports_compare_and_swap(self) -> bool:
         return self._raw.supports_compare_and_swap()
+
+    def supports_lease_renewal(self) -> bool:
+        return self._raw.supports_lease_renewal()
+
+    def renew_leases(
+        self, keys: list[tuple[Scope, str]], *, ttl: float, deadline: float
+    ) -> list[LeaseRenewal]:
+        return self._raw.renew_leases(keys, ttl=ttl, deadline=deadline)
 
     def compare_and_swap(self, scope, key, expected, value) -> bool:
         if expected is None:
@@ -259,6 +271,9 @@ class EncryptedKVStore(KVStore, ConditionalKV):
             key: self._decrypt(scope, key, value)
             for key, value in self._raw.read_many(scope, keys).items()
         }
+
+    def supports_remaining_ttl(self) -> bool:
+        return self._raw.supports_remaining_ttl()
 
     def remaining_ttl(self, scope: Scope, key: str) -> float | None:
         return self._raw.remaining_ttl(scope, key)
