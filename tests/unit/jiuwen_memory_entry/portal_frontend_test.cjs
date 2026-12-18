@@ -2628,6 +2628,88 @@ async function agentNoticesExpireWithoutLosingProgress() {
     'expiring a prior failure must not overwrite a newer request error');
 }
 
+async function agentImportStopsOnlyTheSelectedJob() {
+  const running = {job_id:'a'.repeat(32), install_id:'first', state:'running', processed:1, unprocessed:3};
+  const queued = {job_id:'b'.repeat(32), install_id:'second', state:'queued', queue_position:2};
+  const state = {availability:'ready', clients:[], scanned:true, busy:false, issues:[],
+    history_import:true, import_tasks:[running, queued]};
+  const stops = [];
+  let rejectStop = true;
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') return response(state);
+    if (rejectStop) return response({error:'ConflictError'}, false, 409);
+    stops.push([verb, body.action, body.source_key, body.job_id]);
+    const job = state.import_tasks.find(item => item.job_id === body.job_id);
+    if (job.state === 'queued') job.state = 'interrupted';
+    else job.stop_requested = true;
+    return response({job});
+  }, undefined, {timers:{setTimeout() {}, clearTimeout() {}}});
+  await page.run("switchTab('agents')");
+  const rows = () => page.get('agent-import-tasks').children;
+  assert.equal(rows()[1].children[2].textContent, '停止导入');
+  assert.equal(rows()[1].children[2].getAttribute('aria-label'), '停止导入 second');
+  await rows()[1].children[2].onclick();
+  assert.match(page.get('agent-message').textContent, /未能确认停止/);
+  assert.equal(rows()[1].children[2].disabled, false);
+  rejectStop = false;
+  await rows()[1].children[2].onclick();
+  assert.equal(rows()[1].children.length, 2);
+  assert.match(rows()[1].textContent, /导入中断/);
+  await rows()[0].children[2].onclick();
+  const stopping = rows()[0].children[2];
+  assert.equal(stopping.disabled, true);
+  assert.equal(stopping.textContent, '正在停止');
+  assert.equal(stopping.getAttribute('aria-label'), '正在停止 first');
+  page.get('language-toggle').onclick();
+  assert.equal(stopping.textContent, 'Stopping');
+  assert.equal(stopping.getAttribute('aria-label'), 'Stopping first');
+  assert.deepEqual(stops, [
+    ['agent_import', 'stop', 'second', queued.job_id],
+    ['agent_import', 'stop', 'first', running.job_id],
+  ]);
+}
+
+async function agentImportStopsExistingJobInDialog() {
+  const client = {host:'dsh', variant:'desktop', status:'connected', found:true, target:'desktop',
+    import_target:'shared', history_importable:true};
+  const other = {job_id:'a'.repeat(32), install_id:'other', state:'running'};
+  const job = {job_id:'b'.repeat(32), install_id:'shared', state:'queued', queue_position:2};
+  const state = {availability:'ready', clients:[client], scanned:true, busy:false, issues:[],
+    history_import:true, import_tasks:[]};
+  const stops = [];
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') return response(state);
+    if (body.action === 'options') {
+      return response({roots:['dsh'], types:['session_turn'], source_id:'source', job});
+    }
+    stops.push([verb, body.action, body.source_key, body.job_id]);
+    if (stops.length === 1) return response({error:'ConflictError'}, false, 409);
+    state.import_tasks = [{...job, state:'interrupted'}];
+    return response({job:state.import_tasks[0]});
+  }, undefined, {timers:{setTimeout() {}, clearTimeout() {}}});
+  await page.run("switchTab('agents')");
+  const open = () => page.get('agent-cards').children[0].children.flatMap(child => child.children)
+    .find(child => child.textContent === '导入历史记忆').onclick();
+  const stop = page.get('stop-agent-import');
+  // Another tab started the job after the last status refresh.
+  state.import_tasks = [other, job];
+  await open();
+  assert.equal(stop.hidden, false, 'the dialog can stop a previously queued job');
+  await stop.onclick();
+  assert.match(page.get('agent-import-error').textContent, /未能确认停止/);
+  page.get('close-agent-import').onclick();
+  job.state = 'running';
+  state.import_tasks = [job];
+  await page.run('loadAgents()');
+  await open();
+  assert.equal(stop.hidden, false, 'the dialog can stop an already running job');
+  assert.equal(stop.disabled, false);
+  await stop.onclick();
+  assert.equal(stop.hidden, true);
+  const expected = ['agent_import', 'stop', 'shared', job.job_id];
+  assert.deepEqual(stops, [expected, expected]);
+}
+
 async function agentImportQueuesAnotherSourceWhileOneRuns() {
   const clients = [
     {host:'codex', variant:'', status:'connected', found:true, target:'codex-import',
@@ -2675,6 +2757,7 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
     row.children.flatMap(child => child.children).find(child => child.textContent === '导入历史记忆'));
   assert.deepEqual(buttons.map(button => button.disabled), [false, false]);
   await buttons[1].onclick();
+  assert.equal(page.get('stop-agent-import').hidden, true, 'another source cannot be stopped here');
   const check = page.get('agent-import-types').querySelector('input');
   check.checked = true;
   check.onchange();
@@ -2688,6 +2771,7 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
   assert.match(tasks.children[0].textContent, /Codex.*已处理 3 项，待处理 2 项/);
   assert.match(tasks.children[1].textContent, /DSH.*排队中 · 第 2 位/);
   assert.equal(submit.textContent, '排队中');
+  assert.equal(page.get('stop-agent-import').hidden, false);
   assert.equal(submit.disabled, true);
   assert.equal(page.get('agent-import-job').hidden, true, 'a queued batch has no result details');
 
@@ -2696,6 +2780,7 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
   state.import_tasks = [completed];
   await poll();
   assert.match(page.get('agent-import-summary').textContent, /已导入 4 条记忆/);
+  assert.equal(page.get('stop-agent-import').hidden, true);
   assert.equal(poll, null, 'the last completed task stops polling');
   page.run("setText($('agent-import-summary'), '新的预览提示')");
   await page.run('loadAgents()');
@@ -2798,6 +2883,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await agentImportShowsBusyBeforeStatusRefresh();
   await agentStartupDoesNotReplayOldFailures();
   await agentNoticesExpireWithoutLosingProgress();
+  await agentImportStopsOnlyTheSelectedJob();
+  await agentImportStopsExistingJobInDialog();
   await agentImportQueuesAnotherSourceWhileOneRuns();
   await agentImportKeepsShowingDshProgressAfterClosingDialog(false);
   await agentImportKeepsShowingDshProgressAfterClosingDialog(true);
