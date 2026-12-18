@@ -27,6 +27,9 @@ DIALOGUE_FORGET_IDS = "_dialogue_forget_ids"
 # 系统自动写入的默认 t_valid（如 SUPERSEDE / 巩固 / 合并 / 文档编辑的当前 UTC 时钟，
 # 与 t_ingest 不等时用于标识该 t_valid 非用户显式业务起点）；不向派生传播，禁止外部伪造。
 SYSTEM_T_VALID_KEY = "t_valid_is_system_default"
+# 标记 t_event 由正文绝对日期推导（非显式 event_time / 抽取器 / LLM / schema 产出）；
+# 仅此类条目在 update 改写正文时重推导 t_event，其余保留原值；不向派生传播，禁止外部伪造。
+SYSTEM_T_EVENT_FROM_CONTENT_KEY = "t_event_from_content"
 _MAX_MESSAGE_ROLE_LEN = 64
 _MAX_MASKED_MESSAGE_ROLE_LEN = 256
 _PRIVACY_PLACEHOLDER_RE = re.compile(r"\[JW-PRIVATE:[0-9a-f]{48}\]")
@@ -42,6 +45,7 @@ NON_PROPAGATED_SYSTEM_METADATA_KEYS = frozenset(
         "role",
         "is_credential",
         SYSTEM_T_VALID_KEY,
+        SYSTEM_T_EVENT_FROM_CONTENT_KEY,
     }
 )
 _NON_PROPAGATED_SYSTEM_METADATA_KEYS = NON_PROPAGATED_SYSTEM_METADATA_KEYS
@@ -428,6 +432,8 @@ KERNEL_SYSTEM_METADATA_KEYS = frozenset(
         "is_credential",
         # 默认系统 t_valid 标记：仅由内核自动填充 t_valid=now 的演化/更新路径写入，禁止外部伪造
         SYSTEM_T_VALID_KEY,
+        # 正文推导 t_event 标记：由 Ingestor 按正文绝对日期写入，禁止外部伪造
+        SYSTEM_T_EVENT_FROM_CONTENT_KEY,
         # -- 冲突巩固（F10）：settled 判据与巩固轮次对账依据，由内核写入 ---------
         CONSOLIDATION_RUN_ID_KEY,
         CONSOLIDATION_DONE_AT_KEY,
