@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-18 |
+| 最近一次修订日期 | 2026-12-19 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
@@ -829,6 +829,23 @@ value 列是 `MEDIUMBLOB`，单值上限 16,777,215 字节，实际写入还受�
 该上限经 `KVStore.max_value_bytes` 对外声明，用作隐私存储时 `max_state_bytes` 必须配置为不超过它，
 否则装配期拒绝（默认 64 MiB 不适用于这两个 target）。DSN 的主机、端口或库名在运行期变化
 （晚绑定换位置）会拒绝旧实例，只有同位置的凭据轮换可以继续使用已建池。
+
+**MySQL 与 MariaDB 全文配置**。在 `fulltext_store` 的具名实例上选择 `target: mysql` 或
+`target: mariadb`。MySQL 目标支持 8.4 系列的 Community 或 Enterprise，已实测 Community 8.4.13。
+DSN、TLS 和连接池参数沿用上述 KV 约定。按需配置 `default`（正文）、
+`layers_l0`、`layers_l1`。每个实例的 `params.table` 缺省为 `agent_memory_fulltext`，
+同时启用多层时必须显式分表。随附 DDL 创建正文表及带 `_l0`、`_l1` 后缀的层表。
+
+| 参数 | 缺省值 | 约束和用途 |
+|---|---|---|
+| `params.auto_create_schema` | `true` | 设为 `false` 时由管理员预建表。两种模式都在首次连接时校验既有表。 |
+| `params.min_token_size` | `3` | 1–16 的整数。写入和查询都将短词补齐至此长度。补齐后的长度须在服务端可索引的词长范围内。 |
+| `params.candidate_limit` | `1000` | 1–100000 的整数。限制每次检索按数据库相关度取回的候选行数，再按词重叠比例重排取 top-k。 |
+
+[独立全文示例](../../examples/mysql-mariadb-fulltext.yml)读取 `FULLTEXT_DSN`，默认使用 MySQL。
+MariaDB 设 `FULLTEXT_TARGET=mariadb` 并使用相应的 DSN。示例显式关闭自动建表，
+需先执行 [MySQL DDL](../../scripts/mysql_fulltext_schema.sql) 或 [MariaDB DDL](../../scripts/mariadb_fulltext_schema.sql)。
+更换分词配置时的重建要求见[全文索引设计](../features/storage/F14-mysql-fulltext-backend.md)。
 
 **连接预算**：`globals.storage_connection_budget`（正整数，可选）是部署级总连接上限。装配期从端口表出发、按对象身份去重并沿 `BaseStore.connection_dependencies()` 递归（分片表 / 归属存储多为包装层内联实例，端口表看不到），累加各实例 `connection_budget()` 自报的上限；分片表各持一个池，这是分片数放大连接数的直接来源。超过预算即拒绝启动，未配置时只汇总并记日志。不暴露上限的后端（ES / Milvus / Redis 客户端池）不参与累加，不能按 0 估算成"安全"。
 
