@@ -1165,7 +1165,7 @@ SQLite 文件。需要业务持久化时另配业务 KV，并一起规划数据�
 | `privacy.default.params.privacy_store` | 私有 Store 引用，示例为 `private` |
 | `privacy_store.private` | `target: encrypted`，指定密码学依赖及内联 `raw_privacy_store` |
 | `raw_privacy_store.target` | 推荐 `kv`；其 `params.kv_store` 是独立内联 KV 实例 |
-| `raw_privacy_store.params.max_state_bytes` | 默认 67108864，即每个完整 Scope 的私有编码状态上限 64 MiB |
+| `raw_privacy_store.params.max_state_bytes` | 默认 67108864，即每个完整 Scope 的私有编码状态上限 64 MiB；不得超过内联 KV 声明的单值物理上限（MySQL/MariaDB 的 `MEDIUMBLOB` 为 16,777,215 字节），否则装配期拒绝 |
 | `cryptography.privacy` / `key_provider.privacy` | 指定独立加密根密钥，示例读取 `JIUWEN_PRIVACY_MASTER_KEY` |
 | `human_authenticator.default` | 选择 `target: passkey`；省略整个配置段则只提供脱敏能力 |
 
@@ -1182,10 +1182,13 @@ SQLite 文件。需要业务持久化时另配业务 KV，并一起规划数据�
 | `{target: sqlite, params: {db_path: ./state/private.sqlite}}` | SQLite 文件 |
 | `{target: redis, params: {url: 'redis://localhost:6379/1'}}` | Redis，另安装相应 deploy 依赖 |
 | `{target: postgres, params: {dsn: '${JIUWEN_PRIVACY_POSTGRES_DSN}', table: privacy_state}}` | PostgreSQL，连接凭据由环境变量注入，显式选择独立表 |
+| `{target: mysql, params: {dsn: '${JIUWEN_PRIVACY_MYSQL_DSN}'}}` | MySQL 8.4，`max_state_bytes` 须不超过 `MEDIUMBLOB` 的 16,777,215 字节 |
+| `{target: mariadb, params: {dsn: '${JIUWEN_PRIVACY_MARIADB_DSN}'}}` | MariaDB 10.11 / 11.8，同上限要求 |
 
-私有 KV 使用独立文件、Redis DB 或 PostgreSQL 数据库/表，避免与业务端口共用位置。
+私有 KV 使用独立文件、Redis DB 或 PostgreSQL / MySQL / MariaDB 的独立库表，避免与业务端口共用位置。
 其递归依赖都必须内联，不能引用普通具名 KV 端口。后端须支持原子条件写，
-第三方后端缺能力时拒绝装配；当前没有 MySQL 驱动。切换不迁移历史数据，不能把旧
+第三方后端缺能力时拒绝装配；MySQL / MariaDB 需安装 `.[deploy]` 或 `PyMySQL[rsa]>=1.2.4`。
+切换不迁移历史数据，不能把旧
 专用 SQLite 表直接当作新 KV 格式。旧 `vault_path/cryptography` 配置兼容，详见
 [S08 隐私配置](../../specs/S08-config.md#隐私配置)。片段及关联清单主体加密，定位元数据、
 Passkey 状态、审计和备份仍须各自落实访问与静态加密保护。

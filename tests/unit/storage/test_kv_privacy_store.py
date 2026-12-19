@@ -126,6 +126,31 @@ def test_limit_corruption_and_unsupported_backends_fail_closed(backend):
         KVPrivacyStore(Unsupported())
 
 
+def test_state_limit_must_fit_the_declared_backend_value_ceiling(backend):
+    """默认 64 MiB 落在 16 MiB 的 MEDIUMBLOB 上：必须在装配期拒绝，而不是等状态长大。"""
+
+    class Capped(InMemoryKVStore):
+        max_value_bytes = 1 << 24
+
+    with pytest.raises(ValidationError, match="exceeds the backend value ceiling"):
+        KVPrivacyStore(Capped())
+    KVPrivacyStore(Capped(), max_state_bytes=(1 << 24) - 1)  # 恰好等于上限时放行
+
+
+def test_backends_without_a_declared_ceiling_keep_the_default_limit(backend):
+    """未声明上限的后端（内存 / SQLite）不受影响，默认值照旧可用。"""
+    assert backend.max_value_bytes is None
+    KVPrivacyStore(backend)
+
+
+def test_encrypted_ceiling_reserves_envelope_overhead(privacy_crypto):
+    """加密层落盘的是信封，声明的可用明文上限必须比 raw 上限小。"""
+    raw = InMemoryKVStore()
+    raw.max_value_bytes = 4096
+    wrapped = EncryptedKVStore(raw, privacy_crypto)
+    assert 0 < wrapped.max_value_bytes < raw.max_value_bytes
+
+
 def test_applied_write_with_lost_ack_preserves_recovery(backend, privacy_crypto, monkeypatch):
     store = EncryptedPrivacyStore(KVPrivacyStore(backend), privacy_crypto)
     old = contract.write_snapshot(store)

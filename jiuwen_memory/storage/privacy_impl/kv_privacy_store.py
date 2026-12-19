@@ -132,6 +132,16 @@ class KVPrivacyStore(PrivacyStore):
             or max_state_bytes <= 0
         ):
             raise ValidationError("invalid privacy KV state limit")
+        # 每个 Scope 的状态是**单个** value：_encode 按 max_state_bytes 截断，落盘字节不会超过它。
+        # 因此只要上限不超过后端声明的物理上限，任何一次写入都不会在运行期被后端拒绝；
+        # 反过来（默认 64 MiB 落在 16 MiB 的 MEDIUMBLOB 上）要到状态真的长大才暴露，
+        # 那时只能靠调低上限再清理数据，所以在这里装配期就拒绝。
+        ceiling = kv.max_value_bytes
+        if ceiling is not None and max_state_bytes > ceiling:
+            raise ValidationError(
+                f"privacy KV state limit {max_state_bytes} bytes exceeds the backend value "
+                f"ceiling {ceiling} bytes: lower max_state_bytes for this backend"
+            )
         self._kv, self._limit = kv, max_state_bytes
         self._lock = threading.RLock()
         self._frames: dict[str, _Frame] = {}
