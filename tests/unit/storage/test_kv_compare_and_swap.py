@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, nullcontext
 from dataclasses import replace
 from threading import Barrier
 from types import SimpleNamespace
@@ -218,7 +218,8 @@ def test_redis_atomic_batch_uses_one_script_and_distinguishes_absent_from_empty(
             raise reply
         return reply
 
-    client = Mock(eval=Mock(side_effect=eval_batch))
+    client = Mock(eval=Mock(side_effect=eval_batch), connection=Mock())
+    client.client.return_value = nullcontext(client)
     writes = [(SCOPE, "shared", None, b""), (other, "shared", b"", b"replace")]
     with patch.object(RedisKVStore, "client", new_callable=PropertyMock) as connection:
         connection.return_value = client

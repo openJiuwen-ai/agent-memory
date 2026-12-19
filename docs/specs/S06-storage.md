@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
 ## Markdown 块更新契约
@@ -493,9 +493,9 @@ ttl 以秒计，须能表示为正毫秒。deadline 是调用进程的绝对单�
 校验、去重与顺序还原，实现底层集合操作。未适配插件仍可用于单实例 CRUD。
 
 PostgreSQL 按主键跳过锁冲突行，锁后用数据库实时时钟判活。未锁中项通过普通快照查询
-区分可见与缺失。单节点 Redis 用 Lua 检查正 PTTL 后设置过期时间。Redis 的既有物理键
-会将 `:` 和 `/` 转为下划线，且空维度编码为 `_`。为防止跨域别名访问，`/ingest/` 键拒绝
-维度含上述分隔符或整段等于 `_` 的 Scope。升级前须核对历史归属，无法从旧键自动还原。
+区分可见与缺失。单节点 Redis 默认用 Lua 检查正 PTTL，关闭脚本或明确遭拒后用 WATCH 监视整批键，
+仅对正 PTTL 且短于目标的租约提交 PEXPIRE。回退和竞争重试共用原 deadline。
+Redis 摄入键沿用版本化 Scope 编码，冒号和斜杠可逆转义，单独的下划线保留给空维度。
 SQLite 在同一写事务中用连接私有临时表暂存去重的租约键，取得实例锁和数据库写锁后，
 以同一时刻判活并批量更新，提交前清空临时键。后台 get、exists 和 remaining_ttl 的实例锁等待、
 数据库锁等待与可能触发的过期清理共用单次调用预算，操作结束恢复原 busy_timeout。
@@ -1097,6 +1097,14 @@ Store 提供稳定的能力描述和按能力标识取得的类型化端口；�
 
 归属存储的部署形态属于该能力的前提：Redis 后端使用单节点客户端，只支持单机 / 主从，**不支持
 Redis Cluster**（需要 `redis.RedisCluster` 客户端与真实集群集成测试，当前未实现）。
+
+Redis KV 以字节读写值。即使连接 URL 含 `decode_responses`，也按原始字节比较和返回，其他 URL 参数按驱动规则生效。
+
+配置 Redis KV 的 `params.redis_lua` 为 `off` 时，条件写（含批量）、摄入续租及有界迁移读取使用 WATCH 事务，全程不发 EVAL、EVALSHA 或 SCRIPT 命令。默认 `on` 优先使用 Lua；只有服务端明确拒绝执行脚本命令时，该客户端才切换到事务路径。键权限不足、事务命令被拒、断连或提交结果不明均须对调用方报错。Lua 条件写和 SET NX 创建（含 insert、create_if_absent）不得因丢失回包而自动重放，也不得把未知结果报告为比较失败。
+
+事务在 Redis 7.0 及以上的单节点客户端部署上受支持。比较失败按各接口原有约定返回；期望键缺失且目标值为空时，仅检查键是否缺失，两种模式均无需 DEL 权限。支持无脚本模式的版本中，保留有效期的替换必须保持原绝对到期点；剩余 0 毫秒时按条件冲突处理。一次操作内的脚本尝试、回退及重试使用同一 Redis 客户端；新的连接配置从下一次操作生效。客户端必须在同一连接收到 MULTI 成功回复后才发送事务内的命令。被监视的键发生变化时，重新读取并比较；有界重试耗尽抛出后端错误。迁移读取须在返回值之前检查大小，保持单键快照语义。
+
+批量条件写须监视和校验批次内所有键，仅比较全部匹配才一次提交整批值。WATCH 路径需要 MSET 权限，与 Lua 路径一样以永久值替换原值。详见[Redis 无 Lua 兼容](../features/storage/F12-redis-no-lua-compat.md)。
 
 | 能力端口 | 输入 / 输出与约束 |
 |---|---|
