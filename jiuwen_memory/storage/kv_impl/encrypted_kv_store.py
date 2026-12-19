@@ -54,6 +54,9 @@ _AAD_VERSION = 1
 _PURPOSE_MEMORY_UNIT = "memory_unit"
 _PURPOSE_RAW_MESSAGE = "raw_message"
 _PURPOSE_KV_VALUE = "kv_value"
+#: ENC1 信封在密文之外的开销上界（头部 + 包裹密钥 + 两处 nonce + key id + GCM tag）。
+#: 声明 ``max_value_bytes`` 时按它预留，宁可保守也不让加密后的值撞上 raw 后端上限。
+_ENVELOPE_RESERVE_BYTES = 1024
 
 
 def _purpose_for_key(key: str) -> str:
@@ -146,6 +149,15 @@ class EncryptedKVStore(KVStore, ConditionalKV):
 
     def resource_descriptor(self) -> str | None:
         return self._raw.resource_descriptor()
+
+    @property
+    def max_value_bytes(self) -> int | None:
+        ceiling = self._raw.max_value_bytes
+        if ceiling is None:
+            return None
+        # 落盘的是 ENC1 信封而不是明文，声明值必须扣掉信封开销，
+        # 否则按声明上限写入的明文加密后会被 raw 后端拒绝。
+        return max(ceiling - _ENVELOPE_RESERVE_BYTES, 1)
 
     def connection_budget(self) -> int | None:
         return self._raw.connection_budget()

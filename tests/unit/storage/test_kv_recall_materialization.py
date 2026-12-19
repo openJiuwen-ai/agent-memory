@@ -1,5 +1,6 @@
 """Issue #390: KV recall materialization follows hierarchical retrieval Scope."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
@@ -8,12 +9,14 @@ from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError
 from jiuwen_memory.common.type_def import MemoryUnit, Scope, Segment, memory_key
 from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+from jiuwen_memory.storage.kv_impl.mysql_kv import MySQLKVStore
 from jiuwen_memory.storage.kv_impl.postgres_kv import PostgresKVStore
 from jiuwen_memory.storage.kv_impl.shard_routed_kv import ShardRoutedKVStore
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
 from jiuwen_memory.storage.security import StorageAction, StorageSecurity
 from jiuwen_memory.storage.shard_routing import RuleBasedShardResolver
 from tests.conftest import make_storage
+from tests.unit.storage.mysql_fixtures import RecordingCursor
 
 pytestmark = pytest.mark.unit
 
@@ -218,3 +221,31 @@ def test_sharded_recall_materialization_uses_actual_owner_for_placement():
         query_scope, ["missing", "foreign", "one"]
     )
     assert result == [unit], "分片定位须使用命中的完整落盘 Scope"
+
+
+def test_mysql_owner_denial_precedes_plaintext_query():
+    """MySQL 下推版同样只在授权后取明文：授权前只查 owner 坐标。"""
+    store = MySQLKVStore(
+        dsn="mariadb://user:secret@example.invalid:3306/memory", dialect="mariadb"
+    )
+    query_scope = Scope(org="demo", user="alice")
+    owner = replace(query_scope, session="private")
+    executed: list[str] = []
+
+    @contextmanager
+    def transaction(deadline=None):
+        cursor = RecordingCursor(batches=[
+            [(owner.org, owner.space, owner.user, owner.agent, owner.session)],
+        ])
+        yield cursor
+        executed.extend(sql for sql, _ in cursor.calls)
+
+    store.transaction = transaction
+
+    def deny(scope):
+        assert scope == owner
+        assert all("value" not in sql for sql in executed), "授权前不得查询正文"
+        raise PermissionDeniedError("private session")
+
+    with pytest.raises(PermissionDeniedError):
+        store.mget_for_recall(query_scope, [memory_key("one")], authorize_owner=deny)
