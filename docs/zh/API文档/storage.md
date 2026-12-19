@@ -495,6 +495,8 @@ fulltext_store:
 | `sqlite` | `SQLiteKVStore` | SQLite 单文件持久化，Scope 五维落列隔离 | 无 | `db_path`（默认 `agent_memory.db`；`":memory:"` 表示进程内 SQLite） |
 | `redis` | `RedisKVStore` | Redis 远程 KV，将 Scope 编入键命名空间，支持连接参数晚绑定 | `url` | `ssl_verify`、`ssl_ca_cert`；代码仍接受 `host` / `port` / `db` / `password` 回退字段，但当前 builder 强制要求 `url`，URL 分支优先 |
 | `postgres` | `PostgresKVStore` | PostgreSQL 持久化 KV，Scope 五维落列，支持 TTL 与连接池 | `dsn` | `schema`、`table`、`pool_min_size`、`pool_max_size`、`connect_timeout`、`application_name`、`auto_create_schema`、`ssl_verify`、`ssl_ca_cert` |
+| `mysql` | `MySQLKVStore` | MySQL Community 8.4 持久化 KV，Scope 五维落列，支持 TTL、条件写与连接池 | `dsn`（`mysql://`） | `table`、`pool_min_size`、`pool_max_size`、`connect_timeout`、`pool_timeout`、`pool_ping_idle_seconds`、`auto_create_schema`、`ssl_verify`、`ssl_ca_cert` |
+| `mariadb` | `MySQLKVStore` | MariaDB 10.11 / 11.8 持久化 KV，与 `mysql` 共用实现，按服务器选择排序规则 | `dsn`（`mariadb://`，兼容 `mysql://`） | 同 `mysql` |
 | `encrypted` | `EncryptedKVStore` | 加密装饰器；在任意 raw KV 外透明加解密，不自己实现密码算法 | `raw_kv_store`、`security` | 无；`raw_kv_store` 不能指向当前实例自身 |
 
 ```yaml
@@ -927,7 +929,7 @@ FS 的 `ref` 是 Store 返回的规范引用，不应由调用方拼接物理路
 
 | Store | 进程内 target | 持久化/远程 target | 关键约束 |
 |---|---|---|---|
-| KV | `memory` | `sqlite`、`redis`、`postgres`；`encrypted` 包装任意 raw KV | Redis builder 需 `url`；Postgres 需 `dsn`；TTL 单位秒 |
+| KV | `memory` | `sqlite`、`redis`、`postgres`、`mysql`、`mariadb`；`encrypted` 包装任意 raw KV | Redis builder 需 `url`；Postgres / MySQL / MariaDB 需 `dsn`；TTL 单位秒 |
 | Vector | `memory` | `milvus`、`pgvector` | `dim` 与 Embedder 一致；检索链要求高分优先 |
 | Fulltext | `memory` | `elasticsearch` | analyzer 改变后需重建索引；服务端 7.10.x~8.x（`api_style` 路由，F11） |
 | Graph | `memory` | `nano_graphrag` | 外部实现按 Scope 生成独立 GraphML 命名空间 |

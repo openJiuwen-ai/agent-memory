@@ -213,6 +213,16 @@ class ShardRoutedKVStore(KVStore):
         """Report the router itself, which has no single path across its stores."""
         return type(self).__name__, None
 
+    @property
+    def max_value_bytes(self) -> int | None:
+        """取各物理存储中最紧的上限；未声明上限的分片不参与收窄。"""
+        ceilings = [
+            store.max_value_bytes
+            for store in (self._passthrough, *self._stores.values())
+            if store.max_value_bytes is not None
+        ]
+        return min(ceilings) if ceilings else None
+
     def coordination_key(self) -> tuple[str, str | int]:
         return self._passthrough.coordination_key()
 

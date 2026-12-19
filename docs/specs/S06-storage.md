@@ -5,9 +5,9 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-19 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
-| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md |
+| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md，docs/features/storage/F12-mysql-kv-backend.md，docs/features/storage/F14-mysql-fulltext-backend.md |
 ## Markdown 块更新契约
 
 领域存储通过 `profile_unavailable_reason` 声明画像能力，空字符串表示可用。`profile_snapshot` 和 `publish_profile` 对目标用户分别执行 GET 和 UPDATE，迁移旧文件同样要求 UPDATE。`profile_input_window` 和 `profile_inputs` 按 GET 授权，读取正文还需逐来源范围授权。所有操作继承认证主体的 `StorageAccessContext`。
@@ -440,6 +440,7 @@ class BaseStore(ABC):
 | `supports_lease_renewal` | `() -> bool` | 可选的摄入批量条件续租能力，默认 False |
 | `renew_leases` | `(keys: list[tuple[Scope, str]], *, ttl: float, deadline: float) -> list[LeaseRenewal]` | 一个物理库的单轮续租，逐键原子判活并延长 TTL，按输入位置返回 |
 | `supports_remaining_ttl` | `() -> bool` | 声明支持读取剩余 TTL，默认 False。读取受支持的键不清理过期记录 |
+| `max_value_bytes` | `int \| None`（属性） | 可选声明单个 value 的**物理落盘**上限（字节），默认 `None` 表示不设上限。只描述落盘字节，不含上层编码膨胀：按该上限规划容量的调用方须自行预留信封与 base64 开销。包装层按最紧的底层上限收窄——加密包装扣除 ENC1 信封预留，分片路由取各物理存储与 passthrough 的最小值，未声明上限的层不参与收窄。 |
 | `remaining_ttl` | `(scope, key) -> float \| None` | 剩余 TTL（秒），永久记录返回 0.0，缺失或过期返回 None，默认未实现也返回 None |
 
 **ttl** 单位为秒（float），`0` 表示永不过期。
@@ -467,7 +468,9 @@ TTL。未声明能力的后端拒绝调用，禁止用无锁 get/update 模拟�
 主机参数、PostgreSQL DSN 和目标表。嵌套绑定沿用外层快照。后续操作发现连接指纹变化时
 拒绝旧绑定，须重新装配。协调标识不得暴露连接凭据。
 后台摄入监控可通过 `kv_call_timeout` 指定等待秒数。Redis 限制每次建连与套接字等待，
-PostgreSQL 限制从池中获取连接和执行查询的合计时间。前台调用保留原驱动配置。
+PostgreSQL 限制从池中获取连接和执行查询的合计时间，MySQL 和 MariaDB 把该预算折算成绝对期限，
+同时收紧取连接槽位、`innodb_lock_wait_timeout` 与套接字收发等待（取 `min`，不放宽部署方
+配置的更紧上限），事务退出前复原驱动配置。前台调用保留原驱动配置。
 SQLite 在实例锁内完成 TTL 读取和过期判断，过期检查不发 DELETE；
 摄入相关的查询、存在性判断、删除与事务操作把 SQLite 驱动错误归一为 BackendError。
 SQLite 的缺失比较且无替换值只检查活跃记录，写锁内续租不恢复已过期记录。
@@ -541,6 +544,11 @@ AAD 版本当前为 `1`，绑定 `scope(org/space/user/agent/session)`、KV `key
 及自定义键），不得只投影部分键；`None`/`[]` 不回带，metadata 为 `{}`。未知字段忽略并
 记日志。原 `search` 返回 ScoredID、`get` 返回完整 Document 的契约不变。
 通过 manager 暴露端口调用 `recall` 必须先按 `StorageAction.SEARCH` 授权，不绕过代理。
+
+MySQL / MariaDB 全文预建表须使用 InnoDB、五维 Scope 与记录 id 的完整主键、
+带单列 FULLTEXT 索引的 `tokens_text`（MEDIUMTEXT 或 LONGTEXT NOT NULL）及合法 JSON
+约束。正文和词列均须使用 `utf8mb4`。配置的补齐词长须在 InnoDB 最小与最大词长之间（含两端）。数据库按相关度截断候选后才做应用侧重排，
+因此保证候选集内的顺序。
 
 ### VectorStore（`vector.py`）
 
@@ -1072,7 +1080,7 @@ shadow 事务内提交。加密片段使用既有清单检查点和真源回读�
 ## 逻辑分片能力协议（第一阶段已实现）
 
 本节是 F09 的契约。**第一阶段已落地**：`ShardResolver`（`rule_based`）、`ShardLocator`、
-`ConditionalKV`（内存 / PostgreSQL / Redis）、KV / 向量 / 全文 / 实体四类 `shard_routed`
+`ConditionalKV`（内存 / PostgreSQL / Redis / MySQL / MariaDB）、KV / 向量 / 全文 / 实体四类 `shard_routed`
 包装层与关联图 `shard_routed` 包装层（证据图不分片）、`DomainStore.get_in_shards`、拓扑登记与对账、
 `--relocate-shard` 数据搬迁与归属存储的 `encrypted` 条件 KV 转发、`resource_descriptor()` 与启动期自动拓扑登记。
 实现按 S09 注册与装配；决策与失败恢复流程见 [F09](../features/storage/F09-logical-sharding.md)。
@@ -1084,8 +1092,42 @@ shadow 事务内提交。加密片段使用既有清单检查点和真源回读�
 需要外部定位端口的实现同时实现 `ShardLocatorConsumer`（`bind_shard_locator`），持有归属台账与拓扑
 登记的实现额外声明 `SHARD_PLACEMENT`（`ShardPlacementOwner`：`register_topology` / `read_topology`）。
 装配器只按能力取端口、按协议访问，不 `getattr` 探测方法。`ConditionalKV` 是 `KVStore` 之外的
-独立 ABC（`storage/kv.py`），归属存储必须同时实现 `KVStore` 与它；当前只有 PostgreSQL / Redis /
+独立 ABC（`storage/kv.py`），归属存储必须同时实现 `KVStore` 与它；当前 PostgreSQL / Redis / MySQL / MariaDB /
 内存实现声明该能力，SQLite 等单写者后端不得作归属存储（仅限单机测试）。
+
+MySQL 和 MariaDB 的物理资源描述保留配置中的库名和表名，支持离线装配。
+`lower_case_table_names=1/2` 的实例仅接受服务器的小写拼写，模式 0 允许大小写不同的独立表。
+迁移先校验可能折叠的名称，全部端口通过身份预检后才允许修改数据。
+MySQL 和 MariaDB KV 的 `mget` 只做五维精确读取；跨会话召回走 `mget_for_recall`，
+先按 `scope_dims` 下推候选坐标，逐 owner 授权后按精确五维回读明文，不经 `scopes()` 全表枚举。
+候选键按 1000 个分批发现 owner，各批次收齐后按五维坐标去重：同一个 owner 只授权一次、回读一次，
+每个 `(Scope, key)` 在结果里只出现一次。
+`mget_partial` 通过单次带 TTL 条件的 SELECT 返回命中子集，保留空字节串，省略过期和缺失键；
+`mget_partial` 与 `read_many` 的 `IN` 列表按 1000 个键分批，参数个数不随调用方批量线性增长。
+`read_many` 仍按物理行读取。数据库故障向上抛出。
+
+MySQL 和 MariaDB KV 声明 `supports_atomic_batch`：`compare_and_swap_many` 在一个事务内按完整主键
+排序逐行加锁并校验，任一项不匹配即整批回滚，全部匹配后才写入；`expected=None` 要求缺席或已过期，
+过期行就地复活。会话在建连时钉 `READ COMMITTED`（与 PostgreSQL 同口径）：对不存在的行加锁不取
+间隙锁。第一轮确认缺席的键写入时走纯 `INSERT`，并发插入由唯一键冲突兜底并返回 `False`；
+不得改用 `ON DUPLICATE KEY UPDATE`——它对重复键不报错而是就地改写，两个写入者都会成功。
+`scan_prefix` 用字面前缀匹配并带 `LIMIT`，不物化其余值。`supports_remaining_ttl` 为真。
+`renew_leases` 先取一次存储端时钟，再把该时刻作为绑定参数传进判活与延长两条语句——两处共用同一
+基准，不存在「SELECT 判活时还在、UPDATE 时已到期」却仍报 `RENEWED` 的窗口；已过期行不复活，
+永久记录返回 `LOST`。带期限的事务按剩余预算收紧 `innodb_lock_wait_timeout`，退出后恢复原值；
+复原失败的连接直接关闭，不带着收紧的会话变量回池。
+`auxiliary_key_max_chars` 声明为 165（`ID_MAX_CHARS`），供上层按后端键宽生成辅助键。
+`max_value_bytes` 声明为 `MAX_VALUE_BYTES`（16,777,215 字节，`MEDIUMBLOB` 上限），
+写入前据此拒绝超限值；隐私存储按该声明在装配期校验 `max_state_bytes`。
+`coordination_key` 复用 `migration_identity` 的不透明标识，`bind_coordination` 用 `ContextVar`
+钉住装配时的 DSN，晚绑定换库期间不跟随 active 切换；DSN 的主机、端口或库名在运行期变化时
+拒绝旧实例，只放行同位置的凭据轮换。
+
+MySQL 和 MariaDB KV 的 `health()` 每次探测绑定表及必要列的读取权限。已建池的运行期探测
+失败抛出 `HealthCheckError`。零行探针仅验证读取路径，初始化时单独检查表形状和主键。
+
+MySQL / MariaDB 全文在 `ScoredHit` 和 `ScoredID` 中回传命中行的完整写入 Scope，
+不依赖 metadata 开关。候选归并和正文读取需由检索链路继续保留该身份。
 
 ### 能力发现与代理
 
@@ -1103,8 +1145,8 @@ Redis Cluster**（需要 `redis.RedisCluster` 客户端与真实集群集成测�
 | ShardResolver | 创建时 MemoryUnit → 合法 shard；公开只读 shards/default_shard；纯函数，不访问存储 |
 | ShardLocator | Scope + unit_ids → active 的 id→shard 映射及未定位 id；批量部分结果，故障不得冒充未定位 |
 | ConditionalKV | Scope + key/value → 原子 create、按完整期望值 replace/delete；多 key 部分读取返回已存在映射；存储侧当前时间；比较失败与后端故障区分 |
-| ResourceDescriptor | 无凭据的规范化持久资源身份、端口类型、索引兼容描述；代理不改变身份；内存资源身份限定装配上下文。当前 PG / pgvector / openGauss 向量与全文（`dsn/schema/table`）/ Redis / ES / SQLite / Milvus（`uri/collection`）/ nano-graphrag（工作目录）/ Neo4j（`uri/database`）/ KV 图声明；split 包装层要求各分片的非空描述互不相同 |
-| ShardPrefilter | Scope + 查询 + shard 集合 → 截断前过滤的候选；系统/授权/用户谓词均 AND；标签由存储写入，不信任用户输入。当前由 pgvector / openGauss 向量与全文 / Milvus / Elasticsearch，以及图后端内存 / nano-graphrag / Neo4j 声明（图：遍历可经过任意节点，只在收集结果时按标签过滤） |
+| ResourceDescriptor | 无凭据的规范化持久资源身份、端口类型、索引兼容描述；代理不改变身份；内存资源身份限定装配上下文。当前 PG / pgvector / openGauss 向量与全文（`dsn/schema/table`）/ MySQL / MariaDB KV 与全文（DSN 中的数据库和配置的表名，形如 `host:port/database/table`，例如 `example.invalid:3306/memory/agent_memory_kv`，不含凭据）/ Redis / ES / SQLite / Milvus（`uri/collection`）/ nano-graphrag（工作目录）/ Neo4j（`uri/database`）/ KV 图声明；split 包装层要求各分片的非空描述互不相同 |
+| ShardPrefilter | Scope + 查询 + shard 集合 → 截断前过滤的候选；系统/授权/用户谓词均 AND；标签由存储写入，不信任用户输入。当前由 pgvector / MySQL 与 MariaDB 全文 / openGauss 向量与全文 / Milvus / Elasticsearch，以及图后端内存 / nano-graphrag / Neo4j 声明（图：遍历可经过任意节点，只在收集结果时按标签过滤） |
 | GroupedMemoryLinks | Scope + 记录身份 + 按 shard 分组引用 + 增量操作 → 逐项结果；原子 UNLINK、DELETE_IF_EMPTY；查询仅投影选中引用 |
 
 
