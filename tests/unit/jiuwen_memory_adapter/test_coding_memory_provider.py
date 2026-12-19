@@ -35,7 +35,7 @@ def code_provider(monkeypatch):
     monkeypatch.setattr(
         f"{AgentMemoryMemoryProvider.__module__}._build_client", lambda *args, **kwargs: client,
     )
-    asyncio.run(provider.initialize())
+    asyncio.run(provider.initialize(agent_id="coding-agent"))
     return provider, client
 
 
@@ -69,6 +69,8 @@ def test_code_tools_bind_project_and_report_actual_write_result(code_provider, m
                 "infer": "true",
                 "project": "repo-a",
                 "pipeline": "document_fact",
+                "source_app": "jiuwenswarm",
+                "agent_label": "coding-agent",
             }
         for name in (
             "agent_memory_conclude", "agent_memory_video_submit", "agent_memory_video_status",
