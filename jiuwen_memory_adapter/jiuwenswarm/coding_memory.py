@@ -138,6 +138,8 @@ class CodingMemoryScene(BaseDocumentScene):
             content, scope, tags=["coding"],
             system_metadata={
                 **self.write_route().metadata(),
+                "source_app": "jiuwenswarm",
+                "agent_label": scope.agent,
                 "project": self.project,
             },
         )
