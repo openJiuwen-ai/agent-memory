@@ -1,0 +1,23 @@
+# 将向量端口合并到现有服务配置，dim 与现有 embedder 的输出维度保持一致。
+# MARIADB_DSN 指向已创建的数据库。
+memory_api:
+  globals:
+    vector_enabled: true
+    embedder_dim: 1024
+  vector_store:
+    default:
+      target: mariadb
+      params: &vector
+        dsn: "${MARIADB_DSN}"
+        dim: 1024
+        metric_type: COSINE
+        table: agent_memory_vectors
+    layers_l0:
+      target: mariadb
+      params: {<<: *vector, table: agent_memory_vectors_l0}
+    layers_l1:
+      target: mariadb
+      params: {<<: *vector, table: agent_memory_vectors_l1}
+    schema_entities:
+      target: mariadb
+      params: {<<: *vector, table: agent_memory_schema_vectors}

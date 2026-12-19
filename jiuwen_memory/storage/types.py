@@ -1,10 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """存储层接口涉及的数据类型（仅定义结构，与具体后端无关）。
 
-**scope 不在这些结构体里**：它是各 Store 方法的显式第一入参（``scope: Scope``，
-架构 §7「scope 是独立轴、显式串参，不随查询对象携带、也不混进过滤条件」），
-由存储层据此做原生隔离——写入按 scope 落库、检索/点查/删除物理约束在该 scope
-内。``filters``/``scalar_filters`` 只承载 scope 之外的额外元数据谓词，由上层
+**scope 是各 Store 方法的显式第一入参**（``scope: Scope``，架构 §7「scope 是
+独立轴、显式串参，不随查询对象携带、也不混进过滤条件」），存储层据此做原生隔离
+——写入按 scope 落库、检索/点查/删除物理约束在该 scope 内。``ScoredID`` /
+``ScoredHit`` 上的 ``scope`` 不是查询轴，而是检索行**写入侧**完整归属的回带：
+召回侧放宽 session 后，物化层必须按命中行的真实 scope 精确回读真源。``filters``/
+``scalar_filters`` 只承载 scope 之外的额外元数据谓词，由上层
 （Recaller/IndexBuilder）组装查询时显式填入。
 """
 
@@ -53,6 +55,8 @@ class ScoredID:
     id: str  # 记录 id
     score: float  # 相关性得分（越大越相关）
     metadata: dict[str, Any] | None = None  # 命中记录的元数据；None 表示未携带
+    # 命中行的写入侧完整 Scope；后端无法回带时为 None。
+    scope: Scope | None = None
 
 
 @dataclass
@@ -92,6 +96,8 @@ class ScoredHit:
     id: str  # 记录 id（与 ScoredID.id 同义：scope 内逻辑主键）
     score: float  # 相关性得分（越大越相关，与 ScoredID.score 同口径）
     metadata: dict[str, Any] = field(default_factory=dict)  # 命中行按需回带的元数据
+    # 命中行的写入侧完整 Scope；后端无法回带时为 None。
+    scope: Scope | None = None
 
 
 # --------------------------------------------------------------------------- #
