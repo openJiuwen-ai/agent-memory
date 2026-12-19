@@ -146,7 +146,8 @@
 | `F12` | [MySQL KV 主存储与 MariaDB 兼容](storage/F12-mysql-kv-backend.md) | MySQL KV 主存储、MariaDB 兼容、条件写和建表要求 |
 | `F13` | [F13-redis-no-lua-compat](storage/F13-redis-no-lua-compat.md) | Redis 禁用脚本时的条件写、迁移读取与分布式锁 |
 | `F14` | [MariaDB 原生向量精确检索](storage/F14-mariadb-vector-backend.md) | Scope 与元数据过滤、度量选择及分表配置 |
+| `F15` | [F15-mysql-fulltext-backend](storage/F15-mysql-fulltext-backend.md) | MySQL / MariaDB 全文检索：全文索引、候选排序和迁移 |
 
 ---
 
-共 93 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。
+共 94 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。
