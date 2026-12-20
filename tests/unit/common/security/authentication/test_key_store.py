@@ -33,6 +33,20 @@ def store():
 # -- issue ------------------------------------------------------------------ #
 
 
+def test_restored_user_key_cannot_be_reassigned_or_revived(store) -> None:
+    actor = Scope(org="ee", user="alice")
+    key = generate_api_key()
+    store.restore_user_key(actor, key)
+    identity = store.resolve(key)
+    assert identity.actor == actor and identity.role is Role.USER
+    with pytest.raises(ValidationError):
+        store.restore_user_key(Scope(org="ee", user="bob"), key)
+    store.revoke(fingerprint(key))
+    with pytest.raises(ValidationError):
+        store.restore_user_key(actor, key)
+    assert store.resolve(key) is None
+
+
 def test_cannot_issue_root_key(store) -> None:
     """§3.2 明确禁止：ROOT 只能来自配置声明的 Root API Key。"""
     with pytest.raises(PermissionDeniedError):

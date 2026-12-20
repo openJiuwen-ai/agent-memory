@@ -14,11 +14,17 @@ from collections import defaultdict
 from collections.abc import Iterator
 from heapq import nsmallest
 
-from jiuwen_memory.common.errors import ConflictError, NotFoundError
+from jiuwen_memory.common.errors import BackendError, ConflictError, NotFoundError
 from jiuwen_memory.common.type_def import MEMORY_KEY_PREFIX, FilterExpr, Scope
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.capability import StoreCapability
-from jiuwen_memory.storage.kv import ConditionalKV, KvProducer, KVStore
+from jiuwen_memory.storage.kv import (
+    ConditionalKV,
+    KvProducer,
+    LeaseRenewal,
+    LeaseRenewingKVStore,
+    lease_remaining,
+)
 from jiuwen_memory.storage.migration import MigrationRecord
 from jiuwen_memory.storage.types import KVMemoryListResult
 
@@ -32,7 +38,7 @@ def _skey(scope: Scope) -> _ScopeKey:
     return (scope.org, scope.space, scope.user, scope.agent, scope.session)
 
 
-class InMemoryKVStore(KVStore, ConditionalKV):
+class InMemoryKVStore(LeaseRenewingKVStore, ConditionalKV):
     """纯内存键值存储：``{scope: {key: (value, expires_at)}}``，按 scope 隔离。
 
     同时实现 :class:`~storage.kv.ConditionalKV`（单把可重入锁内完成原子条件
@@ -50,6 +56,25 @@ class InMemoryKVStore(KVStore, ConditionalKV):
     @staticmethod
     def supports_compare_and_swap() -> bool:
         return True
+
+    def _renew_leases(self, keys, ttl, deadline) -> list[LeaseRenewal]:
+        if not self._lock.acquire(timeout=lease_remaining(deadline)):
+            raise BackendError("memory lease renewal lock timeout")
+        try:
+            lease_remaining(deadline)
+            now = time.time()
+            results = []
+            for scope, key in keys:
+                bucket = self._data.get(_skey(scope), {})
+                row = bucket.get(key)
+                if row is None or row[1] is None or row[1] <= now:
+                    results.append(LeaseRenewal.LOST)
+                else:
+                    bucket[key] = (row[0], max(row[1], now + ttl))
+                    results.append(LeaseRenewal.RENEWED)
+            return results
+        finally:
+            self._lock.release()
 
     def compare_and_swap(self, scope, key, expected, value) -> bool:
         with self._lock:
@@ -271,17 +296,20 @@ class InMemoryKVStore(KVStore, ConditionalKV):
                     out[key] = value
         return out
 
+    def supports_remaining_ttl(self) -> bool:
+        return True
+
     def remaining_ttl(self, scope: Scope, key: str) -> float | None:
         sk = _skey(scope)
         with self._lock:
-            value = self._live(sk, key)
-            if value is None:
+            entry = self._data.get(sk, {}).get(key)
+            if entry is None:
                 return None
-            _, expires_at = self._data[sk][key]
-        if expires_at is None:
-            return 0.0
-        remaining = expires_at - time.time()
-        return remaining if remaining > 0 else None
+            _, expires_at = entry
+            if expires_at is None:
+                return 0.0
+            remaining = expires_at - time.time()
+            return remaining if remaining > 0 else None
 
     def now(self) -> float:
         return time.time()

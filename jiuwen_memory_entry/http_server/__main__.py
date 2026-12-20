@@ -22,15 +22,20 @@ import hashlib
 import json
 import logging
 import os
+import signal
 import socket
 import sys
 import threading
+import time
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
+from os import _exit as force_exit
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -87,6 +92,7 @@ if _CORE_DIR not in sys.path:
     sys.path.append(_CORE_DIR)
 
 logger = logging.getLogger("agent-memory.server")
+access_logger = logging.getLogger("agent-memory.server.access")
 
 load_layer = import_required_attr("config_loader", "load_layer")
 _profiles_module = import_required("profiles")
@@ -100,6 +106,7 @@ _api_module = import_required("jiuwen_memory.api")
 Surface = _api_module.Surface
 AgentMemoryError = _api_module.AgentMemoryError
 AuthenticationError = _api_module.AuthenticationError
+PermissionDeniedError = _api_module.PermissionDeniedError
 RateLimitedError = _api_module.RateLimitedError
 ValidationError = _api_module.ValidationError
 
@@ -107,6 +114,7 @@ _StdThreadingHTTPServer = ThreadingHTTPServer
 
 _MAX_BODY_BYTES = 4 * 1024 * 1024
 _READ_TIMEOUT = 30
+_SHUTDOWN_TIMEOUT = 32
 _MAX_CONCURRENT_REQUESTS = 256
 _AUTH_MODE_ENV = "JIUWEN_MEMORY_HTTP_AUTH_MODE"
 _AUTH_MODES = frozenset({"required", "dev"})
@@ -160,11 +168,17 @@ def _server_port(value: str) -> int:
 
 
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
-    """限制并发处理线程，避免慢连接无界耗尽进程资源。"""
+    """Bound worker creation while retaining stdlib server_close / worker join semantics."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._slots = threading.BoundedSemaphore(_MAX_CONCURRENT_REQUESTS)
+
+    stop_requested: Callable[[], bool] | None = None
+
+    def verify_request(self, request, client_address):
+        # A stop signal may arrive while handle_request is waiting for a connection.
+        return self.stop_requested is None or not self.stop_requested()
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
@@ -172,22 +186,19 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 self._send_503(request)
             except OSError:
                 pass
-            self.shutdown_request(request)
+            finally:
+                self.shutdown_request(request)
             return
-        thread = threading.Thread(
-            target=self._process_and_release,
-            args=(request, client_address),
-            daemon=self.daemon_threads,
-        )
-        thread.start()
-
-    def _process_and_release(self, request, client_address):
         try:
-            self.finish_request(request, client_address)
-        except Exception:
-            self.handle_error(request, client_address)
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
         finally:
-            self.shutdown_request(request)
             self._slots.release()
 
     @staticmethod
@@ -202,6 +213,8 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             + crlf
             + b"Content-Type: application/json"
             + crlf
+            + b"Connection: close"
+            + crlf
             + crlf
             + body
         )
@@ -215,6 +228,9 @@ class _IPv6ThreadingHTTPServer(_BoundedThreadingHTTPServer):
 
 class DreamingRestoreError(RuntimeError):
     """The HTTP runtime started but its recurring tasks could not be restored."""
+
+
+_cli_stop: ContextVar[Callable[[], bool] | None] = ContextVar("cli_stop", default=None)
 
 
 class HttpServer(Server):
@@ -320,7 +336,6 @@ class HttpServer(Server):
             if write_target is not None:
                 raise ValidationError("http.agent_write_target requires a fixed personal owner")
             return
-        from jiuwen_memory.api import PermissionDeniedError
 
         self._http_agent_owner = owner
         self._http_agent_write_scope = (
@@ -497,6 +512,15 @@ class HttpServer(Server):
                 """Only Local has an installed MCP bridge on the ordinary add endpoint."""
                 return security
 
+            def handle_one_request(self):
+                self._request_started = time.perf_counter()
+                self._auth_ms = None
+                self._access_request_id = "-"
+                super().handle_one_request()
+
+            def record_authentication_time(self, started: float) -> None:
+                self._auth_ms = int((time.perf_counter() - started) * 1000)
+
             @contextmanager
             def portal_video_context(self, request_id, *, writing):
                 if not srv.portal_enabled or not self._portal_origin_allowed(
@@ -632,7 +656,11 @@ class HttpServer(Server):
                 ):
                     self.send_api_error("NotFound", request_id=request_id)
                     return
-                if portal_request or agent_mcp or verb in CONFIG_VERBS | {_PROFILE_PREFETCH_VERB}:
+                if (
+                    portal_request
+                    or agent_mcp
+                    or verb in CONFIG_VERBS | {_PROFILE_PREFETCH_VERB}
+                ):
                     if self.headers.get_content_type() != "application/json":
                         self.send_api_error("BadRequest", "JSON required", request_id=request_id)
                         return
@@ -697,6 +725,7 @@ class HttpServer(Server):
                         authenticate=authenticate_agent,
                     )
                 context_request_id = request_id
+                auth_started = time.perf_counter()
                 try:
                     with authenticated(
                         authenticator,
@@ -707,13 +736,13 @@ class HttpServer(Server):
                         surface=Surface.HTTP,
                         request_id=request_id,
                     ) as security:
+                        self.record_authentication_time(auth_started)
                         context_request_id = security.request_id
                         from jiuwen_memory.api import (
                             COLLECTIVE_CONTEXT_HEADER,
                             COLLECTIVE_MANAGEMENT_OPERATIONS,
                             COLLECTIVE_MANAGER_ID,
                             Context,
-                            PermissionDeniedError,
                         )
 
                         if browser_request and security.auth.actor != owner:
@@ -953,6 +982,7 @@ class HttpServer(Server):
                 cookie: str | None = None,
             ) -> None:
                 data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self._access_request_id = request_id
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
@@ -961,7 +991,10 @@ class HttpServer(Server):
                 portal_route = path == "/portal" or self.path.startswith("/portal/api/")
                 verb = path.removeprefix("/v1/")
                 private_route = path.startswith("/local/hook/") or verb in CONFIG_VERBS or verb in {
-                    _PROFILE_PREFETCH_VERB, "read_md_file", "edit_md_file", "delete_md_file",
+                    _PROFILE_PREFETCH_VERB,
+                    "read_md_file",
+                    "edit_md_file",
+                    "delete_md_file",
                 }
                 if portal_route or self._uses_portal_session() or private_route:
                     self.send_header("Cache-Control", "no-store")
@@ -970,7 +1003,27 @@ class HttpServer(Server):
                 if retry_after is not None:
                     self.send_header("Retry-After", str(retry_after))
                 self.end_headers()
-                self.wfile.write(data)
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            def log_request(self, code="-", size="-"):
+                # Only log recognized route names. Arbitrary URLs may carry credentials.
+                path = getattr(self, "path", "").rstrip("/")
+                name = path.removeprefix("/v1/")
+                if path.startswith("/v1/") and (is_known_verb(name) or name in CONFIG_VERBS):
+                    route = path
+                elif path in {
+                    "/healthz", "/portal", "/portal/api/launch",
+                    "/portal/api/bootstrap",
+                }:
+                    route = path
+                else:
+                    route = "other"
+                access_logger.info(
+                    "route=%s status=%s request_id=%s auth_ms=%s response_start_ms=%d",
+                    route, code, self._access_request_id, self._auth_ms,
+                    (time.perf_counter() - self._request_started) * 1000,
+                )
 
         setattr(Handler, "do_GET", Handler.handle_get)
         setattr(Handler, "do_POST", Handler.handle_post)
@@ -994,30 +1047,45 @@ class HttpServer(Server):
             raise ValidationError("security runtime is missing a binding policy")
         policy.check(host, requires_loopback=requires_loopback)
 
+    def _open_listener(self, host: str, port: int) -> ThreadingHTTPServer:
+        """Open the listener after the caller checks the configured binding policy."""
+        # 上游嵌入测试会替换标准 server factory；正常运行始终使用有界实现。
+        if ThreadingHTTPServer is not _StdThreadingHTTPServer:
+            server_cls = ThreadingHTTPServer
+        elif ":" in host:
+            server_cls = _IPv6ThreadingHTTPServer
+        else:
+            server_cls = _BoundedThreadingHTTPServer
+        return server_cls((host, port), self.handler_cls())
+
     def serve(self, host: str, port: int) -> None:
         httpd = None
         try:
             # 同步宿主无事件循环：起 daemon 线程自持 loop 跑看门狗
             self._check_binding(host)
             self.start()
-            # 上游嵌入测试会替换标准 server factory；正常运行始终使用有界实现。
-            if ThreadingHTTPServer is not _StdThreadingHTTPServer:
-                server_cls = ThreadingHTTPServer
-            elif ":" in host:
-                server_cls = _IPv6ThreadingHTTPServer
-            else:
-                server_cls = _BoundedThreadingHTTPServer
-            httpd = server_cls((host, port), self.handler_cls())
-            httpd.daemon_threads = True
+            httpd = self._open_listener(host, port)
+            stop_requested = (
+                _cli_stop.get() if isinstance(httpd, _BoundedThreadingHTTPServer) else None
+            )
+            # Standalone CLI joins admitted requests before closing shared kernel resources.
+            httpd.daemon_threads = stop_requested is None
             if self._http_agent_owner is not None:
                 self.agent_manager(httpd.server_address)
             logger.info(
                 "agent-memory server (profile=%s) on http://%s:%s",
                 self.config.profile,
                 f"[{host}]" if ":" in host else host,
-                port,
+                getattr(httpd, "server_port", port),
             )
-            httpd.serve_forever()
+            if stop_requested is None:
+                httpd.serve_forever()
+            else:
+                httpd.stop_requested = stop_requested
+                httpd.timeout = 0.25
+                while not stop_requested():
+                    httpd.handle_request()
+                logger.info("Stop requested; draining admitted HTTP requests")
         except KeyboardInterrupt:
             logger.info("agent-memory server stopped")
         finally:
@@ -1026,6 +1094,30 @@ class HttpServer(Server):
                     httpd.server_close()
             finally:
                 self.close(wait=True)
+
+
+@contextmanager
+def _cli_termination():
+    stopping = False
+    watchdog = threading.Timer(_SHUTDOWN_TIMEOUT, force_exit, args=(1,))
+    watchdog.daemon = True
+
+    def request_stop(_signum, _frame):
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            watchdog.start()
+
+    previous_term = signal.signal(signal.SIGTERM, request_stop)
+    previous_int = signal.signal(signal.SIGINT, request_stop)
+    try:
+        token = _cli_stop.set(lambda: stopping)
+        yield
+    finally:
+        _cli_stop.reset(token)
+        watchdog.cancel()
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1064,7 +1156,11 @@ def main(argv: list[str] | None = None) -> int:
                 "and this mode must not be used in production"
             )
         srv = HttpServer.build(config)
-        srv.serve(args.host, args.port)
+        if threading.current_thread() is threading.main_thread():
+            with _cli_termination():
+                srv.serve(args.host, args.port)
+        else:
+            srv.serve(args.host, args.port)
     except (ValidationError, OSError) as exc:
         logger.error("HTTP server refused to start: %s", exc)
         return 2

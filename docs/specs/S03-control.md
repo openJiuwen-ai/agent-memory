@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/control/ |
-| 最近一次修订日期 | 2026-12-16 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F10-batch-update-api.md |
 | 规划中的变更 | 群体记忆与空间治理（含契约与决策）见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)；本文描述当前形态 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F03-control-pipeline-routing.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/control/F06-middle-term-memory.md，docs/features/control/F08-engine-job-builder-alignment.md，docs/features/construction/F13-dreaming.md，docs/features/common/F08-memory-tree.md，docs/features/common/F03-scope-space-isolation.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/storage/F07-storage-manager-domain-store-split.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
@@ -127,7 +127,7 @@ class ControlOperator(ABC):
 | `permission_contexts_for_delete` | `async (selector: DeleteSelector) -> list[PermissionContext]` | 解析 delete selector 命中的候选 unit 权限上下文，供 API 层逐条鉴权 |
 | `permission_contexts_for_update` | `async (selector: UpdateSelector) -> list[PermissionContext]` | 解析 batch_update selector 命中的候选 unit 权限上下文，供 API 层逐条鉴权；与 `permission_contexts_for_delete` 对称 |
 | `get` | `async (unit_id, scope, as_of=None) -> MemoryUnit` | 真源点读；`as_of` 非空沿 supersedes 链返回当时有效版本 |
-| `update` | `async (unit_id, scope, patch: MemoryPatch) -> MemoryUnit` | 仅允许 `ACTIVE` 记录（非 `ACTIVE` 前置抛 `ConflictError`，不写入、不分叉；`SUPERSEDE` 按真源提交进度分步补偿，构建或废旧失败回滚新版，真源已废旧后二级索引失败不删新版）；SUPERSEDE 新 id 记版本链 / OVERWRITE 原地覆写；目标层级 patch 走结构事务 |
+| `update` | `async (unit_id, scope, patch: MemoryPatch) -> MemoryUnit` | 仅允许 `ACTIVE` 记录（非 `ACTIVE` 前置抛 `ConflictError`，不写入、不分叉；`SUPERSEDE` 按真源提交进度分步补偿，构建或废旧失败回滚新版，真源已废旧后二级索引失败不删新版）；SUPERSEDE 新 id 记版本链 / OVERWRITE 原地覆写；`content` 实质改写时仅对正文推导 `t_event`（含内核标记 `t_event_from_content`）的条目按 `common.time_utils` 正文绝对日期规则重推导 `temporal.t_event`（无日期置空），显式/抽取时间锚保留原值；目标层级 patch 走结构事务 |
 | `delete` | `async (selector: DeleteSelector) -> list[str]` | PURGE 物理删（覆盖 `SUPERSEDED` 历史版本，合规硬删不残留明文）/ 其他委托 LifecycleManager 非破坏式流转（排除 `SUPERSEDED`：`SUPERSEDED→ARCHIVED` 流转非法）；目标需维护受影响层级边 |
 | `purge_space` | `async (org: str, space: str) -> list[str]` | 物理删除该 Space 全部 user/agent/session 子 Scope 的 MemoryUnit 真源与索引，供 offboarding 调用 |
 | `sweep_expired` | `async () -> SweepResult` | 编排到期清扫：`LifecycleManager.sweep()` 纯计算 transition，按 (scope, 目标态) 分组执行——FORGOTTEN 组先 `IndexBuilder.remove(SOFT)` 移出检索索引、成功后 `LifecycleManager.transition` 回写真源；ARCHIVED 组只回写（`include_archived` 召回与 `as_of` 回溯仍需索引，不删）。顺序不变量（先删索引、后回写真源）保证 remove 失败时单元保持 ACTIVE、下轮 sweep 重新发现自愈；任一步失败的组计入 `SweepResult.failed`，不静默当成功。共享编排在 `engine_impl/sweep_support.py`，InMemoryEngine 直调 IndexBuilder，CloudEngine 按各 pipeline 的 builder 分组删除 |
@@ -468,23 +468,64 @@ flush / close，不能每个任务关闭共享 handler。设计及配置示例�
 `cancel(job_id, *, scope)` 按完整 Scope 定位任务，未知或错域抛 NotFoundError；终态幂等。
 Pending 取消阻止任务体执行并归还队列容量；Running 仅记录取消请求，实际收尾前仍是
 running，之后为 cancelled；执行异常保持 failed。任务记录追加 cancel_requested、
-partial_write、retry_requires_reconciliation，旧记录缺省 False；状态与这些字段持久化。
-运行中任务重启后按 interrupted failed 投影，并要求核对潜在写入后再重提。
-此投影不写库或更新缓存；恢复结果只在授权的提交路径持久化。已结束任务的状态持久化
-失败不覆盖内存实际终态及已知 ID，任务 error 和后台日志报告故障，句柄及容量正常释放。
+partial_write、retry_requires_reconciliation。读取旧记录时，failed 或 cancelled 的任务只要
+已有核对标志、partial_write 或非空 unit_ids，均要求人工核对。缺失字段按空值读取。
+状态查询只投影，不改写原记录。历史记录若未留下任何写入证据，无法事后推断是否已写入。
+多个实例共享支持原子条件写、TTL 和批量条件续租的任务 KV 时，同一 Scope 的同一 payload 只有取得幂等映射的实例能执行。
+任意实例可读取执行状态和提交取消请求。排队任务进入执行前与取消竞争同一条状态记录；
+在执行中的任务于协作检查点响应取消。已接受的取消请求与已完成的任务以条件提交顺序为准。
+
+起租前预留名额，起租成功即纳入续租。任务记录和 payload 映射在原 Scope 发布。只有明确赢得
+认领且未超出发布和执行期限的提交者才能在状态锁内完成本地入队交接。认领结果未知或迟到时
+放弃执行，保留可能已发布的记录及映射，尝试清理本任务的租约。清理失败时等待存储 TTL 到期。
+发布期限自起租前算起，续租不延长发布期限。同步调用未返回时仍占用同 payload 的提交锁，
+关闭等待已接收的提交完成交接。
+
+每个控制器每轮向绑定的任务库提交一个批次，覆盖发布、排队、运行与可重试终态补写。
+同一时刻至多一轮在途。调度计时独立于续租 I/O、取消轮询与终态补写。按单调时钟从
+起租或最近一次按时确认的续租发起时刻计算执行期限。未知结果不延长本地期限。
+检查点在远端读取前后复查期限，期限内的临时读取错误留待复查。失租、权限被拒或
+到达期限立即锁存停工。迟到的明确拒绝或失租仍有效，迟到的成功应答无法恢复执行权。
+整轮超时暂停新认领，仍允许查询、取消和重复请求复用。按时续租成功后恢复。
+无可续任务时仅允许一个新请求探测起租和实际续租。
+租约失效时，状态查询把未结束任务投影为 interrupted failed；
+运行中失联须核对潜在写入，排队失联可在成功回收旧记录后重提。失租触发协作停工，
+在检查点停下的任务以 interrupted failed 收尾。已正常返回的任务仍可 CAS 提交 succeeded，
+若取消或远端恢复先写入则依照已提交状态处理，保留已确认的产物 ID。
+公开装配仅在 `deployment.multi_instance=true` 时启用共享任务协议。单实例继续使用 CRUD
+和进程内协调。启用共享协议后，摄入任务的提交、查询、取消均要求任务 KV 支持原子条件写、
+过期、批量条件续租与跨进程共享。缺失能力在访问记录前抛 BackendError。
+直接构造控制器且省略 require_shared 时，有 CAS 仍走共享协议并要求批量续租能力，
+无 CAS 则保留本地模式。一次操作固定实际任务库，运行时发现资源变更须重新装配。
+内存 KV 和 SQLite 临时库不能承载该模式。部署方须将各副本指向同一数据库或数据库文件；
+文件路径在各容器内相同仍可能对应不同卷。能力检查只判断配置后端是否能共享。
+恢复结果只在授权的提交路径持久化。提交、取消及恢复按有界次数
+重试竞争，超限抛 BackendError。临时 KV 读取错误由监控或下一检查点重查。
+已结束任务的状态持久化失败时，控制器保留实际终态与已知 ID，释放句柄和执行槽位。
+共享模式下每个控制器的在管上限 C = ingest_max_workers + ingest_max_pending_jobs。
+K 个可重试终态即使已失租也保留名额，其他在管任务至多 C−K 个。K=C 时即使工作线程
+空闲也拒绝新任务。查重优先于容量判断。临时后端失败时后台按退避策略补写终态。遇记录缺失、权限拒绝等明确错误则记录故障，停止后台补写与续租。
+控制器等已提交任务结束后，在状态锁外强制补写一次。整轮共用一个单调时钟截止时间，
+覆盖补写锁等待、连接池获取、KV 读写、重试及租约清理。超时抛出 BackendError，
+保留未确认结果并维持可重试项的租约监控。后续可再次调用 close(wait=True) 完成补写。
 
 取消信号只在本次摄入执行上下文中传播，不从 metadata 注入，不改变普通同步写入的
 公共签名。Engine 在规约前后、分类前及写入/演进前检查；已进入的同步步骤允许收尾。
 内置视频插件复用 common 的任务局部信号，在 ASR 分片、模型调用和应用层重试之间
 检查；轮询/退避等待可被取消唤醒。取消异常须原样传播，不得转成 BackendError 或重试。
 控制器在任务体执行前绑定信号，退出时 reset；未绑定信号的普通调用保持原行为。
-已知写入 ID 必须保留。中期写入收尾后再次检查，取消时不再提交后续演进任务。
+已知写入 ID 必须保留，且有产物 ID 的取消或失败一律要求核对。分组抽取在实际提交边界
+记录可能写入。内置构建器按完整 Scope 即时递交已确认的新建 ID，后续失败仍保留。
+更新、取代、遗忘等变更只记写入风险，不列为新增。早期回执和返回对象按实际归属
+记录，只有缺少归属证据的旧插件 ID 才按输入域解释。分组扩展只可用 ExtractNotCommittedError 声明本次尚未提交，其他未知提交结果要求核对。
+已确认在提交前取消且无历史写入证据时仍可重试。中期写入收尾后再次检查，取消时不再提交后续演进任务。
 进入写入后的失败或取消不自动回滚，不允许原 payload_id 自动重试；未写入的取消可重试。
 Future 与信号在任务完成后释放，容量仅归还一次；旧任务状态更新不得覆盖重提后的
 payload_id 映射。
 
-`close(*, wait=True)` 停止接收新任务，等待全部已提交任务及最终状态写入完成；
-`wait=False` 只请求停机，不取消已提交任务，也不证明任务结束。之后再次调用
+`close` 先停止接收新任务，并等待已进入共享提交路径的请求完成入队交接或返回。
+`close(*, wait=True)` 随后等待全部已提交任务及最终状态写入完成。
+`wait=False` 请求线程池停机并允许已提交任务继续执行。之后再次调用
 `close(wait=True)` 必须能等待剩余任务；任务结束与入口关闭是不同状态。不得在
 任务写入最终状态需要的锁内等待工作线程。装配根的依赖释放顺序见 S02/S10。
 

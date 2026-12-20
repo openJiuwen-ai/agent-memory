@@ -46,7 +46,7 @@ KV 扫描的 Scope 与 key 前缀均按字面匹配。Redis 普通扫描和维�
 
 | 能力域 | 当前状态 | 边界 |
 |---|---|---|
-| 认证与凭据（PR1） | 已合入上游；dev / api_key / trusted、memory KeyStore 与凭据状态 Registry | OAuth 资源服务器、持久化 PrincipalKeyStore 未实装 |
+| 认证与凭据 | 支持 dev / api_key / trusted、memory/sqlite KeyStore 与凭据状态 Registry；Compose 容器内 ROOT 凭据运维 | OAuth 资源服务器、跨副本共享 KeyStore（redis target）未实装 |
 | 资源保护（PR1） | loopback BindingPolicy、令牌桶/不限流、信号量 WorkloadGuard、有界 HTTP | 令牌桶与并发预算是进程内状态，不提供跨副本总配额 |
 | 静态加密（PR1 / PR1-1） | local KeyProvider、ENC1 KV/FS 装饰器、统一装配开关及索引部署保护契约 | 索引依赖加密卷或后端加密；远端依赖部署方核查；KMS/Vault/HSM 未实装 |
 | 授权与隔离（PR2） | 唯一 PEP/PDP、Grant/Delegation 真源、角色和空间两轴、代理代写 | 私有委托配置不等于动态管理公开接口 |
@@ -137,12 +137,31 @@ root 装配同源 Runtime 不意味着把协议解析或认证执行塞入 Memor
 - HTTP / CLI / MCP 默认 required；未配置认证时 fail-closed，DEV 必须显式选择。
   不恢复 PR1 早期的隐式 DEV 或 `permission.default=allow_all` 兼容注入。
 
+单节点 JiuwenSwarm EE 镜像可在首次路由时为每个租户签发 USER 密钥。Runtime 只通过本机卷上的 Unix 套接字提交通信主体并接收状态，密钥经专用卷交付给只读挂载的 AgentServer。启动时由受信宿主核对文件指纹，调用 `restore_user_key` 重建用户验证信息。管理员密钥不进入共享卷。该功能只持久化安装卷中的租户凭据，未实现通用的持久化密钥库或跨重启的撤销记录。
+
 PrincipalKeyStore 的 memory 实现保存 Argon2id hash，不保存明文；SHA-256 fingerprint
 用于定位和凭据引用，不替代慢哈希验证。当前显式参数为 time_cost=4、memory_cost=128 MiB、
 parallelism=2、hash_len=32、salt_len=16；这是当前实现参数，不在本页宣称外部标准合规。
 缺 argon2-cffi 在装配期拒绝，不降级到明文或单轮 SHA-256。未命中路径补 dummy verify，
 避免明显的存在性时差；已经 verify 过候选时不再重复补一次。测试取中位数检测量级差异，
 不是对网络端到端恒定时间的承诺。
+
+**SQLite 主体凭据与本地运维**。三套 Compose 为单实例配置持久化凭据库。常规认证与
+内存实现共享 Argon2id、撤销复核及角色规则。凭据保存完整 Scope，角色按 org/user/agent
+登记。早期三维库升级时保留并撤销缺失作用域的旧凭据，由操作员核对后重新签发。
+
+独立运维进程只装配认证、凭据与审计及相关密码学依赖，同 UID 读取服务配置与密钥来源，
+通过标准输入认证 ROOT。在服务初始化与运维之间使用凭据库同目录排他锁。运维只以现存模式
+打开两库，检查 schema、版本、文件属主与权限。新建 SQLite 凭据、审计及锁文件使用
+0600。普通历史审计库在服务启动时可由属主收紧权限。已存在的 journal、WAL 和 SHM
+文件须通过同样的文件检查，日志模式由已有卷决定。当前支持本机持久卷和可信父目录。
+
+普通与链式审计均先记录授权决定，再执行签发、盘点或撤销，成功写入结果事件才输出结果。
+授权通过后才拒绝非法盘点主体和撤销指纹，审计中不保存非法指纹。角色冲突等失败也要记录结果，避免把授权成功误读为已签发。签发记录目标角色，不记录明文及原始异常。
+普通写入首先执行 INSERT。链式追加沿用 CAS 与有限重试，共享同一具名审计实例。
+每个维护进程复验现有链的稳定快照及活动 epoch，维护失败与服务实例的降级闩独立。
+提交结果不明确时按指纹盘点，已提交但丢失结果审计的签发按指纹撤销后再重签。
+操作及恢复步骤见[交付运维说明](../../../deploy/delivery/OPERATIONS.md)。
 
 ### 2.2 来源、时效与在线撤销
 
@@ -462,7 +481,11 @@ method（volume/backend）、reference 和匹配实际配置的 bindings。AtRes
 
 Linux 启动器验证 LUKS2/dm-crypt、ext4 内部 journal、完整块设备加密路径及本机 Docker
 daemon，将 local/online/postgres 的持久化 named volumes 替换为加密挂载下的 bind，
-并生成应用配置及保护声明。ES 数据目录、Milvus 的 etcd/MinIO 依赖、Postgres WAL 等
+并生成应用配置及保护声明。加密 overlay 显式使用发行配方原有的应用身份
+（local/online 为 0:0，postgres 为 10001:10001），使既有 SQLite 文件能按原属主重开。
+启动器按该身份准备应用数据目录、配置与 0600 主密钥，旧布局中的主密钥原地校正属主并只读挂载。
+POSIX 本地密钥提供方验证文件类型与服务属主；权限为 0400 或 0600 时可直接从只读挂载加载。
+ES 数据目录、Milvus 的 etcd/MinIO 依赖、Postgres WAL 等
 须随实际数据布局一起覆盖。普通目录、远端 daemon 和 Docker Desktop VM 不借用本机
 挂载证明。初始化、解锁与离线迁移由管理员显式执行，不自动格式化旧盘或覆盖既有密钥。
 操作说明见已有 [部署 README](../../../deploy/encryption/README.md)。
@@ -1194,9 +1217,10 @@ WorkSwarm 0.2.10 的浏览器子 Agent 通过独立运行时执行，插件不�
   Windows/macOS 尚无自动卷加密部署检查，远端保护仍依赖运营方核查。
 - 真实数据库/缓存、ML 模型、LLM 服务与部署环境未全覆盖；按对应 CI/部署补跑，不能
   把跳过解释为功能已验收。healthz 的配置名称暴露与认证失败细分审计仍需独立评估。
-- memory PrincipalKeyStore 重启丢状态；memory 授权 Store 亦如此。选择 SQLite
-  Grant/DelegationStore 不会自动让 PrincipalKeyStore 持久化。第三方 GrantStore 若支持
-  公共 grant/revoke，须声明原子管理能力；旧逗号空间编码需人工明确迁移。
+- memory PrincipalKeyStore 重启丢状态；memory 授权 Store 亦如此。`sqlite` KeyStore 持久化主体凭据并支持受审计的本地运维；SQLite Grant/DelegationStore 与 KeyStore
+  各自独立，选择前者不会自动持久化后者。跨副本共享 KeyStore（redis target）未实装。
+  第三方 GrantStore 若支持公共 grant/revoke，须声明原子管理能力；旧逗号空间编码需
+  人工明确迁移。
 - 私有委托装配是过渡，动态委托管理公开接口不在当前冻结接口内；若有新产品需求须
   先评审契约，设计/取舍仍维护本页，不再新建安全 feature。
 - 外部审计锚点尚未实装；KMS/Vault/HSM、跨重启轮换、OAuth

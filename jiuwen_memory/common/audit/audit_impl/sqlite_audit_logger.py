@@ -25,6 +25,7 @@ from threading import RLock
 from typing import NamedTuple
 
 from jiuwen_memory.common.audit.base import AuditLogger, AuditProducer
+from jiuwen_memory.common.security._private_sqlite import open_private_sqlite, sqlite_open_mode
 from jiuwen_memory.common.security.audit_integrity.audit_integrity_impl.chained_hmac import (
     CANONICAL_FORMAT_VERSION,
 )
@@ -121,7 +122,9 @@ class SqliteAuditLogger(AuditLogger, ChainedAuditStore):
         # 临时数据库（连接关闭即丢链），必须标注非持久，才能被「非持久链禁止生产」的
         # 装配判断拒绝；不能因为类是 SQLite 就声明 persistent。
         temporary = db_path == ":memory:" or not db_path
-        if not temporary:
+        mode = sqlite_open_mode.get()
+        self._existing_only = mode == "existing"
+        if not temporary and mode == "default":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._cap = (
             _SQLITE_CAP
@@ -135,14 +138,38 @@ class SqliteAuditLogger(AuditLogger, ChainedAuditStore):
                 streaming_scan=True,
             )
         )
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        if temporary and self._existing_only:
+            raise AuditSchemaError("maintenance requires an existing, persistent SQLite audit")
+        self._conn = (
+            open_private_sqlite(db_path, initialize=not self._existing_only, legacy_audit=True)
+            if not temporary and mode != "default"
+            else sqlite3.connect(db_path, check_same_thread=False)
+        )
         self._conn.row_factory = sqlite3.Row
         # BEGIN IMMEDIATE 在另一连接持锁时默认立即抛 "database is locked"；给一个 busy
         # timeout 让它等待，减少跨连接竞争下的伪 CAS 冲突，让真正的「head 已推进」冲突
         # 成为重试触发条件（计划 §12.2）。
         self._conn.execute("PRAGMA busy_timeout = 5000")
-        self._init_schema()
         self._integrity_ready = False
+        try:
+            if self._existing_only:
+                columns = {
+                    row["name"] for row in self._conn.execute("PRAGMA table_info(audit_events)")
+                }
+                if not set(_CORE_COLUMNS) <= columns:
+                    raise AuditSchemaError("audit database requires service initialization")
+            else:
+                self._init_schema()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def require_mode(self, *, chained: bool) -> None:
+        expected = INTEGRITY_SCHEMA_VERSION if chained else 0
+        with self._lock:
+            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if version != expected:
+            raise AuditSchemaError("audit mode or version differs from the initialized database")
 
     def record(self, event: AuditEvent) -> None:
         self._record_many([event])
@@ -248,17 +275,20 @@ class SqliteAuditLogger(AuditLogger, ChainedAuditStore):
         if not rows:
             return
         with self._lock, self._conn:
-            self._conn.executemany(
+            cursor = self._conn.executemany(
                 """
                 INSERT INTO audit_events (
                     id, actor_org, actor_space, actor_user, actor_agent, actor_session,
                     target_org, target_space, target_user, target_agent, target_session,
                     action, target_id, layer, decision, occurred_at, detail_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE (SELECT user_version FROM pragma_user_version) = 0
                 """,
                 rows,
             )
+            if cursor.rowcount != len(rows):
+                raise AuditSchemaError("ordinary audit append requires an ordinary SQLite audit")
 
     # -- ChainedAuditStore 契约 ------------------------------------------- #
 
@@ -468,6 +498,8 @@ class SqliteAuditLogger(AuditLogger, ChainedAuditStore):
             row_count = self._conn.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0]
 
             if user_version < INTEGRITY_SCHEMA_VERSION:
+                if self._existing_only:
+                    raise AuditSchemaError("audit chain requires service initialization")
                 if row_count > 0:
                     # 有历史事件但无 proof：拒绝启动，不补签（计划 §7.2.3）。
                     raise AuditMigrationRequiredError(

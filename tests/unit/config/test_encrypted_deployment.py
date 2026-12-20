@@ -64,13 +64,68 @@ def test_all_persistent_base_volumes_are_replaced_with_encrypted_binds(profile, 
     assert (
         "vector_store.dsn" in bindings if profile == "postgres" else "vector_store.uri" in bindings
     )
+    assert bindings["key_store.path"] == "/var/lib/agent-memory/key_store-principals.db"
     for namespace in ("audit", "permission"):
         assert bindings[f"{namespace}.db_path"].startswith("/var/lib/agent-memory/")
 
 
+@pytest.mark.parametrize("profile,uid", [("local", 0), ("online", 0), ("postgres", 10001)])
+def test_encrypted_application_preserves_runtime_identity_and_reuses_key(
+    tmp_path, monkeypatch, profile, uid
+):
+    base, _, (overlay, config, directories) = _plan(profile, tmp_path)
+    app = overlay["services"]["agent-memory"]
+    assert app["user"] == f"{uid}:{uid}"
+    # The source profile builds the application. Packaged Compose names the same image.
+    base["services"]["agent-memory"]["image"] = "packaged:app"
+    monkeypatch.setattr(compose, "image_user_id", lambda image, env: 876)
+    compose.apply_image_owners(base, overlay, directories, {})
+    root = tmp_path / profile
+    for mount in app["volumes"]:
+        if Path(mount["source"]) in directories:
+            assert directories[Path(mount["source"])] == uid
+    assert next(m for m in app["volumes"] if m["target"].endswith("master.key"))["read_only"]
+
+    source = tmp_path / "key"
+    source.write_text("12" * 32)
+    source.chmod(0o600)
+    owners = {}
+    monkeypatch.setattr(
+        compose.os, "chown", lambda path, owner, group: owners.update({path: (owner, group)})
+    )
+    monkeypatch.setattr(compose, "verify_mount", lambda *args, **kwargs: {})
+    location = compose.DeploymentLocation(tmp_path, profile)
+    compose.prepare_files(location, overlay, config, directories, source)
+    master = root / ".control/master.key"
+    inode = master.stat().st_ino
+    owners.clear()
+    compose.prepare_files(location, overlay, config, directories, None)
+    assert master.stat().st_ino == inode and master.read_text().strip() == source.read_text()
+    for path in (master, root / ".control/config.yml", root / "application"):
+        assert owners.get(path) == (uid, uid), path
+    assert owners.get(root / ".control/compose.yml") == (0, 0)
+
+
+def test_postgres_protection_binds_database_without_credentials(tmp_path):
+    environment = {
+        "POSTGRES_DB": "qa_records",
+        "POSTGRES_USER": "qa@user",
+        "POSTGRES_PASSWORD": "reserved:/?#@%$",
+    }
+    _, _, (_, generated, _) = _plan("postgres", tmp_path, environment)
+    memory = generated["memory_api"]
+    expected = "postgresql://postgres:5432/qa_records"
+    for spec in memory["vector_store"].values():
+        assert spec["params"]["at_rest"]["bindings"]["dsn"] == expected
+    ctx = default_context().merged(
+        Config.from_yaml_str(yaml.safe_dump(memory), **environment).context()
+    )
+    assert deployment_bindings(ctx)["vector_store.dsn"] == expected
+
+
 def test_milvus_dependencies_and_entity_index_share_protected_storage(tmp_path):
     _, _, (overlay, config, _) = _plan("online", tmp_path)
-    assert {"milvus", "etcd", "minio", "elasticsearch", "redis"} <= set(overlay["services"])
+    assert {"minio", "milvus", "etcd", "elasticsearch", "redis"} <= set(overlay["services"])
     declaration = config["memory_api"]["entity_store"]["default"]["params"]["at_rest"]
     assert declaration["method"] == "volume"
     assert declaration["bindings"]["hosts"] == "http://elasticsearch:9200"
@@ -178,12 +233,7 @@ def test_network_filesystem_cannot_claim_managed_volume_encryption(tmp_path, mon
 
 def test_effective_compose_mounts_are_checked_instead_of_trusting_overlay(tmp_path):
     _, _, (overlay, _, _) = _plan("postgres", tmp_path)
-    effective = {
-        "services": {
-            name: {"volumes": copy.deepcopy(spec["volumes"])}
-            for name, spec in overlay["services"].items()
-        }
-    }
+    effective = copy.deepcopy(overlay)
     compose.verify_effective_mounts(effective, overlay, tmp_path)
     effective["services"]["postgres"]["volumes"][0] = {
         "type": "volume",
@@ -191,6 +241,19 @@ def test_effective_compose_mounts_are_checked_instead_of_trusting_overlay(tmp_pa
         "target": "/var/lib/postgresql/data",
     }
     with pytest.raises(RuntimeError):
+        compose.verify_effective_mounts(effective, overlay, tmp_path)
+
+
+def test_effective_compose_must_preserve_application_user_and_read_only_key(tmp_path):
+    _, _, (overlay, _, _) = _plan("online", tmp_path)
+    effective = copy.deepcopy(overlay)
+    app = effective["services"]["agent-memory"]
+    app["user"] = "10001:10001"
+    with pytest.raises(RuntimeError, match="application user"):
+        compose.verify_effective_mounts(effective, overlay, tmp_path)
+    app["user"] = overlay["services"]["agent-memory"]["user"]
+    next(m for m in app["volumes"] if m["target"].endswith("master.key"))["read_only"] = False
+    with pytest.raises(RuntimeError, match="bind permissions"):
         compose.verify_effective_mounts(effective, overlay, tmp_path)
 
 

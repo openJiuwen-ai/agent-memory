@@ -35,7 +35,8 @@
 | `base.py` | Plugin 基类：所有共享插件的自描述契约 |
 | `bootstrap.py` | 统一触发各插件注册（per-layer bootstrap） |
 | `errors.py` | 自定义异常（含组件能力不匹配的 `UnsupportedCapabilityError`） |
-| `ingest_cancellation.py` | 摄入任务局部取消信号、检查点异常与可唤醒等待；不依赖 control、不读取业务 metadata |
+| `ingest_cancellation.py` | 摄入任务局部取消信号、检查点异常、可唤醒等待、提交检查点与按 Scope 递交已创建 ID 的回调；不依赖 control、不读取业务 metadata |
+
 | `text_split.py` | 摄入与内容型 prompt 共用段落切分；可选 boundary 回调只向前调整硬切点，不扩大长度上限 |
 | `_support.py` | 跨层共用的小工具：配置值布尔归一（`as_bool`）、本地模型来源与 CPU fp16 降级解析（`resolve_model_source`/`resolve_effective_fp16`）、SSL 配置读取与装配期校验（`SslConfig`/`build_ssl_config`/`require_tls_scheme`/`require_ca_file`/`outbound_verify`/`read_ssl_config`/`reject_url_tls_params`）、scope 命名空间渲染（`SCOPE_NAMESPACE_VERSION="v2/"`/`SCOPE_DIMS`/`scope_segments`/`decode_scope_segment`/`scope_namespace`/`scope_namespace_max_length`/`scope_namespace_logical_id`/`scope_path_parts`/`scope_namespace_key`：段单射，`%`、`/`、`:` 可逆转义、空维占 `_`，维度取值不可作路径分量时抛 `ValidationError`；版本 token 含 `/` 与旧编码键空间结构上不相交，路径型后端以完整 scope 的 SHA-256 全长摘要（64 位小写十六进制）作目录分量以保证目录名 ≤255 字节且不依赖短指纹，图/融合按段长前缀拼接同一摘要）、后端异常归一（`wrap_backend`）；storage、lock 与出站客户端共用，避免各写一份 |
 | `_import_support.py` | 导入容错样板的唯一归属地（`import_optional`/`import_required`/`import_required_attr`）：装配各 `*_impl` 包触发 `@Producer.register` 时逐个隔离可选依赖，单个缺失只让该插件缺席、不连坐同批其他插件、不阻断 `MemoryAPI` 构造。刻意与 `_support.py` 分家——后者讲配置值语义且连带 `type_def`/`Factory`/`errors`，本模块讲导入机制且**只依赖标准库**（51 个 `*_impl`/bootstrap 消费点各自 import 一次，自身须停在零项目依赖）；**不得**引入任何 `jiuwen_memory` 内部对象，以免装配期导入顺序反受各层先后影响。接入侧另有一份 `jiuwen_memory_entry/core/import_support.py`——Access 只允许依赖 `jiuwen_memory.api`（见 `tests/unit/api/test_access_api_boundary.py`），两侧不复用 |
@@ -43,7 +44,7 @@
 | `time_utils.py` | 共享绝对日期解析保留日/月粒度；as_utc/epoch_ms 将无时区时间按 UTC 解释，有时区保持实际时刻；本地日界及来源日期使用部署时区，calendar_label_date 仅解码日历标签 |
 | `plaintext.py` | 继承 BackendError 的内部非信封拒绝信号；不实现密码学算法或新增 API 错误结果值 |
 | `type_def/` | 核心数据类型定义目录 |
-| `type_def/memory.py` | MemoryUnit/Relation/Segment/Temporal/ContentLayers 等；MemoryUnit id 在完整 Scope 内唯一；KV key 前缀 `MEMORY_KEY_PREFIX`/`memory_key`（建索引记忆 `/memory/{id}`）。`ContentLayers`(l0/l1) 为分层披露标注，由 LayerAnnotator 对超阈 content 产出。`ImportanceCategory` 枚举（七个默认重要度类别，与 `MemoryTier` 正交）及 `system_metadata` 语义键常量 `ORIGIN_KEY` / `ORIGIN_ORIGINAL="original"` / `ORIGIN_INFER="inferred"` / `IMPORTANCE_KEY` / `MESSAGE_ROLE_KEY`（F16，同历史 `"role"` 均不向派生记忆传播） |
+| `type_def/memory.py` | MemoryUnit/Relation/Segment/Temporal/ContentLayers 等；MemoryUnit id 在完整 Scope 内唯一；KV key 前缀 `MEMORY_KEY_PREFIX`/`memory_key`（建索引记忆 `/memory/{id}`）。`ContentLayers`(l0/l1) 为分层披露标注，由 LayerAnnotator 对超阈 content 产出。`ImportanceCategory` 枚举（七个默认重要度类别，与 `MemoryTier` 正交）及 `system_metadata` 语义键常量 `ORIGIN_KEY` / `ORIGIN_ORIGINAL="original"` / `ORIGIN_INFER="inferred"` / `IMPORTANCE_KEY` / `MESSAGE_ROLE_KEY`（F16，同历史 `"role"` 均不向派生记忆传播） / `SYSTEM_T_EVENT_FROM_CONTENT_KEY`（正文推导 t_event 内核标记，不向派生传播） |
 | `type_def/scope.py` | Scope：`org/space/user/agent/session` 五维归属；非空 `space` 是全局唯一的逻辑隔离标识且为 keyword-only，旧位置参数保持 `org/user/agent/session` 顺序。另有 `KERNEL_COORD_KEYS`（内核自带归属坐标实体名）、`SCOPE_DIMS`（由 `Scope` 字段动态派生并由 `common/_support.py` 再导出）、`HARD_PARTITION_SCOPE_DIMS`（由 `SCOPE_DIMS` 剔除 `KERNEL_COORD_KEYS` 动态派生）与纯空间判定 `is_pure_space_scope(scope)`；`scoped_unit_key` 以 `ScopedUnitKey` 返回用于巩固与存储匹配的完整五维 Scope 和单元 ID |
 | `type_def/filter.py` | FilterClause/FilterGroup/FilterExpr 及 normalize/evaluate；统一 API、检索和存储的树形过滤契约。保留字段 `storage_shard` 是内置过滤字段（共享向量/全文索引的分片标签，由 storage 写入并覆盖同名输入，F09 D8） |
 | `type_def/memory_filter.py` | MemoryUnit 字段投影与 FilterExpr 公共求值；供 retrieval 真源复核和 KV list 兼容实现共用。`memory_field_value(unit, field)` 公开只读取值投影（与过滤同源），供 F09 分片规则复用 |
@@ -65,8 +66,9 @@
 | `egress.py` | 出站数据去向声明与清单（F17 D9）：`declare(namespace, target, remote, sends, endpoint_param)` 登记组件；`EgressInventory.from_settings` 从 `memory_api` 生成报告，未声明组件一律显示 `unknown`，本地组件显示 `local`。实现位于各出站组件的注册模块末尾，S09 不变量 16 要求新增出站组件必须声明。内置构建/控制类组件由 `_BUILTIN_LOCAL`（命名空间 → 内置 target）集中登记为本地，只按 target 放行，同类别的第三方插件未声明时仍为 `unknown`；新增内置实现须同步补表。 |
 | `security/` | 安全能力的唯一归属地（设计维护页 F04，公开契约 S10）。PR1 已实装认证、保护与静态加密；`authentication/` 提供 Authenticator、PrincipalKeyStore 与 CredentialStatusRegistry，唯一实现目录是其内部的 `authentication/authentication_impl/`，包含 api_key / dev / trusted 三种认证器及凭据存储实现。进程内调用方经 `request_context.internal_context(authenticator)` 显式穿过认证边界，身份由传入的认证器产出、调用方不能自述身份（legacy 桥与公共 `ScopedAuthenticator` 均已删除，测试替身在 `tests/support/`）。PR2 在 `authorization/authorization_impl/` 提供 Standard/Routing/SpaceAware Authorizer 及 memory/SQLite GrantStore、DelegationStore；冻结约束是 MemoryAPI/Authorizer 唯一 PEP/PDP、凭据逐请求在线复核且旧 PermissionManager 不进入生产路径。`audit_integrity/` 注册可选 chained_hmac provider，提供版本化 HMAC、稳定快照增量验证及有界 CAS。`request_context.py` 提供受控上下文构造。安全注册入口统一使用 `import_required` 记录并重抛依赖导入错误。另含空间级授权事实与谓词纯函数（见 `docs/features/control/F07-collective-memory-design.md`）。 |
 | `lock/` | LockProvider 横切接口目录：互斥原语（接口 + `redis` / `memory` 实现）。`MutexScope` 声明实现的互斥范围（`PROCESS` / `CROSS_INSTANCE`），装配据此拒绝「声明多实例却用进程内锁」；内存实现用 `threading.Lock` 包住全部读改写，保证跨线程/跨事件循环 CAS 原子。**common 层唯一的异步契约**，只交付原语、不在业务路径加锁，见 [F06-distributed-lock.md](../../docs/features/common/F06-distributed-lock.md) |
-| `security/_delegation_binding.py` | 私有服务端装配适配：凭据指纹绑定现有委托 ID，认证 actor 不变；启用绑定时直接复用 Authorizer 公开能力暴露的唯一委托真源，不另建或按默认名查找 Store；供 PEP/PDP 共用绑定复核，不注册新认证 target、不扩展冻结接口。 |
-| `security/authentication/key_store.py` | PrincipalKeyStore 契约与可选 PrincipalRegistrationCapability；Trusted 无 Key 初始化采用增量能力，不扩充旧 ABC |
+| `security/_delegation_binding.py` | 私有服务端装配适配：凭据指纹绑定现有委托 ID，认证 actor 不变；启用绑定时直接复用 Authorizer 公开能力暴露的唯一委托真源，不另建或按默认名查找 Store；供 PEP/PDP 共用绑定复核，不注册新认证 target、不扩展冻结接口。本地凭据运维独立核对 ROOT 的委托绑定。 |
+| `security/authentication/key_store.py` | PrincipalKeyStore 契约与可选 PrincipalRegistrationCapability，Trusted 无 Key 初始化采用增量能力。 |
+| `security/_private_sqlite.py` | SQLite 凭据运维互斥、已存在模式和同 UID 私有文件检查。初始化由服务负责，运维沿用 SQLite 日志模式。 |
 | `security/capabilities.py` | 增量公开协议：原子 Grant 管理、委托/凭据真源、空间事实、入口路由和安全依赖/关闭；具名根按对象身份去重拥有资源，旧 ABC 抽象方法集合不变。 |
 | `security/_assembly_lifecycle.py` | 私有装配作用域：经 Factory 公开创建观察记录本次新建对象，启动失败回滚；成功将所有者显式绑定缓存纪元，保护借用依赖与较新装配。 |
 | `trace/runtime.py` | 具名 Factory 插件、API/执行器策略绑定、后台独立作用域；资源由 runtime 收尾，详情见 trace/AGENTS.md |
@@ -77,6 +79,10 @@ find 上下文参数成对校验，语义候选不代表选定任务或拥有来
 创建带 parent_task_id 的任务时，continuity_task_parent 必须登记到 ENTRY_RULES 的内容 READ 轴，
 与任务查询使用同一项目读取权限；不能落回条目级授权路径。
 经验详情中的来源任务和会话按来源 Scope 单独授权，`experience_source` 登记为内容轴 READ。
+
+### 安装凭据恢复
+
+`InMemoryKeyStore.restore_user_key` 只供受信宿主在服务启动前恢复普通用户验证信息，不允许覆盖旧指纹或将密钥恢复为高权限角色。部署侧负责保护原凭据，不向 HTTP 请求开放恢复入口。
 
 ### 隐私与用户访问控制能力
 
@@ -122,7 +128,7 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
 - **静态保护能力注册**：Factory 的 config_inspectors 随 target 注册或替换，
   registration_scope 同时恢复 builder 与检查器，不改变 AssemblyContext 的缓存所有权。
   audit/permission 与 Grant/Delegation 的 SQLite 插件声明 db_path；内存 SQLite 仅免
-  部署证明，其他持久化位置须匹配 at_rest。纯内存 Grant/Delegation 明确声明无持久化位置。
+  部署证明，其他持久化位置须匹配 at_rest。主体 SQLite KeyStore 声明并核对 path，凭据保留完整签发作用域。纯内存 Grant/Delegation 明确声明无持久化位置。
 
 - **意外退出后的关闭**：工作循环已关闭时，LoopRunner.close 仍须允许等待线程退出；只忽略检查与停止请求之间循环刚好关闭的 RuntimeError，其他停止错误必须透出。
 

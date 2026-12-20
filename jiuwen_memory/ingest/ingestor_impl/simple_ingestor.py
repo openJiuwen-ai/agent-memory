@@ -43,6 +43,7 @@ from jiuwen_memory.common.time_utils import first_absolute_date, local_calendar_
 from jiuwen_memory.common.type_def import (
     ORIGIN_KEY,
     ORIGIN_ORIGINAL,
+    SYSTEM_T_EVENT_FROM_CONTENT_KEY,
     MemoryUnit,
     Modality,
     RawPayload,
@@ -142,10 +143,12 @@ class SimpleIngestor(Ingestor):
             # 切分不改变事件时间，且与查询侧共用 common.time_utils 的同一份规则——否则
             # 写入侧标注的日期与查询侧解析的窗口对不上，时间窗谓词依旧空转（issue #252）。
             t_event = payload.event_time
+            from_content = False
             if t_event is None:
                 date_hit = first_absolute_date(content, now.astimezone())
                 if date_hit is not None:
                     t_event = local_calendar_boundary(date_hit)
+                    from_content = True
             # 每个分片继承同一份（消毒后的）结构提示与元数据；多片时记 _part/_parts。
             # 这两个键是 simple 实现的内部序号约定，不对输入开放：用户注入的同名键
             # 一律剔除——多片时强制覆盖为真实序号（setdefault 会让注入值污染全部
@@ -155,6 +158,9 @@ class SimpleIngestor(Ingestor):
                 system_metadata = dict(base_system_metadata)
                 system_metadata.pop("_part", None)
                 system_metadata.pop("_parts", None)
+                system_metadata.pop(SYSTEM_T_EVENT_FROM_CONTENT_KEY, None)
+                if from_content:
+                    system_metadata[SYSTEM_T_EVENT_FROM_CONTENT_KEY] = "true"
                 if total > 1:
                     system_metadata["_part"] = part
                     system_metadata["_parts"] = total

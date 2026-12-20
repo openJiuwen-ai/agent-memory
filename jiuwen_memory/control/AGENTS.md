@@ -70,7 +70,7 @@ Agent、文档项目、生命周期、认知层级、记忆分类及正文／标
 | `write_orchestrator_impl/` | 编排实现目录：`signals.py`（降级事件枚举 + `WriteSignals` 装配实例级线程安全计数 + trace；引擎与编排器经装配共享同一实例）、`segments.py`（分组/锁段/切批纯函数）、`grouped.py`（缺省实现：组间有界并发、段内合并）、`sequential.py`（兼容实现：逐条保序、fail-fast 时逐项提交，仍加锁）。注册名即配置 `write.orchestrator` 的取值；`segments.py` 还负责装配期锁范围校验（按实际使用的锁）。`grouped.py` 的 `health()` 只反映锁路径的最近故障：取锁成功即清除，引擎/存储异常不污染；非领域异常写 ERROR 日志并在回执里屏蔽原文 |
 | `engine_impl/schema_update_support.py` | 两 Engine 共用的无 I/O 候选判断、Schema 能力/路由校验及更新委托；通过 Engine 注入的 Evolver/IndexBuilder 解析回调取得组件，不直接访问 Engine 受保护成员；普通更新跳过准备阶段，算法在构建层，计划授权在 API，异步入口将同步构建工作放入工作线程 |
 | `engine_impl/temporal_support.py` | 三 Engine 共用的时间比较真源：`valid_at`（as_of 与 t_valid/t_invalid 的有效期判定，含「非正有效期窗口」引擎特例）、`valid_sort_key`（历史版本按 UTC 生效时间排序，缺值为最早时间哨兵）、`matches_delete_selector`（delete 选择器逐条命中判定）与 `matches_update_selector`（batch_update 候选逐条命中判定，与 delete 同构；三引擎共用唯一实现）。跨「入参时间」与「记忆时间」的比较一律双侧过 `common/time_utils.as_utc` 后再比——契约层与 SDK 直调都接受带/不带时区后缀两种合法 ISO 形态，落盘也原样保留形态，naive 与 aware 裸比较恒抛 `TypeError`；naive 按 UTC 解释，与 `common/type_def/retrieval_filter.valid_at` 同约定，且不改写落盘值 |
-| `engine_impl/update_support.py` | 三 Engine 共用的补丁叠加（`apply_memory_patch`，实质改写正文时清除 `message_role`/`role`，F16）、单条 `update` 活跃态前置校验（`ensure_unit_active_for_update`，非 `ACTIVE` 抛 `ConflictError`）、文档模式同进程废旧串行锁（`doc_supersede_lock`）与 `SUPERSEDE` 按真源提交进度分步回滚补偿（`build_new_or_rollback` / `finalize_supersede_or_rollback` / `should_rollback_after_supersede_error`） |
+| `engine_impl/update_support.py` | 三 Engine 共用的补丁叠加（`apply_memory_patch`，实质改写正文时清除 `message_role`/`role`（F16），仅对带 `t_event_from_content` 标记的正文推导条目按 `common.time_utils` 正文日期规则重推导 `temporal.t_event`（无日期置空），显式/抽取时间锚保留原值）、单条 `update` 活跃态前置校验（`ensure_unit_active_for_update`，非 `ACTIVE` 抛 `ConflictError`）、文档模式同进程废旧串行锁（`doc_supersede_lock`）与 `SUPERSEDE` 按真源提交进度分步回滚补偿（`build_new_or_rollback` / `finalize_supersede_or_rollback` / `should_rollback_after_supersede_error`） |
 | `*_impl/` | 每个算子对应一个实现子目录，含具体实现类；Producer 定义在顶层接口文件，具体实现用 `@XProducer.register(...)` 自注册 |
 | `bootstrap.py` | `register_controllers()` 统一 import 各 `*_impl/` 包，触发实现自注册（幂等） |
 | `pipeline_impl/` | MemoryPipeline 实现目录（metadata） |
@@ -209,18 +209,38 @@ metadata 用 `_extract_prompt_<strategy>` / `_consolidation_prompt_<strategy>` /
 普通文档列表与经验列表使用各自数据面。文档经验的删除候选读取同时用于权限上下文与
 执行，按经验 profile 调用写入器。周期整理通过专用 mode 的绑定读取经验数据面。
 
+## 与其他子目录的边界
+
+- `api/` 负责摄入任务的请求鉴权与入口审计，控制层维护执行状态与结果。
+- `job_impl/ingest_store.py` 通过 `storage/KVStore` 管理共享记录、payload 原子认领及执行租约。
+  任务状态查询只读；经授权的提交可持久化失去执行者的任务状态。
+
 ## 本地约束
 
-- 摄入取消与任务开始/完成在控制器状态锁内串行；Future 完成回调统一释放容量与执行句柄。
+- 单实例的摄入取消与任务开始、完成在控制器状态锁内串行。共享模式由 KV 条件写协调状态跃迁，
+  提交、取消、状态发布和完成回调的 KV 操作均在控制器状态锁及进程内 owner 注册锁之外执行。
+  每个控制器只对相同完整 Scope 和 payload 的提交串行。Future 完成回调统一释放容量与执行句柄。
   控制器为任务体绑定 common.ingest_cancellation 的共享信号并在 finally 中 reset，
   使内置视频模型调用和 ASR 分片可检查取消，不把 control 类型下传到 common 插件。
   回调观察并记录 Future 异常；终态持久化失败不覆盖内存实际结果，不留下无句柄的 running。
-  `status -> _load` 只返回重启恢复投影，不写库；恢复持久化只发生在授权的提交路径。
+  存储的条件写协调任务启动、取消与完成；只有赢得 payload 映射的实例可入队。
+  公开装配在声明多实例时启用共享协调并检查能力，单实例继续使用进程内协调。
+  失租和用户取消共用唤醒机制，但保留各自原因。失租在检查点中止时以 interrupted failed 收尾；
+  已完成的任务和远端恢复竞争同一条终态记录。监控只在锁内取得快照或更新本地结果，
+  在锁外调度 KV 操作。`job_impl/ingest_leases.py` 在同一状态锁下管理发布交接、名额、
+  续租节拍和本地停工。起租后即参与批量续租，发布期限固定。每个控制器最多一轮在途，
+  计时独立于续租 I/O 和取消轮询。续租预算取 5 秒与租期六分之一的较小值。
+  过期后晚到的成功应答不能恢复执行。可重试终态释放执行容量，但继续占一个租约名额。
+  终态补写以退避方式重试 BackendError，确定性错误停止补写。
   Engine 只检查任务私有 ContextVar 中的取消信号，普通 write 无信号时行为不变；
-  已进入的同步写入先收尾，不提前报告终态。写入后取消保留产物并阻止原 payload 自动重试。
+  分组抽取在实际提交边界记录可能写入，仅接收当前任务完整 Scope 的已确认创建回执。
+  读旧记录时统一归并失败、取消任务的核对标志、写入风险与已知 ID。已进入的同步写入先收尾，不提前报告终态。
+  写入后取消保留产物并阻止原 payload 自动重试。
 
-- `job_impl/ingest_job.py` 分开记录 `_closed`（停止接收）与 `_drained`（工作线程结束）。
-  wait=False 后仍允许 wait=True 完成 drain；线程等待不持状态锁，确保任务可写入终态。
+- `job_impl/ingest_job.py` 分开记录 `_closed`（停止接收）与 `_drained`（工作线程结束且终态已确认）。
+  关闭入口后先等已进入提交路径的共享任务完成入队交接，再关闭线程池。wait=False 后仍允许
+  wait=True 完成 drain。强制补写整轮共享截止时间，超时保留未确认结果。
+  等待提交和线程退出时释放状态锁，确保任务可写入终态。
 
 - `AsyncTimerScheduler` 同循环提交也须 await 实际提交体；周期实例浅拷贝与 `link_child` 派生任务通过 `Job.inherit_cancellation_from` 读取父任务的只读 `cancellation_signal` 并共享取消信号，调度器只经 `Job.request_cancel` 发出取消，不直接访问事件对象。取消/永久停摆后不开始新的执行步骤，`EvolveJob` 每桶在线程内复核，已进入的同步调用不强制中断。活跃 Job 引用随完成清理，一次性与终态周期父任务的历史共用 10000 条有界上限。
 - `types.py` 中 `DeleteSelector` 各条件取「与」关系，至少给出一项；Engine 收到空 selector 必须抛 `ValidationError`

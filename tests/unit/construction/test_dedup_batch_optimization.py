@@ -78,6 +78,7 @@ from jiuwen_memory.storage.store_manager_impl.composite_store_manager import (
 )
 from jiuwen_memory.storage.types import ScoredID, VectorQuery
 from jiuwen_memory.storage.vector_impl.in_memory_vector_store import InMemoryVectorStore
+from tests.unit.construction.fixtures import capture_created
 
 pytestmark = pytest.mark.unit
 
@@ -1405,6 +1406,35 @@ def test_producer_assembly_chunker_mismatch_disables_peer_recheck_and_shared_ena
     # pylint: disable=protected-access
     assert evolver_shared._open_batch_persist_state(batch_ctx_shared, {}, [cand]) is not None
     assert ChunkerProducer.build_named("shared_custom", ctx_shared) is dedup_proj.chunker
+
+
+def test_batch_add_committed_only(monkeypatch) -> None:
+    other = Scope(org="acme", space="s1", user="u1", session="another")
+    st = _make_stack({"a": [1.0, 0.0], "b": [0.0, 1.0]})
+    units = [
+        _unit("same", "a"), _unit("same", "b", scope=other),
+        _unit("failed", "b"), _unit("last", "b", scope=other),
+    ]
+    batch = _BatchPersistState(st.dedup.begin_batch(units), {})
+    for unit in units:
+        batch.add_pending(unit, [])
+    result = EvolveResult(created_ids=["same", "same", "failed", "last"], created_units=units)
+
+    def build(_units):
+        return [
+            UnitCommitStatus("same", UnitCommitState.COMMITTED, BackendError("index")),
+            UnitCommitStatus("same", UnitCommitState.UNKNOWN),
+            UnitCommitStatus("failed", UnitCommitState.FAILED),
+            UnitCommitStatus("last", UnitCommitState.COMMITTED),
+        ]
+
+    monkeypatch.setattr(st.index, "build_grouped", build)
+    with capture_created() as created, pytest.raises(BackendError, match="index"):
+        flush_batch_persist_state(
+            batch, result, st.index,
+            mark_persist_started=lambda: None, record_source=lambda uid, prov: None,
+        )
+    assert created == [(SCOPE, "same"), (other, "last")]
 
 
 def test_flush_pure_adds_partial_forward_commit_and_cross_scope_pruning(

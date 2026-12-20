@@ -91,11 +91,13 @@ RoutingDomainStore 的文档读取保留授权的 `collective_path`、团队坐�
 9. **启用 Encrypted 时 RoutingKV 须在加密层之内**
    EncryptedKV 支持显式 opt-in；统一开关开启时由 manager 装配保护全部 KV/FS。启用加密时：
    `RoutingKVStore` 挂在 encrypted 的 raw，禁止把 Routing 包在加密层外面（见 F01 §2.1.5 / S08）。
-   未启用加密时，`RoutingKVStore` 可直接作为 `kv_store.default`。
+   未启用加密时，`RoutingKVStore` 可直接作为 `kv_store.default`。摄入任务的跨进程共享能力、
+   条件写、批量条件续租及 TTL 查询均委托当前绑定的 KV，确保幂等映射、任务记录与租约位于同一后端。
+   `RoutingStoreManager` 的 KV 端口在任务协调绑定期间固定所选管理器及其实际 KV。
 
 10. **全后端静态加密是装配期开关**
     `globals.storage_encryption_enabled` 默认 false，严格接受 bool 或 true/false 字符串。
-    开启后全部持久化索引及文件型 SQLite audit/permission（含 space_aware）、Grant/Delegation 须逐实例声明
+    开启后全部持久化索引及文件型 SQLite audit/permission（含 space_aware）、Grant/Delegation 及主体 KeyStore 须逐实例声明
     at_rest 的 method/reference/bindings；豁免必须由该插件的 at_rest_locations 明确声明。
     无检查器、同名插件替换后未重声明或未知位置均拒绝，不维护配置层 target 白名单。
     自动 KV/FS 包装可通过 storage_encryption_kv / storage_encryption_fs 选择 Producer target。

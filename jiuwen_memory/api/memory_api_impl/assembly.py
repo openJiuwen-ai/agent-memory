@@ -26,15 +26,19 @@ import logging
 import os
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from jiuwen_memory.api._credential_config import credential_components
+
 if TYPE_CHECKING:
     from jiuwen_memory.api.managed_configuration import ManagedConfiguration
 
 from jiuwen_memory.common._support import as_bool
+from jiuwen_memory.common.audit.audit_impl.sqlite_audit_logger import SqliteAuditLogger
 from jiuwen_memory.common.audit.base import AuditLogger, AuditProducer
 from jiuwen_memory.common.audit.protected_audit_logger import ProtectedAuditLogger
 from jiuwen_memory.common.bootstrap import register_plugins
@@ -45,6 +49,7 @@ from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.lock import LockProducer
 from jiuwen_memory.common.log import get_logger, setup_logging
 from jiuwen_memory.common.security._assembly_lifecycle import _assembly_lifecycle
+from jiuwen_memory.common.security._private_sqlite import credential_lease, sqlite_open_mode
 from jiuwen_memory.common.security.audit_integrity.base import (
     DEFAULT_AUDIT_VERIFY_MAX_SAMPLES,
     DEFAULT_AUDIT_VERIFY_PAGE_SIZE,
@@ -988,7 +993,13 @@ def _build_kernel(
         ctx = _merge_kernel_config(ctx, config.context(known_top_names=Factory.known_top_names()))
     if managed_plan is not None:
         ctx = managed_plan.prepare(ctx)
-    with _assembly_lifecycle(ctx) as lifecycle:
+    credential_config = credential_components(ctx)
+    guard = (
+        credential_lease(credential_config[1], initialize=True)
+        if credential_config is not None
+        else nullcontext()
+    )
+    with guard, _assembly_lifecycle(ctx) as lifecycle:
         if managed_plan is not None:
             lifecycle.failure_cleanup.append(managed_plan.close)
         kernel = _assemble_kernel(
@@ -1475,6 +1486,8 @@ def _assemble_kernel(
             "必须经 security 段的 params.audit_integrity 显式启用（不配该段 = 普通审计）；"
             "只配 audit_integrity 而不接线，部署会以为已启用链式证明，实际仍是普通审计。"
         )
+    if isinstance(audit_logger, SqliteAuditLogger) and sqlite_open_mode.get() == "initialize":
+        audit_logger.require_mode(chained=False)
     if privacy is not None:
         privacy.bind_audit(audit_logger)
     human_view = None

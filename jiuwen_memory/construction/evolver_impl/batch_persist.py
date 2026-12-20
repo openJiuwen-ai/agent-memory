@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from jiuwen_memory.common.errors import ConflictError
+from jiuwen_memory.common.ingest_cancellation import report_ingest_created
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import MemoryUnit
 from jiuwen_memory.construction.dedup import (
@@ -239,6 +240,7 @@ def flush_batch_persist_state(
 
     mark_persist_started()
     committed_keys, unknown_keys, first_error = _execute_build_batch(index, units)
+    report_ingest_created(unit for unit in units if unit_key(unit) in committed_keys)
 
     for entry in entries:
         key = unit_key(entry.unit)

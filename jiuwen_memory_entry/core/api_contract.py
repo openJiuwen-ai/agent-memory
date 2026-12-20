@@ -156,20 +156,24 @@ def parse_request(
     return decoded
 
 
+def transient_metadata_fields(verb: str) -> dict[str, Any]:
+    """Write-only transport inputs accepted alongside stored metadata values."""
+    if verb not in _COORDS_WRITE_METHODS:
+        return {}
+    fields = {"coords": dict[str, str]}
+    if verb in {"add", "add_async"}:
+        fields["sources"] = list[dict[str, str]]
+    return fields
+
+
 def _decode_argument(verb: str, name: str, value: Any, annotation: Any) -> Any:
-    # coords 是 API 已有的瞬态输入，不属于落盘 MetadataValueType；只对四个
-    # 写入方法的批级参数袋应用例外，不扩到 user_metadata、patch 或 batch item。
-    if verb in _COORDS_WRITE_METHODS and name == "system_metadata" and isinstance(value, dict):
+    if name == "system_metadata" and isinstance(value, dict) and verb in _COORDS_WRITE_METHODS:
         metadata = dict(value)
-        transient = {}
-        if "coords" in metadata:
-            transient["coords"] = _decode(
-                metadata.pop("coords"), dict[str, str], path="system_metadata.coords",
-            )
-        if verb in {"add", "add_async"} and "sources" in metadata:
-            transient["sources"] = _decode(
-                metadata.pop("sources"), list[dict[str, str]], path="system_metadata.sources",
-            )
+        transient = {
+            key: _decode(metadata.pop(key), hint, path=f"{name}.{key}")
+            for key, hint in transient_metadata_fields(verb).items()
+            if key in metadata
+        }
         return {**_decode(metadata, annotation, path=name), **transient}
     return _decode(value, annotation, path=name)
 

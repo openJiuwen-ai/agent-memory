@@ -524,7 +524,7 @@ ConfigSource
 | 索引/文件型 SQLite 的 params.at_rest | method=volume/backend、非空 reference、bindings 映射；绑定受保护实际位置 |
 
 bindings 覆盖 ES hosts（ENTITY 兼容 endpoint）、Milvus uri、pgvector dsn、openGauss 向量/全文 dsn、
-nano_graphrag working_dir、milvus_graph uri+working_dir、audit/permission/shadow_index/grant_store/delegation_store SQLite db_path、markdown_store root。
+nano_graphrag working_dir、milvus_graph uri+working_dir、audit/permission/shadow_index/grant_store/delegation_store SQLite db_path、主体 key_store SQLite path、markdown_store root。具名和内联 SQLite KeyStore 均在打开文件前校验保护声明。
 统一加密开启时 Markdown 必须显式配置 root，影子 SQLite 必须显式配置 db_path
 （`:memory:` 仅豁免部署证明）；默认当前目录或跨命名空间派生路径不满足位置绑定契约。
 space_aware 使用 SQLite，也检查 db_path；纯内存后端和 SQLite :memory: 无需部署声明，后者的 db_path 仍须固定。
@@ -824,6 +824,9 @@ injection.prompt 默认只产生分类依据，不改变等级或正文；显式
 - `multi_instance`（bool，缺省 `false`）：为真且锁实现的 `mutex_scope` 不是
   `CROSS_INSTANCE` 时**装配失败**（不是告警）。进程内锁只保证单进程互斥，声明多实例
   却用它等于放弃写入串行化。
+  该开关同时启用异步摄入的共享任务协调。启用时，所有副本必须连接同一支持原子条件写、
+  TTL 和批量条件续租的任务 KV。每个控制器复用 `ingest_max_workers + ingest_max_pending_jobs`
+  限制在管租约数，可重试终态补写仍占名额。缺省关闭时，异步摄入继续使用进程内协调和任务 KV 的普通 CRUD。
 - `merge_extract`（bool，缺省 `true`）：合并抽取的部署级开关；与调用级
   `system_metadata.merge_extract` 取逻辑与。
 
