@@ -667,13 +667,6 @@ def test_redis_read_many_uses_per_key_get() -> None:
     ]
 
 
-def test_redis_conditional_replace_preserves_ttl() -> None:
-    """比较后替换必须保留原 TTL（``PTTL`` + ``PX``，不抬高 Redis 版本门槛）。"""
-    script = private(RedisKVStore, "_CAS_SCRIPT")
-    assert "PTTL" in script and "PX" in script
-    assert "KEEPTTL" not in script
-
-
 # ---------------------------------------------------------------------------
 # 10. 归属存储缺 ConditionalKV 时的诊断
 # ---------------------------------------------------------------------------

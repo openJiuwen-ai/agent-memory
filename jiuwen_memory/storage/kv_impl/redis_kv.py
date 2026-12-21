@@ -15,11 +15,12 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from threading import Lock
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import unquote_plus
 
 from jiuwen_memory.common.errors import (
@@ -30,6 +31,15 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.factory.factory import Factory
+from jiuwen_memory.common.redis_compat import (
+    backoff_delay,
+    eval_or_watch,
+    execute_watched,
+    parse_lua_mode,
+    watch_cas,
+    watch_lease_ttls,
+    watched_pipeline,
+)
 from jiuwen_memory.common.type_def import MEMORY_KEY_PREFIX, FilterExpr, Scope
 from jiuwen_memory.storage.kv import KvProducer, kv_call_timeout
 from jiuwen_memory.storage.migration import MigrationRecord, opaque_location
@@ -53,11 +63,34 @@ from .redis_space_cache import RedisSpaceCache, RedisSpaceReader
 
 _RENEWAL_DEADLINE: ContextVar[float | None] = ContextVar("redis_renewal_deadline", default=None)
 _MONITOR_TIMEOUT = 5.0
+_WatchResult = TypeVar("_WatchResult")
 
 
 def _escape_redis_glob(prefix: str) -> str:
     """Escape Redis glob metacharacters for literal prefix matching."""
     return re.sub(r"([\\*?\[\]])", r"\\\1", prefix)
+
+
+@contextmanager
+def _single_attempt(client: Any) -> Iterator[Any]:
+    """只在独占连接上禁用命令重放，归还前恢复原策略，不改变池里其他操作。"""
+    from redis.backoff import NoBackoff
+    from redis.retry import Retry
+
+    with client.client() as leased:
+        connection = leased.connection
+        original = connection.retry
+        connection.retry = Retry(NoBackoff(), 0)
+        try:
+            yield leased
+        finally:
+            connection.retry = original
+
+
+def _eval_write(client: Any, script: str, count: int, *args: Any) -> int:
+    # 首次执行可能已经提交。重放返回的比较失败不能代表第一次执行的结果。
+    with _single_attempt(client) as leased:
+        return leased.eval(script, count, *args)
 
 
 class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
@@ -69,8 +102,13 @@ class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
     ``redis.RedisCluster`` 客户端并补真实集群集成测试，目前没有实现，也不宣称支持。
 
     同时实现 :class:`~storage.kv.ConditionalKV`：``SET NX`` 原子创建、Lua 脚本
-    完成整值比较后再替换 / 删除（保留原 TTL）、逐 key ``GET`` 的部分读、``TIME``
-    存储侧时间。
+    （默认）或 WATCH/MULTI/EXEC 事务完成整值比较后再替换 / 删除（保留原 TTL）、
+    逐 key ``GET`` 的部分读、``TIME`` 存储侧时间。
+
+    条件写的无 Lua 路径：``redis_lua=off`` 时不发任何
+    EVAL/EVALSHA/SCRIPT 命令；``redis_lua=on`` 且服务端禁脚本时经
+    :mod:`jiuwen_memory.common.redis_compat` 惰性降级（client 级 memo）。条件不匹配按接口返回，
+    连续事务竞争或连接故障抛出 BackendError。
     """
 
     def __init__(
@@ -85,6 +123,7 @@ class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
         config_namespace: str = "kv_store",
         space_query_index: bool = True,
         space_query_batch_size: int = 1000,
+        redis_lua: bool | str = True,
         **options: Any,
     ) -> None:
         # 构造期字段为 ConfigSource 缺失时的回落
@@ -109,6 +148,7 @@ class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
             lambda: self.client, space_query_batch_size, self._space_cache
         )
         self._options = dict(options)
+        self._lua_enabled = parse_lua_mode(redis_lua)
         self._bound_key: ContextVar[tuple | None] = ContextVar("redis_kv_bound", default=None)
         self._client_lock = Lock()
         # Background socket limits must not change the foreground connection pool.
@@ -321,8 +361,8 @@ class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
         """在 ``scope`` 下新建 ``key``；已存在时报冲突。"""
         nk = self._namespaced(scope, key)
         with self._observe(scope, key, create=True, value=value, ttl=ttl):
-            with wrap_backend(f"redis insert {key!r}"):
-                ok = self.client.set(nk, value, nx=True, px=self._px(ttl))
+            with wrap_backend(f"redis insert {key!r}"), _single_attempt(self.client) as client:
+                ok = client.set(nk, value, nx=True, px=self._px(ttl))
             if not ok:  # NX 未写入 = 键已存在
                 raise ConflictError(entity="key", key=key)
 
@@ -350,7 +390,18 @@ class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
         token = _RENEWAL_DEADLINE.set(deadline)
         try:
             with wrap_backend("redis lease renewal"):
-                results = self.client.eval(script, len(names), *names, math.ceil(ttl * 1000))
+                client = self.client
+                target = math.ceil(ttl * 1000)
+
+                def renew_watched():
+                    return self._run_watched(
+                        lambda: watch_lease_ttls(client, names, target), deadline=deadline
+                    )
+
+                results = eval_or_watch(
+                    client, lambda: client.eval(script, len(names), *names, target),
+                    renew_watched, op="kv renew_leases",
+                ) if self._lua_enabled else renew_watched()
                 return [LeaseRenewal.RENEWED if value else LeaseRenewal.LOST for value in results]
         finally:
             _RENEWAL_DEADLINE.reset(token)
@@ -368,16 +419,30 @@ class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
         end
         return 1
         """
+        name = self._namespaced(scope, key)
+        if expected is None and value is None:
+            with wrap_backend("redis conditional update"):
+                return self.client.get(name) is None
         with self._observe(scope, key), wrap_backend("redis conditional update"):
-            return bool(self.client.eval(
-                script, 1, self._namespaced(scope, key),
-                "absent" if expected is None else "present", expected or b"",
-                "delete" if value is None else "write", value or b"",
+            client = self.client
+            if not self._lua_enabled:
+                return self._compare_and_swap_watch(client, name, expected, value)
+            return bool(eval_or_watch(
+                client,
+                lambda: _eval_write(
+                    client, script, 1, name,
+                    "absent" if expected is None else "present", expected or b"",
+                    "delete" if value is None else "write", value or b"",
+                ),
+                lambda: self._compare_and_swap_watch(client, name, expected, value),
+                op="kv compare_and_swap",
             ))
 
     supports_atomic_batch = True
 
-    def compare_and_swap_many(self, writes) -> bool:
+    def compare_and_swap_many(
+        self, writes: list[tuple[Scope, str, bytes | None, bytes]],
+    ) -> bool:
         if not writes:
             return True
         script = """
@@ -395,13 +460,36 @@ class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
         end
         return 1
         """
-        keys = [self._namespaced(scope, key) for scope, key, _, _ in writes]
-        args = [
-            item for _, _, old, new in writes
-            for item in ("absent" if old is None else "present", old or b"", new)
-        ]
+        batch = [(self._namespaced(scope, key), old, new) for scope, key, old, new in writes]
+        keys = [key for key, _, _ in batch]
+
+        def eval_batch() -> bool:
+            args = [
+                item for _, old, new in batch
+                for item in ("absent" if old is None else "present", old or b"", new)
+            ]
+            return bool(_eval_write(client, script, len(keys), *keys, *args))
+
+        def watch_batch() -> bool | None:
+            with watched_pipeline(client, *keys) as pipe:
+                for key, expected, _ in batch:
+                    if pipe.command("GET", key, disable_decoding=True) != expected:
+                        return False
+                # Commit as a single write so a command error cannot persist half the batch.
+                replacements = [item for key, _, new in batch for item in (key, new)]
+                result = execute_watched(pipe, "MSET", *replacements)
+                return None if result is None else bool(result[0])
+
         with wrap_backend("redis conditional batch"):
-            return bool(self.client.eval(script, len(keys), *keys, *args))
+            client = self.client
+            if not self._lua_enabled:
+                return self._run_watched(watch_batch)
+            return eval_or_watch(
+                client,
+                eval_batch,
+                lambda: self._run_watched(watch_batch),
+                op="kv compare_and_swap_many",
+            )
 
     def update(self, scope: Scope, key: str, value: bytes, ttl: float = 0.0) -> None:
         """覆写 ``scope`` 下已有 ``key``；不存在时报缺失。"""
@@ -425,10 +513,18 @@ class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
         if redis.call('STRLEN',KEYS[1])>tonumber(ARGV[1]) then return {false,1} end
         return {redis.call('GET',KEYS[1]),0}
         """
+        name = self._namespaced(scope, key)
         with wrap_backend("redis bounded migration read"):
-            value, oversized = self.client.eval(
-                script, 1, self._namespaced(scope, key), max_value_bytes
-            )
+            client = self.client
+            if not self._lua_enabled:
+                value, oversized = self._migration_read_watch(client, name, max_value_bytes)
+            else:
+                value, oversized = eval_or_watch(
+                    client,
+                    lambda: client.eval(script, 1, name, max_value_bytes),
+                    lambda: self._migration_read_watch(client, name, max_value_bytes),
+                    op="kv migration_read",
+                )
         if oversized:
             return None
         if value is None:
@@ -471,20 +567,9 @@ class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
     def compare_exchange(
         self, scope: Scope, key: str, expected: bytes, replacement: bytes | None
     ) -> bool:
-        script = """
-        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
-        if ARGV[2] == 'delete' then return redis.call('DEL', KEYS[1]) end
-        local ttl = redis.call('PTTL', KEYS[1])
-        if ttl == 0 or ttl == -2 then return 0 end
-        redis.call('SET', KEYS[1], ARGV[3])
-        if ttl > 0 then redis.call('PEXPIRE', KEYS[1], ttl) end
-        return 1
-        """
+        name = self._namespaced(scope, key)
         with self._observe(scope, key), wrap_backend("redis compare_exchange"):
-            return bool(self.client.eval(
-                script, 1, self._namespaced(scope, key), expected,
-                "delete" if replacement is None else "replace", replacement or b"",
-            ))
+            return self._compare_exchange(name, expected, replacement)
 
     def get(self, scope: Scope, key: str) -> bytes:
         """读取 ``scope`` 下 ``key`` 的值；不存在时报缺失。"""
@@ -591,19 +676,25 @@ class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
             )
         return scopes
 
-    # -- ConditionalKV（F09 D6）：Lua 保证「比较 + 写入」原子 --------------------- #
+    # -- ConditionalKV（F09 D6）：Lua 或 WATCH 事务保证「比较 + 写入」原子 -------- #
 
-    #: 比较后替换。**保留原 TTL**：归属记录当前不设过期，但本方法是通用
-    #: ``ConditionalKV`` 契约的一部分，替换丢掉 TTL 会让「有 TTL 的条件记录」
-    #: 变成永久值。用 ``PTTL`` + ``PX`` 而不是 ``KEEPTTL``，避免抬高 Redis 版本门槛。
-    _CAS_SCRIPT = """
-        local current = redis.call('GET', KEYS[1])
-        if not current or current ~= ARGV[1] then return 0 end
+    # KEEPTTL preserves the exact deadline. Servers before Redis 6 reject that
+    # SET option with a syntax error; retain their original relative-PX behavior.
+    _COMPARE_EXCHANGE_SCRIPT = """
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+        if ARGV[2] == 'delete' then return redis.call('DEL', KEYS[1]) end
         local ttl = redis.call('PTTL', KEYS[1])
-        if ttl and ttl > 0 then
-            redis.call('SET', KEYS[1], ARGV[2], 'PX', ttl)
+        if ttl == -1 then
+            redis.call('SET', KEYS[1], ARGV[3])
+        elseif ttl > 0 then
+            local reply = redis.pcall('SET', KEYS[1], ARGV[3], 'KEEPTTL')
+            if reply.err == 'ERR syntax error' then
+                redis.call('SET', KEYS[1], ARGV[3], 'PX', ttl)
+            elseif reply.err then
+                return reply
+            end
         else
-            redis.call('SET', KEYS[1], ARGV[2])
+            return 0
         end
         return 1
     """
@@ -615,11 +706,15 @@ class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
         return 1
     """
 
+    _CAS_WATCH_ATTEMPTS = 3
+
     def create_if_absent(self, scope: Scope, key: str, value: bytes) -> None:
         name = self._namespaced(scope, key)
         with self._observe(scope, key, create=True, value=value):
-            with wrap_backend(f"redis conditional create {key!r}"):
-                created = self.client.set(name, value, nx=True)
+            with wrap_backend(f"redis conditional create {key!r}"), _single_attempt(
+                self.client
+            ) as client:
+                created = client.set(name, value, nx=True)
             if not created:
                 raise ConflictError("key", key)
 
@@ -629,14 +724,97 @@ class RedisKVStore(LeaseRenewingKVStore, ConditionalKV):
         name = self._namespaced(scope, key)
         with self._observe(scope, key):
             with wrap_backend(f"redis conditional replace {key!r}"):
-                ok = self.client.eval(self._CAS_SCRIPT, 1, name, expected, value)
+                ok = self._compare_exchange(name, expected, value)
             if not ok:
                 raise ConflictError("key", key)
 
     def delete_if_value(self, scope: Scope, key: str, expected: bytes) -> bool:
         name = self._namespaced(scope, key)
         with self._observe(scope, key), wrap_backend(f"redis conditional delete {key!r}"):
-            return bool(self.client.eval(self._CAD_SCRIPT, 1, name, expected))
+            client = self.client
+            if not self._lua_enabled:
+                result = self._watch_cas_retry(
+                    client, name, expected, "DEL", name
+                )
+                return result == [1]
+            return bool(eval_or_watch(
+                client,
+                lambda: _eval_write(client, self._CAD_SCRIPT, 1, name, expected),
+                lambda: self._watch_cas_retry(
+                    client, name, expected, "DEL", name
+                ) == [1],
+                op="kv delete_if_value",
+            ))
+
+    def _run_watched(
+        self, operation: Callable[[], _WatchResult | None], *, deadline: float | None = None,
+    ) -> _WatchResult:
+        """只重试已确认未提交的事务；None 表示 watch_cas 已判定为竞争。"""
+        for attempt in range(self._CAS_WATCH_ATTEMPTS):
+            result = operation()
+            if result is not None:
+                return result
+            if attempt + 1 < self._CAS_WATCH_ATTEMPTS:
+                delay = backoff_delay(attempt)
+                if deadline is not None and delay >= lease_remaining(deadline):
+                    raise BackendError("redis lease renewal deadline too short for retry")
+                time.sleep(delay)
+        raise BackendError("redis WATCH transaction repeatedly aborted by concurrent writes")
+
+    def _watch_cas_retry(
+        self, client: Any, name: str, expected: bytes | None, *command: Any
+    ) -> list:
+        return self._run_watched(lambda: watch_cas(client, name, expected, *command))
+
+    def _compare_and_swap_watch(
+        self, client: Any, name: str, expected: bytes | None, value: bytes | None
+    ) -> bool:
+        if value is None:
+            return self._watch_cas_retry(client, name, expected, "DEL", name) == [1]
+        return bool(self._watch_cas_retry(client, name, expected, "SET", name, value))
+
+    def _compare_exchange(self, name: str, expected: bytes, replacement: bytes | None) -> bool:
+        client = self.client
+        if not self._lua_enabled:
+            return self._compare_exchange_watch(client, name, expected, replacement)
+        return bool(eval_or_watch(
+            client,
+            lambda: _eval_write(
+                client, self._COMPARE_EXCHANGE_SCRIPT, 1, name, expected,
+                "delete" if replacement is None else "replace", replacement or b"",
+            ),
+            lambda: self._compare_exchange_watch(client, name, expected, replacement),
+            op="kv compare_exchange",
+        ))
+
+    def _compare_exchange_watch(
+        self, client: Any, name: str, expected: bytes, replacement: bytes | None
+    ) -> bool:
+        if replacement is None:
+            return self._watch_cas_retry(client, name, expected, "DEL", name) == [1]
+
+        def replace() -> bool | None:
+            with watched_pipeline(client, name) as pipe:
+                stored = pipe.command("GET", name, disable_decoding=True)
+                if stored != expected or pipe.command("PTTL", name) in (0, -2):
+                    return False
+                result = execute_watched(pipe, "SET", name, replacement, "KEEPTTL")
+                return None if result is None else bool(result[0])
+
+        return self._run_watched(replace)
+
+    def _migration_read_watch(
+        self, client: Any, name: str, max_value_bytes: int
+    ) -> tuple[bytes | None, bool]:
+        """先检查长度，再读取同一版本的值；超限时不传输大值。"""
+        def read() -> tuple[bytes | None, bool] | None:
+            with watched_pipeline(client, name) as pipe:
+                if pipe.command("STRLEN", name) > max_value_bytes:
+                    return None, True
+                result = execute_watched(pipe, "GET", name)
+                return None if result is None else (result[0], False)
+
+        return self._run_watched(read)
 
     def read_many(self, scope: Scope, keys: list[str]) -> dict[str, bytes]:
         """逐 key 读取（部分结果）；**不用 ``MGET``**。
@@ -788,5 +966,6 @@ def _build(config):
         config_source=kv_config_source(),
         space_query_index=Factory.cfg_get(config, "space_query_index", True),
         space_query_batch_size=Factory.cfg_get(config, "space_query_batch_size", 1000),
+        redis_lua=Factory.cfg_get(config, "redis_lua", True),
         **options,
     )

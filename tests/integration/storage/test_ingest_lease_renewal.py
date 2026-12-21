@@ -15,6 +15,7 @@ from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
 from jiuwen_memory.control.job_impl import ingest_store
 from jiuwen_memory.control.job_impl.ingest_job import InProcessIngestJobController
+from jiuwen_memory.storage._support import scope_namespace
 from jiuwen_memory.storage.kv import LeaseRenewal, kv_call_timeout
 from jiuwen_memory.storage.kv_impl.postgres_kv import PostgresKVStore
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
@@ -86,8 +87,11 @@ def redis_config():
 
 
 @pytest.fixture
-def redis_store(redis_config):
-    store = RedisKVStore(config_source=redis_config, space_query_index=False)
+def redis_store(redis_config, request):
+    store = RedisKVStore(
+        config_source=redis_config, space_query_index=False,
+        redis_lua=getattr(request, "param", True),
+    )
     try:
         yield store
     finally:
@@ -105,7 +109,13 @@ def _observe_socket(client):
     pool.connection_class = ObservedConnection
 
 
-@pytest.mark.parametrize("backend", ["pg", "redis_store"])
+@pytest.fixture
+def redis_no_lua(redis_config):
+    with closing(RedisKVStore(config_source=redis_config, redis_lua=False)) as store:
+        yield store
+
+
+@pytest.mark.parametrize("backend", ["pg", "redis_store", "redis_no_lua"])
 def test_renew_remote_mixed_leases(backend, request):
     store = request.getfixturevalue(backend)
     scope = Scope(org=uuid4().hex, space="s", user="u", agent="a", session="x")
@@ -191,6 +201,43 @@ def test_pg_renewal_deadline_bounds_wait(pg, blocked):
     assert pg.renew_leases([key], ttl=30, deadline=time.monotonic() + 1) == [LIVE]
 
 
+def test_redis_renewal_rechecks_batch_after_concurrent_extension(redis_no_lua, monkeypatch):
+    scope = Scope(org=uuid4().hex)
+    keys = [(scope, PREFIX + name) for name in ("first", "second", "third")]
+    db = redis_no_lua.client
+    name = f"{scope_namespace(scope)}:{keys[0][1]}"
+    token = kv_call_timeout.set(1)
+    try:
+        with redis_no_lua.client.client() as borrowed:
+            connection = borrowed.connection
+    finally:
+        kv_call_timeout.reset(token)
+
+    send = connection.send_command
+    commits = []
+
+    def extend_before_commit(command, *args, **kwargs):
+        if command == "EXEC":
+            if not commits:
+                assert db.pexpire(name, 90000)
+            commits.append(command)
+        return send(command, *args, **kwargs)
+
+    monkeypatch.setattr(connection, "send_command", extend_before_commit)
+    try:
+        for entry in keys:
+            redis_no_lua.insert(*entry, b"opaque", ttl=5)
+        assert redis_no_lua.renew_leases(
+            keys, ttl=30, deadline=time.monotonic() + 2,
+        ) == [LIVE] * 3
+        assert len(commits) == 2
+        assert 85 < redis_no_lua.remaining_ttl(*keys[0]) <= 90
+        assert all(25 < redis_no_lua.remaining_ttl(*key) <= 30 for key in keys[1:])
+    finally:
+        for entry in keys:
+            redis_no_lua.delete(*entry)
+
+
 def test_redis_reuses_pool_across_deadlines(redis_store):
     key = (Scope(org=uuid4().hex), PREFIX + "one")
     foreground = redis_store.client
@@ -253,6 +300,7 @@ def test_redis_reused_socket_timeout_and_retirement(redis_store, redis_config):
         kv_call_timeout.reset(token)
 
 
+@pytest.mark.parametrize("redis_store", [True, False], indirect=True)
 def test_redis_unread_reply_is_discarded(redis_store, monkeypatch):
     key = (Scope(org=uuid4().hex), PREFIX + "unread")
     token = kv_call_timeout.set(1)
@@ -282,11 +330,10 @@ def test_redis_unread_reply_is_discarded(redis_store, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("source", "alias"), [("dept:a", "dept_a"), ("dept/a", "dept_a"), ("_", "")],
+    ("source", "alias"), [("dept:a", "dept_a"), ("dept/a", "dept_a")],
 )
-def test_redis_ingest_rejects_ambiguous_scope_without_renewing_denied_alias(
-    redis_store, source, alias,
-):
+@pytest.mark.parametrize("redis_store", [True, False], indirect=True)
+def test_redis_ingest_isolates_escaped_scope_from_denied_alias(redis_store, source, alias):
     allowed = Scope(org=uuid4().hex, user=source)
     denied = replace(allowed, user=alias)
 
@@ -298,25 +345,47 @@ def test_redis_ingest_rejects_ambiguous_scope_without_renewing_denied_alias(
     store = CompositeStoreManager(kv=redis_store, security=Policy()).kv()
     key = PREFIX + "protected"
     redis_store.insert(denied, key, b"active", ttl=10)
+    redis_store.insert(allowed, key, b"allowed", ttl=5)
     try:
-        with pytest.raises(ValidationError):
-            store.renew_leases(
-                [(allowed, key), (denied, key)], ttl=30, deadline=time.monotonic() + 1,
-            )
+        assert store.renew_leases(
+            [(allowed, key), (denied, key)], ttl=30, deadline=time.monotonic() + 1,
+        ) == [LIVE, LeaseRenewal.DENIED]
+        assert 25 < redis_store.remaining_ttl(allowed, key) <= 30
         assert 0 < redis_store.remaining_ttl(denied, key) <= 10
-        with pytest.raises(ValidationError):
-            redis_store.get(allowed, key)
-        with pytest.raises(ValidationError):
-            redis_store.compare_and_swap(allowed, "/ingest/payloads/one", None, b"p")
+        assert redis_store.get(allowed, key) == b"allowed"
+        assert redis_store.get(denied, key) == b"active"
+        assert redis_store.compare_and_swap(allowed, "/ingest/payloads/one", None, b"p")
+        assert not redis_store.exists(denied, "/ingest/payloads/one")
         redis_store.insert(allowed, "/other", b"ordinary")
         assert redis_store.get(allowed, "/other") == b"ordinary"
-        assert redis_store.scan(allowed) == [("/other", b"ordinary")]
-        with pytest.raises(ValidationError):
-            redis_store.scan(allowed, "/ingest/")
+        assert redis_store.scan(allowed, "/other") == [("/other", b"ordinary")]
+        assert redis_store.scan(allowed, PREFIX) == [(key, b"allowed")]
     finally:
         redis_store.delete(denied, key)
+        redis_store.delete(allowed, key)
         redis_store.delete(allowed, "/other")
-        redis_store.delete(denied, "/ingest/payloads/one")
+        redis_store.delete(allowed, "/ingest/payloads/one")
+
+
+def test_redis_ingest_rejects_reserved_scope_without_renewing_empty_user(redis_store):
+    empty = Scope(org=uuid4().hex)
+    invalid = replace(empty, user="_")
+    key = PREFIX + "protected"
+    redis_store.insert(empty, key, b"active", ttl=10)
+    try:
+        with pytest.raises(ValidationError):
+            redis_store.renew_leases([(invalid, key)], ttl=30, deadline=time.monotonic() + 1)
+        assert 0 < redis_store.remaining_ttl(empty, key) <= 10
+        with pytest.raises(ValidationError):
+            redis_store.get(invalid, key)
+        with pytest.raises(ValidationError):
+            redis_store.compare_and_swap(invalid, "/ingest/payloads/one", None, b"p")
+        with pytest.raises(ValidationError):
+            redis_store.scan(invalid, "/ingest/")
+        with pytest.raises(ValidationError):
+            redis_store.insert(invalid, "/other", b"ordinary")
+    finally:
+        redis_store.delete(empty, key)
 
 
 @pytest.mark.parametrize("decode", ["true", "false"])

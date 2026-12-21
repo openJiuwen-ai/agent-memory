@@ -1,14 +1,19 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Redis 分布式锁：``SET NX PX`` 获取，Lua CAS 释放与续期。
+"""Redis 分布式锁：``SET NX PX`` 获取，token CAS 释放与续期（Lua 或 WATCH 双路径）。
 
 三个原语各自的原子性来源：
 
 - **获取**：``SET key token NX PX lease`` 是单条命令，Redis 单线程执行，天然原子。
 - **释放**：GET → 比较 → DEL 三步在客户端做非原子——两步之间租约可能过期、他人拿到
-  同名锁，此时 DEL 会删掉别人的锁。故整段下推为 Lua 脚本，在服务端一次执行。
+  同名锁，此时 DEL 会删掉别人的锁。故整段原子化：默认下推为 Lua 脚本在服务端一次
+  执行；``redis_lua=off``（或惰性降级）时走 WATCH/MULTI/EXEC 事务，同参数同语义。
 - **续期**：同理，必须先确认 token 仍是自己的才 ``PEXPIRE``，否则会给他人的锁续命。
 
 不可用时 fail-closed：异常归一为 ``BackendError`` 向上抛，不提供静默降级为无锁的旁路。
+服务端禁用脚本命令（重命名 EVAL/EVALSHA 或通过 ACL 撤权）
+不改变 fail-closed 语义——显式 ``redis_lua=off`` 或首撞禁用错误后，release/renew 走
+:mod:`jiuwen_memory.common.redis_compat` 的 WATCH/MULTI/EXEC 等价实现（仍是 token
+CAS，事务因竞争中止时重新检查持有者，通信故障和重试耗尽向上报错）。
 """
 
 from __future__ import annotations
@@ -41,6 +46,12 @@ from jiuwen_memory.common.lock.lock import (
     wait_ticks,
 )
 from jiuwen_memory.common.log import get_logger
+from jiuwen_memory.common.redis_compat import (
+    backoff_delay,
+    eval_or_watch_async,
+    parse_lua_mode,
+    watch_cas_async,
+)
 from jiuwen_memory.common.type_def import Scope
 
 logger = get_logger(__name__)
@@ -92,6 +103,7 @@ class RedisLockProvider(LockProvider):
         url: str,
         lease_ms: int = DEFAULT_LEASE_MS,
         wait_timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS,
+        redis_lua: bool | str = True,
         **options: Any,
     ) -> None:
         super().__init__(lease_ms=lease_ms, wait_timeout_ms=wait_timeout_ms)
@@ -101,6 +113,7 @@ class RedisLockProvider(LockProvider):
         self._clients_lock = Lock()
         self._client: Any = None  # Explicit access through client, separate from loop pools.
         self._client_loop: asyncio.AbstractEventLoop | None = None
+        self._lua_enabled = parse_lua_mode(redis_lua)
 
     @property
     def mutex_scope(self) -> MutexScope:
@@ -214,14 +227,40 @@ class RedisLockProvider(LockProvider):
         ):
             yield handle
 
+    @staticmethod
+    async def _watch_lock(client: Any, handle: LockHandle, *command: Any) -> bool:
+        attempts = 3
+        for attempt in range(attempts):
+            result = await watch_cas_async(client, handle.key, handle.token, *command)
+            if result is not None:
+                # Only a DEL/PEXPIRE affecting the watched lock confirms success.
+                return result == [1]
+            if attempt + 1 < attempts:
+                await asyncio.sleep(backoff_delay(attempt))
+        raise BackendError("Redis lock transaction aborted repeatedly by concurrent writes")
+
     async def renew(self, handle: LockHandle, *, lease_ms: int | None = None) -> bool:
         lease = handle.lease_ms if lease_ms is None else int(lease_ms)
         async with self._borrow_loop_client() as entry:
+            async def renew_with_watch() -> bool:
+                return await self._watch_lock(entry.client, handle, "PEXPIRE", handle.key, lease)
+
             with wrap_backend("redis lock renew"):
-                return bool(await entry.renew_script(keys=[handle.key], args=[handle.token, lease]))
+                if not self._lua_enabled:
+                    return await renew_with_watch()
+                return bool(await eval_or_watch_async(
+                    entry.client,
+                    lambda: entry.renew_script(keys=[handle.key], args=[handle.token, lease]),
+                    renew_with_watch,
+                    op="lock renew",
+                ))
 
     async def health(self) -> None:
         async with self._borrow_loop_client() as entry:
+            if self._lua_enabled:
+                with wrap_backend("redis lock register scripts"):
+                    # Prime both cached script handles without executing Redis commands.
+                    _ = entry.release_script, entry.renew_script
             with wrap_backend("redis lock ping"):
                 await entry.client.ping()
 
@@ -239,8 +278,19 @@ class RedisLockProvider(LockProvider):
 
     async def _release(self, handle: LockHandle) -> None:
         async with self._borrow_loop_client() as entry:
+            async def release_with_watch() -> bool:
+                return await self._watch_lock(entry.client, handle, "DEL", handle.key)
+
             with wrap_backend("redis lock release"):
-                await entry.release_script(keys=[handle.key], args=[handle.token])
+                if not self._lua_enabled:
+                    await release_with_watch()
+                    return
+                await eval_or_watch_async(
+                    entry.client,
+                    lambda: entry.release_script(keys=[handle.key], args=[handle.token]),
+                    release_with_watch,
+                    op="lock release",
+                )
 
 
 @LockProducer.register("redis")
@@ -258,5 +308,6 @@ def _build(config: Any) -> RedisLockProvider:
         url=url,
         lease_ms=int(Factory.cfg_get(config, "lease_ms", DEFAULT_LEASE_MS)),
         wait_timeout_ms=int(Factory.cfg_get(config, "wait_timeout_ms", DEFAULT_WAIT_TIMEOUT_MS)),
+        redis_lua=Factory.cfg_get(config, "redis_lua", True),
         **options,
     )

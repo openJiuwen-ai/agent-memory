@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from fnmatch import fnmatch
 
 import pytest
+from fakeredis import FakeRedis
+from redis import Redis
 
 from jiuwen_memory.common.security.cryptography import CryptographyProvider
 from jiuwen_memory.common.type_def import (
@@ -27,49 +28,6 @@ from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
 pytestmark = pytest.mark.unit
 
 
-class _FakeRedisClient:
-    def __init__(self) -> None:
-        self.data: dict[str, bytes] = {}
-
-    def set(self, key, value, *, nx=False, xx=False, px=None):
-        _ = px
-        if nx and key in self.data:
-            return False
-        if xx and key not in self.data:
-            return False
-        self.data[key] = value
-        return True
-
-    def get(self, key):
-        return self.data.get(key)
-
-    def exists(self, key):
-        return int(key in self.data)
-
-    def delete(self, key):
-        self.data.pop(key, None)
-
-    def scan_iter(self, match):
-        return [key for key in self.data if fnmatch(key, match)]
-
-    def mget(self, keys):
-        return [self.data.get(key) for key in keys]
-
-    @staticmethod
-    def ping():
-        return True
-
-
-class _FakeRedisKVStore(RedisKVStore):
-    def __init__(self) -> None:
-        super().__init__()
-        self.fake_client = _FakeRedisClient()
-
-    @property
-    def client(self):
-        return self.fake_client
-
-
 class _ReverseSecurity(CryptographyProvider):
     def encrypt(self, plaintext, *, context=None, aad=b""):
         _ = context, aad
@@ -81,7 +39,7 @@ class _ReverseSecurity(CryptographyProvider):
 
 
 @pytest.fixture(params=("memory", "sqlite", "redis", "encrypted"))
-def kv_store(request, tmp_path):
+def kv_store(request, tmp_path, monkeypatch):
     if request.param == "memory":
         yield InMemoryKVStore()
         return
@@ -93,7 +51,12 @@ def kv_store(request, tmp_path):
             store.close()
         return
     if request.param == "redis":
-        yield _FakeRedisKVStore()
+        monkeypatch.setattr(Redis, "from_url", lambda url, **options: FakeRedis(**options))
+        store = RedisKVStore(url="redis://example.invalid:6379/0")
+        try:
+            yield store
+        finally:
+            store.close()
         return
     yield EncryptedKVStore(InMemoryKVStore(), _ReverseSecurity())
 
