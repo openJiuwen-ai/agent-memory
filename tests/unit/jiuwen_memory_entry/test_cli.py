@@ -20,8 +20,8 @@ from unittest.mock import Mock
 import pytest
 
 from jiuwen_memory.api import Scope, build_dev_authenticator
-from jiuwen_memory.common.security.request_context import get_request_id
-from jiuwen_memory.common.security.types import get_current
+from jiuwen_memory.common.security.basic_sec.request_context import get_request_id
+from jiuwen_memory.common.security.basic_sec.types import get_current
 from jiuwen_memory_entry.cli import __main__ as cli
 from jiuwen_memory_entry.cli import client as client_module
 from jiuwen_memory_entry.cli import commands

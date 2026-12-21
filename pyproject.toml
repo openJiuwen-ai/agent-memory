@@ -91,9 +91,9 @@ local = [
 ]
 # 兼容已有的 pip install ".[mcp]" 命令，SDK 和 YAML 已随基础包安装。
 mcp = []
-# 认证能力（jiuwen_memory/common/security/authentication/key_store）：API Key 的 Argon2id 哈希。标准库无 Argon2id；缺依赖时在
+# 认证能力（jiuwen_memory/common/security/basic_sec/authentication/key_store）：API Key 的 Argon2id 哈希。标准库无 Argon2id；缺依赖时在
 # 装配期抛 ValidationError，绝不降级为明文比对。
-# 静态加密所需的 cryptography 已在主依赖里（common.security.cryptography 使用）。
+# 静态加密所需的 cryptography 已在主依赖里（common.security.storage_sec.cryptography 使用）。
 security = [
     "argon2-cffi>=23.1",
     "webauthn>=2.7,<3",

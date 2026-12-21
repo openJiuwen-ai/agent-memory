@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from jiuwen_memory.common.type_def import Scope
 
 if TYPE_CHECKING:
-    from jiuwen_memory.common.security.cryptography import CryptographyProvider
+    from jiuwen_memory.common.security.storage_sec.cryptography import CryptographyProvider
     from jiuwen_memory.storage.base import BaseStore
 
 

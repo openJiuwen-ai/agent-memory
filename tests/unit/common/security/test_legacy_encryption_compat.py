@@ -12,7 +12,7 @@ from jiuwen_memory.common.security import (
     SecurityProducer,
     SecurityProvider,
 )
-from jiuwen_memory.common.security.cryptography import (
+from jiuwen_memory.common.security.storage_sec.cryptography import (
     CryptographyProducer,
     CryptographyProvider,
 )

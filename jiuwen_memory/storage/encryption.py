@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.security.cryptography import CryptographyProducer
+from jiuwen_memory.common.security.storage_sec.cryptography import CryptographyProducer
 from jiuwen_memory.config.context import ComponentConfig
 from jiuwen_memory.config.encryption import EncryptionPolicy, deployment_bindings
 from jiuwen_memory.storage.capability import StoreCapability

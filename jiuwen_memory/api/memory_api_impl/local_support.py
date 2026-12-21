@@ -14,15 +14,16 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.log import get_logger, metadata_for_log
-from jiuwen_memory.common.security import principal, space_predicates
-from jiuwen_memory.common.security.space_roles import (
+from jiuwen_memory.common.security.basic_sec import principal
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
     ENTRY_RULES,
     SpaceAction,
     SpaceAuthorizationFacts,
     SpaceAxis,
     SpaceMemberFact,
 )
-from jiuwen_memory.common.security.types import Action
+from jiuwen_memory.common.security.basic_sec.types import Action
+from jiuwen_memory.common.security.read_sec import space_predicates
 from jiuwen_memory.common.type_def import (
     COORDS_KEY,
     EXT_CONTENT_PACK_KEEP_COUNT,
@@ -418,7 +419,7 @@ def space_scope_for_md_read(
     space/user 两段结构错位 → 静默返空（read_md_file 与 routing 互操作缝隙）。
 
     ``coords`` 须为已折算坐标：调用方在传入前经
-    ``common.security.principal.kernel_coords`` 以身份覆盖内核三项（user/agent/session），
+    ``common.security.basic_sec.principal.kernel_coords`` 以身份覆盖内核三项（user/agent/session），
     否则 ``u_{user}`` 这类内核坐标模板渲染不出（业务 coords 无 user 键）。
 
     这里把读回侧 scope 折算到与落盘同一形态（org+space，主体维不参与数据面等值），
@@ -946,7 +947,7 @@ def _space_permission_context(resource_type: str, scope: Scope) -> PermissionCon
 def _first_family_predicate(actor: Scope, context: PermissionContext | None) -> list[FilterClause]:
     """检索谓词第一族：个体空间的系统谓词（群体记忆 F07「检索两族谓词」）。
 
-    实现在 :func:`~common.security.space_predicates.individual_space_predicates`，本函数
+    实现在 :func:`~common.security.read_sec.space_predicates.individual_space_predicates`，本函数
     只从权限上下文里取出空间事实。两族谓词的生成规则集中在安全层的一个模块，因为跨空间
     检索侧要用同一份规则——
     两处各写一份即出现「单空间搜不到、跨空间搜得到」。

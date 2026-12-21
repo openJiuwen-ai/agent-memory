@@ -14,11 +14,11 @@ from jiuwen_memory.api import (
     build_dev_authenticator,
     register_trusted_principal,
 )
-from jiuwen_memory.common.security.authentication.authentication_impl.trusted_authenticator import (
-    TrustedAuthenticator,
+from jiuwen_memory.common.security.basic_sec.authentication.authentication_impl import (
+    trusted_authenticator,
 )
-from jiuwen_memory.common.security.authentication.key_store import PrincipalKeyStore
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.authentication.key_store import PrincipalKeyStore
+from jiuwen_memory.common.security.basic_sec.types import Role
 
 pytestmark = pytest.mark.unit
 GATEWAY_KEY = "gateway-key-for-bootstrap-tests"
@@ -168,7 +168,7 @@ class ExistingStore(PrincipalKeyStore):
 
 
 def test_existing_store_without_registration_capability_remains_usable():
-    auth = TrustedAuthenticator(ExistingStore(), gateway_key=GATEWAY_KEY)
+    auth = trusted_authenticator.TrustedAuthenticator(ExistingStore(), gateway_key=GATEWAY_KEY)
     with pytest.raises(UnsupportedCapabilityError) as error:
         register_trusted_principal(auth, Scope(org="demo", user="bob"))
     assert error.value.capability == "principal_registration"

@@ -8,7 +8,7 @@ from jiuwen_memory.api.memory_api_impl import assemble
 from jiuwen_memory.api.memory_api_impl.local_support import _recall_permission_context
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.common.type_def import (
     EXT_CONTENT_PACK_KEEP_COUNT,
     EXT_MAX_TOKENS,

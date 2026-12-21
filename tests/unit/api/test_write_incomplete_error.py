@@ -9,7 +9,7 @@ import pytest
 
 from jiuwen_memory.api import assemble
 from jiuwen_memory.common.errors import WriteIncompleteError
-from jiuwen_memory.common.security.request_context import internal_context
+from jiuwen_memory.common.security.basic_sec.request_context import internal_context
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.construction.index_builder import UnitCommitState, UnitCommitStatus
 from jiuwen_memory.control.types import BatchWriteItem

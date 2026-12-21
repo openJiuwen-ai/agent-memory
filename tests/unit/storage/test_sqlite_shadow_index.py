@@ -1525,7 +1525,7 @@ def test_vector_team_exclusion_query_path(tmp_path, team_count, extra_filter, ex
 @pytest.mark.parametrize("kind", ["shareable", "legacy_private", "legacy_diary"])
 def test_vector_visibility_keeps_knn_for_unrestricted_scope(tmp_path, kind):
     pytest.importorskip("sqlite_vec")
-    from jiuwen_memory.common.security.authorization.collective_read import ORDINARY_VISIBILITY
+    from jiuwen_memory.common.security.read_sec.collective_read import ORDINARY_VISIBILITY
 
     tokenizer = WhitespaceTokenizer()
     embedder = HashingEmbedder(tokenizer, dim=64)

@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 日期 | 2026-11-05 |
-| 影响范围 | `jiuwen_memory/construction/`（appraiser.py / appraiser_impl/ / curator.py / curator_impl/ / abstractor.py / abstractor_impl/ / experience.py / extractor_impl/experience_extractor.py / base.py / evolver_impl/ / bootstrap.py / common.py / prompt_registry.py / prompt_strategy.py / router.py）、`jiuwen_memory/common/experience.py`、`jiuwen_memory/common/`（type_def/raw.py、security/types.py、security/space_decision.py）、`jiuwen_memory/api/memory_api_impl/`（assembly / write_ops / pep_ops / query_ops / dreaming / local_memory_api）、`jiuwen_memory/control/`（types / kv_space_manager / space_aware_permission_manager / cloud_engine / pipeline / metadata_pipeline / application/space_lifecycle.py / jobs_impl/evolve_job.py / engine_impl/ / scheduler_impl/）、`jiuwen_memory/storage/kv_impl/encrypted_kv_store.py`、`jiuwen_memory_entry/core/handler.py` |
+| 影响范围 | `jiuwen_memory/construction/`（appraiser.py / appraiser_impl/ / curator.py / curator_impl/ / abstractor.py / abstractor_impl/ / experience.py / extractor_impl/experience_extractor.py / base.py / evolver_impl/ / bootstrap.py / common.py / prompt_registry.py / prompt_strategy.py / router.py）、`jiuwen_memory/common/experience.py`、`jiuwen_memory/common/`（type_def/raw.py、security/basic_sec/types.py、security/basic_sec/authorization/space_decision.py）、`jiuwen_memory/api/memory_api_impl/`（assembly / write_ops / pep_ops / query_ops / dreaming / local_memory_api）、`jiuwen_memory/control/`（types / kv_space_manager / space_aware_permission_manager / cloud_engine / pipeline / metadata_pipeline / application/space_lifecycle.py / jobs_impl/evolve_job.py / engine_impl/ / scheduler_impl/）、`jiuwen_memory/storage/kv_impl/encrypted_kv_store.py`、`jiuwen_memory_entry/core/handler.py` |
 | 测试基线 | `pytest -m unit` 全量通过；分文件见各部分「验证」；ruff 全绿 |
 | 组成 | 本文合并原「经验记忆写入链路」「经验记忆的周期整理」「技能归纳与使用反馈」「判定更新链完整版」四份文档（原 F09-F12，construction 域）；经验检索独立归档在 [经验记忆检索](../retrieval/F14-experience-retrieval.md) |
 
@@ -150,7 +150,7 @@ self._finalize(state.sources, state.appraisal, result)
   键布局必须在 type_def 层；其余前缀常量只被 construction 消费，留在
   `experience.py`。
 - **作者摘要**：作者主体（`user:<id>` / `agent:<id>`）经部署密钥
-  `experience_author_key` 做 HMAC-SHA256（`security/types.py` 的
+  `experience_author_key` 做 HMAC-SHA256（`security/basic_sec/types.py` 的
   `SECRET_PARAM_KEYS` 登记，可 `${VAR}` 注入，内核装配要求非空）。
   不复用 `KeyProvider.mac`——它绑定当前活动密钥、随轮换变化，而作者摘要要求
   「部署后固定不换」（跨用户复现计数与来源轨迹定位的前提）。密钥不随加密密钥
@@ -324,7 +324,7 @@ purpose：轨迹记录与对话原文同为「对话原文」性质（含用户�
   生产者核对（第四部分）。
 - `tests/unit/api/test_space_aware_authorization.py`（追加 2）：derived_only 端
   到端（contributor get/list 拒、editor 过）与 `own_actions_apply` 通道。
-- `tests/unit/common/security/test_space_decision.py`（追加 2）：own_actions
+- `tests/unit/common/security/basic_sec/authorization/test_space_decision.py`（追加 2）：own_actions
   开关对 contributor/editor 的判定。
 - `tests/unit/storage/test_encrypted_kv_store.py`（追加）：轨迹键 AAD purpose
   归 raw_message。

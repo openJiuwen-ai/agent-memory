@@ -12,8 +12,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from jiuwen_memory.common.security.authentication.base import Authenticator
-from jiuwen_memory.common.security.types import AuthContext, Credentials, Role
+from jiuwen_memory.common.security.basic_sec.authentication.base import Authenticator
+from jiuwen_memory.common.security.basic_sec.types import AuthContext, Credentials, Role
 from jiuwen_memory.common.type_def.scope import Scope
 
 
@@ -22,7 +22,7 @@ class ScopedAuthenticator(Authenticator):
 
     ``delegation_id`` 与 ``credential_id`` 也在这里给，不在调用点用
     ``dataclasses.replace`` 改出来：``RequestSecurityContext._origin`` 的来源绑定已把
-    这两个字段纳入 HMAC（见 ``security/types.py`` ``_bind_origin``），换掉任一字段而
+    这两个字段纳入 HMAC（见 ``security/basic_sec/types.py`` ``_bind_origin``），换掉任一字段而
     复用旧 ``_origin`` 会被 PEP 判为来源不可信。要布置「调用方声明在代操作」的场景，
     只能让身份构造器一次产出完整 ``AuthContext``——这与生产路径一致：委托声明是认证
     产物，不是调用方事后能改的字段。

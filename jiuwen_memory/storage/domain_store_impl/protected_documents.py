@@ -15,7 +15,7 @@ from pathlib import PurePosixPath
 
 from jiuwen_memory.common.errors import NotFoundError, ValidationError
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.security.privacy.base import PrivacyProtection
+from jiuwen_memory.common.security.basic_sec.privacy.base import PrivacyProtection
 from jiuwen_memory.common.type_def import (
     MD_FILENAME_KEY,
     MD_TITLE_KEY,

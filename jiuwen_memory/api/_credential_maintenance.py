@@ -20,25 +20,26 @@ from jiuwen_memory.common.audit.protected_audit_logger import ProtectedAuditLogg
 from jiuwen_memory.common.bootstrap import register_plugins
 from jiuwen_memory.common.errors import AuthenticationError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
-from jiuwen_memory.common.security._assembly_lifecycle import _assembly_lifecycle
-from jiuwen_memory.common.security._private_sqlite import credential_lease
-from jiuwen_memory.common.security.audit_integrity.base import AuditIntegrityStatus
-from jiuwen_memory.common.security.authentication.authentication_impl.api_key_authenticator import (
-    ApiKeyAuthenticator,
+from jiuwen_memory.common.security.basic_sec._assembly_lifecycle import _assembly_lifecycle
+from jiuwen_memory.common.security.basic_sec._private_sqlite import credential_lease
+from jiuwen_memory.common.security.basic_sec.authentication.authentication_impl import (
+    api_key_authenticator,
+    sqlite_key_store,
 )
-from jiuwen_memory.common.security.authentication.authentication_impl.sqlite_key_store import (
-    SQLiteKeyStore,
-)
-from jiuwen_memory.common.security.authentication.base import AuthProducer
-from jiuwen_memory.common.security.authentication.key_store import (
+from jiuwen_memory.common.security.basic_sec.authentication.base import AuthProducer
+from jiuwen_memory.common.security.basic_sec.authentication.key_store import (
     fingerprint,
     generate_api_key,
     validate_principal_registration,
 )
-from jiuwen_memory.common.security.capabilities import SecurityResourceOwner
-from jiuwen_memory.common.security.cryptography.base import CryptographyProducer
-from jiuwen_memory.common.security.runtime import _optional_audit_integrity, _optional_cryptography
-from jiuwen_memory.common.security.types import Credentials, Role
+from jiuwen_memory.common.security.basic_sec.capabilities import SecurityResourceOwner
+from jiuwen_memory.common.security.basic_sec.runtime import (
+    _optional_audit_integrity,
+    _optional_cryptography,
+)
+from jiuwen_memory.common.security.basic_sec.types import Credentials, Role
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import AuditIntegrityStatus
+from jiuwen_memory.common.security.storage_sec.cryptography.base import CryptographyProducer
 from jiuwen_memory.common.type_def import AuditEvent, Scope
 from jiuwen_memory.config import Config
 from jiuwen_memory.config.context import ComponentConfig
@@ -100,10 +101,10 @@ def _ports(memory_api):
                 if storage_crypto is not crypto:
                     storage_crypto.health()
             authenticator = AuthProducer.dep(security, "authenticator")
-            if not isinstance(authenticator, ApiKeyAuthenticator):
+            if not isinstance(authenticator, api_key_authenticator.ApiKeyAuthenticator):
                 raise ValidationError("maintenance requires the built-in API-key authenticator")
             store = authenticator.key_store
-            if not isinstance(store, SQLiteKeyStore):
+            if not isinstance(store, sqlite_key_store.SQLiteKeyStore):
                 raise ValidationError("maintenance requires the built-in SQLite credential store")
             authenticator.health()
             owner = SecurityResourceOwner(

@@ -90,7 +90,7 @@ def test_installed_agent_search_uses_the_same_project_as_imports_and_new_writes(
 
 def test_unbound_portal_opens_its_own_two_dimensional_memory():
     from jiuwen_memory.api import Action, Grant, assemble_runtime, internal_context
-    from jiuwen_memory.common.security.types import Role
+    from jiuwen_memory.common.security.basic_sec.types import Role
     from jiuwen_memory.config import Config
     from tests.support.scoped_authenticator import ScopedAuthenticator
 

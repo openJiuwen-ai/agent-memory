@@ -33,7 +33,7 @@ from jiuwen_memory.common.normalizer import (
     ensure_structured_modalities_declared,
 )
 from jiuwen_memory.common.normalizer.base import LocalMediaPreflight, NormalizerProducer
-from jiuwen_memory.common.security.privacy.base import (
+from jiuwen_memory.common.security.basic_sec.privacy.base import (
     PrivacyProtection,
     optional_privacy,
     split_protected_text,

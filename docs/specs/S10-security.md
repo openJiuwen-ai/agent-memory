@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-21 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -135,30 +135,29 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
 收紧为 USER，其余公开签名和默认行为不变，原本地管理流程需显式选择 ROOT。
 审计完整性由 PR3 提供可选的链式 HMAC 实现；实现与部署边界统一见 F04。
 
-下层 jiuwen 安全能力归属 `jiuwen_memory/common/security/`，按能力域分子包。
-独立 agent 侧插件通过公开 SDK 消费这些能力，不属于内核认证/授权真源；其外发与
-宿主装配契约见本文末「agent 侧敏感记忆使用与外发契约」。下表只列下层能力：
+下层 jiuwen 安全能力归属 `jiuwen_memory/common/security/`。按控制点划分公共能力和记忆生命周期内的四类操作。
 
-| 子包 | 承载 |
+| 控制域 | 契约与边界 |
 |---|---|
-| `authentication/` | `Authenticator`、`PrincipalKeyStore` 与内置实现（api_key / dev / trusted 三种模式）。进程内调用方经 `request_context.internal_context(authenticator)` 显式穿过认证边界——身份由传入的认证器产出，调用方不能自述身份 |
-| `authorization/` | `Authorizer`、`GrantStore`、`DelegationStore`、Scope 覆盖规则与 PR2 实现 |
-| `cryptography/` | `CryptographyProvider`、`KeyProvider`、ENC1 本地信封实现 |
-| `protection/` | `RateLimiter`、`WorkloadGuard`、`BindingPolicy` |
-| `types.py` | `AuthContext`、PR2 预置的 `RequestSecurityContext`、`CryptoContext`、`Role`、`Surface`、`Credentials` |
-| `runtime.py` | `SecurityRuntime`：持有能力引用、启动期健康检查、统一生命周期 |
-| `capabilities.py` | 兼容增量能力协议、装配声明校验与安全资源所有者；不改变旧 ABC 抽象方法集合 |
+| `basic_sec/` 公共安全 | Authenticator、PrincipalKeyStore、Authorizer、GrantStore、DelegationStore、入口保护、受控上下文、共享类型和 SecurityRuntime。PrivacyProtection 为跨阶段统一接口。 |
+| `write_sec/` 写入安全 | 输入校验、敏感区间与分级、预览和落盘前可还原替换。可信处理继续使用本次原文。 |
+| `read_sec/` 召回安全 | 可见范围、群体召回、用户访问控制及 Agent 使用控制。人机证明、一次性查看、分级读取和指定凭据提取沿用各自授权边界。 |
+| `storage_sec/` 存储安全 | 私有状态按完整 Scope 隔离，维护密文片段、清单及恢复引用。CryptographyProvider、KeyProvider 和审计完整性契约归此域。业务后端继续执行用户和租户隔离。 |
+| `evolution_sec/` 演进安全 | 派生记忆只合并相同完整 Scope 的来源，沿用已配置等级排序和检测依据上限。 |
 
-`authorization/` 的契约随接口分支固定，PR2 提供 `StandardAuthorizer`、
-`RoutingAuthorizer`、`SpaceAwareAuthorizer`、memory / SQLite Store 与 PEP 接线，当前实现已
-完成核心接线；SDK 凭据源与受控代理代写的设计决策见 F04。
-`audit_integrity/`（PR3）提供 `chained_hmac` 实现、内存 / SQLite 链式后端和
-`ProtectedAuditLogger` 接线；必须显式启用，不改变未装配时的 unsupported 契约。
-外部 `AuditAnchor` 没有产品实现，`anchor_policy=required` 无锚点时拒绝。
+`MemoryAPI` 仍是资源 PEP，`Authorizer` 仍是唯一 PDP。身份来自认证器。
+`basic_sec/bootstrap.py` 集中注册各能力。目录调整保留配置顶层段、target、工厂、包级导出和
+`jiuwen_memory.api` 公开接口。四个生命周期阶段使用同一次装配的具名隐私实例，
+不得单独构造策略、快照或私有库。独立 Agent 插件继续通过公开 SDK 消费能力。
 
-> 历史状态：这些能力此前平铺在 `common/authentication/`、`credential_store/`、
-> `admission/`、`encryption/` 与 `type_def/auth.py`。那是迁移前的目录形态，不再作为
-> 新代码的约束——新增安全能力一律落 `jiuwen_memory/common/security/<能力域>/`。
+旧公共契约的导入仍指向同一类型和工厂。`privacy` 和 `human_authentication` 的兼容入口
+保持按需加载。新旧路径混用时，同一实现只执行一次注册，已注册的工厂和类型身份保持不变。
+新代码按上表导入，私有模块及具体实现的路径不属于公开契约。
+
+`basic_sec/authorization/` 提供 Standard、Routing、SpaceAware 和 memory / SQLite 授权真源。
+`storage_sec/audit_integrity/` 定义审计完整性和链式存储契约，提供显式启用的 `chained_hmac`。
+内存和 SQLite 审计后端仍由 [common/audit/audit_impl](../../jiuwen_memory/common/audit/audit_impl/) 实现。
+未装配时继续报告 unsupported，`anchor_policy=required` 无锚点时拒绝。
 
 ## 不变量
 
@@ -176,7 +175,7 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
    必须非空（部署级凭据用 `org="system"`）；`user` 与 `agent` 必须且只能有一个非空；
    `session` 若非空必须挂在已确定的主体下。规则对**所有**认证模式统一生效（内置
    API Key / Trusted / DEV / Root Key 与第三方 `Authenticator`），由
-   `security.types.validate_actor_form` 在 `authenticated()` 和受控上下文构造边界
+   `security.basic_sec.types.validate_actor_form` 在 `authenticated()` 和受控上下文构造边界
    `new_request_context`（含 `internal_context`）统一执行，非法形态不得签发来源证明，
    surface 认证拒绝按入口策略留审计。`Scope(user=..., agent=...)` 同时非空仍是
    资源层 `principal_path` 的合法层级表达，只是不作为认证 actor。
@@ -531,7 +530,7 @@ import，注册装饰器才会生效。当前核心不自动发现任意外部 P
 `delegation_store`、`rate_limiter`、`workload_guard`、`binding_policy`、`cryptography`、
 `key_provider`、`audit_integrity`、`privacy`、`human_authenticator`。
 
-跨顶层段共用的 secret 参数名登记在 `common/security/types.py` 的
+跨顶层段共用的 secret 参数名登记在 `common/security/basic_sec/types.py` 的
 `SECRET_PARAM_KEYS`（当前：`root_api_key` / `gateway_key` / `key_hex` / `key_b64` /
 `shared_secret` / `experience_author_key` / `author_key`）。其中 `author_key`（mem2.0，
 经验作者摘要的 HMAC 部署密钥，经验算子 params 使用）要求部署后固定不换、不随
@@ -650,7 +649,7 @@ API Key / Trusted 与既有角色闸门不变；所有 DEV 仍受 loopback 绑�
 - 认证根装配消费一个最终实例；需要多认证串联时，应注册组合 target，由该 target 通过
   `Producer.dep()` 引用多个具名实例，而不是让 YAML 隐式并行执行。
 - `EncryptedKVStore` 只负责 KV 存储边界接线，密码学实现归
-  `common/security/cryptography`。PR1-1 增加 EncryptedFSStore 与全后端静态加密装配开关，
+  `common/security/storage_sec/cryptography`。PR1-1 增加 EncryptedFSStore 与全后端静态加密装配开关，
   复用原有 provider/密钥协议；索引采用部署卷/后端保护，不改密文检索协议。详见 S06/S08
   与 [F04](../features/common/F04-security-interfaces-and-encryption.md)。公共 manager 解析必须验证插件的
   完整保护清单，装饰器依赖公开声明并经 Producer 选择；持久化位置由插件配置检查器声明，

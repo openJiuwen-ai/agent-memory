@@ -36,7 +36,7 @@ def test_sdk_team_sharing_isolation_edit_and_watchdog(tmp_path, monkeypatch):
     from jiuwen_memory.api.collective import Dimension, Member, bind_collective_context
     from jiuwen_memory.common.errors import ValidationError
     from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
-    from jiuwen_memory.common.security.types import Role
+    from jiuwen_memory.common.security.basic_sec.types import Role
     from jiuwen_memory.control.types import UpdateSelector
 
     def chat(_self, messages, **_kwargs):
@@ -362,7 +362,7 @@ def test_profile_and_project_facts_shared_across_modes(
 
     from jiuwen_memory.api.collective import Dimension, Member
     from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
-    from jiuwen_memory.common.security.types import Role
+    from jiuwen_memory.common.security.basic_sec.types import Role
     from jiuwen_memory.construction.extractor_impl.agent_llm_extractor import AgentLlmExtractor
 
     def collect_response(_llm, messages, **_kwargs):

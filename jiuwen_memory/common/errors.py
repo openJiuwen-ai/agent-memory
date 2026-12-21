@@ -74,7 +74,7 @@ class PermissionDeniedError(AgentMemoryError):
 
 class AuthenticationError(AgentMemoryError):
     """
-    凭据缺失、格式非法或校验不通过：认证能力（``jiuwen_memory/common/security/authentication/``）产出。
+    凭据缺失、格式非法或校验不通过：认证能力（``jiuwen_memory/common/security/basic_sec/authentication/``）产出。
 
     与 :class:`PermissionDeniedError` 的区别是「不知道你是谁」（401）对
     「知道你是谁但不许做」（403）——两者必须可分，否则 HTTP 层无法映射

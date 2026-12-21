@@ -11,7 +11,7 @@ from threading import RLock
 from jiuwen_memory.common.base import PluginType
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
-from jiuwen_memory.common.security.types import reveal_secret
+from jiuwen_memory.common.security.basic_sec.types import reveal_secret
 from jiuwen_memory.config.config_source import ConfigSource, ConfigSourceProducer
 from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
 from jiuwen_memory.config.context import AssemblyContext

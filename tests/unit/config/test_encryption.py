@@ -206,7 +206,7 @@ def test_public_assembly_rejects_unprotected_authorization_database(namespace, t
 
 
 def test_inline_key_store_checks_volume_declaration_before_opening(tmp_path):
-    from jiuwen_memory.common.security.authentication.key_store import KeyStoreProducer
+    from jiuwen_memory.common.security.basic_sec.authentication.key_store import KeyStoreProducer
 
     destination = tmp_path / "principals.db"
     ctx = AssemblyContext.from_dict(_config())
@@ -242,7 +242,7 @@ def test_automatic_wrapping_protects_injected_and_all_named_ports():
 def test_explicit_wrapper_and_public_raw_port_share_one_ciphertext_layer():
     Factory.reset_all()
     ctx = AssemblyContext.from_dict(_config())
-    from jiuwen_memory.common.security.cryptography import CryptographyProducer
+    from jiuwen_memory.common.security.storage_sec.cryptography import CryptographyProducer
 
     provider = CryptographyProducer.build_named("default", ctx)
     raw = InMemoryKVStore()
@@ -313,15 +313,14 @@ def test_entity_endpoint_alias_cannot_bypass_the_deployment_check():
 
 
 def test_public_raw_port_preserves_explicit_nondefault_key_provider():
-    from jiuwen_memory.common.security.cryptography.cryptography_impl.local_envelope import (
-        LocalEnvelopeCryptographyProvider,
-        LocalKeyProvider,
+    from jiuwen_memory.common.security.storage_sec.cryptography.cryptography_impl import (
+        local_envelope,
     )
 
     Factory.reset_all()
     ctx = AssemblyContext.from_dict(_config())
-    configured = LocalEnvelopeCryptographyProvider(
-        LocalKeyProvider(key_file="", key_env="", key_hex="33" * 32)
+    configured = local_envelope.LocalEnvelopeCryptographyProvider(
+        local_envelope.LocalKeyProvider(key_file="", key_env="", key_hex="33" * 32)
     )
     raw = InMemoryKVStore()
     explicit = EncryptedKVStore(raw, configured)
@@ -340,15 +339,18 @@ def test_nonshared_byte_ports_cannot_bypass_cache_protection(namespace):
 
 
 def test_conflicting_explicit_providers_on_one_raw_store_are_rejected():
-    from jiuwen_memory.common.security.cryptography.cryptography_impl.local_envelope import (
-        LocalEnvelopeCryptographyProvider,
-        LocalKeyProvider,
+    from jiuwen_memory.common.security.storage_sec.cryptography.cryptography_impl import (
+        local_envelope,
     )
 
     ctx = AssemblyContext.from_dict(_config())
     raw = InMemoryKVStore()
-    a = LocalEnvelopeCryptographyProvider(LocalKeyProvider(key_hex="11" * 32))
-    b = LocalEnvelopeCryptographyProvider(LocalKeyProvider(key_hex="22" * 32))
+    a = local_envelope.LocalEnvelopeCryptographyProvider(
+        local_envelope.LocalKeyProvider(key_hex="11" * 32)
+    )
+    b = local_envelope.LocalEnvelopeCryptographyProvider(
+        local_envelope.LocalKeyProvider(key_hex="22" * 32)
+    )
     with pytest.raises(ValidationError, match="different"):
         protect_ports(
             ComponentConfig({}, ctx),

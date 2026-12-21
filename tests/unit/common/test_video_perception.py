@@ -15,7 +15,7 @@ from jiuwen_memory.common.ingest_cancellation import (
 from jiuwen_memory.common.normalizer.normalizer_impl.video_normalizer import VideoNormalizer
 from jiuwen_memory.common.normalizer.normalizer_impl.video_perception import VideoPerceptionPool
 from jiuwen_memory.common.normalizer.normalizer_impl.video_pipeline import VideoPipelineConfig
-from jiuwen_memory.common.security.protection.local_media import LocalMediaImports
+from jiuwen_memory.common.security.write_sec.local_media import LocalMediaImports
 from jiuwen_memory.common.type_def import Modality, RawPayload, Scope
 
 pytestmark = pytest.mark.unit

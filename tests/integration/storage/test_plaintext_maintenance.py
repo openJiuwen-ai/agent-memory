@@ -474,21 +474,21 @@ def test_audit_failure_does_not_hide_commit_state(tmp_path, monkeypatch, fail_on
 def test_public_maintenance_rejects_invalid_dual_principal_identity(
     tmp_path, monkeypatch, operation, use_input
 ):
-    from jiuwen_memory.common.security.authentication.authentication_impl.dev_authenticator import (
-        DevAuthenticator,
+    from jiuwen_memory.common.security.basic_sec.authentication.authentication_impl import (
+        dev_authenticator,
     )
 
     actor = replace(ALICE, space="space", agent="agent-a")
     target = replace(actor, agent="agent-b")
     raw = seed(tmp_path, target)
     data = configuration(tmp_path)
-    authenticate = DevAuthenticator.authenticate
+    authenticate = dev_authenticator.DevAuthenticator.authenticate
 
     def bound_identity(self, credentials):
         # Even a plugin cannot introduce an invalid dual-principal actor at this boundary.
         return replace(authenticate(self, credentials), actor=actor)
 
-    monkeypatch.setattr(DevAuthenticator, "authenticate", bound_identity)
+    monkeypatch.setattr(dev_authenticator.DevAuthenticator, "authenticate", bound_identity)
     result = migrate_plaintext_memories(
         [raw] if use_input else None,
         config=data,
@@ -568,7 +568,7 @@ def test_maintenance_does_not_construct_business_runtime_and_closes_stores(tmp_p
 @pytest.fixture
 def maintenance_keys():
     from jiuwen_memory.common.bootstrap import register_plugins
-    from jiuwen_memory.common.security.authentication.key_store import KeyStoreProducer
+    from jiuwen_memory.common.security.basic_sec.authentication.key_store import KeyStoreProducer
 
     register_plugins()
     keys = KeyStoreProducer.build("memory", {}, AssemblyContext())
@@ -587,7 +587,7 @@ def maintenance_keys():
 def test_real_api_key_maintenance_enforces_role_scope(
     tmp_path, maintenance_keys, operation, role, expected
 ):
-    from jiuwen_memory.common.security.types import Role
+    from jiuwen_memory.common.security.basic_sec.types import Role
 
     token = "maintenance-root-test-key"
     if role != "root":
@@ -621,8 +621,8 @@ def test_real_api_key_maintenance_enforces_role_scope(
 
 
 def test_revoked_api_key_cannot_commit_after_authentication(tmp_path, maintenance_keys):
-    from jiuwen_memory.common.security.authentication.key_store import fingerprint
-    from jiuwen_memory.common.security.types import Role
+    from jiuwen_memory.common.security.basic_sec.authentication.key_store import fingerprint
+    from jiuwen_memory.common.security.basic_sec.types import Role
 
     token = maintenance_keys.issue(ALICE, Role.USER)
     data = configuration(tmp_path)
@@ -648,7 +648,7 @@ def test_revoked_api_key_cannot_commit_after_authentication(tmp_path, maintenanc
 
 
 def test_failed_maintenance_assembly_closes_new_stores_without_mutating(tmp_path, monkeypatch):
-    from jiuwen_memory.common.security.runtime import SecurityRuntime
+    from jiuwen_memory.common.security.basic_sec.runtime import SecurityRuntime
 
     raw = seed(tmp_path)
     closed = []

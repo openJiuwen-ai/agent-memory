@@ -68,7 +68,7 @@ api.batch_add(
 - **字段分工**：与实体抽取 `speaker`（具体人名，如“小李”）互补；与 `hierarchy_role`（记忆树层级）、`memory_role`（Schema `source_evidence` 标记）、`entity_vector_role`（实体向量类型）正交。
 - **安全与不传播不变量**：
   1. **禁止传播**：`MESSAGE_ROLE_KEY` 与历史兼容键 `"role"` 统一加入公开导出的 `NON_PROPAGATED_SYSTEM_METADATA_KEYS`，所有派生记忆（含实体属性、视频 CLM/ELM、建树父节点、巩固产物）与 Evolver 合并结果经 `inherited_system_metadata()` 或该集合自动剥离。
-  2. **信任与隐私边界**：`message_role` 仅是调用方声明的内容通道，不参与鉴权或替代 `actor`/`duty`；因取值开放，**不在** `jiuwen_memory/common/security/privacy/privacy_impl/regex.py` 豁免脱敏（正常角色名不触发 PII/密钥规则，避免逃逸通道），且 `TreeFact.message_role` 同步接入 `RegexPrivacy.prepare` 脱敏与 `_texts` 清单追踪（无角色 `TreeFact` 不增键，保持既有 `_digest` 字节等价）。
+  2. **信任与隐私边界**：`message_role` 仅是调用方声明的内容通道，不参与鉴权或替代 `actor`/`duty`；因取值开放，**不在** `jiuwen_memory/common/security/write_sec/redaction.py` 豁免脱敏（正常角色名不触发 PII/密钥规则，避免逃逸通道），且 `TreeFact.message_role` 同步接入 `RegexPrivacy.prepare` 脱敏与 `storage_sec/privacy/manifest.py` 的 `_texts` 清单追踪（无角色 `TreeFact` 不增键，保持既有 `_digest` 字节等价）。
 
 ### 3. 写入、更新与保序
 

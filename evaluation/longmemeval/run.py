@@ -40,7 +40,7 @@ from evaluation.longmemeval.runtime import Proxy, env_int, resolve_proxy
 from evaluation.longmemeval.types import RunOptions, RunScope
 from evaluation.shared.env import EVALUATION_DIR, load_evaluation_env
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.security.types import SECRET_PARAM_KEYS, SecretValue
+from jiuwen_memory.common.security.basic_sec.types import SECRET_PARAM_KEYS, SecretValue
 from jiuwen_memory.config.config import Config
 from jiuwen_memory.config.context import AssemblyContext, ComponentConfig
 from jiuwen_memory.config.defaults import default_config_dict

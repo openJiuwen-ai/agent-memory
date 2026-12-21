@@ -17,20 +17,20 @@ from jiuwen_memory.api.memory_api import MemoryAPI
 from jiuwen_memory.common.audit import AuditLogger
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.lock import LockProvider
-from jiuwen_memory.common.security.audit_integrity.base import (
-    AuditIntegrityProvider,
-    AuditVerificationLimits,
-)
-from jiuwen_memory.common.security.authentication.credential_registry import (
+from jiuwen_memory.common.security.basic_sec.authentication.credential_registry import (
     CredentialStatusRegistry,
 )
-from jiuwen_memory.common.security.authorization.base import Authorizer
-from jiuwen_memory.common.security.capabilities import (
+from jiuwen_memory.common.security.basic_sec.authorization.base import Authorizer
+from jiuwen_memory.common.security.basic_sec.capabilities import (
     credential_sources,
     needs_space_facts,
     validate_authorization_capabilities,
 )
-from jiuwen_memory.common.security.protection.workload_guard import WorkloadGuard
+from jiuwen_memory.common.security.basic_sec.protection.workload_guard import WorkloadGuard
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
+    AuditIntegrityProvider,
+    AuditVerificationLimits,
+)
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.construction.dreaming import LongTermSummaryOperator, MemoryConsolidationOperator
 from jiuwen_memory.construction.evolver_impl.user_profile_summary import UserProfileSummary

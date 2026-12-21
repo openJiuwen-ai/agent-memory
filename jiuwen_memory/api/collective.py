@@ -5,8 +5,8 @@ import json
 from collections.abc import Mapping
 
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
-from jiuwen_memory.common.security.request_context import new_request_context
-from jiuwen_memory.common.security.types import RequestSecurityContext, Surface
+from jiuwen_memory.common.security.basic_sec.request_context import new_request_context
+from jiuwen_memory.common.security.basic_sec.types import RequestSecurityContext, Surface
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.collective_members import Dimension, Member
 

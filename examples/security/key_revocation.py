@@ -12,8 +12,8 @@ from jiuwen_memory.api import (
     Scope,
     assemble_server_runtime,
 )
-from jiuwen_memory.common.security.authentication.key_store import fingerprint
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.authentication.key_store import fingerprint
+from jiuwen_memory.common.security.basic_sec.types import Role
 
 os.environ["AGENT_MEMORY_ROOT_API_KEY"] = secrets.token_urlsafe(32)
 config = kernel_config("api-key.yml")

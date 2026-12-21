@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
-from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL, author_match
+from jiuwen_memory.common.security.basic_sec.principal import AUTHOR_PRINCIPAL, author_match
 from jiuwen_memory.common.time_utils import as_utc
 from jiuwen_memory.common.type_def import (
     FanOutCandidate,

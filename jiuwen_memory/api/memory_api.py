@@ -9,7 +9,7 @@ delete/evolve/admin）委托 :class:`~control.engine.MemoryEngine`，管理面�
 （任务状态、血缘/审计）直达对应控制算子（:class:`~control.scheduler.Scheduler` /
 :class:`~control.governance.Governor`）——只做参数装配与鉴权，
 编排逻辑全部在 ``jiuwen_memory/control``。授权判定统一经
-:class:`~common.security.authorization.Authorizer`（唯一 PDP，含跨 scope 授权的
+:class:`~common.security.basic_sec.authorization.Authorizer`（唯一 PDP，含跨 scope 授权的
 GrantStore 真源；安全能力 F04 §Authorization）。
 调用层（SDK/CLI/MCP 等）只依赖本包即可触达全部对外能力，无需 import 内核其他包。
 """
@@ -22,12 +22,12 @@ from typing import Any
 
 from jiuwen_memory.api.human_view import PrimaryAuthentication
 from jiuwen_memory.common.errors import UnsupportedCapabilityError, ValidationError
-from jiuwen_memory.common.security.audit_integrity.base import (
+from jiuwen_memory.common.security.basic_sec.types import Grant, RequestSecurityContext
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
     DEFAULT_AUDIT_VERIFY_MAX_SAMPLES,
     DEFAULT_AUDIT_VERIFY_PAGE_SIZE,
     AuditVerificationResult,
 )
-from jiuwen_memory.common.security.types import Grant, RequestSecurityContext
 from jiuwen_memory.common.type_def import (
     AuditEvent,
     CandidateSource,
@@ -88,9 +88,9 @@ class MemoryAPI(ABC):
     数据/治理的方法都收 ``scope``（操作的目标范围 target）与 ``security``
     （本次请求的安全上下文）。本层从 ``security.auth.actor`` 取身份，先校验
     上下文可信性（来源证明、时效与需在线复核的凭据），再从真源构造
-    :class:`~common.security.types.ResourceDescriptor`、派生
-    :class:`~common.security.types.AuthorizationEnvironment` 并调用
-    :class:`~common.security.authorization.Authorizer`（唯一 PDP）。不通过即抛
+    :class:`~common.security.basic_sec.types.ResourceDescriptor`、派生
+    :class:`~common.security.basic_sec.types.AuthorizationEnvironment` 并调用
+    :class:`~common.security.basic_sec.authorization.Authorizer`（唯一 PDP）。不通过即抛
     :class:`~common.errors.PermissionDeniedError`（适用于下列所有方法，各方法不再
     重复说明）；通过后才委托 :class:`~control.engine.MemoryEngine`，且仅透传已鉴权
     的 target ``scope`` 与业务参数（调用方身份不下沉，下游信任 target）；同时在本层

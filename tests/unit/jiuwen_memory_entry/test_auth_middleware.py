@@ -26,21 +26,19 @@ from auth_middleware import authenticated, credentials_from_headers  # noqa: E40
 
 from jiuwen_memory.common.bootstrap import register_plugins  # noqa: E402
 from jiuwen_memory.common.errors import AuthenticationError, RateLimitedError  # noqa: E402
-from jiuwen_memory.common.security.authentication.authentication_impl.api_key_authenticator import (
-    ApiKeyAuthenticator,  # noqa: E402
+from jiuwen_memory.common.security.basic_sec.authentication.authentication_impl import (
+    api_key_authenticator,
+    dev_authenticator,
+    trusted_authenticator,
 )
-from jiuwen_memory.common.security.authentication.authentication_impl.dev_authenticator import (
-    DevAuthenticator,  # noqa: E402
+from jiuwen_memory.common.security.basic_sec.authentication.key_store import (
+    KeyStoreProducer,  # noqa: E402
 )
-from jiuwen_memory.common.security.authentication.authentication_impl.trusted_authenticator import (
-    TrustedAuthenticator,  # noqa: E402
-)
-from jiuwen_memory.common.security.authentication.key_store import KeyStoreProducer  # noqa: E402
-from jiuwen_memory.common.security.protection.protection_impl.semaphore_guard import (
+from jiuwen_memory.common.security.basic_sec.protection.protection_impl.semaphore_guard import (
     SemaphoreWorkloadGuard,  # noqa: E402
 )
-from jiuwen_memory.common.security.request_context import get_request_id  # noqa: E402
-from jiuwen_memory.common.security.types import (  # noqa: E402
+from jiuwen_memory.common.security.basic_sec.request_context import get_request_id  # noqa: E402
+from jiuwen_memory.common.security.basic_sec.types import (  # noqa: E402
     AuthContext,
     Credentials,
     RequestSecurityContext,
@@ -124,7 +122,7 @@ def test_surrounding_whitespace_is_stripped() -> None:
 
 def test_context_is_set_inside_and_cleared_outside() -> None:
     assert get_current() is None
-    with authenticated(DevAuthenticator(), Credentials()) as ctx:
+    with authenticated(dev_authenticator.DevAuthenticator(), Credentials()) as ctx:
         # ContextVar 挂 AuthContext（日志/trace 用），yield 的是 RequestSecurityContext
         assert get_current() is ctx.auth
         assert ctx.auth.role is Role.USER
@@ -134,14 +132,14 @@ def test_context_is_set_inside_and_cleared_outside() -> None:
 def test_context_is_cleared_when_body_raises() -> None:
     """with 体内抛异常同样要清理——否则一次 500 就污染整条线程。"""
     with pytest.raises(RuntimeError):
-        with authenticated(DevAuthenticator(), Credentials()):
+        with authenticated(dev_authenticator.DevAuthenticator(), Credentials()):
             raise RuntimeError("boom")
     assert get_current() is None
 
 
 def test_failed_authentication_leaves_no_context(key_store) -> None:
     """认证失败后必须仍是「无身份」，不能残留上一次的。"""
-    auth = ApiKeyAuthenticator(key_store=key_store, root_api_key="")
+    auth = api_key_authenticator.ApiKeyAuthenticator(key_store=key_store, root_api_key="")
     with pytest.raises(AuthenticationError):
         with authenticated(auth, Credentials(api_key="not-a-real-key")):
             pass  # pragma: no cover - authenticate 在进入 with 体之前就抛了
@@ -153,7 +151,7 @@ def test_consecutive_requests_do_not_inherit_identity(key_store, alice_key) -> N
 
     这是漏 reset 的真实后果，也是本中间件存在的主要理由。
     """
-    auth = ApiKeyAuthenticator(key_store=key_store, root_api_key="")
+    auth = api_key_authenticator.ApiKeyAuthenticator(key_store=key_store, root_api_key="")
 
     with authenticated(auth, Credentials(api_key=alice_key)) as ctx:
         assert ctx.actor == _ALICE
@@ -173,7 +171,7 @@ def test_normalized_headers_authenticate_under_trusted(key_store) -> None:
 
     单独测归一、单独测 TRUSTED 都会漏掉「两边约定不一致」这个真实故障。
     """
-    auth = TrustedAuthenticator(key_store=key_store, gateway_key="")
+    auth = trusted_authenticator.TrustedAuthenticator(key_store=key_store, gateway_key="")
     creds = credentials_from_headers(
         {"X-Org-ID": "acme", "X-Principal-Type": "User", "X-PRINCIPAL-ID": "alice"}
     )
@@ -185,7 +183,7 @@ def test_normalized_headers_authenticate_under_trusted(key_store) -> None:
 # -- 限流（§8.1） ------------------------------------------------------------- #
 
 
-class _CountingAuth(DevAuthenticator):
+class _CountingAuth(dev_authenticator.DevAuthenticator):
     """记下 authenticate 被调了几次——限流是否真的挡在认证之前，只能这样测。"""
 
     def __init__(self) -> None:
@@ -240,14 +238,14 @@ def test_rate_limit_runs_before_authentication() -> None:
 def test_rate_limited_is_not_an_authentication_error() -> None:
     """429 与 401 必须可分：一个该稍后重试，一个该换凭据。"""
     with pytest.raises(RateLimitedError) as exc:
-        with authenticated(DevAuthenticator(), _peer(), None, _Blocked()):
+        with authenticated(dev_authenticator.DevAuthenticator(), _peer(), None, _Blocked()):
             pass  # pragma: no cover
     assert not isinstance(exc.value, AuthenticationError)
 
 
 def test_rate_limited_leaves_no_context() -> None:
     with pytest.raises(RateLimitedError):
-        with authenticated(DevAuthenticator(), _peer(), None, _Blocked()):
+        with authenticated(dev_authenticator.DevAuthenticator(), _peer(), None, _Blocked()):
             pass  # pragma: no cover
     assert get_current() is None
 
@@ -262,7 +260,7 @@ def test_no_limiter_means_no_limiting() -> None:
 
 
 def test_passing_limiter_does_not_change_the_allowed_path() -> None:
-    with authenticated(DevAuthenticator(), _peer(), None, _Open()) as ctx:
+    with authenticated(dev_authenticator.DevAuthenticator(), _peer(), None, _Open()) as ctx:
         assert ctx.auth.role is Role.USER
     assert get_current() is None
 
@@ -278,7 +276,10 @@ def test_rate_limit_denial_is_audited_distinctly() -> None:
 
     with pytest.raises(RateLimitedError):
         with authenticated(
-            DevAuthenticator(), Credentials(peer_address="10.0.0.7"), _Recorder(), _Blocked()
+            dev_authenticator.DevAuthenticator(),
+            Credentials(peer_address="10.0.0.7"),
+            _Recorder(),
+            _Blocked(),
         ):
             pass  # pragma: no cover
 
@@ -300,7 +301,7 @@ def test_rate_limit_audit_carries_no_bucket_state() -> None:
 
     with pytest.raises(RateLimitedError):
         with authenticated(
-            DevAuthenticator(),
+            dev_authenticator.DevAuthenticator(),
             Credentials(api_key="secret-key", peer_address="10.0.0.7"),
             _Recorder(),
             _Blocked(),
@@ -322,7 +323,10 @@ def test_audit_backend_failure_does_not_mask_429() -> None:
 
     with pytest.raises(RateLimitedError):
         with authenticated(
-            DevAuthenticator(), Credentials(peer_address="10.0.0.7"), _Exploding(), _Blocked()
+            dev_authenticator.DevAuthenticator(),
+            Credentials(peer_address="10.0.0.7"),
+            _Exploding(),
+            _Blocked(),
         ):
             pass  # pragma: no cover
 
@@ -335,7 +339,7 @@ def test_audit_backend_failure_does_not_mask_401(key_store) -> None:
         def record(event):
             raise RuntimeError("audit backend down")
 
-    auth = ApiKeyAuthenticator(key_store=key_store, root_api_key="")
+    auth = api_key_authenticator.ApiKeyAuthenticator(key_store=key_store, root_api_key="")
     with pytest.raises(AuthenticationError):
         with authenticated(auth, Credentials(api_key="wrong"), _Exploding()):
             pass  # pragma: no cover
@@ -363,7 +367,7 @@ def test_workload_guard_release_on_auth_failure() -> None:
 
     # 用一个恒失败的 auth：走认证失败路径，验证 guard 在 finally 释放
     class _Fail:
-        mode = DevAuthenticator().mode
+        mode = dev_authenticator.DevAuthenticator().mode
 
         @staticmethod
         def authenticate(credentials):
@@ -393,7 +397,9 @@ def test_workload_guard_released_on_rate_limit_before_it() -> None:
     """IP 桶先挡住时 guard 不该 acquire（两层独立）。"""
     guard = SemaphoreWorkloadGuard(1)
     with pytest.raises(RateLimitedError):
-        with authenticated(DevAuthenticator(), _peer(), None, _Blocked(), workload_guard=guard):
+        with authenticated(
+            dev_authenticator.DevAuthenticator(), _peer(), None, _Blocked(), workload_guard=guard
+        ):
             pass  # pragma: no cover
     # guard 没被占
     assert guard.acquire() is True
@@ -436,7 +442,7 @@ def test_workload_guard_concurrency_is_actually_bounded() -> None:
     holders_ready = threading.Event()
 
     class _Blocking:
-        mode = DevAuthenticator().mode
+        mode = dev_authenticator.DevAuthenticator().mode
 
         @staticmethod
         def authenticate(credentials):
@@ -453,7 +459,7 @@ def test_workload_guard_concurrency_is_actually_bounded() -> None:
             gate.wait(timeout=3)
             with lock:
                 in_flight -= 1
-            return DevAuthenticator().authenticate(credentials)
+            return dev_authenticator.DevAuthenticator().authenticate(credentials)
 
     def fire(i, results):
         try:
@@ -636,13 +642,13 @@ def test_malformed_actor_form_denial_is_audited() -> None:
 
 def test_named_dev_actor_passes_the_boundary() -> None:
     """具名 DEV 主体本身是合法形态，正常通过校验。"""
-    with authenticated(DevAuthenticator(), Credentials()) as security:
+    with authenticated(dev_authenticator.DevAuthenticator(), Credentials()) as security:
         assert security.actor == Scope(org="local", user="developer")
 
 
 def test_controlled_request_id_is_shared_with_context_and_reset() -> None:
     with authenticated(
-        DevAuthenticator(), Credentials(), request_id="http-edge-request-id"
+        dev_authenticator.DevAuthenticator(), Credentials(), request_id="http-edge-request-id"
     ) as security:
         assert security.request_id == "http-edge-request-id"
         assert get_request_id() == "http-edge-request-id"
@@ -650,7 +656,9 @@ def test_controlled_request_id_is_shared_with_context_and_reset() -> None:
 
 
 def test_empty_controlled_request_id_falls_back_to_generated_id() -> None:
-    with authenticated(DevAuthenticator(), Credentials(), request_id="") as security:
+    with authenticated(
+        dev_authenticator.DevAuthenticator(), Credentials(), request_id=""
+    ) as security:
         assert security.request_id
         assert get_request_id() == security.request_id
     assert get_request_id() is None
@@ -665,7 +673,9 @@ def test_successful_authentication_is_audited(key_store, alice_key) -> None:
         def record(event):
             recorded.append(event)
 
-    auth = ApiKeyAuthenticator(key_store=key_store, root_api_key="", name="test")
+    auth = api_key_authenticator.ApiKeyAuthenticator(
+        key_store=key_store, root_api_key="", name="test"
+    )
     with authenticated(
         auth,
         Credentials(api_key=alice_key, peer_address="10.0.0.9"),
@@ -692,7 +702,9 @@ def test_successful_authentication_is_audited(key_store, alice_key) -> None:
 
 def test_no_audit_recorder_means_no_success_event(key_store, alice_key) -> None:
     """audit=None（进程内直连）时不落认证成功事件，行为与拒绝路径一致。"""
-    auth = ApiKeyAuthenticator(key_store=key_store, root_api_key="", name="test")
+    auth = api_key_authenticator.ApiKeyAuthenticator(
+        key_store=key_store, root_api_key="", name="test"
+    )
     with authenticated(auth, Credentials(api_key=alice_key)) as ctx:
         assert ctx.auth.actor.user == "alice"
 
@@ -709,7 +721,9 @@ def test_plain_audit_failure_on_success_does_not_block_request(key_store, alice_
         def record(event):
             raise RuntimeError("audit backend down")
 
-    auth = ApiKeyAuthenticator(key_store=key_store, root_api_key="", name="test")
+    auth = api_key_authenticator.ApiKeyAuthenticator(
+        key_store=key_store, root_api_key="", name="test"
+    )
     with authenticated(
         auth,
         Credentials(api_key=alice_key),

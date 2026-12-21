@@ -2,7 +2,8 @@
 
 与 ``sqlite`` / ``allow_all`` / ``routing`` 平级注册的 ``PermissionManager`` 实现。
 
-**本模块只做适配，不含判据。** 全部判据在 :mod:`common.security.space_decision`，是不
+**本模块只做适配，不含判据。**
+全部判据在 :mod:`common.security.basic_sec.authorization.space_decision`，是不
 访问存储的纯函数。本模块负责三件事：从权限上下文取出判定输入、查显式授权记录、把判定
 结论折算成 ``PermissionManager`` 契约要求的布尔值。判据与宿主分离使换宿主只改本模块，
 判据不动。
@@ -15,8 +16,7 @@
 
 from __future__ import annotations
 
-from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL
-from jiuwen_memory.common.security.space_decision import (
+from jiuwen_memory.common.security.basic_sec.authorization.space_decision import (
     ATTR_OWN_ACTIONS,
     ATTR_PRINCIPAL_PATH,
     ATTR_SPACE_AXIS,
@@ -25,15 +25,16 @@ from jiuwen_memory.common.security.space_decision import (
     axes_for,
     resolve_space_action,
 )
-from jiuwen_memory.common.security.space_decision import (
+from jiuwen_memory.common.security.basic_sec.authorization.space_decision import (
     decide as decide_axis,
 )
-from jiuwen_memory.common.security.space_roles import (
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
     ENTRY_RULES,
     EntryRule,
     SpaceAction,
     SpaceAxis,
 )
+from jiuwen_memory.common.security.basic_sec.principal import AUTHOR_PRINCIPAL
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.config.encryption import AtRestLocation
 from jiuwen_memory.control.permission import PermissionProducer

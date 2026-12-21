@@ -13,7 +13,7 @@ from jiuwen_memory.api import (
     assemble_runtime,
 )
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.config import Config
 from jiuwen_memory.control.types import SpaceSpec
 from jiuwen_memory.retrieval import Retriever

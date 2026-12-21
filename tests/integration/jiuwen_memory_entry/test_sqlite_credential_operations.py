@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from jiuwen_memory.api._credential_maintenance import _ports
-from jiuwen_memory.common.security.audit_integrity.base import AuditIntegrityStatus
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import AuditIntegrityStatus
 
 pytestmark = [
     pytest.mark.integration,
@@ -361,7 +361,7 @@ def test_rejects_corrupt_chain_missing_key_and_wrong_audit_mode(tmp_path):
 
 
 def test_scoped_enumeration_lease_restart_and_wal_permissions(tmp_path):
-    from jiuwen_memory.common.security._private_sqlite import credential_lease
+    from jiuwen_memory.common.security.basic_sec._private_sqlite import credential_lease
 
     path, _ = config(tmp_path, chain=False)
     db = tmp_path / "audit.db"
@@ -401,7 +401,7 @@ def test_scoped_enumeration_lease_restart_and_wal_permissions(tmp_path):
 
 
 def test_encrypted_volume_configuration_and_delegation_ceiling(tmp_path):
-    from jiuwen_memory.common.security.authentication.key_store import fingerprint
+    from jiuwen_memory.common.security.basic_sec.authentication.key_store import fingerprint
 
     path, memory = config(tmp_path, chain=True)
     memory["globals"] = {

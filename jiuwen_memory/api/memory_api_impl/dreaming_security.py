@@ -7,8 +7,8 @@ import json
 from datetime import datetime
 
 from jiuwen_memory.common.errors import AuthenticationError, PermissionDeniedError
-from jiuwen_memory.common.security.request_context import new_request_context
-from jiuwen_memory.common.security.types import (
+from jiuwen_memory.common.security.basic_sec.request_context import new_request_context
+from jiuwen_memory.common.security.basic_sec.types import (
     AuthContext,
     RequestSecurityContext,
     Role,

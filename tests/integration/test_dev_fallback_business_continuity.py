@@ -29,10 +29,10 @@ from jiuwen_memory.common.errors import (  # noqa: E402
     ValidationError,
 )
 from jiuwen_memory.common.security import internal_context  # noqa: E402
-from jiuwen_memory.common.security.authorization.authorization_impl.allow_all_authorizer import (  # noqa: E402
-    AllowAllAuthorizer,
+from jiuwen_memory.common.security.basic_sec.authorization.authorization_impl import (  # noqa: E402
+    allow_all_authorizer,
 )
-from jiuwen_memory.common.security.types import Credentials, Role  # noqa: E402
+from jiuwen_memory.common.security.basic_sec.types import Credentials, Role  # noqa: E402
 from jiuwen_memory.common.type_def.scope import Scope  # noqa: E402
 from jiuwen_memory.control.permission_impl.allow_all_permission_manager import (  # noqa: E402
     AllowAllPermissionManager,
@@ -56,11 +56,11 @@ def _dispatch(srv, verb, payload, *, security):
 
 def _dev_context():
     """返回一个可用的 :class:`DevAuthenticator`（导入即触发注册，幂等）。"""
-    from jiuwen_memory.common.security.authentication.authentication_impl.dev_authenticator import (
-        DevAuthenticator,
+    from jiuwen_memory.common.security.basic_sec.authentication.authentication_impl import (
+        dev_authenticator,
     )
 
-    return DevAuthenticator(role=Role.ROOT)
+    return dev_authenticator.DevAuthenticator(role=Role.ROOT)
 
 
 def _dev_config():
@@ -158,7 +158,7 @@ def test_api_key_cross_principal_still_403() -> None:
     from auth_middleware import authenticated
     from profiles import OFFLINE, load_config
 
-    from jiuwen_memory.common.security.authentication.key_store import fingerprint
+    from jiuwen_memory.common.security.basic_sec.authentication.key_store import fingerprint
 
     api_key_cfg = {
         "memory_api": {
@@ -238,7 +238,9 @@ def test_dev_default_has_no_allow_all_bypass(dev_srv) -> None:
     名（安全能力 F04 §授权不变量 8）。
     """
     assert not isinstance(dev_srv.api._perm, AllowAllPermissionManager)
-    assert not isinstance(dev_srv.security_runtime.authorizer, AllowAllAuthorizer)
+    assert not isinstance(
+        dev_srv.security_runtime.authorizer, allow_all_authorizer.AllowAllAuthorizer
+    )
     assert dev_srv.security_runtime.authorizer.is_test_only() is False
 
 

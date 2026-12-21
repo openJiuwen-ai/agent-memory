@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from jiuwen_memory.common.errors import BackendError, ConflictError, NotFoundError, ValidationError
-from jiuwen_memory.common.security.capabilities import CloseableSecurityCapability
+from jiuwen_memory.common.security.basic_sec.capabilities import CloseableSecurityCapability
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.kv import KvProducer, KVStore
 from jiuwen_memory.storage.privacy import (

@@ -22,17 +22,17 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.authorization.authorization_impl.standard_authorizer import (
-    StandardAuthorizer,
+from jiuwen_memory.common.security.basic_sec.authorization.authorization_impl import (
+    standard_authorizer,
 )
-from jiuwen_memory.common.security.authorization.base import AuthorizationProducer
-from jiuwen_memory.common.security.authorization.store import (
+from jiuwen_memory.common.security.basic_sec.authorization.base import AuthorizationProducer
+from jiuwen_memory.common.security.basic_sec.authorization.store import (
     DelegationStoreProducer,
     GrantStore,
     GrantStoreProducer,
 )
-from jiuwen_memory.common.security.runtime import SecurityRuntimeProducer
-from jiuwen_memory.common.security.types import Action, Grant
+from jiuwen_memory.common.security.basic_sec.runtime import SecurityRuntimeProducer
+from jiuwen_memory.common.security.basic_sec.types import Action, Grant
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.config.context import AssemblyContext
 from tests.support.public_managed_store import PublicManagedStore
@@ -46,7 +46,7 @@ class FailingStore(PublicManagedStore):
         raise BackendError("injected grant creation failure")
 
 
-class MultiStoreAuthorizer(StandardAuthorizer):
+class MultiStoreAuthorizer(standard_authorizer.StandardAuthorizer):
     def __init__(self, first, second, delegations):
         super().__init__(first, delegations)
         self.second = second
@@ -357,22 +357,21 @@ def test_cancelled_grant_does_not_allow_the_recipient_to_read(monkeypatch):
 
 @pytest.fixture(name="tracked_sqlite_stores")
 def _tracked_sqlite_stores():
-    from jiuwen_memory.common.security.authorization.authorization_impl.sqlite_stores import (
-        SQLiteDelegationStore,
-        SQLiteGrantStore,
+    from jiuwen_memory.common.security.basic_sec.authorization.authorization_impl import (
+        sqlite_stores,
     )
 
     created = []
 
     @GrantStoreProducer.register("contract_tracked_sqlite_grant")
     def build_grant(config):
-        store = SQLiteGrantStore(":memory:")
+        store = sqlite_stores.SQLiteGrantStore(":memory:")
         created.append(store)
         return store
 
     @DelegationStoreProducer.register("contract_tracked_sqlite_delegation")
     def build_delegation(config):
-        store = SQLiteDelegationStore(":memory:")
+        store = sqlite_stores.SQLiteDelegationStore(":memory:")
         created.append(store)
         return store
 

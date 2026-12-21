@@ -405,7 +405,7 @@ def test_trusted_http_prefetch_reads_bound_team_summary(tmp_path, built_componen
     from http.server import ThreadingHTTPServer
 
     from jiuwen_memory.api.collective import COLLECTIVE_MANAGER_ID, Dimension, Member
-    from jiuwen_memory.common.security.types import AuthContext, Role
+    from jiuwen_memory.common.security.basic_sec.types import AuthContext, Role
     from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
     from jiuwen_memory.construction.evolver_impl.long_term_memory_summary import (
         LongTermMemorySummary,
@@ -2100,7 +2100,7 @@ def test_personal_dreaming_replays_owned_private_collective_records(
     from datetime import UTC, datetime
 
     from jiuwen_memory.api import EvolveMode, assemble_runtime
-    from jiuwen_memory.common.security.types import AuthContext, Role
+    from jiuwen_memory.common.security.basic_sec.types import AuthContext, Role
     from jiuwen_memory.common.type_def import LifecycleState, MemoryTier, MemoryUnit, Segment
     from jiuwen_memory.control.engine import MemoryEngine
     from jiuwen_memory.storage.markdown_impl._md_path import collective_landing_metadata
@@ -2166,7 +2166,7 @@ def test_memory_consolidation_uses_only_bound_collective_memory(
         bind_collective_context,
     )
     from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
-    from jiuwen_memory.common.security.types import AuthContext, Role
+    from jiuwen_memory.common.security.basic_sec.types import AuthContext, Role
     from jiuwen_memory.common.type_def import LifecycleState, MemoryTier, MemoryUnit, Segment
     from jiuwen_memory.control.engine import MemoryEngine
     from jiuwen_memory.storage.markdown_impl._md_path import (

@@ -11,7 +11,7 @@ import pytest
 
 from jiuwen_memory.common.base import PluginType
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
-from jiuwen_memory.common.security.authentication.key_store import fingerprint
+from jiuwen_memory.common.security.basic_sec.authentication.key_store import fingerprint
 
 _SOURCE_PATTERN = re.compile(r"\[ID: ([^\]]+)\]\n(.*?)(?=\n\[ID: |\Z)", re.DOTALL)
 

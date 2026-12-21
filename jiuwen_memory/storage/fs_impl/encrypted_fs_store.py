@@ -9,8 +9,11 @@ from typing import BinaryIO
 
 from jiuwen_memory.common.errors import BackendError, ValidationError
 from jiuwen_memory.common.plaintext import require_ciphertext
-from jiuwen_memory.common.security.cryptography import CryptographyProducer, CryptographyProvider
-from jiuwen_memory.common.security.types import CryptoContext
+from jiuwen_memory.common.security.basic_sec.types import CryptoContext
+from jiuwen_memory.common.security.storage_sec.cryptography import (
+    CryptographyProducer,
+    CryptographyProvider,
+)
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.fs import FsProducer, FSStore

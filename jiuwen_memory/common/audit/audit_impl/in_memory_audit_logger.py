@@ -2,7 +2,7 @@
 """最小实现：:class:`~jiuwen_memory.common.audit.base.AuditLogger` 的纯内存审计后端。
 
 把所有审计事件留在内存里，供控制层治理 audit 按条件过滤查询。同时实现
-:class:`~jiuwen_memory.common.security.audit_integrity.chain_store.ChainedAuditStore`：
+:class:`~jiuwen_memory.common.security.storage_sec.audit_integrity.chain_store.ChainedAuditStore`：
 完整性模式下经 ``append`` 写入带 proof 的链式记录，``query`` 自动从链读取（脱去 proof）。
 
 **两种模式不混用**（计划 §4.1）：完整性模式经 ``append``（链），普通模式经 ``record``
@@ -17,11 +17,14 @@ from bisect import bisect_right
 from datetime import UTC, datetime
 
 from jiuwen_memory.common.audit.base import AuditLogger, AuditProducer
-from jiuwen_memory.common.security.audit_integrity.audit_integrity_impl.chained_hmac import (
-    CANONICAL_FORMAT_VERSION,
+from jiuwen_memory.common.security.storage_sec.audit_integrity.audit_integrity_impl import (
+    chained_hmac,
 )
-from jiuwen_memory.common.security.audit_integrity.base import AuditSchemaError, ChainConflictError
-from jiuwen_memory.common.security.audit_integrity.chain_store import (
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
+    AuditSchemaError,
+    ChainConflictError,
+)
+from jiuwen_memory.common.security.storage_sec.audit_integrity.chain_store import (
     GENESIS_DIGEST,
     ChainedAuditStore,
     ChainedRecord,
@@ -54,7 +57,7 @@ class InMemoryAuditLogger(AuditLogger, ChainedAuditStore):
             digest=GENESIS_DIGEST,
             key_id="",
             key_epoch=0,
-            format_version=CANONICAL_FORMAT_VERSION,
+            format_version=chained_hmac.CANONICAL_FORMAT_VERSION,
         )
         self._chain_lock = threading.Lock()
 
@@ -166,7 +169,7 @@ class InMemoryAuditLogger(AuditLogger, ChainedAuditStore):
                 raise AuditSchemaError("in-memory genesis head digest != GENESIS_DIGEST")
             if head.key_id != "" or head.key_epoch != 0:
                 raise AuditSchemaError("in-memory genesis head must carry an empty key ref")
-            if head.format_version != CANONICAL_FORMAT_VERSION:
+            if head.format_version != chained_hmac.CANONICAL_FORMAT_VERSION:
                 raise AuditSchemaError(
                     f"in-memory chain head format_version {head.format_version} unsupported"
                 )
@@ -180,7 +183,7 @@ class InMemoryAuditLogger(AuditLogger, ChainedAuditStore):
             raise AuditSchemaError("in-memory chain head digest != last record proof digest")
         if head.key_id != proof.key_id or head.key_epoch != proof.key_epoch:
             raise AuditSchemaError("in-memory chain head key ref != last record proof key ref")
-        if head.format_version != CANONICAL_FORMAT_VERSION:
+        if head.format_version != chained_hmac.CANONICAL_FORMAT_VERSION:
             raise AuditSchemaError(
                 f"in-memory chain head format_version {head.format_version} unsupported"
             )

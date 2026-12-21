@@ -48,22 +48,19 @@ from jiuwen_memory.common.experience import UtilityStore
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.lock import LockProducer
 from jiuwen_memory.common.log import get_logger, setup_logging
-from jiuwen_memory.common.security._assembly_lifecycle import _assembly_lifecycle
-from jiuwen_memory.common.security._private_sqlite import credential_lease, sqlite_open_mode
-from jiuwen_memory.common.security.audit_integrity.base import (
-    DEFAULT_AUDIT_VERIFY_MAX_SAMPLES,
-    DEFAULT_AUDIT_VERIFY_PAGE_SIZE,
-    AuditVerificationLimits,
+from jiuwen_memory.common.security.basic_sec._assembly_lifecycle import _assembly_lifecycle
+from jiuwen_memory.common.security.basic_sec._private_sqlite import (
+    credential_lease,
+    sqlite_open_mode,
 )
-from jiuwen_memory.common.security.audit_integrity.chain_store import ChainedAuditStore
-from jiuwen_memory.common.security.authentication.credential_registry import (
+from jiuwen_memory.common.security.basic_sec.authentication.credential_registry import (
     CredentialStatusRegistry,
 )
-from jiuwen_memory.common.security.authorization.base import (
+from jiuwen_memory.common.security.basic_sec.authorization.base import (
     AuthorizationProducer,
     Authorizer,
 )
-from jiuwen_memory.common.security.capabilities import (
+from jiuwen_memory.common.security.basic_sec.capabilities import (
     CloseableSecurityCapability,
     SecurityLifecycleCapability,
     SecurityResourceOwner,
@@ -71,19 +68,25 @@ from jiuwen_memory.common.security.capabilities import (
     share_security_lifecycle,
     validate_authorization_capabilities,
 )
-from jiuwen_memory.common.security.protection.workload_guard import (
+from jiuwen_memory.common.security.basic_sec.protection.workload_guard import (
     WorkloadGuard,
     WorkloadGuardProducer,
 )
-from jiuwen_memory.common.security.request_context import new_request_context
-from jiuwen_memory.common.security.runtime import SecurityRuntime
-from jiuwen_memory.common.security.types import (
+from jiuwen_memory.common.security.basic_sec.request_context import new_request_context
+from jiuwen_memory.common.security.basic_sec.runtime import SecurityRuntime
+from jiuwen_memory.common.security.basic_sec.types import (
     Action,
     Credentials,
     RequestSecurityContext,
     Surface,
     reveal_secret,
 )
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
+    DEFAULT_AUDIT_VERIFY_MAX_SAMPLES,
+    DEFAULT_AUDIT_VERIFY_PAGE_SIZE,
+    AuditVerificationLimits,
+)
+from jiuwen_memory.common.security.storage_sec.audit_integrity.chain_store import ChainedAuditStore
 from jiuwen_memory.common.trace import TraceCollector, configure_default
 from jiuwen_memory.common.trace.runtime import TraceRuntime, bind_trace, build_trace_runtime
 from jiuwen_memory.common.type_def import MD_FILENAME_KEY, LifecycleState, Modality, Scope
@@ -1138,9 +1141,11 @@ def _assemble_kernel(
     else:
         setup_logging(root, log_handler=log_handler)
 
-    from jiuwen_memory.common.security.human_authentication.base import HumanAuthenticatorProducer
-    from jiuwen_memory.common.security.privacy.base import optional_privacy
-    from jiuwen_memory.common.security.protection.rate_limit import RateLimitProducer
+    from jiuwen_memory.common.security.basic_sec.privacy.base import optional_privacy
+    from jiuwen_memory.common.security.basic_sec.protection.rate_limit import RateLimitProducer
+    from jiuwen_memory.common.security.read_sec.human_authentication.base import (
+        HumanAuthenticatorProducer,
+    )
 
     privacy = optional_privacy(root)
     human_specs = ctx.namespaces.get("human_authenticator", {})

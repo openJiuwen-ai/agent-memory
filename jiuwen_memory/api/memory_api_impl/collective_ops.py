@@ -17,21 +17,24 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.security.authorization.collective_read import (
-    COLLECTIVE_MEMBER_LIMIT,
-    diary_coordinates,
-    diary_visibility,
+from jiuwen_memory.common.security.basic_sec.authorization.scope_rules import (
+    PrincipalPath,
+    scope_covers,
 )
-from jiuwen_memory.common.security.authorization.scope_rules import PrincipalPath, scope_covers
-from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL, author_match
-from jiuwen_memory.common.security.request_context import reset_request_id, set_request_id
-from jiuwen_memory.common.security.space_decision import ATTR_PRINCIPAL_PATH
-from jiuwen_memory.common.security.types import (
+from jiuwen_memory.common.security.basic_sec.authorization.space_decision import ATTR_PRINCIPAL_PATH
+from jiuwen_memory.common.security.basic_sec.principal import AUTHOR_PRINCIPAL, author_match
+from jiuwen_memory.common.security.basic_sec.request_context import reset_request_id, set_request_id
+from jiuwen_memory.common.security.basic_sec.types import (
     Action,
     AuthorizationEnvironment,
     RequestSecurityContext,
     ResourceDescriptor,
     Role,
+)
+from jiuwen_memory.common.security.read_sec.collective_read import (
+    COLLECTIVE_MEMBER_LIMIT,
+    diary_coordinates,
+    diary_visibility,
 )
 from jiuwen_memory.common.type_def import (
     MD_TITLE_KEY,

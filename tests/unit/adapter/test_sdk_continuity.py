@@ -19,7 +19,7 @@ from jiuwen_memory.api import (
     ValidationError,
 )
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import (
     AgentMemoryMemoryProvider,
     _HttpClient,

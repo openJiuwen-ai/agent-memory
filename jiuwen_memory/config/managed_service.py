@@ -18,7 +18,7 @@ from jiuwen_memory.common._support import (
 )
 from jiuwen_memory.common.errors import ConflictError, ValidationError
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.security.types import SecretValue, reveal_secret
+from jiuwen_memory.common.security.basic_sec.types import SecretValue, reveal_secret
 from jiuwen_memory.config.binding import resolve_connection_url
 from jiuwen_memory.config.context import ComponentConfig
 from jiuwen_memory.config.managed_fields import apply_assembly_overrides

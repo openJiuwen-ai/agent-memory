@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from jiuwen_memory.common.security.privacy.privacy_impl.regex import RegexPrivacy
+from jiuwen_memory.common.security.basic_sec.privacy.privacy_impl.regex import RegexPrivacy
 from jiuwen_memory.common.type_def import MemoryUnit, Scope, Segment
 
 pytestmark = pytest.mark.unit

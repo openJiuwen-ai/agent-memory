@@ -531,7 +531,7 @@ SQLite 资源标识按实际打开路径规范化，字面
 | 参数 | 语义 |
 |------|------|
 | `raw_kv_store` | 必填，指向被装饰的 raw KVStore 具名实例或内联配置；不得指向当前 encrypted 实例自身 |
-| `cryptography` | 必填，指向 `common.security.cryptography.CryptographyProvider` 具名实例或内联配置 |
+| `cryptography` | 必填，指向 `common.security.storage_sec.cryptography.CryptographyProvider` 具名实例或内联配置 |
 
 AAD 版本当前为 `1`，绑定 `scope(org/space/user/agent/session)`、KV `key` 与 `purpose`。`purpose` 由 key 前缀推导：`/memory/` 为 `memory_unit`，`/messages/` 与 `/trajectories/` 为 `raw_message`（轨迹记录与对话原文同为「对话原文」性质，含用户消息明文），其他为 `kv_value`。
 

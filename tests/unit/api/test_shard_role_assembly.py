@@ -12,7 +12,7 @@ from jiuwen_memory.api import (
 )
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.common.type_def import MemoryTier, Scope
 from jiuwen_memory.config import Config
 from jiuwen_memory.control.types import MemoryPatch, SpaceSpec, UpdateMode

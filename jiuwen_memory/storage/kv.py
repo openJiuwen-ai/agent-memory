@@ -100,7 +100,7 @@ class KvProducer(Factory):
         store = super().build(target, params, ctx, name=name)
         if _PRIVATE_BUILD.get():
             return store
-        from jiuwen_memory.common.security.privacy.base import optional_privacy
+        from jiuwen_memory.common.security.basic_sec.privacy.base import optional_privacy
         from jiuwen_memory.config.context import ComponentConfig
         from jiuwen_memory.storage._privacy_kv import PrivacyKVStore
 

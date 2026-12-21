@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import replace
 
 from jiuwen_memory.common.errors import BackendError
-from jiuwen_memory.common.security.authorization.store import GrantStore
+from jiuwen_memory.common.security.basic_sec.authorization.store import GrantStore
 
 
 class PublicManagedStore(GrantStore):

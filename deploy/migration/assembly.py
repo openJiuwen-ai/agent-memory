@@ -11,18 +11,22 @@ from jiuwen_memory.common.bootstrap import register_plugins
 from jiuwen_memory.common.errors import AuthenticationError, RateLimitedError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import setup_logging
-from jiuwen_memory.common.security._assembly_lifecycle import _assembly_lifecycle
-from jiuwen_memory.common.security.authentication.credential_registry import (
+from jiuwen_memory.common.security.basic_sec._assembly_lifecycle import _assembly_lifecycle
+from jiuwen_memory.common.security.basic_sec.authentication.credential_registry import (
     CredentialStatusRegistry,
 )
-from jiuwen_memory.common.security.capabilities import (
+from jiuwen_memory.common.security.basic_sec.capabilities import (
     SecurityLifecycleCapability,
     SecurityResourceOwner,
     credential_sources,
 )
-from jiuwen_memory.common.security.request_context import new_request_context
-from jiuwen_memory.common.security.runtime import SecurityRuntime, SecurityRuntimeProducer
-from jiuwen_memory.common.security.types import Credentials, RequestSecurityContext, Surface
+from jiuwen_memory.common.security.basic_sec.request_context import new_request_context
+from jiuwen_memory.common.security.basic_sec.runtime import SecurityRuntime, SecurityRuntimeProducer
+from jiuwen_memory.common.security.basic_sec.types import (
+    Credentials,
+    RequestSecurityContext,
+    Surface,
+)
 from jiuwen_memory.config import Config
 from jiuwen_memory.config.config_source import ConfigSource, ConfigSourceProducer
 from jiuwen_memory.config.config_source_impl import register_config_sources

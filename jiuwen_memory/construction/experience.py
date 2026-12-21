@@ -776,7 +776,7 @@ def desensitization_hit(content: str, identifiers: list[str]) -> bool:
 # ====================================================================== #
 # 轨迹记录、判定记录的键与效用事件的事件标识都以作者摘要区分作者，键中不出现
 # 作者本身。密钥是装配参数 ``experience_author_key``（登记在
-# ``security/types.py`` 的 ``SECRET_PARAM_KEYS``，可经 ``${VAR}`` 从环境变量注入），
+# ``security/basic_sec/types.py`` 的 ``SECRET_PARAM_KEYS``，可经 ``${VAR}`` 从环境变量注入），
 # 未配置时经验 profile 装配失败。
 #
 # 密钥不随加密密钥轮换、部署后固定不换：跨用户复现计数与来源轨迹的定位都以

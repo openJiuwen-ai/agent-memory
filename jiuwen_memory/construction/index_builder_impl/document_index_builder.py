@@ -40,7 +40,7 @@ from __future__ import annotations
 
 from jiuwen_memory.common.errors import UnsupportedStorageCapabilityError, ValidationError
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.security.privacy.base import privacy_enabled
+from jiuwen_memory.common.security.basic_sec.privacy.base import privacy_enabled
 from jiuwen_memory.common.type_def import MemoryUnit
 from jiuwen_memory.construction.base import OperatorType
 from jiuwen_memory.construction.index_builder import IndexBuilder, IndexBuilderProducer

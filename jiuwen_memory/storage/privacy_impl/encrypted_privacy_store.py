@@ -7,8 +7,11 @@ import json
 from dataclasses import replace
 
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.security.cryptography import CryptographyProducer, CryptographyProvider
-from jiuwen_memory.common.security.types import CryptoContext
+from jiuwen_memory.common.security.basic_sec.types import CryptoContext
+from jiuwen_memory.common.security.storage_sec.cryptography import (
+    CryptographyProducer,
+    CryptographyProvider,
+)
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.privacy import (
     FragmentReference,

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from jiuwen_memory.api import Credentials, Scope
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory_entry.core.config_loader import load_layer
 from jiuwen_memory_entry.core.profiles import load_config
 from jiuwen_memory_entry.http_server.__main__ import HttpServer

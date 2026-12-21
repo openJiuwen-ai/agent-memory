@@ -20,7 +20,7 @@ from jiuwen_memory.api import (
     internal_context,
     new_request_context,
 )
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.common.type_def.continuity import MemoryRef
 from jiuwen_memory.config import Config
 from jiuwen_memory.control import SpaceSpec

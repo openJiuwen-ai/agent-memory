@@ -32,7 +32,7 @@ class IngestorProducer(Factory):
     @classmethod
     def build(cls, target, params, ctx, *, name=""):
         ingestor = super().build(target, params, ctx, name=name)
-        from jiuwen_memory.common.security.privacy.base import optional_privacy
+        from jiuwen_memory.common.security.basic_sec.privacy.base import optional_privacy
         from jiuwen_memory.config.context import ComponentConfig
         from jiuwen_memory.config.document_flag import should_write_document
         from jiuwen_memory.ingest.privacy_ingestor import PrivacyIngestor

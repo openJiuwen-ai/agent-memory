@@ -7,7 +7,7 @@ import secrets
 from _support import logger, post, running
 
 from jiuwen_memory.api import Credentials, Scope
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 
 with running("dev.yml") as (_, base):
     post(

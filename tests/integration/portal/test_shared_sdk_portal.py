@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 from jiuwen_memory.api import PermissionDeniedError, Scope, ValidationError, internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import AgentMemoryMemoryProvider
 from jiuwen_memory_entry.portal import hosting
 from jiuwen_memory_entry.portal.hosting import start_portal

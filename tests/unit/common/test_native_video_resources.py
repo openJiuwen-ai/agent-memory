@@ -15,7 +15,7 @@ from unittest.mock import Mock
 import pytest
 
 from jiuwen_memory.api import ConflictError, PermissionDeniedError, Scope, ValidationError
-from jiuwen_memory.common.security.protection.local_media import LocalMediaImports
+from jiuwen_memory.common.security.write_sec.local_media import LocalMediaImports
 from jiuwen_memory.control.video_archive_impl.library import VideoLibrary
 from jiuwen_memory.control.video_archive_impl.native import prepare_archive_settings
 

@@ -1245,11 +1245,8 @@ def test_tree_fact_message_role_privacy_protection_and_sanitization():
     import threading
     from contextlib import nullcontext
 
-    from jiuwen_memory.common.security.privacy.privacy_impl.regex import (
-        RegexPrivacy,
-        _digest,
-        _texts,
-    )
+    from jiuwen_memory.common.security.basic_sec.privacy.privacy_impl.regex import RegexPrivacy
+    from jiuwen_memory.common.security.storage_sec.privacy.manifest import _digest, _texts
     from jiuwen_memory.common.type_def.memory import TreeFact, TreeMemoryData
     from jiuwen_memory.construction.hierarchy_composer_impl.parent_enrichment import (
         _format_fact_for_summary,

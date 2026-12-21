@@ -20,12 +20,14 @@ from jiuwen_memory.common.errors import (
     UnsupportedCapabilityError,
     ValidationError,
 )
-from jiuwen_memory.common.security.authentication.credential_registry import (
+from jiuwen_memory.common.security.basic_sec.authentication.credential_registry import (
     CredentialStatusRegistry,
 )
-from jiuwen_memory.common.security.authorization.scope_rules import migration_scope_allowed
-from jiuwen_memory.common.security.capabilities import credential_sources
-from jiuwen_memory.common.security.types import (
+from jiuwen_memory.common.security.basic_sec.authorization.scope_rules import (
+    migration_scope_allowed,
+)
+from jiuwen_memory.common.security.basic_sec.capabilities import credential_sources
+from jiuwen_memory.common.security.basic_sec.types import (
     Action,
     AuthorizationEnvironment,
     Credentials,

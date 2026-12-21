@@ -7,7 +7,7 @@ import httpx
 import openai
 
 from jiuwen_memory.api import MemoryAPI, Scope, SpaceSpec, internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from tests.support.scoped_authenticator import ScopedAuthenticator
 
 # API/CLI 同名；MCP 加 memory_ 前缀。根审计资源要求 ROOT，ADMIN 并不足够。

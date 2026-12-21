@@ -2,7 +2,7 @@
 """SQLite-backed audit logger.
 
 同时实现 :class:`~jiuwen_memory.common.audit.base.AuditLogger`（普通记录/查询）与
-:class:`~jiuwen_memory.common.security.audit_integrity.chain_store.ChainedAuditStore`
+:class:`~jiuwen_memory.common.security.storage_sec.audit_integrity.chain_store.ChainedAuditStore`
 （链式完整性）。完整性 schema 在首次以链式 capability 使用时建立
 （``_ensure_integrity_schema``），严格区分空库 / 旧无签名库 / 合法现库 / 损坏库
 （计划 §7.2）。
@@ -25,16 +25,19 @@ from threading import RLock
 from typing import NamedTuple
 
 from jiuwen_memory.common.audit.base import AuditLogger, AuditProducer
-from jiuwen_memory.common.security._private_sqlite import open_private_sqlite, sqlite_open_mode
-from jiuwen_memory.common.security.audit_integrity.audit_integrity_impl.chained_hmac import (
-    CANONICAL_FORMAT_VERSION,
+from jiuwen_memory.common.security.basic_sec._private_sqlite import (
+    open_private_sqlite,
+    sqlite_open_mode,
 )
-from jiuwen_memory.common.security.audit_integrity.base import (
+from jiuwen_memory.common.security.storage_sec.audit_integrity.audit_integrity_impl import (
+    chained_hmac,
+)
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
     AuditMigrationRequiredError,
     AuditSchemaError,
     ChainConflictError,
 )
-from jiuwen_memory.common.security.audit_integrity.chain_store import (
+from jiuwen_memory.common.security.storage_sec.audit_integrity.chain_store import (
     GENESIS_DIGEST,
     ChainedAuditStore,
     ChainedRecord,
@@ -527,7 +530,7 @@ class SqliteAuditLogger(AuditLogger, ChainedAuditStore):
                         (id, sequence, digest, key_id, key_epoch, format_version)
                     VALUES (1, 0, ?, '', 0, ?)
                     """,
-                    (GENESIS_DIGEST, CANONICAL_FORMAT_VERSION),
+                    (GENESIS_DIGEST, chained_hmac.CANONICAL_FORMAT_VERSION),
                 )
                 self._conn.execute(f"PRAGMA user_version = {INTEGRITY_SCHEMA_VERSION}")
                 self._conn.commit()
@@ -607,7 +610,7 @@ class SqliteAuditLogger(AuditLogger, ChainedAuditStore):
                 raise AuditSchemaError("genesis chain head digest != GENESIS_DIGEST")
             if head.key_id != "" or head.key_epoch != 0:
                 raise AuditSchemaError("genesis chain head must carry an empty key ref")
-            if head.format_version != CANONICAL_FORMAT_VERSION:
+            if head.format_version != chained_hmac.CANONICAL_FORMAT_VERSION:
                 raise AuditSchemaError(
                     f"chain head format_version {head.format_version} unsupported"
                 )
@@ -624,7 +627,7 @@ class SqliteAuditLogger(AuditLogger, ChainedAuditStore):
             raise AuditSchemaError("chain head key_id != last event proof key_id")
         if head.key_epoch != last_row["key_epoch"]:
             raise AuditSchemaError("chain head key_epoch != last event proof key_epoch")
-        if head.format_version != CANONICAL_FORMAT_VERSION:
+        if head.format_version != chained_hmac.CANONICAL_FORMAT_VERSION:
             raise AuditSchemaError(f"chain head format_version {head.format_version} unsupported")
 
     def _read_head_locked(self) -> ChainHead:
@@ -747,7 +750,7 @@ def _row_to_chained(row: sqlite3.Row) -> ChainedRecord:
         )
     else:
         proof = Proof(
-            format_version=CANONICAL_FORMAT_VERSION,
+            format_version=chained_hmac.CANONICAL_FORMAT_VERSION,
             sequence=row["seq"],
             previous_digest="",
             digest="",

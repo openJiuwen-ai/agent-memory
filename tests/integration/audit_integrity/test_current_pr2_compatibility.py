@@ -6,12 +6,12 @@ import pytest
 
 from jiuwen_memory.api import assemble_runtime
 from jiuwen_memory.common.errors import PermissionDeniedError
-from jiuwen_memory.common.security.audit_integrity.base import (
+from jiuwen_memory.common.security.basic_sec.authorization.store import GrantStoreProducer
+from jiuwen_memory.common.security.basic_sec.types import Action, Grant, Role
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
     AuditIntegrityError,
     AuditIntegrityStatus,
 )
-from jiuwen_memory.common.security.authorization.store import GrantStoreProducer
-from jiuwen_memory.common.security.types import Action, Grant, Role
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.common.type_def.memory import memory_key
 from jiuwen_memory.common.type_def.memory_codec import dumps

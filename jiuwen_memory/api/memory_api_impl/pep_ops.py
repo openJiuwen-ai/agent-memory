@@ -17,17 +17,14 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.security import principal
-from jiuwen_memory.common.security._delegation_binding import (
+from jiuwen_memory.common.security.basic_sec import principal
+from jiuwen_memory.common.security.basic_sec.authorization._delegation_binding import (
     _PROJECTION_PREFIX,
     _bound_record,
     _effective_principal,
     _stores,
 )
-from jiuwen_memory.common.security.audit_integrity.base import AuditIntegrityError
-from jiuwen_memory.common.security.capabilities import EntryRoutingCapability, needs_space_facts
-from jiuwen_memory.common.security.request_context import get_request_id
-from jiuwen_memory.common.security.space_decision import (
+from jiuwen_memory.common.security.basic_sec.authorization.space_decision import (
     ATTR_OWN_ACTIONS,
     ATTR_PRINCIPAL_PATH,
     ATTR_SPACE_ACTION,
@@ -41,13 +38,18 @@ from jiuwen_memory.common.security.space_decision import (
     project_facts,
     raises_own_grade,
 )
-from jiuwen_memory.common.security.space_roles import (
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
     ENTRY_RULES,
     SpaceAction,
     SpaceAuthorizationFacts,
     SpaceAxis,
 )
-from jiuwen_memory.common.security.types import (
+from jiuwen_memory.common.security.basic_sec.capabilities import (
+    EntryRoutingCapability,
+    needs_space_facts,
+)
+from jiuwen_memory.common.security.basic_sec.request_context import get_request_id
+from jiuwen_memory.common.security.basic_sec.types import (
     Action,
     AuthorizationEnvironment,
     DenyReason,
@@ -56,6 +58,7 @@ from jiuwen_memory.common.security.types import (
     ResourceDescriptor,
     Role,
 )
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import AuditIntegrityError
 from jiuwen_memory.common.type_def import (
     AuditEvent,
     MetadataValueType,

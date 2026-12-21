@@ -9,10 +9,7 @@ import pytest
 
 from jiuwen_memory.common.errors import BackendError, ConflictError, NotFoundError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
-from jiuwen_memory.common.security.cryptography.cryptography_impl.local_envelope import (
-    LocalEnvelopeCryptographyProvider,
-    LocalKeyProvider,
-)
+from jiuwen_memory.common.security.storage_sec.cryptography.cryptography_impl import local_envelope
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.config.context import AssemblyContext
 from jiuwen_memory.storage.bootstrap import register_backends
@@ -26,7 +23,9 @@ SCOPE = Scope(org="acme", space="product", user="alice", agent="bot", session="s
 
 
 def _crypto(key="11" * 32):
-    return LocalEnvelopeCryptographyProvider(LocalKeyProvider(key_file="", key_env="", key_hex=key))
+    return local_envelope.LocalEnvelopeCryptographyProvider(
+        local_envelope.LocalKeyProvider(key_file="", key_env="", key_hex=key)
+    )
 
 
 @pytest.fixture(params=["memory", "local"])
@@ -174,7 +173,7 @@ def test_backend_without_stable_identity_is_rejected():
 
 
 def test_factory_registration_and_shared_crypto():
-    from jiuwen_memory.common.security.cryptography import CryptographyProducer
+    from jiuwen_memory.common.security.storage_sec.cryptography import CryptographyProducer
 
     Factory.reset_all()
     register_backends()

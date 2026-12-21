@@ -16,13 +16,13 @@ from jiuwen_memory.api import (
 )
 from jiuwen_memory.api.memory_api_impl.local_support import _TrustedRequestTarget
 from jiuwen_memory.common.errors import AuthenticationError, PermissionDeniedError, ValidationError
-from jiuwen_memory.common.security._delegation_binding import _stores
-from jiuwen_memory.common.security.authentication.key_store import fingerprint
-from jiuwen_memory.common.security.authorization.authorization_impl.sqlite_stores import (
+from jiuwen_memory.common.security.basic_sec.authentication.key_store import fingerprint
+from jiuwen_memory.common.security.basic_sec.authorization._delegation_binding import _stores
+from jiuwen_memory.common.security.basic_sec.authorization.authorization_impl.sqlite_stores import (
     SQLiteDelegationStore,
 )
-from jiuwen_memory.common.security.capabilities import delegation_sources
-from jiuwen_memory.common.security.types import Action, Role
+from jiuwen_memory.common.security.basic_sec.capabilities import delegation_sources
+from jiuwen_memory.common.security.basic_sec.types import Action, Role
 from jiuwen_memory.common.type_def import Context
 from jiuwen_memory.control.types import SpaceMember, SpaceSpec
 from tests.integration.jiuwen_memory_entry.fixtures import collective_settings

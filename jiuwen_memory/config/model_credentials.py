@@ -13,12 +13,12 @@ from dataclasses import replace
 from pathlib import Path
 
 from jiuwen_memory.common.errors import BackendError
-from jiuwen_memory.common.security.bootstrap import register_security
-from jiuwen_memory.common.security.cryptography import (
+from jiuwen_memory.common.security.basic_sec.bootstrap import register_security
+from jiuwen_memory.common.security.basic_sec.types import CryptoContext
+from jiuwen_memory.common.security.storage_sec.cryptography import (
     AuthenticationFailedError,
     CryptographyProducer,
 )
-from jiuwen_memory.common.security.types import CryptoContext
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.config.binding import _canonical_local_path
 from jiuwen_memory.config.context import AssemblyContext

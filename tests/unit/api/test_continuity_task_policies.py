@@ -10,8 +10,11 @@ import pytest
 from jiuwen_memory.api import ContinuityWrite, Scope, TaskRequest, assemble_runtime
 from jiuwen_memory.common.errors import PermissionDeniedError
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.space_roles import SpaceContentRole, SpaceGovernanceRole
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
+    SpaceContentRole,
+    SpaceGovernanceRole,
+)
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.common.type_def.continuity import MemoryRef
 from jiuwen_memory.config import Config
 from jiuwen_memory.control.types import SpaceMember, SpaceSpec

@@ -122,7 +122,7 @@ def test_periodic_hierarchy_rechecks_space_and_authorization(
     engine_kind, failure, monkeypatch,
 ) -> None:
     # pylint: disable=protected-access  # 撤销真实委托记录，其他步骤使用公开 API 与 Scheduler
-    from jiuwen_memory.common.security._delegation_binding import _stores
+    from jiuwen_memory.common.security.basic_sec.authorization._delegation_binding import _stores
 
     runtime = assemble_runtime(config=background_config(engine_kind))
     api = runtime.api
@@ -137,7 +137,7 @@ def test_periodic_hierarchy_rechecks_space_and_authorization(
         security = security_for(api, home)
         expires = datetime.now(UTC) + timedelta(hours=1)
         if failure == "expired":
-            from jiuwen_memory.common.security.request_context import new_request_context
+            from jiuwen_memory.common.security.basic_sec.request_context import new_request_context
 
             security = new_request_context(
                 replace(security.auth, expires_at=expires), surface=security.surface,
@@ -163,7 +163,9 @@ def test_periodic_hierarchy_rechecks_space_and_authorization(
                 def now(cls, tz=None):
                     return expires + timedelta(seconds=1)
 
-            monkeypatch.setattr("jiuwen_memory.common.security.types.datetime", AfterExpiry)
+            monkeypatch.setattr(
+                "jiuwen_memory.common.security.basic_sec.types.datetime", AfterExpiry
+            )
         first = asyncio.run(wait_for_round(
             api, registered.job_ids[0], ROOT_SECURITY, scope=home,
         ))

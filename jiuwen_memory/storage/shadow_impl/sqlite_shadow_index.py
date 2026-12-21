@@ -2159,7 +2159,7 @@ logger = get_logger(__name__)
     },
 )
 def _build(config):
-    from jiuwen_memory.common.security.privacy.base import privacy_enabled
+    from jiuwen_memory.common.security.basic_sec.privacy.base import privacy_enabled
     from jiuwen_memory.config.config_source import ConfigSourceProducer
 
     # 跨 namespace 读 markdown_store.default 的 root，供 db_path 派生（F07 §6.6）。

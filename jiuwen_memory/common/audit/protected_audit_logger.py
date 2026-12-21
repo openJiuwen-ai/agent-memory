@@ -6,7 +6,7 @@
 
 - ``record(event)`` -> :meth:`AuditIntegrityProvider.record_chained`：规范化、计算 proof、
   原子追加进链。关键事件写入失败时 provider 抛
-  :class:`~jiuwen_memory.common.security.audit_integrity.base.AuditIntegrityError`，由调用方
+  :class:`~jiuwen_memory.common.security.storage_sec.audit_integrity.base.AuditIntegrityError`，由调用方
   按事件等级 fail-closed--wrapper 不吞错、不降级为无完整性审计。
 - ``query(filters, limit)`` -> 底层 AuditLogger.query：链式后端的 query 从链读取
   （脱去 proof），故查询经此透传即可返回事件。
@@ -31,7 +31,7 @@ from dataclasses import replace
 
 from jiuwen_memory.common.audit.base import AuditLogger
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.security.audit_integrity.base import (
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
     AuditIntegrityError,
     AuditIntegrityProvider,
 )

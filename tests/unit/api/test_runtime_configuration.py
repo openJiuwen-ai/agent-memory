@@ -6,7 +6,7 @@ from copy import deepcopy
 import pytest
 
 from jiuwen_memory.api import ValidationError, sdk_continuity_runtime_identity
-from jiuwen_memory.common.security.types import SecretValue
+from jiuwen_memory.common.security.basic_sec.types import SecretValue
 
 pytestmark = pytest.mark.unit
 

@@ -4,7 +4,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Any, Protocol, runtime_checkable
 
-from jiuwen_memory.common.security.types import RequestSecurityContext
+from jiuwen_memory.common.security.basic_sec.types import RequestSecurityContext
 
 PrimaryAuthentication = Callable[[], AbstractContextManager[RequestSecurityContext]]
 

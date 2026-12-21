@@ -7,7 +7,7 @@ on:
       - "deploy/delivery/**"
       - "jiuwen_memory_entry/http_server/**"
       - "jiuwen_memory_entry/core/*contract.py"
-      - "jiuwen_memory/common/security/authentication/**"
+      - "jiuwen_memory/common/security/basic_sec/authentication/**"
       - "pyproject.toml"
       - "scripts/pg_schema.sql"
       - ".github/workflows/compose-smoke.yml"

@@ -29,8 +29,10 @@ if _CORE_DIR not in sys.path:
 from jiuwen_memory.common.bootstrap import register_plugins  # noqa: E402
 from jiuwen_memory.common.errors import AuthenticationError  # noqa: E402
 from jiuwen_memory.common.security import internal_context  # noqa: E402
-from jiuwen_memory.common.security.authentication.key_store import KeyStoreProducer  # noqa: E402
-from jiuwen_memory.common.security.types import Role, get_current  # noqa: E402
+from jiuwen_memory.common.security.basic_sec.authentication.key_store import (  # noqa: E402
+    KeyStoreProducer,
+)
+from jiuwen_memory.common.security.basic_sec.types import Role, get_current  # noqa: E402
 from jiuwen_memory.common.type_def.scope import Scope  # noqa: E402
 from jiuwen_memory.config.context import AssemblyContext  # noqa: E402
 from tests.support.scoped_authenticator import ScopedAuthenticator  # noqa: E402
@@ -123,15 +125,15 @@ def test_unreconciled_authenticator_context_fails_closed(srv) -> None:
     Registry 恒为实例；手工构造、未经 ``Server.build`` 调和的 ApiKeyAuthenticator
     产出的上下文，其 issuer 未注册，在线复核按 fail-closed 拒绝。
     """
-    from jiuwen_memory.common.security.authentication.authentication_impl.api_key_authenticator import (  # noqa: E501
-        ApiKeyAuthenticator,
+    from jiuwen_memory.common.security.basic_sec.authentication.authentication_impl import (
+        api_key_authenticator,
     )
-    from jiuwen_memory.common.security.types import Credentials
+    from jiuwen_memory.common.security.basic_sec.types import Credentials
 
     register_plugins()
     store = KeyStoreProducer.build("memory", {}, AssemblyContext())
     alice_key = store.issue(_ALICE, Role.USER)
-    auth = ApiKeyAuthenticator(key_store=store, root_api_key="")
+    auth = api_key_authenticator.ApiKeyAuthenticator(key_store=store, root_api_key="")
 
     from auth_middleware import authenticated
 
@@ -154,15 +156,15 @@ def test_context_is_reset_after_failed_authentication(srv) -> None:
     """
     from auth_middleware import authenticated
 
-    from jiuwen_memory.common.security.authentication.authentication_impl.api_key_authenticator import (  # noqa: E501
-        ApiKeyAuthenticator,
+    from jiuwen_memory.common.security.basic_sec.authentication.authentication_impl import (
+        api_key_authenticator,
     )
-    from jiuwen_memory.common.security.types import Credentials
+    from jiuwen_memory.common.security.basic_sec.types import Credentials
 
     register_plugins()
     store = KeyStoreProducer.build("memory", {}, AssemblyContext())
     alice_key = store.issue(_ALICE, Role.USER)
-    auth = ApiKeyAuthenticator(key_store=store, root_api_key="")
+    auth = api_key_authenticator.ApiKeyAuthenticator(key_store=store, root_api_key="")
 
     with pytest.raises(AuthenticationError):
         with authenticated(auth, Credentials(api_key="wrong")):

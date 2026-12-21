@@ -8,13 +8,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 
-from jiuwen_memory.common.security.space_roles import (
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
     SpaceAuthorizationFacts,
     SpaceContentRole,
     SpaceGovernanceRole,
 )
-from jiuwen_memory.common.security.types import Action as Action
-from jiuwen_memory.common.security.types import Grant as Grant
+from jiuwen_memory.common.security.basic_sec.types import Action as Action
+from jiuwen_memory.common.security.basic_sec.types import Grant as Grant
 from jiuwen_memory.common.type_def import (
     CandidateSource,
     FilterExpr,

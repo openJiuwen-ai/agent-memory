@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from jiuwen_memory.api import Scope as ApiScope
-from jiuwen_memory.common.security.request_context import new_request_context
-from jiuwen_memory.common.security.types import (
+from jiuwen_memory.common.security.basic_sec.request_context import new_request_context
+from jiuwen_memory.common.security.basic_sec.types import (
     AuthContext,
     Role,
     Surface,

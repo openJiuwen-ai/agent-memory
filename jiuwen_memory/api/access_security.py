@@ -9,17 +9,17 @@ from typing import Any
 from jiuwen_memory.common.bootstrap import register_plugins
 from jiuwen_memory.common.errors import UnsupportedCapabilityError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
-from jiuwen_memory.common.security._assembly_lifecycle import _assembly_lifecycle
-from jiuwen_memory.common.security.authentication.authentication_impl.dev_authenticator import (
-    DevAuthenticator,
+from jiuwen_memory.common.security.basic_sec._assembly_lifecycle import _assembly_lifecycle
+from jiuwen_memory.common.security.basic_sec.authentication.authentication_impl import (
+    dev_authenticator,
 )
-from jiuwen_memory.common.security.authentication.base import Authenticator
-from jiuwen_memory.common.security.authentication.key_store import (
+from jiuwen_memory.common.security.basic_sec.authentication.base import Authenticator
+from jiuwen_memory.common.security.basic_sec.authentication.key_store import (
     PrincipalRegistrationCapability,
     validate_principal_registration,
 )
-from jiuwen_memory.common.security.runtime import SecurityRuntime, SecurityRuntimeProducer
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.runtime import SecurityRuntime, SecurityRuntimeProducer
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.common.type_def.scope import Scope
 from jiuwen_memory.config import Config
 from jiuwen_memory.config.context import AssemblyContext, ComponentConfig
@@ -28,7 +28,7 @@ from jiuwen_memory.config.defaults import default_context
 
 def build_dev_authenticator(*, identities: Mapping[str, Any] | None = None) -> Authenticator:
     """构造默认 USER 固定身份或服务端预设身份认证器，仅供本地开发测试。"""
-    return DevAuthenticator(identities=identities)
+    return dev_authenticator.DevAuthenticator(identities=identities)
 
 
 def build_configured_security_runtime(

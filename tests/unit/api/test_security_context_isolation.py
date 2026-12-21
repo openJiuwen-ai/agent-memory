@@ -18,7 +18,7 @@ from jiuwen_memory.api import (
 from jiuwen_memory.common.audit.audit_impl.sqlite_audit_logger import SqliteAuditLogger
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from tests.integration.test_audit_integrity_flow import _sqlite_cfg
 from tests.support.scoped_authenticator import ScopedAuthenticator
 
@@ -110,7 +110,7 @@ def test_sdk_authentication_releases_budget_after_rejection(runtimes):
 
 
 def test_id_only_revocation_reads_ownership_from_the_store(runtimes):
-    from jiuwen_memory.common.security.types import Action
+    from jiuwen_memory.common.security.basic_sec.types import Action
 
     runtime = assemble_runtime()
     runtimes.append(runtime)

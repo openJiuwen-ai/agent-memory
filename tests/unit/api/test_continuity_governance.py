@@ -26,7 +26,7 @@ from jiuwen_memory.api import (
 )
 from jiuwen_memory.common.errors import RelocationInProgressError, ValidationError
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from tests.support.connector_policies import AllowAllConnectorPolicy
 from tests.support.scoped_authenticator import ScopedAuthenticator
 
@@ -1888,7 +1888,7 @@ def test_continuity_batch_writes_bodies_and_index_in_one_call(tmp_path):
 def test_batch_and_single_continuity_writes_match_on_marks_source_ref_and_audit(tmp_path):
     """批量导入与单条 add 写出的条目必须在作者标记、source_ref、审计上完全一致。"""
     from jiuwen_memory.api import BatchWriteItem
-    from jiuwen_memory.common.security import principal
+    from jiuwen_memory.common.security.basic_sec import principal
 
     runtime, api, project, owner, ops, config = _runtime(tmp_path)
     actors = {

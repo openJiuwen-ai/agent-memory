@@ -9,12 +9,12 @@ import pytest
 from jiuwen_memory.api import EvolveMode, HierarchyComposeOptions, assemble_runtime
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel
 from jiuwen_memory.common.errors import NotFoundError
-from jiuwen_memory.common.security.audit_integrity.base import (
+from jiuwen_memory.common.security.basic_sec.request_context import reset_request_id, set_request_id
+from jiuwen_memory.common.security.basic_sec.types import Role
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
     AuditIntegrityError,
     AuditSchemaError,
 )
-from jiuwen_memory.common.security.request_context import reset_request_id, set_request_id
-from jiuwen_memory.common.security.types import Role
 from jiuwen_memory.common.type_def import AuditEvent, Context, HierarchyKind, HierarchyRole, Scope
 from jiuwen_memory.config import Config
 from jiuwen_memory.control import BatchWriteItem

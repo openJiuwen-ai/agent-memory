@@ -11,7 +11,7 @@ import pytest
 
 from jiuwen_memory.api import assemble
 from jiuwen_memory.common.errors import LLMServiceError, LLMTimeoutError
-from jiuwen_memory.common.security.request_context import internal_context
+from jiuwen_memory.common.security.basic_sec.request_context import internal_context
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.construction.evolver_impl.orchestrating_evolver import OrchestratingEvolver
 from jiuwen_memory.construction.extractor_impl.agent_llm_extractor import AgentLlmExtractor

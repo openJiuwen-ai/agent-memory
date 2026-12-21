@@ -1,6 +1,6 @@
 """Validate supported inputs and retain classification without masking trusted processing."""
 
-from jiuwen_memory.common.security.privacy.base import PrivacyProtection
+from jiuwen_memory.common.security.basic_sec.privacy.base import PrivacyProtection
 from jiuwen_memory.common.type_def import MemoryUnit, Modality, RawPayload
 from jiuwen_memory.ingest.ingestor import Ingestor
 

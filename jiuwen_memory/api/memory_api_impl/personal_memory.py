@@ -13,8 +13,8 @@ from jiuwen_memory.common.errors import (
     UnsupportedCapabilityError,
     ValidationError,
 )
-from jiuwen_memory.common.security import principal
-from jiuwen_memory.common.security.types import RequestSecurityContext, Surface
+from jiuwen_memory.common.security.basic_sec import principal
+from jiuwen_memory.common.security.basic_sec.types import RequestSecurityContext, Surface
 from jiuwen_memory.common.type_def import Context, MemoryUnit, Scope
 from jiuwen_memory.common.type_def.filter import (
     FilterClause,

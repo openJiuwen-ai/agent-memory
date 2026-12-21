@@ -48,8 +48,8 @@ from jiuwen_memory.common.experience import (
 )
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.security.principal import same_dims
-from jiuwen_memory.common.security.types import reveal_secret
+from jiuwen_memory.common.security.basic_sec.principal import same_dims
+from jiuwen_memory.common.security.basic_sec.types import reveal_secret
 from jiuwen_memory.common.type_def import (
     MEMORY_KEY_PREFIX,
     PRODUCER_CREDENTIAL_KEY,

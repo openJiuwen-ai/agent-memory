@@ -19,7 +19,7 @@ from jiuwen_memory.api import (
     bind_collective_context,
     new_request_context,
 )
-from jiuwen_memory.common.security.types import AuthContext
+from jiuwen_memory.common.security.basic_sec.types import AuthContext
 from jiuwen_memory_entry.local import hooks, service
 from jiuwen_memory_entry.local.hooks import RecallExecutor
 from jiuwen_memory_entry.local.service import LocalService, _LocalHttpServer

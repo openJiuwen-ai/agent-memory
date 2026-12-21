@@ -33,15 +33,15 @@ from jiuwen_memory.api.memory_api import MemoryAPI
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_kernel
 from jiuwen_memory.common.errors import PermissionDeniedError
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.authentication.credential_registry import (
+from jiuwen_memory.common.security.basic_sec.authentication.credential_registry import (
     CredentialStatusRegistry,
 )
-from jiuwen_memory.common.security.authentication.key_store import (
+from jiuwen_memory.common.security.basic_sec.authentication.key_store import (
     KeyStoreProducer,
     fingerprint,
 )
-from jiuwen_memory.common.security.request_context import new_request_context
-from jiuwen_memory.common.security.types import (
+from jiuwen_memory.common.security.basic_sec.request_context import new_request_context
+from jiuwen_memory.common.security.basic_sec.types import (
     Action,
     AuthContext,
     Grant,
@@ -133,7 +133,7 @@ def _forged(actor: Scope = ALICE) -> RequestSecurityContext:
 
 def _expired(actor: Scope = ALICE) -> RequestSecurityContext:
     """来源证明有效但已过期的上下文。"""
-    from jiuwen_memory.common.security.types import Surface
+    from jiuwen_memory.common.security.basic_sec.types import Surface
 
     return new_request_context(
         AuthContext(
@@ -149,7 +149,7 @@ def _revoked_with(store, actor: Scope = ALICE) -> RequestSecurityContext:
 
     ``store`` 必须是挂进 registry 的那一个——复核查的是注册的真源，不是上下文自带的。
     """
-    from jiuwen_memory.common.security.types import Surface
+    from jiuwen_memory.common.security.basic_sec.types import Surface
 
     key = store.issue(actor, Role.USER)
     store.revoke(fingerprint(key))

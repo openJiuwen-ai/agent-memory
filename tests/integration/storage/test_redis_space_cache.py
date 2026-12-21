@@ -14,7 +14,7 @@ import pytest
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel
 from jiuwen_memory.common.errors import ConflictError
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.common.type_def import MemoryUnit, Scope
 from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.control.space_impl.kv_space_manager import KVSpaceManager, _info_to_bytes
@@ -951,14 +951,13 @@ def test_nonempty_alias_only_counts_verified_records_and_preserves_delete_scope(
 
 
 def test_encrypted_list_uses_original_kv_view(store):
-    from jiuwen_memory.common.security.cryptography.cryptography_impl.local_envelope import (
-        LocalEnvelopeCryptographyProvider,
-        LocalKeyProvider,
+    from jiuwen_memory.common.security.storage_sec.cryptography.cryptography_impl import (
+        local_envelope,
     )
     from jiuwen_memory.storage.kv_impl.encrypted_kv_store import EncryptedKVStore
 
-    encrypted = EncryptedKVStore(store, LocalEnvelopeCryptographyProvider(
-        LocalKeyProvider(key_hex=secrets.token_hex(32))
+    encrypted = EncryptedKVStore(store, local_envelope.LocalEnvelopeCryptographyProvider(
+        local_envelope.LocalKeyProvider(key_hex=secrets.token_hex(32))
     ))
     manager = KVSpaceManager(CompositeStoreManager(kv=encrypted))
     try:

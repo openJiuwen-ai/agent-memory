@@ -9,19 +9,19 @@ from datetime import UTC, datetime
 import pytest
 
 from jiuwen_memory.common.audit.audit_impl.in_memory_audit_logger import InMemoryAuditLogger
-from jiuwen_memory.common.security.audit_integrity.audit_integrity_impl.chained_hmac import (
-    CANONICAL_FORMAT_VERSION,
-    ChainedHmacAuditIntegrityProvider,
+from jiuwen_memory.common.security.storage_sec.audit_integrity.audit_integrity_impl import (
+    chained_hmac,
 )
-from jiuwen_memory.common.security.audit_integrity.base import AuditSchemaError, ChainConflictError
-from jiuwen_memory.common.security.audit_integrity.chain_store import (
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
+    AuditSchemaError,
+    ChainConflictError,
+)
+from jiuwen_memory.common.security.storage_sec.audit_integrity.chain_store import (
     GENESIS_DIGEST,
     ChainedRecord,
     ChainHead,
 )
-from jiuwen_memory.common.security.cryptography.cryptography_impl.local_envelope import (
-    LocalKeyProvider,
-)
+from jiuwen_memory.common.security.storage_sec.cryptography.cryptography_impl import local_envelope
 from jiuwen_memory.common.type_def import AuditEvent
 from jiuwen_memory.common.type_def.scope import Scope
 
@@ -30,8 +30,8 @@ pytestmark = pytest.mark.unit
 _KEY_HEX = "33" * 32
 
 
-def _kp() -> LocalKeyProvider:
-    return LocalKeyProvider(key_hex=_KEY_HEX, create_key_file=False)
+def _kp() -> local_envelope.LocalKeyProvider:
+    return local_envelope.LocalKeyProvider(key_hex=_KEY_HEX, create_key_file=False)
 
 
 def _event(event_id: str = "e") -> AuditEvent:
@@ -48,8 +48,10 @@ def _event(event_id: str = "e") -> AuditEvent:
     )
 
 
-def _provider(store=None, **kw) -> ChainedHmacAuditIntegrityProvider:
-    return ChainedHmacAuditIntegrityProvider(store or InMemoryAuditLogger(), _kp(), **kw)
+def _provider(store=None, **kw) -> chained_hmac.ChainedHmacAuditIntegrityProvider:
+    return chained_hmac.ChainedHmacAuditIntegrityProvider(
+        store or InMemoryAuditLogger(), _kp(), **kw
+    )
 
 
 def test_capabilities_declared() -> None:
@@ -80,7 +82,7 @@ def test_append_advances_head_and_cas_rejects_stale() -> None:
         digest=GENESIS_DIGEST,
         key_id="",
         key_epoch=0,
-        format_version=CANONICAL_FORMAT_VERSION,
+        format_version=chained_hmac.CANONICAL_FORMAT_VERSION,
     )
     rec2 = ChainedRecord(event=_event("b"), proof=rec1.proof)  # proof 仅占位
     with pytest.raises(ChainConflictError):
@@ -189,7 +191,7 @@ def test_health_detects_head_last_mismatch() -> None:
         digest="x" * 64,
         key_id=store._chain_head.key_id,
         key_epoch=store._chain_head.key_epoch,
-        format_version=CANONICAL_FORMAT_VERSION,
+        format_version=chained_hmac.CANONICAL_FORMAT_VERSION,
     )
     with pytest.raises(AuditSchemaError):
         store.health()
@@ -264,7 +266,7 @@ def test_memory_head_key_ref_tamper_rejected() -> None:
         digest=store._chain_head.digest,  # noqa: SLF001
         key_id="forged",
         key_epoch=store._chain_head.key_epoch,  # noqa: SLF001
-        format_version=CANONICAL_FORMAT_VERSION,
+        format_version=chained_hmac.CANONICAL_FORMAT_VERSION,
     )
     with pytest.raises(AuditSchemaError):
         _provider(store).verify()
@@ -281,7 +283,7 @@ def test_memory_genesis_digest_tamper_rejected() -> None:
         digest="forged",
         key_id="",
         key_epoch=0,
-        format_version=CANONICAL_FORMAT_VERSION,
+        format_version=chained_hmac.CANONICAL_FORMAT_VERSION,
     )
     with pytest.raises(AuditSchemaError):
         _provider(store).verify()

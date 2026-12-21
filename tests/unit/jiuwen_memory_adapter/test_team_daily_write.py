@@ -11,7 +11,7 @@ import pytest
 
 from jiuwen_memory.api import Context, PermissionDeniedError, Scope, ValidationError
 from jiuwen_memory.api.collective import Dimension, Member, bind_collective_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.common.type_def import MemoryUnit, Segment
 from tests.unit.jiuwen_memory_adapter.test_agent_memory_provider_unit import (
     AgentMemoryMemoryProvider,

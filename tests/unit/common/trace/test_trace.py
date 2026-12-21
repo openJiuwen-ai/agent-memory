@@ -13,7 +13,7 @@ import pytest
 
 from jiuwen_memory.common.bootstrap import register_plugins
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.security.request_context import reset_request_id, set_request_id
+from jiuwen_memory.common.security.basic_sec.request_context import reset_request_id, set_request_id
 from jiuwen_memory.common.trace import (
     TraceLevel,
     TraceProducer,

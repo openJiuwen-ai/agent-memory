@@ -2,8 +2,8 @@
 """请求作用域的安全上下文——凭据提取 + ``RequestSecurityContext`` 构造。
 
 各 surface（HTTP / MCP / CLI 直连）用同一条中间件：把本形态的凭据材料归一成
-:class:`~common.security.types.Credentials`，交给装配好的 ``Authenticator``，把产出的
-``AuthContext`` 包成 :class:`~common.security.types.RequestSecurityContext`` yield 给
+:class:`~common.security.basic_sec.types.Credentials`，交给装配好的 ``Authenticator``，把产出的
+``AuthContext`` 包成 :class:`~common.security.basic_sec.types.RequestSecurityContext`` yield 给
 调用方——它是 ``MemoryAPI`` 公开方法的唯一显式安全输入。
 
 **本模块不决定认证策略**——模式（dev / trusted / api_key）由配置在装配期选定，

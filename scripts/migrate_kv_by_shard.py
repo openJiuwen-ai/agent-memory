@@ -51,7 +51,7 @@ if str(ROOT) not in sys.path:
 from jiuwen_memory.common.bootstrap import register_plugins  # noqa: E402
 from jiuwen_memory.common.errors import AgentMemoryError  # noqa: E402
 from jiuwen_memory.common.log import get_logger  # noqa: E402
-from jiuwen_memory.common.security.bootstrap import register_security  # noqa: E402
+from jiuwen_memory.common.security.basic_sec.bootstrap import register_security  # noqa: E402
 from jiuwen_memory.common.type_def import MEMORY_KEY_PREFIX  # noqa: E402
 from jiuwen_memory.common.type_def.memory_codec import loads  # noqa: E402
 from jiuwen_memory.config import Config  # noqa: E402
