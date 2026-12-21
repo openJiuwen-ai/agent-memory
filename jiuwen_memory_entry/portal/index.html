@@ -297,7 +297,7 @@ ul.portrait-object-list li::before {
     #metric-all .metric-value { font-size:34px; }
     #metric-all .metric-label { color:inherit; }
     .overview-emblem { width:64px; height:64px; flex:none; align-self:center; object-fit:contain; }
-    .activity-panel { position:relative; min-width:0; border:1px solid #e4e4e7; border-radius:12px; background:var(--surface); overflow:visible; }
+    .activity-panel { position:relative; min-width:0; --activity-day-count:1; border:1px solid #e4e4e7; border-radius:12px; background:var(--surface); overflow:visible; }
     .activity-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px 18px; padding:12px 18px; border-bottom:1px solid #eef1f5; background:var(--activity-bar-bg); border-radius:11px 11px 0 0; }
     .activity-metrics { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 18px; min-width:0; }
     .activity-total-readout { font-size:15px; font-weight:600; color:var(--color-text-primary); letter-spacing:-.01em; }
@@ -309,13 +309,14 @@ ul.portrait-object-list li::before {
     .activity-stage { padding:16px 18px 8px; }
     .activity-canvas { display:grid; grid-template-columns:34px minmax(0,1fr); gap:8px 10px; align-items:stretch; }
     .activity-yaxis { display:flex; flex-direction:column; justify-content:space-between; padding:2px 0 24px; text-align:right; font-size:11px; line-height:1; color:#7b8696; font-variant-numeric:tabular-nums; user-select:none; }
-    .activity-scroll { min-width:0; overflow-x:auto; scrollbar-width:thin; padding-bottom:2px; }
-    .activity-plot-wrap { position:relative; min-width:100%; padding-inline:2px; }
+    .activity-scroll { min-width:0; overflow-x:auto; scrollbar-width:thin; scrollbar-color:#a8b5c8 #eef1f5; padding-bottom:2px; }
+    .activity-plot-wrap { position:relative; min-width:max(100%, calc(var(--activity-day-count) * (var(--bar-min) + var(--bar-gap)) - var(--bar-gap) + 4px)); padding-inline:2px; }
     .activity-gridlines { position:absolute; inset:0 0 24px 0; display:flex; flex-direction:column; justify-content:space-between; pointer-events:none; }
     .activity-gridlines span { display:block; height:1px; background:#edf1f6; }
     .activity-gridlines span:last-child { background:#d8e1ec; }
-    .activity-bars { position:relative; z-index:1; display:flex; align-items:flex-end; height:142px; padding-top:4px; gap:var(--bar-gap,2px); }
-    .activity-bar { position:relative; flex:1 1 0; min-width:var(--bar-min,4px); height:100%; min-height:0; padding:0; border:0; border-radius:0; background:transparent; display:flex; align-items:flex-end; justify-content:center; cursor:pointer; }
+    .activity-bars,.activity-xaxis { display:grid; grid-template-columns:repeat(var(--activity-day-count),minmax(var(--bar-min),1fr)); column-gap:var(--bar-gap); }
+    .activity-bars { position:relative; z-index:1; align-items:end; height:142px; padding-top:4px; }
+    .activity-bar { position:relative; min-width:0; height:100%; min-height:0; padding:0; border:0; border-radius:0; background:transparent; display:flex; align-items:flex-end; justify-content:center; cursor:pointer; }
     .activity-bar:hover,.activity-bar:focus-visible { background:#f0f5fc; outline:none; }
     .activity-bar:focus-visible::before { content:''; position:absolute; inset:0; border:1.5px solid var(--activity-focus); border-radius:3px; pointer-events:none; }
     .activity-bar.selected { background:#eaf2fe; }
@@ -329,12 +330,14 @@ ul.portrait-object-list li::before {
     .activity-bar:hover .activity-stem,.activity-bar.selected .activity-stem { filter:brightness(.88); }
     .activity-bar.heat-0:hover .activity-stem,.activity-bar.heat-0.selected .activity-stem { background:#b9c8dc; height:4px; }
     .activity-xaxis { position:relative; height:24px; margin-top:4px; font-size:11px; color:#7b8696; font-variant-numeric:tabular-nums; user-select:none; }
-    .activity-tick { position:absolute; top:4px; transform:translateX(-50%); white-space:nowrap; }
-    .activity-tick.edge-start { transform:none; }
-    .activity-tick.edge-end { transform:translateX(-100%); }
-    .activity-panel[data-range="365"] .activity-plot-wrap { min-width:max(100%, 730px); --bar-gap:0px; --bar-min:2px; --bar-max:3px; }
-    .activity-panel[data-range="90"] .activity-plot-wrap { min-width:max(100%, 540px); --bar-gap:2px; --bar-min:4px; --bar-max:10px; }
-    .activity-panel[data-range="30"] .activity-plot-wrap { min-width:100%; --bar-gap:4px; --bar-min:6px; --bar-max:18px; }
+    .activity-tick { position:absolute; top:4px; left:50%; transform:translateX(-50%); white-space:nowrap; }
+    .activity-tick.edge-start { left:0; transform:none; }
+    .activity-tick.edge-end { left:auto; right:0; transform:none; }
+    .activity-tick.month-tick { position:relative; left:auto; transform:none; align-self:start; min-width:0; text-align:center; overflow:hidden; container:activity-month-tick / inline-size; }
+    @container activity-month-tick (max-width:27px) { .activity-tick.month-tick > span { visibility:hidden; } }
+    .activity-panel[data-range="365"] .activity-plot-wrap { --bar-gap:0px; --bar-min:3px; --bar-max:3px; }
+    .activity-panel[data-range="90"] .activity-plot-wrap { --bar-gap:2px; --bar-min:4px; --bar-max:10px; }
+    .activity-panel[data-range="30"] .activity-plot-wrap { --bar-gap:4px; --bar-min:6px; --bar-max:18px; }
     .activity-tooltip { position:absolute; z-index:4; padding:7px 11px; border:1px solid #d9e2ee; border-radius:8px; background:var(--surface); box-shadow:0 6px 18px #14243e1f; pointer-events:none; font-size:12px; line-height:1.45; white-space:nowrap; }
     .activity-tooltip::after { content:''; position:absolute; top:-5px; left:calc(var(--tip-arrow,50%) - 4px); width:8px; height:8px; transform:rotate(45deg); background:var(--surface); border-left:1px solid #d9e2ee; border-top:1px solid #d9e2ee; }
     .activity-tooltip.above::after { top:auto; bottom:-5px; border-left:0; border-top:0; border-right:1px solid #d9e2ee; border-bottom:1px solid #d9e2ee; }
@@ -3940,6 +3943,7 @@ function renderActivityView() {
   syncActivityControls();
 
   const slice = activitySlice();
+  $('calendar-panel').style.setProperty('--activity-day-count', String(Math.max(1, slice.length)));
   if (!slice.length) return;
 
   const sliceTotal = slice.reduce((sum, item) => sum + item.count, 0);
@@ -3971,15 +3975,21 @@ function renderActivityView() {
     if (activityState.tableOpen) renderActivityTable(slice);
   }
 
-  const tickIndices = new Set();
+  // Bars and ticks share the same daily grid. Month labels span only their own dates.
+  const tickColumns = new Map();
   if (slice.length > 60) {
-    for (const [i, item] of slice.entries()) {
-      if (item.date.getUTCDate() === 1 || (i === 0 && item.date.getUTCDate() <= 14)) tickIndices.add(i);
+    for (let start = 0; start < slice.length;) {
+      let end = start + 1;
+      while (end < slice.length && slice[end].monthKey === slice[start].monthKey) end++;
+      if (start > 0 || slice[start].date.getUTCDate() <= 14) {
+        tickColumns.set(start, (start + 1) + ' / ' + (end + 1));
+      }
+      start = end;
     }
   } else {
     const step = slice.length <= 16 ? 3 : slice.length <= 35 ? 5 : 10;
-    for (let i = 0; i < slice.length; i += step) tickIndices.add(i);
-    tickIndices.add(slice.length - 1);
+    for (let i = 0; i < slice.length; i += step) tickColumns.set(i, (i + 1) + ' / span 1');
+    tickColumns.set(slice.length - 1, slice.length + ' / span 1');
   }
 
   let selectedCell = null;
@@ -4012,14 +4022,15 @@ function renderActivityView() {
     if (item.index === activityState.selectedIndex) selectedCell = cell;
     if (count > 0) latestWriteCell = cell;
 
-    if (tickIndices.has(i)) {
+    if (tickColumns.has(i)) {
       const pct = slice.length === 1 ? 50 : ((i + 0.5) / slice.length) * 100;
       const formatTick = slice.length > 60
         ? () => overviewFormats[language].month.format(date)
         : () => overviewFormats[language].monthDay.format(date);
-      const cls = 'activity-tick' + (pct < 4 ? ' edge-start' : pct > 94 ? ' edge-end' : '');
-      const tick = node('span', formatTick, cls);
-      tick.style.left = pct.toFixed(2) + '%';
+      const cls = 'activity-tick' + (slice.length > 60 ? ' month-tick' : pct < 4 ? ' edge-start' : pct > 94 ? ' edge-end' : '');
+      const tick = node('span', undefined, cls);
+      tick.append(node('span', formatTick));
+      tick.style.gridColumn = tickColumns.get(i);
       xaxis.append(tick);
     }
   }
