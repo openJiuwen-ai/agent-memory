@@ -512,6 +512,8 @@ they are not registered as a YAML `target: routing`.
 | `sqlite` | `SQLiteKVStore` | SQLite single-file persistence with the five Scope dimensions stored as isolation columns. | None | `db_path` (default `agent_memory.db`; `":memory:"` selects in-process SQLite) |
 | `redis` | `RedisKVStore` | Remote Redis KV that encodes Scope into the key namespace and supports late-bound connection parameters. | `url` | `ssl_verify`, `ssl_ca_cert`; the code still accepts fallback `host`, `port`, `db`, and `password` fields, but the current builder requires `url`, and the URL path takes precedence |
 | `postgres` | `PostgresKVStore` | PostgreSQL-backed KV with five-column Scope isolation, TTL, and connection pooling. | `dsn` | `schema`, `table`, `pool_min_size`, `pool_max_size`, `connect_timeout`, `application_name`, `auto_create_schema`, `ssl_verify`, `ssl_ca_cert` |
+| `mysql` | `MySQLKVStore` | MySQL Community 8.4-backed KV with five-column Scope isolation, TTL, conditional writes, and connection pooling. | `dsn` (`mysql://`) | `table`, `pool_min_size`, `pool_max_size`, `connect_timeout`, `pool_timeout`, `pool_ping_idle_seconds`, `auto_create_schema`, `ssl_verify`, `ssl_ca_cert` |
+| `mariadb` | `MySQLKVStore` | MariaDB 10.11 / 11.8-backed KV sharing the `mysql` implementation; the collation follows the server. | `dsn` (`mariadb://`, `mysql://` accepted) | Same as `mysql` |
 | `encrypted` | `EncryptedKVStore` | Encryption decorator that transparently encrypts and decrypts data over any raw KV implementation; it does not implement cryptographic algorithms itself. | `raw_kv_store`, `security` | None; `raw_kv_store` cannot reference the encrypted instance itself |
 
 ```yaml
@@ -962,7 +964,7 @@ Storage implementation and its paired IndexBuilder.
 
 | Store | In-process target | Persistent/remote target | Key constraints |
 |---|---|---|---|
-| KV | `memory` | `sqlite`, `redis`, `postgres`; `encrypted` wraps any raw KV | Redis builder requires `url`; Postgres requires `dsn`; TTL is in seconds |
+| KV | `memory` | `sqlite`, `redis`, `postgres`, `mysql`, `mariadb`; `encrypted` wraps any raw KV | Redis builder requires `url`; Postgres / MySQL / MariaDB require `dsn`; TTL is in seconds |
 | Vector | `memory` | `milvus`, `pgvector` | `dim` must match Embedder; retrieval requires higher scores first |
 | Fulltext | `memory` | `elasticsearch` | Rebuild indexes after changing the analyzer |
 | Graph | `memory` | `nano_graphrag` | External implementation creates a separate GraphML namespace per Scope |

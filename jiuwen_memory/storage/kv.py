@@ -141,6 +141,11 @@ class MigrationVerificationError(BackendError):
 class KVStore(BaseStore):
     supports_atomic_batch = False
 
+    #: 单个 value 的物理上限（字节）；``None`` 表示后端不设上限。
+    #: 只描述**落盘字节**，不含上层编码膨胀——按上限规划容量的调用方（如隐私状态的
+    #: ``max_state_bytes``）必须自行预留信封与 base64 的膨胀空间。
+    max_value_bytes: int | None = None
+
     def supports_lease_renewal(self) -> bool:
         return False
 
