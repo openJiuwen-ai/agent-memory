@@ -304,6 +304,8 @@ def _manage_install(home, action, target, http=None):
                 kept = http.disconnect(home, target) if http else disconnect(home, target)
             except ConflictError:
                 return {"issues": ["agent_import_busy"]}
+            if any(entry.cleanup_status == "incomplete" for entry in kept):
+                return {"issues": ["cleanup_incomplete"]}
             return {"issues": ["kept_changes"] if kept else []}
     return {"issues": ["target_changed"]}
 
@@ -642,6 +644,7 @@ class PortalAgentConnections:
             busy=busy,
             clients=client_cards(
                 snapshot, _installs(self.home), grant, scan_current=scanned_this_process,
+                local_home=self.home if self.http is None else None,
             ),
             issues=issues,
         )

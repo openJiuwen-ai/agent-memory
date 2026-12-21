@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
+from dataclasses import replace
 from pathlib import Path
 
 import json5
 import pytest
 
 from jiuwen_memory.api import ValidationError
-from jiuwen_memory_entry.local.hosts import HostInstall
+from jiuwen_memory_entry.local.hosts import (
+    HostConfigConflict,
+    HostInstall,
+    LegacyHostConfigConflict,
+)
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.hosts.workbuddy import (
     WorkBuddyMcpWriter,
@@ -324,3 +330,123 @@ def test_enterprise_legacy_config_file_is_not_an_installation_directory(
 
     assert detection.state == "absent"
     assert detection.home is None
+
+
+def test_merge_cleans_orphaned_same_home_server_and_preserves_jsonc(tmp_path, monkeypatch):
+    community, _enterprise = _both_homes(tmp_path, monkeypatch)
+    service = tmp_path / "service"
+    (service / "installs").mkdir(parents=True)
+    old = HostInstall(
+        "workbuddy-0000000000000000", "workbuddy", "c", "p",
+        edition="community", interpreter=sys.executable, memory_home=str(service),
+    )
+    current = replace(old, install_id="workbuddy-2222222222222222")
+    path = community / "mcp.json"
+    path.write_text(
+        "{\n"
+        "  // keep comment\n"
+        '  "mcpServers": {\n'
+        f'    "{_server_name(old.install_id)}": {json.dumps(old.mcp_server())},\n'
+        '    "other": {"command": "keep"}, // neighbor\n'
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    writer = WorkBuddyMcpWriter()
+    entries = writer.merge(current)
+
+    text = path.read_text(encoding="utf-8")
+    assert "// keep comment" in text and "// neighbor" in text
+    servers = json5.loads(text)["mcpServers"]
+    assert set(servers) == {_server_name(current.install_id), "other"}
+    assert entries[0].value["previous_install_id"] == old.install_id
+    assert writer.rollback(current, entries) == []
+    assert json5.loads(path.read_text(encoding="utf-8"))["mcpServers"] == {
+        "other": {"command": "keep"}
+    }
+
+
+@pytest.mark.parametrize(
+    "case", ["live_old", "other_home", "http", "legacy_no_home", "edited", "wrong_key"],
+)
+def test_merge_keeps_non_stale_workbuddy_servers(tmp_path, monkeypatch, case):
+    community, _enterprise = _both_homes(tmp_path, monkeypatch)
+    service = tmp_path / "service"
+    (service / "installs").mkdir(parents=True)
+    old = HostInstall(
+        "workbuddy-0000000000000000", "workbuddy", "c", "p",
+        edition="community", interpreter=sys.executable, memory_home=str(service),
+    )
+    current = replace(old, install_id="workbuddy-2222222222222222")
+    if case == "live_old":
+        (service / "installs" / old.install_id).mkdir()
+    elif case == "other_home":
+        other = tmp_path / "other-service"
+        other.mkdir()
+        old = replace(old, memory_home=str(other))
+    elif case == "http":
+        old = replace(old, http_url="http://127.0.0.1:8137/portal/agent-mcp")
+    entry = old.mcp_server()
+    if case == "legacy_no_home":
+        entry["env"] = {"JIUWEN_MEMORY_INSTALL": old.install_id}
+    elif case == "edited":
+        entry["args"].append("--custom")
+    old_key = "jiuwen-memory-custom00" if case == "wrong_key" else _server_name(old.install_id)
+    path = community / "mcp.json"
+    path.write_text(json.dumps({"mcpServers": {old_key: entry}}), encoding="utf-8")
+
+    entries = WorkBuddyMcpWriter().merge(current)
+
+    servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+    assert servers.get(old_key) == entry
+    assert servers.get(_server_name(current.install_id)) == current.mcp_server()
+    assert "previous_install_id" not in entries[0].value
+
+
+def test_merge_reports_legacy_conflict_when_same_key_lacks_home(tmp_path, monkeypatch):
+    community, _enterprise = _both_homes(tmp_path, monkeypatch)
+    service = tmp_path / "service"
+    (service / "installs").mkdir(parents=True)
+    current = HostInstall(
+        "workbuddy-2222222222222222", "workbuddy", "c", "p",
+        edition="community", interpreter=sys.executable, memory_home=str(service),
+    )
+    legacy = {
+        "command": sys.executable,
+        "args": ["-m", "jiuwen_memory_adapter.continuity.mcp"],
+        "env": {"JIUWEN_MEMORY_INSTALL": "workbuddy-0000000000000000"},
+    }
+    path = community / "mcp.json"
+    path.write_text(
+        json.dumps({"mcpServers": {_server_name(current.install_id): legacy}}),
+        encoding="utf-8",
+    )
+    before = path.read_bytes()
+
+    with pytest.raises(LegacyHostConfigConflict):
+        WorkBuddyMcpWriter().merge(current)
+
+    assert path.read_bytes() == before
+
+
+def test_merge_rejects_same_key_pointing_to_other_stale_install(tmp_path, monkeypatch):
+    community, _enterprise = _both_homes(tmp_path, monkeypatch)
+    service = tmp_path / "service"
+    (service / "installs").mkdir(parents=True)
+    old = HostInstall(
+        "workbuddy-0000000000000000", "workbuddy", "c", "p",
+        edition="community", interpreter=sys.executable, memory_home=str(service),
+    )
+    current = replace(old, install_id="workbuddy-2222222222222222")
+    path = community / "mcp.json"
+    path.write_text(
+        json.dumps({"mcpServers": {_server_name(current.install_id): old.mcp_server()}}),
+        encoding="utf-8",
+    )
+    before = path.read_bytes()
+
+    with pytest.raises(HostConfigConflict, match="was modified"):
+        WorkBuddyMcpWriter().merge(current)
+
+    assert path.read_bytes() == before

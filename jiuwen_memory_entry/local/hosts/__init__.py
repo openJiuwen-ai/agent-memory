@@ -49,6 +49,7 @@ class HostInstall:
     memory_home: str = ""
     http_url: str = ""
     previous_install_id: str = ""
+    previous_install_ids: tuple[str, ...] = ()
 
     def mcp_server(self) -> dict:
         """The managed stdio launch settings shared by host writers and verification."""
@@ -111,6 +112,15 @@ class HostInstall:
         except OSError:
             return False
         return False
+
+    def retired_install_ids(self) -> tuple[str, ...]:
+        """Return orphaned Local install IDs handed over by MCP recovery."""
+        candidates = (self.previous_install_id, *self.previous_install_ids)
+        return tuple(
+            dict.fromkeys(
+                item for item in candidates if self.orphaned_local_install(item)
+            )
+        )
 
     def stale_mcp_install_id(self, entry: object) -> str:
         """Allow reconnecting a standard Local bridge left by a removed install.
@@ -235,6 +245,9 @@ def atomic_host_bytes(path: Path, content: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
+CleanupStatus = Literal["modified", "incomplete"]
+
+
 @dataclass(frozen=True)
 class EntryRef:
     """One merged host entry, enough to verify and roll it back."""
@@ -246,8 +259,10 @@ class EntryRef:
     layer: str = "mcp"
     created_file: bool = False
     created_dirs: tuple[Path, ...] = ()
+    cleanup_status: CleanupStatus = "modified"
     snapshots: tuple[FileSnapshot, ...] = field(default=(), repr=False, compare=False)
     restore_side_effects: bool = field(default=False, repr=False, compare=False)
+    undo_value: object = field(default=None, repr=False, compare=False)
 
 
 class PartialHostWriteError(ValueError):
@@ -327,6 +342,28 @@ class HookWriter(HostWriter, Protocol):
 
     def preflight(self, install: HostInstall) -> list[str]:
         """Human-readable confirmations required before enabling this hook."""
+        ...
+
+
+class RetiredCleanupWriter(Protocol):
+    """Optional host port for cleaning up retired Local installations' external assets."""
+
+    def cleanup_retired(
+        self,
+        install: HostInstall,
+        *,
+        root: Path | None = None,
+        raise_on_corrupt: bool = True,
+    ) -> list[EntryRef]:
+        ...
+
+    def cleanup_on_disconnect(
+        self,
+        install: HostInstall,
+        entries: list[EntryRef],
+        *,
+        root: Path | None = None,
+    ) -> list[EntryRef]:
         ...
 
 

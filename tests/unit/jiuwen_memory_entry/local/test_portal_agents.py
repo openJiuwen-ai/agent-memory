@@ -47,8 +47,8 @@ from tests.unit.jiuwen_memory_entry.local.fixtures import connect_double, probe_
 pytestmark = pytest.mark.unit
 
 
-@pytest.fixture
-def home(tmp_path, monkeypatch):
+@pytest.fixture(name="home")
+def _home_fixture(tmp_path, monkeypatch):
     probe_programs(tmp_path, monkeypatch)
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
@@ -895,3 +895,42 @@ def test_disconnected_legacy_dsh_does_not_block_available_profiles(tmp_path):
     rows = [c for c in client_cards(snapshot, [removed]) if c["host"] == "dsh"]
     assert [row["status"] for row in rows] == ["available", "available"]
     assert all(row["target"] for row in rows)
+
+
+def test_portal_disconnect_reports_cleanup_incomplete_separately_from_user_edits(
+    home, tmp_path, monkeypatch
+):
+    from jiuwen_memory_entry.local.hosts import EntryRef
+
+    root = str((tmp_path / "dsh").resolve())
+    record = Installation(
+        "dsh-1111111111111111",
+        "dsh",
+        "dsh-1111111111111111",
+        Scope(org="local", agent="dsh-1111111111111111"),
+        "default",
+        state=STATE_CONNECTED,
+        instance=InstanceRef("dsh", root, profile="desktop"),
+    )
+    _write_record(home, record)
+
+    incomplete_entry = EntryRef(
+        tmp_path / "dsh" / "jiuwen-memory.json", "plugin", {}, layer="hook",
+        cleanup_status="incomplete",
+    )
+    monkeypatch.setattr(portal_agents, "disconnect", lambda _h, _t: [incomplete_entry])
+    result = portal_agents.run_action(home, "disconnect", record.install_id)
+    assert result.get("issues") == ["cleanup_incomplete"]
+
+    modified_entry = replace(incomplete_entry, cleanup_status="modified")
+    monkeypatch.setattr(portal_agents, "disconnect", lambda _h, _t: [modified_entry])
+    result_mod = portal_agents.run_action(home, "disconnect", record.install_id)
+    assert result_mod.get("issues") == ["kept_changes"]
+
+    pending = replace(
+        record, state=install.STATE_DISCONNECTED, entries=[_entry_record(incomplete_entry)]
+    )
+    assert all("cleanup_command" not in c for c in client_cards({}, [pending]))
+    other = replace(pending, install_id="dsh-2222222222222222")
+    cards = client_cards({}, [pending, other], local_home=home)
+    assert all("cleanup_command" not in c for c in cards)
