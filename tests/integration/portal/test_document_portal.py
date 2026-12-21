@@ -558,6 +558,8 @@ def test_personal_sdk_portal_cannot_manage_a_separate_service(
     from jiuwen_memory_entry.core.dev_security import with_local_dev_security
     from jiuwen_memory_entry.core.profiles import load_config
 
+    # The default local markdown store watches the working directory.
+    monkeypatch.chdir(tmp_path)
     home = tmp_path / "local-service"
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(home))
     memory = document_config(tmp_path) if shared else {}
