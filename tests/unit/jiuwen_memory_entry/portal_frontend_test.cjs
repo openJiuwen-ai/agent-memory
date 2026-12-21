@@ -240,6 +240,41 @@ async function memoryPagerShowsPageNumbers() {
     'page numbers must follow the selected language');
 }
 
+async function memoryPagerStaysAlignedWhenBrowsedRecordsAreRemoved() {
+  const records = Array.from({length:40}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    let start = 0;
+    if (anchor?.after) {
+      start = at(anchor.after[5]) + 1;
+      if (start === records.length) start = Math.max(0, records.length - limit);
+    } else if (anchor?.before) {
+      start = Math.max(0, at(anchor.before[5]) - limit);
+    }
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  assert.equal(get('page-info').textContent,'第 1 / 2 页');
+  records.shift();
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 2 页',
+    'removing a browsed record must not turn the last page into page 1');
+  assert.equal(get('next').disabled,true);
+  assert.equal(get('previous').disabled,false);
+  await get('previous').onclick();
+  assert.equal(get('page-info').textContent,'第 1 / 2 页');
+  assert.equal(get('previous').disabled,true);
+  records.splice(19);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 1 / 1 页',
+    'page number must be clamped when the list shrinks below the browsed page');
+}
+
 async function taskMemoryKeepsSourceAndOpeningConsistent() {
   const calls = [];
   const history = {state:null,replaceState(state){this.state=state;}};
@@ -2813,6 +2848,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
 (async () => {
   await memoryPagesFollowVisibleEdgesDuringImports();
   await memoryPagerShowsPageNumbers();
+  await memoryPagerStaysAlignedWhenBrowsedRecordsAreRemoved();
   await dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard();
   await experienceTabHandlesBootstrapFailure();
   await experiencesUseReadOnlyDetailAndBoundSession();
