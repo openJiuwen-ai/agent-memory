@@ -200,8 +200,8 @@ class ImportScenario:
         return self.request(endpoint, "preview", source_id=options["source_id"], **fields)
 
 
-@pytest.fixture
-def scenario(tmp_path, monkeypatch):
+@pytest.fixture(name="scenario")
+def _scenario(tmp_path, monkeypatch):
     return ImportScenario(tmp_path, monkeypatch)
 
 
@@ -894,6 +894,84 @@ def test_import_storage_uses_a_dedicated_private_directory(scenario):
     if os.name != "nt":
         mode = stat.S_IMODE(scenario.ledger_path.parent.stat().st_mode)
         assert mode & 0o077 == 0
+
+
+def test_shared_import_keeps_portal_import_private_without_hardening_data_dir(
+    scenario, monkeypatch,
+):
+    scenario.home.data_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(scenario.home.data_dir, 0o755)
+
+    def reject_data_dir(path):
+        if path == scenario.home.data_dir:
+            raise PermissionDeniedError(message="shared Portal directory must be private")
+        return private_directory(path)
+
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.portal_imports.private_directory",
+        reject_data_dir,
+    )
+    with scenario.endpoint(
+        shared_scope=Scope(org="local", space="default"),
+        readers=lambda _security: [],
+    ) as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        response = scenario.request(imports, "apply", plan_id=preview["plan_id"])
+
+    assert response["job"]["job_id"] == preview["plan_id"], "shared import apply should succeed"
+    assert (scenario.home.data_dir / "local_sync.db").is_file(), "shared ledger should be created"
+    assert scenario.ledger_path.is_file(), "portal import job db should be created"
+    if os.name != "nt":
+        assert stat.S_IMODE(scenario.ledger_path.parent.stat().st_mode) & 0o077 == 0, (
+            "portal-import directory must remain private"
+        )
+        assert stat.S_IMODE(scenario.home.data_dir.stat().st_mode) & 0o077 != 0, (
+            "data_dir permissions must not be rewritten"
+        )
+
+
+def test_shared_import_still_enforces_portal_import_privacy_and_authorization(
+    scenario, monkeypatch,
+):
+    scenario.home.data_dir.mkdir(parents=True, exist_ok=True)
+    portal_dir = scenario.ledger_path.parent
+
+    def reject_portal_dir(path):
+        if path == portal_dir:
+            raise PermissionDeniedError(message="shared Portal directory must be private")
+        return private_directory(path)
+
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.portal_imports.private_directory",
+        reject_portal_dir,
+    )
+    with scenario.endpoint(
+        shared_scope=Scope(org="local", space="default"),
+        readers=lambda _security: [],
+    ) as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        with pytest.raises(PermissionDeniedError, match="private"):
+            scenario.request(imports, "apply", plan_id=preview["plan_id"])
+    assert not (scenario.home.data_dir / "local_sync.db").exists(), "ledger must not be created"
+    assert not scenario.ledger_path.exists(), "portal job db must not be created"
+
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.portal_imports.private_directory",
+        private_directory,
+    )
+    allow_write = True
+    with scenario.endpoint(
+        authorize=lambda _security, operation: operation == "read" or allow_write,
+        shared_scope=Scope(org="local", space="default"),
+        readers=lambda _security: [],
+    ) as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        allow_write = False
+        with pytest.raises(PermissionDeniedError, match="Agent import access denied"):
+            scenario.request(imports, "apply", plan_id=preview["plan_id"])
+    assert not (scenario.home.data_dir / "local_sync.db").exists(), "ledger must not be created"
+    assert not scenario.saved_grants, "grant must not be saved when write authorization fails"
 
 
 def test_import_checks_target_authorization_independently_of_source_token(scenario):

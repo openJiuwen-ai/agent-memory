@@ -1002,13 +1002,8 @@ class PortalAgentImports:
         self._http.prepare_home(self._home)
         self._home.data_dir.mkdir(parents=True, exist_ok=True)
         private_directory(self._db.parent)
-        if self._shared_import:
-            private_directory(self._ledger_db.parent)
-            if not self._ledger_db.is_file():
-                SyncLedger(self._ledger_db).close()
-        else:
-            if not self._db.is_file():
-                SyncLedger(self._db).close()
+        if not self._ledger_db.is_file():
+            SyncLedger(self._ledger_db).close()
         with closing(self._open_db()) as db, db:
             db.execute(_JOBS_TABLE)
             db.execute(_GRANT_TABLE)
