@@ -438,6 +438,26 @@ def test_duplicate_insert_conflict_propagates() -> None:
         routed.insert(SCOPE, [vector_record("u1-chunk", "u1")])
 
 
+def test_split_relocation_retry_distinguishes_json_bool_and_int() -> None:
+    routed, stores = split_vector()
+    original = VectorRecord(
+        id="u1-chunk",
+        vector=[1.0, 0.0],
+        metadata={"unit_id": "u1", "flag": True},
+    )
+    stores["profile"].insert(SCOPE, [original])
+    routed.relocate_unit(SCOPE, "u1", "profile", "working")
+    # 相同记录重放搬迁保持幂等。
+    routed.relocate_unit(SCOPE, "u1", "profile", "working")
+
+    stores["profile"].update(
+        SCOPE,
+        [VectorRecord(id="u1-chunk", vector=[1.0, 0.0], metadata={"unit_id": "u1", "flag": 1})],
+    )
+    with pytest.raises(ConflictError):
+        routed.relocate_unit(SCOPE, "u1", "profile", "working")
+
+
 class TestSharedRelocationVisibility:
     """评审 P2-6：共享索引在切换前不能让记录两边都查不到。"""
 
@@ -500,3 +520,16 @@ class TestSharedRelocationVisibility:
         assert hits("profile") == ["u1"] and hits("working") == ["u1"]
         routed.cleanup_unit(SCOPE, "u1", "profile")
         assert hits("profile") == [] and hits("working") == ["u1"]
+
+
+def test_mariadb_shards_compare_effective_metric_type() -> None:
+    from jiuwen_memory.storage.vector_impl.shard_routed_vector import (
+        _validate_embedding_consistency,
+    )
+
+    template = {"target": "mariadb", "params": {"dim": 8}}
+    override = {"target": "mariadb", "params": {"dim": 8, "metric_type": "cosine"}}
+    _validate_embedding_consistency(template, {"working": override}, SHARDS)
+    override["params"]["metric_type"] = "L2"
+    with pytest.raises(ValidationError, match="inconsistent embedding"):
+        _validate_embedding_consistency(template, {"working": override}, SHARDS)

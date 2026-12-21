@@ -31,6 +31,7 @@ from jiuwen_memory.storage.vector import (
     resolve_search_batch,
 )
 from jiuwen_memory.storage.vector_impl.in_memory_vector_store import InMemoryVectorStore
+from jiuwen_memory.storage.vector_impl.mariadb_vector import MariaDBVectorStore
 from jiuwen_memory.storage.vector_impl.milvus_vector import (
     _MILVUS_SEARCH_BATCH_MAX_NQ,
     MilvusVectorStore,
@@ -140,6 +141,13 @@ def test_vector_store_base_defaults_and_impls_declare_similarity_metric() -> Non
     assert StoreCapability.BATCH_SEARCH in capabilities_of(milvus_cos)
     assert StoreCapability.BATCH_SEARCH in capabilities_of(milvus_ip)
     assert isinstance(milvus_cos, BatchSearchableVectorStore)
+
+    dsn = "mariadb://u:p@localhost:3306/db"
+    maria_cos = MariaDBVectorStore(dsn=dsn, dim=2)
+    maria_l2 = MariaDBVectorStore(dsn=dsn, dim=2, metric_type="L2")
+    assert maria_cos.similarity_metric() == "cosine"
+    assert maria_l2.similarity_metric() is None
+    assert StoreCapability.BATCH_SEARCH not in capabilities_of(maria_cos)
 
     pg_cos = PgVectorStore(dsn="postgresql://u:p@localhost:5432/db", dim=2, metric_type="COSINE")
     pg_ip = PgVectorStore(dsn="postgresql://u:p@localhost:5432/db", dim=2, metric_type="IP")
