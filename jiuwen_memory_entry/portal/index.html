@@ -2289,8 +2289,10 @@ async function loadMemories(reset=false,direction=null){
     }),msg('allClasses'));
     const end=offset+data.items.length;
     const totalPages=Math.ceil(total/pageSize);
-    // 锚点翻页的偏移量随增删漂移，页码按浏览顺序计数并限制在总页数内。
+    // 锚点翻页的偏移量随增删漂移，页码按浏览顺序计数，并在返回的列表边界处校正。
     memoryPage=Math.max(0,Math.min(totalPages-1,memoryPage+(direction==='after'?1:direction==='before'?-1:0)));
+    if(offset===0)memoryPage=0;
+    else if(end>=total)memoryPage=Math.max(0,totalPages-1);
     const currentPage=total?memoryPage+1:0;
     setText($('memory-count'),msg('memoryCount',total));$('memory-pager').hidden=!total;setText($('page-info'),msg('pageSummary',currentPage,totalPages));
     $('previous').disabled=offset===0;$('next').disabled=end>=total;

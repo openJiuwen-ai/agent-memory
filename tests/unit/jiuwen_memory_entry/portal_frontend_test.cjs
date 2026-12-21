@@ -247,14 +247,15 @@ async function memoryPagerStaysAlignedWhenBrowsedRecordsAreRemoved() {
   }));
   const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
     const at = id => records.findIndex(record => record.id === id);
+    const end = anchor?.before ? at(anchor.before[5]) : records.length;
     let start = 0;
     if (anchor?.after) {
       start = at(anchor.after[5]) + 1;
       if (start === records.length) start = Math.max(0, records.length - limit);
     } else if (anchor?.before) {
-      start = Math.max(0, at(anchor.before[5]) - limit);
+      start = Math.max(0, end - limit);
     }
-    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+    return response({items:records.slice(start,Math.min(end,start+limit)), count:records.length, offset:start,
       snapshot:String(records.length), sources:['app']});
   });
   await page.run("switchTab('memories')");
@@ -273,6 +274,58 @@ async function memoryPagerStaysAlignedWhenBrowsedRecordsAreRemoved() {
   await get('next').onclick();
   assert.equal(get('page-info').textContent,'第 1 / 1 页',
     'page number must be clamped when the list shrinks below the browsed page');
+}
+
+async function memoryPagerStaysOnLastPageWhenEarlierRecordIsInserted() {
+  const records = Array.from({length:40}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1 : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  assert.equal(get('page-info').textContent,'第 1 / 2 页');
+  records.unshift({...records[0], id:'!0'});
+  await get('next').onclick();
+  assert.equal(get('next').disabled,true);
+  assert.equal(get('page-info').textContent,'第 3 / 3 页',
+    'reaching the end after an earlier insertion must show the last page');
+}
+
+async function memoryPagerReturnsToFirstPageAfterUnviewedRecordsAreRemoved() {
+  const records = Array.from({length:100}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const end = anchor?.before ? at(anchor.before[5]) : records.length;
+    let start = 0;
+    if (anchor?.after) {
+      start = at(anchor.after[5]) + 1;
+      if (start === records.length) start = Math.max(0, records.length - limit);
+    } else if (anchor?.before) {
+      start = Math.max(0, end - limit);
+    }
+    return response({items:records.slice(start,Math.min(end,start+limit)), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  await get('next').onclick();
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 3 / 5 页');
+  records.splice(0,30);
+  await get('previous').onclick();
+  assert.equal(get('page-info').textContent,'第 1 / 4 页',
+    'returning to the head after earlier records were removed must show page 1');
+  assert.equal(get('previous').disabled,true);
+  assert.equal(get('next').disabled,false);
 }
 
 async function taskMemoryKeepsSourceAndOpeningConsistent() {
@@ -2849,6 +2902,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await memoryPagesFollowVisibleEdgesDuringImports();
   await memoryPagerShowsPageNumbers();
   await memoryPagerStaysAlignedWhenBrowsedRecordsAreRemoved();
+  await memoryPagerStaysOnLastPageWhenEarlierRecordIsInserted();
+  await memoryPagerReturnsToFirstPageAfterUnviewedRecordsAreRemoved();
   await dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard();
   await experienceTabHandlesBootstrapFailure();
   await experiencesUseReadOnlyDetailAndBoundSession();
