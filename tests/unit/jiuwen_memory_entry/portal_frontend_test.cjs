@@ -181,27 +181,27 @@ async function memoryPagesFollowVisibleEdgesDuringImports() {
   insert('!1');
   await click('next');
   assert.deepEqual(calls.at(-1).page_anchor,{after:key('019')});
-  assert.equal(get('page-info').textContent,'22–41 / 44');
+  assert.equal(get('page-info').textContent,'第 2 / 3 页');
   assert.equal(get('page-update').hidden,false);
   assert.equal(get('notice').textContent,'');
   insert('!0');
   await click('next');
   assert.deepEqual(calls.at(-1).page_anchor,{after:key('039')});
-  assert.equal(get('page-info').textContent,'43–45 / 45');
+  assert.equal(get('page-info').textContent,'第 3 / 3 页');
   assert.equal(get('next').disabled,true);
   await click('previous');
   assert.deepEqual(calls.at(-1).page_anchor,{before:key('040')});
   assert.equal(get('page-update').hidden,true);
   await click('previous');
   await click('previous');
-  assert.equal(get('page-info').textContent,'1–2 / 45');
+  assert.equal(get('page-info').textContent,'第 1 / 3 页');
   assert.equal(get('previous').disabled,true);
   assert.equal(get('next').disabled,false);
   insert('!!');
   await click('next');
   await click('page-start');
   assert.equal(calls.at(-1).page_anchor,undefined);
-  assert.equal(get('page-info').textContent,'1–20 / 46');
+  assert.equal(get('page-info').textContent,'第 1 / 3 页');
   assert.equal(get('page-update').hidden,true);
   fail={error:'ConflictError',message:'resource conflict'};
   await click('next');
@@ -214,6 +214,30 @@ async function memoryPagesFollowVisibleEdgesDuringImports() {
   await get('memory-list').children[0].children[2].onclick();
   assert.equal(get('memory-pager').hidden,false);
   assert.equal(get('notice').textContent,'');
+}
+
+async function memoryPagerShowsPageNumbers() {
+  const records = Array.from({length:27}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1
+      : anchor?.before ? Math.max(0, at(anchor.before[5]) - limit) : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:'27', sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  assert.equal(get('page-info').textContent,'第 1 / 2 页',
+    'pager must show the current page and total pages on the first page');
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 2 页',
+    'pager must show the page number instead of the item range and memory count');
+  get('language-toggle').onclick();
+  assert.equal(get('page-info').textContent,'Page 2 of 2',
+    'page numbers must follow the selected language');
 }
 
 async function taskMemoryKeepsSourceAndOpeningConsistent() {
@@ -1227,7 +1251,7 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   assert.match(page.get('experience-detail').textContent,/When to use/);
   await page.get('next').onclick();
   assert.deepEqual(calls.at(-1),['experience_list',{query:'failure',category:'dev',source:null,agent:null,project:null,lifecycle:'active',offset:20,limit:20}]);
-  assert.equal(page.get('page-info').textContent,'21–21 / 21');
+  assert.equal(page.get('page-info').textContent,'Page 2 of 2');
   page.run("cards('memory-list',[])");
   assert.doesNotMatch(page.get('memory-list').textContent,/Add Memory/i);
   await page.get('topic-all').onclick();
@@ -2772,6 +2796,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
 
 (async () => {
   await memoryPagesFollowVisibleEdgesDuringImports();
+  await memoryPagerShowsPageNumbers();
   await dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard();
   await experienceTabHandlesBootstrapFailure();
   await experiencesUseReadOnlyDetailAndBoundSession();

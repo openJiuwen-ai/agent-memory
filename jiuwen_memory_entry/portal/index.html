@@ -1314,6 +1314,7 @@ const messages = {
   pageSize100: ["100 条", "100"],
   previousPage: ["上一页", "Previous"],
   nextPage: ["下一页", "Next"],
+  pageSummary: [(page, pages) => `第 ${page} / ${pages} 页`, (page, pages) => `Page ${page} of ${pages}`],
   // Settings
   modelSettingsHint: ["查看保存记忆时使用的模型配置详情。", "View the models and settings used when saving memories."],
   settingsInstance: ["配置实例", "Configuration Instance"],
@@ -2280,7 +2281,8 @@ async function loadMemories(reset=false,direction=null){
       return [v,label?joinText([label,v],' · '):v||msg('uncategorized')];
     }),msg('allClasses'));
     const end=offset+data.items.length;
-    setText($('memory-count'),msg('memoryCount',total));$('memory-pager').hidden=!total;$('page-info').textContent=`${total?offset+1:0}–${end} / ${total}`;
+    const totalPages=Math.ceil(total/pageSize),currentPage=Math.min(totalPages,Math.floor(offset/pageSize)+1);
+    setText($('memory-count'),msg('memoryCount',total));$('memory-pager').hidden=!total;setText($('page-info'),msg('pageSummary',currentPage,totalPages));
     $('previous').disabled=offset===0;$('next').disabled=end>=total;
     const filterIds=['source','agent','project'];
     if(isBoundExperience())filterIds.push('experience-category');
