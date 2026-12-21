@@ -94,6 +94,7 @@ RoutingDomainStore 的文档读取保留授权的 `collective_path`、团队坐�
    未启用加密时，`RoutingKVStore` 可直接作为 `kv_store.default`。摄入任务的跨进程共享能力、
    条件写、批量条件续租及 TTL 查询均委托当前绑定的 KV，确保幂等映射、任务记录与租约位于同一后端。
    `RoutingStoreManager` 的 KV 端口在任务协调绑定期间固定所选管理器及其实际 KV。
+   `auxiliary_key_max_chars` 与 CRUD 使用相同的绑定实例，未绑定时随当前活动存储解析。
 
 10. **全后端静态加密是装配期开关**
     `globals.storage_encryption_enabled` 默认 false，严格接受 bool 或 true/false 字符串。
