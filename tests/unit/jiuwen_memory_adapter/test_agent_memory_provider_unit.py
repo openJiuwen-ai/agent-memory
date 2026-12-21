@@ -3510,7 +3510,7 @@ class TestCredentialIsolationAndProfileOverflow:
         coding = CodingMemoryScene("repo-a")
         coding_ctx = MemorySceneContext(
             client=_CodingClient(),
-            scope=object(),
+            scope=SimpleNamespace(agent="coding-agent"),
             prepare=lambda text: text,
             video_enabled=lambda: False,
             continuity_enabled=False,
