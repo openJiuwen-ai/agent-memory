@@ -328,6 +328,116 @@ async function memoryPagerReturnsToFirstPageAfterUnviewedRecordsAreRemoved() {
   assert.equal(get('next').disabled,false);
 }
 
+async function memoryPagerKeepsLastPageDisabledWhileAdvancingAfterPrefixRemoval() {
+  const records = Array.from({length:100}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1 : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  await get('next').onclick();
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 3 / 5 页');
+  records.splice(0,30);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 3 / 4 页',
+    'an interior page must not be labeled as the last page while next is enabled');
+  assert.equal(get('previous').disabled,false);
+  assert.equal(get('next').disabled,false);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 4 / 4 页');
+  assert.equal(get('next').disabled,true);
+}
+
+async function memoryPagerRealignsPreviousPageAfterEarlierInsertions() {
+  const records = Array.from({length:40}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const end = anchor?.before ? at(anchor.before[5]) : records.length;
+    let start = 0;
+    if (anchor?.after) {
+      start = at(anchor.after[5]) + 1;
+      if (start === records.length) start = Math.max(0, records.length - limit);
+    } else if (anchor?.before) {
+      start = Math.max(0, end - limit);
+    }
+    return response({items:records.slice(start,Math.min(end,start+limit)), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 2 页');
+  records.unshift(...Array.from({length:10}, (_,i)=>({...records[0], id:'!'+String(i).padStart(2,'0')})));
+  await get('previous').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 3 页',
+    'an interior page must not be labeled as the first page while previous is enabled');
+  assert.equal(get('previous').disabled,false);
+  assert.equal(get('next').disabled,false);
+  await get('previous').onclick();
+  assert.equal(get('page-info').textContent,'第 1 / 3 页');
+  assert.equal(get('previous').disabled,true);
+  assert.equal(get('next').disabled,false);
+}
+
+async function memoryPagerShowsIntermediatePageWhenTwoPageListHasInteriorWindow() {
+  const records = Array.from({length:50}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1 : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  assert.equal(get('page-info').textContent,'第 1 / 3 页');
+  records.splice(45);
+  records.splice(0,10);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 3 页',
+    'an interior window in a two-page list needs a distinct middle page');
+  assert.equal(get('previous').disabled,false);
+  assert.equal(get('next').disabled,false);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 2 页');
+  assert.equal(get('next').disabled,true);
+}
+
+async function memoryPagerShowsLastPageForPartialTailOfSinglePageList() {
+  const records = Array.from({length:40}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1 : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  records.splice(1,18);
+  records.splice(-2);
+  await get('next').onclick();
+  assert.equal(records.length,20);
+  assert.equal(get('page-info').textContent,'第 2 / 2 页',
+    'a partial tail with earlier records must not be labeled as the first page');
+  assert.equal(get('previous').disabled,false);
+  assert.equal(get('next').disabled,true);
+}
+
 async function taskMemoryKeepsSourceAndOpeningConsistent() {
   const calls = [];
   const history = {state:null,replaceState(state){this.state=state;}};
@@ -2888,6 +2998,10 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await memoryPagerStaysAlignedWhenBrowsedRecordsAreRemoved();
   await memoryPagerStaysOnLastPageWhenEarlierRecordIsInserted();
   await memoryPagerReturnsToFirstPageAfterUnviewedRecordsAreRemoved();
+  await memoryPagerKeepsLastPageDisabledWhileAdvancingAfterPrefixRemoval();
+  await memoryPagerRealignsPreviousPageAfterEarlierInsertions();
+  await memoryPagerShowsIntermediatePageWhenTwoPageListHasInteriorWindow();
+  await memoryPagerShowsLastPageForPartialTailOfSinglePageList();
   await dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard();
   await experienceTabHandlesBootstrapFailure();
   await experiencesUseReadOnlyDetailAndBoundSession();
