@@ -1978,6 +1978,7 @@ async function agentConnectionsUseConsentAndInstanceTargets() {
   await page.run('loadAgents()');
   assert.match(page.get('agent-message').textContent, /timed out/);
   assert.match(page.get('agent-message').textContent, /same name/);
+  assert.match(page.get('agent-message').textContent, /disconnect.*original service/i);
   state.issues = ['kept_modified_skill'];
   await page.run('loadAgents()');
   assert.equal(page.get('agent-message').textContent, 'Connected to Hermes; your modified skill was preserved.');
@@ -2025,6 +2026,14 @@ async function conflictingDshCardShowsNoActions() {
   assert.equal(card.children.some(child => child.tag === 'button'), false);
   assert.equal(card.children.some(child => child.className === 'agent-actions'), false);
   assert.equal(card.children[1].className, 'agent-issue');
+  client.install_ids = ['dsh-one'];
+  client.cleanup_command = "jiuwen-memory disconnect dsh-one --home '/local/service home'";
+  await page.run("loadAgents()");
+  const retryCard = page.get('agent-cards').children[0];
+  assert.equal(retryCard.children[2].className, 'agent-note');
+  assert.equal(retryCard.children[3].className, 'agent-cleanup-command');
+  assert.equal(retryCard.children[3].textContent, client.cleanup_command);
+  assert.equal(retryCard.children.some(child => child.className === 'agent-actions'), false);
 }
 
 async function disconnectedDshWebImportsSharedHistory() {
@@ -3131,5 +3140,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await expiredSessionStopsPortalActions();
   await sharedPageManagesBothInstances();
   await modalDuplicateSubmission();
+  assert.match(html, /agentCleanupIncomplete:/);
+  assert.match(html, /cleanup_incomplete:'agentCleanupIncomplete'/);
   console.log('portal frontend fixed-behavior checks passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

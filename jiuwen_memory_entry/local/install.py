@@ -12,7 +12,7 @@ import json
 import logging
 import secrets
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -874,6 +874,14 @@ def _merge_entries(previous: list[EntryRef], updates: list[EntryRef]) -> list[En
                 for name in old.value:
                     if name.startswith("previous") or name == "new_parent":
                         value[name] = old.value[name]
+                if entry.layer == "mcp":
+                    retired = _retired_install_ids((old.value, entry.value))
+                    if retired:
+                        value["previous_install_id"] = retired[0]
+                    if len(retired) > 1:
+                        value["previous_install_ids"] = list(retired)
+                    else:
+                        value.pop("previous_install_ids", None)
             entry = replace(entry, created_file=old.created_file, value=value)
         merged[_entry_key(entry)] = entry
     return list(merged.values())
@@ -891,11 +899,17 @@ def _undo_pending_layer(
             ] = snapshot
     skipped = set(restore_snapshots(list(snapshots.values())))
     rollback_entries = [
-        entry for entry in entries if not entry.snapshots or entry.restore_side_effects
+        replace(entry, value=entry.undo_value) if entry.undo_value is not None else entry
+        for entry in entries
+        if not entry.snapshots or entry.restore_side_effects
     ]
     kept = _rollback_layers(host, host_install, rollback_entries) if rollback_entries else []
     kept_keys = {_entry_key(entry) for entry in kept}
     for entry in entries:
+        # A writer with an explicit undo value already reconciled its own entry
+        # even if a sibling edit prevented restoring the whole file.
+        if entry.undo_value is not None:
+            continue
         if entry.path in skipped and _entry_key(entry) not in kept_keys:
             kept.append(entry)
             kept_keys.add(_entry_key(entry))
@@ -939,11 +953,16 @@ def step_hosts(
             else:
                 raise ValidationError(f"{install.host} MCP configuration did not verify")
         checkpoint(pending)
-        for entry in pending:
-            if entry.layer == "mcp" and isinstance(entry.value, dict):
-                previous_install_id = entry.value.get("previous_install_id")
-                if host_install.orphaned_local_install(previous_install_id):
-                    host_install = replace(host_install, previous_install_id=previous_install_id)
+        previous_ids = _retired_install_ids(
+            (entry.value for entry in recorded if entry.layer == "mcp"),
+            host_install,
+        )
+        if previous_ids:
+            host_install = replace(
+                host_install,
+                previous_install_id=previous_ids[0],
+                previous_install_ids=previous_ids,
+            )
         pending = []
         if spec.skill_writer is not None:
             skill = spec.skill_writer()
@@ -976,6 +995,14 @@ def step_hosts(
                 kept = spec.hook_writer().rollback(host_install, old_hooks)
                 recorded = [e for e in recorded if not _is_hook_entry(e)]
                 checkpoint(kept)
+                if any(entry.cleanup_status == "incomplete" for entry in kept):
+                    raise ValueError(f"could not remove {install.host} hook configuration")
+            if spec.retired_cleaner is not None:
+                remaining = spec.retired_cleaner().cleanup_retired(host_install)
+                if remaining:
+                    raise ValueError(
+                        f"could not remove retired {install.host} hook configuration"
+                    )
     except Exception as exc:
         if isinstance(exc, PartialHostWriteError):
             checkpoint(exc.entries)
@@ -1328,7 +1355,7 @@ def _abort_connection(
 
 
 def _entry_record(entry: EntryRef) -> dict:
-    return {
+    record = {
         "path": str(entry.path),
         "section": entry.section,
         "layer": entry.layer,
@@ -1337,9 +1364,13 @@ def _entry_record(entry: EntryRef) -> dict:
         "raw": entry.raw,
         "value": entry.value,
     }
+    if entry.cleanup_status != "modified":
+        record["cleanup_status"] = entry.cleanup_status
+    return record
 
 
 def _entry_from_record(record: dict) -> EntryRef:
+    status = "incomplete" if record.get("cleanup_status") == "incomplete" else "modified"
     return EntryRef(
         path=Path(record.get("path", "-")),
         section=str(record.get("section", "")),
@@ -1350,6 +1381,7 @@ def _entry_from_record(record: dict) -> EntryRef:
         created_dirs=tuple(
             Path(path) for path in record.get("created_dirs", []) if isinstance(path, str)
         ),
+        cleanup_status=status,
     )
 
 
@@ -1418,6 +1450,14 @@ def finish_disconnect(
         _restore_takeover(install, host_install) if install.takeover else ({}, None, "")
     )
     kept = _rollback_layers(install.host, host_install, entries)
+    spec = HOSTS.get(install.host)
+    if spec is not None and spec.retired_cleaner is not None:
+        ref = install_instance_ref(install)
+        root = Path(ref.config_root) if ref.config_root else None
+        retired_kept = spec.retired_cleaner().cleanup_on_disconnect(
+            host_install, entries, root=root
+        )
+        kept = _merge_entries(kept, retired_kept)
     if pending is not None:
         kept.append(pending)
     _update_record(
@@ -1537,12 +1577,14 @@ def _set_hooks_locked(home, install, enabled, confirm):
                 if not writer.verify(host_install):
                     raise ValidationError(f"{install.host} hook configuration did not verify")
             except Exception as exc:
-                if isinstance(exc, PartialHostWriteError):
-                    updates = exc.entries
                 old_keys = {_entry_key(e) for e in old}
-                kept = writer.rollback(
-                    host_install, [e for e in updates if _entry_key(e) not in old_keys]
-                )
+                candidates = exc.entries if isinstance(exc, PartialHostWriteError) else updates
+                rollback_updates = [
+                    e
+                    for e in candidates
+                    if e.snapshots or e.restore_side_effects or _entry_key(e) not in old_keys
+                ]
+                kept = _undo_pending_layer(install.host, host_install, rollback_updates)
                 if kept:
                     records = [_entry_record(e) for e in _merge_entries(old, kept)]
                     _write_record(home, replace(install, entries=records))
@@ -1562,6 +1604,25 @@ def _set_hooks_locked(home, install, enabled, confirm):
                 _entry_record(entry) for entry in old if not _is_hook_entry(entry)
             ]
             records.extend(_entry_record(entry) for entry in kept)
+            if any(entry.cleanup_status == "incomplete" for entry in kept):
+                _write_record(home, replace(install, entries=records, takeover=takeover))
+                return ConnectResult(
+                    install_id=install_id,
+                    state="incomplete",
+                    message=f"could not remove {install.host} hook configuration",
+                )
+            spec = HOSTS.get(install.host)
+            if spec is not None and spec.retired_cleaner is not None:
+                ref = install_instance_ref(install)
+                root = Path(ref.config_root) if ref.config_root else None
+                remaining = spec.retired_cleaner().cleanup_retired(host_install, root=root)
+                if remaining:
+                    _write_record(home, replace(install, entries=records, takeover=takeover))
+                    return ConnectResult(
+                        install_id=install_id,
+                        state="incomplete",
+                        message=f"could not remove retired {install.host} hook configuration",
+                    )
             install = replace(install, hooks=False, entries=records, takeover=takeover)
         _write_record(home, install)
         return ConnectResult(
@@ -1576,6 +1637,28 @@ def _set_hooks_locked(home, install, enabled, confirm):
 # -- takeover ----------------------------------------------------------------- #
 
 
+def _retired_install_ids(
+    values: Iterable[object],
+    host_install: HostInstall | None = None,
+) -> tuple[str, ...]:
+    collected: list[str] = []
+    for value in values:
+        if not isinstance(value, dict):
+            continue
+        raw: list[object] = [value.get("previous_install_id")]
+        extra = value.get("previous_install_ids")
+        if isinstance(extra, (list, tuple)):
+            raw.extend(extra)
+        for candidate in raw:
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            if host_install is not None and not host_install.orphaned_local_install(candidate):
+                continue
+            if candidate not in collected:
+                collected.append(candidate)
+    return tuple(collected)
+
+
 def _host_install(home: MemoryHome, install: Installation, *, http_url: str = "") -> HostInstall:
     """Build the launch settings for this installation's interpreter and data directory."""
     try:
@@ -1583,17 +1666,9 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
     except OSError:
         interpreter = ""
     ref = install_instance_ref(install)
-    previous_install_id = ""
-    for entry in install.entries:
-        if entry.get("layer") != "mcp":
-            continue
-        value = entry.get("value")
-        if not isinstance(value, dict):
-            continue
-        candidate = value.get("previous_install_id")
-        if isinstance(candidate, str) and candidate:
-            previous_install_id = candidate
-            break
+    previous_ids = _retired_install_ids(
+        entry.get("value") for entry in install.entries if entry.get("layer") == "mcp"
+    )
     return HostInstall(
         install_id=install.install_id,
         host=install.host,
@@ -1602,7 +1677,8 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
         interpreter=interpreter,
         memory_home=str(home.root.resolve()),
         http_url=http_url,
-        previous_install_id=previous_install_id,
+        previous_install_id=previous_ids[0] if previous_ids else "",
+        previous_install_ids=previous_ids,
         profile=install.profile or (ref.profile if ref.profile != "default" else ""),
         edition=ref.edition,
         scope=ref.scope,

@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -22,8 +23,10 @@ from jiuwen_memory_entry.local import maintenance as maintenance_module
 from jiuwen_memory_entry.local import scan as scan_module
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexMcpWriter
+from jiuwen_memory_entry.local.hosts.dsh import DshHookWriter
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.install import connect, disconnect
+from jiuwen_memory_entry.local.locks import file_lock
 from jiuwen_memory_entry.local.scan import (
     SCAN_IGNORE_RESTORE_FAILED,
     ScanIgnoreSnapshot,
@@ -107,9 +110,9 @@ class FakeClient:
         FakeClient.reloads += 1
 
 
-@pytest.fixture
-def home(tmp_path, monkeypatch) -> MemoryHome:
-    memory_home = MemoryHome(tmp_path / "home")
+@pytest.fixture(name="home")
+def _home_fixture(tmp_path, monkeypatch, request) -> MemoryHome:
+    memory_home = MemoryHome(tmp_path / getattr(request, "param", "home"))
     init_home(memory_home, document_root=tmp_path / "docs", model=MODEL)
     monkeypatch.setattr(install_module, "ServiceClient", FakeClient)
     monkeypatch.setattr(maintenance_module, "ServiceClient", FakeClient)
@@ -135,7 +138,7 @@ def _hooks(tmp_path) -> dict:
     return json.loads((tmp_path / "codex" / "hooks.json").read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("host", ["codex", "hermes"])
+@pytest.mark.parametrize("host", ["codex", "dsh", "hermes"])
 def test_ambiguous_legacy_config_reports_a_specific_migration_issue(
     home, tmp_path, monkeypatch, host
 ):
@@ -148,19 +151,40 @@ def test_ambiguous_legacy_config_reports_a_specific_migration_issue(
     host_home = tmp_path / host
     host_home.mkdir()
     monkeypatch.setenv(f"JIUWEN_{host.upper()}_HOME", str(host_home))
-    config = host_home / ("config.toml" if host == "codex" else "config.yaml")
+    old_id = f"{host}-0000000000000000"
     entry = {
-        "command": sys.executable if host == "codex" else "python",
+        "command": sys.executable if host in {"codex", "dsh"} else "python",
         "args": ["-m", "jiuwen_memory_adapter.continuity.mcp"],
-        "env": {"JIUWEN_MEMORY_INSTALL": f"{host}-0000000000000000"},
+        "env": {"JIUWEN_MEMORY_INSTALL": old_id},
     }
-    data = {"mcp_servers": {"jiuwen-memory": entry}}
-    config.write_text(
-        tomlkit.dumps(data) if host == "codex" else yaml.safe_dump(data), encoding="utf-8",
-    )
+    if host == "dsh":
+        config = host_home / "profiles" / "desktop" / "cordis.patch.yml"
+        config.parent.mkdir(parents=True)
+        payload = [
+            {
+                "insert": [
+                    {
+                        "id": f"jiuwen-memory-{old_id[:8]}",
+                        "name": "@deepseek-ai/dsh-mcp-client",
+                        "config": {
+                            "serverName": "jiuwen-memory",
+                            "transport": "stdio",
+                            **entry,
+                        },
+                    }
+                ]
+            }
+        ]
+        config.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    else:
+        config = host_home / ("config.toml" if host == "codex" else "config.yaml")
+        data = {"mcp_servers": {"jiuwen-memory": entry}}
+        config.write_text(
+            tomlkit.dumps(data) if host == "codex" else yaml.safe_dump(data), encoding="utf-8",
+        )
     before = config.read_bytes()
 
-    result = connect(home, host, hooks=False)
+    result = connect(home, host, hooks=False, profile="desktop" if host == "dsh" else "")
 
     assert result.state == "incomplete" and result.issue == "legacy_host_config"
     assert "JIUWEN_MEMORY_HOME" in result.message
@@ -282,6 +306,646 @@ def test_connected_dsh_reconnect_repairs_missing_mcp_with_same_token(
     assert token_path.read_bytes() == token
     assert len(list(home.installs_dir.glob("*/install.json"))) == 1
     assert install_module._load_install(home, first.install_id).mcp_check == "verified"
+
+
+def test_dsh_reconnect_replaces_removed_local_install_and_transfers_skill(
+    home, tmp_path, monkeypatch
+):
+    root = tmp_path / "dsh"
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    patch = root / "profiles" / "desktop" / "cordis.patch.yml"
+    patch.parent.mkdir(parents=True)
+    user_patch = {"id": "user", "name": "user-plugin"}
+    patch.write_text(yaml.safe_dump([user_patch]), encoding="utf-8")
+    skill = root / "skills" / "jiuwen-memory" / "SKILL.md"
+    first = connect(home, "dsh", profile="desktop", confirm=lambda _: True)
+    assert first.state == "complete", first.message
+    assert skill.is_file()
+    (home.installs_dir / first.install_id).rename(tmp_path / "old-install")
+
+    second = connect(home, "dsh", profile="desktop", confirm=lambda _: True)
+
+    assert second.state == "complete", second.message
+    assert second.install_id != first.install_id
+    existing, managed = yaml.safe_load(patch.read_bytes())
+    assert existing == user_patch
+    (plugin,) = managed["insert"]
+    assert plugin["config"]["env"]["JIUWEN_MEMORY_INSTALL"] == second.install_id
+    assert not disconnect(home, second.install_id)
+    assert yaml.safe_load(patch.read_bytes()) == [user_patch]
+    assert not skill.exists()
+    assert not skill.with_name(".jiuwen-memory.json").exists()
+
+
+def _connect_dsh(home, *, hooks=True):
+    return connect(home, "dsh", profile="desktop", hooks=hooks, confirm=lambda _: True)
+
+
+def _retire_dsh(home, tmp_path):
+    first = _connect_dsh(home)
+    assert first.state == "complete", first.message
+    (home.installs_dir / first.install_id).rename(tmp_path / "old-install")
+    return first.install_id
+
+
+def _assert_dsh_owner(home, dsh, install_id):
+    stored = install_module._load_install(home, install_id)
+    assert stored.state == install_module.STATE_CONNECTED
+    assert {e["layer"] for e in stored.entries} == {"mcp", "skill", "hook"}
+    launch = install_module._host_install(home, stored)
+    assert HOSTS["dsh"].mcp_writer().verify(launch)
+    assert HOSTS["dsh"].skill_writer().verify(launch)
+    assert DshHookWriter.verify(launch)
+    manifest = dsh.root / "skills/jiuwen-memory/.jiuwen-memory.json"
+    assert json.loads(manifest.read_bytes())["install_ids"] == [install_id]
+    assert set(json.loads(dsh.marker.read_bytes())["installations"]) == {install_id}
+
+
+def test_dsh_connect_competing_service_homes_keep_one_owner(home, tmp_path, monkeypatch, dsh):
+    other = MemoryHome(tmp_path / "other")
+    init_home(other, document_root=tmp_path / "other-docs", model=MODEL)
+    ready = threading.Barrier(2)
+    monkeypatch.setattr(install_module, "check_bridge", lambda *_: ready.wait(timeout=5))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(_connect_dsh, (home, other)))
+
+    assert sorted(r.state for r in results) == ["complete", "incomplete"], results
+    (winner, ok), (loser, failed) = sorted(
+        zip((home, other), results, strict=True), key=lambda pair: pair[1].state
+    )
+    assert failed.issue == "host_config_conflict"
+    assert not install_module._load_install(loser, failed.install_id).entries
+    assert not disconnect(loser, failed.install_id)
+    _assert_dsh_owner(winner, dsh, ok.install_id)
+
+
+def test_dsh_failed_desktop_handover_preserves_concurrent_web_connect(
+    home, tmp_path, monkeypatch, dsh
+):
+    old_id = _retire_dsh(home, tmp_path)
+    (dsh.root / "profiles/web").mkdir()
+    written, release = threading.Event(), threading.Event()
+    verify = DshHookWriter.verify
+
+    def verify_hook(install):
+        if install.profile == "web":
+            return verify(install)
+        written.set()
+        assert release.wait(timeout=5)
+        return False
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(DshHookWriter, "verify", staticmethod(verify_hook))
+        desktop = pool.submit(_connect_dsh, home)
+        try:
+            assert written.wait(timeout=5)
+            web = connect(home, "dsh", profile="web", hooks=True, confirm=lambda _: True)
+        finally:
+            release.set()
+        failed = desktop.result(timeout=5)
+
+    assert web.state == "complete", web.message
+    assert failed.state == "incomplete" and "did not verify" in failed.message
+    stored = install_module._load_install(home, failed.install_id)
+    assert {e["layer"] for e in stored.entries} == {"mcp", "skill"}
+    assert set(json.loads(dsh.marker.read_bytes())["installations"]) == {old_id, web.install_id}
+    assert not dsh.removed
+    retried = _connect_dsh(home)
+    assert retried.state == "complete" and retried.install_id == failed.install_id
+    assert not disconnect(home, retried.install_id)
+    assert dsh.removed == ["desktop"]
+    _assert_dsh_owner(home, dsh, web.install_id)
+
+
+def test_dsh_hook_reconnect_hands_over_removed_local_install(home, tmp_path, dsh):
+    first_id = _retire_dsh(home, tmp_path)
+    assert dsh.installed["desktop"] is True
+
+    second = _connect_dsh(home)
+
+    assert second.state == "complete", second.message
+    assert second.install_id != first_id
+    records = json.loads(dsh.marker.read_bytes())["installations"]
+    assert set(records) == {second.install_id}
+    assert records.get(second.install_id, {}).get("added_profiles") == ["desktop"]
+    assert not disconnect(home, second.install_id)
+    assert dsh.installed["desktop"] is False
+    assert not dsh.marker.exists()
+
+
+def test_dsh_default_reconnect_cleans_retired_hook_for_later_enable(home, tmp_path, dsh):
+    _retire_dsh(home, tmp_path)
+
+    second = _connect_dsh(home, hooks=False)
+    assert second.state == "complete", second.message
+    assert dsh.installed["desktop"] is False
+    assert not dsh.marker.exists()
+
+    assert not disconnect(home, second.install_id)
+    third = _connect_dsh(home)
+    assert third.state == "complete", third.message
+    assert dsh.installed["desktop"] is True
+
+
+@pytest.fixture(name="failed_cleanup")
+def _failed_cleanup_fixture(home, tmp_path, dsh):
+    _retire_dsh(home, tmp_path)
+
+    dsh.allow_remove = False
+    failed = _connect_dsh(home, hooks=False)
+    assert failed.state == "incomplete"
+    assert "could not remove retired dsh hook configuration" in failed.message
+    assert dsh.installed["desktop"] is True
+    assert dsh.marker.is_file()
+    return failed.install_id
+
+
+def test_dsh_reconnect_retries_retired_cleanup(home, dsh, failed_cleanup):
+    dsh.allow_remove = True
+    retried = _connect_dsh(home, hooks=False)
+    assert retried.state == "complete", retried.message
+    assert retried.install_id == failed_cleanup
+    assert dsh.installed["desktop"] is False
+    assert not dsh.marker.exists()
+
+
+def test_dsh_default_reconnect_cleanup_failure_then_disconnect(home, dsh, failed_cleanup, capsys):
+    code = cli.main(["disconnect", failed_cleanup, "--home", str(home.root)])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "cleanup incomplete" in out
+    assert "modified by user" not in out
+    assert str(dsh.marker) in out
+    assert dsh.marker.is_file()
+
+    dsh.allow_remove = True
+    assert cli.main(["disconnect", failed_cleanup, "--home", str(home.root)]) == 0
+    assert dsh.installed["desktop"] is False
+    assert not dsh.marker.exists()
+
+    reconnected = _connect_dsh(home)
+    assert reconnected.state == "complete", reconnected.message
+    assert dsh.installed["desktop"] is True
+
+
+@pytest.mark.parametrize("action", ["disconnect", "disable"])
+def test_dsh_cleans_retired_hook_in_recorded_config_root(
+    home, monkeypatch, dsh, failed_cleanup, action
+):
+    other_root = dsh.root.with_name("other-dsh")
+    (other_root / "profiles" / "desktop").mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(other_root))
+    dsh.allow_remove = True
+
+    if action == "disconnect":
+        assert not disconnect(home, failed_cleanup)
+    else:
+        assert install_module.set_hooks(home, failed_cleanup, False).state == "complete"
+    assert dsh.installed["desktop"] is False
+    assert not dsh.marker.exists()
+
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(dsh.root))
+    reconnected = _connect_dsh(home)
+    assert reconnected.state == "complete", reconnected.message
+
+
+@pytest.mark.parametrize("retry", ["connect", "disconnect"])
+def test_dsh_cleanup_after_failed_hook_verification(home, tmp_path, monkeypatch, dsh, retry):
+    _retire_dsh(home, tmp_path)
+    dsh.installed["desktop"] = False
+    dsh.allow_remove = False
+    with monkeypatch.context() as patch:
+        patch.setattr(DshHookWriter, "verify", staticmethod(lambda _inst: False))
+        failed = _connect_dsh(home)
+    assert failed.state == "incomplete"
+    assert dsh.installed["desktop"] is True
+    assert set(json.loads(dsh.marker.read_bytes())["installations"]) == {failed.install_id}
+    if retry == "connect":
+        assert _connect_dsh(home, hooks=False).state == "incomplete"
+        dsh.allow_remove = True
+        retried = _connect_dsh(home, hooks=False)
+        assert retried.state == "complete", retried.message
+    else:
+        dsh.allow_remove = True
+        assert not disconnect(home, failed.install_id)
+    assert dsh.installed["desktop"] is False
+    assert not dsh.marker.exists()
+    if retry == "disconnect":
+        assert _connect_dsh(home).state == "complete"
+
+
+@pytest.mark.parametrize("home", ["my memory home"], indirect=True)
+def test_dsh_hook_disable_and_cli_retry_with_spaced_home(home, tmp_path, monkeypatch, dsh, capsys):
+    _retire_dsh(home, tmp_path)
+    taken = _connect_dsh(home)
+    assert taken.state == "complete", taken.message
+
+    dsh.allow_remove = False
+    disabled = install_module.set_hooks(home, taken.install_id, False)
+    assert disabled.state == "incomplete"
+    assert install_module.select_install(home, "dsh", install_id=taken.install_id).hooks
+
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(home.root))
+    code = cli.main(["disconnect", taken.install_id])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "cleanup incomplete" in out
+    assert "modified by user" not in out
+    assert f"--home '{home.root}'" in out or f'--home "{home.root}"' in out
+
+    dsh.allow_remove = True
+    assert cli.main(["disconnect", taken.install_id, "--home", str(home.root)]) == 0
+    assert not dsh.marker.exists()
+
+
+def test_dsh_missing_marker_retries_without_uninstalling(home, dsh):
+    from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, run_action
+
+    first = _connect_dsh(home)
+    assert first.state == "complete"
+    dsh.marker.unlink()
+
+    result = run_action(home, "disconnect", first.install_id)
+    assert result["issues"] == ["cleanup_incomplete"]
+    assert dsh.removed == []
+    manager = PortalAgentConnections(home, lambda *_: True)
+    cards = manager.request({"action": "status"}, None)["clients"]
+    card = next(c for c in cards if c.get("install_ids") == [first.install_id])
+    assert card["conflict"] and card["target"] is None
+    command = shlex.split(card["cleanup_command"])
+    assert command == ["jiuwen-memory", "disconnect", first.install_id, "--home", str(home.root)]
+
+    dsh.installed["desktop"] = None  # Plugin query failed.
+    assert cli.main(command[1:]) == 1
+    dsh.installed["desktop"] = False  # Removed in DSH.
+    assert cli.main(command[1:]) == 0
+    assert dsh.removed == []
+    retry = _connect_dsh(home)
+    assert retry.state == "complete" and dsh.installed["desktop"]
+
+
+@pytest.mark.parametrize("preinstalled", [False, True])
+def test_dsh_clean_reinstall_can_disconnect_and_reconnect(home, tmp_path, dsh, preinstalled):
+    dsh.installed["desktop"] = preinstalled
+    first = _connect_dsh(home)
+    assert first.state == "complete"
+    dsh.root.rename(tmp_path / "previous-dsh")
+    kept = disconnect(home, first.install_id)
+    assert [e.cleanup_status for e in kept] == ([] if preinstalled else ["incomplete"])
+    assert not dsh.root.exists()
+    stored = install_module._load_install(home, first.install_id)
+    assert stored.state == install_module.STATE_DISCONNECTED
+    (dsh.root / "profiles" / "desktop").mkdir(parents=True)
+    dsh.installed["desktop"] = False
+    assert not disconnect(home, first.install_id)
+    assert not dsh.removed
+    assert _connect_dsh(home).state == "complete"
+
+
+@pytest.mark.parametrize("layer", ["hook", "mcp"])
+def test_dsh_disconnect_retries_only_the_locked_layer(home, dsh, monkeypatch, layer):
+    first = _connect_dsh(home)
+    assert first.state == "complete"
+    lock = "jiuwen-memory.json.lock" if layer == "hook" else "jiuwen-memory-mcp.lock"
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.hosts.dsh.file_lock", lambda path, **_kw: file_lock(path)
+    )
+    with file_lock(dsh.root / lock):
+        kept = disconnect(home, first.install_id)
+    assert [(e.layer, e.cleanup_status) for e in kept] == [(layer, "incomplete")]
+    stored = install_module._load_install(home, first.install_id)
+    assert stored.state == install_module.STATE_DISCONNECTED
+    assert (dsh.root / "profiles/desktop/cordis.patch.yml").exists() == (layer == "mcp")
+    assert not disconnect(home, first.install_id)
+    assert dsh.removed == ["desktop"]
+
+
+def test_dsh_corrupt_plugin_record_does_not_abort_disconnect(home, dsh, failed_cleanup):
+    dsh.marker.write_text("{corrupt", encoding="utf-8")
+    kept = disconnect(home, failed_cleanup)
+    assert len(kept) == 1 and kept[0].path == dsh.marker
+    stored = install_module._load_install(home, failed_cleanup)
+    assert stored.state == install_module.STATE_DISCONNECTED
+
+    dsh.marker.unlink()
+    dsh.allow_remove = True
+    assert not disconnect(home, failed_cleanup)
+    assert not dsh.marker.exists()
+
+
+def test_dsh_unreadable_record_retry_preserves_preinstalled_plugin(
+    home, tmp_path, dsh
+):
+    dsh.installed["desktop"] = True
+    _retire_dsh(home, tmp_path)
+    record_file = dsh.marker
+    original_record = record_file.read_bytes()
+
+    record_file.write_text("{corrupt", encoding="utf-8")
+    failed = _connect_dsh(home, hooks=False)
+    assert failed.state == "incomplete"
+    kept = disconnect(home, failed.install_id)
+    assert len(kept) == 1 and kept[0].path == record_file
+
+    record_file.write_bytes(original_record)
+    assert not disconnect(home, failed.install_id)
+    assert dsh.removed == []
+    assert dsh.installed["desktop"] is True
+    assert not record_file.exists()
+
+
+def test_dsh_takeover_disconnect_retry_preserves_current_record_when_unreadable(
+    home, tmp_path, dsh, capsys
+):
+    _retire_dsh(home, tmp_path)
+
+    taken = _connect_dsh(home)
+    assert taken.state == "complete", taken.message
+    record_file = dsh.marker
+    saved_record = record_file.read_bytes()
+
+    record_file.write_text("{corrupt", encoding="utf-8")
+    dsh.allow_remove = False
+    assert cli.main(["disconnect", taken.install_id, "--home", str(home.root)]) == 1
+    assert capsys.readouterr().out.count("jiuwen-memory disconnect") == 1
+    stored = install_module._load_install(home, taken.install_id)
+    sections = {entry.get("section") for entry in stored.entries if entry.get("layer") == "hook"}
+    assert sections == {"plugin", "retired_plugin"}
+
+    record_file.write_bytes(saved_record)
+    dsh.allow_remove = True
+    assert cli.main(["disconnect", taken.install_id, "--home", str(home.root)]) == 0
+    assert dsh.installed["desktop"] is False
+    assert not record_file.exists()
+
+
+def test_set_hooks_repeat_enable_partial_write_error_keeps_and_cleans_side_effect(
+    home, dsh
+):
+    (dsh.root / "profiles" / "web").mkdir(parents=True)
+    dsh.installed["desktop"] = True
+    dsh.installed["web"] = False
+
+    first = _connect_dsh(home)
+    assert first.state == "complete", first.message
+    dsh.installed["desktop"] = False
+    dsh.allow_remove = False
+
+    dsh.allow_web_add = False
+    # Force merge across both profiles to trigger PartialHostWriteError on repeat enable.
+    stored = install_module._load_install(home, first.install_id)  # pylint: disable=protected-access
+    multi_instance = replace(stored.instance, profile="") if stored.instance else None
+    install_module._write_record(  # pylint: disable=protected-access
+        home, replace(stored, profile="", instance=multi_instance)
+    )
+
+    result = install_module.set_hooks(home, first.install_id, True, confirm=lambda _: True)
+    assert result.state == "incomplete"
+    assert dsh.installed["desktop"] is True
+    records = json.loads(dsh.marker.read_bytes())["installations"]
+    assert "desktop" in records.get(first.install_id, {}).get("added_profiles", [])
+
+    dsh.allow_remove = True
+    assert not disconnect(home, first.install_id)
+    assert dsh.installed["desktop"] is False
+    assert not dsh.marker.exists()
+
+
+def test_custom_host_retired_cleaner_port_and_cli_without_host_branches(
+    home, tmp_path, monkeypatch, capsys
+):
+    from unittest.mock import Mock
+
+    from jiuwen_memory_entry.local.hosts import EntryRef
+    from jiuwen_memory_entry.local.hosts.registry import HostSpec
+
+    marker = tmp_path / "custom-host" / "retired.json"
+    marker.parent.mkdir()
+    marker.write_text("{}", encoding="utf-8")
+    writer = Mock()
+    writer.merge.return_value = [EntryRef(marker.with_name("mcp.json"), "mcp", {})]
+    writer.verify.return_value = True
+    writer.rollback.return_value = []
+    pending = EntryRef(
+        marker, "retired_plugin", {}, layer="hook", cleanup_status="incomplete"
+    )
+    cleaner = Mock()
+    cleaner.cleanup_retired.return_value = [pending]
+
+    def cleanup(_install, _entries, *, root):
+        assert root == marker.parent
+        if not cleaner.cleanup_retired.return_value:
+            marker.unlink()
+        return cleaner.cleanup_retired.return_value
+
+    cleaner.cleanup_on_disconnect.side_effect = cleanup
+    plain = HostSpec(
+        "plainhost", HOSTS["dsh"].capabilities, lambda: writer,
+        instance=lambda **_kw: {"config_root": str(marker.parent)},
+    )
+    custom = replace(
+        plain, name="customhost", hook_writer=lambda: writer, retired_cleaner=lambda: cleaner,
+    )
+    monkeypatch.setitem(HOSTS, plain.name, plain)
+    monkeypatch.setitem(HOSTS, custom.name, custom)
+
+    plain_ok = connect(home, "plainhost", hooks=False, confirm=lambda _: True)
+    assert plain_ok.state == "complete", plain_ok.message
+    assert cli.main(["disconnect", plain_ok.install_id, "--home", str(home.root)]) == 0
+
+    failed = connect(home, "customhost", hooks=False, confirm=lambda _: True)
+    assert failed.state == "incomplete"
+    cleaner.cleanup_retired.assert_called_once()
+
+    assert cli.main(["disconnect", failed.install_id, "--home", str(home.root)]) == 1
+    out = capsys.readouterr().out
+    assert "cleanup incomplete" in out
+    assert "modified by user" not in out
+
+    cleaner.cleanup_retired.return_value = []
+    assert cli.main(["disconnect", failed.install_id, "--home", str(home.root)]) == 0
+    assert not marker.exists()
+
+
+def test_dsh_repeat_enable_verify_and_remove_failure_stays_synced(
+    home, monkeypatch, dsh
+):
+    dsh.installed["desktop"] = True
+    first = _connect_dsh(home)
+    assert first.state == "complete", first.message
+    dsh.installed["desktop"] = False
+    dsh.allow_remove = False
+
+    monkeypatch.setattr(DshHookWriter, "verify", staticmethod(lambda _inst: False))
+    result = install_module.set_hooks(home, first.install_id, True, confirm=lambda _: True)
+    assert result.state == "incomplete"
+
+    dsh.allow_remove = True
+    assert not disconnect(home, first.install_id)
+    assert dsh.installed["desktop"] is False
+    assert not dsh.marker.exists()
+
+
+def test_jiuwenswarm_repeat_connect_preserves_original_previous_on_disconnect(
+    home, tmp_path, monkeypatch
+):
+    config = tmp_path / "swarm.yaml"
+    previous = dict(connection="local", install_id="user-prev-id", project="user-prev-project")
+    original = {"memory": {"builtin": {"jiuwen": previous}}}
+    config.write_text(yaml.safe_dump(original), encoding="utf-8")
+    monkeypatch.setenv("JIUWEN_SWARM_CONFIG", str(config))
+
+    first = connect(home, "jiuwenswarm", confirm=lambda _: True)
+    assert first.state == "complete", first.message
+    second = connect(home, "jiuwenswarm", confirm=lambda _: True)
+    assert second.state == "complete", second.message
+    assert second.install_id == first.install_id
+
+    assert not disconnect(home, first.install_id)
+    assert yaml.safe_load(config.read_text(encoding="utf-8")) == original
+
+
+def test_dsh_hook_verify_failure_keeps_inherited_plugin(home, tmp_path, monkeypatch, dsh):
+    _retire_dsh(home, tmp_path)
+    before_json = dsh.marker.read_bytes()
+
+    monkeypatch.setattr(DshHookWriter, "verify", staticmethod(lambda _inst: False))
+    second = _connect_dsh(home)
+
+    assert second.state == "incomplete"
+    assert dsh.removed == []
+    assert dsh.installed["desktop"] is True
+    assert dsh.marker.read_bytes() == before_json
+
+
+def test_set_hooks_repeat_enable_verify_failure_keeps_existing_record(
+    home, monkeypatch, dsh
+):
+    first = _connect_dsh(home)
+    assert first.state == "complete", first.message
+    record_file = dsh.marker
+    before_json = record_file.read_bytes()
+    dsh.installed["desktop"] = False
+
+    monkeypatch.setattr(DshHookWriter, "verify", staticmethod(lambda _inst: False))
+    result = install_module.set_hooks(home, first.install_id, True, confirm=lambda _: True)
+
+    assert result.state == "incomplete"
+    assert dsh.removed == ["desktop"]
+    assert dsh.installed["desktop"] is False
+    assert record_file.read_bytes() == before_json
+
+
+@pytest.fixture(name="workbuddy_stale_env")
+def _workbuddy_stale_env_fixture(home, tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import HostInstall
+    from jiuwen_memory_entry.local.hosts.skill import MemorySkillWriter
+    from jiuwen_memory_entry.local.hosts.workbuddy import WorkBuddyMcpWriter
+
+    root = tmp_path / "workbuddy"
+    root.mkdir()
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_HOME", str(root))
+    monkeypatch.setenv("JIUWEN_CODEBUDDY_HOME", str(tmp_path / "codebuddy"))
+    interpreter = home.interpreter_file.read_text(encoding="utf-8").strip()
+    writer = WorkBuddyMcpWriter()
+    skill_writer = MemorySkillWriter()
+
+    old_ids = ("workbuddy-0000000000000000", "workbuddy-1111111111111111")
+    for old_id in old_ids:
+        (home.installs_dir / old_id).mkdir(parents=True)
+        old = HostInstall(
+            old_id, "workbuddy", old_id, "default",
+            edition="community", interpreter=interpreter,
+            memory_home=str(home.root.resolve()),
+        )
+        writer.merge(old)
+        skill_writer.merge(old)
+    for old_id in old_ids:
+        (home.installs_dir / old_id).rmdir()
+    return root, old_ids, writer
+
+
+def test_workbuddy_reconnect_cleans_multiple_removed_installs_and_transfers_skill(
+    home, workbuddy_stale_env
+):
+    root, _old_ids, _writer = workbuddy_stale_env
+    mcp_path = root / "mcp.json"
+    assert len(json.loads(mcp_path.read_text(encoding="utf-8"))["mcpServers"]) == 2
+    current = connect(home, "workbuddy", edition="community", confirm=lambda _: True)
+
+    assert current.state == "complete", current.message
+    _assert_workbuddy_recovery(home, root, current.install_id)
+
+
+def _assert_workbuddy_recovery(home, root, install_id):
+    mcp_path = root / "mcp.json"
+    skill = root / "skills" / "jiuwen-memory" / "SKILL.md"
+    servers = json.loads(mcp_path.read_text(encoding="utf-8"))["mcpServers"]
+    assert len(servers) == 1
+    (server_entry,) = servers.values()
+    assert server_entry["env"]["JIUWEN_MEMORY_INSTALL"] == install_id
+    manifest = json.loads(skill.with_name(".jiuwen-memory.json").read_text(encoding="utf-8"))
+    assert manifest["install_ids"] == [install_id]
+
+    assert not disconnect(home, install_id)
+    assert json.loads(mcp_path.read_text(encoding="utf-8"))["mcpServers"] == {}
+    assert not skill.exists()
+    assert not skill.with_name(".jiuwen-memory.json").exists()
+
+
+def test_workbuddy_retry_merges_retired_install_ids_for_skill_cleanup(
+    home, workbuddy_stale_env
+):
+    root, (_first_id, second_id), writer = workbuddy_stale_env
+    skill = root / "skills" / "jiuwen-memory" / "SKILL.md"
+    mcp_path = root / "mcp.json"
+    second_key = writer._server_name_for_id(second_id)  # pylint: disable=protected-access
+    mcp_data = json.loads(mcp_path.read_text(encoding="utf-8"))
+    second = mcp_data["mcpServers"].get(second_key)
+    assert second is not None
+    del second["env"]["JIUWEN_MEMORY_HOME"]
+    mcp_path.write_text(json.dumps(mcp_data), encoding="utf-8")
+    original_skill = skill.read_bytes()
+    skill.write_bytes(b"user edited\n")
+
+    first_try = connect(home, "workbuddy", edition="community", confirm=lambda _: True)
+    assert first_try.state == "incomplete" and first_try.issue == "skill_config_conflict"
+
+    skill.write_bytes(original_skill)
+    mcp_data = json.loads(mcp_path.read_text(encoding="utf-8"))
+    second = mcp_data["mcpServers"].get(second_key)
+    assert second is not None
+    second["env"]["JIUWEN_MEMORY_HOME"] = str(home.root.resolve())
+    mcp_path.write_text(json.dumps(mcp_data), encoding="utf-8")
+
+    retried = connect(home, "workbuddy", edition="community", confirm=lambda _: True)
+    assert retried.state == "complete", retried.message
+    manifest = json.loads(skill.with_name(".jiuwen-memory.json").read_text(encoding="utf-8"))
+    assert manifest["install_ids"] == [retried.install_id]
+    assert not disconnect(home, retried.install_id)
+    assert not skill.exists()
+    assert not skill.with_name(".jiuwen-memory.json").exists()
+
+
+def test_workbuddy_reconnect_cleans_removed_local_install_and_transfers_skill(
+    home, tmp_path, monkeypatch
+):
+    root = tmp_path / "workbuddy"
+    root.mkdir()
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_HOME", str(root))
+    monkeypatch.setenv("JIUWEN_CODEBUDDY_HOME", str(tmp_path / "codebuddy"))
+    skill = root / "skills" / "jiuwen-memory" / "SKILL.md"
+
+    first = connect(home, "workbuddy", edition="community", confirm=lambda _: True)
+    assert first.state == "complete", first.message
+    assert skill.is_file()
+    (home.installs_dir / first.install_id).rename(tmp_path / "old-workbuddy")
+
+    second = connect(home, "workbuddy", edition="community", confirm=lambda _: True)
+
+    assert second.state == "complete", second.message
+    assert second.install_id != first.install_id
+    _assert_workbuddy_recovery(home, root, second.install_id)
 
 
 def test_connected_dsh_reconnect_reports_modified_mcp_without_rewriting(
@@ -737,7 +1401,7 @@ def test_hermes_reconnect_keeps_modified_skill_and_rechecks_mcp(home, tmp_path, 
 
 
 def test_concurrent_connects_keep_both_connections(home, tmp_path, monkeypatch):
-    from jiuwen_memory_entry.local.hosts.dsh import DshHookWriter, DshMcpWriter
+    from jiuwen_memory_entry.local.hosts.dsh import DshMcpWriter
 
     dsh_home = tmp_path / "dsh"
     (dsh_home / "profiles" / "desktop").mkdir(parents=True)

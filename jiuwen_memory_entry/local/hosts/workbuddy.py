@@ -14,6 +14,7 @@ from jiuwen_memory_entry.local.hosts import (
     EntryRef,
     HostConfigConflict,
     HostInstall,
+    LegacyHostConfigConflict,
     atomic_host_text,
     configured_host_home,
     windows_desktop,
@@ -262,13 +263,26 @@ class WorkBuddyMcpWriter:
     requires_plugin = False
 
     @staticmethod
-    def _server_name(install: HostInstall) -> str:
-        suffix = hashlib.sha256(install.install_id.encode("utf-8")).hexdigest()[:8]
+    def _server_name_for_id(install_id: str) -> str:
+        suffix = hashlib.sha256(install_id.encode("utf-8")).hexdigest()[:8]
         return SERVER_PREFIX + suffix
+
+    @staticmethod
+    def _server_name(install: HostInstall) -> str:
+        return WorkBuddyMcpWriter._server_name_for_id(install.install_id)
 
     @staticmethod
     def _lock_path(path: Path) -> Path:
         return path.parent.parent / f".{path.parent.name}.{path.name}.lock"
+
+    @classmethod
+    def _stale_servers(cls, install: HostInstall, servers: dict) -> dict[str, str]:
+        stale: dict[str, str] = {}
+        for existing_name, existing_entry in servers.items():
+            stale_id = install.stale_mcp_install_id(existing_entry)
+            if stale_id and existing_name == cls._server_name_for_id(stale_id):
+                stale[existing_name] = stale_id
+        return stale
 
     def merge(self, install: HostInstall) -> list[EntryRef]:
         from jiuwen_memory_entry.local.hosts.jsonc import edit_server
@@ -290,29 +304,51 @@ class WorkBuddyMcpWriter:
                 servers = data.get("mcpServers", {})
                 if not isinstance(servers, dict):
                     raise ValueError(f"{path}: 'mcpServers' is not an object")
-                if name in servers and not install.owned_mcp_server(servers[name]):
+                stale = self._stale_servers(install, servers)
+                same_entry = servers.get(name)
+                same_unowned = (
+                    name in servers
+                    and not install.owned_mcp_server(same_entry)
+                    and name not in stale
+                )
+                if same_unowned:
+                    if install.legacy_mcp_without_home(same_entry):
+                        raise LegacyHostConfigConflict()
                     raise HostConfigConflict(
                         f"{path}: the existing {name} server was modified"
                     )
-                if servers.get(name) == launch:
-                    after = text
-                else:
-                    after = edit_server(text, data, name, launch)
+                after = text
+                current_data = data
+                if servers.get(name) != launch:
+                    after = edit_server(after, current_data, name, launch)
+                    current_data = _parse_jsonc(path, after)
+                for stale_name in stale:
+                    if stale_name == name:
+                        continue
+                    after = edit_server(after, current_data, stale_name, None)
+                    current_data = _parse_jsonc(path, after)
+                if after != text:
                     atomic_host_text(path, after)
             snapshot = FileSnapshot(path, before, after, lock_path)
+            stale_ids = list(dict.fromkeys(stale.values()))
+            value = {
+                "install_id": install.install_id,
+                "scope": scope,
+                "name": name,
+                "edition": edition,
+                "project_root": install.project_root,
+                "entry": launch,
+                "new_parent": "mcpServers" not in data,
+            }
+            if stale_ids:
+                value["previous_install_id"] = stale_ids[0]
+            if len(stale_ids) > 1:
+                value["previous_install_ids"] = stale_ids
             return [
                 EntryRef(
                     path=path,
                     section=f"mcpServers.{name}",
-                    value={
-                        "install_id": install.install_id,
-                        "scope": scope,
-                        "name": name,
-                        "edition": edition,
-                        "project_root": install.project_root,
-                        "entry": launch,
-                        "new_parent": "mcpServers" not in data,
-                    },
+                    value=value,
                     raw=name,
                     layer="mcp",
                     created_file=before is None,
