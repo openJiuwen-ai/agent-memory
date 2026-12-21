@@ -334,7 +334,8 @@ ul.portrait-object-list li::before {
     .activity-tick.edge-start { left:0; transform:none; }
     .activity-tick.edge-end { left:auto; right:0; transform:none; }
     .activity-tick.month-tick { position:relative; left:auto; transform:none; align-self:start; min-width:0; text-align:center; overflow:hidden; container:activity-month-tick / inline-size; }
-    @container activity-month-tick (max-width:27px) { .activity-tick.month-tick > span { visibility:hidden; } }
+    .activity-tick.month-tick:last-child { overflow:visible; }
+    @container activity-month-tick (max-width:27px) { .activity-tick.month-tick:not(:last-child) > span { visibility:hidden; } .activity-tick.month-tick:last-child > span { position:absolute; right:0; top:0; } }
     .activity-panel[data-range="365"] .activity-plot-wrap { --bar-gap:0px; --bar-min:3px; --bar-max:3px; }
     .activity-panel[data-range="90"] .activity-plot-wrap { --bar-gap:2px; --bar-min:4px; --bar-max:10px; }
     .activity-panel[data-range="30"] .activity-plot-wrap { --bar-gap:4px; --bar-min:6px; --bar-max:18px; }

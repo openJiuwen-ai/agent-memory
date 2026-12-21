@@ -20,6 +20,9 @@ assert.doesNotMatch(html, /data:image\/[^,]*;base64,/i);
 assert.ok(html.includes('grid-template-columns:repeat(var(--activity-day-count),minmax(var(--bar-min),1fr))'), 'bars and date axis must share the daily column grid');
 assert.ok(html.includes('min-width:max(100%, calc(var(--activity-day-count) * (var(--bar-min) + var(--bar-gap)) - var(--bar-gap) + 4px))'), 'plot width must scale with displayed days');
 assert.ok(html.includes('.activity-panel[data-range="365"] .activity-plot-wrap { --bar-gap:0px; --bar-min:3px;'), 'year view must reserve readable bar width and scroll when needed');
+assert.ok(html.includes('.activity-tick.month-tick:last-child { overflow:visible; }'), 'trailing month tick must not clip its label');
+assert.ok(html.includes('.activity-tick.month-tick:not(:last-child) > span { visibility:hidden; }'), 'narrow month hiding must spare the trailing month label');
+assert.ok(html.includes('.activity-tick.month-tick:last-child > span { position:absolute; right:0; top:0; }'), 'narrow trailing month label must align to the right edge');
 
 class Element {
   constructor(tag = 'div') {
