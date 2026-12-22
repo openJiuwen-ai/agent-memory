@@ -23,6 +23,7 @@ from jiuwen_memory.api import (
     PERSONAL_OPERATOR_VIEW,
     ConflictError,
     LocalTokenStore,
+    NotFoundError,
     PermissionDeniedError,
     Role,
     Scope,
@@ -580,7 +581,8 @@ def test_same_scope_installations_use_distinct_job_partitions(scenario):
         assert second.recent_jobs([scenario.source_key]) == []
 
 
-def test_shared_activity_runs_queued_imports_in_order(scenario, monkeypatch):
+@pytest.mark.parametrize("stop_first", [False, True])
+def test_shared_activity_runs_queued_imports_in_order(scenario, monkeypatch, stop_first):
     activity = PortalImportActivity()
     queued = [scenario.add_source("hermes-first"), scenario.add_source("hermes-second")]
     entered = Event()
@@ -590,10 +592,13 @@ def test_shared_activity_runs_queued_imports_in_order(scenario, monkeypatch):
 
     def paused_scan(*args, **kwargs):
         if not kwargs["dry_run"]:
+            grant_check = scenario.engine_options["grant_check"]
             if not entered.is_set():
                 entered.set()
                 assert release.wait(10)
             order.append(args[1].install_id)
+            if not grant_check(args[4]):
+                return SyncReport(failed=[("", "SyncAuthorizationChanged")])
         return scan(*args, **kwargs)
 
     with (
@@ -629,6 +634,11 @@ def test_shared_activity_runs_queued_imports_in_order(scenario, monkeypatch):
             queued[0]: "queued",
             queued[1]: "queued",
         }
+        if stop_first:
+            job_id = first_job["job_id"]
+            scenario.request(imports, "stop", job_id=job_id)
+            stopping = imports.latest_jobs([scenario.source_key])[scenario.source_key]
+            assert stopping["state"] == "running" and stopping["stop_requested"]
         release.set()
         worker.result(timeout=5)
 
@@ -639,8 +649,48 @@ def test_shared_activity_runs_queued_imports_in_order(scenario, monkeypatch):
             )["job"]
             for source_key, job in zip(queued, jobs, strict=True)
         ]
-        assert [first_job["state"], *(job["state"] for job in queued_jobs)] == ["complete"] * 3
+        assert first_job["state"] == ("interrupted" if stop_first else "complete")
+        assert "stop_requested" not in first_job
+        assert [job["state"] for job in queued_jobs] == ["complete", "complete"]
         assert order == [scenario.source_key, *queued]
+
+
+def test_stop_queued_import_is_scoped_idempotent_and_keeps_next_job(scenario):
+    other = scenario.add_source("other")
+    activity = PortalImportActivity()
+    different = replace(scenario.target, target_install_id="another-install")
+    writable = True
+
+    def authorize(_security, operation):
+        return writable or operation == "read"
+
+    with (
+        scenario.endpoint(activity=activity, authorize=authorize) as imports,
+        scenario.endpoint(activity=activity, target=different) as elsewhere,
+    ):
+        first = scenario.preview(imports, types=["fact"])["plan_id"]
+        scenario.request(imports, "apply", plan_id=first)
+        second = scenario.preview(imports, source_key=other, types=["fact"])["plan_id"]
+        scenario.request(imports, "apply", source_key=other, plan_id=second)
+        with pytest.raises(ValidationError):
+            scenario.request(imports, "stop")
+        with pytest.raises(NotFoundError):
+            scenario.request(imports, "stop", source_key=other, job_id=first)
+        with pytest.raises(NotFoundError):
+            scenario.request(elsewhere, "stop", job_id=first)
+        writable = False
+        with pytest.raises(PermissionDeniedError):
+            scenario.request(imports, "stop", job_id=first)
+        writable = True
+        for _ in range(2):
+            job = scenario.request(imports, "stop", job_id=first)["job"]
+            assert (job["state"], job["unprocessed"]) == ("interrupted", 1)
+        next_job = scenario.request(imports, "status", source_key=other, job_id=second)["job"]
+        assert next_job["queue_position"] == 1
+        scenario.workers.pop(0)()
+        assert scenario.request(imports, "status", job_id=first)["job"]["state"] == "interrupted"
+        done = scenario.request(imports, "stop", source_key=other, job_id=second)["job"]
+        assert done["state"] == "complete"
 
 
 def test_close_waits_for_running_import_and_interrupts_queued(scenario, monkeypatch):
@@ -1535,7 +1585,8 @@ def test_import_restart_distinguishes_completed_failed_unconfirmed_and_unprocess
         assert scenario.request(resumed, "status", job_id=plan_id)["job"] == job
 
 
-def test_service_shutdown_keeps_only_confirmed_retryable_failures(scenario):
+@pytest.mark.parametrize("user_stop", [False, True])
+def test_interrupted_import_keeps_only_confirmed_retryable_failures(scenario, user_stop):
     install_id = scenario.source_key
     scenario.item_ids = (
         "fact|memory|done",
@@ -1565,7 +1616,11 @@ def test_service_shutdown_keeps_only_confirmed_retryable_failures(scenario):
                         grant_version=current_grant.version,
                         state=state, last_seen=now,
                     ))
-            imports.prepare_close()
+            if user_stop:
+                result = scenario.request(imports, "stop", job_id=preview["plan_id"])["job"]
+                assert result["state"] == "running" and result["stop_requested"]
+            else:
+                imports.prepare_close()
             assert scenario.engine_options["grant_check"](current_grant) is False
             return SyncReport(
                 added=1,

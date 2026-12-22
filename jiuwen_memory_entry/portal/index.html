@@ -566,7 +566,7 @@ ul.portrait-object-list li::before {
     #agent-import-status { white-space:normal; padding-block:10px; }
     #agent-import-status-message { font-weight:600; }
     .agent-import-tasks { display:grid; gap:4px; margin-top:6px; }
-    .agent-import-task { display:flex; flex-wrap:wrap; gap:2px 12px; }
+    .agent-import-task { display:flex; align-items:center; flex-wrap:wrap; gap:2px 12px; }
     .agent-btn { min-height:30px; padding:4px 12px; font-size:13px; border-radius:6px; white-space:nowrap; }
     .agent-btn.quiet.danger:not(:disabled):hover { background:#fff0ee; border-color:#f1d0cb; }
     .agent-issue,.agent-verified,.agent-note { grid-column:1/-1; margin:6px 0 0 38px; font-size:12px; line-height:1.6; }
@@ -886,7 +886,11 @@ ul.portrait-object-list li::before {
     <div id="agent-import-error" class="inline-error" role="alert"></div>
     <div id="agent-import-job" class="agent-import-job" hidden></div>
   </div>
-  <div class="dialog-footer"><button id="cancel-agent-import" class="pill-button" type="button" data-i18n="cancel">取消</button><button id="submit-agent-import" class="emphasis pill-button" type="button" disabled></button></div>
+  <div class="dialog-footer">
+    <button id="cancel-agent-import" class="pill-button" type="button" data-i18n="cancel">取消</button>
+    <button id="stop-agent-import" class="pill-button danger" type="button" hidden></button>
+    <button id="submit-agent-import" class="emphasis pill-button" type="button" disabled></button>
+  </div>
 </dialog>
 <dialog id="forget-dialog" aria-labelledby="forget-title">
   <div class="dialog-header"><div><h2 id="forget-title" data-i18n="forgetMemoryQuestion">遗忘这条记忆？</h2><p class="muted" data-i18n="forgetMemoryHint">遗忘后将退出有效记忆和默认检索</p></div><button id="close-forget-dialog" class="quiet" type="button" aria-label="关闭遗忘确认窗口" data-i18n-label="closeForgetDialog">×</button></div><div class="dialog-body"><p class="muted" data-i18n="forgetMemoryExplanation">这不会永久擦除磁盘数据。你仍可在“已遗忘”状态中核对记录，不提供恢复操作。</p><div id="forget-content" class="preview-block before"></div><div id="forget-error" class="inline-error" role="alert"></div></div><div class="dialog-footer"><button id="cancel-forget" type="button" data-i18n="cancel">取消</button><button id="confirm-forget" class="danger" type="button" data-i18n="confirmForget">确认遗忘</button></div>
@@ -1071,6 +1075,9 @@ const messages = {
   agentImportOptionsFailed: ["暂时无法读取导入选项。", "Import options are temporarily unavailable."],
   agentImportReloadOptions: ["重新加载选项", "Reload import options"],
   agentImportRunning: ["正在导入", "Importing"],
+  agentImportStop: ["停止导入", "Stop import"],
+  agentImportStopping: ["正在停止", "Stopping"],
+  agentImportStopFailed: ["未能确认停止，请检查任务状态后重试。", "Could not confirm the stop request. Check the task status and try again."],
   agentImportQueued: ["排队中", "Queued"],
   agentImportTasks: ["导入任务", "Import tasks"],
   agentImportQueuePosition: [n => `排队中 · 第 ${n || 1} 位`, n => `Queued · position ${n || 1}`],
@@ -2631,6 +2638,7 @@ let agentState = null, agentRequest = 0, agentPoll, agentSending = false, agentF
 let disconnectTarget = null, disconnectRow = null, setupClient = null, agentPending = null;
 const agentVerifications = new Map();
 let agentImportSelection = null, agentImportApplying = null;
+const stoppingAgentImports = new Set();
 const agentStatuses = {
   unscanned:'agentPending', missing:'agentMissing', available:'agentAvailable',
   disconnected:'agentDisconnected', connected:'agentConnected',
@@ -2899,6 +2907,42 @@ function renderAgents() {
   renderAgentIssues();
 }
 
+function agentImportDialogJob() {
+  const selection = agentImportSelection;
+  return selection && (selection.job ?? agentImportForTarget(selection.target));
+}
+
+function updateAgentImportStop(control, job, sourceName) {
+  control.hidden = !agentState?.history_import || !['queued', 'running'].includes(job?.state);
+  if (control.hidden) return;
+  control.disabled = !!job.stop_requested || stoppingAgentImports.has(job.job_id);
+  const label = msg(control.disabled ? 'agentImportStopping' : 'agentImportStop');
+  setText(control, label);
+  if (sourceName) setText(control, joinText([label, sourceName], ' '), 'aria-label');
+  control.onclick = () => stopAgentImport(job);
+}
+
+async function stopAgentImport(job) {
+  if (job.stop_requested || stoppingAgentImports.has(job.job_id)) return;
+  stoppingAgentImports.add(job.job_id);
+  const inDialog = () => agentImportDialogJob()?.job_id === job.job_id;
+  if (inDialog()) setText($('agent-import-error'), '');
+  renderAgents();
+  let failed = false;
+  try {
+    await request('agent_import', {action:'stop', source_key:job.install_id, job_id:job.job_id});
+  } catch {
+    failed = true;
+  } finally {
+    stoppingAgentImports.delete(job.job_id);
+  }
+  if (activeTab !== 'agents' || sessionExpired) return;
+  if (!failed) return loadAgents();
+  renderAgents();
+  if (inDialog()) setText($('agent-import-error'), msg('agentImportStopFailed'));
+  else agentFeedback(msg('agentImportStopFailed'), 'error');
+}
+
 function renderAgentImportTasks() {
   const {clients} = agentState;
   const importTasks = agentImportRows().filter(job => importResultTimers.get(job.job_id) !== null);
@@ -2914,6 +2958,9 @@ function renderAgentImportTasks() {
     const row = node('div', undefined, 'agent-import-task');
     row.append(node('span', sourceName || job.install_id));
     row.append(node('span', status));
+    const stop = button('', null, 'agent-btn quiet danger');
+    updateAgentImportStop(stop, job, sourceName || job.install_id);
+    if (!stop.hidden) row.append(stop);
     return row;
   }));
   taskList.hidden = !importTasks.length;
@@ -3395,6 +3442,7 @@ function updateAgentImportControls() {
   $('agent-import-options').hidden = !!job;
   $('agent-import-egress').hidden = !!job && !selection.plan;
   $('cancel-agent-import').hidden = !!job && !selection.plan;
+  updateAgentImportStop($('stop-agent-import'), agentImportDialogJob());
   $('agent-import-profile-notice').hidden = !selection || (selection.plan && selection.reextractPlan)
     || !selectedAgentImportTypes(selection).includes('profile');
   const primary = agentImportPrimaryAction(selection);
@@ -3451,6 +3499,10 @@ async function loadAgentImportOptions(selection, selected) {
     setText($('agent-import-summary'), selection.inputs.length ? '' : msg('agentImportNoSource'));
     showImportEgress(data.egress || []);
     showAgentImportDetails(data.job, selection.host, true);
+    // An import started in another tab may not be in the last status snapshot.
+    if (['queued', 'running'].includes(data.job?.state) && !agentImportForTarget(selection.target)) {
+      await loadAgents();
+    }
   } catch (error) {
     if (agentImportSelection !== selection) return;
     selection.optionsFailed = true;

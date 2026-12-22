@@ -60,6 +60,7 @@ _REQUEST_FIELDS = {
     "preview": {"source_id", "types", "root_ids", "retry_job_id", "reextract"},
     "apply": {"plan_id"},
     "status": {"job_id"},
+    "stop": {"job_id"},
 }
 
 _JOBS_TABLE = """
@@ -169,6 +170,7 @@ class PortalImportActivity:
         self._changed = threading.Condition(self.lock)
         self._queue: deque[_ImportTask] = deque()
         self._current: _ImportTask | None = None
+        self._stopping: str | None = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="portal-import")
         self._closed = False
         self._drain_pending = False
@@ -260,6 +262,25 @@ class PortalImportActivity:
                 self._disconnecting.discard(install_id)
                 self._changed.notify_all()
 
+    def stop_job(self, job_id: str, interrupt_queued: Callable[[], None]) -> None:
+        """Serialize cancellation with dequeue. Finish in-flight writes at a safe boundary."""
+        with self.lock:
+            if self._current is not None and self._current.plan_id == job_id:
+                self._stopping = job_id
+                return
+            for task in self._queue:
+                if task.plan_id == job_id:
+                    # Persist first so a storage failure cannot orphan a queued job.
+                    interrupt_queued()
+                    self._queue.remove(task)
+                    task.done.set()
+                    self._changed.notify_all()
+                    return
+
+    def stopping(self, job_id: str) -> bool:
+        with self.lock:
+            return self._stopping == job_id
+
     def stop_target(self, target: str) -> tuple[list[_ImportTask], _ImportTask | None]:
         with self.lock:
             stopped = [task for task in self._queue if task.target == target]
@@ -300,6 +321,7 @@ class PortalImportActivity:
                 with self.lock:
                     if self._current is task:
                         self._current = None
+                        self._stopping = None
                     self._changed.notify_all()
                 task.done.set()
 
@@ -428,15 +450,18 @@ class PortalAgentImports:
         key = payload.get("source_key", "")
         if not isinstance(key, str) or not _SOURCE_KEY.fullmatch(key):
             raise ValidationError("expected a history source key")
-        if action == "status":
+        if action in {"status", "stop"}:
             job_id = payload.get("job_id")
-            if job_id is not None and (
-                not isinstance(job_id, str) or not _PLAN_ID.fullmatch(job_id)
-            ):
+            if action == "status" and job_id is None:
+                return {"job": self._job_view(self._job(key))}
+            if not isinstance(job_id, str) or not _PLAN_ID.fullmatch(job_id):
                 raise ValidationError("invalid Agent import job ID")
             job = self._job(key, job_id)
-            if job_id is not None and job is None:
+            if job is None:
                 raise NotFoundError(message="Agent import job not found")
+            if action == "stop" and job["state"] in {"queued", "running"}:
+                self._activity.stop_job(job_id, partial(self._finish_job, job_id, "interrupted"))
+                job = self._job(key, job_id)
             return {"job": self._job_view(job)}
         if action == "apply":
             return self._apply(key, payload.get("plan_id"), security)
@@ -827,12 +852,12 @@ class PortalAgentImports:
         retry_writes=None, reextract=None,
     ):
         reading = plan is None
-        stopped_by_close = False
+        interrupted = False
 
         def grant_check(_current):
-            nonlocal stopped_by_close
-            if self._closed:
-                stopped_by_close = True
+            nonlocal interrupted
+            if self._closed or (plan is not None and self._activity.stopping(plan.plan_id)):
+                interrupted = True
                 return False
             return self._grant_matches(
                 install,
@@ -882,11 +907,11 @@ class PortalAgentImports:
                         None if reading else source_sync_lock_path(self._home, install.install_id)
                     ),
                 )
-                return report, stopped_by_close
+                return report, interrupted
 
     def _execute_queued(self, install, preview, security):
         job_id = preview.plan.plan_id
-        if self._closed:
+        if self._closed or self._activity.stopping(job_id):
             self._finish_job(job_id, "interrupted")
             return
         try:
@@ -913,6 +938,9 @@ class PortalAgentImports:
                 raise PlanChanged(_SOURCE_CHANGED)
             if preview.egress != self._egress(security):
                 raise PlanChanged("import data destinations changed")
+            if self._activity.stopping(job_id):
+                self._finish_job(job_id, "interrupted")
+                return
             self._mark_job_running(job_id)
         except PlanChanged:
             self._finish_job(job_id, "changed")
@@ -934,12 +962,12 @@ class PortalAgentImports:
                 return
             if preview.egress != self._egress(security):
                 raise PlanChanged("import data destinations changed")
-            report, stopped_by_close = self._run(
+            report, interrupted = self._run(
                 install, preview.grant, security,
                 expected_grant=preview.grant, plan=preview.plan,
                 retry_writes=preview.retry_writes, reextract=preview.reextract,
             )
-            if stopped_by_close:
+            if interrupted:
                 self._finish_stopped_job(job_id, report)
                 return
             authorization_changed = any(
@@ -1122,6 +1150,8 @@ class PortalAgentImports:
         summary.pop(_RETRY_GRANT_KEY, None)
         summary.pop("_ledger_target", None)
         summary.pop("_ledger_namespace", None)
+        if row["state"] in {"queued", "running"} and self._activity.stopping(row["id"]):
+            summary["stop_requested"] = True
         if row["state"] == "running":
             counts = self._progress(row, json.loads(row["summary"]), running=True)
             counts["unconfirmed"] += summary["unconfirmed"]
