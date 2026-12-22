@@ -12,5 +12,6 @@ from jiuwen_memory.common.llm.base import LlmProducer
 import_optional(".echo_llm", __name__)
 import_optional(".openai_llm", __name__)
 import_optional(".dashscope_llm", __name__)
+import_optional(".anthropic_llm", __name__)
 
 __all__ = ["LlmProducer"]
