@@ -1,6 +1,7 @@
 """The browser catalog, scan consent and per-instance selection."""
 
 import json
+import os
 import subprocess
 from dataclasses import replace
 from types import SimpleNamespace
@@ -885,7 +886,8 @@ def test_disconnected_legacy_dsh_does_not_block_available_profiles(tmp_path):
     old = Installation("old", "dsh", "old", Scope(org="local"), "default",
                        state=STATE_CONNECTED, entries=[{"path": str(path)}])
     (desktop,) = install.covered_instances(old)
-    assert desktop == InstanceRef("dsh", str(tmp_path), profile="desktop")
+    expected_root = os.path.normcase(str(tmp_path.resolve()))
+    assert desktop == InstanceRef("dsh", expected_root, profile="desktop")
     removed = replace(old, state="disconnected", instance=InstanceRef("dsh", str(tmp_path)),
                       entries=[], disconnected_profiles=("desktop",))
     snapshot = {"instances": [

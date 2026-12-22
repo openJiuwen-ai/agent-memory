@@ -1178,7 +1178,8 @@ def test_local_import_uses_saved_operator_homes_for_stable_sources(tmp_path, mon
         facts = options(codex_key)
         assert facts["roots"] == [str(codex)] and "fact" in facts["types"]
         shared = options(dsh_key)
-        assert shared["roots"] == [str(dsh)] and shared["types"] == ["session_turn"]
+        assert shared["roots"] == [os.path.normcase(str(dsh.resolve()))]
+        assert shared["types"] == ["session_turn"]
 
         with closing(LocalTokenStore(str(token_db))) as store:
             store.revoke("web")
@@ -1197,7 +1198,7 @@ def test_import_rejects_wrong_scope_and_unauthorized_operation(scenario):
 
 
 def test_dsh_sources_use_one_key_per_root_regardless_of_connections(scenario):
-    root = scenario.root
+    root = str(Path(scenario.root) / "SharedHistory")
     web = replace(
         scenario.install, host="dsh", instance=InstanceRef("dsh", root, profile="web"),
         mcp_check="verified", created_at=2,
@@ -1217,9 +1218,12 @@ def test_dsh_sources_use_one_key_per_root_regardless_of_connections(scenario):
         cards = client_cards(scan_snapshot(live), installs)
         assert [c["import_target"] for c in cards if c["host"] == "dsh"] == [key, key]
         assert all(c["history_importable"] for c in cards if c["host"] == "dsh")
-    source = ImportSource(key, "dsh", (root,), ("session_turn",))
+    expected_root = os.path.normcase(str(Path(root).resolve()))
+    source = ImportSource(key, "dsh", (expected_root,), ("session_turn",))
     assert import_sources(key, live) == source
     assert import_sources(key, ScanReport([second], [], [])) == source
+    other_key = import_target(InstanceRef("dsh", scenario.root, profile="web"))
+    assert import_sources(other_key, live) is None
     assert import_sources(key, ScanReport([], [], [])) is None
 
 
