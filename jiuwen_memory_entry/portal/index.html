@@ -1585,6 +1585,7 @@ const messages = {
   previewInstance: [instance => `配置实例 · ${instance}`, instance => `Configuration Instance · ${instance}`],
   confirmChanges: ["确认以下更改：", "Review these changes"],
   staleConfiguration: ["配置已变化，请重新预览。", "The settings have changed. Preview your changes again."],
+  generationDefaultsHint: ["温度和最大输出 Token 是默认值。记忆抽取等任务可以单独指定这两项参数。", "Temperature and max output tokens are defaults. Tasks such as memory extraction can override them."],
   settingsSaved: ["已保存并应用，后续调用使用新配置。", "Settings saved and applied to future calls."],
   settingsApplyFailed: ["已保存但应用失败，当前继续使用旧配置；可以重试应用。", "Settings were saved. Applying them failed and the previous settings are still active. You can retry applying them."],
   settingsConflict: ["其他页面已更新配置。草稿已保留，请按最新值重新预览。", "Another page updated the settings. Your draft was kept. Preview it against the latest values."],
@@ -3755,7 +3756,9 @@ $('preview').onclick=()=>{
       lines.push(msg('restoreChange',fieldLabel(key),change));
     }
     if(!lines.length){invalidatePreview(msg('noChangesToSubmit'));return;}
-    preview={instanceId:settingsInstance,version,changes:c,restores:[...restores]};
+    const generationDefaults=[...Object.keys(c),...restores].some(key=>/\.params\.llm_(temperature|max_tokens)$/.test(key));
+    if(generationDefaults)lines.push(msg('generationDefaultsHint'));
+    preview={instanceId:settingsInstance,version,changes:c,restores:[...restores],generationDefaults};
     const heading=sharedPortal?[msg('previewInstance',settingsInstance)]:[];
     setText($('diff'),joinText([...heading,msg('confirmChanges'),...lines],'\n'));
     $('save').hidden=false;
@@ -3765,7 +3768,7 @@ $('preview').onclick=()=>{
 $('save').onclick=async()=>{
   if(saving||settingsLoading||!configAvailable)return;
   if(!preview||preview.version!==version||preview.instanceId!==settingsInstance){invalidatePreview(msg('staleConfiguration'));return;}
-  const {changes:submitted,restores:submittedRestores}=preview;
+  const {changes:submitted,restores:submittedRestores,generationDefaults}=preview;
   const submittedDrafts=new Map(drafts);
   invalidatePreview();
   setSettingsBusy(true);
@@ -3775,7 +3778,10 @@ $('save').onclick=async()=>{
       if(drafts.get(key)===submittedDrafts.get(key))drafts.delete(key);
     }
     for(const key of submittedRestores)restores.delete(key);
-    await loadSettings(msg(saved.applied?'settingsSaved':'settingsApplyFailed'),{refreshInstances:false});
+    const message=saved.applied&&generationDefaults
+      ?joinText([msg('latestSettingsApplied'),msg('generationDefaultsHint')],'\n')
+      :msg(saved.applied?'settingsSaved':'settingsApplyFailed');
+    await loadSettings(message,{refreshInstances:false});
   }catch(e){
     if(e.status===409)await loadSettings(msg('settingsConflict'),{refreshInstances:false});
     else {

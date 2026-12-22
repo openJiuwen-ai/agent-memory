@@ -509,18 +509,21 @@ async function languageSwitchKeepsDraftAndPreference() {
   input.value = '0.7';
   input.events.input();
   page.get('preview').onclick();
+  assert.match(page.get('diff').textContent, /默认值.*记忆抽取/);
   const preview = page.run('preview');
   const configRequests = requests;
   page.get('language-toggle').onclick();
   assert.equal(page.get('draft-summary').textContent, '1 unsaved change');
   assert.match(page.get('diff').textContent, /Temperature · default: 0\.2 → 0\.7/);
   assert.equal(page.get('save').hidden, false);
+  assert.match(page.get('diff').textContent, /defaults.*memory extraction/i);
   assert.equal(page.run('preview'), preview);
   assert.equal(page.run('settingControls[0]'), input);
   assert.equal(input.value, '0.7');
   assert.equal(requests, configRequests);
   await page.get('save').onclick();
   assert.deepEqual(saves, [{version:1,changes:{'llm.default.params.llm_temperature':0.7},restore:[]}]);
+  assert.match(page.get('diff').textContent, /defaults.*memory extraction/i);
 
   const reloaded = setup(handler, undefined, {storage});
   await reloaded.run('browserReady');
@@ -626,7 +629,10 @@ async function settingsSteppersUseDraftAndValidationFlow() {
   assert.equal(tokens.children[0].disabled,true);
   assert.equal(timeout.children[0].disabled,true,'decrementing a fractional timeout must keep it positive');
   assert.ok(retries.children.every(control=>control.disabled),'read-only fields disable both step buttons');
-  tokens.children[2].onclick();timeout.children[2].onclick();
+  timeout.children[2].onclick();
+  page.get('preview').onclick();
+  assert.doesNotMatch(page.get('diff').textContent,/记忆抽取/);
+  tokens.children[2].onclick();
   assert.equal(tokens.children[0].disabled,false);
   assert.equal(timeout.children[1].value,'1.5');
   page.run('renderSettings()');
@@ -640,6 +646,7 @@ async function settingsSteppersUseDraftAndValidationFlow() {
   assert.deepEqual(saves,[{version:1,changes:{
     'llm.default.params.llm_max_tokens':2,'llm.default.params.llm_timeout':1.5,
   },restore:[]}]);
+  assert.match(page.get('diff').textContent,/默认值.*记忆抽取/);
   assert.equal(page.get('settings-bar').hidden,true);
 }
 
@@ -668,9 +675,11 @@ async function settingsRestoreOverrideFromField() {
   reset.onclick();
   page.get('preview').onclick();
   assert.match(page.get('diff').textContent,/0\.9 → 0\.7/);
+  assert.match(page.get('diff').textContent,/默认值.*记忆抽取/);
   await page.get('save').onclick();
   assert.deepEqual(saves,[{version:1,changes:{},restore:['llm.default.params.llm_temperature']}]);
   assert.match(page.get('configuration-state').textContent,/尚未应用/);
+  assert.doesNotMatch(page.get('diff').textContent,/记忆抽取/);
   assert.equal(page.get('apply-settings').hidden,false);
   await page.get('apply-settings').onclick();
   assert.deepEqual(saves[1],{retry:true});
