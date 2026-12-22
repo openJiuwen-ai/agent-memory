@@ -2,6 +2,7 @@
 """AM 的模型契约和生命周期，无需安装可选的 Anthropic SDK。"""
 
 import asyncio
+import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, current_thread
@@ -11,11 +12,13 @@ import pytest
 
 from jiuwen_memory.common.egress import inventory
 from jiuwen_memory.common.errors import HealthCheckError, LLMTimeoutError, ValidationError
+from jiuwen_memory.common.llm.gateway import read_llm_headers
 from jiuwen_memory.common.llm.llm_impl import LlmProducer, anthropic_llm
 from jiuwen_memory.common.type_def import ChatMessage
 from jiuwen_memory.config import AssemblyContext, Config
 from jiuwen_memory.config.config_source import ConfigSourceProducer
 from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
+from jiuwen_memory.config.context import ComponentConfig
 
 pytestmark = pytest.mark.unit
 
@@ -31,7 +34,7 @@ def calls(monkeypatch):
     recorded = []
 
     class Recording:
-        def __init__(self, policy, verify):
+        def __init__(self, policy, verify, *, headers, use_api_key_header):
             self.policy = policy
 
         async def invoke(self, endpoint, turns, max_tokens):
@@ -141,6 +144,35 @@ def test_unknown_provider_cannot_resolve_arbitrary_plugins():
         build(client_provider="other.module")
 
 
+@pytest.mark.parametrize("mode", [None, "", False, "bearer", "X-Api-Key", {}])
+def test_invalid_auth_mode_rejected_before_sdk_import(monkeypatch, mode):
+    monkeypatch.setitem(sys.modules, anthropic_llm.__package__ + "._anthropic_messages", None)
+    with pytest.raises(ValidationError, match="llm_auth_mode"):
+        build(llm_auth_mode=mode)
+
+
+def test_auth_mode_only_reads_instance_params(monkeypatch):
+    modes = []
+
+    def record(policy, verify, *, headers, use_api_key_header):
+        modes.append(use_api_key_header)
+
+    monkeypatch.setattr(anthropic_llm, "_load_messages", lambda: record)
+    ctx = Config.from_dict(
+        {
+            "globals": {"llm_auth_mode": "x_api_key"},
+            "llm": {
+                "plain": {"target": "anthropic"},
+                "gateway": {"target": "agent_core", "params": {"llm_auth_mode": "x_api_key"}},
+                "native": {"target": "anthropic", "params": {"llm_auth_mode": "sdk"}},
+            },
+        }
+    ).context()
+    for name in ("plain", "gateway", "native"):
+        LlmProducer.build_named(name, ctx).close()
+    assert modes == [False, True, False]
+
+
 @pytest.mark.parametrize("target", ["anthropic", "agent_core"])
 def test_egress_inventory(target):
     (row,) = inventory(
@@ -233,7 +265,7 @@ def test_managed_model_remains_owned_by_config_source():
 
 
 def stub_transport(monkeypatch, invoke):
-    def factory(policy, verify):
+    def factory(policy, verify, *, headers, use_api_key_header):
         return SimpleNamespace(invoke=invoke)
 
     monkeypatch.setattr(anthropic_llm, "_load_messages", lambda: factory)
@@ -365,5 +397,109 @@ def test_preview_target_uses_the_same_sdk_adapter(calls):
     try:
         assert isinstance(model, anthropic_llm.AnthropicLLM)
         assert model.generate("hi") == "OK" and len(calls) == 1
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "not-json",
+        "[]",
+        '{"X-Tenant": 123}',
+        '{"X-Tenant":"a", "x-tenant":"b"}',
+        '{"bad header":"a"}',
+        '{"X-Tenant":"a\\r\\nb"}',
+        '{"Host":"invalid"}',
+        '{"Anthropic-Version":"other"}',
+        '{"Authorization":"hidden"}',
+        '{"X-API-Key":"hidden"}',
+    ],
+)
+def test_invalid_gateway_headers_fail_before_loading_sdk(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("TEST_MODEL_HEADERS", raising=False)
+    else:
+        monkeypatch.setenv("TEST_MODEL_HEADERS", value)
+    with pytest.raises(ValidationError) as error:
+        build(llm_base_url="https://gateway.example", llm_headers_env="TEST_MODEL_HEADERS")
+    assert "hidden" not in str(error.value)
+
+
+def test_process_headers_cannot_duplicate_instance_header_before_loading_sdk(monkeypatch):
+    monkeypatch.setenv("TEST_MODEL_HEADERS", '{"X-Tenant":"team"}')
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "x-TENANT: hidden")
+    monkeypatch.setitem(sys.modules, anthropic_llm.__package__ + "._anthropic_messages", None)
+    with pytest.raises(ValidationError, match="Duplicate") as error:
+        build(llm_base_url="https://gateway.example", llm_headers_env="TEST_MODEL_HEADERS")
+    assert "hidden" not in str(error.value)
+
+
+@pytest.mark.parametrize("name", ["aUtHoRiZaTiOn", "X-API-KEY"])
+@pytest.mark.parametrize("key", ["static", ""])  # 空值表示稍后由配置源绑定
+def test_anthropic_headers_cannot_supply_credentials(monkeypatch, name, key):
+    monkeypatch.setenv("TEST_MODEL_HEADERS", json.dumps({"X-Tenant": "team", name: "hidden"}))
+    config = ComponentConfig(
+        params={
+            "llm_api_key": key,
+            "llm_base_url": "https://gateway.example",
+            "llm_headers_env": "TEST_MODEL_HEADERS",
+        },
+        ctx=AssemblyContext(),
+        target="anthropic",
+    )
+    with pytest.raises(ValidationError) as error:
+        read_llm_headers(config)
+    assert "hidden" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        None,
+        "",
+        "https://bad address.example",
+        "http://gateway.example",
+        "https://",
+        "https://gateway.example/a/ ",
+    ],
+)
+def test_gateway_headers_require_explicit_address(monkeypatch, url):
+    monkeypatch.setenv("TEST_MODEL_HEADERS", '{"X-Tenant":"team"}')
+    monkeypatch.setitem(sys.modules, anthropic_llm.__package__ + "._anthropic_messages", None)
+    config = ComponentConfig(
+        params={"llm_base_url": url, "llm_headers_env": "TEST_MODEL_HEADERS"},
+        ctx=AssemblyContext(),
+        target="anthropic",
+    )
+    with pytest.raises(ValidationError, match="HTTPS"):
+        read_llm_headers(config)
+    with pytest.raises(ValidationError, match="HTTPS"):
+        build(llm_base_url=url, llm_headers_env="TEST_MODEL_HEADERS")
+
+
+def test_gateway_is_pinned_during_late_binding(monkeypatch, calls):
+    monkeypatch.setenv("TEST_MODEL_HEADERS", '{"X-Tenant":"team"}')
+    params = {
+        "llm_base_url": "https://gateway.example/a/",
+        "llm_model": "sample",
+        "llm_api_key": "dummy",
+        "llm_headers_env": "TEST_MODEL_HEADERS",
+    }
+    ctx = Config.from_dict({"llm": {"alt": {"target": "anthropic", "params": params}}}).context()
+    source = DictConfigSource({})
+    ConfigSourceProducer.put("default", source, ctx=ctx)
+    model = LlmProducer.build_named("alt", ctx)
+    try:
+        source.put("llm.alt.base_url", "https://gateway.example/a")
+        source.put("llm.alt.api_key", "rotated")
+        model.health()
+        assert calls[0][0].api_key == "rotated"
+        for changed in ("https://gateway.example/b", "https://other.example/a/"):
+            source.put("llm.alt.base_url", changed)
+            with pytest.raises(ValidationError, match="gateway"):
+                model.generate("hi")
+        assert len(calls) == 1
     finally:
         model.close()

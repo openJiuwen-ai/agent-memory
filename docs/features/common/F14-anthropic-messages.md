@@ -49,8 +49,8 @@ memory_api:
 
 ### 请求认证
 
-使用当前模型实例绑定的 `llm_api_key`。SDK 版本决定使用 API Key 头还是 Bearer 认证，
-部署前应核对网关支持的认证方式。宿主的认证令牌不能叠加到实例凭据。
+使用当前模型实例绑定的 `llm_api_key`。默认由 SDK 选择认证头。只接受 `X-Api-Key` 的网关可按
+[F15](F15-llm-gateway-headers.md) 设置实例的 `llm_auth_mode: x_api_key`。宿主的认证令牌不能叠加到实例凭据。
 SDK 每次创建客户端时读取 `ANTHROPIC_CUSTOM_HEADERS`。有进程级附加头时，必须显式配置 HTTPS
 `llm_base_url`。即使在装配后才添加请求头，也只能发送到装配时指定的网关。
 密钥可以独立轮换。更改主机、端口或路径后须重新装配模型。加载 SDK 前和每次发送前逐行检查，

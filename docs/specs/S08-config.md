@@ -4,9 +4,9 @@
 
 | 项 | 值 |
 |---|---|
-| 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md) |
+| 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md)、[网关请求头](../features/common/F15-llm-gateway-headers.md) |
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-22 |
+| 最近一次修订日期 | 2026-12-23 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
@@ -465,9 +465,11 @@ ConfigSource
   `clustered` 和 `llm`。内置实现的 `params.llm` 引用具名 LLM，缺省为 `default`。
 - 文档画像通过 `globals.memory_consolidation.llm` 选择具名 LLM 或内联组件，缺省引用 `llm.default`。
 - 对某实现无意义的 key（如 hashing 的 `api_key`）消费方必须忽略，不得当作错误。
+- **Anthropic 认证方式**　`llm.<实例>.params.llm_auth_mode` 可选 `sdk`（默认，沿用 SDK 认证头）或 `x_api_key`（仅发送 `X-Api-Key`）。仅从实例参数读取，与附加头独立，非法值在装配时报错。两种模式均保留 SDK 的协议版本。
 - **Anthropic 进程级请求头**　非空的 `ANTHROPIC_CUSTOM_HEADERS` 需要显式指定 HTTPS `llm_base_url`。装配后新增的头同样只能发送到装配时指定的网关。更换地址须重新装配。
 - **Anthropic 模型的证书校验**　`llm.<实例>.params.skip_tls_verify` 仅接受布尔值，默认 `false`，不继承全局同名配置。仅限受控测试设置为 `true`，须显式提供 HTTPS 地址并留空 `llm_ssl_ca_cert`。开启后跳过证书链和主机名校验，变更网关必须重新装配。仅设置 `llm_ssl_verify: false` 仍校验系统信任链。
 - **Anthropic 模型**　`llm.<实例>.target` 选择 `anthropic`，兼容预览入口 `agent_core`（仅支持 `Anthropic`）。加载 SDK 前即拒绝带空白或缺少主机名的地址，只允许 HTTPS。复用 `llm_model`、`llm_api_key`、`llm_base_url`、`llm_timeout`、`llm_max_retries`、`llm_ssl_verify` 和 `llm_ssl_ca_cert`。模型、密钥、地址按原有具名命名空间逐次绑定。`llm_max_tokens` 默认为 4096，调用可用正整数 `max_tokens` 覆盖。详见 [F14](../features/common/F14-anthropic-messages.md)。
+- **Anthropic 模型网关请求头**　实例参数 `params.llm_headers_env` 指向保存 JSON 字符串映射的环境变量。禁止覆盖认证或协议字段。非空附加头要求显式指定 HTTPS 地址，只允许发往绑定的网关。详见 [F15](../features/common/F15-llm-gateway-headers.md)。
 
 - **消费约定**：OpenAI 兼容 Embedder/LLM、API Reranker 须在每次业务调用路径解析 `model`/`api_key`/`base_url`；连接型 Store 须在取客户端路径解析连接类 key；凭证或连接串变化时重建客户端。
 - PolicyManager 键（`scope.require_space`、lifecycle 目标等）**不是** ConfigSource key。

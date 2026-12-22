@@ -17,7 +17,7 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
-from jiuwen_memory.common.llm.gateway import gateway_url, validate_sdk_headers
+from jiuwen_memory.common.llm.gateway import gateway_url, read_llm_headers, validate_sdk_headers
 from jiuwen_memory.common.loop_runner import LoopRunner
 from jiuwen_memory.common.type_def import ChatMessage
 
@@ -59,16 +59,22 @@ class AnthropicLLM(LLM):
         provider = config.params.get("client_provider", "Anthropic")
         if not isinstance(provider, str) or provider.lower() != "anthropic":
             raise ValidationError("Unsupported Anthropic client_provider")
+        auth_mode = config.params.get("llm_auth_mode", "sdk")
+        if auth_mode not in ("sdk", "x_api_key"):
+            raise ValidationError("llm_auth_mode must be sdk or x_api_key")
         self._url = gateway_url(config.get("llm_base_url"))
-        has_headers = validate_sdk_headers()
+        self._headers = read_llm_headers(config)
+        has_headers = validate_sdk_headers(self._headers)
         if has_headers and self._url is None:
             raise ValidationError("LLM headers require an explicit HTTPS llm_base_url")
         verify = gateway_verify(config, "llm", component="anthropic")
-        self._pin_gateway = has_headers or verify is False
+        self._pin_gateway = bool(self._headers) or has_headers or verify is False
         self._tokens = _tokens(config.get("llm_max_tokens", 4096))
         self._policy = read_outbound_call_policy(config, "llm")
         messages = _load_messages()
-        self._backend = messages(self._policy, verify)
+        self._backend = messages(
+            self._policy, verify, headers=self._headers, use_api_key_header=auth_mode == "x_api_key"
+        )
         self._runner = LoopRunner("anthropic-llm")
         self._lock = Lock()
         self._active = 0
@@ -100,7 +106,7 @@ class AnthropicLLM(LLM):
     ) -> str:
         # SDK 在循环线程内为每次请求重新读取进程头，包括装配后新增的头。
         gateway = gateway_url(endpoint.base_url)
-        pin_gateway = validate_sdk_headers() or self._pin_gateway
+        pin_gateway = validate_sdk_headers(self._headers) or self._pin_gateway
         if pin_gateway and (self._url is None or gateway != self._url):
             raise ValidationError("Reconfigure LLM headers and TLS before changing the gateway")
         try:
