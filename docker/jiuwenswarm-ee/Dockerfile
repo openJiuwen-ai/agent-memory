@@ -7,8 +7,8 @@ ARG PIP_EXTRA_ARGS="-i https://mirrors.aliyun.com/pypi/simple/"
 
 RUN groupadd --gid 1000 app \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash app \
-    && mkdir -p /app/agent-memory/config /app/agent-memory/data /run/memory-keys \
-    && chown -R 1000:0 /app/agent-memory /home/app /run/memory-keys \
+    && mkdir -p /app/agent-memory/config /app/agent-memory/data \
+    && chown -R 1000:0 /app/agent-memory /home/app \
     && chmod -R g+rwX /app/agent-memory /home/app
 
 WORKDIR /app/agent-memory

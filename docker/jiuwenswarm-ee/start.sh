@@ -17,7 +17,7 @@ if [[ ! -d /app/agent-memory/data || ! -w /app/agent-memory/data ]]; then
     exit 1
 fi
 
-if [[ "${JIUWEN_MEMORY_ISSUE_TENANT_KEYS:-false}" == true ]]; then
+if [[ "${JIUWEN_MEMORY_EE_INTERNAL:-false}" == true ]]; then
     exec /usr/local/bin/python3 "$SCRIPT_DIR/serve.py" "$config"
 fi
 exec /usr/local/bin/python3 -m jiuwen_memory_entry.http_server \
