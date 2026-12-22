@@ -527,7 +527,7 @@ ConfigSource
 | globals.storage_encryption_max_plaintext_bytes / storage_encryption_max_ciphertext_bytes | 自动 FS 包装的大小上限；默认 64 MiB / 0（明文上限+4 KiB），与显式 FS 参数同语义 |
 | 索引/文件型 SQLite 的 params.at_rest | method=volume/backend、非空 reference、bindings 映射；绑定受保护实际位置 |
 
-bindings 覆盖 ES hosts（ENTITY 兼容 endpoint）、Milvus uri、pgvector dsn、openGauss 向量/全文 dsn、
+bindings 覆盖 MariaDB 向量 dsn、ES hosts（ENTITY 兼容 endpoint）、Milvus uri、pgvector dsn、openGauss 向量/全文 dsn、
 nano_graphrag working_dir、milvus_graph uri+working_dir、audit/permission/shadow_index/grant_store/delegation_store SQLite db_path、主体 key_store SQLite path、markdown_store root。具名和内联 SQLite KeyStore 均在打开文件前校验保护声明。
 统一加密开启时 Markdown 必须显式配置 root，影子 SQLite 必须显式配置 db_path
 （`:memory:` 仅豁免部署证明）；默认当前目录或跨命名空间派生路径不满足位置绑定契约。
@@ -833,6 +833,13 @@ value 列是 `MEDIUMBLOB`，单值上限 16,777,215 字节，实际写入还受�
 该上限经 `KVStore.max_value_bytes` 对外声明，用作隐私存储时 `max_state_bytes` 必须配置为不超过它，
 否则装配期拒绝（默认 64 MiB 不适用于这两个 target）。DSN 的主机、端口或库名在运行期变化
 （晚绑定换位置）会拒绝旧实例，只有同位置的凭据轮换可以继续使用已建池。
+
+**MariaDB 向量配置**。在 `vector_store` 下选择 `target: mariadb`，复用数据库 DSN、TLS 和连接池参数。
+`dim` 须与嵌入维度一致，上限为 15,612（默认表结构的行宽约束）。`metric_type` 默认 COSINE。MariaDB 11.7 及以上可用；L2 在建池时探测原生距离的数值范围。
+预建表的 `metadata` 必须声明为 `JSON NOT NULL`，或使用 `LONGTEXT CHARACTER SET utf8mb4 NOT NULL` 并添加
+`CHECK (JSON_VALID(metadata))`。无论 `auto_create_schema` 是否开启，建池都校验既有表的约束。
+`auto_create_schema: false` 支持仅授予目标表读写权限的应用账号。约束目录不可见时通过表 DDL 校验。
+默认、L0、L1 和实体向量应分别指定表名，见[四端口配置](../../examples/mariadb-vector.yml)。
 
 **连接预算**：`globals.storage_connection_budget`（正整数，可选）是部署级总连接上限。装配期从端口表出发、按对象身份去重并沿 `BaseStore.connection_dependencies()` 递归（分片表 / 归属存储多为包装层内联实例，端口表看不到），累加各实例 `connection_budget()` 自报的上限；分片表各持一个池，这是分片数放大连接数的直接来源。超过预算即拒绝启动，未配置时只汇总并记日志。不暴露上限的后端（ES / Milvus / Redis 客户端池）不参与累加，不能按 0 估算成"安全"。
 
