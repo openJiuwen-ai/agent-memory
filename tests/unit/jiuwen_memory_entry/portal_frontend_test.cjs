@@ -189,27 +189,27 @@ async function memoryPagesFollowVisibleEdgesDuringImports() {
   insert('!1');
   await click('next');
   assert.deepEqual(calls.at(-1).page_anchor,{after:key('019')});
-  assert.equal(get('page-info').textContent,'22–41 / 44');
+  assert.equal(get('page-info').textContent,'第 2 / 3 页');
   assert.equal(get('page-update').hidden,false);
   assert.equal(get('notice').textContent,'');
   insert('!0');
   await click('next');
   assert.deepEqual(calls.at(-1).page_anchor,{after:key('039')});
-  assert.equal(get('page-info').textContent,'43–45 / 45');
+  assert.equal(get('page-info').textContent,'第 3 / 3 页');
   assert.equal(get('next').disabled,true);
   await click('previous');
   assert.deepEqual(calls.at(-1).page_anchor,{before:key('040')});
   assert.equal(get('page-update').hidden,true);
   await click('previous');
   await click('previous');
-  assert.equal(get('page-info').textContent,'1–2 / 45');
+  assert.equal(get('page-info').textContent,'第 1 / 3 页');
   assert.equal(get('previous').disabled,true);
   assert.equal(get('next').disabled,false);
   insert('!!');
   await click('next');
   await click('page-start');
   assert.equal(calls.at(-1).page_anchor,undefined);
-  assert.equal(get('page-info').textContent,'1–20 / 46');
+  assert.equal(get('page-info').textContent,'第 1 / 3 页');
   assert.equal(get('page-update').hidden,true);
   fail={error:'ConflictError',message:'resource conflict'};
   await click('next');
@@ -222,6 +222,228 @@ async function memoryPagesFollowVisibleEdgesDuringImports() {
   await get('memory-list').children[0].children[2].onclick();
   assert.equal(get('memory-pager').hidden,false);
   assert.equal(get('notice').textContent,'');
+}
+
+async function memoryPagerShowsPageNumbers() {
+  const records = Array.from({length:27}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1
+      : anchor?.before ? Math.max(0, at(anchor.before[5]) - limit) : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:'27', sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  assert.equal(get('page-info').textContent,'第 1 / 2 页',
+    'pager must show the current page and total pages on the first page');
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 2 页',
+    'pager must show the page number instead of the item range and memory count');
+  get('language-toggle').onclick();
+  assert.equal(get('page-info').textContent,'Page 2 of 2',
+    'page numbers must follow the selected language');
+}
+
+async function memoryPagerStaysAlignedWhenBrowsedRecordsAreRemoved() {
+  const records = Array.from({length:40}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const end = anchor?.before ? at(anchor.before[5]) : records.length;
+    let start = 0;
+    if (anchor?.after) {
+      start = at(anchor.after[5]) + 1;
+      if (start === records.length) start = Math.max(0, records.length - limit);
+    } else if (anchor?.before) {
+      start = Math.max(0, end - limit);
+    }
+    return response({items:records.slice(start,Math.min(end,start+limit)), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  assert.equal(get('page-info').textContent,'第 1 / 2 页');
+  records.shift();
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 2 页',
+    'removing a browsed record must not turn the last page into page 1');
+  assert.equal(get('next').disabled,true);
+  assert.equal(get('previous').disabled,false);
+  await get('previous').onclick();
+  assert.equal(get('page-info').textContent,'第 1 / 2 页');
+  assert.equal(get('previous').disabled,true);
+  records.splice(19);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 1 / 1 页',
+    'page number must be clamped when the list shrinks below the browsed page');
+}
+
+async function memoryPagerStaysOnLastPageWhenEarlierRecordIsInserted() {
+  const records = Array.from({length:40}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1 : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  assert.equal(get('page-info').textContent,'第 1 / 2 页');
+  records.unshift({...records[0], id:'!0'});
+  await get('next').onclick();
+  assert.equal(get('next').disabled,true);
+  assert.equal(get('page-info').textContent,'第 3 / 3 页',
+    'reaching the end after an earlier insertion must show the last page');
+}
+
+async function memoryPagerReturnsToFirstPageAfterUnviewedRecordsAreRemoved() {
+  const records = Array.from({length:100}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const end = anchor?.before ? at(anchor.before[5]) : records.length;
+    let start = 0;
+    if (anchor?.after) {
+      start = at(anchor.after[5]) + 1;
+      if (start === records.length) start = Math.max(0, records.length - limit);
+    } else if (anchor?.before) {
+      start = Math.max(0, end - limit);
+    }
+    return response({items:records.slice(start,Math.min(end,start+limit)), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  await get('next').onclick();
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 3 / 5 页');
+  records.splice(0,30);
+  await get('previous').onclick();
+  assert.equal(get('page-info').textContent,'第 1 / 4 页',
+    'returning to the head after earlier records were removed must show page 1');
+  assert.equal(get('previous').disabled,true);
+  assert.equal(get('next').disabled,false);
+}
+
+async function memoryPagerKeepsLastPageDisabledWhileAdvancingAfterPrefixRemoval() {
+  const records = Array.from({length:100}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1 : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  await get('next').onclick();
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 3 / 5 页');
+  records.splice(0,30);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 3 / 4 页',
+    'an interior page must not be labeled as the last page while next is enabled');
+  assert.equal(get('previous').disabled,false);
+  assert.equal(get('next').disabled,false);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 4 / 4 页');
+  assert.equal(get('next').disabled,true);
+}
+
+async function memoryPagerRealignsPreviousPageAfterEarlierInsertions() {
+  const records = Array.from({length:40}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const end = anchor?.before ? at(anchor.before[5]) : records.length;
+    let start = 0;
+    if (anchor?.after) {
+      start = at(anchor.after[5]) + 1;
+      if (start === records.length) start = Math.max(0, records.length - limit);
+    } else if (anchor?.before) {
+      start = Math.max(0, end - limit);
+    }
+    return response({items:records.slice(start,Math.min(end,start+limit)), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 2 页');
+  records.unshift(...Array.from({length:10}, (_,i)=>({...records[0], id:'!'+String(i).padStart(2,'0')})));
+  await get('previous').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 3 页',
+    'an interior page must not be labeled as the first page while previous is enabled');
+  assert.equal(get('previous').disabled,false);
+  assert.equal(get('next').disabled,false);
+  await get('previous').onclick();
+  assert.equal(get('page-info').textContent,'第 1 / 3 页');
+  assert.equal(get('previous').disabled,true);
+  assert.equal(get('next').disabled,false);
+}
+
+async function memoryPagerShowsIntermediatePageWhenTwoPageListHasInteriorWindow() {
+  const records = Array.from({length:50}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1 : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  assert.equal(get('page-info').textContent,'第 1 / 3 页');
+  records.splice(45);
+  records.splice(0,10);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 3 页',
+    'an interior window in a two-page list needs a distinct middle page');
+  assert.equal(get('previous').disabled,false);
+  assert.equal(get('next').disabled,false);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 2 页');
+  assert.equal(get('next').disabled,true);
+}
+
+async function memoryPagerShowsLastPageForPartialTailOfSinglePageList() {
+  const records = Array.from({length:40}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1 : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  records.splice(1,18);
+  records.splice(-2);
+  await get('next').onclick();
+  assert.equal(records.length,20);
+  assert.equal(get('page-info').textContent,'第 2 / 2 页',
+    'a partial tail with earlier records must not be labeled as the first page');
+  assert.equal(get('previous').disabled,false);
+  assert.equal(get('next').disabled,true);
 }
 
 async function taskMemoryKeepsSourceAndOpeningConsistent() {
@@ -1243,7 +1465,7 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   assert.match(page.get('experience-detail').textContent,/When to use/);
   await page.get('next').onclick();
   assert.deepEqual(calls.at(-1),['experience_list',{query:'failure',category:'dev',source:null,agent:null,project:null,lifecycle:'active',offset:20,limit:20}]);
-  assert.equal(page.get('page-info').textContent,'21–21 / 21');
+  assert.equal(page.get('page-info').textContent,'Page 2 of 2');
   page.run("cards('memory-list',[])");
   assert.doesNotMatch(page.get('memory-list').textContent,/Add Memory/i);
   await page.get('topic-all').onclick();
@@ -2804,6 +3026,14 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
 
 (async () => {
   await memoryPagesFollowVisibleEdgesDuringImports();
+  await memoryPagerShowsPageNumbers();
+  await memoryPagerStaysAlignedWhenBrowsedRecordsAreRemoved();
+  await memoryPagerStaysOnLastPageWhenEarlierRecordIsInserted();
+  await memoryPagerReturnsToFirstPageAfterUnviewedRecordsAreRemoved();
+  await memoryPagerKeepsLastPageDisabledWhileAdvancingAfterPrefixRemoval();
+  await memoryPagerRealignsPreviousPageAfterEarlierInsertions();
+  await memoryPagerShowsIntermediatePageWhenTwoPageListHasInteriorWindow();
+  await memoryPagerShowsLastPageForPartialTailOfSinglePageList();
   await dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard();
   await experienceTabHandlesBootstrapFailure();
   await experiencesUseReadOnlyDetailAndBoundSession();

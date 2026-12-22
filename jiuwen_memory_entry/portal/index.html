@@ -1325,6 +1325,7 @@ const messages = {
   pageSize100: ["100 条", "100"],
   previousPage: ["上一页", "Previous"],
   nextPage: ["下一页", "Next"],
+  pageSummary: [(page, pages) => `第 ${page} / ${pages} 页`, (page, pages) => `Page ${page} of ${pages}`],
   // Settings
   modelSettingsHint: ["查看保存记忆时使用的模型配置详情。", "View the models and settings used when saving memories."],
   settingsInstance: ["配置实例", "Configuration Instance"],
@@ -1692,7 +1693,7 @@ function portalError(message, status, code) {
 }
 const errorText = error => error.localizedMessage ?? error.message;
 const notice = (text, error=false) => { setText($('notice'),text); $('notice').classList.toggle('error',error); };
-let offset=0,total=0,snapshot=null,version=null,fields=[],drafts=new Map(),restores=new Set();
+let offset=0,total=0,snapshot=null,memoryPage=0,version=null,fields=[],drafts=new Map(),restores=new Set();
 let preview=null,saving=false,settingsLoaded=false,settingControls=[],configAvailable=false,settingsRequest=0;
 let sharedPortal=false,settingsInstance=null,settingsLoading=false,settingsNeedApply=false;
 const instanceDrafts=new Map();
@@ -2260,7 +2261,7 @@ async function loadMemories(reset=false,direction=null){
   $('dreaming-changes').setAttribute('aria-expanded','false');
   const sequence=++memoryRequest;memoryLoading=true;$('memory-list').inert=true;$('memory-list').setAttribute('aria-busy','true');checked.clear();updateSelection();closeDetail();
   for(const b of document.querySelectorAll('[data-status]')){const active=b.dataset.status===$('lifecycle').value;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));}
-  syncTopicShortcut();if(reset){offset=0;snapshot=null;}notifyMemoryView();
+  syncTopicShortcut();if(reset){offset=0;snapshot=null;memoryPage=0;}notifyMemoryView();
   $('page-update').hidden=true;
   setText($('memory-count'),msg('loadingMemories'));$('previous').disabled=true;$('next').disabled=true;
   try{
@@ -2291,7 +2292,19 @@ async function loadMemories(reset=false,direction=null){
       return [v,label?joinText([label,v],' · '):v||msg('uncategorized')];
     }),msg('allClasses'));
     const end=offset+data.items.length;
-    setText($('memory-count'),msg('memoryCount',total));$('memory-pager').hidden=!total;$('page-info').textContent=`${total?offset+1:0}–${end} / ${total}`;
+    let totalPages=Math.ceil(total/pageSize);
+    // 锚点翻页的偏移量随增删漂移，页码按浏览顺序计数，并按实际返回范围校正边界和中间窗口。
+    memoryPage=Math.max(0,Math.min(totalPages-1,memoryPage+(direction==='after'?1:direction==='before'?-1:0)));
+    if(offset===0)memoryPage=0;
+    else if(total>0&&end>=total){
+      totalPages=Math.max(totalPages,2);
+      memoryPage=totalPages-1;
+    }else if(total>0){
+      totalPages=Math.max(totalPages,3);
+      memoryPage=Math.max(1,Math.min(totalPages-2,memoryPage));
+    }
+    const currentPage=total?memoryPage+1:0;
+    setText($('memory-count'),msg('memoryCount',total));$('memory-pager').hidden=!total;setText($('page-info'),msg('pageSummary',currentPage,totalPages));
     $('previous').disabled=offset===0;$('next').disabled=end>=total;
     const filterIds=['source','agent','project'];
     if(isBoundExperience())filterIds.push('experience-category');
