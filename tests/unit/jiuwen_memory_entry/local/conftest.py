@@ -1,5 +1,9 @@
 """Keep local Agent unit tests independent of software installed on the test machine."""
 
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 
 from jiuwen_memory_entry.local.hosts import windows_desktop
@@ -27,3 +31,37 @@ def link_directory(request):
             request.addfinalizer(alias.unlink)
 
     return link
+
+
+@pytest.fixture
+def dsh(tmp_path, monkeypatch):
+    """Exercise the real writer and CLI arguments against a per-profile DSH double."""
+    from jiuwen_memory_entry.local.hosts.dsh import PACKAGE
+
+    root = tmp_path / "dsh"
+    (root / "profiles" / "desktop").mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    host = SimpleNamespace(
+        root=root, marker=root / "jiuwen-memory.json", installed={"desktop": False},
+        removed=[], allow_remove=True, allow_web_add=True,
+    )
+
+    def run(args, *, env, **_kwargs):
+        if Path(env.get("DSH_HOME", "")) != root:
+            raise AssertionError(f"unexpected DSH_HOME: {env.get('DSH_HOME')!r} != {root}")
+        profile = args[args.index("--profile") + 1]
+        if "list" in args:
+            installed = host.installed.get(profile, False)
+            output = PACKAGE if installed else ""
+            return subprocess.CompletedProcess(args, int(installed is None), output)
+        if "remove" in args:
+            if not host.allow_remove:
+                return subprocess.CompletedProcess(args, 1)
+            host.removed.append(profile)
+        elif profile == "web" and not host.allow_web_add:
+            return subprocess.CompletedProcess(args, 1)
+        host.installed[profile] = "add" in args
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return host

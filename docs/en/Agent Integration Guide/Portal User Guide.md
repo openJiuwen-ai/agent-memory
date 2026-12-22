@@ -113,6 +113,12 @@ HTTP Portal connections record the current HTTP address and the installation cre
 
 Disconnect removes entries that still match the installation record and identifies changes kept on disk. If an operation times out, scan again to see which clients connected. If a name conflicts with an existing entry, check that client’s configuration before retrying.
 
+If cleanup is still pending after disconnecting DSH, the local Portal shows a retry command when it can identify a single installation. Check that DSH is available, then run the command in a local terminal. On Windows, use PowerShell.
+
+After an upgrade or reinstall, select **Retry connection** if the standard DSH MCP entry still points to the same local service directory and the old installation directory is already gone. Reconnect DSH Desktop and Web UI separately.
+
+To switch services, disconnect from the original service first. If the original local installation record still exists, you can use the new CLI to run `jiuwen-memory disconnect <old-install-id> --home "<original-service-directory>"`. Use the full `JIUWEN_MEMORY_INSTALL` value from `profiles/desktop/cordis.patch.yml` or `profiles/web/cordis.patch.yml`. If the old entry lacks a service directory, back up the configuration and follow the ownership checks shown in Portal. Keep installation directories intact.
+
 The HTTP Portal supports both manual and scheduled connections for MCP memory reads and writes. The resident service management page, opened with `jiuwen-memory portal`, also supports local client hooks. In-process SDK Portals display the supported client catalog.
 
 #### Import existing WorkBuddy memories
