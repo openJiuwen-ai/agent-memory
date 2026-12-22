@@ -136,8 +136,13 @@ HTTP 只在安全配置声明固定个人身份，或宿主显式启用配置管
 
 ### 允许编辑的字段
 
-支持的模型实现为 echo、openai、dashscope。只对宿主确认且实际创建的具名模型开放
-以下字段，未知实现、锁定字段按只读原因显示：
+Portal 普通模型设置仅展示和提交 target、llm_model、llm_base_url、llm_api_key。
+不提供高级参数入口；温度、输出上限、超时、重试次数和思考模式仍由底层受管配置
+支持，已有保存覆盖不因页面读取而删除。页面不提交高级参数改动；切换提供方仍沿用
+底层原有参数校验和清理规则，例如不再使用 DashScope 时清除 enable_thinking 覆盖。
+
+支持的模型实现为 echo、openai、dashscope。底层受管配置只对宿主确认且实际创建的具名
+模型开放以下字段，未知实现、锁定字段通过读取接口返回只读原因：
 
 - target、llm_model、llm_base_url、llm_api_key；
 - llm_temperature、llm_max_tokens、llm_timeout、llm_max_retries；
