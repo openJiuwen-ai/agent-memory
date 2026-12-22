@@ -18,8 +18,8 @@ from jiuwen_memory.api import (
     fixed_personal_owner,
 )
 from jiuwen_memory.api.memory_api_impl import assembly
-from jiuwen_memory.common.security.authentication.base import AuthProducer
-from jiuwen_memory.common.security.runtime import SecurityRuntimeProducer
+from jiuwen_memory.common.security.basic_sec.authentication.base import AuthProducer
+from jiuwen_memory.common.security.basic_sec.runtime import SecurityRuntimeProducer
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 
 pytestmark = pytest.mark.unit

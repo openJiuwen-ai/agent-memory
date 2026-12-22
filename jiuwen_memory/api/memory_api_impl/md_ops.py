@@ -20,9 +20,9 @@ from jiuwen_memory.api.collective import (
 )
 from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.loop_runner import run_coro_sync
-from jiuwen_memory.common.security import principal
-from jiuwen_memory.common.security.authorization.collective_read import diary_coordinates
-from jiuwen_memory.common.security.types import Action, RequestSecurityContext
+from jiuwen_memory.common.security.basic_sec import principal
+from jiuwen_memory.common.security.basic_sec.types import Action, RequestSecurityContext
+from jiuwen_memory.common.security.read_sec.collective_read import diary_coordinates
 from jiuwen_memory.common.type_def import COORDS_KEY, Context, MemoryUnit, Scope
 from jiuwen_memory.common.type_def.memory_filter import matches_memory_unit
 from jiuwen_memory.storage.markdown import MarkdownStore

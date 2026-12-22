@@ -26,9 +26,9 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.loop_runner import run_coro_sync
-from jiuwen_memory.common.security import principal
-from jiuwen_memory.common.security.privacy.base import privacy_operation
-from jiuwen_memory.common.security.types import Action, RequestSecurityContext
+from jiuwen_memory.common.security.basic_sec import principal
+from jiuwen_memory.common.security.basic_sec.privacy.base import privacy_operation
+from jiuwen_memory.common.security.basic_sec.types import Action, RequestSecurityContext
 from jiuwen_memory.common.trace import TraceLevel, traced
 from jiuwen_memory.common.type_def import (
     COORDS_KEY,

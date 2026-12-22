@@ -9,7 +9,7 @@ from datetime import UTC
 from jiuwen_memory.common.errors import BackendError, ValidationError
 from jiuwen_memory.common.llm.json_response import parse_json_response
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.security.request_context import get_request_id
+from jiuwen_memory.common.security.basic_sec.request_context import get_request_id
 from jiuwen_memory.common.type_def import (
     MD_TITLE_KEY,
     ChatMessage,

@@ -21,7 +21,12 @@ from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_ke
 from jiuwen_memory.api.memory_api_impl.local_memory_api import LocalMemoryAPI
 from jiuwen_memory.common.errors import RateLimitedError, ValidationError
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.audit_integrity.base import (
+from jiuwen_memory.common.security.basic_sec.authorization.base import (
+    AuthorizationDecision,
+    Authorizer,
+)
+from jiuwen_memory.common.security.basic_sec.types import Action
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
     AnchorState,
     AuditIntegrityError,
     AuditIntegrityProvider,
@@ -30,8 +35,6 @@ from jiuwen_memory.common.security.audit_integrity.base import (
     AuditVerificationResult,
     Proof,
 )
-from jiuwen_memory.common.security.authorization.base import AuthorizationDecision, Authorizer
-from jiuwen_memory.common.security.types import Action
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.config import Config
 from jiuwen_memory_entry.core.legacy_request_adapter import build_legacy_dispatch_request

@@ -4,7 +4,7 @@ import yaml
 
 from jiuwen_memory.api import LocalTokenStore, Role, Scope, issue_token, token_digest
 from jiuwen_memory.common.security import new_request_context
-from jiuwen_memory.common.security.types import Surface
+from jiuwen_memory.common.security.basic_sec.types import Surface
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings
 
 MODEL = ModelSettings(

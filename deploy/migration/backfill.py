@@ -54,7 +54,7 @@ from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel, _Kernel
 from jiuwen_memory.common.errors import NotFoundError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.security import principal
+from jiuwen_memory.common.security.basic_sec import principal
 from jiuwen_memory.common.type_def import (
     MEMORY_KEY_PREFIX,
     MESSAGES_KEY_PREFIX,

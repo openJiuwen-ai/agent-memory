@@ -18,7 +18,7 @@ from jiuwen_memory.api import (
     assemble_runtime,
 )
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from tests.support.observed_config import ObservedConfig
 from tests.support.scoped_authenticator import ScopedAuthenticator
 

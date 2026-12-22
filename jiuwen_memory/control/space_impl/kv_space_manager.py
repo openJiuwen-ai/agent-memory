@@ -11,8 +11,11 @@ from datetime import UTC, datetime
 
 from jiuwen_memory.common.errors import ConflictError, NotFoundError, ValidationError
 from jiuwen_memory.common.log import get_logger, scope_for_log
-from jiuwen_memory.common.security import principal
-from jiuwen_memory.common.security.space_roles import SpaceContentRole, SpaceGovernanceRole
+from jiuwen_memory.common.security.basic_sec import principal
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
+    SpaceContentRole,
+    SpaceGovernanceRole,
+)
 from jiuwen_memory.common.type_def import MEMORY_KEY_PREFIX, MESSAGES_KEY_PREFIX, Scope
 from jiuwen_memory.control.base import ControlOperatorType
 from jiuwen_memory.control.space import SpaceManager, SpaceProducer

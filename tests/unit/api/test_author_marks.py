@@ -5,8 +5,8 @@ import pytest
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_kernel
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.principal import AUTHOR_AGENT, AUTHOR_PRINCIPAL
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.principal import AUTHOR_AGENT, AUTHOR_PRINCIPAL
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.control import BatchWriteItem
 from tests.support.scoped_authenticator import ScopedAuthenticator

@@ -20,7 +20,7 @@ from jiuwen_memory.api import (
     assemble_runtime,
 )
 from jiuwen_memory.common.factory.factory import Factory
-from jiuwen_memory.common.security.types import AuthContext, RequestSecurityContext
+from jiuwen_memory.common.security.basic_sec.types import AuthContext, RequestSecurityContext
 from jiuwen_memory.common.type_def import iter_clauses
 from jiuwen_memory.control.application.query import MemoryQueryService
 from jiuwen_memory.control.policy_impl.dict_policy_manager import DictPolicyManager

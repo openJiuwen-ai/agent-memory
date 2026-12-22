@@ -17,7 +17,7 @@ from jiuwen_memory.api import (
     ValidationError,
     assemble_runtime,
 )
-from jiuwen_memory.common.security.types import Action
+from jiuwen_memory.common.security.basic_sec.types import Action
 from jiuwen_memory.control.ingest_job import IngestJob
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 from tests.unit.api.fixtures import security_for

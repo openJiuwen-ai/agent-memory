@@ -23,7 +23,7 @@ from jiuwen_memory.common.normalizer.base import (
     NormalizerProducer,
     ensure_normalizer_supports,
 )
-from jiuwen_memory.common.security.protection.local_media import LocalMediaImports
+from jiuwen_memory.common.security.write_sec.local_media import LocalMediaImports
 from jiuwen_memory.common.type_def import Modality, RawPayload
 
 from .video_asr import VideoAsrProducer, VideoAsrService

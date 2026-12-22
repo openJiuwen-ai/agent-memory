@@ -80,8 +80,10 @@ from jiuwen_memory.api import (  # noqa: E402
     MemoryAPI,
     assemble_runtime,
 )
-from jiuwen_memory.common.security.request_context import new_request_context  # noqa: E402
-from jiuwen_memory.common.security.types import (  # noqa: E402
+from jiuwen_memory.common.security.basic_sec.request_context import (  # noqa: E402
+    new_request_context,
+)
+from jiuwen_memory.common.security.basic_sec.types import (  # noqa: E402
     AuthContext,
     RequestSecurityContext,
     Surface,

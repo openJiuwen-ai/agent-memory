@@ -16,16 +16,14 @@ from jiuwen_memory.common.audit.base import AuditProducer
 from jiuwen_memory.common.errors import BackendError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.audit_integrity.base import AuditVerificationLimits
-from jiuwen_memory.common.security.authorization.base import (
+from jiuwen_memory.common.security.basic_sec.authorization.base import (
     AuthorizationDecision,
     AuthorizationProducer,
     Authorizer,
 )
-from jiuwen_memory.common.security.cryptography.cryptography_impl.local_envelope import (
-    LocalEnvelopeCryptographyProvider,
-)
-from jiuwen_memory.common.security.types import AuthContext, DenyReason, Role
+from jiuwen_memory.common.security.basic_sec.types import AuthContext, DenyReason, Role
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import AuditVerificationLimits
+from jiuwen_memory.common.security.storage_sec.cryptography.cryptography_impl import local_envelope
 from jiuwen_memory.common.type_def import Context, Scope
 from jiuwen_memory.config import Config
 from jiuwen_memory.config.context import AssemblyContext, ComponentConfig
@@ -430,7 +428,7 @@ def test_cryptography_namespace_params_apply_on_encrypted_kv_target(tmp_path) ->
     encrypted = getattr(kernel.kv, "_store")
     assert isinstance(encrypted, EncryptedKVStore)
     encryption = getattr(encrypted, "_encryption")
-    assert isinstance(encryption, LocalEnvelopeCryptographyProvider)
+    assert isinstance(encryption, local_envelope.LocalEnvelopeCryptographyProvider)
     assert getattr(getattr(encryption, "_key_provider"), "_key_hex") == key_hex
 
     getattr(encrypted, "_raw").insert(SCOPE, "plain_key", b"hello-plaintext")

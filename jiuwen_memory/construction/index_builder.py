@@ -195,7 +195,7 @@ class IndexBuilderProducer(Factory):
         from jiuwen_memory.config.context import ComponentConfig
 
         config = ComponentConfig(params=dict(params or {}), ctx=ctx, target=target, name=name)
-        from jiuwen_memory.common.security.privacy.base import optional_privacy
+        from jiuwen_memory.common.security.basic_sec.privacy.base import optional_privacy
         from jiuwen_memory.construction.privacy_index_builder import PrivacyIndexBuilder
 
         privacy = optional_privacy(config)

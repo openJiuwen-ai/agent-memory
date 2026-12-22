@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from jiuwen_memory.common.security.privacy.base import (
+from jiuwen_memory.common.security.basic_sec.privacy.base import (
     protected_text_boundary,
     split_protected_text,
 )

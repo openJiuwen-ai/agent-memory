@@ -91,7 +91,7 @@ ID 列表。只在删除授权后写入近期原文，不能单凭该键判定�
 6. **LLM Provider 参数不上浮到业务层**：厂商专属请求字段只能由对应 Adapter 生成；消费 `LLM` 的算子只传递通用生成选项。
 7. **CryptographyProvider 是字节级横切接口**：调用方在持久化字节写入前加密、读取后解密；接口不绑定 `MemoryUnit` 或存储后端，也不决定数据是否应该加密——是否启用由上层选择不同的存储适配器表达。
 8. **授权域已接管、审计完整性可选装配**：认证 / 密码学 / 保护 / 授权四域已实装；审计完整性须经安全 Runtime 显式引用 provider，并与业务及入口使用同一审计后端。未装配返回 unsupported，不能降级为 clean；已装配时写入故障必须失闭。DEV 经真实 Authorizer 判权，不注入 allow_all。HTTP / CLI 默认 required；显式 dev 的固定身份默认 USER，ROOT 须由可信部署额外配置，映射身份按其角色判定。详见 S10。
-9. **`RequestSecurityContext` 的受控构造入口**：`security/request_context.py` 的 `new_request_context` / `internal_context` 是唯一构造点——`request_id` 由服务端或受控适配层生成、`started_at` 取服务端时钟、`attributes` 只由系统组件写入；请求结束必须 reset。PEP 来源校验的正式接管归 PR2。
+9. **`RequestSecurityContext` 的受控构造入口**：`security/basic_sec/request_context.py` 的 `new_request_context` / `internal_context` 是唯一构造点——`request_id` 由服务端或受控适配层生成、`started_at` 取服务端时钟、`attributes` 只由系统组件写入；请求结束必须 reset。PEP 来源校验的正式接管归 PR2。
 10. **标识唯一性分层**：非空 Space id 全局唯一；`MemoryUnit.id` 只要求在完整 Scope 内唯一。
 11. **Scope 位置参数兼容**：`space` 可为空但只能按关键字传入；旧位置参数顺序保持
    `Scope(org, user, agent, session)`。
@@ -339,7 +339,7 @@ opt-in 的 `audit_integrity` 能力（见上文安全域契约表），经 `Prot
 `provider.chain_store() is audit_logger`，以对象 identity 强制“记链与查询同一存储”的
 不变量，不能只依赖具名配置或注释。
 
-### CryptographyProvider（`security/cryptography/base.py`）
+### CryptographyProvider（`security/storage_sec/cryptography/base.py`）
 
 数据保护横切接口。调用方以 bytes 为边界接入：写入持久化字节前调用 `encrypt`，读取持久化字节后调用 `decrypt`。接口只表达数据保护能力，不绑定 `MemoryUnit` 序列化、不绑定 KV 后端、不决定是否启用加密。
 
@@ -351,7 +351,7 @@ opt-in 的 `audit_integrity` 能力（见上文安全域契约表），经 `Prot
 
 `context` 是**必填 keyword 参数**：AAD 绑定的隔离维度不能靠调用方"忘了传"退化成无绑定。
 
-密钥一律经 `KeyProvider`（`security/cryptography/key_provider.py`，`TOP_NAME` 为
+密钥一律经 `KeyProvider`（`security/storage_sec/cryptography/key_provider.py`，`TOP_NAME` 为
 `key_provider`）取得，实现不得自己读环境变量或配置文件里的根密钥。
 
 `CryptographyProducer.TOP_NAME` 为 `cryptography`。具体 provider 的实现列表、target 名与
@@ -469,21 +469,25 @@ noop/memory 拒绝 log_file。专用文件使用 agent_memory 命名空间、统
 
 ### 安全域契约（`security/`）
 
-F04 安全能力总纲对应的契约层（认证 / 密码学 / 保护 / 授权 / 审计完整性 / Runtime 与公共安全值对象）。
-认证 / 密码学 / 保护 / 授权已实装并接入 Server lifecycle；审计完整性已有可选的链式实现。
-现有安全能力与部署边界见 F04；公开接口及插件协作契约见 S10。
+公共安全提供跨阶段契约。写入、召回、存储和演进按控制点协作，共享具名实例。
+安全能力及部署边界见 F04，公开接口及插件协作契约见 S10。
 
 | 子包/模块 | 契约 | 语义 |
 |---|---|---|
-| `security/types.py` | `Credentials` / `AuthContext` / `RequestSecurityContext` / `CryptoContext` / `Grant` / `Action` / `Role` / `Surface` | 协议无关的公共安全值对象与身份传播原语；`RequestSecurityContext` 是 `MemoryAPI` 公开方法的显式安全输入（PR1 已切到 `security=` 签名） |
-| `security/request_context.py` | `new_request_context` / `internal_context` | `RequestSecurityContext` 的受控构造入口（见不变量 9）；认证中间件已走该入口，PR2 PEP 来源校验及进程内显式上下文已启用。`internal_context` 的 authenticator 必填，进程内直连不得自述身份 |
-| `security/authentication/` | `Authenticator` / `PrincipalKeyStore` / `CredentialStatusRegistry` | 认证：凭据 -> `AuthContext`；key 真源与凭据状态 |
-| `security/authorization/` | `Authorizer` / `RoutingFieldsProvider` / `GrantStore` / `DelegationStore` / `scope_covers` | 授权判定契约与授权真源（PR2 实装）；两代授权接口共享路由字段 capability；`grant_id` 是存储主键，撤销按 ID 且软撤销 |
-| `security/capabilities.py` | 增量公开能力协议与 `SecurityResourceOwner` | 管理原子性、来源/空间/入口路由声明、拥有或借用的安全依赖和显式共享生命周期；旧 ABC 抽象方法集合不变，详细约束见 S10 |
-| `security/cryptography/` | `CryptographyProvider` / `KeyProvider` | 密码学能力与密钥提供方 |
-| `security/protection/` | `RateLimiter` / `WorkloadGuard` / `BindingPolicy` | 入口限流、昂贵操作并发预算与绑定策略 |
-| `security/audit_integrity/` | `AuditIntegrityProvider` / `ChainedAuditStore` / `AuditAnchor` / `AnchorStatus` / `Proof` / `AuditVerificationLimits` / `AuditVerificationResult` | 审计链完整性契约（PR3）：链式 HMAC 证明、六布尔 `ChainStoreCapability` 行为声明与有界流式验证；`AnchorStatus` 固定锚点核对取值域并与 `AnchorState.checked` 交叉校验；`read_stable_snapshot(after_sequence)` 原子取得增量 checkpoint 与固定链头，`scan(..., through_sequence=快照链头)` 排除并发追加；可信 limits 与代码硬上限共同限制单页读取和 samples；`AuditLogger` 基类不加完整性默认方法，capability 不从 target 名推断 |
-| `security/runtime.py` | `SecurityRuntime` | 跨能力装配根（authenticator / protection / authorizer 必填、crypto 与 audit_integrity 为可选装配位并纳入健康检查；PR2 默认装配真实 `StandardAuthorizer`，test-only authorizer 在生产装配期拒绝） |
+| `security/basic_sec/types.py` | `Credentials` / `AuthContext` / `RequestSecurityContext` / `CryptoContext` / `Grant` / `Action` / `Role` / `Surface` | 协议无关的公共安全值对象与身份传播原语；`RequestSecurityContext` 是 `MemoryAPI` 公开方法的显式安全输入（PR1 已切到 `security=` 签名） |
+| `security/basic_sec/request_context.py` | `new_request_context` / `internal_context` | `RequestSecurityContext` 的受控构造入口（见不变量 9）；认证中间件已走该入口，PR2 PEP 来源校验及进程内显式上下文已启用。`internal_context` 的 authenticator 必填，进程内直连不得自述身份 |
+| `security/basic_sec/authentication/` | `Authenticator` / `PrincipalKeyStore` / `CredentialStatusRegistry` | 认证：凭据 -> `AuthContext`；key 真源与凭据状态 |
+| `security/basic_sec/authorization/` | `Authorizer` / `RoutingFieldsProvider` / `GrantStore` / `DelegationStore` / `scope_covers` | 授权判定契约与授权真源（PR2 实装）；两代授权接口共享路由字段 capability；`grant_id` 是存储主键，撤销按 ID 且软撤销 |
+| `security/basic_sec/capabilities.py` | 增量公开能力协议与 `SecurityResourceOwner` | 管理原子性、来源/空间/入口路由声明、拥有或借用的安全依赖和显式共享生命周期；旧 ABC 抽象方法集合不变，详细约束见 S10 |
+| `security/storage_sec/cryptography/` | `CryptographyProvider` / `KeyProvider` | 密码学能力与密钥提供方 |
+| `security/basic_sec/protection/` | `RateLimiter` / `WorkloadGuard` / `BindingPolicy` | 入口限流、昂贵操作并发预算与绑定策略 |
+| `security/storage_sec/audit_integrity/` | `AuditIntegrityProvider` / `ChainedAuditStore` / `AuditAnchor` / `AnchorStatus` / `Proof` / `AuditVerificationLimits` / `AuditVerificationResult` | 审计链完整性契约（PR3）：链式 HMAC 证明、六布尔 `ChainStoreCapability` 行为声明与有界流式验证；`AnchorStatus` 固定锚点核对取值域并与 `AnchorState.checked` 交叉校验；`read_stable_snapshot(after_sequence)` 原子取得增量 checkpoint 与固定链头，`scan(..., through_sequence=快照链头)` 排除并发追加；可信 limits 与代码硬上限共同限制单页读取和 samples；`AuditLogger` 基类不加完整性默认方法，capability 不从 target 名推断 |
+| `security/basic_sec/runtime.py` | `SecurityRuntime` | 跨能力装配根（authenticator / protection / authorizer 必填、crypto 与 audit_integrity 为可选装配位并纳入健康检查；PR2 默认装配真实 `StandardAuthorizer`，test-only authorizer 在生产装配期拒绝） |
+| `security/basic_sec/privacy/` | PrivacyProtection / PrivacyProducer | 一次装配，复用同一隐私策略与状态 |
+| `security/write_sec/` | 摄入、预览和写前保护 | 识别敏感跨度，保护持久化与索引投影 |
+| `security/read_sec/` | 召回谓词、HumanAuthenticator、受控读取 | 区分普通召回、用户访问与 Agent 使用 |
+| `security/storage_sec/privacy/` | 片段与清单 | 经私有 PrivacyStore 绑定完整 Scope、修订号和内容指纹 |
+| `security/evolution_sec/` | 敏感等级继承 | 同一完整 Scope 的来源参与合并 |
 | `security/legacy.py` | （已删除） | 原为 PR1→PR2 过渡桥 `legacy_request_context`：把调用方手上的 `Scope` 包成 `RequestSecurityContext`，属身份自述。PR2 已切换 `dispatch` 与全部进程内调用方到显式 `security=` / `internal_context(authenticator)` 并删除该文件——身份改由认证器产出，`Scope` 只作操作目标 |
 
 `Grant` 保留旧公共构造形状：调用方只传 `grantor` / `grantee` / `actions` 即可，
@@ -523,7 +527,7 @@ F04 安全能力总纲对应的契约层（认证 / 密码学 / 保护 / 授权 
 | `matches_memory_unit` | `(MemoryUnit, FilterExpr \| None) -> bool` | retrieval 真源复核和 KV list 共用的 MemoryUnit 字段投影与过滤求值 |
 | `AuditEvent` | id / actor / target / action / target_id / layer / decision / occurred_at / detail | 审计事件；`actor` 与 `target` 均为 Scope，支持 actor_* 与 target_* 字段过滤；`detail` 可承载 `acting_user` / `role` / `credential_id` / `auth_method` 等认证审计字段 |
 
-### 安全类型（`security/types.py`）
+### 安全类型（`security/basic_sec/types.py`）
 
 请求身份与加密上下文归安全域，不再住 `type_def/`——`type_def` 是被所有层 import 的
 基础类型，安全类型放进去会让「谁能改身份」的边界消失。字段语义与不变量见 S10。
@@ -759,7 +763,7 @@ def _build(config: ComponentConfig) -> Embedder:
 各 Producer 继承 `Factory`：
 - `EmbedderProducer` / `ChunkerProducer` / `TokenizerProducer` / `NormalizerProducer` / `VideoAsrProducer` / `FeatureExtractorProducer` / `LlmProducer` / `RerankerProducer` / `AuditProducer`，以及 `common/security/` 下的安全域 Producer（见 S10）
 
-## 错误类型（`errors.py` / `security/cryptography/base.py` / `lock.py`）
+## 错误类型（`errors.py` / `security/storage_sec/cryptography/base.py` / `lock.py`）
 
 | 异常 | 含义 |
 |------|------|
@@ -789,10 +793,10 @@ jiuwen_memory/common/<组件>/
         <impl_class_snake>.py   # 具体实现 + 尾部 @XxxProducer.register("name")
 ```
 
-安全能力多一层能力域：`src/common/security/<能力域>/{base.py, <能力域>_impl/}`。
+安全插件在 `jiuwen_memory/common/security/<生命周期域>/<能力>/` 内维护契约和对应实现包。
 
 注册由 `common.bootstrap.register_plugins` 统一触发（安全域的注册入口是
-`common.security.bootstrap.register_security`）。`cryptography_impl/` 当前注册 `local`
+`common.security.basic_sec.bootstrap.register_security`）。`cryptography_impl/` 当前注册 `local`
 CryptographyProvider 与 `local` KeyProvider。
 `lock_impl/` 注册 `redis` 与 `memory` 两个 LockProvider 实现。
 
@@ -807,7 +811,7 @@ CryptographyProvider 与 `local` KeyProvider。
 | S06-storage | 存储层依赖本层的数据类型定义（Scope/FilterClause 等） |
 | S10-security | 约束 PR1 认证、保护、密码学 capability，配置选择与启动安全不变量 |
 | S08-config | 插件晚绑定 model/api_key/url 等由 ConfigSource 提供；装配拓扑仍走 Factory |
-| F07-collective-memory | 保留键与瞬态键集合扩充（已落地）；两轴角色与身份推导落 `security/space_roles.py` 与 `security/principal.py`（已落地）；空间授权事实经安全层资源描述对象的结构化字段传入判定实现 |
+| F07-collective-memory | 保留键与瞬态键集合扩充（已落地）；两轴角色与身份推导落 `security/basic_sec/authorization/space_roles.py` 与 `security/basic_sec/principal.py`（已落地）；空间授权事实经安全层资源描述对象的结构化字段传入判定实现 |
 | architecture.md 全文 | 本层承载全局共享的数据类型与工具 |
 
 ## 记忆时间的统一解释

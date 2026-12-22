@@ -26,8 +26,11 @@ from datetime import UTC, datetime
 from jiuwen_memory.api import RequestSecurityContext, Surface, assemble_runtime
 from jiuwen_memory.api.memory_api_impl import LocalMemoryAPI
 from jiuwen_memory.common.security import new_request_context
-from jiuwen_memory.common.security.space_roles import SpaceContentRole, SpaceGovernanceRole
-from jiuwen_memory.common.security.types import AuthContext, Role
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
+    SpaceContentRole,
+    SpaceGovernanceRole,
+)
+from jiuwen_memory.common.security.basic_sec.types import AuthContext, Role
 from jiuwen_memory.common.type_def import Context, Scope
 from jiuwen_memory.config import Config
 from jiuwen_memory.construction import EvolveMode

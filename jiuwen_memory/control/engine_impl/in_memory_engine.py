@@ -20,8 +20,8 @@ from jiuwen_memory.common.log import (
     metadata_for_log,
     scope_for_log,
 )
-from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL
-from jiuwen_memory.common.security.privacy.base import PrivacyProtection
+from jiuwen_memory.common.security.basic_sec.principal import AUTHOR_PRINCIPAL
+from jiuwen_memory.common.security.basic_sec.privacy.base import PrivacyProtection
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
 from jiuwen_memory.common.type_def import (
     SYSTEM_T_VALID_KEY,

@@ -16,8 +16,8 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.loop_runner import run_coro_sync
-from jiuwen_memory.common.security.space_roles import SpaceAction
-from jiuwen_memory.common.security.types import Action, RequestSecurityContext
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import SpaceAction
+from jiuwen_memory.common.security.basic_sec.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import (
     MD_FILENAME_KEY,
     CandidateGroup,

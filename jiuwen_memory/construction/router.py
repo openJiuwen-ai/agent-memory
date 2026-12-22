@@ -45,7 +45,7 @@ logger = get_logger(__name__)
 # ``<tag_key> + 此后缀`` 上，取值恒为 ``"true"``。
 #
 # 与 ``tag_key`` 分开是为了不进入过滤：收窄谓词只由 ``narrow_dims`` 的 ``tag_key``
-# 生成（见 ``common.security.space_predicates._narrow_predicates``），该键不在其中，
+# 生成（见 ``common.security.read_sec.space_predicates._narrow_predicates``），该键不在其中，
 # 因而可见性不变。改用哨兵取值（如 ``team_id="__unresolved__"``）则会改变可见性——
 # 具体取值的 ``IN ("", value)`` 不命中哨兵，等于把这条内容对全部同维主体屏蔽。
 UNRESOLVED_SUFFIX = "_unresolved"
@@ -276,7 +276,7 @@ def reject_kernel_coords(coords: Mapping[str, str] | None) -> None:
     加载期第 12 条校验已经禁止 ``coord_entities`` 声明这三项，配置层禁止而调用层静默，
     两处口径不一致；本函数与该校验同处一个模块，两端可直接比对。
 
-    只在 API 入口调一次；折算函数（``common.security.principal.kernel_coords``）保持
+    只在 API 入口调一次；折算函数（``common.security.basic_sec.principal.kernel_coords``）保持
     幂等的覆盖语义，供内部反复折算。
     """
     clash = sorted(set(coords or {}) & set(KERNEL_COORD_KEYS))
@@ -291,7 +291,7 @@ def narrow_dims_of(
 ) -> dict[str, str]:
     """把归属坐标折算成收窄维取值：``标签键 -> 取值``，缺项不生成。
 
-    **入参须为已折算坐标**，即已由 ``common.security.principal.kernel_coords`` 以身份
+    **入参须为已折算坐标**，即已由 ``common.security.basic_sec.principal.kernel_coords`` 以身份
     覆盖过内核三项的那一份。本函数不再覆盖一次——两处各覆盖一次即两份口径，改一处不改
     另一处时检索与写入对同一次调用得出不同的收窄条件；而本模块在构建层，群体记忆 F07 不变量 5
     也禁止身份传入本层。

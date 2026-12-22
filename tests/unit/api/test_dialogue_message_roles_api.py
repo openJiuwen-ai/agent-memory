@@ -24,8 +24,8 @@ from jiuwen_memory.api import (
 from jiuwen_memory.common.normalizer.normalizer_impl.passthrough_normalizer import (
     PassthroughNormalizer,
 )
-from jiuwen_memory.common.security.request_context import new_request_context
-from jiuwen_memory.common.security.types import (
+from jiuwen_memory.common.security.basic_sec.request_context import new_request_context
+from jiuwen_memory.common.security.basic_sec.types import (
     AuthContext,
     RequestSecurityContext,
     Role,

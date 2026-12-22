@@ -38,7 +38,7 @@ from jiuwen_memory.api.collective import (
 )
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit, Segment
 from jiuwen_memory.construction.index_builder_impl.document_index_builder import (
     DocumentIndexBuilder,

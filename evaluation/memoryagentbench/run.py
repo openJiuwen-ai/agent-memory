@@ -46,8 +46,10 @@ from jiuwen_memory.api.memory_api_impl.assembly import assemble_runtime  # noqa:
 from jiuwen_memory.common.llm.base import LlmProducer  # noqa: E402, F401
 from jiuwen_memory.common.llm.llm_impl.openai_llm import OpenAILLM as _OpenAILLM  # noqa: E402
 from jiuwen_memory.common.schema_property import is_schema_property_unit  # noqa: E402
-from jiuwen_memory.common.security.request_context import new_request_context  # noqa: E402
-from jiuwen_memory.common.security.types import (  # noqa: E402
+from jiuwen_memory.common.security.basic_sec.request_context import (  # noqa: E402
+    new_request_context,
+)
+from jiuwen_memory.common.security.basic_sec.types import (  # noqa: E402
     AuthContext,
     RequestSecurityContext,
     Surface,

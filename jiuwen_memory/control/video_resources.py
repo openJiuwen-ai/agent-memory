@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 from jiuwen_memory.common.factory import Factory
-from jiuwen_memory.common.security.types import RequestSecurityContext
+from jiuwen_memory.common.security.basic_sec.types import RequestSecurityContext
 from jiuwen_memory.common.type_def import Scope
 
 VIDEO_RESOURCE_PREFIX = "/v1/portal-videos"

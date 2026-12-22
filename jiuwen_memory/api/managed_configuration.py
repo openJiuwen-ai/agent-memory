@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from jiuwen_memory.common.errors import PermissionDeniedError
-from jiuwen_memory.common.security.types import RequestSecurityContext
+from jiuwen_memory.common.security.basic_sec.types import RequestSecurityContext
 from jiuwen_memory.config.managed_service import ManagedConfigService
 
 

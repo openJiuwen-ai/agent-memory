@@ -9,7 +9,7 @@ import pytest
 
 from jiuwen_memory.api import MemoryAPI, MemoryPatch, Scope
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_kernel
-from jiuwen_memory.common.security.types import RequestSecurityContext
+from jiuwen_memory.common.security.basic_sec.types import RequestSecurityContext
 from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, RawPayload
 from jiuwen_memory.common.type_def.memory import memory_key
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads

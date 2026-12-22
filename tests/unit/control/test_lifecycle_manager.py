@@ -15,7 +15,7 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit, memory_key
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.config.config import Config

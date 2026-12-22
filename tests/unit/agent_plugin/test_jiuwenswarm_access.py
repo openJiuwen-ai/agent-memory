@@ -15,7 +15,7 @@ import pytest
 from jiuwen_memory.api import Scope as ApiScope
 from jiuwen_memory.api import Surface
 from jiuwen_memory.common.security import new_request_context
-from jiuwen_memory.common.security.types import AuthContext, Role
+from jiuwen_memory.common.security.basic_sec.types import AuthContext, Role
 
 pytestmark = pytest.mark.unit
 

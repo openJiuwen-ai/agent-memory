@@ -18,12 +18,12 @@ import pytest
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_kernel
 from jiuwen_memory.common.errors import PermissionDeniedError
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.audit_integrity.base import (
+from jiuwen_memory.common.security.basic_sec.types import Action, Grant, Role
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
     AuditIntegrityError,
     AuditIntegrityStatus,
     AuditSchemaError,
 )
-from jiuwen_memory.common.security.types import Action, Grant, Role
 from jiuwen_memory.common.type_def.scope import Scope
 from jiuwen_memory.config import Config
 from jiuwen_memory.construction import EvolveMode
@@ -209,7 +209,7 @@ def test_authenticated_fails_closed_on_integrity_write_failure(tmp_path, monkeyp
     """
     # 白盒故障/篡改注入或内部状态断言需要私有接缝，不扩展生产接口。
     # pylint: disable=protected-access
-    from jiuwen_memory.common.security.types import Credentials
+    from jiuwen_memory.common.security.basic_sec.types import Credentials
     from jiuwen_memory_entry.core.auth_middleware import authenticated
 
     kernel = build_kernel(config=_sqlite_cfg(str(tmp_path / "auth.sqlite3")))
@@ -267,7 +267,7 @@ def test_authenticated_fails_closed_on_real_backend_append_failure(tmp_path) -> 
     """
     # 白盒故障/篡改注入或内部状态断言需要私有接缝，不扩展生产接口。
     # pylint: disable=protected-access
-    from jiuwen_memory.common.security.types import Credentials
+    from jiuwen_memory.common.security.basic_sec.types import Credentials
     from jiuwen_memory_entry.core.auth_middleware import authenticated
 
     kernel = build_kernel(config=_sqlite_cfg(str(tmp_path / "auth-trigger.sqlite3")))

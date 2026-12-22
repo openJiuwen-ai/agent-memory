@@ -1002,7 +1002,7 @@ def _build(config):
         scope=scope,
         debounce_ms=debounce_ms,
     )
-    from jiuwen_memory.common.security.privacy.base import optional_privacy
+    from jiuwen_memory.common.security.basic_sec.privacy.base import optional_privacy
 
     privacy = optional_privacy(config)
     if privacy is not None:

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from jiuwen_memory.common.errors import BackendError, ConflictError, NotFoundError, ValidationError
-from jiuwen_memory.common.security.capabilities import SecurityResourceOwner
+from jiuwen_memory.common.security.basic_sec.capabilities import SecurityResourceOwner
 from jiuwen_memory.storage.kv_impl.encrypted_kv_store import EncryptedKVStore
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore

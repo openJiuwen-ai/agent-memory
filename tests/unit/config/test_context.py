@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.security.types import SecretValue, reveal_secret
+from jiuwen_memory.common.security.basic_sec.types import SecretValue, reveal_secret
 from jiuwen_memory.config import Config
 from jiuwen_memory.config.context import AssemblyContext, ComponentConfig, RawSpec
 

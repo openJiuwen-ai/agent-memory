@@ -19,10 +19,7 @@ from jiuwen_memory.common.errors import BackendError, ConflictError, NotFoundErr
 from jiuwen_memory.common.ingest_cancellation import wait_ingest_cancelled
 from jiuwen_memory.common.lock import MutexScope
 from jiuwen_memory.common.lock.lock_impl.in_memory_lock import InMemoryLockProvider
-from jiuwen_memory.common.security.cryptography.cryptography_impl.local_envelope import (
-    LocalEnvelopeCryptographyProvider,
-    LocalKeyProvider,
-)
+from jiuwen_memory.common.security.storage_sec.cryptography.cryptography_impl import local_envelope
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
 from jiuwen_memory.config.routing import ActiveRouter, RoutingKVStore
@@ -48,7 +45,9 @@ def _controller(directory: Path, mode: str = "plain", *, store=None):
         store = SQLiteKVStore(str(directory / "jobs.sqlite"))
     kv = store
     if mode == "encrypted":
-        crypto = LocalEnvelopeCryptographyProvider(LocalKeyProvider(key_hex="11" * 32))
+        crypto = local_envelope.LocalEnvelopeCryptographyProvider(
+            local_envelope.LocalKeyProvider(key_hex="11" * 32)
+        )
         kv = EncryptedKVStore(store, crypto)
     elif mode == "sharded":
         kv = ShardRoutedKVStore(

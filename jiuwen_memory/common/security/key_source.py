@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """旧 ``KeySource`` 导入路径的一个发布周期兼容契约。
 
-新实现应使用 ``common.security.cryptography.KeyProvider``；该旧接口仅保证现有第三方导入
+新实现应使用 ``common.security.storage_sec.cryptography.KeyProvider``；该旧接口仅保证现有第三方导入
 和类型定义继续工作，不参与新的 ENC1 装配。
 """
 

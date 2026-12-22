@@ -57,8 +57,8 @@ from jiuwen_memory.common.log import (
     scope_for_log,
 )
 from jiuwen_memory.common.schema_property import is_schema_property_unit
-from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL
-from jiuwen_memory.common.security.privacy.base import privacy_operation
+from jiuwen_memory.common.security.basic_sec.principal import AUTHOR_PRINCIPAL
+from jiuwen_memory.common.security.basic_sec.privacy.base import privacy_operation
 from jiuwen_memory.common.trace import TraceLevel, trace_annotate, trace_event, traced
 from jiuwen_memory.common.type_def import (
     CONSOLIDATION_DONE_AT_KEY,
@@ -2947,7 +2947,7 @@ def _build(config):
 
     hierarchy_index = IndexBuilderProducer.dep(config, "index_builder", default=ib_default)
     hierarchy_llm = LlmProducer.dep(config, default="echo")
-    from jiuwen_memory.common.security.privacy.base import optional_privacy
+    from jiuwen_memory.common.security.basic_sec.privacy.base import optional_privacy
 
     return OrchestratingEvolver(
         prompt_registry=PromptRegistry.from_config(config),

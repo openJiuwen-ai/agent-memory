@@ -19,7 +19,7 @@ from jiuwen_memory.common.errors import (
     PermissionDeniedError,
 )
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Action, Grant
+from jiuwen_memory.common.security.basic_sec.types import Action, Grant
 from jiuwen_memory.common.type_def import Context, EntityBatchResult, LifecycleState, Scope
 from jiuwen_memory.construction.evolver_impl import schema_update
 from jiuwen_memory.construction.evolver_impl.temporal_validity import time_context

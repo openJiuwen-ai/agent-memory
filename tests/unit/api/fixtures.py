@@ -5,8 +5,8 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security._delegation_binding import _stores
-from jiuwen_memory.common.security.types import DELEGATABLE_ACTIONS, Delegation, Role
+from jiuwen_memory.common.security.basic_sec.authorization._delegation_binding import _stores
+from jiuwen_memory.common.security.basic_sec.types import DELEGATABLE_ACTIONS, Delegation, Role
 from jiuwen_memory.common.type_def import Scope
 from tests.support.scoped_authenticator import ScopedAuthenticator
 

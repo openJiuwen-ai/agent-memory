@@ -819,7 +819,7 @@ class LocalMarkdownStore(MarkdownStore):
     "local", config_inspectors={"at_rest_locations": lambda config: {"root": config.get("root")}}
 )
 def _build(config):
-    from jiuwen_memory.common.security.privacy.base import privacy_enabled
+    from jiuwen_memory.common.security.basic_sec.privacy.base import privacy_enabled
     from jiuwen_memory.config.config_source import ConfigSourceProducer
 
     root = Factory.cfg_get(config, "root", "")

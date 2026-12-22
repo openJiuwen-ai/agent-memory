@@ -14,7 +14,7 @@ from jiuwen_memory.api import (
 from jiuwen_memory.api.memory_api_impl.assembly import assemble_runtime
 from jiuwen_memory.common.errors import PermissionDeniedError
 from jiuwen_memory.common.security import new_request_context
-from jiuwen_memory.common.security.types import Surface
+from jiuwen_memory.common.security.basic_sec.types import Surface
 from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
 from jiuwen_memory.control.types import SpaceMember, SpaceSpec
 from jiuwen_memory.storage.store_manager import StoreManagerProducer
@@ -306,7 +306,7 @@ def test_cross_user_reads_blocked_without_space_authorization_and_swarm_hook_deg
     """Non-member with personal grant cannot read via Scope(org, space); Hook degrades."""
     from dataclasses import replace
 
-    from jiuwen_memory.common.security.types import Action, Grant
+    from jiuwen_memory.common.security.basic_sec.types import Action, Grant
 
     home = MemoryHome(tmp_path / "home")
     init_home(home, document_root=tmp_path / "docs", model=MODEL)
@@ -868,7 +868,7 @@ def test_read_md_file_user_profile_enforces_per_scope_authorization_across_agent
     """Critical #1 回归：受限 agent Grant 读 USER.md 严禁跨 agent/session 越权。"""
     from dataclasses import replace
 
-    from jiuwen_memory.common.security.types import Action, Grant
+    from jiuwen_memory.common.security.basic_sec.types import Action, Grant
 
     home = MemoryHome(tmp_path / "home")
     init_home(home, document_root=tmp_path / "docs", model=MODEL)

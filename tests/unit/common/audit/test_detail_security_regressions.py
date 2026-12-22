@@ -6,12 +6,10 @@ import pytest
 
 from jiuwen_memory.common.audit.audit_impl.sqlite_audit_logger import SqliteAuditLogger
 from jiuwen_memory.common.audit.protected_audit_logger import ProtectedAuditLogger
-from jiuwen_memory.common.security.audit_integrity.audit_integrity_impl.chained_hmac import (
-    ChainedHmacAuditIntegrityProvider,
+from jiuwen_memory.common.security.storage_sec.audit_integrity.audit_integrity_impl import (
+    chained_hmac,
 )
-from jiuwen_memory.common.security.cryptography.cryptography_impl.local_envelope import (
-    LocalKeyProvider,
-)
+from jiuwen_memory.common.security.storage_sec.cryptography.cryptography_impl import local_envelope
 from jiuwen_memory.common.type_def import AuditEvent
 
 pytestmark = pytest.mark.unit
@@ -24,8 +22,8 @@ def _chain_factory_fixture(tmp_path):
     def make(*, retries=10, key_retries=10):
         store = SqliteAuditLogger(str(tmp_path / f"audit-{len(stores)}.sqlite3"))
         stores.append(store)
-        keys = LocalKeyProvider(key_hex="44" * 32)
-        provider = ChainedHmacAuditIntegrityProvider(
+        keys = local_envelope.LocalKeyProvider(key_hex="44" * 32)
+        provider = chained_hmac.ChainedHmacAuditIntegrityProvider(
             store, keys, max_cas_retries=retries, max_key_retries=key_retries
         )
         return store, keys, provider, ProtectedAuditLogger(provider, store)
@@ -80,8 +78,8 @@ def test_nonsecret_credential_identifier_remains_traceable(chain_factory):
 def _write_and_read(tmp_path, detail):
     store = SqliteAuditLogger(str(tmp_path / "audit.sqlite3"))
     try:
-        keys = LocalKeyProvider(key_hex="44" * 32)
-        provider = ChainedHmacAuditIntegrityProvider(store, keys)
+        keys = local_envelope.LocalKeyProvider(key_hex="44" * 32)
+        provider = chained_hmac.ChainedHmacAuditIntegrityProvider(store, keys)
         ProtectedAuditLogger(provider, store).record(AuditEvent(action="probe", detail=detail))
         return store.query({"action": "probe"}, 10)[0].detail
     finally:

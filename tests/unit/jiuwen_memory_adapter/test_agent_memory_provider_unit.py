@@ -47,7 +47,7 @@ from jiuwen_memory.api import Scope as ApiScope
 from jiuwen_memory.api import normalize as normalize_filters
 from jiuwen_memory.common.normalizer.normalizer_impl.video_normalizer import VideoNormalizer
 from jiuwen_memory.common.security import new_request_context
-from jiuwen_memory.common.security.types import AuthContext, Role
+from jiuwen_memory.common.security.basic_sec.types import AuthContext, Role
 from jiuwen_memory.common.type_def.filter import FilterLogic
 from jiuwen_memory.construction.extractor_impl.agent_llm_extractor import AgentLlmExtractor
 from tests.support.whitebox import private, private_method

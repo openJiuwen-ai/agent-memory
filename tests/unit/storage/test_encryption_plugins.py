@@ -10,8 +10,8 @@ from jiuwen_memory.api import assemble, assemble_runtime
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel, _register_all
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.factory.factory import Factory
-from jiuwen_memory.common.security.cryptography import CryptographyProducer
-from jiuwen_memory.common.security.types import CryptoContext
+from jiuwen_memory.common.security.basic_sec.types import CryptoContext
+from jiuwen_memory.common.security.storage_sec.cryptography import CryptographyProducer
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.config.context import AssemblyContext, ComponentConfig
 from jiuwen_memory.config.encryption import deployment_bindings

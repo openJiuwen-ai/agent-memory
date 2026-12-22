@@ -19,7 +19,7 @@ from pathlib import Path
 from jiuwen_memory.api import MemoryAPI, Surface, assemble_runtime
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.security import new_request_context
-from jiuwen_memory.common.security.types import AuthContext, Role
+from jiuwen_memory.common.security.basic_sec.types import AuthContext, Role
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.config import Config
 

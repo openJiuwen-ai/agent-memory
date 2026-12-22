@@ -8,12 +8,12 @@ from typing import TYPE_CHECKING, Any
 from jiuwen_memory.api.human_view import HumanView, PrimaryAuthentication
 from jiuwen_memory.common.audit import AuditLogger
 from jiuwen_memory.common.errors import AuthenticationError, ValidationError
-from jiuwen_memory.common.security.human_authentication.base import HumanAuthenticator
-from jiuwen_memory.common.security.privacy.base import HumanViewContent, HumanViewRenderer
-from jiuwen_memory.common.security.privacy.disclosure import HumanDisclosure
-from jiuwen_memory.common.security.protection.rate_limit import RateLimiter
-from jiuwen_memory.common.security.protection.workload_guard import WorkloadGuard
-from jiuwen_memory.common.security.types import RequestSecurityContext
+from jiuwen_memory.common.security.basic_sec.privacy.base import HumanViewContent, HumanViewRenderer
+from jiuwen_memory.common.security.basic_sec.protection.rate_limit import RateLimiter
+from jiuwen_memory.common.security.basic_sec.protection.workload_guard import WorkloadGuard
+from jiuwen_memory.common.security.basic_sec.types import RequestSecurityContext
+from jiuwen_memory.common.security.read_sec.disclosure import HumanDisclosure
+from jiuwen_memory.common.security.read_sec.human_authentication.base import HumanAuthenticator
 from jiuwen_memory.common.type_def import MemoryUnit
 
 if TYPE_CHECKING:

@@ -9,7 +9,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.security.types import SecretValue
+from jiuwen_memory.common.security.basic_sec.types import SecretValue
 from jiuwen_memory.config import ComponentConfig, Config, default_context
 
 

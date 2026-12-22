@@ -226,13 +226,13 @@ MemoryAPI.method(scope=target, security=RequestSecurityContext)
 - dreaming 的 `created_by` 保留五维 actor，并由 API 写入私有 `_request_context_v1` 字符串快照。
   恢复只从服务端注册表读快照，保留原角色、到期时间、凭据复核能力及委托 ID；每 tick
   生成新的受控请求上下文，再走唯一 PEP。只有 actor 的旧记录跳过恢复，不能补猜身份。
-1. `security` 为必填参数，类型 `common.security.types.RequestSecurityContext`；只能来自
+1. `security` 为必填参数，类型 `common.security.basic_sec.types.RequestSecurityContext`；只能来自
    `auth_middleware.authenticated()` 或 `request_context.internal_context()`。不得从 payload
    或目标 Scope 自述身份（legacy 自述入口已删除，进程内调用方一律走
    `internal_context(authenticator)`——身份由认证器产出，`scope` 只作操作目标）。除
    `check_write(scope, security, *, ...)`
    为兼容旧第二位置参数外，其余公开方法均要求 keyword-only。
-2. 授权面（`grant`/`revoke`）的公共类型是 `common.security.types.Grant`/`Action`；`control.types`
+2. 授权面（`grant`/`revoke`）的公共类型是 `common.security.basic_sec.types.Grant`/`Action`；`control.types`
    只兼容再导出同一对象，不得定义第二套类型或结构转换。`grant_id` 由服务端生成，`revoke`
    按 ID 精确、幂等、单调撤销；管理入口与实际 Authorizer 判定必须使用同一具名 GrantStore，
    不得双写旧 `PermissionManager`。
@@ -274,8 +274,9 @@ MemoryAPI.method(scope=target, security=RequestSecurityContext)
     `allow_all` PermissionManager。固定角色与 identities 映射互斥，公开 helper 签名不变。
     `build_configured_security_runtime()` 从普通 mapping 装配并健康检查
     Runtime，每次调用建立独立上下文；SDK 直接使用 Runtime.authenticate。缺失 `security`
-    返回 `None`、多实例无 `default` 时拒绝歧义选择。Access 不得
-    直接 import `common.security.*_impl` 或 Factory。DEV 身份经真实 Authorizer 放行；显式
+    返回 `None`、多实例无 `default` 时拒绝歧义选择。接入层通过
+    [`access_security.py`](access_security.py) 提供的辅助函数完成装配，
+    不直接导入各安全域的 `*_impl` 或 Factory。DEV 身份经真实 Authorizer 放行，显式
     API Key / Trusted 部署仍按其 AuthContext 和授权事实判定。
 12. 配置了 `security` 的 SDK 与 Server 装配均在 `_build_kernel` 内绑定实际认证器的
     issuer/KeyStore，并校验 Runtime 与 PEP 的 PDP 对象一致。Server AUTO 复用内核已建

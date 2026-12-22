@@ -13,11 +13,11 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from jiuwen_memory.api import Scope
-from jiuwen_memory.common.security.authentication.authentication_impl.memory_key_store import (
-    InMemoryKeyStore,
+from jiuwen_memory.common.security.basic_sec.authentication.authentication_impl import (
+    memory_key_store,
 )
-from jiuwen_memory.common.security.authentication.key_store import fingerprint
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.authentication.key_store import fingerprint
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory_entry.http_server.__main__ import OFFLINE, HttpServer, load_config, load_layer
 
 ROOT = Path("/run/memory-keys")
@@ -45,7 +45,7 @@ def publish(path: Path, content: str) -> None:
     Path(stream.name).replace(path)
 
 
-def restore_keys(store: InMemoryKeyStore) -> None:
+def restore_keys(store: memory_key_store.InMemoryKeyStore) -> None:
     """Restore USER verifiers before serving traffic, without issuing replacement keys."""
     for directory in (KEYS, REGISTRY, SOCKET.parent):
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -62,7 +62,7 @@ class Issuer(socketserver.UnixStreamServer):
 
     request_queue_size = 64
 
-    def __init__(self, store: InMemoryKeyStore) -> None:
+    def __init__(self, store: memory_key_store.InMemoryKeyStore) -> None:
         self.store = store
         SOCKET.unlink(missing_ok=True)
         super().__init__(str(SOCKET), socketserver.StreamRequestHandler)
@@ -97,7 +97,9 @@ def main(config_path: str) -> None:
     config = load_config([OFFLINE, load_layer(config_path)])
     server = HttpServer.build(replace(config, config_paths=(config_path,)))
     auth = server.authenticator
-    if auth.mode() != "api_key" or not isinstance(auth.key_store, InMemoryKeyStore):
+    if auth.mode() != "api_key" or not isinstance(
+        auth.key_store, memory_key_store.InMemoryKeyStore
+    ):
         raise ValueError("EE tenant keys require API key authentication with the memory store")
     restore_keys(auth.key_store)
     with Issuer(auth.key_store) as issuer:

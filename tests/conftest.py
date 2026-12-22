@@ -332,17 +332,19 @@ def index_unit_fn() -> Callable[[RetrievalWorld, MemoryUnit], None]:
 
 @pytest.fixture
 def privacy_crypto():
-    from jiuwen_memory.common.security.cryptography.cryptography_impl.local_envelope import (
-        LocalEnvelopeCryptographyProvider,
-        LocalKeyProvider,
+    from jiuwen_memory.common.security.storage_sec.cryptography.cryptography_impl import (
+        local_envelope,
     )
-    return LocalEnvelopeCryptographyProvider(LocalKeyProvider(key_hex="11" * 32))
+
+    return local_envelope.LocalEnvelopeCryptographyProvider(
+        local_envelope.LocalKeyProvider(key_hex="11" * 32)
+    )
 
 
 @pytest.fixture
 def privacy_factory(tmp_path, privacy_crypto):
     """Construct/reopen test-owned providers through their public configuration."""
-    from jiuwen_memory.common.security.privacy.privacy_impl.regex import RegexPrivacy
+    from jiuwen_memory.common.security.basic_sec.privacy.privacy_impl.regex import RegexPrivacy
 
     providers = []
 

@@ -12,7 +12,7 @@ from jiuwen_memory.api import (
     Scope,
     assemble_server_runtime,
 )
-from jiuwen_memory.common.security.capabilities import delegation_sources
+from jiuwen_memory.common.security.basic_sec.capabilities import delegation_sources
 
 SELECTOR = "demo-agent"
 credential_id = hashlib.sha256(SELECTOR.encode()).hexdigest()

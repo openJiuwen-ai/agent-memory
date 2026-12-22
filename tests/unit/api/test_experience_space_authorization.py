@@ -19,8 +19,8 @@ import pytest
 from jiuwen_memory.api import assemble
 from jiuwen_memory.api.memory_api_impl.write_ops import _with_producer_marks
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
-from jiuwen_memory.common.security.request_context import new_request_context
-from jiuwen_memory.common.security.types import AuthContext, Surface
+from jiuwen_memory.common.security.basic_sec.request_context import new_request_context
+from jiuwen_memory.common.security.basic_sec.types import AuthContext, Surface
 from jiuwen_memory.common.type_def import (
     PRODUCER_CREDENTIAL_KEY,
     PRODUCER_PRINCIPAL_KEY,

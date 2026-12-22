@@ -34,12 +34,12 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.authentication.base import Authenticator
-from jiuwen_memory.common.security.authorization.authorization_impl.allow_all_authorizer import (
-    AllowAllAuthorizer,
+from jiuwen_memory.common.security.basic_sec.authentication.base import Authenticator
+from jiuwen_memory.common.security.basic_sec.authorization.authorization_impl import (
+    allow_all_authorizer,
 )
-from jiuwen_memory.common.security.request_context import new_request_context
-from jiuwen_memory.common.security.types import (
+from jiuwen_memory.common.security.basic_sec.request_context import new_request_context
+from jiuwen_memory.common.security.basic_sec.types import (
     Action,
     AuthContext,
     Role,
@@ -314,7 +314,7 @@ def test_explicit_security_runtime_authorizer_is_the_pep_authorizer() -> None:
 def test_explicit_test_only_authorizer_is_rejected() -> None:
     runtime = SimpleNamespace(
         authenticator=_Authenticator(),
-        authorizer=AllowAllAuthorizer(),
+        authorizer=allow_all_authorizer.AllowAllAuthorizer(),
     )
     with pytest.raises(ValidationError, match="test-only authorizer"):
         HttpServer.build(load_config([OFFLINE]), security_runtime=runtime)

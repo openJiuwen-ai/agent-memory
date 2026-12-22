@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 
 from jiuwen_memory.api.memory_api_impl import assemble
-from jiuwen_memory.common.security.request_context import internal_context
+from jiuwen_memory.common.security.basic_sec.request_context import internal_context
 from jiuwen_memory.common.trace import begin_trace, end_trace
 from jiuwen_memory.common.type_def import Context, Modality, Scope
 from jiuwen_memory.config import Config

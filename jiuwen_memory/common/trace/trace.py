@@ -35,7 +35,7 @@ HTTP/CLI/MCP 三端共用；legacy ``handler.dispatch`` 同口径）经
 当前 span 另存一个 ContextVar：``asyncio.gather``/``create_task`` 复制 context，
 并发子任务各自挂在发起时的父 span 下，不会互相嵌套。
 
-**trace_id**：取当前认证请求的 request_id（``common.security.request_context``），
+**trace_id**：取当前认证请求的 request_id（``common.security.basic_sec.request_context``），
 日志行与响应 snapshot 都带上，可与审计/访问日志关联；无 request_id 时现生成。
 
 **实现选择**：
@@ -68,7 +68,7 @@ from typing import Any
 
 from ..errors import ValidationError
 from ..factory.factory import Factory
-from ..security.request_context import get_request_id
+from ..security.basic_sec.request_context import get_request_id
 
 # --------------------------------------------------------------------------- #
 # 体积护栏：单条字符串截断 / 单请求节点数上限。超限降级为计数标记，不静默丢。

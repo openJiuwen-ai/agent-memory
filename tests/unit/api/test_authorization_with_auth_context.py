@@ -1,6 +1,6 @@
 """安全上下文经 PEP 抵达 PDP（安全能力 F04 §Authorization / §PEP-PDP 分离）。
 
-`tests/unit/common/security/authorization/` 覆盖的是 PDP 自身的判定规则；本文件覆盖
+`tests/unit/common/security/basic_sec/authorization/` 覆盖的是 PDP 自身的判定规则；本文件覆盖
 **接线**：`LocalMemoryAPI._authorize` 是否真的把调用方传进来的 `RequestSecurityContext`
 里的 `AuthContext` 交给 `Authorizer.authorize`。两者缺一不可——PDP 判得再对，PEP 不传
 就等于没做。
@@ -20,7 +20,7 @@ import pytest
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_kernel
 from jiuwen_memory.common.errors import PermissionDeniedError
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Action, Grant, Role
+from jiuwen_memory.common.security.basic_sec.types import Action, Grant, Role
 from jiuwen_memory.common.type_def import Scope
 from tests.support.scoped_authenticator import ScopedAuthenticator
 

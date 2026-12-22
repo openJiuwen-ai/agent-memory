@@ -395,7 +395,7 @@ def test_overview_counts_full_window_and_active_sources_before_pagination(monkey
 
 def test_agent_personal_view_checks_author_in_a_scope_without_user():
     from jiuwen_memory.api import assemble_runtime, internal_context
-    from jiuwen_memory.common.security.types import Role
+    from jiuwen_memory.common.security.basic_sec.types import Role
     from tests.support.scoped_authenticator import ScopedAuthenticator
 
     scope = Scope(org="local", agent="assistant")
@@ -464,7 +464,7 @@ def test_project_bound_portal_reads_records_from_multiple_authors():
         internal_context,
         new_request_context,
     )
-    from jiuwen_memory.common.security.types import Role, Surface
+    from jiuwen_memory.common.security.basic_sec.types import Role, Surface
     from jiuwen_memory.config import Config
     from tests.support.scoped_authenticator import ScopedAuthenticator
 

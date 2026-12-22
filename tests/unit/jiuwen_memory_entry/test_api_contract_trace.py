@@ -9,7 +9,7 @@ import pytest
 
 from jiuwen_memory.common.bootstrap import register_plugins
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.security.request_context import internal_context
+from jiuwen_memory.common.security.basic_sec.request_context import internal_context
 from jiuwen_memory.common.trace import TraceLevel, configure_default, resolve_target, trace_event
 from jiuwen_memory.common.type_def import MemoryUnit, Modality, Scope
 from jiuwen_memory_entry.core import api_contract

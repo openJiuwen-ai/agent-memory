@@ -13,7 +13,7 @@ from deploy.migration.backfill import (
     rebuild_registry,
     repair_schema_property_index,
 )
-from jiuwen_memory.common.security.principal import AUTHOR_AGENT, AUTHOR_PRINCIPAL
+from jiuwen_memory.common.security.basic_sec.principal import AUTHOR_AGENT, AUTHOR_PRINCIPAL
 from jiuwen_memory.common.type_def import MemoryUnit, Scope, memory_key
 from jiuwen_memory.common.type_def.memory import Segment
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads

@@ -16,7 +16,7 @@ from jiuwen_memory.api import (
     assemble_server_runtime,
     internal_context,
 )
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from tests.support.scoped_authenticator import ScopedAuthenticator
 from tests.support.virtual_passkey import VirtualPasskey
 
@@ -312,7 +312,7 @@ def test_existing_plaintext_namespace_is_rejected_before_runtime_publication(tmp
 
 
 def test_privacy_events_use_existing_integrity_protected_audit(tmp_path):
-    from jiuwen_memory.common.security.audit_integrity.base import AuditIntegrityStatus
+    from jiuwen_memory.common.security.storage_sec.audit_integrity.base import AuditIntegrityStatus
 
     settings = config(tmp_path)
     settings["audit"] = {
@@ -426,7 +426,7 @@ def test_inactive_memory_cannot_release_plaintext(runtime, transition):
 
 
 def test_completed_api_write_does_not_keep_volatile_original_fragments(runtime):
-    from jiuwen_memory.common.security.privacy.base import PrivacyProtection
+    from jiuwen_memory.common.security.basic_sec.privacy.base import PrivacyProtection
     from tests.support.privacy import assert_staging_unavailable
 
     unit = runtime.api.add(TEXT, SCOPE, security=security())[0]
@@ -441,7 +441,7 @@ def test_single_and_batch_add_preserve_sensitive_tags_and_classification(
     tmp_path, monkeypatch, engine, privacy_state
 ):
     from jiuwen_memory.api import BatchWriteItem
-    from jiuwen_memory.common.security.privacy.base import PRIVACY_TOKEN
+    from jiuwen_memory.common.security.basic_sec.privacy.base import PRIVACY_TOKEN
     from jiuwen_memory.construction.classifier_impl.llm_classifier import LLMClassifier
 
     settings = config(tmp_path)

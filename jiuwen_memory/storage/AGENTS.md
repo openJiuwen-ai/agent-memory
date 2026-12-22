@@ -160,7 +160,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 
 8. **加密 Store 只做装饰，不做算法**
    `encrypted` KV target 必须显式包装一个 raw KVStore，并调用
-   `common.security.cryptography` 的 `CryptographyProvider` 做 value 加解密
+   `common.security.storage_sec.cryptography` 的 `CryptographyProvider` 做 value 加解密
    （旧 `SecurityProvider` 只保留一个发布周期的兼容导出）；`list` 必须在解密后执行
    MemoryUnit 过滤，不能把过滤下推到密文 raw KV。真实加密算法不放在 storage 层。
 

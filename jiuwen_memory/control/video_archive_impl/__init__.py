@@ -2,7 +2,7 @@
 """Register local video resource composition without exposing its implementation."""
 
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.security.protection.local_media import LocalMediaImports
+from jiuwen_memory.common.security.write_sec.local_media import LocalMediaImports
 from jiuwen_memory.config.context import ComponentConfig
 from jiuwen_memory.control.video_resources import (
     VideoModelUpdates,

@@ -12,7 +12,7 @@ import pytest
 
 from jiuwen_memory.common.bootstrap import register_plugins
 from jiuwen_memory.common.errors import BackendError, ConflictError, NotFoundError
-from jiuwen_memory.common.security.cryptography import CryptographyProducer
+from jiuwen_memory.common.security.storage_sec.cryptography import CryptographyProducer
 from jiuwen_memory.common.type_def import MemoryUnit, Scope, Segment, memory_key
 from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.config.context import AssemblyContext

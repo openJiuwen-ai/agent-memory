@@ -490,7 +490,7 @@ def _build(config):
 
     hierarchy_index = IndexBuilderProducer.dep(config, "index_builder", default=ib_default)
     hierarchy_llm = LlmProducer.dep(config, default="echo")
-    from jiuwen_memory.common.security.privacy.base import optional_privacy
+    from jiuwen_memory.common.security.basic_sec.privacy.base import optional_privacy
 
     return DynamicEvolver(
         extractor=ExtractorProducer.dep(config, default="dynamic_llm"),

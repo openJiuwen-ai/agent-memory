@@ -188,13 +188,13 @@ CloudEngine
 只能看到 `ENC1` 密文字节；若加密关闭，装配层直接使用原始 KVStore。系统没有“空实现
 encryptor”，避免配置声称启用加密但实际透传明文。
 
-### 决策 6：密码学接口放 `common/security/cryptography`，KV 装饰器放 `storage/kv_impl`
+### 决策 6：密码学接口放 `common/security/storage_sec/cryptography`，KV 装饰器放 `storage/kv_impl`
 
 云侧安全能力拆成两层：
 
 | 层 | 位置 | 职责 |
 |---|---|---|
-| 安全接口与加密实现 | `jiuwen_memory/common/security/cryptography/` | `CryptographyProvider`、`CryptoContext`、本地密钥实现、`ENC1` envelope、加密错误 |
+| 安全接口与加密实现 | `jiuwen_memory/common/security/storage_sec/cryptography/` | `CryptographyProvider`、`CryptoContext`、本地密钥实现、`ENC1` envelope、加密错误 |
 | KV 加密装饰器 | `jiuwen_memory/storage/kv_impl/encrypted_kv_store.py` | 实现 `KVStore`，写前加密、读后解密、严格 fail-closed |
 
 `CryptoContext` 与显式 AAD 至少绑定：
@@ -331,7 +331,7 @@ SpacePolicy 中的 `require_space`、`pipeline_profiles`、`index_profiles`、
 - `Scope.space`、storage scope key、API payload、PermissionManager owner-cover、CloudEngine
   按完整 Scope 的 get/update/delete/lifecycle/index 清理已落地；仍需补不同 `space` 下相同
   content 的端到端 recall 集成测试。
-- `common/security/cryptography` 接口、`local` CryptographyProvider 和
+- `common/security/storage_sec/cryptography` 接口、`local` CryptographyProvider 和
   `EncryptedKVStore` wrapper 已落地；CloudEngine 仍需补开启 `EncryptedKVStore` 后的端到端
   静态加密集成测试。
 - 现有 `Scheduler` 接口没有 job context；当前 `CloudEngine.evolve(scope, mode)` 仍委托注入的 Scheduler，profile-aware evolve 需要新增 cloud executor 或扩展 Scheduler 规约。

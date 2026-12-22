@@ -340,7 +340,7 @@ def _optional_layer_annotator(config):
 
 @EvolverProducer.register("schema_orchestrating")
 def _build(config):
-    from jiuwen_memory.common.security.privacy.base import optional_privacy
+    from jiuwen_memory.common.security.basic_sec.privacy.base import optional_privacy
 
     vector_on = config.get("vector_enabled", True)
     # index_builder 缺省经公共函数 resolve_index_builder_default：文档模式 → document

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from jiuwen_memory.api import assemble
-from jiuwen_memory.common.security.request_context import internal_context
+from jiuwen_memory.common.security.basic_sec.request_context import internal_context
 from jiuwen_memory.common.type_def import Scope
 from tests.support.scoped_authenticator import ScopedAuthenticator
 

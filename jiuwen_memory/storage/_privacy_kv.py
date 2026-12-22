@@ -4,7 +4,10 @@ from contextlib import AbstractContextManager
 from contextvars import ContextVar
 
 from jiuwen_memory.common.errors import NotFoundError, ValidationError
-from jiuwen_memory.common.security.privacy.base import PrivacyProtection, privacy_operation
+from jiuwen_memory.common.security.basic_sec.privacy.base import (
+    PrivacyProtection,
+    privacy_operation,
+)
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.common.type_def.memory import MEMORY_KEY_PREFIX
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads

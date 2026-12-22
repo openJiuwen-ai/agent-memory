@@ -13,17 +13,15 @@ from datetime import UTC, datetime
 import pytest
 
 from jiuwen_memory.common.audit.audit_impl.sqlite_audit_logger import SqliteAuditLogger
-from jiuwen_memory.common.security.audit_integrity.audit_integrity_impl.chained_hmac import (
-    ChainedHmacAuditIntegrityProvider,
+from jiuwen_memory.common.security.storage_sec.audit_integrity.audit_integrity_impl import (
+    chained_hmac,
 )
-from jiuwen_memory.common.security.audit_integrity.base import (
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
     AuditMigrationRequiredError,
     AuditSchemaError,
 )
-from jiuwen_memory.common.security.audit_integrity.chain_store import GENESIS_DIGEST
-from jiuwen_memory.common.security.cryptography.cryptography_impl.local_envelope import (
-    LocalKeyProvider,
-)
+from jiuwen_memory.common.security.storage_sec.audit_integrity.chain_store import GENESIS_DIGEST
+from jiuwen_memory.common.security.storage_sec.cryptography.cryptography_impl import local_envelope
 from jiuwen_memory.common.type_def import AuditEvent
 from jiuwen_memory.common.type_def.scope import Scope
 
@@ -32,8 +30,8 @@ pytestmark = pytest.mark.unit
 _KEY_HEX = "44" * 32
 
 
-def _kp() -> LocalKeyProvider:
-    return LocalKeyProvider(key_hex=_KEY_HEX, create_key_file=False)
+def _kp() -> local_envelope.LocalKeyProvider:
+    return local_envelope.LocalKeyProvider(key_hex=_KEY_HEX, create_key_file=False)
 
 
 def _event(event_id: str = "e") -> AuditEvent:
@@ -50,8 +48,8 @@ def _event(event_id: str = "e") -> AuditEvent:
     )
 
 
-def _provider(store: SqliteAuditLogger) -> ChainedHmacAuditIntegrityProvider:
-    return ChainedHmacAuditIntegrityProvider(store, _kp())
+def _provider(store: SqliteAuditLogger) -> chained_hmac.ChainedHmacAuditIntegrityProvider:
+    return chained_hmac.ChainedHmacAuditIntegrityProvider(store, _kp())
 
 
 def test_empty_db_creates_genesis(tmp_path) -> None:
@@ -197,7 +195,7 @@ def test_cas_conflict_is_retryable_across_connections(tmp_path) -> None:
     db = tmp_path / "audit.sqlite3"
     store = SqliteAuditLogger(str(db))
     # 4 线程高压竞争，提高重试上限以吸收调度抖动（生产默认 10 适用于低竞争审计路径）。
-    provider = ChainedHmacAuditIntegrityProvider(store, _kp(), max_cas_retries=200)
+    provider = chained_hmac.ChainedHmacAuditIntegrityProvider(store, _kp(), max_cas_retries=200)
     # 并发多线程经同一 provider（同一 store 实例）写，CAS 冲突由重试吸收
     n = 60
     threads = []

@@ -21,9 +21,12 @@ from jiuwen_memory.api import (
     new_request_context,
 )
 from jiuwen_memory.common.errors import AuthenticationError
-from jiuwen_memory.common.security.authentication.base import Authenticator, AuthProducer
-from jiuwen_memory.common.security.authentication.key_store import KeyStoreProducer, fingerprint
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.authentication.base import Authenticator, AuthProducer
+from jiuwen_memory.common.security.basic_sec.authentication.key_store import (
+    KeyStoreProducer,
+    fingerprint,
+)
+from jiuwen_memory.common.security.basic_sec.types import Role
 
 pytestmark = pytest.mark.unit
 

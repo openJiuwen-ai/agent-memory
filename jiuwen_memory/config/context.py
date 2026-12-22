@@ -33,7 +33,7 @@ from typing import Any
 
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.factory.factory import InstanceCache
-from jiuwen_memory.common.security.types import SECRET_PARAM_KEYS, SecretValue
+from jiuwen_memory.common.security.basic_sec.types import SECRET_PARAM_KEYS, SecretValue
 
 # 保留的顶层段名：不作为命名空间解析。globals=跨切面参数；prompts=动态 prompt 文本，
 # 进 globals["prompts"] 供 PromptRegistry 加载。
@@ -135,7 +135,7 @@ def _wrap_secrets(value: Any) -> Any:
     ``SECRET_PARAM_KEYS`` 且值是字符串就包起来（``SecretValue`` 本身不是 str，重复
     调用幂等）。
 
-    SECRET_PARAM_KEYS 登记在 common/security/types.py（kernel 与 bootstrap 两路共用）。
+    SECRET_PARAM_KEYS 登记在 common/security/basic_sec/types.py（kernel 与 bootstrap 两路共用）。
     """
     if isinstance(value, Mapping):
         return {

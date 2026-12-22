@@ -19,8 +19,11 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.space_roles import SpaceContentRole, SpaceGovernanceRole
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
+    SpaceContentRole,
+    SpaceGovernanceRole,
+)
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.common.type_def import (
     Context,
     FilterClause,

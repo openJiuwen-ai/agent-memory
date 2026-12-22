@@ -7,8 +7,8 @@ from dataclasses import replace
 import pytest
 
 from jiuwen_memory.common.errors import ConflictError, NotFoundError
-from jiuwen_memory.common.security.cryptography import AuthenticationFailedError
-from jiuwen_memory.common.security.types import CryptoContext
+from jiuwen_memory.common.security.basic_sec.types import CryptoContext
+from jiuwen_memory.common.security.storage_sec.cryptography import AuthenticationFailedError
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.base import StoreType
 from jiuwen_memory.storage.privacy import PrivacySnapshot
@@ -197,8 +197,8 @@ def test_snapshot_json_is_only_decrypted_at_store_boundary(stores):
 
 
 def test_shared_store_is_closed_once_by_assembly_owner(stores, monkeypatch):
-    from jiuwen_memory.common.security.capabilities import SecurityResourceOwner
-    from jiuwen_memory.common.security.privacy.privacy_impl.regex import RegexPrivacy
+    from jiuwen_memory.common.security.basic_sec.capabilities import SecurityResourceOwner
+    from jiuwen_memory.common.security.basic_sec.privacy.privacy_impl.regex import RegexPrivacy
 
     store, _ = stores
     consumers = (RegexPrivacy(store=store), RegexPrivacy(store=store))

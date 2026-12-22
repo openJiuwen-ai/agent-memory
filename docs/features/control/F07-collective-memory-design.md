@@ -112,7 +112,7 @@
 
 ### 决策 4：判定判据与宿主分离，宿主取控制层 `PermissionManager` 的实现
 
-判定拆成两部分：**判据主体**是不访问存储的纯函数，落 `common/security/space_decision.py`；**宿主**负责取空间事实、调用判据、把结论折算成调用方要的形态，落控制层 `PermissionManager` 的实现 `space_aware`，与 `sqlite` / `allow_all` / `routing` 平级注册。
+判定拆成两部分：**判据主体**是不访问存储的纯函数，落 `common/security/basic_sec/authorization/space_decision.py`；**宿主**负责取空间事实、调用判据、把结论折算成调用方要的形态，由 API PEP 提供资源事实，`basic_sec/authorization/` 的 `SpaceAwareAuthorizer` 承担生产判定。原控制层 `PermissionManager` 仅保留兼容。
 
 这一分工是本决策的实质。判据不绑定宿主，安全架构演进时换宿主只改外壳、不动判据主体。三条成立依据：
 
@@ -150,7 +150,7 @@
 | 判定主体的内部返回 `(allowed, rule, reason)` 三元组，由 `check` 外层折算为 `bool` | 带判据的结论对象要求放行与拒绝两侧都填 `rule`。主体直接返回 `bool` 则换宿主时每个分支都要补 `rule` |
 | 判定步骤按目标次序编排，不照抄 `sqlite_permission_manager` 现有次序 | 现有次序是「主体覆盖 → 组织边界」，正确次序要求组织边界在前，以使跨组织请求得到准确的拒绝原因。新实现不改老实现，次序可自由选定 |
 
-判据主体带出一个空间判定专用类型 `common.security.space_decision.DecisionOutcome`，经 `PermissionManager.decide` 暴露给鉴权点。引入的理由是空间策略裁剪要知道本次通过的是哪条轴，而布尔 `check` 表达不了，另发起一次判定又与 F07「裁剪不另发起一次判定」相悖。
+判据主体带出一个空间判定专用类型 `common.security.basic_sec.authorization.space_decision.DecisionOutcome`，在生产路径经 `SpaceAwareAuthorizer` 折算为 `AuthorizationDecision` 后返回鉴权点。引入的理由是空间策略裁剪要知道本次通过的是哪条轴，而布尔 `check` 表达不了，另发起一次判定又与 F07「裁剪不另发起一次判定」相悖。
 
 ### 决策 5：空间事实由鉴权点一次读取后传入判定实现
 
@@ -302,7 +302,7 @@
 
 ### 决策 20：两轴角色、归属主体档清单与身份比较函数落安全层
 
-这些不落 `control/types.py`，也不落 API 层，而是落 `common/security/space_roles.py` 与 `common/security/principal.py`。
+这些不落 `control/types.py`，也不落 API 层，而是落 `common/security/basic_sec/authorization/space_roles.py` 与 `common/security/basic_sec/principal.py`。
 
 最初的落点是控制层类型模块；设计当时那里仍有五值动作枚举，与本方案取的安全域 12 值枚举无法同模块共存。当前 `control/types.py` 已兼容再导出同一个安全域 `Action`，但更根本的落点理由不变：消费方跨三层，矩阵被判定实现与鉴权点两侧读取，角色枚举还要作成员记录的字段类型（控制层），三者能共同依赖的只有公共层。落上层即安全层反向依赖上层，与「判定事实的类型不能落控制层」是同一条判据。
 
@@ -564,7 +564,7 @@ def _ensure_space_state_allows(facts, action, entry, auth) -> None: ...
 | 层 | 类型 | 内容 | 使用方 |
 |---|---|---|---|
 | 控制层 | `SpaceFacts`（`control/types.py`） | 空间元数据全量、成员记录全量（含时间戳与存量单轴角色） | 鉴权点：状态校验、空间策略读取、检索谓词生成 |
-| 安全层 | `SpaceAuthorizationFacts`（`common/security/space_roles.py`） | 归属登记 + 成员记录的两轴角色，最小投影 | 判定实现 |
+| 安全层 | `SpaceAuthorizationFacts`（`common/security/basic_sec/authorization/space_roles.py`） | 归属登记 + 成员记录的两轴角色，最小投影 | 判定实现 |
 
 取投影而非直接传控制层类型的三条理由：上游公共类型不反向依赖控制层；空间策略与生命周期状态不进入判定的可见范围，与「状态校验不是授权判定」一致；上游文件的净改动收敛为一个字段。折算在鉴权点完成，是一次纯计算、不访问存储。
 
@@ -652,7 +652,7 @@ class SpaceManager(ControlOperator):
 
 **不含鉴权**，与 `list` 同级：鉴权在 API 层的逐空间判定循环里，本方法是裸内部算子。
 
-### 身份推导与比较（`common/security/principal.py`）
+### 身份推导与比较（`common/security/basic_sec/principal.py`）
 
 无状态纯函数模块，不访问存储，被判定实现、API 层与控制层三侧共用。
 
@@ -903,7 +903,7 @@ def space_error(space, error_type, message) -> ChannelError: ...
 
 ## 数据结构
 
-### 两轴角色与动作矩阵（`common/security/space_roles.py`）
+### 两轴角色与动作矩阵（`common/security/basic_sec/authorization/space_roles.py`）
 
 | 轴 | 类型 | 档位 | 作用对象 |
 |---|---|---|---|
@@ -1135,7 +1135,7 @@ def most_specific(members, actor, *, dim: str) -> SpaceMemberFact | None: ...
 
 **成员表非空时归属主体档仍然放行，这是知情接受的性质**：归属登记在写入首条成员记录后不清除，因此空间归属者在共享化之后仍持有治理入口与整空间导出权，成员记录被移除也不收回。它与两轴求值的结论在多数形态下一致，差别只在审计归因；不一致的形态是「归属者的成员记录被降档或移除」，此时归属主体档仍放行。
 
-### 检索两族谓词（`common/security/space_predicates.py`）
+### 检索两族谓词（`common/security/read_sec/space_predicates.py`）
 
 两个注入点：`search`（单空间与跨空间两条路径各注一次）与 `list`。
 

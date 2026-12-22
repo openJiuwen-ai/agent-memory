@@ -9,7 +9,7 @@ import threading
 from contextlib import contextmanager
 
 from jiuwen_memory.common.errors import BackendError, ConflictError, NotFoundError
-from jiuwen_memory.common.security._sqlite_state import open_private_state
+from jiuwen_memory.common.security.basic_sec._sqlite_state import open_private_state
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.privacy import (
     FragmentReference,

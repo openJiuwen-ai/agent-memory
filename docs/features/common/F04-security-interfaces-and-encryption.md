@@ -30,6 +30,30 @@
 源码中的历史 `F05 §...` / `security.md` 简称是早期安全架构来源注记，不指 SSL 文档；
 现行设计以本页、冻结契约以既有 specs 为准，不执行旧草图中的接口或默认值。
 
+## 安全控制点与生命周期
+
+认证和授权在多个阶段复用。将它们集中在 `basic_sec`，由 MemoryAPI 和 Authorizer
+继续承担资源检查与裁决，可以避免写入与召回各自维护一套授权规则。
+`basic_sec` 同时负责请求上下文、资源保护、统一注册和具名能力的生命周期。
+
+| 控制点 | 所属目录 | 设计边界 |
+|---|---|---|
+| 写入 | `write_sec` | 摄入时识别和分级，可信处理保留本次原文，写入持久化和索引前执行替换。 |
+| 召回 | `read_sec` | 可见范围、用户访问和 Agent 使用共用资源判权。用户一次性查看与 Agent 分级读取、凭据使用分别校验。 |
+| 存储 | `storage_sec` | 用户和租户隔离沿用后端范围约束。敏感记忆的密文片段、清单与恢复引用经独立 PrivacyStore 管理，加密和审计完整性契约一并归入此域。 |
+| 演进 | `evolution_sec` | 派生记忆筛选完整 Scope 一致的来源，合并检测依据并复用已有分类策略取最高有效等级。 |
+
+隐私保护贯穿四个阶段。`PrivacyProtection` 保持统一入口，`regex` 的同一具名实例
+持有策略、暂存、一次性快照、锁和存储依赖。写入、召回和存储通过各自的 Mixin
+提供实例方法，共用原有的锁和事务范围，避免外部函数直接操作提供者内部状态。
+演进域按传入的策略和等级表计算继承结果。验证时同时检查工厂注册、公共导出、
+跨范围隔离、普通召回脱敏、授权查看、派生继承与真源写入失败后的回读恢复。
+
+旧契约的导入兼容由公共安全域集中维护。隐私保护和人机认证的工厂在契约首次导入时
+登记命名空间，根包加载时保留其按需加载行为。新旧路径混用时复用同一实现模块，
+防止注册装饰器重复执行导致已装配的认证器与后续构造出的类型不一致。
+跨阶段调用仍经过提供者实例，保留原有的渲染限制和异常恢复分派。
+
 ## 1. 能力状态与威胁边界
 
 非文档层级检索回读保留请求 Scope 的 GET 校验，并沿用同一 access 在实际归属 Scope
@@ -1197,8 +1221,8 @@ WorkSwarm 0.2.10 的浏览器子 Agent 通过独立运行时执行，插件不�
 - 完整 API Key 隐私配置通过真实 HTTP 验证 Alice/Bob 各自访问允许，以及有效 Bob
   Passkey 对 Alice 目标的最终查看者判权拒绝；普通 get/search 始终返回脱敏内容。
 - 查看页仅返回当前完整句子，机器 get/search 继续脱敏，响应不可缓存；真实认证设备
-  与浏览器兼容性另行验收。行为用例见 `tests/unit/common/security/test_privacy.py`、
-  `test_human_authentication.py` 及 `tests/integration/security/`。
+  与浏览器兼容性另行验收。行为用例见 `tests/unit/common/security/basic_sec/privacy/test_privacy.py`、
+  `tests/unit/common/security/read_sec/human_authentication/test_human_authentication.py` 及 `tests/integration/security/`。
 
 逐次复现、测试结果、环境排除及门禁工作记录只在本地 security-plans 保存，不作为
 本页的章节追加；本地笔记不纳入 PR，也不成为正式文档的链接依赖。

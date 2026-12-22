@@ -11,14 +11,14 @@ import pytest
 
 from jiuwen_memory.common.audit import ProtectedAuditLogger
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.security.audit_integrity.base import (
+from jiuwen_memory.common.security.storage_sec.audit_integrity.base import (
     AuditIntegrityError,
     AuditIntegrityProvider,
     AuditVerificationResult,
     ChainConflictError,
     Proof,
 )
-from jiuwen_memory.common.security.audit_integrity.chain_store import (
+from jiuwen_memory.common.security.storage_sec.audit_integrity.chain_store import (
     GENESIS_DIGEST,
     ChainedRecord,
 )

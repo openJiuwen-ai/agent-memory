@@ -6,7 +6,7 @@ import pytest
 
 from jiuwen_memory.api import Context, Scope, assemble_server_runtime, internal_context
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
-from jiuwen_memory.common.security.types import Action, Role
+from jiuwen_memory.common.security.basic_sec.types import Action, Role
 from jiuwen_memory.common.type_def import LifecycleState
 from tests.support.scoped_authenticator import ScopedAuthenticator
 from tests.support.whitebox import private, private_method, set_private

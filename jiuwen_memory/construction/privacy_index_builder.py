@@ -5,7 +5,10 @@ from contextvars import ContextVar
 from dataclasses import replace
 
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.security.privacy.base import PrivacyProtection, privacy_operation
+from jiuwen_memory.common.security.basic_sec.privacy.base import (
+    PrivacyProtection,
+    privacy_operation,
+)
 from jiuwen_memory.common.type_def import MemoryUnit, Scope
 from jiuwen_memory.construction.index_builder import (
     IndexBuilder,

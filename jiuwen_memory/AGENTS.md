@@ -10,7 +10,7 @@
 ```
 jiuwen_memory/
 ├── api/            # 接口层：统一 Core API（add/search/get/update/delete/evolve/admin），形态无关
-├── common/         # 跨层共享插件、security/（认证/资源保护/密码学）、审计 + type_def/
+├── common/         # 跨层共享插件、security/（公共、写入、召回、存储、演进）、审计 + type_def/
 ├── config/         # 配置加载/合并 + ConfigSource 晚绑定（见 S08）
 ├── construction/   # 构建层：落盘 + 多形式索引构建 + 自演进闭环
 ├── control/        # 编排层：MemoryEngine + application ports + Scheduler/Permission/Policy/Governance/Space
@@ -71,8 +71,8 @@ Recaller 属于 storage 数据面内部，不是 retrieval 的公共算子。
 
 共享插件协议与横切能力通常采用 `base.py + *_impl + Producer`，由 YAML 选择已注册 target；
 `lock/lock.py` 与 `trace/trace.py` 沿用各自的接口文件名。
-安全能力（认证、凭据存储、资源保护、密码学）统一归 `common/security/`，其请求身份与
-加密上下文类型住 `security/types.py`；`type_def/` 定义 `MemoryUnit`、`Scope`、
+安全能力（公共、写入、召回、存储及演进安全）统一归 `common/security/`，其请求身份与
+加密上下文类型住 `security/basic_sec/types.py`；`type_def/` 定义 `MemoryUnit`、`Scope`、
 `AuditEvent` 等跨层类型，`errors.py` 统一异常体系。
 
 ### config/ — 配置层

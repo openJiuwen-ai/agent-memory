@@ -6,8 +6,8 @@ from __future__ import annotations
 import pytest
 
 from jiuwen_memory.common.errors import ConflictError
-from jiuwen_memory.common.security.cryptography import CryptographyProvider
-from jiuwen_memory.common.security.types import CryptoContext
+from jiuwen_memory.common.security.basic_sec.types import CryptoContext
+from jiuwen_memory.common.security.storage_sec.cryptography import CryptographyProvider
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.capability import StoreCapability
 from jiuwen_memory.storage.kv_impl.encrypted_kv_store import EncryptedKVStore

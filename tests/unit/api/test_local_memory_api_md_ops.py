@@ -31,9 +31,14 @@ from jiuwen_memory.api.memory_api_impl.local_support import (
 )
 from jiuwen_memory.api.memory_api_impl.md_ops import MdOpsMixin
 from jiuwen_memory.common.errors import PermissionDeniedError
-from jiuwen_memory.common.security import internal_context, principal
-from jiuwen_memory.common.security.space_roles import ENTRY_RULES, SpaceAction, SpaceAxis
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security import internal_context
+from jiuwen_memory.common.security.basic_sec import principal
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
+    ENTRY_RULES,
+    SpaceAction,
+    SpaceAxis,
+)
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.common.type_def import COORDS_KEY, Context, MemoryUnit, Scope, Segment
 from jiuwen_memory.config import Config
 from jiuwen_memory.construction.router import parse_route_table

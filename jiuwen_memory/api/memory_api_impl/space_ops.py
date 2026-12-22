@@ -11,7 +11,7 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.loop_runner import run_coro_sync
-from jiuwen_memory.common.security.types import Action, RequestSecurityContext
+from jiuwen_memory.common.security.basic_sec.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import (
     Scope,
 )
@@ -137,7 +137,7 @@ class SpaceOpsMixin:
         ``normalized not in info.owners`` 这一显式来源判断才能避免误删归属主体的索引项；
         再加第三类写入方，``revoke`` 与 ``remove_member`` 两个方向都要跨组件判断「该主体
         是否仍凭另一来源持有该空间」，而授权记录在 Authorizer 的
-        :class:`~common.security.authorization.store.GrantStore` 里，
+        :class:`~common.security.basic_sec.authorization.store.GrantStore` 里，
         :class:`SpaceManager` 查不到。判断不全的失效方向是索引遗漏，恰是契约唯一禁止的
         方向。前置条件与遗留事项见 群体记忆 F07「``list_spaces`` 的候选来源」。
 

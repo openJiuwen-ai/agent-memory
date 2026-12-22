@@ -25,10 +25,10 @@ build_security_runtime = importlib.import_module(  # noqa: E402
 ).build_configured_security_runtime
 ValidationError = importlib.import_module("jiuwen_memory.common.errors").ValidationError  # noqa: E402
 Factory = importlib.import_module("jiuwen_memory.common.factory.factory").Factory  # noqa: E402
-_auth = importlib.import_module("jiuwen_memory.common.security.authentication")  # noqa: E402
+_auth = importlib.import_module("jiuwen_memory.common.security.basic_sec.authentication")  # noqa: E402
 Authenticator = _auth.Authenticator  # noqa: E402
 AuthProducer = _auth.AuthProducer  # noqa: E402
-_crypto = importlib.import_module("jiuwen_memory.common.security.cryptography")  # noqa: E402
+_crypto = importlib.import_module("jiuwen_memory.common.security.storage_sec.cryptography")  # noqa: E402
 CryptographyProducer = _crypto.CryptographyProducer  # noqa: E402
 CryptographyProvider = _crypto.CryptographyProvider  # noqa: E402
 profiles = importlib.import_module("profiles")  # noqa: E402
@@ -388,11 +388,9 @@ def test_explicit_runtime_with_shared_stores_closes_each_store_once(monkeypatch)
 
 def test_explicit_runtime_cannot_bypass_required_grant_management() -> None:
     from jiuwen_memory.api import assemble_runtime
-    from jiuwen_memory.common.security.authorization.authorization_impl.memory_stores import (
-        InMemoryDelegationStore,
-    )
-    from jiuwen_memory.common.security.authorization.authorization_impl.standard_authorizer import (
-        StandardAuthorizer,
+    from jiuwen_memory.common.security.basic_sec.authorization.authorization_impl import (
+        memory_stores,
+        standard_authorizer,
     )
     from tests.unit.api.test_authorization_plugin_contract import PublicReadOnlyStore
 
@@ -400,7 +398,10 @@ def test_explicit_runtime_cannot_bypass_required_grant_management() -> None:
     initial = assemble_runtime(config=settings)
     original = build_security_runtime(settings)
     explicit = replace(
-        original, authorizer=StandardAuthorizer(PublicReadOnlyStore(), InMemoryDelegationStore())
+        original,
+        authorizer=standard_authorizer.StandardAuthorizer(
+            PublicReadOnlyStore(), memory_stores.InMemoryDelegationStore()
+        ),
     )
     settings["globals"] = {"require_grant_management": True}
     config = profiles.load_config([profiles.OFFLINE, {"memory_api": settings}])

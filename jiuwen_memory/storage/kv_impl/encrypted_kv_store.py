@@ -3,8 +3,8 @@
 
 该实现不包含具体加解密算法，只在 KV 边界统一构造
 ``CryptoContext`` / AAD，并委托注入的 ``CryptographyProvider``。真实算法位于
-``jiuwen_memory.common.security.cryptography_impl``；本类只负责把所有 KV value 的
-写前加密、读后解密收敛到同一个存储装饰器。
+``jiuwen_memory.common.security.storage_sec.cryptography.cryptography_impl``。
+本类负责 KV value 的写前加密和读后解密。
 """
 
 from __future__ import annotations
@@ -22,8 +22,11 @@ from jiuwen_memory.common.errors import (
     ValidationError,
 )
 from jiuwen_memory.common.plaintext import require_ciphertext
-from jiuwen_memory.common.security.cryptography import CryptographyProducer, CryptographyProvider
-from jiuwen_memory.common.security.types import CryptoContext
+from jiuwen_memory.common.security.basic_sec.types import CryptoContext
+from jiuwen_memory.common.security.storage_sec.cryptography import (
+    CryptographyProducer,
+    CryptographyProvider,
+)
 from jiuwen_memory.common.type_def import (
     MEMORY_KEY_PREFIX,
     MESSAGES_KEY_PREFIX,

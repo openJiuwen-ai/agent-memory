@@ -10,9 +10,9 @@ from __future__ import annotations
 from abc import abstractmethod
 
 from jiuwen_memory.common.factory.factory import Factory
-from jiuwen_memory.common.security.authorization.base import RoutingFieldsProvider
-from jiuwen_memory.common.security.space_decision import DecisionOutcome
-from jiuwen_memory.common.security.types import Action, Grant
+from jiuwen_memory.common.security.basic_sec.authorization.base import RoutingFieldsProvider
+from jiuwen_memory.common.security.basic_sec.authorization.space_decision import DecisionOutcome
+from jiuwen_memory.common.security.basic_sec.types import Action, Grant
 from jiuwen_memory.common.type_def import Scope
 
 from .base import ControlOperator

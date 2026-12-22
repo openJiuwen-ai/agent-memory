@@ -36,26 +36,25 @@ from jiuwen_memory.common.log import (
     scope_for_log,
 )
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.authentication.authentication_impl import (
+from jiuwen_memory.common.security.basic_sec.authentication.authentication_impl import (
     local_token_authenticator,
 )
-from jiuwen_memory.common.security.capabilities import (
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
+    SpaceContentRole,
+    SpaceGovernanceRole,
+)
+from jiuwen_memory.common.security.basic_sec.capabilities import (
     CloseableSecurityCapability,
     share_security_lifecycle,
 )
-from jiuwen_memory.common.security.principal import covers_owner
-from jiuwen_memory.common.security.protection.local_media import LocalMediaImports
-from jiuwen_memory.common.security.request_context import (
+from jiuwen_memory.common.security.basic_sec.principal import covers_owner
+from jiuwen_memory.common.security.basic_sec.request_context import (
     get_request_id,
     new_request_context,
     reset_request_id,
     set_request_id,
 )
-from jiuwen_memory.common.security.space_roles import (
-    SpaceContentRole,
-    SpaceGovernanceRole,
-)
-from jiuwen_memory.common.security.types import (
+from jiuwen_memory.common.security.basic_sec.types import (
     SECRET_PARAM_KEYS,
     Action,
     Credentials,
@@ -67,6 +66,7 @@ from jiuwen_memory.common.security.types import (
     set_current,
     validate_actor_form,
 )
+from jiuwen_memory.common.security.write_sec.local_media import LocalMediaImports
 from jiuwen_memory.common.trace import (
     TRACE_OVERRIDE_KEY,
     TraceLevel,

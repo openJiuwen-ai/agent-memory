@@ -5,7 +5,10 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from jiuwen_memory.common.errors import BackendError
-from jiuwen_memory.common.security.space_roles import SpaceContentRole, SpaceGovernanceRole
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
+    SpaceContentRole,
+    SpaceGovernanceRole,
+)
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.control.membership_impl.kv_membership_resolver import KVMembershipResolver
 from jiuwen_memory.control.space_impl.kv_space_manager import KVSpaceManager

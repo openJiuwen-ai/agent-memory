@@ -50,7 +50,7 @@ def prepare_archive_settings(globals_config, normalizers):
                 roots.append(value)
     if globals_config.get("video_archive") is not False:
         from jiuwen_memory.common.log import get_logger
-        from jiuwen_memory.common.security.protection.local_media import LocalMediaImports
+        from jiuwen_memory.common.security.write_sec.local_media import LocalMediaImports
 
         try:
             LocalMediaImports(roots)

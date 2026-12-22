@@ -31,7 +31,7 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.ingest_cancellation import IngestCancelled
 from jiuwen_memory.common.log import get_logger, metadata_for_log
-from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL
+from jiuwen_memory.common.security.basic_sec.principal import AUTHOR_PRINCIPAL
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
 from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit, Modality, Scope
 from jiuwen_memory.construction import (

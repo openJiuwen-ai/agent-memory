@@ -19,8 +19,8 @@ from jiuwen_memory.api.memory_api_impl.dreaming_security import (
     _restored_security,
 )
 from jiuwen_memory.common.errors import PermissionDeniedError
-from jiuwen_memory.common.security.authentication.key_store import fingerprint
-from jiuwen_memory.common.security.types import (
+from jiuwen_memory.common.security.basic_sec.authentication.key_store import fingerprint
+from jiuwen_memory.common.security.basic_sec.types import (
     Action,
     AuthContext,
     Delegation,

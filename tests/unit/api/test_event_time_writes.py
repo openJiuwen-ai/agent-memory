@@ -19,7 +19,7 @@ from jiuwen_memory.api import (
 )
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.types import Role
+from jiuwen_memory.common.security.basic_sec.types import Role
 from jiuwen_memory.control.engine_impl.agent_engine import AgentEngine
 from jiuwen_memory.control.engine_impl.cloud_engine import CloudEngine
 from jiuwen_memory.control.engine_impl.in_memory_engine import InMemoryEngine

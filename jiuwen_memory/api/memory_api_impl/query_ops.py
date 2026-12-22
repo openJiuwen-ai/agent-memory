@@ -32,14 +32,15 @@ from jiuwen_memory.common.experience import UtilityStore
 from jiuwen_memory.common.log import get_logger, metadata_for_log, redact_for_log
 from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.plaintext import PlaintextDataError
-from jiuwen_memory.common.security import principal, space_predicates
-from jiuwen_memory.common.security.authorization.collective_read import (
+from jiuwen_memory.common.security.basic_sec import principal
+from jiuwen_memory.common.security.basic_sec.privacy.base import privacy_operation
+from jiuwen_memory.common.security.basic_sec.types import Action, RequestSecurityContext
+from jiuwen_memory.common.security.read_sec import space_predicates
+from jiuwen_memory.common.security.read_sec.collective_read import (
     ORDINARY_VISIBILITY,
     diary_visibility,
     own_visibility,
 )
-from jiuwen_memory.common.security.privacy.base import privacy_operation
-from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.time_utils import as_utc
 from jiuwen_memory.common.trace import TraceLevel, traced
 from jiuwen_memory.common.type_def import (

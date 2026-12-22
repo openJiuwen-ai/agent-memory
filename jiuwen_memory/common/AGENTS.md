@@ -63,15 +63,20 @@
 | `llm/` | 请求级 ChatUsage 仅记录数量与结束原因。LLM 插件目录（`echo` / `openai` / `dashscope`）；托管配置源提供 `build_model` 时，具名 builder 在读取参数前交回当前完整快照构造，普通配置源沿用原装配路径 |
 | `reranker/` | Reranker 插件目录（`base.py` 契约：`rerank(query, units)` 入参为 `list[MemoryUnit]`，实现可消费 `unit.content/tier/temporal/tags/entities/provenance` 多字段；`rerank_texts` 为 str 兼容入口、`resolve` 为可选去重/冲突消解入口——`resolve(query, units, scores=None)`，`scores` 供调用方复用精排分避免二次打分，两者非抽象默认实现，另含 `RerankResolution`/`DuplicateGroup` 数据结构）。实现目录当前：`overlap` / `bge_reranker` / `api` / `llm`（F10，`llm_reranker.py`：LLM 打分 + 语义去重/冲突消解，裁决为确定性元数据规则、不靠 LLM 自由发挥；送 LLM 候选受条数上限 + 总字符预算约束，被截断候选只保留不丢） |
 | `audit/` | AuditLogger 插件目录；内存 / SQLite 后端实现 ChainedAuditStore；`protected_audit_logger.py` 的 `ProtectedAuditLogger` 把 record 委派审计完整性 provider、query 透传，并在构造时校验 provider chain store 与 logger 是同一对象；经内核显式装配，写链失败锁存 degraded，mutation 预检失闭，detail 在写入边界过滤 |
-| `security/protection/local_media.py` | `LocalMediaImports`：服务端落点 Scope 与本地媒体目录绑定，仅接绝对源路径；POSIX 校验配置根设备号/inode 并从根 dir_fd 逐段打开，每次暂存使用独立任务子目录，描述符通过显式上下文成对释放；空策略拒绝，不依赖 privacy，也不把身份下传给业务层。 |
+| `security/write_sec/local_media.py` | `LocalMediaImports`：服务端落点 Scope 与本地媒体目录绑定，仅接绝对源路径；POSIX 校验配置根设备号/inode 并从根 dir_fd 逐段打开，每次暂存使用独立任务子目录，描述符通过显式上下文成对释放；空策略拒绝，不依赖 privacy，也不把身份下传给业务层。 |
 | `egress.py` | 出站数据去向声明与清单（F17 D9）：`declare(namespace, target, remote, sends, endpoint_param)` 登记组件；`EgressInventory.from_settings` 从 `memory_api` 生成报告，未声明组件一律显示 `unknown`，本地组件显示 `local`。实现位于各出站组件的注册模块末尾，S09 不变量 16 要求新增出站组件必须声明。内置构建/控制类组件由 `_BUILTIN_LOCAL`（命名空间 → 内置 target）集中登记为本地，只按 target 放行，同类别的第三方插件未声明时仍为 `unknown`；新增内置实现须同步补表。 |
-| `security/` | 安全能力的唯一归属地（设计维护页 F04，公开契约 S10）。PR1 已实装认证、保护与静态加密；`authentication/` 提供 Authenticator、PrincipalKeyStore 与 CredentialStatusRegistry，唯一实现目录是其内部的 `authentication/authentication_impl/`，包含 api_key / dev / trusted 三种认证器及凭据存储实现。进程内调用方经 `request_context.internal_context(authenticator)` 显式穿过认证边界，身份由传入的认证器产出、调用方不能自述身份（legacy 桥与公共 `ScopedAuthenticator` 均已删除，测试替身在 `tests/support/`）。PR2 在 `authorization/authorization_impl/` 提供 Standard/Routing/SpaceAware Authorizer 及 memory/SQLite GrantStore、DelegationStore；冻结约束是 MemoryAPI/Authorizer 唯一 PEP/PDP、凭据逐请求在线复核且旧 PermissionManager 不进入生产路径。`audit_integrity/` 注册可选 chained_hmac provider，提供版本化 HMAC、稳定快照增量验证及有界 CAS。`request_context.py` 提供受控上下文构造。安全注册入口统一使用 `import_required` 记录并重抛依赖导入错误。另含空间级授权事实与谓词纯函数（见 `docs/features/control/F07-collective-memory-design.md`）。 |
+| `security/` | 下设五个安全域。根部保留 `__init__.py` 公共导出和上游已有的 `security.py`、`key_source.py` 加密兼容入口。旧契约转发集中在 `basic_sec/_compat/`。公开契约见 S10，决策见 F04。 |
+| `security/basic_sec/` | 公共安全。认证、授权、委托、空间角色、限流、受控请求上下文、装配注册与隐私契约。认证模式包括 api_key、dev、trusted、local_token。 |
+| `security/write_sec/` | 写入安全。输入检查、敏感数据识别、预览与落盘前脱敏。 |
+| `security/read_sec/` | 召回安全。可见范围谓词、群体召回、用户访问控制与 Agent 使用控制。 |
+| `security/storage_sec/` | 存储安全。范围隔离、密文暂存与清单、事务恢复、静态加密与审计完整性。 |
+| `security/evolution_sec/` | 演进安全。合并同一完整 Scope 的敏感等级与分类依据。 |
 | `lock/` | LockProvider 横切接口目录：互斥原语（接口 + `redis` / `memory` 实现）。`MutexScope` 声明实现的互斥范围（`PROCESS` / `CROSS_INSTANCE`），装配据此拒绝「声明多实例却用进程内锁」；内存实现用 `threading.Lock` 包住全部读改写，保证跨线程/跨事件循环 CAS 原子。Redis 实现的 release/renew 走 token CAS 双路径（Lua 或 WATCH/MULTI/EXEC，`redis_lua` 开关 + 惰性降级，见 [Redis 无 Lua 兼容](../../docs/features/storage/F13-redis-no-lua-compat.md)）。**common 层唯一的异步契约**，只交付原语、不在业务路径加锁，见 [F06-distributed-lock.md](../../docs/features/common/F06-distributed-lock.md) |
-| `security/_delegation_binding.py` | 私有服务端装配适配：凭据指纹绑定现有委托 ID，认证 actor 不变；启用绑定时直接复用 Authorizer 公开能力暴露的唯一委托真源，不另建或按默认名查找 Store；供 PEP/PDP 共用绑定复核，不注册新认证 target、不扩展冻结接口。本地凭据运维独立核对 ROOT 的委托绑定。 |
-| `security/authentication/key_store.py` | PrincipalKeyStore 契约与可选 PrincipalRegistrationCapability，Trusted 无 Key 初始化采用增量能力。 |
-| `security/_private_sqlite.py` | SQLite 凭据运维互斥、已存在模式和同 UID 私有文件检查。初始化由服务负责，运维沿用 SQLite 日志模式。 |
-| `security/capabilities.py` | 增量公开协议：原子 Grant 管理、委托/凭据真源、空间事实、入口路由和安全依赖/关闭；具名根按对象身份去重拥有资源，旧 ABC 抽象方法集合不变。 |
-| `security/_assembly_lifecycle.py` | 私有装配作用域：经 Factory 公开创建观察记录本次新建对象，启动失败回滚；成功将所有者显式绑定缓存纪元，保护借用依赖与较新装配。 |
+| `security/basic_sec/authorization/_delegation_binding.py` | 私有服务端装配适配：凭据指纹绑定现有委托 ID，认证 actor 不变；启用绑定时直接复用 Authorizer 公开能力暴露的唯一委托真源，不另建或按默认名查找 Store；供 PEP/PDP 共用绑定复核，不注册新认证 target、不扩展冻结接口。本地凭据运维独立核对 ROOT 的委托绑定。 |
+| `security/basic_sec/authentication/key_store.py` | PrincipalKeyStore 契约与可选 PrincipalRegistrationCapability，Trusted 无 Key 初始化采用增量能力。 |
+| `security/basic_sec/_private_sqlite.py` | SQLite 凭据运维互斥、已存在模式和同 UID 私有文件检查。初始化由服务负责，运维沿用 SQLite 日志模式。 |
+| `security/basic_sec/capabilities.py` | 增量公开协议：原子 Grant 管理、委托/凭据真源、空间事实、入口路由和安全依赖/关闭；具名根按对象身份去重拥有资源，旧 ABC 抽象方法集合不变。 |
+| `security/basic_sec/_assembly_lifecycle.py` | 私有装配作用域：经 Factory 公开创建观察记录本次新建对象，启动失败回滚；成功将所有者显式绑定缓存纪元，保护借用依赖与较新装配。 |
 | `trace/runtime.py` | 具名 Factory 插件、API/执行器策略绑定、后台独立作用域；资源由 runtime 收尾，详情见 trace/AGENTS.md |
 | `trace/` | TraceCollector 横切接口目录：请求级处理过程追踪（`trace/trace.py` 接口 + ContextVar 作用域 + 调用树；模块级 `trace_event(component, stage, data)` / `trace_span` / `@traced` 零参数埋点，`simple < info < debug` 三级详细程度，debug data 支持惰性 callable；`trace_impl/` 四种内置实现 noop/memory/log/memory_log）。config `trace.default.target` 选默认实现，请求级 `extensions["trace"] = "<target>[:<level>]"` 覆盖（入口层在参数校验前剥离）；使用方法与边界见 [F11-new-trace.md](../../docs/features/common/F11-new-trace.md) |
 
@@ -91,16 +96,17 @@ find 上下文参数成对校验，语义候选不代表选定任务或拥有来
 `credential_fields` 只为已授权执行器核验并提取指定凭据和可选邮箱。默认实现拒绝还原。
 人类的一次性快照与 Agent 专用读取不共享认证状态。
 
-`security/privacy/base.py` 定义独立的 PrivacyProtection/PrivacyProducer；
-`privacy/privacy_impl/` 按规则目录、静态分类、等级体系和写入决策分层；
-`regex.py` 承担现有保护边界的适配、内存不透明引用暂存及关联校验。服务端生成
+`security/basic_sec/privacy/base.py` 定义独立的 PrivacyProtection/PrivacyProducer；
+`security/basic_sec/privacy/privacy_impl/regex.py` 装配唯一的 regex 提供者。
+`security/write_sec/detection/` 复用同一检测和等级策略，
+`security/storage_sec/privacy/` 管理密文引用、清单和恢复。服务端生成
 privacy_rule_ids / privacy_categories 诊断摘要，客户端不可赋值。私有持久化
 委托 storage 的 PrivacyStore，加解密由其 EncryptedPrivacyStore 装饰器调用密码学能力。
-`privacy/disclosure.py` 由 MemoryAPI 用户访问控制入口委派，begin/finish 分别经 API.get
+`security/read_sec/disclosure.py` 由 MemoryAPI 用户访问控制入口委派，begin/finish 分别经 API.get
 执行初次请求和人机认证后的资源判权；还原经 API 调用 Engine，并由 API 返回终端。
-`security/human_authentication/` 定义独立 HumanAuthenticator，passkey 实现在选中时才加载
-可选依赖。两者统一由 security/bootstrap 注册，未配置时不装配。私有 SQLite 状态的
-构造失败清理由 `security/_sqlite_state.py` 统一处理，不加入 StoreManager 检索端口。
+`security/read_sec/human_authentication/` 定义独立 HumanAuthenticator，passkey 实现在选中时才加载
+可选依赖。两者统一由 security/basic_sec/bootstrap 注册，未配置时不装配。私有 SQLite 状态的
+构造失败清理由 `security/basic_sec/_sqlite_state.py` 统一处理，不加入 StoreManager 检索端口。
 
 ## 行为铁律
 
@@ -155,12 +161,14 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
    config_inspectors，替换 target 必须同时替换检查器，不继承旧插件能力声明。
    临时替换测试通过 Producer.registration_scope 保存并恢复 builder 与检查器，不读取私有注册表；
    该边界不隔离实例缓存，也不提供并发注册事务。
-   `*_impl/__init__.py` import 各实现模块触发注册，`bootstrap.py::register_plugins()` 在装配前统一触发（安全域转交 `security/bootstrap.py::register_security()`）。
+   `bootstrap.py::register_plugins()` 在装配前通过 `*_impl/__init__.py` 加载具体实现并触发注册。
+   审计后端 `audit/audit_impl/` 引入 `chained_hmac` 后，安全域再由
+   `security/basic_sec/bootstrap.py::register_security()` 统一加载。
 
 4. **type_def 不依赖能力实现**
    `type_def/*.py` 只定义跨层数据与 ContextVar，可在 `type_def` 内部引用基础类型
    （如 `audit.py` 引用 `scope.py`），不得 import security/audit/storage 等能力实现。
-   安全类型住 `security/types.py` 而非 `type_def/`：`type_def` 被所有层 import，身份
+   安全类型住 `security/basic_sec/types.py` 而非 `type_def/`：`type_def` 被所有层 import，身份
    类型放进去会让「谁能构造/改写身份」的边界消失。
 
 5. **共享插件必须双侧同一**
@@ -263,12 +271,12 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
 7. 横切能力（Authenticator / PrincipalKeyStore / RateLimiter / WorkloadGuard /
    BindingPolicy / CryptographyProvider / KeyProvider / AuditLogger / LockProvider / TraceCollector）
    不继承 `Plugin`、不进入 `PluginType`；接口统一在能力目录的 `base.py`（安全域为
-   `security/<能力域>/`，`lock/` 因早于该约定沿用 `lock.py`，`trace/` 同理沿用 `trace.py`），实现统一在同级
+   `security/<生命周期域>/<能力>/`，`lock/` 因早于该约定沿用 `lock.py`，`trace/` 同理沿用 `trace.py`），实现统一在同级
    `*_impl/`，YAML 只能选择已经注册的 target 并传递 params。当前不从 YAML import
    Python 类，也不自动发现未被应用启动代码 import 的外部包。TraceCollector 的实现不得
    保存请求状态：请求级数据存于 ContextVar 容器（`begin_trace`/`end_trace`），实现只持有
    配置与线程安全 sink 资源，定义 sink 行为，不设 `fork()` 类协议。
-8. 安全能力一律落 `security/<能力域>/`，不新开顶层目录。核心不得按 target 名或
+8. 安全能力按控制点归入 `security/` 下的五个域，插件按能力分包，不新开顶层目录。核心不得按 target 名或
    `mode()` 字符串分支——需要区分的行为差异由 capability 方法（如
    `requires_loopback_binding()`）显式声明，详见 S10。
    DevAuthenticator 固定身份默认 USER，配置 params.role 才能提权；非法角色启动拒绝。
@@ -295,11 +303,18 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
     显式关闭空闲池的错误透传。
     锁只交付原语，本层不在任何业务路径上加锁；在哪些临界区取锁由各消费方自行论证。
     锁是基于租约的协调机制而非共识算法，依赖方必须能容忍偶发互斥失效或自备第二道防线。
-12. `security/` 是安全域的契约层：消费方只 import 契约与值对象，不反向 import。旧
-    `SecurityProvider` / `SecurityProducer` / `SecurityContext` / `KeySource` 仅保留一个发布周期
-    的兼容导出，新代码统一走 `cryptography/` 的 `CryptographyProvider` / `KeyProvider`；契约
-    异常从各能力子包取。
-13. `RequestSecurityContext` 只经 `request_context.py` 的 `new_request_context` / `internal_context` 构造，不在各 surface 各自拼装；`auth_middleware.authenticated()` 已走该入口，PR2 PEP 已启用 `has_valid_origin()` 校验。request ID 只由受控适配层或构造入口生成，不得来自客户端 header、query 或业务 payload，请求结束必须 reset。`legacy.py` 与自述身份桥已删除；安全能力与后续更新统一归档到 `docs/features/common/F04-security-interfaces-and-encryption.md`，公开契约见 S10。
+12. `security/` 按控制点组织安全契约和实现。业务调用方通过契约和值对象使用能力，
+    具体实现由注册和装配入口加载。旧 `SecurityProvider` / `SecurityProducer` /
+    `SecurityContext` / `KeySource` 保留一个发布周期的兼容导出。
+    新代码使用 [`security/storage_sec/cryptography/`](security/storage_sec/cryptography/)
+    的 `CryptographyProvider` / `KeyProvider`，契约异常从各能力子包取。
+13. `RequestSecurityContext` 只经 [`security/basic_sec/request_context.py`](security/basic_sec/request_context.py)
+    的 `new_request_context` / `internal_context` 构造，各接入形态共用该入口。
+    `auth_middleware.authenticated()` 通过此入口创建上下文，PEP 使用 `has_valid_origin()`
+    校验来源。request ID 只由受控适配层或构造入口生成，不得来自客户端 header、query
+    或业务 payload，请求结束必须 reset。旧的身份自述入口已删除。
+    设计决策见 [F04](../../docs/features/common/F04-security-interfaces-and-encryption.md)，
+    公开契约见 [S10](../../docs/specs/S10-security.md)。
 14. 安全域 `Grant` 在构造边界把动作迭代冻结为 `frozenset[Action]` 并拒绝非 `Action` 成员；`grant_id` 默认留空等待服务端生成，公共导出不得要求既有调用方预先提供服务端标识。
     `new_request_context` 复用 `validate_actor_form` 校验所有认证器的输出；缺 org、无主体或
     双主体不得获得来源证明。资源 Scope 的双主体表达不受此约束。

@@ -14,7 +14,7 @@ from jiuwen_memory.api import (
     PermissionDeniedError,
     assemble_server_runtime,
 )
-from jiuwen_memory.common.security.privacy.base import PrivacyProtection
+from jiuwen_memory.common.security.basic_sec.privacy.base import PrivacyProtection
 from jiuwen_memory.control.engine_impl.cloud_engine import CloudEngine
 from jiuwen_memory.control.engine_impl.in_memory_engine import InMemoryEngine
 from tests.integration.security.test_memory_privacy import INVITE, SCOPE, TEXT, config, security
@@ -114,7 +114,7 @@ def test_initial_query_supplies_snapshot_and_only_engine_releases_result(flow, m
 def test_runtime_adapter_enters_api_before_authentication_and_rendering(
     flow, monkeypatch, engine_type
 ):
-    from jiuwen_memory.common.security.human_authentication.base import HumanAuthenticator
+    from jiuwen_memory.common.security.read_sec.human_authentication.base import HumanAuthenticator
 
     runtime, view, key, unit, calls = flow
     api = runtime.api
@@ -248,7 +248,7 @@ def test_deletion_during_verification_cannot_release_staged_sentence(flow):
 
 
 def test_expired_operation_requires_new_begin(flow, monkeypatch):
-    from jiuwen_memory.common.security.privacy import disclosure
+    from jiuwen_memory.common.security.read_sec import disclosure
 
     _, view, key, _, calls = flow
     start = begin(flow)

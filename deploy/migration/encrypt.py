@@ -15,7 +15,7 @@ import yaml
 
 from deploy.migration.runner import migrate_plaintext_memories
 from jiuwen_memory.common.errors import ValidationError, safe_error_message
-from jiuwen_memory.common.security.types import Credentials
+from jiuwen_memory.common.security.basic_sec.types import Credentials
 from jiuwen_memory.config import Config
 
 MAX_LINE_BYTES = 64 * 1024 * 1024

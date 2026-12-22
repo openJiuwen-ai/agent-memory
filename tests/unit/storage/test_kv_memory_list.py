@@ -6,7 +6,7 @@ import pytest
 from fakeredis import FakeRedis
 from redis import Redis
 
-from jiuwen_memory.common.security.cryptography import CryptographyProvider
+from jiuwen_memory.common.security.storage_sec.cryptography import CryptographyProvider
 from jiuwen_memory.common.type_def import (
     FilterClause,
     FilterGroup,

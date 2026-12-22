@@ -28,7 +28,10 @@ from jiuwen_memory.api import (
     UpdateMode,
     ValidationError,
 )
-from jiuwen_memory.common.security.space_roles import SpaceContentRole, SpaceGovernanceRole
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
+    SpaceContentRole,
+    SpaceGovernanceRole,
+)
 from jiuwen_memory.retrieval.schema_temporal.model import SchemaTemporalMode, SchemaTemporalResult
 from jiuwen_memory.retrieval.types import RetrievalResult, SchemaTemporalRetrievalResult
 from jiuwen_memory_entry.core import api_contract

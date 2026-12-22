@@ -109,7 +109,7 @@ def memory_http_url_fixture(request, tmp_path_factory):
     if profile == "collective":
         from jiuwen_memory.api import Scope, register_trusted_principal
         from jiuwen_memory.api.collective import COLLECTIVE_MANAGER_ID
-        from jiuwen_memory.common.security.types import Role
+        from jiuwen_memory.common.security.basic_sec.types import Role
 
         register_trusted_principal(server.authenticator, Scope(org="local", user="developer"))
         register_trusted_principal(server.authenticator, Scope(org="local", user="alice"))

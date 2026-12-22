@@ -7,7 +7,7 @@ import pytest
 from jiuwen_memory.api.memory_api_impl import assemble
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.principal import AUTHOR_AGENT, AUTHOR_PRINCIPAL
+from jiuwen_memory.common.security.basic_sec.principal import AUTHOR_AGENT, AUTHOR_PRINCIPAL
 from jiuwen_memory.common.type_def import (
     SYSTEM_T_VALID_KEY,
     FilterClause,

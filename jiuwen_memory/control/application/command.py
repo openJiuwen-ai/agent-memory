@@ -6,7 +6,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from jiuwen_memory.common.errors import AgentMemoryError
-from jiuwen_memory.common.security.types import Action
+from jiuwen_memory.common.security.basic_sec.types import Action
 from jiuwen_memory.common.type_def import (
     CandidateSource,
     Context,

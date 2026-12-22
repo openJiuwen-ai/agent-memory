@@ -1,6 +1,7 @@
 """空间感知判定在真实装配下的端到端行为（群体记忆 F07 决策 4「过渡期形态」）。
 
-判据主体的单测在 ``tests/unit/common/security/test_space_decision.py``；本文件测的是
+判据主体的单测在 ``tests/unit/common/security/basic_sec/authorization/test_space_decision.py``。
+本文件测的是
 接线：鉴权点取空间事实、折算投影、编排属性，判定宿主取出判定输入并折算结论。覆盖面是
 个体记忆的隔离——用户主空间与协作空间的可见范围互不越界。
 """
@@ -16,14 +17,14 @@ from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_ke
 from jiuwen_memory.api.memory_api_impl.local_memory_api import _first_family_predicate
 from jiuwen_memory.common.errors import AuthenticationError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.security import internal_context
-from jiuwen_memory.common.security.capabilities import delegation_sources
-from jiuwen_memory.common.security.space_roles import (
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import (
     SpaceAuthorizationFacts,
     SpaceContentRole,
     SpaceGovernanceRole,
     SpaceMemberFact,
 )
-from jiuwen_memory.common.security.types import Delegation, Role
+from jiuwen_memory.common.security.basic_sec.capabilities import delegation_sources
+from jiuwen_memory.common.security.basic_sec.types import Delegation, Role
 from jiuwen_memory.common.type_def import (
     Context,
     MemoryUnit,
@@ -821,8 +822,10 @@ def test_own_actions_override_channel_reads_metadata() -> None:
     附加集合按读动作放行贡献者，而经验条目的读取只对编辑者放行，鉴权点在装配
     上下文时把它关掉。
     """
-    from jiuwen_memory.common.security.space_decision import ATTR_OWN_ACTIONS
-    from jiuwen_memory.common.security.space_roles import ENTRY_RULES
+    from jiuwen_memory.common.security.basic_sec.authorization.space_decision import (
+        ATTR_OWN_ACTIONS,
+    )
+    from jiuwen_memory.common.security.basic_sec.authorization.space_roles import ENTRY_RULES
     from jiuwen_memory.control.permission_impl.space_aware_permission_manager import (
         SpaceAwarePermissionManager,
     )

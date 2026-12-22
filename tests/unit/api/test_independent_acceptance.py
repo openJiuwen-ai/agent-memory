@@ -8,8 +8,8 @@ import pytest
 from jiuwen_memory.api import assemble_runtime
 from jiuwen_memory.common.errors import AuthenticationError, BackendError, PermissionDeniedError
 from jiuwen_memory.common.security import internal_context, new_request_context
-from jiuwen_memory.common.security.space_roles import SpaceGovernanceRole
-from jiuwen_memory.common.security.types import (
+from jiuwen_memory.common.security.basic_sec.authorization.space_roles import SpaceGovernanceRole
+from jiuwen_memory.common.security.basic_sec.types import (
     Action,
     AuthContext,
     Delegation,

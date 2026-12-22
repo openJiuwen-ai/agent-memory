@@ -43,7 +43,7 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.log import get_logger, scope_for_log
 from jiuwen_memory.common.plaintext import PlaintextDataError
-from jiuwen_memory.common.security.privacy.base import optional_privacy
+from jiuwen_memory.common.security.basic_sec.privacy.base import optional_privacy
 from jiuwen_memory.common.type_def import (
     MD_FILENAME_KEY,
     MD_TITLE_KEY,

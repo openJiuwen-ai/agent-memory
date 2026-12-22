@@ -2,7 +2,7 @@
 
 import asyncio
 
-from jiuwen_memory.common.security.privacy.base import HumanViewContent, PrivacyProtection
+from jiuwen_memory.common.security.basic_sec.privacy.base import HumanViewContent, PrivacyProtection
 from jiuwen_memory.common.type_def import MemoryUnit
 
 

@@ -11,7 +11,7 @@ from jiuwen_memory.common.errors import (
     PermissionDeniedError,
     UnsupportedCapabilityError,
 )
-from jiuwen_memory.common.security.types import Action, RequestSecurityContext
+from jiuwen_memory.common.security.basic_sec.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import COORDS_KEY, Context, LifecycleState, MemoryUnit, Scope
 from jiuwen_memory.storage.markdown import MarkdownStore
 from jiuwen_memory.storage.markdown_impl import profile_document

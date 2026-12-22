@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from jiuwen_memory.common.embedder.base import Embedder
 from jiuwen_memory.common.errors import ConflictError, NotFoundError
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.security.privacy.base import PrivacyProtection
+from jiuwen_memory.common.security.basic_sec.privacy.base import PrivacyProtection
 from jiuwen_memory.common.time_utils import as_utc
 from jiuwen_memory.common.type_def import LifecycleState, MemoryTier, MemoryUnit, Segment, Temporal
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
