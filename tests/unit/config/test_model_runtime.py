@@ -154,7 +154,8 @@ def test_connection_test_failure_is_sanitized_and_closes_temporary_client(
                 self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
                 failing.append(self)
 
-            def create(self, **kwargs):
+            @staticmethod
+            def create(**kwargs):
                 raise RuntimeError("synthetic provider down")
 
             def close(self):
