@@ -2048,6 +2048,17 @@ function memoryViewContext(){
     tier:selectionValue('tier'),memory_class:selectionValue('memory-class'),lifecycle:selectionValue('lifecycle')}};
 }
 function notifyMemoryView(){window.dispatchEvent(new CustomEvent('portal-memory-view',{detail:memoryViewContext()}));}
+function resetMemoryFilters(){
+  clearTimeout(filterTimer);
+  for(const id of ['source','agent','project','tier','memory-class','experience-category','search-source'])$(id).value='*';
+  $('lifecycle').value='active';$('memory-filter').value='';$('top-k').value='10';
+  if(searchMode!=='text')setSearchMode('text',false);
+  ++searchRequest;hasSearched=false;$('search-submit').disabled=false;
+  setText($('filter-count'),msg('filterCount',1));
+  setText($('search-count'),msg('searchNotStarted'));$('search-list').replaceChildren();
+  setText($('search-explanation'),msg('searchExplanation'));
+  window.dispatchEvent(new CustomEvent('portal-memory-reset'));
+}
 const memoryTopics={memories:'all',team:'team',profile:'profile',knowledge:'knowledge',experience:'experience',video:'video'};
 function isMemoryView(name){return Object.hasOwn(memoryTopics,name);}
 function renderNavigation(name){
@@ -3624,7 +3635,9 @@ async function switchTab(name,load=true){
   agentPending = null;
   agentVerifications.clear();
   if(name==='search'){await switchTab('memories');setSearchMode('semantic');$('memory-filter').focus();return;}
+  const previousTab=activeTab;
   notice('');closeDetail();clearTimeout(filterTimer);renderNavigation(name);
+  if(previousTab!==name&&(isMemoryView(previousTab)||isMemoryView(name)))resetMemoryFilters();
   closeExperienceDetail();
   if(name==='experience'){
     try{await browserReady;}
@@ -3637,7 +3650,7 @@ async function switchTab(name,load=true){
   $('browse-results').hidden=searchMode!=='text'||name==='video';
   $('experience-category-field').hidden=!isBoundExperience();
   if(name==='video'){++memoryRequest;syncTopicShortcut();notifyMemoryView();return;}
-  if(isMemoryView(name)&&load){const preset=topicPresets[memoryTopics[name]];setFilterValue('memory-class',preset.memoryClass,classLabels.get(preset.memoryClass)||msg('allClasses'));setFilterValue('tier',preset.tier,tierLabels.get(preset.tier)||msg('allTiers'));return loadMemories(true);}
+  if(isMemoryView(name)&&load){if(previousTab!==name){const preset=topicPresets[memoryTopics[name]];setFilterValue('memory-class',preset.memoryClass,classLabels.get(preset.memoryClass)||msg('allClasses'));setFilterValue('tier',preset.tier,tierLabels.get(preset.tier)||msg('allTiers'));}return loadMemories(true);}
   if(name==='overview')return loadOverview();
   if(name==='agents'){
     agentFailures = 0;
@@ -3674,7 +3687,7 @@ function setSearchMode(mode,reload=true){
 $('mode-text').onclick=()=>setSearchMode('text');$('mode-semantic').onclick=()=>setSearchMode('semantic');
 $('refresh').onclick=()=>{notice('');if(memoryView==='video'){notifyMemoryView();return;}return loadMemories(true);};for(const id of ['source','agent','project','tier','memory-class','lifecycle'])$(id).onchange=()=>{clearTimeout(filterTimer);notice('');loadMemories(true);};
 $('memory-filter').oninput=()=>{clearTimeout(filterTimer);if(memoryView==='video'){filterTimer=setTimeout(()=>notifyMemoryView(),250);return;}if(searchMode==='text')filterTimer=setTimeout(()=>loadMemories(true),250);else{++searchRequest;$('search-submit').disabled=false;setText($('search-count'),msg('queryChanged'));$('search-list').replaceChildren();closeDetail();}};
-$('reset-filters').onclick=async()=>{clearTimeout(filterTimer);for(const id of ['source','agent','project','tier','memory-class'])$(id).value='*';$('experience-category').value='*';$('lifecycle').value='active';$('memory-filter').value='';notice('');if(memoryView==='video'){notifyMemoryView();return;}await loadMemories(true);};
+$('reset-filters').onclick=async()=>{notice('');resetMemoryFilters();if(memoryView==='video'){notifyMemoryView();return;}await loadMemories(true);};
 $('previous').onclick=()=>loadMemories(false,'before');
 $('next').onclick=()=>loadMemories(false,'after');
 $('page-start').onclick=()=>loadMemories(true);
@@ -4764,11 +4777,10 @@ async function loadOverview() {
 }
 
 async function openMemoryFilter(status, source = null) {
-  for (const id of ['source','agent','project','tier','memory-class']) $(id).value = '*';
-  $('memory-filter').value = '';
+  await switchTab('memories', false);
+  resetMemoryFilters();
   $('lifecycle').value = status;
   if (source !== null) setFilterValue('source', sourceOptionValue(source), source || msg('sourceUnknown'));
-  await switchTab('memories', false);
   return loadMemories(true);
 }
 $('refresh-overview').onclick = loadOverview;

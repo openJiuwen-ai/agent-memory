@@ -89,6 +89,11 @@
     const sequence = ++contextSequence;
     Promise.resolve().then(() => { if (sequence === contextSequence && viewMode === 'video') void load(); });
   }
+  function resetCategoryFilter(){
+    categoryFilter='';offset=0;previews.clear();
+    categoryButtons.forEach(([key,tab])=>tab.setAttribute('aria-pressed',String(key==='')));
+  }
+  window.addEventListener('portal-memory-reset',resetCategoryFilter);
   window.addEventListener('portal-memory-view', event => syncMemoryContext(event.detail));
   refresh.onclick = () => void load();
   const resourcePageSize = () => 6;
