@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-18 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -485,6 +485,18 @@ samples 的每项为上述 Proof 字段；返回体不含事件正文、密钥�
 ## 受信宿主恢复已签发的普通用户密钥
 
 `InMemoryKeyStore.restore_user_key(actor, api_key)` 仅供受信宿主在启动时恢复已核对的本地用户凭据。它校验单一组织内的用户身份和密钥格式，复用签发时的 Argon2id 注册路径，固定角色为 USER。重复指纹（含已撤销记录）、角色冲突、agent 身份或包含资源维度的身份均拒绝。该方法不对远程调用开放，不修改 `PrincipalKeyStore` 抽象契约。
+
+## 企业版 HTTP 记忆
+
+受隔离的企业版入口使用 `trusted` 和部署级 `gateway_key`。先校验 Bearer 凭据，再登记用户。
+密钥只验证上游服务，轮换不改变数据归属。缺少密钥时拒绝启动，缺少或错误的请求凭据返回 401。
+上游只允许受信 AgentServer，须在网络层限制入站来源。以身份头中的组织和用户
+注册普通 USER，Bot 绑定至 actor.space。调用者不能指定角色，请求体不能决定认证身份。
+普通请求继续执行 Scope 授权。缺少有效身份或主体跨组织、空间、用户时拒绝访问。
+
+集体维度键不含 user，项目和团队标识采用 URL 转义后的用户 ID 加冒号作为归属前缀。
+仅受信企业版入口可为本用户维护当前空间的普通 Agent 成员，禁止指定其他操作人、
+创建管理员或跨维度批量退组。通用 HTTP 的集体凭据要求保持不变。
 
 ## Trusted 主体公开初始化
 

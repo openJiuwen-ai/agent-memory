@@ -17,11 +17,19 @@ assert.doesNotMatch(html, /id="(?:breadcrumb-current|data-sources|connection-sta
 assert.doesNotMatch(html, /id="(?:settings-runtime|instance-info|settings-instance-hint)"/);
 assert.match(html, /<img class="overview-emblem"[^>]*src="\/portal\/assets\/overview-emblem\.png"/);
 assert.doesNotMatch(html, /data:image\/[^,]*;base64,/i);
+assert.ok(html.includes('grid-template-columns:repeat(var(--activity-day-count),minmax(var(--bar-min),1fr))'), 'bars and date axis must share the daily column grid');
+assert.ok(html.includes('min-width:max(100%, calc(var(--activity-day-count) * (var(--bar-min) + var(--bar-gap)) - var(--bar-gap) + 4px))'), 'plot width must scale with displayed days');
+assert.ok(html.includes('.activity-panel[data-range="365"] .activity-plot-wrap { --bar-gap:0px; --bar-min:3px;'), 'year view must reserve readable bar width and scroll when needed');
+assert.ok(html.includes('.activity-tick.month-tick:last-child { overflow:visible; }'), 'trailing month tick must not clip its label');
+assert.ok(html.includes('.activity-tick.month-tick:not(:last-child) > span { visibility:hidden; }'), 'narrow month hiding must spare the trailing month label');
+assert.ok(html.includes('.activity-tick.month-tick:last-child > span { position:absolute; right:0; top:0; }'), 'narrow trailing month label must align to the right edge');
 
 class Element {
   constructor(tag = 'div') {
     this.tag = tag; this.children = []; this.value = ''; this.hidden = false;
-    this.disabled = false; this.events = {}; this.dataset = {}; this.style = {};
+    this.disabled = false; this.events = {}; this.dataset = {}; this.style = {
+      setProperty(name, value) { this[name] = value; },
+    };
     this.classList = {toggle() {}, add() {}, remove() {}}; this._text = ''; this.className = '';
   }
   set textContent(value) { this._text = String(value); this.children = []; }
@@ -218,27 +226,27 @@ async function memoryPagesFollowVisibleEdgesDuringImports() {
   insert('!1');
   await click('next');
   assert.deepEqual(calls.at(-1).page_anchor,{after:key('019')});
-  assert.equal(get('page-info').textContent,'22–41 / 44');
+  assert.equal(get('page-info').textContent,'第 2 / 3 页');
   assert.equal(get('page-update').hidden,false);
   assert.equal(get('notice').textContent,'');
   insert('!0');
   await click('next');
   assert.deepEqual(calls.at(-1).page_anchor,{after:key('039')});
-  assert.equal(get('page-info').textContent,'43–45 / 45');
+  assert.equal(get('page-info').textContent,'第 3 / 3 页');
   assert.equal(get('next').disabled,true);
   await click('previous');
   assert.deepEqual(calls.at(-1).page_anchor,{before:key('040')});
   assert.equal(get('page-update').hidden,true);
   await click('previous');
   await click('previous');
-  assert.equal(get('page-info').textContent,'1–2 / 45');
+  assert.equal(get('page-info').textContent,'第 1 / 3 页');
   assert.equal(get('previous').disabled,true);
   assert.equal(get('next').disabled,false);
   insert('!!');
   await click('next');
   await click('page-start');
   assert.equal(calls.at(-1).page_anchor,undefined);
-  assert.equal(get('page-info').textContent,'1–20 / 46');
+  assert.equal(get('page-info').textContent,'第 1 / 3 页');
   assert.equal(get('page-update').hidden,true);
   fail={error:'ConflictError',message:'resource conflict'};
   await click('next');
@@ -251,6 +259,228 @@ async function memoryPagesFollowVisibleEdgesDuringImports() {
   await get('memory-list').children[0].children[2].onclick();
   assert.equal(get('memory-pager').hidden,false);
   assert.equal(get('notice').textContent,'');
+}
+
+async function memoryPagerShowsPageNumbers() {
+  const records = Array.from({length:27}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1
+      : anchor?.before ? Math.max(0, at(anchor.before[5]) - limit) : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:'27', sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  assert.equal(get('page-info').textContent,'第 1 / 2 页',
+    'pager must show the current page and total pages on the first page');
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 2 页',
+    'pager must show the page number instead of the item range and memory count');
+  get('language-toggle').onclick();
+  assert.equal(get('page-info').textContent,'Page 2 of 2',
+    'page numbers must follow the selected language');
+}
+
+async function memoryPagerStaysAlignedWhenBrowsedRecordsAreRemoved() {
+  const records = Array.from({length:40}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const end = anchor?.before ? at(anchor.before[5]) : records.length;
+    let start = 0;
+    if (anchor?.after) {
+      start = at(anchor.after[5]) + 1;
+      if (start === records.length) start = Math.max(0, records.length - limit);
+    } else if (anchor?.before) {
+      start = Math.max(0, end - limit);
+    }
+    return response({items:records.slice(start,Math.min(end,start+limit)), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  assert.equal(get('page-info').textContent,'第 1 / 2 页');
+  records.shift();
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 2 页',
+    'removing a browsed record must not turn the last page into page 1');
+  assert.equal(get('next').disabled,true);
+  assert.equal(get('previous').disabled,false);
+  await get('previous').onclick();
+  assert.equal(get('page-info').textContent,'第 1 / 2 页');
+  assert.equal(get('previous').disabled,true);
+  records.splice(19);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 1 / 1 页',
+    'page number must be clamped when the list shrinks below the browsed page');
+}
+
+async function memoryPagerStaysOnLastPageWhenEarlierRecordIsInserted() {
+  const records = Array.from({length:40}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1 : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  assert.equal(get('page-info').textContent,'第 1 / 2 页');
+  records.unshift({...records[0], id:'!0'});
+  await get('next').onclick();
+  assert.equal(get('next').disabled,true);
+  assert.equal(get('page-info').textContent,'第 3 / 3 页',
+    'reaching the end after an earlier insertion must show the last page');
+}
+
+async function memoryPagerReturnsToFirstPageAfterUnviewedRecordsAreRemoved() {
+  const records = Array.from({length:100}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const end = anchor?.before ? at(anchor.before[5]) : records.length;
+    let start = 0;
+    if (anchor?.after) {
+      start = at(anchor.after[5]) + 1;
+      if (start === records.length) start = Math.max(0, records.length - limit);
+    } else if (anchor?.before) {
+      start = Math.max(0, end - limit);
+    }
+    return response({items:records.slice(start,Math.min(end,start+limit)), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  await get('next').onclick();
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 3 / 5 页');
+  records.splice(0,30);
+  await get('previous').onclick();
+  assert.equal(get('page-info').textContent,'第 1 / 4 页',
+    'returning to the head after earlier records were removed must show page 1');
+  assert.equal(get('previous').disabled,true);
+  assert.equal(get('next').disabled,false);
+}
+
+async function memoryPagerKeepsLastPageDisabledWhileAdvancingAfterPrefixRemoval() {
+  const records = Array.from({length:100}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1 : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  await get('next').onclick();
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 3 / 5 页');
+  records.splice(0,30);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 3 / 4 页',
+    'an interior page must not be labeled as the last page while next is enabled');
+  assert.equal(get('previous').disabled,false);
+  assert.equal(get('next').disabled,false);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 4 / 4 页');
+  assert.equal(get('next').disabled,true);
+}
+
+async function memoryPagerRealignsPreviousPageAfterEarlierInsertions() {
+  const records = Array.from({length:40}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const end = anchor?.before ? at(anchor.before[5]) : records.length;
+    let start = 0;
+    if (anchor?.after) {
+      start = at(anchor.after[5]) + 1;
+      if (start === records.length) start = Math.max(0, records.length - limit);
+    } else if (anchor?.before) {
+      start = Math.max(0, end - limit);
+    }
+    return response({items:records.slice(start,Math.min(end,start+limit)), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 2 页');
+  records.unshift(...Array.from({length:10}, (_,i)=>({...records[0], id:'!'+String(i).padStart(2,'0')})));
+  await get('previous').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 3 页',
+    'an interior page must not be labeled as the first page while previous is enabled');
+  assert.equal(get('previous').disabled,false);
+  assert.equal(get('next').disabled,false);
+  await get('previous').onclick();
+  assert.equal(get('page-info').textContent,'第 1 / 3 页');
+  assert.equal(get('previous').disabled,true);
+  assert.equal(get('next').disabled,false);
+}
+
+async function memoryPagerShowsIntermediatePageWhenTwoPageListHasInteriorWindow() {
+  const records = Array.from({length:50}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1 : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  assert.equal(get('page-info').textContent,'第 1 / 3 页');
+  records.splice(45);
+  records.splice(0,10);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 3 页',
+    'an interior window in a two-page list needs a distinct middle page');
+  assert.equal(get('previous').disabled,false);
+  assert.equal(get('next').disabled,false);
+  await get('next').onclick();
+  assert.equal(get('page-info').textContent,'第 2 / 2 页');
+  assert.equal(get('next').disabled,true);
+}
+
+async function memoryPagerShowsLastPageForPartialTailOfSinglePageList() {
+  const records = Array.from({length:40}, (_,i)=>({
+    ...unit('Note '+i), id:String(i).padStart(3,'0'),
+    scope:{org:'o',space:'s',user:'u',agent:'agent',session:'chat'}, lifecycle:'active', tags:[],
+  }));
+  const page = setup(async () => response({}), async ({limit,page_anchor:anchor}) => {
+    const at = id => records.findIndex(record => record.id === id);
+    const start = anchor?.after ? at(anchor.after[5]) + 1 : 0;
+    return response({items:records.slice(start,start+limit), count:records.length, offset:start,
+      snapshot:String(records.length), sources:['app']});
+  });
+  await page.run("switchTab('memories')");
+  const get = page.get;
+  records.splice(1,18);
+  records.splice(-2);
+  await get('next').onclick();
+  assert.equal(records.length,20);
+  assert.equal(get('page-info').textContent,'第 2 / 2 页',
+    'a partial tail with earlier records must not be labeled as the first page');
+  assert.equal(get('previous').disabled,false);
+  assert.equal(get('next').disabled,true);
 }
 
 async function taskMemoryKeepsSourceAndOpeningConsistent() {
@@ -942,6 +1172,10 @@ async function overviewCountsAndFailure(){
   assert.match(page.get('activity-peak').textContent,/峰值 10 条/);
   const cells=page.get('activity-days').children.filter(el=>el.tag==='button');
   assert.equal(cells.length,365);
+  assert.equal(page.get('calendar-panel').style['--activity-day-count'],'365');
+  const monthTicks=page.get('activity-xaxis').children;
+  const november=monthTicks.find(tick=>tick.textContent==='11月');
+  assert.equal(november.style.gridColumn,'243 / 273','November must span its own daily columns');
   assert.ok(cells[0].className.includes('heat-2'));assert.ok(cells.at(-1).className.includes('heat-4'));
   assert.equal(cells.at(-1).children[0].style.height,'100%');
   assert.equal(cells.at(-1).tabIndex,0);
@@ -981,10 +1215,14 @@ async function overviewCountsAndFailure(){
   // Time-range switching, month focusing, and table-view toggle
   page.get('activity-range-30').onclick();
   assert.equal(page.get('activity-days').children.length,30);
+  assert.equal(page.get('calendar-panel').style['--activity-day-count'],'30');
+  assert.equal(page.get('activity-xaxis').children[0].style.gridColumn,'1 / span 1');
+  assert.equal(page.get('activity-xaxis').children.at(-1).style.gridColumn,'30 / span 1');
   assert.equal(page.get('activity-range-30')['aria-pressed'],'true');
   page.get('activity-months').children[0].onclick();
   assert.equal(page.get('activity-months').children[0]['aria-pressed'],'true');
   assert.ok(page.get('activity-days').children.length<=31&&page.get('activity-days').children.length>=28);
+  assert.equal(page.get('calendar-panel').style['--activity-day-count'],String(page.get('activity-days').children.length));
   page.get('activity-range-365').onclick();
   assert.equal(page.get('activity-days').children.length,365);
   assert.equal(page.get('activity-table-wrap').hidden,true);
@@ -1264,7 +1502,7 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   assert.match(page.get('experience-detail').textContent,/When to use/);
   await page.get('next').onclick();
   assert.deepEqual(calls.at(-1),['experience_list',{query:'failure',category:'dev',source:null,agent:null,project:null,lifecycle:'active',offset:20,limit:20}]);
-  assert.equal(page.get('page-info').textContent,'21–21 / 21');
+  assert.equal(page.get('page-info').textContent,'Page 2 of 2');
   page.run("cards('memory-list',[])");
   assert.doesNotMatch(page.get('memory-list').textContent,/Add Memory/i);
   await page.get('topic-all').onclick();
@@ -2825,6 +3063,14 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
 
 (async () => {
   await memoryPagesFollowVisibleEdgesDuringImports();
+  await memoryPagerShowsPageNumbers();
+  await memoryPagerStaysAlignedWhenBrowsedRecordsAreRemoved();
+  await memoryPagerStaysOnLastPageWhenEarlierRecordIsInserted();
+  await memoryPagerReturnsToFirstPageAfterUnviewedRecordsAreRemoved();
+  await memoryPagerKeepsLastPageDisabledWhileAdvancingAfterPrefixRemoval();
+  await memoryPagerRealignsPreviousPageAfterEarlierInsertions();
+  await memoryPagerShowsIntermediatePageWhenTwoPageListHasInteriorWindow();
+  await memoryPagerShowsLastPageForPartialTailOfSinglePageList();
   await dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard();
   await experienceTabHandlesBootstrapFailure();
   await experiencesUseReadOnlyDetailAndBoundSession();

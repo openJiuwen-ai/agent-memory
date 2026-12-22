@@ -364,6 +364,10 @@ class HttpServer(Server):
         except RuntimeError as exc:
             raise DreamingRestoreError(str(exc)) from exc
 
+    def request_authenticator(self, verb):
+        """Select the configured authenticator before consuming any request body."""
+        return self.authenticator
+
     def bind_request_collective(self, security, credentials, coordinates, verb, payload):
         from jiuwen_memory.api import bind_collective_context
 
@@ -707,7 +711,7 @@ class HttpServer(Server):
                         self.send_api_error("AuthenticationError", request_id=request_id)
                         return
                     credentials, owner, write_scope, experience_space, task_memory_scope = access
-                authenticator = runtime.authenticator
+                authenticator = srv.request_authenticator(verb)
                 if agent_mcp:
                     from types import SimpleNamespace
 

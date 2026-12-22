@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from jiuwen_memory.common.errors import (
@@ -237,8 +238,13 @@ class ShardRoutedVectorStore(VectorStore):
                 store.insert_for_relocation(scope, [record])
             except ConflictError:
                 existing = store.get_for_relocation(scope, [record.id])
-                if existing and existing[0] == record:
-                    continue
+                if existing:
+                    stored = existing[0]
+                    same_vector_record = (stored.id, stored.vector) == (record.id, record.vector)
+                    if same_vector_record and json.dumps(
+                        stored.metadata, sort_keys=True,
+                    ) == json.dumps(record.metadata, sort_keys=True):
+                        continue
                 raise
 
     def relocate_unit(
@@ -565,6 +571,7 @@ _EMBEDDING_KEYS = (
     "dim",
     "dimension",
     "metric",
+    "metric_type",
     "distance",
     "normalize",
     "normalized",
@@ -573,6 +580,8 @@ _EMBEDDING_KEYS = (
 
 def _embedding_signature(spec: dict, shard: str) -> tuple[tuple[str, str], ...]:
     params = _expand(spec.get("params") or {}, shard)
+    if spec.get("target") == "mariadb":
+        params["metric_type"] = str(params.get("metric_type", "COSINE")).upper()
     return tuple(sorted((key, str(params[key])) for key in _EMBEDDING_KEYS if key in params))
 
 
