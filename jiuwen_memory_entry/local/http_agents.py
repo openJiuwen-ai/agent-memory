@@ -8,6 +8,7 @@ from jiuwen_memory.api import (
     AuthenticationError,
     ConflictError,
     LocalTokenStore,
+    PermissionDeniedError,
     Role,
     Scope,
     ValidationError,
@@ -49,6 +50,10 @@ class AgentImportBusyError(ConflictError):
     """An active Agent import conflicts with the requested operation."""
 
 
+class AgentImportStorageError(PermissionDeniedError):
+    """Local import storage does not satisfy the private-storage policy."""
+
+
 @dataclass(frozen=True)
 class HttpAgentTarget:
     """The socket and personal identity selected by the HTTP composition root."""
@@ -62,6 +67,10 @@ class HttpAgentTarget:
     @property
     def memory_scope(self) -> Scope:
         return self.write_scope if self.write_scope is not None else self.owner
+
+    @property
+    def requires_private_import_storage(self) -> bool:
+        return False
 
     @property
     def origin(self) -> str:

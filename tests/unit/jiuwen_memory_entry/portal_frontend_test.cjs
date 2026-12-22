@@ -16,6 +16,12 @@ assert.doesNotMatch(html, /id="semantic-search"/);
 assert.match(html, /id="mode-semantic"/);
 assert.match(html, /id="tab-overview" class="active"[^>]*aria-selected="true"/);
 assert.match(html, /id="agent-import-tasks"[^>]*role="status"[^>]*aria-live="polite"/);
+assert.match(html, /Windows 本地导入目录、SQLite 数据库及其附属文件的权限/);
+assert.match(html, /确认这些路径是普通目录或文件且不是链接/);
+assert.match(html, /若仍提示存储异常，请重启 Local 服务后再试。/);
+assert.match(html, /permissions of the Windows local import directories and the SQLite database and its sidecar files/);
+assert.match(html, /regular directories or files without links/);
+assert.match(html, /if the storage error persists, restart the Local service and try again\./);
 assert.match(html, /id="memories"[^>]* hidden>/);
 assert.doesNotMatch(html, /id="(?:breadcrumb-current|data-sources|connection-state|connection-dot)"/);
 assert.doesNotMatch(html, /id="(?:settings-runtime|instance-info|settings-instance-hint)"/);
@@ -2512,6 +2518,90 @@ async function agentImportClearsStalePreviewsAndConfirmsSavedReextraction() {
   assert.deepEqual(calls.at(-1).types, ['fact', 'session_turn']);
 }
 
+async function agentImportPreviewStorageFailurePreservesSelection() {
+  const client = {host:'codex', status:'connected', found:true, target:'codex',
+    import_target:'codex', history_importable:true};
+  const state = {availability:'ready', clients:[client], scanned:true, busy:false, issues:[],
+    history_import:true, import_jobs:{}};
+  const previews = [];
+  let previewsFailed = 0;
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') return response(state);
+    if (body.action === 'options') {
+      return response({source_id:'source', roots:['root'], types:['fact'], egress:[]});
+    }
+    previews.push(body);
+    if (body.action === 'preview' && ++previewsFailed === 1) {
+      return response({error:'AgentImportStorageError'}, false, 403);
+    }
+    return response({plan_id:'plan', added:1, egress:[]});
+  });
+  await page.run("switchTab('agents')");
+  await page.get('agent-cards').children[0].children.flatMap(child => child.children)
+    .find(child => child.textContent === '导入历史记忆').onclick();
+  const submit = page.get('submit-agent-import');
+  await submit.onclick();
+  assert.equal(page.get('agent-import-error').textContent,
+    await page.run("msg('agentImportStorage')()"));
+  assert.equal(page.get('agent-import-dialog').open, true);
+  assert.match(page.get('agent-import-sources').textContent, /root/);
+  assert.ok(!submit.disabled);
+  assert.equal(submit.textContent, await page.run("msg('agentImportPreview')()"));
+
+  await submit.onclick();
+  assert.equal(previews.length, 2);
+  assert.deepEqual(previews[1], previews[0]);
+  assert.equal(submit.textContent, await page.run("msg('agentImportApply')()"));
+  assert.equal(page.get('agent-import-error').textContent, '');
+}
+
+async function agentImportApplyStorageFailureKeepsPlanForRetry() {
+  const client = {host:'codex', status:'connected', found:true, target:'codex',
+    import_target:'codex', history_importable:true};
+  const state = {availability:'ready', clients:[client], scanned:true, busy:false, issues:[],
+    history_import:true, import_jobs:{}};
+  const requests = [];
+  let optionsCalls = 0;
+  let applyCalls = 0;
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') return response(state);
+    requests.push(body);
+    if (body.action === 'options') {
+      optionsCalls++;
+      return response({source_id:'source', roots:['root'], types:['fact'], egress:[]});
+    }
+    if (body.action === 'preview') return response({plan_id:'plan', added:1, egress:[]});
+    assert.equal(body.action, 'apply');
+    assert.equal(body.plan_id, 'plan');
+    if (++applyCalls === 1) return response({error:'AgentImportStorageError'}, false, 403);
+    const job = {job_id:'plan', state:'complete', added:1, created_memories:1};
+    state.import_jobs[client.import_target] = job;
+    return response({job});
+  });
+  await page.run("switchTab('agents')");
+  await page.get('agent-cards').children[0].children.flatMap(child => child.children)
+    .find(child => child.textContent === '导入历史记忆').onclick();
+  const submit = page.get('submit-agent-import');
+  await submit.onclick();
+  assert.equal(submit.textContent, await page.run("msg('agentImportApply')()"));
+  await submit.onclick();
+  assert.equal(page.get('agent-import-error').textContent,
+    await page.run("msg('agentImportStorage')()"));
+  assert.equal(page.get('agent-import-dialog').open, true);
+  assert.ok(!submit.disabled);
+  assert.equal(submit.textContent, await page.run("msg('agentImportApply')()"));
+  assert.equal(optionsCalls, 1);
+  assert.equal(page.get('agent-cards').children.length, 1);
+
+  await submit.onclick();
+  assert.equal(applyCalls, 2);
+  assert.equal(requests.filter(request => request.action === 'apply').length, 2);
+  assert.equal(requests.filter(request => request.action === 'options').length, 1);
+  assert.equal(requests.filter(request => request.action === 'preview').length, 1);
+  assert.equal(state.import_jobs[client.import_target].state, 'complete');
+  assert.match(page.get('agent-import-job').textContent, /1/);
+}
+
 async function agentImportRetryConflictReturnsToSelection(conflictAt) {
   const client = {host:'codex', status:'connected', found:true, target:'codex',
     import_target:'codex', history_importable:true};
@@ -3095,6 +3185,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
     await agentReextractsPreviouslyEmptyConversations('hermes', change);
   }
   await agentImportClearsStalePreviewsAndConfirmsSavedReextraction();
+  await agentImportPreviewStorageFailurePreservesSelection();
+  await agentImportApplyStorageFailureKeepsPlanForRetry();
   for (const action of ['preview', 'apply']) await agentImportRetryConflictReturnsToSelection(action);
   await agentImportGroupsExistingMemoryTypesUnderDetails();
   await workBuddySelectsProjectRootsBeforePreview();

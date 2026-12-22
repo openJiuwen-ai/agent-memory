@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
 import re
 import sqlite3
+import sys
 import threading
 import time
 from collections import deque
@@ -18,6 +20,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
 from functools import partial
+from pathlib import Path
 
 from jiuwen_memory.api import (
     ConflictError,
@@ -28,8 +31,15 @@ from jiuwen_memory.api import (
     Scope,
     ValidationError,
 )
-from jiuwen_memory_entry.local.http_agents import AgentImportBusyError
-from jiuwen_memory_entry.local.locks import file_lock, private_directory, source_sync_lock_path
+from jiuwen_memory_entry.local.http_agents import AgentImportBusyError, AgentImportStorageError
+from jiuwen_memory_entry.local.locks import (
+    file_lock,
+    initialize_private_directory,
+    private_directory,
+    source_sync_lock_path,
+    verify_private_directory,
+    verify_private_file,
+)
 from jiuwen_memory_entry.local.portal_catalog import ImportSource
 from jiuwen_memory_entry.local.sync.access import SourceAccess
 from jiuwen_memory_entry.local.sync.engine import SyncEngine
@@ -44,6 +54,7 @@ from jiuwen_memory_entry.local.sync.plan import PlanChanged, SyncPlan
 from jiuwen_memory_entry.local.sync.readers import READERS
 
 logger = logging.getLogger(__name__)
+_WINDOWS_STORAGE = sys.platform == "win32"
 
 _PLAN_TTL = 600
 _MAX_PLANS = 32
@@ -75,6 +86,13 @@ CREATE TABLE IF NOT EXISTS portal_import_grant (
     PRIMARY KEY (install_id, target)
 )
 """
+
+
+def _storage_access_failed(exc):
+    if isinstance(exc, OSError):
+        return exc.errno in {errno.EACCES, errno.EPERM}
+    code = getattr(exc, "sqlite_errorcode", None)
+    return code is not None and code & 0xff in {sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN}
 
 
 @dataclass(frozen=True)
@@ -159,6 +177,25 @@ class _ImportTask:
 class _ImportClose:
     stopped: tuple[_ImportTask, ...]
     current: _ImportTask | None
+
+
+class _StrictStorageLedger:
+    """Map storage access failures without changing the shared ledger."""
+
+    def __init__(self, ledger, guard):
+        self._ledger = ledger
+        self._guard = guard
+
+    def __getattr__(self, name):
+        value = getattr(self._ledger, name)
+        if not callable(value):
+            return value
+
+        def guarded(*args, **kwargs):
+            with self._guard():
+                return value(*args, **kwargs)
+
+        return guarded
 
 
 class PortalImportActivity:
@@ -337,17 +374,40 @@ class PortalAgentImports:
         self._lock = self._activity.lock
         self._plans: dict[str, _Preview] = {}
         self._closed = False
-        if self._db.is_file():
-            with closing(self._open_db()) as db, db:
+        self._strict_storage = (
+            _WINDOWS_STORAGE and self._http.requires_private_import_storage
+        )
+        self._recovery_blocked = False
+        try:
+            if self._strict_storage:
+                self._check_storage(self._db)
+            if self._db.is_file():
+                self._recover_jobs()
+        except AgentImportStorageError:
+            self._recovery_blocked = True
+        except (OSError, sqlite3.OperationalError) as exc:
+            if not self._strict_storage or not _storage_access_failed(exc):
+                raise
+            logger.warning("Agent import recovery cannot access storage: %s", exc)
+            self._recovery_blocked = True
+
+    def _recover_jobs(self):
+        if not self._db.is_file():
+            return
+        with closing(self._open_db()) as db, db:
+            if self._strict_storage:
+                if not _jobs_exist(db):
+                    return
+            else:
                 db.execute(_JOBS_TABLE)
                 db.execute(_GRANT_TABLE)
-                for job in db.execute(
-                    "SELECT * FROM portal_import_job "
-                    "WHERE state IN ('queued', 'running') AND target=?",
-                    (self._target,),
-                ).fetchall():
-                    if not self._activity.has_job(job["id"]):
-                        self._save_result(db, job, "interrupted")
+            for job in db.execute(
+                "SELECT * FROM portal_import_job "
+                "WHERE state IN ('queued', 'running') AND target=?",
+                (self._target,),
+            ).fetchall():
+                if not self._activity.has_job(job["id"]):
+                    self._save_result(db, job, "interrupted")
 
     def prepare_close(self) -> _ImportClose:
         with self._lock:
@@ -389,6 +449,18 @@ class PortalAgentImports:
     @staticmethod
     def _reader_snapshot(rows: list[dict]) -> tuple[str, ...]:
         return tuple(_fingerprint(row) for row in rows)
+
+    @contextmanager
+    def _storage_guard(self):
+        if not self._strict_storage:
+            yield
+            return
+        try:
+            yield
+        except (OSError, sqlite3.OperationalError) as exc:
+            if not _storage_access_failed(exc):
+                raise
+            self._storage_error(exc)
 
     def _visible_members(self, security) -> tuple[str, ...]:
         return self._reader_snapshot(self._reader_rows(security))
@@ -443,7 +515,11 @@ class PortalAgentImports:
         sources = self._http.source_roots(self._home, key)
         if sources is None:
             if action == "options":
-                return {"roots": [], "types": [], "job": self._job(key)}
+                try:
+                    job = self._job(key)
+                except AgentImportStorageError:
+                    job = None
+                return {"roots": [], "types": [], "job": job}
             raise ConflictError(message=_SOURCE_CHANGED)
         roots, types = sources.roots, sources.types
         choices = _root_choices(sources)
@@ -485,44 +561,55 @@ class PortalAgentImports:
 
     def job_snapshot(self, source_keys, *, limit=20) -> tuple[dict, list[dict]]:
         ids = tuple(set(source_keys))
-        if not ids or not self._db.is_file():
+        if not ids:
             return {}, []
-        with closing(self._open_db()) as db:
-            if not _jobs_exist(db):
+        try:
+            if self._strict_storage:
+                self._check_job_storage()
+            if not self._db.is_file():
                 return {}, []
-            marks = ",".join("?" for _ in ids)
-            rows = db.execute(
-                "WITH ranked AS ("
-                "SELECT *, "
-                "row_number() OVER (PARTITION BY install_id ORDER BY started_at DESC) "
-                "AS latest_position, "
-                "row_number() OVER ("
-                "PARTITION BY CASE WHEN state IN ('queued', 'running') THEN 0 ELSE 1 END "
-                "ORDER BY CASE WHEN state='queued' THEN started_at END ASC, started_at DESC"
-                ") AS history_position "
-                f"FROM portal_import_job WHERE target=? AND install_id IN ({marks})"
-                ") SELECT * FROM ranked "
-                "WHERE latest_position=1 OR state IN ('queued', 'running') "
-                "OR history_position<=? "
-                "ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, "
-                "CASE WHEN state='queued' THEN started_at END ASC, started_at DESC",
-                (self._target, *ids, limit),
-            ).fetchall()
-            jobs = {}
-            for row in rows:
-                job = self._job_result(row)
-                job["queue_position"] = self._activity.queue_position(job["job_id"], self._target)
-                jobs[row["id"]] = job
-            latest = {
-                row["install_id"]: dict(jobs[row["id"]])
-                for row in rows if row["latest_position"] == 1
-            }
-            recent = [
-                jobs[row["id"]]
-                for row in rows
-                if row["state"] in {"queued", "running"} or row["history_position"] <= limit
-            ]
-            return latest, recent
+            with self._storage_guard(), closing(self._open_db()) as db:
+                if not _jobs_exist(db):
+                    return {}, []
+                marks = ",".join("?" for _ in ids)
+                rows = db.execute(
+                    "WITH ranked AS ("
+                    "SELECT *, "
+                    "row_number() OVER (PARTITION BY install_id ORDER BY started_at DESC) "
+                    "AS latest_position, "
+                    "row_number() OVER ("
+                    "PARTITION BY CASE WHEN state IN ('queued', 'running') THEN 0 ELSE 1 END "
+                    "ORDER BY CASE WHEN state='queued' THEN started_at END ASC, started_at DESC"
+                    ") AS history_position "
+                    f"FROM portal_import_job WHERE target=? AND install_id IN ({marks})"
+                    ") SELECT * FROM ranked "
+                    "WHERE latest_position=1 OR state IN ('queued', 'running') "
+                    "OR history_position<=? "
+                    "ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, "
+                    "CASE WHEN state='queued' THEN started_at END ASC, started_at DESC",
+                    (self._target, *ids, limit),
+                ).fetchall()
+                jobs = {}
+                for row in rows:
+                    job = self._job_result(row)
+                    job["queue_position"] = self._activity.queue_position(
+                        job["job_id"], self._target,
+                    )
+                    jobs[row["id"]] = job
+                latest = {
+                    row["install_id"]: dict(jobs[row["id"]])
+                    for row in rows if row["latest_position"] == 1
+                }
+                recent = [
+                    jobs[row["id"]]
+                    for row in rows
+                    if row["state"] in {"queued", "running"} or row["history_position"] <= limit
+                ]
+                return latest, recent
+        except AgentImportStorageError:
+            if not self._strict_storage:
+                raise
+            return {}, []
 
     def latest_jobs(self, source_keys) -> dict:
         return self.job_snapshot(source_keys)[0]
@@ -531,12 +618,16 @@ class PortalAgentImports:
         return self.job_snapshot(source_keys, limit=limit)[1]
 
     def _options(self, sources, security, source_id, choices):
+        try:
+            job = self._job(sources.install_id, include_changed=False)
+        except AgentImportStorageError:
+            job = None
         options = {
             "source_id": source_id,
             "roots": list(sources.roots),
             "types": list(sources.types),
             "egress": self._egress(security),
-            "job": self._job(sources.install_id, include_changed=False),
+            "job": job,
         }
         if choices:
             options["root_choices"] = [
@@ -600,7 +691,7 @@ class PortalAgentImports:
             or latest["state"] not in {"partial", "interrupted"}
         ):
             raise ConflictError(message="Agent import result changed; preview again")
-        with closing(self._open_db()) as job_db:
+        with self._storage_guard(), closing(self._open_db()) as job_db:
             job = job_db.execute(
                 "SELECT * FROM portal_import_job WHERE id=?", (job_id,)
             ).fetchone()
@@ -609,11 +700,13 @@ class PortalAgentImports:
         if self._shared_import and summary.get(_RETRY_GRANT_KEY) != _fingerprint(grant.as_dict()):
             raise ConflictError(message=_AUTHORIZATION_CHANGED)
         ledger_grant = self._ledger_grant(install, grant)
+        if self._strict_storage:
+            self._check_storage(self._ledger_db)
         if not self._ledger_db.is_file():
             raise ConflictError(message="Agent import result changed; preview again")
         retry_writes = {}
         prefix = f"{ledger_grant.grant_id}|{self._grant_target}|"
-        with closing(self._open_ledger_db()) as db:
+        with self._storage_guard(), closing(self._open_ledger_db()) as db:
             candidates = db.execute(
                 "SELECT root, item_id, digest FROM sync_source "
                 "WHERE install_id=? AND target_space=? AND grant_id=? AND grant_version=? "
@@ -637,6 +730,8 @@ class PortalAgentImports:
         with self._lock:
             if self._closed:
                 raise ConflictError(message="Agent import service is closing")
+        if self._strict_storage:
+            self._check_job_storage()
         current = self._load_grant(install.install_id)
         reader_rows = self._reader_rows(security) if self._shared_import else []
         readers = self._reader_snapshot(reader_rows)
@@ -784,12 +879,15 @@ class PortalAgentImports:
                 raise ConflictError(message=_READERS_CHANGED)
             if not self._activity.accepts(install_id, self._target):
                 raise AgentImportBusyError()
-        self._create_job(preview, state="queued")
-        try:
-            self._save_grant(install_id, preview.grant, expected=preview.prior_grant)
-        except Exception:
-            self._finish_job(plan_id, "interrupted")
-            raise
+        if self._strict_storage:
+            self._create_job_with_grant(install_id, preview)
+        else:
+            self._create_job(preview, state="queued")
+            try:
+                self._save_grant(install_id, preview.grant, expected=preview.prior_grant)
+            except Exception:
+                self._finish_job(plan_id, "interrupted")
+                raise
         self._plans.pop(plan_id)
         try:
             self._activity.enqueue(_ImportTask(
@@ -805,8 +903,14 @@ class PortalAgentImports:
 
     def _grant_matches(
         self, install, expected_grant, security, *, reader_grant, operation,
+        on_storage_error=None,
     ):
-        stored_ok = self._load_grant(install.install_id) == expected_grant
+        try:
+            stored_ok = self._load_grant(install.install_id) == expected_grant
+        except AgentImportStorageError as exc:
+            if on_storage_error is not None:
+                on_storage_error(exc)
+            raise
         authorized = self._authorize(security.write, operation)
         readers_ok = not self._shared_import
         if not readers_ok:
@@ -828,18 +932,28 @@ class PortalAgentImports:
     ):
         reading = plan is None
         stopped_by_close = False
+        grant_storage_error = None
+        if self._strict_storage:
+            self._check_storage(self._ledger_db)
 
         def grant_check(_current):
-            nonlocal stopped_by_close
+            nonlocal grant_storage_error, stopped_by_close
             if self._closed:
                 stopped_by_close = True
                 return False
+
+            def record_storage_error(exc):
+                nonlocal grant_storage_error
+                if reading:
+                    grant_storage_error = exc
+
             return self._grant_matches(
                 install,
                 expected_grant,
                 security,
                 reader_grant=grant,
                 operation="read" if reading else "write",
+                on_storage_error=record_storage_error,
             )
 
         ledger_grant = self._ledger_grant(install, grant)
@@ -851,15 +965,19 @@ class PortalAgentImports:
                     timeout=0.05,
                     conflict_message="an import or sync is running for this Agent",
                 ))
-            with closing(
-                SyncLedger(
+            with self._storage_guard():
+                stored_ledger = SyncLedger(
                     self._ledger_db,
                     read_only=reading,
                     namespace=self._ledger_namespace,
                 )
-            ) as ledger:
+            with closing(stored_ledger) as ledger:
+                engine_ledger = (
+                    _StrictStorageLedger(ledger, self._storage_guard)
+                    if self._strict_storage else ledger
+                )
                 engine = SyncEngine(
-                    self._api, ledger, receipt_epoch=self._api.receipt_epoch,
+                    self._api, engine_ledger, receipt_epoch=self._api.receipt_epoch,
                     write_scope=self._import_scope,
                     check_target_outputs=True, isolate_unconfirmed=True,
                     retry_writes=retry_writes, reextract=reextract,
@@ -882,6 +1000,8 @@ class PortalAgentImports:
                         None if reading else source_sync_lock_path(self._home, install.install_id)
                     ),
                 )
+                if grant_storage_error is not None:
+                    raise grant_storage_error
                 return report, stopped_by_close
 
     def _execute_queued(self, install, preview, security):
@@ -964,19 +1084,30 @@ class PortalAgentImports:
             self._finish_job(job_id, "interrupted")
 
     def _open_db(self):
-        db = sqlite3.connect(self._db)
+        if self._strict_storage:
+            self._check_storage(self._db)
+            if not self._db.is_file():
+                self._storage_error(FileNotFoundError(self._db))
+            with self._storage_guard():
+                db = sqlite3.connect(self._db.absolute().as_uri() + "?mode=rw", uri=True)
+        else:
+            db = sqlite3.connect(self._db)
         db.row_factory = sqlite3.Row
         return db
 
     def _open_ledger_db(self):
         if self._ledger_db == self._db:
             return self._open_db()
-        db = sqlite3.connect(self._ledger_db.absolute().as_uri() + "?mode=ro", uri=True)
+        if self._strict_storage:
+            self._check_storage(self._ledger_db)
+            with self._storage_guard():
+                db = sqlite3.connect(self._ledger_db.absolute().as_uri() + "?mode=ro", uri=True)
+        else:
+            db = sqlite3.connect(self._ledger_db.absolute().as_uri() + "?mode=ro", uri=True)
         db.row_factory = sqlite3.Row
         return db
 
-    def _create_job(self, preview, *, state):
-        self._prepare_storage()
+    def _job_record(self, preview, state):
         manifest = {
             key: (digest, key in preview.replacements)
             for key, digest in preview.plan.writes.items()
@@ -990,15 +1121,60 @@ class PortalAgentImports:
         }
         if self._shared_import:
             summary[_RETRY_GRANT_KEY] = _fingerprint(preview.grant.as_dict())
-        with closing(self._open_db()) as db, db:
-            db.execute(_JOBS_TABLE)
-            db.execute(
-                "INSERT INTO portal_import_job VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (preview.plan.plan_id, preview.plan.install_id, self._target, time.time(), state,
-                 json.dumps(manifest), json.dumps(summary)),
+        return preview.plan.plan_id, preview.plan.install_id, state, manifest, summary
+
+    def _insert_job(self, db, preview, state):
+        job_id, install_id, state, manifest, summary = self._job_record(preview, state)
+        db.execute(
+            "INSERT INTO portal_import_job VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                job_id, install_id, self._target, time.time(), state,
+                json.dumps(manifest), json.dumps(summary),
+            ),
+        )
+
+    def _create_job(self, preview, *, state):
+        self._prepare_storage()
+        with self._storage_guard(), closing(self._open_db()) as db, db:
+            if not self._strict_storage:
+                db.execute(_JOBS_TABLE)
+            self._insert_job(db, preview, state)
+
+    def _create_job_with_grant(self, install_id, preview):
+        self._prepare_storage()
+        with self._storage_guard(), closing(self._open_db()) as db, db:
+            self._insert_job(db, preview, "queued")
+            self._store_grant(
+                db, install_id, preview.grant, expected=preview.prior_grant,
             )
 
     def _prepare_storage(self):
+        if not self._strict_storage:
+            self._prepare_default_storage()
+            return
+        try:
+            for directory in (self._home.root, self._home.data_dir, self._db.parent):
+                if verify_private_directory(directory, optional=True) is None:
+                    initialize_private_directory(directory)
+                    verify_private_directory(directory)
+        except (OSError, PermissionDeniedError) as exc:
+            self._storage_error(exc)
+        self._check_job_storage()
+        self._check_storage(self._ledger_db)
+        if not self._ledger_db.is_file():
+            with self._storage_guard():
+                SyncLedger(self._ledger_db).close()
+            self._check_storage(self._ledger_db)
+        if not self._db.is_file():
+            with self._storage_guard(), closing(sqlite3.connect(self._db)) as db, db:
+                db.execute(_JOBS_TABLE)
+                db.execute(_GRANT_TABLE)
+            self._check_storage(self._db)
+        with self._storage_guard(), closing(self._open_db()) as db, db:
+            db.execute(_JOBS_TABLE)
+            db.execute(_GRANT_TABLE)
+
+    def _prepare_default_storage(self):
         self._http.prepare_home(self._home)
         self._home.data_dir.mkdir(parents=True, exist_ok=True)
         private_directory(self._db.parent)
@@ -1008,11 +1184,46 @@ class PortalAgentImports:
             db.execute(_JOBS_TABLE)
             db.execute(_GRANT_TABLE)
 
+    def _check_storage(self, database):
+        if not self._strict_storage:
+            return
+        try:
+            directories = [self._home.root, self._home.data_dir]
+            if database.parent != self._home.data_dir:
+                directories.append(database.parent)
+            for path in directories:
+                verify_private_directory(path, optional=True)
+            verify_private_file(database, optional=True)
+            for suffix in ("wal", "shm", "journal"):
+                verify_private_file(Path(f"{database}-{suffix}"), optional=True)
+        except (OSError, PermissionDeniedError) as exc:
+            self._storage_error(exc)
+
+    def _check_job_storage(self):
+        if self._recovery_blocked:
+            raise AgentImportStorageError()
+        self._check_storage(self._db)
+
+    @staticmethod
+    def _storage_error(exc):
+        logger.warning("Agent import storage is unavailable: %s", exc)
+        raise AgentImportStorageError() from exc
+
     def _load_grant(self, install_id):
+        if self._strict_storage:
+            if self._recovery_blocked:
+                raise AgentImportStorageError()
+            if not self._db.is_file():
+                self._check_storage(self._db)
+                return None
         if not self._db.is_file():
             return None
-        with closing(self._open_db()) as db, db:
-            db.execute(_GRANT_TABLE)
+        with self._storage_guard(), closing(self._open_db()) as db, db:
+            if self._strict_storage:
+                if not _table_exists(db, "portal_import_grant"):
+                    return None
+            else:
+                db.execute(_GRANT_TABLE)
             row = db.execute(
                 "SELECT grant FROM portal_import_grant WHERE install_id=? AND target=?",
                 (install_id, self._target),
@@ -1020,26 +1231,40 @@ class PortalAgentImports:
         return None if row is None else SyncGrant.from_dict(json.loads(row["grant"]))
 
     def _save_grant(self, install_id, grant, *, expected):
-        self._prepare_storage()
-        with closing(self._open_db()) as db, db:
-            db.execute(_GRANT_TABLE)
-            row = db.execute(
-                "SELECT grant FROM portal_import_grant WHERE install_id=? AND target=?",
-                (install_id, self._target),
-            ).fetchone()
-            current = None if row is None else SyncGrant.from_dict(json.loads(row["grant"]))
-            if current != expected:
-                raise ConflictError(message="Agent import authorization changed; preview again")
-            db.execute(
-                "INSERT INTO portal_import_grant VALUES (?, ?, ?) "
-                "ON CONFLICT(install_id, target) DO UPDATE SET grant=excluded.grant",
-                (install_id, self._target, json.dumps(grant.as_dict())),
-            )
+        if not self._strict_storage:
+            self._prepare_storage()
+        with self._storage_guard(), closing(self._open_db()) as db, db:
+            if not self._strict_storage:
+                db.execute(_GRANT_TABLE)
+            self._store_grant(db, install_id, grant, expected=expected)
+
+    def _store_grant(self, db, install_id, grant, *, expected):
+        row = db.execute(
+            "SELECT grant FROM portal_import_grant WHERE install_id=? AND target=?",
+            (install_id, self._target),
+        ).fetchone()
+        current = None if row is None else SyncGrant.from_dict(json.loads(row["grant"]))
+        if current != expected:
+            raise ConflictError(message="Agent import authorization changed; preview again")
+        db.execute(
+            "INSERT INTO portal_import_grant VALUES (?, ?, ?) "
+            "ON CONFLICT(install_id, target) DO UPDATE SET grant=excluded.grant",
+            (install_id, self._target, json.dumps(grant.as_dict())),
+        )
 
     def _finish_job(self, job_id, state, report=None):
-        with closing(self._open_db()) as db, db:
-            row = db.execute("SELECT * FROM portal_import_job WHERE id=?", (job_id,)).fetchone()
-            return self._save_result(db, row, state, report)
+        try:
+            with closing(self._open_db()) as db, db:
+                row = db.execute("SELECT * FROM portal_import_job WHERE id=?", (job_id,)).fetchone()
+                return self._save_result(db, row, state, report)
+        except AgentImportStorageError:
+            self._recovery_blocked = True
+            raise
+        except (OSError, sqlite3.OperationalError) as exc:
+            if not self._strict_storage or not _storage_access_failed(exc):
+                raise
+            self._recovery_blocked = True
+            return self._storage_error(exc)
 
     def _mark_job_running(self, job_id):
         with closing(self._open_db()) as db, db:
@@ -1052,9 +1277,18 @@ class PortalAgentImports:
                 raise ConflictError(message="Agent import job is no longer queued")
 
     def _finish_stopped_job(self, job_id, report):
-        with closing(self._open_db()) as db, db:
-            row = db.execute("SELECT * FROM portal_import_job WHERE id=?", (job_id,)).fetchone()
-            return self._save_stopped_result(db, row, report)
+        try:
+            with closing(self._open_db()) as db, db:
+                row = db.execute("SELECT * FROM portal_import_job WHERE id=?", (job_id,)).fetchone()
+                return self._save_stopped_result(db, row, report)
+        except AgentImportStorageError:
+            self._recovery_blocked = True
+            raise
+        except (OSError, sqlite3.OperationalError) as exc:
+            if not self._strict_storage or not _storage_access_failed(exc):
+                raise
+            self._recovery_blocked = True
+            return self._storage_error(exc)
 
     def _save_result(self, db, row, state, report=None):
         stored = json.loads(row["summary"])
@@ -1102,9 +1336,11 @@ class PortalAgentImports:
         return summary
 
     def _job(self, install_id, job_id=None, *, include_changed=True):
+        if self._strict_storage:
+            self._check_job_storage()
         if not self._db.is_file():
             return None
-        with closing(self._open_db()) as db:
+        with self._storage_guard(), closing(self._open_db()) as db:
             if not _jobs_exist(db):
                 return None
             row = db.execute(
@@ -1139,6 +1375,8 @@ class PortalAgentImports:
         ledger_target = summary.get("_ledger_target") or job["target"]
         namespace = summary.get("_ledger_namespace") or ""
         install_id = ledger_install_id(namespace, job["install_id"])
+        if self._strict_storage:
+            self._check_storage(self._ledger_db)
         if not self._ledger_db.is_file():
             return {
                 "added": 0,
@@ -1151,7 +1389,7 @@ class PortalAgentImports:
                 "retryable": 0,
                 "created_memories": 0,
             }
-        with closing(self._open_ledger_db()) as db:
+        with self._storage_guard(), closing(self._open_ledger_db()) as db:
             committed_rows = db.execute(
                 "SELECT source_key, digest, unit_ids FROM sync_ledger "
                 "WHERE install_id=? AND state='ok' AND seen_at>=?",
@@ -1226,3 +1464,9 @@ class PortalAgentImports:
 
 def _jobs_exist(db):
     return db.execute("SELECT 1 FROM sqlite_master WHERE name='portal_import_job'").fetchone()
+
+
+def _table_exists(db, name):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,),
+    ).fetchone()

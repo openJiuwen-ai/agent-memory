@@ -1376,6 +1376,7 @@ def test_http_portal_extracts_hermes_history_for_selected_profile(tmp_path, monk
     _check_session_import(tmp_path, "hermes", "work", work / "state.db")
 
 
+@pytest.mark.timeout(120)
 def test_http_portal_imports_shared_dsh_sessions_from_web(tmp_path, monkeypatch):
     agent_launcher(tmp_path, "dsh")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
