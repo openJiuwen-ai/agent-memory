@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 from tomllib import loads as load_toml
@@ -13,8 +14,10 @@ from jiuwen_memory_entry.local.hosts import (
     HostConfigConflict,
     HostInstall,
     LegacyHostConfigConflict,
+    ReplacementItem,
     atomic_host_text,
     configured_host_home,
+    replacement_allowed,
 )
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text, restore_snapshots
 from jiuwen_memory_entry.local.locks import file_lock
@@ -127,17 +130,23 @@ class CodexWriter:
                 raise HostConfigConflict("Codex mcp_servers is not a table")
             launch = install.mcp_server()
             current = servers.get("jiuwen-memory")
+            current_value = current.unwrap() if hasattr(current, "unwrap") else current
+            current_replacements = (
+                (ReplacementItem("mcp", str(path), "jiuwen-memory", current_value),)
+                if "jiuwen-memory" in servers
+                else ()
+            )
+            replace_mcp = replacement_allowed(install, "mcp", current_replacements)
             previous_install_id = install.stale_mcp_install_id(current)
-            if (
-                current is not None
-                and not install.owned_mcp_server(current)
-                and not previous_install_id
-            ):
-                if install.legacy_mcp_without_home(current):
-                    raise LegacyHostConfigConflict()
-                raise HostConfigConflict("Codex already has a different jiuwen-memory server")
+            if "jiuwen-memory" in servers and not replace_mcp and not previous_install_id:
+                if not install.owned_mcp_server(current):
+                    if install.legacy_mcp_without_home(current):
+                        raise LegacyHostConfigConflict()
+                    raise HostConfigConflict(
+                        "Codex already has a different jiuwen-memory server"
+                    )
             if current != launch:
-                if current is None:
+                if replace_mcp or current is None:
                     servers["jiuwen-memory"] = (
                         tomlkit.inline_table()
                         if isinstance(servers, InlineTable)
@@ -178,8 +187,12 @@ class CodexWriter:
 
     @staticmethod
     def verify_mcp(install: HostInstall) -> bool:
+        root = install.config_root or codex_home()
+        path = root / "config.toml"
         try:
-            data = load_toml(_config_path().read_text(encoding="utf-8-sig"))
+            if not path.is_file():
+                return False
+            data = load_toml(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return False
         servers = data.get("mcp_servers")
@@ -230,6 +243,24 @@ class CodexMcpWriter:
     requires_plugin = False
 
     @staticmethod
+    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+        path = _config_path()
+        try:
+            servers = _config_document(path).get("mcp_servers")
+        except FileNotFoundError:
+            return ()
+        if servers is None:
+            return ()
+        if not isinstance(servers, dict):
+            raise HostConfigConflict("Codex mcp_servers is not a table")
+        if "jiuwen-memory" not in servers:
+            return ()
+        value = servers["jiuwen-memory"]
+        if hasattr(value, "unwrap"):
+            value = value.unwrap()
+        return (ReplacementItem("mcp", str(path), "jiuwen-memory", value),)
+
+    @staticmethod
     def merge(install: HostInstall) -> list[EntryRef]:
         return [CodexWriter.merge_mcp(install)]
 
@@ -256,6 +287,51 @@ class CodexHookWriter:
         return []
 
     @staticmethod
+    def _command_identity(command: object) -> tuple[str, str] | None:
+        if not isinstance(command, str):
+            return None
+        match = re.fullmatch(
+            r"\s*jiuwen-memory\s+hook\s+codex\s+(\S+)\s+--install\s+"
+            r"([a-z][a-z0-9_-]*-[0-9a-f]{16})(?:\s+.*)?",
+            command,
+        )
+        return (match.group(1), match.group(2)) if match else None
+
+    @staticmethod
+    def _replacement_items_in_data(
+        install: HostInstall, data: dict
+    ) -> tuple[ReplacementItem, ...]:
+        hooks = data.get("hooks")
+        if hooks is None:
+            return ()
+        if not isinstance(hooks, dict):
+            raise ValueError("Codex hooks is not an object")
+        items: list[ReplacementItem] = []
+        for event, bucket in hooks.items():
+            if not isinstance(bucket, list):
+                raise ValueError(f"Codex hooks.{event} is not a list")
+            for item in bucket:
+                if not isinstance(item, dict):
+                    continue
+                identity = CodexHookWriter._command_identity(item.get("command"))
+                if identity is None or identity[1] in install.current_install_ids:
+                    continue
+                items.append(
+                    ReplacementItem(
+                        "hook",
+                        str(_hooks_path()),
+                        f"{event}:{identity[1]}",
+                        {"event": event, "entry": item, "install_id": identity[1]},
+                        action="remove",
+                    )
+                )
+        return tuple(items)
+
+    @staticmethod
+    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+        return CodexHookWriter._replacement_items_in_data(install, _read(_hooks_path()))
+
+    @staticmethod
     def merge(install: HostInstall) -> list[EntryRef]:
         path = _hooks_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -271,6 +347,25 @@ class CodexHookWriter:
             hooks = data.setdefault("hooks", {})
             if not isinstance(hooks, dict):
                 raise ValueError(f"{path}: 'hooks' is not an object")
+            conflicts = CodexHookWriter._replacement_items_in_data(install, data)
+            replace_hooks = replacement_allowed(install, "hook", conflicts)
+            if (
+                conflicts
+                and not replace_hooks
+                and install.require_replacement_confirmation
+            ):
+                raise HostConfigConflict(
+                    f"{path}: existing Jiuwen Memory hooks require confirmation"
+                )
+            if replace_hooks:
+                removed = {
+                    id(item.value["entry"]) for item in conflicts
+                }
+                for event, bucket in hooks.items():
+                    if isinstance(bucket, list):
+                        bucket[:] = [
+                            item for item in bucket if id(item) not in removed
+                        ]
             for event in EVENTS:
                 bucket = hooks.setdefault(event, [])
                 if not isinstance(bucket, list):
@@ -283,6 +378,15 @@ class CodexHookWriter:
                         ),
                     }
                     bucket[:] = [item for item in bucket if item != previous]
+                if not install.hooks_enabled:
+                    current_command = _command(install, event)
+                    kept = []
+                    for item in bucket:
+                        if isinstance(item, dict) and item.get("command") == current_command:
+                            continue
+                        kept.append(item)
+                    bucket[:] = kept
+                    continue
                 command = _command(install, event)
                 entry = {"type": "command", "command": command}
                 if entry not in bucket:
@@ -302,6 +406,27 @@ class CodexHookWriter:
                         ),
                     )
                 )
+            if replace_hooks:
+                after = json.dumps(data, indent=2) + "\n"
+                for item in conflicts:
+                    written.append(
+                        EntryRef(
+                            path=path,
+                            section=f"hooks.{item.value['event']}",
+                            value=item.value["entry"],
+                            raw=str(item.value["entry"].get("command", "")),
+                            layer="hook",
+                            snapshots=(
+                                FileSnapshot(
+                                    path,
+                                    before,
+                                    after,
+                                    path.with_name("hooks.json.lock"),
+                                ),
+                            ),
+                            record=False,
+                        )
+                    )
             _atomic(path, data)
         return written
 
@@ -317,9 +442,10 @@ class CodexHookWriter:
         for event in EVENTS:
             bucket = hooks.get(event)
             command = _command(install, event)
-            if not isinstance(bucket, list) or not any(
+            present = isinstance(bucket, list) and any(
                 isinstance(item, dict) and item.get("command") == command for item in bucket
-            ):
+            )
+            if install.hooks_enabled != present:
                 return False
         return True
 

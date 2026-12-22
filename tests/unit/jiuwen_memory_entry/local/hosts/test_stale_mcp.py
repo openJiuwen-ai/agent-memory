@@ -202,3 +202,37 @@ def test_recovered_codex_hooks_keep_custom_and_other_install_commands(tmp_path, 
         assert f"jiuwen-memory hook codex {event} --install {current.install_id}" in commands
         assert f"jiuwen-memory hook codex {event} --install {sibling.install_id}" in commands
     assert custom in hooks["Stop"] and edited in hooks["Stop"]
+
+
+def test_confirmed_replacement_removes_all_jiuwen_hooks_even_when_new_hooks_are_off(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
+    path = tmp_path / "hooks.json"
+    old = {
+        "type": "command",
+        "command": "jiuwen-memory hook codex Stop --install codex-0000000000000000",
+    }
+    custom = {"type": "command", "command": "custom-hook"}
+    path.write_text(
+        json.dumps({"hooks": {"Stop": [old, custom]}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    writer = CodexHookWriter()
+    preview = HostInstall("", "codex", "", "")
+    planned = writer.replacement_conflicts(preview)
+    install = HostInstall(
+        "codex-1111111111111111",
+        "codex",
+        "connector",
+        "default",
+        hooks_enabled=False,
+        replacements=planned,
+        require_replacement_confirmation=True,
+    )
+
+    writer.merge(install)
+
+    hooks = json.loads(path.read_text(encoding="utf-8"))["hooks"]["Stop"]
+    assert hooks == [custom]
+    assert writer.verify(install)

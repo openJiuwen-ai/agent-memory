@@ -27,6 +27,7 @@ class InstalledApps:
     REG_SZ, REG_EXPAND_SZ = 1, 2
 
     def __init__(self, user, machine):
+        self.environment = {}
         self.views = {
             (self.HKEY_CURRENT_USER, self.KEY_READ | self.KEY_WOW64_64KEY): user,
             (self.HKEY_LOCAL_MACHINE, self.KEY_READ | self.KEY_WOW64_32KEY): machine,
@@ -36,6 +37,10 @@ class InstalledApps:
         try:
             if name == UNINSTALL_KEY:
                 return nullcontext(self.views[parent, access])
+            if name == "Environment" and parent == self.HKEY_CURRENT_USER:
+                return nullcontext(self.environment)
+            if name == r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment":
+                raise FileNotFoundError(name)
             assert any(v is parent and flags == access for (_, flags), v in self.views.items())
             return nullcontext(parent[name])
         except KeyError as exc:
@@ -114,6 +119,20 @@ def test_scan_before_and_after_first_connection(tmp_path, desktop_releases, monk
     assert wb_entries
     # Existing configuration still requires live installation evidence after uninstall fixes.
     assert [r.instance for r in probe_all(allowed).results] == [r.instance for r in found]
+
+
+def test_rescan_detects_new_desktop_installations(desktop_releases):
+    user, machine = desktop_releases
+    dsh = user.pop("new-dsh-installer")
+    workbuddy = machine.pop("new-workbuddy-installer")
+    grant = ScanGrant(allowed=True)
+    assert probe_all(grant).results == []
+
+    user["new-dsh-installer"] = dsh
+    machine["new-workbuddy-installer"] = workbuddy
+    assert [(result.host, result.state) for result in probe_all(grant).results] == [
+        ("dsh", "found"), ("workbuddy", "found"),
+    ]
 
 
 @pytest.mark.parametrize(

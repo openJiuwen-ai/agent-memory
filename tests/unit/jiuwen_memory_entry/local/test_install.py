@@ -6,7 +6,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shlex
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -22,6 +21,7 @@ from jiuwen_memory_entry.local import install as install_module
 from jiuwen_memory_entry.local import maintenance as maintenance_module
 from jiuwen_memory_entry.local import scan as scan_module
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
+from jiuwen_memory_entry.local.hosts import EntryRef, ReplacementItem
 from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexMcpWriter
 from jiuwen_memory_entry.local.hosts.dsh import DshHookWriter
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
@@ -218,6 +218,597 @@ def test_connect_skips_status_from_old_runtime_when_reload_is_deferred(home, mon
     result = connect(home, "codex", hooks=False)
 
     assert result.state == "complete"
+
+
+def test_confirmed_replacement_retires_superseded_records(home, tmp_path):
+    codex = tmp_path / "codex"
+    codex.mkdir()
+    config = codex / "config.toml"
+    config.write_text(
+        '[mcp_servers.jiuwen-memory]\nurl = "http://old.example/mcp"\n',
+        encoding="utf-8",
+    )
+    instance = install_module.InstanceRef("codex", config_root=str(codex.resolve()))
+    for install_id, created_at, entries in (
+        ("codex-old", 1.0, []),
+        ("codex-mixed", 2.0, [
+            {"path": str(config), "layer": "mcp", "value": {}},
+            {"path": str(codex / "skills" / "jiuwen-memory" / "SKILL.md"),
+             "layer": "skill", "value": {}},
+        ]),
+        ("codex-current", 3.0, []),
+    ):
+        install_module._write_record(
+            home,
+            install_module.Installation(
+                install_id,
+                "codex",
+                install_id,
+                Scope(org="local", agent="codex"),
+                "default",
+                state=install_module.STATE_DISCONNECTED,
+                instance=instance,
+                created_at=created_at,
+                entries=entries,
+            ),
+        )
+    checked = install_module.replacement_check(home, "codex", instance)
+    assert checked is not None and not checked.known_residual
+
+    result = connect(
+        home,
+        "codex",
+        hooks=False,
+        replacements=checked.items,
+        replacement_token=checked.token,
+    )
+
+    assert result.state == "complete", result.message
+    assert result.install_id == "codex-current"
+    stored = install_module._load_install(home, result.install_id)
+    assert stored is not None
+    assert install_module._load_install(home, "codex-old") is None
+    assert not (home.installs_dir / "codex-old").exists()
+    mixed = install_module._load_install(home, "codex-mixed")
+    assert mixed is None
+    assert not (home.installs_dir / "codex-mixed").exists()
+    install_module._write_record(
+        home,
+        replace(stored, state=install_module.STATE_DISCONNECTED),
+    )
+
+    resumed = install_module.replacement_check(home, "codex", instance)
+
+    assert resumed is not None and resumed.known_residual is True
+
+
+def test_confirmed_replacement_cleans_mcp_skill_and_hook_in_one_transaction(
+    home, tmp_path
+):
+    codex = tmp_path / "codex"
+    codex.mkdir()
+    config = codex / "config.toml"
+    skill = codex / "skills" / "jiuwen-memory" / "SKILL.md"
+    hooks = codex / "hooks.json"
+    skill.parent.mkdir(parents=True)
+    config.write_text(
+        '[mcp_servers.jiuwen-memory]\nurl = "http://old.example/mcp"\n',
+        encoding="utf-8",
+    )
+    skill.write_text("user-owned skill\n", encoding="utf-8")
+    old_hook = {
+        "type": "command",
+        "command": "jiuwen-memory hook codex Stop --install codex-0000000000000000",
+    }
+    hooks.write_text(
+        json.dumps({"hooks": {"Stop": [old_hook]}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    instance = install_module.InstanceRef("codex", config_root=str(codex.resolve()))
+    for install_id, created_at in (
+        ("codex-0000000000000000", 1.0),
+        ("codex-1111111111111111", 2.0),
+    ):
+        install_module._write_record(
+            home,
+            install_module.Installation(
+                install_id,
+                "codex",
+                install_id,
+                Scope(org="local", agent=install_id),
+                "default",
+                state=install_module.STATE_DISCONNECTED,
+                instance=instance,
+                created_at=created_at,
+            ),
+        )
+
+    checked = install_module.replacement_check(home, "codex", instance)
+
+    assert checked is not None and not checked.known_residual
+    assert {item.layer for item in checked.items} == {"mcp", "skill", "hook"}
+    result = connect(
+        home,
+        "codex",
+        replacements=checked.items,
+        replacement_token=checked.token,
+        confirm=lambda _text: True,
+    )
+
+    assert result.state == "complete", result.message
+    assert "http://old.example/mcp" not in config.read_text(encoding="utf-8")
+    assert "user-owned skill" not in skill.read_text(encoding="utf-8")
+    hook_values = json.loads(hooks.read_text(encoding="utf-8"))["hooks"]["Stop"]
+    commands = [item["command"] for item in hook_values]
+    assert old_hook["command"] not in commands
+    assert any(result.install_id in command for command in commands)
+    assert result.install_id == "codex-1111111111111111"
+    assert not (home.installs_dir / "codex-0000000000000000").exists()
+    assert (home.installs_dir / result.install_id).is_dir()
+
+
+@pytest.mark.parametrize("host", ("codex", "hermes", "dsh", "workbuddy"))
+def test_confirmed_replacement_prunes_only_matching_record_entries(host, tmp_path):
+    config = tmp_path / f"{host}-config"
+    skill = tmp_path / "skills" / "jiuwen-memory" / "SKILL.md"
+    unrelated = EntryRef(tmp_path / "other", "other.section", {"keep": True})
+    entries = [unrelated]
+    replacements: list[ReplacementItem] = []
+
+    if host == "codex":
+        hooks = tmp_path / "hooks.json"
+        old_hook = {
+            "type": "command",
+            "command": "jiuwen-memory hook codex Stop --install codex-old",
+        }
+        keep_hook = {
+            "type": "command",
+            "command": "jiuwen-memory hook codex Start --install codex-other",
+        }
+        entries.extend(
+            [
+                EntryRef(
+                    config,
+                    "mcp_servers.jiuwen-memory",
+                    {"install_id": "codex-old", "entry": {"url": "http://old"}},
+                    raw="codex-old",
+                ),
+                EntryRef(
+                    skill,
+                    "skills.jiuwen-memory",
+                    {"install_id": "codex-old", "digest": "old"},
+                    raw="old",
+                    layer="skill",
+                ),
+                EntryRef(
+                    hooks,
+                    "hooks.Stop",
+                    old_hook,
+                    raw=old_hook["command"],
+                    layer="hook",
+                ),
+                EntryRef(
+                    hooks,
+                    "hooks.Start",
+                    keep_hook,
+                    raw=keep_hook["command"],
+                    layer="hook",
+                ),
+            ]
+        )
+        replacements.extend(
+            [
+                ReplacementItem("mcp", str(config), "jiuwen-memory", {"url": "new"}),
+                ReplacementItem("skill", str(skill), "jiuwen-memory", {"digest": "new"}),
+                ReplacementItem(
+                    "hook",
+                    str(hooks),
+                    "Stop:codex-old",
+                    {"event": "Stop", "entry": old_hook, "install_id": "codex-old"},
+                ),
+            ]
+        )
+        expected = [unrelated, entries[4]]
+    elif host == "hermes":
+        plugin = tmp_path / "plugins" / "jiuwen_memory"
+        entries.extend(
+            [
+                EntryRef(
+                    config,
+                    "mcp_servers.jiuwen-memory",
+                    {"install_id": "hermes-old", "entry": {"url": "http://old"}},
+                    raw="hermes-old",
+                ),
+                EntryRef(
+                    skill,
+                    "skills.jiuwen-memory",
+                    {"install_id": "hermes-old", "digest": "old"},
+                    raw="old",
+                    layer="skill",
+                ),
+                EntryRef(
+                    config,
+                    "memory.provider",
+                    {"provider": "jiuwen_memory", "install_id": "hermes-old"},
+                    raw="jiuwen_memory",
+                    layer="hook",
+                ),
+                EntryRef(
+                    plugin,
+                    "plugin",
+                    {"managed": True},
+                    raw="jiuwen_memory",
+                    layer="hook",
+                ),
+            ]
+        )
+        replacements.extend(
+            [
+                ReplacementItem("mcp", str(config), "jiuwen-memory", {"url": "new"}),
+                ReplacementItem("skill", str(skill), "jiuwen-memory", {"digest": "new"}),
+                ReplacementItem("hook", str(config), "memory.provider", {"managed": True}),
+                ReplacementItem("hook", str(plugin), "jiuwen_memory", {"managed": True}),
+            ]
+        )
+        expected = [unrelated]
+    elif host == "dsh":
+        record = {
+            "install_id": "dsh-old",
+            "package": "@jiuwen/dsh-memory",
+            "profiles": ["web"],
+            "added_profiles": ["web"],
+            "service": "local",
+        }
+        entries.extend(
+            [
+                EntryRef(
+                    config,
+                    "dsh-mcp-client.old-memory",
+                    {"id": "old-memory", "install_id": "dsh-old", "entry": {}},
+                    raw="dsh-old",
+                ),
+                EntryRef(
+                    skill,
+                    "skills.jiuwen-memory",
+                    {"install_id": "dsh-old", "digest": "old"},
+                    raw="old",
+                    layer="skill",
+                ),
+                EntryRef(
+                    tmp_path / "jiuwen-memory.json",
+                    "plugin",
+                    record,
+                    raw="@jiuwen/dsh-memory",
+                    layer="hook",
+                ),
+            ]
+        )
+        replacements.extend(
+            [
+                ReplacementItem("mcp", str(config), "old-memory", {}),
+                ReplacementItem("skill", str(skill), "jiuwen-memory", {"digest": "new"}),
+                ReplacementItem(
+                    "hook",
+                    str(tmp_path / "jiuwen-memory.json"),
+                    "@jiuwen/dsh-memory:dsh-old",
+                    {"install_id": "dsh-old", "record": record},
+                ),
+            ]
+        )
+        expected = [unrelated]
+    else:
+        name = "jiuwen-memory-11111111"
+        entries.extend(
+            [
+                EntryRef(
+                    config,
+                    f"mcpServers.{name}",
+                    {"name": name, "install_id": "wb-old", "entry": {}},
+                    raw=name,
+                ),
+                EntryRef(
+                    skill,
+                    "skills.jiuwen-memory",
+                    {"install_id": "wb-old", "digest": "old"},
+                    raw="old",
+                    layer="skill",
+                ),
+            ]
+        )
+        replacements.extend(
+            [
+                ReplacementItem("mcp", str(config), name, {}),
+                ReplacementItem("skill", str(skill), "jiuwen-memory", {"digest": "new"}),
+            ]
+        )
+        expected = [unrelated]
+
+    kept = install_module._without_replaced_entries(
+        host, entries, tuple(replacements)
+    )
+
+    assert kept == expected
+
+
+def test_dsh_confirmed_replacement_drops_old_entries_from_reused_record(
+    home, tmp_path, monkeypatch
+):
+    from jiuwen_memory_entry.local.hosts import dsh as dsh_module
+
+    root = tmp_path / "dsh"
+    profile = root / "profiles" / "web"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))
+    monkeypatch.setattr(dsh_module, "_plugin_removed", lambda *_args: True)
+
+    patch = profile / "cordis.patch.yml"
+    patch.write_text(
+        yaml.safe_dump(
+            [{
+                "insert": [
+                    {
+                        "id": "old-memory",
+                        "name": "@deepseek-ai/dsh-mcp-client",
+                        "config": {
+                            "serverName": "jiuwen-memory",
+                            "transport": "http",
+                            "url": "http://old.example/mcp",
+                        },
+                    },
+                    {"id": "keep-me", "name": "other-plugin"},
+                ]
+            }],
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    skill = root / "skills" / "jiuwen-memory" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("user-owned dsh skill\n", encoding="utf-8")
+    plugin = {
+        "install_id": "dsh-0000000000000002",
+        "package": "@jiuwen/dsh-memory",
+        "profiles": ["web"],
+        "added_profiles": ["web"],
+        "service": "local",
+    }
+    (root / "jiuwen-memory.json").write_text(
+        json.dumps({"installations": {plugin["install_id"]: plugin}}) + "\n",
+        encoding="utf-8",
+    )
+    instance = install_module.InstanceRef("dsh", str(root.resolve()), profile="web")
+    old_mcp = {
+        "path": str(patch),
+        "section": "dsh-mcp-client.old-memory",
+        "layer": "mcp",
+        "raw": "dsh-0000000000000002",
+        "value": {
+            "profile": "web",
+            "install_id": plugin["install_id"],
+            "id": "old-memory",
+            "entry": yaml.safe_load(patch.read_text(encoding="utf-8"))[0]["insert"][0],
+            "created_profile": False,
+        },
+    }
+    old_skill = {
+        "path": str(skill),
+        "section": "skills.jiuwen-memory",
+        "layer": "skill",
+        "raw": hashlib.sha256(skill.read_bytes()).hexdigest(),
+        "value": {
+            "install_id": plugin["install_id"],
+            "digest": hashlib.sha256(skill.read_bytes()).hexdigest(),
+        },
+    }
+    old_hook = {
+        "path": str(root / "jiuwen-memory.json"),
+        "section": "plugin",
+        "layer": "hook",
+        "raw": "@jiuwen/dsh-memory",
+        "value": plugin,
+    }
+    for install_id, created_at, entries in (
+        ("dsh-0000000000000001", 1.0, [old_mcp]),
+        ("dsh-0000000000000002", 2.0, [old_mcp, old_skill, old_hook]),
+    ):
+        install_module._write_record(
+            home,
+            install_module.Installation(
+                install_id,
+                "dsh",
+                install_id,
+                Scope(org="local", agent=install_id),
+                "default",
+                state=install_module.STATE_DISCONNECTED,
+                entries=entries,
+                created_at=created_at,
+                profile="web",
+                instance=instance,
+                disconnected_profiles=("web",),
+            ),
+        )
+
+    checked = install_module.replacement_check(home, "dsh", instance)
+
+    assert checked is not None and not checked.known_residual
+    assert checked.record_ids == (
+        "dsh-0000000000000001",
+        "dsh-0000000000000002",
+    )
+    assert {item.layer for item in checked.items} == {"mcp", "skill", "hook"}
+    observed_states = []
+    original_step_hosts = install_module.step_hosts
+
+    def observe_step_hosts(home_arg, install_arg, **kwargs):
+        observed_states.append(
+            install_module.dsh_profile_status(home_arg, instance).state
+        )
+        return original_step_hosts(home_arg, install_arg, **kwargs)
+
+    monkeypatch.setattr(install_module, "step_hosts", observe_step_hosts)
+    result = connect(
+        home,
+        "dsh",
+        profile="web",
+        replacements=checked.items,
+        replacement_token=checked.token,
+        confirm=lambda _text: True,
+    )
+
+    assert result.state == "complete", result.message
+    assert observed_states == ["installing"]
+    stored = install_module._load_install(home, result.install_id)
+    assert stored is not None
+    assert (stored.state, stored.profile) == (install_module.STATE_CONNECTED, "web")
+    assert stored.replacement_record_ids == ()
+    assert not any(
+        entry.get("section") == "dsh-mcp-client.old-memory"
+        for entry in stored.entries
+    )
+    assert any(
+        entry.get("layer") == "mcp"
+        and str(entry.get("section", "")).startswith("dsh-mcp-client.jiuwen-memory-")
+        for entry in stored.entries
+    )
+    assert not (home.installs_dir / "dsh-0000000000000001").exists()
+
+
+def test_dsh_installing_replacement_keeps_disconnected_records_out_of_ownership(tmp_path):
+    root = tmp_path / "dsh"
+    instance = install_module.InstanceRef("dsh", str(root), profile="web")
+    current = install_module.Installation(
+        "dsh-current",
+        "dsh",
+        "dsh-current",
+        Scope(org="local", agent="dsh-current"),
+        "default",
+        state=install_module.STATE_INSTALLING,
+        instance=instance,
+        replacement_record_ids=("dsh-planned",),
+    )
+    planned = install_module.Installation(
+        "dsh-planned",
+        "dsh",
+        "dsh-planned",
+        Scope(org="local", agent="dsh-planned"),
+        "default",
+        state=install_module.STATE_DISCONNECTED,
+        entries=[{"path": str(root / "profiles/web/cordis.patch.yml")}],
+        instance=instance,
+    )
+
+    status = install_module.dsh_profile_ownership([current, planned], instance)
+
+    assert (status.state, status.install_ids) == ("installing", ("dsh-current",))
+
+    unexpected = install_module.Installation(
+        "dsh-unexpected",
+        "dsh",
+        "dsh-unexpected",
+        Scope(org="local", agent="dsh-unexpected"),
+        "default",
+        state=install_module.STATE_DISCONNECTED,
+        entries=[{"path": str(root / "profiles/web/cordis.patch.yml")}],
+        instance=instance,
+    )
+
+    status = install_module.dsh_profile_ownership(
+        [current, planned, unexpected], instance
+    )
+
+    assert (status.state, status.install_ids) == ("installing", ("dsh-current",))
+
+
+def test_failed_full_replacement_restores_every_layer_and_keeps_old_records(
+    home, tmp_path, monkeypatch
+):
+    codex = tmp_path / "codex"
+    codex.mkdir()
+    config = codex / "config.toml"
+    skill = codex / "skills" / "jiuwen-memory" / "SKILL.md"
+    hooks = codex / "hooks.json"
+    skill.parent.mkdir(parents=True)
+    config.write_text(
+        '[mcp_servers.jiuwen-memory]\nurl = "http://old.example/mcp"\n',
+        encoding="utf-8",
+    )
+    skill.write_text("user-owned skill\n", encoding="utf-8")
+    hooks.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "Stop": [{
+                        "type": "command",
+                        "command": (
+                            "jiuwen-memory hook codex Stop --install "
+                            "codex-0000000000000000"
+                        ),
+                    }]
+                }
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    old_id = "codex-0000000000000000"
+    instance = install_module.InstanceRef("codex", config_root=str(codex.resolve()))
+    install_module._write_record(
+        home,
+        install_module.Installation(
+            old_id,
+            "codex",
+            old_id,
+            Scope(org="local", agent=old_id),
+            "default",
+            state=install_module.STATE_DISCONNECTED,
+            instance=instance,
+        ),
+    )
+    checked = install_module.replacement_check(home, "codex", instance)
+    assert checked is not None
+    before = {path: path.read_bytes() for path in (config, skill, hooks)}
+    monkeypatch.setattr(CodexHookWriter, "verify", lambda self, install: False)
+
+    result = connect(
+        home,
+        "codex",
+        replacements=checked.items,
+        replacement_token=checked.token,
+        confirm=lambda _text: True,
+    )
+
+    assert result.state == "incomplete"
+    assert {path: path.read_bytes() for path in before} == before
+    assert install_module._load_install(home, old_id) is not None
+
+
+def test_replacement_does_not_resolve_multiple_active_installations(home, tmp_path):
+    codex = tmp_path / "codex"
+    codex.mkdir()
+    (codex / "config.toml").write_text(
+        '[mcp_servers.jiuwen-memory]\nurl = "http://old.example/mcp"\n',
+        encoding="utf-8",
+    )
+    instance = install_module.InstanceRef("codex", config_root=str(codex.resolve()))
+    for install_id in (
+        "codex-0000000000000000",
+        "codex-1111111111111111",
+    ):
+        install_module._write_record(
+            home,
+            install_module.Installation(
+                install_id,
+                "codex",
+                install_id,
+                Scope(org="local", agent=install_id),
+                "default",
+                state=install_module.STATE_CONNECTED,
+                instance=instance,
+            ),
+        )
+
+    with pytest.raises(install_module.HostConfigConflict, match="multiple active"):
+        install_module.replacement_check(home, "codex", instance)
 
 
 def test_connect_stops_before_host_write_when_service_instance_changes(home, monkeypatch):
@@ -570,10 +1161,9 @@ def test_dsh_missing_marker_retries_without_uninstalling(home, dsh):
     assert dsh.removed == []
     manager = PortalAgentConnections(home, lambda *_: True)
     cards = manager.request({"action": "status"}, None)["clients"]
-    card = next(c for c in cards if c.get("install_ids") == [first.install_id])
-    assert card["conflict"] and card["target"] is None
-    command = shlex.split(card["cleanup_command"])
-    assert command == ["jiuwen-memory", "disconnect", first.install_id, "--home", str(home.root)]
+    card = next(c for c in cards if c["host"] == "dsh" and c["variant"] == "desktop")
+    assert not card.get("conflict") and card["target"]
+    command = ["jiuwen-memory", "disconnect", first.install_id, "--home", str(home.root)]
 
     dsh.installed["desktop"] = None  # Plugin query failed.
     assert cli.main(command[1:]) == 1
@@ -582,6 +1172,83 @@ def test_dsh_missing_marker_retries_without_uninstalling(home, dsh):
     assert dsh.removed == []
     retry = _connect_dsh(home)
     assert retry.state == "complete" and dsh.installed["desktop"]
+
+
+def test_dsh_connected_card_ignores_old_disconnected_records(home, dsh):
+    from jiuwen_memory_entry.local.portal_catalog import client_cards
+
+    current = _connect_dsh(home)
+    stored = install_module._load_install(home, current.install_id)
+    old = replace(
+        stored,
+        install_id="dsh-0000000000000000",
+        state=install_module.STATE_DISCONNECTED,
+        entries=stored.entries[:1],
+        created_at=1.0,
+        replacement_record_ids=(),
+    )
+    install_module._write_record(home, old)
+    cards = client_cards({}, [stored, old])
+    card = next(item for item in cards if item.get("target") == current.install_id)
+    assert card["status"] == "connected"
+    assert card["target"] == current.install_id
+    assert "cleanup_target" not in card and "cleanup_count" not in card
+
+
+def test_dsh_record_cleanup_uses_recorded_disabled_hook_policy(home, dsh):
+    current = _connect_dsh(home, hooks=False)
+    assert current.state == "complete", current.message
+    stored = install_module._load_install(home, current.install_id)
+    old = replace(
+        stored,
+        install_id="dsh-0000000000000000",
+        state=install_module.STATE_DISCONNECTED,
+        entries=stored.entries[:1],
+        created_at=1.0,
+        replacement_record_ids=(),
+    )
+    install_module._write_record(home, old)
+
+    planned = install_module.dsh_record_cleanup_plan(home, current.install_id)
+
+    assert planned is not None
+    failed = install_module.cleanup_dsh_records(
+        home,
+        current.install_id,
+        planned.record_ids,
+        planned.token,
+    )
+    assert failed == ()
+    assert not (home.installs_dir / old.install_id).exists()
+    assert install_module._load_install(home, current.install_id).state == (
+        install_module.STATE_CONNECTED
+    )
+
+
+def test_cli_dsh_record_cleanup_requires_interactive_confirmation(home, dsh, monkeypatch):
+    current = _connect_dsh(home)
+    stored = install_module._load_install(home, current.install_id)
+    old = replace(
+        stored,
+        install_id="dsh-0000000000000001",
+        state=install_module.STATE_DISCONNECTED,
+        entries=stored.entries[:1],
+        created_at=1.0,
+        replacement_record_ids=(),
+    )
+    install_module._write_record(home, old)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+
+    assert cli.main(["cleanup", current.install_id, "--home", str(home.root)]) == 1
+    assert (home.installs_dir / old.install_id).exists()
+
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    assert cli.main(["cleanup", current.install_id, "--home", str(home.root)]) == 0
+    assert not (home.installs_dir / old.install_id).exists()
+    assert install_module._load_install(home, current.install_id).state == (
+        install_module.STATE_CONNECTED
+    )
 
 
 @pytest.mark.parametrize("preinstalled", [False, True])
@@ -716,7 +1383,6 @@ def test_custom_host_retired_cleaner_port_and_cli_without_host_branches(
 ):
     from unittest.mock import Mock
 
-    from jiuwen_memory_entry.local.hosts import EntryRef
     from jiuwen_memory_entry.local.hosts.registry import HostSpec
 
     marker = tmp_path / "custom-host" / "retired.json"
@@ -1333,7 +1999,9 @@ def test_connect_and_disconnect_preserve_latest_sync_policy(home, monkeypatch):
     assert (record["state"], record["sync"]["interval"]) == ("disconnected", 120)
 
 
-def test_hermes_reconnect_keeps_modified_skill_and_rechecks_mcp(home, tmp_path, monkeypatch):
+def test_hermes_modified_skill_is_replaced_only_after_confirmation(
+    home, tmp_path, monkeypatch
+):
     hermes = tmp_path / "hermes"
     monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes))
     bridge_checks = []
@@ -1348,7 +2016,6 @@ def test_hermes_reconnect_keeps_modified_skill_and_rechecks_mcp(home, tmp_path, 
     skill = hermes / "skills" / "jiuwen-memory" / "SKILL.md"
     manifest = skill.with_name(".jiuwen-memory.json")
     skill.write_bytes(skill.read_bytes() + b"\ncurator note\n")
-    skill_before, manifest_before = skill.read_bytes(), manifest.read_bytes()
 
     def configured_server():
         config_path = hermes / "config.yaml"
@@ -1361,43 +2028,253 @@ def test_hermes_reconnect_keeps_modified_skill_and_rechecks_mcp(home, tmp_path, 
 
     assert len(kept) == 1 and kept[0].layer == "skill"
     assert configured_server() is None
-    assert skill.read_bytes() == skill_before
-    assert manifest.read_bytes() == manifest_before
     store = LocalTokenStore(str(home.data_dir / "tokens.db"))
     assert store.resolve(old_token) is None
     store.close()
 
-    second = connect(home, "hermes", hooks=False, preserve_modified_skill=True)
+    instance = install_module.InstanceRef(
+        "hermes",
+        config_root=str(hermes.resolve()),
+        profile="default",
+    )
+    checked = install_module.replacement_check(home, "hermes", instance)
+    assert checked is not None and not checked.known_residual
+    assert [item.layer for item in checked.items] == ["skill"]
+    second = connect(
+        home,
+        "hermes",
+        hooks=False,
+        replacements=checked.items,
+        replacement_token=checked.token,
+    )
 
     assert second.state == "complete", second.message
     assert second.install_id == first.install_id
-    assert second.preserved_modified_skill
     assert configured_server()["env"]["JIUWEN_MEMORY_INSTALL"] == (
         first.install_id
     )
     new_token = (home.installs_dir / second.install_id / "token").read_text().strip()
     assert new_token != old_token
-    assert skill.read_bytes() == skill_before
-    assert manifest.read_bytes() == manifest_before
+    assert "curator note" not in skill.read_text(encoding="utf-8")
+    assert skill.is_file() and manifest.is_file()
     assert bridge_checks == [first.install_id, first.install_id]
 
     kept = disconnect(home, second.install_id)
 
-    assert len(kept) == 1 and kept[0].layer == "skill"
+    assert kept == []
     assert configured_server() is None
-    assert skill.read_bytes() == skill_before
-    assert manifest.read_bytes() == manifest_before
+    assert not skill.exists()
 
-    (hermes / "config.yaml").write_text(
-        yaml.safe_dump({"mcp_servers": {"jiuwen-memory": {"command": "other-server"}}}),
-        encoding="utf-8",
+
+def test_hermes_failed_commit_restores_replaced_plugin(home, tmp_path, monkeypatch):
+    import shutil
+
+    hermes = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes))
+    monkeypatch.setattr(install_module, "check_bridge", lambda *_: None)
+    first = connect(home, "hermes", hooks=True)
+    assert first.state == "complete", first.message
+    plugin = hermes / "plugins/jiuwen_memory"
+    saved = tmp_path / "saved-plugin"
+    shutil.copytree(plugin, saved)
+    original = {
+        path.relative_to(saved): path.read_bytes()
+        for path in saved.rglob("*")
+        if path.is_file()
+    }
+    assert disconnect(home, first.install_id) == []
+    shutil.copytree(saved, plugin)
+    config = hermes / "config.yaml"
+    old_config = {
+        "memory": {
+            "provider": "jiuwen_memory",
+            "install_id": first.install_id,
+            "profile": "default",
+        },
+    }
+    config.write_text(yaml.safe_dump(old_config), encoding="utf-8")
+    instance = install_module.InstanceRef(
+        "hermes", config_root=str(hermes.resolve()), profile="default",
     )
-    failed = connect(home, "hermes", hooks=False, preserve_modified_skill=True)
+    checked = install_module.replacement_check(home, "hermes", instance)
+    assert checked is not None and {item.layer for item in checked.items} == {"hook"}
+    write_record = install_module._write_record
 
-    assert failed.state == "incomplete"
-    assert failed.issue == "host_config_conflict"
-    assert skill.read_bytes() == skill_before
-    assert manifest.read_bytes() == manifest_before
+    def fail_final_record(target_home, record):
+        if record.install_id == first.install_id and record.state == install_module.STATE_CONNECTED:
+            raise OSError("simulated final record failure")
+        return write_record(target_home, record)
+
+    monkeypatch.setattr(install_module, "_write_record", fail_final_record)
+    result = connect(
+        home,
+        "hermes",
+        hooks=True,
+        replacements=checked.items,
+        replacement_token=checked.token,
+        confirm=lambda _: True,
+    )
+
+    assert result.state == "incomplete"
+    assert {
+        path.relative_to(plugin): path.read_bytes()
+        for path in plugin.rglob("*")
+        if path.is_file()
+    } == original
+    assert yaml.safe_load(config.read_text(encoding="utf-8")) == old_config
+    assert not list(hermes.glob(".jiuwen-memory-plugin-*"))
+    assert (
+        install_module._load_install(home, first.install_id).state
+        != install_module.STATE_CONNECTED
+    )
+
+
+def test_hermes_cleanup_backup_failure_restores_all_layers(home, tmp_path, monkeypatch):
+    import shutil
+
+    from jiuwen_memory_entry.local.hosts import hermes as hermes_module
+
+    hermes = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes))
+    first = connect(home, "hermes", hooks=True)
+    assert first.state == "complete", first.message
+    config = hermes / "config.yaml"
+    original_config = config.read_bytes()
+    plugin = hermes / "plugins/jiuwen_memory"
+    saved = tmp_path / "saved-plugin"
+    shutil.copytree(plugin, saved)
+    original_plugin = {
+        path.relative_to(saved): path.read_bytes()
+        for path in saved.rglob("*")
+        if path.is_file()
+    }
+    skill = hermes / "skills" / "jiuwen-memory"
+    assert disconnect(home, first.install_id) == []
+    shutil.copytree(saved, plugin)
+    config.write_bytes(original_config)
+    original_skill = {
+        path.relative_to(skill): path.read_bytes()
+        for path in skill.rglob("*")
+        if path.is_file()
+    }
+    instance = install_module.InstanceRef(
+        "hermes", config_root=str(hermes.resolve()), profile="default",
+    )
+    checked = install_module.replacement_check(home, "hermes", instance)
+    assert checked is not None and {item.layer for item in checked.items} == {"mcp", "hook"}
+
+    def fail_backup(_target):
+        raise PermissionError("plugin directory is in use")
+
+    monkeypatch.setattr(hermes_module, "_backup_plugin", fail_backup)
+    result = connect(
+        home,
+        "hermes",
+        hooks=False,
+        replacements=checked.items,
+        replacement_token=checked.token,
+        confirm=lambda _: True,
+    )
+
+    assert result.state == "incomplete"
+    assert config.read_bytes() == original_config
+    assert {
+        path.relative_to(plugin): path.read_bytes()
+        for path in plugin.rglob("*")
+        if path.is_file()
+    } == original_plugin
+    assert {
+        path.relative_to(skill): path.read_bytes()
+        for path in skill.rglob("*")
+        if path.is_file()
+    } == original_skill
+    old = install_module._load_install(home, first.install_id)
+    assert old is not None and old.state != install_module.STATE_CONNECTED
+
+
+def test_hermes_successful_replacement_releases_plugin_backup(home, tmp_path, monkeypatch):
+    import shutil
+
+    from jiuwen_memory_entry.local.hosts import hermes as hermes_module
+
+    hermes = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes))
+    first = connect(home, "hermes", hooks=True)
+    assert first.state == "complete", first.message
+    config = hermes / "config.yaml"
+    original_config = config.read_bytes()
+    plugin = hermes / "plugins/jiuwen_memory"
+    saved = tmp_path / "saved-plugin"
+    shutil.copytree(plugin, saved)
+    assert disconnect(home, first.install_id) == []
+    shutil.copytree(saved, plugin)
+    config.write_bytes(original_config)
+    instance = install_module.InstanceRef(
+        "hermes", config_root=str(hermes.resolve()), profile="default",
+    )
+    checked = install_module.replacement_check(home, "hermes", instance)
+    assert checked is not None
+    backups = []
+    original_backup = hermes_module._backup_plugin
+
+    def observe_backup(target):
+        backup = original_backup(target)
+        backups.append(Path(backup))
+        return backup
+
+    monkeypatch.setattr(hermes_module, "_backup_plugin", observe_backup)
+    result = connect(
+        home,
+        "hermes",
+        hooks=False,
+        replacements=checked.items,
+        replacement_token=checked.token,
+        confirm=lambda _: True,
+    )
+
+    assert result.state == "complete", result.message
+    assert backups and not any(path.exists() for path in backups)
+    assert not list(hermes.glob(".jiuwen-memory-plugin-*"))
+    stored = install_module._load_install(home, result.install_id)
+    assert stored is not None and stored.state == install_module.STATE_CONNECTED
+    for entry in stored.entries:
+        value = entry.get("value")
+        if not isinstance(value, dict):
+            continue
+        for name in value:
+            assert not name.startswith("_transaction_")
+
+
+@pytest.mark.parametrize("modified", [False, True])
+def test_hermes_only_unmodified_plugin_matches_recorded_residual(
+    home, tmp_path, monkeypatch, modified
+):
+    hermes = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes))
+    first = connect(home, "hermes", hooks=True)
+    assert first.state == "complete", first.message
+    stored = install_module._load_install(home, first.install_id)
+    assert stored is not None
+    plugin_entry = next(entry for entry in stored.entries if entry["section"] == "plugin")
+    assert plugin_entry["value"].get("digest")
+    assert plugin_entry["value"].get("receipt")
+    if modified:
+        provider = hermes / "plugins/jiuwen_memory/provider.py"
+        provider.write_text(provider.read_text() + "\n# user edit\n", encoding="utf-8")
+    install_module._write_record(
+        home,
+        replace(stored, state=install_module.STATE_DISCONNECTED),
+    )
+    instance = install_module.InstanceRef(
+        "hermes", config_root=str(hermes.resolve()), profile="default",
+    )
+
+    checked = install_module.replacement_check(home, "hermes", instance)
+
+    assert checked is not None
+    assert checked.known_residual is (not modified)
+    assert all(set(item.public()) == {"layer", "path", "name", "action"}
+               for item in checked.items)
 
 
 def test_concurrent_connects_keep_both_connections(home, tmp_path, monkeypatch):

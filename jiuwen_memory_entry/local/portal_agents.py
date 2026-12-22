@@ -33,6 +33,7 @@ from jiuwen_memory_entry.local.install import (
     Installation,
     _load_install,
     covered_instances,
+    current_mcp_config_matches,
     disconnect,
     install_instance_ref,
     lock_instances,
@@ -108,23 +109,45 @@ def public_status(availability: str = "unbound") -> dict:
     )
 
 
-def portal_action(payload: dict) -> tuple[str, str]:
+def portal_action(payload: dict) -> tuple[str, str, bool, str]:
     if not isinstance(payload, dict):
         raise ValidationError("expected an Agent connections request")
     action = payload.get("action", "status")
     if not isinstance(action, str) or action not in _ACTIONS:
         raise ValidationError("unknown Agent connections action")
-    keys = {"action", "target"} if action in {"connect", "verify", "disconnect"} else {"action"}
+    keys = (
+        {"action", "target"}
+        if action in {"connect", "verify", "disconnect"}
+        else {"action"}
+    )
     if action in {"connect", "enable"}:
         keys.add("initialize")
         if "initialize" in payload and not isinstance(payload["initialize"], bool):
             raise ValidationError("initialize must be a boolean")
+    if action == "connect":
+        keys.add("replace")
+        keys.add("replacement_token")
+        if "replace" in payload and not isinstance(payload["replace"], bool):
+            raise ValidationError("replace must be a boolean")
     if payload.keys() - keys:
         raise ValidationError("unexpected Agent connections fields")
     target = payload.get("target", "")
     if "target" in keys and (not isinstance(target, str) or not 0 < len(target) <= 256):
         raise ValidationError("a client card target is required")
-    return action, target
+    replacement_requested = payload.get("replace", False)
+    token = payload.get("replacement_token", "")
+    if replacement_requested:
+        if not isinstance(token, str) or len(token) != 64:
+            raise ValidationError(
+                "replacement_token is required to replace an existing configuration"
+            )
+        if any(char not in "0123456789abcdef" for char in token):
+            raise ValidationError(
+                "replacement_token is required to replace an existing configuration"
+            )
+    if token and not replacement_requested:
+        raise ValidationError("replacement_token requires replace")
+    return action, target, replacement_requested, token
 
 
 def operator_url(home: MemoryHome, *, target_install_id: str = "", agent: str = "") -> str:
@@ -311,7 +334,13 @@ def _manage_install(home, action, target, http=None):
 
 
 def run_action(
-    home: MemoryHome, action: str, target: str, http: HttpAgentTarget | None = None
+    home: MemoryHome,
+    action: str,
+    target: str,
+    http: HttpAgentTarget | None = None,
+    *,
+    replace_confirmed: bool = False,
+    replacement_token: str = "",
 ) -> dict:
     """Only the worker mutates host configuration or applies saved host environment variables."""
     grant = load_scan_grant(home)
@@ -356,13 +385,13 @@ def run_action(
         save_snapshot(home, snapshot)
         chosen = candidates(home, report, grant)
     else:
-        chosen = [
-            r
-            for r in report.results
-            if r.state == "found" and probe_target(r.host, r.instance) == target
-        ]
+        chosen = [r for r in report.results if probe_target(r.host, r.instance) == target]
         if len(chosen) != 1:
             return {"snapshot": snapshot, "issues": ["target_changed"]}
+        if chosen[0].state != "found":
+            blocker = chosen[0].blocker or "client_not_installed"
+            issue = f"host_not_ready:{chosen[0].host}:{blocker}"
+            return {"snapshot": snapshot, "issues": [issue]}
     if http is not None and chosen:
         http.prepare_home(home)
     outcomes = connect_results(
@@ -372,11 +401,21 @@ def run_action(
         background=action == "enable",
         selected=action == "connect",
         http=http,
+        check_replacements=action == "connect",
+        replace_confirmed=replace_confirmed,
+        replacement_token=replacement_token,
     )
     issues = []
+    confirmation = None
     for outcome in outcomes:
-        if outcome.preserved_modified_skill:
-            issues.append("kept_modified_skill")
+        if outcome.state == "needs_confirmation":
+            issues.append("replacement_required")
+            confirmation = {
+                "host": outcome.host,
+                "target": target,
+                **(outcome.confirmation or {}),
+            }
+            continue
         if outcome.state == "partial":
             reason = outcome.issue or SCAN_STATE_FAILED
             issues.append(f"{SCAN_STATE_FAILED}:{outcome.host}:{reason}")
@@ -392,7 +431,10 @@ def run_action(
         if outcome.issue:
             issue += f":{outcome.issue}"
         issues.append(issue)
-    return {"snapshot": snapshot, "issues": issues}
+    result = {"snapshot": snapshot, "issues": issues}
+    if confirmation is not None:
+        result["confirmation"] = confirmation
+    return result
 
 
 class PortalAgentConnections:
@@ -410,6 +452,7 @@ class PortalAgentConnections:
         self._busy = False
         self._snapshot: dict = {}
         self._issues: list[str] = []
+        self._confirmation: dict | None = None
         self._scan_stop = threading.Event()
         self._scan_thread: threading.Thread | None = None
 
@@ -481,7 +524,7 @@ class PortalAgentConnections:
                     env[name] = homes[name]
         return env
 
-    def _work(self, action, target, env):
+    def _work(self, action, target, env, replace_confirmed, replacement_token):
         result = {"issues": ["worker_failed"]}
         transport = [] if self.http is None else [
             str(self.http.port), json.dumps(asdict(self.http.owner)), self.http.host,
@@ -501,7 +544,13 @@ class PortalAgentConnections:
                     subprocess.run(
                         [
                             sys.executable, "-m", "jiuwen_memory_entry.local.portal_agents",
-                            str(self.home.root), action, target, *transport,
+                            str(self.home.root), action, target,
+                            *(["--replace-confirmed"] if replace_confirmed else []),
+                            *(
+                                ["--replacement-token", replacement_token]
+                                if replacement_token else []
+                            ),
+                            *transport,
                         ],
                         stdin=subprocess.DEVNULL, stdout=output_file, stderr=errors, env=env,
                         check=True,
@@ -539,10 +588,11 @@ class PortalAgentConnections:
                 if "snapshot" in result:
                     self._snapshot = result["snapshot"]
                 self._issues = result["issues"]
+                self._confirmation = result.get("confirmation")
                 self._busy = False
 
     def request(self, payload, security):
-        action, target = portal_action(payload)
+        action, target, replace_confirmed, replacement_token = portal_action(payload)
         if not self.authorize(security, "read" if action == "status" else "write"):
             if action == "status":
                 return public_status()
@@ -559,10 +609,23 @@ class PortalAgentConnections:
                 ):
                     _set_auto_connect(self.home, False, {})
             else:
-                self._start(action, target, payload.get("initialize", False))
+                self._start(
+                    action, target, payload.get("initialize", False),
+                    replace_confirmed=replace_confirmed,
+                    replacement_token=replacement_token,
+                )
         return self._status()
 
-    def _start(self, action, target, initialize, *, scheduled_at=None):
+    def _start(
+        self,
+        action,
+        target,
+        initialize,
+        *,
+        scheduled_at=None,
+        replace_confirmed=False,
+        replacement_token="",
+    ):
         with self._lock:
             if self._busy:
                 raise ConflictError(message="another Agent connection operation is running")
@@ -576,9 +639,19 @@ class PortalAgentConnections:
                 elif action == "disconnect":
                     targets = [c["target"] for c in current["clients"] if c.get("verify_target")]
                 else:
-                    unverified = (c for c in current["clients"] if not c.get("verify_target"))
-                    connectable = {"available", "disconnected", "failed"}
-                    targets = [c["target"] for c in unverified if c["status"] in connectable]
+                    connectable = {"available", "disconnected", "failed", "not_connected"}
+                    targets = []
+                    for client in current["clients"]:
+                        if client.get("connect_target"):
+                            targets.append(client["connect_target"])
+                        elif client["status"] in connectable and client.get("target"):
+                            targets.append(client["target"])
+                        elif (
+                            action == "connect"
+                            and client["status"] == "not_ready"
+                            and client.get("instance_target")
+                        ):
+                            targets.append(client["instance_target"])
                 if target not in targets:
                     raise ConflictError(message="client selection changed; refresh the list")
             env = self._env()
@@ -594,9 +667,16 @@ class PortalAgentConnections:
                 _set_auto_connect(self.home, True, env)
             with self._lock:
                 self._issues = []
+                self._confirmation = None
             worker = threading.Thread(
                 target=self._work,
-                args=(action, target, env),
+                args=(
+                    action,
+                    target,
+                    env,
+                    replace_confirmed,
+                    replacement_token,
+                ),
                 name="portal-agent-connections",
                 daemon=True,
             )
@@ -618,7 +698,9 @@ class PortalAgentConnections:
 
     def _status(self):
         with self._lock:
-            snapshot, busy, issues = self._snapshot, self._busy, list(self._issues)
+            snapshot, busy = self._snapshot, self._busy
+            issues = list(self._issues)
+            confirmation = self._confirmation
             scanned_this_process = bool(snapshot)
         if self.http is None and not self.home.service_config.is_file():
             return {
@@ -629,6 +711,7 @@ class PortalAgentConnections:
                 "busy": busy,
                 "clients": client_cards(snapshot, [], scan_current=scanned_this_process),
                 "issues": issues,
+                "confirmation": confirmation,
             }
         grant = load_scan_grant(self.home)
         snapshot = max((snapshot, read_snapshot(self.home)), key=lambda s: s.get("at", 0))
@@ -636,6 +719,12 @@ class PortalAgentConnections:
             {"service_home": str(self.home.root.resolve())} if self.http is None
             else {"service_url": self.http.origin}
         )
+
+        def mcp_matches(install, ref):
+            return current_mcp_config_matches(
+                self.home, install, ref, http_url=self.http.url if self.http else "",
+            )
+
         return dict(
             availability="ready",
             **location,
@@ -645,13 +734,25 @@ class PortalAgentConnections:
             clients=client_cards(
                 snapshot, _installs(self.home), grant, scan_current=scanned_this_process,
                 local_home=self.home if self.http is None else None,
+                mcp_matches=None if busy else mcp_matches,
             ),
             issues=issues,
+            confirmation=confirmation,
         )
 
 
 if __name__ == "__main__":
-    directory, operation, selection, *transport = sys.argv[1:]
+    directory, operation, selection, *options = sys.argv[1:]
+    replace_confirmed = bool(options and options[0] == "--replace-confirmed")
+    if replace_confirmed:
+        options.pop(0)
+    replacement_token = ""
+    if options and options[0] == "--replacement-token":
+        options.pop(0)
+        if not options:
+            raise SystemExit("--replacement-token requires a value")
+        replacement_token = options.pop(0)
+    transport = options
     http = None
     if transport:
         port, owner, host = transport
@@ -661,5 +762,12 @@ if __name__ == "__main__":
     worker_home = MemoryHome(Path(directory))
     if http is None:
         worker_home = worker_home.enter_background_directory(worker=True)
-    result = run_action(worker_home, operation, selection, http)
+    result = run_action(
+        worker_home,
+        operation,
+        selection,
+        http,
+        replace_confirmed=replace_confirmed,
+        replacement_token=replacement_token,
+    )
     sys.stdout.buffer.write(json.dumps(result).encode())

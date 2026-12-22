@@ -855,6 +855,11 @@ ul.portrait-object-list li::before {
   <div class="dialog-body"><p id="agent-disconnect-copy" class="muted" data-i18n="agentDisconnectCopy">将清理这次接入写入的配置，并保留你修改过的条目。自动扫描会跳过此实例，直到你重新接入。</p></div>
   <div class="dialog-footer"><button id="agent-cancel-disconnect" class="pill-button" type="button" data-i18n="cancel">取消</button><button id="agent-confirm-disconnect" class="pill-button danger" type="button" data-i18n="agentConfirmDisconnect">确认断开</button></div>
 </dialog>
+<dialog id="agent-replace-dialog" aria-labelledby="agent-replace-title" aria-describedby="agent-replace-copy agent-replace-entries">
+  <div class="dialog-header"><h2 id="agent-replace-title"></h2><button id="close-agent-replace" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeDialog">×</button></div>
+  <div class="dialog-body"><p id="agent-replace-copy" class="muted"></p><p id="agent-replace-entries" class="agent-consent-meta"></p></div>
+  <div class="dialog-footer"><button id="agent-cancel-replace" class="pill-button" type="button" data-i18n="cancel">取消</button><button id="agent-confirm-replace" class="emphasis pill-button" type="button" data-i18n="agentConfirmReplace">替换并接入</button></div>
+</dialog>
 <dialog id="agent-import-dialog" aria-labelledby="agent-import-title">
   <div class="dialog-header"><h2 id="agent-import-title"></h2><button id="close-agent-import" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeDialog">×</button></div>
   <div class="dialog-body">
@@ -1006,9 +1011,12 @@ const messages = {
   agentCommunity: ["WorkBuddy 社区版", "WorkBuddy Community"],
   agentPending: ["待扫描", "Awaiting scan"],
   agentMissing: ["未发现", "Not found"],
+  agentNotReady: ["待就绪", "Not ready"],
+  agentClientNotInstalled: [host => `${host} 未找到可验证的安装。请确认客户端已安装后重新扫描。`, host => `${host} has no verifiable installation. Confirm the client is installed, then scan again.`],
+  agentClientNotInitialized: [host => `${host} 已安装但尚未完成初始化。请先打开一次客户端，再重新扫描。`, host => `${host} is installed but has not finished setup. Open it once, then scan again.`],
   agentAvailable: ["可接入", "Available"],
   agentConnected: ["已接入", "Connected"],
-  agentModifiedSkillKept: ["已接入 Hermes，保留了本地修改的技能。", "Connected to Hermes; your modified skill was preserved."],
+  agentNotConnectedHere: ["未接入此服务", "Not connected to this service"],
   agentUnverified: ["待验证", "Needs verification"],
   agentCheckFailed: ["接入异常", "Connection failed"],
   agentVerify: ["验证连接", "Verify connection"],
@@ -1025,6 +1033,11 @@ const messages = {
   agentDisconnectTitle: [name => `断开 ${name} 的接入？`, name => `Disconnect ${name}?`],
   agentDisconnectCopy: ["将清理这次接入写入的配置，并保留你修改过的条目。自动扫描会跳过此实例，直到你重新接入。", "Remove the settings written for this installation and keep entries you have edited. Automatic scans will skip this instance until you reconnect it."],
   agentConfirmDisconnect: ["确认断开", "Confirm disconnect"],
+  agentReplaceTitle: [name => `替换 ${name} 的现有接入？`, name => `Replace the existing ${name} connection?`],
+  agentReplaceCopy: [name => `${name} 已有 Jiuwen Memory 接入配置。确认后，${name} 将改用当前记忆服务，列表中的配置会被替换或移除。旧服务的记忆数据不受影响。`, name => `${name} already has Jiuwen Memory settings. Confirm to switch to this memory service and replace or remove the listed settings. The previous service keeps its memories.`],
+  agentReplaceEntries: [entries => `将处理：${entries}`, entries => `Will handle: ${entries}`],
+  agentReplacementRequired: ["检测到旧接入配置，请确认是否替换后继续接入。", "An existing Jiuwen Memory connection requires confirmation before it is replaced."],
+  agentConfirmReplace: ["替换并接入", "Replace and connect"],
   agentImport: ["导入历史记忆", "Import history"],
   agentImportTitle: [name => "导入 " + name + " 的历史记忆", name => "Import history from " + name],
   agentImportDestination: ["导入到当前记忆库。原客户端文件保留。", "Import into the current memory library. Source files are kept."],
@@ -1136,7 +1149,7 @@ const messages = {
   agentBridgeService: [host => `验证 ${host} 时无法启动本机记忆服务。请检查服务状态后重试。`, host => `The local memory service could not start while verifying ${host}. Check the service and try again.`],
   agentBridgeTimeout: [host => `${host} 的记忆工具未在规定时间内响应，请重试。`, host => `The memory tools for ${host} timed out. Try again.`],
   agentBridgeHandshake: [host => `${host} 的记忆工具未能完成初始化或返回读写工具。请检查接入环境后重试。`, host => `The memory tools for ${host} could not initialize or list the read and write tools. Check the client environment and try again.`],
-  agentHostConflict: [host => `${host} 的同名配置已存在或已被修改。请核对配置归属。若要切换记忆服务，请先在原服务断开接入，再到这里重试。`, host => `An entry with the same name already exists or was edited in ${host}. Check which service owns it. To switch memory services, disconnect from the original service first, then try again here.`],
+  agentHostConflict: [host => `${host} 的同名配置已存在或已被修改。请核对配置后，在此 Portal 重新发起接入。`, host => `An entry with the same name already exists or was edited in ${host}. Check the settings, then try connecting again from this Portal.`],
   agentLegacyHostConflict: [host => `${host} 的旧版记忆配置未记录服务目录，无法确认归属。请先备份配置并核对原服务记录；仅在确认旧连接已废弃且属于当前服务后，补充 JIUWEN_MEMORY_HOME 和解释器绝对路径再重新接入。请保留其他服务的连接和记忆数据。`, host => `The legacy memory entry in ${host} has no service directory, so its ownership cannot be verified. Back up the configuration and check the original service records. Only if this abandoned entry belongs to the current service, add its absolute JIUWEN_MEMORY_HOME and interpreter path, then reconnect. Keep other services' connections and memory data.`],
   agentConflict: [(host, ids) => `${host} 有多条接入记录或保留了未清理的配置（${ids}）。请核对并清理冲突记录后再接入。`, (host, ids) => `${host} has conflicting installations or retained configuration (${ids}). Review and remove the conflicting records before connecting.`],
   agentWorkerTimeout: ['操作超时。请重新扫描，查看各客户端的当前状态。', 'The operation timed out. Scan again to check each client’s current state.'],
@@ -2642,11 +2655,14 @@ async function loadSettings(message,{refreshInstances=true}={}){
 function changes(model){const result={};for(const [key,value]of drafts){if(model!==undefined&&fieldModelName(key)!==model)continue;if(!fields.some(field=>field.key===key))continue;if(key.endsWith('.llm_api_key')&&!value)continue;if(key.endsWith('.llm_base_url')&&!value.trim())continue;result[key]=value;}return result;}
 let agentState = null, agentRequest = 0, agentPoll, agentSending = false, agentFailures = 0;
 let disconnectTarget = null, disconnectRow = null, setupClient = null, agentPending = null;
+let agentReplacement = null, agentReplacementSeen = '';
 const agentVerifications = new Map();
 let agentImportSelection = null, agentImportApplying = null;
 const agentStatuses = {
   unscanned:'agentPending', missing:'agentMissing', available:'agentAvailable',
+  not_ready:'agentNotReady',
   disconnected:'agentDisconnected', connected:'agentConnected',
+  not_connected:'agentNotConnectedHere',
   unverified:'agentUnverified', failed:'agentCheckFailed',
 };
 
@@ -2654,6 +2670,8 @@ function agentFailureKey(issue) {
   return {
     host_config_conflict:'agentHostConflict', project_space_denied:'agentProjectSpaceDenied', mcp_missing:'agentMcpMissing',
     legacy_host_config:'agentLegacyHostConflict',
+    client_not_installed:'agentClientNotInstalled',
+    client_not_initialized:'agentClientNotInitialized',
     mcp_verifier_missing:'agentVerifierMissing', mcp_start_failed:'agentBridgeStart',
     mcp_service_failed:'agentBridgeService', mcp_timeout:'agentBridgeTimeout',
     mcp_handshake_failed:'agentBridgeHandshake', mcp_config_changed:'agentBridgeConfig',
@@ -2712,6 +2730,7 @@ function updateAgentNotices(initial, action) {
   const finished = agentImportRows().filter(job => !['queued', 'running'].includes(job.state));
   syncAgentNotices(importResultTimers, new Set(finished.map(job => job.job_id)), initial, renderAgentImportTasks);
   const failures = new Set(agentState.issues.filter(issue => {
+    if (issue.startsWith('host_not_ready:')) return true;
     if (!issue.startsWith('connect_failed:')) return false;
     const reason = issue.split(':')[2];
     return ['agentConnectFailed', 'agentProjectSpaceDenied'].includes(agentFailureKey(reason));
@@ -2738,6 +2757,26 @@ function agentFeedback(message, tone = 'info', fromIssues = false) {
 function agentRowKey(client) {
   // Legacy DSH variants can share one installation, but have separate rows.
   return `${client.verify_target || client.target}:${client.variant}`;
+}
+
+function showAgentReplacement(confirmation) {
+  const client = (agentState?.clients || []).find(item =>
+    item.target === confirmation.target
+    || item.connect_target === confirmation.target
+    || item.instance_target === confirmation.target)
+    || {host:confirmation.host, variant:''};
+  const name = agentDisplayName(client);
+  setText($('agent-replace-title'), msg('agentReplaceTitle', name));
+  setText($('agent-replace-copy'), msg('agentReplaceCopy', name));
+  setText($('agent-confirm-replace'), msg('agentConfirmReplace'));
+  const entries = (confirmation.items || []).map(item =>
+    `[${item.layer || 'mcp'}] ${item.action || 'replace'} ${item.name || 'jiuwen-memory'}`
+    + (item.path ? ` (${item.path})` : ''));
+  setText($('agent-replace-entries'), msg('agentReplaceEntries', entries.join('\n')));
+  agentReplacement = confirmation;
+  agentState.confirmation = confirmation;
+  showDialog('agent-replace-dialog');
+  $('agent-cancel-replace').focus();
 }
 
 function agentImportRows() {
@@ -2784,17 +2823,23 @@ function agentCard(client, busy) {
   const card = node('article', undefined, 'agent-card');
   const head = node('div', undefined, 'row');
   const connected = client.status === 'connected';
-  const available = ['available','disconnected','failed'].includes(client.status);
+  const available = ['available','disconnected','failed','not_connected'].includes(client.status);
   const rowKey = agentRowKey(client);
   const verification = agentVerifications.get(rowKey) || null;
   const checking = verification === 'checking';
   const rowBusy = busy && agentPending?.row === rowKey;
-  const tone = connected ? ' green'
+  const pendingConnectTarget = client.connect_target ||
+    (available && !client.verify_target ? client.target : null);
+  const connectTarget = connected ? null : pendingConnectTarget;
+  const connecting = busy && agentPending?.action === 'connect'
+    && (rowBusy || (pendingConnectTarget && agentPending.target === pendingConnectTarget));
+  const tone = connecting ? ' amber'
+    : connected ? ' green'
     : client.status === 'failed' ? ' red'
-    : client.status === 'unverified' ? ' amber'
+    : ['unverified','not_ready'].includes(client.status) ? ' amber'
     : client.status === 'available' ? ' blue' : '';
   head.append(sourceIcon(client.host), node('h3', name),
-    node('span', msg(agentStatuses[client.status]), 'badge' + tone));
+    node('span', msg(connecting ? 'agentConnecting' : agentStatuses[client.status]), 'badge' + tone));
   card.append(head);
   if (client.conflict) {
     card.append(node('p', msg('agentConflict', name, (client.install_ids || []).join(', ')), 'agent-issue'));
@@ -2803,6 +2848,10 @@ function agentCard(client, busy) {
         node('code', client.cleanup_command, 'agent-cleanup-command'));
     }
     return card;
+  }
+  if (client.cleanup_command) {
+    card.append(node('p', msg('agentCleanupRetry'), 'agent-note'),
+      node('code', client.cleanup_command, 'agent-cleanup-command'));
   }
   if (client.host === 'workbuddy' && (connected || client.status === 'unverified')) {
     card.append(node('p', msg('agentWorkBuddyAuthorization'), 'agent-note'));
@@ -2843,18 +2892,19 @@ function agentCard(client, busy) {
       card.append(node('p', msg('agentSharedInstall'), 'agent-note'));
     }
   }
-  if (available && client.target && !client.verify_target) {
-    const connecting = rowBusy && agentPending.action === 'connect';
+  if (connectTarget) {
     const label = connecting ? 'agentConnecting'
       : ({disconnected:'agentReconnect', failed:'agentRetryConnect'}[client.status] || 'agentConnect');
     const connect = button(msg(label),
-      () => client.host === 'workbuddy' || agentState.availability === 'uninitialized'
-        ? showAgentConsent(client, rowKey) : loadAgents('connect', client.target, false, rowKey),
+      () => agentState.availability === 'uninitialized'
+        ? showAgentConsent({...client, target:connectTarget}, rowKey)
+        : loadAgents('connect', connectTarget, false, rowKey),
       'agent-btn');
     connect.disabled = busy;
     (actions || card).append(connect);
+    if (actions && !card.contains(actions)) card.append(actions);
   }
-  let issue = !checking && client.issue ? agentFailure(name, client.issue) : null;
+  let issue = !connecting && !checking && client.issue ? agentFailure(name, client.issue) : null;
   if (!issue && verification === 'unknown') issue = msg('agentVerifyUnknown');
   if (issue || (verification === 'passed' && connected)) {
     const result = node('p', issue || msg('agentVerified'), issue ? 'agent-issue' : 'agent-verified');
@@ -2945,6 +2995,14 @@ function renderAgentIssues() {
   const issues = agentState.issues.filter(issue => connectionFailureTimers.get(issue) !== null);
   const notes = issues.map(issue => {
     if (issue.startsWith('host_not_found:')) return '';
+    if (issue === 'replacement_required') {
+      return agentState.confirmation ? '' : msg('agentReplacementRequired');
+    }
+    if (issue.startsWith('host_not_ready:')) {
+      const [, host, reason] = issue.split(':');
+      if (clients.some(c => c.host === host && c.issue === reason && reason)) return '';
+      return agentFailure(agentName({host}), reason);
+    }
     if (issue.startsWith('connect_failed:')) {
       const [, host, reason] = issue.split(':');
       if (clients.some(c => c.host === host && c.issue === reason && reason)) return '';
@@ -2963,19 +3021,25 @@ function renderAgentIssues() {
       kept_modified_skill:'agentModifiedSkillKept', worker_timeout:'agentWorkerTimeout',
       operator_homes_unavailable:'agentOperatorHomes', agent_import_busy:'agentImportBusy'}[issue] || 'agentFailed');
   }).filter(Boolean);
-  const hasError = issues.some(issue => !['kept_changes', 'kept_modified_skill'].includes(issue)
+  const hasError = issues.some(issue => ![
+    'kept_changes', 'replacement_required'
+  ].includes(issue)
     && !issue.startsWith('host_not_found:'));
   agentFeedback(joinText(notes, '\n'), hasError ? 'error' : 'info', true);
 }
 
-async function loadAgents(action = 'status', target = null, initialize = false, rowKey = null) {
+async function loadAgents(
+  action = 'status', target = null, initialize = false, rowKey = null, replacementToken = ''
+) {
   if (activeTab !== 'agents' || agentSending) return false;
   clearTimeout(agentPoll);
   const sequence = ++agentRequest;
   agentSending = action !== 'status';
   if (agentSending) {
     // Disabling the schedule does not replace the worker currently being polled.
-    if (action !== 'disable') agentPending = {action, row: rowKey};
+    if (action !== 'disable') agentPending = {action, row: rowKey, target};
+    if (agentState && action !== 'disable') agentState.issues = [];
+    if (action === 'connect') agentReplacementSeen = '';
     if (action === 'scan' || action === 'enable') agentVerifications.clear();
     else if (rowKey && action !== 'verify') agentVerifications.delete(rowKey);
     if ($('agent-consent-dialog').open) $('agent-consent-dialog').close();
@@ -2987,6 +3051,10 @@ async function loadAgents(action = 'status', target = null, initialize = false, 
     const body = {action};
     if (target) body.target = target;
     if (initialize) body.initialize = true;
+    if (replacementToken) {
+      body.replace = true;
+      body.replacement_token = replacementToken;
+    }
     const data = await request('agent_connections', body);
     if (sequence !== agentRequest || activeTab !== 'agents') return false;
     const initial = !agentState;
@@ -3012,6 +3080,13 @@ async function loadAgents(action = 'status', target = null, initialize = false, 
       agentPending = null;
     }
     renderAgents();
+    if (!data.busy && data.confirmation) {
+      const seen = JSON.stringify(data.confirmation);
+      if (agentReplacementSeen !== seen) {
+        agentReplacementSeen = seen;
+        showAgentReplacement(data.confirmation);
+      }
+    }
     if (data.busy || agentImportRows().some(job => ['queued', 'running'].includes(job.state))) {
       agentPoll = setTimeout(() => loadAgents(), 800);
     }
@@ -3616,12 +3691,33 @@ $('agent-confirm-disconnect').onclick = () => {
   $('agent-disconnect-dialog').close();
   return loadAgents('disconnect', disconnectTarget, false, disconnectRow);
 };
+for (const id of ['agent-cancel-replace', 'close-agent-replace']) {
+  $(id).onclick = () => {
+    agentReplacement = null;
+    if (agentState) agentState.confirmation = null;
+    $('agent-replace-dialog').close();
+    if (agentState) renderAgentIssues();
+  };
+}
+$('agent-confirm-replace').onclick = () => {
+  const confirmation = agentReplacement;
+  if (!confirmation) return false;
+  agentReplacement = null;
+  if (agentState) agentState.confirmation = null;
+  $('agent-replace-dialog').close();
+  return loadAgents(
+    'connect',
+    confirmation.target, false, null, confirmation.replacement_token
+  );
+};
 
 async function switchTab(name,load=true){
   clearTimeout(agentPoll);
   ++agentRequest;
   agentSending = false;
   agentPending = null;
+  agentReplacement = null;
+  if ($('agent-replace-dialog').open) $('agent-replace-dialog').close();
   agentVerifications.clear();
   if(name==='search'){await switchTab('memories');setSearchMode('semantic');$('memory-filter').focus();return;}
   const previousTab=activeTab;
@@ -3685,7 +3781,7 @@ $('close-memory-guide').onclick=()=>$('memory-guide').close();
 for(const id of ['close-memory-dialog','cancel-memory-dialog'])$(id).onclick=()=>{if(!mutationBusy)$('memory-dialog').close();};
 for(const id of ['close-forget-dialog','cancel-forget'])$(id).onclick=()=>{if(!mutationBusy)$('forget-dialog').close();};
 for(const id of ['memory-dialog','forget-dialog'])$(id).addEventListener('cancel',event=>{if(mutationBusy)event.preventDefault();});
-for(const id of ['memory-dialog','forget-dialog','sources-dialog','detail-dialog','experience-dialog','memory-guide','dreaming-change-dialog'])$(id).addEventListener('keydown',event=>{if(event.key!=='Tab')return;const controls=[...$(id).querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),summary,a[href]')].filter(el=>el.getClientRects().length);const first=controls[0],last=controls.at(-1);if(!first){event.preventDefault();return;}if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}});
+for(const id of ['memory-dialog','forget-dialog','sources-dialog','detail-dialog','experience-dialog','memory-guide','dreaming-change-dialog','agent-replace-dialog'])$(id).addEventListener('keydown',event=>{if(event.key!=='Tab')return;const controls=[...$(id).querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),summary,a[href]')].filter(el=>el.getClientRects().length);const first=controls[0],last=controls.at(-1);if(!first){event.preventDefault();return;}if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}});
 function updateMemoryCounter(){const input=$('new-memory');setText($('memory-counter'),msg('characterCount',input.value.length,input.maxLength));}
 $('new-memory').oninput=updateMemoryCounter;
 $('memory-back').onclick=()=>{editorPreview=false;prepareEditor();$('new-memory').focus();};

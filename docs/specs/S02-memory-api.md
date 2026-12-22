@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-23 |
+| 最近一次修订日期 | 2026-12-24 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -289,27 +289,36 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 | 任务记忆详情 | `/v1/task_memory_record` | `task_id`、`record_key`，Operator 跨空间时必填 `space` | 经重新授权的记忆正文、来源、入库时间；不存在或不可读的关联返回 404 |
 | HTTP 宿主取得页面链接 | `/portal/api/launch` | 使用原认证凭据，可带 `write_target`（`space`、`agent`、`session`）和 `experience_space` | `portal_url` |
 | 浏览器兑换会话 | `/portal/api/bootstrap` | `token`，可选 `embedded` | 普通独立页面建立 HttpOnly Cookie。iframe、跨进程共享页面以及绑定经验或任务空间的页面返回页签级 `session_token`。共享页面另返回 `shared: true`，只有绑定经验空间时返回 `experience_bound: true` |
-| 本机 Agent 接入 | `/v1/agent_connections` | 同源浏览器会话。`action` 可取 `status`、`scan`、`enable`、`disable`、`connect`、`disconnect` 或 `verify`。接入和断开携带卡片的 `target`，验证携带 `target: <verify_target>` | `availability`、`auto_connect`、`scanned`、`busy`、`clients` 和最近的操作结果 `issues` |
+| 本机 Agent 接入 | `/v1/agent_connections` | 同源浏览器会话。`action` 可取 `status`、`scan`、`enable`、`disable`、`connect`、`disconnect` 或 `verify`。接入提交 `target: <connect_target>`（已有安装）或卡片的 `target`（首次接入或断开后）；断开提交卡片的 `target`，验证提交 `target: <verify_target>`。确认替换时提交布尔值 `replace: true` 和该次确认结果的 `replacement_token` | `availability`、`auto_connect`、`scanned`、`busy`、`clients`、最近的操作结果 `issues`；需要替换时另返回 `confirmation` |
 
 接入接口属于 Portal。`availability` 为 `unsupported`（当前实例无法管理 Agent（如进程内 SDK））、`unbound`（本机服务会话未获管理授权）、`uninitialized`（可直接扫描）或 `ready`。本机管理会话返回服务目录 `service_home`。待初始化时还返回首次创建服务使用的 `document_root`。此时 `scan` 只产生本次发现结果，`connect` 和 `enable` 需要在用户确认目标目录后提交布尔值 `initialize: true`。本机常驻服务使用自己的数据目录。固定个人身份的 HTTP Portal 状态包含 `service_url`。支持单次扫描、逐个接入、验证和断开，也可通过 `enable`、`disable` 管理当前实例的定期扫描授权。开启时立即批量接入，此后服务运行期间约每 24 小时检查一次。HTTP 实例已经初始化，拒绝 `initialize: true`。其它会话按实例能力或授权返回支持清单。初始化发现服务配置已存在时返回 409，页面可重新读取状态。
 
 `scan` 对客户端配置只读，由获准管理 Agent 的用户主动发起，授权仅限本次操作。后端能够根据本机安装信息确定首次配置位置时，也可返回 `available`。创建客户端配置属于用户选择的单卡接入或已获授权的自动接入。
 
+已接入且本轮探测确认可用的单实例卡片带有 `connect_target`。显式 `connect` 先只读检查所选实例的记忆 MCP：没有同名项时按普通接入执行；存在其他服务、用户编辑或归属不明的项时，返回
+`issues: ["replacement_required"]` 和 `confirmation: {host, target, items, replacement_token}`，不创建安装记录、令牌或空间，也不修改宿主文件。接入替换的 `items` 每项包含 `layer`（`mcp` / `skill` / `hook`）、`path`、`name` 和 `action`（`replace` / `remove` / `transfer`），只展示可安全呈现的处理对象；不返回完整旧配置、环境变量或凭据。`replacement_token` 是本次完整计划（含会受影响的旧记录范围）的不透明摘要。调用方不得只根据布尔 `replace` 重试，必须原样提交上次结果中的两个值。
+
+确认期间服务端不持有实例锁或文件锁。收到确认后重新探测并核对目标身份和三层完整计划：实例已就绪时按正常接入执行；清单或受影响记录变化时再次返回新确认结果；目标消失或身份变化时返回 `target_changed`；解析、权限、锁定或验证错误保持原错误类型。宿主 writer 在自身文件锁内再核对所属层条目。Hermes 插件计划绑定实际文件摘要和受管凭据摘要，只在令牌中携带内部校验信息；执行前变化时拒绝按旧确认清理。确认后的执行是一个跨层事务：MCP、Skill 和 hook 全部写入并验证成功，并且包含有效条目的 `connected` 记录成功落盘后才算提交；`merge()` 返回或单层验证通过都不是提交点。提交前任一层写入、验证或最终记录保存失败，都恢复写前配置和插件原目录与字节，保留并发修改与全部旧记录。Hermes 备份覆盖这一完整区间；提交前失败仅恢复本次移走或发布的目录，目标被其他操作改变时保留当前目录和原备份并报告未完成，提交后才删除备份；备份删除失败不回滚已提交的连接。其他 MCP、用户自定义 hook、旧服务令牌和记忆不动。扫描、`enable`、后台或无人值守请求不接受替换确认。
+
+可证明的系统残留不重复询问：所选实例只有一条 `disconnected` 安装记录，且当前 MCP、受管 Skill 和 hook 与记录保存的受管内容完全一致时，显式 `connect` 清理该残留、复用安装 ID 并换发令牌；共享 Skill 中其他活动安装的合法所有者不算额外残留。Hermes 受管插件还须以实际文件摘要和受管凭据与安装记录一致证明未被修改；缺摘要或无法核验的记录不参与免确认回收，但不阻断普通接入、验证或断开。用户明确确认替换并全部验证成功后，服务端删除同宿主、同实例下被替代的全部旧断开安装记录目录，不再保留混合层记录的局部条目；其他实例和仍被当前安装使用的共享 Skill 所有者继续保留。旧记录删除失败不回滚连接；DSH 唯一定位的当前连接继续提供验证、断开与显式旧记录清理，不把同实例的断开历史当作活动冲突。没有活动连接时，DSH 断开记录（包括上次断开清理未完成）仍允许显式接入进入只读预检，按实际配置返回替换确认或复用原身份，不再在确认前直接判冲突。清理计划仅在当前连接配置完整、剩余记录均属于同一配置根和具体 profile，且实际 MCP、Skill、hook 均已不含旧条目时生成；MCP、hook 和 HTTP 地址须取自当前连接记录及其实际服务，不从浏览器请求补全。用户确认后按明确记录的 ID 删除，不改写宿主配置、不换令牌、不保存上次确认。再次删除失败保留当前连接和新的清理入口。后续断开留下完全匹配的残留时不会因旧断开历史重复询问。未确认的多条断开记录、内容变化、额外受管项或无法核对原记录时回到 `replacement_required`；没有实际残留的断开记录仍按普通重连处理。
+
 `verify` 先重新探测宿主，并在验证成功、握手失败或宿主未发现时返回本次发现快照，供当前 Portal 进程同步刷新卡片状态。验证未发现对应实例时返回 `host_not_found:<install_id>`，保留接入记录与配置；用户可主动断开接入。不需要先单独执行扫描，也不因此开启定期扫描授权。
 
-每张卡有 `host`、`variant`、`status`、`found`、`hooks` 与服务端解析的 `target`。同名实例可带 `label` 区分。已接入且开启钩子的 Codex 还返回 `capture`。状态为 `unscanned`、`missing`、`available`、`unverified`、`connected`、`failed` 或 `disconnected`。`available` 表示已发现可配置的客户端。`connected` 表示上次接入或验证已完成握手并列出记忆读写工具，且本次服务进程内的扫描仍发现对应宿主实例；扫描完成后，安装记录未出现在发现快照中时显示 `unverified`。重启服务后，磁盘上的发现快照仅作历史展示，既有安装在本进程完成新扫描前显示 `unverified`。`unverified` 也表示既有安装尚无验证记录。`failed` 卡片的 `issue` 说明失败原因。有 `verify_target` 的记录支持原位验证，共享安装可共用此值，单独断开的 `target` 仍为空。首次接入检查失败时，可使用扫描目标重试接入。扫描、接入和验证可以返回 `busy: true`，页面随后通过 `status` 读取结果。接入和验证核对客户端当前配置目录。断开核对安装记录并清理该记录指向的原目录。目标已失效时返回 `target_changed`。单次扫描、接入和验证均不授予定期扫描权限。
+每张卡有 `host`、`variant`、`status`、`found`、`hooks` 与服务端解析的 `target`。同名实例可带 `label` 区分。已接入且开启钩子的 Codex 还返回 `capture`。状态为 `unscanned`、`missing`、`available`、`unverified`、`connected`、`failed`、`disconnected` 或 `not_ready`。`available` 表示已发现可配置的客户端。`not_ready` 表示本轮找到了可识别的配置或安装证据，但尚不满足接入条件；卡片没有操作 `target`，`issue` 说明缺少安装证据或客户端尚未完成初始化。它另带基于完整实例身份（DSH 含配置根和 profile）的服务端不透明 `instance_target`，只用于校验旧页面的 `connect` 请求和重新探测，不授予接入或替换权限。`connected` 表示上次接入或验证已完成握手并列出记忆读写工具，且本次服务进程内的扫描仍发现对应宿主实例；扫描完成后，安装证据缺失时显示 `unverified`。重启服务后，磁盘上的发现快照仅作历史展示，既有安装在本进程完成新扫描前显示 `unverified`。`unverified` 也表示既有安装尚无验证记录。`failed` 卡片的 `issue` 说明失败原因。有 `verify_target` 的记录支持原位验证，共享安装可共用此值，单独断开的 `target` 仍为空。首次接入检查失败时，可使用扫描目标重试接入。扫描、接入和验证可以返回 `busy: true`，页面随后通过 `status` 读取结果。接入和验证核对客户端当前配置目录。入口对 `connect` 接受当前可操作目标或同一实例的 `not_ready.instance_target`；`verify`、`disconnect`、未知目标和另一实例继续拒绝为 `client selection changed`。用户选择的目标仍是同一实例但尚未就绪时，工作进程重新探测后返回 `host_not_ready:<host>:<reason>` 并刷新卡片，不启动接入；只有目标标识不在本轮探测中或身份变化才返回 `target_changed`。断开核对安装记录并清理该记录指向的原目录。单次扫描、接入和验证均不授予定期扫描权限。
+
+此外，空闲状态下的 `status` 对本进程已发现、此前已验证的单实例只读核对 MCP 配置。配置不再匹配当前服务时返回状态 `not_connected`，`target` 和 `connect_target` 均为当前实例的探测标识，不返回 `verify_target`；不改变安装记录、凭据或历史导入资格。用户可直接从目标 Portal 发起接入，若有待替换配置则沿用 `replacement_required` 确认流程，不要求源服务仍在线或先断开。切回时可复用目标服务中仍有效的安装身份；这一状态核对不执行 MCP 握手。
 
 DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web UI。接入归属以规范化配置根和具体 profile 为单位；不同配置根的同名 profile 是不同实例，各有一张卡片。同一配置根下分别接入的两个客户端使用各自的安装，验证和断开使用各自的标识。只接入 Web UI 时可直接导入同根官方会话。旧 `profile=default` 共享记录不再作为具体 profile 的有效归属：仍占用 profile 的活动记录按冲突卡处理，用户须使用现有断开命令清理旧 ID 后分别接入；无残留且已断开的旧记录不占用 profile，也不参与重新接入。
 
-同一 DSH 实例存在活动的旧共享记录、多条 `connected`/`installing` 记录、断开记录仍保留安装条目，或存在多条可复用断开记录时，服务端在当前管理会话已获准读取该实例状态的前提下合并为一张冲突卡并返回 `conflict: true`、`install_ids`，状态为 `failed`，`issue` 为 `host_config_conflict`。此时 `target` 必须为 `null`，不得返回 `verify_target` 或 `import_target`；`install_ids` 只列出该实例的相关安装标识，不含令牌或其他凭据。客户端必须在 `conflict: true` 时隐藏接入、验证、断开和导入操作，提示用户先核对并清理冲突记录；不得从这些标识中自行选择一条继续操作。
+同一 DSH 实例存在活动的旧共享记录、多条 `connected`/`installing` 记录，或活动安装与跨 profile 的保留条目并存时，服务端在当前管理会话已获准读取该实例状态的前提下合并为一张冲突卡并返回 `conflict: true`、`install_ids`，状态为 `failed`，`issue` 为 `host_config_conflict`。此时 `target` 必须为 `null`，不得返回 `verify_target` 或 `import_target`；`install_ids` 只列出该实例的相关安装标识，不含令牌或其他凭据。客户端必须在 `conflict: true` 时隐藏接入、验证、断开和导入操作，提示用户先核对并清理冲突记录；不得从这些标识中自行选择一条继续操作。只有断开历史而没有活动安装时不伪造冲突卡：单条和多条断开记录都可重连，以最新一条记录作为本次接入身份；当前补丁与唯一记录逐项一致时直接复用，其余同名配置均先返回 `replacement_required`，用户确认后替换。唯一活动连接旁存在同实例的断开记录时仍显示该连接的验证和断开操作，不提供 Portal 旧记录清理入口；旧记录由本机交互式 `jiuwen-memory cleanup <install-id>` 核验清理。
 
-断开已撤销连接但清理未完成时，`issues` 返回 `cleanup_incomplete`。仅当本机服务的 DSH 冲突卡片唯一对应一条已断开且清理未完成的安装时，卡片附带 `cleanup_command`，供操作者在本机终端重试。命令包含原安装 ID 和服务目录，浏览器只展示文本。HTTP 实例及多条冲突记录不返回该字段。
+断开已撤销连接但清理未完成时，`issues` 返回 `cleanup_incomplete`。本机服务对唯一对应的断开安装记录提供清理命令文本；清理未完成的 DSH 断开历史本身仍给出显式重连入口，进入预检后再确认实际残留或旧记录退役。HTTP 实例及多条冲突记录不凭空生成可执行的清理目标。
 
-再次对已连接的具体 profile DSH 实例执行 `connect` 时复用原安装记录和令牌，并重新执行幂等配置验证与缺失修复；不创建第二条安装，也不轮换已有令牌。活动旧共享记录不执行修复或迁移，返回 `connect_failed:dsh:host_config_conflict`，由用户显式断开后重新接入具体 profile。托管条目被用户修改或归属不明时返回 `connect_failed:dsh:host_config_conflict` 并保留原文件。表单或 CLI 显式传入不同接入参数时不把 `connect` 当作策略修改入口，返回未应用原因并保持现有连接不变。
+再次对已连接的具体 profile DSH 实例执行 `connect` 时复用原安装记录和令牌，并重新执行幂等配置验证与缺失修复；不创建第二条安装，也不轮换已有令牌。活动旧共享记录不执行修复或迁移，返回 `connect_failed:dsh:host_config_conflict`，由用户显式断开后重新接入具体 profile。托管条目被用户修改或归属不明时，普通后台路径返回 `connect_failed:dsh:host_config_conflict` 并保留原文件；管理 Portal 和交互 CLI 的显式接入先返回 `replacement_required`，确认后只替换已展示的当前 profile 项。表单或 CLI 显式传入不同接入参数时不把 `connect` 当作策略修改入口，返回未应用原因并保持现有连接不变。
 
-卡片上的 `import_target` 是供任务关联和历史导入使用的来源键，不依赖接入状态；`history_importable` 表示最近扫描是否同时发现历史根与可导入类型，页面只在它为真时显示导入入口。来源键由宿主与规范化后的探测实例字段生成；WorkBuddy 项目作用域安装复用同 edition 的用户级历史来源。请求 `options` 时使用该键；预览、确认和状态查询继续使用它。来源未接入或已断开时仍可预览和导入。每次请求重新探测来源，路径或可选范围变化时返回 409，调用方重新获取选项和预览。
+卡片上的 `import_target` 是供任务关联和历史导入使用的来源键，不依赖接入状态。`history_importable` 只在完整扫描结果中存在恰好一条状态为 `found`、带历史根与可导入类型的来源具有该归一化键时为真；判定发生在卡片去重之前，与 `import_sources()` 共用同一资格与唯一性规则。只有 `suspected`、`not_ready` 或重复合格结果都不显示导入入口，后端同样拒绝；DSH 同配置根的 `not_ready` profile 可复用另一个唯一 `found` profile 解析出的共享来源。来源键由宿主与规范化后的探测实例字段生成；WorkBuddy 项目作用域安装复用同 edition 的用户级历史来源。请求 `options` 时使用该键；预览、确认和状态查询继续使用它。来源未接入或已断开时仍可预览和导入。每次请求重新探测来源，路径或可选范围变化时返回 409，调用方重新获取选项和预览。
 
-接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。同名宿主配置已被占用或编辑时返回 `connect_failed:<host>:host_config_conflict`。
+接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。后台或普通写入路径遇到同名宿主配置已被占用或编辑时返回 `connect_failed:<host>:host_config_conflict`；用户主动发起的 `connect` 需要先取得替换确认时返回 `replacement_required` 与 `confirmation`，不能同时报成普通失败或修改配置。
 
 本机 Codex、DSH、Hermes 的标准旧版 MCP 配置若只记录 `JIUWEN_MEMORY_INSTALL` 而没有服务目录，
 且不满足当前安装的精确归属检查，返回 `connect_failed:<host>:legacy_host_config`，卡片的 `issue`
@@ -318,9 +327,7 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 确认原连接已废弃且属于当前服务后，用户可在宿主配置中补充真实 `JIUWEN_MEMORY_HOME` 与解释器
 绝对路径，再重新接入。不能以当前目录查不到旧 ID 作为跨服务认领依据。
 
-`issues` 同时可返回信息码 `kept_modified_skill`。它只出现在获准管理的用户主动对单个 Hermes 实例执行 `connect` 时：MCP 已重新配置并验证，而本工具管理的技能因内容摘要变化被保留。该码表示连接已经完成、技能内容和归属未升级，不是连接失败；调用方不得把它显示为错误。
-
-Codex、DSH 和 Hermes 的同名标准 Local MCP 配置若指向当前服务目录，且引用的旧安装目录已不存在，重新接入可将其替换为本次安装的桥接配置；WorkBuddy 合并写入新条目时同步清理同一配置文件中服务名与完整安装 ID 哈希匹配、指向当前 Local 服务目录且旧安装目录已不存在的标准旧条目，其余条目继续保留。仅认可生成的宿主安装 ID、标准启动参数和环境字段。DSH 按具体 profile 检查唯一同名项，插件 ID 必须与配置中的完整安装 ID 对应，开启 hook 时仅对已确认失效的本机记录移交重叠 profile 归属。其他服务目录、仍有安装目录及自定义配置继续报冲突或保持原状。恢复不扩大断开或回滚的归属范围。恢复共享 Skill 时，仅将本次确认失效的旧安装归属替换为当前安装。原有内容摘要校验、
+Codex、DSH、Hermes 和 WorkBuddy 的普通重连可自动恢复指向当前服务目录、旧安装目录已不存在且形态完全标准的历史 Local MCP 配置。仅认可生成的宿主安装 ID、标准启动参数和环境字段；其他服务目录、仍有安装目录及自定义配置继续报冲突。需要替换归属不明、被用户修改或属于其他服务的同名项时，管理 Portal 和交互 CLI 先返回 `replacement_required`，确认后只替换本次展示的配置。恢复不扩大断开或回滚的归属范围。恢复共享 Skill 时，仅将本次确认失效的旧安装归属替换为当前安装；原有内容摘要校验、
 其他安装归属与每层失败恢复保持有效，避免断开最后一个有效安装后仍因失效归属保留 Skill。
 
 #### 任务记忆

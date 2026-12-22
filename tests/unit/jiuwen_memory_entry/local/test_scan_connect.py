@@ -482,7 +482,7 @@ def test_overlapping_dsh_records_are_reported_without_connecting(home, connect, 
     assert connect.calls == []
 
 
-def test_dsh_disconnect_retained_entry_cannot_be_reconnected(home, connect, tmp_path):
+def test_dsh_disconnect_retained_record_can_be_reconnected(home, connect, tmp_path):
     instance = {"config_root": str(tmp_path / "dsh"), "profile": "desktop"}
     (home.installs_dir / "dsh-record").mkdir(parents=True)
     install_module._write_record(
@@ -503,8 +503,183 @@ def test_dsh_disconnect_retained_entry_cannot_be_reconnected(home, connect, tmp_
         home, _report(_found("dsh", instance)).results, selected=True
     )
 
-    assert outcome.state == "conflict"
+    assert outcome.state == "complete"
+    assert connect.calls[0][1]["reconnect_id"] == "dsh-record"
+
+
+def test_scan_replacement_confirmation_is_scoped_to_each_instance(
+    home, connect, monkeypatch, tmp_path
+):
+    from jiuwen_memory_entry.local.hosts import ReplacementItem
+
+    entries = (
+        ReplacementItem(
+            "mcp",
+            str(tmp_path / "config.toml"),
+            "jiuwen-memory",
+            {"url": "http://old"},
+        ),
+    )
+    checked = install_module.ReplacementCheck(entries, token="a" * 64)
+    monkeypatch.setattr(install_module, "replacement_check", lambda *a, **k: checked)
+    results = [
+        _found("codex", {"config_root": str(tmp_path / "one")}),
+        _found("codex", {"config_root": str(tmp_path / "two")}),
+    ]
+    decisions = iter((False, True))
+
+    outcomes = connect_results(
+        home,
+        results,
+        check_replacements=True,
+        replace_confirm=lambda _checked: next(decisions),
+    )
+
+    assert [outcome.state for outcome in outcomes] == ["skipped", "complete"]
+    ((_host, options),) = connect.calls
+    assert options["replacements"] == entries
+
+
+def test_unconfirmed_replacement_stops_before_connect(home, connect, monkeypatch, tmp_path):
+    from jiuwen_memory_entry.local.hosts import ReplacementItem
+
+    entries = (
+        ReplacementItem(
+            "mcp",
+            str(tmp_path / "config.toml"),
+            "jiuwen-memory",
+            {"url": "http://old"},
+        ),
+    )
+    checked = install_module.ReplacementCheck(entries, token="b" * 64)
+    monkeypatch.setattr(install_module, "replacement_check", lambda *a, **k: checked)
+
+    (outcome,) = connect_results(
+        home,
+        [_found("codex", {"config_root": str(tmp_path / "only")})],
+        check_replacements=True,
+    )
+
+    assert outcome.state == "needs_confirmation"
+    assert outcome.confirmation == {
+        "items": [{
+            "layer": "mcp",
+            "path": str(tmp_path / "config.toml"),
+            "name": "jiuwen-memory",
+            "action": "replace",
+        }],
+        "replacement_token": "b" * 64,
+    }
     assert connect.calls == []
+
+
+def test_multiple_disconnected_records_use_the_same_confirmation_flow(
+    home, connect, monkeypatch, tmp_path
+):
+    root = tmp_path / "codex"
+    root.mkdir()
+    config = root / "config.toml"
+    config.write_text(
+        '[mcp_servers.jiuwen-memory]\nurl = "http://old.example/mcp"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(root))
+    instance = {"config_root": str(root.resolve())}
+    for install_id, created_at in (("codex-old", 1.0), ("codex-current", 2.0)):
+        install_module._write_record(
+            home,
+            Installation(
+                install_id,
+                "codex",
+                install_id,
+                Scope(org="local", agent="codex"),
+                "default",
+                state=STATE_DISCONNECTED,
+                instance=InstanceRef("codex", **instance),
+                created_at=created_at,
+            ),
+        )
+    result = _found("codex", instance)
+
+    (first,) = connect_results(
+        home, [result], selected=True, check_replacements=True
+    )
+
+    assert first.state == "needs_confirmation"
+    assert first.issue == "replacement_required"
+    assert connect.calls == []
+
+    (confirmed,) = connect_results(
+        home,
+        [result],
+        selected=True,
+        check_replacements=True,
+        replace_confirmed=True,
+        replacement_token=first.confirmation["replacement_token"],
+    )
+
+    assert confirmed.state == "complete"
+    assert connect.calls[0][1]["reconnect_id"] == "codex-current"
+    assert [
+        item.name for item in connect.calls[0][1]["replacements"]
+    ] == ["jiuwen-memory"]
+
+
+def test_current_connected_config_wins_over_old_disconnected_records(
+    home, connect, monkeypatch, tmp_path
+):
+    root = tmp_path / "codex"
+    root.mkdir()
+    config = root / "config.toml"
+    config.write_text(
+        '[mcp_servers.jiuwen-memory]\nurl = "http://current.example/mcp"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(root))
+    instance = {"config_root": str(root.resolve())}
+    install_module._write_record(
+        home,
+        Installation(
+            "codex-current",
+            "codex",
+            "codex-current",
+            Scope(org="local", agent="codex"),
+            "default",
+            state=STATE_CONNECTED,
+            instance=InstanceRef("codex", **instance),
+            entries=[{
+                "path": str(config),
+                "section": "mcp_servers.jiuwen-memory",
+                "layer": "mcp",
+                "value": {
+                    "install_id": "codex-current",
+                    "entry": {"url": "http://current.example/mcp"},
+                },
+            }],
+        ),
+    )
+    install_module._write_record(
+        home,
+        Installation(
+            "codex-old",
+            "codex",
+            "codex-old",
+            Scope(org="local", agent="codex"),
+            "default",
+            state=STATE_DISCONNECTED,
+            instance=InstanceRef("codex", **instance),
+        ),
+    )
+
+    (outcome,) = connect_results(
+        home,
+        [_found("codex", instance)],
+        selected=True,
+        check_replacements=True,
+    )
+
+    assert outcome.state == "complete"
+    assert "replacements" not in connect.calls[0][1]
 
 
 def test_selected_dsh_reconnect_clears_dismissed_after_success(home, monkeypatch, tmp_path):
@@ -1131,36 +1306,6 @@ def test_connect_results_requires_the_scan_grant(tmp_path, monkeypatch):
     assert outcome.state == "skipped" and outcome.message == "scan is not allowed"
     assert fake.calls == [], "connecting needs the scan grant, not only a list of instances"
     assert load_scan_grant(memory) == ScanGrant(), "refusing writes nothing"
-
-
-def test_explicit_hermes_reconnects_preserve_modified_skill(home, monkeypatch):
-    calls = []
-
-    def connect(_home, host, **options):
-        calls.append((host, options))
-        return install_module.ConnectResult(
-            "hermes-0123456789abcdef",
-            "complete",
-            preserved_modified_skill="preserve_modified_skill" in options,
-        )
-
-    monkeypatch.setattr(install_module, "connect", connect)
-    hermes = _found("hermes", {"config_root": "/home/me/.hermes", "profile": "work"})
-
-    selected, = connect_results(home, [hermes], selected=True)
-    background, = connect_results(
-        home,
-        [_found("hermes", {"config_root": "/home/me/.hermes", "profile": "other"})],
-        background=True,
-    )
-    explicit, = connect_results(home, [hermes], allow_excluded=True)
-
-    assert selected.preserved_modified_skill
-    assert calls[0][1]["preserve_modified_skill"] is True
-    assert not background.preserved_modified_skill
-    assert "preserve_modified_skill" not in calls[1][1]
-    assert explicit.preserved_modified_skill
-    assert calls[2][1]["preserve_modified_skill"] is True
 
 
 def test_revoked_grant_connects_nothing(tmp_path, home, monkeypatch):

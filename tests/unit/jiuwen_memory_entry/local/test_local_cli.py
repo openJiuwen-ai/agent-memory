@@ -146,6 +146,76 @@ def test_connect_confirm_allows_non_interactive_capture_off(monkeypatch):
     assert forced("anything") is True
 
 
+def test_replacement_confirmation_requires_an_explicit_terminal_yes(monkeypatch):
+    checked = SimpleNamespace(items=[
+        SimpleNamespace(
+            layer="mcp", action="replace", name="jiuwen-memory", path="/tmp/config.toml"
+        ),
+    ])
+    args = SimpleNamespace(yes=False)
+    _terminal(monkeypatch, ["yes"])
+    assert cli._confirm_replacement(args, checked) is True
+    _terminal(monkeypatch, ["n"])
+    assert cli._confirm_replacement(args, checked) is False
+
+    _terminal(monkeypatch, [])
+    assert cli._confirm_replacement(SimpleNamespace(yes=True), checked) is False
+    _no_terminal(monkeypatch)
+    assert cli._confirm_replacement(args, checked) is False
+
+
+@pytest.mark.parametrize("known_residual", [False, True])
+def test_direct_connect_only_replaces_after_confirmation(
+    tmp_path, monkeypatch, known_residual
+):
+    from jiuwen_memory_entry.local.hosts import ReplacementItem
+
+    home = _initialized(tmp_path)
+    entry = ReplacementItem(
+        "mcp", "/tmp/config.toml", "jiuwen-memory", {"url": "http://old"}
+    )
+    checked = install_module.ReplacementCheck((entry,), known_residual=known_residual)
+    calls = []
+    monkeypatch.setattr(install_module, "replacement_check", lambda *a, **k: checked)
+    monkeypatch.setattr(cli, "_confirm_replacement", lambda *_: not known_residual)
+
+    def connect(_home, _host, **options):
+        calls.append(options)
+        return install_module.ConnectResult("codex-1", "complete")
+
+    monkeypatch.setattr(cli, "connect", connect)
+    args = argparse.Namespace(
+        host="codex", home=str(home.root), capture=None, project=None, org=None, hooks=None,
+        profile="", edition="", scope="", project_root="", yes=False,
+    )
+
+    assert cli._run_connect(args) == 0
+    assert calls[0]["replacements"] == (entry,)
+
+
+def test_direct_connect_does_not_replace_when_confirmation_is_declined(
+    tmp_path, monkeypatch
+):
+    from jiuwen_memory_entry.local.hosts import ReplacementItem
+
+    home = _initialized(tmp_path)
+    entry = ReplacementItem(
+        "mcp", "/tmp/config.toml", "jiuwen-memory", {"url": "http://old"}
+    )
+    checked = install_module.ReplacementCheck((entry,))
+    monkeypatch.setattr(install_module, "replacement_check", lambda *a, **k: checked)
+    monkeypatch.setattr(cli, "_confirm_replacement", lambda *_: False)
+    monkeypatch.setattr(
+        cli, "connect", lambda *a, **k: pytest.fail("replacement was not confirmed")
+    )
+    args = argparse.Namespace(
+        host="codex", home=str(home.root), capture=None, project=None, org=None, hooks=None,
+        profile="", edition="", scope="", project_root="", yes=False,
+    )
+
+    assert cli._run_connect(args) == 1
+
+
 def test_connect_success_clears_only_the_requested_profile_dismissal(tmp_path, monkeypatch):
     home = _initialized(tmp_path)
     root = tmp_path / "hermes"
@@ -210,6 +280,7 @@ def test_connect_partial_reports_the_scan_state_failure(tmp_path, monkeypatch, c
 
 def test_connect_does_not_preflight_ambiguous_live_records(tmp_path, monkeypatch):
     home = _initialized(tmp_path)
+    monkeypatch.setattr(install_module, "replacement_check", lambda *a, **k: None)
     instance = InstanceRef("hermes", config_root=str(tmp_path / "hermes"))
     for install_id, created_at in (("hermes-old", 1.0), ("hermes-new", 2.0)):
         install_module._write_record(
@@ -253,6 +324,7 @@ def test_connect_does_not_preflight_ambiguous_live_records(tmp_path, monkeypatch
 
 def test_connect_dsh_expands_default_to_each_concrete_profile(tmp_path, monkeypatch):
     home = _initialized(tmp_path)
+    _fake_host_homes(monkeypatch, tmp_path)
     seen = []
     monkeypatch.setattr(
         "jiuwen_memory_entry.local.hosts.dsh.profile_names", lambda: ("desktop", "web")
@@ -794,9 +866,13 @@ def test_scan_yes_connects_candidates_without_a_terminal(tmp_path, monkeypatch):
 
     assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 0
 
-    assert connects == [((home, [result]), {"confirm": cli._auto_confirm, "background": False})], (
-        "without a terminal every candidate takes the default answer"
-    )
+    ((args, kwargs),) = connects
+    assert args == (home, [result])
+    assert kwargs == {
+        "confirm": cli._auto_confirm,
+        "background": False,
+        "check_replacements": True,
+    }, "without a terminal every candidate takes the default answer"
 
 
 def test_scan_without_terminal_and_auto_connect_off_dismisses_nothing(
@@ -830,7 +906,14 @@ def test_scan_with_auto_connect_off_connects_only_what_is_confirmed(tmp_path, mo
     assert prompts == [f"connect codex config_root={tmp_path / 'codex'}? [y/N] "], (
         "with auto-connect off, no is the default but a yes still connects"
     )
-    assert connects == [((home, [result]), {"confirm": cli._auto_confirm, "background": False})]
+    ((args, kwargs),) = connects
+    assert args == (home, [result])
+    assert callable(kwargs.pop("replace_confirm"))
+    assert kwargs == {
+        "confirm": cli._auto_confirm,
+        "background": False,
+        "check_replacements": True,
+    }
 
 
 def test_scan_declined_instance_is_only_skipped_for_this_run(tmp_path, monkeypatch, capsys):
@@ -959,12 +1042,14 @@ def test_scan_explicitly_reconnects_excluded_instance(tmp_path, monkeypatch, cap
 
     label = f"codex config_root={tmp_path / 'codex'}"
     assert prompts == [f"connect {label}? [y/N] "]
-    assert connects == [
-        (
-            (home, [result]),
-            {"confirm": cli._auto_confirm, "allow_excluded": True},
-        )
-    ]
+    ((args, kwargs),) = connects
+    assert args == (home, [result])
+    assert callable(kwargs.pop("replace_confirm"))
+    assert kwargs == {
+        "confirm": cli._auto_confirm,
+        "allow_excluded": True,
+        "check_replacements": True,
+    }
     assert "  connection: ignored" in capsys.readouterr().out
 
 
@@ -989,12 +1074,14 @@ def test_scan_prompts_to_retry_failed_restricted_instance(
 
     label = f"codex config_root={tmp_path / 'codex'}"
     assert prompts == [f"connect {label}? [y/N] "]
-    assert connects == [
-        (
-            (home, [result]),
-            {"confirm": cli._auto_confirm, "allow_excluded": True},
-        )
-    ]
+    ((args, kwargs),) = connects
+    assert args == (home, [result])
+    assert callable(kwargs.pop("replace_confirm"))
+    assert kwargs == {
+        "confirm": cli._auto_confirm,
+        "allow_excluded": True,
+        "check_replacements": True,
+    }
     output = capsys.readouterr().out
     assert "  connection: ignored" in output
     assert "  install_status: failed" in output
