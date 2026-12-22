@@ -42,6 +42,17 @@ class ManagedConfiguration:
         result = self._service.save(expected_version, changes, restore=restore)
         return {"version": result.snapshot.version, "applied": result.applied}
 
+    def test_model(
+        self,
+        model: str,
+        changes: Mapping[str, Any],
+        *,
+        security: RequestSecurityContext,
+        restore: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        self._check(security, "write")
+        return self._service.test_model(model, changes, restore=restore)
+
     def update_defaults(
         self, changes: Mapping[str, Any], *, security: RequestSecurityContext, persist=None,
     ) -> dict[str, Any]:

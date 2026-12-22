@@ -33,7 +33,7 @@ def test_document_is_openapi_3_1_with_info() -> None:
 
 def test_every_public_method_has_post_path() -> None:
     doc = _document()
-    verbs = set(MemoryAPI.__abstractmethods__) | {"read_config", "save_config"}
+    verbs = set(MemoryAPI.__abstractmethods__) | {"read_config", "save_config", "test_config"}
     for verb in verbs:
         path = doc["paths"].get(f"/v1/{verb}")
         assert path is not None, f"缺少 /v1/{verb}"
@@ -139,6 +139,18 @@ def test_http_only_parameters_and_retry_publication() -> None:
     update, retry = save["content"]["application/json"]["schema"]["oneOf"]
     assert update["required"] == ["version"]
     assert retry["properties"]["retry"] == {"const": True}
+
+
+def test_test_config_request_schema() -> None:
+    schema = _document()["paths"]["/v1/test_config"]["post"]["requestBody"][
+        "content"
+    ]["application/json"]["schema"]
+    assert schema["required"] == ["model"]
+    assert set(schema["properties"]) == {"model", "changes", "restore"}
+    assert schema["properties"]["changes"] == {"type": "object"}
+    assert schema["properties"]["restore"] == {
+        "type": "array", "items": {"type": "string"},
+    }
 
 
 @pytest.mark.parametrize("profile", ["local", "online", "postgres"])

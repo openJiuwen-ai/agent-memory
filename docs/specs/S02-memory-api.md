@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-22 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -230,7 +230,7 @@ agents 在 Python 接口中是一组 `(id, label)` 元组，HTTP 返回对应的
 
 `assemble_managed_runtime` 和 `assemble_managed_server_runtime` 接受可信宿主提供的
 配置存储、可管理的具名 LLM、地址策略及授权回调，在同一次装配中返回 configuration。
-`ManagedConfiguration.read`、save、retry_publication 每次调用都要求授权回调明确放行；
+`ManagedConfiguration.read`、save、test_model、retry_publication 每次调用都要求授权回调明确放行；
 宿主负责校验可信身份、实例权限及审计。保存返回持久版本和 applied，不返回密钥。
 此能力不改变通用 admin_set 的行为。
 
@@ -252,7 +252,7 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 
 ## HTTP 托管配置接口
 
-两个接口使用与现有 HTTP API 相同的认证方式，也接受 Portal 浏览器会话。
+这组接口使用与现有 HTTP API 相同的认证方式，也接受 Portal 浏览器会话。
 当前实例的 `ManagedConfiguration` 决定调用方是否有权读写，以及哪些配置项可以管理。
 `fields` 列出当前开放的配置项；`changes` 和 `restore` 使用其中的完整配置键。
 当前可写项来自已装配的 LLM 字段。响应禁止缓存。
@@ -261,6 +261,7 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 |---|---|---|
 | `POST /v1/read_config` | 空对象 `{}` | 未装配配置管理时返回 `available: false`。可用时返回 `available: true` 及 `version`、`applied_version`、`apply_state`、`fields`、`instance` |
 | `POST /v1/save_config` | 保存并应用时传 `version`、`changes` 和可选的 `restore`。应用失败后可单独发送 `{"retry": true}` 重试应用最新已保存版本 | `version`、`applied` |
+| `POST /v1/test_config` | 传 `model`、可选的 `changes` 和 `restore`，基于当前草稿测试模型连接；不保存、不应用、不改变版本 | `{"ok": true}` 或 `{"ok": false}`；探活失败不返回上游异常正文或凭据 |
 
 ## Portal 页面操作与接口对应
 
@@ -279,7 +280,7 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 | 新增记忆 | `/v1/add` | `content`、`scope`（只允许选填 `agent`）、可选 `system_metadata.project` | 新增的 `MemoryUnit` 数组 |
 | 纠正记忆 | `/v1/update` | `scope`、`unit_id`、`patch.content` | 新版 `MemoryUnit`，通过 `supersedes` 指向旧版 |
 | 遗忘记忆 | `/v1/delete` | `selector.scope`、只含一个 ID 的 `selector.unit_ids`、`selector.mode: "forget"` | 已遗忘的 ID 数组 |
-| 配置 | `/v1/read_config`、`/v1/save_config` | 见 HTTP 托管配置接口。跨进程共享页面为指定实例的请求附加 `instance_id` | 同上。跨进程共享页面用空请求体调用 `read_config` 时返回 `instances`、`default_instance_id` |
+| 配置 | `/v1/read_config`、`/v1/save_config`、`/v1/test_config` | 见 HTTP 托管配置接口。跨进程共享页面为指定实例的请求附加 `instance_id` | 同上。跨进程共享页面用空请求体调用 `read_config` 时返回 `instances`、`default_instance_id` |
 | 经验列表 | `/v1/experience_list` | 可选 `query`、`category`、`source`、`agent`、`project`、`lifecycle`、`offset`、`limit` | `available`、`items`、`count` 及筛选选项 |
 | 经验详情 | `/v1/experience_get` | `unit_id` | 有效经验、反馈、可读的来源与关联技能 |
 | 个人评价 | `/v1/experience_rate` | `unit_id`、`choice`（`helpful`、`neutral`、`harmful`、`clear`） | 任务反馈汇总及当前用户的评价 |
@@ -504,7 +505,7 @@ ID 被占用时，SDK 记忆实例仍可启动，`portal_status["reason"]` 报�
 `X-Memory-Portal-Session` 请求头。
 从普通 SDK 实例打开的页面，记忆请求优先交给该实例。该实例退出后，连接失败或在执行业务前
 拒绝会话身份的备选实例可以跳过。已经发送且结果未知的请求不得重放。`read_config({})`
-校验在线实例的当前身份，返回可访问的实例列表和默认选中项。读取具体配置、保存和重试
+校验在线实例的当前身份，返回可访问的实例列表和默认选中项。读取具体配置、测试连接、保存和重试
 明确指定 `instance_id`，未运行或身份不匹配返回 404，
 选中实例仍执行配置权限校验。页面服务意外退出后，下次 `open_portal()` 恢复监听和在线
 实例列表并取得新链接。复用 iframe 时应传入完整的新链接，含用于触发页面加载的查询参数

@@ -23,10 +23,10 @@ RoutingDomainStore 的文档读取保留授权的 `collective_path`、团队坐�
 | `encryption.py` | PR1-1 的 AtRestLocation / EncryptionPolicy / deployment_bindings / EncryptionBoundConfigSource：严格装配期开关、消费插件自注册的 at_rest_locations 核查部署声明及受保护位置变更拒绝 |
 | `config_source.py` | `ConfigSource` ABC + `ConfigSourceProducer` |
 | `auto_overlay.py` | `open_config_overlay` 是 HTTP 和 SDK 共用的定位规则，优先使用文档根，其次使用启动器实际加载的配置文件路径。无可用位置时返回不可用。`document_llm_instances` 列出配置声明的具名模型 |
-| `managed_service.py` | 模型配置的完整候选校验、恢复覆盖、持久化和运行应用状态协调 |
+| `managed_service.py` | 模型配置的完整候选校验、恢复覆盖、持久化和运行应用状态协调；不落盘、不应用的候选连接测试 |
 | `managed_fields.py` | 根据可信装配提供的 LLM 实例建立可编辑字段列表，校验修改并将覆盖值合成到装配配置，保留其他参数 |
 | `overlay_store.py` | 版本化覆盖持久化及受保护模型凭据引用存储，由托管装配绑定，宿主负责实例位置与授权 |
-| `model_runtime.py` | 托管模型运行时：冻结整组模型配置；`build_model` 按当前完整快照创建具名／非共享句柄，与 apply 共用锁；原子切换完整客户端，在途调用持有旧客户端租约，模型上下文、输出上限及可用的 token 计数器通过租约读取 |
+| `model_runtime.py` | 托管模型运行时：冻结整组模型配置；`build_model` 按当前完整快照创建具名／非共享句柄，与 apply 共用锁；原子切换完整客户端，在途调用持有旧客户端租约，模型上下文、输出上限及可用的 token 计数器通过租约读取；提供隔离构建临时模型的 `build_isolated_model` |
 | `model_credentials.py` | 实例内部受保护模型凭据：信封加密存储与不可变引用，明文不进入配置覆盖 |
 | `config_source_impl/` | `yaml_defaults` / `dict` / `overlay` 实现与自注册（当前实现：`yaml_defaults_config_source.py` / `dict_config_source.py` / `overlay_config_source.py`） |
 | `keys.py` | 稳定 key 常量与拼接（`globals.*` / `prompts.*` / `<ns>.active`） |
@@ -142,6 +142,10 @@ RoutingDomainStore 的文档读取保留授权的 `collective_path`、团队坐�
     延迟创建和 `new_instance=true` 也必须由当前已应用快照构造，不能将原装配参数与
     新端点拼接；具名句柄构造与登记和 apply 共用锁，不改变通用工厂或原 Prompt 行为。
     持久化后的应用异常只记录版本与异常类型，诊断日志不得携带异常正文。
+    模型连接测试基于草稿候选覆盖，不写入覆盖或凭据、不提交版本也不改变运行句柄；
+    复用保存的字段/端点/出站校验和 `health()` 探测。临时客户端在锁外探活并关闭，
+    新输入的 API Key 只在内存候选上下文中使用，失败只返回 `ok: false`，不记录或回传
+    异常正文和凭据。
 
 ## 与其他子目录的边界
 

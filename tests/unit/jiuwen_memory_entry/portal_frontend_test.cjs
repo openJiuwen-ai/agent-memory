@@ -78,6 +78,19 @@ const field = (base, saved = null, hasOverride = false) => ({
   key: 'llm.default.params.llm_temperature', base, saved, has_override: hasOverride,
   effective_known: false, requires_reassembly: true, writable: true, consumers: [], options: [],
 });
+const modelField = (key, base, extra = {}) => ({
+  key, base, saved: null, has_override: false, effective_known: true,
+  requires_reassembly: false, writable: true, consumers: [], options: [], ...extra,
+});
+const modelFields = () => [
+  modelField('llm.default.target', 'openai', {options: ['openai', 'dashscope', 'echo']}),
+  modelField('llm.default.params.llm_model', 'base-model'),
+  modelField('llm.default.params.llm_base_url', 'https://saved.invalid/v1'),
+  modelField('llm.default.params.llm_api_key', null, {secret: true, configured: true}),
+  modelField('llm.default.params.llm_temperature', 0.2),
+  modelField('llm.alt.params.llm_model', 'other-base'),
+  modelField('llm.custom.target', 'custom', {writable: false, options: ['custom']}),
+];
 const unit = content => ({
   id:'r',scope:{agent:'agent'},segments:[{content}],temporal:{},tier:'episodic',
   system_metadata:{source_app:'app',agent_label:'agent'},
@@ -942,6 +955,117 @@ async function settingsRestoreOverrideFromField() {
   assert.deepEqual(saves[1],{retry:true});
   assert.equal(page.get('configuration-state').textContent,'');
   assert.equal(page.get('apply-settings').hidden,true);
+}
+
+async function settingsTestConnectionUsesDraftAndKeepsSaveIndependent() {
+  const calls=[];
+  let resolveTest;
+  const page=setup(async (action, body)=>{
+    if(action==='read_config')return response({
+      available:true, version:1, apply_state:'applied', fields:modelFields(),
+    });
+    calls.push({action, body});
+    if(action==='test_config')return new Promise(resolve=>{
+      resolveTest=()=>resolve(response({ok:false}));
+    });
+    if(action==='save_config')return response({version:2, applied:true});
+    throw Error(action);
+  });
+  await page.run("switchTab('settings')");
+  assert.ok(page.run("modelTestControls.get('default')?.button"), 'default model card must expose test button');
+  assert.ok(page.run("modelTestControls.get('alt')?.button"), 'named model card must expose test button');
+  assert.equal(page.run("modelTestControls.has('custom')"), false, 'custom read-only model must not expose test button');
+  const changes={
+    'llm.default.params.llm_model':'draft-model',
+    'llm.default.params.llm_base_url':'https://draft.invalid/v1',
+    'llm.default.params.llm_api_key':'draft-synthetic-key',
+  };
+  page.run("drafts.set('llm.default.params.llm_model','draft-model');"
+    + "drafts.set('llm.default.params.llm_base_url','https://draft.invalid/v1');"
+    + "drafts.set('llm.default.params.llm_api_key','draft-synthetic-key');"
+    + "drafts.set('llm.alt.params.llm_model','other-draft');"
+    + "restores.add('llm.default.params.llm_temperature');");
+  const testing=page.run("modelTestControls.get('default').button.onclick()");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.at(-1).action,'test_config');
+  assert.deepEqual(calls.at(-1).body,{
+    model:'default', changes, restore:['llm.default.params.llm_temperature'],
+  });
+  assert.equal(page.run("modelTestControls.get('default').button.disabled"),true);
+  assert.match(page.run("modelTestControls.get('default').status.textContent"),/正在测试连接/);
+  resolveTest();
+  await testing;
+  assert.equal(
+    page.run("modelTestControls.get('default').status.textContent"),
+    '连接失败，请检查服务地址、API Key 和模型名称。',
+  );
+  assert.equal(page.run("modelTestControls.get('default').button.disabled"),false);
+  page.get('preview').onclick();
+  await page.run("$('save').onclick()");
+  const saveCall=calls.find(call=>call.action==='save_config');
+  assert.ok(saveCall, 'saving must remain available after a failed connection test');
+  assert.deepEqual(saveCall.body.changes,{...changes,'llm.alt.params.llm_model':'other-draft'});
+  assert.deepEqual(saveCall.body.restore,['llm.default.params.llm_temperature']);
+  assert.equal(page.run("modelTestControls.get('default').status.textContent"),'');
+}
+
+async function settingsTestConnectionClearsStaleResultsAndShowsErrors() {
+  const pending=[];
+  const page=setup(async (action, body)=>{
+    if(action==='read_config')return response({
+      available:true, version:1, apply_state:'applied', fields:modelFields(),
+    });
+    assert.equal(action,'test_config');
+    return new Promise(resolve=>pending.push({body, resolve}));
+  });
+  await page.run("switchTab('settings')");
+  const first=page.run("modelTestControls.get('default').button.onclick()");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(pending.length,1);
+  const input=page.run("settingControls.find(el=>el.dataset.key==='llm.default.params.llm_model')");
+  input.value='newer-model';
+  input.events.input();
+  assert.equal(page.run("modelTestControls.get('default').status.textContent"),'');
+  pending[0].resolve(response({ok:true}));
+  await first;
+  assert.equal(
+    page.run("modelTestControls.get('default').status.textContent"),'',
+    'stale result must not overwrite cleared state after edit',
+  );
+  const second=page.run("modelTestControls.get('default').button.onclick()");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(pending.length,2);
+  assert.deepEqual(pending[1].body.changes,{'llm.default.params.llm_model':'newer-model'});
+  pending[1].resolve(response({ok:true}));
+  await second;
+  assert.equal(page.run("modelTestControls.get('default').status.textContent"),'连接成功');
+  page.get('language-toggle').onclick();
+  assert.equal(page.run("modelTestControls.get('default').status.textContent"),'Connection successful');
+  const third=page.run("modelTestControls.get('default').button.onclick()");
+  await new Promise(resolve=>setImmediate(resolve));
+  pending[2].resolve(response({message:'配置无效'},false,400));
+  await third;
+  assert.match(page.run("modelTestControls.get('default').status.textContent"),/Connection test failed: 配置无效/);
+}
+
+async function sharedPageTestConnectionTargetsSelectedInstance() {
+  const calls=[];
+  const history={state:null,replaceState(state){this.state=state;}};
+  const page=setup(async(action, body)=>{
+    calls.push({action, body});
+    if(action==='read_config'){
+      if(!body.instance_id)return response({instances:['design'],default_instance_id:'design'});
+      return response({available:true, version:1, apply_state:'applied', fields:modelFields()});
+    }
+    if(action==='test_config')return response({ok:true});
+    throw Error(action);
+  }, undefined, {bootstrap:{session_token:'tab-token',shared:true}, history});
+  await page.run('loadSettings()');
+  await page.run("modelTestControls.get('default').button.onclick()");
+  assert.deepEqual(calls.find(call=>call.action==='test_config').body,{
+    instance_id:'design', model:'default', changes:{}, restore:[],
+  });
+  assert.equal(page.run("modelTestControls.get('default').status.textContent"),'连接成功');
 }
 
 async function stalePreview() {
@@ -3125,6 +3249,9 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await stalePreview();
   await settingsSteppersUseDraftAndValidationFlow();
   await settingsRestoreOverrideFromField();
+  await settingsTestConnectionUsesDraftAndKeepsSaveIndependent();
+  await settingsTestConnectionClearsStaleResultsAndShowsErrors();
+  await sharedPageTestConnectionTargetsSelectedInstance();
   await detailContent();
   await rowActionsUseFreshLifecycleAndContent();
   await expiredReferenceOffersListRefresh();

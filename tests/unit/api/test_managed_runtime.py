@@ -87,10 +87,29 @@ def test_managed_configuration_denied_actions_do_not_call_service(decision):
     with pytest.raises(PermissionDeniedError):
         gate.save(0, {"x": 1}, security=object())
     with pytest.raises(PermissionDeniedError):
+        gate.test_model("default", {}, security=object())
+    with pytest.raises(PermissionDeniedError):
         gate.retry_publication(security=object())
     with pytest.raises(PermissionDeniedError):
         gate.update_defaults({"llm.default.params.llm_model": "new"}, security=object())
     assert service.mock_calls == []
+
+
+def test_managed_configuration_test_model_requires_write_and_delegates():
+    service = Mock()
+    service.test_model.return_value = {"ok": True}
+    decisions = []
+    gate = ManagedConfiguration(
+        service, lambda security, operation: decisions.append(operation) or True,
+    )
+    changes = {"llm.default.params.llm_model": "draft"}
+    result = gate.test_model(
+        "default", changes, restore=["llm.default.params.llm_temperature"], security=object(),
+    )
+    assert result == {"ok": True}
+    assert decisions == ["write"]
+    service.test_model.assert_called_once()
+    assert service.test_model.call_args.args[:2] == ("default", changes)
 
 
 def test_plaintext_overlay_rejected_with_storage_encryption(tmp_path):

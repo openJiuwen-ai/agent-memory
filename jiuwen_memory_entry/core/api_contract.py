@@ -34,7 +34,7 @@ from jiuwen_memory.api import (
     trace_event,
 )
 
-CONFIG_VERBS = frozenset({"read_config", "save_config"})
+CONFIG_VERBS = frozenset({"read_config", "save_config", "test_config"})
 
 _RESERVED_SECURITY_FIELDS = {
     "security",
@@ -275,6 +275,13 @@ def invoke_configuration(
 
     if configuration is None:
         raise ValidationError("configuration management is unavailable")
+    if verb == "test_config":
+        if payload.keys() - {"model", "changes", "restore"}:
+            raise ValidationError("invalid configuration test fields")
+        return configuration.test_model(
+            payload.get("model"), payload.get("changes", {}),
+            restore=payload.get("restore", []), security=security,
+        )
     if payload.keys() == {"retry"} and payload["retry"] is True:
         return configuration.retry_publication(security=security)
     if payload.keys() - {"version", "changes", "restore"}:
