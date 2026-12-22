@@ -1372,7 +1372,7 @@ async function leftPageSwitchResetsMemoryFilters(){
 }
 async function resetButtonClearsMemoryFiltersAndSearch(){
   const requests=[];
-  const page=setup(async action=>{throw Error(action);},async body=>{
+  const page=setup(async action=>{if(action==='search')return response({items:[],scores_comparable:false});throw Error(action);},async body=>{
     if(body.limit===20)requests.push(body);
     return response({items:[],count:0,snapshot:'s',sources:['my-app'],agents:[['my-agent','my-agent']],projects:['my-project'],tiers:[],memory_classes:['custom-class'],lifecycle_counts:{active:0,superseded:0,forgotten:0,archived:0}});
   });
@@ -1382,6 +1382,7 @@ async function resetButtonClearsMemoryFiltersAndSearch(){
   page.run("setSearchMode('semantic')");
   await page.run("$('search-form').onsubmit({preventDefault(){}})");
   assert.equal(page.run('hasSearched'),true);
+  assert.equal(page.get('search-count').textContent,'找到 0 条记忆');assert.match(page.get('search-explanation').textContent,/同一范围内排序/);
   const before=requests.length;
   await page.run("$('reset-filters').onclick()");
   assert.equal(requests.length,before+1);
