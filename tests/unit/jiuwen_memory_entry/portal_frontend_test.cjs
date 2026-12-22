@@ -800,6 +800,42 @@ async function languageSwitchKeepsDraftAndPreference() {
   assert.equal(embedded.document.documentElement.lang, 'en');
 }
 
+async function generationDefaultsExplainScope() {
+  for (const parameter of ['llm_temperature', 'llm_max_tokens', 'llm_model']) {
+    for (const restore of [false, true]) {
+      for (const applied of [false, true]) {
+        const key = `llm.retrieval.fast.params.${parameter}`;
+        const base = parameter === 'llm_model' ? 'old' : 1;
+        const saved = parameter === 'llm_model' ? 'new' : 2;
+        const saves = [];
+        const page = setup(async (action, body) => {
+          if (action === 'read_config') return response({available:true,version:1,apply_state:'applied',
+            fields:[{...field(base, saved, true), key}]});
+          assert.equal(action, 'save_config');
+          saves.push(body);
+          return response({applied});
+        });
+        await page.run("switchTab('settings')");
+        const relevant = parameter !== 'llm_model';
+        const input = page.run('settingControls[0]');
+        assert.equal(/默认值/.test(input.getAttribute('aria-description') || ''), relevant);
+        if (restore) page.run(`restores.add(${JSON.stringify(key)})`);
+        else page.run(`drafts.set(${JSON.stringify(key)}, ${JSON.stringify(String(saved))})`);
+        page.get('preview').onclick();
+        assert.equal(/记忆抽取/.test(page.get('diff').textContent), relevant);
+        page.get('language-toggle').onclick();
+        assert.equal(/memory extraction/.test(page.get('diff').textContent), relevant);
+        await page.get('save').onclick();
+        assert.equal(/memory extraction/.test(page.get('diff').textContent), relevant && applied);
+        assert.match(page.get('diff').textContent, applied ? /saved and applied/ : /Applying them failed/);
+        page.get('language-toggle').onclick();
+        assert.equal(/记忆抽取/.test(page.get('diff').textContent), relevant && applied);
+        assert.deepEqual(saves, [{version:1,changes:restore?{}:{[key]:saved},restore:restore?[key]:[]}]);
+      }
+    }
+  }
+}
+
 async function portalLaunchUsesConfiguredLanguage() {
   const key = 'agent-memory.portal.language';
   const storage = memoryStorage();
@@ -3104,6 +3140,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await collectiveClassLabelsUseRawFilterValues();
   await teamTopicShowsLandingAndLabelWithoutExtraFilters();
   await languageSwitchKeepsDraftAndPreference();
+  await generationDefaultsExplainScope();
   await portalLaunchUsesConfiguredLanguage();
   await taskMemoryKeepsSourceAndOpeningConsistent();
   await taskMemoryKeepsSearchAvailableAtBudgetLimit();

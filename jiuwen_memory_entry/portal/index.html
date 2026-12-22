@@ -1536,6 +1536,7 @@ const messages = {
   modelUrl: ["服务地址", "Service URL"],
   temperature: ["温度", "Temperature"],
   maxTokens: ["最大输出 Token", "Max Output Tokens"],
+  generationDefaultsHint: ["温度和最大输出 Token 是默认值，仅用于未显式指定这些参数的请求；记忆抽取等任务使用任务自身的温度和输出预算。保存成功不表示这些任务参数被覆盖。", "Temperature and max output tokens are defaults for requests that do not explicitly set them. Tasks such as memory extraction use their own temperature and output budget. Saving does not override those task parameters."],
   requestTimeout: ["请求超时（秒）", "Request Timeout (seconds)"],
   maxRetries: ["失败重试次数", "Max Retries"],
   thinkingMode: ["思考模式", "Thinking Mode"],
@@ -2398,6 +2399,7 @@ function fieldLabel(key){
 }
 function configValue(value){return value==null?msg('notSet'):String(value);}
 function invalidatePreview(message=''){preview=null;$('save').hidden=true;setText($('diff'),message);}
+function changesGenerationDefaults(keys){return keys.some(key=>/\.(llm_temperature|llm_max_tokens)$/.test(key));}
 function updateDraftSummary(){
   const count=new Set([...drafts.keys(),...restores]).size;
   let otherCount=0;
@@ -2504,6 +2506,7 @@ function renderField(field){
   const hint=field.reason?(fieldReasonLabels.get(field.reason)??field.reason)
     :field.secret?msg('secretHint')
     :parameter==='llm_base_url'?msg('endpointHint')
+    :changesGenerationDefaults([field.key])?msg('generationDefaultsHint')
     :field.requires_reassembly?msg('reassemblyHint'):null;
   if(hint){
     setText(label,hint,'title');
@@ -3780,6 +3783,7 @@ $('preview').onclick=()=>{
     if(!lines.length){invalidatePreview(msg('noChangesToSubmit'));return;}
     preview={instanceId:settingsInstance,version,changes:c,restores:[...restores]};
     const heading=sharedPortal?[msg('previewInstance',settingsInstance)]:[];
+    if(changesGenerationDefaults([...Object.keys(c),...restores]))lines.push(msg('generationDefaultsHint'));
     setText($('diff'),joinText([...heading,msg('confirmChanges'),...lines],'\n'));
     $('save').hidden=false;
     $('save').focus();
@@ -3798,7 +3802,10 @@ $('save').onclick=async()=>{
       if(drafts.get(key)===submittedDrafts.get(key))drafts.delete(key);
     }
     for(const key of submittedRestores)restores.delete(key);
-    await loadSettings(msg(saved.applied?'settingsSaved':'settingsApplyFailed'),{refreshInstances:false});
+    const confirmation=msg(saved.applied?'settingsSaved':'settingsApplyFailed');
+    const scope=saved.applied&&changesGenerationDefaults([...Object.keys(submitted),...submittedRestores])
+      ?joinText([confirmation,msg('generationDefaultsHint')],'\n'):confirmation;
+    await loadSettings(scope,{refreshInstances:false});
   }catch(e){
     if(e.status===409)await loadSettings(msg('settingsConflict'),{refreshInstances:false});
     else {
