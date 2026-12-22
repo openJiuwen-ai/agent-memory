@@ -21,7 +21,9 @@ assert.doesNotMatch(html, /data:image\/[^,]*;base64,/i);
 class Element {
   constructor(tag = 'div') {
     this.tag = tag; this.children = []; this.value = ''; this.hidden = false;
-    this.disabled = false; this.events = {}; this.dataset = {}; this.style = {};
+    this.disabled = false; this.events = {}; this.dataset = {}; this.style = {
+      setProperty(name, value) { this[name] = value; },
+    };
     this.classList = {toggle() {}, add() {}, remove() {}}; this._text = ''; this.className = '';
   }
   set textContent(value) { this._text = String(value); this.children = []; }
@@ -905,6 +907,10 @@ async function overviewCountsAndFailure(){
   assert.match(page.get('activity-peak').textContent,/峰值 10 条/);
   const cells=page.get('activity-days').children.filter(el=>el.tag==='button');
   assert.equal(cells.length,365);
+  assert.equal(page.get('calendar-panel').style['--activity-day-count'],'365');
+  const monthTicks=page.get('activity-xaxis').children;
+  const november=monthTicks.find(tick=>tick.textContent==='11月');
+  assert.equal(november.style.gridColumn,'243 / 273','November must span its own daily columns');
   assert.ok(cells[0].className.includes('heat-2'));assert.ok(cells.at(-1).className.includes('heat-4'));
   assert.equal(cells.at(-1).children[0].style.height,'100%');
   assert.equal(cells.at(-1).tabIndex,0);
@@ -944,10 +950,14 @@ async function overviewCountsAndFailure(){
   // Time-range switching, month focusing, and table-view toggle
   page.get('activity-range-30').onclick();
   assert.equal(page.get('activity-days').children.length,30);
+  assert.equal(page.get('calendar-panel').style['--activity-day-count'],'30');
+  assert.equal(page.get('activity-xaxis').children[0].style.gridColumn,'1 / span 1');
+  assert.equal(page.get('activity-xaxis').children.at(-1).style.gridColumn,'30 / span 1');
   assert.equal(page.get('activity-range-30')['aria-pressed'],'true');
   page.get('activity-months').children[0].onclick();
   assert.equal(page.get('activity-months').children[0]['aria-pressed'],'true');
   assert.ok(page.get('activity-days').children.length<=31&&page.get('activity-days').children.length>=28);
+  assert.equal(page.get('calendar-panel').style['--activity-day-count'],String(page.get('activity-days').children.length));
   page.get('activity-range-365').onclick();
   assert.equal(page.get('activity-days').children.length,365);
   assert.equal(page.get('activity-table-wrap').hidden,true);
