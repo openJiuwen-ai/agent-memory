@@ -1687,7 +1687,13 @@ function portalError(message, status, code) {
   return error;
 }
 const errorText = error => error.localizedMessage ?? error.message;
-const notice = (text, error=false) => { setText($('notice'),text); $('notice').classList.toggle('error',error); };
+let noticeTimer;
+const notice = (text, error=false) => {
+  clearTimeout(noticeTimer);
+  setText($('notice'),text);
+  $('notice').classList.toggle('error',error);
+  if(text)noticeTimer=setTimeout(()=>notice(''),10000);
+};
 let offset=0,total=0,snapshot=null,version=null,fields=[],drafts=new Map(),restores=new Set();
 let preview=null,saving=false,settingsLoaded=false,settingControls=[],configAvailable=false,settingsRequest=0;
 let sharedPortal=false,settingsInstance=null,settingsLoading=false,settingsNeedApply=false;
@@ -2611,7 +2617,7 @@ async function loadSettings(message,{refreshInstances=true}={}){
       :settingsNeedApply?msg('applyPending',data.version,data.applied_version??msg('unknown')):'';
     setConfigurationStatus(state,state?'pending':'');
     fields=data.fields.filter(field=>!field.key.startsWith('prompts.'));
-    if(data.ignored_overrides)notice(msg('ignoredOverrides'));
+    notice(data.ignored_overrides?msg('ignoredOverrides'):'');
     invalidatePreview(message??(settingsLoaded&&(drafts.size||restores.size)?msg('settingsRefreshed'):''));
     settingsLoaded=true;
     renderSettings();
