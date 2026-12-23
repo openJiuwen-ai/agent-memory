@@ -1406,6 +1406,13 @@ async function leftPageSwitchResetsMemoryFilters(){
   await page.get('topic-team').onclick();
   assert.equal(page.get('project').value,'my-project');assert.equal(page.get('memory-filter').value,'team-key');
   assert.equal(requests.at(-1).project,'my-project');assert.equal(requests.at(-1).query,'team-key');assert.equal(requests.at(-1).memory_class,'team_memory');
+  await page.get('topic-all').onclick();
+  page.run("setFilterValue('project','my-project');$('memory-filter').value='all-key';offset=40;snapshot='old';memoryPage=1");
+  await page.get('topic-all').onclick();
+  assert.equal(page.get('project').value,'my-project');assert.equal(page.get('memory-filter').value,'all-key');
+  assert.equal(requests.at(-1).project,'my-project');assert.equal(requests.at(-1).query,'all-key');assert.equal(requests.at(-1).memory_class,null);
+  assert.equal(requests.at(-1).offset,0,'re-selecting the active topic keeps filters but returns to the first page');
+  assert.equal(requests.at(-1).snapshot,null);assert.equal(page.run('offset'),0);assert.equal(page.run('memoryPage'),0);
 }
 async function resetButtonClearsMemoryFiltersAndSearch(){
   const requests=[];
