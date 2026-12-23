@@ -26,7 +26,7 @@ jiuwen-memory connect dsh
 
 插件读取 `JIUWEN_MEMORY_HOME`（缺省 `~/.jiuwen-memory`）下的 `run/service.json` 与
 `installs/<id>/token`；`JIUWEN_MEMORY_INSTALL` 可显式指定安装，否则要求恰好一个已连接的
-dsh 安装。服务未运行时执行一次 `jiuwen-memory service ensure`，失败则本轮不注入、不写回。
+dsh 安装。服务未运行时本轮不注入、不写回。请先启动 Swarm 或执行 `jiuwen-memory service start`。
 
 ## 行为
 

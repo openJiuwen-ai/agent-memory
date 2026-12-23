@@ -40,7 +40,7 @@ def test_local_mode_reads_install_token_and_port(tmp_path, monkeypatch):
     discovery = discovery_module.Discovery(
         pid=1, port=4321, protocol=1, instance_nonce="n", home=str(home), started_at=0.0
     )
-    monkeypatch.setattr(discovery_module, "ensure_service", lambda *a, **k: discovery)
+    monkeypatch.setattr(discovery_module, "live_discovery", lambda *a, **k: discovery)
     import jiuwen_memory_adapter.continuity.mcp as mcp
 
     client, mode, local = mcp._connect()
@@ -72,9 +72,9 @@ def test_local_connection_rediscovers_service_after_port_change(tmp_path, monkey
         pid=1, port=4321, protocol=1, instance_nonce="first", home=str(home), started_at=0.0,
     )
     second = discovery_module.Discovery(
-        pid=2, port=4322, protocol=1, instance_nonce="second", home=str(home), started_at=0.0,
+        pid=1, port=4322, protocol=1, instance_nonce="first", home=str(home), started_at=0.0,
     )
-    monkeypatch.setattr(discovery_module, "ensure_service", lambda *a, **k: second)
+    monkeypatch.setattr(discovery_module, "live_discovery", lambda *a, **k: second)
     import jiuwen_memory_adapter.continuity.mcp as mcp
 
     clients = []
@@ -119,9 +119,9 @@ def test_local_connection_retry_does_not_block_lease_renewal(tmp_path, monkeypat
         pid=1, port=4321, protocol=1, instance_nonce="first", home=str(home), started_at=0.0,
     )
     second = discovery_module.Discovery(
-        pid=2, port=4322, protocol=1, instance_nonce="second", home=str(home), started_at=0.0,
+        pid=1, port=4322, protocol=1, instance_nonce="first", home=str(home), started_at=0.0,
     )
-    monkeypatch.setattr(discovery_module, "ensure_service", lambda *a, **k: second)
+    monkeypatch.setattr(discovery_module, "live_discovery", lambda *a, **k: second)
     import jiuwen_memory_adapter.continuity.mcp as mcp
 
     retry_started = threading.Event()
@@ -187,7 +187,7 @@ def test_local_connection_does_not_close_a_client_in_use(tmp_path, monkeypatch):
         pid=1, port=4321, protocol=1, instance_nonce="first", home=str(home), started_at=0.0,
     )
     second = discovery_module.Discovery(
-        pid=2, port=4322, protocol=1, instance_nonce="second", home=str(home), started_at=0.0,
+        pid=1, port=4322, protocol=1, instance_nonce="first", home=str(home), started_at=0.0,
     )
     import jiuwen_memory_adapter.continuity.mcp as mcp
 
@@ -254,7 +254,7 @@ def test_local_connection_refresh_failure_degrades_to_transport_unknown(tmp_path
             ConnectionRefusedError("service stopped")
         )
 
-    monkeypatch.setattr(discovery_module, "ensure_service", unavailable)
+    monkeypatch.setattr(discovery_module, "live_discovery", unavailable)
     import jiuwen_memory_adapter.continuity.mcp as mcp
 
     class FakeContinuity:
@@ -379,3 +379,29 @@ def test_portal_mode_requires_a_literal_loopback_endpoint(monkeypatch, url):
     monkeypatch.setenv("JIUWEN_MEMORY_HTTP_URL", url)
     with pytest.raises(ValueError, match="invalid HTTP Portal Agent endpoint"):
         _connect()
+
+
+def test_refresh_refuses_replacement_service(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from jiuwen_memory_adapter.continuity.mcp import _LocalConnection
+
+    home = MemoryHome(tmp_path)
+    install = home.installs_dir / "codex-x"
+    install.mkdir(parents=True)
+    (install / "token").write_text("token-y", encoding="utf-8")
+    first = discovery_module.Discovery(1, 4321, 1, "old", home.canonical, 0)
+    second = replace(first, instance_nonce="new")
+    monkeypatch.setattr(discovery_module, "live_discovery", lambda _: second)
+
+    def unavailable(*args, **kwargs):
+        raise httpx.ConnectError("service stopped")
+
+    local = _LocalConnection(first, home, "token-x", "codex-x")
+    monkeypatch.setattr("jiuwen_memory_adapter.continuity.mcp.ContinuityClient.call", unavailable)
+    try:
+        assert local.call("search", {})["error"] == "transport_unavailable"
+        assert local.discovery == first
+        assert local.token == "token-x"
+    finally:
+        local.close()

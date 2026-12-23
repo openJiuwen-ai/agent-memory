@@ -143,22 +143,15 @@ async function post(baseUrl, token, path, body, fetchImpl = fetch, timeoutMs = 5
   }
 }
 
-export async function ensureService(home, { spawnSyncImpl } = {}) {
-  if (readDiscovery(home)) return readDiscovery(home);
-  const spawn = spawnSyncImpl || (await import("node:child_process")).spawnSync;
-  try {
-    spawn("jiuwen-memory", ["service", "ensure", "--home", home], { timeout: 10000 });
-  } catch {
-    // Best effort: a missing CLI is a no-op, not a turn failure.
-  }
+export async function ensureService(home) {
   return readDiscovery(home);
 }
 
-export function createPlugin({ env = process.env, fetchImpl = fetch, spawnSyncImpl, home } = {}) {
+export function createPlugin({ env = process.env, fetchImpl = fetch, home } = {}) {
   const dataHome = home || resolveHome(env);
 
   async function connection(callFetch) {
-    const discovery = await ensureService(dataHome, { spawnSyncImpl });
+    const discovery = await ensureService(dataHome);
     if (!discovery) return null;
     const token = readInstallToken(dataHome, env.JIUWEN_MEMORY_INSTALL, env);
     if (!token) return null;

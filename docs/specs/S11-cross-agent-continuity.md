@@ -6,7 +6,7 @@
 | --- | --- |
 | 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-24 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
@@ -387,6 +387,41 @@ Hook 的请求级 `project` 对应安装授权范围内的 `Scope.space`，用�
 同一连接、安装空间、会话和轮次的重复 recall 保留首份输入和注入内容。场景或任务绑定冲突返回 HTTP 409，显式任务绑定操作仍可更新绑定。Swarm capture 可携带 `scene_route`，取场景中除 background 外非空字段的 SHA-256 摘要（Python JSON 默认 ASCII 转义、键排序、紧凑分隔符）。摘要仅用于比对，不能指定写入目标或授权。发生冲突后，未提交轮次必须携带匹配原场景的摘要；未发生冲突的旧客户端可省略。操作记录保留摘要用于回放检查。
 
 本机连接按客户端实例续租和释放服务。多个使用同一安装身份的 SDK 客户端各自持有租约，关闭其中一个时，其他实例可以继续使用服务。
+
+本机 `ensure_service(home)` 默认只返回已运行的服务，发现失败时抛出 `ServiceUnavailable`。
+用户显式启动或重启服务时传入 `allow_start=True`。`service ensure` 只查状态。
+本机 MCP、Codex Hook、Hermes Provider、DSH 插件和普通 Swarm Provider 均不能启动或重启服务。
+本机 MCP 只重连同一实例，服务退出或换代后本机 stdio 桥自行结束。远程与 HTTP Portal 连接行为不变。
+
+`ensure_service(home, swarm_worker=worker)` 接受 Worker 持有的 `contextlib.ExitStack`，
+在同一 Local 目录中复用独立服务或启动随 Worker 退出的服务。返回值
+`Discovery.started_by_worker` 仅在本次调用启动新实例时为真。借用用户独立启动的服务不接管生命周期。
+打包 Worker 借用服务时只通知同一可执行文件、同一服务实例对应的 Local MCP 桥随栈退出。
+用户独立 Python 进程中的 MCP 桥继续访问该服务。
+Worker 释放锁或异常退出时，其启动的服务停止接入，仅撤销并还原该次新增或自动恢复的第三方接入。
+保留用户原有的连接、凭据及配置。暂时断开不改变原连接主体、
+项目和已有任务绑定。恢复须有该实例的明确授权，复核原连接和项目访问权限，换发新令牌。
+主动解除接入后禁止按旧授权恢复。仅导入历史不会建立恢复授权。
+恢复目标固定为授权时的宿主实例。Worker 未继承自定义目录时沿用该实例的目录。
+显式目录冲突、实例变更或授权失效时不得自动写入。独立的同步进度变化不影响授权。
+
+关闭该栈仅通知本次启动的服务停服。普通 Provider 的 `release()` 只释放本客户端租约。
+启动确认和退出结果必须匹配本次 Worker 和服务实例。`closed` 表示正常退出，
+`failed` 表示服务异常，`pending` 记录已知未完成项。缺少退出记录时无法确认清理结果。
+待清理的安装仍占用原配置，Portal 显示“待清理”，禁止验证和重接。托管服务允许重试清理。
+扫描把暂挂和恢复失败的安装列为 `suspended`，保留用户的接入与忽略决定。
+手动重连在确认后才换发令牌。确认前失败或取消保留原安装、接续配置及同步授权。
+用户可离线撤销同步授权，删除已导入内容仍需服务在线。
+自动恢复仅在 Worker 启动的服务内执行，与服务重载互斥。恢复成功的实例可立即在 Portal
+修改恢复选择。后续扫描仍发现该实例时保留已连接状态，未发现时显示未验证。
+已接入但恢复设置保存失败时单独提示 `restore_not_saved`。
+退出期间，仍在监听的服务以 HTTP 503 拒绝新请求。`/local/health` 的停服响应保留
+原 PID、目录和实例随机标识供核对，无法证明服务身份时禁止强制停止。
+进入停服后到达的请求不参与排空。运行锁释放后方可确认停服完成并重新启动。
+Worker 启动的 AM 服务子进程进入停服后最多收尾 30 秒。超时尽量写入 `failed`，
+`pending` 包含 `shutdown_timeout` 及已知未完成项，随后仅该子进程自行异常退出。
+下次启动按中断恢复，不能把超时当作配置已还原或在途写入已完成。用户独立启动的服务不受此期限约束。
+保留同步授权的暂挂、恢复失败及待清理安装不参与定时同步。待清理期间禁止更改该安装的 Hooks。
 
 本机服务（本机记忆服务 F17）新增 `admin_manage_tasks`（默认关闭）与 `self_bind`（默认开启，与现行接续端口一致）两个开关；既有 SDK / HTTP 部署不配置时行为不变。
 

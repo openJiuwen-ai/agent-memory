@@ -91,7 +91,9 @@ class JiuwenMemoryProvider:
             token = token_path.read_text(encoding="utf-8").strip()
         except OSError:
             return None
-        entry = discovery.live_discovery(home) or discovery.ensure_service(home, timeout=5.0)
+        entry = discovery.live_discovery(home)
+        if entry is None:
+            return None
         return ServiceClient(entry, token), install
 
     def _scope(self, kwargs: dict) -> dict:

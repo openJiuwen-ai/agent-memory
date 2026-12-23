@@ -1,6 +1,7 @@
 """The browser catalog, scan consent and per-instance selection."""
 
 import json
+import os
 import subprocess
 from dataclasses import replace
 from types import SimpleNamespace
@@ -338,10 +339,11 @@ def test_install_in_another_root_cannot_capture_a_new_connection(home, tmp_path,
     }
     assert a not in json.dumps(cards) and b not in json.dumps(cards)
 
-    def offline(_home):
-        raise RuntimeError("no service in this unit test")
+    def disconnected(*_args):
+        raise RuntimeError("lost the service after selecting the installation")
 
-    monkeypatch.setattr(install.discovery_module, "ensure_service", offline)
+    monkeypatch.setattr(install.discovery_module, "ensure_service", lambda _home: object())
+    monkeypatch.setattr(install, "_egress_rows", disconnected)
     result = portal_agents.run_action(home, "connect", probe_target("codex", {"config_root": b}))
     assert result["issues"] == ["connect_failed:codex"]
     assert not (home.installs_dir / "old" / "token").exists()
@@ -1222,7 +1224,7 @@ def test_disconnected_legacy_dsh_does_not_block_available_profiles(tmp_path):
     old = Installation("old", "dsh", "old", Scope(org="local"), "default",
                        state=STATE_CONNECTED, entries=[{"path": str(path)}])
     (desktop,) = install.covered_instances(old)
-    assert desktop == InstanceRef("dsh", str(tmp_path), profile="desktop")
+    assert desktop == InstanceRef("dsh", os.path.normcase(str(tmp_path)), profile="desktop")
     removed = replace(old, state="disconnected", instance=InstanceRef("dsh", str(tmp_path)),
                       entries=[], disconnected_profiles=("desktop",))
     snapshot = {"instances": [

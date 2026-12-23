@@ -262,5 +262,7 @@ def init_home(
         rendered = rendered.replace("{{" + name + "}}", replacement)
     if "{{" in rendered:
         raise ValidationError("service template still contains unresolved placeholders")
+    # A frozen host's executable belongs to that release, not to the user's data.
+    if not getattr(sys, "frozen", False):
+        _write_private(home.interpreter_file, sys.executable + "\n")
     _write_private(home.service_config, rendered)
-    _write_private(home.interpreter_file, sys.executable + "\n")

@@ -7,7 +7,7 @@
 | 日期 | 2026-12-24 |
 | 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
 | 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
-| 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 9 项。完整真机矩阵见「验证」 |
+| 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 原有 9 项，增加禁止自行启动服务的用例后共 10 项。完整真机矩阵见「验证」 |
 | Refs | #502（DSH/WorkBuddy 重连清理） |
 
 ## 背景
@@ -125,8 +125,8 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
 
 **目标**
 
-1. 本机每个用户、每个数据目录只运行一个记忆服务，作为 Registry 和所有存储的唯一写者；关掉任一 Agent 不影响记忆。
-2. 任何已连接的本机 Agent 首次用到记忆时自动拉起服务，多个 Agent 同时启动也只起一个。
+1. 本机每个用户、每个数据目录只运行一个记忆服务，作为 Registry 和所有存储的唯一写者；第三方 Agent 关闭不影响服务。
+2. 本机服务由用户或 Swarm 启动。第三方 Agent 只访问已启动的实例。
 3. Codex、DSH、Hermes、WorkBuddy 默认经 **MCP** 接入（模型通过工具读写）；每轮自动召回与自动写入作为可选的 **hook 增强**，Codex 默认开启，其余默认关闭、可按安装打开（D14）。JiuwenSwarm 沿用原生记忆插件，始终自动。
 4. 每个宿主安装有独立身份，可追溯来源、可单独撤销。
 5. JiuwenSwarm 默认接入本机服务后使用独立的身份和存储。显式迁移时，通过已核实的主体和原持久存储延续个人记忆、任务与绑定（D12）。
@@ -194,6 +194,7 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
 ### D5：`connect` / `disconnect` 一次完成登记与回滚
 
 - `jiuwen-memory connect <宿主> [--capture=off|task|all]` 是一个**按安装 ID 幂等的步骤序列**：
+  先检查服务是否可用。服务未运行时提示用户启动，保留原安装记录与令牌。`migrate jiuwenswarm` 也在写入配置前检查服务。
   捕获策略保存在每个安装记录中：非 Swarm 宿主默认 `task`，Swarm 固定 `all`；`service.yaml` 不提供全局 `local.capture`。
   0. **先生成并持久化稳定的安装 ID**，此后各步的副作用都以它为键（令牌、主体、连接名、空间成员、宿主配置条目），而不是依赖"做完了再记账"；
   1. 按安装 ID 补齐令牌与主体，**始终以令牌文件为准**：
@@ -214,10 +215,8 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
 - 接入和断开写回安装记录时，在安装设置锁内重读记录并更新本次涉及的字段，保留期间修改的同步策略和授权。
 - Codex 按 TOML 键识别服务。WorkBuddy 对 JSONC 只改目标成员，保留相邻注释；旧记录缺少配置快照时，按原启动命令、参数与安装身份核对。写回已有配置文件时保留 POSIX 权限。
 - 并发保护：安装记录的创建与 `service.yaml` 的读改写共用同一文件锁，两个宿主（或同一宿主重复）同时 `connect` 不会丢连接或产生两个安装。安装记录、扫描快照与扫描授权使用各自唯一的临时文件原子发布。Windows 遇到短暂的文件共享冲突时限时重试。
-- 出站复核与 `capture=task` 合并为**一次**确认，放在第 3 步**之前**（服务已拉起、令牌已准备，但空间尚未创建）：同一条提示里展示 D9 的数据去向清单和将要保存的内容；提示中的 capture/project 是**候选策略**，确认前不写安装记录或 connector。回答"否"时：新安装清理并标记 `disconnected`；已连接安装保持原连接、原令牌与原策略不变，不写任何宿主配置，也不创建空间或成员关系。确认前若读取 egress 或拉起服务失败，也不得把已连接安装改成 `installing`，否则下次取消会误走清理分支。
+- 出站复核与 `capture=task` 合并为**一次**确认，放在第 3 步**之前**（服务已运行、令牌已准备，但空间尚未创建）：同一条提示里展示 D9 的数据去向清单和将要保存的内容；提示中的 capture/project 是**候选策略**，确认前不写安装记录或 connector。回答"否"时：新安装清理并标记 `disconnected`；已连接安装保持原连接、原令牌与原策略不变，不写任何宿主配置，也不创建空间或成员关系。确认前若读取 egress 或连接服务失败，也不得把已连接安装改成 `installing`，否则下次取消会误走清理分支。
 - `disconnect` 先撤销令牌，再按安装记录回滚本工具写入的条目；用户后来修改过的条目保留并提示。
-- 并发保护：安装记录的创建与 `service.yaml` 的读改写共用同一文件锁，两个宿主（或同一宿主重复）同时 `connect` 不会丢连接或产生两个安装。
-- 在第 3 步之前一次确认数据去向和捕获策略。此时服务已拉起，令牌已准备，空间尚未创建。提示展示 D9 的数据去向和将保存的内容。已有连接的候选策略在确认后才写入安装记录和 connector。用户拒绝时，新安装清理并标记为 `disconnected`，已有连接保留原令牌和策略。确认前读取 egress 或拉起服务失败时，已有连接保留 `connected` 状态，后续取消时仍按已有连接处理。
 - 建空间需要组织 `ADMIN`：`connect` 用一个一次性 admin 令牌调用 `create_space`，调用后立即撤销并删除该凭据记录；安装令牌始终保持 `USER`，避免临时提权期间该令牌的其他并发请求获得管理权限。
 - 项目读取可能对组织管理员返回 `403`。安装流程以 `create_space` 的结果区分新建与已存在。新建成功时安装主体已登记为归属主体。项目已存在时，流程仍使用当前主体的归属或现有成员授权。
 - 安装主体由**完整安装 ID 的摘要**生成（相同 ID 幂等、不同安装必不相同），避免 `jiuwenswarm-*` 前缀导致重装继承旧成员关系与任务所有权。
@@ -229,23 +228,101 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
   - *可退出*：见 D7，要求无租约、无在途请求、无 Portal 会话。
   首版 `continuity_connectors` 仍是装配时读取的静态配置，因此"载入"用一次可重载的优雅重启实现，由 `connect` 主动触发，不等服务空闲；JiuwenSwarm 持续在线也不影响第二个宿主接入。运行时热更新连接、免去重启列为遗留。
 
-### D6：自动拉起与进程脱离
+### D6：服务启动与发现
 
-- 所有客户端（JiuwenSwarm Provider、MCP 桥、Codex hook、DSH 插件、命令行）共用同一段拉起逻辑：读发现文件并探活 → 失败则取 `run/start.lock` → 再探活 → 仍失败则用固定解释器拉起服务子进程 → 等待就绪（超时按加载模型的耗时设，远长于 Portal 的 10 秒）。多个客户端并发只会起一个服务。
+- `ensure_service(home)` 默认只发现运行中的服务。未发现时抛出 `ServiceUnavailable`，不获取启动锁、不改写发现文件。旧插件直接调用该函数也遵循相同规则，避免停服后被后台请求重新拉起。
+- 用户执行 `service start` 或 `service restart` 时显式传入 `allow_start=True`。Swarm Worker 通过 `swarm_worker` 绑定本次启动。两种启动路径均在取得 `run/start.lock` 后再次探活，每个目录只启动一个进程。
+- 初始化、接入、打开 Portal、迁移、同步、MCP 校验和普通 Provider 重连都不能触发启动。依赖服务的操作在服务不可用时提示用户先启动服务。
+- 本机 MCP、Codex Hook、Hermes Provider 与 DSH 插件均只发现已运行的服务。服务不可用时，MCP 报不可用，自动召回与写回跳过本轮。旧 DSH 调用的 `service ensure` 只查询状态。手动启动使用 `jiuwen-memory service start`。
+- 本机 MCP 只重连原 PID、实例随机标识和目录匹配的服务。独立的 stdio 桥接进程检测到 Worker 退出、服务停止或换代后自行结束，即使宿主仍保留输入管道。HTTP 和远程桥接不使用该监控。
 - 已建立的本地连接遇到 `ConnectError` / `ConnectTimeout` 时重新读取发现文件和安装令牌，重建客户端后重试一次。只重试“连接尚未建立”的错误；已经发出的请求超时不重试，避免写入结果未知时重复提交。JiuwenSwarm Provider 与 continuity MCP 桥使用同一规则。
 - POSIX 服务在新会话中启动，Linux 有 systemd 时优先使用 `systemd-run --user`。Windows 优先选用 `pythonw.exe`，以 `DETACHED_PROCESS` 脱离父控制台，并用 `CREATE_BREAKAWAY_FROM_JOB` 申请脱离父 Job。系统拒绝 breakaway 时，以 `DETACHED_PROCESS` 重试。
 - 独立本机服务在各平台使用自己的记忆数据目录作为工作目录。打包启动器可能在分发 `-m` 前再次切换目录，Windows 还会锁定进程当前目录，因此在独立入口完成切换。进程内调用和前台命令保留调用者的工作目录。服务重载、定期扫描和本机 Portal 接入进程沿用原有相对存储路径的解析基准。普通 Python 子进程显式使用服务代码所在路径，避免从可写数据目录加载同名模块。若存储本身位于宿主目录内，仍可能因实际文件或监听句柄而占用该目录。服务退出条件沿用 D7。
-- 解释器固定为安装时的环境（推荐 `uv tool install JiuwenMemory[local]`），不随拉起方的 `sys.executable` 变化。
-- `service.json` 带协议版本：客户端版本不匹配时，服务空闲则重启为新版本，否则报错提示。
+- 普通 Python 安装使用初始化时记录的解释器。打包宿主不将自己的 EXE 写为独立启动程序。Worker 启动服务使用当前程序，独立启动忽略历史记录中的 WorkSwarm 或 JiuwenSwarm 可执行文件。
+- `service.json` 记录协议版本，客户端不因版本差异主动重启服务。
 
 ### D7：生命周期——开启 watchdog 时默认常驻
 
-- 客户端经 `POST /local/lease` 登记租约并定期续约；JiuwenSwarm 退出只释放自己的租约，已被服务接受的写入继续完成。
+- 客户端经 `POST /local/lease` 登记租约并定期续约。关闭单个 JiuwenSwarm Provider 只释放其租约。以下空闲退出规则适用于独立运行的服务。
 - **文档记忆默认开启 watchdog，因此服务默认常驻**，不做空闲退出；关闭 watchdog 且无 dreaming 时，才在无租约、无在途请求、无 Portal 会话满 10 分钟后退出。
-- 退出顺序：停止准入 → 排空在途请求与后台任务 → 释放 Registry 与 dreaming 锁 → 关闭存储 → 删除发现文件；排空期间到达的连接收到"服务正在退出"，由客户端重新拉起。
+- 退出顺序：停止准入 → 排空在途请求与后台任务 → 释放 Registry 与 dreaming 锁 → 关闭存储 → 删除发现文件；排空期间仍进入处理器的新请求收到 HTTP 503，监听关闭后连接可能被拒绝，第三方等待用户或 Swarm 再次启动。
 - 补 watchdog **启动对账**：服务启动时比对 md 文件与影子索引，补齐停机期间的手改；另提供 `service install` 注册 launchd / systemd user / Windows 计划任务实现开机自启，缩短空窗。
 - 默认固定路径 SQLite 的 Dreaming 文件锁随进程退出释放。配置租约锁时，内核在同一个启动进程内有界重试。Local 透传退出码，启动失败或超时都指向 `run/service.log`。卡死不会释放文件锁，需要 `service stop --force`。
 - `systemd-run` 成功移交后只等待该服务就绪，服务标准错误追加到同一份日志。等待期间每秒最多查询一次该单元状态，确认失败或已停止就立即报告。无法确认状态时继续通过健康探测判断就绪，沿用原启动截止时间，不重复拉起。
+- 健康检查返回停服状态时，旧服务可能仍在关闭存储。独立服务的 `stop` 和 `restart` 等待运行锁释放，等待超时则报告失败。持锁期间保留发现记录，拒绝重复启动。停服后新到达的健康检查和被拒绝的请求不延长排空时间。
+- 服务卡住时，`service stop --force` 仍需核实目标身份，不能只凭运行锁和发现记录强制终止进程。
+
+#### Swarm 启动的服务
+
+同一记忆目录可由用户或 Worker 启动服务。归属取决于本次启动，已有目录及存储配置保留。
+`Discovery.started_by_worker` 仅在本次调用启动服务时为真，不写入发现文件。Worker 复用用户已启动的服务时，
+服务和既有接入在 Worker 退出后继续运行。另一个 Worker 不能接管正在运行或收尾中的服务。
+借用独立服务时不自动恢复此前的暂挂接入。独立服务没有与该 Worker 绑定的清理时点。
+登录自启可能直接进入服务入口，因此 Worker 在服务运行锁内检查归属并登记启动记录。
+运行锁在启动子进程前释放，子进程取得运行锁后核对 Worker 身份。
+
+打包 Worker 借用独立服务时，桥接锁只关联同一可执行文件和服务实例。
+Worker 退出后，匹配的本机 MCP 桥退出，独立 Python 桥继续运行。
+
+Worker 持有系统文件锁，服务同时匹配本次随机标识。Worker 主动释放锁和进程消失触发相同收尾，
+避免只按 PID 判断误认新进程。服务停止接收请求，排空在途操作，暂停后台调度，
+仅对本次新增或按授权恢复的第三方接入（`worker_scoped`）撤销令牌、回滚配置。历史已连接的安装保留。
+独立服务留下的未完成安装若没有宿主配置条目，可在用户确认后沿用原安装身份、换发令牌，
+由本次 Worker 管理。如已有部分条目，提示用户先在独立服务中完成接入或断开，避免误删旧配置。
+用户取消新建的临时接入时先登记清理意图，撤权失败保留待清理记录，停服或下次启动重试。
+Windows 托管启动用无窗口进程，Linux 直接启动，无需额外的监控进程。
+`run/worker-session.json` 只关联本次进程和 Worker 锁，正常停服时移除。失效记录不能阻止用户手动启动。
+
+Portal 在接入时单独询问下次是否自动恢复，默认关闭。用户可修改已接入实例的选择。
+暂时断开保留原安装身份、项目、接入选项和同步授权。用户主动断开会取消恢复。
+服务与 Worker 同时异常退出时，下次启动先补做撤销和清理，再开放服务。
+已同意的实例在核实原目录、宿主、项目权限和接续配置后换发令牌，重新写入并验证接入项。
+桌面 Worker 可能未继承用户启动 Portal 时的宿主目录。此时仅在本次恢复期间使用原安装登记的目录，
+避免修改服务进程的环境变量，也避免后续 Portal 会话改变恢复目标。显式指定的目录与原目录冲突时停止恢复。
+取得实例锁后重新核对授权与接入选项，独立更新的同步进度沿用最新值。
+授权丢失时不自动补权。用户改动的配置保留原样，Portal 显示失败项并提供重试。
+还原受阻时保留配置归属。包括 DSH 各个配置在内，待清理的实例不能验证、重接或被扫描自动接入。
+定期扫描和单独的历史导入均不授予恢复意愿。
+定时同步跳过暂挂、待清理及恢复失败的安装，恢复后沿用原同步授权。CLI 禁止对待清理安装修改 Hooks。
+临时接入启用 Hooks 时在用户确认后复核原 Worker，写回配置时保留并发产生的待清理标记。
+
+暂挂和恢复失败的安装在扫描中显示为 `suspended`。扫描和 `scan include` 都不能代替恢复授权，
+也不能把这些实例写为用户忽略。批量 `connect dsh` 跳过暂挂配置并提示指定 `--profile`，
+全部暂挂时返回非零。用户确认重连前只读取配置，取消或预检失败保留原令牌的撤销状态、
+项目、接续配置、同步授权及恢复意愿。不删除历史内容的 `sync revoke` 允许离线撤权。
+
+本次自动恢复通过的宿主无需再扫描即可显示连接状态。若 MCP 已切换到另一服务，原 Portal 显示未接入此服务，用户需确认替换才能接回。后台扫描仍发现同一实例时保留连接状态和恢复开关，未发现该实例时显示未验证。
+接入完成后保存恢复选择遇到冲突时，保留接入结果并单独提示。临时桥保存实际使用的解释器，
+供不同 Python 环境核验。独立服务启动不使用旧版 Swarm 程序。重连迁移旧命令须严格匹配
+原解释器、安装 ID、目录和启动参数，用户改动的条目继续受保护。
+
+重载等自动恢复结束再执行，普通接入可能主动发起重载，不能把所有接入都列为等待条件。
+排空和重新装配期间复查 Worker。连接失败时遇到记录读取异常，不据此撤销有效安装令牌。
+服务持续无法核实归属时按停服流程排空，记录异常及未完成项。
+服务停止派发扫描和 Portal 操作，限时等待后只回收本次启动、持有进程句柄的子进程。
+历史导入页面的来源查询也受此约束。多个查询分别登记句柄，关闭中断的导入沿用 `interrupted`。
+因 Worker 退出中止的后台接入不计入宿主失败。后台扫描在写入快照前无法读取或解析 Worker 身份时，报告错误并取消本轮扫描。不得按进程名结束其他应用。
+
+Worker 启动的 AM 服务子进程进入停服后，HTTP 排空、后台任务、配置清理和运行时关闭共用 30 秒。
+同步在条目边界停止并保留进度。先通知导入停止，再完成接入清理，避免等待卡住的模型调用后才能撤权。
+已开始的写入需要在存储关闭前结束。超过总时限时，子进程尽量写入 `failed` 和 `shutdown_timeout`，
+记录正在等待的阶段后自行异常退出，进程结束时释放运行锁。此时可能中断单次写入，下次启动须先补偿清理，
+按持久化任务和账本核对结果。该时限不适用于独立启动的服务、嵌入调用或正常重载。
+
+`service status` 仅在核实停服响应身份后显示 `stopping`，此时服务不可用。
+Worker 持锁期间拒绝 CLI 停止托管服务。释放锁后若清理卡住，`service stop --force`
+只在停服健康响应的 PID、实例标识、目录与发现记录一致时发出终止信号。
+监听已关闭或无法核验身份时不发信号。强制终止可能中断清理，下次启动仍须先撤销和清理。
+
+用户主动断开并触发服务重载时，短暂等待原实例确认配置生效，避免紧接着的接入把端口重绑误判为停服。
+服务缺席时不启动新进程，重载超时仍继续还原客户端配置。
+
+两个服务同时接入同一客户端仍可能争用其配置项。遇到其他目录的接入配置时保护原配置，
+不自动切换归属。旧版共享 DSH 安装无法唯一对应单个配置时，需手动处理。
+`run/swarm-result.json` 以 Worker 随机标识和 `instance_nonce` 共同区分启动。
+服务持锁且确认 `ready` 后才算启动成功。服务提前退出时结束等待，Dreaming 租约重试在原进程内完成，Worker 不重复拉起进程。
+正常退出写入 `closed`，异常退出尽量写入 `failed`，两者均列出已知的清理未完成项。
+进程被强制结束或文件写入失败时可能缺少退出结果，不能据此判定已清理完毕。
 
 ### D8：宿主 hook——服务做接续判断，宿主只做事件转换
 
@@ -350,7 +427,7 @@ JiuwenSwarm Provider 的任务接续模式调用这两个端点。Swarm 记忆�
   |---|---|---|---|
   | JiuwenSwarm | `prefetch` | `sync_turn` | Provider 本机连接模式，经两个端点读写 |
   | Codex | `UserPromptSubmit` → `additionalContext` | `Stop`（async）；首版不注册 `PostToolUse`（工具操作记录留待后续） | `jiuwen-memory hook codex <事件>`，只依赖标准库以压低启动耗时 |
-  | DSH | `system-prompt/assemble`，需实测是否每轮可拿到当前问题，备选 `agent/pre-step` | `turn/end` + `user/message`（只取人发的 `source`） | npm 插件，服务不在时调用 `jiuwen-memory service ensure`；锁定 DSH 版本，对实际存在的受支持 profile 安装 |
+  | DSH | `system-prompt/assemble`，需实测是否每轮可拿到当前问题，备选 `agent/pre-step` | `turn/end` + `user/message`（只取人发的 `source`） | npm 插件，服务不在时跳过当前轮次；锁定 DSH 版本，对实际存在的受支持 profile 安装 |
 
 - Swarm 本机场景的显式工具通过同一 Local 服务的 /v1 执行。任务工具复用 /v1/continuity_task。服务端沿用安装项目及 Team 成员授权。Portal 使用独立的浏览器会话，有效会话阻止空闲退出。
 - Work/Code 显式搜索可在同一 `/v1/search` 上启用项目共享召回。服务端只在装配器声明项目共享记忆能力且通过安装、项目校验后，保留原私有 Scope，并另查 `user / agent / session` 为空的项目共享 Scope；Hook 的场景召回每次也复用同一准入函数，不允许时只查原私有 Scope。Team/collective 请求和已带 collective 坐标的 HTTP 请求保持原单 Scope 路径，不进入共享双查。两路沿用原过滤与鉴权，结果按私有、共享的名次轮取、去重并截断 `top_k`，两路 `errors` 都保留。显式双查使用 Local HTTP Server 独立的 4 槽执行器成对准入和并行执行；少于两个槽时整个请求返回 429，不排队、不串行回退，也不占用 Hook 的召回执行器。两路完成后按私有、共享顺序解释结果：权限拒绝且另一路成功时返回成功路，两路均拒绝时保留私有路错误，非权限异常维持原串行路径的优先级。客户端读取超时不变；关闭先拒绝新双查，等待已接受任务实际结束，再关闭当前 Runtime。
@@ -437,7 +514,7 @@ xwh 的 `codex/role-memory-mcp-dual-transport` 分支（`b9b2d1cd`、`4e39c533`�
 
 ### D12：默认使用 Local home 存储
 
-首次启用时，通过 `jiuwen-memory init` 初始化 Local home，再通过 `jiuwen-memory connect jiuwenswarm` 完成安装。服务使用 `JIUWEN_MEMORY_HOME` 对应 home 内的默认数据目录、数据库和 Markdown 目录。旧 SDK 的存储留在原处，默认接入无需迁移或指定 `managed-http` 路径。
+首次启用时，通过 `jiuwen-memory init` 初始化 Local home。用户或 Swarm Worker 启动服务后，才能通过 `jiuwen-memory connect jiuwenswarm` 完成安装。服务使用 `JIUWEN_MEMORY_HOME` 对应 home 内的默认数据目录、数据库和 Markdown 目录。旧 SDK 的存储留在原处，默认接入无需迁移或指定 `managed-http` 路径。
 
 1. **识别旧存储、身份与授权。** 从原配置和旧数据中逐项解析：
 
@@ -527,7 +604,7 @@ xwh 的 `codex/role-memory-mcp-dual-transport` 分支（`b9b2d1cd`、`4e39c533`�
 
 | 层 | 作用 | 默认 |
 |---|---|---|
-| MCP（基础层） | 连接、自动拉起服务、任务查找与自绑定、检索与保存，由模型经工具调用 | 所有宿主开启 |
+| MCP（基础层） | 发现运行中的服务、任务查找与自绑定、检索与保存，由模型经工具调用 | 所有宿主开启 |
 | hook（增强层） | 每轮自动召回、自动写入，不依赖模型调用工具；走 D8 的 `/local/hook/*` | 按宿主区分，见下表 |
 
 **默认开关的规则**：宿主自带配置级 hook、只改配置文件、且已在本机核实事件的，默认开启；需要安装我们的代码插件，或事件尚未核实的，默认关闭，用户确认后才开启。
@@ -854,7 +931,8 @@ Harness 在重启后才使用新写入规则。
 **用法**
 
 ```
-jiuwen-memory init                       # 初始化完成后询问是否授权扫描与接入（默认"是"）
+jiuwen-memory init                       # 交互终端询问扫描授权，服务未运行时只列出候选
+jiuwen-memory service start              # 手动启动本机服务
 jiuwen-memory scan [--add-dir <目录>...] [--remove-dir <目录>...] [--depth N] [--dry-run]
 jiuwen-memory scan status
 jiuwen-memory scan include <实例>        # 把"已忽略"或"已断开"的实例恢复为可自动接入
@@ -876,11 +954,11 @@ jiuwen-memory scan revoke
 
 **2. 触发与默认行为**
 
-- **安装后询问**：`init` 在交互终端完成后询问是否授权扫描与接入，展示将查看的用户目录、Windows 安装登记和产品清单（如适用）、发现后会自动接入、以后新出现的实例也会自动接入，默认"是"。非交互环境不扫描，只输出提示命令：无人确认不能当作同意。
+- **安装后询问**：`init` 在交互终端完成后询问是否授权扫描与接入，展示将查看的用户目录、Windows 安装登记和产品清单（如适用）、发现后会自动接入、以后新出现的实例也会自动接入，默认"是"。服务未运行时只保存授权和展示扫描结果，服务启动后按授权执行自动接入。非交互环境不扫描，只输出提示命令。
 - **首次扫描**：结果一次性列出每个实例的宿主、实例（profile、版本、作用域）、连接状态、命中的特征路径、hook 默认值与可导入类型；用户可跳过个别实例，确认后批量接入。接入按 D14 的默认值：MCP 全部开启，hook 只有配置级且已核实的宿主默认开启，需要安装代码插件的 hook 不随扫描开启。
 - **逐个同步授权**：每个实例接入后进入 D15 第 1 节的同步授权确认（来源根、数据类型、目标空间及可见人群、`profile` 个人信息提示、出站清单），可逐个跳过；确认后先 dry-run，再确认写入。会话类（`session_turn`）默认不勾选，与 D15 一致。
 - **之后自动接入**：服务启动时和此后每 24 小时在相同授权范围内重新扫描一次。`auto_connect` 默认开启，随首次扫描授权一起确认；新出现的实例按上面的默认值自动接入，并在 `status` 中报告。自动接入**不**自动开启同步授权：该安装记为"待授权同步"，在 `status`、下一次交互式 CLI 命令与 MCP 工具说明中提示用户确认。
-- **用户意愿优先**：前台扫描保留已接入、未接入、主动断开和自动接入需人工处理的实例。交互中跳过只影响本轮，不写 `dismissed`；断开或连续自动接入失败会限制后台自动接入。`scan include` 可恢复自动接入资格；显式 `connect`、前台扫描对受限实例的手动确认和 Portal 的「重新接入」会显式恢复并接入所选实例，失败或取消保留原记录。显式接入只清除接入前已有的忽略状态；同一次显式接入在入口采集一次忽略快照并向下复用（CLI 由 `connect` 入口采集，Portal 复用扫描侧快照，后台接入不采集），接入期间新产生的忽略状态保留并撤销本次连接，后台扫描不恢复。扫描状态恢复或运行状态保存失败不回滚已完成的宿主接入，按部分失败报告，并分别以忽略恢复失败、运行状态保存失败提示对应恢复方式。页面交互见 [F01 个人记忆 Portal](../entry/F01-personal-memory-portal.md)。扫描输出把展示集合与接入集合分离：遍历全部探测结果，保留 `found` 作为探测状态，并为每个实例额外输出 `connection`（`eligible` / `connected` / `ignored` / `manual` / `disconnected` / `unavailable`）与 `action`；只有 `candidates` 返回的候选进入自动接入与确认。已忽略、已断开或需手动处理的实例仍会展示，但不会因重新出现在列表里而自动接入；已接入的实例显示为 `connected`，不重复接入；非 `found` 结果也继续展示。汇总按探测总数、候选数与仅展示数报告。恢复提示携带实际 `--home` 并按平台引用 key 与路径：POSIX 使用 shell 引用，Windows 明确面向 PowerShell 并按单引号字面量引用。`scan include` 除已忽略/需手动处理外，也接受按与扫描相同的 covered-instance 匹配语义核验到唯一真实 disconnected 安装记录的 key（不要求先写入 `dismissed`），未知 key 与歧义匹配均拒绝；旧记录无法唯一匹配时提示人工确认多个匹配安装，不把完整扫描当作隐式恢复步骤；普通扫描不把歧义断开自动写成已忽略，已写入的 dismissed 也仍需人工确认。展示状态与候选选择读同一份分类快照，接入执行阶段仍逐个实时复查授权与安装记录。
+- **用户意愿优先**：前台扫描保留已接入、未接入、主动断开和自动接入需人工处理的实例。交互中跳过只影响本轮，不写 `dismissed`；断开或连续自动接入失败会限制后台自动接入。`scan include` 可恢复自动接入资格；显式 `connect`、前台扫描对受限实例的手动确认和 Portal 的「重新接入」会显式恢复并接入所选实例，失败或取消保留原记录。显式接入只清除接入前已有的忽略状态；同一次显式接入在入口采集一次忽略快照并向下复用（CLI 由 `connect` 入口采集，Portal 复用扫描侧快照，后台接入不采集），接入期间新产生的忽略状态保留并撤销本次连接，后台扫描不恢复。扫描状态恢复或运行状态保存失败不回滚已完成的宿主接入，按部分失败报告，并分别以忽略恢复失败、运行状态保存失败提示对应恢复方式。页面交互见 [F01 个人记忆 Portal](../entry/F01-personal-memory-portal.md)。扫描输出把展示集合与接入集合分离：遍历全部探测结果，保留 `found` 作为探测状态，并为每个实例额外输出 `connection`（`eligible` / `connected` / `ignored` / `manual` / `disconnected` / `suspended` / `conflict` / `unavailable`）与 `action`；只有 `candidates` 返回的候选进入自动接入与确认。已忽略、已断开或需手动处理的实例仍会展示，但不会因重新出现在列表里而自动接入；已接入的实例显示为 `connected`，不重复接入；非 `found` 结果也继续展示。汇总按探测总数、候选数与仅展示数报告。恢复提示携带实际 `--home` 并按平台引用 key 与路径：POSIX 使用 shell 引用，Windows 明确面向 PowerShell 并按单引号字面量引用。`scan include` 除已忽略/需手动处理外，也接受按与扫描相同的 covered-instance 匹配语义核验到唯一主动断开的 disconnected 安装记录的 key（不要求先写入 `dismissed`），未知 key 与歧义匹配均拒绝；旧记录无法唯一匹配时提示人工确认多个匹配安装，不把完整扫描当作隐式恢复步骤；普通扫描不把歧义断开自动写成已忽略，已写入的 dismissed 也仍需人工确认。展示状态与候选选择读同一份分类快照，接入执行阶段仍逐个实时复查授权与安装记录。
 - **后台扫描与 Portal 使用相同的宿主目录。** 前台扫描将已指定的目录以 `JIUWEN_*_HOME` 为键写入 `scan.json` 的 `host_homes`。`jiuwen-memory portal` 向工作进程传递打开管理链接时指定的目录。Codex、DSH、Hermes 和 WorkBuddy 社区版分别接受 `CODEX_HOME`、`DSH_HOME`、`HERMES_HOME` 和 `WORKBUDDY_CONFIG_DIR`。同时设置时优先使用对应的 `JIUWEN_*_HOME`。后台子进程仅在当前环境未指定目录时使用授权单的值。`--dry-run` 只列出结果。
 - `scan revoke` 撤销持久扫描授权并停止定期扫描和自动接入。Portal 仍可由用户发起单次扫描或逐个接入。已有安装与同步授权分别用 `disconnect`、`sync revoke` 处理。
 
@@ -972,7 +1050,7 @@ WorkBuddy 尚未核实的 hook 与会话格式按 D14 的能力表返回"不支�
 
 D16 已完成仓库内实现与自动化测试；四家宿主的特征文件、默认路径与接管配置项在选定版本真机实测后再宣称完整交付。
 
-JiuwenSwarm 启用本机模式时经 `init`、`connect` 完成装配，并使用 Local home 的默认存储路径。安装后须能从干净环境运行 CLI、发现或拉起服务，并使用本机模板中已装配组件的数据去向声明。
+JiuwenSwarm 启用本机模式时使用 Local home 的默认存储路径，在服务运行后完成接入。安装后须能从干净环境运行 CLI、显式启动并发现服务，并使用本机模板中已装配组件的数据去向声明。
 
 ## 拒绝的方案
 
@@ -1130,7 +1208,7 @@ D15 当前实现与设计核对结果：
 **首版交付门槛（端到端，必须整条通过）**
 
 1. 准备以进程内 SDK 写入的旧任务与个人记忆。
-2. 通过 `init`、`connect` 启用 Local 服务，核对使用 Local home 的默认存储和新安装主体，旧 SDK 数据与授权仍留在原部署。由 JiuwenSwarm 在 Local 项目中创建任务 A，并写入事件与个人记忆。
+2. 由用户依次执行 `init`、`service start`、`connect`，让 JiuwenSwarm 复用独立服务，核对使用 Local home 的默认存储和新安装主体，旧 SDK 数据与授权仍留在原部署。由 JiuwenSwarm 在 Local 项目中创建任务 A，并写入事件与个人记忆。
 3. 完全退出 JiuwenSwarm，确认服务仍在运行。
 4. 一个此前从未绑定过任务 A 的 Agent（如 Codex），用自己的独立令牌找到任务 A，经用户确认后自绑定，并写入新事件。
 5. 重启服务和 JiuwenSwarm。
@@ -1143,11 +1221,11 @@ D15 当前实现与设计核对结果：
 
 **服务与生命周期**
 
-- 三个客户端并发拉起，只得到一个服务进程，其余连接成功。
-- 关掉拉起它的 JiuwenSwarm，服务继续运行，Codex 读写正常。
-- 服务重启后：令牌仍有效、对话原文和任务记录仍在、Portal 可再次打开。
+- 用户并发启动只得到一个服务进程。服务停止后，默认 `ensure_service`、第三方接入、Portal 和同步请求都不能启动服务。
+- 关闭 JiuwenSwarm 后，由其启动的服务和对应的 MCP 桥退出。用户独立启动后被复用的服务继续运行，Codex 读写正常。
+- 重启后，用户原有安装的令牌仍有效，临时接入旧令牌失效，已授权恢复的实例使用新令牌。对话与任务仍在，Portal 可再次打开。
 - 停机期间修改 md，重启后影子索引已对账。
-- kill -9 服务，下次使用自动拉起；未确认的接续写入按回执可核对恢复。
+- 服务被强制结束后，第三方不重新启动服务，由用户或 Swarm 再次启动；未确认的接续写入按回执可核对恢复。
 - 版本不匹配、数据目录权限过宽、端口被占用时给出明确错误。
 
 **身份与权限**
@@ -1220,7 +1298,7 @@ D15 当前实现与设计核对结果：
 | 视频接入 | 不在本期验收；JiuwenSwarm 本机模式暂不提供视频工具（见遗留） |
 | DSH | 在锁定版本上完成真机会话验收 |
 | macOS arm64、Windows 11 x64 | 真机验收 |
-| Linux | 自动拉起与常驻进入验收；`systemd-run --user` / systemd user 服务托管为尽力支持，不作为本期门槛 |
+| Linux | 显式启动与常驻进入验收；`systemd-run --user` / systemd user 服务托管为尽力支持，不作为本期门槛 |
 
 **宿主接入分层（D14）**
 

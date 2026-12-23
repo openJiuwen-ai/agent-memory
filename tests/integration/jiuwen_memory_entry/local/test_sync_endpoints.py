@@ -99,6 +99,7 @@ def _sync_home(tmp_path, request):
         )
     finally:
         store.close()
+    ensure_service(home, timeout=90, allow_start=True)
     yield home, token, source
     discovery = live_discovery(home)
     if discovery is not None:

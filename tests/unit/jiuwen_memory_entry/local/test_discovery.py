@@ -13,7 +13,9 @@ import pytest
 from jiuwen_memory_entry.local.discovery import (
     PROTOCOL_VERSION,
     Discovery,
+    ServiceUnavailable,
     clear_discovery,
+    ensure_service,
     live_discovery,
     probe,
     read_discovery,
@@ -136,7 +138,24 @@ def test_live_discovery_uses_probe(tmp_path):
             home, _discovery(port=stub.port, home=str(home.root.resolve()))
         )
         assert live_discovery(home) is not None
+        assert ensure_service(home).port == stub.port
     assert live_discovery(home) is None, "stale discovery must not count as live"
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_default_discovery_never_starts_or_replaces_a_service(tmp_path, monkeypatch, stale):
+    from jiuwen_memory_entry.local import discovery
+
+    home = _home(tmp_path)
+    if stale:
+        write_discovery(home, _discovery(home=home.canonical))
+    before = read_discovery(home)
+    monkeypatch.setattr(discovery, "probe", lambda _: False)
+    monkeypatch.setattr(discovery, "_start_locked", lambda *_: pytest.fail("unexpected startup"))
+    with pytest.raises(ServiceUnavailable, match="jiuwen-memory service start"):
+        ensure_service(home, timeout=5.0)
+    assert not home.start_lock.exists()
+    assert read_discovery(home) == before
 
 
 def test_local_service_prefers_the_previous_published_port(tmp_path):
@@ -242,7 +261,7 @@ def test_failed_start_leaves_a_diagnosable_service_log(tmp_path, monkeypatch, ex
 
     monkeypatch.setattr(discovery_module, "_spawn", fake_spawn)
     with pytest.raises(discovery_module.ServiceUnavailable) as error:
-        discovery_module.ensure_service(home, timeout=30)
+        discovery_module.ensure_service(home, timeout=30, allow_start=True)
     log = discovery_module.service_log_path(home)
     assert log.is_file(), "no service log was written"
     assert "Traceback" in log.read_text(encoding="utf-8")
@@ -267,7 +286,7 @@ def test_successful_systemd_handoff_waits_for_same_service(tmp_path, monkeypatch
     probes = iter([None, None, None, expected])
     monkeypatch.setattr(discovery_module, "live_discovery", lambda _: next(probes))
     monkeypatch.setattr(discovery_module, "_launch", launch)
-    assert discovery_module.ensure_service(home) == expected
+    assert discovery_module.ensure_service(home, allow_start=True) == expected
     assert launched == [process]
 
 
@@ -298,7 +317,7 @@ def test_systemd_start_failure_reports_log_without_relaunch(tmp_path, monkeypatc
     monkeypatch.setattr(discovery_module.subprocess, "Popen", launch)
     monkeypatch.setattr(discovery_module.subprocess, "run", status)
     with pytest.raises(discovery_module.ServiceUnavailable) as error:
-        discovery_module.ensure_service(home, timeout=2)
+        discovery_module.ensure_service(home, timeout=2, allow_start=True)
 
     assert str(log) in str(error.value)
     assert len(launches) == 1
@@ -332,7 +351,7 @@ def test_launch_anchors_relative_home_without_changing_caller_cwd(tmp_path, monk
     monkeypatch.setattr(discovery, "_spawn", spawn)
     ready = _discovery(home=str(home.root))
     monkeypatch.setattr(discovery, "live_discovery", lambda _: ready if commands else None)
-    assert discovery.ensure_service(relative, timeout=5) == ready, "service was not discovered"
+    assert discovery.ensure_service(relative, timeout=5, allow_start=True) == ready
     assert commands[0][-1] == str(home.root), "detached launcher must receive an absolute home"
     assert Path.cwd() == tmp_path, "launching the service changed the host directory"
 

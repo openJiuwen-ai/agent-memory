@@ -1,0 +1,1244 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Swarm is an explicit, single-Worker owner of a Local service."""
+
+import json
+import os
+import sys
+import threading
+import time
+from contextlib import ExitStack
+from dataclasses import asdict, replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from jiuwen_memory.api import ConflictError, LocalTokenStore, PermissionDeniedError, ValidationError
+from jiuwen_memory_entry.local import (
+    _swarm,
+    _swarm_connections,
+    cli,
+    discovery,
+    install,
+    portal_agents,
+    portal_imports,
+    scan,
+)
+from jiuwen_memory_entry.local import (
+    service as service_module,
+)
+from jiuwen_memory_entry.local._swarm import (
+    _bridge_lock,
+    _bridge_retired,
+    _check_connection,
+    _owner,
+    _publish_swarm,
+    _read,
+    _worker_alive,
+)
+from jiuwen_memory_entry.local._swarm_connections import (
+    _restore_clients,
+    _resume,
+    _set_restore,
+    _suspend_clients,
+)
+from jiuwen_memory_entry.local.client import ServiceClient
+from jiuwen_memory_entry.local.discovery import (
+    _SWARM_GENERATION,
+    _SWARM_SESSION,
+    _WORKER_CLIENT,
+    _confirm_stopping,
+    _interpreter,
+    _swarm_managed,
+)
+from jiuwen_memory_entry.local.home import (
+    DEFAULT_MODEL,
+    MemoryHome,
+    _write_private,
+    init_home,
+)
+from jiuwen_memory_entry.local.hosts import NATIVE_HOST_HOMES, configured_host_home
+from jiuwen_memory_entry.local.install import (
+    _configured_bridge,
+    _entry_record,
+    _host_install,
+    _load_install,
+    _revoke_install_token,
+    _settings,
+    _token_db,
+    _update_record,
+)
+from jiuwen_memory_entry.local.locks import file_lock
+from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, portal_action
+from jiuwen_memory_entry.local.portal_catalog import client_cards
+from jiuwen_memory_entry.local.scan import _blocking_reason
+from jiuwen_memory_entry.local.service import LocalService, _LocalHttpServer
+from jiuwen_memory_entry.local.sync.grant import new_grant
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    directory = tmp_path / "codex"
+    directory.mkdir()
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(directory))
+    memory = MemoryHome(tmp_path / "memory")
+    init_home(memory, document_root=tmp_path / "docs", model=DEFAULT_MODEL)
+    return memory
+
+
+def _install(home, host="codex", profile=""):
+    ref = install.InstanceRef(host, str(home.root.parent / host), profile=profile)
+    record = install.step_install_id(
+        home, host, capture=None, project="default", org="local", instance=ref, hooks=False,
+        worker_scoped=host != "jiuwenswarm", profile=profile,
+    )
+    token = install.step_token(home, record)
+    return _update_record(home, record, state=install.STATE_CONNECTED), token
+
+
+def test_worker_identity_uses_generation_and_lock_not_pid(home):
+    marker = home.run_dir / _SWARM_SESSION
+    marker.write_text(json.dumps({"generation": "first", "pid": os.getpid()}), encoding="utf-8")
+    with file_lock(home.run_dir / "swarm-worker.lock"):
+        assert _worker_alive(home, "first")
+        assert not _worker_alive(home, "other")
+        renewed = {"generation": "second", "pid": os.getpid()}
+        marker.write_text(json.dumps(renewed), encoding="utf-8")
+        with pytest.raises(discovery.ServiceUnavailable):
+            _check_connection(home, "first")
+    assert not _worker_alive(home, "second")
+    # A crashed launch ticket cannot reserve the data directory.
+    assert not _swarm_managed(home)
+    assert _check_connection(home) == ""
+
+
+@pytest.fixture
+def running(home):
+    (home.run_dir / _SWARM_SESSION).write_text('{"generation":"first"}', encoding="utf-8")
+    with file_lock(home.run_dir / "swarm-worker.lock"):
+        yield home
+
+
+def test_frozen_init_does_not_register_the_host_binary(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "WorkSwarm.exe"))
+    home = MemoryHome(tmp_path / "memory")
+    init_home(home, document_root=tmp_path / "docs", model=DEFAULT_MODEL)
+    assert not home.interpreter_file.exists()
+    home.interpreter_file.write_text(sys.executable, encoding="utf-8")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python.exe"))
+    assert _interpreter(home) == sys.executable
+
+
+def test_borrowing_is_non_owning_and_stopping_service_is_not_replaced(home, monkeypatch):
+    existing = discovery.Discovery(os.getpid(), 42, 1, "nonce", home.canonical, 1)
+    monkeypatch.setattr(discovery, "live_discovery", lambda _: existing)
+    with ExitStack() as worker:
+        assert discovery.ensure_service(home, swarm_worker=worker) is existing
+    assert not _owner(home)
+    monkeypatch.setattr(discovery, "live_discovery", lambda _: None)
+    with file_lock(home.run_dir / "local-server.lock"), ExitStack() as worker:
+        with pytest.raises(discovery.ServiceUnavailable, match="adopt"):
+            discovery.ensure_service(home, swarm_worker=worker)
+    assert not _owner(home)
+
+
+def test_stack_only_releases_ownership_without_waiting_for_process(home, monkeypatch):
+    service = discovery.Discovery(os.getpid(), 42, 1, "nonce", home.canonical, 1)
+
+    def launch(directory, deadline, timeout, *, swarm_generation):
+        assert _worker_alive(directory, swarm_generation)
+        server.enter_context(file_lock(home.run_dir / "local-server.lock"))
+        _publish_swarm(directory, swarm_generation, service.instance_nonce, "ready")
+        return service
+
+    monkeypatch.setattr(_swarm, "_start_locked", launch)
+    with ExitStack() as server, ExitStack() as worker:
+        bound = discovery.ensure_service(home, swarm_worker=worker)
+        assert bound.started_by_worker and bound.payload() == service.payload()
+        generation = _owner(home)
+        worker.close()
+        worker.close()
+        assert not _worker_alive(home, generation)
+
+
+@pytest.mark.parametrize("state", ["closed", "failed", "stale_ready"])
+def test_startup_fails_promptly_when_service_exits(home, monkeypatch, state):
+    service = discovery.Discovery(os.getpid(), 42, 1, "nonce", home.canonical, 1)
+
+    def launch(directory, deadline, timeout, *, swarm_generation):
+        if state == "stale_ready":
+            _publish_swarm(directory, swarm_generation, service.instance_nonce, "ready")
+        else:
+            server.enter_context(file_lock(directory.run_dir / "local-server.lock"))
+            _publish_swarm(directory, swarm_generation, service.instance_nonce, state)
+        return service
+
+    monkeypatch.setattr(_swarm, "_start_locked", launch)
+    with ExitStack() as server, ExitStack() as worker:
+        with pytest.raises(discovery.ServiceUnavailable, match="exited|stopped"):
+            discovery.ensure_service(home, swarm_worker=worker, timeout=1)
+        assert not _worker_alive(home, _owner(home))
+
+
+@pytest.mark.parametrize("winerror", [5, 32, 13])
+def test_ticket_read_only_retries_transient_windows_errors(home, monkeypatch, winerror):
+    path = home.run_dir / _SWARM_SESSION
+    path.write_text('{"generation":"current"}', encoding="utf-8")
+    original = Path.read_text
+    attempts = []
+
+    def read(file, **kwargs):
+        attempts.append(file)
+        if len(attempts) == 1:
+            error = PermissionError("file busy")
+            error.winerror = winerror
+            raise error
+        return original(file, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    if winerror == 13:
+        with pytest.raises(PermissionError):
+            _owner(home)
+        assert attempts == [path]
+    else:
+        assert _owner(home) == "current"
+        assert attempts == [path, path]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows exclusive sharing mode")
+def test_result_read_retries_a_real_windows_sharing_violation(home, monkeypatch):
+    import win32con
+    import win32file
+
+    _publish_swarm(home, "first", "service", "ready")
+    path = home.run_dir / "swarm-result.json"
+    with ExitStack() as locked:
+        handle = win32file.CreateFile(
+            str(path), win32con.GENERIC_READ, 0, None, win32con.OPEN_EXISTING, 0, None,
+        )
+        locked.callback(handle.Close)
+        with pytest.raises(PermissionError):
+            path.read_text(encoding="utf-8")
+        # Release only after the actual failing open has requested a retry.
+        monkeypatch.setattr(time, "sleep", lambda _: locked.close())
+        assert _read(home, path.name)["state"] == "ready"
+
+
+def test_exception_after_ready_publishes_failure_and_pending_cleanup(home, running, monkeypatch):
+    monkeypatch.setenv(_SWARM_GENERATION, "first")
+    record, _ = _install(home)
+    service = LocalService(home)
+
+    def fail_reload():
+        _publish_swarm(home, "first", service.nonce, "ready")
+        raise RuntimeError("reload failed")
+
+    monkeypatch.setattr(service, "_install_signals", lambda: None)
+    monkeypatch.setattr(service, "_assemble", fail_reload)
+    with file_lock(home.installs_dir / record.install_id / "sync.lock"):
+        with pytest.raises(RuntimeError, match="reload failed"):
+            service.serve()
+    assert not _owner(home)
+    assert _read(home, "swarm-result.json") == {
+        "generation": "first", "instance_nonce": service.nonce,
+        "state": "failed", "pending": [record.install_id],
+    }
+
+
+def test_nonzero_start_exit_releases_ticket_and_publishes_failure(
+    home, running, monkeypatch,
+):
+    monkeypatch.setenv(_SWARM_GENERATION, "first")
+    service = LocalService(home)
+    # Dreaming now retries in the same process. Even the old exit code is terminal.
+    monkeypatch.setattr(service, "_serve", lambda: 3)
+    assert service.serve() == 3
+    assert not _owner(home)
+    assert _read(home, "swarm-result.json").get("state") == "failed"
+
+
+def test_failed_terminal_write_preserves_the_service_exception(home, running, monkeypatch):
+
+    monkeypatch.setenv(_SWARM_GENERATION, "first")
+    service = LocalService(home)
+
+    def fail():
+        raise RuntimeError("assembly failed")
+
+    def unavailable(*args, **kwargs):
+        raise PermissionError("result unavailable")
+
+    monkeypatch.setattr(service, "_serve", fail)
+    monkeypatch.setattr(service_module, "_publish_swarm", unavailable)
+    with pytest.raises(RuntimeError, match="assembly failed"):
+        service.serve()
+    assert not _owner(home)
+
+
+def test_borrowed_bridge_stop_is_scoped_to_executable_and_service(home, monkeypatch):
+    existing = discovery.Discovery(os.getpid(), 42, 1, "nonce", home.canonical, 1)
+    monkeypatch.setattr(discovery, "live_discovery", lambda _: existing)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(home.root / "v1" / "workswarm.exe"))
+    lock = _bridge_lock(existing)
+    assert not _bridge_retired(home, lock)
+    with ExitStack() as worker:
+        discovery.ensure_service(home, swarm_worker=worker)
+        assert not _bridge_retired(home, lock)
+    assert _bridge_retired(home, lock)
+    other = replace(existing, instance_nonce="next")
+    assert not _bridge_retired(home, _bridge_lock(other))
+    monkeypatch.setattr(sys, "executable", str(home.root / "v2" / "workswarm.exe"))
+    assert not _bridge_retired(home, _bridge_lock(existing))
+    monkeypatch.setattr(sys, "frozen", False)
+    assert not _bridge_retired(home, _bridge_lock(existing))
+
+
+def test_bad_worker_argument_does_not_claim_a_standalone_home(home):
+    with pytest.raises(TypeError, match="ExitStack"):
+        discovery.ensure_service(home, swarm_worker=True)
+    assert not _swarm_managed(home)
+
+
+def test_worker_dying_during_its_own_install_does_not_suspend_swarm(home, monkeypatch):
+    marker = home.run_dir / _SWARM_SESSION
+    marker.write_text('{"generation":"first"}', encoding="utf-8")
+    issue = install.step_token
+
+    def expire_worker(directory, record):
+        token = issue(directory, record)
+        marker.write_text('{"generation":"next"}', encoding="utf-8")
+        return token
+
+    service = discovery.Discovery(os.getpid(), 42, 1, "nonce", home.canonical, 1)
+    monkeypatch.setattr(discovery, "live_discovery", lambda _: service)
+    monkeypatch.setattr(install, "step_token", expire_worker)
+    with file_lock(home.run_dir / "swarm-worker.lock"):
+        result = install.connect(home, "jiuwenswarm", write_host_config=False)
+    assert result.state == "incomplete" and result.install_id
+    assert not _load_install(home, result.install_id).swarm_pending
+
+
+@pytest.mark.parametrize("failure", ["revoke", "record"])
+def test_connect_keeps_original_error_when_cleanup_fails(home, running, monkeypatch, failure):
+    service = discovery.Discovery(os.getpid(), 42, 1, "nonce", home.canonical, 1)
+    monkeypatch.setattr(discovery, "live_discovery", lambda _: service)
+    issue = install.step_token
+
+    def fail_cleanup(*args, **kwargs):
+        raise OSError("secondary failure")
+
+    def expire_worker(directory, record):
+        token = issue(directory, record)
+        (home.run_dir / _SWARM_SESSION).unlink()
+        return token
+
+    monkeypatch.setattr(install, "step_token", expire_worker)
+    operation = "_revoke_install_token" if failure == "revoke" else "_update_record"
+    with monkeypatch.context() as errors:
+        errors.setattr(install, operation, fail_cleanup)
+        result = install.connect(home, "codex", hooks=False)
+    assert result.state == "incomplete" and "no longer accepting" in result.message
+    key = result.install_id
+    if failure == "revoke":
+        assert _load_install(home, key).swarm_pending == "cleanup"
+    else:
+        token = (home.installs_dir / key / "token").read_text(encoding="utf-8").strip()
+        store = LocalTokenStore(_token_db(home, _settings(home)))
+        try:
+            assert store.resolve(token) is None
+        finally:
+            store.close()
+    assert not _suspend_clients(home, before_start=True)
+    assert _load_install(home, key).swarm_pending == "paused"
+
+
+def test_transport_error_does_not_suspend_a_live_worker(home, running, monkeypatch):
+    service = discovery.Discovery(os.getpid(), 42, 1, "nonce", home.canonical, 1)
+
+    def offline(*args):
+        raise discovery.ServiceUnavailable("temporary failure")
+
+    monkeypatch.setattr(discovery, "live_discovery", lambda _: service)
+    monkeypatch.setattr(install, "step_token", offline)
+    result = install.connect(home, "codex", hooks=False)
+    assert result.state == "incomplete" and result.message == "temporary failure"
+    assert not _load_install(home, result.install_id).swarm_pending
+
+
+def test_disconnect_waits_for_reload_before_immediate_reconnect(home, monkeypatch):
+    record, _ = _install(home)
+    _, survivor = _install(home, "hermes")
+    service = discovery.Discovery(os.getpid(), 42, 1, "nonce", home.canonical, 1)
+    seen = []
+
+    class Reloading:
+        def __init__(self, instance, token):
+            assert instance == service and token == survivor
+
+        @staticmethod
+        def reload():
+            return {"target_generation": 2}
+
+        @staticmethod
+        def status():
+            seen.append(len(seen))
+            if len(seen) == 2:
+                raise discovery.ServiceUnavailable("rebinding")
+            return {"instance_nonce": "nonce", "reload_generation": seen[-1]}
+
+    monkeypatch.setattr(discovery, "live_discovery", lambda _: service)
+    monkeypatch.setattr(install, "ServiceClient", Reloading)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    assert not install.disconnect(home, record.install_id)
+    assert seen == [0, 1, 2]
+
+
+@pytest.mark.parametrize(("host", "profile"), [("dsh", "desktop"), ("codex", "")])
+def test_pending_cleanup_reserves_instance_without_exposing_connection_actions(
+    home, running, monkeypatch, host, profile,
+):
+    record, _ = _install(home, host, profile)
+    monkeypatch.setenv(f"JIUWEN_{host.upper()}_HOME", record.instance.config_root)
+    key = record.install_id
+    raw = asdict(record.instance)
+    result = scan.ProbeResult(host, raw, (), (), (), "found")
+    report = scan.ScanReport([result], [], [])
+    snapshot = portal_agents.scan_snapshot(report)
+    with file_lock(home.installs_dir / key / "sync.lock"):
+        assert _suspend_clients(home) == [key]
+    pending = _load_install(home, key)
+    assert pending.state == "connected" and pending.swarm_pending == "cleanup"
+    for current in (True, False):
+        cards = client_cards(snapshot, [pending], scan_current=current)
+        card = next(c for c in cards if c["host"] == host and c["found"])
+        assert card["status"] == "cleanup"
+        assert card["target"] is None and "verify_target" not in card
+    classified = scan.classify_results(home, report, scan.ScanGrant())[0]
+    assert classified.state == "conflict" and classified.install_issue == "cleanup_incomplete"
+    assert not classified.can_include
+    assert portal_agents.run_action(home, "verify", key)["issues"] == ["target_changed"]
+    for state in ("connected", "installing", "disconnected"):
+        _update_record(home, record, state=state)
+        with pytest.raises(ConflictError, match="complete Swarm cleanup"):
+            install.step_install_id(
+                home, host, capture=None, project="default", org="local",
+                instance=record.instance, profile=profile,
+            )
+    assert _suspend_clients(home, retry_only=True) == []
+    assert _load_install(home, key).swarm_pending == "paused"
+
+
+def test_status_does_not_probe_worker_lock_but_a_mutation_checks_generation(home, monkeypatch):
+    operator = PortalAgentConnections(
+        home, lambda *_: True, stopping=threading.Event(), worker_generation=lambda: "old",
+    )
+    record, _ = _install(home)
+    with monkeypatch.context() as polling:
+        polling.setattr(_swarm, "_held", lambda *_: pytest.fail("unexpected lock probe"))
+        assert operator.request({}, "op")["swarm_managed"]
+    with pytest.raises(discovery.ServiceUnavailable):
+        operator.request(
+            {"action": "set_restore", "target": record.install_id, "swarm_restore": True}, "op",
+        )
+    assert not _load_install(home, record.install_id).swarm_restore
+
+
+@pytest.mark.parametrize(
+    ("host", "profile", "edition", "variable"),
+    [
+        ("dsh", "desktop", "", "JIUWEN_DSH_HOME"),
+        ("hermes", "default", "", "JIUWEN_HERMES_HOME"),
+        ("workbuddy", "", "community", "JIUWEN_WORKBUDDY_HOME"),
+        ("workbuddy", "", "enterprise", "JIUWEN_CODEBUDDY_HOME"),
+    ],
+)
+def test_restore_home_only_applies_to_current_operation(
+    home, monkeypatch, host, profile, edition, variable,
+):
+    root = (home.root.parent / host).resolve()
+    root.mkdir()
+    ref = install.InstanceRef(host, str(root), profile=profile, edition=edition)
+    record, _ = _install(home)
+    approved = replace(record, host=host, instance=ref)
+    monkeypatch.delenv(variable, raising=False)
+    native_variable = NATIVE_HOST_HOMES.get(variable)
+    if native_variable:
+        monkeypatch.delenv(native_variable, raising=False)
+
+    def probe(directory, item, stopping):
+        assert install.host_directory_matches(install.install_instance_ref(item))
+        assert configured_host_home(variable) == str(root)
+        assert not configured_host_home(variable, os.environ)
+        raise ConflictError(message="probe failed")
+
+    monkeypatch.setattr(_swarm_connections, "_resume_instance", probe)
+    with pytest.raises(ConflictError, match="probe failed"):
+        _resume(home, approved, threading.Event())
+    assert not configured_host_home(variable)
+
+
+@pytest.mark.parametrize(
+    "change", ["sync", "project", "instance", "actor", "connector", "hooks", "consent"],
+)
+def test_restore_checks_grant_after_lock_and_uses_latest_sync_metadata(home, monkeypatch, change):
+    record, _ = _install(home)
+    _set_restore(home, record.install_id, True)
+    assert not _suspend_clients(home)
+    paused = _load_install(home, record.install_id)
+    changes = {
+        "sync": {"sync": {"interval": 300}},
+        "project": {"project": "other"},
+        "instance": {"instance": replace(record.instance, config_root=str(home.root))},
+        "actor": {"actor": replace(record.actor, user="other")},
+        "connector": {"connector_id": "other"},
+        "hooks": {"hooks": not record.hooks},
+        "consent": {"swarm_restore": False},
+    }
+    update = changes.get(change)
+    assert update is not None, f"unknown grant change: {change}"
+    fresh = _update_record(home, paused, **update)
+    resumed = []
+    monkeypatch.setattr(_swarm_connections, "_clients", lambda _: [paused])
+    monkeypatch.setattr(_swarm_connections, "_resume", lambda _, item, stop: resumed.append(item))
+    _restore_clients(home, threading.Event())
+    assert resumed == ([fresh] if change == "sync" else [])
+
+
+def test_suspend_excludes_swarm_and_blocks_scan_even_for_included_clients(home, monkeypatch):
+    record, token = _install(home)
+    own, own_token = _install(home, "jiuwenswarm")
+    assert not _suspend_clients(home)
+    store = LocalTokenStore(_token_db(home, _settings(home)))
+    try:
+        assert store.resolve(token) is None
+        assert store.resolve(own_token).actor == own.actor
+    finally:
+        store.close()
+    paused = _load_install(home, record.install_id)
+    assert paused.swarm_pending == "paused" and not paused.swarm_restore
+    assert _load_install(home, own.install_id) == own
+    result = scan.ProbeResult(
+        host="codex", instance={"config_root": record.instance.config_root},
+        evidence=(), memory_roots=(), importable=(), state="found",
+    )
+    key = scan.instance_key("codex", asdict(record.instance))
+    grant = scan.ScanGrant(allowed=True, included=(key,))
+    assert _blocking_reason([paused], result, grant)[0] == "suspended"
+    assert not _blocking_reason([paused], result, grant, allow_suspended=True)[0]
+    monkeypatch.setattr(_swarm_connections, "_resume", lambda *_: pytest.fail("no consent"))
+    _restore_clients(home, threading.Event())
+    assert not _suspend_clients(home)
+
+
+def test_conflict_retries_without_overwriting_user_changes_or_leaving_access(home):
+    record, token = _install(home)
+    writer = install.HOSTS["codex"].mcp_writer()
+    entries = writer.merge(_host_install(home, record))
+    _update_record(home, record, entries=[_entry_record(e) for e in entries])
+    config = home.root.parent / "codex" / "config.toml"
+    original = config.read_text(encoding="utf-8")
+    edited = original.replace("command =", 'extra = "custom"\ncommand =')
+    assert edited != original
+    config.write_text(edited, encoding="utf-8")
+    key = record.install_id
+    _set_restore(home, key, True)
+    assert _suspend_clients(home) == [key]
+    assert config.read_text(encoding="utf-8") == edited
+    pending = _load_install(home, key)
+    assert pending.swarm_pending == "cleanup" and pending.swarm_restore
+    store = LocalTokenStore(_token_db(home, _settings(home)))
+    try:
+        assert store.resolve(token) is None
+    finally:
+        store.close()
+    config.write_text(original, encoding="utf-8")
+    assert _suspend_clients(home, retry_only=True) == []
+    assert _load_install(home, key).swarm_pending == "paused"
+    install.disconnect(home, key)
+    removed = _load_install(home, key)
+    assert not removed.swarm_restore and not removed.swarm_pending
+
+
+def test_recovery_rechecks_client_and_supports_operator_opt_out(home, monkeypatch):
+    record, _ = _install(home)
+    operator = PortalAgentConnections(
+        home, lambda user, _: user == "op", stopping=threading.Event(),
+        worker_generation=lambda: generation,
+    )
+    consent = {"action": "set_restore", "target": record.install_id, "swarm_restore": True}
+    generation = ""
+    with pytest.raises(ValidationError):
+        operator.request(consent, "op")
+    generation = "first"
+    (home.run_dir / _SWARM_SESSION).write_text('{"generation":"first"}', encoding="utf-8")
+    with file_lock(home.run_dir / "swarm-worker.lock"):
+        _check_recovery(home, monkeypatch, operator, record, consent)
+
+
+def _check_recovery(home, monkeypatch, operator, record, consent):
+    with pytest.raises(PermissionDeniedError):
+        operator.request(consent, "client")
+    with pytest.raises(ValidationError):
+        portal_action({**consent, "swarm_restore": "false"})
+    assert operator.request(consent, "op")["swarm_restore"] == [record.install_id]
+    assert not _suspend_clients(home)
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(home.root.parent / "another-client"))
+    _restore_clients(home, threading.Event())
+    status = operator.request({}, "op")
+    assert status["swarm_pending"] == [
+        {"host": record.host, "target": record.install_id, "state": "restore_failed"}
+    ]
+    assert not operator.request({**consent, "swarm_restore": False}, "op")["swarm_pending"]
+    assert "swarm_pending" not in operator.request({}, "client")
+
+
+def test_preflight_fails_closed_and_still_cleans_other_hosts(home, monkeypatch):
+    first, _ = _install(home)
+    second, _ = _install(home, "hermes")
+    revoke = _revoke_install_token
+
+    def fail_one(directory, client):
+        if client.install_id == first.install_id:
+            raise OSError("test revocation failure")
+        revoke(directory, client)
+
+    monkeypatch.setattr(install, "_revoke_install_token", fail_one)
+    with pytest.raises(ConflictError):
+        _suspend_clients(home, before_start=True)
+    assert _load_install(home, first.install_id).swarm_pending == "cleanup"
+    assert _load_install(home, second.install_id).swarm_pending == "paused"
+
+
+@pytest.mark.parametrize(
+    ("consented", "state", "saved"),
+    [
+        (True, "complete", True), (True, "partial", True),
+        (False, "complete", False), (True, "incomplete", False),
+    ],
+)
+def test_only_successful_selected_connection_saves_consent(
+    home, running, monkeypatch, consented, state, saved
+):
+    record, _ = _install(home)
+    instance = {"config_root": record.instance.config_root}
+    found = scan.ProbeResult("codex", instance, (), (), (), "found")
+    target = portal_agents.probe_target("codex", instance)
+    outcome = scan.ConnectOutcome("key", "codex", record.install_id, state)
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _: scan.ScanReport([found], [], []))
+    monkeypatch.setattr(portal_agents, "connect_results", lambda *a, **kw: [outcome])
+    portal_agents.run_action(home, "connect", target, swarm_restore=consented)
+    assert _load_install(home, record.install_id).swarm_restore is saved
+
+
+def test_locked_client_is_revoked_and_can_be_retried_by_operator(home, running):
+    record, token = _install(home)
+    key = record.install_id
+    with file_lock(home.installs_dir / key / "sync.lock"):
+        assert _suspend_clients(home) == [key]
+        store = LocalTokenStore(_token_db(home, _settings(home)))
+        try:
+            assert store.resolve(token) is None
+        finally:
+            store.close()
+    operator = PortalAgentConnections(
+        home, lambda *_: True, stopping=threading.Event(), worker_generation=lambda: "first",
+    )
+    assert operator.request({}, "op")["swarm_pending"][0]["state"] == "cleanup"
+    operator.request({"action": "retry_swarm"}, "op")
+    deadline = time.monotonic() + 5
+    while operator.busy and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not operator.busy
+    assert not operator.request({}, "op")["swarm_pending"]
+    assert _load_install(home, key).swarm_pending == "paused"
+
+
+def test_does_not_suspend_preexisting_installations(home):
+    permanent, token = _install(home, "hermes")
+    permanent = _update_record(home, permanent, worker_scoped=False)
+    temporary, _ = _install(home)
+    with pytest.raises(ConflictError):
+        _set_restore(home, permanent.install_id, True)
+    assert not _suspend_clients(home)
+    assert _load_install(home, temporary.install_id).swarm_pending == "paused"
+    assert _load_install(home, permanent.install_id) == permanent
+    store = LocalTokenStore(_token_db(home, _settings(home)))
+    try:
+        assert store.resolve(token).actor == permanent.actor
+    finally:
+        store.close()
+
+
+def test_host_adapters_and_legacy_ensure_never_start_a_service(home, monkeypatch):
+    import io
+
+    from jiuwen_memory_adapter.continuity.mcp import _connect
+    from jiuwen_memory_adapter.hermes.provider import JiuwenMemoryProvider
+
+    codex, _ = _install(home)
+    hermes, _ = _install(home, "hermes")
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(home.root))
+    monkeypatch.setenv("JIUWEN_MEMORY_INSTALL", codex.install_id)
+    monkeypatch.delenv("JIUWEN_MEMORY_HTTP_URL", raising=False)
+    monkeypatch.setattr(discovery, "_start_locked", lambda *_: pytest.fail("unexpected startup"))
+    payload = io.BytesIO(b'{"prompt":"hello","session_id":"test","turn_id":"1"}')
+    with io.TextIOWrapper(payload, encoding="utf-8") as stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        assert cli.main(["service", "ensure", "--home", str(home.root)]) == 1
+        assert cli.main(["service", "status", "--home", str(home.root)]) == 1
+        assert cli.main(["hook", "codex", "UserPromptSubmit", "--install", codex.install_id]) == 2
+    with pytest.raises(discovery.ServiceUnavailable):
+        _connect()
+    # A previously installed Hermes adapter can call this Python API directly.
+    with pytest.raises(discovery.ServiceUnavailable, match="jiuwen-memory service start"):
+        discovery.ensure_service(home, timeout=5.0)
+    provider = JiuwenMemoryProvider(home=home.root, install_id=hermes.install_id)
+    assert provider.prefetch("hello") == ""
+    assert not home.discovery_file.exists()
+
+
+@pytest.mark.parametrize("action", ["start", "restart"])
+def test_explicit_service_commands_can_launch(home, monkeypatch, action):
+    starts = []
+
+    def launch(directory, _deadline, _timeout):
+        starts.append(directory)
+        return discovery.Discovery(
+            pid=123, port=1234, protocol=1, instance_nonce="test",
+            home=directory.canonical, started_at=1.0,
+        )
+
+    monkeypatch.setattr(discovery, "_start_locked", launch)
+    assert cli.main(["service", action, "--home", str(home.root)]) == 0
+    assert starts == [home]
+
+
+def test_offline_management_does_not_create_credentials_or_start(home, monkeypatch, capsys):
+    monkeypatch.setattr(discovery, "_start_locked", lambda *_: pytest.fail("unexpected startup"))
+    assert cli.main(["portal", "--home", str(home.root)]) == 1
+    assert "jiuwen-memory service start" in capsys.readouterr().err
+    result = install.connect(home, "codex", hooks=False, confirm=lambda _text: True)
+    assert result.state == "incomplete" and not result.install_id
+    assert "jiuwen-memory service start" in result.message
+    assert not list(home.installs_dir.glob("*/install.json"))
+    assert not list(home.installs_dir.glob("*/token"))
+    assert not (home.run_dir / "portal-operator").exists()
+
+
+def test_worker_exit_fences_delayed_scan_in_same_directory(home, monkeypatch):
+    monkeypatch.setenv(_WORKER_CLIENT, "stopped")
+    with pytest.raises(discovery.ServiceUnavailable):
+        _check_connection(home)
+    with pytest.raises(discovery.ServiceUnavailable):
+        discovery.ensure_service(home, allow_start=True)
+
+
+def test_provider_cannot_orphan_a_replacement_if_service_exits_before_worker(home, monkeypatch):
+    monkeypatch.setattr(discovery, "_start_locked", lambda *_: pytest.fail("unexpected startup"))
+    with file_lock(home.run_dir / "swarm-worker.lock"):
+        with pytest.raises(discovery.ServiceUnavailable):
+            discovery.ensure_service(home, allow_start=True)
+    assert not _swarm_managed(home)
+
+
+@pytest.mark.parametrize("state", ["paused", "restore_failed"])
+def test_persisted_scan_preserves_recovery_consent(home, state):
+    record, _ = _install(home)
+    _set_restore(home, record.install_id, True)
+    assert not _suspend_clients(home)
+    paused = _update_record(home, record, swarm_pending=state)
+    found = scan.ProbeResult("codex", asdict(record.instance), (), (), (), "found")
+    key = scan.instance_key("codex", found.instance)
+    grant = scan.ScanGrant(allowed=True, auto_connect=True, included=(key,))
+    scan.save_scan_grant(home, grant)
+    report = scan.ScanReport([found], [], [])
+    selection = scan.classify_and_select(home, report, grant)
+    assert selection.connections[0].state == "suspended"
+    assert not selection.connections[0].can_include and not selection.candidates
+    assert not scan.include_instance(home, key)
+    assert scan.load_scan_grant(home) == grant
+    assert _load_install(home, record.install_id) == paused and paused.swarm_restore
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_unconfirmed_reconnect_preserves_grants_connector_and_revoked_token(
+    home, running, monkeypatch, fail,
+):
+    record, token = _install(home)
+    install.step_connector(home, record)
+    _update_record(home, record, sync={"interval": 120}, swarm_restore=True)
+    assert not _suspend_clients(home)
+    key = record.install_id
+    paused = _load_install(home, key)
+    original = home.service_config.read_bytes()
+    monkeypatch.setattr(discovery, "live_discovery", lambda _: object())
+    decisions = []
+
+    def confirm(prompt):
+        decisions.append(prompt)
+        assert _load_install(home, key) == paused
+        if fail:
+            raise ValueError("confirmation failed")
+        return False
+
+    result = install.connect(home, "codex", hooks=False, confirm=confirm)
+    assert decisions and result.state == ("incomplete" if fail else "aborted"), result
+    assert _load_install(home, key) == paused
+    assert home.service_config.read_bytes() == original
+    assert (home.installs_dir / key / "token").read_text(encoding="utf-8").strip() == token
+    store = LocalTokenStore(_token_db(home, _settings(home)))
+    try:
+        assert store.resolve(token) is None
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("pause", [False, True])
+def test_sync_revoke_none_does_not_require_a_running_service(home, monkeypatch, pause):
+    record, _ = _install(home)
+    grant = new_grant([record.instance.config_root], types=None, target_space="default")
+    install.set_sync_grant(home, record.install_id, grant)
+    if pause:
+        assert not _suspend_clients(home)
+    monkeypatch.setattr(cli, "ensure_service", lambda *_: pytest.fail("unexpected discovery"))
+    assert cli.main(["sync", "revoke", "codex", "--home", str(home.root)]) == 0
+    after = _load_install(home, record.install_id)
+    assert after.sync["revoked"] and after.sync["version"] == grant.version + 1
+    assert bool(after.swarm_pending) == pause
+
+
+def test_portal_reports_restore_conflict_separately(home, running, monkeypatch):
+    record, _ = _install(home)
+    instance = {"config_root": record.instance.config_root}
+    found = scan.ProbeResult("codex", instance, (), (), (), "found")
+    outcome = scan.ConnectOutcome("key", "codex", record.install_id, "complete")
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _: scan.ScanReport([found], [], []))
+    monkeypatch.setattr(portal_agents, "connect_results", lambda *a, **kw: [outcome])
+
+    def conflict(*args):
+        raise ConflictError(message="already locked")
+
+    monkeypatch.setattr(portal_agents, "_set_restore", conflict)
+    target = portal_agents.probe_target("codex", instance)
+    result = portal_agents.run_action(home, "connect", target, swarm_restore=True)
+    assert result["issues"] == ["restore_not_saved"] and result["snapshot"]
+    assert _load_install(home, record.install_id) == record
+
+
+def test_existing_bridge_keeps_its_interpreter_across_cli_processes(home, monkeypatch):
+    packaged = str(home.root.parent / "JiuwenSwarm.exe")
+    with monkeypatch.context() as worker:
+        worker.setattr(sys, "executable", packaged)
+        record, _ = _install(home)
+        install.HOSTS["codex"].mcp_writer().merge(_host_install(home, record))
+    current = _load_install(home, record.install_id)
+    assert _configured_bridge(home, current).interpreter == packaged
+    # A historical independent install may also name an old Swarm release.
+    legacy = _update_record(home, current, worker_scoped=False, bridge_interpreter="")
+    home.interpreter_file.write_text(packaged, encoding="utf-8")
+    assert _configured_bridge(home, legacy).interpreter == packaged
+    assert install.current_mcp_config_matches(home, legacy, legacy.instance)
+    assert _interpreter(home) == sys.executable
+    host = _host_install(home, legacy)
+    writer = install.HOSTS["codex"].mcp_writer()
+    writer.merge(host)
+    assert writer.verify(host) and host.mcp_server()["command"] == sys.executable
+    assert not host.owned_mcp_server({**host.mcp_server(), "command": "other.exe"})
+
+
+@pytest.mark.parametrize("failure", [PermissionError, ValueError])
+def test_background_scan_rejects_unreadable_worker_before_saving_results(
+    home, monkeypatch, capsys, failure,
+):
+    grant = scan.ScanGrant(allowed=True, auto_connect=True)
+    scan.save_scan_grant(home, grant)
+    monkeypatch.setattr(scan, "probe_all", lambda _: scan.ScanReport([], [], []))
+    monkeypatch.setattr(_swarm, "_check_connection", Mock(side_effect=failure("private detail")))
+    assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 1
+    message = capsys.readouterr().err
+    assert "cannot verify Swarm Worker" in message and "private detail" not in message
+    assert not portal_agents.read_snapshot(home)
+    assert scan.load_scan_grant(home) == grant
+
+
+def test_background_worker_exit_does_not_charge_host_for_failure(home, monkeypatch):
+    found = scan.ProbeResult("codex", {"config_root": str(home.root.parent / "codex")},
+                             (), (), (), "found")
+    key = scan.instance_key("codex", found.instance)
+    grant = scan.ScanGrant(allowed=True, auto_connect=True, failures={key: 2})
+    scan.save_scan_grant(home, grant)
+    monkeypatch.setenv(_WORKER_CLIENT, "ended")
+    outcomes = scan.connect_results(home, [found], confirm=lambda _: True, background=True)
+    assert outcomes[0].state == "skipped"
+    assert scan.load_scan_grant(home) == grant
+
+
+def test_dsh_suspended_profile_needs_an_explicit_reconnect(home, monkeypatch, capsys):
+    from jiuwen_memory_entry.local.hosts import dsh
+
+    directory = home.root.parent / "dsh"
+    directory.mkdir()
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(directory))
+    monkeypatch.setattr(dsh, "profile_names", lambda: ["web"])
+    record, _ = _install(home, "dsh", "web")
+    assert not _suspend_clients(home)
+    args = ["connect", "dsh", "--home", str(home.root)]
+    calls = []
+
+    def connect(*args, **options):
+        calls.append(options["profile"])
+        return install.ConnectResult(record.install_id, "complete")
+
+    monkeypatch.setattr(cli, "connect", connect)
+    assert cli.main(args) == 1 and not calls
+    assert "connect dsh --profile web" in capsys.readouterr().out
+    assert cli.main([*args, "--profile", "web"]) == 0
+    assert calls == ["web"]
+
+
+def test_direct_service_cannot_win_between_check_and_ticket(home, monkeypatch):
+    checks = []
+
+    def write(path, data):
+        with pytest.raises(ConflictError), file_lock(home.run_dir / "local-server.lock"):
+            pytest.fail("direct start obtained the service lock")
+        checks.append(path)
+        _write_private(path, data)
+
+    def failed_launch(*args, **kwargs):
+        raise discovery.ServiceUnavailable("failed launch")
+
+    monkeypatch.setattr(_swarm, "_write_private", write)
+    monkeypatch.setattr(_swarm, "_start_locked", failed_launch)
+    with ExitStack() as worker, pytest.raises(discovery.ServiceUnavailable, match="failed launch"):
+        discovery.ensure_service(home, swarm_worker=worker)
+    assert checks == [home.run_dir / _SWARM_SESSION] and not _owner(home)
+
+
+@pytest.fixture
+def runtime(home, running, monkeypatch):
+    monkeypatch.setenv(_SWARM_GENERATION, "first")
+    local = LocalService(home)
+    server = Mock()
+    monkeypatch.setattr(local, "_assemble", Mock(side_effect=[server]))
+    monkeypatch.setattr(local, "bind_server", lambda _: Mock())
+    for method in ("_install_signals", "_start_recovery", "_start_sync_scheduler",
+                   "_start_scan_scheduler"):
+        monkeypatch.setattr(local, method, lambda: None)
+    return local, server
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_reload_drain_detects_worker_loss_without_reassembling(
+    home, runtime, monkeypatch, invalid,
+):
+    local, server = runtime
+    local.request_reload()
+    calls = []
+
+    def lose_worker():
+        calls.append("drain")
+        marker = home.run_dir / _SWARM_SESSION
+        marker.write_text("[]" if invalid else '{"generation":"new"}', encoding="utf-8")
+
+    monkeypatch.setattr(local, "_drain", lose_worker)
+    assert local.serve() == (1 if invalid else 0)
+    assert calls == ["drain"]
+    server.start.assert_called_once()
+    server.close.assert_called_once_with(wait=True)
+    outcome = _read(home, "swarm-result.json")
+    assert outcome["state"] == ("failed" if invalid else "closed")
+    assert ("worker_identity" in outcome["pending"]) == invalid
+
+
+def test_reload_defers_only_while_swarm_recovery_is_running(home, runtime, monkeypatch):
+    local, _ = runtime
+    observed = []
+
+    def restore(directory, stopping):
+        local.request_reload()
+        observed.append((local.reload_deferred(), local.reloading))
+        local.request_stop()
+        return {}
+
+    monkeypatch.setattr(portal_agents, "_restore_clients", restore)
+    assert local.serve() == 0
+    assert observed == [(True, False)]
+    assert not local.reload_deferred()
+
+
+def test_dreaming_startup_can_observe_worker_shutdown(home, runtime):
+    local, server = runtime
+
+    def wait_for_lease():
+        assert server.startup_stop_requested() is False
+        local.request_stop()
+        assert server.startup_stop_requested() is True
+
+    server.start.side_effect = wait_for_lease
+    assert local.serve() == 0
+    server.start.assert_called_once()
+    assert _read(home, "swarm-result.json").get("state") == "closed"
+
+
+def test_stop_while_scheduling_restore_never_publishes_ready(home, runtime, monkeypatch):
+    local, _ = runtime
+    states = []
+
+    def stop_before_ready():
+        local.request_stop()
+        return True
+
+    def publish(directory, generation, nonce, state, **details):
+        states.append(state)
+
+    monkeypatch.setattr(local.agent_connections, "start_scan_schedule", stop_before_ready)
+    monkeypatch.setattr(service_module, "_publish_swarm", publish)
+    assert local.serve() == 0
+    assert states == ["closed"]
+
+
+def test_shutdown_reaps_concurrent_import_source_queries(home, runtime, monkeypatch):
+    local, _ = runtime
+    scope = service_module.Scope(org="local", space="default")
+    record = SimpleNamespace(state="connected", actor=scope)
+    security = SimpleNamespace(auth=SimpleNamespace(actor=scope))
+    monkeypatch.setattr(portal_agents, "operator_destination", lambda *_: (security, scope))
+    monkeypatch.setattr(service_module, "_load_install", lambda *_: record)
+    monkeypatch.setattr(local, "_install_policy", lambda *_: SimpleNamespace(install_id="swarm"))
+    monkeypatch.setattr(local, "token_db", lambda: "unused")
+    monkeypatch.setattr(local, "_supports_project_shared_memory", lambda: False)
+    targets = []
+
+    def capture_target(_home, target, *_args, **_kwargs):
+        targets.append(target)
+        return Mock()
+
+    monkeypatch.setattr(portal_imports, "PortalAgentImports", capture_target)
+    started = threading.Barrier(3, timeout=3)
+    threads = []
+    children = []
+
+    def spawn(command, **options):
+        assert command[-2] == "sources" and options.get("stdout") == service_module.subprocess.PIPE
+        child = Mock(returncode=-1)
+        stopped = threading.Event()
+
+        def communicate(timeout):
+            started.wait()
+            assert stopped.wait(3)
+            return b"", None
+
+        def poll():
+            return -1 if stopped.is_set() else None
+
+        child.communicate.side_effect = communicate
+        child.poll.side_effect = poll
+        child.terminate.side_effect = stopped.set
+        children.append(child)
+        return child
+
+    def start_queries():
+        local.agent_import_binding(security, scope)
+        for key in ("codex", "hermes"):
+            thread = threading.Thread(target=targets[0].source_roots, args=(home, key))
+            threads.append(thread)
+            thread.start()
+        started.wait()
+        local.request_stop()
+        assert targets[0].source_roots(home, "dsh") is None
+        return True
+
+    monkeypatch.setattr(service_module.subprocess, "Popen", spawn)
+    monkeypatch.setattr(local.agent_connections, "start_scan_schedule", start_queries)
+    try:
+        assert local.serve() == 0
+    finally:
+        for thread in threads:
+            thread.join(timeout=4)
+            assert not thread.is_alive()
+    assert len(children) == 2
+    for child in children:
+        child.terminate.assert_called_once()
+
+
+def test_stop_reaps_only_owned_scan_and_portal_children(home, runtime, monkeypatch):
+    local, _ = runtime
+    scan.save_scan_grant(home, scan.ScanGrant(allowed=True, auto_connect=True))
+    children = []
+    started = threading.Event()
+    stopped = threading.Event()
+
+    def wait_for_stop(**_kwargs):
+        return 0 if stopped.wait(2) else -1
+
+    def spawn(command, **options):
+        child = Mock()
+        child.poll.return_value = None
+        children.append(child)
+        if "--background" in command:
+            child.wait.return_value = 0
+        else:
+            child.terminate.side_effect = stopped.set
+            child.wait.side_effect = wait_for_stop
+            started.set()
+        return child
+
+    def start_children():
+        assert local.scan_tick(time.time())
+        local.agent_connections.request({"action": "scan"}, "operator")
+        assert started.wait(2)
+        local.request_stop()
+        assert not local.scan_tick(time.time())
+        return True
+
+    monkeypatch.setattr(local.agent_connections, "authorize", lambda *_: True)
+    monkeypatch.setattr(local.agent_connections, "operator_homes", False)
+    monkeypatch.setattr(local.agent_connections, "start_scan_schedule", start_children)
+    monkeypatch.setattr(service_module, "_AGENT_DRAIN_SECONDS", 0)
+    monkeypatch.setattr(service_module.subprocess, "Popen", spawn)
+    assert local.serve() == 0
+    assert len(children) == 2
+    for child in children:
+        child.terminate.assert_called_once()
+        assert child.wait.called
+    assert "agent_operations" in _read(home, "swarm-result.json")["pending"]
+
+
+@pytest.fixture
+def standalone(home, monkeypatch):
+    stopping = threading.Event()
+    local = LocalService(home)
+    counted = Mock(wraps=local.in_flight)
+    monkeypatch.setattr(local, "in_flight", counted)
+    server = _LocalHttpServer(
+        SimpleNamespace(settings={}), Mock(), None,
+        service=local, portal_sessions=Mock(), stopping=stopping,
+    )
+    try:
+        with local.bind_server(server) as httpd:
+            instance = discovery.Discovery(
+                os.getpid(), httpd.server_port, 1, local.nonce, home.canonical, 1,
+            )
+            discovery.write_discovery(home, instance)
+            thread = threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True)
+            thread.start()
+            try:
+                yield instance, stopping, counted
+            finally:
+                httpd.shutdown()
+                thread.join(timeout=2)
+    finally:
+        server.close(wait=True)
+
+
+def test_cli_distinguishes_stopping_from_offline(home, standalone, capsys):
+    instance, stopping, _ = standalone
+    stopping.set()
+    assert cli.main(["service", "status", "--home", str(home.root)]) == 1
+    assert f"stopping: pid={instance.pid}" in capsys.readouterr().out
+    assert cli.main(["service", "ensure", "--home", str(home.root)]) == 1
+    assert "not running" in capsys.readouterr().out
+
+
+def test_late_health_and_rejected_requests_do_not_extend_drain(home, standalone):
+    instance, stopping, counted = standalone
+    assert discovery.live_discovery(home) == instance
+    counted.assert_called_once()
+    stopping.set()
+    assert _confirm_stopping(home, instance)
+    status, body = ServiceClient(instance, "unused").post("/v1/add", {})
+    assert status == 503 and body.get("error") == "Stopping"
+    counted.assert_called_once()
+
+
+@pytest.mark.parametrize("already_stopping", [False, True])
+def test_restart_waits_for_storage_even_after_health_turns_503(
+    home, standalone, monkeypatch, already_stopping,
+):
+    instance, stopping, _ = standalone
+    if already_stopping:
+        stopping.set()
+    signal = Mock(side_effect=lambda pid, force: stopping.set())
+    monkeypatch.setattr(cli, "_signal_service", signal)
+    with ExitStack() as runtime_lock:
+        runtime_lock.enter_context(file_lock(home.run_dir / "local-server.lock"))
+
+        def finish(_delay):
+            assert stopping.is_set() and discovery.read_discovery(home) == instance
+            runtime_lock.close()
+
+        def restart(directory, *, allow_start):
+            assert allow_start
+            with file_lock(directory.run_dir / "local-server.lock"):
+                return replace(instance, instance_nonce="next")
+
+        monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=time.monotonic, sleep=finish))
+        monkeypatch.setattr(cli, "ensure_service", restart)
+        assert cli.main(["service", "restart", "--home", str(home.root)]) == 0
+    if already_stopping:
+        signal.assert_not_called()
+    else:
+        signal.assert_called_once_with(instance.pid, force=False)
+
+
+def test_draining_standalone_cannot_be_replaced_and_force_needs_identity(
+    home, standalone, monkeypatch,
+):
+    instance, stopping, _ = standalone
+    stopping.set()
+    args = ["service", "stop", "--force", "--home", str(home.root)]
+    with ExitStack() as runtime_lock:
+        runtime_lock.enter_context(file_lock(home.run_dir / "local-server.lock"))
+        signal = Mock(side_effect=lambda pid, force: runtime_lock.close())
+        monkeypatch.setattr(cli, "_signal_service", signal)
+        monkeypatch.setattr(discovery, "_launch", lambda *a, **kw: pytest.fail("second launch"))
+        assert cli.main(["service", "start", "--home", str(home.root)]) == 1
+        assert discovery.read_discovery(home) == instance
+        wrong = replace(instance, pid=instance.pid + 1)
+        discovery.write_discovery(home, wrong)
+        assert cli.main(args) == 1
+        signal.assert_not_called()
+        assert discovery.read_discovery(home) == wrong
+        discovery.write_discovery(home, instance)
+        assert cli.main(args) == 0
+        signal.assert_called_once_with(instance.pid, force=True)
+
+
+def test_dead_worker_stopping_service_requires_verified_force(home, monkeypatch):
+    instance = discovery.Discovery(41234, 42, 1, "nonce", home.canonical, 1)
+    discovery.write_discovery(home, instance)
+    (home.run_dir / _SWARM_SESSION).write_text('{"generation":"first"}', encoding="utf-8")
+    args = ["service", "stop", "--home", str(home.root)]
+    monkeypatch.setattr(cli, "_confirm_stopping", lambda *_: False)
+    with file_lock(home.run_dir / "local-server.lock"):
+        assert cli.main(args) != 0
+        assert cli.main([*args, "--force"]) != 0
+        assert discovery.read_discovery(home) == instance
+        with file_lock(home.run_dir / "swarm-worker.lock"):
+            monkeypatch.setattr(cli, "_confirm_stopping", lambda *_: pytest.fail("Worker active"))
+            assert cli.main([*args, "--force"]) != 0
+
+
+def test_unreadable_worker_record_does_not_revoke_live_connection(home, running, monkeypatch):
+    record, token = _install(home)
+    monkeypatch.setattr(discovery, "live_discovery", lambda _: object())
+
+    def fail(*args):
+        (home.run_dir / _SWARM_SESSION).write_text("[]", encoding="utf-8")
+        raise OSError("request failed")
+
+    monkeypatch.setattr(install, "step_token", fail)
+    result = install.connect(home, "codex", hooks=False)
+    assert result.state == "incomplete" and result.message == "request failed"
+    assert _load_install(home, record.install_id) == record
+    store = LocalTokenStore(_token_db(home, _settings(home)))
+    try:
+        assert store.resolve(token).actor == record.actor
+    finally:
+        store.close()

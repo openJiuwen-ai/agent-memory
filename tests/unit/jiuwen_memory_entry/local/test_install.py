@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -14,18 +15,28 @@ from pathlib import Path
 import pytest
 import yaml
 
-from jiuwen_memory.api import LocalTokenStore, Scope, ValidationError, token_digest
+from jiuwen_memory.api import ConflictError, LocalTokenStore, Scope, ValidationError, token_digest
 from jiuwen_memory_entry.local import cli
 from jiuwen_memory_entry.local import discovery as discovery_module
 from jiuwen_memory_entry.local import install as install_module
 from jiuwen_memory_entry.local import maintenance as maintenance_module
 from jiuwen_memory_entry.local import scan as scan_module
+from jiuwen_memory_entry.local._swarm_connections import _set_restore, _suspend_clients
+from jiuwen_memory_entry.local.discovery import _SWARM_SESSION
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.hosts import EntryRef, ReplacementItem
 from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexMcpWriter
 from jiuwen_memory_entry.local.hosts.dsh import DshHookWriter
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
-from jiuwen_memory_entry.local.install import connect, disconnect
+from jiuwen_memory_entry.local.install import (
+    _load_install,
+    _settings,
+    _token_db,
+    _update_record,
+    connect,
+    disconnect,
+    set_hooks,
+)
 from jiuwen_memory_entry.local.locks import file_lock
 from jiuwen_memory_entry.local.scan import (
     SCAN_IGNORE_RESTORE_FAILED,
@@ -138,12 +149,93 @@ def _hooks(tmp_path) -> dict:
     return json.loads((tmp_path / "codex" / "hooks.json").read_text(encoding="utf-8"))
 
 
+def _worker_lock(home):
+    ticket = home.run_dir / _SWARM_SESSION
+    ticket.write_text('{"generation":"current"}', encoding="utf-8")
+    return file_lock(home.run_dir / "swarm-worker.lock")
+
+
+def test_worker_finishes_independent_install_only_after_confirmation(home, monkeypatch):
+    def unavailable(*_args):
+        raise OSError("bridge is offline")
+
+    with monkeypatch.context() as failed:
+        failed.setattr(install_module, "check_bridge", unavailable)
+        first = connect(home, "codex", hooks=False)
+    key = first.install_id
+    original = _load_install(home, key)
+    assert first.state == "incomplete" and not original.worker_scoped and not original.entries
+    token = home.installs_dir / key / "token"
+    before = token.read_bytes()
+    with _worker_lock(home):
+        assert connect(home, "codex", hooks=False, confirm=lambda _: False).state == "aborted"
+        assert _load_install(home, key) == original and token.read_bytes() == before
+        result = connect(home, "codex", hooks=False, confirm=lambda _: True)
+        assert result.state == "complete" and result.install_id == key
+        current = _load_install(home, key)
+        assert current.worker_scoped and current.bridge_interpreter == sys.executable
+        assert current.entries and token.read_bytes() != before
+        _set_restore(home, key, True)
+    assert not _suspend_clients(home)
+    paused = _load_install(home, key)
+    assert paused.swarm_pending == "paused" and paused.swarm_restore and not paused.entries
+
+
+def test_worker_does_not_adopt_partial_host_entries(home):
+    first = connect(home, "codex", hooks=False)
+    record = _load_install(home, first.install_id)
+    assert record.entries and not record.worker_scoped
+    partial = _update_record(home, record, state="installing")
+    with _worker_lock(home):
+        result = connect(home, "codex", hooks=False)
+        assert result.state == "incomplete" and "independent service" in result.message
+    assert not _suspend_clients(home)
+    assert _load_install(home, first.install_id) == partial
+
+
+def test_cancelled_worker_install_retries_failed_revocation(home, monkeypatch):
+    def blocked(*_args):
+        raise OSError("token store busy")
+
+    with _worker_lock(home), monkeypatch.context() as failed:
+        failed.setattr(install_module, "_revoke_install_token", blocked)
+        result = connect(home, "codex", hooks=False, confirm=lambda _: False)
+    assert result.state == "incomplete" and "token store busy" in result.message
+    key = result.install_id
+    assert _load_install(home, key).swarm_pending == "cleanup"
+    assert not _suspend_clients(home, before_start=True)
+    assert _load_install(home, key).state == "disconnected"
+    token = (home.installs_dir / key / "token").read_text(encoding="utf-8").strip()
+    store = LocalTokenStore(_token_db(home, _settings(home)))
+    try:
+        assert store.resolve(token) is None
+    finally:
+        store.close()
+
+
+def test_hook_confirmation_cannot_outlive_worker(home, monkeypatch):
+    monkeypatch.setattr(CodexHookWriter, "preflight", lambda *_: ["confirm"], raising=False)
+    monkeypatch.setattr(CodexHookWriter, "merge", lambda *_: pytest.fail("late host write"))
+
+    def stop(_prompt):
+        (home.run_dir / _SWARM_SESSION).unlink()
+        return True
+
+    with _worker_lock(home):
+        key = connect(home, "codex", hooks=False).install_id
+        result = set_hooks(home, key, True, confirm=stop)
+    assert result.state == "incomplete" and "no longer accepting" in result.message
+    record = _load_install(home, key)
+    assert not record.hooks
+    _update_record(home, record, swarm_pending="cleanup")
+    with pytest.raises(ConflictError, match="cleanup"):
+        set_hooks(home, key, False)
+
+
 @pytest.mark.parametrize("host", ["codex", "dsh", "hermes"])
 def test_ambiguous_legacy_config_reports_a_specific_migration_issue(
     home, tmp_path, monkeypatch, host
 ):
-    import sys
-
     import tomlkit
 
     from jiuwen_memory_entry.local.portal_catalog import client_cards
@@ -1066,7 +1158,7 @@ def test_dsh_default_reconnect_cleanup_failure_then_disconnect(home, dsh, failed
     assert code == 1
     assert "cleanup incomplete" in out
     assert "modified by user" not in out
-    assert str(dsh.marker) in out
+    assert os.path.normcase(str(dsh.marker)) in out
     assert dsh.marker.is_file()
 
     dsh.allow_remove = True
@@ -2308,8 +2400,6 @@ def test_concurrent_connects_keep_both_connections(home, tmp_path, monkeypatch):
 
 
 def test_connector_update_is_serialized_by_a_file_lock(home, monkeypatch):
-    from jiuwen_memory.api import ConflictError
-
     monkeypatch.setattr(install_module, "SETTINGS_LOCK_TIMEOUT", 0.2)
     install = install_module.step_install_id(
         home, "codex", capture="task", project=None, org="local"

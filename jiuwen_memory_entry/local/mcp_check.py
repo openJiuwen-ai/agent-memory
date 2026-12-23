@@ -19,7 +19,7 @@ CHECK_ERRORS = {
     "mcp_missing": "The client Python environment is missing the mcp package.",
     "mcp_verifier_missing": "The local installer is missing the mcp package.",
     "mcp_start_failed": "The configured Python interpreter could not start the memory bridge.",
-    "mcp_service_failed": "The local memory service could not start for verification.",
+    "mcp_service_failed": "Start the local memory service before verifying the connection.",
     "mcp_timeout": "The memory bridge timed out during verification.",
     "mcp_handshake_failed": "The memory bridge could not initialize or list its memory tools.",
     "mcp_config_changed": "The client's current configuration does not match this installation.",

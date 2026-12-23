@@ -72,9 +72,11 @@ def test_local_service_reuses_port_after_restart(tmp_path, request):
     _local_only(home.service_config)
     request.addfinalizer(lambda: _stop(home))
 
-    first = discovery_module.ensure_service(home, timeout=180)
+    first = discovery_module.ensure_service(home, timeout=180, allow_start=True)
     _stop(home)
-    second = discovery_module.ensure_service(home, timeout=180)
+    with pytest.raises(discovery_module.ServiceUnavailable):
+        discovery_module.ensure_service(home)
+    second = discovery_module.ensure_service(home, timeout=180, allow_start=True)
 
     assert second.port == first.port
 
@@ -89,6 +91,7 @@ def test_new_harness_joins_and_reconnects_without_another_connection(
     monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
     request.addfinalizer(lambda: _stop(home))
 
+    discovery_module.ensure_service(home, timeout=180, allow_start=True)
     codex = connect(home, "codex", hooks=False, confirm=lambda _text: True)
     assert codex.state == "complete", codex.message
     codex_actor = _actor(home, codex.install_id)

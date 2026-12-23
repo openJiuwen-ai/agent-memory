@@ -210,6 +210,7 @@ class PortalImportActivity:
         self._closed = False
         self._drain_pending = False
         self.reload_pending = False
+        self.restoring = False
         self._disconnecting: set[str] = set()
 
     def close(self):
@@ -1022,6 +1023,9 @@ class PortalAgentImports:
             ):
                 raise PlanChanged("import authorization changed while queued")
             sources = self._http.source_roots(self._home, install.install_id)
+            if self._closed:
+                self._finish_job(job_id, "interrupted")
+                return
             if sources is None:
                 raise PlanChanged(_SOURCE_CHANGED)
             choices = _root_choices(sources) if sources.host == "workbuddy" else {}

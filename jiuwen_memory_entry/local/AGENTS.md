@@ -7,7 +7,8 @@
 | home.py | 数据目录解析（`JIUWEN_MEMORY_HOME` / `~/.jiuwen-memory`）、`MemoryHome` 路径、`init_home` 模板渲染（0600 原子写） |
 | service_template.yaml | 服务配置模板：文档模式 + SQLite 固定路径 + `local_token` + 接续策略开启 |
 | locks.py | 私有目录创建与只读核验、跨进程文件锁；Portal 与本机服务共用，Windows Local 导入的目录创建与 SQLite 文件核验在 POSIX 上显式拒绝 |
-| discovery.py | 发现文件 `run/service.json`、无认证据活、`ensure_service` 拉起（POSIX/Windows/Linux） |
+| discovery.py | 发现文件 `run/service.json`、无认证探活、`ensure_service` 默认只连接，显式授权后启动 |
+| _swarm.py、_swarm_connections.py | Worker 锁与启动确认、临时接入的授权撤销与按实例恢复 |
 | service.py | 常驻进程：`/local/*` 路由、租约、上次监听端口复用、reload 保端口与 nonce、空闲退出、hook recall/capture/retry、后台恢复和同步任务生命周期；Portal 模型设置写入 service.yaml 旁的版本化私有覆盖库 |
 | client.py | `ServiceClient`（status/health/lease/release/reload/post）；同步恢复长请求共用 `SYNC_REQUEST_TIMEOUT`，调用时传入 `post(timeout=...)`，不改变默认查询等待时间 |
 | cli.py | `init`（交互终端完成后询问扫描授权）/ `portal` / `service` / `connect` / `disconnect` / `cleanup`（核验并清理 DSH 旧记录） / `hook` / `hooks` / `sync`（提交后台任务并轮询结果）/ `scan` / `takeover` / `migrate` / `space` / `op` 子命令 |
@@ -31,6 +32,18 @@
 ## 行为铁律
 
 - Dreaming 租约竞争由内核在同一进程内执行有界重试。独立入口透传退出码，启动失败或超时指向服务日志。systemd-run 成功移交后只等待原服务就绪，确认该单元停止时提前报错，禁止重复拉起。
+- `ensure_service(home)` 默认只发现存活服务。仅用户主动执行 `service start` 或 `service restart` 时传入 `allow_start=True`。初始化、接入、Portal、校验、同步和迁移不能隐式启动服务。服务不可用时接入和迁移须在写入安装或配置之前失败。
+- `swarm_worker` 绑定 Worker 的生命周期。仅本次新启动时返回 `started_by_worker=True`，借用独立服务不接管其生命周期。运行中的 Worker 锁与临时启动记录共同标识该次启动。
+- CLI 以运行锁释放确认停服完成。旧服务持锁时不得清理其发现文件或拉起替代服务。停服后新到达的请求不参与排空。后台扫描无法核实 Worker 身份时报告错误，在保存快照或自动接入前结束。
+- 所有第三方 MCP、Hook 和 Provider 只发现活服务。CLI 的 `service ensure` 只查状态。本机 MCP 只复用原实例，失去原服务或 Worker 后自行退出。
+- Worker 关闭栈仅释放锁，由 Swarm 等待进程退出和处理超时。服务只监控启动时绑定的 Worker，失锁后执行清理，重载和 Provider 关闭不触发。仅对本次新增或恢复的第三方安装先撤销令牌再按记录回滚，保留用户原有安装和修改。自动恢复必须逐实例同意并复核原授权，历史导入与自动扫描不能代替确认。
+- 打包 Worker 借用独立服务时，桥接锁只影响同一可执行文件、同一服务实例的本机 MCP 桥。不得按进程名结束宿主或独立服务。
+- 服务只向 Portal 提供自身的 Worker 绑定，状态轮询不探测文件锁。授权操作仍校验当前 Worker。恢复期间仅为当前上下文补全原宿主目录，不改全局环境。清理未完成时保留实例归属，所有接入路径须阻止重接。
+- Worker 在服务运行锁内登记启动记录。重载等待自动恢复，不能等待主动请求重载的普通接入。排空和重新装配时复查 Worker。停服仅回收本服务持有句柄的扫描和 Portal 操作子进程。Worker 失联引起的取消不累计为宿主失败。
+- Worker 启动的独立 AM 子进程从进入停服起共用 30 秒收尾时限。同步在条目之间中断，历史导入来源查询按各自进程句柄回收。超时记录失败后仅退出本进程，下次启动补偿。独立启动、类库调用和正常重载不能触发强制退出。
+- 仅当原安装尚未完成且无宿主配置条目时，Worker 才能在确认后接续安装并接手本次清理。临时接入取消时先登记待清理再撤权。待清理时禁止改写 Hooks，暂挂、待清理及恢复失败时暂停定时同步。
+- 暂挂和恢复失败使用独立扫描状态，扫描不能写入忽略决定。用户明确确认重连后才能变更原凭据。普通同步撤权允许选择暂挂安装。临时 MCP 配置按安装记录的解释器核验，历史打包命令仅在同安装、同目录、完整配置匹配时允许接入迁移。
+
 - 普通第三方 MCP 直写须由服务核验安装、主体、宿主与固定项目。`sync/engine.py` 仅从已授权的 `ImportItem.kind` 绑定来源，`session_turn` 仍走抽取。纯项目画像由普通第三方 Hook 在独立的有界查询中按作者和完整 Scope 复核，不能放宽共享查询的排除条件。
 - 同一 TurnKey 的场景、任务与绑定在 SQLite 写事务中校验。冲突不覆盖原 pending，后续 capture 必须匹配原场景摘要。显式任务绑定仍可通过 assign_pending_task 更新任务。已写操作保留摘要，原始请求过期后仍可核对重试。
 - 各平台的独立本机服务、后台扫描和本机 Portal 接入子进程均以记忆数据目录为工作目录。服务启动、重载和内部子进程按服务切换前的目录解析相对数据库路径和 Markdown 根目录，不改写配置。普通 Python 子进程从服务代码所在位置加载模块，禁止将可写数据目录自动加到模块搜索路径。导入模块、进程内调用和前台 CLI 不切换工作目录。

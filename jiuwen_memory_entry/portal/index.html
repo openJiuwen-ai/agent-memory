@@ -799,6 +799,11 @@ ul.portrait-object-list li::before {
       <button id="agent-retry" type="button" class="quiet toolbar-action" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13a9 9 0 1 0-6 7m6-12v5h-5"/></svg><span data-i18n="refreshOverview">刷新</span></button>
     </div>
   </div>
+  <div id="agent-swarm-pending" class="agent-issue" hidden>
+    <span id="agent-swarm-message" role="status"></span>
+    <span id="agent-swarm-options"></span>
+    <button id="agent-swarm-retry" class="quiet" type="button" data-i18n="agentSwarmRetry">重试</button>
+  </div>
   <div id="agent-cards" class="agent-list"></div>
 </section>
 <section id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
@@ -847,7 +852,15 @@ ul.portrait-object-list li::before {
 </dialog>
 <dialog id="agent-consent-dialog" aria-labelledby="agent-consent-title" aria-describedby="agent-consent-copy agent-workbuddy-authorization">
   <div class="dialog-header"><h2 id="agent-consent-title"></h2><button id="close-agent-consent" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeDialog">×</button></div>
-  <div class="dialog-body"><p id="agent-consent-copy" class="muted"></p><p id="agent-workbuddy-authorization" class="agent-consent-meta" hidden></p><p id="agent-destination" class="agent-consent-meta"></p></div>
+  <div class="dialog-body">
+    <p id="agent-consent-copy" class="muted"></p>
+    <p id="agent-workbuddy-authorization" class="agent-consent-meta" hidden></p>
+    <p id="agent-destination" class="agent-consent-meta"></p>
+    <label id="agent-swarm-consent" hidden>
+      <input id="agent-swarm-restore" type="checkbox">
+      <span data-i18n="agentSwarmConsent">下次启动 Swarm 时自动恢复此客户端的接入</span>
+    </label>
+  </div>
   <div class="dialog-footer"><button id="agent-cancel-enable" class="pill-button" type="button" data-i18n="cancel">取消</button><button id="agent-confirm-enable" class="emphasis pill-button" type="button"></button></div>
 </dialog>
 <dialog id="agent-disconnect-dialog" aria-labelledby="agent-disconnect-title" aria-describedby="agent-disconnect-copy">
@@ -999,6 +1012,14 @@ const messages = {
   agentUnsupported: ["当前记忆实例不支持 Agent 接入。", "This memory instance does not support Agent connections."],
   agentConnectTitle: [name => `将 ${name} 接入当前记忆实例？`, name => `Connect ${name} to this memory instance?`],
   agentConnectCopy: ["接入后，该客户端可以读写当前实例的记忆。自动接入仍由你单独开启。", "This client can read and write memories in this instance. You can enable automatic connections separately."],
+  agentSwarmExit: ["退出 Swarm 时只还原本次新增或恢复的接入，保留原有配置。部分客户端重新接入后需要重启。", "Exiting Swarm restores settings only for clients connected or resumed during this run. Existing configurations are preserved. Some clients need to restart after reconnection."],
+  agentSwarmConsent: ["下次由 Swarm 启动记忆服务时，自动恢复此客户端的接入", "Reconnect this client the next time Swarm starts the memory service"],
+  agentRestoreNotSaved: ["客户端已接入，但自动恢复设置未保存。请在接入卡片上重新设置。", "Connected, but the automatic reconnection setting was not saved. Try setting it again on the client card."],
+  agentSwarmOn: ["开启自动恢复", "Enable reconnection"],
+  agentSwarmOff: ["取消自动恢复", "Disable reconnection"],
+  agentSwarmCleanup: ["配置还原未完成，请检查配置是否被修改或占用。", "Settings could not be restored. Check for changes or locked files."],
+  agentSwarmFailed: ["接入尚未恢复，请检查客户端、项目权限和配置。", "Reconnection is pending. Check the client, project access and settings."],
+  agentSwarmRetry: ["重试", "Retry"],
   agentWorkBuddyAuthorization: ["首次接入 WorkBuddy 时，还需在 WorkBuddy 客户端 → 连接器管理页 → 右上角「自定义连接器」中授权并启用 Jiuwen Memory。若未完成授权，WorkBuddy 会拦截记忆工具，对话无法自动加载或写入记忆。", "After connecting WorkBuddy, open WorkBuddy → Connector Management → Custom Connector (top right) and authorize and enable Jiuwen Memory. WorkBuddy blocks the memory tools until authorization, so conversations cannot load or write memories yet."],
   agentDestination: [home => `接入目标为本机记忆服务（${home}）。`, home => `Clients will connect to the local memory service at ${home}.`],
   agentSetup: [(home, docs) => `首次接入将使用默认配置在 ${home} 创建本机记忆服务，客户端的记忆文档将保存在 ${docs}。`, (home, docs) => `First-time setup will create the local memory service with its default settings at ${home}. Clients will store their memory documents in ${docs}.`],
@@ -1026,6 +1047,7 @@ const messages = {
   agentHostNotFound: ["当前未发现此客户端，可能已卸载。现有接入配置仍保留；如需清理，请点击“断开接入”。", "This client was not found and may have been uninstalled. Its connection settings are still saved; click Disconnect to remove them."],
   agentRetryConnect: ["重试接入", "Retry connection"],
   agentDisconnected: ["已断开", "Disconnected"],
+  agentCleanupPending: ["待清理", "Cleanup pending"],
   agentConnect: ["接入", "Connect"],
   agentReconnect: ["重新接入", "Reconnect"],
   agentSharedInstall: ["多个客户端配置共用这条旧接入记录。此配置无法单独断开。", "Multiple profiles share this installation. This profile cannot be disconnected individually."],
@@ -1146,7 +1168,7 @@ const messages = {
   agentMcpMissing: [host => `${host} 的接入环境缺少 Python 包 mcp。请在客户端配置指定的 Python 环境中更新 JiuwenMemory 后重试。`, host => `The Python environment configured for ${host} is missing the mcp package. Update JiuwenMemory in that environment and try again.`],
   agentVerifierMissing: [host => `验证 ${host} 所用的本机服务环境缺少 Python 包 mcp。请更新该环境中的 JiuwenMemory 后重试。`, host => `The local service verifying ${host} is missing the mcp package. Update JiuwenMemory in the service environment and try again.`],
   agentBridgeStart: [host => `${host} 配置中的 Python 解释器无法启动记忆工具。请检查解释器路径后重试。`, host => `The Python interpreter configured for ${host} could not start the memory tools. Check the interpreter path and try again.`],
-  agentBridgeService: [host => `验证 ${host} 时无法启动本机记忆服务。请检查服务状态后重试。`, host => `The local memory service could not start while verifying ${host}. Check the service and try again.`],
+  agentBridgeService: [host => `验证 ${host} 时无法连接本机记忆服务。请先启动服务，再重试。`, host => `The local memory service is unavailable. Start it before verifying ${host} again.`],
   agentBridgeTimeout: [host => `${host} 的记忆工具未在规定时间内响应，请重试。`, host => `The memory tools for ${host} timed out. Try again.`],
   agentBridgeHandshake: [host => `${host} 的记忆工具未能完成初始化或返回读写工具。请检查接入环境后重试。`, host => `The memory tools for ${host} could not initialize or list the read and write tools. Check the client environment and try again.`],
   agentHostConflict: [host => `${host} 的同名配置已存在或已被修改。请核对配置后，在此 Portal 重新发起接入。`, host => `An entry with the same name already exists or was edited in ${host}. Check the settings, then try connecting again from this Portal.`],
@@ -2663,6 +2685,7 @@ const agentStatuses = {
   not_ready:'agentNotReady',
   disconnected:'agentDisconnected', connected:'agentConnected',
   not_connected:'agentNotConnectedHere',
+  cleanup:'agentCleanupPending',
   unverified:'agentUnverified', failed:'agentCheckFailed',
 };
 
@@ -2836,11 +2859,14 @@ function agentCard(client, busy) {
   const tone = connecting ? ' amber'
     : connected ? ' green'
     : client.status === 'failed' ? ' red'
-    : ['unverified','not_ready'].includes(client.status) ? ' amber'
+    : ['unverified','not_ready','cleanup'].includes(client.status) ? ' amber'
     : client.status === 'available' ? ' blue' : '';
   head.append(sourceIcon(client.host), node('h3', name),
     node('span', msg(connecting ? 'agentConnecting' : agentStatuses[client.status]), 'badge' + tone));
   card.append(head);
+  if (client.status === 'cleanup') {
+    card.append(node('p', msg('agentSwarmCleanup'), 'agent-note'));
+  }
   if (client.conflict) {
     card.append(node('p', msg('agentConflict', name, (client.install_ids || []).join(', ')), 'agent-issue'));
     if (client.cleanup_command) {
@@ -2868,6 +2894,13 @@ function agentCard(client, busy) {
       }, 'agent-btn');
       verify.disabled = busy;
       actions.append(verify);
+      if (connected && agentState.worker_connections?.includes(client.verify_target)) {
+        const enabled = agentState.swarm_restore.includes(client.verify_target);
+        const restore = button(msg(enabled ? 'agentSwarmOff' : 'agentSwarmOn'),
+          () => loadAgents('set_restore', client.verify_target, false, rowKey, {restore:!enabled}), 'agent-btn quiet');
+        restore.disabled = busy;
+        actions.append(restore);
+      }
     }
     if (canImport) {
       const importButton = button(msg('agentImport'),
@@ -2896,7 +2929,7 @@ function agentCard(client, busy) {
     const label = connecting ? 'agentConnecting'
       : ({disconnected:'agentReconnect', failed:'agentRetryConnect'}[client.status] || 'agentConnect');
     const connect = button(msg(label),
-      () => agentState.availability === 'uninitialized'
+      () => agentState.swarm_managed || agentState.availability === 'uninitialized'
         ? showAgentConsent({...client, target:connectTarget}, rowKey)
         : loadAgents('connect', connectTarget, false, rowKey),
       'agent-btn');
@@ -2930,7 +2963,20 @@ function renderAgents() {
   const copy = availability === 'unsupported' ? 'agentUnsupported'
     : !canManage ? 'agentUnbound' : auto ? 'agentOnCopy' : scanned ? 'agentScannedCopy' : 'agentOffCopy';
   const policy = url ? joinText([msg(copy), msg('agentHttpTarget', url)], ' ') : msg(copy);
-  setText($('agent-policy-copy'), policy);
+  setText($('agent-policy-copy'), agentState.swarm_managed ? joinText([policy, msg('agentSwarmExit')], ' ') : policy);
+  const pending = agentState.swarm_pending || [];
+  $('agent-swarm-pending').hidden = !pending.length || working;
+  setText($('agent-swarm-message'), joinText(pending.map(item => joinText([
+    item.target, msg(item.state === 'cleanup' ? 'agentSwarmCleanup' : 'agentSwarmFailed'),
+  ], ' · ')), ' '));
+  const options = $('agent-swarm-options');
+  options.replaceChildren();
+  for (const {target} of pending) {
+    if (agentState.swarm_restore.includes(target)) {
+      options.append(button(joinText([msg('agentSwarmOff'), target], ' · '),
+        () => loadAgents('set_restore', target), 'quiet'));
+    }
+  }
   if ((!canManage || (auto && !setupClient) || busy) && $('agent-consent-dialog').open) $('agent-consent-dialog').close();
   if ($('agent-consent-dialog').open) renderAgentConsent();
   $('agent-policy-actions').hidden = !canManage;
@@ -3017,8 +3063,9 @@ function renderAgentIssues() {
       return msg(key, agentName({host}));
     }
     return msg({target_changed:'agentChanged', kept_changes:'agentKept',
+      restore_not_saved:'agentRestoreNotSaved',
       cleanup_incomplete:'agentCleanupIncomplete',
-      kept_modified_skill:'agentModifiedSkillKept', worker_timeout:'agentWorkerTimeout',
+      worker_timeout:'agentWorkerTimeout',
       operator_homes_unavailable:'agentOperatorHomes', agent_import_busy:'agentImportBusy'}[issue] || 'agentFailed');
   }).filter(Boolean);
   const hasError = issues.some(issue => ![
@@ -3029,7 +3076,8 @@ function renderAgentIssues() {
 }
 
 async function loadAgents(
-  action = 'status', target = null, initialize = false, rowKey = null, replacementToken = ''
+  action = 'status', target = null, initialize = false, rowKey = null,
+  {replacementToken = '', restore = false} = {}
 ) {
   if (activeTab !== 'agents' || agentSending) return false;
   clearTimeout(agentPoll);
@@ -3037,7 +3085,7 @@ async function loadAgents(
   agentSending = action !== 'status';
   if (agentSending) {
     // Disabling the schedule does not replace the worker currently being polled.
-    if (action !== 'disable') agentPending = {action, row: rowKey, target};
+    if (action !== 'disable') agentPending = {action, row: rowKey, target, restore};
     if (agentState && action !== 'disable') agentState.issues = [];
     if (action === 'connect') agentReplacementSeen = '';
     if (action === 'scan' || action === 'enable') agentVerifications.clear();
@@ -3055,6 +3103,7 @@ async function loadAgents(
       body.replace = true;
       body.replacement_token = replacementToken;
     }
+    if (action === 'set_restore' || (action === 'connect' && restore)) body.swarm_restore = restore;
     const data = await request('agent_connections', body);
     if (sequence !== agentRequest || activeTab !== 'agents') return false;
     const initial = !agentState;
@@ -3065,6 +3114,8 @@ async function loadAgents(
     updateAgentNotices(initial, action);
     agentFailures = 0;
     agentSending = false;
+    const restoreOnReplace = agentPending?.action === 'connect' &&
+      agentPending.target === data.confirmation?.target && agentPending.restore;
     if (!data.busy) {
       if (agentPending?.action === 'verify' && agentVerifications.get(agentPending.row) === 'checking') {
         const checked = data.clients.find(client => agentRowKey(client) === agentPending.row);
@@ -3084,7 +3135,7 @@ async function loadAgents(
       const seen = JSON.stringify(data.confirmation);
       if (agentReplacementSeen !== seen) {
         agentReplacementSeen = seen;
-        showAgentReplacement(data.confirmation);
+        showAgentReplacement({...data.confirmation, restore:restoreOnReplace});
       }
     }
     if (data.busy || agentImportRows().some(job => ['queued', 'running'].includes(job.state))) {
@@ -3130,6 +3181,7 @@ async function loadAgents(
 }
 
 $('agent-scan').onclick = () => loadAgents('scan');
+$('agent-swarm-retry').onclick = () => loadAgents('retry_swarm');
 $('agent-retry').onclick = () => { agentFailures = 0; return loadAgents(); };
 function renderAgentConsent() {
   const {service_home:home, document_root:docs, service_url:url} = agentState;
@@ -3140,7 +3192,9 @@ function renderAgentConsent() {
   const name = setupClient && (setupClient.client.label
     ? joinText([agentName(setupClient.client), setupClient.client.label], ' · ') : agentName(setupClient.client));
   setText($('agent-consent-title'), name ? msg('agentConnectTitle', name) : msg('agentConsentTitle'));
-  setText($('agent-consent-copy'), msg(name ? 'agentConnectCopy' : url ? 'agentHttpConsent' : 'agentConsentCopy'));
+  const copy = msg(name ? 'agentConnectCopy' : url ? 'agentHttpConsent' : 'agentConsentCopy');
+  setText($('agent-consent-copy'), agentState.swarm_managed ? joinText([copy, msg('agentSwarmExit')], ' ') : copy);
+  $('agent-swarm-consent').hidden = !(name && agentState.swarm_managed);
   setText($('agent-workbuddy-authorization'), workBuddyNeedsAuthorization ? msg('agentWorkBuddyAuthorization') : '');
   $('agent-workbuddy-authorization').hidden = !workBuddyNeedsAuthorization;
   setText($('agent-confirm-enable'), msg(name ? 'agentConnect' : 'agentAllow'));
@@ -3150,6 +3204,7 @@ function renderAgentConsent() {
 }
 function showAgentConsent(client = null, rowKey = null) {
   setupClient = client ? {client, rowKey} : null;
+  $('agent-swarm-restore').checked = false;
   renderAgentConsent();
   showDialog('agent-consent-dialog');
   $('agent-confirm-enable').focus();
@@ -3680,6 +3735,7 @@ $('agent-confirm-enable').onclick = () => loadAgents(
   setupClient?.client.target,
   agentState.availability === 'uninitialized',
   setupClient?.rowKey || null,
+  {restore:!!agentState.swarm_managed && $('agent-swarm-restore').checked},
 );
 for (const id of ['agent-cancel-enable', 'close-agent-consent']) {
   $(id).onclick = () => $('agent-consent-dialog').close();
@@ -3707,7 +3763,8 @@ $('agent-confirm-replace').onclick = () => {
   $('agent-replace-dialog').close();
   return loadAgents(
     'connect',
-    confirmation.target, false, null, confirmation.replacement_token
+    confirmation.target, false, null,
+    {replacementToken:confirmation.replacement_token, restore:confirmation.restore}
   );
 };
 

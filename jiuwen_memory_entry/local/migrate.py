@@ -679,6 +679,10 @@ def apply_migration(
     except ConflictError as exc:
         raise MigrationError("another process holds the data directory lock") from exc
     release_file_lock(handle)
+    try:
+        discovery = discovery_module.ensure_service(home)
+    except discovery_module.ServiceUnavailable as exc:
+        raise MigrationError(str(exc)) from exc
     settings_path = home.service_config
     backup = settings_path.with_name("service.yaml.migrating")
     install_id = f"jiuwenswarm-{int(time.time() * 1000):x}"
@@ -729,7 +733,6 @@ def apply_migration(
                 state="connected",
             ),
         )
-        discovery = discovery_module.ensure_service(home)
         migrated = ServiceClient(discovery, token)
         migrated.reload()
         _wait_ready(migrated)

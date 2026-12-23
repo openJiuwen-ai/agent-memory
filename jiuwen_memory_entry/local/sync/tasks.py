@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import closing
 from pathlib import Path
 
@@ -27,6 +27,10 @@ _TASK_RETENTION_SECONDS = 30 * 24 * 60 * 60
 
 class SyncTaskError(Exception):
     """A sync task could not be accepted or queried."""
+
+
+class _SyncInterrupted(Exception):
+    """The managed service stopped between two items."""
 
 
 class SyncTaskStore:
@@ -190,8 +194,9 @@ class SyncTaskStore:
 class SyncTaskManager:
     """Bounded worker pool tied to one LocalService runtime cycle."""
 
-    def __init__(self, store: SyncTaskStore):
+    def __init__(self, store: SyncTaskStore, *, stopping: Callable[[], bool] | None = None):
         self.store = store
+        self._stopping = stopping
         self._lock = threading.RLock()
         self._executor: ThreadPoolExecutor | None = None
         self._futures: dict[str, Future] = {}
@@ -253,13 +258,21 @@ class SyncTaskManager:
                 nonlocal completed_count, last_progress_at, total
                 total = max(0, count)
                 completed_count = max(completed_count, min(max(0, done), total))
+                if done < count and self._stopping and self._stopping():
+                    raise _SyncInterrupted()
                 now = time.monotonic()
                 if done < count and now - last_progress_at < 0.5:
                     return
                 self.store.update_progress(task_id, completed_count, total)
                 last_progress_at = now
 
+            if self._stopping and self._stopping():
+                raise _SyncInterrupted()
             result = run(report_progress)
+            if self._stopping and self._stopping():
+                failures = result.get("failed", [])
+                if any(reason == "SyncAuthorizationChanged" for _, reason in failures):
+                    raise _SyncInterrupted()
             failed = (
                 bool(result.get("failed"))
                 or bool(result.get("unconfirmed"))
@@ -275,6 +288,11 @@ class SyncTaskManager:
                     "completed": total if state == "completed" else completed_count,
                     "total": total,
                 },
+            )
+        except _SyncInterrupted:
+            self.store.update_state(
+                task_id, "interrupted", error="service stopped during sync",
+                progress={"phase": "interrupted", "completed": completed_count, "total": total},
             )
         except Exception as exc:  # noqa: BLE001 - persist task outcome for later polling
             logger.exception("Local sync task %s failed", task_id)
@@ -310,7 +328,7 @@ class SyncTaskManager:
             return None
         return self.store.get(task_id, install_id)
 
-    def pause(self) -> None:
+    def pause(self, *, on_wait: Callable[[], None] | None = None) -> None:
         """Stop accepting work, interrupt queued jobs, and drain running jobs."""
         with self._lock:
             executor = self._executor
@@ -325,6 +343,12 @@ class SyncTaskManager:
             self.store.update_state(
                 task_id, "interrupted", error="service restarted before task started"
             )
+        if on_wait:
+            # A Worker can disappear while a reload is waiting on a running model call.
+            running = {future for _, future in futures if not future.done()}
+            while running:
+                on_wait()
+                _, running = wait(running, timeout=0.1)
         executor.shutdown(wait=True, cancel_futures=True)
 
     def close(self) -> None:

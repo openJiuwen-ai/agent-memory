@@ -14,6 +14,8 @@ import stat
 import sys
 import tempfile
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
@@ -26,11 +28,27 @@ NATIVE_HOST_HOMES = {
     "JIUWEN_HERMES_HOME": "HERMES_HOME",
     "JIUWEN_WORKBUDDY_HOME": "WORKBUDDY_CONFIG_DIR",
 }
+_RESTORE_HOME: ContextVar[tuple[str, str]] = ContextVar("restore_home", default=("", ""))
+
+
+@contextmanager
+def _restore_host_home(name: str, root: str):
+    """Scope a missing home fallback to this restore, including probes and writers."""
+    token = _RESTORE_HOME.set((name, root))
+    try:
+        yield
+    finally:
+        _RESTORE_HOME.reset(token)
 
 
 def configured_host_home(name: str, env: Mapping[str, str] | None = None) -> str:
-    env = os.environ if env is None else env
-    return env.get(name, "").strip() or env.get(NATIVE_HOST_HOMES.get(name, name), "").strip()
+    source = os.environ if env is None else env
+    native = NATIVE_HOST_HOMES.get(name, name)
+    configured = source.get(name, "").strip() or source.get(native, "").strip()
+    if configured or env is not None:
+        return configured
+    variable, root = _RESTORE_HOME.get()
+    return root if name == variable else ""
 
 
 @dataclass(frozen=True)
@@ -56,6 +74,7 @@ class HostInstall:
     hooks_enabled: bool = True
     require_replacement_confirmation: bool = False
     config_root: Path | None = None
+    previous_interpreter: str = ""
 
     def mcp_server(self) -> dict:
         """The managed stdio launch settings shared by host writers and verification."""
@@ -92,6 +111,10 @@ class HostInstall:
         launch = self.mcp_server()
         if entry == launch:
             return True
+        if self.previous_interpreter and not self.http_url and self.memory_home:
+            # Only an exact same-install, same-home entry may change its executable.
+            if entry == {**launch, "command": self.previous_interpreter}:
+                return True
         legacy = {
             **launch,
             "env": {"JIUWEN_MEMORY_INSTALL": self.install_id},
