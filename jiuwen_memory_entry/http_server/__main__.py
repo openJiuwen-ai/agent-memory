@@ -116,6 +116,10 @@ _MAX_BODY_BYTES = 4 * 1024 * 1024
 _READ_TIMEOUT = 30
 _SHUTDOWN_TIMEOUT = 32
 _MAX_CONCURRENT_REQUESTS = 256
+# socketserver.TCPServer defaults request_queue_size (the listen(2) backlog) to 5,
+# which is far smaller than _MAX_CONCURRENT_REQUESTS and drops SYNs at high
+# concurrency. Keep the kernel accept queue at least as deep as the worker budget.
+_LISTEN_BACKLOG = 512
 _AUTH_MODE_ENV = "JIUWEN_MEMORY_HTTP_AUTH_MODE"
 _AUTH_MODES = frozenset({"required", "dev"})
 
@@ -169,6 +173,8 @@ def _server_port(value: str) -> int:
 
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     """Bound worker creation while retaining stdlib server_close / worker join semantics."""
+
+    request_queue_size = _LISTEN_BACKLOG
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
