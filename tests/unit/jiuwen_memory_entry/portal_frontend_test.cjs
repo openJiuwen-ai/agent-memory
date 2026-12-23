@@ -8,6 +8,10 @@ const htmlPath = process.argv[2];
 const html = fs.readFileSync(htmlPath, 'utf8');
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 assert.doesNotMatch(html, /id="tab-search"/);
+assert.doesNotMatch(html, /id="(?:open-add|add-fields|new-memory-agent|new-memory-project)"/);
+assert.doesNotMatch(source, /openAdd|request\('add'/);
+assert.doesNotMatch(html, /data-i18n="(?:addMemory|memoryGuideAdd)"/);
+assert.doesNotMatch(html, /或添加一条记忆|or add a memory/);
 assert.doesNotMatch(html, /id="semantic-search"/);
 assert.match(html, /id="mode-semantic"/);
 assert.match(html, /id="tab-overview" class="active"[^>]*aria-selected="true"/);
@@ -1065,27 +1069,28 @@ async function rowActionsUseFreshLifecycleAndContent() {
 async function modalDuplicateSubmission() {
   let release, writes = 0;
   const page = setup(async (action,body) => {
-    if (action !== 'add') throw Error(action);
-    assert.deepEqual(body,{content:'new memory',scope:{},system_metadata:{project:'demo'}});
+    if (action === 'get') return response({...unit('original memory'),lifecycle:'active'});
+    assert.equal(action,'update');
+    assert.deepEqual(body.patch,{content:'corrected memory'});
     writes++;
     return new Promise(resolve => {
-      release = () => resolve(response([unit('new memory')]));
+      release = () => resolve(response(unit('corrected memory')));
     });
   });
-  await page.run("openAdd()");
-  assert.equal(page.get('new-memory-agent').value,'rail-agent');
-  assert.equal(page.get('new-memory-agent').readOnly,true);
-  page.run("$('new-memory').value = 'new memory'; $('new-memory-project').value = 'demo'");
-  const first = page.run("$('add-form').onsubmit({preventDefault(){}})");
+  await page.run("openCorrection({ref:recordKey({},'r')})");
+  page.run("$('new-memory').value = 'corrected memory'");
+  await page.run("$('correction-form').onsubmit({preventDefault(){}})");
+  assert.equal(writes,0,'previewing a correction must not write');
+  const first = page.run("$('correction-form').onsubmit({preventDefault(){}})");
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(page.get('submit-memory').disabled, true);
   assert.equal(page.get('close-memory-dialog').disabled, true);
-  await page.run("$('add-form').onsubmit({preventDefault(){}})");
+  await page.run("$('correction-form').onsubmit({preventDefault(){}})");
   assert.equal(writes, 1, 'repeated submission while saving must not write twice');
   release();
   await first;
   assert.equal(page.get('memory-dialog').open, false);
-  assert.match(page.get('notice').textContent, /已保存 1 条记忆/);
+  assert.match(page.get('notice').textContent, /已创建纠正版本/);
 }
 
 function rowControls(row) {
@@ -1339,12 +1344,10 @@ async function topicShortcutsUseExistingFilters(){
   assert.equal(page.run('activeTab'),'video');assert.equal(page.get('topic-video')['aria-pressed'],'true');
   assert.equal(page.get('tab-memories')['aria-selected'],'true','video topic keeps the memory library selected');
   assert.equal(page.get('browse-results').hidden,true,'video topic hides document memory list');
-  assert.equal(page.get('open-add').hidden,true,'video topic hides text add-memory button');
   assert.equal(page.get('search-modes').hidden,true,'video topic hides semantic search toggle');
   assert.equal(requests.length,requestsBeforeVideo,'switching to video topic must not list document memories');
   await page.get('topic-all').onclick();
   assert.equal(page.get('browse-results').hidden,false,'all memories shows document memory list');
-  assert.equal(page.get('open-add').hidden,false);
   page.get('filter-toggle').onclick();
   assert.equal(page.get('more-filters').hidden,false);
   assert.equal(page.get('filter-toggle')['aria-expanded'],'true');
@@ -1503,7 +1506,6 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   await page.run("switchTab('experience')");
   assert.equal(page.get('browse-results').hidden,false);
   assert.equal(page.get('memories').hidden,false);
-  assert.equal(page.get('open-add').hidden,true);
   assert.match(page.get('memory-list').textContent,/Review CI.*dev.*Read the failure output/);
   const heading=page.get('memory-list').children[0].children[1].children[0];
   assert.equal(heading.children[1].textContent,'有效');
@@ -1542,7 +1544,6 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   page.run("cards('memory-list',[])");
   assert.doesNotMatch(page.get('memory-list').textContent,/Add Memory/i);
   await page.get('topic-all').onclick();
-  assert.equal(page.get('open-add').hidden,false);
   assert.equal(page.get('browse-results').hidden,false);
   assert.equal(page.get('experience-category-field').hidden,true);
   const reloaded = setup(handler,undefined,{history,onHeaders:headers=>tokens.push(headers['X-Memory-Portal-Session'])});

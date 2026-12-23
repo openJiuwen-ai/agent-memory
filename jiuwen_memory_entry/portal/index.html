@@ -437,8 +437,6 @@ ul.portrait-object-list li::before {
     #memory-dialog .dialog-header { border-bottom:0; padding-bottom:14px; }
     #memory-dialog .dialog-body { padding-top:0; padding-bottom:0; }
     #memory-dialog .dialog-footer { padding-top:14px; }
-    #add-fields { display:grid; gap:14px; margin-bottom:14px; }
-    #add-fields input { padding:5px 10px; }
     .memory-editor-field { display:grid; border:1px solid #c8c8c8; border-radius:6px; }
     .memory-editor-field:focus-within { border-color:#626262; }
     .memory-editor-field textarea { min-height:108px; border:0; outline:0; }
@@ -702,7 +700,6 @@ ul.portrait-object-list li::before {
     <div class="memory-heading-actions">
       <button id="refresh" class="quiet toolbar-action" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13a9 9 0 1 0-6 7m6-12v5h-5"/></svg><span data-i18n="refreshOverview">刷新</span></button>
       <button id="run-dreaming" class="pill-button" type="button" hidden data-i18n="dreamingRun">闲时整理</button>
-      <button id="open-add" class="emphasis pill-button" type="button" data-i18n="addMemory">新增记忆</button>
     </div>
   </div>
   <div id="dreaming-controls" class="dreaming-controls" hidden>
@@ -838,15 +835,11 @@ ul.portrait-object-list li::before {
     <div class="row"><button id="discard-drafts" class="pill-button" type="button" data-i18n="discardChanges">放弃更改</button><button id="preview" class="emphasis pill-button" type="button" data-i18n="previewChanges">预览更改</button></div>
   </div>
     </section></main></div></div><dialog id="memory-dialog" aria-labelledby="memory-dialog-title" aria-describedby="memory-dialog-description">
-  <div class="dialog-header"><div><h2 id="memory-dialog-title" data-i18n="addMemory">新增记忆</h2><p id="memory-dialog-description" class="muted" data-i18n="addMemoryDescription">写下希望 Agent 记住的内容</p></div><button id="close-memory-dialog" class="quiet" type="button" aria-label="关闭记忆编辑窗口" data-i18n-label="closeMemoryEditor">×</button></div>
-  <form id="add-form">
+  <div class="dialog-header"><div><h2 id="memory-dialog-title" data-i18n="correctMemory">纠正记忆</h2><p id="memory-dialog-description" class="muted" data-i18n="correctionDescription">编辑后将先预览修改内容</p></div><button id="close-memory-dialog" class="quiet" type="button" aria-label="关闭记忆编辑窗口" data-i18n-label="closeMemoryEditor">×</button></div>
+  <form id="correction-form">
     <div class="dialog-body">
-      <div id="memory-dialog-tip" class="dialog-tip" data-i18n="addMemoryTip">记忆会保存到当前用户的个人范围，来源标记为 portal。</div>
+      <div id="memory-dialog-tip" class="dialog-tip" data-i18n="correctionTip"></div>
       <div id="memory-editor">
-        <div id="add-fields">
-          <div><label for="new-memory-agent">Agent</label><input id="new-memory-agent" list="add-agent-options" maxlength="128" placeholder="留空保存为个人记忆" data-i18n-placeholder="newMemoryAgentPlaceholder"><datalist id="add-agent-options"></datalist></div>
-          <div><label for="new-memory-project" data-i18n="optionalProject">项目（选填）</label><input id="new-memory-project" list="add-project-options" maxlength="128" placeholder="留空表示无指定项目" data-i18n-placeholder="newMemoryProjectPlaceholder"><datalist id="add-project-options"></datalist></div>
-        </div>
         <label for="new-memory" data-i18n="memoryContent">记忆内容</label>
         <div class="memory-editor-field">
           <textarea id="new-memory" required placeholder="例如：讨论方案时先给结论，再说明理由与取舍。" maxlength="50000" data-i18n-placeholder="newMemoryPlaceholder"></textarea>
@@ -859,7 +852,7 @@ ul.portrait-object-list li::before {
     <div class="dialog-footer">
       <button id="cancel-memory-dialog" class="pill-button" type="button" data-i18n="cancel">取消</button>
       <button id="memory-back" class="pill-button" type="button" hidden data-i18n="backToEdit">返回编辑</button>
-      <button id="submit-memory" class="emphasis pill-button" type="submit" data-i18n="saveMemory">保存记忆</button>
+      <button id="submit-memory" class="emphasis pill-button" type="submit" data-i18n="previewCorrection">预览纠正</button>
     </div>
   </form>
 </dialog>
@@ -914,7 +907,7 @@ ul.portrait-object-list li::before {
 <dialog id="memory-guide" aria-labelledby="memory-guide-title">
   <div class="dialog-header"><h2 id="memory-guide-title" data-i18n="memoryGuide">使用指南</h2><button id="close-memory-guide" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeMemoryGuide">×</button></div>
   <ul class="dialog-body memory-guide-list">
-    <li data-i18n="memoryGuideSearch"></li><li data-i18n="memoryGuideManage"></li><li data-i18n="memoryGuideAdd"></li>
+    <li data-i18n="memoryGuideSearch"></li><li data-i18n="memoryGuideManage"></li>
   </ul>
 </dialog>
 <dialog id="dreaming-change-dialog" class="detail-drawer" aria-labelledby="dreaming-change-title">
@@ -1281,7 +1274,6 @@ const messages = {
   noTeamMemories: ["暂无符合条件的团队记忆", "No matching team memories"],
   noExperienceMemories: ["暂无符合条件的经验记忆", "No matching experience memories"],
   noTopicMatchesHint: ["试试调整搜索条件或记忆状态。", "Try a different search term or memory status."],
-  addMemory: ["新增记忆", "Add Memory"],
   searchMethod: ["查找方式", "Search method"],
   textSearch: ["文字搜索", "Search by Text"],
   semanticSearch: ["语意搜索", "Search by Meaning"],
@@ -1339,17 +1331,11 @@ const messages = {
   saveAndApply: ["确认保存并应用", "Save and Apply"],
   retryApplySettings: ["重试应用已保存配置", "Retry Applying Saved Settings"],
   // Memory editor and confirmation
-  addMemoryDescription: ["写下希望 Agent 记住的内容", "Write down what you want the Agent to remember."],
   closeMemoryEditor: ["关闭记忆编辑窗口", "Close memory editor"],
-  addMemoryTip: ["记忆会保存到当前用户的个人范围，来源标记为 portal。", "The memory will be saved to your personal scope and tagged with portal as its source."],
-  newMemoryAgentPlaceholder: ["留空保存为个人记忆", "Leave blank for a personal memory"],
-  optionalProject: ["项目（选填）", "Project (optional)"],
-  newMemoryProjectPlaceholder: ["留空表示无指定项目", "Leave blank for no project"],
   memoryContent: ["记忆内容", "Memory Content"],
   newMemoryPlaceholder: ["例如：讨论方案时先给结论，再说明理由与取舍。", "For example, share the conclusion first, then explain the reasoning and trade-offs."],
   cancel: ["取消", "Cancel"],
   backToEdit: ["返回编辑", "Back to Editing"],
-  saveMemory: ["保存记忆", "Save Memory"],
   forgetMemoryQuestion: ["遗忘这条记忆？", "Forget this memory?"],
   forgetMemoryHint: ["遗忘后将退出有效记忆和默认检索", "Forgotten memories leave the active list and default search."],
   closeForgetDialog: ["关闭遗忘确认窗口", "Close the forget confirmation"],
@@ -1435,12 +1421,11 @@ const messages = {
   noSearchMatches: ["没有找到相关记忆", "No relevant memories found"],
   noFilteredMemories: ["暂无记忆", "No memories yet"],
   noSearchMatchesHint: ["试试调整问题或切换来源。", "Try rephrasing the question or changing the source."],
-  noFilteredMemoriesHint: ["调整筛选条件，或添加一条记忆。", "Adjust the filters or add a memory."],
+  noFilteredMemoriesHint: ["试试调整筛选条件。", "Try adjusting the filters."],
   memoryGuide: ["使用指南", "User Guide"],
   closeMemoryGuide: ["关闭使用指南", "Close User Guide"],
   memoryGuideSearch: ["使用文字搜索查找正文或标签。全部记忆还可按语意搜索有效记忆。", "Search memory text and tags by keyword, or use semantic search in All Memories to find active memories."],
   memoryGuideManage: ["在筛选中缩小范围，点击记忆查看详情。有效记忆支持纠正和遗忘。", "Narrow the list with filters and open a memory to see its details. Active memories can be corrected or forgotten."],
-  memoryGuideAdd: ["点击「新增记忆」保存内容。项目选填，宿主已绑定 Agent 时使用该 Agent。", "Choose Add Memory to save content. Projects are optional, and a host-bound Agent is used when present."],
   selectRecord: [title => `选择 ${title}`, title => `Select ${title}`],
   viewRecord: [title => `查看 ${title}`, title => `View ${title}`],
   memory: ["记忆", "Memory"],
@@ -1490,10 +1475,6 @@ const messages = {
   overviewLoadFailed: ["数据读取失败，请刷新重试。", "Could not load the data. Refresh and try again."],
 
   // Memory editor, mutations, and semantic search
-  lockedAgentScope: ["将写入宿主指定的 Agent 范围。", "This memory will use the Agent scope set by the host."],
-  chooseAgentScope: ["选择或填写 Agent；留空会保存为个人记忆。", "Select or enter an Agent. Leave it blank to save a personal memory."],
-  writeLocationLoading: ["正在读取写入位置…", "Reading the write scope…"],
-  writeLocationError: [error => `无法读取写入位置：${error}`, error => `Could not read the write scope: ${error}`],
   correctMemory: ["纠正记忆", "Correct Memory"],
   correctionDescription: ["创建新的正确版本，旧版本保留为历史", "Create a corrected version and keep the previous version in history."],
   correctionTip: ["只修改正文，保留原来源。确认后原记录将退出有效记忆，纠正历史可在状态筛选中查看。", "Editing the text keeps the original source. On confirmation, the previous record moves to Correction History in the status filter."],
@@ -1510,8 +1491,6 @@ const messages = {
   confirmCorrection: ["确认纠正", "Confirm Correction"],
   savingMemory: ["正在保存…", "Saving…"],
   correctionSaved: ["已创建纠正版本；旧版本可在状态筛选中查看。", "Corrected version created. Use the status filter to view the previous version."],
-  noMemoryProduced: ["未产生可保存的记忆，请检查内容或服务状态。", "No memory was created. Check the content or the service status."],
-  memoriesSaved: [count => `已保存 ${count}。`, count => `Saved ${count}.`],
   saveMemoryError: [error => `保存失败，内容已保留：${error}`, error => `Could not save the memory. Your text was kept. ${error}`],
   forgetProgress: [(current, total) => `正在遗忘 ${current}/${total}…`, (current, total) => `Forgetting ${current}/${total}…`],
   forgetFailureLine: [(title, error) => `${title}：${error}`, (title, error) => `${title}: ${error}`],
@@ -1710,7 +1689,7 @@ const instanceDrafts=new Map();
 let videoModelSettingsAvailable=false;
 let memoryRequest=0,detailRequest={memories:0,search:0},rows={memories:[],search:[]};
 let memoryActionRequest=0;
-let filterTimer,searchRequest=0,hasSearched=false,activeTab='overview',editorMode='add',editorItem=null,editorPreview=false,mutationBusy=false;
+let filterTimer,searchRequest=0,hasSearched=false,activeTab='overview',editorItem=null,editorPreview=false,mutationBusy=false;
 let memoryView='memories',searchMode='text';
 let pageSize=20, batchBusy=false, memoryLoading=false, overviewRequest=0;
 const checked=new Set();
@@ -1747,7 +1726,7 @@ const contentLabels=new Map([
 ]);
 const directoryDestinations={projects:'project',teams:'team',groups:'group',agents:'agent'};
 let experienceBound=false;
-let portalSession, addContext, sessionExpired=false, addContextReady=false, addAgentLocked=false, addContextRequest=0;
+let portalSession, sessionExpired=false;
 const sessionExpiredMessage=msg('sessionExpired');
 function expireSession(){
   sessionExpired=true;
@@ -1805,7 +1784,6 @@ async function request(action,payload={}) {
     }
     throw portalError(message,response.status,data.error);
   }
-  if(action==='list'&&data.add_context)addContext=data.add_context;
   return data;
 }
 // The record address is stable across list, search and detail. Authorization stays on the server.
@@ -2079,7 +2057,6 @@ function renderNavigation(name){
 }
 function syncTopicShortcut(){
   const fixed=memoryView!=='memories',preset=topicPresets[memoryTopics[memoryView]];
-  $('open-add').hidden=memoryView==='team'||memoryView==='experience'||memoryView==='video';
   if(fixed){setFilterValue('memory-class',preset.memoryClass,classLabels.get(preset.memoryClass));setFilterValue('tier',preset.tier,tierLabels.get(preset.tier));}
   for(const [id,wrapper]of [['tier','tier-filter'],['memory-class','class-filter']]){$(id).disabled=fixed;$(wrapper).hidden=fixed;}
   const filtered=$('memory-class').value!=='*'||$('tier').value!=='*';
@@ -2125,7 +2102,6 @@ function renderEmptyMemories(root){
   const hint=node('p');
   hint.append(node('span',msg(isBoundExperience()?'experienceEmptyHint':'noFilteredMemoriesHint')),button(msg('memoryGuide'),()=>showDialog('memory-guide'),'link'));
   state.append(image,node('strong',msg('noFilteredMemories')),hint);
-  if(memoryView!=='experience')state.append(button(msg('addMemory'),openAdd,'pill-button'));
   root.append(state);
 }
 function memoryStatusBadge(item,fallback,compact=false){
@@ -2295,8 +2271,6 @@ async function loadMemories(reset=false,direction=null){
     fillOptions('agent',(data.agents||[]).map(([value,label])=>[value,label||value||msg('noAgent')]),msg('allAgents'));
     fillOptions('project',(data.projects||[]).map(v=>[v,v||msg('projectUnspecified')]),msg('allProjects'));
     fillOptions('tier',[...tierLabels].map(([value,label])=>[value,joinText([label,value],' · ')]),msg('allTiers'));
-    $('add-agent-options').replaceChildren(...(data.agents||[]).filter(([value])=>value).map(([value,label])=>new Option(label||value,value)));
-    $('add-project-options').replaceChildren(...(data.projects||[]).filter(Boolean).map(v=>new Option(v,v)));
     fillOptions('memory-class',(data.memory_classes||[]).map(v=>{
       const label=classLabels.get(v);
       return [v,label?joinText([label,v],' · '):v||msg('uncategorized')];
@@ -2339,33 +2313,14 @@ async function loadMemories(reset=false,direction=null){
   }
   finally{if(sequence===memoryRequest){memoryLoading=false;$('memory-list').inert=false;$('memory-list').setAttribute('aria-busy','false');updateSelection();}}
 }
-function mutationControls(busy){mutationBusy=busy;for(const id of ['new-memory','new-memory-agent','new-memory-project','submit-memory','cancel-memory-dialog','close-memory-dialog','memory-back','confirm-forget','cancel-forget','close-forget-dialog'])$(id).disabled=busy;}
-async function openAdd(){
-  ++memoryActionRequest;
-  const sequence=++addContextRequest;
-  editorMode='add';editorItem=null;editorPreview=false;addContextReady=false;addAgentLocked=false;
-  $('new-memory').value='';$('new-memory-agent').value='';$('new-memory-project').value='';
-  prepareEditor();$('submit-memory').disabled=true;showDialog('memory-dialog');$('new-memory').focus();
-  try{
-    const context=addContext||(await listMemories({limit:1})).add_context;
-    if(sequence!==addContextRequest||editorMode!=='add'||!$('memory-dialog').open)return;
-    addAgentLocked=context.agent_locked;
-    $('new-memory-agent').value=context.agent||'';$('new-memory-agent').readOnly=addAgentLocked;
-    setText($('memory-dialog-tip'),msg(addAgentLocked?'lockedAgentScope':'chooseAgentScope'));
-    addContextReady=true;$('submit-memory').disabled=false;
-  }catch(e){
-    if(sequence===addContextRequest&&editorMode==='add')setText($('memory-dialog-error'),msg('writeLocationError',errorText(e)));
-  }
-}
+function mutationControls(busy){mutationBusy=busy;for(const id of ['new-memory','submit-memory','cancel-memory-dialog','close-memory-dialog','memory-back','confirm-forget','cancel-forget','close-forget-dialog'])$(id).disabled=busy;}
 function prepareEditor(){
-  const isAdd=editorMode==='add';
-  $('memory-dialog').dataset.mode=editorMode;
-  $('add-fields').hidden=!isAdd;$('submit-memory').disabled=false;
-  setText($('memory-dialog-title'),msg(isAdd?'addMemory':'correctMemory'));
-  setText($('memory-dialog-description'),msg(isAdd?'addMemoryDescription':'correctionDescription'));
-  setText($('memory-dialog-tip'),msg(isAdd?'writeLocationLoading':'correctionTip'));
+  $('submit-memory').disabled=false;
+  setText($('memory-dialog-title'),msg('correctMemory'));
+  setText($('memory-dialog-description'),msg('correctionDescription'));
+  setText($('memory-dialog-tip'),msg('correctionTip'));
   setText($('memory-dialog-error'),'');$('memory-editor').hidden=false;$('correction-preview').hidden=true;$('memory-back').hidden=true;
-  setText($('submit-memory'),msg(isAdd?'saveMemory':'previewCorrection'));
+  setText($('submit-memory'),msg('previewCorrection'));
   updateMemoryCounter();
 }
 async function openFreshMemoryAction(item,open,errorLabel=errorText){
@@ -2381,7 +2336,7 @@ async function openFreshMemoryAction(item,open,errorLabel=errorText){
 }
 function openCorrection(item){
   return openFreshMemoryAction(item,fresh=>{
-    editorMode='correct';editorItem=fresh;editorPreview=false;$('new-memory').value=fresh.content;
+    editorItem=fresh;editorPreview=false;$('new-memory').value=fresh.content;
     prepareEditor();showDialog('memory-dialog');$('new-memory').focus();
   },error=>msg('correctionLoadError',errorText(error)));
 }
@@ -3692,7 +3647,7 @@ $('reset-filters').onclick=async()=>{clearTimeout(filterTimer);for(const id of [
 $('previous').onclick=()=>loadMemories(false,'before');
 $('next').onclick=()=>loadMemories(false,'after');
 $('page-start').onclick=()=>loadMemories(true);
-$('open-add').onclick=openAdd;$('close-sources').onclick=()=>$('sources-dialog').close();
+$('close-sources').onclick=()=>$('sources-dialog').close();
 $('close-memory-guide').onclick=()=>$('memory-guide').close();
 for(const id of ['close-memory-dialog','cancel-memory-dialog'])$(id).onclick=()=>{if(!mutationBusy)$('memory-dialog').close();};
 for(const id of ['close-forget-dialog','cancel-forget'])$(id).onclick=()=>{if(!mutationBusy)$('forget-dialog').close();};
@@ -3701,9 +3656,9 @@ for(const id of ['memory-dialog','forget-dialog','sources-dialog','detail-dialog
 function updateMemoryCounter(){const input=$('new-memory');setText($('memory-counter'),msg('characterCount',input.value.length,input.maxLength));}
 $('new-memory').oninput=updateMemoryCounter;
 $('memory-back').onclick=()=>{editorPreview=false;prepareEditor();$('new-memory').focus();};
-$('add-form').onsubmit=async event=>{
-  event.preventDefault();if(mutationBusy||(editorMode==='add'&&!addContextReady))return;const content=$('new-memory').value.trim();if(!content){setText($('memory-dialog-error'),msg('emptyMemoryContent'));return;}
-  if(editorMode==='correct'&&!editorPreview){
+$('correction-form').onsubmit=async event=>{
+  event.preventDefault();if(mutationBusy)return;const content=$('new-memory').value.trim();if(!content){setText($('memory-dialog-error'),msg('emptyMemoryContent'));return;}
+  if(!editorPreview){
     if(content===editorItem.content.trim()){setText($('memory-dialog-error'),msg('unchangedContent'));return;}
     editorPreview=true;$('memory-editor').hidden=true;$('correction-preview').hidden=false;
     $('correction-preview').replaceChildren(node('p',msg('originalMemory'),'muted'),node('div',editorItem.content,'preview-block before'),node('p',msg('correctedMemory'),'muted'),node('div',content,'preview-block after'));
@@ -3711,19 +3666,11 @@ $('add-form').onsubmit=async event=>{
   }
   mutationControls(true);setText($('memory-dialog-error'),'');setText($('submit-memory'),msg('savingMemory'));
   try{
-    let message=msg('correctionSaved');
-    if(editorMode==='add'){
-      const scope=addAgentLocked?{}:{agent:$('new-memory-agent').value.trim()};
-      const items=await request('add',{content,scope,system_metadata:{project:$('new-memory-project').value.trim()}});
-      if(!items.length)throw portalError(msg('noMemoryProduced'));
-      message=msg('memoriesSaved',msg('memoryCount',items.length));
-    }else{
-      await request('update',{...JSON.parse(editorItem.ref),patch:{content}});
-    }
-    $('memory-dialog').close();$('new-memory').value='';await refreshAfterMutation();notice(message);
+    await request('update',{...JSON.parse(editorItem.ref),patch:{content}});
+    $('memory-dialog').close();$('new-memory').value='';await refreshAfterMutation();notice(msg('correctionSaved'));
   }
   catch(e){setText($('memory-dialog-error'),msg('saveMemoryError',errorText(e)));}
-  finally{mutationControls(false);setText($('submit-memory'),msg(editorMode==='add'?'saveMemory':'confirmCorrection'));}
+  finally{mutationControls(false);setText($('submit-memory'),msg('confirmCorrection'));}
 };
 $('confirm-forget').onclick=async()=>{
   if(mutationBusy||!forgetItems.length)return;
