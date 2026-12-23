@@ -178,7 +178,11 @@ and search results stay in place.
 
 ## Browse task memory
 
-Open **Task Memory** from the sidebar. Filter by **Incomplete / Completed** or type to search task titles and descriptions. Select **Search** or press Enter to also search visible memory text. If the catalog is too large, enter a full task ID. Open a task to switch between **Sources** and **Timeline** and read the original text. Matching keywords have a pale yellow background; the selected memory has a warm background and amber border. The registry states `open` and `closed` display as **Incomplete** and **Completed** respectively; memory text does not change the registered state.
+Open **Task Memory** from the sidebar. Filter by **Incomplete / Completed** or type to search task titles and descriptions. Select **Search** or press Enter to also search visible memory text.
+
+Open a task to switch between **Sources** and **Timeline** and read the original text. Matching keywords have a pale yellow background. The selected memory has a warm background and amber border. The registry states `open` and `closed` display as **Incomplete** and **Completed** respectively. Memory text does not change the registered state.
+
+**Find a task when titles match.** Select **Copy task ID** in the task details and save the full ID. If the browser blocks clipboard access, select the ID and copy it manually. Paste it into the search box on the **Task Memory** list to find the task again, even when the catalog is too large to load. If the task does not appear, check the status filter and your read access to the current space.
 
 The host must bind the page to the space where its tasks are registered. For HTTP set `http.portal_task_space` on the server. For an SDK Provider set `portal={"task_space": "space-name"}`; a host holding the Runtime directly can use `portal.launch_url(task_space="space-name")`. The local service gives precedence to the installation's fixed project. A binding does not grant access: space and record read permissions still apply. The task page is read-only and does not change the memory library.
 

@@ -8,6 +8,9 @@
     all: ['全部任务', 'All tasks'], open: ['未完成', 'Incomplete'], closed: ['已完成', 'Completed'],
     search: ['输入关键词搜索', 'Search by keyword'], taskSearch: ['搜索任务或记忆', 'Search tasks or memories'],
     submitSearch: ['搜索', 'Search'],
+    copyTaskId: ['复制任务 ID', 'Copy task ID'],
+    taskIdCopied: ['已复制任务 ID', 'Task ID copied.'],
+    copyTaskIdFailed: ['无法自动复制，请选中任务 ID 后手动复制。', 'Select the task ID and copy it manually.'],
     recordSearch: ['搜索当前任务的记忆', 'Search memories in this task'],
     unnamed: ['未命名任务', 'Untitled task'], noText: ['无文本内容', 'No text'],
     view: ['查看详情', 'View details'], back: ['返回', 'Back'], refresh: ['刷新', 'Refresh'],
@@ -281,6 +284,7 @@
   }
 
   function returnHome() {
+    notice('');
     clearTimeout(state.filterTimer);
     graphObserver.disconnect();
     closeDrawer(false);
@@ -342,10 +346,23 @@
     void loadRecords(state.selected);
   }
 
+  async function copyTaskId(id) {
+    const revision = state.revision;
+    try {
+      await navigator.clipboard.writeText(id);
+      if (revision === state.revision) notice(text('taskIdCopied'));
+    } catch {
+      if (revision === state.revision) notice(text('copyTaskIdFailed'), true);
+    }
+  }
+
   function renderTaskSummary(task) {
     const summary = $('task-summary'), title = node('h2');
     title.append(node('span', task.title || text('unnamed')), statusBadge(task.state));
-    summary.replaceChildren(title);
+    const identifier = region('task-metadata task-id');
+    identifier.append(node('code', task.task_id),
+      button(text('copyTaskId'), () => copyTaskId(task.task_id), 'link'));
+    summary.replaceChildren(title, identifier);
     if (task.description) summary.append(node('p', task.description));
     summary.hidden = false;
   }
