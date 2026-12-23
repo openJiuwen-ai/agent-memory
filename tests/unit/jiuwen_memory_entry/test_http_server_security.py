@@ -2062,6 +2062,54 @@ def test_portal_save_config_retries_latest_saved_version(tmp_path, monkeypatch):
         server.close(wait=True)
 
 
+def test_portal_test_config_never_saves_or_applies_draft(tmp_path):
+    from jiuwen_memory.api import assemble_managed_server_runtime
+    from jiuwen_memory.config.overlay_store import SQLiteOverlayStore
+
+    config = {"llm": {"default": {"target": "echo", "params": {"llm_model": "before"}}}}
+    store = SQLiteOverlayStore(tmp_path / "settings.db")
+    runtime = assemble_managed_server_runtime(
+        config,
+        store=store,
+        llm_instances=["default"],
+        authorize=lambda security, operation: True,
+        security_runtime=build_dev_security_runtime(),
+    )
+    server = HttpServer(load_config([OFFLINE]), runtime, runtime.security_runtime)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler_cls())
+    thread = _start_http_thread(httpd)
+    base_url = f"http://127.0.0.1:{httpd.server_port}"
+    headers = {"Origin": base_url, "Content-Type": "application/json"}
+    try:
+        payload = {
+            "model": "default",
+            "changes": {"llm.default.params.llm_model": "draft"},
+            "restore": [],
+        }
+        status, result, _ = _request(
+            base_url,
+            "/v1/test_config",
+            json.dumps(payload).encode(),
+            key=None,
+            headers=headers,
+        )
+        assert status == 200 and result == {"ok": True}, result
+        assert store.read().version == 0 and not store.read().values
+        status, _, _ = _request(
+            base_url,
+            "/v1/test_config",
+            b'{"model":"default","unknown":true}',
+            key=None,
+            headers=headers,
+        )
+        assert status == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=2)
+        server.close(wait=True)
+
+
 def test_personal_build_binds_one_runtime_and_falls_back_to_read_only(tmp_path):
     from jiuwen_memory.config.overlay_store import SQLiteOverlayStore
 

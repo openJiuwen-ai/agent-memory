@@ -411,3 +411,30 @@ def test_edit_and_restore_same_inherited_endpoint_is_rejected(host_config):
         service.save(0, {"llm.default.params.llm_model": "new"},
                      restore=["llm.default.params.llm_base_url"])
     assert store.read().version == 0 and not store.read().values
+
+
+def test_connection_test_rejects_locked_foreign_and_incomplete_fields(tmp_path):
+    runtime = create(
+        tmp_path / "settings.db",
+        locked=frozenset({"llm.default.params.llm_model"}),
+    )
+    try:
+        config = runtime.configuration
+        with pytest.raises(ValidationError):
+            config.test_model(
+                "default", {"llm.default.params.llm_model": "bad"}, security=object()
+            )
+        with pytest.raises(ValidationError):
+            config.test_model(
+                "default", {"llm.other.params.llm_model": "bad"}, security=object()
+            )
+        with pytest.raises(ValidationError):
+            config.test_model("unknown", {}, security=object())
+        with pytest.raises(ValidationError):
+            config.test_model(
+                "default", {"llm.default.target": "echo"},
+                restore=["llm.default.target"], security=object(),
+            )
+        assert config.read(security=object())["version"] == 0
+    finally:
+        runtime.close()

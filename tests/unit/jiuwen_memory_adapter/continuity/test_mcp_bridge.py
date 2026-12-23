@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
+from jsonschema import Draft202012Validator
 
 from jiuwen_memory_adapter.continuity import tool_schemas
 from jiuwen_memory_adapter.continuity.client import (
@@ -19,6 +21,7 @@ from jiuwen_memory_adapter.continuity.client import (
 from jiuwen_memory_adapter.continuity.mcp import (
     _apply_local_scope,
     _check_task_operation,
+    _create_server,
     schemas_for,
 )
 
@@ -151,6 +154,57 @@ def test_local_schemas_hide_scope_and_describe_the_installation():
             "org=local, space=hook-project" in schemas[name]["description"]
         ), schemas[name]["description"]
         assert "managed automatically" in schemas[name]["description"]
+
+
+def test_scoped_add_distinguishes_task_events_from_ordinary_writes():
+    add = next(
+        tool for tool in tool_schemas(include_io=True)
+        if tool["name"] == "agent_memory_add"
+    )
+    validator = Draft202012Validator(add["parameters"])
+    content = {"content": "Verified the migration", "scope": LOCAL_SCOPE}
+    ids = {"task_id": "t", "binding_id": "b", "event_id": "e"}
+    validator.validate(content)
+    validator.validate({**content, "continuity": ids})
+    assert not validator.is_valid({**content, **ids})
+    for field in ids:
+        incomplete = {**ids, field: " "}
+        assert not validator.is_valid({**content, "continuity": incomplete}), field
+
+
+def test_local_mcp_rejects_invalid_task_events_before_http():
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    content = {"content": "Verified the migration"}
+    ids = {"task_id": "t", "binding_id": "b", "event_id": "e"}
+    sent = []
+
+    def record(request):
+        sent.append((json.loads(request.content), request.headers.get("X-Jiuwen-Local-MCP")))
+        return httpx.Response(200, json={})
+
+    client = _LocalAgentClient("http://127.0.0.1:1", "token", transport=httpx.MockTransport(record))
+    local = SimpleNamespace(default_scope=LOCAL_SCOPE, source_app="dsh")
+
+    async def exercise():
+        server = _create_server(client, "local", local)
+        async with create_connected_server_and_client_session(server) as session:
+            invalid = [None, {}, *({**ids, field: " \t"} for field in ids)]
+            for value in invalid:
+                result = await session.call_tool(
+                    "agent_memory_add", {**content, "continuity": value}
+                )
+                assert result.isError
+            assert not sent
+            for args in (content, {**content, "continuity": ids}):
+                assert not (await session.call_tool("agent_memory_add", args)).isError
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        client.close()
+    ordinary = {**content, "scope": LOCAL_SCOPE, "system_metadata": {"source_app": "dsh"}}
+    assert sent == [(ordinary, "add"), ({**ordinary, "continuity": ids}, None)]
 
 
 def test_local_scope_is_injected_without_mutating_arguments():

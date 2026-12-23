@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/` |
-| 最近一次修订日期 | 2026-12-22 |
+| 最近一次修订日期 | 2026-12-23 |
 | 关联规约 | S02-memory-api.md、S03-control.md、S04-retrieval.md、S05-construction.md、S06-storage.md、S07-common.md、S08-config.md |
 
 ## 范围 / 边界

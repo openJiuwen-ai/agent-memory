@@ -6,7 +6,8 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping, Sequence
-from threading import RLock
+from dataclasses import replace
+from threading import BoundedSemaphore, RLock
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -16,7 +17,7 @@ from jiuwen_memory.common._support import (
     require_ca_file,
     require_https,
 )
-from jiuwen_memory.common.errors import ConflictError, ValidationError
+from jiuwen_memory.common.errors import ConflictError, RateLimitedError, ValidationError
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.security.types import SecretValue, reveal_secret
 from jiuwen_memory.config.binding import resolve_connection_url
@@ -28,6 +29,9 @@ _LOG = get_logger(__name__)
 _ENDPOINT_FIELDS = ("llm_base_url", "llm_api_key", "llm_model")
 _ENDPOINT_CHANGE_ERROR = "更换模型服务时，请一起填写服务网址、API Key 和模型名。"
 _CREDENTIAL_PREFIX = "memory-portal-endpoint-v1:"
+# 试连必须短于共享 Portal 的 300 秒转发期限，且不继承正式模型的超时、重试与并发。
+_CONNECTION_TEST_TIMEOUT_SECONDS = 15
+_CONNECTION_TEST_MAX_CONCURRENCY = 4
 
 
 def _model_url(context, name):
@@ -80,6 +84,7 @@ class ManagedConfigService:
         self._source = runtime_source
         self._locked_keys = locked_keys
         self._lock = RLock()
+        self._connection_test_slots = BoundedSemaphore(_CONNECTION_TEST_MAX_CONCURRENCY)
         self.credentials = None
         self._credential_reason = "宿主未提供可靠凭据持久化能力"
         create = getattr(store, "credential_store", None)
@@ -122,11 +127,14 @@ class ManagedConfigService:
             _LOG.warning("Portal model endpoint settings skipped: fields=%s", sorted(ignored))
         return context
 
-    def _resolve_overlay(self, saved, *, strict_instances=frozenset()):
+    def _resolve_overlay(
+        self, saved, *, strict_instances=frozenset(), ephemeral_credentials=None,
+    ):
         values = self._active_values(saved)
         context = apply_assembly_overrides(self._base, values, self._fields.fields)
         materialized = dict(values)
         ignored = set()
+        ephemeral = ephemeral_credentials or {}
         for name in self._model_instances():
             prefix = f"llm.{name}.params."
             url_key, api_key = prefix + "llm_base_url", prefix + "llm_api_key"
@@ -137,7 +145,9 @@ class ManagedConfigService:
                 origin is not None and origin != _model_origin(self._base, name)
                 and (url_key not in values or api_key not in values)
             )
-            if api_key in values and not incomplete:
+            if api_key in ephemeral:
+                key_value = ephemeral[api_key]
+            elif api_key in values and not incomplete:
                 key_value = _credential_for_origin(self.credentials.get(values[api_key]), origin)
             if incomplete or (api_key in values and key_value is None):
                 if name in strict_instances:
@@ -529,6 +539,115 @@ class ManagedConfigService:
         """Apply the latest saved model version."""
         with self._lock:
             return self._apply(self._store.read())
+
+    def test_model(self, model, changes, *, restore=()):
+        """Probe a draft endpoint without saving, applying or storing its credential."""
+        if not isinstance(model, str) or not model:
+            raise ValidationError("model name must be a non-empty string")
+        if not isinstance(changes, Mapping) or any(not isinstance(k, str) for k in changes):
+            raise ValidationError("configuration changes must be a string-keyed object")
+        if (
+            not isinstance(restore, Sequence)
+            or isinstance(restore, str | bytes)
+            or any(not isinstance(k, str) for k in restore)
+        ):
+            raise ValidationError("restore must contain field names")
+        if model not in self._model_instances():
+            raise ValidationError("configuration test model is not editable")
+        keys = set(changes) | set(restore)
+        if keys - self._fields.keys or any(self._reason(k) for k in keys):
+            raise ValidationError("configuration contains locked or unsupported fields")
+        if any(self._fields.fields[k].instance != model for k in keys):
+            raise ValidationError("configuration test fields must belong to the tested model")
+        if set(changes) & set(restore):
+            raise ValidationError("cannot change and restore the same field")
+        with self._lock:
+            snapshot = self._store.read()
+            requested_changes = changes
+            changes = self._pin_inherited_endpoints(changes, snapshot)
+            if set(changes) & set(restore):
+                raise ValidationError("restore the complete endpoint separately from editing it")
+            values = dict(snapshot.values)
+            ephemeral = {}
+            for key, val in changes.items():
+                if key.endswith(".llm_api_key"):
+                    if not isinstance(val, str):
+                        raise ValidationError("model credential must be a string")
+                    if not val:
+                        continue
+                    if not val.strip():
+                        raise ValidationError("model credential must not be whitespace")
+                    ephemeral[key] = val
+                    values[key] = "ephemeral-test-credential"
+                else:
+                    values[key] = val
+            for key in restore:
+                values.pop(key, None)
+            for instance in self._model_instances():
+                target_key = f"llm.{instance}.target"
+                if target_key not in keys:
+                    continue
+                target = values.get(target_key, self._base.lookup("llm", instance).target)
+                if target != "dashscope":
+                    values.pop(f"llm.{instance}.params.enable_thinking", None)
+            endpoint_params = {"target", *_ENDPOINT_FIELDS}
+            strict_instances = {
+                self._fields.fields[key].instance for key in keys
+                if self._fields.fields[key].parameter in endpoint_params
+            }
+            context, _ = self._resolve_overlay(
+                values, strict_instances=strict_instances, ephemeral_credentials=ephemeral,
+            )
+            self._validate_endpoint_changes(context, snapshot, requested_changes, restore)
+            self._validate_temperature_changes(context, self._active_values(values), keys)
+            self._validate_context(context)
+            from jiuwen_memory.config.model_runtime import build_isolated_model
+
+            probe_spec = context.lookup("llm", model)
+            probe_context = replace(
+                context,
+                namespaces={
+                    **context.namespaces,
+                    "llm": {
+                        **context.namespaces["llm"],
+                        model: replace(probe_spec, params={
+                            **probe_spec.params,
+                            "llm_timeout": _CONNECTION_TEST_TIMEOUT_SECONDS,
+                            "llm_max_retries": 0,
+                        }),
+                    },
+                },
+            )
+            if not self._connection_test_slots.acquire(blocking=False):
+                raise RateLimitedError("model connection test capacity exhausted")
+            try:
+                model_client = build_isolated_model(probe_context, model)
+            except BaseException:
+                self._connection_test_slots.release()
+                raise
+        try:
+            try:
+                model_client.health()
+            except Exception as error:
+                _LOG.info(
+                    "model configuration connection test failed: model=%s error_type=%s",
+                    model, type(error).__name__,
+                )
+                return {"ok": False}
+            return {"ok": True}
+        finally:
+            try:
+                close = getattr(model_client, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception as error:
+                        _LOG.warning(
+                            "model configuration test cleanup failed: model=%s error_type=%s",
+                            model, type(error).__name__,
+                        )
+            finally:
+                self._connection_test_slots.release()
 
 
 def _safe_url(value):

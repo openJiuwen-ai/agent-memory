@@ -8,6 +8,10 @@ const htmlPath = process.argv[2];
 const html = fs.readFileSync(htmlPath, 'utf8');
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 assert.doesNotMatch(html, /id="tab-search"/);
+assert.doesNotMatch(html, /id="(?:open-add|add-fields|new-memory-agent|new-memory-project)"/);
+assert.doesNotMatch(source, /openAdd|request\('add'/);
+assert.doesNotMatch(html, /data-i18n="(?:addMemory|memoryGuideAdd)"/);
+assert.doesNotMatch(html, /或添加一条记忆|or add a memory/);
 assert.doesNotMatch(html, /id="semantic-search"/);
 assert.match(html, /id="mode-semantic"/);
 assert.match(html, /id="tab-overview" class="active"[^>]*aria-selected="true"/);
@@ -46,6 +50,8 @@ class Element {
       '[data-record]': child => child.dataset?.record !== undefined,
       '[data-source-group]': child => child.dataset?.sourceGroup !== undefined,
       '.task-graph-group': child => child.className === 'task-graph-group',
+      'button': child => child.tag === 'button',
+      'code': child => child.tag === 'code',
       'input': child => child.tag === 'input',
       'input:checked': child => child.tag === 'input' && child.checked,
     };
@@ -75,9 +81,21 @@ const response = (data, ok = true, status = ok ? 200 : 400) => ({
   ok, status, json: async () => data,
 });
 const field = (base, saved = null, hasOverride = false) => ({
-  key: 'llm.default.params.llm_temperature', base, saved, has_override: hasOverride,
+  key: 'llm.default.params.llm_model', base:String(base), saved:saved===null?null:String(saved), has_override: hasOverride,
   effective_known: false, requires_reassembly: true, writable: true, consumers: [], options: [],
 });
+const modelField = (key, base, extra = {}) => ({
+  key, base, saved: null, has_override: false, effective_known: true,
+  requires_reassembly: false, writable: true, consumers: [], options: [], ...extra,
+});
+const modelFields = () => [
+  modelField('llm.default.target', 'openai', {options: ['openai', 'dashscope', 'echo']}),
+  modelField('llm.default.params.llm_model', 'base-model'),
+  modelField('llm.default.params.llm_base_url', 'https://saved.invalid/v1'),
+  modelField('llm.default.params.llm_api_key', null, {secret: true, configured: true}),
+  modelField('llm.alt.params.llm_model', 'other-base'),
+  modelField('llm.custom.target', 'custom', {writable: false, options: ['custom']}),
+];
 const unit = content => ({
   id:'r',scope:{agent:'agent'},segments:[{content}],temporal:{},tier:'episodic',
   system_metadata:{source_app:'app',agent_label:'agent'},
@@ -125,7 +143,7 @@ function setup(handler, listHandler, {
     },
   };
   const context = vm.createContext({
-    window, Event, CustomEvent: class extends Event {constructor(type,options){super(type);this.detail=options.detail;}},
+    window, Event, CustomEvent: class extends Event {constructor(type,options){super(type);this.detail=options?.detail;}},
     location: {hash,pathname:"/portal/",search:"",reload() { reloads++; }},
     Blob,URL,URLSearchParams,history,
     document, localStorage: storage,
@@ -183,7 +201,7 @@ async function noticesExpireAndConfigurationRecoveryClearsErrors() {
   await page.run("loadSettings('saved',{refreshInstances:false})");
   assert.equal(page.get('notice').textContent, '', 'successful recovery clears stale errors');
   assert.equal(scheduled.size, 0, 'clearing feedback cancels its expiry');
-  page.run("drafts.set('llm.default.params.llm_temperature','0.5'); $('preview').onclick()");
+  page.run("drafts.set('llm.default.params.llm_model','new-model'); $('preview').onclick()");
   await page.get('save').onclick();
   assert.match(page.get('notice').textContent, /保存失败/, 'failed saves show feedback');
   rejectSave = false;
@@ -556,6 +574,57 @@ async function taskMemoryKeepsSourceAndOpeningConsistent() {
   assert.equal(page.run(`window.taskTest.recordOpening(${JSON.stringify(content)})`),card.children[0].textContent);
 }
 
+async function taskMemoryCopiesOnlyTheSelectedTaskId() {
+  const tasks = ['a','b'].map(key => ({
+    task_id:key.repeat(64), title:'月末对账', state:'open', space:'finance',
+  }));
+  const empty = {items:[], count:0, start:0};
+  const page = setup((action, args) => {
+    if (action === 'task_memory_catalog') return response({
+      available:true, status_counts:{all:2, open:2, closed:0},
+      tasks:{...empty, items:tasks, count:2}, record_hits:empty,
+    });
+    assert.equal(action, 'task_memory_records');
+    return response({
+      task:tasks.find(task => task.task_id === args.task_id), source_options:[],
+      source_count:0, memory_count:0, ...empty,
+    });
+  });
+  await page.run('browserReady');
+  page.run(fs.readFileSync(path.join(path.dirname(htmlPath),'task_memory.js'),'utf8'));
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await page.run("switchTab('tasks')");
+  await flush();
+  const buttons = page.get('tasks').querySelectorAll('button');
+  buttons.filter(item => item.textContent === '查看详情')[1].onclick();
+  await flush();
+
+  const summary = page.get('task-summary');
+  const copy = summary.querySelector('button');
+  assert.equal(summary.querySelector('code')?.textContent, tasks[1].task_id);
+  await copy.onclick();
+  assert.deepEqual(page.copied, [tasks[1].task_id]);
+  assert.match(page.get('notice').textContent, /已复制/);
+
+  const clipboard = page.run('navigator.clipboard');
+  clipboard.writeText = async () => { throw new Error('denied'); };
+  await copy.onclick();
+  assert.match(page.get('notice').textContent, /手动复制/);
+  assert.equal(summary.querySelector('code').textContent, tasks[1].task_id);
+  page.get('language-toggle').onclick();
+  assert.equal(copy.textContent, 'Copy task ID');
+  assert.match(page.get('notice').textContent, /manually/);
+
+  let finish;
+  clipboard.writeText = () => new Promise(resolve => { finish = resolve; });
+  const pending = copy.onclick();
+  page.get('tasks').querySelectorAll('button').find(item => item.textContent === 'Back').onclick();
+  assert.equal(page.get('notice').textContent, '', 'a copy notice belongs to just one task');
+  finish();
+  await pending;
+  assert.equal(page.get('notice').textContent, '', 'ignore late clipboard feedback after leaving');
+}
+
 async function taskMemoryKeepsSearchAvailableAtBudgetLimit() {
   const calls = [];
   const taskId = 'a'.repeat(64);
@@ -780,14 +849,14 @@ async function languageSwitchKeepsDraftAndPreference() {
   const configRequests = requests;
   page.get('language-toggle').onclick();
   assert.equal(page.get('draft-summary').textContent, '1 unsaved change');
-  assert.match(page.get('diff').textContent, /Temperature · default: 0\.2 → 0\.7/);
+  assert.match(page.get('diff').textContent, /Model Name · default: 0\.2 → 0\.7/);
   assert.equal(page.get('save').hidden, false);
   assert.equal(page.run('preview'), preview);
   assert.equal(page.run('settingControls[0]'), input);
   assert.equal(input.value, '0.7');
   assert.equal(requests, configRequests);
   await page.get('save').onclick();
-  assert.deepEqual(saves, [{version:1,changes:{'llm.default.params.llm_temperature':0.7},restore:[]}]);
+  assert.deepEqual(saves, [{version:1,changes:{'llm.default.params.llm_model':'0.7'},restore:[]}]);
 
   const reloaded = setup(handler, undefined, {storage});
   await reloaded.run('browserReady');
@@ -800,40 +869,47 @@ async function languageSwitchKeepsDraftAndPreference() {
   assert.equal(embedded.document.documentElement.lang, 'en');
 }
 
-async function generationDefaultsExplainScope() {
-  for (const parameter of ['llm_temperature', 'llm_max_tokens', 'llm_model']) {
-    for (const restore of [false, true]) {
-      for (const applied of [false, true]) {
-        const key = `llm.retrieval.fast.params.${parameter}`;
-        const base = parameter === 'llm_model' ? 'old' : 1;
-        const saved = parameter === 'llm_model' ? 'new' : 2;
-        const saves = [];
-        const page = setup(async (action, body) => {
-          if (action === 'read_config') return response({available:true,version:1,apply_state:'applied',
-            fields:[{...field(base, saved, true), key}]});
-          assert.equal(action, 'save_config');
-          saves.push(body);
-          return response({applied});
-        });
-        await page.run("switchTab('settings')");
-        const relevant = parameter !== 'llm_model';
-        const input = page.run('settingControls[0]');
-        assert.equal(/默认值/.test(input.getAttribute('aria-description') || ''), relevant);
-        if (restore) page.run(`restores.add(${JSON.stringify(key)})`);
-        else page.run(`drafts.set(${JSON.stringify(key)}, ${JSON.stringify(String(saved))})`);
-        page.get('preview').onclick();
-        assert.equal(/记忆抽取/.test(page.get('diff').textContent), relevant);
-        page.get('language-toggle').onclick();
-        assert.equal(/memory extraction/.test(page.get('diff').textContent), relevant);
-        await page.get('save').onclick();
-        assert.equal(/memory extraction/.test(page.get('diff').textContent), relevant && applied);
-        assert.match(page.get('diff').textContent, applied ? /saved and applied/ : /Applying them failed/);
-        page.get('language-toggle').onclick();
-        assert.equal(/记忆抽取/.test(page.get('diff').textContent), relevant && applied);
-        assert.deepEqual(saves, [{version:1,changes:restore?{}:{[key]:saved},restore:restore?[key]:[]}]);
-      }
-    }
+async function settingsOnlyExposeModelConnections() {
+  const parameters = ['llm_temperature', 'llm_max_tokens', 'llm_timeout', 'llm_max_retries', 'enable_thinking'];
+  const saves = [];
+  const fields = ['default', 'retrieval.fast'].flatMap(name => [
+    {key:`llm.${name}.target`, base:'dashscope', writable:true, options:['openai', 'dashscope']},
+    {...field('model-a'), key:`llm.${name}.params.llm_model`},
+    {...field('https://example.invalid/v1'), key:`llm.${name}.params.llm_base_url`},
+    {...field(''), key:`llm.${name}.params.llm_api_key`, secret:true, configured:true},
+    ...parameters.map(parameter => ({...field(1, 2, true), key:`llm.${name}.params.${parameter}`})),
+  ]);
+  const page = setup(async (action, body) => {
+    if (action === 'read_config') return response({available:true,version:1,apply_state:'applied',fields});
+    assert.equal(action, 'save_config');
+    saves.push(body);
+    return response({applied:true});
+  });
+  await page.run("switchTab('settings')");
+  function assertConnectionsOnly() {
+    const root = page.get('settings-list');
+    assert.equal(root.children.length, 2);
+    assert.ok(root.children.every(group => group.children.length === 3
+      && group.children[2].className === 'row settings-test'));
+    assert.doesNotMatch(root.textContent, /高级参数|Advanced Parameters|温度|Temperature|Token|超时|Timeout|重试|Retries|思考|Thinking/);
+    assert.deepEqual(Array.from(page.run('settingControls.map(control => control.dataset.key)')),
+      fields.filter(entry => !parameters.includes(entry.key.split('.').pop())).map(entry => entry.key));
+    assert.ok(!root.children.some(group => group.children.some(child => child.tag === 'details')));
   }
+  assertConnectionsOnly();
+  page.get('language-toggle').onclick();
+  assertConnectionsOnly();
+  const provider = page.run('settingControls[0]');
+  provider.value = 'openai';
+  provider.events.input();
+  assertConnectionsOnly();
+  page.get('preview').onclick();
+  assert.doesNotMatch(page.get('diff').textContent, /output budget|任务自身|temperature|llm_max_tokens/);
+  await page.get('save').onclick();
+  assert.deepEqual(saves, [{version:1,changes:{'llm.default.target':'openai'},restore:[]}]);
+  assertConnectionsOnly();
+  await page.run('loadSettings()');
+  assertConnectionsOnly();
 }
 
 async function portalLaunchUsesConfiguredLanguage() {
@@ -886,64 +962,18 @@ async function inFlightDraft() {
     throw Error(action);
   });
   await page.run('loadSettings()');
-  page.run("drafts.set('llm.default.params.llm_temperature', '2'); $('preview').onclick()");
+  page.run("drafts.set('llm.default.params.llm_model', '2'); $('preview').onclick()");
   const pending = page.run("$('save').onclick()");
   await new Promise(resolve => setImmediate(resolve));
-  const input = page.run("settingControls.find(el => el.dataset.key === 'llm.default.params.llm_temperature')");
+  const input = page.run("settingControls.find(el => el.dataset.key === 'llm.default.params.llm_model')");
   assert.equal(input.disabled, true, 'settings inputs must be disabled while saving');
   input.value = '3';
   input.events.input();
-  assert.equal(page.run("drafts.get('llm.default.params.llm_temperature')"), '3');
+  assert.equal(page.run("drafts.get('llm.default.params.llm_model')"), '3');
   release();
   await pending;
-  assert.equal(page.run("drafts.get('llm.default.params.llm_temperature')"), '3', 'newer draft survives save response');
-  assert.equal(page.run("settingControls.find(el => el.dataset.key === 'llm.default.params.llm_temperature').value"), '3');
-}
-
-async function settingsSteppersUseDraftAndValidationFlow() {
-  const numericField=(parameter,base,writable=true)=>({...field(base),
-    key:'llm.default.params.'+parameter,writable});
-  const saves=[];
-  const page=setup(async (action,body)=>{
-    if(action==='read_config')return response({
-      available:true,version:1,apply_state:'applied',fields:[
-        numericField('llm_max_tokens',1),numericField('llm_timeout',0.5),
-        numericField('llm_max_retries',4,false),
-        {...field(0.2), key:'llm.retrieval.fast.params.llm_temperature'},
-      ],
-    });
-    saves.push(body);
-    return response({applied:true});
-  });
-  await page.run("switchTab('settings')");
-  const groups=page.get('settings-list').children;
-  assert.deepEqual(groups.map(group=>group.children[0].children[0].textContent),['主模型','retrieval.fast']);
-  const [advanced,otherAdvanced]=groups.map(group=>group.children.find(el=>el.tag==='details'));
-  assert.equal(advanced.children[0].tag,'summary');
-  assert.equal(advanced.open,false);
-  assert.equal(otherAdvanced.open,false);
-  advanced.open=true;
-  const steppers=advanced.children[1].children.map(box=>box.children.find(el=>el.className==='setting-stepper'));
-  const [tokens,timeout,retries]=steppers;
-  assert.equal(page.get('settings-bar').hidden,true,'clean settings should not show draft controls');
-  assert.equal(tokens.children[0].disabled,true);
-  assert.equal(timeout.children[0].disabled,true,'decrementing a fractional timeout must keep it positive');
-  assert.ok(retries.children.every(control=>control.disabled),'read-only fields disable both step buttons');
-  tokens.children[2].onclick();timeout.children[2].onclick();
-  assert.equal(tokens.children[0].disabled,false);
-  assert.equal(timeout.children[1].value,'1.5');
-  page.run('renderSettings()');
-  const sections=page.get('settings-list').children.map(group=>group.children.find(el=>el.tag==='details'));
-  assert.deepEqual(sections.map(section=>section.open),[true,false]);
-  sections[0].open=false;
-  assert.equal(page.get('settings-bar').hidden,false);
-  page.get('preview').onclick();
-  assert.match(page.get('diff').textContent,/0\.5 → 1\.5/);
-  await page.get('save').onclick();
-  assert.deepEqual(saves,[{version:1,changes:{
-    'llm.default.params.llm_max_tokens':2,'llm.default.params.llm_timeout':1.5,
-  },restore:[]}]);
-  assert.equal(page.get('settings-bar').hidden,true);
+  assert.equal(page.run("drafts.get('llm.default.params.llm_model')"), '3', 'newer draft survives save response');
+  assert.equal(page.run("settingControls.find(el => el.dataset.key === 'llm.default.params.llm_model').value"), '3');
 }
 
 async function settingsRestoreOverrideFromField() {
@@ -963,22 +993,160 @@ async function settingsRestoreOverrideFromField() {
   assert.equal(page.get('configuration-state').textContent,'');
   assert.equal(page.get('diff').textContent,'');
   const group=page.get('settings-list').children[0];
-  const advanced=group.children.find(child=>child.tag==='details');
-  advanced.open=true;
-  const heading=advanced.children[1].children[0].children[0];
+  const heading=group.children[1].children[0].children[0];
   const reset=heading.children[1];
   assert.equal(reset.textContent,'恢复启动值');
   reset.onclick();
   page.get('preview').onclick();
   assert.match(page.get('diff').textContent,/0\.9 → 0\.7/);
   await page.get('save').onclick();
-  assert.deepEqual(saves,[{version:1,changes:{},restore:['llm.default.params.llm_temperature']}]);
+  assert.deepEqual(saves,[{version:1,changes:{},restore:['llm.default.params.llm_model']}]);
   assert.match(page.get('configuration-state').textContent,/尚未应用/);
   assert.equal(page.get('apply-settings').hidden,false);
   await page.get('apply-settings').onclick();
   assert.deepEqual(saves[1],{retry:true});
   assert.equal(page.get('configuration-state').textContent,'');
   assert.equal(page.get('apply-settings').hidden,true);
+}
+
+async function settingsTestConnectionUsesDraftAndKeepsSaveIndependent() {
+  const calls=[];
+  let resolveTest;
+  const page=setup(async (action, body)=>{
+    if(action==='read_config')return response({
+      available:true, version:1, apply_state:'applied', fields:modelFields(),
+    });
+    calls.push({action, body});
+    if(action==='test_config')return new Promise(resolve=>{
+      resolveTest=()=>resolve(response({ok:false}));
+    });
+    if(action==='save_config')return response({version:2, applied:true});
+    throw Error(action);
+  });
+  await page.run("switchTab('settings')");
+  assert.ok(page.run("modelTestControls.get('default')?.button"), 'default model card must expose test button');
+  assert.ok(page.run("modelTestControls.get('alt')?.button"), 'named model card must expose test button');
+  assert.equal(page.run("modelTestControls.has('custom')"), false, 'custom read-only model must not expose test button');
+  const changes={
+    'llm.default.params.llm_model':'draft-model',
+    'llm.default.params.llm_base_url':'https://draft.invalid/v1',
+    'llm.default.params.llm_api_key':'draft-synthetic-key',
+  };
+  page.run("drafts.set('llm.default.params.llm_model','draft-model');"
+    + "drafts.set('llm.default.params.llm_base_url','https://draft.invalid/v1');"
+    + "drafts.set('llm.default.params.llm_api_key','draft-synthetic-key');"
+    + "drafts.set('llm.alt.params.llm_model','other-draft');"
+    + "restores.add('llm.default.target');");
+  const testing=page.run("modelTestControls.get('default').button.onclick()");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.at(-1).action,'test_config');
+  assert.deepEqual(calls.at(-1).body,{
+    model:'default', changes, restore:['llm.default.target'],
+  });
+  assert.equal(page.run("modelTestControls.get('default').button.disabled"),true);
+  assert.match(page.run("modelTestControls.get('default').status.textContent"),/正在测试连接/);
+  resolveTest();
+  await testing;
+  assert.equal(
+    page.run("modelTestControls.get('default').status.textContent"),
+    '连接失败，请检查服务地址、API Key 和模型名称。',
+  );
+  assert.equal(page.run("modelTestControls.get('default').button.disabled"),false);
+  page.get('preview').onclick();
+  await page.run("$('save').onclick()");
+  const saveCall=calls.find(call=>call.action==='save_config');
+  assert.ok(saveCall, 'saving must remain available after a failed connection test');
+  assert.deepEqual(saveCall.body.changes,{...changes,'llm.alt.params.llm_model':'other-draft'});
+  assert.deepEqual(saveCall.body.restore,['llm.default.target']);
+  assert.equal(page.run("modelTestControls.get('default').status.textContent"),'');
+}
+
+async function settingsTestConnectionClearsStaleResultsAndShowsErrors() {
+  const pending=[];
+  const page=setup(async (action, body)=>{
+    if(action==='read_config')return response({
+      available:true, version:1, apply_state:'applied', fields:modelFields(),
+    });
+    assert.equal(action,'test_config');
+    return new Promise(resolve=>pending.push({body, resolve}));
+  });
+  await page.run("switchTab('settings')");
+  const first=page.run("modelTestControls.get('default').button.onclick()");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(pending.length,1);
+  const input=page.run("settingControls.find(el=>el.dataset.key==='llm.default.params.llm_model')");
+  input.value='newer-model';
+  input.events.input();
+  assert.equal(page.run("modelTestControls.get('default').status.textContent"),'');
+  pending[0].resolve(response({ok:true}));
+  await first;
+  assert.equal(
+    page.run("modelTestControls.get('default').status.textContent"),'',
+    'stale result must not overwrite cleared state after edit',
+  );
+  const second=page.run("modelTestControls.get('default').button.onclick()");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(pending.length,2);
+  assert.deepEqual(pending[1].body.changes,{'llm.default.params.llm_model':'newer-model'});
+  pending[1].resolve(response({ok:true}));
+  await second;
+  assert.equal(page.run("modelTestControls.get('default').status.textContent"),'连接成功');
+  page.get('language-toggle').onclick();
+  assert.equal(page.run("modelTestControls.get('default').status.textContent"),'Connection successful');
+  const third=page.run("modelTestControls.get('default').button.onclick()");
+  await new Promise(resolve=>setImmediate(resolve));
+  pending[2].resolve(response({message:'配置无效'},false,400));
+  await third;
+  assert.match(page.run("modelTestControls.get('default').status.textContent"),/Connection test failed: 配置无效/);
+}
+
+async function sharedPageTestConnectionTargetsSelectedInstance() {
+  const calls=[];
+  const history={state:null,replaceState(state){this.state=state;}};
+  const page=setup(async(action, body)=>{
+    calls.push({action, body});
+    if(action==='read_config'){
+      if(!body.instance_id)return response({instances:['design'],default_instance_id:'design'});
+      return response({available:true, version:1, apply_state:'applied', fields:modelFields()});
+    }
+    if(action==='test_config')return response({ok:true});
+    throw Error(action);
+  }, undefined, {bootstrap:{session_token:'tab-token',shared:true}, history});
+  await page.run('loadSettings()');
+  await page.run("modelTestControls.get('default').button.onclick()");
+  assert.deepEqual(calls.find(call=>call.action==='test_config').body,{
+    instance_id:'design', model:'default', changes:{}, restore:[],
+  });
+  assert.equal(page.run("modelTestControls.get('default').status.textContent"),'连接成功');
+}
+
+async function settingsTestConnectionOnlySendsRequestedModelDrafts() {
+  const calls=[];
+  const page=setup(async (action, body)=>{
+    if(action==='read_config')return response({
+      available:true, version:1, apply_state:'applied', fields:modelFields(),
+    });
+    if(action==='test_config'){calls.push({action, body}); return response({ok:true});}
+    if(action==='save_config'){calls.push({action, body}); return response({version:2, applied:true});}
+    throw Error(action);
+  });
+  await page.run("switchTab('settings')");
+  page.run("drafts.set('llm.default.params.llm_model','draft-model');"
+    +"drafts.set('llm.alt.params.llm_model','other-draft');"
+    +"drafts.set('llm.alt.params.llm_timeout','');");
+  await page.run("modelTestControls.get('default').button.onclick()");
+  assert.deepEqual(calls, [{
+    action:'test_config',
+    body:{model:'default', changes:{'llm.default.params.llm_model':'draft-model'}, restore:[]},
+  }]);
+  assert.equal(page.run("modelTestControls.get('default').status.textContent"),'连接成功');
+  page.get('preview').onclick();
+  assert.equal(page.get('save').hidden,false,'removed parameter drafts must not block saving current connections');
+  await page.run("$('save').onclick()");
+  assert.deepEqual(calls.find(call=>call.action==='save_config').body.changes,{
+    'llm.default.params.llm_model':'draft-model',
+    'llm.alt.params.llm_model':'other-draft',
+  });
 }
 
 async function stalePreview() {
@@ -995,7 +1163,7 @@ async function stalePreview() {
     throw Error(action);
   });
   await page.run('loadSettings()');
-  page.run("drafts.set('llm.default.params.llm_temperature', '2.00'); $('preview').onclick()");
+  page.run("drafts.set('llm.default.params.llm_model', '2'); $('preview').onclick()");
   await page.run("$('save').onclick()");
   version = 2;
   base = 9;
@@ -1010,8 +1178,8 @@ async function stalePreview() {
   await page.run("$('save').onclick()");
   assert.equal(saves.length, 2);
   assert.equal(saves[1].version, 2);
-  assert.deepEqual(saves[1].changes, {'llm.default.params.llm_temperature': 2});
-  assert.equal(page.run('drafts.size'), 0, 'saving a normalized number clears the original draft');
+  assert.deepEqual(saves[1].changes, {'llm.default.params.llm_model': '2'});
+  assert.equal(page.run('drafts.size'), 0, 'saving clears the submitted draft');
 }
 
 async function detailContent() {
@@ -1065,27 +1233,28 @@ async function rowActionsUseFreshLifecycleAndContent() {
 async function modalDuplicateSubmission() {
   let release, writes = 0;
   const page = setup(async (action,body) => {
-    if (action !== 'add') throw Error(action);
-    assert.deepEqual(body,{content:'new memory',scope:{},system_metadata:{project:'demo'}});
+    if (action === 'get') return response({...unit('original memory'),lifecycle:'active'});
+    assert.equal(action,'update');
+    assert.deepEqual(body.patch,{content:'corrected memory'});
     writes++;
     return new Promise(resolve => {
-      release = () => resolve(response([unit('new memory')]));
+      release = () => resolve(response(unit('corrected memory')));
     });
   });
-  await page.run("openAdd()");
-  assert.equal(page.get('new-memory-agent').value,'rail-agent');
-  assert.equal(page.get('new-memory-agent').readOnly,true);
-  page.run("$('new-memory').value = 'new memory'; $('new-memory-project').value = 'demo'");
-  const first = page.run("$('add-form').onsubmit({preventDefault(){}})");
+  await page.run("openCorrection({ref:recordKey({},'r')})");
+  page.run("$('new-memory').value = 'corrected memory'");
+  await page.run("$('correction-form').onsubmit({preventDefault(){}})");
+  assert.equal(writes,0,'previewing a correction must not write');
+  const first = page.run("$('correction-form').onsubmit({preventDefault(){}})");
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(page.get('submit-memory').disabled, true);
   assert.equal(page.get('close-memory-dialog').disabled, true);
-  await page.run("$('add-form').onsubmit({preventDefault(){}})");
+  await page.run("$('correction-form').onsubmit({preventDefault(){}})");
   assert.equal(writes, 1, 'repeated submission while saving must not write twice');
   release();
   await first;
   assert.equal(page.get('memory-dialog').open, false);
-  assert.match(page.get('notice').textContent, /已保存 1 条记忆/);
+  assert.match(page.get('notice').textContent, /已创建纠正版本/);
 }
 
 function rowControls(row) {
@@ -1178,13 +1347,14 @@ async function freshCopy(){
   await page.run("exportSelected('copy')");assert.deepEqual(page.copied,['fresh authorized text']);
 }
 async function markdownExportWithSource() {
+  let oldContent = '700';
   let revoked = false;
   const page = setup(async (action, {unit_id}) => {
     assert.equal(action, 'get');
     if (unit_id === 'old' && revoked) return response({message:'access revoked'}, false, 403);
     const current = unit_id === 'new';
     return response({
-      ...unit(current ? '650\nreceipt required' : '700'), id:unit_id,
+      ...unit(current ? '650\nreceipt required' : oldContent), id:unit_id,
       scope:{session:'private-session'}, source_ref:'private-ref',
       lifecycle:current ? 'active' : 'superseded',
       system_metadata:current ? {source_app:'Finance\n[team](url)'} : {},
@@ -1218,8 +1388,8 @@ async function markdownExportWithSource() {
   assert.match(downloads[0].file, /-with-source\.md$/);
   const markdown = await downloads[0].blob.text();
   assert.match(markdown, /^> \*\*有效\*\* · 来源应用：Finance \\\[team\\\]\\\(url\\\) · 记录时间：[^\n]*2026/);
-  assert.match(markdown, /\n\n650\nreceipt required\n\n---\n\n> \*\*已纠正旧版本\*\* · 来源应用：未标注来源/);
-  assert.ok(markdown.endsWith('\n\n700'));
+  assert.match(markdown, /\n>\n> 650\n> receipt required\n\n---\n\n> \*\*已纠正旧版本\*\* · 来源应用：未标注来源/);
+  assert.ok(markdown.endsWith('\n>\n> 700'));
   assert.doesNotMatch(markdown, /stale|private-|unit_id/);
   await page.get('export-selected').onclick();
   assert.equal(await downloads[1].blob.text(), '650\nreceipt required\n\n---\n\n700');
@@ -1228,9 +1398,17 @@ async function markdownExportWithSource() {
   assert.equal(downloads.length, 2, 'a failed second read must not download the first record');
   assert.match(page.get('notice').textContent, /access revoked/);
   assert.equal(button.disabled, false);
+  // Exercise the actual download with an unterminated code block before the active version.
+  revoked = false;
+  oldContent = '```js\nconst limit = 700;';
+  page.run('rows.memories.reverse()');
+  await button.onclick();
+  const fenced = await downloads[2].blob.text();
+  assert.match(fenced, /const limit = 700;[\s\S]+\*\*有效\*\*/);
+  if (process.argv[3]) fs.writeFileSync(process.argv[3], fenced);
   page.get('language-toggle').onclick();
   const experience = page.run("markdownWithSource(experienceRow({content:'note', updated_at:null}))");
-  assert.equal(experience, '> **Active** · Source App: Source Unknown · Updated: Time not recorded\n\nnote');
+  assert.equal(experience, '> **Active** · Source App: Source Unknown · Updated: Time not recorded\n>\n> note');
 }
 async function overviewCountsAndFailure(){
   let fail=false, empty=false, overviewCalls=0, listCalls=0;
@@ -1360,18 +1538,24 @@ async function overviewCountsAndFailure(){
   fail=true;await page.run('loadOverview()');assert.equal(page.get('stat-all').textContent,'—');assert.match(page.get('overview-error').textContent,/unavailable/);
   assert.equal(page.get('calendar-panel').hidden,true);assert.equal(page.get('overview-sources').children.length,0);
 }
-async function topicShortcutsUseExistingFilters(){
+async function topicShortcutsResetFilters(){
   const requests=[];
   const page=setup(async action=>{throw Error(action);},async body=>{if(body.limit===20)requests.push(body);return response({items:[],count:0,snapshot:'s',sources:[],agents:[],projects:[],tiers:[],memory_classes:[]});});
   await new Promise(resolve=>setImmediate(resolve));
-  page.run("setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');$('lifecycle').value='forgotten';$('memory-filter').value='keyword';offset=40;snapshot='old'");
+  await page.run("switchTab('memories')");
   assert.match(html, /id="topic-experience"[^>]*>经验记忆<\/button>\s*<button id="topic-video"[^>]*>视频记忆<\/button>/);
   const fixedTopics=[['team','team_memory',null,undefined],['profile','user_profile',null,undefined],
     ['knowledge',['long_term_memory','project_memory'],'semantic',undefined],['experience',null,null,'experience']];
+  const seedFilters="setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');$('experience-category').value='lesson';$('lifecycle').value='forgotten';$('memory-filter').value='keyword';setFilterValue('memory-class','custom-class');setFilterValue('tier','working');setFilterValue('search-source','my-app');$('top-k').value='37';offset=40;snapshot='old'";
   for(const [name,memoryClass,tier,memoryType]of [...fixedTopics,['all',null,null,undefined]]){
+    page.run(seedFilters);
     await page.get('topic-'+name).onclick();const body=requests.at(-1);
     assert.deepEqual(body.memory_class,memoryClass);assert.equal(body.tier,tier);assert.equal(body.memory_type,memoryType);assert.equal(body.offset,0);assert.equal(body.snapshot,null);
-    assert.equal(body.source,'my-app');assert.equal(body.agent,'my-agent');assert.equal(body.project,'my-project');assert.equal(body.lifecycle,'forgotten');assert.equal(body.query,'keyword');
+    assert.equal(body.source,null);assert.equal(body.agent,null);assert.equal(body.project,null);assert.equal(body.lifecycle,'active');assert.equal(body.query,'');
+    assert.equal(page.get('source').value,'*');assert.equal(page.get('agent').value,'*');assert.equal(page.get('project').value,'*');assert.equal(page.get('experience-category').value,'*');
+    assert.equal(page.get('lifecycle').value,'active');assert.equal(page.get('memory-filter').value,'');assert.equal(page.get('search-source').value,'*');assert.equal(page.get('top-k').value,'10');
+    assert.equal(page.get('memory-class').value,typeof memoryClass==='string'?memoryClass:'*');assert.equal(page.get('tier').value,tier??'*');
+    assert.equal(page.get('filter-count').textContent,'· 1 项筛选');
     assert.equal(page.get('topic-'+name)['aria-pressed'],'true','empty facets must retain the requested shortcut');
     assert.equal(page.get('tab-memories')['aria-selected'],'true','category selection keeps the memory library selected');
     assert.equal(page.get('memory-page-title').textContent,'记忆仓库');
@@ -1389,22 +1573,118 @@ async function topicShortcutsUseExistingFilters(){
     assert.equal(page.run('activeTab'),name,'reset must keep the current category');assert.equal(page.get('topic-'+name)['aria-pressed'],'true');
   }
   await page.run("switchTab('memories')");assert.equal(page.get('tier-filter').hidden,false);assert.equal(page.get('class-filter').hidden,false);
+  page.run("setFilterValue('source','my-app');$('memory-filter').value='stale';$('lifecycle').value='forgotten'");
   const requestsBeforeVideo = requests.length;
   await page.get('topic-video').onclick();
   assert.equal(page.run('activeTab'),'video');assert.equal(page.get('topic-video')['aria-pressed'],'true');
   assert.equal(page.get('tab-memories')['aria-selected'],'true','video topic keeps the memory library selected');
   assert.equal(page.get('browse-results').hidden,true,'video topic hides document memory list');
-  assert.equal(page.get('open-add').hidden,true,'video topic hides text add-memory button');
   assert.equal(page.get('search-modes').hidden,true,'video topic hides semantic search toggle');
   assert.equal(requests.length,requestsBeforeVideo,'switching to video topic must not list document memories');
+  assert.equal(page.get('source').value,'*');assert.equal(page.get('lifecycle').value,'active');assert.equal(page.get('memory-filter').value,'');
   await page.get('topic-all').onclick();
+  assert.equal(requests.at(-1).source,null);assert.equal(requests.at(-1).lifecycle,'active');assert.equal(requests.at(-1).query,'');
   assert.equal(page.get('browse-results').hidden,false,'all memories shows document memory list');
-  assert.equal(page.get('open-add').hidden,false);
   page.get('filter-toggle').onclick();
   assert.equal(page.get('more-filters').hidden,false);
   assert.equal(page.get('filter-toggle')['aria-expanded'],'true');
   await page.run("switchTab('search')");assert.equal(page.run('activeTab'),'memories');assert.equal(page.run('searchMode'),'semantic');assert.equal(page.get('semantic-results').hidden,false);assert.equal(page.get('browse-results').hidden,true);
   assert.equal(page.get('filter-toggle')['aria-expanded'],'false');
+}
+async function leftPageSwitchResetsMemoryFilters(){
+  const requests=[],searches=[];
+  const page=setup(async(action,body)=>{
+    if(action==='search'){searches.push(body);return response({items:[],scores_comparable:false});}
+    throw Error(action);
+  },async body=>{
+    if(body.limit===20)requests.push(body);
+    return response({items:[],count:0,snapshot:'s',sources:['my-app'],agents:[['my-agent','my-agent']],projects:['my-project'],tiers:[],memory_classes:['custom-class'],lifecycle_counts:{active:0,superseded:0,forgotten:0,archived:0}});
+  });
+  await new Promise(resolve=>setImmediate(resolve));
+  await page.run("switchTab('memories')");
+  page.run("setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');setFilterValue('experience-category','lesson');$('lifecycle').value='forgotten';$('memory-filter').value='keyword';setFilterValue('memory-class','custom-class');setFilterValue('tier','working');setFilterValue('search-source','my-app');$('top-k').value='37'");
+  page.run("setSearchMode('semantic')");
+  await page.run("$('search-form').onsubmit({preventDefault(){}})");
+  assert.equal(page.run('hasSearched'),true);assert.equal(page.get('search-count').textContent,'找到 0 条记忆');
+  assert.match(page.get('search-explanation').textContent,/同一范围内排序/);
+  await page.run("switchTab('tasks')");
+  assert.equal(page.get('source').value,'*');assert.equal(page.get('agent').value,'*');assert.equal(page.get('project').value,'*');assert.equal(page.get('experience-category').value,'*');
+  assert.equal(page.get('lifecycle').value,'active');assert.equal(page.get('memory-filter').value,'');assert.equal(page.get('memory-class').value,'*');assert.equal(page.get('tier').value,'*');
+  assert.equal(page.get('search-source').value,'*');assert.equal(page.get('top-k').value,'10');assert.equal(page.run('searchMode'),'text');assert.equal(page.run('hasSearched'),false);
+  assert.equal(page.get('search-count').textContent,'尚未开始检索');assert.equal(page.get('search-list').children.length,0);
+  assert.match(page.get('search-explanation').textContent,/输入问题后检索/);
+  page.run("setFilterValue('source','my-app');$('lifecycle').value='forgotten';$('memory-filter').value='stale'");
+  await page.run("switchTab('memories')");
+  let body=requests.at(-1);
+  assert.equal(body.source,null);assert.equal(body.agent,null);assert.equal(body.project,null);assert.equal(body.lifecycle,'active');assert.equal(body.query,'');assert.equal(body.tier,null);assert.equal(body.memory_class,null);
+  assert.equal(page.get('source').value,'*');assert.equal(page.get('filter-count').textContent,'· 1 项筛选');
+  page.run("setFilterValue('source','my-app');$('lifecycle').value='forgotten';$('memory-filter').value='stale'");await page.run('loadMemories(true)');
+  await page.run("switchTab('overview')");
+  assert.equal(page.run('activeTab'),'overview');assert.equal(page.get('source').value,'*');assert.equal(page.get('lifecycle').value,'active');assert.equal(page.get('memory-filter').value,'');
+  page.run("setFilterValue('source','my-app');$('lifecycle').value='forgotten';$('memory-filter').value='stale'");
+  await page.run("switchTab('memories')");
+  body=requests.at(-1);
+  assert.equal(body.source,null);assert.equal(body.lifecycle,'active');assert.equal(body.query,'');
+  page.run("setFilterValue('source','my-app');$('lifecycle').value='forgotten';$('memory-filter').value='keyword';setFilterValue('memory-class','custom-class');setFilterValue('tier','working')");await page.run('loadMemories(true)');
+  await page.get('topic-all').onclick();
+  assert.equal(page.get('source').value,'my-app');assert.equal(page.get('lifecycle').value,'forgotten');assert.equal(page.get('memory-filter').value,'keyword');assert.equal(page.get('memory-class').value,'custom-class');assert.equal(page.get('tier').value,'working');
+  assert.equal(requests.at(-1).source,'my-app');assert.equal(requests.at(-1).lifecycle,'forgotten');assert.equal(requests.at(-1).query,'keyword');assert.equal(requests.at(-1).memory_class,'custom-class');assert.equal(requests.at(-1).tier,'working');
+  await page.run("switchTab('memories')");
+  assert.equal(page.get('source').value,'my-app');assert.equal(page.get('lifecycle').value,'forgotten');assert.equal(page.get('memory-filter').value,'keyword');assert.equal(page.get('memory-class').value,'custom-class');assert.equal(page.get('tier').value,'working');
+  assert.equal(requests.at(-1).source,'my-app');assert.equal(requests.at(-1).query,'keyword');assert.equal(requests.at(-1).memory_class,'custom-class');assert.equal(requests.at(-1).tier,'working');
+  await page.get('topic-team').onclick();assert.equal(page.get('source').value,'*');assert.equal(page.get('lifecycle').value,'active');
+  page.run("setFilterValue('project','my-project');$('memory-filter').value='team-key'");await page.run('loadMemories(true)');
+  await page.get('topic-team').onclick();
+  assert.equal(page.get('project').value,'my-project');assert.equal(page.get('memory-filter').value,'team-key');
+  assert.equal(requests.at(-1).project,'my-project');assert.equal(requests.at(-1).query,'team-key');assert.equal(requests.at(-1).memory_class,'team_memory');
+  await page.get('topic-all').onclick();
+  page.run("setFilterValue('project','my-project');$('memory-filter').value='all-key';offset=40;snapshot='old';memoryPage=1");
+  await page.get('topic-all').onclick();
+  assert.equal(page.get('project').value,'my-project');assert.equal(page.get('memory-filter').value,'all-key');
+  assert.equal(requests.at(-1).project,'my-project');assert.equal(requests.at(-1).query,'all-key');assert.equal(requests.at(-1).memory_class,null);
+  assert.equal(requests.at(-1).offset,0,'re-selecting the active topic keeps filters but returns to the first page');
+  assert.equal(requests.at(-1).snapshot,null);assert.equal(page.run('offset'),0);assert.equal(page.run('memoryPage'),0);
+}
+async function resetButtonClearsMemoryFiltersAndSearch(){
+  const requests=[];
+  const page=setup(async action=>{if(action==='search')return response({items:[],scores_comparable:false});throw Error(action);},async body=>{
+    if(body.limit===20)requests.push(body);
+    return response({items:[],count:0,snapshot:'s',sources:['my-app'],agents:[['my-agent','my-agent']],projects:['my-project'],tiers:[],memory_classes:['custom-class'],lifecycle_counts:{active:0,superseded:0,forgotten:0,archived:0}});
+  });
+  await new Promise(resolve=>setImmediate(resolve));
+  await page.run("switchTab('memories')");
+  page.run("setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');$('experience-category').value='lesson';$('lifecycle').value='forgotten';$('memory-filter').value='keyword';setFilterValue('memory-class','custom-class');setFilterValue('tier','working');setFilterValue('search-source','my-app');$('top-k').value='37'");
+  page.run("setSearchMode('semantic')");
+  await page.run("$('search-form').onsubmit({preventDefault(){}})");
+  assert.equal(page.run('hasSearched'),true);
+  assert.equal(page.get('search-count').textContent,'找到 0 条记忆');assert.match(page.get('search-explanation').textContent,/同一范围内排序/);
+  const before=requests.length;
+  await page.run("$('reset-filters').onclick()");
+  assert.equal(requests.length,before+1);
+  const body=requests.at(-1);
+  assert.equal(body.source,null);assert.equal(body.agent,null);assert.equal(body.project,null);assert.equal(body.lifecycle,'active');assert.equal(body.query,'');assert.equal(body.memory_class,null);assert.equal(body.tier,null);assert.equal(body.offset,0);assert.equal(body.snapshot,null);
+  assert.equal(page.get('source').value,'*');assert.equal(page.get('agent').value,'*');assert.equal(page.get('project').value,'*');assert.equal(page.get('experience-category').value,'*');
+  assert.equal(page.get('lifecycle').value,'active');assert.equal(page.get('memory-filter').value,'');assert.equal(page.get('memory-class').value,'*');assert.equal(page.get('tier').value,'*');
+  assert.equal(page.get('search-source').value,'*');assert.equal(page.get('top-k').value,'10');assert.equal(page.run('searchMode'),'text');assert.equal(page.run('hasSearched'),false);
+  assert.equal(page.get('search-count').textContent,'尚未开始检索');assert.equal(page.get('search-list').children.length,0);assert.match(page.get('search-explanation').textContent,/输入问题后检索/);
+  assert.equal(page.get('filter-count').textContent,'· 1 项筛选');
+}
+async function overviewJumpResetsMemoryFiltersAndSearch(){
+  const requests=[];
+  const page=setup(async action=>{throw Error(action);},async body=>{
+    if(body.limit===20)requests.push(body);
+    return response({items:[],count:0,snapshot:'s',sources:['my-app'],agents:[['my-agent','my-agent']],projects:['my-project'],tiers:[],memory_classes:['custom-class'],lifecycle_counts:{active:0,superseded:0,forgotten:0,archived:0}});
+  });
+  await new Promise(resolve=>setImmediate(resolve));
+  page.run("setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');$('experience-category').value='lesson';$('lifecycle').value='forgotten';$('memory-filter').value='keyword';setFilterValue('memory-class','custom-class');setFilterValue('tier','working');setFilterValue('search-source','my-app');$('top-k').value='37';setSearchMode('semantic');$('search-list').append('stale')");
+  assert.equal(page.run('activeTab'),'overview');assert.equal(page.run('searchMode'),'semantic');
+  await page.get('metric-forgotten').onclick();
+  const body=requests.at(-1);
+  assert.equal(body.lifecycle,'forgotten');assert.equal(body.source,null);assert.equal(body.agent,null);assert.equal(body.project,null);assert.equal(body.query,'');assert.equal(body.memory_class,null);assert.equal(body.tier,null);assert.equal(body.offset,0);assert.equal(body.snapshot,null);
+  assert.equal(page.run('activeTab'),'memories');assert.equal(page.get('lifecycle').value,'forgotten');assert.equal(page.get('source').value,'*');assert.equal(page.get('agent').value,'*');assert.equal(page.get('project').value,'*');assert.equal(page.get('experience-category').value,'*');
+  assert.equal(page.get('memory-filter').value,'');assert.equal(page.get('memory-class').value,'*');assert.equal(page.get('tier').value,'*');assert.equal(page.get('search-source').value,'*');assert.equal(page.get('top-k').value,'10');
+  assert.equal(page.run('searchMode'),'text');assert.equal(page.run('hasSearched'),false);assert.equal(page.get('search-count').textContent,'尚未开始检索');assert.equal(page.get('search-list').children.length,0);assert.match(page.get('search-explanation').textContent,/输入问题后检索/);
+  assert.equal(page.get('filter-count').textContent,'· 1 项筛选');
 }
 async function unifiedSearchKeepsScopesSeparate(){
   const calls=[];const page=setup(async(action,body)=>{if(action==='search'){calls.push(body);return response({items:[],scores_comparable:false});}throw Error(action);});
@@ -1485,7 +1765,7 @@ async function sharedPageManagesBothInstances(){
   assert.deepEqual(picker.options.map(option=>option.value),['design','engineering']);
   assert.equal(picker.value,'design');
   assert.equal(page.get('configuration-instance-source').hidden,false);
-  const key='llm.default.params.llm_temperature';
+  const key='llm.default.params.llm_model';
   const preview=value=>page.run(`drafts.set('${key}','${value}'); $('preview').onclick()`);
   const switchTo=id=>{picker.value=id;return picker.onchange();};
   preview('0.3');
@@ -1503,7 +1783,7 @@ async function sharedPageManagesBothInstances(){
   assert.equal(picker.value,'engineering');
   releaseSave();
   await pending;
-  assert.deepEqual(saves,[{instance_id:'engineering',version:1,changes:{[key]:0.8},restore:[]}]);
+  assert.deepEqual(saves,[{instance_id:'engineering',version:1,changes:{[key]:'0.8'},restore:[]}]);
   assert.match(page.get('draft-summary').textContent,/其他实例还有 1 项未保存/);
   await switchTo('design');
   assert.equal(page.run(`drafts.get('${key}')`),'0.3');
@@ -1513,7 +1793,7 @@ async function sharedPageManagesBothInstances(){
   await switchTo('engineering');
   releaseRead();
   await older;
-  assert.equal(page.run('fields[0].base'),0.7,'late read must not replace selected instance');
+  assert.equal(page.run('fields[0].base'),'0.7','late read must not replace selected instance');
   assert.equal(page.run('version'),1,'late read must not replace selected instance version');
 
   instances=['engineering'];
@@ -1521,7 +1801,7 @@ async function sharedPageManagesBothInstances(){
   await reloaded.run('loadSettings()');
   assert.equal(reloaded.get('configuration-instance').hidden,false);
   assert.deepEqual(reloaded.get('settings-instance').options.map(o=>o.value),['engineering']);
-  assert.equal(reloaded.run('fields[0].base'),0.7);
+  assert.equal(reloaded.run('fields[0].base'),'0.7');
   assert.ok(tokens.length&&tokens.every(token=>token==='tab-token'));
 }
 async function experienceTabHandlesBootstrapFailure() {
@@ -1558,7 +1838,6 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   await page.run("switchTab('experience')");
   assert.equal(page.get('browse-results').hidden,false);
   assert.equal(page.get('memories').hidden,false);
-  assert.equal(page.get('open-add').hidden,true);
   assert.match(page.get('memory-list').textContent,/Review CI.*dev.*Read the failure output/);
   const heading=page.get('memory-list').children[0].children[1].children[0];
   assert.equal(heading.children[1].textContent,'有效');
@@ -1597,7 +1876,6 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   page.run("cards('memory-list',[])");
   assert.doesNotMatch(page.get('memory-list').textContent,/Add Memory/i);
   await page.get('topic-all').onclick();
-  assert.equal(page.get('open-add').hidden,false);
   assert.equal(page.get('browse-results').hidden,false);
   assert.equal(page.get('experience-category-field').hidden,true);
   const reloaded = setup(handler,undefined,{history,onHeaders:headers=>tokens.push(headers['X-Memory-Portal-Session'])});
@@ -3204,13 +3482,17 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await collectiveClassLabelsUseRawFilterValues();
   await teamTopicShowsLandingAndLabelWithoutExtraFilters();
   await languageSwitchKeepsDraftAndPreference();
-  await generationDefaultsExplainScope();
+  await settingsOnlyExposeModelConnections();
   await portalLaunchUsesConfiguredLanguage();
   await taskMemoryKeepsSourceAndOpeningConsistent();
+  await taskMemoryCopiesOnlyTheSelectedTaskId();
   await taskMemoryKeepsSearchAvailableAtBudgetLimit();
   await filterBadgeCountsAdditionalPanelConditions();
   await unifiedSearchKeepsScopesSeparate();
-  await topicShortcutsUseExistingFilters();
+  await leftPageSwitchResetsMemoryFilters();
+  await resetButtonClearsMemoryFiltersAndSearch();
+  await overviewJumpResetsMemoryFiltersAndSearch();
+  await topicShortcutsResetFilters();
   await profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft();
   await profileHeroUsesProfileKeywordsAndAlwaysShowsHistory();
   await dreamingChangesShowOnlyActualMemoryChanges();
@@ -3226,8 +3508,11 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await inFlightDraft();
   await noticesExpireAndConfigurationRecoveryClearsErrors();
   await stalePreview();
-  await settingsSteppersUseDraftAndValidationFlow();
   await settingsRestoreOverrideFromField();
+  await settingsTestConnectionUsesDraftAndKeepsSaveIndependent();
+  await settingsTestConnectionClearsStaleResultsAndShowsErrors();
+  await sharedPageTestConnectionTargetsSelectedInstance();
+  await settingsTestConnectionOnlySendsRequestedModelDrafts();
   await detailContent();
   await rowActionsUseFreshLifecycleAndContent();
   await expiredReferenceOffersListRefresh();

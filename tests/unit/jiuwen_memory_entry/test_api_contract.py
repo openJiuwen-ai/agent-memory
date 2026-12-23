@@ -468,3 +468,32 @@ def test_relation_recovery_does_not_require_refs() -> None:
     assert recovery.refs == []
     with pytest.raises(ValidationError):
         ContinuityRecovery(kind="event", operation_id="op", refs=[])
+
+
+def test_configuration_test_verb_contract() -> None:
+    assert "test_config" in api_contract.CONFIG_VERBS
+
+    class Configuration:
+        def __init__(self):
+            self.calls = []
+
+        def test_model(self, model, changes, *, restore, security):
+            self.calls.append((model, changes, restore, security))
+            return {"ok": True}
+
+    configuration = Configuration()
+    security = object()
+    changes = {"llm.default.params.llm_model": "draft"}
+    restore = ["llm.default.params.llm_temperature"]
+    result = api_contract.invoke_configuration(
+        configuration,
+        "test_config",
+        {"model": "default", "changes": changes, "restore": restore},
+        security,
+    )
+    assert result == {"ok": True}
+    assert configuration.calls == [("default", changes, restore, security)]
+    with pytest.raises(ValidationError):
+        api_contract.invoke_configuration(
+            configuration, "test_config", {"model": "default", "unknown": True}, security,
+        )

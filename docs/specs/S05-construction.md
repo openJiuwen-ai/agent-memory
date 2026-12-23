@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-23 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
 | 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/construction/F19-dedup-batch-vector-search-and-build.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
@@ -1086,7 +1086,7 @@ ALL/FORWARD_ONLY/RETRIEVAL_ONLY 与 HARD/SOFT 原有语义保留。
 
 | 注册名 | 契约 |
 |---|---|
-| extractor.document_fact | 复用 AgentLlmExtractor，要求候选 project_fact 为布尔值；项目事实只取来源项目，缺少项目则丢弃 |
+| extractor.document_fact | 复用 AgentLlmExtractor，要求候选 project_fact 为布尔值；与 agent_llm 一样，项目事实只取来源 project 或 coords.project，缺少有效项目时跳过当日及长期项目候选，按批次告警并统计跳过数 |
 | extractor.team_llm | 从带角色的瞬态来源抽取群体记忆，并按条目选择本次允许的落点，见 [Team 来源抽取](#team-来源抽取) |
 | dedup.project_team | 复用 ShadowDedup 相似度算法；普通记忆排除 team_memory，团队候选限定同项目、同团队 |
 | classifier.team_document | 给原文设 memory_class=team_memory；可通过 base_classifier 委托既有分类器保留 tier/tags/importance 行为 |

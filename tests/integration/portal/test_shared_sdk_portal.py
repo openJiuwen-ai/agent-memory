@@ -274,6 +274,12 @@ def test_closed_portal_is_reported_unavailable_and_can_be_reopened(tmp_path):
                     "version": 1, "changes": {model_key: "wrong-target"},
                 })
                 assert response.status_code == 409
+                response = await browser.post("/v1/test_config", json={
+                    "model": "default",
+                    "changes": {"llm.default.params.llm_model": "draft"},
+                    "restore": [],
+                })
+                assert response.status_code == 409
             await other.shutdown()
             await asyncio.to_thread(old_portal.close)
             assert not provider.portal_status["available"]

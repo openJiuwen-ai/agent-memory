@@ -207,6 +207,17 @@ def build_document(config, *, auth_mode: str = "required") -> dict[str, Any]:
     paths["/v1/save_config"] = {
         "post": _operation("save_config", "保存配置或重试发布", body={"oneOf": [save, retry]}),
     }
+    test = _object(
+        {
+            "model": {"type": "string"},
+            "changes": {"type": "object"},
+            "restore": {"type": "array", "items": {"type": "string"}},
+        },
+        ["model"],
+    )
+    paths["/v1/test_config"] = {
+        "post": _operation("test_config", "测试模型配置连接", body=test),
+    }
     paths["/healthz"] = {"get": _operation("healthz", "进程存活状态", public=True)}
 
     document = {

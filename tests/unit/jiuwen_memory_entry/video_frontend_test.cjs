@@ -50,7 +50,7 @@ async function cancelWhilePreparing(stage) {
       },
       querySelectorAll: () => [],
     },
-    window:{addEventListener(name,fn){windowListeners[name]=fn;}}, memoryViewContext:()=>({view:stage==='cards-poll'?'video':'memories',mode:'text',filters:{lifecycle:'active'}}), URLSearchParams,
+    window:{addEventListener(name,fn){windowListeners[name]=fn;}}, memoryViewContext:()=>({view:['cards-poll','category-reset'].includes(stage)?'video':'memories',mode:'text',filters:{lifecycle:'active'}}), URLSearchParams,
     $: id => byId[id], language: 'zh', browserReady: Promise.resolve(), sessionExpired: false,
     portalSession:'test-tab-session',
     expireSession(){context.sessionExpired=true;},
@@ -111,7 +111,7 @@ async function cancelWhilePreparing(stage) {
     return;
   }
   assert.equal(elements.find(x => x.id === 'all-video-resources').children[0].id, 'videos', 'video view must mount inside the unified memory warehouse');
-  if (stage !== 'cards-poll') {
+  if (!['cards-poll','category-reset'].includes(stage)) {
     assert.equal(elements.find(x => x.id === 'all-video-resources').hidden, true, 'all-memories view must not display video cards');
     assert.equal(calls.some(([url]) => url.includes('/resources?')), false, 'all-memories view must not fetch video resources');
   }
@@ -143,6 +143,24 @@ async function cancelWhilePreparing(stage) {
     assert.equal(elements.find(x=>x.id==='all-video-resources').hidden,false,'empty video tab must stay visible with empty-state hint');
     windowListeners['portal-memory-view']?.({detail:{view:'memories',mode:'text',filters:{lifecycle:'active'}}});await flush();
     assert.equal(elements.find(x=>x.id==='all-video-resources').hidden,true,'switching back to all memories must hide video cards');return;
+  }
+  if(stage==='category-reset'){
+    cards=[];
+    const tabs=elements.find(x=>x['aria-label']==='视频分类');
+    const [all,knowledge]=tabs.children;
+    knowledge.onclick();await flush();
+    let last=calls.filter(([url])=>url.includes('/resources?')).at(-1)[0];
+    assert.match(last,/category=knowledge/);assert.equal(knowledge['aria-pressed'],'true');assert.equal(all['aria-pressed'],'false');
+    elements.find(x=>x.textContent==='下一页').onclick();await flush();
+    last=calls.filter(([url])=>url.includes('/resources?')).at(-1)[0];
+    assert.match(last,/offset=6/);assert.match(last,/category=knowledge/);
+    windowListeners['portal-memory-reset']?.();
+    windowListeners['portal-memory-view']?.({detail:{view:'video',mode:'text',filters:{}}});
+    await flush();
+    last=calls.filter(([url])=>url.includes('/resources?')).at(-1)[0];
+    assert.match(last,/offset=0/);assert.doesNotMatch(last,/category=/);
+    assert.equal(all['aria-pressed'],'true');assert.equal(knowledge['aria-pressed'],'false');
+    return;
   }
   if(stage.startsWith('models')){
     byId['tab-settings'].events.click();await flush();
@@ -211,6 +229,7 @@ async function cancelWhilePreparing(stage) {
   await cancelWhilePreparing('settings-401');
   await cancelWhilePreparing('upload-session');
   await cancelWhilePreparing('cards-poll');
+  await cancelWhilePreparing('category-reset');
   await cancelWhilePreparing('models-cold');
   await cancelWhilePreparing('models-configured');
   await cancelWhilePreparing('models-empty');

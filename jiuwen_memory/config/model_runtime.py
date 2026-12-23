@@ -49,6 +49,17 @@ def _close(model):
         close()
 
 
+def build_isolated_model(context, name):
+    """Build a temporary model from an isolated snapshot without registering a handle."""
+    fresh = AssemblyContext(globals=dict(context.globals), namespaces=dict(context.namespaces))
+    ConfigSourceProducer.put("default", frozen_source(fresh), ctx=fresh)
+    spec = fresh.lookup("llm", name)
+    model = LlmProducer.build(spec.target, dict(spec.params), fresh, name=name)
+    if not isinstance(model, LLM):
+        raise ValidationError("model builder returned an invalid model")
+    return model
+
+
 class ManagedLLM(LLM):
     def __init__(self, source, model, name="default"):
         self.source = source
@@ -140,13 +151,7 @@ class ModelRuntimeSource(ConfigSource):
 
     @staticmethod
     def _build_current(context, name):
-        fresh = AssemblyContext(globals=dict(context.globals), namespaces=dict(context.namespaces))
-        ConfigSourceProducer.put("default", frozen_source(fresh), ctx=fresh)
-        spec = fresh.lookup("llm", name)
-        model = LlmProducer.build(spec.target, dict(spec.params), fresh, name=name)
-        if not isinstance(model, LLM):
-            raise ValidationError("model builder returned an invalid model")
-        return model
+        return build_isolated_model(context, name)
 
     @contextmanager
     def use_request_model(self, context, name):
