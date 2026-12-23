@@ -242,6 +242,37 @@ class DreamingRestoreError(RuntimeError):
 _cli_stop: ContextVar[Callable[[], bool] | None] = ContextVar("cli_stop", default=None)
 
 
+def sync_agent_connectors(
+    api, *, owner, space: str, installs,
+) -> frozenset[str]:
+    """Rebuild HTTP Agent connectors while preserving configured connectors."""
+    from jiuwen_memory_entry.local.install import STATE_CONNECTED
+
+    connectors = api.continuity_connectors_snapshot()
+    connected = [
+        install for install in installs
+        if install.state == STATE_CONNECTED
+    ]
+    updated = {}
+    for connector_id, configured in connectors.items():
+        if isinstance(configured, dict) and configured.get("http_agent") is True:
+            continue
+        updated[connector_id] = configured
+    for install in connected:
+        if install.install_id in updated:
+            continue
+        updated[install.install_id] = {
+            "actor": asdict(owner),
+            "projects": [space],
+            "enabled": True,
+            "source_app": install.host,
+            "http_agent": True,
+        }
+    if updated != connectors:
+        api.replace_continuity_connectors(updated)
+    return frozenset(install.install_id for install in connected)
+
+
 class HttpServer(Server):
     """The HTTP/socket surface over same-named ``MemoryAPI`` calls."""
 
@@ -291,6 +322,19 @@ class HttpServer(Server):
         if space and actor.space in ("", space):
             return _api_module.Scope(org=actor.org, space=space)
         return None
+
+    def sync_agent_task_connectors(self, manager) -> frozenset[str]:
+        """Replace this HTTP instance's connected Agent connectors in Continuity."""
+        owner = self._http_agent_owner
+        space = self._portal_task_space
+        if owner is None or not space:
+            return frozenset()
+        from jiuwen_memory_entry.local.scan import _installs
+
+        with self._agent_lock:
+            return sync_agent_connectors(
+                self.api, owner=owner, space=space, installs=_installs(manager.home),
+            )
 
     def browser_memory_context(self, verb, security, write_scope, task_memory_scope):
         return security, write_scope
@@ -399,6 +443,7 @@ class HttpServer(Server):
             self.agent_imports.close()
         if self._http_agent_owner is not None and self.agent_connections is not None:
             self.agent_connections.stop_scan_schedule()
+            self.agent_connections.stop_host_refresh()
         if self._owns_portal_sessions:
             self.portal_sessions.close()
         if self.video_library is not None and self.video_library is not self.api.video_resources:
@@ -667,7 +712,7 @@ class HttpServer(Server):
                 if agent_mcp:
                     verb = self.path.removeprefix(MCP_ROUTE)
                     if not browser_request and _loopback_peer(peer) and verb in {
-                        "status", "add", "search",
+                        "status", "add", "search", "continuity_task",
                     }:
                         manager = srv.agent_manager(self.server.server_address)
                     if manager is None or manager.http is None:
@@ -756,10 +801,11 @@ class HttpServer(Server):
                     from types import SimpleNamespace
 
                     source_app = ""
+                    install_id = ""
 
                     def authenticate_agent(material):
-                        nonlocal source_app
-                        auth, source_app = manager.http.authenticate_installation(
+                        nonlocal install_id, source_app
+                        auth, source_app, install_id = manager.http.authenticate_installation(
                             manager.home, material, check_only=verb == "status",
                         )
                         return auth
@@ -848,9 +894,18 @@ class HttpServer(Server):
                                 ),
                             }
                         elif agent_mcp:
+                            task_scope = srv.portal_task_scope(security)
+                            if task_scope is not None:
+                                connected = srv.sync_agent_task_connectors(manager)
+                                if verb != "status" and install_id not in connected:
+                                    raise PermissionDeniedError(
+                                        message="Agent installation is no longer connected",
+                                    )
                             body = invoke_agent_mcp(
                                 srv.api, verb, payload, security, source_app=source_app,
                                 write_scope=manager.http.write_scope,
+                                task_scope=task_scope,
+                                install_id=install_id,
                             )
                         elif browser_request:
                             if verb in {"agent_connections", AGENT_IMPORT_VERB}:
@@ -1127,6 +1182,8 @@ class HttpServer(Server):
                 f"[{host}]" if ":" in host else host,
                 getattr(httpd, "server_port", port),
             )
+            if self.agent_connections is not None:
+                self.agent_connections.start_host_refresh()
             if stop_requested is None:
                 httpd.serve_forever()
             else:
@@ -1139,6 +1196,8 @@ class HttpServer(Server):
             logger.info("agent-memory server stopped")
         finally:
             try:
+                if self.agent_connections is not None:
+                    self.agent_connections.stop_host_refresh()
                 if httpd is not None:
                     httpd.server_close()
             finally:

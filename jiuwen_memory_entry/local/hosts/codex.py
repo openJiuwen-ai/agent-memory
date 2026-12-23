@@ -8,7 +8,9 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
+import typing
 from dataclasses import replace
 from pathlib import Path
 from tomllib import loads as load_toml
@@ -25,6 +27,9 @@ from jiuwen_memory_entry.local.hosts import (
 )
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text, restore_snapshots
 from jiuwen_memory_entry.local.locks import _retry_busy_file, _retryable_contention, file_lock
+
+if typing.TYPE_CHECKING:
+    from jiuwen_memory_entry.local.install import Installation
 
 EVENTS = ("UserPromptSubmit", "Stop")
 
@@ -101,7 +106,9 @@ def _powershell_literal(path: str) -> str:
     return "'" + re.sub(r"['\u2018-\u201b]", r"\g<0>\g<0>", path) + "'"
 
 
-def _command(install: HostInstall, event: str) -> str:
+def _command_tokens(
+    install: HostInstall, event: str, *, probe: bool = False,
+) -> list[str]:
     """Use the MCP runtime, even when the desktop process has a minimal PATH."""
     executable = install.mcp_server()["command"]
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", install.install_id):
@@ -113,19 +120,119 @@ def _command(install: HostInstall, event: str) -> str:
         "-m", "jiuwen_memory_entry.local.cli", "hook", "codex", event,
         "--install", install.install_id, "--non-blocking",
     ])
+    if install.memory_home:
+        args.extend(["--home", install.memory_home])
+    if probe:
+        args.append("--probe")
+    return [executable, *args]
+
+
+def _command(install: HostInstall, event: str) -> str:
+    tokens = _command_tokens(install, event)
+    executable = tokens[0]
+    args = tokens[1:]
     if sys.platform == "win32":
         if any(c in executable or c in install.memory_home for c in '"%\r\n'):
             raise HostConfigConflict("unsafe path in Codex hook command")
         if _windows_uses_powershell():
             if install.memory_home:
-                args.extend(["--home", _powershell_literal(install.memory_home)])
+                args[args.index("--home") + 1] = _powershell_literal(install.memory_home)
             return " ".join(["&", _powershell_literal(executable), *args])
         if install.memory_home:
-            args.extend(["--home", f'"{install.memory_home}"'])
+            args[args.index("--home") + 1] = f'"{install.memory_home}"'
         return " ".join([f'"{executable}"', *args])
-    if install.memory_home:
-        args.extend(["--home", install.memory_home])
-    return shlex.join([executable, *args])
+    return shlex.join(tokens)
+
+
+def _execution_args(
+    install: HostInstall, event: str, *, probe: bool = False,
+) -> list[str]:
+    return _command_tokens(install, event, probe=probe)
+
+
+def _powershell_args(text: str) -> list[str] | None:
+    """Decode the single-quoted arguments emitted by ``_command``."""
+    quotes = "'\u2018\u2019\u201a\u201b"
+    args = []
+    index = 0
+    while index < len(text):
+        if text[index].isspace():
+            index += 1
+            continue
+        token = []
+        if text[index] in quotes:
+            quote = text[index]
+            index += 1
+            while index < len(text):
+                char = text[index]
+                if char in quotes:
+                    if index + 1 < len(text) and text[index + 1] == char:
+                        token.append(char)
+                        index += 2
+                        continue
+                    if char == quote:
+                        index += 1
+                        break
+                    return None
+                token.append(char)
+                index += 1
+            else:
+                return None
+            if index < len(text) and not text[index].isspace():
+                return None
+        else:
+            while index < len(text) and not text[index].isspace():
+                if text[index] in quotes:
+                    return None
+                token.append(text[index])
+                index += 1
+        if not token:
+            return None
+        args.append("".join(token))
+    return args or None
+
+
+def _cmd_args(text: str) -> list[str] | None:
+    """Decode the quoted paths emitted for Codex's Windows cmd hook form."""
+    args = []
+    index = 0
+    while index < len(text):
+        if text[index].isspace():
+            index += 1
+            continue
+        if text[index] == '"':
+            end = text.find('"', index + 1)
+            if end < 0 or (end + 1 < len(text) and not text[end + 1].isspace()):
+                return None
+            token = text[index + 1:end]
+            index = end + 1
+        else:
+            end = index
+            while end < len(text) and not text[end].isspace():
+                if text[end] == '"':
+                    return None
+                end += 1
+            token = text[index:end]
+            index = end
+        if not token:
+            return None
+        args.append(token)
+    return args or None
+
+
+def _managed_command_args(command: object) -> list[str] | None:
+    """Parse only the command forms generated for managed Codex hooks."""
+    if not isinstance(command, str) or not command:
+        return None
+    if sys.platform == "win32":
+        if command.startswith("& '"):
+            return _powershell_args(command[2:])
+        return _cmd_args(command)
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return None
+    return args or None
 
 
 def _hook_entries(install: HostInstall, event: str) -> tuple[dict, dict]:
@@ -167,12 +274,8 @@ def _standard_hook_entry(item: object, event: str, install_id: str) -> bool:
     if entry.get("type") != "command" or not isinstance(entry.get("command"), str):
         return False
     command = entry["command"]
-    try:
-        if sys.platform == "win32" and command.startswith("& '"):
-            args = shlex.split(command[2:])
-        else:
-            args = shlex.split(command, posix=sys.platform != "win32")
-    except ValueError:
+    args = _managed_command_args(command)
+    if args is None:
         return False
     if not args or not args[0]:
         return False
@@ -439,15 +542,8 @@ class CodexHookWriter:
 
     @staticmethod
     def _command_identity(command: object) -> tuple[str, str] | None:
-        if not isinstance(command, str):
-            return None
-        try:
-            if sys.platform == "win32" and command.startswith("& '"):
-                # Only the unquoted event and installation arguments are used for identity.
-                args = shlex.split(command[2:])
-            else:
-                args = shlex.split(command, posix=sys.platform != "win32")
-        except ValueError:
+        args = _managed_command_args(command)
+        if args is None:
             return None
         if args[:1] == ["jiuwen-memory"]:
             args = args[1:]
@@ -628,6 +724,118 @@ class CodexHookWriter:
         return True
 
     @staticmethod
+    def _recorded_hook_commands(
+        install: HostInstall,
+    ) -> dict[str, tuple[dict, list[str]]] | None:
+        commands = {}
+        for event in EVENTS:
+            records = []
+            for entry in install.recorded_hooks:
+                if entry.layer == "hook" and entry.section == f"hooks.{event}":
+                    records.append(entry)
+            if len(records) != 1:
+                return None
+            record = records[0]
+            value = record.value
+            if (
+                not isinstance(value, dict)
+                or set(value) != {"hooks"}
+                or not _standard_hook_entry(value, event, install.install_id)
+            ):
+                return None
+            hooks = value.get("hooks")
+            if not isinstance(hooks, list) or len(hooks) != 1:
+                return None
+            command = hooks[0].get("command") if isinstance(hooks[0], dict) else None
+            if not isinstance(command, str) or command != record.raw:
+                return None
+            args = _managed_command_args(command)
+            if args is None:
+                return None
+            if CodexHookWriter._command_identity(command) != (event, install.install_id):
+                return None
+            commands[event] = (value, args)
+        return commands
+
+    @staticmethod
+    def verify_recorded_execution(
+        install: HostInstall, *, timeout: float = 30.0,
+    ) -> bool:
+        """Verify the host still contains the recorded commands, then probe those commands."""
+        from jiuwen_memory_adapter.codex.hooks import HOOK_PROBE_OUTPUT
+
+        commands = CodexHookWriter._recorded_hook_commands(install)
+        if commands is None:
+            return False
+        try:
+            data = _read(_hooks_path())
+        except (OSError, ValueError):
+            return False
+        hooks = data.get("hooks")
+        if not isinstance(hooks, dict):
+            return False
+        for event, (recorded, _args) in commands.items():
+            bucket = hooks.get(event)
+            if not isinstance(bucket, list) or bucket.count(recorded) != 1:
+                return False
+            for item in bucket:
+                if item == recorded:
+                    continue
+                if any(
+                    CodexHookWriter._command_identity(command)
+                    == (event, install.install_id)
+                    for command in _commands(item)
+                ):
+                    return False
+        for event in EVENTS:
+            try:
+                completed = subprocess.run(
+                    [*commands[event][1], "--probe"],
+                    input="{}",
+                    text=True,
+                    capture_output=True,
+                    cwd=codex_home(),
+                    timeout=timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+            if (
+                completed.returncode != 0
+                or completed.stdout.strip() != HOOK_PROBE_OUTPUT
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def verify_execution(install: HostInstall, *, timeout: float = 30.0) -> bool:
+        """Run the unchanged managed commands with a no-op payload in the worker env."""
+        from jiuwen_memory_adapter.codex.hooks import HOOK_PROBE_OUTPUT
+
+        if not CodexHookWriter.verify(install):
+            return False
+        for event in EVENTS:
+            try:
+                command = _execution_args(install, event, probe=True)
+                completed = subprocess.run(
+                    command,
+                    input="{}",
+                    text=True,
+                    capture_output=True,
+                    cwd=codex_home(),
+                    timeout=timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+            if (
+                completed.returncode != 0
+                or completed.stdout.strip() != HOOK_PROBE_OUTPUT
+            ):
+                return False
+        return True
+
+    @staticmethod
     @_retry_busy_file
     def rollback(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         if not entries:
@@ -668,3 +876,19 @@ class CodexHookWriter:
             else:
                 _atomic(path, data)
         return kept
+
+
+def refresh_hook(
+    install: Installation,
+    host_install: HostInstall,
+    _known_install_ids: frozenset[str],
+) -> tuple[str, str, None]:
+    """Verify the managed Codex hook through its host-stored command entry."""
+    if not any(
+        entry.get("layer") == "hook" and entry.get("section") == "hooks.UserPromptSubmit"
+        for entry in install.entries
+    ):
+        return "unchanged", "", None
+    if not CodexHookWriter.verify_recorded_execution(host_install):
+        return "blocked", "codex_hook_failed", None
+    return "unchanged", "", None

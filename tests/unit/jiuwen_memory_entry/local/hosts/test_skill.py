@@ -44,10 +44,18 @@ def test_host_skill_is_installed_and_removed(
     assert skill.is_file()
     content = skill.read_text(encoding="utf-8")
     assert "name: jiuwen-memory" in content
-    assert "每轮开始时" in content
-    assert "用户偏好" in content
-    assert "可重复使用经验" in content
-    assert "项目知识" in content
+    assert "当前上下文尚未加载此技能时，先加载" in content
+    assert "memory_search" in content
+    assert "task_add" in content
+    assert "parent_task_id" in content
+    assert "`duty`" in content
+    assert "接续已有任务" in content
+    assert "确认后再绑定" in content
+    assert "恢复任务现场后再继续工作" in content
+    assert "agent_memory_add" not in content
+    assert "agent_memory_search" not in content
+    assert "agent_memory_continuity_relation" not in content
+    assert "agent_memory_continuity_recover" not in content
     assert writer.verify(install)
     assert entries[0].layer == "skill"
     assert writer.rollback(install, entries) == []

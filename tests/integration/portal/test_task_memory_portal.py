@@ -1,6 +1,7 @@
 """Task memory through authenticated HTTP and SDK Portal browser sessions."""
 
 import asyncio
+import json
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from http.server import ThreadingHTTPServer
@@ -25,7 +26,7 @@ from jiuwen_memory.common.type_def.continuity import MemoryRef
 from jiuwen_memory.config import Config
 from jiuwen_memory.control import SpaceSpec
 from jiuwen_memory_adapter.continuity.client import ContinuityClient
-from jiuwen_memory_adapter.continuity.mcp import _apply_local_scope, _check_task_operation
+from jiuwen_memory_adapter.continuity.mcp import _create_server, _dispatch_tool
 from jiuwen_memory_entry.core.profiles import Config as ServerConfig
 from jiuwen_memory_entry.http_server.__main__ import HttpServer
 from jiuwen_memory_entry.local.hooks import CaptureRequest, HookService, InstallPolicy
@@ -175,7 +176,9 @@ def test_local_mcp_saves_final_result_before_close_and_updates_portal(tasks_runt
     runtime, security = tasks_runtime
     task_id, _closed_id = create_tasks(runtime.api, security)
     local_scope = {"org": SPACE.org, "space": SPACE.space}
-    local = SimpleNamespace(connector_id="codex")
+    local = SimpleNamespace(
+        connector_id="codex", default_scope=local_scope, source_app="codex",
+    )
     with http_portal(runtime) as origin:
         client = ContinuityClient(origin, "test-installation", trust_env=False)
         try:
@@ -183,10 +186,30 @@ def test_local_mcp_saves_final_result_before_close_and_updates_portal(tasks_runt
                 "scope": local_scope, "request": {"operation": "get", "task_id": task_id},
             })
             binding_id = current["bindings"][0]["binding_id"]
-            saved = client.call("add", _apply_local_scope("agent_memory_add", {
+            before_records = len(
+                runtime.api.continuity_read_task_records(
+                    SPACE, task_id, security=security,
+                ).records
+            )
+            before_units = runtime.api.list(SPACE, security=security).count
+            with pytest.raises(ValueError, match="invalid_binding"):
+                asyncio.run(_dispatch_tool("task_add", {
+                    "content": "This must not fall back to ordinary memory",
+                    "task_id": task_id,
+                    "binding_id": "not-my-binding",
+                    "event_id": "rejected",
+                }, client, "local", local))
+            assert len(runtime.api.continuity_read_task_records(
+                SPACE, task_id, security=security,
+            ).records) == before_records
+            assert runtime.api.list(SPACE, security=security).count == before_units
+
+            saved = asyncio.run(_dispatch_tool("task_add", {
                 "content": "All calculator deliverables verified and delivered",
-                "continuity": {"task_id": task_id, "binding_id": binding_id, "event_id": "final"},
-            }, local_scope, local_source="codex"))
+                "task_id": task_id,
+                "binding_id": binding_id,
+                "event_id": "final",
+            }, client, "local", local))
             assert "error" not in saved, saved
             records = runtime.api.continuity_read_task_records(SPACE, task_id, security=security)
             assert records.task.state == "open"
@@ -197,15 +220,18 @@ def test_local_mcp_saves_final_result_before_close_and_updates_portal(tasks_runt
                 "scope": local_scope, "request": {"operation": "get", "task_id": task_id},
             })
             assert latest["revision"] > current["revision"]
-            request = _apply_local_scope("agent_memory_continuity_task", {"request": {
+            close = {"request": {
                 "operation": "close", "request_id": "close-final", "task_id": task_id,
                 "binding_id": binding_id, "expected_revision": latest["revision"],
                 "reason": "All deliverables verified",
-            }}, local_scope)
-            asyncio.run(_check_task_operation(client, local, request))
-            closed = client.call("continuity_task", request)
+            }}
+            closed = asyncio.run(_dispatch_tool(
+                "task_manage", close, client, "local", local,
+            ))
             assert closed["task"]["state"] == "closed", closed
-            replayed = client.call("continuity_task", request)
+            replayed = asyncio.run(_dispatch_tool(
+                "task_manage", close, client, "local", local,
+            ))
             assert replayed["revision"] == closed["revision"]
         finally:
             client.close()
@@ -214,6 +240,258 @@ def test_local_mcp_saves_final_result_before_close_and_updates_portal(tasks_runt
                                SimpleNamespace(org=SPACE.org, space=SPACE.space))
     assert catalog["status_counts"] == {"all": 2, "open": 0, "closed": 2}
     assert task_id in {task["task_id"] for task in catalog["tasks"]["items"]}
+
+
+def test_local_mcp_rejects_bad_binding_and_same_session_can_write(tasks_runtime):
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    runtime, security = tasks_runtime
+    task_id, _closed_id = create_tasks(runtime.api, security)
+    local_scope = {"org": SPACE.org, "space": SPACE.space}
+    local = SimpleNamespace(
+        connector_id="codex", default_scope=local_scope, source_app="codex",
+    )
+    with http_portal(runtime) as origin:
+        client = ContinuityClient(origin, "test-installation", trust_env=False)
+        try:
+            current = client.call("continuity_task", {
+                "scope": local_scope,
+                "request": {"operation": "get", "task_id": task_id},
+            })
+            binding_id = current["bindings"][0]["binding_id"]
+            before_records = len(runtime.api.continuity_read_task_records(
+                SPACE, task_id, security=security,
+            ).records)
+            before_units = runtime.api.list(SPACE, security=security).count
+
+            async def exercise():
+                server = _create_server(client, "local", local)
+                async with create_connected_server_and_client_session(server) as session:
+                    rejected = await session.call_tool("task_add", {
+                        "content": "invalid binding must not be saved",
+                        "task_id": task_id,
+                        "binding_id": "not-my-binding",
+                        "event_id": "rejected-binding",
+                    })
+                    assert rejected.isError
+                    if rejected.isError:
+                        assert len(runtime.api.continuity_read_task_records(
+                            SPACE, task_id, security=security,
+                        ).records) == before_records
+                        assert runtime.api.list(SPACE, security=security).count == before_units
+                    saved = await session.call_tool("task_add", {
+                        "content": "valid binding progress",
+                        "task_id": task_id,
+                        "binding_id": binding_id,
+                        "event_id": "accepted-binding",
+                    })
+                    assert not saved.isError
+
+            asyncio.run(exercise())
+            records = runtime.api.continuity_read_task_records(
+                SPACE, task_id, security=security,
+            )
+            assert len(records.records) == before_records + 1
+            assert any("valid binding progress" in record.content for record in records.records)
+        finally:
+            client.close()
+
+
+def test_local_mcp_task_add_recovers_lookup_failure_with_same_event(tasks_runtime):
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    runtime, security = tasks_runtime
+    task_id, _closed_id = create_tasks(runtime.api, security)
+    local_scope = {"org": SPACE.org, "space": SPACE.space}
+    local = SimpleNamespace(
+        connector_id="codex", default_scope=local_scope, source_app="codex",
+    )
+    with http_portal(runtime) as origin:
+        client = ContinuityClient(origin, "test-installation", trust_env=False)
+        try:
+            current = client.call("continuity_task", {
+                "scope": local_scope,
+                "request": {"operation": "get", "task_id": task_id},
+            })
+            binding_id = current["bindings"][0]["binding_id"]
+            before_records = len(runtime.api.continuity_read_task_records(
+                SPACE, task_id, security=security,
+            ).records)
+            before_units = runtime.api.list(SPACE, security=security).count
+
+            original_call = client.call
+            lookup_failed = False
+
+            def fail_first_lookup(verb, payload):
+                nonlocal lookup_failed
+                request = payload.get("request", {})
+                if (
+                    verb == "continuity_task"
+                    and request.get("operation") == "get"
+                    and not lookup_failed
+                ):
+                    lookup_failed = True
+                    return {"status": "unknown", "error": "http_503"}
+                return original_call(verb, payload)
+
+            client.call = fail_first_lookup
+            arguments = {
+                "content": "recover task progress after lookup outage",
+                "task_id": task_id,
+                "binding_id": binding_id,
+                "event_id": "lookup-recovery-event",
+            }
+
+            async def exercise():
+                server = _create_server(client, "local", local)
+                async with create_connected_server_and_client_session(server) as session:
+                    failed = await session.call_tool("task_add", arguments)
+                    assert failed.isError
+                    message = failed.content[0].text
+                    assert "task_lookup_failed (http_503)" in message
+                    assert "task event was not submitted" in message
+                    assert "same event_id" in message
+                    assert "invalid_binding" not in message
+                    assert len(runtime.api.continuity_read_task_records(
+                        SPACE, task_id, security=security,
+                    ).records) == before_records
+                    assert runtime.api.list(SPACE, security=security).count == before_units
+
+                    saved = await session.call_tool("task_add", arguments)
+                    assert not saved.isError
+                    assert not (await session.call_tool("task_add", arguments)).isError
+
+            asyncio.run(exercise())
+            records = runtime.api.continuity_read_task_records(
+                SPACE, task_id, security=security,
+            ).records
+            assert len(records) == before_records + 1
+            assert sum(
+                record.content == arguments["content"] for record in records
+            ) == 1
+        finally:
+            client.close()
+
+
+def test_task_add_retry_after_response_loss_is_idempotent(tasks_runtime):
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    runtime, security = tasks_runtime
+    task_id, _closed_id = create_tasks(runtime.api, security)
+    local_scope = {"org": SPACE.org, "space": SPACE.space}
+    local = SimpleNamespace(
+        connector_id="codex", default_scope=local_scope, source_app="codex",
+    )
+    with http_portal(runtime) as origin:
+        client = ContinuityClient(origin, "test-installation", trust_env=False)
+        try:
+            current = client.call("continuity_task", {
+                "scope": local_scope,
+                "request": {"operation": "get", "task_id": task_id},
+            })
+            binding_id = current["bindings"][0]["binding_id"]
+            before_background = len(current["background"])
+            before_records = len(runtime.api.continuity_read_task_records(
+                SPACE, task_id, security=security,
+            ).records)
+            before_units = runtime.api.list(SPACE, security=security).count
+            original_call = client.call
+            response_lost = False
+
+            def lose_first_response(verb, payload):
+                nonlocal response_lost
+                result = original_call(verb, payload)
+                task_write = verb == "add" and "continuity" in payload
+                if task_write and not response_lost:
+                    response_lost = True
+                    return {"status": "unknown", "error": "transport_unavailable"}
+                return result
+
+            client.call = lose_first_response
+            arguments = {
+                "content": "reconcile task progress exactly once",
+                "task_id": task_id,
+                "binding_id": binding_id,
+                "event_id": "unknown-reconciles-on-retry",
+            }
+
+            async def exercise():
+                server = _create_server(client, "local", local)
+                async with create_connected_server_and_client_session(server) as session:
+                    first = await session.call_tool("task_add", arguments)
+                    assert not first.isError
+                    unknown = json.loads(first.content[0].text)
+                    assert unknown["status"] == "unknown"
+                    assert unknown["error"] == "transport_unavailable"
+
+                    recovered = await session.call_tool("task_add", arguments)
+                    assert not recovered.isError
+                    saved = json.loads(recovered.content[0].text)
+                    assert isinstance(saved, list)
+                    assert len(saved) == 1
+                    assert not (await session.call_tool("task_add", arguments)).isError
+
+            asyncio.run(exercise())
+            records = runtime.api.continuity_read_task_records(
+                SPACE, task_id, security=security,
+            ).records
+            latest = client.call("continuity_task", {
+                "scope": local_scope,
+                "request": {"operation": "get", "task_id": task_id},
+            })
+            assert len(latest["background"]) == before_background + 1
+            assert len(records) == before_records + 1
+            assert runtime.api.list(SPACE, security=security).count == before_units + 1
+            assert sum(
+                record.content == arguments["content"] for record in records
+            ) == 1
+        finally:
+            client.close()
+
+
+def test_local_mcp_create_parent_and_search_with_duty(tasks_runtime):
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    runtime, security = tasks_runtime
+    task_id, _closed_id = create_tasks(runtime.api, security)
+    local_scope = {"org": SPACE.org, "space": SPACE.space}
+    local = SimpleNamespace(
+        connector_id="codex", default_scope=local_scope, source_app="codex",
+    )
+    with http_portal(runtime) as origin:
+        client = ContinuityClient(origin, "test-installation", trust_env=False)
+        try:
+            async def exercise():
+                server = _create_server(client, "local", local)
+                async with create_connected_server_and_client_session(server) as session:
+                    created = await session.call_tool("task_manage", {"request": {
+                        "operation": "create",
+                        "request_id": "child-create",
+                        "title": "Verify keyboard layout",
+                        "description": "Child work under the calculator task",
+                        "parent_task_id": task_id,
+                    }})
+                    assert not created.isError
+                    created_detail = json.loads(created.content[0].text)
+                    assert created_detail["task"]["parent_task_id"] == task_id
+
+                    searched = await session.call_tool("task_search", {
+                        "task_id": task_id,
+                        "query": "validation evidence",
+                        "duty": ["execution"],
+                    })
+                    assert not searched.isError
+                    search_detail = json.loads(searched.content[0].text)
+                    assert "error" not in search_detail
+                    assert "items" in search_detail
+                    duty = search_detail.get("meta", {}).get("duty")
+                    if duty is None:
+                        duty = search_detail.get("view_meta", {}).get("duty")
+                    assert duty == ["execution"]
+
+            asyncio.run(exercise())
+        finally:
+            client.close()
 
 
 def test_operator_task_memory_aggregates_all_spaces(tasks_runtime):

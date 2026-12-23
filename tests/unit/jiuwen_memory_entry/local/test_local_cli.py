@@ -241,6 +241,24 @@ def test_connect_success_clears_only_the_requested_profile_dismissal(tmp_path, m
     assert grant.included == (one_key,), "the connected profile is restored"
 
 
+def test_direct_connect_saves_host_home_for_restart_refresh(tmp_path, monkeypatch):
+    home = _initialized(tmp_path)
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(codex_home))
+    instance = {"config_root": str(codex_home.resolve())}
+    fake_connect, _calls = connect_double(
+        home, instance=instance, install_id="codex-1",
+    )
+    monkeypatch.setattr(cli, "connect", fake_connect)
+
+    assert cli._run_connect(_connect_args(home, host="codex")) == 0
+
+    grant = load_scan_grant(home)
+    assert grant.host_homes["JIUWEN_CODEX_HOME"] == str(codex_home.resolve())
+    assert grant.allowed is False, "a directory hint does not grant scan permission"
+
+
 @pytest.mark.parametrize("state", ["incomplete", "aborted"])
 def test_connect_failure_keeps_the_dismissal(tmp_path, monkeypatch, state):
     home = _initialized(tmp_path)
@@ -2142,3 +2160,13 @@ def test_sync_task_resumes_polling_and_returns_terminal_exit_code(
     output = capsys.readouterr().out
     assert "90/100 sources processed" in output
     assert json.loads(output.splitlines()[-1])["state"] == state
+
+
+def test_hook_probe_returns_the_explicit_acknowledgement(capsys):
+    from jiuwen_memory_adapter.codex.hooks import HOOK_PROBE_OUTPUT
+
+    assert cli.main([
+        "hook", "codex", "UserPromptSubmit",
+        "--install", "codex-1234567890ab", "--probe",
+    ]) == 0
+    assert capsys.readouterr().out.strip() == HOOK_PROBE_OUTPUT

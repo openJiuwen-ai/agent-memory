@@ -90,9 +90,11 @@ from jiuwen_memory_entry.local.scan import (
 )
 
 logger = logging.getLogger(__name__)
-_WORKER_ACTIONS = {"scan", "sources", "enable", "connect", "verify", "disconnect"}
+_WORKER_ACTIONS = {
+    "scan", "sources", "enable", "connect", "verify", "disconnect", "refresh",
+}
 _ACTIONS = (
-    (_WORKER_ACTIONS - {"sources"})
+    (_WORKER_ACTIONS - {"sources", "refresh"})
     | {"status", "disable", "retry_swarm", "set_restore", "set_launcher"}
 )
 _OWNER = "portal-operator"
@@ -472,6 +474,23 @@ def run_action(
     """Only the worker mutates host configuration or applies saved host environment variables."""
     grant = load_scan_grant(home)
     apply_host_homes(grant)
+    if action == "refresh":
+        from jiuwen_memory_entry.local.host_refresh import refresh_installed_hosts
+
+        results = refresh_installed_hosts(
+            home, http_url=http.url if http is not None else "",
+        )
+        issues = []
+        for result in results:
+            reportable = result.status in {"blocked", "failed", "unchecked"}
+            if result.status == "skipped" and result.reason:
+                reportable = True
+            if reportable:
+                message = (
+                    f"host_refresh:{result.host}:{result.status}:{result.reason}".rstrip(":")
+                )
+                issues.append(message)
+        return {"snapshot": read_snapshot(home), "issues": issues}
     if action == "sources":
         try:
             operator_homes = json.loads(
@@ -581,6 +600,7 @@ class PortalAgentConnections:
         self, home: MemoryHome, authorize, *,
         operator_homes=False, http: HttpAgentTarget | None = None,
         stopping=None, worker_generation=None, activity=None, child_runner=None,
+        process_factory=None,
     ):
         self.home = home
         self.authorize = authorize
@@ -590,6 +610,7 @@ class PortalAgentConnections:
         self._worker_generation = worker_generation
         self._activity = activity
         self._child_runner = child_runner
+        self._process_factory = process_factory or subprocess.Popen
         self._restored: dict[str, int] = {}
         self._lock = threading.Lock()
         self._policy_lock = threading.Lock()
@@ -599,6 +620,9 @@ class PortalAgentConnections:
         self._confirmation: dict | None = None
         self._scan_stop = threading.Event()
         self._scan_thread: threading.Thread | None = None
+        self._host_refresh_thread: threading.Thread | None = None
+        self._host_refresh_process: subprocess.Popen | None = None
+        self._host_refresh_stop = threading.Event()
 
     @property
     def busy(self):
@@ -630,6 +654,120 @@ class PortalAgentConnections:
         if self._scan_thread is not None:
             self._scan_thread.join(timeout=5)
 
+    def start_host_refresh(self) -> bool:
+        """Refresh managed integrations once without occupying connection operations."""
+        if self._host_refresh_thread is not None and self._host_refresh_thread.is_alive():
+            return False
+        if not any(install.state == STATE_CONNECTED for install in _installs(self.home)):
+            return False
+        env = self._worker_env()
+        transport = [] if self.http is None else [
+            str(self.http.port), json.dumps(asdict(self.http.owner)), self.http.host,
+        ]
+        command = [
+            sys.executable, "-m", "jiuwen_memory_entry.local.portal_agents",
+            str(self.home.root), "refresh", "", *transport,
+        ]
+        self._host_refresh_stop.clear()
+        with self._lock:
+            self._host_refresh_process = None
+
+        def refresh():
+            issues = ["host_refresh_failed"]
+            process = None
+            try:
+                with (
+                    tempfile.TemporaryFile() as output_file,
+                    tempfile.TemporaryFile() as errors,
+                ):
+                    process = self._process_factory(
+                        command,
+                        stdin=subprocess.DEVNULL, stdout=output_file, stderr=errors, env=env,
+                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    )
+                    with self._lock:
+                        stopping = self._host_refresh_stop.is_set()
+                        if not stopping:
+                            self._host_refresh_process = process
+                    if stopping:
+                        self._terminate_refresh_process(process)
+                        return
+                    try:
+                        returncode = process.wait(timeout=_WORKER_TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        self._terminate_refresh_process(process)
+                        issues = ["host_refresh_timeout"]
+                        logger.warning("Host refresh worker timed out")
+                        return
+                    if self._host_refresh_stop.is_set():
+                        return
+                    if returncode:
+                        raise subprocess.CalledProcessError(returncode, command)
+                    output_file.seek(0)
+                    output = json.load(output_file)
+                    if not isinstance(output, dict) or not isinstance(output.get("issues"), list):
+                        raise ValueError("invalid host refresh response")
+                    issues = output["issues"]
+                    if issues:
+                        detail = read_process_stderr(errors)
+                        if detail:
+                            logger.warning("Host refresh reported issues, stderr=%s", detail)
+            except OSError as exc:
+                logger.warning("Host refresh worker failed (%s)", type(exc).__name__)
+            except (subprocess.CalledProcessError, ValueError) as exc:
+                logger.warning("Host refresh worker failed (%s)", type(exc).__name__)
+            finally:
+                with self._lock:
+                    if self._host_refresh_process is process:
+                        self._host_refresh_process = None
+                if issues and not self._host_refresh_stop.is_set():
+                    with self._lock:
+                        self._issues = list(dict.fromkeys([*self._issues, *issues]))
+
+        self._host_refresh_thread = threading.Thread(
+            target=refresh, name="host-refresh", daemon=True,
+        )
+        try:
+            self._host_refresh_thread.start()
+        except RuntimeError:
+            logger.warning("Could not start host refresh worker")
+            self._host_refresh_thread = None
+            with self._lock:
+                self._issues = list(dict.fromkeys([*self._issues, "host_refresh_failed"]))
+            return False
+        return True
+
+    def stop_host_refresh(self) -> None:
+        self._host_refresh_stop.set()
+        with self._lock:
+            process = self._host_refresh_process
+        if process is not None:
+            self._terminate_refresh_process(process)
+        thread = self._host_refresh_thread
+        if thread is not None:
+            thread.join(timeout=5)
+            if thread.is_alive():
+                logger.warning("Host refresh thread did not stop within 5s")
+            else:
+                self._host_refresh_thread = None
+
+    @staticmethod
+    def _terminate_refresh_process(process: subprocess.Popen) -> None:
+        if process.poll() is not None:
+            return
+        try:
+            process.terminate()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            process.wait(timeout=2)
+
     def scan_tick(self, now: float) -> bool:
         """Start a due scan through the same worker as a browser operation."""
         with self._policy_lock:
@@ -647,11 +785,17 @@ class PortalAgentConnections:
                 return False
             return True
 
-    def _env(self):
+    def _worker_env(self):
+        """Build the common internal-worker environment."""
         env = self.home.worker_env()
         generation = self._generation()
         if generation:
             env[_WORKER_CLIENT] = _check_connection(self.home, generation)
+        return env
+
+    def _env(self):
+        """Portal actions use the directories captured when the link was opened."""
+        env = self._worker_env()
         if self.operator_homes:
             try:
                 homes = json.loads(

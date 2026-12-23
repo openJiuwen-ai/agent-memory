@@ -13,15 +13,16 @@
 | client.py | `ServiceClient`（status/health/lease/release/reload/post）；同步恢复长请求共用 `SYNC_REQUEST_TIMEOUT`，调用时传入 `post(timeout=...)`，不改变默认查询等待时间 |
 | cli.py | `init`（交互终端完成后询问扫描授权）/ `portal` / `service` / `connect` / `disconnect` / `cleanup`（核验并清理 DSH 旧记录） / `hook` / `hooks` / `sync`（提交后台任务并轮询结果）/ `scan` / `takeover` / `migrate` / `space` / `op` 子命令 |
 | portal_catalog.py | 从宿主注册表、扫描快照和安装记录生成客户端卡片，按实例关联接入目标 |
-| portal_agents.py | 本机管理链接、浏览器操作、HTTP 定期扫描及独立安装进程 |
+| portal_agents.py | 本机管理链接、浏览器操作、HTTP 定期扫描、独立安装进程及刷新子进程生命周期 |
 | portal_imports.py | 固定个人 HTTP Portal 与本机 Operator Portal 的历史记忆导入；后者把已确认来源导入项目共享空间，校验来源授权和共享引用；Windows Local 导入核验实际访问的存储 |
 | swarm_video.py | Swarm 托管的默认 Local 服务按安装身份和项目绑定视频目录，加载 Portal 的视频、音频和 Embedding 配置。共享 Embedding 独立校验并保留。视频装配失败时只关闭视频运行能力，保留可用的配置修复入口 |
 | swarm_model.py | 按本机服务配置锁保存宿主传入的默认模型，service.yaml 保存受保护的凭据引用；不判断宿主模型选择或初始化时机 |
 | swarm_legacy_storage.py、_swarm_inventory.py、_swarm_merge.py | 核对 0.2.2 managed-http 归属，合并到标准 Local 路径，记录进度，校验后清理旧库 |
 | http_agents.py | HTTP 实例的 Agent 安装记录、令牌与宿主 MCP 配置 |
-| mcp_check.py | 以宿主配置的解释器和安装身份启动 stdio 桥，完成握手并检查记忆工具列表 |
+| mcp_check.py | 以宿主配置的解释器和安装身份启动 stdio 桥，完成握手并按接入模式核对工具名称与完整 `inputSchema`，返回契约摘要 |
 | install.py | `connect`/`disconnect` 步骤 0–6：安装 ID、令牌、连接登记、空间成员、reload、状态核对、宿主配置合并 |
-| hosts/ | 宿主注册表 `registry.HOSTS`：每个宿主声明 `CAPABILITIES`、MCP/Skill/hook 写入器、hook 默认值、`syncable`/`native_hooks`/`manual_ok` 与实例探测；`MCP_WRITERS`/`HOOK_WRITERS`/`HOOK_DEFAULTS`/`SYNC_HOSTS`/`HOOK_HOSTS` 均由注册表派生。安装/CLI 只消费注册表，新增宿主不需要改安装分支。当前宿主：AutoSwarm、Codex、DSH、Hermes、WorkBuddy、JiuwenSwarm（原生、不可同步、手动落地）。AutoSwarm 默认项目空间保留 20 位路径摘要，仅截短目录前缀以满足 Portal 的 128 字符限制。 |
+| host_refresh.py | 服务启动后按本服务 `connected` 安装记录刷新受管 Skill；按原 MCP 入口验证完整工具契约，通过 `HostSpec.hook_refresher` 刷新宿主 Hook 并写回可清理的受管插件身份，保留用户修改、探测失败和跨服务占用；终态写回在设置锁内合并最新记录，保留并发同步策略/授权/接管状态；Skill/manifest 中断按当前模板幂等校准 |
+| hosts/ | 宿主注册表 `registry.HOSTS`：每个宿主声明 `CAPABILITIES`、MCP/Skill/hook 写入器、可选 `hook_refresher` 能力、hook 默认值、`syncable`/`native_hooks`/`manual_ok` 与实例探测；`MCP_WRITERS`/`HOOK_WRITERS`/`HOOK_DEFAULTS`/`SYNC_HOSTS`/`HOOK_HOSTS` 均由注册表派生。安装/CLI/刷新编排只消费注册表，新增宿主不需要改安装或刷新分支。当前宿主：AutoSwarm、Codex、DSH、Hermes、WorkBuddy、JiuwenSwarm（原生、不可同步、手动落地）。AutoSwarm 默认项目空间保留 20 位路径摘要，仅截短目录前缀以满足 Portal 的 128 字符限制。 |
 | sync/ | 宿主记忆同步：`grant.py` 授权单、`access.py` 受限只读访问、`model.py` 稳定 `ItemId`/`ScanResult`、`ledger.py` 来源/输出/待清理三表、`engine.py` 写入与判删、`space.py` 空间锁/恢复、`plan.py` 冻结计划、`tasks.py` 持久化后台任务与受限 worker、`readers/` 四家宿主读取器 |
 | turns.py | 每轮待写记录、任务选择、操作记录（冻结请求/回执/状态/保留期） |
 | capture_filter.py | 注入记忆剔除与答案截断；召回注入标记常量与 `strip_context_blocks`（同步入账前也调用） |
@@ -92,7 +93,11 @@
 - `PathView` 将路径解析或读取异常记入 `ScanReport.read_failed`，正常越界拒绝不计入。`ImportSource.incomplete` 汇总主扫描和 WorkBuddy 社区版项目扫描的读取失败与截断，不参与 `source_id` 计算。扫描不完整时，Local 子进程和 HTTP 进程内探测若无法解析来源、匹配预览指纹或核实已选根目录和类型，按探测失败处理。范围匹配时继续原有授权和计划校验。
 - Agent 接入目标是提供当前 Portal 的记忆实例。本机服务的管理页使用自己的服务目录；宿主可签发绑定一个已连接安装的 Operator 会话，该会话仍登记为 `USER`，记忆页改用目标安装自己的有效令牌和项目范围，而扫描与接入只按本机 Operator 身份授权；固定个人 HTTP Portal 的管理器使用实例专属安装目录，服务启动后恢复该实例的自动接入授权。逐个接入和定期扫描共用工作进程和授权检查，凭据只可在当前 HTTP 监听端口通过专用回环入口读写个人记忆。进程内 SDK 和未授权管理的会话只读取支持清单。
 - 单次扫描允许在全新目录上运行。首次服务初始化需用户在接入或开启自动接入时确认，沿用 CLI 的初始化流程、模型和文档目录默认值。
-- 可扫描的客户端在接入时须通过 MCP 握手并返回记忆读写工具，写入后的有效配置须与通过验证的启动命令一致。旧安装在 Portal 显示「待验证」。显式验证重新读取目标配置，保留安装令牌、宿主配置和定期扫描授权。
+- 可扫描的客户端在接入时须通过 MCP 握手并返回对应模式的记忆读写工具，写入后的有效配置须与通过验证的启动命令一致。Local 桥与独立 HTTP Portal 都恰好检查 `memory_add`、`memory_search`、`task_add`、`task_search` 与 `task_manage`，不注册关系与恢复工具。旧安装在 Portal 显示「待验证」。显式验证重新读取目标配置，保留安装令牌、宿主配置和定期扫描授权。
+- 第三方 Local stdio 桥与独立 HTTP Portal 的 Agent MCP 共用核心工具定义和操作字段校验。任务调用缺少任务或绑定字段时拒绝，不降级为普通读写。普通检索与任务检索默认取 10 条，任务查找默认取 5 条；职责视角只用于任务检索，父任务字段只用于创建。确定性失败返回 MCP 工具错误，`partial`／`unknown` 保留恢复回执。
+- 两种 MCP 不接受模型填写 Scope、安装连接器或记忆来源。服务按认证安装为任务绑定及按会话查找注入连接器；写入、解绑和关闭仍核验绑定归属。Local 固定使用安装项目，独立 HTTP Portal 任务使用显式配置的 `http.portal_task_space`，普通 HTTP 记忆仍使用实例绑定的个人范围。宿主会话 ID 必须来自当前会话。远程 MCP 与原生 WorkSwarm 各自沿用原契约。
+- Local 管理 Portal 和独立 HTTP Portal 在新服务进程启动后各刷新一次本服务的 `connected` 安装。安装记录保存成功工具契约摘要；模板、契约、入口或上次验证变化时才按原 MCP 命令探测，无变化跳过。单安装探测保持独立超时；刷新总预算耗尽或开始宿主写入前预算已耗尽时报告为未检查，不开始新的 Skill/Hook 写入。Local 更新未修改 Skill，验证 Codex 原命令并刷新归属明确的 Hermes 副本；HTTP 只更新 Skill/MCP 且桥必须指向当前实例。刷新终态在设置锁内重新读取记录，只合并本次确认的 entries/mcp_check，保留并发修改的同步策略、同步授权和接管状态；目标已断开或实例变化时不再写回。刷新不占接入忙碌状态，不改 MCP 启动配置、开关或凭据。
+- 所有成功写入宿主配置的接入入口都在成功后把实际生效的宿主目录写入 `scan.json.host_homes`；失败或取消不写，目录提示不改变扫描或自动接入权限。Local/HTTP 启动刷新使用当前显式宿主环境，子进程只为缺失项读取 `scan.json.host_homes`，不依赖打开管理页生成的 `run/portal-operator/host-homes.json`；显式环境优先，目录与安装记录不一致时跳过并报告。Portal 交互动作与历史记忆导入仍严格使用打开管理链接时保存的目录快照。服务停止或父进程超时可在关闭监听和 Runtime 前强制终止刷新子进程；Hermes 若在两次插件目录改名之间被终止，下次刷新在插件锁内按正式目录缺失且唯一隐藏目录同时含 `old`/`new`、`old` 归属本安装的现场先恢复旧插件，再重试升级；多个候选或归属不明时保持原样并报告 blocked。
 - Codex、DSH、Hermes、WorkBuddy 重连可恢复/清理同一 Local 服务目录中已移除安装遗留的标准 MCP 配置，以及指向平台旧默认 Local home（Windows `%LOCALAPPDATA%\jiuwen-memory`，其他平台 `~/.jiuwen-memory`）且该旧目录中安装也已不存在的标准配置：旧安装 ID 须符合该宿主生成格式、旧安装目录确实不存在，启动参数及环境字段须为标准本地桥接形态。其他目录、旧默认目录中仍有安装、HTTP 配置、访问异常或自定义字段均保留原状或冲突（WorkBuddy 同文件下不满足条件的其他 `jiuwen-memory-*` 条目继续保留）。陈旧条目识别、旧版无服务目录条目的迁移引导、WorkBuddy 合并与接入预检归属比较及回滚归属核对均忽略宿主补写的等价默认字段（`enabled: true`、`disabled: false`、`transport: "stdio"`），替换令牌与写入前复核仍精确校验原始配置，WorkBuddy 回滚仍按记录快照比对其余内容；Hermes、Codex 回滚与 DSH 有快照时仍精确比较整个条目，不放宽删除条件，其他修改保留并上报；WorkBuddy 回滚时受管条目已从有效配置中删除视为该条已清理，不改写文件。接入预检与合并阶段按同一标准判定，可恢复/清理的标准死注册不进入替换清单、无需确认，其关联的失效 Skill 归属与标准 hook 归属按同样判据同步清理（重连关闭 hook 时也只移除失效旧归属，不写回新 hook）；仍有安装、自定义或归属不明的条目继续进入替换确认。恢复记录保存旧安装 ID；Skill 层在原有内容摘要核验和文件锁内，将确认失效的旧 ID 归属转给当前安装，保留其他安装归属，失败仍按快照恢复清单；Codex 开启 hook 时只移除该旧 ID 的标准事件命令，保留其他回调及用户修改；DSH 开启 hook 时仅对已确认失效且为本机 `local` 托管的旧记录移交重叠 profile 归属并继承其 `added_profiles`（部分失败只登记本次新增且未撤销的 profile，不提前裁剪旧归属；验证失败时按 profile 回退本次移交，保留并发接管的归属，仅卸载本次新增插件），保留未重叠 profile；DSH 通过 `HostSpec.retired_cleaner` 声明旧托管插件清理端口，禁用 hook 和断开时沿用记录的配置根，重试清理限于原始 `owner_profiles`。托管插件目录暂缺、卸载失败或断开时 Hook/MCP 加锁失败，保留对应条目并标记 `cleanup_status="incomplete"` 供 CLI 与 Portal 提示重试；DSH Hook 断开回滚在锁内复核归属，记录缺失时只允许查询，确认原 profile 的托管插件已不存在后才能解除其占用。DSH MCP 合并、验证和回滚共用唯一条目判定，回滚仅删除未改动的非定向 `insert` 条目。
 - 旧版 MCP 若只有 `JIUWEN_MEMORY_INSTALL` 而未记录服务目录（Hermes 还可能使用裸 `python`），不能仅凭当前目录缺少旧安装而认领。标准旧形态在发生配置冲突时返回 `legacy_host_config`，CLI 和 Portal 提示先备份并核对原服务记录；用户确认旧连接已废弃且属于当前服务后，手动补充真实 `JIUWEN_MEMORY_HOME` 和解释器绝对路径，再按正常恢复规则接入。需要替换归属不明的旧 MCP 时仍先取得替换确认，确认后只替换本次展示的同名记忆配置。不改写有歧义的 hook 或 Skill，不删除记忆数据或安装目录。
 - Portal 单次扫描和手动接入由获准管理的用户逐次触发，不授予持久扫描权限。单次扫描只在内存保留发现结果，定期扫描的快照写入 `run/agent-discovery.json`。手动接入在工作进程重新核对所选实例，单卡授权独立于定期扫描与记忆同步授权。断开按所选安装记录的原目录清理，已删除的配置文件视为清理完成。显式重新接入可恢复该实例并换发令牌。

@@ -454,6 +454,21 @@ def test_partial_portal_connect_reports_the_scan_state_failure(
     assert result["issues"] == [f"scan_state_failed:hermes:{reason}"]
 
 
+def test_successful_portal_connect_remembers_host_home(home, monkeypatch, tmp_path):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    profile = root / "profiles" / "one"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").touch()
+    instance = {"config_root": str(root.resolve()), "profile": "one"}
+    fake_connect, _ = connect_double(home, instance=instance, install_id="hermes-1")
+    monkeypatch.setattr(install, "connect", fake_connect)
+
+    result = portal_agents.run_action(home, "connect", probe_target("hermes", instance))
+
+    assert result["issues"] == []
+    assert load_scan_grant(home).host_homes["JIUWEN_HERMES_HOME"] == str(root.resolve())
+
+
 def test_install_in_another_root_cannot_capture_a_new_connection(home, tmp_path, monkeypatch):
     a = str(tmp_path / "first")
     second = tmp_path / "JIUWEN_CODEX_HOME"

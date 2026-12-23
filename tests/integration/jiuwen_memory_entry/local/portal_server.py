@@ -17,6 +17,29 @@ from unittest.mock import patch
 _AGENTS = "jiuwen_memory_entry.local.portal_agents"
 
 
+class _CompletedRefresh:
+    """Skip background bridge probes outside the patched operator worker."""
+
+    def __init__(self, options):
+        options["stdout"].write(b'{"issues":[]}\n')
+
+    @staticmethod
+    def wait(timeout=None):
+        return 0
+
+    @staticmethod
+    def poll():
+        return 0
+
+    @staticmethod
+    def terminate():
+        pass
+
+    @staticmethod
+    def kill():
+        pass
+
+
 @contextmanager
 def isolated_launchers():
     """The fixture PATH contains one directory. Ignore real desktop apps and saved PATHs."""
@@ -151,7 +174,14 @@ def agent_runner(*, warm_http=False):
 def local_server(home, run):
     from jiuwen_memory_entry.local.service import LocalService
 
-    with patch.object(LocalService, "_run_agent_operation", staticmethod(run)):
+    with (
+        patch.object(LocalService, "_run_agent_operation", staticmethod(run)),
+        patch.object(
+            LocalService,
+            "_spawn_refresh_child",
+            lambda _self, _command, **options: _CompletedRefresh(options),
+        ),
+    ):
         yield LocalService(home)
 
 

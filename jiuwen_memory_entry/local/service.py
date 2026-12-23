@@ -238,7 +238,12 @@ class _LocalHttpServer(HttpServer):
         super().close(wait=wait)
 
     def invoke_memory_request(self, verb, payload, security, *, headers=None):
-        """Run the bounded project-shared read for a trusted Local Work/Code client."""
+        """Bind installed MCP tasks or run the trusted Work/Code project-shared read."""
+        if (
+            verb == "continuity_task" and headers is not None
+            and headers.get("X-Jiuwen-Local-MCP") == verb
+        ):
+            return self._invoke_mcp_task(payload, security)
         if (
             verb != "search"
             or headers is None
@@ -302,6 +307,26 @@ class _LocalHttpServer(HttpServer):
         )
         errors = [*private.get("errors", []), *shared.get("errors", [])]
         return {**private, "items": items, **({"errors": errors} if errors else {})}
+
+    def _invoke_mcp_task(self, payload, security):
+        from jiuwen_memory_entry.portal.requests import invoke_agent_task_manage
+
+        if security.auth.auth_method != "local_token" or security.auth.delegation_id:
+            raise PermissionDeniedError(message="an installation token is required")
+        policy = self._service.install_policy(security)
+        install = _load_install(self._service.home, policy.install_id)
+        if install is None or install.state != STATE_CONNECTED or install.actor != security.actor:
+            raise PermissionDeniedError(message="invalid MCP installation")
+        scope = {"org": policy.org, "space": policy.fixed_project}
+        if (
+            not isinstance(payload, dict) or not policy.fixed_project
+            or payload.get("scope") != scope
+        ):
+            raise ValidationError("invalid installed MCP task scope")
+        return invoke_agent_task_manage(
+            self.api, Scope(**scope), security, policy.connector_id,
+            {key: value for key, value in payload.items() if key != "scope"},
+        )
 
     def browser_memory_context(self, verb, security, write_scope, task_memory_scope):
         """Bind target installations, then apply the local Operator management view."""
@@ -2049,6 +2074,7 @@ class LocalService:
             operator_homes=True,
             stopping=self._stop, worker_generation=lambda: self._swarm_generation,
             activity=self._portal_import_activity, child_runner=self._run_agent_operation,
+            process_factory=self._spawn_refresh_child,
         )
         self.nonce = secrets.token_hex(16)
         self._portal_sessions = BrowserSessions()
@@ -2084,6 +2110,7 @@ class LocalService:
         self._scan_proc: subprocess.Popen | None = None
         self._agent_children: set[subprocess.Popen] = set()
         self._child_lock = threading.Lock()
+        self._host_refresh_started = False
         self._httpd: object | None = None
         self._turns: TurnStore | None = None
 
@@ -2926,6 +2953,9 @@ class LocalService:
             raise subprocess.CalledProcessError(code, command)
         return subprocess.CompletedProcess(command, code, stdout=output)
 
+    def _spawn_refresh_child(self, command, **options):
+        return self._spawn_child(command, scan=False, **options)
+
     def _serve_cycle(self, httpd) -> None:
         if not self._can_serve():
             return
@@ -2935,6 +2965,8 @@ class LocalService:
         thread.start()
         self._listener = thread
         drained = False
+        if not self._host_refresh_started and self.agent_connections.start_host_refresh():
+            self._host_refresh_started = True
         try:
             while not self._stop.is_set():
                 if self._worker_monitor is None or not self._swarm_ready:
@@ -3035,12 +3067,13 @@ class LocalService:
                 server = self._assemble()
                 self._server = server
                 if not self._can_serve():
+                    self.agent_connections.stop_host_refresh()
                     server.close(wait=True)
                     break
                 httpd = self.bind_server(server)
                 self._httpd = httpd
                 if not self._can_serve():
-                    self._close_cycle(httpd, server)
+                    self._close_cycle(httpd, server, stop_refresh=True)
                     break
                 try:
                     server.startup_stop_requested = self._stop.is_set
@@ -3052,10 +3085,10 @@ class LocalService:
                         self._swarm_migration.commit(self)
                         self._publish()
                 except BaseException:
-                    self._close_cycle(httpd, server)
+                    self._close_cycle(httpd, server, stop_refresh=True)
                     raise
                 if not self._can_serve():
-                    self._close_cycle(httpd, server)
+                    self._close_cycle(httpd, server, stop_refresh=True)
                     break
                 self._sync_tasks.start()
                 # 新 runtime 已启动并可服务：把已完成代数推进到当前请求值，
@@ -3071,10 +3104,18 @@ class LocalService:
                 self._start_recovery()
                 self._start_sync_scheduler()
                 self._start_scan_scheduler()
+                failed = False
                 try:
                     self._serve_cycle(httpd)
+                except BaseException:
+                    failed = True
+                    raise
                 finally:
-                    self._close_cycle(httpd, server)
+                    self._close_cycle(
+                        httpd,
+                        server,
+                        stop_refresh=failed or self._stop.is_set() or not self._can_serve(),
+                    )
         finally:
             try:
                 # Fallback for exceptional shutdown outside the normal _close_cycle path.
@@ -3084,6 +3125,7 @@ class LocalService:
                 self._sync_tasks.close()
             finally:
                 self._scan_proc = None
+                self.agent_connections.stop_host_refresh()
                 discovery.clear_discovery(self.home, nonce=self.nonce)
                 self._portal_sessions.close()
         return 1 if self._worker_check_failed else 0
@@ -3303,7 +3345,9 @@ class LocalService:
                 if self._stop.is_set() and self._swarm_generation:
                     self._swarm_pending.append("operation_recovery")
 
-    def _close_cycle(self, httpd, server) -> None:
+    def _close_cycle(self, httpd, server, *, stop_refresh: bool = False) -> None:
+        if stop_refresh:
+            self.agent_connections.stop_host_refresh()
         try:
             if self._can_serve():
                 self._stop_listener(httpd)

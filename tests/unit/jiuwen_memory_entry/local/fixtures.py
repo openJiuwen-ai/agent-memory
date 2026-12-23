@@ -15,8 +15,9 @@ from jiuwen_memory_entry.local.install import (
     Installation,
     InstanceRef,
     _write_record,
+    complete_connect_result,
 )
-from jiuwen_memory_entry.local.scan import restore_after_connect, scan_ignore_snapshot
+from jiuwen_memory_entry.local.scan import scan_ignore_snapshot
 
 
 def probe_programs(tmp_path, monkeypatch):
@@ -90,12 +91,12 @@ def connect_double(
                 instance=ref,
             )
             _write_record(home, install)
-            if options.get("restore_scan"):
-                restore_after_connect(
-                    home,
-                    install,
-                    ignored_before=ignored_before,
-                )
+            return complete_connect_result(
+                home,
+                install,
+                ignored_before=ignored_before if options.get("restore_scan") else None,
+                message=state,
+            )
         return ConnectResult(install_id, state, message=state)
 
     return fake_connect, calls

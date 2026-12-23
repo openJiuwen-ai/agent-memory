@@ -467,7 +467,9 @@ def _open_bridge(home, key, *, frozen=False):
             process.stdin.flush()
             listed = _bridge_reply(process, 2, deadline)
             tools = {tool.get("name") for tool in listed.get("tools", [])}
-            assert {"agent_memory_add", "agent_memory_search"} <= tools
+            assert {
+                "memory_add", "memory_search", "task_add", "task_search", "task_manage",
+            } <= tools
             yield process
         finally:
             if process.poll() is None:
@@ -494,7 +496,7 @@ def test_running_bridge_recovers_after_install_token_rotation(home, codex_config
             assert not ServiceClient(live, old_token).authenticates_installation(key)
             assert ServiceClient(live, new_token).authenticates_installation(key)
 
-            def call(request_id, name, arguments):
+            def call(request_id, name, arguments, *, expect_error=False):
                 request = {
                     "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                     "params": {"name": name, "arguments": arguments},
@@ -502,14 +504,14 @@ def test_running_bridge_recovers_after_install_token_rotation(home, codex_config
                 bridge.stdin.write((json.dumps(request) + "\n").encode())
                 bridge.stdin.flush()
                 reply = _bridge_reply(bridge, request_id, time.monotonic() + 10)
-                assert not reply.get("isError")
+                assert bool(reply.get("isError")) is expect_error
                 return json.loads(reply["content"][0]["text"])
 
             marker = "rotationcheck546"
-            written = call(3, "agent_memory_add", {"content": marker})
+            written = call(3, "memory_add", {"content": marker})
             assert isinstance(written, list) and len(written) == 1, written
             install.step_token(home, record, replace_token=True)
-            found = call(4, "agent_memory_search", {"query": marker})
+            found = call(4, "memory_search", {"query": marker})
             assert [item["content"] for item in found["items"]] == [marker]
             files = (home.root / "documents").rglob("*.md")
             assert sum(path.read_text(encoding="utf-8").count(marker) for path in files) == 1
@@ -518,7 +520,9 @@ def test_running_bridge_recovers_after_install_token_rotation(home, codex_config
 
             def decline(_prompt):
                 assert _load_install(home, key).state == install.STATE_INSTALLING
-                assert call(5, "agent_memory_search", {"query": marker})["error"] == "http_401"
+                assert call(
+                    5, "memory_search", {"query": marker}, expect_error=True,
+                )["error"] == "http_401"
                 return False
 
             generation = service.reload_generation
@@ -529,7 +533,9 @@ def test_running_bridge_recovers_after_install_token_rotation(home, codex_config
             while service.reload_generation <= generation or service.reloading:
                 assert time.monotonic() < deadline, "service did not reload after cancellation"
                 time.sleep(0.05)
-            assert call(6, "agent_memory_search", {"query": marker})["error"] == "http_401"
+            assert call(
+                6, "memory_search", {"query": marker}, expect_error=True,
+            )["error"] == "http_401"
         assert bridge.returncode == 0
 
 

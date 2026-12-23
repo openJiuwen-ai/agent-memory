@@ -18,6 +18,7 @@ CONTEXT_OPEN = "<agent-memory-context>"
 CONTEXT_CLOSE = "</agent-memory-context>"
 NEUTRAL_OPEN = "‹agent-memory-context›"
 NEUTRAL_CLOSE = "‹/agent-memory-context›"
+HOOK_PROBE_OUTPUT = '{"jiuwen_memory_hook_probe":"ok"}'
 
 
 def _neutralize_markers(text: str) -> str:

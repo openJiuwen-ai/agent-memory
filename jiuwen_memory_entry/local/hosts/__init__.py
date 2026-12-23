@@ -29,6 +29,7 @@ NATIVE_HOST_HOMES = {
     "JIUWEN_HERMES_HOME": "HERMES_HOME",
     "JIUWEN_WORKBUDDY_HOME": "WORKBUDDY_CONFIG_DIR",
 }
+HookIdentity = tuple[int, int, str, str]
 _RESTORE_HOME: ContextVar[tuple[str, str]] = ContextVar("restore_home", default=("", ""))
 _SCOPED_HOST_HOMES: ContextVar[Mapping[str, str]] = ContextVar(
     "scoped_host_homes", default={}

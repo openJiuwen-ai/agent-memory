@@ -71,7 +71,13 @@ from jiuwen_memory_entry.local.portal_imports import (
     PortalImportActivity,
     _ImportTask,
 )
-from jiuwen_memory_entry.local.scan import HOST_HOME_VARIABLES, ProbeResult, ScanReport
+from jiuwen_memory_entry.local.scan import (
+    HOST_HOME_VARIABLES,
+    ProbeResult,
+    ScanGrant,
+    ScanReport,
+    save_scan_grant,
+)
 from jiuwen_memory_entry.local.service import LocalService, _LocalAgentImportTarget
 from jiuwen_memory_entry.local.sync.engine import SyncEngine
 from jiuwen_memory_entry.local.sync.grant import SyncGrant, change_grant
@@ -2276,6 +2282,15 @@ def test_local_import_uses_saved_operator_homes_for_stable_sources(tmp_path, mon
     operator = home.run_dir / "portal-operator"
     operator.mkdir(parents=True)
     (operator / "host-homes.json").write_text(json.dumps(saved), encoding="utf-8")
+    save_scan_grant(
+        home,
+        ScanGrant(
+            allowed=True,
+            host_homes={
+                name: str(tmp_path / "scan-grant" / name) for name in HOST_HOME_VARIABLES
+            },
+        ),
+    )
 
     owner = Scope(org="local", user="owner")
     target = _write_registered_install(home, "codex-source", owner, token_db)
@@ -2295,6 +2310,7 @@ def test_local_import_uses_saved_operator_homes_for_stable_sources(tmp_path, mon
     def probe(memory, source_key, **_kwargs):
         # Run the real worker in process with the resident's stale environment.
         stale = {name: str(tmp_path / "stale" / name) for name in HOST_HOME_VARIABLES}
+        stale.update(JIUWEN_CODEX_HOME="", CODEX_HOME="")
         with patch.dict(os.environ, stale):
             result = run_action(memory, "sources", source_key)
             return ImportSource(**result) if result else None

@@ -7,13 +7,15 @@ import os
 import shutil
 import stat
 import subprocess
+import types
 import venv
 from dataclasses import replace
 from tomllib import loads as load_toml
 
 import pytest
 
-from jiuwen_memory_entry.local.hosts import HostConfigConflict, HostInstall
+from jiuwen_memory_adapter.codex.hooks import HOOK_PROBE_OUTPUT
+from jiuwen_memory_entry.local.hosts import EntryRef, HostConfigConflict, HostInstall, codex
 from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexMcpWriter, CodexWriter
 
 pytestmark = pytest.mark.unit
@@ -23,6 +25,11 @@ INSTALL = HostInstall(
     host="codex",
     connector_id="codex-1234567890ab",
     project="default",
+)
+RECORDED = replace(
+    INSTALL,
+    install_id="codex-1234567890abcdef",
+    connector_id="codex-1234567890abcdef",
 )
 
 
@@ -47,6 +54,10 @@ def test_rollback_removes_owned_server_while_preserving_copy(tmp_path, monkeypat
     path.write_text('model = "keep"\n', encoding="utf-8")
     assert not writer.rollback(INSTALL, kept)
     assert path.read_text(encoding="utf-8") == 'model = "keep"\n'
+
+
+def _probe_result():
+    return types.SimpleNamespace(returncode=0, stdout=HOOK_PROBE_OUTPUT)
 
 
 def test_existing_hooks_preserved(tmp_path, monkeypatch):
@@ -412,6 +423,248 @@ def test_hook_writer_verify_accepts_missing_file_only_when_hooks_are_off(
     path.parent.mkdir(parents=True)
     path.write_text('{"hooks":', encoding="utf-8")
     assert CodexHookWriter.verify(off) is False
+
+
+def test_hook_refresh_runs_the_existing_commands_with_a_noop_payload(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    CodexHookWriter.merge(INSTALL)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs["input"]))
+        return _probe_result()
+
+    monkeypatch.setattr(codex.subprocess, "run", run)
+
+    assert CodexHookWriter.verify_execution(INSTALL)
+    assert [
+        command[command.index("codex") + 1] for command, _payload in calls
+    ] == ["UserPromptSubmit", "Stop"]
+    assert {payload for _command, payload in calls} == {"{}"}
+    assert {command[-1] for command, _payload in calls} == {"--probe"}
+    assert all("--non-blocking" in command for command, _payload in calls)
+
+
+def test_hook_refresh_executes_recorded_command_after_interpreter_changes(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    original = replace(
+        RECORDED,
+        interpreter=str(tmp_path / "old runtime" / "python"),
+        memory_home=str(tmp_path / "memory's home"),
+    )
+    recorded = tuple(CodexHookWriter.merge(original))
+    current = replace(
+        original,
+        interpreter=str(tmp_path / "new runtime" / "python"),
+        recorded_hooks=recorded,
+    )
+    calls = []
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        return _probe_result()
+
+    monkeypatch.setattr(codex.subprocess, "run", run)
+
+    assert CodexHookWriter.verify_recorded_execution(current)
+    assert calls == [
+        [
+            original.interpreter,
+            "-EP", "-m", "jiuwen_memory_entry.local.cli",
+            "hook", "codex", event, "--install", RECORDED.install_id,
+            "--non-blocking", "--home", original.memory_home, "--probe",
+        ]
+        for event in ("UserPromptSubmit", "Stop")
+    ]
+
+
+def test_hook_refresh_does_not_execute_an_edited_recorded_command(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    recorded = tuple(CodexHookWriter.merge(RECORDED))
+    path = tmp_path / "codex" / "hooks.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["hooks"]["Stop"][0]["hooks"][0]["command"] += " --changed"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(
+        codex.subprocess, "run", lambda *_args, **_kwargs: pytest.fail("must not execute"),
+    )
+
+    assert not CodexHookWriter.verify_recorded_execution(
+        replace(RECORDED, recorded_hooks=recorded)
+    )
+
+
+def test_recorded_hook_refresh_rejects_incomplete_or_mismatched_records(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    recorded = tuple(CodexHookWriter.merge(RECORDED))
+    monkeypatch.setattr(
+        codex.subprocess, "run", lambda *_args, **_kwargs: pytest.fail("must not execute"),
+    )
+
+    assert not CodexHookWriter.verify_recorded_execution(
+        replace(RECORDED, recorded_hooks=recorded[:1])
+    )
+    bad = replace(recorded[0], raw=recorded[0].raw + " --changed")
+    assert not CodexHookWriter.verify_recorded_execution(
+        replace(RECORDED, recorded_hooks=(bad, recorded[1]))
+    )
+
+
+def _recorded_hook_install(tmp_path, command_for_event):
+    root = tmp_path / "codex"
+    root.mkdir()
+    hooks = {}
+    records = []
+    for event in ("UserPromptSubmit", "Stop"):
+        command = command_for_event(event)
+        value = {"hooks": [{"type": "command", "command": command}]}
+        hooks[event] = [value]
+        records.append(EntryRef(
+            root / "hooks.json", f"hooks.{event}", value, raw=command, layer="hook",
+        ))
+    (root / "hooks.json").write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+    return replace(RECORDED, recorded_hooks=tuple(records))
+
+
+@pytest.mark.parametrize(("shell", "encoded_home", "decoded_home"), [
+    ("powershell", "C:\\memory''s home", "C:\\memory's home"),
+    ("powershell", "C:\\memory\u2019\u2019s home", "C:\\memory\u2019s home"),
+    ("cmd", "C:\\memory home", "C:\\memory home"),
+])
+def test_recorded_hook_execution_round_trips_windows_forms(
+    tmp_path, monkeypatch, shell, encoded_home, decoded_home,
+):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setattr(codex.sys, "platform", "win32")
+
+    def command_for_event(event):
+        prefix = (
+            "& 'C:\\Program Files\\python.exe'"
+            if shell == "powershell"
+            else '"C:\\Program Files\\python.exe"'
+        )
+        quoted_home = (
+            f"'{encoded_home}'" if shell == "powershell" else f'"{encoded_home}"'
+        )
+        return (
+            f"{prefix} -EP -m jiuwen_memory_entry.local.cli hook codex {event} "
+            f"--install {RECORDED.install_id} --non-blocking --home {quoted_home}"
+        )
+
+    install = _recorded_hook_install(tmp_path, command_for_event)
+    calls = []
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        return _probe_result()
+
+    monkeypatch.setattr(codex.subprocess, "run", run)
+
+    assert CodexHookWriter.verify_recorded_execution(install)
+    assert calls == [
+        [
+            "C:\\Program Files\\python.exe", "-EP", "-m",
+            "jiuwen_memory_entry.local.cli", "hook", "codex", event,
+            "--install", RECORDED.install_id, "--non-blocking",
+            "--home", decoded_home, "--probe",
+        ]
+        for event in ("UserPromptSubmit", "Stop")
+    ]
+
+
+def test_hook_refresh_reports_false_when_the_existing_command_cannot_start(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    CodexHookWriter.merge(INSTALL)
+
+    def missing(*_args, **_kwargs):
+        raise FileNotFoundError("missing")
+
+    monkeypatch.setattr(codex.subprocess, "run", missing)
+
+    assert CodexHookWriter.verify_execution(INSTALL) is False
+
+
+def test_hook_refresh_executes_the_command_as_argv(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    CodexHookWriter.merge(INSTALL)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return _probe_result()
+
+    monkeypatch.setattr(codex.subprocess, "run", run)
+
+    assert CodexHookWriter.verify_execution(INSTALL)
+    assert calls == [
+        [
+            INSTALL.mcp_server()["command"],
+            "-EP", "-m", "jiuwen_memory_entry.local.cli",
+            "hook", "codex", event, "--install", INSTALL.install_id,
+            "--non-blocking", "--probe",
+        ]
+        for event in ("UserPromptSubmit", "Stop")
+    ]
+
+
+def test_hook_refresh_preserves_launcher_path_with_spaces(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    launcher = tmp_path / "Program Files" / "python"
+    install = replace(INSTALL, interpreter=str(launcher))
+    CodexHookWriter.merge(install)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return _probe_result()
+
+    monkeypatch.setattr(codex.subprocess, "run", run)
+
+    assert CodexHookWriter.verify_execution(install)
+    assert calls[0][0] == str(launcher)
+    assert calls[0][1:] == [
+        "-EP", "-m", "jiuwen_memory_entry.local.cli",
+        "hook", "codex", "UserPromptSubmit", "--install", INSTALL.install_id,
+        "--non-blocking", "--probe",
+    ]
+
+
+def test_hook_refresh_passes_memory_home_as_one_argument(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    memory_home = tmp_path / "memory home"
+    install = replace(INSTALL, memory_home=str(memory_home))
+    CodexHookWriter.merge(install)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return _probe_result()
+
+    monkeypatch.setattr(codex.subprocess, "run", run)
+
+    assert CodexHookWriter.verify_execution(install)
+    assert calls[0][calls[0].index("--home") + 1] == str(memory_home)
+    assert calls[0][-1] == "--probe"
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout"),
+    [(2, ""), (0, ""), (0, "unexpected probe output")],
+)
+def test_hook_refresh_requires_the_explicit_probe_result(
+    tmp_path, monkeypatch, returncode, stdout,
+):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    CodexHookWriter.merge(INSTALL)
+
+    def run(*_args, **_kwargs):
+        return types.SimpleNamespace(returncode=returncode, stdout=stdout)
+
+    monkeypatch.setattr(codex.subprocess, "run", run)
+
+    assert CodexHookWriter.verify_execution(INSTALL) is False
 
 
 @pytest.mark.parametrize(

@@ -66,6 +66,146 @@ def test_partial_receipt_recovers_after_task_commit_and_restart(setup, monkeypat
         reopened.close()
 
 
+def _event_lookup(units):
+    def lookup(operation_id):
+        return [
+            unit for unit in units.values()
+            if unit.system_metadata.get("continuity_operation_id") == operation_id
+        ]
+
+    return lookup
+
+
+def test_retry_reconciles_a_written_body_after_unknown_receipt(setup):
+    service, scope, write, read, _, units = setup
+    event = bound_event(service, scope, read)
+
+    def interrupted(content, metadata):
+        write(content, metadata)
+        raise RuntimeError("response lost after body commit")
+
+    unknown = service.record(
+        scope, event, "wb", read, interrupted, query_event=_event_lookup(units),
+    )
+    assert unknown["status"] == "unknown"
+    assert unknown["refs"] == []
+    assert len(units) == 1
+
+    def unexpected_write(*_args):
+        pytest.fail("recovery must not rewrite an existing body")
+
+    recovered = service.record(
+        scope, event, "wb", read, unexpected_write, query_event=_event_lookup(units),
+    )
+    assert recovered["status"] == "committed"
+    assert len(units) == 1
+    task = service.repository.get(scope, "tasks", event.task_id)
+    assert len(task["background"]) == 1
+    revision = task["revision"]
+    assert service.record(
+        scope, event, "wb", read, unexpected_write, query_event=_event_lookup(units),
+    )["status"] == "committed"
+    assert service.repository.get(scope, "tasks", event.task_id)["revision"] == revision
+
+
+def test_retry_writes_once_when_exact_lookup_confirms_no_body(setup):
+    service, scope, write, read, _, units = setup
+    event = bound_event(service, scope, read)
+    attempts = 0
+
+    def fail_before_write(*_args):
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("write did not start")
+
+    unknown = service.record(
+        scope, event, "wb", read, fail_before_write, query_event=_event_lookup(units),
+    )
+    assert unknown["status"] == "unknown"
+    assert attempts == 1
+
+    committed = service.record(
+        scope, event, "wb", read, write, query_event=_event_lookup(units),
+    )
+    assert committed["status"] == "committed"
+    assert attempts == 1
+    assert len(units) == 1
+    assert len(service.repository.get(scope, "tasks", event.task_id)["background"]) == 1
+
+
+def test_retry_does_not_rewrite_without_exact_confirmation(setup):
+    service, scope, write, read, _, units = setup
+    event = bound_event(service, scope, read)
+
+    def interrupted(content, metadata):
+        write(content, metadata)
+        raise RuntimeError("response lost after body commit")
+
+    service.record(scope, event, "wb", read, interrupted)
+    unavailable = service.record(
+        scope,
+        event,
+        "wb",
+        read,
+        lambda *_args: pytest.fail("unsupported lookup must not rewrite"),
+    )
+    assert unavailable["status"] == "unknown"
+    assert unavailable["retry_action"] == "recovery_unavailable"
+
+    def lookup_error(_operation_id):
+        raise OSError("metadata store unavailable")
+
+    transient = service.record(
+        scope,
+        event,
+        "wb",
+        read,
+        lambda *_args: pytest.fail("failed lookup must not rewrite"),
+        query_event=lookup_error,
+    )
+    assert transient["status"] == "unknown"
+    assert transient["retry_action"] == "recover_then_retry"
+    assert len(units) == 1
+
+
+def test_retry_rejects_ambiguous_or_mismatched_body_without_writing(setup):
+    service, scope, write, read, _, units = setup
+    event = bound_event(service, scope, read)
+
+    def interrupted(content, metadata):
+        write(content, metadata)
+        raise RuntimeError("response lost after body commit")
+
+    service.record(scope, event, "wb", read, interrupted)
+    unit = next(iter(units.values()))
+    root_segment = unit.segments[0]
+    root_segment.content = "different body"
+    mismatch = service.record(
+        scope,
+        event,
+        "wb",
+        read,
+        lambda *_args: pytest.fail("mismatched body must not be rewritten"),
+        query_event=_event_lookup(units),
+    )
+    assert mismatch["status"] == "unknown"
+    assert mismatch["retry_action"] == "recovery_conflict"
+
+    root_segment.content = event.content
+    metadata = unit.system_metadata
+    write(event.content, metadata)
+    ambiguous = service.record(
+        scope,
+        event,
+        "wb",
+        read,
+        lambda *_args: pytest.fail("ambiguous recovery must not write"),
+        query_event=_event_lookup(units),
+    )
+    assert ambiguous["status"] == "unknown"
+    assert ambiguous["retry_action"] == "recovery_conflict"
+
+
 @pytest.mark.parametrize("error,level", [(ValidationError("secret"), "warning"),
                                          (TypeError("secret"), "error")])
 def test_association_failure_is_observable_and_event_stays_committed(

@@ -195,6 +195,29 @@ def apply_host_homes(grant: ScanGrant) -> None:
             os.environ[name] = value
 
 
+def persist_host_homes(
+    home: MemoryHome, env: Mapping[str, str] | None = None,
+) -> bool:
+    """Merge effective host directories into the latest scan grant."""
+    homes = capture_host_homes(env)
+    if not homes:
+        return False
+
+    def merge(current: ScanGrant) -> ScanGrant:
+        merged = {**current.host_homes, **homes}
+        if merged == current.host_homes:
+            return current
+        return replace(current, host_homes=merged)
+
+    try:
+        updated = update_scan_grant(home, merge)
+    except ConflictError as exc:
+        if getattr(exc, "code", "") != "scan_grant_reauthorization_required":
+            raise
+        return False
+    return all(updated.host_homes.get(name) == value for name, value in homes.items())
+
+
 def _strings(value: object) -> tuple[str, ...]:
     if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
         return ()
@@ -1398,7 +1421,10 @@ def _record_outcomes(
                     else:
                         failures[outcome.key] = count
             updated = replace(
-                grant, pending_sync=tuple(pending), failures=failures, manual=tuple(manual)
+                grant,
+                pending_sync=tuple(pending),
+                failures=failures,
+                manual=tuple(manual),
             )
             if updated != grant:
                 save_scan_grant(home, updated)

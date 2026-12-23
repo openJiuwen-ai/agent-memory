@@ -597,6 +597,7 @@ def _hook_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--home")
     parser.add_argument("--non-blocking", action="store_true",
                         help="return success on a no-op so Codex does not block the turn")
+    parser.add_argument("--probe", action="store_true", help=argparse.SUPPRESS)
 
 
 def _install_for_host(home: MemoryHome, host: str) -> str:
@@ -619,6 +620,9 @@ def _install_for_host(home: MemoryHome, host: str) -> str:
 def _run_hook(args) -> int:
     from jiuwen_memory_adapter.codex import hooks as codex_hooks
 
+    if args.probe:
+        _out(codex_hooks.HOOK_PROBE_OUTPUT)
+        return 0
     # Codex reserves exit 2 for a blocking decision. Preserve the CLI diagnostic mode.
     noop = 0 if args.non_blocking else 2
     payload = codex_hooks.read_payload(sys.stdin.buffer)

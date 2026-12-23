@@ -11,11 +11,13 @@ import sys
 import tempfile
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
 
 from jiuwen_memory_entry.local.hosts import (
     EntryRef,
+    HookIdentity,
     HostConfigConflict,
     HostInstall,
     LegacyHostConfigConflict,
@@ -27,6 +29,9 @@ from jiuwen_memory_entry.local.hosts import (
 )
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text
 from jiuwen_memory_entry.local.locks import _retry_busy_file, _retryable_contention, file_lock
+
+if TYPE_CHECKING:
+    from jiuwen_memory_entry.local.install import Installation
 
 logger = logging.getLogger(__name__)
 
@@ -577,6 +582,36 @@ class HermesHookWriter:
         return memory.get("provider") != PROVIDER
 
     @staticmethod
+    def refresh(
+        install: HostInstall, known_install_ids: frozenset[str],
+    ) -> tuple[str, str, HookIdentity | None]:
+        """Replace only this service's unchanged shared plugin without re-enabling it."""
+        base = hermes_home()
+        target = base / "plugins" / PROVIDER
+        source = _plugin_source()
+        memory = HermesHookWriter._memory_settings(install)
+        with _plugin_lock(target):
+            if not target.exists() and not target.is_symlink():
+                recovery = _recover_interrupted_plugin_swap(install, target, memory)
+                if recovery:
+                    return "blocked", recovery, None
+            if not _managed_plugin_for_install(install, target, memory):
+                return "blocked", "hook ownership is unknown", None
+            conflict = _plugin_conflict_reason(base, known_install_ids)
+            if conflict:
+                return "blocked", conflict, None
+            if not _plugin_unchanged(target):
+                return "blocked", "hook was modified", None
+            if _plugin_digest(source) == _plugin_digest(target):
+                return "unchanged", "", _plugin_identity(target)
+            with _installed_plugin(target) as (managed, _backup, identity, _published):
+                if not managed:
+                    return "blocked", "hook ownership is unknown", None
+                if identity is None:
+                    return "blocked", "hook identity is unavailable", None
+        return "updated", "", identity
+
+    @staticmethod
     def rollback(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         if not entries:
             return []
@@ -803,6 +838,56 @@ def _plugin_unchanged(plugin):
         return False
 
 
+def _managed_plugin_for_install(
+    install: HostInstall, target: Path, memory: dict,
+) -> bool:
+    if not target.is_dir() or target.is_symlink():
+        return False
+    if not (target / _PLUGIN_RECEIPT).is_file():
+        return False
+    if memory.get("provider") != PROVIDER:
+        return False
+    return str(memory.get("install_id") or "") == install.install_id
+
+
+def _plain_directory(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def _recover_interrupted_plugin_swap(
+    install: HostInstall, target: Path, memory: dict,
+) -> str:
+    """Restore the previous plugin left in a durable swap directory before a retry."""
+    if target.exists() or target.is_symlink():
+        return ""
+    candidates = []
+    for directory in target.parent.parent.glob(".jiuwen-memory-plugin-*"):
+        if not _plain_directory(directory):
+            continue
+        old = directory / "old"
+        staged = directory / "new"
+        if not _plain_directory(old) or not _plain_directory(staged):
+            continue
+        candidates.append((directory, old))
+    if not candidates:
+        return ""
+    if len(candidates) != 1:
+        return "interrupted hook replacement is ambiguous"
+    directory, old = candidates[0]
+    if not _managed_plugin_for_install(install, old, memory):
+        return "interrupted hook replacement ownership is unknown"
+    try:
+        old.rename(target)
+    except OSError:
+        return "interrupted hook replacement could not be restored"
+    try:
+        shutil.rmtree(directory)
+    except OSError as exc:
+        logger.warning("could not remove recovered Hermes plugin swap directory %s: %s",
+                       directory, exc)
+    return ""
+
+
 @contextmanager
 def _installed_plugin(target, *, retain_previous=False):
     source = _plugin_source()
@@ -913,3 +998,54 @@ def _other_profile_uses_provider(current: HostInstall, base: Path) -> bool:
         if _config_uses_provider(config):
             return True
     return False
+
+
+def _plugin_conflict_reason(base: Path, known_install_ids: frozenset[str]) -> str:
+    configs = [base / "config.yaml"]
+    profiles = base / "profiles"
+    if profiles.is_dir():
+        try:
+            configs.extend(
+                configs_parent / "config.yaml"
+                for configs_parent in profiles.iterdir()
+                if configs_parent.is_dir()
+            )
+        except OSError:
+            return "hook ownership is unknown"
+    for config in configs:
+        try:
+            data = yaml.safe_load(config.read_text(encoding="utf-8")) or {}
+        except FileNotFoundError:
+            continue
+        except (OSError, yaml.YAMLError):
+            return "hook ownership is unknown"
+        if not isinstance(data, dict):
+            return "hook ownership is unknown"
+        memory = data.get("memory") if isinstance(data, dict) else None
+        if not isinstance(memory, dict) or memory.get("provider") != PROVIDER:
+            continue
+        if str(memory.get("install_id") or "") not in known_install_ids:
+            return "hook is shared with another service"
+    return ""
+
+
+def refresh_hook(
+    install: Installation,
+    host_install: HostInstall,
+    known_install_ids: frozenset[str],
+) -> tuple[str, str, HookIdentity | None]:
+    """Refresh only the managed Hermes hook layer recorded for this install."""
+    managed = any(
+        entry.get("layer") == "hook"
+        and entry.get("section") == "plugin"
+        and isinstance(entry.get("value"), dict)
+        and entry["value"].get("managed") is True
+        for entry in install.entries
+    )
+    provider = any(
+        entry.get("layer") == "hook" and entry.get("section") == "memory.provider"
+        for entry in install.entries
+    )
+    if not (managed and provider):
+        return "unchanged", "", None
+    return HermesHookWriter.refresh(host_install, known_install_ids)

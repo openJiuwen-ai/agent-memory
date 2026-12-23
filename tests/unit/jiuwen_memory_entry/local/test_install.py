@@ -3374,3 +3374,71 @@ def test_disconnect_waits_for_connect_restore_and_wins(home, tmp_path, monkeypat
     stored = install_module._load_install(home, first.install_id)
     assert stored is not None and stored.state == "disconnected"
     assert load_scan_grant(home).dismissed == (key,)
+
+
+def _recorded_codex_bridge(tmp_path, monkeypatch, recorded_home):
+    host_home = tmp_path / "codex"
+    host_home.mkdir()
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(host_home))
+    home = MemoryHome(tmp_path / "state")
+    install_id = "codex-1234567890abcdef"
+    launch = install_module.HostInstall(
+        install_id,
+        "codex",
+        install_id,
+        "default",
+        interpreter=str(tmp_path / "runtime" / "python"),
+        memory_home=recorded_home,
+    )
+    entries = CodexMcpWriter.merge(launch)
+    install = install_module.Installation(
+        install_id,
+        "codex",
+        install_id,
+        Scope(org="local", user=install_id),
+        "default",
+        state=install_module.STATE_CONNECTED,
+        entries=[install_module._entry_record(entry) for entry in entries],
+        instance=install_module.InstanceRef("codex", str(host_home.resolve())),
+    )
+    install_module._write_record(home, install)
+    return home, install, launch
+
+
+def test_recorded_bridge_accepts_current_home_after_path_normalization(
+    tmp_path, monkeypatch,
+):
+    home = MemoryHome(tmp_path / "state")
+    recorded_home = str(home.root / ".." / home.root.name)
+    state, install, launch = _recorded_codex_bridge(tmp_path, monkeypatch, recorded_home)
+
+    managed = install_module.recorded_bridge(state, install)
+
+    assert managed.mcp_server() == launch.mcp_server()
+    assert managed.memory_home == recorded_home
+
+
+def test_recorded_bridge_rejects_an_entry_for_another_local_home(tmp_path, monkeypatch):
+    other_home = MemoryHome(tmp_path / "old-state")
+    state, install, _launch = _recorded_codex_bridge(
+        tmp_path, monkeypatch, str(other_home.root.resolve()),
+    )
+
+    with pytest.raises(install_module.BridgeCheckError) as raised:
+        install_module.recorded_bridge(state, install)
+
+    assert raised.value.code == "mcp_config_changed"
+
+
+def test_recorded_bridge_accepts_an_implicit_home_only_when_it_resolves_here(
+    tmp_path, monkeypatch,
+):
+    state, install, _launch = _recorded_codex_bridge(tmp_path, monkeypatch, "")
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(state.root))
+
+    assert install_module.recorded_bridge(state, install).memory_home == ""
+
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "another-home"))
+    with pytest.raises(install_module.BridgeCheckError) as raised:
+        install_module.recorded_bridge(state, install)
+    assert raised.value.code == "mcp_config_changed"

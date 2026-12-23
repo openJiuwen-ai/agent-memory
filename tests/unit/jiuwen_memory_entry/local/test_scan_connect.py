@@ -86,6 +86,10 @@ class _Connect:
         )
 
 
+class _ReauthorizationRequired(ConflictError):
+    code = "scan_grant_reauthorization_required"
+
+
 def _found(
     host: str,
     instance: dict,
@@ -1125,6 +1129,65 @@ def test_successful_connect_marks_pending_sync(home, connect, tmp_path):
         "only an instance with memory roots and importable types waits for sync authorization"
     )
     assert stored.version == grant.version, "pending sync is runtime state"
+
+
+def test_host_homes_update_does_not_fail_on_incompatible_grant(home, monkeypatch, tmp_path):
+    codex_home = tmp_path / "codex"
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(codex_home))
+    before = load_scan_grant(home)
+    calls = []
+
+    def reject(_home, grant, **_kwargs):
+        calls.append(grant)
+        raise _ReauthorizationRequired("incompatible scan grant")
+
+    monkeypatch.setattr(scan_module, "save_scan_grant", reject)
+
+    assert scan_module.persist_host_homes(home) is False
+    assert len(calls) == 1
+    assert load_scan_grant(home) == before
+
+
+def test_reauth_error_with_other_scan_state_change_stays_partial(
+    home, connect, monkeypatch, tmp_path,
+):
+    codex_home = tmp_path / "codex"
+    result = _found("codex", {"config_root": str(codex_home)})
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(codex_home))
+    calls = []
+
+    def reject(_home, grant, **_kwargs):
+        calls.append(grant)
+        raise _ReauthorizationRequired("incompatible scan grant")
+
+    monkeypatch.setattr(scan_module, "save_scan_grant", reject)
+
+    (outcome,) = connect_results(home, [result])
+
+    assert outcome.state == "partial"
+    assert outcome.issue == SCAN_RUNTIME_SAVE_FAILED
+    assert len(calls) == 1
+    assert load_scan_grant(home).pending_sync == ()
+
+
+def test_other_scan_grant_conflict_is_not_swallowed(home, connect, monkeypatch, tmp_path):
+    codex_home = tmp_path / "codex"
+    result = _found("codex", {"config_root": str(codex_home)})
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(codex_home))
+    calls = []
+
+    def reject(_home, grant, **_kwargs):
+        calls.append(grant)
+        raise ConflictError("scan state is busy")
+
+    monkeypatch.setattr(scan_module, "save_scan_grant", reject)
+
+    (outcome,) = connect_results(home, [result])
+
+    assert outcome.state == "partial"
+    assert outcome.issue == SCAN_RUNTIME_SAVE_FAILED
+    assert "scan state is busy" in outcome.message
+    assert len(calls) == 1
 
 
 def test_pending_sync_is_not_duplicated(home, connect, tmp_path):
