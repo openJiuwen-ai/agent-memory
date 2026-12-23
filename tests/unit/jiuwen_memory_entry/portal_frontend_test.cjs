@@ -141,7 +141,7 @@ function setup(handler, listHandler, {
     },
   };
   const context = vm.createContext({
-    window, Event, CustomEvent: class extends Event {constructor(type,options){super(type);this.detail=options.detail;}},
+    window, Event, CustomEvent: class extends Event {constructor(type,options){super(type);this.detail=options?.detail;}},
     location: {hash,pathname:"/portal/",search:"",reload() { reloads++; }},
     URL,URLSearchParams,history,
     document, localStorage: storage,
@@ -1421,18 +1421,24 @@ async function overviewCountsAndFailure(){
   fail=true;await page.run('loadOverview()');assert.equal(page.get('stat-all').textContent,'—');assert.match(page.get('overview-error').textContent,/unavailable/);
   assert.equal(page.get('calendar-panel').hidden,true);assert.equal(page.get('overview-sources').children.length,0);
 }
-async function topicShortcutsUseExistingFilters(){
+async function topicShortcutsResetFilters(){
   const requests=[];
   const page=setup(async action=>{throw Error(action);},async body=>{if(body.limit===20)requests.push(body);return response({items:[],count:0,snapshot:'s',sources:[],agents:[],projects:[],tiers:[],memory_classes:[]});});
   await new Promise(resolve=>setImmediate(resolve));
-  page.run("setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');$('lifecycle').value='forgotten';$('memory-filter').value='keyword';offset=40;snapshot='old'");
+  await page.run("switchTab('memories')");
   assert.match(html, /id="topic-experience"[^>]*>经验记忆<\/button>\s*<button id="topic-video"[^>]*>视频记忆<\/button>/);
   const fixedTopics=[['team','team_memory',null,undefined],['profile','user_profile',null,undefined],
     ['knowledge',['long_term_memory','project_memory'],'semantic',undefined],['experience',null,null,'experience']];
+  const seedFilters="setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');$('experience-category').value='lesson';$('lifecycle').value='forgotten';$('memory-filter').value='keyword';setFilterValue('memory-class','custom-class');setFilterValue('tier','working');setFilterValue('search-source','my-app');$('top-k').value='37';offset=40;snapshot='old'";
   for(const [name,memoryClass,tier,memoryType]of [...fixedTopics,['all',null,null,undefined]]){
+    page.run(seedFilters);
     await page.get('topic-'+name).onclick();const body=requests.at(-1);
     assert.deepEqual(body.memory_class,memoryClass);assert.equal(body.tier,tier);assert.equal(body.memory_type,memoryType);assert.equal(body.offset,0);assert.equal(body.snapshot,null);
-    assert.equal(body.source,'my-app');assert.equal(body.agent,'my-agent');assert.equal(body.project,'my-project');assert.equal(body.lifecycle,'forgotten');assert.equal(body.query,'keyword');
+    assert.equal(body.source,null);assert.equal(body.agent,null);assert.equal(body.project,null);assert.equal(body.lifecycle,'active');assert.equal(body.query,'');
+    assert.equal(page.get('source').value,'*');assert.equal(page.get('agent').value,'*');assert.equal(page.get('project').value,'*');assert.equal(page.get('experience-category').value,'*');
+    assert.equal(page.get('lifecycle').value,'active');assert.equal(page.get('memory-filter').value,'');assert.equal(page.get('search-source').value,'*');assert.equal(page.get('top-k').value,'10');
+    assert.equal(page.get('memory-class').value,typeof memoryClass==='string'?memoryClass:'*');assert.equal(page.get('tier').value,tier??'*');
+    assert.equal(page.get('filter-count').textContent,'· 1 项筛选');
     assert.equal(page.get('topic-'+name)['aria-pressed'],'true','empty facets must retain the requested shortcut');
     assert.equal(page.get('tab-memories')['aria-selected'],'true','category selection keeps the memory library selected');
     assert.equal(page.get('memory-page-title').textContent,'记忆仓库');
@@ -1450,6 +1456,7 @@ async function topicShortcutsUseExistingFilters(){
     assert.equal(page.run('activeTab'),name,'reset must keep the current category');assert.equal(page.get('topic-'+name)['aria-pressed'],'true');
   }
   await page.run("switchTab('memories')");assert.equal(page.get('tier-filter').hidden,false);assert.equal(page.get('class-filter').hidden,false);
+  page.run("setFilterValue('source','my-app');$('memory-filter').value='stale';$('lifecycle').value='forgotten'");
   const requestsBeforeVideo = requests.length;
   await page.get('topic-video').onclick();
   assert.equal(page.run('activeTab'),'video');assert.equal(page.get('topic-video')['aria-pressed'],'true');
@@ -1457,13 +1464,110 @@ async function topicShortcutsUseExistingFilters(){
   assert.equal(page.get('browse-results').hidden,true,'video topic hides document memory list');
   assert.equal(page.get('search-modes').hidden,true,'video topic hides semantic search toggle');
   assert.equal(requests.length,requestsBeforeVideo,'switching to video topic must not list document memories');
+  assert.equal(page.get('source').value,'*');assert.equal(page.get('lifecycle').value,'active');assert.equal(page.get('memory-filter').value,'');
   await page.get('topic-all').onclick();
+  assert.equal(requests.at(-1).source,null);assert.equal(requests.at(-1).lifecycle,'active');assert.equal(requests.at(-1).query,'');
   assert.equal(page.get('browse-results').hidden,false,'all memories shows document memory list');
   page.get('filter-toggle').onclick();
   assert.equal(page.get('more-filters').hidden,false);
   assert.equal(page.get('filter-toggle')['aria-expanded'],'true');
   await page.run("switchTab('search')");assert.equal(page.run('activeTab'),'memories');assert.equal(page.run('searchMode'),'semantic');assert.equal(page.get('semantic-results').hidden,false);assert.equal(page.get('browse-results').hidden,true);
   assert.equal(page.get('filter-toggle')['aria-expanded'],'false');
+}
+async function leftPageSwitchResetsMemoryFilters(){
+  const requests=[],searches=[];
+  const page=setup(async(action,body)=>{
+    if(action==='search'){searches.push(body);return response({items:[],scores_comparable:false});}
+    throw Error(action);
+  },async body=>{
+    if(body.limit===20)requests.push(body);
+    return response({items:[],count:0,snapshot:'s',sources:['my-app'],agents:[['my-agent','my-agent']],projects:['my-project'],tiers:[],memory_classes:['custom-class'],lifecycle_counts:{active:0,superseded:0,forgotten:0,archived:0}});
+  });
+  await new Promise(resolve=>setImmediate(resolve));
+  await page.run("switchTab('memories')");
+  page.run("setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');setFilterValue('experience-category','lesson');$('lifecycle').value='forgotten';$('memory-filter').value='keyword';setFilterValue('memory-class','custom-class');setFilterValue('tier','working');setFilterValue('search-source','my-app');$('top-k').value='37'");
+  page.run("setSearchMode('semantic')");
+  await page.run("$('search-form').onsubmit({preventDefault(){}})");
+  assert.equal(page.run('hasSearched'),true);assert.equal(page.get('search-count').textContent,'找到 0 条记忆');
+  assert.match(page.get('search-explanation').textContent,/同一范围内排序/);
+  await page.run("switchTab('tasks')");
+  assert.equal(page.get('source').value,'*');assert.equal(page.get('agent').value,'*');assert.equal(page.get('project').value,'*');assert.equal(page.get('experience-category').value,'*');
+  assert.equal(page.get('lifecycle').value,'active');assert.equal(page.get('memory-filter').value,'');assert.equal(page.get('memory-class').value,'*');assert.equal(page.get('tier').value,'*');
+  assert.equal(page.get('search-source').value,'*');assert.equal(page.get('top-k').value,'10');assert.equal(page.run('searchMode'),'text');assert.equal(page.run('hasSearched'),false);
+  assert.equal(page.get('search-count').textContent,'尚未开始检索');assert.equal(page.get('search-list').children.length,0);
+  assert.match(page.get('search-explanation').textContent,/输入问题后检索/);
+  page.run("setFilterValue('source','my-app');$('lifecycle').value='forgotten';$('memory-filter').value='stale'");
+  await page.run("switchTab('memories')");
+  let body=requests.at(-1);
+  assert.equal(body.source,null);assert.equal(body.agent,null);assert.equal(body.project,null);assert.equal(body.lifecycle,'active');assert.equal(body.query,'');assert.equal(body.tier,null);assert.equal(body.memory_class,null);
+  assert.equal(page.get('source').value,'*');assert.equal(page.get('filter-count').textContent,'· 1 项筛选');
+  page.run("setFilterValue('source','my-app');$('lifecycle').value='forgotten';$('memory-filter').value='stale'");await page.run('loadMemories(true)');
+  await page.run("switchTab('overview')");
+  assert.equal(page.run('activeTab'),'overview');assert.equal(page.get('source').value,'*');assert.equal(page.get('lifecycle').value,'active');assert.equal(page.get('memory-filter').value,'');
+  page.run("setFilterValue('source','my-app');$('lifecycle').value='forgotten';$('memory-filter').value='stale'");
+  await page.run("switchTab('memories')");
+  body=requests.at(-1);
+  assert.equal(body.source,null);assert.equal(body.lifecycle,'active');assert.equal(body.query,'');
+  page.run("setFilterValue('source','my-app');$('lifecycle').value='forgotten';$('memory-filter').value='keyword';setFilterValue('memory-class','custom-class');setFilterValue('tier','working')");await page.run('loadMemories(true)');
+  await page.get('topic-all').onclick();
+  assert.equal(page.get('source').value,'my-app');assert.equal(page.get('lifecycle').value,'forgotten');assert.equal(page.get('memory-filter').value,'keyword');assert.equal(page.get('memory-class').value,'custom-class');assert.equal(page.get('tier').value,'working');
+  assert.equal(requests.at(-1).source,'my-app');assert.equal(requests.at(-1).lifecycle,'forgotten');assert.equal(requests.at(-1).query,'keyword');assert.equal(requests.at(-1).memory_class,'custom-class');assert.equal(requests.at(-1).tier,'working');
+  await page.run("switchTab('memories')");
+  assert.equal(page.get('source').value,'my-app');assert.equal(page.get('lifecycle').value,'forgotten');assert.equal(page.get('memory-filter').value,'keyword');assert.equal(page.get('memory-class').value,'custom-class');assert.equal(page.get('tier').value,'working');
+  assert.equal(requests.at(-1).source,'my-app');assert.equal(requests.at(-1).query,'keyword');assert.equal(requests.at(-1).memory_class,'custom-class');assert.equal(requests.at(-1).tier,'working');
+  await page.get('topic-team').onclick();assert.equal(page.get('source').value,'*');assert.equal(page.get('lifecycle').value,'active');
+  page.run("setFilterValue('project','my-project');$('memory-filter').value='team-key'");await page.run('loadMemories(true)');
+  await page.get('topic-team').onclick();
+  assert.equal(page.get('project').value,'my-project');assert.equal(page.get('memory-filter').value,'team-key');
+  assert.equal(requests.at(-1).project,'my-project');assert.equal(requests.at(-1).query,'team-key');assert.equal(requests.at(-1).memory_class,'team_memory');
+  await page.get('topic-all').onclick();
+  page.run("setFilterValue('project','my-project');$('memory-filter').value='all-key';offset=40;snapshot='old';memoryPage=1");
+  await page.get('topic-all').onclick();
+  assert.equal(page.get('project').value,'my-project');assert.equal(page.get('memory-filter').value,'all-key');
+  assert.equal(requests.at(-1).project,'my-project');assert.equal(requests.at(-1).query,'all-key');assert.equal(requests.at(-1).memory_class,null);
+  assert.equal(requests.at(-1).offset,0,'re-selecting the active topic keeps filters but returns to the first page');
+  assert.equal(requests.at(-1).snapshot,null);assert.equal(page.run('offset'),0);assert.equal(page.run('memoryPage'),0);
+}
+async function resetButtonClearsMemoryFiltersAndSearch(){
+  const requests=[];
+  const page=setup(async action=>{if(action==='search')return response({items:[],scores_comparable:false});throw Error(action);},async body=>{
+    if(body.limit===20)requests.push(body);
+    return response({items:[],count:0,snapshot:'s',sources:['my-app'],agents:[['my-agent','my-agent']],projects:['my-project'],tiers:[],memory_classes:['custom-class'],lifecycle_counts:{active:0,superseded:0,forgotten:0,archived:0}});
+  });
+  await new Promise(resolve=>setImmediate(resolve));
+  await page.run("switchTab('memories')");
+  page.run("setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');$('experience-category').value='lesson';$('lifecycle').value='forgotten';$('memory-filter').value='keyword';setFilterValue('memory-class','custom-class');setFilterValue('tier','working');setFilterValue('search-source','my-app');$('top-k').value='37'");
+  page.run("setSearchMode('semantic')");
+  await page.run("$('search-form').onsubmit({preventDefault(){}})");
+  assert.equal(page.run('hasSearched'),true);
+  assert.equal(page.get('search-count').textContent,'找到 0 条记忆');assert.match(page.get('search-explanation').textContent,/同一范围内排序/);
+  const before=requests.length;
+  await page.run("$('reset-filters').onclick()");
+  assert.equal(requests.length,before+1);
+  const body=requests.at(-1);
+  assert.equal(body.source,null);assert.equal(body.agent,null);assert.equal(body.project,null);assert.equal(body.lifecycle,'active');assert.equal(body.query,'');assert.equal(body.memory_class,null);assert.equal(body.tier,null);assert.equal(body.offset,0);assert.equal(body.snapshot,null);
+  assert.equal(page.get('source').value,'*');assert.equal(page.get('agent').value,'*');assert.equal(page.get('project').value,'*');assert.equal(page.get('experience-category').value,'*');
+  assert.equal(page.get('lifecycle').value,'active');assert.equal(page.get('memory-filter').value,'');assert.equal(page.get('memory-class').value,'*');assert.equal(page.get('tier').value,'*');
+  assert.equal(page.get('search-source').value,'*');assert.equal(page.get('top-k').value,'10');assert.equal(page.run('searchMode'),'text');assert.equal(page.run('hasSearched'),false);
+  assert.equal(page.get('search-count').textContent,'尚未开始检索');assert.equal(page.get('search-list').children.length,0);assert.match(page.get('search-explanation').textContent,/输入问题后检索/);
+  assert.equal(page.get('filter-count').textContent,'· 1 项筛选');
+}
+async function overviewJumpResetsMemoryFiltersAndSearch(){
+  const requests=[];
+  const page=setup(async action=>{throw Error(action);},async body=>{
+    if(body.limit===20)requests.push(body);
+    return response({items:[],count:0,snapshot:'s',sources:['my-app'],agents:[['my-agent','my-agent']],projects:['my-project'],tiers:[],memory_classes:['custom-class'],lifecycle_counts:{active:0,superseded:0,forgotten:0,archived:0}});
+  });
+  await new Promise(resolve=>setImmediate(resolve));
+  page.run("setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');$('experience-category').value='lesson';$('lifecycle').value='forgotten';$('memory-filter').value='keyword';setFilterValue('memory-class','custom-class');setFilterValue('tier','working');setFilterValue('search-source','my-app');$('top-k').value='37';setSearchMode('semantic');$('search-list').append('stale')");
+  assert.equal(page.run('activeTab'),'overview');assert.equal(page.run('searchMode'),'semantic');
+  await page.get('metric-forgotten').onclick();
+  const body=requests.at(-1);
+  assert.equal(body.lifecycle,'forgotten');assert.equal(body.source,null);assert.equal(body.agent,null);assert.equal(body.project,null);assert.equal(body.query,'');assert.equal(body.memory_class,null);assert.equal(body.tier,null);assert.equal(body.offset,0);assert.equal(body.snapshot,null);
+  assert.equal(page.run('activeTab'),'memories');assert.equal(page.get('lifecycle').value,'forgotten');assert.equal(page.get('source').value,'*');assert.equal(page.get('agent').value,'*');assert.equal(page.get('project').value,'*');assert.equal(page.get('experience-category').value,'*');
+  assert.equal(page.get('memory-filter').value,'');assert.equal(page.get('memory-class').value,'*');assert.equal(page.get('tier').value,'*');assert.equal(page.get('search-source').value,'*');assert.equal(page.get('top-k').value,'10');
+  assert.equal(page.run('searchMode'),'text');assert.equal(page.run('hasSearched'),false);assert.equal(page.get('search-count').textContent,'尚未开始检索');assert.equal(page.get('search-list').children.length,0);assert.match(page.get('search-explanation').textContent,/输入问题后检索/);
+  assert.equal(page.get('filter-count').textContent,'· 1 项筛选');
 }
 async function unifiedSearchKeepsScopesSeparate(){
   const calls=[];const page=setup(async(action,body)=>{if(action==='search'){calls.push(body);return response({items:[],scores_comparable:false});}throw Error(action);});
@@ -3267,7 +3371,10 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await taskMemoryKeepsSearchAvailableAtBudgetLimit();
   await filterBadgeCountsAdditionalPanelConditions();
   await unifiedSearchKeepsScopesSeparate();
-  await topicShortcutsUseExistingFilters();
+  await leftPageSwitchResetsMemoryFilters();
+  await resetButtonClearsMemoryFiltersAndSearch();
+  await overviewJumpResetsMemoryFiltersAndSearch();
+  await topicShortcutsResetFilters();
   await profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft();
   await profileHeroUsesProfileKeywordsAndAlwaysShowsHistory();
   await dreamingChangesShowOnlyActualMemoryChanges();
