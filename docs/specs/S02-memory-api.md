@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-22 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -302,13 +302,15 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 
 同一 DSH 实例存在活动的旧共享记录、多条 `connected`/`installing` 记录、断开记录仍保留安装条目，或存在多条可复用断开记录时，服务端在当前管理会话已获准读取该实例状态的前提下合并为一张冲突卡并返回 `conflict: true`、`install_ids`，状态为 `failed`，`issue` 为 `host_config_conflict`。此时 `target` 必须为 `null`，不得返回 `verify_target` 或 `import_target`；`install_ids` 只列出该实例的相关安装标识，不含令牌或其他凭据。客户端必须在 `conflict: true` 时隐藏接入、验证、断开和导入操作，提示用户先核对并清理冲突记录；不得从这些标识中自行选择一条继续操作。
 
+断开已撤销连接但清理未完成时，`issues` 返回 `cleanup_incomplete`。仅当本机服务的 DSH 冲突卡片唯一对应一条已断开且清理未完成的安装时，卡片附带 `cleanup_command`，供操作者在本机终端重试。命令包含原安装 ID 和服务目录，浏览器只展示文本。HTTP 实例及多条冲突记录不返回该字段。
+
 再次对已连接的具体 profile DSH 实例执行 `connect` 时复用原安装记录和令牌，并重新执行幂等配置验证与缺失修复；不创建第二条安装，也不轮换已有令牌。活动旧共享记录不执行修复或迁移，返回 `connect_failed:dsh:host_config_conflict`，由用户显式断开后重新接入具体 profile。托管条目被用户修改或归属不明时返回 `connect_failed:dsh:host_config_conflict` 并保留原文件。表单或 CLI 显式传入不同接入参数时不把 `connect` 当作策略修改入口，返回未应用原因并保持现有连接不变。
 
 卡片上的 `import_target` 是供任务关联和历史导入使用的来源键，不依赖接入状态；`history_importable` 表示最近扫描是否同时发现历史根与可导入类型，页面只在它为真时显示导入入口。来源键由宿主与规范化后的探测实例字段生成；WorkBuddy 项目作用域安装复用同 edition 的用户级历史来源。请求 `options` 时使用该键；预览、确认和状态查询继续使用它。来源未接入或已断开时仍可预览和导入。每次请求重新探测来源，路径或可选范围变化时返回 409，调用方重新获取选项和预览。
 
 接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。同名宿主配置已被占用或编辑时返回 `connect_failed:<host>:host_config_conflict`。
 
-本机 Codex、Hermes 的标准旧版 MCP 配置若只记录 `JIUWEN_MEMORY_INSTALL` 而没有服务目录，
+本机 Codex、DSH、Hermes 的标准旧版 MCP 配置若只记录 `JIUWEN_MEMORY_INSTALL` 而没有服务目录，
 且不满足当前安装的精确归属检查，返回 `connect_failed:<host>:legacy_host_config`，卡片的 `issue`
 同为 `legacy_host_config`。Hermes 旧版裸 `python` 启动形式也属此类。此状态表示归属不明，
 不是可自动接管的失效安装；客户端须提供备份、核对原服务归属及手动补全目录和解释器路径的指引。
@@ -317,7 +319,7 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 
 `issues` 同时可返回信息码 `kept_modified_skill`。它只出现在获准管理的用户主动对单个 Hermes 实例执行 `connect` 时：MCP 已重新配置并验证，而本工具管理的技能因内容摘要变化被保留。该码表示连接已经完成、技能内容和归属未升级，不是连接失败；调用方不得把它显示为错误。
 
-Codex 与 Hermes 的同名标准 Local MCP 配置若指向当前服务目录，且引用的旧安装目录已不存在，重新接入可将其替换为本次安装的桥接配置。仅认可生成的宿主安装 ID、标准启动参数和环境字段；保留其他服务目录、仍有安装目录及自定义配置的冲突行为。恢复不扩大断开或回滚的归属范围。恢复共享 Skill 时，仅将本次恢复确认失效的旧安装归属替换为当前安装；原有内容摘要校验、
+Codex、DSH 和 Hermes 的同名标准 Local MCP 配置若指向当前服务目录，且引用的旧安装目录已不存在，重新接入可将其替换为本次安装的桥接配置；WorkBuddy 合并写入新条目时同步清理同一配置文件中服务名与完整安装 ID 哈希匹配、指向当前 Local 服务目录且旧安装目录已不存在的标准旧条目，其余条目继续保留。仅认可生成的宿主安装 ID、标准启动参数和环境字段。DSH 按具体 profile 检查唯一同名项，插件 ID 必须与配置中的完整安装 ID 对应，开启 hook 时仅对已确认失效的本机记录移交重叠 profile 归属。其他服务目录、仍有安装目录及自定义配置继续报冲突或保持原状。恢复不扩大断开或回滚的归属范围。恢复共享 Skill 时，仅将本次确认失效的旧安装归属替换为当前安装。原有内容摘要校验、
 其他安装归属与每层失败恢复保持有效，避免断开最后一个有效安装后仍因失效归属保留 Skill。
 
 #### 任务记忆
@@ -527,6 +529,8 @@ SDK 接续模式下，共用一个 Runtime 的 Provider 使用同一个 ID，实
 异步调度器的详细关闭契约见 S03。Runtime 持有者在宿主退出前调用 `close(wait=True)`，包括
 启动或传输失败的路径。通过 `assemble()` 取得的 API 也可调用 `close()`，委托其所属 Runtime
 完成同样的收尾。
+普通装配通过上下文收集插件的关闭回调，包括延迟创建的实例。Anthropic 模型在
+Runtime 关闭时停止接受新请求，最后一个在途调用结束后回收专属事件循环线程。
 
 关闭前先校验是否会等待所属工作线程自身；校验失败不启动收尾。资源清理按步骤隔离异常：
 一个步骤失败不跳过其他安全的停止动作。无法确认看门狗、摄入或调度任务停止时，保留

@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, NamedTuple
@@ -211,6 +212,30 @@ def outbound_verify(ca_cert: str | None) -> bool | str:
     这是正常状态，不视作配置缺失。入参接受原始配置值（可能是未归一的空串）。
     """
     return (ca_cert or "").strip() or True
+
+
+def gateway_verify(config: Any, prefix: str, *, component: str) -> bool | str:
+    """限定在显式支持受控测试的网关实例。全局 SSL 参数仍只控制 CA。"""
+    skip = config.params.get("skip_tls_verify", False)
+    if not isinstance(skip, bool):
+        raise ValidationError("skip_tls_verify must be a YAML boolean")
+    tls = read_outbound_ssl(config, prefix)
+    if skip:
+        address = config.get(f"{prefix}_base_url")
+        if not isinstance(address, str) or not address.lower().startswith("https://"):
+            raise ValidationError(f"skip_tls_verify requires an explicit HTTPS {prefix}_base_url")
+        if tls.ca_cert:
+            raise ValidationError(f"skip_tls_verify conflicts with {prefix}_ssl_ca_cert")
+        warnings.warn(
+            f"{component} skip_tls_verify=true disables certificate and hostname verification. "
+            "Use only in a controlled test environment.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return False
+    if tls.verify:
+        require_ca_file(tls.ca_cert, component=component, param=prefix)
+    return outbound_verify(tls.ca_cert if tls.verify else None)
 
 
 def resolve_model_source(model_name_or_path: str, *, component: str) -> str:

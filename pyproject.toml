@@ -25,7 +25,9 @@ dependencies = [
 jiuwen-memory = "jiuwen_memory_entry.local.cli:main"
 
 [project.optional-dependencies]
+anthropic = ["anthropic>=0.120.2,<3"]
 dev = [
+    "anthropic>=0.120.2,<3",
     "pytest>=8.0,<9.0",
     "pytest-cov>=6.0,<7.0",
     "fakeredis>=2.41,<3",
@@ -111,6 +113,7 @@ agent = [
 
 [dependency-groups]
 dev = [
+    "anthropic>=0.120.2,<3",
     "pytest>=8.0,<9.0",
     "pytest-cov>=6.0,<7.0",
     "fakeredis>=2.41,<3",

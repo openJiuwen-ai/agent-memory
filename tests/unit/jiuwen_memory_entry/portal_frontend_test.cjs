@@ -159,6 +159,43 @@ function setup(handler, listHandler, {
     dispatchWindow: name => windowEvents[name]?.(), get reloads() { return reloads; }};
 }
 
+async function noticesExpireAndConfigurationRecoveryClearsErrors() {
+  const scheduled = new Map();
+  const timers = {
+    setTimeout(callback, ms) { scheduled.set(callback, ms); return callback; },
+    clearTimeout(timer) { scheduled.delete(timer); },
+  };
+  let rejectSave = true;
+  const page = setup(async action => {
+    if (action === 'save_config') return rejectSave
+      ? response({message:'temporary failure'}, false, 500) : response({applied:true});
+    return response({available:true, version:1, apply_state:'applied', fields:[field(0.2)]});
+  }, undefined, {timers});
+  page.run("notice('old error',true)");
+  const old = [...scheduled.keys()].at(-1);
+  page.run("notice('new result')");
+  assert.equal(scheduled.has(old), false, 'replacement cancels the previous expiry');
+  const latest = [...scheduled.keys()].at(-1);
+  assert.equal(scheduled.get(latest), 10000, 'feedback expires after ten seconds');
+  latest();
+  assert.equal(page.get('notice').textContent, '', 'expiry clears the feedback');
+  page.run("notice('save failed',true)");
+  await page.run("loadSettings('saved',{refreshInstances:false})");
+  assert.equal(page.get('notice').textContent, '', 'successful recovery clears stale errors');
+  assert.equal(scheduled.size, 0, 'clearing feedback cancels its expiry');
+  page.run("drafts.set('llm.default.params.llm_temperature','0.5'); $('preview').onclick()");
+  await page.get('save').onclick();
+  assert.match(page.get('notice').textContent, /保存失败/, 'failed saves show feedback');
+  rejectSave = false;
+  page.get('preview').onclick();
+  await page.get('save').onclick();
+  assert.equal(page.get('notice').textContent, '', 'successful save removes the previous error');
+  assert.match(page.get('diff').textContent, /已保存并应用/, 'success remains visible in the preview');
+  page.run("notice('another error',true)");
+  [...scheduled.keys()].at(-1)();
+  assert.equal(page.get('notice').textContent, '', 'error feedback also expires');
+}
+
 async function memoryPagesFollowVisibleEdgesDuringImports() {
   const calls = [];
   const scope = {org:'o',space:'s',user:'u',agent:'agent',session:'chat'};
@@ -2075,6 +2112,7 @@ async function agentConnectionsUseConsentAndInstanceTargets() {
   await page.run('loadAgents()');
   assert.match(page.get('agent-message').textContent, /timed out/);
   assert.match(page.get('agent-message').textContent, /same name/);
+  assert.match(page.get('agent-message').textContent, /disconnect.*original service/i);
   state.issues = ['kept_modified_skill'];
   await page.run('loadAgents()');
   assert.equal(page.get('agent-message').textContent, 'Connected to Hermes; your modified skill was preserved.');
@@ -2122,6 +2160,14 @@ async function conflictingDshCardShowsNoActions() {
   assert.equal(card.children.some(child => child.tag === 'button'), false);
   assert.equal(card.children.some(child => child.className === 'agent-actions'), false);
   assert.equal(card.children[1].className, 'agent-issue');
+  client.install_ids = ['dsh-one'];
+  client.cleanup_command = "jiuwen-memory disconnect dsh-one --home '/local/service home'";
+  await page.run("loadAgents()");
+  const retryCard = page.get('agent-cards').children[0];
+  assert.equal(retryCard.children[2].className, 'agent-note');
+  assert.equal(retryCard.children[3].className, 'agent-cleanup-command');
+  assert.equal(retryCard.children[3].textContent, client.cleanup_command);
+  assert.equal(retryCard.children.some(child => child.className === 'agent-actions'), false);
 }
 
 async function disconnectedDshWebImportsSharedHistory() {
@@ -3222,6 +3268,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await exportAuthorizationFailure();
   await selectionClearsOnRefresh();
   await inFlightDraft();
+  await noticesExpireAndConfigurationRecoveryClearsErrors();
   await stalePreview();
   await settingsSteppersUseDraftAndValidationFlow();
   await settingsRestoreOverrideFromField();
@@ -3231,5 +3278,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await expiredSessionStopsPortalActions();
   await sharedPageManagesBothInstances();
   await modalDuplicateSubmission();
+  assert.match(html, /agentCleanupIncomplete:/);
+  assert.match(html, /cleanup_incomplete:'agentCleanupIncomplete'/);
   console.log('portal frontend fixed-behavior checks passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

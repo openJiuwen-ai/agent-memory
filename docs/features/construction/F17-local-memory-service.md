@@ -4,17 +4,17 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-12-17 |
+| 日期 | 2026-12-22 |
 | 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
 | 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
 | 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 9 项。完整真机矩阵见「验证」 |
-| Refs | 待定 |
+| Refs | #502（DSH/WorkBuddy 重连清理） |
 
 ## 背景
 
 ### 重置服务目录后的客户端重连修复（2026-12-16）
 
-记忆服务重新初始化后，Codex 和 Hermes 的宿主配置可能仍引用已移除的旧安装 ID。
+记忆服务重新初始化后，Codex、DSH 和 Hermes 的宿主配置可能仍引用已移除的旧安装 ID。
 原合并逻辑仅接受当前安装生成的精确配置，因此将本产品遗留的标准 MCP 配置判为同名冲突，
 即使重新扫描和重试也无法恢复。旧解释器还可能来自已经替换的桌面包或临时虚拟环境。
 
@@ -28,11 +28,26 @@ MCP 层将旧安装 ID 存为恢复元数据，供后续重试继承。Codex 开
 共享 Skill 的归属清单也沿用该恢复元数据，在内容摘要核验和文件锁内移除这一失效旧 ID 并登记
 当前安装。其他安装归属继续保留，合并或验证失败仍按原有快照恢复清单。仅增加新 ID 会使已移除
 安装永久占用 Skill，导致最后一个有效安装断开后无法卸载；因此不采用只追加归属的恢复方式。
-本次按用户要求只修改代码和阅读差异，未执行测试或修改本机接入配置，验收由用户后续进行。
+
+DSH 的插件 ID 仅包含安装 ID 的前八个字符。两个安装可能使用相同的插件 ID，因此重连还要
+核对启动环境中的完整安装 ID 和服务目录。恢复只替换当前 profile 中确认失效的那一项。
+开启 hook 时，只从已失效的本机 `local` 托管记录接管重叠的 profile 并继承其 `added_profiles`。
+若并发写入导致整文件快照无法恢复，验证失败时只回退本次变更的归属，保留其他安装已接管的
+profile。回滚仅卸载本次新增的插件，卸载失败的 profile 由当前安装保留以便重试。
+关闭 hook 重连时清理对应 profile 已确认失效的旧托管插件及归属，卸载失败时返回未完成以便重试。
+桌面版与 Web UI 共用 Skill，断开其中一端时仍须保留另一端的有效归属。
+禁用 hook 和断开都按安装记录中的配置根清理。断开时若 DSH Hook 或 MCP 加锁失败，
+保留该层的清理记录供重试，继续清理其余层并记录已断开状态。
+重装后 Skill 及其清单均已消失时视为已清理。DSH 插件归属记录缺失时只查询原 profile，
+确认本次安装添加的插件已不存在后解除占用。查询失败或插件仍在时保留清理记录，避免误卸载。
+本机 Portal 对唯一的待清理安装显示 CLI 重试命令，保留冲突卡片的操作限制。
+WorkBuddy 的服务名按安装 ID 哈希隔离，同哈希冲突仍保留归属校验；重连写入时同步清理同一配置文件中
+服务名与完整安装 ID 哈希一致、指向当前 Local 服务目录且旧安装目录已不存在的标准旧条目，
+并移交 Skill 清单归属，其余服务目录、仍存在的旧安装或自定义条目保持原状。
 
 #### 未记录服务目录的旧版配置迁移
 
-历史写入代码确认旧版 Codex 的 `env` 只有 `JIUWEN_MEMORY_INSTALL`；Hermes 也只写该字段，
+历史写入代码确认旧版 Codex 和 DSH 的 `env` 只有 `JIUWEN_MEMORY_INSTALL`。Hermes 也只写该字段，
 解释器未指定时还会使用裸 `python`。因此上述自动恢复不能代表所有旧版重装都可直接重连。
 这些配置未记录原服务目录，缺少旧安装目录只说明当前服务内没有该 ID，不能证明它不属于另一服务。
 
@@ -47,14 +62,15 @@ Portal 提供中英文迁移提示。归属不明时保留所有宿主文件，�
 
 迁移步骤：
 
-1. 备份 Codex 的 `config.toml`、`hooks.json` 及技能归属清单，或 Hermes 的对应 profile 配置和技能归属清单，记录旧 MCP 条目的安装 ID。
+1. 备份宿主配置和技能归属清单，记录旧 MCP 条目的完整安装 ID。Codex 配置包括 `config.toml` 和 `hooks.json`，DSH 备份对应 profile 下的 `cordis.patch.yml`，Hermes 备份对应 profile 的配置。
 2. 根据原服务安装记录、服务目录备份和原启动环境确认该 ID 的实际归属。若另一服务仍在使用它，应在原服务中正常断开；无法确认时保留配置，不将当前目录强行标记为原目录。
 3. 仅在确认旧连接已废弃、实际属于当前 Local 服务目录，且原 `installs/<旧 ID>` 已被移除时，在同一 MCP 条目的 `env` 中补充 `JIUWEN_MEMORY_HOME`，值为该服务目录的绝对路径。将 `command` 指向已安装 JiuwenMemory 的 Python 或受支持桌面后端的绝对路径；保留原安装 ID 与标准桥接参数。不要删除安装目录来满足恢复条件。
 4. 重新接入。正常恢复仍核验目录、启动形态及旧安装是否存在；成功后将 MCP 更新为当前安装，并仅清理该旧 ID 的标准 hook 和 Skill 归属。其他服务或有效安装继续受保护。
 
 回归用例已补充带目录恢复、无目录明确提示、Hermes 裸 `python` 及用户核实后补全配置的迁移、
 其他目录/有效旧安装/HTTP/自定义配置拒绝覆盖，以及 hook 和 Skill 的定向归属清理。
-新增安装层用例核对专门错误码进入记录和 Portal 卡片。本轮未执行这些测试，也未改动本机客户端配置。
+安装层用例核对专门错误码进入记录和 Portal 卡片。DSH 另外覆盖旧版平铺条目、插件 ID 前缀相同、
+重连后断开和用户插件保留。
 
 ### 现状与痛点
 
@@ -1264,7 +1280,7 @@ D15 当前实现与设计核对结果：
 
 DSH 接入按配置根和具体 profile（`desktop`/`web`）归属。CLI `connect dsh` 省略 `--profile` 或传 `default` 时枚举当前可接入 profile，逐个走与 Portal 单卡相同的安装流程；不再创建覆盖多个 profile 的共享 `default` 记录。已有单个具体 profile 的有效接入时，显式重跑继续复用原安装 ID 和令牌执行幂等配置验证与缺失修复，不跳过 `merge + verify`；显式参数变化不应用，用户修改或归属不明的条目报冲突而不覆盖。旧共享 `default` 记录不再作为具体 profile 的有效归属或修复目标：仍处于 connected/installing 且占用 profile 时报告冲突，由用户显式断开旧 ID 后再分别接入；entries 为空的 clean disconnected 记录只保留为惰性历史，不参与占用、重连或 ID 复用，也不自动删除或改写。已有扫描授权中的 DSH 实例键按同一规范化规则比较和更新，不批量改写历史安装记录和探测快照。CLI 前台扫描列出已接入、已断开、残留和冲突状态，后台扫描跳过冲突且不将其累计为自动安装失败。Portal 对同一规范化实例只生成一张卡片；重叠占用、未清理条目或多条断开历史不给单卡接入、断开或导入目标，仅显示涉及安装 ID 供核对。
 
-MCP 写入沿用 DSH 根目录文件锁，在锁内读取补丁并检查 flat、`insert` 两种形态的同名 `jiuwen-memory` 项。只允许空位或可确认属于本次安装的单条项；其他安装、归属不明或重复项在修改文件前报宿主配置冲突。跨服务争用中的失败方可以按既有安装流程留下未完成记录，但不得形成第二条已连接安装。工具只保证共用该锁路径的写入器，不覆盖旧版本并行写入和外部编辑器。
+MCP 写入沿用 DSH 根目录文件锁，在锁内读取补丁并检查平铺和 `insert` 两种形态的同名 `jiuwen-memory` 项。允许空位、本次安装的唯一标准项或同一服务目录中已移除安装的唯一标准项。指向其他补丁目标的插入、重复项和归属不明的配置都在写入前报冲突。跨服务争用中的失败方可以按既有安装流程留下未完成记录，但不得形成第二条已连接安装。工具只保证共用该锁路径的写入器，不覆盖旧版本并行写入和外部编辑器。
 
 - 安装后询问：交互终端执行 `init`，完成后出现扫描授权询问，默认"是"；非交互环境执行 `init` 不扫描，只输出提示命令。
 - 扫描保持客户端配置原状。首次启动前的回归覆盖升级、缺少版本号、安装项标识变更和不同 Windows 注册表视图。安装程序已移除或 WorkBuddy 清单指向其他版别时，该安装不能作为对应桌面客户端的识别依据。

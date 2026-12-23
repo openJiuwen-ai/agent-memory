@@ -92,6 +92,7 @@
 | target | 类 | 后端 | 必填参数 | 可选参数（默认） | 隔离 | 关键语义 |
 |---|---|---|---|---|---|---|
 | `memory` | `InMemoryFulltextStore` | 进程内词重叠计分 | — | 依赖 `tokenizer`（`dep`，缺省 `whitespace`） | scope 折五段命名空间键 | 分词复用注入的 `Tokenizer`（与构建侧同实例=同词表）；`score`=命中词数/文档词数模拟 BM25；降序 top-k |
+| `mysql` / `mariadb` | `MySQLFulltextStore` | InnoDB FULLTEXT（PyMySQL） | `dsn` | `table`（`agent_memory_fulltext`）、`min_token_size`（3）、`candidate_limit`（1000） | 点操作精确匹配五维 Scope，检索按有效维度过滤 | 预分词后按数据库相关度截断候选，再按词重叠比例重排，详见 [F15](F15-mysql-fulltext-backend.md) |
 | `elasticsearch` | `ElasticsearchFulltextStore` | Elasticsearch（`elasticsearch-py` 8.x，配置工厂装配期预加载依赖，客户端惰性连接） | `hosts` | `index`(`agent_memory_fulltext`)/`username`+`password` 或 `api_key`/`text_field`(`text`)/`refresh`(`false`) | scope 落文档 `scope.{dim}` 嵌套 keyword，`term` 过滤非空维 | 首次连接 `_ensure_index`：`metadata.*` 字符串**动态映射为 keyword**（精确等值/集合/包含；text 分析器会拆词小写化导致匹配不上），数值/布尔动态推断支持 range；`insert`=bulk `create`（409→`ConflictError`），`update` 先 `mget(..., source=False)` 查缺→`NotFoundError` 再 bulk `index`，`delete`=bulk `delete` 按物理 `_id` 精确删（实时可见，scope 隔离由 `_doc_id` 编码保证；完整物理 ID 超 512 字节时改用 `v2/h:<sha256>`，逻辑 ID 从 `_source.logical_id` 取）；`refresh: wait_for` 让写入对随后 search 立即可见；`search` 与 `recall` 共用索引实际 analyzer 分词、停用词过滤及 OR term + scope/filters 查询并按需裁剪 `_source`（`search` 仅拉 `logical_id`，`recall` 仅在请求 `metadata` 时加拉 `metadata` 并拍平嵌套命名空间，不回传正文），`score`=BM25 `_score` |
 
 #### openGauss BM25 全文后端（2026-11-19）
@@ -165,6 +166,6 @@
 
 - **`milvus_graph` 融合不支持 text/BM25 通道**：`FusionQuery.text` / `vector_weight` 仅 `InMemoryFusionStore` 实现，Milvus 融合形态聚焦「向量→图」，文本只随记录存储供 get 回读。
 - **`milvus_graph` update 不移除旧链边**：`update` 走 upsert 追加新边，移除旧链需 `delete + insert`。
-- **`InMemoryFulltextStore` 计分非真 BM25**：词重叠比值近似，仅用于离线/测试；持久全文可选 ES 或满足上述门禁的 openGauss BM25。
+- **`InMemoryFulltextStore` 计分非真 BM25**：词重叠比值近似，仅用于离线/测试；持久全文可选 ES、MySQL / MariaDB 或满足上述门禁的 openGauss BM25。
 - **openGauss BM25 显式回滚**：主线构建在写入事务显式ROLLBACK后索引需REINDEX；适配器不自动REINDEX、不吞错，恢复需人工重建索引，生产须使用含修复的数据库版本。
 - **`nano_graphrag` 单边模型**：同一对端点至多一条边，多重关系无法并存（再插按冲突处理）。

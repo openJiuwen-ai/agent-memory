@@ -157,7 +157,7 @@ def import_sources(
 
 def client_cards(
     snapshot: dict, installs: list[Installation], grant: ScanGrant | None = None, *,
-    scan_current: bool = True,
+    scan_current: bool = True, local_home: MemoryHome | None = None,
 ) -> list[dict]:
     """Combine discovery data and installations into the Portal client list."""
     grant = grant or ScanGrant()
@@ -169,11 +169,14 @@ def client_cards(
     scannable = {host for host, _variant_name in groups}
     importable_keys: set[str] = set()
     disconnected = []
+    pending_cleanup = set()
     installed = []
     failed = []
     for installation in installs:
         if installation.state == STATE_DISCONNECTED:
             disconnected.extend(covered_instances(installation))
+            if any(e.get("cleanup_status") == "incomplete" for e in installation.entries):
+                pending_cleanup.add(installation.install_id)
         elif installation.state == STATE_CONNECTED:
             for ref in covered_instances(installation):
                 if ref.config_root:
@@ -315,6 +318,10 @@ def client_cards(
                 conflict=True, issue="host_config_conflict",
                 install_ids=list(status.install_ids),
             )
+            if local_home and status.install_id in pending_cleanup:
+                from jiuwen_memory_entry.local.cli import disconnect_command
+
+                item["cleanup_command"] = disconnect_command(local_home, status.install_id)
         elif status.state == "connected":
             current = next(inst for inst in installs if inst.install_id == status.install_id)
             item = installed_card(current, variant, found)
