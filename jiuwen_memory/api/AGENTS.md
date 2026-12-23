@@ -379,6 +379,8 @@ query_ops 消费 retrieval_pipeline 扩展键并写入 RetrievalQuery.pipeline�
 Trace 装配为每个 API、Scheduler 与摄入执行器绑定独立策略及具名插件，Access 通过
 begin_api_trace 选择本实例策略。成功装配才更新进程内 begin_trace 的 legacy 默认值。
 trace 文件插件与其他 runtime 资源共同在后台屏障后释放，装配失败关闭新建 sink。
+普通 Runtime 通过 `AssemblyContext.register_close` 接收插件关闭回调，覆盖延迟创建的模型。
+托管快照仍由配置源释放，装配根不依赖具体模型实现。
 
 经验按作者清除在回调运行时发现同组织的经验效用空间，不依赖预先配置空间清单；周期整理仍由任务注册范围和逐桶鉴权约束。
 

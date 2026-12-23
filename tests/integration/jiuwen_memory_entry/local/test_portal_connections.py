@@ -2263,6 +2263,8 @@ def test_operator_connects_dsh_web_added_after_default_cli_install(service, tmp_
     assert (desktop / "cordis.patch.yml").read_bytes() == desktop_patch
 
 
+# Three real bridge handshakes and resident shutdown share the per-test timeout.
+@pytest.mark.timeout(120)
 def test_dsh_portal_profiles_are_not_reinstalled_by_default_cli_connect(service):
     home, discovery = service
     root = Path(os.environ["JIUWEN_DSH_HOME"])
