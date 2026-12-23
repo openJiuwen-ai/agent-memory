@@ -47,6 +47,7 @@ from jiuwen_memory.storage.markdown import MarkdownProducer, MarkdownStore
 from jiuwen_memory.storage.markdown_impl import experience_blocks
 from jiuwen_memory.storage.markdown_impl._md_blocks import edited_document_text, memory_block_title
 from jiuwen_memory.storage.markdown_impl._md_path import (
+    agent_capability_document_path,
     collective_document_lineage,
     collective_document_path,
     is_collective_diary_path,
@@ -632,9 +633,16 @@ class LocalMarkdownStore(MarkdownStore):
             parent = f"memory/{project}" if project else "memory"
             return f"{parent}/VIDEO.md" if unit.source == Modality.VIDEO else f"{parent}/MEDIA.md"
         metadata = unit.system_metadata or {}
+        if metadata.get("memory_type") == "agent_capability" and not metadata.get(
+            "collective_destination"
+        ):
+            return agent_capability_document_path(unit.scope, metadata.get("capability_target"))
         destination = metadata.get("collective_destination")
         if destination in ("project", "team", "group", "agent"):
-            key = unit.scope.agent if destination == "agent" else metadata.get(destination)
+            key = (
+                metadata.get("capability_target") or unit.scope.agent
+                if destination == "agent" else metadata.get(destination)
+            )
             if not isinstance(key, str) or not key:
                 raise ValidationError("collective document requires a destination key")
             filename = "MEMORY.md"

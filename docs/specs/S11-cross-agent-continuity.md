@@ -389,6 +389,7 @@ supported_in_conditions 由已确认 `supports` 关系提升其语义 target 的
 | `source_app` | string | 本地安装写入的宿主标识；存在时覆盖 continuity 写入中的同名展示字段 |
 
 它是服务端身份映射，不是认证器，也不授予空间权限；不是 dict 时装配失败。
+可信宿主可在运行期通过已装配 Runtime 的 `space_maintenance.register_continuity_connector(connector, actor, project, source_app=...)` 注册新安装：仅在已装配接续能力时可用，要求非空连接、项目、来源及有效用户或 Agent 身份。既有连接的主体、项目覆盖、启用状态及来源必须一致，不覆盖禁用或冲突配置，也不扩大项目集合。调用方负责保存安装配置以供重启恢复；该进程内维护能力不开放给模型、浏览器或通用 HTTP 请求，不替代空间鉴权。
 `source_app` 只用于展示、分面与筛选，不参与鉴权；历史记录缺少该字段时，Portal 可按
 记录中的 `continuity_connector` 或作者安装身份做历史兼容解析，不要求当前安装登记
 仍然存在。格式匹配不是安装身份证明。个人来源搜索与列表、详情使用同一记录解析

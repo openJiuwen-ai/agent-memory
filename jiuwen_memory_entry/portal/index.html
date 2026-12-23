@@ -118,6 +118,33 @@
     .view-switch button { padding:2px 5px; }
     .view-switch svg { width:16px; height:16px; }
     .memory-list { display:grid; gap:18px; }
+    .agent-profile-dashboard { margin:0 0 24px; padding:18px; border:1px solid var(--line); border-radius:16px; background:var(--surface); }
+    .agent-profile-dashboard-head,.agent-profile-history-head { display:flex; align-items:center; justify-content:space-between; gap:16px; }
+    .agent-profile-dashboard-head h2,.agent-profile-history-head h3 { margin:0; font-size:17px; }
+    .agent-profile-dashboard-head p { margin:5px 0 0; }
+    .agent-profile-agent-label { display:flex; align-items:center; gap:8px; white-space:nowrap; min-width:0; max-width:100%; }
+    .agent-profile-agent-label select { min-width:0; max-width:100%; }
+    .agent-profile-agent-label select,.agent-profile-override input[type=number] { min-height:34px; border:1px solid var(--line); border-radius:8px; padding:5px 9px; background:var(--bg); color:var(--text); }
+    .agent-profile-score-layout { display:grid; grid-template-columns:minmax(250px, 1fr) minmax(280px, 1fr); align-items:center; gap:20px; margin-top:10px; }
+    .agent-profile-radar { display:block; width:100%; height:auto; aspect-ratio:320 / 290; min-width:0; overflow:visible; }
+    .agent-profile-radar text { stroke:none; fill:var(--muted); font-family:inherit; font-weight:400; letter-spacing:.02em; }
+    .agent-profile-dimensions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+    .agent-profile-dimension { display:grid; grid-template-columns:1fr auto; gap:3px 10px; text-align:left; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--bg); color:var(--text); }
+    .agent-profile-dimension:hover,.agent-profile-dimension[aria-pressed=true] { border-color:var(--accent); background:var(--accent-soft); }
+    .agent-profile-dimension strong { font-size:16px; font-variant-numeric:tabular-nums; }
+    .agent-profile-dimension small { grid-column:1/-1; color:var(--muted); }
+    .agent-profile-status { margin:10px 0 0; }
+    .agent-profile-history { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
+    .agent-profile-override { display:flex; align-items:center; flex-wrap:wrap; gap:9px; margin:12px 0; }
+    .agent-profile-override label { display:flex; align-items:center; gap:6px; }
+    .agent-profile-override input[type=number] { width:80px; }
+    .agent-profile-history-list { display:grid; gap:8px; }
+    .agent-profile-history-row { width:100%; display:flex; justify-content:space-between; gap:14px; text-align:left; padding:11px 12px; border:1px solid var(--line); border-radius:10px; background:var(--bg); color:var(--text); }
+    .agent-profile-history-row:hover { border-color:var(--accent); }
+    .agent-profile-history-row span:first-child { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+    .agent-profile-history-row strong { white-space:nowrap; }
+    .agent-profile-empty { padding:14px 0; color:var(--muted); }
+    @media(max-width:760px) { .agent-profile-dashboard { padding:14px; } .agent-profile-dashboard-head { align-items:flex-start; flex-direction:column; } .agent-profile-score-layout { grid-template-columns:minmax(0,1fr); gap:4px; } }
     .memory-list.grid-view { grid-template-columns:repeat(2,minmax(0,1fr)); }
     .memory-row { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px 14px; padding:16px; border:1px solid #eaeaea; border-radius:10px; min-width:0; }
     .memory-row.selectable { grid-template-columns:auto minmax(0,1fr) auto; }
@@ -710,8 +737,30 @@ ul.portrait-object-list li::before {
     <button id="topic-profile" type="button" aria-pressed="false" data-i18n="userProfile">用户画像</button>
     <button id="topic-knowledge" type="button" aria-pressed="false" data-i18n="projectKnowledge">项目知识</button>
     <button id="topic-experience" type="button" aria-pressed="false" data-i18n="experienceMemory">经验记忆</button>
+    <button id="topic-agent-profile" type="button" hidden aria-pressed="false" data-i18n="agentProfile">Agent画像</button>
     <button id="topic-video" type="button" aria-pressed="false" data-i18n="videoMemory">视频记忆</button>
   </div>
+  <section id="agent-profile-dashboard" class="agent-profile-dashboard" hidden aria-label="Agent capability scores">
+    <div class="agent-profile-dashboard-head">
+      <div><h2 data-i18n="agentProfileScores">Agent capability scores</h2><p class="muted small" data-i18n="agentProfileScoresHint">Scores average reviewed task ratings. Select a dimension to inspect its evidence.</p></div>
+      <label class="agent-profile-agent-label"><span data-i18n="agentProfileAgent">Agent</span><select id="agent-profile-agent"></select></label>
+    </div>
+    <div class="agent-profile-score-layout">
+      <svg id="agent-profile-radar" class="agent-profile-radar" viewBox="0 0 320 290" role="img" aria-label="Agent capability radar chart"></svg>
+      <div id="agent-profile-dimensions" class="agent-profile-dimensions"></div>
+    </div>
+    <p id="agent-profile-status" class="muted small" role="status"></p>
+    <section id="agent-profile-history" class="agent-profile-history" hidden>
+      <div class="agent-profile-history-head"><h3 id="agent-profile-history-title"></h3><span id="agent-profile-history-score" class="muted small"></span></div>
+      <div class="agent-profile-override">
+        <label><input id="agent-profile-manual" type="checkbox"><span data-i18n="agentProfileManual">Use my score</span></label>
+        <input id="agent-profile-manual-score" type="number" min="1" max="5" step="0.1" aria-label="Manual capability score" disabled>
+        <button id="agent-profile-save-score" class="quiet small" type="button" disabled data-i18n="agentProfileSave">Save</button>
+        <span id="agent-profile-override-status" class="muted small" role="status"></span>
+      </div>
+      <div id="agent-profile-history-list" class="agent-profile-history-list"></div>
+    </section>
+  </section>
   <form id="search-form">
     <div class="memory-search-row">
       <div id="search-modes" class="segmented" role="group" aria-label="查找方式" data-i18n-label="searchMethod">
@@ -1001,6 +1050,14 @@ const messages = {
   experienceTip: ["操作建议", "Suggested action"],
   experienceCount: [(first,last,total)=>`第 ${first}–${last} 条，共 ${total} 条`, (first,last,total)=>`${first}–${last} of ${total}`],
   experienceMemory: ["经验记忆", "Experience Memory"],
+  agentProfile: ["Agent画像", "Agent Profile"],
+  agentProfileTarget: ["目标 Agent", "Target Agent"],
+  agentProfileProvider: ["执行来源", "Provider"],
+  agentProfileTaskType: ["任务类型", "Task type"],
+  agentProfileOutcome: ["执行结果", "Outcome"],
+  agentProfileAccepted: [value => `验收：${value}`, value => `Accepted: ${value}`],
+  agentProfileAcceptedValue: ["通过", "Yes"],
+  agentProfileNotAcceptedValue: ["未通过", "No"],
   videoMemory: ["视频记忆", "Video Memory"],
   videoDescription: ["查看与管理视频记忆，支持悬停预览、片段图文浏览与标签编辑。", "View and manage video memories with hover previews, clip storyboards, and tag editing."],
   configuration: ["配置", "Configuration"],
@@ -1472,6 +1529,7 @@ const messages = {
   profileDescription: ["关于用户的身份、偏好、习惯等稳定信息。", "Lasting information about the user, such as identity, preferences, and habits."],
   knowledgeDescription: ["查看长期记忆和群体项目记忆中的语义知识。", "Browse semantic knowledge from long-term and collective project memories."],
   experienceDescription: ["查看从执行和反馈中沉淀的可复用经验。", "Browse reusable lessons distilled from execution and feedback."],
+  agentProfileDescription: ["查看 AutoSwarm 记录的 Agent 能力样本。", "Browse Agent capability samples recorded by AutoSwarm."],
   filteredMemoryHint: ["按当前分类与层级筛选全部来源的记忆。", "Memories from all sources matching the selected class and tier."],
   selectedCount: [n => `已选 ${n} 条`, n => `${n} selected`],
   noSearchMatches: ["没有找到相关记忆", "No relevant memories found"],
@@ -1633,8 +1691,33 @@ const messages = {
   settingsSaveError: [error => `保存失败，草稿已保留：${error}`, error => `Could not save settings. Your draft was kept. ${error}`],
   latestSettingsApplied: ["已应用最新保存配置。", "The latest saved settings are now active."],
   settingsRetryFailed: ["应用失败，当前仍使用旧配置。", "Could not apply settings. The previous settings are still active."],
+  agentProfileScores: ["Agent 能力评分", "Agent Capability Scores"],
+  agentProfileScoresHint: ["按已验收任务评分取平均值。选择一个维度查看依据。", "Scores average reviewed task ratings. Select a dimension to inspect its evidence."],
+  agentProfileAgent: ["Agent", "Agent"],
+  agentProfileManual: ["使用我的评分", "Use my score"],
+  agentProfileNoAgent: ["暂无 Agent 能力样本", "No Agent capability samples yet"],
+  agentProfileNoSamples: ["暂无样本", "No samples"],
+  agentProfileSampleCount: [n => `${n} 条样本`, n => `${n} ${n === 1 ? 'sample' : 'samples'}`],
+  agentProfileAuto: ["系统评分", "System score"],
+  agentProfileManualLabel: ["用户评分", "User score"],
+  agentProfileSave: ["保存评分", "Save score"],
+  agentProfileSaved: ["用户评分已保存", "User score saved"],
+  agentProfileSaveFailed: ["无法保存用户评分", "Could not save user score"],
+  agentProfileHistory: ["历史验收样本", "Reviewed task history"],
+  agentProfileUnscored: ["旧样本尚无评分", "Older sample has no score"],
+  agentProfileAccepted: ["已接受", "Accepted"],
+  agentProfileRejected: ["未接受", "Not accepted"],
+  agentProfileLoadFailed: ["无法加载 Agent 画像", "Could not load Agent profiles"],
+  axisDevelopment: ["开发", "Development"],
+  axisTesting: ["测试", "Testing"],
+  axisData: ["数据", "Data"],
+  axisResearch: ["调研", "Research"],
+  axisOffice: ["办公", "Office"],
+  axisMultimodal: ["多模态", "Multimodal"],
 };
 const $ = id => document.getElementById(id);
+const hideTeamMemory = new URLSearchParams(location.search).get('hide_team_memory') === '1';
+if (hideTeamMemory) $('topic-team').hidden = true;
 const languageStorageKey = 'agent-memory.portal.language';
 const localizedText = new WeakMap();
 
@@ -1744,6 +1827,12 @@ const modelTestStates=new Map(),modelTestSequences=new Map();
 const instanceDrafts=new Map();
 let videoModelSettingsAvailable=false;
 let memoryRequest=0,detailRequest={memories:0,search:0},rows={memories:[],search:[]};
+const agentProfileDimensions=[
+  ['development','axisDevelopment'],['testing','axisTesting'],['data','axisData'],
+  ['research','axisResearch'],['office','axisOffice'],['multimodal','axisMultimodal'],
+];
+let agentProfileSamples=[],agentProfileOverrides={},agentProfileRequest=0;
+let selectedAgentProfileAgent='',selectedAgentProfileDimension='development',agentProfileManualAvailable=false;
 let memoryActionRequest=0;
 let filterTimer,searchRequest=0,hasSearched=false,activeTab='overview',editorItem=null,editorPreview=false,mutationBusy=false;
 let memoryView='memories',searchMode='text';
@@ -1764,6 +1853,7 @@ const topicPresets={
   profile:{memoryClass:'user_profile',tier:'*',description:msg('profileDescription')},
   knowledge:{memoryClass:'*',memoryClasses:['long_term_memory','project_memory'],tier:'semantic',description:msg('knowledgeDescription')},
   experience:{memoryClass:'*',memoryType:'experience',tier:'*',description:msg('experienceDescription')},
+  'agent-profile':{memoryClass:'*',memoryType:'agent_capability',tier:'*',description:msg('agentProfileDescription')},
   video:{memoryClass:'*',tier:'*',description:msg('videoDescription')},
 };
 const classLabels=new Map([
@@ -1782,6 +1872,7 @@ const contentLabels=new Map([
 ]);
 const directoryDestinations={projects:'project',teams:'team',groups:'group',agents:'agent'};
 let experienceBound=false;
+let agentProfileEnabled=false;
 let portalSession, sessionExpired=false;
 const sessionExpiredMessage=msg('sessionExpired');
 function expireSession(){
@@ -1813,6 +1904,8 @@ const browserReady=(async()=>{
     session=history.state?.portalPageSession;
   }
   experienceBound=session?.experience_bound===true;
+  agentProfileEnabled=session?.agent_profile_enabled===true && !!session.session_token;
+  $('topic-agent-profile').hidden=!agentProfileEnabled;
   portalSession=session?.session_token;
   sharedPortal=session?.shared===true;
   if(sharedPortal){
@@ -1857,7 +1950,8 @@ function memoryViewOf(unit){
   const dimension=destination==='agent'?(metadata.agent_label||scope.agent)
     :destinationLabels.has(destination)&&destination!=='user_profile'?metadata[destination]||documentPath?.[2]:'';
   return {
-    experience:metadata.memory_type==='experience',
+    experience:metadata.memory_type==='experience',agentCapability:metadata.memory_type==='agent_capability',
+    agentCapabilityMeta:unit.user_metadata||{},targetAgent:metadata.capability_target||metadata.target_agent_id||'',
     ref:recordKey(scope,unit.id),content:unit.segments.map(segment=>segment.content).join('\n'),
     source:metadata.source_app||'',agent_label:metadata.agent_label||'',agent:scope.agent,
     project,session:scope.session,tier:unit.tier,lifecycle:unit.lifecycle,tags:unit.tags,
@@ -1931,7 +2025,7 @@ async function openDreamingRecord(value, kind, follow=false) {
   }
 }
 const dateFormats=Object.fromEntries(['zh-CN','en'].map(locale=>[
-  locale,new Intl.DateTimeFormat(locale,{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}),
+  locale,new Intl.DateTimeFormat(locale,{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}),
 ]));
 function timeLabel(value){
   const date=value?new Date(value):null;
@@ -2101,7 +2195,7 @@ function resetMemoryFilters(){
   setText($('search-explanation'),msg('searchExplanation'));
   window.dispatchEvent(new CustomEvent('portal-memory-reset'));
 }
-const memoryTopics={memories:'all',team:'team',profile:'profile',knowledge:'knowledge',experience:'experience',video:'video'};
+const memoryTopics={memories:'all',team:'team',profile:'profile',knowledge:'knowledge',experience:'experience',agent_profile:'agent-profile',video:'video'};
 function isMemoryView(name){return Object.hasOwn(memoryTopics,name);}
 function renderNavigation(name){
   activeTab=name;
@@ -2123,6 +2217,7 @@ function renderNavigation(name){
 }
 function syncTopicShortcut(){
   const fixed=memoryView!=='memories',preset=topicPresets[memoryTopics[memoryView]];
+  $('agent-profile-dashboard').hidden=memoryView!=='agent_profile';
   if(fixed){setFilterValue('memory-class',preset.memoryClass,classLabels.get(preset.memoryClass));setFilterValue('tier',preset.tier,tierLabels.get(preset.tier));}
   for(const [id,wrapper]of [['tier','tier-filter'],['memory-class','class-filter']]){$(id).disabled=fixed;$(wrapper).hidden=fixed;}
   const filtered=$('memory-class').value!=='*'||$('tier').value!=='*';
@@ -2206,6 +2301,14 @@ function cards(target,items){
     if(item.project)meta.append(node('span',msg('memoryMetadata',msg('project'),item.project)));
     if(item.tier)meta.append(node('span',msg('tierBadge',tierLabels.get(item.tier)||item.tier)));
     if(item.memory_class)meta.append(node('span',msg('classBadge',classLabels.get(item.memory_class)||item.memory_class)));
+    if(item.agentCapability){
+      const sample=item.agentCapabilityMeta||{};
+      meta.append(node('span',msg('memoryMetadata',msg('agentProfileTarget'),profileAgentName(item.targetAgent||sample.agent_id||msg('unspecified'),sample))));
+      if(sample.provider)meta.append(node('span',msg('memoryMetadata',msg('agentProfileProvider'),sample.provider)));
+      if(sample.task_type)meta.append(node('span',msg('memoryMetadata',msg('agentProfileTaskType'),sample.task_type)));
+      if(sample.outcome)meta.append(node('span',msg('memoryMetadata',msg('agentProfileOutcome'),sample.outcome)));
+      if(typeof sample.accepted==='boolean')meta.append(node('span',msg('agentProfileAccepted',msg(sample.accepted?'agentProfileAcceptedValue':'agentProfileNotAcceptedValue'))));
+    }
     if(item.experience){
       const counts=node('span',undefined,'experience-reactions');
       for(const [key,label] of Object.entries(feedbackLabels)){
@@ -2251,9 +2354,18 @@ function renderDetail(item,kind){
     node('hr',undefined,'detail-divider'),node('h3',msg('sourceAndRecord')));
   const actions=node('div',undefined,'row');
   actions.append(button(msg('copyContent'),async()=>{try{await navigator.clipboard.writeText(item.content||'');notice(msg('copiedMemory'));}catch(e){notice(msg('copyMemoryFailed'),true);}},'quiet small'));
-  if(item.lifecycle==='active'&&!item.experience)actions.append(button(msg('forgetRecord'),()=>openForget(item),'pill-button'),button(msg('correctRecord'),()=>openCorrection(item),'emphasis pill-button'));
+  if(item.lifecycle==='active'&&!item.experience&&!item.agentCapability)actions.append(button(msg('forgetRecord'),()=>openForget(item),'pill-button'),button(msg('correctRecord'),()=>openCorrection(item),'emphasis pill-button'));
   const meta=node('dl',undefined,'detail-source');addPair(meta,msg('app'),item.source||msg('sourceUnknown'));addPair(meta,'Agent',item.agent_label||item.agent||msg('noAgent'));
   if(item.agent)addPair(meta,'Agent ID',item.agent);
+  if(item.agentCapability){
+    const sample=item.agentCapabilityMeta||{};
+    const target=item.targetAgent||sample.agent_id||'';
+    addPair(meta,msg('agentProfileTarget'),target?`${profileAgentName(target,sample)} · ${target}`:msg('unspecified'));
+    addPair(meta,msg('agentProfileProvider'),sample.provider||msg('unspecified'));
+    addPair(meta,msg('agentProfileTaskType'),sample.task_type||msg('unspecified'));
+    addPair(meta,msg('agentProfileOutcome'),sample.outcome||msg('unspecified'));
+    addPair(meta,msg('agentProfileAccepted',typeof sample.accepted==='boolean'?msg(sample.accepted?'agentProfileAcceptedValue':'agentProfileNotAcceptedValue'):msg('unspecified')));
+  }
   addPair(meta,msg('project'),item.project||msg('projectUnspecified'));
   if(item.destination)addPair(meta,msg('shareStatus'),msg(item.shareable?'memoryShared':'memoryUnshared'));
   addPair(meta,msg('session'),item.session||msg('notLinked'));addPair(meta,msg('recordedAt'),timeLabel(item.created_at));addPair(meta,msg('sourceReference'),item.source_ref||msg('notProvided'));
@@ -2306,6 +2418,7 @@ function memoryPageRequest(direction){
   const edge=direction==='after'?rows.memories.at(-1):rows.memories[0];
   const {scope,unit_id}=JSON.parse(edge.ref);
   const key=[scope.org,scope.space,scope.user,scope.agent,scope.session,unit_id];
+  if(edge.created_at)key.push(String(edge.created_at));
   return {offset:0,page_anchor:{[direction]:key}};
 }
 async function loadMemories(reset=false,direction=null){
@@ -2362,6 +2475,7 @@ async function loadMemories(reset=false,direction=null){
     const activeFilters=filterIds.filter(id=>selectionValue(id)!==null).length+($('lifecycle').value!=='*'?1:0);
     setText($('filter-count'),activeFilters?msg('filterCount',activeFilters):'');
     syncTopicShortcut();updateSelection();
+    if(memoryView==='agent_profile')void loadAgentProfileDashboard();
     if(direction&&isMemoryView(activeTab)&&searchMode==='text'){
       $('memory-toolbar').focus({preventScroll:true});
       $('memory-toolbar').scrollIntoView?.({block:'start'});
@@ -2378,6 +2492,111 @@ async function loadMemories(reset=false,direction=null){
     return false;
   }
   finally{if(sequence===memoryRequest){memoryLoading=false;$('memory-list').inert=false;$('memory-list').setAttribute('aria-busy','false');updateSelection();}}
+}
+function profileDimensionOf(sample){
+  if(agentProfileDimensions.some(([key])=>key===sample.dimension))return sample.dimension;
+  return ({coding:'development',code_review:'testing',testing:'testing',drawing:'multimodal',
+    document_summary:'office',research:'research'})[sample.task_type]||'';
+}
+function profileAgentName(agent,sample={}){
+  const provider=String(sample.provider||'').trim();
+  const key=provider.toLowerCase().replace(/[\s_-]+/g,'');
+  return ({claudecode:'Claude Code',claude:'Claude Code',jiuwen:'JiuwenSwarm',jiuwenswarm:'JiuwenSwarm',
+    workswarm:'JiuwenSwarm',kimi:'Kimi Code',kimicode:'Kimi Code',codex:'Codex',
+    opencode:'OpenCode',cursor:'Cursor',copilot:'GitHub Copilot',githubcopilot:'GitHub Copilot',
+    codebuddy:'CodeBuddy',hermes:'Hermes',nanobot:'Nanobot',muse:'Muse',dsh:'DSH',grok:'Grok'})[key]||provider||agent;
+}
+function latestProfileSamples(){
+  const latest=new Map();
+  for(const item of agentProfileSamples){
+    const meta=item.agentCapabilityMeta||{},key=meta.task_id||item.ref;
+    const previous=latest.get(key);
+    if(!previous||(meta.review_version||1)>(previous.agentCapabilityMeta?.review_version||1))latest.set(key,item);
+  }
+  return [...latest.values()];
+}
+function profileScore(agent,dimension){
+  const manual=agentProfileOverrides?.[agent]?.[dimension];
+  if(typeof manual==='number')return {score:manual,manual:true,count:latestProfileSamples().filter(item=>item.targetAgent===agent&&profileDimensionOf(item.agentCapabilityMeta||{})===dimension&&Number.isInteger(item.agentCapabilityMeta?.score)).length};
+  const samples=latestProfileSamples().filter(item=>item.targetAgent===agent&&profileDimensionOf(item.agentCapabilityMeta||{})===dimension&&Number.isInteger(item.agentCapabilityMeta?.score));
+  return {score:samples.length?samples.reduce((sum,item)=>sum+item.agentCapabilityMeta.score,0)/samples.length:3,manual:false,count:samples.length};
+}
+function renderAgentProfileRadar(scores){
+  const svg=$('agent-profile-radar'),ns='http://www.w3.org/2000/svg',cx=160,cy=140,radius=88;
+  svg.replaceChildren();
+  const make=(tag,attrs={})=>{const element=document.createElementNS(ns,tag);for(const [key,value]of Object.entries(attrs))element.setAttribute(key,String(value));return element;};
+  const point=(index,r)=>{const angle=(-90+index*60)*Math.PI/180;return [cx+Math.cos(angle)*r,cy+Math.sin(angle)*r];};
+  for(let ring=1;ring<=5;ring++)svg.append(make('polygon',{points:agentProfileDimensions.map((_,i)=>point(i,radius*ring/5).join(',')).join(' '),fill:'none',stroke:'var(--line)', 'stroke-width':'1'}));
+  agentProfileDimensions.forEach((_,i)=>{const [x,y]=point(i,radius);svg.append(make('line',{x1:cx,y1:cy,x2:x,y2:y,stroke:'var(--line)','stroke-width':'1'}));});
+  svg.append(make('polygon',{points:scores.map((value,i)=>point(i,radius*value/5).join(',')).join(' '),fill:'var(--accent)','fill-opacity':'.18',stroke:'var(--accent)','stroke-width':'2'}));
+  scores.forEach((value,i)=>{const [x,y]=point(i,radius*value/5);svg.append(make('circle',{cx:x,cy:y,r:3.5,fill:'var(--accent)'}));});
+  agentProfileDimensions.forEach(([,label],i)=>{const [x,y]=point(i,radius+24),text=make('text',{x,y,'text-anchor':x<cx-14?'end':x>cx+14?'start':'middle','dominant-baseline':'middle',fill:'var(--text)','font-size':'12'});text.textContent=msg(label)();svg.append(text);});
+}
+function renderAgentProfileDashboard(){
+  const agents=[...new Set(latestProfileSamples().map(item=>item.targetAgent).filter(Boolean))].sort();
+  const select=$('agent-profile-agent'),previous=selectedAgentProfileAgent;
+  const names=new Map(agents.map(agent=>{
+    const sample=latestProfileSamples().find(item=>item.targetAgent===agent&&item.agentCapabilityMeta?.provider);
+    return [agent,profileAgentName(agent,sample?.agentCapabilityMeta)];
+  }));
+  const counts=new Map();for(const name of names.values())counts.set(name,(counts.get(name)||0)+1);
+  select.replaceChildren(...agents.map(agent=>{
+    const name=names.get(agent),label=counts.get(name)>1?`${name} · ${agent.replace(/^call_/,'').slice(0,8)}`:name;
+    const option=new Option(label,agent);option.title=`${name} · ${agent}`;return option;
+  }));
+  if(!agents.length){selectedAgentProfileAgent='';$('agent-profile-dimensions').replaceChildren();$('agent-profile-radar').replaceChildren();$('agent-profile-history').hidden=true;setText($('agent-profile-status'),msg('agentProfileNoAgent')());return;}
+  selectedAgentProfileAgent=agents.includes(previous)?previous:agents[0];select.value=selectedAgentProfileAgent;
+  select.title=`${names.get(selectedAgentProfileAgent)} · ${selectedAgentProfileAgent}`;
+  const results=agentProfileDimensions.map(([dimension,label])=>({dimension,label,...profileScore(selectedAgentProfileAgent,dimension)}));
+  renderAgentProfileRadar(results.map(item=>item.score));
+  const root=$('agent-profile-dimensions');root.replaceChildren(...results.map(item=>{
+    const button=node('button',undefined,'agent-profile-dimension');button.type='button';button.setAttribute('aria-pressed',String(item.dimension===selectedAgentProfileDimension));
+    button.append(node('span',msg(item.label)()),node('strong',item.score.toFixed(1)),node('small',item.count?msg('agentProfileSampleCount',item.count)():msg('agentProfileNoSamples')()));
+    button.onclick=()=>{selectedAgentProfileDimension=item.dimension;renderAgentProfileDashboard();};return button;
+  }));
+  $('agent-profile-status').textContent='';
+  renderAgentProfileHistory();
+}
+function renderAgentProfileHistory(){
+  const dimension=selectedAgentProfileDimension,agent=selectedAgentProfileAgent;
+  const label=agentProfileDimensions.find(([key])=>key===dimension)?.[1]||'axisDevelopment';
+  const {score,manual,count}=profileScore(agent,dimension),history=$('agent-profile-history');
+  history.hidden=false;$('agent-profile-history-title').textContent=`${msg(label)()} · ${msg('agentProfileHistory')()}`;
+  $('agent-profile-history-score').textContent=`${score.toFixed(1)} / 5 · ${manual?msg('agentProfileManualLabel')():msg('agentProfileAuto')()}`;
+  const saved=agentProfileOverrides?.[agent]?.[dimension];$('agent-profile-manual').checked=typeof saved==='number';
+  $('agent-profile-manual').disabled=!agentProfileManualAvailable;
+  $('agent-profile-manual-score').disabled=!agentProfileManualAvailable||!$('agent-profile-manual').checked;
+  $('agent-profile-manual-score').value=(typeof saved==='number'?saved:score).toFixed(1);
+  $('agent-profile-save-score').disabled=!agentProfileManualAvailable;
+  const items=latestProfileSamples().filter(item=>item.targetAgent===agent&&profileDimensionOf(item.agentCapabilityMeta||{})===dimension).sort((a,b)=>String(b.created_at||'').localeCompare(String(a.created_at||'')));
+  const root=$('agent-profile-history-list');root.replaceChildren();
+  if(!items.length){root.append(node('p',msg('agentProfileNoSamples')(),'agent-profile-empty'));return;}
+  for(const item of items){
+    const meta=item.agentCapabilityMeta||{},text=(item.content||'').replace(/^Task:\s*/,'').split('\n')[0]||item.title||msg('agentProfileHistory')();
+    const row=node('button',undefined,'agent-profile-history-row');row.type='button';
+    const state=meta.accepted===true?msg('agentProfileAccepted')():meta.accepted===false?msg('agentProfileRejected')():'';
+    row.append(node('span',text),node('strong',Number.isInteger(meta.score)?`${meta.score}.0 / 5 · ${state}`:msg('agentProfileUnscored')()));
+    row.onclick=()=>selectMemory(item,'memories');root.append(row);
+  }
+}
+async function loadAgentProfileDashboard(){
+  const sequence=++agentProfileRequest;setText($('agent-profile-status'),msg('loadingMemories')());
+  try{
+    let offset=0,count=0,snapshot=null;const samples=[];
+    do{
+      const personal={memory_type:'agent_capability',...(snapshot?{snapshot}:{})};
+      const page=await request('list',{offset,limit:100,extensions:{personal}});
+      if(sequence!==agentProfileRequest)return;
+      if(snapshot&&page.snapshot!==snapshot)throw portalError(msg('listChanging')());
+      snapshot=page.snapshot;count=page.count;
+      samples.push(...page.items.map(memoryViewOf));offset+=page.items.length;
+      if(!page.items.length||samples.length>10000)break;
+    }while(offset<count);
+    agentProfileSamples=samples;
+    try{const result=await request('agent_profile_score_overrides',{});agentProfileOverrides=result.overrides||{};agentProfileManualAvailable=true;}
+    catch{agentProfileOverrides={};agentProfileManualAvailable=false;}
+    if(sequence===agentProfileRequest)renderAgentProfileDashboard();
+  }catch(error){if(sequence===agentProfileRequest)setText($('agent-profile-status'),`${msg('agentProfileLoadFailed')()}: ${errorText(error)}`);}
 }
 function mutationControls(busy){mutationBusy=busy;for(const id of ['new-memory','submit-memory','cancel-memory-dialog','close-memory-dialog','memory-back','confirm-forget','cancel-forget','close-forget-dialog'])$(id).disabled=busy;}
 // Work in words so a changed amount (650 → 605) stays together. Bound the work
@@ -4046,6 +4265,8 @@ $('agent-confirm-replace').onclick = () => {
 };
 
 async function switchTab(name,load=true){
+  if(name==='agent_profile'&&!agentProfileEnabled)name='memories';
+  if(hideTeamMemory&&name==='team')name='memories';
   clearTimeout(agentPoll);
   ++agentRequest;
   agentSending = false;
@@ -4080,6 +4301,18 @@ async function switchTab(name,load=true){
 }
 for(const b of document.querySelectorAll('nav button[data-tab]')){b.addEventListener('click',()=>switchTab(b.dataset.tab));b.addEventListener('keydown',event=>{if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key))return;event.preventDefault();const tabs=[...document.querySelectorAll('nav button[data-tab]')],index=tabs.indexOf(b),next=event.key==='Home'?0:event.key==='End'?tabs.length-1:(index+(['ArrowRight','ArrowDown'].includes(event.key)?1:-1)+tabs.length)%tabs.length;tabs[next].focus();switchTab(tabs[next].dataset.tab);});}
 for(const [view,id] of Object.entries(memoryTopics))$('topic-'+id).onclick=()=>switchTab(view);
+$('agent-profile-agent').onchange=()=>{selectedAgentProfileAgent=$('agent-profile-agent').value;renderAgentProfileDashboard();};
+$('agent-profile-manual').onchange=()=>{$('agent-profile-manual-score').disabled=!agentProfileManualAvailable||!$('agent-profile-manual').checked;$('agent-profile-save-score').disabled=!agentProfileManualAvailable;};
+$('agent-profile-save-score').onclick=async()=>{
+  const input=$('agent-profile-manual-score'),enabled=$('agent-profile-manual').checked,value=Number(input.value);
+  if(enabled&&(!Number.isFinite(value)||value<1||value>5||Math.round(value*10)!==value*10)){input.focus();return;}
+  $('agent-profile-save-score').disabled=true;setText($('agent-profile-override-status'),msg('loadingMemories')());
+  try{
+    const result=await request('agent_profile_score_override',{agent_id:selectedAgentProfileAgent,dimension:selectedAgentProfileDimension,score:enabled?value:null});
+    agentProfileOverrides=result.overrides||{};agentProfileManualAvailable=true;setText($('agent-profile-override-status'),msg('agentProfileSaved')());renderAgentProfileDashboard();
+  }catch(error){setText($('agent-profile-override-status'),`${msg('agentProfileSaveFailed')()}: ${errorText(error)}`);}
+  finally{$('agent-profile-save-score').disabled=!agentProfileManualAvailable;}
+};
 function setMemoryFiltersOpen(open){
   $('more-filters').hidden=!open;
   $('filter-toggle').setAttribute('aria-expanded',String(open));
@@ -4600,6 +4833,7 @@ if ($('activity-table-toggle')) {
 }
 
 const sourceIconNames = new Map([
+  ['autoswarm', 'autoswarm'],
   ['jiuwenswarm', 'jiuwenswarm'], ['jiuwenclaw', 'jiuwenswarm'],
   ['openclaw', 'openclaw'],
   ['claude', 'claude'], ['claudecode', 'claudecode'],

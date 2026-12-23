@@ -18,6 +18,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 from datetime import date
@@ -49,6 +51,20 @@ def watchdog_path_key(path: str) -> str:
         if name == os.path.normcase(filename):
             return parent + separator + filename
     return normalized
+AGENT_CAPABILITY_DOCUMENT_ROOT = "autoswarm/agent_profiles"
+
+
+def is_agent_capability_document(path: str) -> bool:
+    return path.replace("\\", "/").startswith(f"{AGENT_CAPABILITY_DOCUMENT_ROOT}/")
+
+
+def agent_capability_document_path(scope, target: str) -> str:
+    """Use authenticated installation coordinates and a validated target Agent."""
+    if not isinstance(target, str) or not re.fullmatch(r"call_[a-f0-9]{32}", target):
+        raise ValidationError("Invalid capability profile target")
+    owner = json.dumps([scope.org, scope.space, scope.user, scope.agent], separators=(",", ":"))
+    workspace = hashlib.sha256(owner.encode()).hexdigest()
+    return f"{AGENT_CAPABILITY_DOCUMENT_ROOT}/{workspace}/{target}/MEMORY.md"
 
 
 def project_from_md_path(md_filename: str) -> str:

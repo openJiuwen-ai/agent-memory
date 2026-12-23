@@ -16,17 +16,18 @@
 | portal_agents.py | 本机管理链接、浏览器操作、HTTP 定期扫描及独立安装进程 |
 | portal_imports.py | 固定个人 HTTP Portal 与本机 Operator Portal 的历史记忆导入；后者把已确认来源导入项目共享空间，校验来源授权和共享引用；Windows Local 导入核验实际访问的存储 |
 | swarm_video.py | Swarm 托管的默认 Local 服务按安装身份和项目绑定视频目录，加载 Portal 的视频、音频和 Embedding 配置。共享 Embedding 独立校验并保留。视频装配失败时只关闭视频运行能力，保留可用的配置修复入口 |
-| swarm_model.py | 按本机服务配置锁保存 Swarm 全局默认模型，service.yaml 保存受保护的凭据引用 |
+| swarm_model.py | 按本机服务配置锁保存宿主传入的默认模型，service.yaml 保存受保护的凭据引用；不判断宿主模型选择或初始化时机 |
 | swarm_legacy_storage.py、_swarm_inventory.py、_swarm_merge.py | 核对 0.2.2 managed-http 归属，合并到标准 Local 路径，记录进度，校验后清理旧库 |
 | http_agents.py | HTTP 实例的 Agent 安装记录、令牌与宿主 MCP 配置 |
 | mcp_check.py | 以宿主配置的解释器和安装身份启动 stdio 桥，完成握手并检查记忆工具列表 |
 | install.py | `connect`/`disconnect` 步骤 0–6：安装 ID、令牌、连接登记、空间成员、reload、状态核对、宿主配置合并 |
-| hosts/ | 宿主注册表 `registry.HOSTS`：每个宿主声明 `CAPABILITIES`、MCP/Skill/hook 写入器、hook 默认值、`syncable`/`native_hooks`/`manual_ok` 与实例探测；`MCP_WRITERS`/`HOOK_WRITERS`/`HOOK_DEFAULTS`/`SYNC_HOSTS`/`HOOK_HOSTS` 均由注册表派生。安装/CLI 只消费注册表，新增宿主不需要改安装分支。当前宿主：Codex、DSH、Hermes、WorkBuddy、JiuwenSwarm（原生、不可同步、手动落地） |
+| hosts/ | 宿主注册表 `registry.HOSTS`：每个宿主声明 `CAPABILITIES`、MCP/Skill/hook 写入器、hook 默认值、`syncable`/`native_hooks`/`manual_ok` 与实例探测；`MCP_WRITERS`/`HOOK_WRITERS`/`HOOK_DEFAULTS`/`SYNC_HOSTS`/`HOOK_HOSTS` 均由注册表派生。安装/CLI 只消费注册表，新增宿主不需要改安装分支。当前宿主：AutoSwarm、Codex、DSH、Hermes、WorkBuddy、JiuwenSwarm（原生、不可同步、手动落地）。AutoSwarm 默认项目空间保留 20 位路径摘要，仅截短目录前缀以满足 Portal 的 128 字符限制。 |
 | sync/ | 宿主记忆同步：`grant.py` 授权单、`access.py` 受限只读访问、`model.py` 稳定 `ItemId`/`ScanResult`、`ledger.py` 来源/输出/待清理三表、`engine.py` 写入与判删、`space.py` 空间锁/恢复、`plan.py` 冻结计划、`tasks.py` 持久化后台任务与受限 worker、`readers/` 四家宿主读取器 |
 | turns.py | 每轮待写记录、任务选择、操作记录（冻结请求/回执/状态/保留期） |
 | capture_filter.py | 注入记忆剔除与答案截断；召回注入标记常量与 `strip_context_blocks`（同步入账前也调用） |
 | scan.py | 本机 Agent 扫描与自动接入（D16）：`ScanGrant`（`scan.json`，0600，`scan_grant_lock` 下读改写）、限定用户目录访问范围的 `PathView`、Windows 桌面产品探测 `hosts/windows_desktop.py`、`ProbeResult`、`probe_all`、`candidates`/`connect_results`、忽略与恢复、待授权同步 |
 | hooks.py | 项目解析、绑定选择、recall 预算、按绑定分流任务和普通轮次、capture 冻结与回放、回显鉴权、retry |
+| profile.py | Local 用户画像的身份范围及显式工作地点陈述识别 |
 | hosts/swarm_hook_scene.py | 复用 Swarm 场景策略，在服务进程内调用现有数据接口 |
 | recovery.py | 后台推进非终态操作（经安装令牌走服务自身 `/local/hook/retry`） |
 | migrate.py | `plan_migration`/`apply_migration`/`recover_admin`（D12） |

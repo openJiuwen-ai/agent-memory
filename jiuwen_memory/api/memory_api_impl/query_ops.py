@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import PurePosixPath
 from typing import Any
 
+from jiuwen_memory.api.capability import AGENT_CAPABILITY, CAPABILITY_ACTOR
 from jiuwen_memory.api.collective import (
     collective_coordinates,
     dimensions_of,
@@ -103,6 +104,7 @@ from jiuwen_memory.control.types import (
 from jiuwen_memory.retrieval.trace_projection import capture_retrieval
 from jiuwen_memory.retrieval.types import DisclosureLevel, RetrievalQuery, RetrievalResult
 
+from .capability_ops import EXCLUDE_CAPABILITIES, can_view_agent_capabilities
 from .local_support import (
     _ROOT,
     _evolve_space_action,
@@ -357,10 +359,16 @@ class QueryOpsMixin:
         # 配置中的类型范围在鉴权及视图组装前与调用方过滤一起生效。
         rq = self._queries.prepare_retrieval_query(rq)
         view_requested = bool(options.task_id or options.anchor is not None or options.duty)
+        if security.attributes.get(CAPABILITY_ACTOR):
+            explicit_routing = spaces is not None or bool(coords)
+            if collective_request or view_requested or explicit_routing:
+                raise ValidationError("agent capability recall requires a single project scope")
+            return self._search_agent_capabilities(context, rq, security)
         if collective_request:
             if view_requested:
                 raise ValidationError("collective recall cannot be combined with continuity views")
             return self._search_collective(context, rq, security=security)
+        rq.filters = and_merge(rq.filters, [EXCLUDE_CAPABILITIES])
         if self._collective_members is not None and not portal_owns_collective_scope(
             context.scope, security,
         ):
@@ -961,6 +969,11 @@ class QueryOpsMixin:
             memory_types,
         )
         list_clauses: list[FilterExpr] = [*routing_clauses]
+        profile_list = memory_types == [AGENT_CAPABILITY] and can_view_agent_capabilities(
+            security, scope,
+        )
+        if not profile_list:
+            list_clauses.append(EXCLUDE_CAPABILITIES)
         # 类型隔离（mem2.0 §2.3）：显式点名 memory_types 的请求由该参数在存储层
         # 过滤，点名的类型即调用方所要，与 _list_routing_clauses 对 memory_type
         # 字段的跳过同构；未点名时与 search 同一条谓词——默认列举不混入经验与
@@ -970,8 +983,9 @@ class QueryOpsMixin:
             list_clauses.append(_type_isolation_clause(
                 route_value_of(normalized_extensions, normalized_filters, self._route_key())
             ))
-        if self._collective_members is not None and not portal_owns_collective_scope(
-            scope, security,
+        if (
+            self._collective_members is not None and not profile_list
+            and not portal_owns_collective_scope(scope, security)
         ):
             coordinates = collective_coordinates(security)
             visibility = ORDINARY_VISIBILITY
@@ -1266,7 +1280,7 @@ class QueryOpsMixin:
             unit.id,
             context=_unit_snapshot_permission_context(unit),
         )
-        self._guard_collective_unit(unit, security)
+        self._guard_collective_unit(unit, security, profile_read=True)
         self._guard_continuity_snapshot(unit, security)
         self._log(
             identity,

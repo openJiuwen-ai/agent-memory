@@ -687,7 +687,7 @@ def test_sdk_portal_search_returns_rate_limit_with_retry_after(tmp_path, shared)
 @pytest.mark.parametrize("write_document", [False, True])
 def test_sdk_portal_reads_experiences_from_the_provider_space(tmp_path, write_document):
     from jiuwen_memory.common.experience import ReproductionEvent, UtilityStore
-    from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
+    from jiuwen_memory.common.type_def import MD_TITLE_KEY, MemoryTier, MemoryUnit, Segment
     from tests.support.whitebox import private, private_method
 
     auth = build_dev_authenticator(
@@ -722,7 +722,8 @@ def test_sdk_portal_reads_experiences_from_the_provider_space(tmp_path, write_do
             unit = MemoryUnit(
                 id="lesson", scope=scope, tier=MemoryTier.PROCEDURAL,
                 segments=[Segment(content="Validate the report before exporting")],
-                system_metadata={"memory_type": "experience", "category": "reports"},
+                system_metadata={"memory_type": "experience", "category": "reports",
+                                 MD_TITLE_KEY: "Validate report before export"},
             )
             await asyncio.to_thread(store.add, scope, [unit])
             utility = UtilityStore(engine.kv)
@@ -757,10 +758,12 @@ def test_sdk_portal_reads_experiences_from_the_provider_space(tmp_path, write_do
             status, page = await asyncio.to_thread(browser.call, "experience_list", {})
             assert status == 200 and page["available"]
             assert [item["id"] for item in page["items"]] == [unit.id]
+            assert page["items"][0]["title"] == "Validate report before export"
             target = {"unit_id": unit.id}
             with patch.object(api, "_authorize", side_effect=authorize_source):
                 status, detail = await asyncio.to_thread(browser.call, "experience_get", target)
             assert status == 200 and detail["content"] == unit.content
+            assert detail["title"] == "Validate report before export"
             assert [(item["task"], item["session"]) for item in detail["sources"]] == [
                 ("visible-task", "visible-task-session"),
             ]

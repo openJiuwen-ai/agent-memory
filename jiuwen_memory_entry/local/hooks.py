@@ -36,6 +36,7 @@ from jiuwen_memory.api import (
     WriteIncompleteError,
     read_personal_record,
 )
+from jiuwen_memory_adapter.autoswarm import conversation as autoswarm_conversation
 from jiuwen_memory_entry.local.capture_filter import (
     build_turn_content,
     clean_answer,
@@ -173,6 +174,7 @@ class CaptureRequest:
     project: str | None = None
     sources: list[dict] | None = None
     scene_route: str | None = None
+    user_input: bool = False
 
 
 @dataclass
@@ -349,6 +351,7 @@ class HookService:
         shared_project_recall_allowed: Callable[[object, Scope], bool] | None = None,
         classify_task_document: Callable[..., str] | None = None,
         write_captured_task_document: Callable | None = None,
+        write_captured_user_profile: Callable | None = None,
     ) -> None:
         self._api = api
         self._turns = turns
@@ -364,6 +367,7 @@ class HookService:
         self._shared_project_recall_allowed = shared_project_recall_allowed
         self._classify_task_document = classify_task_document
         self._write_captured_task_document = write_captured_task_document
+        self._write_captured_user_profile = write_captured_user_profile
 
     def _require_scene(self) -> HookScene:
         if self._scene_backend is None:
@@ -487,13 +491,18 @@ class HookService:
                 "task": task,
             }
 
-    def recall(self, security, request: RecallRequest) -> RecallResult:
+    def recall(
+        self, security, request: RecallRequest, *, include_tasks: bool = True,
+    ) -> RecallResult:
+        """Hosts managing task continuity separately can request only ordinary recall."""
         project = self._resolve_project(request)
         if project is None:
             return RecallResult(
                 "need_project",
                 notice="this install serves several projects; pass one explicitly",
             )
+        if not include_tasks:
+            return self._recall_ordinary(security, request, project, [])
         scope = Scope(org=self._policy.org, space=project)
         tasks = self._find(scope, security, request)
         candidates = [self._candidate(task) for task in tasks]
@@ -617,7 +626,7 @@ class HookService:
             profiles = None
             if self._policy.host and self._policy.host != "jiuwenswarm":
                 profiles = self._profile_executor.start(
-                    lambda: self._project_profiles(security, project, request, deadline),
+                    lambda: self._ordinary_profiles(security, project, request, deadline),
                 )
             view = self._search(security, scope, request, task_id=None, ordinary=True)
             if profiles is not None and view is not None:
@@ -643,6 +652,13 @@ class HookService:
             notice="this turn may be saved as ordinary memory" if self._policy.capture == "all"
             else "this session is not bound to a task; this turn will not be saved",
         )
+
+    def _ordinary_profiles(self, security, project: str, request: RecallRequest, deadline: float):
+        """Read installation and shared project profiles within the ordinary recall budget."""
+        profiles = []
+        if self._policy.host == "autoswarm":
+            profiles = autoswarm_conversation.recall_user_profile(self._api, security, project)
+        return [*profiles, *self._project_profiles(security, project, request, deadline)]
 
     def _project_profiles(self, security, project: str, request: RecallRequest, deadline: float):
         """Supplement ordinary recall only with this install's pure project-scope profiles."""
@@ -759,6 +775,8 @@ class HookService:
         actor = self._policy.actor or Scope(org=self._policy.org)
         if scene:
             return self._require_scene().scene_scope(actor, project, scene)
+        if self._policy.host == "autoswarm":
+            return autoswarm_conversation.project_scope(actor, project)
         return dataclasses.replace(actor, space=project)
 
     def _resolve_project(self, request: RecallRequest) -> str | None:
@@ -887,7 +905,16 @@ class HookService:
                 "not_written", reason="capture is off; the pending turn was not written"
             )
         if pending is None:
-            return CaptureResult("not_written", reason="no pending turn for this session")
+            # Recall can fail before it records a pending turn (for example, a
+            # temporary scene-read authorization error). Do not lose a short,
+            # explicit user profile fact already delivered by the trusted host.
+            fact = autoswarm_conversation.explicit_user_profile_fact(prompt)
+            if not self._can_capture_user_profile(request) or not fact:
+                return CaptureResult("not_written", reason="no pending turn for this session")
+            pending = PendingTurn(
+                key=key, task_id="", binding_id="", user_text=fact,
+                expires_at=time.time() + 60,
+            )
         if pending.task_id:
             reason = self._binding_invalid(security, project, pending)
             if reason:
@@ -945,35 +972,61 @@ class HookService:
             return self._replay(security, created, digest)
         return self._advance(security, created)
 
+    def _can_capture_user_profile(self, request: CaptureRequest) -> bool:
+        return (
+            self._policy.host == "autoswarm" and request.user_input
+            and bool(self._write_captured_user_profile)
+        )
+
     def _ordinary_write(self, project, pending, request) -> dict | None:
         prompt = strip_context_blocks(pending.user_text)
         answer = clean_answer(request.answer, injected=pending.injected)
-        if not prompt or not answer:
+        if not prompt:
             return None
         scene = pending.scene
-        scope = self._ordinary_scope(project, scene)
-        if scene:
-            sources = self._ordinary_sources(prompt, answer, pending.injected, request.sources)
-            verb, payload = self._require_scene().build_scene_write(
-                scope, scene, prompt, answer, sources,
-            )
+        actor = self._policy.actor
+        profile_fact = None
+        has_identity = actor and (actor.user or actor.agent)
+        if self._can_capture_user_profile(request) and has_identity:
+            profile_fact = autoswarm_conversation.explicit_user_profile_fact(prompt)
+        if not answer and not profile_fact:
+            return None
+        coordinates = (scene or {}).get("coordinates")
+        if profile_fact and actor:
+            # User statements have their own profile scope within the installation.
+            scope = Scope(org=actor.org, space=project, user=actor.user, agent=actor.agent)
+            verb, payload = "add", {"content": profile_fact, "captured_user_profile": True}
+            coordinates = None
         else:
-            verb = "batch_add"
-            payload = {
-                "items": [
-                    {"content": prompt, "system_metadata": {"message_role": "user"}},
-                    {"content": answer, "system_metadata": {"message_role": "assistant"}},
-                ],
-                "system_metadata": {
-                    "infer": True,
-                    **({"source_app": self._policy.host} if self._policy.host else {}),
-                },
-                "tags": ["conversation"],
-            }
+            scope = self._ordinary_scope(project, scene)
+            if scene:
+                sources = self._ordinary_sources(prompt, answer, pending.injected, request.sources)
+                verb, payload = self._require_scene().build_scene_write(
+                    scope, scene, prompt, answer, sources,
+                )
+                metadata = payload.get("system_metadata")
+                if isinstance(metadata, dict):
+                    metadata["source_app"] = self._policy.host
+            else:
+                verb = "batch_add"
+                payload = {
+                    "items": [
+                        {"content": prompt, "system_metadata": {"message_role": "user"}},
+                        {"content": answer, "system_metadata": {"message_role": "assistant"}},
+                    ],
+                    # AutoSwarm's HTTP host can run without a configured extraction model.
+                    "system_metadata": {
+                        **(autoswarm_conversation.capture_metadata(project)
+                           if self._policy.host == "autoswarm"
+                           else {"infer": True, **({"source_app": self._policy.host}
+                                                    if self._policy.host else {})}),
+                    },
+                    "tags": ["conversation"],
+                }
         return {
             "project": project, "scope": dataclasses.asdict(scope),
             "verb": verb, "payload": payload,
-            "coordinates": (scene or {}).get("coordinates"),
+            "coordinates": coordinates,
         }
 
     @staticmethod
@@ -1160,6 +1213,13 @@ class HookService:
                     [BatchWriteItem(**item) for item in payload["items"]],
                     scope, security=security, operation_id=operation_id,
                     system_metadata=payload["system_metadata"], tags=payload["tags"],
+                )
+            elif payload.get("captured_user_profile"):
+                writer = self._write_captured_user_profile
+                if writer is None:
+                    raise ValidationError("captured user profile writer is unavailable")
+                result = writer(
+                    payload["content"], scope, security=security, operation_id=operation_id,
                 )
             else:
                 result = self._api.add(
@@ -1570,6 +1630,8 @@ class HookService:
             base_kwargs["task_id"] = task_id
         if request.duty and not ordinary:
             base_kwargs["duty"] = request.duty
+        if ordinary and self._policy.host == "autoswarm":
+            base_filters.update(autoswarm_conversation.recall_filters(scope.space))
 
         def search(target: Scope):
             # The task stays in the installation space. Only document recall uses scene coordinates.

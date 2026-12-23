@@ -231,6 +231,7 @@ class _LocalHttpServer(HttpServer):
         self.classify_task_document = getattr(runtime, "classify_task_document", None)
         self.write_captured_task_document = getattr(runtime, "write_captured_task_document", None)
         self._search_recall_executor = RecallExecutor()
+        self.write_captured_user_profile = getattr(runtime, "write_captured_user_profile", None)
 
     def close(self, *, wait=True):
         self._search_recall_executor.close(wait=True)
@@ -658,6 +659,17 @@ class _LocalHttpServer(HttpServer):
             profile_user = spec.install_actor(install_id, actor.org).user
             agent_profile = actor == Scope(org=actor.org, agent=profile_user)
         return bind_collective_context(internal, coordinates, agent_profile=agent_profile)
+
+    def authorize_direct_memory_request(self, security, verb):
+        if security.auth.auth_method != "local_token" or verb in {"status", "get_space"}:
+            return
+        try:
+            policy = self._service.install_policy(security)
+        except ValidationError:
+            # Operator and other service credentials need not belong to an installation.
+            return
+        if policy.host == "autoswarm":
+            raise PermissionDeniedError("AutoSwarm memory requires its HTTP host")
 
     def local_swarm_collective(self, handler) -> None:
         from jiuwen_memory.api import (
@@ -2413,6 +2425,7 @@ class LocalService:
             shared_project_recall_allowed=self.shared_project_recall_allowed,
             classify_task_document=getattr(server, "classify_task_document", None),
             write_captured_task_document=getattr(server, "write_captured_task_document", None),
+            write_captured_user_profile=getattr(server, "write_captured_user_profile", None),
         )
         if path.endswith("/retry"):
             return 200, self._capture_payload(
@@ -2486,6 +2499,9 @@ class LocalService:
             not isinstance(route, str) or not re.fullmatch("[0-9a-f]{64}", route)
         ):
             raise ValidationError("invalid Hook scene route")
+        user_input = body.get("user_input", False)
+        if not isinstance(user_input, bool):
+            raise ValidationError("user_input must be a boolean")
         result = hook.capture(
             security,
             CaptureRequest(
@@ -2496,6 +2512,7 @@ class LocalService:
                 project=body.get("project"),
                 sources=sources,
                 scene_route=route,
+                user_input=user_input,
             ),
         )
         if result.status == "committed":
@@ -2611,7 +2628,7 @@ class LocalService:
         return server
 
     def _authorize_model_configuration(self, security, operation: str) -> bool:
-        """Allow model settings to the local operator and connected JiuwenSwarm only."""
+        """Host-specific conditional updates delegate to their adapter's authorization."""
         if (
             operation not in {"read", "write"}
             or security.auth.auth_method != "local_token"

@@ -379,7 +379,7 @@ class ContinuityOpsMixin:
                     system_metadata=merged,
                     user_metadata=user_metadata,
                     occurred_at=occurred_at,
-                    continuity_metadata=metadata,
+                    trusted_metadata=metadata,
                     source_ref=source_ref,
                     # Source events carry their own time; derived outputs do not inherit it
                     # (角色记忆 F11 4.2).

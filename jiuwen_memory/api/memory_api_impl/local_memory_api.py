@@ -56,6 +56,7 @@ from jiuwen_memory.control.types import AddReceipt
 
 from .admin_ops import AdminOpsMixin
 from .agent_view_ops import AgentViewOpsMixin, AgentViewPorts
+from .capability_ops import CapabilityOpsMixin
 from .collective_ops import CollectiveOpsMixin
 from .continuity_ops import ContinuityOpsMixin
 from .dreaming import DreamingCoordinator
@@ -79,6 +80,7 @@ __all__ = ["LocalMemoryAPI", "_first_family_predicate", "_resolve_space_owner"]
 
 
 class LocalMemoryAPI(
+    CapabilityOpsMixin,
     CollectiveOpsMixin,
     ContinuityOpsMixin,
     AgentViewOpsMixin,
@@ -244,7 +246,10 @@ class LocalMemoryAPI(
         """Build the maintenance port without exposing internal space components."""
         from .space_maintenance import LocalSpaceMaintenance
 
-        return LocalSpaceMaintenance(self._space, self._invalidate_space_facts)
+        return LocalSpaceMaintenance(
+            self._space, self._invalidate_space_facts,
+            self._continuity_connectors if self._continuity is not None else None,
+        )
 
     @property
     def receipt_epoch(self) -> str:

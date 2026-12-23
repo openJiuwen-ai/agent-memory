@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from jiuwen_memory_entry.local.hosts import (
@@ -9,8 +11,19 @@ from jiuwen_memory_entry.local.hosts import (
     configured_host_home,
     scoped_host_homes,
 )
+from jiuwen_memory_entry.local.hosts.registry import HOSTS
 
 pytestmark = pytest.mark.unit
+
+
+def test_only_autoswarm_scopes_swarm_installation_to_project(tmp_path):
+    home = str(Path.home().resolve())
+    for project in (tmp_path / "first", tmp_path / "second"):
+        root = str(project)
+        assert HOSTS["jiuwenswarm"].instance(project_root=root) == {"config_root": home}
+        assert HOSTS["autoswarm"].instance(project_root=root) == {
+            "config_root": home, "project_root": str(project.resolve()),
+        }
 
 
 def test_scoped_host_home_respects_explicit_environment_and_restores(tmp_path, monkeypatch):

@@ -183,6 +183,7 @@ from .access_security import (
     fixed_personal_owner,
     register_trusted_principal,
 )
+from .capability import CAPABILITY_ACTOR, CAPABILITY_HOST
 from .collective import (
     COLLECTIVE_CONTEXT_HEADER,
     COLLECTIVE_MANAGEMENT_OPERATIONS,
@@ -250,6 +251,8 @@ __all__ = [
     "COLLECTIVE_MAX_SOURCE_SEGMENTS",
     "Dimension",
     "Member",
+    "CAPABILITY_ACTOR",
+    "CAPABILITY_HOST",
     "bind_collective_context",
     "collective_coordinates",
     "dimensions_of",

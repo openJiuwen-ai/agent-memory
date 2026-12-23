@@ -71,12 +71,14 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 | `memory_api_impl/continuity_ops.py` | 角色接续 PEP、可信连接匹配、原引用/关系依赖核验；入口为 `continuity_task`/`continuity_relation`/`continuity_recover`/`quarantine_source`/`release_source`，可靠写入与职责视图分别并入 `add`/`batch_add` 的 `continuity` 参数与 `search` 的 `task_id`/`anchor`/`duty`/`view_budget`；`list` 下推不可用来源谓词，并对每页条目逐条复核依赖证据、剔除不合规条目（不整页报错）；`batch_add` 的相邻接续项按 scope 分组后各合成一次 `record_batch`，正文批写复用 `add` 的作者标记/`source_ref`/审计步骤，`search` 的视图组装委托 `Continuity.view_result`，本层只做类型转换 |
 | `__init__.py` | Access 唯一公共导入面：重导出 Core API 所需类型、异常、装配函数、Trusted 初始化、SDK 本地视频导入预检与日志脱敏辅助函数；`assemble` 和 `assemble_runtime` 可用具名参数 `log_handler` 传入业务日志处理器；一次性维护工具用 `assemble_maintenance_ports` |
 | `access_security.py` | 公开安全装配辅助。提供 dev Authenticator 与 `register_trusted_principal`，Trusted 初始化委派实际认证器。私有 `_build_security_runtime` 从同一装配上下文选择并检查 Runtime，公开 mapping helper 复用它。`fixed_personal_owner` 沿用 Runtime 选择规则并读取插件声明 |
-| `managed_configuration.py` | `ManagedConfiguration`：通过可信宿主授权回调访问配置管理，不向页面暴露内核或存储 |
+| `managed_configuration.py` | `ManagedConfiguration`：通过可信宿主授权回调访问配置管理；条件更新使用独立 update_defaults_if 授权和进程内回调，不定义宿主模型优先级 |
+| `memory_api_impl/space_maintenance.py` | Runtime 的窄维护端口；补齐安装成员及经验查看角色，并向装配共享的接续映射登记可信安装连接。冲突主体、项目、禁用状态或来源不得覆盖；宿主来源由调用方显式传入，不定义宿主专属策略 |
 | `memory_api_impl/personal_memory.py` | 按认证身份判定个人范围和历史记录归属，复用 MemoryAPI 做单条读取和检索候选限制；仅接受宿主附加的 Operator 管理视图属性放宽同组织范围发现 |
 | `memory_api_impl/shared_project_memory.py` | 项目共享 Scope 与过滤器构造、跨 Scope 名次合并；仅由 Local 受信接入和服务装配使用，公共函数由 `api/__init__.py` 统一重导出 |
 | `collective.py` | SDK 和受信 HTTP 宿主的群体坐标绑定与子集验证 |
 | `memory_api_impl/collective_ops.py` | 结构化来源写入和成员治理的 PEP。daily 和 personal_daily 单源日记均校验绑定维度成员资格并跳过抽取。personal_daily 另需企业网关绑定普通项目及本人 main_agent 的用户来源，只写入个人日记。日期后的个人日程标签仅供正文定位，不能据此授予召回权限。读取成员事实后由 PDP 生成群体召回计划 |
 | `_credential_maintenance.py` / `_credential_config.py` | 私有 Compose 运维入口，选择实际共享的 SQLite 认证配置，仅装配认证、审计及密码学。授权事件先写，结果事件落盘后才输出。 |
+| `memory_api_impl/capability_ops.py` | 仅通过 AutoSwarm 可信安装绑定保存和召回验收样本，沿用 Add、Search 鉴权。仅该安装绑定项目的 AutoSwarm Portal 可列举和读取样本 |
 | `memory_api.py` | MemoryAPI 抽象接口：统一语义定义（add/batch_add/check_write/supports_video_ingest/prepare_video_ingest/submit_ingest/search/list/get/update/delete/evolve/read_md_file/edit_md_file/admin/inspect/trace/audit/grant/revoke/space 管理）；另有写入回执的进程内可信探测（`supports_operation_receipt` / `operation_receipt` / `receipt_evicted` / `receipt_epoch`）和项目共享记忆装配能力（`supports_project_shared_memory`），均为非抽象默认成员、不进传输契约 |
 | `memory_api_impl/` | 具体实现目录 |
 | `memory_api_impl/assembly.py` / `managed_assembly.py` | 公开装配及托管配置注入（含写入编排：执行器、per-user 锁、`WriteOrchestrator`，并在 `deployment.multi_instance=true` 配进程内锁时装配失败）：assemble 返回 MemoryAPI；assemble_runtime 返回 api/authenticate/start/start_background/close 句柄，并在创建 SDK 时设置进程共用的日志输出；assemble_server_runtime 增量提供安全组合与共享 audit。私有 Kernel 持有原始端口。close 先停止准入，再等待 watcher/摄入/调度任务结束；wait=False 由单个收尾线程完成屏障与资源释放，wait=True 等待并报告异常；共享所有者统一关闭 shadow 和安全依赖 |

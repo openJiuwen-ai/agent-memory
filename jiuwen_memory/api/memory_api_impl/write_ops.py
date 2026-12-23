@@ -6,13 +6,14 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import Any
+from typing import Any, Self
 
+from jiuwen_memory.api.capability import CAPABILITY_ACTOR
 from jiuwen_memory.api.collective import validate_collective_input
 from jiuwen_memory.api.memory_api_impl.continuity_ops import _Skipped
 from jiuwen_memory.common.errors import (
@@ -284,6 +285,35 @@ class WriteOpsMixin:
                     type(recovery_error).__name__,
                 )
 
+    @classmethod
+    def with_capture_writer(cls, **kwargs) -> tuple[Self, Callable[..., list[MemoryUnit]]]:
+        """Return the trusted writer separately so it stays off the public memory API."""
+        api = cls(**kwargs)
+        return api, api._write_captured_user_profile
+
+    def _write_captured_user_profile(
+        self, content: str, scope: Scope, *, security: RequestSecurityContext, operation_id: str,
+    ) -> list[MemoryUnit]:
+        """Save a verified Local user statement through the authorized direct writer."""
+        auth = security.auth
+        actor = auth.actor
+        local_identity = (
+            auth.auth_method == "local_token" and not auth.delegation_id
+            and bool(actor.user or actor.agent)
+        )
+        own_scope = Scope(org=actor.org, space=scope.space, user=actor.user, agent=actor.agent)
+        bound_project = bool(scope.space) and actor.space in ("", scope.space)
+        if not local_identity or not bound_project or scope != own_scope:
+            raise PermissionDeniedError("Local user profile must use the installation's own scope")
+        return asyncio.run(self._add_impl(
+            content, scope, Modality.TEXT, security=security, operation_id=operation_id,
+            system_metadata={
+                "infer": False, "merge_extract": False,
+                "message_role": "user", "source_app": "autoswarm",
+            },
+            trusted_metadata={"memory_class": "user_profile"},
+        ))
+
     def add(
         self,
         content: str,
@@ -348,6 +378,10 @@ class WriteOpsMixin:
             _reject_invalid_event_time(event_time)
             _reject_non_scalar_metadata(user_metadata, field_name="user_metadata")
             validate_collective_input(content, source, assets, continuity)
+            if security.attributes.get(CAPABILITY_ACTOR):
+                return await self._add_agent_capability(
+                    sources, scope, security, metadata["target_agent_id"], user_metadata,
+                )
             return await self._add_collective(
                 sources,
                 scope,
@@ -357,6 +391,7 @@ class WriteOpsMixin:
                 tags=tags,
                 occurred_at=occurred_at,
                 event_time=event_time,
+                operation_id=operation_id,
             )
         _validate_message_role(system_metadata, continuity=continuity)
         if continuity is not None:
@@ -436,7 +471,7 @@ class WriteOpsMixin:
         user_metadata: dict[str, MetadataValueType] | None = None,
         occurred_at: datetime | None = None,
         event_time: datetime | None = None,
-        continuity_metadata: dict[str, MetadataValueType] | None = None,
+        trusted_metadata: dict[str, MetadataValueType] | None = None,
         source_ref: str = "",
         operation_id: str | None = None,
     ) -> list[MemoryUnit]:
@@ -455,7 +490,7 @@ class WriteOpsMixin:
                 user_metadata=user_metadata,
                 occurred_at=occurred_at,
                 event_time=event_time,
-                continuity_metadata=continuity_metadata,
+                trusted_metadata=trusted_metadata,
                 source_ref=source_ref,
                 operation_id=operation_id,
             )
@@ -473,7 +508,7 @@ class WriteOpsMixin:
         user_metadata: dict[str, MetadataValueType] | None = None,
         occurred_at: datetime | None = None,
         event_time: datetime | None = None,
-        continuity_metadata: dict[str, MetadataValueType] | None = None,
+        trusted_metadata: dict[str, MetadataValueType] | None = None,
         source_ref: str = "",
         operation_id: str | None = None,
     ) -> list[MemoryUnit]:
@@ -519,10 +554,10 @@ class WriteOpsMixin:
         _reject_non_scalar_metadata(user_metadata, field_name="user_metadata")
         _validate_message_role(system_metadata)
         reject_kernel_coords(coords)
-        # Only the private role writer supplies these kernel-owned fields. Public
+        # Only internal writers supply these kernel-owned fields. Public
         # metadata has already passed the reserved-prefix check, with no bypass flag.
-        if continuity_metadata:
-            system_metadata = {**(system_metadata or {}), **continuity_metadata}
+        if trusted_metadata:
+            system_metadata = {**(system_metadata or {}), **trusted_metadata}
         self._require_trusted_context(
             security, _TrustedRequestTarget(Action.WRITE, "add", Scope(org=identity.org))
         )
@@ -552,7 +587,7 @@ class WriteOpsMixin:
         kind = security.attributes.get("document.direct_kind")
         direct_text = (
             kind in {"profile", "fact", "daily_log", "agent"}
-            and source == Modality.TEXT and not continuity_metadata
+            and source == Modality.TEXT and not trusted_metadata
         )
         if direct_text and self._document_mode and not self._routing_enabled():
             system_metadata = {**(system_metadata or {}), DIRECT_KIND_KEY: kind}

@@ -46,9 +46,12 @@ class ServiceClient:
         return self._discovery
 
     def post(
-        self, path: str, payload: dict, *, timeout: float | None = None
+        self, path: str, payload: dict, *, timeout: float | None = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[int, dict]:
-        return self._call("POST", path, payload, timeout=timeout)
+        if not headers:
+            return self._call("POST", path, payload, timeout=timeout)
+        return self._call("POST", path, payload, timeout=timeout, extra_headers=headers)
 
     def status_response(self) -> tuple[int, dict]:
         """Return the HTTP status and body so callers can distinguish a rejected token."""
@@ -177,9 +180,10 @@ class ServiceClient:
         *,
         timeout: float | None = None,
         authenticated: bool = True,
+        extra_headers: dict[str, str] | None = None,
     ) -> tuple[int, dict]:
         data = None
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", **(extra_headers or {})}
         if path == "/portal/api/launch":
             headers["Origin"] = self._base
         if payload is not None:

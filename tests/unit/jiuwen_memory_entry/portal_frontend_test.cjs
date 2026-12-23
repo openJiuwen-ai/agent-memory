@@ -7,6 +7,13 @@ const assert = require('node:assert/strict');
 const htmlPath = process.argv[2] || path.resolve(__dirname, '../../../jiuwen_memory_entry/portal/index.html');
 const html = fs.readFileSync(htmlPath, 'utf8');
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+assert.match(html, /id="agent-profile-radar"/);
+assert.match(html, /id="agent-profile-manual"/);
+for (const dimension of ["development", "testing", "data", "research", "office", "multimodal"]) {
+  assert.match(source, new RegExp("\\['" + dimension + "','axis"));
+}
+assert.match(source, /agent_profile_score_override/);
+assert.match(source, /latestProfileSamples/);
 assert.doesNotMatch(html, /id="tab-search"/);
 assert.doesNotMatch(html, /id="(?:open-add|add-fields|new-memory-agent|new-memory-project)"/);
 assert.doesNotMatch(source, /openAdd|request\('add'/);
@@ -145,7 +152,7 @@ function setup(handler, listHandler, {
   }
   const document = {
     documentElement: new Element('html'),
-    getElementById: get, createElement: tag => new Element(tag),
+    getElementById: get, createElement: tag => new Element(tag), createElementNS: (_ns, tag) => new Element(tag),
     querySelector: () => null, addEventListener() {},
     querySelectorAll(selector) {
       if (!/^\[data-(i18n(-label|-placeholder)?|localized)\]$/.test(selector)) return [];
@@ -229,6 +236,63 @@ async function noticesExpireAndConfigurationRecoveryClearsErrors() {
   page.run("notice('another error',true)");
   [...scheduled.keys()].at(-1)();
   assert.equal(page.get('notice').textContent, '', 'error feedback also expires');
+}
+
+async function ordinaryPortalsDoNotOfferAgentProfiles() {
+  assert.match(html, /id="topic-agent-profile"[^>]* hidden/);
+  for (const bootstrap of [undefined, {session_token:'shared',shared:true,experience_bound:true}]) {
+    const actions = [], types = [];
+    const page = setup(async action => { actions.push(action); throw Error(action); }, async body => {
+      types.push(body.memory_type);
+      return response({items:[],count:0,snapshot:'s',sources:[],lifecycle_counts:{active:0}});
+    }, {bootstrap});
+    await page.run('browserReady');
+    assert.equal(page.get('topic-agent-profile').hidden, true);
+    await page.run("switchTab('agent_profile')");
+    assert.equal(page.run('activeTab'), 'memories');
+    assert.equal(page.get('agent-profile-dashboard').hidden, true);
+    assert.ok(!types.includes('agent_capability'));
+    assert.ok(!actions.some(action => action.startsWith('agent_profile_')));
+    await page.run("switchTab('profile')");
+    assert.equal(page.run('activeTab'), 'profile');
+  }
+}
+
+async function agentProfileReadsPersistedCapabilityTarget() {
+  const targetAgent = 'call_' + 'a'.repeat(32);
+  const sample = {
+    id: 'profile-sample', scope: {org:'local',space:'test',user:'',agent:'autoswarm-agent'},
+    segments: [{content:'Task: Implement and verify a small Python helper.'}],
+    temporal: {t_ingest:'2026-12-21T15:52:52Z'}, tier:'semantic', lifecycle:'active', tags:[],
+    system_metadata: {
+      memory_type:'agent_capability', capability_target:targetAgent,
+      project:'test', source_app:'autoswarm',
+    },
+    user_metadata: {
+      dimension:'development', score:5, accepted:true, task_id:targetAgent,
+      review_version:1, provider:'claude-code', outcome:'completed',
+    },
+  };
+  const page = setup(async action => {
+    if (action === 'agent_profile_score_overrides') return response({overrides:{}});
+    throw Error(action);
+  }, async () => response({items:[sample],count:1,snapshot:'profile-snapshot',sources:[],
+    lifecycle_counts:{active:1,superseded:0,forgotten:0,archived:0}}),
+    {bootstrap:{session_token:'autoswarm',agent_profile_enabled:true}});
+  await page.run('browserReady');
+  assert.equal(page.get('topic-agent-profile').hidden, false);
+  await page.run("switchTab('agent_profile')");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.get('agent-profile-agent').value, targetAgent);
+  assert.equal(page.get('agent-profile-agent').children[0].textContent, 'Claude Code');
+  assert.match(page.get('agent-profile-agent').title, new RegExp(targetAgent));
+  assert.equal(page.run("profileAgentName('test', {provider:'jiuwen'})"), 'JiuwenSwarm');
+  assert.equal(page.run("profileAgentName('test', {provider:'kimi'})"), 'Kimi Code');
+  assert.equal(page.run("profileAgentName('legacy', {})"), 'legacy');
+  assert.match(html, /\.agent-profile-radar\s*\{[^}]*width:100%;[^}]*height:auto;[^}]*aspect-ratio:320 \/ 290/);
+  assert.equal(page.get('agent-profile-status').textContent, '');
+  assert.ok(page.get('agent-profile-radar').children.length > 0);
+  assert.match(page.get('agent-profile-dimensions').textContent, /5\.0/);
 }
 
 async function memoryPagesFollowVisibleEdgesDuringImports() {
@@ -746,7 +810,7 @@ async function languageSwitchKeepsFiltersAndResults() {
   assert.equal(page.get('memory-list').children[0], row);
   assert.equal(requests, requestsBeforeSwitch);
   const formatted = new Intl.DateTimeFormat('en', {
-    year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',
+    year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false,
   }).format(new Date(date));
   assert.ok(row.textContent.includes(formatted));
   assert.ok(row.textContent.includes(source));
@@ -1640,29 +1704,33 @@ async function overviewCountsAndFailure(){
 }
 async function topicShortcutsResetFilters(){
   const requests=[];
-  const page=setup(async action=>{throw Error(action);},async body=>{if(body.limit===20)requests.push(body);return response({items:[],count:0,snapshot:'s',sources:[],agents:[],projects:[],tiers:[],memory_classes:[]});});
+  const page=setup(async action=>{throw Error(action);},async body=>{if(body.limit===20)requests.push(body);return response({items:[],count:0,snapshot:'s',sources:[],agents:[],projects:[],tiers:[],memory_classes:[]});},
+    {bootstrap:{session_token:'autoswarm',agent_profile_enabled:true}});
   await new Promise(resolve=>setImmediate(resolve));
   await page.run("switchTab('memories')");
-  assert.match(html, /id="topic-experience"[^>]*>经验记忆<\/button>\s*<button id="topic-video"[^>]*>视频记忆<\/button>/);
+  assert.match(html, /id="topic-experience"[^>]*>经验记忆<\/button>\s*<button id="topic-agent-profile"[^>]*>Agent画像<\/button>\s*<button id="topic-video"[^>]*>视频记忆<\/button>/);
   const fixedTopics=[['team','team_memory',null,undefined],['profile','user_profile',null,undefined],
-    ['knowledge',['long_term_memory','project_memory'],'semantic',undefined],['experience',null,null,'experience']];
+    ['knowledge',['long_term_memory','project_memory'],'semantic',undefined],['experience',null,null,'experience'],
+    ['agent_profile',null,null,'agent_capability']];
   const seedFilters="setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');$('experience-category').value='lesson';$('lifecycle').value='forgotten';$('memory-filter').value='keyword';setFilterValue('memory-class','custom-class');setFilterValue('tier','working');setFilterValue('search-source','my-app');$('top-k').value='37';offset=40;snapshot='old'";
   for(const [name,memoryClass,tier,memoryType]of [...fixedTopics,['all',null,null,undefined]]){
+    const topicId=name==='agent_profile'?'agent-profile':name;
     page.run(seedFilters);
-    await page.get('topic-'+name).onclick();const body=requests.at(-1);
+    await page.get('topic-'+topicId).onclick();const body=requests.at(-1);
     assert.deepEqual(body.memory_class,memoryClass);assert.equal(body.tier,tier);assert.equal(body.memory_type,memoryType);assert.equal(body.offset,0);assert.equal(body.snapshot,null);
     assert.equal(body.source,null);assert.equal(body.agent,null);assert.equal(body.project,null);assert.equal(body.lifecycle,'active');assert.equal(body.query,'');
     assert.equal(page.get('source').value,'*');assert.equal(page.get('agent').value,'*');assert.equal(page.get('project').value,'*');assert.equal(page.get('experience-category').value,'*');
     assert.equal(page.get('lifecycle').value,'active');assert.equal(page.get('memory-filter').value,'');assert.equal(page.get('search-source').value,'*');assert.equal(page.get('top-k').value,'10');
     assert.equal(page.get('memory-class').value,typeof memoryClass==='string'?memoryClass:'*');assert.equal(page.get('tier').value,tier??'*');
     assert.equal(page.get('filter-count').textContent,'· 1 项筛选');
-    assert.equal(page.get('topic-'+name)['aria-pressed'],'true','empty facets must retain the requested shortcut');
+    assert.equal(page.get('topic-'+topicId)['aria-pressed'],'true','empty facets must retain the requested shortcut');
     assert.equal(page.get('tab-memories')['aria-selected'],'true','category selection keeps the memory library selected');
     assert.equal(page.get('memory-page-title').textContent,'记忆仓库');
   }
   page.run("setFilterValue('memory-class','custom-class');syncTopicShortcut()");
   assert.equal(page.get('tab-memories')['aria-selected'],'true');assert.match(page.get('memory-page-description').textContent,/按当前分类/);
   for(const [name,memoryClass,tier,memoryType]of fixedTopics){
+    const topicId=name==='agent_profile'?'agent-profile':name;
     await page.run(`switchTab('${name}')`);
     assert.equal(page.get('tier-filter').hidden,true);assert.equal(page.get('class-filter').hidden,true);
     assert.equal(page.get('tier').disabled,true);assert.equal(page.get('memory-class').disabled,true);
@@ -1670,7 +1738,7 @@ async function topicShortcutsResetFilters(){
     assert.deepEqual(requests.at(-1).memory_class,memoryClass);assert.equal(requests.at(-1).tier,tier);assert.equal(requests.at(-1).memory_type,memoryType);
     await page.run("$('reset-filters').onclick()");
     const body=requests.at(-1);assert.deepEqual(body.memory_class,memoryClass);assert.equal(body.tier,tier);assert.equal(body.memory_type,memoryType);assert.equal(body.source,null);assert.equal(body.query,'');assert.equal(body.lifecycle,'active');
-    assert.equal(page.run('activeTab'),name,'reset must keep the current category');assert.equal(page.get('topic-'+name)['aria-pressed'],'true');
+    assert.equal(page.run('activeTab'),name,'reset must keep the current category');assert.equal(page.get('topic-'+topicId)['aria-pressed'],'true');
   }
   await page.run("switchTab('memories')");assert.equal(page.get('tier-filter').hidden,false);assert.equal(page.get('class-filter').hidden,false);
   page.run("setFilterValue('source','my-app');$('memory-filter').value='stale';$('lifecycle').value='forgotten'");
@@ -4467,6 +4535,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
 }
 
 (async () => {
+  await ordinaryPortalsDoNotOfferAgentProfiles();
+  await agentProfileReadsPersistedCapabilityTarget();
   await memoryPagesFollowVisibleEdgesDuringImports();
   await memoryPagerShowsPageNumbers();
   await memoryPagerStaysAlignedWhenBrowsedRecordsAreRemoved();

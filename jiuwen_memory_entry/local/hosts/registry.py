@@ -89,6 +89,7 @@ class HostSpec:
     hook_scene: Callable[[], HookScene] | None = None
     document_pipelines: Callable[[dict], dict] | None = None
     launcher_names: tuple[str, ...] = ()
+    workspace_project: Callable[[str], str] | None = None
 
     def install_actor(self, install_id: str, org: str) -> Scope:
         """Keep distinct installations from inheriting each other's identity."""
@@ -132,6 +133,22 @@ def _workbuddy_instance(
 
 def _swarm_instance(**_kwargs) -> dict:
     return {"config_root": str(Path.home().resolve())}
+
+
+def _autoswarm_instance(project_root: str = "", **_kwargs) -> dict:
+    # Keep one project-scoped AutoSwarm identity for each selected workspace.
+    root = str(Path(project_root).expanduser().resolve()) if project_root else ""
+    return {"config_root": str(Path.home().resolve()), "project_root": root}
+
+
+def _autoswarm_project(root: str) -> str:
+    """Keep the directory label readable and distinguish equal names under different parents."""
+    path = Path(root).expanduser().resolve()
+    digest = hashlib.sha256(os.path.normcase(str(path)).encode("utf-8")).hexdigest()
+    # Portal accepts 128 characters. Preserve the full path suffix even for long names.
+    suffix = f"-{digest[:20]}"
+    label = (path.name or "workspace")[:128 - len(suffix)]
+    return label + suffix
 
 
 def _swarm_hook_scene() -> HookScene:
@@ -814,6 +831,22 @@ def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
     return results
 
 
+class AutoSwarmWriter:
+    """AutoSwarm requires no native host configuration for its Hooks."""
+
+    @staticmethod
+    def merge(install):
+        return []
+
+    @staticmethod
+    def verify(install):
+        return True
+
+    @staticmethod
+    def rollback(install, entries):
+        return []
+
+
 def _build_specs() -> dict[str, HostSpec]:
     from jiuwen_memory_entry.local.hosts.codex import (
         CodexHookWriter,
@@ -832,6 +865,11 @@ def _build_specs() -> dict[str, HostSpec]:
     )
 
     specs = {
+        "autoswarm": HostSpec(
+            "autoswarm", CAPABILITIES["autoswarm"], AutoSwarmWriter,
+            default_hooks=True, native_hooks=True, syncable=False,
+            instance=_autoswarm_instance, workspace_project=_autoswarm_project,
+        ),
         "codex": HostSpec(
             "codex", CAPABILITIES["codex"], CodexMcpWriter, CodexHookWriter,
             skill_writer=MemorySkillWriter, default_hooks=True,

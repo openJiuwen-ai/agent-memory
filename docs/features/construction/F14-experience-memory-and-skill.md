@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-11-05 |
+| 日期 | 2026-12-21 |
 | 影响范围 | `jiuwen_memory/construction/`（appraiser.py / appraiser_impl/ / curator.py / curator_impl/ / abstractor.py / abstractor_impl/ / experience.py / extractor_impl/experience_extractor.py / base.py / evolver_impl/ / bootstrap.py / common.py / prompt_registry.py / prompt_strategy.py / router.py）、`jiuwen_memory/common/experience.py`、`jiuwen_memory/common/`（type_def/raw.py、security/types.py、security/space_decision.py）、`jiuwen_memory/api/memory_api_impl/`（assembly / write_ops / pep_ops / query_ops / dreaming / local_memory_api）、`jiuwen_memory/control/`（types / kv_space_manager / space_aware_permission_manager / cloud_engine / pipeline / metadata_pipeline / application/space_lifecycle.py / jobs_impl/evolve_job.py / engine_impl/ / scheduler_impl/）、`jiuwen_memory/storage/kv_impl/encrypted_kv_store.py`、`jiuwen_memory_entry/core/handler.py` |
 | 测试基线 | `pytest -m unit` 全量通过；分文件见各部分「验证」；ruff 全绿 |
 | 组成 | 本文合并原「经验记忆写入链路」「经验记忆的周期整理」「技能归纳与使用反馈」「判定更新链完整版」四份文档（原 F09-F12，construction 域）；经验检索独立归档在 [经验记忆检索](../retrieval/F14-experience-retrieval.md) |
@@ -189,15 +189,35 @@ framework 字符串、extra 对象）与 extra 超限（> 32 键、键名 > 64 �
 
 值得提炼时至多三次模型调用（提炼、修正、分类）产出候选 `MemoryUnit`，交给
 现有流程做落点判定、去重判定与落盘（第 7 步不经新代码）。只提炼观察到成功的
-做法，失败的教训改写为正向做法。环境事实（fact）与条件动作（tip）各是一个
+做法；失败轨迹可以保留独立验证的事实或有效子步骤，不能凭失败推断替代方案有效。环境事实（fact）与条件动作（tip）各是一个
 抽取策略（`prompt_strategy.EXTRACTION_STRATEGY_KEY`），供去重判定按策略取规则。
 
 本算子构造候选时先用确定性规则 `is_executable_action` 标注可执行性，再做
-脱敏检查（正文命中主体相关取值即整条丢弃，仓库相对路径不误伤）和类别写入
+脱敏检查（标题或正文命中主体相关取值即整条丢弃，仓库相对路径不误伤）和类别写入
 上限过滤（达 850 的类别候选丢弃并记 dropped 计数）；可执行标记本身不作为
 此处丢弃候选的条件。条目不属于任何用户：scope 只
 填组织与经验空间，作者标记固定 `system:experience`；来源轨迹不记在条目上，
 由评价算子的 `finalize` 记复现事件。
+
+三段内置提示词分别为 `prompts.extract.experience`（提炼）、`experience_revise`
+（条件修正）和 `experience_classify`（分类），仍可通过现有注册配置覆盖。
+提炼规则区分请求、助手陈述与工具证据，保留环境和版本边界；验证范围不足时省略结论，
+不把先后关系当作根因。修正只产出旧建议已应用、失效条件明确且替代做法已验证的建议；
+不将局部失效泛化为普遍无效。分类结合标题与正文按直接任务目的选取类别，明确办公与
+分析、一般软件工程与 Agent 自身建设的边界，信息不足时允许 `other`。
+
+标题由提炼和修正模型独立输出，中文原则上不超过 20 字，其他语言使用简短具体的标题；
+不能截断正文或使用空泛类别名，标题结论不强于证据。事实输出为
+`facts: [{title, content}]`，做法输出为 `tips: [{title, condition, capability, action}]`。
+正文保留自包含信息，标题写入现有 `system_metadata.md_title`，分类输入包含标题与正文。
+兼容旧的事实字符串（含字符串数组）和不带标题的做法，缺标题时沿用页面正文派生标题；
+不回填已有经验。非法正文对象或缺失的动作字段丢弃，不将对象或 null 字符串化保存。
+
+选择复用 `md_title` 而不将标题拼入正文，避免影响原有条件动作模板及基于正文的查重。
+Portal 经验列表与详情返回独立 `title`，旧记录返回空标题并保留原有前端兜底。
+验证覆盖新旧响应混用、修正标题、标题脱敏、Markdown 元数据往返，以及两种存储模式下
+Portal 列表与详情的标题返回。提示词约束的语义质量仍需真实模型评估；本次不改变轨迹
+压缩、修正触发时机或增加逐条证据引用校验。
 
 #### 七、去重判定的策略范围（`DynamicEvolver.dedup_decisions`）
 

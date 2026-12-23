@@ -68,6 +68,17 @@ class ManagedConfiguration:
         self._check(security, "write")
         return self._service.request_model(changes)
 
+    def update_defaults_if(
+        self, changes: Mapping[str, Any], *, condition: Callable[[Mapping[str, Any]], bool],
+        security: RequestSecurityContext, persist=None,
+    ) -> dict[str, Any]:
+        """Evaluate a trusted host condition and update within the same configuration lock."""
+        self._check(security, "update_defaults_if")
+        result = self._service.update_defaults(changes, persist=persist, condition=condition)
+        if result is None:
+            return {"updated": False}
+        return {"updated": True, "version": result.snapshot.version, "applied": result.applied}
+
     def retry_publication(self, *, security: RequestSecurityContext) -> dict[str, Any]:
         self._check(security, "write")
         result = self._service.retry_publication()

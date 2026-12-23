@@ -26,7 +26,11 @@ from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import COORDS_KEY, Context, MemoryUnit, Scope
 from jiuwen_memory.common.type_def.memory_filter import matches_memory_unit
 from jiuwen_memory.storage.markdown import MarkdownStore
-from jiuwen_memory.storage.markdown_impl._md_path import collective_document_path, is_diary_filename
+from jiuwen_memory.storage.markdown_impl._md_path import (
+    collective_document_path,
+    is_agent_capability_document,
+    is_diary_filename,
+)
 from jiuwen_memory.storage.markdown_impl.profile_document import BASENAME as PROFILE_BASENAME
 from jiuwen_memory.storage.markdown_impl.profile_document import LONG_TERM_BASENAME
 
@@ -64,6 +68,8 @@ class MdOpsMixin:
         解析在 Engine 层，本层不拆 Context。返回前剥瞬态键（coords 等是判定输入 /
         路径解析依据，不是条目属性），与 ``add`` 出口同处置。
         """
+        if is_agent_capability_document(md_filename):
+            raise PermissionDeniedError("Agent capability documents require profile access")
         if whole_document:
             if line_range is not None:
                 raise ValidationError("Whole-document reads do not accept line_range")
@@ -175,6 +181,8 @@ class MdOpsMixin:
         ``ENTRY_RULES`` 登记 ``edit_md_file`` 触发 ``_ensure_space_state_allows``）。返回
         新 unit（旧版已标 SUPERSEDED）并剥瞬态键。
         """
+        if is_agent_capability_document(md_filename):
+            raise PermissionDeniedError("Agent capability documents require profile access")
         if revision is not None:
             _require_profile_document(context, md_filename)
             if old_text != "":

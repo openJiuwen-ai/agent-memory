@@ -472,6 +472,9 @@ class HostCapabilities:
 
 
 CAPABILITIES: dict[str, HostCapabilities] = {
+    "autoswarm": HostCapabilities(
+        "unsupported", "supported", "supported", "unsupported", "unsupported"
+    ),
     "codex": HostCapabilities("supported", "supported", "supported", "supported", "supported"),
     "dsh": HostCapabilities(
         "supported", "supported", "supported", "unsupported", "supported",

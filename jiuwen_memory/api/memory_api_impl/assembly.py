@@ -266,6 +266,7 @@ class _Kernel:
     kv: KVStore
     storage: StoreManager
     ingest_jobs: IngestJobController
+    profile_writer: Callable[..., Any] | None = field(default=None, kw_only=True, repr=False)
     space: SpaceManager | None = None
     audit: AuditLogger | None = None
     config_source: ConfigSource | None = None
@@ -416,6 +417,7 @@ class _ServerRuntime:
     audit: AuditLogger | None
     human_view: Any = None
     _space_maintenance: SpaceMaintenancePort | None = field(default=None, repr=False)
+    write_captured_user_profile: Callable[..., Any] = field(kw_only=True, repr=False)
 
     @property
     def api(self) -> MemoryAPI:
@@ -1366,7 +1368,7 @@ def _assemble_kernel(
 
         agent_skills = SkillFileOutput(**experience.params["skill_files"])
     project_shared_memory = _supports_project_shared_memory(storage, document_mode)
-    api = LocalMemoryAPI(
+    api, profile_writer = LocalMemoryAPI.with_capture_writer(
         agent_skills=agent_skills,
         agent_view_ports=agent_view_ports,
         engine=engine,
@@ -1527,6 +1529,7 @@ def _assemble_kernel(
     kernel = _Kernel(
         ctx=ctx,
         api=api,
+        profile_writer=profile_writer,
         kv=kv_store,
         storage=storage,
         ingest_jobs=ingest_jobs,
@@ -1871,12 +1874,15 @@ def _server_runtime_from_kernel(
         auto_security = security_runtime is AUTO_SECURITY_RUNTIME
         selected = kernel.security_runtime if auto_security else security_runtime
         _bind_server_security(kernel, selected, auto_security=auto_security)
+        if kernel.profile_writer is None:
+            raise ValidationError("Local profile writer is not assembled")
         facade = _ServerRuntime(
             runtime,
             selected,
             kernel.audit,
             kernel.human_view,
             kernel.api.space_maintenance_capability(),
+            write_captured_user_profile=kernel.profile_writer,
         )
         share_security_lifecycle(runtime, selected)
         if isinstance(selected, CloseableSecurityCapability) and not isinstance(

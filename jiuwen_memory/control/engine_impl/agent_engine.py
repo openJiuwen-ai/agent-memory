@@ -427,7 +427,9 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             "content": item.content, "modality": item.source.value,
         }, level=TraceLevel.DEBUG)
         units = self._ingestor.ingest([payload])
-        if meta.get("collective_destination"):
+        reviewed_profile = meta.get("memory_type") == "agent_capability"
+        structured_memory = bool(meta.get("collective_destination")) or reviewed_profile
+        if structured_memory:
             for unit in units:
                 unit.tier = MemoryTier.SEMANTIC
         check_ingest_cancelled()
@@ -447,7 +449,7 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         binding = video_binding or self._write_binding(units)
         classifier = binding.classifier if binding is not None else self._classifier
         direct_text = direct_kind and not infer and item.source == Modality.TEXT
-        if meta.get("collective_destination"):
+        if structured_memory:
             classifier = None
         elif direct_text and not meta.get("memory_type") and not meta.get("pipeline"):
             if self._domain_store.should_write_document():

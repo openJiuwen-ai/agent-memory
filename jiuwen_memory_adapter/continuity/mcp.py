@@ -366,6 +366,8 @@ def _wait_for_discovery(home, live_discovery):
 
 
 def _connect():
+    if os.environ.get("AUTOSWARM_CALL_ID"):
+        raise RuntimeError("AutoSwarm manages memory through its Hooks")
     http_url = os.environ.get("JIUWEN_MEMORY_HTTP_URL")
     if http_url:
         return _connect_portal(http_url)
@@ -399,10 +401,6 @@ def _connect():
             f"install record for {install!r} has no project; run `jiuwen-memory connect` "
             "again"
         )
-    discovery = _wait_for_discovery(home, live_discovery)
-    if _bridge_retired(home, _bridge_lock(discovery)):
-        raise ServiceUnavailable("the packaged bridge has stopped with its Worker")
-    token = token_path.read_text(encoding="utf-8").strip()
     connector_id = ""
     hooks = False
     source_app = ""
@@ -414,11 +412,17 @@ def _connect():
         connector_id = str(record.get("connector_id", ""))
         actor = record.get("actor", {})
         host = record.get("host")
+        if host == "autoswarm":
+            raise RuntimeError("AutoSwarm installations do not support memory MCP")
         source_app = host if isinstance(host, str) else ""
         hooks = bool(record.get("hooks", str(record.get("host", "")) == "codex"))
     except (OSError, ValueError):
         connector_id = ""
         source_app = ""
+    discovery = _wait_for_discovery(home, live_discovery)
+    if _bridge_retired(home, _bridge_lock(discovery)):
+        raise ServiceUnavailable("the packaged bridge has stopped with its Worker")
+    token = token_path.read_text(encoding="utf-8").strip()
     local = _LocalConnection(
         discovery,
         home,
@@ -610,7 +614,6 @@ def _apply_local_scope(
         if "context" in payload:
             raise ValueError("context is managed automatically in local MCP mode")
         payload["context"] = {"scope": dict(local_scope)}
-        return payload
     if name in _SCOPE_TOOLS:
         if "scope" in payload:
             raise ValueError("scope is managed automatically in local MCP mode")

@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-29 |
+| 最近一次修订日期 | 2026-12-30 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -80,6 +80,8 @@ failed，需要重试。此恢复不提交原生解析，图片 GET 也不触发
 429/503 最多重试三次，等待尊重 Retry-After 并限制在五秒内，会话失效立即停止后续重试。
 
 ## SDK 接续共享配置检查
+
+可信宿主的 Runtime 维护端口可注册已安装身份的接续连接，运行期注册与冲突约束见 [S11 的 continuity_connectors](S11-cross-agent-continuity.md#continuity_connectors)。该能力只供可信装配使用，不增加 MemoryAPI 方法或通用 HTTP/CLI/MCP 操作，不授予空间权限。
 
 公开包导出 `sdk_continuity_runtime_identity(config: dict) -> tuple[str, str]`，返回规范化的
 Registry 文件路径和有效配置摘要，供进程内 SDK 共享池判断是否可以复用 runtime。
@@ -158,15 +160,15 @@ Portal 可以用 project-only Scope 打开共享视图：入口校验通过后�
 | forget | 先复核当前记录，再调用 delete(FORGET)，返回实际处理的 ID |
 | search | 逐范围调用 MemoryAPI.search，每个结果再通过 get 读取最新授权正文和属性 |
 
-列表按 Scope 和记录 ID 固定排序。默认模式对每个候选范围执行一次授权读取，
+个人列表按写入时间 `t_ingest` 倒序排列，较新的记忆优先；时间相同按 Scope 和记录 ID 固定排序，缺少写入时间的记录排在末尾。默认模式对每个候选范围执行一次授权读取，
 跳过范围级拒绝，不在读取记录后吞掉鉴权或存储错误。跨 Scope 没有全局事务快照。聚合上限为10000条，超过则返回容量错误，不静默截断。
 默认按偏移量分页。非零 offset 必须携带第一次读取的 snapshot，成员或来源变化时返回冲突，要求重新分页。
 snapshot 检查成员和来源，不冻结正文，详情仍需重新读取。
 
 交互式浏览可改用 `extensions.personal.page_anchor` 读取最新列表中相邻的记录。
 此时请求 offset 必须为 0，snapshot 省略或为 null。锚点只接受 `{"after": key}` 或
-`{"before": key}`，其中 key 为按顺序排列的六个字符串
-`[org, space, user, agent, session, unit_id]`，最后一项非空。锚点只提供排序位置，
+`{"before": key}`，其中 key 为按顺序排列的六个或七个字符串
+`[org, space, user, agent, session, unit_id, t_ingest?]`，最后一项记录 ID 非空；第七项存在时为记忆写入时间 ISO 字符串，用于时间倒序定位。六段格式继续接受以兼容旧客户端。锚点只提供排序位置，
 不参与身份、范围发现或授权。按当前授权和全部筛选条件计算结果后，取严格晚于边界的前
 limit 条，或严格早于边界的最后 limit 条，均按原顺序返回。边界记录可已移除。
 指定方向已经没有记录时，向后翻返回当前末尾至多 limit 条，向前翻返回当前开头至多
@@ -1145,12 +1147,24 @@ target。调用方还必须在配置中显式选择 Schema Extractor 和 Schema 
 
 ##### 经验轨迹写入（mem2.0）
 
+AutoSwarm HTTP 适配的经验轨迹请求包含 `installation_binding`、`trajectory_id`、`session_id`、`trajectory` 和可选 `previous_trajectory_id`；`trajectory` 包含 `messages` 及可选 `context`、`retrieved`。HTTP 宿主绑定安装、固定项目、认证主体及会话标识，不接受调用方的 Scope、模型配置或外部评分。适配器从轨迹计算工具次数并直接调用现有 `add`。返回 `status=processed`、`created`、`unit_ids`；重复轨迹沿用内核幂等规则，`created=0` 也是正常结果。仅包含 `query` 的请求在部署经验落点内按类型检索至多三条经验并返回使用引用。HTTP 装配和安装空间授权只对 AutoSwarm 生效。设计见 [AutoSwarm 经验记忆接入](../features/entry/F15-autoswarm-experience.md)。
+
+AutoSwarm HTTP 的 `ensure`、`portal`、`recall` 和 `capture` 响应携带 `installation_binding`。Desk 将该标识保存在轨迹请求的 payload 顶层，随安装 ID 在重试和重启恢复时原样提交。标识仅用于比对原始绑定，不能替代安装凭据或指定项目。服务端按当前安装记录复核，标识缺失或失配的有效轨迹返回 `status=processed`、`created=0`、`unit_ids=[]`、`reason=installation_unavailable`。捕获模式独立按提交时的策略判断，仅 `all` 可写入。只含 `query` 的经验查询无需携带标识。
+
+AutoSwarm Agent 画像复用受信 `agent_capability` 写入分支。每条已复核样本带一个能力维度（`development`、`testing`、`data`、`research`、`office`、`multimodal`）、整数分数 1–5、验收结论、任务 ID 和复核版本；验收为真时分数为 3–5，拒收或失败时分数为 1–2。Portal 以每个任务最高复核版本作为一个样本，对有分数样本取算术平均并四舍五入到一位小数；无样本显示 3.0 并标记暂无样本。无评分的旧样本仍可查看详情，不计入平均值。用户评分覆盖按项目空间、Agent 和维度保存在记忆 home 的 `data/autoswarm-agent-profile-scores.json`，范围 1.0–5.0、精度一位小数；清除覆盖后显示自动平均值。完整分类、评分定义及 UI 行为见 [AutoSwarm HTTP 与经验记忆接入](../features/entry/F15-autoswarm-experience.md)。
+
 `add`（及 `add_async`/`batch_add*`）不新增方法承载经验轨迹——`system_metadata["memory_type"]="experience"` 即转入经验管线（落点鉴权见条目 24、生产者标记注入见条目 26；设计见 [经验记忆与技能沉淀](../features/construction/F14-experience-memory-and-skill.md)，判定更新链见 [经验记忆与技能沉淀](../features/construction/F14-experience-memory-and-skill.md)）：
 
 - **`content` 为轨迹 JSON 对象**：`messages` 必填（元素带 `role`）；`retrieved` 可选（`[{id, ref}]` 使用记录，与 `retrieved_count` 核对）；`context` 可选背景块（预定义字段 `turn` / `started_at` / `ended_at` / `end_state` / `project` / `model` / `framework` / `extra`，v3 §2.1）。
 - 工具调用以 `tool_calls[].id` 关联工具结果的 `tool_call_id`，名称和参数写入 `function.name` 与 `function.arguments`，参数采用 JSON 字符串。评价侧兼容已存轨迹把名称和参数直接放在调用对象上的格式。
 - **概要字段走 `system_metadata`**：`trajectory_id` 必填；`previous_trajectory_id`（反馈回填关联）、`tool_call_count`、`retrieved_count`、`external_score`（0-1，外部结果补报——轨迹已处理完时只按补报更新判定，不作为新轨迹）可选。
 - 原文与轨迹记录同级别加密（`/trajectories/` 键归 `raw_message` purpose，见 F10 第一部分决策十）；缺生产者标记（运维通道等主体维全空的调用方）按参数错误拒绝。
+
+经验抽取默认输出 `facts: [{title, content}]` 与
+`tips: [{title, condition, capability, action}]`；条件修正使用同一 tips 结构。
+独立标题保存在 `system_metadata.md_title`，正文保持原有事实或条件动作文本。
+兼容旧事实字符串、字符串数组和无标题做法。Portal 的经验列表项和详情返回
+`title` 字符串，无有效标题时为空，由页面沿用正文派生标题。
 
 ##### 动态抽取与巩固 prompt
 
@@ -2612,7 +2626,17 @@ API 返回终端。普通 HTTP `/v1`、CLI 与 MCP 机器工具不注册这些�
 
 共享与拆分索引不改变该外部语义；图拆分会丢失跨分片多跳，全文跨索引排序可能近似。派生状态陈旧可导致欠召回或排序偏差，返回内容须来自当前真源。归属/必需后端故障明确失败，图 Scope 变更未完成返回可重试错误。请求前置校验不代表业务逻辑已在当前版本实现。
 
+## AutoSwarm Agent 能力样本
+
+AutoSwarm HTTP adapter 在画像召回和写入中复用 `search` 和 `add`。Desk 现有 Python 宿主通过认证 HTTP 接收操作，固定主会话、安装和项目后使用同一 HttpServer 的内核完成读写。CLI 和宿主均验证主 Agent 的运行授权；宿主再次验证任务回执、派工关系及工作区，生产者和结果字段从真实回执生成。
+
+画像 `add` 使用空 `content`，`system_metadata` 包含 `memory_type=agent_capability`、`target_agent_id`、`source_app=autoswarm` 及单段 `sources`。来源段的 `id` 等于 `task_id`，`role=assistant`，`text` 承载任务摘要和验收证据。`user_metadata` 包含 `provider`、`outcome`（`completed` 或 `failed`）、`dimension`（`development`、`testing`、`data`、`research`、`office`、`multimodal 之一）、整数 `score`（1–5）、`task_id`、布尔值 `accepted`、正整数 `review_version` 和可选的 `model`。验收通过时分数为 3–5，拒收或失败时分数为 1–2。内核补齐 `agent_id`，写入 `tier=semantic`、`memory_class=long_term_memory` 的样本。幂等范围为安装作用域、验收者、目标 Agent、任务和版本。同版本不同内容返回冲突。
+
+画像 `search` 使用同一可信上下文和 `user_metadata.dimension` 条件，在当前安装项目内查询 `agent_capability` 并跳过已修订样本。普通 Search 和 List 排除该类型。只有经过安装身份核验的 AutoSwarm Portal 会话可列举和读取本安装、当前项目的画像样本。通用本机 Operator 和 JiuwenSwarm 均无此权限。Portal 对每个任务只计入最高复核版本，按维度计算有效样本的算术平均值并四舍五入到一位小数；无带分数样本时显示 3.0 和“暂无样本”。旧样本仍可显示在历史详情中，但不计入均值。用户可按项目、Agent 和维度设置 1.0–5.0 的一位小数覆盖值；覆盖启用时作为显示分数，清除后恢复系统均值。覆盖值保存在记忆 home 的 `data/autoswarm-agent-profile-scores.json`，不改写画像样本。
+
 ## 群体文档入口
+
+### 通用群体记忆
 
 `add` 与 `add_async` 通过 `system_metadata["sources"]` 接收瞬态来源对象数组。每段含 `id`、`role`（`user`、`agent` 或 `assistant`）和 `text`。带来源的调用使用空 `content`。来源与 `coords` 在入口校验，自动抽取的原始来源正文不直接存入条目。签名及 HTTP 顶层字段沿用原接口。
 

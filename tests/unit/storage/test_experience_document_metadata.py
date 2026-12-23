@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from jiuwen_memory.common.type_def import MD_FILENAME_KEY, MemoryUnit, Scope, Segment
+from jiuwen_memory.common.type_def import MD_FILENAME_KEY, MD_TITLE_KEY, MemoryUnit, Scope, Segment
 from jiuwen_memory.storage.markdown_impl import experience_blocks as blocks
 from jiuwen_memory.storage.markdown_impl.local_markdown_store import LocalMarkdownStore
 from tests.support.whitebox import private
@@ -21,6 +21,7 @@ def _experience(unit_id, content):
 def test_experience_update_preserves_metadata_and_multiline_body(tmp_path):
     store = LocalMarkdownStore(root=str(tmp_path))
     unit = _experience("first", "Original lesson")
+    unit.system_metadata[MD_TITLE_KEY] = "Original lesson title"
     relative = "memory/experience/EXPERIENCE.md"
     document = tmp_path / relative
     store.write(unit.scope, [unit])
@@ -34,6 +35,7 @@ def test_experience_update_preserves_metadata_and_multiline_body(tmp_path):
     assert found.scope == unit.scope
     assert found.content == updated.content
     assert found.system_metadata["category"] == "other"
+    assert found.system_metadata[MD_TITLE_KEY] == "Original lesson title"
 
 
 def test_markdown_text_can_be_edited_without_changing_identity(tmp_path):

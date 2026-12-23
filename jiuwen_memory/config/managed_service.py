@@ -420,9 +420,11 @@ class ManagedConfigService:
             ):
                 raise ValidationError("configuration not applied")
 
-    def update_defaults(self, changes: Mapping[str, Any], *, persist=None):
+    def update_defaults(self, changes: Mapping[str, Any], *, persist=None, condition=None):
         """更新宿主提供的完整模型连接；用户覆盖保留，默认凭据不另行落库。"""
         with self._lock:
+            if condition is not None and condition(self.read()) is not True:
+                return None
             self._fields.validate(changes)
             instances = {self._fields.fields[key].instance for key in changes}
             for name in instances:
