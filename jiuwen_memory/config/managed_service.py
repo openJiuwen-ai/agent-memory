@@ -6,7 +6,8 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping, Sequence
-from threading import RLock
+from dataclasses import replace
+from threading import BoundedSemaphore, RLock
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -16,7 +17,7 @@ from jiuwen_memory.common._support import (
     require_ca_file,
     require_https,
 )
-from jiuwen_memory.common.errors import ConflictError, ValidationError
+from jiuwen_memory.common.errors import ConflictError, RateLimitedError, ValidationError
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.security.types import SecretValue, reveal_secret
 from jiuwen_memory.config.binding import resolve_connection_url
@@ -28,6 +29,9 @@ _LOG = get_logger(__name__)
 _ENDPOINT_FIELDS = ("llm_base_url", "llm_api_key", "llm_model")
 _ENDPOINT_CHANGE_ERROR = "更换模型服务时，请一起填写服务网址、API Key 和模型名。"
 _CREDENTIAL_PREFIX = "memory-portal-endpoint-v1:"
+# 试连必须短于共享 Portal 的 300 秒转发期限，且不继承正式模型的超时、重试与并发。
+_CONNECTION_TEST_TIMEOUT_SECONDS = 15
+_CONNECTION_TEST_MAX_CONCURRENCY = 4
 
 
 def _model_url(context, name):
@@ -80,6 +84,7 @@ class ManagedConfigService:
         self._source = runtime_source
         self._locked_keys = locked_keys
         self._lock = RLock()
+        self._connection_test_slots = BoundedSemaphore(_CONNECTION_TEST_MAX_CONCURRENCY)
         self.credentials = None
         self._credential_reason = "宿主未提供可靠凭据持久化能力"
         create = getattr(store, "credential_store", None)
@@ -598,7 +603,28 @@ class ManagedConfigService:
             self._validate_context(context)
             from jiuwen_memory.config.model_runtime import build_isolated_model
 
-            model_client = build_isolated_model(context, model)
+            probe_spec = context.lookup("llm", model)
+            probe_context = replace(
+                context,
+                namespaces={
+                    **context.namespaces,
+                    "llm": {
+                        **context.namespaces["llm"],
+                        model: replace(probe_spec, params={
+                            **probe_spec.params,
+                            "llm_timeout": _CONNECTION_TEST_TIMEOUT_SECONDS,
+                            "llm_max_retries": 0,
+                        }),
+                    },
+                },
+            )
+            if not self._connection_test_slots.acquire(blocking=False):
+                raise RateLimitedError("model connection test capacity exhausted")
+            try:
+                model_client = build_isolated_model(probe_context, model)
+            except BaseException:
+                self._connection_test_slots.release()
+                raise
         try:
             try:
                 model_client.health()
@@ -610,15 +636,18 @@ class ManagedConfigService:
                 return {"ok": False}
             return {"ok": True}
         finally:
-            close = getattr(model_client, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception as error:
-                    _LOG.warning(
-                        "model configuration test cleanup failed: model=%s error_type=%s",
-                        model, type(error).__name__,
-                    )
+            try:
+                close = getattr(model_client, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception as error:
+                        _LOG.warning(
+                            "model configuration test cleanup failed: model=%s error_type=%s",
+                            model, type(error).__name__,
+                        )
+            finally:
+                self._connection_test_slots.release()
 
 
 def _safe_url(value):

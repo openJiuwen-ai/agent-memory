@@ -1,7 +1,7 @@
 """Actual LLM wrappers, frozen configuration and encrypted persistence; only HTTP SDK is fake."""
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Condition, Event, Lock
 from types import SimpleNamespace
 
 import pytest
@@ -219,6 +219,84 @@ def test_connection_test_requires_complete_draft_endpoint(
         assert len(clients[0]) == before
         assert SQLiteOverlayStore(tmp_path / "config.db").read().version == 0
     finally:
+        runtime.close()
+
+
+def test_connection_test_overrides_draft_timeout_and_retries(tmp_path, clients):
+    runtime = runtime_at(tmp_path / "config.db")
+    try:
+        result = runtime.configuration.test_model(
+            "default",
+            {
+                "llm.default.params.llm_timeout": 120,
+                "llm.default.params.llm_max_retries": 5,
+            },
+            security=object(),
+        )
+        assert result == {"ok": True}
+        probe = clients[0][-1]
+        assert probe.settings["timeout"].read == 15
+        assert probe.settings["max_retries"] == 0
+        assert probe.closed
+        assert SQLiteOverlayStore(tmp_path / "config.db").read().version == 0
+    finally:
+        runtime.close()
+
+
+def test_connection_test_bounds_concurrent_probes_and_releases_slots(
+    tmp_path, clients, monkeypatch,
+):
+    from jiuwen_memory.common.errors import RateLimitedError
+    from jiuwen_memory.config import managed_service, model_runtime
+
+    runtime = runtime_at(tmp_path / "config.db")
+    active = []
+    changed = Condition(Lock())
+    release = Event()
+    closed = []
+
+    class Probe:
+        def health(self):
+            with changed:
+                active.append(self)
+                changed.notify_all()
+            assert release.wait(5)
+
+        def close(self):
+            closed.append(self)
+            with changed:
+                active.remove(self)
+                changed.notify_all()
+
+    def build(context, name):
+        return Probe()
+
+    def broken(context, name):
+        raise RuntimeError("synthetic builder failure")
+
+    limit = managed_service._CONNECTION_TEST_MAX_CONCURRENCY
+    monkeypatch.setattr(model_runtime, "build_isolated_model", build)
+    try:
+        with ThreadPoolExecutor(limit) as executor:
+            futures = [
+                executor.submit(runtime.configuration.test_model, "default", {}, security=object())
+                for _ in range(limit)
+            ]
+            with changed:
+                assert changed.wait_for(lambda: len(active) == limit, timeout=5)
+            with pytest.raises(RateLimitedError):
+                runtime.configuration.test_model("default", {}, security=object())
+            release.set()
+            assert [future.result(timeout=5) for future in futures] == [{"ok": True}] * limit
+        assert len(closed) == limit
+        monkeypatch.setattr(model_runtime, "build_isolated_model", broken)
+        for _ in range(limit + 1):
+            with pytest.raises(RuntimeError, match="synthetic builder failure"):
+                runtime.configuration.test_model("default", {}, security=object())
+        monkeypatch.setattr(model_runtime, "build_isolated_model", build)
+        assert runtime.configuration.test_model("default", {}, security=object()) == {"ok": True}
+    finally:
+        release.set()
         runtime.close()
 
 

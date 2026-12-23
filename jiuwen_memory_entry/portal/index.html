@@ -2589,9 +2589,7 @@ async function testModelConnection(name){
   if(modelTestStates.get(key)?.state==='testing')return;
   let modelChanges={},modelRestores=[];
   try{
-    modelChanges=Object.fromEntries(
-      Object.entries(changes()).filter(([fieldKey])=>fieldModelName(fieldKey)===name),
-    );
+    modelChanges=changes(name);
     modelRestores=[...restores].filter(fieldKey=>fieldModelName(fieldKey)===name);
   }catch(e){
     setModelTestState(name,{state:'error',message:errorText(e)});
@@ -2745,7 +2743,7 @@ async function loadSettings(message,{refreshInstances=true}={}){
     if(sequence===settingsRequest){settingsLoading=false;syncSettingsControls();}
   }
 }
-function changes(){const result={};for(const [key,value]of drafts){if(key.endsWith('.llm_api_key')&&!value)continue;if(key.endsWith('.llm_base_url')&&!value.trim())continue;if(key.endsWith('.enable_thinking'))result[key]=value==='true';else if(/\.(llm_temperature|llm_max_tokens|llm_timeout|llm_max_retries)$/.test(key)){if(!String(value).trim()||!Number.isFinite(Number(value)))throw portalError(msg('invalidNumber',fieldLabel(key)));result[key]=Number(value);}else result[key]=value;}return result;}
+function changes(model){const result={};for(const [key,value]of drafts){if(model!==undefined&&fieldModelName(key)!==model)continue;if(key.endsWith('.llm_api_key')&&!value)continue;if(key.endsWith('.llm_base_url')&&!value.trim())continue;if(key.endsWith('.enable_thinking'))result[key]=value==='true';else if(/\.(llm_temperature|llm_max_tokens|llm_timeout|llm_max_retries)$/.test(key)){if(!String(value).trim()||!Number.isFinite(Number(value)))throw portalError(msg('invalidNumber',fieldLabel(key)));result[key]=Number(value);}else result[key]=value;}return result;}
 let agentState = null, agentRequest = 0, agentPoll, agentSending = false, agentFailures = 0;
 let disconnectTarget = null, disconnectRow = null, setupClient = null, agentPending = null;
 const agentVerifications = new Map();

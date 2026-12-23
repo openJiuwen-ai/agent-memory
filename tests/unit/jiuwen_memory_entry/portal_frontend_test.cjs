@@ -1105,6 +1105,29 @@ async function sharedPageTestConnectionTargetsSelectedInstance() {
   assert.equal(page.run("modelTestControls.get('default').status.textContent"),'连接成功');
 }
 
+async function settingsTestConnectionIgnoresOtherModelInvalidDrafts() {
+  const calls=[];
+  const page=setup(async (action, body)=>{
+    if(action==='read_config')return response({
+      available:true, version:1, apply_state:'applied', fields:modelFields(),
+    });
+    if(action==='test_config'){calls.push({action, body}); return response({ok:true});}
+    throw Error(action);
+  });
+  await page.run("switchTab('settings')");
+  page.run("drafts.set('llm.default.params.llm_model','draft-model');"
+    +"drafts.set('llm.alt.params.llm_timeout','');");
+  await page.run("modelTestControls.get('default').button.onclick()");
+  assert.deepEqual(calls, [{
+    action:'test_config',
+    body:{model:'default', changes:{'llm.default.params.llm_model':'draft-model'}, restore:[]},
+  }]);
+  assert.equal(page.run("modelTestControls.get('default').status.textContent"),'连接成功');
+  page.get('preview').onclick();
+  assert.match(page.get('notice').textContent,/请求超时（秒）需要有效数字/);
+  assert.equal(page.get('save').hidden,true,'preview must still reject invalid drafts of other models');
+}
+
 async function stalePreview() {
   let version = 1;
   let base = 1;
@@ -3299,6 +3322,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await settingsTestConnectionUsesDraftAndKeepsSaveIndependent();
   await settingsTestConnectionClearsStaleResultsAndShowsErrors();
   await sharedPageTestConnectionTargetsSelectedInstance();
+  await settingsTestConnectionIgnoresOtherModelInvalidDrafts();
   await detailContent();
   await rowActionsUseFreshLifecycleAndContent();
   await expiredReferenceOffersListRefresh();
