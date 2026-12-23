@@ -388,12 +388,6 @@ ul.portrait-object-list li::before {
     .settings-group-heading { margin-bottom:16px; gap:10px; }
     .settings-group-heading h2 { font-size:16px; overflow-wrap:anywhere; }
     .settings-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px 20px; }
-    .settings-advanced { margin-top:14px; }
-    .settings-advanced > summary { display:flex; align-items:center; gap:8px; padding:4px 0; list-style:none; color:var(--color-text-primary); font-size:13px; font-weight:600; }
-    .settings-advanced > summary::-webkit-details-marker { display:none; }
-    .settings-advanced > summary::after { content:""; width:6px; height:6px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg) translate(-1px,-1px); }
-    .settings-advanced[open] > summary::after { transform:rotate(225deg) translate(-1px,-1px); }
-    .settings-advanced .settings-fields { grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; }
     .setting-field { min-width:0; }
     .setting-field-heading { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 8px; align-items:baseline; margin-bottom:6px; }
     .setting-field-heading label { display:flex; flex-wrap:wrap; gap:4px 8px; align-items:baseline; margin:0; color:inherit; font-size:13px; }
@@ -404,14 +398,6 @@ ul.portrait-object-list li::before {
     .setting-field input[list]::-webkit-calendar-picker-indicator { opacity:1; cursor:pointer; }
     .field-state { color:#397346; font-size:11px; }
     .field-state.draft { color:#82500d; }
-    .setting-stepper { display:flex; min-height:30px; border:1px solid #c8c8c8; border-radius:6px; background:var(--surface); }
-    .setting-stepper:focus-within { border-color:var(--accent); }
-    .setting-stepper input { min-height:28px; border:0; border-radius:0; text-align:center; appearance:textfield; }
-    .setting-stepper input::-webkit-inner-spin-button,.setting-stepper input::-webkit-outer-spin-button { appearance:none; }
-    .setting-stepper button { flex:none; width:32px; min-height:28px; padding:0; border:0; background:transparent; color:#666; font-size:17px; }
-    .setting-stepper button:first-child { border-right:1px solid #eee; border-radius:5px 0 0 5px; }
-    .setting-stepper button:last-child { border-left:1px solid #eee; border-radius:0 5px 5px 0; }
-    .setting-stepper button:not(:disabled):hover { background:#f2f2f2; color:var(--color-text-primary); }
     .settings-status { align-items:baseline; }
     .settings-status:has(#configuration-state:not(:empty),#apply-settings:not([hidden])) { margin-top:20px; }
     .config-state { color:var(--muted); font-size:12px; }
@@ -480,8 +466,7 @@ ul.portrait-object-list li::before {
     .reading-switch button { font-size:11px; min-height:26px; padding:3px 9px; }
     .reading-switch button[aria-pressed=true] { background:#f0f0f0; }
     @media(max-width:760px) { .app-shell { display:block; } .module-sidebar { position:static; height:auto; padding:14px 16px 10px; border-right:0; border-bottom:1px solid var(--line); } .brand { padding:0 0 12px; } .brand strong { font-size:15px; } nav { display:flex; gap:4px; overflow-x:auto; } nav button { width:auto; flex:0 0 auto; justify-content:center; padding:8px 4px; font-size:12px; min-height:34px; } nav button svg { display:none; } h1 { font-size:22px; } .page-heading { gap:12px; margin-bottom:24px; } .page-heading p { max-width:230px; font-size:12px; } .memory-list.grid-view { grid-template-columns:1fr; } .memory-row { padding:14px; } .memory-title { font-size:13px; } .memory-preview { font-size:12px; } .list-tools { gap:6px; flex-wrap:wrap; } .pager { flex-wrap:wrap; gap:10px; } .pager .page-size-group { order:3; width:100%; } .batch-bar { gap:6px; } .batch-bar strong { flex-basis:100%; } .dialog-header,.dialog-body { padding:20px; } .dialog-footer { padding:16px 20px; } .detail-pane { padding:20px; } .mapping th,.mapping td { padding:9px 4px; } }
-    @container (max-width:680px) { .settings-advanced .settings-fields { grid-template-columns:repeat(2,minmax(0,1fr)); } }
-    @container (max-width:480px) { .settings-fields,.settings-advanced .settings-fields { grid-template-columns:1fr; } }
+    @container (max-width:480px) { .settings-fields { grid-template-columns:1fr; } }
     @media(max-width:600px) { .settings-instance { width:100%; } }
     @media(max-width:760px) {
       .memory-heading-actions { gap:6px; flex-wrap:wrap; justify-content:flex-end; }
@@ -1516,12 +1501,6 @@ const messages = {
   modelProvider: ["模型提供方", "Model Provider"],
   modelName: ["模型名称", "Model Name"],
   modelUrl: ["服务地址", "Service URL"],
-  temperature: ["温度", "Temperature"],
-  maxTokens: ["最大输出 Token", "Max Output Tokens"],
-  generationDefaultsHint: ["温度和最大输出 Token 是默认值，仅用于未显式指定这些参数的请求；记忆抽取等任务使用任务自身的温度和输出预算。保存成功不表示这些任务参数被覆盖。", "Temperature and max output tokens are defaults for requests that do not explicitly set them. Tasks such as memory extraction use their own temperature and output budget. Saving does not override those task parameters."],
-  requestTimeout: ["请求超时（秒）", "Request Timeout (seconds)"],
-  maxRetries: ["失败重试次数", "Max Retries"],
-  thinkingMode: ["思考模式", "Thinking Mode"],
   instanceDraftCount: [n => `当前实例有 ${n} 项更改尚未保存`, n => `${n} unsaved ${n === 1 ? 'change' : 'changes'} in this instance`],
   noInstanceDrafts: ["当前实例没有待保存的更改", "No unsaved changes in this instance"],
   draftCount: [n => `${n} 项更改尚未保存`, n => `${n} unsaved ${n === 1 ? 'change' : 'changes'}`],
@@ -1548,12 +1527,9 @@ const messages = {
   endpointHint: ["当前值只显示协议、域名和端口。修改时请填写完整网址。换服务时请同时填写对应的 API Key 和模型名。", "The displayed URL shows the scheme, hostname, and port. Enter the full URL to edit it. When changing services, also enter the corresponding API key and model name."],
   reassemblyHint: ["此项需要重新装配；请按宿主原启动方式重新加载。", "Restart the host using its usual startup method to apply this setting."],
   restoreStartup: ["恢复启动值", "Restore Startup Value"],
-  decreaseSetting: [name => `减少${name}`, name => `Decrease ${name}`],
-  increaseSetting: [name => `增加${name}`, name => `Increase ${name}`],
   notSet: ["未设置", "Not set"],
   defaultModel: ["主模型", "Default Model"],
   namedModel: ["具名模型", "Named Model"],
-  advancedParameters: ["高级参数", "Advanced Parameters"],
   settingsUnavailableHint: ["当前实例使用启动配置。若需在运行时修改，请由宿主启用模型配置管理。", "This instance uses its startup settings. The host can enable model configuration to allow changes at runtime."],
   settingsUnavailable: ["当前实例未启用可写配置", "Model settings are read-only in this instance"],
   unknown: ["未知", "Unknown"],
@@ -1564,7 +1540,6 @@ const messages = {
   instanceUnavailable: ["配置实例已不可用，请刷新配置或选择其他实例。", "This instance is unavailable. Refresh the settings or choose another instance."],
   settingsLoadFailed: ["无法读取设置", "Could not read settings"],
   settingsLoadError: [error => `无法读取设置：${error}`, error => `Could not read settings: ${error}`],
-  invalidNumber: [field => `${field}需要有效数字`, field => `Enter a valid number for ${field}`],
   credentialReplacement: [field => `${field}: 替换凭据（不显示原文）`, field => `${field}: Replace credential (value hidden)`],
   fieldChange: [(field, model, before, after) => `${field} · ${model}: ${before} → ${after}`, (field, model, before, after) => `${field} · ${model}: ${before} → ${after}`],
   restoreCredential: ["恢复启动凭据", "Restore startup credential"],
@@ -2349,15 +2324,12 @@ async function refreshAfterMutation(){
 }
 const fieldLabels=new Map([
   ['target',msg('modelProvider')], ['llm_model',msg('modelName')], ['llm_base_url',msg('modelUrl')], ['llm_api_key','API Key'],
-  ['llm_temperature',msg('temperature')], ['llm_max_tokens',msg('maxTokens')], ['llm_timeout',msg('requestTimeout')],
-  ['llm_max_retries',msg('maxRetries')], ['enable_thinking',msg('thinkingMode')],
 ]);
 function fieldLabel(key){
   return fieldLabels.get(key.split('.').pop())??key;
 }
 function configValue(value){return value==null?msg('notSet'):String(value);}
 function invalidatePreview(message=''){preview=null;$('save').hidden=true;setText($('diff'),message);}
-function changesGenerationDefaults(keys){return keys.some(key=>/\.(llm_temperature|llm_max_tokens)$/.test(key));}
 function updateDraftSummary(){
   const count=new Set([...drafts.keys(),...restores]).size;
   let otherCount=0;
@@ -2377,10 +2349,8 @@ const providerLabels=new Map([
 function inputFor(field){
   const key=field.key,value=restores.has(key)?field.base:(drafts.has(key)?drafts.get(key):(field.has_override&&!field.endpoint_ignored?field.saved:field.base));let input;
   if(key.endsWith('.target')){input=node('select');for(const v of field.options||[])input.add(option(providerLabels.get(v)??v,v));input.value=value||'echo';}
-  else if(key.endsWith('.enable_thinking')){input=node('select');input.add(option(msg('off'),'false'));input.add(option(msg('on'),'true'));input.value=String(value===true||value==='true');}
   else{
-    input=node('input');input.type=field.secret?'password':/\.(llm_temperature|llm_max_tokens|llm_timeout|llm_max_retries)$/.test(key)?'number':'text';input.autocomplete='new-password';
-    if(input.type==='number')input.step=key.endsWith('llm_temperature')?'0.1':key.endsWith('llm_timeout')?'any':'1';
+    input=node('input');input.type=field.secret?'password':'text';input.autocomplete='new-password';
     if(key.endsWith('llm_base_url')){
       input.value=drafts.get(key)||'';
       const stored=field.endpoint_ignored?field.effective:field.saved;
@@ -2397,45 +2367,11 @@ function inputFor(field){
   input.addEventListener('input',()=>{
     restores.delete(key);drafts.set(key,input.value);invalidatePreview();updateDraftSummary();
     const state=$('state-'+key);if(state){setText(state,msg('unsaved'));state.classList.add('draft');}
-    if(key.endsWith('.target')){if(input.value!=='dashscope'){const thinking=key.slice(0,-7)+'.params.enable_thinking';drafts.delete(thinking);restores.delete(thinking);}renderSettings();}
+    if(key.endsWith('.target'))renderSettings();
   });return input;
 }
-const numericSteppers=new Map([['llm_max_tokens',1],['llm_timeout',1],['llm_max_retries',0]]);
 function applySettingControlState(control){
-  control.disabled=saving||settingsLoading||!configAvailable||control.dataset.readonly==='1'||control.dataset.atLimit==='1';
-}
-function settingStepper(input,parameter){
-  const minimum=numericSteppers.get(parameter);
-  const name=fieldLabel(parameter);
-  function nextValue(direction){
-    if(input.value==='')return direction>0?minimum:null;
-    const current=Number(input.value),value=current+direction;
-    const valid=parameter==='llm_timeout'?value>0:Number.isSafeInteger(value)&&value>=minimum;
-    return Number.isFinite(value)&&valid&&value!==current?value:null;
-  }
-  const control=node('div',undefined,'setting-stepper');
-  const steps=[[-1,'−','decreaseSetting'],[1,'+','increaseSetting']].map(([direction,text,key])=>{
-    const step=button(text,()=>{
-      const value=nextValue(direction);
-      if(step.disabled||value===null)return;
-      input.value=String(value);
-      input.dispatchEvent(new Event('input',{bubbles:true}));
-    });
-    setText(step,msg(key,name),'aria-label');
-    step.dataset.readonly=input.dataset.readonly;
-    settingControls.push(step);
-    return [direction,step];
-  });
-  function updateSteps(){
-    for(const [direction,step] of steps){
-      step.dataset.atLimit=nextValue(direction)===null?'1':'0';
-      applySettingControlState(step);
-    }
-  }
-  input.addEventListener('input',updateSteps);
-  updateSteps();
-  control.append(steps[0][1],input,steps[1][1]);
-  return control;
+  control.disabled=saving||settingsLoading||!configAvailable||control.dataset.readonly==='1';
 }
 function addSettingsSuggestions(box,input,field){
   const suggestions=new Set([...(field.options||[]),field.base,field.endpoint_ignored?field.effective:field.saved]
@@ -2464,7 +2400,6 @@ function renderField(field){
   const hint=field.reason?(fieldReasonLabels.get(field.reason)??field.reason)
     :field.secret?msg('secretHint')
     :parameter==='llm_base_url'?msg('endpointHint')
-    :changesGenerationDefaults([field.key])?msg('generationDefaultsHint')
     :field.requires_reassembly?msg('reassemblyHint'):null;
   if(hint){
     setText(label,hint,'title');
@@ -2484,7 +2419,7 @@ function renderField(field){
     settingControls.push(reset);
     heading.append(reset);
   }
-  box.append(heading,numericSteppers.has(parameter)?settingStepper(input,parameter):input);
+  box.append(heading,input);
   if(parameter==='llm_model'||parameter==='llm_base_url')addSettingsSuggestions(box,input,field);
   return box;
 }
@@ -2493,7 +2428,6 @@ function fieldModelName(key){
 }
 function renderSettings(){
   const root=$('settings-list');
-  const expanded=new Set(Array.from(root.querySelectorAll('details[open]'), section=>section.dataset.model));
   root.replaceChildren();
   settingControls=[];
   const groups=new Map();
@@ -2502,14 +2436,12 @@ function renderSettings(){
     if(!groups.has(name))groups.set(name,[]);
     groups.get(name).push(field);
   }
-  const advancedParameters=new Set(['llm_temperature',...numericSteppers.keys(),'enable_thinking']);
   for(const [name,modelFields] of groups){
     if(videoModelSettingsAvailable&&name==='video_vision'&&modelFields.every(field=>!field.writable))continue;
     const group=node('section',undefined,'settings-group');
     const heading=node('div',undefined,'row settings-group-heading');
     heading.append(node('h2',name==='default'?msg('defaultModel'):name),node('span',name==='default'?'default':msg('namedModel'),'badge'));
     const basic=node('div',undefined,'settings-fields');
-    const extra=node('div',undefined,'settings-fields');
     for(const field of modelFields){
       if(field.visible_for_targets?.length){
         const targetKey='llm.'+name+'.target';
@@ -2517,17 +2449,9 @@ function renderSettings(){
         const current=restores.has(targetKey)?target?.base:drafts.get(targetKey)??(target?.has_override&&!target.endpoint_ignored?target.saved:target?.base);
         if(!field.visible_for_targets.includes(current))continue;
       }
-      const list=advancedParameters.has(field.key.split('.').pop())?extra:basic;
-      list.append(renderField(field));
+      basic.append(renderField(field));
     }
     group.append(heading,basic);
-    if(extra.childElementCount){
-      const advanced=node('details',undefined,'settings-advanced');
-      advanced.dataset.model=name;
-      advanced.open=expanded.has(name);
-      advanced.append(node('summary',msg('advancedParameters')),extra);
-      group.append(advanced);
-    }
     root.append(group);
   }
   updateDraftSummary();
@@ -2594,7 +2518,7 @@ async function loadSettings(message,{refreshInstances=true}={}){
       ?msg('endpointIgnored')
       :settingsNeedApply?msg('applyPending',data.version,data.applied_version??msg('unknown')):'';
     setConfigurationStatus(state,state?'pending':'');
-    fields=data.fields.filter(field=>!field.key.startsWith('prompts.'));
+    fields=data.fields.filter(field=>field.key.startsWith('llm.')&&fieldLabels.has(field.key.split('.').pop()));
     notice(data.ignored_overrides?msg('ignoredOverrides'):'');
     invalidatePreview(message??(settingsLoaded&&(drafts.size||restores.size)?msg('settingsRefreshed'):''));
     settingsLoaded=true;
@@ -2610,7 +2534,7 @@ async function loadSettings(message,{refreshInstances=true}={}){
     if(sequence===settingsRequest){settingsLoading=false;syncSettingsControls();}
   }
 }
-function changes(){const result={};for(const [key,value]of drafts){if(key.endsWith('.llm_api_key')&&!value)continue;if(key.endsWith('.llm_base_url')&&!value.trim())continue;if(key.endsWith('.enable_thinking'))result[key]=value==='true';else if(/\.(llm_temperature|llm_max_tokens|llm_timeout|llm_max_retries)$/.test(key)){if(!String(value).trim()||!Number.isFinite(Number(value)))throw portalError(msg('invalidNumber',fieldLabel(key)));result[key]=Number(value);}else result[key]=value;}return result;}
+function changes(){const result={};for(const [key,value]of drafts){if(!fields.some(field=>field.key===key))continue;if(key.endsWith('.llm_api_key')&&!value)continue;if(key.endsWith('.llm_base_url')&&!value.trim())continue;result[key]=value;}return result;}
 let agentState = null, agentRequest = 0, agentPoll, agentSending = false, agentFailures = 0;
 let disconnectTarget = null, disconnectRow = null, setupClient = null, agentPending = null;
 const agentVerifications = new Map();
@@ -3738,7 +3662,6 @@ $('preview').onclick=()=>{
     if(!lines.length){invalidatePreview(msg('noChangesToSubmit'));return;}
     preview={instanceId:settingsInstance,version,changes:c,restores:[...restores]};
     const heading=sharedPortal?[msg('previewInstance',settingsInstance)]:[];
-    if(changesGenerationDefaults([...Object.keys(c),...restores]))lines.push(msg('generationDefaultsHint'));
     setText($('diff'),joinText([...heading,msg('confirmChanges'),...lines],'\n'));
     $('save').hidden=false;
     $('save').focus();
@@ -3757,10 +3680,7 @@ $('save').onclick=async()=>{
       if(drafts.get(key)===submittedDrafts.get(key))drafts.delete(key);
     }
     for(const key of submittedRestores)restores.delete(key);
-    const confirmation=msg(saved.applied?'settingsSaved':'settingsApplyFailed');
-    const scope=saved.applied&&changesGenerationDefaults([...Object.keys(submitted),...submittedRestores])
-      ?joinText([confirmation,msg('generationDefaultsHint')],'\n'):confirmation;
-    await loadSettings(scope,{refreshInstances:false});
+    await loadSettings(msg(saved.applied?'settingsSaved':'settingsApplyFailed'),{refreshInstances:false});
   }catch(e){
     if(e.status===409)await loadSettings(msg('settingsConflict'),{refreshInstances:false});
     else {
