@@ -6,7 +6,7 @@
 |---|---|
 | 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md) |
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-22 |
+| 最近一次修订日期 | 2026-12-23 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
@@ -183,6 +183,26 @@ ConfigSource／PromptRegistry 的读取规则和文档 agent_llm 内置模板使
    已访问远端服务。默认值不覆盖单次调用明确传入的 options。
 6. 刷新配置或发生冲突后，旧预览失效；草稿保留，重新比较最新值后才能提交。前端禁用
    控件不能代替后端版本、字段和权限校验。
+
+### 模型连接测试
+
+保存仍不自动探活；用户显式调用 `test_model`（HTTP `POST /v1/test_config`）测试当前
+草稿。请求为 `model`、可选的 `changes` 和 `restore`，每次调用要求与保存相同的
+`write` 授权；字段只能属于被测模型且可写，`changes` 与 `restore` 互斥，其余校验规则
+与保存一致（字段值、提供方温度、完整端点、出站地址策略与 TLS/CA）。
+
+候选覆盖在内存中合并当前保存覆盖、草稿修改与恢复项，不提交版本、不调用应用发布、
+不改变运行客户端。草稿 API Key 只在内存候选上下文中使用，不写入凭据库或配置库；
+未提交新 Key 时沿用与地址匹配的已保存或启动凭据；更换服务地址仍须同次提供完整
+网址、非空 API Key 和模型名。服务端在释放配置锁后构造临时隔离客户端并调用现有
+`health()`（OpenAI 兼容/DashScope 为一次最小 chat 请求，echo 直接成功），随后关闭
+临时客户端。试连不沿用保存或草稿中的 `llm_timeout` / `llm_max_retries`：临时客户端
+固定单次 15 秒超时、0 次重试，且单个配置服务同时最多执行 4 个探测；满额时新探测返回
+限流错误（HTTP 429），不排队占用请求线程。该时限须短于共享 Portal 的 300 秒转发期限，
+避免页面先收到超时而后端探测仍在运行。成功返回 `{"ok": true}`，探活失败返回
+`{"ok": false}`，不向上游或调用方回传异常正文、Key 或原始响应；字段、权限和请求结构
+错误沿用现有错误语义。
+连接测试不改变保存按钮及 `save_config` 的成功标准，探活成功或失败后仍可保存。
 
 ### 配置描述与结果
 

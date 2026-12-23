@@ -402,6 +402,10 @@ ul.portrait-object-list li::before {
     .settings-status:has(#configuration-state:not(:empty),#apply-settings:not([hidden])) { margin-top:20px; }
     .config-state { color:var(--muted); font-size:12px; }
     .config-state[data-state="pending"],.config-state[data-state="error"] { color:#8b4b0f; }
+    .settings-test { gap:10px; margin-top:12px; align-items:center; }
+    .test-status { color:var(--muted); font-size:12px; }
+    .test-status[data-state="success"] { color:#397346; }
+    .test-status[data-state="failure"],.test-status[data-state="error"] { color:#b03028; }
     .settings-unavailable { color:var(--muted); line-height:1.8; }
     .settings-bar { display:flex; justify-content:space-between; flex-wrap:wrap; align-items:center; gap:12px; position:sticky; bottom:0; z-index:2; margin-top:20px; padding:12px 0; background:var(--surface); border-top:1px solid #eee; }
     .settings-bar strong { font-size:13px; }
@@ -1527,6 +1531,11 @@ const messages = {
   endpointHint: ["当前值只显示协议、域名和端口。修改时请填写完整网址。换服务时请同时填写对应的 API Key 和模型名。", "The displayed URL shows the scheme, hostname, and port. Enter the full URL to edit it. When changing services, also enter the corresponding API key and model name."],
   reassemblyHint: ["此项需要重新装配；请按宿主原启动方式重新加载。", "Restart the host using its usual startup method to apply this setting."],
   restoreStartup: ["恢复启动值", "Restore Startup Value"],
+  testConnection: ["测试连接", "Test Connection"],
+  testingConnection: ["正在测试连接…", "Testing connection…"],
+  connectionSuccess: ["连接成功", "Connection successful"],
+  connectionFailure: ["连接失败，请检查服务地址、API Key 和模型名称。", "Connection failed. Check the service URL, API key, and model name."],
+  connectionTestError: [error => `测试失败：${error}`, error => `Connection test failed: ${error}`],
   notSet: ["未设置", "Not set"],
   defaultModel: ["主模型", "Default Model"],
   namedModel: ["具名模型", "Named Model"],
@@ -1660,6 +1669,8 @@ const notice = (text, error=false) => {
 let offset=0,total=0,snapshot=null,memoryPage=0,version=null,fields=[],drafts=new Map(),restores=new Set();
 let preview=null,saving=false,settingsLoaded=false,settingControls=[],configAvailable=false,settingsRequest=0;
 let sharedPortal=false,settingsInstance=null,settingsLoading=false,settingsNeedApply=false;
+let modelTestEpoch=0,modelTestControls=new Map();
+const modelTestStates=new Map(),modelTestSequences=new Map();
 const instanceDrafts=new Map();
 let videoModelSettingsAvailable=false;
 let memoryRequest=0,detailRequest={memories:0,search:0},rows={memories:[],search:[]};
@@ -2366,6 +2377,7 @@ function inputFor(field){
   input.dataset.readonly=field.writable?'0':'1';input.dataset.key=key;input.disabled=!field.writable||saving;
   input.addEventListener('input',()=>{
     restores.delete(key);drafts.set(key,input.value);invalidatePreview();updateDraftSummary();
+    invalidateModelTest(fieldModelName(key));
     const state=$('state-'+key);if(state){setText(state,msg('unsaved'));state.classList.add('draft');}
     if(key.endsWith('.target'))renderSettings();
   });return input;
@@ -2410,6 +2422,7 @@ function renderField(field){
       restores.add(field.key);
       drafts.delete(field.key);
       invalidatePreview();
+      invalidateModelTest(fieldModelName(field.key));
       renderSettings();
       $(input.id).focus();
     },'link');
@@ -2426,10 +2439,71 @@ function renderField(field){
 function fieldModelName(key){
   return key.slice(4).replace(/\.(?:target|params\.[^.]+)$/, '');
 }
+function modelTestKey(name){
+  return `${settingsInstance??''}\u0000${name}`;
+}
+function updateModelTestControl(name){
+  const control=modelTestControls.get(name),key=modelTestKey(name),state=modelTestStates.get(key);
+  if(!control)return;
+  const testing=state?.state==='testing';
+  control.button.disabled=saving||settingsLoading||!configAvailable||testing;
+  setText(control.button,msg(testing?'testingConnection':'testConnection'));
+  control.button.dataset.state=state?.state||'';
+  control.status.dataset.state=state?.state||'';
+  const text=!state?'':state.state==='testing'?msg('testingConnection')
+    :state.state==='success'?msg('connectionSuccess')
+    :state.state==='failure'?msg('connectionFailure')
+    :msg('connectionTestError',state.message);
+  setText(control.status,text);
+}
+function setModelTestState(name,state){
+  const key=modelTestKey(name);
+  if(state)modelTestStates.set(key,state);else modelTestStates.delete(key);
+  updateModelTestControl(name);
+}
+function invalidateModelTest(name){
+  const key=modelTestKey(name);
+  modelTestSequences.set(key,(modelTestSequences.get(key)??0)+1);
+  modelTestStates.delete(key);
+  updateModelTestControl(name);
+}
+function resetModelTestStates(){
+  modelTestEpoch++;
+  modelTestStates.clear();
+  modelTestSequences.clear();
+  for(const name of modelTestControls.keys())updateModelTestControl(name);
+}
+async function testModelConnection(name){
+  if(saving||settingsLoading||!configAvailable)return;
+  const key=modelTestKey(name);
+  if(modelTestStates.get(key)?.state==='testing')return;
+  let modelChanges={},modelRestores=[];
+  try{
+    modelChanges=changes(name);
+    modelRestores=[...restores].filter(fieldKey=>fieldModelName(fieldKey)===name);
+  }catch(e){
+    setModelTestState(name,{state:'error',message:errorText(e)});
+    return;
+  }
+  const epoch=modelTestEpoch,sequence=(modelTestSequences.get(key)??0)+1;
+  modelTestSequences.set(key,sequence);
+  setModelTestState(name,{state:'testing'});
+  try{
+    const result=await configurationRequest(
+      'test_config',{model:name,changes:modelChanges,restore:modelRestores},
+    );
+    if(epoch!==modelTestEpoch||modelTestSequences.get(key)!==sequence||!modelTestControls.has(name))return;
+    setModelTestState(name,{state:result.ok?'success':'failure'});
+  }catch(e){
+    if(epoch!==modelTestEpoch||modelTestSequences.get(key)!==sequence||!modelTestControls.has(name))return;
+    setModelTestState(name,{state:'error',message:errorText(e)});
+  }
+}
 function renderSettings(){
   const root=$('settings-list');
   root.replaceChildren();
   settingControls=[];
+  modelTestControls=new Map();
   const groups=new Map();
   for(const field of fields){
     const name=fieldModelName(field.key);
@@ -2452,6 +2526,17 @@ function renderSettings(){
       basic.append(renderField(field));
     }
     group.append(heading,basic);
+    if(modelFields.some(field=>field.key.endsWith('.params.llm_model'))){
+      const testRow=node('div',undefined,'row settings-test');
+      const testButton=button(msg('testConnection'),()=>testModelConnection(name),'pill-button');
+      const testStatus=node('span',undefined,'test-status');
+      testStatus.setAttribute('role','status');
+      testStatus.setAttribute('aria-live','polite');
+      testRow.append(testButton,testStatus);
+      modelTestControls.set(name,{button:testButton,status:testStatus});
+      group.append(testRow);
+      updateModelTestControl(name);
+    }
     root.append(group);
   }
   updateDraftSummary();
@@ -2459,6 +2544,7 @@ function renderSettings(){
 function syncSettingsControls(){
   const busy=saving||settingsLoading;
   for(const control of settingControls)applySettingControlState(control);
+  for(const name of modelTestControls.keys())updateModelTestControl(name);
   $('settings-instance').disabled=saving||$('settings-instance').options.length<2;
   $('reload-settings').disabled=saving;
   $('preview').disabled=busy||!configAvailable;
@@ -2475,6 +2561,7 @@ function setConfigurationStatus(text,state=''){
 }
 function selectSettingsInstance(instanceId){
   if(instanceId===settingsInstance)return;
+  resetModelTestStates();
   settingsInstance=instanceId;
   if(!instanceDrafts.has(instanceId))instanceDrafts.set(instanceId,{drafts:new Map(),restores:new Set()});
   ({drafts,restores}=instanceDrafts.get(instanceId));
@@ -2487,6 +2574,7 @@ function configurationRequest(action,payload={}){
 async function loadSettings(message,{refreshInstances=true}={}){
   const sequence=++settingsRequest;
   settingsLoading=true;
+  resetModelTestStates();
   invalidatePreview();
   setConfigurationStatus(msg('loadingSettings'));
   syncSettingsControls();
@@ -2534,7 +2622,7 @@ async function loadSettings(message,{refreshInstances=true}={}){
     if(sequence===settingsRequest){settingsLoading=false;syncSettingsControls();}
   }
 }
-function changes(){const result={};for(const [key,value]of drafts){if(!fields.some(field=>field.key===key))continue;if(key.endsWith('.llm_api_key')&&!value)continue;if(key.endsWith('.llm_base_url')&&!value.trim())continue;result[key]=value;}return result;}
+function changes(model){const result={};for(const [key,value]of drafts){if(model!==undefined&&fieldModelName(key)!==model)continue;if(!fields.some(field=>field.key===key))continue;if(key.endsWith('.llm_api_key')&&!value)continue;if(key.endsWith('.llm_base_url')&&!value.trim())continue;result[key]=value;}return result;}
 let agentState = null, agentRequest = 0, agentPoll, agentSending = false, agentFailures = 0;
 let disconnectTarget = null, disconnectRow = null, setupClient = null, agentPending = null;
 const agentVerifications = new Map();
@@ -3643,7 +3731,7 @@ $('settings-instance').onchange=()=>{
   selectSettingsInstance(picker.value);
   return loadSettings(undefined,{refreshInstances:false});
 };
-$('discard-drafts').onclick=()=>{if(saving||settingsLoading)return;drafts.clear();restores.clear();invalidatePreview();renderSettings();syncSettingsControls();};
+$('discard-drafts').onclick=()=>{if(saving||settingsLoading)return;drafts.clear();restores.clear();resetModelTestStates();invalidatePreview();renderSettings();syncSettingsControls();};
 $('preview').onclick=()=>{
   if(saving||settingsLoading||!configAvailable)return;
   try{

@@ -1,7 +1,7 @@
 """Actual LLM wrappers, frozen configuration and encrypted persistence; only HTTP SDK is fake."""
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Condition, Event, Lock
 from types import SimpleNamespace
 
 import pytest
@@ -57,6 +57,246 @@ def test_late_nonshared_models_use_entire_applied_snapshot(
         )["applied"]
         assert resolve().chat([ChatMessage(role="user", content="echo text")]) == "echo text"
     finally:
+        runtime.close()
+
+
+def test_connection_test_uses_draft_without_persisting_or_switching_runtime(
+    tmp_path, clients, managed_models,
+):
+    path = tmp_path / "config.db"
+    runtime = runtime_at(path)
+    try:
+        handle = managed_models[-1]
+        assert handle.chat([ChatMessage(role="user", content="hello")]) == "old"
+        old_client = clients[0][-1]
+        assert runtime.configuration.read(security=object())["version"] == 0
+        result = runtime.configuration.test_model(
+            "default",
+            {
+                "llm.default.params.llm_model": "draft-model",
+                "llm.default.params.llm_base_url": "https://draft.invalid/v1",
+                "llm.default.params.llm_api_key": "draft-synthetic-key",
+            },
+            security=object(),
+        )
+        assert result == {"ok": True}
+        draft_client = clients[0][-1]
+        assert draft_client is not old_client
+        assert draft_client.closed
+        assert draft_client.settings["api_key"] == "draft-synthetic-key"
+        assert draft_client.settings["base_url"] == "https://draft.invalid/v1"
+        assert draft_client.last_request["model"] == "draft-model"
+        assert draft_client.last_request["max_tokens"] == 1
+        snapshot = SQLiteOverlayStore(path).read()
+        assert snapshot.version == 0 and snapshot.values == {}
+        assert b"draft-synthetic-key" not in path.read_bytes()
+        assert not old_client.closed
+        assert handle.chat([ChatMessage(role="user", content="hello")]) == "old"
+        assert old_client.last_request["model"] == "old"
+    finally:
+        runtime.close()
+
+
+def test_connection_test_uses_saved_key_for_unchanged_endpoint_and_restore(
+    tmp_path, clients, managed_models,
+):
+    runtime = runtime_at(tmp_path / "config.db")
+    try:
+        saved_endpoint = {
+            "llm.default.params.llm_model": "saved-model",
+            "llm.default.params.llm_base_url": "https://saved.invalid/v1",
+            "llm.default.params.llm_api_key": "saved-synthetic-key",
+        }
+        assert runtime.configuration.save(0, saved_endpoint, security=object()) == {
+            "version": 1, "applied": True,
+        }
+        result = runtime.configuration.test_model(
+            "default",
+            {"llm.default.params.llm_model": "draft-model"},
+            security=object(),
+        )
+        assert result == {"ok": True}
+        tested = clients[0][-1]
+        assert tested.settings["api_key"] == "saved-synthetic-key"
+        assert tested.settings["base_url"] == "https://saved.invalid/v1"
+        assert tested.last_request["model"] == "draft-model"
+        assert tested.closed
+        assert runtime.configuration.read(security=object())["version"] == 1
+        result = runtime.configuration.test_model(
+            "default", {}, restore=list(saved_endpoint), security=object(),
+        )
+        assert result == {"ok": True}
+        restored = clients[0][-1]
+        assert restored.settings["api_key"] == "old-synthetic-key"
+        assert restored.settings["base_url"] == "https://old.invalid/v1"
+        assert restored.last_request["model"] == "old"
+        assert restored.closed
+        assert runtime.configuration.read(security=object())["version"] == 1
+    finally:
+        runtime.close()
+
+
+def test_connection_test_failure_is_sanitized_and_closes_temporary_client(
+    tmp_path, clients, managed_models, monkeypatch,
+):
+    import openai
+
+    runtime = runtime_at(tmp_path / "config.db")
+    try:
+        handle = managed_models[-1]
+        assert handle.chat([ChatMessage(role="user", content="hello")]) == "old"
+        failing = []
+
+        class FailingClient:
+            def __init__(self, **kwargs):
+                self.settings = kwargs
+                self.closed = False
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+                failing.append(self)
+
+            @staticmethod
+            def create(**kwargs):
+                raise RuntimeError("synthetic provider down")
+
+            def close(self):
+                self.closed = True
+
+        monkeypatch.setattr(openai, "OpenAI", lambda **kwargs: FailingClient(**kwargs))
+        result = runtime.configuration.test_model(
+            "default", {"llm.default.params.llm_model": "bad"}, security=object(),
+        )
+        assert result == {"ok": False}
+        assert failing and failing[-1].closed
+        assert SQLiteOverlayStore(tmp_path / "config.db").read().version == 0
+        assert not any(client.closed for client in clients[0])
+        assert handle.chat([ChatMessage(role="user", content="hello")]) == "old"
+    finally:
+        runtime.close()
+
+
+def test_connection_test_releases_service_lock_before_health_check(
+    tmp_path, clients, managed_models,
+):
+    runtime = runtime_at(tmp_path / "config.db")
+    try:
+        handle = managed_models[-1]
+        assert handle.chat([ChatMessage(role="user", content="hello")]) == "old"
+        _, entered, release = clients
+        with ThreadPoolExecutor(2) as executor:
+            testing = executor.submit(
+                runtime.configuration.test_model,
+                "default",
+                {"llm.default.params.llm_model": "blocked"},
+                security=object(),
+            )
+            assert entered.wait(5), "temporary health client must start the probe"
+            reading = executor.submit(runtime.configuration.read, security=object())
+            try:
+                view = reading.result(timeout=2)
+            finally:
+                release.set()
+            assert testing.result(timeout=5) == {"ok": True}
+        assert view["version"] == 0
+        assert SQLiteOverlayStore(tmp_path / "config.db").read().version == 0
+        assert handle.chat([ChatMessage(role="user", content="hello")]) == "old"
+    finally:
+        release.set()
+        runtime.close()
+
+
+def test_connection_test_requires_complete_draft_endpoint(
+    tmp_path, clients, managed_models,
+):
+    runtime = runtime_at(tmp_path / "config.db")
+    try:
+        before = len(clients[0])
+        with pytest.raises(ValidationError, match="服务网址、API Key 和模型名"):
+            runtime.configuration.test_model(
+                "default",
+                {"llm.default.params.llm_base_url": "https://other.invalid/v1"},
+                security=object(),
+            )
+        assert len(clients[0]) == before
+        assert SQLiteOverlayStore(tmp_path / "config.db").read().version == 0
+    finally:
+        runtime.close()
+
+
+def test_connection_test_overrides_draft_timeout_and_retries(tmp_path, clients):
+    runtime = runtime_at(tmp_path / "config.db")
+    try:
+        result = runtime.configuration.test_model(
+            "default",
+            {
+                "llm.default.params.llm_timeout": 120,
+                "llm.default.params.llm_max_retries": 5,
+            },
+            security=object(),
+        )
+        assert result == {"ok": True}
+        probe = clients[0][-1]
+        assert probe.settings["timeout"].read == 15
+        assert probe.settings["max_retries"] == 0
+        assert probe.closed
+        assert SQLiteOverlayStore(tmp_path / "config.db").read().version == 0
+    finally:
+        runtime.close()
+
+
+def test_connection_test_bounds_concurrent_probes_and_releases_slots(
+    tmp_path, clients, monkeypatch,
+):
+    from jiuwen_memory.common.errors import RateLimitedError
+    from jiuwen_memory.config import model_runtime
+
+    runtime = runtime_at(tmp_path / "config.db")
+    active = []
+    changed = Condition(Lock())
+    release = Event()
+    closed = []
+
+    class Probe:
+        def health(self):
+            with changed:
+                active.append(self)
+                changed.notify_all()
+            assert release.wait(5)
+
+        def close(self):
+            closed.append(self)
+            with changed:
+                active.remove(self)
+                changed.notify_all()
+
+    def build(context, name):
+        return Probe()
+
+    def broken(context, name):
+        raise RuntimeError("synthetic builder failure")
+
+    limit = 4
+    monkeypatch.setattr(model_runtime, "build_isolated_model", build)
+    try:
+        with ThreadPoolExecutor(limit) as executor:
+            futures = [
+                executor.submit(runtime.configuration.test_model, "default", {}, security=object())
+                for _ in range(limit)
+            ]
+            with changed:
+                assert changed.wait_for(lambda: len(active) == limit, timeout=5)
+            with pytest.raises(RateLimitedError):
+                runtime.configuration.test_model("default", {}, security=object())
+            release.set()
+            assert [future.result(timeout=5) for future in futures] == [{"ok": True}] * limit
+        assert len(closed) == limit
+        monkeypatch.setattr(model_runtime, "build_isolated_model", broken)
+        for _ in range(limit + 1):
+            with pytest.raises(RuntimeError, match="synthetic builder failure"):
+                runtime.configuration.test_model("default", {}, security=object())
+        monkeypatch.setattr(model_runtime, "build_isolated_model", build)
+        assert runtime.configuration.test_model("default", {}, security=object()) == {"ok": True}
+    finally:
+        release.set()
         runtime.close()
 
 
