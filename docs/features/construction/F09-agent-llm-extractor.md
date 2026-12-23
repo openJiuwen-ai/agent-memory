@@ -356,9 +356,9 @@ sessions: project and technical decisions, matters the user raises about the wor
 other people ("The user's project chose the Hangzhou region").
   "daily_memory" - short-lived content: near-term arrangements, to-dos, same-day plans
 and process ("The user plans a dinner for Friday night").
-  Order of decision: a stable attribute of the user's own is "user_profile"; anything
-with a clear short-term horizon that lapses once passed is "daily_memory"; the rest is
-"long_term_memory". When unsure, "long_term_memory".
+  Record the daily event first. Extract a stable profile or lasting fact separately only
+when justified. When unsure about lasting value, keep only the daily event in
+"daily_memory".
 - "confidence": 1.0 stated outright, 0.7 directly entailed, 0.5 weakly suggested. Never
 emit below 0.5.
 - "tier": "episodic" happened at a point in time; "semantic" a fact, concept or
@@ -441,7 +441,7 @@ Output schema:
   "user_profile"——用户的稳定画像：身份、偏好、习惯、能力、长期处境（"用户偏好书面交接而非口头交接"）。
   "long_term_memory"——跨会话有长期价值的事实、决定与知识：项目与技术决策、用户谈到的关于世界与他人之事（"用户的项目选了杭州区域"）。
   "daily_memory"——短期时效内容：近期安排、待办、当日计划与过程（"用户计划周五晚聚餐"）。
-  判定顺序：关于用户本人的稳定属性归 "user_profile"；有明确短期时效、过期即失效的归 "daily_memory"；其余归 "long_term_memory"。拿不准时用 "long_term_memory"。
+  先记录当天事项，再单独提炼稳定画像或长期事实。拿不准长期价值时只保留 "daily_memory"。
 - "confidence"：直接陈述 1.0，直接蕴含 0.7，弱暗示 0.5。绝不低于 0.5。
 - "tier"："episodic" 发生在某个时间点；"semantic" 是事实、概念或偏好；  "procedural" 是某事的做法。拿不准时用 "semantic"。
 - "title"：为该条所记「这件事」命名的短标题（如 "服务区域选择" / "证书已轮换"），  用内容自身的语言，20 字以内。命名具体的事，绝不命名类别——"事实" 或 "偏好"  是错的。它不是 tag：每条恰一个标题，且可与所有 tag 不同。本批各条所述之事  不同时，避免跨条重复同一标题。
@@ -484,7 +484,9 @@ Output schema:
 | `long_term_memory` | 跨会话有长期价值的事实、决定与知识：项目与技术决策、世界与他人之事 | "用户的项目选了杭州区域" | `{root}/memory/{project}/MEMORY.md` |
 | `daily_memory` | 短期时效内容：近期安排、待办、当日计划与过程 | "用户计划周五晚聚餐" | `{root}/memory/{project}/daily_memory/日期.md` |
 
-判定顺序：关于用户本人的稳定属性 → `user_profile`；有明确短期时效、过期即失效 → `daily_memory`；其余 → `long_term_memory`。**默认类 `long_term_memory`**——三类里最宽的桶，拿不准时宁可长期保留，不按天丢弃。
+先记录当天事项，再按跨会话价值另行提炼稳定画像或长期事实。长期价值不明确时只保留日记。类别缺失且无法继承或类别非法时，代码兜底为 `long_term_memory`。
+
+表中“杭州区域”示例要求来源已绑定项目（见 §4.4）。验证无项目来源的长期分类时，可使用非项目事实，如“用户的母校创办于 1928 年”。
 
 **数据通路**（零新增数据结构，全程复用既有通道）：
 
@@ -507,8 +509,11 @@ WorkSwarm 实测中，同一轮显式写入 KVCache 项目终稿目录后，未�
 
 中英文提示词要求逐候选输出布尔字段 `project_fact`（及凭据标记 `is_credential`），将仅对特定项目成立的内容与个人
 画像、跨项目标识/凭据分开。`DocumentFactExtractor` 对缺少布尔 `project_fact` 的候选跳过；`AgentLlmExtractor` 兼容大小写不敏感字符串 `"true"`/`"false"`。标记为项目事实的候选只使用来源
-元数据的 `project`（或 `coords.project`），缺少项目时跳过，误标成画像时改归长期记忆。短期项目事项仍走
-原有短期分流。仅 `user_profile` 清空 `project` 与继承的 `coords.project` 落全局 `USER.md`；`long_term_memory`（含凭据与首次外部标识）统一保留来源 `project`，与检索侧 `!472` 的 `project == project` 等值过滤保持读写一致，避免绑定项目会话（如 WorkSwarm 的 `project="default"`）写入后无法在本项目预取或显式搜索中召回。派生记忆除类别和项目坐标外，凭据条目额外保存 `is_credential="true"`（纳入 `_NON_PROPAGATED_SYSTEM_METADATA_KEYS` 与 `KERNEL_SYSTEM_METADATA_KEYS`，禁止外部篡改与源单元盲继承），并在去重（`VectorDedup`/`KeywordDedup`/`ShadowDedup`/`ProjectTeamDedup`）、演进（`OrchestratingEvolver`/`DynamicEvolver`）与摘要归纳（`OrchestratingEvolver` 公共编排边界统一排除凭据输入并校验产物溯源，`ConcatAbstractor`/`LLMAbstractor` 同步内置保护）阶段与非凭据及 `user_profile`/`daily_memory` 隔离。
+元数据的非空字符串 `project`，缺失或空白时再查 `coords.project`。两者都无效时，长期事实和当日项目事项均跳过，避免写入无项目目录。来源已绑定项目时，短期事项保留 `daily_memory`，误标为画像的项目事实改归长期记忆。
+
+每批有此类跳过时汇总告警一次，`missing_source_project` 仅统计因缺少来源项目而跳过的候选，不记录正文或项目值。`parsed_items` 表示解析数，`validation input` 表示经过前置过滤后进入基类校验的条数。
+
+仅 `user_profile` 清空 `project` 与继承的 `coords.project` 落全局 `USER.md`；`long_term_memory`（含凭据与首次外部标识）统一保留来源 `project`，与检索侧 `!472` 的 `project == project` 等值过滤保持读写一致，避免绑定项目会话（如 WorkSwarm 的 `project="default"`）写入后无法在本项目预取或显式搜索中召回。派生记忆除类别和项目坐标外，凭据条目额外保存 `is_credential="true"`（纳入 `_NON_PROPAGATED_SYSTEM_METADATA_KEYS` 与 `KERNEL_SYSTEM_METADATA_KEYS`，禁止外部篡改与源单元盲继承），并在去重（`VectorDedup`/`KeywordDedup`/`ShadowDedup`/`ProjectTeamDedup`）、演进（`OrchestratingEvolver`/`DynamicEvolver`）与摘要归纳（`OrchestratingEvolver` 公共编排边界统一排除凭据输入并校验产物溯源，`ConcatAbstractor`/`LLMAbstractor` 同步内置保护）阶段与非凭据及 `user_profile`/`daily_memory` 隔离。
 
 **已知边界（范围外，不在 #313 扩展）**：
 - `is_credential` 属于文档语义记忆流水线内的过渡隔离标记；长期更彻底的方案是将明文凭据移出语义记忆，交由宿主侧独立 Credential Store 或 `F04` 安全加密/隐私分级能力管理（安全总纲见 `docs/features/common/F04-security-interfaces-and-encryption.md` §11.1）。

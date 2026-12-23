@@ -868,7 +868,7 @@ class ExtractorImpl(Extractor):
 
         logger.info(
             "Extractor: from batch of %d units extracted %d candidates "
-            "(raw LLM items=%d, unmatched=%d)",
+            "(validation input=%d, unmatched=%d)",
             len(units),
             len(candidates),
             len(items),

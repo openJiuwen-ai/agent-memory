@@ -11,6 +11,7 @@
 """
 
 import json
+import logging
 
 import pytest
 
@@ -523,9 +524,45 @@ def test_non_reclassifying_extractors_preserve_source_is_credential():
     assert schema_meta.get("is_credential") == "true"
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+@pytest.mark.parametrize(
+    ("metadata", "bound"),
+    [
+        ({}, False),
+        ({"project": " ", "coords": {"project": ""}}, False),
+        ({"project": "p1"}, True),
+        ({"project": " ", "coords": {"project": "p1"}}, True),
+    ],
+)
+def test_project_fact_scope_and_diagnostics(extractor_type, metadata, bound, caplog):
+    source = create_test_unit("u1", "用户的项目选了杭州区域，周五验证。")
+    source.system_metadata.update(metadata)
+    daily = json.loads(_candidate_json(tier="episodic"))[0]
+    daily.update(content="周五验证杭州区域", project_fact=True, project="model-project")
+    fact = dict(daily, memory_class="long_term_memory", tier="semantic", content="项目选了杭州区域")
+    ext, _ = _make(responses=[json.dumps([daily, fact])], extractor_type=extractor_type)
+
+    with caplog.at_level(logging.INFO):
+        result = ext.extract([source])
+
+    classes = {unit.system_metadata[MEMORY_CLASS_KEY] for unit in result}
+    assert classes == ({"daily_memory", "long_term_memory"} if bound else set())
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    if bound:
+        assert not warnings
+    else:
+        assert len(warnings) == 1
+        assert "missing_source_project=2" in warnings[0]
+        assert "杭州" not in warnings[0] and "model-project" not in warnings[0]
+        assert "parsed_items | units=1 | items=2" in caplog.text
+        assert "validation input=0" in caplog.text
+        assert "raw LLM items=0" not in caplog.text
+
+
 @pytest.mark.parametrize("project", ["", "   ", "KVCache"])
 @pytest.mark.parametrize("app", ["jiuwenswarm", "another_agent", ""])
-def test_project_fact_uses_only_source_project(project, app):
+def test_project_fact_uses_only_source_project(project, app, caplog):
     """同一轮里，项目终稿路径受项目约束，个人邮箱仍按画像处理。"""
     project_item = json.loads(_candidate_json(memory_class=" user_profile "))[0]
     project_item.update(
@@ -551,6 +588,7 @@ def test_project_fact_uses_only_source_project(project, app):
     assert profile.system_metadata[MEMORY_CLASS_KEY] == "user_profile"
     if not project.strip():
         assert len(result) == 1, "无项目时应跳过项目候选"
+        assert "missing_source_project=1" in caplog.text
         return
     assert len(result) == 2
     assert result[0].content == project_item["content"]
