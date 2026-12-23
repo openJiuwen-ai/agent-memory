@@ -757,6 +757,7 @@ class AgentLlmExtractor(ExtractorImpl):
         """约束项目候选的写入范围与凭据归属分类，项目坐标只取自来源元数据。"""
         sources = {unit.id: unit for unit in units}
         scoped_items = []
+        missing_source_project = 0
         for item in items:
             if not isinstance(item, dict):
                 scoped_items.append(item)
@@ -790,11 +791,18 @@ class AgentLlmExtractor(ExtractorImpl):
                     coords = metadata.get(COORDS_KEY)
                     project = coords.get("project") if isinstance(coords, dict) else ""
                 if not isinstance(project, str) or not project.strip():
+                    missing_source_project += 1
                     continue
                 if memory_class == _USER_PROFILE_CLASS:
                     memory_class = _DEFAULT_MEMORY_CLASS
                     item = {**item, "memory_class": memory_class}
             scoped_items.append(item)
+        if missing_source_project:
+            logger.warning(
+                "%s: skipped project facts (missing_source_project=%d)",
+                type(self).__name__,
+                missing_source_project,
+            )
         return super().build_candidates(scoped_items, units)
 
     def extract(
