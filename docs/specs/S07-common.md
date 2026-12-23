@@ -9,7 +9,7 @@
 | 最近一次修订日期 | 2026-12-24 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
-| 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
+| 关联特性文档 | [可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md)、docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
 
 ## 摄入协作取消
 
@@ -196,6 +196,8 @@ class Plugin(ABC):
 | `embed` | `(texts: list[str]) -> list[list[float]]` | 批量向量化：每条输入产出一个向量 |
 | `dimension` | `() -> int` | 返回输出向量维度（须与目标向量索引一致） |
 | `embed_query` | `(text: str) -> list[float]` | 单条便捷方法 |
+
+内置实现 `http_json` 对每条文本发起一次 HTTPS POST，按输入顺序返回向量。每条文本的建连及重试、发送和完整响应读取共用一个 `embedder_timeout` 时限。每个实例最多接纳 8 条未完成请求（含排队和执行），满额时返回 `BackendError`。调用方超时后，仍在建连的任务在退出时才释放名额。构建与检索共用实例声明的结构化请求模板、响应路径和业务成功条件（见 [S08](S08-config.md)）。按照 [S09](S09-plugin-development.md) 声明查询和文档的外发地址。HTTP 状态须为 200，每条结果须为一个与配置维度匹配的有限数值向量。失败时中止该批，禁止静默补齐或截断。默认校验证书和主机名，受控测试可通过实例参数 `skip_tls_verify` 显式跳过两项校验并触发运行时警告。HTTPS 要求保持不变。
 
 ### Chunker（`chunker/base.py`）
 

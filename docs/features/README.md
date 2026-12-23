@@ -44,6 +44,7 @@
 | `F10` | [F10-llm-reranker](common/F10-llm-reranker.md) | LLM Reranker：语义去重与冲突消解 |
 | `F11` | [F11-new-trace](common/F11-new-trace.md) | Trace 统一追踪设计 |
 | `F12` | [F12-absolute-date-recall](common/F12-absolute-date-recall.md) | 绝对日期两侧共享规则：查询时间窗与写入事件时间（issue #252） |
+| `F13` | [可配置的 HTTPS JSON 向量化](common/F13-http-json-embedding.md) | YAML 声明请求模板和响应路径、业务状态与向量校验（issue #485） |
 | `F14` | [F14-anthropic-messages](common/F14-anthropic-messages.md) | 通过 Anthropic Messages 提取和演进记忆（issue #454） |
 | `F15` | [F15-llm-gateway-headers](common/F15-llm-gateway-headers.md) | 按模型实例设置租户、路由和会话请求头（issue #455） |
 
@@ -152,4 +153,4 @@
 
 ---
 
-共 96 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。
+共 97 篇。`docs/features/common/F04` 是安全能力唯一维护页（见 [docs/AGENTS.md](../AGENTS.md#安全文档例外单一维护)）。
