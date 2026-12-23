@@ -247,7 +247,7 @@ def test_connection_test_bounds_concurrent_probes_and_releases_slots(
     tmp_path, clients, monkeypatch,
 ):
     from jiuwen_memory.common.errors import RateLimitedError
-    from jiuwen_memory.config import managed_service, model_runtime
+    from jiuwen_memory.config import model_runtime
 
     runtime = runtime_at(tmp_path / "config.db")
     active = []
@@ -274,7 +274,7 @@ def test_connection_test_bounds_concurrent_probes_and_releases_slots(
     def broken(context, name):
         raise RuntimeError("synthetic builder failure")
 
-    limit = managed_service._CONNECTION_TEST_MAX_CONCURRENCY
+    limit = 4
     monkeypatch.setattr(model_runtime, "build_isolated_model", build)
     try:
         with ThreadPoolExecutor(limit) as executor:
