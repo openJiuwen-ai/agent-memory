@@ -388,12 +388,6 @@ ul.portrait-object-list li::before {
     .settings-group-heading { margin-bottom:16px; gap:10px; }
     .settings-group-heading h2 { font-size:16px; overflow-wrap:anywhere; }
     .settings-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px 20px; }
-    .settings-advanced { margin-top:14px; }
-    .settings-advanced > summary { display:flex; align-items:center; gap:8px; padding:4px 0; list-style:none; color:var(--color-text-primary); font-size:13px; font-weight:600; }
-    .settings-advanced > summary::-webkit-details-marker { display:none; }
-    .settings-advanced > summary::after { content:""; width:6px; height:6px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg) translate(-1px,-1px); }
-    .settings-advanced[open] > summary::after { transform:rotate(225deg) translate(-1px,-1px); }
-    .settings-advanced .settings-fields { grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; }
     .setting-field { min-width:0; }
     .setting-field-heading { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 8px; align-items:baseline; margin-bottom:6px; }
     .setting-field-heading label { display:flex; flex-wrap:wrap; gap:4px 8px; align-items:baseline; margin:0; color:inherit; font-size:13px; }
@@ -404,14 +398,6 @@ ul.portrait-object-list li::before {
     .setting-field input[list]::-webkit-calendar-picker-indicator { opacity:1; cursor:pointer; }
     .field-state { color:#397346; font-size:11px; }
     .field-state.draft { color:#82500d; }
-    .setting-stepper { display:flex; min-height:30px; border:1px solid #c8c8c8; border-radius:6px; background:var(--surface); }
-    .setting-stepper:focus-within { border-color:var(--accent); }
-    .setting-stepper input { min-height:28px; border:0; border-radius:0; text-align:center; appearance:textfield; }
-    .setting-stepper input::-webkit-inner-spin-button,.setting-stepper input::-webkit-outer-spin-button { appearance:none; }
-    .setting-stepper button { flex:none; width:32px; min-height:28px; padding:0; border:0; background:transparent; color:#666; font-size:17px; }
-    .setting-stepper button:first-child { border-right:1px solid #eee; border-radius:5px 0 0 5px; }
-    .setting-stepper button:last-child { border-left:1px solid #eee; border-radius:0 5px 5px 0; }
-    .setting-stepper button:not(:disabled):hover { background:#f2f2f2; color:var(--color-text-primary); }
     .settings-status { align-items:baseline; }
     .settings-status:has(#configuration-state:not(:empty),#apply-settings:not([hidden])) { margin-top:20px; }
     .config-state { color:var(--muted); font-size:12px; }
@@ -441,8 +427,6 @@ ul.portrait-object-list li::before {
     #memory-dialog .dialog-header { border-bottom:0; padding-bottom:14px; }
     #memory-dialog .dialog-body { padding-top:0; padding-bottom:0; }
     #memory-dialog .dialog-footer { padding-top:14px; }
-    #add-fields { display:grid; gap:14px; margin-bottom:14px; }
-    #add-fields input { padding:5px 10px; }
     .memory-editor-field { display:grid; border:1px solid #c8c8c8; border-radius:6px; }
     .memory-editor-field:focus-within { border-color:#626262; }
     .memory-editor-field textarea { min-height:108px; border:0; outline:0; }
@@ -486,8 +470,7 @@ ul.portrait-object-list li::before {
     .reading-switch button { font-size:11px; min-height:26px; padding:3px 9px; }
     .reading-switch button[aria-pressed=true] { background:#f0f0f0; }
     @media(max-width:760px) { .app-shell { display:block; } .module-sidebar { position:static; height:auto; padding:14px 16px 10px; border-right:0; border-bottom:1px solid var(--line); } .brand { padding:0 0 12px; } .brand strong { font-size:15px; } nav { display:flex; gap:4px; overflow-x:auto; } nav button { width:auto; flex:0 0 auto; justify-content:center; padding:8px 4px; font-size:12px; min-height:34px; } nav button svg { display:none; } h1 { font-size:22px; } .page-heading { gap:12px; margin-bottom:24px; } .page-heading p { max-width:230px; font-size:12px; } .memory-list.grid-view { grid-template-columns:1fr; } .memory-row { padding:14px; } .memory-title { font-size:13px; } .memory-preview { font-size:12px; } .list-tools { gap:6px; flex-wrap:wrap; } .pager { flex-wrap:wrap; gap:10px; } .pager .page-size-group { order:3; width:100%; } .batch-bar { gap:6px; } .batch-bar strong { flex-basis:100%; } .dialog-header,.dialog-body { padding:20px; } .dialog-footer { padding:16px 20px; } .detail-pane { padding:20px; } .mapping th,.mapping td { padding:9px 4px; } }
-    @container (max-width:680px) { .settings-advanced .settings-fields { grid-template-columns:repeat(2,minmax(0,1fr)); } }
-    @container (max-width:480px) { .settings-fields,.settings-advanced .settings-fields { grid-template-columns:1fr; } }
+    @container (max-width:480px) { .settings-fields { grid-template-columns:1fr; } }
     @media(max-width:600px) { .settings-instance { width:100%; } }
     @media(max-width:760px) {
       .memory-heading-actions { gap:6px; flex-wrap:wrap; justify-content:flex-end; }
@@ -706,7 +689,6 @@ ul.portrait-object-list li::before {
     <div class="memory-heading-actions">
       <button id="refresh" class="quiet toolbar-action" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13a9 9 0 1 0-6 7m6-12v5h-5"/></svg><span data-i18n="refreshOverview">刷新</span></button>
       <button id="run-dreaming" class="pill-button" type="button" hidden data-i18n="dreamingRun">闲时整理</button>
-      <button id="open-add" class="emphasis pill-button" type="button" data-i18n="addMemory">新增记忆</button>
     </div>
   </div>
   <div id="dreaming-controls" class="dreaming-controls" hidden>
@@ -842,15 +824,11 @@ ul.portrait-object-list li::before {
     <div class="row"><button id="discard-drafts" class="pill-button" type="button" data-i18n="discardChanges">放弃更改</button><button id="preview" class="emphasis pill-button" type="button" data-i18n="previewChanges">预览更改</button></div>
   </div>
     </section></main></div></div><dialog id="memory-dialog" aria-labelledby="memory-dialog-title" aria-describedby="memory-dialog-description">
-  <div class="dialog-header"><div><h2 id="memory-dialog-title" data-i18n="addMemory">新增记忆</h2><p id="memory-dialog-description" class="muted" data-i18n="addMemoryDescription">写下希望 Agent 记住的内容</p></div><button id="close-memory-dialog" class="quiet" type="button" aria-label="关闭记忆编辑窗口" data-i18n-label="closeMemoryEditor">×</button></div>
-  <form id="add-form">
+  <div class="dialog-header"><div><h2 id="memory-dialog-title" data-i18n="correctMemory">纠正记忆</h2><p id="memory-dialog-description" class="muted" data-i18n="correctionDescription">编辑后将先预览修改内容</p></div><button id="close-memory-dialog" class="quiet" type="button" aria-label="关闭记忆编辑窗口" data-i18n-label="closeMemoryEditor">×</button></div>
+  <form id="correction-form">
     <div class="dialog-body">
-      <div id="memory-dialog-tip" class="dialog-tip" data-i18n="addMemoryTip">记忆会保存到当前用户的个人范围，来源标记为 portal。</div>
+      <div id="memory-dialog-tip" class="dialog-tip" data-i18n="correctionTip"></div>
       <div id="memory-editor">
-        <div id="add-fields">
-          <div><label for="new-memory-agent">Agent</label><input id="new-memory-agent" list="add-agent-options" maxlength="128" placeholder="留空保存为个人记忆" data-i18n-placeholder="newMemoryAgentPlaceholder"><datalist id="add-agent-options"></datalist></div>
-          <div><label for="new-memory-project" data-i18n="optionalProject">项目（选填）</label><input id="new-memory-project" list="add-project-options" maxlength="128" placeholder="留空表示无指定项目" data-i18n-placeholder="newMemoryProjectPlaceholder"><datalist id="add-project-options"></datalist></div>
-        </div>
         <label for="new-memory" data-i18n="memoryContent">记忆内容</label>
         <div class="memory-editor-field">
           <textarea id="new-memory" required placeholder="例如：讨论方案时先给结论，再说明理由与取舍。" maxlength="50000" data-i18n-placeholder="newMemoryPlaceholder"></textarea>
@@ -863,7 +841,7 @@ ul.portrait-object-list li::before {
     <div class="dialog-footer">
       <button id="cancel-memory-dialog" class="pill-button" type="button" data-i18n="cancel">取消</button>
       <button id="memory-back" class="pill-button" type="button" hidden data-i18n="backToEdit">返回编辑</button>
-      <button id="submit-memory" class="emphasis pill-button" type="submit" data-i18n="saveMemory">保存记忆</button>
+      <button id="submit-memory" class="emphasis pill-button" type="submit" data-i18n="previewCorrection">预览纠正</button>
     </div>
   </form>
 </dialog>
@@ -918,7 +896,7 @@ ul.portrait-object-list li::before {
 <dialog id="memory-guide" aria-labelledby="memory-guide-title">
   <div class="dialog-header"><h2 id="memory-guide-title" data-i18n="memoryGuide">使用指南</h2><button id="close-memory-guide" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeMemoryGuide">×</button></div>
   <ul class="dialog-body memory-guide-list">
-    <li data-i18n="memoryGuideSearch"></li><li data-i18n="memoryGuideManage"></li><li data-i18n="memoryGuideAdd"></li>
+    <li data-i18n="memoryGuideSearch"></li><li data-i18n="memoryGuideManage"></li>
   </ul>
 </dialog>
 <dialog id="dreaming-change-dialog" class="detail-drawer" aria-labelledby="dreaming-change-title">
@@ -1285,7 +1263,6 @@ const messages = {
   noTeamMemories: ["暂无符合条件的团队记忆", "No matching team memories"],
   noExperienceMemories: ["暂无符合条件的经验记忆", "No matching experience memories"],
   noTopicMatchesHint: ["试试调整搜索条件或记忆状态。", "Try a different search term or memory status."],
-  addMemory: ["新增记忆", "Add Memory"],
   searchMethod: ["查找方式", "Search method"],
   textSearch: ["文字搜索", "Search by Text"],
   semanticSearch: ["语意搜索", "Search by Meaning"],
@@ -1343,17 +1320,11 @@ const messages = {
   saveAndApply: ["确认保存并应用", "Save and Apply"],
   retryApplySettings: ["重试应用已保存配置", "Retry Applying Saved Settings"],
   // Memory editor and confirmation
-  addMemoryDescription: ["写下希望 Agent 记住的内容", "Write down what you want the Agent to remember."],
   closeMemoryEditor: ["关闭记忆编辑窗口", "Close memory editor"],
-  addMemoryTip: ["记忆会保存到当前用户的个人范围，来源标记为 portal。", "The memory will be saved to your personal scope and tagged with portal as its source."],
-  newMemoryAgentPlaceholder: ["留空保存为个人记忆", "Leave blank for a personal memory"],
-  optionalProject: ["项目（选填）", "Project (optional)"],
-  newMemoryProjectPlaceholder: ["留空表示无指定项目", "Leave blank for no project"],
   memoryContent: ["记忆内容", "Memory Content"],
   newMemoryPlaceholder: ["例如：讨论方案时先给结论，再说明理由与取舍。", "For example, share the conclusion first, then explain the reasoning and trade-offs."],
   cancel: ["取消", "Cancel"],
   backToEdit: ["返回编辑", "Back to Editing"],
-  saveMemory: ["保存记忆", "Save Memory"],
   forgetMemoryQuestion: ["遗忘这条记忆？", "Forget this memory?"],
   forgetMemoryHint: ["遗忘后将退出有效记忆和默认检索", "Forgotten memories leave the active list and default search."],
   closeForgetDialog: ["关闭遗忘确认窗口", "Close the forget confirmation"],
@@ -1439,12 +1410,11 @@ const messages = {
   noSearchMatches: ["没有找到相关记忆", "No relevant memories found"],
   noFilteredMemories: ["暂无记忆", "No memories yet"],
   noSearchMatchesHint: ["试试调整问题或切换来源。", "Try rephrasing the question or changing the source."],
-  noFilteredMemoriesHint: ["调整筛选条件，或添加一条记忆。", "Adjust the filters or add a memory."],
+  noFilteredMemoriesHint: ["试试调整筛选条件。", "Try adjusting the filters."],
   memoryGuide: ["使用指南", "User Guide"],
   closeMemoryGuide: ["关闭使用指南", "Close User Guide"],
   memoryGuideSearch: ["使用文字搜索查找正文或标签。全部记忆还可按语意搜索有效记忆。", "Search memory text and tags by keyword, or use semantic search in All Memories to find active memories."],
   memoryGuideManage: ["在筛选中缩小范围，点击记忆查看详情。有效记忆支持纠正和遗忘。", "Narrow the list with filters and open a memory to see its details. Active memories can be corrected or forgotten."],
-  memoryGuideAdd: ["点击「新增记忆」保存内容。项目选填，宿主已绑定 Agent 时使用该 Agent。", "Choose Add Memory to save content. Projects are optional, and a host-bound Agent is used when present."],
   selectRecord: [title => `选择 ${title}`, title => `Select ${title}`],
   viewRecord: [title => `查看 ${title}`, title => `View ${title}`],
   memory: ["记忆", "Memory"],
@@ -1494,10 +1464,6 @@ const messages = {
   overviewLoadFailed: ["数据读取失败，请刷新重试。", "Could not load the data. Refresh and try again."],
 
   // Memory editor, mutations, and semantic search
-  lockedAgentScope: ["将写入宿主指定的 Agent 范围。", "This memory will use the Agent scope set by the host."],
-  chooseAgentScope: ["选择或填写 Agent；留空会保存为个人记忆。", "Select or enter an Agent. Leave it blank to save a personal memory."],
-  writeLocationLoading: ["正在读取写入位置…", "Reading the write scope…"],
-  writeLocationError: [error => `无法读取写入位置：${error}`, error => `Could not read the write scope: ${error}`],
   correctMemory: ["纠正记忆", "Correct Memory"],
   correctionDescription: ["创建新的正确版本，旧版本保留为历史", "Create a corrected version and keep the previous version in history."],
   correctionTip: ["只修改正文，保留原来源。确认后原记录将退出有效记忆，纠正历史可在状态筛选中查看。", "Editing the text keeps the original source. On confirmation, the previous record moves to Correction History in the status filter."],
@@ -1514,8 +1480,6 @@ const messages = {
   confirmCorrection: ["确认纠正", "Confirm Correction"],
   savingMemory: ["正在保存…", "Saving…"],
   correctionSaved: ["已创建纠正版本；旧版本可在状态筛选中查看。", "Corrected version created. Use the status filter to view the previous version."],
-  noMemoryProduced: ["未产生可保存的记忆，请检查内容或服务状态。", "No memory was created. Check the content or the service status."],
-  memoriesSaved: [count => `已保存 ${count}。`, count => `Saved ${count}.`],
   saveMemoryError: [error => `保存失败，内容已保留：${error}`, error => `Could not save the memory. Your text was kept. ${error}`],
   forgetProgress: [(current, total) => `正在遗忘 ${current}/${total}…`, (current, total) => `Forgetting ${current}/${total}…`],
   forgetFailureLine: [(title, error) => `${title}：${error}`, (title, error) => `${title}: ${error}`],
@@ -1541,12 +1505,6 @@ const messages = {
   modelProvider: ["模型提供方", "Model Provider"],
   modelName: ["模型名称", "Model Name"],
   modelUrl: ["服务地址", "Service URL"],
-  temperature: ["温度", "Temperature"],
-  maxTokens: ["最大输出 Token", "Max Output Tokens"],
-  generationDefaultsHint: ["温度和最大输出 Token 是默认值，仅用于未显式指定这些参数的请求；记忆抽取等任务使用任务自身的温度和输出预算。保存成功不表示这些任务参数被覆盖。", "Temperature and max output tokens are defaults for requests that do not explicitly set them. Tasks such as memory extraction use their own temperature and output budget. Saving does not override those task parameters."],
-  requestTimeout: ["请求超时（秒）", "Request Timeout (seconds)"],
-  maxRetries: ["失败重试次数", "Max Retries"],
-  thinkingMode: ["思考模式", "Thinking Mode"],
   instanceDraftCount: [n => `当前实例有 ${n} 项更改尚未保存`, n => `${n} unsaved ${n === 1 ? 'change' : 'changes'} in this instance`],
   noInstanceDrafts: ["当前实例没有待保存的更改", "No unsaved changes in this instance"],
   draftCount: [n => `${n} 项更改尚未保存`, n => `${n} unsaved ${n === 1 ? 'change' : 'changes'}`],
@@ -1578,12 +1536,9 @@ const messages = {
   connectionSuccess: ["连接成功", "Connection successful"],
   connectionFailure: ["连接失败，请检查服务地址、API Key 和模型名称。", "Connection failed. Check the service URL, API key, and model name."],
   connectionTestError: [error => `测试失败：${error}`, error => `Connection test failed: ${error}`],
-  decreaseSetting: [name => `减少${name}`, name => `Decrease ${name}`],
-  increaseSetting: [name => `增加${name}`, name => `Increase ${name}`],
   notSet: ["未设置", "Not set"],
   defaultModel: ["主模型", "Default Model"],
   namedModel: ["具名模型", "Named Model"],
-  advancedParameters: ["高级参数", "Advanced Parameters"],
   settingsUnavailableHint: ["当前实例使用启动配置。若需在运行时修改，请由宿主启用模型配置管理。", "This instance uses its startup settings. The host can enable model configuration to allow changes at runtime."],
   settingsUnavailable: ["当前实例未启用可写配置", "Model settings are read-only in this instance"],
   unknown: ["未知", "Unknown"],
@@ -1594,7 +1549,6 @@ const messages = {
   instanceUnavailable: ["配置实例已不可用，请刷新配置或选择其他实例。", "This instance is unavailable. Refresh the settings or choose another instance."],
   settingsLoadFailed: ["无法读取设置", "Could not read settings"],
   settingsLoadError: [error => `无法读取设置：${error}`, error => `Could not read settings: ${error}`],
-  invalidNumber: [field => `${field}需要有效数字`, field => `Enter a valid number for ${field}`],
   credentialReplacement: [field => `${field}: 替换凭据（不显示原文）`, field => `${field}: Replace credential (value hidden)`],
   fieldChange: [(field, model, before, after) => `${field} · ${model}: ${before} → ${after}`, (field, model, before, after) => `${field} · ${model}: ${before} → ${after}`],
   restoreCredential: ["恢复启动凭据", "Restore startup credential"],
@@ -1721,7 +1675,7 @@ const instanceDrafts=new Map();
 let videoModelSettingsAvailable=false;
 let memoryRequest=0,detailRequest={memories:0,search:0},rows={memories:[],search:[]};
 let memoryActionRequest=0;
-let filterTimer,searchRequest=0,hasSearched=false,activeTab='overview',editorMode='add',editorItem=null,editorPreview=false,mutationBusy=false;
+let filterTimer,searchRequest=0,hasSearched=false,activeTab='overview',editorItem=null,editorPreview=false,mutationBusy=false;
 let memoryView='memories',searchMode='text';
 let pageSize=20, batchBusy=false, memoryLoading=false, overviewRequest=0;
 const checked=new Set();
@@ -1758,7 +1712,7 @@ const contentLabels=new Map([
 ]);
 const directoryDestinations={projects:'project',teams:'team',groups:'group',agents:'agent'};
 let experienceBound=false;
-let portalSession, addContext, sessionExpired=false, addContextReady=false, addAgentLocked=false, addContextRequest=0;
+let portalSession, sessionExpired=false;
 const sessionExpiredMessage=msg('sessionExpired');
 function expireSession(){
   sessionExpired=true;
@@ -1816,7 +1770,6 @@ async function request(action,payload={}) {
     }
     throw portalError(message,response.status,data.error);
   }
-  if(action==='list'&&data.add_context)addContext=data.add_context;
   return data;
 }
 // The record address is stable across list, search and detail. Authorization stays on the server.
@@ -2090,7 +2043,6 @@ function renderNavigation(name){
 }
 function syncTopicShortcut(){
   const fixed=memoryView!=='memories',preset=topicPresets[memoryTopics[memoryView]];
-  $('open-add').hidden=memoryView==='team'||memoryView==='experience'||memoryView==='video';
   if(fixed){setFilterValue('memory-class',preset.memoryClass,classLabels.get(preset.memoryClass));setFilterValue('tier',preset.tier,tierLabels.get(preset.tier));}
   for(const [id,wrapper]of [['tier','tier-filter'],['memory-class','class-filter']]){$(id).disabled=fixed;$(wrapper).hidden=fixed;}
   const filtered=$('memory-class').value!=='*'||$('tier').value!=='*';
@@ -2136,7 +2088,6 @@ function renderEmptyMemories(root){
   const hint=node('p');
   hint.append(node('span',msg(isBoundExperience()?'experienceEmptyHint':'noFilteredMemoriesHint')),button(msg('memoryGuide'),()=>showDialog('memory-guide'),'link'));
   state.append(image,node('strong',msg('noFilteredMemories')),hint);
-  if(memoryView!=='experience')state.append(button(msg('addMemory'),openAdd,'pill-button'));
   root.append(state);
 }
 function memoryStatusBadge(item,fallback,compact=false){
@@ -2306,8 +2257,6 @@ async function loadMemories(reset=false,direction=null){
     fillOptions('agent',(data.agents||[]).map(([value,label])=>[value,label||value||msg('noAgent')]),msg('allAgents'));
     fillOptions('project',(data.projects||[]).map(v=>[v,v||msg('projectUnspecified')]),msg('allProjects'));
     fillOptions('tier',[...tierLabels].map(([value,label])=>[value,joinText([label,value],' · ')]),msg('allTiers'));
-    $('add-agent-options').replaceChildren(...(data.agents||[]).filter(([value])=>value).map(([value,label])=>new Option(label||value,value)));
-    $('add-project-options').replaceChildren(...(data.projects||[]).filter(Boolean).map(v=>new Option(v,v)));
     fillOptions('memory-class',(data.memory_classes||[]).map(v=>{
       const label=classLabels.get(v);
       return [v,label?joinText([label,v],' · '):v||msg('uncategorized')];
@@ -2350,33 +2299,14 @@ async function loadMemories(reset=false,direction=null){
   }
   finally{if(sequence===memoryRequest){memoryLoading=false;$('memory-list').inert=false;$('memory-list').setAttribute('aria-busy','false');updateSelection();}}
 }
-function mutationControls(busy){mutationBusy=busy;for(const id of ['new-memory','new-memory-agent','new-memory-project','submit-memory','cancel-memory-dialog','close-memory-dialog','memory-back','confirm-forget','cancel-forget','close-forget-dialog'])$(id).disabled=busy;}
-async function openAdd(){
-  ++memoryActionRequest;
-  const sequence=++addContextRequest;
-  editorMode='add';editorItem=null;editorPreview=false;addContextReady=false;addAgentLocked=false;
-  $('new-memory').value='';$('new-memory-agent').value='';$('new-memory-project').value='';
-  prepareEditor();$('submit-memory').disabled=true;showDialog('memory-dialog');$('new-memory').focus();
-  try{
-    const context=addContext||(await listMemories({limit:1})).add_context;
-    if(sequence!==addContextRequest||editorMode!=='add'||!$('memory-dialog').open)return;
-    addAgentLocked=context.agent_locked;
-    $('new-memory-agent').value=context.agent||'';$('new-memory-agent').readOnly=addAgentLocked;
-    setText($('memory-dialog-tip'),msg(addAgentLocked?'lockedAgentScope':'chooseAgentScope'));
-    addContextReady=true;$('submit-memory').disabled=false;
-  }catch(e){
-    if(sequence===addContextRequest&&editorMode==='add')setText($('memory-dialog-error'),msg('writeLocationError',errorText(e)));
-  }
-}
+function mutationControls(busy){mutationBusy=busy;for(const id of ['new-memory','submit-memory','cancel-memory-dialog','close-memory-dialog','memory-back','confirm-forget','cancel-forget','close-forget-dialog'])$(id).disabled=busy;}
 function prepareEditor(){
-  const isAdd=editorMode==='add';
-  $('memory-dialog').dataset.mode=editorMode;
-  $('add-fields').hidden=!isAdd;$('submit-memory').disabled=false;
-  setText($('memory-dialog-title'),msg(isAdd?'addMemory':'correctMemory'));
-  setText($('memory-dialog-description'),msg(isAdd?'addMemoryDescription':'correctionDescription'));
-  setText($('memory-dialog-tip'),msg(isAdd?'writeLocationLoading':'correctionTip'));
+  $('submit-memory').disabled=false;
+  setText($('memory-dialog-title'),msg('correctMemory'));
+  setText($('memory-dialog-description'),msg('correctionDescription'));
+  setText($('memory-dialog-tip'),msg('correctionTip'));
   setText($('memory-dialog-error'),'');$('memory-editor').hidden=false;$('correction-preview').hidden=true;$('memory-back').hidden=true;
-  setText($('submit-memory'),msg(isAdd?'saveMemory':'previewCorrection'));
+  setText($('submit-memory'),msg('previewCorrection'));
   updateMemoryCounter();
 }
 async function openFreshMemoryAction(item,open,errorLabel=errorText){
@@ -2392,7 +2322,7 @@ async function openFreshMemoryAction(item,open,errorLabel=errorText){
 }
 function openCorrection(item){
   return openFreshMemoryAction(item,fresh=>{
-    editorMode='correct';editorItem=fresh;editorPreview=false;$('new-memory').value=fresh.content;
+    editorItem=fresh;editorPreview=false;$('new-memory').value=fresh.content;
     prepareEditor();showDialog('memory-dialog');$('new-memory').focus();
   },error=>msg('correctionLoadError',errorText(error)));
 }
@@ -2405,15 +2335,12 @@ async function refreshAfterMutation(){
 }
 const fieldLabels=new Map([
   ['target',msg('modelProvider')], ['llm_model',msg('modelName')], ['llm_base_url',msg('modelUrl')], ['llm_api_key','API Key'],
-  ['llm_temperature',msg('temperature')], ['llm_max_tokens',msg('maxTokens')], ['llm_timeout',msg('requestTimeout')],
-  ['llm_max_retries',msg('maxRetries')], ['enable_thinking',msg('thinkingMode')],
 ]);
 function fieldLabel(key){
   return fieldLabels.get(key.split('.').pop())??key;
 }
 function configValue(value){return value==null?msg('notSet'):String(value);}
 function invalidatePreview(message=''){preview=null;$('save').hidden=true;setText($('diff'),message);}
-function changesGenerationDefaults(keys){return keys.some(key=>/\.(llm_temperature|llm_max_tokens)$/.test(key));}
 function updateDraftSummary(){
   const count=new Set([...drafts.keys(),...restores]).size;
   let otherCount=0;
@@ -2433,10 +2360,8 @@ const providerLabels=new Map([
 function inputFor(field){
   const key=field.key,value=restores.has(key)?field.base:(drafts.has(key)?drafts.get(key):(field.has_override&&!field.endpoint_ignored?field.saved:field.base));let input;
   if(key.endsWith('.target')){input=node('select');for(const v of field.options||[])input.add(option(providerLabels.get(v)??v,v));input.value=value||'echo';}
-  else if(key.endsWith('.enable_thinking')){input=node('select');input.add(option(msg('off'),'false'));input.add(option(msg('on'),'true'));input.value=String(value===true||value==='true');}
   else{
-    input=node('input');input.type=field.secret?'password':/\.(llm_temperature|llm_max_tokens|llm_timeout|llm_max_retries)$/.test(key)?'number':'text';input.autocomplete='new-password';
-    if(input.type==='number')input.step=key.endsWith('llm_temperature')?'0.1':key.endsWith('llm_timeout')?'any':'1';
+    input=node('input');input.type=field.secret?'password':'text';input.autocomplete='new-password';
     if(key.endsWith('llm_base_url')){
       input.value=drafts.get(key)||'';
       const stored=field.endpoint_ignored?field.effective:field.saved;
@@ -2454,45 +2379,11 @@ function inputFor(field){
     restores.delete(key);drafts.set(key,input.value);invalidatePreview();updateDraftSummary();
     invalidateModelTest(fieldModelName(key));
     const state=$('state-'+key);if(state){setText(state,msg('unsaved'));state.classList.add('draft');}
-    if(key.endsWith('.target')){if(input.value!=='dashscope'){const thinking=key.slice(0,-7)+'.params.enable_thinking';drafts.delete(thinking);restores.delete(thinking);}renderSettings();}
+    if(key.endsWith('.target'))renderSettings();
   });return input;
 }
-const numericSteppers=new Map([['llm_max_tokens',1],['llm_timeout',1],['llm_max_retries',0]]);
 function applySettingControlState(control){
-  control.disabled=saving||settingsLoading||!configAvailable||control.dataset.readonly==='1'||control.dataset.atLimit==='1';
-}
-function settingStepper(input,parameter){
-  const minimum=numericSteppers.get(parameter);
-  const name=fieldLabel(parameter);
-  function nextValue(direction){
-    if(input.value==='')return direction>0?minimum:null;
-    const current=Number(input.value),value=current+direction;
-    const valid=parameter==='llm_timeout'?value>0:Number.isSafeInteger(value)&&value>=minimum;
-    return Number.isFinite(value)&&valid&&value!==current?value:null;
-  }
-  const control=node('div',undefined,'setting-stepper');
-  const steps=[[-1,'−','decreaseSetting'],[1,'+','increaseSetting']].map(([direction,text,key])=>{
-    const step=button(text,()=>{
-      const value=nextValue(direction);
-      if(step.disabled||value===null)return;
-      input.value=String(value);
-      input.dispatchEvent(new Event('input',{bubbles:true}));
-    });
-    setText(step,msg(key,name),'aria-label');
-    step.dataset.readonly=input.dataset.readonly;
-    settingControls.push(step);
-    return [direction,step];
-  });
-  function updateSteps(){
-    for(const [direction,step] of steps){
-      step.dataset.atLimit=nextValue(direction)===null?'1':'0';
-      applySettingControlState(step);
-    }
-  }
-  input.addEventListener('input',updateSteps);
-  updateSteps();
-  control.append(steps[0][1],input,steps[1][1]);
-  return control;
+  control.disabled=saving||settingsLoading||!configAvailable||control.dataset.readonly==='1';
 }
 function addSettingsSuggestions(box,input,field){
   const suggestions=new Set([...(field.options||[]),field.base,field.endpoint_ignored?field.effective:field.saved]
@@ -2521,7 +2412,6 @@ function renderField(field){
   const hint=field.reason?(fieldReasonLabels.get(field.reason)??field.reason)
     :field.secret?msg('secretHint')
     :parameter==='llm_base_url'?msg('endpointHint')
-    :changesGenerationDefaults([field.key])?msg('generationDefaultsHint')
     :field.requires_reassembly?msg('reassemblyHint'):null;
   if(hint){
     setText(label,hint,'title');
@@ -2542,7 +2432,7 @@ function renderField(field){
     settingControls.push(reset);
     heading.append(reset);
   }
-  box.append(heading,numericSteppers.has(parameter)?settingStepper(input,parameter):input);
+  box.append(heading,input);
   if(parameter==='llm_model'||parameter==='llm_base_url')addSettingsSuggestions(box,input,field);
   return box;
 }
@@ -2611,7 +2501,6 @@ async function testModelConnection(name){
 }
 function renderSettings(){
   const root=$('settings-list');
-  const expanded=new Set(Array.from(root.querySelectorAll('details[open]'), section=>section.dataset.model));
   root.replaceChildren();
   settingControls=[];
   modelTestControls=new Map();
@@ -2621,14 +2510,12 @@ function renderSettings(){
     if(!groups.has(name))groups.set(name,[]);
     groups.get(name).push(field);
   }
-  const advancedParameters=new Set(['llm_temperature',...numericSteppers.keys(),'enable_thinking']);
   for(const [name,modelFields] of groups){
     if(videoModelSettingsAvailable&&name==='video_vision'&&modelFields.every(field=>!field.writable))continue;
     const group=node('section',undefined,'settings-group');
     const heading=node('div',undefined,'row settings-group-heading');
     heading.append(node('h2',name==='default'?msg('defaultModel'):name),node('span',name==='default'?'default':msg('namedModel'),'badge'));
     const basic=node('div',undefined,'settings-fields');
-    const extra=node('div',undefined,'settings-fields');
     for(const field of modelFields){
       if(field.visible_for_targets?.length){
         const targetKey='llm.'+name+'.target';
@@ -2636,8 +2523,7 @@ function renderSettings(){
         const current=restores.has(targetKey)?target?.base:drafts.get(targetKey)??(target?.has_override&&!target.endpoint_ignored?target.saved:target?.base);
         if(!field.visible_for_targets.includes(current))continue;
       }
-      const list=advancedParameters.has(field.key.split('.').pop())?extra:basic;
-      list.append(renderField(field));
+      basic.append(renderField(field));
     }
     group.append(heading,basic);
     if(modelFields.some(field=>field.key.endsWith('.params.llm_model'))){
@@ -2650,13 +2536,6 @@ function renderSettings(){
       modelTestControls.set(name,{button:testButton,status:testStatus});
       group.append(testRow);
       updateModelTestControl(name);
-    }
-    if(extra.childElementCount){
-      const advanced=node('details',undefined,'settings-advanced');
-      advanced.dataset.model=name;
-      advanced.open=expanded.has(name);
-      advanced.append(node('summary',msg('advancedParameters')),extra);
-      group.append(advanced);
     }
     root.append(group);
   }
@@ -2727,7 +2606,7 @@ async function loadSettings(message,{refreshInstances=true}={}){
       ?msg('endpointIgnored')
       :settingsNeedApply?msg('applyPending',data.version,data.applied_version??msg('unknown')):'';
     setConfigurationStatus(state,state?'pending':'');
-    fields=data.fields.filter(field=>!field.key.startsWith('prompts.'));
+    fields=data.fields.filter(field=>field.key.startsWith('llm.')&&fieldLabels.has(field.key.split('.').pop()));
     notice(data.ignored_overrides?msg('ignoredOverrides'):'');
     invalidatePreview(message??(settingsLoaded&&(drafts.size||restores.size)?msg('settingsRefreshed'):''));
     settingsLoaded=true;
@@ -2743,7 +2622,7 @@ async function loadSettings(message,{refreshInstances=true}={}){
     if(sequence===settingsRequest){settingsLoading=false;syncSettingsControls();}
   }
 }
-function changes(model){const result={};for(const [key,value]of drafts){if(model!==undefined&&fieldModelName(key)!==model)continue;if(key.endsWith('.llm_api_key')&&!value)continue;if(key.endsWith('.llm_base_url')&&!value.trim())continue;if(key.endsWith('.enable_thinking'))result[key]=value==='true';else if(/\.(llm_temperature|llm_max_tokens|llm_timeout|llm_max_retries)$/.test(key)){if(!String(value).trim()||!Number.isFinite(Number(value)))throw portalError(msg('invalidNumber',fieldLabel(key)));result[key]=Number(value);}else result[key]=value;}return result;}
+function changes(model){const result={};for(const [key,value]of drafts){if(model!==undefined&&fieldModelName(key)!==model)continue;if(!fields.some(field=>field.key===key))continue;if(key.endsWith('.llm_api_key')&&!value)continue;if(key.endsWith('.llm_base_url')&&!value.trim())continue;result[key]=value;}return result;}
 let agentState = null, agentRequest = 0, agentPoll, agentSending = false, agentFailures = 0;
 let disconnectTarget = null, disconnectRow = null, setupClient = null, agentPending = null;
 const agentVerifications = new Map();
@@ -3780,7 +3659,7 @@ $('reset-filters').onclick=async()=>{clearTimeout(filterTimer);for(const id of [
 $('previous').onclick=()=>loadMemories(false,'before');
 $('next').onclick=()=>loadMemories(false,'after');
 $('page-start').onclick=()=>loadMemories(true);
-$('open-add').onclick=openAdd;$('close-sources').onclick=()=>$('sources-dialog').close();
+$('close-sources').onclick=()=>$('sources-dialog').close();
 $('close-memory-guide').onclick=()=>$('memory-guide').close();
 for(const id of ['close-memory-dialog','cancel-memory-dialog'])$(id).onclick=()=>{if(!mutationBusy)$('memory-dialog').close();};
 for(const id of ['close-forget-dialog','cancel-forget'])$(id).onclick=()=>{if(!mutationBusy)$('forget-dialog').close();};
@@ -3789,9 +3668,9 @@ for(const id of ['memory-dialog','forget-dialog','sources-dialog','detail-dialog
 function updateMemoryCounter(){const input=$('new-memory');setText($('memory-counter'),msg('characterCount',input.value.length,input.maxLength));}
 $('new-memory').oninput=updateMemoryCounter;
 $('memory-back').onclick=()=>{editorPreview=false;prepareEditor();$('new-memory').focus();};
-$('add-form').onsubmit=async event=>{
-  event.preventDefault();if(mutationBusy||(editorMode==='add'&&!addContextReady))return;const content=$('new-memory').value.trim();if(!content){setText($('memory-dialog-error'),msg('emptyMemoryContent'));return;}
-  if(editorMode==='correct'&&!editorPreview){
+$('correction-form').onsubmit=async event=>{
+  event.preventDefault();if(mutationBusy)return;const content=$('new-memory').value.trim();if(!content){setText($('memory-dialog-error'),msg('emptyMemoryContent'));return;}
+  if(!editorPreview){
     if(content===editorItem.content.trim()){setText($('memory-dialog-error'),msg('unchangedContent'));return;}
     editorPreview=true;$('memory-editor').hidden=true;$('correction-preview').hidden=false;
     $('correction-preview').replaceChildren(node('p',msg('originalMemory'),'muted'),node('div',editorItem.content,'preview-block before'),node('p',msg('correctedMemory'),'muted'),node('div',content,'preview-block after'));
@@ -3799,19 +3678,11 @@ $('add-form').onsubmit=async event=>{
   }
   mutationControls(true);setText($('memory-dialog-error'),'');setText($('submit-memory'),msg('savingMemory'));
   try{
-    let message=msg('correctionSaved');
-    if(editorMode==='add'){
-      const scope=addAgentLocked?{}:{agent:$('new-memory-agent').value.trim()};
-      const items=await request('add',{content,scope,system_metadata:{project:$('new-memory-project').value.trim()}});
-      if(!items.length)throw portalError(msg('noMemoryProduced'));
-      message=msg('memoriesSaved',msg('memoryCount',items.length));
-    }else{
-      await request('update',{...JSON.parse(editorItem.ref),patch:{content}});
-    }
-    $('memory-dialog').close();$('new-memory').value='';await refreshAfterMutation();notice(message);
+    await request('update',{...JSON.parse(editorItem.ref),patch:{content}});
+    $('memory-dialog').close();$('new-memory').value='';await refreshAfterMutation();notice(msg('correctionSaved'));
   }
   catch(e){setText($('memory-dialog-error'),msg('saveMemoryError',errorText(e)));}
-  finally{mutationControls(false);setText($('submit-memory'),msg(editorMode==='add'?'saveMemory':'confirmCorrection'));}
+  finally{mutationControls(false);setText($('submit-memory'),msg('confirmCorrection'));}
 };
 $('confirm-forget').onclick=async()=>{
   if(mutationBusy||!forgetItems.length)return;
@@ -3879,7 +3750,6 @@ $('preview').onclick=()=>{
     if(!lines.length){invalidatePreview(msg('noChangesToSubmit'));return;}
     preview={instanceId:settingsInstance,version,changes:c,restores:[...restores]};
     const heading=sharedPortal?[msg('previewInstance',settingsInstance)]:[];
-    if(changesGenerationDefaults([...Object.keys(c),...restores]))lines.push(msg('generationDefaultsHint'));
     setText($('diff'),joinText([...heading,msg('confirmChanges'),...lines],'\n'));
     $('save').hidden=false;
     $('save').focus();
@@ -3898,10 +3768,7 @@ $('save').onclick=async()=>{
       if(drafts.get(key)===submittedDrafts.get(key))drafts.delete(key);
     }
     for(const key of submittedRestores)restores.delete(key);
-    const confirmation=msg(saved.applied?'settingsSaved':'settingsApplyFailed');
-    const scope=saved.applied&&changesGenerationDefaults([...Object.keys(submitted),...submittedRestores])
-      ?joinText([confirmation,msg('generationDefaultsHint')],'\n'):confirmation;
-    await loadSettings(scope,{refreshInstances:false});
+    await loadSettings(msg(saved.applied?'settingsSaved':'settingsApplyFailed'),{refreshInstances:false});
   }catch(e){
     if(e.status===409)await loadSettings(msg('settingsConflict'),{refreshInstances:false});
     else {

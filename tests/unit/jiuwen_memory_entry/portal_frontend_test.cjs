@@ -8,6 +8,10 @@ const htmlPath = process.argv[2];
 const html = fs.readFileSync(htmlPath, 'utf8');
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 assert.doesNotMatch(html, /id="tab-search"/);
+assert.doesNotMatch(html, /id="(?:open-add|add-fields|new-memory-agent|new-memory-project)"/);
+assert.doesNotMatch(source, /openAdd|request\('add'/);
+assert.doesNotMatch(html, /data-i18n="(?:addMemory|memoryGuideAdd)"/);
+assert.doesNotMatch(html, /或添加一条记忆|or add a memory/);
 assert.doesNotMatch(html, /id="semantic-search"/);
 assert.match(html, /id="mode-semantic"/);
 assert.match(html, /id="tab-overview" class="active"[^>]*aria-selected="true"/);
@@ -75,7 +79,7 @@ const response = (data, ok = true, status = ok ? 200 : 400) => ({
   ok, status, json: async () => data,
 });
 const field = (base, saved = null, hasOverride = false) => ({
-  key: 'llm.default.params.llm_temperature', base, saved, has_override: hasOverride,
+  key: 'llm.default.params.llm_model', base:String(base), saved:saved===null?null:String(saved), has_override: hasOverride,
   effective_known: false, requires_reassembly: true, writable: true, consumers: [], options: [],
 });
 const modelField = (key, base, extra = {}) => ({
@@ -87,7 +91,6 @@ const modelFields = () => [
   modelField('llm.default.params.llm_model', 'base-model'),
   modelField('llm.default.params.llm_base_url', 'https://saved.invalid/v1'),
   modelField('llm.default.params.llm_api_key', null, {secret: true, configured: true}),
-  modelField('llm.default.params.llm_temperature', 0.2),
   modelField('llm.alt.params.llm_model', 'other-base'),
   modelField('llm.custom.target', 'custom', {writable: false, options: ['custom']}),
 ];
@@ -196,7 +199,7 @@ async function noticesExpireAndConfigurationRecoveryClearsErrors() {
   await page.run("loadSettings('saved',{refreshInstances:false})");
   assert.equal(page.get('notice').textContent, '', 'successful recovery clears stale errors');
   assert.equal(scheduled.size, 0, 'clearing feedback cancels its expiry');
-  page.run("drafts.set('llm.default.params.llm_temperature','0.5'); $('preview').onclick()");
+  page.run("drafts.set('llm.default.params.llm_model','new-model'); $('preview').onclick()");
   await page.get('save').onclick();
   assert.match(page.get('notice').textContent, /保存失败/, 'failed saves show feedback');
   rejectSave = false;
@@ -793,14 +796,14 @@ async function languageSwitchKeepsDraftAndPreference() {
   const configRequests = requests;
   page.get('language-toggle').onclick();
   assert.equal(page.get('draft-summary').textContent, '1 unsaved change');
-  assert.match(page.get('diff').textContent, /Temperature · default: 0\.2 → 0\.7/);
+  assert.match(page.get('diff').textContent, /Model Name · default: 0\.2 → 0\.7/);
   assert.equal(page.get('save').hidden, false);
   assert.equal(page.run('preview'), preview);
   assert.equal(page.run('settingControls[0]'), input);
   assert.equal(input.value, '0.7');
   assert.equal(requests, configRequests);
   await page.get('save').onclick();
-  assert.deepEqual(saves, [{version:1,changes:{'llm.default.params.llm_temperature':0.7},restore:[]}]);
+  assert.deepEqual(saves, [{version:1,changes:{'llm.default.params.llm_model':'0.7'},restore:[]}]);
 
   const reloaded = setup(handler, undefined, {storage});
   await reloaded.run('browserReady');
@@ -813,40 +816,47 @@ async function languageSwitchKeepsDraftAndPreference() {
   assert.equal(embedded.document.documentElement.lang, 'en');
 }
 
-async function generationDefaultsExplainScope() {
-  for (const parameter of ['llm_temperature', 'llm_max_tokens', 'llm_model']) {
-    for (const restore of [false, true]) {
-      for (const applied of [false, true]) {
-        const key = `llm.retrieval.fast.params.${parameter}`;
-        const base = parameter === 'llm_model' ? 'old' : 1;
-        const saved = parameter === 'llm_model' ? 'new' : 2;
-        const saves = [];
-        const page = setup(async (action, body) => {
-          if (action === 'read_config') return response({available:true,version:1,apply_state:'applied',
-            fields:[{...field(base, saved, true), key}]});
-          assert.equal(action, 'save_config');
-          saves.push(body);
-          return response({applied});
-        });
-        await page.run("switchTab('settings')");
-        const relevant = parameter !== 'llm_model';
-        const input = page.run('settingControls[0]');
-        assert.equal(/默认值/.test(input.getAttribute('aria-description') || ''), relevant);
-        if (restore) page.run(`restores.add(${JSON.stringify(key)})`);
-        else page.run(`drafts.set(${JSON.stringify(key)}, ${JSON.stringify(String(saved))})`);
-        page.get('preview').onclick();
-        assert.equal(/记忆抽取/.test(page.get('diff').textContent), relevant);
-        page.get('language-toggle').onclick();
-        assert.equal(/memory extraction/.test(page.get('diff').textContent), relevant);
-        await page.get('save').onclick();
-        assert.equal(/memory extraction/.test(page.get('diff').textContent), relevant && applied);
-        assert.match(page.get('diff').textContent, applied ? /saved and applied/ : /Applying them failed/);
-        page.get('language-toggle').onclick();
-        assert.equal(/记忆抽取/.test(page.get('diff').textContent), relevant && applied);
-        assert.deepEqual(saves, [{version:1,changes:restore?{}:{[key]:saved},restore:restore?[key]:[]}]);
-      }
-    }
+async function settingsOnlyExposeModelConnections() {
+  const parameters = ['llm_temperature', 'llm_max_tokens', 'llm_timeout', 'llm_max_retries', 'enable_thinking'];
+  const saves = [];
+  const fields = ['default', 'retrieval.fast'].flatMap(name => [
+    {key:`llm.${name}.target`, base:'dashscope', writable:true, options:['openai', 'dashscope']},
+    {...field('model-a'), key:`llm.${name}.params.llm_model`},
+    {...field('https://example.invalid/v1'), key:`llm.${name}.params.llm_base_url`},
+    {...field(''), key:`llm.${name}.params.llm_api_key`, secret:true, configured:true},
+    ...parameters.map(parameter => ({...field(1, 2, true), key:`llm.${name}.params.${parameter}`})),
+  ]);
+  const page = setup(async (action, body) => {
+    if (action === 'read_config') return response({available:true,version:1,apply_state:'applied',fields});
+    assert.equal(action, 'save_config');
+    saves.push(body);
+    return response({applied:true});
+  });
+  await page.run("switchTab('settings')");
+  function assertConnectionsOnly() {
+    const root = page.get('settings-list');
+    assert.equal(root.children.length, 2);
+    assert.ok(root.children.every(group => group.children.length === 3
+      && group.children[2].className === 'row settings-test'));
+    assert.doesNotMatch(root.textContent, /高级参数|Advanced Parameters|温度|Temperature|Token|超时|Timeout|重试|Retries|思考|Thinking/);
+    assert.deepEqual(Array.from(page.run('settingControls.map(control => control.dataset.key)')),
+      fields.filter(entry => !parameters.includes(entry.key.split('.').pop())).map(entry => entry.key));
+    assert.ok(!root.children.some(group => group.children.some(child => child.tag === 'details')));
   }
+  assertConnectionsOnly();
+  page.get('language-toggle').onclick();
+  assertConnectionsOnly();
+  const provider = page.run('settingControls[0]');
+  provider.value = 'openai';
+  provider.events.input();
+  assertConnectionsOnly();
+  page.get('preview').onclick();
+  assert.doesNotMatch(page.get('diff').textContent, /output budget|任务自身|temperature|llm_max_tokens/);
+  await page.get('save').onclick();
+  assert.deepEqual(saves, [{version:1,changes:{'llm.default.target':'openai'},restore:[]}]);
+  assertConnectionsOnly();
+  await page.run('loadSettings()');
+  assertConnectionsOnly();
 }
 
 async function portalLaunchUsesConfiguredLanguage() {
@@ -899,64 +909,18 @@ async function inFlightDraft() {
     throw Error(action);
   });
   await page.run('loadSettings()');
-  page.run("drafts.set('llm.default.params.llm_temperature', '2'); $('preview').onclick()");
+  page.run("drafts.set('llm.default.params.llm_model', '2'); $('preview').onclick()");
   const pending = page.run("$('save').onclick()");
   await new Promise(resolve => setImmediate(resolve));
-  const input = page.run("settingControls.find(el => el.dataset.key === 'llm.default.params.llm_temperature')");
+  const input = page.run("settingControls.find(el => el.dataset.key === 'llm.default.params.llm_model')");
   assert.equal(input.disabled, true, 'settings inputs must be disabled while saving');
   input.value = '3';
   input.events.input();
-  assert.equal(page.run("drafts.get('llm.default.params.llm_temperature')"), '3');
+  assert.equal(page.run("drafts.get('llm.default.params.llm_model')"), '3');
   release();
   await pending;
-  assert.equal(page.run("drafts.get('llm.default.params.llm_temperature')"), '3', 'newer draft survives save response');
-  assert.equal(page.run("settingControls.find(el => el.dataset.key === 'llm.default.params.llm_temperature').value"), '3');
-}
-
-async function settingsSteppersUseDraftAndValidationFlow() {
-  const numericField=(parameter,base,writable=true)=>({...field(base),
-    key:'llm.default.params.'+parameter,writable});
-  const saves=[];
-  const page=setup(async (action,body)=>{
-    if(action==='read_config')return response({
-      available:true,version:1,apply_state:'applied',fields:[
-        numericField('llm_max_tokens',1),numericField('llm_timeout',0.5),
-        numericField('llm_max_retries',4,false),
-        {...field(0.2), key:'llm.retrieval.fast.params.llm_temperature'},
-      ],
-    });
-    saves.push(body);
-    return response({applied:true});
-  });
-  await page.run("switchTab('settings')");
-  const groups=page.get('settings-list').children;
-  assert.deepEqual(groups.map(group=>group.children[0].children[0].textContent),['主模型','retrieval.fast']);
-  const [advanced,otherAdvanced]=groups.map(group=>group.children.find(el=>el.tag==='details'));
-  assert.equal(advanced.children[0].tag,'summary');
-  assert.equal(advanced.open,false);
-  assert.equal(otherAdvanced.open,false);
-  advanced.open=true;
-  const steppers=advanced.children[1].children.map(box=>box.children.find(el=>el.className==='setting-stepper'));
-  const [tokens,timeout,retries]=steppers;
-  assert.equal(page.get('settings-bar').hidden,true,'clean settings should not show draft controls');
-  assert.equal(tokens.children[0].disabled,true);
-  assert.equal(timeout.children[0].disabled,true,'decrementing a fractional timeout must keep it positive');
-  assert.ok(retries.children.every(control=>control.disabled),'read-only fields disable both step buttons');
-  tokens.children[2].onclick();timeout.children[2].onclick();
-  assert.equal(tokens.children[0].disabled,false);
-  assert.equal(timeout.children[1].value,'1.5');
-  page.run('renderSettings()');
-  const sections=page.get('settings-list').children.map(group=>group.children.find(el=>el.tag==='details'));
-  assert.deepEqual(sections.map(section=>section.open),[true,false]);
-  sections[0].open=false;
-  assert.equal(page.get('settings-bar').hidden,false);
-  page.get('preview').onclick();
-  assert.match(page.get('diff').textContent,/0\.5 → 1\.5/);
-  await page.get('save').onclick();
-  assert.deepEqual(saves,[{version:1,changes:{
-    'llm.default.params.llm_max_tokens':2,'llm.default.params.llm_timeout':1.5,
-  },restore:[]}]);
-  assert.equal(page.get('settings-bar').hidden,true);
+  assert.equal(page.run("drafts.get('llm.default.params.llm_model')"), '3', 'newer draft survives save response');
+  assert.equal(page.run("settingControls.find(el => el.dataset.key === 'llm.default.params.llm_model').value"), '3');
 }
 
 async function settingsRestoreOverrideFromField() {
@@ -976,16 +940,14 @@ async function settingsRestoreOverrideFromField() {
   assert.equal(page.get('configuration-state').textContent,'');
   assert.equal(page.get('diff').textContent,'');
   const group=page.get('settings-list').children[0];
-  const advanced=group.children.find(child=>child.tag==='details');
-  advanced.open=true;
-  const heading=advanced.children[1].children[0].children[0];
+  const heading=group.children[1].children[0].children[0];
   const reset=heading.children[1];
   assert.equal(reset.textContent,'恢复启动值');
   reset.onclick();
   page.get('preview').onclick();
   assert.match(page.get('diff').textContent,/0\.9 → 0\.7/);
   await page.get('save').onclick();
-  assert.deepEqual(saves,[{version:1,changes:{},restore:['llm.default.params.llm_temperature']}]);
+  assert.deepEqual(saves,[{version:1,changes:{},restore:['llm.default.params.llm_model']}]);
   assert.match(page.get('configuration-state').textContent,/尚未应用/);
   assert.equal(page.get('apply-settings').hidden,false);
   await page.get('apply-settings').onclick();
@@ -1021,12 +983,12 @@ async function settingsTestConnectionUsesDraftAndKeepsSaveIndependent() {
     + "drafts.set('llm.default.params.llm_base_url','https://draft.invalid/v1');"
     + "drafts.set('llm.default.params.llm_api_key','draft-synthetic-key');"
     + "drafts.set('llm.alt.params.llm_model','other-draft');"
-    + "restores.add('llm.default.params.llm_temperature');");
+    + "restores.add('llm.default.target');");
   const testing=page.run("modelTestControls.get('default').button.onclick()");
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(calls.at(-1).action,'test_config');
   assert.deepEqual(calls.at(-1).body,{
-    model:'default', changes, restore:['llm.default.params.llm_temperature'],
+    model:'default', changes, restore:['llm.default.target'],
   });
   assert.equal(page.run("modelTestControls.get('default').button.disabled"),true);
   assert.match(page.run("modelTestControls.get('default').status.textContent"),/正在测试连接/);
@@ -1042,7 +1004,7 @@ async function settingsTestConnectionUsesDraftAndKeepsSaveIndependent() {
   const saveCall=calls.find(call=>call.action==='save_config');
   assert.ok(saveCall, 'saving must remain available after a failed connection test');
   assert.deepEqual(saveCall.body.changes,{...changes,'llm.alt.params.llm_model':'other-draft'});
-  assert.deepEqual(saveCall.body.restore,['llm.default.params.llm_temperature']);
+  assert.deepEqual(saveCall.body.restore,['llm.default.target']);
   assert.equal(page.run("modelTestControls.get('default').status.textContent"),'');
 }
 
@@ -1105,17 +1067,19 @@ async function sharedPageTestConnectionTargetsSelectedInstance() {
   assert.equal(page.run("modelTestControls.get('default').status.textContent"),'连接成功');
 }
 
-async function settingsTestConnectionIgnoresOtherModelInvalidDrafts() {
+async function settingsTestConnectionOnlySendsRequestedModelDrafts() {
   const calls=[];
   const page=setup(async (action, body)=>{
     if(action==='read_config')return response({
       available:true, version:1, apply_state:'applied', fields:modelFields(),
     });
     if(action==='test_config'){calls.push({action, body}); return response({ok:true});}
+    if(action==='save_config'){calls.push({action, body}); return response({version:2, applied:true});}
     throw Error(action);
   });
   await page.run("switchTab('settings')");
   page.run("drafts.set('llm.default.params.llm_model','draft-model');"
+    +"drafts.set('llm.alt.params.llm_model','other-draft');"
     +"drafts.set('llm.alt.params.llm_timeout','');");
   await page.run("modelTestControls.get('default').button.onclick()");
   assert.deepEqual(calls, [{
@@ -1124,8 +1088,12 @@ async function settingsTestConnectionIgnoresOtherModelInvalidDrafts() {
   }]);
   assert.equal(page.run("modelTestControls.get('default').status.textContent"),'连接成功');
   page.get('preview').onclick();
-  assert.match(page.get('notice').textContent,/请求超时（秒）需要有效数字/);
-  assert.equal(page.get('save').hidden,true,'preview must still reject invalid drafts of other models');
+  assert.equal(page.get('save').hidden,false,'removed parameter drafts must not block saving current connections');
+  await page.run("$('save').onclick()");
+  assert.deepEqual(calls.find(call=>call.action==='save_config').body.changes,{
+    'llm.default.params.llm_model':'draft-model',
+    'llm.alt.params.llm_model':'other-draft',
+  });
 }
 
 async function stalePreview() {
@@ -1142,7 +1110,7 @@ async function stalePreview() {
     throw Error(action);
   });
   await page.run('loadSettings()');
-  page.run("drafts.set('llm.default.params.llm_temperature', '2.00'); $('preview').onclick()");
+  page.run("drafts.set('llm.default.params.llm_model', '2'); $('preview').onclick()");
   await page.run("$('save').onclick()");
   version = 2;
   base = 9;
@@ -1157,8 +1125,8 @@ async function stalePreview() {
   await page.run("$('save').onclick()");
   assert.equal(saves.length, 2);
   assert.equal(saves[1].version, 2);
-  assert.deepEqual(saves[1].changes, {'llm.default.params.llm_temperature': 2});
-  assert.equal(page.run('drafts.size'), 0, 'saving a normalized number clears the original draft');
+  assert.deepEqual(saves[1].changes, {'llm.default.params.llm_model': '2'});
+  assert.equal(page.run('drafts.size'), 0, 'saving clears the submitted draft');
 }
 
 async function detailContent() {
@@ -1212,27 +1180,28 @@ async function rowActionsUseFreshLifecycleAndContent() {
 async function modalDuplicateSubmission() {
   let release, writes = 0;
   const page = setup(async (action,body) => {
-    if (action !== 'add') throw Error(action);
-    assert.deepEqual(body,{content:'new memory',scope:{},system_metadata:{project:'demo'}});
+    if (action === 'get') return response({...unit('original memory'),lifecycle:'active'});
+    assert.equal(action,'update');
+    assert.deepEqual(body.patch,{content:'corrected memory'});
     writes++;
     return new Promise(resolve => {
-      release = () => resolve(response([unit('new memory')]));
+      release = () => resolve(response(unit('corrected memory')));
     });
   });
-  await page.run("openAdd()");
-  assert.equal(page.get('new-memory-agent').value,'rail-agent');
-  assert.equal(page.get('new-memory-agent').readOnly,true);
-  page.run("$('new-memory').value = 'new memory'; $('new-memory-project').value = 'demo'");
-  const first = page.run("$('add-form').onsubmit({preventDefault(){}})");
+  await page.run("openCorrection({ref:recordKey({},'r')})");
+  page.run("$('new-memory').value = 'corrected memory'");
+  await page.run("$('correction-form').onsubmit({preventDefault(){}})");
+  assert.equal(writes,0,'previewing a correction must not write');
+  const first = page.run("$('correction-form').onsubmit({preventDefault(){}})");
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(page.get('submit-memory').disabled, true);
   assert.equal(page.get('close-memory-dialog').disabled, true);
-  await page.run("$('add-form').onsubmit({preventDefault(){}})");
+  await page.run("$('correction-form').onsubmit({preventDefault(){}})");
   assert.equal(writes, 1, 'repeated submission while saving must not write twice');
   release();
   await first;
   assert.equal(page.get('memory-dialog').open, false);
-  assert.match(page.get('notice').textContent, /已保存 1 条记忆/);
+  assert.match(page.get('notice').textContent, /已创建纠正版本/);
 }
 
 function rowControls(row) {
@@ -1486,12 +1455,10 @@ async function topicShortcutsUseExistingFilters(){
   assert.equal(page.run('activeTab'),'video');assert.equal(page.get('topic-video')['aria-pressed'],'true');
   assert.equal(page.get('tab-memories')['aria-selected'],'true','video topic keeps the memory library selected');
   assert.equal(page.get('browse-results').hidden,true,'video topic hides document memory list');
-  assert.equal(page.get('open-add').hidden,true,'video topic hides text add-memory button');
   assert.equal(page.get('search-modes').hidden,true,'video topic hides semantic search toggle');
   assert.equal(requests.length,requestsBeforeVideo,'switching to video topic must not list document memories');
   await page.get('topic-all').onclick();
   assert.equal(page.get('browse-results').hidden,false,'all memories shows document memory list');
-  assert.equal(page.get('open-add').hidden,false);
   page.get('filter-toggle').onclick();
   assert.equal(page.get('more-filters').hidden,false);
   assert.equal(page.get('filter-toggle')['aria-expanded'],'true');
@@ -1577,7 +1544,7 @@ async function sharedPageManagesBothInstances(){
   assert.deepEqual(picker.options.map(option=>option.value),['design','engineering']);
   assert.equal(picker.value,'design');
   assert.equal(page.get('configuration-instance-source').hidden,false);
-  const key='llm.default.params.llm_temperature';
+  const key='llm.default.params.llm_model';
   const preview=value=>page.run(`drafts.set('${key}','${value}'); $('preview').onclick()`);
   const switchTo=id=>{picker.value=id;return picker.onchange();};
   preview('0.3');
@@ -1595,7 +1562,7 @@ async function sharedPageManagesBothInstances(){
   assert.equal(picker.value,'engineering');
   releaseSave();
   await pending;
-  assert.deepEqual(saves,[{instance_id:'engineering',version:1,changes:{[key]:0.8},restore:[]}]);
+  assert.deepEqual(saves,[{instance_id:'engineering',version:1,changes:{[key]:'0.8'},restore:[]}]);
   assert.match(page.get('draft-summary').textContent,/其他实例还有 1 项未保存/);
   await switchTo('design');
   assert.equal(page.run(`drafts.get('${key}')`),'0.3');
@@ -1605,7 +1572,7 @@ async function sharedPageManagesBothInstances(){
   await switchTo('engineering');
   releaseRead();
   await older;
-  assert.equal(page.run('fields[0].base'),0.7,'late read must not replace selected instance');
+  assert.equal(page.run('fields[0].base'),'0.7','late read must not replace selected instance');
   assert.equal(page.run('version'),1,'late read must not replace selected instance version');
 
   instances=['engineering'];
@@ -1613,7 +1580,7 @@ async function sharedPageManagesBothInstances(){
   await reloaded.run('loadSettings()');
   assert.equal(reloaded.get('configuration-instance').hidden,false);
   assert.deepEqual(reloaded.get('settings-instance').options.map(o=>o.value),['engineering']);
-  assert.equal(reloaded.run('fields[0].base'),0.7);
+  assert.equal(reloaded.run('fields[0].base'),'0.7');
   assert.ok(tokens.length&&tokens.every(token=>token==='tab-token'));
 }
 async function experienceTabHandlesBootstrapFailure() {
@@ -1650,7 +1617,6 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   await page.run("switchTab('experience')");
   assert.equal(page.get('browse-results').hidden,false);
   assert.equal(page.get('memories').hidden,false);
-  assert.equal(page.get('open-add').hidden,true);
   assert.match(page.get('memory-list').textContent,/Review CI.*dev.*Read the failure output/);
   const heading=page.get('memory-list').children[0].children[1].children[0];
   assert.equal(heading.children[1].textContent,'有效');
@@ -1689,7 +1655,6 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   page.run("cards('memory-list',[])");
   assert.doesNotMatch(page.get('memory-list').textContent,/Add Memory/i);
   await page.get('topic-all').onclick();
-  assert.equal(page.get('open-add').hidden,false);
   assert.equal(page.get('browse-results').hidden,false);
   assert.equal(page.get('experience-category-field').hidden,true);
   const reloaded = setup(handler,undefined,{history,onHeaders:headers=>tokens.push(headers['X-Memory-Portal-Session'])});
@@ -3296,7 +3261,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await collectiveClassLabelsUseRawFilterValues();
   await teamTopicShowsLandingAndLabelWithoutExtraFilters();
   await languageSwitchKeepsDraftAndPreference();
-  await generationDefaultsExplainScope();
+  await settingsOnlyExposeModelConnections();
   await portalLaunchUsesConfiguredLanguage();
   await taskMemoryKeepsSourceAndOpeningConsistent();
   await taskMemoryKeepsSearchAvailableAtBudgetLimit();
@@ -3317,12 +3282,11 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await inFlightDraft();
   await noticesExpireAndConfigurationRecoveryClearsErrors();
   await stalePreview();
-  await settingsSteppersUseDraftAndValidationFlow();
   await settingsRestoreOverrideFromField();
   await settingsTestConnectionUsesDraftAndKeepsSaveIndependent();
   await settingsTestConnectionClearsStaleResultsAndShowsErrors();
   await sharedPageTestConnectionTargetsSelectedInstance();
-  await settingsTestConnectionIgnoresOtherModelInvalidDrafts();
+  await settingsTestConnectionOnlySendsRequestedModelDrafts();
   await detailContent();
   await rowActionsUseFreshLifecycleAndContent();
   await expiredReferenceOffersListRefresh();
