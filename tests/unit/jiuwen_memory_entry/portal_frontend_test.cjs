@@ -46,6 +46,8 @@ class Element {
       '[data-record]': child => child.dataset?.record !== undefined,
       '[data-source-group]': child => child.dataset?.sourceGroup !== undefined,
       '.task-graph-group': child => child.className === 'task-graph-group',
+      'button': child => child.tag === 'button',
+      'code': child => child.tag === 'code',
       'input': child => child.tag === 'input',
       'input:checked': child => child.tag === 'input' && child.checked,
     };
@@ -554,6 +556,57 @@ async function taskMemoryKeepsSourceAndOpeningConsistent() {
   assert.equal(card.children[1].children.find(child=>child.tag==='mark').textContent,'scientific notation');
   assert.match(card.textContent,/Calculator/);
   assert.equal(page.run(`window.taskTest.recordOpening(${JSON.stringify(content)})`),card.children[0].textContent);
+}
+
+async function taskMemoryCopiesOnlyTheSelectedTaskId() {
+  const tasks = ['a','b'].map(key => ({
+    task_id:key.repeat(64), title:'月末对账', state:'open', space:'finance',
+  }));
+  const empty = {items:[], count:0, start:0};
+  const page = setup((action, args) => {
+    if (action === 'task_memory_catalog') return response({
+      available:true, status_counts:{all:2, open:2, closed:0},
+      tasks:{...empty, items:tasks, count:2}, record_hits:empty,
+    });
+    assert.equal(action, 'task_memory_records');
+    return response({
+      task:tasks.find(task => task.task_id === args.task_id), source_options:[],
+      source_count:0, memory_count:0, ...empty,
+    });
+  });
+  await page.run('browserReady');
+  page.run(fs.readFileSync(path.join(path.dirname(htmlPath),'task_memory.js'),'utf8'));
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await page.run("switchTab('tasks')");
+  await flush();
+  const buttons = page.get('tasks').querySelectorAll('button');
+  buttons.filter(item => item.textContent === '查看详情')[1].onclick();
+  await flush();
+
+  const summary = page.get('task-summary');
+  const copy = summary.querySelector('button');
+  assert.equal(summary.querySelector('code')?.textContent, tasks[1].task_id);
+  await copy.onclick();
+  assert.deepEqual(page.copied, [tasks[1].task_id]);
+  assert.match(page.get('notice').textContent, /已复制/);
+
+  const clipboard = page.run('navigator.clipboard');
+  clipboard.writeText = async () => { throw new Error('denied'); };
+  await copy.onclick();
+  assert.match(page.get('notice').textContent, /手动复制/);
+  assert.equal(summary.querySelector('code').textContent, tasks[1].task_id);
+  page.get('language-toggle').onclick();
+  assert.equal(copy.textContent, 'Copy task ID');
+  assert.match(page.get('notice').textContent, /manually/);
+
+  let finish;
+  clipboard.writeText = () => new Promise(resolve => { finish = resolve; });
+  const pending = copy.onclick();
+  page.get('tasks').querySelectorAll('button').find(item => item.textContent === 'Back').onclick();
+  assert.equal(page.get('notice').textContent, '', 'a copy notice belongs to just one task');
+  finish();
+  await pending;
+  assert.equal(page.get('notice').textContent, '', 'ignore late clipboard feedback after leaving');
 }
 
 async function taskMemoryKeepsSearchAvailableAtBudgetLimit() {
@@ -3152,6 +3205,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await generationDefaultsExplainScope();
   await portalLaunchUsesConfiguredLanguage();
   await taskMemoryKeepsSourceAndOpeningConsistent();
+  await taskMemoryCopiesOnlyTheSelectedTaskId();
   await taskMemoryKeepsSearchAvailableAtBudgetLimit();
   await filterBadgeCountsAdditionalPanelConditions();
   await unifiedSearchKeepsScopesSeparate();

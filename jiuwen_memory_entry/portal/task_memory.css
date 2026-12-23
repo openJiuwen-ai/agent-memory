@@ -24,7 +24,8 @@
   margin: 5px 0 !important; display: -webkit-box; -webkit-box-orient: vertical;
   -webkit-line-clamp: 2; overflow: hidden;
 }
-.task-card .task-metadata { margin-top: 8px; }
+.task-card .task-metadata, .task-id { margin-top: 8px; }
+.task-id code { overflow-wrap: anywhere; user-select: all; }
 .task-status { font-size: 12px; font-weight: 500; }
 .task-summary p { margin-top: 8px !important; white-space: pre-wrap; }
 .task-metadata { color: var(--muted); font-size: 12px; }
