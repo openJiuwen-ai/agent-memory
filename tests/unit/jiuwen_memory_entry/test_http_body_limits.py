@@ -236,3 +236,9 @@ def test_http_concurrency_limit_rejects_excess() -> None:
     # 最多 2 个被处理，其余被拒
     assert accepted <= 2
     assert accepted + rejected == 5
+
+
+def test_listen_backlog_covers_concurrency_budget() -> None:
+    """listen(2) backlog 不能小于准入并发额度，否则高并发下 SYN 会被内核丢弃。"""
+    assert BoundedServer.request_queue_size >= _mod._MAX_CONCURRENT_REQUESTS
+    assert _mod._IPv6ThreadingHTTPServer.request_queue_size == BoundedServer.request_queue_size
