@@ -252,9 +252,10 @@ class MemorySkillWriter:
                 install_ids = [
                     str(item) for item in manifest.get("install_ids", []) if str(item)
                 ]
-                if install.orphaned_local_install(install.previous_install_id):
+                retired = set(install.retired_install_ids())
+                if retired:
                     install_ids = [
-                        item for item in install_ids if item != install.previous_install_id
+                        item for item in install_ids if item not in retired
                     ]
                 if install.install_id not in install_ids:
                     install_ids.append(install.install_id)
@@ -328,8 +329,7 @@ class MemorySkillWriter:
         for entry in entries:
             skill = entry.path
             manifest_path = _manifest_path(skill)
-            if not skill.parent.parent.exists():
-                kept.append(entry)
+            if not skill.exists() and not manifest_path.exists():
                 continue
             with file_lock(
                 _lock_path(skill),

@@ -1002,6 +1002,9 @@ def _build_kernel(
     with guard, _assembly_lifecycle(ctx) as lifecycle:
         if managed_plan is not None:
             lifecycle.failure_cleanup.append(managed_plan.close)
+        # 延迟解析的插件也要归本次 Runtime；只在装配结束时遍历 created 会遗漏它们。
+        plugin_resources = SecurityResourceOwner(())
+        ctx.register_close = plugin_resources.add_close_callback
         kernel = _assemble_kernel(
             policies, kv, ctx, config, managed_plan=managed_plan, log_handler=log_handler,
             consolidation_ready=consolidation_ready, agent_view_ports=agent_view_ports,
@@ -1028,6 +1031,7 @@ def _build_kernel(
             resource for resource in reversed(lifecycle.created) if isinstance(resource, BaseStore)
         )
         owner.share_with(SecurityResourceOwner(stores))
+        owner.share_with(plugin_resources)
         for resource in lifecycle.created:
             if isinstance(resource, SpaceManager):
                 owner.add_close_callback(resource.release_space_queries)

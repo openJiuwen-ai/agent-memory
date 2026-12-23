@@ -18,6 +18,7 @@ from jiuwen_memory_entry.local.hosts import (
     HookWriter,
     HostCapabilities,
     HostWriter,
+    RetiredCleanupWriter,
     TakeoverWriter,
 )
 from jiuwen_memory_entry.local.scan import PathView, ProbeResult
@@ -59,6 +60,7 @@ class HostSpec:
     mcp_writer: Callable[[], HostWriter]
     hook_writer: Callable[[], HookWriter] | None = None
     skill_writer: Callable[[], HostWriter] | None = None
+    retired_cleaner: Callable[[], RetiredCleanupWriter] | None = None
     default_hooks: bool = False
     native_hooks: bool = False
     manual_ok: bool = False
@@ -566,8 +568,9 @@ def _build_specs() -> dict[str, HostSpec]:
         ),
         "dsh": HostSpec(
             "dsh", CAPABILITIES["dsh"], DshMcpWriter, DshHookWriter,
-            skill_writer=MemorySkillWriter, instance=_dsh_instance,
-            upgrade_instance=_dsh_upgrade, probe=_probe_dsh, variants=PROFILES,
+            skill_writer=MemorySkillWriter, retired_cleaner=DshHookWriter,
+            instance=_dsh_instance, upgrade_instance=_dsh_upgrade,
+            probe=_probe_dsh, variants=PROFILES,
         ),
         "hermes": HostSpec(
             "hermes", CAPABILITIES["hermes"], HermesMcpWriter, HermesHookWriter,

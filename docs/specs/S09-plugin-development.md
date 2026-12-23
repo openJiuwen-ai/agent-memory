@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/` |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-23 |
 | 关联规约 | S02-memory-api.md、S03-control.md、S04-retrieval.md、S05-construction.md、S06-storage.md、S07-common.md、S08-config.md |
 
 ## 范围 / 边界
@@ -268,8 +268,13 @@ Portal 管理链接传递操作者启动时指定的目录。
 `takeover` 为 `supported` 时才可提供；接管必须记录被修改配置项的原值，断开、关闭 hook 或取消
 接管时恢复，用户在接管期间改过的值保留。后台自动接入不得触发接管。
 
-连接时只为宿主已经存在的配置根、profile 或 edition 写入。Windows 安装登记等首次启动信息
-可以产生扫描候选，但不能据此创建宿主目录；未发现可写配置根时返回明确错误。多个 profile
+宿主如需在关闭可选层或断开连接时清理已移除旧安装的外部插件/附属状态，应通过 `HostSpec.retired_cleaner`
+可选端口声明，不在通用安装编排或 CLI 中新增宿主专用分支；回滚返回条目通过 `EntryRef.cleanup_status`
+（`modified` / `incomplete`）统一向安装层、CLI 和 Portal 区分用户修改保留与清理未完成。
+
+连接时默认只为宿主已经存在的配置根、profile 或 edition 写入。Windows 首次启动前，宿主探测器
+确认已安装程序和首次配置位置后，可在获授权的接入阶段创建对应目录。扫描本身不创建目录。
+未发现可写配置位置时返回明确错误。多个 profile
 由同一宿主适配器按固定顺序写入，成功重连与原记录取并集，断开只清理本次实际覆盖的 profile。
 
 宿主记忆读取器不得自行打开文件或 SQLite；只接受 `SourceAccess` 提供的受限访问，授权范围外的

@@ -457,12 +457,28 @@ def _disconnect_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--home")
 
 
+def disconnect_command(home: MemoryHome, install_id: str) -> str:
+    """A retry command for the original service, quoted for POSIX or PowerShell."""
+    return (
+        f"jiuwen-memory disconnect {_quote_shell_arg(install_id)} "
+        f"--home {_quote_shell_arg(str(home.root.absolute()))}"
+    )
+
+
 def _run_disconnect(args) -> int:
     home = _home(args)
     kept = disconnect(home, args.install_id)
     _out(f"disconnected: {args.install_id}")
+    incomplete = False
     for entry in kept:
-        _out(f"kept (modified by user): {entry.path} {entry.section}")
+        if entry.cleanup_status == "incomplete":
+            incomplete = True
+            _out(f"cleanup incomplete: {entry.path} {entry.section}")
+        else:
+            _out(f"kept (modified by user): {entry.path} {entry.section}")
+    if incomplete:
+        _out(_scan_command_hint(disconnect_command(home, args.install_id)))
+        return 1
     return 0
 
 

@@ -577,11 +577,12 @@ ul.portrait-object-list li::before {
     .agent-import-task { display:flex; flex-wrap:wrap; gap:2px 12px; }
     .agent-btn { min-height:30px; padding:4px 12px; font-size:13px; border-radius:6px; white-space:nowrap; }
     .agent-btn.quiet.danger:not(:disabled):hover { background:#fff0ee; border-color:#f1d0cb; }
-    .agent-issue,.agent-verified,.agent-note { grid-column:1/-1; margin:6px 0 0 38px; font-size:12px; line-height:1.6; }
+    .agent-issue,.agent-verified,.agent-note,.agent-cleanup-command { grid-column:1/-1; margin:6px 0 0 38px; font-size:12px; line-height:1.6; }
     .agent-issue { color:var(--red); }
     .agent-verified { color:#1a8a3d; display:flex; align-items:center; gap:5px; }
     .agent-verified::before { content:"✓"; font-weight:700; }
     .agent-note { color:var(--muted); }
+    .agent-cleanup-command { white-space:pre-wrap; overflow-wrap:anywhere; }
     .agent-consent-meta { margin-top:12px; padding:10px 12px; border-radius:8px; background:var(--raised); font-size:12px; line-height:1.65; color:var(--muted); overflow-wrap:anywhere; }
     .agent-consent-meta:empty { display:none; }
     .agent-import-types { display:grid; gap:12px; }
@@ -1139,6 +1140,8 @@ const messages = {
   agentUnavailable: ["暂时无法读取接入状态，请刷新重试。", "Connection status is temporarily unavailable. Refresh to try again."],
   agentChanged: ["客户端状态已变化，请按最新列表重试。", "The client’s status changed. Try again using the updated list."],
   agentKept: ["已断开。已由用户修改的配置项予以保留。", "Disconnected. Settings you edited were preserved."],
+  agentCleanupIncomplete: ["已断开，部分插件或配置仍需清理。请查看客户端卡片。", "Disconnected. Some plugins or settings still need cleanup. Check the client card."],
+  agentCleanupRetry: ["排查后在本机终端运行以下命令重试。Windows 请使用 PowerShell。", "To retry cleanup, run this command in a local terminal. Use PowerShell on Windows."],
   agentFailed: ["操作未完成，请查看客户端状态后重试。", "The operation did not complete. Check the client status and try again."],
   agentConnectFailed: [host => `${host} 接入未完成。`, host => `Could not connect ${host}.`],
   agentScanStateFailed: [host => `${host} 已接入，但扫描状态未能恢复。请检查扫描配置的写入权限后重试。`, host => `${host} is connected, but its scan state could not be restored. Check write permission for the scan configuration and try again.`],
@@ -1151,7 +1154,7 @@ const messages = {
   agentBridgeService: [host => `验证 ${host} 时无法启动本机记忆服务。请检查服务状态后重试。`, host => `The local memory service could not start while verifying ${host}. Check the service and try again.`],
   agentBridgeTimeout: [host => `${host} 的记忆工具未在规定时间内响应，请重试。`, host => `The memory tools for ${host} timed out. Try again.`],
   agentBridgeHandshake: [host => `${host} 的记忆工具未能完成初始化或返回读写工具。请检查接入环境后重试。`, host => `The memory tools for ${host} could not initialize or list the read and write tools. Check the client environment and try again.`],
-  agentHostConflict: [host => `${host} 的同名配置已存在或已被修改。请核对后重新接入。`, host => `An entry with the same name already exists or was edited in ${host}. Check it before reconnecting.`],
+  agentHostConflict: [host => `${host} 的同名配置已存在或已被修改。请核对配置归属。若要切换记忆服务，请先在原服务断开接入，再到这里重试。`, host => `An entry with the same name already exists or was edited in ${host}. Check which service owns it. To switch memory services, disconnect from the original service first, then try again here.`],
   agentLegacyHostConflict: [host => `${host} 的旧版记忆配置未记录服务目录，无法确认归属。请先备份配置并核对原服务记录；仅在确认旧连接已废弃且属于当前服务后，补充 JIUWEN_MEMORY_HOME 和解释器绝对路径再重新接入。请保留其他服务的连接和记忆数据。`, host => `The legacy memory entry in ${host} has no service directory, so its ownership cannot be verified. Back up the configuration and check the original service records. Only if this abandoned entry belongs to the current service, add its absolute JIUWEN_MEMORY_HOME and interpreter path, then reconnect. Keep other services' connections and memory data.`],
   agentConflict: [(host, ids) => `${host} 有多条接入记录或保留了未清理的配置（${ids}）。请核对并清理冲突记录后再接入。`, (host, ids) => `${host} has conflicting installations or retained configuration (${ids}). Review and remove the conflicting records before connecting.`],
   agentWorkerTimeout: ['操作超时。请重新扫描，查看各客户端的当前状态。', 'The operation timed out. Scan again to check each client’s current state.'],
@@ -1702,7 +1705,13 @@ function portalError(message, status, code) {
   return error;
 }
 const errorText = error => error.localizedMessage ?? error.message;
-const notice = (text, error=false) => { setText($('notice'),text); $('notice').classList.toggle('error',error); };
+let noticeTimer;
+const notice = (text, error=false) => {
+  clearTimeout(noticeTimer);
+  setText($('notice'),text);
+  $('notice').classList.toggle('error',error);
+  if(text)noticeTimer=setTimeout(()=>notice(''),10000);
+};
 let offset=0,total=0,snapshot=null,memoryPage=0,version=null,fields=[],drafts=new Map(),restores=new Set();
 let preview=null,saving=false,settingsLoaded=false,settingControls=[],configAvailable=false,settingsRequest=0;
 let sharedPortal=false,settingsInstance=null,settingsLoading=false,settingsNeedApply=false;
@@ -2721,7 +2730,7 @@ async function loadSettings(message,{refreshInstances=true}={}){
       :settingsNeedApply?msg('applyPending',data.version,data.applied_version??msg('unknown')):'';
     setConfigurationStatus(state,state?'pending':'');
     fields=data.fields.filter(field=>!field.key.startsWith('prompts.'));
-    if(data.ignored_overrides)notice(msg('ignoredOverrides'));
+    notice(data.ignored_overrides?msg('ignoredOverrides'):'');
     invalidatePreview(message??(settingsLoaded&&(drafts.size||restores.size)?msg('settingsRefreshed'):''));
     settingsLoaded=true;
     renderSettings();
@@ -2895,6 +2904,10 @@ function agentCard(client, busy) {
   card.append(head);
   if (client.conflict) {
     card.append(node('p', msg('agentConflict', name, (client.install_ids || []).join(', ')), 'agent-issue'));
+    if (client.cleanup_command) {
+      card.append(node('p', msg('agentCleanupRetry'), 'agent-note'),
+        node('code', client.cleanup_command, 'agent-cleanup-command'));
+    }
     return card;
   }
   if (client.host === 'workbuddy' && (connected || client.status === 'unverified')) {
@@ -3052,6 +3065,7 @@ function renderAgentIssues() {
       return msg(key, agentName({host}));
     }
     return msg({target_changed:'agentChanged', kept_changes:'agentKept',
+      cleanup_incomplete:'agentCleanupIncomplete',
       kept_modified_skill:'agentModifiedSkillKept', worker_timeout:'agentWorkerTimeout',
       operator_homes_unavailable:'agentOperatorHomes', agent_import_busy:'agentImportBusy'}[issue] || 'agentFailed');
   }).filter(Boolean);

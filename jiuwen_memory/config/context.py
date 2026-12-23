@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import copy
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -170,6 +170,10 @@ class AssemblyContext:
     removals: frozenset[tuple[str, str]] = field(default_factory=frozenset)
     instance_cache: InstanceCache = field(
         default_factory=InstanceCache, init=False, repr=False, compare=False
+    )
+    # 仅运行时装配根注入。独立构造及托管快照各自持有资源。
+    register_close: Callable[[Callable[[], None]], None] | None = field(
+        default=None, init=False, repr=False, compare=False
     )
 
     @classmethod

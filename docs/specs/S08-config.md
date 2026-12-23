@@ -4,8 +4,9 @@
 
 | 项 | 值 |
 |---|---|
+| 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md) |
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-22 |
+| 最近一次修订日期 | 2026-12-23 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频与 Embedding 模型配置
@@ -480,6 +481,10 @@ ConfigSource
   `clustered` 和 `llm`。内置实现的 `params.llm` 引用具名 LLM，缺省为 `default`。
 - 文档画像通过 `globals.memory_consolidation.llm` 选择具名 LLM 或内联组件，缺省引用 `llm.default`。
 - 对某实现无意义的 key（如 hashing 的 `api_key`）消费方必须忽略，不得当作错误。
+- **Anthropic 进程级请求头**　非空的 `ANTHROPIC_CUSTOM_HEADERS` 需要显式指定 HTTPS `llm_base_url`。装配后新增的头同样只能发送到装配时指定的网关。更换地址须重新装配。
+- **Anthropic 模型的证书校验**　`llm.<实例>.params.skip_tls_verify` 仅接受布尔值，默认 `false`，不继承全局同名配置。仅限受控测试设置为 `true`，须显式提供 HTTPS 地址并留空 `llm_ssl_ca_cert`。开启后跳过证书链和主机名校验，变更网关必须重新装配。仅设置 `llm_ssl_verify: false` 仍校验系统信任链。
+- **Anthropic 模型**　`llm.<实例>.target` 选择 `anthropic`，兼容预览入口 `agent_core`（仅支持 `Anthropic`）。加载 SDK 前即拒绝带空白或缺少主机名的地址，只允许 HTTPS。复用 `llm_model`、`llm_api_key`、`llm_base_url`、`llm_timeout`、`llm_max_retries`、`llm_ssl_verify` 和 `llm_ssl_ca_cert`。模型、密钥、地址按原有具名命名空间逐次绑定。`llm_max_tokens` 默认为 4096，调用可用正整数 `max_tokens` 覆盖。详见 [F14](../features/common/F14-anthropic-messages.md)。
+
 - **消费约定**：OpenAI 兼容 Embedder/LLM、API Reranker 须在每次业务调用路径解析 `model`/`api_key`/`base_url`；连接型 Store 须在取客户端路径解析连接类 key；凭证或连接串变化时重建客户端。
 - PolicyManager 键（`scope.require_space`、lifecycle 目标等）**不是** ConfigSource key。
 
@@ -856,6 +861,23 @@ value 列是 `MEDIUMBLOB`，单值上限 16,777,215 字节，实际写入还受�
 `CHECK (JSON_VALID(metadata))`。无论 `auto_create_schema` 是否开启，建池都校验既有表的约束。
 `auto_create_schema: false` 支持仅授予目标表读写权限的应用账号。约束目录不可见时通过表 DDL 校验。
 默认、L0、L1 和实体向量应分别指定表名，见[四端口配置](../../examples/mariadb-vector.yml)。
+
+**MySQL 与 MariaDB 全文配置**。在 `fulltext_store` 的具名实例上选择 `target: mysql` 或
+`target: mariadb`。MySQL 目标支持 8.4 系列的 Community 或 Enterprise，已实测 Community 8.4.13。
+DSN、TLS 和连接池参数沿用上述 KV 约定。按需配置 `default`（正文）、
+`layers_l0`、`layers_l1`。每个实例的 `params.table` 缺省为 `agent_memory_fulltext`，
+同时启用多层时必须显式分表。随附 DDL 创建正文表及带 `_l0`、`_l1` 后缀的层表。
+
+| 参数 | 缺省值 | 约束和用途 |
+|---|---|---|
+| `params.auto_create_schema` | `true` | 设为 `false` 时由管理员预建表。两种模式都在首次连接时校验既有表。 |
+| `params.min_token_size` | `3` | 1–16 的整数。写入和查询都将短词补齐至此长度。补齐后的长度须在服务端可索引的词长范围内。 |
+| `params.candidate_limit` | `1000` | 1–100000 的整数。限制每次检索按数据库相关度取回的候选行数，再按词重叠比例重排取 top-k。 |
+
+[独立全文示例](../../examples/mysql-mariadb-fulltext.yml)读取 `FULLTEXT_DSN`，默认使用 MySQL。
+MariaDB 设 `FULLTEXT_TARGET=mariadb` 并使用相应的 DSN。示例显式关闭自动建表，
+需先执行 [MySQL DDL](../../scripts/mysql_fulltext_schema.sql) 或 [MariaDB DDL](../../scripts/mariadb_fulltext_schema.sql)。
+更换分词配置时的重建要求见[全文索引设计](../features/storage/F15-mysql-fulltext-backend.md)。
 
 **连接预算**：`globals.storage_connection_budget`（正整数，可选）是部署级总连接上限。装配期从端口表出发、按对象身份去重并沿 `BaseStore.connection_dependencies()` 递归（分片表 / 归属存储多为包装层内联实例，端口表看不到），累加各实例 `connection_budget()` 自报的上限；分片表各持一个池，这是分片数放大连接数的直接来源。超过预算即拒绝启动，未配置时只汇总并记日志。不暴露上限的后端（ES / Milvus / Redis 客户端池）不参与累加，不能按 0 估算成"安全"。
 

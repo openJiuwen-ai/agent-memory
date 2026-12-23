@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import threading
+from dataclasses import replace
+
 import pytest
 import yaml
 
-from jiuwen_memory_entry.local.hosts import HostConfigConflict, HostInstall
+from jiuwen_memory_entry.local.hosts import (
+    HostConfigConflict,
+    HostInstall,
+    LegacyHostConfigConflict,
+)
 from jiuwen_memory_entry.local.hosts import dsh as dsh_module
-from jiuwen_memory_entry.local.hosts.dsh import MCP_PLUGIN, DshMcpWriter, dsh_home
+from jiuwen_memory_entry.local.hosts.dsh import MCP_PLUGIN, DshMcpWriter, DshWriter, dsh_home
 from jiuwen_memory_entry.local.hosts.skill import MemorySkillWriter
 
 pytestmark = pytest.mark.unit
@@ -108,6 +116,73 @@ def test_another_installation_mcp_is_a_conflict_without_rewriting(tmp_path, monk
     assert path.read_bytes() == before
     assert writer.verify(existing)
     writer.rollback(existing, entries)
+
+
+def test_flat_legacy_patch_needs_home_before_recovery(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path))
+    path = tmp_path / "profiles/web/cordis.patch.yml"
+    path.parent.mkdir(parents=True)
+    old = HostInstall("dsh-0000000000000000", "dsh", "c", "p", profile="web")
+    # DSH plugin IDs contain only the first eight characters of the install ID.
+    current = replace(old, install_id="dsh-0000111111111111", memory_home=str(tmp_path))
+    plugin = {
+        "id": "jiuwen-memory-dsh-0000", "name": MCP_PLUGIN,
+        "config": {"serverName": "jiuwen-memory", "transport": "stdio", **old.mcp_server()},
+    }
+    path.write_text(yaml.safe_dump([plugin]), encoding="utf-8")
+    before = path.read_bytes()
+    writer = DshMcpWriter()
+    with pytest.raises(LegacyHostConfigConflict):
+        writer.merge(current)
+    assert path.read_bytes() == before
+
+    plugin["config"]["env"]["JIUWEN_MEMORY_HOME"] = current.memory_home
+    path.write_text(yaml.safe_dump([plugin]), encoding="utf-8")
+    entries = writer.merge(current)
+    assert entries[0].value["previous_install_id"] == old.install_id
+    assert writer.verify(current)
+    path.write_bytes(before)
+    assert writer.rollback(current, entries) == entries
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["active", "other_home", "http", "edited", "id", "duplicate", "targeted", "extra_patch_key"],
+)
+def test_dsh_recovery_preserves_conflicting_patch(tmp_path, monkeypatch, case):
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path))
+    path = tmp_path / "profiles/desktop/cordis.patch.yml"
+    path.parent.mkdir(parents=True)
+    old = HostInstall(
+        "dsh-0000000000000000", "dsh", "c", "p", profile="desktop", memory_home=str(tmp_path)
+    )
+    current = replace(old, install_id="dsh-1111111111111111")
+    if case == "active":
+        (tmp_path / "installs" / old.install_id).mkdir(parents=True)
+    elif case == "other_home":
+        old = replace(old, memory_home=str(tmp_path / "other"))
+    elif case == "http":
+        old = replace(old, http_url="http://127.0.0.1:8137/portal/agent-mcp")
+    writer = DshMcpWriter()
+    writer.merge(old)
+    patch = yaml.safe_load(path.read_bytes())
+    plugin = patch[0]["insert"][0]
+    if case == "edited":
+        plugin["config"]["args"].append("--custom")
+    elif case == "id":
+        plugin["id"] = "user-plugin"
+    elif case == "duplicate":
+        patch.append(plugin)
+    elif case == "targeted":
+        patch[0]["id"] = "user-section"
+    elif case == "extra_patch_key":
+        patch[0]["before"] = "other-plugin"
+    path.write_text(yaml.safe_dump(patch), encoding="utf-8")
+    before = path.read_bytes()
+    with pytest.raises(HostConfigConflict):
+        writer.merge(current)
+    assert path.read_bytes() == before
 
 
 def test_same_installation_merge_remains_idempotent(tmp_path, monkeypatch):
@@ -271,3 +346,174 @@ def test_second_profile_failure_restores_the_first_profile(
         assert desktop.read_text(encoding="utf-8") == original
     else:
         assert not desktop.exists()
+
+
+def test_non_utf8_patch_snapshot_restores_exact_bytes(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts.transaction import restore_snapshots
+
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path))
+    path = tmp_path / "profiles/desktop/cordis.patch.yml"
+    path.parent.mkdir(parents=True)
+    original = "[]\n".encode("utf-16")
+    path.write_bytes(original)
+    install = HostInstall("dsh-1111111111111111", "dsh", "c", "p", profile="desktop")
+
+    entries = DshMcpWriter().merge(install)
+
+    assert restore_snapshots(list(entries[0].snapshots)) == ()
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["moved_targeted", "copied_other_patch", "copied_same_insert", "extra_insert_key", "bad_bytes"],
+)
+def test_dsh_mcp_rollback_preserves_targeted_copied_and_extended_patches(
+    tmp_path, monkeypatch, case
+):
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path))
+    path = tmp_path / "profiles/desktop/cordis.patch.yml"
+    path.parent.mkdir(parents=True)
+    install = HostInstall(
+        "dsh-1111111111111111", "dsh", "c", "p", profile="desktop", memory_home=str(tmp_path)
+    )
+    writer = DshMcpWriter()
+    entries = writer.merge(install)
+    data = yaml.safe_load(path.read_bytes())
+    plugin = dict(data[0]["insert"][0])
+
+    if case == "moved_targeted":
+        data = [{"id": "user-target", "insert": [plugin]}]
+    elif case == "copied_other_patch":
+        data.append({"insert": [plugin]})
+    elif case == "copied_same_insert":
+        data[0]["insert"].append(plugin)
+    elif case == "extra_insert_key":
+        data[0]["before"] = "other-plugin"
+
+    before = b"\xffbad" if case == "bad_bytes" else yaml.safe_dump(data, sort_keys=False).encode()
+    path.write_bytes(before)
+
+    for attempt in (entries, [replace(entries[0], cleanup_status="incomplete")]):
+        assert writer.rollback(install, attempt) == entries
+        assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+def test_dsh_mcp_rollback_removes_only_managed_item_from_shared_insert(
+    tmp_path, monkeypatch, encoding
+):
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path))
+    path = tmp_path / "profiles/desktop/cordis.patch.yml"
+    path.parent.mkdir(parents=True)
+    install = HostInstall(
+        "dsh-1111111111111111", "dsh", "c", "p", profile="desktop", memory_home=str(tmp_path)
+    )
+    writer = DshMcpWriter()
+    entries = writer.merge(install)
+    data = yaml.safe_load(path.read_bytes())
+    other = {"id": "user-extra", "name": "user-plugin"}
+    data[0]["insert"].append(other)
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding=encoding)
+
+    assert writer.rollback(install, entries) == []
+    assert yaml.safe_load(path.read_bytes()) == [{"insert": [other]}]
+
+
+@pytest.mark.parametrize("writer", [DshMcpWriter, DshWriter], ids=["mcp", "hook"])
+def test_dsh_concurrent_recovery_allows_single_winner(tmp_path, dsh, writer):
+    home_a, home_b = tmp_path / "home-a", tmp_path / "home-b"
+    (home_a / "installs").mkdir(parents=True)
+    (home_b / "installs").mkdir(parents=True)
+    old = HostInstall(
+        "dsh-0000000000000000", "dsh", "c", "p", profile="desktop", memory_home=str(home_a)
+    )
+    writer = writer()
+    writer.merge(old)
+    other_service = replace(old, install_id="dsh-9999999999999999", memory_home=str(home_b))
+    (home_b / "installs" / other_service.install_id).mkdir()
+    with pytest.raises(HostConfigConflict):
+        writer.merge(other_service)
+
+    first = replace(old, install_id="dsh-1111111111111111", previous_install_id=old.install_id)
+    second = replace(first, install_id="dsh-2222222222222222")
+    (home_a / "installs" / first.install_id).mkdir()
+    (home_a / "installs" / second.install_id).mkdir()
+
+    barrier = threading.Barrier(2)
+    results: dict[str, str] = {}
+
+    def worker(candidate: HostInstall) -> None:
+        barrier.wait(timeout=10)
+        try:
+            writer.merge(candidate)
+            results[candidate.install_id] = "ok"
+        except HostConfigConflict:
+            results[candidate.install_id] = "conflict"
+
+    threads = [
+        threading.Thread(target=worker, args=(first,)),
+        threading.Thread(target=worker, args=(second,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    winners = [iid for iid, status in results.items() if status == "ok"]
+    losers = [iid for iid, status in results.items() if status == "conflict"]
+    assert len(winners) == 1 and len(losers) == 1
+    winner = first if winners[0] == first.install_id else second
+    assert writer.verify(winner)
+    if isinstance(writer, DshWriter):
+        assert set(json.loads(dsh.marker.read_bytes())["installations"]) == {winner.install_id}
+
+
+def test_dsh_mcp_concurrent_edit_before_verify_prevents_rollback_overwrite(
+    tmp_path, monkeypatch
+):
+    from jiuwen_memory_entry.local.install import _undo_pending_layer
+
+    dsh_root = tmp_path / "dsh"
+    home_a = tmp_path / "home-a"
+    (dsh_root / "profiles/desktop").mkdir(parents=True)
+    (home_a / "installs").mkdir(parents=True)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(dsh_root))
+
+    first = HostInstall(
+        "dsh-1111111111111111", "dsh", "c", "p", profile="desktop", memory_home=str(home_a)
+    )
+    second = HostInstall(
+        "dsh-2222222222222222", "dsh", "c", "p", profile="desktop", memory_home=str(home_a)
+    )
+    writer = DshMcpWriter()
+    path = dsh_root / "profiles/desktop/cordis.patch.yml"
+
+    merged_event = threading.Event()
+    edited_event = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def first_worker() -> None:
+        entries = writer.merge(first)
+        merged_event.set()
+        assert edited_event.wait(timeout=10)
+        outcome["verified"] = writer.verify(first)
+        outcome["kept"] = _undo_pending_layer("dsh", first, entries)
+
+    thread = threading.Thread(target=first_worker)
+    thread.start()
+    assert merged_event.wait(timeout=10)
+
+    # Second installation replaces the config while first is paused before verify.
+    path.unlink()
+    writer.merge(second)
+    second_bytes = path.read_bytes()
+    edited_event.set()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+
+    assert outcome.get("verified") is False
+    assert outcome.get("kept")
+    assert path.read_bytes() == second_bytes
+    assert writer.verify(second)

@@ -4,8 +4,9 @@
 
 | 项 | 值           |
 |---|-------------|
+| 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md) |
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-12-21 |
+| 最近一次修订日期 | 2026-12-23 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
@@ -303,6 +304,18 @@ HTTP 返回 502。该限制不改变连接、限流、上游 5xx 的原重试分
 （或内建 `TimeoutError` 子类）后抛出，原始异常挂 `__cause__` 保留定位信息。消费方据此
 统一「超时不重试」——超时是确定性失败，重试只会把单次超时放大为 N×timeout；消费侧不得
 依赖具体 SDK 异常类名识别超时（换用其它合法 LLM 插件后同类超时必须同样被识别）。
+
+#### Anthropic 文本模型
+
+现有 OpenAI 兼容后端和 DashScope 保留各自的入口。`anthropic` 通过可选的官方 SDK 处理非流式文本消息。Anthropic Messages 仅接受系统、用户和助手文本，至少包含一条非系统消息。只有原始停止原因为 `end_turn` 或 `stop_sequence` 的非空文本才可交付。截断、拒答和缺失结束原因映射为响应错误。装配和扩展边界见 [F14](../features/common/F14-anthropic-messages.md)。
+
+认证凭据只来自当次请求绑定的 `llm_api_key`，由 SDK 生成认证头。
+SDK 的 `ANTHROPIC_CUSTOM_HEADERS` 禁止认证、协议版本和传输控制字段，拒绝重复及非法头。
+加载 SDK 前和每次调用前都要检查进程级附加头。存在附加头时必须显式配置 HTTPS 网关，
+且不得通过晚绑定切换主机、端口或路径。探活与业务请求走同一客户端创建路径。
+
+模型请求和健康检查默认校验证书与主机名。实例为受控测试显式跳过校验时，
+必须指定 HTTPS 网关，发出告警，禁止与自定义 CA 同用。地址改变时须重新装配。
 
 ### Reranker（`reranker/base.py`）
 
