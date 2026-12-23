@@ -10,8 +10,8 @@ from tomllib import loads as load_toml
 
 import pytest
 
-from jiuwen_memory_entry.local.hosts import HostInstall
-from jiuwen_memory_entry.local.hosts.codex import CodexWriter
+from jiuwen_memory_entry.local.hosts import HostInstall, codex
+from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexWriter
 
 pytestmark = pytest.mark.unit
 
@@ -208,13 +208,94 @@ def test_unparsable_hooks_file_is_never_overwritten(tmp_path, monkeypatch):
 
 
 def test_hook_writer_verify_reports_false_on_a_broken_file(tmp_path, monkeypatch):
-    from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter
-
     monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
     path = tmp_path / "codex" / "hooks.json"
     path.parent.mkdir(parents=True)
     path.write_text('{"hooks":', encoding="utf-8")
     assert CodexHookWriter.verify(INSTALL) is False
+
+
+def test_hook_refresh_runs_the_existing_commands_with_a_noop_payload(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    CodexHookWriter.merge(INSTALL)
+    calls = []
+    monkeypatch.setattr(codex.shutil, "which", lambda _name: None)
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs["input"]))
+        return SimpleNamespace(returncode=2)
+
+    monkeypatch.setattr(codex.subprocess, "run", run)
+
+    assert CodexHookWriter.verify_execution(INSTALL)
+    assert [command[3] for command, _payload in calls] == ["UserPromptSubmit", "Stop"]
+    assert {payload for _command, payload in calls} == {"{}"}
+
+
+def test_hook_refresh_reports_false_when_the_existing_command_cannot_start(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    CodexHookWriter.merge(INSTALL)
+
+    def missing(*_args, **_kwargs):
+        raise FileNotFoundError("missing")
+
+    monkeypatch.setattr(codex.subprocess, "run", missing)
+
+    assert CodexHookWriter.verify_execution(INSTALL) is False
+
+
+def test_hook_refresh_executes_the_command_as_argv(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    CodexHookWriter.merge(INSTALL)
+    calls = []
+    monkeypatch.setattr(codex.shutil, "which", lambda _name: None)
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(codex.subprocess, "run", run)
+
+    assert CodexHookWriter.verify_execution(INSTALL)
+    assert calls == [
+        ["jiuwen-memory", "hook", "codex", event, "--install", INSTALL.install_id]
+        for event in ("UserPromptSubmit", "Stop")
+    ]
+
+
+def test_hook_refresh_preserves_launcher_path_with_spaces(tmp_path, monkeypatch):
+    launcher = tmp_path / "Program Files" / "jiuwen-memory"
+    monkeypatch.setattr(codex.shutil, "which", lambda _name: str(launcher))
+
+    args = codex._execution_args(INSTALL, "Stop")
+
+    assert args[0] == str(launcher)
+    assert args[-5:] == ["hook", "codex", "Stop", "--install", INSTALL.install_id]
+
+
+def test_hook_refresh_wraps_windows_command_shim(monkeypatch):
+    launcher = r"C:\Program Files\jiuwen-memory.cmd"
+    monkeypatch.setattr(codex.os, "name", "nt")
+    monkeypatch.setattr(codex.shutil, "which", lambda _name: launcher)
+    monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
+
+    assert codex._execution_args(INSTALL, "Stop") == [
+        r"C:\Windows\System32\cmd.exe",
+        "/d",
+        "/c",
+        launcher,
+        "hook",
+        "codex",
+        "Stop",
+        "--install",
+        INSTALL.install_id,
+    ]
 
 
 @pytest.mark.parametrize(

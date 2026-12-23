@@ -456,7 +456,9 @@ def _open_bridge(home, key, *, frozen=False):
             process.stdin.flush()
             listed = _bridge_reply(process, 2, deadline)
             tools = {tool.get("name") for tool in listed.get("tools", [])}
-            assert {"agent_memory_add", "agent_memory_search"} <= tools
+            assert {
+                "memory_add", "memory_search", "task_add", "task_search", "task_manage",
+            } <= tools
             yield process
         finally:
             if process.poll() is None:

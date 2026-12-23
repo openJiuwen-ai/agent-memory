@@ -4,10 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from tomllib import loads as load_toml
+from typing import TYPE_CHECKING
 
 from jiuwen_memory_entry.local.hosts import (
     EntryRef,
@@ -21,6 +25,9 @@ from jiuwen_memory_entry.local.hosts import (
 )
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text, restore_snapshots
 from jiuwen_memory_entry.local.locks import _retry_busy_file, _retryable_contention, file_lock
+
+if TYPE_CHECKING:
+    from jiuwen_memory_entry.local.install import Installation
 
 EVENTS = ("UserPromptSubmit", "Stop")
 
@@ -58,8 +65,22 @@ def _save_config(path: Path, document) -> None:
     atomic_host_text(path, text)
 
 
+def _command_args(install: HostInstall, event: str) -> list[str]:
+    return ["jiuwen-memory", "hook", "codex", event, "--install", install.install_id]
+
+
 def _command(install: HostInstall, event: str) -> str:
-    return f"jiuwen-memory hook codex {event} --install {install.install_id}"
+    return " ".join(_command_args(install, event))
+
+
+def _execution_args(install: HostInstall, event: str) -> list[str]:
+    args = _command_args(install, event)
+    executable = shutil.which(args[0])
+    if executable is None:
+        return args
+    if os.name == "nt" and Path(executable).suffix.lower() in {".cmd", ".bat"}:
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", executable, *args[1:]]
+    return [executable, *args[1:]]
 
 
 def _read(path: Path) -> dict:
@@ -453,6 +474,29 @@ class CodexHookWriter:
         return True
 
     @staticmethod
+    def verify_execution(install: HostInstall, *, timeout: float = 30.0) -> bool:
+        """Run the unchanged managed commands with a no-op payload in the worker env."""
+        if not CodexHookWriter.verify(install):
+            return False
+        for event in EVENTS:
+            try:
+                command = _execution_args(install, event)
+                completed = subprocess.run(
+                    command,
+                    input="{}",
+                    text=True,
+                    capture_output=True,
+                    cwd=codex_home(),
+                    timeout=timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+            if completed.returncode not in {0, 2}:
+                return False
+        return True
+
+    @staticmethod
     @_retry_busy_file
     def rollback(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         if not entries:
@@ -493,3 +537,19 @@ class CodexHookWriter:
             else:
                 _atomic(path, data)
         return kept
+
+
+def refresh_hook(
+    install: Installation,
+    host_install: HostInstall,
+    _known_install_ids: frozenset[str],
+) -> tuple[str, str]:
+    """Verify the managed Codex hook through its host-stored command entry."""
+    if not any(
+        entry.get("layer") == "hook" and entry.get("section") == "hooks.UserPromptSubmit"
+        for entry in install.entries
+    ):
+        return "unchanged", ""
+    if not CodexHookWriter.verify_execution(host_install):
+        return "blocked", "codex_hook_failed"
+    return "unchanged", ""

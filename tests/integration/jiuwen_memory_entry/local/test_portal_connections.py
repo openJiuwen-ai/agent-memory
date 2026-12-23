@@ -43,15 +43,18 @@ from jiuwen_memory_entry.local import install as local_install
 from jiuwen_memory_entry.local.client import ServiceClient
 from jiuwen_memory_entry.local.discovery import ServiceUnavailable, live_discovery, service_env
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
+from jiuwen_memory_entry.local.hosts.skill import _digest
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
     Installation,
     InstanceRef,
+    _entry_record,
     _load_install,
     _update_record,
     _write_record,
     disconnect,
     step_connector,
+    step_hosts,
     step_install_id,
     step_token,
 )
@@ -219,6 +222,113 @@ def running_service(home, log, *, command=None):
             yield discovery
         finally:
             _stop_process(process)
+
+
+def test_service_start_refreshes_owned_mcp_and_skill_after_restart(tmp_path, monkeypatch):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    home = MemoryHome(tmp_path / "memory")
+    host_home = tmp_path / "codex"
+    host_home.mkdir()
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(host_home))
+    init_home(
+        home, document_root=tmp_path / "documents",
+        model=ModelSettings(llm_base_url="http://127.0.0.1:1/v1", llm_model="offline"),
+    )
+    _local_only(home.service_config)
+    install = step_install_id(
+        home, "codex", capture=None, project="default", org="local", hooks=False,
+        instance=InstanceRef("codex", str(host_home.resolve())),
+    )
+    install_id = install.install_id
+    step_token(home, install)
+    step_connector(home, install)
+    with running_service(home, tmp_path / "first.log") as discovery:
+        owner = Scope(org="local", user="restart-owner")
+        owner_token = issue_token()
+        store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+        try:
+            store.register(
+                "restart-owner", token_digest(owner_token), owner, Role.ADMIN,
+            )
+        finally:
+            store.close()
+        admin = ServiceClient(discovery, owner_token)
+        project = {"org": "local", "space": "default"}
+        assert admin.post(
+            "/v1/create_space", {"spec": {**project, "owner": asdict(owner)}},
+        )[0] == 200
+        assert admin.post("/v1/add_space_member", {
+            **project,
+            "member": {"scope": asdict(install.actor), "content_role": "contributor"},
+        })[0] == 200
+        written = step_hosts(home, install)
+        install = _update_record(
+            home, install, state=STATE_CONNECTED, mcp_check="verified",
+            entries=[_entry_record(entry) for entry in written.entries],
+        )
+    skill_entry = next(entry for entry in install.entries if entry["layer"] == "skill")
+    skill = Path(skill_entry["path"])
+    old_skill = b"old installed skill\n"
+    skill.write_bytes(old_skill)
+    manifest_path = skill.with_name(".jiuwen-memory.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["content_digest"] = _digest(old_skill)
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    entries = []
+    for entry in install.entries:
+        if entry["layer"] == "skill":
+            entry = {
+                **entry,
+                "raw": _digest(old_skill),
+                "value": {**entry["value"], "digest": _digest(old_skill)},
+            }
+        entries.append(entry)
+    _write_record(home, replace(install, entries=entries))
+    operator_homes = home.run_dir / "portal-operator"
+    operator_homes.mkdir(parents=True)
+    (operator_homes / "host-homes.json").write_text(
+        json.dumps({"JIUWEN_CODEX_HOME": str(host_home)}), encoding="utf-8",
+    )
+    launch = tomllib.loads(
+        (host_home / "config.toml").read_text(encoding="utf-8"),
+    )["mcp_servers"]["jiuwen-memory"]
+    source = Path(__file__).resolve().parents[4] / (
+        "jiuwen_memory_adapter/continuity/skills/jiuwen-memory/SKILL.md"
+    )
+
+    with running_service(home, tmp_path / "resident.log"):
+        deadline = time.monotonic() + 15
+        while skill.read_bytes() != source.read_bytes():
+            assert time.monotonic() < deadline, "restart did not refresh managed skill"
+            time.sleep(0.1)
+        assert tomllib.loads(
+            (host_home / "config.toml").read_text(encoding="utf-8"),
+        )["mcp_servers"]["jiuwen-memory"] == launch
+
+        async def search(stderr):
+            params = StdioServerParameters(**launch)
+            async with stdio_client(params, errlog=stderr) as streams:
+                async with ClientSession(*streams) as session:
+                    await session.initialize()
+                    result = await session.call_tool(
+                        "memory_search", {"query": "restart verification"},
+                    )
+                    assert not result.isError, result.content
+
+        with (tmp_path / "mcp-search.log").open("w", encoding="utf-8") as stderr:
+            asyncio.run(search(stderr))
+
+    manifest = json.loads(
+        skill.with_name(".jiuwen-memory.json").read_text(encoding="utf-8")
+    )
+    assert manifest["content_digest"] == _digest(source.read_bytes())
+    refreshed = _load_install(home, install_id)
+    assert refreshed is not None
+    assert next(
+        entry for entry in refreshed.entries if entry["layer"] == "skill"
+    )["raw"] == _digest(source.read_bytes())
 
 
 def _stop_process(process):
@@ -1114,21 +1224,49 @@ async def _verified_codex_session(launch, stderr):
             async with ClientSession(*streams) as mcp:
                 await mcp.initialize()
                 tools = await mcp.list_tools()
-                assert {"agent_memory_add", "agent_memory_search"} <= {t.name for t in tools.tools}
+                assert {tool.name for tool in tools.tools} == {
+                    "memory_add", "memory_search", "task_add",
+                    "task_search", "task_manage",
+                }
                 yield mcp
 
 
 def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
     agent_launcher(tmp_path, "codex")
+    agent_launcher(tmp_path, "dsh")
     default_home = MemoryHome(tmp_path / "resident-default")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(default_home.root))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
+    (tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop").mkdir(parents=True)
     configs = []
     for name in ("selected", "other"):
         config = tmp_path / f"{name}.yml"
+        instance_root = tmp_path / name
+        instance_root.mkdir()
+        memory = document_config(instance_root, registry=instance_root / "registry.db")
+        memory["security"] = {"default": {"target": "standard", "params": {
+            "authenticator": {"target": "dev", "params": {"role": "root"}},
+            "authorizer": "default",
+        }}}
+        memory["authorizer"] = {
+            "default": {"target": "space_aware", "params": {"delegate": "standard"}},
+            "standard": {"target": "standard", "params": {
+                "grant_store": "default", "delegation_store": "default",
+            }},
+        }
+        memory["grant_store"] = {"default": {"target": "sqlite", "params": {
+            "db_path": str(instance_root / "grants.db"), "fixed_path": True,
+        }}}
+        memory["delegation_store"] = {"default": {"target": "sqlite", "params": {
+            "db_path": str(instance_root / "delegations.db"), "fixed_path": True,
+        }}}
         config.write_text(yaml.safe_dump({
-            "memory_api": document_config(tmp_path / name),
+            "memory_api": memory,
+            "http": {"portal_task_space": "tasks"},
         }), encoding="utf-8")
         configs.append(config)
     root = tmp_path / "JIUWEN_CODEX_HOME"
@@ -1147,21 +1285,142 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
         assert status["availability"] == "ready" and status["service_url"] == selected.base
         assert not status["auto_connect"] and len(status["clients"]) == 6
         assert other.call("add", {"content": control, "scope": {}})[0] == 200
+        task_space = {"org": "local", "space": "tasks"}
+        owner_actor = {"org": "local", "user": "developer"}
+        for portal in (selected, other):
+            admin = Browser(portal.base)
+            code, body = admin.post("/v1/create_space", {"spec": {
+                **task_space, "owner": owner_actor,
+            }})
+            assert code == 200, body
+            code, body = admin.post("/v1/add_space_member", {
+                **task_space, "member": {
+                    "scope": owner_actor, "content_role": "contributor",
+                },
+            })
+            assert code == 200, body
         cards = selected.perform("scan")
         codex = selected.perform("connect", target=cards["codex", ""]["target"])["codex", ""]
         assert codex["status"] == "connected"
         assert codex["verify_target"] == codex["target"]
+        dsh = selected.perform(
+            "connect", target=cards["dsh", "desktop"]["target"],
+        )["dsh", "desktop"]
+        assert dsh["status"] == "connected"
+        dsh_launch = yaml.safe_load(
+            (tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop" / "cordis.patch.yml").read_text(
+                encoding="utf-8",
+            )
+        )[0]["insert"][0]["config"]
+        dsh_install_id = dsh_launch["env"]["JIUWEN_MEMORY_INSTALL"]
 
         launch = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]["jiuwen-memory"]
         expected_endpoint = urljoin(selected.base, "/portal/agent-mcp")
         assert launch["env"]["JIUWEN_MEMORY_HTTP_URL"] == expected_endpoint
+        state = {}
 
         async def mcp_write_and_search(stderr, launch_config, text):
-            async with _verified_codex_session(launch_config, stderr) as mcp:
-                written = await mcp.call_tool("agent_memory_add", {"content": text})
-                assert not written.isError and text in written.content[0].text
-                hits = await mcp.call_tool("agent_memory_search", {"query": text})
-                assert not hits.isError and text in hits.content[0].text
+            async with asyncio.timeout(30):
+                async with stdio_client(
+                    StdioServerParameters(**launch_config), errlog=stderr,
+                ) as streams:
+                    async with ClientSession(*streams) as mcp:
+                        await mcp.initialize()
+                        tools = {tool.name for tool in (await mcp.list_tools()).tools}
+                        assert tools == {
+                            "memory_add", "memory_search", "task_add",
+                            "task_search", "task_manage",
+                        }
+                        written = await mcp.call_tool("memory_add", {"content": text})
+                        assert not written.isError and text in written.content[0].text
+                        hits = await mcp.call_tool("memory_search", {"query": text})
+                        assert not hits.isError and text in hits.content[0].text
+                        extra = await mcp.call_tool(
+                            "memory_add", {"content": f"selected portal extra {uuid4()}"},
+                        )
+                        assert not extra.isError, extra.content[0].text
+                        limited = await mcp.call_tool(
+                            "memory_search", {"query": "selected portal", "top_k": 1},
+                        )
+                        assert not limited.isError, limited.content[0].text
+                        assert len(json.loads(limited.content[0].text)["items"]) == 1
+                        invalid = await mcp.call_tool("memory_search", {
+                            "query": text, "top_k": 0,
+                        })
+                        assert invalid.isError
+                        if "task_id" in state:
+                            return
+                        parent = await mcp.call_tool("task_manage", {"request": {
+                            "operation": "create",
+                            "request_id": "http-mcp-parent-create",
+                            "title": "HTTP MCP parent task",
+                            "description": "Parent for the shared contract task",
+                        }})
+                        assert not parent.isError, parent.content[0].text
+                        parent_body = json.loads(parent.content[0].text)
+                        created = await mcp.call_tool("task_manage", {"request": {
+                            "operation": "create",
+                            "request_id": "http-mcp-create",
+                            "title": "HTTP MCP task",
+                            "description": "Exercise the shared five-tool contract",
+                            "parent_task_id": parent_body["task_id"],
+                        }})
+                        assert not created.isError, created.content[0].text
+                        created_body = json.loads(created.content[0].text)
+                        assert created_body["task"]["parent_task_id"] == parent_body["task_id"]
+                        task_id = created_body["task_id"]
+                        bound = await mcp.call_tool("task_manage", {"request": {
+                            "operation": "bind",
+                            "request_id": "http-mcp-bind",
+                            "task_id": task_id,
+                            "context_id": "http-codex-context",
+                            "expected_revision": created_body["revision"],
+                        }})
+                        assert not bound.isError, bound.content[0].text
+                        binding, = json.loads(bound.content[0].text)["task"]["bindings"]
+                        assert (
+                            binding["connector_id"]
+                            == launch_config["env"]["JIUWEN_MEMORY_INSTALL"]
+                        )
+                        binding_id = binding["binding_id"]
+                        found = await mcp.call_tool("task_manage", {"request": {
+                            "operation": "find", "context_id": "http-codex-context",
+                        }})
+                        assert not found.isError, found.content
+                        found_body = json.loads(found.content[0].text)
+                        task_ids = [task["task_id"] for task in found_body["tasks"]]
+                        assert task_ids == [task_id]
+                        added = await mcp.call_tool("task_add", {
+                            "content": "HTTP MCP task progress",
+                            "task_id": task_id,
+                            "binding_id": binding_id,
+                            "event_id": "http-mcp-event",
+                        })
+                        assert not added.isError, added.content[0].text
+                        searched = await mcp.call_tool("task_search", {
+                            "task_id": task_id,
+                            "query": "task progress",
+                            "top_k": 3,
+                            "duty": ["execution"],
+                        })
+                        assert not searched.isError, searched.content[0].text
+                        assert "HTTP MCP task progress" in searched.content[0].text
+                        latest = await mcp.call_tool("task_manage", {"request": {
+                            "operation": "get", "task_id": task_id,
+                        }})
+                        assert not latest.isError, latest.content[0].text
+                        revision = json.loads(latest.content[0].text)["revision"]
+                        closed = await mcp.call_tool("task_manage", {"request": {
+                            "operation": "close",
+                            "request_id": "http-mcp-close",
+                            "task_id": task_id,
+                            "binding_id": binding_id,
+                            "expected_revision": revision,
+                            "reason": "HTTP MCP task is complete",
+                        }})
+                        assert not closed.isError, closed.content[0].text
+                        assert json.loads(closed.content[0].text)["task"]["state"] == "closed"
+                        state.update(task_id=task_id, binding_id=binding_id, revision=revision)
 
         def write_and_search(launch_config, text):
             with (tmp_path / "http-codex-mcp.log").open("a", encoding="utf-8") as stderr:
@@ -1169,6 +1428,9 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
 
         write_and_search(launch, marker)
 
+        task_id, binding_id, revision = (
+            state["task_id"], state["binding_id"], state["revision"],
+        )
         for browser, expected, absent in (
             (selected, marker, control), (other, control, marker),
         ):
@@ -1176,6 +1438,76 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
             assert code == 200, result
             items = json.dumps(result["items"])
             assert expected in items and absent not in items, result
+        code, result = selected.call("list", {"extensions": {"personal": {}}})
+        assert code == 200, result
+        task_records = [
+            item for item in result["items"]
+            if "HTTP MCP task progress" in memory_content(item)
+        ]
+        assert len(task_records) == 1
+        assert task_records[0]["scope"] == {
+            "org": "local", "space": "tasks", "user": "", "agent": "", "session": "",
+        }
+        personal_records = [
+            item for item in result["items"] if marker in memory_content(item)
+        ]
+        assert len(personal_records) == 1
+        assert personal_records[0]["scope"] == {
+            "org": "local", "space": "", "user": "developer", "agent": "", "session": "",
+        }
+        code, page = selected.call("task_memory_catalog", {})
+        assert code == 200 and page["available"] is True, page
+        tasks = {item["task_id"]: item for item in page["tasks"]["items"]}
+        assert tasks[task_id]["state"] == "closed"
+        code, other_page = other.call("task_memory_catalog", {})
+        assert code == 200 and other_page["available"] is True, other_page
+        assert task_id not in {item["task_id"] for item in other_page["tasks"]["items"]}
+
+        codex_token = (
+            Path(launch["env"]["JIUWEN_MEMORY_HTTP_STATE"])
+            / "installs" / launch["env"]["JIUWEN_MEMORY_INSTALL"] / "token"
+        ).read_text(encoding="utf-8").strip()
+        dsh_token = (
+            Path(dsh_launch["env"]["JIUWEN_MEMORY_HTTP_STATE"])
+            / "installs" / dsh_install_id / "token"
+        ).read_text(encoding="utf-8").strip()
+        probe = Browser(selected.base)
+        code, body = probe.post("/portal/agent-mcp/continuity_task", {"request": {
+            "operation": "find",
+            "query": "task",
+            "connector_id": dsh_install_id,
+            "context_id": "dsh-context",
+        }}, Authorization=f"Bearer {codex_token}")
+        assert code == 400, body
+        code, body = probe.post("/portal/agent-mcp/continuity_task", {
+            "scope": {"org": "local", "space": "tasks"},
+            "request": {"operation": "get", "task_id": task_id},
+        }, Authorization=f"Bearer {dsh_token}")
+        assert code == 400, body
+        code, body = probe.post("/portal/agent-mcp/add", {
+            "content": "spoofed task event",
+            "continuity": {
+                "task_id": task_id, "binding_id": binding_id, "event_id": "spoofed-event",
+            },
+        }, Authorization=f"Bearer {dsh_token}")
+        assert code == 403, body
+        code, body = probe.post("/portal/agent-mcp/continuity_task", {"request": {
+            "operation": "unbind",
+            "request_id": "dsh-unbind-codex-binding",
+            "task_id": task_id,
+            "binding_id": binding_id,
+            "expected_revision": revision,
+        }}, Authorization=f"Bearer {dsh_token}")
+        assert code == 403, body
+        code, body = probe.post("/portal/agent-mcp/continuity_task", {"request": {
+            "operation": "bind",
+            "request_id": "codex-bind-dsh-connector",
+            "task_id": task_id,
+            "connector_id": dsh_install_id,
+            "context_id": "codex-context",
+            "expected_revision": revision,
+        }}, Authorization=f"Bearer {codex_token}")
+        assert code == 400, body
 
         directory = Path(launch["env"]["JIUWEN_MEMORY_HTTP_STATE"])
         token = (directory / "installs" / codex["target"] / "token").read_text().strip()
@@ -1184,7 +1516,10 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
         assert Browser(selected.base).post("/portal/agent-mcp/list", {}, **headers)[0] == 404
 
         other_card = other.perform(
-            "enable", expected_issues=["connect_failed:codex:host_config_conflict"]
+            "enable", expected_issues=[
+                "connect_failed:codex:host_config_conflict",
+                "connect_failed:dsh:host_config_conflict",
+            ],
         )["codex", ""]
         assert other_card["status"] == "failed"
         assert tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"] == {
@@ -1229,9 +1564,122 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
 
         selected.perform("disconnect", target=codex["target"])
         assert Browser(selected.base).post("/portal/agent-mcp/status", {}, **headers)[0] == 401
+        code, body = probe.post("/portal/agent-mcp/continuity_task", {"request": {
+            "operation": "find",
+            "query": "task",
+        }}, Authorization=f"Bearer {dsh_token}")
+        assert code == 200, body
+        code, body = probe.post("/portal/agent-mcp/continuity_task", {"request": {
+            "operation": "find",
+            "query": "task",
+        }}, Authorization=f"Bearer {codex_token}")
+        assert code == 401, body
         assert tomllib.loads(config.read_text(encoding="utf-8")) == tomllib.loads(original)
         assert live_discovery(default_home) is None
         assert not default_home.service_config.exists()
+
+
+def test_http_portal_restart_refreshes_skill_from_its_original_mcp_entry(tmp_path, monkeypatch):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    agent_launcher(tmp_path, "codex")
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "resident-default"))
+    for name in HOST_HOME_VARIABLES:
+        monkeypatch.setenv(name, str(tmp_path / name))
+    (tmp_path / "JIUWEN_CODEX_HOME").mkdir()
+    config_path = tmp_path / "policy.yml"
+    instance_root = tmp_path / "http-instance"
+    instance_root.mkdir()
+    memory = document_config(instance_root, registry=instance_root / "registry.db")
+    memory["security"] = {"default": {"target": "standard", "params": {
+        "authenticator": {"target": "dev", "params": {"role": "root"}},
+        "authorizer": "default",
+    }}}
+    memory["authorizer"] = {
+        "default": {"target": "space_aware", "params": {"delegate": "standard"}},
+        "standard": {"target": "standard", "params": {
+            "grant_store": "default", "delegation_store": "default",
+        }},
+    }
+    memory["grant_store"] = {"default": {"target": "sqlite", "params": {
+        "db_path": str(instance_root / "grants.db"), "fixed_path": True,
+    }}}
+    memory["delegation_store"] = {"default": {"target": "sqlite", "params": {
+        "db_path": str(instance_root / "delegations.db"), "fixed_path": True,
+    }}}
+    config_path.write_text(yaml.safe_dump({
+        "memory_api": memory,
+        "http": {"portal_task_space": "tasks"},
+    }), encoding="utf-8")
+
+    with running_http_portal(config_path) as first:
+        port = urlsplit(first.base).port
+        admin = Browser(first.base)
+        space = {"org": "local", "space": "tasks"}
+        owner = {"org": "local", "user": "developer"}
+        code, body = admin.post("/v1/create_space", {"spec": {**space, "owner": owner}})
+        assert code == 200, body
+        code, body = admin.post("/v1/add_space_member", {
+            **space,
+            "member": {"scope": owner, "content_role": "contributor"},
+        })
+        assert code == 200, body
+        cards = first.perform("scan")
+        connected = first.perform("connect", target=cards["codex", ""]["target"])["codex", ""]
+        assert connected["status"] == "connected"
+        first.perform("verify", target=connected["verify_target"])
+
+    host_home = tmp_path / "JIUWEN_CODEX_HOME"
+    config_file = host_home / "config.toml"
+    original_config = config_file.read_bytes()
+    launch = tomllib.loads(original_config.decode())["mcp_servers"]["jiuwen-memory"]
+    state = MemoryHome(Path(launch["env"]["JIUWEN_MEMORY_HTTP_STATE"]))
+    install_id = launch["env"]["JIUWEN_MEMORY_INSTALL"]
+    install = _load_install(state, install_id)
+    assert install is not None
+    skill_entry = next(entry for entry in install.entries if entry["layer"] == "skill")
+    skill = Path(skill_entry["path"])
+    old_skill = b"old installed skill\n"
+    skill.write_bytes(old_skill)
+    manifest_path = skill.with_name(".jiuwen-memory.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["content_digest"] = _digest(old_skill)
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    entries = []
+    for entry in install.entries:
+        if entry["layer"] == "skill":
+            entry = {
+                **entry,
+                "raw": _digest(old_skill),
+                "value": {**entry["value"], "digest": _digest(old_skill)},
+            }
+        entries.append(entry)
+    _write_record(state, replace(install, entries=entries))
+    source = Path(__file__).resolve().parents[4] / (
+        "jiuwen_memory_adapter/continuity/skills/jiuwen-memory/SKILL.md"
+    )
+
+    with running_http_portal(config_path, port=port) as restarted:
+        deadline = time.monotonic() + 20
+        while skill.read_bytes() != source.read_bytes():
+            assert time.monotonic() < deadline, "HTTP restart did not refresh managed skill"
+            time.sleep(0.1)
+        assert config_file.read_bytes() == original_config
+
+        async def search(stderr):
+            params = StdioServerParameters(**launch)
+            async with stdio_client(params, errlog=stderr) as streams:
+                async with ClientSession(*streams) as session:
+                    await session.initialize()
+                    result = await session.call_tool(
+                        "memory_search", {"query": "HTTP restart verification"},
+                    )
+                    assert not result.isError, result.content
+
+        with (tmp_path / "http-restart-mcp.log").open("w", encoding="utf-8") as stderr:
+            asyncio.run(search(stderr))
+        assert restarted.agents()["service_url"] == restarted.base
 
 
 def test_http_portal_unowned_skill_requires_confirmation_before_any_write(
@@ -1911,10 +2359,43 @@ def test_codex_mcp_writes_only_to_the_portal_that_connected_it(
 
         async def write_memory(stderr):
             async with _verified_codex_session(launch, stderr) as mcp:
-                result = await mcp.call_tool("agent_memory_add", {"content": marker})
+                invalid = await mcp.call_tool(
+                    "task_add",
+                    {"content": "progress", "task_id": "task-1", "event_id": "event-1"},
+                )
+                assert invalid.isError
+                assert "binding_id" in invalid.content[0].text
+                assert "required property" in invalid.content[0].text
+                result = await mcp.call_tool("memory_add", {"content": marker})
                 assert not result.isError, result.content
                 payload = json.loads(result.content[0].text)
                 assert isinstance(payload, list) and payload, payload
+
+                created = await mcp.call_tool("task_manage", {"request": {
+                    "operation": "create",
+                    "request_id": "local-first-task",
+                    "title": "Local MCP task",
+                    "description": "Verify first binding without an installation ID",
+                }})
+                assert not created.isError, created.content
+                task = json.loads(created.content[0].text)
+                bound = await mcp.call_tool("task_manage", {"request": {
+                    "operation": "bind",
+                    "request_id": "local-first-bind",
+                    "task_id": task["task_id"],
+                    "context_id": "local-codex-session",
+                    "expected_revision": task["revision"],
+                }})
+                assert not bound.isError, bound.content
+                binding, = json.loads(bound.content[0].text)["task"]["bindings"]
+                assert binding["connector_id"] == install_id
+                written = await mcp.call_tool("task_add", {
+                    "task_id": task["task_id"],
+                    "binding_id": binding["binding_id"],
+                    "event_id": "local-first-progress",
+                    "content": "Progress on the Local MCP task",
+                })
+                assert not written.isError, written.content
 
         with (tmp_path / "codex-mcp.log").open("w", encoding="utf-8") as stderr:
             asyncio.run(write_memory(stderr))

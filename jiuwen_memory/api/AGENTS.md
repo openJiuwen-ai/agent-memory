@@ -17,6 +17,9 @@
 
 `continuity_list_tasks`、`continuity_read_task` 和 `continuity_read_task_records` 是可选进程内只读能力。先检查任务空间的内容 READ，再以记录的完整五维地址执行 `get` 安全检查。任务读取的空间上限也覆盖递归依赖，按键精确读取同样适用。
 
+`bind_continuity_connector` 供可信宿主把已认证安装绑定到任务请求上下文。参与者自绑定时复核
+该连接器的登记主体、启用状态和项目范围；不从业务参数或请求头获取安装身份。
+
 Portal 入口确定手动新增的范围和来源。实际写入由 `MemoryAPI.add` 执行授权。
 
 个人列表的可选 `page_anchor` 只传给聚合层定位，不能用于选择授权范围、身份或放宽作者过滤。

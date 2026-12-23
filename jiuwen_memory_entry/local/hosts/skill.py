@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from jiuwen_memory_entry.local.hosts import (
@@ -81,6 +81,10 @@ def _skill_paths(install: HostInstall) -> list[Path]:
 
 def _digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def current_source_digest() -> str:
+    return _digest(_source_path().read_bytes())
 
 
 def _manifest_path(skill_path: Path) -> Path:
@@ -295,6 +299,13 @@ def _remove_manifest(path: Path, expected: dict) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class SkillRefreshResult:
+    status: str
+    digest: str = ""
+    reason: str = ""
+
+
 class MemorySkillWriter:
     """Copy one shared Agent Skill and track which installs own it."""
 
@@ -459,6 +470,107 @@ class MemorySkillWriter:
             ):
                 return False
         return True
+
+    @staticmethod
+    def refresh(
+        install: HostInstall, *, known_install_ids: frozenset[str],
+    ) -> SkillRefreshResult:
+        """Refresh only an unchanged skill already owned by this service."""
+        source_bytes = _source_path().read_bytes()
+        source_digest = _digest(source_bytes)
+        results = [
+            MemorySkillWriter._refresh_one(
+                skill, source_bytes, source_digest, install, known_install_ids,
+            )
+            for skill in _skill_paths(install)
+        ]
+        for status in ("blocked", "updated"):
+            matched = next((result for result in results if result.status == status), None)
+            if matched is not None:
+                return matched
+        return results[0]
+
+    @staticmethod
+    def _refresh_one(
+        skill: Path,
+        source_bytes: bytes,
+        source_digest: str,
+        install: HostInstall,
+        known_install_ids: frozenset[str],
+    ) -> SkillRefreshResult:
+        manifest_path = _manifest_path(skill)
+        failure: BaseException | None = None
+        snapshots: list[FileSnapshot] = []
+        with file_lock(
+            _lock_path(skill),
+            timeout=10.0,
+            conflict_message="another process is modifying the Jiuwen Memory skill",
+        ):
+            if skill.is_symlink():
+                return SkillRefreshResult("blocked", reason="skill is a symlink")
+            try:
+                current = skill.read_bytes()
+            except OSError:
+                return SkillRefreshResult("blocked", reason="skill file is missing")
+            manifest = _read_manifest(manifest_path)
+            if (
+                manifest is None
+                or not _valid_manifest(manifest)
+                or install.install_id not in manifest["install_ids"]
+            ):
+                return SkillRefreshResult("blocked", reason="skill ownership is unknown")
+            digest = manifest["content_digest"]
+            install_ids = list(manifest["install_ids"])
+            if _digest(current) != digest and current != source_bytes:
+                return SkillRefreshResult("blocked", reason="skill was modified")
+            if not set(install_ids).issubset(known_install_ids):
+                return SkillRefreshResult(
+                    "blocked", reason="skill is shared with another service",
+                )
+            if current == source_bytes and digest == source_digest:
+                return SkillRefreshResult("unchanged", digest=source_digest)
+            manifest_before = read_text(manifest_path)
+            if current != source_bytes:
+                snapshots.append(FileSnapshot(skill, current, source_bytes, _lock_path(skill)))
+            try:
+                if current != source_bytes:
+                    atomic_host_bytes(skill, source_bytes)
+                manifest_after = _write_manifest(
+                    manifest_path,
+                    source_digest,
+                    install_ids,
+                    _manifest_dirs(manifest, skill),
+                    _registered_homes(manifest, install),
+                )
+                snapshots.append(FileSnapshot(
+                    manifest_path, manifest_before, manifest_after, _lock_path(skill),
+                ))
+                if not MemorySkillWriter._verify_one(skill, install, source_digest):
+                    raise SkillConfigConflict(f"{skill}: refreshed skill did not verify")
+            except BaseException as exc:
+                failure = exc
+        if failure is not None:
+            skipped = restore_snapshots(snapshots)
+            if skipped:
+                failure.add_note(
+                    "Jiuwen Memory skill changed after refresh; kept: "
+                    + ", ".join(str(path) for path in skipped)
+                )
+            raise failure
+        return SkillRefreshResult("updated", digest=source_digest)
+
+    @staticmethod
+    def _verify_one(skill: Path, install: HostInstall, expected: str) -> bool:
+        manifest = _read_manifest(_manifest_path(skill)) or {}
+        try:
+            current = skill.read_bytes()
+        except OSError:
+            return False
+        return (
+            install.install_id in manifest.get("install_ids", [])
+            and manifest.get("content_digest") == expected
+            and _digest(current) == expected
+        )
 
     @staticmethod
     @_retry_busy_file

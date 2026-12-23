@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
+| 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写；2026-12-22 第三方 Local stdio 桥把普通记忆与任务接续拆为不同模型工具；2026-12-24 Local 工具区分确定性拒绝与可恢复回执，并按任务操作声明字段；Local 与独立 HTTP Portal 统一为五个核心工具与同一份 schema，不向这两种 Agent MCP 暴露关系/恢复工具，HTTP 任务由服务端注入固定任务空间并核验当前安装。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
 | 最近一次修订日期 | 2026-12-24 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
@@ -721,13 +721,17 @@ general 使用同一关系集合的有界通用展开。所有策略对返回判
 
 ### Agent 能力发现与工具暴露
 
-`memory_search` 工具 schema 描述 query/anchor/task_id/duty/view_budget 及错误语义；接续模式下 duty 说明标注"当前服务未启用关系扩展"；工具说明明确“定位记忆并按职责扩展关系”，暴露支持的 duty 与缺省行为。系统提示词或 Skill 仅补充何时调用：恢复任务先读取背景、缺证时展开、形成结果后记录。不得仅靠一段提示词宣称已实现工具能力。
+内核 MCP 与保留接续参数的兼容搜索工具在 schema 中描述 query/anchor/task_id/duty/view_budget 及错误语义；接续模式下 duty 说明标注"当前服务未启用关系扩展"；工具说明明确“定位记忆并按职责扩展关系”，暴露支持的 duty 与缺省行为。下节 Local stdio 桥的 `memory_search` 与 `task_search` 是分流后的独立模型入口，前者不接收任务参数。系统提示词或 Skill 仅补充何时调用：恢复任务先读取背景、缺证时展开、形成结果后记录。不得仅靠一段提示词宣称已实现工具能力。
 
-工具命名：内核 MCP 沿用 `memory_<方法名>`（`memory_add`、`memory_search`、`memory_continuity_task`、`memory_continuity_recover`，角色模式另有 `memory_continuity_relation`）；JiuwenSwarm 适配器为 `agent_memory_<方法名>`。服务端无法报告 `continuity_mode` 时适配器按接续模式注册（少注册优于误注册）。
+工具命名：内核 MCP 沿用 `memory_<方法名>`（`memory_add`、`memory_search`、`memory_continuity_task`、`memory_continuity_recover`，角色模式另有 `memory_continuity_relation`）；JiuwenSwarm 适配器为 `agent_memory_<方法名>`。第三方 Local stdio 桥与独立 HTTP Portal 的 Agent MCP 共用同一套五个核心工具：`memory_add`、`memory_search`、`task_add`、`task_search`、`task_manage`，不再把普通读写和任务参数混在同名工具中，也不向这两种入口注册 `agent_memory_continuity_relation` 与 `agent_memory_continuity_recover`（后端接口保留供远程 MCP 与内部恢复使用）。前者只接受普通持久信息，后者只接受对应任务操作，分别映射现有 `add`、`search` 与 `continuity_task`，不增加存储或第二套任务 API。显式远程 MCP 和原生适配器保持各自工具名与能力。服务端无法报告 `continuity_mode` 时适配器按接续模式注册（少注册优于误注册）。
+
+Local 与独立 HTTP Portal 桥的路由和字段规则只维护一份：工具的公开 schema 与桥内校验使用相同的必填、可选字段，`task_manage` 按 `operation` 声明所需参数和允许字段，`find` 的查询或连接器上下文条件同样由该规则投影到 schema。`memory_search` 与 `task_search` 都保留可选 `top_k`（正整数，省略沿用后端默认 10，调用不做默认值回填），`task_manage(find).top_k` 保持 1–100、默认 5。MCP schema 会先拒绝缺参、类型错误和当前操作不允许的字段；桥再拒绝不满足 schema、空白值、数值上相等的非整数等差异，并保留真实连接器、绑定归属、权限、修订和幂等检查。`task_add` 缺少任务或绑定字段、`task_search` 缺少任务 ID 时都不降级为普通 `add` / `search`，也不接受旧混用名称作为别名。`task_search` 表示在已知任务背景下检索，结果可以包含其他有权读取的记忆，不是只返回该任务写入条目的筛选器；它保留原 `search` 的可选 `duty`，可用单个策略名或策略名数组选择职责视角，普通 `memory_search` 不接受该参数。`task_manage(create)` 保留可选 `parent_task_id`（字符串或 `null`）并原样交给服务校验父任务读取权限和项目归属，其他操作不允许该字段。五种核心工具收到服务端明确的 `status=rejected` 时返回包含稳定错误类别和修正方向的 MCP tool error，不展示服务端任意错误正文；`partial` / `unknown` 保留原操作身份、引用与重试信息，不作为确定性拒绝吞掉，模型按原事件或请求 ID 恢复。此转换不回写共享 HTTP client 或改变其他模式的封装。
 
 Provider/MCP Adapter 只负责注册、可信上下文、参数转换及结构化回写，不执行图算法。已固定职责可经连接配置提供默认值；多职责 Agent 可显式选择。宿主不能表达所需 schema 时由适配器显式转换并测试，不静默丢弃职责或路径。Agent 不需掌握全部边类型，关系策略由服务端维护。
 
-本机 MCP 适配器绑定一个安装，Scope 固定为该安装的 `org + project`，与 hook 使用同一解析来源。工具 schema 不暴露 `scope` 或 search 的 `context`，桥在调用服务前自动注入；调用方绕过 schema 携带这些字段时必须拒绝。显式远程 MCP 不绑定本机安装，仍由调用方按要求传 Scope；两种模式不得互相回退。
+本机 MCP 固定使用安装的 `org + project`，与 Hook 使用同一项目来源。独立 HTTP Portal 的普通工具使用实例绑定的个人范围，任务工具使用显式配置的 `http.portal_task_space`；未配置时任务调用拒绝，普通记忆仍可用。两种 MCP 均不接受模型填写 `scope`、搜索 `context` 或 `connector_id`，来源应用也由安装确定。`task_manage(bind)` 和带 `context_id` 的 `find` 由服务端注入认证安装的连接器；`find` 只带 `query` 时按任务描述查找。参与者绑定时，内核复核该安装的连接器已启用、登记主体匹配且覆盖项目，不因同一主体有其他安装而拒绝；没有可信安装上下文的入口沿用唯一连接器判定。任务写入、解绑和关闭仍须核对绑定归属。
+
+第三方 MCP 目前不接收宿主注入的会话 ID：`bind` 保留真实 `context_id`，不得从安装 ID、MCP 传输或任务 ID 推断。`task_id`、`binding_id` 与 `expected_revision` 由操作目标和前次读取决定；`request_id`、`event_id` 在同一次逻辑变更重试中必须稳定。显式远程 MCP 和原生适配器保持各自契约。
 
 ## 结构化职责视图（role-view/2）
 

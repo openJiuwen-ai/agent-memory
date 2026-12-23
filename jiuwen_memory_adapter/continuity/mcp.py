@@ -15,6 +15,7 @@ import threading
 from ipaddress import ip_address
 from os import _exit
 from pathlib import Path
+from typing import NoReturn
 from urllib.parse import urlsplit
 
 import httpx
@@ -30,12 +31,40 @@ logger = logging.getLogger(__name__)
 
 _ADMIN_OPERATIONS = frozenset({"attach"})
 _LEASE_SECONDS = 20.0
-_SCOPE_TOOLS = frozenset({
-    "agent_memory_add",
-    "agent_memory_continuity_task",
-    "agent_memory_continuity_relation",
-    "agent_memory_continuity_recover",
+_CORE_TOOL_ROUTES = {
+    "memory_add": "add",
+    "memory_search": "search",
+    "task_add": "add",
+    "task_search": "search",
+    "task_manage": "continuity_task",
+}
+_RESULT_TOOLS = frozenset({
+    "memory_add", "memory_search", "task_add", "task_search", "task_manage",
 })
+_LOCAL_TOOL_FIELDS = {
+    "memory_add": (("content",), ()),
+    "memory_search": (("query",), ("top_k",)),
+    "task_add": (("content", "task_id", "binding_id", "event_id"), ()),
+    "task_search": (("task_id", "query"), ("top_k", "duty")),
+}
+# operation -> (required fields, optional fields); operation itself is implicit.
+_TASK_OPERATION_FIELDS = {
+    "find": ((), ("query", "top_k", "context_id")),
+    "get": (("task_id",), ()),
+    "create": (("request_id", "title", "description"), ("parent_task_id",)),
+    "bind": (
+        ("request_id", "task_id", "expected_revision", "context_id"),
+        (),
+    ),
+    "unbind": (
+        ("request_id", "task_id", "expected_revision", "binding_id"),
+        ("reason",),
+    ),
+    "close": (
+        ("request_id", "task_id", "expected_revision", "binding_id", "reason"),
+        (),
+    ),
+}
 
 
 class _Lease:
@@ -341,21 +370,180 @@ def _connect_portal(url: str):
 def schemas_for(
     mode: str, *, hooks: bool = False, local_scope: dict | None = None
 ) -> list[dict]:
-    """Expose only personal memory I/O for managed HTTP Portal installations."""
+    """Return model-facing tools for Local, managed HTTP Portal, or remote MCP."""
     if mode == "portal_http":
-        return [
-            {"name": "agent_memory_add", "description": "Write a memory to this Portal instance.",
-             "parameters": {"type": "object", "properties": {"content": {"type": "string"}},
-                            "required": ["content"], "additionalProperties": False}},
-            {"name": "agent_memory_search",
-             "description": "Search this Portal instance's memories.",
-             "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
-                            "required": ["query"], "additionalProperties": False}},
-        ]
-    return tool_schemas(
-        include_io=(mode == "local"),
-        hooks=hooks,
-        local_default_scope=local_scope if mode == "local" else None,
+        return _core_tool_schemas()
+    if mode == "local":
+        if not local_scope:
+            raise ValueError("local MCP mode has no installation scope")
+        return _core_tool_schemas()
+    return tool_schemas(hooks=hooks)
+
+
+def _core_tool_schemas() -> list[dict]:
+    def text(description):
+        return {"type": "string", "minLength": 1, "description": description}
+
+    def schema(name, description, properties, required):
+        return {
+            "name": name,
+            "description": description + " Scope is managed automatically.",
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": False,
+            },
+        }
+
+    def tool_fields(name):
+        required, optional = _LOCAL_TOOL_FIELDS[name]
+        return {field: properties[field] for field in (*required, *optional)}, list(required)
+
+    search_top_k = {
+        "type": "integer",
+        "minimum": 1,
+        "default": 10,
+        "description": "Maximum number of results; defaults to 10.",
+    }
+    task_top_k = {**search_top_k, "maximum": 100, "default": 5}
+    request_properties = {
+        "operation": {
+            "type": "string",
+            "enum": ["find", "get", "create", "bind", "unbind", "close"],
+            "description": "find, get, create, bind, unbind, or close one task.",
+        },
+        "request_id": text(
+            "Stable idempotency key for create, bind, unbind, or close; reuse it for recovery."
+        ),
+        "task_id": text("Known task ID or exact find result."),
+        "expected_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Current revision for bind, unbind, or close; never guess it.",
+        },
+        "context_id": text("Real host context ID for bind or find, not a task ID."),
+        "binding_id": text("Your own binding ID from task output."),
+        "title": text("Task title for create."),
+        "description": text("Task description for create."),
+        "reason": text("Reason for unbind or close; required for close."),
+        "query": text("Find by task description; required unless context_id is supplied."),
+        "top_k": task_top_k,
+        "parent_task_id": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "description": "Optional parent task for create; omit or use null for a root task.",
+        },
+    }
+    operation_specs = []
+    for operation, (required, optional) in _TASK_OPERATION_FIELDS.items():
+        allowed = {"operation", *required, *optional}
+        then = {
+            "required": list(required),
+            "properties": {
+                field: False for field in request_properties if field not in allowed
+            },
+        }
+        if operation == "find":
+            then["anyOf"] = [
+                {"required": ["query"]},
+                {"required": ["context_id"]},
+            ]
+        operation_specs.append({
+            "if": {
+                "properties": {"operation": {"const": operation}},
+                "required": ["operation"],
+            },
+            "then": then,
+        })
+    properties = {
+        "content": text("Self-contained memory content."),
+        "query": text("Memory search query."),
+        "top_k": search_top_k,
+        "task_id": text("Confirmed task ID."),
+        "binding_id": text("Your active binding ID for this task."),
+        "event_id": text("Stable idempotency key for this task event."),
+        "duty": {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}},
+            ],
+            "description": "Optional retrieval duty or list of duties from the registered policy.",
+        },
+    }
+    memory_add, memory_add_required = tool_fields("memory_add")
+    memory_search, memory_search_required = tool_fields("memory_search")
+    task_add, task_add_required = tool_fields("task_add")
+    task_search, task_search_required = tool_fields("task_search")
+    specs = [
+        schema(
+            "memory_add",
+            "Save durable cross-task information such as preferences, stable facts, or "
+            "reusable experience.",
+            memory_add,
+            memory_add_required,
+        ),
+        schema(
+            "memory_search",
+            "Search general memory by meaning. Use task_search for a known task's background.",
+            memory_search,
+            memory_search_required,
+        ),
+        schema(
+            "task_add",
+            "Record progress, decisions, blockers, or results for an already bound task. "
+            "A task write never falls back to ordinary memory.",
+            task_add,
+            task_add_required,
+        ),
+        schema(
+            "task_search",
+            "Search memory in the context of an already known task. Results can include other "
+            "readable memory; this is not a task-only filter.",
+            task_search,
+            task_search_required,
+        ),
+        schema(
+            "task_manage",
+            "Find, read, create, bind, unbind, or close tasks. The installation is selected "
+            "automatically. Copy task and binding IDs and revisions from tool results.",
+            {"request": {
+                "type": "object",
+                "properties": request_properties,
+                "required": ["operation"],
+                "additionalProperties": False,
+                "allOf": operation_specs,
+            }},
+            ["request"],
+        ),
+    ]
+    return specs
+
+
+def _rejection_result(types, name: str, result: dict):
+    error = str(result.get("error") or "rejected")
+    task_tool = name in {"task_add", "task_search", "task_manage"}
+    if task_tool and (
+        error in {"invalid_binding", "task_lookup_failed"} or error.startswith("http_403")
+    ):
+        action = "Read the task and your active binding with task_manage get, then retry."
+    elif task_tool and error.startswith("http_409"):
+        action = "Read the task state with task_manage get before retrying this operation."
+    elif error.startswith("http_401"):
+        action = "This installation is not authorized; reconnect it before retrying."
+    elif error.startswith("http_403"):
+        action = "Check this installation's memory access, then retry."
+    else:
+        action = "Check the task and current binding, then correct the request if needed."
+    content = {
+        "status": "rejected",
+        "error": error,
+        "next_action": action,
+    }
+    return types.CallToolResult(
+        isError=True,
+        content=[
+            types.TextContent(type="text", text=json.dumps(content, ensure_ascii=False))
+        ],
     )
 
 
@@ -435,15 +623,10 @@ def _create_server(client, mode, local):
     async def call_tool(name, arguments):
         if name not in by_name:
             raise ValueError(f"unknown tool: {name}")
-        verb = name.removeprefix("agent_memory_")
-        arguments = arguments or {}
-        if mode == "local":
-            arguments = _apply_local_scope(
-                name, arguments, local.default_scope, local_source=local.source_app,
-            )
-        if mode == "local" and verb == "continuity_task":
-            await _check_task_operation(client, local, arguments)
-        result = await asyncio.to_thread(client.call, verb, arguments)
+        result = await _dispatch_tool(name, arguments, client, mode, local)
+        is_agent_result = mode in {"local", "portal_http"} and name in _RESULT_TOOLS
+        if is_agent_result and isinstance(result, dict) and result.get("status") == "rejected":
+            return _rejection_result(types, name, result)
         return [types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
 
     return server
@@ -470,23 +653,207 @@ async def run():
         client.close()
 
 
-def _apply_local_scope(
+async def _dispatch_tool(name, arguments, client, mode: str, local):
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ValueError(f"invalid_arguments: {name}: arguments must be an object")
+    if mode in {"local", "portal_http"}:
+        verb, payload = _core_tool_call(name, arguments)
+        if mode == "local":
+            payload = _apply_local_scope(
+                verb, payload, local.default_scope, local_source=local.source_app,
+            )
+        if mode == "local" and (verb == "continuity_task" or name == "task_add"):
+            await _check_task_operation(client, local, payload)
+    else:
+        verb = name.removeprefix("agent_memory_")
+        payload = arguments
+    return await asyncio.to_thread(client.call, verb, payload)
+
+
+def _local_tool_call(
     name: str, arguments: dict, local_scope: dict | None, *, local_source: str = "",
+) -> tuple[str, dict]:
+    """Validate a model-facing Local tool and map it to the service verb."""
+    verb, payload = _core_tool_call(name, arguments)
+    return verb, _apply_local_scope(
+        verb, payload, local_scope, local_source=local_source,
+    )
+
+
+def _core_tool_call(name: str, arguments: dict) -> tuple[str, dict]:
+    """Validate one core tool and translate it to an existing service operation."""
+    if name not in _CORE_TOOL_ROUTES:
+        raise ValueError(f"unknown tool: {name}")
+    if not isinstance(arguments, dict):
+        raise ValueError(f"invalid_arguments: {name}: arguments must be an object")
+    args = dict(arguments)
+    verb = _CORE_TOOL_ROUTES[name]
+
+    if name == "memory_add":
+        _check_tool_fields(name, args)
+        payload = {"content": args["content"]}
+    elif name == "memory_search":
+        _check_tool_fields(name, args)
+        payload = {"query": args["query"]}
+        top_k = _validated_top_k(name, args)
+        if top_k is not None:
+            payload["top_k"] = top_k
+    elif name == "task_add":
+        _check_tool_fields(name, args)
+        payload = {
+            "content": args["content"],
+            "continuity": {
+                "task_id": args["task_id"],
+                "binding_id": args["binding_id"],
+                "event_id": args["event_id"],
+            },
+        }
+    elif name == "task_search":
+        _check_tool_fields(name, args)
+        payload = {"task_id": args["task_id"], "query": args["query"]}
+        top_k = _validated_top_k(name, args)
+        if top_k is not None:
+            payload["top_k"] = top_k
+        if "duty" in args:
+            payload["duty"] = _validated_duty(name, args["duty"])
+    elif name == "task_manage":
+        _check_fields(name, args, {"request"})
+        if not isinstance(args.get("request"), dict):
+            _invalid(name, "requires an object field 'request'")
+        payload = {"request": _task_manage_request(args["request"])}
+    return verb, payload
+
+
+def _check_tool_fields(name: str, values: dict) -> None:
+    required, optional = _LOCAL_TOOL_FIELDS[name]
+    _check_fields(name, values, set(required).union(optional))
+    hints = {
+        ("task_add", "task_id"): (
+            "; call task_manage with operation='get' to obtain the confirmed task_id "
+            "and your active binding_id, then retry"
+        ),
+        ("task_add", "binding_id"): (
+            "; call task_manage with operation='get' to obtain the confirmed task_id "
+            "and your active binding_id, then retry"
+        ),
+        ("task_add", "event_id"): (
+            "; use a stable ID so an unknown result can be recovered safely"
+        ),
+        ("task_search", "task_id"): (
+            "; call task_manage with operation='find' or 'get' first"
+        ),
+    }
+    for field in required:
+        _required_text(name, values, field, hint=hints.get((name, field), ""))
+
+
+def _check_fields(name: str, values: dict, allowed: set[str]) -> None:
+    unknown = sorted(set(values) - allowed)
+    if unknown:
+        _invalid(name, "does not accept field(s): " + ", ".join(unknown))
+
+
+def _required_text(name: str, values: dict, field: str, *, hint: str = "") -> str:
+    if field not in values:
+        _invalid(name, f"missing required non-empty string '{field}'{hint}")
+    return _non_empty_text(name, field, values[field], hint=hint)
+
+
+def _optional_text(name: str, values: dict, field: str) -> str | None:
+    if field not in values:
+        return None
+    return _non_empty_text(name, field, values[field])
+
+
+def _non_empty_text(name: str, field: str, value, *, hint: str = "") -> str:
+    if not isinstance(value, str) or not value.strip():
+        _invalid(name, f"'{field}' must be a non-empty string{hint}")
+    return value
+
+
+def _validated_top_k(
+    name: str, values: dict, *, maximum: int | None = None,
+) -> int | None:
+    if "top_k" not in values:
+        return None
+    value = values.get("top_k")
+    if type(value) is not int or value < 1:
+        _invalid(name, "'top_k' must be a positive integer")
+    if maximum is not None and value > maximum:
+        _invalid(name, f"'top_k' must be between 1 and {maximum}")
+    return value
+
+
+def _validated_duty(name: str, value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return value
+    _invalid(name, "'duty' must be a string or an array of strings")
+
+
+def _task_manage_request(values: dict) -> dict:
+    name = "task_manage"
+    operation = _required_text(name, values, "operation")
+    fields = _TASK_OPERATION_FIELDS.get(operation)
+    if fields is None:
+        _invalid(
+            name,
+            f"operation '{operation}' is unavailable; "
+            "use find, get, create, bind, unbind, or close",
+        )
+    required, optional = fields
+    _check_fields(name, values, {"operation", *required, *optional})
+    request = {"operation": operation}
+    for field in required:
+        if field == "expected_revision":
+            revision = values.get(field)
+            if type(revision) is not int or revision < 0:
+                _invalid(name, "'expected_revision' must be a non-negative integer")
+            request[field] = revision
+        else:
+            request[field] = _required_text(name, values, field)
+    for field in optional:
+        if field == "top_k":
+            top_k = _validated_top_k(name, values, maximum=100)
+            if top_k is not None:
+                request[field] = top_k
+        elif field == "parent_task_id":
+            if field in values:
+                parent_task_id = values[field]
+                if parent_task_id is not None and not isinstance(parent_task_id, str):
+                    _invalid(name, "'parent_task_id' must be a string or null")
+                request[field] = parent_task_id
+        elif field in values:
+            request[field] = _optional_text(name, values, field)
+    if operation == "find" and not (request.get("query") or request.get("context_id")):
+        _invalid(name, "find requires 'query' or 'context_id'")
+    return request
+
+
+def _invalid(name: str, message: str) -> NoReturn:
+    raise ValueError(f"invalid_arguments: {name}: {message}")
+
+
+def _apply_local_scope(
+    verb: str, arguments: dict, local_scope: dict | None, *, local_source: str = "",
 ) -> dict:
     """Reject caller-supplied Scope and inject the fixed installation project."""
     if not local_scope:
         raise ValueError("local MCP mode has no installation scope")
     payload = dict(arguments)
-    if name == "agent_memory_search":
+    if verb == "search":
         if "context" in payload:
             raise ValueError("context is managed automatically in local MCP mode")
         payload["context"] = {"scope": dict(local_scope)}
         return payload
-    if name in _SCOPE_TOOLS:
+    if verb in {"add", "continuity_task"}:
         if "scope" in payload:
             raise ValueError("scope is managed automatically in local MCP mode")
         payload["scope"] = dict(local_scope)
-    if name == "agent_memory_add" and local_source:
+    if verb == "add" and local_source:
         metadata = payload.get("system_metadata")
         if metadata is not None and not isinstance(metadata, dict):
             raise ValueError("system_metadata must be an object")
@@ -497,26 +864,58 @@ def _apply_local_scope(
     return payload
 
 
+def _binding_is_active(item: object, *, binding_id: str, connector_id: str) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if item.get("binding_id") != binding_id:
+        return False
+    if item.get("connector_id") != connector_id:
+        return False
+    return item.get("active") is True
+
+
 async def _check_task_operation(client, local, arguments: dict) -> None:
     """Require an owned binding for task completion; retain other management limits."""
+    continuity = arguments.get("continuity")
+    own = getattr(local, "connector_id", "")
+    if isinstance(continuity, dict):
+        binding_id = str(continuity.get("binding_id", ""))
+        task_id = str(continuity.get("task_id", ""))
+        view = await asyncio.to_thread(
+            client.call,
+            "continuity_task",
+            {
+                "scope": arguments.get("scope") or {},
+                "request": {"operation": "get", "task_id": task_id},
+            },
+        )
+        bindings = view.get("bindings") if isinstance(view, dict) else None
+        owned = [
+            item for item in bindings or []
+            if _binding_is_active(item, binding_id=binding_id, connector_id=own)
+        ]
+        if not isinstance(bindings, list) or not own or not owned:
+            raise ValueError(
+                "invalid_binding: task_add requires your own active binding_id "
+                "from task_manage get"
+            )
+        return
     request = arguments.get("request") if isinstance(arguments.get("request"), dict) else {}
     operation = str(request.get("operation", ""))
     if operation in _ADMIN_OPERATIONS or (
         operation in {"unbind", "close"} and not request.get("binding_id")
     ):
         raise ValueError(
-            f"operation {operation!r} is not available to agent surfaces; "
-            "attach is unavailable and unbind/close require your own binding_id"
+            f"invalid_arguments: task_manage: operation {operation!r} is not available; "
+            "attach is unavailable, and unbind/close require your own active binding_id"
         )
-    own = getattr(local, "connector_id", "")
-    if operation == "bind":
-        if not own or request.get("connector_id") != own:
-            raise ValueError("agents may only bind their own connection")
-        return
     if operation == "close":
         for field in ("background", "title", "description", "parent_task_id"):
             if request.get(field):
-                raise ValueError("task completion cannot change task metadata or background")
+                raise ValueError(
+                    "invalid_arguments: task_manage close cannot change task metadata "
+                    "or background"
+                )
     if operation in {"unbind", "close"}:
         scope = arguments.get("scope") or {}
         view = await asyncio.to_thread(
@@ -527,7 +926,8 @@ async def _check_task_operation(client, local, arguments: dict) -> None:
         )
         if not isinstance(view, dict) or not isinstance(view.get("bindings"), list):
             raise ValueError(
-                "task lookup failed; cannot verify which connection owns this binding"
+                "task_lookup_failed: task lookup failed; cannot verify this binding; "
+                "call task_manage with operation='get' and retry with your active binding_id"
             )
         bindings = view["bindings"]
         connectors = {
@@ -536,7 +936,10 @@ async def _check_task_operation(client, local, arguments: dict) -> None:
             if isinstance(item, dict)
         }
         if not own or connectors.get(str(request.get("binding_id", ""))) != own:
-            raise ValueError(f"agents may only {operation} through their own connection")
+            raise ValueError(
+                f"invalid_binding: task_manage {operation} requires your own binding_id "
+                "from task_manage get"
+            )
         if operation == "close" and not any(
             isinstance(item, dict)
             and item.get("binding_id") == request.get("binding_id")
@@ -544,7 +947,10 @@ async def _check_task_operation(client, local, arguments: dict) -> None:
             and item.get("active") is True
             for item in bindings
         ):
-            raise ValueError("task completion requires your own active binding")
+            raise ValueError(
+                "invalid_binding: task_manage close requires your own active binding_id "
+                "from task_manage get"
+            )
 
 
 if __name__ == "__main__":

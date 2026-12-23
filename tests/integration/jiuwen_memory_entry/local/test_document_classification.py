@@ -436,7 +436,7 @@ def _ordinary_recall(port, token):
 def _local_add(service, port, install, token, content):
     scope = {"org": install.actor.org, "space": install.project}
     payload = _apply_local_scope(
-        "agent_memory_add", {"content": content}, scope, local_source=install.host,
+        "add", {"content": content}, scope, local_source=install.host,
     )
     with closing(_LocalConnection(
         SimpleNamespace(port=port), service.home, token, install.install_id,
@@ -521,7 +521,7 @@ def test_local_add_requires_live_installation_and_fixed_shape(local_service, mon
     model = Mock()
     monkeypatch.setattr(_DocumentModel, "chat", model)
     scope = {"org": "local", "space": "init"}
-    payload = _apply_local_scope("agent_memory_add", {"content": "text"}, scope, local_source="dsh")
+    payload = _apply_local_scope("add", {"content": "text"}, scope, local_source="dsh")
     with httpx.Client(
         base_url=f"http://127.0.0.1:{port}", headers={"Authorization": f"Bearer {token}"},
         trust_env=False,

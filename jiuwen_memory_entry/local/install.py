@@ -1063,8 +1063,9 @@ def step_hosts(
     )
     transactional = bool(replacements)
     spec = HOSTS[install.host]
+    contract_digest = ""
     if spec.probe:
-        check_bridge(host_install, home.run_dir)
+        contract_digest = check_bridge(host_install, home.run_dir)
     previous = [_entry_from_record(item) for item in install.entries]
     recorded = _without_replaced_entries(install.host, previous, replacements)
     pending: list[EntryRef] = []
@@ -1086,6 +1087,18 @@ def step_hosts(
     try:
         mcp = spec.mcp_writer()
         pending = list(mcp.merge(host_install))
+        if contract_digest:
+            pending = [
+                replace(
+                    entry,
+                    value={
+                        **entry.value,
+                        "contract_digest": contract_digest,
+                    }
+                    if isinstance(entry.value, dict) else entry.value,
+                )
+                for entry in pending
+            ]
         if not mcp.verify(host_install):
             if spec.manual_ok and all(entry.section == "manual" for entry in pending):
                 snippet = _install_dir(home, install.install_id) / "jiuwenswarm.json"
@@ -2403,9 +2416,67 @@ def _configured_bridge(home: MemoryHome, install: Installation, *, http_url="") 
     raise BridgeCheckError("mcp_config_changed")
 
 
+def recorded_bridge(home: MemoryHome, install: Installation, *, http_url="") -> HostInstall:
+    """Verify the unchanged host entry and return its original managed launch settings."""
+    if not host_directory_matches(install_instance_ref(install)):
+        raise BridgeCheckError("mcp_config_changed")
+    raw_launches = []
+    for entry in install.entries:
+        if entry.get("layer") != "mcp":
+            continue
+        value = entry.get("value")
+        if not isinstance(value, dict) or not isinstance(value.get("entry"), dict):
+            continue
+        raw_launches.append(value["entry"])
+    if install.host == "dsh":
+        launches = [
+            {
+                key: value
+                for key, value in launch.get("config", {}).items()
+                if key in {"command", "args", "env"}
+            }
+            if isinstance(launch.get("config"), dict)
+            else {}
+            for launch in raw_launches
+        ]
+    else:
+        launches = raw_launches
+    if not launches or any(launch != launches[0] for launch in launches[1:]):
+        raise BridgeCheckError("mcp_config_changed")
+    launch = launches[0]
+    command = launch.get("command")
+    environment = launch.get("env")
+    if not isinstance(command, str) or not command or not isinstance(environment, dict):
+        raise BridgeCheckError("mcp_config_changed")
+    recorded_http = str(environment.get("JIUWEN_MEMORY_HTTP_URL") or "")
+    recorded_home = str(environment.get("JIUWEN_MEMORY_HOME") or "")
+    if http_url:
+        if (
+            recorded_http.rstrip("/") != http_url.rstrip("/")
+            or recorded_home
+            or environment.get("JIUWEN_MEMORY_HTTP_STATE") != str(home.root.resolve())
+        ):
+            raise BridgeCheckError("mcp_config_changed")
+    elif recorded_http:
+        raise BridgeCheckError("mcp_config_changed")
+    host_install = replace(
+        _host_install(home, install, http_url=recorded_http),
+        interpreter=command,
+        memory_home=str(home.root.resolve()) if recorded_http else recorded_home,
+    )
+    writer = HOSTS[install.host].mcp_writer()
+    if not all(
+        writer.verify(replace(host_install, profile=ref.profile))
+        for ref in covered_instances(install)
+    ):
+        raise BridgeCheckError("mcp_config_changed")
+    return host_install
+
+
 def verify_connection(home: MemoryHome, install: Installation, *, http_url="") -> str:
     """Recheck the existing host configuration and bridge without rewriting either."""
     result = VERIFIED
+    contract_digest = ""
     try:
         try:
             host_install = _configured_bridge(home, install, http_url=http_url)
@@ -2420,7 +2491,7 @@ def verify_connection(home: MemoryHome, install: Installation, *, http_url="") -
                 logger.warning("Could not reach the service for %s verification (%s)",
                                install.host, type(exc).__name__)
                 raise BridgeCheckError("mcp_service_failed") from exc
-        check_bridge(host_install, home.run_dir)
+        contract_digest = check_bridge(host_install, home.run_dir)
     except BridgeCheckError as exc:
         result = exc.code
     with _settings_lock(home):
@@ -2428,8 +2499,19 @@ def verify_connection(home: MemoryHome, install: Installation, *, http_url="") -
         if (current is None or current.state != STATE_CONNECTED
                 or current.instance != install.instance):
             return "target_changed"
-        if current.mcp_check != result:
-            _write_record(home, replace(current, mcp_check=result))
+        entries = current.entries
+        if result == VERIFIED and contract_digest:
+            entries = [
+                {
+                    **record,
+                    "value": {**record["value"], "contract_digest": contract_digest},
+                }
+                if record.get("layer") == "mcp" and isinstance(record.get("value"), dict)
+                else record
+                for record in current.entries
+            ]
+        if current.mcp_check != result or entries != current.entries:
+            _write_record(home, replace(current, mcp_check=result, entries=entries))
     return "" if result == VERIFIED else result
 
 

@@ -219,6 +219,7 @@ from .memory_api_impl.assembly import (
     _prepare_document_dreaming as _prepare_document_dreaming,
 )
 from .memory_api_impl.assembly import create_video_resources
+from .memory_api_impl.continuity_ops import bind_continuity_connector
 from .memory_api_impl.personal_memory import (
     PERSONAL_OPERATOR_VIEW,
     PERSONAL_PROJECT_SPACE,
@@ -265,6 +266,7 @@ __all__ = [
     "shared_project_scope",
     "PERSONAL_OPERATOR_VIEW",
     "PERSONAL_PROJECT_SPACE",
+    "bind_continuity_connector",
     "open_config_overlay",
     "open_document_overlay",
     "open_file_overlay",

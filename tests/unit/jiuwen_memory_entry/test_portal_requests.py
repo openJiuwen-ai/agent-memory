@@ -7,9 +7,11 @@ import pytest
 from jiuwen_memory.api import (
     PERSONAL_PROJECT_SPACE,
     Credentials,
+    PermissionDeniedError,
     RateLimitedError,
     Scope,
     Surface,
+    ValidationError,
     build_dev_authenticator,
     new_request_context,
 )
@@ -86,6 +88,120 @@ def test_installed_agent_search_uses_the_same_project_as_imports_and_new_writes(
     arguments = api.search.call_args.kwargs
     assert arguments["security"].attributes[PERSONAL_PROJECT_SPACE] == scope.space
     assert arguments["context"].extensions["personal"]["space"] == scope.space
+
+
+def _root_security(user="alice"):
+    auth = build_dev_authenticator(identities={
+        "owner": {"actor": {"org": "local", "user": user}, "role": "root"},
+    })
+    return new_request_context(
+        auth.authenticate(Credentials(api_key="owner")),
+        surface=Surface.HTTP,
+        peer="127.0.0.1",
+    )
+
+
+def test_agent_task_search_uses_fixed_task_space():
+    api = Mock()
+    api.search.return_value = {"items": []}
+    task_scope = Scope(org="local", space="tasks")
+
+    invoke_agent_mcp(
+        api,
+        "search",
+        {"task_id": "task-1", "query": "next", "top_k": 3, "duty": ["execution"]},
+        _root_security(),
+        source_app="codex",
+        task_scope=task_scope,
+        install_id="codex-0123456789abcdef",
+    )
+
+    arguments = api.search.call_args.kwargs
+    assert arguments["task_id"] == "task-1"
+    assert arguments["query"] == "next"
+    assert arguments["top_k"] == 3
+    assert arguments["duty"] == ["execution"]
+    assert arguments["context"].scope == task_scope
+    api.continuity_task.assert_not_called()
+
+
+def test_agent_task_requires_fixed_task_space():
+    api = Mock()
+
+    with pytest.raises(PermissionDeniedError):
+        invoke_agent_mcp(
+            api,
+            "continuity_task",
+            {"request": {"operation": "get", "task_id": "task-1"}},
+            _root_security(),
+            source_app="codex",
+            task_scope=None,
+            install_id="codex-0123456789abcdef",
+        )
+    api.continuity_task.assert_not_called()
+
+
+def test_agent_task_rejects_foreign_connector_before_service_call():
+    api = Mock()
+
+    with pytest.raises(ValidationError):
+        invoke_agent_mcp(
+            api,
+            "continuity_task",
+            {"request": {
+                "operation": "bind",
+                "request_id": "bind-1",
+                "task_id": "task-1",
+                "connector_id": "codex-fedcba9876543210",
+                "context_id": "context-1",
+                "expected_revision": 0,
+            }},
+            _root_security(),
+            source_app="codex",
+            task_scope=Scope(org="local", space="tasks"),
+            install_id="codex-0123456789abcdef",
+        )
+    api.continuity_task.assert_not_called()
+
+
+def test_agent_task_add_rejects_binding_owned_by_another_install():
+    api = Mock()
+    api.continuity_task.return_value = {"bindings": [
+        {"binding_id": "binding-1", "connector_id": "dsh-fedcba9876543210", "active": True},
+    ]}
+
+    with pytest.raises(PermissionDeniedError):
+        invoke_agent_mcp(
+            api,
+            "add",
+            {"content": "progress", "continuity": {
+                "task_id": "task-1", "binding_id": "binding-1", "event_id": "event-1",
+            }},
+            _root_security(),
+            source_app="codex",
+            task_scope=Scope(org="local", space="tasks"),
+            install_id="codex-0123456789abcdef",
+        )
+    api.add.assert_not_called()
+
+
+def test_agent_task_payload_rejects_caller_scope():
+    api = Mock()
+
+    with pytest.raises(ValidationError):
+        invoke_agent_mcp(
+            api,
+            "continuity_task",
+            {
+                "scope": {"org": "local", "space": "attacker"},
+                "request": {"operation": "get", "task_id": "task-1"},
+            },
+            _root_security(),
+            source_app="codex",
+            task_scope=Scope(org="local", space="tasks"),
+            install_id="codex-0123456789abcdef",
+        )
+    api.continuity_task.assert_not_called()
 
 
 def test_unbound_portal_opens_its_own_two_dimensional_memory():
