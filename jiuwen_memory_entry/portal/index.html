@@ -781,7 +781,7 @@ ul.portrait-object-list li::before {
           </div>
         </div>
       </div>
-      <div id="batch-bar" class="batch-bar" role="region" aria-label="所选记忆操作" hidden data-i18n-label="selectedMemoryActions"><strong id="batch-count"></strong><button id="copy-selected" type="button" data-i18n="copySelected">复制所选</button><button id="export-selected" type="button" data-i18n="exportMarkdown">导出 Markdown</button><button id="export-json" type="button" data-i18n="exportJson">导出 JSON</button><button id="forget-selected" type="button" class="danger" data-i18n="forgetSelected">遗忘所选</button><button id="clear-selection" type="button" class="quiet" data-i18n="clearSelection">取消选择</button></div>
+      <div id="batch-bar" class="batch-bar" role="region" aria-label="所选记忆操作" hidden data-i18n-label="selectedMemoryActions"><strong id="batch-count"></strong><button id="copy-selected" type="button" data-i18n="copySelected">复制所选</button><button id="export-selected" type="button" data-i18n="exportMarkdown">导出 Markdown</button><button id="export-with-source" type="button" data-i18n="exportWithSource">导出带来源的 Markdown</button><button id="export-json" type="button" data-i18n="exportJson">导出 JSON</button><button id="forget-selected" type="button" class="danger" data-i18n="forgetSelected">遗忘所选</button><button id="clear-selection" type="button" class="quiet" data-i18n="clearSelection">取消选择</button></div>
       <div id="memory-list" class="memory-list" aria-label="记忆列表" data-i18n-label="memoryList"></div>
       <div id="memory-pager" class="pager" hidden>
         <div class="row page-size-group"><label for="page-size" style="margin:0" data-i18n="perPage">每页</label><select id="page-size"><option value="20" data-i18n="pageSize20">20 条</option><option value="50" data-i18n="pageSize50">50 条</option><option value="100" data-i18n="pageSize100">100 条</option></select></div>
@@ -1318,6 +1318,8 @@ const messages = {
   selectedMemoryActions: ["所选记忆操作", "Actions for selected memories"],
   copySelected: ["复制所选", "Copy Selected"],
   exportMarkdown: ["导出 Markdown", "Export Markdown"],
+  sourceApp: ["来源应用", "Source App"],
+  exportWithSource: ["导出带来源的 Markdown", "Export Markdown with Sources"],
   exportJson: ["导出 JSON", "Export JSON"],
   forgetSelected: ["遗忘所选", "Forget Selected"],
   clearSelection: ["取消选择", "Clear Selection"],
@@ -2109,7 +2111,7 @@ function updateSelection(){
   const count=checked.size;$('batch-bar').hidden=!count;setText($('batch-count'),msg('selectedCount',count));
   $('select-page').checked=!!rows.memories.length&&rows.memories.every(item=>checked.has(item.ref));
   $('select-page').indeterminate=count>0&&!$('select-page').checked;
-  for(const id of ['copy-selected','export-selected','export-json','forget-selected','clear-selection','select-page'])$(id).disabled=batchBusy||memoryLoading;
+  for(const id of ['copy-selected','export-selected','export-with-source','export-json','forget-selected','clear-selection','select-page'])$(id).disabled=batchBusy||memoryLoading;
   $('select-page').disabled ||= !rows.memories.length;
   $('forget-selected').disabled=batchBusy||memoryLoading||!rows.memories.filter(item=>checked.has(item.ref)).every(item=>item.lifecycle==='active'&&!item.experience);
 }
@@ -3848,18 +3850,45 @@ $('forget-selected').onclick=()=>{
   setText($('forget-title'),msg('forgetSelectedQuestion',count));
   setText($('forget-content'),joinText([msg('forgetBatchDetails',count),'',...items.map(titleOf)],'\n'));
 };
+function markdownWithSource(item) {
+  const status = lifecycleLabels.get(item.lifecycle) || msg('statusUnknown');
+  // Keep an application label on one line and outside Markdown link or HTML syntax.
+  const source = typeof item.source === 'string' ? item.source.trim().replace(/\s+/g, ' ') : '';
+  const app = source ? source.replace(/[\\`*_{}\[\]()<>|&~!]/g, '\\$&') : msg('sourceUnknown');
+  const when = msg(item.boundExperience ? 'experienceUpdated' : 'recordedAt');
+  const header = joinText([
+    '**', status, '** · ', msg('memoryMetadata', msg('sourceApp'), app), ' · ',
+    msg('memoryMetadata', when, timeLabel(item.created_at)),
+  ]);
+  return `> ${textOf(header)}\n\n${item.content || ''}`;
+}
 async function exportSelected(format){
   if(batchBusy)return;const items=rows.memories.filter(item=>checked.has(item.ref));if(!items.length)return;
   setBatchBusy(true);
   try{const fresh=[];for(const item of items)fresh.push(await fetchRecord(item.ref));
-    const text=format==='json'?JSON.stringify(fresh.map(({ref,...item})=>item),null,2):fresh.map(item=>item.content||'').join('\n\n---\n\n');
+    const text = format === 'json'
+      ? JSON.stringify(fresh.map(({ref, ...item}) => item), null, 2)
+      : fresh.map(format === 'with-source' ? markdownWithSource : item => item.content || '').join('\n\n---\n\n');
     const count=msg('memoryCount',fresh.length);
     if(format==='copy'){await navigator.clipboard.writeText(text);notice(msg('memoriesCopied',count));}
-    else{const url=URL.createObjectURL(new Blob([text],{type:format==='json'?'application/json;charset=utf-8':'text/markdown;charset=utf-8'}));const link=node('a');link.href=url;link.download='memories-'+new Date().toISOString().slice(0,10)+(format==='json'?'.json':'.md');document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);notice(msg('memoriesExported',count));}
+    else {
+      const type = format === 'json' ? 'application/json' : 'text/markdown';
+      const suffix = format === 'with-source' ? '-with-source.md' : format === 'json' ? '.json' : '.md';
+      const url = URL.createObjectURL(new Blob([text], {type:type + ';charset=utf-8'}));
+      const link = node('a');
+      link.href = url;
+      link.download = 'memories-' + new Date().toISOString().slice(0, 10) + suffix;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notice(msg('memoriesExported', count));
+    }
   }catch(e){notice(msg('copyExportError',errorText(e)),true);}
   finally{setBatchBusy(false);}
 }
 $('copy-selected').onclick=()=>exportSelected('copy');$('export-selected').onclick=()=>exportSelected('markdown');$('export-json').onclick=()=>exportSelected('json');
+$('export-with-source').onclick = () => exportSelected('with-source');
 const overviewFormats = Object.fromEntries(['zh-CN', 'en'].map(locale => [
   locale, {
     share: new Intl.NumberFormat(locale, {style:'percent', maximumFractionDigits:1}),
