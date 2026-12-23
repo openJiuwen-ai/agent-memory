@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from time import perf_counter
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from jiuwen_memory.common.errors import (
@@ -30,6 +31,7 @@ from jiuwen_memory.common.type_def import (
 )
 from jiuwen_memory.common.type_def.memory_filter import collective_destination_of
 from jiuwen_memory.common.type_def.scope import ScopedUnitKey, scoped_unit_key
+from jiuwen_memory.control.application.personal_trace import PersonalTrace, PersonalTraceBuilder
 from jiuwen_memory.control.types import MemoryListResult
 from jiuwen_memory.retrieval.types import RetrievalResult, RetrievedItem
 
@@ -71,6 +73,11 @@ class PersonalPage:
 class PersonalSearchResult:
     items: list[LocatedHit]
     scores_comparable: bool
+
+
+@dataclass(frozen=True)
+class TracedPersonalSearchResult(PersonalSearchResult):
+    retrieval_trace: PersonalTrace
 
 
 def _project(unit: MemoryUnit) -> str:
@@ -298,17 +305,21 @@ def search_personal(
     authorize_hit: Callable[[Scope, str], MemoryUnit],
     *,
     top_k: int,
+    trace: PersonalTraceBuilder | None = None,
 ) -> list[LocatedHit]:
     """逐范围检索、复核真源权限，再按范围轮转取最多 ``top_k`` 条。"""
     if type(top_k) is not int or not 1 <= top_k <= 100:
         raise ValidationError("invalid personal search top_k")
     unique = {scope_key(scope): scope for scope in scopes}
-    ranked: list[list[LocatedHit]] = []
+    ranked: list[tuple[int, list[LocatedHit]]] = []
     for key in sorted(unique):
         scope = unique[key]
         result = search_scope(scope, top_k)
         if result.errors:
             raise BackendError("personal search had a partial retrieval failure")
+        if not result.items:
+            continue
+        started = perf_counter() if trace else 0.0
         bucket: list[LocatedHit] = []
         for item in result.items:
             if (
@@ -333,19 +344,26 @@ def search_personal(
             bucket.append(LocatedHit(scope, fresh))
         # 分数只用于同一范围内部的排序。
         bucket.sort(key=lambda hit: (-hit.item.score, hit.item.unit_id))
-        ranked.append(bucket)
+        if trace:
+            trace.checked(len(bucket), started)
+        ranked.append((trace.group if trace else 0, bucket))
+    started = perf_counter() if trace else 0.0
     merged: list[LocatedHit] = []
     rank = 0
     while len(merged) < top_k:
         progressed = False
-        for bucket in ranked:
+        for group, bucket in ranked:
             if rank >= len(bucket):
                 continue
             merged.append(bucket[rank])
+            if trace:
+                trace.selection.append({"group": group, "rank": rank + 1})
             progressed = True
             if len(merged) >= top_k:
                 break
         if not progressed:
             break
         rank += 1
+    if trace:
+        trace.merged(started, limited=sum(len(items) for _, items in ranked) > top_k)
     return merged

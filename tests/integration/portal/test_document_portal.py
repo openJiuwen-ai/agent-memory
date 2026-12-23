@@ -1589,7 +1589,16 @@ def test_personal_search_keeps_exact_session_and_source_before_top_k(tmp_path):
 
         def search(top_k, source=None):
             context = Context(extensions={"personal": {"source": source}})
-            return runtime.api.search("ocean", context, security=security, top_k=top_k).items
+            ordinary = runtime.api.search("ocean", context, security=security, top_k=top_k)
+            traced = runtime.api.search(
+                "ocean", context, security=security, top_k=top_k, with_trajectory=True,
+            )
+            assert traced.items == ordinary.items
+            selection = traced.retrieval_trace.selection
+            assert [row["group"] for row in selection] == [
+                scopes.index(hit.scope) + 1 for hit in ordinary.items
+            ]
+            return traced.items
 
         hits = search(10)
         assert len(hits) == len(expected)
@@ -1597,6 +1606,7 @@ def test_personal_search_keeps_exact_session_and_source_before_top_k(tmp_path):
         assert all(hit.scope == expected[hit.item.unit_id][0] for hit in hits)
         assert {hit.scope.session for hit in hits} == {"a", "b"}
         for source in ("source-one", "source-two"):
+            assert len(search(1, source)) == 1
             hits = search(2, source)
             assert len(hits) == 2
             assert all(expected[hit.item.unit_id][1] == source for hit in hits)
@@ -1667,7 +1677,14 @@ def test_personal_search_with_distractors_beyond_recall_window(tmp_path, vector)
 
         def search(top_k, source=None):
             context = Context(extensions={"personal": {"source": source}})
-            return runtime.api.search("ocean", context, security=security, top_k=top_k).items
+            ordinary = runtime.api.search("ocean", context, security=security, top_k=top_k)
+            traced = runtime.api.search(
+                "ocean", context, security=security, top_k=top_k, with_trajectory=True,
+            )
+            assert traced.items == ordinary.items
+            if source is not None:
+                assert traced.retrieval_trace.selection == [{"group": 1, "rank": 1}]
+            return traced.items
 
         assert {hit.scope.session for hit in search(2)} == {"a", "b"}
         # Also protect a source within one session, where scope-only filtering is insufficient.
