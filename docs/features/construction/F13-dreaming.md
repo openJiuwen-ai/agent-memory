@@ -252,11 +252,17 @@ FanOutCandidate(child, require_empty, require_nonempty)  # ④ 枚举源：scope
    `state + generation + job_id` 并自停，重启恢复只收口、不复活。Scheduler
    的阻塞调用不得发生在协调器状态锁内；生命周期操作由独立串行锁保序，
    tick 清理只拿短状态锁，避免 cancel 与授权失败清理互等。
-3. **leader 锁**（双路径）：支持周期任务的长命实例启动时即使注册表为空也参与竞选，
-   register 前复核领导权。注入 `LockProvider`（生产推荐，Redis）
-   或使用 KV owner+TTL 兜底，两路都按 lease/3 自动续租；每个 tick 执行前再次
+3. **leader 锁**：支持周期任务的长命实例启动时即使注册表为空也参与竞选，
+   register 前复核领导权。优先使用显式注入的 `LockProvider`。无显式锁时，固定路径
+   SQLite 注册表复用 `claim_single_writer("dreaming")`，和接续任务使用不同的命名空间。
+   正常关闭由持有者释放，进程被强杀时由操作系统释放，无需续租或删除锁文件。
+   **升级或回滚时先停原进程**。接管前若发现旧版 `dreaming_instance_lock` 租约仍
+   有效，新版告警并按租约竞争处理。租约释放或过期后只取文件锁，不改写旧记录。
+   旧版不能识别文件锁，因此不同锁协议的进程不能并行使用同一个 SQLite 注册表。
+   其他不支持固定单写声明的 KV 继续使用 owner+TTL 兜底。
+   LockProvider 和 KV 租约都按 lease/3 自动续租。每个 tick 执行前再次
    复核。续租失败回调取消本实例全部 driver；tick 复核失锁时父任务以
-   `stopped_reason=leadership_lost` 失败停摆。两条路径都停止后续执行步骤，
+   `stopped_reason=leadership_lost` 失败停摆。失锁时停止后续执行步骤，
    已进入的同步 Evolver 调用不强制中断。
    `assembly` 在存在 `lock.dreaming` 时把该独立具名实例注入注册表；local/online
    Docker profile 已与 Redis KV 同地址显式装配 Redis lock，不静默使用进程锁。
@@ -266,8 +272,11 @@ FanOutCandidate(child, require_empty, require_nonempty)  # ④ 枚举源：scope
    当前实例仍是 leader，非 leader 只报错，不删
    共享注册表。恢复幂等缓存只在当前 leader 任期内有效；失锁或主动
    放锁后清空，下次获锁必须重扫。恢复逐条在 submit 后和 registry.save 后
-   复验租约，中途失锁取消本地驱动并立即中止，不继续处理后续记录。
-4. **恢复与错误隔离**：单实例模式下，锁被其他实例持有时抛 `RuntimeError`。
+   复验持锁状态，中途失锁取消本地驱动并立即中止，不继续处理后续记录。
+4. **恢复与错误隔离**：单实例启动遇到文件锁冲突时立即拒绝，禁止退回 KV 抢占。
+   租约可能由已退出的实例遗留，启动进程每秒重试获取一次，按单调时钟等待一个租期
+   加 5 秒（默认 35 秒）。在此期间不重复提交任务，停止请求可中断等待。
+   租约竞争超时报告 `RuntimeError`，后端故障直接上报。日常注册与注销不做启动重试。
    默认 in_process 且空表仍可 no-op；周期调度器即使空表也持 leader 锁。持锁后
    重新扫描注册表，逐条复验注册身份和任务配置。主备模式下，启动恢复遇到后端故障
    会报错，运行期间的竞选或恢复故障记录错误并重试。
@@ -395,6 +404,7 @@ skill=false 仅整理，以及普通文档列举不混入经验 KV。
 | 注册时一次性鉴权、之后永续 | 权限回收对长命定时任务失效——恰是最需复验的场景 |
 | fan-out 整体鉴权（父 scope 一次过） | 子桶可能跨 space，父 scope 授权不代表子桶授权——逐桶是唯一正确粒度 |
 | Scheduler 识别 (scope, mode) 业务键 | 业务知识下沉调度器，各实现漂移；通用键在 Job 契约声明一次 |
+| 重启时直接删除租约，或在未获锁时跳过恢复 | 仍在运行的实例可能继续整理。直接删锁会造成重复执行，跳过恢复可能遗漏定时任务 |
 | InProcessScheduler 加周期支持 / 注册静默降级一次性跑 | 同步实现起线程伪装异步掩盖装配错误；fail fast 优于静默降级 |
 | 分布式调度器 / 无锁多实例 | 主备实例复用本地调度器，由共享租约协调任务接管 |
 | control 层 EvolveGuard 端口 + 闭包（初版落地形态） | 破坏 PEP 边界（S03：鉴权在 API 层，control 不持有 identity）；control 开第二鉴权口，判定漂移只是时间问题 |
@@ -411,8 +421,8 @@ skill=false 仅整理，以及普通文档列举不混入经验 KV。
 - dreaming / Scheduler / API 接入 / MCP 定向回归全绿；相关 Python
   文件 `ruff check` 0 error。
 - `tests/unit/api/test_dreaming_coordinator.py`：注册 / 幂等注销 / tick
-  复验拒绝停摆（FAILED 非 SUCCEEDED）/ fan-out 逐桶裁决 / 单实例锁冲突
-  fail fast / 损坏与无主 entry 容错 / 空表 no-op / 写序回滚（save 失败 →
+  复验拒绝停摆（FAILED 非 SUCCEEDED）/ fan-out 逐桶裁决 / 文件锁互斥与强杀后接管 /
+  租约重试、超时与取消 / 损坏与无主 entry 容错 / 空表 no-op / 写序回滚（save 失败 →
   cancel + 异常上抛，register 与 restore 两路径）/ 注册 save 期间失锁串行化 /
   leader 任期切换后恢复缓存失效 / restore 换绑期间失锁中止 /
   三态分发真实装配。
@@ -447,10 +457,11 @@ skill=false 仅整理，以及普通文档列举不混入经验 KV。
   同提交更新方能暴露。
 - **`restore_dreaming` 经 getattr 探测**：公共化需先定义"谁能触发恢复"
   的授权语义，暂缓。
-- **KV 锁不具备后端 CAS**：写后 owner 复核 + 每 tick 检查可检测所有权变化，
+- **KV 租约兜底不要求后端支持 CAS**：写后 owner 复核 + 每 tick 检查可检测所有权变化，
   检测失锁后通过取消信号停止后续执行步骤；严格跨进程原子竞选仍须注入 Redis LockProvider；KV 路径只作
   本地/单实例兜底。
-- **锁竞争**：单实例模式遇到持锁者时启动失败。启用主备后，备实例定期竞选并在获锁后恢复调度。
+- **部署边界**：本机文件锁要求实例使用同一固定路径。切换锁机制前应停掉旧实例，
+  不支持使用不同锁机制的实例并发操作同一注册表。多机主备使用共享分布式锁。
 
 ## 2026-09-22：内部提交与取消传播修复
 

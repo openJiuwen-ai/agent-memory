@@ -1073,11 +1073,14 @@ class HttpServer(Server):
         try:
             # 同步宿主无事件循环：起 daemon 线程自持 loop 跑看门狗
             self._check_binding(host)
+            stop_requested = _cli_stop.get()
+            self.startup_stop_requested = stop_requested
             self.start()
+            if stop_requested is not None and stop_requested():
+                return
             httpd = self._open_listener(host, port)
-            stop_requested = (
-                _cli_stop.get() if isinstance(httpd, _BoundedThreadingHTTPServer) else None
-            )
+            if not isinstance(httpd, _BoundedThreadingHTTPServer):
+                stop_requested = None
             # Standalone CLI joins admitted requests before closing shared kernel resources.
             httpd.daemon_threads = stop_requested is None
             if self._http_agent_owner is not None:

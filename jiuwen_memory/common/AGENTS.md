@@ -299,6 +299,7 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
    （`SCOPE_DIMS` / `scope_segments`）与后端异常归一（`wrap_backend`）也只此一份，
    `storage/_support.py` 是再导出而非第二实现。
 11. LockProvider 的契约是异步的。后端以 `is_distributed` 声明跨实例互斥能力，
+    只读属性 `default_lease_ms` 返回获取锁时未显式覆盖的租期，供调用方计算等待预算。
     Redis 锁连接池按事件循环共享，释放与续期脚本对象按池惰性缓存。
     未显式保留的连接池由最后一个借用者关闭。
     常驻循环的所有者在该循环上调用 `open_connection()` 保留连接池，并在停机时调用

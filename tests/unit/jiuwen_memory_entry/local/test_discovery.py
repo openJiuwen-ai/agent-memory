@@ -220,7 +220,8 @@ def test_local_service_starts_when_recording_its_port_fails(tmp_path, monkeypatc
     assert service.preferred_port == 54321
 
 
-def test_failed_start_leaves_a_diagnosable_service_log(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exit_code", [0, 1, 3])
+def test_failed_start_leaves_a_diagnosable_service_log(tmp_path, monkeypatch, exit_code):
     """A start failure must keep the service's stderr instead of discarding it."""
     from jiuwen_memory_entry.local import discovery as discovery_module
 
@@ -229,15 +230,15 @@ def test_failed_start_leaves_a_diagnosable_service_log(tmp_path, monkeypatch):
     home.service_config.write_text("memory_api: {}\n", encoding="utf-8")
 
     class _Dead:
-        returncode = 1
+        returncode = exit_code
 
         @staticmethod
         def poll():
-            return 1
+            return exit_code
 
     def fake_spawn(home_arg, command_arg, kwargs, detached, allow_systemd_arg):
         os.write(kwargs["stderr"], b"Traceback: service failed to assemble\n")
-        return _Dead(), detached
+        return _Dead(), detached, None
 
     monkeypatch.setattr(discovery_module, "_spawn", fake_spawn)
     with pytest.raises(discovery_module.ServiceUnavailable) as error:
@@ -248,6 +249,70 @@ def test_failed_start_leaves_a_diagnosable_service_log(tmp_path, monkeypatch):
     if os.name != "nt":
         assert log.stat().st_mode & 0o777 == 0o600
     assert str(log) in str(error.value)
+    assert log.read_text(encoding="utf-8").count("service failed to assemble") == 1
+
+
+def test_successful_systemd_handoff_waits_for_same_service(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local import discovery as discovery_module
+
+    home = _home(tmp_path)
+    launched = []
+    process = SimpleNamespace(poll=lambda: 0, returncode=0)
+    expected = _discovery(home=str(home.root))
+
+    def launch(*args, **kwargs):
+        launched.append(process)
+        return process, "systemd", "memory.service"
+
+    probes = iter([None, None, None, expected])
+    monkeypatch.setattr(discovery_module, "live_discovery", lambda _: next(probes))
+    monkeypatch.setattr(discovery_module, "_launch", launch)
+    assert discovery_module.ensure_service(home) == expected
+    assert launched == [process]
+
+
+@pytest.mark.parametrize("state", [b"failed", b"inactive", b"active", b""])
+def test_systemd_start_failure_reports_log_without_relaunch(tmp_path, monkeypatch, state):
+    from jiuwen_memory_entry.local import discovery as discovery_module
+
+    home = _home(tmp_path)
+    log = discovery_module.service_log_path(home)
+    launches = []
+    probes = []
+    elapsed = []
+
+    def launch(command, **kwargs):
+        launches.append(command)
+        return SimpleNamespace(poll=lambda: 0, returncode=0)
+
+    def status(command, **kwargs):
+        probes.append(command)
+        return SimpleNamespace(stdout=state + b"\n")
+
+    clock = SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append)
+    monkeypatch.setattr(discovery_module, "time", clock)
+    monkeypatch.setattr(discovery_module, "_windows", lambda: False)
+    linux = SimpleNamespace(platform="linux", executable="python")
+    monkeypatch.setattr(discovery_module, "sys", linux)
+    monkeypatch.setattr(discovery_module.shutil, "which", lambda name: name)
+    monkeypatch.setattr(discovery_module.subprocess, "Popen", launch)
+    monkeypatch.setattr(discovery_module.subprocess, "run", status)
+    with pytest.raises(discovery_module.ServiceUnavailable) as error:
+        discovery_module.ensure_service(home, timeout=2)
+
+    assert str(log) in str(error.value)
+    assert len(launches) == 1
+    launcher = launches[0]
+    assert f"--property=StandardError=append:{log}" in launcher
+    unit = launcher[launcher.index("--unit") + 1]
+    assert probes[0] == ["systemctl", "--user", "is-active", unit]
+    if state in (b"failed", b"inactive"):
+        assert not elapsed, "a stopped unit should not consume the readiness timeout"
+        assert unit in str(error.value)
+    else:
+        assert sum(elapsed) >= 2, "a running unit or unavailable user bus needs a readiness wait"
+        assert len(probes) == 2
+        assert "did not become ready" in str(error.value)
 
 
 def test_launch_anchors_relative_home_without_changing_caller_cwd(tmp_path, monkeypatch):
@@ -262,7 +327,7 @@ def test_launch_anchors_relative_home_without_changing_caller_cwd(tmp_path, monk
 
     def spawn(_home, command, _kwargs, detached, _allow_systemd):
         commands.append(command)
-        return None, detached
+        return None, detached, None
 
     monkeypatch.setattr(discovery, "_spawn", spawn)
     ready = _discovery(home=str(home.root))
@@ -315,10 +380,11 @@ def test_windows_service_stays_detached_when_breakaway_is_denied(
         discovery_module.subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x100, raising=False
     )
 
-    process, state = _spawn(
+    process, state, unit = _spawn(
         home, ["pythonw.exe", "-m", "service"], {"env": {}}, "session", True
     )
 
     assert isinstance(process, _Process)
     assert state == "degraded"
+    assert unit is None
     assert seen == [0x108, 0x8]
