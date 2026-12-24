@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from markdown_it import MarkdownIt
 
+from jiuwen_memory_entry.http_server.human_view import _PASSKEY_JS
+
 ROOT = Path(__file__).resolve().parents[3]
 PAGE = ROOT / "jiuwen_memory_entry" / "portal" / "index.html"
 SCRIPT = Path(__file__).with_name("portal_frontend_test.cjs")
@@ -82,5 +84,22 @@ def test_video_tag_save_uses_one_batch_and_retries_only_unfinished_records():
     result = subprocess.run(
         [node, str(SCRIPT.with_name("video_tags_test.cjs")), str(PAGE.with_name("video.js"))],
         capture_output=True, check=False, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.unit
+def test_shared_passkey_script_encodes_enrollment_and_assertion() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required for the Passkey frontend regression")
+
+    result = subprocess.run(
+        [node, str(SCRIPT.with_name("human_view_frontend_test.cjs"))],
+        input=_PASSKEY_JS,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr

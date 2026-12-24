@@ -3,26 +3,45 @@
 import http.client
 import json
 import threading
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from http.cookiejar import CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 import pytest
 
 from jiuwen_memory_entry.core.profiles import load_config
 from jiuwen_memory_entry.http_server.__main__ import HttpServer
+from jiuwen_memory_entry.portal.sessions import BROWSER_HEADER, SESSION_HEADER
+from tests.integration.portal.test_document_portal import document_config
 from tests.integration.security.test_memory_privacy import INVITE, SCOPE, TEXT, config, security
 from tests.support.virtual_passkey import VirtualPasskey
 
 pytestmark = pytest.mark.integration
+BOB = replace(SCOPE, user="bob")
 
 
 @pytest.fixture
-def http_view(tmp_path):
+def document_mode():
+    return False
+
+
+@pytest.fixture
+def http_view(tmp_path, document_mode):
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
     httpd.daemon_threads = True
     port = httpd.server_address[1]
     origin = f"http://localhost:{port}"
     settings = config(tmp_path, human=True, origin=origin)
+    if document_mode:
+        document = document_config(tmp_path / "documents")
+        for key in (
+            "privacy", "privacy_store", "cryptography", "key_provider", "human_authenticator",
+        ):
+            document[key] = settings[key]
+        document["globals"]["privacy_enabled"] = True
+        settings = document
     settings["security"] = {
         "default": {
             "target": "standard",
@@ -32,6 +51,7 @@ def http_view(tmp_path):
                     "params": {
                         "identities": {
                             "test-machine": {"actor": asdict(SCOPE), "role": "user"},
+                            "test-bob": {"actor": asdict(BOB), "role": "user"},
                         }
                     },
                 },
@@ -41,10 +61,10 @@ def http_view(tmp_path):
     }
     server = HttpServer.build(load_config([{"memory_api": settings}]))
     httpd.RequestHandlerClass = server.handler_cls()
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, args=(0.05,), daemon=True)
     thread.start()
 
-    def request(path, payload=None, *, headers=None, method=None):
+    def send_request(path, payload=None, *, headers=None, method=None):
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
             merged = {"Host": f"localhost:{port}", **(headers or {})}
@@ -59,11 +79,159 @@ def http_view(tmp_path):
         finally:
             connection.close()
 
-    yield server, request, origin
+    yield server, send_request, origin
     httpd.shutdown()
     httpd.server_close()
     thread.join(5)
     server.close()
+
+
+def _portal_headers(request, *, credential="test-machine"):
+    status, _, body = request(
+        "/portal/api/launch", {}, headers={"Authorization": f"Bearer {credential}"}
+    )
+    assert status == 200
+    url = urlsplit(json.loads(body)["portal_url"])
+    token = parse_qs(url.fragment)["access"][0]
+    status, headers, _ = request("/portal/api/bootstrap", {"token": token, "embedded": False})
+    assert status == 200
+    return {"Cookie": headers["Set-Cookie"].split(";", 1)[0], BROWSER_HEADER: "1"}
+
+
+@pytest.mark.parametrize("binding", ["task", "experience", "embedded"])
+def test_page_bound_portal_never_reuses_another_tabs_privacy_cookie(
+    http_view, binding, monkeypatch,
+):
+    server, request, _ = http_view
+    prior_session = _portal_headers(request)
+    if binding == "task":
+        monkeypatch.setattr(server, "_portal_task_space", "task-space")
+    payload = {"experience_space": "experience-space"} if binding == "experience" else {}
+    status, _, body = request(
+        "/portal/api/launch", payload, headers={"Authorization": "Bearer test-machine"}
+    )
+    assert status == 200
+    token = parse_qs(urlsplit(json.loads(body)["portal_url"]).fragment)["access"][0]
+    status, headers, body = request(
+        "/portal/api/bootstrap", {"token": token, "embedded": binding == "embedded"},
+    )
+    assert status == 200 and "Set-Cookie" not in headers
+    session = json.loads(body)["session_token"]
+    assert request("/security/privacy/begin", {"invite": INVITE}, headers={
+        **prior_session, SESSION_HEADER: session,
+    })[0] == 403
+    assert request("/security/privacy/begin", {"invite": INVITE}, headers=prior_session)[0] == 200
+
+
+@pytest.mark.parametrize("document_mode", [False, True], ids=["standard", "document"])
+def test_portal_passkey_uses_same_authenticated_session_and_preserves_masked_record(
+    http_view, document_mode, tmp_path,
+):
+    server, request, origin = http_view
+    unit = server.api.add(TEXT, SCOPE, security=security())[0]
+    target = {"scope": asdict(unit.scope), "unit_id": unit.id}
+    if document_mode:
+        path = tmp_path / "documents" / unit.system_metadata["md_filename"]
+        masked_file = path.read_text(encoding="utf-8")
+        assert "JW-PRIVATE" in masked_file and "private-demo-value" not in masked_file
+    status, _, page = request("/portal/?lang=en")
+    assert status == 200 and b'data-privacy="on"' in page
+    status, _, script = request("/security/privacy/passkey.js")
+    assert status == 200 and b"export async function verifyPasskey" in script
+
+    alice = _portal_headers(request)
+    status, _, body = request("/v1/get", target, headers=alice)
+    assert status == 200
+    detail = json.loads(body)
+    assert detail["lifecycle"] == "active"
+    assert "[JW-PRIVATE:" in detail["segments"][0]["content"]
+    assert detail["system_metadata"]["privacy_revision"] == unit.system_metadata["privacy_revision"]
+    target["revision"] = detail["system_metadata"]["privacy_revision"]
+    alice_other_session = _portal_headers(request)
+    bob = _portal_headers(request, credential="test-bob")
+    assert request("/security/privacy/begin", {"invite": INVITE}, headers=bob)[0] == 403
+    assert request("/security/privacy/begin", target, headers={BROWSER_HEADER: "1"})[0] == 403
+    assert request("/security/privacy/begin", target, headers={
+        **alice, SESSION_HEADER: "embedded",
+    })[0] == 403
+
+    key = VirtualPasskey(origin=origin)
+    status, _, body = request("/security/privacy/begin", {"invite": INVITE}, headers=alice)
+    assert status == 200
+    start = json.loads(body)
+    assert start["operation"] == "enroll"
+    status, _, body = request("/security/privacy/finish", {
+        "challenge_id": start["challenge_id"], "credential": key.response(start, enroll=True),
+    }, headers=alice)
+    assert status == 200 and json.loads(body) == {"enrolled": True}
+
+    status, _, body = request("/security/privacy/begin", target, headers=alice)
+    assert status == 200
+    start = json.loads(body)
+    assert start["operation"] == "view"
+    status, _, body = request("/security/privacy/finish", {
+        **start["target"], "challenge_id": start["challenge_id"],
+        "credential": key.response(start, counter=1),
+    }, headers=alice_other_session)
+    assert status == 403 and TEXT.encode() not in body
+
+    status, _, body = request("/security/privacy/begin", target, headers=alice)
+    assert status == 200
+    start = json.loads(body)
+    status, headers, body = request("/security/privacy/finish", {
+        **start["target"], "challenge_id": start["challenge_id"],
+        "credential": key.response(start, counter=2),
+    }, headers=alice)
+    assert status == 200 and json.loads(body)["content"] == TEXT
+    assert headers["Cache-Control"] == "no-store"
+    status, _, body = request("/v1/get", {
+        "scope": asdict(SCOPE), "unit_id": unit.id,
+    }, headers=alice)
+    assert status == 200 and b"JW-PRIVATE" in body and b"private-demo-value" not in body
+    if document_mode:
+        assert path.read_text(encoding="utf-8") == masked_file
+
+
+def test_portal_privacy_receives_path_scoped_cookies_without_manual_headers(http_view):
+    server, _, origin = http_view
+    unit = server.api.add(TEXT, SCOPE, security=security())[0]
+    jar = CookieJar()
+    browser = build_opener(HTTPCookieProcessor(jar))
+
+    def post(path, payload, *, launch=False):
+        headers = {"Content-Type": "application/json", "Origin": origin}
+        if launch:
+            headers["Authorization"] = "Bearer test-machine"
+        else:
+            headers[BROWSER_HEADER] = "1"
+        req = Request(origin + path, json.dumps(payload).encode(), headers)
+        with browser.open(req, timeout=5) as response:
+            return json.loads(response.read())
+
+    launch = post("/portal/api/launch", {}, launch=True)
+    token = parse_qs(urlsplit(launch["portal_url"]).fragment)["access"][0]
+    post("/portal/api/bootstrap", {"token": token, "embedded": False})
+    assert {cookie.path for cookie in jar} == {"/v1/", "/security/privacy"}
+    assert len({cookie.value for cookie in jar}) == 1
+    assert all(cookie.has_nonstandard_attr("HttpOnly") for cookie in jar)
+    assert all(cookie.get_nonstandard_attr("SameSite") == "Strict" for cookie in jar)
+
+    key = VirtualPasskey(origin=origin)
+    start = post("/security/privacy/begin", {"invite": INVITE})
+    assert start["operation"] == "enroll"
+    assert post("/security/privacy/finish", {
+        "challenge_id": start["challenge_id"], "credential": key.response(start, enroll=True),
+    }) == {"enrolled": True}
+    target = {"scope": asdict(SCOPE), "unit_id": unit.id}
+    start = post("/security/privacy/begin", target)
+    assert start["operation"] == "view"
+    result = post("/security/privacy/finish", {
+        **start["target"], "challenge_id": start["challenge_id"],
+        "credential": key.response(start, counter=2),
+    })
+    assert result["content"] == TEXT
+    ordinary = json.dumps(post("/v1/get", target))
+    assert "JW-PRIVATE" in ordinary and "private-demo-value" not in ordinary
 
 
 @pytest.mark.parametrize("invite", [{"code": "invalid"}, 123, [], 0, False, None])

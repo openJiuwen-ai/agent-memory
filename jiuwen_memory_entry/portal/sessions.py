@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 import time
 from http.cookies import SimpleCookie
@@ -95,12 +96,24 @@ class BrowserSessions:
     def has_cookie(self, header):
         return self._read_cookie(header) is not None
 
+    def privacy_session(self, header):
+        token = self._read_cookie(header)
+        if token is None:
+            return None
+        valid, access = self._lookup_token(token, embedded=False)
+        if not valid or access is None:
+            return None
+        return "portal:" + hashlib.sha256(token.encode()).hexdigest(), access
+
     def lookup(self, header, *, token=None):
         embedded = token is not None
         if not embedded:
             token = self._read_cookie(header)
             if token is None:
                 return False, None
+        return self._lookup_token(token, embedded=embedded)
+
+    def _lookup_token(self, token, *, embedded):
         with self.lock:
             self._prune()
             entry = self.sessions.get(token)

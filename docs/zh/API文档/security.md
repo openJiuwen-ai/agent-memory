@@ -1,6 +1,6 @@
 # Security 安全功能使用指南
 
-最近一次修订日期：2026-12-15
+最近一次修订日期：2026-12-22
 
 适用版本：面向 0.2.2 的安全能力，当前以包含 PR #406 的 `mem2.0` 代码为准。
 
@@ -1349,6 +1349,15 @@ privacy_revision、privacy_rule_ids 和 privacy_categories 由服务生成，不
 使用虚构记忆和模拟验证，不连接服务，不能代替 Passkey。正式产品通常从已授权结果
 自动携带 Scope、ID 和 revision，页面显示组织名和用户名；展示名称不生成认证身份。
 
+独立 HTTP Portal 的文档和非文档模式均可查看个人记忆原文。启用隐私和 Passkey 后，
+通过已有的 Portal 启动链接打开 `http://localhost:<port>/portal/`，确保
+该地址的 origin 与人机认证器的 `origin` 一致。首次使用时从侧栏打开
+「登记 Passkey」，输入管理员发给当前账号的一次性登记码。打开有效的脱敏记忆，
+在详情选择「查看原文」，按浏览器提示完成验证。选择「隐藏原文」或关闭详情
+即可恢复脱敏显示。复制、导出和纠正使用脱敏正文，磁盘上的 Markdown 也保持脱敏。
+请使用独立页面的 Cookie 会话。SDK、iframe、共享页面以及绑定任务或经验空间的
+页签不提供这个入口。
+
 ### 13.5 API Key 完整配置与用户隔离验收
 
 非 DEV 的完整配置见 [privacy-api-key.yml](../../../examples/security/privacy-api-key.yml)。
@@ -1385,20 +1394,24 @@ Bob 使用自己的 USER Key 对 Alice 的记忆直接发起 begin 或 get 时�
 | 方法和路径 | 用途 |
 |---|---|
 | `GET /security/privacy` | 获取最小查看页，设置服务端浏览器绑定 cookie |
-| `GET /security/privacy/viewer.js` | 获取同源 WebAuthn 交互脚本 |
+| `GET /security/privacy/viewer.js` | 获取独立查看页的交互脚本 |
+| `GET /security/privacy/passkey.js` | 获取独立查看页和 Portal 共用的 WebAuthn 模块 |
 | `POST /security/privacy/begin` | 登记时接收邀请；查看时在 MemoryAPI 内执行主认证、get 判权、查询脱敏快照并返回挑战 |
 | `POST /security/privacy/finish` | 在 MemoryAPI 内验证本人、复核当前资源，经 Engine 还原并由 API 返回正文 |
 
-POST 须携带 `Content-Type: application/json`、与配置一致的 Host/Origin，以及 GET
-设置的同一浏览器 cookie。正文为 1～65536 字节。cookie 为 HttpOnly/SameSite=Strict，
-HTTPS 下带 Secure；响应为 no-store，并设置 CSP。反向代理保留固定公开 Host，关闭
+POST 须携带 `Content-Type: application/json` 和与配置一致的 Host/Origin，正文为 1～65536 字节。
+独立查看页使用 GET 设置的浏览器 cookie，HTTPS 下带 Secure。独立 HTTP Portal 使用
+`/portal/api/bootstrap` 签发的、路径限于 `/security/privacy` 的会话 cookie 和
+`X-Memory-Portal-Browser: 1` 请求头。登记和查看的两步请求均须来自同一个有效会话，
+服务端在每一步重新认证当前账号。两类 cookie 均为 HttpOnly/SameSite=Strict。
+响应为 no-store，并设置 CSP。反向代理保留固定公开 Host，关闭
 正文缓存及正文日志。生产宿主通过已认证会话或同源代理接入主认证，不把服务根 Key
 或机器服务 Key 写入网页；最小页面不会替宿主完成生产登录。
 
 | 请求 | 字段 |
 |---|---|
 | begin 登记 | `invite`：独立取得的一次性登记码，须为字符串；非字符串返回 403。如还携带顶层 `scope/unit_id/revision`，finish 必须保持相同 |
-| begin 查看 | `scope`、`unit_id` 必填，`revision` 可选；主认证凭据在正常认证头中，不放 JSON |
+| begin 查看 | `scope`、`unit_id` 必填，`revision` 可选；独立查看页通过认证头、Portal 通过会话提供主认证凭据，不放入 JSON |
 | finish | `challenge_id`、浏览器返回的 `credential`；查看时将 begin 返回的 target 中三个字段展开到请求顶层 |
 
 例如访问 begin 的正文为：
@@ -1437,7 +1450,7 @@ begin 返回 `challenge_id`、`operation`（enroll/view）、`publicKey`；查�
 `navigator.credentials.create`（登记）或 `navigator.credentials.get`（查看），
 其中 challenge、user.id 和 credential ID 等 base64url 字段须转成二进制。提交的
 credential 中 rawId、clientDataJSON、attestationObject 或 authenticatorData/signature
-等二进制字段再编码为 base64url；完整处理参考同源 viewer.js。
+等二进制字段再编码为 base64url；完整处理参考同源 `passkey.js` 中的 `verifyPasskey`。
 
 finish 登记成功返回 `{"enrolled":true}`；查看成功返回
 `{"unit_id":"实际记忆 ID","content":"含获准还原片段的完整正文"}`。普通 HTTP 记忆

@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-23 |
+| 最近一次修订日期 | 2026-12-24 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -2484,11 +2484,14 @@ MemoryAPI 提供两个可选用户访问控制入口，不加入普通机器方�
 | 方法 | 契约 |
 |---|---|
 | `begin_human_view(payload, browser, *, security=None, primary_auth=None)` | 认证、READ 判权并暂存脱敏快照，返回人机挑战；登记使用受控邀请 |
-| `finish_human_view(payload, browser, *, peer="")` | 验证一次性人机证明、复核资源，经 Engine 还原并返回专用终端响应 |
+| `finish_human_view(payload, browser, *, peer="", primary_auth=None)` | 验证一次性人机证明、复核资源，经 Engine 还原并返回专用终端响应 |
 
 `primary_auth` 是可信宿主注入的延迟认证上下文工厂，不是 JSON 字段；API 内部进入它，
 保留宿主常规认证的限流、审计和生命周期。进程内调用也可提供既有可信 `security`，
 二者不可同时传入。未装配能力默认拒绝；采用非抽象可选方法保持已有实现兼容。
+独立 HTTP Portal 在文档和非文档模式下均可用当前详情的 Scope、ID 和保护修订号申请查看。
+宿主在 begin 与 finish 都注入同一 Cookie 会话对应的 `primary_auth`。API 每次重新认证，
+并要求登记邀请和完成证明均属于 Portal 账号的组织与用户。页签票据不用于此路径。
 增量 `HumanViewRuntime.human_view` 只作转发适配，begin/finish 均调用上述 API 方法。
 HTTP 提供
 `GET /security/privacy`、同源静态脚本及 `POST /security/privacy/begin|finish`；

@@ -6,7 +6,9 @@ from http.server import BaseHTTPRequestHandler
 from importlib.resources import files
 
 
-def serve_portal_file(handler: BaseHTTPRequestHandler, path: str) -> bool:
+def serve_portal_file(
+    handler: BaseHTTPRequestHandler, path: str, *, privacy_available: bool = False,
+) -> bool:
     package = files("jiuwen_memory_entry.portal")
     if path.rstrip("/") == "/portal":
         resource = package.joinpath("index.html")
@@ -32,6 +34,8 @@ def serve_portal_file(handler: BaseHTTPRequestHandler, path: str) -> bool:
         data = resource.read_bytes()
     except FileNotFoundError:
         return False
+    if privacy_available and path.rstrip("/") == "/portal":
+        data = data.replace(b'data-privacy="off"', b'data-privacy="on"', 1)
     headers = {
         "Content-Type": content_type,
         "Content-Length": str(len(data)),
